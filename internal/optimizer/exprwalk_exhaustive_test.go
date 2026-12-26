@@ -337,7 +337,7 @@ func TestWalkPlanExprScopePolicies(t *testing.T) {
 // slot kind, never by len(kids)" trap.
 func TestScopeOpeningNodeWithZeroExprSlots(t *testing.T) {
 	e := &ArraySubqueryExpr{Plan: &SeqScan{}}
-	slots, ok := exprChildSlots(e)
+	slots, ok := exprChildSlots(nil, e)
 	if !ok {
 		t.Fatal("ArraySubqueryExpr not enumerated")
 	}
@@ -354,7 +354,7 @@ func TestScopeOpeningNodeWithZeroExprSlots(t *testing.T) {
 func TestMultiAssignSubqElemReachesItsRowAsASlot(t *testing.T) {
 	row := &MultiAssignSubqRow{Plan: &SeqScan{}, NCols: 2}
 	e := &MultiAssignSubqElem{Row: row, ColIdx: 1}
-	slots, ok := exprChildSlots(e)
+	slots, ok := exprChildSlots(nil, e)
 	if !ok {
 		t.Fatal("MultiAssignSubqElem not enumerated")
 	}

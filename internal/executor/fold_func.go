@@ -104,6 +104,19 @@ func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user boo
 	return constOf(ctx, cat, optimizer.ExprStartPos(e), typ, v), nil
 }
 
+// settingFreeText reports a type whose text is written and read alike under any
+// settings. A numeric can be more than one kind of Datum, but the text is exact.
+func settingFreeText(typ catalog.Type) bool {
+	if typ.IsArray {
+		return false
+	}
+	switch typ.Name {
+	case "bool", "int2", "int4", "int8", "numeric", "text", "varchar", "bpchar":
+		return true
+	}
+	return false
+}
+
 // constOf is the literal that reads back as v under any settings, or nil.
 func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Datum) optimizer.Expr {
 	name := typ.Name
@@ -112,6 +125,15 @@ func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Dat
 	}
 	if v.IsNull() {
 		return optimizer.NewTypedConst(pos, name, "", true)
+	}
+	if settingFreeText(typ) {
+		text := OutputText(ctx, typ, v)
+		out := optimizer.NewTypedConst(pos, name, text, false)
+		again, err := evalExprSlot(out, nil, ctx)
+		if err != nil || !foldedValuesIdentical(v, again) && (typ.Name != "numeric" || OutputText(ctx, typ, again) != text) {
+			return nil
+		}
+		return out
 	}
 	iso := *ctx
 	iso.GetSetting = func(name string) (string, bool) {
@@ -132,7 +154,7 @@ func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Dat
 		if err != nil {
 			return nil
 		}
-		if typ.Name == "float8" || typ.Name == "float4" || typ.Name == "numeric" {
+		if typ.Name == "float8" || typ.Name == "float4" {
 			// These have more than one kind of Datum; the text is exact.
 			if OutputText(&iso, typ, again) != OutputText(&iso, typ, v) {
 				return nil

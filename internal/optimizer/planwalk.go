@@ -471,7 +471,8 @@ func walkExprTree(e Expr, visit func(Expr)) {
 		visit(x.Row)
 		return
 	}
-	slots, _ := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], e)
 	for _, s := range slots {
 		if s.kind == slotSameScope && *s.expr != nil {
 			walkExprTree(*s.expr, visit)

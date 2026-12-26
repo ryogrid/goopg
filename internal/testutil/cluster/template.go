@@ -113,7 +113,7 @@ func (c *Cluster) templateFor() (string, error) {
 		return "", err
 	}
 	tplData := filepath.Join(dir, "data")
-	res, err := c.runGoopg(append([]string{"init", "-D", tplData}, args...)...)
+	res, err := c.runGoopgTimeout(initTimeout, append([]string{"init", "-D", tplData}, args...)...)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return "", err

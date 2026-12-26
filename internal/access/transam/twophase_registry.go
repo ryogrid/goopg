@@ -256,7 +256,7 @@ func (m *Manager) RestorePrepared(p PreparedXact) (Transaction, error) {
 	}
 	s := &m.procArray.slots[newProc]
 	s.oldestMulti.Store(0)
-	s.xid.Store(uint64(p.XID))
+	m.procArray.setXID(s, uint64(p.XID))
 	s.xmin.Store(^uint64(0)) // a prepared transaction holds no snapshot
 	s.isolation = int32(IsolationReadCommitted)
 	high := p.XID

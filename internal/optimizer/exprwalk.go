@@ -105,8 +105,9 @@ type exprSlot struct {
 // join (recorded during M0124-0003's re-verification). Silence must mean
 // "refuse", not "safe".
 //
-// The slots are returned in evaluation order where that is observable.
-func exprChildSlots(e Expr) ([]exprSlot, bool) {
+// The slots are appended to slots, for which a caller that runs often has a buffer,
+// in evaluation order where that is observable.
+func exprChildSlots(slots []exprSlot, e Expr) ([]exprSlot, bool) {
 	switch x := e.(type) {
 
 	// ---- childless leaves (14) -------------------------------------
@@ -118,16 +119,15 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 		*IntervalLit, *NullConst, *BooleanConst,
 		*ColumnRef, *OuterColumnRef, *ParamRef, *ExecParamRef,
 		*TableOidExpr, *CTIDExpr, *MergeActionExpr:
-		return nil, true
+		return slots, true
 
 	// MergeWholeRowRef is a leaf too, but kept on its own line because
 	// it reads as a row-valued node and has been mistaken for a
 	// container: the composite it yields is materialised by the
 	// executor from ctx, not from child expressions.
 	case *ReturningExpr:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Arg}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Arg}), true
 	case *MergeWholeRowRef:
-		var slots []exprSlot
 		for i := range x.Computed {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Computed[i]})
 		}
@@ -135,51 +135,46 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 
 	// ---- single same-scope operand ---------------------------------
 	case *ExtractExpr:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Source}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Source}), true
 	case *IsNullExpr:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}), true
 	case *IsBoolExpr:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}), true
 	case *CollateExpr:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}), true
 	case *SortUsing:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}), true
 	case *CastExpr:
 		if x.Elem != nil {
-			return []exprSlot{{kind: slotSameScope, expr: &x.Operand}, {kind: slotSameScope, expr: &x.Elem}}, true
+			return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}, exprSlot{kind: slotSameScope, expr: &x.Elem}), true
 		}
-		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}), true
 	case *CaseTestExpr:
-		return nil, true
+		return slots, true
 	case *UnaryOp:
-		return []exprSlot{{kind: slotSameScope, expr: &x.Operand}}, true
+		return append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand}), true
 
 	// ---- two same-scope operands -----------------------------------
 	case *BinaryOp:
-		return []exprSlot{
-			{kind: slotSameScope, expr: &x.Left},
-			{kind: slotSameScope, expr: &x.Right},
-		}, true
+		return append(slots,
+			exprSlot{kind: slotSameScope, expr: &x.Left},
+			exprSlot{kind: slotSameScope, expr: &x.Right}), true
 	case *IsDistinctFromExpr:
-		return []exprSlot{
-			{kind: slotSameScope, expr: &x.Left},
-			{kind: slotSameScope, expr: &x.Right},
-		}, true
+		return append(slots,
+			exprSlot{kind: slotSameScope, expr: &x.Left},
+			exprSlot{kind: slotSameScope, expr: &x.Right}), true
 	case *LikeEscapePattern:
-		return []exprSlot{
-			{kind: slotSameScope, expr: &x.Pattern},
-			{kind: slotSameScope, expr: &x.Escape},
-		}, true
+		return append(slots,
+			exprSlot{kind: slotSameScope, expr: &x.Pattern},
+			exprSlot{kind: slotSameScope, expr: &x.Escape}), true
 
 	// ---- same-scope lists ------------------------------------------
 	case *FuncCall:
-		slots := make([]exprSlot, 0, len(x.Args))
 		for i := range x.Args {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Args[i]})
 		}
 		return slots, true
 	case *RowExpr:
-		slots := make([]exprSlot, 0, len(x.Elems))
 		for i := range x.Elems {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Elems[i]})
 		}
@@ -190,7 +185,6 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 	// (&x.Whens[i].When). Ranging by value and taking &w.When would
 	// address the loop copy and drop every rewrite silently.
 	case *CaseExpr:
-		slots := make([]exprSlot, 0, 2+2*len(x.Whens))
 		if x.Operand != nil { // nil for the searched form
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand})
 		}
@@ -212,7 +206,6 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 	// slots. Missing that is what remapByPosMap's InExpr comment
 	// records as "previously skipped".
 	case *InExpr:
-		slots := make([]exprSlot, 0, 2+len(x.List)+len(x.Args))
 		if x.Operand != nil {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Operand})
 		}
@@ -229,7 +222,6 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 		return slots, true
 
 	case *ExistsExpr:
-		slots := make([]exprSlot, 0, 1+len(x.Args))
 		for i := range x.Args {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Args[i]})
 		}
@@ -239,7 +231,6 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 		return slots, true
 
 	case *SubqueryExpr:
-		slots := make([]exprSlot, 0, 1+len(x.Args))
 		for i := range x.Args {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Args[i]})
 		}
@@ -249,7 +240,6 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 		return slots, true
 
 	case *ArraySubqueryExpr:
-		slots := make([]exprSlot, 0, 1+len(x.Args))
 		for i := range x.Args {
 			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Args[i]})
 		}
@@ -264,20 +254,20 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 	// count test.
 	case *MultiAssignSubqRow:
 		if x.Plan == nil {
-			return nil, true
+			return slots, true
 		}
-		return []exprSlot{{kind: slotInnerPlan, plan: &x.Plan}}, true
+		return append(slots, exprSlot{kind: slotInnerPlan, plan: &x.Plan}), true
 
 	// MultiAssignSubqElem reaches its inner plan only THROUGH Row,
 	// which is statically *MultiAssignSubqRow. See slotSubqRow.
 	case *MultiAssignSubqElem:
 		if x.Row == nil {
-			return nil, true
+			return slots, true
 		}
-		return []exprSlot{{kind: slotSubqRow, row: &x.Row}}, true
+		return append(slots, exprSlot{kind: slotSubqRow, row: &x.Row}), true
 	}
 
-	return nil, false
+	return slots, false
 }
 
 // scopePolicy selects what a driver does when it meets a slotInnerPlan
@@ -343,7 +333,8 @@ func walkExprRefs(e Expr, pol scopePolicy, v exprVisitor) bool {
 	if v.Visit != nil && !v.Visit(e) {
 		return true // pruned, not aborted
 	}
-	slots, ok := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], e)
 	if !ok {
 		if v.OnUnknown != nil {
 			v.OnUnknown(e)
@@ -371,6 +362,28 @@ func walkExprRefs(e Expr, pol scopePolicy, v exprVisitor) bool {
 		}
 	}
 	return true
+}
+
+// visitSublinks calls fn for each plan that hangs off an expression of e's scope, with
+// that expression, and reports whether all types in e are enumerated. Many passes ask
+// each plan node for its sublinks, and most queries have none.
+func visitSublinks(e Expr, fn func(Expr, Node)) bool {
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], e)
+	for _, s := range slots {
+		switch {
+		case s.kind == slotInnerPlan && *s.plan != nil:
+			fn(e, *s.plan)
+		case s.kind == slotSubqRow && *s.row != nil && (*s.row).Plan != nil:
+			fn(e, (*s.row).Plan)
+		}
+	}
+	for _, s := range slots {
+		if s.kind == slotSameScope && *s.expr != nil && !visitSublinks(*s.expr, fn) {
+			ok = false
+		}
+	}
+	return ok
 }
 
 // scopeVisit applies pol to one inner-scope child. Returns false only
@@ -441,7 +454,8 @@ func cloneExprRefs(e Expr, pol scopePolicy, r exprRewriter) (Expr, bool) {
 	// touch the original. shallowCloneExpr copies every slice for the
 	// same reason: a plain struct copy would alias the backing array
 	// and a rewrite of x.Args[0] would be visible through the original.
-	slots, ok := exprChildSlots(c)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], c)
 	if !ok {
 		if r.OnUnknown != nil {
 			r.OnUnknown(c)
@@ -532,7 +546,8 @@ func appendExprIdentityKey(b *strings.Builder, e Expr, pol scopePolicy) bool {
 	if !ok {
 		return false
 	}
-	slots, ok := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], e)
 	if !ok {
 		return false
 	}

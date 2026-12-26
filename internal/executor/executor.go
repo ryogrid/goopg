@@ -1051,7 +1051,8 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		// only the predIdx — no GC-traced planner.Expr reference needed.
 		predIdx := tree.exprs.buildQual(p.Predicate, nil)
 		return tree.add(OpNode{Kind: OpFilter, childA: childIdx, childB: noChild,
-			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate)}}), nil
+			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate),
+				early: earlyQualFor(p.Predicate, tree.ops[childIdx].state)}}), nil
 
 	case *optimizer.Project:
 		return tree.buildProject(p, bound, nil)

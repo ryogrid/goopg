@@ -49,8 +49,11 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// instead of bypassing it. Hoisted: Get and Put below must use the
 	// identical key.
 	declared := boundParamTypes(params)
-	cacheFP := s.extendedFingerprint(sess, declared)
-	cacheKey := planCacheKey(query, connDBOid, cacheFP)
+	cacheable := s.pc != nil && !isTransactionOrCursorKeyword(leadingKeyword(query))
+	cacheKey := ""
+	if cacheable {
+		cacheKey = planCacheKey(query, connDBOid, s.extendedFingerprint(sess, declared))
+	}
 	var node optimizer.Node
 	var rels []optimizer.PlanRelation // of a cached plan
 	// Without parameters there is one plan. Otherwise plans chooses, for which it
@@ -64,7 +67,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
-	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
+	if cacheable && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 		if e, ok := s.pc.lookup(cacheKey); ok && (len(params) == 0 || e.valueFree && mode != "force_custom_plan") {
 			node, rels = e.node, e.rels
 			if len(params) > 0 {
@@ -209,7 +212,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
-		} else if s.pc != nil && planCacheIsCacheable(node) {
+		} else if cacheable && planCacheIsCacheable(node) {
 			s.pc.Put(cacheKey, node, lockEpoch)
 		}
 	}
