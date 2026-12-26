@@ -229,9 +229,12 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 		}
 	}
 	// ReplicationSlotReserveWal: the running-xacts record right after the
-	// slot's restart point. M0149-0036 / M0149-0129.
-	if ctx.WAL != nil && ctx.TxnMgr != nil {
-		_ = LogStandbySnapshot(ctx.WAL, ctx.TxnMgr)
+	// slot's restart point. M0149-0036 / M0149-0129. Not in recovery: it would
+	// stand where the primary's next record belongs.
+	if !ctx.IsStandby {
+		if err := LogStandbySnapshot(ctx.WAL, ctx.TxnMgr); err != nil {
+			return Datum{}, err
+		}
 	}
 	// DecodingContextFindStartpoint has read the WAL up to the slot's start,
 	// so it is flushed. M0149-0111.

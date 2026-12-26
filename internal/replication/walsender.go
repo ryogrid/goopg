@@ -583,8 +583,10 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			}
 		}
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
-		if err == nil && s.cfg.LogStandbySnapshot != nil {
-			_ = s.cfg.LogStandbySnapshot()
+		// Not in recovery: the record would stand where the primary's next one
+		// belongs.
+		if err == nil && s.cfg.LogStandbySnapshot != nil && !s.inRecovery() {
+			err = s.cfg.LogStandbySnapshot()
 		}
 		if err == nil && s.cfg.WAL != nil {
 			// DecodingContextFindStartpoint has read the WAL up to the slot's
