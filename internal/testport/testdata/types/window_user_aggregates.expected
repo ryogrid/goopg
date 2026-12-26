@@ -89,9 +89,9 @@ explain (verbose, costs off) select mysum(x) over (order by x) from w;
 
 -- One with the name of a built-in function.
 create schema s;
-ERROR:  schema "s" already exists
+CREATE SCHEMA
 create aggregate s.count(int4) (sfunc = int4pl, stype = int4);
-ERROR:  function "count" already exists with same argument types
+CREATE AGGREGATE
 select x, s.count(x) over (order by x), count(x) over (order by x) from w order by x;
  x | count | count 
 ---+-------+-------
