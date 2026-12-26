@@ -1154,12 +1154,38 @@ func compareISOTimes(a, b, typeName string) (int, bool) {
 	return strings.Compare(a[10:], midnight), true
 }
 
+func load8(s string) uint64 {
+	_ = s[7]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
 func hasISOForm(s string) bool {
 	const form = "0000-00-00 00:00:00"
 	if len(s) != 10 && len(s) != len(form) {
 		return false
 	}
-	for i := range len(s) {
+	// Eight characters at once: a digit less '0' is at most 9, a separator less
+	// itself 0, and no more becomes 0x80 when 0x76 or 0x7f is added.
+	const (
+		date, dateTop = 0x2d30302d30303030, 0x7f76767f76767676 // 0000-00-
+		hour, hourTop = 0x30303a3030203030, 0x76767f76767f7676 // 00 00:00
+	)
+	misfit := func(at int, form, top uint64) bool {
+		v := load8(s[at:]) ^ form
+		return (v+top|v)&0x8080808080808080 != 0
+	}
+	from := 8
+	if misfit(0, date, dateTop) {
+		return false
+	}
+	if len(s) > 10 {
+		if misfit(8, hour, hourTop) {
+			return false
+		}
+		from = 16
+	}
+	for i := from; i < len(s); i++ {
 		if form[i] == '0' && s[i]-'0' > 9 || form[i] != '0' && s[i] != form[i] {
 			return false
 		}
