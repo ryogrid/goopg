@@ -296,3 +296,43 @@ func TestSearchedCheapestTotalInputRebuildsADisplacedInput(t *testing.T) {
 		t.Fatalf("spliced searched root = %T, want the boundary *Project", srt.Child)
 	}
 }
+
+// TestReturnsSearchedColumns: what the search knows of its columns by position holds
+// for the output of a node only if each column is still at its place.
+func TestReturnsSearchedColumns(t *testing.T) {
+	schema := cpjSchema("a", 2)
+	marked := func() Node {
+		s := &SeqScan{schema: schema}
+		markSearchedTree(s)
+		return s
+	}
+	project := func(at ...int) Node {
+		p := &Project{Child: marked()}
+		for _, i := range at {
+			p.Targets = append(p.Targets, &ColumnRef{Index: i})
+			p.schema = append(p.schema, schema[i])
+		}
+		return p
+	}
+	for name, c := range map[string]struct {
+		node Node
+		want bool
+	}{
+		"the tree itself":    {marked(), true},
+		"Filter(Limit)":      {&Filter{Child: &Limit{Child: marked()}}, true},
+		"Sort(GatherMerge)":  {&Sort{Child: &GatherMerge{Child: marked()}}, true},
+		"WindowAgg":          {&WindowAgg{Child: marked()}, true},
+		"Project in order":   {project(0, 1), true},
+		"Project exchanging": {project(1, 0), false},
+		"Aggregate":          {&Aggregate{Child: marked()}, false},
+		"Filter(Aggregate)":  {&Filter{Child: &Aggregate{Child: marked()}}, false},
+		"Distinct":           {&Distinct{Child: marked()}, false},
+		"SubqueryScan":       {&SubqueryScan{Child: &Aggregate{Child: marked()}}, false},
+		"unmarked":           {&SeqScan{schema: schema}, false},
+		"nil":                {nil, false},
+	} {
+		if got := returnsSearchedColumns(c.node); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}

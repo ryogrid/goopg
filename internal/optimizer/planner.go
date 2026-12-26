@@ -4870,14 +4870,18 @@ func rebaseExprRefsSeen(e Expr, remap []int, seen *rebased) {
 		if s.kind == slotSameScope && s.expr != nil {
 			rebaseExprRefsSeen(*s.expr, remap, seen)
 		}
-		if s.kind == slotInnerPlan && s.plan != nil && *s.plan != nil && !seen.plans[s.plan] {
+		plan := s.plan
+		if s.kind == slotSubqRow && s.row != nil && *s.row != nil {
+			plan = &(*s.row).Plan // which the columns of the assignment share
+		}
+		if plan != nil && *plan != nil && !seen.plans[plan] {
 			// The references of a sublink that has no parameters yet.
-			seen.plans[s.plan] = true
-			inner, ok := rebaseLateralRefs(*s.plan, remap)
+			seen.plans[plan] = true
+			inner, ok := rebaseLateralRefs(*plan, remap)
 			if !ok {
 				seen.failed = true
 			}
-			*s.plan = inner
+			*plan = inner
 		}
 	}
 }
