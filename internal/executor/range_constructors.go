@@ -2,9 +2,11 @@ package executor
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // createRangeConstructors is makeRangeConstructors and makeMultirangeConstructors
@@ -46,7 +48,7 @@ func (o *ddlOp) createRangeConstructors(rt *catalog.RangeType) error {
 		for i, a := range f.args {
 			r.ArgTypes[i], r.ArgModes[i] = catalog.Type{Name: c.GoopgTypeName(a)}, "i"
 			if a >= catalog.FirstUserOID {
-				r.ArgTypeOIDs[i] = a
+				r.ArgTypeOIDs[i], r.ArgTypeSchemas[i] = a, c.Type(a).Schema
 			}
 			if f.variadic {
 				r.ArgModes[i] = "v"
@@ -68,8 +70,92 @@ func (o *ddlOp) createRangeConstructors(rt *catalog.RangeType) error {
 		if err := o.recordRoutineMembership(created, nil); err != nil {
 			return err
 		}
+		if f.body == "multirange_constructor1" {
+			if err := o.createRangeCast(im, rt, created.OID); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// createRangeCast makes the cast from a range type to its multirange type.
+func (o *ddlOp) createRangeCast(im *catalog.InMemory, rt *catalog.RangeType, constructor uint32) error {
+	c := functionCatalog(o.ctx)
+	cs := im.RegisterCast(c.GoopgTypeName(rt.OID), c.GoopgTypeName(rt.MultirangeOID), "e", "f", constructor, o.ctx.CurrentDatabaseOid)
+	cs.SourceOID, cs.TargetOID = rt.OID, rt.MultirangeOID
+	if rt.TempOwner != "" || !catalogHeapSyncAvailable(o.ctx) {
+		return nil
+	}
+	if err := writeCastCatalogRow(o.ctx, cs); err != nil {
+		return err
+	}
+	mirrorCastCatalogFiles(o.ctx)
+	return nil
+}
+
+// isRangeCast tells a cast that goes with a range type.
+func isRangeCast(im *catalog.InMemory, c *catalog.Cast) bool {
+	if c.TargetOID < catalog.FirstUserOID {
+		return false
+	}
+	rt, ok := im.LookupRangeTypeByOID(c.SourceOID)
+	return ok && rt.MultirangeOID == c.TargetOID
+}
+
+// castOf is the cast of the user between two types as a statement names them.
+func castOf(ctx *Context, im *catalog.InMemory, source, target string) *catalog.Cast {
+	if c := im.CastByTypes(source, target, ctx.CurrentDatabaseOid); c != nil {
+		return c
+	}
+	from, to := operandTypeOID(ctx, source), operandTypeOID(ctx, target)
+	for _, c := range im.ListCasts(ctx.CurrentDatabaseOid) {
+		if from != 0 && to != 0 && c.SourceOID == from && c.TargetOID == to {
+			return c
+		}
+	}
+	return nil
+}
+
+func refuseRangeCast(ctx *Context, c *catalog.Cast) error {
+	by := "its type"
+	if rs := routineRegistry(ctx); rs != nil {
+		if r := rs.LookupByOID(c.FuncOID); r != nil {
+			by = "function " + (&foreignDDL{ctx: ctx}).visibleRoutine(r)
+		}
+	}
+	return &ExecError{Code: "2BP01", Message: "cannot drop " + castDependencyDesc(ctx, c) + " because " + by + " requires it",
+		Hint: "You can drop " + by + " instead."}
+}
+
+// multirangeNamespace is the schema of the multirange type that CREATE TYPE
+// makes for a range type in schema ns.
+func (o *ddlOp) multirangeNamespace(s *parser.CreateTypeStmt, ns uint32) (uint32, error) {
+	schema := s.RangeMultirangeSchema
+	if schema == "" {
+		if s.RangeMultirangeName == "" {
+			return ns, nil
+		}
+		path := searchPathSchemas(o.ctx)
+		if len(path) == 0 {
+			return 0, &ExecError{Code: "3F000", Message: "no schema has been selected to create in"}
+		}
+		schema = path[0]
+	}
+	if oid := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); oid != 0 {
+		return oid, nil
+	}
+	return 0, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", schema)}
+}
+
+// refuseSecondRangeType: range types are registered by name, and one in another
+// schema would take the place of the first.
+func (o *ddlOp) refuseSecondRangeType(im *catalog.InMemory, name string, ns uint32) error {
+	rt, ok := im.LookupRangeType(name, o.ctx.CurrentDatabaseOid)
+	if !ok || rt.TempOwner != "" || typeNamespace(rt.NamespaceOID) == ns || im.IsTempNamespace(ns) {
+		return nil
+	}
+	return unsupported("range types with the same name in two schemas are not supported")
 }
 
 var rangeConstructorNames = []string{"range_constructor2", "range_constructor3",

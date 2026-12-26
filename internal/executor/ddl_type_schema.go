@@ -66,6 +66,14 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		o.resyncRangeHeapAfterAlter(im, rt.Name)
 		return nil
 	}
+	if rt, ok := im.LookupRangeTypeByMultirangeName(name.Name, db); ok {
+		catalog.Track(im, rt)
+		if err := move(&rt.MultirangeNamespaceOID, rt.MultirangeName); err != nil {
+			return err
+		}
+		o.resyncRangeHeapAfterAlter(im, rt.Name)
+		return nil
+	}
 	if t, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(db)); ok {
 		return &ExecError{Code: "42809", Message: fmt.Sprintf("%s is a table's row type", t.Name), Hint: "Use ALTER TABLE instead."}
 	}
@@ -83,6 +91,9 @@ func userTypeNamespace(im *catalog.InMemory, name string, db uint32) uint32 {
 	}
 	if rt, ok := im.LookupRangeType(name, db); ok {
 		return rt.NamespaceOID
+	}
+	if rt, ok := im.LookupRangeTypeByMultirangeName(name, db); ok {
+		return rt.MultirangeNamespaceOID
 	}
 	return 0
 }

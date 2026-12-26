@@ -2463,7 +2463,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 				typOID = rt.OID
 				rangeOID = rt.OID
 			}
-		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
+		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(name, db...); return ok && inSchema(rt.MultirangeNamespaceOID) }) {
 			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.MultirangeArrayOID
@@ -2798,7 +2798,7 @@ func buildUserPGTypeRowForMultirange(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.MultirangeOID)),           // oid
 		NewStringDatum(rt.MultirangeName),              // typname
-		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
+		NewIntDatum(int64(typeNamespace(rt.MultirangeNamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (always varlena)
 		NewBoolDatum(false),                            // typbyval
@@ -2883,7 +2883,7 @@ func buildUserPGTypeRowForMultirangeArray(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.MultirangeArrayOID)),      // oid
 		NewStringDatum("_" + rt.MultirangeName),        // typname (array type name)
-		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
+		NewIntDatum(int64(typeNamespace(rt.MultirangeNamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval

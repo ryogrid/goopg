@@ -38,10 +38,10 @@ func UserTypeByOID(im *catalog.InMemory, oid uint32) (name string, isArray bool,
 		return im.TypeReference(rt.NamespaceOID, rt.Name), true, 'r'
 	}
 	if rt, ok := im.LookupRangeTypeByMultirangeOID(oid); ok {
-		return im.TypeReference(rt.NamespaceOID, rt.MultirangeName), false, 'm'
+		return im.TypeReference(rt.MultirangeNamespaceOID, rt.MultirangeName), false, 'm'
 	}
 	if rt, ok := im.LookupRangeTypeByMultirangeArrayOID(oid); ok {
-		return im.TypeReference(rt.NamespaceOID, rt.MultirangeName), true, 'm'
+		return im.TypeReference(rt.MultirangeNamespaceOID, rt.MultirangeName), true, 'm'
 	}
 	return "", false, 0
 }

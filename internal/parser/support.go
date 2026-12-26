@@ -3262,7 +3262,8 @@ func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 				st.RangeSubtypeDiff = name
 			}
 		case "multirange_type_name":
-			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+			i := strings.LastIndexByte(o.val, '.')
+			st.RangeMultirangeSchema, st.RangeMultirangeName = o.val[:max(i, 0)], o.val[i+1:]
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":

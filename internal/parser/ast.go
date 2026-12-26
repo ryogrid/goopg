@@ -4567,14 +4567,13 @@ type CreateTypeStmt struct {
 	// RangeSubtype is the space-joined subtype type-name tokens as written
 	// (e.g. "int4", "timestamp with time zone").
 	RangeSubtype string
-	// RangeMultirangeName is the explicit `multirange_type_name` value's bare
-	// name (schema qualification is dropped; goopg assumes public like its
-	// other user-type registries). Empty means auto-derive from Name, mirroring
+	// RangeMultirangeSchema and RangeMultirangeName are the explicit
+	// `multirange_type_name`. Empty means auto-derive from Name, mirroring
 	// PostgreSQL's makeMultirangeTypeName ("range"->"multirange", else append
 	// "_multirange").
-	RangeMultirangeName string
+	RangeMultirangeSchema, RangeMultirangeName string
 	// RangeOpclassName is the explicit `subtype_opclass` value's bare name
-	// (schema qualification dropped, same rationale as RangeMultirangeName).
+	// (schema qualification dropped).
 	// Empty means "resolve the subtype's default btree opclass".
 	RangeOpclassName string
 	// RangeCollationName is the explicit `collation` value's bare name (schema

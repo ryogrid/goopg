@@ -2838,7 +2838,8 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 			// typnamespace (pg_type col 2), captured so a reloaded range keeps
 			// the schema it was created in. M0119-0006 (deferral ledger row
 			// 1355).
-			NamespaceOID: rangeT.namespace,
+			NamespaceOID:           rangeT.namespace,
+			MultirangeNamespaceOID: multiT.namespace,
 		})
 	}
 	return nil

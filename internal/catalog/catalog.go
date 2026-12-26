@@ -4199,6 +4199,9 @@ type RangeType struct {
 	// was created in, mirroring UserCollation.NamespaceOID. M0119-0006
 	// (deferral ledger row 1355).
 	NamespaceOID uint32
+	// MultirangeNamespaceOID is typnamespace of the multirange type, which can be
+	// made in another schema and moved alone.
+	MultirangeNamespaceOID uint32
 }
 
 // OwnerOrDefault returns rt.Owner, falling back to the bootstrap superuser OID
@@ -23298,7 +23301,7 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 		c.nextOID += 4
 		c.rangeTypes[key] = rt
 	}
-	rt.NamespaceOID = nsOID
+	rt.NamespaceOID, rt.MultirangeNamespaceOID = nsOID, cmp.Or(def.MultirangeNamespaceOID, nsOID)
 	rt.SubtypeName, rt.SubtypeOID, rt.Align = def.SubtypeName, def.SubtypeOID, def.Align
 	rt.OpclassOID = def.OpclassOID
 	rt.CollationOID, rt.SubtypeDiffOID = def.CollationOID, def.SubtypeDiffOID
@@ -23372,7 +23375,7 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 	}
 	var temp *RangeType
 	for _, rt := range c.rangeTypes {
-		if ns != 0 && cmp.Or(rt.NamespaceOID, PublicNamespaceOID) != ns {
+		if ns != 0 && cmp.Or(rt.MultirangeNamespaceOID, PublicNamespaceOID) != ns {
 			continue
 		}
 		if rt.MultirangeName == name && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {

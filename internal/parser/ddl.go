@@ -9796,7 +9796,7 @@ func (p *parser) parseCreateType(pos int) (Stmt, error) {
 					if err != nil {
 						return nil, err
 					}
-					stmt.RangeMultirangeName = mrName.Name
+					stmt.RangeMultirangeSchema, stmt.RangeMultirangeName = mrName.Schema, mrName.Name
 				case "subtype_opclass":
 					ocName, err := p.parseObjectName()
 					if err != nil {

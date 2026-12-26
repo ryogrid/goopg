@@ -20583,7 +20583,7 @@ func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema str
 		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeOID(oid); ok {
-		schema := cat.SchemaNameForOID(rt.NamespaceOID)
+		schema := cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
 		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByArrayOID(oid); ok {
@@ -20591,7 +20591,7 @@ func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema str
 		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)) + "[]", true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeArrayOID(oid); ok {
-		schema := cat.SchemaNameForOID(rt.NamespaceOID)
+		schema := cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
 		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)) + "[]", true
 	}
 	// A relation's rowtype / its array (M0149-0001h1a34).
