@@ -3866,6 +3866,27 @@ type Merge struct {
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
 	OldNewAt        int    // as Insert.OldNewAt
+	// CheckRole is Insert.CheckRole.
+	CheckRole    uint32
+	CheckRoleSet bool
+}
+
+// TargetCondition is what a row of a partitioned target has to meet to be changed:
+// the condition of a view, and ON unless rows that do not match are changed too.
+func (n *Merge) TargetCondition() Expr {
+	if n.Target.PartitionMethod == "" {
+		return nil
+	}
+	if slices.ContainsFunc(n.Clauses, func(c *MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return n.TargetQual
+	}
+	var conds []Expr
+	for _, e := range []Expr{n.TargetQual, n.On} {
+		if e != nil {
+			conds = append(conds, e)
+		}
+	}
+	return combineAnd(conds)
 }
 
 // UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,

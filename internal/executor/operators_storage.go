@@ -4616,10 +4616,15 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	return o.add(retRow)
 }
 
-// storedForeign takes a row that was moved from one table to foreign table leaf.
-func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+// storedForeign takes a row that was moved from old in one table to foreign table
+// leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, old storage.ItemPointer, oldRow, fromPortion Row) func(Row, Datum) error {
+	returning := len(o.plan.Returning) > 0 || o.merge.returning()
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, returning, func(row Row, tid storage.ItemPointer, has bool) error {
+		if o.merge != nil {
+			return o.merge.moved(from).collectReturningRow(optimizer.MergeActionUpdate, leaf, oldRow, row, fromPortion, old, tid, has)
+		}
+		o.retTID, o.hasRetTID, o.retOldFrom, o.retOldTID = tid, has, from, old
 		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})

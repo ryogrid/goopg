@@ -16588,7 +16588,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if d.proxy != nil {
 		viewDefaults = d.view.defaults()
 	}
-	if err := mergeTargetError(cat, tbl); err != nil {
+	if err := mergeUnsupported(tbl); err != nil {
 		return nil, err
 	}
 
@@ -16819,6 +16819,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 	m := &Merge{pos: s.Pos(), Target: tbl, Only: d.only, Source: sourceNode, On: onExpr, Clauses: clauses,
 		TargetQual: d.qual, ViewCheckQual: d.check, ViewCheckNames: d.checkNames}
+	m.CheckRole, m.CheckRoleSet = viewCheckRole(d.chain)
 	if tbl.View != nil {
 		if m.TargetRows, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 			return nil, err
@@ -16835,6 +16836,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := checkMergeChildren(m, cat, ps); err != nil {
+		return nil, err
 	}
 	return wrapDMLCTEPrefix(m, dmlPlans), nil
 }

@@ -288,7 +288,7 @@ func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) {
 
 // reach is called before a row of the local member tbl is changed.
 func (p *foreignParts) reach(tbl *catalog.Table) error {
-	if p.tree == nil {
+	if p.tree == nil && p.route == nil {
 		return nil
 	}
 	p.retFrom = tbl

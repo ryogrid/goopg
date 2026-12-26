@@ -25,12 +25,13 @@ type mergeOp struct {
 	ctx          *Context
 	rowsAffected int64
 	returned
+	foreignParts // tree is nil: no foreign table is a member
 
 	updates []*updateOp // for the clauses with UPDATE
 	deletes *deleteOp
 
-	when             []optimizer.Expr // the conditions of the clauses
-	conds, returning memberExprs
+	when  []optimizer.Expr // the conditions of the clauses
+	conds memberExprs
 }
 
 func newMergeOp(p *optimizer.Merge) *mergeOp { return &mergeOp{plan: p} }
@@ -93,6 +94,13 @@ func (mr *mergeRow) outcome(t *rowTarget, st tmResult, f tmFailure, row Row, err
 
 func (mr *mergeRow) returning() bool { return mr != nil && len(mr.op.plan.Returning) > 0 }
 
+// moved returns the operator for RETURNING of a row that was in partition from
+// before; nil is for a row that stays.
+func (mr *mergeRow) moved(from *catalog.Table) *mergeOp {
+	mr.op.retOldFrom = from
+	return mr.op
+}
+
 func (o *mergeOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
 func (o *mergeOp) RowsAffected() int64      { return o.rowsAffected }
 
@@ -109,8 +117,9 @@ func (o *mergeOp) Close() error { return nil }
 // collectReturningRow evaluates RETURNING for one action. The rows of the target
 // are in its column order; there is no oldRow for an INSERT and no newRow for a
 // DELETE. src is the row of the source; oldTID and newTID are the places of the
-// rows, and tbl has the last one.
-func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow, src Row, oldTID, newTID storage.ItemPointer) error {
+// rows, and tbl has the last one. hasTID is false if the server of a foreign table
+// has not told newTID.
+func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow, src Row, oldTID, newTID storage.ItemPointer, hasTID bool) error {
 	if len(o.plan.Returning) == 0 {
 		return nil
 	}
@@ -119,12 +128,15 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 		row, tid = oldRow, oldTID
 	}
 	n, at := len(row), o.plan.OldNewAt
-	row = withOldNew(o.ctx, mergedRow(row, src), at, oldRow, newRow, tidDatum(tid, true))
+	row = withOldNew(o.ctx, mergedRow(row, src), at, oldRow, newRow, tidDatum(tid, hasTID))
 	if at > 0 && oldRow != nil {
 		row[at+n] = tidDatum(oldTID, true)
 	}
-	o.ctx.MergeAction = action
-	retRow, err := evalReturning(o.ctx, o.returning.of(o.plan.Returning, o.plan.Target, tbl), returningSlot(row, tid, true))
+	o.ctx.MergeAction, o.retFrom = action, tbl
+	if action != optimizer.MergeActionUpdate {
+		o.retOldFrom = nil
+	}
+	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Target, o.plan.Returning), returningSlot(row, tid, hasTID))
 	if err != nil {
 		return err
 	}
@@ -215,15 +227,6 @@ func (o *mergeOp) mergeRows() error {
 	return o.merge()
 }
 
-// mergeTargetCondition is what ON asks of a target row, unless rows that do not
-// match are changed too.
-func mergeTargetCondition(p *optimizer.Merge) optimizer.Expr {
-	if p.Target.PartitionMethod == "" || slices.ContainsFunc(p.Clauses, func(c *optimizer.MergeWhenClause) bool { return !c.Matched && c.BySource }) {
-		return nil
-	}
-	return p.On
-}
-
 // merge is ExecMerge for all rows of the join.
 func (o *mergeOp) merge() error {
 	ctx, tbl := o.ctx, o.plan.Target
@@ -231,22 +234,28 @@ func (o *mergeOp) merge() error {
 	if err != nil {
 		return err
 	}
+	if tbl.PartitionMethod != "" {
+		// Transition tables of INSERT get the rows that UPDATE moves, too.
+		if o.route = newForeignRouter(ctx, tbl, "insert", o.plan.Returning, o.plan.OldNewAt, o.plan.ViewCheckQual); o.route != nil {
+			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
+		}
+	}
 	mr := &mergeRow{op: o}
 	o.updates = make([]*updateOp, len(o.plan.Clauses))
 	for i, c := range o.plan.Clauses {
 		o.when = append(o.when, c.Condition)
 		if c.Action == optimizer.MergeActionUpdate {
-			o.updates[i] = &updateOp{ctx: ctx, plan: o.plan.UpdateAction(c), updCols: o.updateColumns(), merge: mr}
+			o.updates[i] = &updateOp{ctx: ctx, plan: o.plan.UpdateAction(c), updCols: o.updateColumns(), merge: mr, foreignParts: foreignParts{route: o.route}}
 			if tbl.View == nil {
 				o.updates[i].prepare()
 			}
 		}
 	}
-	o.deletes = &deleteOp{ctx: ctx, plan: o.plan.DeleteAction(), merge: mr}
+	o.deletes = &deleteOp{ctx: ctx, plan: o.plan.DeleteAction(), merge: mr, foreignParts: foreignParts{route: o.route}}
 	if tbl.View != nil {
 		return o.mergeView(source)
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, o.plan.TargetCondition(), "")
 	if err != nil {
 		return err
 	}
@@ -333,8 +342,9 @@ func (o *mergeOp) finish(source []Row, matched []bool) error {
 			o.rowsAffected += u.rowsAffected
 		}
 	}
-	o.rowsAffected += o.deletes.rowsAffected
-	return nil
+	routed, err := o.route.finish()
+	o.rowsAffected += o.deletes.rowsAffected + routed
+	return err
 }
 
 // mergeView is merge for a view with INSTEAD OF triggers.
@@ -560,7 +570,20 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 			return err
 		}
 		o.rowsAffected++
-		return o.collectReturningRow(optimizer.MergeActionInsert, tbl, nil, newRow, src, storage.ItemPointer{}, storage.ItemPointer{})
+		return o.collectReturningRow(optimizer.MergeActionInsert, tbl, nil, newRow, src, storage.ItemPointer{}, storage.ItemPointer{}, true)
+	}
+
+	if o.route != nil {
+		leaf, err := o.route.foreignLeafFor(row)
+		if err != nil {
+			return err
+		}
+		if leaf != nil {
+			return o.route.insert(leaf, row, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0,
+				func(row Row, tid storage.ItemPointer, has bool) error {
+					return o.collectReturningRow(optimizer.MergeActionInsert, leaf, nil, row, src, tid, tid, has)
+				}))
+		}
 	}
 
 	// Partition routing: route the row to the correct leaf partition.
@@ -583,6 +606,10 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 
 	// BEFORE INSERT triggers (mirrors insertOp path). M0100-0005.
 	if len(insertTbl.Triggers) > 0 {
+		// The trigger may look for the rows before this one.
+		if err := o.route.flush(); err != nil {
+			return err
+		}
 		newRow, ok, err := fireTriggers(o.ctx, insertTbl, "before", "insert", nil, row)
 		if err != nil {
 			return err
@@ -640,7 +667,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 		return err
 	}
 	o.rowsAffected++
-	return o.collectReturningRow(optimizer.MergeActionInsert, insertTbl, nil, parentRow, src, ptr, ptr)
+	return o.collectReturningRow(optimizer.MergeActionInsert, insertTbl, nil, parentRow, src, ptr, ptr, true)
 }
 
 // mergedRow returns a new row that is the concatenation of target and source rows.
