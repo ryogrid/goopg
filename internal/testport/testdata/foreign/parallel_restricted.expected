@@ -233,3 +233,30 @@ explain (costs off) select string_agg(s, ',' order by v + 1) filter (where v > 1
          ->  Seq Scan on g
 (5 rows)
 
+-- the hashed side of a join
+set max_parallel_workers_per_gather = 2;
+SET
+create table h (id int, v int); insert into h select i, 0 from generate_series(1, 12) i;
+CREATE TABLE
+INSERT 0 12
+create table h2 (id int); insert into h2 select i from generate_series(1, 12) i;
+CREATE TABLE
+INSERT 0 12
+update h set v = h.id from h2 where h.id = h2.id and (exists (select from c) or h.id = h.id);
+UPDATE 12
+update h set v = v + 1 from h2 where h.id = h2.id and (h.id in (select id from c) or h.id = h.id);
+UPDATE 12
+delete from h using h2 where h.id = h2.id and (h.id = any (array(select id from c)) or h.id = h.id) and h.id > 9;
+DELETE 3
+select count(*) from h, h2 where h.id = h2.id and (exists (select from c) or h.id = h.id);
+ count 
+-------
+     9
+(1 row)
+
+select count(*), sum(v) from h join h2 on h.id = h2.id and r(h.v) + 1 > 0;
+ count | sum 
+-------+-----
+     9 |  54
+(1 row)
+

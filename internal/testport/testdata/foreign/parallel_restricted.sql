@@ -44,3 +44,12 @@ select array_agg(id order by 10 / d, id) filter (where d <> 0) from z group by i
 select array_agg(distinct 10 / d) filter (where d <> 0) from z;
 set max_parallel_workers_per_gather = 0;
 explain (costs off) select string_agg(s, ',' order by v + 1) filter (where v > 1) from g group by k;
+-- the hashed side of a join
+set max_parallel_workers_per_gather = 2;
+create table h (id int, v int); insert into h select i, 0 from generate_series(1, 12) i;
+create table h2 (id int); insert into h2 select i from generate_series(1, 12) i;
+update h set v = h.id from h2 where h.id = h2.id and (exists (select from c) or h.id = h.id);
+update h set v = v + 1 from h2 where h.id = h2.id and (h.id in (select id from c) or h.id = h.id);
+delete from h using h2 where h.id = h2.id and (h.id = any (array(select id from c)) or h.id = h.id) and h.id > 9;
+select count(*) from h, h2 where h.id = h2.id and (exists (select from c) or h.id = h.id);
+select count(*), sum(v) from h join h2 on h.id = h2.id and r(h.v) + 1 > 0;

@@ -2832,6 +2832,12 @@ func partialSubtreeExprsParallelSafe(n Node, cat catalog.Catalog) bool {
 	return safe
 }
 
+// PlanExprsParallelSafe is partialSubtreeExprsParallelSafe for the executor, which
+// divides the build side of a hash join itself.
+func PlanExprsParallelSafe(n Node, cat catalog.Catalog) bool {
+	return partialSubtreeExprsParallelSafe(n, cat)
+}
+
 // aggregateExprsParallelSafe is make_grouping_rel's test for what the workers of
 // a partial aggregation evaluate.
 func aggregateExprsParallelSafe(agg *Aggregate, cat catalog.Catalog) bool {
