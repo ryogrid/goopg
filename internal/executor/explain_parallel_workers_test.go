@@ -378,7 +378,8 @@ func TestExplainAnalyzeParallelWorkerLinesShape(t *testing.T) {
 		// appends — same precedent as ctx.HashJoinStats = nil in the
 		// spill-identity test).
 		ctx.GatherWorkerStats = nil
-		return runExplainOverChild(t, ctx, "EXPLAIN (ANALYZE, VERBOSE, TIMING OFF) "+scanSQL, gathered)
+		// A worker that finds no page left has no Buffers line.
+		return runExplainOverChild(t, ctx, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS OFF, TIMING OFF) "+scanSQL, gathered)
 	}
 
 	for runIdx := 0; runIdx < 2; runIdx++ {

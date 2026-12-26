@@ -2289,7 +2289,8 @@ func inputIsSetOp(n optimizer.Node) bool {
 const displayColumnSourceIdx int16 = -32768
 
 // joinOutputIsConcat reports whether out is exactly left ++ right (left only
-// for a semi/anti join), position by position, by column name and relation.
+// for a semi/anti join), position by position, by column name and relation. A column of
+// a subquery has no relation, and the join can have the name that a view gives it.
 func joinOutputIsConcat(out, left, right optimizer.Schema, leftOnly bool) bool {
 	want := len(left)
 	if !leftOnly {
@@ -2305,7 +2306,10 @@ func joinOutputIsConcat(out, left, right optimizer.Schema, leftOnly bool) bool {
 		} else {
 			src = right[i-len(left)]
 		}
-		if c.Name != src.Name || c.SourceTableIdx != src.SourceTableIdx {
+		if c.SourceTableIdx == 0 && c.Type.Name == src.Type.Name {
+			continue
+		}
+		if c.SourceTableIdx != src.SourceTableIdx || c.Name != src.Name {
 			return false
 		}
 	}
@@ -4759,14 +4763,21 @@ func nestLoopParamThroughOuter(x *optimizer.OuterColumnRef, reg *subPlanReg, use
 	// The chase, when the key's position holds its own column.
 	var chased optimizer.Expr
 	crossed := false
-	if out := anc.Output(); x.Index < len(out) && out[x.Index].Name == x.Name {
-		col := &optimizer.ColumnRef{Index: x.Index, Name: x.Name, Type: x.Type, SourceTableIdx: out[x.Index].SourceTableIdx}
+	// A view or a subquery gives its columns names of its own, and the row that they are
+	// read from can have those of the tables. The position counts if no name is found.
+	if out := anc.Output(); x.Index < len(out) {
+		c := out[x.Index]
+		col := &optimizer.ColumnRef{Index: x.Index, Name: c.Name, Type: x.Type, SourceTableIdx: c.SourceTableIdx}
 		prev := reg.chaseCrossedLevel
 		reg.chaseCrossedLevel = false
-		if c, ok := resolveKeySource(col, anc, reg); ok {
+		// The numbers of relations start again in each query level, so the name is that
+		// in the node that has the column.
+		if c, ok := resolveKeySourceAt(col, anc, reg, true); ok {
+			chased = c
+		} else if c, ok := resolveKeySource(col, anc, reg); ok && col.Name == x.Name {
 			chased = c
 		}
-		crossed = reg.chaseCrossedLevel
+		crossed = reg.chaseCrossedLevel && col.Name == x.Name
 		reg.chaseCrossedLevel = prev
 	}
 	text := func() (string, bool) {

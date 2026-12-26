@@ -1,0 +1,237 @@
+-- A condition with the value of a sublink moves into a view: its InitPlan stays with the
+-- query that the condition is written in. The columns of the view have names of their own.
+create table li(sk int, p numeric, d numeric); insert into li select i%2000, i, 0.1 from generate_series(1,20000) i;
+CREATE TABLE
+INSERT 0 20000
+create table su(sk int primary key, n text); insert into su select i, 's' from generate_series(0,1999) i;
+CREATE TABLE
+INSERT 0 2000
+analyze li; analyze su;
+ANALYZE
+ANALYZE
+create view r0 (sno, tot) as select sk, sum(p*(1-d)) from li group by sk;
+CREATE VIEW
+create view r1 (sno, pp) as select sk, p from li offset 0;
+CREATE VIEW
+create view r2 (sno, pp) as select distinct sk, d from li;
+CREATE VIEW
+create view r4 as select sno, tot from r0 union all select sno, tot * 2 from r0;
+CREATE VIEW
+set enable_hashjoin=off; set enable_mergejoin=off;
+SET
+SET
+-- TPC-H Q15
+explain (costs off) select su.sk, n, tot from su, r0 where su.sk = sno and tot = (select max(tot) from r0) order by su.sk;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Sort
+   Sort Key: su.sk
+   InitPlan 1
+     ->  Aggregate
+           ->  HashAggregate
+                 Group Key: li_1.sk
+                 ->  Seq Scan on li li_1
+   ->  Nested Loop
+         ->  HashAggregate
+               Group Key: li.sk
+               Filter: (sum((li.p * ('1'::numeric - li.d))) = (InitPlan 1).col1)
+               ->  Seq Scan on li
+         ->  Index Scan using su_pkey on su
+               Index Cond: (sk = li.sk)
+(14 rows)
+
+explain (costs off, verbose) select su.sk, n, tot from su, r0 where su.sk = sno and tot = (select max(tot) from r0) order by su.sk;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Sort
+   Output: su.sk, su.n, (sum((li.p * ('1'::numeric - li.d))))
+   Sort Key: su.sk
+   InitPlan 1
+     ->  Aggregate
+           Output: max((sum((li_1.p * ('1'::numeric - li_1.d)))))
+           ->  HashAggregate
+                 Output: li_1.sk, sum((li_1.p * ('1'::numeric - li_1.d)))
+                 Group Key: li_1.sk
+                 ->  Seq Scan on public.li li_1
+                       Output: li_1.sk, li_1.p, li_1.d
+   ->  Nested Loop
+         Output: su.sk, su.n, (sum((li.p * ('1'::numeric - li.d))))
+         Inner Unique: true
+         ->  HashAggregate
+               Output: li.sk, sum((li.p * ('1'::numeric - li.d)))
+               Group Key: li.sk
+               Filter: (sum((li.p * ('1'::numeric - li.d))) = (InitPlan 1).col1)
+               ->  Seq Scan on public.li
+                     Output: li.sk, li.p, li.d
+         ->  Index Scan using su_pkey on public.su
+               Output: su.sk, su.n
+               Index Cond: (su.sk = li.sk)
+(23 rows)
+
+select su.sk, n, tot from su, r0 where su.sk = sno and tot = (select max(tot) from r0) order by su.sk;
+ sk | n |   tot   
+----+---+---------
+  0 | s | 99000.0
+(1 row)
+
+explain (costs off) select * from r0 where tot = (select max(tot) from r0);
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ HashAggregate
+   Group Key: li.sk
+   Filter: (sum((li.p * ('1'::numeric - li.d))) = (InitPlan 1).col1)
+   InitPlan 1
+     ->  Aggregate
+           ->  HashAggregate
+                 Group Key: li_1.sk
+                 ->  Seq Scan on li li_1
+   ->  Seq Scan on li
+(9 rows)
+
+explain (costs off) select * from r0 a join r0 b using (sno) where sno = (select max(sk) from su);
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Nested Loop
+   InitPlan 2
+     ->  Result
+           InitPlan 1
+             ->  Limit
+                   ->  Index Only Scan Backward using su_pkey on su
+   ->  GroupAggregate
+         ->  Seq Scan on li
+               Filter: (sk = (InitPlan 2).col1)
+   ->  GroupAggregate
+         ->  Seq Scan on li li_1
+               Filter: (sk = (InitPlan 2).col1)
+(12 rows)
+
+select * from r0 a join r0 b using (sno) where sno = (select max(sk) from su);
+ sno  |   tot   |   tot   
+------+---------+---------
+ 1999 | 98991.0 | 98991.0
+(1 row)
+
+explain (costs off) select * from r0 where tot = any (array(select p from li where sk = 1));
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ HashAggregate
+   Group Key: li.sk
+   Filter: (sum((li.p * ('1'::numeric - li.d))) = ANY ((InitPlan 1).col1))
+   InitPlan 1
+     ->  Seq Scan on li li_1
+           Filter: (sk = 1)
+   ->  Seq Scan on li
+(7 rows)
+
+-- through the arms of a UNION ALL
+explain (costs off) select * from r4 where sno = (select max(sk) from li);
+                      QUERY PLAN                      
+------------------------------------------------------
+ Append
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on li li_2
+   ->  GroupAggregate
+         ->  Seq Scan on li
+               Filter: (sk = (InitPlan 1).col1)
+   ->  Subquery Scan on r0
+         ->  GroupAggregate
+               ->  Seq Scan on li li_1
+                     Filter: (sk = (InitPlan 1).col1)
+(11 rows)
+
+select count(*) from r4 join su on su.sk = r4.sno where sno > (select 1000);
+ count 
+-------
+  1998
+(1 row)
+
+-- through an EXCEPT, whose arms have InitPlans of their own
+explain (costs off) select * from (select sno from r0 where tot > (select 7.0) except select sk from su where sk = (select 8)) x where sno = (select 3);
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Subquery Scan on x
+   Filter: (x.sno = (InitPlan 1).col1)
+   InitPlan 1
+     ->  Result
+   ->  HashSetOp Except
+         ->  Subquery Scan on r0
+               InitPlan 2
+                 ->  Result
+               ->  HashAggregate
+                     Group Key: li.sk
+                     Filter: (sum((li.p * ('1'::numeric - li.d))) > (InitPlan 2).col1)
+                     ->  Seq Scan on li
+         ->  Index Only Scan using su_pkey on su
+               Index Cond: (sk = (InitPlan 3).col1)
+               InitPlan 3
+                 ->  Result
+(16 rows)
+
+-- the names of sort keys and parameters
+explain (costs off) select su.sk, n, tot from su, r0 where su.sk = sno order by su.sk desc, tot;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: su.sk DESC, (sum((li.p * ('1'::numeric - li.d))))
+   ->  Nested Loop
+         ->  HashAggregate
+               Group Key: li.sk
+               ->  Seq Scan on li
+         ->  Index Scan using su_pkey on su
+               Index Cond: (sk = li.sk)
+(8 rows)
+
+explain (costs off) select sno, n from su, r0 where su.sk = sno order by sno;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: li.sk
+   ->  Nested Loop
+         ->  HashAggregate
+               Group Key: li.sk
+               ->  Seq Scan on li
+         ->  Index Scan using su_pkey on su
+               Index Cond: (sk = li.sk)
+(8 rows)
+
+explain (costs off) select su.sk, n from su, r1 where su.sk = sno order by su.sk;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Sort
+   Sort Key: su.sk
+   ->  Nested Loop
+         ->  Seq Scan on li
+         ->  Memoize
+               Cache Key: li.sk
+               Cache Mode: logical
+               ->  Index Scan using su_pkey on su
+                     Index Cond: (sk = li.sk)
+(9 rows)
+
+explain (costs off) select su.sk, n from su, r2 where su.sk = sno order by su.sk;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: su.sk
+   ->  Nested Loop
+         ->  HashAggregate
+               Group Key: li.sk, li.d
+               ->  Seq Scan on li
+         ->  Index Scan using su_pkey on su
+               Index Cond: (sk = li.sk)
+(8 rows)
+
+explain (costs off) select su.sk, n, tot from su, (select sk as sno, sum(p) as tot from li group by sk) x where su.sk = sno order by su.sk;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: su.sk
+   ->  Nested Loop
+         ->  HashAggregate
+               Group Key: li.sk
+               ->  Seq Scan on li
+         ->  Index Scan using su_pkey on su
+               Index Cond: (sk = li.sk)
+(8 rows)
+
