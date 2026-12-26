@@ -177,6 +177,7 @@ package optimizer
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 
@@ -693,6 +694,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// A condition above an outer join that reads its nullable side is delayed:
 	// distribute_qual_to_rels puts the outer join into its required_relids.
 	var delayed []delayedCondition
+	var gates []delayedQual
 	places := qualPlaces{}
 	for _, c := range whereConjuncts {
 		if body, ok := ctx.pulledQualCtx[c]; ok {
@@ -703,6 +705,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for _, q := range onQuals {
 		for _, c := range splitAnd(q.pred) {
 			places.add(c, q.scope)
+			if gatesNullable(c, q, outerLinks, ctx.joinInfoList, spans) {
+				gates = append(gates, delayedQual{clause: c, relids: q.scope})
+				continue
+			}
 			if q.belowNullable != 0 {
 				rs, attributable := relidsWithSublinks(c, spans)
 				if !attributable || relsOverlap(rs, q.belowNullable) && sublinkReadsRow(c) {
@@ -734,7 +740,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	}
 	heldAbovePrefix = stays
 	delayed, belowFull, doneByFull := reconsiderFullJoins(delayed, outerLinks, spans)
-	var delayedQuals []delayedQual
+	delayedQuals := gates
 	for _, c := range delayed {
 		delayedQuals = append(delayedQuals, newDelayedQual(c, outerLinks, ctx.joinInfoList, spans))
 	}
@@ -818,7 +824,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// at or above its join, and the residual `Filter` above the whole
 		// tree is one of those places. Under a RIGHT link's nullable side it
 		// is not — see `innerOnQualsBelowNullableOK`.
-		if !innerOnQualsBelowNullableOK(onQuals, outerLinks, spans) {
+		if !innerOnQualsBelowNullableOK(onQuals, outerLinks, ctx.joinInfoList, spans) {
 			traceSeamDecline("inner-on-qual-under-nullable", nrels, nprefix)
 			return node, pred, false
 		}
@@ -1405,7 +1411,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
-		neededCols:      ctx.neededCols,
+		neededCols:      withConditionColumns(ctx.neededCols, conjuncts),
 		neededColsKnown: ctx.neededColsKnown,
 		// Take2 P4-01 Slice 3: the above-tree set, plus the pinned-spine
 		// gates and the correlated-statement gate. A non-empty outer spine
@@ -1779,6 +1785,28 @@ func heldNullable(c Expr, rs RelSet, lk outerChainLink, links []outerChainLink, 
 	return !(conjunctIsLocalEligible(c) && tableForCol(c, spans) >= 0) && !searchConsumes(c, spans)
 }
 
+// gatesNullable reports whether c, a condition of the inner join q, reads no relation
+// and has to be checked below an outer join that fills up q's relations with NULLs:
+// distribute_qual_to_rels gives it the relations of the join as its required_relids.
+// They must all be joined before the search performs the outer join.
+func gatesNullable(c Expr, q chainOnQual, links []outerChainLink, sjis []*SpecialJoinInfo, spans []leafSpan) bool {
+	if rs, ok := relidsWithSublinks(c, spans); !ok || rs != 0 || sublinkReadsRow(c) {
+		return false
+	}
+	below := false
+	for _, lk := range links {
+		if !relsSubset(q.scope, lk.nulls()) {
+			continue
+		}
+		sj := outerLinkSJInfo(lk, sjis)
+		if sj == nil || !relsSubset(q.scope, sj.MinLefthand|sj.MinRighthand) {
+			return false
+		}
+		below = true
+	}
+	return below
+}
+
 // innerOnQualsBelowNullableOK proves, per conjunct, that every INNER link's
 // `ON` qual lying under an admitted outer link's nullable side will be
 // evaluated BELOW that link — C-04b.
@@ -1810,7 +1838,7 @@ func heldNullable(c Expr, rs RelSet, lk outerChainLink, links []outerChainLink, 
 //
 // Only multi-leaf nullable sides are tested, so C-04a's shapes take exactly
 // the path they took before: a single-leaf nullable side holds no inner link.
-func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, spans []leafSpan) bool {
+func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, sjis []*SpecialJoinInfo, spans []leafSpan) bool {
 	var nullable RelSet
 	for _, lk := range links {
 		if rels := lk.nulls(); rels&(rels-1) != 0 {
@@ -1827,6 +1855,9 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 				// Unattributable: the seam cannot say which side it reads,
 				// so it cannot say the residual would be a safe place.
 				return false
+			}
+			if gatesNullable(c, q, links, sjis, spans) {
+				continue
 			}
 			if rs == 0 {
 				// It names no relation, so it would become a gate above the
@@ -3278,4 +3309,28 @@ func linkScopeHasColumns(lk outerChainLink, spans []leafSpan) bool {
 		}
 	}
 	return true
+}
+
+// withConditionColumns adds the columns that the conditions of the search read to
+// needed, the names that the statement reads. Those are the same except for the
+// value that the body of an IN gives, which has no name in the statement:
+// `IN (SELECT min(x) ...)`. A join above the one with the sublink may read it, in
+// a condition that comes from an equivalence class.
+func withConditionColumns(needed map[string]bool, conjuncts []Expr) map[string]bool {
+	if needed == nil {
+		return nil
+	}
+	copied := false
+	for _, c := range conjuncts {
+		visitColumnRefsByName(c, func(name string) {
+			if needed[name] {
+				return
+			}
+			if !copied {
+				needed, copied = maps.Clone(needed), true
+			}
+			needed[name] = true
+		})
+	}
+	return needed
 }

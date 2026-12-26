@@ -513,6 +513,7 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			return nil, fmt.Errorf("join search: FROM item %d has no leaf node", i)
 		}
 		rows := initialRelRows(leaf, relInfos[i])
+		relInfos[i].filteredRows = int64(rows) // examine_variable reads vardata->rel->rows
 		width := nodeTupleWidth(leaf)
 		rel := newRelOptInfo(RelSet(1)<<uint(i), rows, width)
 		// The column count the hash geometry is solved for, from the same

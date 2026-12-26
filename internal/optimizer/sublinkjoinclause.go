@@ -42,7 +42,7 @@ func lowerClauseSublinks(clauses []Expr, where bool, scans []Node, spans []leafS
 		if out == nil {
 			out = append([]Expr(nil), clauses...)
 		}
-		out[i] = keptExistsToAnyQual(cl)
+		out[i] = cl
 	}
 	if out == nil {
 		return clauses

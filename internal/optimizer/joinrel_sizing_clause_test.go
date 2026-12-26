@@ -32,7 +32,6 @@ func TestJoinRelIsSizedWithTheGeneratedClause(t *testing.T) {
 	conjuncts := []Expr{riEq(c[0], c[1]), riEq(c[1], c[2])}
 	conjuncts = append(conjuncts, inferTransitiveEqualities(conjuncts)...)
 	l := buildRestrictInfos(conjuncts, len(conjuncts)-2, cum)
-	l.ecReduce = true
 
 	s := jslCtx(t, 3)
 	s.clauses = l

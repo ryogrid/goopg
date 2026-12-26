@@ -414,6 +414,9 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 	// M0145-0029 follow-up: without this branch a never-ANALYZEd primary key
 	// fell to 1/200 (5000 rows of 1M), and once CREATE INDEX published the
 	// heap size the planner seq-scanned a point lookup PG index-scans.
+	if bothOfOneRelation(left, right, child) {
+		return defaultEqSelectivity
+	}
 	if sel, ok := uniqueEqSelectivity(left, right, child); ok {
 		return sel
 	}
@@ -426,9 +429,6 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 		// old default (defaultEqSelectivity), so the delegation is
 		// bit-identical where there are no statistics and
 		// stats-driven where there are.
-		if bothOfOneRelation(left, right, child) {
-			return defaultEqSelectivity
-		}
 		if cr, isCol := left.(*ColumnRef); isCol {
 			return varEqNonConstSelectivity(columnStatsForChild(cr.Index, child), columnRawRowsForChild(cr.Index, child))
 		} else if cr, isCol := right.(*ColumnRef); isCol {
@@ -444,8 +444,7 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 // sides, for which eqsel gives DEFAULT_EQ_SEL: no side is free of the relation
 // (get_restriction_variable).
 func bothOfOneRelation(left, right Expr, child Node) bool {
-	lcols, _ := groupVarsOfExpr(left)
-	rcols, _ := groupVarsOfExpr(right)
+	lcols, rcols := varsWithSublinks(left), varsWithSublinks(right)
 	for _, l := range lcols {
 		lb, ok := resolveBaseColumn(l.Index, child)
 		if !ok {
@@ -458,6 +457,25 @@ func bothOfOneRelation(left, right Expr, child Node) bool {
 		}
 	}
 	return false
+}
+
+// varsWithSublinks lists the columns that e reads, those of its correlated sublinks
+// included: they are arguments of the SubPlan for pull_varnos.
+func varsWithSublinks(e Expr) []*ColumnRef {
+	out, _ := groupVarsOfExpr(e)
+	walkSameScopeExprs(e, func(x Expr) {
+		h := handleFor(x)
+		if h == nil {
+			return
+		}
+		outerRefEscapes(x, 0, func(o *OuterColumnRef, depth int) bool {
+			if o.Level == depth && o.Index >= h.pad {
+				out = append(out, &ColumnRef{pos: o.pos, Index: o.Index - h.pad, Name: o.Name, Type: o.Type})
+			}
+			return false
+		})
+	})
+	return out
 }
 
 // isBpcharTypeName reports whether typeName is in PG's bpchar family —
