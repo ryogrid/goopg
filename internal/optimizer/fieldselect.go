@@ -268,7 +268,9 @@ func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool
 	}
 	r := fc.Routine(cat)
 	if r == nil {
-		return nil, false
+		if r = catalog.BuiltinSRFRoutine(fc.Name); r == nil {
+			return nil, false
+		}
 	}
 	var fields []compositeField
 	for i, t := range r.ArgTypes {

@@ -220,7 +220,8 @@ func isTuplestoreScanNode(n Node) bool {
 // runs the function to completion into a tuplestore on the first pass.
 func isFunctionScanNode(n Node) bool {
 	switch n.(type) {
-	case *ScalarFuncScan, *RowsFrom, *GenerateSeries:
+	case *ScalarFuncScan, *RowsFrom, *GenerateSeries, *GenerateSubscripts, *FromUnnest, *UserSrfScan,
+		*FromRegexpMatches, *FromRegexpSplitToTable:
 		return true
 	}
 	return false

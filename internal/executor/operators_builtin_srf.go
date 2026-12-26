@@ -1,7 +1,6 @@
 package executor
 
-// operators_builtin_srf.go — the executor side of optimizer.BuiltinSRFScan:
-// built-in table functions that evaluate their arguments once per scan and
+// operators_builtin_srf.go — the built-in table functions that evaluate their arguments once per scan and
 // produce all rows from a callback. Holds genfile.c's pg_ls_dir and
 // pg_stat_file (M0149-0016c; recovery/t/009_twophase.pl lists pg_subtrans/
 // with them).
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -86,62 +84,23 @@ func pgTimezoneNames(_ *Context, _ []Datum) ([]Row, error) {
 	return rows, nil
 }
 
-// builtinSRFNotStrict names the functions whose NULL arguments are
-// meaningful (proisstrict = false): the slot-changes functions take NULL
-// upto_lsn / upto_nchanges for "no limit", pg_stat_get_activity a NULL pid for
-// all backends.
-var builtinSRFNotStrict = map[string]bool{
-	"pg_logical_slot_get_binary_changes":  true,
-	"pg_logical_slot_peek_binary_changes": true,
-	"pg_logical_slot_get_changes":         true,
-	"pg_logical_slot_peek_changes":        true,
-	"pg_stat_get_activity":                true,
-}
-
-type builtinSRFScanOp struct {
-	plan *optimizer.BuiltinSRFScan
-	rows []Row
-	idx  int
-}
-
-func newBuiltinSRFScanOp(p *optimizer.BuiltinSRFScan) *builtinSRFScanOp {
-	return &builtinSRFScanOp{plan: p}
-}
-
-func (o *builtinSRFScanOp) Schema() optimizer.Schema { return o.plan.Output() }
-
-func (o *builtinSRFScanOp) Open(ctx *Context) error {
-	o.rows, o.idx = nil, 0
-	fn, ok := builtinSRFFuncs[o.plan.Func]
+// builtinSRFRows calls the function name; nil for a NULL argument of a strict one.
+func builtinSRFRows(ctx *Context, name string, args []Datum) ([]Row, error) {
+	fn, ok := builtinSRFFuncs[name]
 	if !ok {
-		return &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", o.plan.Func)}
+		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
 	}
-	if err := checkBuiltinExecute(ctx, o.plan.Func, len(o.plan.Args)); err != nil {
-		return err
+	if err := checkBuiltinExecute(ctx, name, len(args)); err != nil {
+		return nil, err
 	}
-	// Correlated arguments see the current lateral outer row, as in
-	// fromRegexpSplitToTableOp.Open.
-	var outerRow Row
-	if len(ctx.OuterRows) > 0 {
-		outerRow = ctx.OuterRows[len(ctx.OuterRows)-1]
-	}
-	args := make([]Datum, len(o.plan.Args))
-	for i, e := range o.plan.Args {
-		d, err := evalExpr(e, outerRow, ctx)
-		if err != nil {
-			return err
+	if cols, _ := catalog.LookupBuiltinSRFColumns(name); !cols.NotStrict {
+		for _, d := range args {
+			if d.IsNull() {
+				return nil, nil
+			}
 		}
-		if d.IsNull() && !builtinSRFNotStrict[o.plan.Func] {
-			return nil // every genfile.c function is strict
-		}
-		args[i] = d
 	}
-	rows, err := fn(ctx, args)
-	if err != nil {
-		return err
-	}
-	o.rows = rows
-	return nil
+	return fn(ctx, args)
 }
 
 // builtinSRFSetofValues runs a built-in table function called in a select
@@ -150,19 +109,7 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 // for a multi-column result. A NULL argument of a strict function yields
 // no rows. M0149-0035a.
 func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, error) {
-	fn, ok := builtinSRFFuncs[name]
-	if !ok {
-		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
-	}
-	if err := checkBuiltinExecute(ctx, name, len(args)); err != nil {
-		return nil, err
-	}
-	for _, d := range args {
-		if d.IsNull() && !builtinSRFNotStrict[name] {
-			return nil, nil
-		}
-	}
-	rows, err := fn(ctx, args)
+	rows, err := builtinSRFRows(ctx, name, args)
 	if err != nil {
 		return nil, err
 	}
@@ -176,17 +123,6 @@ func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, er
 	}
 	return vals, nil
 }
-
-func (o *builtinSRFScanOp) Next() (TupleSlot, error) {
-	if o.idx >= len(o.rows) {
-		return nil, EOF
-	}
-	row := o.rows[o.idx]
-	o.idx++
-	return SlotFromRow(nil, row), nil
-}
-
-func (o *builtinSRFScanOp) Close() error { return nil }
 
 // genfileSessionIsSuperuser approximates has_privs_of_role(GetUserId(),
 // ROLE_PG_READ_SERVER_FILES) by the superuser case: goopg keeps an empty

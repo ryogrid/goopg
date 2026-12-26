@@ -84,7 +84,7 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 		schema = append(schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: sourceIdx})
 	}
 	var node Node
-	if r.ReturnsSet {
+	if r.ReturnsSet || r.OID == 0 && r.Language == "internal" {
 		node = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: bound.args, Alias: alias, schema: schema, Row: catalog.RoutineReturnsRow(cat, r)}
 	} else {
 		// One call and one row, a row of NULLs for a NULL result

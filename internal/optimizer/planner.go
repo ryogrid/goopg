@@ -8010,15 +8010,7 @@ func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
 	if name == "pg_ls_dir" && len(fc.Args) == 2 {
 		return nil
 	}
-	cols, ok := catalog.LookupBuiltinSRFColumns(name)
-	if !ok {
-		return nil
-	}
-	ret := catalog.Type{Name: "record"}
-	if len(cols.Types) == 1 {
-		ret = catalog.Type{Name: cols.Types[0]}
-	}
-	return &catalog.Routine{Name: name, Language: "internal", ReturnsSet: true, ReturnType: ret}
+	return catalog.BuiltinSRFRoutine(name)
 }
 
 // isNestedSRFName reports whether fname is a built-in set-returning function
@@ -8225,7 +8217,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			regexpMatchesEntries = append(regexpMatchesEntries, e)
 			continue
 		}
-		// A built-in table function planned as a BuiltinSRFScan in FROM
+		// A built-in table function
 		// (pg_ls_dir, pg_stat_file, pg_logical_slot_*_changes) may also be
 		// called in the select list: one row per result row, the value
 		// itself for a SETOF scalar and the record for a multi-column
@@ -8288,8 +8280,12 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// nestedUserSRF is the SETOF sql/plpgsql routine a resolved call names, or
 	// nil — the routines the bare-target scan above expands as UserSrfCols.
 	nestedUserSRF := func(fc *FuncCall) *catalog.Routine {
-		if r := fc.Routine(cat); r != nil && expandsAsUserSRF(r) {
+		r := fc.Routine(cat)
+		switch {
+		case r != nil && expandsAsUserSRF(r):
 			return r
+		case r == nil && IsBuiltinSRF(fc.Name):
+			return catalog.BuiltinSRFRoutine(fc.Name)
 		}
 		return nil
 	}
