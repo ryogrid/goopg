@@ -634,6 +634,9 @@ func hasInvalidLiteral(on parser.Expr, tables map[string]*catalog.Table, cat cat
 	var tbls []*catalog.Table
 	var aliases []string
 	for alias, t := range tables {
+		if alias == mergedColumnsKey || t == nil {
+			continue
+		}
 		tbls, aliases = append(tbls, t), append(aliases, alias)
 	}
 	_, err := ResolveExprOver(on, cat, "JOIN/ON", tbls, aliases)
