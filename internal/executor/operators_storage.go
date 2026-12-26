@@ -132,8 +132,14 @@ func registerWFGAndCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 
 // wfgReaches reports whether from is, or waits for, to. Called with wfgMu held.
 func wfgReaches(from, to storage.TransactionID) bool {
-	seen := map[storage.TransactionID]bool{}
-	todo := []storage.TransactionID{from}
+	return wfgReachesPast([]storage.TransactionID{from}, to, storage.InvalidTransactionID)
+}
+
+// wfgReachesPast is wfgReaches for several transactions, on ways that do not lead
+// through past.
+func wfgReachesPast(from []storage.TransactionID, to, past storage.TransactionID) bool {
+	seen := map[storage.TransactionID]bool{past: true}
+	todo := from
 	for len(todo) > 0 {
 		cur := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
@@ -144,21 +150,27 @@ func wfgReaches(from, to storage.TransactionID) bool {
 			continue
 		}
 		seen[cur] = true
-		if next, ok := waitForGraph[cur]; ok {
-			todo = append(todo, next)
-		} else if blockers, ok := relLockWaits[cur]; ok {
-			todo = append(todo, blockers()...)
-		} else if resolve, ok := tupleLockWaits[cur]; ok {
-			todo = append(todo, resolve()...)
-		} else if resolve, ok := wfgPseudo[cur]; ok {
-			// A pseudo node (a logical-replication leader apply worker,
-			// whose "wait" is on whatever its current transaction or the
-			// parallel worker it is finishing waits for) resolves its edge
-			// on demand. M0149-0063c.
-			todo = append(todo, resolve())
-		}
+		todo = append(todo, wfgBlockers(cur)...)
 	}
 	return false
+}
+
+// wfgBlockers has the transactions that cur waits for. Called with wfgMu held.
+func wfgBlockers(cur storage.TransactionID) []storage.TransactionID {
+	if next, ok := waitForGraph[cur]; ok {
+		return []storage.TransactionID{next}
+	} else if blockers, ok := relLockWaits[cur]; ok {
+		return blockers()
+	} else if resolve, ok := tupleLockWaits[cur]; ok {
+		return resolve()
+	} else if resolve, ok := wfgPseudo[cur]; ok {
+		// A pseudo node (a logical-replication leader apply worker,
+		// whose "wait" is on whatever its current transaction or the
+		// parallel worker it is finishing waits for) resolves its edge
+		// on demand. M0149-0063c.
+		return []storage.TransactionID{resolve()}
+	}
+	return nil
 }
 
 // registerTupleLockWait is registerWFGAndCheckCycle for the wait for a tuple
@@ -186,22 +198,18 @@ func deregisterTupleLockWait(myXID storage.TransactionID) {
 // forwarding a stream commit to its parallel worker): the blocker's own edge
 // back to myXID is not a wait that will persist, so it does not count as a
 // cycle. M0149-0063c.
+//
+// The edges of blockingXID are read once: it can begin to wait for myXID at any
+// time, a leader even without wfgMu, and must not be found to wait for it later.
 func registerWFGFeedingCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	wfgMu.Lock()
-	back, ok := waitForGraph[blockingXID]
-	if !ok {
-		if resolve, pok := wfgPseudo[blockingXID]; pok {
-			back, ok = resolve(), true
-		}
+	defer wfgMu.Unlock()
+	next := slices.DeleteFunc(slices.Clone(wfgBlockers(blockingXID)), func(x storage.TransactionID) bool { return x == myXID })
+	if wfgReachesPast(next, myXID, blockingXID) {
+		return true
 	}
-	wfgMu.Unlock()
-	if ok && back == myXID {
-		wfgMu.Lock()
-		waitForGraph[myXID] = blockingXID
-		wfgMu.Unlock()
-		return false
-	}
-	return registerWFGAndCheckCycle(myXID, blockingXID)
+	waitForGraph[myXID] = blockingXID
+	return false
 }
 
 // wfgPseudo maps a pseudo wait-for-graph node to its edge resolver (called
