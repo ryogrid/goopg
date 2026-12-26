@@ -8559,6 +8559,7 @@ func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Ro
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
+	reg.cte.markNeverExecuted(stats)
 	reg.reservePGPlanIDs(n)
 	reg.rel = newExplainNamesOf(n, rtableSize, opts.Verbose, reg.planID)
 	reg.root = n

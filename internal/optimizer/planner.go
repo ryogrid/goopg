@@ -2607,9 +2607,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					// the reason stated there: PG emits no scan under a
 					// false One-Time Filter.
 					scanSchema := node.Output()
+					scan := node
 					node = &Result{pos: s.Where.Pos(), Targets: identityResultTargets(scanSchema),
 						OneTimeFilter: &BooleanConst{pos: s.Where.Pos(), Value: false},
 						Child:         nil, schema: scanSchema}
+					keepDroppedCTEs(node, scan)
 					reduced = true
 				case rewritten == nil:
 					// Every conjunct was always-true: the bare scan, no
