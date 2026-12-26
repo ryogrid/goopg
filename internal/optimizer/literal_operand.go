@@ -97,7 +97,7 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 			newLiteralTyper(cat).byteaWithText(l, r)
 			return nil
 		}
-		return checkTextOperand(cat, pos, op, *l, *r)
+		return checkOperandTypes(cat, pos, op, *l, *r)
 	}
 	if !left {
 		lit, other = r, *l
@@ -272,6 +272,8 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 	op := parser.OpEq.String()
 	if in.AnyOp != 0 {
 		op = in.AnyOp.String()
+	} else if in.Negated || in.NotEqualAny {
+		op = parser.OpNe.String()
 	}
 	if in.Quantified && !in.SplicedArray {
 		lit := openLiteral(in.List[0])
@@ -313,7 +315,7 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 				}
 			}
 			// An ARRAY of literals only is a text[].
-			return checkTextOperand(cat, in.pos, op, in.Operand, &StringConst{pos: in.List[0].Pos(), Type: catalog.Type{Name: "text"}})
+			return checkOperandTypes(cat, in.pos, op, in.Operand, &StringConst{pos: in.List[0].Pos(), Type: catalog.Type{Name: "text"}})
 		}
 		for i := range in.List {
 			if err := t.coerce(&in.List[i], common); err != nil {
@@ -466,6 +468,11 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 		es[i] = *r
 	}
 	typ := t.commonType(es)
+	if typ == 0 && !slices.ContainsFunc(es, func(e Expr) bool { return openLiteral(e) == nil && !t.knows(e) }) {
+		if _, _, _, err := selectCommonType("CASE", es); err != nil {
+			return err
+		}
+	}
 	if typ == 0 || t.c.GetBaseType(typ) != typ {
 		return nil
 	}
@@ -596,34 +603,70 @@ func hasNoComparison(op string, t catalog.Type) bool {
 	return false
 }
 
-// checkTextOperand looks up the operator of a text and a value of another type,
-// which the analyzer takes for a literal: there is none.
-func checkTextOperand(cat catalog.Catalog, pos int, op string, l, r Expr) error {
-	if !isTextValue(l) && !isTextValue(r) {
-		return nil
-	}
+// checkOperandTypes looks up the comparison of two different types, unless both are
+// numbers: the analyzer does that only for the columns of tables in WHERE.
+func checkOperandTypes(cat catalog.Catalog, pos int, op string, l, r Expr) error {
 	switch op {
 	case "=", "<>", "<", "<=", ">", ">=":
 	default:
 		return nil
 	}
 	t := newLiteralTyper(cat)
-	for _, e := range []Expr{l, r} {
-		if isTextValue(e) {
-			continue
-		}
-		_, outer := e.(*OuterColumnRef)
-		_, boolean := e.(*BooleanConst)
-		_, cast := e.(*CastExpr)
-		if !isConditionLeaf(e) && !outer && !boolean && !cast {
-			return nil // the type may be a guess
-		}
-		info := t.c.Type(t.c.GetBaseType(t.operandType(e)))
-		if info == nil || !strings.ContainsRune("NBDTEUI", rune(info.Category)) {
+	if !t.knows(l) || !t.knows(r) {
+		return nil
+	}
+	lt, rt := t.c.GetBaseType(t.operandType(l)), t.c.GetBaseType(t.operandType(r))
+	if lt == rt || isNumber(lt) && isNumber(rt) {
+		return nil
+	}
+	for _, oid := range []uint32{lt, rt} {
+		if info := t.c.Type(oid); info == nil || !strings.ContainsRune("NBDTEUISVZ", rune(info.Category)) {
 			return nil
 		}
 	}
 	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op}, l, r)
+}
+
+// knows says that the type of e, which is not a literal, is not a guess.
+func (t literalTyper) knows(e Expr) (known bool) {
+	if isTextValue(e) || isConditionLeaf(e) {
+		return true
+	}
+	_, outer := e.(*OuterColumnRef)
+	_, boolean := e.(*BooleanConst)
+	_, typed := e.(*TypedStringLit)
+	_, cast := e.(*CastExpr)
+	x, call := e.(*FuncCall)
+	op, binary := e.(*BinaryOp)
+	if minus, ok := e.(*UnaryOp); ok {
+		return t.knows(minus.Operand)
+	}
+	if binary && (!t.knows(op.Left) || !t.knows(op.Right)) {
+		return false
+	}
+	if call || binary {
+		defer func() {
+			if p := recover(); p != nil {
+				if _, ok := p.(parsefunc.Unresolved); !ok {
+					panic(p)
+				}
+			}
+		}()
+		return binary && t.expr(op) != 0 || call && t.call(x) != 0
+	}
+	if x, ok := e.(*SubqueryExpr); ok {
+		p, ok := x.Plan.(*Project)
+		return ok && len(p.Targets) == 1 && openLiteral(p.Targets[0]) == nil && t.knows(p.Targets[0])
+	}
+	return outer || boolean || typed || cast
+}
+
+func isNumber(oid uint32) bool {
+	switch oid {
+	case parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID, parsefunc.Float4OID, parsefunc.Float8OID, parsefunc.NumericOID:
+		return true
+	}
+	return false
 }
 
 // isTextValue says that e is a text and not a literal.

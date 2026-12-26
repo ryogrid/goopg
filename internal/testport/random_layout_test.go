@@ -252,6 +252,9 @@ func (m *layoutMaker) wrapped(sql string) string {
 }
 
 func prepared(sql string) string {
+	if strings.Contains(sql, "insert") { // the ids have to stay unique
+		return "deallocate all; prepare qp as " + sql + "; execute qp"
+	}
 	return "deallocate all; prepare qp as " + sql + "; execute qp; execute qp"
 }
 
