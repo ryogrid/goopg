@@ -372,3 +372,8 @@ also cancels what follows the COMMIT in the same message or procedure (P17-153).
 **Tests.** `TestPort_CommitWaitsForSyncStandby` (PG 18.3 runs the same
 statements), `TestPort_RemoteApplyIsVisibleOnStandby` (goopg and PG on either
 side), `TestCommitRecordAsksForApplyFeedback`.
+Two older tests had relied on the defect. `TestE2E_PhysicalReplicationSync`
+created its table before the synchronous standby existed, which now waits for
+ever, as in PostgreSQL; it uses `synchronous_commit = local` there.
+`TestPort_Recovery009Twophase` read the standby right after a commit that waits
+only for the flush; it waits for the replay first.
