@@ -616,6 +616,13 @@ type CaseExpr struct {
 	// outer join that can replace it by NULL, a PlaceHolderVar. The one WHEN tells
 	// whether the row of the subquery is there; THEN is E.
 	PlaceHolder bool
+	// Tests marks a CASE x WHEN whose operator = a user made for one of the values.
+	// Each When is the whole condition then. In it and in the results a CaseTestExpr
+	// is the value of Operand, which is evaluated once.
+	Tests bool
+	// Second stores that value for the CaseTestExpr that are Second. A CASE within
+	// the results of another one can so read the operands of both.
+	Second bool
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
@@ -877,8 +884,14 @@ type CastExpr struct {
 	Subtracted bool
 }
 
-// CaseTestExpr stands for the element that CastExpr.Elem converts.
-type CaseTestExpr struct{ Type catalog.Type }
+// CaseTestExpr stands for the element that CastExpr.Elem converts, or for the operand of
+// a CaseExpr with Tests.
+type CaseTestExpr struct {
+	Type catalog.Type
+	// TypeOID is the type where Type does not tell it, a domain, else 0.
+	TypeOID uint32
+	Second  bool
+}
 
 func (*CaseTestExpr) Pos() int  { return 0 }
 func (*CaseTestExpr) exprNode() {}

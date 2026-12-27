@@ -1,0 +1,402 @@
+-- CASE, NULLIF and IS DISTINCT FROM with operators = of domains and rows: NULLs, literals, constants, plans
+\set VERBOSITY terse
+set client_min_messages=warning; create schema rn; set search_path=rn; create type comp as (a int, b int); 
+SET
+CREATE SCHEMA
+SET
+CREATE TYPE
+create function mkcomp(int, int) returns comp as 'begin raise warning ''call''; return row($1, $2)::comp; end' language plpgsql volatile;
+CREATE FUNCTION
+create function comp_eq(comp, comp) returns boolean as 'begin raise warning ''eq % %'', $1, $2; return true; end' language plpgsql;
+CREATE FUNCTION
+create operator = (procedure = comp_eq, leftarg = comp, rightarg = comp);
+CREATE OPERATOR
+select nullif(null::comp, mkcomp(1,2));
+ nullif 
+--------
+ 
+(1 row)
+
+select nullif(mkcomp(1,2), null);
+WARNING:  call
+ nullif 
+--------
+ (1,2)
+(1 row)
+
+select nullif(mkcomp(1,2), null::comp);
+WARNING:  call
+ nullif 
+--------
+ (1,2)
+(1 row)
+
+select nullif(mkcomp(null,null), mkcomp(null,null));
+WARNING:  call
+WARNING:  call
+WARNING:  eq (,) (,)
+ nullif 
+--------
+ 
+(1 row)
+
+select case null::comp when mkcomp(1,2) then 'x' else 'y' end, case mkcomp(1,2) when null then 'x' else 'y' end;
+WARNING:  call
+WARNING:  eq <NULL> (1,2)
+WARNING:  call
+WARNING:  eq (1,2) <NULL>
+ case | case 
+------+------
+ x    | x
+(1 row)
+
+select null::comp is distinct from mkcomp(1,2), mkcomp(1,2) is distinct from null::comp;
+WARNING:  call
+WARNING:  call
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+drop schema rn cascade;
+DROP SCHEMA
+set client_min_messages=warning; create schema rn; set search_path=rn; create domain fd as text; create function fe(fd,fd) returns boolean as 'select lower($1::text) = lower($2::text)' language sql; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+SET
+CREATE SCHEMA
+SET
+CREATE DOMAIN
+CREATE FUNCTION
+CREATE OPERATOR
+select case 'a' when 'A'::fd then 1 when 'a' then 2 end, case null when 'a'::fd then 1 else 2 end, nullif('a', 'A'::fd), 'a' is distinct from 'A'::fd, case 'A'::fd when 'a' then 1 end;
+ case | case | nullif | ?column? | case 
+------+------+--------+----------+------
+    2 |    2 |        | f        |    1
+(1 row)
+
+select nullif('A'::fd, 'a') x, pg_typeof(nullif('A'::fd, 'a')), pg_typeof(nullif('A'::text::fd, 'b'));
+ x | pg_typeof | pg_typeof 
+---+-----------+-----------
+   | fd        | fd
+(1 row)
+
+select nullif('A'::fd, 'a'), nullif(x, 'a'), nullif(x, 'b') from (values ('A'::fd),(null::fd)) v(x);
+ nullif | nullif | nullif 
+--------+--------+--------
+        |        | A
+        |        | 
+(2 rows)
+
+drop schema rn cascade;
+DROP SCHEMA
+set client_min_messages=warning;
+SET
+create schema rn; set search_path=rn; create domain fd as text; 
+CREATE SCHEMA
+SET
+CREATE DOMAIN
+create function f1(fd,fd) returns boolean as 'begin raise notice ''f1 % %'', $1, $2; return lower($1::text) = lower($2::text); end' language plpgsql immutable;create function f2(fd,fd) returns boolean as 'select lower($1::text) = lower($2::text)' language sql;
+CREATE FUNCTION
+CREATE FUNCTION
+create operator = (procedure = f1, leftarg = fd, rightarg = fd);
+CREATE OPERATOR
+create table l (id int, f fd); insert into l values (1,'a'),(2,'B'),(3,null);
+CREATE TABLE
+INSERT 0 3
+select id, case f when 'A'::fd then 1 end from l;
+ id | case 
+----+------
+  1 |    1
+  2 |     
+  3 |     
+(3 rows)
+
+drop operator =(fd,fd);create operator = (procedure = f2, leftarg = fd, rightarg = fd);
+DROP OPERATOR
+CREATE OPERATOR
+select id, case f when 'A'::fd then 1 end from l;
+ id | case 
+----+------
+  1 |    1
+  2 |     
+  3 |     
+(3 rows)
+
+select id, case f::text::fd when 'A'::fd then 1 end from l;
+ id | case 
+----+------
+  1 |    1
+  2 |     
+  3 |     
+(3 rows)
+
+drop schema rn cascade;
+DROP SCHEMA
+create schema rn; set search_path=rn; create domain fd as text; create domain fi as int; create domain fa as int[]; create domain fc as varchar(3); create domain fd2 as fd;
+CREATE SCHEMA
+SET
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+create function e1(fd,fd) returns boolean as 'select lower($1::text) = lower($2::text)' language sql; create function e2(fi,fi) returns boolean as 'select $1 % 10 = $2 % 10' language sql; create function e3(fa,fa) returns boolean as 'select $1[1] = $2[1]' language sql; create function e4(fc,fc) returns boolean as 'select lower($1::text) = lower($2::text)' language sql;
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+create operator = (procedure = e1, leftarg = fd, rightarg = fd); create operator = (procedure = e2, leftarg = fi, rightarg = fi); create operator = (procedure = e3, leftarg = fa, rightarg = fa); create operator = (procedure = e4, leftarg = fc, rightarg = fc);
+CREATE OPERATOR
+CREATE OPERATOR
+CREATE OPERATOR
+CREATE OPERATOR
+create table l (id int, f fd, i fi, a fa, c fc, d fd2, cc char(4)); insert into l values (1,'a',11,'{1,2}','x','a','a'),(2,'B',2,'{2,3}','Y','B','b'),(3,null,null,null,null,null,null);
+CREATE TABLE
+INSERT 0 3
+select id, case f when 'A'::fd then 1 end k1, case i when 1::fi then 1 when 2 then 2 end k2, case a when '{1,9}'::fa then 1 end k3, case c when 'X'::fc then 1 when 'Y' then 2 end k4, case d when 'A'::fd2 then 1 when 'B' then 2 end k5 from l order by 1;
+ id | k1 | k2 | k3 | k4 | k5 
+----+----+----+----+----+----
+  1 |  1 |  1 |  1 |  1 |   
+  2 |    |  2 |    |  2 |  2
+  3 |    |    |    |    |   
+(3 rows)
+
+select id, nullif(f, 'A'::fd), nullif(i, 1::fi), nullif(a, '{1,9}'::fa), nullif(c, 'X'::fc), nullif(d, 'A'::fd2) from l order by 1;
+ id | nullif | nullif | nullif | nullif | nullif 
+----+--------+--------+--------+--------+--------
+  1 |        |        |        |        | a
+  2 | B      |      2 | {2,3}  | Y      | B
+  3 |        |        |        |        | 
+(3 rows)
+
+select id, f is distinct from 'A'::fd, i is distinct from 1::fi, a is not distinct from '{1,9}'::fa, c is distinct from 'X'::fc, d is not distinct from 'A'::fd2 from l order by 1;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------
+  1 | f        | f        | t        | f        | f
+  2 | t        | t        | f        | t        | f
+  3 | t        | t        | f        | t        | f
+(3 rows)
+
+select id, (select case l.f when 'A'::fd then l.id end), (select max(case x.i when l.i then x.id end) from l x) from l order by 1;
+ id | case | max 
+----+------+-----
+  1 |    1 |   1
+  2 |      |   2
+  3 |      |    
+(3 rows)
+
+select x.id, y.id from l x join l y on nullif(x.i, y.i) is null and x.f is not distinct from y.f order by 1, 2;
+ id | id 
+----+----
+  1 |  1
+  2 |  2
+  3 |  3
+(3 rows)
+
+select case f when 'A'::fd then 'a' else f end k, count(*), max(i) from l group by case f when 'A'::fd then 'a' else f end having case max(i) when 1::fi then false else true end order by 1;
+ k | count | max 
+---+-------+-----
+ B |     1 |   2
+ a |     1 |  11
+   |     1 |    
+(3 rows)
+
+select id, case cc when 'a' then 1 when 'b'::bpchar then 2 end from l order by 1;
+ id | case 
+----+------
+  1 |    1
+  2 |    2
+  3 |     
+(3 rows)
+
+insert into l select 4, 'q', 5, '{4}', 'q', 'q', 'q'; update l set id = case f when 'Q'::fd then 40 else id end, i = nullif(i, 5::fi) where case f when 'Q'::fd then true end returning id, i;
+INSERT 0 1
+ id | i 
+----+---
+ 40 |  
+(1 row)
+
+UPDATE 1
+alter table l add check (case f when 'zz'::fd then false else true end); insert into l values (9, 'ZZ');
+ALTER TABLE
+ERROR:  new row for relation "l" violates check constraint "l_f_check"
+select id from l where case f when 'A'::fd then 1 else 2 end = 1;
+ id 
+----
+  1
+(1 row)
+
+drop schema rn cascade;
+DROP SCHEMA
+create schema rn; set search_path=rn; create domain fd as text; create function fe(fd,fd) returns boolean as 'select lower($1::text) = lower($2::text)' language sql immutable; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+CREATE SCHEMA
+SET
+CREATE DOMAIN
+CREATE FUNCTION
+CREATE OPERATOR
+create table l (id int, f fd); insert into l values (1,'a'),(2,'B'),(3,null);
+CREATE TABLE
+INSERT 0 3
+select id, case f when 'A'::fd then true end, case f when 'A'::fd then 1 end, case f when 'A'::fd then 1 else 2 end from l;
+ id | case | case | case 
+----+------+------+------
+  1 | t    |    1 |    1
+  2 |      |      |    2
+  3 |      |      |    2
+(3 rows)
+
+select id from l where case f when 'A'::fd then true end;
+ id 
+----
+  1
+(1 row)
+
+select id from l where case f when 'A'::fd then true else false end;
+ id 
+----
+  1
+(1 row)
+
+select id from l where case f when 'A'::fd then 1 end = 1;
+ id 
+----
+  1
+(1 row)
+
+select id from l where case f when 'A'::fd then true when 'b'::fd then true end;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from l where case f when 'A' then true end;
+ id 
+----
+  1
+(1 row)
+
+drop schema rn cascade;
+DROP SCHEMA
+set client_min_messages=warning; create schema rn; set search_path=rn; create domain fd as text; create function fe(fd,fd) returns boolean as 'select lower($1::text) = lower($2::text)' language plpgsql; 
+SET
+CREATE SCHEMA
+SET
+CREATE DOMAIN
+ERROR:  syntax error at or near "select" at character 47
+create or replace function fe(fd,fd) returns boolean as 'begin return lower($1::text) = lower($2::text); end' language plpgsql; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+CREATE FUNCTION
+CREATE OPERATOR
+create table l (id int, f fd, g fd); insert into l values (1,'a','A'),(2,'B','c'),(3,null,null),(4,null,'x');
+CREATE TABLE
+INSERT 0 4
+select id, f is distinct from 'A'::fd a, 'A'::fd is distinct from f b, f is distinct from g c, f is not distinct from 'A'::fd d, 'A'::fd is not distinct from f e, f is not distinct from g h, f is distinct from null i, null is not distinct from f k, nullif(f,g) l, nullif('A'::fd, f) m, nullif(f,'A'::fd) n from l order by id;
+ id | a | b | c | d | e | h | i | k | l | m | n 
+----+---+---+---+---+---+---+---+---+---+---+---
+  1 | f | f | f | t | t | t | t | f |   |   | 
+  2 | t | t | t | f | f | f | t | f | B | A | B
+  3 | t | t | f | f | f | t | f | t |   | A | 
+  4 | t | t | t | f | f | f | f | t |   | A | 
+(4 rows)
+
+explain (verbose, costs off) select f is distinct from 'A'::fd a, 'A'::fd is distinct from f b, f is distinct from g c, f is not distinct from 'A'::fd d, 'A'::fd is not distinct from f e, f is not distinct from g h, f is distinct from null i, null is not distinct from f k, nullif(f,g) l, nullif('A'::fd, f) m, nullif(f,'A'::fd) n from l;
+                                                                                                                                       QUERY PLAN                                                                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on rn.l
+   Output: (f IS DISTINCT FROM 'A'::fd), ('A'::fd IS DISTINCT FROM f), (f IS DISTINCT FROM g), (NOT (f IS DISTINCT FROM 'A'::fd)), (NOT ('A'::fd IS DISTINCT FROM f)), (NOT (f IS DISTINCT FROM g)), (f IS NOT NULL), (f IS NULL), NULLIF(f, g), NULLIF('A'::fd, f), NULLIF(f, 'A'::fd)
+(2 rows)
+
+select id from l where f is distinct from 'A'::fd order by id; select id from l where 'A'::fd is distinct from f order by id; select id from l where f is distinct from g order by id; select id from l where f is not distinct from 'A'::fd order by id; select id from l where 'A'::fd is not distinct from f order by id; select id from l where f is not distinct from g order by id; select id from l where not (f is distinct from g) order by id;
+ id 
+----
+  2
+  3
+  4
+(3 rows)
+
+ id 
+----
+  2
+  3
+  4
+(3 rows)
+
+ id 
+----
+  2
+  4
+(2 rows)
+
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  1
+  3
+(2 rows)
+
+ id 
+----
+  1
+  3
+(2 rows)
+
+explain (verbose, costs off) select id from l where f is distinct from 'A'::fd; explain (verbose, costs off) select id from l where 'A'::fd is distinct from f; explain (verbose, costs off) select id from l where f is distinct from g; explain (verbose, costs off) select id from l where f is not distinct from 'A'::fd; explain (verbose, costs off) select id from l where 'A'::fd is not distinct from f; explain (verbose, costs off) select id from l where f is not distinct from g; explain (verbose, costs off) select id from l where nullif(f, g) is null;
+                QUERY PLAN                
+------------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: (l.f IS DISTINCT FROM 'A'::fd)
+(3 rows)
+
+                QUERY PLAN                
+------------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: ('A'::fd IS DISTINCT FROM l.f)
+(3 rows)
+
+              QUERY PLAN              
+--------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: (l.f IS DISTINCT FROM l.g)
+(3 rows)
+
+                   QUERY PLAN                   
+------------------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: (NOT (l.f IS DISTINCT FROM 'A'::fd))
+(3 rows)
+
+                   QUERY PLAN                   
+------------------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: (NOT ('A'::fd IS DISTINCT FROM l.f))
+(3 rows)
+
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: (NOT (l.f IS DISTINCT FROM l.g))
+(3 rows)
+
+              QUERY PLAN              
+--------------------------------------
+ Seq Scan on rn.l
+   Output: id
+   Filter: (NULLIF(l.f, l.g) IS NULL)
+(3 rows)
+
+drop schema rn cascade;
+DROP SCHEMA

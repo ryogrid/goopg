@@ -1,0 +1,376 @@
+-- the operand of CASE, NULLIF and IS DISTINCT FROM is evaluated once, also with an operator = of a user
+\set VERBOSITY terse
+create schema rn; set search_path = rn, public;
+CREATE SCHEMA
+SET
+create domain foodomain as text; create domain arrdomain as int[];
+CREATE DOMAIN
+CREATE DOMAIN
+create sequence s;
+CREATE SEQUENCE
+create function volfoo(text) returns foodomain as 'begin perform nextval(''s''); return $1::foodomain; end' language plpgsql volatile;
+CREATE FUNCTION
+create function inline_eq(foodomain, foodomain) returns boolean as 'SELECT CASE $2::text WHEN $1::text THEN true ELSE false END' language sql;
+CREATE FUNCTION
+create function make_ad(int,int) returns arrdomain as 'declare x arrdomain; begin perform nextval(''s''); x := array[$1,$2]; return x; end' language plpgsql volatile;
+CREATE FUNCTION
+create function ad_eq(arrdomain, arrdomain) returns boolean as 'begin return array_eq($1, $2); end' language plpgsql;
+CREATE FUNCTION
+create type comp as (a int, b int);
+CREATE TYPE
+create function mkcomp(int, int) returns comp as 'begin perform nextval(''s''); return row($1, $2)::comp; end' language plpgsql volatile;
+CREATE FUNCTION
+create function comp_eq(comp, comp) returns boolean as 'select ($1).a = ($2).a' language sql;
+CREATE FUNCTION
+create operator = (procedure = inline_eq, leftarg = foodomain, rightarg = foodomain);
+CREATE OPERATOR
+create operator = (procedure = ad_eq, leftarg = arrdomain, rightarg = arrdomain);
+CREATE OPERATOR
+create operator = (procedure = comp_eq, leftarg = comp, rightarg = comp);
+CREATE OPERATOR
+create function calls() returns bigint as 'declare n bigint; begin n := (select case when is_called then last_value else 0 end from s); perform setval(''s'', 1, false); return n; end' language plpgsql;
+CREATE FUNCTION
+select calls();
+ calls 
+-------
+     0
+(1 row)
+
+\echo case
+case
+select case volfoo('bar') when 'foo'::foodomain then 'is foo' else 'is not foo' end;
+    case    
+------------
+ is not foo
+(1 row)
+
+select calls();
+ calls 
+-------
+     1
+(1 row)
+
+select case volfoo('bar') when 'foo'::foodomain then 'is foo' when 'bar'::foodomain then 'is bar' else 'neither' end;
+  case  
+--------
+ is bar
+(1 row)
+
+select calls();
+ calls 
+-------
+     1
+(1 row)
+
+select case make_ad(1,2) when array[2,4]::arrdomain then 'wrong' when array[2,5]::arrdomain then 'still wrong' when array[1,2]::arrdomain then 'right' end;
+ case  
+-------
+ right
+(1 row)
+
+select calls();
+ calls 
+-------
+     1
+(1 row)
+
+select case make_ad(1,2) when array[2,4]::arrdomain then 'wrong' end;
+ case 
+------
+ 
+(1 row)
+
+select case mkcomp(1,2) when row(2,2)::comp then 'two' when row(1,9)::comp then 'one' when null then 'null' end;
+ case 
+------
+ one
+(1 row)
+
+select calls();
+ calls 
+-------
+     2
+(1 row)
+
+\echo nullif
+nullif
+select nullif(make_ad(1,2), array[2,3]::arrdomain), nullif(make_ad(1,2), array[1,2]::arrdomain), nullif(volfoo('a'), null);
+ nullif | nullif | nullif 
+--------+--------+--------
+ {1,2}  |        | a
+(1 row)
+
+select calls();
+ calls 
+-------
+     3
+(1 row)
+
+select nullif(mkcomp(1,2), row(1,3)::comp), nullif(mkcomp(1,2), row(2,3)::comp), nullif(null::comp, mkcomp(1,2));
+ nullif | nullif | nullif 
+--------+--------+--------
+        | (1,2)  | 
+(1 row)
+
+select calls();
+ calls 
+-------
+     2
+(1 row)
+
+\echo distinct
+distinct
+select mkcomp(1,2) is distinct from mkcomp(1,3) a, mkcomp(1,2) is distinct from mkcomp(2,3) b, mkcomp(1,2) is not distinct from mkcomp(1,3) c, mkcomp(1,2) is distinct from null d, null is not distinct from mkcomp(1,2) e, mkcomp(null,null) is distinct from null f, mkcomp(null,1) is distinct from mkcomp(null,1) g;
+ a | b | c | d | e | f | g 
+---+---+---+---+---+---+---
+ f | t | t | t | f | t | 
+(1 row)
+
+select calls();
+ calls 
+-------
+    11
+(1 row)
+
+select volfoo('a') is distinct from volfoo('b') a, volfoo('a') is distinct from volfoo('a') b, volfoo(null) is not distinct from volfoo(null) c;
+ a | b | c 
+---+---+---
+ t | f | t
+(1 row)
+
+select calls();
+ calls 
+-------
+     6
+(1 row)
+
+\echo in, between
+in, between
+select volfoo('a') in ('b'::foodomain, 'a'::foodomain), volfoo('a') not in ('b'::foodomain, 'c'::foodomain), volfoo('a') = any (array['b','a']::foodomain[]);
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | t
+(1 row)
+
+select calls();
+ calls 
+-------
+     3
+(1 row)
+
+select volfoo('b') between 'a' and 'c', nextval('s') between 1 and 100;
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+select calls();
+ calls 
+-------
+     4
+(1 row)
+
+\echo nested
+nested
+select case volfoo('a') when (case volfoo('x') when 'x'::foodomain then 'a' else 'b' end)::foodomain then case volfoo('y') when 'z'::foodomain then 1 when nullif(volfoo('y'), 'q'::foodomain) then 2 end else 3 end;
+ case 
+------
+    2
+(1 row)
+
+select calls();
+ calls 
+-------
+     4
+(1 row)
+
+select case case volfoo('a') when 'a'::foodomain then volfoo('n') else volfoo('m') end when 'm'::foodomain then 1 when 'n'::foodomain then case when mkcomp(1,1) is distinct from mkcomp(2, case volfoo('k') when 'k'::foodomain then 5 end) then 20 else 21 end end;
+ case 
+------
+   20
+(1 row)
+
+select calls();
+ calls 
+-------
+     5
+(1 row)
+
+create function both(foodomain, foodomain) returns text as 'select case $1 when $2 then ''same'' when nullif($2, $1) then ''never'' else ''other'' end' language sql;
+ERROR:  syntax error at or near "both" at character 17
+select both('a', 'a'), both('a', 'b'), both('a', null), both(volfoo('a'), volfoo('a')), case volfoo('a') when both('a', 'b')::foodomain then 1 when both('a', 'c')::foodomain then 2 else 3 end;
+ERROR:  syntax error at or near "both" at character 8
+create table t (id int, f foodomain, c comp, a arrdomain); insert into t values (1,'a',(1,1),'{1,2}'),(2,'b',(2,1),'{2}'),(3,null,null,null),(4,'a',(1,5),'{1,2}');
+CREATE TABLE
+INSERT 0 4
+create table u (f foodomain, n int); insert into u values ('a',10),('b',20),('b',21);
+CREATE TABLE
+INSERT 0 3
+\echo sublinks and columns
+sublinks and columns
+select id, case f when (select min(u.f::text)::foodomain from u) then 'min' when (select max(u.f::text)::foodomain from u where u.n > t.id) then (select string_agg(n::text, ',' order by n) from u where u.f::text = t.f::text) else 'none' end from t order by id;
+ id | case  
+----+-------
+  1 | min
+  2 | 20,21
+  3 | none
+  4 | min
+(4 rows)
+
+select id, case (select x.f from t x where x.id = t.id + 1) when 'a'::foodomain then 1 when 'b'::foodomain then 2 else 0 end from t order by id;
+ id | case 
+----+------
+  1 |    2
+  2 |    0
+  3 |    1
+  4 |    0
+(4 rows)
+
+select id, case volfoo(f::text) when (select f from u limit 1) then 'x' when 'b'::foodomain then (select 'n' || sum(n) from u where u.n > t.id) end from t order by id;
+ id | case 
+----+------
+  1 | x
+  2 | n51
+  3 | 
+  4 | x
+(4 rows)
+
+select calls();
+ calls 
+-------
+     4
+(1 row)
+
+select case c when row(1,7)::comp then 'one' else 'other' end k, count(*), min(case volfoo(f::text) when 'a'::foodomain then id end) from t group by case c when row(1,7)::comp then 'one' else 'other' end order by k;
+   k   | count | min 
+-------+-------+-----
+ one   |     2 |   1
+ other |     2 |    
+(2 rows)
+
+select id, sum(case f when 'a'::foodomain then 1 else 0 end) over (order by id), case max(f::text) over ()::foodomain when 'b'::foodomain then 'B' end from t order by id;
+ id | sum | case 
+----+-----+------
+  1 |   1 | B
+  2 |   1 | B
+  3 |   1 | B
+  4 |   2 | B
+(4 rows)
+
+select id from t where case volfoo(f::text) when 'a'::foodomain then true end order by id;
+ id 
+----
+  1
+  4
+(2 rows)
+
+select id from t where nullif(c, row(1,0)::comp) is null and f is distinct from 'b'::foodomain order by id;
+ id 
+----
+  1
+  3
+  4
+(3 rows)
+
+select t.id, x.id from t left join t x on t.c is not distinct from x.c and case t.f when x.f then true end order by 1, 2;
+ id | id 
+----+----
+  1 |  1
+  1 |  4
+  2 |  2
+  3 |   
+  4 |  1
+  4 |  4
+(6 rows)
+
+select calls();
+ calls 
+-------
+     8
+(1 row)
+
+\echo prepared, PL/pgSQL
+prepared, PL/pgSQL
+prepare p(foodomain, foodomain) as select case $1 when $2 then 'same' when 'z' then 'z' else 'other' end, nullif($1, $2), $1 is distinct from $2; execute p('a','a'); execute p('a','b'); execute p('z',null);
+PREPARE
+ case | nullif | ?column? 
+------+--------+----------
+ same |        | f
+(1 row)
+
+ case  | nullif | ?column? 
+-------+--------+----------
+ other | a      | t
+(1 row)
+
+ case | nullif | ?column? 
+------+--------+----------
+ z    | z      | t
+(1 row)
+
+do $$ declare v foodomain := 'a'; w comp := row(1,2); r text; begin r := case volfoo('a') when v then 'yes' else 'no' end; raise notice '%', r; raise notice '% %', nullif(w, row(1,5)::comp), mkcomp(3,3) is distinct from w; case volfoo('b') when v then raise notice 'v'; when 'b'::foodomain then raise notice 'b'; else raise notice 'else'; end case; end $$;
+NOTICE:  yes
+NOTICE:  <NULL> t
+NOTICE:  b
+DO
+select calls();
+ calls 
+-------
+     3
+(1 row)
+
+\echo views
+views
+create view v as select id, case f when 'a'::foodomain then 1 when 'b'::foodomain then 2 end k, nullif(c, row(1,0)::comp) n, c is distinct from row(2,2)::comp d, c is not distinct from row(2,2)::comp e from t; select * from v order by id;
+CREATE VIEW
+ id | k |   n   | d | e 
+----+---+-------+---+---
+  1 | 1 |       | t | f
+  2 | 2 | (2,1) | f | t
+  3 |   |       | t | f
+  4 | 1 |       | t | f
+(4 rows)
+
+\echo plans
+plans
+explain (verbose, costs off) select case f when 'a'::foodomain then 1 when 'b'::foodomain then 2 else 0 end, nullif(c, row(1,0)::comp), a is distinct from '{1}'::arrdomain, a is not distinct from '{1}'::arrdomain from t;
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on rn.t
+   Output: CASE f WHEN 'a'::foodomain THEN 1 WHEN 'b'::foodomain THEN 2 ELSE 0 END, NULLIF(c, '(1,0)'::comp), (a IS DISTINCT FROM '{1}'::arrdomain), (NOT (a IS DISTINCT FROM '{1}'::arrdomain))
+(2 rows)
+
+\echo parallel
+parallel
+create table big as select g id, ('v' || g % 3)::foodomain f, row(g % 5, g)::comp c from generate_series(1, 2000) g; analyze big;
+SELECT 2000
+ANALYZE
+create function pfoo(foodomain) returns foodomain as 'begin return $1; end' language plpgsql parallel safe; alter function inline_eq parallel safe; alter function comp_eq parallel safe;
+CREATE FUNCTION
+ALTER FUNCTION
+ALTER FUNCTION
+set parallel_setup_cost = 0; set parallel_tuple_cost = 0; set min_parallel_table_scan_size = 0;
+SET
+SET
+SET
+select sum(case pfoo(f) when 'v1'::foodomain then 1 when 'v2'::foodomain then 100 else 0 end), count(nullif(c, row(3,0)::comp)), count(*) filter (where c is distinct from row(id % 3, 1)::comp) from big;
+  sum  | count | count 
+-------+-------+-------
+ 67367 |  1600 |  1599
+(1 row)
+
+select count(*) from big a join big b on a.id = b.id and case pfoo(a.f) when b.f then true end;
+ count 
+-------
+  2000
+(1 row)
+
+set client_min_messages = warning; drop schema rn cascade;
+SET
+DROP SCHEMA
+select array_lt(array[1],array[2]), array_ne(array[1],array[2]), array_ge(array[1],array[2]), array_gt('{1}',array[2]), array_le(array[1],'{2}'), arraycontains(array[1],array[1]), arrayoverlap(array[1],array[2]), arraycontained(array[1],array[1,2]), array_eq(null, array[1]);
+ array_lt | array_ne | array_ge | array_gt | array_le | arraycontains | arrayoverlap | arraycontained | array_eq 
+----------+----------+----------+----------+----------+---------------+--------------+----------------+----------
+ t        | t        | f        | f        | t        | t             | f            | t              | 
+(1 row)
+

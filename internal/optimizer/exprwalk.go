@@ -682,7 +682,7 @@ func exprSelfKey(e Expr) (string, bool) {
 		// which makes keying it free of false negatives.
 		return fmt.Sprintf("cast:%s/%s/%d", x.TargetType, x.SourceType, x.Typmod), true
 	case *CaseTestExpr:
-		return "casetest:" + typeNameWithArray(x.Type), true
+		return fmt.Sprintf("casetest:%s/%d/%t", typeNameWithArray(x.Type), x.TypeOID, x.Second), true
 	case *UnaryOp:
 		return fmt.Sprintf("unary:%d", x.Op), true
 
@@ -717,7 +717,7 @@ func exprSelfKey(e Expr) (string, bool) {
 		// but WHICH slot is which is not: a searched CASE with one
 		// WHEN and no ELSE presents the same slot count as a simple
 		// CASE with an operand. Key the shape explicitly.
-		return fmt.Sprintf("case:%t/%d/%t/%t", x.Operand != nil, len(x.Whens), x.Else != nil, x.PlaceHolder), true
+		return fmt.Sprintf("case:%t/%d/%t/%t/%t/%t", x.Operand != nil, len(x.Whens), x.Else != nil, x.PlaceHolder, x.Tests, x.Second), true
 
 	// ---- scope-opening nodes ---------------------------------------
 	// All four are undecidable (ok == false from the driver, via

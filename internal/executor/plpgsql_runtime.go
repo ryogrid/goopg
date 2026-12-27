@@ -3899,6 +3899,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return e, nil
 			}
 		}
+		if strings.EqualFold(x.Name.String(), "nullif") && frame.overloaded(parser.OpEq) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		if optimizer.IsMathFunctionName(x.Name.String()) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this function needs casts that only the planner adds"})
 		}
