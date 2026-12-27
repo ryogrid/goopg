@@ -139,6 +139,9 @@ type Routine struct {
 	// (M0122-0007 4e-shaped fix, mirrors follow-up 36/37's ForeignServer/
 	// UserMapping DBOid fields).
 	DBOid uint32
+
+	// PolymorphicResult is set in a copy whose ReturnType is that of one call.
+	PolymorphicResult bool
 }
 
 // OwnerOrDefault returns r.Owner, falling back to the bootstrap superuser OID

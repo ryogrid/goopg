@@ -29,6 +29,7 @@ type commitTsStore struct {
 	mu      sync.RWMutex
 	entries map[storage.TransactionID]CommitTsInfo
 	origins map[TxnHandle]TxnOrigin
+	last    storage.TransactionID // that committed
 }
 
 // SetTrackCommitTimestamp sets track_commit_timestamp (a postmaster-context
@@ -100,6 +101,14 @@ func (m *Manager) CommitTsData(xid storage.TransactionID) (CommitTsInfo, bool) {
 	return info, ok
 }
 
+// LastCommitTs is GetLatestCommitTsData: 0 if nothing has committed.
+func (m *Manager) LastCommitTs() (storage.TransactionID, CommitTsInfo) {
+	s := &m.commitTs
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.last, s.entries[s.last]
+}
+
 // recordCommitTs is TransactionTreeSetCommitTsData at commit.
 func (m *Manager) recordCommitTs(tx Transaction, xid storage.TransactionID, kind XactMarker) {
 	s := &m.commitTs
@@ -113,7 +122,7 @@ func (m *Manager) recordCommitTs(tx Transaction, xid storage.TransactionID, kind
 	if s.entries == nil {
 		s.entries = map[storage.TransactionID]CommitTsInfo{}
 	}
-	s.entries[xid] = CommitTsInfo{Time: time.Now(), Origin: origin}
+	s.entries[xid], s.last = CommitTsInfo{Time: time.Now(), Origin: origin}, xid
 }
 
 // XIDOfHandle is the top-level xid of the in-progress transaction with

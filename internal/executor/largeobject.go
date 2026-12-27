@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -56,20 +55,7 @@ func internalCatalogQuery(ctx *Context, sql string) ([]Row, error) {
 	saved := ctx.NonSuperuserRole
 	ctx.NonSuperuserRole = ""
 	defer func() { ctx.NonSuperuserRole = saved }()
-	plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
-	if err != nil {
-		return nil, err
-	}
-	op, err := buildStatementScoped(plan)
-	if err != nil {
-		return nil, err
-	}
-	if err := op.Open(ctx); err != nil {
-		op.Close()
-		return nil, err
-	}
-	rows, err := drainRows(op)
-	op.Close()
+	_, rows, err := queryRows(ctx, stmts[0])
 	return rows, err
 }
 

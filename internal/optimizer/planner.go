@@ -7115,16 +7115,6 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
 			return &IntegerConst{pos: pos, Value: n}
 		}
-	case "oidvector":
-		// Sort numerically by first (or only) OID; display as text (like PG oidvector).
-		// For single-element oidvectors, parse to IntegerConst for numeric sort.
-		// Multi-element ("20 23") falls back to StringConst (text sort).
-		parts := strings.Fields(value)
-		if len(parts) == 1 {
-			if n, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
-				return &IntegerConst{pos: pos, Value: n}
-			}
-		}
 	case "bool", "boolean":
 		switch value {
 		case "t", "true", "TRUE", "yes", "on", "1":
@@ -8018,6 +8008,9 @@ func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
 		return nil
 	}
 	name := strings.ToLower(fc.Name.Name)
+	if IsPopulateRecordFunc(name) && strings.HasSuffix(name, "set") && len(fc.Args) >= 2 {
+		return catalog.BuiltinSRFRoutine(name) // the arguments give its type
+	}
 	spec, ok := builtinSRFSpecs[name]
 	if !ok || len(fc.Args) < spec.minArgs || len(fc.Args) > spec.maxArgs {
 		return nil
@@ -8025,15 +8018,7 @@ func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
 	if name == "pg_ls_dir" && len(fc.Args) == 2 {
 		return nil
 	}
-	cols, ok := catalog.LookupBuiltinSRFColumns(name)
-	if !ok {
-		return nil
-	}
-	ret := catalog.Type{Name: "record"}
-	if len(cols.Types) == 1 {
-		ret = catalog.Type{Name: cols.Types[0]}
-	}
-	return &catalog.Routine{Name: name, Language: "internal", ReturnsSet: true, ReturnType: ret}
+	return catalog.BuiltinSRFRoutine(name)
 }
 
 // isNestedSRFName reports whether fname is a built-in set-returning function
@@ -8222,6 +8207,10 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, &PlanError{Pos: fc.Pos(), Code: "42883",
 					Message: "unnest requires exactly 1 argument"}
 			}
+			if arg, err := resolve(fc.Args[0]); err == nil && isTSVector(arg) {
+				userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: []Expr{arg}, routine: catalog.BuiltinSRFRoutine("tsvector_unnest")})
+				continue
+			}
 			unnests = append(unnests, unnestEntry{colIdx: i, pos: fc.Pos(), arrExpr: fc.Args[0], castType: srfCastType})
 			continue
 		}
@@ -8240,7 +8229,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			regexpMatchesEntries = append(regexpMatchesEntries, e)
 			continue
 		}
-		// A built-in table function planned as a BuiltinSRFScan in FROM
+		// A built-in table function
 		// (pg_ls_dir, pg_stat_file, pg_logical_slot_*_changes) may also be
 		// called in the select list: one row per result row, the value
 		// itself for a SETOF scalar and the record for a multi-column
@@ -8252,6 +8241,16 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				if args[j], err = resolve(a); err != nil {
 					return nil, err
 				}
+			}
+			if err := coerceSetFuncArgs(cat, r.Name, args, fc.Pos()); err != nil {
+				return nil, err
+			}
+			if IsPopulateRecordFunc(r.Name) {
+				var err error
+				if args, err = populateRecordArgs(cat, r.Name, args); err != nil {
+					return nil, err
+				}
+				r = populateRecordRoutine(r.Name, args)
 			}
 			userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: args, routine: r})
 			continue
@@ -8303,8 +8302,14 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// nestedUserSRF is the SETOF sql/plpgsql routine a resolved call names, or
 	// nil — the routines the bare-target scan above expands as UserSrfCols.
 	nestedUserSRF := func(fc *FuncCall) *catalog.Routine {
-		if r := fc.Routine(cat); r != nil && expandsAsUserSRF(r) {
+		r := fc.Routine(cat)
+		switch {
+		case r != nil && expandsAsUserSRF(r):
 			return r
+		case r == nil && IsPopulateRecordFunc(fc.Name) && strings.HasSuffix(strings.ToLower(fc.Name), "set"):
+			return populateRecordRoutine(fc.Name, fc.Args)
+		case r == nil && (IsBuiltinSRF(fc.Name) || strings.EqualFold(fc.Name, "unnest") && len(fc.Args) == 1 && isTSVector(fc.Args[0])):
+			return builtinCallRoutine(fc)
 		}
 		return nil
 	}
@@ -8737,6 +8742,7 @@ func userRoutineColumnSchema(cat catalog.Catalog, r *catalog.Routine, alias stri
 // Currently only generate_series(start, stop[, step]) and pg_input_error_info(value, type)
 // are supported.
 func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+	rv = analyzer.InlineExpandArray(rv)
 	tf := rv.TableFunc
 	if userCasts(cat) != nil && len(tf.RowsFuncs) == 0 {
 		ctx := &resolveContext{cat: cat}
@@ -8820,9 +8826,6 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	}
 	if strings.EqualFold(tf.Name, "pg_wal_summary_contents") {
 		return planPgWalSummaryContents(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
-	}
-	if strings.EqualFold(tf.Name, "pg_sequence_parameters") {
-		return planPgSequenceParameters(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "ts_token_type") {
 		return planTSTokenType(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
@@ -9815,51 +9818,6 @@ func planPgWalSummaryContents(rv parser.RangeVar, cat catalog.Catalog, sourceIdx
 	}
 	tbl := &catalog.Table{Name: alias, Columns: cols}
 	node := &PgWalSummaryContents{pos: tf.Pos(), Args: args, schema: schema}
-	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
-	return node, b, nil
-}
-
-// planPgSequenceParameters translates a table-function reference to
-// pg_sequence_parameters(regclass) into a PgSequenceParameters plan node.
-// Takes a single, plain (non-lateral) regclass argument. PG oracle:
-// postgres/src/backend/commands/sequence.c:1740 pg_sequence_parameters;
-// pg_proc.dat:3426-3431. M0134-0069.
-func planPgSequenceParameters(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
-	tf := rv.TableFunc
-	ctx := lateralCtx
-	if ctx == nil {
-		ctx = &resolveContext{cat: cat}
-	}
-	if len(tf.Args) != 1 {
-		return nil, rangeBinding{}, &PlanError{
-			Code:    "42883",
-			Message: fmt.Sprintf("function pg_sequence_parameters(%d args) does not exist", len(tf.Args))}
-	}
-	arg, err := resolveExpr(tf.Args[0], ctx)
-	if err != nil {
-		return nil, rangeBinding{}, err
-	}
-	alias := rv.Alias
-	if alias == "" {
-		alias = "pg_sequence_parameters"
-	}
-	colNames := []string{"start_value", "minimum_value", "maximum_value", "increment", "cycle_option", "cache_size", "data_type"}
-	if len(rv.Columns) > 0 {
-		for i := range colNames {
-			if i < len(rv.Columns) {
-				colNames[i] = rv.Columns[i]
-			}
-		}
-	}
-	colTypes := []string{"int8", "int8", "int8", "int8", "bool", "int8", "oid"}
-	schema := make(Schema, len(colNames))
-	cols := make([]catalog.Column, len(colNames))
-	for i := range colNames {
-		schema[i] = SchemaColumn{Name: colNames[i], Type: catalog.Type{Name: colTypes[i]}, SourceTableIdx: sourceIdx}
-		cols[i] = catalog.Column{Name: colNames[i], Type: catalog.Type{Name: colTypes[i]}, Ordinal: i}
-	}
-	tbl := &catalog.Table{Name: alias, Columns: cols}
-	node := &PgSequenceParameters{pos: tf.Pos(), Arg: arg, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	return node, b, nil
 }
@@ -12444,7 +12402,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return nil, err
 		}
 		regconfigArg(fc)
-		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
+		if err := jsonFunctionArgs(agg.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -12738,7 +12696,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return nil, err
 		}
 		regconfigArg(fc)
-		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
+		if err := jsonFunctionArgs(win.input.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -18664,7 +18622,12 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "tsquery"}
 		case "numnode", "tsquery_cmp", "tsvector_cmp":
 			return catalog.Type{Name: "int4"}
-		case "tsvector_to_array":
+		case "json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset":
+			if len(x.Args) > 0 {
+				return exprType(x.Args[0])
+			}
+			return catalog.Type{Name: "record"}
+		case "tsvector_to_array", "ts_lexize":
 			return catalog.Type{Name: "text[]"}
 		case "tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
 			"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt",
@@ -19015,6 +18978,9 @@ func exprType(e Expr) catalog.Type {
 			// Strip ALL [] suffixes to handle 2D arrays (e.g. int[][] → int). M0097-0125.
 			if x.ResultType != "" { // of a multirange
 				return catalog.Type{Name: x.ResultType}
+			}
+			if len(x.Args) == 1 && isTSVector(x.Args[0]) {
+				return catalog.Type{Name: "record"}
 			}
 			if len(x.Args) == 1 {
 				return unnestElemType(x.Args[0])
@@ -20782,7 +20748,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		regconfigArg(fc)
-		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
+		if err := jsonFunctionArgs(ctx.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
 		return fc, nil

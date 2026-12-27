@@ -79,8 +79,6 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return maybeInstrument(p, newPgGetSequenceDataOp(p), scope), nil
 	case *optimizer.PgWalSummaryContents:
 		return maybeInstrument(p, newPgWalSummaryContentsOp(p), scope), nil
-	case *optimizer.PgSequenceParameters:
-		return maybeInstrument(p, newPgSequenceParametersOp(p), scope), nil
 	case *optimizer.TSTokenType:
 		return maybeInstrument(p, newTSTokenTypeOp(p), scope), nil
 	case *optimizer.VerifyHeapam:
@@ -101,8 +99,6 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return maybeInstrument(p, newFromRegexpMatchesOp(p), scope), nil
 	case *optimizer.FromRegexpSplitToTable:
 		return maybeInstrument(p, newFromRegexpSplitToTableOp(p), scope), nil
-	case *optimizer.BuiltinSRFScan:
-		return maybeInstrument(p, newBuiltinSRFScanOp(p), scope), nil
 	case *optimizer.SubqueryScan:
 		// M0146-0005w: a labelling wrapper, not an operator — PG's
 		// SubqueryScan node forwards tuples unchanged, which the child

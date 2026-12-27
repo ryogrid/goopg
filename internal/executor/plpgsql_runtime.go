@@ -33,13 +33,14 @@ type plpgsqlCached struct {
 	// What plpgsql.Outer was made of.
 	function, returns string
 	args, refcursors  []string
+	resultVar         bool
 }
 
 func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
 	if v, ok := plpgsqlBlockCache.Load(r.Body); ok {
 		c := v.(*plpgsqlCached)
 		if c.function == r.Name && c.returns == r.ReturnType.Name &&
-			slices.Equal(c.args, r.ArgNames) && slices.Equal(c.refcursors, refcursorParams(r)) {
+			slices.Equal(c.args, r.ArgNames) && slices.Equal(c.refcursors, refcursorParams(r)) && c.resultVar == hasResultVar(r) {
 			return c.block, nil
 		}
 	}
@@ -47,8 +48,13 @@ func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
 	if err != nil {
 		return nil, err
 	}
-	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames), refcursorParams(r)})
+	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames), refcursorParams(r), hasResultVar(r)})
 	return blk, nil
+}
+
+// hasResultVar tells whether r has the variable $0, whose type is that of the result.
+func hasResultVar(r *catalog.Routine) bool {
+	return (r.PolymorphicResult || isPolymorphicTypeName(r.ReturnType.Name)) && !slices.ContainsFunc(r.ArgModes, func(m string) bool { return m == "o" || m == "b" || m == "t" })
 }
 
 // outerNames are the names that do_compile makes before it reads the body.
@@ -57,6 +63,9 @@ func outerNames(r *catalog.Routine) *plpgsql.Outer {
 	for i := range max(len(r.ArgTypes), len(r.ArgModes), len(r.ArgNames)) {
 		out.Vars = append(out.Vars, fmt.Sprintf("$%d", i+1))
 		out.Params++
+	}
+	if hasResultVar(r) {
+		out.Vars = append(out.Vars, "$0")
 	}
 	for _, name := range r.ArgNames {
 		if name != "" {
@@ -212,6 +221,8 @@ type plpgsqlFrame struct {
 	scopes []plScope
 	// params are $1, $2, …, if the body has them.
 	params []*plVariable
+	// result is $0, which only a function with a polymorphic result has.
+	resultVar *plVariable
 	// exitLabel is what an EXIT or CONTINUE on its way out names.
 	exitLabel string
 	types          []catalog.Type
@@ -1122,6 +1133,9 @@ func routineContext(ctx *Context) *Context {
 }
 
 func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
+	if r.Strict && anyNull(args) {
+		return NullDatum, nil
+	}
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
@@ -2015,11 +2029,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx, false)
 			if err != nil {
-				return Datum{}, flowNone, err
+				return Datum{}, flowNone, frame.assignError(ctx, s.Value, typ, err)
 			}
 			if typ.Name != "" && typ.Name != "unknown" {
 				if v, err = plpgsqlAssignCoerce(v, typ, 0, "field "+fieldSpec, ctx); err != nil {
-					return Datum{}, flowNone, frame.assignError(ctx, s.Value, err)
+					return Datum{}, flowNone, frame.assignError(ctx, s.Value, typ, err)
 				}
 			}
 			return Datum{}, flowNone, frame.setField(ctx, idx, fieldIdx, varName, fieldSpec, typ, v)
@@ -2033,11 +2047,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx, true)
 		if err != nil {
-			return Datum{}, flowNone, err
+			return Datum{}, flowNone, frame.assignError(ctx, s.Value, frame.types[idx], err)
 		}
 		v, err = plpgsqlAssignCoerce(v, frame.types[idx], s.Pos(), fmt.Sprintf("variable %q", s.Target), ctx)
 		if err != nil {
-			return Datum{}, flowNone, frame.assignError(ctx, s.Value, err)
+			return Datum{}, flowNone, frame.assignError(ctx, s.Value, frame.types[idx], err)
 		}
 		if err := frame.setVariable(ctx, idx, s.Target, v); err != nil {
 			return Datum{}, flowNone, err
@@ -3042,8 +3056,17 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 		}
 	}
 	v, done, err := assignTyped(ctx, v, from, typ)
-	if done || err != nil || pe == nil || v.Kind != KindString {
+	if done || err != nil {
 		return v, err
+	}
+	if pe == nil || v.Kind != KindString {
+		if !storedAsText(typ) {
+			return v, nil
+		}
+		if from.Name == "" && pe != nil {
+			from = optimizer.ExprType(pe)
+		}
+		return inputOfOtherType(ctx, v, from, typ)
 	}
 	return assignNested(pe, v, typ, ctx)
 }
@@ -3140,7 +3163,8 @@ func assignTyped(ctx *Context, v Datum, from, typ catalog.Type) (_ Datum, done b
 		}
 		return NewStringDatum(castText(ctx, from, v)), true, nil
 	case v.Kind == KindTime:
-		if _, ok := datetimeElemName(fromName); ok && fromName != to {
+		_, ok := datetimeElemName(fromName)
+		if _, known := datetimeElemName(to); ok && known && fromName != to {
 			v, err = evalCastTyped(v, typ.Name, from.Name, 0, ctx)
 			return v, true, err
 		}
@@ -3166,7 +3190,7 @@ func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (D
 	}
 	if !toRecord && !toText && !rangeColumnType(ctx, typ.Name) {
 		if f := outputFuncFor(ctx, typ); f.kind != outputArray && f.kind != outputRecord && f.kind != outputRange && f.kind != outputMultirange {
-			return v, nil
+			return inputOfOtherType(ctx, v, optimizer.ExprType(pe), typ)
 		}
 	}
 	from := optimizer.ExprType(pe)
@@ -3181,7 +3205,72 @@ func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (D
 	if _, literal := pe.(*optimizer.StringConst); literal {
 		return typedFieldInput(ctx, typ, v.StringValue(), 0)
 	}
-	return v, nil
+	return inputOfOtherType(ctx, v, from, typ)
+}
+
+// storedAsText reports whether the values of typ are the texts of its output function.
+func storedAsText(typ catalog.Type) bool {
+	switch name := typ.Name; {
+	case name == "" || name == "unknown":
+		return false
+	case typ.IsArray:
+		return true
+	case name == "record", name == "name", name == "refcursor", name == "char", isTextTypeName(name),
+		isIntegerTypeName(name), isNumericType(name), isBoolTypeName(name), isIntervalTypeName(name),
+		strings.HasPrefix(name, "timestamp"), name == "date":
+		return false
+	}
+	return true
+}
+
+// inputOfOtherType converts v to the type typ of a variable if a value of typ is stored
+// as a text: a text and a value of a type without a cast go through the input function
+// (exec_cast_value). assignCoerceBase does it for the types with a Datum of their own.
+func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, error) {
+	if v.IsNull() || !storedAsText(typ) {
+		return v, nil
+	}
+	name := strings.ToLower(typ.Name)
+	fromName, array := strings.CutSuffix(strings.ToLower(from.Name), "[]")
+	from.Name, from.IsArray = fromName, from.IsArray || array
+	isText := v.Kind == KindString && !from.IsArray && (fromName == "" || fromName == "unknown" || isTextTypeName(fromName))
+	if !isText {
+		if fromName == "" || fromName == "record" || fromName == name && from.IsArray == typ.IsArray {
+			return v, nil
+		}
+		cat := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+		src, dst := cat.TypeOID(from), cat.TypeOID(typ)
+		if src == 0 || dst == 0 {
+			return v, nil
+		}
+		path, _ := cat.FindCoercionPathway(dst, src, parsefunc.CoerceAssignment)
+		switch {
+		case path == parsefunc.PathArrayCoerce && !isTextTypeName(fromName),
+			path != parsefunc.PathNone && path != parsefunc.PathArrayCoerce && v.Kind != KindString:
+			return v, nil
+		case path == parsefunc.PathNone || path == parsefunc.PathArrayCoerce:
+			v = NewStringDatum(OutputText(ctx, from, v))
+		case isGeoTypeName(name):
+			if out, ok, err := geoConvert(v.StringValue(), fromName, name); ok {
+				return out, err
+			}
+			return v, nil
+		case name == "cidr" && fromName == "inet":
+			return inetToCidr(v.StringValue())
+		default:
+			return evalCastTyped(v, typ.Name, from.Name, 0, ctx)
+		}
+	}
+	if bit, varbit := isBitSourceType(name); (bit || varbit) && !typ.IsArray {
+		digits, err := coerceTextLikeDatum(catalog.Type{Name: name}, v) // reads x'1f' too
+		return NewStringDatum(digits), err
+	}
+	v, err := typedFieldInput(ctx, typ, v.StringValue(), 0)
+	if err == nil && v.Kind == KindTime {
+		// The Datum of a time of day prints with a date where its type is not known.
+		v = NewStringDatum(OutputText(ctx, typ, v))
+	}
+	return v, err
 }
 
 func (f *plpgsqlFrame) bindCatalog(ctx *Context) {
@@ -3405,6 +3494,22 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	return out, true
 }
 
+// heldAsText reports a time of day or a bit string, which a variable holds as a text that
+// the operators of the interpreter do not read.
+func heldAsText(e optimizer.Expr) bool {
+	switch t := optimizer.ExprType(e); t.Name {
+	case "time", "timetz", "time without time zone", "time with time zone", "bit", "varbit", "bit varying":
+		return !t.IsArray
+	}
+	return false
+}
+
+// isArrayAndLiteral reports a literal without a type beside an array.
+func isArrayAndLiteral(a, b optimizer.Expr) bool {
+	lit, ok := b.(*optimizer.StringConst)
+	return ok && lit.IsUntyped() && optimizer.ExprType(a).IsArray
+}
+
 // enumLiteral gives a string literal the type of the enum value on the other
 // side of a comparison. Left as text it would be compared by its label.
 func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
@@ -3455,6 +3560,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		src, err := lowerPLpgSQLExpr(x.Source, frame)
 		if err != nil {
 			return nil, err
+		}
+		if heldAsText(src) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner reads the time of day"})
 		}
 		return &optimizer.ExtractExpr{Field: x.Field, Source: src}, nil
 	case *parser.CaseExpr:
@@ -3530,8 +3638,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.BooleanConst:
 		return &optimizer.BooleanConst{Value: x.Value}, nil
 	case *parser.ParamRef:
-		if frame != nil && x.Number >= 1 && x.Number <= len(frame.params) {
-			slot := frame.params[x.Number-1].slot
+		if v := frame.numbered(x.Number); v != nil {
+			slot := v.slot
 			return &optimizer.ColumnRef{Index: slot, Name: fmt.Sprintf("$%d", x.Number), Type: frame.types[slot]}, nil
 		}
 		p := &optimizer.ParamRef{Number: x.Number}
@@ -3706,6 +3814,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
+		if heldAsText(op) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner knows the operators of this type"})
+		}
 		return &optimizer.UnaryOp{Op: x.Op, Operand: op}, nil
 	case *parser.BinaryOp:
 		if frame.overloaded(x.Op) {
@@ -3723,9 +3834,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe: // but 'a' || enum is text
 			left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
 		}
+		if x.Op == parser.OpConcat && (isArrayAndLiteral(left, right) || isArrayAndLiteral(right, left)) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner reads the literal as an array"})
+		}
 		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
 			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
-			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) {
+			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) ||
+			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		return optimizer.NewArithmetic(x.Op, left, right), nil
@@ -3783,9 +3898,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			if err != nil {
 				return nil, err
 			}
+			if frame.cat != nil && !isRow && heldAsText(pa) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the function would get a text"})
+			}
 			args = append(args, pa)
 		}
-		if frame.cat != nil && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") && catalog.BuiltinProcReturnsSet(x.Name.Name) {
+		if frame.cat != nil && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") &&
+			(catalog.BuiltinProcReturnsSet(x.Name.Name) || optimizer.IsBuiltinSRF(x.Name.Name)) { // or one record, which only a plan has
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: setInScalarContext})
 		}
 		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
@@ -3961,7 +4080,8 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 	if err != nil || len(typ.Args) == 0 || v.IsNull() {
 		return v, err
 	}
-	if v.Kind == KindString && !typ.IsArray && isTextTypeName(typ.Name) {
+	isBit, isVarbit := isBitSourceType(typ.Name)
+	if v.Kind == KindString && !typ.IsArray && (isTextTypeName(typ.Name) || isBit || isVarbit) {
 		s, err := applyArrayElemTypmod(ctx, typ, v.StringValue())
 		return NewStringDatum(s), err
 	}
@@ -4814,6 +4934,8 @@ func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 	switch {
 	case builtin == "char" && len(t.Args) > 0:
 		name = "bpchar"
+	case !isArray && builtin == "bit" && d.Kind == KindString && strings.Trim(d.StringValue(), "01") == "":
+		return "B" + lit
 	case !isArray && (builtin == "char" || builtin == "bit"):
 		return lit // bare, these names mean length 1
 	case builtin != "":

@@ -400,6 +400,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.notify != nil {
 		ectx.NotifyQueueUsage = s.notify.QueueUsage
 	}
+	if s.notify != nil && connTx != nil {
+		ectx.ListeningChannels = func() []string { return s.notify.Channels(connTx.NotifySession) }
+	}
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
 		ectx.XactCallbacks = connTx.XactCallbacks
@@ -1042,16 +1045,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if connTx != nil && connTx.InExplicit() {
 			connTx.UncommittedEnums = ectx.UncommittedEnums
 		}
-	}
-	// Update pg_stat_activity after successful execution: upstream parks as
-	// STATE_IDLE when no transaction block is open and
-	// STATE_IDLEINTRANSACTION otherwise (postgres.c main loop).
-	if reg := s.cfg.Activity; reg != nil && connTx != nil {
-		state := "idle"
-		if connTx.InExplicit() {
-			state = "idle in transaction"
-		}
-		reg.UpdateState(connTx.ProcNum, state, "")
 	}
 	if own.open {
 		if err := own.commit(); err != nil {
@@ -2972,11 +2965,6 @@ func databaseRows(cat catalog.Catalog, pubSub *catalog.PubSub, dbName string, db
 			return nil, false
 		}
 		return publicationRowsForDBOid(pubSub, dbOid), true
-	case "pg_subscription":
-		if pubSub == nil {
-			return nil, false
-		}
-		return subscriptionRowsForDBOid(pubSub, dbOid), true
 	}
 	im, ok := cat.(*catalog.InMemory)
 	if !ok {
@@ -3050,43 +3038,6 @@ func publicationRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 			boolToText(pub.PublishTruncate),
 			boolToText(pub.PublishViaRoot),
 			string(pub.GenColsType()),
-		})
-	}
-	return out
-}
-
-// subscriptionRowsForDBOid builds the pg_subscription VirtualRows for dbOid
-// from the PubSub registry, matching the publicationRowsForDBOid convention.
-// M0119-0004 (DU-002 per-DB subscription scoping).
-func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
-	subs := ps.SubscriptionsForDBOid(dbOid)
-	if len(subs) == 0 {
-		return nil
-	}
-	out := make([][]string, 0, len(subs))
-	for _, sub := range subs {
-		ro := boolToText(sub.RunAsOwner)
-		out = append(out, []string{
-			fmt.Sprintf("%d", sub.OID),
-			// subdbid is the database the subscription was created in
-			// (MyDatabaseId), as pg_database.oid shows it. M0095-0004b5.
-			fmt.Sprintf("%d", sub.DatabaseOID()),
-			catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
-			sub.Name,
-			fmt.Sprintf("%d", sub.Owner), // subowner
-			boolToText(sub.Enabled),
-			boolToText(sub.Binary), // subbinary
-			subStreamText(sub.Streaming), // substream (M0149-0063b)
-			sub.TwoPhase(), // subtwophasestate (M0149-0068b)
-			boolToText(sub.DisableOnErr), // subdisableonerr (M0149-0071a)
-			boolToText(!sub.PasswordNotRequired), // subpasswordrequired (M0149-0116)
-			ro,    // subrunasowner
-			subOriginText(sub.Origin),    // suborigin (M0149-0062a)
-			"f",   // subfailover (upstream default)
-			sub.Conninfo,
-			sub.SlotName,
-			sub.SubSyncCommit(), // subsynccommit
-			formatStringList(sub.Publications),
 		})
 	}
 	return out
@@ -3645,6 +3596,10 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		if errors.As(planErr, &pe) {
 			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 		}
+		var ee *executor.ExecError // of a foreign-data wrapper
+		if errors.As(planErr, &ee) {
+			return ee
+		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}
@@ -3750,24 +3705,6 @@ func executorNoticeFrames(ctx *executor.Context) [][]libpq.ErrorField {
 		out = append(out, fields)
 	}
 	return out
-}
-
-// subStreamText is pg_subscription.substream for a registry subscription:
-// "f" when unset. M0149-0063b.
-func subStreamText(mode string) string {
-	if mode == "" {
-		return "f"
-	}
-	return mode
-}
-
-// subOriginText is pg_subscription.suborigin: "any" (LOGICALREP_ORIGIN_ANY)
-// when unset. M0149-0062a.
-func subOriginText(origin string) string {
-	if origin == "" {
-		return "any"
-	}
-	return origin
 }
 
 // sessionSetSetting sets a parameter of the session. A check that needs the catalog, which
