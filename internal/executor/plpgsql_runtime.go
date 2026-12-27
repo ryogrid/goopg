@@ -1122,6 +1122,9 @@ func routineContext(ctx *Context) *Context {
 }
 
 func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
+	if r.Strict && anyNull(args) {
+		return NullDatum, nil
+	}
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
