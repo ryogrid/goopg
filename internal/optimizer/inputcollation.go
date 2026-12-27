@@ -65,7 +65,7 @@ func patternOp(op parser.OpCode) bool {
 // character type of its input collation.
 func collatedFunction(name string) bool {
 	switch strings.TrimPrefix(name, "pg_catalog.") {
-	case "lower", "upper", "initcap", "substring", "regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_matches",
+	case "lower", "upper", "initcap", "casefold", "substring", "regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_matches",
 		"regexp_replace", "regexp_split_to_array", "regexp_split_to_table", "regexp_substr":
 		return true
 	}

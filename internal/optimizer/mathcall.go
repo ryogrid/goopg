@@ -191,7 +191,7 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		}
 		return coerceBuiltinArgs(fc, fn, c, given, cat)
 	}
-	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		actual := make([]uint32, len(given))
 		for i, g := range given {
 			actual[i] = g.Type
@@ -285,7 +285,7 @@ const tsvectorOID, tsqueryOID = 3614, 3615
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
-	if len(args) != len(fn.Declared) || slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if len(args) != len(fn.Declared) {
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)

@@ -18526,15 +18526,23 @@ func exprType(e Expr) catalog.Type {
 			// executor keys off the argument's Kind, so the advertised type
 			// must key off the argument's type or the wire layer prints a
 			// bytea slice as raw bytes. M0125-0021.
-			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
-				return catalog.Type{Name: "bytea"}
+			if len(x.Args) > 0 {
+				if t := exprType(x.Args[0]); isBitStringType(t) {
+					return catalog.Type{Name: "bit"}
+				} else if t.Name == "bytea" {
+					return catalog.Type{Name: "bytea"}
+				}
 			}
 			return catalog.Type{Name: "text"}
 		case "overlay":
 			// text_overlay/bytea_overlay (varlena.c): same argument-typed
 			// dispatch as substr/substring above. M0134-0070.
-			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
-				return catalog.Type{Name: "bytea"}
+			if len(x.Args) > 0 {
+				if t := exprType(x.Args[0]); isBitStringType(t) {
+					return catalog.Type{Name: "bit"}
+				} else if t.Name == "bytea" {
+					return catalog.Type{Name: "bytea"}
+				}
 			}
 			return catalog.Type{Name: "text"}
 		case "btrim", "ltrim", "rtrim":
