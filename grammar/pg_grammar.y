@@ -2863,6 +2863,10 @@ field_select_expr:
 			{
 				$$ = NewFieldSelect($<p>1, NewParamRef($<p>1, $1), $3)
 			}
+	| select_with_parens '.' attr_name
+			{
+				$$ = NewFieldSelect($<p>1, NewSubqueryExpr($<p>1, $1.(*SelectStmt)), $3)
+			}
 	| field_select_expr '.' attr_name
 			{
 				$$ = NewFieldSelect($1.Pos(), $1, $3)
@@ -2903,6 +2907,10 @@ c_expr:
 	| PARAM '.' '*'
 			{
 				$$ = NewIndirectionStar($<p>1, NewParamRef($<p>1, $1))
+			}
+	| select_with_parens '.' '*'
+			{
+				$$ = NewIndirectionStar($<p>1, NewSubqueryExpr($<p>1, $1.(*SelectStmt)))
 			}
 	/* `(expr).field[.field…]` — composite field selection (field_select_expr). */
 	| field_select_expr
