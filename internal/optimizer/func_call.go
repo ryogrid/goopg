@@ -60,6 +60,7 @@ func (t *RoutineTypes) Apply(r *catalog.Routine) *catalog.Routine {
 	}
 	cp := *r
 	cp.ArgTypes, cp.ReturnType = t.Args, t.Return
+	cp.PolymorphicResult = r.PolymorphicResult || parsefunc.IsPolymorphic(builtinTypes().TypeOID(r.ReturnType))
 	return &cp
 }
 
