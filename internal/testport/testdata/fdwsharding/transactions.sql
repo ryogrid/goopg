@@ -118,6 +118,138 @@ SELECT 1;
 COMMIT;
 SELECT count(*) FROM d;
 
+== a shard is lost at the CLOSE of an asynchronous scan
+ALTER SERVER shard{1} OPTIONS (ADD async_capable 'true');
+ALTER SERVER shard{2} OPTIONS (ADD async_capable 'true');
+ALTER SERVER shard{3} OPTIONS (ADD async_capable 'true');
+INSERT INTO d VALUES (1, 1), (2, 2), (3, 3);
+BEGIN;
+\cut 3 CLOSE
+SELECT count(*) FROM d;
+SELECT 1;
+COMMIT;
+BEGIN;
+SAVEPOINT a;
+\lose 3 CLOSE
+SELECT count(*) FROM d;
+ROLLBACK TO a;
+SELECT count(*) FROM f1;
+COMMIT;
+\cut 3 CLOSE
+SELECT count(*) FROM d;
+BEGIN;
+DECLARE c CURSOR FOR SELECT count(*) FROM d;
+FETCH 1 FROM c;
+\cut 3 CLOSE
+CLOSE c;
+SELECT 1;
+COMMIT;
+\cut 3 CLOSE
+INSERT INTO f1 SELECT 7, 7 FROM d LIMIT 1;
+SELECT count(*) FROM d;
+\cut 3 CLOSE
+DO $$DECLARE n int; BEGIN SELECT count(*) INTO n FROM d; RAISE NOTICE '% rows', n; END$$;
+BEGIN;
+SELECT count(*) FROM d;
+\break 3
+SELECT 1;
+SELECT count(*) FROM d;
+COMMIT;
+ALTER SERVER shard{1} OPTIONS (DROP async_capable);
+ALTER SERVER shard{2} OPTIONS (DROP async_capable);
+ALTER SERVER shard{3} OPTIONS (DROP async_capable);
+
+== the CLOSE of a query within a statement fails
+INSERT INTO d VALUES (1, 1), (1, 2);
+CREATE FUNCTION sqlf() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT k FROM f1';
+CREATE FUNCTION sqls() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT k FROM f1; SELECT 1';
+CREATE FUNCTION pls() RETURNS SETOF int LANGUAGE plpgsql AS 'BEGIN RETURN QUERY SELECT k FROM f1; END';
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT (SELECT max(k) FROM (SELECT k FROM f1 LIMIT 1) x) AS m;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT EXISTS (SELECT FROM f1 WHERE k > 0 OFFSET 0) AS m;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT s, (SELECT k FROM f1 WHERE f1.k <= v.s ORDER BY k LIMIT 1) AS m FROM (VALUES (1), (2)) v (s);
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+WITH x AS MATERIALIZED (SELECT k FROM f1) SELECT 1 AS m FROM x LIMIT 1;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT v.s, x.k FROM (VALUES (1), (2)) v (s) LEFT JOIN LATERAL (SELECT k FROM f1 WHERE f1.k = v.s LIMIT 1) x ON true;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT v.s FROM (VALUES (1), (2)) v (s) WHERE v.s NOT IN (SELECT k + 1 FROM f1);
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+DO $$DECLARE n int; BEGIN SELECT k INTO n FROM f1; RAISE NOTICE 'after'; END$$;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+DO $$DECLARE n int; BEGIN n := (SELECT count(*) FROM f1 WHERE random() >= 0); RAISE NOTICE 'after'; END$$;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+DO $$DECLARE n int; BEGIN FOR n IN SELECT f1.k FROM f1, generate_series(1, 100) LOOP EXIT; END LOOP; RAISE NOTICE 'after'; END$$;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+DO $$BEGIN PERFORM k FROM f1; EXCEPTION WHEN connection_exception THEN RAISE NOTICE 'caught'; END$$;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+COPY (SELECT k FROM f1) TO STDOUT;
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT sqlf();
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT * FROM sqls();
+SELECT 'next' AS n;
+ROLLBACK;
+BEGIN;
+SELECT count(*) FROM f2;
+\cut 1 CLOSE
+SELECT * FROM pls();
+SELECT 'next' AS n;
+ROLLBACK;
+DROP FUNCTION sqlf(), sqls(), pls();
+
 == an idle connection is lost between transactions
 SELECT count(*) FROM d;
 \break 2

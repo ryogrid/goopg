@@ -172,6 +172,9 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-24 `x = ANY (ARRAY(SELECT ...))` is sent for text types, if the subquery has the default collation, and for an array of arrays; so is
   `x = (SELECT min(x) ...)`. The elements of an array that is a parameter or the result of an InitPlan are parsed once, and nine or more are
   looked up in a set, also for `<> ALL` (150000 rows and 54 elements: 1.6 s before, 0.08 s now, PostgreSQL 0.04 s)
+- [x] S-25 (done) A CLOSE that failed was an error of the next statement on the connection, or of COMMIT, when other shards were committed already: nobody
+  waited for the answer (S-22). An Append waits now for the answers of all its scans together, before the statement ends. CLOSE of a cursor, SQL and PL/pgSQL
+  functions and sublinks dropped such an error, also of a scan that is not async. Test: two scenarios in fdwsharding/transactions.sql
 - [x] S-17 (done) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network. The last part: the EXPLAINs of remote estimates run on all servers at once (design 16 §10b); with 16 shards 4 ms away planning took 0.9 to 2 s, now 0.1 to 0.3 s
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
 - [x] S-14 (done) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; a shard chooses the joins of Q18 as PostgreSQL does with the same

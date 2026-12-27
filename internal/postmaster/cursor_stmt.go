@@ -36,7 +36,7 @@ func (s *Server) declareCursor(ectx *executor.Context, connTx *connTxState, dc *
 	// DECLARE (PortalStart). M0118-0008.
 	if cur, found := connTx.cursorLookup(dc.Name); found {
 		if err := s.openCursor(ectx, cur, dc.Query, connTx.SessCtx); err != nil {
-			connTx.cursorClose(dc.Name)
+			_ = connTx.cursorClose(dc.Name)
 			return err
 		}
 	}
@@ -87,8 +87,7 @@ func closeCursor(connTx *connTxState, name string) (string, error) {
 		if err := connTx.pinnedCursors(); err != nil {
 			return "", err
 		}
-		connTx.cursorClose("")
-		return "CLOSE CURSOR ALL", nil
+		return "CLOSE CURSOR ALL", connTx.cursorClose("")
 	}
 	cur, found := connTx.cursorLookup(name)
 	if !found {
@@ -97,8 +96,7 @@ func closeCursor(connTx *connTxState, name string) (string, error) {
 	if err := pinnedCursor(name, cur); err != nil {
 		return "", err
 	}
-	connTx.cursorClose(name)
-	return "CLOSE CURSOR", nil
+	return "CLOSE CURSOR", connTx.cursorClose(name)
 }
 
 // cursorFields is the row description of a cursor, nil if it has none.

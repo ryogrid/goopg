@@ -561,6 +561,7 @@ func (o *foreignScanOp) end() error {
 		return nil
 	}
 	err := o.state.End()
+	o.ctx.noteEndError(err)
 	o.ended, o.endedIn, o.state = o.state, o.ctx, nil
 	if o.areq != nil {
 		o.areq.state = nil

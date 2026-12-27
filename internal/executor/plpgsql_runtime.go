@@ -1215,7 +1215,9 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
-			_ = op.Close()
+			if err := op.Close(); err != nil {
+				return Datum{}, child.withErrContext(err)
+			}
 		}
 		if ctx != nil {
 			for _, n := range child.TakeNotices() {
@@ -1261,7 +1263,9 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
-			_ = op.Close()
+			if err := op.Close(); err != nil {
+				return Datum{}, child.withErrContext(err)
+			}
 			continue
 		}
 		// Last statement: collect return value.
@@ -1294,6 +1298,10 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 				}
 			}
 		}
+		cols := op.Schema()
+		if err := op.Close(); err != nil {
+			return Datum{}, child.withErrContext(err)
+		}
 		if ctx != nil {
 			for _, n := range child.TakeNotices() {
 				ctx.AddNotice(n)
@@ -1302,7 +1310,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if !gotRow {
 			return NullDatum, nil // the query's coercions had no row to act on
 		}
-		if cols := op.Schema(); len(cols) > 0 {
+		if len(cols) > 0 {
 			if out, _, err = userCast(child, out, cols[0].Type, r.ReturnType, parsefunc.CoerceAssignment); err != nil {
 				return Datum{}, child.withErrContext(err)
 			}
@@ -1571,7 +1579,9 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 					return child.withErrContext(nextErr)
 				}
 			}
-			_ = op.Close()
+			if err := op.Close(); err != nil {
+				return child.withErrContext(err)
+			}
 			continue
 		}
 		// Last statement: collect SETOF rows.
@@ -1629,6 +1639,9 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			if err := result.appendValue(coerced); err != nil {
 				return err
 			}
+		}
+		if err := op.Close(); err != nil {
+			return child.withErrContext(err)
 		}
 		if ctx != nil {
 			for _, n := range child.TakeNotices() {
@@ -2467,8 +2480,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					}
 				}
 			}
-			op.Close()
-			return nil
+			return op.Close()
 		})
 		if perr != nil {
 			return Datum{}, flowNone, perr
@@ -3006,13 +3018,16 @@ func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog, plann
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	d := row[0].MaterializeArena()
+	if err := op.Close(); err != nil {
+		return Datum{}, catalog.Type{}, err
+	}
 	if out := plan.Output(); len(out) > 0 && d.Kind == KindString && !out[0].Type.IsArray {
 		// The interpreter's own floats are numeric Datums, which an assignment
 		// to an integer rounds; it takes text for a literal.
@@ -3431,11 +3446,11 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.T
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
@@ -3443,6 +3458,9 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.T
 		return Datum{}, catalog.Type{}, &ExecError{Code: "21000", Message: multipleRowsSubquery}
 	} else if e2 != nil && e2 != EOF {
 		return Datum{}, catalog.Type{}, e2
+	}
+	if err := op.Close(); err != nil {
+		return Datum{}, catalog.Type{}, err
 	}
 	var t catalog.Type
 	if out := plan.Output(); len(out) > 0 {
@@ -4845,7 +4863,9 @@ func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (rows 
 			}
 			rows++
 		}
-		op.Close()
+		if err := op.Close(); err != nil {
+			return 0, last, hasRows, err
+		}
 		// A DML statement's count is the rows it processed, not the rows
 		// it returned: PG's SPI_processed (FOUND, ROW_COUNT) is es_processed,
 		// the same count as the command tag, so `INSERT …` without

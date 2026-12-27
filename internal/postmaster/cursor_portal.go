@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -102,7 +103,8 @@ func (c *portalOpenContext) follow(stmt context.Context) (stop func() bool) {
 // a plan that sees its context cancelled leaves its foreign cursors to the
 // remote transaction's end.
 //
-// The error is that of the triggers of a statement that changes rows.
+// The error is that of a foreign scan's end, or of the triggers of a statement that
+// changes rows.
 func (p *cursorPortal) close(abort bool) error {
 	if p == nil {
 		return nil
@@ -122,7 +124,9 @@ func (p *cursorPortal) close(abort bool) error {
 		err = p.op.Close()
 	}
 	p.ectx.EndForeignScans()
-	p.ectx.CloseSubPlans()
+	if serr := p.ectx.CloseSubPlans(); err == nil {
+		err = serr
+	}
 	p.ectx.ReleaseSpillFiles()
 	if p.mctx != nil {
 		p.mctx.Release()
@@ -310,7 +314,9 @@ func (cur *cursorEntry) dropPassed() {
 // recall runs the plan again up to row n, after which the cursor keeps its rows.
 // For n = 0, the cursor starts again and nothing is known of its next steps.
 func (cur *cursorEntry) recall(ctx context.Context, n int) error {
-	closeCursorPortals([]*cursorEntry{cur}, false)
+	if err := closeCursorPortals([]*cursorEntry{cur}, false); err != nil {
+		return err
+	}
 	cur.Rows, cur.madeOf, cur.dropped = nil, nil, 0
 	if err := cur.again(); err != nil {
 		return err
@@ -430,14 +436,16 @@ func (c *connTxState) cursorUses(oid uint32) bool {
 }
 
 // closeCursorPortals drops the portals of the given cursors.
-func closeCursorPortals(entries []*cursorEntry, abort bool) {
+func closeCursorPortals(entries []*cursorEntry, abort bool) (err error) {
 	for _, e := range entries {
 		if e.forget != nil {
 			e.forget()
 		}
 		if e.portal != nil {
-			e.portal.close(abort)
+			// After an error the transaction aborts.
+			err = cmp.Or(err, e.portal.close(abort || err != nil))
 			e.portal = nil
 		}
 	}
+	return err
 }

@@ -30,7 +30,7 @@ func (p sessionPortals) Open(ctx *executor.Context, name string, plan optimizer.
 	cur := p.c.cursorCreate(name, sql, options, sess)
 	cur.whole = executor.ChangesRows(stmt)
 	if err := startPortal(ctx, cur, plan, stmt, p.c.SessCtx); err != nil {
-		p.c.cursorClose(name)
+		_ = p.c.cursorClose(name)
 		return "", err
 	}
 	return name, nil

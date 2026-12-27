@@ -349,8 +349,9 @@ goopg sends the same statements, as separate protocol messages in the same order
 
 - sends the first FETCH behind the DECLARE (`client.Conn.SendQueryAhead`). The answer to the DECLARE is read first and its error is the one
   that is reported; the FETCH then fails too, and its error is dropped. When only the DECLARE has been answered, the Append goes on waiting;
-- keeps the CLOSE as the connection's pending request (`pendingClose`). It is read before the next command on the connection, at the latest
-  before RELEASE SAVEPOINT or COMMIT, so its error still fails the transaction. An abort reads it if it is there, and cancels otherwise.
+- keeps the CLOSE as the connection's pending request (`pendingClose`). When the Append has closed all its scans it reads the answers
+  (`ForeignAsyncScanState.Ended`): one round trip for all servers. An error is so one of the statement that failed, not of the next one, and comes before
+  the COMMIT of another server. An abort reads an answer if it is there, and cancels otherwise.
 
 START TRANSACTION (S-23) is sent when an async scan is begun, and is the connection's pending request (`pendingStart`) until all scans of the
 Append, or of the cursor that is declared, are begun (`ForeignAsyncScanState.Begun`). This is one round trip for all servers and not one for

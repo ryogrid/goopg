@@ -1009,7 +1009,7 @@ func (c *connTxState) cursorCreate(name, sql string, options parser.CursorOption
 	if sess != nil {
 		entry.forget = sess.RecordCursorClose(func() {
 			if cur, ok := c.cursorLookup(name); ok && cur == entry && !entry.held {
-				c.cursorsDrop(name, true)
+				_ = c.cursorsDrop(name, true)
 			}
 		})
 	}
@@ -1029,9 +1029,9 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 
 // cursorClose removes a named cursor (or all cursors when name is "").
 // A closed cursor's portal is dropped (PortalDrop).
-func (c *connTxState) cursorClose(name string) { c.cursorsDrop(name, false) }
+func (c *connTxState) cursorClose(name string) error { return c.cursorsDrop(name, false) }
 
-func (c *connTxState) cursorsDrop(name string, abort bool) {
+func (c *connTxState) cursorsDrop(name string, abort bool) error {
 	var closed []*cursorEntry
 	c.mu.Lock()
 	if name == "" {
@@ -1046,7 +1046,7 @@ func (c *connTxState) cursorsDrop(name string, abort bool) {
 		delete(c.Cursors, name)
 	}
 	c.mu.Unlock()
-	closeCursorPortals(closed, abort)
+	return closeCursorPortals(closed, abort)
 }
 
 // preCommitPortals is PreCommit_Portals: the transaction's WITH HOLD cursors are
@@ -1069,7 +1069,9 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 		}
 	}
 	c.mu.Unlock()
-	closeCursorPortals(drop, false)
+	if err := closeCursorPortals(drop, false); err != nil {
+		return true, err
+	}
 	if isPrepare && len(hold) > 0 {
 		return true, &executor.ExecError{Code: "0A000",
 			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
@@ -1098,7 +1100,7 @@ func (c *connTxState) dropPortals() {
 		}
 	}
 	c.mu.Unlock()
-	closeCursorPortals(drop, true)
+	_ = closeCursorPortals(drop, true)
 }
 
 // releaseTableLocks drops the relation locks of the transaction block.
