@@ -326,3 +326,7 @@ EXECUTE p2(6);
 EXECUTE p2(NULL);
 DEALLOCATE ALL;
 RESET plan_cache_mode;
+
+-- The order of the other member of the class counts for LIMIT.
+EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, p.line FROM orders_2 o JOIN plain p ON p.oid = o.oid ORDER BY o.oid, p.line LIMIT 5;
+SELECT o.oid, p.line FROM orders_2 o JOIN plain p ON p.oid = o.oid ORDER BY o.oid, p.line LIMIT 5;
