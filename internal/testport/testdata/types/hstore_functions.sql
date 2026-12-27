@@ -1,7 +1,6 @@
 -- hstore.sql of PostgreSQL's contrib/hstore, with part of its data, without the options of gist
 -- and without the index of btree.
 create extension hstore;
-\cd /tmp/claude-1000/s/133149178891/scratchpad/q/w-ddl/hsx/src
 
 set escape_string_warning=off;
 

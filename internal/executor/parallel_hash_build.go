@@ -130,14 +130,14 @@ func (sb *sharedHashBuild) release(ctx *Context) {
 // releaseSharedHashBuilds retracts a Gather's publication from ctx and
 // unlinks the batch files it carried. Called from Gather / GatherMerge Close
 // AFTER the fan-out has joined — no participant may still be reading.
-func releaseSharedHashBuilds(ctx *Context) {
+func releaseSharedHashBuilds(ctx *Context, own map[*optimizer.Join]*sharedHashBuild) {
 	if ctx == nil {
 		return
 	}
-	for _, sb := range ctx.SharedHashBuilds {
+	for _, sb := range own {
 		sb.release(ctx)
 	}
-	ctx.SharedHashBuilds = nil
+	ctx.SharedHashBuilds = withoutShared(ctx.SharedHashBuilds, own)
 }
 
 // applySharedBuild adopts a published table instead of building one.

@@ -234,7 +234,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	// shape of local_filters.go:conjunctIsLocalEligible. Fail-closed by
 	// construction: an unenumerated type aborts the walk (OnUnknown) and the
 	// rel is read as parallel-unsafe.
-	"considerparallel.go:isParallelSafeExpr": nonRecursiveClassifier,
+	"considerparallel.go:parallelSafeExpr": nonRecursiveClassifier,
 	"createplanjoin.go:translateToLayout": nonRecursiveClassifier,
 	// Added by the M0125-0035 CTE-body arm. Both are built on the
 	// exprwalk primitives — walkExprRefs carries the recursion and

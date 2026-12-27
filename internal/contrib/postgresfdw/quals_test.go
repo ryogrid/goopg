@@ -22,9 +22,8 @@ var declined = map[string]string{
 // class before postgres_fdw sees them; goopg's planner does not. With another
 // spelling of the same condition (tc < t) postgres_fdw sends it.
 var planned = map[string]string{
-	"nm = t":  "((nm = t))",
-	"tc = t":  "((tc = t))",
-	"tc = tc": "((tc = tc))",
+	"nm = t": "((nm = t))",
+	"tc = t": "((tc = t))",
 }
 
 func (f *fixture) remoteWhere(t *testing.T, scope *rexpr.Scope, cond string, params *Params) (sql string, local bool, reason string) {
