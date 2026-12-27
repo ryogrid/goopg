@@ -763,6 +763,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// radius was 2 keep-assertions adjudicated against PG. Join-order may
 	// still not fall — the DP must also CHOOSE PG's order (costing half,
 	// K26 §9.2) — but the candidate half is now open.
+	written := slices.Clone(conjuncts)
 	if synth := inferTransitiveEqualities(conjuncts); len(synth) > 0 {
 		conjuncts = append(conjuncts, synth...)
 	}
@@ -836,6 +837,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		derived = append(derived, belowFull...)
 		for _, lk := range outerLinks {
 			for _, c := range splitAnd(lk.pred) {
+				if redundant[c] {
+					written = append(written, c)
+				}
 				if redundant[c] || doneByFull[c] {
 					continue
 				}
@@ -982,6 +986,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		}
 		delayedQuals = append(delayedQuals, newDelayedQual(delayedCondition{c, scope}, outerLinks, ctx.joinInfoList, spans))
 	}
+	written = append(written, semiQuals...)
 	conjuncts, ecInner, semiQuals = semiConstantClasses(conjuncts, ecInner, semiQuals, spans, ctx.joinInfoList, outerNullable, scans, outerRefs)
 	reduced := reducedPulledEqualities(ecInner, semiQuals, spans, leafRangeRelSet(nReal, len(scans)), ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, reduced...)
@@ -1000,6 +1005,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		conjuncts = append(slices.DeleteFunc(conjuncts, func(c Expr) bool { return redundant[c] }), derived...)
 	}
 	conjuncts = places.inOrder(conjuncts)
+	constJoins := constJoinsOf(written, slices.Concat(conjuncts, delayedClauses(delayedQuals)))
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
 	// The join with a lateral leaf pushes its outer row below these conditions.
 	raised := func(from map[int]int) bool {
@@ -1493,6 +1499,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		ecWant = foreignOrientation(searched, ecWant)
 	}
 	applyECOrientation(searched, ecWant)
+	noteConstJoins(searched, constJoins)
 	for _, c := range conjuncts {
 		orientECExpr(c, ecWant)
 	}
@@ -1500,7 +1507,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// (searchedBoundaryRebuild) is lowered after this point, with clause
 	// copies the line above never saw.
 	if rel := searchedRelOf(searched); rel != nil {
-		rel.ecWant = ecWant
+		rel.ecWant, rel.constJoins = ecWant, constJoins
 	}
 	return searched, residual, true
 }

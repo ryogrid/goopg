@@ -61,6 +61,19 @@ func pruneDummyUnionAllArms(n Node) Node {
 // three the outer link does not know that of the first member; its scan is marked by the
 // inner link already, and foreignInputOf does not find it again.
 func onlySetOpMember(member Node, simple bool) Node {
+	if simple {
+		n := member
+		for {
+			if x, ok := n.(*Project); ok {
+				n = x.Child
+				continue
+			}
+			break
+		}
+		if x, ok := n.(interface{ setLoneMember() }); ok && isTargetLeaf(n) {
+			x.setLoneMember()
+		}
+	}
 	if in := foreignInputOf(member); in != nil {
 		for _, b := range in.ctx.BaseContexts() {
 			b.Scan.alone, b.Scan.onlyMember = true, simple && in.ctx.Join == nil
