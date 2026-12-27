@@ -493,6 +493,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-113 (done) A field or star of a scalar subquery, `(select p from t).x`, was a syntax error, also with more parentheses.
 - [x] P18-114 (done, hotfix 53c0e42cd) `update c set q.t = 'new' from ta ...` with the join pushed down lost the other fields of q, `a[1] = 7` the other elements: the old value of the column was not fetched.
 - [x] P18-115 (done, hotfix 8279d1a41) A whole row of a pushed join below a projection (a subquery with a computed output beside it) had the values of the first row in every row.
+- [x] P18-116 (done) The whole row of a foreign table with a virtual generated column in a pushed join was refused: the server was asked for the column. Open: PostgreSQL pushes a join whose virtual columns are read, goopg computes it here.
 - [x] Not a defect of goopg: seed 6941 of the random layouts differs because PostgreSQL 18.3 loses the condition `t3.v is not null` of a `NOT IN` subquery with a foreign join and LIMIT. It is the defect in docs/design/postgres-fdw/appendix/a6-postgresql-limit-over-one-time-filter.md, like seed 3263 of the random changes.
 - [x] P18-120 (done) PL/pgSQL had no `$0`, the variable for the result of a function with a polymorphic result, so `r alias for $0` was refused. Test: script types/plpgsql_time_bit_result_variable
 - [x] P18-121 (done) PL/pgSQL: operators and functions of a time of day or a bit string in a variable failed (`t - interval '1 hour'`, `extract(hour from t)`, `b & B'01'`). Same test
