@@ -506,7 +506,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-146 (done) `||` beside an array function or ARRAY(SELECT ...) guessed from the values: `string_to_array('a,b', ',') || s` was the text `{a,b}y`, `array_remove(a, 'q') || NULL::text` was NULL.
 - [x] P18-147 (done) IS [NOT] NULL of an outer column of a composite type in a subquery took the scalar test: `DELETE ... WHERE 1 IN (SELECT ... WHERE c.q IS NULL)` deleted wrong rows. IS NULL of `'{a}'::text[]` is folded.
 - [ ] P18-148 (open) A LEFT JOIN to a subquery that is distinct for the join columns (aggregate, GROUP BY) is not removed (query_is_distinct_for); seed 13454.
-- [ ] P18-149 (open) `array_append(int_array, 2.5)` is refused, PostgreSQL gives `numeric[]`. A constant row `'(,)'::pt IS NULL` in WHERE is a filter of the scan, PostgreSQL has a One-Time Filter.
+- [x] P18-149 (done) `array_append(int_array, 2.5) || 1.5` was refused: the array was taken for `int[]`.
+- [ ] P18-150 (open) A constant row `'(,)'::pt IS NULL` in WHERE is a filter of the scan, PostgreSQL has a One-Time Filter.
 - [x] Not a defect of goopg: seed 6941 of the random layouts differs because PostgreSQL 18.3 loses the condition `t3.v is not null` of a `NOT IN` subquery with a foreign join and LIMIT. It is the defect in docs/design/postgres-fdw/appendix/a6-postgresql-limit-over-one-time-filter.md, like seed 3263 of the random changes.
 - [x] P18-120 (done) PL/pgSQL had no `$0`, the variable for the result of a function with a polymorphic result, so `r alias for $0` was refused. Test: script types/plpgsql_time_bit_result_variable
 - [x] P18-121 (done) PL/pgSQL: operators and functions of a time of day or a bit string in a variable failed (`t - interval '1 hour'`, `extract(hour from t)`, `b & B'01'`). Same test
