@@ -325,7 +325,7 @@ func spillParticipants(t *testing.T, plan *optimizer.Join, probeRows, buildRows 
 			t.Fatalf("shared inner file %s did not survive the participants: %v", p, err)
 		}
 	}
-	releaseSharedHashBuilds(ctx)
+	releaseSharedHashBuilds(ctx, ctx.SharedHashBuilds)
 	for _, p := range paths {
 		if _, err := os.Stat(p); err == nil {
 			t.Fatalf("shared inner file %s survived the release", p)
@@ -415,7 +415,7 @@ func TestSharedSpillingBuildFilesAreSettled(t *testing.T) {
 		t.Fatalf("prebuild: %v", err)
 	}
 	ctx.SharedHashBuilds = builds
-	defer releaseSharedHashBuilds(ctx)
+	defer releaseSharedHashBuilds(ctx, ctx.SharedHashBuilds)
 	d := builds[plan].batches
 	if d == nil || d.nbatch < 4*d.origNBatch {
 		t.Fatalf("precondition: want at least two doublings, got nbatch=%d orig=%d", d.nbatch, d.origNBatch)
@@ -1271,7 +1271,7 @@ func TestSharedBatchLoaderPanicPublishesError(t *testing.T) {
 	const lw, rw = 2, 2
 	ctx, plan, sb := sharedSpillDesc(t, 128<<10)
 	defer func() {
-		releaseSharedHashBuilds(ctx)
+		releaseSharedHashBuilds(ctx, ctx.SharedHashBuilds)
 		ctx.ReleaseSpillFiles()
 	}()
 	d := sb.batches
