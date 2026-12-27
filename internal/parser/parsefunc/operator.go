@@ -90,7 +90,7 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 	if o == nil {
 		Fail("its operand types or function")
 	}
-	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) && !implemented[o.Code] {
+	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) && (!implemented[o.Code] || o.Left == AnyEnumOID) {
 		if op.Quantifier != "" && input[1] == UnknownOID { // else the array is there
 			declared := []uint32{o.Left, o.Right}
 			c.EnforceGenericTypeConsistency(input, declared, o.Result)
