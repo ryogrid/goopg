@@ -20150,6 +20150,8 @@ func outerRefEscapes(inner Expr, depth int, esc outerRefPred) bool {
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
 	case *MultiAssignSubqRow:
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
+	case *MultiAssignSubqElem:
+		return x.Row != nil && outerRefEscapes(x.Row, depth, esc)
 	case *InExpr:
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
 	case *ExistsExpr:

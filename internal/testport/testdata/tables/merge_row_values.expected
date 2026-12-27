@@ -47,3 +47,35 @@ merge into l using (select s, a from s1 s) q on (q.s).a=l.a when matched then do
 (0 rows)
 
 MERGE 0
+create schema ws; set search_path = ws; create table b (id int, k int, z int); insert into b values (1, 21, 41), (2, 22, 42); create table l (id int, k int, v int); insert into l values (1, 21, 0), (2, 22, 0);
+CREATE SCHEMA
+SET
+CREATE TABLE
+INSERT 0 2
+CREATE TABLE
+INSERT 0 2
+begin; merge into l using b t7 on l.id = t7.id when matched then update set (v, k) = (select 1, t7.k + l.k from b where b.id = l.id) returning l.*; rollback;
+BEGIN
+ id | k  | v 
+----+----+---
+  1 | 42 | 1
+  2 | 44 | 1
+(2 rows)
+
+MERGE 2
+ROLLBACK
+begin; merge into l using b t7 on l.id = t7.id when matched then update set (v, k) = (select 1, t7.z + l.k) returning l.*; rollback;
+BEGIN
+ id | k  | v 
+----+----+---
+  1 | 62 | 1
+  2 | 64 | 1
+(2 rows)
+
+MERGE 2
+ROLLBACK
+drop schema ws cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table b
+drop cascades to table l
+DROP SCHEMA
