@@ -335,9 +335,9 @@ func projectVarying(targets []optimizer.Expr, child Operator) []int {
 	if io, ok := child.(*instrumentedOp); ok {
 		child = io.inner
 	}
-	var needed []bool
+	var needed, inRow []bool
 	if scan, ok := child.(*foreignScanOp); ok && scan.plan.Operation == optimizer.ForeignSelect && len(scan.plan.Virtual) == 0 {
-		needed = scan.plan.Needed
+		needed, inRow = scan.plan.Needed, scan.plan.InRow
 	}
 	out := make([]int, 0, len(targets))
 	for i, t := range targets {
@@ -345,7 +345,7 @@ func projectVarying(targets []optimizer.Expr, child Operator) []int {
 		case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
 			continue
 		case *optimizer.ColumnRef:
-			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] {
+			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] && (inRow == nil || !inRow[x.Index]) {
 				continue
 			}
 		}
