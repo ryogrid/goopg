@@ -388,7 +388,7 @@ func (o *transactionOp) clearCtxTransaction() {
 // sub-XID so they can be selectively aborted by execRollbackTo.
 func (o *transactionOp) execSavepoint() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -433,7 +433,7 @@ func (o *transactionOp) startSavepoint(sess *BasicSession) error {
 // committed and restores the effective writer XID to the parent level.
 func (o *transactionOp) execRelease() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "RELEASE SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -460,7 +460,7 @@ func (o *transactionOp) execRelease() error {
 // entry with a new sub-XID for continued use.
 func (o *transactionOp) execRollbackTo() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)

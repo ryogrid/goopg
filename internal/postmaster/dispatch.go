@@ -954,7 +954,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				return s.writePlanError(w, perr)
 			}
 		}
-		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &own.open, precached)
+		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, own, precached)
 		stmtCancel()
 		ectx.Ctx = commitCtx
 		ectx.Params = restoreParams
@@ -1010,6 +1010,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.Session = next
 			ectx.UseCommandIDs(next)
 			ectx.Now = ectx.StatementNow
+			ectx.UncommittedEnums = nil
+			sess.BeginImplicitTransaction(true)
 			if err := own.beginNext(ectx, sessionDefaultIsolation(sess)); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
@@ -3117,11 +3119,11 @@ func formatStringList(xs []string) string {
 	return out + "}"
 }
 
-// autoCommitPtr, if non-nil, is set to false when a BEGIN starts an
-// explicit transaction (telling the caller not to auto-commit).
+// own.open is set to false when a BEGIN takes the transaction, or a COMMIT or
+// ROLLBACK ends it.
 // cachedNode, when non-nil, is a pre-validated plan from the cross-session
 // plan cache — planner.Plan is skipped. M0098-0005.
-func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, autoCommitPtr *bool, cachedNode ...optimizer.Node) error {
+func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, own *ownXact, cachedNode ...optimizer.Node) error {
 	// M0127-P3.3: unlink whatever spill files this statement still owns,
 	// success or failure. Operators unlink eagerly when they can, but an
 	// Open that errors after a build spilled — or a cancelled query — never
@@ -3140,7 +3142,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// commit. Handled at the server layer (the planner has no node for them);
 	// COMMIT/ROLLBACK PREPARED re-enter this function with a synthetic
 	// COMMIT/ROLLBACK so the canonical finalisation path runs. M0118-0009.
-	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, autoCommitPtr); handled {
+	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, own); handled {
 		return err
 	}
 	planNow := func() (optimizer.Node, error) {
@@ -3204,7 +3206,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// protocol drives the SAME one rather than a re-derived copy (M0132-S2);
 	// this arm only renders the outcome as simple-query wire frames.
 	if txNode, ok := node.(*optimizer.Transaction); ok {
-		if out := s.applyTransactionVerb(ctx, connTx, txNode, autoCommitPtr); out.Handled {
+		if out := s.applyTransactionVerb(ctx, connTx, txNode, &own.open); out.Handled {
 			if out.Err != nil {
 				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
 			}
@@ -3213,6 +3215,9 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 			}
 			if out.Warn {
 				_ = w.WriteNoticeResponse(noTransactionInProgressNotice())
+			}
+			if err := own.endOutsideBlock(txNode.Verb); err != nil {
+				return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 			}
 			return w.WriteCommandComplete(out.Tag)
 		}

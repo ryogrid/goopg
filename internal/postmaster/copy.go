@@ -280,8 +280,11 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if connTx != nil {
 		own.slot = []int32{connTx.ProcNum}
 	}
+	var prior *executor.Context
 	if connTx != nil && connTx.InExplicit() {
 		own.tx = connTx.Tx() // an extended-protocol COPY joins the block
+	} else if x, last := connTx.takePipeline(); x != nil {
+		own, prior = x, last // or the pipeline
 	} else if err := own.begin(); err != nil {
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	} else {
@@ -291,7 +294,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	defer func() {
 		if !streaming {
 			stmtDone()
-			own.abort() // unless it has ended
+			if connTx == nil || connTx.pipeline != own {
+				own.abort() // unless it has ended
+			}
 		}
 	}()
 	snap, err := s.cfg.TxnMgr.SnapshotFor(own.tx)
@@ -325,6 +330,8 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		ectx.SetCmdCounter(sess.CmdCounter())
 		ectx.SetComboCIDStore(sess.ComboCIDStore())
 		ectx.TxnLockBackendID = connTx.LockBackendID
+	} else if prior != nil {
+		own.join(ectx, prior)
 	}
 	ectx.CommandCounterIncrement()
 	ectx.CmdID = ectx.GetCurrentCommandId(true)
@@ -414,7 +421,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			return fail(err)
 		}
 		stmtDone()
-		if err := own.commit(); err != nil {
+		if err := own.endCopy(e != nil); err != nil {
 			return fail(err)
 		}
 		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
@@ -819,7 +826,7 @@ func (st *copyInState) complete(w *libpq.FrameWriter, rows int64) error {
 			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 		st.stmtDone()
-		if err := st.own.commit(); err != nil {
+		if err := st.own.endCopy(st.extended); err != nil {
 			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 	}

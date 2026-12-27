@@ -55,7 +55,7 @@ func (o *vacuumOp) Open(ctx *Context) error {
 	// vacuum(): the VACUUM command (not ANALYZE alone) calls
 	// PreventInTransactionBlock. M0095-0004i5a.
 	if _, ok := o.plan.Stmt.(*parser.VacuumStmt); ok {
-		if err := preventInTransactionBlock(ctx, "VACUUM"); err != nil {
+		if err := runsOwnTransactions(ctx, "VACUUM"); err != nil {
 			return err
 		}
 	}

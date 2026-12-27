@@ -248,3 +248,13 @@ func planCacheIsCacheable(node optimizer.Node) bool {
 	}
 	return !optimizer.HasForeignScan(node) && !optimizer.PlanIsPrivate(node)
 }
+
+// isTransactionControlKeyword reports whether a statement's leading keyword makes it
+// transaction control.
+func isTransactionControlKeyword(kw string) bool {
+	switch kw {
+	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE":
+		return true
+	}
+	return false
+}

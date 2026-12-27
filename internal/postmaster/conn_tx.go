@@ -96,6 +96,9 @@ type connTxState struct {
 	// of a prepared xact and the pg_prepared_xacts view are deferred.
 	// M0118-0009 (prepared-transactions).
 	preparedGid string
+	// pipeline is the transaction of the Execute messages since the last Sync, if
+	// they are not in a transaction block.
+	pipeline *ownXact
 	// isPrepared marks a prepared transaction: an empty gid ('') is a valid
 	// one, so preparedGid alone cannot say. M0149-0068a.
 	isPrepared bool

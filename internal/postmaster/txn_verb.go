@@ -363,6 +363,7 @@ func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *o
 			// Promote the current auto-commit transaction to explicit.
 			*autoCommitPtr = false
 			connTx.setAbortXact(nil)
+			connTx.pipeline = nil
 			commandIDs := ctx.CommandIDs()
 			connTx.Begin(ctx.Tx)
 			connTx.started = ctx.Now

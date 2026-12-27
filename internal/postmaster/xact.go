@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -96,6 +97,9 @@ type ownXact struct {
 	advisoryOwner any
 	// releaseLocks drops the locks of the statement; may be nil.
 	releaseLocks func()
+	backendID    lmgr.BackendID // of the statements, see wireStatementLocks
+	// ddl is set if a statement has changed the catalog.
+	ddl bool
 }
 
 // begin starts the transaction (StartTransaction) at the session's default
@@ -234,8 +238,15 @@ func (x *ownXact) betweenRelations(stmt parser.Stmt) func(*executor.Context) err
 // As in xact.c the callbacks (callback) run before the locks are released.
 func (x *ownXact) finish(callback func(*executor.XactCallbacks)) {
 	x.open = false
+	if x.ddl && x.s.pc != nil {
+		x.s.pc.Invalidate()
+	}
+	x.ddl = false
 	if x.connTx != nil {
 		x.connTx.setAbortXact(nil)
+		if x.connTx.pipeline == x {
+			x.connTx.pipeline = nil
+		}
 		callback(x.connTx.XactCallbacks)
 	}
 	executor.ReleaseAdvisoryTransactionLocks(x.advisoryOwner)
@@ -286,7 +297,7 @@ func (s *Server) abortFailedCommit(ctx *executor.Context, connTx *connTxState) {
 // installXactHooks connects a connection's frame writer to its transaction
 // state: the status byte of ReadyForQuery, and AbortCurrentTransaction, which
 // PostgresMain runs after sending an ErrorResponse and before anything else.
-func (s *Server) installXactHooks(w *libpq.FrameWriter, connTx *connTxState) {
+func (s *Server) installXactHooks(w *libpq.FrameWriter, sess *misc.SessionRegistry, connTx *connTxState) {
 	connTx.abortsOnError = true
 	connTx.XactCallbacks = &executor.XactCallbacks{
 		Warning: func(code, msg, detail, hint, where string) {
@@ -296,7 +307,11 @@ func (s *Server) installXactHooks(w *libpq.FrameWriter, connTx *connTxState) {
 	w.TxStatusFn = connTx.wireStatus
 	w.OnErrorSent = func() {
 		connTx.runAbortXact()
-		if connTx.InExplicit() && !connTx.IsFailed() {
+		if !connTx.InExplicit() {
+			// An Execute that needs no transaction of the storage: SET, NOTIFY.
+			connTx.takePendingNotify()
+			sess.EndImplicitTransaction(false)
+		} else if !connTx.IsFailed() {
 			connTx.abortCurrentLevel(s.cfg.TxnMgr)
 		}
 	}

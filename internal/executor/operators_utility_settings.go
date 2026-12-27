@@ -234,8 +234,8 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// dropped by the postmaster before this runs; sequences and temp
 		// tables follow below, shared with DISCARD SEQUENCES / TEMP.
 		if stmt.Mode == "ALL" {
-			if o.ctx != nil && o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-				return nil, &ExecError{Code: "25001", Message: "DISCARD ALL cannot run inside a transaction block"}
+			if err := preventInTransactionBlock(o.ctx, "DISCARD ALL"); err != nil {
+				return nil, err
 			}
 			if o.ctx != nil {
 				if o.ctx.SetSessionAuthorization != nil {
@@ -378,8 +378,8 @@ func (o *utilitySettingsOp) execAlterSystem(stmt *parser.AlterSystemStmt) error 
 	if o.ctx == nil || o.ctx.AlterSystem == nil {
 		return &ExecError{Code: "0A000", Message: "ALTER SYSTEM is not supported in this context"}
 	}
-	if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25001", Message: "ALTER SYSTEM cannot run inside a transaction block"}
+	if err := preventInTransactionBlock(o.ctx, "ALTER SYSTEM"); err != nil {
+		return err
 	}
 	name := strings.ToLower(stmt.Name)
 	// ExtractSetVariableArgs runs before the permission check upstream.

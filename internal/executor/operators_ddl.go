@@ -620,6 +620,9 @@ func (o *ddlOp) inPlaceTablespacesEnabled() bool {
 // errors for a single quote in the location, a non-absolute location and a
 // reserved "pg_" name are PG's, word for word. M0095-0003.
 func (o *ddlOp) execCreateTablespace(s *parser.CreateTablespaceStmt) error {
+	if err := preventInTransactionBlock(o.ctx, "CREATE TABLESPACE"); err != nil {
+		return err
+	}
 	location := s.Location
 	// PG: disallow quotes, else CREATE DATABASE would be at risk.
 	if strings.Contains(location, "'") {
@@ -712,6 +715,9 @@ func (o *ddlOp) execCreateTablespace(s *parser.CreateTablespaceStmt) error {
 // tablespace without IF EXISTS raises the upstream-verbatim
 // "tablespace ... does not exist" (ERRCODE_UNDEFINED_OBJECT). M0095-0003.
 func (o *ddlOp) execDropTablespace(s *parser.DropTablespaceStmt) error {
+	if err := preventInTransactionBlock(o.ctx, "DROP TABLESPACE"); err != nil {
+		return err
+	}
 	// M0122-0007 physical relocation: since CREATE TABLE/INDEX ... TABLESPACE
 	// and ALTER ... SET TABLESPACE now place a relation's real data file under
 	// pg_tblspc/<oid>/..., removing that directory out from under a still-
@@ -1740,6 +1746,11 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 	}
 	if err := o.checkSubscriptionOwner(sub); err != nil {
 		return err
+	}
+	if sub.SlotName != "" {
+		if err := preventInTransactionBlock(o.ctx, "DROP SUBSCRIPTION"); err != nil {
+			return err
+		}
 	}
 	dropOID := sub.OID
 	var syncRels []uint32
@@ -2928,9 +2939,8 @@ func (o *ddlOp) execAlterSubscriptionPublications(s *parser.AlterSubscriptionPub
 				Hint:  hint}
 		}
 		// PreventInTransactionBlock (utility.c:4395), goopg's 25001 pattern.
-		if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-			return &ExecError{Code: "25001", Pos: s.Pos(),
-				Message: "ALTER SUBSCRIPTION with refresh cannot run inside a transaction block"}
+		if err := preventInTransactionBlock(o.ctx, "ALTER SUBSCRIPTION with refresh"); err != nil {
+			return err
 		}
 	}
 
@@ -3030,9 +3040,8 @@ func (o *ddlOp) execAlterSubscriptionRefresh(s *parser.AlterSubscriptionPublicat
 		}
 		copyData = b
 	}
-	if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25001", Pos: s.Pos(),
-			Message: "ALTER SUBSCRIPTION ... REFRESH cannot run inside a transaction block"}
+	if err := preventInTransactionBlock(o.ctx, "ALTER SUBSCRIPTION ... REFRESH"); err != nil {
+		return err
 	}
 	if err := o.checkPublicationsOrigin(s.Name, sub.Conninfo, sub.Publications, copyData, sub.Origin, s.Name); err != nil {
 		return err
@@ -8148,6 +8157,11 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// via lookupTableWithSearch/its DROP-TABLE-local twin, only this site and
 	// CREATE TRIGGER's sibling below skipped the fallback). lookupTableWithSearch
 	// is the same search-path-walking helper execAlterTable already uses.
+	if s.Concurrently {
+		if err := runsOwnTransactions(o.ctx, "CREATE INDEX CONCURRENTLY"); err != nil {
+			return err
+		}
+	}
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
@@ -8727,10 +8741,10 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP INDEX requires Pool in Context"}
 	}
 
-	// DROP INDEX CONCURRENTLY cannot run inside an explicit transaction block.
-	// M0100-0009.
-	if s.Concurrent && o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25001", Pos: s.Pos(), Message: "DROP INDEX CONCURRENTLY cannot run inside a transaction block"}
+	if s.Concurrent {
+		if err := runsOwnTransactions(o.ctx, "DROP INDEX CONCURRENTLY"); err != nil {
+			return err
+		}
 	}
 
 	// DROP INDEX CONCURRENTLY: wait for all transactions that were active at
@@ -10229,6 +10243,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
 			}
 			if act.DetachConcurrently {
+				if err := runsOwnTransactions(o.ctx, "ALTER TABLE ... DETACH CONCURRENTLY"); err != nil {
+					return err
+				}
 				// ALTER TABLE … DETACH PARTITION … CONCURRENTLY is two-phase
 				// (tablecmds.c ATExecDetachPartition → DetachPartitionFinalize):
 				// phase 1 marks the partition pg_inherits.inhdetachpending and
@@ -25588,7 +25605,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		inBlock = true
 	}
 	if o.ctx.RoutineDepth == 0 && o.ctx.Session != nil && !inBlock {
-		return &ExecError{Code: "25P01", Pos: s.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "LOCK TABLE can only be used in transaction blocks"}
 	}
 	sess := o.ctx.Session

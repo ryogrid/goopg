@@ -769,6 +769,9 @@ func extractCString(buf []byte) (string, error) {
 // default_text_search_config looks into the catalog.
 // M0149-0009a, M0095-0004i12.
 func isTransactionReadOnlyGUCStmt(upper string) bool {
+	if !strings.HasPrefix(upper, "SHOW") && !strings.HasPrefix(upper, "SET") && !strings.HasPrefix(upper, "RESET") {
+		return false // before the work below, which every statement would pay for
+	}
 	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
 	if len(f) < 2 {
 		return false

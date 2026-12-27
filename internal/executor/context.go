@@ -714,6 +714,13 @@ type Context struct {
 	// a multi-statement message's implicit block. SET LOCAL outside one
 	// warns (WarnNoTransactionBlock). nil = assume inside.
 	InTransactionBlock func() bool
+	// NeedImmediateCommit is XACT_FLAGS_NEEDIMMEDIATECOMMIT: the transaction ends with
+	// the statement also where others would go on until Sync.
+	NeedImmediateCommit bool
+	// CommittedItself is set by a command that needs it and commits on its way. The
+	// flag goes with its first transaction, so in a pipeline the next statement is in
+	// a transaction block all the same.
+	CommittedItself bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
 	// the current transaction and immediately begins a fresh one (with the
