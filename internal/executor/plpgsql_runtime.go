@@ -1142,12 +1142,12 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
-	stmts, err := parser.Parse(r.Body)
+	body, err := newSQLBody(ctx, r, inNames, "f")
 	if err != nil {
 		return Datum{}, sqlBodyError(ctx, r, err, pos)
 	}
 	retTypeName := r.ReturnType.Name
-	if len(stmts) == 0 {
+	if body.len() == 0 {
 		// Empty body with non-void return type → "final statement must be SELECT"
 		if retTypeName != "" && retTypeName != "void" {
 			return Datum{}, &ExecError{Code: "42P13", Pos: pos,
@@ -1189,14 +1189,14 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	}()
 	// VOID functions: run all statements for side-effects, return NULL.
 	if r.ReturnType.Name == "void" {
-		for si, stmt := range stmts {
-			level.query = si + 1
+		for i := range body.len() {
+			level.query = i + 1
 			// Advance command counter before each statement so later
 			// statements see writes from earlier ones (PG's
 			// postquel_getnext calls CommandCounterIncrement for each
 			// command of a volatile function).
 			routineCommandCounterIncrement(child, r)
-			node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
+			node, err := body.plan(child, i, nil)
 			if err != nil {
 				return Datum{}, child.withErrContext(err)
 			}
@@ -1228,21 +1228,20 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		return NullDatum, nil
 	}
 	// Execute all statements except the last as side effects; return from last.
-	for i, stmt := range stmts {
+	for i := range body.len() {
 		level.query = i + 1
 		// Advance command counter before each statement so later
 		// statements see writes from earlier ones (PG's
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile function).
 		routineCommandCounterIncrement(child, r)
-		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
+		var finish func(optimizer.Node) (optimizer.Node, error)
+		if i == body.len()-1 {
+			finish = func(n optimizer.Node) (optimizer.Node, error) { return castSQLResult(child, r, n) }
+		}
+		node, err := body.plan(child, i, finish)
 		if err != nil {
 			return Datum{}, child.withErrContext(err)
-		}
-		if i == len(stmts)-1 {
-			if node, err = castSQLResult(child, r, node); err != nil {
-				return Datum{}, child.withErrContext(err)
-			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
@@ -1252,7 +1251,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			_ = op.Close()
 			return Datum{}, child.withErrContext(err)
 		}
-		if i < len(stmts)-1 {
+		if i < body.len()-1 {
 			// Side-effect statement: drain rows, continue.
 			for {
 				_, nextErr := op.Next()
@@ -1291,7 +1290,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			}
 			// The first row is the result. A change goes on to its end, a SELECT
 			// stops here (lazyEval in fmgr_sql).
-			for nextErr == nil && ChangesRows(stmt) {
+			for nextErr == nil && body.changesRows(i) {
 				if _, nextErr = op.Next(); nextErr != nil && nextErr != EOF {
 					return Datum{}, child.withErrContext(nextErr)
 				}
@@ -1332,7 +1331,7 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 	if routineOutParamCount(r) > 1 || makesRecord(ctx, r, sch) {
 		return true
 	}
-	if r.ReturnType.IsArray {
+	if r.ReturnType.IsArray || isBuiltinTypeName(r.ReturnType.Name) {
 		return false
 	}
 	n := 0
@@ -1414,7 +1413,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		return nil, cerr
 	}
 	defer restore()
-	stmts, err := parser.Parse(r.Body)
+	body, err := newSQLBody(ctx, r, r.ArgNames, "p")
 	if err != nil {
 		return nil, sqlBodyError(ctx, r, err, pos)
 	}
@@ -1443,22 +1442,22 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		}
 	}()
 	var lastRow Row
-	for i, stmt := range stmts {
+	for i := range body.len() {
 		level.query = i + 1
 		// Advance command counter before each statement so later
 		// statements see writes from earlier ones (PG's
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile procedure).
 		routineCommandCounterIncrement(child, r)
-		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, r.ArgNames))
+		isLast := i == body.len()-1
+		node, err := body.plan(child, i, func(n optimizer.Node) (optimizer.Node, error) {
+			if out := routineOutTypes(r); isLast && len(out) == len(n.Output()) {
+				return optimizer.CastAssignedRows(ctxPlanCatalog(child), n, func(i int) catalog.Type { return normalizeCatalogType(out[i]) })
+			}
+			return n, nil
+		})
 		if err != nil {
 			return nil, child.withErrContext(err)
-		}
-		isLast := i == len(stmts)-1
-		if out := routineOutTypes(r); isLast && len(out) == len(node.Output()) {
-			if node, err = optimizer.CastAssignedRows(ctxPlanCatalog(child), node, func(i int) catalog.Type { return normalizeCatalogType(out[i]) }); err != nil {
-				return nil, child.withErrContext(err)
-			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
@@ -1512,11 +1511,15 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		return cerr
 	}
 	defer restore()
-	stmts, err := parser.Parse(r.Body)
+	use := "f"
+	if rec != nil {
+		use = "" // the query is checked against the columns of the call
+	}
+	body, err := newSQLBody(ctx, r, inNames, use)
 	if err != nil {
 		return sqlBodyError(ctx, r, err, pos)
 	}
-	if len(stmts) == 0 {
+	if body.len() == 0 {
 		return nil
 	}
 	child := routineContext(ctx)
@@ -1538,22 +1541,25 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	child.pushErrContext(level)
 	// Execute all statements except the last as side effects; collect rows from last.
 	void := r.ReturnType.Name == "void" // which gives no rows
-	for i, stmt := range stmts {
+	for i := range body.len() {
 		level.query = i + 1
 		routineCommandCounterIncrement(child, r)
-		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
+		node, err := body.plan(child, i, func(n optimizer.Node) (optimizer.Node, error) {
+			if i < body.len()-1 {
+				return n, nil
+			}
+			if rec != nil {
+				if err := rec.checkQuery(child, n.Output()); err != nil {
+					return nil, err
+				}
+			}
+			if void {
+				return n, nil
+			}
+			return castSQLResult(child, r, n)
+		})
 		if err != nil {
 			return child.withErrContext(err)
-		}
-		if rec != nil && i == len(stmts)-1 {
-			if err := rec.checkQuery(child, node.Output()); err != nil {
-				return child.withErrContext(err)
-			}
-		}
-		if i == len(stmts)-1 && !void {
-			if node, err = castSQLResult(child, r, node); err != nil {
-				return child.withErrContext(err)
-			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
@@ -1563,7 +1569,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			_ = op.Close()
 			return child.withErrContext(err)
 		}
-		if i < len(stmts)-1 || void {
+		if i < body.len()-1 || void {
 			for {
 				_, nextErr := op.Next()
 				if nextErr == EOF {
@@ -1606,7 +1612,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 					}
 					return child.withErrContext(err)
 				}
-				if !r.ReturnsSet && !ChangesRows(stmt) {
+				if !r.ReturnsSet && !body.changesRows(i) {
 					break // the first row is the result
 				}
 				continue

@@ -801,6 +801,8 @@ type Context struct {
 	// Sequence session state — maps sequence key → last nextval result
 	// for currval(); LastSeqVal/LastSeqSet track the lastval() return. M0097-0009.
 	CurrSeqVals map[string]int64
+	// SessionPlans is that of the connection, nil if there is none.
+	SessionPlans *SessionPlans
 
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.

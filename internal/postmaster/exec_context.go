@@ -78,7 +78,8 @@ func (s *Server) waitDatabaseDDL(ectx *executor.Context) {
 	ectx.SyncRepWaitForLSN(s.databaseDDLEnd.Load(), true)
 }
 
-// wireSequences gives the statement the connection's currval and lastval, and its
+// wireSequences gives the statement the connection's currval and lastval, its plans of
+// functions, and its
 // cursors, and in a block the time of its BEGIN. The function it returns keeps the new ones for the next statement.
 func wireSequences(ectx *executor.Context, connTx *connTxState) (save func()) {
 	if connTx.SeqCurrVals == nil {
@@ -87,6 +88,7 @@ func wireSequences(ectx *executor.Context, connTx *connTxState) (save func()) {
 	if connTx.InExplicit() {
 		ectx.Now = connTx.started
 	}
+	ectx.SessionPlans = &connTx.plans
 	ectx.CurrSeqVals = connTx.SeqCurrVals
 	ectx.LastSeqVal = connTx.SeqLastVal
 	ectx.LastSeqSet = connTx.SeqLastSet

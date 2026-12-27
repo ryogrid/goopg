@@ -366,6 +366,7 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 			}
 		}()
 	}
+	defer beginCatalogChange(o.ctx)()
 	defer forgetDomains(o.ctx)
 	defer forgetEnums(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
