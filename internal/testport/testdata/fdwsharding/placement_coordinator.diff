@@ -55,20 +55,18 @@
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
-#### 234 sort,transition
+#### 234 transition
 # SELECT tableoid::regclass, * FROM t WHERE v LIKE '_1%' ORDER BY v;
  t_1|1|b1
 -t_l|0|l1
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s1 < prepare: DECLARE c1 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%')) ORDER BY v ASC NULLS LAST
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%'))
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%')) ORDER BY v ASC NULLS LAST
  s1 < bind: 
  s1 < FETCH 100 FROM c1
  s1 < CLOSE c1
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s2 < prepare: DECLARE c2 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%')) ORDER BY v ASC NULLS LAST
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%'))
+ s2 < prepare: DECLARE c2 CURSOR FOR SELECT k, v FROM public.t WHERE ((v ~~ '_1%')) ORDER BY v ASC NULLS LAST
  s2 < bind: 
  s2 < FETCH 100 FROM c2
  s2 < CLOSE c2

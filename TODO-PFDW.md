@@ -494,7 +494,8 @@ data directories of older versions (P14-22 and the like come last).
   Test: script tables/pattern_index
 - [ ] P17-163 What is left of patterns: `starts_with` and `^@` have no estimate and use no index; the operators `~>=~`, `~<~` ... do not exist;
   a regular expression that is not valid is not reported when no row is read; statistics of another collation than that of the
-  operator are used as they are
+  operator are used as they are;
+  with an index of a `*_pattern_ops` class PostgreSQL counts the histogram bounds without interpolation for the size of the index scan (198 rows, goopg 101; `ineq_histogram_selectivity`, operator not that of the statistics).
 - [ ] P17-164 An index-only scan of a partial index is not planned if the query names a column of the predicate only in a condition
   that the predicate implies; a condition equal to the predicate gives a bitmap scan where PostgreSQL has an index-only scan
 - [ ] P17-165 EXPLAIN differs, found with NOT IN and patterns: the width of a scan counts all columns; a Result that returns nothing has rows=1
