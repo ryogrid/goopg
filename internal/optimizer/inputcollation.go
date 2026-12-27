@@ -77,9 +77,11 @@ func collatedFunction(name string) bool {
 // IndeterminateCollation.
 func (ctx *resolveContext) inputCollation(args ...parser.Expr) (string, error) {
 	var state collState
-	for _, a := range args {
-		if err := ctx.collationOfTree(a, &state); err != nil {
-			return "", err
+	if !simpleTexts(args) {
+		for _, a := range args {
+			if err := ctx.collationOfTree(a, &state); err != nil {
+				return "", err
+			}
 		}
 	}
 	switch {
@@ -294,7 +296,7 @@ func treeCollation(e Expr, cat catalog.Catalog, column func(*ColumnRef) collStat
 func effectiveCollation(cat catalog.Catalog, name string) string {
 	switch name {
 	case "", defaultCollationName:
-		return ""
+		return databaseCharacterTypes(cat)
 	case "POSIX", "ucs_basic":
 		return "C"
 	case "C", "unicode", "pg_c_utf8", "pg_unicode_fast":
@@ -322,9 +324,34 @@ func effectiveCollation(cat catalog.Catalog, name string) string {
 	return ""
 }
 
+// databaseCharacterTypes is the collation of a value that has no other.
+func databaseCharacterTypes(cat catalog.Catalog) string {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return ""
+	}
+	type session interface{ CurrentDBOid() uint32 }
+	type unwrapper interface{ Unwrap() catalog.Catalog }
+	var db uint32
+	for c := cat; db == 0; {
+		if s, ok := c.(session); ok {
+			db = s.CurrentDBOid()
+		}
+		u, ok := c.(unwrapper)
+		if !ok {
+			break
+		}
+		c = u.Unwrap()
+	}
+	if l, ok := im.DatabaseLocale(db); ok {
+		return l.CharacterTypes()
+	}
+	return ""
+}
+
 // collateCall sets the input collation of a call.
 func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
-	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 || simpleTexts(x.Args) {
+	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 {
 		return nil
 	}
 	coll, err := ctx.inputCollation(x.Args...)
@@ -332,9 +359,26 @@ func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
 	return err
 }
 
+// SetInputCollation sets the input collation of e, which PL/pgSQL made of x without a
+// plan. Its variables have the collation of the database.
+func SetInputCollation(e Expr, x parser.Expr, cat catalog.Catalog) error {
+	ctx := &resolveContext{cat: cat}
+	if fc, ok := e.(*FuncCall); ok {
+		if call, ok := x.(*parser.FuncCall); ok {
+			return ctx.collateCall(fc, call)
+		}
+	}
+	if op, ok := e.(*BinaryOp); ok {
+		if b, ok := x.(*parser.BinaryOp); ok {
+			return ctx.collateOperator(op, b.Left, b.Right)
+		}
+	}
+	return nil
+}
+
 // collateOperator sets the input collation of an operator.
 func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) error {
-	if !patternOp(op.Op) || simpleTexts(args) {
+	if !patternOp(op.Op) {
 		return nil
 	}
 	coll, err := ctx.inputCollation(args...)

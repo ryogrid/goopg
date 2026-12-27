@@ -3849,7 +3849,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
-		return optimizer.NewArithmetic(x.Op, left, right), nil
+		e := optimizer.NewArithmetic(x.Op, left, right)
+		return e, planErrorAsExec(optimizer.SetInputCollation(e, x, frame.cat))
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
 		// every cast inside a PL/pgSQL expression was a no-op and the
@@ -3919,7 +3920,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: err.Error()}) // which reports it
 			}
 		}
-		return call, nil
+		return call, planErrorAsExec(optimizer.SetInputCollation(call, x, frame.cat))
 	case *parser.ArrayConstructorExpr:
 		largs := make([]optimizer.Expr, len(x.Elements))
 		for i, el := range x.Elements {

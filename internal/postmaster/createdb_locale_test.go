@@ -3,6 +3,8 @@ package postmaster
 import (
 	"strings"
 	"testing"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // TestCreateDatabaseLocaleChecks pins dbcommands.c createdb's locale-provider
@@ -29,7 +31,7 @@ func TestCreateDatabaseLocaleChecks(t *testing.T) {
 		tmpl := createDatabaseTemplateName(c.sql)
 		prov, err := createDatabaseLocaleProvider(c.sql)
 		if err == nil {
-			err = checkCreateDatabaseLocale(c.sql, tmpl, prov, c.enc)
+			_, err = checkCreateDatabaseLocale(c.sql, tmpl, catalog.DefaultLocale, prov, c.enc)
 		}
 		switch {
 		case c.want == "" && err != nil:
@@ -65,7 +67,7 @@ func TestCreateDatabaseLCNames(t *testing.T) {
 		tmpl := createDatabaseTemplateName(c.sql)
 		prov, err := createDatabaseLocaleProvider(c.sql)
 		if err == nil {
-			err = checkCreateDatabaseLocale(c.sql, tmpl, prov, c.enc)
+			_, err = checkCreateDatabaseLocale(c.sql, tmpl, catalog.DefaultLocale, prov, c.enc)
 		}
 		switch {
 		case c.want == "" && err != nil:
