@@ -1841,6 +1841,22 @@ var errRelLockNotAvailable error = &ExecError{Code: "55P03", Message: "could not
 // historical display-only behaviour and never leaks a lock that nothing
 // would release.
 func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
+	bs, _ := c.Session.(*BasicSession)
+	if bs == nil || bs.SavepointDepth() == 0 || c.TxnLockBackendID == 0 || c.TxnFastLocks == nil {
+		return c.lockRelTxn(rel, mode, nowait)
+	}
+	tag := c.relLockTag(rel)
+	if c.TxnFastLocks.Holds(c.TxnLockBackendID, tag, mode) {
+		return nil
+	}
+	err := c.lockRelTxn(rel, mode, nowait)
+	if err == nil {
+		bs.recordSubxactLock(tag, mode)
+	}
+	return err
+}
+
+func (c *Context) lockRelTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
 	if mode == lmgr.AccessExclusiveLock {
 		c.logAccessExclusiveLock(rel)
 	}

@@ -9,11 +9,11 @@ per query, every Seq Scan / Index Scan / Index Only Scan in the plan tree.
 
 ### Q1
 
-Root node: `GroupAggregate`
+Root node: `Sort`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Index Scan | lineitem | idx_lineitem_shipdate |
+| 1 | Seq Scan | lineitem | — |
 
 ### Q2
 
@@ -22,14 +22,14 @@ Root node: `Sort`
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
 | 1 | Seq Scan | partsupp | — |
-| 2 | Seq Scan | part | — |
-| 3 | Seq Scan | supplier | — |
-| 4 | Seq Scan | nation | — |
-| 5 | Seq Scan | region | — |
-| 6 | Seq Scan | partsupp | — |
-| 7 | Seq Scan | supplier | — |
-| 8 | Seq Scan | nation | — |
-| 9 | Seq Scan | region | — |
+| 2 | Seq Scan | nation | — |
+| 3 | Seq Scan | region | — |
+| 4 | Seq Scan | supplier | — |
+| 5 | Seq Scan | part | — |
+| 6 | Seq Scan | nation | — |
+| 7 | Seq Scan | region | — |
+| 8 | Seq Scan | supplier | — |
+| 9 | Seq Scan | partsupp | — |
 
 ### Q3
 
@@ -43,12 +43,12 @@ Root node: `Sort`
 
 ### Q4
 
-Root node: `Sort`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Index Scan | orders | idx_orders_orderdate |
-| 2 | Index Scan | lineitem | idx_lineitem_orderkey |
+| 1 | Seq Scan | orders | — |
+| 2 | Seq Scan | lineitem | — |
 
 ### Q5
 
@@ -56,12 +56,12 @@ Root node: `Sort`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | lineitem | — |
-| 2 | Seq Scan | orders | — |
+| 1 | Seq Scan | nation | — |
+| 2 | Seq Scan | region | — |
 | 3 | Seq Scan | customer | — |
-| 4 | Seq Scan | nation | — |
-| 5 | Seq Scan | region | — |
-| 6 | Seq Scan | supplier | — |
+| 4 | Seq Scan | lineitem | — |
+| 5 | Seq Scan | orders | — |
+| 6 | Index Scan | supplier | supplier_pk |
 
 ### Q6
 
@@ -69,46 +69,46 @@ Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Index Scan | lineitem | idx_lineitem_shipdate |
+| 1 | Seq Scan | lineitem | — |
 
 ### Q7
 
-Root node: `Sort`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | nation n2 | — |
-| 2 | Seq Scan | nation n1 | — |
+| 1 | Seq Scan | lineitem | — |
+| 2 | Seq Scan | orders | — |
 | 3 | Seq Scan | customer | — |
-| 4 | Seq Scan | orders | — |
+| 4 | Seq Scan | nation | — |
 | 5 | Seq Scan | supplier | — |
-| 6 | Seq Scan | lineitem | — |
+| 6 | Seq Scan | nation | — |
 
 ### Q8
 
-Root node: `Sort`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | nation n2 | — |
-| 2 | Seq Scan | supplier | — |
-| 3 | Seq Scan | lineitem | — |
+| 1 | Seq Scan | nation | — |
+| 2 | Seq Scan | region | — |
+| 3 | Seq Scan | customer | — |
 | 4 | Seq Scan | orders | — |
-| 5 | Seq Scan | customer | — |
-| 6 | Seq Scan | nation n1 | — |
-| 7 | Seq Scan | region | — |
-| 8 | Seq Scan | part | — |
+| 5 | Seq Scan | lineitem | — |
+| 6 | Seq Scan | part | — |
+| 7 | Seq Scan | supplier | — |
+| 8 | Seq Scan | nation | — |
 
 ### Q9
 
-Root node: `Sort`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | supplier | — |
-| 2 | Seq Scan | lineitem | — |
-| 3 | Seq Scan | partsupp | — |
-| 4 | Seq Scan | part | — |
+| 1 | Seq Scan | lineitem | — |
+| 2 | Seq Scan | partsupp | — |
+| 3 | Seq Scan | part | — |
+| 4 | Seq Scan | supplier | — |
 | 5 | Index Scan | orders | orders_pk |
 | 6 | Seq Scan | nation | — |
 
@@ -118,10 +118,10 @@ Root node: `Sort`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | lineitem | — |
-| 2 | Seq Scan | nation | — |
-| 3 | Seq Scan | customer | — |
-| 4 | Seq Scan | orders | — |
+| 1 | Seq Scan | customer | — |
+| 2 | Seq Scan | lineitem | — |
+| 3 | Seq Scan | orders | — |
+| 4 | Seq Scan | nation | — |
 
 ### Q11
 
@@ -132,10 +132,13 @@ Root node: `Sort`
 | 1 | Seq Scan | partsupp | — |
 | 2 | Seq Scan | supplier | — |
 | 3 | Seq Scan | nation | — |
+| 4 | Seq Scan | partsupp | — |
+| 5 | Seq Scan | supplier | — |
+| 6 | Seq Scan | nation | — |
 
 ### Q12
 
-Root node: `Sort`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
@@ -162,11 +165,11 @@ Root node: `Aggregate`
 
 ### Q15a
 
-Root node: `HashAggregate`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Index Scan | lineitem | idx_lineitem_shipdate |
+| 1 | Seq Scan | lineitem | — |
 
 ### Q15b
 
@@ -174,8 +177,9 @@ Root node: `Sort`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | supplier | — |
-| 2 | Index Scan | lineitem | idx_lineitem_shipdate |
+| 1 | Seq Scan | lineitem | — |
+| 2 | Seq Scan | supplier | — |
+| 3 | Seq Scan | lineitem | — |
 
 ### Q16
 
@@ -184,8 +188,8 @@ Root node: `Sort`
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
 | 1 | Seq Scan | partsupp | — |
-| 2 | Seq Scan | part | — |
-| 3 | Seq Scan | supplier | — |
+| 2 | Seq Scan | supplier | — |
+| 3 | Seq Scan | part | — |
 
 ### Q17
 
@@ -194,7 +198,8 @@ Root node: `Aggregate`
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
 | 1 | Seq Scan | lineitem | — |
-| 2 | Index Scan | part | part_pk |
+| 2 | Seq Scan | part | — |
+| 3 | Seq Scan | lineitem | — |
 
 ### Q18
 
@@ -204,8 +209,8 @@ Root node: `Sort`
 |---|-----------|-------|-------|
 | 1 | Seq Scan | lineitem | — |
 | 2 | Seq Scan | orders | — |
-| 3 | Seq Scan | customer | — |
-| 4 | Index Scan | lineitem | idx_lineitem_orderkey |
+| 3 | Seq Scan | lineitem | — |
+| 4 | Seq Scan | customer | — |
 
 ### Q19
 
@@ -224,8 +229,9 @@ Root node: `Sort`
 |---|-----------|-------|-------|
 | 1 | Seq Scan | supplier | — |
 | 2 | Seq Scan | nation | — |
-| 3 | Seq Scan | partsupp | — |
-| 4 | Seq Scan | part | — |
+| 3 | Index Scan | partsupp | idx_partsupp_suppkey |
+| 4 | Seq Scan | lineitem | — |
+| 5 | Seq Scan | part | — |
 
 ### Q21
 
@@ -233,21 +239,22 @@ Root node: `Sort`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
-| 1 | Seq Scan | orders | — |
-| 2 | Seq Scan | lineitem l1 | — |
-| 3 | Seq Scan | supplier | — |
-| 4 | Seq Scan | nation | — |
-| 5 | Index Scan | lineitem l2 | idx_lineitem_orderkey |
-| 6 | Index Scan | lineitem l3 | idx_lineitem_orderkey |
+| 1 | Seq Scan | lineitem | — |
+| 2 | Seq Scan | lineitem | — |
+| 3 | Seq Scan | lineitem | — |
+| 4 | Seq Scan | supplier | — |
+| 5 | Seq Scan | orders | — |
+| 6 | Seq Scan | nation | — |
 
 ### Q22
 
-Root node: `Sort`
+Root node: `Aggregate`
 
 | # | Node Type | Table | Index |
 |---|-----------|-------|-------|
 | 1 | Seq Scan | customer | — |
-| 2 | Index Only Scan | orders | idx_orders_custkey |
+| 2 | Seq Scan | customer | — |
+| 3 | Seq Scan | orders | — |
 
 ## Aggregate gaps
 
@@ -258,14 +265,11 @@ for an M0054-0003 sub-task investigation.
 | Table | Seq Scan queries | Index Scan queries |
 |-------|------------------|--------------------|
 | customer | Q10, Q13, Q18, Q22, Q3, Q5, Q7, Q8 | — |
-| lineitem | Q10, Q12, Q14, Q17, Q18, Q19, Q3, Q5, Q7, Q8, Q9 | Q1, Q15a, Q15b, Q18, Q4, Q6 |
-| lineitem l1 | Q21 | — |
-| nation | Q10, Q11, Q2, Q20, Q21, Q5, Q9 | — |
-| nation n1 | Q7, Q8 | — |
-| nation n2 | Q7, Q8 | — |
-| orders | Q10, Q12, Q13, Q18, Q21, Q3, Q5, Q7, Q8 | Q22, Q4, Q9 |
-| part | Q14, Q16, Q19, Q2, Q20, Q8, Q9 | Q17 |
-| partsupp | Q11, Q16, Q2, Q20, Q9 | — |
+| lineitem | Q1, Q10, Q12, Q14, Q15a, Q15b, Q17, Q18, Q19, Q20, Q21, Q3, Q4, Q5, Q6, Q7, Q8, Q9 | — |
+| nation | Q10, Q11, Q2, Q20, Q21, Q5, Q7, Q8, Q9 | — |
+| orders | Q10, Q12, Q13, Q18, Q21, Q22, Q3, Q4, Q5, Q7, Q8 | Q9 |
+| part | Q14, Q16, Q17, Q19, Q2, Q20, Q8, Q9 | — |
+| partsupp | Q11, Q16, Q2, Q9 | Q20 |
 | region | Q2, Q5, Q8 | — |
-| supplier | Q11, Q15b, Q16, Q2, Q20, Q21, Q5, Q7, Q8, Q9 | — |
+| supplier | Q11, Q15b, Q16, Q2, Q20, Q21, Q7, Q8, Q9 | Q5 |
 

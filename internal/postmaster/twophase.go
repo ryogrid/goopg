@@ -89,6 +89,12 @@ func (p *preparedXactStore) put(gid string, px *connTxState) {
 	p.mu.Unlock()
 }
 
+func (p *preparedXactStore) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.m) + len(p.recovered)
+}
+
 // take removes and returns the parked prepared transaction for gid.
 func (p *preparedXactStore) take(gid string) (*connTxState, bool) {
 	p.mu.Lock()
@@ -141,6 +147,26 @@ func (s *Server) execTwoPhaseStmt(w *libpq.FrameWriter, ctx *executor.Context, s
 	}
 }
 
+const gidSize = 200 // GIDSIZE
+
+// checkPrepare has the errors of MarkAsPreparing.
+func (s *Server) checkPrepare(gid string) *executor.ExecError {
+	limit := applyPreparedHooks{s}.MaxPreparedTransactions()
+	switch {
+	case len(gid) >= gidSize:
+		return &executor.ExecError{Code: string(errcodes.InvalidParameterValue), Message: "transaction identifier \"" + gid + "\" is too long"}
+	case limit == 0:
+		return &executor.ExecError{Code: string(errcodes.ObjectNotInPrerequisiteState), Message: "prepared transactions are disabled",
+			Hint: "Set \"max_prepared_transactions\" to a nonzero value."}
+	case s.preparedXacts.has(gid):
+		return &executor.ExecError{Code: string(errcodes.DuplicateObject), Message: "transaction identifier \"" + gid + "\" is already in use"}
+	case s.preparedXacts.count() >= limit:
+		return &executor.ExecError{Code: string(errcodes.OutOfMemory), Message: "maximum number of prepared transactions reached",
+			Hint: fmt.Sprintf("Increase \"max_prepared_transactions\" (currently %d).", limit)}
+	}
+	return nil
+}
+
 // execPrepareTransaction implements `PREPARE TRANSACTION 'gid'`. It marks the
 // open transaction prepared (keeping it open) so a later COMMIT/ROLLBACK
 // PREPARED can finalise it. PREPARE TRANSACTION is only valid inside an
@@ -180,10 +206,9 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"cannot PREPARE a transaction that has operated on temporary objects")
 	}
-	if s.preparedXacts.has(st.Gid) {
+	if ee := s.checkPrepare(st.Gid); ee != nil {
 		s.abortFailedCommit(ctx, connTx)
-		return s.writeQueryError(w, errcodes.DuplicateObject,
-			"transaction identifier \""+st.Gid+"\" is already in use")
+		return s.writeQueryError(w, errcodes.Code(ee.Code), ee.Message, execErrDetailFields(ee)...)
 	}
 	locks, err := executor.AdvisoryLocksForPrepare(connTx.AdvisoryID)
 	if err != nil {
@@ -358,7 +383,10 @@ func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.C
 // deferred catalog operations and NOTIFY publication all behave identically to
 // a normal COMMIT/ROLLBACK. M0118-0009.
 func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Context, gid string, connTx *connTxState, isCommit bool) error {
-	if ctx != nil && ctx.InTransactionBlock != nil && ctx.InTransactionBlock() && (connTx == nil || !connTx.IsFailed()) {
+	if connTx != nil && connTx.IsFailed() {
+		return s.writeQueryError(w, "25P02", abortedBlockMessage)
+	}
+	if ctx != nil && ctx.InTransactionBlock != nil && ctx.InTransactionBlock() {
 		what := "ROLLBACK PREPARED"
 		if isCommit {
 			what = "COMMIT PREPARED"

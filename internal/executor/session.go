@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // DeferredFKCheck is the event of a deferred foreign key constraint, to be fired
@@ -90,6 +91,7 @@ type BasicSession struct {
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
 	undoing             bool                       // RunSavepointUndosToDepth is running
 	cursorCloses        []*savepointUndo           // see RecordCursorClose (M0146-0205)
+	subxactLocks        []subxactLock              // relation locks taken in subtransactions; activeMu guards it
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
 	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
@@ -320,6 +322,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.pendingDDL = nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil
+	s.subxactLocks = nil
 	s.subxactStack = transam.SubxactStack{}
 	s.currentSubXid = 0
 	s.usedSubxids = false
@@ -723,6 +726,11 @@ func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	for i := range s.cursorCloses {
 		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
 	}
+	s.activeMu.Lock()
+	for i := range s.subxactLocks {
+		s.subxactLocks[i].depth = min(s.subxactLocks[i].depth, depth)
+	}
+	s.activeMu.Unlock()
 	s.resetCurrentSubXid()
 }
 
@@ -802,6 +810,34 @@ func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
 		s.RecordSavepointUndo(u.fn)
 	}
 	prior.savepointUndos = nil
+}
+
+// subxactLock is a relation lock that the transaction did not have before the
+// subtransaction at savepoint depth depth.
+type subxactLock struct {
+	depth int
+	tag   lmgr.LockTag
+	mode  lmgr.Mode
+}
+
+func (s *BasicSession) recordSubxactLock(tag lmgr.LockTag, mode lmgr.Mode) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.subxactLocks = append(s.subxactLocks, subxactLock{s.SavepointDepth(), tag, mode})
+}
+
+// releaseSubxactLocks releases the relation locks taken at savepoint depth depth
+// or deeper (ResourceOwnerRelease of an aborted subtransaction).
+func (s *BasicSession) releaseSubxactLocks(ctx *Context, depth int) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.subxactLocks = slices.DeleteFunc(s.subxactLocks, func(l subxactLock) bool {
+		if l.depth < depth || ctx.TxnFastLocks == nil {
+			return false
+		}
+		ctx.TxnFastLocks.ReleaseLock(ctx.TxnLockBackendID, l.tag, l.mode)
+		return true
+	})
 }
 
 // RecordCursorClose queues fn, which closes a cursor declared in the current

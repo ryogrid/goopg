@@ -203,6 +203,10 @@ func (c *Cluster) Init() error {
 			return fmt.Errorf("append fsync=off: %w", err)
 		}
 	}
+	// As pg_regress has it.
+	if err := c.AppendPostgresqlConf("max_prepared_transactions = 10"); err != nil {
+		return fmt.Errorf("append max_prepared_transactions: %w", err)
+	}
 	return nil
 }
 
