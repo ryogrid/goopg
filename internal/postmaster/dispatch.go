@@ -59,7 +59,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -76,7 +76,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
@@ -405,9 +405,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.XactCallbacks = connTx.XactCallbacks
 		ectx.SessionModules = connTx.Modules
 	}
-	ectx.SyncRep = s.cfg.SyncRep
-	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
-	ectx.AsyncCommit = sessionAsyncCommit(sess)
+	s.wireSyncRep(ectx, sess, w)
 	if s.applyLauncher != nil {
 		ectx.OnSubscriptionChange = s.applyLauncher.Wake
 		if s.replHandler != nil && connTx != nil {
@@ -871,7 +869,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.DeadlockVictim = false
 
 		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009
-		if _, ok := stmt.(*parser.CommitStmt); ok {
+		switch stmt.(type) {
+		case *parser.CommitStmt, *parser.PrepareTransactionStmt:
 			stmtCtx = commitCtx
 		}
 		ectx.Ctx = stmtCtx

@@ -227,6 +227,22 @@ func (w *ApplyWorker) CheckSubscription() error {
 // always waits for its flush.
 func (w *ApplyWorker) SetFlushTracking(on bool) { w.tracksFlush = on }
 
+// commitContext commits as the worker's synchronous_commit, subsynccommit, says.
+func (w *ApplyWorker) commitContext() *Context {
+	c := &Context{TxnMgr: w.txnMgr, Ctx: w.ctx, AsyncCommit: w.asyncCommit()}
+	if w.proc == nil || w.pubsub == nil {
+		return c
+	}
+	c.Activity, c.ProcNum, c.SyncRep = w.proc.Activity, w.proc.ProcNum, w.proc.SyncRep
+	if sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID); ok && sub != nil {
+		c.SyncCommitMode = xlog.ParseSyncCommitLevel(strings.ToLower(strings.TrimSpace(sub.SubSyncCommit())))
+	}
+	c.SendNotice = func(severity, code, msg, detail, _, _ string) {
+		w.log().Warn(msg, "code", code, "detail", detail)
+	}
+	return c
+}
+
 // asyncCommit is whether subsynccommit, which PG's worker sets as its
 // synchronous_commit, is off, the default.
 func (w *ApplyWorker) asyncCommit() bool {
@@ -1243,11 +1259,7 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 		}
 		w.txnMgr.SetTxnOriginProgress(w.currentTx, remoteEnd, int64(m.CommitTime))
 		w.stopSkipping()
-		commit := w.txnMgr.Commit
-		if w.asyncCommit() {
-			commit = w.txnMgr.CommitAsync
-		}
-		if err := commit(w.currentTx); err != nil {
+		if err := w.commitContext().CommitTransaction(w.currentTx); err != nil {
 			return fmt.Errorf("applyworker: commit (commit_lsn=%d): %w", m.CommitLSN, err)
 		}
 		w.releaseLocks()

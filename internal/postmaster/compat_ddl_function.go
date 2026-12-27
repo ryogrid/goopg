@@ -34,7 +34,7 @@ func (s *Server) compatDDLInFunction(c *executor.Context, sql string, sess *misc
 		return true, &executor.ExecError{Code: string(errcodes.ActiveSQLTransaction),
 			Message: tag + " cannot be executed from a function"}
 	}
-	if handled, notice, err := s.tryHandleDatabaseDDLWith(&ddlCallState{ctx: c.Ctx, session: session,
+	if handled, notice, err := s.tryHandleDatabaseDDLWith(&ddlCallState{ctx: c.Ctx, session: session, syncRep: func() { s.waitDatabaseDDL(c) },
 		checks: settingChecks{name: c.CheckSettingName, privilege: c.CheckSetPrivilege}}, sql, c.CurrentDatabase, acting, resolve); handled {
 		if notice != "" {
 			c.AddNotice(notice)

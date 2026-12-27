@@ -21,6 +21,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -834,8 +835,21 @@ type Context struct {
 	// wire commands do. M-NIGHTLY AI-20260810-011258-003.
 	ReplSlots *xlog.Slots
 
-	// SyncRep is the synchronous-replication wait primitive. execCommit
-	// calls SyncRep.WaitForLSN(commitLSN, mode) after local flush when
+	// SyncCommitLevel reads the session's synchronous_commit when the
+	// transaction commits (SET LOCAL in a function counts); nil keeps
+	// SyncCommitMode and AsyncCommit.
+	SyncCommitLevel func() (mode xlog.SyncRepMode, async bool)
+	// Client is the connection the statement came from; nil without one.
+	// SessionEnding reports that the session is being terminated; Mute drops
+	// everything written to the client from now on.
+	Client interface {
+		SessionEnding() bool
+		Mute()
+		WithoutClient() context.Context
+	}
+
+	// SyncRep is the synchronous-replication wait primitive. CommitTransaction
+	// waits on it for the commit record's end when
 	// SyncCommitMode is anything other than SyncRepOff and the configured
 	// `synchronous_standby_names` rule is non-empty. nil disables
 	// sync replication (async — upstream default). M0102-0005.
@@ -1440,10 +1454,80 @@ func (c *Context) ResetComboCIDStore() {
 // session's synchronous_commit setting is honoured consistently.
 // M0117-0007 Part B.
 func (c *Context) CommitTransaction(tx transam.Transaction) error {
-	if c.AsyncCommit {
-		return c.TxnMgr.CommitAsync(tx)
+	c.readSyncCommitLevel()
+	return c.TxnMgr.FinishWith(tx, transam.XactCommit, !c.AsyncCommit, c.commitWait(true))
+}
+
+// RollbackPrepared aborts the prepared transaction tx; like its commit, it
+// waits for the synchronous standbys (RecordTransactionAbortPrepared).
+func (c *Context) RollbackPrepared(tx transam.Transaction) error {
+	c.readSyncCommitLevel()
+	return c.TxnMgr.FinishWith(tx, transam.XactAbort, true, c.commitWait(false))
+}
+
+func (c *Context) readSyncCommitLevel() {
+	if c.SyncCommitLevel != nil {
+		c.SyncCommitMode, c.AsyncCommit = c.SyncCommitLevel()
 	}
-	return c.TxnMgr.Commit(tx)
+}
+
+// commitWait is nil when nothing is to be done for the standbys, which is the
+// usual case and must stay cheap.
+func (c *Context) commitWait(commit bool) *transam.CommitWait {
+	if c.SyncCommitMode == xlog.SyncRepOff {
+		return nil
+	}
+	feedback := commit && c.SyncCommitMode == xlog.SyncRepRemoteApply
+	needs := c.SyncRep != nil && c.SyncRep.NeedsWait()
+	if !needs && !feedback {
+		return nil
+	}
+	w := &transam.CommitWait{ApplyFeedback: feedback}
+	if needs {
+		w.Wait = func(lsn uint64) { c.SyncRepWaitForLSN(lsn, commit) }
+	}
+	return w
+}
+
+// SyncRepWaitForLSN waits until the synchronous standbys have confirmed lsn.
+// A cancel or the end of the session ends the wait with a WARNING: what lsn
+// belongs to has been committed. Only commit records give apply feedback, so
+// for anything else (commit false) remote_apply means remote_flush.
+func (c *Context) SyncRepWaitForLSN(lsn uint64, commit bool) {
+	c.readSyncCommitLevel()
+	mode := c.SyncCommitMode
+	if c.SyncRep == nil || mode == xlog.SyncRepOff || !c.SyncRep.NeedsWait() {
+		return
+	}
+	if !commit && mode == xlog.SyncRepRemoteApply {
+		mode = xlog.SyncRepRemoteFlush
+	}
+	ctx := c.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.Activity != nil && c.ProcNum > 0 {
+		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeIPC, activity.WaitSyncRep)
+		defer c.Activity.WaitEventEnd(c.ProcNum)
+	}
+	err := c.SyncRep.WaitForLSN(ctx, lsn, mode)
+	if err != nil && c.Client != nil && !c.Client.SessionEnding() && errors.Is(context.Cause(ctx), libpq.ErrClientGone) {
+		// A lost client does not end the wait: the transaction would become
+		// visible without the standby.
+		err = c.SyncRep.WaitForLSN(c.Client.WithoutClient(), lsn, mode)
+	}
+	if err == nil {
+		return
+	}
+	const detail = "The transaction has already committed locally, but might not have been replicated to the standby."
+	if c.Client != nil && c.Client.SessionEnding() {
+		c.AddWarningFields("57P01", "canceling the wait for synchronous replication and terminating connection due to administrator command", detail, "", "")
+		// whereToSendOutput = DestNone: an acknowledged commit would be taken
+		// for a replicated one.
+		c.Client.Mute()
+		return
+	}
+	c.AddWarningFields("01000", "canceling wait for synchronous replication due to user request", detail, "", "")
 }
 
 // SettingValue is one effective session setting exposed to SHOW ALL.

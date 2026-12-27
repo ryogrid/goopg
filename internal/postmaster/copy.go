@@ -342,7 +342,11 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		ectx.AdvisorySessionIdentity = sess
 		own.advisoryOwner = sess
 	}
-	ectx.AsyncCommit = sessionAsyncCommit(sess)
+	s.wireSyncRep(ectx, sess, w)
+	ectx.Activity = s.cfg.Activity // shows what the statement waits for
+	if connTx != nil {
+		ectx.ProcNum = connTx.ProcNum
+	}
 	// Thread session identity (M0134-0009 round 2, R5 — the named SELECT/COPY
 	// twin): without this, `COPY (SELECT current_user) TO STDOUT` reported the
 	// hardcoded/login default instead of the connection's actual SET ROLE /

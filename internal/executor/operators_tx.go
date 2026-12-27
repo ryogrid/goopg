@@ -8,7 +8,6 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
-	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
 // transactionOp is a one-shot operator that mutates explicit
@@ -204,20 +203,6 @@ func (o *transactionOp) execCommit() error {
 	}
 	o.ctx.XactCallbacks.Commit()
 	o.clearPgClassRowMarks(tx)
-	// M0102-0005: synchronous-replication wait. The xactMarker hook
-	// in initdb.Open writes the commit WAL record and flushes locally
-	// before TxnMgr.Commit returns; if SyncRep is configured and the
-	// session-effective synchronous_commit level is remote_*, block
-	// here until enough standbys have acknowledged the commit's LSN.
-	// The flush position covers the commit record, and unlike the write
-	// position it is something the walsender may send: waiting for WAL
-	// another backend has written but not flushed would last until the WAL
-	// writer's next round (M0149-0111). NeedsWait short-circuits the cheap
-	// path when synchronous_standby_names is empty.
-	if o.ctx.SyncRep != nil && o.ctx.WAL != nil &&
-		o.ctx.SyncCommitMode != xlog.SyncRepOff && o.ctx.SyncRep.NeedsWait() {
-		_ = o.ctx.SyncRep.WaitForLSN(o.ctx.Ctx, o.ctx.WAL.FlushedLSN(), o.ctx.SyncCommitMode)
-	}
 	// M0118-0009 (`stats`, rung 7; design 0118-0131): fold this transaction's
 	// staged relation-stat counters (tuples_inserted/_updated/_deleted + live/dead
 	// deltas) into the backend's pending counters using commit math
