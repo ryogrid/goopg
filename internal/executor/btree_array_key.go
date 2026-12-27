@@ -105,7 +105,7 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 	// array key byte-identical to the scalar keys of its elements — the
 	// sibling-path rule that the float and enum expression-key slices were
 	// written to enforce.
-	elemCol := catalog.Column{Name: col.Name, Type: catalog.Type{Name: col.Type.Name}}
+	elemCol := catalog.Column{Name: col.Name, Type: catalog.Type{Name: valueTypeName(catalog.Type{Name: col.Type.Name, Args: col.Type.Args})}}
 
 	out := make([]byte, 0, 8)
 	for _, e := range val.Elems {

@@ -105,7 +105,7 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datum, error) {
 	typ.Name = columnTypeName(ctx, typ)
 	if typ.IsArray {
-		s, err := arrayInElems(ctx, typ.Name, text, pos)
+		s, err := arrayInElems(ctx, strings.TrimSuffix(valueTypeName(typ), "[]"), text, pos)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -134,10 +134,7 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 	if isRegIdentifierTypeName(typ.Name) {
 		return regIdentifierInput(NewStringDatum(text), typ.Name, ctx, pos)
 	}
-	name := typ.Name
-	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
-		name = "bpchar" // char(n); "char" alone is the type of one byte
-	}
+	name := valueTypeName(typ)
 	if name == "interval" && len(typ.Args) > 0 { // the fields say how '3 4' is read
 		return applyIntervalCastTypmod(ctx, NewStringDatum(text), typ.Args[0], pos)
 	}

@@ -402,7 +402,7 @@ func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
 	if text := d.StringValue(); d.Kind == KindString && col.Type.IsArray && (!strings.HasPrefix(text, "{") || strings.HasPrefix(text, "{{")) {
 		// The tuple format has no place for more dimensions or other bounds. What has no
 		// brace at all is an error of array_in.
-		return evalCast(d, col.Type.Name+"[]", 0, in.ctx)
+		return evalCast(d, valueTypeName(col.Type), 0, in.ctx)
 	}
 	cols, row := in.cols[i:i+1], Row{d}
 	if err := coerceRowForConstraintChecks(cols, row, func(int) bool { return true }, in.ctx, 0); err != nil {
@@ -448,11 +448,7 @@ func ForeignOutput(ctx *Context, typ catalog.Type, d Datum) (string, error) {
 	}
 	if d.Kind == KindString && (typ.IsArray || foreignOutputNested(ctx, typ)) {
 		// It can be a parameter in the client's spelling.
-		name := typ.Name
-		if typ.IsArray {
-			name += "[]"
-		}
-		if v, err := evalCast(d, name, 0, ctx); err == nil {
+		if v, err := evalCast(d, valueTypeName(typ), 0, ctx); err == nil {
 			d = v
 		}
 	}
