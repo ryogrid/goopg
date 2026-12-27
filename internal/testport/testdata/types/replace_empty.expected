@@ -1,0 +1,45 @@
+-- P18-177: replace() of the empty string, starts_with() with a char(n)
+select replace('ab','','z'), replace('ab', null, 'z'), replace('ab', ''::char(3), 'z'), starts_with('abc', 'ab'::char(4)), replace('','','z');
+ replace | replace | replace | starts_with | replace 
+---------+---------+---------+-------------+---------
+ ab      |         | ab      | t           | 
+(1 row)
+
+do $$ begin raise notice '% %', replace('ab','','z'), starts_with('abc', 'ab'::char(4)); end $$;
+NOTICE:  ab t
+DO
+create table rt(id int, a text, c char(3), v varchar(5)); insert into rt values (1, 'ab', 'x', ''), (2, '', '', 'b'), (3, null, 'ab', null);
+CREATE TABLE
+INSERT 0 3
+select id, replace(a, '', 'z'), replace(a, v, 'z'), replace(a, c, 'z'), replace(c, '', 'z'), replace(a, 'b', '') from rt order by id;
+ id | replace | replace | replace | replace | replace 
+----+---------+---------+---------+---------+---------
+  1 | ab      | ab      | ab      | x       | a
+  2 |         |         |         |         | 
+  3 |         |         |         | ab      | 
+(3 rows)
+
+update rt set a = replace(a, v, '-') returning id, a;
+ id | a  
+----+----
+  1 | ab
+  2 | 
+  3 | 
+(3 rows)
+
+UPDATE 3
+select id, starts_with(a, c), starts_with(c, a) from rt order by id;
+ id | starts_with | starts_with 
+----+-------------+-------------
+  1 | f           | f
+  2 | t           | t
+  3 |             | 
+(3 rows)
+
+create function rf(a text, b text) returns text language plpgsql as $fn$ begin return replace(a, b, 'z'); end $fn$; select rf('ab', ''), rf('ab', 'a'), rf(null, '');
+CREATE FUNCTION
+ rf | rf | rf 
+----+----+----
+ ab | zb | 
+(1 row)
+
