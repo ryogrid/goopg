@@ -29,3 +29,7 @@ create table t9(a nosch.foo);
 select nosch.foo '1';
 set search_path = x, public;
 select 'a'::ee, 1::dd;
+create domain d1 as int default 3 default 3;
+create domain d1 as int default null not null default 4 null;
+create domain d1 as int not null null default 3 default 4;
+create domain d1 as nosuch default 3 default 4;

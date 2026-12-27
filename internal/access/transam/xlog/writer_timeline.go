@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // SwitchTimeline ends recovery on the writer's timeline and continues WAL on
@@ -195,7 +196,7 @@ func copySegmentPrefix(from, to string, upto, segSize int64) error {
 		}
 		pos += n
 	}
-	if err := dst.Sync(); err != nil {
+	if err := file.Sync(dst); err != nil {
 		return fail(fmt.Errorf("fsync %s: %w", tmp, err))
 	}
 	if err := dst.Close(); err != nil {
@@ -234,7 +235,7 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer d.Close()
-	return d.Sync()
+	return file.Sync(d)
 }
 
 // ReopenSegmentFiles drops every cached segment descriptor after flushing

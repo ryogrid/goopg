@@ -1,0 +1,339 @@
+create schema s2; create type r as range(subtype=int4); create type s2.rx as range(subtype=text, multirange_type_name=mm);
+CREATE SCHEMA
+CREATE TYPE
+CREATE TYPE
+create type s2.q as range(subtype=int4, multirange_type_name=s2.qm); create type q2 as range(subtype=int4, multirange_type_name=s2.q2m);
+CREATE TYPE
+CREATE TYPE
+select castsource::regtype, casttarget::regtype, castfunc::regprocedure, castcontext, castmethod from pg_cast where oid >= 16384 order by oid;
+ castsource |  casttarget  |    castfunc     | castcontext | castmethod 
+------------+--------------+-----------------+-------------+------------
+ r          | r_multirange | r_multirange(r) | e           | f
+ s2.rx      | mm           | s2.mm(s2.rx)    | e           | f
+ s2.q       | s2.qm        | s2.qm(s2.q)     | e           | f
+ q2         | s2.q2m       | q2m(q2)         | e           | f
+(4 rows)
+
+\dC r
+                     List of casts
+ Source type | Target type  |   Function   | Implicit? 
+-------------+--------------+--------------+-----------
+ r           | r_multirange | r_multirange | no
+(1 row)
+
+select typname, typnamespace::regnamespace from pg_type where typname ~ '^_?(r|mm|q|qm|q2|q2m|r_mult.*)$' and oid >= 16384 order by typname collate "C";
+    typname    | typnamespace 
+---------------+--------------
+ _mm           | public
+ _q            | s2
+ _q2           | public
+ _q2m          | s2
+ _qm           | s2
+ _r            | public
+ _r_multirange | public
+ mm            | public
+ q             | s2
+ q2            | public
+ q2m           | s2
+ qm            | s2
+ r             | public
+ r_multirange  | public
+(14 rows)
+
+select proname, pronamespace::regnamespace, proargtypes::regtype[], provariadic::regtype from pg_proc where oid >= 16384 order by oid;
+   proname    | pronamespace |         proargtypes          | provariadic 
+--------------+--------------+------------------------------+-------------
+ r            | public       | [0:1]={integer,integer}      | -
+ r            | public       | [0:2]={integer,integer,text} | -
+ r_multirange | public       | {}                           | -
+ r_multirange | public       | [0:0]={r}                    | -
+ r_multirange | public       | [0:0]={r[]}                  | r
+ rx           | s2           | [0:1]={text,text}            | -
+ rx           | s2           | [0:2]={text,text,text}       | -
+ mm           | s2           | {}                           | -
+ mm           | s2           | [0:0]={s2.rx}                | -
+ mm           | s2           | [0:0]={s2.rx[]}              | s2.rx
+ q            | s2           | [0:1]={integer,integer}      | -
+ q            | s2           | [0:2]={integer,integer,text} | -
+ qm           | s2           | {}                           | -
+ qm           | s2           | [0:0]={s2.q}                 | -
+ qm           | s2           | [0:0]={s2.q[]}               | s2.q
+ q2           | public       | [0:1]={integer,integer}      | -
+ q2           | public       | [0:2]={integer,integer,text} | -
+ q2m          | public       | {}                           | -
+ q2m          | public       | [0:0]={q2}                   | -
+ q2m          | public       | [0:0]={q2[]}                 | q2
+(20 rows)
+
+\df r_multirange
+                           List of functions
+ Schema |     Name     | Result data type | Argument data types | Type 
+--------+--------------+------------------+---------------------+------
+ public | r_multirange | r_multirange     |                     | func
+ public | r_multirange | r_multirange     | VARIADIC r[]        | func
+ public | r_multirange | r_multirange     | r                   | func
+(3 rows)
+
+drop cast (r as r_multirange); drop cast (r as r_multirange) cascade; create cast (r as r_multirange) with inout;
+ERROR:  cannot drop cast from r to r_multirange because function r_multirange(r) requires it
+HINT:  You can drop function r_multirange(r) instead.
+ERROR:  cannot drop cast from r to r_multirange because function r_multirange(r) requires it
+HINT:  You can drop function r_multirange(r) instead.
+ERROR:  cast from type r to type r_multirange already exists
+create view v as select '[1,3)'::r::r_multirange as m;
+CREATE VIEW
+select '[1,3)'::r::r_multirange, cast('[1,3)'::r as r_multirange), r_multirange('[1,3)'::r, '[7,8)'), r_multirange(variadic array['[1,3)'::r]), r_multirange(), '[a,b)'::s2.rx::mm;
+ r_multirange | r_multirange | r_multirange  | r_multirange | r_multirange |   mm    
+--------------+--------------+---------------+--------------+--------------+---------
+ {[1,3)}      | {[1,3)}      | {[1,3),[7,8)} | {[1,3)}      | {}           | {[a,b)}
+(1 row)
+
+alter type r set schema s2; alter type mm set schema public; 
+ALTER TYPE
+ALTER TYPE
+select typname, typnamespace::regnamespace from pg_type where typname ~ '^_?(r|mm|r_mult.*)$' and oid >= 16384 order by typname collate "C";
+    typname    | typnamespace 
+---------------+--------------
+ _mm           | public
+ _r            | s2
+ _r_multirange | public
+ mm            | public
+ r             | s2
+ r_multirange  | public
+(6 rows)
+
+create schema s3; alter type s2.rx set schema s3; alter type s2.r rename to rr; alter type s2.rr set schema s3; alter type r_multirange set schema s3; alter type s3.r_multirange rename to rmu;
+CREATE SCHEMA
+ALTER TYPE
+ALTER TYPE
+ALTER TYPE
+ALTER TYPE
+ALTER TYPE
+select typname, typnamespace::regnamespace from pg_type where typname ~ '^_?(r|rr|rmu|mm|r_mult.*)$' and oid >= 16384 order by typname collate "C";
+ typname | typnamespace 
+---------+--------------
+ _mm     | public
+ _rmu    | s3
+ _rr     | s3
+ mm      | public
+ rmu     | s3
+ rr      | s3
+(6 rows)
+
+select proname, pronamespace::regnamespace, proargtypes::regtype[], provariadic::regtype, prorettype::regtype from pg_proc where oid >= 16384 order by oid;
+   proname    | pronamespace |         proargtypes          | provariadic | prorettype 
+--------------+--------------+------------------------------+-------------+------------
+ r            | public       | [0:1]={integer,integer}      | -           | s3.rr
+ r            | public       | [0:2]={integer,integer,text} | -           | s3.rr
+ r_multirange | public       | {}                           | -           | s3.rmu
+ r_multirange | public       | [0:0]={s3.rr}                | -           | s3.rmu
+ r_multirange | public       | [0:0]={s3.rr[]}              | s3.rr       | s3.rmu
+ rx           | s2           | [0:1]={text,text}            | -           | s3.rx
+ rx           | s2           | [0:2]={text,text,text}       | -           | s3.rx
+ mm           | s2           | {}                           | -           | mm
+ mm           | s2           | [0:0]={s3.rx}                | -           | mm
+ mm           | s2           | [0:0]={s3.rx[]}              | s3.rx       | mm
+ q            | s2           | [0:1]={integer,integer}      | -           | s2.q
+ q            | s2           | [0:2]={integer,integer,text} | -           | s2.q
+ qm           | s2           | {}                           | -           | s2.qm
+ qm           | s2           | [0:0]={s2.q}                 | -           | s2.qm
+ qm           | s2           | [0:0]={s2.q[]}               | s2.q        | s2.qm
+ q2           | public       | [0:1]={integer,integer}      | -           | q2
+ q2           | public       | [0:2]={integer,integer,text} | -           | q2
+ q2m          | public       | {}                           | -           | s2.q2m
+ q2m          | public       | [0:0]={q2}                   | -           | s2.q2m
+ q2m          | public       | [0:0]={q2[]}                 | q2          | s2.q2m
+(20 rows)
+
+create table t(a s3.rr, b s3.rmu, c s3.rr[], d s3.rmu[], e mm); insert into t values ('[1,3)', '{[1,3)}', '{"[1,3)"}', '{"{[1,3)}"}', '{[a,b)}'); \d t
+CREATE TABLE
+INSERT 0 1
+                  Table "public.t"
+ Column |   Type   | Collation | Nullable | Default 
+--------+----------+-----------+----------+---------
+ a      | s3.rr    |           |          | 
+ b      | s3.rmu   |           |          | 
+ c      | s3.rr[]  |           |          | 
+ d      | s3.rmu[] |           |          | 
+ e      | mm       |           |          | 
+
+select a::s3.rmu, a <@ b, range_agg(a) from t group by a, b; select pg_typeof(range_agg(a)), pg_typeof(e) from t group by e;
+    a    | ?column? | range_agg 
+---------+----------+-----------
+ {[1,3)} | t        | {[1,3)}
+(1 row)
+
+ pg_typeof | pg_typeof 
+-----------+-----------
+ s3.rmu    | mm
+(1 row)
+
+\d+ v
+                              View "public.v"
+ Column |  Type  | Collation | Nullable | Default | Storage  | Description 
+--------+--------+-----------+----------+---------+----------+-------------
+ m      | s3.rmu |           |          |         | extended | 
+View definition:
+ SELECT '[1,3)'::s3.rr::s3.rmu AS m;
+
+drop type s3.rmu; drop type s3.rmu cascade; drop type s3.rr; drop schema s3;
+ERROR:  cannot drop type s3.rmu because type s3.rr requires it
+HINT:  You can drop type s3.rr instead.
+ERROR:  cannot drop type s3.rmu because type s3.rr requires it
+HINT:  You can drop type s3.rr instead.
+ERROR:  cannot drop type s3.rr because other objects depend on it
+DETAIL:  column c of table t depends on type s3.rr[]
+column d of table t depends on type s3.rmu[]
+column b of table t depends on type s3.rmu
+view v depends on type s3.rr
+column a of table t depends on type s3.rr
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot drop schema s3 because other objects depend on it
+DETAIL:  type s3.rr depends on schema s3
+column c of table t depends on type s3.rr[]
+column d of table t depends on type s3.rmu[]
+column b of table t depends on type s3.rmu
+view v depends on type s3.rr
+column a of table t depends on type s3.rr
+type s3.rx depends on schema s3
+column e of table t depends on type mm
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+alter type s3.rmu set schema nosch; create type mm as (a int); alter type s2.q set schema s3; alter type s2.qm set schema public;
+ERROR:  schema "nosch" does not exist
+ERROR:  type "mm" already exists
+ALTER TYPE
+ALTER TYPE
+comment on cast (s3.rr as s3.rmu) is 'x'; select obj_description(oid, 'pg_cast') from pg_cast where castsource = 's3.rr'::regtype;
+COMMENT
+ obj_description 
+-----------------
+ x
+(1 row)
+
+drop table t; drop view v; drop type s3.rr cascade; select count(*) from pg_cast where oid >= 16384; drop type q2; select count(*) from pg_cast where oid >= 16384; select count(*) from pg_proc where oid >= 16384 and proname <> 'r';
+DROP TABLE
+DROP VIEW
+DROP TYPE
+ count 
+-------
+     3
+(1 row)
+
+DROP TYPE
+ count 
+-------
+     2
+(1 row)
+
+ count 
+-------
+    10
+(1 row)
+
+drop schema s2, s3 cascade; select count(*) from pg_type where typtype in ('m','r') and oid >= 16384;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to type s3.rx
+drop cascades to type s3.q
+DROP SCHEMA
+ count 
+-------
+     0
+(1 row)
+
+create temp table tt(a int); create type pg_temp.tr as range(subtype=int4); select castsource::regtype, casttarget::regtype from pg_cast where oid >= 16384; select '[1,2)'::pg_temp.tr::pg_temp.tr_multirange;
+CREATE TABLE
+CREATE TYPE
+ castsource |  casttarget   
+------------+---------------
+ tr         | tr_multirange
+(1 row)
+
+ tr_multirange 
+---------------
+ {[1,2)}
+(1 row)
+
+create type z as range(subtype=int4, multirange_type_name=nosch.zm); create type z as range(subtype=int4, multirange_type_name=r); alter type tr_multirange owner to postgres;
+ERROR:  schema "nosch" does not exist
+CREATE TYPE
+ERROR:  cannot alter multirange type tr_multirange
+HINT:  You can alter type tr, which will alter the multirange type as well.
+create schema k; create type k.za as range(subtype=float8, multirange_type_name=zm); create table kt(a k.za, b zm); insert into kt values ('[1,2)','{[3,4)}'); select a::zm, b from kt; alter type zm owner to postgres; alter type zm set schema k; select a::k.zm, b, pg_typeof(b), k.zm(a) from kt;
+CREATE SCHEMA
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+    a    |    b    
+---------+---------
+ {[1,2)} | {[3,4)}
+(1 row)
+
+ERROR:  cannot alter multirange type zm
+HINT:  You can alter type k.za, which will alter the multirange type as well.
+ALTER TYPE
+    a    |    b    | pg_typeof |   zm    
+---------+---------+-----------+---------
+ {[1,2)} | {[3,4)} | k.zm      | {[1,2)}
+(1 row)
+
+select classid::regclass, refclassid::regclass, deptype, count(*) from pg_depend where objid in (select oid from pg_cast where castsource='k.za'::regtype) group by 1,2,3 order by 1,2,3;
+ classid | refclassid | deptype | count 
+---------+------------+---------+-------
+ pg_cast | pg_type    | i       |     2
+ pg_cast | pg_proc    | i       |     1
+(2 rows)
+
+create type k.rg as range(subtype=int4); create table u(r k.rg, m k.rg_multirange, n int); insert into u values ('[1,3)', '{[1,3)}', 1);
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+select r::k.rg_multirange = m, m @> r, count(*) from u group by 1,2;
+ ?column? | ?column? | count 
+----------+----------+-------
+ t        | t        |     1
+(1 row)
+
+create function f(k.rg_multirange) returns int language sql as 'select 1'; select f(r) from u; select f(r::k.rg_multirange) from u; select f(k.rg_multirange(r)) from u;
+CREATE FUNCTION
+ERROR:  function f(k.rg) does not exist
+LINE 1: select f(r) from u;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ f 
+---
+ 1
+(1 row)
+
+ f 
+---
+ 1
+(1 row)
+
+insert into u(r, m) select '[5,6)'::k.rg, '[5,6)'::k.rg; insert into u(r, m) select '[5,6)'::k.rg, '[5,6)'::k.rg::k.rg_multirange; table u;
+ERROR:  column "m" is of type k.rg_multirange but expression is of type k.rg
+LINE 1: insert into u(r, m) select '[5,6)'::k.rg, '[5,6)'::k.rg;
+                                                  ^
+HINT:  You will need to rewrite or cast the expression.
+INSERT 0 1
+   r   |    m    | n 
+-------+---------+---
+ [1,3) | {[1,3)} | 1
+ [5,6) | {[5,6)} |  
+(2 rows)
+
+do $$ declare m k.rg_multirange; r k.rg := '[1,4)'; begin m := r; raise notice '%', m; end $$;
+ERROR:  malformed multirange literal: "[1,4)"
+DETAIL:  Missing left brace.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+\dC k.*
+                       List of casts
+ Source type |   Target type   |   Function    | Implicit? 
+-------------+-----------------+---------------+-----------
+ k.rg        | k.rg_multirange | rg_multirange | no
+ k.za        | k.zm            | zm            | no
+(2 rows)
+
+do $$ declare m int4multirange; r int4range := '[1,4)'; begin m := r; raise notice '%', m; end $$;
+ERROR:  malformed multirange literal: "[1,4)"
+DETAIL:  Missing left brace.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment

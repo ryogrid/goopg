@@ -89,7 +89,7 @@ func TestNDistinctEstimateMirrorsComputeScalarStats(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ndistinctEstimate(tc.sampleDistinct, tc.nmultiple, tc.nonNull, tc.nullFrac, tc.totalRows)
+			got := ndistinctEstimate(tc.sampleDistinct, tc.nmultiple, tc.nonNull, 0, tc.nullFrac, tc.totalRows)
 			if got != tc.want {
 				t.Fatalf("ndistinctEstimate = %v, want %v", got, tc.want)
 			}
@@ -104,7 +104,7 @@ func TestNDistinctEstimateNeverBelowTheSampleCount(t *testing.T) {
 	// A sample that saw 500 distinct values out of 1000 rows drawn from a
 	// 1001-row table. Duj1's denominator can push the raw ratio below d on
 	// this shape; the clamp keeps it at d or above.
-	got := ndistinctEstimate(500, 100, 1000, 0, 1001)
+	got := ndistinctEstimate(500, 100, 1000, 0, 0, 1001)
 	if got < 500 {
 		t.Fatalf("ndistinctEstimate = %v, want >= 500 (the sample's own distinct count)", got)
 	}

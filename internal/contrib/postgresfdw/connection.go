@@ -188,15 +188,20 @@ func (cc *connCache) Close() {
 // GetConnectionFor is GetConnection with GetUserMapping: checkAsUser is the user
 // whose mapping counts.
 func GetConnectionFor(ctx *executor.Context, serverOID, checkAsUser uint32, willPrepStmt bool) (*RemoteConn, error) {
+	user, err := userMapping(ctx, serverOID, checkAsUser)
+	if err != nil {
+		return nil, err
+	}
+	return GetConnection(ctx, user, willPrepStmt)
+}
+
+func userMapping(ctx *executor.Context, serverOID, checkAsUser uint32) (*optimizer.UserMapping, error) {
 	im, ok := executor.UnderlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil, internalError("postgres_fdw needs the session's catalog")
 	}
 	user, err := optimizer.GetUserMapping(im, checkAsUser, serverOID)
-	if err != nil {
-		return nil, execError(err)
-	}
-	return GetConnection(ctx, user, willPrepStmt)
+	return user, execError(err)
 }
 
 // GetConnection returns a connection to the server of the user mapping, made
@@ -208,6 +213,13 @@ func GetConnectionFor(ctx *executor.Context, serverOID, checkAsUser uint32, will
 //
 // It must be called within a transaction, which ends the remote one.
 func GetConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepStmt bool) (*RemoteConn, error) {
+	return getConnection(ctx, user, willPrepStmt, false)
+}
+
+// getConnection is GetConnection. With later, START TRANSACTION may be the
+// pending request of the connection returned, instead of being waited for: the
+// caller has to process it before the statement that begins its scans returns.
+func getConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepStmt, later bool) (*RemoteConn, error) {
 	cc, err := sessionCache(ctx)
 	if err != nil {
 		return nil, err
@@ -232,9 +244,23 @@ func GetConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepS
 		}
 	}
 
+	later = later && nestLevel(ctx) == 1
+	if p, ok := e.conn.PendingAreq.(*pendingStart); ok {
+		if later {
+			return e.conn, nil
+		}
+		if err := p.Process(ctx); err != nil {
+			return nil, err
+		}
+	}
 	err = nil
 	if e.conn.PendingAreq != nil {
 		err = e.conn.PendingAreq.Process(ctx)
+	}
+	if err == nil && later && e.xactDepth <= 0 {
+		if err = e.startBegin(ctx, user); err == nil {
+			return e.conn, nil
+		}
 	}
 	if err == nil {
 		err = cc.beginRemoteXact(ctx, e)
@@ -567,11 +593,7 @@ func (cc *connCache) beginRemoteXact(ctx *executor.Context, e *connEntry) error 
 	}
 	// At least REPEATABLE READ, so that the scans of a query see the same data.
 	if e.xactDepth <= 0 {
-		sql := "START TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-		if ctx.Tx.Isolation == transam.IsolationSerializable {
-			sql = "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"
-		}
-		if err := step(sql); err != nil {
+		if err := step(startCommand(ctx)); err != nil {
 			return err
 		}
 	}
@@ -583,6 +605,13 @@ func (cc *connCache) beginRemoteXact(ctx *executor.Context, e *connEntry) error 
 		}
 	}
 	return nil
+}
+
+func startCommand(ctx *executor.Context) string {
+	if ctx.Tx.Isolation == transam.IsolationSerializable {
+		return "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+	}
+	return "START TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 }
 
 // nestLevel is GetCurrentTransactionNestLevel.
@@ -731,6 +760,9 @@ func (cc *connCache) xactCallback(ctx context.Context, event executor.XactEvent)
 	var pending, cancelled []*connEntry
 	for _, e := range cc.entries {
 		if e.conn == nil {
+			continue
+		}
+		if event == executor.XactAbort && e.startLost() {
 			continue
 		}
 		if e.xactDepth > 0 {
@@ -1044,6 +1076,7 @@ func (cc *connCache) abortCleanup(e *connEntry, toplevel bool) {
 	e.haveError = true // we may have lost track of prepared statements
 
 	e.conn.closeAnswered()
+	e.conn.forgetDeclare()
 	if e.conn.TransactionStatus() == client.TxActive {
 		now := time.Now()
 		end := now.Add(connectionCleanupTimeout)
@@ -1076,6 +1109,7 @@ func (cc *connCache) abortCleanupBegin(e *connEntry, toplevel bool, pending, can
 	e.haveError = true
 
 	e.conn.closeAnswered()
+	e.conn.forgetDeclare()
 	if e.conn.TransactionStatus() == client.TxActive {
 		if !cc.cancelQueryBegin(e.conn, time.Now().Add(connectionCleanupTimeout)) {
 			return false

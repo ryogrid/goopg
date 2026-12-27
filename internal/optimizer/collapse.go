@@ -99,6 +99,8 @@ package optimizer
 // would have accepted.
 
 import (
+	"cmp"
+
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -116,13 +118,7 @@ const (
 // value for the same reason `costParams` is: cost/shape decisions must be taken
 // against ONE snapshot of the settings, never re-read mid-plan.
 //
-// The per-session values do not reach here yet — `Plan` (planner.go:89) takes
-// no session, the same gap `costParams.workMem` and `ParallelSettings` record —
-// so `defaultCollapseLimits` is what production would pass. That gap is what
-// makes `SET join_collapse_limit = 1` still a no-op in a real session, and it
-// is ledgered rather than papered over: the SEMANTICS of the pin are
-// implemented and tested here, so the plumbing is a one-line change when a
-// session becomes reachable.
+// The planner takes them from the statement's settings (collapseLimitsOf).
 type collapseLimits struct {
 	// fromCollapseLimit is `from_collapse_limit`: the widest joinlist a
 	// MULTI-relation sub-problem may be merged into. Single-relation items
@@ -137,6 +133,14 @@ func defaultCollapseLimits() collapseLimits {
 	return collapseLimits{
 		fromCollapseLimit: defaultFromCollapseLimit,
 		joinCollapseLimit: defaultJoinCollapseLimit,
+	}
+}
+
+// collapseLimitsOf is the limits of ps, whose zero value has the defaults.
+func collapseLimitsOf(ps PlannerSettings) collapseLimits {
+	return collapseLimits{
+		fromCollapseLimit: cmp.Or(ps.FromCollapseLimit, defaultFromCollapseLimit),
+		joinCollapseLimit: cmp.Or(ps.JoinCollapseLimit, defaultJoinCollapseLimit),
 	}
 }
 

@@ -29,7 +29,7 @@ type DeferredTriggerEvent struct {
 // triggerDeferredToCommit reports whether an AFTER ROW constraint trigger's
 // event is queued for COMMIT instead of firing now: the trigger is DEFERRABLE,
 // deferred by its INITIALLY DEFERRED default or a SET CONSTRAINTS override.
-func triggerDeferredToCommit(ctx *Context, trig *catalog.Trigger) bool {
+func triggerDeferredToCommit(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger) bool {
 	if !trig.IsConstraint || !trig.Deferrable || ctx == nil {
 		return false
 	}
@@ -37,7 +37,7 @@ func triggerDeferredToCommit(ctx *Context, trig *catalog.Trigger) bool {
 		return false
 	}
 	sess := ctx.Session.(*BasicSession)
-	return sess.constraintDeferredByName(trig.Name, trig.InitDeferred)
+	return sess.constraintDeferred(tbl.OID, trig.Name, trig.InitDeferred)
 }
 
 // queueDeferredTriggerEvent records a deferred constraint trigger's event.
@@ -65,20 +65,13 @@ func (s *BasicSession) TakeDeferredTriggerEvents() []DeferredTriggerEvent {
 
 // TakeDeferredTriggerEventsMatching removes and returns the events that a
 // SET CONSTRAINTS … IMMEDIATE for names (or ALL) makes immediate.
-func (s *BasicSession) TakeDeferredTriggerEventsMatching(all bool, names []string) []DeferredTriggerEvent {
+func (s *BasicSession) TakeDeferredTriggerEventsMatching(all bool, found map[constraintKey]bool) []DeferredTriggerEvent {
 	if all {
 		return s.TakeDeferredTriggerEvents()
 	}
 	var taken, kept []DeferredTriggerEvent
 	for _, e := range s.deferredTrigEvents {
-		match := false
-		for _, n := range names {
-			if n == e.TrigName {
-				match = true
-				break
-			}
-		}
-		if match {
+		if found[constraintKey{e.TableOID, e.TrigName}] {
 			taken = append(taken, e)
 		} else {
 			kept = append(kept, e)

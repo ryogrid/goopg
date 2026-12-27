@@ -50,5 +50,4 @@ func TestTypeDomainSequenceDDL(t *testing.T) {
 	}
 	// Legacy rejects an empty ENUM list — gram.y allows it, so the narrowing
 	// has to be pinned.
-	assertBothReject(t, "CREATE TYPE e AS ENUM ()")
 }

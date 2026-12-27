@@ -341,7 +341,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 func (d *foreignDDL) dropCastObject(c *catalog.Cast) *dropObject {
-	return &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
+	return &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c), auto: isRangeCast(d.im, c),
 		drop: func() error { return dropCast(d.ctx, d.im, c) }}
 }
 

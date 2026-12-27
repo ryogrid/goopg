@@ -66,8 +66,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		case parser.OpEq:
 			return eqOpSelectivity(e.Left, e.Right, child)
 		case parser.OpNe:
-			eq := eqOpSelectivity(e.Left, e.Right, child)
-			return 1 - eq
+			return clampProbability(1 - eqOpSelectivity(e.Left, e.Right, child) - comparedNullFraction(e.Left, e.Right, child))
 		case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			return rangeOpSelectivity(e.Op, e.Left, e.Right, child)
 		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
@@ -123,6 +122,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		if len(e.List) == 0 {
 			return defaultGenericSelectivity
 		}
+		e = notInAsAll(e)
 		cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 		if !ok {
 			// M0145-0008g: scalararraysel over an expression operand.
@@ -189,6 +189,17 @@ func runtimeArraySelectivity(e *InExpr, cr *ColumnRef, child Node) float64 {
 		return clampProbability(math.Pow(s2, defaultArrayLength))
 	}
 	return clampProbability(1 - math.Pow(1-s2, defaultArrayLength))
+}
+
+// notInAsAll gives NOT IN the form that scalararraysel sees: `<> ALL`. NULLs in the
+// column count for each element.
+func notInAsAll(e *InExpr) *InExpr {
+	if !e.Negated || e.AnyOp != 0 || e.NotEqualAny {
+		return e
+	}
+	cp := *e
+	cp.Negated, cp.AnyOp, cp.AllOp = false, parser.OpNe, true
+	return &cp
 }
 
 // inListMergeSelectivity is scalararraysel's merge (selfuncs.c:1821): OR
@@ -260,7 +271,7 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 	// scalararraysel calls the element operator's own estimator, so eqsel's
 	// isunique branch (selfuncs.c:338) applies per element exactly as it does
 	// to a scalar `col = const` (uniqueEqSelectivity; sibling twins must
-	// agree), and neqsel inherits it as 1 - eqsel.
+	// agree), and neqsel inherits it.
 	if _, isNull := elem.(*NullConst); isNull {
 		return 0 // every estimator's constisnull
 	}
@@ -273,15 +284,21 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 		}
 		return eqSelectivityForColumn(stats, elem, tuples, statTypeName(cr.Type))
 	}
+	ne := func() float64 {
+		nulls := 0.0
+		if stats != nil {
+			nulls = stats.NullFrac
+		}
+		return clampProbability(1 - eq() - nulls)
+	}
 	if e.NotEqualAny {
-		// OR of `<>`: one minus the equality mass per element.
-		return 1 - eq()
+		return ne()
 	}
 	switch e.AnyOp {
 	case 0, parser.OpEq:
 		return eq()
 	case parser.OpNe:
-		return 1 - eq()
+		return ne()
 	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 		return rangeOpSelectivity(e.AnyOp, cr, elem, child)
 	case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
@@ -329,7 +346,7 @@ func rowCompareSelectivity(op parser.OpCode, left, right Expr, child Node) (floa
 	case parser.OpEq:
 		return eqOpSelectivity(l, r, child), true
 	case parser.OpNe:
-		return 1 - eqOpSelectivity(l, r, child), true
+		return clampProbability(1 - eqOpSelectivity(l, r, child) - comparedNullFraction(l, r, child)), true
 	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 		return rangeOpSelectivity(op, l, r, child), true
 	default:
@@ -348,7 +365,7 @@ func rowCompareSelectivityWithSource(op parser.OpCode, left, right Expr, child N
 	case parser.OpEq, parser.OpNe:
 		est := eqOpSelectivityWithSource(l, r, child)
 		if op == parser.OpNe {
-			return selectivityEstimate{value: 1 - est.value, reliable: est.reliable}, true
+			return selectivityEstimate{value: clampProbability(1 - est.value - comparedNullFraction(l, r, child)), reliable: est.reliable}, true
 		}
 		return est, true
 	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
@@ -438,6 +455,24 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 	}
 	stats := columnStatsForChild(col.Index, child)
 	return eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), statTypeName(col.Type))
+}
+
+// comparedNullFraction is what var_eq_const and var_eq_non_const take off for "<>"
+// besides the equality: the share of NULLs in the column.
+func comparedNullFraction(left, right Expr, child Node) float64 {
+	left, right = comparedOperand(left), comparedOperand(right)
+	if bothOfOneRelation(left, right, child) {
+		return 0
+	}
+	for _, e := range []Expr{left, right} {
+		if cr, ok := e.(*ColumnRef); ok {
+			if stats := columnStatsForChild(cr.Index, child); stats != nil {
+				return stats.NullFrac
+			}
+			return 0
+		}
+	}
+	return 0
 }
 
 // bothOfOneRelation reports an equality with columns of one relation on both
@@ -1172,12 +1207,38 @@ func compareISOTimes(a, b, typeName string) (int, bool) {
 	return strings.Compare(a[10:], midnight), true
 }
 
+func load8(s string) uint64 {
+	_ = s[7]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
 func hasISOForm(s string) bool {
 	const form = "0000-00-00 00:00:00"
 	if len(s) != 10 && len(s) != len(form) {
 		return false
 	}
-	for i := range len(s) {
+	// Eight characters at once: a digit less '0' is at most 9, a separator less
+	// itself 0, and no more becomes 0x80 when 0x76 or 0x7f is added.
+	const (
+		date, dateTop = 0x2d30302d30303030, 0x7f76767f76767676 // 0000-00-
+		hour, hourTop = 0x30303a3030203030, 0x76767f76767f7676 // 00 00:00
+	)
+	misfit := func(at int, form, top uint64) bool {
+		v := load8(s[at:]) ^ form
+		return (v+top|v)&0x8080808080808080 != 0
+	}
+	from := 8
+	if misfit(0, date, dateTop) {
+		return false
+	}
+	if len(s) > 10 {
+		if misfit(8, hour, hourTop) {
+			return false
+		}
+		from = 16
+	}
+	for i := from; i < len(s); i++ {
 		if form[i] == '0' && s[i]-'0' > 9 || form[i] != '0' && s[i] != form[i] {
 			return false
 		}
@@ -1777,7 +1838,7 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 			return eqOpSelectivityWithSource(e.Left, e.Right, child)
 		case parser.OpNe:
 			eq := eqOpSelectivityWithSource(e.Left, e.Right, child)
-			return selectivityEstimate{value: 1 - eq.value, reliable: eq.reliable}
+			return selectivityEstimate{value: clampProbability(1 - eq.value - comparedNullFraction(e.Left, e.Right, child)), reliable: eq.reliable}
 		case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			return rangeOpSelectivityWithSource(e.Op, e.Left, e.Right, child)
 		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
@@ -1802,6 +1863,7 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 		if len(e.List) == 0 {
 			return selectivityEstimate{value: defaultGenericSelectivity, reliable: false}
 		}
+		e = notInAsAll(e)
 		cr, ok := BelowComparedCast(e.Operand).(*ColumnRef)
 		if !ok {
 			// M0145-0008g: scalararraysel over an expression operand — the

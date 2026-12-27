@@ -27,6 +27,9 @@ var ErrNoAsyncRow = errors.New("the rows of an asynchronous scan have not arrive
 type ForeignAsyncScanState interface {
 	ForeignScanState
 	SetAsync()
+	// Begun is called when all scans that are begun together are, before anything
+	// else. BeginForeignScan can leave to it to wait for the remote server.
+	Begun() error
 	// ForeignAsyncRequest produces a row, or starts to and leaves the request
 	// pending.
 	ForeignAsyncRequest(areq *AsyncRequest) error
@@ -253,6 +256,13 @@ func (a *asyncAppendOp) Open(ctx *Context) error {
 		m.pruned = a.pruning.excludes(m.table)
 		if m.areq != nil && !m.pruned {
 			if err := m.op.Open(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	for _, m := range a.members {
+		if m.areq != nil && !m.pruned && m.areq.state != nil {
+			if err := m.areq.state.Begun(); err != nil {
 				return err
 			}
 		}

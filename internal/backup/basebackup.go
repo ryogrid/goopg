@@ -76,6 +76,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -755,7 +756,7 @@ func (s *baseBackupStreamer) endArchive() error {
 	if s.file != nil {
 		f := s.file
 		s.file = nil
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			f.Close()
 			return fmt.Errorf("could not fsync file \"%s\": %w", f.Name(), err)
 		}

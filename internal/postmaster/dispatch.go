@@ -241,8 +241,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 			bs.SetOnCommitActions(connTx.OnCommitActions)
 		}
-		ectx.PendingEnumValues = connTx.PendingEnumValues
-		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
+		ectx.UncommittedEnums = connTx.UncommittedEnums
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
@@ -1029,7 +1028,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// COMMIT/ROLLBACK) — but ONLY while an explicit transaction is open.
 		// Since TracksDDLUndo() now also lets a message-scoped autocommit
 		// throwaway session (NewAutocommitUndoSession) populate
-		// ectx.PendingCreatedEnums/etc., writing those back unconditionally
+		// ectx.UncommittedEnums/etc., writing those back unconditionally
 		// would leak them into connTx past the end of THIS Query message —
 		// the next, wholly unrelated autocommit message would then inherit a
 		// stale "pending" entry for an already-committed type and could have
@@ -1041,8 +1040,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// (autocommit-then-BEGIN, same message) combination is a separate,
 		// still-open follow-up (see the design doc).
 		if connTx != nil && connTx.InExplicit() {
-			connTx.PendingEnumValues = ectx.PendingEnumValues
-			connTx.PendingCreatedEnums = ectx.PendingCreatedEnums
+			connTx.UncommittedEnums = ectx.UncommittedEnums
 		}
 	}
 	// Update pg_stat_activity after successful execution: upstream parks as
@@ -1667,8 +1665,14 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 			ps.MinParallelTableScanSize = n
 		}
 	}
+	if eff, ok := get("min_parallel_index_scan_size"); ok {
+		if n, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && n >= 0 {
+			ps.MinParallelIndexScanSize = n
+		}
+	}
 	readBool("parallel_leader_participation", &ps.ParallelLeaderParticipation)
 	readBool("enable_gathermerge", &ps.EnableGatherMerge)
+	readBool("enable_parallel_append", &ps.EnableParallelAppend)
 
 	// M0145-0029 follow-up: the scan and sort toggles B-17a/B-17d count as
 	// Path.DisabledNodes (costsize.c:295, 560, 1023; enable_sort in
@@ -1710,6 +1714,8 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 		}
 	}
 	readIntMin("geqo_effort", &ps.GeqoEffort, 1)
+	readIntMin("from_collapse_limit", &ps.FromCollapseLimit, 1)
+	readIntMin("join_collapse_limit", &ps.JoinCollapseLimit, 1)
 	readIntMin("geqo_pool_size", &ps.GeqoPoolSize, 0)
 	readIntMin("geqo_generations", &ps.GeqoGenerations, 0)
 	readFloat("geqo_selection_bias", &ps.GeqoSelectionBias)
@@ -1827,6 +1833,8 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableGroupByReordering),
 		bit(ps.Geqo),
 		strconv.Itoa(ps.GeqoThreshold),
+		strconv.Itoa(ps.FromCollapseLimit),
+		strconv.Itoa(ps.JoinCollapseLimit),
 		strconv.Itoa(ps.GeqoEffort),
 		strconv.Itoa(ps.GeqoPoolSize),
 		strconv.Itoa(ps.GeqoGenerations),
@@ -1851,6 +1859,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		strconv.FormatInt(ps.MinParallelIndexScanSize, 10),
 		bit(ps.ParallelLeaderParticipation),
 		bit(ps.EnableGatherMerge),
+		bit(ps.EnableParallelAppend),
 		ps.TimeZone,
 		ps.DateStyle,
 		ps.TimezoneAbbreviations,

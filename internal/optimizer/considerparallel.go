@@ -184,6 +184,10 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 		base = f.Child
 	}
 	switch x := base.(type) {
+	case *SetOp:
+		if !appendRelConsiderParallel(x, cat) {
+			return false
+		}
 	case *ForeignScan:
 		// No IsForeignScanParallelSafe.
 		return false

@@ -6,6 +6,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // syncFileRangeHint issues a real sync_file_range(2) write-behind hint over
@@ -16,6 +18,9 @@ import (
 // ErrWritebackUnsupported so callers don't count a writeback that didn't
 // really happen.
 func syncFileRangeHint(f *os.File, offset, nbytes int64) error {
+	if !file.FsyncEnabled() {
+		return nil // pg_flush_data: it only makes a later fsync cheaper
+	}
 	err := unix.SyncFileRange(int(f.Fd()), offset, nbytes, unix.SYNC_FILE_RANGE_WRITE)
 	if err == unix.ENOSYS || err == unix.EINVAL {
 		return ErrWritebackUnsupported

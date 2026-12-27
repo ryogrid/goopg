@@ -4024,6 +4024,9 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 			}
 			return NewEnumDatum(order, v.StringValue()), nil
 		}
+		if _, isRange := lookupRangeTypeForIO(tn, ctx); isRange || isMultirangeTypeName(ctx, tn) {
+			return evalCast(v, tn, 0, ctx)
+		}
 	}
 	out, err := coerceDatumToType(ctx, v, typ, pos, subject)
 	if err == nil {

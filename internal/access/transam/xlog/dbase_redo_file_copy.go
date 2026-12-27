@@ -13,6 +13,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -204,7 +205,7 @@ func copyRegularFile(from, to string) error {
 		out.Close()
 		return fmt.Errorf("wal: dbase-create replay: copy %q: %w", from, err)
 	}
-	if err := out.Sync(); err != nil {
+	if err := file.Sync(out); err != nil {
 		out.Close()
 		return fmt.Errorf("wal: dbase-create replay: fsync %q: %w", to, err)
 	}

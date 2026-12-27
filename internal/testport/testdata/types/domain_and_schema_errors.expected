@@ -94,3 +94,19 @@ select 'a'::ee, 1::dd;
  a  |  1
 (1 row)
 
+create domain d1 as int default 3 default 3;
+ERROR:  multiple default expressions
+LINE 1: create domain d1 as int default 3 default 3;
+                                          ^
+create domain d1 as int default null not null default 4 null;
+ERROR:  multiple default expressions
+LINE 1: create domain d1 as int default null not null default 4 null...
+                                                      ^
+create domain d1 as int not null null default 3 default 4;
+ERROR:  conflicting NULL/NOT NULL constraints
+LINE 1: create domain d1 as int not null null default 3 default 4;
+                                         ^
+create domain d1 as nosuch default 3 default 4;
+ERROR:  type "nosuch" does not exist
+LINE 1: create domain d1 as nosuch default 3 default 4;
+                            ^

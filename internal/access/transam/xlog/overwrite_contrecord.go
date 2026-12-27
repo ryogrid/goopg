@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // Missing continuation records at the end of crash recovery (M0149-0017a).
@@ -175,11 +176,11 @@ func WriteOverwriteContrecord(walDir string, segSize int64, mc MissingContrecord
 	if _, err := f.WriteAt(buf, segOff); err != nil {
 		return 0, fmt.Errorf("wal: write overwrite contrecord to %s: %w", path, err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		return 0, fmt.Errorf("wal: fsync %s: %w", path, err)
 	}
 	if d, err := os.Open(walDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return page + uint64(len(hdr)) + uint64(realLen), nil

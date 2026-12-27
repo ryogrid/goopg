@@ -837,6 +837,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		} else {
 			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
 		}
+		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
+			result = jsonbScalarElement(x.Op, left, right)
+		}
 		if err != nil {
 			return Datum{}, err
 		}
@@ -11486,14 +11489,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
-		} else if name := strings.TrimSpace(arg.StringValue()); name != "" {
-			if parsed, perr := parser.Parse("SELECT 1 FROM " + name); perr == nil && len(parsed) == 1 {
-				if sel, ok := parsed[0].(*parser.SelectStmt); ok && len(sel.From) == 1 {
-					rv := sel.From[0]
-					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-						view = t
-					}
-				}
+		} else {
+			oid, err := regIdentifierInput(NewStringDatum(arg.StringValue()), "regclass", ctx, 0)
+			if err != nil {
+				return NullDatum, err
+			}
+			if t, found := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
+				view = t
 			}
 		}
 		if view == nil || view.View == nil || view.ViewDef == "" {
@@ -11887,50 +11889,22 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	// enum_range(anyenum, anyenum) — bounded range as an array.
 	// Arguments are typically NULL::typename or value::typename casts; we
 	// extract the type name from the CastExpr rather than the runtime value.
-	case "enum_first":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
+	case "enum_first", "enum_last":
+		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
 		if !ok || len(et.Values) == 0 {
 			return NullDatum, nil
 		}
-		return NewStringDatum(et.Values[0].Label), nil
-
-	case "enum_last":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
+		v := et.Values[0]
+		if strings.EqualFold(x.Name, "enum_last") {
+			v = et.Values[len(et.Values)-1]
 		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
+		if err := checkSafeEnumUse(ctx, et, v, 0); err != nil {
+			return NullDatum, err
 		}
-		et, ok := im.LookupEnum(typeName)
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		lastLabel := et.Values[len(et.Values)-1].Label
-		if isUnsafeEnumValue(ctx, typeName, lastLabel) {
-			return Datum{}, enumUnsafeError(lastLabel, typeName, x.Pos())
-		}
-		return NewStringDatum(lastLabel), nil
+		return NewStringDatum(v.Label), nil
 
 	case "enum_range", "enum_range_bounds":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
+		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
 		if !ok {
 			return NullDatum, nil
 		}
@@ -11963,8 +11937,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		// Check if any value in range is an unsafe pending enum value.
 		for _, ev := range vals {
-			if isUnsafeEnumValue(ctx, typeName, ev.Label) {
-				return Datum{}, enumUnsafeError(ev.Label, typeName, x.Pos())
+			if err := checkSafeEnumUse(ctx, et, ev, 0); err != nil {
+				return NullDatum, err
 			}
 		}
 		// Convert []EnumValue → []string for formatTextArray.
@@ -19539,7 +19513,7 @@ func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema str
 		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeOID(oid); ok {
-		schema := cat.SchemaNameForOID(rt.NamespaceOID)
+		schema := cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
 		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByArrayOID(oid); ok {
@@ -19547,7 +19521,7 @@ func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema str
 		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)) + "[]", true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeArrayOID(oid); ok {
-		schema := cat.SchemaNameForOID(rt.NamespaceOID)
+		schema := cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
 		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)) + "[]", true
 	}
 	// A relation's rowtype / its array (M0149-0001h1a34).
@@ -20284,27 +20258,6 @@ func enumTypeNameFromArgs(args []optimizer.Expr) string {
 		}
 	}
 	return ""
-}
-
-// isUnsafeEnumValue returns true when label is a "pending" enum value that was
-// added by ALTER TYPE … ADD VALUE inside the current (uncommitted) explicit
-// transaction.  Such values must not be used until COMMIT.
-func isUnsafeEnumValue(ctx *Context, typeName, label string) bool {
-	if ctx == nil || ctx.PendingEnumValues == nil {
-		return false
-	}
-	pending := ctx.PendingEnumValues[typeName]
-	return pending != nil && pending[label]
-}
-
-// enumUnsafeError builds the "unsafe use of new value" ExecError.
-func enumUnsafeError(label, typeName string, pos int) error {
-	return &ExecError{
-		Code:    "0A000",
-		Pos:     pos,
-		Message: fmt.Sprintf("unsafe use of new value %q of enum type %s", label, typeName),
-		Hint:    "New enum values must be committed before they can be used.",
-	}
 }
 
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr

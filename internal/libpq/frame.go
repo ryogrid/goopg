@@ -181,6 +181,10 @@ type FrameWriter struct {
 	OnBeforeWrite func()
 	OnAfterWrite  func()
 
+	// Statement is the string of the simple Query message, for the position
+	// of an error.
+	Statement string
+
 	// Terminated, when non-nil, reports that the session is to end, after it has
 	// told the client why.
 	Terminated func() bool

@@ -215,6 +215,13 @@ func maybeAddGatherInner(root Node, s ParallelSettings, ancGathered bool) Node {
 	if ok && !forcedParallel && !tgt.splitAgg && tgt.mergeKeys == nil && spineReachesCostedSearch(tgt.node) {
 		ok = false
 	}
+	// The same for a split aggregate whose input had partial paths: the costs were
+	// compared in addPartialAggSplitPath.
+	if agg, isAgg := tgt.node.(*Aggregate); ok && !forcedParallel && tgt.splitAgg && isAgg {
+		if rel := searchedJoinInputRelOf(agg.Child); rel != nil && len(rel.PartialPathlist) > 0 {
+			ok = false
+		}
+	}
 	if !ok {
 		// R33 (K44): no top-level target — sublinks still get their
 		// own verdicts (Q9's top is a 1-row scan; its 15 InitPlans

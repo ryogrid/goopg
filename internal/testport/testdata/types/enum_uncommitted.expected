@@ -1,0 +1,284 @@
+create type e as enum('a','b'); create table t(v e); 
+CREATE TYPE
+CREATE TABLE
+begin; alter type e add value 'c'; alter type e rename value 'c' to 'd'; insert into t values('d'); rollback;
+BEGIN
+ALTER TYPE
+ALTER TYPE
+ERROR:  unsafe use of new value "d" of enum type e
+LINE 1: insert into t values('d');
+                             ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; alter type e rename to e2; insert into t values('c'); rollback;
+BEGIN
+ALTER TYPE
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e2
+LINE 1: insert into t values('c');
+                             ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; select 'c'::e; rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: select 'c'::e;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; create type f as enum('x'); savepoint s; alter type f add value 'y'; select 'y'::f; rollback to s; select 'x'::f; rollback;
+BEGIN
+CREATE TYPE
+SAVEPOINT
+ALTER TYPE
+ERROR:  unsafe use of new value "y" of enum type f
+LINE 1: select 'y'::f;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+ f 
+---
+ x
+(1 row)
+
+ROLLBACK
+begin; savepoint s; create type f as enum('x'); release s; alter type f add value 'y'; select 'y'::f; rollback;
+BEGIN
+SAVEPOINT
+CREATE TYPE
+RELEASE
+ALTER TYPE
+ERROR:  unsafe use of new value "y" of enum type f
+LINE 1: select 'y'::f;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; create type f as enum('x'); alter type f rename to g; alter type g add value 'y'; select 'y'::g; rollback;
+BEGIN
+CREATE TYPE
+ALTER TYPE
+ALTER TYPE
+ g 
+---
+ y
+(1 row)
+
+ROLLBACK
+begin; create type f as enum('x'); alter type f add value 'y'; alter type f rename value 'y' to 'z'; select 'z'::f; rollback;
+BEGIN
+CREATE TYPE
+ALTER TYPE
+ALTER TYPE
+ f 
+---
+ z
+(1 row)
+
+ROLLBACK
+begin; alter type e add value 'c'; select enum_range(null::e); rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; select enum_last(null::e); rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; select enum_first(null::e), enum_range('b'::e, null); rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c' before 'a'; select enum_first(null::e); rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; alter type e add value 'k' after 'c'; select 'k'::e; rollback;
+BEGIN
+ALTER TYPE
+ALTER TYPE
+ERROR:  unsafe use of new value "k" of enum type e
+LINE 1: select 'k'::e;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; savepoint s; alter type e add value 'c'; rollback to s; alter type e add value 'c'; select 'c'::e; rollback;
+BEGIN
+SAVEPOINT
+ALTER TYPE
+ROLLBACK
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: select 'c'::e;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; insert into t values ('c'); rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: insert into t values ('c');
+                              ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; insert into t select 'c'; rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: insert into t select 'c';
+                             ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; copy t from stdin; 
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+HINT:  New enum values must be committed before they can be used.
+CONTEXT:  COPY t, line 1, column v: "c"
+rollback;
+ROLLBACK
+create type co as (v e); begin; alter type e add value 'c'; select '(c)'::co; rollback;
+CREATE TYPE
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: select '(c)'::co;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; do $$ declare x e; begin x := 'c'; end $$; rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: x := 'c'
+             ^
+HINT:  New enum values must be committed before they can be used.
+QUERY:  x := 'c'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+ROLLBACK
+begin; alter type e add value 'c'; prepare p(e) as select $1; execute p('c'); rollback;
+BEGIN
+ALTER TYPE
+PREPARE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: execute p('c');
+                  ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type public.e add value 'c'; select 'c'::public.e; rollback;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "c" of enum type e
+LINE 1: select 'c'::public.e;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; alter type e add value 'c'; commit; begin; select 'c'::e; rollback; select * from t;
+BEGIN
+ALTER TYPE
+COMMIT
+BEGIN
+ e 
+---
+ c
+(1 row)
+
+ROLLBACK
+ v 
+---
+(0 rows)
+
+begin; do $$ begin alter type e add value 'q'; end $$; select 'q'::e; rollback;
+BEGIN
+DO
+ERROR:  unsafe use of new value "q" of enum type e
+LINE 1: select 'q'::e;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+begin; do $$ begin create type h as enum('q'); end $$; alter type h add value 'r'; select 'r'::h; rollback;
+BEGIN
+DO
+ALTER TYPE
+ h 
+---
+ r
+(1 row)
+
+ROLLBACK
+begin; create type h as enum('q'); savepoint a; release a; alter type h add value 'r'; select 'r'::h; commit; select 'r'::h; drop type h;
+BEGIN
+CREATE TYPE
+SAVEPOINT
+RELEASE
+ALTER TYPE
+ h 
+---
+ r
+(1 row)
+
+COMMIT
+ h 
+---
+ r
+(1 row)
+
+DROP TYPE
+create type h as enum('q'); begin; alter type h add value 'r'; end; begin; alter type h add value 's'; select 'r'::h; select 's'::h; \gset v
+CREATE TYPE
+BEGIN
+ALTER TYPE
+COMMIT
+BEGIN
+ALTER TYPE
+ h 
+---
+ r
+(1 row)
+
+ERROR:  unsafe use of new value "s" of enum type h
+LINE 1: select 's'::h;
+               ^
+HINT:  New enum values must be committed before they can be used.
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+end;
+ROLLBACK
+begin; alter type e add value 'zz' \bind \g
+BEGIN
+ALTER TYPE
+select 'zz'::e \bind \g
+ERROR:  unsafe use of new value "zz" of enum type e
+LINE 1: select 'zz'::e 
+               ^
+HINT:  New enum values must be committed before they can be used.
+end;
+ROLLBACK
+begin; alter type e add value 'zz' \; select 'zz'::e; end;
+BEGIN
+ALTER TYPE
+ERROR:  unsafe use of new value "zz" of enum type e
+LINE 1: alter type e add value 'zz' ; select 'zz'::e;
+                                             ^
+HINT:  New enum values must be committed before they can be used.
+ROLLBACK
+alter type e add value 'zz' \; select 'zz'::e;
+ALTER TYPE
+ERROR:  unsafe use of new value "zz" of enum type e
+LINE 1: alter type e add value 'zz' ; select 'zz'::e;
+                                             ^
+HINT:  New enum values must be committed before they can be used.
+create type i as enum('a') \; alter type i add value 'zz' \; select 'zz'::i;
+CREATE TYPE
+ALTER TYPE
+ i  
+----
+ zz
+(1 row)
+

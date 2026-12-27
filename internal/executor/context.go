@@ -811,14 +811,9 @@ type Context struct {
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)
 
-	// PendingEnumValues tracks enum labels added via ALTER TYPE … ADD VALUE inside
-	// the current explicit transaction.  They must not be used until COMMIT.
-	// map[enumTypeName][label]=true.  Nil when not in an explicit transaction.
-	PendingEnumValues map[string]map[string]bool
-	// PendingCreatedEnums tracks enum types created via CREATE TYPE … AS ENUM
-	// within the current explicit transaction, whose later ADD VALUE labels are
-	// usable at once.  map[enumTypeName(lowercase)]=true.  M0097-0022.
-	PendingCreatedEnums map[string]bool
+	// UncommittedEnums are the enum types and labels of the transaction in
+	// progress; nil without any.
+	UncommittedEnums *UncommittedEnums
 
 	// WAL exposes the cluster's WAL writer so execCommit can read the
 	// WrittenLSN after a local flush to bound the SyncRep wait. nil
