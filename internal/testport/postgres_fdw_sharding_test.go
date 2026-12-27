@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -299,9 +300,10 @@ func (p *pgProxy) serve() {
 // cut closes all connections.
 func (p *pgProxy) cut() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for c := range p.conns {
-		c.Close()
+	conns := slices.Collect(maps.Keys(p.conns))
+	p.mu.Unlock()
+	for _, c := range conns {
+		c.Close() // waits for a pgProxyClient.Read, which takes p.mu
 	}
 }
 
