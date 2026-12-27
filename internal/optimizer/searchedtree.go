@@ -633,7 +633,7 @@ func searchedBoundaryRebuild(p *Path, exemplar Schema) (r Node) {
 	// clause, a parameterised scan's rebased Filter) are made here, after
 	// the seam oriented the committed tree; give them the same order.
 	if p.Rel != nil {
-		applyECOrientation(r, p.Rel.ecWant)
+		finishSearched(r, p.Rel)
 	}
 	return r
 }

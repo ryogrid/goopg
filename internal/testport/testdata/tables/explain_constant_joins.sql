@@ -1,0 +1,33 @@
+-- EXPLAIN VERBOSE: the columns of join clauses whose equivalence class has a constant
+set max_parallel_workers_per_gather=0;
+create temp table a(id int, k int, v int); create temp table b(id int, w int); create temp table c(id int, z int);
+explain (verbose, costs off) select a.v, b.w from a join b on a.id=b.id where a.id=5;
+explain (verbose, costs off) select a.v, b.w from a join b on a.id=b.id and a.k=b.w where a.id=5;
+explain (verbose, costs off) select a.v, b.w, c.z from a join b on a.id=b.id join c on c.id=b.id where a.id=5;
+explain (verbose, costs off) select a.v, b.w, c.z from a, b, c where a.id=b.id and c.id=a.id and c.id=5 order by a.v;
+explain (verbose, costs off) select a.v, b.w from a left join b on a.id=b.id where a.id=5;
+explain (verbose, costs off) select a.v from a where a.id=5 and exists (select 1 from b where b.id=a.id and b.w>1);
+explain (verbose, costs off) select a.v from a where a.id=5 and a.id in (select b.id from b where w>2);
+explain (verbose, costs off) select a.v from a where a.id=5 and not exists (select 1 from b where b.id=a.id and b.w>1);
+explain (verbose, costs off) select a.v, s.w from a join (select b.id, max(w) w from b group by id) s on a.id=s.id where a.id=5;
+explain (verbose, costs off) select a.v, s.w from a join (select b.id, b.w from b join c on b.id=c.id) s on a.id=s.id where a.id=5;
+explain (verbose, costs off) select a.v, b.w from a join b on a.id+1=b.id where b.id=5;
+explain (verbose, costs off) select max(a.v), b.w from a join b on a.id=b.id where a.id=5 group by b.w;
+explain (verbose, costs off) select 1 from a join b on a.id=b.id where a.id=5;
+create index on b(id); set enable_seqscan=off;
+explain (verbose, costs off) select a.v, b.w from a join b on a.id=b.id where a.id=5;
+explain (verbose, costs off) select a.v from a join b on a.id=b.id where a.id=5;
+create temp table pa(id int, k int, v int) partition by list(id); create temp table pa1 partition of pa for values in (5); create temp table pa2 partition of pa for values in (6);
+create temp table pb(id int, w int) partition by list(id); create temp table pb1 partition of pb for values in (5);create temp table pb2 partition of pb for values in (6);
+set plan_cache_mode=force_generic_plan;
+explain (verbose, costs off) select pa.v, pb.w from pa join pb on pa.id=pb.id where pa.id=5;
+explain (verbose, costs off) select pa.v, pb.w from pa join pb on pa.id=pb.id where pa.k=5 and pa.k=pb.w;
+prepare x(int) as select pa.v, pb.w from pa join pb on pa.id=pb.id where pa.id=$1;
+explain (verbose, costs off) execute x(5);
+prepare y(int) as select pa.v, u.w from pa join (select id, w from b union all select id, z from c) u on pa.id=u.id where pa.id=$1;
+explain (verbose, costs off) execute y(5);
+-- a UNION ALL member that is left alone is no base relation
+create temp table d(id int, k int, v int);
+explain (verbose, costs off) select k, count(*) from (select * from a union all select * from d where false) o group by 1;
+explain (verbose, costs off) select k from (select * from a union all select * from d where false) o order by 1;
+explain (verbose, costs off) select o.k, b.v from (select * from a union all select * from d where false) o join d b on o.id=b.id;
