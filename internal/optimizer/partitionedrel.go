@@ -217,17 +217,29 @@ func (b *partitionBuilder) level(parent *catalog.Table, lo, hi int) *relPartitio
 	if p.keys = s.partitionKeyExprs(b.rel, b.i, b.root, ps); p.keys == nil {
 		return nil
 	}
-	for j, tbl := range live {
-		at := slices.IndexFunc(ps.all, func(t *catalog.Table) bool { return t.OID == tbl.OID })
+	keys := make([]any, len(live))
+	if b.so != nil && !slices.ContainsFunc(live, func(t *catalog.Table) bool { return len(t.PartitionKey) > 0 }) {
+		keys = memberWaits(b.parts[lo:hi]) // each has one leaf
+		if slices.ContainsFunc(b.parts[lo:hi], func(m Node) bool {
+			scan, _ := foreignLeafOf(memberScanRoot(m))
+			return scan != nil && scan.copiesRow()
+		}) {
+			clear(keys) // member refuses the first one
+		}
+	}
+	if !planStateOf(s.cat).overlapped(keys, func(j int) bool {
+		at := slices.IndexFunc(ps.all, func(t *catalog.Table) bool { return t.OID == live[j].OID })
 		if at < 0 {
-			return nil
+			return false
 		}
-		m := b.member(tbl, lo, ends[j])
-		if m == nil {
-			return nil
+		from := lo
+		if j > 0 {
+			from = ends[j-1]
 		}
-		lo = ends[j]
-		p.members[at] = m
+		p.members[at] = b.member(live[j], from, ends[j])
+		return p.members[at] != nil
+	}) {
+		return nil
 	}
 	return p
 }
@@ -690,11 +702,18 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 	if !s.joinedOnPartitions(p1, p2, clauses, sj) {
 		return nil
 	}
+	type pair struct {
+		at     int
+		m1, m2 *relMember
+	}
+	var pairs []pair
+	var keys []any
+	nested, whole := false, true
 	for at := range p.members {
 		m1, m2, ok := p.pairOf(at, rel1, rel2, p1, p2)
 		if !ok {
-			joinrel.part = nil
-			return nil
+			whole = false
+			break
 		}
 		skip := false
 		switch sizingJointype(sj) {
@@ -711,14 +730,58 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 			continue
 		}
 		if m1 == nil || m2 == nil {
-			joinrel.part = nil // nothing can stand for the pruned partition
-			return nil
+			whole = false // nothing can stand for the pruned partition
+			break
 		}
-		if err := s.joinMembers(joinrel, at, m1, m2, clauses, sj); err != nil {
-			return err
-		}
+		nested = nested || m1.rel.part != nil || m2.rel.part != nil
+		pairs, keys = append(pairs, pair{at, m1, m2}), append(keys, joinWaits(m1, m2))
 	}
-	return nil
+	// build_child_join_rel adds to join_rel_list, whose length is a number in the
+	// remote SQL (RelationIndex): each pair has the length that it would find
+	// without the overlap. Of nested partitions that is not known here.
+	counts := make([]int, len(pairs))
+	count := 0
+	if s.memberJoins != nil {
+		count = *s.memberJoins
+	}
+	for i, m := range pairs {
+		if p.members[m.at] == nil {
+			count++
+		}
+		counts[i] = count
+	}
+	if nested {
+		clear(keys)
+	}
+	err := planStateOf(s.cat).overlappedErr(keys, func(i int) error {
+		own, m := s, pairs[i]
+		if !nested && s.memberJoins != nil {
+			cp := *s
+			cp.memberJoins = &counts[i]
+			if own = &cp; p.members[m.at] == nil {
+				counts[i]-- // joinMembers counts it
+			}
+		}
+		return own.joinMembers(joinrel, m.at, m.m1, m.m2, clauses, sj)
+	})
+	if !nested && s.memberJoins != nil {
+		*s.memberJoins = count
+	}
+	if err == nil && !whole {
+		joinrel.part = nil
+	}
+	return err
+}
+
+// joinWaits is waitsFor for the join of m1 and m2.
+func joinWaits(m1, m2 *relMember) any {
+	if m1.foreign == nil || m2.foreign == nil || !sameForeignServer(m1.foreign.rel.foreign, m2.foreign.rel.foreign) {
+		return nil
+	}
+	if key := m1.foreign.rel.foreign.waitsFor(); key != nil {
+		return key
+	}
+	return m2.foreign.rel.foreign.waitsFor()
 }
 
 // joinMembers adds the paths of m1 ⋈ m2 to the member of joinrel at one place.

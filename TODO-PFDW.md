@@ -171,7 +171,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-23 (done) The same for START TRANSACTION, one round trip for all servers; a dead cached connection is replaced when the answer is read
 - [ ] S-24 `x = ANY (ARRAY(SELECT ...))` with a text type (collation of the array), and with an array of arrays, is not sent; and `x = ANY (array)`
   parses the array again for each row (1.6 s for 150000 rows and 54 elements)
-- [ ] S-17 (first) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network
+- [x] S-17 (done) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network. The last part: the EXPLAINs of remote estimates run on all servers at once (design 16 §10b); with 16 shards 4 ms away planning took 0.9 to 2 s, now 0.1 to 0.3 s
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
 - [ ] S-14 (first) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; the grouped view 0.37 s against 0.28 s, and with
   `work_mem` 512MB, the default of goopg, a shard chooses a dearer join for Q18
@@ -179,8 +179,9 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-18 (done) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
 - [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
   of the 12.1 G instructions of a COPY of 400000 rows of lineitem, and the larger part of its WAL
-- [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
-  plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
+- [x] S-11 (done) Custom plans for prepared statements as in `plancache.c` (design 16 §9): a prepared join with `key = $1` asks one shard; plans and the
+  counters of `pg_prepared_statements` are those of PostgreSQL for a skewed and an even table. Regress `plancache` differs only where
+  `CREATE SCHEMA s CREATE TABLE t` does not create the table (M0134-0115)
 
 ## Order from 2026-12-24 on: postgres_fdw as the original first
 
@@ -495,6 +496,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-115 (done) A backward index scan had no parallel path, and `min_parallel_index_scan_size` of the session was ignored. Test: script parallel_index_backward (tables).
 - [x] P17-126 (done) Conditions are brought into the forms of PostgreSQL: `x = x` is `x IS NOT NULL` (process_equivalence; the estimate was one row), and NOT goes into the condition (negate_clause), so that `NOT (a < 5)` can use an index. The estimates of `<>`, `<> ALL` and NOT IN take off the share of NULLs (neqsel, scalararraysel). Test: script condition_forms (tables).
 - [x] P17-127 (done) `pg_get_viewdef('name')` did not look at the search path and returned NULL for a relation that does not exist. Test: script viewdef_by_name (tables).
+- [x] P17-148 (done) A correct parallel statement failed with "parallel hash join: no shared build state is registered for this join": a Gather that ran while another one was open, in an InitPlan or below the same join, replaced and then removed the shared hash tables of the other. Older than Parallel Append, which made it more frequent. Test: tables/parallel_initplan.
+- [x] P17-160 (done) Outer joins lost rows, or subqueries on their nullable side had values in rows without a partner, if an expression had `||` of arrays (text[], arrays of a user's type) or a cast of CREATE CAST with a function that is not strict: they were taken for strict. Test: tables/outer_join_strictness.
+- [x] P17-152 (done) `w = w` over whole rows and columns of a composite type became `w IS NOT NULL` (P17-126), which looks into the row: rows with a NULL column were lost. The type was looked up by a name that is `text` for every unknown type. Still different: EXPLAIN shows `(p = p)` for a composite column, PostgreSQL `(p IS DISTINCT FROM NULL)`, and the casts of domains and varchar in `(v)::text IS NOT NULL`
+- [x] P17-149 (done) `pg_subscription` showed only the subscriptions of the current database; in PostgreSQL it is a shared catalog. `TestPort_PgCreatesubscriber040` therefore found no subscription from db `postgres`, skipped its two waits for the catch-up and failed on a loaded host (assertion 42, 'third row' missing): it read the table before the apply workers had connected. No row was lost and no position was reported too early. Older than 0df42f593 (since 0519b7707). The test now fails if it does not find both subscriptions. Test: `TestPort_PgSubscriptionIsShared` (PostgreSQL 18.3 as the oracle).
 - [x] P17-119 (done) A correct parallel statement failed with "canceling statement due to user request" when a Gather or Gather Merge on the inner side of a join was closed before its first run, because the first outer rows do not read it (a LATERAL subquery with a condition on the outer row); its workers were also not stopped at the end. Left by P17-96. Test: script gather_rescan (tables).
 - [x] P17-114 (done) An EXISTS with OFFSET or a volatile condition, or with few outer rows, beside a join was always hashed and evaluated above the join; its costs decide now, and it is checked at the scan that it reads, as in PostgreSQL. `t.k = (subquery that reads t)` has the selectivity 0.005 (get_restriction_variable). Test: pullup_nested_sublink_test.go, script exists_beside_joins.
 - [x] P17-113 (done) `x.s = <text column of a subquery, view or WITH query>` in a correlated or LATERAL subquery was not sent to the foreign server, which sent the whole table: the collation of such a column was not known. It is the default one if no expression below has another. Test: script outer_value_collation (foreign tables).
@@ -536,6 +541,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-124 (was a second P17-95) (done) A correlated subplan sent its remote query again for each outer row where PostgreSQL keeps the rows or rewinds the cursor (foreign scans were ended with the subplan's operators)
 - [x] P17-125 (was a second P17-96) (done) The same for the inner side of a LATERAL join, which also built its hash tables again for each outer row
 - [ ] P17-147 CREATE DATABASE and ALTER DATABASE with CONNECTION LIMIT, ALLOW_CONNECTIONS or IS_TEMPLATE report success and change nothing
+- [ ] P17-151 A backward scan of a btree index returns equal keys of a posting list in descending TID order, PostgreSQL in ascending order (`_bt_readpage`): `ORDER BY k DESC` over `(k)` has ties in another order
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server

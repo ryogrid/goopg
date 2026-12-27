@@ -32,3 +32,31 @@ reset enable_parallel_append;
 set parallel_leader_participation = off;
 select count(*), sum(p.id), sum(s.b) from pap p join pas s on p.id = s.id;
 drop table pap, pas;
+-- The key of an inner index scan is an outer reference, but the branch still runs in workers.
+create table paf1 (k int, d int, v int);
+create table paf2 (k int, d int, v int);
+create table pad (d int primary key, y int);
+insert into paf1 select nullif(i % 7, 0), i % 5000, i from generate_series(1, 20000) i;
+insert into paf2 select nullif(i % 7, 0), i % 5000, i from generate_series(1, 20000) i;
+insert into pad select i, i % 5 from generate_series(0, 4999) i;
+create function par(int) returns int language plpgsql parallel restricted as 'begin return $1; end';
+vacuum analyze paf1;
+vacuum analyze paf2;
+vacuum analyze pad;
+set parallel_leader_participation = on;
+set parallel_setup_cost = 1;
+set parallel_tuple_cost = 0.001;
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+set enable_memoize = off;
+explain (costs off) select c, y, count(*), sum(v) from (
+  select 'one' as c, y, v from paf1, pad where k is null and paf1.d = pad.d
+  union all select 'two', y, v from paf2, pad where k is null and paf2.d = pad.d) x group by c, y;
+select c, y, count(*), sum(v) from (
+  select 'one' as c, y, v from paf1, pad where k is null and paf1.d = pad.d
+  union all select 'two', y, v from paf2, pad where k is null and paf2.d = pad.d) x group by c, y order by c, y;
+explain (costs off) select c, y, count(*) from (
+  select 'one' as c, par(y) as y from paf1, pad where k is null and paf1.d = pad.d
+  union all select 'two', y from paf2, pad where k is null and paf2.d = pad.d) x group by c, y;
+drop table paf1, paf2, pad;
+drop function par(int);

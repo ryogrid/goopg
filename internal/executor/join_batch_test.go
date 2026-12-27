@@ -506,7 +506,7 @@ func TestSharedHashBuildPublishesWhenItSpills(t *testing.T) {
 			&rowsOp{rows: buildRows, schema: batchSchema("r", rw)})
 		t.Cleanup(func() { _ = tree.Close() })
 		ctx := &Context{WorkMem: workMem, tempFiles: newTempFileRegistry()}
-		t.Cleanup(func() { releaseSharedHashBuilds(ctx); ctx.ReleaseSpillFiles() })
+		t.Cleanup(func() { releaseSharedHashBuilds(ctx, ctx.SharedHashBuilds); ctx.ReleaseSpillFiles() })
 		out, err := prebuildSharedHashJoins(ctx, plan, func(*instrumenter) (Operator, error) { return tree, nil }, nil)
 		if err != nil {
 			t.Fatalf("prebuild: %v", err)

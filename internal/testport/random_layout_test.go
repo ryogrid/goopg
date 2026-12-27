@@ -248,7 +248,9 @@ func (m *layoutMaker) wrapped(sql string) string {
 	case kind < 9:
 		return prepared(query) + mark
 	}
-	return "declare qc cursor with hold for " + query + "; fetch 3 from qc; fetch all from qc; close qc" + mark
+	// The first FETCH is in the block: statement_timeout does not end a query that runs
+	// at the commit.
+	return "begin; declare qc cursor with hold for " + query + "; fetch 3 from qc; commit; fetch all from qc; close qc" + mark
 }
 
 func prepared(sql string) string {
@@ -703,7 +705,9 @@ func (m *layoutMaker) change(q *queryMaker, t *layoutTable, alone bool) (string,
 	source := &sqlScope{rels: s.rels[1:]}
 	if m.n(2) == 1 {
 		m.nextID += 10000
-		when("not matched and "+q.pred(source, 1), fmt.Sprintf("insert (id, k, %s) values (%s + %d, (%s)::int, 7)", value, first(q.column(sqlInt, source), "1"), m.nextID, q.expr(sqlInt, source, 1)))
+		// The first column of the source is unique: with an id twice the order of window
+		// functions is not determined.
+		when("not matched and "+q.pred(source, 1), fmt.Sprintf("insert (id, k, %s) values (coalesce(%s.%s, -99) + %d, (%s)::int, 7)", value, rel.alias, rel.cols[0].name, m.nextID, q.expr(sqlInt, source, 1)))
 	}
 	target := &sqlScope{rels: s.rels[:1]}
 	switch m.n(4) {
