@@ -1,5 +1,6 @@
 package replication
 
+import "context"
 import "testing"
 
 type fakeTxn struct {
@@ -11,7 +12,7 @@ func (f fakeTxn) RepeatableRead() bool     { return f.rr }
 func (f fakeTxn) ReadOnly() bool           { return f.ro }
 func (f fakeTxn) SnapshotSet() bool        { return f.snap }
 func (f fakeTxn) InSubtransaction() bool   { return f.sub }
-func (f fakeTxn) PinSnapshotAt(func() uint64) (uint64, error) {
+func (f fakeTxn) PinSnapshotAt(context.Context, func() uint64) (uint64, error) {
 	return 0, nil
 }
 

@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"context"
 	"github.com/goopg/goopg/internal/access/transam"
 )
 
@@ -34,6 +35,6 @@ func (t replTxnSession) InSubtransaction() bool {
 	return sess != nil && sess.SavepointDepth() > 0
 }
 
-func (t replTxnSession) PinSnapshotAt(insertLSN func() uint64) (uint64, error) {
-	return t.mgr.PinSnapshotAtCommitFence(t.connTx.Tx(), insertLSN)
+func (t replTxnSession) PinSnapshotAt(ctx context.Context, insertLSN func() uint64) (uint64, error) {
+	return t.mgr.PinSnapshotAtCommitFence(ctx, t.connTx.Tx(), insertLSN)
 }

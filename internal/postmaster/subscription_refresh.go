@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -350,6 +351,10 @@ func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel, p
 		// session_replication_role = replica comes with p: no foreign key checks,
 		// and only the triggers for replicas.
 		p.Bind(ectx)
+		if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok && sub != nil {
+			ectx.SyncRep = s.cfg.SyncRep
+			ectx.SyncCommitMode = xlog.ParseSyncCommitLevel(strings.ToLower(strings.TrimSpace(sub.SubSyncCommit())))
+		}
 		fail := func(err error) (*replication.WriterPair, error) {
 			_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
 			releaseLocks()

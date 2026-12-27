@@ -414,6 +414,10 @@ func (c *Config) defaults() {
 //
 // Once Run returns, the Server cannot be restarted.
 type Server struct {
+	// databaseDDLEnd is the end of the last commit of commitDatabaseDDL that
+	// the standbys must have.
+	databaseDDLEnd atomic.Uint64
+
 	// unixSocketDirs lists the directories whose client socket was
 	// created; the first is postmaster.pid's socket-directory line.
 	unixSocketDirs []string
@@ -2434,6 +2438,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.writeTerminationFatal(w, logger, entry, dbName)
 		}
 	}
+	w.Ending = func() bool { return ctx.Err() != nil }
+	w.QueryContext = func() context.Context {
+		queryCtx, cancel := context.WithCancel(ctx)
+		entry.setQueryCancel(cancel)
+		return queryCtx
+	}
 	w.Terminated = func() bool {
 		if ctx.Err() == nil {
 			return false
@@ -2523,7 +2533,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgQuery:
 			// Create a per-query cancellable context and register its
 			// cancel function so an incoming CancelRequest can fire it.
-			queryCtx, queryCancel := context.WithCancel(ctx)
+			queryCtx, cancelCause := context.WithCancelCause(ctx)
+			queryCancel := func() { cancelCause(nil) }
 			entry.setQueryCancel(queryCancel)
 
 			// Replication-mode connections route MsgQuery through the
@@ -2605,7 +2616,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// handler returns, before the loop reads the next frame.
 			var eofWatch *clientEOFWatch
 			if !isReplication {
-				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
+				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			usage := startStatementUsage(sess)
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
@@ -2720,7 +2731,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				extended.syncRequired = true
 			}
 		case libpq.MsgExecute:
-			queryCtx, queryCancel := context.WithCancel(ctx)
+			queryCtx, cancelCause := context.WithCancelCause(ctx)
+			queryCancel := func() { cancelCause(nil) }
 			entry.setQueryCancel(queryCancel)
 			// Same client-EOF watcher as the MsgQuery path: an extended-
 			// protocol Execute is where the long-running work happens.
@@ -2728,7 +2740,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// behind Execute (Sync etc.) are untouched.
 			var eofWatch *clientEOFWatch
 			if !isReplication {
-				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
+				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			em, err := s.handleExecuteFrame(queryCtx, extended, f.Payload, w, sess, connTx)
 			eofWatch.Stop()

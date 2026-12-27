@@ -340,8 +340,8 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 	// EndPrepare → SyncRepWaitForLSN(prepare_end_lsn): PREPARE TRANSACTION
 	// returns only once the synchronous standbys have the record, so a
 	// standby promoted right after can still finish it (M0149-0016).
-	if ctx != nil && ctx.SyncRep != nil && ctx.SyncCommitMode != xlog.SyncRepOff && ctx.SyncRep.NeedsWait() {
-		_ = ctx.SyncRep.WaitForLSN(ctx.Ctx, end, ctx.SyncCommitMode)
+	if ctx != nil {
+		ctx.SyncRepWaitForLSN(end, false)
 	}
 	return nil
 }
@@ -435,21 +435,15 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	if rp, ok := s.preparedXacts.takeRecovered(gid); ok {
 		var ferr error
 		if isCommit {
-			ferr = s.cfg.TxnMgr.Commit(rp.Tx)
+			ferr = ctx.CommitTransaction(rp.Tx)
 		} else {
-			ferr = s.cfg.TxnMgr.Rollback(rp.Tx)
+			ferr = ctx.RollbackPrepared(rp.Tx)
 		}
 		if ferr != nil {
 			s.preparedXacts.putRecovered(rp)
 			return s.writeQueryError(w, errcodes.InternalError, ferr.Error())
 		}
 		executor.ReleaseTableLocks(rp.LockID)
-		// FinishPreparedTransaction → SyncRepWaitForLSN: the finish record
-		// waits for the synchronous standbys like any commit (M0149-0016).
-		if ctx != nil && ctx.SyncRep != nil && ctx.WAL != nil &&
-			ctx.SyncCommitMode != xlog.SyncRepOff && ctx.SyncRep.NeedsWait() {
-			_ = ctx.SyncRep.WaitForLSN(ctx.Ctx, ctx.WAL.FlushedLSN(), ctx.SyncCommitMode)
-		}
 		if isCommit {
 			return w.WriteCommandComplete("COMMIT PREPARED")
 		}
@@ -509,6 +503,8 @@ func (s *Server) finishPrepared(w *libpq.FrameWriter, ctx *executor.Context, px 
 	if isCommit {
 		verb, tag = optimizer.TxCommit, "COMMIT PREPARED"
 	}
+	px.finishesPrepared = true
+	defer func() { px.finishesPrepared = false }()
 	out := s.applyTransactionVerb(ctx, px, &optimizer.Transaction{Verb: verb}, autoCommitPtr)
 	if out.Err != nil {
 		return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
