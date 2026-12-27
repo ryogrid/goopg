@@ -138,7 +138,7 @@ func randomRun(conn *sql.Conn, schema string, stmts, settings []string) (a rando
 		}
 		return a, e
 	}
-	for _, s := range append([]string{"set local search_path = " + schema, "set local statement_timeout = '20s'"}, settings...) {
+	for _, s := range append([]string{"set local search_path = " + schema, "set local statement_timeout = '20s'", "set local timezone = 'America/New_York'"}, settings...) {
 		if _, err := conn.ExecContext(ctx, s); err != nil {
 			return fail(err)
 		}
