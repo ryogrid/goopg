@@ -6568,7 +6568,7 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 		if f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }) {
 			return NullDatum, nil
 		}
-		return executeStoredRoutine(f.routine, args, ctx, 0)
+		return executeStoredRoutine(f.routine.WithInputCollation(ua.InputCollation), args, ctx, 0)
 	}
 	switch f.name {
 	case "int8inc":

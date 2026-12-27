@@ -16,5 +16,5 @@ func newCollate(cat catalog.Catalog, x *parser.CollateExpr, operand Expr) (Expr,
 			}
 		}
 	}
-	return &CollateExpr{pos: x.Pos(), Operand: operand, CollationName: x.CollationName}, nil
+	return &CollateExpr{pos: x.Pos(), Operand: operand, CollationName: x.CollationName, Implicit: x.Implicit}, nil
 }

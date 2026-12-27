@@ -24766,6 +24766,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			return cerr
 		}
 		d.Collation = collOID
+	} else if base, ok := cat.LookupDomainByOID(d.BaseOID); ok {
+		d.Collation = base.Collation
 	}
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.

@@ -243,6 +243,8 @@ type plpgsqlFrame struct {
 	referenced map[*plpgsql.Declaration]catalog.Type
 	// collations are the names in COLLATE of the variables by slot.
 	collations map[int]string
+	// collation is the input collation of the call, which the others have.
+	collation string
 	// parts are the parts of variables that statements assign to.
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// locals are the variables of nested blocks and of loops, by their declaration or loop.
@@ -710,7 +712,7 @@ func boundRoutine(x *optimizer.FuncCall, ctx *Context) *catalog.Routine {
 	if r == nil {
 		return nil
 	}
-	return x.Types.Apply(r)
+	return x.Types.Apply(r).WithInputCollation(x.Collation)
 }
 
 func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
@@ -1108,15 +1110,19 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	for i, t := range types {
 		declared[i] = parameterType(t)
 	}
+	collation := r.InputCollation
+	if len(r.BodyPath) > 0 {
+		collation = "" // parsed at CREATE, without a call
+	}
 	base := ctxPlanCatalog(child)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
 		cp := *sp
-		cp.ParamTypes, cp.ParamValueOf = declared, nil
+		cp.ParamTypes, cp.ParamCollation, cp.ParamValueOf = declared, collation, nil
 		child.PlanCatalog = &cp
 		return
 	}
 	w := catalog.WithSearchPath(base, nil)
-	w.ParamTypes = declared
+	w.ParamTypes, w.ParamCollation = declared, collation
 	child.PlanCatalog = w
 }
 
@@ -1782,6 +1788,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.record, frame.result = rec, result
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -1906,6 +1913,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -3658,7 +3666,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.ParamRef:
 		if v := frame.numbered(x.Number); v != nil {
 			slot := v.slot
+			if frame.collations[slot] != "" {
+				return frame.variableRef(slot, parser.NewColumnRef(x.Pos(), []string{fmt.Sprintf("$%d", x.Number)}))
+			}
 			return &optimizer.ColumnRef{Index: slot, Name: fmt.Sprintf("$%d", x.Number), Type: frame.types[slot]}, nil
+		}
+		if frame != nil && frame.collation != "" {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a parameter with a collation is read by the interpreter"})
 		}
 		p := &optimizer.ParamRef{Number: x.Number}
 		if frame != nil && x.Number >= 1 && x.Number <= len(frame.paramTypes) {
@@ -3730,7 +3744,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 					return nil, &ExecError{Code: "42703", Pos: x.Pos(),
 						Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", which, x.Column)}
 				}
-				return &optimizer.ColumnRef{Index: idx, Name: varKey, Type: frame.types[idx]}, nil
+				return frame.variableRef(idx, &parser.ColumnRef{Column: varKey})
 			}
 		}
 		if x.Schema != "" || x.Table != "" {
@@ -4408,6 +4422,9 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 				val = rec.row[i]
 			}
 			_ = frame.add(rec.prefix+colKey, typ, val)
+			if i, ok := frame.lookup(rec.prefix + colKey); ok && col.Collation != "" && col.Collation != "default" {
+				frame.setCollation(i, col.Collation)
+			}
 		}
 	}
 	// Inject TG_* string variables.
@@ -4521,6 +4538,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	}
 	bindRoutineScope(child, r, nil)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.trig = trig
 	injectTriggerVars(ctx, frame, trig)
 	frame.enter(child, r, block)

@@ -45,7 +45,13 @@ func inlineQuery(cat catalog.Catalog, r *catalog.Routine) *optimizer.InlinedQuer
 		stmt := bindSQLFuncParams(&child, read(), r.Name, names)
 		out, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
 			if p, ok := e.(*parser.ParamRef); ok && p.Number >= 1 && p.Number <= len(args) {
-				return args[p.Number-1], true
+				arg := args[p.Number-1]
+				if r.InputCollation != "" && len(r.BodyPath) == 0 && optimizer.Collatable(cat, types[p.Number-1]) {
+					c := parser.NewCollateExpr(arg.Pos(), arg, r.InputCollation)
+					c.Implicit = true
+					return c, true
+				}
+				return arg, true
 			}
 			return nil, false
 		}, 0)

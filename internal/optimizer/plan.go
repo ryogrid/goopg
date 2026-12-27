@@ -529,6 +529,7 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	Implicit      bool // as in the parse tree
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }

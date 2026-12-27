@@ -46,8 +46,26 @@ func (f *plpgsqlFrame) newSlot(typ catalog.Type, value Datum) int {
 	return len(f.values) - 1
 }
 
+// setCall notes the input collation of the call of r, before the parameters are added.
+func (f *plpgsqlFrame) setCall(ctx *Context, r *catalog.Routine) {
+	if r.InputCollation != "" {
+		f.collation, f.cat = r.InputCollation, ctxPlanCatalogBase(ctx)
+	}
+}
+
+func (f *plpgsqlFrame) setCollation(slot int, name string) {
+	if f.collations == nil {
+		f.collations = map[int]string{}
+	}
+	f.collations[slot] = name
+}
+
 func (f *plpgsqlFrame) newVariable(typ catalog.Type, value Datum) *plVariable {
-	return &plVariable{slot: f.newSlot(typ, value)}
+	v := &plVariable{slot: f.newSlot(typ, value)}
+	if f.collation != "" && optimizer.Collatable(f.cat, f.types[v.slot]) {
+		f.setCollation(v.slot, f.collation)
+	}
+	return v
 }
 
 // local is the variable that belongs to key, a declaration or a loop, with a new value.
@@ -273,10 +291,7 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 	v.cursor = cursor
 	v.constant = d.Constant
 	if d.Collate.Name != "" {
-		if f.collations == nil {
-			f.collations = map[int]string{}
-		}
-		f.collations[v.slot] = d.Collate.Name
+		f.setCollation(v.slot, d.Collate.Name)
 	}
 	if err := f.noteNotNull(d, v.slot); err != nil {
 		return err

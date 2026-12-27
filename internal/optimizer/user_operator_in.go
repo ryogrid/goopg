@@ -198,7 +198,7 @@ func userEquality(cat catalog.Catalog, pos int, l, r Expr) (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return inlineOperator(cat, call)
+	return inlineOperator(cat, operands{}, call)
 }
 
 // repeatable refuses an operand that would be evaluated several times.

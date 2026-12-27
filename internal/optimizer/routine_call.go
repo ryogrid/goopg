@@ -35,6 +35,9 @@ func planCall(s *parser.CallStmt, cat catalog.Catalog) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := bc.collate(ctx, s.Args); err != nil {
+		return nil, err
+	}
 	return &Call{pos: s.Pos(), Stmt: s, Func: bc.call(s.NamePos, s.Name.String())}, nil
 }
 
@@ -56,6 +59,9 @@ func bindTableFunc(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, 
 		if arg, err := resolveExpr(args[0], ctx); err == nil && isTSVector(arg) { // an error is reported by the planning of the call
 			return &boundCall{routine: catalog.BuiltinSRFRoutine("tsvector_unnest"), args: []Expr{arg}}, nil
 		}
+	}
+	if err == nil && bound != nil {
+		err = bound.collate(ctx, args)
 	}
 	if err != nil || !IsPopulateRecordFunc(name) || bound != nil && bound.builtinArgs == nil || schema != "" && schema != "pg_catalog" {
 		return bound, err
