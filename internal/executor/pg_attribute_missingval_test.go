@@ -47,7 +47,7 @@ func TestPGSingletonArrayBytesMatchesConstructArray(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			blob, err := pgSingletonArrayBytes(tc.elemOID, tc.typ, tc.datum)
+			blob, err := pgSingletonArrayBytes(nil, tc.elemOID, tc.typ, tc.datum)
 			if err != nil {
 				t.Fatalf("pgSingletonArrayBytes: %v", err)
 			}
@@ -83,8 +83,8 @@ func TestPGSingletonArrayBytesMatchesConstructArray(t *testing.T) {
 			if !ok {
 				t.Fatalf("pgSingletonArrayElement rejected the blob it is the inverse of")
 			}
-			if back.Format() != tc.datum.Format() {
-				t.Errorf("round-trip = %q, want %q", back.Format(), tc.datum.Format())
+			if back.(Datum).Format() != tc.datum.Format() {
+				t.Errorf("round-trip = %q, want %q", back.(Datum).Format(), tc.datum.Format())
 			}
 		})
 	}
@@ -138,12 +138,13 @@ func TestBuildUserPGAttributeRowLeavesMissingValNullWithoutFastDefault(t *testin
 // that buffer. A NULL element or a wrong shape is refused. P0-E32.
 func TestMissingValueFromCatalog(t *testing.T) {
 	typ := catalog.Type{Name: "text"}
-	blob, err := pgSingletonArrayBytes(25, typ, NewStringDatum("hello"))
+	blob, err := pgSingletonArrayBytes(nil, 25, typ, NewStringDatum("hello"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	payload := append([]byte(nil), blob[4:]...)
-	d, ok := MissingValueFromCatalog(payload, typ)
+	v, ok := MissingValueFromCatalog(payload, typ)
+	d, _ := v.(Datum)
 	clear(payload)
 	if !ok || d.StringValue() != "hello" {
 		t.Errorf("got %q, %v, want hello", d.StringValue(), ok)

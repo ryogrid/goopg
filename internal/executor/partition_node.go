@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/partition"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // The form of pg_class.relpartbound that PostgreSQL has: a node tree whose
@@ -95,7 +96,7 @@ func partitionConstNode(ctx *Context, im *catalog.InMemory, t partitionKeyType, 
 	if err != nil {
 		return nil, err
 	}
-	raw, err := encodeValuePG(typ, d)
+	raw, err := encodeValuePGCtx(typ, d, ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +267,7 @@ func readPartitionConst(ctx *Context, im *catalog.InMemory, key *partition.Key, 
 		}
 		return partitionBoundValue(ctx, key, i, d)
 	}
-	d, _, err := decodePhysicalPGValueMctx(typ, raw, nil)
+	d, err := ctx.decodeValue(typ, raw, array.DefaultOutputStyle())
 	if err != nil {
 		return partition.Value{}, err
 	}

@@ -1,0 +1,377 @@
+# setup
+CREATE TABLE t (a int, b text)
+  CREATE TABLE
+INSERT INTO t SELECT g, 'row ' || g FROM generate_series(1, 5) g
+  INSERT 0 5
+# rows in parts
+\msg begin; bind p SELECT a, b FROM t ORDER BY a; describe p; execute p 2; execute p 2; execute p 2; execute p 2; sync
+  BEGIN
+  ready T
+  columns
+  = 1|row 1
+  = 2|row 2
+  suspended
+  = 3|row 3
+  = 4|row 4
+  suspended
+  = 5|row 5
+  SELECT 1
+  SELECT 0
+  ready T
+\msg query COMMIT
+  COMMIT
+  ready I
+\msg bind p SELECT a FROM t ORDER BY a; execute p 5; execute p 1; execute p 0; sync
+  = 1
+  = 2
+  = 3
+  = 4
+  = 5
+  suspended
+  SELECT 0
+  SELECT 0
+  ready I
+\msg bind p SELECT a FROM t ORDER BY a; execute p 0; execute p 0; sync
+  = 1
+  = 2
+  = 3
+  = 4
+  = 5
+  SELECT 5
+  SELECT 0
+  ready I
+\msg bind p SELECT a FROM t WHERE a > 9; execute p 2; execute p 2; sync
+  SELECT 0
+  SELECT 0
+  ready I
+\msg bind p SELECT a, NULL::int, '' FROM t WHERE a < 3 ORDER BY a; execute p 1; execute p 1; execute p 1; sync
+  = 1|NULL|
+  suspended
+  = 2|NULL|
+  suspended
+  SELECT 0
+  ready I
+# a portal ends with its transaction
+\msg bind p SELECT a FROM t ORDER BY a; execute p 1; sync; execute p 1; sync
+  = 1
+  suspended
+  ready I
+  ERROR 34000 portal "p" does not exist
+  ready I
+\msg begin; bind p SELECT a FROM t ORDER BY a; execute p 1; sync; execute p 1; sync; query COMMIT; execute p 1; sync
+  BEGIN
+  ready T
+  = 1
+  suspended
+  ready T
+  = 2
+  suspended
+  ready T
+  COMMIT
+  ready I
+  ERROR 34000 portal "p" does not exist
+  ready I
+\msg bind p SELECT a FROM t ORDER BY a; execute p 1; sync; query SELECT 7; execute p 1; sync
+  = 1
+  suspended
+  ready I
+  columns
+  = 7
+  SELECT 1
+  ready I
+  ERROR 34000 portal "p" does not exist
+  ready I
+\msg begin; bind p SELECT a FROM t ORDER BY a; bind q SELECT -a FROM t ORDER BY a; execute p 1; execute q 2; execute p 0; execute q 0; close p; execute p 0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  = -1
+  = -2
+  suspended
+  = 2
+  = 3
+  = 4
+  = 5
+  SELECT 4
+  = -3
+  = -4
+  = -5
+  SELECT 3
+  ERROR 34000 portal "p" does not exist
+  ready E
+  ROLLBACK
+  ready I
+# statements with other results
+\msg bind p INSERT INTO t SELECT g, 'new' FROM generate_series(6, 8) g RETURNING a; execute p 2; execute p 2; execute p 2; sync
+  = 6
+  = 7
+  suspended
+  = 8
+  INSERT 0 1
+  INSERT 0 0
+  ready I
+\msg bind p UPDATE t SET b = b || '!' WHERE a > 6 RETURNING a, b; execute p 0; sync
+  = 7|new!
+  = 8|new!
+  UPDATE 2
+  ready I
+\msg bind p WITH d AS (DELETE FROM t WHERE a > 6 RETURNING a) SELECT a FROM d ORDER BY a; execute p 1; execute p 1; execute p 1; sync
+  = 7
+  suspended
+  = 8
+  suspended
+  SELECT 0
+  ready I
+\msg begin; bind p DELETE FROM t WHERE a = 6; execute p 1; execute p 1; sync; query ROLLBACK
+  BEGIN
+  ready T
+  DELETE 1
+  ERROR 55000 portal "p" cannot be run
+  ready E
+  ROLLBACK
+  ready I
+\msg bind p SHOW enable_sort; execute p 1; execute p 1; sync
+  = on
+  suspended
+  SHOW
+  ready I
+\msg bind p EXPLAIN (COSTS OFF) SELECT a FROM t; execute p 1; execute p 1; sync
+  = Seq Scan on t
+  suspended
+  EXPLAIN
+  ready I
+\msg bind p ; execute p 1; execute p 1; sync
+  empty
+  empty
+  ready I
+# FETCH in parts
+\msg begin; bind d DECLARE c CURSOR FOR SELECT a FROM t ORDER BY a; execute d 0; bind p FETCH 4 FROM c; execute p 3; query FETCH 1 FROM c; sync
+  BEGIN
+  ready T
+  DECLARE CURSOR
+  = 1
+  = 2
+  = 3
+  suspended
+  columns
+  = 5
+  FETCH 1
+  ready T
+  ready T
+\msg begin; bind p FETCH ALL FROM c; execute p 0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  ERROR 42P03 cursor "p" already exists
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; bind d DECLARE c CURSOR FOR SELECT a FROM t ORDER BY a; execute d 0; bind p FETCH 3 FROM c; execute p 2; bind q FETCH 1 FROM c; execute q 0; execute p 2; execute p 2; sync; query ROLLBACK
+  BEGIN
+  ready T
+  DECLARE CURSOR
+  = 1
+  = 2
+  suspended
+  = 4
+  FETCH 1
+  = 3
+  FETCH 1
+  FETCH 0
+  ready T
+  ROLLBACK
+  ready I
+# errors after some rows
+\msg bind p SELECT 6 / (3 - a) FROM t ORDER BY a; execute p 0; sync
+  ERROR 22012 division by zero
+  ready I
+\msg bind p SELECT 6 / (3 - a) FROM t; execute p 0; sync
+  = 3
+  = 6
+  ERROR 22012 division by zero
+  ready I
+\msg bind p SELECT 6 / (3 - a) FROM t; execute p 2; execute p 2; sync
+  = 3
+  = 6
+  suspended
+  ERROR 22012 division by zero
+  ready I
+\msg begin; bind p SELECT 6 / (3 - a) FROM t; execute p 2; execute p 2; sync; execute p 2; sync; query ROLLBACK; execute p 2; sync
+  BEGIN
+  ready T
+  = 3
+  = 6
+  suspended
+  ERROR 22012 division by zero
+  ready E
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+  ready E
+  ROLLBACK
+  ready I
+  ERROR 34000 portal "p" does not exist
+  ready I
+\msg begin; bind p SELECT 6 / (3 - a) FROM t; execute p 5; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 3
+  = 6
+  ERROR 22012 division by zero
+  ready E
+  ROLLBACK
+  ready I
+\msg bind p INSERT INTO t VALUES (10, 'x'), (11, 'y') RETURNING 1 / (a - 11); execute p 0; sync
+  ERROR 22012 division by zero
+  ready I
+SELECT count(*) FROM t
+  = 6
+  SELECT 1
+# a portal is a cursor
+\msg begin; bind p SELECT a FROM t ORDER BY a; execute p 1; query SELECT name, statement, is_scrollable FROM pg_cursors; query FETCH 1 FROM p; execute p 1; query CLOSE p; execute p 1; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  columns
+  = p|SELECT a FROM t ORDER BY a|f
+  SELECT 1
+  ready T
+  columns
+  = 2
+  FETCH 1
+  ready T
+  = 3
+  suspended
+  CLOSE CURSOR
+  ready T
+  ERROR 34000 portal "p" does not exist
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; bind d DECLARE p CURSOR FOR SELECT a FROM t; execute d 0; bind p SELECT 1; sync; query ROLLBACK
+  BEGIN
+  ready T
+  DECLARE CURSOR
+  ERROR 42P03 cursor "p" already exists
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; query SAVEPOINT s; bind p SELECT a FROM t ORDER BY a; execute p 1; query ROLLBACK TO s; execute p 1; sync; query ROLLBACK
+  BEGIN
+  ready T
+  SAVEPOINT
+  ready T
+  = 1
+  suspended
+  ROLLBACK
+  ready T
+  ERROR 34000 portal "p" does not exist
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; bind p SELECT a FROM t ORDER BY a; execute p 1; bind d DELETE FROM t; execute d 0; execute p 0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  DELETE 6
+  = 2
+  = 3
+  = 4
+  = 5
+  = 6
+  SELECT 5
+  ready T
+  ROLLBACK
+  ready I
+\msg begin; bind p SELECT a FROM t ORDER BY a FOR UPDATE; execute p 1; execute p 0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  = 2
+  = 3
+  = 4
+  = 5
+  = 6
+  SELECT 5
+  ready T
+  ROLLBACK
+  ready I
+\msg begin; bind p SELECT a FROM t ORDER BY a; execute p 1; bind c COMMIT; execute c 0; execute p 1; sync
+  BEGIN
+  ready T
+  = 1
+  suspended
+  COMMIT
+  ERROR 34000 portal "p" does not exist
+  ready I
+\msg begin; bind  SELECT a FROM t ORDER BY a; execute  1; execute  1; query SELECT name FROM pg_cursors; execute  1; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  = 2
+  suspended
+  columns
+  SELECT 0
+  ready T
+  ERROR 34000 portal "" does not exist
+  ready E
+  ROLLBACK
+  ready I
+# with parameters and parallel plans
+SET parallel_setup_cost = 0
+  SET
+SET parallel_tuple_cost = 0
+  SET
+SET min_parallel_table_scan_size = 0
+  SET
+\msg begin; bind p SELECT count(*), a % 2 FROM t GROUP BY 2 ORDER BY 2; execute p 1; execute p 1; execute p 1; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 3|0
+  suspended
+  = 3|1
+  suspended
+  SELECT 0
+  ready T
+  ROLLBACK
+  ready I
+\msg bind p SELECT sum(a) FROM t; execute p 1; execute p 1; sync
+  = 21
+  suspended
+  SELECT 0
+  ready I
+# rows without columns
+\msg bind p SELECT FROM t; execute p 0; execute p 0; sync
+  = 
+  = 
+  = 
+  = 
+  = 
+  = 
+  SELECT 6
+  SELECT 0
+  ready I
+\msg begin; bind p SELECT FROM t; execute p 4; execute p 4; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 
+  = 
+  = 
+  = 
+  suspended
+  = 
+  = 
+  SELECT 2
+  ready T
+  ROLLBACK
+  ready I
+\msg begin; bind p DELETE FROM t WHERE a > 100 RETURNING a; execute p 0; execute p 0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  DELETE 0
+  DELETE 0
+  ready T
+  ROLLBACK
+  ready I

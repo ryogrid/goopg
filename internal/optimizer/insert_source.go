@@ -75,6 +75,12 @@ func isSimpleSubquery(s *parser.SelectStmt) bool {
 		len(s.WindowClause) == 0 && !slices.ContainsFunc(s.Targets, func(t parser.ResTarget) bool { return t.Expr != nil && (exprHasAggregate(t.Expr) || parserExprHasWindowFunc(t.Expr)) })
 }
 
+// sameTypeAs compares two types. Only the type of a stored column has a Class.
+func sameTypeAs(a, b catalog.Type) bool {
+	a.Class, b.Class = 0, 0
+	return reflect.DeepEqual(a, b)
+}
+
 // isNewRow says that the outputs used are the columns of tbl one by one, without
 // any coercion.
 func isNewRow(out Schema, tbl *catalog.Table, used, mapped []int) bool {
@@ -82,7 +88,7 @@ func isNewRow(out Schema, tbl *catalog.Table, used, mapped []int) bool {
 		return false
 	}
 	for i, from := range used {
-		if from != i || mapped[from] != i || !reflect.DeepEqual(out[i].Type, tbl.Columns[i].Type) {
+		if from != i || mapped[from] != i || !sameTypeAs(out[i].Type, tbl.Columns[i].Type) {
 			return false
 		}
 	}

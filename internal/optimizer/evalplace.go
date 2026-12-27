@@ -274,6 +274,7 @@ func mergeCharge(a, b InitPlanCharge) InitPlanCharge {
 		return a
 	}
 	a.initPlanCharge += b.initPlanCharge
+	a.mergedLevels += b.mergedLevels
 	a.levelTop = a.levelTop || b.levelTop
 	a.queryLevelTop = a.queryLevelTop || b.queryLevelTop
 	a.partialWall = a.partialWall || b.partialWall

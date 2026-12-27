@@ -223,10 +223,10 @@ UNION ALL SELECT count(*) FROM hh;`
 		t.Errorf("hh changed")
 	}
 	// PostgreSQL looks for partitions and children only where the catalog says
-	// that there are any. It cannot read en: goopg stores the labels of enums.
+	// that there are any.
 	counts := func(n *tapnode.Node) string {
 		return n.SafePSQL("postgres", n.SafePSQL("postgres", `SELECT string_agg(format('SELECT %L, count(*) FROM %s', oid::regclass, oid::regclass), ' UNION ALL ' ORDER BY oid)
-FROM pg_class WHERE oid >= 16384 AND relname <> 'en' AND (relkind = 'p' OR oid IN (SELECT inhparent FROM pg_inherits)) AND relkind IN ('r', 'p')`))
+FROM pg_class WHERE oid >= 16384 AND (relkind = 'p' OR oid IN (SELECT inhparent FROM pg_inherits)) AND relkind IN ('r', 'p')`))
 	}
 	want := counts(n)
 	n.Stop("fast")

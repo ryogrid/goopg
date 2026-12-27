@@ -40,6 +40,19 @@ func TestPort_TestDecodingSQLMatchesPG(t *testing.T) {
 		n.SafePSQL("postgres", `SELECT pg_logical_emit_message(false, 'pfx', 'non-tx')`)
 		n.SafePSQL("postgres", `TRUNCATE decoding_test`)
 		n.SafePSQL("postgres", `CREATE TABLE empty_xact (a int)`)
+		// The labels of an enum are those at the time of the change.
+		n.SafePSQL("postgres", `CREATE TYPE en AS ENUM ('a', 'b', 'c')`)
+		n.SafePSQL("postgres", `CREATE TABLE te (v en, va en[], x int); ALTER TABLE te REPLICA IDENTITY FULL`)
+		n.SafePSQL("postgres", `INSERT INTO te VALUES ('b', '{b,NULL,c}', 1)`)
+		n.SafePSQL("postgres", `ALTER TYPE en RENAME VALUE 'b' TO 'bb'`)
+		n.SafePSQL("postgres", `UPDATE te SET v = 'c'`)
+		n.SafePSQL("postgres", `ALTER TYPE en ADD VALUE 'n' BEFORE 'bb'`)
+		n.SafePSQL("postgres", `INSERT INTO te VALUES ('n', '{n}', 2)`)
+		n.SafePSQL("postgres", `DELETE FROM te WHERE x = 1`)
+		n.SafePSQL("postgres", `ALTER TABLE te DROP COLUMN v`)
+		n.SafePSQL("postgres", `INSERT INTO te VALUES ('{a}', 3)`)
+		// goopg does not decode the transaction of a DROP alone, which has no changes.
+		n.SafePSQL("postgres", `BEGIN; INSERT INTO "Mixed Case" VALUES (8, 'x'); DROP TABLE te; DROP TYPE en; COMMIT`)
 
 		var out []string
 		peek := func(opts string) {

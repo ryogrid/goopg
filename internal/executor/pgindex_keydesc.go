@@ -277,18 +277,31 @@ func findColumnByName(tbl *catalog.Table, name string) *catalog.Column {
 // access method, an expression key, a key column missing from the table, an
 // explicit operator class (goopg has no pg_opclass registry to resolve one
 // against), a non-bytewise collation, or a type with no 3b-2a comparator.
-func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
+//
+// An index with an enum among its keys always gets one, because the entries hold
+// OIDs, whose order only a comparator knows. A key that goopg orders by its byte
+// format gets a comparator that makes that format again; inPGOrder is false then. im
+// can be nil if only the fact counts that there is a descriptor.
+func buildPGIndexKeyDesc(im *catalog.InMemory, idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
+	desc, _, err := describeIndexKeys(im, idx)
+	return desc, err
+}
+
+func describeIndexKeys(im *catalog.InMemory, idx *catalog.Index) (desc *nbtree.PGIndexKeyDesc, inPGOrder bool, err error) {
 	if idx == nil {
-		return nil, fmt.Errorf("btree key descriptor: nil index")
+		return nil, false, fmt.Errorf("btree key descriptor: nil index")
 	}
-	if idx.Method != "" && !strings.EqualFold(idx.Method, "btree") {
-		return nil, fmt.Errorf("btree key descriptor: index %q uses access method %q, not btree", idx.Name, idx.Method)
+	hasEnum := indexHasEnumKey(im, idx)
+	inPGOrder = true
+	// The entries of a hash index are in a btree.
+	if idx.Method != "" && !strings.EqualFold(idx.Method, "btree") && !(hasEnum && strings.EqualFold(idx.Method, "hash")) {
+		return nil, false, fmt.Errorf("btree key descriptor: index %q uses access method %q, not btree", idx.Name, idx.Method)
 	}
 	if idx.Table == nil {
-		return nil, fmt.Errorf("btree key descriptor: index %q has no table", idx.Name)
+		return nil, false, fmt.Errorf("btree key descriptor: index %q has no table", idx.Name)
 	}
 	if len(idx.Columns) == 0 {
-		return nil, fmt.Errorf("btree key descriptor: index %q has no key columns", idx.Name)
+		return nil, false, fmt.Errorf("btree key descriptor: index %q has no key columns", idx.Name)
 	}
 	attrs := make([]nbtree.PGKeyAttr, 0, len(idx.Columns))
 	for i, name := range idx.Columns {
@@ -298,42 +311,61 @@ func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
 			// cluster with expression_index_tuple_keys it is typed by the
 			// expression's result, as PG's index pg_attribute row takes
 			// exprType (M0148-0001c3a8); elsewhere the index stays blob.
-			ec, _, ok := pgIndexExprKey(idx, i)
+			ec, _, ok := pgIndexExprKey(im, idx, i)
 			if !ok {
-				return nil, fmt.Errorf("btree key descriptor: index %q key %d is an expression", idx.Name, i+1)
+				return nil, false, fmt.Errorf("btree key descriptor: index %q key %d is an expression", idx.Name, i+1)
 			}
 			col = ec
 		} else {
 			col = findColumnByName(idx.Table, name)
 		}
 		if col == nil {
-			return nil, fmt.Errorf("btree key descriptor: index %q key column %q not found on table %q", idx.Name, name, idx.Table.Name)
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key column %q not found on table %q", idx.Name, name, idx.Table.Name)
 		}
 		// pg_index.indclass: goopg records only the SPELLING of an explicit
 		// operator class, with no registry mapping it to a comparator, so an
 		// explicit one cannot be honoured — and honouring the type default
 		// instead would silently mis-order e.g. text_pattern_ops.
-		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" {
-			return nil, fmt.Errorf("btree key descriptor: index %q key %q uses operator class %q", idx.Name, name, idx.ColOpClasses[i])
+		if col.Type.Class == catalog.ClassEnum {
+			a := enumKeyAttr(im, idx, col, i)
+			if im != nil && a.Compare == nil {
+				return nil, false, unresolvedType(col.Type.Name)
+			}
+			attrs = append(attrs, a)
+			continue
 		}
-		if i < len(idx.ColCollations) && !pgIndexCollationOrderable(idx.ColCollations[i]) {
-			return nil, fmt.Errorf("btree key descriptor: index %q key %q uses collation %q, which does not order bytewise", idx.Name, name, idx.ColCollations[i])
+		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" && !hasEnum {
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q uses operator class %q", idx.Name, name, idx.ColOpClasses[i])
+		}
+		if i < len(idx.ColCollations) && !pgIndexCollationOrderable(idx.ColCollations[i]) && !hasEnum {
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q uses collation %q, which does not order bytewise", idx.Name, name, idx.ColCollations[i])
 		}
 		typOID, ok := pgIndexKeyTypeOID(col)
+		if hasEnum {
+			known := ok && pgIndexComparatorForOID(typOID) != nil
+			if !known || i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" ||
+				i < len(idx.ColCollations) && !pgIndexCollationOrderable(idx.ColCollations[i]) {
+				inPGOrder = false
+			}
+			if !known {
+				attrs = append(attrs, byteFormatKeyAttr(im, idx, col, i))
+				continue
+			}
+		}
 		if !ok {
-			return nil, fmt.Errorf("btree key descriptor: index %q key %q has type %q, which has no btree comparator", idx.Name, name, col.Type.Name)
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q has type %q, which has no btree comparator", idx.Name, name, col.Type.Name)
 		}
 		if !pgIndexKeyImageIsPGFaithful(typOID) {
-			return nil, fmt.Errorf("btree key descriptor: index %q key %q has type %q, whose goopg stored image is not PostgreSQL's", idx.Name, name, col.Type.Name)
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q has type %q, whose goopg stored image is not PostgreSQL's", idx.Name, name, col.Type.Name)
 		}
 		cmp := pgIndexComparatorForOID(typOID)
 		if cmp == nil {
-			return nil, fmt.Errorf("btree key descriptor: index %q key %q (type oid %d) has no btree comparator", idx.Name, name, typOID)
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q (type oid %d) has no btree comparator", idx.Name, name, typOID)
 		}
 		ta := userTypeAttrsForOID(typOID)
 		alignBy, err := nbtree.PGAlignBy(ta.TypAlign)
 		if err != nil {
-			return nil, fmt.Errorf("btree key descriptor: index %q key %q: %w", idx.Name, name, err)
+			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q: %w", idx.Name, name, err)
 		}
 		// ColDescending/ColNullsFirst mirror pg_index.indoption and are EMPTY
 		// when every key column is the default ASC NULLS LAST, so every read
@@ -357,5 +389,5 @@ func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
 			Abbrev:     pgIndexAbbrevForOID(typOID),
 		})
 	}
-	return nbtree.NewPGIndexKeyDesc(attrs), nil
+	return nbtree.NewPGIndexKeyDesc(attrs), inPGOrder, nil
 }

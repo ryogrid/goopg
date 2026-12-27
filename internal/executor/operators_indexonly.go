@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -43,8 +44,14 @@ type indexOnlyScanOp struct {
 
 	plan *optimizer.IndexOnlyScan
 	ctx  *Context
-	rows []Row
-	idx  int
+	// rows are those of one leaf page, and nextLeaf adds the ones of the next page. It
+	// is nil if there are no more.
+	rows     []Row
+	idx      int
+	step     int // -1 if rows is read from its end
+	nextLeaf func() (bool, error)
+	cur      nbtree.ScanCursor
+	datums   []Datum // free space for rows (newRow)
 	// tids are the places of rows, kept for a cursor if keepTIDs is set.
 	tids     []storage.ItemPointer
 	keepTIDs bool
@@ -57,12 +64,8 @@ type indexOnlyScanOp struct {
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
 	// coveredHeapIdx[i] is the position of Covered[i] in the table's column
-	// list, and coveredEnum[i] maps that column's enum labels to sort orders
-	// (nil when the column is not an enum). review/260831 EO2-6/EO2-7: both
-	// used to be recomputed PER ROW — a linear name scan over every table
-	// column, and an enum lookup plus a linear label scan.
+	// list, resolved once per scan. review/260831 EO2-6/EO2-7.
 	coveredHeapIdx []int
-	coveredEnum    []map[string]float64
 	// coveredKeyIdx[i] is the position of Covered[i] among the index's key
 	// columns, resolved once per scan (review/260831 EO2-7: the projection
 	// used to go through a freshly allocated map[string]Datum per row).
@@ -236,7 +239,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "indexOnlyScanOp.Rescan called before Open"}
 	}
 	o.rows, o.tids = o.rows[:0], o.tids[:0]
-	o.idx = 0
+	o.idx, o.step, o.nextLeaf = 0, 1, nil
 	o.touchedBlocks = nil
 	o.outerSlot = outerSlot
 	o.outerWidth = outerWidth
@@ -314,7 +317,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		if empty {
 			return nil
 		}
-	case len(o.plan.Keys) > 0:
+	case len(o.plan.Keys) > 0 && o.plan.LowKey == nil && o.plan.HighKey == nil && o.plan.LeadingNullTest == optimizer.IndexNullTestNone:
 		// Multi-column equality probe (M0054-0006 composite), preserved
 		// through IOS promotion by M0116-0003.
 		//
@@ -557,49 +560,113 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	if o.rangeBoundsSet {
 		loExcl, hiExcl = o.rangeLoExcl, o.rangeHiExcl
 	}
-	if saopWins != nil {
-		var cur nbtree.ScanCursor
-		for _, w := range saopWins {
-			if err := tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, o.pidx.scan(w.lo, w.hi, w.loExcl, w.hiExcl), scanPosFn); err != nil {
-				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
+	bounded := func(lo, hi []byte, loExcl, hiExcl bool) error {
+		return tree.NextWindow(&o.cur, lo, hi, loExcl, hiExcl, o.pidx.scan(lo, hi, loExcl, hiExcl))
+	}
+	leaf := func() (bool, error) { return o.cur.Next(scanPosFn) }
+	// nextRange aims the cursor at the next range of a scan that has several.
+	var nextRange func() (bool, error)
+	switch {
+	case saopWins != nil:
+		o.cur = nbtree.ScanCursor{}
+		nextRange = func() (bool, error) {
+			if len(saopWins) == 0 {
+				return false, nil
 			}
+			w := saopWins[0]
+			saopWins = saopWins[1:]
+			return true, bounded(w.lo, w.hi, w.loExcl, w.hiExcl)
 		}
-	} else if skip != nil && skip.canWalk() {
+	case skip != nil && skip.canWalk():
 		// M0145-0008af: the skip scan's leaf walk (btree_skip.go walkLeaf) —
 		// the index scan's sibling walks the same groups lazily.
-		for {
-			more, err := skip.walkLeaf(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp", o.pidx, scanPosFn)
-			if err != nil {
-				return err
-			}
-			if !more {
-				break
-			}
+		leaf = func() (bool, error) {
+			return skip.walkLeaf(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp", o.pidx, scanPosFn)
 		}
-	} else if skip != nil {
-		for {
+	case skip != nil:
+		nextRange = func() (bool, error) {
 			lo, hi, ok, err := skip.next(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp")
-			if err != nil {
-				return err
+			if err != nil || !ok {
+				return false, err
 			}
-			if !ok {
-				break
-			}
-			if err := tree.RangeScanShared(lo, hi, false, false, o.pidx.scan(lo, hi, false, false), scanPosFn); err != nil {
-				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
+			return true, tree.ResetScanCursor(&o.cur, lo, hi, false, false, o.pidx.scan(lo, hi, false, false))
+		}
+	case o.plan.Backward:
+		rcur, err := tree.NewReverseScanCursor(loBytes, hiBytes, loExcl, hiExcl, o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl))
+		if err != nil {
+			return o.scanError(err)
+		}
+		leaf = func() (bool, error) { return rcur.Next(scanPosFn) }
+	default:
+		if err := tree.ResetScanCursor(&o.cur, loBytes, hiBytes, loExcl, hiExcl, o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl)); err != nil {
+			return o.scanError(err)
+		}
+	}
+	if nextRange != nil {
+		open := false
+		leaf = func() (bool, error) {
+			for {
+				if !open {
+					if more, err := nextRange(); err != nil || !more {
+						return false, err
+					}
+					open = true
+				}
+				if more, err := o.cur.Next(scanPosFn); err != nil || more {
+					return more, err
+				}
+				open = false
 			}
 		}
-	} else if err := tree.RangeScanShared(loBytes, hiBytes, loExcl, hiExcl, o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl), scanPosFn); err != nil {
-		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
-
-	// S6 max rewrite: a Backward IOS emits the materialised rows in reverse.
-	// o.rows is only complete once RangeScan has run (Open materialises the
-	// whole index range before Next ever runs), so the start index is derived
-	// here — not at the top of Open, where o.rows is still nil.
-	if o.plan.Backward {
+	o.nextLeaf = leaf
+	if o.plan.Backward && (saopWins != nil || skip != nil) {
+		// The ranges come in index order, so the rows are read to the end first.
+		for more := true; more; {
+			var err error
+			if more, err = leaf(); err != nil {
+				return o.scanError(err)
+			}
+		}
+		o.nextLeaf, o.step = nil, -1
 		o.idx = len(o.rows) - 1
+		o.pruneTouchedTempPages(ctx, heapRel)
 	}
+	return nil
+}
+
+// scanError is an error of the walk through the index, or of what the scan does with an
+// entry, which has its own SQLSTATE.
+func (o *indexOnlyScanOp) scanError(err error) error {
+	var ee *ExecError
+	if errors.As(err, &ee) {
+		return err
+	}
+	return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
+}
+
+// fill reads leaf pages until one has rows. It reports false at the end of the scan.
+func (o *indexOnlyScanOp) fill() (bool, error) {
+	if o.nextLeaf == nil {
+		return false, nil
+	}
+	clear(o.rows)
+	o.rows, o.tids, o.idx = o.rows[:0], o.tids[:0], 0
+	o.datums = nil // the rows of the last page can be in use
+	for {
+		more, err := o.nextLeaf()
+		if err != nil {
+			o.nextLeaf = nil
+			return false, o.scanError(err)
+		}
+		if len(o.rows) > 0 {
+			return true, nil
+		}
+		if !more {
+			break
+		}
+	}
+	o.nextLeaf = nil
 
 	// Prune-on-read for TEMPORARY relations (horizons.spec, M0118-0009). PG
 	// opportunistically prunes a heap page whenever a scan visits it; for a temp
@@ -612,8 +679,8 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// fallback path and skips the now-LP_UNUSED entries (see the root-line-pointer
 	// peek above) instead of trusting the index key, which would resurrect the
 	// deleted rows.
-	o.pruneTouchedTempPages(ctx, heapRel)
-	return nil
+	o.pruneTouchedTempPages(o.ctx, o.heapRel)
+	return false, nil
 }
 
 // pruneTouchedTempPages opportunistically reclaims dead tuples on the heap
@@ -670,6 +737,18 @@ func (o *indexOnlyScanOp) pruneTouchedTempPages(ctx *Context, heapRel storage.Re
 	}
 }
 
+// newRow is an empty row. Rows are allocated many at a time, twice as many each time up
+// to about a page of them.
+func (o *indexOnlyScanOp) newRow() Row {
+	n := len(o.plan.Covered)
+	if len(o.datums) < n {
+		o.datums = make([]Datum, n*min(max(2*len(o.rows), 1), 256))
+	}
+	row := Row(o.datums[:n:n])
+	o.datums = o.datums[n:]
+	return row
+}
+
 func (o *indexOnlyScanOp) addRow(row Row, tid storage.ItemPointer) {
 	o.rows = append(o.rows, row)
 	if o.keepTIDs {
@@ -679,10 +758,7 @@ func (o *indexOnlyScanOp) addRow(row Row, tid storage.ItemPointer) {
 
 // currentTID is the place of the row that Next returned last, if keepTIDs is set.
 func (o *indexOnlyScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
-	at := o.idx - 1
-	if o.plan.Backward {
-		at = o.idx + 1
-	}
+	at := o.idx - o.step
 	if at < 0 || at >= len(o.tids) {
 		return storage.RelFileNode{}, storage.ItemPointer{}, false
 	}
@@ -695,16 +771,20 @@ func (o *indexOnlyScanOp) Next() (TupleSlot, error) {
 	// an index qual; goopg's probe is equality/range-shaped). Skip rows that do
 	// not satisfy it. Nil Cond means no filtering.
 	//
-	// The max (Backward) rewrite steps the materialised rows in reverse — and
-	// MUST keep this same Cond check: emitting o.rows[len-1] without it leaks a
-	// NULL for a table that contains NULLs (the NULL-trap rule).
-	step := 1
-	if o.plan.Backward {
-		step = -1
-	}
-	for o.idx >= 0 && o.idx < len(o.rows) {
+	// The max (Backward) rewrite must keep this Cond check: without it a NULL
+	// leaks for a table that contains NULLs (the NULL-trap rule).
+	for {
+		if o.idx < 0 || o.idx >= len(o.rows) {
+			more, err := o.fill()
+			if err != nil {
+				return nil, err
+			}
+			if !more {
+				return nil, EOF
+			}
+		}
 		r := o.rows[o.idx]
-		o.idx += step
+		o.idx += o.step
 		if o.plan.Cond != nil {
 			d, err := o.cond.eval(o.plan.Cond, r, o.ctx)
 			if err != nil {
@@ -722,11 +802,10 @@ func (o *indexOnlyScanOp) Next() (TupleSlot, error) {
 		o.slot.row = r
 		return &o.slot, nil
 	}
-	return nil, EOF
 }
 
 func (o *indexOnlyScanOp) Close() error {
-	o.rows = nil
+	o.rows, o.nextLeaf = nil, nil
 	return nil
 }
 
@@ -751,8 +830,16 @@ func (o *indexOnlyScanOp) indexKeyIsDecodable() bool {
 	return indexKeyDecodable(o.ctx, o.plan.Table, o.plan.Index)
 }
 
+// unread says that neither the nodes above nor the scan's own conditions read a column.
+func (o *indexOnlyScanOp) unread() bool {
+	return o.plan.Unread && o.plan.Cond == nil && o.plan.TrailingSAOP == nil
+}
+
 // decodeRowFromKey extracts covered column values from a B-tree key.
 func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
+	if o.unread() {
+		return o.newRow(), nil
+	}
 	// Tuple format (M0130-S11.4 slice 3b-2c-ii-B2-c, the flip): the key is one
 	// IndexTuple image, not a concatenation of order-preserving segments, so
 	// neither the single-column fast lane nor the running-offset loop below can
@@ -769,7 +856,7 @@ func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
 		// the entry's own row.
 		if o.keyDesc != desc {
 			o.keyDesc = desc
-			o.keyCols = pgIndexKeyColumns(o.plan.Index)
+			o.keyCols = pgIndexKeyColumns(o.ctx.inMemory(), o.plan.Index)
 			o.keyNames = make([]string, len(o.keyCols))
 			for i, kc := range o.keyCols {
 				o.keyNames[i] = kc.Name
@@ -777,7 +864,7 @@ func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
 			n := desc.NKeyAtts()
 			o.keyImgs, o.keyNulls, o.keyVals = make([][]byte, n), make([]bool, n), make([]Datum, n)
 		}
-		vals, err := pgIndexTupleKeyDatumsInto(desc, o.keyCols, key, o.keyImgs, o.keyNulls, o.keyVals)
+		vals, err := pgIndexTupleKeyDatumsInto(o.ctx, desc, o.keyCols, key, o.keyImgs, o.keyNulls, o.keyVals)
 		if err != nil {
 			return nil, err
 		}
@@ -841,7 +928,7 @@ func (o *indexOnlyScanOp) projectKeyVals(keyNames []string, vals []Datum) (Row, 
 		}
 		o.coveredKeyIdx = idx
 	}
-	row := make(Row, len(o.plan.Covered))
+	row := o.newRow()
 	for i, j := range o.coveredKeyIdx {
 		if j >= len(vals) {
 			return nil, fmt.Errorf("IOS: covered column %q not decoded", o.plan.Covered[i].Name)
@@ -948,17 +1035,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 		raw, n, err := nbtree.DecodeVarcharLen(key)
 		return NewStringDatum(string(raw)), n, err
 	default:
-		// For unknown types (e.g. user-defined enums encoded as float8), attempt float8 decode.
-		// Enum values are encoded via btree.EncodeFloat8(sortOrder) in encodeBTreeKeyForColumn.
-		if len(key) < 8 {
-			return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q (too short for float8)", typeName)
-		}
-		f, err := nbtree.DecodeFloat8(key[:8])
-		if err != nil {
-			return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q", typeName)
-		}
-		// Return as KindEnum with sort order; label unknown at this stage.
-		return NewEnumDatum(f, ""), 8, nil
+		return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q", typeName)
 	}
 }
 
@@ -1008,6 +1085,9 @@ func iosHeapFallbackWidth(p *optimizer.IndexOnlyScan) int {
 
 // decodeRowFromHeap projects only the covered columns from a full heap tuple.
 func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
+	if o.unread() {
+		return o.newRow(), nil
+	}
 	o.ensureCoveredMaps()
 	// EX1-02b: subset decode — only [0, maxCovered+1) can be read through the
 	// Covered projection below. A width at or past full takes the exact
@@ -1018,12 +1098,12 @@ func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
 		// unstyled (default) array style matches the full path below.
 		natts := int(t.Header.Infomask2 & storage.HeapNattsMask)
 		fullRow := make(Row, len(o.plan.Table.Columns))
-		if _, err := DecodeRowRangeIntoMctxPGTupleStyled(fullRow, o.plan.Table.Columns, t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, to, 0); err != nil {
+		if _, err := decodeRowRangeInfo(fullRow, o.plan.Table.Columns, o.ctx.colTypes(o.plan.Table.Columns), t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, to, 0); err != nil {
 			return nil, err
 		}
 		return o.projectHeapRow(fullRow), nil
 	}
-	fullRow, err := DecodeHeapTupleRow(o.plan.Table.Columns, t, nil)
+	fullRow, err := o.ctx.decodeHeapTuple(o.plan.Table.Columns, t)
 	if err != nil {
 		return nil, err
 	}
@@ -1031,37 +1111,23 @@ func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
 }
 
 // projectHeapRow picks the scan's output columns out of a decoded heap row,
-// converting enum spellings to sort orders like the key path must.
 func (o *indexOnlyScanOp) projectHeapRow(fullRow Row) Row {
-	row := make(Row, len(o.plan.Covered))
+	row := o.newRow()
 	for i, j := range o.coveredHeapIdx {
 		if j >= 0 && j < len(fullRow) {
 			row[i] = fullRow[j]
-		}
-	}
-	// Convert KindString enum values to KindEnum (sort order) for correct
-	// comparison in Filter predicates. M0097-0022.
-	for i, labels := range o.coveredEnum {
-		if labels == nil || row[i].Kind != KindString {
-			continue
-		}
-		if order, ok := labels[row[i].StringValue()]; ok {
-			row[i] = NewEnumDatum(order, row[i].StringValue())
 		}
 	}
 	return row
 }
 
 // ensureCoveredMaps resolves, once per scan, where each Covered column lives in
-// the table's column list and which of them are enums (with their label ->
-// sort-order table). review/260831 EO2-6/EO2-7.
+// the table's column list. review/260831 EO2-6/EO2-7.
 func (o *indexOnlyScanOp) ensureCoveredMaps() {
 	if o.coveredHeapIdx != nil {
 		return
 	}
 	o.coveredHeapIdx = make([]int, len(o.plan.Covered))
-	o.coveredEnum = make([]map[string]float64, len(o.plan.Covered))
-	im, hasIM := o.ctx.Catalog.(*catalog.InMemory)
 	for i, col := range o.plan.Covered {
 		o.coveredHeapIdx[i] = -1
 		for j, tc := range o.plan.Table.Columns {
@@ -1069,16 +1135,6 @@ func (o *indexOnlyScanOp) ensureCoveredMaps() {
 				o.coveredHeapIdx[i] = j
 				break
 			}
-		}
-		if !hasIM {
-			continue
-		}
-		if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-			labels := make(map[string]float64, len(et.Values))
-			for _, ev := range et.Values {
-				labels[ev.Label] = ev.SortOrder
-			}
-			o.coveredEnum[i] = labels
 		}
 	}
 }
@@ -1188,15 +1244,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		return d, nil
 
 	default:
-		// Unknown type: attempt float8 decode for user-defined enums. M0097-0022.
-		if len(key) < 8 {
-			return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
-		}
-		f, err2 := nbtree.DecodeFloat8(key[:8])
-		if err2 != nil {
-			return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
-		}
-		return NewEnumDatum(f, ""), nil
+		return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
 	}
 }
 
@@ -1281,100 +1329,14 @@ func (o *indexOnlyScanOp) lookupKey() ([]byte, bool, error) {
 }
 
 func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error) {
-	// M0148-0001c3a2: contradictory NullTest quals match nothing, as in
-	// indexRangeBounds (sibling paths).
-	if optimizer.NullTestsContradict(o.plan.LeadingNullTest, o.plan.ExtraNullTests) {
-		return nil, nil, false, nil
-	}
-	col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
-	if !found {
-		return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
-			Message: fmt.Sprintf("indexed column %q not found", o.plan.Index.Columns[0])}
-	}
-	// Value bounds → index-order bounds, as the index scan does
-	// (indexScanOp.lookupRangeBounds): a DESC column of a tuple-format index
-	// swaps the ends and their strictness.
-	lowOp, highOp := o.plan.LowOp, o.plan.HighOp
-	valueKey := func(e optimizer.Expr, op *parser.OpCode) ([]byte, bool, error) {
-		v, boundOp, evalE := o.ctx.evalProbeBound(col, *op, e, o.outerSlot)
-		*op = boundOp
-		if evalE != nil {
-			return nil, false, evalE
-		}
-		if v.IsNull() {
-			return nil, false, nil
-		}
-		k, encE := o.ctx.indexProbeKey(o.plan.Index, []indexProbeKeyPart{{col: col, val: v, pos: e.Pos()}})
-		if encE != nil {
-			return nil, false, encE
-		}
-		return k, true, nil
-	}
-	var vLo, vHi []byte
-	if o.plan.LowKey != nil {
-		k, present, kerr := valueKey(o.plan.LowKey, &lowOp)
-		if kerr != nil {
-			return nil, nil, false, kerr
-		}
-		if !present {
-			return nil, nil, false, nil
-		}
-		vLo = k
-	}
-	if o.plan.HighKey != nil {
-		k, present, kerr := valueKey(o.plan.HighKey, &highOp)
-		if kerr != nil {
-			return nil, nil, false, kerr
-		}
-		if !present {
-			return nil, nil, false, nil
-		}
-		vHi = k
-	}
-	loExcl, hiExcl := lowOp == parser.OpGt, highOp == parser.OpLt
-	if rangeColumnReversed(o.ctx, o.plan.Index, 0) {
-		vLo, vHi = vHi, vLo
-		loExcl, hiExcl = hiExcl, loExcl
-	}
-	lo, hi = vLo, vHi
-	// M0148-0001c3a: the NullTest index qual, exactly as indexRangeBounds
-	// applies it for the plain index scan (sibling paths): IS NULL is the
-	// NULL group (empty beside a value bound), IS NOT NULL the NULL stop.
-	if o.plan.LeadingNullTest == optimizer.IndexNullTestIsNull {
-		if o.plan.LowKey != nil || o.plan.HighKey != nil {
-			return nil, nil, false, nil
-		}
-		k, _, stop, nerr := o.ctx.nullStopRangeBound(o.plan.Index, nil, col, 0)
-		if nerr != nil {
-			return nil, nil, false, nerr
-		}
-		if !stop {
-			return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf(
-				"index-only scan: IS NULL index qual on index %q, which stores no NULL-keyed entries", o.plan.Index.Name)}
-		}
-		o.rangeLoExcl, o.rangeHiExcl, o.rangeBoundsSet = false, false, true
-		return k, o.ctx.compositeUpperBound(o.plan.Index, k), true, nil
-	}
-	notNullOnly := o.plan.LeadingNullTest == optimizer.IndexNullTestIsNotNull && vLo == nil && vHi == nil
-	// Same open-end NULL stop as the index scan (nullStopRangeBound), and
-	// only for a one-sided range — or an IS NOT NULL index qual: a
-	// bound-less index-only scan is otherwise a full scan and keeps every
-	// entry.
-	if (vLo == nil) != (vHi == nil) || notNullOnly {
-		k, atHigh, stop, nerr := o.ctx.nullStopRangeBound(o.plan.Index, nil, col, 0)
-		if nerr != nil {
-			return nil, nil, false, nerr
-		}
-		if stop {
-			if atHigh && vHi == nil {
-				hi, hiExcl = k, true
-			} else if !atHigh && vLo == nil {
-				lo, loExcl = k, true
-			}
-		}
-	}
+	lo, hi, loExcl, hiExcl, ok, err := o.ctx.indexRangeBounds(indexRangeSpec{
+		table: o.plan.Table, index: o.plan.Index, prefix: o.plan.Keys,
+		low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp,
+		nullTest: o.plan.LeadingNullTest, extraNullTests: o.plan.ExtraNullTests,
+		pos: o.plan.Pos(),
+	}, o.outerSlot)
 	o.rangeLoExcl, o.rangeHiExcl, o.rangeBoundsSet = loExcl, hiExcl, true
-	return lo, hi, true, nil
+	return lo, hi, ok, err
 }
 
 // trailingSAOPQual is IndexOnlyScan.TrailingSAOP as a predicate over the

@@ -1,0 +1,478 @@
+-- A scan with a parameter of a nested loop takes the conditions of its own table on the
+-- columns of the index, too.
+SET max_parallel_workers_per_gather = 0;
+SET
+SET enable_mergejoin = off;
+SET
+SET enable_hashjoin = off;
+SET
+SET enable_material = off;
+SET
+SET enable_memoize = off;
+SET
+CREATE TABLE o (k int, w int);
+CREATE TABLE
+INSERT INTO o SELECT i, i % 7 FROM generate_series(1, 50) i;
+INSERT 0 50
+INSERT INTO o VALUES (NULL, 1);
+INSERT 0 1
+CREATE TABLE t (id int, k int, a int, c text, f bool);
+CREATE TABLE
+INSERT INTO t SELECT i, (i * 7919) % 500, CASE WHEN i % 50 > 0 THEN i % 50 END, 'c' || i % 9, i % 3 = 0 FROM generate_series(1, 20000) i;
+INSERT 0 20000
+INSERT INTO t SELECT i, NULL, 40, 'c1', true FROM generate_series(1, 10) i;
+INSERT 0 10
+CREATE INDEX t_ka ON t (k, a);
+CREATE INDEX
+VACUUM ANALYZE o;
+VACUUM
+VACUUM ANALYZE t;
+VACUUM
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Bitmap Heap Scan on t
+         Recheck Cond: ((k = o.k) AND (a > 45))
+         ->  Bitmap Index Scan on t_ka
+               Index Cond: ((k = o.k) AND (a > 45))
+(7 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+ count |  sum   
+-------+--------
+    40 | 397880
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Bitmap Heap Scan on t
+         Recheck Cond: ((k = o.k) AND (a >= 10) AND (a < 12))
+         Filter: (c = 'c1'::text)
+         ->  Bitmap Index Scan on t_ka
+               Index Cond: ((k = o.k) AND (a >= 10) AND (a < 12))
+(8 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a IS NULL;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Scan using t_ka on t
+         Index Cond: ((k = o.k) AND (a IS NULL))
+(5 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a IS NULL;
+ count |  sum   
+-------+--------
+    40 | 408000
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a = 7;
+                 QUERY PLAN                  
+---------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Scan using t_ka on t
+         Index Cond: ((k = o.k) AND (a = 7))
+(5 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = 7;
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+SET enable_indexscan = off;
+SET
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Bitmap Heap Scan on t
+         Recheck Cond: ((k = o.k) AND (a > 45))
+         ->  Bitmap Index Scan on t_ka
+               Index Cond: ((k = o.k) AND (a > 45))
+(7 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+ count |  sum   
+-------+--------
+    40 | 397880
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Bitmap Heap Scan on t
+         Recheck Cond: ((k = o.k) AND (a >= 10) AND (a < 12))
+         Filter: (c = 'c1'::text)
+         ->  Bitmap Index Scan on t_ka
+               Index Cond: ((k = o.k) AND (a >= 10) AND (a < 12))
+(8 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o LEFT JOIN t ON t.k = o.k AND a = 7 WHERE w = 1;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Nested Loop Left Join
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Bitmap Heap Scan on t
+         Recheck Cond: ((k = o.k) AND (a = 7))
+         ->  Bitmap Index Scan on t_ka
+               Index Cond: ((k = o.k) AND (a = 7))
+(7 rows)
+
+SELECT count(*), sum(id), count(id) FROM o LEFT JOIN t ON t.k = o.k AND a = 7 WHERE w = 1;
+ count | sum | count 
+-------+-----+-------
+     9 |     |     0
+(1 row)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a IS NULL;
+ count |  sum   
+-------+--------
+    40 | 408000
+(1 row)
+
+RESET enable_indexscan;
+RESET
+-- The key of the join is behind the own condition
+DROP INDEX t_ka;
+DROP INDEX
+CREATE INDEX t_ak ON t (a, k);
+CREATE INDEX
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+                  QUERY PLAN                  
+----------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Scan using t_ak on t
+         Index Cond: ((a = 40) AND (k = o.k))
+(5 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT o.w, t.a, t.k FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+                  QUERY PLAN                  
+----------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Only Scan using t_ak on t
+         Index Cond: ((a = 40) AND (k = o.k))
+(5 rows)
+
+SELECT o.w, t.a, count(*) FROM o JOIN t USING (k) WHERE w = 1 AND a = 40 GROUP BY 1, 2;
+ w | a | count 
+---+---+-------
+(0 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o WHERE w = 1 AND NOT EXISTS (SELECT FROM t WHERE a = 40 AND t.k = o.k);
+                  QUERY PLAN                  
+----------------------------------------------
+ Nested Loop Anti Join
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Only Scan using t_ak on t
+         Index Cond: ((a = 40) AND (k = o.k))
+(5 rows)
+
+SELECT count(*), sum(k) FROM o WHERE w = 1 AND NOT EXISTS (SELECT FROM t WHERE a = 40 AND t.k = o.k);
+ count | sum 
+-------+-----
+     9 | 204
+(1 row)
+
+PREPARE p(int) AS SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = $1;
+PREPARE
+SET plan_cache_mode = force_generic_plan;
+SET
+EXPLAIN (COSTS OFF) EXECUTE p(40);
+                     QUERY PLAN                     
+----------------------------------------------------
+ Aggregate
+   ->  Nested Loop
+         ->  Seq Scan on o
+               Filter: (w = 1)
+         ->  Index Scan using t_ak on t
+               Index Cond: ((a = $1) AND (k = o.k))
+(6 rows)
+
+EXECUTE p(40);
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+EXECUTE p(41);
+ count |  sum   
+-------+--------
+    40 | 397640
+(1 row)
+
+EXECUTE p(NULL);
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+RESET plan_cache_mode;
+RESET
+-- in a correlated subquery
+EXPLAIN (COSTS OFF) SELECT x, (SELECT sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = x) FROM generate_series(39, 41) x;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Function Scan on generate_series x
+   SubPlan 1
+     ->  Aggregate
+           ->  Nested Loop
+                 ->  Seq Scan on o
+                       Filter: (w = 1)
+                 ->  Index Scan using t_ak on t
+                       Index Cond: ((a = x.x) AND (k = o.k))
+(8 rows)
+
+SELECT x, (SELECT sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = x) FROM generate_series(39, 41) x;
+ x  |  sum   
+----+--------
+ 39 |       
+ 40 |       
+ 41 | 397640
+(3 rows)
+
+SET enable_indexscan = off;
+SET
+SET enable_indexonlyscan = off;
+SET
+SELECT x, (SELECT sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = x) FROM generate_series(39, 41) x;
+ x  |  sum   
+----+--------
+ 39 |       
+ 40 |       
+ 41 | 397640
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Bitmap Heap Scan on t
+         Recheck Cond: ((a = 40) AND (k = o.k))
+         ->  Bitmap Index Scan on t_ak
+               Index Cond: ((a = 40) AND (k = o.k))
+(7 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+RESET enable_indexscan;
+RESET
+RESET enable_indexonlyscan;
+RESET
+-- a third column, a boolean and a descending one
+DROP INDEX t_ak;
+DROP INDEX
+CREATE INDEX t_fkc ON t (f, k, c DESC);
+CREATE INDEX
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND f AND c > 'c5';
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Scan using t_fkc on t
+         Index Cond: ((f = true) AND (k = o.k) AND (c > 'c5'::text))
+(5 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND f AND c > 'c5';
+ count |  sum   
+-------+--------
+    36 | 367569
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND NOT f AND c = 'c5' AND a > 3;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Scan using t_fkc on t
+         Index Cond: ((f = false) AND (k = o.k) AND (c = 'c5'::text))
+         Filter: (a > 3)
+(6 rows)
+
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND NOT f AND c = 'c5' AND a > 3;
+ count |  sum   
+-------+--------
+    32 | 321757
+(1 row)
+
+-- a unique index
+CREATE UNIQUE INDEX t_u ON t (id, k);
+CREATE INDEX
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE t.id = 77;
+           QUERY PLAN            
+---------------------------------
+ Nested Loop
+   Join Filter: (t.k = o.k)
+   ->  Index Scan using t_u on t
+         Index Cond: (id = 77)
+   ->  Seq Scan on o
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t ON t.id = o.k WHERE w = 1 AND t.k = 77;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Index Scan using t_u on t
+         Index Cond: ((id = o.k) AND (k = 77))
+(5 rows)
+
+SELECT count(*) FROM o JOIN t ON t.id = o.k WHERE t.k = 419;
+ count 
+-------
+     1
+(1 row)
+
+-- Memoize has the values of the outer row in its key
+RESET enable_memoize;
+RESET
+CREATE TABLE m AS SELECT i, i % 5 AS k FROM generate_series(1, 2000) i;
+SELECT 2000
+ANALYZE m;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c > 'c5';
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Aggregate
+   ->  Nested Loop
+         ->  Seq Scan on m
+         ->  Memoize
+               Cache Key: m.k
+               Cache Mode: logical
+               ->  Index Scan using t_fkc on t
+                     Index Cond: ((f = true) AND (k = m.k) AND (c > 'c5'::text))
+(8 rows)
+
+SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c > 'c5';
+ count |   sum    
+-------+----------
+  9200 | 93565200
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c = 'c6';
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Aggregate
+   ->  Nested Loop
+         ->  Seq Scan on m
+         ->  Memoize
+               Cache Key: m.k
+               Cache Mode: logical
+               ->  Index Scan using t_fkc on t
+                     Index Cond: ((f = true) AND (k = m.k) AND (c = 'c6'::text))
+(8 rows)
+
+SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c = 'c6';
+ count |   sum    
+-------+----------
+  9200 | 93565200
+(1 row)
+
+SET enable_memoize = off;
+SET
+-- partitions
+CREATE TABLE pt (k int, a int, v int) PARTITION BY HASH (k);
+CREATE TABLE
+CREATE TABLE pt0 PARTITION OF pt FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+CREATE TABLE
+INSERT INTO pt SELECT i % 500, i % 50, i FROM generate_series(1, 20000) i;
+INSERT 0 20000
+CREATE INDEX ON pt (a, k);
+CREATE INDEX
+VACUUM ANALYZE pt;
+VACUUM
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Append
+         ->  Index Scan using pt0_a_k_idx on pt0 pt_1
+               Index Cond: ((a = 8) AND (k = o.k))
+         ->  Index Scan using pt1_a_k_idx on pt1 pt_2
+               Index Cond: ((a = 8) AND (k = o.k))
+(8 rows)
+
+SELECT count(*), sum(v) FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+ count |  sum   
+-------+--------
+    40 | 390320
+(1 row)
+
+SET enable_indexscan = off;
+SET
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+         Filter: (w = 1)
+   ->  Append
+         ->  Bitmap Heap Scan on pt0 pt_1
+               Recheck Cond: ((a = 8) AND (k = o.k))
+               ->  Bitmap Index Scan on pt0_a_k_idx
+                     Index Cond: ((a = 8) AND (k = o.k))
+         ->  Bitmap Heap Scan on pt1 pt_2
+               Recheck Cond: ((a = 8) AND (k = o.k))
+               ->  Bitmap Index Scan on pt1_a_k_idx
+                     Index Cond: ((a = 8) AND (k = o.k))
+(12 rows)
+
+SELECT count(*), sum(v) FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+ count |  sum   
+-------+--------
+    40 | 390320
+(1 row)
+

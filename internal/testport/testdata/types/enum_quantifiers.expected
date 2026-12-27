@@ -1,0 +1,186 @@
+create type m as enum('z','y','x','a'); create type p as (m m, i int);
+CREATE TYPE
+CREATE TYPE
+create table t(id int, m m, p p, ms m[]); insert into t select g, (enum_range(null::m))[1+g%4], row((enum_range(null::m))[1+(g/4)%4], g)::p, array[(enum_range(null::m))[1+(g/2)%4], 'x'] from generate_series(0,63) g;
+CREATE TABLE
+INSERT 0 64
+select * from t where m between 'z' and (p).m and id < 5;
+ id | m |   p   |  ms   
+----+---+-------+-------
+  0 | z | (z,0) | {z,x}
+  4 | z | (y,4) | {x,x}
+(2 rows)
+
+select count(*) from t where (p).m > any(ms);
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where (p).m > all(ms);
+ count 
+-------
+     8
+(1 row)
+
+select count(*) from t where (p).m = any(ms);
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where (p).m <> all(ms);
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where ms[1] <= all(ms);
+ count 
+-------
+    48
+(1 row)
+
+select count(*) from t where m > all(ms);
+ count 
+-------
+     8
+(1 row)
+
+select count(*) from t where m < any(array[(p).m, 'z']);
+ count 
+-------
+    24
+(1 row)
+
+select count(*) from t where (p).m < any(array[m, 'z']);
+ count 
+-------
+    24
+(1 row)
+
+select count(*) from t where (p).m in ('z','y');
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where (p).m in ('z',m);
+ count 
+-------
+    28
+(1 row)
+
+select count(*) from t where (p).m not in ('z',ms[1]);
+ count 
+-------
+    40
+(1 row)
+
+select count(*) from t where (p).m is distinct from m;
+ count 
+-------
+    48
+(1 row)
+
+select count(*) from t where nullif((p).m, m) is null;
+ count 
+-------
+    16
+(1 row)
+
+select case (p).m when m then 1 when 'x' then 2 else 3 end, count(*) from t group by 1 order by 1;
+ case | count 
+------+-------
+    1 |    16
+    2 |    12
+    3 |    36
+(3 rows)
+
+select count(*) from t where (p).m > all(select m from t t2 where t2.id < 2);
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where (p).m < any(select (p).m from t t2 where t2.id < 9);
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where m >= all(select (p).m from t t2 where t2.id < 9);
+ count 
+-------
+    32
+(1 row)
+
+select count(*) from t where ((p).m, m) < (m, ms[1]);
+ count 
+-------
+    28
+(1 row)
+
+select count(*) from t where row((p).m, id) > row(m, 3);
+ count 
+-------
+    39
+(1 row)
+
+select (p).m, m, id from t where id < 8 order by (p).m desc, m;
+ERROR:  ORDER BY "m" is ambiguous
+LINE 1: ...ect (p).m, m, id from t where id < 8 order by (p).m desc, m;
+                                                                     ^
+select distinct (p).m from t order by 1;
+ m 
+---
+ z
+ y
+ x
+ a
+(4 rows)
+
+select array_agg((p).m order by (p).m desc) from t where id < 9;
+      array_agg      
+---------------------
+ {x,y,y,y,y,z,z,z,z}
+(1 row)
+
+select (p).m, rank() over (order by (p).m), lag(m) over (order by m, id) from t where id < 6;
+ m | rank | lag 
+---+------+-----
+ z |    1 | 
+ z |    1 | z
+ z |    1 | y
+ z |    1 | x
+ y |    5 | z
+ y |    5 | y
+(6 rows)
+
+select (p).m from t where id < 17 union select m from t where id < 2 order by 1;
+ m 
+---
+ z
+ y
+ x
+ a
+(4 rows)
+
+create table t3(id int, m m, ms m[]); insert into t3 values (1,'x','{z,x}'),(2,'x','{z,y}'),(3,'a','{z,x}');
+CREATE TABLE
+INSERT 0 3
+select id, m > all(ms), m > any(ms), m <= all(ms), m >= all(ms) from t3;
+ id | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------
+  1 | f        | t        | f        | t
+  2 | t        | t        | f        | t
+  3 | t        | t        | f        | t
+(3 rows)
+
+select id from t3 where m > all(ms);
+ id 
+----
+  2
+  3
+(2 rows)
+

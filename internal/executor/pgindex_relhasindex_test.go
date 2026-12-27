@@ -75,7 +75,7 @@ func TestPGClassRelhasindexTracksDescribableIndexes(t *testing.T) {
 		}
 		// Sanity: this is exactly the property the flag stands for — the
 		// resolver must accept the index, else the test proves nothing.
-		if _, err := buildPGIndexKeyDesc(cat.IndexesOnTable(tbl)[0]); err != nil {
+		if _, err := buildPGIndexKeyDesc(nil, cat.IndexesOnTable(tbl)[0]); err != nil {
 			t.Fatalf("buildPGIndexKeyDesc refused an int4 PK: %v", err)
 		}
 		if !pgClassRelhasindex(cat, tbl) {
@@ -97,7 +97,7 @@ func TestPGClassRelhasindexTracksDescribableIndexes(t *testing.T) {
 			tbl, []string{"span"}, false, "btree", false); err != nil {
 			t.Fatalf("CreateIndex: %v", err)
 		}
-		if _, err := buildPGIndexKeyDesc(cat.IndexesOnTable(tbl)[0]); err == nil {
+		if _, err := buildPGIndexKeyDesc(nil, cat.IndexesOnTable(tbl)[0]); err == nil {
 			t.Fatal("buildPGIndexKeyDesc accepted an interval key — test premise gone")
 		}
 		if pgClassRelhasindex(cat, tbl) {

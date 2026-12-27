@@ -292,11 +292,17 @@ type memoProbe interface {
 	Rescan(outerSlot SlotView, outerWidth int) error
 	Next() (TupleSlot, error)
 	Close() error
-	// probeKeys is the probe's bound Key/Keys, in binding order.
+	// probeKeys is the probe's bound equality keys, in binding order.
 	probeKeys() []optimizer.Expr
 }
 
-func (o *indexScanOp) probeKeys() []optimizer.Expr     { return probeKeyList(o.plan.Key, o.plan.Keys) }
+func (o *indexScanOp) probeKeys() []optimizer.Expr {
+	if len(o.plan.RangePrefix) > 0 {
+		return o.plan.RangePrefix
+	}
+	return probeKeyList(o.plan.Key, o.plan.Keys)
+}
+
 func (o *indexOnlyScanOp) probeKeys() []optimizer.Expr { return probeKeyList(o.plan.Key, o.plan.Keys) }
 
 func probeKeyList(key optimizer.Expr, keys []optimizer.Expr) []optimizer.Expr {

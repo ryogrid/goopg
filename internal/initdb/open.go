@@ -1230,7 +1230,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeBufferPin, activity.WaitBufferPin)
 		}
 	}
-	pool.OnPinDone = func() {
+	pool.OnPinDone = func(by *storage.Pool) {
 		// The WAIT-EVENT window is emitted for every registered backend
 		// regardless of track_io_timing (upstream reports IO waits
 		// unconditionally); only the read_time ACCUMULATION stays gated on
@@ -1239,7 +1239,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddReadTimeNanos(int64(d))
+				by.AddReadTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1250,11 +1250,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileWrite)
 		}
 	}
-	pool.OnFlushDone = func() {
+	pool.OnFlushDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddWriteTimeNanos(int64(d))
+				by.AddWriteTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1265,11 +1265,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileExtend)
 		}
 	}
-	pool.OnExtendDone = func() {
+	pool.OnExtendDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddExtendTimeNanos(int64(d))
+				by.AddExtendTimeNanos(int64(d))
 			}
 		}
 	}
@@ -2921,6 +2921,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
+	}
+
+	if err := checkUserTypeFormats(abs, cat, !standby && !recovery); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
 	}
 
 	if have := readGoopgFeatures(abs); !standby && !recovery && (!have[multiXactWALFeature] || !have[ctidHalvesFeature]) {
@@ -4622,7 +4629,8 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				}
 				exprKey = &exprKeys[nextExpr]
 				nextExpr++
-				col = catalog.Column{Type: catalog.Type{Name: exprKey.TypeName}}
+				col = catalog.Column{Type: exprKey.Type}
+				col.Type.Class = cat.TypeClass(col.Type, tbl.DBOid)
 			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
 				continue
 			} else {
@@ -4661,7 +4669,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				emptied[tbl] = true
 				classOID = 0
 			}
-			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, methodOID))
+			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type, methodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit
 			// COLLATE" — it now carries the key column's own collation for
 			// every collatable key, because a real PG 18.3 cannot compare an
@@ -4963,7 +4971,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
 				columns := make(map[int]catalog.ColumnStats, len(rows))
 				for _, sr := range rows {
-					columns[int(sr.StaAttNum)-1] = columnStatsOf(sr)
+					columns[int(sr.StaAttNum)-1] = columnStatsOf(cat, sr)
 				}
 				executor.RestoreIndexKeyRelation(cat, idx, columns)
 			}
@@ -4979,7 +4987,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx < 0 || idx >= len(colStats) {
 				continue
 			}
-			cs := columnStatsOf(sr)
+			cs := columnStatsOf(cat, sr)
 			if sr.StaInherit {
 				if inhStats == nil {
 					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
@@ -5023,7 +5031,16 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 }
 
 // columnStatsOf is a row of pg_statistic as the planner's statistics.
-func columnStatsOf(sr catalog.PGStatisticRow) catalog.ColumnStats {
+func columnStatsOf(cat *catalog.InMemory, sr catalog.PGStatisticRow) catalog.ColumnStats {
+	if sr.EnumOID != 0 {
+		et := cat.LiveEnum(sr.EnumOID)
+		if et == nil {
+			et, _ = cat.LookupEnumByArrayOID(sr.EnumOID)
+		}
+		if et == nil || !executor.EnumStatLabels(et, sr.MCVValues) || !executor.EnumStatLabels(et, sr.HistBounds) {
+			sr.MCVValues, sr.HistBounds = nil, nil
+		}
+	}
 	// PG's sign convention: a negative stadistinct is a fraction of the
 	// relation's rows, a positive one a count. The fraction stays a
 	// fraction (ledger pq-P6); the conversion is shared with

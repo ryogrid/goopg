@@ -3910,7 +3910,24 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 	if d, ok := elemInput(ctx, elemType, elem); ok {
 		return d, true
 	}
-	return arraySubscriptElemDatum(elemType, elem)
+	if d, ok := arraySubscriptElemDatum(elemType, elem); ok {
+		return d, true
+	}
+	return enumElem(ctx, elemType, elem)
+}
+
+// enumElem is an element or a field with the given label; ok is false if the type is
+// no enum.
+func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
+	et, ok := enumInputType(ctx, typ)
+	if !ok {
+		return Datum{}, false
+	}
+	v := labelOfValue(ctx.inMemory(), et, label)
+	if v == nil {
+		return Datum{}, false
+	}
+	return NewEnumDatum(v), true
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
@@ -4328,15 +4345,7 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 		return 0, nil
 	case KindEnum:
 		// Enum comparison uses sort order, not label. M0097-enum-sort.
-		ao := math.Float64frombits(uint64(a.Int))
-		bo := math.Float64frombits(uint64(b.Int))
-		switch {
-		case ao < bo:
-			return -1, nil
-		case ao > bo:
-			return 1, nil
-		}
-		return 0, nil
+		return cmp.Compare(a.EnumSortOrder(), b.EnumSortOrder()), nil
 	case KindInterval:
 		// ±infinity sentinels order exactly: −infinity precedes and +infinity
 		// follows every finite interval (and each other), matching
@@ -5569,11 +5578,7 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 				out, err := arrayInElems(ctx, t, d.StringValue(), 0)
 				return NewStringDatum(out), err
 			}
-			sort, err := enumIn(ctx, et, d.StringValue(), 0)
-			if err != nil {
-				return NullDatum, err
-			}
-			return NewEnumDatum(sort, d.StringValue()), nil
+			return enumIn(ctx, et, d.StringValue(), 0)
 		}
 	}
 	if isArray {
@@ -9217,6 +9222,11 @@ func evalInExpr(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error)
 	return d, err
 }
 
+// hasText reports a text among values: beside an enum value it is a label.
+func hasText(values []Datum) bool {
+	return slices.ContainsFunc(values, func(d Datum) bool { return d.Kind == KindString })
+}
+
 func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error) {
 	// Row-constructor IN/NOT IN subquery: (a, b) IN (SELECT x, y FROM ...).
 	// Route to element-wise tuple comparison. M0097-0020.
@@ -9284,7 +9294,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 	}
 	var imageType catalog.Type
 	imaged := false
-	if operand.Kind == KindString && !isTextColumn(x.Operand) {
+	if operand.Kind == KindString && !isTextColumn(x.Operand) || operand.Kind == KindEnum && hasText(values) {
 		imageType, imaged = inOperandImageType(ctx, x)
 	}
 	if imaged {
@@ -10971,7 +10981,7 @@ func compareEq(a, b Datum) (Datum, error) {
 	case aIsString && b.Kind == KindEnum:
 		return NewBoolDatum(a.StringValue() == string(b.Buf)), nil
 	case a.Kind == KindEnum && b.Kind == KindEnum:
-		return NewBoolDatum(a.Int == b.Int), nil
+		return NewBoolDatum(a.EnumOID() == b.EnumOID()), nil
 	}
 	// Cross-kind fallback: exactly one side is an unknown-typed string
 	// literal. PostgreSQL resolves an IN list at parse time
@@ -11957,72 +11967,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return v, nil
 		}
 		return NewIntDatum(1), nil
-
-	// ── Enum support functions (M0097-0063) ──────────────────────────────
-	// enum_first(anyenum) — first value in the enum ordering.
-	// enum_last(anyenum) — last value in the enum ordering.
-	// enum_range(anyenum) — all enum values as an array.
-	// enum_range(anyenum, anyenum) — bounded range as an array.
-	// Arguments are typically NULL::typename or value::typename casts; we
-	// extract the type name from the CastExpr rather than the runtime value.
-	case "enum_first", "enum_last":
-		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		v := et.Values[0]
-		if strings.EqualFold(x.Name, "enum_last") {
-			v = et.Values[len(et.Values)-1]
-		}
-		if err := checkSafeEnumUse(ctx, et, v, 0); err != nil {
-			return NullDatum, err
-		}
-		return NewStringDatum(v.Label), nil
-
-	case "enum_range", "enum_range_bounds":
-		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
-		if !ok {
-			return NullDatum, nil
-		}
-		vals := et.Values
-		if len(x.Args) >= 2 {
-			// enum_range(lo, hi): lo=NULL means start from first; hi=NULL means end at last.
-			loVal, loErr := evalExprSlot(x.Args[0], slot, ctx)
-			hiVal, hiErr := evalExprSlot(x.Args[1], slot, ctx)
-			if err := cmp.Or(loErr, hiErr); err != nil {
-				return NullDatum, err
-			}
-			if !loVal.IsNull() {
-				loStr := loVal.StringValue()
-				for i, v := range vals {
-					if v.Label == loStr {
-						vals = vals[i:]
-						break
-					}
-				}
-			}
-			if !hiVal.IsNull() {
-				hiStr := hiVal.StringValue()
-				for i, v := range vals {
-					if v.Label == hiStr {
-						vals = vals[:i+1]
-						break
-					}
-				}
-			}
-		}
-		// Check if any value in range is an unsafe pending enum value.
-		for _, ev := range vals {
-			if err := checkSafeEnumUse(ctx, et, ev, 0); err != nil {
-				return NullDatum, err
-			}
-		}
-		// Convert []EnumValue → []string for formatTextArray.
-		labels := make([]string, len(vals))
-		for i, ev := range vals {
-			labels[i] = ev.Label
-		}
-		return NewStringDatum(formatTextArray(labels)), nil
 
 	// ── Advisory lock functions (M0096-0003) ──────────────────────────────
 	// All variants block/return immediately depending on lock availability.
@@ -16533,7 +16477,7 @@ case "pg_char_to_encoding":
 			if err != nil || v.IsNull() {
 				return NullDatum, err
 			}
-			return Datum{Kind: KindInt, Int: int64(len(v.Format()))}, nil
+			return NewIntDatum(columnSize(ctx, x.Args[0], v)), nil
 		}
 	case "session_user":
 		// session_user() is the authenticated login role, unaffected by SET
@@ -19336,12 +19280,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 				}
 				return NewStringDatum(out), nil
 			}
-			sort, err := enumIn(ctx, et, label, x.Pos())
-			if err != nil {
-				return NullDatum, err
-			}
-			// KindEnum, for correct ORDER BY semantics.
-			return NewEnumDatum(sort, label), nil
+			return enumIn(ctx, et, label, x.Pos())
 		}
 	}
 	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
@@ -20341,19 +20280,6 @@ func parseTimezoneOffsetString(s string) (int, error) {
 	}
 
 	return 0, fmt.Errorf("unrecognized timezone: %q", s)
-}
-
-// enumTypeNameFromArgs inspects planner-level argument expressions to find the
-// enum type name for enum_first / enum_last / enum_range. Arguments are
-// typically NULL::typename or value::typename casts; the CastExpr carries the
-// TargetType. M0097-0063.
-func enumTypeNameFromArgs(args []optimizer.Expr) string {
-	for _, arg := range args {
-		if cast, ok := arg.(*optimizer.CastExpr); ok {
-			return cast.TargetType
-		}
-	}
-	return ""
 }
 
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr

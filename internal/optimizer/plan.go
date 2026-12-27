@@ -510,6 +510,7 @@ type SubqueryExpr struct {
 	// row is compared column by column with the row constructor on the
 	// left, so it yields a row, never a scalar value (P0-E16).
 	RowCompare bool
+	valueLevel
 }
 
 // ArraySubqueryExpr represents ARRAY(SELECT ...) — collects all rows of the
@@ -521,6 +522,7 @@ type ArraySubqueryExpr struct {
 	// ParParam/Args: see InExpr — PARAM_EXEC lowering (D4.1).
 	ParParam []int
 	Args     []Expr
+	valueLevel
 }
 
 // CollateExpr wraps an expression with an explicit collation name for
@@ -1629,6 +1631,8 @@ type IndexOnlyScan struct {
 	// (one Expr per Index.Columns entry, in declared order). When set,
 	// takes priority over Key. Carries the M0054-0006 composite probe
 	// across IOS promotion so multi-column equality stays index-only.
+	// LowKey, HighKey and LeadingNullTest are on the column behind Keys, as
+	// IndexScan has them behind RangePrefix.
 	Keys []Expr
 	// SAOPKeys mirrors IndexScan.SAOPKeys: a ScalarArrayOp probe on the
 	// LEADING column, one element per descent, with LowKey/HighKey (if set)
@@ -1665,6 +1669,9 @@ type IndexOnlyScan struct {
 	// first SkipPrefix key columns are enumerated by the executor.
 	SkipPrefix int
 	Covered []catalog.Column
+	// Unread says that nothing reads the column of Covered, as with count(*): the scan
+	// returns NULL for it.
+	Unread bool
 	// LeadingNullTest / NullTestAfterBounds mirror IndexScan's fields of
 	// the same name (M0148-0001c3a): a `col IS [NOT] NULL` index qual on the
 	// leading key column, executed as SK_SEARCHNULL / SK_SEARCHNOTNULL bounds.

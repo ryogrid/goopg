@@ -83,12 +83,13 @@ type userType struct {
 }
 ```
 
-- `ctx.tupleDesc(cols)` resolves and keeps it for the statement, keyed by the address of the column list, as `ctx.enumColumns` does today. That function and
-  `applyEnumColumns` go away: the decoder makes the enum datum.
-- The decoding and encoding functions take the descriptor **instead of** the column list. The compiler then finds every caller. System catalogs use
-  `catalogDesc(cols)`, which needs no catalog.
-- A value of a class other than 0 without `user` is an error (`XX000`, with the name of the column), never a text. This is the guard against a caller that builds a
-  descriptor from plain columns.
+- `ctx.colTypes(cols)` resolves and keeps it for the statement, keyed by the address of the column list, and is nil if no column needs it; `ctx.resolveColTypes(cols)` is
+  for an operator that needs the rest of `colTypeInfo` too. The decoder makes the enum datum. `ctx.enumColumns` and `applyEnumColumns` remain for rows that do not come
+  from storage (constraints, generated columns, triggers).
+- The decoding functions with a column list alone remain for system catalogs, which have no such column. For a user's table there are `ctx.decodeHeapTuple`,
+  `ctx.decodeHeapTupleInto` and `ctx.decodeValue`. The encoder resolves through its context.
+- A value of a class other than 0 without its type is an error (`XX000`, with the name of the column), never a text. This is the guard against a caller that uses a
+  function for system catalogs.
 
 **States of a type.** The catalog is versioned: a session reads the live state or a view without the changes of others' open transactions
 (uncommitted.go), and a rollback puts back fields by reflection (undo_journal.go). `EnumType.Values` is changed in place today, which neither can see and which races
@@ -193,9 +194,9 @@ Until then `RENAME VALUE` of an enum that is the subtype of a range used in a co
 
 ## 8. Directories of older versions
 
-Not supported. A data directory that has columns, indexes or statistics of a user's enum, composite or (part C) any range type, made before these commits, is read wrongly by
-the new version. There is no conversion, no check and no message. Dump the data with the old version and load it into a new directory. Directories without
-such columns, the TPC-H and TPC-DS ones included, are not affected.
+Not supported, and there is no conversion. `goopg_features` of a new directory has the line `enum-oids`. The server refuses a directory without that line if
+an enum type exists in one of its databases (`checkUserTypeFormats`, `database files are incompatible with server`, with the hint to dump and load); otherwise it adds the line.
+Directories without enum types, the TPC-H and TPC-DS ones included, go on working. A directory that PostgreSQL made gets the line when it is adopted. Parts B and C get lines of their own.
 
 ## 9. What must not get worse
 
@@ -214,17 +215,26 @@ Plans can change for tables with enum columns, by smaller tables and right histo
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 3 are done.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 6 are done.
 
 1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
 2. Immutable `EnumType`; even and odd OIDs.
 3. Constants of the type in stored expressions follow RENAME VALUE: the texts are analyzed before the change to find the literals of the type, and get the new
    label after it (`enum_stored_labels.go`).
-4. `KindEnum` where values of an enum are compared for order without a scan.
-5. `Class` in `catalog.Type`; decoders and encoders take the descriptor; measurements of section 9. Callers that have no scan descriptor today: partition_node.go,
-   partition_hash.go, pg_statistic_typed_values.go, toast.go, btree_skip.go, index_probe_form.go, copy_input.go, the apply worker.
+4. `KindEnum` where values of an enum are compared for order without a scan. Done: elements, fields, casts, PL/pgSQL variables and record fields, and the functions of enum.c by their OID.
+5. `Class` in `catalog.Type`; decoders of a user's table take the resolved types; measurements of section 9.
 6. **A**, one commit, as a mixture reads wrongly: the OID in heap, arrays, missing values and `pg_statistic`; labels in `ColumnDef`; index format with comparators and
-   `PGOrdered`; hash and range keys of partitions.
+   `PGOrdered`; hash and range keys of partitions. What came out differently:
+   - The comparator beside an enum that makes byte keys is the one of the present format of that column. An index stays in the byte format, with the order of the labels inside, if
+     no key is an enum or an array of one (a composite with an enum attribute), or if an expression beside an enum has no known type; the latter is not refused.
+   - A hash index with an enum has the tuple format too, but is not published: PostgreSQL would look for hash pages.
+   - `RENAME VALUE` renames the labels in the loaded statistics; they are not dropped. The `stavalues` of an array column are an array of arrays (`_int4` in the header), for built-in elements
+     too: PostgreSQL crashed on the texts that were there. For a composite column they are still texts.
+   - `pg_index.indcollation` of a key of a user's type is 0 and `indclass` is `enum_ops` or `array_ops`; with the values before PostgreSQL used no such index, or refused the table.
+   - A label that a statement meets for the first time in the text of an array or a composite value is looked up in the live state too (`labelOfValue`), as an unknown OID is; what a user
+     writes is not.
+   - An index build numbers the labels once and sorts by the numbers.
+   - BRIN on an enum is still accepted (without storage).
 7. **B:** dropped attributes and refusals, then format and index comparator.
 8. **C:** ranges.
 
@@ -241,3 +251,4 @@ across a rename.
 
 - Between A and B an enum inside a composite is still a label in a text; a rename stays wrong there, and in a range until C.
 - Sorting across a renumbering within one statement (section 3).
+- A PL/pgSQL variable, and a cursor that is open, show the old label after `RENAME VALUE` in the same transaction; the scans of the function that renames follow it.

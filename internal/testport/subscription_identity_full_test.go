@@ -17,7 +17,7 @@ func TestPort_SubscriptionIdentityFull(t *testing.T) {
 			{"timestamp", "2020-01-02", "2021-01-02"}, {"date", "2020-01-02", "2021-01-02"}, {"time", "10:00", "11:00"}, {"interval", "1 day", "2 mons"},
 			{"bytea", "\\x0001", "\\x02"}, {"uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"},
 			{"bool", "t", "f"}, {"jsonb", "{\"a\": 1}", "[]"}, {"int4[]", "{1,NULL}", "{}"}, {"char(4)", "a", "b"}, {"varchar(4)", "a ", "a"},
-			{"int8range", "[1,5)", "empty"}, {"inet", "10.0.0.1", "::1"}, {"bit(3)", "101", "111"}, {"oid", "5", "6"}, {"name", "x", "y"}, {"en", "p", "q"}, {"co", "(1,x)", "(2,)"},
+			{"int8range", "[1,5)", "empty"}, {"inet", "10.0.0.1", "::1"}, {"bit(3)", "101", "111"}, {"oid", "5", "6"}, {"name", "x", "y"}, {"en", "p", "q"}, {"co", "(1,x)", "(2,)"}, {"en[]", "{p,NULL}", "{q}"}, {"co[]", "{\"(1,x)\"}", "{NULL}"},
 		}
 		ddl := "CREATE TYPE en AS ENUM ('p', 'q'); CREATE TYPE co AS (a int, b text);"
 		var tables []string
@@ -28,13 +28,14 @@ func TestPort_SubscriptionIdentityFull(t *testing.T) {
 		}
 		// Rows found by a primary key.
 		keys := []struct{ typ, a, b string }{{"numeric", "1.50", "2"}, {"float8", "0.1", "2"}, {"timestamptz", "2020-01-02 03:04:05.6+00", "infinity"},
-			{"date", "2020-01-02", "2021-01-02"}, {"time", "10:00", "11:00"}, {"bytea", "\\x0001", "\\x02"}, {"uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}}
+			{"date", "2020-01-02", "2021-01-02"}, {"time", "10:00", "11:00"}, {"bytea", "\\x0001", "\\x02"}, {"uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}, {"en", "p", "q"}, {"en[]", "{p,q}", "{q}"}}
 		for i, c := range keys {
 			ddl += "CREATE TABLE k" + strconv.Itoa(i) + " (v " + c.typ + " PRIMARY KEY, w int);"
 		}
 		ddl += "CREATE TABLE long (v text, w int); ALTER TABLE long REPLICA IDENTITY FULL;"
 		pub.SafePSQL("postgres", ddl)
-		sub.SafePSQL("postgres", ddl)
+		// The same labels have other OIDs there.
+		sub.SafePSQL("postgres", "CREATE TYPE other AS ENUM ('q', 'p');"+ddl)
 		pub.SafePSQL("postgres", "CREATE PUBLICATION p FOR ALL TABLES")
 		sub.SafePSQL("postgres", "CREATE SUBSCRIPTION s CONNECTION '"+pub.ConnStr()+" dbname=postgres' PUBLICATION p")
 		waitForSubscriptionSync(t, sub, pub, "s")

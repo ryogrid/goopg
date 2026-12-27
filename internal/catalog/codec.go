@@ -1562,6 +1562,7 @@ type PGStatisticRow struct {
 	StaKind1    int16     // stakind1 (1=MCV, 2=histogram, 3=correlation, 0=empty)
 	StaKind2    int16     // stakind2
 	StaKind3    int16     // stakind3
+	EnumOID     uint32    // the type of the values if that is an enum or an array of one; they are the OIDs of its labels then
 	MCVFreqs    []float32 // stanumbers1 when stakind1==STATISTIC_KIND_MCV
 	MCVValues   []string  // stavalues1 decoded as text
 	HistBounds  []string  // stavalues2 decoded as text when stakind2==STATISTIC_KIND_HISTOGRAM
@@ -1735,6 +1736,9 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 		if blob == nil {
 			continue
 		}
+		if elem := binary.LittleEndian.Uint32(blob[min(12, len(blob)-4):]); elem >= FirstNormalObjectId {
+			r.EnumOID = elem
+		}
 		switch col {
 		case 27:
 			r.MCVValues = decodeStatValues(blob)
@@ -1756,7 +1760,18 @@ var StatValuesDecoder func(blob []byte) ([]string, bool)
 // decodeStatValues decodes a stavalues slot: text-element blobs (the legacy
 // goopg form, and PG's own for text columns) through decodeTextArray, any
 // other element type through StatValuesDecoder.
+//
+// The values of an enum or an array of it are the OIDs of labels, for which the caller
+// has the names.
 func decodeStatValues(blob []byte) []string {
+	if len(blob) >= 24 && binary.LittleEndian.Uint32(blob[12:16]) >= FirstNormalObjectId &&
+		len(blob)-24 == 4*int(binary.LittleEndian.Uint32(blob[16:20])) {
+		var vals []string
+		for b := blob[24:]; len(b) >= 4; b = b[4:] {
+			vals = append(vals, strconv.FormatUint(uint64(binary.LittleEndian.Uint32(b)), 10))
+		}
+		return vals
+	}
 	if len(blob) >= 24 && binary.LittleEndian.Uint32(blob[12:16]) != OIDText && StatValuesDecoder != nil {
 		if vals, ok := StatValuesDecoder(blob); ok {
 			return vals
