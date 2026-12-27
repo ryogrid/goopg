@@ -24,6 +24,23 @@ func (e *FdwEnv) Wait() {
 	}
 }
 
+// Reached calls f when it is known whether planning one relation after the other had
+// come to the one that is being planned: it had not if one before it fails. That is at the
+// end of the loop, or now if the relations are not interleaved.
+func (e *FdwEnv) Reached(f func(reached bool)) {
+	if st := planStateOf(e.Cat); st != nil && st.overlap != nil && st.overlap.asked != nil {
+		o := st.overlap
+		*o.asked = append(*o.asked, reachedCall{o.at, f})
+		return
+	}
+	f(true)
+}
+
+type reachedCall struct {
+	relation int
+	f        func(reached bool)
+}
+
 // overlapping is a loop of planState.overlapped while one of its coroutines runs.
 type overlapping struct {
 	yield func(struct{}) bool
@@ -32,6 +49,8 @@ type overlapping struct {
 	// since planState describes that level then.
 	depth int
 	draft *bool
+	at    int // the relation being planned
+	asked *[]reachedCall
 }
 
 func (o *overlapping) wait(st *planState) {
@@ -117,15 +136,15 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 
 	type lane struct {
 		overlapping
-		at   int   // the relation being planned
 		err  error // planState.fdwErr of that one
 		next func() (struct{}, bool)
 		stop func()
 	}
 	var waiting []*lane
+	var asked []reachedCall
 	defer func() { st.overlap = nil }()
 	for _, rels := range lanes {
-		l := &lane{overlapping: overlapping{depth: st.depth, draft: st.draft}, at: rels[0], err: before}
+		l := &lane{overlapping: overlapping{depth: st.depth, draft: st.draft, at: rels[0], asked: &asked}, err: before}
 		l.next, l.stop = iter.Pull(func(yield func(struct{}) bool) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -159,6 +178,9 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 				waiting = slices.DeleteFunc(waiting, func(o *lane) bool { return o == l })
 			}
 		}
+	}
+	for _, a := range asked {
+		a.f(a.relation <= failed)
 	}
 	if noted <= failed {
 		st.fdwErr = failure

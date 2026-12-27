@@ -191,3 +191,28 @@ func TestDeriveTogether(t *testing.T) {
 		}
 	}
 }
+
+// Reached tells which relations a plain loop had come to.
+func TestOverlappedReached(t *testing.T) {
+	for _, tc := range []struct {
+		fails int
+		want  string
+	}{{-1, "0+ 1+ 2+ 3+"}, {0, "0+ 1- 2- 3-"}, {1, "0+ 1+ 2- 3-"}, {2, "0+ 1+ 2+ 3-"}, {3, "0+ 1+ 2+ 3+"}} {
+		var got []string
+		st := &planState{}
+		env := &FdwEnv{Cat: &stmtCatalog{st: st}}
+		st.overlapped([]any{1, 2, 1, 3}, func(i int) bool {
+			env.Reached(func(reached bool) {
+				got = append(got, fmt.Sprintf("%d%s", i, map[bool]string{true: "+", false: "-"}[reached]))
+			})
+			env.Wait()
+			return i != tc.fails
+		})
+		slices.Sort(got)
+		// A relation that was not begun does not ask.
+		want := slices.DeleteFunc(strings.Fields(tc.want), func(w string) bool { return !slices.Contains(got, w) && w[1] == '-' })
+		if !slices.Equal(got, want) {
+			t.Errorf("%d fails: %v, want %v", tc.fails, got, want)
+		}
+	}
+}

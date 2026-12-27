@@ -151,7 +151,9 @@ func (p *pendingConnect) Process(ctx *executor.Context) error {
 	ended()
 	if err := wait.Err(); err != nil {
 		e.dropConnect(0)
-		return executor.StatementCanceled(err)
+		err = executor.StatementCanceled(err)
+		rc.PendingAreq = failedConnect{err}
+		return err
 	}
 	p.cancel()
 	if p.panicked != nil {
@@ -187,9 +189,8 @@ type failedConnect struct{ err error }
 // Process implements PendingRequest.
 func (p failedConnect) Process(*executor.Context) error { return p.err }
 
-// dropUnasked closes a connection that was made for an estimate of a transaction of
-// level or deeper which failed before the estimate was read. Upstream had not made it:
-// the estimate that failed comes before.
+// dropUnasked closes a connection that a transaction of level or deeper has made for an
+// estimate only, after one of a relation before it had failed. Upstream had not made it.
 func (e *connEntry) dropUnasked(level int) bool {
 	if !e.unasked || e.xactDepth < level {
 		return false
@@ -221,6 +222,7 @@ func (e *connEntry) dropConnect(level int) bool {
 func (cc *connCache) reconnect(ctx *executor.Context, e *connEntry, user *optimizer.UserMapping, rc *RemoteConn) error {
 	e.disconnect()
 	if err := cc.makeNewConnection(ctx, e, user); err != nil {
+		rc.PendingAreq = failedConnect{err}
 		return err
 	}
 	rc.Conn, rc.PendingAreq = e.conn.Conn, nil

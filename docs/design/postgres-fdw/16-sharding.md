@@ -487,8 +487,9 @@ statement fails as before, but it depends on the time which of the servers is re
 an error: servers after the one that fails may have seen a login already. That connection is given up and not kept in the cache, so `postgres_fdw_get_connections` shows what upstream shows;
 only the log of that server tells. The same if planning ends without the estimate (above).
 
-An estimate can also fail when the connections after it are made already: a table that is missing on the second server. Such a connection is marked until its first estimate has been read
-(`connEntry.unasked`), and the abort closes it without waiting for the EXPLAIN on it. For scans there is no such case, since upstream connects to all servers before the first DECLARE.
+An estimate can also fail when the connections after it are made already: a table that is missing on the second server. Such a connection is marked (`connEntry.unasked`)
+until the loop over the relations has ended, which knows whether a plain loop had come to the relation that asked for it (`FdwEnv.Reached`). If not, the end of the (sub)transaction closes it
+without waiting for the EXPLAIN on it. For scans there is no such case, since upstream connects to all servers before the first DECLARE.
 
 **End of the transaction.** A `pendingConnect` that was not processed is dropped at COMMIT, at ABORT, and at the end of the subtransaction that began it (`dropConnect`), without waiting, a command to the server or a warning. The goroutine's context is
 cancelled; whoever comes last, goroutine or session, closes the connection. So the 30 seconds that an abort may wait for an unread EXPLAIN do not apply here.
@@ -500,6 +501,9 @@ the statement is cancelled. What is new is that the others are connected meanwhi
 is closed at the end of the transaction, like one that changed after connecting.
 
 **A connection of an earlier statement.** The goroutine ends with the statement that began it. If a later statement of the transaction finds such a connection, it connects anew instead of reporting a cancel that nobody asked for.
+
+**A cached connection that is dead.** START TRANSACTION is sent to it without waiting, and the statement may fail elsewhere before the answer is read. The abort then asks the socket whether the server has hung up (`PeerClosed`),
+since `ConsumeInput` knows only what the goroutine that reads has got so far, unlike libpq's. A connection that is lost while the abort cancels START TRANSACTION is closed without a warning, too: nothing was done on it.
 
 **Several users.** After a failure all scans that have the `RemoteConn` get the same error (`failedConnect`). If the server refused START TRANSACTION or SAVEPOINT, the connection
 counts as lost until the local transaction ends, as in `begin_remote_xact`. `postgres_fdw_get_connections` does not show a connection that is still being made.
@@ -514,7 +518,7 @@ connection that turned out to be dead, are waited for one after the other.
 **One server.** An async scan, or an estimate, of a single server connects in a goroutine as well, and is waited for at once. The statements are the same.
 
 **Tests.** `connection_connect_test.go`: three servers that answer only when all have been asked; COMMIT, ABORT and cancel with a connection that waits or is made and not processed, where the server must see it closed; breaks at
-START TRANSACTION and at `SET`; the text of a refusal; a changed mapping; the check of the password before any packet; a panic; connections of an earlier statement or a subtransaction; a refused START TRANSACTION. `TestPort_PostgresFdwConnects` runs statements over four servers, of which some refuse or have no
+START TRANSACTION and at `SET`; the text of a refusal; a changed mapping; the check of the password before any packet; a panic; connections of an earlier statement or a subtransaction; a refused START TRANSACTION or SAVEPOINT; a connection that dies at the abort. `TestPort_PostgresFdwConnects` runs statements over four servers, of which some refuse or have no
 mapping or no table, with and without remote estimates, on goopg and on PostgreSQL: the same error, the same connections left, and no packet to the servers of pruned partitions; also below savepoints and for cursors.
 
 ## 11. goopg as a shard (S-14)
