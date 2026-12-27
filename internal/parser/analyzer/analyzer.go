@@ -1715,7 +1715,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
 				leftTyp, rightTyp = l, r
 			}
-			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
+			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || castHasOwnArithmetic(x.Left) || castHasOwnArithmetic(x.Right) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
 				return catalog.Type{Name: "unknown"}, nil
 			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
@@ -3927,7 +3927,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		if c, ok := e.(*parser.CastExpr); ok {
 			// analyzeExpr types most casts as unknown; the target is known.
 			switch n := numberTypeName(c.Type.Name); n {
-			case "timestamp", "timestamptz", "interval", "date",
+			case "timestamp", "timestamptz", "interval", "date", "time",
 				"int2", "int4", "int8", "numeric", "float4", "float8":
 				return n
 			}
@@ -3956,6 +3956,11 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		return n
 	}
 	ln, rn := name(x.Left, l), name(x.Right, r)
+	if rn == "" && ln == "time" && (x.Op == parser.OpMul || x.Op == parser.OpDiv) || parser.TimeAsInterval(x.Op, ln, rn) {
+		ln = "interval"
+	} else if x.Op == parser.OpMul && (ln == "" && rn == "time" || parser.TimeAsInterval(x.Op, rn, ln)) {
+		rn = "interval"
+	}
 	if x.Op == parser.OpMul && (ln == "" && rn == "interval" || ln == "interval" && rn == "") || x.Op == parser.OpDiv && ln == "interval" && rn == "" {
 		if isUnknownType(l) && !l.IsArray || isUnknownType(r) && !r.IsArray {
 			// The planner knows the type of the operand and looks for the operator.
@@ -4324,6 +4329,12 @@ func hasOwnArithmetic(t catalog.Type) bool {
 		return !t.IsArray
 	}
 	return false
+}
+
+// castHasOwnArithmetic is hasOwnArithmetic of a cast, whose type is unknown here.
+func castHasOwnArithmetic(e parser.Expr) bool {
+	c, ok := e.(*parser.CastExpr)
+	return ok && !strings.HasSuffix(c.Type.Name, "[]") && hasOwnArithmetic(catalog.Type{Name: strings.ToLower(c.Type.Name)})
 }
 
 // rangeSetResultType is the result of +, - and * of two ranges of one type, of which one

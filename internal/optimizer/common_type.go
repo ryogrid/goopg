@@ -239,7 +239,7 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
 			l, r = coerceArrayLiterals(l, r)
 			l, r = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
-			fc.Args[0], fc.Args[1] = coerceEqualOperand(l, r), coerceEqualOperand(r, l)
+			fc.Args[0], fc.Args[1] = cidrAsInet(coerceEqualOperand(l, r)), coerceEqualOperand(r, l)
 		}
 		return nil
 	case "array_cat":
@@ -694,6 +694,11 @@ func dateTimeLiteralCall(pos int, op parser.OpCode, l, r Expr) (Expr, bool, erro
 		return n
 	}
 	ln, rn := name(l), name(r)
+	if parser.TimeAsInterval(op, ln, rn) {
+		l, ln = &CastExpr{pos: l.Pos(), Operand: l, TargetType: "interval", SourceType: "time"}, "interval"
+	} else if op == parser.OpMul && parser.TimeAsInterval(op, rn, ln) {
+		r, rn = &CastExpr{pos: r.Pos(), Operand: r, TargetType: "interval", SourceType: "time"}, "interval"
+	}
 	result, lit, status := parser.ResolveDateTimeLiteralOperator(op, kind(ln), kind(rn))
 	switch status {
 	case parser.TimeOperatorNone:
