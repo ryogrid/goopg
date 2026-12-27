@@ -282,9 +282,10 @@ func (m *typeMaker) expr(typ sqlType, s *sqlScope, depth int) string {
 	return forms[0]
 }
 
-// aggregates tells whether max and min take the type.
+// aggregates tells whether max and min give the type back: over a composite type the
+// result is a record.
 func aggregates(t sqlType) bool {
-	return t != sqlDPt && t != sqlSmall && t != sqlVer
+	return t != sqlDPt && t != sqlSmall && t != sqlVer && t != sqlPoint && t != sqlNest
 }
 
 func (m *typeMaker) comparable() sqlType {
