@@ -12761,6 +12761,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
+		if e, ok, err := userOperatorIn(win.input.cat, x, op, list, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); ok || err != nil {
+			return e, err
+		}
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
@@ -12912,6 +12915,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		}
 		out.List[i] = r
 	}
+	if e, ok, err := userOperatorIn(agg.cat, x, op, out.List, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); ok || err != nil {
+		return e, err
+	}
 	if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 		return nil, err
 	}
@@ -12945,6 +12951,9 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	inner, err := planSelectWithParent(x.Subquery, ctx.cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil {
 		return nil, err
+	}
+	if e, ok, err := userOperatorSublink(ctx.cat, x, op, inner); ok || err != nil {
+		return e, err
 	}
 	if op, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 		return nil, err
@@ -19474,6 +19483,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := userOperatorSublink(ctx.cat, x, op, inner); ok || err != nil {
+			return e, err
+		}
 		if out.Operand, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 			return nil, err
 		}
@@ -19489,6 +19501,14 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			out.List[i] = r
+		}
+		if ctx != nil {
+			if e, ok, err := userOperatorIn(ctx.cat, x, op, out.List, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); ok || err != nil {
+				return e, err
+			}
+		}
+		for i, r := range out.List {
 			if t := timestampLiteralType(op); t != "" {
 				switch lit, isLit := r.(*StringConst); {
 				case !x.Quantified:
