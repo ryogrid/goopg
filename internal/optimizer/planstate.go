@@ -53,6 +53,8 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// reducedFrom has the FROM list that reduceBodyJoins made another one of.
+	reducedFrom map[*parser.FromExpr]*parser.FromExpr
 	// depth is the number of planWithRtableSize calls in progress: the body of
 	// a view is planned inside another statement.
 	depth int
