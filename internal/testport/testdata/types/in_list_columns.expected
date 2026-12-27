@@ -1,0 +1,332 @@
+-- IN with columns in the list: they are compared one by one, the rest is an array
+create table i1 (a int, b int, t text, n numeric, d date);
+CREATE TABLE
+insert into i1 select i % 50, i % 7, 't' || i % 9, i % 11, date '2020-01-01' + i % 13 from generate_series(1, 5000) i;
+INSERT 0 5000
+insert into i1 values (null, null, null, null, null), (3, null, 'x', 1, null);
+INSERT 0 2
+create index i1_a on i1(a); create index i1_b on i1(b);
+CREATE INDEX
+CREATE INDEX
+analyze i1;
+ANALYZE
+create table i2 (a int, b int); insert into i2 select i, i * 2 from generate_series(1, 40) i; analyze i2;
+CREATE TABLE
+INSERT 0 40
+ANALYZE
+set max_parallel_workers_per_gather = 0;
+SET
+explain (verbose, costs off) select * from i1 where a in (3, 4, b);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Seq Scan on public.i1
+   Output: a, b, t, n, d
+   Filter: ((i1.a = ANY ('{3,4}'::integer[])) OR (i1.a = i1.b))
+(3 rows)
+
+explain (costs off) select * from i1 where a in (3, b);
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on i1
+   Filter: ((a = 3) OR (a = b))
+(2 rows)
+
+explain (costs off) select * from i1 where a in (b, n);
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on i1
+   Filter: ((a = b) OR ((a)::numeric = n))
+(2 rows)
+
+explain (costs off) select * from i1 where a not in (3, 4, b);
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Seq Scan on i1
+   Filter: ((a <> ALL ('{3,4}'::integer[])) AND (a <> b))
+(2 rows)
+
+explain (costs off) select * from i1 where a in (b);
+    QUERY PLAN     
+-------------------
+ Seq Scan on i1
+   Filter: (a = b)
+(2 rows)
+
+explain (costs off) select * from i1 where a not in (b);
+     QUERY PLAN     
+--------------------
+ Seq Scan on i1
+   Filter: (a <> b)
+(2 rows)
+
+explain (costs off) select * from i1 where a in (3);
+           QUERY PLAN            
+---------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: (a = 3)
+   ->  Bitmap Index Scan on i1_a
+         Index Cond: (a = 3)
+(4 rows)
+
+explain (costs off) select * from i1 where a not in (3);
+     QUERY PLAN     
+--------------------
+ Seq Scan on i1
+   Filter: (a <> 3)
+(2 rows)
+
+explain (costs off) select * from i1 where a in (3, 4, b + 1, n);
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Seq Scan on i1
+   Filter: ((a = ANY ('{3,4}'::integer[])) OR (a = (b + 1)) OR ((a)::numeric = n))
+(2 rows)
+
+explain (costs off) select * from i1 where t in ('t1', 't2', t || 'x', b::text);
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Seq Scan on i1
+   Filter: ((t = ANY ('{t1,t2}'::text[])) OR (t = (t || 'x'::text)) OR (t = (b)::text))
+(2 rows)
+
+explain (costs off) select * from i1 where (a, b) in ((1, 2), (b, 3));
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: ((a = 1) OR (b = 3))
+   Filter: (((a = 1) AND (b = 2)) OR ((a = b) AND (b = 3)))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on i1_a
+               Index Cond: (a = 1)
+         ->  Bitmap Index Scan on i1_b
+               Index Cond: (b = 3)
+(8 rows)
+
+explain (costs off) select * from i1 where (a, b) in ((1, 2), (3, 4));
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: ((a = 1) OR (a = 3))
+   Filter: (((a = 1) AND (b = 2)) OR ((a = 3) AND (b = 4)))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on i1_a
+               Index Cond: (a = 1)
+         ->  Bitmap Index Scan on i1_a
+               Index Cond: (a = 3)
+(8 rows)
+
+explain (costs off) select * from i1 where 5 in (a, b);
+              QUERY PLAN               
+---------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: ((5 = a) OR (5 = b))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on i1_a
+               Index Cond: (a = 5)
+         ->  Bitmap Index Scan on i1_b
+               Index Cond: (b = 5)
+(7 rows)
+
+explain (costs off) select * from i1 where 5 not in (a, b, 6, 7);
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on i1
+   Filter: ((5 <> a) AND (5 <> b))
+(2 rows)
+
+explain (costs off) select * from i1, i2 where i1.a in (1, 2, i2.a) and i1.b = 3;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Nested Loop
+   Join Filter: ((i1.a = ANY ('{1,2}'::integer[])) OR (i1.a = i2.a))
+   ->  Bitmap Heap Scan on i1
+         Recheck Cond: (b = 3)
+         ->  Bitmap Index Scan on i1_b
+               Index Cond: (b = 3)
+   ->  Materialize
+         ->  Seq Scan on i2
+(8 rows)
+
+explain (costs off) select a in (1, 2, b) from i1 group by a in (1, 2, b);
+                        QUERY PLAN                        
+----------------------------------------------------------
+ HashAggregate
+   Group Key: ((a = ANY ('{1,2}'::integer[])) OR (a = b))
+   ->  Seq Scan on i1
+(3 rows)
+
+explain (costs off) select * from i1 where a in (1, (select max(b) from i2), b);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Seq Scan on i1
+   Filter: ((a = ANY (ARRAY[1, (InitPlan 1).col1])) OR (a = b))
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on i2
+(5 rows)
+
+explain (costs off) select * from i1 where a in (1, null, b);
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Seq Scan on i1
+   Filter: ((a = ANY ('{1,NULL}'::integer[])) OR (a = b))
+(2 rows)
+
+explain (costs off) select * from i1 where not (a in (1, 2, b));
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Seq Scan on i1
+   Filter: ((a <> ALL ('{1,2}'::integer[])) AND (a <> b))
+(2 rows)
+
+select count(*) from i1 where a in (3, 4, b);
+ count 
+-------
+   275
+(1 row)
+
+select count(*) from i1 where a not in (3, 4, b);
+ count 
+-------
+  4726
+(1 row)
+
+select count(*) from i1 where a in (null, 3, b);
+ count 
+-------
+   190
+(1 row)
+
+select count(*) from i1 where a not in (null, 3, b);
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from i1 where a not in (3, b, n);
+ count 
+-------
+  4723
+(1 row)
+
+select count(*) from i1 where a in (b, n);
+ count 
+-------
+   200
+(1 row)
+
+select count(*) from i1, i2 where i1.a in (1, 2, i2.a);
+ count 
+-------
+ 11801
+(1 row)
+
+select count(*) from i2 where exists (select 1 from i1 where i1.a in (i2.a, i2.b, 77));
+ count 
+-------
+    40
+(1 row)
+
+select count(*) from i1 where (a, b) in ((1, 2), (b, 3));
+ count 
+-------
+    30
+(1 row)
+
+select a in (1, 2, b) x, count(*) from i1 group by 1 order by 1;
+ x | count 
+---+-------
+ f |  4726
+ t |   274
+   |     2
+(3 rows)
+
+select b, count(*) from i1 group by b having count(*) in (714, 715, b) order by 1;
+ b | count 
+---+-------
+ 0 |   714
+ 1 |   715
+ 2 |   715
+ 3 |   714
+ 4 |   714
+ 5 |   714
+ 6 |   714
+(7 rows)
+
+select a, a in (1, null, b) from i1 where a < 3 limit 5;
+ a | ?column? 
+---+----------
+ 1 | t
+ 2 | t
+ 0 | 
+ 1 | t
+ 2 | 
+(5 rows)
+
+create view iv as select * from i1 where a in (3, 4, b) and b not in (1, a) and t in (t);
+CREATE VIEW
+select pg_get_viewdef('iv');
+                                     pg_get_viewdef                                      
+-----------------------------------------------------------------------------------------
+  SELECT a,                                                                             +
+     b,                                                                                 +
+     t,                                                                                 +
+     n,                                                                                 +
+     d                                                                                  +
+    FROM i1                                                                             +
+   WHERE (((a = ANY (ARRAY[3, 4])) OR (a = b)) AND ((b <> 1) AND (b <> a)) AND (t = t));
+(1 row)
+
+select 1 in (1, 'x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select 1 in (1, 'x');
+                        ^
+select * from i1 where a in (1, b, 'x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select * from i1 where a in (1, b, 'x');
+                                           ^
+select * from i1 where a in (1, d);
+ERROR:  operator does not exist: integer = date
+LINE 1: select * from i1 where a in (1, d);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from i1 where a in (b, d);
+ERROR:  operator does not exist: integer = date
+LINE 1: select * from i1 where a in (b, d);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from i1 where a in (1, 2, d);
+ERROR:  operator does not exist: integer = date
+LINE 1: select * from i1 where a in (1, 2, d);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select count(*) from i1 where a in (1, 2.5, n);
+ count 
+-------
+   199
+(1 row)
+
+select case a when 1 then 'x' end from i1 where a in (b, 2) order by 1 limit 1;
+ case 
+------
+ x
+(1 row)
+
+prepare p(int) as select count(*) from i1 where a in ($1, 4, b); execute p(3); explain (costs off) execute p(3);
+PREPARE
+ count 
+-------
+   275
+(1 row)
+
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on i1
+         Filter: ((a = ANY ('{3,4}'::integer[])) OR (a = b))
+(3 rows)
+
+drop table i1 cascade; drop table i2;
+NOTICE:  drop cascades to view iv
+DROP TABLE
+DROP TABLE

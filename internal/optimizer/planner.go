@@ -12703,6 +12703,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if cmp, ok := oneElementInAsComparison(x); ok {
 			return resolveExprAfterWindow(cmp, win)
 		}
+		if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
+			return nil, err
+		} else if ok {
+			return resolveExprAfterWindow(tree, win)
+		}
 		op, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
 			return nil, err
@@ -12854,6 +12859,11 @@ func resolveTargetsAfterWindow(targets []parser.ResTarget, win *windowSurface) (
 func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr, error) {
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExprAfterAggregate(cmp, agg)
+	}
+	if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
+		return nil, err
+	} else if ok {
+		return resolveExprAfterAggregate(tree, agg)
 	}
 	op, err := resolveExprAfterAggregate(x.Operand, agg)
 	if err != nil {
@@ -19412,6 +19422,11 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		return resolveExpr(cmp, ctx)
 	}
 	if tree, ok, err := rowInListAsBooleanTree(x); err != nil {
+		return nil, err
+	} else if ok {
+		return resolveExpr(tree, ctx)
+	}
+	if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 		return nil, err
 	} else if ok {
 		return resolveExpr(tree, ctx)
