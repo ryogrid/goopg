@@ -18814,15 +18814,7 @@ func charTypeParseOctalEscape(s string) (byte, bool) {
 // - ASCII → single character
 // - with the high bit → \NNN (3-digit octal escape)
 // M0097-0003.
-func charTypeDisplayForm(b byte) string {
-	if b == 0 {
-		return ""
-	}
-	if b < 0x80 {
-		return string([]byte{b})
-	}
-	return fmt.Sprintf("\\%03o", b)
-}
+func charTypeDisplayForm(b byte) string { return array.CharOut(b) }
 
 // currentSchemaFromSearchPath resolves current_schema by walking the effective
 // search_path and returning the first schema that exists. Built-in schemas

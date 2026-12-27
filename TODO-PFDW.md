@@ -572,6 +572,14 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-165 (done) `timestamptz > NULL::timestamp`, casts by way of text and `NULL AND NULL` were not folded to NULL, so the other operand was evaluated and could raise an error (to_timestamp('nan')). Test: script types/null_operands
 - [x] P18-166 (done) `array || x` was NULL for a NULL x that came from `~`, array_position() and other functions whose argument needs a cast: the executor did not know the type of x. Test: script types/array_concat_null
 - [x] P18-167 (done) `(date - '...'::timestamp) / 2` and comparisons of it with an interval were refused: the analyzer took the difference for a date. Test: script types/date_minus_timestamp
+- [x] P18-168 (done) NULLIF(cidr, inet) gave a cidr, which shows `/32`: the result is the first argument as the operator = takes it. Test: script types/nullif_type
+- [x] P18-170 (done) `array || x` kept the length of the array's type, so that CREATE TABLE AS and views had columns char(3)[] for it. Test: script types/char_arrays
+- [x] P18-171 (done) "char"[] was stored with varlena elements of type 1042, PostgreSQL has one byte and 18; a "char" above 127 was stored as a backslash. Open: such values sort by their octal form. Test: script types/char_arrays
+- [x] P18-172 (done) `b'101' << 1`, `~ b'101'` and `~ inet` failed in PL/pgSQL. Test: script types/plpgsql_bit_strings
+- [x] P18-173 (done) `(x::inet + 1) > column` was refused as `integer > inet`. Test: script types/inet_arithmetic_types
+- [x] P18-174 (done) in PL/pgSQL `to_jsonb(5) -> 0` was NULL: a jsonb scalar is an array of one element. Test: script types/plpgsql_jsonb_scalar
+- [x] P18-175 (done) in PL/pgSQL, CASE, COALESCE, GREATEST, LEAST and NULLIF over several types returned a value without the cast to the common type: a date became a timestamptz of midnight UTC, a char(n) kept its padding. Test: script types/plpgsql_common_types
+- [x] P18-176 (done) `time * 2` and `time / 2` failed; time is cast to interval. Test: script types/time_times_number
 - [x] Not a defect of goopg: seed 6941 of the random layouts differs because PostgreSQL 18.3 loses the condition `t3.v is not null` of a `NOT IN` subquery with a foreign join and LIMIT. It is the defect in docs/design/postgres-fdw/appendix/a6-postgresql-limit-over-one-time-filter.md, like seed 3263 of the random changes.
 - [x] P18-120 (done) PL/pgSQL had no `$0`, the variable for the result of a function with a polymorphic result, so `r alias for $0` was refused. Test: script types/plpgsql_time_bit_result_variable
 - [x] P18-121 (done) PL/pgSQL: operators and functions of a time of day or a bit string in a variable failed (`t - interval '1 hour'`, `extract(hour from t)`, `b & B'01'`). Same test

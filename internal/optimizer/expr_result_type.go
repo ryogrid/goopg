@@ -234,9 +234,9 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 		// array_cat and its kin are polymorphic; text[] || text is not text || any.
 		switch {
 		case isArrayType(lt):
-			return lt, true
+			return withoutTypmod(lt), true
 		case isArrayType(rt):
-			return rt, true
+			return withoutTypmod(rt), true
 		}
 	}
 	if lok && rok {
@@ -396,11 +396,23 @@ func withoutUncommonTypmod(t catalog.Type, args []Expr) catalog.Type {
 	}
 	for _, a := range args {
 		if at, ok := ExprResultType(a); !ok || !slices.Equal(at.Args, t.Args) {
-			t.Args = nil
-			if t.Name == "char" || t.Name == "character" {
-				t.Name = "bpchar" // "char" alone is the type of one byte
-			}
-			break
+			return withoutTypmod(t)
+		}
+	}
+	return t
+}
+
+// withoutTypmod is t without a length or precision.
+func withoutTypmod(t catalog.Type) catalog.Type {
+	if len(t.Args) == 0 {
+		return t
+	}
+	t.Args = nil
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	if name == "char" || name == "character" {
+		t.Name = "bpchar" // "char" alone is the type of one byte
+		if isArray {
+			t.Name += "[]"
 		}
 	}
 	return t

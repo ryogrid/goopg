@@ -18305,10 +18305,10 @@ func exprType(e Expr) catalog.Type {
 			// Twin of analyzer analyzeExpr's OpConcat arm — both must detect
 			// arrays the same way and return the same result type. M0134-0002 C1.
 			if lt.IsArray || strings.HasSuffix(lt.Name, "[]") {
-				return lt
+				return withoutTypmod(lt)
 			}
 			if rt.IsArray || strings.HasSuffix(rt.Name, "[]") {
-				return rt
+				return withoutTypmod(rt)
 			}
 			// byteacat: bytea || bytea is bytea. The executor's OpConcat arm
 			// returns a KindBytes datum for that shape, so advertising text
