@@ -1,0 +1,23 @@
+-- An operator or a cast that is not strict does not reduce an outer join, and its result is not NULL below one.
+create type en as enum ('a','b'); create type co as (x int, y text);
+create table l (id int, ta text[], e en, c co); insert into l values (1, '{p}', 'a', row(1,null)), (2, '{q}', 'b', row(2,'z')), (3, null, null, null);
+create table r (id int, ta text[], e en, ea en[], c co, n int); insert into r values (1, '{s}', 'a', '{a}', row(1,'k'), 5), (3, null, null, null, null, null);
+create function enc(co) returns int language sql immutable called on null input as $$ select coalesce(($1).x, -7) $$;
+create cast (co as int) with function enc(co);
+create function nco(int) returns co language sql immutable called on null input as $$ select row(coalesce($1, -9), 'made')::co $$;
+create cast (int as co) with function nco(int);
+select l.id, r.id from l left join r on l.id = r.id where (r.ta || l.ta) = l.ta order by 1;
+select l.id, r.id from l left join r on l.id = r.id where (r.ta || l.ta) <> '{zz}' order by 1;
+select l.id, r.id from l left join r on l.id = r.id where (r.ea || l.e) <> '{b,b}' order by 1;
+select l.id, y.z from l left join (select id, ta || '{w}'::text[] z from r) y on l.id = y.id order by 1;
+select l.id, y.z from l left join (select id, ea || 'b'::en z from r) y on l.id = y.id order by 1;
+select l.id, y.z from l left join (select id, n::co z from r) y on l.id = y.id order by 1;
+select l.id, y.z from l left join (select id, c::int z from r) y on l.id = y.id order by 1;
+select l.id, r.id from l left join r on l.id = r.id where r.c::int < 0 order by 1;
+select l.id, r.id from l left join r on l.id = r.id where (r.n::co)::int < 0 order by 1;
+select l.id, r.id from l left join r on l.id = r.id and r.e = l.e where r.e::text = 'a' order by 1;
+select l.id, y.z from l left join (select id, e::text z from r) y on l.id = y.id order by 1;
+select l.id, y.z from l left join (select id, 'a'::en z from r) y on l.id = y.id order by 1;
+select l.id, r.id from l left join r on l.id = r.id where r.c = l.c or l.id > 1 order by 1;
+select l.id, r.id from l left join r on l.id = r.id where (r.c = r.c) is null order by 1;
+drop cast (co as int); drop cast (int as co); drop function enc(co); drop function nco(int); drop table l, r; drop type co; drop type en;

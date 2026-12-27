@@ -3,6 +3,7 @@ package optimizer
 import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // foldWhere is foldQualConstants for the condition of a WHERE clause or an inner
@@ -21,7 +22,7 @@ func reflexiveToNotNull(e Expr, cat catalog.Catalog, allowed func(Expr) bool) Ex
 	conjuncts, changed := flattenAndConjuncts(e), false
 	for i, c := range conjuncts {
 		b, ok := c.(*BinaryOp)
-		if !ok || b.Op != parser.OpEq || b.NoMerge || !hasBtreeEquality(exprType(b.Left)) || !exprEqual(b.Left, b.Right) ||
+		if !ok || b.Op != parser.OpEq || b.NoMerge || !hasBtreeEquality(cat, exprType(b.Left)) || !exprEqual(b.Left, b.Right) ||
 			!allowed(c) || !readsColumn(b.Left) || targetIsVolatile(b.Left, cat) {
 			continue
 		}
@@ -41,15 +42,15 @@ func readsColumn(e Expr) bool {
 	return found
 }
 
-// hasBtreeEquality tells whether "=" of a built-in type is that of a btree family
+// hasBtreeEquality tells whether "=" of a type is that of a btree family
 // (op_mergejoinable). It is not for box or xid; those of rows are left alone, as
 // IS NOT NULL looks into a row.
-func hasBtreeEquality(t catalog.Type) bool {
-	oid := catalog.TypeNameToOID(t.Name)
-	switch oid {
-	case catalog.OIDVarChar, catalog.OIDBpChar:
-		return true
+func hasBtreeEquality(cat catalog.Catalog, t catalog.Type) bool {
+	c := parsefunc.NewCatalog(cat)
+	oid := c.TypeOID(t)
+	if oid == 0 || c.IsRowType(oid) {
+		return false
 	}
-	_, ok := catalog.DefaultBtreeOpclassForSubtype(oid)
+	_, _, _, ok := c.SortOperators(oid)
 	return ok
 }
