@@ -68,7 +68,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		}
 	case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
 		// All three carry a nested SELECT in expression position.
-		return &ExecError{Code: "42P17", Pos: v.Pos(),
+		return &ExecError{Code: "0A000", Pos: v.Pos(),
 			Message: "cannot use subquery in DEFAULT expression"}
 	case *parser.BinaryOp:
 		if err := validateDefaultExpr(v.Left, pos, ctx); err != nil {
@@ -113,7 +113,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		// `x IN (subquery)` is a subquery; `x IN (val_list)` recurses into
 		// the operand and each list element.
 		if v.Subquery != nil {
-			return &ExecError{Code: "42P17", Pos: pos,
+			return &ExecError{Code: "0A000", Pos: pos,
 				Message: "cannot use subquery in DEFAULT expression"}
 		}
 		if err := validateDefaultExpr(v.Operand, pos, ctx); err != nil {

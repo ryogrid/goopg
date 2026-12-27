@@ -11162,7 +11162,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// subqueries, SRFs) runs here. DU-002 slice 269.
 			if act.DefaultExpr != nil {
 				if err := validateDefaultExpr(act.DefaultExpr, act.Pos(), o.ctx); err != nil {
-					return err
+					return withoutPosition(err) // ATExecColumnDefault has no source text
 				}
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err

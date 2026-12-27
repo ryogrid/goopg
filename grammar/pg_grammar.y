@@ -125,7 +125,7 @@
 %type <tflds>	type_field_list
 %type <tfld>	type_field
 %type <str>	opt_field_collate range_opt_value typmod_list type_zone words_type_name opt_typmod_p
-%type <node>	range_opt seq_opt domain_constraint
+%type <node>	range_opt seq_opt domain_constraint domain_constraint_elem
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
 %type <mwc>	merge_when_clause merge_match
@@ -4406,6 +4406,7 @@ col_constraint:
 	| CONSTRAINT ColId col_constraint
 			{
 				c := $3.(*colConstraint)
+				refuseNamed(yylex, c, $<p>3)
 				c.name = $2
 				$$ = c
 			}
