@@ -41,11 +41,14 @@ func (p *relPrivate) remoteEstimate(c *optimizer.FdwRelContext, sql string) (rem
 	}
 	if begin := conn.PendingAreq; begin != nil {
 		c.Env.Wait()
+		made, ok := begin.(*pendingConnect)
+		ok = ok && conn.PendingAreq == begin
 		if err := conn.ProcessPending(p.ctx); err != nil {
 			return remoteCosts{}, err
 		}
-		if b, ok := begin.(*pendingConnect); ok {
-			b.entry.unasked = true
+		if ok {
+			made.entry.unasked = true
+			c.Env.Reached(func(reached bool) { made.entry.unasked = made.entry.unasked && !reached })
 		}
 	}
 	if conn.SendQuery(sql) != nil {
@@ -54,11 +57,7 @@ func (p *relPrivate) remoteEstimate(c *optimizer.FdwRelContext, sql string) (rem
 	req := &pendingEstimate{conn: conn, sql: sql}
 	conn.PendingAreq = req
 	c.Env.Wait()
-	err = req.Process(p.ctx)
-	if e := conn.entry(); e != nil {
-		e.unasked = false
-	}
-	if err != nil {
+	if err := req.Process(p.ctx); err != nil {
 		return remoteCosts{}, err
 	}
 	line := string(req.res.Value(0, 0))

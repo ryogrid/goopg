@@ -297,13 +297,13 @@ func (p *pgProxy) serve() {
 	}
 }
 
-// cut closes all connections.
+// cut closes all connections. Not with p.mu held: Close waits for a Read, which takes it.
 func (p *pgProxy) cut() {
 	p.mu.Lock()
 	conns := slices.Collect(maps.Keys(p.conns))
 	p.mu.Unlock()
 	for _, c := range conns {
-		c.Close() // waits for a pgProxyClient.Read, which takes p.mu
+		c.Close()
 	}
 }
 

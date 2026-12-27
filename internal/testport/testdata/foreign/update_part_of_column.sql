@@ -1,0 +1,63 @@
+-- An assignment to a part of a column keeps the other parts, also if the join of the table to change is pushed down.
+create extension postgres_fdw;
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L, use_remote_estimate ''true'')', '127.0.0.1', current_setting('port'), current_database()); end $$;
+create user mapping for public server s options (user 'postgres');
+create type pt as (x int, t text);
+create type nest as (p pt, a int[]);
+create table rc(id int, k int, q nest, a int[], j jsonb, g int generated always as (id * 2) stored);
+insert into rc values (1, 1, '("(1,a)","{1,2}")', '{1,2,3}', '{"a": 1, "b": 2}'), (2, 2, '("(2,b)",{})', '{4,5}', '{"a": 3}'), (3, null, null, null, null), (4, 1, '(,"{5}")', '{}', '{}');
+create table ra(id int, s text, i int); insert into ra values (1, 'xx', 2), (2, 'yy', 1), (3, 'zz', 1), (4, null, 3);
+analyze rc; analyze ra;
+create foreign table c(id int, k int, q nest, a int[], j jsonb, g int generated always as (id * 2) stored) server s options (table_name 'rc');
+create foreign table ta(id int, s text, i int) server s options (table_name 'ra');
+create foreign table d(id int, k int, q nest, a int[], j jsonb) server s options (table_name 'rc');
+explain (verbose, costs off) update d t1 set q.p.t = t2.s from ta t2 where t1.id = t2.id;
+begin; update c t1 set q.p.t = t2.s from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set a[1] = 7 from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set a[t2.i] = 7 from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set a[t2.i:t2.i+1] = '{8,9}' from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set j['a'] = to_jsonb(t2.s) from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set q.a[t2.i] = 7, q.p.x = t2.i, k = t2.i from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set (q.p.x, a[1], k) = (t2.i, 5, t2.i) from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set (q.p.x, a[t2.i]) = (select 6, 5) from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set (q.p.x, a[1]) = (select x.i, t2.i from ta x where x.id = t1.id) from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+begin; update c t1 set q.p.t = t2.s from ta t2 where t1.id = t2.id returning t1.id, t1.q, t2.s; rollback;
+begin; update c t1 set q.p.t = t2.s from ta t2 where t1.id = t2.id returning old.q, new.q, old.a, new.a; rollback;
+begin; update c t1 set a[1] = 7 from ta t2 where t1.id = t2.id returning old, new; rollback;
+begin; update c t1 set q.p.t = t2.s, a[2] = t3.i from ta t2 join ta t3 on t2.i = t3.i where t1.id = t2.id and t3.id = 3; select * from c order by id; rollback;
+begin; update c t1 set a[1] = t2.i from ta t2 left join ta t3 on t2.i = t3.id, d t4 where t1.id = t2.id and t4.id = t1.id; select * from c order by id; rollback;
+begin; update c t1 set a[1] = 9 from c t2 where t1.id = t2.k; select * from c order by id; rollback;
+begin; update c t1 set a[1] = 9 where id in (select i from ta); select * from c order by id; rollback;
+begin; update c t1 set q.p.t = 'n' where exists (select from ta where ta.id = t1.id and s > 'xx'); select * from c order by id; rollback;
+begin; update c t1 set a[1] = 9, q.p.x = 3 where id < 3; select * from c order by id; rollback;
+begin; update c t1 set a[1] = (random() * 0)::int + 9 where id < 3 returning a, q; select * from c order by id; rollback;
+prepare u(int, text) as update c t1 set a[$1] = 9, q.p.t = $2 from ta t2 where t1.id = t2.id; set plan_cache_mode = force_generic_plan;
+begin; execute u(2, 'pp'); select * from c order by id; rollback;
+-- views
+create view v(i, qq, aa, kk) as select id, q, a, k from d where id < 4;
+create view v2 as select t.* from v t where i > 1 with check option;
+begin; update v t1 set qq.p.t = t2.s from ta t2 where t1.i = t2.id; select * from c order by id; rollback;
+begin; update v set aa[t2.i] = t2.i from ta t2 where v.i = t2.id returning v.*, old.aa; select * from c order by id; rollback;
+begin; update v2 t1 set aa[1] = 7, qq.p.x = 8 from ta t2 where t1.i = t2.id; select * from c order by id; rollback;
+begin; update v2 set aa[1] = 7 where i in (select id from ta); select * from c order by id; rollback;
+-- a row trigger has the whole rows
+create function note() returns trigger language plpgsql as $$ begin raise notice '% % %', tg_when, old, new; return new; end $$;
+create trigger tb before update on d for each row execute function note();
+begin; update d t1 set a[1] = 7 from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+drop trigger tb on d; create trigger ta after update on d for each row execute function note();
+begin; update d t1 set q.p.t = t2.s from ta t2 where t1.id = t2.id; select * from c order by id; rollback;
+drop trigger ta on d;
+-- partitions
+create table p(id int, k int, q nest, a int[], j jsonb) partition by range (id);
+create table rp1 as select id, k, q, a, j from rc where id < 3; create table rp2 as select id, k, q, a, j from rc where id >= 3; analyze rp1; analyze rp2;
+create foreign table p1 partition of p for values from (0) to (3) server s options (table_name 'rp1');
+create foreign table p2 partition of p for values from (3) to (9) server s options (table_name 'rp2');
+begin; update p t1 set q.p.t = t2.s from ta t2 where t1.id = t2.id; select * from p order by id; rollback;
+begin; update p t1 set a[t2.i] = t2.i from ta t2 where t1.id = t2.id returning t1.*, old.a; select * from p order by id; rollback;
+begin; update p t1 set q.p.t = t2.s, a[1] = 0 from ta t2 where t1.id = t2.id and t1.id = 1; select * from p order by id; rollback;
+begin; update p1 t1 set q.p.t = t2.s, a[1] = 0 from ta t2 where t1.id = t2.id; select * from p order by id; rollback;
+-- MERGE
+begin; merge into p t1 using ta t2 on t1.id = t2.id when matched and t2.i > 1 then update set q.p.t = t2.s, a[t2.i] = 7 when matched then update set j['z'] = '1'; select * from p order by id; rollback;
+create table l as select id, k, q, a, j from rc;
+begin; merge into l t1 using ta t2 on t1.id = t2.id when matched then update set q.p.t = t2.s, a[t2.i] = 7; select * from l order by id; rollback;
+begin; merge into v using ta t2 on v.i = t2.id when matched then update set aa[1] = 7; select * from c order by id; rollback;

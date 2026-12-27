@@ -128,10 +128,16 @@ func (o *upsertOp) Schema() optimizer.Schema {
 	return nil
 }
 
-// appendUpsertRetRow evaluates RETURNING expressions against the given row
+// appendUpsertRetRow does what follows a stored row: the check option of a view, where
+// ExecInsert and ExecUpdate check it, and RETURNING. It evaluates RETURNING expressions against the given row
 // (inserted or updated, in target-table column order) and accumulates the
 // result in o.retRows for streaming by Next(). No-op when RETURNING is absent.
 func (o *upsertOp) appendUpsertRetRow(oldRow, row Row) error {
+	if o.plan.ViewCheckQual != nil {
+		if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+			return withFailingRow(o.ctx, err, o.plan.Table.Columns, row)
+		}
+	}
 	if len(o.plan.Returning) == 0 {
 		return nil
 	}

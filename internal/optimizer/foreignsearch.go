@@ -118,6 +118,15 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
 	}
 	AddColumns(fp.LocalQuals, n.Needed)
+	n.InRow = nil
+	for _, r := range c.RowValues() {
+		if n.InRow == nil {
+			n.InRow = make([]bool, len(n.Needed))
+		}
+		for _, i := range r.Columns {
+			n.InRow[i] = true
+		}
+	}
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
@@ -150,14 +159,27 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	return &n, local, nil
 }
 
-// noteFdwError keeps the first error of a wrapper for the end of planning: the
-// callers of the join search take an error for "plan this another way".
+// noteFdwError ends planning with an error of a wrapper, as ereport does in upstream. The
+// callers of the join search take an error for "plan this another way", which would ask
+// the server again, in a transaction that has failed.
 func noteFdwError(cat catalog.Catalog, err error) error {
-	if st := planStateOf(cat); st != nil && err != nil && st.fdwErr == nil {
-		st.fdwErr = err
+	if err != nil && keepPlanError(cat, err) {
+		panic(wrapperFailed{planStateOf(cat).fdwErr})
 	}
 	return err
 }
+
+// keepPlanError keeps an error for the end of planning, if it is the first one.
+func keepPlanError(cat catalog.Catalog, err error) bool {
+	st := planStateOf(cat)
+	if st != nil && st.fdwErr == nil {
+		st.fdwErr = err
+	}
+	return st != nil
+}
+
+// wrapperFailed is the panic of noteFdwError.
+type wrapperFailed struct{ err error }
 
 // joinedColumns are those of the n columns from offset that conditions on several
 // relations read. One of an equivalence class is not in the statement: with

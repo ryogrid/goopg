@@ -792,7 +792,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// values look like (M0146-0053; the compiled twin reads the same
 		// decision from payload[16] bit 2). Ahead of the pg_lsn shape test,
 		// which would otherwise claim an "X/Y"-shaped text value.
-		if isComparisonOpCode(x.Op) && left.Kind == KindString && right.Kind == KindString && comparesByImage(ctx, x.Left, x.Right) {
+		if isComparisonOpCode(x.Op) && needImages(left, right) && comparesByImage(ctx, x.Left, x.Right) {
 			left, right = pairImages(ctx, x.Left, x.Right, left, right)
 		}
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
