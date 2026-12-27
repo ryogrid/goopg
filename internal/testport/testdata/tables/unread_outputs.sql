@@ -25,6 +25,7 @@ select t2.id from a t2 where t2.id in (select t1.z from (select id, id * 1 as z 
 select t2.id from a t2 where exists (select from (select id, id * 1 as z from a offset 0) t2 where t2.z = 7);
 select j.z from (a t2 join (select id, id * 1 as z from a offset 0) t1 on t1.id = t2.id) as j;
 select u.id from a t2 join (select id, id * 1 as z from a offset 0) t1 using (id) as u;
+select t1.id from (select id, 1/(id-7) as x from a offset 0) t1 where 'x' <> 'y' and t1.id > 0;
 -- a column that another subquery hands on is read if its output is
 select 1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 join a t3 on t2.id = t3.id offset 0) t1;
 select 1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 offset 0) t1(q) join c on true;
