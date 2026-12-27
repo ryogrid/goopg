@@ -434,8 +434,8 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 		return 0
 	}
 	col := findColumnByName(tbl, colName)
-	if col == nil {
-		return 0
+	if col == nil || col.Type.Class != 0 {
+		return 0 // a type of the user is not collatable
 	}
 	typOID := catalog.TypeNameToOID(col.Type.Name)
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
@@ -1500,16 +1500,16 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		}
 		return 0
 	}
-	colTypeName := func(colName string) string {
+	colType := func(colName string) catalog.Type {
 		if idx.Table == nil {
-			return ""
+			return catalog.Type{}
 		}
 		for _, col := range idx.Table.Columns {
 			if col.Name == colName {
-				return col.Type.Name
+				return col.Type
 			}
 		}
-		return ""
+		return catalog.Type{}
 	}
 	// indkey: key columns first, then INCLUDE columns (M0122-0006 follow-up
 	// 2 of 2) — mirrors real PG's ExecutorGetIndexAttrBitmap layout. Without
@@ -1544,12 +1544,12 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		if i < len(idx.ColCollations) {
 			explicitCollation = idx.ColCollations[i]
 		}
-		typeName := colTypeName(colName)
+		keyType := colType(colName)
 		exprKey, _, isExpr := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i)
 		if isExpr {
-			typeName = exprKey.Type.Name
+			keyType = exprKey.Type
 		}
-		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, typeName, opclassMethodOID)
+		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, keyType, opclassMethodOID)
 		// An explicit `COLLATE` on the index column wins; otherwise the entry
 		// is the KEY COLUMN'S OWN collation, not InvalidOid. Upstream's
 		// ComputeIndexAttrs (src/backend/catalog/index.c) fills collationIds[]
@@ -1563,8 +1563,8 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		collOID := cat.ResolveIndexColumnCollationOID(explicitCollation)
 		if collOID == 0 {
 			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
-			if isExpr {
-				collOID = userTypeAttrsForOID(catalog.TypeNameToOID(typeName)).TypCollation
+			if isExpr && keyType.Class == 0 {
+				collOID = userTypeAttrsForOID(catalog.TypeNameToOID(keyType.Name)).TypCollation
 			}
 		}
 		if collOID == 0 && idx.OutdatedRow {
@@ -2055,7 +2055,7 @@ func buildUserPGTypeRowForEnum(et *catalog.EnumType) Row {
 		NewIntDatum(int64(typeNamespace(et.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(et.OwnerOrDefault())),        // typowner
 		NewIntDatum(4),                                 // typlen (enum = 4 bytes, like oid)
-		NewBoolDatum(false),                            // typbyval
+		NewBoolDatum(true),                             // typbyval
 		NewStringDatum("e"),                            // typtype = 'e' (enum)
 		NewStringDatum("E"),                            // typcategory = TYPCATEGORY_ENUM
 		NewBoolDatum(false),                            // typispreferred

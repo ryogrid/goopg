@@ -89,6 +89,14 @@ analyze st;
 alter type en rename value 'n38' to 'renamed';
 select most_common_vals, histogram_bounds is null as h from pg_stats where tablename = 'st';
 select attlen, attbyval, attalign, attstorage from pg_attribute where attrelid = 'st'::regclass and attname = 'v';
+-- columns before others go
+create table dc (a en, x int, b en[], c en, y text);
+insert into dc values ('a', 1, '{b,c}', 'c', 'z'), (null, 2, null, 'b', 'y');
+alter table dc drop column a;
+select * from dc;
+alter table dc drop column x, drop column b;
+select * from dc;
+
 -- partitions
 create table l (v en, n int) partition by list (v);
 create table l1 partition of l for values in ('b', 'renamed');
@@ -121,5 +129,36 @@ insert into lo select array_agg((enum_range(null::en))[i * i % 40 + 1]) from gen
 select md5(va::text) as before from lo \gset
 alter type en rename value 'renamed' to 'n38';
 select md5(replace(va::text, 'n38', 'renamed')) = :'before', array_length(va, 1), va[5:9] from lo;
-drop table t, m, st, l, h, lo, f;
+-- DDL in a function
+create type fe as enum ('p', 'q');
+create table ft (v fe, a fe[]);
+insert into ft values ('q', '{q}');
+create function ff() returns setof text language plpgsql as $$
+declare s text;
+begin
+  return query select v::text from ft;
+  begin
+    execute 'alter type fe rename value ''q'' to ''qq''';
+    select v || a::text into s from ft;
+    return next s;
+    raise exception 'x';
+  exception when others then null;
+  end;
+  return query select v || a::text from ft;
+  execute 'alter type fe rename value ''p'' to ''p1''';
+  insert into ft values ('p1', '{q,p1}');
+  return query select v || a::text from ft where v < 'q' or a = '{q}';
+  execute 'drop table ft';
+  execute 'drop type fe';
+  execute 'create type fe as enum (''q'', ''p'')';
+  execute 'create table ft (v fe, a fe[])';
+  execute 'insert into ft values (''q'', ''{q}''), (''p'', ''{p}'')';
+  return query execute 'select v || a::text from ft order by v';
+end $$;
+select * from ff();
+drop function ff;
+drop table ft;
+drop type fe;
+
+drop table t, m, st, l, h, lo, f, dc;
 drop type en, fresh;

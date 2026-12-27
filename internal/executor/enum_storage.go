@@ -41,6 +41,20 @@ func (ctx *Context) enumState(typeName string) *enumState {
 	return s
 }
 
+// forgetEnums follows DDL on types in the statement that it is part of: a function
+// goes on with the new labels, also in the scans it has open.
+func forgetEnums(ctx *Context) {
+	for _, s := range ctx.enumStates {
+		if s != nil {
+			if et, ok := s.im.LookupEnumByOID(s.seen.Load().OID); ok {
+				s.seen.Store(et)
+			}
+		}
+	}
+	clear(ctx.enumStates)
+	clear(ctx.userColTypes)
+}
+
 // value is the label with an OID. After waiting for a lock and in a unique check a
 // statement reads rows newer than itself, which can have a label it does not see:
 // the live state knows it.

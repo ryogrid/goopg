@@ -4,8 +4,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 )
 
@@ -67,7 +70,142 @@ func pgStatValuesBytes(colType catalog.Type, et *catalog.EnumType, vals []string
 			}
 		}
 	}
+	if colType.IsArray {
+		if blob, ok := pgArrayOfArraysBytes(colType, et, vals); ok {
+			return blob
+		}
+	}
 	return pgTextArrayBytes(vals)
+}
+
+// pgArrayOfArraysBytes is an array of the values of an array column (of the enum et
+// or a built-in type).
+func pgArrayOfArraysBytes(colType catalog.Type, et *catalog.EnumType, vals []string) ([]byte, bool) {
+	arrayOID, elemType := catalog.ArrayOIDForBase(catalog.TypeNameToOID(colType.Name)), catalog.Type{Name: colType.Name, IsArray: true}
+	_, _, align, _, ok := arrayElemTypeInfo(colType.Name)
+	if et != nil {
+		arrayOID, elemType.Name, align, ok = et.ArrayOID, "oid", 4, true
+	}
+	if !ok || arrayOID == 0 {
+		return nil, false
+	}
+	var data []byte
+	for _, val := range vals {
+		if et != nil {
+			val, ok = mapArrayElems(val, func(label string) (string, bool) {
+				v := et.ByLabel(label)
+				if v == nil {
+					return "", false
+				}
+				return strconv.FormatUint(uint64(v.OID), 10), true
+			})
+			if !ok {
+				return nil, false
+			}
+		}
+		enc, err := encodeValuePG(elemType, NewStringDatum(val))
+		if err != nil {
+			return nil, false
+		}
+		payload, _, err := decodePhysicalPGVarlena(enc)
+		if err != nil || len(payload) < 12 {
+			return nil, false
+		}
+		for align > 4 && len(data)%align != 0 {
+			data = append(data, 0)
+		}
+		at := len(data)
+		data = binary.LittleEndian.AppendUint32(data, uint32(4+len(payload))<<2)
+		data = append(data, payload...)
+		if et != nil {
+			binary.LittleEndian.PutUint32(data[at+12:], et.OID)
+		} else if back, _, err := decodeArrayValuePG(elemType, data[at:]); err != nil || back.StringValue() != val {
+			return nil, false
+		}
+		for len(data)%4 != 0 {
+			data = append(data, 0)
+		}
+	}
+	blob := singletonArray(arrayOID, data)
+	binary.LittleEndian.PutUint32(blob[16:20], uint32(len(vals)))
+	return blob, true
+}
+
+func isArrayOID(oid uint32) bool {
+	_, ok := catalog.BaseOIDForArray(oid)
+	return ok
+}
+
+// decodeArrayOfArrays reads what pgArrayOfArraysBytes wrote. The elements of a type
+// of the user are the OIDs of labels, see EnumStatLabels.
+func decodeArrayOfArrays(blob []byte) (vals []string, ok bool) {
+	n := int(binary.LittleEndian.Uint32(blob[16:20]))
+	for at := 24; len(vals) < n; {
+		at = (at + 3) &^ 3
+		if at+16 > len(blob) {
+			return nil, false
+		}
+		elem := binary.LittleEndian.Uint32(blob[at+12:])
+		t := catalog.Type{Name: catalog.OIDToTypeName(elem), IsArray: true}
+		if elem >= catalog.FirstUserOID {
+			t.Name = "oid"
+		}
+		if _, _, align, _, _ := arrayElemTypeInfo(t.Name); align > 4 {
+			at = (at + align - 1) &^ (align - 1)
+		}
+		if at+16 > len(blob) {
+			return nil, false
+		}
+		d, size, err := decodeArrayValuePG(t, blob[at:])
+		if err != nil {
+			return nil, false
+		}
+		vals = append(vals, d.StringValue())
+		at += size
+	}
+	return vals, true
+}
+
+// mapArrayElems replaces the elements of an array's text form, or returns false.
+func mapArrayElems(text string, to func(string) (string, bool)) (string, bool) {
+	v, err := array.Parse(text, ',')
+	if err != nil {
+		return "", false
+	}
+	for i := range v.Elems {
+		if e := &v.Elems[i]; !e.Null {
+			t, ok := to(e.Text)
+			if !ok {
+				return "", false
+			}
+			e.Text = t
+		}
+	}
+	return v.Text(','), true
+}
+
+// EnumStatLabels replaces the OIDs in statistics of a column of et or an array of it
+// by the labels. It returns false if one does not exist.
+func EnumStatLabels(et *catalog.EnumType, vals []string) bool {
+	label := func(s string) (string, bool) {
+		oid, err := strconv.ParseUint(s, 10, 32)
+		if v := et.ByOID(uint32(oid)); err == nil && v != nil {
+			return v.Label, true
+		}
+		return "", false
+	}
+	for i, s := range vals {
+		var ok bool
+		if strings.HasSuffix(s, "}") {
+			vals[i], ok = mapArrayElems(s, label)
+		} else {
+			vals[i], ok = label(s)
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // pgEnumArrayBytes is the array of labels, or ok=false if one does not exist.
@@ -108,6 +246,9 @@ func pgTypedArrayBytes(arrType catalog.Type, vals []string) ([]byte, bool) {
 func decodeTypedStatValues(blob []byte) ([]string, bool) {
 	if len(blob) < 24 {
 		return nil, false
+	}
+	if oid := binary.LittleEndian.Uint32(blob[12:16]); oid >= catalog.FirstUserOID || isArrayOID(oid) {
+		return decodeArrayOfArrays(blob)
 	}
 	elem := catalog.OIDToTypeName(binary.LittleEndian.Uint32(blob[12:16]))
 	if _, ok := typedStatValueTypes[elem]; !ok {

@@ -335,6 +335,29 @@ select attlen, attbyval, attalign, attstorage from pg_attribute where attrelid =
       4 | t        | i        | p
 (1 row)
 
+-- columns before others go
+create table dc (a en, x int, b en[], c en, y text);
+CREATE TABLE
+insert into dc values ('a', 1, '{b,c}', 'c', 'z'), (null, 2, null, 'b', 'y');
+INSERT 0 2
+alter table dc drop column a;
+ALTER TABLE
+select * from dc;
+ x |   b   | c | y 
+---+-------+---+---
+ 1 | {b,c} | c | z
+ 2 |       | b | y
+(2 rows)
+
+alter table dc drop column x, drop column b;
+ALTER TABLE
+select * from dc;
+ c | y 
+---+---
+ c | z
+ b | y
+(2 rows)
+
 -- partitions
 create table l (v en, n int) partition by list (v);
 CREATE TABLE
@@ -431,7 +454,55 @@ select md5(replace(va::text, 'n38', 'renamed')) = :'before', array_length(va, 1)
  t        |         5000 | {n16,n5,n32,n17,n40}
 (1 row)
 
-drop table t, m, st, l, h, lo, f;
+-- DDL in a function
+create type fe as enum ('p', 'q');
+CREATE TYPE
+create table ft (v fe, a fe[]);
+CREATE TABLE
+insert into ft values ('q', '{q}');
+INSERT 0 1
+create function ff() returns setof text language plpgsql as $$
+declare s text;
+begin
+  return query select v::text from ft;
+  begin
+    execute 'alter type fe rename value ''q'' to ''qq''';
+    select v || a::text into s from ft;
+    return next s;
+    raise exception 'x';
+  exception when others then null;
+  end;
+  return query select v || a::text from ft;
+  execute 'alter type fe rename value ''p'' to ''p1''';
+  insert into ft values ('p1', '{q,p1}');
+  return query select v || a::text from ft where v < 'q' or a = '{q}';
+  execute 'drop table ft';
+  execute 'drop type fe';
+  execute 'create type fe as enum (''q'', ''p'')';
+  execute 'create table ft (v fe, a fe[])';
+  execute 'insert into ft values (''q'', ''{q}''), (''p'', ''{p}'')';
+  return query execute 'select v || a::text from ft order by v';
+end $$;
+CREATE FUNCTION
+select * from ff();
+    ff    
+----------
+ q
+ qq{qq}
+ q{q}
+ q{q}
+ p1{q,p1}
+ q{q}
+ p{p}
+(7 rows)
+
+drop function ff;
+DROP FUNCTION
+drop table ft;
+DROP TABLE
+drop type fe;
+DROP TYPE
+drop table t, m, st, l, h, lo, f, dc;
 DROP TABLE
 drop type en, fresh;
 DROP TYPE

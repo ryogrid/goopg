@@ -40,14 +40,29 @@ func TestTypedStatValuesRoundTrip(t *testing.T) {
 		{"money", catalog.OIDText, []string{"$42.00", "-$1,234.50"}, []string{"$0.00", "$123.75", "$1,248.75"}},
 		{"name", 19, []string{"pg_class", "a name, with comma"}, []string{"abc", "pg_proc", "zz"}},
 	}
+	for _, a := range []struct {
+		typ  string
+		oid  uint32
+		mcv  []string
+		hist []string
+	}{
+		{"int4", 1007, []string{"{1,2}", "{}", "{NULL,3}"}, []string{"{0}", "{5,6,7}"}},
+		{"int8", 1016, []string{"{1}", "{2,3}"}, []string{"{-1,NULL}", "{9}", "{10,11}"}},
+		{"text", 1009, []string{`{a,"b c"}`, `{NULL,"null",""}`}, []string{"{{a,b},{c,d}}", "{x}"}},
+		{"numeric", 1231, []string{"{1.50}"}, []string{"{0,2.25}", "{7}"}},
+	} {
+		a.typ += "[]"
+		cases = append(cases, a)
+	}
 	cols := pgStatisticColumnsPG18()
 	for _, tc := range cases {
 		t.Run(tc.typ, func(t *testing.T) {
+			typ := catalog.Type{Name: strings.TrimSuffix(tc.typ, "[]"), IsArray: strings.HasSuffix(tc.typ, "[]")}
 			cs := catalog.ColumnStats{NDistinct: 10, Histogram: tc.hist}
 			for _, v := range tc.mcv {
 				cs.MCV = append(cs.MCV, catalog.MCVEntry{Value: v, Frequency: 0.1})
 			}
-			row := buildUserPGStatisticRowTyped(42, 1, catalog.Type{Name: tc.typ}, nil, cs)
+			row := buildUserPGStatisticRowTyped(42, 1, typ, nil, cs)
 			for _, idx := range []int{26, 27} { // stavalues1, stavalues2
 				blob := row[idx].BytesValue()
 				if nd := binary.LittleEndian.Uint32(blob[4:8]); nd != 1 {

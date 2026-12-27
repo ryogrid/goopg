@@ -689,7 +689,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 			}
 		}
 		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" &&
-			ctx.Catalog.ResolveIndexColumnOpclassOID(idx.ColOpClasses[i], typ, catalog.AccessMethodOIDByName(idx.Method)) >= catalog.FirstUserOID {
+			ctx.Catalog.ResolveIndexColumnOpclassOID(idx.ColOpClasses[i], col.Type, catalog.AccessMethodOIDByName(idx.Method)) >= catalog.FirstUserOID {
 			return false
 		}
 		coll := col.Collation

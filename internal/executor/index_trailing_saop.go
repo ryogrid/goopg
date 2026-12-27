@@ -51,9 +51,9 @@ func predAdmits(ctx *Context, pred optimizer.Expr, row Row) (bool, error) {
 }
 
 // indexKeyDecodable reports whether every key column of idx decodes back to
-// its value from an index entry (indexOnlyScanOp.indexKeyIsDecodable's rule:
-// interval's lossy key span cannot, and the blob format renders only some
-// types as their heap text).
+// its value from an index entry. PostgreSQL's format has the value; of the blob
+// format interval's lossy key span cannot, and only some types come out as their
+// heap text.
 func indexKeyDecodable(ctx *Context, tbl *catalog.Table, idx *catalog.Index) bool {
 	if idx == nil || ctx == nil || ctx.Catalog == nil {
 		return true
@@ -64,10 +64,7 @@ func indexKeyDecodable(ctx *Context, tbl *catalog.Table, idx *catalog.Index) boo
 		if !ok {
 			continue // the decode path reports this one itself
 		}
-		if !indexKeyColumnIsDecodable(*col) {
-			return false
-		}
-		if blobKey && !indexKeyColumnRendersHeapText(*col) {
+		if blobKey && !(indexKeyColumnIsDecodable(*col) && indexKeyColumnRendersHeapText(*col)) {
 			return false
 		}
 	}
@@ -113,20 +110,21 @@ func newIndexColumnCheck(ctx *Context, tbl *catalog.Table, idx *catalog.Index, p
 	if pos < 0 || pos >= len(idx.Columns) {
 		return nil, fmt.Errorf("index column %d out of range on index %q", pos, idx.Name)
 	}
+	desc := ctx.pgIndexKeyDesc(idx)
 	blob := make([]catalog.Column, 0, pos+1)
 	for i := 0; i <= pos; i++ {
 		col, ok := indexKeyColumnAt(ctx, tbl, idx, i)
 		if !ok {
 			return nil, fmt.Errorf("index column %q not on the table", idx.Columns[i])
 		}
-		if !indexKeyColumnIsDecodable(*col) {
+		if desc == nil && !indexKeyColumnIsDecodable(*col) {
 			return nil, fmt.Errorf("key check over an undecodable key column %q of index %q", col.Name, idx.Name)
 		}
 		blob = append(blob, *col)
 	}
 	c := &trailingKeyCheck{ctx: ctx, row: make(Row, 1), pos: pos, style: arrayOutputStyle(ctx)}
 	c.pred = build(&optimizer.ColumnRef{Index: 0, Name: blob[pos].Name, Type: blob[pos].Type})
-	if desc := ctx.pgIndexKeyDesc(idx); desc != nil {
+	if desc != nil {
 		c.desc, c.cols = desc, pgIndexKeyColumns(ctx.inMemory(), idx)
 		n := desc.NKeyAtts()
 		c.imgs, c.nulls, c.vals = make([][]byte, n), make([]bool, n), make([]Datum, n)

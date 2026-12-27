@@ -367,6 +367,7 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 		}()
 	}
 	defer forgetDomains(o.ctx)
+	defer forgetEnums(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if slot, err = o.execute(); err != nil {
 		err = planErrorAsExec(err)
@@ -14384,9 +14385,9 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		if opName == "" {
 			continue
 		}
-		var typeName string
+		var typ catalog.Type
 		if i < len(cols) && cols[i] != nil {
-			typeName = cols[i].Type.Name
+			typ = cols[i].Type
 		} else if i < len(colExprs) && colExprs[i] != nil {
 			// An expression key's opclass is checked against the
 			// expression's type (ComputeIndexAttrs uses exprType), so
@@ -14394,13 +14395,13 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			// M0148-0001c3a8.
 			if pe, rerr := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
-					typeName = rt.Name
+					typ = rt
 				}
 			}
 		}
 		methodOID := catalog.AccessMethodOIDByName(idx.Method)
-		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typeName, methodOID); named != 0 &&
-			named == o.ctx.Catalog.ResolveIndexColumnOpclassOID("", typeName, methodOID) {
+		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typ, methodOID); named != 0 &&
+			named == o.ctx.Catalog.ResolveIndexColumnOpclassOID("", typ, methodOID) {
 			idx.ColOpClasses[i] = ""
 		}
 	}

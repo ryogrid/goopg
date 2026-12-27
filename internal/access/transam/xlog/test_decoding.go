@@ -339,7 +339,8 @@ func printLiteral(b *strings.Builder, t catalog.Type, s string) {
 // of a built-in type ("integer", "character varying", "text[]"), the
 // type name otherwise.
 func formatTypeBe(t catalog.Type) string {
-	if oid := pgoColumnTypeOID(t); oid != 0 {
+	// A type of the user has no OID by name, which reads as text.
+	if oid := pgoColumnTypeOID(t); oid != 0 && t.Class == 0 {
 		if n, ok := catalog.BuiltinFormatTypeName(oid); ok {
 			return n
 		}

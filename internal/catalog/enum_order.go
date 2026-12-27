@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/binary"
 	"slices"
-	"strconv"
 	"sync/atomic"
 )
 
@@ -107,23 +106,10 @@ func (e *EnumComparator) CompareImages(a, b []byte) int {
 	return e.Compare(binary.LittleEndian.Uint32(a), binary.LittleEndian.Uint32(b))
 }
 
-// NameLabels replaces the OIDs in vals by the labels. It returns false if one does
-// not exist.
-func (et *EnumType) NameLabels(vals []string) bool {
-	for i, s := range vals {
-		oid, err := strconv.ParseUint(s, 10, 32)
-		v := et.ByOID(uint32(oid))
-		if err != nil || v == nil {
-			return false
-		}
-		vals[i] = v.Label
-	}
-	return true
-}
-
 // RenameLabelInStats follows a new name of a label of et in the statistics, which
-// have the labels in memory. replaced is called with what undoes each change.
-func (c *InMemory) RenameLabelInStats(et *EnumType, from, to string, replaced func(undo func())) {
+// have the labels in memory. inArray replaces it in the text of an array, replaced is
+// called with what undoes each change.
+func (c *InMemory) RenameLabelInStats(et *EnumType, from, to string, inArray func(string) string, replaced func(undo func())) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	follow := func(t *Table) {
@@ -137,20 +123,28 @@ func (c *InMemory) RenameLabelInStats(et *EnumType, from, to string, replaced fu
 			*cols = slices.Clone(*cols)
 			for i := range min(len(*cols), len(t.Columns)) {
 				ty := &t.Columns[i].Type
-				if ty.Class != ClassEnum || ty.IsArray || c.enumOfTypeLocked(ty, et.DBOid) != et {
+				if ty.Class != ClassEnum || c.enumOfTypeLocked(ty, et.DBOid) != et {
 					continue
 				}
 				cs := &(*cols)[i]
+				renamed := func(s string) string {
+					switch {
+					case ty.IsArray:
+						s, old := inArray(s), s
+						changed = changed || s != old
+						return s
+					case s == from:
+						changed = true
+						return to
+					}
+					return s
+				}
 				cs.MCV, cs.Histogram = slices.Clone(cs.MCV), slices.Clone(cs.Histogram)
 				for j := range cs.MCV {
-					if cs.MCV[j].Value == from {
-						cs.MCV[j].Value, changed = to, true
-					}
+					cs.MCV[j].Value = renamed(cs.MCV[j].Value)
 				}
 				for j := range cs.Histogram {
-					if cs.Histogram[j] == from {
-						cs.Histogram[j], changed = to, true
-					}
+					cs.Histogram[j] = renamed(cs.Histogram[j])
 				}
 			}
 		}

@@ -281,6 +281,14 @@ func (ctx *Context) decodeHeapTupleInto(dst Row, cols []catalog.Column, tuple st
 
 // decodeValue decodes one stored value of a column of a user's table.
 func (ctx *Context) decodeValue(t catalog.Type, data []byte, st array.OutputStyle) (Datum, error) {
+	if t.Class == catalog.ClassEnum {
+		s := ctx.enumState(t.Name)
+		if s == nil {
+			return NullDatum, unresolvedType(t.Name)
+		}
+		d, _, err := s.decode(&t, data, st)
+		return d, err
+	}
 	cols, row := []catalog.Column{{Type: t}}, Row{NullDatum}
 	var info []colTypeInfo
 	if t.Class != 0 {

@@ -2918,6 +2918,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
 	}
 
+	if err := checkUserTypeFormats(abs, cat, !standby && !recovery); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+
 	if have := readGoopgFeatures(abs); !standby && !recovery && (!have[multiXactWALFeature] || !have[ctidHalvesFeature]) {
 		var err error
 		if !have[ctidHalvesFeature] && len(txnMgr.PreparedXacts()) > 0 {
@@ -4653,7 +4660,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				emptied[tbl] = true
 				classOID = 0
 			}
-			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, methodOID))
+			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type, methodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit
 			// COLLATE" — it now carries the key column's own collation for
 			// every collatable key, because a real PG 18.3 cannot compare an
@@ -5018,7 +5025,10 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 func columnStatsOf(cat *catalog.InMemory, sr catalog.PGStatisticRow) catalog.ColumnStats {
 	if sr.EnumOID != 0 {
 		et := cat.LiveEnum(sr.EnumOID)
-		if et == nil || !et.NameLabels(sr.MCVValues) || !et.NameLabels(sr.HistBounds) {
+		if et == nil {
+			et, _ = cat.LookupEnumByArrayOID(sr.EnumOID)
+		}
+		if et == nil || !executor.EnumStatLabels(et, sr.MCVValues) || !executor.EnumStatLabels(et, sr.HistBounds) {
 			sr.MCVValues, sr.HistBounds = nil, nil
 		}
 	}

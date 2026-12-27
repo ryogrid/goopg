@@ -3062,7 +3062,7 @@ type Catalog interface {
 	// VirtualRows renderer and the heap-row renderer (buildUserPGIndexRow,
 	// internal/executor/pg18_user_catalog_rows.go) so both agree. M0122-0007
 	// follow-up.
-	ResolveIndexColumnOpclassOID(explicitName, typeName string, methodOID uint32) uint32
+	ResolveIndexColumnOpclassOID(explicitName string, t Type, methodOID uint32) uint32
 	// ResolveIndexColumnCollationOID resolves an index key column's
 	// pg_collation OID for pg_index.indcollation rendering, for the same
 	// live/heap-row sharing reason as ResolveIndexColumnOpclassOID.
@@ -3071,7 +3071,7 @@ type Catalog interface {
 	// ResolveIndexColumnOpclassName reverse-resolves a decoded indclass OID
 	// back to a ColOpClasses[i] name string, for checkpointed-restart
 	// recovery (loadUserIndexesFromHeap). M0122-0006 follow-up 3.
-	ResolveIndexColumnOpclassName(oid uint32, typeName string, methodOID uint32) string
+	ResolveIndexColumnOpclassName(oid uint32, t Type, methodOID uint32) string
 	// ResolveIndexColumnCollationName reverse-resolves a decoded
 	// indcollation OID back to a ColCollations[i] name string, the
 	// collation-side sibling of ResolveIndexColumnOpclassName. M0122-0006
@@ -8733,19 +8733,20 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 		}
 		classOIDs := make([]string, len(idx.Columns))
 		for i, col := range idx.Columns {
-			var explicit, typeName string
+			var explicit string
+			var typ Type
 			if i < len(idx.ColOpClasses) {
 				explicit = idx.ColOpClasses[i]
 			}
 			if col != "" {
 				for _, tc := range idx.Table.Columns {
 					if tc.Name == col {
-						typeName = tc.Type.Name
+						typ = tc.Type
 						break
 					}
 				}
 			}
-			classOIDs[i] = fmt.Sprintf("%d", c.ResolveIndexColumnOpclassOID(explicit, typeName, opclassMethodOID))
+			classOIDs[i] = fmt.Sprintf("%d", c.ResolveIndexColumnOpclassOID(explicit, typ, opclassMethodOID))
 		}
 		indclass := strings.Join(classOIDs, " ")
 		boolStr := func(b bool) string {
@@ -22935,16 +22936,32 @@ func (c *InMemory) resolveColumnOpclassOID(name string, methodOID uint32) uint32
 // internal/executor/pg18_user_catalog_rows.go, used for restart recovery and
 // a real PG standby's direct heap scan) share one resolution path instead of
 // two that could silently diverge. M0122-0007 follow-up.
-func (c *InMemory) ResolveIndexColumnOpclassOID(explicitName, typeName string, methodOID uint32) uint32 {
+func (c *InMemory) ResolveIndexColumnOpclassOID(explicitName string, t Type, methodOID uint32) uint32 {
 	if explicitName != "" {
 		if oid := c.resolveColumnOpclassOID(explicitName, methodOID); oid != 0 {
 			return oid
 		}
 	}
-	if name, ok := defaultColumnOpclassNameForType(typeName); ok {
-		return builtinColumnOpclassOIDs[name]
+	return defaultColumnOpclass(t, methodOID)
+}
+
+// defaultColumnOpclass is the class of an index column of type t without an
+// explicit one, or 0.
+func defaultColumnOpclass(t Type, methodOID uint32) uint32 {
+	const enumHashOps, arrayHashOps = 10070, 10001
+	hash := methodOID == AccessMethodOIDByName("hash")
+	switch {
+	case t.IsArray && hash:
+		return arrayHashOps
+	case t.IsArray:
+		return builtinColumnOpclassOIDs["array_ops"]
+	case t.Class == ClassEnum && hash:
+		return enumHashOps
+	case t.Class == ClassEnum:
+		return builtinColumnOpclassOIDs["enum_ops"]
 	}
-	return 0
+	name, _ := defaultColumnOpclassNameForType(t.Name)
+	return builtinColumnOpclassOIDs[name]
 }
 
 // ResolveIndexColumnCollationOID resolves the pg_collation OID for one index
@@ -23002,11 +23019,11 @@ func builtinCollationNameByOID(oid uint32) (string, bool) {
 // explicit name for that case (so an empty string round-trips exactly) and
 // matching real PostgreSQL's own indclass-vs-default comparison in
 // ruleutils.c's pg_get_indexdef_worker. M0122-0006 follow-up 3.
-func (c *InMemory) ResolveIndexColumnOpclassName(oid uint32, typeName string, methodOID uint32) string {
+func (c *InMemory) ResolveIndexColumnOpclassName(oid uint32, t Type, methodOID uint32) string {
 	if oid == 0 {
 		return ""
 	}
-	if defName, ok := defaultColumnOpclassNameForType(typeName); ok && builtinColumnOpclassOIDs[defName] == oid {
+	if defaultColumnOpclass(t, methodOID) == oid {
 		return ""
 	}
 	for _, uoc := range c.ListUserOperatorClasses() {

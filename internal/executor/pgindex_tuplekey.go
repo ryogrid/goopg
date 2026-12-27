@@ -10,7 +10,6 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
-	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // ---------------------------------------------------------------------------
@@ -374,8 +373,8 @@ func pgIndexTupleKeyDatumsInto(ctx *Context, desc *nbtree.PGIndexKeyDesc, cols [
 		}
 		var d Datum
 		var decErr error
-		if cols[i].Type.Class != 0 {
-			d, decErr = ctx.decodeValue(cols[i].Type, images[i], array.DefaultOutputStyle())
+		if cols[i].Type.Class != 0 || cols[i].Type.IsArray {
+			d, decErr = ctx.decodeValue(cols[i].Type, images[i], arrayOutputStyle(ctx))
 		} else {
 			d, _, decErr = decodePhysicalPGValueMctx(cols[i].Type, images[i], nil)
 		}

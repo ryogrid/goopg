@@ -194,9 +194,9 @@ Until then `RENAME VALUE` of an enum that is the subtype of a range used in a co
 
 ## 8. Directories of older versions
 
-Not supported. A data directory that has columns, indexes or statistics of a user's enum, composite or (part C) any range type, made before these commits, is read wrongly by
-the new version. There is no conversion, no check and no message. Dump the data with the old version and load it into a new directory. Directories without
-such columns, the TPC-H and TPC-DS ones included, are not affected.
+Not supported, and there is no conversion. `goopg_features` of a new directory has the line `enum-oids`. The server refuses a directory without that line if
+an enum type exists in one of its databases (`checkUserTypeFormats`, `database files are incompatible with server`, with the hint to dump and load); otherwise it adds the line.
+Directories without enum types, the TPC-H and TPC-DS ones included, go on working. A directory that PostgreSQL made gets the line when it is adopted. Parts B and C get lines of their own.
 
 ## 9. What must not get worse
 
@@ -215,7 +215,7 @@ Plans can change for tables with enum columns, by smaller tables and right histo
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 5 are done.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 6 are done.
 
 1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
 2. Immutable `EnumType`; even and odd OIDs.
@@ -224,7 +224,14 @@ Each step is a commit that passes all tests. Steps 1 to 5 are right without the 
 4. `KindEnum` where values of an enum are compared for order without a scan. Done: elements, fields, casts, PL/pgSQL variables and record fields, and the functions of enum.c by their OID.
 5. `Class` in `catalog.Type`; decoders of a user's table take the resolved types; measurements of section 9.
 6. **A**, one commit, as a mixture reads wrongly: the OID in heap, arrays, missing values and `pg_statistic`; labels in `ColumnDef`; index format with comparators and
-   `PGOrdered`; hash and range keys of partitions.
+   `PGOrdered`; hash and range keys of partitions. What came out differently:
+   - The comparator beside an enum that makes byte keys is the one of the present format of that column. An index stays in the byte format, with the order of the labels inside, if
+     no key is an enum or an array of one (a composite with an enum attribute), or if an expression beside an enum has no known type; the latter is not refused.
+   - A hash index with an enum has the tuple format too, but is not published: PostgreSQL would look for hash pages.
+   - `RENAME VALUE` renames the labels in the loaded statistics; they are not dropped. The `stavalues` of an array column are an array of arrays (`_int4` in the header), for built-in elements
+     too: PostgreSQL crashed on the texts that were there. For a composite column they are still texts.
+   - `pg_index.indcollation` of a key of a user's type is 0 and `indclass` is `enum_ops` or `array_ops`; with the values before PostgreSQL used no such index, or refused the table.
+   - BRIN on an enum is still accepted (without storage).
 7. **B:** dropped attributes and refusals, then format and index comparator.
 8. **C:** ranges.
 
@@ -241,3 +248,4 @@ across a rename.
 
 - Between A and B an enum inside a composite is still a label in a text; a rename stays wrong there, and in a range until C.
 - Sorting across a renumbering within one statement (section 3).
+- A PL/pgSQL variable, and a cursor that is open, show the old label after `RENAME VALUE` in the same transaction; the scans of the function that renames follow it.
