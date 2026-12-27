@@ -293,7 +293,9 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 			rows   *materialBuffer
 			srfErr error
 		)
-		if strings.EqualFold(usc.Routine.Language, "internal") {
+		if usc.Routine.OID == 0 && optimizer.IsPopulateRecordFunc(usc.Routine.Name) {
+			vals, srfErr = populateRecordValues(ctx, usc.Routine.Name, usc.Args[0], args)
+		} else if strings.EqualFold(usc.Routine.Language, "internal") {
 			vals, srfErr = builtinSRFSetofValues(usc.Routine.Name, args, ctx)
 		} else if strings.EqualFold(usc.Routine.Language, "c") {
 			var rows []Row

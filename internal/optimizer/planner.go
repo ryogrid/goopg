@@ -8018,6 +8018,9 @@ func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
 		return nil
 	}
 	name := strings.ToLower(fc.Name.Name)
+	if IsPopulateRecordFunc(name) && strings.HasSuffix(name, "set") && len(fc.Args) >= 2 {
+		return catalog.BuiltinSRFRoutine(name) // the arguments give its type
+	}
 	spec, ok := builtinSRFSpecs[name]
 	if !ok || len(fc.Args) < spec.minArgs || len(fc.Args) > spec.maxArgs {
 		return nil
@@ -8245,6 +8248,16 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					return nil, err
 				}
 			}
+			if IsPopulateRecordFunc(r.Name) {
+				err := coerceSetFuncArgs(cat, r.Name, args, fc.Pos())
+				if err == nil {
+					args, err = populateRecordArgs(cat, r.Name, args)
+				}
+				if err != nil {
+					return nil, err
+				}
+				r = populateRecordRoutine(r.Name, args)
+			}
 			userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: args, routine: r})
 			continue
 		}
@@ -8299,6 +8312,8 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		switch {
 		case r != nil && expandsAsUserSRF(r):
 			return r
+		case r == nil && IsPopulateRecordFunc(fc.Name) && strings.HasSuffix(strings.ToLower(fc.Name), "set"):
+			return populateRecordRoutine(fc.Name, fc.Args)
 		case r == nil && IsBuiltinSRF(fc.Name):
 			return catalog.BuiltinSRFRoutine(fc.Name)
 		}
@@ -12440,7 +12455,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return nil, err
 		}
 		regconfigArg(fc)
-		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
+		if err := jsonFunctionArgs(agg.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -12734,7 +12749,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return nil, err
 		}
 		regconfigArg(fc)
-		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
+		if err := jsonFunctionArgs(win.input.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -18647,6 +18662,11 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "tsquery"}
 		case "numnode", "tsquery_cmp", "tsvector_cmp":
 			return catalog.Type{Name: "int4"}
+		case "json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset":
+			if len(x.Args) > 0 {
+				return exprType(x.Args[0])
+			}
+			return catalog.Type{Name: "record"}
 		case "tsvector_to_array", "ts_lexize":
 			return catalog.Type{Name: "text[]"}
 		case "tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
@@ -20750,7 +20770,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		regconfigArg(fc)
-		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
+		if err := jsonFunctionArgs(ctx.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
 		return fc, nil

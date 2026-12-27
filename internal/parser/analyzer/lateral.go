@@ -106,6 +106,24 @@ func (s *scope) joinSiblings() {
 	}
 }
 
+// LateralCatalog tells RangeFunction which relations the arguments of the function can
+// name: they decide what a polymorphic function returns.
+type LateralCatalog struct {
+	catalog.Catalog
+	Tables  []*catalog.Table
+	Aliases []string
+}
+
+func (c *LateralCatalog) Unwrap() catalog.Catalog { return c.Catalog }
+
+func besideFunction(cat catalog.Catalog, rels []scopeRel) catalog.Catalog {
+	out := &LateralCatalog{Catalog: cat}
+	for _, r := range rels {
+		out.Tables, out.Aliases = append(out.Tables, r.table), append(out.Aliases, r.alias)
+	}
+	return out
+}
+
 // fromItemRels are the relations of an item in FROM of the query level ctx.
 // left are the relations left of it, which it reads if it is LATERAL, except that
 // bar keeps it from those from first on: they are of the same join.
@@ -143,6 +161,11 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		beside.joinSiblings()
 		if err := checkFunctionItem(rv.TableFunc, beside); err != nil {
 			return nil, err
+		}
+		if rv.TableFunc != nil && len(beside.rels) > 0 {
+			c := *ctx
+			c.cat = besideFunction(ctx.cat, beside.rels)
+			ctx = &c
 		}
 		if err := checkColumnDefinitions(ctx.cat, rv); err != nil {
 			return nil, err

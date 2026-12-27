@@ -13594,6 +13594,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, err
 		}
 		return NewIntDatum(int64(oid)), nil
+	case "json_populate_record", "jsonb_populate_record":
+		return evalPopulateRecord(name, x, slot, ctx)
+	case "json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset":
+		return NullDatum, undeterminedRowType(name)
 	case "ts_lexize", "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
 		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
 		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",
