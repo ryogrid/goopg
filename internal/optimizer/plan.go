@@ -3845,7 +3845,8 @@ type MergeWhenClause struct {
 	// UPDATE: parallel to target columns (nil = keep existing).
 	UpdateSet []Expr
 
-	// INSERT: InsertExprs are evaluated against the source row at runtime.
+	// INSERT: InsertExprs are evaluated at runtime, as Condition, against the row of
+	// target and source; that of the target is NULL.
 	// InsertColIdx maps them to target column ordinals (same length). The
 	// planner appends resolved DEFAULT expressions for DEFAULT markers and
 	// omitted columns; a column missing from InsertColIdx is filled by the
@@ -3864,7 +3865,11 @@ type Merge struct {
 	pos             int
 	Target          *catalog.Table
 	Only            bool // MERGE INTO ONLY
-	Source          Node // USING clause scan
+	Source          Node // USING clause scan, or with Tree the join of target and source
+	Tree            *ModifyTree
+	// SourceMarks are the columns of the join of which one is not NULL if it has a row of
+	// the source. nil if each row has one.
+	SourceMarks []int
 	// A target that a view names: what its row has to meet to be one, and the
 	// view's check of a new row. TargetRows is set if Target is a view with
 	// INSTEAD OF triggers.

@@ -9,7 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// ModifyTree describes the target of an UPDATE or DELETE: a table, with its
+// ModifyTree describes the target of an UPDATE, DELETE or MERGE: a table, with its
 // partitions or inheritance children. The child of the statement's node
 // is one plan, with an Append of the members where a plain table has its scan. A
 // row of it has the new values of SetColumns, then what RETURNING reads of other
@@ -62,6 +62,8 @@ func modifyTreeAt(n Node) *ModifyTree {
 	case *Update:
 		return x.Tree
 	case *Delete:
+		return x.Tree
+	case *Merge:
 		return x.Tree
 	}
 	return nil
@@ -185,6 +187,9 @@ func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps
 	for _, leaf := range treeLeaves(child, tree.Ctid) {
 		m := ModifyMember{Table: ScanTable(leaf), Scan: leaf}
 		if fs, ok := leaf.(*ForeignScan); ok {
+			if op == foreignMerge {
+				return nil, nil, nil, mergeUnsupported(fs.Table)
+			}
 			tbl := members[fs.Table.OID]
 			if tbl == nil {
 				return nil, nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: fmt.Sprintf("foreign table \"%s\" is not a target", fs.Table.Name)}

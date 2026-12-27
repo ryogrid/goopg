@@ -117,6 +117,9 @@ func LevelInitPlansOf(n Node) []SublinkRef {
 	case *Delete:
 		modified = x.Child
 	case *Merge:
+		if x.Tree != nil {
+			modified = x.Source
+		}
 	default:
 		if top, ok := n.(initPlanCharger); !ok || !top.isQueryLevelTop() {
 			return nil

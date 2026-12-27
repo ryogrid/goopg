@@ -20,6 +20,7 @@ const (
 	ForeignInsert
 	ForeignUpdate
 	ForeignDelete
+	foreignMerge // of a ModifyTree only: MERGE changes no foreign table
 )
 
 // FdwModifyPlanRoutine holds the planning callbacks for modifying foreign
@@ -130,7 +131,7 @@ func HasRowTrigger(tbl *catalog.Table, timing catalog.TriggerTiming, event strin
 }
 
 func (op ForeignOp) event() string {
-	return [...]string{"select", "insert", "update", "delete"}[op]
+	return [...]string{"select", "insert", "update", "delete", "merge"}[op]
 }
 
 // newForeignTarget returns the description of the target of a data-modifying
@@ -273,6 +274,7 @@ type foreignChange struct {
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
+	merge     *mergeJoin
 	cursor    string // of WHERE CURRENT OF
 	views     int    // see foreignRTable
 
@@ -302,7 +304,7 @@ func (c *foreignChange) computedByScan(s *parser.SelectStmt) *parser.SelectStmt 
 		return s
 	}
 	set := *s
-	set.Targets = s.Targets[:len(c.set)]
+	set.Targets = s.Targets[:c.computed()]
 	return &set
 }
 
@@ -326,6 +328,7 @@ type foreignChangeInput struct {
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
+	merge     *mergeJoin
 	cursor    string // of WHERE CURRENT OF
 
 	dmlTarget
@@ -340,7 +343,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	}
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: in.target.Alias, explicit: in.target.Alias != "",
-		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor, views: len(in.chain)}
+		viewQual: in.qual, checkQual: in.check, set: in.set, merge: in.merge, returning: in.returning, options: in.options, cursor: in.cursor, views: len(in.chain)}
 	if ch.alias == "" {
 		ch.alias = t.Table.Name
 		if t.View != nil {
@@ -368,6 +371,9 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		}
 		s.FromExprs = append(s.FromExprs, fe)
 	}
+	if in.merge != nil {
+		in.merge.join(s)
+	}
 	s.Where = in.where
 	// These only tell the planner which columns are read.
 	if t.tree != nil {
@@ -377,6 +383,9 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	}
 	for _, a := range in.set {
 		s.Targets = append(s.Targets, parser.ResTarget{Expr: a.Expr})
+	}
+	if in.merge != nil {
+		s.Targets = append(s.Targets, in.merge.reads()...)
 	}
 	if t.tree == nil {
 		s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewColumnRef(in.pos, []string{ch.scanAlias, "ctid"})})
@@ -473,7 +482,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 // needOfOthers is what the statement reads of the relations besides the target.
 func (ch *foreignChange) needOfOthers(ctx *resolveContext) *foreignNeed {
 	s := *ch.stmt
-	s.Targets = s.Targets[:len(ch.set)]
+	s.Targets = s.Targets[:ch.computed()]
 	n := len(statementNeed(&s, ctx).refs.seq)
 	s.Targets = slices.Concat(s.Targets, ch.stmt.Targets[len(ch.stmt.Targets)-len(ch.returning):])
 	need := statementNeed(&s, ctx)
@@ -482,6 +491,14 @@ func (ch *foreignChange) needOfOthers(ctx *resolveContext) *foreignNeed {
 		need.returned = n + 1
 	}
 	return need
+}
+
+// computed is the number of targets of the subplan's statement for what it computes.
+func (ch *foreignChange) computed() int {
+	if ch.merge != nil {
+		return len(ch.stmt.Targets) - len(ch.returning)
+	}
+	return len(ch.set)
 }
 
 // assigned are the columns of the SET list, unresolved.
@@ -577,6 +594,9 @@ func (ch *foreignChange) misplaced(agg, window bool) error {
 
 // targets resolves what the subplan returns, and the RETURNING list.
 func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope *rtableScope) ([]Expr, Schema, error) {
+	if ch.merge != nil {
+		return ch.merge.targets(ch, ctx, cat)
+	}
 	t := ch.target
 	table := t.Table
 	if ch.proxy != nil {
