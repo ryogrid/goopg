@@ -3240,11 +3240,14 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		}
 		cat := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
 		src, dst := cat.TypeOID(from), cat.TypeOID(typ)
-		if src == 0 || dst == 0 {
+		if src == 0 || dst == 0 || src == dst {
 			return v, nil
 		}
 		path, _ := cat.FindCoercionPathway(dst, src, parsefunc.CoerceAssignment)
 		switch {
+		case path == parsefunc.PathArrayCoerce && src == catalog.OIDArrayBpChar && from.IsArray && typ.IsArray: // drops the blanks
+			from = catalog.Type{Name: "bpchar"}
+			return castArrayElems(ctx, v.StringValue(), from, typ.Name)
 		case path == parsefunc.PathArrayCoerce && !isTextTypeName(fromName),
 			path != parsefunc.PathNone && path != parsefunc.PathArrayCoerce && v.Kind != KindString:
 			return v, nil
@@ -3258,7 +3261,7 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		case name == "cidr" && fromName == "inet":
 			return inetToCidr(v.StringValue())
 		default:
-			return evalCastTyped(v, typ.Name, from.Name, 0, ctx)
+			return evalCastTyped(v, valueTypeName(typ), from.Name, 0, ctx)
 		}
 	}
 	if bit, varbit := isBitSourceType(name); (bit || varbit) && !typ.IsArray {
@@ -3755,7 +3758,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, row, false), nil
 							}
 							if typ.IsArray {
-								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, valueTypeName(typ), false), nil
 							}
 							if _, ok := elemInput(nil, typ.Name, fieldVal); ok || floatDecimalDigits(typ.Name) != 0 {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
@@ -4178,11 +4181,7 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	if isTextTypeName(typ.Name) && !typ.IsArray {
 		return asText, nil
 	}
-	target := typ.Name
-	if typ.IsArray {
-		target += "[]"
-	}
-	return evalCast(asText, target, 0, ctx)
+	return evalCast(asText, valueTypeName(typ), 0, ctx)
 }
 
 // coerceArgument is coerceDatumToType for argument i of a routine; an enum's

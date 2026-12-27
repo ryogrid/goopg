@@ -10,6 +10,9 @@ import (
 
 // binaryElemOID is the OID of an array's element type if the type has a binary form here.
 func binaryElemOID(ctx *Context, elem catalog.Type) uint32 {
+	if elem.Name == "char" && len(elem.Args) == 0 {
+		return catalog.OIDChar
+	}
 	if oid, _, _, _, ok := array.ElemTypeInfo(elem.Name); ok {
 		return oid
 	}
