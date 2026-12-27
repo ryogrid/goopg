@@ -453,7 +453,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if t.Operand == nil || mayBeRecord(ctx, t.Operand) {
+		if t.Operand == nil || mayBeRecord(ctx, t.Operand) || isRowDomain(ctx, t.Operand) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx

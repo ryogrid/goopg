@@ -1,0 +1,23 @@
+-- outputs of a subquery that only a LATERAL one after it reads
+create schema w6; set search_path=w6;
+create table c (id int, k int, v int, u int); insert into c values (1,2,3,4), (5,6,7,8);
+create table d (id int, k int, m2 int); insert into d values (1,2,3), (5,6,7);
+select t4.k from (select v as k from c) t2, lateral (select t2.k from c) t4 order by 1;
+select t4.k from (select t3.v as k, t3.u as s from c t3) t2, lateral (select t2.k as k, t5.id as k1 from c t5 where t5.id = t5.id) t4 order by 1;
+select t4.k from (select v as m from c) t2, lateral (select m as k from d) t4 order by 1;
+select t4.k from (select v as m from c) t2, lateral (select y.q as k from (select m as q from d) y) t4 order by 1;
+select t4.k from (select v as m from c) t2, lateral (select y.q as k from (select t2.m as q from d) y) t4 order by 1;
+select t4.k from (select v as m2 from c) t2, lateral (select y.q as k from (select m2 as q from d) y) t4 order by 1;
+select x.k from (select v as k from c) t2, lateral (select t2.k from d) t4, lateral (select t4.k, t2.k as j from c) x order by 1;
+select x.k from (select t2.k from (select v as k from c) t2, lateral (select t2.k + 0 as k2, id from d) t4 where t4.k2 = 3) x, d order by 1;
+select t4.k from (select v as k from c) t2 left join lateral (select t2.k, id from c) t4 on t4.id = 1 order by 1;
+select t4.k, t4.id from (select v as k, id from c) t2 join lateral (select t2.k, id from d where d.id = t2.id) t4 on true order by 1;
+select t4.r from (select v as k, u as l from c) t2, lateral (select t2 as r, id from c) t4 order by 1;
+select t4.k from (select v as k, u as l from c) t2, lateral (select t2.* from c) t4 order by 1;
+select t4.k from (select v as k from c) t2, lateral (select (select t2.k) as k from c) t4 order by 1;
+select t1.id, t1.id in (select t4.k from (select v as k from c) t2, lateral (select t2.k from c) t4) from c t1 order by 1;
+create view cv as select v as k, id from c;
+select t4.k from cv t2, lateral (select t2.k from c) t4 order by 1;
+with w as (select v as k from c) select t4.k from w t2, lateral (select t2.k from c) t4 order by 1;
+update d set m2 = t4.k from cv t2, lateral (select t2.k, id from c where id = t2.id) t4 where t4.id = d.id returning d.*;
+set client_min_messages=warning; drop schema w6 cascade;
