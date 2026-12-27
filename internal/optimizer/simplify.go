@@ -77,7 +77,8 @@ func (f *folder) simplify(e Expr) (out Expr) {
 		isNull, ok := isConstForm(a)
 		allConst, anyNull = allConst && ok, anyNull || ok && isNull
 	}
-	if !allConst && !anyNull || len(args) == 0 && !isPlainCall(e) {
+	inRange := !allConst && !anyNull && len(args) == 2 && elementInRange(e)
+	if !allConst && !anyNull && !inRange || len(args) == 0 && !isPlainCall(e) {
 		return nil
 	}
 	defer func() {
@@ -89,6 +90,9 @@ func (f *folder) simplify(e Expr) (out Expr) {
 		}
 	}()
 	t := f.typer()
+	if inRange {
+		return f.simplifyElementInRange(t, e, args)
+	}
 	e = f.inlineConcat(t, e, allConst)
 	// A number beyond int4 keeps its cast: that makes restrictionKeyUsable refuse it as
 	// the key of an int4 index, which cannot hold it.
