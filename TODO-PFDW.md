@@ -173,8 +173,8 @@ table); joins and aggregates are done above the Append, not per shard.
   parses the array again for each row (1.6 s for 150000 rows and 54 elements)
 - [x] S-17 (done) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network. The last part: the EXPLAINs of remote estimates run on all servers at once (design 16 §10b); with 16 shards 4 ms away planning took 0.9 to 2 s, now 0.1 to 0.3 s
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
-- [ ] S-14 (first) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; the grouped view 0.37 s against 0.28 s, and with
-  `work_mem` 512MB, the default of goopg, a shard chooses a dearer join for Q18
+- [x] S-14 (done) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; a shard chooses the joins of Q18 as PostgreSQL does with the same
+  `work_mem`, 4MB or 512MB; the grouped view takes fewer instructions than in PostgreSQL (286 against 348 million for one of 16 shards, design 16 §11). Times were not taken again, the host was busy
 - [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
 - [x] S-18 (done) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
 - [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5

@@ -40,11 +40,11 @@ func pruneDummyUnionAllArms(n Node) Node {
 		keepDroppedCTEs(dummy, right)
 		return dummy
 	case ld:
-		member := renameSetOpMember(right, s.Output(), s.pos)
+		member := renameSetOpMember(onlySetOpMember(right), s.Output(), s.pos)
 		keepDroppedCTEs(member, left)
 		return member
 	case rd:
-		member := renameSetOpMember(left, s.Output(), s.pos)
+		member := renameSetOpMember(onlySetOpMember(left), s.Output(), s.pos)
 		keepDroppedCTEs(member, right)
 		return member
 	}
@@ -54,6 +54,35 @@ func pruneDummyUnionAllArms(n Node) Node {
 	cp := *s
 	cp.Left, cp.Right = left, right
 	return &cp
+}
+
+// onlySetOpMember marks the relation of a member that is left alone: it is not the one
+// that the query reads.
+func onlySetOpMember(member Node) Node {
+	if in := foreignInputOf(member); in != nil {
+		for _, b := range in.ctx.BaseContexts() {
+			b.Scan.alone = true
+		}
+		// The search of the query above takes the node.
+		n := member
+		for {
+			switch x := n.(type) {
+			case *Project:
+				n = x.Child
+				continue
+			case *Filter:
+				n = x.Child
+				continue
+			case *Sort:
+				n = x.Child
+				continue
+			case *ForeignScan:
+				x.alone = true
+			}
+			return member
+		}
+	}
+	return member
 }
 
 // isDummyRelNode reports whether n produces no rows by construction: a

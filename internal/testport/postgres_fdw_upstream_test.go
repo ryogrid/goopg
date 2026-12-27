@@ -605,7 +605,6 @@ var fdwUpstreamReasons = map[string]string{
 	"decided": "left as it is: another member of an equivalence class is named, paths of equal cost are taken in another order, or the join for rechecks has another shape; the rows and the traffic are the same",
 
 	// Partitioned tables (TestPort_PostgresFdwSharding).
-	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",
 	"prune":     "goopg prunes with a function of constants when the execution starts, and does not prune a generic UPDATE",
 	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
 	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
