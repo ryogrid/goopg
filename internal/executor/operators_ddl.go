@@ -1292,7 +1292,7 @@ func (o *ddlOp) publicationRowFilter(tbl *catalog.Table, e parser.Expr) (string,
 	if err != nil || len(stmts) != 1 {
 		return "", &ExecError{Code: "42601", Message: "invalid publication WHERE expression"}
 	}
-	if _, err := optimizer.Plan(stmts[0], ctxPlanCatalog(o.ctx)); err != nil {
+	if _, err := optimizer.Plan(stmts[0], optimizer.WithoutWrappers(ctxPlanCatalog(o.ctx))); err != nil {
 		return "", err
 	}
 	return text, nil
@@ -17322,7 +17322,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		for _, stmt := range stmts {
 			switch stmt.(type) {
 			case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-				_, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+				_, err := optimizer.Plan(stmt, optimizer.WithoutWrappers(ctxPlanCatalog(o.ctx)))
 				if pe := (*optimizer.PlanError)(nil); optimizer.IsLiteralError(err) && errors.As(err, &pe) {
 					return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
 				}

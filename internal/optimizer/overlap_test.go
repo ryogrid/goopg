@@ -46,7 +46,7 @@ func TestOverlappedOrder(t *testing.T) {
 		{"no server", []any{nil, nil}, "0a 0b 0c 1a 1b 1c"},
 		{"nothing", nil, ""},
 	} {
-		if got, err := overlapTrace(&planState{}, c.keys, nil, true); got != c.want || err != nil {
+		if got, err := overlapTrace(&planState{catching: true}, c.keys, nil, true); got != c.want || err != nil {
 			t.Errorf("%s: %q, %v; want %q", c.name, got, err, c.want)
 		}
 	}
@@ -65,7 +65,7 @@ func TestOverlappedErrors(t *testing.T) {
 				for step := range 9 {
 					fail := map[int]int{a: step % 3}
 					fail[b] = step / 3
-					plain, over := &planState{}, &planState{}
+					plain, over := &planState{catching: true}, &planState{catching: true}
 					_, want := overlapTrace(plain, make([]any, len(keys)), fail, false)
 					trace, got := overlapTrace(over, keys, fail, true)
 					if got == nil || got.Error() != want.Error() || over.fdwErr != got || plain.fdwErr != want {
@@ -79,7 +79,7 @@ func TestOverlappedErrors(t *testing.T) {
 		}
 	}
 	// An error noted before the loop stays.
-	st := &planState{fdwErr: errors.New("before")}
+	st := &planState{catching: true, fdwErr: errors.New("before")}
 	if _, err := overlapTrace(st, []any{1, 2}, map[int]int{1: 1}, true); err == nil || st.fdwErr.Error() != "before" {
 		t.Errorf("%v, noted %v", err, st.fdwErr)
 	}
@@ -101,6 +101,49 @@ func TestOverlappedNotedErrors(t *testing.T) {
 	})
 	if !ok || st.fdwErr == nil || st.fdwErr.Error() != "error of 0" {
 		t.Errorf("%v, %v", ok, st.fdwErr)
+	}
+}
+
+// A relation that declines before one with an error ends the loop as in a plain one.
+func TestOverlappedDeclines(t *testing.T) {
+	for _, first := range []int{0, 2} { // which of them is done first
+		st := &planState{catching: true}
+		if st.overlapped([]any{1, 2, 3}, func(i int) bool {
+			if i != first {
+				st.overlap.wait(st)
+			}
+			if i == 2 {
+				noteFdwError(&stmtCatalog{st: st}, errors.New("error"))
+			}
+			return i != 0
+		}) || st.fdwErr != nil {
+			t.Errorf("first %d: %v", first, st.fdwErr)
+		}
+	}
+}
+
+func TestNoteFdwError(t *testing.T) {
+	remote := errors.New("remote")
+	for _, c := range []struct {
+		name string
+		st   planState
+		want error
+	}{
+		{"nobody catches a panic", planState{}, nil},
+		{"the first error", planState{catching: true, fdwErr: errors.New("before")}, errors.New("before")},
+		{"after a FULL JOIN", planState{catching: true, fdwErr: errFullJoinConditions}, errFullJoinConditions},
+		{"in a hashed EXISTS", planState{catching: true, hashedExists: true, fdwErr: errFullJoinConditions}, remote},
+	} {
+		var raised error
+		func() {
+			defer func() { errorOfPanic(recover(), &raised) }()
+			if err := noteFdwError(&stmtCatalog{st: &c.st}, remote); err != remote {
+				t.Errorf("%s: returned %v", c.name, err)
+			}
+		}()
+		if fmt.Sprint(raised) != fmt.Sprint(c.want) {
+			t.Errorf("%s: %v, want %v", c.name, raised, c.want)
+		}
 	}
 }
 

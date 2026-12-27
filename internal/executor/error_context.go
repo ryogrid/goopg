@@ -303,7 +303,7 @@ func (f *plpgsqlFrame) planningError(ctx *Context, e parser.Expr, pe optimizer.E
 	}
 	// The interpreter does not check the types of operators and functions.
 	if bound, berr := f.bindSelect(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}}); berr == nil {
-		_, perr := planNested(ctx, bound)
+		_, perr := planForAnalysis(ctx, bound)
 		if errors.As(planErrorAsExec(perr), &found) && (found.Pos > 0 || strings.HasPrefix(found.Code, "42")) {
 			found.AtStart = found.Pos == 0
 			return failed(found)

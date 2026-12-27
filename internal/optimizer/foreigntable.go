@@ -58,6 +58,13 @@ func WithSchemaOnly(cat catalog.Catalog) catalog.Catalog {
 	return cat
 }
 
+// WithoutWrappers returns cat for planning a statement to learn whether its analysis has
+// errors, which asks no server upstream. The plan cannot be run.
+func WithoutWrappers(cat catalog.Catalog) catalog.Catalog {
+	// Not the state of a planning around it.
+	return &stmtCatalog{Catalog: cat, st: &planState{analysisOnly: true}}
+}
+
 // Messages of CheckValidResultRel for a wrapper that cannot modify tables.
 const (
 	ForeignInsertRefused = "cannot insert into foreign table \"%s\""
@@ -98,7 +105,7 @@ func checkMergeChildren(m *Merge, cat catalog.Catalog, ps PlannerSettings) error
 		if !left.has(child) {
 			continue
 		}
-		if !planStateOf(cat).schemaOnlyPlan() {
+		if !planStateOf(cat).withoutWrappers() {
 			if err := RequireForeignRoutine(cat, child); err != nil {
 				return err
 			}
