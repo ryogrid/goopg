@@ -1155,6 +1155,12 @@ func pulledDerivedRef(e Expr, pos, level int) Expr {
 		if cr, isCol := x.(*ColumnRef); isCol && level > 0 {
 			return &OuterColumnRef{pos: cr.pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
 		}
+		if o, isOuter := x.(*OuterColumnRef); isOuter && level > 0 {
+			// IncrementVarSublevelsUp: the body is itself in a sublink or LATERAL.
+			c := *o
+			c.Level += level
+			return &c
+		}
 		return x
 	}})
 	if !ok {
