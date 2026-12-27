@@ -1,0 +1,349 @@
+-- P18-144: IN with rows compares the fields, also below a cast; two or more items without columns are an array
+create type pt as (x int, t text); create type nest as (p pt, a int[]); create domain dn as nest;
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+create table b(id int, p pt, a int[], n int, s text); insert into b values (1, null, null, 1, null), (2, '(1,a)', '{1}', 2, 'a'), (3, '(1,)', '{1}', null, 'b'), (4, '(,)', null, null, null);
+CREATE TABLE
+INSERT 0 4
+select id, row(p, a)::nest in (row(p, a)::nest) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | t
+  4 | 
+(4 rows)
+
+select id, row(p, a)::nest not in (row(p, a)::nest) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | f
+  3 | f
+  4 | 
+(4 rows)
+
+select id, row(p, a)::nest in (row(p, a)::nest, row('(1,a)'::pt, '{1}')::nest) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | t
+  4 | 
+(4 rows)
+
+select id, row(p, a)::nest in (row(p, a)::nest, row('(1,a)'::pt, '{1}')::nest, row(null, null)::nest) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | t
+  4 | 
+(4 rows)
+
+select id, row(p, a)::nest not in (row(p, a)::nest, row('(1,a)'::pt, '{1}')::nest, row(null, null)::nest) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | f
+  2 | f
+  3 | f
+  4 | 
+(4 rows)
+
+select id, row(n, s)::pt in (row(1, null)::pt, row(2, 'a')::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | f
+  4 | f
+(4 rows)
+
+select id, row(n, s)::pt in (row(1, null)::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | f
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(n, s)::pt in (row(1, null), row(2, 'a')) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(n, s)::pt in (row(1, null), row(n, 'a')) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(n, s) in (row(1, null)::pt, row(n, 'a')) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(n, s) in (row(1, null)::pt, row(2, 'a')::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(n, s)::pt in (p, row(n, s)::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | t
+(4 rows)
+
+select id, p in (p, row(n, s)::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | t
+  4 | t
+(4 rows)
+
+select id, row(n, s)::pt in ('(2,a)', row(n, s)::pt) from b order by 1;
+ERROR:  input of anonymous composite types is not implemented
+LINE 1: select id, row(n, s)::pt in ('(2,a)', row(n, s)::pt) from b ...
+                                     ^
+select id, row(n, s)::pt in (null, row(n, s)::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(n, s)::pt in (row(id::numeric, s)::pt) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(row(n, s), n) in (row(row(n, s), n)) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(row(n, s), n) in (row(row(n, s), n), row(row(2, 'a'), 2)) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+select id, row(row(n, s), a)::nest in (row(row(n, s), a)::nest) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | 
+  2 | t
+  3 | t
+  4 | 
+(4 rows)
+
+select id, row(p, a)::dn in (row(p, a)::dn) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | t
+  4 | t
+(4 rows)
+
+select id from b where row(n, s)::pt in (row(2, 'a')::pt, row(n, s)::pt) order by 1;
+ id 
+----
+  2
+(1 row)
+
+select id from b where row(n, s)::pt not in (row(2, 'b')::pt, row(n, 'c')::pt) order by 1;
+ id 
+----
+  2
+(1 row)
+
+select o.id, (select count(*) from b where row(b.n, b.s)::pt in (row(o.n, o.s)::pt, row(2, 'a')::pt)) from b o order by 1;
+ id | count 
+----+-------
+  1 |     2
+  2 |     1
+  3 |     2
+  4 |     2
+(4 rows)
+
+select id, b in (b) from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | t
+  4 | t
+(4 rows)
+
+select id, row(1, n)::pt in (row(1)::pt) from b;
+ERROR:  cannot cast type record to pt
+LINE 1: select id, row(1, n)::pt in (row(1)::pt) from b;
+                                           ^
+DETAIL:  Input has too few columns.
+create schema sx; create type sx.q as (u int, v int); create type "Up" as (u int, v int);
+CREATE SCHEMA
+CREATE TYPE
+CREATE TYPE
+select id, row(n, n)::sx.q in (row(n, n)::sx.q), row(n, n)::"Up" in (row(n, n)::"Up") from b order by 1;
+ id | ?column? | ?column? 
+----+----------+----------
+  1 | t        | t
+  2 | t        | t
+  3 |          | 
+  4 |          | 
+(4 rows)
+
+drop table b; drop type nest cascade; drop type pt cascade;
+DROP TABLE
+NOTICE:  drop cascades to type dn
+DROP TYPE
+DROP TYPE
+create type pt as (x int, t varchar(1)); create type nest as (p pt, a int[]);
+CREATE TYPE
+CREATE TYPE
+create table b(id int, p pt, a int[], n int, s text); insert into b values (1, null, null, 1, null), (2, '(1,a)', '{1}', 2, 'a'), (3, '(1,)', '{1}', null, 'b'), (4, '(,)', null, null, null);
+CREATE TABLE
+INSERT 0 4
+select id, row(row(n, s), n) = row(row(n, s), n), row(row(n, s), n) <> row(row(n, s), n), row(row(n, s), n) = row(row(n, s), 7) from b order by 1;
+ id | ?column? | ?column? | ?column? 
+----+----------+----------+----------
+  1 | t        | f        | f
+  2 | t        | f        | f
+  3 |          |          | 
+  4 |          |          | 
+(4 rows)
+
+select id, row(n, s)::pt = row(n, s)::pt from b order by 1;
+ id | ?column? 
+----+----------
+  1 | t
+  2 | t
+  3 | t
+  4 | t
+(4 rows)
+
+select n, s, row(n, s)::pt in (row(n, s)::pt), row(n, s) in (row(n, s), row(1, 'a')), row(n, max(s)) in (row(n, max(s)), row(2, 'a')) from b group by n, s order by 1, 2;
+ n | s | ?column? | ?column? | ?column? 
+---+---+----------+----------+----------
+ 1 |   |          |          | 
+ 2 | a | t        | t        | t
+   | b |          |          | 
+   |   |          |          | 
+(4 rows)
+
+select n, s from b group by n, s having row(n, s)::pt in (row(n, s)::pt, row(1, null)::pt) order by 1, 2;
+ n | s 
+---+---
+ 2 | a
+(1 row)
+
+create table c2 as select n, s from b;
+SELECT 4
+select n, s from c2 where row(c2.*) in (row(1, null), row(2, 'a')) order by 1;
+ n | s 
+---+---
+ 2 | a
+(1 row)
+
+select n, s, row(n, sum(id) over (order by id)) in (row(n, sum(id) over (order by id)), row(1, 2)) from b order by id;
+ n | s | ?column? 
+---+---+----------
+ 1 |   | t
+ 2 | a | t
+   | b | 
+   |   | 
+(4 rows)
+
+select id from b where (n, s) in ((n, s), (2, 'a')) order by 1;
+ id 
+----
+  2
+(1 row)
+
+select id from b where (n, s) not in ((n, 'zz'), (3, 'a')) order by 1;
+ id 
+----
+  2
+  3
+(2 rows)
+
+select id from b where row(n, s)::pt in (row(1)) order by 1;
+ERROR:  unequal number of entries in row expressions
+LINE 1: select id from b where row(n, s)::pt in (row(1)) order by 1;
+                                             ^
+select id from b where (n, s) in ((1, 2, 3)) order by 1;
+ERROR:  unequal number of entries in row expressions
+LINE 1: select id from b where (n, s) in ((1, 2, 3)) order by 1;
+                                      ^
+select row(1, 'abc')::pt in (row(1, 'axx')::pt), row(1, 'abc')::pt in (row(1, 'abc'));
+ ?column? | ?column? 
+----------+----------
+ t        | f
+(1 row)
+
+select id, case when row(n, s)::pt in (row(n, s)::pt) then 'y' else 'n' end from b order by 1;
+ id | case 
+----+------
+  1 | n
+  2 | y
+  3 | n
+  4 | n
+(4 rows)
+
+create view v as select id, row(n, s)::pt in (row(n, s)::pt, row(1, null)::pt) as x from b; select * from v order by 1;
+CREATE VIEW
+ id | x 
+----+---
+  1 | 
+  2 | t
+  3 | 
+  4 | 
+(4 rows)
+
+prepare q(int, text) as select id from b where row(n, s)::pt in (row($1, $2)::pt) order by 1; execute q(2, 'a'); execute q(1, null);
+PREPARE
+ id 
+----
+  2
+(1 row)
+
+ id 
+----
+(0 rows)
+
