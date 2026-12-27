@@ -9,10 +9,6 @@ import (
 // fdwDMLJoinDiffers is like fdwScanDiffers. A step of \changes, which shows what
 // a statement did to the remote tables, must never be here.
 var fdwDMLJoinDiffers = differs(map[string][]string{
-	"goopg groups on the server here": {
-		`\plan DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,
-		`DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,
-	},
 	"tableoid and ctid of the target are those of the row; the original returns 0 and an invalid ctid from a join": {
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id`,
