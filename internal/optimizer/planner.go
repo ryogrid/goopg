@@ -4213,6 +4213,10 @@ func wireMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope) (
 			if s.Source != nil {
 				walk(s.Source)
 			}
+		case *Merge:
+			if s.Tree != nil {
+				walk(s.Source)
+			}
 		}
 	}
 	walk(root)
@@ -16270,7 +16274,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt, OldNewNames: names,
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}, dmlPlans), nil
 	}
-	if modifyTreeOf(cat, tbl, d.only) != nil {
+	if d.proxy == nil && modifyTreeOf(cat, tbl, d.only) != nil {
 		tree, child, ch, err := planTreeChange(ForeignUpdate, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
@@ -16476,7 +16480,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt, OldNewNames: names,
 			Foreign: foreign}, dmlPlans), nil
 	}
-	if modifyTreeOf(cat, tbl, d.only) != nil {
+	if d.proxy == nil && modifyTreeOf(cat, tbl, d.only) != nil {
 		tree, child, ch, err := planTreeChange(ForeignDelete, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
@@ -16659,6 +16663,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if unsupported != "" {
 		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot execute MERGE on relation \"%s\"", tbl.Name),
 			Detail: "This operation is not supported for " + unsupported + ".", analysis: true}
+	}
+	if err := checkMergeClauses(s); err != nil {
+		return nil, err
 	}
 	// MERGE into a view changes the table below it, or fires its INSTEAD OF
 	// triggers. From here on tbl is what is changed.
@@ -20627,7 +20634,10 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return n, err
 		}
 		// merge_action() is only valid in MERGE RETURNING context. M0100-0007.
-		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star && ctx.inMergeReturning() {
+		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star {
+			if !ctx.inMergeReturning() {
+				return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"}
+			}
 			return &MergeActionExpr{pos: x.Pos()}, nil
 		}
 		if x.Over != nil {

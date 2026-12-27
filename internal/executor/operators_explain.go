@@ -9481,6 +9481,8 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
 	case *optimizer.Delete:
 		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
+	case *optimizer.Merge:
+		return "Merge on " + modifyTargetRef(schemaQualify(explainRelName(p.Target, true)), p.Tree)
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
@@ -9911,7 +9913,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 	case *optimizer.Materialize:
 		return "Materialize"
 	case *optimizer.Merge:
-		return fmt.Sprintf("Merge on %s", explainRelName(p.Target, verbose))
+		return "Merge on " + modifyTargetRef(explainRelName(p.Target, verbose), p.Tree)
 	case *optimizer.MaterializedCTEScan:
 		if dname := nm.disambiguatedName(n); dname != "" {
 			return "CTE Scan on " + scanTargetRef(p.Name, dname)

@@ -831,6 +831,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.Delete:
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Merge:
+		if p.Tree == nil {
+			return p.Target.Name, true
+		}
+		return targetBaseName(p.Target, p.Tree.Alias, nil), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).

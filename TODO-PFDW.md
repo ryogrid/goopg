@@ -357,7 +357,8 @@ data directories of older versions (P14-22 and the like come last).
 ## Wave 4 — UPDATE and DELETE as joins, partitionwise plans
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
-- [ ] P16-12 MERGE as a join
+- [x] P16-12 (done) MERGE joined the target and the source with nested loops in the executor, one evaluation of ON for each pair: 8000 rows of the source and 20000 of the target took 32 s (PostgreSQL 65 ms), now 0.2 s. The planner makes the join of transform_MERGE_to_join and the executor streams it, as UPDATE and DELETE; RETURNING comes in the order of the join, EXPLAIN shows the plan, and partitions are pruned. Also new: the errors for an unreachable WHEN clause, for one name of target and source, for window functions in WHEN conditions and for merge_action() elsewhere. Tests: tables/merge_join.
+- [ ] P17-166 MERGE, left by P16-12: a view as the target is still joined by nested loops in the executor (its condition has to be below an outer join); PostgreSQL then refuses some conditions of a FULL JOIN; EXPLAIN VERBOSE lists the columns of the source in another order and not for each node; row security policies are not applied to the actions (permissions: recorded only); triggers with transition tables are refused; `MERGE INTO t AS x (a)` is accepted; a source that names the target has the error without DETAIL.
 - [x] P15-36 `timestamptz` compared with `timestamp` or `date` ignored the time zone of the session
 - [x] P15-37 float4 compared with float8 or a numeric constant was equal where PostgreSQL's is not
 - [x] P15-38 A bpchar parameter with trailing blanks found nothing

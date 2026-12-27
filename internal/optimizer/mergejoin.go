@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -89,6 +90,36 @@ func sourceMarks(s *parser.MergeStmt, target *catalog.Table) []parser.Expr {
 	return out
 }
 
+// checkMergeClauses has checks of transformMergeStmt.
+func checkMergeClauses(s *parser.MergeStmt) error {
+	var last [3]bool // whether a clause without condition was there
+	for _, c := range s.Clauses {
+		kind := 0
+		switch {
+		case c.BySource:
+			kind = 1
+		case !c.Matched:
+			kind = 2
+		}
+		if last[kind] {
+			return &PlanError{Pos: -1, Code: "42601", Message: "unreachable WHEN clause specified after unconditional WHEN clause", analysis: true}
+		}
+		last[kind] = c.Condition == nil
+	}
+	target, source := s.Target.Alias, s.Source.Alias
+	if target == "" {
+		target = s.Target.Name
+	}
+	if source == "" {
+		source = s.Source.Name
+	}
+	if target == source && !s.Source.GroupedJoinUnaliased {
+		return &PlanError{Pos: -1, Code: "42712", Message: fmt.Sprintf("name \"%s\" specified more than once", target),
+			Detail: "The name is used both as MERGE target table and data source.", analysis: true}
+	}
+	return nil
+}
+
 // join makes s, which has the target and the source in FROM, the join of the two.
 func (j *mergeJoin) join(s *parser.SelectStmt) {
 	source := s.From[1]
@@ -126,13 +157,14 @@ func (j *mergeJoin) reads() (out []parser.ResTarget) {
 func (j *mergeJoin) targets(ch *foreignChange, ctx *resolveContext, cat catalog.Catalog) ([]Expr, Schema, error) {
 	t, m := ch.target, j.node
 	n := len(t.Table.Columns)
-	others := n
-	if ctx.bindings[0].tableOidColIdx == n {
-		t.tree.TableoidColumn, others = n, n+1
-	}
 	// The row of the target is read again from its table.
 	defer func(b rangeBinding) { ctx.bindings[0] = b }(ctx.bindings[0])
 	ctx.bindings[0].singleLeafOID, ctx.bindings[0].ctidColIdx = 0, 0
+	if t.tree.Expanded && ctx.bindings[0].tableOidColIdx > 0 {
+		t.tree.TableoidColumn = ctx.bindings[0].tableOidColIdx
+	} else {
+		ctx.bindings[0].tableOidColIdx = 0
+	}
 
 	var err error
 	if m.Clauses, err = j.resolve(ctx); err != nil {
@@ -159,8 +191,8 @@ func (j *mergeJoin) targets(ch *foreignChange, ctx *resolveContext, cat catalog.
 	AddColumns(slices.DeleteFunc(used, func(e Expr) bool { return e == nil }), read)
 	var exprs []Expr
 	var schema Schema
-	for i := others; i < len(read); i++ {
-		if read[i] {
+	for i := n; i < len(read); i++ {
+		if read[i] && i != t.tree.TableoidColumn {
 			c := ctx.schema[i]
 			t.Extras = append(t.Extras, i)
 			exprs = append(exprs, &ColumnRef{pos: ch.stmt.Pos(), Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
@@ -191,7 +223,12 @@ func (j *mergeJoin) targets(ch *foreignChange, ctx *resolveContext, cat catalog.
 func (ctx *resolveContext) mergeSide(target bool) *resolveContext {
 	out := *ctx
 	out.bindings = slices.Clone(ctx.bindings)
-	hide := func(b *rangeBinding) { b.qualifiedOnly, b.notReferenceable = true, true }
+	hide := func(b *rangeBinding) {
+		b.qualifiedOnly, b.notReferenceable = true, true
+		if b.alias == "" {
+			b.alias = b.table.Name
+		}
+	}
 	if !target {
 		hide(&out.bindings[0])
 		return &out
