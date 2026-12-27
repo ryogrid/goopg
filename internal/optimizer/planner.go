@@ -1139,7 +1139,8 @@ type rangeBinding struct {
 	neverNull bool
 	// view marks a target that is a view, and excluded of ON CONFLICT: they have
 	// no system columns, though table is a base table.
-	view bool
+	view      bool
+	belowJoin bool // see parser.JoinExpr.Written
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
 	// alias-only (never via the underlying table's catalog name).
@@ -5679,6 +5680,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	tab := &jtScopeTable{}
 	tab.addLeaf(leftNode, false)
 	*nextSourceIdx++
+	leftBinding.belowJoin = item.Base.BelowJoin
 	leftBindings := []rangeBinding{leftBinding}
 	leftCtx := newResolveContext(leftBindings, leftNode.Output(), ps)
 	// M0134-0011c: give every per-join resolve context a catalog handle
@@ -5908,6 +5910,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// M0145-0005 slice 3: record the link + right leaf (or fold the
 		// table to one opaque leaf for a non-descendable join type).
 		tab.addJoin(jn, rightTab)
+		belowJoin(j, mergedCtx.bindings)
 		leftNode = jn
 		leftCtx = mergedCtx
 	}
@@ -11206,7 +11209,11 @@ func groupByNameIsInputColumn(name string, ctx *resolveContext) bool {
 			}
 		}
 	}
-	return false
+	// colNameToVar finds the system columns of a relation, too.
+	if _, is := catalog.SystemColumnType(name); !is {
+		return false
+	}
+	return slices.ContainsFunc(ctx.bindings, rangeBinding.showsSystemColumns)
 }
 
 func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext, cat catalog.Catalog) (Node, *resolveContext, *aggregateSurface, Expr, error) {
@@ -11220,6 +11227,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
 	groupByBound, groupByPruned := map[string]int{}, map[string]bool{}
+	groupByWritten := map[string]int{} // by the key as written in GROUP BY
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	var items []GroupItem
@@ -11305,11 +11313,11 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		}
 		if at, same := groupByBound[bound]; same && s.GroupingSets != nil {
 			// One column under two names is null in the sets that have neither.
-			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)] = at, at
+			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)], groupByWritten[qualifiedGroupKey(written)] = at, at, at
 			continue
 		}
 		groupByExpr[key] = idx
-		groupByExprQual[qualifiedGroupKey(g)] = idx
+		groupByExprQual[qualifiedGroupKey(g)], groupByWritten[qualifiedGroupKey(written)] = idx, idx
 		groupByBound[bound] = idx
 		if c, ok := r.(*ColumnRef); ok {
 			groupByInputCol[c.Index] = idx
@@ -11612,7 +11620,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	var groupCommonSlots map[int]bool
 	groupingCallCol := map[string]int{}
 	if s.GroupingSets != nil {
-		gsSets, err = groupingSetIndices(s.GroupingSets, s.Targets, groupByExpr, groupByExprQual)
+		gsSets, err = groupingSetIndices(s.GroupingSets, groupByWritten)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -11631,7 +11639,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			maskSets = [][]int{all}
 		}
 		for _, gc := range calls {
-			masks, slots, mErr := groupingCallMasksSlots(gc, maskSets, s.Targets, groupByExpr, groupByExprQual)
+			masks, slots, mErr := groupingCallMasksSlots(gc, maskSets, inputCtx, groupByBound)
 			if mErr != nil {
 				return nil, nil, nil, nil, mErr
 			}
@@ -20350,7 +20358,7 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 		if b.pulledHidden {
 			continue
 		}
-		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar, NoSystem: b.view})
+		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar, NoSystem: b.view, BelowJoin: b.belowJoin})
 		for _, u := range b.usingAs {
 			rels = append(rels, analyzer.OuterRelation{Table: u.table, Alias: u.table.Name, QualifiedOnly: true})
 		}
@@ -21044,7 +21052,7 @@ func errorMissingColumnPlan(x *parser.ColumnRef, ctx *resolveContext) *PlanError
 		for _, b := range bindings {
 			// `old` and `new` of RETURNING are the target, which has its own binding.
 			if !b.pulledHidden && b.mergeRowKind == 0 && b.table != nil {
-				add(b.alias, b.table, bindingIsRelation(b), b.qualifiedOnly && !b.notReferenceable)
+				add(b.alias, b.table, bindingIsRelation(b), (b.qualifiedOnly || b.belowJoin) && !b.notReferenceable)
 			}
 		}
 		for _, r := range cur.pulledDerived {
@@ -21334,20 +21342,18 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 	}
 	// An unqualified system column is ambiguous if more than one relation could
 	// supply it.
-	if _, is := catalog.SystemColumnType(x.Column); found == nil && is {
-		var matchB *rangeBinding
-		for i := range ctx.bindings {
-			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingIsRelation(ctx.bindings[i]) {
+	if _, is := catalog.SystemColumnType(x.Column); is {
+		for _, b := range ctx.bindings {
+			if !b.showsSystemColumns() {
 				continue
 			}
-			if matchB != nil {
+			if found != nil {
 				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 			}
-			matchB = &ctx.bindings[i]
-		}
-		if matchB != nil {
-			e, err := resolveSystemColumn(x.Column, *matchB, level, x.Pos())
-			return e, err == nil, err
+			var err error
+			if found, err = resolveSystemColumn(x.Column, b, level, x.Pos()); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	if found != nil {
