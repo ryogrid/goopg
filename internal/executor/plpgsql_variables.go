@@ -181,6 +181,11 @@ func (f *plpgsqlFrame) resolveStar(x *parser.StarExpr) (name string, ok bool) {
 // numberParams finds the variables of $1, $2, …, of which some have no name.
 func (f *plpgsqlFrame) numberParams(ctx *Context) {
 	r, input := f.routine, 0
+	if hasResultVar(r) {
+		typ := parameterType(r.ReturnType)
+		f.resultVar = f.newVariable(typ, NullDatum)
+		f.resultVar.fields = fieldsOfType(ctx, typ)
+	}
 	for i, t := range r.ArgTypes {
 		out := i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t")
 		at := input
@@ -212,8 +217,18 @@ func (f *plpgsqlFrame) numberParams(ctx *Context) {
 // parameter is the variable $n.
 func (f *plpgsqlFrame) parameter(name string) *plVariable {
 	n, err := strconv.Atoi(strings.TrimPrefix(name, "$"))
-	if err != nil || n < 1 || n > len(f.params) {
+	if err != nil {
 		return nil
+	}
+	return f.numbered(n)
+}
+
+func (f *plpgsqlFrame) numbered(n int) *plVariable {
+	switch {
+	case f == nil || n < 0 || n > len(f.params):
+		return nil
+	case n == 0:
+		return f.resultVar
 	}
 	return f.params[n-1]
 }
