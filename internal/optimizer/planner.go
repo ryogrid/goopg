@@ -7726,7 +7726,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// M0146-0093: the member wrappers name their columns through the
 		// appendrel's binding.
 		recordAppendRelBinding(inner, sourceIdx, schema)
-		if out := inner.Output(); !sameNames(out, schema) {
+		// A member left alone is a Project, which gets the names of schema below.
+		_, alone := inner.(*Project)
+		if out := inner.Output(); !alone && !sameNames(out, schema) {
 			base := *tbl
 			base.Columns = slices.Clone(cols)
 			for i := range out {
