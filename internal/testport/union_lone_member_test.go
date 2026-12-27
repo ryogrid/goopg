@@ -47,6 +47,9 @@ func TestPort_UnionLoneMember(t *testing.T) {
 		"select count(x), max(y) from vf join f2 on x = f2.a",
 		"select x, f2.a from vf left join f2 on x = f2.a order by 1, 2",
 		"select x from vf where exists (select from f2 where f2.a = x) order by 1",
+		"select f2.a, o.x from f2, lateral (select * from vf where x = f2.a) o order by o.x, f2.b limit 5",
+		"select f2.a, o.x from f2, lateral (select * from vf where x = f2.a offset 0) o order by o.x, f2.b limit 5",
+		"select f2.a, o.a from f2, lateral (select a, f2.b from f1 union all select a, 1 from l1 where false) o where o.a = f2.a order by o.a, f2.b limit 5",
 	}
 	r := rand.New(rand.NewSource(1))
 	pick := func(s ...string) string { return s[r.Intn(len(s))] }

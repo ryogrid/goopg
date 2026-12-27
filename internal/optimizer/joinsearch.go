@@ -589,6 +589,10 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// relation and must not be priced as a scan of one — see
 			// costSubplanLeaf.
 			p.Cost = costSubplanLeaf(cp, leaf, rows)
+			if only, _, _ := onlyMember(leaf); only != nil {
+				// An Append over one child costs what the child does.
+				p.Cost = costSubproblemLeaf(leaf)
+			}
 		} else {
 			// The scan-cost currency of 04 §1, on `cost_seqscan`'s OWN inputs:
 			// `baserel->pages` and `baserel->tuples`, not the post-restriction

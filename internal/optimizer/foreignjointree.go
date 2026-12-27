@@ -454,7 +454,7 @@ func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
 }
 
 func (b *foreignTreeBuilder) subqueryScan(scan *ForeignScan, quals []Expr) *foreignTree {
-	if scan.need == nil || scan.need == b.need || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
+	if scan.need == nil || scan.need == b.need || scan.barrier || scan.member || scan.alone || scan.RowMark != 0 || len(scan.schema) == 0 {
 		return nil
 	}
 	cp := *scan

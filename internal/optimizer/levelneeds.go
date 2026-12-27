@@ -357,12 +357,8 @@ func (n *ForeignScan) narrow(outer *foreignNeed) error {
 	}
 	scan := *c.Scan
 	scan.need, scan.outputs = need, nil
-	rel := newRelOptInfo(c.Rel.Relids, float64(scan.EstRelRows), tupleWidth(scan.schema))
-	rel.NCols, rel.baseLeaf, rel.baseOffset = len(scan.schema), c.Rel.baseLeaf, c.Rel.baseOffset
-	again := newFdwRelContext(c.Env.Cat, rel, &scan, c.Restrict)
-	again.search, again.Offset, again.QueryPathkeys, again.joined = c.search, c.Offset, c.QueryPathkeys, c.joined
-	again.setNeeded(c.Restrict)
-	rel.foreign = again
+	again := c.anew(&scan)
+	rel := again.Rel
 	if err := again.setForeignSize(); err != nil {
 		return err
 	}
@@ -391,6 +387,17 @@ func (n *ForeignScan) narrow(outer *foreignNeed) error {
 	}
 	*n = *planned
 	return nil
+}
+
+// anew is the relation of c with another scan, before it has a size and paths.
+func (c *FdwRelContext) anew(scan *ForeignScan) *FdwRelContext {
+	rel := newRelOptInfo(c.Rel.Relids, float64(scan.EstRelRows), tupleWidth(scan.schema))
+	rel.NCols, rel.baseLeaf, rel.baseOffset = len(scan.schema), c.Rel.baseLeaf, c.Rel.baseOffset
+	again := newFdwRelContext(c.Env.Cat, rel, scan, c.Restrict)
+	again.search, again.Offset, again.QueryPathkeys, again.joined = c.search, c.Offset, c.QueryPathkeys, c.joined
+	again.setNeeded(c.Restrict)
+	rel.foreign = again
+	return again
 }
 
 // readBy is the need of a subquery's scan when outer is that of the query around
