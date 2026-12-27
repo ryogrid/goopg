@@ -2,6 +2,7 @@ package testport
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -105,7 +106,7 @@ var fnForms = map[sqlType][]string{
 	fnInts: {"(%I || %i)", "(%i || %I)", "(%I || %I)", "array[%i, %i]", "array_append(%I, %i)", "array_prepend(%i, %I)", "array_remove(%I, %i)", "array_replace(%I, 1, %i)", "(%I)[2:]", "array_fill(%i, array[2])", "trim_array(%I, 0)", "array_positions(%I, %i)", "coalesce(%I, array[%i])", "case when %b then %I else %I end",
 		"array(select %i)", "string_to_array(nullif(%i::text, ''), ',')::int[]", "array_reverse(%I)", "array_sort(%I)", "nullif(%I, %I)", "greatest(%I, %I)"},
 	fnSpan: {"(%T - %T)", "(%Y + %Y)", "(%Y * %i)", "age(%T, %T)", "make_interval(days => %i)", "justify_hours(%Y)", "(- %Y)", "coalesce(%Y, '3 h')", "(%T - %D)", "(%Z - %Z)", "(%Z - %D)", "(%Z - %T)", "(%D - %T)", "(%M - %M)", "%M::interval", "(%Y / 2)", "(%i * %Y)", "(%Y * 1.5)", "(%Y - %Y)", "justify_days(%Y)", "justify_interval(%Y)", "make_interval(hours => %i, secs => 1.5)", "age(%T)", "date_trunc('hour', %Y)", "greatest(%Y, %Y)", "nullif(%Y, %Y)", "(%i || ' days')::interval", "extract(epoch from %Y)::int * '1 s'::interval"},
-	fnInet: {"set_masklen(%h, 8)", "network(%h)::inet", "broadcast(%h)", "coalesce(%h, '1.2.3.4')", "netmask(%h)", "greatest(%h, %h)", "case when %b then %h end", "hostmask(%h)", "(%h + %i)", "(~ %h)", "nullif(%h, %h)", "inet_merge(%h, %h)::inet", "network(%h)", "(%h::cidr)::inet"},
+	fnInet: {"set_masklen(%h, 8)", "network(%h)::inet", "broadcast(%h)", "coalesce(%h, '1.2.3.4')", "netmask(%h)", "greatest(%h, %h)", "case when %b then %h end", "hostmask(%h)", "(%h + %i)", "(~ %h)", "nullif(%h, %h)", "inet_merge('10.0.0.0/8', '10.1.0.0' + %i)::inet", "network(%h)", "(%h::cidr)::inet"},
 	fnJSON: {"(%j || %j)", "to_jsonb(%c)", "to_jsonb(%h)", "to_jsonb(%D)", "to_jsonb(%e)", "to_jsonb(%C)", "to_jsonb(%b)", "jsonb_build_object('k', %c, 'd', %T)", "jsonb_build_array(%i, %t, %h, %r)", "(%j -> 'a')", "(jsonb_build_object('a', %i) - 'a')",
 		"to_jsonb(row(%c, %e))", "coalesce(%j, '{}')", "jsonb_strip_nulls(%j)", "to_jsonb(%Z)", "to_jsonb(%f)", "to_jsonb(%I)", "to_jsonb(%E)", "to_jsonb(%Y)", "to_jsonb(%r)", "to_jsonb(%t)", "to_json(%c)::jsonb", "jsonb_build_object(%i, %B)", "jsonb_object(array['a', %t])", "(%j #> '{a}')", "(%j -> 0)", "(jsonb_build_array(%j) - 0)", "(jsonb_build_object('b', %j) - 'a')", "(jsonb_build_object('b', %j) #- '{a}')",
 		"jsonb_set(jsonb_build_object('b', %j), '{a}', to_jsonb(%i))", "jsonb_insert(jsonb_build_object('c', %j), '{b}', '5')", "case when %b then %j else %j end", "greatest(%j, %j)", "nullif(%j, %j)", "jsonb_extract_path(%j, 'a')", "row_to_json(row(%i, %D))::jsonb", "to_jsonb(row(%h, %x))", "json_build_array(%c, %N)::jsonb"},
@@ -269,6 +270,16 @@ func (m *fnMaker) where(s *sqlScope, depth int) string {
 
 func fnStatement(c *choices) (stmts, settings []string) {
 	m := &fnMaker{choices: c, sublinks: 2}
+	switch m.n(10) {
+	case 0, 1:
+		return m.inFunction(), nil
+	case 2:
+		return m.change(), nil
+	case 3:
+		return m.ordered(), nil
+	case 4:
+		return m.set(), nil
+	}
 	from, s := m.from(nil, 3)
 	where := m.where(s, 1)
 	var list, by []string
@@ -298,4 +309,139 @@ func fnStatement(c *choices) (stmts, settings []string) {
 		}
 	}
 	return stmts, settings
+}
+
+var fnTypeNames = map[sqlType]string{
+	sqlInt: "int", sqlText: "text", sqlBool: "bool", fnChar: "char(4)", fnVarchar: "varchar(5)", fnName: "name", fnNum: "numeric(6,2)", fnFloat: "float8", fnDate: "date",
+	fnStamp: "timestamp", fnSpan: "interval", fnInet: "inet", fnJSON: "jsonb", fnRange: "int4range", fnBytes: "bytea", fnBits: "bit(3)", fnChars: "char(4)[]", fnDates: "date[]",
+	fnNums: "numeric[]", fnZoned: "timestamptz", fnTime: "time", fnBig: "bigint", fnInts: "int[]",
+}
+
+// fnUnequal are types with equal values that look different, so that it is not
+// determined which one DISTINCT or UNION returns.
+var fnUnequal = []sqlType{fnChar, fnVarchar, fnNum, fnFloat, fnSpan, fnJSON, fnChars, fnNums, fnInet}
+
+func (m *fnMaker) anyType(but ...sqlType) sqlType {
+	for {
+		if t := fnOrder[m.n(len(fnOrder))]; !slices.Contains(but, t) {
+			return t
+		}
+	}
+}
+
+// table is one table, whose id is unique.
+func (m *fnMaker) table() (string, *sqlScope) {
+	r, name := fnRels[m.n(len(fnRels)-1)], m.alias()
+	return r.alias + " " + name, &sqlScope{rels: []sqlRel{{name, r.cols}}}
+}
+
+// inFunction has the expressions in a function in PL/pgSQL or SQL.
+func (m *fnMaker) inFunction() []string {
+	from, s := m.table()
+	rel := s.rels[0]
+	in := &sqlScope{rels: []sqlRel{{alias: "fn"}}}
+	var params, args []string
+	for _, c := range rel.cols {
+		if m.n(2) == 0 {
+			in.rels[0].cols = append(in.rels[0].cols, c)
+			params = append(params, c.name+" "+fnTypeNames[c.typ])
+			args = append(args, rel.alias+"."+c.name)
+		}
+	}
+	typ := m.anyType()
+	name := fnTypeNames[typ]
+	value := func() string { return m.expr(typ, in, 2) }
+	language, body := "plpgsql", ""
+	switch m.n(6) {
+	case 0:
+		body = "begin return " + value() + "; end"
+	case 1:
+		body = "declare x " + name + " := " + value() + "; begin if x is null then x := " + value() + "; end if; return x; end"
+	case 2:
+		body = "begin if " + m.expr(sqlBool, in, 1) + " then return " + value() + "; end if; return " + value() + "; end"
+	case 3:
+		body = "declare x " + name + "; begin select " + value() + " into x; return x; end"
+	case 4: // the value of another type is assigned
+		from := map[sqlType][]sqlType{sqlInt: {fnNum, fnBig, fnFloat}, sqlText: {fnChar, sqlInt, fnDate, fnInet, sqlBool}, fnNum: {sqlInt, fnFloat}, fnFloat: {fnNum, sqlInt}, fnStamp: {fnDate, fnZoned}, fnZoned: {fnStamp, fnDate}, fnDate: {fnStamp}, fnChar: {sqlText, fnVarchar}, fnVarchar: {fnChar, sqlText}, fnBig: {sqlInt, fnNum}}[typ]
+		if len(from) == 0 {
+			from = []sqlType{typ}
+		}
+		body = "declare x " + name + "; begin x := " + m.expr(from[m.n(len(from))], in, 1) + "; return x; end"
+	default:
+		language, body = "sql", "select "+value()
+	}
+	return []string{"create function pg_temp.fn(" + strings.Join(params, ", ") + ") returns " + name + " language " + language + []string{"", " stable", " immutable"}[m.n(3)] + " as $fn$ " + body + " $fn$",
+		"select " + rel.alias + ".id, pg_temp.fn(" + strings.Join(args, ", ") + ") as c1 from " + from}
+}
+
+// change is INSERT or UPDATE with expressions in SET, WHERE and RETURNING.
+func (m *fnMaker) change() []string {
+	target := []sqlRel{fnRels[0], fnRels[2]}[m.n(2)] // their partitions take a k that is NULL
+	s := &sqlScope{rels: []sqlRel{{"n", target.cols}}}
+	from, source := "", s
+	insert := m.n(2) == 0
+	if insert {
+		// Another table: a scan of foreign partitions sees rows that were written before
+		// it began.
+		r, name := fnRels[1], m.alias()
+		from, source = r.alias+" "+name, &sqlScope{rels: []sqlRel{{name, r.cols}}}
+	}
+	var names, values []string
+	for _, c := range target.cols[2:] {
+		if m.n(3) == 0 {
+			names = append(names, c.name)
+			values = append(values, m.expr(c.typ, source, 2))
+		}
+	}
+	if len(names) == 0 {
+		names, values = []string{target.cols[2].name}, []string{m.expr(target.cols[2].typ, source, 2)}
+	}
+	returning := " returning n.*, " + m.expr(m.anyType(), &sqlScope{rels: s.rels}, 1) + " as c1"
+	check := "select * from " + target.alias
+	if insert {
+		return []string{"insert into " + target.alias + " as n (id, " + strings.Join(names, ", ") + ") select " + source.rels[0].alias + ".id + 100, " + strings.Join(values, ", ") + " from " + from + m.where(source, 1) + returning, check}
+	}
+	for i := range names {
+		names[i] += " = " + values[i]
+	}
+	return []string{"update " + target.alias + " as n set " + strings.Join(names, ", ") + m.where(s, 1) + returning, check}
+}
+
+// ordered has window functions and functions that return sets.
+func (m *fnMaker) ordered() []string {
+	from, s := m.table()
+	id := s.rels[0].alias + ".id"
+	typ := m.anyType()
+	e := m.expr(typ, s, 2)
+	if m.n(2) == 0 {
+		sets := []string{"unnest(%C)", "unnest(%I)", "unnest(%E)", "generate_series(%i, %i)", "generate_series(1, %i, 2)", "jsonb_array_elements(jsonb_build_array(%j, %c))", "jsonb_array_elements_text(jsonb_build_array(%j, %t))",
+			"string_to_table(%t, 'b')", "regexp_split_to_table(%c, 'b')", "(regexp_matches(%t, '[ab]', 'g'))[1]", "generate_subscripts(%C, 1)", "jsonb_object_keys(jsonb_build_object('a', %j, 'b', 1))", "generate_series(%D, %D + 2, '1 day')", "unnest(array[%h, %h])"}
+		set := m.fill(sets[m.n(len(sets))], s, 1)
+		if m.n(2) == 0 {
+			return []string{"select " + id + ", " + set + " as c1, " + e + " as c2 from " + from}
+		}
+		return []string{"select " + id + ", u.x as c1, " + e + " as c2 from " + from + " left join lateral (select " + set + ") u(x) on true"}
+	}
+	over := " over (partition by " + m.expr([]sqlType{sqlInt, sqlText, fnChar, fnDate, sqlBool, fnInet, fnNum}[m.n(7)], s, 1) + " order by " + id + []string{"", " desc", " rows between 1 preceding and 1 following", " rows between current row and unbounded following"}[m.n(4)] + ")"
+	if m.n(3) == 0 {
+		over = " over (order by " + id + ")"
+	}
+	call := []string{"lag(" + e + ")", "lead(" + e + ", 2)", "first_value(" + e + ")", "last_value(" + e + ")", "nth_value(" + e + ", 2)", "array_agg(" + e + ")", "count(" + e + ")", "row_number()", m.fill("sum(%e)", s, 1), m.fill("max(%c)", s, 1), m.fill("min(%h)", s, 1), m.fill("string_agg(%c, '-')", s, 1), m.fill("sum(%i)", s, 1), m.fill("avg(%e)", s, 1), m.fill("sum(%Y)", s, 1)}
+	return []string{"select " + id + ", " + call[m.n(len(call))] + over + " as c1, " + call[m.n(len(call))] + over + " as c2 from " + from}
+}
+
+// set is a set operation, DISTINCT or a prepared statement.
+func (m *fnMaker) set() []string {
+	from, s := m.from(nil, 2)
+	typ := m.anyType(fnUnequal...)
+	one := "select " + m.expr(typ, s, 2) + " as c1" + from + m.where(s, 1)
+	switch m.n(3) {
+	case 0:
+		return []string{"select distinct" + strings.TrimPrefix(one, "select")}
+	case 1:
+		return []string{"deallocate all", "set local plan_cache_mode = " + []string{"force_generic_plan", "force_custom_plan"}[m.n(2)],
+			"prepare fnp(" + fnTypeNames[typ] + ") as " + one + " union all select $1", "execute fnp(" + m.expr(typ, &sqlScope{}, 0) + ")"}
+	}
+	from, s = m.from(nil, 2)
+	return []string{one + []string{" union ", " union all ", " except ", " intersect ", " except all "}[m.n(5)] + "select " + m.expr(typ, s, 2) + from + m.where(s, 1)}
 }
