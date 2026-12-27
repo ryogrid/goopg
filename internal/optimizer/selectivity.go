@@ -279,7 +279,8 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 		if sel, ok := uniqueEqSelectivity(cr, elem, child); ok {
 			return sel
 		}
-		if _, isParam := elem.(*ParamRef); isParam {
+		_, isParam := elem.(*ParamRef)
+		if _, isRuntime := runtimeKeyType(elem); isParam || isRuntime || exprContainsColumnRef(elem) {
 			return varEqNonConstSelectivity(stats, tuples)
 		}
 		return eqSelectivityForColumn(stats, elem, tuples, statTypeName(cr.Type))

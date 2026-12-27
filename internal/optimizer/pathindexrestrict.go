@@ -1282,6 +1282,11 @@ func runtimeKeyType(e Expr) (catalog.Type, bool) {
 	return initPlanKeyType(e)
 }
 
+func isRuntimeKey(e Expr) bool {
+	_, ok := runtimeKeyType(e)
+	return ok
+}
+
 // initPlanKeyType is runtimeKeyType for the output of an InitPlan alone.
 func initPlanKeyType(e Expr) (catalog.Type, bool) {
 	sub := e
