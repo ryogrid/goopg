@@ -1,0 +1,454 @@
+-- how the value of a parameter is read, checked and shown
+set effective_cache_size = 1000; show effective_cache_size;
+SET
+ effective_cache_size 
+----------------------
+ 8000kB
+(1 row)
+
+set effective_cache_size = '1.5GB'; show effective_cache_size;
+SET
+ effective_cache_size 
+----------------------
+ 1536MB
+(1 row)
+
+set effective_cache_size = '4kB'; show effective_cache_size;
+ERROR:  0 8kB is outside the valid range for parameter "effective_cache_size" (1 8kB .. 2147483647 8kB)
+ effective_cache_size 
+----------------------
+ 1536MB
+(1 row)
+
+set effective_cache_size = '1TB'; show effective_cache_size;
+SET
+ effective_cache_size 
+----------------------
+ 1TB
+(1 row)
+
+set effective_cache_size = 0;
+ERROR:  0 8kB is outside the valid range for parameter "effective_cache_size" (1 8kB .. 2147483647 8kB)
+set work_mem = '1.5MB'; show work_mem;
+SET
+ work_mem 
+----------
+ 1536kB
+(1 row)
+
+set work_mem = '0x400'; show work_mem;
+SET
+ work_mem 
+----------
+ 1MB
+(1 row)
+
+set work_mem = '02000'; show work_mem;
+SET
+ work_mem 
+----------
+ 1MB
+(1 row)
+
+set work_mem = '1e3'; show work_mem;
+SET
+ work_mem 
+----------
+ 1000kB
+(1 row)
+
+set work_mem = '100.5'; show work_mem;
+SET
+ work_mem 
+----------
+ 100kB
+(1 row)
+
+set work_mem = '1mb';
+ERROR:  invalid value for parameter "work_mem": "1mb"
+HINT:  Valid units for this parameter are "B", "kB", "MB", "GB", and "TB".
+set work_mem = '1 MB'; show work_mem;
+SET
+ work_mem 
+----------
+ 1MB
+(1 row)
+
+set work_mem = '1 MB x';
+ERROR:  invalid value for parameter "work_mem": "1 MB x"
+HINT:  Valid units for this parameter are "B", "kB", "MB", "GB", and "TB".
+set work_mem = ' 1MB '; show work_mem;
+SET
+ work_mem 
+----------
+ 1MB
+(1 row)
+
+set work_mem = '100000B'; show work_mem;
+SET
+ work_mem 
+----------
+ 98kB
+(1 row)
+
+set work_mem = '2TB';
+ERROR:  invalid value for parameter "work_mem": "2TB"
+HINT:  Value exceeds integer range.
+set work_mem = '1TB'; show work_mem;
+SET
+ work_mem 
+----------
+ 1TB
+(1 row)
+
+set work_mem = '3000000000';
+ERROR:  invalid value for parameter "work_mem": "3000000000"
+HINT:  Value exceeds integer range.
+set work_mem = '';
+ERROR:  invalid value for parameter "work_mem": ""
+set work_mem = '10ms';
+ERROR:  invalid value for parameter "work_mem": "10ms"
+HINT:  Valid units for this parameter are "B", "kB", "MB", "GB", and "TB".
+set work_mem = 10; 
+ERROR:  10 kB is outside the valid range for parameter "work_mem" (64 kB .. 2147483647 kB)
+set work_mem = -5; 
+ERROR:  -5 kB is outside the valid range for parameter "work_mem" (64 kB .. 2147483647 kB)
+set work_mem = 65.4; show work_mem;
+SET
+ work_mem 
+----------
+ 65kB
+(1 row)
+
+set statement_timeout = '500us'; show statement_timeout;
+SET
+ statement_timeout 
+-------------------
+ 0
+(1 row)
+
+set statement_timeout = '1500us'; show statement_timeout;
+SET
+ statement_timeout 
+-------------------
+ 2ms
+(1 row)
+
+set statement_timeout = '1.5s'; show statement_timeout;
+SET
+ statement_timeout 
+-------------------
+ 1500ms
+(1 row)
+
+set statement_timeout = '100d';
+ERROR:  invalid value for parameter "statement_timeout": "100d"
+HINT:  Value exceeds integer range.
+set statement_timeout = '2h'; show statement_timeout;
+SET
+ statement_timeout 
+-------------------
+ 2h
+(1 row)
+
+set statement_timeout = '-1';
+ERROR:  -1 ms is outside the valid range for parameter "statement_timeout" (0 ms .. 2147483647 ms)
+set statement_timeout = '10MB';
+ERROR:  invalid value for parameter "statement_timeout": "10MB"
+HINT:  Valid units for this parameter are "us", "ms", "s", "min", "h", and "d".
+set statement_timeout = '1 parsec';
+ERROR:  invalid value for parameter "statement_timeout": "1 parsec"
+HINT:  Valid units for this parameter are "us", "ms", "s", "min", "h", and "d".
+set statement_timeout = 0;
+SET
+set join_collapse_limit = '1s';
+ERROR:  invalid value for parameter "join_collapse_limit": "1s"
+set join_collapse_limit = 0;
+ERROR:  0 is outside the valid range for parameter "join_collapse_limit" (1 .. 2147483647)
+set join_collapse_limit = 'NaN';
+ERROR:  invalid value for parameter "join_collapse_limit": "NaN"
+set join_collapse_limit = 'inf';
+ERROR:  invalid value for parameter "join_collapse_limit": "inf"
+set join_collapse_limit = '1e';
+ERROR:  invalid value for parameter "join_collapse_limit": "1e"
+set join_collapse_limit = '99999999999999999999';
+ERROR:  invalid value for parameter "join_collapse_limit": "99999999999999999999"
+HINT:  Value exceeds integer range.
+set extra_float_digits = 4;
+ERROR:  4 is outside the valid range for parameter "extra_float_digits" (-15 .. 3)
+set extra_float_digits = -2.5; show extra_float_digits;
+SET
+ extra_float_digits 
+--------------------
+ -2
+(1 row)
+
+set seq_page_cost = 'NaN';
+ERROR:  invalid value for parameter "seq_page_cost": "NaN"
+set seq_page_cost = 'inf';
+ERROR:  Infinity is outside the valid range for parameter "seq_page_cost" (0 .. 1.79769e+308)
+set seq_page_cost = -1;
+ERROR:  -1 is outside the valid range for parameter "seq_page_cost" (0 .. 1.79769e+308)
+set seq_page_cost = '1s';
+ERROR:  invalid value for parameter "seq_page_cost": "1s"
+set seq_page_cost = '1e400';
+ERROR:  invalid value for parameter "seq_page_cost": "1e400"
+set seq_page_cost = '0x10'; show seq_page_cost;
+SET
+ seq_page_cost 
+---------------
+ 16
+(1 row)
+
+set seq_page_cost = ' 2.50 '; show seq_page_cost;
+SET
+ seq_page_cost 
+---------------
+ 2.5
+(1 row)
+
+set vacuum_cost_delay = '900us'; show vacuum_cost_delay;
+SET
+ vacuum_cost_delay 
+-------------------
+ 900us
+(1 row)
+
+set vacuum_cost_delay = '80.1ms'; show vacuum_cost_delay;
+SET
+ vacuum_cost_delay 
+-------------------
+ 80100us
+(1 row)
+
+set vacuum_cost_delay = '0.0155'; show vacuum_cost_delay;
+SET
+ vacuum_cost_delay 
+-------------------
+ 15.5us
+(1 row)
+
+set vacuum_cost_delay = '1 fortnight';
+ERROR:  invalid value for parameter "vacuum_cost_delay": "1 fortnight"
+HINT:  Valid units for this parameter are "us", "ms", "s", "min", "h", and "d".
+set vacuum_cost_delay = '0.1s'; show vacuum_cost_delay;
+SET
+ vacuum_cost_delay 
+-------------------
+ 100ms
+(1 row)
+
+set vacuum_cost_delay = '1s';
+ERROR:  1000 ms is outside the valid range for parameter "vacuum_cost_delay" (0 ms .. 100 ms)
+set vacuum_cost_delay = '1kB';
+ERROR:  invalid value for parameter "vacuum_cost_delay": "1kB"
+HINT:  Valid units for this parameter are "us", "ms", "s", "min", "h", and "d".
+set enable_seqscan = 'o';
+ERROR:  parameter "enable_seqscan" requires a Boolean value
+set enable_seqscan = 'of'; show enable_seqscan;
+SET
+ enable_seqscan 
+----------------
+ off
+(1 row)
+
+set enable_seqscan = 'tr'; show enable_seqscan;
+SET
+ enable_seqscan 
+----------------
+ on
+(1 row)
+
+set enable_seqscan = 'fal'; show enable_seqscan;
+SET
+ enable_seqscan 
+----------------
+ off
+(1 row)
+
+set enable_seqscan = ' on';
+ERROR:  parameter "enable_seqscan" requires a Boolean value
+set enable_seqscan = 'Y'; show enable_seqscan;
+SET
+ enable_seqscan 
+----------------
+ on
+(1 row)
+
+set enable_seqscan = 'on1';
+ERROR:  parameter "enable_seqscan" requires a Boolean value
+set enable_seqscan = 2;
+ERROR:  parameter "enable_seqscan" requires a Boolean value
+set debug_parallel_query = 'tr';
+ERROR:  invalid value for parameter "debug_parallel_query": "tr"
+HINT:  Available values: off, on, regress.
+set debug_parallel_query = 't';
+ERROR:  invalid value for parameter "debug_parallel_query": "t"
+HINT:  Available values: off, on, regress.
+set debug_parallel_query = 'yes'; show debug_parallel_query;
+SET
+ debug_parallel_query 
+----------------------
+ on
+(1 row)
+
+set backend_flush_after = '256kB'; show backend_flush_after;
+SET
+ backend_flush_after 
+---------------------
+ 256kB
+(1 row)
+
+set backend_flush_after = 300;
+ERROR:  300 8kB is outside the valid range for parameter "backend_flush_after" (0 8kB .. 256 8kB)
+set backend_flush_after = 5; show backend_flush_after;
+SET
+ backend_flush_after 
+---------------------
+ 40kB
+(1 row)
+
+set min_parallel_table_scan_size = '12kB'; show min_parallel_table_scan_size;
+SET
+ min_parallel_table_scan_size 
+------------------------------
+ 16kB
+(1 row)
+
+set log_min_duration_statement = '1min'; show log_min_duration_statement;
+SET
+ log_min_duration_statement 
+----------------------------
+ 1min
+(1 row)
+
+set log_temp_files = '1.5kB'; show log_temp_files;
+SET
+ log_temp_files 
+----------------
+ 2kB
+(1 row)
+
+set hash_mem_multiplier = 0.5;
+ERROR:  0.5 is outside the valid range for parameter "hash_mem_multiplier" (1 .. 1000)
+set hash_mem_multiplier = 1.23456789; show hash_mem_multiplier;
+SET
+ hash_mem_multiplier 
+---------------------
+ 1.23457
+(1 row)
+
+set geqo_seed = 0.1234567890123; show geqo_seed;
+SET
+ geqo_seed 
+-----------
+ 0.123457
+(1 row)
+
+select set_config('work_mem', 'x', false);
+ERROR:  invalid value for parameter "work_mem": "x"
+select set_config('work_mem', '1.5MB', false);
+ set_config 
+------------
+ 1536kB
+(1 row)
+
+select name, setting, unit from pg_settings where name in ('effective_cache_size', 'vacuum_cost_delay', 'statement_timeout') order by 1;
+         name         |  setting  | unit 
+----------------------+-----------+------
+ effective_cache_size | 134217728 | 8kB
+ statement_timeout    | 0         | ms
+ vacuum_cost_delay    | 100       | ms
+(3 rows)
+
+alter role postgres set work_mem = 'x';
+ERROR:  invalid value for parameter "work_mem": "x"
+alter role postgres set enable_seqscan = 'o';
+ERROR:  parameter "enable_seqscan" requires a Boolean value
+-- FROM CURRENT and TO DEFAULT for a function
+set work_mem = '3MB';
+SET
+set search_path = public, "A b";
+SET
+create function cf1() returns text language sql set work_mem from current set search_path from current as 'select current_setting(''work_mem'') || current_setting(''search_path'')';
+CREATE FUNCTION
+reset work_mem; reset search_path;
+RESET
+RESET
+select cf1(), proconfig from pg_proc where proname = 'cf1';
+       cf1        |                  proconfig                   
+------------------+----------------------------------------------
+ 3MBpublic, "A b" | {work_mem=3MB,"search_path=public, \"A b\""}
+(1 row)
+
+alter function cf1() set work_mem to default;
+ALTER FUNCTION
+select proconfig from pg_proc where proname = 'cf1';
+            proconfig            
+---------------------------------
+ {"search_path=public, \"A b\""}
+(1 row)
+
+alter function cf1() set work_mem = '5MB' set enable_seqscan from current;
+ALTER FUNCTION
+select proconfig from pg_proc where proname = 'cf1';
+                           proconfig                            
+----------------------------------------------------------------
+ {"search_path=public, \"A b\"",work_mem=5MB,enable_seqscan=on}
+(1 row)
+
+alter function cf1() set work_mem = default set enable_seqscan to off;
+ALTER FUNCTION
+select proconfig from pg_proc where proname = 'cf1';
+                     proconfig                      
+----------------------------------------------------
+ {"search_path=public, \"A b\"",enable_seqscan=off}
+(1 row)
+
+alter function cf1() set no_such from current;
+ERROR:  unrecognized configuration parameter "no_such"
+alter function cf1() set no.such from current;
+ERROR:  unrecognized configuration parameter "no.such"
+alter function cf1() set shared_buffers from current;
+ERROR:  parameter "shared_buffers" cannot be changed without restarting the server
+alter function cf1() set server_version from current;
+ERROR:  parameter "server_version" cannot be changed
+alter function cf1() set shared_buffers to default;
+ERROR:  parameter "shared_buffers" cannot be changed without restarting the server
+alter function cf1() set no_such to default;
+ERROR:  unrecognized configuration parameter "no_such"
+create or replace function cf1() returns text language sql set work_mem to default as 'select 1::text';
+CREATE FUNCTION
+select proconfig from pg_proc where proname = 'cf1';
+ proconfig 
+-----------
+ 
+(1 row)
+
+set work_mem = 100; create procedure cp1() language sql set random_page_cost from current set work_mem from current as 'select 1';
+SET
+CREATE PROCEDURE
+select proconfig from pg_proc where proname = 'cp1';
+              proconfig              
+-------------------------------------
+ {random_page_cost=4,work_mem=100kB}
+(1 row)
+
+drop procedure cp1();
+DROP PROCEDURE
+drop function cf1();
+DROP FUNCTION
+create function cf1() returns int language sql set transaction_read_only from current as 'select 1';
+ERROR:  parameter "transaction_read_only" cannot be set locally in functions
+alter function no_such() set schema from current;
+ERROR:  function no_such() does not exist
+create function cf2() returns int language plpgsql set statement_timeout = '1.5s' set seq_page_cost = '1.23456789' as $$ begin return 1; end $$;
+CREATE FUNCTION
+select proconfig from pg_proc where proname = 'cf2';
+                     proconfig                     
+---------------------------------------------------
+ {statement_timeout=1.5s,seq_page_cost=1.23456789}
+(1 row)
+
+drop function cf2();
+DROP FUNCTION

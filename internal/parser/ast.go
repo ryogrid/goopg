@@ -4436,7 +4436,8 @@ type FunctionConfigOp struct {
 	Value    string // comma-joined flattened value(s), SET only
 	// Args is the typed SET value list; the executor flattens it with the
 	// variable's flags (ExtractSetVariableArgs) before storing proconfig.
-	Args []misc.SetArg
+	Args        []misc.SetArg
+	FromCurrent bool // SET name FROM CURRENT: the executor puts in the value
 }
 
 // AlterFunctionStmt — `ALTER FUNCTION name([argtypes]) attribute ...`

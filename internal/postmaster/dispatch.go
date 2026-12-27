@@ -1728,21 +1728,14 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 		}
 	}
 
-	// effective_cache_size: KB -> BLOCKS.
+	// effective_cache_size is in blocks, like the planner's.
 	if eff, ok := get("effective_cache_size"); ok {
-		if kb, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && kb > 0 {
-			ps.EffectiveCacheSize = float64(kb) * 1024 / blockSizeBytesForPlanner
+		if n, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && n > 0 {
+			ps.EffectiveCacheSize = float64(n)
 		}
 	}
 	return ps
 }
-
-// blockSizeBytesForPlanner mirrors optimizer's blockSizeBytes (relsize.go). It
-// is restated here rather than exported because the optimizer's copy is the
-// authority and a second EXPORTED constant would invite the two to drift; the
-// unit test asserts the conversion against the planner's own default instead of
-// against this number.
-const blockSizeBytesForPlanner = 8192
 
 // sessionPlannerFingerprint returns the plan-cache fingerprint for sess: its
 // full PlannerSettings value plus its four scan-method toggles.

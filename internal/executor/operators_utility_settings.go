@@ -453,6 +453,16 @@ func flattenFunctionConfigOps(ctx *Context, pos int, ops []parser.FunctionConfig
 		}
 		var value *string
 		if !op.Reset {
+			if op.FromCurrent {
+				cur, ok := liveXactSetting(ctx, op.Name)
+				if !ok && ctx.GetSettingDisplay != nil {
+					cur, ok = ctx.GetSettingDisplay(op.Name)
+				}
+				if !ok {
+					return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("unrecognized configuration parameter \"%s\"", op.Name)}
+				}
+				op.Value = cur
+			}
 			if op.Args != nil {
 				v, err := misc.FlattenSetArgs(op.Name, op.Args)
 				if err != nil {

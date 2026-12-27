@@ -1027,12 +1027,7 @@ func (p *parser) consumeFunctionAttribute() {
 // separate top-level `SET SCHEMA` rule, which callers must check for first.
 // Caller has already consumed the SET keyword. Mirrors gram.y's var_name
 // {TO|=} var_value | var_name FROM CURRENT grammar order: the config name is
-// always parsed BEFORE the TO/=/FROM-CURRENT form. Returns ok=false for
-// `FROM CURRENT` / `TO DEFAULT` (goopg has no per-session GUC snapshot to
-// capture at CREATE/ALTER time, so both collapse to "leave unset" rather
-// than a distinguishable stored value — a documented simplification, see
-// docs/design/0015-0002-pg-proc-catalog-and-routine-registry.md), true with
-// a populated FunctionConfigOp otherwise.
+// always parsed BEFORE the TO/=/FROM-CURRENT form. TO DEFAULT is RESET.
 func (p *parser) parseFunctionConfigSetClause() (FunctionConfigOp, bool, error) {
 	if p.cur().Kind != TokenIdent && p.cur().Kind != TokenQuotedIdent && p.cur().Kind != TokenKeyword {
 		return FunctionConfigOp{}, false, p.errAtCur("expected configuration parameter name after SET")
@@ -1047,7 +1042,7 @@ func (p *parser) parseFunctionConfigSetClause() (FunctionConfigOp, bool, error) 
 	if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwFrom {
 		p.advance() // FROM
 		p.acceptIdentKeyword("current")
-		return FunctionConfigOp{}, false, nil
+		return FunctionConfigOp{Name: name, FromCurrent: true}, true, nil
 	}
 	// DEFAULT lexes as the reserved keyword KwDefault (TokenKeyword), never
 	// TokenIdent — acceptIdentKeyword("default") would never match it, the
@@ -1055,7 +1050,7 @@ func (p *parser) parseFunctionConfigSetClause() (FunctionConfigOp, bool, error) 
 	// file. Must be checked before parseSetValueAtoms, which would otherwise
 	// happily consume the bare keyword as if "default" were a literal value.
 	if p.acceptKeyword(KwDefault) {
-		return FunctionConfigOp{}, false, nil
+		return FunctionConfigOp{Reset: true, Name: name}, true, nil
 	}
 	if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
 		return FunctionConfigOp{}, false, nil

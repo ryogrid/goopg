@@ -411,3 +411,7 @@ The generated cells follow three conventions:
 
 A column-wise diff of the view against the oracle is empty. Regress
 opr\_sanity 717→369, type\_sanity 56→41, psql 739→608.
+
+**Follow-up (P17-139): `SET name FROM CURRENT` stores the value that the session has
+now, and `SET name TO DEFAULT` is `RESET name`,** as in `update_proconfig_value`. Both
+were accepted and dropped before.

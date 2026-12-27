@@ -2015,14 +2015,7 @@ fn_attr:
 	| SET fn_config_name fn_config_value
 			{
 				n, cv := $2, fnConfigOf($3)
-				$$ = func(a *fnAttrs) {
-					/* FROM CURRENT / TO DEFAULT record NO config op: goopg has
-					   no GUC snapshot to capture (function.go
-					   parseFunctionConfigSetClause returns ok=false). */
-					if cv != nil {
-						a.configOps = append(a.configOps, cv.op(n))
-					}
-				}
+				$$ = func(a *fnAttrs) { a.configOps = append(a.configOps, cv.op(n)) }
 			}
 	| RESET ALL                   { $$ = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(false, true, "", "")) } }
 	| RESET fn_config_name        { n := $2; $$ = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(true, false, n, "")) } }
@@ -2057,7 +2050,7 @@ fn_config_value:
 					$$ = &fnConfigVal{text: $2, args: setArgsAt(yylex, $<p>2)}
 				}
 			}
-	| FROM CURRENT_P                { $$ = nil }
+	| FROM CURRENT_P                { $$ = &fnConfigVal{current: true} }
 
 /* set_value_list keeps only its FIRST atom (its callers recover the rest from
    the token stream via lexerState.setValueAtoms, which scans a whole SET
@@ -3008,11 +3001,11 @@ alter_fn_action:
 				if eqFold(n, "schema") {
 					$$ = alterFnSchema(cv.textOrUnset())
 				} else {
-					$$ = alterFnConfig(cv.op(n), cv != nil)
+					$$ = alterFnConfig(cv.op(n))
 				}
 			}
-	| RESET ALL                      { $$ = alterFnConfig(NewFunctionConfigOp(false, true, "", ""), true) }
-	| RESET fn_config_name           { $$ = alterFnConfig(NewFunctionConfigOp(true, false, $2, ""), true) }
+	| RESET ALL                      { $$ = alterFnConfig(NewFunctionConfigOp(false, true, "", "")) }
+	| RESET fn_config_name           { $$ = alterFnConfig(NewFunctionConfigOp(true, false, $2, "")) }
 
 /* CURRENT_USER / SESSION_USER / CURRENT_ROLE all collapse to the sentinel
    "current_user", and so does an unparsable name (ddl.go's else branch). */
