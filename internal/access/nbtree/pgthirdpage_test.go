@@ -175,13 +175,7 @@ func TestBulkSeparatorReserveIsExactAndSufficient(t *testing.T) {
 	// candidate G; upstream's BTREE_DEFAULT_FILLFACTOR). That reserve is
 	// expected; what this guard still catches is the RETIRED constant reserve
 	// being charged on top of it.
-	fillReserve := 0
-	if slot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: rootStart}); err == nil {
-		slot.RLock()
-		fillReserve = leafFillFactorReserve(slot.Page())
-		slot.RUnlock()
-		pool.Unpin(slot)
-	}
+	const fillReserve = storage.BlockSize * (100 - BTreeDefaultFillFactor) / 100
 	if tightest >= fillReserve+legacyReserve {
 		t.Fatalf("tightest packed leaf has %d free bytes, more than the %d-byte fill-factor reserve plus the retired %d-byte constant — the constant reserve was never given back",
 			tightest, fillReserve, legacyReserve)

@@ -27,6 +27,7 @@ type gate struct {
 
 	mu      sync.Mutex
 	breakAt string // cuts one connection at a message with this text
+	holdAt  string // swallows one message with this text
 }
 
 func newGate(t *testing.T, target string) *gate {
@@ -74,9 +75,16 @@ func (g *gate) pass(c net.Conn, target string) {
 		if cut {
 			g.breakAt = ""
 		}
+		held := g.holdAt != "" && bytes.Contains(buf[:n], []byte(g.holdAt))
+		if held {
+			g.holdAt = ""
+		}
 		g.mu.Unlock()
 		if cut {
 			return
+		}
+		if held {
+			continue
 		}
 		if _, err := s.Write(buf[:n]); err != nil {
 			return
@@ -88,6 +96,12 @@ func (g *gate) breakNext(text string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.breakAt = text
+}
+
+func (g *gate) holdNext(text string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.holdAt = text
 }
 
 func (g *gate) port() int { return g.ln.Addr().(*net.TCPAddr).Port }
@@ -427,5 +441,100 @@ func TestConnectIsLeftBehind(t *testing.T) {
 	}
 	if len(s.warnings) != 0 {
 		t.Errorf("warnings: %q", s.warnings)
+	}
+}
+
+// TestConnectSavepointRefused: the connection is lost for the outer levels, too, as in upstream.
+func TestConnectSavepointRefused(t *testing.T) {
+	pg := startPG(t)
+	s := newTestSession(t, executor.SessionInfo{})
+	um := s.addServer("s", pg.Port(), nil, nil)
+	cc, err := sessionCache(s.Context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.XactCallbacks.Begin()
+	cc.xactGotConnection = true
+	e := cc.enterEntry(um.OID)
+	k, err := cc.newConnector(s.Context, e, um)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pendingConnect{entry: e, user: um, level: 2, begin: []string{"START TRANSACTION", "SAVEPOINT 1"}, cancel: func() {}, done: make(chan struct{})}
+	e.conn, e.xactDepth = &RemoteConn{Conn: &client.Conn{}, PendingAreq: p, cache: cc}, 2
+	go p.run(context.Background(), k)
+	if err := p.Process(s.Context); err == nil || err.(*executor.ExecError).Code != "42601" || e.xactDepth != 1 {
+		t.Errorf("error %v, depth %d", err, e.xactDepth)
+	}
+	if err := cc.subxactCallback(context.Background(), executor.SubXactAbort, 2); err != nil || e.xactDepth != 1 {
+		t.Errorf("rollback to: %v, depth %d", err, e.xactDepth)
+	}
+	if err := s.XactCallbacks.PreCommit(s.Context); err == nil || err.(*executor.ExecError).Code != "08000" {
+		t.Errorf("commit: %v", err)
+	}
+	s.XactCallbacks.Abort()
+	if e.conn != nil {
+		t.Error("the connection is kept")
+	}
+}
+
+// TestUnaskedConnection: only the end of the level that has made it closes one that
+// upstream would not have.
+func TestUnaskedConnection(t *testing.T) {
+	pg := startPG(t)
+	s := newTestSession(t, executor.SessionInfo{})
+	cc, err := sessionCache(s.Context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, end := range []executor.SubXactEvent{executor.SubXactAbort, executor.SubXactPreCommit} {
+		um := s.addServer("s"+strconv.Itoa(i), pg.Port(), nil, nil)
+		s.XactCallbacks.Begin()
+		c := s.connect(um)
+		if _, err := c.ExecQuery(s.Context, "SAVEPOINT s2"); err != nil {
+			t.Fatal(err)
+		}
+		e := cc.enterEntry(um.OID)
+		e.xactDepth, e.unasked = 2, true
+		if err := cc.subxactCallback(context.Background(), end, 3); err != nil || e.conn != c || e.xactDepth != 2 {
+			t.Errorf("after level 3: %v, %+v", err, e)
+		}
+		if err := cc.subxactCallback(context.Background(), end, 2); err != nil || e.conn != nil || e.xactDepth != 0 {
+			t.Errorf("after level 2: %v, %+v", err, e)
+		}
+		s.XactCallbacks.Abort()
+	}
+	if len(s.warnings) != 0 {
+		t.Errorf("warnings: %q", s.warnings)
+	}
+}
+
+// TestStartIsLostLate: the server ends the connection only when the abort has asked it to
+// cancel START TRANSACTION. Nothing was done on it, so there is no warning.
+func TestStartIsLostLate(t *testing.T) {
+	pg := startPG(t)
+	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(pg.Port()))
+	for _, parallel := range []string{"false", "true"} {
+		s := newTestSession(t, executor.SessionInfo{})
+		g := newGate(t, target)
+		g.open()
+		um := s.addServer("s", g.port(), []string{"parallel_abort=" + parallel}, nil)
+		s.XactCallbacks.Begin()
+		s.connect(um)
+		s.XactCallbacks.Abort()
+		held := g.waiting(t)
+		g.holdNext("START TRANSACTION")
+		s.XactCallbacks.Begin()
+		if c, err := getConnection(s.Context, um, false, true); err != nil || c.PendingAreq == nil {
+			t.Fatalf("%v, %v", c, err)
+		}
+		go func() {
+			g.waiting(t) // the cancel request
+			held.Close()
+		}()
+		s.XactCallbacks.Abort()
+		if e := existingCache(s.Context).enterEntry(um.OID); e.conn != nil || len(s.warnings) != 0 {
+			t.Errorf("parallel_abort %s: warnings %q, %+v", parallel, s.warnings, e)
+		}
 	}
 }

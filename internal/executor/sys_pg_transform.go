@@ -16,6 +16,7 @@ import (
 	"encoding/binary"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -39,10 +40,10 @@ func PGTransformColumnsPG18() []catalog.Column {
 }
 
 // buildPGTransformRow builds the pg_transform row for a user transform.
-func buildPGTransformRow(tf *catalog.Transform) Row {
+func buildPGTransformRow(trftype uint32, tf *catalog.Transform) Row {
 	return Row{
 		NewIntDatum(int64(tf.OID)),
-		NewIntDatum(int64(catalog.TypeNameToOID(tf.TypeName))),
+		NewIntDatum(int64(trftype)),
 		NewIntDatum(int64(catalog.LanguageNameToOID(tf.Lang))),
 		NewIntDatum(int64(tf.FromFuncOID)),
 		NewIntDatum(int64(tf.ToFuncOID)),
@@ -68,8 +69,9 @@ func writeTransformCatalogRow(ctx *Context, tf *catalog.Transform) error {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
+	trftype := parsefunc.NewCatalog(ctxPlanCatalog(ctx)).TypeOID(catalog.Type{Name: tf.TypeName})
 	stampTransformRow(ctx, tf.OID)
-	tid, err := writeHeapRowCanonical(ctx, pgTransformRel(ctx, tf.OID), PGTransformColumnsPG18(), buildPGTransformRow(tf))
+	tid, err := writeHeapRowCanonical(ctx, pgTransformRel(ctx, tf.OID), PGTransformColumnsPG18(), buildPGTransformRow(trftype, tf))
 	if err != nil {
 		return err
 	}

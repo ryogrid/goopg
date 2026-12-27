@@ -1241,6 +1241,9 @@ type SubPlanSiteStats struct {
 	// plan; scopeKnown marks it computed (scopedSublinkKey, M0146-0079).
 	readsPastParent bool
 	scopeKnown      bool
+
+	// tooBig says that the values of an ANY or ALL sublink do not fit in the cache.
+	tooBig bool
 }
 
 // SessionUserName returns the authenticated login role for this connection

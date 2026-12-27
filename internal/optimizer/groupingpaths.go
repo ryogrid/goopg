@@ -103,6 +103,9 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	// when the rel carries rows.
 	if sr := searchedJoinInputRelOf(child); sr != nil && sr.Rows > 0 {
 		seed.Rows = sr.Rows
+		if sr.CheapestTotal != nil {
+			seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+		}
 		// The rows of the path: an Append of joins of partitions has those of
 		// its members, which are not the estimate of the rel.
 		if pc := upperInputPathCost(child); pc.CostSet && pc.PlanRows > 0 {
@@ -128,6 +131,7 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 		ct.ParallelSafe = grouped.ParallelSafeForPath() && p.ParallelSafe
 		ct.Rows = p.Rows
 		ct.Cost = p.Cost
+		ct.DisabledNodes, ct.disabledBelow = p.DisabledNodes, true
 		seed = ct
 		child = c2
 	}
@@ -961,6 +965,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						cs.ParallelSafe = grouped.ParallelSafeForPath() && cand.ParallelSafe
 						cs.Rows = cand.Rows
 						cs.Cost = cand.Cost
+						cs.DisabledNodes, cs.disabledBelow = cand.DisabledNodes, true
 						cs.Pathkeys = candKeys[i]
 						in := cs
 						if !contained {
@@ -1012,8 +1017,9 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 				// input_rel->pathlist (add_paths_to_grouping_rel,
 				// planner.c:7128). The legacy display cost above is a
 				// rule-era estimate that undercut the rel's own seq path.
-				if c, ok := searchRelIndexPathCost(child, idxChild); ok {
-					idxSeed.Cost = c
+				if p := searchRelIndexPath(child, idxChild); p != nil {
+					idxSeed.Cost = p.Cost
+					idxSeed.DisabledNodes, idxSeed.disabledBelow = p.DisabledNodes, true
 				}
 				idxWidth := aggInputPGWidth(idxChild, idxSpec)
 				addAggPath(grouped, &Path{
@@ -1271,15 +1277,14 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 // rather than replicating that); no usable index ⇒ absent. The deleted proxy
 // gate (`enable_hashagg = off`) is deliberately NOT re-checked: price
 // competition replaces it, and the GUC-on PK-FD pin (§5 gate) adjudicates.
-// searchRelIndexPathCost returns the cost of the cheapest unparameterised
-// index path on idxChild's index in the pathlist of the search rel child
-// came from. ok is false when child is not a join-search product (the
-// legacy arm) or the rel holds no such path — the caller keeps its own
-// estimate then.
-func searchRelIndexPathCost(child, idxChild Node) (Cost, bool) {
+// searchRelIndexPath returns the cheapest unparameterised index path on idxChild's index
+// in the pathlist of the search rel child came from. It is nil when child is not a
+// join-search product (the legacy arm) or the rel holds no such path — the caller keeps
+// its own estimate then.
+func searchRelIndexPath(child, idxChild Node) *Path {
 	rel := searchedJoinInputRelOf(child)
 	if rel == nil {
-		return Cost{}, false
+		return nil
 	}
 	n := idxChild
 	if f, ok := n.(*Filter); ok {
@@ -1293,7 +1298,7 @@ func searchRelIndexPathCost(child, idxChild Node) (Cost, bool) {
 		idx = x.Index
 	}
 	if idx == nil {
-		return Cost{}, false
+		return nil
 	}
 	var best *Path
 	for _, p := range rel.Pathlist {
@@ -1304,10 +1309,7 @@ func searchRelIndexPathCost(child, idxChild Node) (Cost, bool) {
 			best = p
 		}
 	}
-	if best == nil {
-		return Cost{}, false
-	}
-	return best.Cost, true
+	return best
 }
 
 func indexOrderedAggInput(aggNode *Aggregate, child Node, cat catalog.Catalog) (newChild Node, spec *Aggregate, ok bool) {

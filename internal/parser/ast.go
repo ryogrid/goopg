@@ -893,6 +893,9 @@ type ColumnDefinition struct {
 }
 
 func (d ColumnDefinition) Pos() int          { return d.pos }
+// CollationPos is the position of COLLATE.
+func (d ColumnDef) CollationPos() int { return d.collatePos }
+
 func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
@@ -1513,6 +1516,7 @@ const (
 
 type ColumnDef struct {
 	pos     int
+	collatePos int `dump:"-"`
 	Name    string
 	Type    ColumnType
 	NotNull bool
@@ -4719,8 +4723,12 @@ type CreateDomainStmt struct {
 	// base type's collation). M0110-0001e1.
 	Collation *ObjectName
 
-	typePos int // byte offset of the base type name (DefineDomain's errposition)
+	typePos   int // byte offset of the base type name (DefineDomain's errposition)
+	notNullAt int
 }
+
+// NotNullAt is the number of Checks written before NOT NULL.
+func (s *CreateDomainStmt) NotNullAt() int { return s.notNullAt }
 
 // TypePos is the base type name's byte offset. M0110-0001e1.
 func (s *CreateDomainStmt) TypePos() int { return s.typePos }

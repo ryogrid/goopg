@@ -18,7 +18,8 @@ func (w *aggWalker) returnsSet(x *parser.FuncCall) bool {
 		return isSetCall(x, w.cat)
 	}
 	defer pauseWatch(w.cat)()
-	own := planState{} // subqueries in the arguments get no numbers of the statement
+	// Subqueries in the arguments get no numbers of the statement, and only their types count.
+	own := planState{analysisOnly: true}
 	if st := planStateOf(w.cat); st != nil {
 		own.ctes, own.settings = st.ctes, st.settings
 	}

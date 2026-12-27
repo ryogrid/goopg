@@ -995,6 +995,8 @@ type BTree struct {
 	logSplit LogSplitFunc
 	searches *int64 // see CountSearches
 
+	fillFactor int // Options.FillFactor
+
 	// deadTIDs, when non-nil, lets the split path reclaim index entries whose
 	// heap tuple is dead to all (dead_purge.go). nil = disabled, no behaviour
 	// change.
@@ -1961,6 +1963,11 @@ type Options struct {
 	// NoDedup makes an index without posting lists. Only for making one: an
 	// existing index says so in its metapage.
 	NoDedup bool
+	// FillFactor is that of the leaves of a bulk build in percent, 0 for the default.
+	FillFactor int
+	// PlainItems makes a bulk build without posting lists: for a unique index, or with
+	// deduplicate_items = off (_bt_load).
+	PlainItems bool
 	// DeadTIDs, when non-nil, enables the split-path dead-entry purge
 	// (dead_purge.go). The executor supplies a heap-verified filter; leaving
 	// it nil keeps the pre-existing behaviour exactly.

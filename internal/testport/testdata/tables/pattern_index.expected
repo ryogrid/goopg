@@ -1,0 +1,463 @@
+-- Index conditions of LIKE and regular expressions with a fixed prefix.
+create table rt(a text collate "C", v varchar(20) collate "C", p text, c char(10) collate "C", n name, y bytea, k int);
+CREATE TABLE
+insert into rt select 'ab'||(i%700)||'x', 'ab'||(i%700)||'x', 'ab'||(i%700)||'x', 'ab'||(i%700), 'ab'||(i%700)||'x', decode('ff'||lpad(to_hex(i%700),4,'0'),'hex'), i from generate_series(1,20000) i;
+INSERT 0 20000
+insert into rt(a,k) values ('a\b1',-1),('a\bc',-2),('abc1',-3),('é1',-4),('ê1',-5),('12Ab',-6),('12ab',-7),('',-8),(null,-9);
+INSERT 0 9
+create index rta on rt(a); create index rtv on rt(v); create index rtp on rt(p text_pattern_ops); create index rtc on rt(c); create index rtn on rt(n); create index rty on rt(y);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+create index rtl on rt(lower(a)); create index rtk on rt(k) where a like 'ab6%';
+CREATE INDEX
+CREATE INDEX
+analyze rt;
+ANALYZE
+set enable_seqscan = off;
+SET
+explain (costs off) select k from rt where a like 'ab12%';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (a ~~ 'ab12%'::text)
+   ->  Bitmap Index Scan on rta
+         Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where a like 'ab12x';
+               QUERY PLAN                
+-----------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (a ~~ 'ab12x'::text)
+   ->  Bitmap Index Scan on rta
+         Index Cond: (a = 'ab12x'::text)
+(4 rows)
+
+explain (costs off) select k from rt where a ~ '^ab12';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (a ~ '^ab12'::text)
+   ->  Bitmap Index Scan on rta
+         Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where a ~ '^ab12x$';
+               QUERY PLAN                
+-----------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (a ~ '^ab12x$'::text)
+   ->  Bitmap Index Scan on rta
+         Index Cond: (a = 'ab12x'::text)
+(4 rows)
+
+explain (costs off) select k from rt where v ~ '^ab12';
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: ((v)::text ~ '^ab12'::text)
+   ->  Bitmap Index Scan on rtv
+         Index Cond: (((v)::text >= 'ab12'::text) AND ((v)::text < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where v like 'ab12%';
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: ((v)::text ~~ 'ab12%'::text)
+   ->  Bitmap Index Scan on rtv
+         Index Cond: (((v)::text >= 'ab12'::text) AND ((v)::text < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where p ~ '^ab12';
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (p ~ '^ab12'::text)
+   ->  Bitmap Index Scan on rtp
+         Index Cond: ((p ~>=~ 'ab12'::text) AND (p ~<~ 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where c ~ '^ab12';
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (c ~ '^ab12'::text)
+   ->  Bitmap Index Scan on rtc
+         Index Cond: ((c >= 'ab12'::bpchar) AND (c < 'ab13'::bpchar))
+(4 rows)
+
+explain (costs off) select k from rt where c like 'ab12%';
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (c ~~ 'ab12%'::text)
+   ->  Bitmap Index Scan on rtc
+         Index Cond: ((c >= 'ab12'::bpchar) AND (c < 'ab13'::bpchar))
+(4 rows)
+
+explain (costs off) select k from rt where n ~ '^ab12';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (n ~ '^ab12'::text)
+   ->  Bitmap Index Scan on rtn
+         Index Cond: ((n >= 'ab12'::text) AND (n < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where n like 'ab12x';
+               QUERY PLAN                
+-----------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (n ~~ 'ab12x'::text)
+   ->  Bitmap Index Scan on rtn
+         Index Cond: (n = 'ab12x'::text)
+(4 rows)
+
+explain (costs off) select k from rt where y like '\377\000\001%'::bytea;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (y ~~ '\xff000125'::bytea)
+   ->  Bitmap Index Scan on rty
+         Index Cond: ((y >= '\xff0001'::bytea) AND (y < '\xff0002'::bytea))
+(4 rows)
+
+explain (costs off) select k from rt where lower(a) ~ '^ab12';
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (lower(a) ~ '^ab12'::text)
+   ->  Bitmap Index Scan on rtl
+         Index Cond: ((lower(a) >= 'ab12'::text) AND (lower(a) < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where a ilike '12a%';
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Index Scan using rta on rt
+   Index Cond: ((a >= '12'::text) AND (a < '13'::text))
+   Filter: (a ~~* '12a%'::text)
+(3 rows)
+
+explain (costs off) select k from rt where a ~* '^12a';
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Index Scan using rta on rt
+   Index Cond: ((a >= '12'::text) AND (a < '13'::text))
+   Filter: (a ~* '^12a'::text)
+(3 rows)
+
+explain (costs off) select k from rt where a like 'ab#_1%' escape '#';
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Index Scan using rta on rt
+   Index Cond: ((a >= 'ab_1'::text) AND (a < 'ab_2'::text))
+   Filter: (a ~~ 'ab\_1%'::text)
+(3 rows)
+
+explain (costs off) select k from rt where a like 'a\\b%';
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Index Scan using rta on rt
+   Index Cond: ((a >= 'a\b'::text) AND (a < 'a\c'::text))
+   Filter: (a ~~ 'a\\b%'::text)
+(3 rows)
+
+explain (costs off) select k from rt where a like 'é%';
+                      QUERY PLAN                      
+------------------------------------------------------
+ Index Scan using rta on rt
+   Index Cond: ((a >= 'é'::text) AND (a < 'ê'::text))
+   Filter: (a ~~ 'é%'::text)
+(3 rows)
+
+explain (costs off) select k from rt where a like '';
+             QUERY PLAN             
+------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (a ~~ ''::text)
+   ->  Bitmap Index Scan on rta
+         Index Cond: (a = ''::text)
+(4 rows)
+
+explain (costs off) select k from rt where a similar to 'ab12%';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: (a ~ '^(?:ab12.*)$'::text)
+   ->  Bitmap Index Scan on rta
+         Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where a ~ '^ab12' or a ~ '^ab13';
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Recheck Cond: ((a ~ '^ab12'::text) OR (a ~ '^ab13'::text))
+   Filter: ((a ~ '^ab12'::text) OR (a ~ '^ab13'::text))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on rta
+               Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+         ->  Bitmap Index Scan on rta
+               Index Cond: ((a >= 'ab13'::text) AND (a < 'ab14'::text))
+(8 rows)
+
+explain (costs off) select k from rt where a like 'ab12%' or v like 'ab13%';
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Recheck Cond: ((a ~~ 'ab12%'::text) OR ((v)::text ~~ 'ab13%'::text))
+   Filter: ((a ~~ 'ab12%'::text) OR ((v)::text ~~ 'ab13%'::text))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on rta
+               Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+         ->  Bitmap Index Scan on rtv
+               Index Cond: (((v)::text >= 'ab13'::text) AND ((v)::text < 'ab14'::text))
+(8 rows)
+
+explain (costs off) select k from rt where a like 'ab12%' and k between 100 and 200;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: ((a ~~ 'ab12%'::text) AND (k >= 100) AND (k <= 200))
+   ->  Bitmap Index Scan on rta
+         Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+(4 rows)
+
+explain (costs off) select k from rt where a ~ '^ab12' and v ~ '^ab12';
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Bitmap Heap Scan on rt
+   Filter: ((a ~ '^ab12'::text) AND ((v)::text ~ '^ab12'::text))
+   ->  BitmapAnd
+         ->  Bitmap Index Scan on rta
+               Index Cond: ((a >= 'ab12'::text) AND (a < 'ab13'::text))
+         ->  Bitmap Index Scan on rtv
+               Index Cond: (((v)::text >= 'ab12'::text) AND ((v)::text < 'ab13'::text))
+(7 rows)
+
+explain (costs off) select a, k from rt where a like 'ab6%' and k < 100;
+         QUERY PLAN         
+----------------------------
+ Index Scan using rtk on rt
+   Index Cond: (k < 100)
+(2 rows)
+
+explain (costs off) select x.k from rt x join rt y on x.k = y.k where x.a ~ '^ab12x';
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (y.k = x.k)
+   ->  Seq Scan on rt y
+         Disabled: true
+   ->  Hash
+         ->  Bitmap Heap Scan on rt x
+               Filter: (a ~ '^ab12x'::text)
+               ->  Bitmap Index Scan on rta
+                     Index Cond: ((a >= 'ab12x'::text) AND (a < 'ab12y'::text))
+(9 rows)
+
+select count(*) from rt where a like 'ab12%'; select count(*) from rt where a like 'ab12x'; select count(*) from rt where a ~ '^ab12'; select count(*) from rt where a ~ '^ab12x$';
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+    29
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+    29
+(1 row)
+
+select count(*) from rt where v ~ '^ab12'; select count(*) from rt where v like 'ab12%'; select count(*) from rt where p ~ '^ab12'; select count(*) from rt where p like 'ab12%'; select count(*) from rt where c ~ '^ab12'; select count(*) from rt where c like 'ab12%'; select count(*) from rt where c like 'ab12';
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from rt where n ~ '^ab12'; select count(*) from rt where n like 'ab12x'; select count(*) from rt where y like '\377\000\001%'::bytea; select count(*) from rt where lower(a) ~ '^ab12';
+ count 
+-------
+   319
+(1 row)
+
+ count 
+-------
+    29
+(1 row)
+
+ count 
+-------
+    29
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+select k from rt where a like 'a\bc%' order by k; select k from rt where a like 'a\\b%' order by k; select k from rt where a like 'a#\bc' escape '#'; select k from rt where a like 'é%'; select k from rt where a ilike 'É%'; select k from rt where a like ''; select k from rt where a ilike '12a%' order by k; select k from rt where a ~* '^12a' order by k; select k from rt where a ~ '^$';
+ k  
+----
+ -3
+(1 row)
+
+ k  
+----
+ -2
+ -1
+(2 rows)
+
+ k  
+----
+ -2
+(1 row)
+
+ k  
+----
+ -4
+(1 row)
+
+ k 
+---
+(0 rows)
+
+ k  
+----
+ -8
+(1 row)
+
+ k  
+----
+ -7
+ -6
+(2 rows)
+
+ k  
+----
+ -7
+ -6
+(2 rows)
+
+ k  
+----
+ -8
+(1 row)
+
+select count(*) from rt where a ~ '^ab12' or a ~ '^ab13'; select count(*) from rt where a like 'ab12%' or v like 'ab13%'; select count(*) from rt where a ~ '^ab12' and v ~ '^ab12x$'; select count(*) from rt where a like 'ab6%' and k < 100;
+ count 
+-------
+   638
+(1 row)
+
+ count 
+-------
+   638
+(1 row)
+
+ count 
+-------
+    29
+(1 row)
+
+ count 
+-------
+    11
+(1 row)
+
+select k from rt where a ~ '^ab12' order by a, k limit 3; select k from rt where a like 'ab12%5x' and k < 1000 order by k;
+  k   
+------
+  120
+  820
+ 1520
+(3 rows)
+
+  k  
+-----
+ 125
+ 825
+(2 rows)
+
+select count(*) from rt where a not like 'ab%'; select count(*) from rt where a !~ '^ab'; select count(*) from rt where a like null;
+ count 
+-------
+     7
+(1 row)
+
+ count 
+-------
+     7
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+set work_mem = '64kB'; set enable_indexscan = off;
+SET
+SET
+select count(*) from rt where a like 'ab%9x' or v like 'ab13%'; select count(*) from rt where a like 'ab%9x' and v like 'ab1%';
+ count 
+-------
+  2290
+(1 row)
+
+ count 
+-------
+   319
+(1 row)
+
+delete from rt where a ~ '^ab69'; update rt set k = 0 where a like 'ab68%'; select count(*), count(*) filter (where k = 0) from rt;
+DELETE 309
+UPDATE 309
+ count | count 
+-------+-------
+ 19700 |   309
+(1 row)
+

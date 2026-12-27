@@ -4558,6 +4558,7 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		if lowOp == parser.OpGt {
 			op = ">"
 		}
+		op = patternOperator(index, colPos, op)
 		low = indexCondClause(col, op, lowKey, reg, indexKeyColumnType(tbl, index, colPos))
 	}
 	if highKey != nil {
@@ -4565,6 +4566,7 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		if highOp == parser.OpLt {
 			op = "<"
 		}
+		op = patternOperator(index, colPos, op)
 		high = indexCondClause(col, op, highKey, reg, indexKeyColumnType(tbl, index, colPos))
 	}
 	if len(order) == 0 {
@@ -4607,6 +4609,14 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		}
 	}
 	return parts
+}
+
+// patternOperator is the operator as the class of the index column has it.
+func patternOperator(index *catalog.Index, col int, op string) string {
+	if col < len(index.ColOpClasses) && strings.HasSuffix(index.ColOpClasses[col], "_pattern_ops") {
+		return "~" + op + "~"
+	}
+	return op
 }
 
 // nullTestIndexCondTexts renders a column's NullTest index quals — the
@@ -5115,8 +5125,7 @@ type subPlanReg struct {
 	// this node; nothing else reads it.
 	paramRow optimizer.Node
 	// hashMemLimit is the session's hash_mem in bytes (work_mem *
-	// hash_mem_multiplier), which decides whether a SubPlan renders as
-	// `hashed` (subPlanUsesHashTable). 0 means unknown: the defaults.
+	// hash_mem_multiplier), for the partitions of a hashed aggregation. 0 means unknown.
 	hashMemLimit int64
 	// cte holds the CTE bodies lifted out of their reference sites for this
 	// render, so a multiply-referenced CTE prints once as a `CTE <name>`
@@ -6806,7 +6815,7 @@ func belowRelabel(e optimizer.Expr) optimizer.Expr {
 // column, ANDed, as the testexpr does. NOT IN is the boolean NOT above it.
 // M0146-0002g.
 func formatSubPlanInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool, operand, op, quant string) string {
-	hashed := subPlanUsesHashTable(x, reg)
+	hashed := subPlanUsesHashTable(x)
 	ref := subPlanNameHashed(reg, x, x.Plan, hashed)
 	if hashed {
 		ref = "hashed " + ref
@@ -6828,31 +6837,9 @@ func formatSubPlanInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool, o
 	return s
 }
 
-// subPlanUsesHashTable is subplan_is_hashable (subselect.c) for the shapes
-// goopg's executor hashes (evalInHashProbe): an uncorrelated ANY sublink
-// over a single operand with plain equality, whose estimated result —
-// rows × (MAXALIGN(width) + MAXALIGN(SizeofHeapTupleHeader)) — fits in
-// hash_mem. PG never hashes an ALL sublink.
-func subPlanUsesHashTable(x *optimizer.InExpr, reg *subPlanReg) bool {
-	if x == nil || x.Plan == nil || !x.IsNonCorrelated || x.AllOp || x.NotEqualAny ||
-		(x.AnyOp != 0 && x.AnyOp != parser.OpEq) || !hashedSubPlanEnabled() {
-		return false
-	}
-	if row, isRow := x.Operand.(*optimizer.RowExpr); isRow && len(row.Elems) > 1 &&
-		!x.UnknownEqFalse {
-		// A row-operand IN hashes only for the EXISTS→ANY conversions'
-		// two-valued licence (evalRowHashProbe); a parser-written
-		// (a,b) IN (...) keeps the linear path and is never `hashed`.
-		return false
-	}
-	rows, _, _, width := explainCostFields(x.Plan, optimizer.EstimateRows(x.Plan))
-	maxAlign := func(n int) int { return (n + 7) &^ 7 }
-	size := float64(rows) * float64(maxAlign(width)+maxAlign(23))
-	limit := hashsize.HashMemLimit(0, 0)
-	if reg != nil && reg.hashMemLimit > 0 {
-		limit = reg.hashMemLimit
-	}
-	return size <= float64(limit)
+// subPlanUsesHashTable reports a `hashed SubPlan`.
+func subPlanUsesHashTable(x *optimizer.InExpr) bool {
+	return x != nil && x.Plan != nil && optimizer.SubPlanIsHashed(x) && hashedSubPlanEnabled()
 }
 
 // formatThroughInlinedCTE renders a column of a transparent inlined CTE
@@ -6922,8 +6909,7 @@ func cteBodyKeptAsSubquery(n optimizer.Node) bool {
 	return false
 }
 
-// explainHashMem is the session's hash_mem in bytes, the limit
-// subPlanUsesHashTable compares against.
+// explainHashMem is the session's hash_mem in bytes.
 func explainHashMem(ctx *Context) int64 {
 	if ctx == nil {
 		return 0
@@ -7421,6 +7407,10 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		if c, isStr := lit.(*optimizer.StringConst); isStr {
 			return "", quoteLiteral(c.Value) + "::text", true
 		}
+	case "bytea":
+		if c, isStr := lit.(*optimizer.StringConst); isStr && strings.HasPrefix(c.Value, `\x`) {
+			return "", quoteLiteral(strings.ToLower(c.Value)) + "::bytea", true
+		}
 	case "money":
 		// The unknown literal resolves to money (cash_in), printed through
 		// cash_out: `(m = '$12.00'::money)`. M0149-0001k5.
@@ -7537,6 +7527,11 @@ var likeOperatorNames = map[parser.OpCode]string{
 	parser.OpNotLike:  "!~~",
 	parser.OpILike:    "~~*",
 	parser.OpNotILike: "!~~*",
+
+	parser.OpRegexMatch:    "~",
+	parser.OpRegexIMatch:   "~*",
+	parser.OpRegexNoMatch:  "!~",
+	parser.OpRegexINoMatch: "!~*",
 }
 
 // formatLikeOpExpr renders a LIKE-family comparison the way PG deparses
@@ -7544,16 +7539,20 @@ var likeOperatorNames = map[parser.OpCode]string{
 // the family takes its pattern as text, so a literal pattern prints as the
 // text Const make_op coerced it to, and a varchar operand on either side
 // shows its implicit cast to text (bpchar and name have their own
-// bpcharlike / namelike left operands and print bare). A pattern with an
-// ESCAPE clause declines: PG folds like_escape() into the Const, which
-// this renderer does not reproduce.
+// bpcharlike / namelike left operands and print bare). like_escape() is
+// folded into the Const.
 func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, bool) {
 	op, ok := likeOperatorNames[x.Op]
 	if !ok {
 		return "", false
 	}
-	if _, esc := x.Right.(*optimizer.LikeEscapePattern); esc {
-		return "", false
+	pattern := x.Right
+	if _, esc := pattern.(*optimizer.LikeEscapePattern); esc {
+		text, ok := optimizer.PatternConst(pattern)
+		if !ok {
+			return "", false
+		}
+		pattern = &optimizer.StringConst{Value: text}
 	}
 	side := func(e optimizer.Expr) string {
 		if c, isStr := e.(*optimizer.StringConst); isStr {
@@ -7565,7 +7564,7 @@ func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (str
 		}
 		return s
 	}
-	return "(" + side(x.Left) + " " + op + " " + side(x.Right) + ")", true
+	return "(" + side(x.Left) + " " + op + " " + side(pattern) + ")", true
 }
 
 // textOnlyFuncs take their first argument as text only (pg_proc has no
@@ -7634,11 +7633,7 @@ func procParamAccepts(param string, t catalog.Type) bool {
 	if isArr != t.IsArray {
 		return false
 	}
-	a, b := catalog.TypeNameToOID(want), catalog.TypeNameToOID(t.Name)
-	if a != 0 && b != 0 {
-		return a == b
-	}
-	return want == t.Name
+	return want == t.Name || catalog.SameBuiltinType(want, t.Name)
 }
 
 // stringTypeName classifies e's static type as "varchar", "bpchar" or

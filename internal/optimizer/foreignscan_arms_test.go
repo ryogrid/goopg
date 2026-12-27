@@ -45,7 +45,6 @@ var seqScanOnly = map[string]struct {
 	"paramappend.go:filteredMemberPath":                {1, "a foreign member has its own parameterized paths"},
 	"partitionwisejoin.go:appendChildRel":              {1, "declines foreign partitions"},
 	"planner.go:findCtidLeafSchema":                    {1, "a foreign leaf has its ctid column from the start"},
-	"planner.go:planIsBareSeqScanTree":                 {1, "asks whether an index scan could replace it"},
 	"planner.go:tryPromoteOrderedIndexOnlyScan":        {1, "looks for an index"},
 	"planner.go:isPlainPlan":                          {1, "a foreign table takes all passes"},
 	"plancost.go:DeriveLegacyDisplayCost":             {2, "a foreign scan has the costs of its path"},

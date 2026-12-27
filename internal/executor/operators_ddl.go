@@ -1292,7 +1292,7 @@ func (o *ddlOp) publicationRowFilter(tbl *catalog.Table, e parser.Expr) (string,
 	if err != nil || len(stmts) != 1 {
 		return "", &ExecError{Code: "42601", Message: "invalid publication WHERE expression"}
 	}
-	if _, err := optimizer.Plan(stmts[0], ctxPlanCatalog(o.ctx)); err != nil {
+	if _, err := optimizer.Plan(stmts[0], optimizer.WithoutWrappers(ctxPlanCatalog(o.ctx))); err != nil {
 		return "", err
 	}
 	return text, nil
@@ -3494,39 +3494,20 @@ func validateColumnCompression(cat catalog.Catalog, col catalog.Column) *ExecErr
 // them); everything else (int, bool, numeric, …) errors 42804 before the
 // collation name is even looked up (transformColumnType,
 // parse_utilcmd.c:4044-4067: "collations are not supported by type %s").
-// declaredTypeName is the ORIGINAL user-written type spelling (e.g. "int"),
-// used verbatim in the error message the way format_type_be reports the
-// column's own declared type; resolvedTypeName is the domain-resolved base
-// type name used to look up collatability (a domain over text is collatable
-// even though the domain's own name isn't a recognized OID). M0134-0101.
-func validateColumnCollation(collation, declaredTypeName, resolvedTypeName string, pos int) *ExecError {
+func validateColumnCollation(ctx *Context, collation string, typ parser.ColumnType, pos int) error {
 	if collation == "" {
 		return nil
 	}
-	if columnTypeIsCollatable(resolvedTypeName) {
-		return nil
+	c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+	t := catalogTypeFromColumnType(typ)
+	if typ.Schema != "" && typ.Schema != "pg_catalog" {
+		t.Name = typ.Schema + "." + t.Name
 	}
-	return &ExecError{
-		Code:    "42804",
-		Pos:     pos,
-		Message: fmt.Sprintf("collations are not supported by type %s", pgFormatTypeName(declaredTypeName)),
+	oid := c.TypeOID(t)
+	if info := c.Type(oid); info != nil && info.Collation == 0 {
+		return &ExecError{Code: "42804", Pos: pos, Message: "collations are not supported by type " + c.FormatTypeBE(oid)}
 	}
-}
-
-// columnTypeIsCollatable reports whether typName's pg_type.typcollation is
-// non-zero — the same base-type set goopg's other typcollation resolvers
-// special-case (pgTypeofDisplayName in internal/optimizer/planner.go;
-// rangeSubtypeIsCollatable in internal/catalog/catalog.go): text, varchar,
-// bpchar, and name. Arrays inherit their element type's collatability (an
-// int4[] column's Type.Name is the unsuffixed element name "int4" per the
-// ColumnType.IsArray convention, so no separate array case is needed here;
-// the caller already passes the element name).
-func columnTypeIsCollatable(typName string) bool {
-	switch catalog.TypeNameToOID(typName) {
-	case catalog.OIDText, catalog.OIDVarChar, catalog.OIDBpChar, catalog.OIDName:
-		return true
-	}
-	return false
+	return nil
 }
 
 // columnTypeStorageCode returns the intrinsic pg_type typstorage character for
@@ -8428,6 +8409,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		coll = make([]string, len(s.ColOrders))
 		for i, ord := range s.ColOrders {
 			coll[i] = ord.Collation
+		}
+		if err := o.checkIndexCollations(tbl, s); err != nil {
+			return err
 		}
 	}
 	var predicateString string
@@ -16905,14 +16889,15 @@ func resolveOutParamReturnType(s *parser.CreateFunctionStmt) error {
 // by pg_type OID when both resolve and by name otherwise.
 func sameRoutineType(a, b parser.ColumnType) bool {
 	an, bn := routineArgTypeName(a), routineArgTypeName(b)
-	ao, bo := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn)
+	ao, _ := catalog.BuiltinTypeOID(an)
+	bo, _ := catalog.BuiltinTypeOID(bn)
 	if co := charTypeOID(a); co != 0 {
 		ao = co
 	}
 	if co := charTypeOID(b); co != 0 {
 		bo = co
 	}
-	if ao != 0 && bo != 0 {
+	if ao != 0 || bo != 0 {
 		return ao == bo
 	}
 	return an == bn
@@ -17322,7 +17307,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		for _, stmt := range stmts {
 			switch stmt.(type) {
 			case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-				_, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+				_, err := optimizer.Plan(stmt, optimizer.WithoutWrappers(ctxPlanCatalog(o.ctx)))
 				if pe := (*optimizer.PlanError)(nil); optimizer.IsLiteralError(err) && errors.As(err, &pe) {
 					return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
 				}
@@ -22524,6 +22509,37 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 	return nil
 }
 
+// checkIndexCollations refuses COLLATE for a key whose type has none (ComputeIndexAttrs).
+func (o *ddlOp) checkIndexCollations(tbl *catalog.Table, s *parser.CreateIndexStmt) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	c := parsefunc.NewCatalog(ctxPlanCatalog(o.ctx))
+	for i, ord := range s.ColOrders {
+		if ord.Collation == "" {
+			continue
+		}
+		oid := uint32(0)
+		if i < len(s.ColExprs) && s.ColExprs[i] != nil {
+			if e, err := optimizer.ResolveExprOver(s.ColExprs[i], partitionCatalog(im, tbl), "", []*catalog.Table{tbl}, []string{""}); err == nil {
+				oid = c.TypeOID(partitionExprType(im, tbl, s.ColExprs[i], e))
+			}
+		} else if i < len(s.Columns) {
+			for _, col := range tbl.Columns {
+				if col.Name == s.Columns[i] && !col.Dropped {
+					oid = uint32(buildUserPGAttributeRow(im, tbl, col)[2].Int)
+				}
+			}
+		}
+		if t := c.Type(oid); t != nil && t.Collation == 0 {
+			// DefineIndex runs with a restricted search_path.
+			return &ExecError{Code: "42804", Message: "collations are not supported by type " + RegtypeName(o.ctx.Catalog, oid, func(string) bool { return true })}
+		}
+	}
+	return nil
+}
+
 // resolveTransformFunc finds a function of CREATE TRANSFORM and checks it as
 // CreateTransform and check_transform_function do.
 func (o *ddlOp) resolveTransformFunc(fn parser.ObjectName, args []string, isFromSQL bool, transformType string) (uint32, error) {
@@ -22536,7 +22552,7 @@ func (o *ddlOp) resolveTransformFunc(fn parser.ObjectName, args []string, isFrom
 		if routine.ReturnType.Name != "internal" {
 			return 0, &ExecError{Code: "42P17", Message: "return data type of FROM SQL function must be internal"}
 		}
-	} else if catalog.TypeNameToOID(routine.ReturnType.Name) != catalog.TypeNameToOID(transformType) {
+	} else if c := parsefunc.NewCatalog(ctxPlanCatalog(o.ctx)); c.TypeOID(routine.ReturnType) != c.TypeOID(catalog.Type{Name: transformType}) {
 		return 0, &ExecError{Code: "42P17", Message: "return data type of TO SQL function must be the transform data type"}
 	}
 	if routine.Volatile == "v" {
@@ -23546,6 +23562,9 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 	inTypeOID := operandTypeOID(o.ctx, s.ForType)
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 
+	if err := o.checkOpClassOperators(im, s.Members, schema); err != nil {
+		return err
+	}
 	var famOID uint32
 	if s.FamilyName != "" {
 		fam, found := o.findOperatorFamily(im, s.FamilySchema, s.FamilyName, methodOID)
@@ -23600,6 +23619,24 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 	return o.registerOpClassMembers(im, s.Members, schema, famOID, oc.OID, methodOID, s.Method, s.Pos(), false, "")
 }
 
+// checkOpClassOperators is LookupOperWithArgs for the operators with written types.
+// It runs before anything is registered.
+func (o *ddlOp) checkOpClassOperators(im *catalog.InMemory, members []parser.OpClassMember, schema string) error {
+	for _, m := range members {
+		if m.IsFunction || m.LeftType == "" {
+			continue
+		}
+		in := schema
+		if m.Schema != "" {
+			in = m.Schema
+		}
+		if _, l, r, ok := resolveOpClassOperator(o.ctx, im, in, m, 0); !ok && l != 0 && r != 0 {
+			return &ExecError{Code: "42883", Message: "operator does not exist: " + operatorSignature(o.ctx, m.Name, l, r)}
+		}
+	}
+	return nil
+}
+
 // findOperatorFamily is get_opfamily_oid.
 func (o *ddlOp) findOperatorFamily(im *catalog.InMemory, schema, name string, method uint32) (*catalog.UserOperatorFamily, bool) {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
@@ -23648,6 +23685,9 @@ func (o *ddlOp) execAlterOpFamilyAdd(s *parser.AlterOpFamilyAddStmt) error {
 	schema := s.Schema
 	if schema == "" || schema == "pg_catalog" {
 		schema = cmp.Or(currentWritableSchema(o.ctx), "public")
+	}
+	if err := o.checkOpClassOperators(im, s.Members, schema); err != nil {
+		return err
 	}
 	return o.registerOpClassMembers(im, s.Members, schema, fam.OID, 0, methodOID, s.Method, s.Pos(), true, fam.Name)
 }
@@ -23842,7 +23882,13 @@ func resolveOpClassOperator(ctx *Context, im *catalog.InMemory, schema string, m
 		if bop, found := catalog.LookupBuiltinOperator(m.Name, m.LeftType, m.RightType); found {
 			return bop.OID, left, right, true
 		}
-		return builtinOpClassOperator(m.Name, left, right)
+		if op, found := im.LookupUserOperatorByNameAndTypeOIDs(m.Name, left, right, dbOid); found {
+			return op.OID, left, right, true
+		}
+		if operOID, _, _, ok = builtinOpClassOperator(m.Name, left, right); !ok {
+			return 0, left, right, false
+		}
+		return operOID, left, right, true
 	}
 	// "Default to binary op on input datatype" (DefineOpClass).
 	for _, c := range im.ListUserOperatorClasses() {
@@ -23986,19 +24032,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// store the fields to enable PL/pgSQL field access/assignment.
 		// M0097-0064, M0097-composite.
 		if s.IsComposite {
-			for _, f := range s.CompositeFields {
-				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
-					return err
-				}
-				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
-					return err
-				}
-				// DefineCompositeType → BuildDescForRelation: USAGE on each
-				// attribute type (M0148-0001j3).
-				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
-					return err
-				}
-			}
 			fields := make([]catalog.CompositeField, len(s.CompositeFields))
 			for i, f := range s.CompositeFields {
 				fields[i] = catalog.CompositeField{Name: f.Name, ColType: f.ColType, Collation: f.Collation}
@@ -24025,6 +24058,26 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			if o.relationTaken(parser.ObjectName{Schema: schema, Name: s.Name}) {
 				return relationExists(s.Name)
+			}
+			seen := map[string]bool{} // MergeAttributes
+			for _, f := range s.CompositeFields {
+				if seen[f.Name] {
+					return &ExecError{Code: "42701", Message: fmt.Sprintf("column %q specified more than once", f.Name)}
+				}
+				seen[f.Name] = true
+			}
+			for _, f := range s.CompositeFields {
+				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
+					return err
+				}
+				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
+					return err
+				}
+				// DefineCompositeType → BuildDescForRelation: USAGE on each
+				// attribute type (M0148-0001j3).
+				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
+					return err
+				}
 			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
@@ -24635,9 +24688,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if pseudoTypeOf(o.ctx, parser.ColumnType{Name: s.BaseType}) != "" {
 		return &ExecError{Code: "42804", Pos: s.TypePos(), Message: fmt.Sprintf("\"%s\" is not a valid base type for a domain", s.BaseType)}
 	}
-	if e := s.ClauseErr; e != nil { // M0110-0001e
-		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
-	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is
 	// keyed per schema (M0110-0001e2a), and pg_type typnamespace records it
@@ -24661,6 +24711,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
 		return err
 	}
+	if e := s.ClauseErr; e != nil { // M0110-0001e
+		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
+	}
+	if err := checkDomainConstraintNames(s); err != nil {
+		return err
+	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		expr, err := bindDomainCheck(o.ctx, c.Expr, baseType)
@@ -24668,6 +24724,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			return err
 		}
 		checks[i].Expr = expr
+	}
+	if err := validateDefaultExpr(s.Default, 0, o.ctx); err != nil {
+		return err
 	}
 	def, err := bindDefault(o.ctx, s.Default, catalog.Column{Name: s.Name, Type: baseType})
 	if err != nil {
@@ -24680,11 +24739,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// "Creator becomes owner" convention, mirroring execCreateType's range
 	// branch. M0122-0005 (domain follow-up).
 	d.Owner = o.currentDDLOwnerOID()
-	// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
-	// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
-	if s.NotNull {
-		cat.AddDomainNotNull(d, s.NotNullName)
-	}
 	// Resolve a user-defined enum base type's dynamically-allocated OID and
 	// record it on the domain. TypeNameToOID falls back to text for enum names,
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
@@ -24723,8 +24777,15 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
 	// may declare several CHECKs. DU-002 slice 96 (single) / slice 385 (multi).
-	for _, clause := range checks {
-		cat.AddDomainCheck(d, clause.Name, clause.Expr)
+	for i := 0; i <= len(checks); i++ {
+		// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
+		// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
+		if s.NotNull && i == s.NotNullAt() {
+			cat.AddDomainNotNull(d, s.NotNullName)
+		}
+		if i < len(checks) {
+			cat.AddDomainCheck(d, checks[i].Name, checks[i].Expr)
+		}
 	}
 	// Write a pg_type heap row (typtype='d') so pg_dump's getTypes discovers the
 	// domain and a column of the domain type round-trips as its declared type.
@@ -24751,6 +24812,37 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 		}
 		if wrote {
 			mirrorConstraintCatalogFiles(o.ctx)
+		}
+	}
+	return nil
+}
+
+// checkDomainConstraintNames refuses a constraint name that another constraint of the
+// new domain has (domainAddCheckConstraint, domainAddNotNullConstraint).
+func checkDomainConstraintNames(s *parser.CreateDomainStmt) error {
+	taken := map[string]bool{}
+	add := func(name, suffix string) error {
+		if name != "" && taken[name] {
+			return &ExecError{Code: "42710", Message: fmt.Sprintf("constraint %q for domain %q already exists", name, s.Name)}
+		}
+		for n, base := 1, s.Name+suffix; name == ""; n++ {
+			if name = base; taken[name] {
+				name, base = "", fmt.Sprintf("%s%s%d", s.Name, suffix, n)
+			}
+		}
+		taken[name] = true
+		return nil
+	}
+	for i := 0; i <= len(s.Checks); i++ {
+		if s.NotNull && i == s.NotNullAt() {
+			if err := add(s.NotNullName, "_not_null"); err != nil {
+				return err
+			}
+		}
+		if i < len(s.Checks) {
+			if err := add(s.Checks[i].Name, "_check"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -24895,6 +24987,9 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		var base catalog.Type
 		if d, ok := cat.LookupDomain(name, dbOid); ok {
 			base = d.Base
+		}
+		if err := validateDefaultExpr(s.DefaultExpr, 0, o.ctx); err != nil {
+			return withoutPosition(err) // AlterDomainDefault has no source text
 		}
 		def, err := bindDefault(o.ctx, s.DefaultExpr, catalog.Column{Name: name, Type: base})
 		if err != nil {

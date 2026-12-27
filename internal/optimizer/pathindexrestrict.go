@@ -58,7 +58,7 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 		if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 			continue
 		}
-		conjuncts := extractFilterConjuncts(rel.baseLeaf)
+		conjuncts := withPatternQuals(extractFilterConjuncts(rel.baseLeaf))
 		if len(conjuncts) == 0 {
 			continue
 		}
@@ -141,7 +141,7 @@ func restrictionEqualityOn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 			return &indexPathClause{indexCol: pos, key: &BooleanConst{pos: conj.Pos(), Value: val}, local: conj}
 		}
 		bin, ok := conj.(*BinaryOp)
-		if !ok || bin.Op != parser.OpEq {
+		if !ok || bin.Op != parser.OpEq || !bin.fitsIndex(cat, tbl, idx, pos) {
 			continue
 		}
 		cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
@@ -326,7 +326,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 			continue
 		}
 		cr, val, colOnRight, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
-		if !ok {
+		if !ok || !bin.fitsIndex(cat, tbl, idx, pos) {
 			continue
 		}
 		if cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != lead {
@@ -521,8 +521,9 @@ func restrictionSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 func rangeIndexSelectivity(leaf Node, conjuncts []Expr, clauses []indexPathClause) float64 {
 	var quals []Expr
 	for _, c := range clauses {
-		if c.rowCompare && c.local != nil {
-			// rowcomparesel over the comparison (M0148-0001c3a12).
+		if c.rowCompare && c.local != nil || isPatternQual(c.local) {
+			// rowcomparesel over the comparison (M0148-0001c3a12). The
+			// conditions of a pattern are not the same expressions each time.
 			quals = append(quals, c.local)
 			continue
 		}
@@ -779,8 +780,7 @@ func runtimeKeyFits(col, val catalog.Type) bool {
 	return builtIn(col) && builtIn(val) && indexKeyTypeFits(col, val)
 }
 
-// sameKeyType compares types by pg_type OID where both names resolve, else by
-// name, with the array flag matching.
+// sameKeyType compares built-in types by pg_type OID and those of users by name, with the array flag matching.
 func sameKeyType(a, b catalog.Type) bool {
 	plain := func(t catalog.Type) (string, bool) {
 		n := strings.TrimSpace(t.Name)
@@ -792,10 +792,7 @@ func sameKeyType(a, b catalog.Type) bool {
 	if aArray != bArray {
 		return false
 	}
-	if x, y := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn); x != 0 && y != 0 {
-		return x == y
-	}
-	return an == bn
+	return an == bn || catalog.SameBuiltinType(an, bn)
 }
 
 // restrictionIndexSelectivity is the index quals' selectivity alone

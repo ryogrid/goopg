@@ -75,7 +75,7 @@ func (f indexFormat) postingOffsetFor(key []byte) int {
 // `mustInsertItemSorted` ("not enough free space in page"). That is the same
 // class of bug `itemEncodedSize` was introduced to close for plain items
 // (root-0040), and it gets the same treatment: one function, two callers.
-func (f indexFormat) postingChunkLens(key []byte, n int) []int {
+func (f indexFormat) postingChunkLens(key []byte, n, maxSize int) []int {
 	if f.noDedup {
 		return slices.Repeat([]int{1}, n)
 	}
@@ -85,7 +85,8 @@ func (f indexFormat) postingChunkLens(key []byte, n int) []int {
 	// Bytes left for the TID array after the key material, at 6 bytes each.
 	// The offset is format-dependent (see postingOffsetFor), so it is asked
 	// rather than recomputed here.
-	maxTIDsPerChunk := (maxRawItemSize - f.postingOffsetFor(key)) / SizeOfItemPointerData
+	// The MAXALIGNed tuple is within maxSize.
+	maxTIDsPerChunk := (maxSize&^7 - f.postingOffsetFor(key)) / SizeOfItemPointerData
 	if maxTIDsPerChunk < 1 {
 		// Pathological: the key alone exceeds the per-item page limit. Fall
 		// back to one plain item per TID so each entry still fits on its own.
@@ -122,7 +123,7 @@ func (f indexFormat) runFootprint(key []byte, n int) int {
 		return n * (itemIDSize + MaxAlign(f.bodySize(key)))
 	}
 	total := 0
-	for _, c := range f.postingChunkLens(key, n) {
+	for _, c := range f.postingChunkLens(key, n, maxRawItemSize) {
 		if c == 1 {
 			total += itemIDSize + MaxAlign(f.bodySize(key))
 			continue

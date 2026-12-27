@@ -153,6 +153,19 @@ func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, 
 	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
 }
 
+// errorOfPanic sets err if the panic r stands for an error that ends planning.
+func errorOfPanic(r any, err *error) bool {
+	switch r := r.(type) {
+	case interrupted:
+		*err = r.planError()
+	case wrapperFailed:
+		*err = r.err
+	default:
+		return false
+	}
+	return true
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -161,8 +174,7 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
-	if i, ok := r.(interrupted); ok {
-		*err = i.planError()
+	if errorOfPanic(r, err) {
 		return
 	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
@@ -228,6 +240,8 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// (query)) already carries its statement's and shares it.
 	cat = withPlanState(cat)
 	st := planStateOf(cat)
+	defer func(saved bool) { st.catching = saved }(st.catching)
+	st.catching = true
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
 	st.settings.TupleFraction = 0
@@ -436,6 +450,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	if !plain {
 		node = rewriteExistsToAny(node)
 		node = lowerSubPlanParams(node, &mustPlanState(cat).params)
+		keepSubPlanRows(node, plannerSet.subPlanCosts())
 		attachPartitionPruning(node, cat)
 	}
 	// B-01c APPLYING half, slice (b): narrow the upper sites whose stamped
@@ -1874,7 +1889,18 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // subquery_planner recurses per Query. The legacy node-tree pipeline and
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
-func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (_ Node, err error) {
+	// The expressions of DDL statements come here without planWithRtableSize.
+	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	if st := planStateOf(cat); st != nil && !st.catching {
+		st.catching = true
+		defer func() {
+			st.catching = false
+			if r := recover(); r != nil && !errorOfPanic(r, &err) {
+				panic(r) // a caller can know it
+			}
+		}()
+	}
 	// The use is that of s: neither that of its WITH queries nor of the operands of a
 	// set operation, which compares all columns, also those that are not read above.
 	use := plannerSet.subquery
@@ -1888,12 +1914,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		return nil, err
 	}
 	tupleFraction := plannerSet.TupleFraction
-	plannerSet.TupleFraction = 0
+	plannerSet.TupleFraction, plannerSet.subqueryFraction = 0, 0
 	// The body of a view has not been analyzed.
 	if err := analyzer.ResolveNamedWindows(s); err != nil {
 		return nil, err
 	}
-	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
@@ -2375,8 +2400,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		return nil, err
 	}
 
-	isSimpleSingle := len(s.From) == 1 && (len(s.FromExprs) == 0 || (len(s.FromExprs) == 1 && len(s.FromExprs[0].Joins) == 0))
-
 	// M0145-0004: a UNION ALL appendrel's member scope carries
 	// `plannerSet.appendrelMember` — it lifts the isSimpleSingle bypass
 	// here so the member plans through the join search and its searched
@@ -2455,6 +2478,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
 		from := plannerSet
 		from.subquery = use
+		from.subqueryFraction = subqueryTupleFraction(s, tupleFraction, cat)
 		node, ctx, err = planFromClause(s, cat, from, scope)
 		if err != nil {
 			return nil, err
@@ -2792,50 +2816,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// is only opened for outer rows that pass the restriction.
 		// See pushOuterQualsIntoLaterals in pushdown.go.
 		node = pushOuterQualsIntoLaterals(node)
-
-		// M0145-0008: the one-relation rule-based index producer, on a scope
-		// the search left as a bare seq-scan tree.
-		//
-		// It was restored at the cutover because the search's base-rel
-		// pathlist then had no producer for a correlated (outer-reference)
-		// key, so TPC-H Q17's correlated body came out `Filter{SeqScan}`,
-		// read as not probe-cheap (`innerPlanIsIndexProbeCheap`) and was
-		// decorrelated into a whole-table GROUP BY (1021 ms -> 11155 ms).
-		// M0146-0015a gave the search that producer, and on TPC-H and
-		// TPC-DS SF0.25 this rule no longer fires on a correlated scope.
-		// Its correlated half (an IndexScan keyed on an outer column) is
-		// retired (M0146-0073): it last covered an outer key goopg typed
-		// int8 against an int4 index column, which M0146-0062 fixed. The
-		// uncorrelated half remains and can override a costed Seq Scan PG
-		// keeps (M0146-0060).
-		//
-		// Its multi-conjunct twin `flattenStrandedSeqScanFilters`
-		// (M0145-0027) is deleted (M0146-0012 slice 2): the search
-		// builds Q20's probe itself, and the flatten only replaced a
-		// searched leaf with an unsearched one priced far under PG
-		// (TPC-DS Q41's correlated item scan 180 vs PG's 4029).
-		// M0146-0028b: not for a pulled-up derived table — the index
-		// producer rebuilds the scan from the statement's own WHERE alone
-		// and would drop the pulled body's quals.
-		//
-		// M0146-0060: it now fires only for a LIKE prefix, the one restriction
-		// whose index path the search does not build (PG derives the
-		// `col ~>=~ 'pfx' AND col ~<~ 'pfy'` index quals in
-		// match_pattern_prefix, indxpath.c / like_support.c). Every other
-		// uncorrelated restriction is the costed search's call: with
-		// statistics it elects PG's Index / Bitmap / Index Only Scan, and on
-		// a relation where PG keeps its Seq Scan the rule no longer overrides
-		// it with a heuristic index scan that never competed on cost.
-		if isSimpleSingle && whereQual != nil && len(ctx.pulledDerived) == 0 && planIsBareSeqScanTree(node) {
-			onlyFrom := len(s.From) == 1 && s.From[0].Only
-			if whereForIndex := injectLikeRangePredicates(whereQual, ctx.isByteaColumn); whereForIndex != whereQual {
-				if idxNode, ok, err := planIndexScanFromWhere(whereForIndex, ctx, cat, !onlyFrom); err != nil {
-					return nil, err
-				} else if ok {
-					node = idxNode
-				}
-			}
-		}
 	} else {
 		// M0145-0005 slice 4, unconditional since the M0145-0008 legacy
 		// deletion: every filterless scope reaches the seam. A WHERE-less
@@ -5264,6 +5244,7 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 	}
 	ps.subquery = nil
 	if len(s.FromExprs) == 0 {
+		ps.subqueryFraction = 0
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
 	if from, changed := reduceFromJoins(s.FromExprs, splitParserConjuncts(s.Where, nil), cat); changed {
@@ -5411,7 +5392,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		if owner != nil {
 			st.lock = owner.lockIn(lock)
 		}
-		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, ps, scope)
+		itemSet := ps
+		if len(items) > 1 || len(item.Joins) > 0 || owner != nil && whereHasPullableSublink(owner.body.Where) {
+			itemSet.subqueryFraction = 0
+		}
+		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, itemSet, scope)
 		bodyLock := st.lock.inherited
 		st.lock = lock
 		restoreOwner()
@@ -7569,6 +7554,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		lateralCtx = &stripped
 	}
+	ps.TupleFraction, ps.subqueryFraction = ps.subqueryFraction, 0
 	// Handle bare VALUES(...) subquery: `FROM (VALUES (r1), (r2)) AS t(c1, c2)`.
 	// M0097-0003. Pass lateralCtx so qualified star (n.*) can be expanded. M0097-0020.
 	if v := rv.Subquery; len(v.ValuesRows) > 0 && len(v.OrderBy) == 0 && v.Limit == nil && v.Offset == nil {
@@ -8546,7 +8532,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, err
 			}
 		}
-		regexpMatchesCols[k] = RegexpMatchesCol{ColIdx: e.colIdx, StringExpr: strResolved, PatternExpr: patResolved, FlagsExpr: flagsResolved}
+		coll, err := ctx.inputCollation(e.stringExpr, e.patternExpr)
+		if err != nil {
+			return nil, err
+		}
+		regexpMatchesCols[k] = RegexpMatchesCol{ColIdx: e.colIdx, StringExpr: strResolved, PatternExpr: patResolved, FlagsExpr: flagsResolved, Collation: coll}
 	}
 
 	// Resolve user SETOF function args against ctx. M0097-0020.
@@ -8566,7 +8556,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				continue
 			}
 			if strings.EqualFold(sl.srfNode.Name, "regexp_matches") {
-				rc := RegexpMatchesCol{ColIdx: sl.slotIdx, StringExpr: sl.srfNode.Args[0], PatternExpr: sl.srfNode.Args[1], Wrapped: true}
+				rc := RegexpMatchesCol{ColIdx: sl.slotIdx, StringExpr: sl.srfNode.Args[0], PatternExpr: sl.srfNode.Args[1], Collation: sl.srfNode.Collation, Wrapped: true}
 				if len(sl.srfNode.Args) == 3 {
 					rc.FlagsExpr = sl.srfNode.Args[2]
 				}
@@ -9315,7 +9305,11 @@ func planFromRegexpMatches(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	colType := catalog.Type{Name: "text[]"}
 	tbl := &catalog.Table{Name: alias, Columns: []catalog.Column{{Name: colName, Type: colType, Ordinal: 0}}}
 	schema := Schema{SchemaColumn{Name: colName, Type: colType, SourceTableIdx: sourceIdx}}
-	node := &FromRegexpMatches{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, schema: schema}
+	coll, err := ctx.inputCollation(tf.Args[:2]...)
+	if err != nil {
+		return nil, rangeBinding{}, err
+	}
+	node := &FromRegexpMatches{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, Collation: coll, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	if tf.WithOrdinality {
 		node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
@@ -9418,7 +9412,11 @@ func planFromRegexpSplitToTable(rv parser.RangeVar, cat catalog.Catalog, sourceI
 	colType := catalog.Type{Name: "text"}
 	tbl := &catalog.Table{Name: alias, Columns: []catalog.Column{{Name: colName, Type: colType, Ordinal: 0}}}
 	schema := Schema{SchemaColumn{Name: colName, Type: colType, SourceTableIdx: sourceIdx}}
-	node := &FromRegexpSplitToTable{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, schema: schema}
+	coll, err := ctx.inputCollation(tf.Args[:2]...)
+	if err != nil {
+		return nil, rangeBinding{}, err
+	}
+	node := &FromRegexpSplitToTable{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, Collation: coll, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	if tf.WithOrdinality {
 		node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
@@ -10277,6 +10275,16 @@ type windowSurface struct {
 	agg         *aggregateSurface
 	output      *resolveContext
 	windowByKey map[string]windowBinding
+}
+
+// subqueryTupleFraction is the tuple_fraction that set_subquery_pathlist gives to a
+// subquery that is the only relation of s: that of s, given its own by the caller, unless
+// s has to aggregate or sort. planFromClauseItems looks at the number of relations.
+func subqueryTupleFraction(s *parser.SelectStmt, tupleFraction float64, cat catalog.Catalog) float64 {
+	if s.Distinct || len(s.DistinctOn) > 0 || len(s.OrderBy) > 0 || mayNeedAggregateStage(s, cat) || whereHasPullableSublink(s.Where) {
+		return 0
+	}
+	return searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat)
 }
 
 // needsAggregateStage reports whether s, with ctx for its FROM, is grouped or
@@ -12081,7 +12089,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(agg.cat, x, inner)
 	case *parser.InExpr:
 		if x.Subquery == nil {
 			return resolveInListAfterAggregate(x, agg)
@@ -12273,7 +12281,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 			node.ResultType = exprType(node).Name
 		}
-		return node, nil
+		return node, agg.input.collateOperator(node, x.Left, x.Right)
 	case *parser.UnaryOp:
 		op, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -12410,7 +12418,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := jsonFunctionArgs(agg.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
-		return fc, nil
+		return fc, agg.input.collateCall(fc, x)
 	case *parser.ArraySubscriptExpr:
 		return subscriptExpr(x, agg.cat, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) })
 	case *parser.ArrayConstructorExpr:
@@ -12596,7 +12604,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 			node.ResultType = exprType(node).Name
 		}
-		return node, nil
+		return node, win.input.collateOperator(node, x.Left, x.Right)
 	case *parser.UnaryOp:
 		op, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12704,7 +12712,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err := jsonFunctionArgs(win.input.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
-		return fc, nil
+		return fc, win.input.collateCall(fc, x)
 	case *parser.InExpr:
 		if e, ok, err := rowInList(x, win.input.cat, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); ok || err != nil {
 			return e, err
@@ -12733,6 +12741,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
+		if err := win.input.collateList(out, x); err != nil {
 			return nil, err
 		}
 		return coerceInList(out), nil
@@ -12897,6 +12908,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
+	if err := agg.input.collateList(out, x); err != nil {
+		return nil, err
+	}
 	return coerceInList(out), nil
 }
 
@@ -12929,7 +12943,7 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	}
 	op, inner = coerceAnySublink(op, inner)
 	return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
-		Plan: inner, Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+		Plan: inner, Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner), cp: ctx.settings.subPlanCosts()}, nil
 }
 
 // walkExpr visits every function call of ONE query level in e: it descends
@@ -13947,7 +13961,11 @@ func parserExprKey(e parser.Expr) string {
 		}
 		return pfx + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.BinaryOp:
-		return "b:" + x.Op.String() + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
+		op := x.Op.String()
+		if x.PgCatalog {
+			op = "pg_catalog." + op
+		}
+		return "b:" + op + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.FuncCall:
 		k := strings.Builder{}
 		k.WriteString("f:")
@@ -14121,28 +14139,6 @@ func seqWinsEqualityProbe(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 	// blast radius. A tie is never the 1-page-vs-descent shape
 	// this round exists for.
 	return seqCost.Total < idxCost.Total
-}
-
-// planIsBareSeqScanTree reports whether `n` is a single-relation scan tree
-// that reached no index path at all — a `*SeqScan` under nothing but
-// recognised, index-neutral wrappers.
-//
-// It is deliberately FAIL-CLOSED: any node this function does not recognise
-// makes it return false, so its one caller (the M0145-0008 one-relation index
-// producer above) does nothing rather than overriding a tree it cannot read.
-// The caller's contract is "fill the hole where this route produced no index
-// path", never "replace a path someone else chose", and that contract is only
-// safe if an unrecognised shape counts as "not a hole".
-func planIsBareSeqScanTree(n Node) bool {
-	switch x := n.(type) {
-	case *SeqScan:
-		return x.TableSample == nil
-	case *Filter:
-		return planIsBareSeqScanTree(x.Child)
-	case *Project:
-		return planIsBareSeqScanTree(x.Child)
-	}
-	return false
 }
 
 // planIndexScanFromWhere is the rule-based WHERE -> index producer; it wraps
@@ -19469,6 +19465,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		out.Operand, inner = coerceAnySublink(out.Operand, inner)
+		out.cp = ctx.settings.subPlanCosts()
 		out.Plan = inner
 		// Subquery: see ExistsExpr.Subquery (M0142-0008a-3i-route-a step 1).
 		out.Subquery = x.Subquery
@@ -19509,6 +19506,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err := coerceListLiterals(ctx.cat, out); err != nil {
 				return nil, err
 			}
+		}
+		if err := ctx.collateList(out, x); err != nil {
+			return nil, err
 		}
 		return coerceInList(out), nil
 	}
@@ -20366,12 +20366,6 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 // (planstate.go), read through planParentOf(cat). It was the package-level
 // planParent, which concurrent sessions swapped under each other (P0-E8).
 
-// isByteaColumn says that a column of the query has the type bytea.
-func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
-	e, err := resolveExpr(c, ctx)
-	return err == nil && strings.EqualFold(exprType(e).Name, "bytea")
-}
-
 // resolveCaseExpr translates a parser CaseExpr into a planner
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
@@ -20547,7 +20541,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(ctx.cat, x, inner)
 	case *parser.InExpr:
 		return planInExpr(x, ctx)
 	case *parser.ExistsExpr:
@@ -20686,7 +20680,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := NewArithmetic(x.Op, l, r)
 		node.pos = x.Pos()
-		return node, nil
+		return node, ctx.collateOperator(node, x.Left, x.Right)
 	case *parser.UnaryOp:
 		op, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -20841,7 +20835,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := jsonFunctionArgs(ctx.cat, fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
-		return fc, nil
+		return fc, ctx.collateCall(fc, x)
 	case *parser.StarExpr:
 		// Unqualified * is not valid in expression context. A qualified t.* is a
 		// whole-row variable reference (e.g. `WHERE i.* != excluded.*`) — expand
@@ -21726,6 +21720,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Left:       remapColumnRefsToSchema(x.Left, oldSchema, newIndex),
 			Right:      remapColumnRefsToSchema(x.Right, oldSchema, newIndex),
 			ResultType: x.ResultType,
+			Collation:  x.Collation,
 		}
 	case *CastExpr:
 		return x.withOperand(remapColumnRefsToSchema(x.Operand, oldSchema, newIndex))
@@ -21748,6 +21743,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Negated:     x.Negated,
 			NotEqualAny: x.NotEqualAny,
 			AnyOp:       x.AnyOp,
+			Collation:   x.Collation,
 			AllOp:       x.AllOp,
 			Plan:        x.Plan,
 			// Subquery: a remap copies the SAME sublink, so the retained
@@ -21985,6 +21981,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Left:       shiftColumnRefsBy(x.Left, delta),
 			Right:      shiftColumnRefsBy(x.Right, delta),
 			ResultType: x.ResultType,
+			Collation:  x.Collation,
 		}
 	case *CastExpr:
 		return x.withOperand(shiftColumnRefsBy(x.Operand, delta))
@@ -22020,6 +22017,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Negated:     x.Negated,
 			NotEqualAny: x.NotEqualAny,
 			AnyOp:       x.AnyOp,
+			Collation:   x.Collation,
 			AllOp:       x.AllOp,
 			Plan:        x.Plan,
 			// Subquery: a remap copies the SAME sublink, so the retained

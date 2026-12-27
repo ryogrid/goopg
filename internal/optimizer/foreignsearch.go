@@ -159,19 +159,43 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	return &n, local, nil
 }
 
-// noteFdwError keeps the first error of a wrapper for the end of planning: the
-// callers of the join search take an error for "plan this another way". It returns
-// the first one: another way can fail only because of it, as the transaction on the
-// server is aborted.
+// noteFdwError ends planning with an error of a wrapper, as ereport does in upstream. The
+// callers of the join search take an error for "plan this another way", which would ask
+// the server again, in a transaction that has failed.
 func noteFdwError(cat catalog.Catalog, err error) error {
+	if err == nil {
+		return nil
+	}
 	st := planStateOf(cat)
-	if st == nil || err == nil {
+	if st != nil && st.hashedExists && st.fdwErr == error(errFullJoinConditions) {
+		st.fdwErr = nil
+	}
+	keepPlanError(cat, err)
+	if st != nil && st.catching {
+		panic(wrapperFailed{st.fdwErr})
+	}
+	if st == nil {
 		return err
 	}
-	if st.fdwErr == nil {
+	return st.fdwErr // another way can fail only because of the first one
+}
+
+// keepPlanError keeps an error for the end of planning, if it is the first one.
+func keepPlanError(cat catalog.Catalog, err error) {
+	if st := planStateOf(cat); st != nil && st.fdwErr == nil {
 		st.fdwErr = err
 	}
-	return st.fdwErr
+}
+
+// wrapperFailed is the panic of noteFdwError.
+type wrapperFailed struct{ err error }
+
+// raiseAgain is for a recover that takes a panic for a plan that cannot be built.
+func raiseAgain(r any) {
+	switch r.(type) {
+	case wrapperFailed, interrupted:
+		panic(r)
+	}
 }
 
 // joinedColumns are those of the n columns from offset that conditions on several
