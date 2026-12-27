@@ -1596,6 +1596,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+			if x.Op == parser.OpSub {
+				leftTyp, rightTyp = castToPointInTime(x.Left, leftTyp), castToPointInTime(x.Right, rightTyp)
+			}
 			if t, handled, err := timeArithResultType(x, leftTyp, rightTyp); handled {
 				return t, err
 			}
@@ -3895,6 +3898,15 @@ func timeArithResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.Type, b
 	ae := analyzeError(x.Pos(), code, message)
 	ae.Hint = hint
 	return catalog.Type{}, true, ae
+}
+
+// castToPointInTime is the type of e, that analyzeExpr reports as unknown for most casts,
+// if it is a cast to timestamp or timestamptz.
+func castToPointInTime(e parser.Expr, t catalog.Type) catalog.Type {
+	if c, ok := e.(*parser.CastExpr); ok && isUnknownType(t) && (c.Type.Name == "timestamp" || c.Type.Name == "timestamptz") {
+		return catalog.Type{Name: c.Type.Name}
+	}
+	return t
 }
 
 // isUntypedLiteral reports whether e is a string literal or NULL, the operands
