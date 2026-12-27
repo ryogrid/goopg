@@ -330,7 +330,7 @@ func TestPasswordRules(t *testing.T) {
 			um.Options = []optimizer.ForeignOption{{Name: "password_required", Value: tc.required}}
 		}
 		cc := &connCache{im: im, info: executor.SessionInfo{SCRAMKeys: tc.keys}}
-		pre, after := cc.checkConnParams(tc.params, um), cc.securityCheck(tc.params, um, tc.used)
+		pre, after := cc.checkConnParams(tc.params, um), cc.securityCheck(tc.params, um)(tc.used)
 		if (pre == nil) != tc.pre || (after == nil) != tc.after {
 			t.Errorf("%s: before %v, after %v", tc.name, pre, after)
 		}

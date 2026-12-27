@@ -52,7 +52,7 @@ func TestStartIsNotWaitedFor(t *testing.T) {
 
 	// A server that does not answer holds up only who uses it.
 	s.XactCallbacks.Begin()
-	c := start()
+	c := s.connect(um)
 	pid := c.BackendPID()
 	query(c)
 	commit()

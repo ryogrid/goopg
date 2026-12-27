@@ -15,8 +15,8 @@ import (
 // Upstream waits for the answers to DECLARE CURSOR and CLOSE, for one scan after
 // the other: with many partitions on servers that are some milliseconds away that
 // takes longer than the scans. Here the first FETCH is sent behind the DECLARE, and
-// the answer to CLOSE is read when the connection is used again; for START
-// TRANSACTION see pendingStart. The servers get the same statements in the same
+// the answer to CLOSE is read when the connection is used again; for new
+// connections see pendingConnect, for START TRANSACTION pendingStart. The servers get the same statements in the same
 // order.
 
 // pendingFetch is a request as RemoteConn.PendingAreq.
@@ -99,7 +99,8 @@ func (s *scanState) SetAsync() { s.pending = &pendingFetch{scan: s} }
 
 // Begun implements executor.ForeignAsyncScanState.
 func (s *scanState) Begun() error {
-	if p, ok := s.conn.PendingAreq.(*pendingStart); ok {
+	switch p := s.conn.PendingAreq.(type) {
+	case *pendingConnect, *pendingStart, failedConnect:
 		return p.Process(s.ctx)
 	}
 	return nil
