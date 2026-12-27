@@ -40,7 +40,7 @@ func TestAlterTypeAlterAttributeCollateApplied(t *testing.T) {
 	if ct == nil {
 		t.Fatal("composite type not found via LookupCompositeType")
 	}
-	if got := ct.Fields[1].Collation; got != "POSIX" {
+	if got := ct.Attrs[1].Collation; got != "POSIX" {
 		t.Errorf("field[1].Collation after ALTER ATTRIBUTE ... COLLATE \"POSIX\" = %q, want \"POSIX\"", got)
 	}
 
@@ -51,7 +51,7 @@ func TestAlterTypeAlterAttributeCollateApplied(t *testing.T) {
 		t.Fatalf("ALTER TYPE ... ALTER ATTRIBUTE (no COLLATE): %v", err)
 	}
 	ct = im.LookupCompositeType("aac_single")
-	if got := ct.Fields[1].Collation; got != "" {
+	if got := ct.Attrs[1].Collation; got != "" {
 		t.Errorf("field[1].Collation after re-type without COLLATE = %q, want \"\" (reset)", got)
 	}
 
@@ -66,7 +66,7 @@ func TestAlterTypeAlterAttributeCollateApplied(t *testing.T) {
 	if ct == nil {
 		t.Fatal("composite type not found via LookupCompositeType (multi)")
 	}
-	if got := ct.Fields[1].Collation; got != "C" {
+	if got := ct.Attrs[1].Collation; got != "C" {
 		t.Errorf("multi-subcommand field[1].Collation = %q, want \"C\"", got)
 	}
 }

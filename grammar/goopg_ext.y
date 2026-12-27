@@ -3494,7 +3494,7 @@ alter_type_action:
 			{ $$ = altTypeAddValue($3, $4, $5.(*enumPos)) }
 	| RENAME VALUE_P SCONST TO SCONST      { $$ = altTypeRenameValue($3, $5) }
 	| RENAME ATTRIBUTE ColId TO ColId opt_drop_behavior
-			{ $$ = altTypeRenameAttr($3, $5) }
+			{ $$ = altTypeRenameAttr($3, $5, $6 == "cascade") }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
 	| SET SCHEMA ColId                     { $$ = altTypeSchema($3) }
@@ -3527,11 +3527,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false, $6 == "cascade") }
 	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3, $5 == "cascade") }
 	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false, $8 == "cascade") }
 
 /* ColLabel in gram.y: every keyword can name a column after a dot. */
 attr_name:

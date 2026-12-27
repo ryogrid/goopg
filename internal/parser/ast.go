@@ -4642,6 +4642,7 @@ type AlterTypeStmt struct {
 	// RENAME ATTRIBUTE old TO new — renames a composite type field. DU-002 slice 254.
 	RenameAttrOld string // existing attribute name (empty when not RENAME ATTRIBUTE)
 	RenameAttrNew string // replacement attribute name
+	RenameAttrCascade bool `dump:"omitempty"` // rename the columns of typed tables, too
 	// DROP ATTRIBUTE [IF EXISTS] attname — removes a composite type field. DU-002 slice 255.
 	DropAttrName     string // attribute to drop (empty when not DROP ATTRIBUTE)
 	DropAttrIfExists bool   // DROP ATTRIBUTE IF EXISTS — missing attr → NOTICE, not error
@@ -4678,6 +4679,7 @@ type AlterTypeAttrCmd struct {
 	Type      string // ADD/ALTER: the (space-joined) new type string
 	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
 	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
+	Cascade   bool   `dump:"omitempty"` // to the typed tables
 }
 
 // TypePos is the position of the type.

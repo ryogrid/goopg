@@ -2329,7 +2329,7 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 		NewBoolDatum(false),                            // relisshared
 		NewStringDatum("p"),                            // relpersistence
 		NewStringDatum("c"),                            // relkind = 'c' (composite type)
-		NewIntDatum(int64(len(ct.Fields))),             // relnatts
+		NewIntDatum(int64(len(ct.Attrs))),             // relnatts
 		NewIntDatum(0),                                 // relchecks
 		NewBoolDatum(false),                            // relhasrules
 		NewBoolDatum(false),                            // relhastriggers
@@ -2385,6 +2385,9 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 // double-aligned, extended storage), so pg_dump renders the field as
 // `public.<inner>`. Scalar only. DU-002 slice 249.
 func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.CompositeType, field catalog.CompositeField, attnum int) Row {
+	if field.Dropped {
+		return droppedAttributeRow(ct, field, attnum)
+	}
 	typOID, typmod, base, isArray := parseCompositeFieldType(field.ColType)
 	inTypeDB := func(found func(dbOid ...uint32) bool) bool { return foundInDB(ct.DBOid, found) }
 	// goopg finds domains by schema and name, the other types by name.

@@ -3426,10 +3426,6 @@ type inMemoryState struct {
 	// by compositeKey (folds in dbOid, mirrors enumTypes/domains). M0122-0007 4e
 	// follow-up.
 	compositeTypeNames map[string]bool
-	// compositeTypeFields stores the ordered field list for composite types so
-	// that PL/pgSQL can perform field access and assignment. M0097-composite.
-	// Keyed by compositeKey. M0122-0007 4e follow-up.
-	compositeTypeFields map[string][]CompositeField
 	// compositeTypes holds OID-bearing metadata for composite types created via
 	// CREATE TYPE ... AS (...), so a pg_type heap row (typtype='c') can be
 	// synthesized for pg_dump / catalog parity. DU-002 slice 242. Keyed by
@@ -4105,6 +4101,12 @@ type CompositeField struct {
 	Name      string // lower-case field name
 	ColType   string // column type string (e.g. "bigint", "text")
 	Collation string // per-field COLLATE name (e.g. "C"); empty = type default
+
+	// Dropped marks an attribute that ALTER TYPE removed. It keeps its number, as stored
+	// values have it; Len and Align are what is left of its type.
+	Dropped bool
+	Len     int16
+	Align   byte
 }
 
 // BaseType is what pg_type has of a type made by CREATE TYPE name (...). A
@@ -4138,13 +4140,13 @@ type CompositeType struct {
 	OID      uint32           // pg_type.oid of the composite type
 	ArrayOID uint32           // OID of the auto-generated `_name` array type
 	RelOID   uint32           // pg_class.oid of the implicit relation (relkind='c')
-	Fields   []CompositeField // ordered field list
+	Attrs    []CompositeField // all attributes by number, with the dropped ones; see Visible
 	// Owner is the typowner role OID, settable via `ALTER TYPE ... OWNER TO`.
 	// 0 means "unset, defaults to the bootstrap superuser" — see
 	// OwnerOrDefault. M0122-0005 (m0097-0017 follow-up).
 	Owner uint32
 	// DBOid is the database this composite type was CREATE TYPE'd under,
-	// folded into the c.compositeTypes/compositeTypeNames/compositeTypeFields
+	// folded into the c.compositeTypes/compositeTypeNames
 	// registry keys via compositeKey so two databases may each register a
 	// same-named composite type without colliding. Mirrors EnumType.DBOid/
 	// Domain.DBOid. M0122-0007 4e follow-up.
@@ -4153,6 +4155,20 @@ type CompositeType struct {
 	// type was created in, mirroring UserCollation.NamespaceOID. M0119-0006
 	// (deferral ledger row 1355).
 	NamespaceOID uint32
+}
+
+// Visible lists the attributes that are not dropped.
+func (ct *CompositeType) Visible() []CompositeField {
+	if !slices.ContainsFunc(ct.Attrs, func(f CompositeField) bool { return f.Dropped }) {
+		return ct.Attrs
+	}
+	out := make([]CompositeField, 0, len(ct.Attrs))
+	for _, f := range ct.Attrs {
+		if !f.Dropped {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // EffectiveNamespace is the type's schema, public where none was recorded.
@@ -4772,8 +4788,8 @@ func enumKey(dbOid uint32, name string) string {
 	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + name
 }
 
-// compositeKey builds the c.compositeTypes/compositeTypeNames/
-// compositeTypeFields registry key, folding dbOid into the case-insensitive
+// compositeKey builds the c.compositeTypes/compositeTypeNames
+// registry key, folding dbOid into the case-insensitive
 // name so two distinct databases may each register a same-named composite
 // type without colliding. Mirrors domainKey/enumKey. M0122-0007 4e follow-up.
 func compositeKey(dbOid uint32, name string) string {
@@ -4822,7 +4838,6 @@ func NewInMemory() *InMemory {
 		enumTypes:              make(map[string]*EnumType),
 		domains:                make(map[string]*Domain),
 		compositeTypeNames:     make(map[string]bool),
-		compositeTypeFields:    make(map[string][]CompositeField),
 		compositeTypes:         make(map[string]*CompositeType),
 		rangeTypes:             make(map[string]*RangeType),
 		opClassHashFuncs:       make(map[string]string),
@@ -9376,7 +9391,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			"f",                          // 15: relisshared
 			"p",                          // 16: relpersistence
 			"c",                          // 17: relkind (composite type)
-			strconv.Itoa(len(ct.Fields)), // 18: relnatts
+			strconv.Itoa(len(ct.Attrs)),  // 18: relnatts
 			"0",                          // 19: relchecks
 			"f",                          // 20: relhasrules
 			"f",                          // 21: relhastriggers
@@ -22385,11 +22400,9 @@ func (c *InMemory) RenameCompositeType(oldName, newName string, dbOid ...uint32)
 	}
 	delete(c.compositeTypes, ok)
 	delete(c.compositeTypeNames, ok)
-	delete(c.compositeTypeFields, ok)
 	ct.Name = newName
 	c.compositeTypes[nk] = ct
 	c.compositeTypeNames[nk] = true
-	c.compositeTypeFields[nk] = ct.Fields
 	return nil
 }
 
@@ -22511,7 +22524,6 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 	defer c.mu.Unlock()
 	k, owner := c.newTypeKey(compositeKey(oid, name), nsOID)
 	c.compositeTypeNames[k] = true
-	c.compositeTypeFields[k] = fields
 	// Allocate three OIDs (the type itself, its auto-generated `_name` array
 	// type, then the implicit pg_class relation of relkind='c' that carries the
 	// field columns) once per type, mirroring RegisterEnum so re-registration
@@ -22524,7 +22536,7 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 		c.nextOID += 3
 		c.compositeTypes[k] = ct
 	}
-	ct.Fields = fields
+	ct.Attrs = fields
 	return ct
 }
 
@@ -22538,7 +22550,6 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 		if ct.DBOid == dbOid && ct.TempOwner == "" {
 			delete(c.compositeTypes, k)
 			delete(c.compositeTypeNames, k)
-			delete(c.compositeTypeFields, k)
 		}
 	}
 	for _, ct := range cts {
@@ -22546,7 +22557,6 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 		k := compositeKey(dbOid, ct.Name)
 		c.compositeTypes[k] = ct
 		c.compositeTypeNames[k] = true
-		c.compositeTypeFields[k] = ct.Fields
 		c.advanceNextOIDLocked(ct.OID)
 		c.advanceNextOIDLocked(ct.ArrayOID)
 		c.advanceNextOIDLocked(ct.RelOID)
@@ -23460,7 +23470,7 @@ func (c *InMemory) DropRangeTypeDuringRecovery(name string) {
 func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []CompositeField {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if len(c.compositeTypes) == 0 && len(c.compositeTypeFields) == 0 {
+	if len(c.compositeTypes) == 0 {
 		return nil
 	}
 	dbOid = c.databaseOr(dbOid)
@@ -23470,13 +23480,16 @@ func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []Com
 	}
 	name = bare
 	if len(dbOid) > 0 {
-		return c.compositeTypeFields[sessionTypeKey(c, c.compositeTypeFields, compositeKey(dbOid[0], name))]
+		if ct := c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid[0], name))]; ct != nil {
+			return ct.Visible()
+		}
+		return nil
 	}
 	// No dbOid supplied: fall back to the dbOid-agnostic composite lookup so
 	// existing callers keep working unchanged. Mirrors LookupCompositeType's
 	// identical fallback. M0122-0007 4e follow-up.
 	if ct := c.lookupCompositeTypeByNameLocked(name); ct != nil {
-		return ct.Fields
+		return ct.Visible()
 	}
 	return nil
 }
@@ -23506,7 +23519,6 @@ func (c *InMemory) DropCompositeType(name string, dbOid ...uint32) error {
 		return fmt.Errorf("type %q does not exist", name)
 	}
 	delete(c.compositeTypeNames, k)
-	delete(c.compositeTypeFields, k)
 	delete(c.compositeTypes, k)
 	return nil
 }
@@ -24471,7 +24483,7 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		ct = c.compositeTypeLocked(base, nil)
 	}
 	if ct != nil {
-		for _, f := range ct.Fields {
+		for _, f := range ct.Visible() {
 			if c.typeUsesDomainLocked(f.ColType, domainKeyLower, dbOid, visited, depth+1) {
 				return true
 			}

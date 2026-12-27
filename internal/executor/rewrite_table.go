@@ -522,6 +522,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 			return err
 		}
 	}
+	if err := refuseUsedRowType(ctx, tbl); err != nil {
+		return err
+	}
 	oldCols := tbl.Columns
 	newCols := append([]catalog.Column(nil), oldCols...)
 	c.oldType = oldCols[col].Type

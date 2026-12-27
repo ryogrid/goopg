@@ -72,7 +72,6 @@ func (c *InMemory) dropDatabaseTypesLocked(db uint32) {
 		if t.DBOid == db {
 			delete(c.compositeTypes, k)
 			delete(c.compositeTypeNames, k)
-			delete(c.compositeTypeFields, k)
 		}
 	}
 }

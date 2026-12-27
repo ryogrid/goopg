@@ -342,7 +342,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(e.OID, e.Name, c.schemaName(e.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
+		if r.Base != nil { // CREATE TYPE (input = ...)
 			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
 		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
@@ -415,7 +415,7 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 		return slices.ContainsFunc(t.Columns, func(col catalog.Column) bool { return col.Name == name })
 	}
 	if t, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		return slices.ContainsFunc(t.Fields, func(f catalog.CompositeField) bool { return f.Name == name })
+		return slices.ContainsFunc(t.Visible(), func(f catalog.CompositeField) bool { return f.Name == name })
 	}
 	return true
 }

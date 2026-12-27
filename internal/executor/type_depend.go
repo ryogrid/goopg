@@ -77,7 +77,10 @@ func typeDependRows(ctx *Context) (out [][]string) {
 			add(typ(c.OID), typ(b.Elem), 'n')
 		} else {
 			add(self, typ(c.OID), 'i')
-			for i, f := range c.Fields {
+			for i, f := range c.Attrs {
+				if f.Dropped {
+					continue
+				}
 				self.sub = int32(i + 1)
 				add(self, typ(uint32(buildUserPGAttributeRowForCompositeField(ctx.Catalog, c, f, i+1)[2].Int)), 'n')
 			}
