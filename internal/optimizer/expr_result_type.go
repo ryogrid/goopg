@@ -212,8 +212,8 @@ func unaryOpResultType(x *UnaryOp) (catalog.Type, bool) {
 	switch x.Op {
 	case parser.OpNot:
 		return catalog.Type{Name: "bool"}, true
-	case parser.OpUnaryNeg, parser.OpUnaryPos:
-		// Unary +/- preserve the operand's type (PG resolves them through
+	case parser.OpUnaryNeg, parser.OpUnaryPos, parser.OpBitNot:
+		// Unary +, - and ~ preserve the operand's type (PG resolves them through
 		// pg_operator's prefix rows, whose result type equals the operand's
 		// for every numeric type).
 		return ExprResultType(x.Operand)
@@ -346,6 +346,16 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		// list to key the pg_proc lookup on.
 		return catalog.Type{}, false
 	}
+	if t, ok := exactOverloadType(x); ok {
+		return t, true
+	}
+	name := builtinTypeName(parsefunc.BuiltinResult(strings.ToLower(x.Name), len(x.Args)))
+	return catalog.Type{Name: name}, name != ""
+}
+
+// exactOverloadType is the result of the built-in function that takes the types of the
+// arguments without a cast.
+func exactOverloadType(x *FuncCall) (catalog.Type, bool) {
 	argOIDs := make([]uint32, 0, len(x.Args))
 	for _, a := range x.Args {
 		at, ok := ExprResultType(a)
