@@ -155,8 +155,10 @@ array, and the texts are made when it is loaded; `RENAME VALUE` drops the loaded
 enums inside need nothing more. `Class` `c` gives alignment `d` and a varlena length; compression and TOAST work on it as on any varlena. A field that is
 an external TOAST pointer is fetched first.
 
-**In memory** a composite value stays its text: the decoder runs `record_out`, the encoder `record_in`. A binary form in memory would make field access cheaper,
-but it touches every place that reads the text (over 40) and is not needed for right results. It is not part of this.
+**In memory** a composite value stays its text for all that reads it (over 40 places): the encoder runs `record_in`. But a scan does not make the text. Its Datum is a
+string whose `ArenaID` is `mmgr.NoContextID` and whose `Buf` is a `rowValue`: the stored tuple and its type. `StringValue` runs `record_out` once, when it is asked;
+`(v).a`, the key for GROUP BY and hash joins and storing the value in a column of the same type take the tuple. The `ArenaID` makes operators that keep or hand over a row turn it
+into the text, so a `rowValue` stays with the goroutine that read it. A scan checks the sizes of the attributes, as `StringValue` cannot return an error.
 
 **Attribute numbers.** `CompositeField` gets `Dropped` and keeps its place; the number is the place plus one. `DROP ATTRIBUTE` marks the field, and
 `pg_attribute` gets the row `........pg.dropped.N........`. All loops over `Fields` that mean the visible ones must skip it. To let the compiler help, `Fields`
@@ -217,7 +219,7 @@ Before each merge, against the commit before, in instructions of the server proc
 | Sequential scan, index scan and INSERT ... SELECT of a table with only built-in types | the decoder's inner loop |
 | TPC-H and TPC-DS plans and times (coordinator) | the same; plans must be identical |
 | Enum: scan with a condition, sort, GROUP BY, hash join, index build, index-only scan, COPY in and out | fewer bytes, no search of the label by text; expected better |
-| Composite: scan of `c`, scan of `(c).id`, INSERT, index build | expected **worse** for scans of whole values, which are formatted now; limit 1.5 times, otherwise the text is made only when it is asked for |
+| Composite: scan of `c`, scan of `(c).id`, INSERT, index build | the text is made when it is asked for. Measured with 5 attributes and 100,000 rows, new to old: INSERT 1.3, INSERT ... SELECT 0.6, `(c).id` 0.4, index build 0.3, GROUP BY 1.4, `count(c)` 1.8 (3,400 instructions a row), output of `c` 6 (it is formatted now; 3.1 times PostgreSQL) |
 
 Sizes of the tables and indexes of section 1: those with an enum must reach PostgreSQL's within 2 %.
 Plans can change for tables with enum columns, by smaller tables and right histograms; TPC has none.
@@ -248,6 +250,7 @@ Each step is a commit that passes all tests. Steps 1 to 5 are right without the 
    - Tables with values of a table's row type are written again by DROP COLUMN (section 5).
    - `x IS [NOT] NULL` of a composite column was taken as a condition for an index and folded for a NOT NULL column; it is a question about the fields (`argisrow`).
    - The planner knew nothing of NULLs in indexes with a key of a user's type and did not use them for an order.
+   - The text on demand (section 5): without it `count(c)` cost 12 times as much as before.
    - The row of a domain in `pg_type` had `textout` for each base type that is not a scalar of the system; PostgreSQL printed the bytes.
 8. **C:** ranges.
 
