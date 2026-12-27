@@ -208,9 +208,9 @@ func (f *folder) inlineConcat(t argTyper, e Expr, allConst bool) Expr {
 	c := *x
 	switch t.c.OperatorOf("||", t.typeOf(x.Left), t.typeOf(x.Right)).Code {
 	case 2003: // textanycat
-		c.Right = f.fold(&CastExpr{pos: x.pos, Operand: x.Right, TargetType: "text"})
+		c.Right = f.fold(&CastExpr{pos: x.pos, Operand: x.Right, TargetType: "text", SourceType: exprType(x.Right).Name})
 	case 2004: // anytextcat
-		c.Left = f.fold(&CastExpr{pos: x.pos, Operand: x.Left, TargetType: "text"})
+		c.Left = f.fold(&CastExpr{pos: x.pos, Operand: x.Left, TargetType: "text", SourceType: exprType(x.Left).Name})
 	default:
 		return e
 	}

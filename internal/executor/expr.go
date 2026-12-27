@@ -647,6 +647,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil {
 			return Datum{}, err
 		}
+		if x.TargetType == "text" && x.SourceType == "bpchar" && v.Kind == KindString && x.Elem == nil && x.Assigned == nil && x.Typmod == 0 {
+			return trimStringDatum(v), nil // rtrim1, without the search for the cast
+		}
 		out, err := evalCastValue(ctx, x, v)
 		if lit, ok := x.Operand.(*optimizer.StringConst); ok && err != nil {
 			// What the input function of an array or a row type finds is reported
@@ -825,7 +828,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			mode = op.mode
 			left, right = op.operands(ctx, x, left, right)
 		}
-		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		if !mode.isArray() { // an element keeps its padding
+			left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		}
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
 			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		var result Datum
@@ -5292,8 +5297,13 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		}
 	}
-	if d.Kind == KindString && isBpcharTypeName(sourceType) && isTextTargetTypeName(targetType) {
-		return NewStringDatum(bcTrimRight(d.StringValue())), nil
+	if d.Kind == KindString && isBpcharTypeName(sourceType) {
+		switch s := d.StringValue(); {
+		case isTextTargetTypeName(targetType):
+			return NewStringDatum(bcTrimRight(s)), nil
+		case targetType == "name": // bpchar_name
+			return evalCast(NewStringDatum(bcTrimRight(s)), targetType, pos, ctx)
+		}
 	}
 	if targetType == "bytea" && d.Kind == KindInt {
 		switch byteaIntSourceWidth(sourceType) {
@@ -19368,7 +19378,11 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		return d, err
 	}
 	if !v.IsNull() && isStringTargetType(castTargetType) {
-		if text, ok := typedCastText(ctx, castSourceType(x, v), v); ok {
+		from := castSourceType(x, v)
+		if from.Name == "inet" && castTargetType == "name" {
+			from.Name = "cidr" // no cast function: CoerceViaIO
+		}
+		if text, ok := typedCastText(ctx, from, v); ok {
 			v = NewStringDatum(text)
 			if castTargetType == "text" {
 				return v, nil
