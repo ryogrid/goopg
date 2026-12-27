@@ -59,7 +59,7 @@ func TestSkipGroupBoundsMatchesIndexProbeKey(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s entry %d: %v", tc.index, ei, err)
 			}
-			if _, _, ok, rerr := e.groupBoundsRaw(idx, tc.skip, entry, 0); rerr != nil || !ok {
+			if _, _, ok, rerr := e.groupBoundsRaw(&Context{}, idx, tc.skip, entry, 0); rerr != nil || !ok {
 				t.Fatalf("%s entry %d: the raw-image path declined (ok=%v err=%v)", tc.index, ei, ok, rerr)
 			}
 			probe, pivot, gerr := e.groupBounds(ctx, idx, tc.skip, entry, 0, "test")
@@ -123,7 +123,7 @@ func TestSkipGroupBoundsRawImagesMatchDecodedTypes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("entry %d: %v", ei, err)
 		}
-		probe, pivot, ok, rerr := e.groupBoundsRaw(idx, 4, entry, 0)
+		probe, pivot, ok, rerr := e.groupBoundsRaw(&Context{}, idx, 4, entry, 0)
 		if rerr != nil || !ok {
 			t.Fatalf("entry %d: raw path declined (ok=%v err=%v)", ei, ok, rerr)
 		}
@@ -190,7 +190,7 @@ func TestSkipGroupBoundsFixedTemplate(t *testing.T) {
 		}
 		// groupBoundsRaw first: it encodes the bound images the templates
 		// are formed from, as walkLeaf's calls always do.
-		probe, pivot, ok, rerr := e.groupBoundsRaw(idx, 3, entry, 0)
+		probe, pivot, ok, rerr := e.groupBoundsRaw(&Context{}, idx, 3, entry, 0)
 		if rerr != nil || !ok {
 			t.Fatalf("entry %d: raw path declined (ok=%v err=%v)", ei, ok, rerr)
 		}
@@ -222,7 +222,7 @@ func TestSkipGroupBoundsFixedTemplate(t *testing.T) {
 				t.Fatalf("entry %d: clearing this group's keys changed the previous group's probe", ei)
 			}
 		}
-		if prev, _, _, rerr = e.groupBoundsRaw(idx, 3, entry, 0); rerr != nil {
+		if prev, _, _, rerr = e.groupBoundsRaw(&Context{}, idx, 3, entry, 0); rerr != nil {
 			t.Fatal(rerr)
 		}
 	}

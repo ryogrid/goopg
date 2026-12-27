@@ -389,7 +389,7 @@ func (o *ddlOp) fillAddedColumn(tbl *catalog.Table, add *addedColumn) error {
 		if add.value.IsNull() {
 			return nil
 		}
-		if missing, ok := storableMissingValue(ctx, add.col.Type, add.value); ok {
+		if missing, ok := storableMissingValue(ctx, tbl.Columns[at].Type, add.value); ok {
 			tbl.Columns[at].MissingValue = missing
 			return nil
 		}

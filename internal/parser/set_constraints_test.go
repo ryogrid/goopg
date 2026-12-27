@@ -9,13 +9,13 @@ func TestParseSetConstraints(t *testing.T) {
 		in       string
 		wantAll  bool
 		wantDefr bool
-		wantName []string
+		wantName []ObjectName
 	}{
 		{"SET CONSTRAINTS ALL DEFERRED", true, true, nil},
 		{"SET CONSTRAINTS ALL IMMEDIATE", true, false, nil},
-		{"SET CONSTRAINTS my_fk DEFERRED", false, true, []string{"my_fk"}},
-		{"SET CONSTRAINTS a, b IMMEDIATE", false, false, []string{"a", "b"}},
-		{"SET CONSTRAINTS public.my_fk DEFERRED", false, true, []string{"my_fk"}},
+		{"SET CONSTRAINTS my_fk DEFERRED", false, true, []ObjectName{{Name: "my_fk"}}},
+		{"SET CONSTRAINTS a, b IMMEDIATE", false, false, []ObjectName{{Name: "a"}, {Name: "b"}}},
+		{"SET CONSTRAINTS public.my_fk DEFERRED", false, true, []ObjectName{{Schema: "public", Name: "my_fk"}}},
 	}
 	for _, c := range cases {
 		stmts, err := Parse(c.in)
@@ -39,8 +39,8 @@ func TestParseSetConstraints(t *testing.T) {
 			t.Fatalf("Parse(%q): Names=%v want %v", c.in, sc.Names, c.wantName)
 		}
 		for i := range sc.Names {
-			if sc.Names[i] != c.wantName[i] {
-				t.Errorf("Parse(%q): Names[%d]=%q want %q", c.in, i, sc.Names[i], c.wantName[i])
+			if got := sc.Names[i]; got.Schema != c.wantName[i].Schema || got.Name != c.wantName[i].Name {
+				t.Errorf("Parse(%q): Names[%d]=%v want %v", c.in, i, sc.Names[i], c.wantName[i])
 			}
 		}
 	}

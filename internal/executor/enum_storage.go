@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -60,6 +61,9 @@ func (s *enumState) value(oid uint32) (*catalog.EnumValue, error) {
 // decode reads a value, or an array if t is one.
 func (s *enumState) decode(t *catalog.Type, data []byte, st array.OutputStyle) (Datum, int, error) {
 	if t.IsArray {
+		if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
+			return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+		}
 		return decodeArrayValuePGStyled(*t, data, s.arrayStyle(st))
 	}
 	if len(data) < 4 {

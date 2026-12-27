@@ -1,0 +1,147 @@
+-- join_collapse_limit and from_collapse_limit keep the order of joins as written
+create table big(id int, k int); create table mid(id int, k int); create table small(id int, k int); create table tiny(id int, k int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into big select i, i%100 from generate_series(1,5000) i; insert into mid select i, i%50 from generate_series(1,500) i; insert into small select i, i from generate_series(1,20) i; insert into tiny select i, i from generate_series(1,2) i; analyze big; analyze mid; analyze small; analyze tiny;
+INSERT 0 5000
+INSERT 0 500
+INSERT 0 20
+INSERT 0 2
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+explain (costs off) select * from big join mid on big.id = mid.id join small on small.id = mid.k join tiny on tiny.id = small.k;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Hash Join
+   Hash Cond: (big.id = mid.id)
+   ->  Seq Scan on big
+   ->  Hash
+         ->  Hash Join
+               Hash Cond: (mid.k = small.id)
+               ->  Seq Scan on mid
+               ->  Hash
+                     ->  Hash Join
+                           Hash Cond: (small.k = tiny.id)
+                           ->  Seq Scan on small
+                           ->  Hash
+                                 ->  Seq Scan on tiny
+(13 rows)
+
+set join_collapse_limit = 1;
+SET
+explain (costs off) select * from big join mid on big.id = mid.id join small on small.id = mid.k join tiny on tiny.id = small.k;
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Join
+   Hash Cond: (small.k = tiny.id)
+   ->  Hash Join
+         Hash Cond: (mid.k = small.id)
+         ->  Hash Join
+               Hash Cond: (big.id = mid.id)
+               ->  Seq Scan on big
+               ->  Hash
+                     ->  Seq Scan on mid
+         ->  Hash
+               ->  Seq Scan on small
+   ->  Hash
+         ->  Seq Scan on tiny
+(13 rows)
+
+explain (costs off) select * from big join mid on big.id = mid.id left join small on small.id = mid.k join tiny on tiny.id = big.k;
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Join
+   Hash Cond: (big.k = tiny.id)
+   ->  Hash Left Join
+         Hash Cond: (mid.k = small.id)
+         ->  Hash Join
+               Hash Cond: (big.id = mid.id)
+               ->  Seq Scan on big
+               ->  Hash
+                     ->  Seq Scan on mid
+         ->  Hash
+               ->  Seq Scan on small
+   ->  Hash
+         ->  Seq Scan on tiny
+(13 rows)
+
+explain (costs off) select * from big join mid on big.id = mid.id where exists (select 1 from tiny where tiny.id = big.k) and mid.k in (select k from small);
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Semi Join
+   Hash Cond: (mid.k = small.k)
+   ->  Hash Semi Join
+         Hash Cond: (big.k = tiny.id)
+         ->  Hash Join
+               Hash Cond: (big.id = mid.id)
+               ->  Seq Scan on big
+               ->  Hash
+                     ->  Seq Scan on mid
+         ->  Hash
+               ->  Seq Scan on tiny
+   ->  Hash
+         ->  Seq Scan on small
+(13 rows)
+
+explain (costs off) select * from big, mid, small, tiny where big.id = mid.id and small.id = mid.k and tiny.id = small.k;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Hash Join
+   Hash Cond: (big.id = mid.id)
+   ->  Seq Scan on big
+   ->  Hash
+         ->  Hash Join
+               Hash Cond: (mid.k = small.id)
+               ->  Seq Scan on mid
+               ->  Hash
+                     ->  Hash Join
+                           Hash Cond: (small.k = tiny.id)
+                           ->  Seq Scan on small
+                           ->  Hash
+                                 ->  Seq Scan on tiny
+(13 rows)
+
+set join_collapse_limit = 2;
+SET
+explain (costs off) select * from big join mid on big.id = mid.id join (small join tiny on tiny.id = small.k) on small.id = mid.k;
+                  QUERY PLAN                  
+----------------------------------------------
+ Hash Join
+   Hash Cond: (mid.k = small.id)
+   ->  Hash Join
+         Hash Cond: (big.id = mid.id)
+         ->  Seq Scan on big
+         ->  Hash
+               ->  Seq Scan on mid
+   ->  Hash
+         ->  Hash Join
+               Hash Cond: (small.k = tiny.id)
+               ->  Seq Scan on small
+               ->  Hash
+                     ->  Seq Scan on tiny
+(13 rows)
+
+explain (costs off) select * from big full join mid on big.id = mid.id join small on small.id = mid.k join tiny on tiny.id = small.k;
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Join
+   Hash Cond: (small.k = tiny.id)
+   ->  Hash Join
+         Hash Cond: (mid.k = small.id)
+         ->  Hash Right Join
+               Hash Cond: (big.id = mid.id)
+               ->  Seq Scan on big
+               ->  Hash
+                     ->  Seq Scan on mid
+         ->  Hash
+               ->  Seq Scan on small
+   ->  Hash
+         ->  Seq Scan on tiny
+(13 rows)
+
+reset join_collapse_limit;
+RESET

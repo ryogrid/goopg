@@ -79,12 +79,12 @@ func TestPGSingletonArrayBytesMatchesConstructArray(t *testing.T) {
 			}
 			// Round-trip: the sibling reader must recover the same value, or
 			// whichever path S14.3 eventually points at the heap reads garbage.
-			back, ok := pgSingletonArrayElement(&Context{}, blob, tc.typ)
+			back, ok := pgSingletonArrayElement(blob, tc.typ)
 			if !ok {
 				t.Fatalf("pgSingletonArrayElement rejected the blob it is the inverse of")
 			}
-			if back.Format() != tc.datum.Format() {
-				t.Errorf("round-trip = %q, want %q", back.Format(), tc.datum.Format())
+			if back.(Datum).Format() != tc.datum.Format() {
+				t.Errorf("round-trip = %q, want %q", back.(Datum).Format(), tc.datum.Format())
 			}
 		})
 	}
@@ -143,13 +143,14 @@ func TestMissingValueFromCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := append([]byte(nil), blob[4:]...)
-	d, ok := MissingValueFromCatalog(nil, 0, payload, typ)
+	v, ok := MissingValueFromCatalog(payload, typ)
+	d, _ := v.(Datum)
 	clear(payload)
 	if !ok || d.StringValue() != "hello" {
 		t.Errorf("got %q, %v, want hello", d.StringValue(), ok)
 	}
 	for _, bad := range [][]byte{nil, blob[4:20], make([]byte, 40)} {
-		if _, ok := MissingValueFromCatalog(nil, 0, bad, typ); ok {
+		if _, ok := MissingValueFromCatalog(bad, typ); ok {
 			t.Errorf("accepted %x", bad)
 		}
 	}

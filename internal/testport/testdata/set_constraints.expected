@@ -1,0 +1,340 @@
+create table p(a int primary key);
+CREATE TABLE
+create table c(a int references p deferrable initially deferred, constraint cu unique(a) deferrable initially deferred);
+CREATE TABLE
+begin;
+BEGIN
+set constraints all immediate \bind \g
+SET CONSTRAINTS
+insert into c values (1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+rollback;
+ROLLBACK
+begin;
+BEGIN
+insert into c values (1);
+INSERT 0 1
+set constraints all immediate \bind \g
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+rollback;
+ROLLBACK
+begin;
+BEGIN
+insert into c values (1);
+INSERT 0 1
+set constraints c_a_fkey immediate;
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+rollback;
+ROLLBACK
+begin;
+BEGIN
+set constraints c_a_fkey immediate;
+SET CONSTRAINTS
+insert into c values (1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+rollback;
+ROLLBACK
+begin;
+BEGIN
+set constraints nosuch immediate;
+ERROR:  constraint "nosuch" does not exist
+rollback;
+ROLLBACK
+begin;
+BEGIN
+set constraints p_pkey deferred;
+ERROR:  constraint "p_pkey" is not deferrable
+rollback;
+ROLLBACK
+set constraints all deferred;
+WARNING:  SET CONSTRAINTS can only be used in transaction blocks
+SET CONSTRAINTS
+insert into p values (1);
+INSERT 0 1
+begin;
+BEGIN
+insert into c values (1),(1);
+INSERT 0 2
+set constraints cu immediate;
+ERROR:  duplicate key value violates unique constraint "cu"
+DETAIL:  Key (a)=(1) already exists.
+rollback;
+ROLLBACK
+begin;
+BEGIN
+insert into c values (1);
+INSERT 0 1
+insert into c values (1);
+INSERT 0 1
+set constraints all immediate \bind \g
+ERROR:  duplicate key value violates unique constraint "cu"
+DETAIL:  Key (a)=(1) already exists.
+rollback;
+ROLLBACK
+begin; savepoint s; set constraints all immediate; rollback to s; insert into c values (7); set constraints public.c_a_fkey immediate; rollback;
+BEGIN
+SAVEPOINT
+SET CONSTRAINTS
+ROLLBACK
+INSERT 0 1
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(7) is not present in table "p".
+ROLLBACK
+drop table c, p;
+DROP TABLE
+-- names
+create schema s1; create schema s2;
+CREATE SCHEMA
+CREATE SCHEMA
+create table s1.p(a int primary key); create table s2.p(a int primary key);
+CREATE TABLE
+CREATE TABLE
+create table s1.c(a int, constraint fk foreign key (a) references s1.p deferrable initially deferred);
+CREATE TABLE
+create table s2.c(a int, constraint fk foreign key (a) references s2.p deferrable initially deferred);
+CREATE TABLE
+begin; set constraints fk immediate; rollback;
+BEGIN
+ERROR:  constraint "fk" does not exist
+ROLLBACK
+begin; set constraints s1.fk immediate; insert into s2.c values (1); insert into s1.c values (1); rollback;
+BEGIN
+SET CONSTRAINTS
+INSERT 0 1
+ERROR:  insert or update on table "c" violates foreign key constraint "fk"
+DETAIL:  Key (a)=(1) is not present in table "p".
+ROLLBACK
+begin; set constraints nos.fk immediate; rollback;
+BEGIN
+ERROR:  schema "nos" does not exist
+ROLLBACK
+set search_path = s2, s1;
+SET
+begin; set constraints fk immediate; insert into s1.c values (1); insert into s2.c values (1); rollback;
+BEGIN
+SET CONSTRAINTS
+INSERT 0 1
+ERROR:  insert or update on table "c" violates foreign key constraint "fk"
+DETAIL:  Key (a)=(1) is not present in table "p".
+ROLLBACK
+begin; insert into s1.c values (1); insert into s2.c values (1); set constraints s1.fk immediate; rollback;
+BEGIN
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "c" violates foreign key constraint "fk"
+DETAIL:  Key (a)=(1) is not present in table "p".
+ROLLBACK
+begin; insert into s1.c values (1); set constraints fk immediate; commit;
+BEGIN
+INSERT 0 1
+SET CONSTRAINTS
+ERROR:  insert or update on table "c" violates foreign key constraint "fk"
+DETAIL:  Key (a)=(1) is not present in table "p".
+begin; insert into s1.c values (1); set constraints s1.fk immediate, nosuch immediate; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  syntax error at or near ","
+LINE 1: set constraints s1.fk immediate, nosuch immediate;
+                                       ^
+ROLLBACK
+begin; insert into s1.c values (1); set constraints s1.fk, nosuch immediate; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  constraint "nosuch" does not exist
+ROLLBACK
+reset search_path;
+RESET
+drop schema s1 cascade; drop schema s2 cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table s1.p
+drop cascades to table s1.c
+DROP SCHEMA
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table s2.p
+drop cascades to table s2.c
+DROP SCHEMA
+-- kinds
+create table k(a int primary key, b int not null check (b > 0), c int unique deferrable, constraint e exclude using btree (b with =) deferrable initially deferred);
+CREATE TABLE
+begin; set constraints k_pkey immediate; set constraints k_b_check immediate; set constraints k_b_not_null deferred; rollback;
+BEGIN
+SET CONSTRAINTS
+SET CONSTRAINTS
+ERROR:  constraint "k_b_not_null" is not deferrable
+ROLLBACK
+begin; set constraints k_b_check deferred; rollback;
+BEGIN
+ERROR:  constraint "k_b_check" is not deferrable
+ROLLBACK
+begin; set constraints k_c_key deferred; insert into k values (1,1,1),(2,2,1); set constraints k_c_key immediate; rollback;
+BEGIN
+SET CONSTRAINTS
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "k_c_key"
+DETAIL:  Key (c)=(1) already exists.
+ROLLBACK
+begin; insert into k values (1,1,1),(2,1,2); set constraints e immediate; rollback;
+BEGIN
+INSERT 0 2
+ERROR:  conflicting key value violates exclusion constraint "e"
+DETAIL:  Key (b)=(1) conflicts with existing key (b)=(1).
+ROLLBACK
+create index k_plain on k(a); create unique index k_u on k(a);
+CREATE INDEX
+CREATE INDEX
+begin; set constraints k_plain immediate; rollback;
+BEGIN
+ERROR:  constraint "k_plain" does not exist
+ROLLBACK
+begin; set constraints k_u immediate; rollback;
+BEGIN
+ERROR:  constraint "k_u" does not exist
+ROLLBACK
+create domain dd as int constraint ddc check (value > 0);
+CREATE DOMAIN
+begin; set constraints ddc immediate; rollback;
+BEGIN
+SET CONSTRAINTS
+ROLLBACK
+begin; set constraints ddc deferred; rollback;
+BEGIN
+ERROR:  constraint "ddc" is not deferrable
+ROLLBACK
+drop domain dd;
+DROP DOMAIN
+create function tf() returns trigger language plpgsql as $$ begin raise notice 'fired %', new.a; return null; end $$;
+CREATE FUNCTION
+create constraint trigger ct after insert on k deferrable initially deferred for each row execute function tf();
+CREATE TRIGGER
+create trigger plain after insert on k for each row execute function tf();
+CREATE TRIGGER
+begin; insert into k values (3,3,3); set constraints ct immediate; insert into k values (4,4,4); rollback;
+BEGIN
+NOTICE:  fired 3
+INSERT 0 1
+NOTICE:  fired 3
+SET CONSTRAINTS
+NOTICE:  fired 4
+NOTICE:  fired 4
+INSERT 0 1
+ROLLBACK
+begin; set constraints plain immediate; rollback;
+BEGIN
+ERROR:  constraint "plain" does not exist
+ROLLBACK
+drop table k;
+DROP TABLE
+-- partitions
+create table r(a int primary key); insert into r values (1);
+CREATE TABLE
+INSERT 0 1
+create table pt(a int, b int references r deferrable initially deferred, unique (a) deferrable initially deferred) partition by range (a);
+CREATE TABLE
+create table pt1 partition of pt for values from (0) to (10) partition by range (a);
+CREATE TABLE
+create table pt11 partition of pt1 for values from (0) to (5);
+CREATE TABLE
+create table pt2 (b int, a int); alter table pt attach partition pt2 for values from (10) to (20);
+CREATE TABLE
+ALTER TABLE
+begin; set constraints pt_b_fkey immediate; insert into pt values (1, 2); rollback;
+BEGIN
+SET CONSTRAINTS
+ERROR:  insert or update on table "pt11" violates foreign key constraint "pt_b_fkey"
+DETAIL:  Key (b)=(2) is not present in table "r".
+ROLLBACK
+begin; set constraints pt_b_fkey immediate; insert into pt values (11, 2); rollback;
+BEGIN
+SET CONSTRAINTS
+ERROR:  insert or update on table "pt2" violates foreign key constraint "pt_b_fkey"
+DETAIL:  Key (b)=(2) is not present in table "r".
+ROLLBACK
+begin; set constraints pt_b_fkey immediate; insert into pt11 values (1, 2); rollback;
+BEGIN
+SET CONSTRAINTS
+ERROR:  insert or update on table "pt11" violates foreign key constraint "pt_b_fkey"
+DETAIL:  Key (b)=(2) is not present in table "r".
+ROLLBACK
+begin; insert into pt values (1, 2); set constraints pt_b_fkey immediate; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  insert or update on table "pt11" violates foreign key constraint "pt_b_fkey"
+DETAIL:  Key (b)=(2) is not present in table "r".
+ROLLBACK
+begin; insert into pt values (1, 1),(1, 1); set constraints pt_a_key immediate; rollback;
+BEGIN
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "pt11_a_key"
+DETAIL:  Key (a)=(1) already exists.
+ROLLBACK
+begin; set constraints pt_a_key immediate; insert into pt values (1, 1),(1, 1); rollback;
+BEGIN
+SET CONSTRAINTS
+ERROR:  duplicate key value violates unique constraint "pt11_a_key"
+DETAIL:  Key (a)=(1) already exists.
+ROLLBACK
+begin; set constraints pt_a_key immediate; insert into pt2 values (1, 11),(1, 11); rollback;
+BEGIN
+SET CONSTRAINTS
+ERROR:  duplicate key value violates unique constraint "pt2_a_key"
+DETAIL:  Key (a)=(11) already exists.
+ROLLBACK
+begin; set constraints all immediate; set constraints pt_a_key deferred; insert into pt values (1, 1),(1, 1); insert into pt values (2, 2); rollback;
+BEGIN
+SET CONSTRAINTS
+SET CONSTRAINTS
+INSERT 0 2
+ERROR:  insert or update on table "pt11" violates foreign key constraint "pt_b_fkey"
+DETAIL:  Key (b)=(2) is not present in table "r".
+ROLLBACK
+drop table pt, r;
+DROP TABLE
+-- in a function
+create table p(a int primary key); create table c(a int references p deferrable initially deferred);
+CREATE TABLE
+CREATE TABLE
+do $$ begin insert into c values (1); set constraints c_a_fkey immediate; exception when foreign_key_violation then raise notice 'caught'; end $$;
+NOTICE:  caught
+DO
+do $$ begin insert into c values (1); set constraints nosuch immediate; end $$;
+ERROR:  constraint "nosuch" does not exist
+CONTEXT:  SQL statement "set constraints nosuch immediate"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+create temp table c2(a int, constraint fk2 unique (a) deferrable);
+CREATE TABLE
+begin; set constraints fk2 deferred; insert into c2 values (1),(1); set constraints pg_temp.fk2 immediate; rollback;
+BEGIN
+SET CONSTRAINTS
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "fk2"
+DETAIL:  Key (a)=(1) already exists.
+ROLLBACK
+insert into p values (1); insert into c values (1);
+INSERT 0 1
+INSERT 0 1
+begin; delete from p; set constraints c_a_fkey immediate; rollback;
+BEGIN
+DELETE 1
+ERROR:  update or delete on table "p" violates foreign key constraint "c_a_fkey" on table "c"
+DETAIL:  Key (a)=(1) is still referenced from table "c".
+ROLLBACK
+begin; set constraints c_a_fkey immediate; delete from p; rollback;
+BEGIN
+SET CONSTRAINTS
+ERROR:  update or delete on table "p" violates foreign key constraint "c_a_fkey" on table "c"
+DETAIL:  Key (a)=(1) is still referenced from table "c".
+ROLLBACK
+set constraints nosuch immediate \bind \g
+WARNING:  SET CONSTRAINTS can only be used in transaction blocks
+ERROR:  constraint "nosuch" does not exist
+set constraints all immediate \bind \g
+WARNING:  SET CONSTRAINTS can only be used in transaction blocks
+SET CONSTRAINTS
+drop table c, p, c2;
+DROP TABLE
+drop function tf();
+DROP FUNCTION

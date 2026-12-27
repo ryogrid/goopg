@@ -6312,21 +6312,28 @@ func validateCheckExprColumns(exprSQL, table string, cols []catalog.Column) erro
 	if err != nil {
 		return nil
 	}
-	var used []string
-	collectCheckExprColumns(parsed, &used)
-	for _, c := range used {
-		if checkConstraintForbiddenSystemColumns[c] {
-			return &ExecError{
-				Code:    "42703",
-				Message: fmt.Sprintf("system column %q reference in check constraint is invalid", c),
+	rewriteParserExpr(parsed, func(x parser.Expr) (parser.Expr, bool) {
+		r, ok := x.(*parser.ColumnRef)
+		if !ok || err != nil {
+			return nil, false
+		}
+		c := r.Column
+		switch {
+		case checkConstraintForbiddenSystemColumns[c]:
+			err = &ExecError{Code: "42703", Message: fmt.Sprintf("system column \"%s\" reference in check constraint is invalid", c)}
+		case r.Table != "" && r.Table != table:
+			err = &ExecError{Code: "42P01", Message: fmt.Sprintf("missing FROM-clause entry for table \"%s\"", r.Table)}
+		case c != "" && c != table && c != "tableoid" && !hasColumnNamed(cols, c):
+			name := "\"" + c + "\""
+			if r.Table != "" {
+				name = r.Table + "." + c
 			}
+			_, hint := analyzer.MissingColumn(r.Table, c, []analyzer.RangeEntry{{Name: table, Columns: cols}})
+			err = &ExecError{Code: "42703", Message: fmt.Sprintf("column %s does not exist", name), Hint: hint}
 		}
-		if !strings.EqualFold(c, table) && !strings.EqualFold(c, "tableoid") &&
-			!slices.ContainsFunc(cols, func(col catalog.Column) bool { return col.Name == c }) {
-			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
-		}
-	}
-	return nil
+		return nil, false
+	})
+	return err
 }
 
 // appendLikeChecks copies src's CHECK constraints (name + expression) into
@@ -7374,7 +7381,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			// errors — PostgreSQL allows circular/forward-referencing views;
 			// they only error when accessed, not when defined.
 			// A locking clause over rows that cannot be locked is refused here too.
-			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && (len(s.Query.Locking) > 0 || optimizer.IsSetPlacementError(pe)) {
+			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && (len(s.Query.Locking) > 0 || optimizer.IsAnalysisError(pe)) {
 				return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Pos: pe.Pos}
 			}
 		} else {
@@ -8306,6 +8313,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// BRIN is catalog-only so its `pages_per_range` reloption likewise round-trips
 	// (DU-002 slice 222).
 	if method == "gist" || method == "spgist" || method == "gin" || method == "brin" {
+		if err := checkIndexColumns(tbl, append(slices.Clone(s.Columns), s.IncludeColumns...), false); err != nil {
+			return err
+		}
 		idx, createErr := o.ctx.Catalog.CreateIndex(idxName, tbl, s.Columns, s.Unique, method, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if createErr != nil {
 			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: createErr.Error()}
@@ -14195,6 +14205,21 @@ type btreeIndexProps struct {
 	ExclusionOp string
 }
 
+// checkIndexColumns gives ComputeIndexAttrs' error, which has no position, for
+// a column that the table lacks. An expression has an empty name.
+func checkIndexColumns(tbl *catalog.Table, names []string, constraint bool) error {
+	for _, name := range names {
+		switch {
+		case name == "" || hasColumnNamed(tbl.Columns, name) || isSystemColumn(name):
+		case constraint:
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" named in key does not exist", name)}
+		default:
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", name)}
+		}
+	}
+	return nil
+}
+
 func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalog.Table, columns []string, colExprs []parser.Expr, unique bool, primary bool, nullsNotDistinct bool, colDescending, colNullsFirst []bool, props ...*btreeIndexProps) error {
 	if len(columns) == 0 {
 		return &ExecError{Code: "42601", Pos: pos, Message: "index must have at least one key column"}
@@ -14202,6 +14227,11 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	var xp *btreeIndexProps
 	if len(props) > 0 {
 		xp = props[0]
+	}
+	if xp != nil {
+		if err := checkIndexColumns(tbl, xp.IncludeColumns, primary || xp.IsConstraint); err != nil {
+			return err
+		}
 	}
 	cols := make([]*catalog.Column, len(columns))
 	for i, name := range columns {
@@ -14248,7 +14278,11 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		}
 		col, ok := o.ctx.Catalog.LookupColumn(tbl, name)
 		if !ok {
-			return &ExecError{Code: "42703", Pos: pos, Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name)}
+			if primary {
+				// ADD PRIMARY KEY sets the columns NOT NULL first.
+				return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", name, tbl.Name)}
+			}
+			return checkIndexColumns(tbl, []string{name}, xp != nil && xp.IsConstraint)
 		}
 		if !isSupportedBTreeKeyType(col.Type.Name) {
 			// Also accept user-defined enum types (M0097-0022) and
@@ -23074,6 +23108,11 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 		tbl, ok := o.lookupTableWithSearch(s.FromTable)
 		if ok {
 			tableOID = tbl.OID
+			for _, c := range s.Columns {
+				if !hasColumnNamed(tbl.Columns, c) && !isSystemColumn(c) {
+					return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
+				}
+			}
 		}
 		if slices.ContainsFunc(s.Columns, isSystemColumn) {
 			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}

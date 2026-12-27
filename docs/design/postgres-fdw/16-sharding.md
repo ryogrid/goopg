@@ -352,8 +352,11 @@ goopg sends the same statements, as separate protocol messages in the same order
 - keeps the CLOSE as the connection's pending request (`pendingClose`). It is read before the next command on the connection, at the latest
   before RELEASE SAVEPOINT or COMMIT, so its error still fails the transaction. An abort reads it if it is there, and cancels otherwise.
 
-START TRANSACTION is still waited for: its failure on a cached connection is what tells that the connection is dead and has to be made
-anew. Scans that are not async, and those of a server that is asked for nothing else, are unchanged.
+START TRANSACTION (S-23) is sent when an async scan is begun, and is the connection's pending request (`pendingStart`) until all scans of the
+Append, or of the cursor that is declared, are begun (`ForeignAsyncScanState.Begun`). This is one round trip for all servers and not one for
+each. Nothing is sent before the answer is read: if the cached connection turns out to be dead, nothing has been done on it, and it is made
+anew as in upstream's `GetConnection`, for all scans that have it. An error is reported by the same statement as before. Below a savepoint the
+answer is waited for at once.
 
 ## 11. goopg as a shard (S-14)
 

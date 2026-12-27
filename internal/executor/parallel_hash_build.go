@@ -469,6 +469,7 @@ func coopDrivingScan(node optimizer.Node) *optimizer.SeqScan {
 //  3. The build child exposes a partitionable driving scan: a SeqScan under
 //     Filter/Project, and (slice 2) under a hash join's probe side.
 //  4. The relation has enough blocks (≥ MinParallelTableScanBlocks).
+//  5. What the producers evaluate is parallel-safe.
 //
 // The function never mutates join state.
 func (o *joinOp) parallelBuildEligible(ctx *Context, buildLeft bool) bool {
@@ -558,7 +559,9 @@ func (o *joinOp) parallelBuildEligible(ctx *Context, buildLeft bool) bool {
 		return false
 	}
 
-	return true
+	// Rule 5: the producers are workers. A foreign scan in a sublink, nextval() or
+	// a function that is not PARALLEL SAFE is for the leader only.
+	return optimizer.PlanExprsParallelSafe(buildPlan, ctx.Catalog)
 }
 
 // coopSpillingBuilds counts cooperative parallel hash builds that ACTUALLY

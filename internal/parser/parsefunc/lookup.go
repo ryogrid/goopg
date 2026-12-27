@@ -62,7 +62,13 @@ func (c *Catalog) operators(name string, kind byte) []Candidate {
 // builtinOper is OpernameGetOprid if no user operator has the name. It is what most
 // operators of a statement need, without the list of candidates.
 func (c *Catalog) builtinOper(name string, left, right uint32) uint32 {
-	if left == UnknownOID || right == UnknownOID {
+	// binary_oper_exact: an unknown argument has the type of the other.
+	if left == UnknownOID {
+		left = right
+	} else if right == UnknownOID {
+		right = left
+	}
+	if left == UnknownOID {
 		return 0
 	}
 	for _, o := range c.operByName[name] {

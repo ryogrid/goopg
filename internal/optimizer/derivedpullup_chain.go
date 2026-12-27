@@ -144,7 +144,7 @@ func planFromLeaf(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 			q, err = expandVirtual(q, ctx.bindings, func(*rangeBinding) bool { return true }, leaf.cat)
 		}
 		if err == nil {
-			q, err = foldQualConstants(q, leaf.cat)
+			q, err = foldWhere(q, leaf.cat)
 		}
 		if err != nil {
 			return nil, b, err
@@ -773,7 +773,7 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		return fail()
 	}
 	if parserExprHasNode(reflect.ValueOf(body.Where), 0, parserNodeIsSelect) &&
-		(at.full || relationsWritten(p.query) > defaultCollapseLimits().joinCollapseLimit) {
+		(at.full || relationsWritten(p.query) > collapseLimitsOf(mustPlanState(cat).settings).joinCollapseLimit) {
 		// The join list of the statement has parts then, and a sublink can only go
 		// to the last one (pullUpSublinksIntoJointree).
 		return fail()

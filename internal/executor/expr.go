@@ -4333,15 +4333,7 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 		return 0, nil
 	case KindEnum:
 		// Enum comparison uses sort order, not label. M0097-enum-sort.
-		ao := math.Float64frombits(uint64(a.Int))
-		bo := math.Float64frombits(uint64(b.Int))
-		switch {
-		case ao < bo:
-			return -1, nil
-		case ao > bo:
-			return 1, nil
-		}
-		return 0, nil
+		return cmp.Compare(a.EnumSortOrder(), b.EnumSortOrder()), nil
 	case KindInterval:
 		// ±infinity sentinels order exactly: −infinity precedes and +infinity
 		// follows every finite interval (and each other), matching
@@ -11499,14 +11491,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
-		} else if name := strings.TrimSpace(arg.StringValue()); name != "" {
-			if parsed, perr := parser.Parse("SELECT 1 FROM " + name); perr == nil && len(parsed) == 1 {
-				if sel, ok := parsed[0].(*parser.SelectStmt); ok && len(sel.From) == 1 {
-					rv := sel.From[0]
-					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-						view = t
-					}
-				}
+		} else {
+			oid, err := regIdentifierInput(NewStringDatum(arg.StringValue()), "regclass", ctx, 0)
+			if err != nil {
+				return NullDatum, err
+			}
+			if t, found := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
+				view = t
 			}
 		}
 		if view == nil || view.View == nil || view.ViewDef == "" {
@@ -16379,7 +16370,7 @@ case "pg_char_to_encoding":
 			if err != nil || v.IsNull() {
 				return NullDatum, err
 			}
-			return Datum{Kind: KindInt, Int: int64(len(v.Format()))}, nil
+			return NewIntDatum(columnSize(ctx, x.Args[0], v)), nil
 		}
 	case "session_user":
 		// session_user() is the authenticated login role, unaffected by SET

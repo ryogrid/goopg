@@ -778,17 +778,17 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 					Pathkeys: sortedGather.Pathkeys, Children: []*Path{sortedGather},
 				}, partialAggNoSplitProducer)
 			}
-			workerGM, gmCrossedRows := workerSortGatherMergePath(grouped, pseed,
-				presortedKeys, cp, workers, gatheredRows)
-			if scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
+			workerGM, sorted := workerSortGatherMergePath(grouped, pseed, scanJoinChild,
+				presortedKeys, cp, workers, gatheredRows, u.catalog())
+			if workerGM != nil && scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				gmSpec := *aggNode
 				addPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &gmSpec,
 					Rel: grouped, Rows: 1,
-					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gmCrossedRows, workerGM.Cost.Startup, workerGM.Cost.Total,
+					Cost: costAggNode(cp, aggNode, AggStrategyHashed, sorted.Rows, sorted.Cost.Startup, sorted.Cost.Total,
 						0, 1, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
-					Pathkeys: workerGM.Pathkeys, Children: []*Path{workerGM},
+					Pathkeys: sorted.Pathkeys, Children: []*Path{sorted},
 				}, partialAggGatherMergeProducer)
 			}
 		} else {
@@ -873,17 +873,17 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 		// while this arm builds the sort itself — C-19e's
 		// `createPartialSortPaths` pattern (partialsortpaths.go), whose
 		// worker-side construction this mirrors field for field.
-		workerGM, gmCrossedRows := workerSortGatherMergePath(grouped, pseed,
-			gatheredKeys, cp, workers, gatheredRows)
-		if scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
+		workerGM, sorted := workerSortGatherMergePath(grouped, pseed, scanJoinChild,
+			gatheredKeys, cp, workers, gatheredRows, u.catalog())
+		if workerGM != nil && scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
 			// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 			gmSpec := *aggNode
 			addPath(grouped, &Path{
 				Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &gmSpec,
 				Rel: grouped, Rows: finalGroups,
-				Cost: costAggClause(cp, AggStrategySorted, gmCrossedRows, workerGM.Cost.Startup, workerGM.Cost.Total,
+				Cost: costAggClause(cp, AggStrategySorted, sorted.Rows, sorted.Cost.Startup, sorted.Cost.Total,
 					nGroupCols, finalGroups, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
-				Pathkeys: workerGM.Pathkeys, Children: []*Path{workerGM},
+				Pathkeys: sorted.Pathkeys, Children: []*Path{sorted},
 			}, partialAggGatherMergeProducer)
 		}
 	}
@@ -1030,8 +1030,11 @@ func addPartialGroupArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode *A
 // workerSortGatherMergePath builds the `Gather Merge -> Sort -> <partial>`
 // input the sorted no-split arms share — the R56 group-keys arm and the
 // M0146-0027 slice-6 ordered-PLAIN arm differ only in which SortKey list the
-// worker sort runs. Returns the Gather Merge path and the row count crossing
-// the merge boundary, which the caller needs for its own `costAgg` input.
+// worker sort runs. Returns the Gather Merge path and the aggregate's input.
+//
+// Those are one path unless a key is not parallel-safe: the workers sort by the
+// keys before it (get_useful_pathkeys_for_relation), and the leader finishes the
+// order with an Incremental Sort (make_ordered_path). nil if that is no key at all.
 //
 // Rows crossing the merge boundary: crossRows, the scan/join rel's rows
 // (scanJoinGatherRows), the count the no-split arm's Gather takes too.
@@ -1043,16 +1046,23 @@ func addPartialGroupArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode *A
 // (`partialPathDrivingKind` refuses Sort), while this arm builds the sort
 // itself — C-19e's `createPartialSortPaths` pattern (partialsortpaths.go),
 // whose worker-side construction this mirrors field for field.
-func workerSortGatherMergePath(grouped *RelOptInfo, pseed *Path, keys []SortKey, cp costParams, workers int, crossRows float64) (*Path, float64) {
-	workerSort := orderedPartialInput(pseed, pathkeysForSortKeys(keys), cp)
+func workerSortGatherMergePath(grouped *RelOptInfo, pseed *Path, child Node, keys []SortKey, cp costParams, workers int, crossRows float64, cat catalog.Catalog) (gm, input *Path) {
+	pathkeys := pathkeysForSortKeys(keys)
+	safe := 0
+	for safe < len(pathkeys) && isParallelSafeExpr(pathkeys[safe].Expr, cat) {
+		safe++
+	}
+	if safe < len(pathkeys) && (safe == 0 || !cp.enableIncrementalSort) {
+		return nil, nil
+	}
+	workerSort := orderedPartialInput(pseed, pathkeys[:safe], cp)
 	// `sortPathForBounded` prices ParallelSafe but never plans workers;
 	// without this the GatherMerge build below refuses the subpath
 	// (`gatherChildPlan` panics on 0 workers).
 	workerSort.ParallelWorkers = workers
-	gmCrossedRows := crossRows
-	gmCost := gatherMergeCost(cp, workerSort.Cost, workers, gmCrossedRows)
+	gmCost := gatherMergeCost(cp, workerSort.Cost, workers, crossRows)
 	workerGM := &Path{
-		Kind: PathGatherMerge, Rel: grouped, Rows: gmCrossedRows, Cost: gmCost,
+		Kind: PathGatherMerge, Rel: grouped, Rows: crossRows, Cost: gmCost,
 		// Upstream takes the subpath's own key list ("gather merge
 		// input not sufficiently sorted"); `makeGatherMergePath`
 		// copies it for the same reason.
@@ -1065,7 +1075,10 @@ func workerSortGatherMergePath(grouped *RelOptInfo, pseed *Path, keys []SortKey,
 		DisabledNodes: workerSort.DisabledNodes + disabledNodesFor(!cp.enableGatherMerge),
 		Children:      []*Path{workerSort},
 	}
-	return workerGM, gmCrossedRows
+	if safe < len(pathkeys) {
+		return workerGM, incrementalSortPathOver(grouped, workerGM, child, pathkeys, safe, cp, -1)
+	}
+	return workerGM, workerGM
 }
 
 // scanJoinGatherRows is the row count of the Gather and Gather Merge the

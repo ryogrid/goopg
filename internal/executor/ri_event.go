@@ -196,7 +196,7 @@ func (ev *fkEvent) run(ctx *Context) error {
 			}
 		}
 		// SET CONSTRAINTS decides when the event fires, not when it is queued.
-		if fkCheckDeferred(ctx, c.fk) {
+		if fkCheckDeferred(ctx, c.table, c.fk) {
 			if sess, ok := ctx.Session.(*BasicSession); ok {
 				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: c.table.OID, FK: c.fk, row: ev, rel: ctx.Catalog.RelFileNode(ev.stored), vals: c.vals})
 				continue
@@ -451,7 +451,7 @@ func (r *fkReference) act(ctx *Context) error {
 	case parser.FKActionRestrict:
 		return r.assertUnreferenced(ctx, false)
 	}
-	if fkCheckDeferred(ctx, r.fk) {
+	if fkCheckDeferred(ctx, r.child, r.fk) {
 		if sess, ok := ctx.Session.(*BasicSession); ok {
 			sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: r.child.OID, FK: r.fk, ref: r})
 			return nil

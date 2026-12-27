@@ -73,6 +73,7 @@ func TestLowerDeleteWhereIn(t *testing.T) {
 }
 
 // TestLowerInDataModifyingWith does it for the statements of a WITH list.
+// An EXISTS with an equality would be hashed.
 func TestLowerInDataModifyingWith(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	for _, q := range []string{

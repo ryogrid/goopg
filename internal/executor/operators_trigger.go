@@ -91,7 +91,7 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		}
 		// A deferred constraint trigger is queued for COMMIT, after its WHEN
 		// condition passed (AfterTriggerSaveEvent). P0-E14.
-		if timingLow == "after" && triggerDeferredToCommit(ctx, trig) {
+		if timingLow == "after" && triggerDeferredToCommit(ctx, tbl, trig) {
 			queueDeferredTriggerEvent(ctx, tbl, trig, eventLow, oldRow, newRow)
 			continue
 		}
