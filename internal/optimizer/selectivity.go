@@ -39,6 +39,9 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 	expr, child = bindExprKeys(expr, child)
 	switch e := expr.(type) {
 	case *FuncCall:
+		if est, ok := textCallSelectivity(e, child); ok {
+			return est.value
+		}
 		if sel, ok := operatorSelectivity(e, child); ok {
 			return sel
 		}
@@ -305,7 +308,8 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 		return ne()
 	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 		return rangeOpSelectivity(e.AnyOp, cr, elem, child)
-	case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
+	case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike,
+		parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch:
 		return patternClauseSelectivity(e.AnyOp, cr, elem, e.Collation, child).value
 	default:
 		return defaultGenericSelectivity
@@ -1889,6 +1893,9 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 	expr, child = bindExprKeys(expr, child)
 	switch e := expr.(type) {
 	case *FuncCall:
+		if est, ok := textCallSelectivity(e, child); ok {
+			return est
+		}
 		if sel, ok := operatorSelectivity(e, child); ok {
 			return selectivityEstimate{value: sel}
 		}
@@ -1927,7 +1934,11 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 			eq := eqOpSelectivityWithSource(e.Left, e.Right, child)
 			return selectivityEstimate{value: clampProbability(1 - eq.value - comparedNullFraction(e.Left, e.Right, child)), reliable: eq.reliable}
 		case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			return rangeOpSelectivityWithSource(e.Op, e.Left, e.Right, child)
+			est := rangeOpSelectivityWithSource(e.Op, e.Left, e.Right, child)
+			if e.counted && est.reliable {
+				est.value = countedOpSelectivity(e, child)
+			}
+			return est
 		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike,
 			parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch:
 			return patternClauseSelectivity(e.Op, e.Left, e.Right, e.Collation, child)

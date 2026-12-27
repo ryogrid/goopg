@@ -285,6 +285,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if err != nil {
 		return node, size, err
 	}
+	if st.regexes && outermost {
+		if err := checkRegexes(node); err != nil {
+			return nil, 0, err
+		}
+	}
 	if st.depth == 1 {
 		node = placeTargets(node, cat, plannerSet.TupleFraction > 0)
 	}

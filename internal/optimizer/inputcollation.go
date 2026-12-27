@@ -334,6 +334,7 @@ func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
 
 // collateOperator sets the input collation of an operator.
 func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) error {
+	ctx.noteRegex(op.Op)
 	if !patternOp(op.Op) || simpleTexts(args) {
 		return nil
 	}
@@ -347,9 +348,18 @@ func (ctx *resolveContext) collateList(in *InExpr, x *parser.InExpr) error {
 	if !patternOp(in.AnyOp) {
 		return nil
 	}
+	ctx.noteRegex(in.AnyOp)
 	coll, err := ctx.inputCollation(append([]parser.Expr{x.Operand}, x.List...)...)
 	in.Collation = coll
 	return err
+}
+
+func (ctx *resolveContext) noteRegex(op parser.OpCode) {
+	if m, ok := patternMatchOf(op); ok && m.regex {
+		if st := planStateOf(ctx.cat); st != nil {
+			st.regexes = true
+		}
+	}
 }
 
 func simpleTexts(args []parser.Expr) bool {

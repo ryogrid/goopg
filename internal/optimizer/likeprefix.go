@@ -18,6 +18,7 @@ import (
 // patternMatch is an operator that matches a pattern.
 type patternMatch struct {
 	regex, icase, negate bool
+	prefix               bool // ^@ and starts_with
 }
 
 func patternMatchOf(op parser.OpCode) (patternMatch, bool) {
@@ -43,25 +44,32 @@ func patternMatchOf(op parser.OpCode) (patternMatch, bool) {
 }
 
 // compiled is the regular expression as the executor uses it, nil for one that is
-// not valid, which is reported when it is executed.
+// not valid (checkRegexes).
 func (m patternMatch) compiled(pattern, collation string) *regex.Regex {
-	flags := regex.Advanced | regex.NoSub
-	if m.icase {
-		flags |= regex.ICase
-	}
 	if collation == IndeterminateCollation {
 		return nil
 	}
-	re, err := regex.Cached(pattern, flags, regex.CtypeOf(collation), nil)
+	re, err := m.compile(pattern, collation)
 	if err != nil {
 		return nil
 	}
 	return re
 }
 
+func (m patternMatch) compile(pattern, collation string) (*regex.Regex, error) {
+	flags := regex.Advanced | regex.NoSub
+	if m.icase {
+		flags |= regex.ICase
+	}
+	return regex.Cached(pattern, flags, regex.CtypeOf(collation), nil)
+}
+
 // fixedPrefix is pattern_fixed_prefix: what every match begins with, exact if it is
 // all of the match, and the selectivity of the rest of the pattern.
 func (m patternMatch) fixedPrefix(pattern, collation string, isBytea bool) (prefix string, exact bool, rest float64) {
+	if m.prefix {
+		return pattern, false, 1
+	}
 	if m.regex {
 		if re := m.compiled(pattern, collation); re != nil {
 			prefix, exact = re.Prefix()
@@ -265,6 +273,39 @@ type patternOperand struct {
 	collation string
 }
 
+// prefixOperandOf is patternOperandOf for ^@ and starts_with, which take only text: the
+// cast that name and character need is a function.
+func prefixOperandOf(fc *FuncCall) (p patternOperand, isPrefix, ok bool) {
+	if fc.Name != "starts_with" || fc.RoutineOID != 0 || fc.Op != nil && fc.Op.ProcSchema != "" || len(fc.Args) != 2 {
+		return p, false, false
+	}
+	p = patternOperand{patternMatch: patternMatch{prefix: true}, left: withoutRelabel(BelowComparedCast(fc.Args[0])), typeName: "text"}
+	if t := exprType(p.left); isConstExpr(p.left) || t.IsArray || !isTextOrVarchar(t.Name) {
+		return p, true, false
+	}
+	right := fc.Args[1]
+	if lit := literalOperand(right); lit != nil {
+		right = lit
+	}
+	p.pattern, ok = PatternConst(right)
+	return p, true, ok
+}
+
+// patternOperator is the operator of ~<~ and the like, which compare bytes.
+func patternOperator(fc *FuncCall) (parser.OpCode, bool) {
+	if fc.Op == nil || fc.Op.ProcSchema != "" || fc.Op.Quantifier != "" || len(fc.Args) != 2 {
+		return 0, false
+	}
+	name, ok := strings.CutPrefix(fc.Op.ProcName, "text_pattern_")
+	if !ok {
+		if name, ok = strings.CutPrefix(fc.Op.ProcName, "bpchar_pattern_"); !ok {
+			return 0, false
+		}
+	}
+	op, ok := map[string]parser.OpCode{"lt": parser.OpLt, "le": parser.OpLe, "ge": parser.OpGe, "gt": parser.OpGt}[name]
+	return op, ok
+}
+
 func patternOperandOf(op parser.OpCode, left, right Expr, collation string) (patternOperand, bool) {
 	m, ok := patternMatchOf(op)
 	if !ok || isConstExpr(left) {
@@ -312,7 +353,10 @@ func (p *patternOperand) literal(s string) *StringConst {
 // patternQual marks a condition that follows from a match with a pattern: an
 // index can use it, and the match itself is tested for each row that it finds.
 type patternQual struct {
-	match     Expr
+	match Expr
+	// same says that match is one of the operators of the *_pattern_ops classes: with
+	// such an index the two are the same.
+	same      bool
 	exact     bool
 	bytea     bool
 	collation string
@@ -339,22 +383,36 @@ func withPatternQuals(conjuncts []Expr) []Expr {
 }
 
 func patternQuals(c Expr) []Expr {
-	b, ok := c.(*BinaryOp)
-	if !ok || !patternOp(b.Op) {
-		return nil
+	var p patternOperand
+	ok := false
+	switch b := c.(type) {
+	case *BinaryOp:
+		if patternOp(b.Op) {
+			p, ok = patternOperandOf(b.Op, b.Left, b.Right, b.Collation)
+		}
+	case *FuncCall:
+		if op, is := patternOperator(b); is {
+			bin := &BinaryOp{pos: b.pos, Op: op, Left: withoutRelabel(b.Args[0]), Right: withoutRelabel(b.Args[1]), of: &patternQual{match: c, same: true}}
+			for _, arg := range []*Expr{&bin.Left, &bin.Right} {
+				if lit := literalOperand(*arg); lit != nil {
+					*arg = lit
+				}
+			}
+			return []Expr{bin}
+		}
+		p, _, ok = prefixOperandOf(b)
 	}
-	p, ok := patternOperandOf(b.Op, b.Left, b.Right, b.Collation)
 	if !ok || p.negate {
 		return nil
 	}
 	isBytea := p.typeName == "bytea"
 	prefix, exact, _ := p.fixedPrefix(p.pattern, p.collation, isBytea)
-	if prefix == "" && !exact {
+	if prefix == "" && !exact && !p.prefix {
 		return nil
 	}
 	of := &patternQual{match: c, exact: exact, bytea: isBytea, collation: p.collation}
 	qual := func(op parser.OpCode, value string) Expr {
-		return &BinaryOp{pos: b.pos, Op: op, Left: p.left, Right: p.literal(value), of: of}
+		return &BinaryOp{pos: c.Pos(), Op: op, Left: p.left, Right: p.literal(value), of: of}
 	}
 	if exact {
 		return []Expr{qual(parser.OpEq, prefix)}
@@ -376,6 +434,15 @@ func matchedPattern(e Expr) Expr {
 }
 
 func isPatternQual(e Expr) bool { return matchedPattern(e) != e }
+
+// testedByIndex is the condition of the query that an index clause made of e tests
+// completely, nil if there is none.
+func testedByIndex(e Expr) Expr {
+	if b, ok := e.(*BinaryOp); ok && b.of != nil && !b.of.same {
+		return nil
+	}
+	return matchedPattern(e)
+}
 
 // indexInStatisticsOrder reports whether the index column has the operators and the
 // collation of the histogram that ANALYZE makes.
@@ -403,6 +470,9 @@ func (b *BinaryOp) fitsIndex(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 	}
 	if b.of.bytea {
 		return true
+	}
+	if b.of.same {
+		return patternOps
 	}
 	coll := ""
 	if col, ok := tableColumnByName(tbl, idx.Columns[pos]); ok {

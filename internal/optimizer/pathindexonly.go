@@ -390,6 +390,9 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	for _, c := range clauses {
 		if c.local != nil {
 			used[c.local] = true
+			if t := testedByIndex(c.local); t != nil {
+				used[t] = true
+			}
 		}
 	}
 	var residual []Expr

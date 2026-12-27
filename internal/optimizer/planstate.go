@@ -120,6 +120,9 @@ type planState struct {
 
 	prune pruneState
 
+	// regexes says that the statement has a regular expression (checkRegexes).
+	regexes bool
+
 	// unshared says that the plan has the result or the body of a function of a user.
 	unshared bool
 

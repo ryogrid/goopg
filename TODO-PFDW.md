@@ -496,9 +496,10 @@ data directories of older versions (P14-22 and the like come last).
   and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
   rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
   Test: script tables/pattern_index
-- [ ] P17-183 What is left of patterns: `starts_with` and `^@` have no estimate and use no index; the operators `~>=~`, `~<~` ... do not exist;
-  a regular expression that is not valid is not reported when no row is read; statistics of another collation than that of the
-  operator are used as they are.
+- [x] P17-183 (done) What was left of patterns: `starts_with` and `^@` had no estimate and used no index, `~<~`, `~<=~`, `~>=~`, `~>~` no index and
+  a constant estimate; `bpchar_pattern_*` did not ignore the padding; a regular expression in a condition that is not valid was reported
+  only when a row was compared. Test: script tables/pattern_prefix. Left: statistics of another collation (`a COLLATE "C" LIKE`) are used as
+  they are, and EXPLAIN shows no cast of a varchar column to text with operators like `^@`.
   Done: the index scan with a `*_pattern_ops` class or another collation than the statistics counts the bounds of the histogram
   (198 rows, goopg had 101), and those of bytea are interpolated as bytes. Test: script tables/pattern_ops_estimate
 - [x] P17-184 (done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
