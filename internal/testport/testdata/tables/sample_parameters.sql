@@ -1,0 +1,23 @@
+-- TABLESAMPLE with parameters of an outer query, and the names of functions in EXPLAIN
+create schema smp; set search_path = smp;
+create table u (a int, b int); insert into u select i, i % 3 from generate_series(1, 50) i;
+create table t (a int, p real); insert into t values (1, 100), (2, 0), (3, 100), (4, null);
+create table pt (a int, b int) partition by list (b); create table pt0 partition of pt for values in (0);
+create table pt1 partition of pt default; insert into pt select * from u;
+select t.a, x.n from t, lateral (select count(*) n from u tablesample bernoulli (t.p)) x where t.a < 4 order by 1;
+select t.a, x.n from t, lateral (select count(*) n from u tablesample bernoulli (t.p)) x order by 1;
+select a, (select count(*) from u tablesample system (t.p)) from t where a < 4 order by 1;
+select a from t where a < 4 and exists (select 1 from u tablesample system (t.p)) order by 1;
+select a from t where a < 4 and a in (select b from u tablesample bernoulli (t.p)) order by 1;
+explain (costs off) select a from t where a < 4 and a in (select b from u tablesample bernoulli (t.p));
+select t.a, x.n from t left join lateral (select count(*) n from pt tablesample bernoulli (t.p)) x on true where t.a < 4 order by 1;
+select t.a, x.a from t left join lateral (select a from u tablesample bernoulli (t.p) where u.b = t.a and u.a < 9) x on true where t.a < 4 order by 1, 2;
+explain (costs off) select t.a, x.a from t left join lateral (select a from u tablesample bernoulli (t.p) repeatable (t.a) where u.b = t.a) x on true;
+select t.a, x.n from t, lateral (select (select count(*) from u tablesample bernoulli (t.p)) n) x where t.a < 4 order by 1;
+with c as materialized (select 100 p) select count(*) from u tablesample bernoulli ((select p from c));
+create function f(real) returns bigint language sql as 'select count(*) from u tablesample bernoulli ($1)';
+select a, f(p) from t where a < 4 order by 1;
+select count(*) from u tablesample bernoulli (nope);
+explain (costs off) select t.a, g.g from t left join lateral generate_series(1, t.a) g on g = t.a;
+explain (costs off) select "T".a from t "T" where a in (select b from u offset "T".a);
+explain (costs off, verbose) select "T".a from t "T" where a in (select b from u offset "T".a);

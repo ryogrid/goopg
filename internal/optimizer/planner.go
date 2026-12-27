@@ -6151,7 +6151,9 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 	// Sample Scan over a Seq-Scan Append. Sharing one descriptor across the
 	// children also shares the seed, which is what makes the per-leaf
 	// samples jointly reproducible under REPEATABLE.
-	tsSpec, err := resolveTableSample(rv.TableSample, ctx)
+	tsCtx := newResolveContext(nil, nil, ps)
+	tsCtx.cat, tsCtx.rtScope, tsCtx.parent = cat, scope, planParentOf(cat)
+	tsSpec, err := resolveTableSample(rv.TableSample, tsCtx)
 	if err != nil {
 		return nil, rangeBinding{}, err
 	}
@@ -6580,17 +6582,10 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 }
 
 // resolveTableSample lifts the parser's RangeTableSample into a
-// TableSampleSpec, resolving the argument and REPEATABLE expressions against
-// the scan's own scope. Nil in, nil out — the overwhelmingly common case.
-//
-// Upstream resolves these with EXPR_KIND_FROM_FUNCTION (parse_clause.c:960),
-// which is what makes `TABLESAMPLE bernoulli(('1'::text < '0'::text)::int)`
-// legal: the argument is an ordinary scalar expression, merely one that cannot
-// see the relation being sampled (it is not in scope yet at that point in
-// upstream's transform). goopg resolves against a context that DOES include
-// the sampled relation, so a column reference here would resolve rather than
-// error — a laxity, recorded in the deferral ledger rather than papered over,
-// since rejecting it needs a scope distinction the resolver does not have.
+// TableSampleSpec, resolving the argument and REPEATABLE expressions in ctx.
+// Nil in, nil out — the overwhelmingly common case.
+// Upstream resolves these with EXPR_KIND_FROM_FUNCTION (parse_clause.c:960): they see
+// the outer queries, but no relation of their own FROM list.
 func resolveTableSample(ts *parser.RangeTableSample, ctx *resolveContext) (*TableSampleSpec, error) {
 	if ts == nil {
 		return nil, nil

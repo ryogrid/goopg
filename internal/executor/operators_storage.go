@@ -838,6 +838,7 @@ type seqScanOp struct {
 	// block cursor is passed in), so rewind() needs no reset for a rescan.
 	sampleSpec *optimizer.TableSampleSpec
 	sampler    tableSampler
+	sampleSeed uint32
 
 	// pscan, when non-nil, makes this a PARALLEL scan: curBlock is then
 	// claimed from a shared atomic allocator instead of being incremented
@@ -1513,11 +1514,12 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// rather than plan time. Without REPEATABLE upstream draws one random seed
 	// per scan and reuses it across rescans; randSeedForSample does the same.
 	if o.sampleSpec != nil {
-		sampler, err := buildSamplerFromSpec(o.sampleSpec, ctx, randSeedForSample())
-		if err != nil {
+		if o.sampleSeed == 0 {
+			o.sampleSeed = randSeedForSample()
+		}
+		if err := o.initSampler(); err != nil {
 			return err
 		}
-		o.sampler = sampler
 	}
 	// M0073-0004 / M0107-0001: per-operator mctx for varchar / char /
 	// text / bytea payload. Reset on block-advance; Release on Close.
@@ -1567,6 +1569,13 @@ func (o *seqScanOp) releaseScanState() {
 	}
 }
 
+// initSampler evaluates the parameters of TABLESAMPLE, which PostgreSQL does for each
+// rescan (ExecReScanSampleScan): they can read the outer row. The seed stays.
+func (o *seqScanOp) initSampler() (err error) {
+	o.sampler, err = buildSamplerFromSpec(o.sampleSpec, o.ctx, o.sampleSeed)
+	return err
+}
+
 // rewind re-positions an already-open scan at block 0 for a rescan
 // (S2a, design bundle ch.04 §4.2). It reuses the held mctx arena —
 // after a Reset, exactly the lifetime contract the scan's own
@@ -1599,6 +1608,11 @@ func (o *seqScanOp) rewind() error {
 	o.curBlock = 0
 	o.curSlot = 0
 	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
+	if o.sampleSpec != nil {
+		if err := o.initSampler(); err != nil {
+			return err
+		}
+	}
 	o.sctx.Reset()
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)

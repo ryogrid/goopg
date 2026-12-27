@@ -1160,7 +1160,8 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan,
+		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 		return true
 	}
 	return false

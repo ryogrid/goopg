@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -1606,7 +1607,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				if reg.boundaryKeyName == nil {
 					reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
 				}
-				reg.boundaryKeyName[at] = sq.Alias + "." + at.Name
+				reg.boundaryKeyName[at] = explainIdent(sq.Alias) + "." + explainIdent(at.Name)
 				return at, true
 			}
 			// A sublink-bearing Filter on the path (Q44's HAVING-shaped
@@ -3145,7 +3146,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 					if c.Index < 0 || c.Index >= len(out) || out[c.Index].Name != c.Name {
 						return c
 					}
-					return displayColumn(c, p.Alias+"."+c.Name, reg)
+					return displayColumn(c, explainIdent(p.Alias)+"."+explainIdent(c.Name), reg)
 				}); ok {
 					f = r
 				}
@@ -9329,7 +9330,7 @@ func schemaQualify(name string) string {
 // AS clause — IS the function name, so it is omitted.
 func srfFunctionScanLabel(funcName, alias string) string {
 	if alias != "" && alias != funcName {
-		return "Function Scan on " + funcName + " " + alias
+		return "Function Scan on " + funcName + " " + explainIdent(alias)
 	}
 	return "Function Scan on " + funcName
 }
@@ -9342,7 +9343,7 @@ func srfFunctionScanLabel(funcName, alias string) string {
 func srfFunctionScanLabelQualified(qualified, bareFuncName, alias string) string {
 	label := "Function Scan on " + qualified
 	if alias != "" && alias != bareFuncName {
-		label += " " + alias
+		label += " " + explainIdent(alias)
 	}
 	return label
 }
@@ -9486,7 +9487,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
-		return srfFunctionScanLabelQualified("pg_catalog.generate_series", "generate_series", p.Alias)
+		return srfFunctionScanLabelQualified("pg_catalog.generate_series", "generate_series", cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.GenerateSubscripts:
 		return srfFunctionScanLabelQualified("pg_catalog.generate_subscripts", "generate_subscripts", p.Alias)
 	case *optimizer.FromUnnest:
@@ -9495,7 +9496,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		}
 		return srfFunctionScanLabelQualified("pg_catalog.unnest", "unnest", p.Alias)
 	case *optimizer.UserSrfScan:
-		return srfFunctionScanLabelQualified(p.Routine.QualifiedName(), p.Routine.Name, p.Alias)
+		return srfFunctionScanLabelQualified(p.Routine.QualifiedName(), p.Routine.Name, cmp.Or(nm.disambiguatedName(n), p.Alias))
 	}
 	// Every node type with no verbose-specific arm above lands here. It must
 	// ask for the VERBOSE rendering, or the schema qualification PG emits in
@@ -9946,7 +9947,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// M0134-0001 P2 S2: SRF FROM-clause scans render as PG's
 		// `Function Scan on <func> [<alias>]` (explain.c T_FunctionScan
 		// 1465-1466) instead of leaking the Go type via the %T fallback.
-		return srfFunctionScanLabel("generate_series", p.Alias)
+		return srfFunctionScanLabel("generate_series", cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.GenerateSubscripts:
 		return srfFunctionScanLabel("generate_subscripts", p.Alias)
 	case *optimizer.FromUnnest:
@@ -9959,7 +9960,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// and verbose modes; the schema is prepended only under VERBOSE
 		// (explain.c:4490-4500: plain emits ` <objectname>`, verbose emits
 		// ` <namespace>.<objectname>`). So plain output must not qualify.
-		return srfFunctionScanLabel(p.Routine.Name, p.Alias)
+		return srfFunctionScanLabel(p.Routine.Name, cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.ProjectSet:
 		// PG renders a SELECT-list SRF as a bare `ProjectSet` label
 		// (explain.c T_ProjectSet 1382-1384): no `on <funcname>`, no

@@ -1063,6 +1063,25 @@ type TableSampleSpec struct {
 // (gram.y:14001 `n->location = @2`) and the one the oracle's caret points at.
 func (t *TableSampleSpec) Pos() int { return t.pos }
 
+// rewrite returns t with f applied to its expressions.
+func (t *TableSampleSpec) rewrite(f func(Expr) (Expr, error)) (*TableSampleSpec, error) {
+	if t == nil {
+		return nil, nil
+	}
+	out := *t
+	out.Args = make([]Expr, len(t.Args))
+	var err error
+	for i, e := range t.Args {
+		if out.Args[i], err = f(e); err != nil {
+			return nil, err
+		}
+	}
+	if t.Repeatable != nil {
+		out.Repeatable, err = f(t.Repeatable)
+	}
+	return &out, err
+}
+
 type SeqScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
