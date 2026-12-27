@@ -743,18 +743,49 @@ func TestDetachToDedicatedSlot(t *testing.T) {
 	_ = m.Commit(observer)
 }
 
-// TestDetachToDedicatedSlotRejectsSerializable verifies SERIALIZABLE detach is
-// refused (its SSI bookkeeping is Handle-keyed). M0118-0009.
-func TestDetachToDedicatedSlotRejectsSerializable(t *testing.T) {
+// TestDetachSerializable: the predicate locks and conflicts of a prepared
+// SERIALIZABLE transaction stay in force, and its old slot is free for another one.
+func TestDetachSerializable(t *testing.T) {
 	m := NewManager()
-	tx, err := m.Begin(IsolationSerializable, 7)
+	begin := func(proc int32) Transaction {
+		t.Helper()
+		tx, err := m.Begin(IsolationSerializable, proc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.SnapshotFor(tx); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	tag := TupleLockTag(1, 100, 0, 1)
+	reader, writer := begin(7), begin(8)
+	m.AcquirePredicateLock(reader.Handle, tag)
+	if err := m.PrepareCheckForSerializationFailure(reader.Handle); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := m.DetachToDedicatedSlot(reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.DetachToDedicatedSlot(tx); !errors.Is(err, ErrUnsupportedDetach) {
-		t.Fatalf("expected ErrUnsupportedDetach, got %v", err)
+	other := begin(7)
+	if m.HoldsPredicateLock(other.Handle, tag) {
+		t.Error("the next transaction of the slot has the lock")
 	}
-	_ = m.Rollback(tx)
+	if !m.HoldsPredicateLock(moved.Handle, tag) {
+		t.Error("the prepared transaction lost its lock")
+	}
+	if !m.CheckForSerializableConflictIn(writer.Handle, tag) || !m.HasRWConflict(moved.Handle, writer.Handle) {
+		t.Error("no conflict of the prepared reader with the writer")
+	}
+	if err := m.Commit(moved); err != nil {
+		t.Fatal(err)
+	}
+	for _, tx := range []Transaction{other, writer} {
+		if err := m.Rollback(tx); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // TestOldestXminFoldsCatalogXminSource pins the retention consumer: once a

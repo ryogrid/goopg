@@ -1482,6 +1482,11 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	if err != nil {
 		return err
 	}
+	if opts.createSlot { // rolling back would leave the slot
+		if err := preventInTransactionBlock(o.ctx, "CREATE SUBSCRIPTION ... WITH (create_slot = true)"); err != nil {
+			return err
+		}
+	}
 	if err := o.checkCreateSubscriptionPermission(opts); err != nil {
 		return err
 	}
@@ -1630,6 +1635,10 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 				}
 			}
 		}
+	}
+	if !opts.connect {
+		o.ctx.AddWarningWithHint("01000", "subscription was created, but is not connected",
+			"To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.")
 	}
 	if o.ctx.OnSubscriptionChange != nil {
 		o.ctx.OnSubscriptionChange()

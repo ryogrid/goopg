@@ -1,0 +1,39 @@
+-- CREATE and DROP SUBSCRIPTION with a slot do not run in a transaction block
+begin; create subscription s1 connection 'dbname=nosuch' publication p; rollback;
+BEGIN
+ERROR:  CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block
+ROLLBACK
+create table t(a int)\; create subscription s1 connection 'dbname=nosuch' publication p;
+CREATE TABLE
+ERROR:  CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block
+do $$ begin create subscription s1 connection 'dbname=nosuch' publication p; end $$;
+ERROR:  CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot be executed from a function
+CONTEXT:  SQL statement "create subscription s1 connection 'dbname=nosuch' publication p"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+begin; create subscription s1 connection 'dbname=nosuch' publication p with (create_slot = false, connect = false, slot_name = none, enabled = false); drop subscription s1; rollback;
+BEGIN
+WARNING:  subscription was created, but is not connected
+HINT:  To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.
+CREATE SUBSCRIPTION
+DROP SUBSCRIPTION
+ROLLBACK
+begin; create subscription s1 connection 'dbname=nosuch' publication p with (connect = false); rollback;
+BEGIN
+WARNING:  subscription was created, but is not connected
+HINT:  To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.
+CREATE SUBSCRIPTION
+ROLLBACK
+create subscription s1 connection 'dbname=nosuch' publication p with (connect = false);
+WARNING:  subscription was created, but is not connected
+HINT:  To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.
+CREATE SUBSCRIPTION
+begin; drop subscription s1; rollback;
+BEGIN
+ERROR:  DROP SUBSCRIPTION cannot run inside a transaction block
+ROLLBACK
+alter subscription s1 set (slot_name = none); drop subscription s1;
+ALTER SUBSCRIPTION
+DROP SUBSCRIPTION
+drop table if exists t;
+NOTICE:  table "t" does not exist, skipping
+DROP TABLE

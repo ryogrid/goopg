@@ -157,6 +157,9 @@ func (m *Manager) preCommitCheckForSerializationFailureLocked(handle TxnHandle) 
 		// Not a SERIALIZABLE xact (RC/RR). Nothing to check.
 		return nil
 	}
+	if me.Prepared {
+		return nil // checked by PREPARE TRANSACTION, and cannot fail any more
+	}
 	if me.Doomed {
 		return &SerializationFailureError{
 			Reason: "Canceled on identification as a pivot, during commit attempt",

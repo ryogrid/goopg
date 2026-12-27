@@ -87,21 +87,9 @@ type connTxState struct {
 	mu     sync.Mutex
 	active bool
 	failed bool // 25P02: in_failed_sql_transaction
-	// preparedGid is the global transaction identifier set by
-	// `PREPARE TRANSACTION 'gid'`. While non-empty the connection's active
-	// transaction is "prepared": its writes, locks and SSI predicate-lock
-	// state persist (the transaction is kept open) until a matching
-	// `COMMIT PREPARED 'gid'` / `ROLLBACK PREPARED 'gid'` finalises it via the
-	// canonical commit/rollback path. Same-backend only — cross-backend commit
-	// of a prepared xact and the pg_prepared_xacts view are deferred.
-	// M0118-0009 (prepared-transactions).
-	preparedGid string
 	// pipeline is the transaction of the Execute messages since the last Sync, if
 	// they are not in a transaction block.
 	pipeline *ownXact
-	// isPrepared marks a prepared transaction: an empty gid ('') is a valid
-	// one, so preparedGid alone cannot say. M0149-0068a.
-	isPrepared bool
 	tx         transam.Transaction
 	sess       *executor.BasicSession // session state, non-nil when active
 	// SessCtx is the per-connection session-level mctx (M0107-0001).
@@ -543,17 +531,13 @@ func (c *connTxState) RestoreTxRoleForRollback() {
 // while upstream aborts the transaction before emitting 'Z'; reporting 'E' for
 // an explicit block that is erroring right now restores upstream's ordering
 // without moving the Fail() call.
-//
-// A prepared transaction reports 'I': PREPARE TRANSACTION ends the client's
-// transaction block even though goopg keeps the underlying transaction open
-// until COMMIT/ROLLBACK PREPARED.
 func (c *connTxState) wireStatus(afterError bool) libpq.TransactionStatus {
 	if c == nil {
 		return libpq.TxStatusIdle
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.active || c.isPrepared {
+	if !c.active {
 		return libpq.TxStatusIdle
 	}
 	if c.failed || afterError {
@@ -637,7 +621,6 @@ func (c *connTxState) End() {
 	}
 	c.active = false
 	c.failed = false
-	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.UncommittedEnums = nil
 	// Restore a pending SET LOCAL ROLE / SET LOCAL SESSION AUTHORIZATION to
@@ -671,39 +654,6 @@ func (c *connTxState) End() {
 	c.mu.Unlock()
 }
 
-// MarkPrepared records the two-phase-commit gid on the active transaction. The
-// transaction is kept open so its writes, locks and SSI state persist until a
-// matching COMMIT/ROLLBACK PREPARED finalises it. M0118-0009.
-func (c *connTxState) MarkPrepared(gid string) {
-	c.mu.Lock()
-	c.preparedGid, c.isPrepared = gid, true
-	c.mu.Unlock()
-}
-
-// HasPrepared reports whether the connection holds a prepared transaction.
-func (c *connTxState) HasPrepared() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.isPrepared
-}
-
-// PreparedGid returns the gid of the active prepared transaction, or "" when the
-// connection has no prepared transaction. M0118-0009.
-func (c *connTxState) PreparedGid() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.preparedGid
-}
-
-// ClearPrepared drops the prepared marker without ending the transaction. Called
-// just before the canonical COMMIT/ROLLBACK path finalises the prepared xact.
-// M0118-0009.
-func (c *connTxState) ClearPrepared() {
-	c.mu.Lock()
-	c.preparedGid, c.isPrepared = "", false
-	c.mu.Unlock()
-}
-
 // DetachPrepared moves this connection's active transaction into a standalone
 // connTxState (for parking in the server's prepared-xact registry) and resets
 // the live connection to a free auto-commit state — preserving the
@@ -721,14 +671,12 @@ func (c *connTxState) ClearPrepared() {
 // keeps using. The isolation specs that exercise cross-backend 2PC hold no such
 // locks across the PREPARE..finalise window, so this is sound for them; full
 // dummy-PGPROC lock hand-off is deferred.
-func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *connTxState {
+func (c *connTxState) DetachPrepared(newTx transam.Transaction) *connTxState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := &connTxState{
 		active:                   true,
 		failed:                   c.failed,
-		preparedGid:              gid,
-		isPrepared:               true,
 		tx:                       newTx,
 		sess:                     c.sess,
 		ProcNum:                  c.ProcNum,
@@ -744,7 +692,6 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 	// identities (left untouched above).
 	c.active = false
 	c.failed = false
-	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.sess = nil
 	c.UncommittedEnums = nil
