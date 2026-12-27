@@ -310,8 +310,9 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 			// M0146-0065: a simple UNION ALL item is flattened into an
 			// appendrel by that same recursion (pull_up_simple_union_all),
 			// so it does not make the body unsimple. It stays a derived
-			// leaf of the parent, planned as the appendrel it is.
-			if pullupUnionAllLeaf(f.Base) {
+			// leaf of the parent, planned as the appendrel it is, and
+			// so does any other subquery.
+			if pullupSubqueryLeaf(f.Base) {
 				continue
 			}
 		}
@@ -450,8 +451,14 @@ func expandPullupBodyStars(sub *parser.SelectStmt, cat catalog.Catalog) ([]parse
 		qual := b.Alias
 		if b.Subquery != nil {
 			body, ok := simpleDerivedPullupBody(item, cat)
-			if !ok || qual == "" {
+			if qual == "" {
 				return false
+			}
+			if !ok {
+				// Its arms give the names.
+				cols, known := pullupLeafColumns(b, cat)
+				items = append(items, fromItem{qual: qual, cols: cols})
+				return known
 			}
 			var cols []string
 			for i, t := range body.Targets {
@@ -606,6 +613,39 @@ func pullupPlainRelation(b parser.RangeVar) bool {
 func pullupUnionAllLeaf(b parser.RangeVar) bool {
 	return b.Subquery != nil && b.TableFunc == nil && b.TableSample == nil && !b.Lateral &&
 		len(b.Columns) == 0 && !b.GroupedJoinUnaliased && subqueryChainIsSimpleUnionAll(b.Subquery)
+}
+
+// pullupSubqueryLeaf reports whether a body's FROM item is a subquery that may stay
+// one: a leaf of the join search that has the body. Upstream does not look at such
+// items at all (is_simple_subquery). A LATERAL one reads the body's other items.
+func pullupSubqueryLeaf(b parser.RangeVar) bool {
+	return pullupUnionAllLeaf(b) || b.Subquery != nil && b.Subquery.With == nil && len(b.Subquery.Locking) == 0 &&
+		len(b.Subquery.ValuesRows) == 0 && b.TableFunc == nil && b.TableSample == nil && !b.Lateral &&
+		len(b.Columns) == 0 && !b.GroupedJoinUnaliased && b.Alias != ""
+}
+
+// pullupLeafColumns are the names of the columns of such an item.
+func pullupLeafColumns(b parser.RangeVar, cat catalog.Catalog) ([]string, bool) {
+	if !pullupSubqueryLeaf(b) {
+		return nil, false
+	}
+	first := b.Subquery
+	for first.SetOpOperand != nil {
+		first = first.SetOpOperand
+	}
+	targets, ok := expandMemberStarTargets(first, cat)
+	if !ok {
+		return nil, false
+	}
+	names, ok := namesOfTargets(targets)
+	seen := map[string]bool{}
+	for _, name := range names {
+		if ok = ok && name != "" && !seen[name]; !ok {
+			return nil, false
+		}
+		seen[name] = true
+	}
+	return names, ok
 }
 
 // pullupSafeTargetCall is is_simple_subquery's target-list test for one
