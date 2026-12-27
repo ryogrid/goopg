@@ -1411,7 +1411,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
-		neededCols:      withConditionColumns(ctx.neededCols, slices.Concat(conjuncts, delayedClauses(delayedQuals), chainOnQualPreds(onQuals))),
+		neededCols:      withConditionColumns(ctx.neededCols, slices.Concat(conjuncts, delayedClauses(delayedQuals), chainOnQualPreds(onQuals)), leaves, spans),
 		neededColsKnown: ctx.neededColsKnown,
 		// Take2 P4-01 Slice 3: the above-tree set, plus the pinned-spine
 		// gates and the correlated-statement gate. A non-empty outer spine
@@ -3315,22 +3315,48 @@ func linkScopeHasColumns(lk outerChainLink, spans []leafSpan) bool {
 // needed, the names that the statement reads. Those are the same except for the
 // value that the body of an IN gives, which has no name in the statement:
 // `IN (SELECT min(x) ...)`. A join above the one with the sublink may read it, in
-// a condition that comes from an equivalence class.
-func withConditionColumns(needed map[string]bool, conjuncts []Expr) map[string]bool {
+// a condition that comes from an equivalence class. A condition that was pulled up
+// from the body of a sublink can read other columns, too, than its text names: those
+// below a view or its whole row.
+func withConditionColumns(needed map[string]bool, conjuncts []Expr, leaves []Node, spans []leafSpan) map[string]bool {
 	if needed == nil {
 		return nil
 	}
 	copied := false
+	add := func(key string) {
+		if needed[key] {
+			return
+		}
+		if !copied {
+			needed, copied = maps.Clone(needed), true
+		}
+		needed[key] = true
+	}
+	visit := func(e Expr) bool {
+		c, ok := e.(*ColumnRef)
+		if !ok || c.Name == "" {
+			return true
+		}
+		add(c.Name)
+		if !needed[neededMarkersKey] || needed[neededUnqualKey(c.Name)] {
+			return true
+		}
+		for i, sp := range spans {
+			if i >= len(leaves) || c.Index < sp.lo || c.Index >= sp.hi {
+				continue
+			}
+			if scan, _, found := scanLeafFor(leaves[i]); found && scan != nil {
+				qual := scan.alias
+				if qual == "" && scan.table != nil {
+					qual = scan.table.Name
+				}
+				add(neededQualKey(qual, c.Name))
+			}
+		}
+		return true
+	}
 	for _, c := range conjuncts {
-		visitColumnRefsByName(c, func(name string) {
-			if needed[name] {
-				return
-			}
-			if !copied {
-				needed, copied = maps.Clone(needed), true
-			}
-			needed[name] = true
-		})
+		walkExprRefs(c, scopeIgnore, exprVisitor{Visit: visit})
 	}
 	return needed
 }
