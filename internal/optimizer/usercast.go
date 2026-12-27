@@ -460,6 +460,9 @@ func castNode(cat catalog.Catalog, e Expr) (Expr, error) {
 		case "array_construct":
 			what = "ARRAY"
 		case "nullif":
+			if e, err := userNullIf(cat, x); e != nil || err != nil {
+				return e, err
+			}
 			in, ok, err := castOperands(cat, x.pos, "=", x.Args...)
 			if !ok || err != nil {
 				return e, err
@@ -476,6 +479,9 @@ func castNode(cat catalog.Catalog, e Expr) (Expr, error) {
 	case *CaseExpr:
 		return castCase(cat, x)
 	case *IsDistinctFromExpr:
+		if e, err := userDistinct(cat, x); e != nil || err != nil {
+			return e, err
+		}
 		in, ok, err := castOperands(cat, x.pos, "=", x.Left, x.Right)
 		if !ok || err != nil {
 			return e, err
@@ -619,6 +625,11 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	if x.PlaceHolder {
 		return x, nil
+	}
+	if c, err := userCase(cat, x); err != nil {
+		return nil, err
+	} else if c != nil {
+		x = c
 	}
 	results := make([]Expr, 0, len(x.Whens)+1) // ELSE comes first in transformCaseExpr
 	if x.Else != nil {

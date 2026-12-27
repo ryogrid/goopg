@@ -1,0 +1,236 @@
+-- Types of users are told apart from each other and from text: bounds of partitions, merged columns, operators, transforms.
+create type e1 as enum ('z','a'); create type e2 as enum ('a','z'); create type c1 as (x int, y text); create type c2 as (x int, y text);
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+-- E partition bound
+create table pt (e e1) partition by list (e);
+CREATE TABLE
+create table pt1 partition of pt for values in ('a'::e2);
+ERROR:  specified value cannot be cast to type e1 for column "e"
+LINE 1: create table pt1 partition of pt for values in ('a'::e2);
+                                                        ^
+create table pt2 partition of pt for values in ('a'::text);
+ERROR:  specified value cannot be cast to type e1 for column "e"
+LINE 1: create table pt2 partition of pt for values in ('a'::text);
+                                                        ^
+create table pt3 partition of pt for values in ('z'::e1);
+CREATE TABLE
+-- I add column
+create table par (a int); create table chi (a int, b e1, c varchar(5), d c1) inherits (par);
+CREATE TABLE
+NOTICE:  merging column "a" with inherited definition
+CREATE TABLE
+alter table par add column b e2;
+ERROR:  child table "chi" has different type for column "b"
+alter table par add column b text;
+ERROR:  child table "chi" has different type for column "b"
+alter table par add column c varchar(9);
+ERROR:  child table "chi" has different type for column "c"
+alter table par add column d c2;
+ERROR:  child table "chi" has different type for column "d"
+alter table par add column b e1;
+NOTICE:  merging definition of column "b" for child "chi"
+ALTER TABLE
+-- N collate
+create table co1 (e e1 collate "C");
+ERROR:  collations are not supported by type e1
+LINE 1: create table co1 (e e1 collate "C");
+                               ^
+create table co2 (e c1 collate "C");
+ERROR:  collations are not supported by type c1
+LINE 1: create table co2 (e c1 collate "C");
+                               ^
+create index on chi (b collate "C");
+ERROR:  collations are not supported by type public.e1
+select 'a'::e1 collate "C";
+ERROR:  collations are not supported by type e1
+LINE 1: select 'a'::e1 collate "C";
+                       ^
+-- O overload
+create function f(e1) returns text language sql as $$ select 'e1' $$;
+CREATE FUNCTION
+create function f(e2) returns text language sql as $$ select 'e2' $$;
+CREATE FUNCTION
+create function f(c1) returns text language sql as $$ select 'c1' $$;
+CREATE FUNCTION
+create function f(c2) returns text language sql as $$ select 'c2' $$;
+CREATE FUNCTION
+create function f(text) returns text language sql as $$ select 'text' $$;
+CREATE FUNCTION
+select f('a'::e1), f('a'::e2), f(row(1,'b')::c1), f(row(1,'b')::c2), f('a'::text);
+ f  | f  | f  | f  |  f   
+----+----+----+----+------
+ e1 | e2 | c1 | c2 | text
+(1 row)
+
+drop function f(e2); select proargtypes::regtype[] from pg_proc where proname='f' and pronamespace='ty'::regnamespace order by oid;
+DROP FUNCTION
+ERROR:  schema "ty" does not exist
+LINE 1: ...] from pg_proc where proname='f' and pronamespace='ty'::regn...
+                                                             ^
+create or replace function f(e1) returns e2 language sql as $$ select 'a'::e2 $$;
+ERROR:  cannot change return type of existing function
+HINT:  Use DROP FUNCTION f(e1) first.
+create function sdef(p e1 default 'a', q c1 default row(1,'k')) returns text language sql as $$ select p::text $$;
+CREATE FUNCTION
+select pg_get_function_arguments('sdef'::regproc); select sdef();
+              pg_get_function_arguments               
+------------------------------------------------------
+ p e1 DEFAULT 'a'::e1, q c1 DEFAULT ROW(1, 'k'::text)
+(1 row)
+
+ sdef 
+------
+ a
+(1 row)
+
+-- Q operator
+create function oe(e1,e2) returns e1 language sql immutable as $$ select $1 $$;
+CREATE FUNCTION
+create operator %% (leftarg=e1, rightarg=e2, function=oe);
+CREATE OPERATOR
+select oprleft::regtype, oprright::regtype, oprresult::regtype from pg_operator where oprname='%%';
+ oprleft | oprright | oprresult 
+---------+----------+-----------
+ e1      | e2       | e1
+(1 row)
+
+select pg_typeof('z'::e1 %% 'a'::e2);
+ pg_typeof 
+-----------
+ e1
+(1 row)
+
+-- S opclass
+create operator class eoc for type e1 using btree as operator 1 <(e1,e1), operator 3 =(e1,e1), function 1 enum_cmp(e1,e1);
+ERROR:  operator does not exist: e1 < e1
+create operator class eoc2 for type e1 using btree as operator 1 <(anyenum,anyenum), function 1 enum_cmp(anyenum,anyenum);
+CREATE OPERATOR CLASS
+-- T range
+create type er as range (subtype = e1);
+CREATE TYPE
+select 'z'::e1 < 'a'::e1 as lt, er('z','a'), er('z','a') @> 'z'::e1 as c;
+ lt |  er   | c 
+----+-------+---
+ t  | [z,a) | t
+(1 row)
+
+select er('a','z');
+ERROR:  range lower bound must be less than or equal to range upper bound
+create type cr as range (subtype = c1); select cr(row(1,'a')::c1, row(2,'a')::c1) @> row(1,'z')::c1;
+CREATE TYPE
+ ?column? 
+----------
+ t
+(1 row)
+
+select rngtypid::regtype, rngsubtype::regtype, rngcollation from pg_range where rngtypid in ('er'::regtype,'cr'::regtype) order by 1;
+ rngtypid | rngsubtype | rngcollation 
+----------+------------+--------------
+ er       | e1         |            0
+ cr       | c1         |            0
+(2 rows)
+
+create table rt (r er, k cr); insert into rt values (er('z','a'), cr(row(1,'a')::c1, row(2,'a')::c1)); select * from rt where r && er('z','z','[]');
+CREATE TABLE
+INSERT 0 1
+   r   |         k         
+-------+-------------------
+ [z,a) | ["(1,a)","(2,a)")
+(1 row)
+
+-- U stored expressions
+create table se (e e1 default 'a'::e1, e_2 e2 default 'z', c c1 default row(1,'a')::c1, g text generated always as ('a'::text || 'b') stored, a e1[] default '{a}'::e1[], check (e <> 'z'::e1), check (c <> row(9,'q')::c1));
+CREATE TABLE
+select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid='se'::regclass order by adnum;
+       pg_get_expr        
+--------------------------
+ 'a'::e1
+ 'z'::e2
+ ROW(1, 'a'::text)::c1
+ ('a'::text || 'b'::text)
+ '{a}'::e1[]
+(5 rows)
+
+select pg_get_constraintdef(oid) from pg_constraint where conrelid='se'::regclass order by 1;
+         pg_get_constraintdef         
+--------------------------------------
+ CHECK ((c <> ROW(9, 'q'::text)::c1))
+ CHECK ((e <> 'z'::e1))
+(2 rows)
+
+insert into se default values; select * from se;
+INSERT 0 1
+ e | e_2 |   c   | g  |  a  
+---+-----+-------+----+-----
+ a | z   | (1,a) | ab | {a}
+(1 row)
+
+create index sei on se ((case when e='a'::e1 then 'z'::e1 else e end)); create index sei2 on se ((array[e, 'a'::e1])); create index sei3 on se (e_2) where e = 'a'::e1;
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+select pg_get_indexdef(i) from unnest(array['sei','sei2','sei3']::regclass[]) i; select indexrelid::regclass, indcollation from pg_index where indrelid='se'::regclass order by 1;
+                           pg_get_indexdef                            
+----------------------------------------------------------------------
+ CREATE INDEX sei ON public.se USING btree ((                        +
+ CASE                                                                +
+     WHEN (e = 'a'::e1) THEN 'z'::e1                                 +
+     ELSE e                                                          +
+ END))
+ CREATE INDEX sei2 ON public.se USING btree ((ARRAY[e, 'a'::e1]))
+ CREATE INDEX sei3 ON public.se USING btree (e_2) WHERE (e = 'a'::e1)
+(3 rows)
+
+ indexrelid | indcollation 
+------------+--------------
+ sei        | 0
+ sei2       | 0
+ sei3       | 0
+(3 rows)
+
+-- A order of index keys
+create table ck (c c1, r er, e e1); insert into ck select row(i,'k')::c1, er('z','a'), (array['z','a']::e1[])[1+i%2] from generate_series(-5,300) i; create index on ck (c); create index on ck (e); analyze ck;
+CREATE TABLE
+INSERT 0 306
+CREATE INDEX
+CREATE INDEX
+ANALYZE
+set enable_seqscan=off; select c from ck where c < row(2,'a')::c1 order by c; select count(*), min(c), max(c) from ck where c > row(9,'k')::c1; select e, count(*) from ck where e >= 'a' group by e; select count(*) from ck where e < 'a'; reset enable_seqscan;
+SET
+   c    
+--------
+ (-5,k)
+ (-4,k)
+ (-3,k)
+ (-2,k)
+ (-1,k)
+ (0,k)
+ (1,k)
+(7 rows)
+
+ count |  min   |   max   
+-------+--------+---------
+   291 | (10,k) | (300,k)
+(1 row)
+
+ e | count 
+---+-------
+ a |   150
+(1 row)
+
+ count 
+-------
+   153
+(1 row)
+
+RESET
+-- M transform
+create function tfrom(internal) returns internal language internal as 'int4out';
+CREATE FUNCTION
+create function tto(internal) returns c2 language internal as 'int4in';
+CREATE FUNCTION
+create transform for c1 language sql (to sql with function tto(internal));
+ERROR:  return data type of TO SQL function must be the transform data type

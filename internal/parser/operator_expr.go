@@ -57,7 +57,9 @@ func operatorExpr(pos int, op qname, left, right Expr) Expr {
 	if name.Schema == "" || name.Schema == "pg_catalog" {
 		if left != nil {
 			if code := ParseBinaryOp(name.Name); code != OpUnknown {
-				return NewBinaryOp(pos, code, left, right)
+				e := NewBinaryOp(pos, code, left, right)
+				e.PgCatalog = name.Schema != ""
+				return e
 			}
 		} else {
 			switch name.Name {
@@ -80,10 +82,16 @@ func quantifiedOp(l yyLexer, pos int, left Expr, op string, all bool, list []Exp
 		schema, name = "", op
 	}
 	if code := ParseBinaryOp(name); code != OpUnknown && (schema == "" || schema == "pg_catalog") {
+		var e Expr
 		if all {
-			return quantifiedAll(l, pos, left, code, list, listPos)
+			e = quantifiedAll(l, pos, left, code, list, listPos)
+		} else {
+			e = quantifiedAny(l, pos, left, code, nil, list, listPos)
 		}
-		return quantifiedAny(l, pos, left, code, nil, list, listPos)
+		if in, ok := e.(*InExpr); ok {
+			in.PgCatalog = qualified
+		}
+		return e
 	}
 	if len(list) != 1 {
 		binOp(l, op) // reports the operator

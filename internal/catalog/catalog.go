@@ -12181,7 +12181,7 @@ func (c *InMemory) registerSystemTables() {
 		for _, tf := range transforms {
 			out = append(out, []string{
 				strconv.FormatUint(uint64(tf.OID), 10),                     // oid
-				strconv.FormatUint(uint64(TypeNameToOID(tf.TypeName)), 10), // trftype
+				strconv.FormatUint(uint64(c.TransformTypeOID(tf)), 10),     // trftype
 				strconv.FormatUint(uint64(LanguageNameToOID(tf.Lang)), 10), // trflang
 				strconv.FormatUint(uint64(tf.FromFuncOID), 10),             // trffromsql (0 unless resolved)
 				strconv.FormatUint(uint64(tf.ToFuncOID), 10),               // trftosql (0 unless resolved)
@@ -12326,7 +12326,7 @@ func (c *InMemory) registerSystemTables() {
 				boolToPGChar(op.CanHash),                 // oprcanhash
 				strconv.FormatUint(uint64(leftOID), 10),  // oprleft
 				strconv.FormatUint(uint64(rightOID), 10), // oprright
-				"0",                                      // oprresult (not modeled; pg_dump never reads this column)
+				strconv.FormatUint(uint64(c.OperatorResultTypeOID(op.FuncOID)), 10), // oprresult
 				strconv.FormatUint(uint64(op.CommutatorOID), 10), // oprcom
 				strconv.FormatUint(uint64(op.NegatorOID), 10),    // oprnegate
 				strconv.FormatUint(uint64(op.FuncOID), 10),       // oprcode
@@ -16674,18 +16674,6 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 			"n", // 6: deptype = NORMAL
 		})
 	}
-	operatorResultTypeOID := func(funcOID uint32) uint32 {
-		if funcOID == 0 {
-			return 0
-		}
-		if rs := c.Routines(); rs != nil {
-			if r := rs.LookupByOID(funcOID); r != nil {
-				return TypeNameToOID(r.ReturnType.Name)
-			}
-		}
-		oid, _ := ProcResultType(funcOID)
-		return oid
-	}
 	for _, op := range c.userOperators {
 		if op.DBOid != NamespaceDBOid(dbOid) {
 			continue
@@ -16694,7 +16682,7 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 		leftOID, rightOID := op.OperandOIDs()
 		addOperatorDep(op.OID, 1247, leftOID) // pg_type
 		addOperatorDep(op.OID, 1247, rightOID)
-		addOperatorDep(op.OID, 1247, operatorResultTypeOID(op.FuncOID))
+		addOperatorDep(op.OID, 1247, c.OperatorResultTypeOID(op.FuncOID))
 		addOperatorDep(op.OID, 1255, op.FuncOID)     // pg_proc: oprcode
 		addOperatorDep(op.OID, 1255, op.RestrictOID) // pg_proc: oprrest
 		addOperatorDep(op.OID, 1255, op.JoinOID)     // pg_proc: oprjoin
@@ -18842,6 +18830,26 @@ func (c *InMemory) RegisterTransform(typeName, lang string, fromFuncOID, toFuncO
 	return tf
 }
 
+// OperatorResultTypeOID is the result type of an operator with the function funcOID;
+// 0 for a shell.
+func (c *InMemory) OperatorResultTypeOID(funcOID uint32) uint32 {
+	if funcOID == 0 {
+		return 0
+	}
+	if rs := c.Routines(); rs != nil {
+		if r := rs.LookupByOID(funcOID); r != nil {
+			return c.NamedTypeOID(r.ReturnType, r.DBOid)
+		}
+	}
+	oid, _ := ProcResultType(funcOID)
+	return oid
+}
+
+// TransformTypeOID is trftype.
+func (c *InMemory) TransformTypeOID(tf *Transform) uint32 {
+	return c.NamedTypeOID(Type{Name: tf.TypeName}, DefaultDBOid)
+}
+
 // TransformExists reports whether a transform for (type, lang) is already
 // registered — used to enforce PG's "transform for type %s language %s
 // already exists" duplicate-object error when CREATE TRANSFORM (without OR
@@ -20548,11 +20556,15 @@ var builtinOperatorsByOID = func() map[uint32]BuiltinOperator {
 // "bigint") matches an entry keyed on pg_operator.dat's own spelling ("int8").
 func LookupBuiltinOperator(name, leftType, rightType string) (BuiltinOperator, bool) {
 	var leftOID, rightOID uint32
+	known := true
 	if leftType != "" {
-		leftOID = TypeNameToOID(leftType)
+		leftOID, known = BuiltinTypeOID(leftType)
 	}
-	if rightType != "" {
-		rightOID = TypeNameToOID(rightType)
+	if rightType != "" && known {
+		rightOID, known = BuiltinTypeOID(rightType)
+	}
+	if !known {
+		return BuiltinOperator{}, false
 	}
 	op, ok := builtinOperatorsByKey[builtinOperatorKey(name, leftOID, rightOID)]
 	return op, ok

@@ -428,13 +428,15 @@ func isForeignMember(m Node) bool {
 // appendrel that is itself a member in its place (accumulate_append_subpath), and
 // for each the number that wrapAppendRelMembers gives it.
 func flatAppendMembers(so *SetOp) ([]Node, []int) {
-	return appendMemberList(so, func(m Node) Node { return m })
+	members, numbers, _ := appendMemberList(so, func(m Node) Node { return m })
+	return members, numbers
 }
 
 // childMembers are the same members before their planning: a foreign table that is
 // a member of UNION ALL has been planned as a query of its own.
 func childMembers(so *SetOp) ([]Node, []int) {
-	return appendMemberList(so, beforeForeignPlan)
+	members, numbers, _ := appendMemberList(so, beforeForeignPlan)
+	return members, numbers
 }
 
 func beforeForeignPlan(m Node) Node {
@@ -464,12 +466,11 @@ func beforeForeignPlan(m Node) Node {
 	return m
 }
 
-func appendMemberList(so *SetOp, pulled func(Node) Node) ([]Node, []int) {
+// appendMemberList also has the pruning at run time of each member, nil for none.
+func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, numbers []int, prunes []*PartitionPrune) {
 	if !unionAllAppendLink(so) || len(unionAllMembers(so)) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	var members []Node
-	var numbers []int
 	var walk func(so *SetOp)
 	side := func(n Node, number int, pulledUp bool) {
 		if l, ok := n.(*SetOp); ok {
@@ -481,12 +482,12 @@ func appendMemberList(so *SetOp, pulled func(Node) Node) ([]Node, []int) {
 			if pulledUp && number == 0 {
 				n = pulled(n)
 			}
-			members, numbers = append(members, n), append(numbers, number)
+			members, numbers, prunes = append(members, n), append(numbers, number), append(prunes, nil)
 			return
 		}
-		below, _ := appendMemberList(inner, pulled)
-		for _, m := range below {
-			members, numbers = append(members, over(m)), append(numbers, 0)
+		below, _, belowPrunes := appendMemberList(inner, pulled)
+		for i, m := range below {
+			members, numbers, prunes = append(members, over(m)), append(numbers, 0), append(prunes, belowPrunes[i])
 		}
 	}
 	walk = func(so *SetOp) {
@@ -494,12 +495,21 @@ func appendMemberList(so *SetOp, pulled func(Node) Node) ([]Node, []int) {
 		side(so.Right, so.appendMemberRight, so.pulledUp[1])
 	}
 	walk(so)
-	return members, numbers
+	switch p := so.Prune; {
+	case p == nil:
+	case p.Members != nil:
+		prunes = p.Members
+	default:
+		for i := range prunes {
+			prunes[i] = p
+		}
+	}
+	return members, numbers, prunes
 }
 
 // memberAppendRel is the appendrel that a member of UNION ALL reads, and a
 // function that puts the member's projections above another plan. nil means that
-// it reads something else, or that the Append leaves out members at run time.
+// it reads something else.
 func memberAppendRel(member Node) (*SetOp, func(Node) Node) {
 	var chain []*Project
 	n := member
@@ -512,7 +522,7 @@ func memberAppendRel(member Node) (*SetOp, func(Node) Node) {
 		n = p.Child
 	}
 	so, ok := n.(*SetOp)
-	if !ok || len(chain) == 0 || so.Prune != nil || !unionAllAppendLink(so) || len(unionAllMembers(so)) == 0 ||
+	if !ok || len(chain) == 0 || !unionAllAppendLink(so) || len(unionAllMembers(so)) == 0 ||
 		!isInheritanceAppendRel(so) && !so.IsUnionAllAppendRel() && len(so.PartitionwiseParents) != 1 {
 		return nil, nil
 	}
@@ -531,6 +541,7 @@ func memberAppendRel(member Node) (*SetOp, func(Node) Node) {
 
 // flattenAppendRels does the same for the finished Appends of UNION ALL.
 func flattenAppendRels(root Node) {
+	prunes := map[Node]*PartitionPrune{}
 	forEachPlanNodeDeep(root, func(n Node) {
 		so, ok := n.(*SetOp)
 		if !ok || so.pulledUp == [2]bool{} || !unionAllAppendLink(so) {
@@ -541,20 +552,49 @@ func flattenAppendRels(root Node) {
 			if inner == nil || !so.pulledUp[i] {
 				continue
 			}
-			members, _ := flatAppendMembers(inner)
-			flat := over(members[0])
+			members, _, below := appendMemberList(inner, func(m Node) Node { return m })
+			for at, m := range members {
+				members[at] = over(m)
+				if below[at] != nil {
+					prunes[members[at]] = below[at]
+				}
+			}
+			flat := members[0]
 			if i == 1 {
 				flat = &SetOp{pos: so.pos, Left: so.Left, Right: flat, Op: so.Op, All: true, appendRel: so.appendRel, appendMemberLeft: so.appendMemberLeft}
 				so.appendMemberLeft = 0
 			}
 			for _, m := range members[1 : len(members)-i] {
-				flat = &SetOp{pos: so.pos, Left: flat, Right: over(m), Op: so.Op, All: true, appendRel: so.appendRel}
+				flat = &SetOp{pos: so.pos, Left: flat, Right: m, Op: so.Op, All: true, appendRel: so.appendRel}
 			}
 			if i == 1 {
-				so.Left, so.Right = flat, over(members[len(members)-1])
+				so.Left, so.Right = flat, members[len(members)-1]
 			} else {
 				so.Left = flat
 			}
+		}
+	})
+	if len(prunes) == 0 {
+		return
+	}
+	links := map[Node]bool{}
+	forEachPlanNodeDeep(root, func(n Node) {
+		so, ok := n.(*SetOp)
+		if !ok || links[so] {
+			return
+		}
+		members, inner := appendMembers(so, nil, nil)
+		for _, l := range inner {
+			links[l] = true
+		}
+		found := false
+		own := make([]*PartitionPrune, len(members))
+		for i, m := range members {
+			own[i] = prunes[m]
+			found = found || own[i] != nil
+		}
+		if found {
+			so.Prune = &PartitionPrune{Members: own}
 		}
 	})
 }

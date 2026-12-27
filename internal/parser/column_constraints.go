@@ -190,7 +190,7 @@ func applyColConstraints(l yyLexer, cd *ColumnDef, c *colConstraints) {
 				cd.FKNotValid, cd.FKNotEnforced = k.notValid, k.notEnforced
 			}
 		case "collate":
-			cd.Collation = k.text
+			cd.Collation, cd.collatePos = k.text, k.pos
 		case "storage":
 			cd.Storage = k.text
 		case "compression":

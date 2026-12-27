@@ -893,6 +893,9 @@ type ColumnDefinition struct {
 }
 
 func (d ColumnDefinition) Pos() int          { return d.pos }
+// CollationPos is the position of COLLATE.
+func (d ColumnDef) CollationPos() int { return d.collatePos }
+
 func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
@@ -1513,6 +1516,7 @@ const (
 
 type ColumnDef struct {
 	pos     int
+	collatePos int `dump:"-"`
 	Name    string
 	Type    ColumnType
 	NotNull bool

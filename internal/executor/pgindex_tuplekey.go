@@ -183,7 +183,7 @@ func shortenProbeValues(cols []*catalog.Column, values [][]byte, isnull []bool) 
 // bytewiseVarlenaType reports the types whose btree order is the byte order
 // of their content.
 func bytewiseVarlenaType(name string) bool {
-	switch catalog.TypeNameToOID(name) {
+	switch oid, _ := catalog.BuiltinTypeOID(name); oid {
 	case 17, 25, 1042, 1043: // bytea, text, bpchar, varchar
 		return true
 	}
