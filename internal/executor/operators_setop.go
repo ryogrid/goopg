@@ -22,7 +22,9 @@ type setOp struct {
 
 	// pruning is shared by the links of an Append whose members are partitions,
 	// and tables has the partition on each side of this one, 0 for a link.
-	pruning *appendPruning
+	pruning [2]*appendPruning
+	// starts is, at the top of the Append, what its Open evaluates.
+	starts []*appendPruning
 	tables  [2]uint32
 
 	// streaming is true only for UNION ALL.
@@ -121,11 +123,11 @@ func (o *setOp) Open(ctx *Context) error {
 	// recursive member of WITH RECURSIVE that is opened every iteration).
 	o.groups, o.next, o.pendingN = nil, 0, 0
 	o.mergeInit, o.mergeErr, o.mergeDue = false, nil, -1
-	if o.plan.Prune != nil && o.pruning != nil {
-		o.pruning.start(ctx)
+	for _, p := range o.starts {
+		p.start(ctx)
 	}
-	o.leftDone = o.pruning.excludes(o.tables[0])
-	o.rightDone = o.pruning.excludes(o.tables[1])
+	o.leftDone = o.pruning[0].excludes(o.tables[0])
+	o.rightDone = o.pruning[1].excludes(o.tables[1])
 
 	if !o.leftDone {
 		if err := o.left.Open(ctx); err != nil {

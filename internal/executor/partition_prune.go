@@ -192,17 +192,50 @@ func (p *appendPruning) excludes(partition uint32) bool {
 	return p != nil && partition != 0 && (p.initial != nil && !p.initial[partition] || p.exec != nil && !p.exec[partition])
 }
 
-func (o *setOp) setPruning(p *appendPruning) {
-	o.pruning = p
+// newAppendPruning is that of the Append p: for all members, or for some, and what
+// has to be started.
+func newAppendPruning(p *optimizer.SetOp) (whole *appendPruning, byMember map[optimizer.Node]*appendPruning, starts []*appendPruning) {
+	if p.Prune.Members == nil {
+		whole = &appendPruning{info: p.Prune}
+		return whole, nil, []*appendPruning{whole}
+	}
+	byMember = map[optimizer.Node]*appendPruning{}
+	made := map[*optimizer.PartitionPrune]*appendPruning{}
+	for i, m := range optimizer.AppendMembers(p) {
+		info := p.Prune.Members[i]
+		if info == nil {
+			continue
+		}
+		if made[info] == nil {
+			made[info] = &appendPruning{info: info}
+			starts = append(starts, made[info])
+		}
+		byMember[m] = made[info]
+	}
+	return nil, byMember, starts
+}
+
+func (o *setOp) setPruning() {
+	whole, byMember, starts := newAppendPruning(o.plan)
+	o.starts = starts
+	o.pruneMembers(whole, byMember)
+}
+
+func (o *setOp) pruneMembers(p *appendPruning, byMember map[optimizer.Node]*appendPruning) {
+	plans := [2]optimizer.Node{o.plan.Left, o.plan.Right}
 	for i, side := range [2]Operator{o.left, o.right} {
+		own := p
+		if m := byMember[plans[i]]; m != nil {
+			own = m
+		}
 		if w, ok := side.(*instrumentedOp); ok {
 			side = w.inner
 		}
 		if link, ok := side.(*setOp); ok {
-			link.setPruning(p)
-			continue
+			link.pruneMembers(own, byMember)
+		} else if own != nil {
+			o.pruning[i], o.tables[i] = own, optimizer.MemberTable(plans[i])
 		}
-		o.tables[i] = optimizer.MemberTable([2]optimizer.Node{o.plan.Left, o.plan.Right}[i])
 	}
 }
 
