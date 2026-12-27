@@ -537,7 +537,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-124 (was a second P17-95) (done) A correlated subplan sent its remote query again for each outer row where PostgreSQL keeps the rows or rewinds the cursor (foreign scans were ended with the subplan's operators)
 - [x] P17-125 (was a second P17-96) (done) The same for the inner side of a LATERAL join, which also built its hash tables again for each outer row
 - [ ] P17-147 CREATE DATABASE and ALTER DATABASE with CONNECTION LIMIT, ALLOW_CONNECTIONS or IS_TEMPLATE report success and change nothing
-- [ ] P17-148 A backward scan of a btree index returns equal keys of a posting list in descending TID order, PostgreSQL in ascending order (`_bt_readpage`): `ORDER BY k DESC` over `(k)` has ties in another order
+- [ ] P17-151 A backward scan of a btree index returns equal keys of a posting list in descending TID order, PostgreSQL in ascending order (`_bt_readpage`): `ORDER BY k DESC` over `(k)` has ties in another order
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server
