@@ -405,7 +405,7 @@ func bindViewNames(ctx *Context, rawDef string) (text string, query *parser.Sele
 		if query = parseView(text); query == nil {
 			continue
 		}
-		again, err := optimizer.Plan(parseView(text), storedPlanCatalog(ctx))
+		again, err := optimizer.Plan(parseView(text), optimizer.WithoutWrappers(storedPlanCatalog(ctx)))
 		if err == nil && sameOutput(base, plan.Output(), again.Output()) {
 			return text, query, true
 		}
@@ -553,7 +553,6 @@ func changeColumnAliases(def string, oid uint32, change columnChange) string {
 // viewsUsingColumn are the views whose query needs the column at of the relation
 // tbl: without it, they cannot be planned.
 func viewsUsingColumn(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, at int) (views []*catalog.Table) {
-	cat := storedPlanCatalog(ctx)
 	for _, v := range im.UserRelations(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if v.View == nil {
 			continue
@@ -565,7 +564,7 @@ func viewsUsingColumn(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, at
 		q := parseView(hidden)
 		if q != nil {
 			var pe *optimizer.PlanError
-			if _, err := optimizer.Plan(q, cat); !errors.As(err, &pe) || pe.Code != "42703" {
+			if _, err := optimizer.Plan(q, optimizer.WithoutWrappers(storedPlanCatalog(ctx))); !errors.As(err, &pe) || pe.Code != "42703" {
 				continue
 			}
 		}

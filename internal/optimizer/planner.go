@@ -153,6 +153,19 @@ func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, 
 	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
 }
 
+// errorOfPanic sets err if the panic r stands for an error that ends planning.
+func errorOfPanic(r any, err *error) bool {
+	switch r := r.(type) {
+	case interrupted:
+		*err = r.planError()
+	case wrapperFailed:
+		*err = r.err
+	default:
+		return false
+	}
+	return true
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -161,12 +174,7 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
-	switch r := r.(type) {
-	case interrupted:
-		*err = r.planError()
-		return
-	case wrapperFailed:
-		*err = r.err
+	if errorOfPanic(r, err) {
 		return
 	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
@@ -232,6 +240,8 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// (query)) already carries its statement's and shares it.
 	cat = withPlanState(cat)
 	st := planStateOf(cat)
+	defer func(saved bool) { st.catching = saved }(st.catching)
+	st.catching = true
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
 	st.settings.TupleFraction = 0
@@ -1878,7 +1888,18 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // subquery_planner recurses per Query. The legacy node-tree pipeline and
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
-func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (_ Node, err error) {
+	// The expressions of DDL statements come here without planWithRtableSize.
+	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	if st := planStateOf(cat); st != nil && !st.catching {
+		st.catching = true
+		defer func() {
+			st.catching = false
+			if r := recover(); r != nil && !errorOfPanic(r, &err) {
+				panic(r) // a caller can know it
+			}
+		}()
+	}
 	// The use is that of s: neither that of its WITH queries nor of the operands of a
 	// set operation, which compares all columns, also those that are not read above.
 	use := plannerSet.subquery
@@ -1892,12 +1913,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		return nil, err
 	}
 	tupleFraction := plannerSet.TupleFraction
-	plannerSet.TupleFraction = 0
+	plannerSet.TupleFraction, plannerSet.subqueryFraction = 0, 0
 	// The body of a view has not been analyzed.
 	if err := analyzer.ResolveNamedWindows(s); err != nil {
 		return nil, err
 	}
-	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
@@ -2457,7 +2477,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
 		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
-		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
+		fromSet := plannerSet
+		fromSet.subqueryFraction = subqueryTupleFraction(s, tupleFraction, cat)
+		node, ctx, err = planFromClause(s, cat, fromSet, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -5263,6 +5285,7 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 		defer func() { scope.ctid, scope.ctidStmt = saved, savedStmt }()
 	}
 	if len(s.FromExprs) == 0 {
+		ps.subqueryFraction = 0
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
 	if from, changed := reduceFromJoins(s.FromExprs, splitParserConjuncts(s.Where, nil), cat); changed {
@@ -5410,7 +5433,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		if owner != nil {
 			st.lock = owner.lockIn(lock)
 		}
-		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, ps, scope)
+		itemSet := ps
+		if len(items) > 1 || len(item.Joins) > 0 || owner != nil && whereHasPullableSublink(owner.body.Where) {
+			itemSet.subqueryFraction = 0
+		}
+		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, itemSet, scope)
 		bodyLock := st.lock.inherited
 		st.lock = lock
 		restoreOwner()
@@ -7568,6 +7595,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		lateralCtx = &stripped
 	}
+	ps.TupleFraction, ps.subqueryFraction = ps.subqueryFraction, 0
 	// Handle bare VALUES(...) subquery: `FROM (VALUES (r1), (r2)) AS t(c1, c2)`.
 	// M0097-0003. Pass lateralCtx so qualified star (n.*) can be expanded. M0097-0020.
 	if v := rv.Subquery; len(v.ValuesRows) > 0 && len(v.OrderBy) == 0 && v.Limit == nil && v.Offset == nil {
@@ -10276,6 +10304,16 @@ type windowSurface struct {
 	agg         *aggregateSurface
 	output      *resolveContext
 	windowByKey map[string]windowBinding
+}
+
+// subqueryTupleFraction is the tuple_fraction that set_subquery_pathlist gives to a
+// subquery that is the only relation of s: that of s, given its own by the caller, unless
+// s has to aggregate or sort. planFromClauseItems looks at the number of relations.
+func subqueryTupleFraction(s *parser.SelectStmt, tupleFraction float64, cat catalog.Catalog) float64 {
+	if s.Distinct || len(s.DistinctOn) > 0 || len(s.OrderBy) > 0 || mayNeedAggregateStage(s, cat) || whereHasPullableSublink(s.Where) {
+		return 0
+	}
+	return searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat)
 }
 
 // needsAggregateStage reports whether s, with ctx for its FROM, is grouped or
