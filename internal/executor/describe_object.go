@@ -99,6 +99,9 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 		visible := func(schema string) bool { return RegObjectSchemaVisible(ctx, schema) }
 		return "function " + regOutQualified(schema, name, !visible(schema)) + "(" + regprocedureArglist(args, visible) + ")", true
 	case pgTypeRelOID:
+		if objID == 0 {
+			break
+		}
 		name := RegtypeName(ctx.Catalog, objID, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
 		return "type " + name, name != strconv.FormatUint(uint64(objID), 10)
 	case pgCastRelOID:

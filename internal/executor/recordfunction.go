@@ -41,7 +41,14 @@ func callRecordFunction(ctx *Context, r *catalog.Routine, args []Datum, cols []c
 	rec := &recordResult{cols: cols, in: newForeignRowInput(ctx, cols), out: out}
 	switch {
 	case r.OID == 0 && r.Language == "internal":
-		err = jsonToRecord(ctx, rec, r.Name, args[0])
+		if r.ReturnType.Name == "record" && optimizer.IsPopulateRecordFunc(r.Name) && !args[0].IsNull() {
+			// The keys are the names of the record's own fields.
+			cols = slices.Clone(cols)
+			for i := range cols {
+				cols[i].Name = fmt.Sprintf("f%d", i+1)
+			}
+		}
+		err = jsonToRecord(ctx, cols, r.Name, args, out.append)
 	case r.Language == "c":
 		var rows []Row
 		if rows, err = evalCFunctionSetof(r, args, ctx); err == nil {
@@ -639,9 +646,21 @@ func (v jsonValue) fields() map[string]jsonValue {
 }
 
 // jsonToRecord is populate_record_worker and populate_recordset_worker for the
-// functions without a record argument.
-func jsonToRecord(ctx *Context, rec *recordResult, fn string, arg Datum) error {
+// functions with and without a record argument.
+func jsonToRecord(ctx *Context, cols []catalog.Column, fn string, args []Datum, emit func(Row) error) error {
+	arg, set := args[0], strings.HasSuffix(fn, "set")
+	var base Row
+	if optimizer.IsPopulateRecordFunc(fn) {
+		arg = args[1]
+		var err error
+		if base, err = recordRow(newFieldInput(ctx, cols), len(cols), args[0]); err != nil {
+			return err
+		}
+	}
 	if arg.IsNull() {
+		if base != nil && !set {
+			return emit(base)
+		}
 		return nil
 	}
 	text := strings.TrimSpace(arg.StringValue())
@@ -652,10 +671,10 @@ func jsonToRecord(ctx *Context, rec *recordResult, fn string, arg Datum) error {
 	invalid := func(format string) error {
 		return &ExecError{Code: "22023", Message: fmt.Sprintf(format, fn)}
 	}
-	if !strings.HasSuffix(fn, "set") {
-		row, err := populateRecord(ctx, rec.cols, v)
+	if !set {
+		row, err := populateRecord(ctx, cols, v, base)
 		if err == nil {
-			err = rec.out.append(row)
+			err = emit(row)
 		}
 		return err
 	}
@@ -671,19 +690,101 @@ func jsonToRecord(ctx *Context, rec *recordResult, fn string, arg Datum) error {
 		if el.raw[0] != '{' {
 			return invalid("argument of %s must be an array of objects")
 		}
-		row, err := populateRecord(ctx, rec.cols, el)
+		row, err := populateRecord(ctx, cols, el, base)
 		if err != nil {
 			return err
 		}
-		if err := rec.out.append(row); err != nil {
+		if err := emit(row); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// populateRecord is populate_composite and populate_record.
-func populateRecord(ctx *Context, cols []catalog.Column, v jsonValue) (Row, error) {
+// newFieldInput is newForeignRowInput for columns that may be the fields of a composite
+// type, whose arrays and domains have their names.
+func newFieldInput(ctx *Context, cols []catalog.Column) *ForeignInput {
+	im, _ := underlyingInMemory(ctx.Catalog)
+	cols = slices.Clone(cols)
+	for i := range cols {
+		c := &cols[i]
+		if elem, ok := strings.CutSuffix(c.Type.Name, "[]"); ok {
+			c.Type.Name, c.Type.IsArray = elem, true
+		}
+		if im == nil || c.DeclaredTypeName != "" || c.Type.IsArray {
+			continue
+		}
+		if base, ok := im.DomainBaseType(c.Type.Name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok {
+			c.DeclaredTypeName, c.Type = c.Type.Name, domainColumnType(c.Type, base)
+		}
+	}
+	return newForeignRowInput(ctx, cols)
+}
+
+// recordRow takes a value of a composite type with n columns apart; nil for NULL.
+func recordRow(in *ForeignInput, n int, d Datum) (Row, error) {
+	if d.IsNull() {
+		return nil, nil
+	}
+	fields, nulls, err := parseRecordText(d.StringValue())
+	if err != nil {
+		return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", d.StringValue()), Detail: capitalizeDetail(err.Error())}
+	}
+	if len(fields) != n {
+		return nil, recordCountError(len(fields), n)
+	}
+	row := make(Row, n)
+	for i, f := range fields {
+		if !nulls[i] {
+			if row[i], err = in.Value(i, []byte(f)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return row, nil
+}
+
+// evalPopulateRecord is json[b]_populate_record as an expression.
+func evalPopulateRecord(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	args := make([]Datum, len(x.Args))
+	for i, a := range x.Args {
+		var err error
+		if args[i], err = evalExprSlot(a, slot, ctx); err != nil {
+			return NullDatum, err
+		}
+	}
+	rows, err := populateRecordValues(ctx, name, x.Args[0], args)
+	if err != nil || len(rows) == 0 {
+		return NullDatum, err
+	}
+	return rows[0], nil
+}
+
+// populateRecordValues are the records that a call of name outside of FROM gives.
+func populateRecordValues(ctx *Context, name string, arg optimizer.Expr, args []Datum) ([]Datum, error) {
+	cols, err := optimizer.PopulateRecordColumns(ctx.Catalog, name, arg)
+	if err != nil {
+		return nil, err
+	}
+	if cols == nil {
+		return nil, undeterminedRowType(name)
+	}
+	var out []Datum
+	err = jsonToRecord(ctx, cols, name, args, func(row Row) error {
+		out = append(out, NewStringDatum(rowToCompositeText(ctx, cols, row)))
+		return nil
+	})
+	return out, err
+}
+
+func undeterminedRowType(name string) error {
+	return &ExecError{Code: "0A000", Message: "could not determine row type for result of " + name,
+		Hint: "Provide a non-null record argument, or call the function in the FROM clause using a column definition list."}
+}
+
+// populateRecord is populate_composite and populate_record. base has the values of the
+// columns that the object lacks.
+func populateRecord(ctx *Context, cols []catalog.Column, v jsonValue, base Row) (Row, error) {
 	switch v.raw[0] {
 	case '{':
 	case '[':
@@ -693,9 +794,13 @@ func populateRecord(ctx *Context, cols []catalog.Column, v jsonValue) (Row, erro
 	}
 	fields := v.fields()
 	row := make(Row, len(cols))
-	in := newForeignRowInput(ctx, cols)
+	copy(row, base)
+	in := newFieldInput(ctx, cols)
 	for i, c := range cols {
-		text, err := populateField(ctx, c.Type, c.Name, fields[c.Name])
+		if _, found := fields[c.Name]; base != nil && !found {
+			continue
+		}
+		text, err := populateField(ctx, c.Type, c.Name, fields[c.Name], row[i])
 		if err != nil {
 			return nil, err
 		}
@@ -707,8 +812,8 @@ func populateRecord(ctx *Context, cols []catalog.Column, v jsonValue) (Row, erro
 }
 
 // populateField is populate_record_field. It gives the text for the input
-// function of typ, nil for NULL.
-func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]byte, error) {
+// function of typ, nil for NULL. base is the value that a composite type completes.
+func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue, base Datum) ([]byte, error) {
 	if v.isNull() {
 		return nil, nil
 	}
@@ -720,7 +825,11 @@ func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 			return populateArray(ctx, typ, key, v)
 		}
 		if fields, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ)); ok {
-			row, err := populateRecord(ctx, fields, v)
+			baseRow, err := recordRow(newFieldInput(ctx, fields), len(fields), base)
+			if err != nil {
+				return nil, err
+			}
+			row, err := populateRecord(ctx, fields, v, baseRow)
 			if err != nil {
 				return nil, err
 			}
@@ -773,7 +882,7 @@ func populateArray(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 		parts := make([]string, len(elems))
 		for i, el := range elems {
 			if ndims > 0 && ndim >= ndims {
-				text, err := populateField(ctx, elemType, "", el)
+				text, err := populateField(ctx, elemType, "", el, NullDatum)
 				if err != nil {
 					return "", err
 				}

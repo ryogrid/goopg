@@ -293,7 +293,22 @@ func (s *Server) installXactHooks(w *libpq.FrameWriter, connTx *connTxState) {
 			_ = w.WriteNoticeResponse(noticeFields("WARNING", code, msg, detail, hint, where))
 		},
 	}
-	w.TxStatusFn = connTx.wireStatus
+	// The activity changes with ReadyForQuery, as in PostgresMain: after an error too, and
+	// after the commit, which may run the query of a cursor WITH HOLD.
+	w.TxStatusFn = func(afterError bool) libpq.TransactionStatus {
+		status := connTx.wireStatus(afterError)
+		if reg := s.cfg.Activity; reg != nil {
+			state := "idle"
+			switch status {
+			case libpq.TxStatusInTransaction:
+				state = "idle in transaction"
+			case libpq.TxStatusInFailedTransaction:
+				state = "idle in transaction (aborted)"
+			}
+			reg.UpdateState(connTx.ProcNum, state, "")
+		}
+		return status
+	}
 	w.OnErrorSent = func() {
 		connTx.runAbortXact()
 		if connTx.InExplicit() && !connTx.IsFailed() {

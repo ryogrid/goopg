@@ -32,10 +32,10 @@ func (f *plpgsqlFrame) bindStatement(ctx *Context, stmt parser.Stmt) (parser.Stm
 		if err != nil {
 			return nil, err
 		}
-		if len(f.params) > 0 {
+		if len(f.params) > 0 || f.resultVar != nil {
 			v, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
-				if x, ok := e.(*parser.ParamRef); ok && x.Number >= 1 && x.Number <= len(f.params) {
-					return names.literal(x.Pos(), f.params[x.Number-1].slot), true
+				if x, ok := e.(*parser.ParamRef); ok && f.numbered(x.Number) != nil {
+					return names.literal(x.Pos(), f.numbered(x.Number).slot), true
 				}
 				return nil, false
 			}, 0)

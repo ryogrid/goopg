@@ -306,10 +306,11 @@ func TestPort_PgCreatesubscriber040(t *testing.T) {
 		"subscriptions are created with the two-phase option enabled")
 	is(nodeS.SafePSQL("postgres", "SELECT count(*) FROM pg_subscription WHERE subname = '"+dummySub+"'"), "0", "pre-existing subscription was dropped")
 	subnames := strings.Split(nodeS.SafePSQL("postgres", "SELECT subname FROM pg_subscription WHERE subname ~ '^pg_createsubscriber_'"), "\n")
-	if len(subnames) >= 2 {
-		waitForSubscriptionSync(t, nodeS, nodeP, subnames[0])
-		waitForSubscriptionSync(t, nodeS, nodeP, subnames[1])
+	if len(subnames) != 2 {
+		t.Fatalf("subscriptions of pg_createsubscriber seen from db postgres: %q, want 2", subnames)
 	}
+	waitForSubscriptionSync(t, nodeS, nodeP, subnames[0])
+	waitForSubscriptionSync(t, nodeS, nodeP, subnames[1])
 	is(pq(nodeS, db1, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '"+fslotname+"'"), "0", "failover slot was removed")
 	is(pq(nodeS, db1, "SELECT * FROM tbl1"), "first row\nsecond row\nthird row", "logical replication works in database "+db1)
 	is(pq(nodeS, db2, "SELECT * FROM tbl2"), "row 1", "logical replication works in database "+db2)

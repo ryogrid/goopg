@@ -840,10 +840,14 @@ func (l *lexerState) Error(msg string) {
 		return
 	}
 	if l.lastText == "" {
+		end := len(l.src)
+		if l.src == "" {
+			end = eofPos(l.toks)
+		}
 		l.err = &SyntaxError{
 			Message: "syntax error at end of input",
 			Raw:     true,
-			Pos:     l.lastPos,
+			Pos:     end,
 		}
 		return
 	}

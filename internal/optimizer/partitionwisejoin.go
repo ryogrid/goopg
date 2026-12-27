@@ -379,18 +379,15 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		if sized == nil {
 			sized = s.sizeAppendMembers(i, rel, so, f, ps, members)
 		}
-		children := make([]*Path, 0, len(members))
-		childRels, fills, paths, ok := sized.rels, sized.fills, sized.paths, sized.ok
+		childRels, fills := sized.rels, sized.fills
+		children := make([]*Path, len(childRels))
 		// set_append_rel_pathlist comes after set_append_rel_size.
-		for j := 0; ok && j < len(childRels); j++ {
-			var best *Path
-			if paths[j]() {
-				best = cheapestUnparameterized(childRels[j])
+		if !sized.ok || !planStateOf(s.cat).overlapped(sized.waits, func(j int) bool {
+			if sized.paths[j]() {
+				children[j] = cheapestUnparameterized(childRels[j])
 			}
-			ok = best != nil
-			children = append(children, best)
-		}
-		if !ok {
+			return children[j] != nil
+		}) {
 			continue
 		}
 		if foreign {
@@ -447,6 +444,7 @@ type sizedAppend struct {
 	rels  []*RelOptInfo
 	fills []map[int]Expr
 	paths []func() bool
+	waits []any // for planState.overlapped
 	ok    bool
 }
 
@@ -480,13 +478,25 @@ func (s *searchCtx) sizeForeignAppendRels(cat catalog.Catalog) {
 	}
 }
 
+// memberWaits is waitsFor for the members of an appendrel.
+func memberWaits(members []Node) []any {
+	keys := make([]any, len(members))
+	for i, m := range members {
+		if scan, _ := foreignLeafOf(memberScanRoot(m)); scan != nil {
+			keys[i] = waitsFor(scan)
+		}
+	}
+	return keys
+}
+
 // sizeAppendMembers makes the relations of the members. With a foreign one among
 // them they give the size of rel, the statistics of the parent do not.
 func (s *searchCtx) sizeAppendMembers(i int, rel *RelOptInfo, so *SetOp, f *Filter, ps *partScheme, members []Node) *sizedAppend {
-	out := &sizedAppend{}
+	n := len(members)
+	out := &sizedAppend{rels: make([]*RelOptInfo, n), fills: make([]map[int]Expr, n), paths: make([]func() bool, n), waits: memberWaits(members)}
 	foreign := slices.ContainsFunc(members, isForeignMember)
-	tuples, rows := 0.0, 0.0
-	for j, m := range members {
+	out.ok = planStateOf(s.cat).overlapped(out.waits, func(j int) bool {
+		m := members[j]
 		var c *RelOptInfo
 		var fill map[int]Expr
 		pathlist := func() bool { return true }
@@ -495,16 +505,19 @@ func (s *searchCtx) sizeAppendMembers(i int, rel *RelOptInfo, so *SetOp, f *Filt
 		} else {
 			c, pathlist = s.memberRel(rel, m, f, so.Output(), s.relInfos[i])
 		}
-		if c == nil {
-			return out
-		}
-		out.rels, out.fills, out.paths = append(out.rels, c), append(out.fills, fill), append(out.paths, pathlist)
-		rows += c.Rows
+		out.rels[j], out.fills[j], out.paths[j] = c, fill, pathlist
+		return c != nil
+	})
+	if !out.ok {
+		return out
+	}
+	tuples, rows := 0.0, 0.0
+	for j, m := range members {
+		rows += out.rels[j].Rows
 		if tbl := memberTable(m); tbl != nil {
-			tuples += float64(c.memberTuples(m, tbl))
+			tuples += float64(out.rels[j].memberTuples(m, tbl))
 		}
 	}
-	out.ok = true
 	if foreign {
 		rel.Rows = rows
 		s.relInfos[i].baseRows, s.relInfos[i].filteredRows = int64(tuples), int64(rows)

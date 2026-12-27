@@ -2299,9 +2299,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		return func(schema string) bool { return executor.SchemaUsable(s.sessionCatalog(sess), role, dbOid, schema) }
 	}
 	// PostgresMain reports STATE_IDLE before it reads the first command
-	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
-	// run a replication command yet shows state idle. M0149-0078c.
-	if reg := s.cfg.Activity; reg != nil && isReplication {
+	// (pgstat_report_activity(STATE_IDLE, NULL)), so a session or walsender that
+	// has not run a command yet shows state idle. M0149-0078c.
+	if reg := s.cfg.Activity; reg != nil {
 		reg.UpdateState(procNum, "idle", "")
 	}
 	// set_config_option's PGC_SUSET check: a non-superuser role may SET /

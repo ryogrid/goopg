@@ -15,8 +15,8 @@ import (
 // Upstream waits for the answers to DECLARE CURSOR and CLOSE, for one scan after
 // the other: with many partitions on servers that are some milliseconds away that
 // takes longer than the scans. Here the first FETCH is sent behind the DECLARE, and
-// the answer to CLOSE is read when the connection is used again; for START
-// TRANSACTION see pendingStart. The servers get the same statements in the same
+// the answer to CLOSE is read when the connection is used again; for new
+// connections see pendingConnect, for START TRANSACTION pendingStart. The servers get the same statements in the same
 // order.
 
 // pendingFetch is a request as RemoteConn.PendingAreq.
@@ -61,20 +61,28 @@ func (s *scanState) closeBegin(sql string) error {
 	return nil
 }
 
-// finishClose reads the answer to a CLOSE, if one was sent.
-func (c *RemoteConn) finishClose(ctx context.Context) error {
-	if p, ok := c.PendingAreq.(*pendingClose); ok {
+// finishPending reads the answer to a CLOSE, or to an estimate that the planner did
+// not need in the end, before COMMIT or RELEASE. An error fails those, since the remote
+// transaction has failed.
+func (c *RemoteConn) finishPending(ctx context.Context) error {
+	switch p := c.PendingAreq.(type) {
+	case *pendingClose:
+		return p.end(ctx)
+	case *pendingEstimate:
 		return p.end(ctx)
 	}
 	return nil
 }
 
-// closeAnswered does the same before an abort, but only if the answer is here; it
+// dropAnswered does the same before an abort, but only if the answer is here; it
 // does not matter what it is.
-func (c *RemoteConn) closeAnswered() {
-	if p, ok := c.PendingAreq.(*pendingClose); ok && c.ConsumeInput() == nil && !c.IsBusy() {
-		_, _ = p.conn.GetResultLast(context.Background())
-		c.PendingAreq = nil
+func (c *RemoteConn) dropAnswered() {
+	switch c.PendingAreq.(type) {
+	case *pendingClose, *pendingEstimate:
+		if c.ConsumeInput() == nil && !c.IsBusy() {
+			_, _ = c.GetResultLast(context.Background())
+			c.PendingAreq = nil
+		}
 	}
 }
 
@@ -91,7 +99,8 @@ func (s *scanState) SetAsync() { s.pending = &pendingFetch{scan: s} }
 
 // Begun implements executor.ForeignAsyncScanState.
 func (s *scanState) Begun() error {
-	if p, ok := s.conn.PendingAreq.(*pendingStart); ok {
+	switch p := s.conn.PendingAreq.(type) {
+	case *pendingConnect, *pendingStart, failedConnect:
 		return p.Process(s.ctx)
 	}
 	return nil
@@ -115,7 +124,7 @@ func (s *scanState) ForeignAsyncRequest(areq *executor.AsyncRequest) error {
 
 // ForeignAsyncConfigureWait is postgresForeignAsyncConfigureWait.
 func (s *scanState) ForeignAsyncConfigureWait(areq *executor.AsyncRequest, set *executor.AsyncWaitSet) error {
-	if err := s.conn.finishClose(stmtContext(s.ctx)); err != nil {
+	if err := s.conn.finishPending(stmtContext(s.ctx)); err != nil {
 		return s.fail(err)
 	}
 	if s.hasRow() {
@@ -186,7 +195,7 @@ func (s *scanState) produce(fetch bool) error {
 	areq.SetPending()
 	// Looked at only now, since a subquery in the projection can have used the
 	// connection.
-	if err := s.conn.finishClose(stmtContext(s.ctx)); err != nil {
+	if err := s.conn.finishPending(stmtContext(s.ctx)); err != nil {
 		return s.fail(err)
 	}
 	if fetch && s.conn.PendingAreq == nil {

@@ -191,14 +191,16 @@ type upperInput struct {
 }
 
 // foreignInputOf finds the foreign relation that is all of n. There is none if a
-// condition is checked in between.
+// condition is checked in between, or if it is the only member that is left of a
+// partitioned table or a UNION ALL: the input is their relation then, which no wrapper
+// has. The members are grouped one by one in partitionwise aggregation (memberForeign).
 func foreignInputOf(n Node) *upperInput {
 	if s, ok := n.(searchRootNode); ok && s.isFromJoinSearch() {
 		// The relation of the search counts even if its own path lost: the
 		// server may still be the best place for the grouping.
 		if rel := s.searchedRel(); rel != nil && rel.memberForeign != nil {
 			return rel.memberForeign.upperInput()
-		} else if rel != nil && rel.foreign != nil && rel.foreign.Private != nil {
+		} else if rel != nil && rel.foreign != nil && rel.foreign.Private != nil && !rel.foreign.isMember() {
 			if in := searchedInput(n, rel.foreign); in != nil {
 				return in
 			}
@@ -215,7 +217,7 @@ func foreignInputOf(n Node) *upperInput {
 	}
 	switch x := n.(type) {
 	case *ForeignScan:
-		if !x.Planned || x.ctx == nil || x.ctx.Upper != nil || x.limited || x.ctx.Private == nil {
+		if !x.Planned || x.ctx == nil || x.ctx.Upper != nil || x.limited || x.ctx.Private == nil || x.ctx.isMember() {
 			return nil
 		}
 		in := &upperInput{ctx: x.ctx, rebuild: func(scan Node) Node { return scan }}
@@ -253,6 +255,14 @@ func foreignInputOf(n Node) *upperInput {
 		return in
 	}
 	return nil
+}
+
+// isMember reports that c is, or contains, a member of a partitioned table or of a
+// UNION ALL, and not a relation of the query.
+func (c *FdwRelContext) isMember() bool {
+	return c != nil && slices.ContainsFunc(c.BaseContexts(), func(b *FdwRelContext) bool {
+		return b.Scan.alone || b.Scan.LockParentOID != 0 || b.Scan.InheritParentOID != 0
+	})
 }
 
 // searchedInput is the input for the root n of a join search whose relations are
@@ -342,6 +352,17 @@ func (a AggregateCall) overInput(in *upperInput) (AggregateCall, bool) {
 	a.OrderBy, ok1 = replaceKeyColumns(a.OrderBy, in.cols)
 	a.WithinGroupOrderBy, ok2 = replaceKeyColumns(a.WithinGroupOrderBy, in.cols)
 	return a, good && ok1 && ok2
+}
+
+// sortedOn is the order of the groups if they are made from sorted rows. Those of a
+// server come in none, and add_path prefers the sorted ones at the same cost.
+func (agg *Aggregate) sortedOn() (keys []PathKey) {
+	if agg.Strategy == AggStrategySorted {
+		for _, e := range agg.GroupExprs {
+			keys = append(keys, PathKey{Expr: e})
+		}
+	}
+	return keys
 }
 
 // groupForeign offers the grouping agg to the wrapper. The relation starts with
@@ -482,7 +503,9 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	u.InputCost -= mathCastOps(u.GroupBy) * c.Env.Settings.CPUOperatorCost
 	_, u.TargetCost = c.QualCost(target)
 
-	addPath(rel, &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost}}, "local")
+	mine := &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost},
+		Pathkeys: agg.sortedOn()}
+	addPath(rel, mine, "local")
 	if err := r.GetForeignGroupingPaths(c); err != nil {
 		return nil, noteFdwError(cat, err)
 	}
@@ -721,11 +744,14 @@ func (f *FdwFinal) limited(pc PlanCost) PlanCost {
 }
 
 // cheaperThan is add_path and set_cheapest for the path p after a local plan.
-func cheaperThan(p *Path, local PlanCost) bool {
+func cheaperThan(p *Path, local PlanCost) bool { return cheaperThanSorted(p, local, nil) }
+
+// cheaperThanSorted is cheaperThan if the local plan has an order that p has not.
+func cheaperThanSorted(p *Path, local PlanCost, order []PathKey) bool {
 	rel := newRelOptInfo(1, p.Rows, 0)
 	mine := *p
 	mine.Pathkeys = nil // both have the order that is needed
-	addPath(rel, &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost}}, "local")
+	addPath(rel, &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost}, Pathkeys: order}, "local")
 	addPath(rel, &mine, "foreign")
 	setCheapest(rel)
 	return rel.CheapestTotal == &mine
@@ -768,6 +794,10 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 	if q.limit != nil {
 		local = f.limited(upperInputPathCost(q.limit.Child))
 	}
+	var order []PathKey // of local, which the server's rows have not
+	if len(keys) == 0 {
+		order = q.agg.sortedOn()
+	}
 	grouped := c.foreignPath()
 	var best *Path
 	if grouped != nil {
@@ -776,8 +806,8 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 			pc.StartupCost, pc.TotalCost = c.SortCost(pc.TotalCost, pc.PlanRows, pc.PlanWidth, f.LimitTuples())
 		}
 		pc = f.limited(pc)
-		if p := (&Path{Kind: PathForeign, Rel: c.Rel, Rows: pc.PlanRows, Cost: Cost{Startup: pc.StartupCost, Total: pc.TotalCost}}); cheaperThan(p, local) {
-			best, local = grouped, pc
+		if p := (&Path{Kind: PathForeign, Rel: c.Rel, Rows: pc.PlanRows, Cost: Cost{Startup: pc.StartupCost, Total: pc.TotalCost}}); cheaperThanSorted(p, local, order) {
+			best, local, order = grouped, pc, nil
 		}
 	}
 	all := false
@@ -787,7 +817,7 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 		if err != nil {
 			return nil, noteFdwError(cat, err)
 		}
-		if p != nil && cheaperThan(p, local) {
+		if p != nil && cheaperThanSorted(p, local, order) {
 			best, all = p, true
 		} else if f.HasLimit && f.Sort {
 			// The sort alone can still go.

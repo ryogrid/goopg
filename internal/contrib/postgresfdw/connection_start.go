@@ -55,16 +55,8 @@ func (p *pendingStart) Process(ctx *executor.Context) error {
 	if !lost {
 		return err
 	}
-	// The scans that are begun keep their RemoteConn.
-	e, conn := p.entry, p.entry.conn
-	cc := conn.cache
-	e.disconnect()
-	if err := cc.makeNewConnection(ctx, e, p.user); err != nil {
-		return err
-	}
-	conn.Conn = e.conn.Conn
-	e.conn = conn
-	return cc.beginRemoteXact(ctx, e)
+	conn := p.entry.conn
+	return conn.cache.reconnect(ctx, p.entry, p.user, conn)
 }
 
 // startLost is for the abort when a START TRANSACTION is pending. If the

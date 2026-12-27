@@ -8336,7 +8336,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			row := make([]string, 26)
 			row[0] = fmt.Sprintf("%d", nc.OID) // oid
 			row[1] = nc.Name                   // conname
-			row[2] = "2200"                    // connamespace (public)
+			row[2] = c.tableNamespaceTextLocked(tbl, dbOid)
 			row[3] = "c"                       // contype = check
 			row[4] = "f"                       // condeferrable
 			row[5] = "f"                       // condeferred
@@ -8459,7 +8459,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 		row := make([]string, 26)
 		row[0] = fmt.Sprintf("%d", idx.OID)
 		row[1] = idx.Name
-		row[2] = "2200"
+		row[2] = c.tableNamespaceTextLocked(idx.Table, dbOid)
 		row[3] = contype
 		// condeferrable / condeferred: a DEFERRABLE [INITIALLY DEFERRED]
 		// UNIQUE/PK constraint round-trips the flags so pg_dump re-emits the
@@ -8508,7 +8508,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			row := make([]string, 26)
 			row[0] = fmt.Sprintf("%d", nc.OID)
 			row[1] = nc.Name
-			row[2] = "2200"
+			row[2] = c.tableNamespaceTextLocked(tbl, dbOid)
 			row[3] = "n" // contype = not null
 			row[4] = "f"
 			row[5] = "f"
@@ -8602,7 +8602,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			row := make([]string, 26)
 			row[0] = fmt.Sprintf("%d", fk.OID) // oid
 			row[1] = fk.Name                   // conname
-			row[2] = "2200"                    // connamespace (public)
+			row[2] = c.tableNamespaceTextLocked(tbl, dbOid)
 			row[3] = "f"                       // contype = foreign key
 			if fk.Deferrable {
 				row[4] = "t"
@@ -8912,26 +8912,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		if t.IsMatView && !t.IsPopulated {
 			populated = "f"
 		}
-		// Resolve namespace OID from the schema registry.
-		schema := t.Schema
-		if schema == "" {
-			schema = "public"
-		}
-		nsOID := c.schemaOIDInLocked(schema, []uint32{dbOid})
-		if nsOID == 0 {
-			nsOID = 2200 // default to public
-		}
-		// A temporary relation lives in its owning session's per-backend
-		// namespace (pg_temp_<id>), not public — mirrors PostgreSQL so a
-		// `WHERE relnamespace = pg_my_temp_schema()` scan finds it (and finds
-		// nothing once it is cleaned up). M0118-0009 (temp-schema-cleanup,
-		// design 0118-0091). Falls back to the schema OID for legacy
-		// session-less temp relations (TempOwner == "").
-		if t.Temp && t.TempOwner != "" {
-			if tns := c.tempNamespaceOIDLocked(t.TempOwner); tns != 0 {
-				nsOID = tns
-			}
-		}
+		nsOID := c.tableNamespaceLocked(t, dbOid)
 		hasIdx := "f"
 		if len(c.ns(dbOid).byTable[t.OID]) > 0 {
 			hasIdx = "t"
@@ -9213,15 +9194,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 	for _, k := range idxKeys {
 		idx := c.ns(dbOid).indexes[k]
 		// Resolve namespace from the index's table.
-		idxNsOID := uint32(2200)
+		idxNsOID := uint32(PublicNamespaceOID)
 		if idx.Table != nil {
-			schema := idx.Table.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			if oid := c.schemaOIDInLocked(schema, []uint32{dbOid}); oid != 0 {
-				idxNsOID = oid
-			}
+			idxNsOID = c.tableNamespaceLocked(idx.Table, dbOid)
 		}
 		// Determine relam for index: btree=403, hash=405, gist=783, gin=2742,
 		// spgist=4000, brin=3580. A `USING hash` index is architecturally built
@@ -13337,6 +13312,7 @@ func (c *InMemory) registerSystemTables() {
 
 	// information_schema virtual tables (M0097-0022).
 	c.registerInformationSchemaTables()
+	c.takeBuiltinOIDs()
 
 	for _, t := range c.ns(DefaultDBOid).tables {
 		if rows := t.rowsFor; rows != nil {
@@ -13843,6 +13819,16 @@ func builtinCatalogRelOID(schema, name string) uint32 {
 		return SystemRelOIDResolver(schema, name)
 	}
 	return 0
+}
+
+// takeBuiltinOIDs gives the relations that the catalog makes up the OIDs that they have in
+// PostgreSQL, which are those of their rows in pg_class.
+func (c *InMemory) takeBuiltinOIDs() {
+	for _, t := range c.ns(DefaultDBOid).tables {
+		if oid := builtinCatalogRelOID(t.Schema, t.Name); oid != 0 && t.Virtual {
+			t.OID = oid
+		}
+	}
 }
 
 // SetVirtualRows replaces the row provider of a built-in virtual table
@@ -14577,6 +14563,24 @@ func (c *InMemory) SchemaOID(name string, dbOid ...uint32) uint32 {
 	defer c.mu.RUnlock()
 	oid, _ := c.schemaOIDLocked(name, dbOid)
 	return oid
+}
+
+// tableNamespaceLocked is relnamespace of t, which its indexes and constraints share: for
+// a temporary table the schema of its session.
+func (c *InMemory) tableNamespaceLocked(t *Table, dbOid uint32) uint32 {
+	if t.Temp && t.TempOwner != "" {
+		if oid := c.tempNamespaceOIDLocked(t.TempOwner); oid != 0 {
+			return oid
+		}
+	}
+	if oid := c.schemaOIDInLocked(cmp.Or(t.Schema, "public"), []uint32{dbOid}); oid != 0 {
+		return oid
+	}
+	return PublicNamespaceOID
+}
+
+func (c *InMemory) tableNamespaceTextLocked(t *Table, dbOid uint32) string {
+	return strconv.FormatUint(uint64(c.tableNamespaceLocked(t, dbOid)), 10)
 }
 
 // schemaOIDLocked resolves a schema name: the shared bootstrap
