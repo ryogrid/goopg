@@ -479,10 +479,8 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 	}
 	// The coercion has no position in the statement by now: PG evaluates it in
 	// ATRewriteTable.
-	target := c.newType.Name
-	if c.newType.IsArray {
-		target += "[]"
-	} else if using == nil && isTextTypeName(target) && src.Kind == KindString {
+	target := valueTypeName(c.newType)
+	if !c.newType.IsArray && using == nil && isTextTypeName(target) && src.Kind == KindString {
 		src = NewStringDatum(castText(ctx, c.oldType, src))
 	}
 	val, done, err := assignTyped(ctx, src, from, c.newType)

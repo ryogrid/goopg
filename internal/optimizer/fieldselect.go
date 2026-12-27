@@ -320,7 +320,7 @@ func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeFiel
 // typeNameWithArray spells t as a cast target name.
 func typeNameWithArray(t catalog.Type) string {
 	if t.IsArray {
-		return t.Name + "[]"
+		return arrayNameOf(t)
 	}
 	return t.Name
 }
