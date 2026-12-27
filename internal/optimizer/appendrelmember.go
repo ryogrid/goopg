@@ -523,10 +523,37 @@ func memberAppendRel(member Node) (*SetOp, func(Node) Node) {
 		for i := len(chain) - 1; i >= 0; i-- {
 			p := *chain[i]
 			p.Child = n
+			if i == len(chain)-1 {
+				p.Targets = refsWithNamesOf(p.Targets, n.Output())
+			}
 			n = &p
 		}
 		return n
 	}
+}
+
+// refsWithNamesOf is targets above a member instead of its UNION ALL: the columns
+// have the numbers of those, but the names that the member gives them. Later steps
+// look for a column by its name if the two do not agree.
+func refsWithNamesOf(targets []Expr, out Schema) []Expr {
+	differ := func(c *ColumnRef) bool {
+		return c.Index >= 0 && c.Index < len(out) && (c.Name != out[c.Index].Name || c.SourceTableIdx != out[c.Index].SourceTableIdx)
+	}
+	renamed := slices.Clone(targets)
+	for i, t := range targets {
+		if e, ok := cloneExprRefs(t, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
+			c, isCol := x.(*ColumnRef)
+			if !isCol || !differ(c) {
+				return x
+			}
+			cp := *c
+			cp.Name, cp.SourceTableIdx = out[c.Index].Name, out[c.Index].SourceTableIdx
+			return &cp
+		}}); ok {
+			renamed[i] = e
+		}
+	}
+	return renamed
 }
 
 // flattenAppendRels does the same for the finished Appends of UNION ALL.
