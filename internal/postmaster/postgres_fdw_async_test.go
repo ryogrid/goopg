@@ -90,11 +90,14 @@ var (
 
 // asRecorded leaves out the parentheses that goopg has around a function call as
 // a filter, for local tables too, the line about the storage of a Materialize
-// node, which goopg does not have, and the numbers of prepared statements, which
-// depend on the connection that answers first.
+// node, which goopg does not have, when a server gets a CLOSE, which goopg does
+// not wait for (TestPort_PostgresFdwRoundTrips counts them), and the numbers of
+// prepared statements, which depend on the connection that answers first.
 func asRecorded(reply string) string {
 	reply = regexp.MustCompile(`(?m)^.*  Storage: Memory  Maximum Storage: .*\n`).ReplaceAllString(reply, "")
 	reply = regexp.MustCompile(`pgsql_fdw_prep_\d+`).ReplaceAllString(reply, "pgsql_fdw_prep")
+	reply = regexp.MustCompile(`(?m)^s\d: CLOSE c\d+(\n\(\d+ times\))?\n?`).ReplaceAllString(reply, "")
+	reply = strings.TrimSuffix(reply, "\n")
 	return byServer(regexp.MustCompile(`(?m)(Filter: )\((leq\([^()]*\))\)$`).ReplaceAllString(reply, "$1$2"))
 }
 
@@ -128,6 +131,11 @@ func byServer(reply string) string {
 		}
 	}
 	if strings.HasPrefix(reply, "ERROR") {
+		// goopg sends the first FETCH before it knows that the DECLARE has failed.
+		lines = slices.DeleteFunc(lines, func(s string) bool {
+			srv, cur, ok := strings.Cut(s, ": FETCH 100 FROM ")
+			return ok && strings.Contains(reply, "DECLARE") && !strings.Contains(reply, srv+": DECLARE "+cur+" ")
+		})
 		lines = slices.CompactFunc(lines, func(a, b string) bool { return a == b && strings.Contains(a, ": FETCH ") })
 	}
 	return strings.Join(lines, "\n")

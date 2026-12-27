@@ -204,7 +204,7 @@ func bindRuleRows[T any](cat catalog.Catalog, tbl *catalog.Table, event string, 
 			}
 			i := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == x.Column && !c.Dropped })
 			if i < 0 {
-				err = &ExecError{Code: "42703", Pos: x.Pos(), Message: fmt.Sprintf("column %s.%s does not exist", x.Table, x.Column)}
+				err = &ExecError{Code: "42703", Pos: x.Pos(), Message: fmt.Sprintf("column %s.%s does not exist", x.Table, x.Column), Hint: missingRowColumnHint(tbl, x.Table, x.Column)}
 				return nil, false
 			}
 			return typedDatumLiteral(x.Pos(), NullDatum, tbl.Columns[i].Type, cat), true

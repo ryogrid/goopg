@@ -760,7 +760,7 @@ func (l *lexerState) mapToken(i int) lexResult {
 		// The legacy lexer appends an explicit EOF token; same contract.
 		return lexResult{term: 0}
 	case TokenIdent, TokenKeyword:
-		lower := strings.ToLower(t.Value)
+		lower := downcaseIdentifier(t.Value)
 		if term, ok := keywordTerm[lower]; ok {
 			return lexResult{term: term, str: lower, pos: t.Pos, text: t.Value}
 		}

@@ -168,7 +168,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-20 (done) `bench/sharding/demo_q18.sh`: Q18 at scale factor 1 on one machine and on two, with a measured split of the partitions
 - [x] S-21 (done) `x = ANY (ARRAY(SELECT ...))` without outer references is sent with the array as a parameter, as by PostgreSQL; all rows were fetched
 - [x] S-22 (done) An async scan waited for the answers to DECLARE CURSOR and CLOSE, partition after partition (design 16 §10a)
-- [ ] S-23 The same for START TRANSACTION: needs the check for a dead cached connection when the answer is read later
+- [x] S-23 (done) The same for START TRANSACTION, one round trip for all servers; a dead cached connection is replaced when the answer is read
 - [ ] S-24 `x = ANY (ARRAY(SELECT ...))` with a text type (collation of the array), and with an array of arrays, is not sent; and `x = ANY (array)`
   parses the array again for each row (1.6 s for 150000 rows and 54 elements)
 - [ ] S-17 (first) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network
@@ -525,6 +525,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-123 (was a second P17-94) (done) A hash join in a correlated subplan built its table for each outer row, with a remote statement each time
 - [x] P17-124 (was a second P17-95) (done) A correlated subplan sent its remote query again for each outer row where PostgreSQL keeps the rows or rewinds the cursor (foreign scans were ended with the subplan's operators)
 - [x] P17-125 (was a second P17-96) (done) The same for the inner side of a LATERAL join, which also built its hash tables again for each outer row
+- [ ] P17-147 CREATE DATABASE and ALTER DATABASE with CONNECTION LIMIT, ALLOW_CONNECTIONS or IS_TEMPLATE report success and change nothing
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server

@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // The prepared-transaction registry: twophase.c's TwoPhaseState, as far as
@@ -188,7 +189,7 @@ func (m *Manager) CheckPointTwoPhase(redo uint64) error {
 	}
 	if wrote {
 		if d, err := os.Open(r.dir); err == nil {
-			_ = d.Sync()
+			_ = file.Sync(d)
 			_ = d.Close()
 		}
 	}
@@ -213,7 +214,7 @@ func writeTwoPhaseFile(dir string, xid storage.TransactionID, state []byte) erro
 		f.Close()
 		return fmt.Errorf("could not write file %q: %w", path, err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		return fmt.Errorf("could not fsync file %q: %w", path, err)
 	}

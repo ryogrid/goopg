@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -839,6 +840,9 @@ type resolveContext struct {
 	// they rename) and the bodies' resolved WHERE conjuncts, ANDed into this
 	// scope's WHERE by planSelect.
 	pulledDerived []*pulledDerivedRel
+	// rangeEntries are entries of the range table that have no binding, for
+	// error messages.
+	rangeEntries func() []analyzer.RangeEntry
 	// pullupModes holds the sublinks that are not to be pulled up as flat lists
 	// of relations, by body (demotePullup); opaqueFrom says that the FROM clause
 	// is one leaf (searchAboveFrom).
@@ -1116,8 +1120,8 @@ type rangeBinding struct {
 	// neverNull: no outer join of the statement can replace the row by NULLs. It is
 	// not set while the FROM clause itself is planned.
 	neverNull bool
-	// view marks a target that is a view: it has no system columns, though table
-	// is its base table.
+	// view marks a target that is a view, and excluded of ON CONFLICT: they have
+	// no system columns, though table is a base table.
 	view bool
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
@@ -1396,6 +1400,7 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 	// (`UNION ... ORDER BY (SELECT ...)`), so the sort context carries
 	// the statement scope too.
 	ctx.rtScope = scope
+	ctx.rangeEntries = func() []analyzer.RangeEntry { return analyzer.SetOpEntries(s, cat, cteTablesOf(cat)) }
 
 	var keys []SortKey
 	if len(s.OrderBy) > 0 {
@@ -2137,8 +2142,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			seg := segments[i]
 			// Each branch must project the same number of columns.
 			if lc, rc := len(acc.Output()), len(right.Output()); lc != rc {
+				pos := seg.opPos
+				if len(seg.stmt.Targets) > 0 && seg.stmt.Targets[0].Expr != nil {
+					pos = seg.stmt.Targets[0].Expr.Pos()
+				}
 				return nil, &PlanError{
-					Pos:     seg.opPos,
+					Pos:     pos,
 					Code:    "42601",
 					Message: fmt.Sprintf("each %s query must have the same number of columns", setOpKeyword(seg.opType)),
 				}
@@ -11740,6 +11749,18 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			return nil, nil, nil, nil, err
 		}
 	}
+	// parseCheckAggregates looks at the windows that no function uses too.
+	for _, nw := range s.WindowClause {
+		exprs := slices.Clone(nw.Def.PartitionBy)
+		for _, sb := range nw.Def.OrderBy {
+			exprs = append(exprs, sb.Expr)
+		}
+		for _, e := range exprs {
+			if _, err = resolveExprAfterAggregate(e, surface); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+	}
 	return aggNode, outputCtx, surface, having, nil
 }
 
@@ -15767,10 +15788,11 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 	}
 	bindings := []rangeBinding{
 		primaryBinding,
-		{table: scopeTbl, alias: "excluded", offset: n, qualifiedOnly: true, sourceIdx: 2},
+		{table: scopeTbl, alias: "excluded", offset: n, sourceIdx: 2},
 	}
 	d.bind(&bindings[0])
 	d.bind(&bindings[1])
+	bindings[1].view = true
 	mergedSchema := make(Schema, 0, 2*n)
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 1)...)
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 2)...)
@@ -16021,6 +16043,15 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		if !match {
 			continue
 		}
+		if idx.HasPredicate {
+			implied, err := arbiterWhereImplies(target.Where, cmp.Or(resolveTbl, tbl), idx, tbl, cat)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !implied {
+				continue
+			}
+		}
 		// A deferrable index is matched like any other, the executor refuses it
 		// (infer_arbiter_indexes, ExecCheckIndexConstraints).
 		ords := make([]int, 0, len(idx.Columns))
@@ -16046,6 +16077,26 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	// errposition(), same convention as the sibling InitiallyDeferred branch
 	// above (M0134-0034).
 	return nil, nil, &PlanError{Pos: 0, Code: "42P10", Message: "there is no unique or exclusion constraint matching the ON CONFLICT specification"}
+}
+
+// arbiterWhereImplies reports whether the WHERE of a conflict target implies
+// the predicate of the partial index idx (infer_arbiter_indexes).
+func arbiterWhereImplies(where parser.Expr, scope *catalog.Table, idx *catalog.Index, tbl *catalog.Table, cat catalog.Catalog) (bool, error) {
+	clause, err := arbiterExpr(where, scope, cat)
+	if err != nil {
+		return false, err
+	}
+	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
+	if err != nil || pred == nil {
+		return false, err
+	}
+	if clause, err = foldQualConstants(clause, cat); err != nil {
+		return false, err
+	}
+	if pred, err = foldQualConstants(pred, cat); err != nil {
+		return false, err
+	}
+	return predicateImpliedBy(clause, pred), nil
 }
 
 // arbiterExpr resolves an expression of an index or of a conflict target.
@@ -16638,17 +16689,24 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	mergedCtx.rtScope = scope
 
 	// Source-only context for NOT MATCHED INSERT VALUES.
-	var only []rangeBinding
+	hidden := targetBinding
+	hidden.qualifiedOnly, hidden.notReferenceable = true, true
+	only := []rangeBinding{hidden}
+	targetSide := []rangeBinding{targetBinding}
 	for _, b := range bindings[1:] {
+		h := b
+		h.qualifiedOnly, h.notReferenceable = true, true
+		targetSide = append(targetSide, h)
 		b.offset -= n
 		only = append(only, b)
 	}
-	hidden := targetBinding
-	hidden.qualifiedOnly, hidden.notReferenceable = true, true
-	sourceOnly := newResolveContext(append(only, hidden), sourceSchema, ps)
+	sourceOnly := newResolveContext(only, sourceSchema, ps)
 	sourceOnly.cat = cat
 	// A-01(ii) cut 2: keep the statement scope (see mergedCtx above).
 	sourceOnly.rtScope = scope
+	// NOT MATCHED BY SOURCE sees the target only (setNamespaceForMergeWhen).
+	targetOnly := newResolveContext(targetSide, mergedSchema, ps)
+	targetOnly.cat, targetOnly.rtScope = cat, scope
 
 	onExpr, err := resolveExpr(s.On, mergedCtx)
 	if err != nil {
@@ -16665,17 +16723,19 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			BySource: wc.BySource,
 			Action:   MergeActionKind(wc.Action),
 		}
+		// NOT MATCHED [BY TARGET] sees the source only.
+		whenCtx := mergedCtx
+		if wc.BySource {
+			whenCtx = targetOnly
+		} else if !wc.Matched {
+			whenCtx = sourceOnly
+		}
 		if wc.Condition != nil {
-			// The condition of NOT MATCHED [BY TARGET] sees the source only.
-			condCtx := mergedCtx
-			if !wc.Matched && !wc.BySource {
-				condCtx = sourceOnly
-			}
-			cond, err := resolveExpr(wc.Condition, condCtx)
+			cond, err := resolveExpr(wc.Condition, whenCtx)
 			if err != nil {
 				return nil, err
 			}
-			if at, name := readsRowHeader(cond, condCtx); at != nil {
+			if at, name := readsRowHeader(cond, whenCtx); at != nil {
 				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: fmt.Sprintf("cannot use system column %q in MERGE WHEN condition", name)}
 			}
 			pc.Condition = cond
@@ -16702,7 +16762,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 						return nil, e
 					}
 				}
-				if err := applyUpdateAssign(a, values, set, mergedCtx, cat, scope); err != nil {
+				if err := applyUpdateAssign(a, values, set, whenCtx, cat, scope); err != nil {
 					return nil, err
 				}
 			}
@@ -20180,7 +20240,7 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 		if b.pulledHidden {
 			continue
 		}
-		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar})
+		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar, NoSystem: b.view})
 		for _, u := range b.usingAs {
 			rels = append(rels, analyzer.OuterRelation{Table: u.table, Alias: u.table.Name, QualifiedOnly: true})
 		}
@@ -20810,6 +20870,9 @@ func resolveColumnRef(x *parser.ColumnRef, ctx *resolveContext) (Expr, error) {
 	level := 0
 	for cur := ctx; cur != nil; cur = cur.parent {
 		ref, ok, err := resolveColumnRefAt(x, cur, level)
+		if err == errMissingColumn {
+			err = errorMissingColumnPlan(x, ctx)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -20849,39 +20912,46 @@ func resolveColumnRef(x *parser.ColumnRef, ctx *resolveContext) (Expr, error) {
 			return nil, errorMissingRTEPlan(x.Pos(), x.Schema, x.Table, ctx)
 		}
 	}
-	pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %q does not exist", x.Column)}
-	// Unqualified miss: PG's errorMissingColumn (parse_relation.c) still
-	// scans the local FROM-clause namespace for a near-miss and hints with
-	// the RTE-qualified name of the match, even though the original
-	// reference carried no qualifier — e.g. `SELECT real_nam` against
-	// `FROM t AS x(real_name)` hints `"x.real_name"`. M0134-0120.
-	if x.Table == "" && x.Schema == "" {
-		if hint := suggestColumnHintAllBindings(ctx, x.Column); hint != "" {
-			pe.Hint = hint
-		}
-	}
-	return nil, pe
+	return nil, errorMissingColumnPlan(x, ctx)
 }
 
-// suggestColumnHintAllBindings scans the local (non-qualifiedOnly) FROM-clause
-// bindings of ctx for a column whose name is within edit distance 1 of want,
-// returning the first match's suggestColumnHint text (qualified with the
-// binding's alias, or its underlying table name when unaliased). Returns ""
-// when nothing close enough is found. M0134-0120.
-func suggestColumnHintAllBindings(ctx *resolveContext, want string) string {
-	for _, b := range ctx.bindings {
-		if b.qualifiedOnly || b.pulledHidden {
-			continue
+// errMissingColumn is resolveColumnRefAt's: the relation has no such column.
+var errMissingColumn = errors.New("missing column")
+
+// errorMissingColumnPlan is the analyzer's errorMissingColumn for the names of
+// the planner.
+func errorMissingColumnPlan(x *parser.ColumnRef, ctx *resolveContext) *PlanError {
+	name := fmt.Sprintf("\"%s\"", x.Column)
+	if x.Table != "" {
+		name = x.Table + "." + x.Column
+	}
+	pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %s does not exist", name)}
+	var entries []analyzer.RangeEntry
+	add := func(alias string, t *catalog.Table, system, qualified bool) {
+		if alias == "" {
+			alias = t.Name
 		}
-		qualifier := b.alias
-		if qualifier == "" {
-			qualifier = b.table.Name
+		entries = append(entries, analyzer.RangeEntry{Name: alias, Columns: t.Columns, System: system, IfQualified: qualified})
+	}
+	for cur := ctx; cur != nil; cur = cur.parent {
+		// MERGE ... RETURNING has the source first, the range table the target.
+		bindings := slices.Clone(cur.bindings)
+		slices.SortStableFunc(bindings, func(a, b rangeBinding) int { return cmp.Compare(a.sourceIdx, b.sourceIdx) })
+		for _, b := range bindings {
+			// `old` and `new` of RETURNING are the target, which has its own binding.
+			if !b.pulledHidden && b.mergeRowKind == 0 && b.table != nil {
+				add(b.alias, b.table, bindingIsRelation(b), b.qualifiedOnly && !b.notReferenceable)
+			}
 		}
-		if hint := suggestColumnHint(b.table.Columns, qualifier, want); hint != "" {
-			return hint
+		for _, r := range cur.pulledDerived {
+			add(r.alias, pulledDerivedTable(r), false, false)
+		}
+		if cur.rangeEntries != nil {
+			entries = append(entries, cur.rangeEntries()...)
 		}
 	}
-	return ""
+	pe.Detail, pe.Hint = analyzer.MissingColumn(x.Table, x.Column, entries)
+	return pe
 }
 
 // resolveColumnRefAt tries to resolve x against a single
@@ -21039,11 +21109,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			} else if len(refs) > 1 {
 				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 			}
-			pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %s.%s does not exist", r.alias, x.Column)}
-			if hint := suggestColumnHint(pulledDerivedTable(r).Columns, r.alias, x.Column); hint != "" {
-				pe.Hint = hint
-			}
-			return nil, false, pe
+			return nil, false, errMissingColumn
 		}
 		if u, at := usingAliasOf(ctx, x.Table, x.Schema); u != nil && len(matches) == 0 {
 			for i, c := range u.table.Columns {
@@ -21051,7 +21117,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 					return shiftMergedColumn(u.cols[i], at, level), true, nil
 				}
 			}
-			return nil, false, &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %s.%s does not exist", u.table.Name, x.Column)}
+			return nil, false, errMissingColumn
 		}
 		if len(matches) == 0 {
 			if deferredBlockErr != nil {
@@ -21103,20 +21169,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		// column didn't — that's a hard error (no point walking
 		// up; an outer-scope `t.c` for a different `t` would be
 		// caught by the qualifier mismatch instead).
-		// Use the qualified "table.col" format to match PG's output.
-		qualifier := b.alias
-		if qualifier == "" {
-			qualifier = b.table.Name
-		}
-		pe := &PlanError{
-			Pos:     x.Pos(),
-			Code:    "42703",
-			Message: fmt.Sprintf("column %s.%s does not exist", qualifier, x.Column),
-		}
-		if hint := suggestColumnHint(b.table.Columns, qualifier, x.Column); hint != "" {
-			pe.Hint = hint
-		}
-		return nil, false, pe
+		return nil, false, errMissingColumn
 	}
 
 	var found Expr
@@ -21289,7 +21342,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 			// qualifiedOnly = the ON CONFLICT `excluded` pseudo-table
 			// (a keyword, not a user-chosen rename); notReferenceable =
 			// present for diagnostics only, never a real FROM entry.
-			if b.qualifiedOnly || b.notReferenceable || b.pulledHidden || b.alias == "" || b.table == nil {
+			if b.qualifiedOnly && !b.notReferenceable || b.pulledHidden || b.alias == "" || b.table == nil {
 				continue
 			}
 			if schema != "" && !b.table.InSchema(schema) {
@@ -21297,6 +21350,14 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 			}
 			if b.alias == b.table.Name {
 				continue
+			}
+			if table == b.table.Name && b.notReferenceable {
+				return &PlanError{
+					Pos:     pos,
+					Code:    "42P01",
+					Message: fmt.Sprintf("invalid reference to FROM-clause entry for table %q", table),
+					Detail:  fmt.Sprintf("There is an entry for table %q, but it cannot be referenced from this part of the query.", b.alias),
+				}
 			}
 			if table == b.table.Name {
 				return &PlanError{
@@ -22072,63 +22133,6 @@ func spliceOrderSortBelowDistinct(in Node, orderSort *Sort) (Node, bool) {
 			return in, false
 		}
 	}
-}
-
-// suggestColumnHint returns a HINT string when there is a column in cols that
-// looks similar to want (within edit distance 1). The qualifier is prepended in
-// the suggestion so the hint reads `Perhaps you meant to reference the column
-// "qualifier.X".`. Returns "" when no close match is found.
-func suggestColumnHint(cols []catalog.Column, qualifier, want string) string {
-	if len(want) < 2 {
-		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
-	}
-	wl := want
-	for _, c := range cols {
-		cl := c.Name
-		if cl == wl {
-			return "" // exact match means we shouldn't be here
-		}
-		if columnEditDistance1(cl, wl) {
-			return fmt.Sprintf("Perhaps you meant to reference the column %q.", qualifier+"."+c.Name)
-		}
-	}
-	return ""
-}
-
-// columnEditDistance1 returns true when a and b differ by at most one
-// insertion, deletion, or substitution (single edit distance ≤ 1).
-func columnEditDistance1(a, b string) bool {
-	// Compare by rune, not byte: PG's varstr_levenshtein (fuzzystrmatch's
-	// engine, reused by errorMissingColumn's ruleutils suggestion) measures
-	// CHARACTER distance, so a single non-ASCII character inserted/removed
-	// (e.g. "real_name" vs "real§_name", § = 2 UTF-8 bytes) must still count
-	// as edit distance 1, not 2. M0134-0120.
-	ra, rb := []rune(a), []rune(b)
-	la, lb := len(ra), len(rb)
-	if la == lb {
-		diff := 0
-		for i := range ra {
-			if ra[i] != rb[i] {
-				diff++
-			}
-		}
-		return diff == 1
-	}
-	if la > lb {
-		ra, rb, la, lb = rb, ra, lb, la
-	}
-	// la < lb; if lb-la > 1 can't be edit-1
-	if lb-la > 1 {
-		return false
-	}
-	// deletion from b gives a
-	for i := range rb {
-		candidate := append(append([]rune{}, rb[:i]...), rb[i+1:]...)
-		if string(candidate) == string(ra) {
-			return true
-		}
-	}
-	return false
 }
 
 // modResultType is mod()'s result type over its argument types (pg_proc

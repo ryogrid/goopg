@@ -84,13 +84,13 @@ func asColOpConst(e Expr) (col *ColumnRef, op parser.OpCode, lit literalValue, o
 		return nil, 0, literalValue{}, false
 	}
 	if lc, lok := b.Left.(*ColumnRef); lok {
-		if lv, lvok := toLiteralValue(b.Right); lvok {
+		if lv, lvok := constFor(lc, b.Right); lvok {
 			return lc, b.Op, lv, true
 		}
 		return nil, 0, literalValue{}, false
 	}
 	if rc, rok := b.Right.(*ColumnRef); rok {
-		if lv, lvok := toLiteralValue(b.Left); lvok {
+		if lv, lvok := constFor(rc, b.Left); lvok {
 			flipped, flipOk := mirrorOpCode(b.Op)
 			if !flipOk {
 				return nil, 0, literalValue{}, false
@@ -99,6 +99,24 @@ func asColOpConst(e Expr) (col *ColumnRef, op parser.OpCode, lit literalValue, o
 		}
 	}
 	return nil, 0, literalValue{}, false
+}
+
+// constFor is the constant that col is compared with. Beside a text column,
+// 'x'::text is the constant that an untyped 'x' becomes.
+func constFor(col *ColumnRef, e Expr) (literalValue, bool) {
+	if col.Type.Name == "text" {
+		if c, ok := e.(*TypedStringLit); ok && c.Type == "text" {
+			return literalValue{kind: "str", strV: c.Value}, true
+		}
+		if c, ok := e.(*CastExpr); ok && c.TargetType == "text" {
+			s, ok := c.Operand.(*StringConst)
+			if !ok {
+				return literalValue{}, false // 1.0::text and 1.00::text differ
+			}
+			e = s
+		}
+	}
+	return toLiteralValue(e)
 }
 
 // mirrorOpCode returns the operator that expresses `const op col` as

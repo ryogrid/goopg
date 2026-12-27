@@ -3990,6 +3990,12 @@ type Domain struct {
 	NamespaceOID uint32
 }
 
+// HasConstraint reports that d has a CHECK or NOT NULL constraint name.
+func (d *Domain) HasConstraint(name string) bool {
+	return d.NotNull && d.NotNullName == name ||
+		slices.ContainsFunc(d.Checks, func(c DomainCheck) bool { return c.Name == name })
+}
+
 // EffectiveTypeNamespace is the domain's typnamespace: the schema CREATE DOMAIN
 // named (NamespaceOID), public when unset (a domain registered before the
 // field existed). Its constraints share it as connamespace. M0110-0001e2.

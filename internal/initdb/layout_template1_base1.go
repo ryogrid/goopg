@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // Template1AtBase1Feature marks a cluster whose template1 lives at base/1, the
@@ -192,7 +193,7 @@ func writeFileSync(path string, data []byte) error {
 		f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		return err
 	}

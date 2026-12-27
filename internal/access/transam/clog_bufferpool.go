@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // CLOG SLRU buffer-pool sizing constants, mirroring PostgreSQL
@@ -289,7 +290,7 @@ func (p *clogBufferPool) writePageToDisk(pageNo int64, data []byte) error {
 		return fmt.Errorf("clog bufpool: write %q@%d: %w", segPath, off, err)
 	}
 	if !p.fsyncDisabled.Load() {
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			f.Close()
 			return fmt.Errorf("clog bufpool: sync %q: %w", segPath, err)
 		}
@@ -463,7 +464,7 @@ func (p *clogBufferPool) flushDirty() error {
 			}
 		}
 		if !p.fsyncDisabled.Load() {
-			if err := f.Sync(); err != nil {
+			if err := file.Sync(f); err != nil {
 				f.Close()
 				return fmt.Errorf("clog bufpool: sync %q: %w", segPath, err)
 			}

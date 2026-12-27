@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -689,6 +691,15 @@ var errQueryErrorSent = errors.New("server: error response sent to client")
 // backend exits). See shutdownEndsStatement.
 var errShutdownSent = errors.New("server: shutdown message sent to client")
 
+// characterPosition turns pos, a byte offset into query counted from 1, into
+// the count of characters that clients expect (parser_errposition).
+func characterPosition(query string, pos int) int {
+	if pos <= 0 || pos-1 > len(query) {
+		return pos
+	}
+	return utf8.RuneCountInString(query[:pos-1]) + 1
+}
+
 // writeQueryError emits an ErrorResponse with the given SQLSTATE plus a
 // trailing ReadyForQuery, matching how upstream finishes a failed simple
 // Query (the parse error is reported and the connection stays open).
@@ -712,8 +723,12 @@ func (s *Server) writeQueryError(w *libpq.FrameWriter, code errcodes.Code, msg s
 	}
 	fields = append(fields, extra...)
 	var detail, hint, errCtx string
-	for _, f := range extra {
+	for i, f := range extra {
 		switch f.Code {
+		case libpq.FieldPosition:
+			if p, err := strconv.Atoi(f.Value); err == nil {
+				fields[len(fields)-len(extra)+i].Value = strconv.Itoa(characterPosition(w.Statement, p))
+			}
 		case libpq.FieldDetail:
 			detail = f.Value
 		case libpq.FieldHint:

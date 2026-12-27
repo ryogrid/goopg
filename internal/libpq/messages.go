@@ -260,7 +260,7 @@ const (
 	FieldMessage          byte = 'M'
 	FieldDetail           byte = 'D'
 	FieldHint             byte = 'H'
-	// FieldPosition is a decimal 1-based byte offset into the original query
+	// FieldPosition is a decimal 1-based character offset into the original query
 	// string. psql uses it to render the caret-pointer line under the error.
 	FieldPosition byte = 'P'
 	FieldWhere    byte = 'W'

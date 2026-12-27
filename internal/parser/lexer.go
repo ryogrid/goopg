@@ -3,7 +3,6 @@ package parser
 import (
 	"fmt"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -185,7 +184,7 @@ func (l *lexer) next() (Token, error) {
 		for l.pos < len(l.src) && isIdentCont(l.src[l.pos]) {
 			l.pos++
 		}
-		text := strings.ToLower(l.src[start:l.pos])
+		text := downcaseIdentifier(l.src[start:l.pos])
 		// E'...' escape-string literal: single character 'e'/'E' immediately
 		// followed by a single-quote with no whitespace.
 		if (text == "e") && l.pos < len(l.src) && l.src[l.pos] == '\'' {
@@ -1203,9 +1202,26 @@ func hexVal(c byte) byte {
 
 func isIdentStart(c byte) bool {
 	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		// allow extended-ASCII letters; upstream is more permissive but
-		// pgbench identifiers are ASCII.
-		c >= 0x80 && unicode.IsLetter(rune(c))
+		c >= 0x80 // any byte of a multibyte character, as in scan.l
+}
+
+// downcaseIdentifier folds the ASCII letters only (downcase_identifier with a
+// multibyte encoding).
+func downcaseIdentifier(s string) string {
+	i := 0
+	for i < len(s) && (s[i] < 'A' || s[i] > 'Z') {
+		i++
+	}
+	if i == len(s) {
+		return s
+	}
+	b := []byte(s)
+	for ; i < len(b); i++ {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func isIdentCont(c byte) bool {

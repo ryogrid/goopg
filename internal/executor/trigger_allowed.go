@@ -7,6 +7,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // checkTriggerAllowed holds CreateTriggerFiringOn's rules for the kinds of
@@ -82,6 +83,13 @@ func checkTriggerAllowed(tbl *catalog.Table, s *parser.CreateTriggerStmt) error 
 	return nil
 }
 
+// missingRowColumnHint is the hint for a column that tbl lacks, read of the row
+// `old` or `new` of a trigger or a rule.
+func missingRowColumnHint(tbl *catalog.Table, row, column string) string {
+	_, hint := analyzer.MissingColumn(row, column, []analyzer.RangeEntry{{Name: "old", Columns: tbl.Columns}, {Name: "new", Columns: tbl.Columns}})
+	return hint
+}
+
 // checkTriggerWhen refuses a WHEN that reads a row which an event of the trigger
 // does not have. PostgreSQL would crash on it.
 func checkTriggerWhen(ctx *Context, tbl *catalog.Table, s *parser.CreateTriggerStmt) (err error) {
@@ -96,7 +104,10 @@ func checkTriggerWhen(ctx *Context, tbl *catalog.Table, s *parser.CreateTriggerS
 		if row != "old" && row != "new" {
 			refuse(pos, "42P01", fmt.Sprintf("missing FROM-clause entry for table \"%s\"", row), "")
 		} else if at < 0 && column != "*" && !isSystemColumn(column) {
-			refuse(pos, "42703", fmt.Sprintf("column %s.%s does not exist", row, column), "")
+			if err == nil {
+				err = &ExecError{Code: "42703", Pos: pos, Message: fmt.Sprintf("column %s.%s does not exist", row, column),
+					Hint: missingRowColumnHint(tbl, row, column)}
+			}
 		}
 		generated := slices.ContainsFunc(tbl.Columns, func(c catalog.Column) bool { return c.GeneratedExpr != "" })
 		switch {
@@ -128,8 +139,9 @@ func checkTriggerWhen(ctx *Context, tbl *catalog.Table, s *parser.CreateTriggerS
 				check(r.Pos(), name, "*")
 			case columnNumber(tbl, r.Column) >= 0 || isSystemColumn(r.Column):
 				refuse(r.Pos(), "42702", fmt.Sprintf("column reference \"%s\" is ambiguous", r.Column), "")
-			default:
-				refuse(r.Pos(), "42703", fmt.Sprintf("column \"%s\" does not exist", r.Column), "")
+			case err == nil:
+				err = &ExecError{Code: "42703", Pos: r.Pos(), Message: fmt.Sprintf("column \"%s\" does not exist", r.Column),
+					Hint: missingRowColumnHint(tbl, "", r.Column)}
 			}
 		case *parser.StarExpr:
 			check(r.Pos(), r.Table, "*")

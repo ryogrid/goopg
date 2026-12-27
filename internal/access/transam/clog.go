@@ -12,6 +12,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // TxnStatus is the commit-log status for a single transaction ID.
@@ -801,7 +802,7 @@ func (c *CLog) mirrorToSLRUUnlocked(xid storage.TransactionID, status TxnStatus)
 	if c.fsyncDisabled.Load() {
 		return nil
 	}
-	return f.Sync()
+	return file.Sync(f)
 }
 
 // TruncateCLOG removes CLOG status for every XID strictly older than the SLRU
