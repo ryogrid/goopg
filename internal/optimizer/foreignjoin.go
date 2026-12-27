@@ -675,8 +675,8 @@ func (n *foreignNeed) rowValue(scan *ForeignScan) (at int, ok bool) {
 		return 0, false
 	}
 	alias := scan.nameInQuery()
-	if schemaHasColumn(scan.schema, alias) {
-		return 0, false
+	if schemaHasColumn(scan.schema, alias) || slices.ContainsFunc(scan.Table.Columns, func(c catalog.Column) bool { return isVirtual(&c) }) {
+		return 0, false // PostgreSQL has a ROW() of the columns if some are virtual
 	}
 	at = slices.Index(n.refs.seq, foreignRef{"", alias})
 	return at, at >= 0

@@ -153,6 +153,19 @@ func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, 
 	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
 }
 
+// errorOfPanic sets err if the panic r stands for an error that ends planning.
+func errorOfPanic(r any, err *error) bool {
+	switch r := r.(type) {
+	case interrupted:
+		*err = r.planError()
+	case wrapperFailed:
+		*err = r.err
+	default:
+		return false
+	}
+	return true
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -161,12 +174,7 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
-	switch r := r.(type) {
-	case interrupted:
-		*err = r.planError()
-		return
-	case wrapperFailed:
-		*err = r.err
+	if errorOfPanic(r, err) {
 		return
 	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
@@ -232,6 +240,8 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// (query)) already carries its statement's and shares it.
 	cat = withPlanState(cat)
 	st := planStateOf(cat)
+	defer func(saved bool) { st.catching = saved }(st.catching)
+	st.catching = true
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
 	st.settings.TupleFraction = 0
@@ -1878,7 +1888,18 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // subquery_planner recurses per Query. The legacy node-tree pipeline and
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
-func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (_ Node, err error) {
+	// The expressions of DDL statements come here without planWithRtableSize.
+	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	if st := planStateOf(cat); st != nil && !st.catching {
+		st.catching = true
+		defer func() {
+			st.catching = false
+			if r := recover(); r != nil && !errorOfPanic(r, &err) {
+				panic(r) // a caller can know it
+			}
+		}()
+	}
 	// The use is that of s: neither that of its WITH queries nor of the operands of a
 	// set operation, which compares all columns, also those that are not read above.
 	use := plannerSet.subquery
@@ -1892,12 +1913,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		return nil, err
 	}
 	tupleFraction := plannerSet.TupleFraction
-	plannerSet.TupleFraction = 0
+	plannerSet.TupleFraction, plannerSet.subqueryFraction = 0, 0
 	// The body of a view has not been analyzed.
 	if err := analyzer.ResolveNamedWindows(s); err != nil {
 		return nil, err
 	}
-	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
@@ -2457,7 +2477,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
 		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
-		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
+		from := plannerSet
+		from.subquery = use
+		from.subqueryFraction = subqueryTupleFraction(s, tupleFraction, cat)
+		node, ctx, err = planFromClause(s, cat, from, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -5034,6 +5057,8 @@ type rtableScope struct {
 	ctidPulled bool
 	// ctidStmt is that statement, for foreignCtidWants.
 	ctidStmt parser.Stmt
+	// use is set if that statement is a subquery in FROM.
+	use *subqueryUse
 	// tableoid is what tableoidWants found in tableoidStmt.
 	tableoid     *ctidNeed
 	tableoidStmt parser.Stmt
@@ -5257,12 +5282,14 @@ func rtableScopeFrom(ctx *resolveContext) *rtableScope {
 func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	if scope != nil {
-		saved, savedStmt := scope.ctid, scope.ctidStmt
-		scope.ctid, scope.ctidStmt = statementCtidNeed(s, scope.ctidPulled), s
+		saved, savedStmt, savedUse := scope.ctid, scope.ctidStmt, scope.use
+		scope.ctid, scope.ctidStmt, scope.use = statementCtidNeed(s, scope.ctidPulled), s, ps.subquery
 		scope.ctidPulled = false
-		defer func() { scope.ctid, scope.ctidStmt = saved, savedStmt }()
+		defer func() { scope.ctid, scope.ctidStmt, scope.use = saved, savedStmt, savedUse }()
 	}
+	ps.subquery = nil
 	if len(s.FromExprs) == 0 {
+		ps.subqueryFraction = 0
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
 	if from, changed := reduceFromJoins(s.FromExprs, splitParserConjuncts(s.Where, nil), cat); changed {
@@ -5410,7 +5437,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		if owner != nil {
 			st.lock = owner.lockIn(lock)
 		}
-		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, ps, scope)
+		itemSet := ps
+		if len(items) > 1 || len(item.Joins) > 0 || owner != nil && whereHasPullableSublink(owner.body.Where) {
+			itemSet.subqueryFraction = 0
+		}
+		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, itemSet, scope)
 		bodyLock := st.lock.inherited
 		st.lock = lock
 		restoreOwner()
@@ -6075,7 +6106,7 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 				ref.Alias, ref.Subquery = alias, ce.query
 				names := outputNames(ce.schema)
 				copy(names, rv.Columns)
-				ce.body = removeUnusedOutputs(ce.body, names, &ref, scope.ctidStmt, cat)
+				ce.body = removeUnusedOutputs(ce.body, names, &subqueryUse{rv: &ref, stmt: scope.ctidStmt, up: scope.use}, cat)
 			}
 			scan := &CTEScan{
 				pos:       rv.Pos(),
@@ -7568,6 +7599,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		lateralCtx = &stripped
 	}
+	ps.TupleFraction, ps.subqueryFraction = ps.subqueryFraction, 0
 	// Handle bare VALUES(...) subquery: `FROM (VALUES (r1), (r2)) AS t(c1, c2)`.
 	// M0097-0003. Pass lateralCtx so qualified star (n.*) can be expanded. M0097-0020.
 	if v := rv.Subquery; len(v.ValuesRows) > 0 && len(v.OrderBy) == 0 && v.Limit == nil && v.Offset == nil {
@@ -7594,7 +7626,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
 	if scope != nil {
-		ps.subquery = &subqueryUse{&rv, scope.ctidStmt}
+		ps.subquery = &subqueryUse{rv: &rv, stmt: scope.ctidStmt, up: scope.use}
 	}
 	st := mustPlanState(cat)
 	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
@@ -7719,7 +7751,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
 	}
 	if scope != nil {
-		inner = removeUnusedOutputs(inner, outputNames(schema), &rv, scope.ctidStmt, cat)
+		inner = removeUnusedOutputs(inner, outputNames(schema), ps.subquery, cat)
 	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}
@@ -10278,6 +10310,16 @@ type windowSurface struct {
 	windowByKey map[string]windowBinding
 }
 
+// subqueryTupleFraction is the tuple_fraction that set_subquery_pathlist gives to a
+// subquery that is the only relation of s: that of s, given its own by the caller, unless
+// s has to aggregate or sort. planFromClauseItems looks at the number of relations.
+func subqueryTupleFraction(s *parser.SelectStmt, tupleFraction float64, cat catalog.Catalog) float64 {
+	if s.Distinct || len(s.DistinctOn) > 0 || len(s.OrderBy) > 0 || mayNeedAggregateStage(s, cat) || whereHasPullableSublink(s.Where) {
+		return 0
+	}
+	return searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat)
+}
+
 // needsAggregateStage reports whether s, with ctx for its FROM, is grouped or
 // has an aggregate to compute, maybe one written in a subquery.
 func needsAggregateStage(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) bool {
@@ -12080,7 +12122,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(agg.cat, x, inner)
 	case *parser.InExpr:
 		if x.Subquery == nil {
 			return resolveInListAfterAggregate(x, agg)
@@ -12228,7 +12270,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(agg.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12264,7 +12306,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+			l, r = coerceConcatOperands(l, r)
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
@@ -12554,7 +12596,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(win.input.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12587,7 +12629,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+			l, r = coerceConcatOperands(l, r)
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
@@ -12705,6 +12747,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		return fc, nil
 	case *parser.InExpr:
+		if e, ok, err := rowInList(x, win.input.cat, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); ok || err != nil {
+			return e, err
+		}
 		if cmp, ok := oneElementInAsComparison(x); ok {
 			return resolveExprAfterWindow(cmp, win)
 		}
@@ -12722,6 +12767,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
+		}
+		if e, ok, err := userOperatorIn(win.input.cat, x, op, list, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); ok || err != nil {
+			return e, err
 		}
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 		spliceCastArray(x, out)
@@ -12857,6 +12905,9 @@ func resolveTargetsAfterWindow(targets []parser.ResTarget, win *windowSurface) (
 // HAVING-parent context. The one-element rewrite is planInExpr's own
 // (transformAExprIn: `x IN (c)` is `x = c`).
 func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr, error) {
+	if e, ok, err := rowInList(x, agg.cat, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); ok || err != nil {
+		return e, err
+	}
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExprAfterAggregate(cmp, agg)
 	}
@@ -12873,6 +12924,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 			return nil, err
 		}
 		out.List[i] = r
+	}
+	if e, ok, err := userOperatorIn(agg.cat, x, op, out.List, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); ok || err != nil {
+		return e, err
 	}
 	if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 		return nil, err
@@ -12907,6 +12961,9 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	inner, err := planSelectWithParent(x.Subquery, ctx.cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil {
 		return nil, err
+	}
+	if e, ok, err := userOperatorSublink(ctx.cat, x, op, inner); ok || err != nil {
+		return e, err
 	}
 	if op, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 		return nil, err
@@ -13931,7 +13988,11 @@ func parserExprKey(e parser.Expr) string {
 		}
 		return pfx + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.BinaryOp:
-		return "b:" + x.Op.String() + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
+		op := x.Op.String()
+		if x.PgCatalog {
+			op = "pg_catalog." + op
+		}
+		return "b:" + op + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.FuncCall:
 		k := strings.Builder{}
 		k.WriteString("f:")
@@ -19413,13 +19474,15 @@ func planRowExprIn(row *parser.RowExpr, valuesRows [][]parser.Expr, negated bool
 // references) or recursively resolves the value list,
 // depending on which the parser produced.
 func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
+	var cat catalog.Catalog
+	if ctx != nil {
+		cat = ctx.cat
+	}
+	if e, ok, err := rowInList(x, cat, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); ok || err != nil {
+		return e, err
+	}
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExpr(cmp, ctx)
-	}
-	if tree, ok, err := rowInListAsBooleanTree(x); err != nil {
-		return nil, err
-	} else if ok {
-		return resolveExpr(tree, ctx)
 	}
 	// Row constructor IN (VALUES ...): expand to OR(AND(a=v1,b=v1b), ...) at plan time.
 	// M0097-0020.
@@ -19444,6 +19507,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := userOperatorSublink(ctx.cat, x, op, inner); ok || err != nil {
+			return e, err
+		}
 		if out.Operand, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 			return nil, err
 		}
@@ -19459,6 +19525,14 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			out.List[i] = r
+		}
+		if ctx != nil {
+			if e, ok, err := userOperatorIn(ctx.cat, x, op, out.List, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); ok || err != nil {
+				return e, err
+			}
+		}
+		for i, r := range out.List {
 			if t := timestampLiteralType(op); t != "" {
 				switch lit, isLit := r.(*StringConst); {
 				case !x.Quantified:
@@ -19547,85 +19621,166 @@ func oneElementInAsComparison(x *parser.InExpr) (parser.Expr, bool) {
 	return parser.NewBinaryOp(x.Pos(), op, x.Operand, x.List[0]), true
 }
 
-// rowInListAsBooleanTree is transformAExprIn's (parse_expr.c) "hard way"
-// for a row operand: `ROW(a, b) IN (ROW(1, 2), ROW(3, 4))`. The common type
-// of row items is RECORD, for which transformAExprIn never builds a
-// ScalarArrayOpExpr, so every list item becomes make_row_comparison_op of
-// the IN's operator and the items are combined with OR (`=`, IN) or AND
-// (`<>`, NOT IN), in list order:
+// rowInList is transformAExprIn (parse_expr.c) for a row operand:
+// `ROW(a, b) IN (ROW(1, 2), ROW(3, 4))`. The common type of such rows is RECORD, for
+// which there is no ScalarArrayOpExpr, so every item becomes a make_row_comparison_op
+// of the IN's operator, and the items are combined with OR (`=`, IN) or AND (`<>`,
+// NOT IN), in list order:
 //
 //	(a, b) IN ((1, 2), (3, 4))      →  (a = 1 AND b = 2) OR (a = 3 AND b = 4)
 //	(a, b) NOT IN ((1, 2), (3, 4))  →  (a <> 1 OR b <> 2) AND (a <> 3 OR b <> 4)
 //
-// make_row_comparison_op (parse_expr.c) ANDs the per-column `=` and ORs the
-// per-column `<>`; one column is the bare comparison. The expansion is what
-// gives a NULL item PG's three-valued result — `(1, 3) IN ((1, 2), (NULL,
-// NULL))` is NULL, not false — and what lets FoldConstants and
-// reduceQualConstArms drop a constant-NULL item from a qual
-// (find_duplicate_ors), so `(thousand, tenthous) IN ((1, 1001), (NULL,
-// NULL))` is the index qual `thousand = 1 AND tenthous = 1001`
+// This gives a NULL field PG's three-valued result — `(1, 3) IN ((1, 2), (NULL,
+// NULL))` is NULL, not false — and lets FoldConstants and reduceQualConstArms drop a
+// constant-NULL item from a qual (find_duplicate_ors), so `(thousand, tenthous) IN
+// ((1, 1001), (NULL, NULL))` is the index qual `thousand = 1 AND tenthous = 1001`
 // (M0148-0001c3a13).
 //
-// Only the IN (val_list) syntax qualifies (AEXPR_IN); every item must be a
-// row constructor, else the IN keeps its existing form. A nested row
-// element keeps the existing form too (make_op over rows is not
-// reproduced). A width mismatch is PG's 42601.
-func rowInListAsBooleanTree(x *parser.InExpr) (parser.Expr, bool, error) {
+// A ROW() that is cast to a composite type is a ROW() still, of converted fields
+// (coerce_record_to_complex). Two or more items of that type without columns are
+// compared as an array, by record_eq, for which two NULLs are equal.
+//
+// resolve resolves an expression in the place of x. ok is false if no item is
+// compared by its fields.
+func rowInList(x *parser.InExpr, cat catalog.Catalog, resolve func(parser.Expr) (Expr, error)) (out Expr, ok bool, err error) {
 	if x == nil || x.Subquery != nil || x.Quantified || x.AnyOp != 0 || x.AllOp ||
 		x.NotEqualAny || len(x.List) == 0 {
 		return nil, false, nil
 	}
-	lelems, ok := rowConstructorElems(x.Operand)
-	if !ok || len(lelems) == 0 {
-		return nil, false, nil
-	}
-	nested := func(es []parser.Expr) bool {
-		for _, e := range es {
-			if _, r := rowConstructorElems(e); r {
-				return true
-			}
-		}
-		return false
-	}
-	if nested(lelems) {
+	lelems, ltype := rowFields(x.Operand, cat)
+	if len(lelems) == 0 {
 		return nil, false, nil
 	}
 	items := make([][]parser.Expr, len(x.List))
+	var constants []parser.Expr
+	inArray := make([]bool, len(x.List))
+	rows := false
 	for i, it := range x.List {
-		r, ok := rowConstructorElems(it)
-		if !ok || nested(r) {
-			return nil, false, nil
+		var typ string
+		if items[i], typ = rowFields(it, cat); items[i] != nil {
+			rows = true
 		}
-		items[i] = r
+		if ltype == "" || items[i] != nil && typ != ltype {
+			continue
+		}
+		e, err := resolve(it)
+		if err != nil {
+			return nil, false, err
+		}
+		if t := exprType(e); !exprContainsColumnRef(e) && (isUntypedLiteral(e) || !t.IsArray && t.Name == ltype) {
+			inArray[i] = true
+			constants = append(constants, it)
+		}
 	}
-	colOp, combine := parser.OpEq, parser.OpAnd
-	itemOp := parser.OpOr
+	if len(constants) < 2 {
+		constants, inArray = nil, make([]bool, len(x.List))
+	}
+	if !rows || len(constants) == len(x.List) {
+		return nil, false, nil
+	}
+	op, combine := parser.OpEq, parser.OpOr
 	if x.Negated {
-		colOp, combine, itemOp = parser.OpNe, parser.OpOr, parser.OpAnd
+		op, combine = parser.OpNe, parser.OpAnd
 	}
-	pos := x.Pos()
-	var out parser.Expr
-	for _, r := range items {
-		if len(r) != len(lelems) {
-			return nil, false, &PlanError{Pos: pos, Code: "42601",
-				Message: "unequal number of entries in row expressions"}
+	add := func(e parser.Expr) error {
+		c, err := resolve(e)
+		if err == nil && out != nil {
+			c = &BinaryOp{pos: x.Pos(), Op: combine, Left: out, Right: c}
 		}
-		var cmp parser.Expr
-		for j, l := range lelems {
-			c := parser.NewBinaryOp(pos, colOp, l, r[j])
-			if cmp == nil {
-				cmp = c
-			} else {
-				cmp = parser.NewBinaryOp(pos, combine, cmp, c)
+		out = c
+		return err
+	}
+	if constants != nil {
+		array := *x
+		array.List = constants
+		if err := add(&array); err != nil {
+			return nil, false, err
+		}
+	}
+	for i, r := range items {
+		if inArray[i] {
+			continue
+		}
+		var e parser.Expr = parser.NewBinaryOp(x.Pos(), op, x.Operand, x.List[i])
+		if r != nil {
+			if e, err = compareFields(x.Pos(), op, lelems, r); err != nil {
+				return nil, false, err
 			}
 		}
-		if out == nil {
-			out = cmp
-		} else {
-			out = parser.NewBinaryOp(pos, itemOp, out, cmp)
+		if err := add(e); err != nil {
+			return nil, false, err
 		}
 	}
 	return out, true, nil
+}
+
+// compareFields is make_row_comparison_op for `=` and `<>`.
+func compareFields(pos int, op parser.OpCode, l, r []parser.Expr) (parser.Expr, error) {
+	if len(l) != len(r) {
+		return nil, &PlanError{Pos: pos, Code: "42601", Message: "unequal number of entries in row expressions"}
+	}
+	combine := parser.OpAnd
+	if op == parser.OpNe {
+		combine = parser.OpOr
+	}
+	var out parser.Expr
+	for i := range l {
+		_, rowL := rowConstructorElems(l[i])
+		_, rowR := rowConstructorElems(r[i])
+		if rowL || rowR { // a row in a row is compared as a record
+			return parser.NewBinaryOp(pos, op, parser.NewRowExpr(l[0].Pos(), l), parser.NewRowExpr(r[0].Pos(), r)), nil
+		}
+	}
+	for i := range l {
+		c := parser.NewBinaryOp(pos, op, l[i], r[i])
+		if out != nil {
+			c = parser.NewBinaryOp(pos, combine, out, c)
+		}
+		out = c
+	}
+	return out, nil
+}
+
+// rowFields returns the fields of a row constructor, converted to those of the
+// composite type typ if it is cast to one; nil if e is something else.
+func rowFields(e parser.Expr, cat catalog.Catalog) (fields []parser.Expr, typ string) {
+	isStar := func(e parser.Expr) bool { // the number of fields is not known
+		_, star := e.(*parser.StarExpr)
+		_, of := e.(*parser.IndirectionStar)
+		return star || of
+	}
+	if fields, ok := rowConstructorElems(e); ok && !slices.ContainsFunc(fields, isStar) {
+		return fields, ""
+	}
+	x, ok := e.(*parser.CastExpr)
+	if !ok || cat == nil {
+		return nil, ""
+	}
+	elems, ok := rowConstructorElems(x.Operand)
+	if !ok || slices.ContainsFunc(elems, isStar) {
+		return nil, ""
+	}
+	c := parsefunc.NewCatalog(cat)
+	target, err := resolveExpr(parser.NewCastExpr(x.Pos(), parser.NewNullConst(x.Pos()), x.Type, x.Typmods), &resolveContext{cat: cat})
+	if err != nil {
+		return nil, ""
+	}
+	t := exprType(target)
+	if info := c.Type(c.TypeOID(catalog.Type{Name: x.Type.Name})); info == nil || info.TypType == 'd' {
+		return nil, "" // CoerceToDomain
+	}
+	columns := catalog.RowTypeColumns(cat, t)
+	if t.IsArray || len(columns) != len(elems) {
+		return nil, ""
+	}
+	for i, col := range columns {
+		name := c.GoopgTypeName(c.TypeOID(col.Type))
+		if name == "" {
+			return nil, ""
+		}
+		fields = append(fields, parser.NewCastExpr(elems[i].Pos(), elems[i], parser.ObjectName{Name: name}, col.Type.Args))
+	}
+	return fields, t.Name
 }
 
 // rowComparisonAsBooleanTree is make_row_comparison_op (parse_expr.c) for `=` and
@@ -19647,7 +19802,11 @@ func rowComparisonAsBooleanTree(x parser.Expr) (parser.Expr, error) {
 			return nil, nil
 		}
 		left, right = x.Left, x.Right
-		pair = func(l, r parser.Expr) parser.Expr { return parser.NewBinaryOp(x.Pos(), x.Op, l, r) }
+		pair = func(l, r parser.Expr) parser.Expr {
+			c := parser.NewBinaryOp(x.Pos(), x.Op, l, r)
+			c.PgCatalog = x.PgCatalog
+			return c
+		}
 	case *parser.IsDistinctFromExpr:
 		if distinct = true; !x.Negated {
 			combine = parser.OpOr
@@ -20433,7 +20592,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(ctx.cat, x, inner)
 	case *parser.InExpr:
 		return planInExpr(x, ctx)
 	case *parser.ExistsExpr:
@@ -20499,7 +20658,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(ctx.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -20567,7 +20726,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+			l, r = coerceConcatOperands(l, r)
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := NewArithmetic(x.Op, l, r)

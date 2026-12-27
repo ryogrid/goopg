@@ -1,0 +1,436 @@
+-- A subquery is pulled up also if its FROM list has a subquery that is not.
+create table n (a int, b int); insert into n select i, i%7 from generate_series(0,99) i;
+CREATE TABLE
+INSERT 0 100
+create table t1 (a int primary key, b int); insert into t1 select i, i%5 from generate_series(0,499) i;
+CREATE TABLE
+INSERT 0 500
+create table t2 (a int, b int); insert into t2 select i%60, i%5 from generate_series(0,499) i;
+CREATE TABLE
+INSERT 0 500
+analyze n; analyze t1; analyze t2;
+ANALYZE
+ANALYZE
+ANALYZE
+select count(*), sum(y.c), sum(n.b*y.a) from n, lateral (select * from (select a,count(*) c from t2 where t2.a=n.a group by a) x) y;
+ count | sum | sum  
+-------+-----+------
+    60 | 500 | 5194
+(1 row)
+
+select count(*), sum(y.c) from n, lateral (select * from (select a,count(*) c from t2 where t2.a<n.b group by a) x where x.c>8) y;
+ count | sum  
+-------+------
+   295 | 2655
+(1 row)
+
+select count(*), sum(y.c) from n, lateral (select x.c, x.a+n.b s from (select a,count(*) c from t2 group by a) x where x.a=n.a or x.c<n.b) y;
+ count | sum 
+-------+-----
+    60 | 500
+(1 row)
+
+select count(*), sum(y.c) from n, lateral (select * from (select a, b c from t2 order by a, b limit 5) x where x.a=n.a) y;
+ count | sum 
+-------+-----
+     5 |   0
+(1 row)
+
+select count(*), sum(y.c) from n, lateral (select * from (select a, b c from t2 where t2.a=n.a order by a, b limit 5) x where x.a=n.a) y;
+ count | sum 
+-------+-----
+   300 | 600
+(1 row)
+
+select count(*), sum(y.c) from n, lateral (select * from (select distinct a, n.b c from t2) x where x.a=n.a) y;
+ count | sum 
+-------+-----
+    60 | 174
+(1 row)
+
+select count(*), sum(y.r) from n, lateral (select x.* from (select a, row_number() over (partition by a order by b, a) r from t2) x where x.a=n.a and x.r<3) y;
+ count | sum 
+-------+-----
+   120 | 180
+(1 row)
+
+select count(*), sum(y.a) from n, (select * from (select a from t2 intersect select a from t1) x, (select b, max(a) m from t1 group by b) z where x.a=z.b) y where n.b=y.b;
+ count | sum 
+-------+-----
+    72 | 141
+(1 row)
+
+select count(*), sum(y.c) from (select x.a, x.c from (select a, sum(b) c from t2 group by a) x where x.c > 5) y left join n on n.a = y.a and n.b = y.c;
+ count | sum  
+-------+------
+    48 | 1000
+(1 row)
+
+select count(*), sum(y.c) from n left join (select x.a, x.c + 1 c from (select a, sum(b) c from t2 group by a) x where x.c > 5) y on n.a = y.a;
+ count | sum  
+-------+------
+   100 | 1048
+(1 row)
+
+select count(*), count(y.k) from n left join (select x.a, 7 k from (select a, sum(b) c from t2 group by a) x) y on n.a = y.a;
+ count | count 
+-------+-------
+   100 |    60
+(1 row)
+
+select (select sum(z.c) from (select * from (select a, count(*) c from t2 where t2.b=n.b group by a) x where x.a < n.a) z) s, a from n order by a limit 12;
+ s  | a  
+----+----
+    |  0
+    |  1
+    |  2
+    |  3
+    |  4
+    |  5
+    |  6
+ 18 |  7
+ 18 |  8
+ 18 |  9
+ 18 | 10
+ 18 | 11
+(12 rows)
+
+select count(*) from n where exists (select 1 from (select * from (select a, count(*) c from t2 group by a) x where x.c > n.b) y where y.a = n.a);
+ count 
+-------
+    60
+(1 row)
+
+select count(*), sum(q.m) from (select * from (select x.b, max(x.a) m from (select a,b from t1 union select a,b from t2) x group by x.b) w where w.m > 3) q;
+ count | sum  
+-------+------
+     5 | 2485
+(1 row)
+
+select * from (select x.a, x.v from (select a, 3 v from t2 group by a having count(*) > 8) x) y join t1 using (a) order by a limit 5;
+ a | v | b 
+---+---+---
+ 0 | 3 | 0
+ 1 | 3 | 1
+ 2 | 3 | 2
+ 3 | 3 | 3
+ 4 | 3 | 4
+(5 rows)
+
+select count(*), sum(y.f) from (select * from (select a, random() < 2 as r, a+b f from t2 offset 0) x) y where y.r;
+ count |  sum  
+-------+-------
+   500 | 15350
+(1 row)
+
+select y.* from n, lateral (select x from (select a, count(*) c from t2 group by a) x where x.a = n.a) y order by n.a limit 3;
+   x   
+-------
+ (0,9)
+ (1,9)
+ (2,9)
+(3 rows)
+
+select y.x from n, lateral (select x.*, x.a x from (select a, count(*) c from t2 group by a) x where x.a = n.a) y order by n.a limit 3;
+ x 
+---
+ 0
+ 1
+ 2
+(3 rows)
+
+drop table n, t1, t2;
+DROP TABLE
+create table n (a int, b int); insert into n select i, i%7 from generate_series(0,999) i;
+CREATE TABLE
+INSERT 0 1000
+create table t1 (a int primary key, b int); insert into t1 select i, i%5 from generate_series(0,4999) i;
+CREATE TABLE
+INSERT 0 5000
+create table t2 (a int, b int); insert into t2 select i, i%5 from generate_series(0,4999) i;
+CREATE TABLE
+INSERT 0 5000
+analyze n; analyze t1; analyze t2; set max_parallel_workers_per_gather=0;
+ANALYZE
+ANALYZE
+ANALYZE
+SET
+explain (costs off) select * from n, lateral (select * from t2 where t2.a=n.a) y;
+        QUERY PLAN         
+---------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Seq Scan on t2
+   ->  Hash
+         ->  Seq Scan on n
+(5 rows)
+
+explain (costs off) select * from n, lateral (select a,b from t2 where t2.a=n.a union all select a,b from t1 where t1.a=n.a) y;
+                 QUERY PLAN                 
+--------------------------------------------
+ Nested Loop
+   ->  Seq Scan on n
+   ->  Append
+         ->  Seq Scan on t2
+               Filter: (a = n.a)
+         ->  Index Scan using t1_pkey on t1
+               Index Cond: (a = n.a)
+(7 rows)
+
+explain (costs off) select * from n, lateral (select * from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select * from n, lateral (select x.a+n.b s from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select * from n, lateral (select * from (select a,b from t2) x where x.a=n.a) y;
+        QUERY PLAN         
+---------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Seq Scan on t2
+   ->  Hash
+         ->  Seq Scan on n
+(5 rows)
+
+explain (costs off) select n.a,count(*) from n, lateral (select * from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y group by n.a;
+            QUERY PLAN            
+----------------------------------
+ HashAggregate
+   Group Key: n.a
+   ->  Hash Join
+         Hash Cond: (t2.a = n.a)
+         ->  Append
+               ->  Seq Scan on t2
+               ->  Seq Scan on t1
+         ->  Hash
+               ->  Seq Scan on n
+(9 rows)
+
+explain (costs off) select * from n left join lateral (select * from t2 where t2.a=n.a) y on true;
+        QUERY PLAN         
+---------------------------
+ Hash Right Join
+   Hash Cond: (t2.a = n.a)
+   ->  Seq Scan on t2
+   ->  Hash
+         ->  Seq Scan on n
+(5 rows)
+
+explain (costs off) select * from n, lateral (select t2.b from t2 join t1 on t1.a=t2.b where t2.a=n.a) y;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Nested Loop
+   ->  Hash Join
+         Hash Cond: (t2.a = n.a)
+         ->  Seq Scan on t2
+         ->  Hash
+               ->  Seq Scan on n
+   ->  Memoize
+         Cache Key: t2.b
+         Cache Mode: logical
+         ->  Index Only Scan using t1_pkey on t1
+               Index Cond: (a = t2.b)
+(11 rows)
+
+explain (costs off) select * from n, lateral (select x.a, x.b from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select * from n, lateral (select x.* from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select * from n, lateral (select *, 1 k from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select y.a from n, lateral (select x.a+n.b s, x.a from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select y.s from n, lateral (select x.a+1 s from (select a,b from t2 union all select a,b from t1) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  Append
+         ->  Seq Scan on t2
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select y.* from n, lateral (select x.a from (select a,b from t2 where b=1 union all select a,b from t1) x where x.a=n.a and x.b=n.b) y;
+                  QUERY PLAN                  
+----------------------------------------------
+ Hash Join
+   Hash Cond: ((t2.a = n.a) AND (t2.b = n.b))
+   ->  Append
+         ->  Seq Scan on t2
+               Filter: (b = 1)
+         ->  Seq Scan on t1
+   ->  Hash
+         ->  Seq Scan on n
+(8 rows)
+
+explain (costs off) select y.* from n, lateral (select x.a from (select a, count(*) b from t2 group by a) x where x.a=n.a) y;
+         QUERY PLAN         
+----------------------------
+ Hash Join
+   Hash Cond: (t2.a = n.a)
+   ->  HashAggregate
+         Group Key: t2.a
+         ->  Seq Scan on t2
+   ->  Hash
+         ->  Seq Scan on n
+(7 rows)
+
+explain (costs off) select * from (select * from (select b, count(*) c from t2 group by b) x where x.c > 5) y, n where n.a=y.b;
+              QUERY PLAN              
+--------------------------------------
+ Hash Join
+   Hash Cond: (n.a = t2.b)
+   ->  Seq Scan on n
+   ->  Hash
+         ->  HashAggregate
+               Group Key: t2.b
+               Filter: (count(*) > 5)
+               ->  Seq Scan on t2
+(8 rows)
+
+explain (costs off) select * from (select x.b, t1.a from (select b, count(*) c from t2 group by b) x, t1 where x.b=t1.a) y, n where n.a=y.b;
+                  QUERY PLAN                  
+----------------------------------------------
+ Nested Loop
+   Join Filter: (t1.a = x.b)
+   ->  Hash Join
+         Hash Cond: (n.a = x.b)
+         ->  Seq Scan on n
+         ->  Hash
+               ->  Subquery Scan on x
+                     ->  HashAggregate
+                           Group Key: t2.b
+                           ->  Seq Scan on t2
+   ->  Index Only Scan using t1_pkey on t1
+         Index Cond: (a = n.a)
+(12 rows)
+
+explain (costs off) select * from n left join (select x.b, t1.a from (select b, count(*) c from t2 group by b) x, t1 where x.b=t1.a) y on n.a=y.b;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Hash Left Join
+   Hash Cond: (n.a = t2.b)
+   ->  Seq Scan on n
+   ->  Hash
+         ->  Nested Loop
+               ->  HashAggregate
+                     Group Key: t2.b
+                     ->  Seq Scan on t2
+               ->  Index Only Scan using t1_pkey on t1
+                     Index Cond: (a = t2.b)
+(10 rows)
+
+explain (costs off) select sum(c) from (select * from (select b, count(*) c from t2 group by b) x where x.c > 5) y;
+           QUERY PLAN           
+--------------------------------
+ Aggregate
+   ->  HashAggregate
+         Group Key: t2.b
+         Filter: (count(*) > 5)
+         ->  Seq Scan on t2
+(5 rows)
+
+explain (costs off) select * from (select x.b, x.c from (select b, count(*) c from t2 group by b order by 2 limit 5) x where x.c > 5) y order by b;
+                  QUERY PLAN                  
+----------------------------------------------
+ Sort
+   Sort Key: x.b
+   ->  Subquery Scan on x
+         Filter: (x.c > 5)
+         ->  Limit
+               ->  Sort
+                     Sort Key: (count(*))
+                     ->  HashAggregate
+                           Group Key: t2.b
+                           ->  Seq Scan on t2
+(10 rows)
+
+explain (costs off) select * from (select x.b from (select distinct b from t2) x) y join t1 on t1.a=y.b where t1.b=3;
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop
+   ->  HashAggregate
+         Group Key: t2.b
+         ->  Seq Scan on t2
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (a = t2.b)
+         Filter: (b = 3)
+(7 rows)
+
+explain (costs off) select * from n where a in (select x.b from (select b, count(*) c from t2 group by b) x where x.c>3);
+                 QUERY PLAN                 
+--------------------------------------------
+ Hash Join
+   Hash Cond: (n.a = x.b)
+   ->  Seq Scan on n
+   ->  Hash
+         ->  Subquery Scan on x
+               ->  HashAggregate
+                     Group Key: t2.b
+                     Filter: (count(*) > 3)
+                     ->  Seq Scan on t2
+(9 rows)
+
+drop table n, t1, t2;
+DROP TABLE

@@ -779,8 +779,7 @@ func runtimeKeyFits(col, val catalog.Type) bool {
 	return builtIn(col) && builtIn(val) && indexKeyTypeFits(col, val)
 }
 
-// sameKeyType compares types by pg_type OID where both names resolve, else by
-// name, with the array flag matching.
+// sameKeyType compares built-in types by pg_type OID and those of users by name, with the array flag matching.
 func sameKeyType(a, b catalog.Type) bool {
 	plain := func(t catalog.Type) (string, bool) {
 		n := strings.TrimSpace(t.Name)
@@ -792,10 +791,7 @@ func sameKeyType(a, b catalog.Type) bool {
 	if aArray != bArray {
 		return false
 	}
-	if x, y := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn); x != 0 && y != 0 {
-		return x == y
-	}
-	return an == bn
+	return an == bn || catalog.SameBuiltinType(an, bn)
 }
 
 // restrictionIndexSelectivity is the index quals' selectivity alone

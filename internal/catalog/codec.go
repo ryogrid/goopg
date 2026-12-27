@@ -1853,9 +1853,32 @@ func decodeTextArray(blob []byte) []string {
 // TypeNameToOID maps a goopg type name string to its canonical pg_type OID.
 // Used by DDL-sync (operators_ddl.go) when writing pg_attribute rows, by
 // initdb seeding (catalog_seed.go), and by pgoutput.go for column OID
-// resolution (M0030-0005). Returns OIDText as a safe fallback for unknown
-// types.
+// resolution (M0030-0005).
+//
+// It returns OIDText for every name it does not know, so all types of users look
+// alike, and like text. Whoever compares types or decides by one needs
+// BuiltinTypeOID, or parsefunc.Catalog.TypeOID, which knows the types of users.
 func TypeNameToOID(typName string) uint32 {
+	if oid, ok := BuiltinTypeOID(typName); ok {
+		return oid
+	}
+	return OIDText
+}
+
+// BuiltinTypeOID is the OID of a built-in type; ok is false for any other name.
+func BuiltinTypeOID(typName string) (oid uint32, ok bool) {
+	oid = builtinTypeOID(typName)
+	return oid, oid != 0
+}
+
+// SameBuiltinType says that both names mean one built-in type.
+func SameBuiltinType(a, b string) bool {
+	x, ok := BuiltinTypeOID(a)
+	y, _ := BuiltinTypeOID(b)
+	return ok && x == y
+}
+
+func builtinTypeOID(typName string) uint32 {
 	switch typName {
 	case "int4", "int", "integer":
 		return OIDInt4
@@ -2039,7 +2062,7 @@ func TypeNameToOID(typName string) uint32 {
 		if o, ok := rangeTypeOID(typName); ok {
 			return o // M0149-0099
 		}
-		return OIDText // safe fallback
+		return 0
 	}
 }
 

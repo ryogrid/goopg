@@ -701,7 +701,7 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 	cands, added, next := len(p.cands), len(p.added), p.next
 	if out, rel, ok := p.subquery(rv, owner, cat, at, inner, up); ok {
 		return out, []chainRel{rel}, true
-	} else if len(up) > 0 && !up[0].outside && rv.Subquery != nil {
+	} else if len(up) > 0 && !up[0].outside && rv.Subquery != nil && !readsNothingOutside(rv.Subquery, cat) {
 		return parser.FromExpr{}, nil, false // the names in it would be wrong
 	}
 	p.cands, p.added, p.next = p.cands[:cands], p.added[:added], next
@@ -961,6 +961,12 @@ func ownColumnRefs(e parser.Expr, cat catalog.Catalog) (map[*parser.ColumnRef]bo
 	}
 	w.bareStar = func() { known = known && len(w.scopes) > 0 }
 	return own, w.walk(reflect.ValueOf(e)) == nil && known
+}
+
+// readsNothingOutside reports whether sub is known to have no column of another query.
+func readsNothingOutside(sub *parser.SelectStmt, cat catalog.Catalog) bool {
+	own, ok := ownColumnRefs(&parser.ExistsExpr{Subquery: sub}, cat)
+	return ok && len(own) == 0
 }
 
 // chainColumn finds the one relation of rels that has the column cr.

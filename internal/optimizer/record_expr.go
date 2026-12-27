@@ -36,7 +36,8 @@ func anonymousRecordInput(pos int) error {
 	return &PlanError{Pos: pos, Code: "0A000", Message: "input of anonymous composite types is not implemented"}
 }
 
-// isRecordExpr says that e has the type record or a composite one.
+// isRecordExpr is type_is_rowtype for the type of e: record, a composite type or a
+// domain over one.
 func isRecordExpr(cat catalog.Catalog, e Expr) bool {
 	if _, _, ok := recordElems(e); ok {
 		return true
@@ -45,7 +46,8 @@ func isRecordExpr(cat catalog.Catalog, e Expr) bool {
 	if t.IsArray || t.Name == "" {
 		return false
 	}
-	return t.Name == "record" || catalog.RowTypeColumns(cat, t) != nil
+	t = catalog.DomainBase(cat, t)
+	return t.Name == "record" || !t.IsArray && catalog.RowTypeColumns(cat, t) != nil
 }
 
 // recordElems are the columns of `(a, b)`, ROW(a, b) or a reference to a row; typed says

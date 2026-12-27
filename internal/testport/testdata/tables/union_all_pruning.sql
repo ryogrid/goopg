@@ -1,0 +1,33 @@
+-- Partitioned tables whose Appends leave out members at run time are members of the
+-- Append of a UNION ALL, each with its own conditions.
+create schema ua; set search_path=ua;
+create table r (a int, b int, c text) partition by range (a);
+create table r1 partition of r for values from (0) to (1000);
+create table r2 partition of r for values from (1000) to (2000);
+create table h (a int, b int, c text) partition by hash (a);
+create table h0 partition of h for values with (modulus 2, remainder 0);
+create table h1 partition of h for values with (modulus 2, remainder 1);
+create table n (a int, b int, c text);
+insert into r select i, i%7, 'x'||i from generate_series(0,1999) i;
+insert into h select i, i%7, 'x'||i from generate_series(0,1999) i;
+insert into n select i, i%7, 'x'||i from generate_series(0,99) i;
+analyze r; analyze h; analyze n;
+explain (costs off) select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.b=5) from n;
+explain (costs off) select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.a>n.a) from n;
+explain (costs off) select * from n, lateral (select * from (select a,b from r union all select a,b from h) x where x.a=n.a limit 1) y;
+explain (costs off) select n.a,(select count(*) from (select a,b from r where a=n.a union all select a,b from h) x) from n;
+set max_parallel_workers_per_gather=0;
+set max_parallel_workers_per_gather=0; set plan_cache_mode=force_generic_plan;
+prepare a(int,int) as select * from (select a,b from r where a=$1 union all select a,b from r where a=$2 union all select a,b from h where a<$2) x order by 1,2 limit 20;
+explain (costs off) execute a(3,1500); execute a(3,1500); execute a(1500,3); execute a(-1,5000);
+prepare b(int) as select count(*),sum(a) from (select a,b from r union all select a,b from h union all select a,b from n) x where a=$1;
+explain (costs off) execute b(3); execute b(3); execute b(1500); execute b(9999);
+explain (analyze, costs off, timing off, summary off, buffers off) execute b(3);
+explain (analyze, costs off, timing off, summary off, buffers off) execute b(9999);
+explain (analyze, costs off, timing off, summary off, buffers off) select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.a=n.a*15) c from n where n.a<100 and b=1;
+select sum(c), count(*) from (select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.a=n.a*15) c from n) y;
+select sum(c) from (select n.a,(select sum(x.b) from (select a,b from h union all select a,b from r union all select a,b from r) x where x.a>n.a*15 and x.a<n.a*20) c from n) y;
+prepare d(int) as select * from (select a,b from r union all select a,b from h) x where a=$1 or a=$1+1000 order by a;
+explain (costs off) execute d(3); execute d(3);
+explain (costs off) select * from (select a,b from r union all select a,b from h) x where a=extract(day from now())::int;
+set client_min_messages = warning; drop schema ua cascade;

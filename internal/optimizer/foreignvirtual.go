@@ -38,7 +38,7 @@ func VirtualColumnExpr(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, er
 	if err != nil {
 		return nil, err
 	}
-	if t := ExprType(e); catalog.TypeNameToOID(t.Name) != catalog.TypeNameToOID(col.Type.Name) || t.IsArray != col.Type.IsArray {
+	if t := ExprType(e); t.Name != col.Type.Name && !catalog.SameBuiltinType(t.Name, col.Type.Name) || t.IsArray != col.Type.IsArray {
 		// The length of char(n) is checked when the value is assigned: a cast to
 		// char without one is a cast to char(1).
 		target := col.Type.Name

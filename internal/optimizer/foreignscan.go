@@ -160,7 +160,7 @@ func newForeignLeaf(cat catalog.Catalog, tbl *catalog.Table, pos int, alias stri
 		}
 		n.RowMark = st.lock.on(alias)
 	}
-	if st.schemaOnlyPlan() {
+	if st.withoutWrappers() {
 		return n, nil
 	}
 	srv, routine, err := foreignRoutine(cat, tbl)
