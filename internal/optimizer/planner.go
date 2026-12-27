@@ -2453,7 +2453,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
 		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
-		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
+		from := plannerSet
+		from.subquery = use
+		node, ctx, err = planFromClause(s, cat, from, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -5030,6 +5032,8 @@ type rtableScope struct {
 	ctidPulled bool
 	// ctidStmt is that statement, for foreignCtidWants.
 	ctidStmt parser.Stmt
+	// use is set if that statement is a subquery in FROM.
+	use *subqueryUse
 	// tableoid is what tableoidWants found in tableoidStmt.
 	tableoid     *ctidNeed
 	tableoidStmt parser.Stmt
@@ -5253,11 +5257,12 @@ func rtableScopeFrom(ctx *resolveContext) *rtableScope {
 func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	if scope != nil {
-		saved, savedStmt := scope.ctid, scope.ctidStmt
-		scope.ctid, scope.ctidStmt = statementCtidNeed(s, scope.ctidPulled), s
+		saved, savedStmt, savedUse := scope.ctid, scope.ctidStmt, scope.use
+		scope.ctid, scope.ctidStmt, scope.use = statementCtidNeed(s, scope.ctidPulled), s, ps.subquery
 		scope.ctidPulled = false
-		defer func() { scope.ctid, scope.ctidStmt = saved, savedStmt }()
+		defer func() { scope.ctid, scope.ctidStmt, scope.use = saved, savedStmt, savedUse }()
 	}
+	ps.subquery = nil
 	if len(s.FromExprs) == 0 {
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
@@ -6071,7 +6076,7 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 				ref.Alias, ref.Subquery = alias, ce.query
 				names := outputNames(ce.schema)
 				copy(names, rv.Columns)
-				ce.body = removeUnusedOutputs(ce.body, names, &ref, scope.ctidStmt, cat)
+				ce.body = removeUnusedOutputs(ce.body, names, &subqueryUse{rv: &ref, stmt: scope.ctidStmt, up: scope.use}, cat)
 			}
 			scan := &CTEScan{
 				pos:       rv.Pos(),
@@ -7590,7 +7595,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
 	if scope != nil {
-		ps.subquery = &subqueryUse{&rv, scope.ctidStmt}
+		ps.subquery = &subqueryUse{rv: &rv, stmt: scope.ctidStmt, up: scope.use}
 	}
 	st := mustPlanState(cat)
 	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
@@ -7715,7 +7720,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
 	}
 	if scope != nil {
-		inner = removeUnusedOutputs(inner, outputNames(schema), &rv, scope.ctidStmt, cat)
+		inner = removeUnusedOutputs(inner, outputNames(schema), ps.subquery, cat)
 	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}

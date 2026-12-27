@@ -25,3 +25,19 @@ select t2.id from a t2 where t2.id in (select t1.z from (select id, id * 1 as z 
 select t2.id from a t2 where exists (select from (select id, id * 1 as z from a offset 0) t2 where t2.z = 7);
 select j.z from (a t2 join (select id, id * 1 as z from a offset 0) t1 on t1.id = t2.id) as j;
 select u.id from a t2 join (select id, id * 1 as z from a offset 0) t1 using (id) as u;
+-- a column that another subquery hands on is read if its output is
+select 1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 join a t3 on t2.id = t3.id offset 0) t1;
+select 1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 offset 0) t1(q) join c on true;
+select t0.i from (select 1 as i, t1.c1 as z from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 offset 0) t1 offset 0) t0;
+select t1.c1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 join a t3 on t2.id = t3.id offset 0) t1;
+select t1.c2 from (select t2.q as c1, 1 as c2 from (select id, 1/(id-8) as q from a offset 0) t2 order by c1, 2 limit 1) t1;
+select t1.id from (select t2.id, t2.q as c1 from (select id, id * 2 as q from a offset 0) t2 order by 2 desc limit 1) t1;
+select t1.x from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+select t1 from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+select t1.* from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+select * from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+select j.x from ((select t2.q from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x) join c on true) j;
+select 1 from (select distinct t2.q as c1 from (select id, 0 * id as q from a offset 0) t2) t1;
+select 1 from (select t2.q as c1 from (select id, 0 * id as q from a offset 0) t2 union select 5) t1;
+select (select t1.c1) from (select t2.q as c1 from (select id, id * 2 as q from a offset 0) t2 offset 0) t1;
+select c1(t1) from (select t2.q as c1 from (select id, id * 2 as q from a offset 0) t2 offset 0) t1;
