@@ -17601,6 +17601,9 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// CASE expression: PostgreSQL's FigureColname() tries ELSE first, then
 	// each WHEN result, then falls back to "case". M0097-0065.
 	if ce, ok := e.(*CaseExpr); ok {
+		if _, _, ok := UserNullIf(ce); ok {
+			return "nullif", exprType(e)
+		}
 		if ce.Else != nil {
 			if name, _ := targetMeta(ce.Else, t); name != "?column?" {
 				return name, exprType(e)
@@ -21771,6 +21774,8 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Else:    remapColumnRefsToSchema(x.Else, oldSchema, newIndex),
 
 			PlaceHolder: x.PlaceHolder,
+			Tests:       x.Tests,
+			Second:      x.Second,
 		}
 	case *ExtractExpr:
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex), SourceTypeName: x.SourceTypeName}
@@ -22045,6 +22050,8 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Else:    shiftColumnRefsBy(x.Else, delta),
 
 			PlaceHolder: x.PlaceHolder,
+			Tests:       x.Tests,
+			Second:      x.Second,
 		}
 	case *ExtractExpr:
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta), SourceTypeName: x.SourceTypeName}

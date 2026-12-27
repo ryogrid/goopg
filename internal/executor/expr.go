@@ -641,6 +641,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return result, err
 	case *optimizer.CaseTestExpr:
+		if x.Second {
+			return ctx.caseTest2, nil
+		}
 		return ctx.caseTest, nil
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
@@ -10878,6 +10881,9 @@ func evalMultiAssignSubqElem(x *optimizer.MultiAssignSubqElem, slot SlotView, ct
 // First match wins; ELSE is the fallback. Per upstream, NULL
 // WHEN evaluates as "not matched" — never NULL-true.
 func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
+	if x.Tests {
+		return evalTestedCase(x, slot, ctx)
+	}
 	var operand Datum
 	hasOperand := x.Operand != nil
 	if hasOperand {
@@ -10916,6 +10922,34 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 			matched = whenVal.Kind == KindBool && whenVal.BoolValue()
 		}
 		if matched {
+			return evalExprSlot(w.Then, slot, ctx)
+		}
+	}
+	if x.Else != nil {
+		return evalExprSlot(x.Else, slot, ctx)
+	}
+	return NullDatum, nil
+}
+
+// evalTestedCase evaluates a CASE whose WHENs are conditions that read the value of its
+// operand.
+func evalTestedCase(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
+	v, err := evalExprSlot(x.Operand, slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	place := &ctx.caseTest
+	if x.Second {
+		place = &ctx.caseTest2
+	}
+	defer func(was Datum) { *place = was }(*place)
+	*place = v
+	for _, w := range x.Whens {
+		matched, err := evalExprSlot(w.When, slot, ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		if matched.Kind == KindBool && matched.BoolValue() {
 			return evalExprSlot(w.Then, slot, ctx)
 		}
 	}

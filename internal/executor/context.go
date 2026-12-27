@@ -36,8 +36,9 @@ type Context struct {
 	creating parser.ObjectName
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
-	// caseTest is the value of a CaseTestExpr.
-	caseTest Datum
+	// caseTest is the value of a CaseTestExpr, caseTest2 of one that is Second.
+	caseTest  Datum
+	caseTest2 Datum
 	// permsChecked says that checkPlanPermissions accepted the running
 	// statement; a plan that did not pass there is checked by its scans.
 	permsChecked bool
