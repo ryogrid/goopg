@@ -40,6 +40,12 @@ func TestPort_PostgresFdwShardingPlacement(t *testing.T) {
 	compareFdwSharding(t, "placement.sql", "placement_", "GOOPG_FDW_PLACEMENT_OUT")
 }
 
+// TestPort_PostgresFdwShardingSingle does the same with single.sql: what is sent if
+// one member of a partitioned table or a UNION ALL is left.
+func TestPort_PostgresFdwShardingSingle(t *testing.T) {
+	compareFdwSharding(t, "single.sql", "single_", "GOOPG_FDW_SINGLE_OUT")
+}
+
 // compareFdwSharding runs a script of testdata/fdwsharding. The lists of
 // differences have names with prefix; out names the variable with a file for what
 // PostgreSQL answers.

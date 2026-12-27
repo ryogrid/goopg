@@ -187,7 +187,7 @@ At 19155cd1c:
 | Scans, pruning at all three stages, Merge Append | done (P17-4, -5, -7) |
 | Joins per shard | inner joins of two base tables with equal bounds and one level, local tables only (`partitionwisejoin.go`) |
 | Aggregates per shard | none; `enable_partitionwise_aggregate` is accepted and has no effect |
-| Joins and aggregates sent whole | done for tables of one server, also when pruning leaves one partition |
+| Joins and aggregates sent whole | done for tables of one server; of a partition that pruning leaves only with the partitionwise settings (design 13) |
 | UPDATE and DELETE with a join | right rows; the plan reads the other table once for each target partition and does not send its conditions |
 | INSERT and COPY, transactions, async | done; compared here for the first time over several servers |
 
@@ -230,7 +230,7 @@ joins with the three settings that the script uses: defaults, `fdw_startup_cost`
 Oracle: `plancache.c` (`GetCachedPlan`, `choose_custom_plan`, `cached_plan_cost`), `clauses.c` (`eval_const_expressions`, Param), `prepare.c`.
 
 Why: with `enable_partitionwise_join` a join on `k = $1` asks all shards in a generic plan, because an Append of joins is not pruned at run time. With the
-value known the planner keeps one partition and sends it the whole join. Estimates of `$1` conditions are better too.
+value known the planner keeps one partition and sends it the whole join (with `enable_partitionwise_join`). Estimates of `$1` conditions are better too.
 
 **Before.** The planner never saw a value.
 | Statement | Planned | Then |
