@@ -319,6 +319,15 @@ func (c *foreignChange) names(rv *parser.RangeVar, tbl *catalog.Table) bool {
 	return rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
 }
 
+// viewOfTarget is the name and the columns that the statement knows for rv, if rv is
+// the target of a change through a view.
+func viewOfTarget(cat catalog.Catalog, rv *parser.RangeVar, tbl *catalog.Table) (string, *catalog.Table) {
+	if st := planStateOf(cat); st != nil && st.change != nil && st.change.proxy != nil && st.change.names(rv, tbl) {
+		return st.change.alias, st.change.proxy
+	}
+	return "", nil
+}
+
 // foreignChangeInput is an UPDATE or DELETE statement on a foreign table.
 type foreignChangeInput struct {
 	pos       int
@@ -344,6 +353,11 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: in.target.Alias, explicit: in.target.Alias != "",
 		viewQual: in.qual, checkQual: in.check, set: in.set, merge: in.merge, returning: in.returning, options: in.options, cursor: in.cursor, views: len(in.chain)}
+	if ch.proxy != nil && len(in.chain) > 0 {
+		named := *ch.proxy
+		named.Schema, named.Name = in.chain[0].Schema, in.chain[0].Name
+		ch.proxy = &named
+	}
 	if ch.alias == "" {
 		ch.alias = t.Table.Name
 		if t.View != nil {
@@ -366,9 +380,6 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	if in.merge != nil && ch.proxy != nil {
 		// ON is planned with the FROM list: the item has the names of the view.
 		rv.Alias = ch.alias
-		named := *ch.proxy
-		named.Schema, named.Name = in.chain[0].Schema, in.chain[0].Name
-		ch.proxy = &named
 		for i, c := range ch.proxy.Columns {
 			if c.Name == "" {
 				c.Name = fmt.Sprintf("\x00%d", i)
