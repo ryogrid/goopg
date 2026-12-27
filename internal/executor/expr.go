@@ -17831,30 +17831,20 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr second argument must be integer"}
 	}
-	// bytea_substr (varlena.c) slices BYTES and returns bytea. The window
-	// arithmetic below is already byte-indexed, so the only difference is the
-	// Kind of the result — without it `substring(<bytea> from 2 for 1)` would
-	// hand back a text datum that the wire renderer hex-dumps as garbage.
-	// M0125-0021.
-	mkResult := NewStringDatum
+	// bytea_substr (varlena.c) counts bytes and returns bytea, text_substr counts
+	// characters. M0125-0021.
+	mkResult, offset := NewStringDatum, charOffset
 	if src.Kind == KindBytes {
-		mkResult = func(v string) Datum { return NewBytesDatum([]byte(v)) }
+		mkResult, offset = func(v string) Datum { return NewBytesDatum([]byte(v)) }, byteOffset
 	}
-	s := src.StringValue()
+	s := coerceBpcharArgDatum(x.Args[0], src).StringValue()
 	from := fromArg.Int
 	// Upstream's text_substring: 1-based start, treat values <=0 as
 	// shifting the window left of the string. With no length, the
 	// window is open-ended on the right, so a non-positive `from`
 	// just clamps to position 1.
 	if len(x.Args) == 2 {
-		if from < 1 {
-			from = 1
-		}
-		idx := int(from) - 1
-		if idx >= len(s) {
-			return mkResult(""), nil
-		}
-		return mkResult(s[idx:]), nil
+		return mkResult(s[offset(s, max(from, 1)-1):]), nil
 	}
 	cntArg, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil {
@@ -17873,30 +17863,29 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 		// call). M0134-0070.
 		return Datum{}, &ExecError{Code: "22011", Message: "negative substring length not allowed"}
 	}
-	end := from + count
-	if from < 1 {
-		from = 1
-	}
-	startIdx := int(from) - 1
-	endIdx := int(end) - 1
-	if endIdx < startIdx {
-		endIdx = startIdx
-	}
-	if startIdx >= len(s) {
-		return mkResult(""), nil
-	}
-	if endIdx > len(s) {
-		endIdx = len(s)
-	}
-	return mkResult(s[startIdx:endIdx]), nil
+	start := max(from, 1)
+	s = s[offset(s, start-1):]
+	return mkResult(s[:offset(s, max(from+count-start, 0))]), nil
 }
 
+// byteOffset is n, or the length of s where that is less.
+func byteOffset(s string, n int64) int { return int(min(n, int64(len(s)))) }
+
+// charOffset is the byte offset of character n of s, counted from 0, or the end.
+func charOffset(s string, n int64) int {
+	for i := range s {
+		if n == 0 {
+			return i
+		}
+		n--
+	}
+	return len(s)
+}
 
 // evalOverlay implements the SQL-standard
 // OVERLAY(str PLACING replacement FROM start [FOR count]) function,
 // desugared by the parser to overlay(str, replacement, start[, count]).
-// Mirrors evalSubstr's byte-indexed simplification (no multibyte
-// correctness) and text/bytea Kind-branch structure. M0134-0070.
+// Text counts characters, bytea and bit strings bytes. M0134-0070.
 // PG oracle: postgres/src/backend/utils/adt/varlena.c text_overlay
 // (~line 1167) and bytea_overlay (~line 3221) — same algorithm/errors.
 func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
@@ -17930,13 +17919,14 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 
 	// bytea_overlay (varlena.c) slices BYTES and returns bytea — same split
 	// as evalSubstr's text/bytea Kind branch above. M0134-0070.
-	mkResult := NewStringDatum
+	mkResult, size, offset := NewStringDatum, utf8.RuneCountInString, charOffset
 	if src.Kind == KindBytes {
 		mkResult = func(v string) Datum { return NewBytesDatum([]byte(v)) }
+		size, offset = func(v string) int { return len(v) }, byteOffset
 	}
 
-	s := src.StringValue()
-	r := repl.StringValue()
+	s := coerceBpcharArgDatum(x.Args[0], src).StringValue()
+	r := coerceBpcharArgDatum(x.Args[1], repl).StringValue()
 	sp := startArg.Int
 	if sp <= 0 {
 		// text_overlay/bytea_overlay: sp<=0 raises this exact wording under
@@ -17946,7 +17936,7 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		return Datum{}, &ExecError{Code: "22011", Message: "negative substring length not allowed"}
 	}
 
-	sl := int64(len(r))
+	sl := int64(size(r))
 	if len(x.Args) == 4 {
 		cntArg, err := evalExprSlot(x.Args[3], slot, ctx)
 		if err != nil {
@@ -17961,25 +17951,13 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		sl = cntArg.Int
 	}
 
+	if sp+sl != int64(int32(sp+sl)) {
+		return Datum{}, &ExecError{Code: "22003", Message: "integer out of range"}
+	}
+
 	// result = substring(s, 1, sp-1) + r + substring(s, sp+sl, <rest>).
 	// Mirrors text_overlay's two text_substring calls (varlena.c).
-	part1End := int(sp) - 1
-	if part1End > len(s) {
-		part1End = len(s)
-	}
-	part1 := s[:part1End]
-
-	tailStart := sp + sl
-	if tailStart < 1 {
-		tailStart = 1
-	}
-	tailIdx := int(tailStart) - 1
-	var part2 string
-	if tailIdx < len(s) {
-		part2 = s[tailIdx:]
-	}
-
-	return mkResult(part1 + r + part2), nil
+	return mkResult(s[:offset(s, sp-1)] + r + s[offset(s, max(sp+sl-1, 0)):]), nil
 }
 
 // evalFloat8Timestamptz is to_timestamp(double precision), PG's
@@ -18567,10 +18545,10 @@ func applyPgFormatFull(fmtStr string, args []Datum) (string, error) {
 // padString pads s to at least minWidth characters. If leftAlign, spaces are
 // added on the right; otherwise on the left.
 func padString(s string, minWidth int, leftAlign bool) string {
-	if minWidth <= 0 || len(s) >= minWidth {
+	if minWidth <= 0 || utf8.RuneCountInString(s) >= minWidth {
 		return s
 	}
-	pad := strings.Repeat(" ", minWidth-len(s))
+	pad := strings.Repeat(" ", minWidth-utf8.RuneCountInString(s))
 	if leftAlign {
 		return s + pad
 	}

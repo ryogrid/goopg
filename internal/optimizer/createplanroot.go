@@ -159,9 +159,22 @@ func createPlanAtSearchRootRange(p *Path, base, width int, fill func(int) (Schem
 		// subtree whether or not a Project was needed. In the identity case
 		// its map would come out the identity too and the skip would look
 		// optional — but only for the shapes where it does.
+		if leaf, ok := n.(*Project); ok && p.Kind == PathPrebuilt {
+			leaf.ownNames = !keepsNames(leaf)
+		}
 		return stampSearchPathkeys(markSearchedTree(n), p, base)
 	}
 	return stampSearchPathkeys(markSearchedTree(projectToBindingOrder(n, m, fills)), p, base)
+}
+
+// keepsNames says that the columns of p have the names of those it selects.
+func keepsNames(p *Project) bool {
+	for i, t := range p.Targets {
+		if c, ok := t.(*ColumnRef); ok && c.Name != "" && c.Name != p.schema[i].Name {
+			return false
+		}
+	}
+	return true
 }
 
 // stampSearchPathkeys records, on the published root, the ordering the WINNING
@@ -531,7 +544,7 @@ func assertBoundaryProjectionIntact(p *Project) {
 			panic(fmt.Sprintf("createPlan: search-boundary projection target %d says %q (source %d) but addresses child column %d, which is %q (source %d); a pass after the boundary permuted the coordinate map itself — see remapTopProjection's searched-subtree guard (bushy.go)",
 				i, cr.Name, cr.SourceTableIdx, cr.Index, got.Name, got.SourceTableIdx))
 		}
-		if i < len(out) && out[i].Name != cr.Name {
+		if i < len(out) && out[i].Name != cr.Name && !p.ownNames {
 			panic(fmt.Sprintf("createPlan: search-boundary projection publishes %q at output column %d but its target there is %q; the schema and the target list were permuted apart",
 				out[i].Name, i, cr.Name))
 		}

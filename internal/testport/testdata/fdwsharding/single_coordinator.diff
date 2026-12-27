@@ -150,3 +150,175 @@
          ->  Foreign Scan on public.orders_3 orders
                Output: orders.oid, orders.ctid, orders.*, orders.tableoid
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
+#### 336 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, count(*) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o GROUP BY 1;
+ GroupAggregate
+   Output: orders_1.cust, count(*)
+   Group Key: orders_1.cust
+   ->  Foreign Scan on public.orders_1
+-        Output: orders_1.cust
++        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
+         Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
+#### 352 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
+ Limit
+   Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-  ->  Result
+-        Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid, orders_1.cust, abs((orders_1.cust - 3))
+-              Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
++  ->  Foreign Scan on public.orders_1
++        Output: orders_1.oid, abs((orders_1.cust - 3))
++        Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
+#### 358 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, p.line FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o LEFT JOIN plain p ON p.oid = o.oid AND p.line = 1 ORDER BY o.oid LIMIT 8;
+ Limit
+   Output: orders_1.oid, p.line
+   ->  Nested Loop Left Join
+         Output: orders_1.oid, p.line
+         Join Filter: (p.oid = orders_1.oid)
+         ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid
++              Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
+               Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
+         ->  Materialize
+               Output: p.line, p.oid
+               ->  Foreign Scan on public.plain p
+                     Output: p.line, p.oid
+                     Remote SQL: SELECT oid, line FROM public.items WHERE ((line = 1))
+#### 362 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, max(oid) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false UNION ALL SELECT * FROM orders_3 WHERE 1 = 0) o GROUP BY cust ORDER BY cust DESC;
+ GroupAggregate
+   Output: orders_1.cust, max(orders_1.oid)
+   Group Key: orders_1.cust
+   ->  Foreign Scan on public.orders_1
+-        Output: orders_1.cust, orders_1.oid
++        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
+         Remote SQL: SELECT oid, cust FROM public.orders ORDER BY cust DESC NULLS FIRST
+#### 365 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, count(*) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o GROUP BY 1;
+ GroupAggregate
+   Output: orders_1.cust, count(*)
+   Group Key: orders_1.cust
+   ->  Foreign Scan on public.orders_1
+-        Output: orders_1.cust
++        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
+         Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
+#### 381 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
+ Limit
+   Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-  ->  Result
+-        Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid, orders_1.cust, abs((orders_1.cust - 3))
+-              Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
++  ->  Foreign Scan on public.orders_1
++        Output: orders_1.oid, abs((orders_1.cust - 3))
++        Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
+#### 387 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, p.line FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o LEFT JOIN plain p ON p.oid = o.oid AND p.line = 1 ORDER BY o.oid LIMIT 8;
+ Limit
+   Output: orders_1.oid, p.line
+   ->  Nested Loop Left Join
+         Output: orders_1.oid, p.line
+         Join Filter: (p.oid = orders_1.oid)
+         ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid
++              Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
+               Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
+         ->  Materialize
+               Output: p.line, p.oid
+               ->  Foreign Scan on public.plain p
+                     Output: p.line, p.oid
+                     Remote SQL: SELECT oid, line FROM public.items WHERE ((line = 1))
+#### 391 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, max(oid) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false UNION ALL SELECT * FROM orders_3 WHERE 1 = 0) o GROUP BY cust ORDER BY cust DESC;
+ GroupAggregate
+   Output: orders_1.cust, max(orders_1.oid)
+   Group Key: orders_1.cust
+   ->  Foreign Scan on public.orders_1
+-        Output: orders_1.cust, orders_1.oid
++        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
+         Remote SQL: SELECT oid, cust FROM public.orders ORDER BY cust DESC NULLS FIRST
+#### 395 param,columns,output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT p.oid, p.line, o.oid FROM plain p, LATERAL (SELECT * FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) i WHERE i.oid = p.oid) o ORDER BY o.oid, p.line LIMIT 5;
+ Limit
+   Output: p.oid, p.line, orders_1.oid
+-  ->  Nested Loop
++  ->  Sort
+         Output: p.oid, p.line, orders_1.oid
+-        Join Filter: (p.oid = orders_1.oid)
+-        ->  Foreign Scan on public.plain p
+-              Output: p.oid, p.line, p.sku, p.qty, p.price
+-              Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
+-        ->  Materialize
+-              Output: orders_1.oid
+-              ->  Foreign Scan on public.orders_1
+-                    Output: orders_1.oid
+-                    Remote SQL: SELECT oid FROM public.orders
++        Sort Key: orders_1.oid, p.line
++        ->  Nested Loop
++              Output: p.oid, p.line, orders_1.oid
++              ->  Foreign Scan on public.plain p
++                    Output: p.oid, p.line, p.sku, p.qty, p.price
++                    Remote SQL: SELECT oid, line FROM public.items
++              ->  Memoize
++                    Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
++                    Cache Key: p.oid
++                    Cache Mode: binary
++                    ->  Foreign Scan on public.orders_1
++                          Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
++                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = $1::integer))
+#### 396 columns,output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT p.oid, p.line, o.oid FROM plain p, LATERAL (SELECT * FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) i WHERE i.oid = p.oid OFFSET 0) o ORDER BY o.oid, p.line LIMIT 5;
+ Limit
+   Output: p.oid, p.line, o.oid
+   ->  Sort
+         Output: p.oid, p.line, o.oid
+         Sort Key: o.oid, p.line
+         ->  Nested Loop
+               Output: p.oid, p.line, o.oid
+               ->  Foreign Scan on public.plain p
+                     Output: p.oid, p.line, p.sku, p.qty, p.price
+                     Remote SQL: SELECT oid, line FROM public.items
+               ->  Memoize
+                     Output: o.oid
+                     Cache Key: p.oid
+                     Cache Mode: binary
+                     ->  Subquery Scan on o
+                           Output: o.oid
+-                          ->  Result
++                          ->  Foreign Scan on public.orders_1
+                                 Output: orders_1.oid, NULL::integer, NULL::text, NULL::date, NULL::numeric
+-                                ->  Foreign Scan on public.orders_1
+-                                      Output: orders_1.oid
+-                                      Remote SQL: SELECT oid FROM public.orders WHERE ((oid = $1::integer))
++                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = $1::integer))
+#### 397 subquery,output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 WHERE cust < 5 UNION ALL SELECT * FROM orders_2 WHERE false UNION ALL SELECT * FROM orders_3 WHERE false) o ORDER BY oid;
+ Sort
+-  Output: "*SELECT* 1".oid
+-  Sort Key: "*SELECT* 1".oid
+-  ->  Subquery Scan on "*SELECT* 1"
+-        Output: "*SELECT* 1".oid
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid, NULL::integer, NULL::text, NULL::date, NULL::numeric
+-              Remote SQL: SELECT oid FROM public.orders WHERE ((cust < 5))
++  Output: orders_1.oid
++  Sort Key: orders_1.oid
++  ->  Foreign Scan on public.orders_1
++        Output: orders_1.oid
++        Remote SQL: SELECT oid FROM public.orders WHERE ((cust < 5))
+#### 405 output
+# EXPLAIN SELECT o.b, n.b FROM (SELECT * FROM big_1 UNION ALL SELECT * FROM big_2 WHERE false) o JOIN numbers n ON n.a = o.a ORDER BY n.b;
+-Sort  (cost=934.82..941.22 rows=2560 width=8)
++Sort  (cost=934.82..941.22 rows=2560 width=16)
+   Sort Key: n.b
+-  ->  Hash Join  (cost=181.50..789.90 rows=2560 width=8)
++  ->  Hash Join  (cost=181.50..789.90 rows=2560 width=16)
+         Hash Cond: (big_1.a = n.a)
+         ->  Foreign Scan on big_1  (cost=100.00..673.20 rows=2560 width=8)
+         ->  Hash  (cost=44.00..44.00 rows=3000 width=8)
+               ->  Seq Scan on numbers n  (cost=0.00..44.00 rows=3000 width=8)

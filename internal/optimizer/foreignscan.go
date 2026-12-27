@@ -134,6 +134,8 @@ type ForeignScan struct {
 	member, renamed bool
 	// alone marks the only member that is left of a UNION ALL (isMember).
 	alone bool
+	// onlyMember says so of a simple member, which is_safe_append_member accepts.
+	onlyMember bool
 	// parentName is the name of that parent in the query.
 	parentName string
 	// ownColumns are the columns that the parent does not have: its star does not
