@@ -2392,7 +2392,7 @@ lock_rel_list:
 	| lock_rel_list ',' lock_rel        { $$ = box(append(val($1), *$3)) }
 
 lock_rel:
-		opt_ONLY_kw qualified_name      { n := objectNameFromQn($2); $$ = box(NewLockTableRelation(n.Schema, n.Name, $1)) }
+		vacuum_relation                 { t := $1.(*vacTarget); $$ = box(NewLockTableRelation(t.name.Schema, t.name.Name, t.only)) }
 
 opt_lock_mode:
 		/* empty */                     { $$ = "AccessExclusiveLock" }
