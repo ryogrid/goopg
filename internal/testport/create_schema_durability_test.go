@@ -25,6 +25,7 @@ package testport
 // Design doc: docs/design/0110-0012-create-schema-wal-durability.md.
 
 import (
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -1221,14 +1222,23 @@ func TestPort_TablespaceSurvivesRestart(t *testing.T) {
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
-	// allow_in_place_tablespaces is a per-session GUC (BootVal off); keep the
-	// SET in the same simple-query batch as the CREATEs so it applies.
-	if err := runSQLSimple(t, c,
-		"SET allow_in_place_tablespaces = on;"+
-			"CREATE TABLESPACE b41_ts LOCATION '';"+
-			"CREATE TABLESPACE b41_gone LOCATION '';"+
-			"DROP TABLESPACE b41_gone"); err != nil {
-		t.Fatalf("create/drop tablespace: %v", err)
+	// One session for the setting, and a message for each statement: CREATE
+	// TABLESPACE cannot run in the implicit block of several.
+	db, err := sql.Open("postgres", c.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"SET allow_in_place_tablespaces = on",
+		"CREATE TABLESPACE b41_ts LOCATION ''",
+		"CREATE TABLESPACE b41_gone LOCATION ''",
+		"DROP TABLESPACE b41_gone",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
 	}
 
 	if err := c.Stop(cluster.ShutdownFast); err != nil {
