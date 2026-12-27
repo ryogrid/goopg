@@ -905,7 +905,7 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 	// those preconditions are tested here first. A scan qual's numeric
 	// or integer comparison then skips two calls that each copy four
 	// Datums: about 9% of a filtered TPC-DS store_sales scan.
-	if op == parser.OpConcat {
+	if op == parser.OpConcat && n.payload[16]&(32|64|128) == 0 { // an element of an array keeps its padding
 		left, right = concatOperandsAsText(op, left, right, lbp, rbp)
 	}
 	if lbp > 0 || rbp > 0 {

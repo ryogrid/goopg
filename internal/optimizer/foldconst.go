@@ -311,6 +311,25 @@ func IsConst(e Expr) bool {
 	return ok
 }
 
+// checkLiterals reads the literals of an expression that is not planned: an invalid one is
+// an error of the statement all the same.
+func checkLiterals(e Expr, cat catalog.Catalog) (retErr error) {
+	if e == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fe, ok := r.(foldEvalPanic)
+			if !ok {
+				panic(r)
+			}
+			retErr = fe.err
+		}
+	}()
+	(&folder{cat: cat}).readLiterals(e)
+	return nil
+}
+
 // foldValue is foldQualConstants for an expression that is no condition.
 func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 	defer func() {

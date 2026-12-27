@@ -18061,6 +18061,7 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 	if err != nil || nBlocks == 0 {
 		return
 	}
+	deleted := false
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
 		pinned, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -18090,27 +18091,18 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				countCatalogChange(ctx, rel, recordRelDelete)
 				// No HEAP_XMAX_COMMITTED yet: PostgreSQL trusts hint bits, and
 				// would not see the row of a DROP that was rolled back.
-				// M0146-0063b: a deleted row leaves the page not all-visible.
-				if ctx.VM != nil {
-					ctx.VM.ClearBlock(rel, blk)
+				// The record has the xid: decoding sees a transaction that only drops.
+				if err := markHeapDeleteDirtyAndClearVM(ctx, pinned, rel, blk, lineNo, xmax, nil); err != nil {
+					ctx.Pool.MarkDirtyForceFPI(pinned)
 				}
-				// Use MarkDirtyForceFPI to emit a fresh full-page image of
-				// the post-stamp page. This overrides any stale FPI that
-				// was captured before the row existed (e.g. the mirror
-				// pg_class FPI taken at CREATE TABLE time for DBOid=5
-				// does not contain the index row added later). Without
-				// a fresh FPI, WAL replay would restore the pre-index
-				// state and the subsequent xmax stamp (if WAL-logged)
-				// would reference an invalid slot. Catalog xmax stamps
-				// survive crash recovery via the DDL WAL replay path
-				// (replayDatabaseDDLRecords / replayIndexDDLRecords);
-				// the FPI here is only needed for the heap-based catalog
-				// loader (loadUserTablesFromHeap / loadUserIndexesFromHeap).
-				ctx.Pool.MarkDirtyForceFPI(pinned)
+				deleted = true
 			}
 		}
 		pinned.Unlock()
 		ctx.Pool.Unpin(pinned)
+	}
+	if deleted {
+		logLogicalCatalogChange(ctx, rel)
 	}
 }
 

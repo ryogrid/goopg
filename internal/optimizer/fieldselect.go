@@ -161,6 +161,9 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 			Message: fmt.Sprintf("column %q not found in data type %s", field, typ.Name)}
 	}
 	ft := fields[idx].typ
+	if typmod := encodeTypmod(ft.Name, ft.Args); typmod != 0 {
+		ft.Name = elemWithTypmod(ft.Name, typmod) // without its length, char(3) is the type of one byte
+	}
 	if ft.RowTypeOID != 0 { // a FuncCall has only a name, that can need the schema
 		ft.Name = parsefunc.NewCatalog(ctx.cat).GoopgTypeName(ft.RowTypeOID)
 	}
@@ -170,8 +173,11 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 	if c, isCast := arg.(*CastExpr); isCast {
 		if elems, ok := anonymousRowElems(c.Operand); ok && idx < len(elems) {
 			el := elems[idx]
+			if ft.IsArray && len(ft.Args) > 0 {
+				return castArrayTypmod(ctx.cat, x.Pos(), el, ft.Name, encodeTypmod(ft.Name, ft.Args))
+			}
 			return &CastExpr{pos: x.Pos(), Operand: el, TargetType: typeNameWithArray(ft),
-				SourceType: exprType(el).Name}, nil
+				SourceType: exprType(el).Name, Typmod: encodeTypmod(ft.Name, ft.Args)}, nil
 		}
 	}
 

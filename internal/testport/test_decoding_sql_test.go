@@ -51,8 +51,11 @@ func TestPort_TestDecodingSQLMatchesPG(t *testing.T) {
 		n.SafePSQL("postgres", `DELETE FROM te WHERE x = 1`)
 		n.SafePSQL("postgres", `ALTER TABLE te DROP COLUMN v`)
 		n.SafePSQL("postgres", `INSERT INTO te VALUES ('{a}', 3)`)
-		// goopg does not decode the transaction of a DROP alone, which has no changes.
-		n.SafePSQL("postgres", `BEGIN; INSERT INTO "Mixed Case" VALUES (8, 'x'); DROP TABLE te; DROP TYPE en; COMMIT`)
+		// A transaction that only drops has a BEGIN and a COMMIT without changes.
+		n.SafePSQL("postgres", `BEGIN; INSERT INTO "Mixed Case" VALUES (8, 'x'); DROP TABLE te; COMMIT`)
+		n.SafePSQL("postgres", `DROP TYPE en`)
+		n.SafePSQL("postgres", `DROP TABLE empty_xact`)
+		n.SafePSQL("postgres", `CREATE VIEW vw AS SELECT 1; DROP VIEW vw`)
 
 		var out []string
 		peek := func(opts string) {
