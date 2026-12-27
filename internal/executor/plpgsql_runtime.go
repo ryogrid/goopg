@@ -2964,6 +2964,39 @@ func mixesFloat(op parser.OpCode, l, r optimizer.Expr) bool {
 	return false
 }
 
+// needsCommonType says that the values, of which an expression returns one, have different
+// types, so that select_common_type casts some of them. The integers are one type here.
+func needsCommonType(values []optimizer.Expr) bool {
+	first, literal := "", false
+	for _, v := range values {
+		switch c := v.(type) {
+		case nil, *optimizer.NullConst:
+			continue
+		case *optimizer.StringConst:
+			if !c.BitString {
+				literal = true
+				continue
+			}
+		}
+		t := optimizer.ExprType(v)
+		name := t.Name
+		switch name {
+		case "", optimizer.UnknownTypeName:
+			return true
+		case "int2", "int4", "int8", "smallint", "integer", "bigint":
+			name = "int8"
+		}
+		if t.IsArray {
+			name += "[]"
+		}
+		if first != "" && first != name {
+			return true
+		}
+		first = name
+	}
+	return literal && first != "" && first != "text" && first != "varchar"
+}
+
 func canonicalNumberType(name string) string {
 	switch name {
 	case "real":
@@ -3579,6 +3612,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.NumericConst:
 		return &optimizer.NumericConst{Value: x.Value}, nil
 	case *parser.StringConst:
+		if x.BitString {
+			return &optimizer.StringConst{Value: x.Value, BitString: true, Type: catalog.Type{Name: "bit"}}, nil
+		}
 		return &optimizer.StringConst{Value: x.Value}, nil
 	case *parser.TypedStringLit:
 		return &optimizer.TypedStringLit{Type: x.Type, Value: x.Value}, nil
@@ -3625,6 +3661,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, err
 			}
 			out.Else = els
+		}
+		results := []optimizer.Expr{out.Else}
+		for _, w := range out.Whens {
+			results = append(results, w.Then)
+		}
+		if needsCommonType(results) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner casts the results to their common type"})
 		}
 		return out, nil
 	case *parser.InExpr:
@@ -3842,7 +3885,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
-		if heldAsText(op) {
+		if t := optimizer.ExprType(op).Name; heldAsText(op) || t == "inet" || t == "cidr" {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner knows the operators of this type"})
 		}
 		return &optimizer.UnaryOp{Op: x.Op, Operand: op}, nil
@@ -3872,6 +3915,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		e := optimizer.NewArithmetic(x.Op, left, right)
+		if t := optimizer.ExprType(left); isJSONArrow(x.Op) && t.Name != "json" && t.Name != "jsonb" {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a jsonb scalar has an element, a json one does not"})
+		}
 		return e, planErrorAsExec(optimizer.SetInputCollation(e, x, frame.cat))
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
@@ -3938,6 +3984,12 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if frame.cat != nil && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") &&
 			(catalog.BuiltinProcReturnsSet(x.Name.Name) || optimizer.IsBuiltinSRF(x.Name.Name)) { // or one record, which only a plan has
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: setInScalarContext})
+		}
+		switch strings.ToLower(x.Name.String()) {
+		case "coalesce", "greatest", "least", "nullif":
+			if needsCommonType(args) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner casts the arguments to their common type"})
+			}
 		}
 		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
 		// A char(n) argument may need the cast to text, which drops its padding.
@@ -4064,7 +4116,9 @@ func (f *plpgsqlFrame) lowerArgument(e parser.Expr) (optimizer.Expr, error) {
 	case *parser.StringConst, *parser.NullConst:
 		switch c := le.(type) {
 		case *optimizer.StringConst:
-			c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
+			if !c.BitString {
+				c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
+			}
 		case *optimizer.NullConst:
 			c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
 		}
