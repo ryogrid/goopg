@@ -3460,6 +3460,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.CaseExpr:
 		out := &optimizer.CaseExpr{}
 		if x.Operand != nil {
+			if frame.overloaded(parser.OpEq) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+			}
 			op, err := lowerPLpgSQLExpr(x.Operand, frame)
 			if err != nil {
 				return nil, err
@@ -3494,6 +3497,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		if x.AllOp || x.NotEqualAny || x.AnyOp != 0 && x.AnyOp != parser.OpEq {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "ANY and ALL are not supported in PL/pgSQL expressions in v0"})
+		}
+		code := parser.OpEq
+		if x.Negated {
+			code = parser.OpNe
+		}
+		if frame.overloaded(code) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
 		}
 		op, err := lowerPLpgSQLExpr(x.Operand, frame)
 		if err != nil {
@@ -3804,6 +3814,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return &optimizer.IsNullExpr{Operand: op, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if frame.overloaded(parser.OpEq) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		// IS [NOT] DISTINCT FROM in PL/pgSQL expressions.
 		left, err := lowerPLpgSQLExpr(x.Left, frame)
 		if err != nil {

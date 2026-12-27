@@ -34,6 +34,19 @@ func operatorOf(e parser.Expr) (name parser.OperatorName, args []parser.Expr) {
 		if x.Op != parser.OpNot {
 			return parser.OperatorName{Name: x.Op.String()}, []parser.Expr{x.Operand}
 		}
+	case *parser.InExpr:
+		if x.Subquery != nil || !x.Quantified && !x.AllOp || len(x.List) == 0 {
+			break
+		}
+		name = parser.OperatorName{Name: optimizer.QuantifiedName(x), Quantifier: "ANY"}
+		if x.AllOp {
+			name.Quantifier = "ALL"
+		}
+		array := x.List[0]
+		if x.SplicedArray {
+			array = parser.NewArrayConstructorExpr(0, x.List)
+		}
+		return name, []parser.Expr{x.Operand, array}
 	}
 	return parser.OperatorName{}, nil
 }

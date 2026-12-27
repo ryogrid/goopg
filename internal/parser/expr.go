@@ -335,6 +335,8 @@ type InExpr struct {
 	// array-operand check of M0122-0015f — `op ANY (non-array-expr)` is
 	// 42809 — skips these. Only set with the splicing sites.
 	SplicedArray bool
+	// PgCatalog: see BinaryOp.
+	PgCatalog bool `dump:"-"`
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -600,6 +602,8 @@ type BinaryOp struct {
 	Op    OpCode
 	Left  Expr
 	Right Expr
+	// PgCatalog marks OPERATOR(pg_catalog.op), which no operator of a user can be.
+	PgCatalog bool `dump:"-"`
 }
 
 func (e *BinaryOp) Pos() int { return e.pos }
