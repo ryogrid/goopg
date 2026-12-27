@@ -3859,13 +3859,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 // `Limit(LockRows(Project(child)))`, so the row lock claims rows in the LIMIT's
 // order and stops after LIMIT (+OFFSET) rows (PG plans `Limit → LockRows →
 // Sort`): a row that is skipped, or that a concurrent update removed from the
-// result, does not count. The
-// LIMIT/OFFSET expressions are duplicated onto the LockRows (LimitCount /
-// OffsetCount) so the executor can cap its drain. Returns the new top node, or
+// result, does not count. Returns the new top node, or
 // nil when no lift applies (caller falls back to the default LockRows wrap):
 //   - the top node is not a Project directly wrapping a Limit, or
-//   - the Limit uses WITH TIES (its emission count is data-dependent and can
-//     exceed LIMIT, which the fixed drain cap cannot model).
+//   - the Limit uses WITH TIES (it compares the sort keys, which the Project
+//     may have dropped).
 func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) Node {
 	proj, ok := out.(*Project)
 	if !ok {
@@ -3883,8 +3881,6 @@ func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) N
 		pos:         pos,
 		Child:       out,
 		Locks:       locks,
-		LimitCount:  lim.Limit,
-		OffsetCount: lim.Offset,
 		NumCtidCols: numCtid,
 	}
 	lim.Child = lock
@@ -4463,9 +4459,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) bool {
 			// M0146-0010: transparent — no exprs of its own to rebase.
 			return walk(v.Child)
 		case *LockRows:
-			cm := walk(v.Child)
-			rebaseExprRefsSeen(v.LimitCount, cm, seen)
-			rebaseExprRefsSeen(v.OffsetCount, cm, seen)
+			walk(v.Child)
 			return identityRemap(oldLen)
 		case *Result:
 			var cm []int

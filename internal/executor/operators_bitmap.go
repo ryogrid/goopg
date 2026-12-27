@@ -921,7 +921,7 @@ func (o *bitmapHeapScanOp) finishTuple(v *visibleTuple) (TupleSlot, error) {
 //     row through the plan tree to lockRowsOp's CtidResno read.
 //  2. slot side-channel: hasCTID/ctidBlock/ctidOff on the emitted slot —
 //     the same stamp seqScanOp applies (M0097-0038), consumed by
-//     drainAndStamp's ms.hasCTID fallback for shapes the column path
+//     nextLocked's ms.hasCTID fallback for shapes the column path
 //     cannot cover (self-joins skip injection).
 func (o *bitmapHeapScanOp) emitRow(block storage.BlockNumber, offset uint16) TupleSlot {
 	// A parent that consumes each row before its next Next() and keeps

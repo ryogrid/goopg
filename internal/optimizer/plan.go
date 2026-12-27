@@ -3603,15 +3603,6 @@ type LockRows struct {
 	Child Node
 	Locks []LockedRel
 
-	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions of the
-	// Limit directly above (liftLimitAboveLockRows). PG plans
-	// `Limit → LockRows → Sort` so the row lock claims rows in the LIMIT's
-	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows. The executor evaluates these
-	// at Open to cap drainAndStamp at LIMIT+OFFSET locked rows. nil when no
-	// Limit was lifted (unbounded drain). M0118-0003.
-	LimitCount  Expr
-	OffsetCount Expr
-
 	// NumCtidCols is the number of resjunk ctid columns appended to the
 	// child's output (one per locked relation with a wired CtidResno).
 	// Output() strips these trailing columns so callers see only the

@@ -388,13 +388,6 @@ func nodeOwnExprs(n Node) []Expr {
 			}
 			exprs = append(exprs, t.OnConflict.ArbiterExprs...)
 		}
-	case *LockRows:
-		if t.LimitCount != nil {
-			exprs = append(exprs, t.LimitCount)
-		}
-		if t.OffsetCount != nil {
-			exprs = append(exprs, t.OffsetCount)
-		}
 	case *ProjectSet:
 		exprs = append(exprs, t.OtherExprs...)
 		for _, uc := range t.UnnestCols {

@@ -331,8 +331,8 @@ func deformBoundBelow(parent optimizer.Node, incoming int) int {
 		// filterPred (EPQ recheck) is extracted from the child Filter's
 		// own predicate at Open, already folded while descending through
 		// that Filter in the same coordinates — nothing extra to fold
-		// here beyond the lifted LIMIT/OFFSET expressions.
-		return deformFoldRefs(incoming, p.LimitCount, p.OffsetCount)
+		// here.
+		return incoming
 	case *optimizer.Result:
 		bound := deformFoldRefs(incoming, p.Targets...)
 		return deformFoldRefs(bound, p.OneTimeFilter)

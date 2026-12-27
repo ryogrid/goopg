@@ -9941,7 +9941,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		// gate, ch.07 M13). Non-correlated sublinks cache regardless —
 		// upstream's InitPlan is evaluated once per statement even when
 		// volatile (see subplan.go).
-		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 		// Only param-lowered keys are scope-independent (Stage 10);
 		// everything else lives in the scoped store with the
 		// historical clear-on-depth-change guard.
@@ -9975,7 +9975,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			defer pop()
 			defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return nil, err
 			}
@@ -10001,7 +10001,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			return out, nil
 		}
-		op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+		op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 		if err != nil {
 			return nil, err
 		}
@@ -10156,10 +10156,8 @@ func existsWithScope(x *optimizer.ExistsExpr, slot SlotView, ctx *Context, lower
 func existsImpl(x *optimizer.ExistsExpr, ctx *Context) (Datum, error) {
 	// Stage 9 (D4.2): the inner plan is built once per statement and
 	// re-run via its handle; only the legacy path (kill switch off)
-	// re-instantiates per call. The lockRowsOp maxDrain=1 EXISTS
-	// optimisation (M0100-0005) is applied at handle build inside
-	// acquireSubPlanOp.
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, true)
+	// re-instantiates per call.
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -10239,7 +10237,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum
 	// Correlated results may be served from the cache only when the
 	// inner plan is volatility/LockRows-free (Stage 9 gate, ch.07 M13);
 	// non-correlated results follow InitPlan semantics and always cache.
-	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 	// Stage 10: lowered keys are scope-independent; the rest keep the
 	// clear-on-depth-change guard (see Context field comment).
 	scoped := !lowered
@@ -10291,7 +10289,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// handle serves this, classified rescanReOpen (the retired
 		// CorrSubqOps registry had the same lifecycle; M0147-0036).
 		if planIsIndexScanBased(x.Plan) {
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -10304,7 +10302,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// statement, so it is a result cache — gated on cacheability
 		// (volatile projections must re-execute per row, ch.07 M13).
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
-			subPlanResultCacheable(ctx, x, x.Plan, false) {
+			subPlanResultCacheable(ctx, x, x.Plan) {
 			if ctx.CorrSubqHashMaps == nil {
 				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
@@ -10322,7 +10320,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 				// just uncached.
 				reserved, fits := ctx.corrSubqHashMapReserve(info.scan)
 				if !fits {
-					op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+					op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 					if err != nil {
 						return Datum{}, err
 					}
@@ -10366,7 +10364,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		}
 	}
 
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}

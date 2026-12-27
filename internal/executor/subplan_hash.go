@@ -239,7 +239,7 @@ func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, t catal
 		// the hash must not weaken re-execution correctness under
 		// eviction.) Cached as the unhashable sentinel so the
 		// volatility walk runs once, not per outer row.
-		if !subPlanResultCacheable(ctx, x, x.Plan, false) {
+		if !subPlanResultCacheable(ctx, x, x.Plan) {
 			h = &subPlanHash{family: hashFamNone}
 		} else {
 			if operand.Kind == KindBytes {
@@ -380,10 +380,10 @@ func subPlanRowHashSize(key string, h *subPlanRowHash) int64 {
 // Volatile or LockRows-bearing inners return the unusable sentinel instead
 // of a set, for the reason evalInHashProbe records on its own sentinel.
 func materializeSubPlanRowHash(x *optimizer.InExpr, width int, ctx *Context) (*subPlanRowHash, error) {
-	if !subPlanResultCacheable(ctx, x, x.Plan, false) {
+	if !subPlanResultCacheable(ctx, x, x.Plan) {
 		return &subPlanRowHash{width: width, unusable: true}, nil
 	}
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return nil, err
 	}

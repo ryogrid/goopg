@@ -2056,7 +2056,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 		// consumed by the parent or had their arena Datums
 		// promoted to owned []byte via slot.Materialize() at the
 		// retention boundary (sortOp.Open / windowOp.Open /
-		// lockRowsOp.drainAndStamp / executor.Run; aggregateOp's
+		// lockRowsOp.nextLocked / executor.Run; aggregateOp's
 		// targeted MaterializeArena in evalGroupKey + applyAgg).
 		// Reset rewinds chunk len to 0 but keeps capacity, so the
 		// next page's decode reuses the same backing bytes — no
