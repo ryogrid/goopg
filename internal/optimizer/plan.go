@@ -2606,6 +2606,9 @@ type Project struct {
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
+	// ownNames is set on a leaf that is a search root as it stands: its names are
+	// those of a derived table, not of the search's coordinate map.
+	ownNames bool
 	// rowCopy: the junk columns are a copy of the row (copyRows).
 	rowCopy bool
 	// OwnNulls marks the select list of a derived table that shows NULLs of an

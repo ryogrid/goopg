@@ -521,6 +521,21 @@ connection that turned out to be dead, are waited for one after the other.
 START TRANSACTION and at `SET`; the text of a refusal; a changed mapping; the check of the password before any packet; a panic; connections of an earlier statement or a subtransaction; a refused START TRANSACTION or SAVEPOINT; a connection that dies at the abort. `TestPort_PostgresFdwConnects` runs statements over four servers, of which some refuse or have no
 mapping or no table, with and without remote estimates, on goopg and on PostgreSQL: the same error, the same connections left, and no packet to the servers of pruned partitions; also below savepoints and for cursors.
 
+## 10c. One member of a UNION ALL left (S-14)
+
+PostgreSQL gives each member of a simple UNION ALL the pathkeys of the query (`set_append_rel_pathlist`) and removes an Append over one child, so
+`SELECT ... FROM (SELECT * FROM t1 UNION ALL SELECT * FROM t2 WHERE false) o ORDER BY x` lets the server of `t1` sort. goopg plans the member before the
+order is known. The query above therefore plans the scan again with its own pathkeys (`addOnlyMemberPaths`) and adds the sorted paths to the relation; the
+costs decide.
+
+- Only simple members (`is_safe_append_member`: a plain table and its columns). One with expressions or a WHERE of its own keeps its local Sort, as in
+  PostgreSQL. Conditions of the query above are sent.
+- Both paths cost what the scan costs, since PostgreSQL gives an Append over one child the cost of the child.
+- Not done: ORDER BY of the set operation itself (`SELECT ... UNION ALL SELECT ... WHERE false ORDER BY x`) sorts here, where PostgreSQL's
+  `flatten_simple_union_all` lets the server sort; and with `use_remote_estimate` the orders of merge joins are not asked for.
+- Such a member is not joined with other tables on its server, because PostgreSQL does not do it: the member is not a base relation of the query.
+- The names of the columns are those of the UNION ALL, and the order is given in them; the server gets those of the member.
+
 ## 11. goopg as a shard (S-14)
 
 A coordinator reads a shard with `DECLARE`, then `FETCH` 100 or more rows at a time. Only the FETCH is asynchronous, so what a shard does at DECLARE
