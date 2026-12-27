@@ -434,8 +434,8 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 		return 0
 	}
 	col := findColumnByName(tbl, colName)
-	if col == nil {
-		return 0
+	if col == nil || col.Type.Class != 0 {
+		return 0 // a type of the user is not collatable
 	}
 	typOID := catalog.TypeNameToOID(col.Type.Name)
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
@@ -684,11 +684,12 @@ func pgClassRelhasindex(cat catalog.Catalog, tbl *catalog.Table) bool {
 	if len(idxs) == 0 {
 		return false
 	}
+	im, _ := underlyingInMemory(cat)
 	for _, idx := range idxs {
 		if idx == nil {
 			return false
 		}
-		if _, err := buildPGIndexKeyDesc(idx); err != nil {
+		if _, inPGOrder, err := describeIndexKeys(im, idx); err != nil || !inPGOrder || strings.EqualFold(idx.Method, "hash") {
 			return false
 		}
 	}
@@ -1032,7 +1033,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// Enum OIDs are dynamic, so userTypeAttrsForOID can't case on them.
 		// Mirror buildUserPGTypeRowForEnum's pg_type shape: a 4-byte,
 		// int-aligned, plain-storage, non-collatable value (like oid).
-		attrs = userTypeAttrs{TypLen: 4, TypByVal: false, TypAlign: 'i', TypStorage: 'p'}
+		attrs = enumTypeAttrs
 	case enumArrayOID != 0:
 		// An enum's array type is a standard varlena array: -1 length,
 		// int-aligned (matching the 4-byte enum element), extended storage.
@@ -1180,8 +1181,14 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// exactly as upstream declines to store a missing value it cannot compute.
 	attHasMissing := false
 	attMissingValDatum := NullDatum
-	if mv, ok := col.MissingValue.(Datum); ok && !mv.IsNull() {
-		if blob, err := pgSingletonArrayBytes(typOID, col.Type, mv); err == nil {
+	switch mv := col.MissingValue.(type) {
+	case storedMissing:
+		attHasMissing, attMissingValDatum = true, NewBytesDatum(singletonArray(typOID, mv))
+	case Datum:
+		if mv.IsNull() {
+			break
+		}
+		if blob, err := pgSingletonArrayBytes(nil, typOID, col.Type, mv); err == nil {
 			attHasMissing = true
 			attMissingValDatum = NewBytesDatum(blob)
 		}
@@ -1360,7 +1367,7 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 			// Expression key column (or a column that vanished from the
 			// parent): no heap column to copy from.
 			src = catalog.Column{Name: attname, Type: catalog.Type{Name: "text"}}
-			if key, _, ok := pgIndexExprKey(idx, i); ok {
+			if key, _, ok := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i); ok {
 				src.Type = key.Type
 			}
 		}
@@ -1493,16 +1500,16 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		}
 		return 0
 	}
-	colTypeName := func(colName string) string {
+	colType := func(colName string) catalog.Type {
 		if idx.Table == nil {
-			return ""
+			return catalog.Type{}
 		}
 		for _, col := range idx.Table.Columns {
 			if col.Name == colName {
-				return col.Type.Name
+				return col.Type
 			}
 		}
-		return ""
+		return catalog.Type{}
 	}
 	// indkey: key columns first, then INCLUDE columns (M0122-0006 follow-up
 	// 2 of 2) — mirrors real PG's ExecutorGetIndexAttrBitmap layout. Without
@@ -1537,12 +1544,12 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		if i < len(idx.ColCollations) {
 			explicitCollation = idx.ColCollations[i]
 		}
-		typeName := colTypeName(colName)
-		exprKey, _, isExpr := pgIndexExprKey(idx, i)
+		keyType := colType(colName)
+		exprKey, _, isExpr := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i)
 		if isExpr {
-			typeName = exprKey.Type.Name
+			keyType = exprKey.Type
 		}
-		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, typeName, opclassMethodOID)
+		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, keyType, opclassMethodOID)
 		// An explicit `COLLATE` on the index column wins; otherwise the entry
 		// is the KEY COLUMN'S OWN collation, not InvalidOid. Upstream's
 		// ComputeIndexAttrs (src/backend/catalog/index.c) fills collationIds[]
@@ -1556,8 +1563,8 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		collOID := cat.ResolveIndexColumnCollationOID(explicitCollation)
 		if collOID == 0 {
 			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
-			if isExpr {
-				if oid, ok := catalog.BuiltinTypeOID(typeName); ok {
+			if isExpr && keyType.Class == 0 {
+				if oid, ok := catalog.BuiltinTypeOID(keyType.Name); ok {
 					collOID = userTypeAttrsForOID(oid).TypCollation
 				}
 			}
@@ -1739,14 +1746,14 @@ const (
 // for one column of a user table. MCV values are stored in slot 1
 // (stakind1=1), histogram in slot 2 (stakind2=2), remaining slots empty.
 func buildUserPGStatisticRow(tableOID uint32, attNum int16, stats catalog.ColumnStats) Row {
-	return buildUserPGStatisticRowTyped(tableOID, attNum, catalog.Type{}, stats)
+	return buildUserPGStatisticRowTyped(tableOID, attNum, catalog.Type{}, nil, stats)
 }
 
 // buildUserPGStatisticRowTyped is buildUserPGStatisticRow with the column's
 // type: its stavalues slots are anyarrays of that type (pgStatValuesBytes),
 // readable by a PG node, where the zero Type keeps the legacy text-element
 // blob. M0149-0001j.
-func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, stats catalog.ColumnStats) Row {
+func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, et *catalog.EnumType, stats catalog.ColumnStats) Row {
 	// float4 columns (stanullfrac, stadistinct) are encoded as varlena text
 	// by EncodeRowPG's "float4" branch; pass KindString.
 	nullFracStr := strconv.FormatFloat(stats.NullFrac, 'g', -1, 32)
@@ -1782,11 +1789,11 @@ func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog
 			vals[i] = e.Value
 		}
 		stanumbers1 = NewBytesDatum(pgFloat4ArrayBytes(freqs))
-		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, vals))
+		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, et, vals))
 	}
 	if len(stats.Histogram) > 0 {
 		stakind2 = statisticKindHistogram
-		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, stats.Histogram))
+		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, et, stats.Histogram))
 	}
 	// Correlation rides in slot 3, as a one-element stanumbers array — PG's
 	// layout for STATISTIC_KIND_CORRELATION, which carries no stavalues.
@@ -1873,8 +1880,8 @@ func pgFloat4ArrayBytes(vals []float32) []byte {
 // short header (varlenaTextBytes), which PG's VARSIZE_ANY would still read
 // correctly, but matching upstream's bytes keeps the blob comparable against a
 // real PG's. M0131-S14.2.
-func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte, error) {
-	elem, err := encodeValuePG(t, d)
+func pgSingletonArrayBytes(ctx *Context, elemTypeOID uint32, t catalog.Type, d Datum) ([]byte, error) {
+	elem, err := encodeValuePGCtx(t, d, ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1891,6 +1898,10 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 		copy(full[4:], payload)
 		elem = full
 	}
+	return singletonArray(elemTypeOID, elem), nil
+}
+
+func singletonArray(elemTypeOID uint32, elem []byte) []byte {
 	const hdrSize = 24
 	buf := make([]byte, hdrSize, hdrSize+len(elem))
 	binary.LittleEndian.PutUint32(buf[4:8], 1)             // ndim
@@ -1900,7 +1911,7 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 	binary.LittleEndian.PutUint32(buf[20:24], 1)           // lbound[0]
 	buf = append(buf, elem...)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(buf))<<2)
-	return buf, nil
+	return buf
 }
 
 // pgSingletonArrayElement is the inverse of pgSingletonArrayBytes: it decodes
@@ -1909,7 +1920,7 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 // the heap (rather than the in-memory catalog.Column.MissingValue) the source
 // of truth for goopg's own fast-default reads — see M0131-S14.3. Returns
 // ok=false for anything that is not a well-formed 1-element 1-D array.
-func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
+func pgSingletonArrayElement(blob []byte, t catalog.Type) (any, bool) {
 	const hdrSize = 24
 	if len(blob) < hdrSize {
 		return Datum{}, false
@@ -1920,6 +1931,9 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	if ndim != 1 || dataoffset != 0 || nelems != 1 {
 		return Datum{}, false
 	}
+	if t.Class != 0 {
+		return storedMissing(blob[hdrSize:]), true
+	}
 	d, _, err := decodePhysicalPGValueMctx(t, blob[hdrSize:], nil)
 	if err != nil {
 		return Datum{}, false
@@ -1927,11 +1941,15 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	return d, true
 }
 
+// storedMissing is the MissingValue of a column whose type has a class, as it is
+// stored: a label can get another name.
+type storedMissing []byte
+
 // MissingValueFromCatalog reads the value of a column of type t for rows older
 // than the column from its pg_attribute.attmissingval, as decoded from the heap
 // (the ArrayType without its varlena header). RelationBuildTupleDesc does this
 // for TupleConstr.missing (relcache.c). P0-E32.
-func MissingValueFromCatalog(array []byte, t catalog.Type) (Datum, bool) {
+func MissingValueFromCatalog(array []byte, t catalog.Type) (any, bool) {
 	// The element's bytes must outlive the catalog page they came from.
 	return pgSingletonArrayElement(append(make([]byte, 4, 4+len(array)), array...), t)
 }
@@ -2039,7 +2057,7 @@ func buildUserPGTypeRowForEnum(et *catalog.EnumType) Row {
 		NewIntDatum(int64(typeNamespace(et.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(et.OwnerOrDefault())),        // typowner
 		NewIntDatum(4),                                 // typlen (enum = 4 bytes, like oid)
-		NewBoolDatum(false),                            // typbyval
+		NewBoolDatum(true),                             // typbyval
 		NewStringDatum("e"),                            // typtype = 'e' (enum)
 		NewStringDatum("E"),                            // typcategory = TYPCATEGORY_ENUM
 		NewBoolDatum(false),                            // typispreferred
@@ -2505,7 +2523,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	attrs := userTypeAttrsForOID(typOID)
 	switch {
 	case enumOID != 0:
-		attrs = userTypeAttrs{TypLen: 4, TypByVal: false, TypAlign: 'i', TypStorage: 'p'}
+		attrs = enumTypeAttrs
 	case enumArrayOID != 0:
 		// An enum's array type is a standard varlena array: -1 length,
 		// int-aligned (matching the 4-byte enum element), extended storage.

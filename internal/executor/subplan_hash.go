@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -202,7 +203,7 @@ func subPlanHashSize(key string, h *subPlanHash) int64 {
 // Precondition: operand is non-NULL (evalInExpr handles the NULL
 // operand before reaching the plain-equality branch).
 func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, t catalog.Type, ctx *Context) (Datum, bool) {
-	if !hashedSubPlanEnabled() || ctx == nil || x.Plan == nil || !x.IsNonCorrelated || len(values) == 0 {
+	if !hashedSubPlanEnabled() || ctx == nil || x.Plan == nil || !x.IsNonCorrelated || len(values) == 0 || ctx.subPlanStat(x).tooBig {
 		return Datum{}, false
 	}
 	opFam := subPlanHashFamilyOf(operand)
@@ -247,7 +248,11 @@ func evalInHashProbe(x *optimizer.InExpr, operand Datum, values []Datum, t catal
 			}
 			h = buildSubPlanHash(values, inBP)
 		}
-		store.Put(key, h, subPlanHashSize(key, h))
+		size := subPlanHashSize(key, h)
+		if optimizer.SubPlanIsHashed(x) {
+			size = 0 // as keepInValues
+		}
+		store.Put(key, h, size)
 		// A failed Put (budget pressure) just means the next row
 		// rebuilds — same order of work as one linear scan.
 	}
@@ -300,6 +305,9 @@ type subPlanRowHash struct {
 	// same (trimKeys for a row).
 	forms    keyForms
 	unusable bool
+	// all and nulls are the rows and those with a NULL, for the sublinks that tell
+	// NULL from FALSE (SubPlanState.hashnulls).
+	all, nulls [][]Datum
 }
 
 const subPlanRowHashKeySuffix = "\x00rowhash"
@@ -380,7 +388,7 @@ func subPlanRowHashSize(key string, h *subPlanRowHash) int64 {
 // Volatile or LockRows-bearing inners return the unusable sentinel instead
 // of a set, for the reason evalInHashProbe records on its own sentinel.
 func materializeSubPlanRowHash(x *optimizer.InExpr, width int, ctx *Context) (*subPlanRowHash, error) {
-	if !subPlanResultCacheable(ctx, x, x.Plan) {
+	if x.UnknownEqFalse && !subPlanResultCacheable(ctx, x, x.Plan) {
 		return &subPlanRowHash{width: width, unusable: true}, nil
 	}
 	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
@@ -407,13 +415,22 @@ func materializeSubPlanRowHash(x *optimizer.InExpr, width int, ctx *Context) (*s
 		}
 		// Rows outlive their slot — copy (slot.Row() may alias buffers the
 		// next op.Next() overwrites).
-		rows = append(rows, append([]Datum(nil), r...))
+		rows = append(rows, cloneRowOwned(r))
 	}
 	var forms keyForms
 	if out := x.Plan.Output(); len(out) == width {
 		forms = schemaKeyForms(out)
 	}
-	return buildSubPlanRowHash(ctx, rows, width, forms), nil
+	h := buildSubPlanRowHash(ctx, rows, width, forms)
+	if !x.UnknownEqFalse {
+		h.all = rows
+		for _, r := range rows {
+			if slices.ContainsFunc(r, Datum.IsNull) {
+				h.nulls = append(h.nulls, r)
+			}
+		}
+	}
+	return h, nil
 }
 
 // rowHashFor returns the built tuple hash, building and caching it on the
@@ -435,7 +452,11 @@ func rowHashFor(x *optimizer.InExpr, width int, ctx *Context) (h *subPlanRowHash
 	if err != nil {
 		return nil, err, true
 	}
-	store.Put(key, h, subPlanRowHashSize(key, h))
+	size := subPlanRowHashSize(key, h)
+	if optimizer.SubPlanIsHashed(x) {
+		size = 0 // as keepInValues
+	}
+	store.Put(key, h, size)
 	return h, nil, !h.unusable
 }
 
@@ -495,6 +516,16 @@ func evalRowHashProbe(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotVi
 			return Datum{}, nil, false
 		}
 	}
+	elems = h.probeForms(rowOp, elems, ctx)
+	if _, hit := h.set[rowTupleKey(elems)]; hit {
+		return NewBoolDatum(!x.Negated), nil, true
+	}
+	return NewBoolDatum(x.Negated), nil, true
+}
+
+// probeForms are the elements of the row in the form of the keys.
+func (h *subPlanRowHash) probeForms(rowOp *optimizer.RowExpr, row []Datum, ctx *Context) []Datum {
+	elems := slices.Clone(row)
 	for i := range elems {
 		// A probe element is trimmed when it is declared bpchar (the
 		// implicit bpchar->text rtrim applies whatever the inner column
@@ -506,8 +537,136 @@ func evalRowHashProbe(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotVi
 		}
 		elems[i] = f.of(ctx, elems[i])
 	}
-	if _, hit := h.set[rowTupleKey(elems)]; hit {
-		return NewBoolDatum(!x.Negated), nil, true
+	return elems
+}
+
+// sublinkRows returns the rows of the subquery that the row constructor with the values
+// left has to be compared with. If the SubPlan is hashed, that is only an equal row, or
+// else the rows with a NULL, or all if left has one (ExecHashSubPlan). next returns EOF
+// at the end.
+func sublinkRows(x *optimizer.InExpr, rowOp *optimizer.RowExpr, left []Datum, ctx *Context) (next func() (Row, error), done func(), err error) {
+	noop := func() {}
+	if x.IsNonCorrelated && len(x.ParParam) == 0 {
+		if !x.UnknownEqFalse && hashedSubPlanEnabled() && optimizer.SubPlanIsHashed(x) {
+			h, err, _ := rowHashFor(x, len(left), ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			rows := h.all
+			if h.answers(ctx, rowOp, left) {
+				rows = h.nulls
+				if _, hit := h.set[rowTupleKey(h.probeForms(rowOp, left, ctx))]; hit {
+					rows = [][]Datum{left}
+				}
+			}
+			return func() (Row, error) {
+				if len(rows) == 0 {
+					return nil, EOF
+				}
+				r := rows[0]
+				rows = rows[1:]
+				return r, nil
+			}, noop, nil
+		}
+		op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rowsOf(op), done, nil
 	}
-	return NewBoolDatum(x.Negated), nil, true
+	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := op.Open(ctx); err != nil {
+		_ = op.Close()
+		return nil, nil, err
+	}
+	return rowsOf(op), func() { _ = op.Close() }, nil
+}
+
+func rowsOf(op Operator) func() (Row, error) {
+	return func() (Row, error) {
+		slot, err := op.Next()
+		if err != nil {
+			return nil, err
+		}
+		return slotRow(slot), nil
+	}
+}
+
+// answers reports whether the set decides which rows without a NULL are equal to row.
+func (h *subPlanRowHash) answers(ctx *Context, rowOp *optimizer.RowExpr, row []Datum) bool {
+	if h.unusable {
+		return false
+	}
+	for i, v := range row {
+		if v.IsNull() || v.Kind == KindString && strings.HasPrefix(v.StringValue(), "(") && mayBeRecord(ctx, rowOp.Elems[i]) {
+			return false
+		}
+		if len(h.set) > 0 && subPlanHashFamilyOf(v) != h.fams[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// inSubPlanRows is evalInExpr for a subquery whose values are not kept in memory: they
+// are read again from its Materialize, until the result is known (ExecScanSubPlan).
+func inSubPlanRows(x *optimizer.InExpr, operand Datum, slot SlotView, ctx *Context) (Datum, error) {
+	ctx.subPlanStat(x).Calls++
+	defer ctx.pushOuterRow(slot, 0)()
+	defer enterSublinkCTEWindow(ctx, false)()
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
+	if err != nil {
+		return Datum{}, err
+	}
+	defer done()
+	next := rowsOf(op)
+	all := x.AnyOp != 0 && x.AllOp
+	decides := !all != x.Negated // the result that no other value changes
+	const chunk = 256
+	values := make([]Datum, 0, chunk)
+	sawNull := false
+	for end := false; !end; {
+		if ctx.Ctx != nil {
+			if err := ctx.Ctx.Err(); err != nil {
+				return Datum{}, statementCanceled(err)
+			}
+		}
+		values = values[:0]
+		for len(values) < chunk {
+			r, err := next()
+			if err == EOF {
+				end = true
+				break
+			}
+			if err != nil {
+				return Datum{}, err
+			}
+			if len(r) != 1 {
+				return Datum{}, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("subquery used as IN argument returned %d columns, expected 1", len(r))}
+			}
+			values = append(values, r[0].MaterializeArena())
+		}
+		if len(values) == 0 {
+			break
+		}
+		itemBP, itemLit := subqueryInListMeta(x, len(values), ctx)
+		res, err := inValues(x, operand, values, itemBP, itemLit, nil, ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		if res.IsNull() {
+			if sawNull = true; operand.IsNull() {
+				break
+			}
+		} else if res.BoolValue() == decides {
+			return res, nil
+		}
+	}
+	if sawNull {
+		return NullDatum, nil
+	}
+	return NewBoolDatum(!decides), nil
 }

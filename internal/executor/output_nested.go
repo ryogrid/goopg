@@ -80,10 +80,14 @@ func domainInputType(ctx *Context, typeName string) (string, error) {
 	if c == nil || err != nil {
 		return typeName, err
 	}
-	if c.base.IsArray {
-		return c.base.Name + "[]", nil
+	name := c.base.Name
+	if len(c.base.Args) > 0 && bpcharCatalogType(c.base) {
+		name = "bpchar" // "char" alone is the type of one byte
 	}
-	return c.base.Name, nil
+	if c.base.IsArray {
+		name += "[]"
+	}
+	return name, nil
 }
 
 // elemInput is the value of an element of an array, whose text is canonical, for the

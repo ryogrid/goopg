@@ -47,6 +47,10 @@ const (
 	concatTSVector
 )
 
+func (m concatMode) isArray() bool {
+	return m == concatArrayCat || m == concatArrayAppend || m == concatArrayPrepend
+}
+
 // concatModeOf is the `||` operator PG resolves for operands l and r. An
 // untyped string literal next to jsonb resolves to jsonb, as an unknown
 // literal adopts the other operand's type; jsonb next to a typed character
@@ -305,8 +309,8 @@ func isConcreteArrayType(t catalog.Type) bool {
 
 // isBareNullExpr is an untyped NULL literal.
 func isBareNullExpr(e optimizer.Expr) bool {
-	_, ok := e.(*optimizer.NullConst)
-	return ok
+	n, ok := e.(*optimizer.NullConst)
+	return ok && (n.Type.Name == "" || n.Type.Name == optimizer.UnknownTypeName)
 }
 
 // isArrayText reports a value in array-literal form.

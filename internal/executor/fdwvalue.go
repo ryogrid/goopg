@@ -23,7 +23,7 @@ import (
 type ForeignInput struct {
 	ctx   *Context
 	cols  []catalog.Column
-	enums []*catalog.EnumType
+	info  []colTypeInfo // of columns of a user's type
 	kinds []foreignInputKind
 	style array.OutputStyle
 }
@@ -59,14 +59,21 @@ func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 		return ctx.FdwSetting(name)
 	}
 	// The type of an aggregate can have the brackets in its name.
+	im, _ := underlyingInMemory(ctx.Catalog)
 	for i, c := range cols {
-		if elem, ok := strings.CutSuffix(c.Type.Name, "[]"); ok {
+		t := c.Type
+		if elem, ok := strings.CutSuffix(t.Name, "[]"); ok {
+			t.Name, t.IsArray = elem, true
+		}
+		if im != nil {
+			t.Class = im.TypeClass(t, ctx.CurrentDatabaseOid)
+		}
+		if t.Name != c.Type.Name || t.Class != c.Type.Class {
 			cols = slices.Clone(cols)
-			cols[i].Type.Name, cols[i].Type.IsArray = elem, true
+			cols[i].Type = t
 		}
 	}
-	enums, _ := resolveEnumColumns(ctx.Catalog, cols)
-	in := &ForeignInput{ctx: &iso, enums: enums, cols: cols, kinds: make([]foreignInputKind, len(cols)), style: arrayOutputStyle(ctx)}
+	in := &ForeignInput{ctx: &iso, info: ctx.colTypes(cols), cols: cols, kinds: make([]foreignInputKind, len(cols)), style: arrayOutputStyle(ctx)}
 	for i, c := range cols {
 		if c.Type.IsArray || c.DeclaredTypeName != "" {
 			continue
@@ -402,7 +409,7 @@ func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
 	if text := d.StringValue(); d.Kind == KindString && col.Type.IsArray && (!strings.HasPrefix(text, "{") || strings.HasPrefix(text, "{{")) {
 		// The tuple format has no place for more dimensions or other bounds. What has no
 		// brace at all is an error of array_in.
-		return evalCast(d, col.Type.Name+"[]", 0, in.ctx)
+		return evalCast(d, valueTypeName(col.Type), 0, in.ctx)
 	}
 	cols, row := in.cols[i:i+1], Row{d}
 	if err := coerceRowForConstraintChecks(cols, row, func(int) bool { return true }, in.ctx, 0); err != nil {
@@ -415,11 +422,12 @@ func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
 		return NullDatum, err
 	}
 	out := Row{NullDatum}
-	if _, err := DecodeRowRangeIntoMctxPGTupleStyled(out, cols, data, nil, 1, nil, in.style, 0, 1, 0); err != nil {
-		return NullDatum, err
+	var info []colTypeInfo
+	if in.info != nil {
+		info = in.info[i : i+1]
 	}
-	if in.enums != nil {
-		applyEnumColumns(out, in.enums[i:i+1])
+	if _, err := decodeRowRangeInfo(out, cols, info, data, nil, 1, nil, in.style, 0, 1, 0); err != nil {
+		return NullDatum, err
 	}
 	if col.DeclaredTypeName != "" {
 		if err := in.domain(i, out[0]); err != nil {
@@ -448,11 +456,7 @@ func ForeignOutput(ctx *Context, typ catalog.Type, d Datum) (string, error) {
 	}
 	if d.Kind == KindString && (typ.IsArray || foreignOutputNested(ctx, typ)) {
 		// It can be a parameter in the client's spelling.
-		name := typ.Name
-		if typ.IsArray {
-			name += "[]"
-		}
-		if v, err := evalCast(d, name, 0, ctx); err == nil {
+		if v, err := evalCast(d, valueTypeName(typ), 0, ctx); err == nil {
 			d = v
 		}
 	}

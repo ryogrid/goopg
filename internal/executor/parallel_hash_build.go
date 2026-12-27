@@ -25,6 +25,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -61,6 +62,10 @@ type sharedHashBuild struct {
 	// gone; reclaimed at statement end (Cut 3 owns the explicit teardown).
 	buildBytes *mmgr.Context
 
+	// nullBuild are the rows with a NULL key that an outer join returns all the same
+	// (joinOp.fillNullBuild). Only one participant runs such a join.
+	nullBuild []Row
+
 	preserveBuildSide bool
 	antiBuildRows     int
 	antiBuildHasNull  bool
@@ -96,6 +101,7 @@ func (o *joinOp) captureSharedBuild(probeIsLeft bool) (*sharedHashBuild, error) 
 		intHash:           o.lazyIntHash,
 		hashIsInt:         o.lazyHashIsInt,
 		probeIsLeft:       probeIsLeft,
+		nullBuild:         o.fillNullBuild,
 		preserveBuildSide: o.preserveBuildSide,
 		antiBuildRows:     o.antiBuildRows,
 		antiBuildHasNull:  o.antiBuildHasNull,
@@ -157,6 +163,7 @@ func (o *joinOp) applySharedBuild(ctx *Context, sb *sharedHashBuild) {
 	o.lazyHashCTID = sb.hashCTID
 	o.lazyIntHash = sb.intHash
 	o.lazyHashIsInt = sb.hashIsInt
+	o.fillNullBuild, o.fillNullIdx = slices.Clip(sb.nullBuild), 0
 	o.preserveBuildSide = sb.preserveBuildSide
 	o.antiBuildRows = sb.antiBuildRows
 	o.antiBuildHasNull = sb.antiBuildHasNull

@@ -29,9 +29,9 @@ func TestNailedIndexKeyShapeOrdersOidKeys(t *testing.T) {
 	if desc == nil {
 		t.Fatal("reshaped stub has no tuple key descriptor")
 	}
-	cols := pgIndexKeyColumns(shaped)
+	cols := pgIndexKeyColumns(nil, shaped)
 	key := func(oid int64, off uint16) []byte {
-		k, _, err := pgIndexTupleKey(desc, cols, []Datum{NewIntDatum(oid)}, storage.ItemPointer{Block: 1, Offset: off})
+		k, _, err := pgIndexTupleKey(&Context{}, desc, cols, []Datum{NewIntDatum(oid)}, storage.ItemPointer{Block: 1, Offset: off})
 		if err != nil {
 			t.Fatalf("key %d: %v", oid, err)
 		}

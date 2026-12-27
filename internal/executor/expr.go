@@ -66,6 +66,7 @@ type ExecError struct {
 	ErrorObject          // what the error is about
 	noPartition   bool   // no partition takes a row (findLeafPartition)
 	AtStart       bool   // Pos, or InternalPos if there is an InternalQuery, is set though it is 0
+	AfterCopyIn   bool   // as in optimizer.PlanError
 	contextDone   bool   // Context has the lines of the error context stack
 }
 
@@ -640,11 +641,17 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return result, err
 	case *optimizer.CaseTestExpr:
+		if x.Second {
+			return ctx.caseTest2, nil
+		}
 		return ctx.caseTest, nil
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if x.TargetType == "text" && x.SourceType == "bpchar" && v.Kind == KindString && x.Elem == nil && x.Assigned == nil && x.Typmod == 0 {
+			return trimStringDatum(v), nil // rtrim1, without the search for the cast
 		}
 		out, err := evalCastValue(ctx, x, v)
 		if lit, ok := x.Operand.(*optimizer.StringConst); ok && err != nil {
@@ -824,7 +831,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			mode = op.mode
 			left, right = op.operands(ctx, x, left, right)
 		}
-		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		if !mode.isArray() { // an element keeps its padding
+			left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		}
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
 			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		var result Datum
@@ -834,7 +843,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			// bits 8 and 16.
 			result, err = evalConcat(left, right, x.Pos(), ctx, mode)
 		} else {
-			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
+			result, err = evalBinaryCollated(x.Op, left, right, x.Pos(), ctx, x.Collation)
 		}
 		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
 			result = jsonbScalarElement(x.Op, left, right)
@@ -1329,6 +1338,11 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 // SQL three-valued logic: NULL operand on most operators yields NULL;
 // AND/OR follow Kleene's rules.
 func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Datum, error) {
+	return evalBinaryCollated(op, left, right, pos, ctx, "")
+}
+
+// evalBinaryCollated is evalBinary with the input collation of a pattern match.
+func evalBinaryCollated(op parser.OpCode, left, right Datum, pos int, ctx *Context, collation string) (Datum, error) {
 	if op.IsBoolean() {
 		switch op {
 		case parser.OpAnd:
@@ -1560,7 +1574,11 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 			// bytea LIKE matches bytes, not characters (bytealike).
 			matched = matchSQLLikeBytes(ls, rs)
 		case op == parser.OpILike || op == parser.OpNotILike:
-			matched = matchSQLLike(strings.ToLower(ls), strings.ToLower(rs))
+			fold, err := lowerOf(collation, "ILIKE")
+			if err != nil {
+				return Datum{}, err
+			}
+			matched = matchSQLLike(fold(ls), fold(rs))
 		default:
 			matched = matchSQLLike(ls, rs)
 		}
@@ -1579,7 +1597,7 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		if op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch {
 			flags |= regex.ICase
 		}
-		matched, err := regexMatches(ctx, rs, ls, flags)
+		matched, err := regexMatches(ctx, collation, rs, ls, flags)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -3900,14 +3918,29 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 	if d, ok := elemInput(ctx, elemType, elem); ok {
 		return d, true
 	}
-	return arraySubscriptElemDatum(elemType, elem)
+	if d, ok := arraySubscriptElemDatum(elemType, elem); ok {
+		return d, true
+	}
+	return enumElem(ctx, elemType, elem)
+}
+
+// enumElem is an element or a field with the given label; ok is false if the type is
+// no enum.
+func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
+	et, ok := enumInputType(ctx, typ)
+	if !ok {
+		return Datum{}, false
+	}
+	v := labelOfValue(ctx.inMemory(), et, label)
+	if v == nil {
+		return Datum{}, false
+	}
+	return NewEnumDatum(v), true
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "bpchar":
-		return NewStringDatum(strings.TrimRight(elem, " ")), true
-	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
+	case "text", "varchar", "character varying", "name", "char", "bpchar", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -4318,15 +4351,7 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 		return 0, nil
 	case KindEnum:
 		// Enum comparison uses sort order, not label. M0097-enum-sort.
-		ao := math.Float64frombits(uint64(a.Int))
-		bo := math.Float64frombits(uint64(b.Int))
-		switch {
-		case ao < bo:
-			return -1, nil
-		case ao > bo:
-			return 1, nil
-		}
-		return 0, nil
+		return cmp.Compare(a.EnumSortOrder(), b.EnumSortOrder()), nil
 	case KindInterval:
 		// ±infinity sentinels order exactly: −infinity precedes and +infinity
 		// follows every finite interval (and each other), matching
@@ -5291,8 +5316,13 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		}
 	}
-	if d.Kind == KindString && isBpcharTypeName(sourceType) && isTextTargetTypeName(targetType) {
-		return NewStringDatum(bcTrimRight(d.StringValue())), nil
+	if d.Kind == KindString && isBpcharTypeName(sourceType) {
+		switch s := d.StringValue(); {
+		case isTextTargetTypeName(targetType):
+			return NewStringDatum(bcTrimRight(s)), nil
+		case targetType == "name": // bpchar_name
+			return evalCast(NewStringDatum(bcTrimRight(s)), targetType, pos, ctx)
+		}
 	}
 	if targetType == "bytea" && d.Kind == KindInt {
 		switch byteaIntSourceWidth(sourceType) {
@@ -5559,11 +5589,7 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 				out, err := arrayInElems(ctx, t, d.StringValue(), 0)
 				return NewStringDatum(out), err
 			}
-			sort, err := enumIn(ctx, et, d.StringValue(), 0)
-			if err != nil {
-				return NullDatum, err
-			}
-			return NewEnumDatum(sort, d.StringValue()), nil
+			return enumIn(ctx, et, d.StringValue(), 0)
 		}
 	}
 	if isArray {
@@ -8650,9 +8676,31 @@ func evalMakeDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || dArg.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(int(yArg.Int), time.Month(mArg.Int), int(dArg.Int), 0, 0, 0, 0, time.UTC)
-	return NewTimeDatum(t), nil
+	// make_date (date.c): a negative year is BC. The messages have the year that
+	// ValidateDate made of it.
+	year, mon, day := yArg.Int, mArg.Int, dArg.Int
+	bad := func(what string) (Datum, error) {
+		return Datum{}, &ExecError{Code: "22008", Message: fmt.Sprintf("%s out of range: %d-%02d-%02d", what, year, mon, day)}
+	}
+	if year == 0 || year == math.MinInt32 {
+		return bad("date field value")
+	}
+	if year < 0 {
+		year++
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > int64(time.Date(int(year), time.Month(mon)+1, 0, 0, 0, 0, 0, time.UTC).Day()) {
+		return bad("date field value")
+	}
+	if days := time.Date(int(year), time.Month(mon), int(day), 0, 0, 0, 0, time.UTC).Unix()/86400 - pgEpochUnixDays; days >= int64(pgDateMinDay) && days < int64(pgDateEndDay) {
+		if d, ok := newDateDatumFromPGDays(int32(days)); ok {
+			return d, nil
+		}
+	}
+	return bad("date")
 }
+
+// pgEpochUnixDays is 2000-01-01, the day 0 of a date, in days since 1970.
+const pgEpochUnixDays = 10957
 
 // evalMakeTimestamp implements make_timestamp/make_timestamptz(y,m,d,h,min,sec).
 // M0097-0004.
@@ -8723,8 +8771,7 @@ func makeTimestampWall(year, month, day, hour, min int, sec float64) (time.Time,
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("date field value out of range: %d-%02d-%02d", year, month, day)}
 	}
-	if hour < 0 || hour > 24 || min < 0 || min >= 60 || sec < 0 || sec > 60 ||
-		(hour == 24 && (min > 0 || sec > 0)) {
+	if timeFieldsOverflow(int64(hour), int64(min), sec) {
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", hour, min, pgFormatG02(sec))}
 	}
@@ -8755,8 +8802,22 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || s.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), int(s.Int), 0, time.UTC)
-	return NewTimeDatum(t), nil
+	sec, _ := datumToFloat64(s)
+	if timeFieldsOverflow(h.Int, m.Int, sec) {
+		return Datum{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", h.Int, m.Int, pgFormatG02(sec))}
+	}
+	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), 0, 0, time.UTC)
+	return NewTimeDatum(t.Add(time.Duration(math.RoundToEven(sec*1e6)) * time.Microsecond)), nil
+}
+
+// timeFieldsOverflow is float_time_overflows (date.c).
+func timeFieldsOverflow(hour, min int64, sec float64) bool {
+	if hour < 0 || hour > 24 || min < 0 || min >= 60 || math.IsNaN(sec) {
+		return true
+	}
+	sec = math.RoundToEven(sec * 1e6)
+	return sec < 0 || sec > 60e6 || (hour*60+min)*60e6+int64(sec) > 86400e6
 }
 
 // evalIsFinite implements isfinite(date/timestamp/timestamptz/interval),
@@ -9207,6 +9268,11 @@ func evalInExpr(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error)
 	return d, err
 }
 
+// hasText reports a text among values: beside an enum value it is a label.
+func hasText(values []Datum) bool {
+	return slices.ContainsFunc(values, func(d Datum) bool { return d.Kind == KindString })
+}
+
 func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error) {
 	// Row-constructor IN/NOT IN subquery: (a, b) IN (SELECT x, y FROM ...).
 	// Route to element-wise tuple comparison. M0097-0020.
@@ -9232,8 +9298,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// bundle stage S1b). Only a NON-empty list makes the result NULL.
 	// The subquery therefore must run even for NULL operands; the cost
 	// is bounded by the sublink result caches and, later, the S2 handles.
-	operandNull := operand.IsNull()
-
 	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
 		if ctx.lastInText != x {
 			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
@@ -9244,10 +9308,20 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			return ctx.lastInTextItems.probe(operand, x.Negated), nil
 		}
 	}
+	if x.Plan != nil && x.IsNonCorrelated && ctx != nil && ctx.subPlanStat(x).tooBig {
+		return inSubPlanRows(x, operand, slot, ctx)
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
+	return inValues(x, operand, values, itemBP, itemLit, litList, ctx)
+}
+
+// inValues compares operand with the values of IN, ANY or ALL. litList is set for a list
+// that is the same for all rows.
+func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64, itemLit []bool, litList *inListConst, ctx *Context) (Datum, error) {
+	operandNull := operand.IsNull()
 	opBP := declaredBpcharTypmod(x.Operand)
 	opLit := isUnknownOperand(x.Operand)
 	if operandNull {
@@ -9266,7 +9340,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	}
 	var imageType catalog.Type
 	imaged := false
-	if operand.Kind == KindString && !isTextColumn(x.Operand) {
+	if operand.Kind == KindString && !isTextColumn(x.Operand) || operand.Kind == KindEnum && hasText(values) {
 		imageType, imaged = inOperandImageType(ctx, x)
 	}
 	if imaged {
@@ -9289,6 +9363,11 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if res, ok, err := recordInList(ctx, x, operand, values); ok || err != nil {
 		return res, err
 	}
+	if x.AnyOp == parser.OpNe && x.AllOp { // NOT IN
+		if res, served := litList.probeSet(operand, true, opBP, opLit); served {
+			return res, nil
+		}
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
 	// fails the comparison. M0122-0004.
@@ -9300,7 +9379,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9324,7 +9403,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9379,12 +9458,8 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// A literal list of nine or more items is probed through a hash set,
 	// as PG hashes such a ScalarArrayOp (M0122-0012 slice 50; TPC-DS Q8's
 	// 400 zip codes): exact for the pairings it serves, the loop otherwise.
-	if litList != nil && len(values) >= minHashedInListItems {
-		if h := litList.hashed(opBP, opLit); h.ok {
-			if res, served := h.probe(operand, x.Negated); served {
-				return res, nil
-			}
-		}
+	if res, served := litList.probeSet(operand, x.Negated, opBP, opLit); served {
+		return res, nil
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
 	for i, v := range values {
@@ -9451,15 +9526,11 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
-	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
+	next, done, err := sublinkRows(x, rowOp, leftElems, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
-	if err := op.Open(ctx); err != nil {
-		_ = op.Close()
-		return Datum{}, err
-	}
-	defer func() { _ = op.Close() }()
+	defer done()
 
 	// bpchar metadata per column (M0146): the operand element's declared
 	// type from the row constructor, the inner column's from the subplan
@@ -9480,14 +9551,13 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	records := recordPairs(ctx, rowOp.Elems, x.Plan)
 	sawNullRow := false
 	for {
-		innerSlot, err := op.Next()
+		rightRow, err := next()
 		if err == EOF {
 			break
 		}
 		if err != nil {
 			return Datum{}, err
 		}
-		rightRow := slotRow(innerSlot)
 		if len(rightRow) != nCols {
 			return Datum{}, &ExecError{
 				Code: "42601",
@@ -9656,11 +9726,33 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// intHash is the set of the items that are integers written as text.
+	intHash inListHash
 	// fraction is that of fractionElem.
 	fraction      string
 	fractionKnown bool
 	// text answers for a short list on a column of a text type.
 	text *inListText
+	// array is set for the one array of ANY or ALL that has the same value for many
+	// rows: a parameter or the result of an InitPlan. values are the elements of
+	// arrayText, its last value.
+	array     bool
+	arrayText string
+}
+
+// constantForScan reports whether e is a parameter or an InitPlan, perhaps with a cast.
+func constantForScan(e optimizer.Expr) bool {
+	switch x := e.(type) {
+	case *optimizer.ParamRef, *optimizer.ExecParamRef, *optimizer.OuterColumnRef:
+		return true
+	case *optimizer.ArraySubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.SubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.CastExpr:
+		return constantForScan(x.Operand)
+	}
+	return false
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -9680,12 +9772,43 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 	c := ctx.inListConsts[x]
 	if c == nil {
 		c = &inListConst{literal: inListIsLiteral(x)}
+		c.array = !c.literal && x.Quantified && !x.SplicedArray && len(x.List) == 1 && constantForScan(x.List[0])
 		if !c.literal {
 			if ctx.inListConsts == nil {
 				ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 			}
 			ctx.inListConsts[x] = c
 		}
+	}
+	if c.array {
+		e := x.List[0]
+		source := e
+		for cast, ok := source.(*optimizer.CastExpr); ok; cast, ok = source.(*optimizer.CastExpr) {
+			source = cast.Operand
+		}
+		v, err := evalExprSlot(source, slot, ctx)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if v.Kind == KindString && c.values != nil && c.arrayText == v.StringValue() {
+			return c.values, c.itemBP, c.itemLit, c, nil
+		}
+		c.values = nil
+		given := v
+		if source != e {
+			if v, err = evalExprSlot(e, slot, ctx); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+		v = v.MaterializeArena()
+		values, itemBP, itemLit := inListMetaOf(x, expandInArray(x, []Datum{v}, ctx))
+		if given.Kind == KindString && v.Kind == KindString && len(values) > 0 {
+			c.values, c.itemBP, c.itemLit = values, itemBP, itemLit
+			c.arrayText, c.coerced = given.MaterializeArena().StringValue(), nil
+			c.hash, c.intHash = inListHash{}, inListHash{}
+		}
+		// A set is made only when the array is used again.
+		return values, itemBP, itemLit, nil, nil
 	}
 	if !c.literal {
 		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
@@ -9759,6 +9882,12 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		itemBP, itemLit := subqueryInListMeta(x, len(values), ctx)
 		return values, itemBP, itemLit, nil
 	}
+	values, itemBP, itemLit := inListMetaOf(x, values)
+	return values, itemBP, itemLit, nil
+}
+
+// inListMetaOf adds the metadata to the items of a value list or an array.
+func inListMetaOf(x *optimizer.InExpr, values []Datum) ([]Datum, []int64, []bool) {
 	itemBP := make([]int64, len(values))
 	itemLit := make([]bool, len(values))
 	switch {
@@ -9787,7 +9916,7 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemLit[i] = lit
 		}
 	}
-	return values, itemBP, itemLit, nil
+	return values, itemBP, itemLit
 }
 
 func bpcharArray(e optimizer.Expr) bool {
@@ -9996,7 +10125,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			pop()
 			if cacheable {
-				ctx.subqCachePut(cacheKey, scoped, out)
+				ctx.keepInValues(x, stat, cacheKey, scoped, out)
 			}
 			return out, nil
 		}
@@ -10039,16 +10168,20 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		rawOut = append(rawOut, v)
 	}
-	// Expand array-literal elements: a KindString "{...}" in the list is treated
-	// as an array of individual text values, matching PostgreSQL's = ANY (array)
-	// semantics where the single operand is an array type.
+	return expandInArray(x, rawOut, ctx), nil
+}
+
+// expandInArray expands array-literal elements: a KindString "{...}" in the list is
+// treated as an array of individual text values, matching PostgreSQL's = ANY (array)
+// semantics where the single operand is an array type.
+func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 	if len(rawOut) == 1 {
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
 			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
 			if vector && s == "" {
-				return nil, nil
+				return nil
 			}
 			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
@@ -10070,11 +10203,11 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 					}
 					out[i] = NewStringDatum(el.Text)
 				}
-				return out, nil
+				return out
 			}
 		}
 	}
-	return rawOut, nil
+	return rawOut
 }
 
 // evalExistsExpr evaluates `[NOT] EXISTS (subquery)`. Opens
@@ -10799,6 +10932,9 @@ func evalMultiAssignSubqElem(x *optimizer.MultiAssignSubqElem, slot SlotView, ct
 // First match wins; ELSE is the fallback. Per upstream, NULL
 // WHEN evaluates as "not matched" — never NULL-true.
 func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
+	if x.Tests {
+		return evalTestedCase(x, slot, ctx)
+	}
 	var operand Datum
 	hasOperand := x.Operand != nil
 	if hasOperand {
@@ -10837,6 +10973,34 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 			matched = whenVal.Kind == KindBool && whenVal.BoolValue()
 		}
 		if matched {
+			return evalExprSlot(w.Then, slot, ctx)
+		}
+	}
+	if x.Else != nil {
+		return evalExprSlot(x.Else, slot, ctx)
+	}
+	return NullDatum, nil
+}
+
+// evalTestedCase evaluates a CASE whose WHENs are conditions that read the value of its
+// operand.
+func evalTestedCase(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
+	v, err := evalExprSlot(x.Operand, slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	place := &ctx.caseTest
+	if x.Second {
+		place = &ctx.caseTest2
+	}
+	defer func(was Datum) { *place = was }(*place)
+	*place = v
+	for _, w := range x.Whens {
+		matched, err := evalExprSlot(w.When, slot, ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		if matched.Kind == KindBool && matched.BoolValue() {
 			return evalExprSlot(w.Then, slot, ctx)
 		}
 	}
@@ -10892,7 +11056,7 @@ func compareEq(a, b Datum) (Datum, error) {
 	case aIsString && b.Kind == KindEnum:
 		return NewBoolDatum(a.StringValue() == string(b.Buf)), nil
 	case a.Kind == KindEnum && b.Kind == KindEnum:
-		return NewBoolDatum(a.Int == b.Int), nil
+		return NewBoolDatum(a.EnumOID() == b.EnumOID()), nil
 	}
 	// Cross-kind fallback: exactly one side is an unknown-typed string
 	// literal. PostgreSQL resolves an IN list at parse time
@@ -11182,13 +11346,23 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		// field; typmod stays 0 and normalises to the bare-char default 1.
 		name = n.Type
 	case *optimizer.FuncCall:
-		// coalesce/greatest/least/nullif take the first argument's type
-		// (planner.exprType), so octet_length(coalesce(charcol, '')) still sees
-		// the declared width.
 		switch strings.ToLower(n.Name) {
-		case "coalesce", "greatest", "least", "nullif":
+		case "coalesce", "greatest", "least":
+			t, ok := optimizer.ExprResultType(n)
+			if !ok || !bpcharCatalogType(t) {
+				return 0
+			}
+			if len(t.Args) > 0 {
+				return t.Args[0]
+			}
+			return 1 // the arguments have different lengths: no blanks are added
+		case "nullif":
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
+			}
+		case optimizer.FieldSelectFuncName:
+			if n.ReturnType == "bpchar" {
+				return 1
 			}
 		case "array_subscript":
 			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
@@ -11878,72 +12052,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return v, nil
 		}
 		return NewIntDatum(1), nil
-
-	// ── Enum support functions (M0097-0063) ──────────────────────────────
-	// enum_first(anyenum) — first value in the enum ordering.
-	// enum_last(anyenum) — last value in the enum ordering.
-	// enum_range(anyenum) — all enum values as an array.
-	// enum_range(anyenum, anyenum) — bounded range as an array.
-	// Arguments are typically NULL::typename or value::typename casts; we
-	// extract the type name from the CastExpr rather than the runtime value.
-	case "enum_first", "enum_last":
-		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		v := et.Values[0]
-		if strings.EqualFold(x.Name, "enum_last") {
-			v = et.Values[len(et.Values)-1]
-		}
-		if err := checkSafeEnumUse(ctx, et, v, 0); err != nil {
-			return NullDatum, err
-		}
-		return NewStringDatum(v.Label), nil
-
-	case "enum_range", "enum_range_bounds":
-		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
-		if !ok {
-			return NullDatum, nil
-		}
-		vals := et.Values
-		if len(x.Args) >= 2 {
-			// enum_range(lo, hi): lo=NULL means start from first; hi=NULL means end at last.
-			loVal, loErr := evalExprSlot(x.Args[0], slot, ctx)
-			hiVal, hiErr := evalExprSlot(x.Args[1], slot, ctx)
-			if err := cmp.Or(loErr, hiErr); err != nil {
-				return NullDatum, err
-			}
-			if !loVal.IsNull() {
-				loStr := loVal.StringValue()
-				for i, v := range vals {
-					if v.Label == loStr {
-						vals = vals[i:]
-						break
-					}
-				}
-			}
-			if !hiVal.IsNull() {
-				hiStr := hiVal.StringValue()
-				for i, v := range vals {
-					if v.Label == hiStr {
-						vals = vals[:i+1]
-						break
-					}
-				}
-			}
-		}
-		// Check if any value in range is an unsafe pending enum value.
-		for _, ev := range vals {
-			if err := checkSafeEnumUse(ctx, et, ev, 0); err != nil {
-				return NullDatum, err
-			}
-		}
-		// Convert []EnumValue → []string for formatTextArray.
-		labels := make([]string, len(vals))
-		for i, ev := range vals {
-			labels[i] = ev.Label
-		}
-		return NewStringDatum(formatTextArray(labels)), nil
 
 	// ── Advisory lock functions (M0096-0003) ──────────────────────────────
 	// All variants block/return immediately depending on lock availability.
@@ -14331,8 +14439,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToUpper(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := upperOf(x.Collation, "upper() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "lower":
 		if len(x.Args) == 1 {
@@ -14346,8 +14457,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToLower(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := lowerOf(x.Collation, "lower() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "initcap":
 		if len(x.Args) == 1 {
@@ -14355,8 +14469,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
-			return NewStringDatum(initCap(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			out, err := initCap(x.Collation, bpcharArgAsText(x.Args[0], s.StringValue()))
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(out), nil
 		}
 	case "btrim":
 		// btrim(text [, chars]) — trim chars from both ends
@@ -16259,6 +16376,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 	case "greatest":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -16271,7 +16389,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp > 0 {
 				best = v
 			}
@@ -16279,6 +16401,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return best, nil
 	case "least":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -16291,7 +16414,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp < 0 {
 				best = v
 			}
@@ -16445,7 +16572,7 @@ case "pg_char_to_encoding":
 			if err != nil || v.IsNull() {
 				return NullDatum, err
 			}
-			return Datum{Kind: KindInt, Int: int64(len(v.Format()))}, nil
+			return NewIntDatum(columnSize(ctx, x.Args[0], v)), nil
 		}
 	case "session_user":
 		// session_user() is the authenticated login role, unaffected by SET
@@ -17441,22 +17568,6 @@ func currtid2TIDCheck(relname string, tbl *catalog.Table, block uint32, offset u
 	return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 }
 
-// initCap returns s with the first letter of each word capitalized. M0097-0005.
-func initCap(s string) string {
-	words := strings.Fields(s)
-	for i, w := range words {
-		runes := []rune(w)
-		if len(runes) > 0 {
-			runes[0] = unicode.ToUpper(runes[0])
-			for j := 1; j < len(runes); j++ {
-				runes[j] = unicode.ToLower(runes[j])
-			}
-			words[i] = string(runes)
-		}
-	}
-	return strings.Join(words, " ")
-}
-
 // padLeft left-pads s to length n using the fill string. M0097-0005.
 // PG clamps a negative target length to 0 before any buffer sizing
 // (postgres/src/backend/utils/adt/varlena.c text_lpad), returning ''.
@@ -17754,34 +17865,24 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 					return NullDatum, err
 				}
 			}
-			return regexSubstring(ctx, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
+			return regexSubstring(ctx, x.Collation, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr second argument must be integer"}
 	}
-	// bytea_substr (varlena.c) slices BYTES and returns bytea. The window
-	// arithmetic below is already byte-indexed, so the only difference is the
-	// Kind of the result — without it `substring(<bytea> from 2 for 1)` would
-	// hand back a text datum that the wire renderer hex-dumps as garbage.
-	// M0125-0021.
-	mkResult := NewStringDatum
+	// bytea_substr (varlena.c) counts bytes and returns bytea, text_substr counts
+	// characters. M0125-0021.
+	mkResult, offset := NewStringDatum, charOffset
 	if src.Kind == KindBytes {
-		mkResult = func(v string) Datum { return NewBytesDatum([]byte(v)) }
+		mkResult, offset = func(v string) Datum { return NewBytesDatum([]byte(v)) }, byteOffset
 	}
-	s := src.StringValue()
+	s := coerceBpcharArgDatum(x.Args[0], src).StringValue()
 	from := fromArg.Int
 	// Upstream's text_substring: 1-based start, treat values <=0 as
 	// shifting the window left of the string. With no length, the
 	// window is open-ended on the right, so a non-positive `from`
 	// just clamps to position 1.
 	if len(x.Args) == 2 {
-		if from < 1 {
-			from = 1
-		}
-		idx := int(from) - 1
-		if idx >= len(s) {
-			return mkResult(""), nil
-		}
-		return mkResult(s[idx:]), nil
+		return mkResult(s[offset(s, max(from, 1)-1):]), nil
 	}
 	cntArg, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil {
@@ -17800,30 +17901,29 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 		// call). M0134-0070.
 		return Datum{}, &ExecError{Code: "22011", Message: "negative substring length not allowed"}
 	}
-	end := from + count
-	if from < 1 {
-		from = 1
-	}
-	startIdx := int(from) - 1
-	endIdx := int(end) - 1
-	if endIdx < startIdx {
-		endIdx = startIdx
-	}
-	if startIdx >= len(s) {
-		return mkResult(""), nil
-	}
-	if endIdx > len(s) {
-		endIdx = len(s)
-	}
-	return mkResult(s[startIdx:endIdx]), nil
+	start := max(from, 1)
+	s = s[offset(s, start-1):]
+	return mkResult(s[:offset(s, max(from+count-start, 0))]), nil
 }
 
+// byteOffset is n, or the length of s where that is less.
+func byteOffset(s string, n int64) int { return int(min(n, int64(len(s)))) }
+
+// charOffset is the byte offset of character n of s, counted from 0, or the end.
+func charOffset(s string, n int64) int {
+	for i := range s {
+		if n == 0 {
+			return i
+		}
+		n--
+	}
+	return len(s)
+}
 
 // evalOverlay implements the SQL-standard
 // OVERLAY(str PLACING replacement FROM start [FOR count]) function,
 // desugared by the parser to overlay(str, replacement, start[, count]).
-// Mirrors evalSubstr's byte-indexed simplification (no multibyte
-// correctness) and text/bytea Kind-branch structure. M0134-0070.
+// Text counts characters, bytea and bit strings bytes. M0134-0070.
 // PG oracle: postgres/src/backend/utils/adt/varlena.c text_overlay
 // (~line 1167) and bytea_overlay (~line 3221) — same algorithm/errors.
 func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
@@ -17857,13 +17957,14 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 
 	// bytea_overlay (varlena.c) slices BYTES and returns bytea — same split
 	// as evalSubstr's text/bytea Kind branch above. M0134-0070.
-	mkResult := NewStringDatum
+	mkResult, size, offset := NewStringDatum, utf8.RuneCountInString, charOffset
 	if src.Kind == KindBytes {
 		mkResult = func(v string) Datum { return NewBytesDatum([]byte(v)) }
+		size, offset = func(v string) int { return len(v) }, byteOffset
 	}
 
-	s := src.StringValue()
-	r := repl.StringValue()
+	s := coerceBpcharArgDatum(x.Args[0], src).StringValue()
+	r := coerceBpcharArgDatum(x.Args[1], repl).StringValue()
 	sp := startArg.Int
 	if sp <= 0 {
 		// text_overlay/bytea_overlay: sp<=0 raises this exact wording under
@@ -17873,7 +17974,7 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		return Datum{}, &ExecError{Code: "22011", Message: "negative substring length not allowed"}
 	}
 
-	sl := int64(len(r))
+	sl := int64(size(r))
 	if len(x.Args) == 4 {
 		cntArg, err := evalExprSlot(x.Args[3], slot, ctx)
 		if err != nil {
@@ -17888,25 +17989,13 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		sl = cntArg.Int
 	}
 
+	if sp+sl != int64(int32(sp+sl)) {
+		return Datum{}, &ExecError{Code: "22003", Message: "integer out of range"}
+	}
+
 	// result = substring(s, 1, sp-1) + r + substring(s, sp+sl, <rest>).
 	// Mirrors text_overlay's two text_substring calls (varlena.c).
-	part1End := int(sp) - 1
-	if part1End > len(s) {
-		part1End = len(s)
-	}
-	part1 := s[:part1End]
-
-	tailStart := sp + sl
-	if tailStart < 1 {
-		tailStart = 1
-	}
-	tailIdx := int(tailStart) - 1
-	var part2 string
-	if tailIdx < len(s) {
-		part2 = s[tailIdx:]
-	}
-
-	return mkResult(part1 + r + part2), nil
+	return mkResult(s[:offset(s, sp-1)] + r + s[offset(s, max(sp+sl-1, 0)):]), nil
 }
 
 // evalFloat8Timestamptz is to_timestamp(double precision), PG's
@@ -18494,10 +18583,10 @@ func applyPgFormatFull(fmtStr string, args []Datum) (string, error) {
 // padString pads s to at least minWidth characters. If leftAlign, spaces are
 // added on the right; otherwise on the left.
 func padString(s string, minWidth int, leftAlign bool) string {
-	if minWidth <= 0 || len(s) >= minWidth {
+	if minWidth <= 0 || utf8.RuneCountInString(s) >= minWidth {
 		return s
 	}
-	pad := strings.Repeat(" ", minWidth-len(s))
+	pad := strings.Repeat(" ", minWidth-utf8.RuneCountInString(s))
 	if leftAlign {
 		return s + pad
 	}
@@ -19207,12 +19296,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 				}
 				return NewStringDatum(out), nil
 			}
-			sort, err := enumIn(ctx, et, label, x.Pos())
-			if err != nil {
-				return NullDatum, err
-			}
-			// KindEnum, for correct ORDER BY semantics.
-			return NewEnumDatum(sort, label), nil
+			return enumIn(ctx, et, label, x.Pos())
 		}
 	}
 	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
@@ -19308,7 +19392,14 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		return d, err
 	}
 	if !v.IsNull() && isStringTargetType(castTargetType) {
-		if text, ok := typedCastText(ctx, castSourceType(x, v), v); ok {
+		from := castSourceType(x, v)
+		if from.Name == "inet" && castTargetType == "name" {
+			from.Name = "cidr" // no cast function: CoerceViaIO
+		}
+		if castTargetType == "name" && v.Kind == KindString && isTextTypeName(from.Name) && !from.IsArray && !bpcharCatalogType(from) {
+			return evalNameCast(v.StringValue()), nil // evalCast takes '{a"b}' for an array
+		}
+		if text, ok := typedCastText(ctx, from, v); ok {
 			v = NewStringDatum(text)
 			if castTargetType == "text" {
 				return v, nil
@@ -20214,19 +20305,6 @@ func parseTimezoneOffsetString(s string) (int, error) {
 	return 0, fmt.Errorf("unrecognized timezone: %q", s)
 }
 
-// enumTypeNameFromArgs inspects planner-level argument expressions to find the
-// enum type name for enum_first / enum_last / enum_range. Arguments are
-// typically NULL::typename or value::typename casts; the CastExpr carries the
-// TargetType. M0097-0063.
-func enumTypeNameFromArgs(args []optimizer.Expr) string {
-	for _, arg := range args {
-		if cast, ok := arg.(*optimizer.CastExpr); ok {
-			return cast.TargetType
-		}
-	}
-	return ""
-}
-
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr
 // `(a, b)` or a ROW(a, b) call (planned as FuncCall{Name:"row"}).
 func rowCtorElems(e optimizer.Expr) ([]optimizer.Expr, bool) {
@@ -20377,8 +20455,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 			return nil, true, err
 		}
 	}
-	if len(x.Elems) == 0 {
-		return nil, true, nil
+	if len(x.Elems) == 0 && x.NotNullElem >= 0 && !x.Constructor {
+		return nil, true, nil // it can be the missing row of an outer join, which nothing tells
 	}
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
@@ -20411,23 +20489,12 @@ func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error
 //	row IS NOT NULL  → true iff EVERY field is non-null
 //
 // These are deliberately not inverses — a row mixing null and non-null fields
-// returns false for both — and the rule applies recursively to nested row
-// fields. This is what lets `whole_row IS NOT NULL` correctly report false for
+// returns false for both. A field that is itself a row counts as a value,
+// whatever its fields are (ExecEvalRowNullInt). This is what lets `whole_row IS NOT NULL` correctly report false for
 // an outer-join non-match (all fields null), as in pg_amcheck's database
 // resolution query `COUNT(*) FILTER (WHERE d IS NOT NULL)`. M0110-0003.
 func evalRowNullTest(re *optimizer.RowExpr, negated bool, slot SlotView, ctx *Context) (bool, error) {
 	for _, el := range re.Elems {
-		if sub, ok := el.(*optimizer.RowExpr); ok {
-			// Nested row: recurse with the same test (per SQL standard).
-			ok2, err := evalRowNullTest(sub, negated, slot, ctx)
-			if err != nil {
-				return false, err
-			}
-			if !ok2 {
-				return false, nil
-			}
-			continue
-		}
 		d, err := evalExprSlot(el, slot, ctx)
 		if err != nil {
 			return false, err
@@ -20961,6 +21028,18 @@ func isBpcharTypeName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// evalNameCast is text_name: a text of at most NAMEDATALEN - 1 bytes.
+func evalNameCast(s string) Datum {
+	if len(s) < 64 {
+		return NewStringDatum(s)
+	}
+	n := 63
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return NewStringDatum(s[:n])
 }
 
 // isTextTargetTypeName reports whether name is a target the bpchar cast strips

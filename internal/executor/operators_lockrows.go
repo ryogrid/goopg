@@ -1618,12 +1618,10 @@ func (o *lockRowsOp) refetchRow(rel storage.RelFileNode, ptr storage.ItemPointer
 	if gerr != nil {
 		return nil, nil
 	}
-	row := make(Row, len(cols))
-	natts := int(tup.Header.Infomask2 & 0x07FF)
-	if err := DecodeRowIntoMctxPGTuple(row, cols, tup.Data, tup.Bitmap, natts, nil); err != nil {
+	row, err := o.ctx.decodeHeapTuple(cols, tup)
+	if err != nil {
 		return nil, unreadableTuple(rel, ptr, err)
 	}
-	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return cloneRowOwned(row), nil
 }
 

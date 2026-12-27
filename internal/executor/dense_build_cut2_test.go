@@ -305,7 +305,7 @@ func TestDenseBuildBufRowsStayHeap(t *testing.T) {
 
 	o := cut1BuildOp(stmt)
 	rows := []Row{
-		{NewIntDatum(1), NewEnumDatum(3, "shipped"), cut1ArenaString(t, prod, "a")},
+		{NewIntDatum(1), testEnumDatum(3, "shipped"), cut1ArenaString(t, prod, "a")},
 		{NewIntDatum(2), NewToastPointerDatum([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}), cut1ArenaString(t, prod, "b")},
 		{NewIntDatum(3), NewStringDatum("owned-heap"), NewIntDatum(7)},
 		{NewIntDatum(4), NewBytesDatum([]byte{0xaa, 0xbb}), cut1ArenaBytes(t, prod, []byte{0x01})},

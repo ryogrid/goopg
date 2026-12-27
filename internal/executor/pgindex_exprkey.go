@@ -25,7 +25,7 @@ import (
 // a synthetic column typed by the expression's result, and the expression
 // resolved against idx.Table. ok is false when the capability is off, the
 // attribute is a plain column, or the expression cannot be resolved or typed.
-func pgIndexExprKey(idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr, bool) {
+func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr, bool) {
 	if !catalog.ExpressionIndexTupleKeys() || idx == nil || idx.Table == nil ||
 		i >= len(idx.Columns) || idx.Columns[i] != "" ||
 		i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
@@ -38,6 +38,9 @@ func pgIndexExprKey(idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr,
 	t, ok := optimizer.ExprResultType(e)
 	if !ok || t.Name == "" {
 		return nil, nil, false
+	}
+	if im != nil {
+		t.Class = im.TypeClass(t, idx.Table.DBOid)
 	}
 	return &catalog.Column{Type: t, Ordinal: -1}, e, true
 }
@@ -76,7 +79,7 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 			vals = append(vals, kv[0])
 			continue
 		}
-		col, e, ok := pgIndexExprKey(idx, i)
+		col, e, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
 		if !ok {
 			return nil, nil, false, nil
 		}
@@ -144,9 +147,9 @@ func expressionBuildKeyDescription(ctx *Context, idx *catalog.Index, row Row, nu
 
 // IndexExprKey is one expression key restored from pg_index.indexprs.
 type IndexExprKey struct {
-	Expr     *parser.Expr
-	Text     string // ColExprStrings form (defaultExprToSQL)
-	TypeName string // result type name over the owning table, "" if unresolved
+	Expr *parser.Expr
+	Text string       // ColExprStrings form (defaultExprToSQL)
+	Type catalog.Type // result type over the owning table, without its Class; no name if unresolved
 }
 
 // ParseIndexExprsText splits a heap-persisted indexprs text (IndexExprsText:
@@ -223,7 +226,7 @@ func matchingParen(s string, open int) int {
 // an expression still resolves its unbound column). M0148-0001c3a8.
 func indexKeyColumnAt(ctx *Context, tbl *catalog.Table, idx *catalog.Index, i int) (*catalog.Column, bool) {
 	if i < len(idx.Columns) && idx.Columns[i] == "" {
-		col, _, ok := pgIndexExprKey(idx, i)
+		col, _, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
 		return col, ok
 	}
 	return ctx.Catalog.LookupColumn(tbl, idx.Columns[i])

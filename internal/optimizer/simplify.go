@@ -77,7 +77,8 @@ func (f *folder) simplify(e Expr) (out Expr) {
 		isNull, ok := isConstForm(a)
 		allConst, anyNull = allConst && ok, anyNull || ok && isNull
 	}
-	if !allConst && !anyNull || len(args) == 0 && !isPlainCall(e) {
+	inRange := !allConst && !anyNull && len(args) == 2 && elementInRange(e)
+	if !allConst && !anyNull && !inRange || len(args) == 0 && !isPlainCall(e) {
 		return nil
 	}
 	defer func() {
@@ -89,6 +90,9 @@ func (f *folder) simplify(e Expr) (out Expr) {
 		}
 	}()
 	t := f.typer()
+	if inRange {
+		return f.simplifyElementInRange(t, e, args)
+	}
 	e = f.inlineConcat(t, e, allConst)
 	// A number beyond int4 keeps its cast: that makes restrictionKeyUsable refuse it as
 	// the key of an int4 index, which cannot hold it.
@@ -208,9 +212,9 @@ func (f *folder) inlineConcat(t argTyper, e Expr, allConst bool) Expr {
 	c := *x
 	switch t.c.OperatorOf("||", t.typeOf(x.Left), t.typeOf(x.Right)).Code {
 	case 2003: // textanycat
-		c.Right = f.fold(&CastExpr{pos: x.pos, Operand: x.Right, TargetType: "text"})
+		c.Right = f.fold(&CastExpr{pos: x.pos, Operand: x.Right, TargetType: "text", SourceType: exprType(x.Right).Name})
 	case 2004: // anytextcat
-		c.Left = f.fold(&CastExpr{pos: x.pos, Operand: x.Left, TargetType: "text"})
+		c.Left = f.fold(&CastExpr{pos: x.pos, Operand: x.Left, TargetType: "text", SourceType: exprType(x.Left).Name})
 	default:
 		return e
 	}

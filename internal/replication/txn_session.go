@@ -21,7 +21,7 @@ type TxnSession interface {
 	// PinSnapshotAt gives the transaction a snapshot in which exactly the
 	// transactions committed before the returned WAL position are visible;
 	// insertLSN reports the end of everything appended to WAL.
-	PinSnapshotAt(insertLSN func() uint64) (uint64, error)
+	PinSnapshotAt(ctx context.Context, insertLSN func() uint64) (uint64, error)
 }
 
 type txnSessionKey struct{}

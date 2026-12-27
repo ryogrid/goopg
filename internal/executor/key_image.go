@@ -368,7 +368,7 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		if et, ok := im.LookupEnum(t.Name); ok {
-			return enumKeyEncoder(et)
+			return enumKeyEncoder(im, et)
 		}
 		if base, ok := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); ok && (base.IsArray || base.Name != t.Name) {
 			return newKeyEncoder(ctx, base)
@@ -404,7 +404,7 @@ func oidVectorOfText(s string) ([]uint32, error) {
 }
 
 // enumKeyEncoder is the order of enum_cmp.
-func enumKeyEncoder(et *catalog.EnumType) keyEncoder {
+func enumKeyEncoder(im *catalog.InMemory, et *catalog.EnumType) keyEncoder {
 	order := make(map[string]float64, len(et.Values))
 	for _, v := range et.Values {
 		order[v.Label] = v.SortOrder
@@ -415,7 +415,11 @@ func enumKeyEncoder(et *catalog.EnumType) keyEncoder {
 		}
 		o, ok := order[d.StringValue()]
 		if !ok {
-			return nil, &ExecError{Code: "22P02", Message: "invalid input value for enum " + et.Name + ": \"" + d.StringValue() + "\""}
+			v := labelOfValue(im, et, d.StringValue())
+			if v == nil {
+				return nil, &ExecError{Code: "22P02", Message: "invalid input value for enum " + et.Name + ": \"" + d.StringValue() + "\""}
+			}
+			o = v.SortOrder
 		}
 		return append(buf, nbtree.EncodeFloat8(o)...), nil
 	}

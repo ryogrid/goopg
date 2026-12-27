@@ -40,11 +40,11 @@ func pruneDummyUnionAllArms(n Node) Node {
 		keepDroppedCTEs(dummy, right)
 		return dummy
 	case ld:
-		member := renameSetOpMember(onlySetOpMember(right), s.Output(), s.pos)
+		member := renameSetOpMember(onlySetOpMember(right, s.appendRel != nil && s.appendMemberRight == 0), s.Output(), s.pos)
 		keepDroppedCTEs(member, left)
 		return member
 	case rd:
-		member := renameSetOpMember(onlySetOpMember(left), s.Output(), s.pos)
+		member := renameSetOpMember(onlySetOpMember(left, s.appendRel != nil && s.appendMemberLeft == 0), s.Output(), s.pos)
 		keepDroppedCTEs(member, right)
 		return member
 	}
@@ -57,11 +57,26 @@ func pruneDummyUnionAllArms(n Node) Node {
 }
 
 // onlySetOpMember marks the relation of a member that is left alone: it is not the one
-// that the query reads.
-func onlySetOpMember(member Node) Node {
+// that the query reads. simple is for one that needs no Subquery Scan. In a chain of
+// three the outer link does not know that of the first member; its scan is marked by the
+// inner link already, and foreignInputOf does not find it again.
+func onlySetOpMember(member Node, simple bool) Node {
+	if simple {
+		n := member
+		for {
+			if x, ok := n.(*Project); ok {
+				n = x.Child
+				continue
+			}
+			break
+		}
+		if x, ok := n.(interface{ setLoneMember() }); ok && isTargetLeaf(n) {
+			x.setLoneMember()
+		}
+	}
 	if in := foreignInputOf(member); in != nil {
 		for _, b := range in.ctx.BaseContexts() {
-			b.Scan.alone = true
+			b.Scan.alone, b.Scan.onlyMember = true, simple && in.ctx.Join == nil
 		}
 		// The search of the query above takes the node.
 		n := member
@@ -77,7 +92,7 @@ func onlySetOpMember(member Node) Node {
 				n = x.Child
 				continue
 			case *ForeignScan:
-				x.alone = true
+				x.alone, x.onlyMember = true, simple && in.ctx.Join == nil
 			}
 			return member
 		}

@@ -26,7 +26,7 @@ func TestEncodeArbiterExprKeyCoversNonTextKinds(t *testing.T) {
 		{"numeric", Datum{Kind: KindNumeric, Int: 12345, Scale: 2}},
 		{"timestamp", NewTimeDatum(ts)},
 		{"bool", NewBoolDatum(true)},
-		{"enum", NewEnumDatum(3, "green")},
+		{"enum", testEnumDatum(3, "green")},
 		{"bytes", NewBytesDatum([]byte{0x00, 0x01, 0x7f})},
 	} {
 		if got := encodeArbiterExprKey(nil, tc.v, nil, 0); got == nil {
@@ -51,7 +51,7 @@ func TestEncodeArbiterExprKeyOrderPreserving(t *testing.T) {
 		{"timestamp", NewTimeDatum(time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)),
 			NewTimeDatum(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))},
 		{"bool", NewBoolDatum(false), NewBoolDatum(true)},
-		{"enum", NewEnumDatum(1, "red"), NewEnumDatum(2, "green")},
+		{"enum", testEnumDatum(1, "red"), testEnumDatum(2, "green")},
 		{"bytes", NewBytesDatum([]byte{0x01, 0x02}), NewBytesDatum([]byte{0x02})},
 		{"int", NewIntDatum(-5), NewIntDatum(5)},
 	} {

@@ -147,7 +147,11 @@ func (s *Server) abortExplicitBlock(ctx *executor.Context, connTx *connTxState) 
 		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 		executor.ProcessRollbackUndos(ctx, sess)
 	}
-	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
+	if connTx.finishesPrepared {
+		_ = ctx.RollbackPrepared(connTx.Tx())
+	} else {
+		_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
+	}
 	connTx.XactCallbacks.Abort()
 	s.endExplicitBlock(ctx, connTx, true)
 }

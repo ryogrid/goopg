@@ -3392,7 +3392,7 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 			nullDefined = true
 			st.NotNull = f.notNull
 			if f.notNull {
-				st.NotNullName = f.name
+				st.NotNullName, st.notNullAt = f.name, len(st.Checks)
 			} else {
 				st.NotNullName = ""
 			}

@@ -409,6 +409,19 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT oid, cust FROM orders WHERE oid = ANY (ARRAY
 SELECT oid, cust FROM orders WHERE oid = ANY (ARRAY(SELECT g FROM generate_series(1, 2) g)) ORDER BY oid;
 EXPLAIN (VERBOSE, COSTS OFF) WITH big AS MATERIALIZED (SELECT oid, cust FROM orders WHERE oid < 4) SELECT c.name FROM big, customers_1 c WHERE c.cust = big.cust AND c.cust = ANY (ARRAY(SELECT cust FROM big));
 SELECT count(*) FROM orders WHERE oid = ANY (ARRAY(SELECT NULL::int));
+CREATE TABLE wanted (k text, c text COLLATE "C", vc varchar(9), i int, a int[]);
+INSERT INTO wanted SELECT k, k, k, g, ARRAY[g, g + 1] FROM (SELECT k, row_number() OVER (ORDER BY k)::int g FROM tkey) t WHERE g % 7 = 1;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT k FROM wanted)) ORDER BY k;
+SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT k FROM wanted)) ORDER BY k;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT lower(k) || '' FROM wanted UNION ALL SELECT max(vc) FROM wanted)) ORDER BY k;
+SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT lower(k) || '' FROM wanted UNION ALL SELECT max(vc) FROM wanted)) ORDER BY k;
+-- not sent: the array has the collation C
+EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT c FROM wanted)) ORDER BY k;
+SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT c FROM wanted)) ORDER BY k;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM tkey WHERE k = ANY (ARRAY(SELECT k COLLATE "C" FROM wanted)) ORDER BY k;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT oid, cust FROM orders WHERE oid = ANY (ARRAY(SELECT a FROM wanted)) ORDER BY oid;
+SELECT oid, cust FROM orders WHERE oid = ANY (ARRAY(SELECT a FROM wanted)) ORDER BY oid;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM tkey WHERE k = (SELECT min(k) FROM wanted);
 PREPARE upd(int, numeric) AS UPDATE orders SET amount = $2 WHERE oid = $1;
 EXPLAIN (VERBOSE, COSTS OFF) EXECUTE upd(42, 7);
 EXECUTE upd(42, 7);

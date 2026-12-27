@@ -2548,32 +2548,6 @@ a_expr:
 				}
 				$$ = NewExistsExpr($<p>1, false, sub)
 			}
-	| CASE cse_wl END_P
-			{
-				wl := $2.(*whenList)
-				$$ = NewCaseExpr($<p>1, nil, wl.items, nil)
-			}
-	| CASE cse_wl ELSE a_expr END_P
-			{
-				wl := $2.(*whenList)
-				$$ = NewCaseExpr($<p>1, nil, wl.items, $4)
-			}
-	/* SIMPLE form: CASE operand WHEN value THEN ... (gram.y case_expr's
-	   case_arg). NewCaseExpr has always taken an operand — only the grammar
-	   was missing, so `CASE x WHEN 1 THEN 2 END` was a syntax error on the
-	   routed SELECT path in every shape. WHEN is a reserved keyword and cannot
-	   start an a_expr, so the operand is LALR(1)-unambiguous against the
-	   searched form above. */
-	| CASE a_expr cse_wl END_P
-			{
-				wl := $3.(*whenList)
-				$$ = NewCaseExpr($<p>1, $2, wl.items, nil)
-			}
-	| CASE a_expr cse_wl ELSE a_expr END_P
-			{
-				wl := $3.(*whenList)
-				$$ = NewCaseExpr($<p>1, $2, wl.items, $5)
-			}
 
 	/* Generic operator terminal — gram.y `a_expr Op a_expr` (%left Op).
 	   Covers || << >> ~* !~ <@ @> && -> ->> #> #>> and any future
@@ -2863,6 +2837,10 @@ field_select_expr:
 			{
 				$$ = NewFieldSelect($<p>1, NewParamRef($<p>1, $1), $3)
 			}
+	| select_with_parens '.' attr_name
+			{
+				$$ = NewFieldSelect($<p>1, NewSubqueryExpr($<p>1, $1.(*SelectStmt)), $3)
+			}
 	| field_select_expr '.' attr_name
 			{
 				$$ = NewFieldSelect($1.Pos(), $1, $3)
@@ -2904,6 +2882,10 @@ c_expr:
 			{
 				$$ = NewIndirectionStar($<p>1, NewParamRef($<p>1, $1))
 			}
+	| select_with_parens '.' '*'
+			{
+				$$ = NewIndirectionStar($<p>1, NewSubqueryExpr($<p>1, $1.(*SelectStmt)))
+			}
 	/* `(expr).field[.field…]` — composite field selection (field_select_expr). */
 	| field_select_expr
 			{
@@ -2932,6 +2914,32 @@ c_expr:
 					schema = parts[len(parts)-2]
 				}
 				$$ = NewStarExpr($1.pos, schema, table)
+			}
+	| CASE cse_wl END_P
+			{
+				wl := $2.(*whenList)
+				$$ = NewCaseExpr($<p>1, nil, wl.items, nil)
+			}
+	| CASE cse_wl ELSE a_expr END_P
+			{
+				wl := $2.(*whenList)
+				$$ = NewCaseExpr($<p>1, nil, wl.items, $4)
+			}
+	/* SIMPLE form: CASE operand WHEN value THEN ... (gram.y case_expr's
+	   case_arg). NewCaseExpr has always taken an operand — only the grammar
+	   was missing, so `CASE x WHEN 1 THEN 2 END` was a syntax error on the
+	   routed SELECT path in every shape. WHEN is a reserved keyword and cannot
+	   start an a_expr, so the operand is LALR(1)-unambiguous against the
+	   searched form above. */
+	| CASE a_expr cse_wl END_P
+			{
+				wl := $3.(*whenList)
+				$$ = NewCaseExpr($<p>1, $2, wl.items, nil)
+			}
+	| CASE a_expr cse_wl ELSE a_expr END_P
+			{
+				wl := $3.(*whenList)
+				$$ = NewCaseExpr($<p>1, $2, wl.items, $5)
 			}
 	/* B'...' / X'...' — the adapter delivers both as BCONST with legacy's
 	   marker byte in the value; bitStringConst reproduces decodeBitStringLit
@@ -3348,6 +3356,14 @@ b_expr:
 	| b_expr TYPECAST cast_typename
 			{
 				$$ = castTo(yylex, $1, *$3, nil, $<p>3, $<p>2)
+			}
+	| b_expr TYPECAST cast_typename '(' ICONST ')' opt_array_tail
+			{
+				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
+			}
+	| b_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail
+			{
+				$$ = castTo(yylex, $1, $3.withArrays($9), []int64{int64($5), $7}, $<p>3, $<p>2)
 			}
 	| b_expr '^' b_expr
 			{
@@ -3975,7 +3991,7 @@ opt_array_tail:
 	| ARRAY '[' ICONST ']'     { $$ = 1 }
 
 opt_array_bounds:
-		/* empty */          { $$ = 0 }
+		/* empty */ %prec UMINUS { $$ = 0 } /* '[' is of the type */
 	| '[' ']' opt_array_bounds { $$ = $3 + 1 }
 	| '[' ICONST ']' opt_array_bounds { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
 

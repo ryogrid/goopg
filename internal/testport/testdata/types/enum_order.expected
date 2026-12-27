@@ -1,0 +1,687 @@
+-- Values of an enum that no scan has read are ordered as the type is, not by label.
+create type en as enum ('z','m','a'); create type p as (e en, i int); create domain de as en; create type er as range (subtype=en);
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+create table t(id int, v en, va en[], c p, d de, r er); insert into t values (1,'a','{a,z}','(a,1)','a','[z,a)'),(2,'z','{z,a}','(z,1)','z','[z,m)'),(3,'m','{m}','(m,1)','m','[m,a]');
+CREATE TABLE
+INSERT 0 3
+select unnest(va) u from t order by 1;
+ u 
+---
+ z
+ z
+ m
+ a
+ a
+(5 rows)
+
+select id, va[1] from t order by va[1];
+ id | va 
+----+----
+  2 | z
+  3 | m
+  1 | a
+(3 rows)
+
+select id from t order by va;
+ id 
+----
+  2
+  3
+  1
+(3 rows)
+
+select id from t order by c;
+ id 
+----
+  2
+  3
+  1
+(3 rows)
+
+select id, (c).e from t order by (c).e;
+ id | e 
+----+---
+  2 | z
+  3 | m
+  1 | a
+(3 rows)
+
+select id from t order by d;
+ id 
+----
+  2
+  3
+  1
+(3 rows)
+
+select id from t order by r;
+ id 
+----
+  2
+  1
+  3
+(3 rows)
+
+select max(va[1]), min(va[1]), max((c).e), min((c).e), max(d), min(d) from t;
+ERROR:  function max(de) does not exist
+LINE 1: ...t max(va[1]), min(va[1]), max((c).e), min((c).e), max(d), mi...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select array_agg(v order by v), array_agg(v order by v desc) from t;
+ array_agg | array_agg 
+-----------+-----------
+ {z,m,a}   | {a,m,z}
+(1 row)
+
+select id from t where va[1] > 'z' order by id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+select id from t where (c).e > 'z' order by id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+select id from t where va[1] > v or (c).e < v order by id;
+ id 
+----
+(0 rows)
+
+select 'a'::en > 'z'::en, 'a'::text::en > 'z'::text::en, ('{a,z}'::en[])[1] > 'z';
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | t
+(1 row)
+
+select greatest('z'::en,'a'), least('z','a'::en), greatest(va[1], v), least((c).e, 'm') from t order by id;
+ greatest | least | greatest | least 
+----------+-------+----------+-------
+ a        | z     | a        | m
+ a        | z     | z        | z
+ a        | z     | m        | m
+(3 rows)
+
+select id from t where v between 'z' and 'm' order by id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+select x from (values ('a'::en),('z'),('m')) q(x) order by x;
+ x 
+---
+ z
+ m
+ a
+(3 rows)
+
+select x from unnest('{a,z,m}'::en[]) x order by x;
+ x 
+---
+ z
+ m
+ a
+(3 rows)
+
+select x from unnest(enum_range(null::en)) x order by x desc;
+ x 
+---
+ a
+ m
+ z
+(3 rows)
+
+select lower(r), upper(r) from t order by lower(r), upper(r);
+ lower | upper 
+-------+-------
+ z     | m
+ z     | a
+ m     | a
+(3 rows)
+
+select v from t union select 'm' order by 1;
+ v 
+---
+ z
+ m
+ a
+(3 rows)
+
+create function f(x en) returns en language sql as 'select x'; create function g(x en) returns setof en language plpgsql as $$ declare y en; begin for y in select v from t order by v loop return next y; end loop; if x > 'z' then return next x; end if; end $$;
+CREATE FUNCTION
+CREATE FUNCTION
+select f(v) from t order by f(v); select * from g('a'); select * from g('m') q order by q;
+ f 
+---
+ z
+ m
+ a
+(3 rows)
+
+ g 
+---
+ z
+ m
+ a
+ a
+(4 rows)
+
+ q 
+---
+ z
+ m
+ m
+ a
+(4 rows)
+
+select rank() over (order by va[1]), id from t order by 1; select va[1], count(*) from t group by 1 order by 1;
+ rank | id 
+------+----
+    1 |  2
+    2 |  3
+    3 |  1
+(3 rows)
+
+ va | count 
+----+-------
+ z  |     1
+ m  |     1
+ a  |     1
+(3 rows)
+
+select id from t where v > any(array['z','m']::en[]) order by id; select id from t where v = any(va) order by id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+prepare q(en) as select id from t where v > $1 order by id; execute q('z'); prepare q2 as select id from t where va[1] > $1 order by id; execute q2('z');
+PREPARE
+ id 
+----
+  1
+  3
+(2 rows)
+
+PREPARE
+ id 
+----
+  1
+  3
+(2 rows)
+
+select id from t where row(v,id) > row('m'::en,0) order by id; select id from t where c > row('m'::en,0)::p order by id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+ id 
+----
+  1
+  3
+(2 rows)
+
+with recursive r(x) as (select 'a'::en union all select 'z') select x from r order by x;
+ x 
+---
+ z
+ a
+(2 rows)
+
+select x.e from jsonb_to_recordset('[{"e":"a"},{"e":"z"}]') as x(e en) order by x.e;
+ e 
+---
+ z
+ a
+(2 rows)
+
+select enum_first(v), enum_range('z', v) from t order by v;
+ enum_first | enum_range 
+------------+------------
+ z          | {z}
+ z          | {z,m}
+ z          | {z,m,a}
+(3 rows)
+
+select mode() within group (order by va[1]) , percentile_disc(0.5) within group (order by va[1]) from t;
+ mode | percentile_disc 
+------+-----------------
+ z    | m
+(1 row)
+
+create table i(a en[], c p); create index on i(a); create index on i(c); insert into i select va, c from t; set enable_seqscan=off; select a from i order by a; select c from i order by c; select c from i where c > '(z,5)'; reset enable_seqscan;
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+INSERT 0 3
+SET
+   a   
+-------
+ {z,a}
+ {m}
+ {a,z}
+(3 rows)
+
+   c   
+-------
+ (z,1)
+ (m,1)
+ (a,1)
+(3 rows)
+
+ERROR:  input of anonymous composite types is not implemented
+LINE 1: select c from i where c > '(z,5)';
+                                  ^
+RESET
+select first_value(va[1]) over (order by va[1] desc) from t limit 1; select distinct va[1] from t order by 1; select distinct on (va[1]) va[1], id from t order by va[1];
+ first_value 
+-------------
+ a
+(1 row)
+
+ va 
+----
+ z
+ m
+ a
+(3 rows)
+
+ va | id 
+----+----
+ z  |  2
+ m  |  3
+ a  |  1
+(3 rows)
+
+select a.id, b.id from t a join t b on a.va[1] = b.v order by 1; set enable_hashjoin=off; set enable_nestloop=off; select a.id, b.id from t a join t b on a.va[1] = b.v order by 1; 
+ id | id 
+----+----
+  1 |  1
+  2 |  2
+  3 |  3
+(3 rows)
+
+SET
+SET
+ id | id 
+----+----
+  1 |  1
+  2 |  2
+  3 |  3
+(3 rows)
+
+select range_agg(r) from t; select r @> 'a'::en, 'm'::en <@ r from t order by id; select width_bucket('m'::en, array['z','a']::en[]); select array_position(va,'a'), array_sort(va) from t order by id;
+ range_agg 
+-----------
+ {[z,a]}
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ f        | t
+ f        | f
+ t        | t
+(3 rows)
+
+ width_bucket 
+--------------
+            1
+(1 row)
+
+ array_position | array_sort 
+----------------+------------
+              1 | {z,a}
+              2 | {z,a}
+                | {m}
+(3 rows)
+
+select case when id=1 then 'a'::en else 'z' end x from t order by x; select coalesce(va[2], v) x from t order by x, id; select nullif(va[1],'q') from t;
+ x 
+---
+ z
+ z
+ a
+(3 rows)
+
+ x 
+---
+ z
+ m
+ a
+(3 rows)
+
+ERROR:  invalid input value for enum en: "q"
+LINE 1: select nullif(va[1],'q') from t;
+                            ^
+create aggregate mx(en) (sfunc = enum_larger, stype = en); select mx(va[1]) from t; select enum_larger(va[1],'z') from t order by id; select enum_cmp(va[1],'m') from t order by id;
+CREATE AGGREGATE
+ mx 
+----
+ a
+(1 row)
+
+ enum_larger 
+-------------
+ a
+ z
+ m
+(3 rows)
+
+ enum_cmp 
+----------
+        1
+       -1
+        0
+(3 rows)
+
+drop aggregate mx(en); drop function f(en), g(en); drop table t, i; deallocate all; reset enable_hashjoin; reset enable_nestloop;
+DROP AGGREGATE
+DROP FUNCTION
+DROP TABLE
+DEALLOCATE ALL
+RESET
+RESET
+create table t(id int, v en); insert into t values (1,'a'),(2,'z');
+CREATE TABLE
+INSERT 0 2
+select pg_typeof(enum_range(null::en)), pg_typeof(enum_first(v)), pg_typeof(enum_range(v,'a')), pg_typeof(enum_last(null::en)) from t;
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------
+ en[]      | en        | en[]      | en
+ en[]      | en        | en[]      | en
+(2 rows)
+
+select x, pg_typeof(x) from unnest(enum_range(null::en)) x order by x desc;
+ x | pg_typeof 
+---+-----------
+ a | en
+ m | en
+ z | en
+(3 rows)
+
+select x from unnest(enum_range('m'::en, null)) x order by x; select unnest(enum_range(v)) u from t where id=1 order by u;
+ x 
+---
+ m
+ a
+(2 rows)
+
+ u 
+---
+ z
+ m
+ a
+(3 rows)
+
+select x from (select unnest(enum_range(null::en)) x) q order by x; select enum_first(v) x from t order by enum_last(v);
+ x 
+---
+ z
+ m
+ a
+(3 rows)
+
+ x 
+---
+ z
+ z
+(2 rows)
+
+select enum_larger(v,'m'), enum_smaller(v,'m'), enum_cmp(v,'m'), enum_eq(v,'a'), enum_ne(v,'a'), enum_lt(v,'m'), enum_le(v,'m'), enum_gt(v,'m'), enum_ge(v,'m') from t order by id;
+ enum_larger | enum_smaller | enum_cmp | enum_eq | enum_ne | enum_lt | enum_le | enum_gt | enum_ge 
+-------------+--------------+----------+---------+---------+---------+---------+---------+---------
+ a           | m            |        1 | t       | f       | f       | f       | t       | t
+ m           | z            |       -1 | f       | t       | t       | t       | f       | f
+(2 rows)
+
+select enum_larger('m','z'); select enum_larger(null, v) from t; select enum_first(1); select enum_range(null);  select enum_first(null::de); select pg_typeof(enum_larger('z'::de,'m'::de)); select enum_cmp('z'::de, 'm'::en);
+ERROR:  function enum_larger(unknown, unknown) does not exist
+LINE 1: select enum_larger('m','z');
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ enum_larger 
+-------------
+ 
+ 
+(2 rows)
+
+ERROR:  function enum_first(integer) does not exist
+LINE 1: select enum_first(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function enum_range(unknown) does not exist
+LINE 1: select enum_range(null);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function enum_first(de) does not exist
+LINE 1: select enum_first(null::de);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function enum_larger(de, de) does not exist
+LINE 1: select pg_typeof(enum_larger('z'::de,'m'::de));
+                         ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function enum_cmp(de, en) does not exist
+LINE 1: select enum_cmp('z'::de, 'm'::en);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select hashenum('a'::en) = hashenum(v), hashenumextended(v, 0) is not null from t;
+ ?column? | ?column? 
+----------+----------
+ t        | t
+ f        | t
+(2 rows)
+
+create table x(e en[] default enum_range(null::en)); drop table x, t;
+CREATE TABLE
+DROP TABLE
+create table t(id int, v en, va en[], c p); insert into t values (1,'a','{a,z}','(a,1)'),(2,'z','{z,a}','(z,1)'),(3,'m','{m}','(m,1)');
+CREATE TABLE
+INSERT 0 3
+do $$ declare a en := 'a'; b en := 'z'; rr record; tt t; pp p; aa en[] := '{a,z}'; x en; cur cursor for select * from t order by v; js jsonb; begin
+ select * into rr from t where id=1; select * into tt from t where id=1; pp := '(a,1)'; pp.e := 'm';
+ raise notice '% % % % % % % %', a > b, rr.v > b, pp.e > b, aa[1] > aa[2], rr.va[1] > b, aa > array['z']::en[], tt.v > b, (tt.c).e > b;
+ aa[1] := 'm'; raise notice '% %', aa[1] > b, aa[1] < a;
+ foreach x in array aa loop raise notice '% %', x, x > 'z'; end loop;
+ open cur; fetch cur into tt; raise notice '%', tt.v; fetch cur into rr; raise notice '% %', rr.v, rr.v > tt.v; close cur;
+ execute 'select v from t where v > $1 order by v desc limit 1' into x using b; raise notice '% %', x, x > b;
+ x := 'm'::text; raise notice '% %', x < a, greatest(x, b); case x when 'm' then raise notice 'm'; end case;
+ if x in ('z','m') then raise notice 'in'; end if;
+ for rr in select v, count(*) c from t group by v order by v loop raise notice '%', rr; end loop;
+ insert into t values (4, x, array[x, b], row(x, 2)) returning v, va[1], (c).e into a, b, x; raise notice '% % %', a, b < 'a', x > 'z';
+ js := '{"e":"a"}'; x := js->>'e'; raise notice '%', x > 'z';
+end $$;
+NOTICE:  t t t t t t t t
+NOTICE:  t t
+NOTICE:  m t
+NOTICE:  z f
+NOTICE:  z
+NOTICE:  m t
+NOTICE:  a t
+NOTICE:  t m
+NOTICE:  m
+NOTICE:  in
+NOTICE:  (z,1)
+NOTICE:  (m,1)
+NOTICE:  (a,1)
+NOTICE:  m t t
+NOTICE:  t
+DO
+create function lt(a en, b en) returns bool language sql as 'select a < b'; select lt(va[1], v), lt((c).e, 'a'), lt('z', va[1]) from t order by id;
+CREATE FUNCTION
+ lt | lt | lt 
+----+----+----
+ f  | f  | t
+ f  | t  | f
+ f  | t  | t
+ f  | t  | t
+(4 rows)
+
+create function outp(a en, out b en, out c en[]) language plpgsql as $$ begin b := a; c := array[a,'z']; end $$; select (outp(v)).b > 'z', (outp(v)).c[1] > 'z' from t order by id; select b > 'z', c[1] > 'm' from t, outp(t.v) o(b,c1) order by id;
+CREATE FUNCTION
+ ?column? | ?column? 
+----------+----------
+ t        | t
+ f        | f
+ t        | t
+ t        | t
+(4 rows)
+
+ERROR:  cannot subscript type p because it does not support subscripting
+LINE 1: select b > 'z', c[1] > 'm' from t, outp(t.v) o(b,c1) order b...
+                        ^
+create function tf() returns table (x en, y int) language plpgsql as $$ begin x := 'a'; y := 1; return next; return query select v, id from t; end $$; select * from tf() order by x, y; select x, count(*) from tf() group by x having x > 'z' order by 1;
+CREATE FUNCTION
+ x | y 
+---+---
+ z | 2
+ m | 3
+ m | 4
+ a | 1
+ a | 1
+(5 rows)
+
+ x | count 
+---+-------
+ m |     2
+ a |     2
+(2 rows)
+
+create temp table w as select va[1] e from t; select e from w order by e; create view vv as select va[1] e, max(v) over () m from t; select * from vv where e < m order by e;
+SELECT 4
+ e 
+---
+ z
+ m
+ m
+ a
+(4 rows)
+
+CREATE VIEW
+ e | m 
+---+---
+ z | a
+ m | a
+ m | a
+(3 rows)
+
+create function trg() returns trigger language plpgsql as $$ begin if new.v > 'z' then raise notice 'big % %', new.v, new.v > coalesce(old.v,'z'); end if; new.v := 'a'; return new; end $$; create trigger x before update on t for each row execute function trg(); update t set v = 'm' where id = 2 returning v > 'm', old.v, new.v, new.v > old.v;
+CREATE FUNCTION
+CREATE TRIGGER
+NOTICE:  big m t
+ ?column? | v | v | ?column? 
+----------+---+---+----------
+ t        | z | a | t
+(1 row)
+
+UPDATE 1
+merge into t using (values (2,'z'::en),(9,'m')) s(i, e) on t.id = s.i when matched and t.v > s.e then update set v = s.e when not matched then insert values (s.i, s.e, null, null) returning merge_action(), t.id, t.v, t.v > s.e;
+ merge_action | id | v | ?column? 
+--------------+----+---+----------
+ UPDATE       |  2 | a | t
+ INSERT       |  9 | m | f
+(2 rows)
+
+MERGE 2
+drop table t cascade;
+NOTICE:  drop cascades to view vv
+DROP TABLE
+create table t(id int, v en, va en[], c p); insert into t values (1,'a','{a,z}','(a,1)'),(2,'z','{z,a}','(z,1)'),(3,'m','{m}','(m,1)');
+CREATE TABLE
+INSERT 0 3
+do $$ declare b en := 'z'; x en; y en; r record; begin
+ execute 'select v from t where id=3' into x; raise notice '1 %', x > b;
+ select v into x from t where id=3; raise notice '2 %', x > b;
+ execute 'select v from t where id = 3 and v > $1' into x using b; raise notice '3 % %', x, x > b;
+ execute 'select $1' into x using b; raise notice '4 % %', x, x < 'm';
+ execute 'select id, v from t where id=3' into r; raise notice '5 % %', r.v, r.v > b;
+ execute 'select id, v from t where id=3' into y, x; end $$;
+NOTICE:  1 t
+NOTICE:  2 t
+NOTICE:  3 m t
+NOTICE:  4 z t
+NOTICE:  5 m t
+ERROR:  invalid input value for enum en: "3"
+CONTEXT:  PL/pgSQL function inline_code_block line 7 at EXECUTE
+do $$ declare b en := 'z'; x en; y int; n en; begin
+ execute 'select id, v from t where id=3' into y, x; raise notice '6 % %', x, x > b;
+ for x in execute 'select v from t order by v desc' loop raise notice '7 % %', x, x > b; end loop;
+ for x in select v from t order by v desc loop raise notice '8 % %', x, x > b; end loop;
+ for y, x in select id, va[1] from t order by id loop raise notice '9 % %', x, x > b; end loop;
+ update t set v = v where id = 3 returning v into x; raise notice '10 % %', x, x > b;
+ x := 'm'; n := x; raise notice '11 % %', n, n > b; x := (select v from t where id = 3); raise notice '12 % %', x, x > b;
+ x := null; raise notice '13 %', x > b;  end $$;
+NOTICE:  6 m t
+NOTICE:  7 a t
+NOTICE:  7 m t
+NOTICE:  7 z f
+NOTICE:  8 a t
+NOTICE:  8 m t
+NOTICE:  8 z f
+NOTICE:  9 a t
+NOTICE:  9 z f
+NOTICE:  9 m t
+NOTICE:  10 m t
+NOTICE:  11 m t
+NOTICE:  12 m t
+NOTICE:  13 <NULL>
+DO
+drop table t;
+DROP TABLE
+create table t(id int, v en, va en[], c p); insert into t values (1,'a','{a,z}','(a,1)'),(2,'z','{z,a}','(z,1)'),(3,'m','{m}','(m,1)');
+CREATE TABLE
+INSERT 0 3
+do $$ declare b en := 'z'; tt t; rr record; tu t%rowtype; cur cursor for select * from t order by v; begin
+ select * into tt from t where id=2; raise notice '1 %', tt.v < 'm'; raise notice '1b %', b < 'm'; raise notice '1c %', 'm' > tt.v; raise notice '1d % %', tt, pg_typeof(tt.v);
+ select * into rr from t where id=3; raise notice '2 % %', rr.v > b, pg_typeof(rr.v); raise notice '2b %', rr.v > tt.v; raise notice '2c %', rr.v < 'a';raise notice '2d %', b < rr.v;raise notice '2e %', tt.v < rr.v;
+ open cur; fetch cur into tt; raise notice '3 % %', tt.v, tt.v < 'm'; fetch cur into rr; raise notice '4 % % %', rr.v, rr.v>b, rr.v > tt.v; fetch cur into tu; raise notice '5 % % %', tu.v, tu.v>'m', tu.v > rr.v; close cur;
+ end $$;
+NOTICE:  1 t
+NOTICE:  1b t
+NOTICE:  1c t
+NOTICE:  1d (2,z,"{z,a}","(z,1)") en
+NOTICE:  2 t en
+NOTICE:  2b t
+NOTICE:  2c t
+NOTICE:  2d t
+NOTICE:  2e t
+NOTICE:  3 z t
+NOTICE:  4 m t t
+NOTICE:  5 a t t
+DO
+drop table t;
+DROP TABLE
+create table t(id int, v en, va en[], c p); insert into t values (1,'a','{a,z}','(a,1)'),(2,'z','{z,a}','(z,1)'),(3,'m','{m}','(m,1)');
+CREATE TABLE
+INSERT 0 3
+do $$ declare b en := 'z'; tt t; rr record; begin
+ select * into tt from t where id=2; select id, v into rr from t where id=3; raise notice '1 %', tt.v < 'm'::en;  raise notice '2 %', tt.v < rr.v; raise notice '3 %', (select tt.v < 'm');
+ tt := row(2,'z'); raise notice '4 % %', tt.v < 'm'::en, tt.v < 'm'; tt.v := 'z'; raise notice '5 % %', tt.v < 'm'::en, tt.v < 'm';
+ end $$;
+NOTICE:  1 t
+NOTICE:  2 t
+NOTICE:  3 t
+NOTICE:  4 t t
+NOTICE:  5 t t
+DO
+drop table t;
+DROP TABLE

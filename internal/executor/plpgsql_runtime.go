@@ -622,12 +622,15 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		return
 	}
 	targets = frame.triggerRowTargets(targets)
-	// The cast of a char(n) value to text drops its padding.
+	// The casts of char(n) and inet to text are not their output.
 	intoVariable := func(i, idx int) Datum {
 		v := row[i]
-		if to := frame.types[idx]; v.Kind == KindString && i < len(schema) && bpcharCatalogType(schema[i].Type) &&
-			isTextTypeName(to.Name) && !bpcharCatalogType(to) {
-			return NewStringDatum(bcTrimRight(v.StringValue()))
+		if v.Kind != KindString || i >= len(schema) {
+			return v
+		}
+		from, to := schema[i].Type, frame.types[idx]
+		if (bpcharCatalogType(from) || from.Name == "inet" && !from.IsArray) && isTextTypeName(to.Name) && !to.IsArray && !bpcharCatalogType(to) {
+			return NewStringDatum(castText(ctx, from, v))
 		}
 		return v
 	}
@@ -2393,6 +2396,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if len(stmts) == 0 {
 				return &ExecError{Code: "42601", Message: "empty query does not return tuples"}
 			}
+			if len(stmts) > 1 {
+				return &ExecError{Code: "0A000", Message: "RETURN QUERY EXECUTE of several statements is not supported"}
+			}
 			if s.Dynamic == nil {
 				if stmts[0], perr = frame.bindStatement(ctx, stmts[0]); perr != nil {
 					return perr
@@ -2504,25 +2510,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		var op Operator
 		var refused error
 		rowCount := 0
-		if err := ctx.inErrContext(at, func() error {
-			stmts, perr := parser.Parse(dynSQL)
-			if perr != nil {
-				if handled, err := runCompatDDL(ctx, dynSQL); handled {
-					return err
-				}
-				return syntaxError(perr)
-			}
-			if len(stmts) == 0 {
-				return nil
-			}
-			if isTransactionCommand(stmts[0]) {
-				refused = &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
-				return nil
-			}
-			if perr := refuseParams(stmts[0], dynSQL); perr != nil {
+		run := func(stmt parser.Stmt, last bool) error {
+			if perr := refuseParams(stmt, dynSQL); perr != nil {
 				return perr
 			}
-			plan, perr = planNested(ctx, stmts[0])
+			var perr error
+			plan, perr = planNested(ctx, stmt)
 			if perr != nil {
 				return perr
 			}
@@ -2535,6 +2528,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return perr
 			}
 			slot, perr := op.Next()
+			intoRow, rowCount = nil, 0
 			// Copy the INTO result datum before the next Next()/Close() so the
 			// pooled slot row is not zeroed underneath us. M0100-0005 fix.
 			intoSchema = op.Schema()
@@ -2547,7 +2541,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				rowCount = 1
 				// EXECUTE ... INTO STRICT requires exactly one row; pull a second to
 				// detect a multi-row result (mirrors the SELECT ... INTO STRICT path).
-				if s.Strict {
+				if s.Strict && last {
 					if s2, e2 := op.Next(); e2 == nil && s2 != nil {
 						rowCount = 2
 					} else if e2 != nil && e2 != EOF {
@@ -2557,7 +2551,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			// Without INTO, the statement runs to completion and every row counts
 			// (SPI_execute with tcount 0).
-			if s.Into == nil && slot != nil && perr == nil {
+			if (s.Into == nil || !last) && slot != nil && perr == nil {
 				for {
 					s2, e2 := op.Next()
 					if e2 == EOF || (e2 == nil && s2 == nil) {
@@ -2575,6 +2569,29 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return perr
 			}
 			return cerr
+		}
+		if err := ctx.inErrContext(at, func() error {
+			stmts, perr := parser.Parse(dynSQL)
+			if perr != nil {
+				if handled, err := runCompatDDL(ctx, dynSQL); handled {
+					return err
+				}
+				return syntaxError(perr)
+			}
+			for i, stmt := range stmts {
+				if isTransactionCommand(stmt) {
+					op, refused = nil, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
+					return nil
+				}
+				if i > 0 {
+					routineCommandCounterIncrement(ctx, r)
+				}
+				// The result is that of the last one (_SPI_execute_plan).
+				if perr := run(stmt, i == len(stmts)-1); perr != nil {
+					return perr
+				}
+			}
+			return nil
 		}); err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -3186,6 +3203,9 @@ func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (D
 			// The cast of a char(n) value to text drops its padding.
 			v = coerceBpcharArgDatum(pe, v)
 		}
+		if t := optimizer.ExprType(pe); t.Name == "inet" && !t.IsArray {
+			v = NewStringDatum(castText(ctx, t, v))
+		}
 		return v, nil
 	}
 	if !toRecord && !toText && !rangeColumnType(ctx, typ.Name) {
@@ -3240,11 +3260,14 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		}
 		cat := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
 		src, dst := cat.TypeOID(from), cat.TypeOID(typ)
-		if src == 0 || dst == 0 {
+		if src == 0 || dst == 0 || src == dst {
 			return v, nil
 		}
 		path, _ := cat.FindCoercionPathway(dst, src, parsefunc.CoerceAssignment)
 		switch {
+		case path == parsefunc.PathArrayCoerce && src == catalog.OIDArrayBpChar && from.IsArray && typ.IsArray: // drops the blanks
+			from = catalog.Type{Name: "bpchar"}
+			return castArrayElems(ctx, v.StringValue(), from, typ.Name)
 		case path == parsefunc.PathArrayCoerce && !isTextTypeName(fromName),
 			path != parsefunc.PathNone && path != parsefunc.PathArrayCoerce && v.Kind != KindString:
 			return v, nil
@@ -3258,7 +3281,7 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		case name == "cidr" && fromName == "inet":
 			return inetToCidr(v.StringValue())
 		default:
-			return evalCastTyped(v, typ.Name, from.Name, 0, ctx)
+			return evalCastTyped(v, valueTypeName(typ), from.Name, 0, ctx)
 		}
 	}
 	if bit, varbit := isBitSourceType(name); (bit || varbit) && !typ.IsArray {
@@ -3504,6 +3527,11 @@ func heldAsText(e optimizer.Expr) bool {
 	return false
 }
 
+func (f *plpgsqlFrame) isBpchar(e optimizer.Expr) bool {
+	t := optimizer.ExprType(e)
+	return bpcharCatalogType(t) || !t.IsArray && !builtinCell(t.Name) && optimizer.IsBpchar(e, f.cat)
+}
+
 // isArrayAndLiteral reports a literal without a type beside an array.
 func isArrayAndLiteral(a, b optimizer.Expr) bool {
 	lit, ok := b.(*optimizer.StringConst)
@@ -3734,8 +3762,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								break
 							}
 							typ, row := declaredFieldType(nil, f), ""
-							if !typ.IsArray && catalog.RowTypeColumns(frame.cat, typ) != nil {
-								row = typ.Name
+							if !typ.IsArray && (!builtinCell(typ.Name) && frame.cat != nil || catalog.RowTypeColumns(frame.cat, typ) != nil) {
+								row = typ.Name // of a user's type
 							}
 							null := func() (optimizer.Expr, error) {
 								if row != "" {
@@ -3755,7 +3783,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, row, false), nil
 							}
 							if typ.IsArray {
-								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, valueTypeName(typ), false), nil
 							}
 							if _, ok := elemInput(nil, typ.Name, fieldVal); ok || floatDecimalDigits(typ.Name) != 0 {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
@@ -3879,6 +3907,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return e, nil
 			}
 		}
+		if strings.EqualFold(x.Name.String(), "nullif") && frame.overloaded(parser.OpEq) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		if optimizer.IsMathFunctionName(x.Name.String()) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this function needs casts that only the planner adds"})
 		}
@@ -3908,7 +3939,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: setInScalarContext})
 		}
 		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
-		if frame.cat != nil && !isRow && parsefunc.NeedsOverload(x.Name.Name) {
+		// A char(n) argument may need the cast to text, which drops its padding.
+		if frame.cat != nil && !isRow && (parsefunc.NeedsOverload(x.Name.Name) || slices.ContainsFunc(args, frame.isBpchar)) {
 			if err := optimizer.ResolveOverload(call, x, frame.cat); err != nil {
 				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: err.Error()}) // which reports it
 			}
@@ -3989,7 +4021,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore subscript"})
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
-		fc.ReturnType = optimizer.ExprType(fc).Name
+		elem := optimizer.ExprType(fc)
+		if fc.ReturnType = elem.Name; bpcharCatalogType(elem) && len(elem.Args) > 0 {
+			fc.ReturnType = "bpchar"
+		}
 		return fc, nil
 	case *parser.RowExpr:
 		// ROW(...) constructor (e.g. `RETURN row(10,'aaa',NULL,30)`). Lower
@@ -4127,6 +4162,11 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	// the PL/pgSQL statement's own query text, never the calling statement
 	// (cast_invoker in regress plpgsql), so pos would point into the wrong
 	// text.
+	if !typ.IsArray && !v.IsNull() && v.Kind != KindEnum {
+		if et, ok := enumInputType(ctx, typ.Name); ok {
+			return enumIn(ctx, et, OutputText(ctx, catalog.Type{}, v), 0)
+		}
+	}
 	if v.Kind == KindInt && !typ.IsArray && (typ.Name == "oid" || typ.Name == "char") {
 		if typ.Name == "oid" && v.Int < 0 && v.Int >= -1<<31 {
 			return NewIntDatum(int64(uint32(v.Int))), nil // of an int4
@@ -4150,13 +4190,6 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 			(isTimeTypeName(tn) && !timeOfDay) || isIntervalTypeName(tn) {
 			return evalCast(v, typ.Name, 0, ctx)
 		}
-		if et, ok := enumInputType(ctx, typ.Name); ok {
-			order, err := enumIn(ctx, et, v.StringValue(), 0)
-			if err != nil {
-				return Datum{}, err
-			}
-			return NewEnumDatum(order, v.StringValue()), nil
-		}
 		if _, isRange := lookupRangeTypeForIO(tn, ctx); isRange || isMultirangeTypeName(ctx, tn) {
 			return evalCast(v, tn, 0, ctx)
 		}
@@ -4175,11 +4208,7 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	if isTextTypeName(typ.Name) && !typ.IsArray {
 		return asText, nil
 	}
-	target := typ.Name
-	if typ.IsArray {
-		target += "[]"
-	}
-	return evalCast(asText, target, 0, ctx)
+	return evalCast(asText, valueTypeName(typ), 0, ctx)
 }
 
 // coerceArgument is coerceDatumToType for argument i of a routine; an enum's
@@ -4190,8 +4219,7 @@ func coerceArgument(ctx *Context, v Datum, typ catalog.Type, pos, i int) (Datum,
 		return v, err
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
-		order, err := enumIn(ctx, et, v.StringValue(), pos)
-		return NewEnumDatum(order, v.StringValue()), err
+		return enumIn(ctx, et, v.StringValue(), pos)
 	}
 	return v, nil
 }

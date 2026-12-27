@@ -395,6 +395,13 @@ func nodeOwnExprs(n Node) []Expr {
 				exprs = append(exprs, uc.ArrExpr)
 			}
 		}
+	case *SeqScan:
+		if ts := t.TableSample; ts != nil {
+			exprs = append(exprs, ts.Args...)
+			if ts.Repeatable != nil {
+				exprs = append(exprs, ts.Repeatable)
+			}
+		}
 	case *GenerateSeries:
 		if t.Start != nil {
 			exprs = append(exprs, t.Start)

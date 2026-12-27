@@ -58,7 +58,7 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 			if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 				continue
 			}
-			conjuncts = extractFilterConjuncts(rel.baseLeaf)
+			conjuncts = withPatternQuals(extractFilterConjuncts(rel.baseLeaf))
 			if len(conjuncts) == 0 {
 				continue
 			}
@@ -321,7 +321,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	}
 	var residual []Expr
 	for _, conj := range all { // dropPartialIndexImpliedQuals removes the implied ones
-		if !used[conj] {
+		if !used[conj] && !isPatternQual(conj) {
 			residual = append(residual, conj)
 		}
 	}

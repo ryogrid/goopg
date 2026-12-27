@@ -291,7 +291,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		// Covers DEFAULT(now()) and similar timestamp-valued expressions
 		// being stored in a text column. M0097-0029.
 		s = d.Format()
-	case KindInterval, KindEnum: // an enum is stored as its label
+	case KindInterval, KindEnum:
 		s = d.Format()
 	default:
 		return "", fmt.Errorf("kind %d cannot encode as %s", d.Kind, t.Name)
@@ -622,8 +622,14 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	// Type.IsArray=true; its value is the array text "{1,2}". Encode it as a
 	// PG-native ArrayType varlena blob BEFORE the element-type switch (which
 	// would otherwise try to parse "{1,2}" as a scalar int4). M0118-0002.
+	if t.Class != 0 && ctx == nil {
+		return nil, fmt.Errorf("a value of type %s cannot be encoded without a catalog", t.Name)
+	}
 	if t.IsArray {
 		return encodeArrayValuePGCtx(t, d, ctx, pos)
+	}
+	if t.Class == catalog.ClassEnum {
+		return encodeEnum(ctx, &t, d, pos)
 	}
 	switch t.Name {
 	case "bool", "boolean":
@@ -1636,9 +1642,20 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 		// instead of NULL — the "fast default" path that avoids a table
 		// rewrite, mirroring PostgreSQL's `attmissingval`.
 		if i >= storedNatts {
-			if mv, ok := c.MissingValue.(Datum); ok {
+			switch mv := c.MissingValue.(type) {
+			case Datum:
 				dst[i] = mv
-			} else {
+			case storedMissing:
+				var ci *colTypeInfo
+				if info != nil {
+					ci = &info[i]
+				}
+				v, _, err := decodeUserValue(c, ci, mv, st)
+				if err != nil {
+					return off, fmt.Errorf("column %s: %w", c.Name, err)
+				}
+				dst[i] = v
+			default:
 				dst[i] = NullDatum
 			}
 			continue
@@ -1718,6 +1735,19 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 					}
 				}
 			}
+		}
+		if c.Type.Class != 0 {
+			var ci *colTypeInfo
+			if info != nil {
+				ci = &info[i]
+			}
+			v, consumed, err := decodeUserValue(c, ci, data[off:], st)
+			if err != nil {
+				return off, fmt.Errorf("column %s: %w", c.Name, err)
+			}
+			dst[i] = v
+			off += consumed
+			continue
 		}
 		v, consumed, err := decodePhysicalPGValueLowered(&c.Type, tname, data[off:], sctx, st)
 		if err != nil {

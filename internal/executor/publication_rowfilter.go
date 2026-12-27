@@ -47,7 +47,7 @@ func EvalPublicationRowFilter(cat catalog.Catalog, dbOid, relOID uint32, cols []
 	vals := make([]string, len(cols))
 	outer := make([]string, len(cols))
 	for i, c := range cols {
-		typeName := rowValueTypeName(c.Type)
+		typeName := valueTypeName(c.Type)
 		names[i] = pgQuoteIdent(c.Name)
 		if i < len(values) && values[i] != nil {
 			vals[i] = pgQuoteLiteral(*values[i]) + "::" + typeName

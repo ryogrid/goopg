@@ -251,7 +251,7 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 // current node scans, its columns with the prefix of indexCondColumnPrefix.
 func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
-	if _, e, ok := pgIndexExprKey(idx, i); ok {
+	if _, e, ok := pgIndexExprKey(nil, idx, i); ok {
 		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
 		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
 			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}
@@ -836,6 +836,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.Delete:
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Merge:
+		if p.Tree == nil {
+			return p.Target.Name, true
+		}
+		return targetBaseName(p.Target, p.Tree.Alias, nil), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).
@@ -1165,7 +1170,8 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan,
+		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 		return true
 	}
 	return false

@@ -124,7 +124,7 @@ func functionResultRow(ctx *Context, text string, sch optimizer.Schema) (Row, er
 	for i := range row {
 		if t := sch[i].Type; t.Name != "" && t.Name != "record" && t.Name != "unknown" {
 			var err error
-			if row[i], err = CoerceParamToDeclaredType(row[i], typeSpelling(t), ctx); err != nil {
+			if row[i], err = CoerceParamToDeclaredType(row[i], valueTypeName(t), ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -132,12 +132,13 @@ func functionResultRow(ctx *Context, text string, sch optimizer.Schema) (Row, er
 	return row, nil
 }
 
-func typeSpelling(t catalog.Type) string {
-	name := t.Name
-	if name == "char" && len(t.Args) > 0 {
+// valueTypeName is the name of t without its length, for a cast to it.
+func valueTypeName(t catalog.Type) string {
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	if len(t.Args) > 0 && (name == "char" || name == "character") {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
 	}
-	if t.IsArray && !strings.HasSuffix(name, "[]") {
+	if t.IsArray || isArray {
 		name += "[]"
 	}
 	return name

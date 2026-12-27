@@ -132,6 +132,9 @@ func (r *columnRemover) length(i int, data []byte) (int, error) {
 	if ci.intWidth != 0 {
 		return int(ci.intWidth), nil
 	}
+	if r.cols[i].Type.Class != 0 && ci.attLen > 0 {
+		return int(ci.attLen), nil
+	}
 	if ci.isVarlena && ci.attLen == -1 {
 		if n, ok := physicalPGVarlenaSize(data); ok {
 			return n, nil

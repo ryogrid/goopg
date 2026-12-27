@@ -172,6 +172,8 @@ func treeReturningOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]str
 		list = x.Returning
 	case *optimizer.Delete:
 		list = x.Returning
+	case *optimizer.Merge:
+		list = x.Returning
 	}
 	rel := explainIdent(treeMemberName(t.List[0], reg.names()))
 	defer func(old string) { reg.target = old }(reg.target)

@@ -22,6 +22,15 @@ func (v inetValue) datum(isCidr bool) Datum {
 	return NewStringDatum(formatInetAddr(v.family, v.addr, v.bits, isCidr))
 }
 
+// networkShow is network_show for the text of an inet.
+func networkShow(s string) string {
+	v, err := inetArg(NewStringDatum(s))
+	if err != nil {
+		return s
+	}
+	return v.datum(true).StringValue()
+}
+
 func inetArg(d Datum) (inetValue, error) {
 	text := d.StringValue()
 	family, addr, n, err := parseInetKeyText(text, false)

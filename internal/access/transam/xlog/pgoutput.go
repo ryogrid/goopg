@@ -861,7 +861,14 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 			}
 			continue
 		}
-		val, n, derr := pgoDecodePhysicalValue(col.Type, body[off:], regOut)
+		var val []byte
+		var n int
+		var derr error
+		if col.Type.Class != 0 {
+			val, n, derr = decodeEnumColumn(&col, body[off:])
+		} else {
+			val, n, derr = pgoDecodePhysicalValue(col.Type, body[off:], regOut)
+		}
 		if derr != nil {
 			return nil, fmt.Errorf("col %q: %w", col.Name, derr)
 		}
@@ -878,6 +885,42 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 		out = append(out, val...)
 	}
 	return out, nil
+}
+
+// decodeEnumColumn is pgoDecodePhysicalValue for a column of an enum type.
+func decodeEnumColumn(col *ColumnDef, data []byte) (text []byte, n int, err error) {
+	payload := data
+	if n = 4; col.Type.IsArray {
+		if payload, n, err = pgoDecodePhysicalVarlena(data); err != nil {
+			return nil, 0, err
+		}
+	}
+	switch {
+	case col.Dropped:
+		return nil, n, nil
+	case len(data) < n:
+		return nil, 0, fmt.Errorf("enum: short read")
+	}
+	text, err = enumText(col, payload)
+	return text, n, err
+}
+
+// enumText is the text of a value: the bytes of an array begin after its length.
+func enumText(col *ColumnDef, payload []byte) ([]byte, error) {
+	label := func(oid uint32) (string, error) {
+		if col.Enum != nil {
+			if v := col.Enum.ByOID(oid); v != nil {
+				return v.Label, nil
+			}
+		}
+		return "", fmt.Errorf("invalid internal value for enum: %d", oid)
+	}
+	if col.Type.IsArray {
+		s, err := array.RenderTextStyled(col.Type.Name, payload, array.OutputStyle{EnumOut: label})
+		return []byte(s), err
+	}
+	s, err := label(binary.LittleEndian.Uint32(payload))
+	return []byte(s), err
 }
 
 // pgoPhysicalAlign rounds off up to the PG storage alignment for t's physical

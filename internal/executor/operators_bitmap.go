@@ -532,7 +532,6 @@ type bitmapHeapScanOp struct {
 	// narrows, so a bound equal to the column count takes the exact
 	// pre-EX1-02b path.
 	deformBound int
-	enumTypes   []*catalog.EnumType // see indexScanOp
 	// mctx is the per-page byte arena for varlena payloads.
 	mctx *mmgr.Context
 	// slot is the embedded MaterializedSlot reused every Next().
@@ -711,8 +710,7 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	// decodeRowRangeInfo that way and re-derived every value's type facts
 	// from a string. seqScanOp already threaded its memo; this is the same
 	// divergence. See decodeRowIntoInfo for the positional precondition.
-	o.colInfo = resolveColTypeInfo(o.cols)
-	o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.cols)
+	o.colInfo = ctx.resolveColTypes(o.cols)
 	o.arrayStyleLive = colsHaveArray(o.cols)
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)
@@ -872,7 +870,6 @@ func (o *bitmapHeapScanOp) finishTuple(v *visibleTuple) (TupleSlot, error) {
 	if o.deformBound > 0 {
 		bound = min(bound, o.deformBound)
 	}
-	applyEnumColumns(o.scanRow[:bound], o.enumTypes)
 	if needsDetoastPrefix(o.scanRow, bound) {
 		full, err := DetoastRowBound(o.ctx, o.rel, o.cols, o.scanRow, bound)
 		if err != nil {

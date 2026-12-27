@@ -64,12 +64,8 @@ type indexOnlyScanOp struct {
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
 	// coveredHeapIdx[i] is the position of Covered[i] in the table's column
-	// list, and coveredEnum[i] maps that column's enum labels to sort orders
-	// (nil when the column is not an enum). review/260831 EO2-6/EO2-7: both
-	// used to be recomputed PER ROW — a linear name scan over every table
-	// column, and an enum lookup plus a linear label scan.
+	// list, resolved once per scan. review/260831 EO2-6/EO2-7.
 	coveredHeapIdx []int
-	coveredEnum    []map[string]float64
 	// coveredKeyIdx[i] is the position of Covered[i] among the index's key
 	// columns, resolved once per scan (review/260831 EO2-7: the projection
 	// used to go through a freshly allocated map[string]Datum per row).
@@ -860,7 +856,7 @@ func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
 		// the entry's own row.
 		if o.keyDesc != desc {
 			o.keyDesc = desc
-			o.keyCols = pgIndexKeyColumns(o.plan.Index)
+			o.keyCols = pgIndexKeyColumns(o.ctx.inMemory(), o.plan.Index)
 			o.keyNames = make([]string, len(o.keyCols))
 			for i, kc := range o.keyCols {
 				o.keyNames[i] = kc.Name
@@ -868,7 +864,7 @@ func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
 			n := desc.NKeyAtts()
 			o.keyImgs, o.keyNulls, o.keyVals = make([][]byte, n), make([]bool, n), make([]Datum, n)
 		}
-		vals, err := pgIndexTupleKeyDatumsInto(desc, o.keyCols, key, o.keyImgs, o.keyNulls, o.keyVals)
+		vals, err := pgIndexTupleKeyDatumsInto(o.ctx, desc, o.keyCols, key, o.keyImgs, o.keyNulls, o.keyVals)
 		if err != nil {
 			return nil, err
 		}
@@ -1039,17 +1035,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 		raw, n, err := nbtree.DecodeVarcharLen(key)
 		return NewStringDatum(string(raw)), n, err
 	default:
-		// For unknown types (e.g. user-defined enums encoded as float8), attempt float8 decode.
-		// Enum values are encoded via btree.EncodeFloat8(sortOrder) in encodeBTreeKeyForColumn.
-		if len(key) < 8 {
-			return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q (too short for float8)", typeName)
-		}
-		f, err := nbtree.DecodeFloat8(key[:8])
-		if err != nil {
-			return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q", typeName)
-		}
-		// Return as KindEnum with sort order; label unknown at this stage.
-		return NewEnumDatum(f, ""), 8, nil
+		return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q", typeName)
 	}
 }
 
@@ -1112,12 +1098,12 @@ func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
 		// unstyled (default) array style matches the full path below.
 		natts := int(t.Header.Infomask2 & storage.HeapNattsMask)
 		fullRow := make(Row, len(o.plan.Table.Columns))
-		if _, err := DecodeRowRangeIntoMctxPGTupleStyled(fullRow, o.plan.Table.Columns, t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, to, 0); err != nil {
+		if _, err := decodeRowRangeInfo(fullRow, o.plan.Table.Columns, o.ctx.colTypes(o.plan.Table.Columns), t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, to, 0); err != nil {
 			return nil, err
 		}
 		return o.projectHeapRow(fullRow), nil
 	}
-	fullRow, err := DecodeHeapTupleRow(o.plan.Table.Columns, t, nil)
+	fullRow, err := o.ctx.decodeHeapTuple(o.plan.Table.Columns, t)
 	if err != nil {
 		return nil, err
 	}
@@ -1125,7 +1111,6 @@ func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
 }
 
 // projectHeapRow picks the scan's output columns out of a decoded heap row,
-// converting enum spellings to sort orders like the key path must.
 func (o *indexOnlyScanOp) projectHeapRow(fullRow Row) Row {
 	row := o.newRow()
 	for i, j := range o.coveredHeapIdx {
@@ -1133,29 +1118,16 @@ func (o *indexOnlyScanOp) projectHeapRow(fullRow Row) Row {
 			row[i] = fullRow[j]
 		}
 	}
-	// Convert KindString enum values to KindEnum (sort order) for correct
-	// comparison in Filter predicates. M0097-0022.
-	for i, labels := range o.coveredEnum {
-		if labels == nil || row[i].Kind != KindString {
-			continue
-		}
-		if order, ok := labels[row[i].StringValue()]; ok {
-			row[i] = NewEnumDatum(order, row[i].StringValue())
-		}
-	}
 	return row
 }
 
 // ensureCoveredMaps resolves, once per scan, where each Covered column lives in
-// the table's column list and which of them are enums (with their label ->
-// sort-order table). review/260831 EO2-6/EO2-7.
+// the table's column list. review/260831 EO2-6/EO2-7.
 func (o *indexOnlyScanOp) ensureCoveredMaps() {
 	if o.coveredHeapIdx != nil {
 		return
 	}
 	o.coveredHeapIdx = make([]int, len(o.plan.Covered))
-	o.coveredEnum = make([]map[string]float64, len(o.plan.Covered))
-	im, hasIM := o.ctx.Catalog.(*catalog.InMemory)
 	for i, col := range o.plan.Covered {
 		o.coveredHeapIdx[i] = -1
 		for j, tc := range o.plan.Table.Columns {
@@ -1163,16 +1135,6 @@ func (o *indexOnlyScanOp) ensureCoveredMaps() {
 				o.coveredHeapIdx[i] = j
 				break
 			}
-		}
-		if !hasIM {
-			continue
-		}
-		if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-			labels := make(map[string]float64, len(et.Values))
-			for _, ev := range et.Values {
-				labels[ev.Label] = ev.SortOrder
-			}
-			o.coveredEnum[i] = labels
 		}
 	}
 }
@@ -1282,15 +1244,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		return d, nil
 
 	default:
-		// Unknown type: attempt float8 decode for user-defined enums. M0097-0022.
-		if len(key) < 8 {
-			return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
-		}
-		f, err2 := nbtree.DecodeFloat8(key[:8])
-		if err2 != nil {
-			return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
-		}
-		return NewEnumDatum(f, ""), nil
+		return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
 	}
 }
 

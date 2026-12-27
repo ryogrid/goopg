@@ -508,6 +508,41 @@ func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	return cast(l, r), cast(r, l)
 }
 
+// coerceConcatOperands types the operands of `||`. array_cat and its kin take numbers of
+// two types in the common one (anycompatible).
+func coerceConcatOperands(l, r Expr) (Expr, Expr) {
+	l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+	if !isArrayType(exprType(l)) && !isArrayType(exprType(r)) {
+		return l, r
+	}
+	elem := func(e Expr) (string, string) {
+		if t, ok := ExprResultType(e); ok && isArrayType(t) { // array_append(int[], numeric) is numeric[]
+			return commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")), "[]"
+		}
+		name, array := strings.CutSuffix(exprType(e).Name, "[]")
+		if array || exprType(e).IsArray {
+			return commonTypeCanonical(name), "[]"
+		}
+		if t, ok := ExprResultType(e); ok { // an integer literal is int4
+			name = t.Name
+		}
+		return commonTypeCanonical(name), ""
+	}
+	lt, la := elem(l)
+	rt, ra := elem(r)
+	common, ok := setOpCommonTypeName(lt, rt)
+	if !ok || lt == rt {
+		return l, r
+	}
+	if lt != common {
+		l = &CastExpr{pos: l.Pos(), Operand: l, TargetType: common + la, SourceType: lt + la}
+	}
+	if rt != common {
+		r = &CastExpr{pos: r.Pos(), Operand: r, TargetType: common + ra, SourceType: rt + ra}
+	}
+	return l, r
+}
+
 // coerceComparisonOperands types a bare literal opposite a timestamp or timestamptz, and
 // casts operands of two types that have to be compared in one.
 func coerceComparisonOperands(l, r Expr) (Expr, Expr) {

@@ -55,11 +55,6 @@ func (o *seqScanOp) armDefer(keyCols []int, requireBorrow bool) bool {
 		len(o.schema) > len(o.cols) || len(o.colInfo) != len(o.cols) {
 		return false
 	}
-	for _, et := range o.enumTypes {
-		if et != nil {
-			return false
-		}
-	}
 	isKey := make([]bool, len(o.cols))
 	last := -1
 	for _, c := range keyCols {

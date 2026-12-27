@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -1607,7 +1608,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				if reg.boundaryKeyName == nil {
 					reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
 				}
-				reg.boundaryKeyName[at] = sq.Alias + "." + at.Name
+				reg.boundaryKeyName[at] = explainIdent(sq.Alias) + "." + explainIdent(at.Name)
 				return at, true
 			}
 			// A sublink-bearing Filter on the path (Q44's HAVING-shaped
@@ -3150,7 +3151,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 					if c.Index < 0 || c.Index >= len(out) || out[c.Index].Name != c.Name {
 						return c
 					}
-					return displayColumn(c, p.Alias+"."+c.Name, reg)
+					return displayColumn(c, explainIdent(p.Alias)+"."+explainIdent(c.Name), reg)
 				}); ok {
 					f = r
 				}
@@ -4555,6 +4556,7 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		if lowOp == parser.OpGt {
 			op = ">"
 		}
+		op = patternOperator(index, colPos, op)
 		low = indexCondClause(col, op, lowKey, reg, indexKeyColumnType(tbl, index, colPos))
 	}
 	if highKey != nil {
@@ -4562,6 +4564,7 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		if highOp == parser.OpLt {
 			op = "<"
 		}
+		op = patternOperator(index, colPos, op)
 		high = indexCondClause(col, op, highKey, reg, indexKeyColumnType(tbl, index, colPos))
 	}
 	if len(order) == 0 {
@@ -4604,6 +4607,14 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		}
 	}
 	return parts
+}
+
+// patternOperator is the operator as the class of the index column has it.
+func patternOperator(index *catalog.Index, col int, op string) string {
+	if col < len(index.ColOpClasses) && strings.HasSuffix(index.ColOpClasses[col], "_pattern_ops") {
+		return "~" + op + "~"
+	}
+	return op
 }
 
 // nullTestIndexCondTexts renders a column's NullTest index quals — the
@@ -4668,7 +4679,7 @@ func indexKeyColumnType(tbl *catalog.Table, idx *catalog.Index, pos int) *catalo
 	if tbl == nil || idx == nil || pos < 0 || pos >= len(idx.Columns) {
 		return nil
 	}
-	if col, _, ok := pgIndexExprKey(idx, pos); ok {
+	if col, _, ok := pgIndexExprKey(nil, idx, pos); ok {
 		return &col.Type
 	}
 	for i := range tbl.Columns {
@@ -5119,8 +5130,7 @@ type subPlanReg struct {
 	// this node; nothing else reads it.
 	paramRow optimizer.Node
 	// hashMemLimit is the session's hash_mem in bytes (work_mem *
-	// hash_mem_multiplier), which decides whether a SubPlan renders as
-	// `hashed` (subPlanUsesHashTable). 0 means unknown: the defaults.
+	// hash_mem_multiplier), for the partitions of a hashed aggregation. 0 means unknown.
 	hashMemLimit int64
 	// cte holds the CTE bodies lifted out of their reference sites for this
 	// render, so a multiply-referenced CTE prints once as a `CTE <name>`
@@ -6313,6 +6323,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + right + ")"
 	case *optimizer.UnaryOp:
+		if l, r, negated, ok := optimizer.UserDistinct(x); ok {
+			text := "(" + formatExprQual(l, reg, qualify) + " IS DISTINCT FROM " + formatExprQual(r, reg, qualify) + ")"
+			if negated {
+				return "(NOT " + text + ")"
+			}
+			return text
+		}
 		// M0146-0005ch: negate_clause pushes NOT into a literal-list
 		// ScalarArrayOpExpr (`NOT (b IN (3, 4))` plans as
 		// `b <> ALL ('{3,4}'::bigint[])`), the same node NOT IN builds.
@@ -6377,6 +6394,12 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
+		}
+		if x.Subtracted {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType)
+		}
+		if _, lit := x.Operand.(*optimizer.StringConst); !lit && !x.Explicit && strings.HasSuffix(x.SourceType, "[]") && strings.HasSuffix(x.TargetType, "[]") {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType) // coerceConcatOperands
 		}
 		if belowRelabel(x) != optimizer.Expr(x) {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::bpchar"
@@ -6682,6 +6705,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.PlaceHolder {
 			return wrapParen(formatExprQual(x.Whens[0].Then, reg, qualify))
 		}
+		if l, r, ok := optimizer.UserNullIf(x); ok {
+			return "NULLIF(" + formatExprQual(l, reg, qualify) + ", " + formatExprQual(r, reg, qualify) + ")"
+		}
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder
 		b.WriteString("CASE")
@@ -6704,8 +6730,14 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			return formatExprQual(e, reg, qualify)
 		}
 		for _, w := range x.Whens {
+			when := w.When
+			if x.Tests {
+				if v := optimizer.TestedValue(when); v != nil {
+					when = v
+				}
+			}
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(belowRelabel(w.When), reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -6807,7 +6839,7 @@ func belowRelabel(e optimizer.Expr) optimizer.Expr {
 // column, ANDed, as the testexpr does. NOT IN is the boolean NOT above it.
 // M0146-0002g.
 func formatSubPlanInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool, operand, op, quant string) string {
-	hashed := subPlanUsesHashTable(x, reg)
+	hashed := subPlanUsesHashTable(x)
 	ref := subPlanNameHashed(reg, x, x.Plan, hashed)
 	if hashed {
 		ref = "hashed " + ref
@@ -6829,31 +6861,9 @@ func formatSubPlanInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool, o
 	return s
 }
 
-// subPlanUsesHashTable is subplan_is_hashable (subselect.c) for the shapes
-// goopg's executor hashes (evalInHashProbe): an uncorrelated ANY sublink
-// over a single operand with plain equality, whose estimated result —
-// rows × (MAXALIGN(width) + MAXALIGN(SizeofHeapTupleHeader)) — fits in
-// hash_mem. PG never hashes an ALL sublink.
-func subPlanUsesHashTable(x *optimizer.InExpr, reg *subPlanReg) bool {
-	if x == nil || x.Plan == nil || !x.IsNonCorrelated || x.AllOp || x.NotEqualAny ||
-		(x.AnyOp != 0 && x.AnyOp != parser.OpEq) || !hashedSubPlanEnabled() {
-		return false
-	}
-	if row, isRow := x.Operand.(*optimizer.RowExpr); isRow && len(row.Elems) > 1 &&
-		!x.UnknownEqFalse {
-		// A row-operand IN hashes only for the EXISTS→ANY conversions'
-		// two-valued licence (evalRowHashProbe); a parser-written
-		// (a,b) IN (...) keeps the linear path and is never `hashed`.
-		return false
-	}
-	rows, _, _, width := explainCostFields(x.Plan, optimizer.EstimateRows(x.Plan))
-	maxAlign := func(n int) int { return (n + 7) &^ 7 }
-	size := float64(rows) * float64(maxAlign(width)+maxAlign(23))
-	limit := hashsize.HashMemLimit(0, 0)
-	if reg != nil && reg.hashMemLimit > 0 {
-		limit = reg.hashMemLimit
-	}
-	return size <= float64(limit)
+// subPlanUsesHashTable reports a `hashed SubPlan`.
+func subPlanUsesHashTable(x *optimizer.InExpr) bool {
+	return x != nil && x.Plan != nil && optimizer.SubPlanIsHashed(x) && hashedSubPlanEnabled()
 }
 
 // formatThroughInlinedCTE renders a column of a transparent inlined CTE
@@ -6923,8 +6933,7 @@ func cteBodyKeptAsSubquery(n optimizer.Node) bool {
 	return false
 }
 
-// explainHashMem is the session's hash_mem in bytes, the limit
-// subPlanUsesHashTable compares against.
+// explainHashMem is the session's hash_mem in bytes.
 func explainHashMem(ctx *Context) int64 {
 	if ctx == nil {
 		return 0
@@ -7425,6 +7434,10 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		if c, isStr := lit.(*optimizer.StringConst); isStr {
 			return "", quoteLiteral(c.Value) + "::text", true
 		}
+	case "bytea":
+		if c, isStr := lit.(*optimizer.StringConst); isStr && strings.HasPrefix(c.Value, `\x`) {
+			return "", quoteLiteral(strings.ToLower(c.Value)) + "::bytea", true
+		}
 	case "money":
 		// The unknown literal resolves to money (cash_in), printed through
 		// cash_out: `(m = '$12.00'::money)`. M0149-0001k5.
@@ -7541,6 +7554,11 @@ var likeOperatorNames = map[parser.OpCode]string{
 	parser.OpNotLike:  "!~~",
 	parser.OpILike:    "~~*",
 	parser.OpNotILike: "!~~*",
+
+	parser.OpRegexMatch:    "~",
+	parser.OpRegexIMatch:   "~*",
+	parser.OpRegexNoMatch:  "!~",
+	parser.OpRegexINoMatch: "!~*",
 }
 
 // formatLikeOpExpr renders a LIKE-family comparison the way PG deparses
@@ -7548,16 +7566,20 @@ var likeOperatorNames = map[parser.OpCode]string{
 // the family takes its pattern as text, so a literal pattern prints as the
 // text Const make_op coerced it to, and a varchar operand on either side
 // shows its implicit cast to text (bpchar and name have their own
-// bpcharlike / namelike left operands and print bare). A pattern with an
-// ESCAPE clause declines: PG folds like_escape() into the Const, which
-// this renderer does not reproduce.
+// bpcharlike / namelike left operands and print bare). like_escape() is
+// folded into the Const.
 func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, bool) {
 	op, ok := likeOperatorNames[x.Op]
 	if !ok {
 		return "", false
 	}
-	if _, esc := x.Right.(*optimizer.LikeEscapePattern); esc {
-		return "", false
+	pattern := x.Right
+	if _, esc := pattern.(*optimizer.LikeEscapePattern); esc {
+		text, ok := optimizer.PatternConst(pattern)
+		if !ok {
+			return "", false
+		}
+		pattern = &optimizer.StringConst{Value: text}
 	}
 	side := func(e optimizer.Expr) string {
 		if c, isStr := e.(*optimizer.StringConst); isStr {
@@ -7569,7 +7591,7 @@ func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (str
 		}
 		return s
 	}
-	return "(" + side(x.Left) + " " + op + " " + side(x.Right) + ")", true
+	return "(" + side(x.Left) + " " + op + " " + side(pattern) + ")", true
 }
 
 // textOnlyFuncs take their first argument as text only (pg_proc has no
@@ -9349,7 +9371,7 @@ func schemaQualify(name string) string {
 // AS clause — IS the function name, so it is omitted.
 func srfFunctionScanLabel(funcName, alias string) string {
 	if alias != "" && alias != funcName {
-		return "Function Scan on " + funcName + " " + alias
+		return "Function Scan on " + funcName + " " + explainIdent(alias)
 	}
 	return "Function Scan on " + funcName
 }
@@ -9362,7 +9384,7 @@ func srfFunctionScanLabel(funcName, alias string) string {
 func srfFunctionScanLabelQualified(qualified, bareFuncName, alias string) string {
 	label := "Function Scan on " + qualified
 	if alias != "" && alias != bareFuncName {
-		label += " " + alias
+		label += " " + explainIdent(alias)
 	}
 	return label
 }
@@ -9515,10 +9537,12 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
 	case *optimizer.Delete:
 		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
+	case *optimizer.Merge:
+		return "Merge on " + modifyTargetRef(schemaQualify(explainRelName(p.Target, true)), p.Tree)
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
-		return srfFunctionScanLabelQualified("pg_catalog.generate_series", "generate_series", p.Alias)
+		return srfFunctionScanLabelQualified("pg_catalog.generate_series", "generate_series", cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.GenerateSubscripts:
 		return srfFunctionScanLabelQualified("pg_catalog.generate_subscripts", "generate_subscripts", p.Alias)
 	case *optimizer.FromUnnest:
@@ -9527,7 +9551,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		}
 		return srfFunctionScanLabelQualified("pg_catalog.unnest", "unnest", p.Alias)
 	case *optimizer.UserSrfScan:
-		return srfFunctionScanLabelQualified(p.Routine.QualifiedName(), p.Routine.Name, p.Alias)
+		return srfFunctionScanLabelQualified(p.Routine.QualifiedName(), p.Routine.Name, cmp.Or(nm.disambiguatedName(n), p.Alias))
 	}
 	// Every node type with no verbose-specific arm above lands here. It must
 	// ask for the VERBOSE rendering, or the schema qualification PG emits in
@@ -9948,7 +9972,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 	case *optimizer.Materialize:
 		return "Materialize"
 	case *optimizer.Merge:
-		return fmt.Sprintf("Merge on %s", explainRelName(p.Target, verbose))
+		return "Merge on " + modifyTargetRef(explainRelName(p.Target, verbose), p.Tree)
 	case *optimizer.MaterializedCTEScan:
 		if dname := nm.disambiguatedName(n); dname != "" {
 			return "CTE Scan on " + scanTargetRef(p.Name, dname)
@@ -9981,7 +10005,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// M0134-0001 P2 S2: SRF FROM-clause scans render as PG's
 		// `Function Scan on <func> [<alias>]` (explain.c T_FunctionScan
 		// 1465-1466) instead of leaking the Go type via the %T fallback.
-		return srfFunctionScanLabel("generate_series", p.Alias)
+		return srfFunctionScanLabel("generate_series", cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.GenerateSubscripts:
 		return srfFunctionScanLabel("generate_subscripts", p.Alias)
 	case *optimizer.FromUnnest:
@@ -9994,7 +10018,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// and verbose modes; the schema is prepended only under VERBOSE
 		// (explain.c:4490-4500: plain emits ` <objectname>`, verbose emits
 		// ` <namespace>.<objectname>`). So plain output must not qualify.
-		return srfFunctionScanLabel(p.Routine.Name, p.Alias)
+		return srfFunctionScanLabel(p.Routine.Name, cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.ProjectSet:
 		// PG renders a SELECT-list SRF as a bare `ProjectSet` label
 		// (explain.c T_ProjectSet 1382-1384): no `on <funcname>`, no

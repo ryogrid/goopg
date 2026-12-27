@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -61,14 +62,14 @@ func TestPinSnapshotAtCommitFence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := m.PinSnapshotAtCommitFence(tx, wal.Load)
+		p, err := m.PinSnapshotAtCommitFence(context.Background(), tx, wal.Load)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !m.HasSnapshot(tx) {
 			t.Fatal("HasSnapshot = false after the fence pinned one")
 		}
-		if _, err := m.PinSnapshotAtCommitFence(tx, wal.Load); err == nil {
+		if _, err := m.PinSnapshotAtCommitFence(context.Background(), tx, wal.Load); err == nil {
 			t.Fatal("a second pin succeeded; want the already-has-a-snapshot error")
 		}
 		snap, err := m.SnapshotFor(tx)
@@ -102,7 +103,7 @@ func TestPinSnapshotAtCommitFenceRequiresRepeatableRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.PinSnapshotAtCommitFence(tx, func() uint64 { return 0 }); err == nil {
+	if _, err := m.PinSnapshotAtCommitFence(context.Background(), tx, func() uint64 { return 0 }); err == nil {
 		t.Fatal("READ COMMITTED transaction got a fence snapshot")
 	}
 	_ = m.Commit(tx)

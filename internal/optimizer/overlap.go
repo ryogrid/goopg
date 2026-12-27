@@ -120,14 +120,14 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 	ended := -1 // the last one that ended planning (noteFdwError)
 	run := func(i int) (ok bool) {
 		defer func() {
+			if !ok {
+				failed = min(failed, i)
+			}
 			if r := recover(); r != nil {
 				if _, isError := r.(wrapperFailed); !isError {
 					panic(r)
 				}
 				ended = i
-			}
-			if !ok {
-				failed = min(failed, i)
 			}
 			if st.fdwErr != before && i < noted {
 				noted, failure = i, st.fdwErr
@@ -150,7 +150,12 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 	}
 	var waiting []*lane
 	var asked []reachedCall
-	defer func() { st.overlap = nil }()
+	defer func() { // also if a lane panics
+		st.overlap = nil
+		for _, a := range asked {
+			a.f(a.relation <= failed)
+		}
+	}()
 	for _, rels := range lanes {
 		l := &lane{overlapping: overlapping{depth: st.depth, draft: st.draft, at: rels[0], asked: &asked}, err: before}
 		l.next, l.stop = iter.Pull(func(yield func(struct{}) bool) {
@@ -186,9 +191,6 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 				waiting = slices.DeleteFunc(waiting, func(o *lane) bool { return o == l })
 			}
 		}
-	}
-	for _, a := range asked {
-		a.f(a.relation <= failed)
 	}
 	if noted <= failed {
 		st.fdwErr = failure

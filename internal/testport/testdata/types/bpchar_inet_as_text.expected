@@ -1,0 +1,774 @@
+-- P18-150: char(n) as an argument of type text, as an element beside an array; inet as text
+create table b(id int, ch char(4), chs char(4)[]); insert into b values (1, 'ab', '{a,b}'), (2, '', '{}'), (3, null, null);
+CREATE TABLE
+INSERT 0 3
+select id, replace(ch, ' ', '_') as r from b order by id;
+ id | r  
+----+----
+  1 | ab
+  2 | 
+  3 | 
+(3 rows)
+
+select id, strpos(ch, ' ') as r from b order by id;
+ id | r 
+----+---
+  1 | 0
+  2 | 0
+  3 |  
+(3 rows)
+
+select id, substr(ch, 1, 4) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, substring(ch from 2) || '|' as r from b order by id;
+ id | r  
+----+----
+  1 | b|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, split_part(ch, 'a', 2) || '|' as r from b order by id;
+ id | r  
+----+----
+  1 | b|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, reverse(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ba|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, regexp_replace(ch, ' ', '_', 'g') as r from b order by id;
+ id | r  
+----+----
+  1 | ab
+  2 | 
+  3 | 
+(3 rows)
+
+select id, lpad(ch, 6, '-') as r from b order by id;
+ id |   r    
+----+--------
+  1 | ----ab
+  2 | ------
+  3 | 
+(3 rows)
+
+select id, rpad(ch, 6, '-') as r from b order by id;
+ id |   r    
+----+--------
+  1 | ab----
+  2 | ------
+  3 | 
+(3 rows)
+
+select id, md5(ch) as r from b order by id;
+ id |                r                 
+----+----------------------------------
+  1 | 187ef4436122d1cc2f40dc2b92f0eba0
+  2 | d41d8cd98f00b204e9800998ecf8427e
+  3 | 
+(3 rows)
+
+select id, left(ch, 4) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, right(ch, 1) || '|' as r from b order by id;
+ id | r  
+----+----
+  1 | b|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, repeat(ch, 2) || '|' as r from b order by id;
+ id |   r   
+----+-------
+  1 | abab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, translate(ch, ' ', '_') as r from b order by id;
+ id | r  
+----+----
+  1 | ab
+  2 | 
+  3 | 
+(3 rows)
+
+select id, starts_with(ch, 'ab ') as r from b order by id;
+ id | r 
+----+---
+  1 | f
+  2 | f
+  3 | 
+(3 rows)
+
+select id, ascii(right(ch, 1)) as r from b order by id;
+ id | r  
+----+----
+  1 | 98
+  2 |  0
+  3 |   
+(3 rows)
+
+select id, quote_literal(ch) as r from b order by id;
+ id |  r   
+----+------
+  1 | 'ab'
+  2 | ''
+  3 | 
+(3 rows)
+
+select id, quote_ident(ch) as r from b order by id;
+ id | r  
+----+----
+  1 | ab
+  2 | ""
+  3 | 
+(3 rows)
+
+select id, length(ch) as r from b order by id;
+ id | r 
+----+---
+  1 | 2
+  2 | 0
+  3 |  
+(3 rows)
+
+select id, char_length(ch) as r from b order by id;
+ id | r 
+----+---
+  1 | 2
+  2 | 0
+  3 |  
+(3 rows)
+
+select id, octet_length(ch) as r from b order by id;
+ id | r 
+----+---
+  1 | 4
+  2 | 4
+  3 |  
+(3 rows)
+
+select id, bit_length(ch) as r from b order by id;
+ id | r  
+----+----
+  1 | 16
+  2 |  0
+  3 |   
+(3 rows)
+
+select id, upper(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | AB|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, lower(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, initcap(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | Ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, btrim(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, ltrim(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, rtrim(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, position(' ' in ch) as r from b order by id;
+ id | r 
+----+---
+  1 | 0
+  2 | 0
+  3 |  
+(3 rows)
+
+select id, overlay(ch placing 'X' from 3) || '|' as r from b order by id;
+ id |  r   
+----+------
+  1 | abX|
+  2 | X|
+  3 | 
+(3 rows)
+
+select id, concat(ch, '|') as r from b order by id;
+ id |   r   
+----+-------
+  1 | ab  |
+  2 |     |
+  3 | |
+(3 rows)
+
+select id, concat_ws('|', ch, ch) as r from b order by id;
+ id |     r     
+----+-----------
+  1 | ab  |ab  
+  2 |     |    
+  3 | 
+(3 rows)
+
+select id, format('%s|%L', ch, ch) as r from b order by id;
+ id |      r      
+----+-------------
+  1 | ab  |'ab  '
+  2 |     |'    '
+  3 | |NULL
+(3 rows)
+
+select id, to_json(ch) as r from b order by id;
+ id |   r    
+----+--------
+  1 | "ab  "
+  2 | "    "
+  3 | 
+(3 rows)
+
+select id, quote_nullable(ch) as r from b order by id;
+ id |  r   
+----+------
+  1 | 'ab'
+  2 | ''
+  3 | NULL
+(3 rows)
+
+select id, string_to_array(ch, 'b') as r from b order by id;
+ id |   r    
+----+--------
+  1 | {a,""}
+  2 | {}
+  3 | 
+(3 rows)
+
+select id, regexp_split_to_array(ch, 'b') as r from b order by id;
+ id |   r    
+----+--------
+  1 | {a,""}
+  2 | {""}
+  3 | 
+(3 rows)
+
+select id, regexp_match(ch, 'b.*') as r from b order by id;
+ id |  r  
+----+-----
+  1 | {b}
+  2 | 
+  3 | 
+(3 rows)
+
+select id, regexp_count(ch, ' ') as r from b order by id;
+ id | r 
+----+---
+  1 | 0
+  2 | 0
+  3 |  
+(3 rows)
+
+select id, regexp_like(ch, ' ') as r from b order by id;
+ id | r 
+----+---
+  1 | f
+  2 | f
+  3 | 
+(3 rows)
+
+select id, regexp_instr(ch, ' ') as r from b order by id;
+ id | r 
+----+---
+  1 | 0
+  2 | 0
+  3 |  
+(3 rows)
+
+select id, regexp_substr(ch, 'b.*') || '|' as r from b order by id;
+ id | r  
+----+----
+  1 | b|
+  2 | 
+  3 | 
+(3 rows)
+
+select id, hashtext(ch) as r from b order by id;
+ id |      r      
+----+-------------
+  1 |  1718550461
+  2 | -1477818771
+  3 |            
+(3 rows)
+
+select id, text(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, ch::text || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, cast(ch as varchar) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, ch::name || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, ch || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, '|' || ch || '|' as r from b order by id;
+ id |  r   
+----+------
+  1 | |ab|
+  2 | ||
+  3 | 
+(3 rows)
+
+select id, unistr(ch) || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, to_hex(length(ch)) as r from b order by id;
+ id | r 
+----+---
+  1 | 2
+  2 | 0
+  3 | 
+(3 rows)
+
+select id, parse_ident('a') || ch::text as r from b order by id;
+ id |    r     
+----+----------
+  1 | {a,ab}
+  2 | {a,""}
+  3 | {a,NULL}
+(3 rows)
+
+select id, array_to_string(chs, ',') as r from b order by id;
+ id |     r     
+----+-----------
+  1 | a   ,b   
+  2 | 
+  3 | 
+(3 rows)
+
+select id, array_to_string(array[ch, ch], ',') as r from b order by id;
+ id |     r     
+----+-----------
+  1 | ab  ,ab  
+  2 |     ,    
+  3 | 
+(3 rows)
+
+select id, json_build_object('a', ch) as r from b order by id;
+ id |       r        
+----+----------------
+  1 | {"a" : "ab  "}
+  2 | {"a" : "    "}
+  3 | {"a" : null}
+(3 rows)
+
+select id, jsonb_build_array(ch) as r from b order by id;
+ id |    r     
+----+----------
+  1 | ["ab  "]
+  2 | ["    "]
+  3 | [null]
+(3 rows)
+
+select id, row_to_json(b) as r from b order by id;
+ id |                     r                      
+----+--------------------------------------------
+  1 | {"id":1,"ch":"ab  ","chs":["a   ","b   "]}
+  2 | {"id":2,"ch":"    ","chs":[]}
+  3 | {"id":3,"ch":null,"chs":null}
+(3 rows)
+
+select id, to_tsvector('simple', ch) as r from b order by id;
+ id |   r    
+----+--------
+  1 | 'ab':1
+  2 | 
+  3 | 
+(3 rows)
+
+select id, ch like 'ab' as r from b order by id;
+ id | r 
+----+---
+  1 | f
+  2 | f
+  3 | 
+(3 rows)
+
+select id, ch like 'ab  ' as r from b order by id;
+ id | r 
+----+---
+  1 | t
+  2 | f
+  3 | 
+(3 rows)
+
+select id, ch ~ ' $' as r from b order by id;
+ id | r 
+----+---
+  1 | t
+  2 | t
+  3 | 
+(3 rows)
+
+select id, ch similar to 'ab' as r from b order by id;
+ id | r 
+----+---
+  1 | f
+  2 | f
+  3 | 
+(3 rows)
+
+select id, ch in ('ab', 'c') as r from b order by id;
+ id | r 
+----+---
+  1 | t
+  2 | f
+  3 | 
+(3 rows)
+
+select id, ch = 'ab ' as r from b order by id;
+ id | r 
+----+---
+  1 | t
+  2 | f
+  3 | 
+(3 rows)
+
+select id, ch::text = 'ab' as r from b order by id;
+ id | r 
+----+---
+  1 | t
+  2 | f
+  3 | 
+(3 rows)
+
+select id, coalesce(ch, 'x') || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | x|
+(3 rows)
+
+select id, nullif(ch, 'x') || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, greatest(ch, 'aa') || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | aa|
+  3 | aa|
+(3 rows)
+
+select id, case when id > 0 then ch end || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | |
+  3 | 
+(3 rows)
+
+select id, string_agg(ch, ',') over () as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab,
+  2 | ab,
+  3 | ab,
+(3 rows)
+
+select id, max(ch) over () || '|' as r from b order by id;
+ id |  r  
+----+-----
+  1 | ab|
+  2 | ab|
+  3 | ab|
+(3 rows)
+
+select id, array_agg(ch) over () as r from b order by id;
+ id |          r           
+----+----------------------
+  1 | {"ab  ","    ",NULL}
+  2 | {"ab  ","    ",NULL}
+  3 | {"ab  ","    ",NULL}
+(3 rows)
+
+create table b2(id int, ch char(4), chs char(4)[], ip inet, c cidr); insert into b2 values (1, 'ab', '{a,b}', '10.0.0.1', '10.0.0.0/8'), (2, '', '{}', '::1', '::1'), (3, null, null, null, null);
+CREATE TABLE
+INSERT 0 3
+select id, string_to_array(ch, 'b'), array(select x || '|' from string_to_table(ch, 'b') x) from b2 order by id;
+ id | string_to_array | array  
+----+-----------------+--------
+  1 | {a,""}          | {a|,|}
+  2 | {}              | {}
+  3 |                 | {}
+(3 rows)
+
+select id, chs || ch, ch || chs, array[ch] || 'a'::char(4), chs || 'c'::char(4) from b2 order by id;
+ id |        ?column?        |        ?column?        |    ?column?     |        ?column?        
+----+------------------------+------------------------+-----------------+------------------------
+  1 | {"a   ","b   ","ab  "} | {"ab  ","a   ","b   "} | {"ab  ","a   "} | {"a   ","b   ","c   "}
+  2 | {"    "}               | {"    "}               | {"    ","a   "} | {"c   "}
+  3 | {NULL}                 | {NULL}                 | {NULL,"a   "}   | {"c   "}
+(3 rows)
+
+select id from b2 where chs || ch = '{a,b,ab}'::char(4)[] or (chs || ch)::text = '{"a   ","b   ","ab  "}' order by id;
+ id 
+----
+  1
+(1 row)
+
+select id, ip || 'x', 'x' || ip, ip::text, c || 'x', concat(ip, 'x'), ip::varchar, format('%s', ip), text(ip), array[ip]::text from b2 order by id;
+ id |   ?column?   |   ?column?   |     ip      |  ?column?   |  concat   |     ip      |  format  |    text     |   array    
+----+--------------+--------------+-------------+-------------+-----------+-------------+----------+-------------+------------
+  1 | 10.0.0.1/32x | x10.0.0.1/32 | 10.0.0.1/32 | 10.0.0.0/8x | 10.0.0.1x | 10.0.0.1/32 | 10.0.0.1 | 10.0.0.1/32 | {10.0.0.1}
+  2 | ::1/128x     | x::1/128     | ::1/128     | ::1/128x    | ::1x      | ::1/128     | ::1      | ::1/128     | {::1}
+  3 |              |              |             |             | x         |             |          |             | {NULL}
+(3 rows)
+
+select id, ip::name, ip::char(20) || '|', ip::varchar(4), ip::char(4), c::name, array[ip]::text[], array[ip] || ip, array[c]::varchar[], (row(ip, ch)), to_json(ip), max(ip::text) over (), quote_literal(ip), ip::text = '10.0.0.1', ip = '10.0.0.1', host(ip), text('10.1.1.1/8'::inet), inet '1.2.3.4' || '', '1.2.3.4'::inet::text from b2 order by id;
+ id |    ip    |   ?column?   |  ip  |  ip  |     c      |     array     |      ?column?       |    array     |        row        |  to_json   |   max   | quote_literal | ?column? | ?column? |   host   |    text    |  ?column?  |    text    
+----+----------+--------------+------+------+------------+---------------+---------------------+--------------+-------------------+------------+---------+---------------+----------+----------+----------+------------+------------+------------
+  1 | 10.0.0.1 | 10.0.0.1/32| | 10.0 | 10.0 | 10.0.0.0/8 | {10.0.0.1/32} | {10.0.0.1,10.0.0.1} | {10.0.0.0/8} | (10.0.0.1,"ab  ") | "10.0.0.1" | ::1/128 | '10.0.0.1/32' | f        | t        | 10.0.0.1 | 10.1.1.1/8 | 1.2.3.4/32 | 1.2.3.4/32
+  2 | ::1      | ::1/128|     | ::1/ | ::1/ | ::1/128    | {::1/128}     | {::1,::1}           | {::1/128}    | (::1,"    ")      | "::1"      | ::1/128 | '::1/128'     | f        | f        | ::1      | 10.1.1.1/8 | 1.2.3.4/32 | 1.2.3.4/32
+  3 |          |              |      |      |            | {NULL}        | {NULL,NULL}         | {NULL}       | (,)               |            | ::1/128 |               |          |          |          | 10.1.1.1/8 | 1.2.3.4/32 | 1.2.3.4/32
+(3 rows)
+
+select id, array_to_string(array[ip], ','), string_agg(ip::text, ',') over (), coalesce(ip::text, 'n'), case when id = 1 then ip::text end from b2 order by id;
+ id | array_to_string |     string_agg      |  coalesce   |    case     
+----+-----------------+---------------------+-------------+-------------
+  1 | 10.0.0.1        | 10.0.0.1/32,::1/128 | 10.0.0.1/32 | 10.0.0.1/32
+  2 | ::1             | 10.0.0.1/32,::1/128 | ::1/128     | 
+  3 |                 | 10.0.0.1/32,::1/128 | n           | 
+(3 rows)
+
+select ip::text, count(*) from b2 group by ip::text order by 1; select id from b2 where ip::text like '%/32'; select id from b2 where ip || 'x' = '10.0.0.1/32x';
+     ip      | count 
+-------------+-------
+ 10.0.0.1/32 |     1
+ ::1/128     |     1
+             |     1
+(3 rows)
+
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+
+create domain dch as char(4); create table dc(id int, d dch, v varchar(6)); insert into dc values (1, 'ab', 'ab  '), (2, '', ' ');
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 2
+select id, md5(d), strpos(d, ' '), md5(v), d || '|', string_to_array(d, 'b'), array[d] || 'x'::dch, lpad(d, 5, '*') from dc order by id;
+ id |               md5                | strpos |               md5                | ?column? | string_to_array |    ?column?     | lpad  
+----+----------------------------------+--------+----------------------------------+----------+-----------------+-----------------+-------
+  1 | 187ef4436122d1cc2f40dc2b92f0eba0 |      0 | 264e6a74a1ac3e8e478fa72bb2ce8bad | ab|      | {a,""}          | {"ab  ","x   "} | ***ab
+  2 | d41d8cd98f00b204e9800998ecf8427e |      0 | 7215ee9c7d9dc229d2921a40e899ec5f | |        | {}              | {"    ","x   "} | *****
+(2 rows)
+
+create function pf(a inet, b char(4)) returns text language plpgsql as $$ declare t text; n name; begin t := a; n := b; return t || '|' || n || '|' || md5(b) || '|' || strpos(b, ' ') || '|' || format('%s', a) || '|' || a; end $$; select pf('10.0.0.1', 'ab');
+CREATE FUNCTION
+                                   pf                                   
+------------------------------------------------------------------------
+ 10.0.0.1/32|ab|187ef4436122d1cc2f40dc2b92f0eba0|0|10.0.0.1|10.0.0.1/32
+(1 row)
+
+create view vv as select id, md5(ch) as m, substr(ch, 1, 3) || '|' as s from b2; select * from vv order by id; select pg_get_viewdef('vv'::regclass);
+CREATE VIEW
+ id |                m                 |  s  
+----+----------------------------------+-----
+  1 | 187ef4436122d1cc2f40dc2b92f0eba0 | ab|
+  2 | d41d8cd98f00b204e9800998ecf8427e | |
+  3 |                                  | 
+(3 rows)
+
+                  pg_get_viewdef                  
+--------------------------------------------------
+  SELECT id,                                     +
+     md5((ch)::text) AS m,                       +
+     (substr((ch)::text, 1, 3) || '|'::text) AS s+
+    FROM b2;
+(1 row)
+
+create index bi on b2 (md5(ch)); create index bj on b2 (substr(ch, 1, 3)); set enable_seqscan = off; explain (costs off) select id from b2 where md5(ch) = '187ef4436122d1cc2f40dc2b92f0eba0'; select id from b2 where md5(ch) = '187ef4436122d1cc2f40dc2b92f0eba0'; explain (costs off) select id from b2 where substr(ch, 1, 3) = 'ab'; select id from b2 where substr(ch, 1, 3) = 'ab';
+CREATE INDEX
+CREATE INDEX
+SET
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Scan using bi on b2
+   Index Cond: (md5((ch)::text) = '187ef4436122d1cc2f40dc2b92f0eba0'::text)
+(2 rows)
+
+ id 
+----
+  1
+(1 row)
+
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Index Scan using bj on b2
+   Index Cond: (substr((ch)::text, 1, 3) = 'ab'::text)
+(2 rows)
+
+ id 
+----
+  1
+(1 row)
+
+create table g(ch char(4), m text generated always as (md5(ch)) stored, l int generated always as (strpos(ch, ' ')) virtual, check (strpos(ch, ' ') = 0)); insert into g values ('ab'), (''); select * from g order by 1;
+CREATE TABLE
+INSERT 0 2
+  ch  |                m                 | l 
+------+----------------------------------+---
+      | d41d8cd98f00b204e9800998ecf8427e | 0
+ ab   | 187ef4436122d1cc2f40dc2b92f0eba0 | 0
+(2 rows)
+
+select x || '|' from b2, string_to_table(ch, 'b') x order by id, 1; select x || '|' from b2, regexp_split_to_table(ch, 'b') x order by id, 1; select x || '|' from b2, unnest(string_to_array(ch, 'b')) x order by 1;
+ ?column? 
+----------
+ a|
+ |
+(2 rows)
+
+ ?column? 
+----------
+ a|
+ |
+ |
+(3 rows)
+
+ ?column? 
+----------
+ a|
+ |
+(2 rows)
+
+select id, string_to_table(ch, 'b') || '|', regexp_split_to_table(ch, 'b') || '|' from b2 order by 1, 2;
+ id | ?column? | ?column? 
+----+----------+----------
+  1 | a|       | a|
+  1 | |        | |
+  2 |          | |
+(3 rows)
+
+create function pg3(inet) returns text language plpgsql as 'begin return $1; end'; create function pg4(inet) returns text language sql as 'select $1::text'; create function pg5(char(4)) returns text language plpgsql as 'begin return $1; end'; select pg3('1.1.1.1'), pg4('1.1.1.1'), pg3('1.0.0.0/8'), pg5('ab');
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+    pg3     |    pg4     |    pg3    | pg5 
+------------+------------+-----------+-----
+ 1.1.1.1/32 | 1.1.1.1/32 | 1.0.0.0/8 | ab
+(1 row)
+
+create table tx(t text, n name); insert into tx select ip, ch from b2 where id = 1; insert into tx values ('2.2.2.2'::inet, 'q'::char(3)); update tx set t = '3.3.3.3'::inet where n = 'q'; select t, n, length(t) from tx order by 1;
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+UPDATE 1
+      t      | n  | length 
+-------------+----+--------
+ 10.0.0.1/32 | ab |     11
+ 3.3.3.3/32  | q  |     10
+(2 rows)
+
+create table al(i inet, c char(5)); insert into al values ('4.4.4.4', 'x'); alter table al alter i type text, alter c type text; select *, length(c) from al;
+CREATE TABLE
+INSERT 0 1
+ALTER TABLE
+     i      | c | length 
+------------+---+--------
+ 4.4.4.4/32 | x |      1
+(1 row)
+

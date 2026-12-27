@@ -838,6 +838,7 @@ type seqScanOp struct {
 	// block cursor is passed in), so rewind() needs no reset for a rescan.
 	sampleSpec *optimizer.TableSampleSpec
 	sampler    tableSampler
+	sampleSeed uint32
 
 	// pscan, when non-nil, makes this a PARALLEL scan: curBlock is then
 	// claimed from a shared atomic allocator instead of being incremented
@@ -875,7 +876,6 @@ type seqScanOp struct {
 	// evicting pool pages.  Activated when nBlocks > pool.Capacity()/4.
 	ring *storage.ScanRing
 
-
 	// scanRow is the per-Next() decode buffer (M0054-0005a). The
 	// pre-fix path called `DecodeRow` on every visible tuple,
 	// allocating a fresh `Row` slice each time. We now allocate
@@ -905,10 +905,6 @@ type seqScanOp struct {
 	// cumulative relation stats (numscans + tuples_returned) at Close.
 	// M0118-0009 (`stats`, rung 6; design 0118-0128).
 	statReturned int64
-
-	// enumTypes[i] is non-nil when cols[i] is a user-defined enum type.
-	// Used to convert KindString heap datums to KindEnum for correct ORDER BY. M0097-enum.
-	enumTypes []*catalog.EnumType
 
 	// typeACLCat / typeACLColIdx / typeACLOidIdx drive the pg_type.typacl
 	// heap-decode override (M0119-0004-ACLHEAP). pg_type is heap-backed for
@@ -1162,7 +1158,7 @@ func (o *seqScanOp) gistTupleMatches(tuple storage.HeapTuple) bool {
 		o.gistScratch = make(Row, len(o.cols))
 	}
 	storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-	if err := DecodeRowIntoMctxPGTuple(o.gistScratch, o.cols, tuple.Data, tuple.Bitmap, storedNatts, o.sctx); err != nil {
+	if err := decodeRowIntoInfo(o.gistScratch, o.cols, o.colInfo, tuple.Data, tuple.Bitmap, storedNatts, o.sctx, array.DefaultOutputStyle()); err != nil {
 		return false
 	}
 	return o.gistRowMatches(o.gistScratch)
@@ -1230,19 +1226,10 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// after the reopen/rewind branch above so a re-Open under a different
 	// Context — the only way the GUCs can differ mid-operator — re-reads them.
 	o.arrayStyleLive = colsHaveArray(o.cols)
-	o.colInfo = resolveColTypeInfo(o.cols)
+	o.colInfo = ctx.resolveColTypes(o.cols)
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)
 	}
-	// Pre-compute which columns are enum types so Next() can inject KindEnum datums
-	// for correct ORDER BY semantics (M0097-enum). Shared with the index scan
-	// via resolveEnumColumns (enumcols.go) so the two paths cannot drift apart
-	// again -- the index scan was doing this per ROW, at 17.94% of TPC-H CPU.
-	//
-	// Behaviour change, deliberate: enumTypes is now nil (rather than a slice
-	// of nils) when no column is an enum, so the hasEnum scans below disarm on
-	// a nil check instead of walking every column per scan.
-	o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.cols)
 	// M0119-0004-ACLHEAP: arm the pg_type.typacl heap-decode override only when
 	// scanning the heap-backed pg_type catalog. Resolved once here (column
 	// positions are stable) so Next() does a single bool/index check per row.
@@ -1362,17 +1349,6 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// taken on every tuple scanned regardless of whether it survives — which
 	// is also what PostgreSQL does.)
 	if o.prefilterSet {
-		// NB: o.enumTypes is nil unless the scan HAS an enum column
-		// (resolveEnumColumns returns nil rather than a slice of nils), so
-		// this range is zero iterations on every TPC-H and TPC-DS table.
-		// It was previously allocated one-slot-per-column for every scan.
-		hasEnum := false
-		for _, et := range o.enumTypes {
-			if et != nil {
-				hasEnum = true
-				break
-			}
-		}
 		// All THREE aclitem columns must be listed. pg_database.datacl gets the
 		// identical post-clone KindBytes -> aclitemout rewrite that typacl and
 		// attacl do, and omitting it would let a predicate on datacl be judged
@@ -1380,7 +1356,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		// the rendered text — a wrong answer now that this scan is the only
 		// evaluator. Found by adversarial review of design-take6.md; exactly
 		// the sibling-path failure mode.
-		if o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 || hasEnum ||
+		if o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 ||
 			o.typeACLColIdx >= 0 || o.attrACLColIdx >= 0 || o.dbACLColIdx >= 0 {
 			o.prefilterSet = false
 		}
@@ -1513,11 +1489,12 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// rather than plan time. Without REPEATABLE upstream draws one random seed
 	// per scan and reuses it across rescans; randSeedForSample does the same.
 	if o.sampleSpec != nil {
-		sampler, err := buildSamplerFromSpec(o.sampleSpec, ctx, randSeedForSample())
-		if err != nil {
+		if o.sampleSeed == 0 {
+			o.sampleSeed = randSeedForSample()
+		}
+		if err := o.initSampler(); err != nil {
 			return err
 		}
-		o.sampler = sampler
 	}
 	// M0073-0004 / M0107-0001: per-operator mctx for varchar / char /
 	// text / bytea payload. Reset on block-advance; Release on Close.
@@ -1567,6 +1544,13 @@ func (o *seqScanOp) releaseScanState() {
 	}
 }
 
+// initSampler evaluates the parameters of TABLESAMPLE, which PostgreSQL does for each
+// rescan (ExecReScanSampleScan): they can read the outer row. The seed stays.
+func (o *seqScanOp) initSampler() (err error) {
+	o.sampler, err = buildSamplerFromSpec(o.sampleSpec, o.ctx, o.sampleSeed)
+	return err
+}
+
 // rewind re-positions an already-open scan at block 0 for a rescan
 // (S2a, design bundle ch.04 §4.2). It reuses the held mctx arena —
 // after a Reset, exactly the lifetime contract the scan's own
@@ -1599,6 +1583,11 @@ func (o *seqScanOp) rewind() error {
 	o.curBlock = 0
 	o.curSlot = 0
 	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
+	if o.sampleSpec != nil {
+		if err := o.initSampler(); err != nil {
+			return err
+		}
+	}
 	o.sctx.Reset()
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)
@@ -1936,25 +1925,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// the row slice and the arena's page lifetime are shared.
 			if !o.borrowRows {
 				row = cloneRowOwnedPrefixRoom(row, survivorBound, max(0, len(o.schema)-len(o.cols)))
-			}
-			// Inject KindEnum datums for enum-typed columns (M0097-enum).
-			if len(o.enumTypes) > 0 {
-				for i, et := range o.enumTypes {
-					if et == nil || i >= len(row) {
-						continue
-					}
-					d := row[i]
-					if d.Kind != KindString && d.Kind != KindBytes {
-						continue
-					}
-					label := d.StringValue()
-					for _, ev := range et.Values {
-						if ev.Label == label {
-							row[i] = NewEnumDatum(ev.SortOrder, label)
-							break
-						}
-					}
-				}
 			}
 			// M0119-0004-ACLHEAP: render the heap-backed pg_type.typacl blob
 			// (KindBytes _aclitem ArrayType, written by a USAGE GRANT/REVOKE)
@@ -2539,7 +2509,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 				// A literal has the spelling of the session, the index key and
 				// the output function take the canonical one.
 				if hasInputValue(col.Type.Name) {
-					canonical, cerr := evalCast(row[i], col.Type.Name+"[]", pos, ctx)
+					canonical, cerr := evalCast(row[i], valueTypeName(col.Type), pos, ctx)
 					if cerr != nil {
 						return cerr
 					}
@@ -2836,13 +2806,6 @@ func (o *insertOp) insertRows() error {
 			}
 		}
 
-		// WITH CHECK OPTION of the view that the INSERT named.
-		if o.plan.ViewCheckQual != nil && !isPartitioned {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-				return withFailingRow(o.ctx, err, cols, row)
-			}
-		}
-
 		// Partition routing (M0096-0007): if the target table is partitioned,
 		// route the row to the appropriate partition child BEFORE the FK check
 		// so that violation MESSAGEs name the leaf partition (matches upstream
@@ -2904,13 +2867,11 @@ func (o *insertOp) insertRows() error {
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
 				return err
 			}
-			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-					return withFailingRow(o.ctx, err, cols, row)
-				}
-			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return uerr
+			}
+			if err := o.checkView(row); err != nil {
+				return err
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
 			if werr != nil {
@@ -2967,6 +2928,9 @@ func (o *insertOp) insertRows() error {
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
 			return uerr
 		}
+		if err := o.checkView(row); err != nil {
+			return err
+		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
 		if werr != nil {
 			return werr
@@ -3019,6 +2983,18 @@ func (o *insertOp) insertRows() error {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkView checks the WITH CHECK OPTION of the view that the INSERT named. It comes
+// after the check of the unique indexes, whose error ExecInsert raises first.
+func (o *insertOp) checkView(row Row) error {
+	if o.plan.ViewCheckQual == nil {
+		return nil
+	}
+	if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+		return withFailingRow(o.ctx, err, o.plan.Table.Columns, row)
 	}
 	return nil
 }
@@ -3439,7 +3415,7 @@ func indexScanKey(ix *optimizer.IndexScan, i int) (key optimizer.Expr, ok bool) 
 	if ix.Index.Columns[i] != "" {
 		return indexScanColumnRef(ix, ix.Index.Columns[i])
 	}
-	_, e, ok := pgIndexExprKey(ix.Index, i)
+	_, e, ok := pgIndexExprKey(nil, ix.Index, i)
 	if !ok {
 		return nil, false
 	}
@@ -4230,7 +4206,7 @@ func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column
 	if tbl == nil || im == nil {
 		return tup.MarshalBinary()
 	}
-	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	row, err := ctx.decodeHeapTuple(cols, tup)
 	if err != nil {
 		return nil, err
 	}
@@ -5253,7 +5229,7 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 		}
 		var visible []visibleTuple
 		scanRow := make(Row, len(cols))
-		enums := ctx.enumColumns(cols)
+		info := ctx.colTypes(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
 			if at != nil && slot != at.Offset {
 				continue
@@ -5294,14 +5270,13 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 				return err
 			}
 			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if err := DecodeRowIntoMctxPGTuple(scanRow, cols, tuple.Data, tuple.Bitmap, storedNatts, nil); err != nil {
+			if err := decodeRowIntoInfo(scanRow, cols, info, tuple.Data, tuple.Bitmap, storedNatts, nil, array.DefaultOutputStyle()); err != nil {
 				s.RUnlock()
 				ctx.Pool.Unpin(s)
 				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: slot}, err)
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
-			applyEnumColumns(rowCopy, enums)
 			visible = append(visible, visibleTuple{
 				slot: slot,
 				row:  rowCopy,
@@ -5613,12 +5588,8 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		// so encoding matches the btree probe path. M0097-0022.
 		if v.Kind == KindString && im != nil {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				label := v.StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						v = NewEnumDatum(ev.SortOrder, label)
-						break
-					}
+				if ev := et.ByLabel(v.StringValue()); ev != nil {
+					v = NewEnumDatum(ev)
 				}
 			}
 		}
@@ -6203,7 +6174,6 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			}
 			return (&ExecError{
 				Code:    "23505",
-				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 				Detail:  nndDetail(ctx, idx, cols, row),
 			}).aboutConstraint(tbl, idx.Name)
@@ -6548,7 +6518,6 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 	if liveConflict {
 		return (&ExecError{
 			Code:    "23505",
-			Pos:     pos,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
 			Detail:  detail(),
 		}).aboutConstraint(tbl, idxName)

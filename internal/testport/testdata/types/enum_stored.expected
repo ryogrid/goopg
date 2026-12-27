@@ -1,0 +1,508 @@
+-- an enum is stored as the OID of its label: what rows, arrays, indexes, defaults
+-- and statistics say after the type was changed
+create type en as enum ('a', 'b', 'c');
+CREATE TYPE
+create table t (id int primary key, v en, va en[], unique (v, id));
+CREATE TABLE
+insert into t select i, (array['a','b','c'])[i % 3 + 1]::en, array['b', null, 'c']::en[] from generate_series(1, 6) i;
+INSERT 0 6
+create index t_va on t (va);
+CREATE INDEX
+create index t_desc on t (v desc nulls last, id);
+CREATE INDEX
+create index t_expr on t ((case when id > 3 then v else 'b' end));
+CREATE INDEX
+alter type en rename value 'b' to 'bb';
+ALTER TYPE
+select * from t order by id;
+ id | v  |     va      
+----+----+-------------
+  1 | bb | {bb,NULL,c}
+  2 | c  | {bb,NULL,c}
+  3 | a  | {bb,NULL,c}
+  4 | bb | {bb,NULL,c}
+  5 | c  | {bb,NULL,c}
+  6 | a  | {bb,NULL,c}
+(6 rows)
+
+select 'b'::en;
+ERROR:  invalid input value for enum en: "b"
+LINE 1: select 'b'::en;
+               ^
+set enable_seqscan = off;
+SET
+select id from t where v = 'bb' order by id;
+ id 
+----
+  1
+  4
+(2 rows)
+
+select id from t where v > 'a' and v < 'c' order by id;
+ id 
+----
+  1
+  4
+(2 rows)
+
+select id, v from t order by v desc nulls last, id;
+ id | v  
+----+----
+  2 | c
+  5 | c
+  1 | bb
+  4 | bb
+  3 | a
+  6 | a
+(6 rows)
+
+select v from t where v >= 'bb' order by v;
+ v  
+----
+ bb
+ bb
+ c
+ c
+(4 rows)
+
+select count(*) from t where va = '{bb,NULL,c}';
+ count 
+-------
+     6
+(1 row)
+
+select id from t where (case when id > 3 then v else 'b' end) = 'bb' order by 1;
+ERROR:  invalid input value for enum en: "b"
+LINE 1: ...ect id from t where (case when id > 3 then v else 'b' end) =...
+                                                             ^
+select id from t where (case when id > 3 then v else 'bb' end) = 'bb' order by 1;
+ id 
+----
+  1
+  2
+  3
+  4
+(4 rows)
+
+reset enable_seqscan;
+RESET
+-- many labels at one place: the numbers of all labels change
+do $$ begin for i in 1..40 loop execute format('alter type en add value %L after ''a''', 'n' || i); end loop; end $$;
+DO
+insert into t select 100 + i, ('n' || i)::en, array['n' || i]::en[] from generate_series(1, 40) i;
+INSERT 0 40
+select v, id from t where id % 7 = 0 order by v, id;
+  v  | id  
+-----+-----
+ n40 | 140
+ n33 | 133
+ n26 | 126
+ n19 | 119
+ n12 | 112
+ n5  | 105
+(6 rows)
+
+set enable_seqscan = off;
+SET
+select v, id from t where id % 7 = 0 order by v, id;
+  v  | id  
+-----+-----
+ n40 | 140
+ n33 | 133
+ n26 | 126
+ n19 | 119
+ n12 | 112
+ n5  | 105
+(6 rows)
+
+select id from t where v = 'n40';
+ id  
+-----
+ 140
+(1 row)
+
+select id from t where v between 'n40' and 'n38' order by id;
+ id  
+-----
+ 138
+ 139
+ 140
+(3 rows)
+
+insert into t values (107, 'n7', null);
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+DETAIL:  Key (id)=(107) already exists.
+select min(v), max(v), min(va), max(va) from t;
+ min | max |  min  |     max     
+-----+-----+-------+-------------
+ a   | c   | {n40} | {bb,NULL,c}
+(1 row)
+
+select va from t where va > '{n3}' and va < '{bb}' order by va;
+  va  
+------
+ {n2}
+ {n1}
+(2 rows)
+
+reset enable_seqscan;
+RESET
+-- rollback
+begin;
+BEGIN
+alter type en rename value 'c' to 'cc';
+ALTER TYPE
+savepoint s;
+SAVEPOINT
+alter type en rename value 'cc' to 'ccc';
+ALTER TYPE
+select distinct v from t where v > 'bb';
+  v  
+-----
+ ccc
+(1 row)
+
+rollback to s;
+ROLLBACK
+select distinct v from t where v > 'bb';
+ v  
+----
+ cc
+(1 row)
+
+insert into t values (200, 'cc', '{cc}');
+INSERT 0 1
+rollback;
+ROLLBACK
+select distinct v, va from t where v > 'bb';
+ v |     va      
+---+-------------
+ c | {bb,NULL,c}
+(1 row)
+
+begin;
+BEGIN
+alter type en add value 'late';
+ALTER TYPE
+insert into t values (201, 'late', null);
+ERROR:  unsafe use of new value "late" of enum type en
+LINE 1: insert into t values (201, 'late', null);
+                                   ^
+HINT:  New enum values must be committed before they can be used.
+rollback;
+ROLLBACK
+select 'late'::en;
+ERROR:  invalid input value for enum en: "late"
+LINE 1: select 'late'::en;
+               ^
+begin;
+BEGIN
+savepoint s;
+SAVEPOINT
+create type fresh as enum ('x');
+CREATE TYPE
+create table f (v fresh);
+CREATE TABLE
+alter type fresh add value 'y';
+ALTER TYPE
+insert into f values ('y'), ('x');
+ERROR:  unsafe use of new value "y" of enum type fresh
+LINE 1: insert into f values ('y'), ('x');
+                              ^
+HINT:  New enum values must be committed before they can be used.
+rollback to s;
+ROLLBACK
+create type fresh as enum ('z');
+CREATE TYPE
+create table f (v fresh);
+CREATE TABLE
+insert into f values ('z');
+INSERT 0 1
+commit;
+COMMIT
+select * from f;
+ v 
+---
+ z
+(1 row)
+
+-- a default for the rows that exist
+alter table t add column d en default 'bb', add column da en[] default '{a,bb}';
+ALTER TABLE
+alter type en rename value 'bb' to 'b';
+ALTER TYPE
+insert into t (id) values (300);
+INSERT 0 1
+select id, d, da from t where id in (1, 300) order by id;
+ id  | d |  da   
+-----+---+-------
+   1 | b | {a,b}
+ 300 | b | {a,b}
+(2 rows)
+
+alter table t alter column d set not null;
+ALTER TABLE
+create index on t (d, da);
+CREATE INDEX
+select count(*) from t where d = 'b' and da = '{a,b}';
+ count 
+-------
+    47
+(1 row)
+
+-- joins and hashing of values from rows and of constants
+select count(*) from t x join (values ('b'::en), ('c')) y (v) on x.v = y.v;
+ count 
+-------
+     4
+(1 row)
+
+select v, count(*) from t group by v having count(*) > 1 union select 'b', 0 order by 1, 2;
+ v | count 
+---+-------
+ a |     2
+ b |     0
+ b |     2
+ c |     2
+(4 rows)
+
+select t.id from t join t u on t.d = u.v and t.v = u.v order by 1;
+ id 
+----
+  1
+  1
+  4
+  4
+(4 rows)
+
+-- an index with keys of types that are ordered in different ways
+create table m (e en, i interval, t text, a int[]);
+CREATE TABLE
+insert into m values ('c', '1 day', 'x', '{2}'), ('a', '2 days', 'y', '{1}'), ('a', '1 day', 'z', '{1,2}'), ('a', '24:00', 'a', null);
+INSERT 0 4
+create index m1 on m (e, i, t text_pattern_ops, a);
+CREATE INDEX
+create index m2 on m (i, e desc);
+CREATE INDEX
+create index m3 on m using hash (e);
+CREATE INDEX
+set enable_seqscan = off;
+SET
+select e, i, t from m where e = 'a' and i = '1 day' order by t;
+ e |    i     | t 
+---+----------+---
+ a | 24:00:00 | a
+ a | 1 day    | z
+(2 rows)
+
+select e, i from m order by i, e desc;
+ e |    i     
+---+----------
+ c | 1 day
+ a | 1 day
+ a | 24:00:00
+ a | 2 days
+(4 rows)
+
+select t from m where e = 'c';
+ t 
+---
+ x
+(1 row)
+
+reset enable_seqscan;
+RESET
+-- statistics
+create table st (v en);
+CREATE TABLE
+insert into st select (enum_range(null::en))[i % 5 + 1] from generate_series(1, 1000) i;
+INSERT 0 1000
+insert into st select unnest(enum_range(null::en));
+INSERT 0 43
+analyze st;
+ANALYZE
+alter type en rename value 'n38' to 'renamed';
+ALTER TYPE
+select most_common_vals, histogram_bounds is null as h from pg_stats where tablename = 'st';
+    most_common_vals     | h 
+-------------------------+---
+ {a,n40,n39,renamed,n37} | f
+(1 row)
+
+select attlen, attbyval, attalign, attstorage from pg_attribute where attrelid = 'st'::regclass and attname = 'v';
+ attlen | attbyval | attalign | attstorage 
+--------+----------+----------+------------
+      4 | t        | i        | p
+(1 row)
+
+-- columns before others go
+create table dc (a en, x int, b en[], c en, y text);
+CREATE TABLE
+insert into dc values ('a', 1, '{b,c}', 'c', 'z'), (null, 2, null, 'b', 'y');
+INSERT 0 2
+alter table dc drop column a;
+ALTER TABLE
+select * from dc;
+ x |   b   | c | y 
+---+-------+---+---
+ 1 | {b,c} | c | z
+ 2 |       | b | y
+(2 rows)
+
+alter table dc drop column x, drop column b;
+ALTER TABLE
+select * from dc;
+ c | y 
+---+---
+ c | z
+ b | y
+(2 rows)
+
+-- partitions
+create table l (v en, n int) partition by list (v);
+CREATE TABLE
+create table l1 partition of l for values in ('b', 'renamed');
+CREATE TABLE
+create table l2 partition of l for values in ('a');
+CREATE TABLE
+create table l3 partition of l default;
+CREATE TABLE
+alter type en rename value 'b' to 'b2';
+ALTER TYPE
+insert into l values ('b2', 1), ('a', 2), ('renamed', 3);
+INSERT 0 3
+select tableoid::regclass, * from l order by n;
+ tableoid |    v    | n 
+----------+---------+---
+ l1       | b2      | 1
+ l2       | a       | 2
+ l1       | renamed | 3
+(3 rows)
+
+select * from l where v = 'b2';
+ v  | n 
+----+---
+ b2 | 1
+(1 row)
+
+create table h (v en) partition by hash (v);
+CREATE TABLE
+create table h0 partition of h for values with (modulus 2, remainder 0);
+CREATE TABLE
+create table h1 partition of h for values with (modulus 2, remainder 1);
+CREATE TABLE
+insert into h select unnest(enum_range(null::en));
+INSERT 0 43
+alter type en rename value 'c' to 'c2';
+ALTER TYPE
+select count(*) from h where v = 'c2';
+ count 
+-------
+     1
+(1 row)
+
+select count(*) from h;
+ count 
+-------
+    43
+(1 row)
+
+-- cursors and prepared statements
+prepare p (en) as select count(*) from t where v = $1;
+PREPARE
+execute p ('c2');
+ count 
+-------
+     2
+(1 row)
+
+begin;
+BEGIN
+declare cu cursor for select v from t where v >= 'b2' order by v, id;
+DECLARE CURSOR
+fetch 1 from cu;
+ v  
+----
+ b2
+(1 row)
+
+alter type en rename value 'c2' to 'c3';
+ALTER TYPE
+commit;
+COMMIT
+execute p ('c2');
+ERROR:  invalid input value for enum en: "c2"
+LINE 1: execute p ('c2');
+                   ^
+execute p ('c3');
+ count 
+-------
+     2
+(1 row)
+
+-- long arrays, stored out of line
+create table lo (va en[]);
+CREATE TABLE
+insert into lo select array_agg((enum_range(null::en))[i * i % 40 + 1]) from generate_series(1, 5000) i;
+INSERT 0 1
+select md5(va::text) as before from lo \gset
+alter type en rename value 'renamed' to 'n38';
+ALTER TYPE
+select md5(replace(va::text, 'n38', 'renamed')) = :'before', array_length(va, 1), va[5:9] from lo;
+ ?column? | array_length |          va          
+----------+--------------+----------------------
+ t        |         5000 | {n16,n5,n32,n17,n40}
+(1 row)
+
+-- DDL in a function
+create type fe as enum ('p', 'q');
+CREATE TYPE
+create table ft (v fe, a fe[]);
+CREATE TABLE
+insert into ft values ('q', '{q}');
+INSERT 0 1
+create function ff() returns setof text language plpgsql as $$
+declare s text;
+begin
+  return query select v::text from ft;
+  begin
+    execute 'alter type fe rename value ''q'' to ''qq''';
+    select v || a::text into s from ft;
+    return next s;
+    raise exception 'x';
+  exception when others then null;
+  end;
+  return query select v || a::text from ft;
+  execute 'alter type fe rename value ''p'' to ''p1''';
+  insert into ft values ('p1', '{q,p1}');
+  return query select v || a::text from ft where v < 'q' or a = '{q}';
+  execute 'drop table ft';
+  execute 'drop type fe';
+  execute 'create type fe as enum (''q'', ''p'')';
+  execute 'create table ft (v fe, a fe[])';
+  execute 'insert into ft values (''q'', ''{q}''), (''p'', ''{p}'')';
+  return query execute 'select v || a::text from ft order by v';
+end $$;
+CREATE FUNCTION
+select * from ff();
+    ff    
+----------
+ q
+ qq{qq}
+ q{q}
+ q{q}
+ p1{q,p1}
+ q{q}
+ p{p}
+(7 rows)
+
+drop function ff;
+DROP FUNCTION
+drop table ft;
+DROP TABLE
+drop type fe;
+DROP TYPE
+drop table t, m, st, l, h, lo, f, dc;
+DROP TABLE
+drop type en, fresh;
+DROP TYPE

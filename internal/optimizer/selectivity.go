@@ -69,11 +69,12 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 			return clampProbability(1 - eqOpSelectivity(e.Left, e.Right, child) - comparedNullFraction(e.Left, e.Right, child))
 		case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			return rangeOpSelectivity(e.Op, e.Left, e.Right, child)
-		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
+		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike,
+			parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch:
 			// patternsel (like_support.c) — take2 P1-14b. LIKE with no
 			// estimator fell through to defaultGenericSelectivity (1/3);
 			// TPC-H Q9's `part LIKE '%green%'` priced 66,666 vs ~10.6k.
-			return patternClauseSelectivity(e.Op, e.Left, e.Right, child)
+			return patternClauseSelectivity(e.Op, e.Left, e.Right, e.Collation, child).value
 		}
 	case *IsNullExpr:
 		// nulltestsel (postgres/src/backend/utils/adt/selfuncs.c). take2 P1-14.
@@ -303,7 +304,7 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 		return rangeOpSelectivity(e.AnyOp, cr, elem, child)
 	case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
-		return patternClauseSelectivity(e.AnyOp, cr, elem, child)
+		return patternClauseSelectivity(e.AnyOp, cr, elem, e.Collation, child).value
 	default:
 		return defaultGenericSelectivity
 	}
@@ -1842,8 +1843,9 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 			return selectivityEstimate{value: clampProbability(1 - eq.value - comparedNullFraction(e.Left, e.Right, child)), reliable: eq.reliable}
 		case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			return rangeOpSelectivityWithSource(e.Op, e.Left, e.Right, child)
-		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike:
-			return patternClauseSelectivityWithSource(e.Op, e.Left, e.Right, child)
+		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike,
+			parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch:
+			return patternClauseSelectivity(e.Op, e.Left, e.Right, e.Collation, child)
 		}
 	case *IsBoolExpr:
 		if v, ok := boolTestSelectivityInner(e, child); ok {

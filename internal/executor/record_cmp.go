@@ -218,6 +218,11 @@ func compareRecordField(ctx *Context, l, r *recordColumn, a, b string, equality 
 		}
 		return strings.Compare(a, b), nil
 	}
+	if x, ok := enumElem(ctx, t.Name, a); ok && !t.IsArray {
+		if y, ok := enumElem(ctx, t.Name, b); ok {
+			return compareDatum(x, y, 0)
+		}
+	}
 	av, err := typedFieldInput(ctx, t, a, 0)
 	if err != nil {
 		return 0, err
@@ -337,7 +342,7 @@ func recordInList(ctx *Context, x *optimizer.InExpr, operand Datum, values []Dat
 
 // recordNullTest is ExecEvalRowNullInt for a record that is not NULL itself.
 func recordNullTest(ctx *Context, e optimizer.Expr, v Datum, negated bool) (result, ok bool) {
-	if v.Kind != KindString || !strings.HasPrefix(v.StringValue(), "(") || !mayBeRecord(ctx, e) {
+	if v.Kind != KindString || !strings.HasPrefix(v.StringValue(), "(") || !mayBeRecord(ctx, e) && !isRowDomain(ctx, e) {
 		return false, false
 	}
 	_, nulls, err := parseRecordText(v.StringValue())
@@ -350,6 +355,16 @@ func recordNullTest(ctx *Context, e optimizer.Expr, v Datum, negated bool) (resu
 		}
 	}
 	return true, true
+}
+
+// isRowDomain says that the type of e is a domain over a composite type.
+func isRowDomain(ctx *Context, e optimizer.Expr) bool {
+	t, ok := optimizer.ExprResultType(e)
+	if !ok || t.IsArray || ctx == nil || ctx.Catalog == nil {
+		return false
+	}
+	base := catalog.DomainBase(ctx.Catalog, t)
+	return base.Name != t.Name && !base.IsArray && catalog.RowTypeColumns(ctx.Catalog, base) != nil
 }
 
 // recordKeys compares the sort keys that are records.

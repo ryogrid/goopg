@@ -20,8 +20,7 @@ type tidScanOp struct {
 	rel  storage.RelFileNode
 	cols []catalog.Column
 	info []colTypeInfo
-	// enumTypes and style are as in bitmapHeapScanOp.
-	enumTypes []*catalog.EnumType
+	// style is as in bitmapHeapScanOp.
 	style     array.OutputStyle
 
 	tids   []storage.ItemPointer
@@ -51,8 +50,7 @@ func (o *tidScanOp) Open(ctx *Context) error {
 			o.cols[i] = *col
 		}
 	}
-	o.info = resolveColTypeInfo(o.cols)
-	o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.cols)
+	o.info = ctx.resolveColTypes(o.cols)
 	o.style = array.DefaultOutputStyle()
 	if colsHaveArray(o.cols) {
 		o.style = arrayOutputStyle(ctx)
@@ -201,7 +199,6 @@ func (o *tidScanOp) read(page *storage.Slot, tid storage.ItemPointer) (row Row, 
 	if err := decodeRowIntoInfo(row, o.cols, o.info, tuple.Data, tuple.Bitmap, int(header.Infomask2&storage.HeapNattsMask), nil, o.style); err != nil {
 		return nil, nil, unreadableTuple(o.rel, tid, err)
 	}
-	applyEnumColumns(row, o.enumTypes)
 	// The values are on the page still.
 	return cloneRowOwned(row), &header, nil
 }

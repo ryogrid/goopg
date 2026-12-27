@@ -107,10 +107,7 @@ func (c *CopyFromExecutor) columnInputs() ([]copyInput, error) {
 		case col.Type.IsArray:
 			in.coerce, in.check = true, true
 			if !hasInputValue(col.Type.Name) {
-				in.cast = col.Type.Name + "[]"
-				if col.Type.Name == "char" && len(col.Type.Args) > 0 { // char(n); "char" is one byte
-					in.cast = "bpchar[]"
-				}
+				in.cast = valueTypeName(col.Type)
 			}
 		case unread && (col.Type.Name == "float8" || col.Type.Name == "float4"):
 			in.check = true // the text is stored without a conversion to a Datum
@@ -206,7 +203,7 @@ func (c *CopyFromExecutor) input(in *copyInput, f *copyField) (Datum, error) {
 		d = row[0]
 	}
 	if in.check && (in.maxLen == 0 || len(f.bytes) > in.maxLen) {
-		if _, err := encodeValuePG(*typ, d); err != nil {
+		if _, err := encodeValuePGCtx(*typ, d, c.ctx, 0); err != nil {
 			return d, err
 		}
 		if in.maxLen > 0 { // varchar_input cuts spaces at the end

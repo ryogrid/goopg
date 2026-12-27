@@ -112,10 +112,13 @@ type WalReceiverConfig struct {
 	// ApplyLSNFunc, when non-nil, is consulted by sendStatus to
 	// report the standby's apply LSN. Distinct from the
 	// receive/append LSN: apply lags when a replay backlog exists.
-	// nil falls back to reporting applyLSN (received-LSN) for all
-	// three fields, matching the v0 (sync-replication-disabled)
-	// behaviour.
+	// nil reports the flushed position.
 	ApplyLSNFunc func() uint64
+
+	// ForceReply asks for a reply at once: the replay of a commit that its
+	// committer waits for has moved ApplyLSNFunc (WalRcvForceReply). nil is
+	// never ready.
+	ForceReply <-chan struct{}
 
 	// HSFeedbackFunc, when non-nil, reports hot_standby_feedback (read per
 	// call, so a reload takes effect) and the standby's replication
@@ -184,6 +187,9 @@ type WalReceiver struct {
 	// the last 'h' message carried a valid horizon, so turning
 	// hot_standby_feedback off must still send one message clearing it.
 	primaryHasStandbyXmin bool
+
+	// sentWrite and sentFlush are the positions of the last reply.
+	sentWrite, sentFlush uint64
 
 	// primaryTLI is the primary's timeline IDENTIFY_SYSTEM reported.
 	primaryTLI uint32
@@ -648,7 +654,7 @@ func (r *WalReceiver) Run(ctx context.Context) error {
 		return err
 	}
 
-	frames := make(chan libpq.Frame, 4)
+	frames := make(chan libpq.Frame, 16)
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(frames)
@@ -693,11 +699,25 @@ func (r *WalReceiver) Run(ctx context.Context) error {
 				return nil
 			}
 			if f.Type == libpq.MsgCopyDone {
+				_ = r.replyAndFlush() // the primary may be gone already
 				err := r.endStreaming(ctx, frames)
 				_ = r.Close()
 				return err
 			}
 			if err := r.handleFrame(f); err != nil {
+				_ = r.Close()
+				return err
+			}
+			// Everything received so far is written: report it, make it
+			// durable, and report that (WalReceiverMain's receive loop).
+			if len(frames) == 0 {
+				if err := r.replyAndFlush(); err != nil {
+					_ = r.Close()
+					return err
+				}
+			}
+		case <-r.cfg.ForceReply:
+			if err := r.sendStatus(); err != nil {
 				_ = r.Close()
 				return err
 			}
@@ -742,13 +762,7 @@ func (r *WalReceiver) handleCopyData(payload []byte) error {
 	case libpq.ReplMsgWALData:
 		m := parsed.(*libpq.WALDataMessage)
 		if len(m.WALBytes) == 0 {
-			// Empty advance: just track the sender's end of WAL.
-			r.mu.Lock()
-			if m.EndLSN > r.applyLSN {
-				r.applyLSN = m.EndLSN
-			}
-			r.mu.Unlock()
-			r.publishProgress(m.EndLSN)
+			r.publishProgress(0)
 			return nil
 		}
 		// Every XLogData message carries raw WAL stream bytes starting at
@@ -823,24 +837,45 @@ func (r *WalReceiver) publishProgress(lsn uint64) {
 	r.monHandle.MarkMessageReceived(time.Now())
 }
 
-// sendStatus emits an 'r' standby-status CopyData payload reporting
-// the current write / flush / apply LSNs. v0's standby still has no
-// separate write/flush staging — write_lsn and flush_lsn both report
-// the received-and-appended position — but apply_lsn is read from
-// ApplyLSNFunc when wired so the primary's SyncRep wait at
-// `synchronous_commit=remote_apply` sees real replay progress
-// instead of treating "received" as "applied". M0102-0005.
+// replyAndFlush is what WalReceiverMain does once it has read all there is:
+// XLogWalRcvSendReply(false, false), then XLogWalRcvFlush, which replies again.
+func (r *WalReceiver) replyAndFlush() error {
+	if err := r.sendProgress(); err != nil {
+		return err
+	}
+	// The WAL writer may flush it first; the primary hears of that too.
+	if err := r.cfg.WAL.FlushUpTo(r.cfg.WAL.WrittenLSN()); err != nil && !errors.Is(err, xlog.ErrLSNNotWritten) {
+		return fmt.Errorf("walreceiver: flush local WAL: %w", err)
+	}
+	return r.sendProgress()
+}
+
+// sendProgress is XLogWalRcvSendReply(false, false): a reply if the written or
+// the flushed position has moved, none with wal_receiver_status_interval = 0.
+func (r *WalReceiver) sendProgress() error {
+	if r.cfg.StatusIntervalFunc != nil && r.cfg.StatusIntervalFunc() <= 0 {
+		return nil
+	}
+	if r.cfg.WAL.WrittenLSN() == r.sentWrite && r.cfg.WAL.FlushedLSN() == r.sentFlush {
+		return nil
+	}
+	return r.sendStatus()
+}
+
+// sendStatus emits an 'r' standby-status CopyData payload with the written,
+// the flushed and the replayed position. The replay can run ahead of the
+// flush, but a position that a crash could take back is not reported.
 func (r *WalReceiver) sendStatus() error {
-	r.mu.Lock()
-	received := r.applyLSN
-	r.mu.Unlock()
-	apply := received
+	flush := r.cfg.WAL.FlushedLSN()
+	write := max(r.cfg.WAL.WrittenLSN(), flush)
+	apply := flush
 	if r.cfg.ApplyLSNFunc != nil {
 		if v := r.cfg.ApplyLSNFunc(); v > 0 {
-			apply = v
+			apply = min(v, flush)
 		}
 	}
-	frame := libpq.EncodeStandbyStatusUpdate(received, received, apply, time.Now().UTC(), false)
+	r.sentWrite, r.sentFlush = write, flush
+	frame := libpq.EncodeStandbyStatusUpdate(write, flush, apply, time.Now().UTC(), false)
 	if err := r.w.WriteCopyData(frame); err != nil {
 		return err
 	}
@@ -964,6 +999,9 @@ type WalReceiverLauncherConfig struct {
 	// ApplyLSNFunc is forwarded to WalReceiverConfig.ApplyLSNFunc so
 	// standby status updates report real replay progress.
 	ApplyLSNFunc func() uint64
+
+	// ForceReply is forwarded to WalReceiverConfig.ForceReply.
+	ForceReply <-chan struct{}
 
 	// HSFeedbackFunc is forwarded to WalReceiverConfig.HSFeedbackFunc.
 	HSFeedbackFunc func() (on bool, xmin, catalogXmin uint32)
@@ -1091,6 +1129,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				Conninfo:        conninfo,
 				ApplicationName: appName,
 				ApplyLSNFunc:    cfg.ApplyLSNFunc,
+				ForceReply:      cfg.ForceReply,
 				HSFeedbackFunc:  cfg.HSFeedbackFunc,
 				SSLMode:         sslmode,
 				SystemID:        cfg.SystemID,

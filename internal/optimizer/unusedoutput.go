@@ -10,14 +10,14 @@ import (
 )
 
 // removeUnusedOutputs is remove_unused_subquery_outputs (allpaths.c): n is the
-// plan of the subquery rv.Subquery, and a computed output that stmt, the
-// statement with rv in FROM, does not read becomes NULL, so that it cannot fail
+// plan of the subquery of, and a computed output that the statement around it
+// does not read becomes NULL, so that it cannot fail
 // and costs nothing. Whatever cannot be judged by name counts as read.
 // PostgreSQL does it before it plans the subquery, and so for plain columns too.
-func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parser.Stmt, cat catalog.Catalog) Node {
-	s := rv.Subquery
+func removeUnusedOutputs(n Node, names []string, of *subqueryUse, cat catalog.Catalog) Node {
+	s := of.rv.Subquery
 	// UPDATE, DELETE, MERGE and a locking clause read the row (preprocess_rowmarks).
-	if sel, ok := stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
+	if of.readsRow() {
 		return n
 	}
 	if s == nil || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct && len(s.DistinctOn) == 0 || s.GroupingSets != nil {
@@ -26,13 +26,13 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 	keys := sortGroupKeys(s)
 	switch x := n.(type) {
 	case *Limit:
-		if child := removeUnusedOutputs(x.Child, names, rv, stmt, cat); child != x.Child {
+		if child := removeUnusedOutputs(x.Child, names, of, cat); child != x.Child {
 			c := *x
 			c.Child = child
 			return &c
 		}
 	case *Sort:
-		child := removeUnusedOutputs(x.Child, names, rv, stmt, cat)
+		child := removeUnusedOutputs(x.Child, names, of, cat)
 		read := make([]bool, len(names))
 		for _, k := range x.Keys {
 			AddColumns([]Expr{k.Expr}, read)
@@ -43,7 +43,7 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 			return &c
 		}
 	case *DistinctOn:
-		child := removeUnusedOutputs(x.Child, names, rv, stmt, cat)
+		child := removeUnusedOutputs(x.Child, names, of, cat)
 		read := make([]bool, len(names))
 		for _, k := range x.KeyCols {
 			read[k] = true
@@ -61,7 +61,7 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 				continue
 			}
 			if u == nil {
-				u = usesIn(stmt, rv)
+				u = of.uses()
 			}
 			if !u.found || u.all || u.words[names[i]] {
 				continue
@@ -84,6 +84,14 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 type subqueryUse struct {
 	rv   *parser.RangeVar
 	stmt parser.Stmt
+	up   *subqueryUse // that of stmt
+	read *outputUses
+}
+
+// readsRow is for a statement that reads the row, or that is no query.
+func (u *subqueryUse) readsRow() bool {
+	s, ok := u.stmt.(*parser.SelectStmt)
+	return !ok || s == nil || len(s.Locking) > 0
 }
 
 // dropUnusedAggregates replaces the aggregates in the select list of s, the
@@ -94,7 +102,7 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		slices.ContainsFunc(s.Targets, isStarTarget) || !mayNeedAggregateStage(s, cat) {
 		return s, nil
 	}
-	if sel, ok := u.stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
+	if u.readsRow() {
 		return s, nil
 	}
 	own := func(e parser.Expr) (*parser.FuncCall, error) {
@@ -124,7 +132,7 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 			as = u.rv.Columns[i]
 		}
 		if uses == nil {
-			uses = usesIn(u.stmt, u.rv)
+			uses = u.uses()
 		}
 		if !uses.found || uses.all || uses.words[as] {
 			continue
@@ -133,11 +141,17 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		if err != nil {
 			return nil, err
 		}
-		if slices.ContainsFunc(append(aggregateArgExprs(&agg), agg.Filter), func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
+		args := append(aggregateArgExprs(&agg), agg.Filter)
+		for _, e := range args {
+			if err := checkLiterals(e, cat); err != nil {
+				return nil, err
+			}
+		}
+		if slices.ContainsFunc(args, func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
 			continue
 		}
 		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: agg.Type.Name}, nil)
-		if as, err := resolveExpr(null, ctx); err != nil || !reflect.DeepEqual(exprType(as), agg.Type) {
+		if as, err := resolveExpr(null, ctx); err != nil || !sameTypeAs(exprType(as), agg.Type) {
 			continue
 		}
 		if &targets[0] == &s.Targets[0] {
@@ -241,7 +255,7 @@ func targetIsVolatile(t Expr, cat catalog.Catalog) bool {
 
 // outputUses is every word of a statement outside the subquery rv: a name that is
 // not among them is not read, however it could be written (USING, a function
-// call for a column, ...). Names of relations and of outputs read nothing, nor does a
+// call for a column, ...). Literals and names of relations and of outputs read nothing, nor does a
 // column of another relation.
 type outputUses struct {
 	rv    *parser.RangeVar
@@ -251,6 +265,10 @@ type outputUses struct {
 	qualified   map[string][]string
 	rels, joins map[string]bool
 	stars       map[string]bool // qualifiers of a star
+	// open are the columns that other subqueries return as they are. They are read if the
+	// output is.
+	open []openOutput
+	skip map[uintptr]map[int]bool // the targets in open, by their list
 	found bool // rv is in the statement
 	all   bool // a star, a row or NATURAL reads every column
 	seen  map[uintptr]bool
@@ -262,13 +280,40 @@ var (
 	columnRefType       = reflect.TypeOf(parser.ColumnRef{})
 	funcCallType        = reflect.TypeOf(parser.FuncCall{})
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
+	stringConstType     = reflect.TypeOf(parser.StringConst{})
+	selectStmtType      = reflect.TypeOf(parser.SelectStmt{})
 	resTargetType       = reflect.TypeOf(parser.ResTarget{})
 )
 
-func usesIn(stmt parser.Stmt, rv *parser.RangeVar) *outputUses {
-	u := &outputUses{rv: rv, words: map[string]bool{}, seen: map[uintptr]bool{},
-		qualified: map[string][]string{}, rels: map[string]bool{}, joins: map[string]bool{}, stars: map[string]bool{}}
-	u.walk(reflect.ValueOf(stmt), 0)
+func (of *subqueryUse) uses() *outputUses {
+	if of.read != nil {
+		return of.read
+	}
+	u := &outputUses{rv: of.rv, words: map[string]bool{}, seen: map[uintptr]bool{},
+		qualified: map[string][]string{}, rels: map[string]bool{}, joins: map[string]bool{}, stars: map[string]bool{}, skip: map[uintptr]map[int]bool{}}
+	of.read = u
+	if up := of.up; up != nil && !up.readsRow() {
+		if above := up.uses(); above.found && !above.all {
+			u.leaveOpen(of.stmt.(*parser.SelectStmt), up.rv.Alias, up.rv.Columns)
+			u.open = slices.DeleteFunc(u.open, func(o openOutput) bool { return !above.words[o.name] })
+			for _, o := range u.open {
+				u.walk(reflect.ValueOf(o.expr), 0)
+			}
+			u.open = nil
+		}
+	}
+	u.walk(reflect.ValueOf(of.stmt), 0)
+	for again := true; again && !u.all; {
+		again = false
+		for i := 0; i < len(u.open); i++ {
+			if o := u.open[i]; u.reads(o) {
+				u.open = slices.Delete(u.open, i, i+1)
+				u.walk(reflect.ValueOf(o.expr), 0)
+				again = true
+				break
+			}
+		}
+	}
 	for ref, cols := range u.qualified {
 		if u.rels[ref] && !u.joins[ref] {
 			continue
@@ -279,6 +324,47 @@ func usesIn(stmt parser.Stmt, rv *parser.RangeVar) *outputUses {
 		}
 	}
 	return u
+}
+
+type openOutput struct {
+	of, name string
+	expr     *parser.ColumnRef
+}
+
+func (u *outputUses) reads(o openOutput) bool {
+	if u.words[o.name] || u.words[o.of] || u.stars[o.of] {
+		return true
+	}
+	for ref, cols := range u.qualified {
+		if (ref == o.of || !u.rels[ref] || u.joins[ref]) && (u.stars[ref] || slices.Contains(cols, o.name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// leaveOpen puts the plain columns in the select list of the subquery alias into open,
+// except those that removeUnusedOutputs would keep.
+func (u *outputUses) leaveOpen(s *parser.SelectStmt, alias string, columns []string) {
+	if s == nil || alias == "" || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct || s.GroupingSets != nil || len(s.Locking) > 0 || slices.ContainsFunc(s.Targets, isStarTarget) || len(s.Targets) == 0 {
+		return
+	}
+	keys, skip := sortGroupKeys(s), map[int]bool{}
+	for i, t := range s.Targets {
+		c, ok := t.Expr.(*parser.ColumnRef)
+		if !ok || isSortGroupKey(keys, i, len(s.Targets), s.Targets) {
+			continue
+		}
+		name := t.Alias
+		if i < len(columns) && columns[i] != "" {
+			name = columns[i]
+		} else if name == "" {
+			name = c.Column
+		}
+		skip[i] = true
+		u.open = append(u.open, openOutput{alias, name, c})
+	}
+	u.skip[reflect.ValueOf(s).Pointer()] = skip
 }
 
 func (u *outputUses) walk(v reflect.Value, depth int) {
@@ -315,6 +401,8 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 		case indirectionStarType:
 			u.all = true
 			return
+		case stringConstType:
+			return
 		case columnRefType:
 			if v.FieldByName("Column").String() == alias {
 				u.all = true
@@ -340,11 +428,30 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 				u.joins[ref] = true
 			} else {
 				u.rels[ref] = true
+				if s, ok := v.FieldByName("Subquery").Interface().(*parser.SelectStmt); ok {
+					u.leaveOpen(s, ref, v.FieldByName("Columns").Interface().([]string))
+				}
 			}
 		}
 		if f := v.FieldByName("Natural"); f.IsValid() && f.Kind() == reflect.Bool && f.Bool() {
 			u.all = true
 			return
+		}
+		if v.Type() == selectStmtType && v.CanAddr() {
+			if skip := u.skip[v.Addr().Pointer()]; len(skip) > 0 {
+				for i := 0; i < v.NumField(); i++ {
+					if v.Type().Field(i).Name != "Targets" {
+						u.walk(v.Field(i), depth+1)
+						continue
+					}
+					for t := 0; t < v.Field(i).Len(); t++ {
+						if !skip[t] {
+							u.walk(v.Field(i).Index(t), depth+1)
+						}
+					}
+				}
+				return
+			}
 		}
 		// count(*) cannot be column count of a row.
 		call := v.Type() == funcCallType && (v.FieldByName("Star").Bool() || v.FieldByName("Args").Len() != 1)

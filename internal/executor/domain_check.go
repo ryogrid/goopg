@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage/lmgr"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // domainChecker holds the constraints of a domain and of the domains below it
@@ -166,34 +167,61 @@ func (c *domainChecker) coerce(ctx *Context, v Datum, x *optimizer.CastExpr) (Da
 	// Input to the base type first and then the length coercion, as PostgreSQL
 	// does it: an explicit cast of a too long literal truncates.
 	cast := *x
-	cast.TargetType, cast.Typmod = c.base.Name, 0
-	if len(c.base.Args) > 0 && bpcharCatalogType(c.base) {
-		cast.TargetType = "bpchar" // char alone is char(1); the length follows
-	}
-	if c.base.IsArray {
-		cast.TargetType += "[]"
-	}
+	cast.TargetType, cast.Typmod = valueTypeName(c.base), 0 // the length follows
 	out, err := evalCastValue(ctx, &cast, v)
 	if err != nil {
 		return Datum{}, err
 	}
-	if len(c.base.Args) > 0 && !c.base.IsArray && !out.IsNull() {
-		if cast.Typmod = optimizer.EncodeCastTypmod(c.base.Name, c.base.Args); len(c.base.Args) == 1 &&
-			(strings.EqualFold(c.base.Name, "numeric") || strings.EqualFold(c.base.Name, "decimal")) {
-			cast.Typmod = c.base.Args[0] << 16 // numeric(p) has scale 0
-		}
-		if !x.Explicit && out.Kind == KindString {
-			// The implicit length coercion refuses what the explicit one cuts off.
-			if _, err := coerceTextLikeDatum(c.base, out); err != nil {
-				return Datum{}, err
-			}
-		}
-		cast.SourceType, cast.Explicit = c.base.Name, true
-		if out, err = evalCastValue(ctx, &cast, out); err != nil {
+	if len(c.base.Args) > 0 && !out.IsNull() {
+		if out, err = c.applyLength(ctx, &cast, out, x.Explicit); err != nil {
 			return Datum{}, err
 		}
 	}
 	return out, c.check(ctx, out)
+}
+
+// applyLength is coerce_type_typmod for the typmod of the base type.
+func (c *domainChecker) applyLength(ctx *Context, cast *optimizer.CastExpr, v Datum, explicit bool) (Datum, error) {
+	elem := c.base
+	elem.IsArray = false
+	cast.TargetType = strings.TrimSuffix(cast.TargetType, "[]")
+	if cast.Typmod = optimizer.EncodeCastTypmod(elem.Name, elem.Args); len(elem.Args) == 1 &&
+		(strings.EqualFold(elem.Name, "numeric") || strings.EqualFold(elem.Name, "decimal")) {
+		cast.Typmod = elem.Args[0] << 16 // numeric(p) has scale 0
+	}
+	cast.SourceType, cast.Explicit = elem.Name, true
+	length := func(v Datum) (Datum, error) {
+		if !explicit && v.Kind == KindString {
+			// The implicit length coercion refuses what the explicit one cuts off.
+			if _, err := coerceTextLikeDatum(elem, v); err != nil {
+				return Datum{}, err
+			}
+		}
+		return evalCastValue(ctx, cast, v)
+	}
+	if !c.base.IsArray {
+		return length(v)
+	}
+	cast.Operand = nil // it is the array
+	arr, perr := array.Parse(v.StringValue(), array.ElemDelim(elem.Name))
+	if perr != nil {
+		return Datum{}, arrayInputError(perr, cast.Pos())
+	}
+	for i := range arr.Elems {
+		e := &arr.Elems[i]
+		if e.Null {
+			continue
+		}
+		d, err := typedFieldInput(ctx, catalog.Type{Name: cast.TargetType}, e.Text, cast.Pos())
+		if err == nil {
+			d, err = length(d)
+		}
+		if err != nil {
+			return Datum{}, err
+		}
+		e.Text = fieldText(ctx, elem, d)
+	}
+	return NewStringDatum(arr.Text(array.ElemDelim(elem.Name))), nil
 }
 
 // usesDomain reports whether values of type t are subject to constraints: t is
@@ -224,11 +252,7 @@ func coerceDomains(ctx *Context, v Datum, t catalog.Type, explicit bool, pos int
 	if !uses || err != nil {
 		return v, uses, err
 	}
-	name := t.Name
-	if t.IsArray && !strings.HasSuffix(name, "[]") {
-		name += "[]"
-	}
-	out, err := evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, name, explicit), v)
+	out, err := evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, valueTypeName(t), explicit), v)
 	return out, true, err
 }
 
