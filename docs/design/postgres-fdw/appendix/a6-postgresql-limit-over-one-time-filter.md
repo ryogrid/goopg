@@ -24,3 +24,11 @@ among them. For one foreign table instead of the join the filter stays in the pl
 
 The random tests report such a statement as a difference in rows; this file tells
 that goopg is right then.
+
+Known cases are the seeds 3263 of `TestPort_PostgresFdwRandomChanges` and 6941 of
+`TestPort_PostgresFdwRandomLayouts`:
+
+```sql
+... AND t4.n NOT IN (SELECT t6.n FROM d t5 RIGHT JOIN d t6 ON t5.k = t6.n
+  WHERE t3.v IS NOT NULL ORDER BY 1 LIMIT 4)   -- t3 is of the query around it
+```
