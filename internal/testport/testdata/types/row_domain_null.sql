@@ -15,3 +15,9 @@ select id, d is null, d is not null, p is null, p is not null from b order by id
 select id from b where d is null order by id;
 select id from b where d is not null order by id;
 select id from b where not (d is null) order by id;
+-- the same in a compiled condition
+select id from b where (p::dpt) is null order by id;
+select id from b where (p::dpt) is not null order by id;
+select id from b where (case when id = id then '(,,)'::dpt else '(1,mm,a)'::dpt end) is null order by id;
+select x.id, y.id from b x left join b y on x.id = y.id and (y.p::dpt) is null order by 1;
+select count(*) filter (where (p::dpt) is null), count(*) filter (where d is null) from b;
