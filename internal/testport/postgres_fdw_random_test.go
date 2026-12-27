@@ -306,11 +306,11 @@ func runRandomStatements(t *testing.T, set randomTableSet, variable string, coun
 		}
 	}
 	repo := repoRoot(t)
-	g := tapnode.NewGoopg(t, repo, "goopg")
+	g := tapnode.NewGoopg(t, repo, "goopg", "--encoding=UTF8", "--locale=C")
 	g.Start()
 	r, ref := &randomRunner{randomTableSet: set, t: t, name: "goopg, local tables"}, g
 	if _, err := os.Stat(filepath.Join(tapnode.BinDir(repo), "postgres")); err == nil {
-		ref, r.name = tapnode.NewPG(t, repo, "pg"), "PostgreSQL"
+		ref, r.name = tapnode.NewPG(t, repo, "pg", "--encoding=UTF8", "--locale=C"), "PostgreSQL"
 		ref.Start()
 	}
 	onRef, onGoopg := randomSetup(ref, g, set)

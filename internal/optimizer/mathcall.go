@@ -285,7 +285,7 @@ const tsvectorOID, tsqueryOID = 3614, 3615
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
-	if len(args) != len(fn.Declared) {
+	if len(args) != len(fn.Declared) || len(args) == 0 {
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)

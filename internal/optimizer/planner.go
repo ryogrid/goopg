@@ -10781,6 +10781,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if err != nil {
 			return WindowFunc{}, err
 		}
+		if name == "min" || name == "max" {
+			argResolved = cidrAsInet(argResolved)
+		}
 		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
 			return WindowFunc{}, err
 		}
@@ -13723,6 +13726,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	}
 	if name == "string_agg" {
 		argExpr, argExpr2 = unpadded(argExpr), unpadded(argExpr2)
+	}
+	if name == "min" || name == "max" {
+		argExpr = cidrAsInet(argExpr)
 	}
 	outType, plain := plainAggregateType(cat, name, argExpr)
 	switch name {

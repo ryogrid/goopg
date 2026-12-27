@@ -66,6 +66,10 @@ func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
 		return 'T', true, true
 	case "bool":
 		return 'B', true, true
+	case "inet":
+		return 'I', true, true
+	case "cidr":
+		return 'I', false, true
 	}
 	return 0, false, false
 }
@@ -90,6 +94,8 @@ func implicitlyCoercible(from, to string) bool {
 		return to == "timestamptz"
 	case "time":
 		return to == "timetz" || to == "interval"
+	case "cidr":
+		return to == "inet"
 	}
 	return false
 }
