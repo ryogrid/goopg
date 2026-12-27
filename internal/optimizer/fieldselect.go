@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -103,6 +104,19 @@ func fieldSelectRelationRef(arg parser.Expr) string {
 // not a relation's whole-row reference.
 func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Expr, error) {
 	field := x.Field
+	// The row of a relation, that a subquery which was pulled up returned.
+	if row, ok := arg.(*RowExpr); ok {
+		if names := row.namesOfFields(ctx.cat); names != nil {
+			if i := slices.Index(names, field); i >= 0 {
+				return row.Elems[i], nil
+			}
+			msg := fmt.Sprintf("could not identify column %q in record data type", field)
+			if row.RowTypeOID != 0 {
+				msg = fmt.Sprintf("column %q not found in data type %s", field, exprType(row).Name)
+			}
+			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703", Message: msg}
+		}
+	}
 	// Anonymous row constructor: fields f1..fN.
 	if elems, ok := anonymousRowElems(arg); ok {
 		if n, ok := anonymousRecordFieldOrdinal(field); ok && n <= len(elems) {
@@ -230,6 +244,21 @@ func fieldSelectElemName(e Expr) string {
 		return c.Name
 	}
 	return ""
+}
+
+// namesOfFields are the names of the fields of the row of a relation, or nil.
+func (r *RowExpr) namesOfFields(cat catalog.Catalog) []string {
+	names := r.FieldNames
+	if fields, ok := compositeTypeFields(cat, exprType(r)); ok && r.RowTypeOID != 0 {
+		names = nil
+		for _, f := range fields {
+			names = append(names, f.name)
+		}
+	}
+	if r.Constructor || len(names) != len(r.Elems) {
+		return nil
+	}
+	return names
 }
 
 // anonymousRowElems returns the elements of an anonymous row constructor:

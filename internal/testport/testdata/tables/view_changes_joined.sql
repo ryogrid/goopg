@@ -22,3 +22,10 @@ explain (costs off) update v set id=s.c from s where v.t=s.a; explain (costs off
 create function tr() returns trigger language plpgsql as $$ begin raise notice '% % old=% new=%', tg_op, tg_table_name, old, new; return coalesce(new,old); end $$; create trigger tb before update or delete on b for each row execute function tr(); create trigger ta after update or delete on b for each row execute function tr();
 begin; update v set id=s.c from s where v.t=s.a and s.a<4; delete from v using s where v.t=s.a and s.a<4; rollback;
 set client_min_messages=warning; drop schema vu cascade;
+create schema vk; set search_path = vk;
+create table k (a int, b int, c text); insert into k select i, i % 6, 'x' from generate_series(1, 14) i;
+create table s1 (a int not null, d int); insert into s1 select i + 3, nullif(i % 4, 0) from generate_series(1, 10) i;
+create view v3 as select c, b as x, a as b, b as a from k where a > 2;
+update v3 t set x = 3 from (select a, max(d) b from s1 group by a) s where s.a = t.b and s.b is null returning t.*, s.*;
+delete from v3 t using (select a, max(d) b from s1 group by a) s where s.a = t.b and s.b is null returning t.*, s.*;
+set client_min_messages = warning; drop schema vk cascade;

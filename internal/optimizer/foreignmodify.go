@@ -278,6 +278,8 @@ type foreignChange struct {
 	cursor    string // of WHERE CURRENT OF
 	views     int    // see foreignRTable
 
+	rewritten *parser.SelectStmt // stmt after the conditions moved into its subqueries
+
 	bound     bool
 	outExprs  []Expr // of RETURNING
 	outSchema Schema
@@ -285,7 +287,7 @@ type foreignChange struct {
 
 // changeOf returns the change that s is the subplan of.
 func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
-	if st := planStateOf(cat); st != nil && st.change != nil && st.change.stmt == s {
+	if st := planStateOf(cat); st != nil && st.change != nil && (st.change.stmt == s || st.change.rewritten == s) {
 		return st.change
 	}
 	return nil
