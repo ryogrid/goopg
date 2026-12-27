@@ -260,3 +260,30 @@ func TestOverlappedReached(t *testing.T) {
 		}
 	}
 }
+
+// TestOverlappedReachedPanic: the answers of Reached are given too if a relation ends the
+// loop by a panic that is not the wrapper's, as a cancel request does.
+func TestOverlappedReachedPanic(t *testing.T) {
+	var got []string
+	st := &planState{}
+	env := &FdwEnv{Cat: &stmtCatalog{st: st}}
+	func() {
+		defer func() {
+			if r := recover(); r != "canceled" {
+				t.Errorf("recovered %v", r)
+			}
+		}()
+		st.overlapped([]any{1, 2, 3}, func(i int) bool {
+			env.Reached(func(reached bool) { got = append(got, fmt.Sprint(i, reached)) })
+			env.Wait()
+			if i == 1 {
+				panic("canceled")
+			}
+			return true
+		})
+	}()
+	slices.Sort(got)
+	if want := []string{"0 true", "1 true", "2 false"}; !slices.Equal(got, want) {
+		t.Errorf("%v, want %v", got, want)
+	}
+}
