@@ -9213,6 +9213,11 @@ func evalInExpr(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error)
 	return d, err
 }
 
+// hasText reports a text among values: beside an enum value it is a label.
+func hasText(values []Datum) bool {
+	return slices.ContainsFunc(values, func(d Datum) bool { return d.Kind == KindString })
+}
+
 func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error) {
 	// Row-constructor IN/NOT IN subquery: (a, b) IN (SELECT x, y FROM ...).
 	// Route to element-wise tuple comparison. M0097-0020.
@@ -9272,7 +9277,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	}
 	var imageType catalog.Type
 	imaged := false
-	if operand.Kind == KindString && !isTextColumn(x.Operand) {
+	if operand.Kind == KindString && !isTextColumn(x.Operand) || operand.Kind == KindEnum && hasText(values) {
 		imageType, imaged = inOperandImageType(ctx, x)
 	}
 	if imaged {
