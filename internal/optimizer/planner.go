@@ -14300,7 +14300,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 			// (coerceArrayLiterals): '{1, 2, 3}' must probe and
 			// recheck as {1,2,3}. M0149-0046k.
 			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
-				TargetType: col.Type.Name + "[]", SourceType: "unknown"}
+				TargetType: arrayNameOf(col.Type), SourceType: "unknown"}
 		} else if col2 := inMemoryCat(cat); col2 != nil {
 			if _, isEnum := col2.LookupEnum(col.Type.Name); isEnum {
 				resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey, TargetType: col.Type.Name}
@@ -19253,7 +19253,7 @@ func coerceValuesColumn(planRows [][]Expr, col int, typ catalog.Type) (catalog.T
 	}
 	target := typ.Name
 	if typ.IsArray && !strings.HasSuffix(target, "[]") {
-		target += "[]"
+		target = arrayNameOf(typ)
 	}
 	for r, cell := range cells {
 		if lit, ok := cell.(*StringConst); ok {

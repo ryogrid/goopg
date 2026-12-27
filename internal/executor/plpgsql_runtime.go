@@ -3266,11 +3266,14 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		}
 		cat := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
 		src, dst := cat.TypeOID(from), cat.TypeOID(typ)
-		if src == 0 || dst == 0 {
+		if src == 0 || dst == 0 || src == dst {
 			return v, nil
 		}
 		path, _ := cat.FindCoercionPathway(dst, src, parsefunc.CoerceAssignment)
 		switch {
+		case path == parsefunc.PathArrayCoerce && src == catalog.OIDArrayBpChar && from.IsArray && typ.IsArray: // drops the blanks
+			from = catalog.Type{Name: "bpchar"}
+			return castArrayElems(ctx, v.StringValue(), from, typ.Name)
 		case path == parsefunc.PathArrayCoerce && !isTextTypeName(fromName),
 			path != parsefunc.PathNone && path != parsefunc.PathArrayCoerce && v.Kind != KindString:
 			return v, nil
@@ -3284,7 +3287,7 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		case name == "cidr" && fromName == "inet":
 			return inetToCidr(v.StringValue())
 		default:
-			return evalCastTyped(v, typ.Name, from.Name, 0, ctx)
+			return evalCastTyped(v, valueTypeName(typ), from.Name, 0, ctx)
 		}
 	}
 	if bit, varbit := isBitSourceType(name); (bit || varbit) && !typ.IsArray {
@@ -3528,6 +3531,11 @@ func heldAsText(e optimizer.Expr) bool {
 		return !t.IsArray
 	}
 	return false
+}
+
+func (f *plpgsqlFrame) isBpchar(e optimizer.Expr) bool {
+	t := optimizer.ExprType(e)
+	return bpcharCatalogType(t) || !t.IsArray && !builtinCell(t.Name) && optimizer.IsBpchar(e, f.cat)
 }
 
 // isArrayAndLiteral reports a literal without a type beside an array.
@@ -3781,7 +3789,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, row, false), nil
 							}
 							if typ.IsArray {
-								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name+"[]", false), nil
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, valueTypeName(typ), false), nil
 							}
 							if _, ok := elemInput(nil, typ.Name, fieldVal); ok || floatDecimalDigits(typ.Name) != 0 {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
@@ -3937,7 +3945,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: setInScalarContext})
 		}
 		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
-		if frame.cat != nil && !isRow && parsefunc.NeedsOverload(x.Name.Name) {
+		// A char(n) argument may need the cast to text, which drops its padding.
+		if frame.cat != nil && !isRow && (parsefunc.NeedsOverload(x.Name.Name) || slices.ContainsFunc(args, frame.isBpchar)) {
 			if err := optimizer.ResolveOverload(call, x, frame.cat); err != nil {
 				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: err.Error()}) // which reports it
 			}
@@ -4018,7 +4027,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore subscript"})
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
-		fc.ReturnType = optimizer.ExprType(fc).Name
+		elem := optimizer.ExprType(fc)
+		if fc.ReturnType = elem.Name; bpcharCatalogType(elem) && len(elem.Args) > 0 {
+			fc.ReturnType = "bpchar"
+		}
 		return fc, nil
 	case *parser.RowExpr:
 		// ROW(...) constructor (e.g. `RETURN row(10,'aaa',NULL,30)`). Lower
@@ -4202,11 +4214,7 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	if isTextTypeName(typ.Name) && !typ.IsArray {
 		return asText, nil
 	}
-	target := typ.Name
-	if typ.IsArray {
-		target += "[]"
-	}
-	return evalCast(asText, target, 0, ctx)
+	return evalCast(asText, valueTypeName(typ), 0, ctx)
 }
 
 // coerceArgument is coerceDatumToType for argument i of a routine; an enum's
