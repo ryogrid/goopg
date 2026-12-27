@@ -1,0 +1,109 @@
+-- P18-140: a field that is itself a row is not NULL if all of its fields are
+create table a(id int, k int); create table b(id int, m int, s text); insert into a values (1, 1), (2, 2), (3, null); insert into b values (1, 1, 'x'), (2, 2, null);
+CREATE TABLE
+CREATE TABLE
+INSERT 0 3
+INSERT 0 2
+create view v as select a.id, b.m, b as r from a left join b on a.id = b.id;
+CREATE VIEW
+select 1, id from v where v is not null;
+ ?column? | id 
+----------+----
+        1 |  1
+        1 |  2
+(2 rows)
+
+select 2, id from v t1 where t1.r is not null;
+ ?column? | id 
+----------+----
+        2 |  1
+(1 row)
+
+select 3, id, t1 is null, t1 is not null, t1.r is null, t1.r is not null, not (t1 is null) from v t1 order by id;
+ ?column? | id | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----+----------+----------+----------+----------+----------
+        3 |  1 | f        | t        | f        | t        | t
+        3 |  2 | f        | t        | f        | f        | t
+        3 |  3 | f        | f        | t        | f        | t
+(3 rows)
+
+select 4, a.id from a join b on a.id = b.id where row(a.id, b) is not null order by 2;
+ ?column? | id 
+----------+----
+        4 |  1
+        4 |  2
+(2 rows)
+
+select 5, a.id from a join b on a.id = b.id where row(a.id, b.*) is not null order by 2;
+ ?column? | id 
+----------+----
+        5 |  1
+(1 row)
+
+select 6, a.id from a left join b on a.id = b.id and b.id = 9 where row(b, 1) is null order by 2;
+ ?column? | id 
+----------+----
+(0 rows)
+
+select 7, row(row(null, null), 1) is not null, row(row(null, null)) is null, row(null::b) is null, row('(,,)'::b) is null, row('(,,)'::b, 1) is not null;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+        7 | t        | f        | t        | f        | t
+(1 row)
+
+select 8, id from (select a.id, b as r from a left join b on a.id = b.id offset 0) q where q is not null order by 2;
+ ?column? | id 
+----------+----
+        8 |  1
+        8 |  2
+(2 rows)
+
+create domain db as b;
+CREATE DOMAIN
+create table c(id int, r b, d db); insert into c values (1, null, null), (2, row(null, null, null), row(null, null, null)), (3, row(1, null, 'x'), row(1, null, 'x')), (4, row(1, 2, 'x'), row(1, 2, 'x'));
+CREATE TABLE
+INSERT 0 4
+select id, r is null, r is not null, d is null, d is not null, row(r) is null, row(r) is not null, row(r, id) is not null, row(row(r)) is null from c order by id;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------+----------+----------+----------
+  1 | t        | f        | t        | f        | t        | f        | f        | f
+  2 | t        | f        | t        | f        | f        | t        | t        | f
+  3 | f        | f        | f        | f        | f        | t        | t        | f
+  4 | f        | t        | f        | t        | f        | t        | t        | f
+(4 rows)
+
+select id, c is null, c is not null, row(c) is not null, row(c.*) is not null, row(row(null)) is null from c order by id;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------
+  1 | f        | f        | t        | f        | f
+  2 | f        | t        | t        | t        | f
+  3 | f        | t        | t        | t        | f
+  4 | f        | t        | t        | t        | f
+(4 rows)
+
+select t.id from c t left join c u on u.id = t.id + 1 where row(t.id, u) is not null order by 1;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+select t.id from c t left join c u on u.id = t.id + 1 where row(u, null) is null order by 1;
+ id 
+----
+  4
+(1 row)
+
+select count(*) filter (where x is not null) from (select id, r from c) x;
+ count 
+-------
+     3
+(1 row)
+
+do $$ declare x record; begin for x in select id, r from c order by id loop raise notice '% % %', x.id, x is null, x is not null; end loop; end $$;
+NOTICE:  1 f f
+NOTICE:  2 f t
+NOTICE:  3 f t
+NOTICE:  4 f t
+DO
