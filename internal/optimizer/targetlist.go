@@ -1964,6 +1964,16 @@ func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int)
 			}
 		}
 	}
+	arrays := func(idx *catalog.Index, array []Expr, tail []SAOPTailKey, first int) {
+		for _, k := range array {
+			keys(idx, []Expr{k}, first)
+		}
+		for i, t := range tail {
+			for _, k := range t.Keys {
+				keys(idx, []Expr{k}, first+1+i)
+			}
+		}
+	}
 	switch x := n.(type) {
 	case nil:
 		return list
@@ -1979,11 +1989,13 @@ func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int)
 		keys(x.Index, []Expr{x.Key}, 0)
 		keys(x.Index, x.Keys, x.SkipPrefix)
 		keys(x.Index, x.RangePrefix, 0)
+		arrays(x.Index, x.SAOPKeys, x.SAOPTail, len(x.RangePrefix))
 		keys(x.Index, []Expr{x.LowKey}, x.boundColumn())
 		keys(x.Index, []Expr{x.HighKey}, x.boundColumn())
 	case *IndexOnlyScan:
 		keys(x.Index, []Expr{x.Key}, 0)
 		keys(x.Index, x.Keys, 0)
+		arrays(x.Index, x.SAOPKeys, x.SAOPTail, len(x.Keys))
 		keys(x.Index, []Expr{x.LowKey}, x.boundColumn())
 		keys(x.Index, []Expr{x.HighKey}, x.boundColumn())
 	}

@@ -907,7 +907,7 @@ func (o *indexScanOp) rescanSAOP() error {
 	windows, err := o.ctx.saopWindows(saopProbeSpec{
 		table: o.plan.Table, index: o.plan.Index, prefix: o.plan.RangePrefix, elems: o.plan.SAOPKeys,
 		low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp, pos: o.plan.Pos(),
-		op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals,
+		op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals, tail: o.plan.SAOPTail,
 	}, o.tree, o.outerSlot)
 	if err != nil {
 		return err
@@ -957,6 +957,9 @@ type saopProbeSpec struct {
 	// colQuals are further quals on the array's column, merged into the
 	// array as _bt_preprocess_keys does (M0148-0001c3a4 (i)).
 	colQuals []optimizer.SAOPColQual
+	// tail are the conditions on the columns behind the array's; low and high are
+	// then on the column behind these.
+	tail []optimizer.SAOPTailKey
 }
 
 // saopWindow is one array element's index-order window and the key parts
@@ -988,13 +991,9 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 	if np >= len(sp.index.Columns) {
 		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q: an equality prefix of %d keys leaves no array column", sp.index.Name, np)}
 	}
-	col, ok := indexKeyColumnAt(ctx, sp.table, sp.index, np)
-	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[np], sp.table.Name)}
-	}
 	bounded := sp.low != nil || sp.high != nil
-	if bounded && len(sp.index.Columns) < np+2 {
-		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q carries a bound but the index has no column after the array", sp.index.Name)}
+	if len(sp.index.Columns) < np+1+len(sp.tail) || bounded && len(sp.index.Columns) < np+2+len(sp.tail) {
+		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q carries more conditions than the index has columns", sp.index.Name)}
 	}
 	prefixParts := make([]indexProbeKeyPart, 0, np)
 	for i, pe := range sp.prefix {
@@ -1012,21 +1011,120 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		}
 		prefixParts = append(prefixParts, indexProbeKeyPart{col: pcol, val: pv, pos: pe.Pos()})
 	}
-	type saopElem struct {
-		ke    optimizer.Expr
-		parts []indexProbeKeyPart
-		key   []byte
-		// clamped: the element lies beyond the column's range, on the side
-		// where an inequality with it holds for every value.
-		clamped bool
+	elems, err := ctx.saopColumnElems(sp, np, prefixParts, sp.elems, sp.op, sp.colQuals, tree, outerSlot)
+	if err != nil || len(elems) == 0 {
+		return nil, err
 	}
-	elemOp := sp.op
+	for i, t := range sp.tail {
+		// The values of a column do not depend on those before it, so the first
+		// combination does for all.
+		next, err := ctx.saopColumnElems(sp, np+1+i, elems[0].parts, t.Keys, parser.OpUnknown, t.ColQuals, tree, outerSlot)
+		if err != nil || len(next) == 0 {
+			return nil, err
+		}
+		product := make([]saopElem, 0, len(elems)*len(next))
+		for _, el := range elems {
+			for _, n := range next {
+				c := saopElem{
+					kes:   append(append(make([]optimizer.Expr, 0, len(el.kes)+1), el.kes...), n.kes...),
+					parts: append(append(make([]indexProbeKeyPart, 0, len(el.parts)+1), el.parts...), n.parts[len(n.parts)-1]),
+				}
+				key, encErr := ctx.indexProbeKey(sp.index, c.parts)
+				if encErr != nil {
+					return nil, encErr
+				}
+				c.key = key
+				product = append(product, c)
+			}
+		}
+		elems = product
+	}
+	np += len(sp.tail)
+	switch sp.op {
+	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		// `col < ANY (a, b)` is `col < max(a, b)`: the extreme element in
+		// VALUE order — the last in index order, or the first on a DESC
+		// column, whose index order is reversed.
+		if bounded {
+			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("inequality ScalarArrayOp probe on %q carries a bound on the next column", sp.index.Name)}
+		}
+		if len(elems) == 0 {
+			return nil, nil
+		}
+		if tree == nil {
+			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: "inequality ScalarArrayOp probe without an index tree to order its elements"}
+		}
+		wantMax := sp.op == parser.OpLt || sp.op == parser.OpLe
+		ext := elems[0]
+		if wantMax != rangeColumnReversed(ctx, sp.index, np) {
+			ext = elems[len(elems)-1]
+		}
+		spec := indexRangeSpec{table: sp.table, index: sp.index, prefix: sp.prefix, pos: sp.pos}
+		if wantMax {
+			spec.high, spec.highOp = ext.kes[0], sp.op
+		} else {
+			spec.low, spec.lowOp = ext.kes[0], sp.op
+		}
+		lo, hi, lx, hx, ok, berr := ctx.indexRangeBounds(spec, outerSlot)
+		if berr != nil {
+			return nil, berr
+		}
+		if !ok {
+			return nil, nil
+		}
+		return []saopWindow{{lo: lo, hi: hi, loExcl: lx, hiExcl: hx, parts: ext.parts}}, nil
+	}
+	out := make([]saopWindow, 0, len(elems))
+	for _, el := range elems {
+		w := saopWindow{lo: el.key, hi: el.key, parts: el.parts}
+		if len(sp.index.Columns) > np+1 {
+			w.hi = ctx.compositeUpperBound(sp.index, el.key)
+		}
+		if bounded {
+			lo, hi, lx, hx, ok, berr := ctx.indexRangeBounds(indexRangeSpec{
+				table: sp.table, index: sp.index, prefix: append(append(make([]optimizer.Expr, 0, np+1), sp.prefix...), el.kes...),
+				low: sp.low, high: sp.high, lowOp: sp.lowOp, highOp: sp.highOp, pos: sp.pos,
+			}, outerSlot)
+			if berr != nil {
+				return nil, berr
+			}
+			if !ok {
+				// A NULL bound matches nothing for any element.
+				return nil, nil
+			}
+			w.lo, w.hi, w.loExcl, w.hiExcl = lo, hi, lx, hx
+		}
+		out = append(out, w)
+	}
+	return out, nil
+}
+
+// saopElem is a value of the array, with those of the columns behind it if there are
+// any: the expressions and the key of the index up to there.
+type saopElem struct {
+	kes   []optimizer.Expr
+	parts []indexProbeKeyPart
+	key   []byte
+	// clamped: the element lies beyond the column's range, on the side
+	// where an inequality with it holds for every value.
+	clamped bool
+}
+
+// saopColumnElems are the values that exprs and colQuals leave for column np of the
+// index, in its order and each once. prefixParts are values of the columns before.
+func (ctx *Context) saopColumnElems(sp saopProbeSpec, np int, prefixParts []indexProbeKeyPart, exprs []optimizer.Expr, op parser.OpCode,
+	colQuals []optimizer.SAOPColQual, tree *nbtree.BTree, outerSlot SlotView) ([]saopElem, error) {
+	col, ok := indexKeyColumnAt(ctx, sp.table, sp.index, np)
+	if !ok {
+		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[np], sp.table.Name)}
+	}
+	elemOp := op
 	switch elemOp {
 	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 	default:
 		elemOp = parser.OpEq
 	}
-	elemExprs, err := ctx.saopArrayElems(*col, sp.elems, outerSlot)
+	elemExprs, err := ctx.saopArrayElems(*col, exprs, outerSlot)
 	if err != nil {
 		return nil, err
 	}
@@ -1048,7 +1146,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		if encErr != nil {
 			return nil, encErr
 		}
-		elems = append(elems, saopElem{ke: ke, parts: parts, key: key, clamped: v.Kind == KindInt && v.Int != raw.Int})
+		elems = append(elems, saopElem{kes: []optimizer.Expr{ke}, parts: parts, key: key, clamped: v.Kind == KindInt && v.Int != raw.Int})
 	}
 	if tree != nil && len(elems) > 1 {
 		sort.SliceStable(elems, func(i, j int) bool { return tree.CompareLowBound(elems[i].key, elems[j].key) < 0 })
@@ -1062,7 +1160,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		}
 		elems = uniq
 	}
-	if len(sp.colQuals) > 0 && len(elems) > 0 {
+	if len(colQuals) > 0 && len(elems) > 0 {
 		// _bt_preprocess_keys merges the column's other quals into the
 		// array: another array keeps the intersection, a bound keeps the
 		// elements it admits (_bt_merge_arrays, _bt_compare_array_scankey_args).
@@ -1081,7 +1179,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 			}
 			return k, op, true, nil
 		}
-		for _, q := range sp.colQuals {
+		for _, q := range colQuals {
 			var keep []saopElem
 			if q.Array != nil {
 				var keys [][]byte
@@ -1142,63 +1240,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 			return nil, nil
 		}
 	}
-	switch sp.op {
-	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-		// `col < ANY (a, b)` is `col < max(a, b)`: the extreme element in
-		// VALUE order — the last in index order, or the first on a DESC
-		// column, whose index order is reversed.
-		if bounded {
-			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("inequality ScalarArrayOp probe on %q carries a bound on the next column", sp.index.Name)}
-		}
-		if len(elems) == 0 {
-			return nil, nil
-		}
-		if tree == nil {
-			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: "inequality ScalarArrayOp probe without an index tree to order its elements"}
-		}
-		wantMax := sp.op == parser.OpLt || sp.op == parser.OpLe
-		ext := elems[0]
-		if wantMax != rangeColumnReversed(ctx, sp.index, np) {
-			ext = elems[len(elems)-1]
-		}
-		spec := indexRangeSpec{table: sp.table, index: sp.index, prefix: sp.prefix, pos: sp.pos}
-		if wantMax {
-			spec.high, spec.highOp = ext.ke, sp.op
-		} else {
-			spec.low, spec.lowOp = ext.ke, sp.op
-		}
-		lo, hi, lx, hx, ok, berr := ctx.indexRangeBounds(spec, outerSlot)
-		if berr != nil {
-			return nil, berr
-		}
-		if !ok {
-			return nil, nil
-		}
-		return []saopWindow{{lo: lo, hi: hi, loExcl: lx, hiExcl: hx, parts: ext.parts}}, nil
-	}
-	out := make([]saopWindow, 0, len(elems))
-	for _, el := range elems {
-		w := saopWindow{lo: el.key, hi: el.key, parts: el.parts}
-		if len(sp.index.Columns) > np+1 {
-			w.hi = ctx.compositeUpperBound(sp.index, el.key)
-		}
-		if bounded {
-			lo, hi, lx, hx, ok, berr := ctx.indexRangeBounds(indexRangeSpec{
-				table: sp.table, index: sp.index, prefix: append(append(make([]optimizer.Expr, 0, np+1), sp.prefix...), el.ke),
-				low: sp.low, high: sp.high, lowOp: sp.lowOp, highOp: sp.highOp, pos: sp.pos,
-			}, outerSlot)
-			if berr != nil {
-				return nil, berr
-			}
-			if !ok {
-				// A NULL bound matches nothing for any element.
-				return nil, nil
-			}
-			w.lo, w.hi, w.loExcl, w.hiExcl = lo, hi, lx, hx
-		}
-		out = append(out, w)
-	}
-	return out, nil
+	return elems, nil
 }
 
 // rescanSkip initialises a btree skip-scan (M0146-0005v, PG18's

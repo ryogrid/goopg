@@ -295,7 +295,7 @@ func probeKeyExprs(inner optimizer.Node) []optimizer.Expr {
 	case *optimizer.IndexScan:
 		add(p.Key, p.LowKey, p.HighKey)
 		add(p.Keys...)
-		add(p.SAOPKeys...)
+		add(optimizer.SAOPProbeExprs(p.SAOPKeys, p.SAOPTail)...)
 	case *optimizer.IndexOnlyScan:
 		add(p.Key, p.LowKey, p.HighKey)
 		add(p.Keys...)

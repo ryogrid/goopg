@@ -3593,6 +3593,28 @@ func indexScanBounds(ix *optimizer.IndexScan) optimizer.Expr {
 			}
 			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
 		}
+		for _, t := range ix.SAOPTail {
+			np++
+			tref, tok := indexScanKey(ix, np)
+			if !tok {
+				return nil
+			}
+			var qe optimizer.Expr
+			if t.Array {
+				qe = optimizer.CoerceInList(&optimizer.InExpr{Operand: tref, List: append([]optimizer.Expr(nil), t.Keys...), Quantified: optimizer.SAOPArrayKey(t.Keys)})
+			} else {
+				qe = optimizer.NewComparison(parser.OpEq, tref, t.Keys[0])
+			}
+			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+			for _, q := range t.ColQuals {
+				if q.Array != nil {
+					qe = &optimizer.InExpr{Operand: tref, List: append([]optimizer.Expr(nil), q.Array...)}
+				} else {
+					qe = optimizer.NewComparison(q.Op, tref, q.Key)
+				}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+			}
+		}
 		// M0145-0029: a SAOP probe's bounds sit on the index column after it.
 		if (ix.LowKey != nil || ix.HighKey != nil) && len(ix.Index.Columns) > np+1 {
 			ref2, ok2 := indexScanKey(ix, np+1)

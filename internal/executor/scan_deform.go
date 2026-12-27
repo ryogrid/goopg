@@ -894,7 +894,7 @@ func deformLateralOuterRefs(right optimizer.Node) int {
 	case *optimizer.Memoize:
 		return deformLateralOuterRefs(in.Child)
 	case *optimizer.IndexScan:
-		keys = append(deformNLIOuterKeyExprs(in), in.SAOPKeys...)
+		keys = append(deformNLIOuterKeyExprs(in), optimizer.SAOPProbeExprs(in.SAOPKeys, in.SAOPTail)...)
 		keys = append(keys, in.RangePrefix...)
 		cond = in.Cond
 	case *optimizer.IndexOnlyScan:
@@ -1033,7 +1033,7 @@ func deformNLIOuterKeyExprs(inner optimizer.Node) []optimizer.Expr {
 	case *optimizer.IndexOnlyScan:
 		out := make([]optimizer.Expr, 0, len(in.Keys)+len(in.SAOPKeys)+3)
 		out = append(out, in.Key, in.LowKey, in.HighKey)
-		out = append(out, in.SAOPKeys...)
+		out = append(out, optimizer.SAOPProbeExprs(in.SAOPKeys, in.SAOPTail)...)
 		return append(out, in.Keys...)
 	default:
 		return nil

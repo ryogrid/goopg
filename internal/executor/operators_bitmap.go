@@ -278,7 +278,8 @@ func (o *bitmapIndexScanOp) buildSAOPBitmap(tbm *TIDBitmap, recheck bool) error 
 	// so the three ScalarArrayOp probes cannot disagree.
 	windows, err := o.ctx.saopWindows(saopProbeSpec{
 		table: o.plan.Table, index: o.plan.Index, prefix: o.plan.Keys, elems: o.plan.SAOPKeys,
-		pos: o.plan.Pos(), op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals,
+		pos: o.plan.Pos(), op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals, tail: o.plan.SAOPTail,
+		low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp,
 	}, o.tree, o.outerSlot)
 	if err != nil {
 		return err
@@ -311,7 +312,7 @@ func (o *bitmapIndexScanOp) needsRecheck() bool {
 		return false
 	}
 	if len(o.plan.SAOPKeys) > 0 {
-		return len(o.plan.Keys)+1 < len(o.plan.Index.Columns)
+		return len(o.plan.Keys)+1+len(o.plan.SAOPTail) < len(o.plan.Index.Columns)
 	}
 	// M0148-0001c3a4 (j): the skip scan checks every entry exactly.
 	if o.plan.SkipPrefix > 0 {

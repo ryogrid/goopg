@@ -4913,7 +4913,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 		for _, e := range in.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range in.SAOPKeys {
+		for _, e := range SAOPProbeExprs(in.SAOPKeys, in.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		// M0145-0029 slice 2b: a range probe's equality prefix.
@@ -4927,7 +4927,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 		for _, e := range in.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range in.SAOPKeys {
+		for _, e := range SAOPProbeExprs(in.SAOPKeys, in.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		rebaseExprRefsSeen(in.LowKey, outerMap, seen)
@@ -4946,7 +4946,7 @@ func rebaseBitmapProbeKeys(n Node, outerMap []int, seen *rebased) {
 		for _, e := range b.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range b.SAOPKeys {
+		for _, e := range SAOPProbeExprs(b.SAOPKeys, b.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		rebaseExprRefsSeen(b.LowKey, outerMap, seen)

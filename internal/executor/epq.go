@@ -387,6 +387,10 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 		}
 		scan.Key, scan.LowKey, scan.HighKey = key(x.Key), key(x.LowKey), key(x.HighKey)
 		scan.Keys, scan.SAOPKeys, scan.RangePrefix = keys(x.Keys), keys(x.SAOPKeys), keys(x.RangePrefix)
+		scan.SAOPTail = append([]optimizer.SAOPTailKey(nil), x.SAOPTail...)
+		for i := range scan.SAOPTail {
+			scan.SAOPTail[i].Keys = keys(scan.SAOPTail[i].Keys)
+		}
 		scan.SAOPColQuals = append([]optimizer.SAOPColQual(nil), x.SAOPColQuals...)
 		for i := range scan.SAOPColQuals {
 			q := &scan.SAOPColQuals[i]

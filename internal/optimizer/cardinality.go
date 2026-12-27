@@ -2731,7 +2731,7 @@ func bitmapProbeHasOuterRef(n Node) bool {
 	switch x := n.(type) {
 	case *BitmapIndexScan:
 		return exprHasOuterRef(x.Key) || exprHasOuterRef(x.LowKey) || exprHasOuterRef(x.HighKey) ||
-			exprHasOuterRefList(x.Keys) || exprHasOuterRefList(x.SAOPKeys)
+			exprHasOuterRefList(x.Keys) || exprHasOuterRefList(SAOPProbeExprs(x.SAOPKeys, x.SAOPTail))
 	case *BitmapAnd:
 		inputs = x.Inputs
 	case *BitmapOr:

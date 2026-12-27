@@ -1282,6 +1282,9 @@ type IndexScan struct {
 	// another `= ANY` keeps the intersection, a bound keeps the elements it
 	// admits.
 	SAOPColQuals []SAOPColQual
+	// SAOPTail are the conditions on the columns behind the array's, one for each
+	// column, up to the one of LowKey and HighKey.
+	SAOPTail []SAOPTailKey
 	// TrailingSAOP mirrors IndexOnlyScan.TrailingSAOP (M0148-0001c3a4 (i)):
 	// an `= ANY` array on the second index column behind a leading-column
 	// range (LowKey/HighKey), checked against each entry's key before its
@@ -1631,6 +1634,8 @@ type IndexOnlyScan struct {
 	// SAOPOp / SAOPColQuals mirror IndexScan's fields of the same names.
 	SAOPOp       parser.OpCode
 	SAOPColQuals []SAOPColQual
+	// SAOPTail is as in IndexScan.
+	SAOPTail []SAOPTailKey
 	// TrailingSAOP is an `= ANY` array on the index's second column behind
 	// a leading-column range (LowKey/HighKey), M0148-0001c3a4 (i): PG's
 	// `((thousand < 2) AND (tenthous = ANY (…)))`. The range scan checks
@@ -4585,8 +4590,9 @@ type BitmapIndexScan struct {
 	// SAOPKeys is a ScalarArrayOp equality index qual (`col = ANY (…)`,
 	// match_saopclause_to_indexcol / match_orclause_to_indexcol) on
 	// Columns[len(Keys)], behind the equality Keys: one probe per element,
-	// all into the one TID bitmap (M0148-0001c3a2). Never set together with
-	// Key, LowKey/HighKey or LeadingNullTest.
+	// all into the one TID bitmap (M0148-0001c3a2). LowKey/HighKey are then on
+	// the column behind the array and SAOPTail. Never set together with
+	// Key or LeadingNullTest.
 	// SkipPrefix, when non-zero, moves LowKey/HighKey onto
 	// Index.Columns[SkipPrefix]: PG 18's skip scan with a range on a later
 	// column and nothing bound before it (M0148-0001c3a4 (j)). The executor
@@ -4599,6 +4605,8 @@ type BitmapIndexScan struct {
 	SAOPOp parser.OpCode
 	// SAOPColQuals mirrors IndexScan.SAOPColQuals (M0148-0001c3a4 (i)).
 	SAOPColQuals []SAOPColQual
+	// SAOPTail is as in IndexScan.
+	SAOPTail []SAOPTailKey
 	// Pred is the full index condition (for recheck). When Key/Keys
 	// cover only a prefix, Pred holds the remaining index quals.
 	Pred   []Expr

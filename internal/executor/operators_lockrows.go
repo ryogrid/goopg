@@ -935,7 +935,7 @@ func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 			probeRowLocal = !exprRefsColumnOrOuter(ix.plan.Key)
 		case len(ix.plan.SAOPKeys) > 0:
 			probeRowLocal = true
-			for _, k := range ix.plan.SAOPKeys {
+			for _, k := range optimizer.SAOPProbeExprs(ix.plan.SAOPKeys, ix.plan.SAOPTail) {
 				if exprRefsColumnOrOuter(k) {
 					probeRowLocal = false
 					break
