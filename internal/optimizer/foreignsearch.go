@@ -118,6 +118,15 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
 	}
 	AddColumns(fp.LocalQuals, n.Needed)
+	n.InRow = nil
+	for _, r := range c.RowValues() {
+		if n.InRow == nil {
+			n.InRow = make([]bool, len(n.Needed))
+		}
+		for _, i := range r.Columns {
+			n.InRow[i] = true
+		}
+	}
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
@@ -191,28 +200,34 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
 	}
+	var at []int
+	var keys []any
 	for i := range s.relInfos {
 		rel := s.findRel(RelSet(1) << uint(i))
 		if rel == nil || rel.foreign != nil {
 			continue
 		}
-		scan, quals := foreignLeafOf(rel.baseLeaf)
-		if scan == nil {
-			continue
+		if scan, _ := foreignLeafOf(rel.baseLeaf); scan != nil {
+			at, keys, found = append(at, i), append(keys, waitsFor(scan)), true
 		}
-		found = true
+	}
+	err := planStateOf(cat).overlappedErr(keys, func(j int) error {
+		i := at[j]
+		rel := s.findRel(RelSet(1) << uint(i))
+		scan, quals := foreignLeafOf(rel.baseLeaf)
 		c := newFdwRelContext(cat, rel, scan, quals)
 		c.search, c.Offset = s, rel.baseOffset
 		c.joined = joinedColumns(s.conjuncts, c.Offset, len(c.Needed))
 		c.setNeeded(quals)
 		if err := c.setForeignSize(); err != nil {
-			return false, noteFdwError(cat, err)
+			return noteFdwError(cat, err)
 		}
 		rel.foreign = c
 		s.relInfos[i].baseRows = int64(c.Tuples)
 		s.relInfos[i].filteredRows = int64(rel.Rows)
-	}
-	return found, nil
+		return nil
+	})
+	return found && err == nil, err
 }
 
 // queryPathkeysIn is query_pathkeys in the columns of rel: a key of another relation
@@ -278,15 +293,45 @@ func (s *searchCtx) nulledAbove(keys, rels RelSet) bool {
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
+	var rels []*RelOptInfo
+	var keys []any
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
-			rel.foreign.QueryPathkeys = s.queryPathkeysIn(rel)
-			if err := rel.foreign.setForeignPathlist(); err != nil {
-				return noteFdwError(cat, err)
-			}
+			rels, keys = append(rels, rel), append(keys, rel.foreign.waitsFor())
 		}
 	}
-	return nil
+	if s.deriveTogether(rels, keys) {
+		clear(keys)
+	}
+	return planStateOf(cat).overlappedErr(keys, func(i int) error {
+		rels[i].foreign.QueryPathkeys = s.queryPathkeysIn(rels[i])
+		return noteFdwError(cat, rels[i].foreign.setForeignPathlist())
+	})
+}
+
+// deriveTogether reports that an equality of a class compares two of rels which
+// wait for different servers: the first of them to ask for its clauses decides how
+// the statements for both have it (derive).
+func (s *searchCtx) deriveTogether(rels []*RelOptInfo, keys []any) bool {
+	if s.clauses == nil {
+		return false
+	}
+	return slices.ContainsFunc(s.clauses.all, func(ri *restrictInfo) bool {
+		if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
+			return false
+		}
+		first := -1
+		for i, rel := range rels {
+			if !relsOverlap(ri.relids, rel.Relids) {
+				continue
+			}
+			if first >= 0 && keys[i] != keys[first] {
+				return true
+			}
+			first = i
+		}
+		return false
+	})
 }
 
 // createForeignScanPlan builds the scan of a PathForeign. A failing wrapper
@@ -319,14 +364,21 @@ func createForeignScanPlan(p *Path) Node {
 func planForeignLeaves(root Node, cat catalog.Catalog) error {
 	st := planStateOf(cat)
 	above := conditionsAboveLeaves(root)
+	var leaves []Node
+	var keys []any
+	seen := map[*ForeignScan]bool{}
 	forEachPlanNodeDeep(root, func(n Node) {
-		if st.fdwErr != nil {
-			return
+		if scan, _ := foreignLeafOf(n); scan != nil && !seen[scan] {
+			seen[scan] = true
+			leaves, keys = append(leaves, n), append(keys, waitsFor(scan))
 		}
+	})
+	if st.fdwErr != nil {
+		return st.fdwErr
+	}
+	err := st.overlappedErr(keys, func(i int) error {
+		n := leaves[i]
 		scan, quals := foreignLeafOf(n)
-		if scan == nil {
-			return
-		}
 		rel := newRelOptInfo(1, float64(scan.EstRelRows), tupleWidth(scan.schema))
 		rel.NCols = len(scan.schema)
 		rel.baseLeaf = n
@@ -349,8 +401,7 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 			return planned, local, err
 		}()
 		if err != nil {
-			_ = noteFdwError(cat, err)
-			return
+			return noteFdwError(cat, err)
 		}
 		*scan = *planned
 		if f, ok := n.(*Filter); ok {
@@ -361,8 +412,9 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 			}
 			stampPlanCost(f, rel.CheapestTotal)
 		}
+		return nil
 	})
-	if st.fdwErr != nil {
+	if err != nil || st.fdwErr != nil {
 		return st.fdwErr
 	}
 	return planForeignTargets(root, cat)

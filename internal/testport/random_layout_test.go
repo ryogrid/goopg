@@ -248,7 +248,9 @@ func (m *layoutMaker) wrapped(sql string) string {
 	case kind < 9:
 		return prepared(query) + mark
 	}
-	return "declare qc cursor with hold for " + query + "; fetch 3 from qc; fetch all from qc; close qc" + mark
+	// The first FETCH is in the block: statement_timeout does not end a query that runs
+	// at the commit.
+	return "begin; declare qc cursor with hold for " + query + "; fetch 3 from qc; commit; fetch all from qc; close qc" + mark
 }
 
 func prepared(sql string) string {

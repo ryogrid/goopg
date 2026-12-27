@@ -65,8 +65,11 @@ func assignQueryValue(ctx *Context, v Datum, from, to catalog.Type, name string)
 			v = NewStringDatum(castText(ctx, from, v))
 		}
 	}
-	var err error
-	if v, _, err = assignTyped(ctx, v, from, to); err != nil {
+	v, done, err := assignTyped(ctx, v, from, to)
+	if err == nil && !done {
+		v, err = inputOfOtherType(ctx, v, from, to)
+	}
+	if err != nil {
 		return v, err
 	}
 	return plpgsqlAssignCoerce(v, to, 0, fmt.Sprintf("variable %q", name), ctx)

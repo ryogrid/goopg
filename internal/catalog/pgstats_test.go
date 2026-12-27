@@ -13,8 +13,8 @@ func TestPGStatsViewRegistered(t *testing.T) {
 	if !ok {
 		t.Fatal("pg_stats not registered")
 	}
-	if tbl.OID != 9160 {
-		t.Fatalf("pg_stats OID = %d, want 9160", tbl.OID)
+	if tbl.OID != 12053 { // that of its row in pg_class
+		t.Fatalf("pg_stats OID = %d, want 12053", tbl.OID)
 	}
 	want := []string{
 		"schemaname", "tablename", "attname", "inherited", "null_frac",

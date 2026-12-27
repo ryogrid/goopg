@@ -338,7 +338,9 @@ func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool
 	}
 	r := fc.Routine(cat)
 	if r == nil {
-		return nil, false
+		if r = builtinCallRoutine(fc); r == nil {
+			return nil, false
+		}
 	}
 	out := outRecordOf(r)
 	if out == nil {
@@ -373,6 +375,15 @@ func outRecordOf(r *catalog.Routine) *catalog.RecordFields {
 		return nil
 	}
 	return &f
+}
+
+// builtinCallRoutine is the routine of a call of a built-in function that returns a set
+// or has OUT parameters.
+func builtinCallRoutine(fc *FuncCall) *catalog.Routine {
+	if strings.EqualFold(fc.Name, "unnest") && len(fc.Args) == 1 && isTSVector(fc.Args[0]) {
+		return catalog.BuiltinSRFRoutine("tsvector_unnest")
+	}
+	return catalog.BuiltinSRFRoutine(fc.Name)
 }
 
 type compositeField struct {

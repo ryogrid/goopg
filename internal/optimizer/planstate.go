@@ -92,6 +92,8 @@ type planState struct {
 	// virtualMembers says that a projection has virtualMember.
 	virtualMembers bool
 	fdwErr        error
+	// overlap is the loop over relations of several servers that is running.
+	overlap       *overlapping
 	fdwMemo       map[any]any
 	// draft is FdwEnv.Draft.
 	draft *bool

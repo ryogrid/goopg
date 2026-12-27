@@ -75,8 +75,11 @@ type ForeignScan struct {
 
 	// Set by the wrapper's plan. Needed says which output columns are used;
 	// the wrapper returns NULL for the others if it does not fetch them.
-	Planned    bool
-	Needed     []bool
+	Planned bool
+	Needed  []bool
+	// InRow are the columns that the wrapper takes from a whole row it fetches
+	// for a reference to it. Needed does not have them.
+	InRow      []bool
 	Above      []bool          // the columns used above the scan and its filter
 	Virtual    []VirtualColumn // to compute, of the needed ones
 	FdwExprs   []Expr
@@ -129,6 +132,8 @@ type ForeignScan struct {
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// alone marks the only member that is left of a UNION ALL (isMember).
+	alone bool
 	// parentName is the name of that parent in the query.
 	parentName string
 	// ownColumns are the columns that the parent does not have: its star does not

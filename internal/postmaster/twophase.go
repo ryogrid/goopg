@@ -213,6 +213,11 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		return s.writeQueryError(w, errcodes.DuplicateObject,
 			"transaction identifier \""+st.Gid+"\" is already in use")
 	}
+	if connTx.usedNotify() { // AtPrepare_Notify
+		s.abortFailedCommit(ctx, connTx)
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			"cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY")
+	}
 	explicitTx := connTx.Tx()
 	if explicitTx.Isolation == transam.IsolationSerializable {
 		// SSI dangerous-structure check at PREPARE time. Upstream's

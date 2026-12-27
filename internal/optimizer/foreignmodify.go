@@ -409,7 +409,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		s.Locking = []*parser.LockingClause{{Strength: parser.LockStrengthForUpdate, Targets: []string{ch.scanAlias}}}
 	}
 	for _, a := range in.set {
-		s.Targets = append(s.Targets, parser.ResTarget{Expr: a.Expr})
+		s.Targets = append(s.Targets, parser.ResTarget{Expr: readByAssign(a, ch.alias)})
 	}
 	if in.merge != nil {
 		s.Targets = append(s.Targets, in.merge.reads()...)
@@ -438,6 +438,37 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		return nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: "the statement on the foreign table could not be planned"}
 	}
 	return node, ch, nil
+}
+
+// readByAssign is what an assignment reads: one to a part of a column of the relation
+// alias reads the subscripts and the old value too (the arguments of a SubscriptingRef
+// or a FieldStore).
+func readByAssign(a parser.UpdateAssign, alias string) parser.Expr {
+	var read []parser.Expr
+	part := func(column string, path []parser.Indirection) {
+		if len(path) == 0 {
+			return
+		}
+		for _, p := range path {
+			if p.Subscript == nil {
+				continue
+			}
+			for _, e := range []parser.Expr{p.Subscript.Upper, p.Subscript.Index} {
+				if e != nil {
+					read = append(read, e)
+				}
+			}
+		}
+		read = append(read, parser.NewColumnRef(a.Pos(), []string{alias, column}))
+	}
+	part(a.Column, a.Path)
+	for i, path := range a.ColumnPaths {
+		part(a.Columns[i], path)
+	}
+	if read == nil {
+		return a.Expr
+	}
+	return parser.NewRowExpr(a.Pos(), append(read, a.Expr))
 }
 
 // joined says that the statement has relations besides the target.

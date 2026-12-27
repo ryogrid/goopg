@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"errors"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -58,15 +57,10 @@ type setOp struct {
 	groups []setOpGroup
 	next   int
 
-	// M0141-S2b-4c: ordered merge (plan.MergeKeys). Each side's front row
-	// and its evaluated keys, and whether the side is exhausted.
-	mergeCur [2]Row
-	// mergeTID is each front row's input-slot tid: the emitted row carries
-	// it, as a Merge Append's child tuple keeps its t_self, so a `ctid`
-	// read above the merge is the row's own (M0148-0001c3a10: the
-	// partition Merge Append returned NULL ctids).
-	mergeTID [2]queueTID
-	mergeKeys [2][]Datum
+	// merge is the state of a Merge Append (plan.MergeKeys of a UNION ALL), nil before
+	// the first row; sides and mergeLive, whether a side has a row, are those of nextSorted.
+	merge     *mergeHeap
+	sides     [2]mergeInput
 	mergeLive [2]bool
 	mergeInit bool
 	mergeErr  error
@@ -78,11 +72,9 @@ type setOp struct {
 	// the merge-key evaluation (M0146-0052); scratch, reused per row.
 	mergeKeySlot MaterializedSlot
 	// mergeBorrow is how nextMerge may hold the front rows. By default they are
-	// copies. Otherwise they are the children's own, which stay until the child is asked
-	// again: the side of the row that was returned (mergeDue) advances in the next call,
-	// as in ExecMergeAppend.
+	// copies. Otherwise they are the inputs' own, which stay until the input is asked
+	// again, as in ExecMergeAppend.
 	mergeBorrow mergeBorrow
-	mergeDue    int // -1 for none
 	mergeOut    MaterializedSlot
 	ctx          *Context
 
@@ -122,7 +114,7 @@ func (o *setOp) Open(ctx *Context) error {
 	// Reset buffered state so the operator can be re-opened (e.g. as a
 	// recursive member of WITH RECURSIVE that is opened every iteration).
 	o.groups, o.next, o.pendingN = nil, 0, 0
-	o.mergeInit, o.mergeErr, o.mergeDue = false, nil, -1
+	o.mergeInit, o.mergeErr, o.merge = false, nil, nil
 	for _, p := range o.starts {
 		p.start(ctx)
 	}
@@ -162,7 +154,7 @@ func (o *setOp) Close() error {
 	if o.right != nil {
 		rErr = o.right.Close()
 	}
-	o.groups = nil
+	o.groups, o.merge = nil, nil
 	if lErr != nil {
 		return lErr
 	}
@@ -192,120 +184,17 @@ func (o *setOp) Next() (TupleSlot, error) {
 	return SlotFromRow(o.plan.Output(), o.pendingRow), nil
 }
 
+// mergeAdvance reads side's next row and evaluates its keys, for nextSorted.
+func (o *setOp) mergeAdvance(side int) error {
+	in := &o.sides[side]
+	in.op, in.keys = [2]Operator{o.left, o.right}[side], nil // the group holds on to the keys
+	var err error
+	o.mergeLive[side], err = o.advance(in)
+	return err
+}
+
 // nextStreaming yields the left child to exhaustion, then the right child
 // (UNION ALL).
-// nextMerge is nodeMergeAppend.c's ExecMergeAppend for two inputs, each
-// already sorted on plan.MergeKeys: emit whichever front row sorts first.
-// A left-deep chain of these links is an n-way merge, and it stays sorted
-// because a merge of sorted streams is sorted. The comparator is
-// mergeKeysLess, the rule gatherMergeOp and sortOp share, so the inputs'
-// Sorts and this merge cannot disagree about NULL placement or direction.
-func (o *setOp) nextMerge() (TupleSlot, error) {
-	if !o.mergeInit {
-		o.mergeInit = true
-		for side, done := range [2]bool{o.leftDone, o.rightDone} {
-			o.mergeLive[side] = false
-			if done {
-				continue
-			}
-			if err := o.mergeAdvance(side); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if o.mergeDue >= 0 {
-		side := o.mergeDue
-		o.mergeDue = -1
-		if err := o.mergeAdvance(side); err != nil {
-			return nil, err
-		}
-	}
-	pick := -1
-	switch {
-	case o.mergeLive[0] && o.mergeLive[1]:
-		pick = 0
-		if mergeRecordKeysLess(o.ctx, &o.mergeRecords, o.plan.MergeKeys, o.mergeTextFlags(), o.mergeKeys[1], o.mergeKeys[0], &o.mergeErr) {
-			pick = 1
-		}
-		if o.mergeErr != nil {
-			return nil, o.mergeErr
-		}
-	case o.mergeLive[0]:
-		pick = 0
-	case o.mergeLive[1]:
-		pick = 1
-	default:
-		return nil, EOF
-	}
-	row, tid := o.mergeCur[pick], o.mergeTID[pick]
-	if o.mergeBorrow != mergeCopies {
-		o.mergeDue = pick
-		if o.mergeOut.schema == nil {
-			o.mergeOut.schema = o.plan.Output()
-		}
-		o.mergeOut.row = row
-		tid.stamp(&o.mergeOut)
-		return &o.mergeOut, nil
-	}
-	if err := o.mergeAdvance(pick); err != nil {
-		return nil, err
-	}
-	out := SlotFromRow(o.plan.Output(), row)
-	tid.stamp(out)
-	return out, nil
-}
-
-// mergeAdvance pulls side's next row, copying it out of the child's reused
-// slot (it must survive until it is emitted, possibly several Next calls
-// later) unless mergeBorrow allows to keep it, and evaluating its merge keys once.
-func (o *setOp) mergeAdvance(side int) error {
-	in := o.left
-	if side == 1 {
-		in = o.right
-	}
-	slot, err := in.Next()
-	if errors.Is(err, EOF) {
-		o.mergeLive[side] = false
-		o.mergeCur[side] = nil
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	// A row of a merge below is a copy that nobody else keeps.
-	var row Row
-	if below, ok := in.(*setOp); ok && below.mergesAll() || o.mergeBorrow != mergeCopies {
-		row = slotRow(slot)
-	} else {
-		row = transferRowForQueue(slot)
-	}
-	if o.mergeBorrow == mergeBorrowsRows && rowHasArena(row) {
-		row = transferRowForQueue(slot)
-	}
-	// The keys are evaluated on the row that is kept, and live as long — presented with the input
-	// slot's carried tid, so a `ctid` key does not read NULL (M0146-0052).
-	keyView := &o.mergeKeySlot
-	keyView.row = row
-	o.mergeTID[side] = slotQueueTID(slot)
-	o.mergeTID[side].stamp(keyView)
-	var keys []Datum
-	if o.streaming { // nextSorted holds on to the keys of a group
-		keys = o.mergeKeys[side]
-	}
-	if keys == nil {
-		keys = make([]Datum, len(o.plan.MergeKeys))
-	}
-	for i, k := range o.plan.MergeKeys {
-		v, kerr := evalSortKeyValueSlot(k.Expr, keyView, o.ctx)
-		if kerr != nil {
-			return kerr
-		}
-		keys[i] = v
-	}
-	o.mergeCur[side], o.mergeKeys[side], o.mergeLive[side] = row, keys, true
-	return nil
-}
-
 func (o *setOp) nextStreaming() (TupleSlot, error) {
 	if !o.leftDone {
 		// M0140-0006c-3: a claimed-whole branch is drained by exactly ONE
@@ -514,21 +403,21 @@ func (o *setOp) nextSorted() (TupleSlot, error) {
 		if !o.mergeLive[0] {
 			return nil, EOF
 		}
-		row, gkeys := o.mergeCur[0], o.mergeKeys[0]
+		row, gkeys := o.sides[0].row, o.sides[0].keys
 		nLeft := 0
-		for o.mergeLive[0] && !less(gkeys, o.mergeKeys[0]) && !less(o.mergeKeys[0], gkeys) {
+		for o.mergeLive[0] && !less(gkeys, o.sides[0].keys) && !less(o.sides[0].keys, gkeys) {
 			nLeft++
 			if err := o.mergeAdvance(0); err != nil {
 				return nil, err
 			}
 		}
-		for o.mergeLive[1] && less(o.mergeKeys[1], gkeys) {
+		for o.mergeLive[1] && less(o.sides[1].keys, gkeys) {
 			if err := o.mergeAdvance(1); err != nil {
 				return nil, err
 			}
 		}
 		nRight := 0
-		for o.mergeLive[1] && !less(gkeys, o.mergeKeys[1]) && !less(o.mergeKeys[1], gkeys) {
+		for o.mergeLive[1] && !less(gkeys, o.sides[1].keys) && !less(o.sides[1].keys, gkeys) {
 			nRight++
 			if err := o.mergeAdvance(1); err != nil {
 				return nil, err
