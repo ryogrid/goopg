@@ -1043,16 +1043,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			connTx.UncommittedEnums = ectx.UncommittedEnums
 		}
 	}
-	// Update pg_stat_activity after successful execution: upstream parks as
-	// STATE_IDLE when no transaction block is open and
-	// STATE_IDLEINTRANSACTION otherwise (postgres.c main loop).
-	if reg := s.cfg.Activity; reg != nil && connTx != nil {
-		state := "idle"
-		if connTx.InExplicit() {
-			state = "idle in transaction"
-		}
-		reg.UpdateState(connTx.ProcNum, state, "")
-	}
 	if own.open {
 		if err := own.commit(); err != nil {
 			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
