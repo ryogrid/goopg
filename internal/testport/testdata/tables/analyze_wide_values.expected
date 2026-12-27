@@ -15,19 +15,19 @@ select attname, null_frac, n_distinct, most_common_vals is null as no_mcv, array
  x       |         0 |    -0.3535 | f      |  40 |    1020 | t       | 0.032335185
 (5 rows)
 
--- A list of a table that is only sampled. That of b has few values or none, as the sample falls.
+-- A list of a table that is only sampled: values that are far from equally frequent, since the sample is random.
 create table ts(a int, b int); alter table ts alter a set statistics 10, alter b set statistics 10;
 CREATE TABLE
 ALTER TABLE
-insert into ts select case when i % 10 < 6 then i % 7 else i end, i % 13 from generate_series(1, 30000) i;
+insert into ts select case when i % 10 < 6 then i % 7 else i end, case when i % 10 < 9 then i % 3 else i end from generate_series(1, 30000) i;
 INSERT 0 30000
 analyze ts;
 ANALYZE
-select attname, case when attname = 'a' then array_length(most_common_vals::text::text[], 1)::text else (coalesce(array_length(most_common_vals::text::text[], 1), 0) < 8)::text end as mcv from pg_stats where tablename = 'ts' order by attname;
- attname | mcv  
----------+------
- a       | 7
- b       | true
+select array_length(most_common_vals::text::text[], 1) as mcv from pg_stats where tablename = 'ts' order by attname;
+ mcv 
+-----
+   7
+   3
 (2 rows)
 
 explain (costs off) select t.id from tw t join tw u on t.w = u.w and t.id = u.id;

@@ -448,6 +448,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.QueueNotify = func(channel, payload string) {
 			connTx.bufferNotify(channel, payload, connTx.BackendPID)
 		}
+		ectx.ListeningChannels = func() []string { return s.notify.Channels(connTx.NotifySession) }
 	}
 	// Match advisorySessionIDFromContext's preference: the per-connection
 	// AdvisorySessionIdentity (SessionRegistry) is the stable advisory owner, so

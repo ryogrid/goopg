@@ -210,6 +210,11 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		s.abortFailedCommit(ctx, connTx)
 		return s.writeQueryError(w, errcodes.Code(ee.Code), ee.Message, execErrDetailFields(ee)...)
 	}
+	if connTx.usedNotify() { // AtPrepare_Notify
+		s.abortFailedCommit(ctx, connTx)
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			"cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY")
+	}
 	locks, err := executor.AdvisoryLocksForPrepare(connTx.AdvisoryID)
 	if err != nil {
 		s.abortFailedCommit(ctx, connTx)

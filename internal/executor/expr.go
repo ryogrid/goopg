@@ -13591,13 +13591,31 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, err
 		}
 		return NewIntDatum(int64(oid)), nil
-	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
+	case "json_populate_record", "jsonb_populate_record":
+		return evalPopulateRecord(name, x, slot, ctx)
+	case "json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset":
+		return NullDatum, undeterminedRowType(name)
+	case "ts_lexize", "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
 		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
 		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",
 		"tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
 		"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt", "tsquery_cmp",
 		"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt", "tsvector_cmp":
 		return evalTextSearchFunc(name, x, slot, ctx)
+	case "pg_stat_get_backend_activity", "pg_stat_get_backend_activity_start", "pg_stat_get_backend_client_addr", "pg_stat_get_backend_client_port",
+		"pg_stat_get_backend_dbid", "pg_stat_get_backend_pid", "pg_stat_get_backend_start", "pg_stat_get_backend_userid", "pg_stat_get_backend_wait_event",
+		"pg_stat_get_backend_wait_event_type", "pg_stat_get_backend_xact_start", "pg_xact_commit_timestamp":
+		args := make([]Datum, len(x.Args))
+		for i, a := range x.Args {
+			var err error
+			if args[i], err = evalExprSlot(a, slot, ctx); err != nil {
+				return NullDatum, err
+			}
+		}
+		if name == "pg_xact_commit_timestamp" {
+			return pgXactCommitTimestamp(ctx, args)
+		}
+		return statGetBackend(ctx, name, args)
 
 	case "macaddr8_set7bit":
 		// macaddr8_set7bit(macaddr8) → macaddr8 (mac8.c:499-521): sets the
@@ -13858,9 +13876,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
-	case "pg_sequence_parameters":
-		// SRF returning sequence parameters — stub returns NULL.
-		return NullDatum, nil
 	case "pg_sequence_last_value":
 		// pg_sequence_last_value(regclass) → int8 (sequence.c): last_value
 		// when is_called, else NULL. NULL as well for another session's
@@ -14096,13 +14111,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NewStringDatum(""), nil
 	// pg_*_is_visible(oid) → bool. Relations, types, functions and
 	// statistics objects follow namespace.c's *IsVisible rule
-	// (pg_is_visible.go, M0149-0001h1a32); the operator / opclass /
-	// opfamily / conversion / text-search kinds still answer true.
+	// (pg_is_visible.go, M0149-0001h1a32); only operators still answer true.
 	case "pg_function_is_visible", "pg_table_is_visible", "pg_type_is_visible",
 		"pg_operator_is_visible", "pg_opfamily_is_visible", "pg_opclass_is_visible",
 		"pg_conversion_is_visible", "pg_aggregate_is_visible", "pg_ts_parser_is_visible",
 		"pg_ts_dict_is_visible", "pg_ts_template_is_visible", "pg_ts_config_is_visible",
-		"pg_statistics_obj_is_visible":
+		"pg_statistics_obj_is_visible", "pg_collation_is_visible":
 		if len(x.Args) == 1 {
 			arg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
@@ -16840,9 +16854,22 @@ case "pg_char_to_encoding":
 			}
 			vals[i] = v
 		}
-		desc, ok := describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		desc, ok := "", false
+		if vals[0].Int != describeClassRelation || vals[1].Int >= catalog.FirstNormalObjectId || vals[2].Int != 0 {
+			desc, ok = describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		}
 		if !ok {
-			return NullDatum, nil
+			c := objectClasses[uint32(vals[0].Int)]
+			if c == nil {
+				return NullDatum, unsupportedObjectClass(uint32(vals[0].Int))
+			}
+			if c.oid == describeClassRelation && vals[2].Int != 0 {
+				return NullDatum, nil
+			}
+			var err error
+			if desc, ok, err = c.describe(ctx, uint32(vals[1].Int)); err != nil || !ok {
+				return NullDatum, err
+			}
 		}
 		return NewStringDatum(desc), nil
 	case "pg_get_userbyid":
