@@ -528,6 +528,11 @@ data directories of older versions (P14-22 and the like come last).
   aggregates have it, NEW and OLD the collations of the columns, and a domain its own (also one over a domain, whose typcollation was
   wrong). Test: script types/function_collation. Left: the fields of a record that a query filled have the default collation;
   `x op ANY (...)`, IN, CASE and NULLIF with a user's operator, and casts by a user's function, give none
+- [x] P18-137 (done) Whether a function may be in an index, a partition key or a generated column was asked of all functions with its name in
+  any schema: an immutable one was refused because of its namesake. In a database other than the default one no function was found, so
+  volatile ones were accepted. An SQL function that is not inlined (it has a FROM) counted by its body; now its own marker decides, as
+  does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
+  refused if one of the overloads is not immutable
 - [ ] P18-136 Two explicit collations that meet in an operator without a collation of its own, as in `a COLLATE "C" || b COLLATE "x"`, are no error
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it. The same for an output that only an unread output of the subquery around it hands on.

@@ -3331,7 +3331,7 @@ func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 // if a query was run for it, the type of its result.
 func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum, pe optimizer.Expr, t catalog.Type, err error) {
 	// Any but an immutable expression has a snapshot (exec_eval_simple_expr).
-	if s, ok := ctx.Session.(*BasicSession); ok && !s.modes.snapshotSet && exprHasNonImmutableFunction(e, ctxPlanCatalog(ctx)) {
+	if s, ok := ctx.Session.(*BasicSession); ok && !s.modes.snapshotSet && exprHasNonImmutableFunction(e, ctx) {
 		if err := ctx.takeSnapshot(); err != nil {
 			return d, nil, t, err
 		}

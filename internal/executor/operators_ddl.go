@@ -8180,7 +8180,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Name, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
 		}
-		if merr := checkIndexPredicateMutability(s.Predicate, o.ctx.Catalog, s.Pos()); merr != nil {
+		if merr := checkIndexPredicateMutability(s.Predicate, tbl, o.ctx, s.Pos()); merr != nil {
 			return merr
 		}
 	}
@@ -8217,7 +8217,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 			return planErrorAsExec(err)
 		}
 	}
-	if merr := checkIndexExprMutability(s.ColExprs, o.ctx.Catalog, s.Pos()); merr != nil {
+	if merr := checkIndexExprMutability(s.ColExprs, tbl, o.ctx, s.Pos()); merr != nil {
 		return merr
 	}
 	if err := rejectSystemColumnsInIndex(s); err != nil {

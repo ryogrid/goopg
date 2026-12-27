@@ -440,8 +440,8 @@ func checkOperatorsImmutable(ctx *Context, e parser.Expr, name string, cols []ca
 	for _, op := range calls {
 		volatile := op.Volatile != 'i'
 		if rs := ctx.Catalog.Routines(); rs != nil {
-			if r := rs.LookupByOID(op.Proc); r != nil && r.Language == "sql" {
-				volatile = sqlRoutineBodyIsVolatile(r.Body, rs) // it is inlined
+			if r := rs.LookupByOID(op.Proc); r != nil {
+				volatile = routineIsMutable(r, ctx)
 			}
 		}
 		if volatile {
@@ -502,7 +502,9 @@ func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, name string, c
 		if err != nil {
 			return withoutPosition(err)
 		}
-		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols))
+		if pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols)); exprHasNonImmutableFunction(pb.KeyExprs[i], ctx) {
+			return &ExecError{Code: "42P17", Message: "functions in partition key expression must be marked IMMUTABLE"}
+		}
 	}
 	return nil
 }
@@ -607,7 +609,7 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	if err != nil {
 		return withoutPosition(err)
 	}
-	if exprHasNonImmutableFunction(e, ctx.Catalog) {
+	if exprHasNonImmutableFunction(boundToTable(ctx, e, &catalog.Table{Columns: cols}), ctx) {
 		return &ExecError{Code: "42P17", Message: "generation expression is not immutable"}
 	}
 	return nil
