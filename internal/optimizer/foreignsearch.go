@@ -174,7 +174,10 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 	if st != nil && st.catching {
 		panic(wrapperFailed{st.fdwErr})
 	}
-	return err
+	if st == nil {
+		return err
+	}
+	return st.fdwErr // another way can fail only because of the first one
 }
 
 // keepPlanError keeps an error for the end of planning, if it is the first one.

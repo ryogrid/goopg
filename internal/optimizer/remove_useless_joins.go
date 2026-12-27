@@ -157,7 +157,7 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 		}
 		ic, iok := cat.LookupColumn(tbl, inner.Column)
 		oc, ook := cat.LookupColumn(tableMap[otherOwner], other.Column)
-		if !iok || !ook || ic.Type.Name != oc.Type.Name {
+		if !iok || !ook || ic.Type.Name != oc.Type.Name || ownEquality(cat, ic.Type.Name, oc.Type.Name) {
 			// Same-typed pairs only: their `=` is the operator the unique
 			// index itself uses.
 			continue

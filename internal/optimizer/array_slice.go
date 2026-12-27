@@ -140,7 +140,7 @@ func subscriptExpr(x *parser.ArraySubscriptExpr, cat catalog.Catalog, resolve fu
 				args = append(args, bound)
 			}
 		}
-		t := exprType(base).Name
+		t := typeNameWithArray(exprType(base))
 		switch t { // transformContainerType
 		case "int2vector":
 			t = "int2[]"

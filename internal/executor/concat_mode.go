@@ -305,8 +305,8 @@ func isConcreteArrayType(t catalog.Type) bool {
 
 // isBareNullExpr is an untyped NULL literal.
 func isBareNullExpr(e optimizer.Expr) bool {
-	_, ok := e.(*optimizer.NullConst)
-	return ok
+	n, ok := e.(*optimizer.NullConst)
+	return ok && (n.Type.Name == "" || n.Type.Name == optimizer.UnknownTypeName)
 }
 
 // isArrayText reports a value in array-literal form.

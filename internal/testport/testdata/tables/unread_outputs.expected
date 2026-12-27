@@ -155,3 +155,108 @@ select u.id from a t2 join (select id, id * 1 as z from a offset 0) t1 using (id
   7
 (2 rows)
 
+select t1.id from (select id, 1/(id-7) as x from a offset 0) t1 where 'x' <> 'y' and t1.id > 0;
+ id 
+----
+  1
+  7
+(2 rows)
+
+-- a column that another subquery hands on is read if its output is
+select 1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 join a t3 on t2.id = t3.id offset 0) t1;
+ ?column? 
+----------
+        1
+        1
+(2 rows)
+
+select 1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 offset 0) t1(q) join c on true;
+ ?column? 
+----------
+        1
+        1
+(2 rows)
+
+select t0.i from (select 1 as i, t1.c1 as z from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 offset 0) t1 offset 0) t0;
+ i 
+---
+ 1
+ 1
+(2 rows)
+
+select t1.c1 from (select t2.q as c1 from (select id, 1/(id-7) as q from a offset 0) t2 join a t3 on t2.id = t3.id offset 0) t1;
+ERROR:  division by zero
+select t1.c2 from (select t2.q as c1, 1 as c2 from (select id, 1/(id-8) as q from a offset 0) t2 order by c1, 2 limit 1) t1;
+ c2 
+----
+  1
+(1 row)
+
+select t1.id from (select t2.id, t2.q as c1 from (select id, id * 2 as q from a offset 0) t2 order by 2 desc limit 1) t1;
+ id 
+----
+  7
+(1 row)
+
+select t1.x from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+ x  
+----
+  2
+ 14
+(2 rows)
+
+select t1 from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+   t1   
+--------
+ (2,1)
+ (14,7)
+(2 rows)
+
+select t1.* from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+ x  | id 
+----+----
+  2 |  1
+ 14 |  7
+(2 rows)
+
+select * from (select t2.q, t2.id from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x);
+ x  | id 
+----+----
+  2 |  1
+ 14 |  7
+(2 rows)
+
+select j.x from ((select t2.q from (select id, id * 2 as q from a offset 0) t2 offset 0) t1(x) join c on true) j;
+ x  
+----
+  2
+ 14
+(2 rows)
+
+select 1 from (select distinct t2.q as c1 from (select id, 0 * id as q from a offset 0) t2) t1;
+ ?column? 
+----------
+        1
+(1 row)
+
+select 1 from (select t2.q as c1 from (select id, 0 * id as q from a offset 0) t2 union select 5) t1;
+ ?column? 
+----------
+        1
+        1
+(2 rows)
+
+select (select t1.c1) from (select t2.q as c1 from (select id, id * 2 as q from a offset 0) t2 offset 0) t1;
+ c1 
+----
+  2
+ 14
+(2 rows)
+
+select c1(t1) from (select t2.q as c1 from (select id, id * 2 as q from a offset 0) t2 offset 0) t1;
+ c1 
+----
+  2
+ 14
+(2 rows)
+

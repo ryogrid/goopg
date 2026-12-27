@@ -1,0 +1,21 @@
+-- text[] || text is an array, not text || anything, and numbers of two types meet in the common one
+create type mood as enum ('aa', 'mm');
+create table z(id int, s text, k int, a int[], m mood); insert into z values (1, 'a', 3, '{1,2}', 'aa'), (2, null, null, null, null);
+select ('{a,b}'::text[] || z.s) || '{a,b}'::text[] from z;
+select ('{a,b}'::text[] || z.s) || z.s from z;
+select (z.s || '{a,b}'::text[]) || '{a,b}'::text[], pg_typeof(z.s || '{a,b}'::text[]) from z;
+select '{a,b}'::text[] || ('{a,b}'::text[] || z.s) from z;
+select '{a,b}'::text[] || '{a,b}'::text[] || z.s || '{c}'::text[] from z;
+select ('{1}'::int[] || id) || '{2}'::int[] from z;
+select ('{1}'::int[] || id) || id from z;
+select array_append('{a}'::text[], s) || '{a}'::text[] from z;
+select '{1}'::int[] || 2.5, pg_typeof('{1}'::int[] || 2.5), ('{1}'::int[] || 2.5) || 1, 1::int8 || '{1}'::int[];
+select ('{1}'::int[] || id::int8) || 3, pg_typeof(('{1}'::int[] || id::int8) || 3) from z;
+select 2.5 || '{1}'::int[], '{1}'::int2[] || 1, '{1}'::int8[] || 1, '{1}'::float4[] || 1.5, '{1}'::float4[] || 1.5::float8;
+select a || 2.5 as x, a || 1::int8 as y, 1::int2 || a as z, a || '{1.5}'::float8[] as w, '{7}' || a, a || null from z where id in (1, 2);
+explain (verbose, costs off) select a || 2.5, a || 1::int8, 1::int2 || a, a || '{1.5}'::float8[], a || k from z;
+create table zz as select a || 2.5 as x, a || 1::int8 as y, 1::int2 || a as z, a || '{1.5}'::float8[] as w, a || k as v from z;
+select * from zz order by 1; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0;
+select array_agg(k) || 2.5, count(*) || '{1}'::int[] from z; select sum(k) over () || a from z where id = 1;
+select ('{aa}'::mood[] || m) || '{mm}'::mood[] from z;
+select count(*) from z where ('{x}'::text[] || s) || s = '{x,a,a}';
