@@ -197,7 +197,9 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 			answers[i], cur = cur, changeAnswer{}
 			at++
 		} else if m := changeFailed.FindStringSubmatch(line); m != nil {
-			cur.message = m[1]
+			if !strings.Contains(cur.message, "statement timeout") {
+				cur.message = m[1]
+			}
 		} else if _, detail, ok := strings.Cut(line, "DETAIL:"); ok && cur.message != "" {
 			cur.message += detail
 		} else if line != "" && !changeNoise.MatchString(line) && strings.TrimLeft(line, " ^") != "" && line != "SET" && !strings.HasPrefix(line, "You are now connected") {
