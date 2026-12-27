@@ -166,3 +166,17 @@ func (c *Context) scopedSublinkKey(stat *SubPlanSiteStats, plan optimizer.Node, 
 	}
 	return sb.String()
 }
+
+// keepInValues stores the values of an ANY or ALL sublink. Those of a hashed SubPlan are
+// kept whatever their size is, as PostgreSQL keeps its hash table.
+func (c *Context) keepInValues(x *optimizer.InExpr, stat *SubPlanSiteStats, key string, scoped bool, vals []Datum) {
+	size := subqResultSize(key, vals)
+	if optimizer.SubPlanIsHashed(x) {
+		size = 0
+	}
+	store := c.subqCacheStore(scoped)
+	store.Put(key, vals, size)
+	if _, kept := store.Get(key); !kept && x.IsNonCorrelated {
+		stat.tooBig = true
+	}
+}

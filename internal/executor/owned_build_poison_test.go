@@ -308,6 +308,9 @@ func obpKeyStats(cols []string, rows int64) []catalog.ColumnStats {
 		} else if cn == "k" {
 			out[i] = catalog.ColumnStats{NDistinct: rows}
 		}
+		if cn == "p_name" { // as many parts are green
+			out[i].MCV = []catalog.MCVEntry{{Value: "green", Frequency: 0.05}}
+		}
 	}
 	return out
 }

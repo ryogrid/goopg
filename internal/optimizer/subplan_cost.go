@@ -147,13 +147,14 @@ func subPlanJoinQualOps(e Expr) float64 {
 			if h := handleFor(x); h != nil {
 				lowered = len(h.params()) > 0
 			}
-			// Correlated sublinks only. An uncorrelated ANY is a hashed
-			// SubPlan in PG (build_subplan sets useHashTable; cost_subplan
-			// charges it once at startup, nothing per tuple), which
-			// subPlanCostOps does not model — it prices the plain form
-			// (ledgered). Charging that per joined tuple moved TPC-DS Q45's
-			// `OR i_item_id IN (…)` join above its Gather Merge.
+			// A hashed SubPlan is charged once at startup, nothing per tuple
+			// (build_subplan, cost_subplan). Charging that per joined tuple moved
+			// TPC-DS Q45's `OR i_item_id IN (…)` join above its Gather Merge.
 			if !lowered && !planHasOuterRef(plans[0]) {
+				if in, ok := x.(*InExpr); ok && in.Plan != nil && !inSubPlanHashed(in) {
+					_, p := anySubPlanCostOps(in)
+					ops += p
+				}
 				return true
 			}
 			if _, isExists := x.(*ExistsExpr); isExists {

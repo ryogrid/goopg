@@ -113,13 +113,30 @@ func TestPatternSelectivityExactDelegates(t *testing.T) {
 	}
 }
 
-// TestPatternSelectivityDefaults: no statistics -> DEFAULT_MATCH_SEL, and
-// the WithSource twin reports it unreliable; a NULL pattern is strict.
+// TestPatternSelectivityDefaults: without statistics the pattern alone counts, a
+// prefix with DEFAULT_MATCH_SEL (the figures are those of PostgreSQL),
+// and the WithSource twin reports it unreliable; a
+// NULL pattern is strict.
 func TestPatternSelectivityDefaults(t *testing.T) {
 	bare := makeStatsTable(nil, []catalog.Column{{Name: "p_name", Type: catalog.Type{Name: "text"}, Ordinal: 0}})
-	got := clauseSelectivity(likeClause(parser.OpLike, "%green%"), &SeqScan{Table: bare})
-	if got != defaultMatchSelectivity {
-		t.Errorf("no-stats patternsel = %v, want default %v", got, defaultMatchSelectivity)
+	for _, tc := range []struct {
+		op      parser.OpCode
+		pattern string
+		want    float64
+	}{
+		{parser.OpLike, "%green%", 0.0016},
+		{parser.OpLike, "_a", 0.2},
+		{parser.OpLike, "g%", 0.005},
+		{parser.OpNotLike, "g%", 0.995},
+		{parser.OpRegexMatch, "green", 0.0016},
+		{parser.OpRegexMatch, "^g", 0.005},
+		{parser.OpRegexMatch, "^g[a-f]", 0.00125},
+		{parser.OpRegexMatch, "(a|b).$", 0.36},
+		{parser.OpRegexMatch, "^abc$", defaultEqSelectivity},
+	} {
+		if got := clauseSelectivity(likeClause(tc.op, tc.pattern), &SeqScan{Table: bare}); math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("%v %q: %v, want %v", tc.op, tc.pattern, got, tc.want)
+		}
 	}
 	est := clauseSelectivityWithSource(likeClause(parser.OpLike, "%green%"), &SeqScan{Table: bare})
 	if est.reliable {

@@ -835,7 +835,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			// bits 8 and 16.
 			result, err = evalConcat(left, right, x.Pos(), ctx, mode)
 		} else {
-			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
+			result, err = evalBinaryCollated(x.Op, left, right, x.Pos(), ctx, x.Collation)
 		}
 		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
 			result = jsonbScalarElement(x.Op, left, right)
@@ -1330,6 +1330,11 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 // SQL three-valued logic: NULL operand on most operators yields NULL;
 // AND/OR follow Kleene's rules.
 func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Datum, error) {
+	return evalBinaryCollated(op, left, right, pos, ctx, "")
+}
+
+// evalBinaryCollated is evalBinary with the input collation of a pattern match.
+func evalBinaryCollated(op parser.OpCode, left, right Datum, pos int, ctx *Context, collation string) (Datum, error) {
 	if op.IsBoolean() {
 		switch op {
 		case parser.OpAnd:
@@ -1561,7 +1566,11 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 			// bytea LIKE matches bytes, not characters (bytealike).
 			matched = matchSQLLikeBytes(ls, rs)
 		case op == parser.OpILike || op == parser.OpNotILike:
-			matched = matchSQLLike(strings.ToLower(ls), strings.ToLower(rs))
+			fold, err := lowerOf(collation, "ILIKE")
+			if err != nil {
+				return Datum{}, err
+			}
+			matched = matchSQLLike(fold(ls), fold(rs))
 		default:
 			matched = matchSQLLike(ls, rs)
 		}
@@ -1580,7 +1589,7 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		if op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch {
 			flags |= regex.ICase
 		}
-		matched, err := regexMatches(ctx, rs, ls, flags)
+		matched, err := regexMatches(ctx, collation, rs, ls, flags)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -9233,8 +9242,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// bundle stage S1b). Only a NON-empty list makes the result NULL.
 	// The subquery therefore must run even for NULL operands; the cost
 	// is bounded by the sublink result caches and, later, the S2 handles.
-	operandNull := operand.IsNull()
-
 	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
 		if ctx.lastInText != x {
 			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
@@ -9245,10 +9252,20 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			return ctx.lastInTextItems.probe(operand, x.Negated), nil
 		}
 	}
+	if x.Plan != nil && x.IsNonCorrelated && ctx != nil && ctx.subPlanStat(x).tooBig {
+		return inSubPlanRows(x, operand, slot, ctx)
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
+	return inValues(x, operand, values, itemBP, itemLit, litList, ctx)
+}
+
+// inValues compares operand with the values of IN, ANY or ALL. litList is set for a list
+// that is the same for all rows.
+func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64, itemLit []bool, litList *inListConst, ctx *Context) (Datum, error) {
+	operandNull := operand.IsNull()
 	opBP := declaredBpcharTypmod(x.Operand)
 	opLit := isUnknownOperand(x.Operand)
 	if operandNull {
@@ -9290,6 +9307,11 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if res, ok, err := recordInList(ctx, x, operand, values); ok || err != nil {
 		return res, err
 	}
+	if x.AnyOp == parser.OpNe && x.AllOp { // NOT IN
+		if res, served := litList.probeSet(operand, true, opBP, opLit); served {
+			return res, nil
+		}
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
 	// fails the comparison. M0122-0004.
@@ -9301,7 +9323,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9325,7 +9347,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9380,12 +9402,8 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// A literal list of nine or more items is probed through a hash set,
 	// as PG hashes such a ScalarArrayOp (M0122-0012 slice 50; TPC-DS Q8's
 	// 400 zip codes): exact for the pairings it serves, the loop otherwise.
-	if litList != nil && len(values) >= minHashedInListItems {
-		if h := litList.hashed(opBP, opLit); h.ok {
-			if res, served := h.probe(operand, x.Negated); served {
-				return res, nil
-			}
-		}
+	if res, served := litList.probeSet(operand, x.Negated, opBP, opLit); served {
+		return res, nil
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
 	for i, v := range values {
@@ -9452,15 +9470,11 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
-	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
+	next, done, err := sublinkRows(x, rowOp, leftElems, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
-	if err := op.Open(ctx); err != nil {
-		_ = op.Close()
-		return Datum{}, err
-	}
-	defer func() { _ = op.Close() }()
+	defer done()
 
 	// bpchar metadata per column (M0146): the operand element's declared
 	// type from the row constructor, the inner column's from the subplan
@@ -9481,14 +9495,13 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	records := recordPairs(ctx, rowOp.Elems, x.Plan)
 	sawNullRow := false
 	for {
-		innerSlot, err := op.Next()
+		rightRow, err := next()
 		if err == EOF {
 			break
 		}
 		if err != nil {
 			return Datum{}, err
 		}
-		rightRow := slotRow(innerSlot)
 		if len(rightRow) != nCols {
 			return Datum{}, &ExecError{
 				Code: "42601",
@@ -9657,11 +9670,33 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// intHash is the set of the items that are integers written as text.
+	intHash inListHash
 	// fraction is that of fractionElem.
 	fraction      string
 	fractionKnown bool
 	// text answers for a short list on a column of a text type.
 	text *inListText
+	// array is set for the one array of ANY or ALL that has the same value for many
+	// rows: a parameter or the result of an InitPlan. values are the elements of
+	// arrayText, its last value.
+	array     bool
+	arrayText string
+}
+
+// constantForScan reports whether e is a parameter or an InitPlan, perhaps with a cast.
+func constantForScan(e optimizer.Expr) bool {
+	switch x := e.(type) {
+	case *optimizer.ParamRef, *optimizer.ExecParamRef, *optimizer.OuterColumnRef:
+		return true
+	case *optimizer.ArraySubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.SubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.CastExpr:
+		return constantForScan(x.Operand)
+	}
+	return false
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -9681,12 +9716,43 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 	c := ctx.inListConsts[x]
 	if c == nil {
 		c = &inListConst{literal: inListIsLiteral(x)}
+		c.array = !c.literal && x.Quantified && !x.SplicedArray && len(x.List) == 1 && constantForScan(x.List[0])
 		if !c.literal {
 			if ctx.inListConsts == nil {
 				ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 			}
 			ctx.inListConsts[x] = c
 		}
+	}
+	if c.array {
+		e := x.List[0]
+		source := e
+		for cast, ok := source.(*optimizer.CastExpr); ok; cast, ok = source.(*optimizer.CastExpr) {
+			source = cast.Operand
+		}
+		v, err := evalExprSlot(source, slot, ctx)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if v.Kind == KindString && c.values != nil && c.arrayText == v.StringValue() {
+			return c.values, c.itemBP, c.itemLit, c, nil
+		}
+		c.values = nil
+		given := v
+		if source != e {
+			if v, err = evalExprSlot(e, slot, ctx); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+		v = v.MaterializeArena()
+		values, itemBP, itemLit := inListMetaOf(x, expandInArray(x, []Datum{v}, ctx))
+		if given.Kind == KindString && v.Kind == KindString && len(values) > 0 {
+			c.values, c.itemBP, c.itemLit = values, itemBP, itemLit
+			c.arrayText, c.coerced = given.MaterializeArena().StringValue(), nil
+			c.hash, c.intHash = inListHash{}, inListHash{}
+		}
+		// A set is made only when the array is used again.
+		return values, itemBP, itemLit, nil, nil
 	}
 	if !c.literal {
 		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
@@ -9760,6 +9826,12 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		itemBP, itemLit := subqueryInListMeta(x, len(values), ctx)
 		return values, itemBP, itemLit, nil
 	}
+	values, itemBP, itemLit := inListMetaOf(x, values)
+	return values, itemBP, itemLit, nil
+}
+
+// inListMetaOf adds the metadata to the items of a value list or an array.
+func inListMetaOf(x *optimizer.InExpr, values []Datum) ([]Datum, []int64, []bool) {
 	itemBP := make([]int64, len(values))
 	itemLit := make([]bool, len(values))
 	switch {
@@ -9788,7 +9860,7 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemLit[i] = lit
 		}
 	}
-	return values, itemBP, itemLit, nil
+	return values, itemBP, itemLit
 }
 
 func bpcharArray(e optimizer.Expr) bool {
@@ -9997,7 +10069,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			pop()
 			if cacheable {
-				ctx.subqCachePut(cacheKey, scoped, out)
+				ctx.keepInValues(x, stat, cacheKey, scoped, out)
 			}
 			return out, nil
 		}
@@ -10040,16 +10112,20 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		rawOut = append(rawOut, v)
 	}
-	// Expand array-literal elements: a KindString "{...}" in the list is treated
-	// as an array of individual text values, matching PostgreSQL's = ANY (array)
-	// semantics where the single operand is an array type.
+	return expandInArray(x, rawOut, ctx), nil
+}
+
+// expandInArray expands array-literal elements: a KindString "{...}" in the list is
+// treated as an array of individual text values, matching PostgreSQL's = ANY (array)
+// semantics where the single operand is an array type.
+func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 	if len(rawOut) == 1 {
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
 			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
 			if vector && s == "" {
-				return nil, nil
+				return nil
 			}
 			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
@@ -10071,11 +10147,11 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 					}
 					out[i] = NewStringDatum(el.Text)
 				}
-				return out, nil
+				return out
 			}
 		}
 	}
-	return rawOut, nil
+	return rawOut
 }
 
 // evalExistsExpr evaluates `[NOT] EXISTS (subquery)`. Opens
@@ -14334,8 +14410,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToUpper(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := upperOf(x.Collation, "upper() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "lower":
 		if len(x.Args) == 1 {
@@ -14349,8 +14428,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToLower(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := lowerOf(x.Collation, "lower() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "initcap":
 		if len(x.Args) == 1 {
@@ -14358,8 +14440,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
-			return NewStringDatum(initCap(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			out, err := initCap(x.Collation, bpcharArgAsText(x.Args[0], s.StringValue()))
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(out), nil
 		}
 	case "btrim":
 		// btrim(text [, chars]) — trim chars from both ends
@@ -17444,22 +17529,6 @@ func currtid2TIDCheck(relname string, tbl *catalog.Table, block uint32, offset u
 	return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 }
 
-// initCap returns s with the first letter of each word capitalized. M0097-0005.
-func initCap(s string) string {
-	words := strings.Fields(s)
-	for i, w := range words {
-		runes := []rune(w)
-		if len(runes) > 0 {
-			runes[0] = unicode.ToUpper(runes[0])
-			for j := 1; j < len(runes); j++ {
-				runes[j] = unicode.ToLower(runes[j])
-			}
-			words[i] = string(runes)
-		}
-	}
-	return strings.Join(words, " ")
-}
-
 // padLeft left-pads s to length n using the fill string. M0097-0005.
 // PG clamps a negative target length to 0 before any buffer sizing
 // (postgres/src/backend/utils/adt/varlena.c text_lpad), returning ''.
@@ -17814,7 +17883,7 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 					return NullDatum, err
 				}
 			}
-			return regexSubstring(ctx, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
+			return regexSubstring(ctx, x.Collation, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr second argument must be integer"}
 	}

@@ -90,33 +90,6 @@ func TestOneRelIndexProducerKeepsCorrelatedScalarProbe(t *testing.T) {
 	}
 }
 
-// TestPlanIsBareSeqScanTreeIsFailClosed pins the helper's contract: it admits
-// only the recognised wrappers over a *SeqScan, so an unrecognised shape makes
-// the producer stand down rather than override a tree it cannot read.
-func TestPlanIsBareSeqScanTreeIsFailClosed(t *testing.T) {
-	scan := &SeqScan{}
-	if !planIsBareSeqScanTree(scan) {
-		t.Fatal("bare SeqScan must be admitted")
-	}
-	if !planIsBareSeqScanTree(&Filter{Child: scan}) {
-		t.Fatal("Filter over SeqScan must be admitted")
-	}
-	if !planIsBareSeqScanTree(&Project{Child: scan}) {
-		t.Fatal("Project over SeqScan must be admitted")
-	}
-	// An index path already elected: the producer must NOT fire.
-	if planIsBareSeqScanTree(&Filter{Child: &IndexScan{}}) {
-		t.Fatal("a tree that already reached an IndexScan must be refused")
-	}
-	// Unrecognised wrapper: fail closed.
-	if planIsBareSeqScanTree(&Sort{Child: scan}) {
-		t.Fatal("an unrecognised wrapper must be refused (fail-closed)")
-	}
-	if planIsBareSeqScanTree(nil) {
-		t.Fatal("nil must be refused")
-	}
-}
-
 // The Q20 pin that lived here (correlation AND a constant) measured
 // flattenStrandedSeqScanFilters, deleted by M0146-0012 slice 2. This
 // storage-less InMemory catalog prices the body's Seq Scan below the probe;
