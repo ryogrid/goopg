@@ -6,17 +6,19 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/adt/array"
+	"github.com/goopg/goopg/internal/utils/mmgr"
 )
 
 // A composite value is stored as in PostgreSQL: a tuple with the header of one in a
 // table, whose first fields are the length, the typmod and the OID of the row type
 // (DatumTupleFields). Its attributes are found by their number. In memory it is the
-// text that record_out makes.
+// text that record_out makes, or a rowValue, from which that text is made on demand.
 
 // rowState is a composite type, or the row type of a relation, as the statement sees it.
 type rowState struct {
@@ -32,7 +34,7 @@ type rowDesc struct {
 	cols     []catalog.Column
 	info     []colTypeInfo
 	out      []outputFunc
-	visible  int // attributes that are not dropped
+	visible  []int // the attributes that are not dropped
 	rows     sync.Pool
 
 	checkOrder sync.Once
@@ -97,7 +99,7 @@ func rowDescOf(ctx *Context, rt *catalog.RowType) *rowDesc {
 			}
 			continue
 		}
-		d.visible++
+		d.visible = append(d.visible, i)
 		d.out[i] = outputFuncFor(ctx, a.Type)
 	}
 	return d
@@ -149,57 +151,167 @@ func (s *rowState) decode(t *catalog.Type, data []byte, st array.OutputStyle) (D
 		st.Elem = &array.ElemReader{Align: 8, Text: func(data []byte) (string, int, error) { return s.text(data, st) }}
 		return decodeArrayValuePGStyled(*t, data, st)
 	}
-	text, n, err := s.text(data, st)
+	v, n, err := s.read(data, st)
 	if err != nil {
 		return NullDatum, 0, err
 	}
-	return NewStringDatum(text), n, nil
+	v.stored = bytes.Clone(v.stored)
+	return v.datum(), n, nil
 }
 
 // text is record_out of the value at the start of data.
 func (s *rowState) text(data []byte, st array.OutputStyle) (string, int, error) {
+	v, n, err := s.read(data, st)
+	if err != nil {
+		return "", 0, err
+	}
+	text, err := v.out()
+	return text, n, err
+}
+
+// rowValue is a composite value that was read from a table or an index. Its text costs
+// more than reading the whole row of the table, and count(v) or (v).a do not need it.
+// It belongs to the goroutine that read it: others get the text (MaterializeArena).
+type rowValue struct {
+	state  *rowState
+	desc   *rowDesc
+	stored []byte // without the length
+	st     array.OutputStyle
+	text   string
+}
+
+// datum is a string for all that do not ask for rowValueOf. Its ArenaID makes
+// operators that keep a row copy it.
+func (v *rowValue) datum() Datum {
+	return Datum{Kind: KindString, ArenaID: mmgr.NoContextID, Buf: unsafe.Slice((*byte)(unsafe.Pointer(v)), unsafe.Sizeof(*v))}
+}
+
+func rowValueOf(d *Datum) *rowValue {
+	if d.ArenaID != mmgr.NoContextID {
+		return nil
+	}
+	return (*rowValue)(unsafe.Pointer(unsafe.SliceData(d.Buf)))
+}
+
+// rowValueText is (*rowValue).out, set at the start since that uses Datum.StringValue.
+var rowValueText func(*rowValue) (string, error)
+
+func init() { rowValueText = (*rowValue).out }
+
+// String panics if an attribute cannot be read. read has checked their sizes.
+func (v *rowValue) String() string {
+	if v.text == "" { // the shortest is ()
+		text, err := rowValueText(v)
+		if err != nil {
+			panic(fmt.Errorf("composite value of type %s: %w", v.state.typ.Name, err))
+		}
+		v.text = text
+	}
+	return v.text
+}
+
+// read checks the value at the start of data. The result aliases data.
+func (s *rowState) read(data []byte, st array.OutputStyle) (*rowValue, int, error) {
 	st.Elem = nil
 	p, n, err := decodePhysicalPGVarlena(data)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
-	v, err := parseRowImage(p)
+	r, err := parseRowImage(p)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	d := s.seen.Load()
-	if v.natts > len(d.cols) {
-		d = s.refresh()
-	}
-	if v.oid != d.oid {
-		return "", 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("a value of type %s has the type OID %d", s.typ.Name, v.oid)}
-	}
-	row, _ := d.rows.Get().(*Row)
-	if row == nil {
-		r := make(Row, len(d.cols))
-		row = &r
-	}
-	defer d.rows.Put(row)
-	if _, err := decodeRowRangeInfo(*row, d.cols, d.info, v.data, v.bitmap, v.natts, nil, st, 0, len(d.cols), 0); err != nil {
-		return "", 0, err
-	}
-	out := append(make([]byte, 0, 2*len(v.data)+16), '(')
-	first := true
-	for i := range d.cols {
-		if d.cols[i].Dropped {
-			continue
+	if r.natts > len(d.cols) {
+		if d = s.refresh(); r.natts > len(d.cols) {
+			return nil, 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("a value of type %s has %d attributes", s.typ.Name, r.natts)}
 		}
-		if !first {
+	}
+	if r.oid != d.oid {
+		return nil, 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("a value of type %s has the type OID %d", s.typ.Name, r.oid)}
+	}
+	w := attrWalk{rowImage: r}
+	for i := range r.natts {
+		if _, err := w.next(i, &d.info[i]); err != nil {
+			return nil, 0, err
+		}
+	}
+	return &rowValue{state: s, desc: d, stored: p, st: st}, n, nil
+}
+
+func (v *rowValue) out() (string, error) {
+	out := append(make([]byte, 0, 2*len(v.stored)), '(')
+	err := v.fields(func(n int, d Datum) error {
+		if n > 0 {
 			out = append(out, ',')
 		}
-		first = false
-		if (*row)[i].IsNull() {
-			continue
+		if !d.IsNull() {
+			start := len(out)
+			out = array.QuoteRecordField(v.desc.out[v.desc.visible[n]].append(out, d, &fieldStyle, v.state.ctx), start)
 		}
-		start := len(out)
-		out = array.QuoteRecordField(d.out[i].append(out, (*row)[i], &fieldStyle, s.ctx), start)
+		return nil
+	})
+	return string(append(out, ')')), err
+}
+
+// field is the attribute that is number n of those that are not dropped.
+func (v *rowValue) field(n int) (Datum, error) {
+	d := v.desc
+	if n < 0 || n >= len(d.visible) {
+		return NullDatum, nil
 	}
-	return string(append(out, ')')), n, nil
+	r, err := parseRowImage(v.stored)
+	if err != nil {
+		return NullDatum, err
+	}
+	i := d.visible[n]
+	w := attrWalk{rowImage: r}
+	for j := range min(i, r.natts) {
+		if _, err := w.next(j, &d.info[j]); err != nil {
+			return NullDatum, err
+		}
+	}
+	row := d.row()
+	defer d.rows.Put(row)
+	_, err = decodeRowRangeInfo(*row, d.cols, d.info, r.data, r.bitmap, r.natts, nil, v.st, i, i+1, w.off)
+	return (*row)[i], err
+}
+
+// isOf tells whether v can be stored as it is in a column of type t.
+func (v *rowValue) isOf(ctx *Context, t *catalog.Type) bool {
+	if t.Class != catalog.ClassComposite || t.IsArray {
+		return false
+	}
+	s := ctx.rowState(t)
+	return s != nil && s.seen.Load() == v.desc
+}
+
+// fields gives the attributes that are not dropped to f.
+func (v *rowValue) fields(f func(i int, d Datum) error) error {
+	r, err := parseRowImage(v.stored)
+	if err != nil {
+		return err
+	}
+	d := v.desc
+	row := d.row()
+	defer d.rows.Put(row)
+	if _, err := decodeRowRangeInfo(*row, d.cols, d.info, r.data, r.bitmap, r.natts, nil, v.st, 0, len(d.cols), 0); err != nil {
+		return err
+	}
+	for n, i := range d.visible {
+		if err := f(n, (*row)[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *rowDesc) row() *Row {
+	if row, _ := d.rows.Get().(*Row); row != nil {
+		return row
+	}
+	row := make(Row, len(d.cols))
+	return &row
 }
 
 func (s *rowState) elemOID() uint32 { return s.seen.Load().oid }
@@ -214,8 +326,8 @@ func (s *rowState) encode(text string, pos int) ([]byte, error) {
 	if err != nil {
 		return nil, malformedRecord(text, pos, capitalizeDetail(err.Error()))
 	}
-	if len(vals) > d.visible {
-		if d = s.refresh(); len(vals) > d.visible {
+	if len(vals) > len(d.visible) {
+		if d = s.refresh(); len(vals) > len(d.visible) {
 			return nil, malformedRecord(text, pos, "Too many columns.")
 		}
 	}
@@ -267,9 +379,16 @@ func encodeRowValue(ctx *Context, t *catalog.Type, d Datum, pos int) ([]byte, er
 	if d.Kind != KindString {
 		return nil, fmt.Errorf("expected a value of type %s, got kind %d", t.Name, d.Kind)
 	}
-	out, err := s.encode(d.StringValue(), pos)
-	if err != nil {
-		return nil, err
+	var out []byte
+	if v := rowValueOf(&d); v != nil && v.isOf(ctx, t) {
+		out = make([]byte, 4+len(v.stored))
+		binary.LittleEndian.PutUint32(out, uint32(len(out))<<2)
+		copy(out[4:], v.stored)
+	} else {
+		var err error
+		if out, err = s.encode(d.StringValue(), pos); err != nil {
+			return nil, err
+		}
 	}
 	if len(out)-3 <= 127 {
 		return varlenaBytes(out[4:]), nil

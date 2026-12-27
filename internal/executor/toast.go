@@ -324,6 +324,9 @@ func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bo
 			return nil, false, nil
 		}
 	default:
+		if v := rowValueOf(&d); v != nil && len(v.stored)+4 <= limit && v.isOf(ctx, &col.Type) {
+			return nil, false, nil
+		}
 		// The fields of a row can take more bytes than their text.
 		if d.Kind != KindString || len(d.StringValue()) <= limit/32 {
 			return nil, false, nil

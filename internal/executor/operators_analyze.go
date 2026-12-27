@@ -1329,6 +1329,9 @@ const analyzeWidthThreshold = 1024
 func datumVariablePayloadWidth(d Datum) int {
 	switch d.Kind {
 	case KindString, KindBytes, KindEnum:
+		if v := rowValueOf(&d); v != nil {
+			return len(v.String())
+		}
 		if d.ArenaID != 0 {
 			return int(uint32(d.Int & 0xFFFFFFFF))
 		}

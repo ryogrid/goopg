@@ -511,6 +511,17 @@ func recordKeyEncoder(ctx *Context, fields []catalog.Column) keyEncoder {
 		encs[i] = memberKeyEncoder(ctx, f.Type)
 	}
 	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
+		if v := rowValueOf(&d); v != nil && len(v.desc.visible) == len(encs) {
+			err := v.fields(func(i int, d Datum) (err error) {
+				if d.IsNull() {
+					buf = append(buf, recordKeyFieldNull)
+					return nil
+				}
+				buf, err = encs[i](ctx, append(buf, recordKeyFieldPresent), d)
+				return err
+			})
+			return append(buf, recordKeyEnd), err
+		}
 		vals, nulls, err := parseRecordText(d.StringValue())
 		if err != nil {
 			return nil, err
