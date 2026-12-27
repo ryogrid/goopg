@@ -49,7 +49,7 @@ var typeTables = randomTableSet{
 	tables: []randomTable{
 		{"a", "id int, k int, m mood, p pt, a int[], d small, w ver, s text",
 			`(1,0,'zz','(1,mm,a)','{1,2}',1,'(1,1)','a'),(2,1,'aa','(1,,)','{}',null,'(1,2)','zz'),(3,1,null,'(,,)','{NULL,3}',2,null,null),(4,2,'mm',null,null,2,'(2,)','b c'),` +
-				`(5,null,'zz','(2,aa,"b c")','{2}',3,'(,)','mm'),(6,3,'b c','(3,zz,"")','{1,2,3}',0,'(3,0)',''),(7,3,'mm','(1,mm,a)','{{1,2},{3,4}}',5,'(2,2)','a,b')`, "list (k)"},
+				`(5,null,'zz','(2,aa,"b c")','{2}',3,'(,)','mm'),(6,3,'b c','(3,zz,"")','{1,2,3}',0,'(3,0)',''),(7,3,'mm','(1,mm,a)','[2:3]={3,4}',5,'(2,2)','a,b')`, "list (k)"},
 		{"b", "id int, k int, m mood, p pt, a text[], ms mood[], w ver",
 			`(1,1,'zz','(1,mm,a)','{a,b}','{zz,aa}','(1,3)'),(2,1,'mm','(1,mm,)','{NULL}','{}',null),(3,2,null,null,null,null,'(2,2)'),(4,null,'aa','(,aa,zz)','{"a,b",""}','{NULL,mm}','(,1)'),` +
 				`(5,4,'b c','(2,"b c","a""b")','{}','{"b c"}','(5,)'),(12,0,'aa','(,,)','{a}','{aa,zz}','(1,1)')`, "list (m)"},
