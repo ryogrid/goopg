@@ -170,7 +170,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 		}
 		lq, rq := l.Table, r.Table
 		if (lq == x.qual && rq == y.qual) || (lq == y.qual && rq == x.qual) {
-			if col, ok := cat.LookupColumn(x.tbl, l.Column); ok {
+			if col, ok := cat.LookupColumn(x.tbl, l.Column); ok && !ownEquality(cat, col.Type.Name, col.Type.Name) {
 				cols = append(cols, col.Name)
 			}
 		}

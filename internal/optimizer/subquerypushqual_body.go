@@ -102,7 +102,7 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, ps 
 		if a, b, ok := columnEquality(c); ok {
 			l, okL := resolveQualColumn(a, items)
 			r, okR := resolveQualColumn(b, items)
-			if okL && okR {
+			if okL && okR && !ownEquality(cat, items[l.item].typeOf(l.column, cat), items[r.item].typeOf(r.column, cat)) {
 				equate(l, r, t, right)
 			}
 		}
@@ -137,7 +137,7 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, ps 
 			for _, name := range j.Using {
 				right := slices.Index(items[at].names, name)
 				left, ok := resolveQualColumn(parser.NewColumnRef(0, []string{name}), items[first:at])
-				if ok && right >= 0 {
+				if ok && right >= 0 && !ownEquality(cat, items[first+left.item].typeOf(left.column, cat), items[at].typeOf(right, cat)) {
 					left.item += first
 					equate(left, itemColumn{at, right}, j.Type, at)
 				}
@@ -151,11 +151,16 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, ps 
 	withValues := map[parser.Expr]parser.Expr{} // what stays has the same parameters
 	for _, c := range conds {
 		cond, values := withoutValueSublinks(c.expr, st)
-		if col, value, ok := columnIsValue(cond); ok && c.right < 0 {
-			start, ok := resolveQualColumn(col, items)
-			if !ok || items[start.item].nullable {
+		col, value, isValue := columnIsValue(cond)
+		var start itemColumn
+		if isValue && c.right < 0 {
+			var ok bool
+			if start, ok = resolveQualColumn(col, items); !ok || items[start.item].nullable {
 				continue
 			}
+			isValue = !ownEqualityTo(cat, items[start.item].typeOf(start.column, cat), value)
+		}
+		if isValue && c.right < 0 {
 			members := []itemColumn{start}
 			for i := 0; i < len(members); i++ {
 				for _, e := range eqs {
