@@ -13,3 +13,8 @@ select id from b where (array_remove(ss, 'q') || s) is null order by 1;
 select id from b where array_length(string_to_array('a,b', ',') || s, 1) = 3 order by 1;
 select current_schemas(false) || 'x'::name, array_to_json(ss || s), to_jsonb(array_remove(ss, 'z') || s) from b order by id;
 explain (verbose, costs off) select string_to_array('a,b', ',') || s, string_to_array('a,b', ',') from b;
+create table b2(id int, n int, ns int[]); insert into b2 values (1, null, '{1}'), (2, 2, null), (3, 3, '{3,4}');
+select array_append(ns, 1) || 2.5 from b2 order by id;
+select array_append(ns, 2.5) || n from b2 order by id;
+select array_append(ns, 2.5) || 1.5 from b2 order by id;
+select array_append(ns, 2.5), array_prepend(0.5, ns), array_cat(ns, '{1.5}'::numeric[]), array_remove(ns, 3.0), array_replace(ns, 3, 3.5), array_position(ns, 3.0) from b2 order by id;
