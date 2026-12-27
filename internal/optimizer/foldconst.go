@@ -1359,7 +1359,7 @@ func tryFoldFuncCall(x *FuncCall) Expr {
 	if !ok {
 		return nil
 	}
-	ret := catalog.OIDToTypeName(retOID)
+	ret := builtinTypeName(retOID)
 	switch ret {
 	case "int2", "int4", "int8", "numeric", "bool", "text", "varchar":
 	default:

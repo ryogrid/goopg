@@ -5,6 +5,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // ExprResultType resolves the STATIC result type of a resolved planner Expr —
@@ -76,6 +77,9 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 	case *StringConst:
 		// PG types a bare string literal UNKNOWN and lets coercion settle it;
 		// once it reaches an index expression it has been resolved to text.
+		if !x.IsUntyped() {
+			return x.Type, true // the value of a folded call
+		}
 		return catalog.Type{Name: "text"}, true
 	case *BooleanConst:
 		return catalog.Type{Name: "bool"}, true
@@ -110,9 +114,63 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 	case *BinaryOp:
 		return binaryOpResultType(x)
 	case *FuncCall:
+		if t, ok := arrayCallResultType(x); ok {
+			return t, true
+		}
 		return funcCallResultType(x)
+	case *ArraySubqueryExpr:
+		if x.Plan == nil {
+			return catalog.Type{}, false
+		}
+		out := x.Plan.Output()
+		if len(out) == 0 || out[0].Type.Name == "" || out[0].Type.Name == UnknownTypeName {
+			return catalog.Type{}, false
+		}
+		return arrayOf(out[0].Type), true
 	}
 	return catalog.Type{}, false
+}
+
+// arrayOf is the type of an array of t; one of arrays is of the same type.
+func arrayOf(t catalog.Type) catalog.Type {
+	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), IsArray: true}
+}
+
+// arrayCallResultType is enforce_generic_type_consistency for a call of a built-in
+// function that returns an array, if all functions of the name and the number of
+// arguments return the same type. `||` needs it: beside an array, a value is an element.
+func arrayCallResultType(x *FuncCall) (catalog.Type, bool) {
+	if x.ReturnType != "" || x.Star || x.Variadic {
+		return catalog.Type{}, false
+	}
+	elem, poly, decides := parsefunc.BuiltinArrayResult(x.Name, len(x.Args))
+	if name := builtinTypeName(elem); name != "" {
+		return catalog.Type{Name: name, IsArray: true}, true
+	}
+	if !poly {
+		return catalog.Type{}, false
+	}
+	common := ""
+	for i, a := range decides {
+		if !a || isUntypedLiteral(x.Args[i]) {
+			continue
+		}
+		t, ok := ExprResultType(x.Args[i])
+		if !ok {
+			return catalog.Type{}, false
+		}
+		name := commonTypeCanonical(strings.TrimSuffix(t.Name, "[]"))
+		if common != "" && name != common {
+			if name, ok = setOpCommonTypeName(common, name); !ok {
+				return catalog.Type{}, false
+			}
+		}
+		common = name
+	}
+	if common == "" {
+		return catalog.Type{}, false
+	}
+	return catalog.Type{Name: common, IsArray: true}, true
 }
 
 // caseExprResultType takes the type of the first branch that resolves. PG
@@ -177,7 +235,7 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 				entry, ok = catalog.LookupOperatorForNode(x.Op.String(), textForVarchar(lOID), textForVarchar(rOID))
 			}
 			if ok {
-				if name := catalog.OIDToTypeName(entry.ResultType); name != "" {
+				if name := builtinTypeName(entry.ResultType); name != "" {
 					return catalog.Type{Name: name}, true
 				}
 			}
@@ -299,11 +357,20 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	if !ok {
 		return catalog.Type{}, false
 	}
-	name := catalog.OIDToTypeName(retOID)
+	name := builtinTypeName(retOID)
 	if name == "" {
 		return catalog.Type{}, false
 	}
 	return catalog.Type{Name: name}, true
+}
+
+// builtinTypeName is catalog.OIDToTypeName, but "" for a type that it does not know:
+// that gives text, also for an array of text.
+func builtinTypeName(oid uint32) string {
+	if name := catalog.OIDToTypeName(oid); name != "text" || oid == catalog.OIDText {
+		return name
+	}
+	return ""
 }
 
 // textForVarchar is the type that a function or operator without a variant for
