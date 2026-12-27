@@ -1,0 +1,572 @@
+do $$ declare n text[]; m int[]; i int; begin
+ for n in values ('{a, b}'), ('{c,  d}') loop raise notice '%', n; end loop;
+ for n in select '{a, b}' loop raise notice '%', n; end loop;
+ for n in select '{a, b}'::varchar loop raise notice '%', n; end loop;
+ for m in select '{1, 2}' loop raise notice '% %', m, m[2]; end loop;
+ for i in values ('3') loop raise notice '%', i; end loop;
+ select '{x, y}' into n; raise notice '%', n;
+ execute 'select ''{x, y}''' into n; raise notice '%', n;
+ n := '{u, v}'; raise notice '%', n;
+end $$;
+NOTICE:  {a,b}
+NOTICE:  {c,d}
+NOTICE:  {a,b}
+NOTICE:  {a,b}
+NOTICE:  {1,2} 2
+NOTICE:  3
+NOTICE:  {x,y}
+NOTICE:  {x,y}
+NOTICE:  {u,v}
+DO
+do $$ declare i int; begin for i in values ('x') loop raise notice '%', i; end loop; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+do $$ declare m int[]; begin for m in values ('x') loop raise notice '%', m; end loop; end $$;
+ERROR:  malformed array literal: "x"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+do $$ declare j json; begin for j in values ('x') loop raise notice '%', j; end loop; end $$;
+ERROR:  invalid input syntax for type json
+DETAIL:  Token "x" is invalid.
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+do $$ declare j jsonb; d date; begin for j in values ('{"b":1, "a":2}') loop raise notice '%', j; end loop; for d in values ('20200101') loop raise notice '%', d; end loop; end $$;
+NOTICE:  {"a": 2, "b": 1}
+NOTICE:  2020-01-01
+DO
+do $$ declare n text[]; begin n := '{u, v}'; raise notice '%', n; end $$;
+NOTICE:  {u,v}
+DO
+do $$ declare n text[] := '{u, v}'; begin raise notice '%', n; end $$;
+NOTICE:  {u,v}
+DO
+do $$ declare n text := '{u, v}'; m text[]; begin m := n; raise notice '%', m; end $$;
+NOTICE:  {u,v}
+DO
+do $$ declare m int[]; begin m := '{1, x}'; raise notice '%', m; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: m := '{1, x}'
+             ^
+QUERY:  m := '{1, x}'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare m int[]; begin m := array[1.6, 2]; raise notice '%', m; end $$;
+NOTICE:  {2,2}
+DO
+do $$ declare m int[]; begin m := array['1', '2']; raise notice '%', m; end $$;
+NOTICE:  {1,2}
+DO
+do $$ declare m json; begin m := '{"a":  1}'; raise notice '%', m; m := 'x'; end $$;
+NOTICE:  {"a":  1}
+ERROR:  invalid input syntax for type json
+LINE 1: m := 'x'
+             ^
+DETAIL:  Token "x" is invalid.
+QUERY:  m := 'x'
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare m jsonb; begin m := '{"a":  1}'; raise notice '%', m; m := 'x'; end $$;
+NOTICE:  {"a": 1}
+ERROR:  invalid input syntax for type json
+LINE 1: m := 'x'
+             ^
+DETAIL:  Token "x" is invalid.
+QUERY:  m := 'x'
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function inline_code_block line 1 at assignment
+create function f1(a int[]) returns text language plpgsql as $$ begin return a::text; end $$;
+CREATE FUNCTION
+select f1('{1, 2}');
+  f1   
+-------
+ {1,2}
+(1 row)
+
+create function f2() returns int[] language plpgsql as $$ begin return '{1, 2}'; end $$;
+CREATE FUNCTION
+select f2(), f2()::text;
+  f2   |  f2   
+-------+-------
+ {1,2} | {1,2}
+(1 row)
+
+create function f3() returns setof int[] language plpgsql as $$ begin return next '{1, 2}'; return query select '{3, 4}'::int[]; end $$;
+CREATE FUNCTION
+select * from f3();
+  f3   
+-------
+ {1,2}
+ {3,4}
+(2 rows)
+
+do $$ declare m int[]; begin m := null; raise notice '%', m; end $$;
+NOTICE:  <NULL>
+DO
+do $$ declare p point; begin p := '1, 2'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  (1,2)
+ERROR:  invalid input syntax for type point: "x"
+LINE 1: p := 'x'
+             ^
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p inet; begin p := '1.2.3.4/32'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  1.2.3.4
+ERROR:  invalid input syntax for type inet: "x"
+LINE 1: p := 'x'
+             ^
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p uuid; begin p := 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+ERROR:  invalid input syntax for type uuid: "x"
+LINE 1: p := 'x'
+             ^
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p int4range; begin p := '[1, 5]'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  [1,6)
+ERROR:  malformed range literal: "x"
+LINE 1: p := 'x'
+             ^
+DETAIL:  Missing left parenthesis or bracket.
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p tsvector; begin p := 'b a b'; raise notice '%', p; end $$;
+NOTICE:  'a' 'b'
+DO
+do $$ declare p bit(3); begin p := '101'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  101
+ERROR:  bit string length 0 does not match type bit(3)
+CONTEXT:  PL/pgSQL assignment "p := 'x'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p interval; begin p := '1 mon 40 days'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  1 mon 40 days
+ERROR:  invalid input syntax for type interval: "x"
+LINE 1: p := 'x'
+             ^
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p oid; begin p := '12'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  12
+ERROR:  invalid input syntax for type oid: "x"
+LINE 1: p := 'x'
+             ^
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p regclass; begin p := 'pg_class'; raise notice '%', p; p := 'x'; end $$;
+NOTICE:  pg_class
+ERROR:  relation "x" does not exist
+LINE 1: p := 'x'
+             ^
+QUERY:  p := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare i int; begin i := 'x'; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: i := 'x'
+             ^
+QUERY:  i := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare i int; t text := 'x'; begin i := t; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare i date := 'x'; begin end $$;
+ERROR:  invalid input syntax for type date: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+do $$ declare i int4range; begin select 'x' into i; end $$;
+ERROR:  malformed range literal: "x"
+DETAIL:  Missing left parenthesis or bracket.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare i int; begin select 'x' into i; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare i int; begin select 'x'::text into i; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare i int; begin execute 'select ''x''' into i; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ declare i time; begin i := '1:2'; raise notice '%', i; i := '25:77'; end $$;
+NOTICE:  01:02:00
+ERROR:  date/time field value out of range: "25:77"
+LINE 1: i := '25:77'
+             ^
+QUERY:  i := '25:77'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare i timetz; begin i := '1:2+3'; raise notice '%', i; i := 'x'; end $$;
+NOTICE:  01:02:00+03
+ERROR:  invalid input syntax for type time with time zone: "x"
+LINE 1: i := 'x'
+             ^
+QUERY:  i := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare i time(1); begin i := '1:2:3.456'; raise notice '%', i; end $$;
+NOTICE:  01:02:03.5
+DO
+do $$ declare i time; begin select '1:2' into i; raise notice '%', i; i := 'x'::text; end $$;
+NOTICE:  01:02:00
+ERROR:  invalid input syntax for type time: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+create function g1() returns int language plpgsql as $$ begin return 'x'; end $$; select g1();
+CREATE FUNCTION
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function g1() while casting return value to function's return type
+create function g2() returns jsonb language plpgsql as $$ begin return 'x'; end $$; select g2();
+CREATE FUNCTION
+ERROR:  invalid input syntax for type json
+DETAIL:  Token "x" is invalid.
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function g2() while casting return value to function's return type
+create function g3() returns uuid language plpgsql as $$ begin return 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'; end $$; select g3();
+CREATE FUNCTION
+                  g3                  
+--------------------------------------
+ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+(1 row)
+
+create function g4(t text) returns jsonb language plpgsql as $$ begin return t; end $$; select g4('{"b":1,"a":2}'); select g4('x');
+CREATE FUNCTION
+        g4        
+------------------
+ {"a": 2, "b": 1}
+(1 row)
+
+ERROR:  invalid input syntax for type json
+DETAIL:  Token "x" is invalid.
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function g4(text) while casting return value to function's return type
+create function g5(t text) returns setof int[] language plpgsql as $$ begin return next t; return next '{3, 4}'; end $$; select g5('{1, 2}'); select g5('x');
+CREATE FUNCTION
+  g5   
+-------
+ {1,2}
+ {3,4}
+(2 rows)
+
+ERROR:  malformed array literal: "x"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function g5(text) line 1 at RETURN NEXT
+do $$ declare j json := '{"b":1,  "a":2}'; b jsonb; begin b := j; raise notice '%', b; j := b; raise notice '%', j; b := j::text; raise notice '%', b; select j into b; raise notice '%', b; end $$;
+NOTICE:  {"a": 2, "b": 1}
+NOTICE:  {"a": 2, "b": 1}
+NOTICE:  {"a": 2, "b": 1}
+NOTICE:  {"a": 2, "b": 1}
+DO
+do $$ declare c cidr := '10.0.0.0/8'; i inet; begin i := c; raise notice '%', i; c := '10.0.0.1/8'; end $$;
+NOTICE:  10.0.0.0/8
+ERROR:  invalid cidr value: "10.0.0.1/8"
+LINE 1: c := '10.0.0.1/8'
+             ^
+DETAIL:  Value has bits set to right of mask.
+QUERY:  c := '10.0.0.1/8'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c cidr; i inet := '10.0.0.1/8'; begin c := i; raise notice '%', c; end $$;
+NOTICE:  10.0.0.0/8
+DO
+do $$ declare b bytea := 'abc'; begin raise notice '%', b; b := '\x4142'; raise notice '%', b; b := '\x4'; end $$;
+NOTICE:  \x616263
+NOTICE:  \x4142
+ERROR:  invalid hexadecimal data: odd number of digits
+LINE 1: b := '\x4'
+             ^
+QUERY:  b := '\x4'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b varbit := '101'; c bit(2) := '11'; begin raise notice '% %', b, c; c := '1'; end $$;
+NOTICE:  101 11
+ERROR:  bit string length 1 does not match type bit(2)
+CONTEXT:  PL/pgSQL assignment "c := '1'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b varbit(2); begin b := '101'; end $$;
+ERROR:  bit string too long for type bit varying(2)
+CONTEXT:  PL/pgSQL assignment "b := '101'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b box := '1,2,3,4'; l line := '{1,2,3}'; p path := '1,2,3,4'; c circle := '1,2,3'; g polygon := '1,2,3,4'; s lseg := '1,2,3,4'; begin raise notice '% % % % % %', b, l, p, c, g, s; end $$;
+NOTICE:  (3,4),(1,2) {1,2,3} ((1,2),(3,4)) <(1,2),3> ((1,2),(3,4)) [(1,2),(3,4)]
+DO
+do $$ declare b macaddr := '08002b010203'; c macaddr8 := '08002b0102030405'; begin raise notice '% %', b, c; b := 'x'; end $$;
+NOTICE:  08:00:2b:01:02:03 08:00:2b:01:02:03:04:05
+ERROR:  invalid input syntax for type macaddr: "x"
+LINE 1: b := 'x'
+             ^
+QUERY:  b := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b money := '1'; begin raise notice '%', b; b := 'x'; end $$;
+NOTICE:  $1.00
+ERROR:  invalid input syntax for type money: "x"
+LINE 1: b := 'x'
+             ^
+QUERY:  b := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b pg_lsn := '0/00ab'; c tid := '(0,1)'; x xid := '12'; begin raise notice '% % %', b, c, x; b := 'x'; end $$;
+NOTICE:  0/AB (0,1) 12
+ERROR:  invalid input syntax for type pg_lsn: "x"
+LINE 1: b := 'x'
+             ^
+QUERY:  b := 'x'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b tsquery := 'a&b'; begin raise notice '%', b; b := 'a &'; end $$;
+NOTICE:  'a' & 'b'
+ERROR:  no operand in tsquery: "a &"
+LINE 1: b := 'a &'
+             ^
+QUERY:  b := 'a &'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b int2vector := '1  2'; c oidvector := '1  2'; begin raise notice '% %', b, c; end $$;
+NOTICE:  1 2 1 2
+DO
+do $$ declare a int[]; t text; begin a[1] := '3'; a[2:3] := '{4, 5}'; raise notice '%', a; t := a; raise notice '%', t; a[2:3] := '{4, x}'; end $$;
+NOTICE:  {3,4,5}
+NOTICE:  {3,4,5}
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: a[2:3] := '{4, x}'
+                  ^
+QUERY:  a[2:3] := '{4, x}'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+create type pc as (j jsonb, a int[], p point, u uuid);
+CREATE TYPE
+do $$ declare c pc; begin c.j := '{"b":1,"a":2}'; c.a := '{1, 2}'; c.p := '1,2'; c.u := 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'; raise notice '%', c; c := row('{"b":1,"a":2}', '{1, 2}', '1,2', 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'); raise notice '%', c; select '{"b":1,"a":2}', '{1, 2}' into c; raise notice '%', c; c.j := 'x'; end $$;
+NOTICE:  ("{""a"": 2, ""b"": 1}","{1,2}","(1,2)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11)
+NOTICE:  ("{""a"": 2, ""b"": 1}","{1,2}","(1,2)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11)
+NOTICE:  ("{""a"": 2, ""b"": 1}","{1,2}",,)
+ERROR:  invalid input syntax for type json
+LINE 1: c.j := 'x'
+               ^
+DETAIL:  Token "x" is invalid.
+QUERY:  c.j := 'x'
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function inline_code_block line 1 at assignment
+create table pt(j jsonb, a int[], p point);
+CREATE TABLE
+create function ptt() returns trigger language plpgsql as $$ begin new.j := '{"b":1,"a":2}'; new.a := '{1, 2}'; select '3, 4' into new.p; return new; end $$;
+CREATE FUNCTION
+create trigger ptt before insert on pt for each row execute function ptt(); insert into pt values(null,null,null) returning *;
+CREATE TRIGGER
+        j         |   a   |   p   
+------------------+-------+-------
+ {"a": 2, "b": 1} | {1,2} | (3,4)
+(1 row)
+
+INSERT 0 1
+do $$ declare r pt; begin for r in select '{"b":1,"a":2}', '{1, 2}' loop raise notice '%', r; end loop; end $$;
+NOTICE:  ("{""a"": 2, ""b"": 1}","{1,2}",)
+DO
+do $$ declare x jsonb; begin foreach x in array array['{"b":1,"a":2}'] loop raise notice '%', x; end loop; end $$;
+NOTICE:  {"a": 2, "b": 1}
+DO
+create function po(out a int[], out b jsonb) language plpgsql as $$ begin a := '{1, 2}'; b := '{"b":1,"a":2}'; end $$; select * from po(); do $$ declare t text; u text; j jsonb; begin select * from po() into t, u; raise notice '% %', t, u; j := u; raise notice '%', j; end $$;
+CREATE FUNCTION
+   a   |        b         
+-------+------------------
+ {1,2} | {"a": 2, "b": 1}
+(1 row)
+
+NOTICE:  {1,2} {"a": 2, "b": 1}
+NOTICE:  {"a": 2, "b": 1}
+DO
+do $$ declare c cursor(k jsonb) for select k; j jsonb; begin open c('{"b":1,"a":2}'); fetch c into j; raise notice '%', j; end $$;
+NOTICE:  {"a": 2, "b": 1}
+DO
+do $$ declare a text[] := array['a','b']; b varchar(1)[]; begin b := '{abc}'; raise notice '%', b; end $$;
+ERROR:  value too long for type character varying(1)
+CONTEXT:  PL/pgSQL assignment "b := '{abc}'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b char(3)[]; begin b := '{a, b}'; raise notice '%', b; end $$;
+NOTICE:  {"a  ","b  "}
+DO
+do $$ declare r refcursor := 'abc'; n name := 'x'; begin raise notice '% %', r, n; end $$;
+NOTICE:  abc x
+DO
+do $$ declare i int[] := '{}'; begin i := i || 3; i := i || '{4, 5}'; raise notice '%', i; i := coalesce(null, '{7, 8}'); raise notice '%', i; i := case when true then '{7, 8}' end; raise notice '%', i; i := case when true then '{x}'::text end;  end $$;
+NOTICE:  {3,4,5}
+NOTICE:  {7,8}
+NOTICE:  {7,8}
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare j jsonb; begin j := (select '{"b":1,"a":2}'); raise notice '%', j; j := (select '{"b":1,"a":2}'::text); raise notice '%', j; end $$;
+NOTICE:  {"a": 2, "b": 1}
+NOTICE:  {"a": 2, "b": 1}
+DO
+do $$ declare p point; begin p := (select 'x'); end $$;
+ERROR:  invalid input syntax for type point: "x"
+CONTEXT:  PL/pgSQL assignment "p := (select 'x')"
+PL/pgSQL function inline_code_block line 1 at assignment
+create function pd(a int[] default '{1, 2}') returns int[] language plpgsql as $$ begin return a; end $$; select pd();
+CREATE FUNCTION
+  pd   
+-------
+ {1,2}
+(1 row)
+
+do $$ declare x jsonb := '{"a":[1,2]}'; begin x := x->'a'; raise notice '%', x; x := x->>0; raise notice '%', x; x['b'] := '3'; end $$;
+NOTICE:  [1, 2]
+NOTICE:  1
+ERROR:  cannot replace existing key
+DETAIL:  The path assumes key is a composite object, but it is a scalar value.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare o regtype := 'int4'; t regproc := 'now'; begin raise notice '% %', o, t; end $$;
+NOTICE:  integer now
+DO
+do $$ declare o "char" := 'abc'; begin raise notice '%', o; end $$;
+NOTICE:  a
+DO
+do $$ declare b bit := '1'; begin raise notice '%', b; b := '10'; end $$;
+NOTICE:  1
+ERROR:  bit string length 2 does not match type bit(1)
+CONTEXT:  PL/pgSQL assignment "b := '10'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b bit(3); begin select '1' into b; end $$;
+ERROR:  bit string length 1 does not match type bit(3)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare b varbit(3); begin b := B'10101'; end $$;
+ERROR:  bit string too long for type bit varying(3)
+CONTEXT:  PL/pgSQL assignment "b := B'10101'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b bit(3) := B'101'; c varbit; i int; begin c := b; i := b; raise notice '% %', c, i; c := 'x1f'; raise notice '%', c; end $$;
+NOTICE:  101 101
+NOTICE:  00011111
+DO
+do $$ declare m int8 := 1; a macaddr := '08:00:2b:01:02:03'; b macaddr8; p point := '1,2'; x box; l lseg := '1,2,3,4'; begin b := a; raise notice '%', b; x := p; raise notice '%', x; p := l; end $$;
+NOTICE:  08:00:2b:ff:fe:01:02:03
+NOTICE:  (1,2),(1,2)
+ERROR:  invalid input syntax for type point: "[(1,2),(3,4)]"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[] := '{1,2}'; b text[]; c numeric(4,1)[]; begin b := a; c := a; raise notice '% %', b, c; a := b; raise notice '%', a; b := '{x}'; a := b; end $$;
+NOTICE:  {1,2} {1.0,2.0}
+NOTICE:  {1,2}
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[] := '{1,2}'; j jsonb; begin j := a; end $$;
+ERROR:  invalid input syntax for type json
+DETAIL:  Expected string or "}", but found "1".
+CONTEXT:  JSON data, line 1: {1...
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare j jsonb := '{"a":[1, 2]}'; a int[]; begin a := j->'a'; end $$;
+ERROR:  malformed array literal: "[1, 2]"
+DETAIL:  Missing "]" after array dimensions.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare j jsonb := '"x"'; t text; begin t := j; raise notice '%', t; j := 5; raise notice '%', j; j := true; raise notice '%', j; j := 'x'::name; end $$;
+NOTICE:  "x"
+NOTICE:  5
+ERROR:  invalid input syntax for type json
+DETAIL:  Token "t" is invalid.
+CONTEXT:  JSON data, line 1: t
+PL/pgSQL assignment "j := true"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare u uuid; begin u := 5; end $$;
+ERROR:  invalid input syntax for type uuid: "5"
+CONTEXT:  PL/pgSQL assignment "u := 5"
+PL/pgSQL function inline_code_block line 1 at assignment
+create domain dj as jsonb check (value ? 'a'); create domain da as int[] check (array_length(value, 1) < 3);
+CREATE DOMAIN
+CREATE DOMAIN
+do $$ declare d dj; e da; begin d := '{"b":1,"a":2}'; e := '{1, 2}'; raise notice '% %', d, e; e := '{1,2,3}'; end $$;
+NOTICE:  {"a": 2, "b": 1} {1,2}
+ERROR:  value for domain da violates check constraint "da_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare d dj; begin d := '{"b":1}'; end $$;
+ERROR:  value for domain dj violates check constraint "dj_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare d dj; j text := '{"b":1,"a":2}'; begin select j into d; raise notice '%', d; d := 'x'; end $$;
+NOTICE:  {"a": 2, "b": 1}
+ERROR:  invalid input syntax for type json
+LINE 1: d := 'x'
+             ^
+DETAIL:  Token "x" is invalid.
+QUERY:  d := 'x'
+CONTEXT:  JSON data, line 1: x
+PL/pgSQL function inline_code_block line 1 at assignment
+create type ee as enum('p','q'); do $$ declare a ee[]; e ee; t text := '{p, q}'; begin a := t; raise notice '%', a; a := '{p, z}'; end $$;
+CREATE TYPE
+NOTICE:  {p,q}
+ERROR:  invalid input value for enum ee: "z"
+LINE 1: a := '{p, z}'
+             ^
+QUERY:  a := '{p, z}'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[] := '{1,2}'; j jsonb := '{"a":1}'; p point := '(1,2)'; u uuid := 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'; n inet := '1.2.3.4'; begin
+raise notice '% % % %', a = '{1, 2}', a || '{4, 5}', '{4, 5}' || a, a @> '{ 1 }';
+raise notice '% % %', j = '{"a":  1}', j || '{"b":  1}', j @> '{ "a":1 }';
+raise notice '% % %', u = 'A0EEBC999C0B4EF8BB6D6BB9BD380A11', n = '1.2.3.4/32', p ~= '1,2';
+raise notice '% %', coalesce(a, '{ 1 }'), a in ('{1, 2}', '{ 3 }');
+end $$;
+NOTICE:  t {1,2,4,5} {4,5,1,2} t
+NOTICE:  t {"a": 1, "b": 1} t
+NOTICE:  t t t
+NOTICE:  {1,2} t
+DO
+do $$ declare a int[] := '{1,2}'; begin raise notice '%', a = '{x}'; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: a = '{x}'
+            ^
+QUERY:  a = '{x}'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare a int[] := '{1,2}'; begin raise notice '%', a || '{x}'; end $$;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: a || '{x}'
+             ^
+QUERY:  a || '{x}'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare b varbit := B'101'; d date := '2020-01-01'; t time := '1:00'; begin raise notice '% % %', b = '101', d = '20200101', t = '01:00:00'; end $$;
+NOTICE:  t t t
+DO
+create table tt(a int, b jsonb, c int[]); insert into tt values (1, '{"x":1}', '{1}');
+CREATE TABLE
+INSERT 0 1
+do $$ declare r tt; q tt%rowtype; j jsonb; a int[]; x record; begin select * into r from tt; q := r; r.b := '{"y": 1, "x":2}'; r.c := r.c || 7; raise notice '% %', r, q; j := r; end $$;
+NOTICE:  (1,"{""x"": 2, ""y"": 1}","{1,7}") (1,"{""x"": 1}",{1})
+ERROR:  invalid input syntax for type json
+DETAIL:  Token "(" is invalid.
+CONTEXT:  JSON data, line 1: (...
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x record; a int[]; begin select '{1, 2}'::text as p, '{"b":1}'::jsonb as q into x; a := x.p; raise notice '% %', a, x; x.p := '{9, 9}'; raise notice '%', x; end $$;
+NOTICE:  {1,2} ("{1, 2}","{""b"": 1}")
+NOTICE:  ("{9, 9}","{""b"": 1}")
+DO
+create function vf(variadic a text[]) returns text[] language plpgsql as $$ declare r text[]; begin r := a; r[1] := 'a b'; return r; end $$; select vf('x','y');
+CREATE FUNCTION
+    vf     
+-----------
+ {"a b",y}
+(1 row)
+
+do $$ declare n numrange; m nummultirange; begin n := '[1.0, 2)'; raise notice '%', n; m := '{[1, 2), [2,3)}'; raise notice '%', m; m := n; raise notice '%', m; end $$;
+NOTICE:  [1.0,2)
+NOTICE:  {[1,3)}
+ERROR:  malformed multirange literal: "[1.0,2)"
+DETAIL:  Missing left brace.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c "char"; n name; begin c := 'abc'; n := 'abc'; raise notice '% %', c, n; end $$;
+NOTICE:  a abc
+DO
+do $$ declare v tsvector := 'a b'; q tsquery := 'a & b'; begin raise notice '%', v @@ q; v := to_tsvector('simple', 'x y'); raise notice '%', v; v := v || '''z'''; raise notice '%', v; end $$;
+NOTICE:  t
+NOTICE:  'x':1 'y':2
+NOTICE:  'x':1 'y':2 'z'
+DO
+do $$ declare b bytea := '\xff00'; t text; begin raise notice '% %', b, length(b); b := b || '\x01'; raise notice '%', b; t := b; raise notice '%', t; b := t; raise notice '%', b; b := 'a\\b'; raise notice '%', b; end $$;
+NOTICE:  \xff00 2
+NOTICE:  \xff0001
+NOTICE:  \xff0001
+NOTICE:  \xff0001
+NOTICE:  \x615c62
+DO
+set bytea_output = escape; do $$ declare b bytea := '\xff41'; t text; c bytea; begin raise notice '%', b; t := b; raise notice '%', t; c := b; raise notice '%', c = '\xff41'; b := t; raise notice '%', b = '\xff41'; end $$; reset bytea_output;
+SET
+NOTICE:  \377A
+NOTICE:  \377A
+NOTICE:  t
+NOTICE:  t
+DO
+RESET
+do $$ declare a bytea[] := array['\x01'::bytea]; begin a := a || '\x02'::bytea; raise notice '%', a; end $$;
+NOTICE:  {"\\x01","\\x02"}
+DO
+set datestyle = 'german'; do $$ declare d date := '2020-01-02'; a date[]; r daterange; begin a := array[d]; raise notice '% %', d, a; r := '[2020-01-02,2020-02-03)'; raise notice '%', r; select a into a; raise notice '%', a; end $$; reset datestyle;
+SET
+NOTICE:  02.01.2020 {02.01.2020}
+NOTICE:  [02.01.2020,03.02.2020)
+NOTICE:  {02.01.2020}
+DO
+RESET
+set intervalstyle='iso_8601'; do $$ declare i interval := '1 day'; a interval[] := '{1 day}'; begin raise notice '% %', i, a; end $$;
+SET
+NOTICE:  P1D {P1D}
+DO
