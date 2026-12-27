@@ -3775,7 +3775,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			}
 			args = append(args, pa)
 		}
-		if frame.cat != nil && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") && catalog.BuiltinProcReturnsSet(x.Name.Name) {
+		if frame.cat != nil && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") &&
+			(catalog.BuiltinProcReturnsSet(x.Name.Name) || optimizer.IsBuiltinSRF(x.Name.Name)) { // or one record, which only a plan has
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: setInScalarContext})
 		}
 		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}

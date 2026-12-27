@@ -14114,13 +14114,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NewStringDatum(""), nil
 	// pg_*_is_visible(oid) → bool. Relations, types, functions and
 	// statistics objects follow namespace.c's *IsVisible rule
-	// (pg_is_visible.go, M0149-0001h1a32); the operator / opclass /
-	// opfamily / conversion / text-search kinds still answer true.
+	// (pg_is_visible.go, M0149-0001h1a32); only operators still answer true.
 	case "pg_function_is_visible", "pg_table_is_visible", "pg_type_is_visible",
 		"pg_operator_is_visible", "pg_opfamily_is_visible", "pg_opclass_is_visible",
 		"pg_conversion_is_visible", "pg_aggregate_is_visible", "pg_ts_parser_is_visible",
 		"pg_ts_dict_is_visible", "pg_ts_template_is_visible", "pg_ts_config_is_visible",
-		"pg_statistics_obj_is_visible":
+		"pg_statistics_obj_is_visible", "pg_collation_is_visible":
 		if len(x.Args) == 1 {
 			arg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
@@ -16858,9 +16857,22 @@ case "pg_char_to_encoding":
 			}
 			vals[i] = v
 		}
-		desc, ok := describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		desc, ok := "", false
+		if vals[0].Int != describeClassRelation || vals[1].Int >= catalog.FirstNormalObjectId || vals[2].Int != 0 {
+			desc, ok = describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		}
 		if !ok {
-			return NullDatum, nil
+			c := objectClasses[uint32(vals[0].Int)]
+			if c == nil {
+				return NullDatum, unsupportedObjectClass(uint32(vals[0].Int))
+			}
+			if c.oid == describeClassRelation && vals[2].Int != 0 {
+				return NullDatum, nil
+			}
+			var err error
+			if desc, ok, err = c.describe(ctx, uint32(vals[1].Int)); err != nil || !ok {
+				return NullDatum, err
+			}
 		}
 		return NewStringDatum(desc), nil
 	case "pg_get_userbyid":

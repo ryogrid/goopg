@@ -7115,16 +7115,6 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
 			return &IntegerConst{pos: pos, Value: n}
 		}
-	case "oidvector":
-		// Sort numerically by first (or only) OID; display as text (like PG oidvector).
-		// For single-element oidvectors, parse to IntegerConst for numeric sort.
-		// Multi-element ("20 23") falls back to StringConst (text sort).
-		parts := strings.Fields(value)
-		if len(parts) == 1 {
-			if n, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
-				return &IntegerConst{pos: pos, Value: n}
-			}
-		}
 	case "bool", "boolean":
 		switch value {
 		case "t", "true", "TRUE", "yes", "on", "1":
@@ -8252,12 +8242,12 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					return nil, err
 				}
 			}
+			if err := coerceSetFuncArgs(cat, r.Name, args, fc.Pos()); err != nil {
+				return nil, err
+			}
 			if IsPopulateRecordFunc(r.Name) {
-				err := coerceSetFuncArgs(cat, r.Name, args, fc.Pos())
-				if err == nil {
-					args, err = populateRecordArgs(cat, r.Name, args)
-				}
-				if err != nil {
+				var err error
+				if args, err = populateRecordArgs(cat, r.Name, args); err != nil {
 					return nil, err
 				}
 				r = populateRecordRoutine(r.Name, args)
