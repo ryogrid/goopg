@@ -143,7 +143,7 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	} else {
 		members = append([]*catalog.Table{tbl}, im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
 	}
-	if len(members) == 1 && tbl.ForeignServerName != "" && !planStateOf(cat).schemaOnlyPlan() {
+	if len(members) == 1 && tbl.ForeignServerName != "" && !planStateOf(cat).withoutWrappers() {
 		return nil
 	}
 	return members

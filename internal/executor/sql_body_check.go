@@ -80,9 +80,15 @@ func analysisError(ctx *Context, stmt parser.Stmt) *ExecError {
 	return ee
 }
 
+// planForAnalysis plans stmt for the errors of its analysis. It takes neither the values of
+// parameters nor the scan settings of now into account, which the analysis does not know.
+func planForAnalysis(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
+	return planNestedIn(ctx, stmt, func() catalog.Catalog { return optimizer.WithoutWrappers(ctxPlanCatalog(ctx)) })
+}
+
 // analyze plans stmt. The plan is nil also after an error that is none of the analysis.
 func analyze(ctx *Context, stmt parser.Stmt) (optimizer.Node, *ExecError) {
-	node, err := planNested(ctx, stmt)
+	node, err := planForAnalysis(ctx, stmt)
 	if err == nil {
 		return node, nil
 	}
@@ -103,7 +109,7 @@ func checkRule(ctx *Context, tbl *catalog.Table, s *parser.CreateRuleStmt, actio
 		}
 		if !whole {
 			// A set is refused for the clause.
-			_, err := planNested(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: parser.NewIntegerConst(0, 1)}}, Where: where})
+			_, err := planForAnalysis(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: parser.NewIntegerConst(0, 1)}}, Where: where})
 			var set *ExecError
 			if optimizer.IsAnalysisError(err) && errors.As(planErrorAsExec(err), &set) {
 				return set
