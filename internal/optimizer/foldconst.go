@@ -786,10 +786,12 @@ func tryFoldBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 	// used to catch these too — `WHERE hundred = 3 OR NULL` folded to
 	// `One-Time Filter: false` and returned no rows (M0148-0001c3a2).
 	if op == parser.OpAnd || op == parser.OpOr {
-		_, lNull := l.(*NullConst)
-		_, rNull := r.(*NullConst)
+		lNull, rNull := isNullConstExpr(l), isNullConstExpr(r)
 		if lNull != rNull {
 			return nil
+		}
+		if lNull {
+			return &NullConst{pos: pos, Type: catalog.Type{Name: "bool"}}
 		}
 	}
 
