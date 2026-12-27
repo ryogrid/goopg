@@ -480,6 +480,17 @@ func flattenFunctionConfigOps(ctx *Context, pos int, ops []parser.FunctionConfig
 				return nil, execErrorFromGUCError(0, perr)
 			}
 		}
+		if value != nil && IsXactSetting(name) {
+			if name != "transaction_read_only" {
+				if _, err := setXactSetting(ctx, name, *value); err != nil {
+					return nil, err
+				}
+			}
+			return nil, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("parameter \"%s\" cannot be set locally in functions", name)}
+		}
+		if op.Reset && IsXactSetting(name) {
+			return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("parameter \"%s\" cannot be reset", name)}
+		}
 		op.Name = name
 	}
 	return out, nil

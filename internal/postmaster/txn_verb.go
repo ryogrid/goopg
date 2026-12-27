@@ -82,6 +82,16 @@ func noTransactionInProgressNotice() []libpq.ErrorField {
 	}
 }
 
+// nestedBegin is BEGIN in a transaction block: a warning, but the modes count.
+func nestedBegin(ctx *executor.Context, n *optimizer.Transaction) txnVerbOutcome {
+	ctx.AddWarningWithHint(string(errcodes.ActiveSQLTransaction), "there is already a transaction in progress", "")
+	out := txnVerbOutcome{Handled: true, Tag: beginTag(n)}
+	if err := ctx.ChangeXactModes(n); err != nil {
+		out.Err = &txnVerbError{Code: execErrCode(err), Msg: execErrMsg(err)}
+	}
+	return out
+}
+
 // setLocalOutsideBlockNotice is WarnNoTransactionBlock's 25P01 WARNING for a
 // SET LOCAL statement issued outside a transaction block.
 func setLocalOutsideBlockNotice() []libpq.ErrorField {
@@ -194,8 +204,7 @@ func failExplicitBlock(connTx *connTxState) {
 }
 
 // verbWarnFields renders the state machine's Warn flag as the NoticeResponse
-// field set the extended protocol carries on extendedQueryResult. Nil when
-// the outcome carries no warning.
+// the extended Execute path emits before CommandComplete.
 func verbWarnFields(out txnVerbOutcome) []libpq.ErrorField {
 	if !out.Warn {
 		return nil
@@ -274,8 +283,8 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 	ctx.Tx = connTx.Tx()
 	modes := ctx.XactModes()
 	if connTx.IsFailed() && connTx.Session().SavepointDepth() == 0 {
-		// The abort has put the characteristics back (AtEOXact_GUC).
-		modes = ctx.DefaultXactModes()
+		// The abort has put back what SET TRANSACTION changed (AtEOXact_GUC).
+		modes = ctx.InitialXactModes()
 	}
 	out := s.applyVerb(ctx, connTx, txNode, autoCommitPtr)
 	if out.Err != nil {
@@ -292,6 +301,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 	ctx.Tx, ctx.Snap, ctx.Session = tx, s.cfg.TxnMgr.FreshSnapshot(), connTx.Session()
 	ctx.UseCommandIDs(connTx.Session())
 	ctx.SetXactModes(modes)
+	ctx.KeepInitialXactModes()
 	if ctx.BeginLocalTransaction != nil {
 		ctx.BeginLocalTransaction()
 	}
@@ -305,6 +315,9 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *optimizer.Transaction, autoCommitPtr *bool) txnVerbOutcome {
 	switch txNode.Verb {
 	case optimizer.TxBegin:
+		if connTx != nil && connTx.InExplicit() {
+			return nestedBegin(ctx, txNode)
+		}
 		if connTx != nil && !connTx.InExplicit() && autoCommitPtr != nil {
 			// StartTransaction's XactReadOnly, then the BEGIN's own READ
 			// ONLY / READ WRITE item; READ WRITE is refused during recovery
@@ -392,13 +405,13 @@ func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *o
 			// GetSafeSnapshot deferral of a SERIALIZABLE READ ONLY DEFERRABLE
 			// transaction. M0118-0001 (read-only-anomaly-3).
 			modes := ctx.XactModes()
-			modes.ReadOnly, modes.Deferrable = readOnly, modes.Deferrable || txNode.Deferrable
+			modes.ReadOnly, modes.Deferrable = readOnly, txNode.Deferrable || modes.Deferrable && !txNode.NotDeferrable
 			ctx.SetXactModes(modes)
 			if ctx.BeginLocalTransaction != nil {
 				ctx.BeginLocalTransaction()
 			}
 		}
-		return txnVerbOutcome{Handled: true, Tag: transactionTag(txNode.Verb)}
+		return txnVerbOutcome{Handled: true, Tag: beginTag(txNode)}
 	case optimizer.TxCommit:
 		if connTx != nil && connTx.InExplicit() {
 			// COMMIT in a failed transaction → PostgreSQL semantics: issue

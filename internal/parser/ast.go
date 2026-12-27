@@ -55,7 +55,9 @@ type BeginStmt struct {
 	// transaction it requests the GetSafeSnapshot deferral (predicate.c): the
 	// transaction waits for a safe snapshot instead of risking a 40001 abort.
 	// M0118-0001 (read-only-anomaly-3).
-	Deferrable bool
+	Deferrable    bool
+	NotDeferrable bool // NOT DEFERRABLE, against default_transaction_deferrable
+	Start         bool // START TRANSACTION, which has a command tag of its own
 }
 
 func (s *BeginStmt) Pos() int  { return s.pos }

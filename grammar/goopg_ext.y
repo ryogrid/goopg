@@ -812,7 +812,7 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
-				b.ReadWrite = m.rwSet && !m.ro
+				b.ReadWrite, b.NotDeferrable = m.rwSet && !m.ro, m.defSet && !m.def
 				$$ = b
 			}
 	| START TRANSACTION begin_pos opt_tx_modes
@@ -820,7 +820,8 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
-				b.ReadWrite = m.rwSet && !m.ro
+				b.ReadWrite, b.NotDeferrable = m.rwSet && !m.ro, m.defSet && !m.def
+				b.Start = true
 				$$ = b
 			}
 

@@ -674,6 +674,9 @@ type subxactMark struct {
 	trigEvents []DeferredTriggerEvent
 	allMode    int8
 	deferral   map[constraintKey]bool
+	// readOnly comes back at the end of the subtransaction, also at a commit
+	// (prevXactReadOnly).
+	readOnly, readOnlySet bool
 }
 
 func (s *BasicSession) markSubxact() subxactMark {
@@ -685,6 +688,8 @@ func (s *BasicSession) markSubxact() subxactMark {
 		trigEvents: slices.Clip(s.deferredTrigEvents),
 		allMode:    s.constraintsAllMode,
 		deferral:   maps.Clone(s.constraintDeferral),
+
+		readOnly: s.modes.readOnly, readOnlySet: s.modes.readOnlySet,
 	}
 }
 
@@ -694,6 +699,7 @@ func (s *BasicSession) abortSubxactsFrom(idx int) []*transam.SubTransactionState
 	aborted := s.subxactStack.AbortFrom(idx)
 	m := s.subxactMarks[idx]
 	s.subxactMarks = s.subxactMarks[:idx]
+	s.modes.readOnly, s.modes.readOnlySet = m.readOnly, m.readOnlySet
 	s.deferredFKChecks, s.deferredUniqChecks = m.fkChecks, m.uniqChecks
 	s.deferredExclChecks, s.deferredTrigEvents = m.exclChecks, m.trigEvents
 	s.constraintsAllMode, s.constraintDeferral = m.allMode, m.deferral
@@ -718,6 +724,7 @@ func (s *BasicSession) FindSavepoint(name string) (int, error) {
 // not that of a later sibling savepoint at the same depth. M0149-0105.
 func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	s.subxactStack.ReleaseFrom(idx)
+	s.modes.readOnly, s.modes.readOnlySet = s.subxactMarks[idx].readOnly, s.subxactMarks[idx].readOnlySet
 	s.subxactMarks = s.subxactMarks[:idx]
 	depth := s.SavepointDepth()
 	for i := range s.savepointUndos {

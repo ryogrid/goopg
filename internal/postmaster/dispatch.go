@@ -3155,11 +3155,11 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// this arm only renders the outcome as simple-query wire frames.
 	if txNode, ok := node.(*optimizer.Transaction); ok {
 		if out := s.applyTransactionVerb(ctx, connTx, txNode, &own.open); out.Handled {
-			if out.Err != nil {
-				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
-			}
 			for _, fields := range executorNoticeFrames(ctx) {
 				_ = w.WriteNoticeResponse(fields)
+			}
+			if out.Err != nil {
+				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
 			}
 			if out.Warn {
 				_ = w.WriteNoticeResponse(noTransactionInProgressNotice())
@@ -3343,7 +3343,7 @@ func commandTagFor(node optimizer.Node, op executor.Operator, rowCount int64) st
 		// RowsAffected to the body. M0146-0081.
 		return commandTagFor(n.Body, op, rowCount)
 	case *optimizer.Transaction:
-		return transactionTag(n.Verb)
+		return beginTag(n)
 	case *optimizer.Utility:
 		return utilityTag(n.Stmt)
 	case *optimizer.Checkpoint:
@@ -3359,6 +3359,13 @@ func commandTagFor(node optimizer.Node, op executor.Operator, rowCount int64) st
 	// Read-shaped: SELECT N. Catches Project/Sort/Limit/Filter/Aggregate/
 	// Join/SeqScan/IndexScan/Values root nodes.
 	return fmt.Sprintf("SELECT %d", rowCount)
+}
+
+func beginTag(n *optimizer.Transaction) string {
+	if n.Start {
+		return "START TRANSACTION"
+	}
+	return transactionTag(n.Verb)
 }
 
 func transactionTag(v optimizer.TransactionVerb) string {
