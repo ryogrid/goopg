@@ -84,6 +84,7 @@ const (
 	outputFloat
 	outputGeometric
 	outputBpchar
+	outputInet
 	outputDate
 	outputTimestamp
 	outputTimestampTZ
@@ -133,6 +134,8 @@ func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 		f.kind, f.needs = outputGeometric, needFloatDigits
 	case "char", "bpchar", "character":
 		f.kind = outputBpchar
+	case "inet":
+		f.kind = outputInet
 	case "date":
 		f.kind, f.needs = outputDate, needDateStyle
 	case "timestamp", "timestamp without time zone":
@@ -296,13 +299,15 @@ func exprText(ctx *Context, e optimizer.Expr, d Datum) string {
 }
 
 // castText is the cast of a value to text. It is not the output function for bool
-// (booltext) and char(n) (rtrim1).
+// (booltext), char(n) (rtrim1) and inet (network_show, always with the netmask).
 func castText(ctx *Context, typ catalog.Type, d Datum) string {
 	switch f := outputFuncFor(ctx, typ); {
 	case d.Kind == KindBool:
 		return strconv.FormatBool(d.BoolValue())
 	case f.kind == outputBpchar && d.Kind == KindString:
 		return bcTrimRight(d.StringValue())
+	case f.kind == outputInet && d.Kind == KindString:
+		return networkShow(d.StringValue())
 	}
 	return OutputText(ctx, typ, d)
 }
@@ -325,6 +330,8 @@ func typedCastText(ctx *Context, typ catalog.Type, d Datum) (string, bool) {
 		return "", false
 	case d.Kind == KindBool:
 		return strconv.FormatBool(d.BoolValue()), true
+	case f.kind == outputInet && d.Kind == KindString:
+		return networkShow(d.StringValue()), true
 	}
 	st := outputStyleFor(ctx, f.needs)
 	var buf [64]byte

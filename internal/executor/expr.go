@@ -647,6 +647,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil {
 			return Datum{}, err
 		}
+		if x.TargetType == "text" && x.SourceType == "bpchar" && v.Kind == KindString && x.Elem == nil && x.Assigned == nil && x.Typmod == 0 {
+			return trimStringDatum(v), nil // rtrim1, without the search for the cast
+		}
 		out, err := evalCastValue(ctx, x, v)
 		if lit, ok := x.Operand.(*optimizer.StringConst); ok && err != nil {
 			// What the input function of an array or a row type finds is reported
@@ -825,7 +828,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			mode = op.mode
 			left, right = op.operands(ctx, x, left, right)
 		}
-		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		if !mode.isArray() { // an element keeps its padding
+			left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		}
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
 			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		var result Datum
@@ -3932,9 +3937,7 @@ func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "bpchar":
-		return NewStringDatum(strings.TrimRight(elem, " ")), true
-	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
+	case "text", "varchar", "character varying", "name", "char", "bpchar", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -5310,8 +5313,13 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		}
 	}
-	if d.Kind == KindString && isBpcharTypeName(sourceType) && isTextTargetTypeName(targetType) {
-		return NewStringDatum(bcTrimRight(d.StringValue())), nil
+	if d.Kind == KindString && isBpcharTypeName(sourceType) {
+		switch s := d.StringValue(); {
+		case isTextTargetTypeName(targetType):
+			return NewStringDatum(bcTrimRight(s)), nil
+		case targetType == "name": // bpchar_name
+			return evalCast(NewStringDatum(bcTrimRight(s)), targetType, pos, ctx)
+		}
 	}
 	if targetType == "bytea" && d.Kind == KindInt {
 		switch byteaIntSourceWidth(sourceType) {
@@ -8665,9 +8673,31 @@ func evalMakeDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || dArg.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(int(yArg.Int), time.Month(mArg.Int), int(dArg.Int), 0, 0, 0, 0, time.UTC)
-	return NewTimeDatum(t), nil
+	// make_date (date.c): a negative year is BC. The messages have the year that
+	// ValidateDate made of it.
+	year, mon, day := yArg.Int, mArg.Int, dArg.Int
+	bad := func(what string) (Datum, error) {
+		return Datum{}, &ExecError{Code: "22008", Message: fmt.Sprintf("%s out of range: %d-%02d-%02d", what, year, mon, day)}
+	}
+	if year == 0 || year == math.MinInt32 {
+		return bad("date field value")
+	}
+	if year < 0 {
+		year++
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > int64(time.Date(int(year), time.Month(mon)+1, 0, 0, 0, 0, 0, time.UTC).Day()) {
+		return bad("date field value")
+	}
+	if days := time.Date(int(year), time.Month(mon), int(day), 0, 0, 0, 0, time.UTC).Unix()/86400 - pgEpochUnixDays; days >= int64(pgDateMinDay) && days < int64(pgDateEndDay) {
+		if d, ok := newDateDatumFromPGDays(int32(days)); ok {
+			return d, nil
+		}
+	}
+	return bad("date")
 }
+
+// pgEpochUnixDays is 2000-01-01, the day 0 of a date, in days since 1970.
+const pgEpochUnixDays = 10957
 
 // evalMakeTimestamp implements make_timestamp/make_timestamptz(y,m,d,h,min,sec).
 // M0097-0004.
@@ -8738,8 +8768,7 @@ func makeTimestampWall(year, month, day, hour, min int, sec float64) (time.Time,
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("date field value out of range: %d-%02d-%02d", year, month, day)}
 	}
-	if hour < 0 || hour > 24 || min < 0 || min >= 60 || sec < 0 || sec > 60 ||
-		(hour == 24 && (min > 0 || sec > 0)) {
+	if timeFieldsOverflow(int64(hour), int64(min), sec) {
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", hour, min, pgFormatG02(sec))}
 	}
@@ -8770,8 +8799,22 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || s.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), int(s.Int), 0, time.UTC)
-	return NewTimeDatum(t), nil
+	sec, _ := datumToFloat64(s)
+	if timeFieldsOverflow(h.Int, m.Int, sec) {
+		return Datum{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", h.Int, m.Int, pgFormatG02(sec))}
+	}
+	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), 0, 0, time.UTC)
+	return NewTimeDatum(t.Add(time.Duration(math.RoundToEven(sec*1e6)) * time.Microsecond)), nil
+}
+
+// timeFieldsOverflow is float_time_overflows (date.c).
+func timeFieldsOverflow(hour, min int64, sec float64) bool {
+	if hour < 0 || hour > 24 || min < 0 || min >= 60 || math.IsNaN(sec) {
+		return true
+	}
+	sec = math.RoundToEven(sec * 1e6)
+	return sec < 0 || sec > 60e6 || (hour*60+min)*60e6+int64(sec) > 86400e6
 }
 
 // evalIsFinite implements isfinite(date/timestamp/timestamptz/interval),
@@ -11271,13 +11314,23 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		// field; typmod stays 0 and normalises to the bare-char default 1.
 		name = n.Type
 	case *optimizer.FuncCall:
-		// coalesce/greatest/least/nullif take the first argument's type
-		// (planner.exprType), so octet_length(coalesce(charcol, '')) still sees
-		// the declared width.
 		switch strings.ToLower(n.Name) {
-		case "coalesce", "greatest", "least", "nullif":
+		case "coalesce", "greatest", "least":
+			t, ok := optimizer.ExprResultType(n)
+			if !ok || !bpcharCatalogType(t) {
+				return 0
+			}
+			if len(t.Args) > 0 {
+				return t.Args[0]
+			}
+			return 1 // the arguments have different lengths: no blanks are added
+		case "nullif":
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
+			}
+		case optimizer.FieldSelectFuncName:
+			if n.ReturnType == "bpchar" {
+				return 1
 			}
 		case "array_subscript":
 			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
@@ -16291,6 +16344,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 	case "greatest":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -16303,7 +16357,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp > 0 {
 				best = v
 			}
@@ -16311,6 +16369,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return best, nil
 	case "least":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -16323,7 +16382,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp < 0 {
 				best = v
 			}
@@ -19354,7 +19417,14 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		return d, err
 	}
 	if !v.IsNull() && isStringTargetType(castTargetType) {
-		if text, ok := typedCastText(ctx, castSourceType(x, v), v); ok {
+		from := castSourceType(x, v)
+		if from.Name == "inet" && castTargetType == "name" {
+			from.Name = "cidr" // no cast function: CoerceViaIO
+		}
+		if castTargetType == "name" && v.Kind == KindString && isTextTypeName(from.Name) && !from.IsArray && !bpcharCatalogType(from) {
+			return evalNameCast(v.StringValue()), nil // evalCast takes '{a"b}' for an array
+		}
+		if text, ok := typedCastText(ctx, from, v); ok {
 			v = NewStringDatum(text)
 			if castTargetType == "text" {
 				return v, nil
@@ -20983,6 +21053,18 @@ func isBpcharTypeName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// evalNameCast is text_name: a text of at most NAMEDATALEN - 1 bytes.
+func evalNameCast(s string) Datum {
+	if len(s) < 64 {
+		return NewStringDatum(s)
+	}
+	n := 63
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return NewStringDatum(s[:n])
 }
 
 // isTextTargetTypeName reports whether name is a target the bpchar cast strips

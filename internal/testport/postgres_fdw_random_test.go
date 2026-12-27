@@ -19,9 +19,20 @@ import (
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
+type randomTable struct{ name, columns, rows, parts string }
+
+// randomTableSet is what a test of random statements works on.
+type randomTableSet struct {
+	before    []string // on both servers, for the tables
+	path      string   // more of search_path
+	tables    []randomTable
+	views     []string
+	statement func(*choices) (stmts, settings []string)
+}
+
 // The tables of TestPort_PostgresFdwRandomQueries: with NULLs and duplicates.
 // Only id is unique.
-var randomTables = []struct{ name, columns, rows, parts string }{
+var randomTables = []randomTable{
 	{"a", "id int, k int, v int, s text",
 		"(1,0,1,'a'),(2,1,null,'b'),(3,1,2,null),(4,2,2,'c'),(5,null,3,'a'),(6,3,null,null),(7,3,3,'ab'),(8,4,0,''),(9,null,null,'b'),(10,2,2,'c')",
 		"list (k)"},
@@ -39,6 +50,7 @@ var randomTables = []struct{ name, columns, rows, parts string }{
 // randomPartitions are the bounds of a partition and which rows it has.
 var randomPartitions = map[string][][2]string{
 	"list (k)":   {{"for values in (0, 1)", "k in (0, 1)"}, {"for values in (2, 3)", "k in (2, 3)"}, {"default", "k is null or k > 3"}},
+	"list (m)":   {{"for values in ('zz', 'mm')", "m in ('zz'::mood, 'mm'::mood)"}, {"for values in ('aa', null)", "m is null or m = 'aa'::mood"}, {"default", "m = 'b c'::mood"}},
 	"range (id)": {{"for values from (minvalue) to (4)", "id < 4"}, {"for values from (4) to (maxvalue)", "id >= 4"}},
 }
 
@@ -61,18 +73,19 @@ func randomKindSettings(kind string, settings []string) []string {
 
 // randomSetup has the statements for the reference server ref and for goopg, g,
 // which can be the same.
-func randomSetup(ref, g *tapnode.Node) (onRef, onGoopg []string) {
+func randomSetup(ref, g *tapnode.Node, set randomTableSet) (onRef, onGoopg []string) {
 	onRef = []string{"create schema l", "create schema r"}
 	onGoopg = []string{"create extension postgres_fdw",
 		fmt.Sprintf("create server remote foreign data wrapper postgres_fdw options (dbname 'postgres', host '%s', port '%s')", ref.Host(), ref.Port()),
 		fmt.Sprintf("create user mapping for current_user server remote options (user '%s', password_required 'false')", ref.User()),
 		"create schema f", "create schema p", "create schema q"}
+	onRef = append(slices.Clone(set.before), onRef...)
 	local := []*[]string{&onRef}
 	if ref != g {
-		onGoopg = append(onGoopg, "create schema l")
+		onGoopg = append(slices.Clone(set.before), append(onGoopg, "create schema l")...)
 		local = append(local, &onGoopg)
 	}
-	for _, t := range randomTables {
+	for _, t := range set.tables {
 		for _, l := range local {
 			*l = append(*l, "create table l."+t.name+" ("+t.columns+")", "insert into l."+t.name+" values "+t.rows, "analyze l."+t.name)
 		}
@@ -88,7 +101,9 @@ func randomSetup(ref, g *tapnode.Node) (onRef, onGoopg []string) {
 		}
 		onGoopg = append(onGoopg, "insert into q."+t.name+" values "+t.rows, "analyze q."+t.name)
 	}
-	views := func(schema string) []string { return append([]string{"set search_path = " + schema}, baseViewSQL...) }
+	views := func(schema string) []string {
+		return append([]string{"set search_path = " + schema + set.path}, set.views...)
+	}
 	onRef = append(onRef, views("l")...)
 	for _, kind := range append(slices.Clone(randomKinds), "q") {
 		if kind == "l" && ref == g {
@@ -169,6 +184,7 @@ func randomRun(conn *sql.Conn, schema string, stmts, settings []string) (a rando
 
 // randomRunner compares statements.
 type randomRunner struct {
+	randomTableSet
 	t      *testing.T
 	gDB    *sql.DB
 	ref, g *sql.Conn
@@ -180,11 +196,11 @@ var randomDigits = regexp.MustCompile(`"[^"]*"|[0-9]+`)
 // difference says how the answer for one kind of tables is not that of the
 // reference: "" if they agree or if the reference refuses the statement as well.
 func (r *randomRunner) difference(kind string, stmts, settings []string) (class, detail string) {
-	want, err := randomRun(r.ref, "l", stmts, nil)
+	want, err := randomRun(r.ref, "l"+r.path, stmts, nil)
 	if err != nil {
 		r.t.Fatalf("%s: %v\n%s", r.name, err, strings.Join(stmts, ";\n"))
 	}
-	got, err := randomRun(r.g, kind, stmts, randomKindSettings(kind, settings))
+	got, err := randomRun(r.g, kind+r.path, stmts, randomKindSettings(kind, settings))
 	if err != nil {
 		r.g.Close()
 		if r.g, err = r.gDB.Conn(context.Background()); err != nil {
@@ -209,7 +225,7 @@ func (r *randomRunner) difference(kind string, stmts, settings []string) (class,
 func (r *randomRunner) plan(kind string, stmts, settings []string) string {
 	ctx := context.Background()
 	defer r.g.ExecContext(ctx, "rollback")
-	for _, s := range slices.Concat([]string{"begin", "set local search_path = " + kind}, randomKindSettings(kind, settings), stmts[:len(stmts)-1]) {
+	for _, s := range slices.Concat([]string{"begin", "set local search_path = " + kind + r.path}, randomKindSettings(kind, settings), stmts[:len(stmts)-1]) {
 		if _, err := r.g.ExecContext(ctx, s); err != nil {
 			return ""
 		}
@@ -231,7 +247,7 @@ func (r *randomRunner) smallest(kind, class string, made []int) []int {
 	stop := time.Now().Add(30 * time.Second)
 	try := func(replay []int) ([]int, bool) {
 		c := &choices{replay: replay}
-		stmts, settings := randomStatement(c)
+		stmts, settings := r.statement(c)
 		if len(c.made) > len(made) && !slices.Contains(replay, 0) {
 			return nil, false
 		}
@@ -275,24 +291,29 @@ var foundSeeds = []randomSeed{
 // local tables, or of goopg if there is no PostgreSQL.
 // GOOPG_RANDOM_QUERIES=<first seed>:<number> runs other ones.
 func TestPort_PostgresFdwRandomQueries(t *testing.T) {
+	runRandomStatements(t, randomTableSet{tables: randomTables, views: baseViewSQL, statement: randomStatement}, "GOOPG_RANDOM_QUERIES", 300, foundSeeds)
+}
+
+// runRandomStatements runs count statements of set, or those that the variable names.
+func runRandomStatements(t *testing.T, set randomTableSet, variable string, count int, found []randomSeed) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
 	}
-	first, count := 1, 300
-	if v := os.Getenv("GOOPG_RANDOM_QUERIES"); v != "" {
+	first := 1
+	if v := os.Getenv(variable); v != "" {
 		if _, err := fmt.Sscanf(v, "%d:%d", &first, &count); err != nil {
-			t.Fatalf("GOOPG_RANDOM_QUERIES: %v", err)
+			t.Fatalf("%s: %v", variable, err)
 		}
 	}
 	repo := repoRoot(t)
 	g := tapnode.NewGoopg(t, repo, "goopg")
 	g.Start()
-	r, ref := &randomRunner{t: t, name: "goopg, local tables"}, g
+	r, ref := &randomRunner{randomTableSet: set, t: t, name: "goopg, local tables"}, g
 	if _, err := os.Stat(filepath.Join(tapnode.BinDir(repo), "postgres")); err == nil {
 		ref, r.name = tapnode.NewPG(t, repo, "pg"), "PostgreSQL"
 		ref.Start()
 	}
-	onRef, onGoopg := randomSetup(ref, g)
+	onRef, onGoopg := randomSetup(ref, g, set)
 	open := func(n *tapnode.Node, setup []string) (*sql.DB, *sql.Conn) {
 		db, err := sql.Open("postgres", n.ConnStr()+" dbname=postgres sslmode=disable")
 		if err != nil {
@@ -319,16 +340,16 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 	for seed := first; seed < first+count; seed++ {
 		seeds = append(seeds, randomSeed{seed, lateralItems})
 	}
-	if os.Getenv("GOOPG_RANDOM_QUERIES") == "" {
-		seeds = append(seeds, foundSeeds...)
+	if os.Getenv(variable) == "" {
+		seeds = append(seeds, found...)
 	}
 	defer func(n int) { lateralItems = n }(lateralItems)
 	for _, s := range seeds {
 		seed := s.seed
 		lateralItems = s.lateral
 		c := &choices{rng: rand.New(rand.NewSource(int64(seed)))}
-		stmts, settings := randomStatement(c)
-		want, err := randomRun(r.ref, "l", stmts, nil)
+		stmts, settings := r.statement(c)
+		want, err := randomRun(r.ref, "l"+r.path, stmts, nil)
 		if err != nil {
 			// A build of PostgreSQL with assertions crashes on some statements.
 			t.Logf("seed %d: %s ends the connection: %v\n%s", seed, r.name, err, strings.Join(stmts, ";\n"))
@@ -357,7 +378,7 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 				t.Errorf("seed %d, tables of %s: %s", seed, kind, class)
 				break
 			}
-			stmts, settings := randomStatement(&choices{replay: r.smallest(kind, class, c.made)})
+			stmts, settings := r.statement(&choices{replay: r.smallest(kind, class, c.made)})
 			_, detail := r.difference(kind, stmts, settings)
 			t.Errorf("seed %d, tables of %s: %s\n%s;\n%s%s", seed, kind, class, strings.Join(append(settings, stmts...), ";\n"), detail, r.plan(kind, stmts, settings))
 			break // the other kinds likely have the same defect

@@ -622,12 +622,15 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		return
 	}
 	targets = frame.triggerRowTargets(targets)
-	// The cast of a char(n) value to text drops its padding.
+	// The casts of char(n) and inet to text are not their output.
 	intoVariable := func(i, idx int) Datum {
 		v := row[i]
-		if to := frame.types[idx]; v.Kind == KindString && i < len(schema) && bpcharCatalogType(schema[i].Type) &&
-			isTextTypeName(to.Name) && !bpcharCatalogType(to) {
-			return NewStringDatum(bcTrimRight(v.StringValue()))
+		if v.Kind != KindString || i >= len(schema) {
+			return v
+		}
+		from, to := schema[i].Type, frame.types[idx]
+		if (bpcharCatalogType(from) || from.Name == "inet" && !from.IsArray) && isTextTypeName(to.Name) && !to.IsArray && !bpcharCatalogType(to) {
+			return NewStringDatum(castText(ctx, from, v))
 		}
 		return v
 	}
@@ -3199,6 +3202,9 @@ func assignNested(pe optimizer.Expr, v Datum, typ catalog.Type, ctx *Context) (D
 		if strings.HasSuffix(v.StringValue(), " ") && !bpcharCatalogType(typ) {
 			// The cast of a char(n) value to text drops its padding.
 			v = coerceBpcharArgDatum(pe, v)
+		}
+		if t := optimizer.ExprType(pe); t.Name == "inet" && !t.IsArray {
+			v = NewStringDatum(castText(ctx, t, v))
 		}
 		return v, nil
 	}

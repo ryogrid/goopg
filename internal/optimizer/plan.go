@@ -873,6 +873,8 @@ type CastExpr struct {
 	// A date or timestamp beyond the range of that type is no error then, but
 	// infinitely late or early (timestamp2timestamptz_opt_overflow).
 	Compared bool
+	// Subtracted marks a date or timestamp cast for `-` (subtractedAs), which EXPLAIN shows.
+	Subtracted bool
 }
 
 // CaseTestExpr stands for the element that CastExpr.Elem converts.
