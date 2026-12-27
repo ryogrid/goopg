@@ -297,13 +297,33 @@ type memoProbe interface {
 }
 
 func (o *indexScanOp) probeKeys() []optimizer.Expr {
+	if len(o.plan.SAOPKeys) > 0 {
+		return keysAroundArray(o.plan.RangePrefix, o.plan.SAOPTail)
+	}
 	if len(o.plan.RangePrefix) > 0 {
 		return o.plan.RangePrefix
 	}
 	return probeKeyList(o.plan.Key, o.plan.Keys)
 }
 
-func (o *indexOnlyScanOp) probeKeys() []optimizer.Expr { return probeKeyList(o.plan.Key, o.plan.Keys) }
+func (o *indexOnlyScanOp) probeKeys() []optimizer.Expr {
+	if len(o.plan.SAOPKeys) > 0 {
+		return keysAroundArray(o.plan.Keys, o.plan.SAOPTail)
+	}
+	return probeKeyList(o.plan.Key, o.plan.Keys)
+}
+
+// keysAroundArray are the equality keys before and behind the array of a probe; the
+// values of the arrays are the same for every outer row.
+func keysAroundArray(prefix []optimizer.Expr, tail []optimizer.SAOPTailKey) []optimizer.Expr {
+	out := append([]optimizer.Expr(nil), prefix...)
+	for _, t := range tail {
+		if !t.Array {
+			out = append(out, t.Keys...)
+		}
+	}
+	return out
+}
 
 func probeKeyList(key optimizer.Expr, keys []optimizer.Expr) []optimizer.Expr {
 	if len(keys) > 0 {

@@ -422,8 +422,8 @@ func createIndexScanPlan(p *Path) Node {
 			loopClauses = p.IndexClauses[:at]
 		} else if at >= 0 {
 			// The equalities before the array are in Keys.
-			if p.RequiredOuter != 0 || p.IndexSkipPrefix != 0 {
-				panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s must be an unparameterised scan", p.IndexInfo.Name))
+			if p.IndexSkipPrefix != 0 {
+				panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s skips columns", p.IndexInfo.Name))
 			}
 			probe, problem := lowerSAOPClauses(p.IndexClauses, at, ioDrop)
 			if problem != "" {
@@ -933,8 +933,8 @@ func createRangeIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) 
 // probe shape, as the executor requires.
 func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) Node {
 	at := indexClausesSAOPAt(p.IndexClauses)
-	if at < 0 || p.IndexOnly || p.RequiredOuter != 0 {
-		panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s must be a plain unparameterised scan with an array", p.IndexInfo.Name))
+	if at < 0 || p.IndexOnly {
+		panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s must be a plain scan with an array", p.IndexInfo.Name))
 	}
 	drop := map[Expr]bool{}
 	probe, problem := lowerSAOPClauses(p.IndexClauses, at, drop)

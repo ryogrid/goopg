@@ -1,6 +1,8 @@
 package optimizer
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -27,10 +29,40 @@ func SAOPProbeExprs(keys []Expr, tail []SAOPTailKey) []Expr {
 	return out
 }
 
+// tailHasEquality tells whether a column behind the array of a probe has an equality.
+func tailHasEquality(tail []SAOPTailKey) bool {
+	return slices.ContainsFunc(tail, func(t SAOPTailKey) bool { return !t.Array })
+}
+
 // maxSAOPProbes limits the combinations of the values of several arrays. The executor
 // makes the keys of all of them before the scan, where nbtree goes from one to the
 // next; behind the limit an array stays in the Filter.
 const maxSAOPProbes = 10000
+
+// saopLimit counts the combinations of the arrays of one scan; open is set if one has a
+// length that is known at run time only.
+type saopLimit struct {
+	probes int
+	open   bool
+}
+
+// arrayOn is the `= ANY` of the conjuncts on column pos of idx, if the scan can have it
+// beside the arrays that it has.
+func (l *saopLimit) arrayOn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, pos int, conjuncts []Expr) *indexPathClause {
+	if idx.DeclaredHash {
+		return nil
+	}
+	arr := restrictionSAOPOnColumn(cat, tbl, idx, pos, conjuncts)
+	if len(arr) == 0 || arr[0].saopOp != parser.OpUnknown {
+		return nil
+	}
+	n, open := max(l.probes, 1)*len(arr[0].saop), SAOPArrayKey(arr[0].saop)
+	if n > maxSAOPProbes || l.open && open {
+		return nil
+	}
+	l.probes, l.open = n, l.open || open
+	return &arr[0]
+}
 
 // clausesBehindSAOP are the index clauses on the columns behind sa, an array, as
 // build_index_paths collects them: an equality or a further array for each column, and
@@ -39,16 +71,12 @@ func clausesBehindSAOP(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Ind
 	if sa.saopOp != parser.OpUnknown || idx.DeclaredHash {
 		return nil // an inequality array is a range on its column
 	}
-	probes, open := len(sa.saop), SAOPArrayKey(sa.saop)
+	limit := saopLimit{probes: len(sa.saop), open: SAOPArrayKey(sa.saop)}
 	var out []indexPathClause
 	for pos := sa.indexCol + 1; pos < len(idx.Columns); pos++ {
-		if arr := restrictionSAOPOnColumn(cat, tbl, idx, pos, conjuncts); len(arr) > 0 && arr[0].saopOp == parser.OpUnknown {
-			isOpen := SAOPArrayKey(arr[0].saop)
-			if n := probes * len(arr[0].saop); n <= maxSAOPProbes && !(open && isOpen) {
-				probes, open = n, open || isOpen
-				out = append(out, arr[0])
-				continue
-			}
+		if arr := limit.arrayOn(cat, tbl, idx, pos, conjuncts); arr != nil {
+			out = append(out, *arr)
+			continue
 		}
 		if eq := restrictionEqualityOn(cat, tbl, idx, pos, conjuncts); eq != nil {
 			out = append(out, *eq)

@@ -262,8 +262,6 @@ func lateralOuterReadSet(right optimizer.Node) []bool {
 	switch in := right.(type) {
 	case *optimizer.IndexScan:
 		keys = append(keys, deformNLIOuterKeyExprs(in)...)
-		keys = append(keys, optimizer.SAOPProbeExprs(in.SAOPKeys, in.SAOPTail)...)
-		keys = append(keys, in.RangePrefix...)
 		conds = append(conds, in.Cond)
 	case *optimizer.IndexOnlyScan:
 		keys = append(keys, deformNLIOuterKeyExprs(in)...)

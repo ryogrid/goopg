@@ -887,7 +887,8 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 		}
 	}
 	joinSel = clampSelectivity(joinSel)
-	sel := joinSel * localClauseSelectivity(clauses, rel.baseLeaf)
+	localSel, descents := localClauseSelectivity(s.cat, tbl, idx, clauses, rel.baseLeaf)
+	sel := joinSel * localSel
 	nameExprKeys(clauses, idx, rel.baseLeaf)
 	sel = clampSelectivity(sel)
 	tuplesFetched := clampRowEst(sel * relTuples)
@@ -903,7 +904,8 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 		relPages: relPages, relTuples: relTuples, indexPages: indexPages,
 		indexTuples: indexTuples, treeHeight: treeHeight, selectivity: sel,
 		correlation: indexCorrelationFor(idx, leadingKeyStats(idx, tbl)), totalTablePages: totalPages,
-		numIndexQuals: float64(len(clauses)),
+		numIndexQuals: indexQualCount(clauses),
+		numSAScans:    descents,
 		loopCount:     loopCount,
 	}, paramRows)
 	// The path cost stays per-execution — PG
