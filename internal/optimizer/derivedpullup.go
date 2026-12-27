@@ -1180,7 +1180,8 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 	}
 	// The expressions with a placeholder are computed by the scans, read or not.
 	unread := !ctx.rtScope.hasPlaceHolders()
-	for _, r := range ctx.pulledDerived {
+	// A LATERAL body reads outputs of those before it: they come later here.
+	for _, r := range slices.Backward(ctx.pulledDerived) {
 		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols, unread) {
 			ctx.neededColsKnown = false
 		}
@@ -1324,7 +1325,7 @@ func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool, dropUnre
 			dst[neededQualKey(ref, col)] = true
 		}
 	}
-	for _, in := range r.inner {
+	for _, in := range slices.Backward(r.inner) {
 		if !collectPulledColumnNames(in, dst, dropUnread) {
 			return false
 		}
