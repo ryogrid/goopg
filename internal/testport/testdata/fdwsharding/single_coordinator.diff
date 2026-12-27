@@ -242,35 +242,6 @@
 -        Output: orders_1.cust, orders_1.oid
 +        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
          Remote SQL: SELECT oid, cust FROM public.orders ORDER BY cust DESC NULLS FIRST
-#### 395 param,columns,output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT p.oid, p.line, o.oid FROM plain p, LATERAL (SELECT * FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) i WHERE i.oid = p.oid) o ORDER BY o.oid, p.line LIMIT 5;
- Limit
-   Output: p.oid, p.line, orders_1.oid
--  ->  Nested Loop
-+  ->  Sort
-         Output: p.oid, p.line, orders_1.oid
--        Join Filter: (p.oid = orders_1.oid)
--        ->  Foreign Scan on public.plain p
--              Output: p.oid, p.line, p.sku, p.qty, p.price
--              Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
--        ->  Materialize
--              Output: orders_1.oid
--              ->  Foreign Scan on public.orders_1
--                    Output: orders_1.oid
--                    Remote SQL: SELECT oid FROM public.orders
-+        Sort Key: orders_1.oid, p.line
-+        ->  Nested Loop
-+              Output: p.oid, p.line, orders_1.oid
-+              ->  Foreign Scan on public.plain p
-+                    Output: p.oid, p.line, p.sku, p.qty, p.price
-+                    Remote SQL: SELECT oid, line FROM public.items
-+              ->  Memoize
-+                    Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-+                    Cache Key: p.oid
-+                    Cache Mode: binary
-+                    ->  Foreign Scan on public.orders_1
-+                          Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-+                          Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = $1::integer))
 #### 396 columns,output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.oid, p.line, o.oid FROM plain p, LATERAL (SELECT * FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) i WHERE i.oid = p.oid OFFSET 0) o ORDER BY o.oid, p.line LIMIT 5;
  Limit
