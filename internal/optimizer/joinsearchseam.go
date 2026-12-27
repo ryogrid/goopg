@@ -834,6 +834,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// sits on a nullable side (a WHERE conjunct reaching one was held
 		// above, and the ON conjuncts are not in the list yet).
 		derived, redundant := deriveOuterLinkConstants(outerLinks, conjuncts, spans, outerRefs)
+		noteImplied(scans, slices.Collect(maps.Keys(redundant)))
 		derived = append(derived, belowFull...)
 		for _, lk := range outerLinks {
 			for _, c := range splitAnd(lk.pred) {
@@ -999,6 +1000,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			links = append(links, lk)
 		}
 		derived, redundant := deriveOuterLinkConstants(links, conjuncts, spans, outerRefs)
+		noteImplied(scans, slices.Collect(maps.Keys(redundant)))
 		derived = slices.DeleteFunc(derived, func(d Expr) bool { // pushValuesIntoSublinks
 			return slices.ContainsFunc(conjuncts, func(c Expr) bool { return exprEqual(c, d) })
 		})

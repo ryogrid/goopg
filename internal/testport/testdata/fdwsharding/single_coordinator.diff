@@ -1,77 +1,3 @@
-#### 68 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 132 columns
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- Foreign Scan
-   Output: o.cust
-   Relations: (public.orders_3 o) SEMI JOIN (public.items_3 i)
--  Remote SQL: SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+  Remote SQL: SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-#### 133 columns
-# SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- 5
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
- s3 < bind: 
- s3 < FETCH 100 FROM c1
- s3 < CLOSE c1
- s3 < COMMIT TRANSACTION
-#### 144 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 220 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 284 columns
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- Foreign Scan
-   Output: o.cust
-   Relations: (public.orders_3 o) SEMI JOIN (public.items_3 i)
--  Remote SQL: SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+  Remote SQL: SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-#### 285 columns
-# SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- 5
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
- s3 < bind: 
- s3 < FETCH 100 FROM c1
- s3 < CLOSE c1
- s3 < COMMIT TRANSACTION
-#### 296 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
 #### 352 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
  Limit
@@ -147,3 +73,10 @@
          ->  Foreign Scan on big_1  (cost=100.00..673.20 rows=2560 width=8)
          ->  Hash  (cost=44.00..44.00 rows=3000 width=8)
                ->  Seq Scan on numbers n  (cost=0.00..44.00 rows=3000 width=8)
+#### 406 equivalence
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust, i.qty FROM orders_1 o LEFT JOIN items_1 i ON i.oid = o.oid WHERE o.oid = 1;
+ Foreign Scan
+   Output: o.cust, i.qty
+   Relations: (public.orders_1 o) LEFT JOIN (public.items_1 i)
+-  Remote SQL: SELECT r1.cust, r2.qty FROM (public.orders r1 LEFT JOIN public.items r2 ON ((true) AND ((r2.oid = 1)))) WHERE ((r1.oid = 1))
++  Remote SQL: SELECT r1.cust, r2.qty FROM (public.orders r1 LEFT JOIN public.items r2 ON (((r2.oid = 1)))) WHERE ((r1.oid = 1))

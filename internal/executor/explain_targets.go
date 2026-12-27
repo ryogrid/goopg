@@ -139,7 +139,8 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 				}
 				if ok {
 					leaves := optimizer.RecheckLeaves(at)
-					return lr.RowText(e.Column, rel, len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
+					_, isLock := at.(*optimizer.LockRows) // a leaf there
+					return lr.RowText(e.Column, rel, !isLock && len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
 				}
 			}
 			return reg.rowText(e.Column, text, at)
