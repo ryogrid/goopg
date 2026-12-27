@@ -161,8 +161,12 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
-	if i, ok := r.(interrupted); ok {
-		*err = i.planError()
+	switch r := r.(type) {
+	case interrupted:
+		*err = r.planError()
+		return
+	case wrapperFailed:
+		*err = r.err
 		return
 	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))

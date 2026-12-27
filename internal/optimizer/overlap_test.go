@@ -9,18 +9,19 @@ import (
 )
 
 // overlapTrace runs a loop over keys whose bodies wait twice, unless wait is false,
-// and notes what they do.
-func overlapTrace(st *planState, keys []any, fail map[int]int, wait bool) (string, error) {
+// and notes what they do. The error is that which ends planning.
+func overlapTrace(st *planState, keys []any, fail map[int]int, wait bool) (_ string, err error) {
 	var trace []string
-	err := st.overlappedErr(keys, func(i int) error {
+	defer func() {
+		if r := recover(); r != nil {
+			err = r.(wrapperFailed).err
+		}
+	}()
+	err = st.overlappedErr(keys, func(i int) error {
 		for step := range 3 {
 			trace = append(trace, fmt.Sprintf("%d%c", i, 'a'+step))
 			if n, ok := fail[i]; ok && n == step {
-				err := fmt.Errorf("error of %d", i)
-				if st.fdwErr == nil { // noteFdwError
-					st.fdwErr = err
-				}
-				return err
+				return noteFdwError(&stmtCatalog{st: st}, fmt.Errorf("error of %d", i))
 			}
 			if wait && step < 2 && st.overlap != nil {
 				st.overlap.wait(st)

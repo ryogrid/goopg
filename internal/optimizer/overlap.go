@@ -117,16 +117,24 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 	// plain loop; noteFdwError keeps the first in time.
 	before := st.fdwErr
 	failed, noted, failure := len(keys), len(keys), before
-	run := func(i int) bool {
-		ok := f(i)
-		if !ok {
-			failed = min(failed, i)
-		}
-		if st.fdwErr != before && i < noted {
-			noted, failure = i, st.fdwErr
-		}
-		st.fdwErr = before
-		return ok
+	ended := -1 // the last one that ended planning (noteFdwError)
+	run := func(i int) (ok bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, isError := r.(wrapperFailed); !isError {
+					panic(r)
+				}
+				ended = i
+			}
+			if !ok {
+				failed = min(failed, i)
+			}
+			if st.fdwErr != before && i < noted {
+				noted, failure = i, st.fdwErr
+			}
+			st.fdwErr = before
+		}()
+		return f(i)
 	}
 	for _, i := range own {
 		if i < failed && !run(i) {
@@ -184,6 +192,9 @@ func (st *planState) overlapped(keys []any, f func(i int) bool) bool {
 	}
 	if noted <= failed {
 		st.fdwErr = failure
+	}
+	if ended >= 0 && ended == failed {
+		panic(wrapperFailed{st.fdwErr})
 	}
 	return failed == len(keys)
 }
