@@ -106,6 +106,22 @@ func (e *EnumComparator) CompareImages(a, b []byte) int {
 	return e.Compare(binary.LittleEndian.Uint32(a), binary.LittleEndian.Uint32(b))
 }
 
+// Rank gives the places of the stored values in the order of the labels that exist
+// now, false for an unknown one.
+func (e *EnumComparator) Rank() func(image []byte) (uint64, bool) {
+	et := e.cat.LiveEnum(e.oid)
+	place := map[uint32]uint64{}
+	if et != nil {
+		for i := range et.Values {
+			place[et.Values[i].OID] = uint64(i)
+		}
+	}
+	return func(image []byte) (uint64, bool) {
+		x, ok := place[binary.LittleEndian.Uint32(image)]
+		return x, ok
+	}
+}
+
 // RenameLabelInStats follows a new name of a label of et in the statistics, which
 // have the labels in memory. inArray replaces it in the text of an array, replaced is
 // called with what undoes each change.

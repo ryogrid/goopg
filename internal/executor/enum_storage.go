@@ -170,13 +170,16 @@ func keyAttr(idx *catalog.Index, i int, a userTypeAttrs, compare nbtree.PGAttrCo
 
 func enumKeyAttr(im *catalog.InMemory, idx *catalog.Index, col *catalog.Column, i int) nbtree.PGKeyAttr {
 	var compare nbtree.PGAttrComparator
+	var rank func() func([]byte) (uint64, bool)
 	if et := im.EnumOfColumn(col, idx.Table.DBOid); et != nil {
 		elem := im.NewEnumComparator(et.OID)
-		if compare = elem.CompareImages; col.Type.IsArray {
-			compare = compareEnumArrays(elem)
+		if compare, rank = elem.CompareImages, elem.Rank; col.Type.IsArray {
+			compare, rank = compareEnumArrays(elem), nil
 		}
 	}
-	return keyAttr(idx, i, colTypeDescriptor(col.Type), compare)
+	a := keyAttr(idx, i, colTypeDescriptor(col.Type), compare)
+	a.Rank = rank
+	return a
 }
 
 // byteFormatKeyAttr is for a key that goopg can order only by its byte format.
