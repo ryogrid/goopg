@@ -297,7 +297,7 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 	// The operand of a join may be a simple subquery too (pullUpChain).
 	operand := func(rv parser.RangeVar) bool {
 		_, ok := simpleDerivedPullupBody(parser.FromExpr{Base: rv}, cat)
-		return ok || pullupPlainRelation(rv)
+		return ok || pullupPlainRelation(rv) || pullupSubqueryLeaf(rv)
 	}
 	for _, f := range sub.FromExprs {
 		// M0146-0007i: a join-free derived item that is itself simple is
