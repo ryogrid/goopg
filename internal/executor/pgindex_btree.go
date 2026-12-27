@@ -675,7 +675,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 		} else {
 			col = findColumnByName(idx.Table, name)
 		}
-		if col == nil || col.Type.IsArray || col.Type.Class == catalog.ClassComposite {
+		if col == nil || col.Type.IsArray || col.Type.Class != 0 && col.Type.Class != catalog.ClassEnum {
 			return false
 		}
 		typ := col.Type.Name

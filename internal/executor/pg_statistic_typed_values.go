@@ -90,11 +90,11 @@ func statEncoderOf(ctx *Context, col *catalog.Column, db uint32) statEncoder {
 			return pgEnumArrayBytes(et, vals)
 		}
 	}
-	if t.Class != catalog.ClassComposite || col.Dropped {
+	if t.Class == 0 || t.Class == catalog.ClassEnum || col.Dropped {
 		return nil
 	}
 	return func(vals []string) ([]byte, bool) {
-		s := ctx.rowState(&t)
+		s := ctx.storedType(&t)
 		if s == nil {
 			return nil, false
 		}
@@ -110,26 +110,30 @@ func statEncoderOf(ctx *Context, col *catalog.Column, db uint32) statEncoder {
 			if err != nil {
 				return nil, false
 			}
-			data = append(appendPadding(data, 8), enc...)
+			align := catalog.PhysicalTypeAlignName(catalog.Type{Class: t.Class})
+			data = append(appendPadding(data, align), enc...)
 		}
-		blob := singletonArray(s.seen.Load().arrayOID, data)
+		blob := singletonArray(s.arrayTypeOID(), data)
 		binary.LittleEndian.PutUint32(blob[16:20], uint32(len(vals)))
 		return blob, true
 	}
 }
 
-// RowStatValues reads an array of values of a composite type, or of arrays of one, in
-// pg_statistic.
+// RowStatValues reads an array of values of a composite type, or of arrays of one or of
+// a range type, in pg_statistic.
 func RowStatValues(im *catalog.InMemory, db uint32, blob []byte) ([]string, bool) {
 	if len(blob) < 24 {
 		return nil, false
 	}
-	t, ok := im.RowTypeName(binary.LittleEndian.Uint32(blob[12:]))
+	oid := binary.LittleEndian.Uint32(blob[12:])
+	t, ok := im.RowTypeName(oid)
 	if !ok {
-		return nil, false
+		if t, ok = im.RangeTypeName(oid); !ok {
+			return nil, false
+		}
 	}
 	ctx := &Context{Catalog: im, CurrentDatabaseOid: db}
-	s := ctx.rowState(&t)
+	s := ctx.storedType(&t)
 	if s == nil {
 		return nil, false
 	}
@@ -140,8 +144,9 @@ func RowStatValues(im *catalog.InMemory, db uint32, blob []byte) ([]string, bool
 	}
 	n := int(binary.LittleEndian.Uint32(blob[16:]))
 	var vals []string
+	align := catalog.PhysicalTypeAlignName(catalog.Type{Class: t.Class})
 	for at := 24; len(vals) < n; {
-		at = alignPhysicalPGOffset(at, 8)
+		at = alignPhysicalPGOffset(at, align)
 		if at >= len(blob) {
 			return nil, false
 		}

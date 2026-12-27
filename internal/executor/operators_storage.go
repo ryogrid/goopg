@@ -2441,6 +2441,9 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			row[i] = out
 			continue
 		}
+		if v := storedValueOf(&row[i]); v != nil && v.isOf(ctx, &col.Type) {
+			continue
+		}
 		if row[i].Kind == KindString {
 			// A range column (or an array of one) takes range_in, which
 			// canonicalizes a discrete range: '[1, 10]' into an int4range
@@ -2452,6 +2455,8 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					var out string
 					out, cerr = arrayInElems(ctx, col.Type.Name, row[i].StringValue(), pos)
 					coerced = NewStringDatum(out)
+				} else if s := ctx.rangeState(&col.Type); s != nil && !s.multi {
+					coerced, cerr = s.input(row[i].StringValue(), pos)
 				} else {
 					coerced, cerr = evalCast(row[i], col.Type.Name, pos, ctx)
 				}
@@ -2472,9 +2477,6 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 				if types := ctx.enumColumns(cols); types != nil {
 					applyEnumColumns(row[i:i+1], types[i:i+1])
 				}
-				continue
-			}
-			if v := rowValueOf(&row[i]); v != nil && v.isOf(ctx, &col.Type) {
 				continue
 			}
 			if _, ok := compositeCastTarget(ctx, columnTypeName(ctx, col.Type)); ok {

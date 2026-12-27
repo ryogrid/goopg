@@ -65,6 +65,9 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 	oid, _, align, varlena, ok := arrayElemTypeInfo(t.Name)
 	var user storedType
 	if t.Class != 0 {
+		if ctx == nil {
+			ctx = &Context{}
+		}
 		if user = ctx.storedType(&t); user == nil {
 			return nil, unresolvedType(t.Name)
 		}

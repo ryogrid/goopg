@@ -5,14 +5,14 @@ import "testing"
 // TestRangeOperators pins rangetypes.c results measured on PG 18.3.
 func TestRangeOperators(t *testing.T) {
 	r := func(s string) rangeValue {
-		v, err := rangeDeserialize("int4range", s, 0, nil)
+		v, err := rangeDeserialize("int4range", NewStringDatum(s), 0, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", s, err)
 		}
 		return v
 	}
 	n := func(s string) rangeValue {
-		v, err := rangeDeserialize("numrange", s, 0, nil)
+		v, err := rangeDeserialize("numrange", NewStringDatum(s), 0, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", s, err)
 		}

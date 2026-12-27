@@ -246,7 +246,7 @@ func defaultGoopgFeatures() []byte {
 		catalog.FixedLengthGeoTidFeature + "\n" + catalog.FixedLengthMoneyFeature + "\n" +
 		catalog.FixedLengthAclItemFeature + "\n" + catalog.ExpressionIndexTupleKeysFeature + "\n" +
 		multiXactWALFeature + "\n" + ctidHalvesFeature + "\n" + frozenIDsFeature + "\n" +
-		enumOIDsFeature + "\n" + compositeTuplesFeature + "\n")
+		enumOIDsFeature + "\n" + compositeTuplesFeature + "\n" + rangeBoundsFeature + "\n")
 }
 
 // clogCompleteHistoryFeature says this binary's initdb created the cluster:

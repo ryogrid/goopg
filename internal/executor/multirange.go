@@ -63,12 +63,15 @@ func newRangeCalc(ctx *Context, name string) *rangeCalc {
 	return &rangeCalc{ctx: ctx, name: name, info: info}
 }
 
-func (c *rangeCalc) rangeOf(text string) (rangeValue, error) {
-	return rangeDeserialize(c.name, text, 0, c.ctx)
+func (c *rangeCalc) rangeOf(d Datum) (rangeValue, error) {
+	return c.info.deserialize(c.name, d, 0, c.ctx)
 }
 
 // spansOf reads a range or a multirange.
 func (c *rangeCalc) spansOf(d Datum) (spans, error) {
+	if stored, ok, err := storedRanges(d); ok || err != nil {
+		return slices.DeleteFunc(stored, func(r rangeValue) bool { return r.empty }), err
+	}
 	texts := []string{d.StringValue()}
 	if strings.HasPrefix(texts[0], "{") {
 		var err error
@@ -78,7 +81,7 @@ func (c *rangeCalc) spansOf(d Datum) (spans, error) {
 	}
 	out := make(spans, 0, len(texts))
 	for _, t := range texts {
-		r, err := c.rangeOf(t)
+		r, err := c.rangeOf(NewStringDatum(t))
 		if err != nil {
 			return nil, err
 		}
@@ -92,11 +95,8 @@ func (c *rangeCalc) spansOf(d Datum) (spans, error) {
 // span is make_range.
 func (c *rangeCalc) span(lower, upper rangeBound) (rangeValue, error) {
 	lower.lower, upper.lower = true, false
-	text, err := rangeMakeText(c.info, lower, upper, false, 0, c.ctx)
-	if err != nil {
-		return rangeValue{}, err
-	}
-	return c.rangeOf(text)
+	flags, lower, upper, err := c.info.make(lower, upper, false, 0)
+	return c.info.value(c.name, flags, lower.val, upper.val), err
 }
 
 // hull is the smallest range with both.
@@ -272,7 +272,7 @@ func multirangeIn(ctx *Context, typeName, input string, pos int) (string, error)
 		if t, err = rangeIn(c.name, t, pos, ctx); err != nil {
 			return "", err
 		}
-		if in[i], err = c.rangeOf(t); err != nil {
+		if in[i], err = c.rangeOf(NewStringDatum(t)); err != nil {
 			return "", err
 		}
 	}
@@ -366,7 +366,7 @@ func (c *rangeCalc) intersect(a, b spans) (out spans, err error) {
 			if err != nil {
 				return nil, err
 			}
-			r, err := c.rangeOf(d.StringValue())
+			r, err := c.rangeOf(d)
 			if err != nil {
 				return nil, err
 			}
@@ -517,11 +517,11 @@ func multirangeProc(f func(c *rangeCalc, a, b spans) (spans, error)) builtinProc
 // twoRanges is a function of two ranges with a range.
 func twoRanges(f func(a, b rangeValue, pos int, ctx *Context) (Datum, error)) builtinProc {
 	return rangeProc(func(c *rangeCalc, args []Datum) (Datum, error) {
-		a, err := c.rangeOf(args[0].StringValue())
+		a, err := c.rangeOf(args[0])
 		if err != nil {
 			return NullDatum, err
 		}
-		b, err := c.rangeOf(args[1].StringValue())
+		b, err := c.rangeOf(args[1])
 		if err != nil {
 			return NullDatum, err
 		}
@@ -718,7 +718,7 @@ func multirangeOfArray(c *rangeCalc, args []Datum) (Datum, error) {
 		if e.Null {
 			return NullDatum, &ExecError{Code: "22004", Message: "multirange values cannot contain null members"}
 		}
-		if in[i], err = c.rangeOf(e.Text); err != nil {
+		if in[i], err = c.rangeOf(NewStringDatum(e.Text)); err != nil {
 			return NullDatum, err
 		}
 	}

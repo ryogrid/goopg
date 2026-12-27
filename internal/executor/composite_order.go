@@ -41,6 +41,10 @@ func imageComparator(im *catalog.InMemory, col *catalog.Column, db uint32) (comp
 		if o := r.load(); o != nil {
 			return r.compare, o.inPGOrder
 		}
+	case catalog.ClassRange, catalog.ClassRange8, catalog.ClassMultirange, catalog.ClassMultirange8:
+		if o, inPGOrder := newRangeOrder(im.Live(), col.Type, db); o != nil {
+			return o.compareImages, inPGOrder
+		}
 	default:
 		if oid, ok := pgIndexKeyTypeOID(col); ok && pgIndexCollationOrderable(col.Collation) {
 			if c := pgIndexComparatorForOID(oid); c != nil {

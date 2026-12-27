@@ -183,7 +183,7 @@ func plainNullTest(x *IsNullExpr) bool {
 	}
 	t, ok := ExprResultType(x.Operand)
 	if !ok || t.IsArray || t.Class != 0 {
-		return ok && (t.IsArray || t.Class == catalog.ClassEnum)
+		return ok && (t.IsArray || t.Class != catalog.ClassComposite)
 	}
 	name := commonTypeCanonical(t.Name)
 	oid := catalog.TypeNameToOID(name)

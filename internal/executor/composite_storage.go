@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/adt/array"
-	"github.com/goopg/goopg/internal/utils/mmgr"
 )
 
 // A composite value is stored as in PostgreSQL: a tuple with the header of one in a
@@ -156,7 +154,7 @@ func (s *rowState) decode(t *catalog.Type, data []byte, st array.OutputStyle) (D
 		return NullDatum, 0, err
 	}
 	v.stored = bytes.Clone(v.stored)
-	return v.datum(), n, nil
+	return (*storedValue)(v).datum(), n, nil
 }
 
 // text is record_out of the value at the start of data.
@@ -169,46 +167,21 @@ func (s *rowState) text(data []byte, st array.OutputStyle) (string, int, error) 
 	return text, n, err
 }
 
-// rowValue is a composite value that was read from a table or an index. Its text costs
-// more than reading the whole row of the table, and count(v) or (v).a do not need it.
-// It belongs to the goroutine that read it: others get the text (MaterializeArena).
-type rowValue struct {
-	state  *rowState
-	desc   *rowDesc
-	stored []byte // without the length
-	st     array.OutputStyle
-	text   string
-}
+// makeText is record_out.
+func (s *rowState) makeText(v *storedValue) (string, error) { return v.row().out() }
 
-// datum is a string for all that do not ask for rowValueOf. Its ArenaID makes
-// operators that keep a row copy it.
-func (v *rowValue) datum() Datum {
-	return Datum{Kind: KindString, ArenaID: mmgr.NoContextID, Buf: unsafe.Slice((*byte)(unsafe.Pointer(v)), unsafe.Sizeof(*v))}
-}
+// rowValue is a storedValue of a composite type.
+type rowValue storedValue
 
-func rowValueOf(d *Datum) *rowValue {
-	if d.ArenaID != mmgr.NoContextID {
+// row is v if that is a composite value, else nil.
+func (v *storedValue) row() *rowValue {
+	if v == nil || v.desc == nil {
 		return nil
 	}
-	return (*rowValue)(unsafe.Pointer(unsafe.SliceData(d.Buf)))
+	return (*rowValue)(v)
 }
 
-// rowValueText is (*rowValue).out, set at the start since that uses Datum.StringValue.
-var rowValueText func(*rowValue) (string, error)
-
-func init() { rowValueText = (*rowValue).out }
-
-// String panics if an attribute cannot be read. read has checked their sizes.
-func (v *rowValue) String() string {
-	if v.text == "" { // the shortest is ()
-		text, err := rowValueText(v)
-		if err != nil {
-			panic(fmt.Errorf("composite value of type %s: %w", v.state.typ.Name, err))
-		}
-		v.text = text
-	}
-	return v.text
-}
+func rowValueOf(d *Datum) *rowValue { return storedValueOf(d).row() }
 
 // read checks the value at the start of data. The result aliases data.
 func (s *rowState) read(data []byte, st array.OutputStyle) (*rowValue, int, error) {
@@ -247,7 +220,7 @@ func (v *rowValue) out() (string, error) {
 		}
 		if !d.IsNull() {
 			start := len(out)
-			out = array.QuoteRecordField(v.desc.out[v.desc.visible[n]].append(out, d, &fieldStyle, v.state.ctx), start)
+			out = array.QuoteRecordField(v.desc.out[v.desc.visible[n]].append(out, d, &fieldStyle, v.state.(*rowState).ctx), start)
 		}
 		return nil
 	})
@@ -275,15 +248,6 @@ func (v *rowValue) field(n int) (Datum, error) {
 	defer d.rows.Put(row)
 	_, err = decodeRowRangeInfo(*row, d.cols, d.info, r.data, r.bitmap, r.natts, nil, v.st, i, i+1, w.off)
 	return (*row)[i], err
-}
-
-// isOf tells whether v can be stored as it is in a column of type t.
-func (v *rowValue) isOf(ctx *Context, t *catalog.Type) bool {
-	if t.Class != catalog.ClassComposite || t.IsArray {
-		return false
-	}
-	s := ctx.rowState(t)
-	return s != nil && s.seen.Load() == v.desc
 }
 
 // fields gives the attributes that are not dropped to f.
@@ -315,6 +279,8 @@ func (d *rowDesc) row() *Row {
 }
 
 func (s *rowState) elemOID() uint32 { return s.seen.Load().oid }
+
+func (s *rowState) arrayTypeOID() uint32 { return s.seen.Load().arrayOID }
 
 func (s *rowState) encodeElem(text string, pos int) ([]byte, error) { return s.encode(text, pos) }
 
@@ -372,6 +338,9 @@ func (s *rowState) encode(text string, pos int) ([]byte, error) {
 
 // encodeRowValue is the stored form of a value of the composite type t.
 func encodeRowValue(ctx *Context, t *catalog.Type, d Datum, pos int) ([]byte, error) {
+	if v := storedValueOf(&d); v != nil && v.isOf(ctx, t) {
+		return v.image(), nil
+	}
 	s := ctx.rowState(t)
 	if s == nil {
 		return nil, unresolvedType(t.Name)
@@ -379,19 +348,5 @@ func encodeRowValue(ctx *Context, t *catalog.Type, d Datum, pos int) ([]byte, er
 	if d.Kind != KindString {
 		return nil, fmt.Errorf("expected a value of type %s, got kind %d", t.Name, d.Kind)
 	}
-	var out []byte
-	if v := rowValueOf(&d); v != nil && v.isOf(ctx, t) {
-		out = make([]byte, 4+len(v.stored))
-		binary.LittleEndian.PutUint32(out, uint32(len(out))<<2)
-		copy(out[4:], v.stored)
-	} else {
-		var err error
-		if out, err = s.encode(d.StringValue(), pos); err != nil {
-			return nil, err
-		}
-	}
-	if len(out)-3 <= 127 {
-		return varlenaBytes(out[4:]), nil
-	}
-	return out, nil
+	return shortVarlena(s.encode(d.StringValue(), pos))
 }

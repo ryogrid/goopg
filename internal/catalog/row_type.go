@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -10,7 +12,20 @@ import (
 const (
 	ClassEnum      = 'e' // the OID of the label
 	ClassComposite = 'c' // a composite type or the row type of a relation: a tuple
+	// Range and multirange types, also built-in ones: their bounds in stored form. An 8
+	// says that the type is aligned to 8 bytes, as its subtype is.
+	ClassRange       = 'r'
+	ClassRange8      = 'R'
+	ClassMultirange  = 'm'
+	ClassMultirange8 = 'M'
 )
+
+// IsRangeClass tells the classes of ranges and multiranges.
+func IsRangeClass(class byte) bool {
+	return class == ClassRange || class == ClassRange8 || IsMultirangeClass(class)
+}
+
+func IsMultirangeClass(class byte) bool { return class == ClassMultirange || class == ClassMultirange8 }
 
 // TypeClass is the Class of a column of type t in a database.
 func (c *InMemory) TypeClass(t Type, dbOid uint32) byte {
@@ -23,7 +38,12 @@ func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
 	switch {
 	case t.RowTypeOID != 0:
 		return ClassComposite
-	case t.Name == "text" || TypeNameToOID(t.Name) != OIDText:
+	case t.Name == "text":
+		return 0
+	case TypeNameToOID(t.Name) != OIDText:
+		if _, multi, ok := builtinRangeOf(t.Name); ok {
+			return rangeClass(doubleAlignedVarlena[t.Name], multi)
+		}
 		return 0
 	case c.enumOfTypeLocked(t, dbOid) != nil:
 		return ClassEnum
@@ -36,7 +56,7 @@ func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
 			return 0
 		}
 	}
-	return 0
+	return c.rangeClassLocked(t.Name, dbOid)
 }
 
 // sameDatabase has both numbers of the first database, and one of any other.
@@ -137,6 +157,7 @@ func (c *InMemory) rowTypeOfComposite(ct *CompositeType, dbOid uint32) *RowType 
 // storedAttrType is the type of the stored values of an attribute declared as t.
 func (c *InMemory) storedAttrType(cat *SearchPathCatalog, t Type, dbOid uint32) Type {
 	if t.Name == "text" || TypeNameToOID(t.Name) != OIDText {
+		t.Class = c.TypeClass(t, dbOid) // of a range
 		return t
 	}
 	for _, db := range sameDatabase(dbOid) {
@@ -167,16 +188,166 @@ func (c *InMemory) UsedRowType() string {
 			return ct.Name
 		}
 	}
+	return c.columnTypeWith(func(class byte) bool { return class == ClassComposite })
+}
+
+// UsedRangeType is the same for the range and multirange types.
+func (c *InMemory) UsedRangeType() string {
+	return c.columnTypeWith(IsRangeClass)
+}
+
+func (c *InMemory) columnTypeWith(want func(class byte) bool) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, ns := range c.namespaces {
 		for _, t := range ns.tables {
 			for i := range t.Columns {
-				if t.Columns[i].Type.Class == ClassComposite {
+				if want(t.Columns[i].Type.Class) {
 					return t.Columns[i].Type.Name
 				}
 			}
 		}
 	}
 	return ""
+}
+
+// rangeCollation is the name of the collation of a range type, "" for the default one.
+func (c *InMemory) rangeCollation(rt *RangeType) string {
+	if rt.CollationOID == 0 || rt.CollationOID == 100 {
+		return ""
+	}
+	if name, ok := builtinCollationNameByOID(rt.CollationOID); ok {
+		return name
+	}
+	for _, uc := range c.ListUserCollations() {
+		if uc.OID == rt.CollationOID {
+			return uc.Name
+		}
+	}
+	return "?" // no known order
+}
+
+// StoredRange is what the stored form of a range type and of its multirange type needs.
+type StoredRange struct {
+	Name                    string // of the range type
+	Subtype                 string // as declared
+	OID, MultirangeOID      uint32
+	ArrayOID, MultiArrayOID uint32
+	Sub                     Column // the subtype below domains
+}
+
+// builtinRangeSubtypes are the subtypes of the range types of the system.
+var builtinRangeSubtypes = map[string]string{
+	"int4range": "int4", "int8range": "int8", "numrange": "numeric", "daterange": "date", "tsrange": "timestamp", "tstzrange": "timestamptz",
+}
+
+// builtinRangeOf splits the name of a built-in range or multirange type.
+func builtinRangeOf(name string) (rng string, multi, ok bool) {
+	if _, ok := builtinRangeSubtypes[name]; ok {
+		return name, false, true
+	}
+	if head, tail, found := strings.Cut(name, "multirange"); found && tail == "" {
+		rng = head + "range"
+		_, ok = builtinRangeSubtypes[rng]
+	}
+	return rng, true, ok
+}
+
+func rangeClass(doubleAligned, multi bool) byte {
+	switch {
+	case multi && doubleAligned:
+		return ClassMultirange8
+	case multi:
+		return ClassMultirange
+	case doubleAligned:
+		return ClassRange8
+	}
+	return ClassRange
+}
+
+// rangeClassLocked is the class of a range type of a user, or 0.
+func (c *InMemory) rangeClassLocked(name string, dbOid uint32) byte {
+	for _, db := range sameDatabase(dbOid) {
+		if rt := c.rangeTypeLocked(name, []uint32{db}); rt != nil {
+			return rangeClass(c.rangeAlign(rt) == 8, false)
+		}
+		if rt := c.rangeOfMultirangeLocked(name, []uint32{db}); rt != nil {
+			return rangeClass(c.rangeAlign(rt) == 8, true)
+		}
+	}
+	return 0
+}
+
+// RangeTypeName is the range or multirange type with the OID, or the array of it.
+func (c *InMemory) RangeTypeName(oid uint32) (Type, bool) {
+	t := Type{}
+	base := oid
+	if base, t.IsArray = BaseOIDForArray(oid); !t.IsArray {
+		base = oid
+	}
+	if t.Name = OIDToTypeName(base); IsBuiltinRangeType(t.Name) {
+		t.Class = c.TypeClass(t, 0)
+		return t, true
+	}
+	rt, ok := c.LookupRangeTypeByOID(oid)
+	if t.IsArray = !ok; !ok {
+		rt, ok = c.LookupRangeTypeByArrayOID(oid)
+	}
+	if ok {
+		t.Name, t.Class = c.TypeReference(rt.NamespaceOID, rt.Name), rangeClass(c.rangeAlign(rt) == 8, false)
+		return t, true
+	}
+	rt, ok = c.LookupRangeTypeByMultirangeOID(oid)
+	if t.IsArray = !ok; !ok {
+		rt, ok = c.LookupRangeTypeByMultirangeArrayOID(oid)
+	}
+	if ok {
+		t.Name, t.Class = c.TypeReference(rt.MultirangeNamespaceOID, rt.MultirangeName), rangeClass(c.rangeAlign(rt) == 8, true)
+	}
+	return t, ok
+}
+
+// rangeAlign is range_typalign in DefineRange.
+func (c *InMemory) rangeAlign(rt *RangeType) int {
+	if rt.Align == 'd' || rt.Align == 0 && PhysicalTypeAlignName(Type{Name: OIDToTypeName(rt.SubtypeOID)}) == 8 {
+		return 8
+	}
+	return 4
+}
+
+// RangeOf resolves a range or multirange type, or the element type of an array of one; nil
+// if t is none.
+func (c *InMemory) RangeOf(t Type, dbOid uint32) (def *StoredRange, multi bool) {
+	if rng, multi, ok := builtinRangeOf(t.Name); ok {
+		return builtinStoredRange(rng), multi
+	}
+	for _, db := range sameDatabase(dbOid) {
+		rt, ok := c.LookupRangeType(t.Name, db)
+		if multi = !ok; multi {
+			rt, ok = c.LookupRangeTypeByMultirangeName(t.Name, db)
+		}
+		if ok {
+			cat := &SearchPathCatalog{Catalog: c, DBOid: dbOid}
+			sub := Column{Name: "bound", Type: c.storedAttrType(cat, compositeColumnType(cat, rt.SubtypeName), dbOid)}
+			sub.Collation = c.rangeCollation(rt)
+			return &StoredRange{Name: c.TypeReference(rt.NamespaceOID, rt.Name), Subtype: rt.SubtypeName, OID: rt.OID, MultirangeOID: rt.MultirangeOID,
+				ArrayOID: rt.ArrayOID, MultiArrayOID: rt.MultirangeArrayOID, Sub: sub}, multi
+		}
+	}
+	return nil, false
+}
+
+var builtinStoredRanges sync.Map
+
+func builtinStoredRange(name string) *StoredRange {
+	if r, ok := builtinStoredRanges.Load(name); ok {
+		return r.(*StoredRange)
+	}
+	multi := strings.TrimSuffix(name, "range") + "multirange"
+	r := &StoredRange{Name: name, Subtype: builtinRangeSubtypes[name], OID: builtinRangeTypeOIDs[name], MultirangeOID: builtinRangeTypeOIDs[multi],
+		Sub: Column{Name: "bound", Type: Type{Name: builtinRangeSubtypes[name]}}}
+	r.ArrayOID, _ = rangeTypeOID(name + "[]")
+	r.MultiArrayOID, _ = rangeTypeOID(multi + "[]")
+	builtinStoredRanges.Store(name, r)
+	return r
 }

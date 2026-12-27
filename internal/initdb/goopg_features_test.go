@@ -40,12 +40,12 @@ func TestGoopgFeaturesMarker(t *testing.T) {
 		!got[PostgresCatalogsAtBase5Feature] || !got[Template1AtBase1Feature] ||
 		!got[catalog.FixedLengthGeoTidFeature] || !got[catalog.FixedLengthMoneyFeature] ||
 		!got[catalog.FixedLengthAclItemFeature] || !got[catalog.ExpressionIndexTupleKeysFeature] ||
-		!got[multiXactWALFeature] || !got[ctidHalvesFeature] || !got[frozenIDsFeature] || !got[enumOIDsFeature] || !got[compositeTuplesFeature] || len(got) != 15 {
-		t.Fatalf("written marker: features %v, want exactly %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s and %s", got,
+		!got[multiXactWALFeature] || !got[ctidHalvesFeature] || !got[frozenIDsFeature] || !got[enumOIDsFeature] || !got[compositeTuplesFeature] || !got[rangeBoundsFeature] || len(got) != 16 {
+		t.Fatalf("written marker: features %v, want exactly %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s and %s", got,
 			catalog.NullKeyedIndexEntriesFeature, storage.HeapLinePointerLifecycleFeature, storage.VMWALLoggedFeature,
 			clogCompleteHistoryFeature, PostgresCatalogsAtBase5Feature, Template1AtBase1Feature,
 			catalog.FixedLengthGeoTidFeature, catalog.FixedLengthMoneyFeature, catalog.FixedLengthAclItemFeature,
-			catalog.ExpressionIndexTupleKeysFeature, multiXactWALFeature, ctidHalvesFeature, frozenIDsFeature, enumOIDsFeature, compositeTuplesFeature)
+			catalog.ExpressionIndexTupleKeysFeature, multiXactWALFeature, ctidHalvesFeature, frozenIDsFeature, enumOIDsFeature, compositeTuplesFeature, rangeBoundsFeature)
 	}
 	// addGoopgFeature (M0146-0063) appends once and keeps the others.
 	if err := addGoopgFeature(dir, "probe_feature"); err != nil {

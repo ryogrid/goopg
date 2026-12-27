@@ -403,7 +403,7 @@ type Type struct {
 	// DU-002 slice 62.
 	IsArray bool
 	// Class says of a stored column how the values of a user's type, or the
-	// elements of an array of it, are stored: ClassEnum, ClassComposite, or 0 for a built-in type
+	// elements of an array of it, are stored: ClassEnum and the others there, or 0 for most built-in types
 	// and for one that is stored as its text. A domain has the class of its base
 	// type. It is known where a column gets its type, and so a tuple can be
 	// walked without the type.
@@ -22968,6 +22968,10 @@ func defaultColumnOpclass(t Type, methodOID uint32) uint32 {
 		return recordHashOps
 	case t.Class == ClassComposite:
 		return builtinColumnOpclassOIDs["record_ops"]
+	case IsMultirangeClass(t.Class):
+		return map[uint32]uint32{403: 10080, 405: 10081, 783: 10082}[methodOID] // multirange_ops
+	case IsRangeClass(t.Class):
+		return map[uint32]uint32{403: 10076, 405: 10077, 783: 10078, 4000: 10079}[methodOID] // range_ops
 	}
 	name, _ := defaultColumnOpclassNameForType(t.Name)
 	return builtinColumnOpclassOIDs[name]
@@ -23290,9 +23294,14 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	dbOid = c.databaseOr(dbOid)
+	rt := c.rangeOfMultirangeLocked(name, dbOid)
+	return rt, rt != nil
+}
+
+func (c *InMemory) rangeOfMultirangeLocked(name string, dbOid []uint32) *RangeType {
 	name, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok {
-		return nil, false
+		return nil
 	}
 	var temp *RangeType
 	for _, rt := range c.rangeTypes {
@@ -23301,12 +23310,12 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 		}
 		if rt.MultirangeName == name && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
 			if rt.TempOwner == "" {
-				return rt, true
+				return rt
 			}
 			temp = rt
 		}
 	}
-	return temp, temp != nil
+	return temp
 }
 
 // LookupRangeTypeByOID finds a user-defined range type by its pg_type OID,

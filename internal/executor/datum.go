@@ -183,7 +183,7 @@ const (
 //	KindInt          — Int = the integer value (signed int64 semantics).
 //	KindString       — ArenaID=0: Buf = UTF-8 bytes (Buf-backed, cold path).
 //	                   ArenaID≠0: Int=(offset<<32|length) into mctx (hot path).
-//	                   ArenaID=mmgr.NoContextID: Buf is a rowValue.
+//	                   ArenaID=mmgr.NoContextID: Buf is a storedValue.
 //	KindBytes        — same encoding as KindString.
 //	KindTime         — Int = Unix nanoseconds (UTC).
 //	KindInterval     — Int = (int64(months)<<32)|(int64(days)&0xFFFFFFFF);
@@ -236,7 +236,7 @@ func (d Datum) StringValue() string {
 		// mctx-backed (hot path from seqScan/indexScan decode).
 		ctx := mmgr.Lookup(d.ArenaID)
 		if ctx == nil {
-			if v := rowValueOf(&d); v != nil {
+			if v := storedValueOf(&d); v != nil {
 				return v.String()
 			}
 			return ""
@@ -273,7 +273,7 @@ func (d Datum) BytesValue() []byte {
 	if d.ArenaID != 0 {
 		ctx := mmgr.Lookup(d.ArenaID)
 		if ctx == nil {
-			if v := rowValueOf(&d); v != nil {
+			if v := storedValueOf(&d); v != nil {
 				return []byte(v.String())
 			}
 			return nil
@@ -640,7 +640,7 @@ func (d Datum) MaterializeArena() Datum {
 	if d.ArenaID == 0 {
 		return d
 	}
-	if v := rowValueOf(&d); v != nil {
+	if v := storedValueOf(&d); v != nil {
 		return NewStringDatum(v.String())
 	}
 	// Big-numeric (flagBigNumeric) is mctx-backed just like an arena

@@ -175,9 +175,10 @@ func typeWidth(t catalog.Type) int {
 		return varlenaDefaultWidth
 	}
 	switch t.Class {
+	case 0:
 	case catalog.ClassEnum:
 		return 4
-	case catalog.ClassComposite:
+	default:
 		return varlenaDefaultWidth
 	}
 	switch t.Name {

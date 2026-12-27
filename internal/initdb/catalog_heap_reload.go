@@ -3229,9 +3229,10 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		return t, name
 	}
 	if kind != 0 {
-		t := catalog.Type{Name: name, IsArray: isArray}
-		if kind == catalog.ClassEnum || kind == catalog.ClassComposite {
-			t.Class = kind
+		t := catalog.Type{Name: name, IsArray: isArray, Class: kind}
+		if kind != catalog.ClassEnum && kind != catalog.ClassComposite {
+			rt, _ := cat.RangeTypeName(typOID)
+			t.Class = rt.Class
 		}
 		return t, ""
 	}
@@ -3245,7 +3246,11 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 	if base, ok := catalog.BaseOIDForArray(typOID); ok {
 		typOID, isArray = base, true
 	}
-	return catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}, ""
+	t := catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}
+	if catalog.IsBuiltinRangeType(t.Name) {
+		t.Class = cat.TypeClass(t, 0)
+	}
+	return t, ""
 }
 
 // reloadUserCastsFromHeap is B2.2a's cast reload — the generic heap-scan

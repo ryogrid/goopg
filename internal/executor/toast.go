@@ -324,7 +324,7 @@ func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bo
 			return nil, false, nil
 		}
 	default:
-		if v := rowValueOf(&d); v != nil && len(v.stored)+4 <= limit && v.isOf(ctx, &col.Type) {
+		if v := storedValueOf(&d); v != nil && len(v.stored)+4 <= limit && v.isOf(ctx, &col.Type) {
 			return nil, false, nil
 		}
 		// The fields of a row can take more bytes than their text.
@@ -356,7 +356,7 @@ func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bo
 // arrayStoredBound is an upper bound of the size of a stored array whose text
 // has n bytes: an element takes a separator and a character at least.
 func arrayStoredBound(t catalog.Type, n int) int {
-	if t.Class == catalog.ClassComposite {
+	if t.Class != 0 && t.Class != catalog.ClassEnum {
 		return arrayHeaderSize + 32*n // "()" has a header too
 	}
 	_, size, _, varlena, ok := arrayElemTypeInfo(t.Name)

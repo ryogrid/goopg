@@ -110,6 +110,7 @@ type storedType interface {
 	// decode reads a value, or an array if t is one.
 	decode(t *catalog.Type, data []byte, st array.OutputStyle) (Datum, int, error)
 	elemOID() uint32
+	arrayTypeOID() uint32
 	// encodeElem gives an element of an array.
 	encodeElem(text string, pos int) ([]byte, error)
 }
@@ -123,6 +124,10 @@ func (ctx *Context) storedType(t *catalog.Type) storedType {
 		}
 	case catalog.ClassComposite:
 		if s := ctx.rowState(t); s != nil {
+			return s
+		}
+	case catalog.ClassRange, catalog.ClassRange8, catalog.ClassMultirange, catalog.ClassMultirange8:
+		if s := ctx.rangeState(t); s != nil {
 			return s
 		}
 	}
@@ -370,7 +375,7 @@ func resolveColTypeInfo(cols []catalog.Column) []colTypeInfo {
 // enumTypeAttrs is the shape of every enum type.
 var enumTypeAttrs = userTypeAttrs{TypLen: 4, TypByVal: true, TypAlign: 'i', TypStorage: 'p'}
 
-// rowTypeAttrs is the shape of every composite type.
+// rowTypeAttrs is the shape of every composite type and of ranges of 8-byte values.
 var rowTypeAttrs = userTypeAttrs{TypLen: -1, TypAlign: 'd', TypStorage: 'x'}
 
 // colTypeDescriptor resolves one column type to its PG pg_type descriptor
@@ -387,6 +392,8 @@ func colTypeDescriptor(t catalog.Type) userTypeAttrs {
 	if t.Class != 0 && !t.IsArray {
 		if t.Class == catalog.ClassEnum {
 			return enumTypeAttrs
+		} else if catalog.PhysicalTypeAlignName(t) == 4 {
+			return userTypeAttrs{TypLen: -1, TypAlign: 'i', TypStorage: 'x'}
 		}
 		return rowTypeAttrs
 	}

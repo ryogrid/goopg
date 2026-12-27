@@ -13,6 +13,9 @@ const (
 	// compositeTuplesFeature says that composite values are stored as tuples. Earlier
 	// versions stored their text.
 	compositeTuplesFeature = "composite-tuples"
+	// rangeBoundsFeature says that ranges and multiranges are stored with their bounds in
+	// stored form. Earlier versions stored their text.
+	rangeBoundsFeature = "range-bounds"
 )
 
 // checkUserTypeFormats refuses a data directory with values that this version
@@ -40,6 +43,12 @@ func checkUserTypeFormats(dataDir string, cat *catalog.InMemory, record bool) er
 			return refuse("composite", name)
 		}
 		missing = append(missing, compositeTuplesFeature)
+	}
+	if !have[rangeBoundsFeature] {
+		if name := cat.UsedRangeType(); name != "" {
+			return refuse("range", name)
+		}
+		missing = append(missing, rangeBoundsFeature)
 	}
 	if !record || len(missing) == 0 {
 		return nil

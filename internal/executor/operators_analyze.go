@@ -1329,7 +1329,7 @@ const analyzeWidthThreshold = 1024
 func datumVariablePayloadWidth(d Datum) int {
 	switch d.Kind {
 	case KindString, KindBytes, KindEnum:
-		if v := rowValueOf(&d); v != nil {
+		if v := storedValueOf(&d); v != nil {
 			return len(v.String())
 		}
 		if d.ArenaID != 0 {
@@ -1465,7 +1465,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		}
 		nonNull++
 		width, payload := analyzeVarsizeAny(d), datumVariablePayloadWidth(d)
-		if (colType.IsArray || colType.Class == catalog.ClassComposite) && dsCtx != nil { // d is a text
+		if (colType.IsArray || colType.Class != 0 && colType.Class != catalog.ClassEnum) && dsCtx != nil { // d is a text
 			if n, ok := storedSize(dsCtx, colType, d, true); ok {
 				width, payload = n, n-4
 			}
@@ -1493,6 +1493,13 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	}
 
 	if nonNull == 0 {
+		return stats
+	}
+	if catalog.IsRangeClass(colType.Class) && !colType.IsArray {
+		// compute_range_stats has no most common values. Its histograms of the bounds and
+		// of the lengths are not made: no estimate uses them.
+		stats.NDistinctFrac = 1 - stats.NullFrac
+		stats.NDistinct = int64(stats.NDistinctFrac*float64(totalRows) + 0.5)
 		return stats
 	}
 	// Without a value to sort, nothing is repeated: the column is taken as unique.

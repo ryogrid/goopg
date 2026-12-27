@@ -128,7 +128,7 @@ func (o *ddlOp) rowTypeReader(tbl *catalog.Table, drop int) *Context {
 		return nil
 	}
 	reader := *o.ctx
-	reader.enumStates, reader.rowStates, reader.userColTypes = nil, nil, nil
+	reader.enumStates, reader.rowStates, reader.rangeStates, reader.userColTypes = nil, nil, nil, nil
 	rt.Attrs[drop].Dropped = true
 	t := catalog.Type{Name: tbl.Name, RowTypeOID: tbl.RowTypeOID, Class: catalog.ClassComposite}
 	s := &rowState{ctx: &reader, typ: t}

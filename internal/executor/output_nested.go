@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/array"
+	"github.com/goopg/goopg/internal/utils/adt/ranges"
 )
 
 // Arrays, records of a named type and ranges are text inside the server too.
@@ -166,7 +167,7 @@ func (f *outputFunc) appendNested(dst []byte, text string, st *OutputStyle, ctx 
 		if rangeHasUbound(flags) {
 			upper = f.parts[0].restyle(upper, st, ctx)
 		}
-		return append(dst, rangeDeparse(flags, lower, upper)...)
+		return ranges.AppendText(dst, flags, lower, upper)
 	}
 	return append(dst, text...)
 }

@@ -15148,7 +15148,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 	// Composite (row) type: record_ops, keyed field by field
 	// (btree_record_key.go). M0149-0046b.
 	if !isSupportedBTreeKeyType(col.Type.Name) {
-		if fields, ok := compositeKeyFields(ctx, col.Type.Name); ok {
+		if fields, ok := compositeKeyFields(ctx, col.Type); ok {
 			return encodeRecordBTreeKey(ctx, v, col, fields, pos)
 		}
 	}

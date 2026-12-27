@@ -59,6 +59,7 @@ func forgetEnums(ctx *Context) {
 	}
 	clear(ctx.enumStates)
 	clear(ctx.rowStates)
+	clear(ctx.rangeStates)
 	clear(ctx.userColTypes)
 }
 
@@ -112,6 +113,8 @@ func (s *enumState) arrayStyle(st array.OutputStyle) array.OutputStyle {
 }
 
 func (s *enumState) elemOID() uint32 { return s.seen.Load().OID }
+
+func (s *enumState) arrayTypeOID() uint32 { return s.seen.Load().ArrayOID }
 
 func (s *enumState) encodeElem(text string, pos int) ([]byte, error) {
 	oid, err := s.oidOf(text, pos)

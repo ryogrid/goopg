@@ -8,10 +8,12 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/adt/array"
+	"github.com/goopg/goopg/internal/utils/adt/ranges"
 )
 
 // RowDef has the attributes of a composite type or of the row type of a relation by
-// number, for the values in a tuple.
+// number, for the values in a tuple. That of a range or multirange type has two, the
+// bounds.
 type RowDef struct {
 	OID   uint32
 	Attrs []AttrDef
@@ -29,7 +31,9 @@ type AttrDef struct {
 }
 
 func rowDefFor(c *catalog.InMemory, t catalog.Type, db uint32) *RowDef {
-	if t.Class != catalog.ClassComposite {
+	if catalog.IsRangeClass(t.Class) {
+		return rangeDefFor(c, t, db)
+	} else if t.Class != catalog.ClassComposite {
 		return nil
 	}
 	rt, ok := c.RowTypeOf(t, db)
@@ -45,6 +49,19 @@ func rowDefFor(c *catalog.InMemory, t catalog.Type, db uint32) *RowDef {
 		}
 	}
 	return def
+}
+
+func rangeDefFor(c *catalog.InMemory, t catalog.Type, db uint32) *RowDef {
+	r, multi := c.RangeOf(t, db)
+	if r == nil {
+		return nil
+	}
+	oid := r.OID
+	if multi {
+		oid = r.MultirangeOID
+	}
+	bound := AttrDef{Name: r.Sub.Name, Type: r.Sub.Type, Enum: c.EnumOfColumn(&r.Sub, db), Row: rowDefFor(c, r.Sub.Type, db)}
+	return &RowDef{OID: oid, Attrs: []AttrDef{bound, bound}}
 }
 
 // sameRow says that two states of a row type give the same text.
@@ -109,7 +126,41 @@ func (u userValue) text(payload []byte, regOut func(string, uint32) string) ([]b
 	if u.row == nil {
 		return nil, fmt.Errorf("the attributes of type %s are not known", u.t.Name)
 	}
+	if u.t.Class != catalog.ClassComposite {
+		return u.row.rangeText(payload, catalog.IsMultirangeClass(u.t.Class), regOut)
+	}
 	return u.row.text(payload, regOut)
+}
+
+// rangeText is range_out or multirange_out.
+func (r *RowDef) rangeText(p []byte, multi bool, regOut func(string, uint32) string) ([]byte, error) {
+	parts, err := ranges.Read(p, multi, r.OID, catalog.PhysicalTypeAlignName(r.Attrs[0].Type))
+	if err != nil {
+		return nil, err
+	}
+	var out []byte
+	for i, part := range parts {
+		var texts [2]string
+		off := 0
+		for j := range r.Attrs {
+			if part.Bitmap()>>j&1 == 0 {
+				continue
+			}
+			text, end, err := r.Attrs[j].decode(part.Bounds, off, regOut)
+			if err != nil {
+				return nil, err
+			}
+			texts[j], off = string(text), end
+		}
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = ranges.AppendText(out, part.Flags, texts[0], texts[1])
+	}
+	if multi {
+		out = append(append([]byte{'{'}, out...), '}')
+	}
+	return out, nil
 }
 
 // text is record_out of a stored value without its length.

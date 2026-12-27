@@ -254,6 +254,7 @@ type Context struct {
 	userColTypes   map[columnList][]colTypeInfo       // see colTypes
 	enumStates     map[string]*enumState              // by type name
 	rowStates      map[rowStateKey]*rowState          // see rowState
+	rangeStates    map[string]*rangeState             // by type name
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// parentVirtual holds the virtual columns of a table for rows of another one
 	// that is below it, by their column lists.

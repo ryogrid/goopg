@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/utils/adt/array"
+	"github.com/goopg/goopg/internal/utils/adt/ranges"
 )
 
 // PostgreSQL has the values of an enum type in stored expressions as constants with
@@ -102,7 +103,7 @@ func (c *enumLabelChange) rangeValue(rt *catalog.RangeType, text string) (string
 	}
 	bound(rangeHasLbound(flags), &lower)
 	bound(rangeHasUbound(flags), &upper)
-	return rangeDeparse(flags, lower, upper), changed
+	return string(ranges.AppendText(nil, flags, lower, upper)), changed
 }
 
 func (c *enumLabelChange) literals(sql string) *literalRewriter {

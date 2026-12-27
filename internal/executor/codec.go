@@ -622,7 +622,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	// Type.IsArray=true; its value is the array text "{1,2}". Encode it as a
 	// PG-native ArrayType varlena blob BEFORE the element-type switch (which
 	// would otherwise try to parse "{1,2}" as a scalar int4). M0118-0002.
-	if t.Class != 0 && ctx == nil {
+	if t.Class != 0 && ctx == nil && !catalog.IsBuiltinRangeType(t.Name) {
 		return nil, fmt.Errorf("a value of type %s cannot be encoded without a catalog", t.Name)
 	}
 	if t.IsArray {
@@ -632,6 +632,8 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		return encodeEnum(ctx, &t, d, pos)
 	} else if t.Class == catalog.ClassComposite {
 		return encodeRowValue(ctx, &t, d, pos)
+	} else if t.Class != 0 {
+		return encodeRange(ctx, &t, d, pos)
 	}
 	switch t.Name {
 	case "bool", "boolean":
