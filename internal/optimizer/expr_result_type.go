@@ -47,6 +47,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		return x.Type, true
 	case *CTIDExpr:
 		return catalog.Type{Name: "tid"}, true
+	case *ExecParamRef: // an outer column, as subplan_lower.go leaves it
+		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *ParamRef:
 		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *NullConst:
