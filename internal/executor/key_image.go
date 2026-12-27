@@ -3,6 +3,7 @@ package executor
 import (
 	"encoding/binary"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -343,7 +344,9 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 			}
 			return append(buf, k...), nil
 		}
-	case "int2vector", "oidvector":
+	case "oidvector":
+		return oidVectorKey
+	case "int2vector":
 		return nil
 	}
 	if info, ok := lookupRangeTypeForIO(name, ctx); ok {
@@ -372,6 +375,32 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 		}
 	}
 	return nil
+}
+
+// oidVectorKey is the order of btoidvectorcmp: a shorter vector is less.
+func oidVectorKey(_ *Context, buf []byte, d Datum) ([]byte, error) {
+	oids, err := oidVectorOfText(d.StringValue())
+	if err != nil {
+		return nil, err
+	}
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(oids)))
+	for _, o := range oids {
+		buf = binary.BigEndian.AppendUint32(buf, o)
+	}
+	return buf, nil
+}
+
+func oidVectorOfText(s string) ([]uint32, error) {
+	fields := strings.Fields(s)
+	oids := make([]uint32, len(fields))
+	for i, f := range fields {
+		o, err := strconv.ParseUint(f, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		oids[i] = uint32(o)
+	}
+	return oids, nil
 }
 
 // enumKeyEncoder is the order of enum_cmp.

@@ -176,17 +176,23 @@ func (s *Server) logServerLogLine(msg, prefix string) {
 // parsed, as exec_simple_query and exec_parse_message set
 // debug_query_string and report the query text first. A parse or analysis
 // error then still has a STATEMENT line, and pg_stat_activity.query shows
-// the failed text, as in PG. The backend state is left as it is: the
-// dispatch path reports active/idle around execution.
+// the failed text, as in PG. Bind and Execute report the text again. The state
+// ends with ReadyForQuery (installXactHooks).
 func (s *Server) noteDebugQuery(q string) {
 	reg, procNum, ok := activity.LookupCurrentGoroutine()
-	if !ok || reg == nil || q == "" {
+	if ok {
+		reportRunning(reg, procNum, q)
+	}
+}
+
+func reportRunning(reg *activity.ActivityRegistry, procNum int32, q string) {
+	if reg == nil || q == "" {
 		return
 	}
 	if len(q) > 1024 {
 		q = q[:1024] // the dispatch path's track_activity_query_size cut
 	}
-	reg.UpdateState(procNum, "", q)
+	reg.UpdateState(procNum, "active", q)
 }
 
 // portalParamsContext is params.c ParamsErrorCallback's text for a portal's

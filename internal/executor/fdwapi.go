@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -336,6 +337,15 @@ func BeginForeignScans(ctx *Context, node optimizer.Node) error {
 	if len(scans) == 0 {
 		return nil
 	}
+	// An error of an earlier scan comes before one of a later scan.
+	begun := func() error {
+		for _, scan := range scans {
+			if err := foreignScanBegun(ctx.begunScans[scan]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	pruned := prunedPartitions(ctx, node)
 	for _, scan := range scans {
 		routine, ok := scan.Routine.(FdwExecRoutine)
@@ -344,23 +354,18 @@ func BeginForeignScans(ctx *Context, node optimizer.Node) error {
 			continue
 		}
 		if err := openForeignRels(ctx, scan); err != nil {
-			return err
+			return cmp.Or(begun(), err)
 		}
 		state, err := routine.BeginForeignScan(ctx, scan)
 		if err != nil {
-			return err
+			return cmp.Or(begun(), err)
 		}
 		if ctx.begunScans == nil {
 			ctx.begunScans = map[*optimizer.ForeignScan]ForeignScanState{}
 		}
 		ctx.begunScans[scan] = state
 	}
-	for _, scan := range scans {
-		if err := foreignScanBegun(ctx.begunScans[scan]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return begun()
 }
 
 func foreignScanBegun(state ForeignScanState) error {

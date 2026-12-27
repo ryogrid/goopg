@@ -295,7 +295,7 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 			return false
 		}
 	case *PgInputErrorInfo, *PgGetPublicationTables, *PgGetSequenceData, *PgWalSummaryContents,
-		*PgSequenceParameters, *PgAvailableWalSummaries, *PgGetCatalogForeignKeys,
+		*PgAvailableWalSummaries, *PgGetCatalogForeignKeys,
 		*PgPartitionTree, *PgOptionsToTable:
 		// Catalog SRFs backed by the same leader-only callbacks a worker
 		// context nils (the hazard tableIsUnsafeForParallel refuses for
@@ -503,7 +503,11 @@ func firstParallelUnsafeClause(clauses []*restrictInfo, cat catalog.Catalog) int
 // Everything else (Vars, Consts, operators, casts, CASE, IS NULL, …) is safe.
 // Operators are functions too and PG checks the underlying proc; goopg's
 // builtin operators are all parallel-safe, so BinaryOp / UnaryOp pass.
-func isParallelSafeExpr(e Expr, cat catalog.Catalog) bool {
+func isParallelSafeExpr(e Expr, cat catalog.Catalog) bool { return parallelSafeExpr(e, cat, false) }
+
+// parallelSafeExpr is isParallelSafeExpr. With bound, the values that e reads from an
+// outer row come from a nested loop that the same worker runs.
+func parallelSafeExpr(e Expr, cat catalog.Catalog, bound bool) bool {
 	if e == nil {
 		return true
 	}
@@ -525,7 +529,9 @@ func isParallelSafeExpr(e Expr, cat catalog.Catalog) bool {
 				if !funcCallIsParallelSafe(v, cat) {
 					safe = false
 				}
-			case *OuterColumnRef, *ExecParamRef:
+			case *OuterColumnRef:
+				safe = safe && bound
+			case *ExecParamRef:
 				safe = false
 			}
 			// A multi-assignment row subquery stays restricted: only the

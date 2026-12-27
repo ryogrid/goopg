@@ -1,0 +1,1419 @@
+-- Table functions of pg_catalog: columns and types, NULL arguments, use in the select list.
+drop table if exists zz; create temp table zz as select * from pg_config() limit 0;
+NOTICE:  table "zz" does not exist, skipping
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+ attname | format_type 
+---------+-------------
+ name    | text
+ setting | text
+(2 rows)
+
+select count(*) >= 0 from pg_config();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_config()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_cursor() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+    attname    |       format_type        
+---------------+--------------------------
+ name          | text
+ statement     | text
+ is_holdable   | boolean
+ is_binary     | boolean
+ is_scrollable | boolean
+ creation_time | timestamp with time zone
+(6 rows)
+
+select count(*) >= 0 from pg_cursor();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_cursor()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+    attname    |       format_type        
+---------------+--------------------------
+ name          | text
+ statement     | text
+ is_holdable   | boolean
+ is_binary     | boolean
+ is_scrollable | boolean
+ creation_time | timestamp with time zone
+(6 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_get_backend_memory_contexts() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+    attname    | format_type 
+---------------+-------------
+ name          | text
+ ident         | text
+ type          | text
+ level         | integer
+ path          | integer[]
+ total_bytes   | bigint
+ total_nblocks | bigint
+ free_bytes    | bigint
+ free_chunks   | bigint
+ used_bytes    | bigint
+(10 rows)
+
+select count(*) >= 0 from pg_get_backend_memory_contexts();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_get_backend_memory_contexts()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+    attname    | format_type 
+---------------+-------------
+ name          | text
+ ident         | text
+ type          | text
+ level         | integer
+ path          | integer[]
+ total_bytes   | bigint
+ total_nblocks | bigint
+ free_bytes    | bigint
+ free_chunks   | bigint
+ used_bytes    | bigint
+(10 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_get_wait_events() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+   attname   | format_type 
+-------------+-------------
+ type        | text
+ name        | text
+ description | text
+(3 rows)
+
+select count(*) >= 0 from pg_get_wait_events();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_get_wait_events()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_hba_file_rules() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+   attname   | format_type 
+-------------+-------------
+ rule_number | integer
+ file_name   | text
+ line_number | integer
+ type        | text
+ database    | text[]
+ user_name   | text[]
+ address     | text
+ netmask     | text
+ auth_method | text
+ options     | text[]
+ error       | text
+(11 rows)
+
+select count(*) >= 0 from pg_hba_file_rules();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_hba_file_rules()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_ident_file_mappings() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+   attname   | format_type 
+-------------+-------------
+ map_number  | integer
+ file_name   | text
+ line_number | integer
+ map_name    | text
+ sys_name    | text
+ pg_username | text
+ error       | text
+(7 rows)
+
+select count(*) >= 0 from pg_ident_file_mappings();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_ident_file_mappings()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_lock_status() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+      attname       |       format_type        
+--------------------+--------------------------
+ locktype           | text
+ database           | oid
+ relation           | oid
+ page               | integer
+ tuple              | smallint
+ virtualxid         | text
+ transactionid      | xid
+ classid            | oid
+ objid              | oid
+ objsubid           | smallint
+ virtualtransaction | text
+ pid                | integer
+ mode               | text
+ granted            | boolean
+ fastpath           | boolean
+ waitstart          | timestamp with time zone
+(16 rows)
+
+select count(*) >= 0 from pg_lock_status();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_lock_status()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_prepared_statement() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+     attname     |       format_type        
+-----------------+--------------------------
+ name            | text
+ statement       | text
+ prepare_time    | timestamp with time zone
+ parameter_types | regtype[]
+ result_types    | regtype[]
+ from_sql        | boolean
+ generic_plans   | bigint
+ custom_plans    | bigint
+(8 rows)
+
+select count(*) >= 0 from pg_prepared_statement();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_prepared_statement()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_show_all_file_settings() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+  attname   | format_type 
+------------+-------------
+ sourcefile | text
+ sourceline | integer
+ seqno      | integer
+ name       | text
+ setting    | text
+ applied    | boolean
+ error      | text
+(7 rows)
+
+select count(*) >= 0 from pg_show_all_file_settings();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_show_all_file_settings()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_show_all_settings() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+     attname     | format_type 
+-----------------+-------------
+ name            | text
+ setting         | text
+ unit            | text
+ category        | text
+ short_desc      | text
+ extra_desc      | text
+ context         | text
+ vartype         | text
+ source          | text
+ min_val         | text
+ max_val         | text
+ enumvals        | text[]
+ boot_val        | text
+ reset_val       | text
+ sourcefile      | text
+ sourceline      | integer
+ pending_restart | boolean
+(17 rows)
+
+select count(*) >= 0 from pg_show_all_settings();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_show_all_settings()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_show_replication_origin_status() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+   attname   | format_type 
+-------------+-------------
+ local_id    | oid
+ external_id | text
+ remote_lsn  | pg_lsn
+ local_lsn   | pg_lsn
+(4 rows)
+
+select count(*) >= 0 from pg_show_replication_origin_status();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_show_replication_origin_status()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_stat_get_archiver() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+      attname       |       format_type        
+--------------------+--------------------------
+ archived_count     | bigint
+ last_archived_wal  | text
+ last_archived_time | timestamp with time zone
+ failed_count       | bigint
+ last_failed_wal    | text
+ last_failed_time   | timestamp with time zone
+ stats_reset        | timestamp with time zone
+(7 rows)
+
+select count(*) >= 0 from pg_stat_get_archiver();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_stat_get_archiver()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_stat_get_io() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+    attname     |       format_type        
+----------------+--------------------------
+ backend_type   | text
+ object         | text
+ context        | text
+ reads          | bigint
+ read_bytes     | numeric
+ read_time      | double precision
+ writes         | bigint
+ write_bytes    | numeric
+ write_time     | double precision
+ writebacks     | bigint
+ writeback_time | double precision
+ extends        | bigint
+ extend_bytes   | numeric
+ extend_time    | double precision
+ hits           | bigint
+ evictions      | bigint
+ reuses         | bigint
+ fsyncs         | bigint
+ fsync_time     | double precision
+ stats_reset    | timestamp with time zone
+(20 rows)
+
+select count(*) >= 0 from pg_stat_get_io();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_stat_get_io()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+    attname     |       format_type        
+----------------+--------------------------
+ backend_type   | text
+ object         | text
+ context        | text
+ reads          | bigint
+ read_bytes     | numeric
+ read_time      | double precision
+ writes         | bigint
+ write_bytes    | numeric
+ write_time     | double precision
+ writebacks     | bigint
+ writeback_time | double precision
+ extends        | bigint
+ extend_bytes   | numeric
+ extend_time    | double precision
+ hits           | bigint
+ evictions      | bigint
+ reuses         | bigint
+ fsyncs         | bigint
+ fsync_time     | double precision
+ stats_reset    | timestamp with time zone
+(20 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_stat_get_slru() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+   attname    |       format_type        
+--------------+--------------------------
+ name         | text
+ blks_zeroed  | bigint
+ blks_hit     | bigint
+ blks_read    | bigint
+ blks_written | bigint
+ blks_exists  | bigint
+ flushes      | bigint
+ truncates    | bigint
+ stats_reset  | timestamp with time zone
+(9 rows)
+
+select count(*) >= 0 from pg_stat_get_slru();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_stat_get_slru()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_stat_get_wal() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+     attname      |       format_type        
+------------------+--------------------------
+ wal_records      | bigint
+ wal_fpi          | bigint
+ wal_bytes        | numeric
+ wal_buffers_full | bigint
+ stats_reset      | timestamp with time zone
+(5 rows)
+
+select count(*) >= 0 from pg_stat_get_wal();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_stat_get_wal()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_prepared_xact() limit 0;
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+   attname   |       format_type        
+-------------+--------------------------
+ transaction | xid
+ gid         | text
+ prepared    | timestamp with time zone
+ ownerid     | oid
+ dbid        | oid
+(5 rows)
+
+select count(*) >= 0 from pg_prepared_xact();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_prepared_xact()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_get_replication_slots() limit 0;
+DROP TABLE
+ERROR:  column name "xmin" conflicts with a system column name
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+ERROR:  relation "zz" does not exist
+LINE 1: ...id, atttypmod) from pg_attribute where attrelid = 'zz'::regc...
+                                                             ^
+select count(*) >= 0 from pg_get_replication_slots();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_get_replication_slots()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+drop table if exists zz; create temp table zz as select * from pg_get_keywords() limit 0;
+NOTICE:  table "zz" does not exist, skipping
+DROP TABLE
+SELECT 0
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'zz'::regclass and attnum > 0 order by attnum;
+  attname  | format_type 
+-----------+-------------
+ word      | text
+ catcode   | "char"
+ barelabel | boolean
+ catdesc   | text
+ baredesc  | text
+(5 rows)
+
+select count(*) >= 0 from pg_get_keywords();
+ ?column? 
+----------
+ t
+(1 row)
+
+select pg_typeof(pg_get_keywords()) limit 0;
+ pg_typeof 
+-----------
+(0 rows)
+
+select * from aclexplode('{postgres=arwdDxtm/postgres,=r/postgres,pg_monitor=r*w/postgres}'::aclitem[]);
+ grantor | grantee | privilege_type | is_grantable 
+---------+---------+----------------+--------------
+      10 |      10 | INSERT         | f
+      10 |      10 | SELECT         | f
+      10 |      10 | UPDATE         | f
+      10 |      10 | DELETE         | f
+      10 |      10 | TRUNCATE       | f
+      10 |      10 | REFERENCES     | f
+      10 |      10 | TRIGGER        | f
+      10 |      10 | MAINTAIN       | f
+      10 |       0 | SELECT         | f
+      10 |    3373 | SELECT         | t
+      10 |    3373 | UPDATE         | f
+(11 rows)
+
+select aclexplode('{postgres=arwdDxtm/postgres,=r/postgres,pg_monitor=r*w/postgres}'::aclitem[]);
+      aclexplode      
+----------------------
+ (10,10,INSERT,f)
+ (10,10,SELECT,f)
+ (10,10,UPDATE,f)
+ (10,10,DELETE,f)
+ (10,10,TRUNCATE,f)
+ (10,10,REFERENCES,f)
+ (10,10,TRIGGER,f)
+ (10,10,MAINTAIN,f)
+ (10,0,SELECT,f)
+ (10,3373,SELECT,t)
+ (10,3373,UPDATE,f)
+(11 rows)
+
+select pg_typeof(x) from aclexplode('{postgres=arwdDxtm/postgres,=r/postgres,pg_monitor=r*w/postgres}'::aclitem[]) x limit 1;
+ pg_typeof 
+-----------
+ record
+(1 row)
+
+select * from pg_snapshot_xip('10:20:10,14,15'::pg_snapshot);
+ pg_snapshot_xip 
+-----------------
+              10
+              14
+              15
+(3 rows)
+
+select pg_snapshot_xip('10:20:10,14,15'::pg_snapshot);
+ pg_snapshot_xip 
+-----------------
+              10
+              14
+              15
+(3 rows)
+
+select pg_typeof(x) from pg_snapshot_xip('10:20:10,14,15'::pg_snapshot) x limit 1;
+ pg_typeof 
+-----------
+ xid8
+(1 row)
+
+select * from txid_snapshot_xip('10:20:10,14,15'::txid_snapshot);
+ txid_snapshot_xip 
+-------------------
+                10
+                14
+                15
+(3 rows)
+
+select txid_snapshot_xip('10:20:10,14,15'::txid_snapshot);
+ txid_snapshot_xip 
+-------------------
+                10
+                14
+                15
+(3 rows)
+
+select pg_typeof(x) from txid_snapshot_xip('10:20:10,14,15'::txid_snapshot) x limit 1;
+ pg_typeof 
+-----------
+ bigint
+(1 row)
+
+select * from pg_split_walfile_name('000000010000000100C000AB');
+ segment_number | timeline_id 
+----------------+-------------
+       12583339 |           1
+(1 row)
+
+select pg_split_walfile_name('000000010000000100C000AB');
+ pg_split_walfile_name 
+-----------------------
+ (12583339,1)
+(1 row)
+
+select pg_typeof(x) from pg_split_walfile_name('000000010000000100C000AB') x limit 1;
+ pg_typeof 
+-----------
+ record
+(1 row)
+
+select * from pg_split_walfile_name(null);
+ segment_number | timeline_id 
+----------------+-------------
+                |            
+(1 row)
+
+select pg_split_walfile_name(null);
+ pg_split_walfile_name 
+-----------------------
+ 
+(1 row)
+
+select * from pg_tablespace_databases(1663) order by 1;
+ pg_tablespace_databases 
+-------------------------
+                       1
+                       4
+                       5
+(3 rows)
+
+select pg_typeof(x) from pg_tablespace_databases(1663) x limit 1;
+ pg_typeof 
+-----------
+ oid
+(1 row)
+
+select * from pg_tablespace_databases(null);
+ pg_tablespace_databases 
+-------------------------
+(0 rows)
+
+select pg_tablespace_databases(null);
+ pg_tablespace_databases 
+-------------------------
+(0 rows)
+
+select * from pg_walfile_name_offset('1/ABCDEF12'::pg_lsn);
+        file_name         | file_offset 
+--------------------------+-------------
+ 0000000100000001000000AB |    13496082
+(1 row)
+
+select pg_walfile_name_offset('1/ABCDEF12'::pg_lsn);
+       pg_walfile_name_offset        
+-------------------------------------
+ (0000000100000001000000AB,13496082)
+(1 row)
+
+select pg_typeof(x) from pg_walfile_name_offset('1/ABCDEF12'::pg_lsn) x limit 1;
+ pg_typeof 
+-----------
+ record
+(1 row)
+
+select * from pg_walfile_name_offset(null);
+ file_name | file_offset 
+-----------+-------------
+           |            
+(1 row)
+
+select pg_walfile_name_offset(null);
+ pg_walfile_name_offset 
+------------------------
+ 
+(1 row)
+
+select * from ts_debug('english','The brightest supernovaes http://a.b/c 1.5e3');
+   alias   |     description     |    token    |  dictionaries  |  dictionary  |   lexemes   
+-----------+---------------------+-------------+----------------+--------------+-------------
+ asciiword | Word, all ASCII     | The         | {english_stem} | english_stem | {}
+ blank     | Space symbols       |             | {}             |              | 
+ asciiword | Word, all ASCII     | brightest   | {english_stem} | english_stem | {brightest}
+ blank     | Space symbols       |             | {}             |              | 
+ asciiword | Word, all ASCII     | supernovaes | {english_stem} | english_stem | {supernova}
+ blank     | Space symbols       |             | {}             |              | 
+ protocol  | Protocol head       | http://     | {}             |              | 
+ file      | File or path name   | a.b/c       | {simple}       | simple       | {a.b/c}
+ blank     | Space symbols       |             | {}             |              | 
+ sfloat    | Scientific notation | 1.5e3       | {simple}       | simple       | {1.5e3}
+(10 rows)
+
+select ts_debug('english','The brightest supernovaes http://a.b/c 1.5e3');
+                                     ts_debug                                      
+-----------------------------------------------------------------------------------
+ (asciiword,"Word, all ASCII",The,{english_stem},english_stem,{})
+ (blank,"Space symbols"," ",{},,)
+ (asciiword,"Word, all ASCII",brightest,{english_stem},english_stem,{brightest})
+ (blank,"Space symbols"," ",{},,)
+ (asciiword,"Word, all ASCII",supernovaes,{english_stem},english_stem,{supernova})
+ (blank,"Space symbols"," ",{},,)
+ (protocol,"Protocol head",http://,{},,)
+ (file,"File or path name",a.b/c,{simple},simple,{a.b/c})
+ (blank,"Space symbols"," ",{},,)
+ (sfloat,"Scientific notation",1.5e3,{simple},simple,{1.5e3})
+(10 rows)
+
+select pg_typeof(x) from ts_debug('english','The brightest supernovaes http://a.b/c 1.5e3') x limit 1;
+ pg_typeof 
+-----------
+ record
+(1 row)
+
+select * from ts_parse('default','foo-bar 123 <b>x</b> a@b.de');
+ tokid |  token  
+-------+---------
+    16 | foo-bar
+    11 | foo
+    12 | -
+    11 | bar
+    12 |  
+    22 | 123
+    12 |  
+    13 | <b>
+     1 | x
+    13 | </b>
+    12 |  
+     4 | a@b.de
+(12 rows)
+
+select ts_parse('default','foo-bar 123 <b>x</b> a@b.de');
+   ts_parse   
+--------------
+ (16,foo-bar)
+ (11,foo)
+ (12,-)
+ (11,bar)
+ (12," ")
+ (22,123)
+ (12," ")
+ (13,<b>)
+ (1,x)
+ (13,</b>)
+ (12," ")
+ (4,a@b.de)
+(12 rows)
+
+select pg_typeof(x) from ts_parse('default','foo-bar 123 <b>x</b> a@b.de') x limit 1;
+ pg_typeof 
+-----------
+ record
+(1 row)
+
+select * from pg_get_keywords() order by word collate "C";
+       word        | catcode | barelabel |                   catdesc                    |     baredesc      
+-------------------+---------+-----------+----------------------------------------------+-------------------
+ abort             | U       | t         | unreserved                                   | can be bare label
+ absent            | U       | t         | unreserved                                   | can be bare label
+ absolute          | U       | t         | unreserved                                   | can be bare label
+ access            | U       | t         | unreserved                                   | can be bare label
+ action            | U       | t         | unreserved                                   | can be bare label
+ add               | U       | t         | unreserved                                   | can be bare label
+ admin             | U       | t         | unreserved                                   | can be bare label
+ after             | U       | t         | unreserved                                   | can be bare label
+ aggregate         | U       | t         | unreserved                                   | can be bare label
+ all               | R       | t         | reserved                                     | can be bare label
+ also              | U       | t         | unreserved                                   | can be bare label
+ alter             | U       | t         | unreserved                                   | can be bare label
+ always            | U       | t         | unreserved                                   | can be bare label
+ analyse           | R       | t         | reserved                                     | can be bare label
+ analyze           | R       | t         | reserved                                     | can be bare label
+ and               | R       | t         | reserved                                     | can be bare label
+ any               | R       | t         | reserved                                     | can be bare label
+ array             | R       | f         | reserved                                     | requires AS
+ as                | R       | f         | reserved                                     | requires AS
+ asc               | R       | t         | reserved                                     | can be bare label
+ asensitive        | U       | t         | unreserved                                   | can be bare label
+ assertion         | U       | t         | unreserved                                   | can be bare label
+ assignment        | U       | t         | unreserved                                   | can be bare label
+ asymmetric        | R       | t         | reserved                                     | can be bare label
+ at                | U       | t         | unreserved                                   | can be bare label
+ atomic            | U       | t         | unreserved                                   | can be bare label
+ attach            | U       | t         | unreserved                                   | can be bare label
+ attribute         | U       | t         | unreserved                                   | can be bare label
+ authorization     | T       | t         | reserved (can be function or type name)      | can be bare label
+ backward          | U       | t         | unreserved                                   | can be bare label
+ before            | U       | t         | unreserved                                   | can be bare label
+ begin             | U       | t         | unreserved                                   | can be bare label
+ between           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ bigint            | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ binary            | T       | t         | reserved (can be function or type name)      | can be bare label
+ bit               | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ boolean           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ both              | R       | t         | reserved                                     | can be bare label
+ breadth           | U       | t         | unreserved                                   | can be bare label
+ by                | U       | t         | unreserved                                   | can be bare label
+ cache             | U       | t         | unreserved                                   | can be bare label
+ call              | U       | t         | unreserved                                   | can be bare label
+ called            | U       | t         | unreserved                                   | can be bare label
+ cascade           | U       | t         | unreserved                                   | can be bare label
+ cascaded          | U       | t         | unreserved                                   | can be bare label
+ case              | R       | t         | reserved                                     | can be bare label
+ cast              | R       | t         | reserved                                     | can be bare label
+ catalog           | U       | t         | unreserved                                   | can be bare label
+ chain             | U       | t         | unreserved                                   | can be bare label
+ char              | C       | f         | unreserved (cannot be function or type name) | requires AS
+ character         | C       | f         | unreserved (cannot be function or type name) | requires AS
+ characteristics   | U       | t         | unreserved                                   | can be bare label
+ check             | R       | t         | reserved                                     | can be bare label
+ checkpoint        | U       | t         | unreserved                                   | can be bare label
+ class             | U       | t         | unreserved                                   | can be bare label
+ close             | U       | t         | unreserved                                   | can be bare label
+ cluster           | U       | t         | unreserved                                   | can be bare label
+ coalesce          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ collate           | R       | t         | reserved                                     | can be bare label
+ collation         | T       | t         | reserved (can be function or type name)      | can be bare label
+ column            | R       | t         | reserved                                     | can be bare label
+ columns           | U       | t         | unreserved                                   | can be bare label
+ comment           | U       | t         | unreserved                                   | can be bare label
+ comments          | U       | t         | unreserved                                   | can be bare label
+ commit            | U       | t         | unreserved                                   | can be bare label
+ committed         | U       | t         | unreserved                                   | can be bare label
+ compression       | U       | t         | unreserved                                   | can be bare label
+ concurrently      | T       | t         | reserved (can be function or type name)      | can be bare label
+ conditional       | U       | t         | unreserved                                   | can be bare label
+ configuration     | U       | t         | unreserved                                   | can be bare label
+ conflict          | U       | t         | unreserved                                   | can be bare label
+ connection        | U       | t         | unreserved                                   | can be bare label
+ constraint        | R       | t         | reserved                                     | can be bare label
+ constraints       | U       | t         | unreserved                                   | can be bare label
+ content           | U       | t         | unreserved                                   | can be bare label
+ continue          | U       | t         | unreserved                                   | can be bare label
+ conversion        | U       | t         | unreserved                                   | can be bare label
+ copy              | U       | t         | unreserved                                   | can be bare label
+ cost              | U       | t         | unreserved                                   | can be bare label
+ create            | R       | f         | reserved                                     | requires AS
+ cross             | T       | t         | reserved (can be function or type name)      | can be bare label
+ csv               | U       | t         | unreserved                                   | can be bare label
+ cube              | U       | t         | unreserved                                   | can be bare label
+ current           | U       | t         | unreserved                                   | can be bare label
+ current_catalog   | R       | t         | reserved                                     | can be bare label
+ current_date      | R       | t         | reserved                                     | can be bare label
+ current_role      | R       | t         | reserved                                     | can be bare label
+ current_schema    | T       | t         | reserved (can be function or type name)      | can be bare label
+ current_time      | R       | t         | reserved                                     | can be bare label
+ current_timestamp | R       | t         | reserved                                     | can be bare label
+ current_user      | R       | t         | reserved                                     | can be bare label
+ cursor            | U       | t         | unreserved                                   | can be bare label
+ cycle             | U       | t         | unreserved                                   | can be bare label
+ data              | U       | t         | unreserved                                   | can be bare label
+ database          | U       | t         | unreserved                                   | can be bare label
+ day               | U       | f         | unreserved                                   | requires AS
+ deallocate        | U       | t         | unreserved                                   | can be bare label
+ dec               | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ decimal           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ declare           | U       | t         | unreserved                                   | can be bare label
+ default           | R       | t         | reserved                                     | can be bare label
+ defaults          | U       | t         | unreserved                                   | can be bare label
+ deferrable        | R       | t         | reserved                                     | can be bare label
+ deferred          | U       | t         | unreserved                                   | can be bare label
+ definer           | U       | t         | unreserved                                   | can be bare label
+ delete            | U       | t         | unreserved                                   | can be bare label
+ delimiter         | U       | t         | unreserved                                   | can be bare label
+ delimiters        | U       | t         | unreserved                                   | can be bare label
+ depends           | U       | t         | unreserved                                   | can be bare label
+ depth             | U       | t         | unreserved                                   | can be bare label
+ desc              | R       | t         | reserved                                     | can be bare label
+ detach            | U       | t         | unreserved                                   | can be bare label
+ dictionary        | U       | t         | unreserved                                   | can be bare label
+ disable           | U       | t         | unreserved                                   | can be bare label
+ discard           | U       | t         | unreserved                                   | can be bare label
+ distinct          | R       | t         | reserved                                     | can be bare label
+ do                | R       | t         | reserved                                     | can be bare label
+ document          | U       | t         | unreserved                                   | can be bare label
+ domain            | U       | t         | unreserved                                   | can be bare label
+ double            | U       | t         | unreserved                                   | can be bare label
+ drop              | U       | t         | unreserved                                   | can be bare label
+ each              | U       | t         | unreserved                                   | can be bare label
+ else              | R       | t         | reserved                                     | can be bare label
+ empty             | U       | t         | unreserved                                   | can be bare label
+ enable            | U       | t         | unreserved                                   | can be bare label
+ encoding          | U       | t         | unreserved                                   | can be bare label
+ encrypted         | U       | t         | unreserved                                   | can be bare label
+ end               | R       | t         | reserved                                     | can be bare label
+ enforced          | U       | t         | unreserved                                   | can be bare label
+ enum              | U       | t         | unreserved                                   | can be bare label
+ error             | U       | t         | unreserved                                   | can be bare label
+ escape            | U       | t         | unreserved                                   | can be bare label
+ event             | U       | t         | unreserved                                   | can be bare label
+ except            | R       | f         | reserved                                     | requires AS
+ exclude           | U       | t         | unreserved                                   | can be bare label
+ excluding         | U       | t         | unreserved                                   | can be bare label
+ exclusive         | U       | t         | unreserved                                   | can be bare label
+ execute           | U       | t         | unreserved                                   | can be bare label
+ exists            | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ explain           | U       | t         | unreserved                                   | can be bare label
+ expression        | U       | t         | unreserved                                   | can be bare label
+ extension         | U       | t         | unreserved                                   | can be bare label
+ external          | U       | t         | unreserved                                   | can be bare label
+ extract           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ false             | R       | t         | reserved                                     | can be bare label
+ family            | U       | t         | unreserved                                   | can be bare label
+ fetch             | R       | f         | reserved                                     | requires AS
+ filter            | U       | f         | unreserved                                   | requires AS
+ finalize          | U       | t         | unreserved                                   | can be bare label
+ first             | U       | t         | unreserved                                   | can be bare label
+ float             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ following         | U       | t         | unreserved                                   | can be bare label
+ for               | R       | f         | reserved                                     | requires AS
+ force             | U       | t         | unreserved                                   | can be bare label
+ foreign           | R       | t         | reserved                                     | can be bare label
+ format            | U       | t         | unreserved                                   | can be bare label
+ forward           | U       | t         | unreserved                                   | can be bare label
+ freeze            | T       | t         | reserved (can be function or type name)      | can be bare label
+ from              | R       | f         | reserved                                     | requires AS
+ full              | T       | t         | reserved (can be function or type name)      | can be bare label
+ function          | U       | t         | unreserved                                   | can be bare label
+ functions         | U       | t         | unreserved                                   | can be bare label
+ generated         | U       | t         | unreserved                                   | can be bare label
+ global            | U       | t         | unreserved                                   | can be bare label
+ grant             | R       | f         | reserved                                     | requires AS
+ granted           | U       | t         | unreserved                                   | can be bare label
+ greatest          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ group             | R       | f         | reserved                                     | requires AS
+ grouping          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ groups            | U       | t         | unreserved                                   | can be bare label
+ handler           | U       | t         | unreserved                                   | can be bare label
+ having            | R       | f         | reserved                                     | requires AS
+ header            | U       | t         | unreserved                                   | can be bare label
+ hold              | U       | t         | unreserved                                   | can be bare label
+ hour              | U       | f         | unreserved                                   | requires AS
+ identity          | U       | t         | unreserved                                   | can be bare label
+ if                | U       | t         | unreserved                                   | can be bare label
+ ilike             | T       | t         | reserved (can be function or type name)      | can be bare label
+ immediate         | U       | t         | unreserved                                   | can be bare label
+ immutable         | U       | t         | unreserved                                   | can be bare label
+ implicit          | U       | t         | unreserved                                   | can be bare label
+ import            | U       | t         | unreserved                                   | can be bare label
+ in                | R       | t         | reserved                                     | can be bare label
+ include           | U       | t         | unreserved                                   | can be bare label
+ including         | U       | t         | unreserved                                   | can be bare label
+ increment         | U       | t         | unreserved                                   | can be bare label
+ indent            | U       | t         | unreserved                                   | can be bare label
+ index             | U       | t         | unreserved                                   | can be bare label
+ indexes           | U       | t         | unreserved                                   | can be bare label
+ inherit           | U       | t         | unreserved                                   | can be bare label
+ inherits          | U       | t         | unreserved                                   | can be bare label
+ initially         | R       | t         | reserved                                     | can be bare label
+ inline            | U       | t         | unreserved                                   | can be bare label
+ inner             | T       | t         | reserved (can be function or type name)      | can be bare label
+ inout             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ input             | U       | t         | unreserved                                   | can be bare label
+ insensitive       | U       | t         | unreserved                                   | can be bare label
+ insert            | U       | t         | unreserved                                   | can be bare label
+ instead           | U       | t         | unreserved                                   | can be bare label
+ int               | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ integer           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ intersect         | R       | f         | reserved                                     | requires AS
+ interval          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ into              | R       | f         | reserved                                     | requires AS
+ invoker           | U       | t         | unreserved                                   | can be bare label
+ is                | T       | t         | reserved (can be function or type name)      | can be bare label
+ isnull            | T       | f         | reserved (can be function or type name)      | requires AS
+ isolation         | U       | t         | unreserved                                   | can be bare label
+ join              | T       | t         | reserved (can be function or type name)      | can be bare label
+ json              | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_array        | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_arrayagg     | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_exists       | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_object       | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_objectagg    | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_query        | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_scalar       | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_serialize    | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_table        | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ json_value        | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ keep              | U       | t         | unreserved                                   | can be bare label
+ key               | U       | t         | unreserved                                   | can be bare label
+ keys              | U       | t         | unreserved                                   | can be bare label
+ label             | U       | t         | unreserved                                   | can be bare label
+ language          | U       | t         | unreserved                                   | can be bare label
+ large             | U       | t         | unreserved                                   | can be bare label
+ last              | U       | t         | unreserved                                   | can be bare label
+ lateral           | R       | t         | reserved                                     | can be bare label
+ leading           | R       | t         | reserved                                     | can be bare label
+ leakproof         | U       | t         | unreserved                                   | can be bare label
+ least             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ left              | T       | t         | reserved (can be function or type name)      | can be bare label
+ level             | U       | t         | unreserved                                   | can be bare label
+ like              | T       | t         | reserved (can be function or type name)      | can be bare label
+ limit             | R       | f         | reserved                                     | requires AS
+ listen            | U       | t         | unreserved                                   | can be bare label
+ load              | U       | t         | unreserved                                   | can be bare label
+ local             | U       | t         | unreserved                                   | can be bare label
+ localtime         | R       | t         | reserved                                     | can be bare label
+ localtimestamp    | R       | t         | reserved                                     | can be bare label
+ location          | U       | t         | unreserved                                   | can be bare label
+ lock              | U       | t         | unreserved                                   | can be bare label
+ locked            | U       | t         | unreserved                                   | can be bare label
+ logged            | U       | t         | unreserved                                   | can be bare label
+ mapping           | U       | t         | unreserved                                   | can be bare label
+ match             | U       | t         | unreserved                                   | can be bare label
+ matched           | U       | t         | unreserved                                   | can be bare label
+ materialized      | U       | t         | unreserved                                   | can be bare label
+ maxvalue          | U       | t         | unreserved                                   | can be bare label
+ merge             | U       | t         | unreserved                                   | can be bare label
+ merge_action      | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ method            | U       | t         | unreserved                                   | can be bare label
+ minute            | U       | f         | unreserved                                   | requires AS
+ minvalue          | U       | t         | unreserved                                   | can be bare label
+ mode              | U       | t         | unreserved                                   | can be bare label
+ month             | U       | f         | unreserved                                   | requires AS
+ move              | U       | t         | unreserved                                   | can be bare label
+ name              | U       | t         | unreserved                                   | can be bare label
+ names             | U       | t         | unreserved                                   | can be bare label
+ national          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ natural           | T       | t         | reserved (can be function or type name)      | can be bare label
+ nchar             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ nested            | U       | t         | unreserved                                   | can be bare label
+ new               | U       | t         | unreserved                                   | can be bare label
+ next              | U       | t         | unreserved                                   | can be bare label
+ nfc               | U       | t         | unreserved                                   | can be bare label
+ nfd               | U       | t         | unreserved                                   | can be bare label
+ nfkc              | U       | t         | unreserved                                   | can be bare label
+ nfkd              | U       | t         | unreserved                                   | can be bare label
+ no                | U       | t         | unreserved                                   | can be bare label
+ none              | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ normalize         | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ normalized        | U       | t         | unreserved                                   | can be bare label
+ not               | R       | t         | reserved                                     | can be bare label
+ nothing           | U       | t         | unreserved                                   | can be bare label
+ notify            | U       | t         | unreserved                                   | can be bare label
+ notnull           | T       | f         | reserved (can be function or type name)      | requires AS
+ nowait            | U       | t         | unreserved                                   | can be bare label
+ null              | R       | t         | reserved                                     | can be bare label
+ nullif            | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ nulls             | U       | t         | unreserved                                   | can be bare label
+ numeric           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ object            | U       | t         | unreserved                                   | can be bare label
+ objects           | U       | t         | unreserved                                   | can be bare label
+ of                | U       | t         | unreserved                                   | can be bare label
+ off               | U       | t         | unreserved                                   | can be bare label
+ offset            | R       | f         | reserved                                     | requires AS
+ oids              | U       | t         | unreserved                                   | can be bare label
+ old               | U       | t         | unreserved                                   | can be bare label
+ omit              | U       | t         | unreserved                                   | can be bare label
+ on                | R       | f         | reserved                                     | requires AS
+ only              | R       | t         | reserved                                     | can be bare label
+ operator          | U       | t         | unreserved                                   | can be bare label
+ option            | U       | t         | unreserved                                   | can be bare label
+ options           | U       | t         | unreserved                                   | can be bare label
+ or                | R       | t         | reserved                                     | can be bare label
+ order             | R       | f         | reserved                                     | requires AS
+ ordinality        | U       | t         | unreserved                                   | can be bare label
+ others            | U       | t         | unreserved                                   | can be bare label
+ out               | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ outer             | T       | t         | reserved (can be function or type name)      | can be bare label
+ over              | U       | f         | unreserved                                   | requires AS
+ overlaps          | T       | f         | reserved (can be function or type name)      | requires AS
+ overlay           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ overriding        | U       | t         | unreserved                                   | can be bare label
+ owned             | U       | t         | unreserved                                   | can be bare label
+ owner             | U       | t         | unreserved                                   | can be bare label
+ parallel          | U       | t         | unreserved                                   | can be bare label
+ parameter         | U       | t         | unreserved                                   | can be bare label
+ parser            | U       | t         | unreserved                                   | can be bare label
+ partial           | U       | t         | unreserved                                   | can be bare label
+ partition         | U       | t         | unreserved                                   | can be bare label
+ passing           | U       | t         | unreserved                                   | can be bare label
+ password          | U       | t         | unreserved                                   | can be bare label
+ path              | U       | t         | unreserved                                   | can be bare label
+ period            | U       | t         | unreserved                                   | can be bare label
+ placing           | R       | t         | reserved                                     | can be bare label
+ plan              | U       | t         | unreserved                                   | can be bare label
+ plans             | U       | t         | unreserved                                   | can be bare label
+ policy            | U       | t         | unreserved                                   | can be bare label
+ position          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ preceding         | U       | t         | unreserved                                   | can be bare label
+ precision         | C       | f         | unreserved (cannot be function or type name) | requires AS
+ prepare           | U       | t         | unreserved                                   | can be bare label
+ prepared          | U       | t         | unreserved                                   | can be bare label
+ preserve          | U       | t         | unreserved                                   | can be bare label
+ primary           | R       | t         | reserved                                     | can be bare label
+ prior             | U       | t         | unreserved                                   | can be bare label
+ privileges        | U       | t         | unreserved                                   | can be bare label
+ procedural        | U       | t         | unreserved                                   | can be bare label
+ procedure         | U       | t         | unreserved                                   | can be bare label
+ procedures        | U       | t         | unreserved                                   | can be bare label
+ program           | U       | t         | unreserved                                   | can be bare label
+ publication       | U       | t         | unreserved                                   | can be bare label
+ quote             | U       | t         | unreserved                                   | can be bare label
+ quotes            | U       | t         | unreserved                                   | can be bare label
+ range             | U       | t         | unreserved                                   | can be bare label
+ read              | U       | t         | unreserved                                   | can be bare label
+ real              | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ reassign          | U       | t         | unreserved                                   | can be bare label
+ recursive         | U       | t         | unreserved                                   | can be bare label
+ ref               | U       | t         | unreserved                                   | can be bare label
+ references        | R       | t         | reserved                                     | can be bare label
+ referencing       | U       | t         | unreserved                                   | can be bare label
+ refresh           | U       | t         | unreserved                                   | can be bare label
+ reindex           | U       | t         | unreserved                                   | can be bare label
+ relative          | U       | t         | unreserved                                   | can be bare label
+ release           | U       | t         | unreserved                                   | can be bare label
+ rename            | U       | t         | unreserved                                   | can be bare label
+ repeatable        | U       | t         | unreserved                                   | can be bare label
+ replace           | U       | t         | unreserved                                   | can be bare label
+ replica           | U       | t         | unreserved                                   | can be bare label
+ reset             | U       | t         | unreserved                                   | can be bare label
+ restart           | U       | t         | unreserved                                   | can be bare label
+ restrict          | U       | t         | unreserved                                   | can be bare label
+ return            | U       | t         | unreserved                                   | can be bare label
+ returning         | R       | f         | reserved                                     | requires AS
+ returns           | U       | t         | unreserved                                   | can be bare label
+ revoke            | U       | t         | unreserved                                   | can be bare label
+ right             | T       | t         | reserved (can be function or type name)      | can be bare label
+ role              | U       | t         | unreserved                                   | can be bare label
+ rollback          | U       | t         | unreserved                                   | can be bare label
+ rollup            | U       | t         | unreserved                                   | can be bare label
+ routine           | U       | t         | unreserved                                   | can be bare label
+ routines          | U       | t         | unreserved                                   | can be bare label
+ row               | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ rows              | U       | t         | unreserved                                   | can be bare label
+ rule              | U       | t         | unreserved                                   | can be bare label
+ savepoint         | U       | t         | unreserved                                   | can be bare label
+ scalar            | U       | t         | unreserved                                   | can be bare label
+ schema            | U       | t         | unreserved                                   | can be bare label
+ schemas           | U       | t         | unreserved                                   | can be bare label
+ scroll            | U       | t         | unreserved                                   | can be bare label
+ search            | U       | t         | unreserved                                   | can be bare label
+ second            | U       | f         | unreserved                                   | requires AS
+ security          | U       | t         | unreserved                                   | can be bare label
+ select            | R       | t         | reserved                                     | can be bare label
+ sequence          | U       | t         | unreserved                                   | can be bare label
+ sequences         | U       | t         | unreserved                                   | can be bare label
+ serializable      | U       | t         | unreserved                                   | can be bare label
+ server            | U       | t         | unreserved                                   | can be bare label
+ session           | U       | t         | unreserved                                   | can be bare label
+ session_user      | R       | t         | reserved                                     | can be bare label
+ set               | U       | t         | unreserved                                   | can be bare label
+ setof             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ sets              | U       | t         | unreserved                                   | can be bare label
+ share             | U       | t         | unreserved                                   | can be bare label
+ show              | U       | t         | unreserved                                   | can be bare label
+ similar           | T       | t         | reserved (can be function or type name)      | can be bare label
+ simple            | U       | t         | unreserved                                   | can be bare label
+ skip              | U       | t         | unreserved                                   | can be bare label
+ smallint          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ snapshot          | U       | t         | unreserved                                   | can be bare label
+ some              | R       | t         | reserved                                     | can be bare label
+ source            | U       | t         | unreserved                                   | can be bare label
+ sql               | U       | t         | unreserved                                   | can be bare label
+ stable            | U       | t         | unreserved                                   | can be bare label
+ standalone        | U       | t         | unreserved                                   | can be bare label
+ start             | U       | t         | unreserved                                   | can be bare label
+ statement         | U       | t         | unreserved                                   | can be bare label
+ statistics        | U       | t         | unreserved                                   | can be bare label
+ stdin             | U       | t         | unreserved                                   | can be bare label
+ stdout            | U       | t         | unreserved                                   | can be bare label
+ storage           | U       | t         | unreserved                                   | can be bare label
+ stored            | U       | t         | unreserved                                   | can be bare label
+ strict            | U       | t         | unreserved                                   | can be bare label
+ string            | U       | t         | unreserved                                   | can be bare label
+ strip             | U       | t         | unreserved                                   | can be bare label
+ subscription      | U       | t         | unreserved                                   | can be bare label
+ substring         | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ support           | U       | t         | unreserved                                   | can be bare label
+ symmetric         | R       | t         | reserved                                     | can be bare label
+ sysid             | U       | t         | unreserved                                   | can be bare label
+ system            | U       | t         | unreserved                                   | can be bare label
+ system_user       | R       | t         | reserved                                     | can be bare label
+ table             | R       | t         | reserved                                     | can be bare label
+ tables            | U       | t         | unreserved                                   | can be bare label
+ tablesample       | T       | t         | reserved (can be function or type name)      | can be bare label
+ tablespace        | U       | t         | unreserved                                   | can be bare label
+ target            | U       | t         | unreserved                                   | can be bare label
+ temp              | U       | t         | unreserved                                   | can be bare label
+ template          | U       | t         | unreserved                                   | can be bare label
+ temporary         | U       | t         | unreserved                                   | can be bare label
+ text              | U       | t         | unreserved                                   | can be bare label
+ then              | R       | t         | reserved                                     | can be bare label
+ ties              | U       | t         | unreserved                                   | can be bare label
+ time              | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ timestamp         | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ to                | R       | f         | reserved                                     | requires AS
+ trailing          | R       | t         | reserved                                     | can be bare label
+ transaction       | U       | t         | unreserved                                   | can be bare label
+ transform         | U       | t         | unreserved                                   | can be bare label
+ treat             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ trigger           | U       | t         | unreserved                                   | can be bare label
+ trim              | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ true              | R       | t         | reserved                                     | can be bare label
+ truncate          | U       | t         | unreserved                                   | can be bare label
+ trusted           | U       | t         | unreserved                                   | can be bare label
+ type              | U       | t         | unreserved                                   | can be bare label
+ types             | U       | t         | unreserved                                   | can be bare label
+ uescape           | U       | t         | unreserved                                   | can be bare label
+ unbounded         | U       | t         | unreserved                                   | can be bare label
+ uncommitted       | U       | t         | unreserved                                   | can be bare label
+ unconditional     | U       | t         | unreserved                                   | can be bare label
+ unencrypted       | U       | t         | unreserved                                   | can be bare label
+ union             | R       | f         | reserved                                     | requires AS
+ unique            | R       | t         | reserved                                     | can be bare label
+ unknown           | U       | t         | unreserved                                   | can be bare label
+ unlisten          | U       | t         | unreserved                                   | can be bare label
+ unlogged          | U       | t         | unreserved                                   | can be bare label
+ until             | U       | t         | unreserved                                   | can be bare label
+ update            | U       | t         | unreserved                                   | can be bare label
+ user              | R       | t         | reserved                                     | can be bare label
+ using             | R       | t         | reserved                                     | can be bare label
+ vacuum            | U       | t         | unreserved                                   | can be bare label
+ valid             | U       | t         | unreserved                                   | can be bare label
+ validate          | U       | t         | unreserved                                   | can be bare label
+ validator         | U       | t         | unreserved                                   | can be bare label
+ value             | U       | t         | unreserved                                   | can be bare label
+ values            | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ varchar           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ variadic          | R       | t         | reserved                                     | can be bare label
+ varying           | U       | f         | unreserved                                   | requires AS
+ verbose           | T       | t         | reserved (can be function or type name)      | can be bare label
+ version           | U       | t         | unreserved                                   | can be bare label
+ view              | U       | t         | unreserved                                   | can be bare label
+ views             | U       | t         | unreserved                                   | can be bare label
+ virtual           | U       | t         | unreserved                                   | can be bare label
+ volatile          | U       | t         | unreserved                                   | can be bare label
+ when              | R       | t         | reserved                                     | can be bare label
+ where             | R       | f         | reserved                                     | requires AS
+ whitespace        | U       | t         | unreserved                                   | can be bare label
+ window            | R       | f         | reserved                                     | requires AS
+ with              | R       | f         | reserved                                     | requires AS
+ within            | U       | f         | unreserved                                   | requires AS
+ without           | U       | f         | unreserved                                   | requires AS
+ work              | U       | t         | unreserved                                   | can be bare label
+ wrapper           | U       | t         | unreserved                                   | can be bare label
+ write             | U       | t         | unreserved                                   | can be bare label
+ xml               | U       | t         | unreserved                                   | can be bare label
+ xmlattributes     | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlconcat         | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlelement        | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlexists         | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlforest         | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlnamespaces     | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlparse          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlpi             | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlroot           | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmlserialize      | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ xmltable          | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ year              | U       | f         | unreserved                                   | requires AS
+ yes               | U       | t         | unreserved                                   | can be bare label
+ zone              | U       | t         | unreserved                                   | can be bare label
+(494 rows)
+
+select * from ts_debug('a b');
+   alias   |   description   | token |  dictionaries  |  dictionary  | lexemes 
+-----------+-----------------+-------+----------------+--------------+---------
+ asciiword | Word, all ASCII | a     | {english_stem} | english_stem | {}
+ blank     | Space symbols   |       | {}             |              | 
+ asciiword | Word, all ASCII | b     | {english_stem} | english_stem | {b}
+(3 rows)
+
+select * from pg_tablespace_databases(1664);
+WARNING:  global tablespace never has databases
+ pg_tablespace_databases 
+-------------------------
+(0 rows)
+
+select * from pg_tablespace_databases(99);
+WARNING:  99 is not a tablespace OID
+ pg_tablespace_databases 
+-------------------------
+(0 rows)
+
+select * from ts_parse('nope', 'x');
+ERROR:  text search parser "nope" does not exist
+select * from ts_parse(77, 'x');
+ERROR:  cache lookup failed for text search parser 77
+select * from ts_parse(3722, 'x y');
+ tokid | token 
+-------+-------
+     1 | x
+    12 |  
+     1 | y
+(3 rows)
+
+select * from pg_split_walfile_name('zz');
+ERROR:  invalid WAL file name "zz"
+select * from pg_split_walfile_name('00000001000000010000000G');
+ERROR:  invalid WAL file name "00000001000000010000000G"
+select * from pg_walfile_name_offset('zz');
+ERROR:  invalid input syntax for type pg_lsn: "zz"
+LINE 1: select * from pg_walfile_name_offset('zz');
+                                             ^
+select r.privilege_type, c.relname from pg_class c, aclexplode(c.relacl) r where c.relname = 'pg_settings' order by 1;
+ privilege_type |   relname   
+----------------+-------------
+ DELETE         | pg_settings
+ INSERT         | pg_settings
+ MAINTAIN       | pg_settings
+ REFERENCES     | pg_settings
+ SELECT         | pg_settings
+ SELECT         | pg_settings
+ TRIGGER        | pg_settings
+ TRUNCATE       | pg_settings
+ UPDATE         | pg_settings
+ UPDATE         | pg_settings
+(10 rows)
+
+select (aclexplode(relacl)).* from pg_class where relname = 'pg_settings';
+ grantor | grantee | privilege_type | is_grantable 
+---------+---------+----------------+--------------
+      10 |      10 | INSERT         | f
+      10 |      10 | SELECT         | f
+      10 |      10 | UPDATE         | f
+      10 |      10 | DELETE         | f
+      10 |      10 | TRUNCATE       | f
+      10 |      10 | REFERENCES     | f
+      10 |      10 | TRIGGER        | f
+      10 |      10 | MAINTAIN       | f
+      10 |       0 | SELECT         | f
+      10 |       0 | UPDATE         | f
+(10 rows)
+
+select (pg_split_walfile_name('000000010000000100C000AB')).timeline_id;
+ timeline_id 
+-------------
+           1
+(1 row)
+
+select grantee::regrole from aclexplode(acldefault('d', 10));
+ grantee  
+----------
+ -
+ -
+ postgres
+ postgres
+ postgres
+(5 rows)
+
+select ts_lexize('english_stem', 'stars'), ts_lexize('english_stem', 'the'), ts_lexize('simple', null), ts_lexize('simple', 'Ab');
+ ts_lexize | ts_lexize | ts_lexize | ts_lexize 
+-----------+-----------+-----------+-----------
+ {star}    | {}        |           | {ab}
+(1 row)
+
+select ts_lexize('nope', 'x');
+ERROR:  text search dictionary "nope" does not exist
+LINE 1: select ts_lexize('nope', 'x');
+                         ^
+select ts_lexize('simple'::regdictionary, 'X') is null;
+ ?column? 
+----------
+ f
+(1 row)
+
+select word, ts_lexize('english_stem', word) from (values ('walking'), ('a'), ('trees')) v(word);
+  word   | ts_lexize 
+---------+-----------
+ walking | {walk}
+ a       | {}
+ trees   | {tree}
+(3 rows)
+
+create text search dictionary part (template = simple, accept = false);
+CREATE TEXT SEARCH DICTIONARY
+select ts_lexize('part', 'x');
+ ts_lexize 
+-----------
+ 
+(1 row)
+
+select x from ts_debug('simple', 'ab') x;
+                           x                           
+-------------------------------------------------------
+ (asciiword,"Word, all ASCII",ab,{simple},simple,{ab})
+(1 row)
+
+create function mf(out a regtype, out b regclass[]) returns setof record language sql as 'select ''int4''::regtype, array[''pg_class''::regclass]';
+CREATE FUNCTION
+select mf();
+          mf          
+----------------------
+ (integer,{pg_class})
+(1 row)
+
+select x from mf() x;
+          x           
+----------------------
+ (integer,{pg_class})
+(1 row)
+
+drop function mf(); drop text search dictionary part;
+DROP FUNCTION
+DROP TEXT SEARCH DICTIONARY

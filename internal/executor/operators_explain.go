@@ -3587,7 +3587,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
-	case *optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
+	case *optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan, *optimizer.OrdinalityWrap:
 		// M0134-0001 P2 S2: the verbose-only `Function Call:` deparse
 		// (explain.c T_FunctionScan 2067-2083), emitted before any
 		// Filter. Built from a synthetic FuncCall and rendered through
@@ -3595,7 +3595,11 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// byte-identical to PG. Not emitted for ProjectSet (no case
 		// here).
 		if verbose {
-			if name, args := srfFunctionCallArgs(n); name != "" {
+			scan := n
+			if o, ok := n.(*optimizer.OrdinalityWrap); ok {
+				scan = functionWithOrdinality(o)
+			}
+			if name, args := srfFunctionCallArgs(scan); name != "" {
 				fc := &optimizer.FuncCall{Name: name, Args: args}
 				*rows = append(*rows, Row{NewStringDatum(indent + "Function Call: " + formatExprQual(fc, reg, qualify))})
 			}
@@ -5364,12 +5368,12 @@ func execParamOwnerChildren(n optimizer.Node) (children []optimizer.Node, recogn
 	case *optimizer.Values, *optimizer.GenerateSeries, *optimizer.UserSrfScan,
 		*optimizer.GenerateSubscripts, *optimizer.FromUnnest,
 		*optimizer.PgInputErrorInfo, *optimizer.PgGetPublicationTables,
-		*optimizer.PgGetSequenceData, *optimizer.PgWalSummaryContents, *optimizer.PgSequenceParameters,
+		*optimizer.PgGetSequenceData, *optimizer.PgWalSummaryContents,
 		*optimizer.TSTokenType,
 		*optimizer.PgAvailableWalSummaries, *optimizer.PgGetCatalogForeignKeys,
 		*optimizer.ScalarFuncScan, *optimizer.PgPartitionTree,
 		*optimizer.PgOptionsToTable, *optimizer.FromRegexpMatches,
-		*optimizer.FromRegexpSplitToTable, *optimizer.VerifyHeapam, *optimizer.BuiltinSRFScan,
+		*optimizer.FromRegexpSplitToTable, *optimizer.VerifyHeapam,
 		*optimizer.WorkTableScan, *optimizer.BitmapIndexScan:
 		return nil, true
 	default:
@@ -9373,6 +9377,15 @@ func srfFunctionScanLabelQualified(qualified, bareFuncName, alias string) string
 	return label
 }
 
+// functionWithOrdinality is the function that o numbers, or nil if o numbers other rows.
+// PostgreSQL has one Function Scan for both.
+func functionWithOrdinality(o *optimizer.OrdinalityWrap) optimizer.Node {
+	if name, _ := srfFunctionCallArgs(o.Child); name != "" {
+		return o.Child
+	}
+	return nil
+}
+
 // srfFunctionCallArgs returns the synthetic FuncCall name and argument list
 // for an SRF scan node's verbose-only `Function Call:` detail line (PG
 // explain.c T_FunctionScan 2067-2083). Returns ("", nil) for node kinds that
@@ -9414,6 +9427,11 @@ func srfFunctionCallArgs(n optimizer.Node) (string, []optimizer.Expr) {
 func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) string {
 	if !verbose {
 		return describePlan(n, nm)
+	}
+	if o, ok := n.(*optimizer.OrdinalityWrap); ok {
+		if fn := functionWithOrdinality(o); fn != nil {
+			n = fn
+		}
 	}
 	switch p := n.(type) {
 	case *optimizer.ForeignScan:
@@ -9873,6 +9891,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// residual rewrite to tag the outer side with a per-row
 		// ordinal (preserving duplicate-row multiplicity through
 		// the aggregate-above-join shape).
+		if fn := functionWithOrdinality(p); fn != nil {
+			return describePlanMode(fn, nm, verbose)
+		}
 		return "Ordinality"
 	case *optimizer.BitmapHeapScan:
 		// PG's "Bitmap Heap Scan on <table>" (explain.c). goopg had NO arm for
@@ -10055,8 +10076,6 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		return srfFunctionScanLabel("regexp_matches", "")
 	case *optimizer.FromRegexpSplitToTable:
 		return srfFunctionScanLabel("regexp_split_to_table", "")
-	case *optimizer.BuiltinSRFScan:
-		return srfFunctionScanLabel(n.(*optimizer.BuiltinSRFScan).Func, "")
 	case *optimizer.PgAvailableWalSummaries:
 		if f := n.(*optimizer.PgAvailableWalSummaries).Func; f != "" {
 			return srfFunctionScanLabel(f, "")
@@ -10081,8 +10100,6 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return srfFunctionScanLabel(p.FuncName, "")
 		}
 		return srfFunctionScanLabel("pg_partition_tree", "")
-	case *optimizer.PgSequenceParameters:
-		return srfFunctionScanLabel("pg_sequence_parameters", "")
 	case *optimizer.TSTokenType:
 		return srfFunctionScanLabel("ts_token_type", "")
 	case *optimizer.VerifyHeapam:
@@ -10359,6 +10376,9 @@ func planChildren(n optimizer.Node) []optimizer.Node {
 	case *optimizer.LockRows:
 		return []optimizer.Node{p.Child}
 	case *optimizer.OrdinalityWrap:
+		if functionWithOrdinality(p) != nil {
+			return nil
+		}
 		return []optimizer.Node{p.Child}
 	case *optimizer.NestedLoopIndexJoin:
 		// M0054-0006: render outer driver and inner index probe. With an

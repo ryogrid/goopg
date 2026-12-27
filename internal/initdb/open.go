@@ -4256,8 +4256,11 @@ func verifyInitialized(dir string) error {
 		return fmt.Errorf("goopg: %q is not a directory", dir)
 	}
 	pv, err := os.ReadFile(filepath.Join(dir, "PG_VERSION"))
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("goopg: %q is not initialized (run 'goopg init -D %s' first): file \"PG_VERSION\" is missing", dir, dir)
+	}
 	if err != nil {
-		return fmt.Errorf("goopg: %q is not initialized (run 'goopg init -D %s' first)", dir, dir)
+		return fmt.Errorf("goopg: could not read the version of data directory %q: %w", dir, err)
 	}
 	got := strings.TrimSpace(string(pv))
 	if got != CatalogVersion {

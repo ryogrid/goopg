@@ -816,6 +816,11 @@ func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) 
 }
 
 func explainRelBaseName(n optimizer.Node) (string, bool) {
+	if o, ok := n.(*optimizer.OrdinalityWrap); ok {
+		if n = functionWithOrdinality(o); n == nil {
+			return "", false
+		}
+	}
 	switch p := n.(type) {
 	case *optimizer.Values:
 		if !p.IsCatalogScan() {
@@ -947,6 +952,11 @@ func explainSingleSourceIdx(n optimizer.Node) (int16, bool) {
 // scan kinds whose stamping lands in a later cut) is reported as absent, so
 // those nodes keep today's unqualified rendering.
 func explainNodeRTID(n optimizer.Node) (int32, bool) {
+	if o, ok := n.(*optimizer.OrdinalityWrap); ok {
+		if n = functionWithOrdinality(o); n == nil {
+			return 0, false
+		}
+	}
 	var rtid int32
 	switch p := n.(type) {
 	case *optimizer.SeqScan:

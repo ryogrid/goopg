@@ -1193,6 +1193,10 @@ type Context struct {
 	// (treated as 0.0). M0118-0009 (async-notify).
 	NotifyQueueUsage func() float64
 
+	// ListeningChannels are the channels that the session listens to, in the order of
+	// the LISTENs.
+	ListeningChannels func() []string
+
 	// MergeAction holds the current MERGE action for MergeActionExpr evaluation
 	// in a MERGE RETURNING clause. Set by mergeOp.collectReturningRow. M0100-0007.
 	MergeAction optimizer.MergeActionKind

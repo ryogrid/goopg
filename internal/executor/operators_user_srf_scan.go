@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -48,12 +49,23 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		args[i] = d
 	}
 	o.rows.refill(ctx)
-	o.records, o.n, o.idx = o.plan.RecordColumns != nil || r.Language == "c", 0, 0
+	o.records, o.n, o.idx = o.plan.RecordColumns != nil || r.Language == "c" || r.Language == "internal", 0, 0
 	var err error
 	switch {
 	case o.plan.RecordColumns != nil:
 		o.n, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos(), &o.rows.tupleStore)
 		return err
+	case r.Language == "internal":
+		var rows []Row
+		rows, err = builtinSRFRows(ctx, cmp.Or(r.Body, r.Name), args)
+		if len(rows) == 0 && !r.ReturnsSet {
+			rows = []Row{make(Row, len(o.plan.Output()))}
+		}
+		for _, row := range rows {
+			if err == nil {
+				err = o.rows.append(row)
+			}
+		}
 	case r.Language == "c":
 		var rows []Row
 		rows, err = evalCFunctionSetof(r, args, ctx)

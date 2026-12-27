@@ -20,6 +20,7 @@ package postmaster
 // is still open at the time the second session tries the same key.
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -266,8 +267,33 @@ type connTxState struct {
 // role is the role state at the start of a subtransaction (unset for the
 // transaction top level). M0118-0009 (async-notify).
 type notifyLevel struct {
-	role   roleSnapshot
-	notifs []Notification
+	role    roleSnapshot
+	notifs  []Notification
+	listens []listenAction
+}
+
+// listenAction is a LISTEN, UNLISTEN or, without a channel, UNLISTEN *, which the
+// commit carries out.
+type listenAction struct {
+	channel  string
+	unlisten bool
+}
+
+func (c *connTxState) bufferListen(a listenAction) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pendingNotify) == 0 {
+		c.pendingNotify = append(c.pendingNotify, notifyLevel{})
+	}
+	top := &c.pendingNotify[len(c.pendingNotify)-1]
+	top.listens = append(top.listens, a)
+}
+
+// usedNotify reports whether the transaction has executed LISTEN, UNLISTEN or NOTIFY.
+func (c *connTxState) usedNotify() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.pendingNotify, func(l notifyLevel) bool { return len(l.notifs)+len(l.listens) > 0 })
 }
 
 // bufferNotify queues one NOTIFY for publication at the current transaction's
@@ -321,6 +347,7 @@ func (c *connTxState) endSubxacts(depth int, committed bool) bool {
 	if committed {
 		for _, lvl := range ending {
 			c.pendingNotify[depth].notifs = append(c.pendingNotify[depth].notifs, lvl.notifs...)
+			c.pendingNotify[depth].listens = append(c.pendingNotify[depth].listens, lvl.listens...)
 		}
 		return false
 	}
@@ -333,15 +360,14 @@ func (c *connTxState) endSubxacts(depth int, committed bool) bool {
 
 // takePendingNotify flattens every level into a single FIFO slice and clears
 // the buffer (called at COMMIT to publish; discards otherwise). M0118-0009.
-func (c *connTxState) takePendingNotify() []Notification {
+func (c *connTxState) takePendingNotify() (out []Notification, listens []listenAction) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []Notification
 	for _, lvl := range c.pendingNotify {
-		out = append(out, lvl.notifs...)
+		out, listens = append(out, lvl.notifs...), append(listens, lvl.listens...)
 	}
 	c.pendingNotify = nil
-	return out
+	return out, listens
 }
 
 // Begin marks an explicit transaction as active. tx is the TxnMgr

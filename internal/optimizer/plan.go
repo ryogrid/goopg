@@ -3284,23 +3284,6 @@ type PgGetSequenceData struct {
 func (n *PgGetSequenceData) Pos() int       { return n.pos }
 func (n *PgGetSequenceData) Output() Schema { return n.schema }
 
-// PgSequenceParameters implements pg_sequence_parameters(regclass) as a
-// FROM-clause SRF. Returns the persisted DDL parameters of a sequence
-// (start_value, minimum_value, maximum_value, increment, cycle_option,
-// cache_size, data_type) — unlike PgGetSequenceData, this reads catalog
-// state, not the live current value. Takes a plain constant regclass arg
-// (no lateral correlation observed in PG's grammar/pg_proc.dat for this
-// function). PG oracle: postgres/src/backend/commands/sequence.c:1740
-// pg_sequence_parameters; pg_proc.dat:3426-3431. M0134-0069.
-type PgSequenceParameters struct {
-	pos    int
-	Arg    Expr
-	schema Schema
-}
-
-func (n *PgSequenceParameters) Pos() int       { return n.pos }
-func (n *PgSequenceParameters) Output() Schema { return n.schema }
-
 // TSTokenType implements ts_token_type(parser_oid) as a FROM-clause SRF:
 // (tokid int4, alias text, description text). pg_dump's dumpTSConfig issues
 // `FROM pg_catalog.ts_token_type('%u'::oid) AS t` (a literal argument, not
@@ -4732,20 +4715,3 @@ type BitmapOr struct {
 
 func (n *BitmapOr) Pos() int       { return n.pos }
 func (n *BitmapOr) Output() Schema { return n.schema }
-
-// BuiltinSRFScan is the FROM-clause plan node for a built-in table function
-// evaluated by a per-function callback in the executor: the arguments are
-// evaluated once per scan (against the lateral outer row when correlated)
-// and the callback returns every row. Func is the function's lower-case
-// name, which also labels EXPLAIN's "Function Scan on <func>". Used for
-// genfile.c's pg_ls_dir and pg_stat_file (M0149-0016c).
-type BuiltinSRFScan struct {
-	PlanCost
-	pos    int
-	Func   string
-	Args   []Expr
-	schema Schema
-}
-
-func (n *BuiltinSRFScan) Pos() int       { return n.pos }
-func (n *BuiltinSRFScan) Output() Schema { return n.schema }

@@ -61,8 +61,7 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 				continue
 			}
 			if u == nil {
-				u = &outputUses{rv: rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
-				u.walk(reflect.ValueOf(stmt), 0)
+				u = usesIn(stmt, rv)
 			}
 			if !u.found || u.all || u.words[names[i]] {
 				continue
@@ -125,8 +124,7 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 			as = u.rv.Columns[i]
 		}
 		if uses == nil {
-			uses = &outputUses{rv: u.rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
-			uses.walk(reflect.ValueOf(u.stmt), 0)
+			uses = usesIn(u.stmt, u.rv)
 		}
 		if !uses.found || uses.all || uses.words[as] {
 			continue
@@ -243,10 +241,16 @@ func targetIsVolatile(t Expr, cat catalog.Catalog) bool {
 
 // outputUses is every word of a statement outside the subquery rv: a name that is
 // not among them is not read, however it could be written (USING, a function
-// call for a column, ...).
+// call for a column, ...). Names of relations and of outputs read nothing, nor does a
+// column of another relation.
 type outputUses struct {
 	rv    *parser.RangeVar
 	words map[string]bool
+	// qualified are the columns by their qualifier. rels are the names of relations, and
+	// joins those of joins, which can have the columns of rv.
+	qualified   map[string][]string
+	rels, joins map[string]bool
+	stars       map[string]bool // qualifiers of a star
 	found bool // rv is in the statement
 	all   bool // a star, a row or NATURAL reads every column
 	seen  map[uintptr]bool
@@ -258,7 +262,24 @@ var (
 	columnRefType       = reflect.TypeOf(parser.ColumnRef{})
 	funcCallType        = reflect.TypeOf(parser.FuncCall{})
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
+	resTargetType       = reflect.TypeOf(parser.ResTarget{})
 )
+
+func usesIn(stmt parser.Stmt, rv *parser.RangeVar) *outputUses {
+	u := &outputUses{rv: rv, words: map[string]bool{}, seen: map[uintptr]bool{},
+		qualified: map[string][]string{}, rels: map[string]bool{}, joins: map[string]bool{}, stars: map[string]bool{}}
+	u.walk(reflect.ValueOf(stmt), 0)
+	for ref, cols := range u.qualified {
+		if u.rels[ref] && !u.joins[ref] {
+			continue
+		}
+		u.words[ref], u.all = true, u.all || u.stars[ref]
+		for _, c := range cols {
+			u.words[c] = true
+		}
+	}
+	return u
+}
 
 func (u *outputUses) walk(v reflect.Value, depth int) {
 	if u.all || !v.IsValid() {
@@ -282,7 +303,16 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 	case reflect.Struct:
 		alias := u.rv.Alias
 		switch v.Type() {
-		case starType, indirectionStarType:
+		case starType:
+			ref := v.FieldByName("Table").String()
+			if ref == "" || ref == alias {
+				u.all = true
+			} else if _, known := u.qualified[ref]; !known {
+				u.qualified[ref] = nil
+			}
+			u.stars[ref] = true
+			return
+		case indirectionStarType:
 			u.all = true
 			return
 		case columnRefType:
@@ -290,6 +320,13 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 				u.all = true
 				return
 			}
+			if ref := v.FieldByName("Table").String(); ref != "" && ref != alias {
+				u.qualified[ref] = append(u.qualified[ref], v.FieldByName("Column").String())
+				return
+			}
+		case resTargetType:
+			u.walk(v.FieldByName("Expr"), depth+1)
+			return
 		case rangeVarType:
 			ref := v.FieldByName("Alias").String()
 			if ref == "" {
@@ -299,6 +336,11 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 				u.found = true
 				return // its column aliases are names
 			}
+			if v.FieldByName("groupedJoin").Bool() || v.FieldByName("GroupedJoinUnaliased").Bool() {
+				u.joins[ref] = true
+			} else {
+				u.rels[ref] = true
+			}
 		}
 		if f := v.FieldByName("Natural"); f.IsValid() && f.Kind() == reflect.Bool && f.Bool() {
 			u.all = true
@@ -307,7 +349,8 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 		// count(*) cannot be column count of a row.
 		call := v.Type() == funcCallType && (v.FieldByName("Star").Bool() || v.FieldByName("Args").Len() != 1)
 		for i := 0; i < v.NumField(); i++ {
-			if call && v.Type().Field(i).Name == "Name" {
+			switch name := v.Type().Field(i).Name; {
+			case call && name == "Name", v.Type() == rangeVarType && (name == "Schema" || name == "Name" || name == "Alias"):
 				continue
 			}
 			u.walk(v.Field(i), depth+1)

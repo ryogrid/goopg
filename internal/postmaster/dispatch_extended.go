@@ -129,8 +129,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			// NOTIFY buffers into connTx and publishes at the transaction's commit.
 			// Out of block this Execute IS the whole transaction, so publish now;
 			// in block the block's COMMIT publishes (applyTransactionVerb →
-			// publishPendingNotify). LISTEN/UNLISTEN are immediate regardless.
-			if tag == "NOTIFY" && (connTx == nil || !connTx.InExplicit()) {
+			// publishPendingNotify).
+			if connTx == nil || !connTx.InExplicit() {
 				s.publishPendingNotify(connTx)
 			}
 			return &extendedQueryResult{CommandTag: tag}, nil
@@ -444,6 +444,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.QueueNotify = func(channel, payload string) {
 			connTx.bufferNotify(channel, payload, connTx.BackendPID)
 		}
+		ectx.ListeningChannels = func() []string { return s.notify.Channels(connTx.NotifySession) }
 	}
 	// Match advisorySessionIDFromContext's preference: the per-connection
 	// AdvisorySessionIdentity (SessionRegistry) is the stable advisory owner, so

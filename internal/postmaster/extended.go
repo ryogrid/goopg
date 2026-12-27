@@ -380,6 +380,7 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 	if !ok {
 		return missingPreparedStatement(statementName, "postmaster.handleBindFrame")
 	}
+	reportRunning(s.cfg.Activity, state.ProcNum, stmt.Query)
 
 	nParamFormats, err := pr.readUint16()
 	if err != nil {
@@ -611,6 +612,9 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 
 	portal, ok := state.portals[portalName]
 	if ok {
+		if portal.Statement != nil {
+			reportRunning(s.cfg.Activity, state.ProcNum, portal.Statement.Query)
+		}
 		// exec_execute_message's check_log_duration line with
 		// errdetail_params, for a statement that completed. M0095-0004i4c.
 		defer func() {

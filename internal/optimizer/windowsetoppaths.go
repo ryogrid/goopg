@@ -496,7 +496,7 @@ func createSetOpPaths(u *upperRels, setOpNode *SetOp, ps PlannerSettings, tupleF
 	// only) placement rule.
 	// The search did not see the branches' target lists: one that is not
 	// parallel-safe ends consider_parallel of its query (grouping_planner).
-	if partialSubtreeExprsParallelSafe(setOpNode, u.catalog()) {
+	if PlanExprsParallelSafe(setOpNode, u.catalog()) {
 		addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
 	}
 
