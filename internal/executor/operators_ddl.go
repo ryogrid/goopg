@@ -18632,6 +18632,11 @@ func tableCatalogDBOids(ctx *Context) []uint32 {
 // back to pg_catalog, preserving the pre-M0110-0003 behaviour.
 func namespaceOIDForSchema(cat catalog.Catalog, schema string, dbOid ...uint32) uint32 {
 	if schema == "" || schema == "public" {
+		if cat != nil {
+			if oid := cat.SchemaOID("public", dbOid...); oid != 0 {
+				return oid // another one after DROP SCHEMA public
+			}
+		}
 		return catalog.PublicNamespaceOID
 	}
 	if schema == "pg_catalog" {

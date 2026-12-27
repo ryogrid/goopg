@@ -5586,7 +5586,7 @@ func (c *InMemory) RegisterUserAggregateDuringRecovery(agg *UserAggregate, schem
 	if c.userAggregates == nil {
 		c.userAggregates = make(map[uint32]*UserAggregate)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{agg.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -19124,7 +19124,7 @@ func (c *InMemory) RegisterUserOperatorDuringRecovery(op *UserOperator, schema s
 	if c.userOperators == nil {
 		c.userOperators = make(map[string]*UserOperator)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{op.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
