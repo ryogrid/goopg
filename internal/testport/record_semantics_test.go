@@ -81,6 +81,7 @@ create function wf(wq) returns int language sql as 'select ($1).a';`
 		`select a.a, row(a.a, a.b) = row(b.a, b.b), row(a.*) = row(b.*), a.* = b.* from ma a join ma b on a.a = b.a order by 1;`,
 		`select count(*) from ma v join ma w on v = w;`,
 		`select count(*) from ma a where a in (select w.a from ma w where w = w);`,
+		`create type rsq as (x int, y text); create domain rsd as rsq; create table rst (p rsq, r rsd, a rsq[]); insert into rst values (row(1, null), row(null, 'z'), array[row(1, null)::rsq]), (row(null, null), row(null, null), null), (null, null, null); select count(*) from rst where p = p; select count(*) from rst where r = r; select count(*) from rst where a = a; select count(*) from rst where rst = rst;`,
 		`select count(*) from ma v left join ma w on v = w where w.a is null;`,
 		`select count(distinct v) from (select v from ma v union all select v from ma v) q;`,
 		`select row(1,null) = row(1,null), row(1,null)::ma = row(1,null)::ma, row(1,null)::ma < row(1,2)::ma;`,
