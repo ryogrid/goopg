@@ -1,0 +1,254 @@
+-- fields of a record that a subquery, WITH or a function returns
+create schema fs;
+CREATE SCHEMA
+set search_path=fs;
+SET
+create table s1 (a int not null, d int);
+CREATE TABLE
+insert into s1 values (1,2),(3,null);
+INSERT 0 2
+create table l (a int, z int);
+CREATE TABLE
+insert into l values (1,0),(2,0);
+INSERT 0 2
+select (x.r).f2 from (select row(a,d) r, a from s1) x order by 1;
+ f2 
+----
+  2
+   
+(2 rows)
+
+select (x.r).f2 from (select row(a,d) r, a from s1 offset 0) x order by 1;
+ f2 
+----
+  2
+   
+(2 rows)
+
+select (x.r).f2, l.a from l, (select row(a,d) r, a from s1) x where x.a=l.a;
+ f2 | a 
+----+---
+  2 | 1
+(1 row)
+
+select (x.r).f2, l.a from l, (select row(a,d) r, a from s1 offset 0) x where x.a=l.a;
+ f2 | a 
+----+---
+  2 | 1
+(1 row)
+
+select (x.r).f2, l.a from l, (select (a,d) r, a from s1) x where x.a=l.a;
+ f2 | a 
+----+---
+  2 | 1
+(1 row)
+
+select (x.q).b from (select q from (select a, d as b from s1 offset 0) q offset 0) x order by 1;
+ b 
+---
+ 2
+  
+(2 rows)
+
+select (x.q).* from (select q from (select a, d as b from s1 offset 0) q offset 0) x order by 1;
+ a | b 
+---+---
+ 1 | 2
+ 3 |  
+(2 rows)
+
+select (q.s).* from (select s, a from s1 s) q order by 1;
+ a | d 
+---+---
+ 1 | 2
+ 3 |  
+(2 rows)
+
+select (q.s).* from l, (select s, a from s1 s offset 0) q where q.a=l.a;
+ a | d 
+---+---
+ 1 | 2
+(1 row)
+
+select (x.r).* from l, (select row(a,d) r, a from s1) x where x.a=l.a;
+ f1 | f2 
+----+----
+  1 |  2
+(1 row)
+
+select (x.q).b from l join lateral (select q, q.a from (select a, d as b from s1) q offset 0) x on x.a=l.a;
+ b 
+---
+ 2
+(1 row)
+
+with x as materialized (select q, a from (select a, d as b from s1) q) select (x.q).b from x;
+ b 
+---
+ 2
+  
+(2 rows)
+
+drop schema fs cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table s1
+drop cascades to table l
+DROP SCHEMA
+create schema fs;
+CREATE SCHEMA
+set search_path=fs;
+SET
+create table s1 (a int not null, d int);
+CREATE TABLE
+insert into s1 values (1,2),(3,null);
+INSERT 0 2
+create type ct as (p int, q text);
+CREATE TYPE
+select (x.r).f2 + 1, pg_typeof((x.r).f1) from (select row('a'::varchar(3), a::numeric(5,1)) r from s1 offset 0) x order by 1;
+ ?column? |     pg_typeof     
+----------+-------------------
+      2.0 | character varying
+      4.0 | character varying
+(2 rows)
+
+select (r).f1, count(*), max((r).f2) from (select row(a%2, d) r from s1 union all select row(5, 6)) x group by (r).f1 order by 1;
+ f1 | count | max 
+----+-------+-----
+  1 |     2 |   2
+  5 |     1 |   6
+(2 rows)
+
+select (r).f3 from (select row(a%2, d) r from s1 union all select row(5, 6)) x;
+ERROR:  could not identify column "f3" in record data type
+LINE 1: select (r).f3 from (select row(a%2, d) r from s1 union all s...
+                ^
+select (r).f1 from (select distinct row(a, d) r from s1) x order by 1;
+ f1 
+----
+  1
+  3
+(2 rows)
+
+select (select (x.r).f1) from (select row(a, d) r from s1 offset 0) x order by 1;
+ f1 
+----
+  1
+  3
+(2 rows)
+
+select (select (r).f2 from (select x.r offset 0) y) from (select row(a, d) r from s1 offset 0) x order by 1;
+ f2 
+----
+  2
+   
+(2 rows)
+
+select * from (select row(a, d) r from s1 offset 0) x where (x.r).f1 > 1;
+  r   
+------
+ (3,)
+(1 row)
+
+select (x.r).f1 from (select row(a, d) r from s1 offset 0) x left join s1 on s1.a = (x.r).f1 and (x.r).f2 = 2 order by 1;
+ f1 
+----
+  1
+  3
+(2 rows)
+
+create view vv as select (x.r).f2 as z, (x.r).f1 from (select row(a, d) r from s1 offset 0) x;
+CREATE VIEW
+select * from vv order by 1;
+ z | f1 
+---+----
+ 2 |  1
+   |  3
+(2 rows)
+
+select (x.r).f1::text || 'k' from (select row(a, null) r from s1 offset 0) x order by 1;
+ ?column? 
+----------
+ 1k
+ 3k
+(2 rows)
+
+select (x.r).f1.p from (select row(row(1,'z')::ct, 5) r offset 0) x;
+ p 
+---
+ 1
+(1 row)
+
+select ((x.r).f1).q, (x.r).f1 from (select row(row(1,'z')::ct, 5) r offset 0) x;
+ q |  f1   
+---+-------
+ z | (1,z)
+(1 row)
+
+select (x.r).f1[2] from (select row(array[7,8]) r offset 0) x;
+ f1 
+----
+  8
+(1 row)
+
+select ((x.r).f1)[2], (x.r).f2 from (select row(array[7,8], true) r offset 0) x;
+ f1 | f2 
+----+----
+  8 | t
+(1 row)
+
+create function o(out a int, out b text) language sql as $$ select 1, 'b' $$; select (x.r).b from (select o() r offset 0) x; select (x.r).b from (select o() r) x; select (r).* from (select o() r offset 0) x;
+CREATE FUNCTION
+ b 
+---
+ b
+(1 row)
+
+ b 
+---
+ b
+(1 row)
+
+ a | b 
+---+---
+ 1 | b
+(1 row)
+
+select row_to_json(x.r), to_jsonb(x) from (select row(a, d) r, a from s1 offset 0) x order by 1::text;
+    row_to_json     |               to_jsonb               
+--------------------+--------------------------------------
+ {"f1":1,"f2":2}    | {"a": 1, "r": {"f1": 1, "f2": 2}}
+ {"f1":3,"f2":null} | {"a": 3, "r": {"f1": 3, "f2": null}}
+(2 rows)
+
+select row_to_json(q) from (select q from (select a, d k from s1) q offset 0) x order by 1::text;
+   row_to_json    
+------------------
+ {"a":1,"k":2}
+ {"a":3,"k":null}
+(2 rows)
+
+insert into s1 select (r).f1 + 10, (r).f2 from (select row(a, d) r from s1 offset 0) x returning *;
+ a  | d 
+----+---
+ 11 | 2
+ 13 |  
+(2 rows)
+
+INSERT 0 2
+update s1 set d = (x.r).f2 from (select row(a, a * 2) r from s1 offset 0) x where s1.a = (x.r).f1 returning s1.*;
+ a  | d  
+----+----
+  1 |  2
+  3 |  6
+ 11 | 22
+ 13 | 26
+(4 rows)
+
+UPDATE 4
+drop schema fs cascade;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to table s1
+drop cascades to type ct
+drop cascades to view vv
+drop cascades to function o()
+DROP SCHEMA

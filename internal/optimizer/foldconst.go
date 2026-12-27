@@ -960,6 +960,9 @@ func (f *folder) foldCase(x *CaseExpr) Expr {
 }
 
 func (f *folder) reduceCase(x *CaseExpr) Expr {
+	if x.Tests {
+		return f.reduceTestedCase(x)
+	}
 	operand := f.fold(x.Operand)
 	var newWhens []CaseWhen
 	for _, w := range x.Whens {

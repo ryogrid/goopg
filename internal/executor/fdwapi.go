@@ -202,8 +202,11 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		props = foreignModifyProperties(t, verbose)
 	} else if t := treeOf(n); t != nil && t.Expanded {
 		op := "Update"
-		if _, ok := n.(*optimizer.Delete); ok {
+		switch n.(type) {
+		case *optimizer.Delete:
 			op = "Delete"
+		case *optimizer.Merge:
+			op = "Merge"
 		}
 		for _, m := range t.List {
 			line := indent

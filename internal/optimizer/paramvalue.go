@@ -106,7 +106,7 @@ func typedConst(pos int, typ catalog.Type, v *catalog.ParamValue) Expr {
 	}
 	target := typ.Name
 	if typ.IsArray {
-		target += "[]"
+		target = arrayNameOf(typ)
 	}
 	return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: v.Text, Type: unknownType()}, TargetType: target, SourceType: UnknownTypeName, Explicit: true}
 }

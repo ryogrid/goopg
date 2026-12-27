@@ -1,0 +1,25 @@
+-- the value of an IN whose operand reads both sides of an outer join
+create schema ck; set search_path=ck; create table a1(id int, k int); create table c1(id int, v int, m int); insert into a1 values (1,1),(2,1); insert into c1 values (1,7,1),(5,8,2);
+select t1.id from a1 t1 left join c1 t2 on t1.id = t2.id where coalesce(t2.v, t1.id) in (select 7 from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select 8 from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select 8 from a1 t3);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select 8 from a1 t3 left join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select 8 from a1 t3 join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select t3.id + 7 from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select t3.id+7 from a1 t3 left join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v in (select 7 from a1 t3 full join a1 t4 on t3.id = t4.id) and t1.id in (select 1 from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id in (select 8 from a1 t3 offset 0);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where (t2.v + t1.id, 1) in (select 8, t3.id from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id not in (select 8 from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id join (select 8 x, t3.id from a1 t3 full join a1 t4 on t3.id = t4.id) q on q.x = t2.v + t1.id;
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id left join (select 8 x, t3.id from a1 t3 full join a1 t4 on t3.id = t4.id) q on q.x = t2.v + t1.id;
+select t1.id from a1 t1 join c1 t2 on t1.id = t2.id where t2.v + t1.id > any (select 7 from a1 t3 full join a1 t4 on t3.id = t4.id);
+select t1.id, t2.v from a1 t1 left join c1 t2 on t1.id = t2.id and t2.v in (select 7 from a1 t3 full join a1 t4 on t3.id = t4.id) order by 1;
+select t1.id, t2.v, t5.m from a1 t1 left join (c1 t2 join c1 t5 on t5.id = t2.id) on t1.id = t2.id and t2.v + t5.m in (select 8 from a1 t3 full join a1 t4 on t3.id = t4.id) order by 1;
+select t1.id, t2.v from a1 t1 left join c1 t2 on t1.id = t2.id and t2.v + t1.id in (select 8 from a1 t3 full join a1 t4 on t3.id = t4.id) order by 1;
+select t1.id from a1 t1 left join c1 t2 on t1.id = t2.id where coalesce(t2.v, t1.id + 5) in (select t3.id + 6 from a1 t3 full join a1 t4 on t3.id = t4.id) order by 1;
+select t1.id from a1 t1 left join c1 t2 on t1.id = t2.id where coalesce(t2.v, t1.id + 5) in (select max(t3.id) + 5 as zz from a1 t3 group by t3.id) order by 1;
+select t1.id from a1 t1 full join c1 t2 on t1.id = t2.id where coalesce(t2.v, t1.id + 5) in (select 7 as q9 from a1 t3 full join a1 t4 on t3.id = t4.id) order by 1;
+select t1.id from a1 t1 left join c1 t2 on t1.id = t2.id where coalesce(t2.v, t1.id + 5) not in (select 7 from a1 t3 full join a1 t4 on t3.id = t4.id) order by 1;
+select t1.id from a1 t1 left join c1 t2 on t1.id = t2.id where exists (select 1 from (select 7 as w9 from a1 t3 full join a1 t4 on t3.id = t4.id) z where z.w9 = coalesce(t2.v, t1.id)) order by 1;
+drop schema ck cascade;

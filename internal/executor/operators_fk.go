@@ -1409,19 +1409,6 @@ func datumEquals(a, b Datum) bool {
 	return a.Format() == b.Format()
 }
 
-// rowValueTypeName is the type to give a value of a column in SQL text made for
-// its row. A char(n) is bpchar there: char alone is char(1), which cuts it.
-func rowValueTypeName(t catalog.Type) string {
-	name := t.Name
-	if len(t.Args) > 0 && (name == "char" || name == "character") {
-		name = "bpchar"
-	}
-	if t.IsArray {
-		name += "[]"
-	}
-	return name
-}
-
 // checksByName lists the CHECK constraints of tbl in the order they are tested
 // in, which is that of their names (CheckConstraintCmp).
 func checksByName(tbl *catalog.Table) []int {

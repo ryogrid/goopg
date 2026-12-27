@@ -167,13 +167,7 @@ func (c *domainChecker) coerce(ctx *Context, v Datum, x *optimizer.CastExpr) (Da
 	// Input to the base type first and then the length coercion, as PostgreSQL
 	// does it: an explicit cast of a too long literal truncates.
 	cast := *x
-	cast.TargetType, cast.Typmod = c.base.Name, 0
-	if len(c.base.Args) > 0 && bpcharCatalogType(c.base) {
-		cast.TargetType = "bpchar" // char alone is char(1); the length follows
-	}
-	if c.base.IsArray {
-		cast.TargetType += "[]"
-	}
+	cast.TargetType, cast.Typmod = valueTypeName(c.base), 0 // the length follows
 	out, err := evalCastValue(ctx, &cast, v)
 	if err != nil {
 		return Datum{}, err
@@ -258,11 +252,7 @@ func coerceDomains(ctx *Context, v Datum, t catalog.Type, explicit bool, pos int
 	if !uses || err != nil {
 		return v, uses, err
 	}
-	name := t.Name
-	if t.IsArray && !strings.HasSuffix(name, "[]") {
-		name += "[]"
-	}
-	out, err := evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, name, explicit), v)
+	out, err := evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, valueTypeName(t), explicit), v)
 	return out, true, err
 }
 

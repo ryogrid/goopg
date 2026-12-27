@@ -207,7 +207,7 @@ func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
 
 func (bc *boundCall) call(pos int, name string) *FuncCall {
 	return &FuncCall{pos: pos, Name: name, Args: bc.args, Variadic: bc.variadic, ReturnType: typeNameWithArray(bc.routine.ReturnType),
-		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Cost: routineProCost(bc.routine)}
+		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Record: outRecordOf(bc.types.Apply(bc.routine)), Cost: routineProCost(bc.routine)}
 }
 
 // ResolveRoutineCall is resolveRoutineCall for the expressions of PL/pgSQL,
