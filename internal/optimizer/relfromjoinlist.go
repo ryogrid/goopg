@@ -813,6 +813,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 	}
 	s.addBaseRelIndexPaths(prob.cat)
+	s.addPartitionPartialPaths()
 	// R121 Slice A(i): narrow the COST width triple on every base-rel scan
 	// path, in ONE sweep after all of them exist.
 	//

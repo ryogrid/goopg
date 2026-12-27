@@ -642,13 +642,13 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	// M0148-0001c3a3 slice 4: build_index_paths step 5 for the index-only
 	// path — its backward twin when the reversed pathkeys are useful, at the
 	// same cost (cost_index is direction-blind). Only an ordered shape (a
-	// range probe or the full scan) carries pathkeys to reverse; no partial
-	// twin, as for the plain scan's.
+	// range probe or the full scan) carries pathkeys to reverse.
 	if len(serial.Pathkeys) > 0 {
 		if bkeys := s.usefulBackwardIndexPathkeys(rel, idx, colExprs); len(bkeys) > 0 {
 			back := *serial
 			back.Pathkeys, back.IndexScanDir = bkeys, BackwardScanDirection
 			addPath(rel, &back, "indexonly.backward")
+			s.addPartialIndexPath(rel, tbl, &back, in, "indexonly.backward.partial")
 		}
 	}
 	// C-19c: the partial twin, `create_index_path(..., index_only_scan,

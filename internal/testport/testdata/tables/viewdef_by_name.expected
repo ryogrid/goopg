@@ -1,0 +1,42 @@
+create schema vd; create table vd.t(a int); create view vd.v as select a from vd.t; create view "Pub V" as select 1 as x;
+CREATE SCHEMA
+CREATE TABLE
+CREATE VIEW
+CREATE VIEW
+select pg_get_viewdef('v'); select pg_get_viewdef('vd.v'); select pg_get_viewdef('"Pub V"'); select pg_get_viewdef('vd.t'); select pg_get_viewdef('vd.zz'); set search_path = vd;
+ERROR:  relation "v" does not exist
+ pg_get_viewdef 
+----------------
+  SELECT a     +
+    FROM vd.t;
+(1 row)
+
+ pg_get_viewdef  
+-----------------
+  SELECT 1 AS x;
+(1 row)
+
+ pg_get_viewdef 
+----------------
+ 
+(1 row)
+
+ERROR:  relation "vd.zz" does not exist
+SET
+select pg_get_viewdef('v'), pg_get_viewdef('v', true); select pg_get_viewdef(1); drop schema vd cascade; drop view public."Pub V";
+ pg_get_viewdef | pg_get_viewdef 
+----------------+----------------
+  SELECT a     +|  SELECT a     +
+    FROM t;     |    FROM t;
+(1 row)
+
+ pg_get_viewdef 
+----------------
+ 
+(1 row)
+
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table t
+drop cascades to view v
+DROP SCHEMA
+DROP VIEW

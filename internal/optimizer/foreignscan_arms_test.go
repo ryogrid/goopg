@@ -35,6 +35,8 @@ var seqScanOnly = map[string]struct {
 	"joinsearch.go:prebuiltLeafDisabledNodes":          {1, "no enable_* setting for foreign scans"},
 	"orderedpartitionappend.go:memberKeyExpr":          {1, "partition indexes only"},
 	"orderedpartitionappend.go:memberSeqScan":          {1, "partition indexes only"},
+	"appendrelpartial.go:ownScan":                      {1, "no parallel foreign scans"},
+	"appendrelpartial.go:partialMemberScan":            {1, "no parallel foreign scans"},
 	"parallel.go:drivingScan":                          {1, "no parallel foreign scans"},
 	"parallel.go:stampParallelScan":                    {1, "no parallel foreign scans"},
 	"parallel.go:unstampParallelScan":                  {1, "no parallel foreign scans"},

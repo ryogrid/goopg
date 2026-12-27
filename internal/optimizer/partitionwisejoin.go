@@ -97,6 +97,7 @@ func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Fi
 	rel.OutputCols, rel.OutputColsKnown = parent.OutputCols, parent.OutputColsKnown
 	rel.baseLeaf = member
 	rel.baseOffset = parent.baseOffset
+	rel.ConsiderParallel = parent.ConsiderParallel
 	cinfo := pinfo
 	cinfo.table = tbl
 	cinfo.statsTable, cinfo.appendrel = nil, false
@@ -243,6 +244,8 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 	if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 		return
 	}
+	defer func(own bool) { s.cp.otherMemberRel = own }(s.cp.otherMemberRel)
+	s.cp.otherMemberRel = true
 	s.addTidScanPath(rel, s.cat)
 	relTuples := float64(childRelTuples(rel.baseLeaf, tbl))
 	if relTuples < 1 {
