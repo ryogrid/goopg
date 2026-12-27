@@ -771,7 +771,16 @@ func (cc *connCache) xactCallback(ctx context.Context, event executor.XactEvent)
 				if err := cc.rejectIncompleteXactStateChange(e); err != nil {
 					return err
 				}
-				if err := e.conn.finishClose(ctx); err != nil {
+				if p, ok := e.conn.PendingAreq.(*pendingStart); ok {
+					if lost, err := p.end(ctx); lost {
+						e.disconnect() // nothing was done on it
+						e.xactDepth = 0
+						continue
+					} else if err != nil {
+						return err
+					}
+				}
+				if err := e.conn.finishPending(ctx); err != nil {
 					return err
 				}
 				e.changingXactState = true
@@ -847,7 +856,7 @@ func (cc *connCache) subxactCallback(ctx context.Context, event executor.SubXact
 			if err := cc.rejectIncompleteXactStateChange(e); err != nil {
 				return err
 			}
-			if err := e.conn.finishClose(ctx); err != nil {
+			if err := e.conn.finishPending(ctx); err != nil {
 				return err
 			}
 			e.changingXactState = true
@@ -1075,7 +1084,7 @@ func (cc *connCache) abortCleanup(e *connEntry, toplevel bool) {
 	e.dropCursors(e.xactDepth)
 	e.haveError = true // we may have lost track of prepared statements
 
-	e.conn.closeAnswered()
+	e.conn.dropAnswered()
 	e.conn.forgetDeclare()
 	if e.conn.TransactionStatus() == client.TxActive {
 		now := time.Now()
@@ -1108,7 +1117,7 @@ func (cc *connCache) abortCleanupBegin(e *connEntry, toplevel bool, pending, can
 	e.dropCursors(e.xactDepth)
 	e.haveError = true
 
-	e.conn.closeAnswered()
+	e.conn.dropAnswered()
 	e.conn.forgetDeclare()
 	if e.conn.TransactionStatus() == client.TxActive {
 		if !cc.cancelQueryBegin(e.conn, time.Now().Add(connectionCleanupTimeout)) {

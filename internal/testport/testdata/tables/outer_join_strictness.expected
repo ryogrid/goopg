@@ -1,0 +1,129 @@
+-- An operator or a cast that is not strict does not reduce an outer join, and its result is not NULL below one.
+create type en as enum ('a','b'); create type co as (x int, y text);
+CREATE TYPE
+CREATE TYPE
+create table l (id int, ta text[], e en, c co); insert into l values (1, '{p}', 'a', row(1,null)), (2, '{q}', 'b', row(2,'z')), (3, null, null, null);
+CREATE TABLE
+INSERT 0 3
+create table r (id int, ta text[], e en, ea en[], c co, n int); insert into r values (1, '{s}', 'a', '{a}', row(1,'k'), 5), (3, null, null, null, null, null);
+CREATE TABLE
+INSERT 0 2
+create function enc(co) returns int language sql immutable called on null input as $$ select coalesce(($1).x, -7) $$;
+CREATE FUNCTION
+create cast (co as int) with function enc(co);
+CREATE CAST
+create function nco(int) returns co language sql immutable called on null input as $$ select row(coalesce($1, -9), 'made')::co $$;
+CREATE FUNCTION
+create cast (int as co) with function nco(int);
+CREATE CAST
+select l.id, r.id from l left join r on l.id = r.id where (r.ta || l.ta) = l.ta order by 1;
+ id | id 
+----+----
+  2 |   
+(1 row)
+
+select l.id, r.id from l left join r on l.id = r.id where (r.ta || l.ta) <> '{zz}' order by 1;
+ id | id 
+----+----
+  1 |  1
+  2 |   
+(2 rows)
+
+select l.id, r.id from l left join r on l.id = r.id where (r.ea || l.e) <> '{b,b}' order by 1;
+ id | id 
+----+----
+  1 |  1
+  2 |   
+  3 |  3
+(3 rows)
+
+select l.id, y.z from l left join (select id, ta || '{w}'::text[] z from r) y on l.id = y.id order by 1;
+ id |   z   
+----+-------
+  1 | {s,w}
+  2 | 
+  3 | {w}
+(3 rows)
+
+select l.id, y.z from l left join (select id, ea || 'b'::en z from r) y on l.id = y.id order by 1;
+ id |   z   
+----+-------
+  1 | {a,b}
+  2 | 
+  3 | {b}
+(3 rows)
+
+select l.id, y.z from l left join (select id, n::co z from r) y on l.id = y.id order by 1;
+ id |     z     
+----+-----------
+  1 | (5,made)
+  2 | 
+  3 | (-9,made)
+(3 rows)
+
+select l.id, y.z from l left join (select id, c::int z from r) y on l.id = y.id order by 1;
+ id | z  
+----+----
+  1 |  1
+  2 |   
+  3 | -7
+(3 rows)
+
+select l.id, r.id from l left join r on l.id = r.id where r.c::int < 0 order by 1;
+ id | id 
+----+----
+  2 |   
+  3 |  3
+(2 rows)
+
+select l.id, r.id from l left join r on l.id = r.id where (r.n::co)::int < 0 order by 1;
+ id | id 
+----+----
+  2 |   
+  3 |  3
+(2 rows)
+
+select l.id, r.id from l left join r on l.id = r.id and r.e = l.e where r.e::text = 'a' order by 1;
+ id | id 
+----+----
+  1 |  1
+(1 row)
+
+select l.id, y.z from l left join (select id, e::text z from r) y on l.id = y.id order by 1;
+ id | z 
+----+---
+  1 | a
+  2 | 
+  3 | 
+(3 rows)
+
+select l.id, y.z from l left join (select id, 'a'::en z from r) y on l.id = y.id order by 1;
+ id | z 
+----+---
+  1 | a
+  2 | 
+  3 | a
+(3 rows)
+
+select l.id, r.id from l left join r on l.id = r.id where r.c = l.c or l.id > 1 order by 1;
+ id | id 
+----+----
+  2 |   
+  3 |  3
+(2 rows)
+
+select l.id, r.id from l left join r on l.id = r.id where (r.c = r.c) is null order by 1;
+ id | id 
+----+----
+  2 |   
+  3 |  3
+(2 rows)
+
+drop cast (co as int); drop cast (int as co); drop function enc(co); drop function nco(int); drop table l, r; drop type co; drop type en;
+DROP CAST
+DROP CAST
+DROP FUNCTION
+DROP FUNCTION
+DROP TABLE
+DROP TYPE
+DROP TYPE

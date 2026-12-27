@@ -411,7 +411,9 @@ func strictOperandRefs(e parser.Expr, tableMap map[string]*catalog.Table, cat ca
 	case *parser.UnaryOp:
 		out = strictOperandRefs(x.Operand, tableMap, cat)
 	case *parser.CastExpr:
-		out = strictOperandRefs(x.Operand, tableMap, cat)
+		if strictCast(x, cat) {
+			out = strictOperandRefs(x.Operand, tableMap, cat)
+		}
 	case *parser.CollateExpr:
 		out = strictOperandRefs(x.Operand, tableMap, cat)
 	case *parser.FuncCall:
@@ -524,11 +526,13 @@ func operandTypes(left, right parser.Expr, tableMap map[string]*catalog.Table, c
 // looking up the column's type in tableMap. Returns 0 if the type can't be
 // resolved.
 func resolveExprType(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) uint32 {
+	// Not TypeNameToOID, which takes the types of users for text.
+	oid := func(t catalog.Type) uint32 { return parsefunc.NewCatalog(cat).TypeOID(t) }
 	if x, ok := e.(*parser.CastExpr); ok {
-		return catalog.TypeNameToOID(x.Type.Name)
+		return oid(catalog.Type{Name: x.Type.Name, Args: x.Typmods})
 	}
 	if x, ok := e.(*parser.IntegerConst); ok && x.Value == int64(int32(x.Value)) {
-		return catalog.TypeNameToOID("int4")
+		return catalog.OIDInt4
 	}
 	colRef, ok := e.(*parser.ColumnRef)
 	if !ok {
@@ -550,7 +554,17 @@ func resolveExprType(e parser.Expr, tableMap map[string]*catalog.Table, cat cata
 	if !ok {
 		return 0
 	}
-	return catalog.TypeNameToOID(col.Type.Name)
+	return oid(col.Type)
+}
+
+// strictCast reports that the cast x of NULL is NULL. A domain can refuse NULL, and
+// the function of CREATE CAST can be not strict.
+func strictCast(x *parser.CastExpr, cat catalog.Catalog) bool {
+	if cat == nil || HasUserCasts(cat) {
+		return false
+	}
+	_, isDomain := cat.LookupDomain(x.Type.Name)
+	return !isDomain
 }
 
 // opToName maps parser operator tokens to PG operator names (oprname spelling)

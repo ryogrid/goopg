@@ -1,10 +1,12 @@
 package postgresfdw
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq/client"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/rexpr"
@@ -33,18 +35,28 @@ func (p *relPrivate) remoteEstimate(c *optimizer.FdwRelContext, sql string) (rem
 	if e, ok := c.Env.Memo[key]; ok {
 		return e.(remoteCosts), nil
 	}
-	conn, err := GetConnection(p.ctx, p.conn, false)
+	conn, err := getConnection(p.ctx, p.conn, false, true)
 	if err != nil {
 		return remoteCosts{}, err
 	}
-	res, err := conn.ExecQuery(p.ctx, sql)
-	if err != nil {
+	if start, ok := conn.PendingAreq.(*pendingStart); ok {
+		c.Env.Wait()
+		if conn.PendingAreq == start {
+			if err := start.Process(p.ctx); err != nil {
+				return remoteCosts{}, err
+			}
+		}
+	}
+	if conn.SendQuery(sql) != nil {
+		return remoteCosts{}, conn.ReportError(nil, sql)
+	}
+	req := &pendingEstimate{conn: conn, sql: sql}
+	conn.PendingAreq = req
+	c.Env.Wait()
+	if err := req.Process(p.ctx); err != nil {
 		return remoteCosts{}, err
 	}
-	if res == nil || res.Status != client.TuplesOK || res.NumRows() == 0 {
-		return remoteCosts{}, conn.ReportError(res, sql)
-	}
-	line := string(res.Value(0, 0))
+	line := string(req.res.Value(0, 0))
 	e, ok := parseEstimate(line)
 	if !ok {
 		return remoteCosts{}, internalError("could not interpret EXPLAIN output: \"%s\"", line)
@@ -53,6 +65,52 @@ func (p *relPrivate) remoteEstimate(c *optimizer.FdwRelContext, sql string) (rem
 		c.Env.Memo[key] = e
 	}
 	return e, nil
+}
+
+// PlanningWaitsFor implements optimizer.FdwWaitRoutine.
+func (Routine) PlanningWaitsFor(scan *optimizer.ForeignScan) any {
+	o := scanSettings{}
+	for _, opts := range [][]string{scan.Server.Options, scan.Table.ForeignOptions} {
+		for _, opt := range optimizer.ForeignOptions(opts) {
+			if opt.Name == "use_remote_estimate" {
+				// GetForeignRelSize reports a bad value.
+				o.useRemoteEstimate, _ = optionBool(opt.Name, opt.Value)
+			}
+		}
+	}
+	if !o.useRemoteEstimate {
+		return nil
+	}
+	return scan.Server.OID
+}
+
+// pendingEstimate is an EXPLAIN as RemoteConn.PendingAreq: while its server answers,
+// the planner asks the others (FdwEnv.Wait).
+type pendingEstimate struct {
+	conn *RemoteConn
+	sql  string
+	// The answer once it is read, by whoever needed the connection.
+	res *client.Result
+	err error
+}
+
+// Process implements PendingRequest.
+func (p *pendingEstimate) Process(ctx *executor.Context) error { return p.end(stmtContext(ctx)) }
+
+func (p *pendingEstimate) end(ctx context.Context) error {
+	if p.res != nil || p.err != nil {
+		return p.err
+	}
+	res, err := p.conn.lastResult(ctx)
+	if err != nil {
+		return err // cancelled; the abort reads the answer
+	}
+	p.conn.PendingAreq = nil
+	if res == nil || res.Status != client.TuplesOK || res.NumRows() == 0 {
+		p.err = p.conn.ReportError(res, p.sql)
+	}
+	p.res = res
+	return p.err
 }
 
 // parseEstimate reads the numbers of the topmost plan node. The last
