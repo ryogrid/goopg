@@ -582,14 +582,25 @@ type XactOption uint8
 // the lock forever. M0149-0031a.
 const XactAELocks XactOption = 1
 
+// XactApplyFeedback sets XACT_COMPLETION_APPLY_FEEDBACK: the committer waits
+// with synchronous_commit = remote_apply, so a standby reports its replay
+// position as soon as it has replayed the record.
+const XactApplyFeedback XactOption = 2
+
+// xactCompletionApplyFeedback is XACT_COMPLETION_APPLY_FEEDBACK (xact.h).
+const xactCompletionApplyFeedback = 1 << 29
+
 // xactXinfoHasAELocks is XACT_XINFO_HAS_AE_LOCKS (xact.h).
 const xactXinfoHasAELocks = 1 << 6
 
 func xactOptsXinfo(opts []XactOption) uint32 {
 	var x uint32
 	for _, o := range opts {
-		if o == XactAELocks {
+		switch o {
+		case XactAELocks:
 			x |= xactXinfoHasAELocks
+		case XactApplyFeedback:
+			x |= xactCompletionApplyFeedback
 		}
 	}
 	return x

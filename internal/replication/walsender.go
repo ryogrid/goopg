@@ -260,7 +260,7 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	case strings.HasPrefix(upper, "ALTER_REPLICATION_SLOT "):
 		return true, s.replyAlterReplicationSlot(w, trimmed[len("ALTER_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "CREATE_REPLICATION_SLOT "):
-		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound, txnSessionFrom(stmtCtx))
+		return true, s.replyCreateReplicationSlot(stmtCtx, w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound, txnSessionFrom(stmtCtx))
 	case strings.HasPrefix(upper, "DROP_REPLICATION_SLOT "):
 		return true, s.replyDropReplicationSlot(w, trimmed[len("DROP_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
@@ -412,7 +412,7 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // point (M0149-0069a1); goopg has no snapshot exporter yet, so 'export' only
 // checks its precondition and snapshot_name is always returned NULL. A
 // physical slot reserves WAL only with RESERVE_WAL (M0149-0078a).
-func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool, txn TxnSession) error {
+func (s *Handler) replyCreateReplicationSlot(ctx context.Context, w *libpq.FrameWriter, args, dbName string, dbBound bool, txn TxnSession) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"replication slots are not configured on this server")
@@ -575,7 +575,10 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 				// RestoreTransactionSnapshot(SnapBuildInitialSnapshot): the
 				// transaction sees exactly the commits before the consistent
 				// point.
-				lsn, perr := txn.PinSnapshotAt(s.cfg.WAL.WrittenLSN)
+				lsn, perr := txn.PinSnapshotAt(ctx, s.cfg.WAL.WrittenLSN)
+				if ctx.Err() != nil {
+					return s.writeQueryError(w, errcodes.QueryCanceled, "canceling statement due to user request")
+				}
 				if perr != nil {
 					return s.writeQueryError(w, errcodes.InternalError, perr.Error())
 				}
@@ -1375,13 +1378,15 @@ func (s *Handler) processHSFeedback(slotName string, hs *libpq.HotStandbyFeedbac
 func (s *Handler) walSndDone(w *libpq.FrameWriter, senderHandle *xlog.Sender, sentPtr uint64, receiveDone <-chan struct{}, streamCancel context.CancelFunc) error {
 	// WalSndDone asks for a reply (WalSndKeepalive(true, …)) so the standby
 	// reports its flush now instead of at its next status interval.
-	if senderHandle != nil && senderHandle.FlushLSN() < sentPtr {
-		if err := w.WriteCopyData(libpq.EncodeKeepalive(sentPtr, time.Now().UTC(), true)); err == nil {
-			_ = w.Flush()
-		}
-	}
+	// It asks again, as WalSndDone does after a reply: the first one may be
+	// from before the standby's flush.
 	deadline := time.Now().Add(10 * time.Second)
-	for senderHandle != nil && senderHandle.FlushLSN() < sentPtr && time.Now().Before(deadline) {
+	for i := 0; senderHandle != nil && senderHandle.FlushLSN() < sentPtr && time.Now().Before(deadline); i++ {
+		if i%10 == 0 {
+			if err := w.WriteCopyData(libpq.EncodeKeepalive(sentPtr, time.Now().UTC(), true)); err == nil {
+				_ = w.Flush()
+			}
+		}
 		select {
 		case <-receiveDone:
 			streamCancel()

@@ -124,9 +124,8 @@ func (m *Manager) PreCommitCheckForSerializationFailure(handle TxnHandle) error 
 // check at PREPARE TRANSACTION time (same-backend 2PC, M0118-0009) and, on
 // success, marks the SerializableXact PREPARED. Upstream's
 // PreCommit_CheckForSerializationFailure both performs the check and sets
-// SXACT_FLAG_PREPARED (predicate.c line ~4773); goopg splits the two so a
-// normal COMMIT never sets the flag (it finishes immediately and is gated out
-// by FinishedAt). A PREPARED still-in-flight pivot cannot be doomed by a later
+// SXACT_FLAG_PREPARED (predicate.c line ~4773); goopg splits the two, and a
+// normal COMMIT sets the flag in Manager.finish. A PREPARED still-in-flight pivot cannot be doomed by a later
 // committer — see the Prepared branch of
 // preCommitCheckForSerializationFailureLocked.
 //
@@ -138,14 +137,29 @@ func (m *Manager) PrepareCheckForSerializationFailure(handle TxnHandle) error {
 	if err := m.preCommitCheckForSerializationFailureLocked(handle); err != nil {
 		return err
 	}
-	if m.ssiState.xacts != nil {
-		if me, ok := m.ssiState.xacts[handle]; ok && me != nil {
-			me.Prepared = true
-			me.PrepareSeqNo = m.ssiState.nextCommitSeqNo
-			m.ssiState.nextCommitSeqNo++
-		}
-	}
+	m.markPreparedLocked(handle)
 	return nil
+}
+
+// markPreparedLocked sets SXACT_FLAG_PREPARED: handle has passed its check and
+// will not look again, so nobody may doom it any more. PG does this for every
+// commit; between it and the end lie the flush and the wait for the
+// synchronous standbys.
+func (m *Manager) markPreparedLocked(handle TxnHandle) {
+	if me := m.ssiState.xacts[handle]; me != nil && !me.Prepared {
+		me.Prepared = true
+		me.PrepareSeqNo = m.ssiState.nextCommitSeqNo
+		m.ssiState.nextCommitSeqNo++
+	}
+}
+
+// unmarkPrepared is for a commit that could not write its record.
+func (m *Manager) unmarkPrepared(handle TxnHandle) {
+	m.ssiMu.Lock()
+	defer m.ssiMu.Unlock()
+	if me := m.ssiState.xacts[handle]; me != nil {
+		me.Prepared, me.PrepareSeqNo = false, InvalidCommitSeqNo
+	}
 }
 
 func (m *Manager) preCommitCheckForSerializationFailureLocked(handle TxnHandle) error {

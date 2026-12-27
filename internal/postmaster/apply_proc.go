@@ -19,7 +19,7 @@ func (s *Server) newLockID() lmgr.BackendID { return lmgr.BackendID(s.nextBacken
 // replication worker.
 func (s *Server) openApplyProc(sub catalog.Subscription, typ xlog.SubscriberWorkerType, pid uint32) *executor.ApplyProc {
 	p := &executor.ApplyProc{LockID: s.newLockID(), NewLockID: s.newLockID, PID: pid,
-		WAL: s.cfg.WAL, VM: s.cfg.VM, FSM: s.cfg.FSM, MultiXact: s.cfg.MultiXact}
+		WAL: s.cfg.WAL, VM: s.cfg.VM, FSM: s.cfg.FSM, MultiXact: s.cfg.MultiXact, SyncRep: s.cfg.SyncRep}
 	p.Settings = func(ectx *executor.Context) { ectx.GetSetting = executor.ApplySetting(nil) }
 	if s.cfg.Registry != nil {
 		sess := s.workerSession(sub)

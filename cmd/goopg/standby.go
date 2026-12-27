@@ -1565,6 +1565,10 @@ func (sc *standbyController) recoveryPause(action string) (string, bool) {
 // startWalReceiverForStandby starts the streaming walreceiver (the
 // XLOG_FROM_STREAM source).
 func startWalReceiverForStandby(rcvCtx context.Context, rcvDone chan struct{}, rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger, replayer *xlog.StreamReplayer, systemID uint64, rcvWALDir string) {
+	var forceReply <-chan struct{}
+	if replayer != nil {
+		forceReply = replayer.ApplyFeedback()
+	}
 	replication.StartWalReceiver(rcvCtx, rcvDone, replication.WalReceiverLauncherConfig{
 		WAL:          rt.WAL,
 		Receivers:    rt.WalReceivers,
@@ -1572,6 +1576,7 @@ func startWalReceiverForStandby(rcvCtx context.Context, rcvDone chan struct{}, r
 		Registry:     registry,
 		Logger:       logger,
 		ApplyLSNFunc: standbyApplyLSNFunc(replayer),
+		ForceReply:   forceReply,
 		// M0149-0077i: hot_standby_feedback (SIGHUP, read per message) and
 		// GetReplicationHorizons for the 'h' message.
 		HSFeedbackFunc: func() (bool, uint32, uint32) {

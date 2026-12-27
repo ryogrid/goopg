@@ -1576,6 +1576,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		commitStampMu.RLock()
 		defer commitStampMu.RUnlock()
 		var payload []byte
+		wait := txnMgr.CommitWaitOf(xid)
+		feedback := wait != nil && wait.ApplyFeedback
 		var perr error
 		// xact_time: the transaction's stop timestamp
 		// (GetCurrentTransactionStopTimestamp), taken as its end record is
@@ -1628,9 +1630,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			if txnMgr.TakeRelcacheInvalPending() {
 				// A6: PG xl_xact_commit with HAS_INVALS (xid in the header).
 				if twoPhase {
-					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, xlog.XactAELocks)
+					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, commitOpts(feedback, xlog.XactAELocks)...)
 				} else {
-					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
+					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, commitOpts(feedback, xactAELockOpts(txnMgr, xid)...)...)
 				}
 				_ = catalog.WithRelCacheInitLock(func() error {
 					if err := catalog.RelcacheInitFileUnlink(abs, catalog.DefaultDBOid); err != nil {
@@ -1649,9 +1651,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					return bootstrapRelcacheInitFiles(abs)
 				})
 			} else if twoPhase {
-				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, xlog.XactAELocks)
+				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, commitOpts(feedback, xlog.XactAELocks)...)
 			} else {
-				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
+				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, commitOpts(feedback, xactAELockOpts(txnMgr, xid)...)...)
 			}
 		case transam.XactAbort:
 			// The relations the transaction created go into the abort record;
@@ -1678,6 +1680,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_, endLSN, err := walWriter.Append(payload)
 		if err != nil {
 			return err
+		}
+		if wait != nil {
+			wait.EndLSN = endLSN
 		}
 		// Synchronous commit (M0042-0003): flush the commit WAL record to
 		// disk before returning to the client so the transaction is durable
@@ -5116,6 +5121,14 @@ func flushOriginCommit(w *xlog.Writer) func(lsn uint64) error {
 			time.Sleep(200 * time.Microsecond)
 		}
 	}
+}
+
+// commitOpts adds XACT_COMPLETION_APPLY_FEEDBACK to opts.
+func commitOpts(feedback bool, opts ...xlog.XactOption) []xlog.XactOption {
+	if feedback {
+		return append(opts, xlog.XactApplyFeedback)
+	}
+	return opts
 }
 
 // xactAELockOpts is XactLogCommitRecord / XactLogAbortRecord's

@@ -65,6 +65,10 @@ type Transaction struct {
 // Manager tracks active transactions and creates statement snapshots.
 // It is safe for concurrent use.
 type Manager struct {
+	// commitWaits: the CommitWait of transactions whose end record is being
+	// written, for the xact-marker hook.
+	commitWaits commitWaits
+
 	// aeLocked: top-level xids that logged an AccessExclusiveLock
 	// (MarkAccessExclusiveLocked). M0149-0031a.
 	aeLocked sync.Map
@@ -726,7 +730,7 @@ func (m *Manager) ReleaseConnSlot(procNum int32) {
 // XactCommit record, no fsync, no clog write) — mirroring PG's
 // RecordTransactionCommit fast-path for txns with no XID.
 func (m *Manager) Commit(tx Transaction) error {
-	return m.finish(tx, XactCommit, true)
+	return m.finish(tx, XactCommit, true, nil)
 }
 
 // CommitAsync commits tx without waiting for the local WAL flush to
@@ -738,7 +742,7 @@ func (m *Manager) Commit(tx Transaction) error {
 // reach disk without its WAL backing it — the transaction is simply not
 // held up waiting for that flush to happen now. M0117-0007 Part B.
 func (m *Manager) CommitAsync(tx Transaction) error {
-	return m.finish(tx, XactCommit, false)
+	return m.finish(tx, XactCommit, false, nil)
 }
 
 // Rollback marks tx aborted and removes it from the active set.
@@ -747,7 +751,7 @@ func (m *Manager) CommitAsync(tx Transaction) error {
 // the transaction in-progress; the caller is expected to retry
 // or escalate.
 func (m *Manager) Rollback(tx Transaction) error {
-	return m.finish(tx, XactAbort, true)
+	return m.finish(tx, XactAbort, true, nil)
 }
 
 // DetachToDedicatedSlot relocates tx off its originating backend's proc slot
@@ -966,7 +970,7 @@ func (m *Manager) TransactionXmin(tx Transaction) storage.TransactionID {
 	return m.OldestXmin()
 }
 
-func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) error {
+func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool, wait *CommitWait) error {
 	procNum := int32(tx.Handle) - 1
 	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
 		return ErrUnknownTransaction
@@ -992,6 +996,9 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	if tx.Isolation == IsolationSerializable && kind == XactCommit {
 		m.ssiMu.Lock()
 		err := m.preCommitCheckForSerializationFailureLocked(tx.Handle)
+		if err == nil {
+			m.markPreparedLocked(tx.Handle)
+		}
 		m.ssiMu.Unlock()
 		if err != nil {
 			return err
@@ -1009,14 +1016,30 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 		hook := m.xactMarker
 		m.xactMarkerMu.RUnlock()
 		if hook != nil {
-			if err := hook(xid, kind, waitLocalFlush); err != nil {
+			if wait != nil {
+				m.commitWaits.put(xid, wait)
+			}
+			err := hook(xid, kind, waitLocalFlush)
+			if wait != nil {
+				m.commitWaits.remove(xid)
+			}
+			if err != nil {
 				m.xactEndFinished.Add(1)
+				if tx.Isolation == IsolationSerializable {
+					m.unmarkPrepared(tx.Handle)
+				}
 				return fmt.Errorf("mvcc: xact-marker hook (xid=%d, kind=%v): %w", xid, kind, err)
 			}
 		}
 	}
 
 	m.recordCommitTs(tx, xid, kind)
+
+	// RecordTransactionCommit → SyncRepWaitForLSN: before the transaction
+	// leaves the proc array, so nobody sees what a failover could still lose.
+	if wait != nil && wait.Wait != nil && wait.EndLSN != 0 {
+		wait.Wait(wait.EndLSN)
+	}
 
 	// The subtransactions abort with their top level
 	// (TransactionIdAbortTree). Collected before the slot clears.
@@ -1725,7 +1748,7 @@ func (m *Manager) captureSnapshot() Snapshot {
 // PG's initial snapshot build, which waits for the transactions running at
 // slot creation, it waits for the commits in flight (including a
 // synchronous-replication wait inside one). M0149-0069a1.
-func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint64) (uint64, error) {
+func (m *Manager) PinSnapshotAtCommitFence(ctx context.Context, tx Transaction, insertLSN func() uint64) (uint64, error) {
 	procNum := int32(tx.Handle) - 1
 	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
 		return 0, ErrUnknownTransaction
@@ -1740,7 +1763,7 @@ func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint
 	if s.firstSnap != nil {
 		return 0, fmt.Errorf("mvcc: transaction already has a snapshot (handle=%d)", tx.Handle)
 	}
-	for {
+	for pause := commitFenceDrain / 10; ; pause = min(2*pause, time.Second) {
 		m.fencePending.Add(1)
 		deadline := time.Now().Add(commitFenceDrain)
 		for backoff := time.Microsecond; ; {
@@ -1769,7 +1792,13 @@ func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint
 		// paused commit to proceed): let the paused commits through, then
 		// try again.
 		m.fencePending.Add(-1)
-		time.Sleep(commitFenceDrain / 10)
+		// The pause grows: a wait for an absent standby has no end, and the
+		// other commits should not be held up for all of it.
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(pause):
+		}
 	}
 }
 

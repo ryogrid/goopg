@@ -97,6 +97,16 @@ func runTwophase(t *testing.T, nodeLondon *tapnode.Node, standbyFromBackup func(
 	curPrimary, curStandby := nodeLondon, nodeParis
 	name := curPrimary.Name()
 
+	// synchronous_commit = on waits for the standby's flush, not for its replay;
+	// upstream leaves the rest to chance.
+	standbyReplayed := func() {
+		t.Helper()
+		lsn := curPrimary.SafePSQL("postgres", "SELECT pg_current_wal_lsn()")
+		if !curStandby.PollQueryUntil("postgres", "SELECT '"+lsn+"'::pg_lsn <= pg_last_wal_replay_lsn()", "t") {
+			t.Fatal("Timed out while waiting for standby to catch up")
+		}
+	}
+
 	// Create table we'll use in the test transactions
 	psql(curPrimary, "CREATE TABLE t_009_tbl (id int, msg text)")
 
@@ -157,6 +167,7 @@ func runTwophase(t *testing.T, nodeLondon *tapnode.Node, standbyFromBackup func(
 
 	// Check that WAL replay will cleanup its shared memory state on running standby.
 	psql(curPrimary, ins(17, 18)+"\tPREPARE TRANSACTION 'xact_009_8';\n\tCOMMIT PREPARED 'xact_009_8';")
+	standbyReplayed()
 	out, _ := psql(curStandby, "SELECT count(*) FROM pg_prepared_xacts")
 	is(out, "0", "Cleanup of shared memory state on running standby without checkpoint")
 
@@ -165,6 +176,7 @@ func runTwophase(t *testing.T, nodeLondon *tapnode.Node, standbyFromBackup func(
 	psql(curPrimary, ins(19, 20)+"\tPREPARE TRANSACTION 'xact_009_9';")
 	psql(curStandby, "CHECKPOINT")
 	psql(curPrimary, "COMMIT PREPARED 'xact_009_9'")
+	standbyReplayed()
 	out, _ = psql(curStandby, "SELECT count(*) FROM pg_prepared_xacts")
 	is(out, "0", "Cleanup of shared memory state on running standby after checkpoint")
 
@@ -370,6 +382,7 @@ COMMIT PREPARED 'xact_009_standby_mvcc';
 	out, _ = psql(curPrimary, "SELECT * FROM t_009_tbl2")
 	is(out, "27|issued to paris", "Check expected t_009_tbl2 data on primary")
 
+	standbyReplayed()
 	out, _ = psql(curStandby, "SELECT count(*) FROM pg_prepared_xacts")
 	is(out, "0", "No uncommitted prepared transactions on standby")
 

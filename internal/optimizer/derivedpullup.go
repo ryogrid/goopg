@@ -1155,6 +1155,12 @@ func pulledDerivedRef(e Expr, pos, level int) Expr {
 		if cr, isCol := x.(*ColumnRef); isCol && level > 0 {
 			return &OuterColumnRef{pos: cr.pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
 		}
+		if o, isOuter := x.(*OuterColumnRef); isOuter && level > 0 {
+			// IncrementVarSublevelsUp: the body is itself in a sublink or LATERAL.
+			c := *o
+			c.Level += level
+			return &c
+		}
 		return x
 	}})
 	if !ok {
@@ -1220,7 +1226,8 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 	}
 	// The expressions with a placeholder are computed by the scans, read or not.
 	unread := !ctx.rtScope.hasPlaceHolders()
-	for _, r := range ctx.pulledDerived {
+	// A LATERAL body reads outputs of those before it: they come later here.
+	for _, r := range slices.Backward(ctx.pulledDerived) {
 		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols, unread) {
 			ctx.neededColsKnown = false
 		}
@@ -1364,7 +1371,7 @@ func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool, dropUnre
 			dst[neededQualKey(ref, col)] = true
 		}
 	}
-	for _, in := range r.inner {
+	for _, in := range slices.Backward(r.inner) {
 		if !collectPulledColumnNames(in, dst, dropUnread) {
 			return false
 		}
