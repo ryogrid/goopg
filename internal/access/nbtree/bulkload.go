@@ -1,6 +1,7 @@
 package nbtree
 
 import (
+	"cmp"
 	"fmt"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -196,7 +197,7 @@ func sortBulkItems(f indexFormat, items []item) {
 
 // BulkCreateWithOptions is BulkCreate with explicit Options.
 func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries []BulkEntry, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}, fillFactor: opts.FillFactor}
 
 	// Ensure the relation file starts at block 0.  A previous failed
 	// bulk build or WAL replay (recovery after a crash that left WAL
@@ -276,10 +277,10 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	// Same-key entries are grouped into posting-list items so a key
 	// with N duplicates occupies one page slot instead of N.
 	var leafRaws []rawItem
-	if opts.Distinct {
+	if opts.Distinct || opts.PlainItems {
 		leafRaws = bt.format().itemsToRawItems(items)
 	} else {
-		leafRaws = deduplicateToRawItems(bt.format(), items)
+		leafRaws, _ = deduplicateUpTo(bt.format(), items, maxBuildPostingSize)
 	}
 	leafLinks, err := bt.buildLevelRaw(leafRaws, BTLeaf, 0)
 	if err != nil {
@@ -363,6 +364,26 @@ func linksToInternalItems(links []bulkLink) []item {
 		out[i] = downlinkItem(append([]byte(nil), sep...), links[i].blk)
 	}
 	return out
+}
+
+// bulkPageFull reports that p ends before a tuple of the given size, as _bt_buildadd
+// decides it: when the next tuple comes and less than 100 - fillfactor percent of a block
+// are free, the last tuple of the page moves to the next page. next is the size of that
+// next tuple, 0 if there is none. postingBytes is the size of the TIDs in a posting list,
+// which the high key does not keep.
+func (bt *BTree) bulkPageFull(p storage.Page, level uint32, size, postingBytes, next int) bool {
+	if n, _ := storage.PageLinePointerCount(p); next == 0 || n < 2 { // P_HIKEY is reserved
+		return false
+	}
+	const itemIDSize = 4
+	h := storage.MustHeader(p)
+	free := int(h.Upper()) - int(h.Lower()) - 2*itemIDSize - MaxAlign(size) // PageGetFreeSpace
+	fillFactor := BTreeNonLeafFillFactor
+	if level == 0 {
+		fillFactor = cmp.Or(bt.fillFactor, BTreeDefaultFillFactor)
+		next += MaxAlign(6) // sizeof(ItemPointerData)
+	}
+	return free < next || free+postingBytes < storage.BlockSize*(100-fillFactor)/100
 }
 
 // buildLevel writes items into as many pages as needed at the given
@@ -477,7 +498,15 @@ func (bt *BTree) buildLevel(items []item, flags uint16, level uint32) ([]bulkLin
 		}
 		nextSep := separatorAt(i + 1)
 
-		if !bt.format().pageHasSpaceForBulk(curSlot.Page(), it, nextSep) {
+		full := !bt.format().pageHasSpaceForBulk(curSlot.Page(), it, nextSep)
+		if !full {
+			next := 0
+			if i+1 < len(items) {
+				next = MaxAlign(bt.format().bodySize(items[i+1].key))
+			}
+			full = bt.bulkPageFull(curSlot.Page(), level, bt.format().bodySize(it.key), 0, next)
+		}
+		if full {
 			// Current page is full. Allocate the next page first so we can
 			// write its block number into the current page's Next field.
 			nextSlot, nextBlk, err := bt.pool.PinNew(bt.rel)
@@ -519,6 +548,9 @@ func (bt *BTree) buildLevel(items []item, flags uint16, level uint32) ([]bulkLin
 			}
 			curSlot = nextSlot
 			curBlk = nextBlk
+			if flags&BTLeaf == 0 && bt.format().tupleKeys() {
+				it.key = nil // _bt_sortaddtup: the first one is minus infinity
+			}
 		}
 
 		// Append item to the current page.
@@ -602,18 +634,8 @@ const maxRawItemSize = 7800
 // subsequently updated does not have to split every page it owns.
 const BTreeDefaultFillFactor = 90
 
-// leafFillFactorReserve is the byte headroom a bulk-built leaf keeps free,
-// upstream's BTGetTargetPageFreeSpace: (100 - fillfactor)% of the page's usable
-// space. Internal levels are unaffected — they are built from separators whose
-// count is fixed by the leaf level, so reserving there would only deepen the
-// tree.
-func leafFillFactorReserve(p storage.Page) int {
-	usable := int(storage.MustHeader(p).Special()) - storage.SizeOfPageHeaderData
-	if usable <= 0 {
-		return 0
-	}
-	return usable * (100 - BTreeDefaultFillFactor) / 100
-}
+// maxBuildPostingSize is maxpostingsize of _bt_load.
+const maxBuildPostingSize = (storage.BlockSize*10/100)&^7 - 4
 
 func deduplicateToRawItems(f indexFormat, items []item) []rawItem {
 	raws, _ := deduplicateToRawItemsWithSpans(f, items)
@@ -629,6 +651,11 @@ func deduplicateToRawItems(f indexFormat, items []item) []rawItem {
 //
 // The spans always sum to len(items).
 func deduplicateToRawItemsWithSpans(f indexFormat, items []item) ([]rawItem, []int) {
+	return deduplicateUpTo(f, items, maxRawItemSize)
+}
+
+// deduplicateUpTo makes no posting tuple of more than maxSize bytes.
+func deduplicateUpTo(f indexFormat, items []item, maxSize int) ([]rawItem, []int) {
 	out := make([]rawItem, 0, len(items))
 	spans := make([]int, 0, len(items))
 	i := 0
@@ -643,7 +670,7 @@ func deduplicateToRawItemsWithSpans(f indexFormat, items []item) ([]rawItem, []i
 		// path budgets a page from the very same function, so the bytes
 		// this loop writes and the bytes that path reserved cannot drift
 		// (M0134-0177).
-		for _, c := range f.postingChunkLens(key, j-i) {
+		for _, c := range f.postingChunkLens(key, j-i, maxSize) {
 			if c == 1 {
 				out = append(out, rawItem{raw: f.marshal(items[off]), key: key})
 				spans = append(spans, 1)
@@ -758,16 +785,7 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 		// _bt_buildadd's `_bt_check_third_page` call. The raw path's item is
 		// already marshalled, so its body is exactly len(ri.raw).
 		//
-		// POSTING TUPLES ARE EXEMPT, and that exemption is a recorded gap, not
-		// a design choice. Upstream never has to check them because the writer
-		// that builds them bounds them first: `_bt_dedup_pass` caps a posting
-		// list at `dstate->maxpostingsize` (<= BTMaxItemSize, nbtdedup.c) and
-		// starts a new one when the cap is reached. goopg's dedup
-		// (deduplicateToRawItems) has no such cap, so it hands this loop
-		// posting tuples of several thousand bytes; rejecting them here would
-		// break bulk index creation on duplicate-heavy columns rather than fix
-		// anything. See the deferral ledger — the fix belongs to the missing
-		// `_bt_dedup_pass`, not to the size gate.
+		// deduplicateUpTo bounds the posting tuples.
 		if !BTreeTupleIsPosting(ri.raw) {
 			if err := CheckPGBTThirdPage(flags&BTLeaf != 0, MaxAlign(len(ri.raw))); err != nil {
 				curSlot.Unlock()
@@ -783,21 +801,19 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 		free := int(h.Upper()) - int(h.Lower())
 		const itemIDSize = 4
 		need := itemIDSize + MaxAlign(len(ri.raw))
-		// Fill factor (perf-optimize-take3 candidate G, root cause). Packing a
-		// leaf to 100% means the FIRST later insert into it must split it, which
-		// is why an index built by CREATE INDEX / pgbench -i doubled in size
-		// under -N and then stopped: ~0.019 splits/txn x 8 KB = 157 B/txn,
-		// against a measured 152 B/txn. Upstream leaves headroom instead —
-		// BTREE_DEFAULT_FILLFACTOR = 90 (postgres/src/include/access/nbtree.h:201),
-		// applied in _bt_buildadd via BTGetTargetPageFreeSpace — which is why
-		// PostgreSQL's pkey grows 0 B/txn on the same workload.
-		if level == 0 {
-			need += leafFillFactorReserve(curSlot.Page())
-		}
 		if i+1 < len(raws) && free < need+MaxAlign(bt.format().bodySize(raws[i+1].key))+8 {
 			need += bt.format().separatorReserve(separatorAt(i + 1))
 		}
-		if free < need {
+		// The free space that the fill factor leaves is for later inserts, which would
+		// split each page of a full index.
+		next, postingBytes := 0, 0
+		if i+1 < len(raws) {
+			next = MaxAlign(len(raws[i+1].raw))
+		}
+		if BTreeTupleIsPosting(ri.raw) {
+			postingBytes = len(ri.raw) - int(BTreeTupleGetPostingOffset(ri.raw))
+		}
+		if free < need || bt.bulkPageFull(curSlot.Page(), level, len(ri.raw), postingBytes, next) {
 			nextSlot, nextBlk, err := bt.pool.PinNew(bt.rel)
 			if err != nil {
 				curSlot.Unlock()
