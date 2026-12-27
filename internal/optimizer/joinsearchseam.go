@@ -1411,7 +1411,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
-		neededCols:      withConditionColumns(ctx.neededCols, conjuncts),
+		neededCols:      withConditionColumns(ctx.neededCols, slices.Concat(conjuncts, delayedClauses(delayedQuals), chainOnQualPreds(onQuals))),
 		neededColsKnown: ctx.neededColsKnown,
 		// Take2 P4-01 Slice 3: the above-tree set, plus the pinned-spine
 		// gates and the correlated-statement gate. A non-empty outer spine
