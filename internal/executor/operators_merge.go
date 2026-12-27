@@ -730,18 +730,17 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src, joined Row
 		return err
 	}
 
-	if o.plan.ViewCheckQual != nil {
-		parentRow := remapRowForPartition(insertTbl.Columns, tbl.Columns, row)
-		if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, parentRow); err != nil {
-			return withFailingRow(o.ctx, err, tbl.Columns, parentRow)
-		}
-	}
-
 	// Unique constraint check with wait semantics — mirrors insertOp so
 	// concurrent INSERT / MERGE NOT MATCHED on the same key causes the
 	// correct wait → 23505 (committed) or retry (aborted) behaviour.
 	if uerr := checkUniqueIndexesForInsert(o.ctx, insertTbl, insertTbl.Columns, row, o.plan.Pos()); uerr != nil {
 		return uerr
+	}
+	if o.plan.ViewCheckQual != nil {
+		parentRow := remapRowForPartition(insertTbl.Columns, tbl.Columns, row)
+		if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, parentRow); err != nil {
+			return withFailingRow(o.ctx, err, tbl.Columns, parentRow)
+		}
 	}
 	ptr, werr := writeHeapRowReturning(o.ctx, insertRel, insertTbl.Columns, row)
 	if werr != nil {

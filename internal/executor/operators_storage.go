@@ -2850,13 +2850,6 @@ func (o *insertOp) insertRows() error {
 			}
 		}
 
-		// WITH CHECK OPTION of the view that the INSERT named.
-		if o.plan.ViewCheckQual != nil && !isPartitioned {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-				return withFailingRow(o.ctx, err, cols, row)
-			}
-		}
-
 		// Partition routing (M0096-0007): if the target table is partitioned,
 		// route the row to the appropriate partition child BEFORE the FK check
 		// so that violation MESSAGEs name the leaf partition (matches upstream
@@ -2918,13 +2911,11 @@ func (o *insertOp) insertRows() error {
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
 				return err
 			}
-			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-					return withFailingRow(o.ctx, err, cols, row)
-				}
-			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return uerr
+			}
+			if err := o.checkView(row); err != nil {
+				return err
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
 			if werr != nil {
@@ -2981,6 +2972,9 @@ func (o *insertOp) insertRows() error {
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
 			return uerr
 		}
+		if err := o.checkView(row); err != nil {
+			return err
+		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
 		if werr != nil {
 			return werr
@@ -3033,6 +3027,18 @@ func (o *insertOp) insertRows() error {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkView checks the WITH CHECK OPTION of the view that the INSERT named. It comes
+// after the check of the unique indexes, whose error ExecInsert raises first.
+func (o *insertOp) checkView(row Row) error {
+	if o.plan.ViewCheckQual == nil {
+		return nil
+	}
+	if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+		return withFailingRow(o.ctx, err, o.plan.Table.Columns, row)
 	}
 	return nil
 }
@@ -6195,7 +6201,6 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			}
 			return (&ExecError{
 				Code:    "23505",
-				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 				Detail:  nndDetail(ctx, idx, cols, row),
 			}).aboutConstraint(tbl, idx.Name)
@@ -6540,7 +6545,6 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 	if liveConflict {
 		return (&ExecError{
 			Code:    "23505",
-			Pos:     pos,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
 			Detail:  detail(),
 		}).aboutConstraint(tbl, idxName)

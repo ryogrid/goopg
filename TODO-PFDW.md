@@ -365,6 +365,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-169 A reference to an item of the same FROM list that is not visible: goopg says "missing FROM-clause entry", PostgreSQL "invalid reference to FROM-clause entry" with DETAIL ("There is an entry for table ..., but it cannot be referenced from this part of the query.", for columns "There is a column named ...") and the hint about LATERAL (errorMissingRTE, errorMissingColumn).
 - [x] P17-171 (done) `(q.s).d` and `(q.s).*` where s is the row of a table in a subquery that is pulled up: 42703 or 42P01. Tests: types/fields_of_row_columns, tables/merge_row_values.
 - [ ] P17-172 A field of a record that a subquery returns: `(x.r).f2 FROM (SELECT row(a, d) r ...) x`, `(x.q).b` where q is a subquery's row and x is not pulled up, a WITH query or VALUES: "could not identify column", PostgreSQL finds the names in the subquery (expandRecordVariable). A type of a column would have to carry the fields. pg_get_viewdef of `(q.s).d` shows the text as written.
+- [x] P17-174 (done) INSERT and MERGE check the WITH CHECK OPTION of a view after the unique indexes, as ExecInsert does; the errors of a duplicate key have no position. Test: tables/view_check_after_indexes.
+- [ ] P17-175 COPY view FROM STDIN is refused before the client was asked for the data; PostgreSQL asks first (BeginCopyFrom), so that psql does not send the lines of data as statements.
 - [x] P15-36 `timestamptz` compared with `timestamp` or `date` ignored the time zone of the session
 - [x] P15-37 float4 compared with float8 or a numeric constant was equal where PostgreSQL's is not
 - [x] P15-38 A bpchar parameter with trailing blanks found nothing
