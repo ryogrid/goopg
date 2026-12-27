@@ -509,6 +509,23 @@ func TestUnaskedConnection(t *testing.T) {
 	}
 }
 
+// TestUnaskedConnectionIsAsked: an estimate that counts keeps the connection, also if
+// it was made for one that did not.
+func TestUnaskedConnectionIsAsked(t *testing.T) {
+	pg := startPG(t)
+	s := newTestSession(t, executor.SessionInfo{})
+	um := s.addServer("s", pg.Port(), nil, nil)
+	s.XactCallbacks.Begin()
+	defer s.XactCallbacks.Abort()
+	s.connect(um)
+	e := existingCache(s.Context).enterEntry(um.OID)
+	e.unasked = true
+	p := &relPrivate{ctx: s.Context, conn: um}
+	if _, err := p.remoteEstimate(&optimizer.FdwRelContext{Env: &optimizer.FdwEnv{}}, "EXPLAIN SELECT 1"); err != nil || e.unasked {
+		t.Errorf("%v, unasked %v", err, e.unasked)
+	}
+}
+
 // TestStartIsLostLate: the server ends the connection only when the abort has asked it to
 // cancel START TRANSACTION. Nothing was done on it, so there is no warning.
 func TestStartIsLostLate(t *testing.T) {
@@ -528,11 +545,18 @@ func TestStartIsLostLate(t *testing.T) {
 		if c, err := getConnection(s.Context, um, false, true); err != nil || c.PendingAreq == nil {
 			t.Fatalf("%v, %v", c, err)
 		}
+		done := make(chan struct{})
 		go func() {
-			g.waiting(t) // the cancel request
-			held.Close()
+			defer close(done)
+			select {
+			case <-g.accepted: // the cancel request
+				held.Close()
+			case <-time.After(20 * time.Second):
+				t.Error("no cancel request comes")
+			}
 		}()
 		s.XactCallbacks.Abort()
+		<-done
 		if e := existingCache(s.Context).enterEntry(um.OID); e.conn != nil || len(s.warnings) != 0 {
 			t.Errorf("parallel_abort %s: warnings %q, %+v", parallel, s.warnings, e)
 		}
