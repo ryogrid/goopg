@@ -15,6 +15,11 @@ explain (costs off) select m.a from m left join (select a, generate_series(1, 2)
 select m.a from m left join (select a, generate_series(1, 2) as g from r group by a) s on m.a = s.a order by 1;
 explain (costs off) select m.a from m left join (select count(*) as n from r group by ()) s on m.d = s.n;
 explain (costs off) select m.a from m left join (select count(*) as n from r having count(*) > 1) s on true;
+-- a function that returns a set in ORDER BY multiplies the rows
+select m.a from m left join (select a from r group by a order by generate_series(1, 2)) s on s.a = m.a order by 1;
+select m.a from m left join (select max(a) as x from r order by generate_series(1, 2)) s on true order by 1;
+select m.a from m left join (select count(*) - 5 as n from r order by generate_series(1, 2)) s on s.n = m.a order by 1;
+explain (costs off) select m.a from m left join (select distinct on (a) a from r order by a, generate_series(1, 2)) s on s.a = m.a;
 -- the comparison converts the column
 explain (costs off) select m.a from m left join (select e from r group by e) s on m.a = s.e;
 explain (costs off) select m.a from m left join (select a from r group by a) s on m.d = s.a;
@@ -37,6 +42,9 @@ explain (costs off) select m.a from m left join (select b from r group by b) s o
 select m.a from m left join (select a, max('x'::int) as k from r group by a) s on m.a = s.a;
 select m.a from m left join (select max(c) as c from r) s on m.c = s.c and s.c > 1;
 select m.a from m left join (select max(a) as x from r) s on s.x = m.a and s.x = 'k';
+select m.a from m left join (select a from r group by a) s on s.a = m.a and 1/0 = 1;
+create table k (a int primary key);
+select m.a from m left join k on k.a = m.a and 1/0 = 1;
 -- WITH, and a table of the name of a WITH query
 with q as (select a from r) select m.a from m left join (select a from q group by a) s on m.a = s.a order by 1;
 with r as (select 'x'::text as a) select m.a from m left join (select a from r group by a) s on m.c = s.a order by 1;

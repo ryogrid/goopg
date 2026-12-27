@@ -262,6 +262,5 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 	}) {
 		return false
 	}
-	// The analysis did not know the types of subqueries.
-	return !hasInvalidLiteral(j.On, tableMap, cat) && (len(typed) == 0 || validOver(j.On, tableMap, cat))
+	return !raisesError(j.On, tableMap, cat, len(typed) > 0)
 }

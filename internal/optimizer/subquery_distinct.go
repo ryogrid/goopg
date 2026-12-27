@@ -130,7 +130,9 @@ func (x *distinctSubquery) distinctFor(has func(column int) bool) bool {
 	if s.Distinct && all || len(s.DistinctOn) > 0 && covered(s.DistinctOn, true) {
 		return true
 	}
-	if slices.ContainsFunc(a.targets, func(t parser.ResTarget) bool { return returnsSet(t.Expr, x.cat) }) {
+	// Rows that a function in the select list or ORDER BY multiplies after the grouping.
+	if slices.ContainsFunc(a.targets, func(t parser.ResTarget) bool { return returnsSet(t.Expr, x.cat) }) ||
+		slices.ContainsFunc(s.OrderBy, func(o parser.SortBy) bool { return returnsSet(o.Expr, x.cat) }) {
 		return false
 	}
 	switch {
@@ -181,6 +183,9 @@ func (a *qualArm) columnOfKey(key parser.Expr, outputFirst bool) int {
 
 // mayBeInput says that a relation in FROM has a column called name, or may have it.
 func (a *qualArm) mayBeInput(name string) bool {
+	if systemColumn(name) {
+		return true
+	}
 	return slices.ContainsFunc(a.stmt.From, func(rv parser.RangeVar) bool {
 		if sub := distinctSubqueryOf(rv, a.cat); sub != nil {
 			_, has := a.cat.LookupColumn(sub.table, name)
