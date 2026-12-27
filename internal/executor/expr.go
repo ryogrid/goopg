@@ -6165,8 +6165,15 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			clock, offset := sessionClock(d.TimeValue(), ctx)
 			return NewTimeTZDatum(clock, offset), nil
 		}
-		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+		if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
 			return NewTimeTZDatum(d.TimeValue(), d.TimeTZOffsetSecs()), nil
+		}
+		if d.Kind == KindTime && d.TimeSub == TimeSubTime { // time_timetz: today's offset of the session's zone
+			ts, offset, err := decodeTimeOnlyText(timeOfDayText(d), dateInputFromCtx(ctx), true)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewTimeTZDatum(ts, offset), nil
 		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
