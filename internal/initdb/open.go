@@ -4621,7 +4621,8 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				}
 				exprKey = &exprKeys[nextExpr]
 				nextExpr++
-				col = catalog.Column{Type: catalog.Type{Name: exprKey.TypeName}}
+				col = catalog.Column{Type: exprKey.Type}
+				col.Type.Class = cat.TypeClass(col.Type, tbl.DBOid)
 			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
 				continue
 			} else {

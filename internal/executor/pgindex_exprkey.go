@@ -147,9 +147,9 @@ func expressionBuildKeyDescription(ctx *Context, idx *catalog.Index, row Row, nu
 
 // IndexExprKey is one expression key restored from pg_index.indexprs.
 type IndexExprKey struct {
-	Expr     *parser.Expr
-	Text     string // ColExprStrings form (defaultExprToSQL)
-	TypeName string // result type name over the owning table, "" if unresolved
+	Expr *parser.Expr
+	Text string       // ColExprStrings form (defaultExprToSQL)
+	Type catalog.Type // result type over the owning table, without its Class; no name if unresolved
 }
 
 // ParseIndexExprsText splits a heap-persisted indexprs text (IndexExprsText:

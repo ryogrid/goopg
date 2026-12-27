@@ -92,7 +92,7 @@ func enumHash(ctx *Context, x *optimizer.FuncCall, d Datum, seed uint64) (uint64
 	if err != nil {
 		return 0, err
 	}
-	if v := et.ByLabel(d.StringValue()); v != nil {
+	if v := labelOfValue(ctx.inMemory(), et, d.StringValue()); v != nil {
 		return hashUint32Extended(v.OID, seed), nil
 	}
 	return 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("enum %s has no value %s", et.Name, d.StringValue())}

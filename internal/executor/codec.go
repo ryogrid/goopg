@@ -291,7 +291,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		// Covers DEFAULT(now()) and similar timestamp-valued expressions
 		// being stored in a text column. M0097-0029.
 		s = d.Format()
-	case KindInterval, KindEnum: // an enum is stored as its label
+	case KindInterval, KindEnum:
 		s = d.Format()
 	default:
 		return "", fmt.Errorf("kind %d cannot encode as %s", d.Kind, t.Name)

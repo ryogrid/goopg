@@ -14396,6 +14396,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			if pe, rerr := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
 					typ = rt
+					typ.Class = o.ctx.inMemory().TypeClass(rt, tbl.DBOid)
 				}
 			}
 		}
@@ -15347,7 +15348,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 	if v.Kind == KindString && ctx != nil {
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				if ev := et.ByLabel(v.StringValue()); ev != nil {
+				if ev := labelOfValue(im, et, v.StringValue()); ev != nil {
 					return nbtree.EncodeFloat8(ev.SortOrder), nil
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,

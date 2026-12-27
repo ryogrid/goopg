@@ -218,6 +218,11 @@ func compareRecordField(ctx *Context, l, r *recordColumn, a, b string, equality 
 		}
 		return strings.Compare(a, b), nil
 	}
+	if x, ok := enumElem(ctx, t.Name, a); ok && !t.IsArray {
+		if y, ok := enumElem(ctx, t.Name, b); ok {
+			return compareDatum(x, y, 0)
+		}
+	}
 	av, err := typedFieldInput(ctx, t, a, 0)
 	if err != nil {
 		return 0, err

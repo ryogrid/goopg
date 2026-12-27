@@ -3914,8 +3914,11 @@ func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
 	if !ok {
 		return Datum{}, false
 	}
-	d, err := enumIn(ctx, et, label, 0)
-	return d, err == nil
+	v := labelOfValue(ctx.inMemory(), et, label)
+	if v == nil {
+		return Datum{}, false
+	}
+	return NewEnumDatum(v), true
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {

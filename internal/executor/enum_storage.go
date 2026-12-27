@@ -101,10 +101,23 @@ func (s *enumState) arrayStyle(st array.OutputStyle) array.OutputStyle {
 	return st
 }
 
+// labelOfValue finds the label of a value that exists, which can be newer than et, as
+// for enumState.value: arrays and composite values have it as text. What a user wrote
+// goes through enumIn.
+func labelOfValue(im *catalog.InMemory, et *catalog.EnumType, label string) *catalog.EnumValue {
+	if v := et.ByLabel(label); v != nil {
+		return v
+	}
+	if live := im.LiveEnum(et.OID); live != nil {
+		return live.ByLabel(label)
+	}
+	return nil
+}
+
 // oidOf is the OID to store for a label.
 func (s *enumState) oidOf(label string, pos int) (uint32, error) {
 	et := s.seen.Load()
-	v := et.ByLabel(label)
+	v := labelOfValue(s.im, et, label)
 	if v == nil {
 		return 0, &ExecError{Code: "22P02", Pos: pos, Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", et.Name, label)}
 	}

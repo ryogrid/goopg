@@ -231,6 +231,9 @@ Each step is a commit that passes all tests. Steps 1 to 5 are right without the 
    - `RENAME VALUE` renames the labels in the loaded statistics; they are not dropped. The `stavalues` of an array column are an array of arrays (`_int4` in the header), for built-in elements
      too: PostgreSQL crashed on the texts that were there. For a composite column they are still texts.
    - `pg_index.indcollation` of a key of a user's type is 0 and `indclass` is `enum_ops` or `array_ops`; with the values before PostgreSQL used no such index, or refused the table.
+   - A label that a statement meets for the first time in the text of an array or a composite value is looked up in the live state too (`labelOfValue`), as an unknown OID is; what a user
+     writes is not.
+   - An index build numbers the labels once and sorts by the numbers.
    - BRIN on an enum is still accepted (without storage).
 7. **B:** dropped attributes and refusals, then format and index comparator.
 8. **C:** ranges.
