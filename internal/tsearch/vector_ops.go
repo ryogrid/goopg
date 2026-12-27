@@ -43,6 +43,25 @@ func (v Vector) Compare(w Vector) int {
 	return 0
 }
 
+// AppendKey appends bytes that sort as Compare does.
+func (v Vector) AppendKey(buf []byte) []byte {
+	buf = binary.BigEndian.AppendUint32(buf, uint32(4*len(v)+v.dataSize()))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(v)))
+	for _, l := range v {
+		if len(l.Positions) > 0 {
+			buf = append(buf, 0)
+		} else {
+			buf = append(buf, 1)
+		}
+		buf = append(append(buf, l.Word...), 0)
+		buf = binary.BigEndian.AppendUint16(buf, ^uint16(len(l.Positions)))
+		for _, p := range l.Positions {
+			buf = append(binary.BigEndian.AppendUint16(buf, ^uint16(p.Pos())), ^byte(p.Weight()))
+		}
+	}
+	return buf
+}
+
 // Strip removes the positions.
 func (v Vector) Strip() Vector {
 	out := make(Vector, len(v))

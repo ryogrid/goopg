@@ -1764,6 +1764,12 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				(isJSONB(rightTyp) && isUnknownType(leftTyp)) {
 				return catalog.Type{Name: "jsonb"}, nil
 			}
+			for _, name := range []string{"tsvector", "tsquery"} { // tsvector_concat, tsquery_or
+				is := func(t catalog.Type) bool { return !t.IsArray && t.Name == name }
+				if is(leftTyp) && (is(rightTyp) || isUnknownType(rightTyp)) || is(rightTyp) && isUnknownType(leftTyp) {
+					return catalog.Type{Name: name}, nil
+				}
+			}
 			// An unknown literal beside bytea is a bytea (byteacat).
 			isBytea := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "bytea") }
 			if (isBytea(leftTyp) && isByteaOrUnknown(rightTyp)) || (isBytea(rightTyp) && isUnknownType(leftTyp)) {

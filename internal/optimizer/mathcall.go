@@ -280,6 +280,8 @@ var operatorFunctionsByName = map[string]bool{
 	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true,
 }
 
+const tsvectorOID, tsqueryOID = 3614, 3615
+
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
@@ -287,6 +289,9 @@ func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parse
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)
+	if fn.Declared[0] == tsvectorOID || fn.Declared[0] == tsqueryOID {
+		return parser.OpUnknown // the operator is the call
+	}
 	if len(args) == 1 {
 		return map[string]parser.OpCode{"-": parser.OpUnaryNeg, "+": parser.OpUnaryPos, "~": parser.OpBitNot}[name]
 	}
