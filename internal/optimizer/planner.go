@@ -2537,7 +2537,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if change.cursor != "" {
 			node = currentRowScans(node, ctx.bindings[0].rtid, rtableScopeFrom(ctx), change.cursor)
 		}
-		if change.viewQual != nil {
+		if change.viewQual != nil && change.merge == nil {
 			pulledQuals = append(pulledQuals[:len(pulledQuals):len(pulledQuals)], change.viewQual)
 		}
 	}
@@ -5691,6 +5691,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	leftNode = mergeView(leftNode, &leftBinding, &item.Base, cat)
 	// M0145-0005 slice 3: record the leaf/link table the jointree
 	// pipeline's seam reads instead of re-walking this chain
 	// (jointreescope.go). One leaf per attachment point, one link per
@@ -16899,13 +16900,13 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 	m := &Merge{pos: s.Pos(), Target: tbl, Only: d.only, TargetQual: d.qual, ViewCheckQual: d.check, ViewCheckNames: d.checkNames}
 	m.CheckRole, m.CheckRoleSet = viewCheckRole(d.chain)
-	if d.proxy == nil && modifyTreeOf(cat, tbl, d.only) != nil {
+	if modifyTreeOf(cat, tbl, d.only) != nil {
 		if err := planMergeJoin(m, s, d, resolveClauses, cat, ps, scope); err != nil {
 			return nil, err
 		}
 		return wrapDMLCTEPrefix(m, dmlPlans), nil
 	}
-	// A view: the executor makes the join.
+	// A view with triggers, or a table without partitions: the executor makes the join.
 	targetBinding := d.binding()
 	targetBinding.alias = targetAlias
 	// The rows of the target and the source together: the target's columns first.

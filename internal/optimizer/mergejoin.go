@@ -39,7 +39,7 @@ func mergeJoinType(clauses []*parser.MergeWhenClause) parser.JoinType {
 	return parser.JoinInner
 }
 
-// planMergeJoin plans m, a MERGE into a table, as a query for the joined rows.
+// planMergeJoin plans m, a MERGE into a table or a view of one, as a query for the joined rows.
 func planMergeJoin(m *Merge, s *parser.MergeStmt, d dmlTarget, resolve func(*resolveContext) ([]*MergeWhenClause, error), cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) error {
 	j := &mergeJoin{stmt: s, kind: mergeJoinType(s.Clauses), resolve: resolve, node: m}
 	if j.kind == parser.JoinLeft || j.kind == parser.JoinFull {
@@ -127,6 +127,20 @@ func (j *mergeJoin) join(s *parser.SelectStmt) {
 		source.Lateral = false // it does not see the target
 	}
 	s.FromExprs = []parser.FromExpr{{Base: s.From[0], Joins: []parser.JoinExpr{{Type: j.kind, Right: source, On: j.stmt.On}}}}
+}
+
+// mergeView is called for the first relation of a FROM item. If it is the target of a
+// MERGE into a view, ON has the view's names, and the join gets the view's rows.
+func mergeView(n Node, b *rangeBinding, rv *parser.RangeVar, cat catalog.Catalog) Node {
+	st := planStateOf(cat)
+	if st == nil || st.change == nil || st.change.merge == nil || st.change.proxy == nil || b.table == nil || !st.change.names(rv, b.table) {
+		return n
+	}
+	st.change.bindView(b)
+	if q := st.change.viewQual; q != nil {
+		return &Filter{pos: q.Pos(), Child: n, Predicate: q, LeafLocal: true, onQual: true}
+	}
+	return n
 }
 
 // reads is what the clauses read, for the search of the columns that are needed.

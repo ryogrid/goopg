@@ -12,7 +12,7 @@ import (
 // mergeOp executes a MERGE INTO … USING … ON … WHEN … statement.
 //
 // The plan joins the target and the source, and each row of the join goes to the
-// first WHEN clause that holds for it (ExecMerge). For a view, whose rows no scan
+// first WHEN clause that holds for it (ExecMerge). For a view with triggers, whose rows no scan
 // identifies, the operator joins them itself with nested loops.
 //
 // M0096-0010.
@@ -23,7 +23,7 @@ type mergeOp struct {
 	ctx          *Context
 	rowsAffected int64
 	returned
-	foreignParts // tree is nil for a view
+	foreignParts // tree is nil for a view with triggers
 
 	updates []*updateOp // for the clauses with UPDATE
 	deletes *deleteOp

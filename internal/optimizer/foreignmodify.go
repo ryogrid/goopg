@@ -363,6 +363,20 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	s := parser.NewSelectStmt(in.pos)
 	rv := parser.NewRangeVar(in.target.Pos(), schema, t.Table.Name, ch.scanAlias)
 	rv.Only = t.tree == nil || in.only
+	if in.merge != nil && ch.proxy != nil {
+		// ON is planned with the FROM list: the item has the names of the view.
+		rv.Alias = ch.alias
+		named := *ch.proxy
+		named.Schema, named.Name = in.chain[0].Schema, in.chain[0].Name
+		ch.proxy = &named
+		for i, c := range ch.proxy.Columns {
+			if c.Name == "" {
+				c.Name = fmt.Sprintf("\x00%d", i)
+			}
+			rv.Columns = append(rv.Columns, c.Name)
+		}
+		ch.scanAlias, t.Alias = ch.alias, ch.alias
+	}
 	s.From = append([]parser.RangeVar{rv}, in.from...)
 	for _, rv := range s.From {
 		fe := parser.FromExpr{Base: rv}
@@ -418,6 +432,16 @@ func (ch *foreignChange) joined() bool {
 	return len(ch.stmt.From) > 1 || whereHasPullableSublink(ch.stmt.Where)
 }
 
+// bindView gives b, the binding of the target, the names of the view that the
+// statement names.
+func (ch *foreignChange) bindView(b *rangeBinding) {
+	if ch.proxy != nil {
+		b.table, b.base = ch.proxy, ch.target.Table
+		b.alias = ch.alias
+		b.star, b.viewCols = ch.star, ch.viewCols
+	}
+}
+
 // bind is called with the FROM list: it gives the first item the names the
 // statement uses, and tells the scans what to fetch.
 func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
@@ -427,11 +451,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		return errors.New("the target is not the first relation of the subplan")
 	}
 	b := &ctx.bindings[0]
-	if ch.proxy != nil {
-		b.table, b.base = ch.proxy, t.Table
-		b.alias = ch.alias
-		b.star, b.viewCols = ch.star, ch.viewCols
-	}
+	ch.bindView(b)
 	b.view = t.View != nil
 	b.blockOriginalName = ch.explicit
 	t.RTIndex = 1 // of its statement; the rtid counts the queries in WITH too
