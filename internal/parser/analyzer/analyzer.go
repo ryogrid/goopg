@@ -459,8 +459,8 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if err != nil {
 			return err
 		}
-		if !isBooleanLike(typ) && !userCastFrom(scopeCatalog(ctx), typ) {
-			return analyzeError(s.Having.Pos(), "42804", "HAVING condition must be type boolean")
+		if err := requireBoolean(s.Having, typ, ctx, "HAVING"); err != nil {
+			return err
 		}
 	}
 	for _, sb := range s.OrderBy {
@@ -947,14 +947,24 @@ func analyzeCondition(e parser.Expr, ctx *scope, clause, what string) error {
 	if err != nil {
 		return err
 	}
-	if !isBooleanLike(typ) && !userCastFrom(scopeCatalog(ctx), typ) {
-		if c, ok := e.(*parser.IntegerConst); ok && c.Value == int64(int32(c.Value)) {
-			typ.Name = "int4"
-		}
-		return analyzeError(leftmostPos(e), "42804",
-			fmt.Sprintf("argument of %s must be type boolean, not type %s", clause, catalog.ArgTypeDisplayAlias(typ.Name)))
+	return requireBoolean(e, typ, ctx, clause)
+}
+
+// requireBoolean is coerce_to_boolean for e of type typ. construct names what e is
+// the argument of.
+func requireBoolean(e parser.Expr, typ catalog.Type, ctx *scope, construct string) error {
+	if isBooleanLike(typ) || userCastFrom(scopeCatalog(ctx), typ) {
+		return nil
 	}
-	return nil
+	if c, ok := e.(*parser.IntegerConst); ok && c.Value == int64(int32(c.Value)) {
+		typ.Name = "int4"
+	}
+	name := catalog.ArgTypeDisplayAlias(typ.Name)
+	if typ.IsArray && !strings.HasSuffix(name, "[]") {
+		name += "[]"
+	}
+	return analyzeError(leftmostPos(e), "42804",
+		fmt.Sprintf("argument of %s must be type boolean, not type %s", construct, name))
 }
 
 func analyzeTargets(targets []parser.ResTarget, ctx *scope) error {
@@ -1316,6 +1326,9 @@ func analyzeStar(star *parser.StarExpr, ctx *scope) error {
 func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 	switch x := e.(type) {
 	case *parser.IntegerConst:
+		if x.Value >= math.MinInt32 && x.Value <= math.MaxInt32 {
+			return catalog.Type{Name: "int4"}, nil
+		}
 		return catalog.Type{Name: "int8"}, nil
 	case *parser.NumericConst:
 		return catalog.Type{Name: "numeric"}, nil
@@ -1549,8 +1562,8 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return opTyp, nil
 		case parser.OpNot:
-			if !isBooleanLike(opTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", "operator NOT requires a boolean operand")
+			if err := requireBoolean(x.Operand, opTyp, ctx, "NOT"); err != nil {
+				return catalog.Type{}, err
 			}
 			return catalog.Type{Name: "bool"}, nil
 		default:
@@ -1570,8 +1583,11 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		}
 		switch x.Op {
 		case parser.OpAnd, parser.OpOr:
-			if !isBooleanLike(leftTyp) || !isBooleanLike(rightTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires boolean operands", x.Op))
+			if err := requireBoolean(x.Left, leftTyp, ctx, x.Op.String()); err != nil {
+				return catalog.Type{}, err
+			}
+			if err := requireBoolean(x.Right, rightTyp, ctx, x.Op.String()); err != nil {
+				return catalog.Type{}, err
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
@@ -3885,8 +3901,8 @@ func analyzeCaseExpr(x *parser.CaseExpr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isBooleanLike(whenType) && !userCastFrom(scopeCatalog(ctx), whenType) {
-				return catalog.Type{}, analyzeError(w.When.Pos(), "42804", "CASE WHEN clause must be boolean")
+			if err := requireBoolean(w.When, whenType, ctx, "CASE/WHEN"); err != nil {
+				return catalog.Type{}, err
 			}
 		} else {
 			if _, err := analyzeExpr(w.When, ctx); err != nil {
@@ -4235,6 +4251,9 @@ func operandTypeDisplayName(cat catalog.Catalog, e parser.Expr, t catalog.Type) 
 		if oid := c.TypeOID(t); oid != 0 {
 			return c.FormatTypeBE(oid) // with the schema, if search_path does not have it
 		}
+	}
+	if t.Name == "char" && len(t.Args) == 0 {
+		return `"char"`
 	}
 	return pgTypeDisplayName(t.Name)
 }

@@ -87,7 +87,7 @@ func analyze(ctx *Context, stmt parser.Stmt) (optimizer.Node, *ExecError) {
 		return node, nil
 	}
 	var ee *ExecError
-	if !errors.As(planErrorAsExec(err), &ee) || !analysisErrors[ee.Code] && !optimizer.IsSetPlacementError(err) {
+	if !errors.As(planErrorAsExec(err), &ee) || !analysisErrors[ee.Code] && !optimizer.IsAnalysisError(err) {
 		return nil, nil
 	}
 	return nil, ee
@@ -105,7 +105,7 @@ func checkRule(ctx *Context, tbl *catalog.Table, s *parser.CreateRuleStmt, actio
 			// A set is refused for the clause.
 			_, err := planNested(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: parser.NewIntegerConst(0, 1)}}, Where: where})
 			var set *ExecError
-			if optimizer.IsSetPlacementError(err) && errors.As(planErrorAsExec(err), &set) {
+			if optimizer.IsAnalysisError(err) && errors.As(planErrorAsExec(err), &set) {
 				return set
 			}
 			node, ee := analyze(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: where}}})

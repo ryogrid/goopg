@@ -280,9 +280,9 @@ func TestSubqueryScanStripsInsideSublinkBodies(t *testing.T) {
 		sql  string
 		keep bool
 	}{
-		{"select a from t1 where b > (select max(c) from (select a, count(a) c from t1 group by a) x)", false},
-		{"select a from t1 t0 where b > (select max(c) from (select a, count(a) c from t1 where t1.a = t0.a group by a) x)", false},
-		{"select a from t1 where b > (select x.c from (select a, count(a) c from t1 group by a) x order by c limit 1)", true},
+		{"select a from t1 where a > (select max(c) from (select a, count(a) c from t1 group by a) x)", false},
+		{"select a from t1 t0 where a > (select max(c) from (select a, count(a) c from t1 where t1.a = t0.a group by a) x)", false},
+		{"select a from t1 where a > (select x.c from (select a, count(a) c from t1 group by a) x order by c limit 1)", true},
 	} {
 		plan := planSQL(t, cat, tc.sql)
 		bodies := sublinkBodies(plan)

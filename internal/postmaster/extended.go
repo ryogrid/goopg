@@ -336,7 +336,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	}
 	if perr != nil && query1 == stmts[0] {
 		var pe *optimizer.PlanError
-		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsSetPlacementError(pe) {
+		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsAnalysisError(pe) {
 			return a, nil
 		}
 		qe := newPlannerExtendedQueryError(perr)

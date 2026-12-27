@@ -129,17 +129,19 @@ func isVarOrConst(e Expr) bool {
 	if _, ok := e.(*ColumnRef); ok {
 		return true
 	}
-	if _, ok := e.(*OuterColumnRef); ok {
-		return true
-	}
 	return isPlainConst(e)
 }
 
-// aggArgsAllVarConst reports whether every direct argument of a (FILTER-carrying)
-// aggregate is a Var or Const after stripping pure relabel casts.
+// aggArgsAllVarConst reports whether every argument of a (FILTER-carrying)
+// aggregate, those of its ORDER BY included (aggref->args has both), is a Var or
+// Const after stripping pure relabel casts.
 func aggArgsAllVarConst(a *AggregateCall) bool {
-	for _, arg := range aggregateArgExprs(a) {
-		if !isVarOrConst(stripPureRelabel(arg)) {
+	args := aggregateArgExprs(a)
+	for _, k := range a.OrderBy {
+		args = append(args, k.Expr)
+	}
+	for _, arg := range args {
+		if !isVarOrConst(withoutRelabel(stripPureRelabel(arg))) {
 			return false
 		}
 	}
