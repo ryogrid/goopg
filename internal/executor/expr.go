@@ -14718,6 +14718,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
+			if f.StringValue() == "" { // ReplaceAll would insert t before each character
+				return s, nil
+			}
 			return NewStringDatum(strings.ReplaceAll(s.StringValue(), f.StringValue(), t.StringValue())), nil
 		}
 	case "translate":
@@ -14940,6 +14943,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil || s.IsNull() || p.IsNull() {
 				return NullDatum, cmp.Or(e1, e2)
 			}
+			s, p = coerceBpcharArgDatum(x.Args[0], s), coerceBpcharArgDatum(x.Args[1], p)
 			return NewBoolDatum(strings.HasPrefix(s.StringValue(), p.StringValue())), nil
 		}
 	case "reverse":
