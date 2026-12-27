@@ -97,15 +97,15 @@ func groupPartitions(agg *Aggregate, having Expr, grouped *RelOptInfo, cat catal
 	if input == nil {
 		return nil, false, nil
 	}
-	live, below := 0, false
+	live, below := 0, false // below: of a member with paths of its own
 	for _, m := range input.part.members {
 		if m != nil {
 			live++
-			below = m.rel.part != nil
+			below = m.rel.part != nil || m.foreign != nil
 		}
 	}
 	if live < 2 && !below {
-		return nil, false, nil // the Append would not be there
+		return nil, false, nil // nothing is gained: the Append would not be there
 	}
 	partial := agg.Mode == AggModePartial
 	full = !partial && groupedByPartition(agg, input.part)

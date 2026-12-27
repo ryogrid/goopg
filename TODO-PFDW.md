@@ -173,8 +173,8 @@ table); joins and aggregates are done above the Append, not per shard.
   parses the array again for each row (1.6 s for 150000 rows and 54 elements)
 - [x] S-17 (done) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network. The last part: the EXPLAINs of remote estimates run on all servers at once (design 16 §10b); with 16 shards 4 ms away planning took 0.9 to 2 s, now 0.1 to 0.3 s
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
-- [ ] S-14 (first) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; the grouped view 0.37 s against 0.28 s, and with
-  `work_mem` 512MB, the default of goopg, a shard chooses a dearer join for Q18
+- [x] S-14 (done) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; a shard chooses the joins of Q18 as PostgreSQL does with the same
+  `work_mem`, 4MB or 512MB; the grouped view takes fewer instructions than in PostgreSQL (286 against 348 million for one of 16 shards, design 16 §11). Times were not taken again, the host was busy
 - [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
 - [x] S-18 (done) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
 - [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
@@ -492,8 +492,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-104 (done) PL/pgSQL kept a text assigned to a variable of an array, json[b], uuid, inet, bytea, bit, time, geometric or text search type as it was written, instead of reading it with the input function. Test: script types/plpgsql_assign_input
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it.
-- [ ] P18-120 PL/pgSQL refuses `declare r alias for $0` in a function with a polymorphic result
-- [ ] P18-121 PL/pgSQL: `t - interval '1 hour'` with a variable of type time fails with `operator - requires integer operands`
+- [x] P18-120 (done) PL/pgSQL had no `$0`, the variable for the result of a function with a polymorphic result, so `r alias for $0` was refused. Test: script types/plpgsql_time_bit_result_variable
+- [x] P18-121 (done) PL/pgSQL: operators and functions of a time of day or a bit string in a variable failed (`t - interval '1 hour'`, `extract(hour from t)`, `b & B'01'`). Same test
 - [ ] P18-123 jsonpath is kept as it was written: `'$.a'::jsonpath` prints `$.a`, PostgreSQL `$."a"`
 - [x] P17-107 (done) Rows were lost without an error by a condition on the merged column of USING or NATURAL JOIN, written without a qualifier, when one side of the outer join is a subquery, VALUES, a WITH query or a function: `select k, id, w from a full join (select * from b) b using (k) where k > 1`. The reduction of outer joins knows the columns of tables only, so it took the column for that of the one table that has it and made FULL a LEFT join. A merged column belongs to neither side now. Test: scripts merged_columns (tables and foreign tables).
 - [x] P17-108 (done) Joins with semijoins that the search could not plan. The value that an IN body gives (`min`, `?column?`) was narrowed away when a join above the semijoin compares it ("join clause references binding column N"). A semijoin is made unique by one member of each equivalence class, and one clause of a class is checked also beside outer joins, as in PostgreSQL. A condition that reads no relation, in an inner join below an outer join, no longer ends the search. Tests: scripts sublink_value_above_joins, semijoin_unique_keys, gate_below_outer_join.
