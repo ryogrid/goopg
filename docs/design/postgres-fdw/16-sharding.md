@@ -187,7 +187,7 @@ At 19155cd1c:
 | Scans, pruning at all three stages, Merge Append | done (P17-4, -5, -7) |
 | Joins per shard | inner joins of two base tables with equal bounds and one level, local tables only (`partitionwisejoin.go`) |
 | Aggregates per shard | none; `enable_partitionwise_aggregate` is accepted and has no effect |
-| Joins and aggregates sent whole | done for tables of one server, also when pruning leaves one partition |
+| Joins and aggregates sent whole | done for tables of one server; of a partition that pruning leaves only with the partitionwise settings (design 13) |
 | UPDATE and DELETE with a join | right rows; the plan reads the other table once for each target partition and does not send its conditions |
 | INSERT and COPY, transactions, async | done; compared here for the first time over several servers |
 
@@ -230,7 +230,7 @@ joins with the three settings that the script uses: defaults, `fdw_startup_cost`
 Oracle: `plancache.c` (`GetCachedPlan`, `choose_custom_plan`, `cached_plan_cost`), `clauses.c` (`eval_const_expressions`, Param), `prepare.c`.
 
 Why: with `enable_partitionwise_join` a join on `k = $1` asks all shards in a generic plan, because an Append of joins is not pruned at run time. With the
-value known the planner keeps one partition and sends it the whole join. Estimates of `$1` conditions are better too.
+value known the planner keeps one partition and sends it the whole join (with `enable_partitionwise_join`). Estimates of `$1` conditions are better too.
 
 **Before.** The planner never saw a value.
 | Statement | Planned | Then |
@@ -449,13 +449,73 @@ answer, sends EXPLAIN, makes it the pending request (`pendingEstimate`), calls `
 - **Cancel and statement_timeout** end the wait for the answer that is being read, by the context of the statement as before. This is the error of relation i above. The relations before it
   that still wait end in the same way, as the context is done, and the abort cancels the open EXPLAINs. While other coroutines run, nothing waits, so there is no place where a cancel is not noticed.
 
-**Not changed.** Making a new connection (seven round trips) is still done one server after the other. The transaction and all statements are those of upstream.
+**Not changed.** The transaction and all statements are those of upstream.
 
 **Tests.** `optimizer/overlap_test.go`: order of turns, one key, no key, every combination of two errors compared with the plain loop, errors that are only noted, panic and stop with
 `defer`s, a loop in a loop, another query level, `deriveTogether`. `postgresfdw/estimate_pending_test.go`: COMMIT and abort with an unread EXPLAIN or START TRANSACTION, on good and
 dead connections. `TestPort_PostgresFdwEstimates` makes EXPLAINs wait by locks on the shards: three servers are asked at the same time; plans with costs equal to those of the same partitions on one
 server, which is the plain loop; a cancel in a savepoint and of the statement; two servers that fail, the later one first; the session afterwards. The comparisons with PostgreSQL run as before.
 By hand: plans with costs, and the statements in the logs of 16 shards, of 26 queries with and without partitionwise joins, equal byte for byte to those of the version before.
+
+### New connections
+
+The first query of a session connects to all servers. A connection takes the TCP handshake, the negotiation of TLS and the login (one round trip each, more with a password), five `SET`
+and START TRANSACTION. One server after the other, with 16 shards 4 ms away, planning a join with a grouping took 0.67–0.78 s as the first query of a session and 0.09–0.11 s as the second (a busier hour: 1.2–1.3 s and 0.2 s): five sixths of it is connecting.
+As below, the first takes 0.16–0.20 s.
+
+`getConnection` with `later`, which is called for remote estimates and for async scans, therefore only begins the connection (`startConnect`). It is the
+pending request of the `RemoteConn` that is returned (`pendingConnect`), and is processed where START TRANSACTION was before: after `FdwEnv.Wait` in `remoteEstimate`, and in `Begun` for the scans of an
+Append or of a declared cursor. All other callers wait for it, in `getConnection`: writes, ANALYZE, IMPORT, scans that are not async.
+
+**What runs where.** The session does everything that needs the session or the catalog, before the server is asked (`newConnector`): options of server and mapping, `application_name` with its escapes,
+SCRAM keys, and `check_conn_params`, so that a missing password is an error without any packet. A user mapping that does not exist is found even earlier.
+A goroutine then does only network work on a `client.Conn` that nobody else has (`pendingConnect.run`): connect, the check that the password was used (`pgfdw_security_check`, with values that were read
+before), the `SET` commands, START TRANSACTION, and a SAVEPOINT for each level of the local transaction. This is the order of upstream, on each connection. The goroutine does not touch the session, the catalog or the planner; it hands its result over by
+closing a channel. Before that, `RemoteConn.Conn` is a closed connection, so that code that forgets to process the request gets an error and no crash.
+It is a real goroutine and not one of the coroutines above, since libpq's `PQconnectPoll` is a blocking function here.
+
+**Which error.** That of the first server in the order of upstream, also if a later one refuses first:
+
+- In planning, `overlapped` picks the error of the first relation, as above.
+- Scans are processed in the order in which they were begun. If beginning a scan fails at once (no mapping, no password, no permission), the scans before it are processed first, and an error of theirs is the one
+  reported (`membersBegun`, and `begun` in `BeginForeignScans`). This was missing for START TRANSACTION, too.
+
+Text, detail and SQLSTATE come from the same function as for a connection that is waited for. With a limit on the number of connections that is too small for all servers (`max_connections` of a cluster that holds several shards, `CONNECTION LIMIT`), the
+statement fails as before, but it depends on the time which of the servers is refused, and so which one is named. A statement that succeeds makes the same connections as without this.
+
+**Connections upstream would not have.** Pruned partitions are not begun, neither with initial nor with run-time pruning, so their servers are not asked; EXPLAIN without ANALYZE does not begin scans. What remains is
+an error: servers after the one that fails may have seen a login already. That connection is given up and not kept in the cache, so `postgres_fdw_get_connections` shows what upstream shows;
+only the log of that server tells. The same if planning ends without the estimate (above).
+
+An estimate can also fail when the connections after it are made already: a table that is missing on the second server. Such a connection is marked until its first estimate has been read
+(`connEntry.unasked`), and the abort closes it without waiting for the EXPLAIN on it. For scans there is no such case, since upstream connects to all servers before the first DECLARE.
+
+**End of the transaction.** A `pendingConnect` that was not processed is dropped at COMMIT, at ABORT, and at the end of the subtransaction that began it (`dropConnect`), without waiting, a command to the server or a warning. The goroutine's context is
+cancelled; whoever comes last, goroutine or session, closes the connection. So the 30 seconds that an abort may wait for an unread EXPLAIN do not apply here.
+
+**Cancel, statement_timeout** end the wait, and with the context also all connections that are being made. `connect_timeout` has no effect in postgres_fdw, as upstream (`libpqsrv_connect_params` drives `PQconnectPoll` itself); a server that does not answer is waited for until
+the statement is cancelled. What is new is that the others are connected meanwhile.
+
+**Invalidated connections.** The state of server and mapping is taken before the options are read, and the entry counts as used by the transaction from then on. A change while connecting marks it (`invalidated`), and it
+is closed at the end of the transaction, like one that changed after connecting.
+
+**A connection of an earlier statement.** The goroutine ends with the statement that began it. If a later statement of the transaction finds such a connection, it connects anew instead of reporting a cancel that nobody asked for.
+
+**Several users.** After a failure all scans that have the `RemoteConn` get the same error (`failedConnect`). If the server refused START TRANSACTION or SAVEPOINT, the connection
+counts as lost until the local transaction ends, as in `begin_remote_xact`. `postgres_fdw_get_connections` does not show a connection that is still being made.
+
+**What `pg_stat_activity` shows.** The session waits in `PostgresFdwConnect` until the transaction is begun, also during the `SET` commands, for which upstream shows `PostgresFdwGetResult`.
+
+**A connection that breaks** before START TRANSACTION has succeeded is made once more, as the retry in upstream's `GetConnection`; one that breaks at a `SET` is an error, as there. The second attempt, and the replacement of a cached
+connection that turned out to be dead, are waited for one after the other.
+
+**Panics** in the goroutine are handed to the session and raised there; they would end the server otherwise.
+
+**One server.** An async scan, or an estimate, of a single server connects in a goroutine as well, and is waited for at once. The statements are the same.
+
+**Tests.** `connection_connect_test.go`: three servers that answer only when all have been asked; COMMIT, ABORT and cancel with a connection that waits or is made and not processed, where the server must see it closed; breaks at
+START TRANSACTION and at `SET`; the text of a refusal; a changed mapping; the check of the password before any packet; a panic; connections of an earlier statement or a subtransaction; a refused START TRANSACTION. `TestPort_PostgresFdwConnects` runs statements over four servers, of which some refuse or have no
+mapping or no table, with and without remote estimates, on goopg and on PostgreSQL: the same error, the same connections left, and no packet to the servers of pruned partitions; also below savepoints and for cursors.
 
 ## 11. goopg as a shard (S-14)
 
@@ -472,6 +532,10 @@ adds up over the shards.
 - **Plan of a cursor** (`PlannerSettings.ForCursor`). It is planned for `cursor_tuple_fraction` of the rows, as in PostgreSQL, so a shard prefers index
   scans, merge joins and sorted aggregation. A `work_mem` of 512 MB, the default of goopg, then gives a nested loop with Memoize where 4 MB, the default
   of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
+  Checked on 2026-12-28 with one of 16 shards (18,702 orders, 74,275 lines) and the cursors for the joins of Q18, with and without `customer`: the same joins as PostgreSQL
+  at 4 MB and at 512 MB, with costs up to 2% apart.
+- **The grouped view** (`order_qty`). For its cursor PostgreSQL groups in the order of the index, since the fraction applies to a subquery too; goopg hashes a sequential scan. All rows are read in the
+  end: 286 million instructions in user mode, against 348 million with PostgreSQL's plan in goopg and 348 million in PostgreSQL (a build with assertions). So the plan stays.
 - **Rows of a merge join.** Over sorted inputs it copies each row into the memory of a row it has released, and it builds the joined row in the same
   memory each time. A consumer that keeps the row must copy it, which is the rule for every slot.
 - **Columns that nobody reads.** The probe of a nested loop decodes only what the join, its parent and its own condition read (`nliReadSets`), and a

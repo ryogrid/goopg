@@ -433,8 +433,14 @@ and anti joins, n-way, FULL JOIN over FULL JOIN across join searches (`asItem`);
 Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL` in `generate_orderedappend_paths`), joins get a Merge Append; and a relation whose whole row
 is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
 
-A tree of which one foreign partition is left is that foreign table for the join search (`inOrderOf` gives it the parent's column order, unless it is the table to change). So joins with a whole row or a row mark
-and grouping by other columns are sent, too; PostgreSQL keeps an Append with one child and does these here. The rows are the same.
+A tree of which one foreign partition is left is that foreign table for the join search (`inOrderOf` gives it the parent's column order, unless it is the table to change).
+Its relation is still the parent, which has no wrapper in PostgreSQL. So `foreignInputOf` (`foreignupper.go`) and `makeJoinRel` do not offer the wrapper its
+GROUP BY, aggregates, LIMIT or joins (`FdwRelContext.isMember`); partitionwise join and aggregation do, if they are on. The same holds for the only member
+that is left of a UNION ALL (`ForeignScan.alone`). A partition that the query names itself is a foreign table like any other.
+Test: `TestPort_PostgresFdwShardingSingle`. Until 2026-12-28 all of this was sent.
+
+A grouping that reads sorted rows returns sorted groups, and those of the server have no order. At the same cost the local one stays then
+(`Aggregate.sortedOn`), as in `add_path`.
 
 Open: a subquery below an outer join is not pulled up, so its partitions are not seen.
 
