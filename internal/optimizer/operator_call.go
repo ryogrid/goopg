@@ -255,6 +255,20 @@ func inlineOperator(cat catalog.Catalog, e Expr) (Expr, error) {
 // resolveOverloadedOperator looks for a user-defined operator with the symbol
 // of a built-in one. ok is false when the built-in operators decide.
 func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
+	return resolveOperatorIn(cat, "", pos, code, args...)
+}
+
+// resolveBinaryOp is resolveOverloadedOperator for the operator of x, which can be
+// OPERATOR(pg_catalog.op).
+func resolveBinaryOp(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) (e Expr, ok bool, err error) {
+	schema := ""
+	if x.PgCatalog {
+		schema = "pg_catalog"
+	}
+	return resolveOperatorIn(cat, schema, x.Pos(), x.Op, l, r)
+}
+
+func resolveOperatorIn(cat catalog.Catalog, schema string, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
 	if code == parser.OpAnd || code == parser.OpOr || code == parser.OpNot {
 		cast := false
 		for i, a := range args {
@@ -280,7 +294,7 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 		}
 	}
 	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(cat, e, code) }) || mixedRanges(cat, args) || containsUnknown(code, args) {
-		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: code.String()}, args); err != nil || !r.Builtin {
+		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Schema: schema, Name: code.String()}, args); err != nil || !r.Builtin {
 			if err != nil {
 				return nil, false, err
 			}
@@ -295,7 +309,7 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if !catalog.UserOperatorNamed(cat, name) {
 		return nil, false, nil
 	}
-	r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: name}, args)
+	r, err := ResolveOperator(cat, pos, parser.OperatorName{Schema: schema, Name: name}, args)
 	// goopg's built-in operators take more operands than PostgreSQL's and raise
 	// their own errors: both stay the same when some user operator exists.
 	if r != nil && r.Builtin {
@@ -390,6 +404,9 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 		}
 	case x.Negated || x.NotEqualAny:
 		op.Name = "<>"
+	}
+	if x.PgCatalog {
+		op.Schema = "pg_catalog"
 	}
 	if x.Quantified {
 		op.Quantifier = "ANY"
