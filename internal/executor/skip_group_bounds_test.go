@@ -55,7 +55,7 @@ func TestSkipGroupBoundsMatchesIndexProbeKey(t *testing.T) {
 			for i, c := range tc.order {
 				vals[i] = r[c]
 			}
-			entry, _, err := pgIndexTupleKey(e.desc, e.keyCols, vals, storage.ItemPointer{Block: 3, Offset: 7})
+			entry, _, err := pgIndexTupleKey(&Context{}, e.desc, e.keyCols, vals, storage.ItemPointer{Block: 3, Offset: 7})
 			if err != nil {
 				t.Fatalf("%s entry %d: %v", tc.index, ei, err)
 			}
@@ -119,7 +119,7 @@ func TestSkipGroupBoundsRawImagesMatchDecodedTypes(t *testing.T) {
 		t.Fatal("not a tuple-format index; nothing is exercised")
 	}
 	for ei, vals := range entries {
-		entry, _, err := pgIndexTupleKey(e.desc, e.keyCols, vals, storage.ItemPointer{Block: 1, Offset: 2})
+		entry, _, err := pgIndexTupleKey(&Context{}, e.desc, e.keyCols, vals, storage.ItemPointer{Block: 1, Offset: 2})
 		if err != nil {
 			t.Fatalf("entry %d: %v", ei, err)
 		}
@@ -184,7 +184,7 @@ func TestSkipGroupBoundsFixedTemplate(t *testing.T) {
 	nkey, phys := e.desc.NKeyAtts(), e.desc.Physical()
 	var prev []byte
 	for ei, vals := range entries {
-		entry, _, err := pgIndexTupleKey(e.desc, e.keyCols, vals, storage.ItemPointer{Block: 1, Offset: uint16(ei + 1)})
+		entry, _, err := pgIndexTupleKey(&Context{}, e.desc, e.keyCols, vals, storage.ItemPointer{Block: 1, Offset: uint16(ei + 1)})
 		if err != nil {
 			t.Fatalf("entry %d: %v", ei, err)
 		}

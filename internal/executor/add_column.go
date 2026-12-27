@@ -506,14 +506,14 @@ func (o *ddlOp) tableHasRows(tbl *catalog.Table) (bool, error) {
 	return false, err
 }
 
-// storableMissingValue returns v as it reads from pg_attribute.attmissingval,
-// if goopg can store it there.
-func storableMissingValue(ctx *Context, t catalog.Type, v Datum) (Datum, bool) {
+// storableMissingValue returns v as Column.MissingValue has it after reading it
+// from pg_attribute.attmissingval, if goopg can store it there.
+func storableMissingValue(ctx *Context, t catalog.Type, v Datum) (any, bool) {
 	blob, err := pgSingletonArrayBytes(ctx, 0, t, v)
 	if err != nil {
-		return NullDatum, false
+		return nil, false
 	}
-	return missingValueFromCatalog(ctx, blob[4:], t)
+	return MissingValueFromCatalog(blob[4:], t)
 }
 
 // newColumnSequenceName is ChooseRelationName for the sequence of a serial or

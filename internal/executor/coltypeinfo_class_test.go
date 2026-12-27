@@ -22,7 +22,7 @@ func TestDecodeColumnOfUserType(t *testing.T) {
 		t.Fatalf("class %q", cols[0].Type.Class)
 	}
 	ctx := &Context{Catalog: im, CurrentDatabaseOid: catalog.DefaultDBOid}
-	data, err := appendRowPGCtx(nil, cols, Row{NewEnumDatum(et.Values[1].SortOrder, "a")}, ctx, 0)
+	data, err := appendRowPGCtx(nil, cols, Row{NewEnumDatum(&et.Values[1])}, ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

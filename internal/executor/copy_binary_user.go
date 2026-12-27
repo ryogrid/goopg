@@ -109,8 +109,7 @@ func recvValue(ctx *Context, t catalog.Type, payload []byte) (Datum, error) {
 		return rangeRecv(ctx, name, payload)
 	}
 	if et, ok := enumInputType(ctx, name); ok {
-		_, err := enumIn(ctx, et, string(payload), 0)
-		return NewStringDatum(string(payload)), err
+		return enumIn(ctx, et, string(payload), 0)
 	}
 	if baseTypeNamed(ctx, name) != nil {
 		if err := checkBinaryText(ctx, name, false); err != nil {

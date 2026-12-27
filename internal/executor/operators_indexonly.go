@@ -856,7 +856,7 @@ func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
 		// the entry's own row.
 		if o.keyDesc != desc {
 			o.keyDesc = desc
-			o.keyCols = pgIndexKeyColumns(o.plan.Index)
+			o.keyCols = pgIndexKeyColumns(o.ctx.inMemory(), o.plan.Index)
 			o.keyNames = make([]string, len(o.keyCols))
 			for i, kc := range o.keyCols {
 				o.keyNames[i] = kc.Name
@@ -864,7 +864,7 @@ func (o *indexOnlyScanOp) decodeRowFromKey(key []byte) (Row, error) {
 			n := desc.NKeyAtts()
 			o.keyImgs, o.keyNulls, o.keyVals = make([][]byte, n), make([]bool, n), make([]Datum, n)
 		}
-		vals, err := pgIndexTupleKeyDatumsInto(desc, o.keyCols, key, o.keyImgs, o.keyNulls, o.keyVals)
+		vals, err := pgIndexTupleKeyDatumsInto(o.ctx, desc, o.keyCols, key, o.keyImgs, o.keyNulls, o.keyVals)
 		if err != nil {
 			return nil, err
 		}
@@ -1035,17 +1035,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 		raw, n, err := nbtree.DecodeVarcharLen(key)
 		return NewStringDatum(string(raw)), n, err
 	default:
-		// For unknown types (e.g. user-defined enums encoded as float8), attempt float8 decode.
-		// Enum values are encoded via btree.EncodeFloat8(sortOrder) in encodeBTreeKeyForColumn.
-		if len(key) < 8 {
-			return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q (too short for float8)", typeName)
-		}
-		f, err := nbtree.DecodeFloat8(key[:8])
-		if err != nil {
-			return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q", typeName)
-		}
-		// Return as KindEnum with sort order; label unknown at this stage.
-		return NewEnumDatum(f, ""), 8, nil
+		return NullDatum, 0, fmt.Errorf("IOS: unsupported key type %q", typeName)
 	}
 }
 
@@ -1254,15 +1244,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		return d, nil
 
 	default:
-		// Unknown type: attempt float8 decode for user-defined enums. M0097-0022.
-		if len(key) < 8 {
-			return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
-		}
-		f, err2 := nbtree.DecodeFloat8(key[:8])
-		if err2 != nil {
-			return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
-		}
-		return NewEnumDatum(f, ""), nil
+		return NullDatum, fmt.Errorf("index-only scan: unsupported key type %q for key decode", typeName)
 	}
 }
 

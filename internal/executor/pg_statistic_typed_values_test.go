@@ -47,7 +47,7 @@ func TestTypedStatValuesRoundTrip(t *testing.T) {
 			for _, v := range tc.mcv {
 				cs.MCV = append(cs.MCV, catalog.MCVEntry{Value: v, Frequency: 0.1})
 			}
-			row := buildUserPGStatisticRowTyped(42, 1, catalog.Type{Name: tc.typ}, cs)
+			row := buildUserPGStatisticRowTyped(42, 1, catalog.Type{Name: tc.typ}, nil, cs)
 			for _, idx := range []int{26, 27} { // stavalues1, stavalues2
 				blob := row[idx].BytesValue()
 				if nd := binary.LittleEndian.Uint32(blob[4:8]); nd != 1 {
@@ -75,7 +75,7 @@ func TestTypedStatValuesRoundTrip(t *testing.T) {
 	}
 	// Outside the set (and the zero Type of the legacy wrapper): text blob.
 	for _, typ := range []catalog.Type{{Name: "inet"}, {}} {
-		blob := pgStatValuesBytes(typ, []string{"x"})
+		blob := pgStatValuesBytes(typ, nil, []string{"x"})
 		if et := binary.LittleEndian.Uint32(blob[12:16]); et != catalog.OIDText {
 			t.Errorf("type %q: elemtype=%d, want legacy text %d", typ.Name, et, catalog.OIDText)
 		}
@@ -132,7 +132,7 @@ func TestTypedStatValuesNonCanonicalFallsBack(t *testing.T) {
 		{"timestamptz", []string{"2026-11-16 10:00:00+09"}}, // Asia/Tokyo session
 		{"timestamp", []string{"Mon Nov 16 10:00:00 2026"}}, // Postgres style
 	} {
-		blob := pgStatValuesBytes(catalog.Type{Name: tc.typ}, tc.vals)
+		blob := pgStatValuesBytes(catalog.Type{Name: tc.typ}, nil, tc.vals)
 		if et := binary.LittleEndian.Uint32(blob[12:16]); et != catalog.OIDText {
 			t.Errorf("%s %q: elemtype=%d, want legacy text %d", tc.typ, tc.vals, et, catalog.OIDText)
 		}

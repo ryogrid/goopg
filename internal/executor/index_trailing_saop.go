@@ -127,7 +127,7 @@ func newIndexColumnCheck(ctx *Context, tbl *catalog.Table, idx *catalog.Index, p
 	c := &trailingKeyCheck{ctx: ctx, row: make(Row, 1), pos: pos, style: arrayOutputStyle(ctx)}
 	c.pred = build(&optimizer.ColumnRef{Index: 0, Name: blob[pos].Name, Type: blob[pos].Type})
 	if desc := ctx.pgIndexKeyDesc(idx); desc != nil {
-		c.desc, c.cols = desc, pgIndexKeyColumns(idx)
+		c.desc, c.cols = desc, pgIndexKeyColumns(ctx.inMemory(), idx)
 		n := desc.NKeyAtts()
 		c.imgs, c.nulls, c.vals = make([][]byte, n), make([]bool, n), make([]Datum, n)
 		return c, nil
@@ -140,7 +140,7 @@ func newIndexColumnCheck(ctx *Context, tbl *catalog.Table, idx *catalog.Index, p
 // check (multi > 0) fills row[0..multi-1] with the leading key columns.
 func (c *trailingKeyCheck) admits(key []byte) (bool, error) {
 	if c.desc != nil {
-		vals, err := pgIndexTupleKeyDatumsInto(c.desc, c.cols, key, c.imgs, c.nulls, c.vals)
+		vals, err := pgIndexTupleKeyDatumsInto(c.ctx, c.desc, c.cols, key, c.imgs, c.nulls, c.vals)
 		if err != nil {
 			return false, err
 		}

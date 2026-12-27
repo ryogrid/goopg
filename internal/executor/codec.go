@@ -628,6 +628,9 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	if t.IsArray {
 		return encodeArrayValuePGCtx(t, d, ctx, pos)
 	}
+	if t.Class == catalog.ClassEnum {
+		return encodeEnum(ctx, &t, d, pos)
+	}
 	switch t.Name {
 	case "bool", "boolean":
 		var b bool
@@ -1639,9 +1642,20 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 		// instead of NULL — the "fast default" path that avoids a table
 		// rewrite, mirroring PostgreSQL's `attmissingval`.
 		if i >= storedNatts {
-			if mv, ok := c.MissingValue.(Datum); ok {
+			switch mv := c.MissingValue.(type) {
+			case Datum:
 				dst[i] = mv
-			} else {
+			case storedMissing:
+				var ci *colTypeInfo
+				if info != nil {
+					ci = &info[i]
+				}
+				v, _, err := decodeUserValue(c, ci, mv, st)
+				if err != nil {
+					return off, fmt.Errorf("column %s: %w", c.Name, err)
+				}
+				dst[i] = v
+			default:
 				dst[i] = NullDatum
 			}
 			continue
@@ -1727,7 +1741,7 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 			if info != nil {
 				ci = &info[i]
 			}
-			v, consumed, err := decodeUserValue(c, ci, data[off:], sctx, st)
+			v, consumed, err := decodeUserValue(c, ci, data[off:], st)
 			if err != nil {
 				return off, fmt.Errorf("column %s: %w", c.Name, err)
 			}

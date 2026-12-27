@@ -3785,7 +3785,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				FDWOptions:       optionsFromLiteral(ar.FDWOptions),
 			}
 			if ar.MissingVal != "" {
-				if mv, ok := executor.MissingValueFromCatalog(cat, heapDBOid, []byte(ar.MissingVal), colType); ok {
+				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
 					cols[i].MissingValue = mv
 				} else {
 					slog.Warn("attmissingval is not a one-element array of the column's type; rows older than the column read NULL",
@@ -4955,7 +4955,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
 				columns := make(map[int]catalog.ColumnStats, len(rows))
 				for _, sr := range rows {
-					columns[int(sr.StaAttNum)-1] = columnStatsOf(sr)
+					columns[int(sr.StaAttNum)-1] = columnStatsOf(cat, sr)
 				}
 				executor.RestoreIndexKeyRelation(cat, idx, columns)
 			}
@@ -4971,7 +4971,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx < 0 || idx >= len(colStats) {
 				continue
 			}
-			cs := columnStatsOf(sr)
+			cs := columnStatsOf(cat, sr)
 			if sr.StaInherit {
 				if inhStats == nil {
 					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
@@ -5015,7 +5015,13 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 }
 
 // columnStatsOf is a row of pg_statistic as the planner's statistics.
-func columnStatsOf(sr catalog.PGStatisticRow) catalog.ColumnStats {
+func columnStatsOf(cat *catalog.InMemory, sr catalog.PGStatisticRow) catalog.ColumnStats {
+	if sr.EnumOID != 0 {
+		et := cat.LiveEnum(sr.EnumOID)
+		if et == nil || !et.NameLabels(sr.MCVValues) || !et.NameLabels(sr.HistBounds) {
+			sr.MCVValues, sr.HistBounds = nil, nil
+		}
+	}
 	// PG's sign convention: a negative stadistinct is a fraction of the
 	// relation's rows, a positive one a count. The fraction stays a
 	// fraction (ledger pq-P6); the conversion is shared with

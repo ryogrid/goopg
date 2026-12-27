@@ -82,6 +82,9 @@ func (o *ddlOp) renameEnumLabel(cat *catalog.InMemory, s *parser.AlterTypeStmt) 
 	if err := o.storeEnumLabels(cat, old); err != nil {
 		return err
 	}
+	if et, ok := cat.LookupEnumByOID(old.OID); ok {
+		cat.RenameLabelInStats(et, s.RenameOldValue, s.RenameNewValue, func(undo func()) { recordCatalogUndo(o.ctx, undo) })
+	}
 	for _, change := range follow {
 		if err := change(); err != nil {
 			return err

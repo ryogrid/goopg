@@ -15300,9 +15300,8 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 		// (postgres/src/backend/utils/adt/network.c:402-420). M0134-0002 C5.
 		return encodeInetBTreeKey(v, col, pos)
 	}
-	// Enum types: encode sort order as float64. M0097-0022.
-	// The caller (collectBTreeEntries) pre-converts KindString enum labels to KindEnum
-	// so both backfill and probe paths use the same float64 encoding.
+	// The key of an enum inside a composite key: its place in the type now. Only an
+	// index comparator that calls this again for each comparison may use it.
 	if v.Kind == KindEnum {
 		return nbtree.EncodeFloat8(v.EnumSortOrder()), nil
 	}
@@ -15313,14 +15312,11 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 	if v.Kind == KindString && ctx != nil {
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				label := v.StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						return nbtree.EncodeFloat8(ev.SortOrder), nil
-					}
+				if ev := et.ByLabel(v.StringValue()); ev != nil {
+					return nbtree.EncodeFloat8(ev.SortOrder), nil
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", col.Type.Name, label)}
+					Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", col.Type.Name, v.StringValue())}
 			}
 		}
 	}

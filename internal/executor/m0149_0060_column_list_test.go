@@ -34,7 +34,7 @@ func TestDropSchemaCascadeDropsForeignSchemaPartitions(t *testing.T) {
 // cannot encode") and int2send / int4send / int8send (network byte order).
 // M0149-0060.
 func TestCopyTextEnumAndIntSend(t *testing.T) {
-	got, err := datumToCopyText(catalog.Type{Name: "test_typ"}, NewEnumDatum(2, "red"), "ISO", "MDY", "UTC", "hex", nil, false)
+	got, err := datumToCopyText(catalog.Type{Name: "test_typ"}, testEnumDatum(2, "red"), "ISO", "MDY", "UTC", "hex", nil, false)
 	if err != nil || got != "red" {
 		t.Errorf("COPY TEXT of enum = %q, %v; want red", got, err)
 	}

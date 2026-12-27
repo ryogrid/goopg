@@ -244,10 +244,8 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 		return hashRecordExtended(ctx, fields, d, seed)
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
-		for _, v := range et.Values {
-			if v.Label == d.StringValue() {
-				return hashUint32Extended(v.OID, seed), nil
-			}
+		if v := et.ByLabel(d.StringValue()); v != nil {
+			return hashUint32Extended(v.OID, seed), nil
 		}
 		return 0, fmt.Errorf("enum %s has no value %s", typ.Name, d.StringValue())
 	}

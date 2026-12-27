@@ -3914,8 +3914,8 @@ func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
 	if !ok {
 		return Datum{}, false
 	}
-	order, err := enumIn(ctx, et, label, 0)
-	return NewEnumDatum(order, label), err == nil
+	d, err := enumIn(ctx, et, label, 0)
+	return d, err == nil
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
@@ -5574,11 +5574,7 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 				out, err := arrayInElems(ctx, t, d.StringValue(), 0)
 				return NewStringDatum(out), err
 			}
-			sort, err := enumIn(ctx, et, d.StringValue(), 0)
-			if err != nil {
-				return NullDatum, err
-			}
-			return NewEnumDatum(sort, d.StringValue()), nil
+			return enumIn(ctx, et, d.StringValue(), 0)
 		}
 	}
 	if isArray {
@@ -10909,7 +10905,7 @@ func compareEq(a, b Datum) (Datum, error) {
 	case aIsString && b.Kind == KindEnum:
 		return NewBoolDatum(a.StringValue() == string(b.Buf)), nil
 	case a.Kind == KindEnum && b.Kind == KindEnum:
-		return NewBoolDatum(a.Int == b.Int), nil
+		return NewBoolDatum(a.EnumOID() == b.EnumOID()), nil
 	}
 	// Cross-kind fallback: exactly one side is an unknown-typed string
 	// literal. PostgreSQL resolves an IN list at parse time
@@ -19189,12 +19185,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 				}
 				return NewStringDatum(out), nil
 			}
-			sort, err := enumIn(ctx, et, label, x.Pos())
-			if err != nil {
-				return NullDatum, err
-			}
-			// KindEnum, for correct ORDER BY semantics.
-			return NewEnumDatum(sort, label), nil
+			return enumIn(ctx, et, label, x.Pos())
 		}
 	}
 	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to

@@ -50,8 +50,15 @@ var typedStatValueTypes = map[string]string{
 // form; otherwise (or if any value fails the type's input) the legacy
 // text-element blob. The blob always carries a 4-byte varlena header, the
 // form the pg_statistic row writer and catalog.DecodePGStatisticRow expect.
-func pgStatValuesBytes(colType catalog.Type, vals []string) []byte {
+//
+// et is the type of an enum column or nil; its values are stored as OIDs.
+func pgStatValuesBytes(colType catalog.Type, et *catalog.EnumType, vals []string) []byte {
 	if !colType.IsArray {
+		if et != nil {
+			if blob, ok := pgEnumArrayBytes(et, vals); ok {
+				return blob
+			}
+		}
 		if name, ok := typedStatValueTypes[colType.Name]; ok {
 			if blob, ok := pgTypedArrayBytes(catalog.Type{Name: name, IsArray: true}, vals); ok {
 				if back, ok := decodeTypedStatValues(blob); ok && slices.Equal(back, vals) {
@@ -61,6 +68,21 @@ func pgStatValuesBytes(colType catalog.Type, vals []string) []byte {
 		}
 	}
 	return pgTextArrayBytes(vals)
+}
+
+// pgEnumArrayBytes is the array of labels, or ok=false if one does not exist.
+func pgEnumArrayBytes(et *catalog.EnumType, labels []string) (blob []byte, ok bool) {
+	var oids []byte
+	for _, l := range labels {
+		v := et.ByLabel(l)
+		if v == nil {
+			return nil, false
+		}
+		oids = binary.LittleEndian.AppendUint32(oids, v.OID)
+	}
+	blob = singletonArray(et.OID, oids)
+	binary.LittleEndian.PutUint32(blob[16:20], uint32(len(labels)))
+	return blob, true
 }
 
 // pgTypedArrayBytes encodes vals as a PG ArrayType of arrType's element type

@@ -100,7 +100,7 @@ type colTypeInfo struct {
 	// class is Type.Class, and enum the type of the values, or of the elements
 	// of an array, of class ClassEnum; nil if it is not resolved.
 	class byte
-	enum  *catalog.EnumType
+	enum  *enumState
 }
 
 // skipAttrLen is the byte length of a column's stored value at data, measured
@@ -241,7 +241,7 @@ func (ctx *Context) resolveColTypes(cols []catalog.Column) []colTypeInfo {
 	info := resolveColTypeInfo(cols)
 	for i := range info {
 		if info[i].class != 0 {
-			info[i].enum, _ = enumInputType(ctx, cols[i].Type.Name)
+			info[i].enum = ctx.enumState(cols[i].Type.Name)
 		}
 	}
 	return info
@@ -291,10 +291,13 @@ func (ctx *Context) decodeValue(t catalog.Type, data []byte, st array.OutputStyl
 }
 
 // decodeUserValue reads a value of a column whose type has a class.
-func decodeUserValue(c *catalog.Column, ci *colTypeInfo, data []byte, sctx *mmgr.Context, st array.OutputStyle) (Datum, int, error) {
+func decodeUserValue(c *catalog.Column, ci *colTypeInfo, data []byte, st array.OutputStyle) (Datum, int, error) {
 	if ci == nil || ci.enum == nil {
 		if !c.Dropped {
 			return Datum{}, 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("the type %s of column \"%s\" is not resolved", c.Type.Name, c.Name)}
+		}
+		if !c.Type.IsArray {
+			return NullDatum, 4, nil
 		}
 		n, ok := physicalPGVarlenaSize(data)
 		if !ok {
@@ -302,23 +305,7 @@ func decodeUserValue(c *catalog.Column, ci *colTypeInfo, data []byte, sctx *mmgr
 		}
 		return NullDatum, n, nil
 	}
-	d, n, err := decodePhysicalPGValueLowered(&c.Type, c.Type.Name, data, sctx, st)
-	if err == nil && d.Kind == KindString && !c.Type.IsArray {
-		if o, ok := enumOrder(ci.enum, d.StringValue()); ok {
-			d = o
-		}
-	}
-	return d, n, err
-}
-
-// enumOrder is the value of et with a label.
-func enumOrder(et *catalog.EnumType, label string) (Datum, bool) {
-	for i := range et.Values {
-		if et.Values[i].Label == label {
-			return NewEnumDatum(et.Values[i].SortOrder, et.Values[i].Label), true
-		}
-	}
-	return Datum{}, false
+	return ci.enum.decode(&c.Type, data, st)
 }
 
 // resolveColTypeInfo resolves one colTypeInfo per column. Call it once, from
@@ -350,6 +337,9 @@ func resolveColTypeInfo(cols []catalog.Column) []colTypeInfo {
 	return info
 }
 
+// enumTypeAttrs is the shape of every enum type.
+var enumTypeAttrs = userTypeAttrs{TypLen: 4, TypByVal: true, TypAlign: 'i', TypStorage: 'p'}
+
 // colTypeDescriptor resolves one column type to its PG pg_type descriptor
 // through the existing name -> OID -> attrs bridge, so this file adds no new
 // transcription of pg_type.dat (D-01, REVIEW M-goopg-2).
@@ -361,6 +351,9 @@ func resolveColTypeInfo(cols []catalog.Column) []colTypeInfo {
 // (postgres/src/include/catalog/pg_type.dat, the `_`-prefixed array rows),
 // which is what an array column's stored form actually looks like here.
 func colTypeDescriptor(t catalog.Type) userTypeAttrs {
+	if t.Class == catalog.ClassEnum && !t.IsArray {
+		return enumTypeAttrs
+	}
 	if t.IsArray {
 		// An array's typalign is its element's ('d' for _int8, _timestamptz,
 		// …), the same rule catalog.PhysicalTypeAlign applies when the heap

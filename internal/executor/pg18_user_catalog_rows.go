@@ -25,7 +25,6 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
-	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // PGClassColumnsPG18 exports pgClassColumnsPG18 for initdb's
@@ -685,11 +684,12 @@ func pgClassRelhasindex(cat catalog.Catalog, tbl *catalog.Table) bool {
 	if len(idxs) == 0 {
 		return false
 	}
+	im, _ := underlyingInMemory(cat)
 	for _, idx := range idxs {
 		if idx == nil {
 			return false
 		}
-		if _, err := buildPGIndexKeyDesc(idx); err != nil {
+		if _, inPGOrder, err := describeIndexKeys(im, idx); err != nil || !inPGOrder || strings.EqualFold(idx.Method, "hash") {
 			return false
 		}
 	}
@@ -1033,7 +1033,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// Enum OIDs are dynamic, so userTypeAttrsForOID can't case on them.
 		// Mirror buildUserPGTypeRowForEnum's pg_type shape: a 4-byte,
 		// int-aligned, plain-storage, non-collatable value (like oid).
-		attrs = userTypeAttrs{TypLen: 4, TypByVal: false, TypAlign: 'i', TypStorage: 'p'}
+		attrs = enumTypeAttrs
 	case enumArrayOID != 0:
 		// An enum's array type is a standard varlena array: -1 length,
 		// int-aligned (matching the 4-byte enum element), extended storage.
@@ -1181,8 +1181,14 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// exactly as upstream declines to store a missing value it cannot compute.
 	attHasMissing := false
 	attMissingValDatum := NullDatum
-	if mv, ok := col.MissingValue.(Datum); ok && !mv.IsNull() {
-		if blob, err := pgSingletonArrayBytes(&Context{Catalog: cat, CurrentDatabaseOid: tbl.DBOid}, typOID, col.Type, mv); err == nil {
+	switch mv := col.MissingValue.(type) {
+	case storedMissing:
+		attHasMissing, attMissingValDatum = true, NewBytesDatum(singletonArray(typOID, mv))
+	case Datum:
+		if mv.IsNull() {
+			break
+		}
+		if blob, err := pgSingletonArrayBytes(nil, typOID, col.Type, mv); err == nil {
 			attHasMissing = true
 			attMissingValDatum = NewBytesDatum(blob)
 		}
@@ -1361,7 +1367,7 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 			// Expression key column (or a column that vanished from the
 			// parent): no heap column to copy from.
 			src = catalog.Column{Name: attname, Type: catalog.Type{Name: "text"}}
-			if key, _, ok := pgIndexExprKey(idx, i); ok {
+			if key, _, ok := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i); ok {
 				src.Type = key.Type
 			}
 		}
@@ -1539,7 +1545,7 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 			explicitCollation = idx.ColCollations[i]
 		}
 		typeName := colTypeName(colName)
-		exprKey, _, isExpr := pgIndexExprKey(idx, i)
+		exprKey, _, isExpr := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i)
 		if isExpr {
 			typeName = exprKey.Type.Name
 		}
@@ -1738,14 +1744,14 @@ const (
 // for one column of a user table. MCV values are stored in slot 1
 // (stakind1=1), histogram in slot 2 (stakind2=2), remaining slots empty.
 func buildUserPGStatisticRow(tableOID uint32, attNum int16, stats catalog.ColumnStats) Row {
-	return buildUserPGStatisticRowTyped(tableOID, attNum, catalog.Type{}, stats)
+	return buildUserPGStatisticRowTyped(tableOID, attNum, catalog.Type{}, nil, stats)
 }
 
 // buildUserPGStatisticRowTyped is buildUserPGStatisticRow with the column's
 // type: its stavalues slots are anyarrays of that type (pgStatValuesBytes),
 // readable by a PG node, where the zero Type keeps the legacy text-element
 // blob. M0149-0001j.
-func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, stats catalog.ColumnStats) Row {
+func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, et *catalog.EnumType, stats catalog.ColumnStats) Row {
 	// float4 columns (stanullfrac, stadistinct) are encoded as varlena text
 	// by EncodeRowPG's "float4" branch; pass KindString.
 	nullFracStr := strconv.FormatFloat(stats.NullFrac, 'g', -1, 32)
@@ -1781,11 +1787,11 @@ func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog
 			vals[i] = e.Value
 		}
 		stanumbers1 = NewBytesDatum(pgFloat4ArrayBytes(freqs))
-		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, vals))
+		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, et, vals))
 	}
 	if len(stats.Histogram) > 0 {
 		stakind2 = statisticKindHistogram
-		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, stats.Histogram))
+		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, et, stats.Histogram))
 	}
 	// Correlation rides in slot 3, as a one-element stanumbers array — PG's
 	// layout for STATISTIC_KIND_CORRELATION, which carries no stavalues.
@@ -1890,6 +1896,10 @@ func pgSingletonArrayBytes(ctx *Context, elemTypeOID uint32, t catalog.Type, d D
 		copy(full[4:], payload)
 		elem = full
 	}
+	return singletonArray(elemTypeOID, elem), nil
+}
+
+func singletonArray(elemTypeOID uint32, elem []byte) []byte {
 	const hdrSize = 24
 	buf := make([]byte, hdrSize, hdrSize+len(elem))
 	binary.LittleEndian.PutUint32(buf[4:8], 1)             // ndim
@@ -1899,7 +1909,7 @@ func pgSingletonArrayBytes(ctx *Context, elemTypeOID uint32, t catalog.Type, d D
 	binary.LittleEndian.PutUint32(buf[20:24], 1)           // lbound[0]
 	buf = append(buf, elem...)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(buf))<<2)
-	return buf, nil
+	return buf
 }
 
 // pgSingletonArrayElement is the inverse of pgSingletonArrayBytes: it decodes
@@ -1908,7 +1918,7 @@ func pgSingletonArrayBytes(ctx *Context, elemTypeOID uint32, t catalog.Type, d D
 // the heap (rather than the in-memory catalog.Column.MissingValue) the source
 // of truth for goopg's own fast-default reads — see M0131-S14.3. Returns
 // ok=false for anything that is not a well-formed 1-element 1-D array.
-func pgSingletonArrayElement(ctx *Context, blob []byte, t catalog.Type) (Datum, bool) {
+func pgSingletonArrayElement(blob []byte, t catalog.Type) (any, bool) {
 	const hdrSize = 24
 	if len(blob) < hdrSize {
 		return Datum{}, false
@@ -1919,24 +1929,27 @@ func pgSingletonArrayElement(ctx *Context, blob []byte, t catalog.Type) (Datum, 
 	if ndim != 1 || dataoffset != 0 || nelems != 1 {
 		return Datum{}, false
 	}
-	d, err := ctx.decodeValue(t, blob[hdrSize:], array.DefaultOutputStyle())
+	if t.Class != 0 {
+		return storedMissing(blob[hdrSize:]), true
+	}
+	d, _, err := decodePhysicalPGValueMctx(t, blob[hdrSize:], nil)
 	if err != nil {
 		return Datum{}, false
 	}
 	return d, true
 }
 
+// storedMissing is the MissingValue of a column whose type has a class, as it is
+// stored: a label can get another name.
+type storedMissing []byte
+
 // MissingValueFromCatalog reads the value of a column of type t for rows older
 // than the column from its pg_attribute.attmissingval, as decoded from the heap
 // (the ArrayType without its varlena header). RelationBuildTupleDesc does this
 // for TupleConstr.missing (relcache.c). P0-E32.
-func MissingValueFromCatalog(im *catalog.InMemory, dbOid uint32, array []byte, t catalog.Type) (Datum, bool) {
-	return missingValueFromCatalog(&Context{Catalog: im, CurrentDatabaseOid: dbOid}, array, t)
-}
-
-func missingValueFromCatalog(ctx *Context, array []byte, t catalog.Type) (Datum, bool) {
+func MissingValueFromCatalog(array []byte, t catalog.Type) (any, bool) {
 	// The element's bytes must outlive the catalog page they came from.
-	return pgSingletonArrayElement(ctx, append(make([]byte, 4, 4+len(array)), array...), t)
+	return pgSingletonArrayElement(append(make([]byte, 4, 4+len(array)), array...), t)
 }
 
 // pgTextArrayBytes builds a PG text[] (OID 25) ArrayType blob from a slice of strings.
@@ -2508,7 +2521,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	attrs := userTypeAttrsForOID(typOID)
 	switch {
 	case enumOID != 0:
-		attrs = userTypeAttrs{TypLen: 4, TypByVal: false, TypAlign: 'i', TypStorage: 'p'}
+		attrs = enumTypeAttrs
 	case enumArrayOID != 0:
 		// An enum's array type is a standard varlena array: -1 length,
 		// int-aligned (matching the 4-byte enum element), extended storage.

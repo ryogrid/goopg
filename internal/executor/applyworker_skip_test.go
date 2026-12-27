@@ -223,11 +223,11 @@ func TestConflictKeyExistsDetailOrigins(t *testing.T) {
 // the logical decoder (M0149-0073d): the fast-path default's text output,
 // none for a column without one.
 func TestXlogMissingValueText(t *testing.T) {
-	got, ok := xlog.MissingValueText(catalog.Column{Name: "b", Type: catalog.Type{Name: "bool"}, MissingValue: NewBoolDatum(false)})
+	got, ok := xlog.MissingValueText(nil, 0, catalog.Column{Name: "b", Type: catalog.Type{Name: "bool"}, MissingValue: NewBoolDatum(false)})
 	if !ok || got != "f" {
 		t.Errorf("bool false: %q %v, want f", got, ok)
 	}
-	if _, ok := xlog.MissingValueText(catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}}); ok {
+	if _, ok := xlog.MissingValueText(nil, 0, catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}}); ok {
 		t.Error("a column without a missing value reported one")
 	}
 }

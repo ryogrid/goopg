@@ -22245,8 +22245,15 @@ func (c *InMemory) TypeClass(t Type, dbOid uint32) byte {
 }
 
 func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
+	if c.enumOfTypeLocked(t, dbOid) != nil {
+		return ClassEnum
+	}
+	return 0
+}
+
+func (c *InMemory) enumOfTypeLocked(t *Type, dbOid uint32) *EnumType {
 	if t.RowTypeOID != 0 || t.Name == "text" || TypeNameToOID(t.Name) != OIDText {
-		return 0
+		return nil
 	}
 	dbs := []uint32{dbOid}
 	if NamespaceDBOid(dbOid) == DefaultDBOid { // one database, by two numbers
@@ -22254,10 +22261,21 @@ func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
 	}
 	for i := range dbs {
 		if et := c.enumOfNameLocked(t.Name, dbs[i:i+1]); et != nil {
-			return ClassEnum
+			return et
 		}
 	}
-	return 0
+	return nil
+}
+
+// EnumOfColumn is the enum type of the values of a column, or of their elements,
+// in a database; nil if it has another type.
+func (c *InMemory) EnumOfColumn(col *Column, dbOid uint32) *EnumType {
+	if c == nil || col.Type.Class != ClassEnum || col.Dropped {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.enumOfTypeLocked(&col.Type, dbOid)
 }
 
 // LookupEnumByOID finds an enum type by its pg_type OID. DU-002 slice 88

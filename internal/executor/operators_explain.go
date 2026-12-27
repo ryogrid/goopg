@@ -4676,7 +4676,7 @@ func indexKeyColumnType(tbl *catalog.Table, idx *catalog.Index, pos int) *catalo
 	if tbl == nil || idx == nil || pos < 0 || pos >= len(idx.Columns) {
 		return nil
 	}
-	if col, _, ok := pgIndexExprKey(idx, pos); ok {
+	if col, _, ok := pgIndexExprKey(nil, idx, pos); ok {
 		return &col.Type
 	}
 	for i := range tbl.Columns {

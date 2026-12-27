@@ -75,12 +75,9 @@ func enumPair(f func(a, b Datum, c int) Datum) builtinProc {
 			if err != nil {
 				return NullDatum, err
 			}
-			label := d.StringValue()
-			order, err := enumIn(ctx, et, label, x.Pos())
-			if err != nil {
+			if args[i], err = enumIn(ctx, et, d.StringValue(), x.Pos()); err != nil {
 				return NullDatum, err
 			}
-			args[i] = NewEnumDatum(order, label)
 		}
 		return f(args[0], args[1], cmp.Compare(args[0].EnumSortOrder(), args[1].EnumSortOrder())), nil
 	}}
@@ -95,10 +92,8 @@ func enumHash(ctx *Context, x *optimizer.FuncCall, d Datum, seed uint64) (uint64
 	if err != nil {
 		return 0, err
 	}
-	for _, v := range et.Values {
-		if v.Label == d.StringValue() {
-			return hashUint32Extended(v.OID, seed), nil
-		}
+	if v := et.ByLabel(d.StringValue()); v != nil {
+		return hashUint32Extended(v.OID, seed), nil
 	}
 	return 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("enum %s has no value %s", et.Name, d.StringValue())}
 }
@@ -112,7 +107,7 @@ func enumEndpoint(ctx *Context, x *optimizer.FuncCall, at func(n int) int) (Datu
 		return NullDatum, &ExecError{Code: "55000", Message: fmt.Sprintf("enum %s contains no values", enumDisplayName(ctx, et))}
 	}
 	v := et.Values[at(len(et.Values))]
-	return NewEnumDatum(v.SortOrder, v.Label), checkSafeEnumUse(ctx, et, v, 0)
+	return NewEnumDatum(&v), checkSafeEnumUse(ctx, et, v, 0)
 }
 
 func enumRange(ctx *Context, x *optimizer.FuncCall, bounds []Datum) (Datum, error) {

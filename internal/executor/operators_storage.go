@@ -3395,7 +3395,7 @@ func indexScanKey(ix *optimizer.IndexScan, i int) (key optimizer.Expr, ok bool) 
 	if ix.Index.Columns[i] != "" {
 		return indexScanColumnRef(ix, ix.Index.Columns[i])
 	}
-	_, e, ok := pgIndexExprKey(ix.Index, i)
+	_, e, ok := pgIndexExprKey(nil, ix.Index, i)
 	if !ok {
 		return nil, false
 	}
@@ -5546,12 +5546,8 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		// so encoding matches the btree probe path. M0097-0022.
 		if v.Kind == KindString && im != nil {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				label := v.StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						v = NewEnumDatum(ev.SortOrder, label)
-						break
-					}
+				if ev := et.ByLabel(v.StringValue()); ev != nil {
+					v = NewEnumDatum(ev)
 				}
 			}
 		}

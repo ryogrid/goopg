@@ -3996,12 +3996,7 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	// text.
 	if !typ.IsArray && !v.IsNull() && v.Kind != KindEnum {
 		if et, ok := enumInputType(ctx, typ.Name); ok {
-			label := OutputText(ctx, catalog.Type{}, v)
-			order, err := enumIn(ctx, et, label, 0)
-			if err != nil {
-				return Datum{}, err
-			}
-			return NewEnumDatum(order, label), nil
+			return enumIn(ctx, et, OutputText(ctx, catalog.Type{}, v), 0)
 		}
 	}
 	if v.Kind == KindInt && !typ.IsArray && (typ.Name == "oid" || typ.Name == "char") {
@@ -4060,8 +4055,7 @@ func coerceArgument(ctx *Context, v Datum, typ catalog.Type, pos, i int) (Datum,
 		return v, err
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
-		order, err := enumIn(ctx, et, v.StringValue(), pos)
-		return NewEnumDatum(order, v.StringValue()), err
+		return enumIn(ctx, et, v.StringValue(), pos)
 	}
 	return v, nil
 }

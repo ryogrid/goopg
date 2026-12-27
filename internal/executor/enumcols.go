@@ -48,8 +48,8 @@ func applyEnumColumns(row Row, types []*catalog.EnumType) {
 		if et == nil || i >= len(row) || row[i].Kind != KindString {
 			continue
 		}
-		if d, ok := enumOrder(et, row[i].StringValue()); ok {
-			row[i] = d
+		if v := et.ByLabel(row[i].StringValue()); v != nil {
+			row[i] = NewEnumDatum(v)
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -1052,17 +1053,21 @@ func appendTimeOnlyValueText(dst []byte, t time.Time) []byte {
 	return append(dst, frac[:end]...)
 }
 
-// NewEnumDatum creates an enum datum with the given sort order and label.
-// KindEnum stores sort order in Int (as float64 bits) and label in Buf.
-// compareDatum uses sort order; Format/StringValue return the label.
-func NewEnumDatum(sortOrder float64, label string) Datum {
-	return Datum{Kind: KindEnum, Int: int64(math.Float64bits(sortOrder)), Buf: []byte(label)}
+// NewEnumDatum is a value of an enum: Int has the OID of its label and, in the
+// lower half, enumsortorder, which is a float4; Buf is the label, shared with the
+// type and never changed.
+func NewEnumDatum(v *catalog.EnumValue) Datum {
+	return Datum{Kind: KindEnum, Int: int64(uint64(v.OID)<<32 | uint64(math.Float32bits(float32(v.SortOrder)))),
+		Buf: unsafe.Slice(unsafe.StringData(v.Label), len(v.Label))}
 }
 
-// EnumSortOrder extracts the sort order from a KindEnum datum.
+// EnumSortOrder is what compareDatum compares.
 func (d Datum) EnumSortOrder() float64 {
-	return math.Float64frombits(uint64(d.Int))
+	return float64(math.Float32frombits(uint32(d.Int)))
 }
+
+// EnumOID is the OID of the label.
+func (d Datum) EnumOID() uint32 { return uint32(uint64(d.Int) >> 32) }
 
 func (d Datum) Format() string {
 	switch d.Kind {

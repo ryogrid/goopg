@@ -587,7 +587,7 @@ func TestLoudSinksKeepErroring(t *testing.T) {
 	// Index build keys refuse pointers (PG detoasts before index_form_tuple).
 	tbl := keyDescTable(col("a", "text"))
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "a")
-	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{ptr}, tupleKeyHeapTID); err == nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{ptr}, tupleKeyHeapTID); err == nil {
 		t.Errorf("pgIndexTupleKey accepted an unresolved TOAST pointer; must error")
 	}
 

@@ -76,7 +76,7 @@ func (ctx *Context) pgIndexKeyDesc(idx *catalog.Index) *nbtree.PGIndexKeyDesc {
 		// comma-ok is what keeps that from re-deriving the failure per row.
 		return desc
 	}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(ctx.inMemory(), idx)
 	if err != nil {
 		desc = nil
 	}
@@ -202,7 +202,7 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 	// non-nil descriptor guarantees resolvable key columns; taking them from
 	// here rather than from the caller keeps the datums aligned with the
 	// descriptor attributes even if a site looked its column up differently.
-	keyCols := pgIndexKeyColumns(idx)
+	keyCols := pgIndexKeyColumns(ctx.inMemory(), idx)
 	if len(parts) > len(keyCols) {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexProbeKey: %d search-key attributes for index %q with %d key columns", len(parts), idx.Name, len(keyCols))}
@@ -222,7 +222,7 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 		cols[i] = keyCols[i]
 		vals[i] = p.val
 	}
-	key, _, err := pgIndexTupleKey(desc, cols, vals, storage.ItemPointer{})
+	key, _, err := pgIndexTupleKey(ctx, desc, cols, vals, storage.ItemPointer{})
 	if err != nil {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexProbeKey: index %q: %v", idx.Name, err)}
@@ -325,7 +325,7 @@ func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row R
 		return nil, fmt.Errorf("indexRowKey: index %q: %d projected key attributes for a %d-attribute descriptor",
 			idx.Name, len(vals), desc.NKeyAtts())
 	}
-	key, _, err := pgIndexTupleKey(desc, keyCols, vals, tid)
+	key, _, err := pgIndexTupleKey(ctx, desc, keyCols, vals, tid)
 	if err != nil {
 		return nil, fmt.Errorf("indexRowKey: index %q: %w", idx.Name, err)
 	}
@@ -382,7 +382,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	}
 	keyCols := cols
 	if indexHasExprKey(idx) {
-		keyCols = pgIndexKeyColumns(idx)
+		keyCols = pgIndexKeyColumns(ctx.inMemory(), idx)
 	}
 	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) || len(cols) != len(idx.Columns) {
 		return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -400,7 +400,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 				e = keyExprs[i]
 			}
 			if e == nil {
-				_, e, _ = pgIndexExprKey(idx, i)
+				_, e, _ = pgIndexExprKey(ctx.inMemory(), idx, i)
 			}
 			if e == nil {
 				return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -444,7 +444,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 		}
 		vals[i] = v
 	}
-	k, _, encErr := pgIndexTupleKey(desc, keyCols, vals, tid)
+	k, _, encErr := pgIndexTupleKey(ctx, desc, keyCols, vals, tid)
 	if encErr != nil {
 		// No blob fallback, for B2-c-iii's reason: the tree is tuple-shaped, so
 		// a blob key would be filed in the wrong place rather than rejected.
@@ -528,7 +528,7 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"arbiterKey: index %q: no target table", idx.Name)}
 	}
-	keyCols := pgIndexKeyColumns(idx)
+	keyCols := pgIndexKeyColumns(ctx.inMemory(), idx)
 	if len(keyCols) != desc.NKeyAtts() || len(oc.ArbiterColumns) != len(keyCols) {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"arbiterKey: index %q: %d arbiter columns / %d resolved key columns / %d descriptor attributes",
@@ -569,7 +569,7 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 	// keyCols, not tbl's columns: the descriptor was derived from these, and the
 	// per-attribute physical layout has to come from the same catalog.Column the
 	// comparator was chosen for (pgindex_keydesc.go's findColumnByName note).
-	key, _, err := pgIndexTupleKey(desc, keyCols, vals, tid)
+	key, _, err := pgIndexTupleKey(ctx, desc, keyCols, vals, tid)
 	if err != nil {
 		// No blob fallback, for B2-c-iii's reason: the tree is tuple-shaped, so a
 		// blob key would address the wrong place rather than be rejected.
@@ -669,7 +669,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 	for i, name := range idx.Columns {
 		var col *catalog.Column
 		if name == "" {
-			col, _, _ = pgIndexExprKey(idx, i)
+			col, _, _ = pgIndexExprKey(ctx.inMemory(), idx, i)
 		} else {
 			col = findColumnByName(idx.Table, name)
 		}
@@ -852,7 +852,7 @@ func init() {
 		if !pgIndexTupleKeys || idx == nil {
 			return false
 		}
-		_, err := buildPGIndexKeyDesc(idx)
+		_, err := buildPGIndexKeyDesc(nil, idx)
 		return err == nil
 	})
 }
