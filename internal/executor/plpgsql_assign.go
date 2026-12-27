@@ -241,7 +241,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 				return NullDatum, ctx.inErrContext(src, func() error { return ee })
 			}
 			if err != nil {
-				return NullDatum, frame.assignError(ctx, e, err)
+				return NullDatum, frame.assignError(ctx, e, typ, err)
 			}
 			row = append(row, v)
 			continue
@@ -251,7 +251,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 			v, err = plpgsqlAssignCoerce(v, typ, 0, "array subscript", ctx)
 		}
 		if err != nil {
-			return NullDatum, frame.assignError(ctx, e, err)
+			return NullDatum, frame.assignError(ctx, e, typ, err)
 		}
 		row = append(row, v)
 	}
@@ -260,7 +260,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 		v, err = plpgsqlAssignCoerce(v, part.Type, 0, "field "+name, ctx)
 	}
 	if err != nil {
-		return NullDatum, frame.assignError(ctx, s.Value, err)
+		return NullDatum, frame.assignError(ctx, s.Value, part.Type, err)
 	}
 	row[1] = v
 	out, err := evalExpr(part.Store, row, ctx)

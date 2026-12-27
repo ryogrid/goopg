@@ -1,0 +1,376 @@
+-- The table functions of json and jsonb, in FROM and in select lists.
+create table j(id int, a json, b jsonb);
+CREATE TABLE
+insert into j values (1, '{"k": 1, "k": [1,  2], "z":null, "e":"x\ty\u00e9"}', '{"k": 1, "k": [1,  2], "z":null, "e":"x\ty\u00e9"}'), (2, '[1, "a", null, {"q":  [ ]}]', '[1, "a", null, {"q":  [ ]}]'), (3, null, null), (4, '{}', '[]');
+INSERT 0 4
+select * from json_each('{"a":1, "b" : {"c": 2}}');
+ key |  value   
+-----+----------
+ a   | 1
+ b   | {"c": 2}
+(2 rows)
+
+select * from json_each('{"a":"1", "b" : null}') x;
+ key | value 
+-----+-------
+ a   | "1"
+ b   | null
+(2 rows)
+
+select x, x.key, value from json_each('{"a":"1", "b" : null}') x;
+      x      | key | value 
+-------------+-----+-------
+ (a,"""1""") | a   | "1"
+ (b,null)    | b   | null
+(2 rows)
+
+select * from json_each_text('{"a":"1", "b" : null}') as x(k, v);
+ k | v 
+---+---
+ a | 1
+ b | 
+(2 rows)
+
+select * from jsonb_each('{"a":"1", "b" : null}') with ordinality;
+ key | value | ordinality 
+-----+-------+------------
+ a   | "1"   |          1
+ b   | null  |          2
+(2 rows)
+
+select * from jsonb_each_text('{"a":"1", "b" : null}') with ordinality as t(a,b,c);
+ a | b | c 
+---+---+---
+ a | 1 | 1
+ b |   | 2
+(2 rows)
+
+select id, e.* from j, json_each(a) e where id in (1,3) order by id;
+ id | key |    value     
+----+-----+--------------
+  1 | k   | 1
+  1 | k   | [1,  2]
+  1 | z   | null
+  1 | e   | "x\ty\u00e9"
+(4 rows)
+
+select id, e.* from j, jsonb_each(b) e where id in (1,3) order by id;
+ id | key |  value  
+----+-----+---------
+  1 | e   | "x\tyé"
+  1 | k   | [1, 2]
+  1 | z   | null
+(3 rows)
+
+select id, e.* from j left join lateral jsonb_each_text(b) e on true where id in (1,3) order by id;
+ id | key |   value    
+----+-----+------------
+  1 | e   | x       yé
+  1 | k   | [1, 2]
+  1 | z   | 
+  3 |     | 
+(4 rows)
+
+select id, e from j, json_array_elements(a) e where id = 2;
+ id |      e      
+----+-------------
+  2 | 1
+  2 | "a"
+  2 | null
+  2 | {"q":  [ ]}
+(4 rows)
+
+select id, value from j, jsonb_array_elements(b) where id = 2;
+ id |   value   
+----+-----------
+  2 | 1
+  2 | "a"
+  2 | null
+  2 | {"q": []}
+(4 rows)
+
+select id, e, e is null from j, jsonb_array_elements_text(b) e where id = 2;
+ id |     e     | ?column? 
+----+-----------+----------
+  2 | 1         | f
+  2 | a         | f
+  2 |           | t
+  2 | {"q": []} | f
+(4 rows)
+
+select id, e.value from j, json_array_elements_text(a) as e where id = 2;
+ id |    value    
+----+-------------
+  2 | 1
+  2 | a
+  2 | 
+  2 | {"q":  [ ]}
+(4 rows)
+
+select id, k from j, json_object_keys(a) k where id = 1;
+ id | k 
+----+---
+  1 | k
+  1 | k
+  1 | z
+  1 | e
+(4 rows)
+
+select id, k from j, jsonb_object_keys(b) k where id = 1;
+ id | k 
+----+---
+  1 | e
+  1 | k
+  1 | z
+(3 rows)
+
+select * from jsonb_object_keys('{"b":1, "aa":2, "a":3}');
+ jsonb_object_keys 
+-------------------
+ a
+ b
+ aa
+(3 rows)
+
+select json_each('{"a":1, "b" : {"c": 2}}');
+    json_each     
+------------------
+ (a,1)
+ (b,"{""c"": 2}")
+(2 rows)
+
+select jsonb_each_text('{"a":1, "b" : {"c": 2}}');
+ jsonb_each_text  
+------------------
+ (a,1)
+ (b,"{""c"": 2}")
+(2 rows)
+
+select (jsonb_each_text('{"a":1, "b" : {"c": 2}}')).*;
+ key |  value   
+-----+----------
+ a   | 1
+ b   | {"c": 2}
+(2 rows)
+
+select (jsonb_each('{"a":1, "b" : {"c": 2}}')).value;
+  value   
+----------
+ 1
+ {"c": 2}
+(2 rows)
+
+select jsonb_array_elements('[1,2]'), json_object_keys('{"a":1}');
+ jsonb_array_elements | json_object_keys 
+----------------------+------------------
+ 1                    | a
+ 2                    | 
+(2 rows)
+
+select jsonb_array_elements('[1,2]')::text || 'x';
+ ?column? 
+----------
+ 1x
+ 2x
+(2 rows)
+
+select id, jsonb_array_elements(b) from j where id in (2,4);
+ id | jsonb_array_elements 
+----+----------------------
+  2 | 1
+  2 | "a"
+  2 | null
+  2 | {"q": []}
+(4 rows)
+
+select sum(v::int) from jsonb_array_elements_text('[1,2,3]') v;
+ sum 
+-----
+   6
+(1 row)
+
+select id from j where exists (select 1 from jsonb_each_text(b) where value = '1') and id = 1;
+ id 
+----
+(0 rows)
+
+select array(select jsonb_array_elements_text('["a","b"]'));
+ array 
+-------
+ {a,b}
+(1 row)
+
+select * from json_each('[1]');
+ERROR:  cannot deconstruct an array as an object
+select * from json_each('1');
+ERROR:  cannot deconstruct a scalar
+select * from json_each_text('[1]');
+ERROR:  cannot deconstruct an array as an object
+select * from jsonb_each('[1]');
+ERROR:  cannot call jsonb_each on a non-object
+select * from jsonb_each_text('1');
+ERROR:  cannot call jsonb_each_text on a non-object
+select * from json_array_elements('{"a":1}');
+ERROR:  cannot call json_array_elements on a non-array
+select * from json_array_elements_text('1');
+ERROR:  cannot call json_array_elements_text on a scalar
+select * from jsonb_array_elements('{"a":1}');
+ERROR:  cannot extract elements from an object
+select * from jsonb_array_elements('1');
+ERROR:  cannot extract elements from a scalar
+select * from json_object_keys('[1]');
+ERROR:  cannot call json_object_keys on an array
+select * from jsonb_object_keys('"a"');
+ERROR:  cannot call jsonb_object_keys on a scalar
+select * from json_each('{');
+ERROR:  invalid input syntax for type json
+LINE 1: select * from json_each('{');
+                                ^
+DETAIL:  The input string ended unexpectedly.
+CONTEXT:  JSON data, line 1: {
+select * from json_each('{"a":"\ud800"}');
+ERROR:  invalid input syntax for type json
+DETAIL:  Unicode low surrogate must follow a high surrogate.
+CONTEXT:  JSON data, line 1: {"a":"\ud800"...
+select * from json_each(1);
+ERROR:  function json_each(integer) does not exist
+LINE 1: select * from json_each(1);
+                      ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select * from jsonb_each('{}'::json);
+ERROR:  function jsonb_each(json) does not exist
+LINE 1: select * from jsonb_each('{}'::json);
+                      ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select * from json_each();
+ERROR:  function json_each() does not exist
+LINE 1: select * from json_each();
+                      ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select * from jsonb_array_elements(null);
+ value 
+-------
+(0 rows)
+
+select * from jsonb_array_elements('[1]') as x(a, b);
+ERROR:  table "x" has 1 columns available but 2 columns specified
+select * from rows from (jsonb_array_elements('[1,2]'), json_each('{"a":1}')) as z(a,b,c);
+ a | b | c 
+---+---+---
+ 1 | a | 1
+ 2 |   | 
+(2 rows)
+
+select * from pg_catalog.jsonb_each('{"a":1}');
+ key | value 
+-----+-------
+ a   | 1
+(1 row)
+
+explain (verbose) select * from j, jsonb_each(b) e;
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Nested Loop  (cost=0.00..1718.50 rows=85000 width=132)
+   Output: j.id, j.a, j.b, e.key, e.value
+   ->  Seq Scan on public.j  (cost=0.00..18.50 rows=850 width=68)
+         Output: j.id, j.a, j.b
+   ->  Function Scan on pg_catalog.jsonb_each e  (cost=0.00..1.00 rows=100 width=64)
+         Output: e.key, e.value
+         Function Call: jsonb_each(j.b)
+(7 rows)
+
+explain (verbose) select * from jsonb_array_elements('[1]') e;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Function Scan on pg_catalog.jsonb_array_elements e  (cost=0.00..1.00 rows=100 width=32)
+   Output: value
+   Function Call: jsonb_array_elements('[1]'::jsonb)
+(3 rows)
+
+explain (costs off) select jsonb_array_elements(b) from j;
+     QUERY PLAN      
+---------------------
+ ProjectSet
+   ->  Seq Scan on j
+(2 rows)
+
+create table jt as select * from json_each('{"a":1}'); \d jt
+SELECT 1
+               Table "public.jt"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ key    | text |           |          | 
+ value  | json |           |          | 
+
+create function fj(j jsonb) returns setof text language sql as 'select key from jsonb_each(j)'; select * from fj('{"a":1}');
+CREATE FUNCTION
+ fj 
+----
+ a
+(1 row)
+
+do $$ declare r record; begin for r in select * from jsonb_each('{"a":1}') loop raise notice '% %', r.key, r.value; end loop; end $$;
+NOTICE:  a 1
+DO
+prepare p as select * from jsonb_each($1); execute p('{"a":1}');
+PREPARE
+ key | value 
+-----+-------
+ a   | 1
+(1 row)
+
+create table j2(id int, a json, b jsonb);
+CREATE TABLE
+create function uf(j jsonb) returns setof int language plpgsql immutable as 'begin return next 1; end';
+CREATE FUNCTION
+explain select * from j2, uf(b) e;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Nested Loop  (cost=0.25..17018.75 rows=850000 width=72)
+   ->  Seq Scan on j2  (cost=0.00..18.50 rows=850 width=68)
+   ->  Function Scan on uf e  (cost=0.25..10.25 rows=1000 width=4)
+(3 rows)
+
+explain select * from j2, generate_series(1,id) e;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Nested Loop  (cost=0.00..17018.50 rows=850000 width=72)
+   ->  Seq Scan on j2  (cost=0.00..18.50 rows=850 width=68)
+   ->  Function Scan on generate_series e  (cost=0.00..10.00 rows=1000 width=4)
+(3 rows)
+
+explain select * from j2, jsonb_each(b) e;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Nested Loop  (cost=0.00..1718.50 rows=85000 width=132)
+   ->  Seq Scan on j2  (cost=0.00..18.50 rows=850 width=68)
+   ->  Function Scan on jsonb_each e  (cost=0.00..1.00 rows=100 width=64)
+(3 rows)
+
+explain select * from j2, uf('1') e where e < id;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Nested Loop  (cost=0.25..12780.88 rows=283333 width=72)
+   Join Filter: (e.e < j2.id)
+   ->  Function Scan on uf e  (cost=0.25..10.25 rows=1000 width=4)
+   ->  Materialize  (cost=0.00..22.75 rows=850 width=68)
+         ->  Seq Scan on j2  (cost=0.00..18.50 rows=850 width=68)
+(5 rows)
+
+explain select * from j2 left join lateral jsonb_each(b) e on true;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Nested Loop Left Join  (cost=0.00..1718.50 rows=85000 width=132)
+   ->  Seq Scan on j2  (cost=0.00..18.50 rows=850 width=68)
+   ->  Function Scan on jsonb_each e  (cost=0.00..1.00 rows=100 width=64)
+(3 rows)
+
+create view jv as select id, e.key, v from j, jsonb_each(b) e, json_array_elements('[1]') v; select * from jv where id = 1;
+CREATE VIEW
+ id | key | v 
+----+-----+---
+  1 | e   | 1
+  1 | k   | 1
+  1 | z   | 1
+(3 rows)
+

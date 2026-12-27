@@ -143,6 +143,9 @@ func evalTextSearchFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *
 	if isTextSearchQueryFunc(name) {
 		return callTextSearchQueryFunc(ctx, name, x, args)
 	}
+	if name == "ts_lexize" {
+		return tsLexize(ctx, args, x)
+	}
 	if name == "to_tsvector" {
 		if t := optimizer.ExprType(x.Args[len(args)-1]); t.Name == "json" || t.Name == "jsonb" {
 			return NullDatum, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "to_tsvector of " + t.Name + " is not supported"}
@@ -210,6 +213,29 @@ func evalTextSearchFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *
 		}
 		return result(v.Filter(weights))
 	}
+}
+
+func tsLexize(ctx *Context, args []Datum, x *optimizer.FuncCall) (Datum, error) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return NullDatum, &ExecError{Code: "XX000", Message: "text search needs a catalog"}
+	}
+	oid := args[0]
+	if oid.Kind != KindInt { // an unknown literal
+		var err error
+		if oid, err = textSearchIn(ctx, "regdictionary", oid.StringValue(), x.Args[0].Pos()); err != nil {
+			return NullDatum, err
+		}
+	}
+	dict, err := textSearchDictionary(im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), uint32(oid.Int))
+	if err != nil {
+		return NullDatum, err
+	}
+	words, known := dict.Lexize(args[1].StringValue())
+	if !known {
+		return NullDatum, nil
+	}
+	return NewStringDatum(formatTextArray(words)), nil
 }
 
 // firstByte is a value of type "char".

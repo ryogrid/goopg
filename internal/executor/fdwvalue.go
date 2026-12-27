@@ -399,8 +399,9 @@ func newForeignRowInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 
 func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
 	col := &in.cols[i]
-	if text := d.StringValue(); d.Kind == KindString && col.Type.IsArray && (strings.HasPrefix(text, "[") || strings.HasPrefix(text, "{{")) {
-		// The tuple format has no place for more dimensions or other bounds.
+	if text := d.StringValue(); d.Kind == KindString && col.Type.IsArray && (!strings.HasPrefix(text, "{") || strings.HasPrefix(text, "{{")) {
+		// The tuple format has no place for more dimensions or other bounds. What has no
+		// brace at all is an error of array_in.
 		return evalCast(d, col.Type.Name+"[]", 0, in.ctx)
 	}
 	cols, row := in.cols[i:i+1], Row{d}
