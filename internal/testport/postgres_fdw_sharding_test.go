@@ -14,7 +14,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // TestPort_PostgresFdwSharding runs testdata/fdwsharding/steps.sql, a table
@@ -38,6 +40,12 @@ func TestPort_PostgresFdwSharding(t *testing.T) {
 // triggers and errors, and partitions that come and go.
 func TestPort_PostgresFdwShardingPlacement(t *testing.T) {
 	compareFdwSharding(t, "placement.sql", "placement_", "GOOPG_FDW_PLACEMENT_OUT")
+}
+
+// TestPort_PostgresFdwShardingSingle does the same with single.sql: what is sent if
+// one member of a partitioned table or a UNION ALL is left.
+func TestPort_PostgresFdwShardingSingle(t *testing.T) {
+	compareFdwSharding(t, "single.sql", "single_", "GOOPG_FDW_SINGLE_OUT")
 }
 
 // compareFdwSharding runs a script of testdata/fdwsharding. The lists of
@@ -198,6 +206,7 @@ type pgProxy struct {
 	mu       sync.Mutex
 	received []string
 	conns    map[net.Conn]bool
+	clients  map[*pgProxyClient]bool // those that requests reads
 	breakAt  string // the connection breaks at a statement that begins so
 	answered bool   // but the server gets it
 	bytes    int64  // with answered: that much of the reply arrives
@@ -210,7 +219,7 @@ func startPGProxy(t *testing.T, target string) *pgProxy {
 		t.Fatal(err)
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	p := &pgProxy{port: port, target: target, ln: ln, conns: map[net.Conn]bool{}}
+	p := &pgProxy{port: port, target: target, ln: ln, conns: map[net.Conn]bool{}, clients: map[*pgProxyClient]bool{}}
 	go p.serve()
 	t.Cleanup(func() {
 		ln.Close()
@@ -272,7 +281,15 @@ func (p *pgProxy) serve() {
 			end()
 		}()
 		go func() {
-			if err := p.requests(client, server, &silent); err != errReplyLost {
+			from := &pgProxyClient{conn: client.(*net.TCPConn), p: p}
+			p.mu.Lock()
+			p.clients[from] = true
+			p.mu.Unlock()
+			err := p.requests(from, server, &silent)
+			p.mu.Lock()
+			delete(p.clients, from)
+			p.mu.Unlock()
+			if err != errReplyLost {
 				end()
 			}
 		}()
@@ -288,10 +305,73 @@ func (p *pgProxy) cut() {
 	}
 }
 
-// take returns what has arrived since the last call.
+// pgProxyClient reads from a client in a way that shows, with p.mu held, whether all
+// that the client has sent is in p.received.
+type pgProxyClient struct {
+	conn *net.TCPConn
+	p    *pgProxy
+	busy bool // with something that was read
+}
+
+func (c *pgProxyClient) Read(b []byte) (n int, err error) {
+	raw, err := c.conn.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var readErr error
+	if err := raw.Read(func(fd uintptr) bool {
+		c.p.mu.Lock()
+		defer c.p.mu.Unlock()
+		for {
+			if n, readErr = syscall.Read(int(fd), b); readErr != syscall.EINTR {
+				break
+			}
+		}
+		c.busy = n > 0
+		return readErr != syscall.EAGAIN
+	}); err != nil {
+		return 0, err
+	}
+	if readErr != nil {
+		return 0, readErr
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// unread reports that something the client has sent is not recorded yet.
+func (c *pgProxyClient) unread() bool {
+	raw, err := c.conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	waiting := false
+	_ = raw.Control(func(fd uintptr) {
+		n, _, err := syscall.Recvfrom(int(fd), make([]byte, 1), syscall.MSG_PEEK)
+		waiting = err == nil && n > 0 || err == syscall.EINTR
+	})
+	return waiting || c.busy
+}
+
+// take returns what the clients have sent since the last call. The coordinator can
+// answer while a statement for another shard is still on its way through the proxy.
 func (p *pgProxy) take() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
+		settled := true
+		for c := range p.clients {
+			settled = settled && !c.unread()
+		}
+		if settled {
+			break
+		}
+		p.mu.Unlock()
+		time.Sleep(time.Millisecond)
+		p.mu.Lock()
+	}
 	r := p.received
 	p.received = nil
 	return r
@@ -322,7 +402,7 @@ func (p *pgProxy) losesAll() bool {
 var errReplyLost = errors.New("the reply is lost")
 
 // requests copies the messages of a client.
-func (p *pgProxy) requests(client, server net.Conn, silent *atomic.Bool) error {
+func (p *pgProxy) requests(client io.Reader, server net.Conn, silent *atomic.Bool) error {
 	head := make([]byte, 5)
 	read := func(typed bool) (typ byte, body []byte, err error) {
 		h := head[1:]
@@ -432,3 +512,51 @@ func describePGRequest(typ byte, body []byte) string {
 }
 
 func oneLine(s string) string { return strings.ReplaceAll(s, "\n", " ") }
+
+// TestPGProxyTake checks that take waits for what a client has sent.
+func TestPGProxyTake(t *testing.T) {
+	server, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go func() {
+		for {
+			c, err := server.Accept()
+			if err != nil {
+				return
+			}
+			go io.Copy(io.Discard, c)
+		}
+	}()
+	p := startPGProxy(t, server.Addr().String())
+	c, err := net.Dial("tcp", "127.0.0.1:"+p.port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte{0, 0, 0, 8, 0, 3, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	for begin := time.Now(); ; time.Sleep(time.Millisecond) { // until the proxy has accepted it
+		p.mu.Lock()
+		n := len(p.clients)
+		p.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Since(begin) > 10*time.Second {
+			t.Fatal("not accepted")
+		}
+	}
+	for i := range 2000 {
+		sql := fmt.Sprintf("SELECT %d", i)
+		m := binary.BigEndian.AppendUint32([]byte{'Q'}, uint32(len(sql)+5))
+		if _, err := c.Write(append(append(m, sql...), 0)); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.take(); len(got) != 1 || got[0] != sql {
+			t.Fatalf("%s: %q", sql, got)
+		}
+	}
+}

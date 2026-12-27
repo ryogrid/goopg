@@ -3596,6 +3596,10 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		if errors.As(planErr, &pe) {
 			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 		}
+		var ee *executor.ExecError // of a foreign-data wrapper
+		if errors.As(planErr, &ee) {
+			return ee
+		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}

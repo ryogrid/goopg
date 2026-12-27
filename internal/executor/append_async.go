@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"reflect"
@@ -256,16 +257,12 @@ func (a *asyncAppendOp) Open(ctx *Context) error {
 		m.pruned = a.pruning.excludes(m.table)
 		if m.areq != nil && !m.pruned {
 			if err := m.op.Open(ctx); err != nil {
-				return err
+				return cmp.Or(a.membersBegun(i), err)
 			}
 		}
 	}
-	for _, m := range a.members {
-		if m.areq != nil && !m.pruned && m.areq.state != nil {
-			if err := m.areq.state.Begun(); err != nil {
-				return err
-			}
-		}
+	if err := a.membersBegun(len(a.members)); err != nil {
+		return err
 	}
 	for _, m := range a.members {
 		if m.areq != nil {
@@ -276,6 +273,19 @@ func (a *asyncAppendOp) Open(ctx *Context) error {
 	clear(a.results)
 	a.results = a.results[:0]
 	clear(a.needRequest)
+	return nil
+}
+
+// membersBegun waits for what the scans of the first n members have begun. Their errors
+// come before one of a later member.
+func (a *asyncAppendOp) membersBegun(n int) error {
+	for _, m := range a.members[:n] {
+		if m.areq != nil && !m.pruned && m.areq.state != nil {
+			if err := m.areq.state.Begun(); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
