@@ -129,6 +129,34 @@ func columnEquality(e parser.Expr) (*parser.ColumnRef, *parser.ColumnRef, bool) 
 	return l, r, lok && rok
 }
 
+// noEquivalence says that `l = r` is an operator that CREATE OPERATOR made and that is
+// in no btree family (op_mergejoinable). Values that it calls equal can be in
+// different groups, and it says nothing about other equalities or a unique index.
+func noEquivalence(cat catalog.Catalog, l, r Expr) bool {
+	if !catalog.UserOperatorNamed(cat, "=") {
+		return false
+	}
+	res, _ := ResolveOperator(cat, 0, parser.OperatorName{Name: "="}, []Expr{l, r})
+	return res != nil && !res.Builtin && (res.Call == nil || !res.Call.Merges)
+}
+
+// ownEquality is noEquivalence for two types, of which one can be unknown.
+func ownEquality(cat catalog.Catalog, a, b string) bool {
+	if cat == nil || !catalog.UserOperatorNamed(cat, "=") {
+		return false
+	}
+	return a == "" || b == "" || noEquivalence(cat, &ColumnRef{Type: catalog.Type{Name: a}}, &ColumnRef{Type: catalog.Type{Name: b}})
+}
+
+// ownEqualityTo is ownEquality for a column of type a and a value.
+func ownEqualityTo(cat catalog.Catalog, a string, value parser.Expr) bool {
+	b := a // a literal takes the type of the column
+	if c, ok := value.(*parser.CastExpr); ok {
+		b = normalizePushTypeName(c.Type.Name)
+	}
+	return ownEquality(cat, a, b)
+}
+
 // pushQualConst admits a literal, optionally under a cast.
 func pushQualConst(e parser.Expr) bool {
 	switch x := e.(type) {

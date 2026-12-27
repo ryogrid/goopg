@@ -150,8 +150,9 @@ func columnValues(s *parser.SelectStmt, where []parser.Expr, items []*qualItem, 
 	for _, c := range conds {
 		if col, value, ok := columnIsValue(c); ok {
 			if at, ok := resolveQualColumn(col, items); ok {
-				if _, known := values[at]; !known {
-					values[at] = columnValue{value, items[at.item].typeOf(at.column, cat)}
+				sig := items[at.item].typeOf(at.column, cat)
+				if _, known := values[at]; !known && !ownEqualityTo(cat, sig, value) {
+					values[at] = columnValue{value, sig}
 				}
 			}
 		}
@@ -165,7 +166,7 @@ func columnValues(s *parser.SelectStmt, where []parser.Expr, items []*qualItem, 
 			}
 			l, okL := resolveQualColumn(a, items)
 			r, okR := resolveQualColumn(b, items)
-			if !okL || !okR {
+			if !okL || !okR || ownEquality(cat, items[l.item].typeOf(l.column, cat), items[r.item].typeOf(r.column, cat)) {
 				continue
 			}
 			vl, knownL := values[l]

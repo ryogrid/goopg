@@ -79,6 +79,7 @@ func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses 
 		return r
 	}
 	mergeCols := !fromHasOuterJoin(s)
+	own := catalog.UserOperatorNamed(ctx.cat, "=")
 	var constants []int
 	pin := func(member, value parser.Expr) {
 		if !parserPseudoConstant(value) || !parserPseudoConstant(member) {
@@ -110,6 +111,15 @@ func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses 
 			b, ok := e.(*parser.BinaryOp)
 			if !ok || b.Op != parser.OpEq {
 				continue
+			}
+			if own {
+				l, r := resolve(b.Left), resolve(b.Right)
+				if l == nil || r == nil {
+					continue
+				}
+				if noEquivalence(ctx.cat, l, r) {
+					continue
+				}
 			}
 			var l, r *ColumnRef
 			if pc, ok := b.Left.(*parser.ColumnRef); ok {
