@@ -89,11 +89,21 @@ func (a argTyper) expr(e Expr) uint32 {
 		return x.RowTypeOID
 	case *SubqueryExpr:
 		if !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
-			return a.named(x.Plan.Output()[0].Type)
+			out := x.Plan.Output()[0]
+			if out.Domain.Type != 0 {
+				return out.Domain.Type
+			}
+			return a.named(out.Type)
 		}
 		if x.Plan != nil && len(x.Plan.Output()) > 1 {
 			return parsefunc.RecordOID // compared with a row, column by column
 		}
+	case *ArraySubqueryExpr:
+		d := x.Plan.Output()[0].Domain
+		if d.Type != 0 && d.Elem == 0 && !x.Plan.Output()[0].Type.IsArray {
+			return a.c.Type(d.Type).Array
+		}
+		return d.Type
 	case *UnaryOp:
 		switch x.Op {
 		case parser.OpUnaryNeg:
@@ -117,6 +127,9 @@ func (a argTyper) expr(e Expr) uint32 {
 	case *CaseExpr:
 		if x.PlaceHolder {
 			return a.typeOf(x.Whens[0].Then)
+		}
+		if l, _, ok := UserNullIf(x); ok {
+			return a.typeOf(l)
 		}
 		rest := make([]Expr, 0, len(x.Whens)+1)
 		if x.Else != nil {

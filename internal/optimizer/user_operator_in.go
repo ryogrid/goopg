@@ -173,7 +173,8 @@ func userOperatorSublink(cat catalog.Catalog, x *parser.InExpr, l Expr, inner No
 	if _, row := x.Operand.(*parser.RowExpr); cat == nil || row || len(columns) != 1 || name == "" || !calledForItems(x) && !catalog.UserOperatorNamed(cat, name) {
 		return nil, false, nil
 	}
-	column := &OuterColumnRef{Level: 1, Name: columns[0].Name, Type: columns[0].Type}
+	column := &OuterColumnRef{Level: 1, Name: columns[0].Name, Type: columns[0].Type,
+		DomainTypeOID: columns[0].Domain.Type, DomainElemOID: columns[0].Domain.Elem}
 	r, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: name}, []Expr{l, column})
 	if r == nil || r.Builtin {
 		return nil, false, nil

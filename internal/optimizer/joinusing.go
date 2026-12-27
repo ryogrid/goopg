@@ -150,7 +150,7 @@ func addUsingAlias(j parser.JoinExpr, using []string, ctx *resolveContext) error
 		if err != nil {
 			return err
 		}
-		u.table.Columns = append(u.table.Columns, catalog.Column{Name: name, Type: exprType(e)})
+		u.table.Columns = append(u.table.Columns, catalog.Column{Name: name, Type: exprType(e), Domain: domainOf(ctx.cat, e)})
 		u.cols = append(u.cols, shiftMergedColumn(e, -first.offset, 0))
 	}
 	first.usingAs = append(slices.Clip(first.usingAs), u)

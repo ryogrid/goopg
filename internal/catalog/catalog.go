@@ -488,6 +488,9 @@ type Column struct {
 	// Used for DROP DOMAIN dependency tracking. Empty when the type was not a domain.
 	// M0097-0023.
 	DeclaredTypeName string
+	// Domain is what DeclaredTypeName says of a stored column for the output column
+	// of a query. Only the planner sets it.
+	Domain DomainOIDs `json:"-"`
 	// Storage is the column storage type: "plain", "main", "external", "extended".
 	// Empty means the default for the column's type.
 	Storage string
@@ -23726,6 +23729,16 @@ func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 		return d, true
 	}
 	return nil, false
+}
+
+// DomainOIDs is a type that is a domain, or that is an array of the domain Elem.
+type DomainOIDs struct{ Type, Elem uint32 }
+
+// HasDomains reports whether there is any domain.
+func (c *InMemory) HasDomains() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.domains) > 0
 }
 
 // AllDomains returns a snapshot slice of every registered domain. Used by

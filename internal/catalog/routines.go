@@ -1432,24 +1432,32 @@ func compositeColumnType(cat Catalog, colType string) Type {
 	}
 	name = strings.ReplaceAll(strings.TrimSpace(name), " . ", ".")
 	if im := BaseInMemory(cat); im != nil {
-		if d, ok := im.LookupDomain(name, databaseOf(cat)); ok {
+		if d, ok := im.LookupDomain(name, DatabaseOf(cat)); ok {
 			t.Name = im.DomainReference(d)
 			return t
 		}
 		schema, rel, _ := strings.Cut(name, ".")
-		if im.UserTypeOID(t.Name, databaseOf(cat)) != 0 {
+		if im.UserTypeOID(t.Name, DatabaseOf(cat)) != 0 {
 			return t
 		}
-		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}, databaseOf(cat)); ok {
+		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}, DatabaseOf(cat)); ok {
 			t.RowTypeOID = tbl.RowTypeOID
 		}
 	}
 	return t
 }
 
-func databaseOf(cat Catalog) uint32 {
-	if sp, ok := cat.(*SearchPathCatalog); ok {
-		return NamespaceDBOid(sp.DBOid)
+// DatabaseOf is the database of the session of cat.
+func DatabaseOf(cat Catalog) uint32 {
+	for cat != nil {
+		if sp, ok := cat.(*SearchPathCatalog); ok {
+			return NamespaceDBOid(sp.DBOid)
+		}
+		u, ok := cat.(interface{ Unwrap() Catalog })
+		if !ok {
+			break
+		}
+		cat = u.Unwrap()
 	}
 	return DefaultDBOid
 }
@@ -1457,7 +1465,7 @@ func databaseOf(cat Catalog) uint32 {
 // DomainBase is the type under t if t is a domain, else t.
 func DomainBase(cat Catalog, t Type) Type {
 	if im := BaseInMemory(cat); im != nil && !t.IsArray {
-		if base, ok := im.DomainBaseType(t.Name, databaseOf(cat)); ok {
+		if base, ok := im.DomainBaseType(t.Name, DatabaseOf(cat)); ok {
 			return base
 		}
 	}

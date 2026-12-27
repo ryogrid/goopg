@@ -43,6 +43,7 @@ func valueWindowFunc(cat catalog.Catalog, pos int, name string, args []Expr) (w 
 			return w, err
 		}
 	}
+	w.domain = domainOIDs(c, fn.Result)
 	if t := c.GetBaseType(fn.Result); c.TypeOID(w.Type) != t {
 		w.Type = catalog.Type{Name: c.GoopgTypeName(t)}
 	}

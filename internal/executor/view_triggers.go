@@ -118,21 +118,19 @@ func (o *deleteOp) deleteViewRow(row, from Row) error {
 	return o.appendDeleteRetRowWithUsing(row, from)
 }
 
-// declaredTypeOfOrigin is the domain that a column of a new view is of, because
-// it shows a column of that domain.
-func declaredTypeOfOrigin(ctx *Context, sc optimizer.SchemaColumn) string {
+// declaredDomain is the Column.DeclaredTypeName of a column made from the result column
+// sc, "" if that is not of a domain.
+func declaredDomain(ctx *Context, sc optimizer.SchemaColumn) string {
 	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok || sc.OrigTable == 0 || sc.OrigCol <= 0 {
+	if !ok || sc.Domain.Type == 0 {
 		return ""
 	}
-	tbl, ok := im.LookupTableByOID(sc.OrigTable, ctxSeqDBOid(ctx))
-	if !ok {
-		return ""
+	oid := sc.Domain.Type
+	if sc.Domain.Elem != 0 {
+		oid = sc.Domain.Elem // IsArray of the type says the rest
 	}
-	for i := range tbl.Columns {
-		if int16(tbl.Columns[i].Ordinal)+1 == sc.OrigCol {
-			return tbl.Columns[i].DeclaredTypeName
-		}
+	if d, ok := im.LookupDomainByOID(oid); ok {
+		return im.DomainReference(d)
 	}
 	return ""
 }

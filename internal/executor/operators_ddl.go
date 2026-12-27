@@ -6427,13 +6427,22 @@ func resultColumnType(t catalog.Type) catalog.Type {
 // declareResultDomains gives the columns made from a result that are of a domain its
 // base type, as columns declared with one have it, and those of a table's row type
 // the OID of that type.
-func (o *ddlOp) declareResultDomains(cols []catalog.Column) {
+func (o *ddlOp) declareResultDomains(cols []catalog.Column, result optimizer.Schema) {
 	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
 		return
 	}
 	for i := range cols {
 		c := &cols[i]
+		if i < len(result) {
+			c.DeclaredTypeName = declaredDomain(o.ctx, result[i])
+		}
+		if c.DeclaredTypeName != "" {
+			if base, ok := im.DomainBaseType(c.DeclaredTypeName, o.ctx.CurrentDatabaseOid); ok {
+				c.Type = domainColumnType(c.Type, base)
+			}
+			continue
+		}
 		if isBuiltinTypeName(c.Type.Name) {
 			continue
 		}
@@ -6562,7 +6571,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			Name: colName, Type: catalog.Type{Name: typeName, Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, outSchema)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}
@@ -7481,7 +7490,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
-			cols[i] = catalog.Column{Name: name, Type: typ, DeclaredTypeName: declaredTypeOfOrigin(o.ctx, sc)}
+			cols[i] = catalog.Column{Name: name, Type: typ}
 		}
 	} else {
 		// Fallback: use target list when planning fails (0A000 cases or cycles).
@@ -7518,7 +7527,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			return err
 		}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, planSchema)
 	if err := checkAttributeNamesTypes(cols, true); err != nil {
 		if replaced != nil && err.(*ExecError).Code == "42701" { // ATExecAddColumn
 			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
@@ -20469,7 +20478,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		}
 		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, schema)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}
