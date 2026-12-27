@@ -169,8 +169,9 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-21 (done) `x = ANY (ARRAY(SELECT ...))` without outer references is sent with the array as a parameter, as by PostgreSQL; all rows were fetched
 - [x] S-22 (done) An async scan waited for the answers to DECLARE CURSOR and CLOSE, partition after partition (design 16 §10a)
 - [x] S-23 (done) The same for START TRANSACTION, one round trip for all servers; a dead cached connection is replaced when the answer is read
-- [ ] S-24 `x = ANY (ARRAY(SELECT ...))` with a text type (collation of the array), and with an array of arrays, is not sent; and `x = ANY (array)`
-  parses the array again for each row (1.6 s for 150000 rows and 54 elements)
+- [x] S-24 `x = ANY (ARRAY(SELECT ...))` is sent for text types, if the subquery has the default collation, and for an array of arrays; so is
+  `x = (SELECT min(x) ...)`. The elements of an array that is a parameter or the result of an InitPlan are parsed once, and nine or more are
+  looked up in a set, also for `<> ALL` (150000 rows and 54 elements: 1.6 s before, 0.08 s now, PostgreSQL 0.04 s)
 - [x] S-17 (done) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network. The last part: the EXPLAINs of remote estimates run on all servers at once (design 16 §10b); with 16 shards 4 ms away planning took 0.9 to 2 s, now 0.1 to 0.3 s
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
 - [x] S-14 (done) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; a shard chooses the joins of Q18 as PostgreSQL does with the same
@@ -490,6 +491,34 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P18-102 `enum = domain over the enum` is accepted, PostgreSQL has no operator for the two types (anyenum = anyenum wants one type)
 - [x] P18-103 (done) PL/pgSQL `EXECUTE` of a string with several statements ran only the first one and reported nothing: `EXECUTE 'create table a(i int); insert into a values (1)'` left the table empty. Test: script types/execute_several_statements. `RETURN QUERY EXECUTE` of several is refused (0A000), PostgreSQL returns the rows of all
 - [x] P18-104 (done) PL/pgSQL kept a text assigned to a variable of an array, json[b], uuid, inet, bytea, bit, time, geometric or text search type as it was written, instead of reading it with the input function. Test: script types/plpgsql_assign_input
+- [x] P17-182 (done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
+  Now as in PostgreSQL (`patternsel_common`, `match_pattern_prefix`): estimates of the prefix and the rest, also without statistics,
+  and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
+  rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
+  Test: script tables/pattern_index
+- [ ] P17-183 What is left of patterns: `starts_with` and `^@` have no estimate and use no index; the operators `~>=~`, `~<~` ... do not exist;
+  a regular expression that is not valid is not reported when no row is read; statistics of another collation than that of the
+  operator are used as they are;
+  with an index of a `*_pattern_ops` class PostgreSQL counts the histogram bounds without interpolation for the size of the index scan (198 rows, goopg 101; `ineq_histogram_selectivity`, operator not that of the statistics).
+- [ ] P17-184 An index-only scan of a partial index is not planned if the query names a column of the predicate only in a condition
+  that the predicate implies; a condition equal to the predicate gives a bitmap scan where PostgreSQL has an index-only scan
+- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns: the width of a scan counts all columns; a Result that returns nothing has rows=1
+  (0 in PostgreSQL); a Function Scan has no alias; no Batches of Partial and Finalize HashAggregate and of grouping sets; costs of
+  array_agg and `SELECT DISTINCT *`; `::text[]` of an InitPlan's varchar[] value; `Sort Key: a COLLATE "C"`; a CTE that only a
+  subquery reads is missing if the condition is false; the outer condition of a lateral left join is a Filter of the Subquery
+  Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL; the rescan of a function scan
+- [ ] P17-186 Parallel grouping with `enable_sort = off` and a small `work_mem` takes a disabled Sort, not a Partial HashAggregate
+- [ ] P18-131 `ORDER BY 1 COLLATE "C"` sorts by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
+- [ ] P18-132 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
+  operating system (`en_US.utf8`) do not exist
+- [ ] P18-133 After DROP SCHEMA public CASCADE and CREATE SCHEMA public new objects still get the namespace 2200, and aggregates survive
+- [ ] P18-134 `cannot use subquery in DEFAULT expression` has 42P17, in PostgreSQL 0A000; `CONSTRAINT name DEFAULT ...` in CREATE DOMAIN is a syntax
+  error; the context `SQL function "substring" during inlining` is missing; `pg_get_viewdef` gives the text as it was written
+  for a view with window functions
+- [x] P18-130 (done) `lower`, `upper`, `initcap`, ILIKE, `~` and the regexp functions ignored the collation of their arguments (COLLATE, the
+  column's, `C` of the catalogs): `lower('É' COLLATE "C")` was `é`. `initcap` began words at spaces only and joined them with one space.
+  Test: script types/collation_ctype. Left: the body of an SQL function does not get the collation of the call, and an unknown collation
+  name in an expression is not refused
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it. The same for an output that only an unread output of the subquery around it hands on.
 - [x] P18-112 (done) `(text_array || text_column) || text_array` took the first part for text: the array became one element of the result. `int_array || 2.5` said to be `int[]` is `numeric[]`.
@@ -515,6 +544,11 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-107 (done) Rows were lost without an error by a condition on the merged column of USING or NATURAL JOIN, written without a qualifier, when one side of the outer join is a subquery, VALUES, a WITH query or a function: `select k, id, w from a full join (select * from b) b using (k) where k > 1`. The reduction of outer joins knows the columns of tables only, so it took the column for that of the one table that has it and made FULL a LEFT join. A merged column belongs to neither side now. Test: scripts merged_columns (tables and foreign tables).
 - [x] P17-108 (done) Joins with semijoins that the search could not plan. The value that an IN body gives (`min`, `?column?`) was narrowed away when a join above the semijoin compares it ("join clause references binding column N"). A semijoin is made unique by one member of each equivalence class, and one clause of a class is checked also beside outer joins, as in PostgreSQL. A condition that reads no relation, in an inner join below an outer join, no longer ends the search. Tests: scripts sublink_value_above_joins, semijoin_unique_keys, gate_below_outer_join.
 - [x] P17-111 (done) Partitions and members of a UNION ALL on the inner side of a nested loop are read by index-only scans, and Memoize counts the distinct values over the whole parent. A correlated EXISTS is planned for its first row (`make_subplan`: just like a LIMIT 1), its conditions reach the relations of the body, and EXPLAIN names the outer side of a loop also when it is a partitioned table. Test: script partition_probes.
+- [x] P17-180 (done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
+  subquery again for each outer row. The rows are kept in a Materialize or a hash table, and the plan has its cost (`build_subplan`,
+  `cost_subplan`). Left: `EXPLAIN ANALYZE` counts one loop of the Materialize, since the values are read from it once if they fit
+- [x] P17-181 (done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
+  could name a column. Repeated labels of an enum are left to the change of the enum code (branch pfdw13-types)
 - [x] P17-118 (done) A partitioned table was only read in parallel by one worker with an approximate cost, and never joined in parallel. Its scan has partial paths now (Parallel Append, or Append with `enable_parallel_append` off, a setting that was ignored), with the costs of `cost_append`; a member with a cheaper serial path is run whole by one participant. Members with dropped, reordered or additional columns as well. Test: scripts parallel_append, parallel_append_layouts (tables), schema q of the random queries.
 - [x] P17-117 (done) ANALYZE put values wider than 1024 bytes into the most common values and the histogram, and chose the most common values with the number of distinct values of the sample instead of the estimate for the table. Test: script analyze_wide_values (tables).
 - [x] P17-116 (done) `join_collapse_limit` and `from_collapse_limit` were ignored. Left: `from_collapse_limit` has no effect on subqueries in a FROM list with commas that are flattened in the syntax tree. Test: script collapse_limits (tables).

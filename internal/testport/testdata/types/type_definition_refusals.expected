@@ -1,0 +1,68 @@
+create domain d1 as int4 not null default 3 default 3;
+ERROR:  multiple default expressions
+LINE 1: create domain d1 as int4 not null default 3 default 3;
+                                                    ^
+create domain d1 as int4 default 3 null not null default 4;
+ERROR:  conflicting NULL/NOT NULL constraints
+LINE 1: create domain d1 as int4 default 3 null not null default 4;
+                                                ^
+create domain d2 int4 constraint a check (value > 1) constraint a check (value > 2);
+ERROR:  constraint "a" for domain "d2" already exists
+create domain d2 int4 check (value > 1) constraint d2_check check (value > 2);
+ERROR:  constraint "d2_check" for domain "d2" already exists
+create domain d2 int4 constraint a not null constraint a check (value > 2);
+ERROR:  constraint "a" for domain "d2" already exists
+create domain d2 int4 constraint d2_not_null check (value > 2) constraint b check (value > 0) check (value > 1) check (value > 3);
+CREATE DOMAIN
+alter domain d2 add constraint b check (value > 5);
+ERROR:  constraint "b" for domain "d2" already exists
+alter domain d2 add constraint n check (value > 5);
+ALTER DOMAIN
+alter domain d2 set not null;
+ALTER DOMAIN
+select conname, contype from pg_constraint where contypid = 'd2'::regtype order by 1;
+   conname    | contype 
+--------------+---------
+ b            | c
+ d2_check     | c
+ d2_check1    | c
+ d2_not_null  | c
+ d2_not_null1 | n
+ n            | c
+(6 rows)
+
+create domain d2 int4 default 3 default 3;
+ERROR:  type "d2" already exists
+create type c1 as (a int, a int);
+ERROR:  column "a" specified more than once
+create type c1 as (a int, b text, a nosuch);
+ERROR:  column "a" specified more than once
+create type c1 as ("A" int, a int);
+CREATE TYPE
+create type c1 as (a int, a int);
+ERROR:  type "c1" already exists
+select typname from pg_type where typname in ('c1', 'd1', 'd2') order by 1;
+ typname 
+---------
+ c1
+ d2
+(2 rows)
+
+create domain d3 int constraint d3_not_null check (value > 2) not null;
+CREATE DOMAIN
+create domain d4 int default nosuch;
+ERROR:  cannot use column reference in DEFAULT expression
+LINE 1: create domain d4 int default nosuch;
+                                     ^
+create domain d4 int default (select 1);
+ERROR:  cannot use subquery in DEFAULT expression
+LINE 1: create domain d4 int default (select 1);
+                                     ^
+create domain d4 int default sum(1);
+ERROR:  aggregate functions are not allowed in DEFAULT expressions
+LINE 1: create domain d4 int default sum(1);
+                                     ^
+alter domain d2 set default value;
+ERROR:  cannot use column reference in DEFAULT expression
+alter domain d2 set default 7;
+ALTER DOMAIN

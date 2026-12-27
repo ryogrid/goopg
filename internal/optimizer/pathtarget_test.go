@@ -1218,6 +1218,9 @@ func slice3Q9Catalog(t *testing.T) catalog.Catalog {
 			if nd, ok := slice3Q9KeyNDistinct[cn]; ok {
 				colStats[i] = catalog.ColumnStats{NDistinct: nd}
 			}
+			if cn == "p_name" { // as many parts are green
+				colStats[i].MCV = []catalog.MCVEntry{{Value: "green", Frequency: 0.05}}
+			}
 		}
 		c.SetTableStats(tbl, &catalog.TableStats{RowCount: rows[name], Pages: int(rows[name] / 100), Analyzed: true, Columns: colStats})
 	}

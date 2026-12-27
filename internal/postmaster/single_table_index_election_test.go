@@ -8,10 +8,9 @@ import (
 // TestSingleTableIndexElectionIsCosted pins M0146-0060 against PG 18.3. The
 // single-table rule-based index producer used to replace the costed search's
 // Seq Scan with a heuristic Index Scan (cost 0.00..0.99) that never competed;
-// it now fires only for a LIKE prefix, the one restriction whose index path the
-// search does not build. The search builds the rest itself, including the two
-// keys it had relied on the rule for: a client bind parameter ($n) and an IN
-// list with a NULL element.
+// the search builds all paths itself, including the keys it had relied on the
+// rule for: a client bind parameter ($n), an IN list with a NULL element and the
+// prefix of a LIKE.
 func TestSingleTableIndexElectionIsCosted(t *testing.T) {
 	addr, _, stop := startCopyExecServer(t)
 	defer stop()
@@ -38,7 +37,7 @@ func TestSingleTableIndexElectionIsCosted(t *testing.T) {
 		{"EXPLAIN (COSTS OFF) SELECT * FROM agg_sort_order WHERE c2 < 100", "Seq Scan on agg_sort_order"},
 		{"EXPLAIN (COSTS OFF) EXECUTE s(5)", "Index Scan using acc_pkey on acc"},
 		{"EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE aid IN (7, NULL)", "Index Scan using acc_pkey on acc"},
-		{"EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE name LIKE 'name123%'", "Index Scan using acc_name on acc"},
+		{"EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE name LIKE 'name123%'", "Bitmap Heap Scan on acc"},
 	} {
 		got, e := allRowsQuery(t, conn, c.sql)
 		if e != "" || len(got) == 0 || !strings.Contains(got[0], c.want) {

@@ -35,7 +35,7 @@ func (o *fromRegexpSplitToTableOp) Open(ctx *Context) error {
 	if len(ctx.OuterRows) > 0 {
 		outerRow = ctx.OuterRows[len(ctx.OuterRows)-1]
 	}
-	vals, err := evalRegexpSplitToTable(outerRow, ctx, []optimizer.Expr{o.plan.StringExpr, o.plan.PatternExpr, o.plan.FlagsExpr})
+	vals, err := evalRegexpSplitToTable(outerRow, ctx, o.plan.Collation, []optimizer.Expr{o.plan.StringExpr, o.plan.PatternExpr, o.plan.FlagsExpr})
 	if err != nil {
 		return err
 	}

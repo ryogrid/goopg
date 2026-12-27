@@ -1,0 +1,233 @@
+-- ANY, ALL and NOT IN over a subquery: in a hash table, or its rows are kept (build_subplan)
+create table t as select i a, i%7 b, 'x'||i s from generate_series(1, 200) i; create table big as select i b, i%7 c, 'x'||i s from generate_series(1, 60000) i; analyze t; analyze big;
+SELECT 200
+SELECT 60000
+ANALYZE
+ANALYZE
+create table nn(a int, b int); insert into nn values (1,1),(2,null),(null,3),(4,4); analyze nn;
+CREATE TABLE
+INSERT 0 4
+ANALYZE
+set work_mem='64kB';
+SET
+select count(*) from t where a not in (select b from big);
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from t where a not in (select b from big where b > 100);
+ count 
+-------
+   100
+(1 row)
+
+select count(*) from t where a not in (select nullif(b,60000) from big where b > 100);
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from t where a > all (select b from big where b < 100);
+ count 
+-------
+   101
+(1 row)
+
+select count(*) from t where a <> any (select b from big where b < 100);
+ count 
+-------
+   200
+(1 row)
+
+select count(*) from t where a+59900 > any (select b from big) or a = 3;
+ count 
+-------
+   200
+(1 row)
+
+explain (costs off) select * from t where a not in (select b from big where b < 100);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on t
+   Filter: (NOT (ANY (a = (hashed SubPlan 1).col1)))
+   SubPlan 1
+     ->  Seq Scan on big
+           Filter: (b < 100)
+(5 rows)
+
+explain (costs off) select count(*) from t where (a,b) not in (select b,c from big);
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on t
+         Filter: (NOT (ANY ((a = (SubPlan 1).col1) AND (b = (SubPlan 1).col2))))
+         SubPlan 1
+           ->  Materialize
+                 ->  Seq Scan on big
+(6 rows)
+
+select count(*) from t where (a,b) not in (select b,c from big);
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from t where (a,b) not in (select b,c from big where b > 100);
+ count 
+-------
+   100
+(1 row)
+
+set work_mem='4MB';
+SET
+explain (costs off) select count(*) from t where (a,b) not in (select b,c from big where b < 100);
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on t
+         Filter: (NOT (ANY ((a = (hashed SubPlan 1).col1) AND (b = (hashed SubPlan 1).col2))))
+         SubPlan 1
+           ->  Seq Scan on big
+                 Filter: (b < 100)
+(6 rows)
+
+select count(*) from t where (a,b) not in (select b,c from big where b < 100);
+ count 
+-------
+   101
+(1 row)
+
+select a,b,(a,b) in (select * from nn) i, (a,b) not in (select * from nn) n, (a,b) = any (select * from nn) e, (a,b) <> all (select * from nn) ne from (values (1,1),(1,2),(2,1),(2,null),(5,3),(5,4),(null,null),(4,null),(null,4)) v(a,b);
+ a | b | i | n | e | ne 
+---+---+---+---+---+----
+ 1 | 1 | t | f | t | f
+ 1 | 2 | f | t | f | t
+ 2 | 1 |   |   |   | 
+ 2 |   |   |   |   | 
+ 5 | 3 |   |   |   | 
+ 5 | 4 | f | t | f | t
+   |   |   |   |   | 
+ 4 |   |   |   |   | 
+   | 4 |   |   |   | 
+(9 rows)
+
+select a,b,(a,b) < any (select * from nn) i, (a,b) >= all (select * from nn) n from (values (1,1),(1,2),(2,1),(2,null),(5,3),(5,4),(null,null),(4,null),(null,4)) v(a,b);
+ a | b | i | n 
+---+---+---+---
+ 1 | 1 | t | f
+ 1 | 2 | t | f
+ 2 | 1 | t | f
+ 2 |   | t | f
+ 5 | 3 |   | 
+ 5 | 4 |   | 
+   |   |   | 
+ 4 |   |   | 
+   | 4 |   | 
+(9 rows)
+
+select a,b,(a,b) in (select * from nn where false) i, (a,b) not in (select * from nn where false) n from (values (1,1),(null,null)) v(a,b);
+ a | b | i | n 
+---+---+---+---
+ 1 | 1 | f | t
+   |   | f | t
+(2 rows)
+
+select a,b,(a,b) in (select a::numeric, b::text::numeric from nn) i from (values (1,1),(1,2),(2,1),(2,null)) v(a,b);
+ a | b | i 
+---+---+---
+ 1 | 1 | t
+ 1 | 2 | f
+ 2 | 1 | 
+ 2 |   | 
+(4 rows)
+
+select count(*) from t where (a,s) not in (select b,s from big where b < 100);
+ count 
+-------
+   101
+(1 row)
+
+explain (costs off) select a from t where a > all (select 5);
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on t
+   Filter: (ALL (a > (SubPlan 1).col1))
+   SubPlan 1
+     ->  Materialize
+           ->  Result
+(5 rows)
+
+explain (costs off) select a from t where a > all (select g from generate_series(1,5) g);
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on t
+   Filter: (ALL (a > (SubPlan 1).col1))
+   SubPlan 1
+     ->  Function Scan on generate_series g
+(4 rows)
+
+explain (costs off) select a from t where a = any (select b from big order by b limit 5) or b = 1;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Seq Scan on t
+   Filter: ((ANY (a = (hashed SubPlan 1).col1)) OR (b = 1))
+   SubPlan 1
+     ->  Limit
+           ->  Sort
+                 Sort Key: big.b
+                 ->  Seq Scan on big
+(7 rows)
+
+explain (costs off) select a from t where a <> all (select b from big order by b) or b = 1;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Seq Scan on t
+   Filter: ((ALL (a <> (SubPlan 1).col1)) OR (b = 1))
+   SubPlan 1
+     ->  Sort
+           Sort Key: big.b
+           ->  Seq Scan on big
+(6 rows)
+
+set enable_material=off;
+SET
+explain (costs off) select a from t where a > all (select b from big where b < 100);
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on t
+   Filter: (ALL (a > (SubPlan 1).col1))
+   SubPlan 1
+     ->  Seq Scan on big
+           Filter: (b < 100)
+(5 rows)
+
+select count(*) from t where a > all (select b from big where b < 100);
+ count 
+-------
+   101
+(1 row)
+
+reset enable_material;
+RESET
+prepare p as select count(*) from t where a not in (select b from big where b < 100);
+PREPARE
+explain (costs off) execute p;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on t
+         Filter: (NOT (ANY (a = (hashed SubPlan 1).col1)))
+         SubPlan 1
+           ->  Seq Scan on big
+                 Filter: (b < 100)
+(6 rows)
+
+create table h as select 1 x;
+SELECT 1
+select count(*) from t where a not in (select x + (random()*0)::int from h);
+ count 
+-------
+   199
+(1 row)
+

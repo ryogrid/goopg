@@ -114,3 +114,12 @@ func (re *Regex) findprefix() (lit literal) {
 	lit.open = any && end && re.info&uBackref == 0
 	return lit
 }
+
+// Prefix is pg_regprefix: what every match begins with, exact if it is all of the
+// text that matches.
+func (re *Regex) Prefix() (s string, exact bool) {
+	if !re.lit.anchored {
+		return "", false
+	}
+	return re.lit.s, re.lit.closed
+}

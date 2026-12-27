@@ -63,7 +63,7 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 			r.planID = map[optimizer.Node]int{}
 		}
 		r.planID[ref.Plan] = r.lastID
-		if in, ok := ref.Expr.(*optimizer.InExpr); ok && in.UnknownEqFalse && subPlanUsesHashTable(in, r) {
+		if in, ok := ref.Expr.(*optimizer.InExpr); ok && in.UnknownEqFalse && subPlanUsesHashTable(in) {
 			r.lastID++
 			if r.hashedPlanID == nil {
 				r.hashedPlanID = map[optimizer.Node]int{}

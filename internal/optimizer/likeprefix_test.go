@@ -7,70 +7,67 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// ── Unit tests for ExtractLikePrefix ─────────────────────────────────────────
-
-func TestExtractLikePrefix(t *testing.T) {
-	cases := []struct {
+func TestFixedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		op         parser.OpCode
 		pattern    string
+		collation  string
 		wantPrefix string
 		wantExact  bool
-		wantOK     bool
 	}{
-		// Prefix patterns
-		{"foo%", "foo", false, true},
-		{"f%", "f", false, true},
-		{"foo%bar", "foo", false, true},
-		{"foo%bar%", "foo", false, true},
-		// Exact match (no wildcards)
-		{"foo", "foo", true, true},
-		{"", "", true, false}, // empty pattern → no useful prefix (ok=false); exact is irrelevant
-		// No prefix possible (starts with wildcard)
-		{"%foo", "", false, false},
-		{"_foo", "", false, false},
-		{"%%", "", false, false},
-		// Underscore wildcard stops prefix
-		{"fo_bar%", "fo", false, true},
-		// Escape sequences
-		{"foo\\%bar", "foo%bar", true, true},  // escaped %, full literal
-		{"foo\\_bar", "foo_bar", true, true},  // escaped _, full literal
-		{"foo\\\\bar%", "foo\\bar", false, true}, // escaped backslash, then prefix
-		{"\\%foo%", "%foo", false, true},      // starts with escaped %
-		// Single-char prefix
-		{"a%", "a", false, true},
-	}
-	for _, tc := range cases {
-		prefix, exact, ok := ExtractLikePrefix(tc.pattern)
-		if ok != tc.wantOK || exact != tc.wantExact || prefix != tc.wantPrefix {
-			t.Errorf("ExtractLikePrefix(%q) = (%q, %v, %v), want (%q, %v, %v)",
-				tc.pattern, prefix, exact, ok,
-				tc.wantPrefix, tc.wantExact, tc.wantOK)
+		{parser.OpLike, "foo%", "", "foo", false},
+		{parser.OpLike, "foo%bar%", "", "foo", false},
+		{parser.OpLike, "foo", "", "foo", true},
+		{parser.OpLike, "", "", "", true},
+		{parser.OpLike, "%foo", "", "", false},
+		{parser.OpLike, "_foo", "", "", false},
+		{parser.OpLike, "fo_bar%", "", "fo", false},
+		{parser.OpLike, `foo\%bar`, "", "foo%bar", true},
+		{parser.OpLike, `foo\\bar%`, "", `foo\bar`, false},
+		{parser.OpLike, `\%foo%`, "", "%foo", false},
+		// The backslash quotes any character.
+		{parser.OpLike, `a\bc%`, "", "abc", false},
+		{parser.OpILike, "12ab%", "", "12", false},
+		{parser.OpILike, "12é", "", "12", false},
+		{parser.OpILike, "12é", "C", "12é", true},
+		{parser.OpRegexMatch, "^abc", "", "abc", false},
+		{parser.OpRegexMatch, "^abc$", "", "abc", true},
+		{parser.OpRegexMatch, "abc", "", "", false},
+		{parser.OpRegexMatch, "^ab*", "", "a", false},
+		{parser.OpRegexMatch, "^(ab|ac)", "", "a", false},
+		{parser.OpRegexMatch, "^a|b", "", "", false},
+		{parser.OpRegexIMatch, "^12ab", "", "12", false},
+		{parser.OpRegexMatch, "^(", "", "", false},
+	} {
+		m, _ := patternMatchOf(tc.op)
+		prefix, exact, _ := m.fixedPrefix(tc.pattern, tc.collation, false)
+		if prefix != tc.wantPrefix || exact != tc.wantExact {
+			t.Errorf("%v %q: %q, %v, want %q, %v", tc.op, tc.pattern, prefix, exact, tc.wantPrefix, tc.wantExact)
 		}
 	}
 }
 
-// ── Unit tests for IncrementString ───────────────────────────────────────────
-
-func TestIncrementString(t *testing.T) {
-	cases := []struct {
-		in     string
-		want   string
-		wantOK bool
+func TestGreaterString(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		isBytea bool
+		want    string // "" for none
 	}{
-		{"foo", "fop", true},
-		{"a", "b", true},
-		{"az", "a{", true},  // last byte 'z'(122) → '{'(123); bytewise C-collation
-		{"", "", false},    // empty string has no successor
-		{"\xff", "", false},       // all 0xFF
-		{"\xff\xff", "", false},   // all 0xFF
-		{"a\xff", "b", true},      // last byte 0xFF → roll, increment 'a'
-		{"foo\xff", "fop", true},  // 'o' can be incremented
-		{"PROMO", "PROMP", true},  // TPC-H Q14 pattern prefix
-	}
-	for _, tc := range cases {
-		got, ok := IncrementString(tc.in)
-		if ok != tc.wantOK || got != tc.want {
-			t.Errorf("IncrementString(%q) = (%q, %v), want (%q, %v)",
-				tc.in, got, ok, tc.want, tc.wantOK)
+		{"foo", false, "fop"},
+		{"az", false, "a{"},
+		{"", false, ""},
+		{"a\x7f", false, "b"},
+		{"\x7f", false, ""},
+		{"é", false, "ê"},
+		{"a\u07ff", false, "b"},
+		{"\ud7ff", false, "\ue7ff"},
+		{"\xff", true, ""},
+		{"a\xff", true, "b"},
+		{"a\x7f", true, "a\x80"},
+	} {
+		got, ok := greaterString(tc.in, tc.isBytea)
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("greaterString(%q, %v) = %q, %v, want %q", tc.in, tc.isBytea, got, ok, tc.want)
 		}
 	}
 }
@@ -89,6 +86,7 @@ func TestLikeToRangeDoD_PrefixPattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manyRows(cat, tbl)
 	if _, err := cat.CreateIndex(parser.ObjectName{Name: "t_label_idx"}, tbl,
 		[]string{"label"}, false, "btree", false); err != nil {
 		t.Fatal(err)
@@ -145,6 +143,7 @@ func TestLikeToRangeQ20Shape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manyRows(cat, tbl)
 	// Synthetic index on p_name — NOT created by HammerDB by
 	// default. This test asserts the planner WOULD pick IndexScan
 	// if such an index were present, validating the rewriter for
@@ -218,9 +217,8 @@ func TestLikeToRangeQ20ShapeNoIndex(t *testing.T) {
 	}
 }
 
-// TestLikeToRangeDoD_ExactPattern verifies that LIKE 'foo' (no wildcards)
-// produces a range IndexScan with bounds ['foo', 'fop'). The LIKE post-filter
-// ensures only exact 'foo' is returned; the range narrows the B-tree scan.
+// TestLikeToRangeDoD_ExactPattern: a pattern without a wildcard is an equality for
+// the index.
 func TestLikeToRangeDoD_ExactPattern(t *testing.T) {
 	cat := catalog.NewInMemory()
 	tbl, err := cat.CreateTable(parser.ObjectName{Name: "t"}, []catalog.Column{
@@ -229,6 +227,7 @@ func TestLikeToRangeDoD_ExactPattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manyRows(cat, tbl)
 	if _, err := cat.CreateIndex(parser.ObjectName{Name: "t_label_idx"}, tbl,
 		[]string{"label"}, false, "btree", false); err != nil {
 		t.Fatal(err)
@@ -243,7 +242,6 @@ func TestLikeToRangeDoD_ExactPattern(t *testing.T) {
 		t.Fatalf("Plan: %v", err)
 	}
 
-	// Exact pattern: LIKE 'foo' → inject ['foo', 'fop') range → Filter(IndexScan).
 	if proj, ok := node.(*Project); ok {
 		node = proj.Child
 	}
@@ -252,20 +250,17 @@ func TestLikeToRangeDoD_ExactPattern(t *testing.T) {
 		t.Fatalf("expected Filter (below Project), got %T", node)
 	}
 	// Accept either IndexScan or IndexOnlyScan (single-column table uses the latter).
-	var loKey, hiKey Expr
+	var key Expr
 	switch is := filt.Child.(type) {
 	case *IndexScan:
-		loKey, hiKey = is.LowKey, is.HighKey
+		key = is.Key
 	case *IndexOnlyScan:
-		loKey, hiKey = is.LowKey, is.HighKey
+		key = is.Key
 	default:
 		t.Fatalf("expected Filter(IndexScan or IndexOnlyScan), got Filter(%T)", filt.Child)
 	}
-	if lo, ok := loKey.(*StringConst); !ok || lo.Value != "foo" {
-		t.Errorf("LowKey: want 'foo', got %T %v", loKey, loKey)
-	}
-	if hi, ok := hiKey.(*StringConst); !ok || hi.Value != "fop" {
-		t.Errorf("HighKey: want 'fop', got %T %v", hiKey, hiKey)
+	if k, ok := key.(*StringConst); !ok || k.Value != "foo" {
+		t.Errorf("Key: want 'foo', got %T %v", key, key)
 	}
 }
 
@@ -279,6 +274,7 @@ func TestLikeToRangeDoD_NoPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manyRows(cat, tbl)
 	if _, err := cat.CreateIndex(parser.ObjectName{Name: "t_label_idx"}, tbl,
 		[]string{"label"}, false, "btree", false); err != nil {
 		t.Fatal(err)
@@ -307,6 +303,7 @@ func TestLikeToRangeDoD_UnderscoreWildcard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manyRows(cat, tbl)
 	if _, err := cat.CreateIndex(parser.ObjectName{Name: "t_label_idx"}, tbl,
 		[]string{"label"}, false, "btree", false); err != nil {
 		t.Fatal(err)
@@ -360,6 +357,7 @@ func TestLikeToRangeTPCHQ14Shape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manyRows(cat, tbl)
 	if _, err := cat.CreateIndex(parser.ObjectName{Name: "part_type_idx"}, tbl,
 		[]string{"p_type"}, false, "btree", false); err != nil {
 		t.Fatal(err)
@@ -394,6 +392,15 @@ func TestLikeToRangeTPCHQ14Shape(t *testing.T) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// manyRows makes an index scan cheaper than a sequential one.
+func manyRows(cat *catalog.InMemory, tbl *catalog.Table) {
+	stats := make([]catalog.ColumnStats, len(tbl.Columns))
+	for i := range stats {
+		stats[i].Correlation = 1
+	}
+	cat.SetTableStats(tbl, &catalog.TableStats{RowCount: 200_000, Pages: 4000, Analyzed: true, Columns: stats})
+}
 
 func checkNoIndexScan(t *testing.T, node Node, msg string) {
 	t.Helper()

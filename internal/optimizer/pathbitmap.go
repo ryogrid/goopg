@@ -14,6 +14,7 @@ package optimizer
 // costs.
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -120,7 +121,7 @@ func (s *searchCtx) buildOneBitmapPath(
 	relPages int64, relTuples, T, totalPages float64, maxEntries int,
 	leaf Node,
 ) *Path {
-	bitmapIdxPath := s.buildBitmapIndexChild(rel, tbl, idx, relPages, relTuples, totalPages, leaf, extractFilterConjuncts(leaf))
+	bitmapIdxPath := s.buildBitmapIndexChild(rel, tbl, idx, relPages, relTuples, totalPages, leaf, withPatternQuals(extractFilterConjuncts(leaf)))
 	if bitmapIdxPath == nil {
 		return nil
 	}
@@ -466,7 +467,7 @@ func matchBitmapIndexQuals(
 		}
 		for _, conj := range conjuncts {
 			bin, ok := conj.(*BinaryOp)
-			if !ok || bin.Op != parser.OpEq {
+			if !ok || bin.Op != parser.OpEq || !bin.fitsIndex(cat, tbl, idx, pos) {
 				continue
 			}
 			cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
@@ -758,7 +759,7 @@ func findIndexpathQuals(p *Path) (quals, preds []Expr, ok bool) {
 			case c.ri != nil && c.ri.clause != nil:
 				quals = append(quals, c.ri.clause)
 			case c.local != nil:
-				quals = append(quals, c.local)
+				quals = append(quals, matchedPattern(c.local))
 			default:
 				return nil, nil, false
 			}
@@ -936,6 +937,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 // (M0148-0001c3a4 (e)). An unproven partial index may not be scanned at
 // all: its missing entries are rows the query can still return.
 func partialPredicateProvenBy(predicate Expr, conjuncts []Expr) bool {
+	conjuncts = slices.DeleteFunc(slices.Clone(conjuncts), isPatternQual)
 	if predicate == nil || len(conjuncts) == 0 {
 		return false
 	}

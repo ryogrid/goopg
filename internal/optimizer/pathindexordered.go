@@ -216,7 +216,7 @@ func (s *searchCtx) addOneOrderedIndexPath(rel *RelOptInfo, tbl *catalog.Table, 
 	// file that path (with these pathkeys) — `Index Only Scan … Index Cond:
 	// (a IS NOT NULL)` — and an extra Filter-only full scan here could
 	// out-cost it (M0148-0001c3a5 (a), the parted_minmax witness).
-	local := extractFilterConjuncts(rel.baseLeaf)
+	local := withPatternQuals(extractFilterConjuncts(rel.baseLeaf))
 	if indexBindsLocalRestriction(s.cat, tbl, idx, local) {
 		return false
 	}
