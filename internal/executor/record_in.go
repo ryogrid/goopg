@@ -126,10 +126,7 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		return NewStringDatum(s), nil
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
-		if _, err := enumIn(ctx, et, text, pos); err != nil {
-			return Datum{}, err
-		}
-		return NewStringDatum(text), nil
+		return enumIn(ctx, et, text, pos)
 	}
 	if isRegIdentifierTypeName(typ.Name) {
 		return regIdentifierInput(NewStringDatum(text), typ.Name, ctx, pos)
@@ -177,18 +174,15 @@ func enumInputType(ctx *Context, typeName string) (*catalog.EnumType, bool) {
 }
 
 // enumIn is enum_in (enum.c): label must be one of the type's labels, spelled
-// exactly, and not one this transaction added. It returns the sort order.
-func enumIn(ctx *Context, et *catalog.EnumType, label string, pos int) (float64, error) {
-	for i := range et.Values {
-		if et.Values[i].Label != label {
-			continue
+// exactly, and not one this transaction added.
+func enumIn(ctx *Context, et *catalog.EnumType, label string, pos int) (Datum, error) {
+	if v := et.ByLabel(label); v != nil {
+		if err := checkSafeEnumUse(ctx, et, *v, pos); err != nil {
+			return NullDatum, err
 		}
-		if err := checkSafeEnumUse(ctx, et, et.Values[i], pos); err != nil {
-			return 0, err
-		}
-		return et.Values[i].SortOrder, nil
+		return NewEnumDatum(v), nil
 	}
-	return 0, &ExecError{Code: "22P02", Pos: pos,
+	return NullDatum, &ExecError{Code: "22P02", Pos: pos,
 		Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", enumDisplayName(ctx, et), label)}
 }
 

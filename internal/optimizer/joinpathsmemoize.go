@@ -419,6 +419,9 @@ func memoizeCacheKeys(s *searchCtx, innerPath *Path, outerRelids RelSet, leafQua
 			return true
 		}
 		for _, c := range p.IndexClauses {
+			if c.ri == nil && (c.local != nil || hasRangeClause([]indexPathClause{c})) {
+				continue // the same for every outer row
+			}
 			if c.ri == nil || !add(c.key, memoizeKeyRelids(c, outerRelids), c.ri) {
 				return false
 			}

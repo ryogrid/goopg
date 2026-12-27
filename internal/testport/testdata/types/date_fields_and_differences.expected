@@ -1,0 +1,237 @@
+-- P18-156: make_date, make_time, differences of date, timestamp and timestamptz, jsonb || jsonb
+create table j1(id int, k int, c char(4), j jsonb, d date, ts timestamp); insert into j1 values (1, 1, 'a', '{"a": 1}', '2020-01-31', '2020-02-29 12:30'), (2, null, null, null, null, null), (3, 7, 'abcd', '1', '2020-01-01', '2020-01-01');
+CREATE TABLE
+INSERT 0 3
+select d - (select count(*)::int from j1) from j1 order by id; select d + (select count(*)::int from j1), (select 1) + d, (select d) - 1, (select d) - d, (select max(d) from j1) - (select min(d) from j1) from j1 order by id;
+  ?column?  
+------------
+ 2020-01-28
+ 
+ 2019-12-29
+(3 rows)
+
+  ?column?  |  ?column?  |  ?column?  | ?column? | ?column? 
+------------+------------+------------+----------+----------
+ 2020-02-03 | 2020-02-01 | 2020-01-30 |        0 |       30
+            |            |            |          |       30
+ 2020-01-04 | 2020-01-02 | 2019-12-31 |        0 |       30
+(3 rows)
+
+select make_date(2020,1,1) - (select 1), make_date(2020,1,1) + (select 1), make_date(2020,1,1) + 1, to_date('2020','YYYY') + (select 1), ts::date + (select 1) from j1 order by id;
+  ?column?  |  ?column?  |  ?column?  |  ?column?  |  ?column?  
+------------+------------+------------+------------+------------
+ 2019-12-31 | 2020-01-02 | 2020-01-02 | 2020-01-02 | 2020-03-01
+ 2019-12-31 | 2020-01-02 | 2020-01-02 | 2020-01-02 | 
+ 2019-12-31 | 2020-01-02 | 2020-01-02 | 2020-01-02 | 2020-01-02
+(3 rows)
+
+select ('2020-02-29 12:30'::timestamp - '2020-01-31'::date), pg_typeof('2020-02-29 12:30'::timestamp - '2020-01-31'::date), pg_typeof(ts - d), pg_typeof(d - ts), pg_typeof(d - d), pg_typeof(ts - ts) from j1 order by id;
+     ?column?     | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+------------------+-----------+-----------+-----------+-----------+-----------
+ 29 days 12:30:00 | interval  | interval  | interval  | integer   | interval
+ 29 days 12:30:00 | interval  | interval  | interval  | integer   | interval
+ 29 days 12:30:00 | interval  | interval  | interval  | integer   | interval
+(3 rows)
+
+select '2020-01-31'::date + ('2020-02-29 12:30'::timestamp - '2020-01-31'::date), d + (ts - d), d - (ts - d), ts + (ts - d), pg_typeof(d + (ts - d)) from j1 order by id;
+      ?column?       |      ?column?       |      ?column?       |      ?column?       |          pg_typeof          
+---------------------+---------------------+---------------------+---------------------+-----------------------------
+ 2020-02-29 12:30:00 | 2020-02-29 12:30:00 | 2020-01-01 11:30:00 | 2020-03-30 01:00:00 | timestamp without time zone
+ 2020-02-29 12:30:00 |                     |                     |                     | timestamp without time zone
+ 2020-02-29 12:30:00 | 2020-01-01 00:00:00 | 2020-01-01 00:00:00 | 2020-01-01 00:00:00 | timestamp without time zone
+(3 rows)
+
+select date_trunc('day', '2020-01-31'::date::timestamp) - ('2020-02-29 12:30'::timestamp - '2020-01-31'::date), date_trunc('day', ts) - (ts - d), pg_typeof(date_trunc('day', ts) - (ts - d)) from j1 order by id;
+      ?column?       |      ?column?       |          pg_typeof          
+---------------------+---------------------+-----------------------------
+ 2020-01-01 11:30:00 | 2020-01-30 11:30:00 | timestamp without time zone
+ 2020-01-01 11:30:00 |                     | timestamp without time zone
+ 2020-01-01 11:30:00 | 2020-01-01 00:00:00 | timestamp without time zone
+(3 rows)
+
+select ('{"a": 1}'::jsonb || '{"a": 1}'::jsonb) = j, (j || j) = j, (j || '[2]') = '[1, 2]' from j1 order by id; select id from j1 where ('{"a": 1}'::jsonb || '{"a": 1}'::jsonb) = j;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | f
+          |          | 
+ f        | f        | t
+(3 rows)
+
+ id 
+----
+  1
+(1 row)
+
+select make_date(2020,1,1) - (select 1);
+  ?column?  
+------------
+ 2019-12-31
+(1 row)
+
+select make_date(2020,1,1) + 1;
+  ?column?  
+------------
+ 2020-01-02
+(1 row)
+
+select to_date('2020','YYYY') + (select 1);
+  ?column?  
+------------
+ 2020-01-02
+(1 row)
+
+select '2020-01-01'::date + (select 1);
+  ?column?  
+------------
+ 2020-01-02
+(1 row)
+
+select date '2020-01-01' + (select 1);
+  ?column?  
+------------
+ 2020-01-02
+(1 row)
+
+create table j2(id int); insert into j2 values (1); select make_date(2020,1,id) + id, make_date(2020,1,id) - (select 1), '2020-01-01'::date + id, make_date(2020,1,1) + id, id + make_date(2020,1,1) from j2;
+CREATE TABLE
+INSERT 0 1
+  ?column?  |  ?column?  |  ?column?  |  ?column?  |  ?column?  
+------------+------------+------------+------------+------------
+ 2020-01-02 | 2019-12-31 | 2020-01-02 | 2020-01-02 | 2020-01-02
+(1 row)
+
+select make_date(2020, 2, 30); select make_date(2020, 13, 1); select make_date(-44, 3, 15); select make_date(0, 1, 1); select make_date(2020, 0, 1); select make_date(5874898, 1, 1); select make_date(5874897, 12, 31); select make_date(-4714, 11, 24); select make_date(-4714, 11, 23);
+ERROR:  date field value out of range: 2020-02-30
+ERROR:  date field value out of range: 2020-13-01
+   make_date   
+---------------
+ 0044-03-15 BC
+(1 row)
+
+ERROR:  date field value out of range: 0-01-01
+ERROR:  date field value out of range: 2020-00-01
+ERROR:  date out of range: 5874898-01-01
+   make_date   
+---------------
+ 5874897-12-31
+(1 row)
+
+   make_date   
+---------------
+ 4714-11-24 BC
+(1 row)
+
+ERROR:  date out of range: -4713-11-23
+select make_date(12, 1, 1), make_date(null, 1, 1), make_date(2020, 2, 29); select make_date(-2147483648, 1, 1);
+ make_date  | make_date | make_date  
+------------+-----------+------------
+ 0012-01-01 |           | 2020-02-29
+(1 row)
+
+ERROR:  date field value out of range: -2147483648-01-01
+select make_time(8, 15, 23.5), make_time(24, 0, 0); select make_time(25, 0, 0); select make_time(10, 55, 100.1); select make_time(-1, 0, 0);
+ make_time  | make_time 
+------------+-----------
+ 08:15:23.5 | 24:00:00
+(1 row)
+
+ERROR:  time field value out of range: 25:00:00
+ERROR:  time field value out of range: 10:55:100.1
+ERROR:  time field value out of range: -1:00:00
+select make_timestamp(2013, 7, 15, 8, 15, 23.5), make_timestamp(-44, 3, 15, 12, 30, 15); select make_timestamp(2013, 2, 30, 0, 0, 0); select make_timestamp(2013, 1, 1, 25, 0, 0); select make_timestamp(0, 7, 15, 12, 30, 15); select make_timestamp(2013, 1, 1, 23, 59, 60);
+    make_timestamp     |     make_timestamp     
+-----------------------+------------------------
+ 2013-07-15 08:15:23.5 | 0044-03-15 12:30:15 BC
+(1 row)
+
+ERROR:  date field value out of range: 2013-02-30
+ERROR:  time field value out of range: 25:00:00
+ERROR:  date field value out of range: 0-07-15
+   make_timestamp    
+---------------------
+ 2013-01-02 00:00:00
+(1 row)
+
+create table j3(y int, m int, d int); insert into j3 values (2020, 2, 30); select make_date(y, m, d) from j3; select make_timestamp(y, m, d, 0, 0, 0) from j3; select make_date(y, m, 1) + 1, make_date(y, m, 1) - d, make_date(y, m, 1) = '2020-02-01' from j3;
+CREATE TABLE
+INSERT 0 1
+ERROR:  date field value out of range: 2020-02-30
+ERROR:  date field value out of range: 2020-02-30
+  ?column?  |  ?column?  | ?column? 
+------------+------------+----------
+ 2020-02-02 | 2020-01-02 | t
+(1 row)
+
+create table j5(j jsonb); insert into j5 values ('{"a": 1}');
+CREATE TABLE
+INSERT 0 1
+select (j || j) = j from j5;
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('{"a": 1}'::jsonb || j) = j from j5;
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('{"a": 1}'::jsonb || '{"a": 1}') = j from j5;
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('{"a": 1}'::jsonb || '{"a": 1}'::jsonb) = j from j5;
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('{"a": 1}'::jsonb || '{"a": 1}'::jsonb) = '{"a": 1}'::jsonb;
+ ?column? 
+----------
+ t
+(1 row)
+
+select 1 from j5 where (j || '[1]') = '[1]';
+ ?column? 
+----------
+(0 rows)
+
+create table j7(id int, d date, ts timestamp, tz timestamptz); insert into j7 values (1, '2020-01-01', '2020-01-01', '2020-01-01 00:00+00'), (2, null, null, null), (3, 'infinity', '2021-01-01', '2021-01-01 00:00+00'); set timezone = 'Asia/Tokyo'; select tz - d, tz - ts, ts - tz, d - tz, d - ts, pg_typeof(tz - d), pg_typeof(ts - tz) from j7 where id < 3 order by id; select tz - d, d - ts from j7 where id = 3; explain (verbose, costs off) select tz - d, ts - tz, ts - d, d - d from j7;
+CREATE TABLE
+INSERT 0 3
+SET
+ ?column? | ?column? | ?column?  | ?column?  | ?column? | pg_typeof | pg_typeof 
+----------+----------+-----------+-----------+----------+-----------+-----------
+ 09:00:00 | 09:00:00 | -09:00:00 | -09:00:00 | 00:00:00 | interval  | interval
+          |          |           |           |          | interval  | interval
+(2 rows)
+
+ ?column?  | ?column? 
+-----------+----------
+ -infinity | infinity
+(1 row)
+
+                                                               QUERY PLAN                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.j7
+   Output: (tz - (d)::timestamp with time zone), ((ts)::timestamp with time zone - tz), (ts - (d)::timestamp without time zone), (d - d)
+(2 rows)
+
+select make_time(8, 15, 60), make_time(23, 59, 60), make_time(0, 0, 0.0000004), pg_typeof(make_date(2020, 1, 1) - make_date(2019, 1, 1)); select make_time(24, 0, 1); select make_date(-44, 2, 30);
+ make_time | make_time | make_time | pg_typeof 
+-----------+-----------+-----------+-----------
+ 08:16:00  | 24:00:00  | 00:00:00  | integer
+(1 row)
+
+ERROR:  time field value out of range: 24:00:01
+ERROR:  date field value out of range: -43-02-30
+select pg_typeof('{"a":1}'::jsonb || '[1]'), pg_typeof('[1]'::jsonb || '1'::jsonb), pg_typeof('[1]'::jsonb || 'x'::text), '[1]'::jsonb || 'x'::text, pg_typeof('1'::json || 'x');
+ pg_typeof | pg_typeof | pg_typeof | ?column? | pg_typeof 
+-----------+-----------+-----------+----------+-----------
+ jsonb     | jsonb     | text      | [1]x     | text
+(1 row)
+

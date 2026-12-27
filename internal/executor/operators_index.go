@@ -317,13 +317,6 @@ type indexScanOp struct {
 	ctx  *Context
 	// early is the condition of the Filter above, nil if that evaluates it alone.
 	early *indexEarlyQual
-	// enumTypes[i] is non-nil when Table.Columns[i] is a user-defined enum,
-	// resolved ONCE in openPrep. Before this existed, Next() asked the
-	// catalog per column PER ROW — 17.94% of TPC-H CPU on a schema with no
-	// enums at all, two thirds of it RWMutex traffic. nil when the scan has
-	// no enum column, which is every TPC-H and TPC-DS table.
-	// See resolveEnumColumns (enumcols.go).
-	enumTypes []*catalog.EnumType
 	// colInfo is the per-column decode memo (resolveColTypeInfo), resolved
 	// once in openPrep from o.plan.Table.Columns -- the SAME slice Next()
 	// decodes with, which is the positional-indexing precondition
@@ -533,13 +526,11 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		return err
 	}
 	o.ctx = ctx
-	// Resolve enum columns ONCE here, not per row in Next(). See
-	// resolveEnumColumns (enumcols.go) for the measurement that motivated it.
-	// openPrep runs per execution, which is the lifetime that keeps this
+	// The types are resolved ONCE here, not per row in Next(): the lookup of enums
+	// alone was 17.94 % of the CPU of TPC-H. openPrep runs per execution, which is the lifetime that keeps this
 	// memo DDL-safe -- the same rule the sequential scan and colTypeInfo use.
 	if o.plan.Table != nil {
-		o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.plan.Table.Columns)
-		o.colInfo = resolveColTypeInfo(o.plan.Table.Columns)
+		o.colInfo = ctx.resolveColTypes(o.plan.Table.Columns)
 		o.arrayStyle = array.DefaultOutputStyle()
 		if colsHaveArray(o.plan.Table.Columns) {
 			o.arrayStyle = arrayOutputStyle(ctx)
@@ -547,11 +538,10 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		// C34: walk past the columns no consumer reads.
 		applyIndexReadSet(ctx, o.plan, o.colInfo)
 	} else {
-		o.enumTypes = nil
 		o.colInfo = nil
 	}
 	if o.early != nil {
-		o.early.open(ctx, o.colInfo, o.enumTypes != nil)
+		o.early.open(ctx, o.colInfo)
 	}
 	// The TID batch keeps its capacity across Open/Close (M0122-0012 slice
 	// 81): a parameterised inner scan under a lateral join is closed and
@@ -1634,11 +1624,6 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 			continue
 		}
 		row := o.scanRow
-		// Convert KindString enum column values to KindEnum (sort order) so
-		// Filter predicates can compare by declaration order. M0097-0022.
-		// Resolved once in openPrep; a no-op (single nil check) when the
-		// scan has no enum column.
-		applyEnumColumns(row, o.enumTypes)
 	// EX1-03a: bound-narrowed detoast over the same survivor window
 	// the EX1-02b deform above narrowed to — only i < survivorBound is
 	// resolved. Prefix-scoped needsDetoastPrefix pairing is load-bearing:

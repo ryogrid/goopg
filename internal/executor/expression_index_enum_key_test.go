@@ -68,7 +68,7 @@ func TestEncodeArbiterExprKeyEnumIsTypeDirected(t *testing.T) {
 		}
 		// The two kinds an enum-typed datum reaches the encoder as must land on
 		// the SAME bytes; that is the whole mixed-encoding hazard.
-		asEnum := encodeArbiterExprKey(ctx, NewEnumDatum(order[label], label), keyExpr, 0)
+		asEnum := encodeArbiterExprKey(ctx, testEnumDatum(order[label], label), keyExpr, 0)
 		if string(asLabel) != string(asEnum) {
 			t.Errorf("%q: KindString key %x != KindEnum key %x — the same value "+
 				"would be indexed twice, under two encodings", label, asLabel, asEnum)

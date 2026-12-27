@@ -40,7 +40,13 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if err != nil {
 		return NullDatum, err
 	}
+	if typ == "bpchar" {
+		return NewStringDatum(fields[idx]), nil
+	}
 	if d, ok := elemInput(ctx, typ, fields[idx]); ok {
+		return d, nil
+	}
+	if d, ok := enumElem(ctx, typ, fields[idx]); ok {
 		return d, nil
 	}
 	return evalCast(NewStringDatum(fields[idx]), typ, x.Pos(), ctx)

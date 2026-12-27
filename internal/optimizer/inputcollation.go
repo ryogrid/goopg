@@ -1,0 +1,363 @@
+package optimizer
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// The collation of functions and operators whose result depends on it: case
+// mapping and pattern matching (parse_collate.c for these alone).
+
+// IndeterminateCollation is the input collation of a call whose arguments have
+// implicit collations that conflict. PostgreSQL leaves the error to the function.
+const IndeterminateCollation = "\x00"
+
+// collState is assign_collations_context: how strong the collation is.
+type collState struct {
+	strength int
+	name     string // "default" for the one of the database
+}
+
+const (
+	collNone = iota
+	collImplicit
+	collConflict
+	collExplicit
+)
+
+const defaultCollationName = "default"
+
+// merge is merge_collation_state.
+func (s *collState) merge(o collState) error {
+	switch {
+	case o.strength > s.strength:
+		*s = o
+	case o.strength < s.strength || o.name == s.name:
+	case o.strength == collImplicit:
+		if s.name == defaultCollationName {
+			*s = o
+		} else if o.name != defaultCollationName {
+			*s = collState{strength: collConflict}
+		}
+	case o.strength == collExplicit:
+		return fmt.Errorf("collation mismatch between explicit collations %q and %q", s.name, o.name)
+	}
+	return nil
+}
+
+// patternOp reports whether op matches a pattern in a way that depends on the
+// collation. LIKE does not, but its use of an index does.
+func patternOp(op parser.OpCode) bool {
+	switch op {
+	case parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
+		parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike:
+		return true
+	}
+	return false
+}
+
+// collatedFunction reports whether the result of the function depends on the
+// character type of its input collation.
+func collatedFunction(name string) bool {
+	switch strings.TrimPrefix(name, "pg_catalog.") {
+	case "lower", "upper", "initcap", "substring", "regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_matches",
+		"regexp_replace", "regexp_split_to_array", "regexp_split_to_table", "regexp_substr":
+		return true
+	}
+	return false
+}
+
+// inputCollation is the collation that a call gets from its arguments, which are
+// over the FROM items of ctx: "" for that of the database, or
+// IndeterminateCollation.
+func (ctx *resolveContext) inputCollation(args ...parser.Expr) (string, error) {
+	var state collState
+	for _, a := range args {
+		if err := ctx.collationOfTree(a, &state); err != nil {
+			return "", err
+		}
+	}
+	switch {
+	case state.strength == collConflict:
+		return IndeterminateCollation, nil
+	case ctx == nil:
+		return effectiveCollation(nil, state.name), nil
+	}
+	return effectiveCollation(ctx.cat, state.name), nil
+}
+
+// collationOfTree merges the collations in the tree of an argument. An operator or a
+// test with a result that has no collation hides those below it, as a subquery does,
+// which is taken for one of the default collation.
+func (ctx *resolveContext) collationOfTree(e parser.Expr, state *collState) (failed error) {
+	merge := func(s collState, pos int) {
+		if err := state.merge(s); err != nil && failed == nil {
+			failed = &PlanError{Pos: pos, Code: "42P21", Message: err.Error()}
+		}
+	}
+	walkParserColumnRefs(reflect.ValueOf(e), func(cr *parser.ColumnRef) {
+		if ctx != nil {
+			merge(ctx.referenceCollation(cr), cr.Pos())
+		}
+	}, func(e parser.Expr) bool {
+		switch x := e.(type) {
+		case *parser.CollateExpr:
+			merge(collState{collExplicit, x.CollationName}, x.Pos())
+			return true
+		case *parser.BinaryOp:
+			return x.Op != parser.OpConcat
+		case *parser.FuncCall:
+			if isAggregateFunc(x) { // the walk itself stops there
+				for _, a := range x.Args {
+					if err := ctx.collationOfTree(a, state); err != nil && failed == nil {
+						failed = err
+					}
+				}
+				return true
+			}
+		case *parser.InExpr, *parser.IsNullExpr, *parser.IsBoolExpr, *parser.SubqueryExpr, *parser.ArraySubqueryExpr, *parser.ExistsExpr:
+			return true
+		}
+		return false
+	}, 0)
+	return failed
+}
+
+func (ctx *resolveContext) referenceCollation(cr *parser.ColumnRef) collState {
+	ref, err := resolveColumnRef(cr, ctx)
+	if err != nil {
+		return collState{} // reported when the expression is resolved
+	}
+	scope := ctx
+	if o, ok := ref.(*OuterColumnRef); ok {
+		for level := o.Level; level > 0 && scope != nil; scope = scope.parent {
+			if !scope.lateralSibling {
+				level--
+			}
+		}
+		if scope == nil {
+			return collState{}
+		}
+		return scope.columnCollation(&ColumnRef{Index: o.Index, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx})
+	}
+	return treeCollation(ref, scope.cat, scope.columnCollation)
+}
+
+// columnCollation is the collation of a column of a FROM item.
+func (ctx *resolveContext) columnCollation(cr *ColumnRef) collState {
+	for i := range ctx.bindings {
+		b := &ctx.bindings[i]
+		if b.table == nil || cr.Index < b.offset || cr.Index >= b.offset+len(b.table.Columns) {
+			continue
+		}
+		at := cr.Index - b.offset
+		if b.table.OID != 0 && b.table.View == nil {
+			if rel := b.relation(); at < len(rel.Columns) {
+				return tableColumnCollation(ctx.cat, rel, &rel.Columns[at])
+			}
+		} else if b.item != nil {
+			return outputCollation(b.item, ctx.cat, at)
+		}
+		break
+	}
+	return typeCollation(cr.Type)
+}
+
+func tableColumnCollation(cat catalog.Catalog, tbl *catalog.Table, col *catalog.Column) collState {
+	s := typeCollation(col.Type)
+	switch {
+	case s.strength == collNone:
+	case col.Collation != "":
+		s.name = col.Collation
+	case tbl.Schema == "pg_catalog":
+		s.name = "C"
+	case col.DeclaredTypeName != "" && cat != nil:
+		if d, ok := cat.LookupDomain(col.DeclaredTypeName); ok && d.Collation != 0 {
+			if im := inMemoryCat(cat); im != nil {
+				if name := im.ResolveIndexColumnCollationName(d.Collation); name != "" {
+					s.name = name
+				}
+			}
+		}
+	}
+	return s
+}
+
+// typeCollation is the collation that a type gives (typcollation).
+func typeCollation(t catalog.Type) collState {
+	switch strings.TrimSuffix(t.Name, "[]") {
+	case "text", "varchar", "character varying", "bpchar", "char", "character":
+		return collState{collImplicit, defaultCollationName}
+	case "name":
+		return collState{collImplicit, "C"}
+	}
+	return collState{}
+}
+
+// outputCollation is the collation of an output column of a plan.
+func outputCollation(n Node, cat catalog.Catalog, i int) collState {
+	if n == nil || i < 0 || i >= len(n.Output()) {
+		return collState{}
+	}
+	if ref, ok := resolveBaseColumn(i, n); ok && ref.table != nil {
+		if at := slices.IndexFunc(ref.table.Columns, func(c catalog.Column) bool { return c.Name == ref.col }); at >= 0 {
+			return tableColumnCollation(cat, ref.table, &ref.table.Columns[at])
+		}
+	}
+	child := n.Output()[i].Type
+	switch x := n.(type) {
+	case *Project:
+		return implicit(treeCollation(x.Targets[i], cat, func(cr *ColumnRef) collState { return outputCollation(x.Child, cat, cr.Index) }))
+	case *Filter:
+		return outputCollation(x.Child, cat, i)
+	case *Sort:
+		return outputCollation(x.Child, cat, i)
+	case *IncrementalSort:
+		return outputCollation(x.Child, cat, i)
+	case *Limit:
+		return outputCollation(x.Child, cat, i)
+	case *Materialize:
+		return outputCollation(x.Child, cat, i)
+	case *SubqueryScan:
+		return outputCollation(x.Child, cat, i)
+	case *CTEScan:
+		return outputCollation(x.Child, cat, i)
+	case *Gather:
+		return outputCollation(x.Child, cat, i)
+	case *GatherMerge:
+		return outputCollation(x.Child, cat, i)
+	case *SetOp:
+		s := outputCollation(x.Left, cat, i)
+		_ = s.merge(outputCollation(x.Right, cat, i)) // both are implicit
+		return s
+	case *Aggregate:
+		over := func(cr *ColumnRef) collState { return outputCollation(x.Child, cat, cr.Index) }
+		if i < len(x.GroupExprs) {
+			return implicit(treeCollation(x.GroupExprs[i], cat, over))
+		}
+	}
+	return typeCollation(child)
+}
+
+// implicit is a collation as the column of a subquery has it.
+func implicit(s collState) collState {
+	if s.strength == collExplicit {
+		s.strength = collImplicit
+	}
+	return s
+}
+
+// treeCollation is the collation of a resolved expression over columns that column
+// knows.
+func treeCollation(e Expr, cat catalog.Catalog, column func(*ColumnRef) collState) collState {
+	if e == nil {
+		return collState{}
+	}
+	switch x := e.(type) {
+	case *ColumnRef:
+		return column(x)
+	case *CollateExpr:
+		return collState{collExplicit, x.CollationName}
+	case *OuterColumnRef:
+		if x.Column != nil && x.Column.Collation != "" {
+			return collState{collImplicit, x.Column.Collation}
+		}
+	}
+	own := typeCollation(exprType(e))
+	if own.strength == collNone {
+		return own
+	}
+	var buf [4]exprSlot
+	slots, known := exprChildSlots(buf[:0], e)
+	if !known {
+		return own
+	}
+	var s collState
+	for _, slot := range slots {
+		if slot.kind == slotSameScope {
+			_ = s.merge(treeCollation(*slot.expr, cat, column)) // reported when e was resolved
+		}
+	}
+	if s.strength == collNone {
+		return own
+	}
+	return s
+}
+
+// effectiveCollation names a collation by the built-in one that orders and maps
+// characters as it does, "" for the default one.
+func effectiveCollation(cat catalog.Catalog, name string) string {
+	switch name {
+	case "", defaultCollationName:
+		return ""
+	case "POSIX", "ucs_basic":
+		return "C"
+	case "C", "unicode", "pg_c_utf8", "pg_unicode_fast":
+		return name
+	}
+	im := inMemoryCat(cat)
+	if im == nil {
+		return ""
+	}
+	i := slices.IndexFunc(im.ListUserCollations(), func(c *catalog.UserCollation) bool { return c.Name == name })
+	if i < 0 {
+		return ""
+	}
+	c := im.ListUserCollations()[i]
+	switch {
+	case c.Provider == 'i':
+		return "unicode"
+	case c.Provider == 'b' && c.Locale == "C.UTF-8":
+		return "pg_c_utf8"
+	case c.Provider == 'b' && c.Locale == "PG_UNICODE_FAST":
+		return "pg_unicode_fast"
+	case c.Provider == 'b', c.Ctype == "C", c.Ctype == "POSIX":
+		return "C"
+	}
+	return ""
+}
+
+// collateCall sets the input collation of a call.
+func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
+	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 || simpleTexts(x.Args) {
+		return nil
+	}
+	coll, err := ctx.inputCollation(x.Args...)
+	fc.Collation = coll
+	return err
+}
+
+// collateOperator sets the input collation of an operator.
+func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) error {
+	if !patternOp(op.Op) || simpleTexts(args) {
+		return nil
+	}
+	coll, err := ctx.inputCollation(args...)
+	op.Collation = coll
+	return err
+}
+
+// collateList is collateOperator for op ANY and op ALL.
+func (ctx *resolveContext) collateList(in *InExpr, x *parser.InExpr) error {
+	if !patternOp(in.AnyOp) {
+		return nil
+	}
+	coll, err := ctx.inputCollation(append([]parser.Expr{x.Operand}, x.List...)...)
+	in.Collation = coll
+	return err
+}
+
+func simpleTexts(args []parser.Expr) bool {
+	return !slices.ContainsFunc(args, func(a parser.Expr) bool {
+		switch a.(type) {
+		case *parser.StringConst, *parser.IntegerConst, *parser.ParamRef, *parser.NullConst:
+			return false
+		}
+		return true
+	})
+}

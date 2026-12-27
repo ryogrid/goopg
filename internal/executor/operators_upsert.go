@@ -986,11 +986,10 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 	if terr != nil {
 		return storage.ItemPointer{}, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: terr.Error()}
 	}
-	row, derr := DecodeHeapTupleRow(cols, tuple, nil)
+	row, derr := o.ctx.decodeHeapTuple(cols, tuple)
 	if derr != nil {
 		return storage.ItemPointer{}, nil, false, derr
 	}
-	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return ptr, row, true, nil
 }
 
@@ -1803,13 +1802,12 @@ func (o *upsertOp) probeSpeculativeConflict(rel storage.RelFileNode, cols []cata
 			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 				return true // dead member — try the HOT successor
 			}
-			row, derr := DecodeHeapTupleRow(cols, tuple, nil)
+			row, derr := o.ctx.decodeHeapTuple(cols, tuple)
 			if derr != nil {
 				memberErr = derr
 				stop = true
 				return false
 			}
-			applyEnumColumns(row, o.ctx.enumColumns(cols))
 			foundPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 			foundRow = row
 			found = true

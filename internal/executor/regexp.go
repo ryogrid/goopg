@@ -2,10 +2,7 @@ package executor
 
 import (
 	"fmt"
-	"math/rand/v2"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/optimizer"
@@ -16,57 +13,14 @@ import (
 // The regular expression functions of regexp.c, and replace_text_regexp of
 // varlena.c.
 
-type regexKey struct {
-	pattern string
-	flags   int
-}
-
-// regexCache keeps compiled expressions, as RE_compile_and_cache does, but for
-// all sessions and the workers of a parallel query together. Readers take no
-// lock: a new expression makes a new map.
-var regexCache struct {
-	m    atomic.Pointer[map[regexKey]*regex.Regex]
-	lock sync.Mutex
-	size int // sum of the sizes in the map
-}
-
-const (
-	regexCacheEntries = 256
-	regexCacheSize    = 64 << 20
-)
-
-func compileRegex(ctx *Context, pattern string, flags int) (*regex.Regex, error) {
-	key := regexKey{pattern, flags}
-	c := &regexCache
-	if m := c.m.Load(); m != nil {
-		if re := (*m)[key]; re != nil {
-			return re, nil
-		}
+func compileRegex(ctx *Context, collation, pattern string, flags int) (*regex.Regex, error) {
+	if collation == optimizer.IndeterminateCollation {
+		return nil, indeterminateCollation("regular expression")
 	}
-	re, err := regex.Compile(pattern, flags, regex.CtypeUnicode, regexInterrupt(ctx))
+	re, err := regex.Cached(pattern, flags, regex.CtypeOf(collation), regexInterrupt(ctx))
 	if err != nil {
 		return nil, regexError(err, "invalid regular expression")
 	}
-	key.pattern = strings.Clone(pattern) // it can stand in memory of the query
-
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	next := make(map[regexKey]*regex.Regex, regexCacheEntries)
-	c.size = re.Size()
-	if m := c.m.Load(); m != nil {
-		drop := len(*m) >= regexCacheEntries
-		for k, old := range *m {
-			// Half of a full map goes, chosen by chance: which entry was used
-			// last is not known.
-			if drop && rand.IntN(2) == 0 || k == key || c.size+old.Size() > regexCacheSize {
-				continue
-			}
-			next[k] = old
-			c.size += old.Size()
-		}
-	}
-	next[key] = re
-	c.m.Store(&next)
 	return re, nil
 }
 
@@ -85,8 +39,8 @@ func regexError(err error, what string) error {
 	return &ExecError{Code: "2201B", Message: what + ": " + err.Error()}
 }
 
-func regexMatches(ctx *Context, pattern, s string, flags int) (bool, error) {
-	re, err := compileRegex(ctx, pattern, flags|regex.NoSub)
+func regexMatches(ctx *Context, collation, pattern, s string, flags int) (bool, error) {
+	re, err := compileRegex(ctx, collation, pattern, flags|regex.NoSub)
 	if err != nil {
 		return false, err
 	}
@@ -160,11 +114,11 @@ type regexMatchList struct {
 // findRegexMatches is setup_regexp_matches. ignoreDegenerate is for the split
 // functions: it leaves out matches of nothing at the ends of the string and
 // right after another match.
-func findRegexMatches(ctx *Context, s, pattern string, flags int, global bool, start int, subpatterns, ignoreDegenerate bool) (*regexMatchList, error) {
+func findRegexMatches(ctx *Context, collation, s, pattern string, flags int, global bool, start int, subpatterns, ignoreDegenerate bool) (*regexMatchList, error) {
 	if !subpatterns {
 		flags |= regex.NoSub
 	}
-	re, err := compileRegex(ctx, pattern, flags)
+	re, err := compileRegex(ctx, collation, pattern, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -231,21 +185,21 @@ func (l *regexMatchList) nth(n, subexpr int64) (regex.Span, bool) {
 	return sp, sp.So >= 0 && sp.Eo >= 0
 }
 
-func regexpMatches(ctx *Context, s, pattern, opts string) (*regexMatchList, error) {
+func regexpMatches(ctx *Context, collation, s, pattern, opts string) (*regexMatchList, error) {
 	flags, global, err := regexOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	return findRegexMatches(ctx, s, pattern, flags, global, 0, true, false)
+	return findRegexMatches(ctx, collation, s, pattern, flags, global, 0, true, false)
 }
 
 // regexpSplit gives the parts for regexp_split_to_table and _to_array.
-func regexpSplit(ctx *Context, name, s, pattern, opts string) ([]string, error) {
+func regexpSplit(ctx *Context, collation, name, s, pattern, opts string) ([]string, error) {
 	flags, err := regexOptionsNoGlobal(name, opts)
 	if err != nil {
 		return nil, err
 	}
-	l, err := findRegexMatches(ctx, s, pattern, flags, true, 0, false, true)
+	l, err := findRegexMatches(ctx, collation, s, pattern, flags, true, 0, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +229,7 @@ func regexOptionsNoGlobal(name, opts string) (int, error) {
 
 // regexpReplace is replace_text_regexp: it replaces the nth match from start on,
 // or all if n is 0.
-func regexpReplace(ctx *Context, s, pattern, replacement string, flags, start int, n int64) (string, error) {
+func regexpReplace(ctx *Context, collation, s, pattern, replacement string, flags, start int, n int64) (string, error) {
 	// Captures cost time, so they are asked for only if the replacement has
 	// a reference to one.
 	hasEscape, hasRef := false, false
@@ -292,7 +246,7 @@ func regexpReplace(ctx *Context, s, pattern, replacement string, flags, start in
 		flags |= regex.NoSub
 		pm = pm[:1]
 	}
-	re, err := compileRegex(ctx, pattern, flags)
+	re, err := compileRegex(ctx, collation, pattern, flags)
 	if err != nil {
 		return "", err
 	}
@@ -370,8 +324,8 @@ func appendRegexReplacement(out *strings.Builder, repl string, text *regex.Text,
 // regexSubstring is textregexsubstr: substring(text from pattern). If the
 // pattern has captures, the first one is the result, also when it took no part
 // in the match.
-func regexSubstring(ctx *Context, s, pattern string) (Datum, error) {
-	re, err := compileRegex(ctx, pattern, regex.Advanced)
+func regexSubstring(ctx *Context, collation, s, pattern string) (Datum, error) {
+	re, err := compileRegex(ctx, collation, pattern, regex.Advanced)
 	if err != nil {
 		return NullDatum, err
 	}
@@ -415,7 +369,7 @@ func evalRegexpFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Cont
 	if n < 2 || n > len(args) {
 		return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(), Message: fmt.Sprintf("function %s does not exist", name)}
 	}
-	null := false
+	collation, null := x.Collation, false
 	for i, a := range x.Args {
 		d, err := evalExprSlot(a, slot, ctx)
 		if err != nil {
@@ -452,7 +406,7 @@ func evalRegexpFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		if err != nil {
 			return NullDatum, err
 		}
-		ok, err := regexMatches(ctx, pattern, s, flags)
+		ok, err := regexMatches(ctx, collation, pattern, s, flags)
 		if err != nil {
 			return NullDatum, err
 		}
@@ -465,14 +419,14 @@ func evalRegexpFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Cont
 				return NullDatum, err
 			}
 		}
-		l, err := regexpMatches(ctx, s, pattern, text(2))
+		l, err := regexpMatches(ctx, collation, s, pattern, text(2))
 		if err != nil || l.n == 0 {
 			return NullDatum, err
 		}
 		return l.array(0), nil
 
 	case "regexp_split_to_array":
-		parts, err := regexpSplit(ctx, name, s, pattern, text(2))
+		parts, err := regexpSplit(ctx, collation, name, s, pattern, text(2))
 		if err != nil {
 			return NullDatum, err
 		}
@@ -508,7 +462,7 @@ func evalRegexpFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		if n <= 4 && global {
 			count = 0
 		}
-		out, err := regexpReplace(ctx, s, pattern, args[2].StringValue(), flags, int(start-1), count)
+		out, err := regexpReplace(ctx, collation, s, pattern, args[2].StringValue(), flags, int(start-1), count)
 		if err != nil {
 			return NullDatum, err
 		}
@@ -540,7 +494,7 @@ func evalRegexpFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		if err != nil {
 			return NullDatum, err
 		}
-		l, err := findRegexMatches(ctx, s, pattern, flags, true, int(start-1), subexpr > 0, false)
+		l, err := findRegexMatches(ctx, collation, s, pattern, flags, true, int(start-1), subexpr > 0, false)
 		if err != nil {
 			return NullDatum, err
 		}
@@ -581,12 +535,12 @@ func regexpSRFArgs(row Row, ctx *Context, exprs []optimizer.Expr) (args [3]strin
 	return args, null, nil
 }
 
-func evalRegexpMatchesSRF(row Row, ctx *Context, exprs []optimizer.Expr) ([]Datum, error) {
+func evalRegexpMatchesSRF(row Row, ctx *Context, collation string, exprs []optimizer.Expr) ([]Datum, error) {
 	args, null, err := regexpSRFArgs(row, ctx, exprs)
 	if err != nil || null {
 		return nil, err
 	}
-	l, err := regexpMatches(ctx, args[0], args[1], args[2])
+	l, err := regexpMatches(ctx, collation, args[0], args[1], args[2])
 	if err != nil {
 		return nil, err
 	}
@@ -597,12 +551,12 @@ func evalRegexpMatchesSRF(row Row, ctx *Context, exprs []optimizer.Expr) ([]Datu
 	return vals, nil
 }
 
-func evalRegexpSplitToTable(row Row, ctx *Context, exprs []optimizer.Expr) ([]Datum, error) {
+func evalRegexpSplitToTable(row Row, ctx *Context, collation string, exprs []optimizer.Expr) ([]Datum, error) {
 	args, null, err := regexpSRFArgs(row, ctx, exprs)
 	if err != nil || null {
 		return nil, err
 	}
-	parts, err := regexpSplit(ctx, "regexp_split_to_table", args[0], args[1], args[2])
+	parts, err := regexpSplit(ctx, collation, "regexp_split_to_table", args[0], args[1], args[2])
 	if err != nil {
 		return nil, err
 	}

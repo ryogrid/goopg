@@ -1,0 +1,276 @@
+-- Cursors whose rows do not fit into work_mem.
+set work_mem = '64kB';
+SET
+create table cw (a int primary key, b text);
+CREATE TABLE
+insert into cw select i, 'row ' || i || repeat('x', 50) from generate_series(1, 20000) i;
+INSERT 0 20000
+analyze cw;
+ANALYZE
+begin;
+BEGIN
+declare c scroll cursor for select a, left(b, 9) from cw order by b desc;
+DECLARE CURSOR
+fetch 2 from c;
+ a  |   left    
+----+-----------
+  9 | row 9xxxx
+ 99 | row 99xxx
+(2 rows)
+
+move all in c;
+MOVE 19998
+fetch backward 3 from c;
+   a   |   left    
+-------+-----------
+ 10000 | row 10000
+ 10001 | row 10001
+ 10002 | row 10002
+(3 rows)
+
+fetch absolute 11000 from c;
+   a   |   left    
+-------+-----------
+ 18101 | row 18101
+(1 row)
+
+fetch backward 2 from c;
+   a   |   left    
+-------+-----------
+ 18102 | row 18102
+ 18103 | row 18103
+(2 rows)
+
+fetch relative -5000 from c;
+  a   |   left    
+------+-----------
+ 4602 | row 4602x
+(1 row)
+
+fetch first from c;
+ a |   left    
+---+-----------
+ 9 | row 9xxxx
+(1 row)
+
+fetch last from c;
+   a   |   left    
+-------+-----------
+ 10000 | row 10000
+(1 row)
+
+fetch next from c;
+ a | left 
+---+------
+(0 rows)
+
+fetch prior from c;
+   a   |   left    
+-------+-----------
+ 10000 | row 10000
+(1 row)
+
+move backward all in c;
+MOVE 19999
+fetch next from c;
+ a |   left    
+---+-----------
+ 9 | row 9xxxx
+(1 row)
+
+commit;
+COMMIT
+-- the current row, after steps back
+begin;
+BEGIN
+declare c scroll cursor for select a from cw where a > 0;
+DECLARE CURSOR
+move 15000 in c;
+MOVE 15000
+move backward 3000 in c;
+MOVE 3000
+fetch relative 0 from c;
+   a   
+-------
+ 12000
+(1 row)
+
+delete from cw where current of c;
+DELETE 1
+fetch backward 1 from c;
+   a   
+-------
+ 11999
+(1 row)
+
+delete from cw where current of c;
+DELETE 1
+select a from generate_series(1, 20000) a except select a from cw order by a;
+   a   
+-------
+ 11999
+ 12000
+(2 rows)
+
+rollback;
+ROLLBACK
+-- holdable cursors keep their rows after the transaction
+begin;
+BEGIN
+declare h cursor with hold for select a, left(b, 9) from cw order by a;
+DECLARE CURSOR
+declare hn no scroll cursor with hold for select a from cw order by a desc;
+DECLARE CURSOR
+declare hs scroll cursor with hold for select a + 1 as a1 from cw order by b;
+DECLARE CURSOR
+fetch 3 from h;
+ a |   left    
+---+-----------
+ 1 | row 1xxxx
+ 2 | row 2xxxx
+ 3 | row 3xxxx
+(3 rows)
+
+move 100 in hn;
+MOVE 100
+commit;
+COMMIT
+insert into cw values (0, 'later');
+INSERT 0 1
+select count(*) > 0 as files from pg_ls_dir('base/pgsql_tmp');
+ files 
+-------
+ t
+(1 row)
+
+fetch 2 from h;
+ a |   left    
+---+-----------
+ 4 | row 4xxxx
+ 5 | row 5xxxx
+(2 rows)
+
+move 19990 in h;
+MOVE 19990
+fetch all from h;
+   a   |   left    
+-------+-----------
+ 19996 | row 19996
+ 19997 | row 19997
+ 19998 | row 19998
+ 19999 | row 19999
+ 20000 | row 20000
+(5 rows)
+
+fetch 2 from hn;
+   a   
+-------
+ 19900
+ 19899
+(2 rows)
+
+fetch backward 1 from hn;
+ERROR:  cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+fetch last from hs;
+ a1 
+----
+ 10
+(1 row)
+
+fetch backward 2 from hs;
+  a1  
+------
+  100
+ 1000
+(2 rows)
+
+fetch absolute 7 from hs;
+  a1   
+-------
+ 10007
+(1 row)
+
+close h; close hn; close hs;
+CLOSE CURSOR
+CLOSE CURSOR
+CLOSE CURSOR
+select count(*) > 0 as files from pg_ls_dir('base/pgsql_tmp');
+ files 
+-------
+ f
+(1 row)
+
+-- a cursor of a subtransaction goes with it, also after it has gone back
+begin;
+BEGIN
+savepoint s;
+SAVEPOINT
+declare c cursor for select a from cw;
+DECLARE CURSOR
+move 12000 in c;
+MOVE 12000
+move 1 in c;
+MOVE 1
+move backward 11990 in c;
+MOVE 11990
+fetch 1 from c;
+ a  
+----
+ 12
+(1 row)
+
+rollback to s;
+ROLLBACK
+select name from pg_cursors;
+ name 
+------
+(0 rows)
+
+rollback;
+ROLLBACK
+-- an error in the middle of a FETCH ALL comes before any row
+begin;
+BEGIN
+declare c cursor for select 10 / (a - 9000) from cw where a > 8995;
+DECLARE CURSOR
+fetch all from c;
+ERROR:  division by zero
+rollback;
+ROLLBACK
+-- all rows at once, counted by psql
+begin;
+BEGIN
+declare c cursor for select a, b from cw;
+DECLARE CURSOR
+\o /dev/null
+fetch all from c;
+\o
+fetch all from c;
+ a | b 
+---+---
+(0 rows)
+
+fetch backward 1 from c;
+ a |   b   
+---+-------
+ 0 | later
+(1 row)
+
+commit;
+COMMIT
+-- loops of PL/pgSQL
+do $$
+declare r record; n bigint := 0; c scroll cursor for select a from cw order by a;
+begin
+  for r in select a, b from cw loop n := n + r.a; end loop;
+  raise notice '%', n;
+  open c; move all in c; fetch prior from c into r; raise notice '%', r;
+  move backward 15000 in c; fetch prior from c into r; raise notice '%', r;
+end $$;
+NOTICE:  200010000
+NOTICE:  (20000)
+NOTICE:  (4999)
+DO
+drop table cw;
+DROP TABLE

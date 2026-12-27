@@ -48,10 +48,10 @@ func earlyQualFor(pred optimizer.Expr, child any) *indexEarlyQual {
 }
 
 // open prepares the condition for the scan with the types info.
-func (q *indexEarlyQual) open(ctx *Context, info []colTypeInfo, enums bool) {
+func (q *indexEarlyQual) open(ctx *Context, info []colTypeInfo) {
 	q.slab, q.idx, q.judged = q.slab[:0], noExpr, false
-	if enums || q.pf.MaxCols > len(info) {
-		return // applyEnumColumns comes later
+	if q.pf.MaxCols > len(info) {
+		return
 	}
 	q.idx = q.slab.buildQual(q.pf.pred, ctx)
 	q.info = prefilterSkipInfo(info, q.pf.MaxCols, q.pf.pred)

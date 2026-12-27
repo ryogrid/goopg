@@ -67,7 +67,8 @@ func (e *connEntry) startLost() bool {
 	if !ok {
 		return false
 	}
-	lost := e.conn.ConsumeInput() != nil
+	// ConsumeInput knows only what the goroutine that reads has got so far.
+	lost := e.conn.PeerClosed() || e.conn.ConsumeInput() != nil
 	if !lost && !e.conn.IsBusy() {
 		lost, _ = p.end(context.Background()) // the transaction has failed already
 	}

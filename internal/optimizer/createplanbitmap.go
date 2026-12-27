@@ -63,7 +63,7 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	var drop map[Expr]bool
 	if child := p.Children[0]; child.Kind == PathBitmapIndexScan {
 		for _, c := range child.IndexClauses {
-			if c.ri == nil && c.local != nil {
+			if c.ri == nil && c.local != nil && !isPatternQual(c.local) {
 				if drop == nil {
 					drop = map[Expr]bool{}
 				}

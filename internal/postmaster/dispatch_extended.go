@@ -25,13 +25,15 @@ import (
 //
 // Bind parameters go through the input function of their type (bindDatums) into
 // executor.Context.Params.
-func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, plans *planSource, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, portal *portalState, limit int32, procNum int32, dbName string, connTx *connTxState) (result *extendedQueryResult, _ *extendedQueryError) {
+	query, plans, params := portal.Statement.Query, &portal.Statement.Plans, portal.Params
+	resumed := portal.cur != nil // the statement was planned and started before
 	// DROP DATABASE has real parser grammar (a generic no-op DDL absorption,
 	// DropCompatStmt) that would otherwise shadow tryHandleDatabaseDDL's real
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
 	// identical pre-parse check (dispatch.go) for the full explanation.
 	if kind, _ := classifyDatabaseDDL(query); kind == databaseDDLDrop {
-		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sess); handled {
+		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sess); handled {
 			return res, qerr
 		}
 	}
@@ -67,7 +69,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
-	if cacheable && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
+	if !resumed && cacheable && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 		if e, ok := s.pc.lookup(cacheKey); ok && (len(params) == 0 || e.valueFree && mode != "force_custom_plan") {
 			node, rels = e.node, e.rels
 			if len(params) > 0 {
@@ -75,14 +77,14 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			}
 		}
 	}
-	if node == nil {
+	if node == nil && !resumed {
 		stmts, err := plans.parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the
 			// simple-query path uses in dispatchSimpleQueryViaExecutor) — try
 			// that bypass here too before surfacing a syntax error. M0119-0004.
-			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sess); handled {
+			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sess); handled {
 				return res, qerr
 			}
 			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.DBName, connTx.actingRole(), connTx.SessionUser); handled {
@@ -134,9 +136,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			return &extendedQueryResult{CommandTag: tag}, nil
 		}
 	} else {
-		// Cache hit: the query was already parsed and planned once (it could not
-		// be in the cache otherwise). Log the statement exactly as the miss path
-		// does, then fall through to the executor on the cached node.
+		// Cache hit, or the next rows of an open portal: the query was parsed and
+		// planned before. Log the statement exactly as the miss path does, then
+		// fall through to the executor.
 		stmtStart := time.Now()
 		wasLogged := s.logStatement("extended", query, sess, connTx)
 		defer s.logDuration(stmtStart, wasLogged, "extended", query, sess, connTx)
@@ -455,9 +457,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	ectx.Activity = s.cfg.Activity // shows what the statement waits for
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.SyncRep = s.cfg.SyncRep
-	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
-	ectx.AsyncCommit = sessionAsyncCommit(sess)
+	s.wireSyncRep(ectx, sess, w)
 	if s.applyLauncher != nil {
 		ectx.OnSubscriptionChange = s.applyLauncher.Wake
 		if s.replHandler != nil && connTx != nil {
@@ -509,10 +509,19 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	ectx.Params = datums
 
+	if resumed {
+		res, err := s.runPortal(stmtCtx, w, ectx, portal, limit)
+		if err != nil {
+			ectx.NoteStatementFailed()
+			return nil, newExtendedQueryError(err)
+		}
+		s.writeBackConnTxState(ectx, connTx)
+		return res, nil
+	}
 	if cursor {
 		// PerformCursorOpen plans with the values.
 		ectx.PlanCatalog = executor.WithParamValues(ectx, withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared))
-		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query)
+		res, err := s.extendedCursorStmt(stmtCtx, w, ectx, connTx, stmt, query, limit)
 		if err != nil {
 			return nil, newExtendedQueryError(err)
 		}
@@ -597,6 +606,19 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if err != nil {
 		return nil, newPlannerExtendedQueryError(err)
 	}
+	if limit > 0 && inBlock && onlyReads(node) {
+		err := openPortal(ectx, connTx, portal, node)
+		var res *extendedQueryResult
+		if err == nil {
+			res, err = s.runPortal(stmtCtx, w, ectx, portal, limit)
+		}
+		if err != nil {
+			ectx.NoteStatementFailed()
+			return nil, newExtendedQueryError(err)
+		}
+		s.writeBackConnTxState(ectx, connTx)
+		return res, nil
+	}
 	held := ectx.HoldTables()
 	defer held.Release()
 	defer executor.UseIndexReadSets(ectx, node)()
@@ -635,8 +657,14 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 
-	out := schemaOutput(ectx, schema)
-	var rowCount int64
+	// Outside of a transaction block the transaction ends with this Execute, so
+	// rows beyond limit are read now.
+	rows := newResultRows(ectx, w, schema, limit > 0 || changesRows(node))
+	defer func() {
+		if result == nil {
+			rows.store.Close()
+		}
+	}()
 	for {
 		slot, err := op.Next()
 		if err == executor.EOF {
@@ -649,24 +677,12 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			return nil, newExtendedQueryError(err)
 		}
 		if schema != nil {
-			row := slot.Row()
-			if err := executor.CheckDisplayable(schema, row); err != nil {
+			if err := rows.put(slot.Row()); err != nil {
 				ectx.NoteStatementFailed()
 				_ = op.Close()
 				ectx.CloseSubPlans()
 				return nil, newExtendedQueryError(err)
 			}
-			cells := make([][]byte, len(row))
-			out.NextRow()
-			for i, d := range row {
-				if d.IsNull() {
-					cells[i] = nil
-					continue
-				}
-				cells[i] = out.Append([]byte{}, i, d) // not nil, which is NULL
-			}
-			res.Rows = append(res.Rows, cells)
-			rowCount++
 		}
 	}
 	if err := op.Close(); err != nil {
@@ -703,7 +719,10 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	s.writeBackConnTxState(ectx, connTx)
 
-	res.CommandTag = commandTagFor(node, op, rowCount)
+	res.CommandTag = commandTagFor(node, op, int64(rows.n))
+	if res.store = rows.store; res.store == nil {
+		res.sent = rows.n
+	}
 	if res.CommandTag == "" {
 		res.CommandTag = "OK"
 	}

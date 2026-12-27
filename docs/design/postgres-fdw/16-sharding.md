@@ -487,8 +487,9 @@ statement fails as before, but it depends on the time which of the servers is re
 an error: servers after the one that fails may have seen a login already. That connection is given up and not kept in the cache, so `postgres_fdw_get_connections` shows what upstream shows;
 only the log of that server tells. The same if planning ends without the estimate (above).
 
-An estimate can also fail when the connections after it are made already: a table that is missing on the second server. Such a connection is marked until its first estimate has been read
-(`connEntry.unasked`), and the abort closes it without waiting for the EXPLAIN on it. For scans there is no such case, since upstream connects to all servers before the first DECLARE.
+An estimate can also fail when the connections after it are made already: a table that is missing on the second server. Such a connection is marked (`connEntry.unasked`)
+until the loop over the relations has ended, which knows whether a plain loop had come to the relation that asked for it (`FdwEnv.Reached`). If not, the end of the (sub)transaction closes it
+without waiting for the EXPLAIN on it. For scans there is no such case, since upstream connects to all servers before the first DECLARE.
 
 **End of the transaction.** A `pendingConnect` that was not processed is dropped at COMMIT, at ABORT, and at the end of the subtransaction that began it (`dropConnect`), without waiting, a command to the server or a warning. The goroutine's context is
 cancelled; whoever comes last, goroutine or session, closes the connection. So the 30 seconds that an abort may wait for an unread EXPLAIN do not apply here.
@@ -500,6 +501,9 @@ the statement is cancelled. What is new is that the others are connected meanwhi
 is closed at the end of the transaction, like one that changed after connecting.
 
 **A connection of an earlier statement.** The goroutine ends with the statement that began it. If a later statement of the transaction finds such a connection, it connects anew instead of reporting a cancel that nobody asked for.
+
+**A cached connection that is dead.** START TRANSACTION is sent to it without waiting, and the statement may fail elsewhere before the answer is read. The abort then asks the socket whether the server has hung up (`PeerClosed`),
+since `ConsumeInput` knows only what the goroutine that reads has got so far, unlike libpq's. A connection that is lost while the abort cancels START TRANSACTION is closed without a warning, too: nothing was done on it.
 
 **Several users.** After a failure all scans that have the `RemoteConn` get the same error (`failedConnect`). If the server refused START TRANSACTION or SAVEPOINT, the connection
 counts as lost until the local transaction ends, as in `begin_remote_xact`. `postgres_fdw_get_connections` does not show a connection that is still being made.
@@ -514,8 +518,23 @@ connection that turned out to be dead, are waited for one after the other.
 **One server.** An async scan, or an estimate, of a single server connects in a goroutine as well, and is waited for at once. The statements are the same.
 
 **Tests.** `connection_connect_test.go`: three servers that answer only when all have been asked; COMMIT, ABORT and cancel with a connection that waits or is made and not processed, where the server must see it closed; breaks at
-START TRANSACTION and at `SET`; the text of a refusal; a changed mapping; the check of the password before any packet; a panic; connections of an earlier statement or a subtransaction; a refused START TRANSACTION. `TestPort_PostgresFdwConnects` runs statements over four servers, of which some refuse or have no
+START TRANSACTION and at `SET`; the text of a refusal; a changed mapping; the check of the password before any packet; a panic; connections of an earlier statement or a subtransaction; a refused START TRANSACTION or SAVEPOINT; a connection that dies at the abort. `TestPort_PostgresFdwConnects` runs statements over four servers, of which some refuse or have no
 mapping or no table, with and without remote estimates, on goopg and on PostgreSQL: the same error, the same connections left, and no packet to the servers of pruned partitions; also below savepoints and for cursors.
+
+## 10c. One member of a UNION ALL left (S-14)
+
+PostgreSQL gives each member of a simple UNION ALL the pathkeys of the query (`set_append_rel_pathlist`) and removes an Append over one child, so
+`SELECT ... FROM (SELECT * FROM t1 UNION ALL SELECT * FROM t2 WHERE false) o ORDER BY x` lets the server of `t1` sort. goopg plans the member before the
+order is known. The query above therefore plans the scan again with its own pathkeys (`addOnlyMemberPaths`) and adds the sorted paths to the relation; the
+costs decide.
+
+- Only simple members (`is_safe_append_member`: a plain table and its columns). One with expressions or a WHERE of its own keeps its local Sort, as in
+  PostgreSQL. Conditions of the query above are sent.
+- Both paths cost what the scan costs, since PostgreSQL gives an Append over one child the cost of the child.
+- Not done: ORDER BY of the set operation itself (`SELECT ... UNION ALL SELECT ... WHERE false ORDER BY x`) sorts here, where PostgreSQL's
+  `flatten_simple_union_all` lets the server sort; and with `use_remote_estimate` the orders of merge joins are not asked for.
+- Such a member is not joined with other tables on its server, because PostgreSQL does not do it: the member is not a base relation of the query.
+- The names of the columns are those of the UNION ALL, and the order is given in them; the server gets those of the member.
 
 ## 11. goopg as a shard (S-14)
 
@@ -531,11 +550,13 @@ adds up over the shards.
 - The scans below a cursor may return their own row (`BorrowRows`), since the cursor copies what it keeps.
 - **Plan of a cursor** (`PlannerSettings.ForCursor`). It is planned for `cursor_tuple_fraction` of the rows, as in PostgreSQL, so a shard prefers index
   scans, merge joins and sorted aggregation. A `work_mem` of 512 MB, the default of goopg, then gives a nested loop with Memoize where 4 MB, the default
-  of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
+  of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery that is all of FROM
+  is planned for the same part of its rows (`subqueryTupleFraction`), unless the query above it groups, sorts or joins; the arms of UNION ALL are planned for all rows, as in PostgreSQL.
   Checked on 2026-12-28 with one of 16 shards (18,702 orders, 74,275 lines) and the cursors for the joins of Q18, with and without `customer`: the same joins as PostgreSQL
   at 4 MB and at 512 MB, with costs up to 2% apart.
-- **The grouped view** (`order_qty`). For its cursor PostgreSQL groups in the order of the index, since the fraction applies to a subquery too; goopg hashes a sequential scan. All rows are read in the
-  end: 286 million instructions in user mode, against 348 million with PostgreSQL's plan in goopg and 348 million in PostgreSQL (a build with assertions). So the plan stays.
+- **The grouped view** (`order_qty`). For its cursor both group in the order of the index, since the fraction applies to the subquery of the view too, with the same costs (0.42..5990.73 for the index
+  scan, 2722.12 for the first row of a hashed grouping). All rows are read in the end: 348 million instructions in user mode in goopg, 348 million in PostgreSQL (a build with assertions), and 286 million
+  in goopg with the hashed grouping, which `cursor_tuple_fraction = 1` on the shard gives.
 - **Rows of a merge join.** Over sorted inputs it copies each row into the memory of a row it has released, and it builds the joined row in the same
   memory each time. A consumer that keeps the row must copy it, which is the rule for every slot.
 - **Columns that nobody reads.** The probe of a nested loop decodes only what the join, its parent and its own condition read (`nliReadSets`), and a

@@ -20,12 +20,12 @@ func TestRegexCacheConcurrentUse(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range 2000 {
-				n := (i*7 + w) % (2 * regexCacheEntries)
+				n := (i*7 + w) % 600
 				if i%2 == 0 {
 					n = i % 5
 				}
 				s := fmt.Sprintf("xx%dyy", n)
-				out, err := regexpReplace(nil, s, fmt.Sprintf("x*(%d)(y)", n), `<\1>`, regex.Advanced, 0, 1)
+				out, err := regexpReplace(nil, "", s, fmt.Sprintf("x*(%d)(y)", n), `<\1>`, regex.Advanced, 0, 1)
 				if want := fmt.Sprintf("<%d>y", n); err != nil || out != want {
 					t.Errorf("%s: %q, %v", s, out, err)
 					return
@@ -34,9 +34,6 @@ func TestRegexCacheConcurrentUse(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := len(*regexCache.m.Load()); n > regexCacheEntries {
-		t.Errorf("%d entries in the cache", n)
-	}
 }
 
 func TestRegexCancel(t *testing.T) {
@@ -49,7 +46,7 @@ func TestRegexCancel(t *testing.T) {
 	for i := range 200 {
 		fmt.Fprint(&text, i)
 	}
-	_, err := regexMatches(ctx, `^(.+)(.+)(.+)(.+)\4\3\2\1$`, text.String(), regex.Advanced)
+	_, err := regexMatches(ctx, "", `^(.+)(.+)(.+)(.+)\4\3\2\1$`, text.String(), regex.Advanced)
 	if ee, ok := err.(*ExecError); !ok || ee.Code != "57014" {
 		t.Errorf("error %v", err)
 	}

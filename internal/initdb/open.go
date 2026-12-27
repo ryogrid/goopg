@@ -1230,7 +1230,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeBufferPin, activity.WaitBufferPin)
 		}
 	}
-	pool.OnPinDone = func() {
+	pool.OnPinDone = func(by *storage.Pool) {
 		// The WAIT-EVENT window is emitted for every registered backend
 		// regardless of track_io_timing (upstream reports IO waits
 		// unconditionally); only the read_time ACCUMULATION stays gated on
@@ -1239,7 +1239,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddReadTimeNanos(int64(d))
+				by.AddReadTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1250,11 +1250,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileWrite)
 		}
 	}
-	pool.OnFlushDone = func() {
+	pool.OnFlushDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddWriteTimeNanos(int64(d))
+				by.AddWriteTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1265,11 +1265,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileExtend)
 		}
 	}
-	pool.OnExtendDone = func() {
+	pool.OnExtendDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddExtendTimeNanos(int64(d))
+				by.AddExtendTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1576,6 +1576,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		commitStampMu.RLock()
 		defer commitStampMu.RUnlock()
 		var payload []byte
+		wait := txnMgr.CommitWaitOf(xid)
+		feedback := wait != nil && wait.ApplyFeedback
 		var perr error
 		// xact_time: the transaction's stop timestamp
 		// (GetCurrentTransactionStopTimestamp), taken as its end record is
@@ -1628,9 +1630,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			if txnMgr.TakeRelcacheInvalPending() {
 				// A6: PG xl_xact_commit with HAS_INVALS (xid in the header).
 				if twoPhase {
-					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, xlog.XactAELocks)
+					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, commitOpts(feedback, xlog.XactAELocks)...)
 				} else {
-					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
+					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, commitOpts(feedback, xactAELockOpts(txnMgr, xid)...)...)
 				}
 				_ = catalog.WithRelCacheInitLock(func() error {
 					if err := catalog.RelcacheInitFileUnlink(abs, catalog.DefaultDBOid); err != nil {
@@ -1649,9 +1651,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					return bootstrapRelcacheInitFiles(abs)
 				})
 			} else if twoPhase {
-				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, xlog.XactAELocks)
+				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, commitOpts(feedback, xlog.XactAELocks)...)
 			} else {
-				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
+				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, commitOpts(feedback, xactAELockOpts(txnMgr, xid)...)...)
 			}
 		case transam.XactAbort:
 			// The relations the transaction created go into the abort record;
@@ -1678,6 +1680,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_, endLSN, err := walWriter.Append(payload)
 		if err != nil {
 			return err
+		}
+		if wait != nil {
+			wait.EndLSN = endLSN
 		}
 		// Synchronous commit (M0042-0003): flush the commit WAL record to
 		// disk before returning to the client so the transaction is durable
@@ -2916,6 +2921,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
+	}
+
+	if err := checkUserTypeFormats(abs, cat, !standby && !recovery); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
 	}
 
 	if have := readGoopgFeatures(abs); !standby && !recovery && (!have[multiXactWALFeature] || !have[ctidHalvesFeature]) {
@@ -4617,7 +4629,8 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				}
 				exprKey = &exprKeys[nextExpr]
 				nextExpr++
-				col = catalog.Column{Type: catalog.Type{Name: exprKey.TypeName}}
+				col = catalog.Column{Type: exprKey.Type}
+				col.Type.Class = cat.TypeClass(col.Type, tbl.DBOid)
 			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
 				continue
 			} else {
@@ -4656,7 +4669,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				emptied[tbl] = true
 				classOID = 0
 			}
-			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, methodOID))
+			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type, methodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit
 			// COLLATE" — it now carries the key column's own collation for
 			// every collatable key, because a real PG 18.3 cannot compare an
@@ -4958,7 +4971,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
 				columns := make(map[int]catalog.ColumnStats, len(rows))
 				for _, sr := range rows {
-					columns[int(sr.StaAttNum)-1] = columnStatsOf(sr)
+					columns[int(sr.StaAttNum)-1] = columnStatsOf(cat, sr)
 				}
 				executor.RestoreIndexKeyRelation(cat, idx, columns)
 			}
@@ -4974,7 +4987,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx < 0 || idx >= len(colStats) {
 				continue
 			}
-			cs := columnStatsOf(sr)
+			cs := columnStatsOf(cat, sr)
 			if sr.StaInherit {
 				if inhStats == nil {
 					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
@@ -5018,7 +5031,16 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 }
 
 // columnStatsOf is a row of pg_statistic as the planner's statistics.
-func columnStatsOf(sr catalog.PGStatisticRow) catalog.ColumnStats {
+func columnStatsOf(cat *catalog.InMemory, sr catalog.PGStatisticRow) catalog.ColumnStats {
+	if sr.EnumOID != 0 {
+		et := cat.LiveEnum(sr.EnumOID)
+		if et == nil {
+			et, _ = cat.LookupEnumByArrayOID(sr.EnumOID)
+		}
+		if et == nil || !executor.EnumStatLabels(et, sr.MCVValues) || !executor.EnumStatLabels(et, sr.HistBounds) {
+			sr.MCVValues, sr.HistBounds = nil, nil
+		}
+	}
 	// PG's sign convention: a negative stadistinct is a fraction of the
 	// relation's rows, a positive one a count. The fraction stays a
 	// fraction (ledger pq-P6); the conversion is shared with
@@ -5116,6 +5138,14 @@ func flushOriginCommit(w *xlog.Writer) func(lsn uint64) error {
 			time.Sleep(200 * time.Microsecond)
 		}
 	}
+}
+
+// commitOpts adds XACT_COMPLETION_APPLY_FEEDBACK to opts.
+func commitOpts(feedback bool, opts ...xlog.XactOption) []xlog.XactOption {
+	if feedback {
+		return append(opts, xlog.XactApplyFeedback)
+	}
+	return opts
 }
 
 // xactAELockOpts is XactLogCommitRecord / XactLogAbortRecord's

@@ -49,6 +49,9 @@ func (o *textOutput) text(ctx *Context, d Datum) string {
 	if d.Kind == KindBool {
 		return strconv.FormatBool(d.BoolValue())
 	}
+	if o.f.kind == outputInet && d.Kind == KindString {
+		return networkShow(d.StringValue())
+	}
 	var buf [64]byte
 	return string(o.f.append(buf[:0], d, o.currentStyle(ctx), ctx))
 }

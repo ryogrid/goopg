@@ -367,6 +367,7 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 		}()
 	}
 	defer forgetDomains(o.ctx)
+	defer forgetEnums(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if slot, err = o.execute(); err != nil {
 		err = planErrorAsExec(err)
@@ -1292,7 +1293,7 @@ func (o *ddlOp) publicationRowFilter(tbl *catalog.Table, e parser.Expr) (string,
 	if err != nil || len(stmts) != 1 {
 		return "", &ExecError{Code: "42601", Message: "invalid publication WHERE expression"}
 	}
-	if _, err := optimizer.Plan(stmts[0], ctxPlanCatalog(o.ctx)); err != nil {
+	if _, err := optimizer.Plan(stmts[0], optimizer.WithoutWrappers(ctxPlanCatalog(o.ctx))); err != nil {
 		return "", err
 	}
 	return text, nil
@@ -13774,7 +13775,7 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 	sctx := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctx.Release()
 	sameShape := leafTbl == targetTbl
-	info := resolveColTypeInfo(leafTbl.Columns)
+	info := o.ctx.resolveColTypes(leafTbl.Columns)
 	var inserter committedInserter
 	var leafRow Row
 	var outRow Row
@@ -14372,9 +14373,9 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		if opName == "" {
 			continue
 		}
-		var typeName string
+		var typ catalog.Type
 		if i < len(cols) && cols[i] != nil {
-			typeName = cols[i].Type.Name
+			typ = cols[i].Type
 		} else if i < len(colExprs) && colExprs[i] != nil {
 			// An expression key's opclass is checked against the
 			// expression's type (ComputeIndexAttrs uses exprType), so
@@ -14382,13 +14383,14 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			// M0148-0001c3a8.
 			if pe, rerr := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
-					typeName = rt.Name
+					typ = rt
+					typ.Class = o.ctx.inMemory().TypeClass(rt, tbl.DBOid)
 				}
 			}
 		}
 		methodOID := catalog.AccessMethodOIDByName(idx.Method)
-		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typeName, methodOID); named != 0 &&
-			named == o.ctx.Catalog.ResolveIndexColumnOpclassOID("", typeName, methodOID) {
+		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typ, methodOID); named != 0 &&
+			named == o.ctx.Catalog.ResolveIndexColumnOpclassOID("", typ, methodOID) {
 			idx.ColOpClasses[i] = ""
 		}
 	}
@@ -14626,18 +14628,10 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	sctxDDL := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctxDDL.Release()
 	hasExpr := indexHasExprKey(idx)
-	info := resolveColTypeInfo(tbl.Columns)
+	info := o.ctx.resolveColTypes(tbl.Columns)
 	if !hasExpr && predExpr == nil {
 		for i := range info {
 			info[i].skip = !slices.ContainsFunc(cols, func(c *catalog.Column) bool { return c != nil && c.Ordinal == i })
-		}
-	}
-	enums := make([]*catalog.EnumType, len(cols))
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for i, c := range cols {
-			if c != nil {
-				enums[i], _ = im.LookupEnum(c.Type.Name)
-			}
 		}
 	}
 	var inserter committedInserter
@@ -14700,23 +14694,6 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				return nil, unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, decErr)
 			}
 			row := scanRow
-			// For enum columns, convert KindString labels to KindEnum (sort order)
-			// so encodeBTreeKeyForColumn can use float64 encoding consistently
-			// with the probe path. M0097-0022.
-			for i, et := range enums {
-				if et == nil || cols[i].Ordinal < 0 || cols[i].Ordinal >= len(row) {
-					continue
-				}
-				if d := &row[cols[i].Ordinal]; d.Kind == KindString {
-					label := d.StringValue()
-					for _, ev := range et.Values {
-						if ev.Label == label {
-							*d = NewEnumDatum(ev.SortOrder, label)
-							break
-						}
-					}
-				}
-			}
 			// For partial indexes, skip rows not matching the predicate.
 			if predExpr != nil {
 				full, pErr := DetoastRow(o.ctx, rel, tbl.Columns, row)
@@ -14913,9 +14890,9 @@ func (o *ddlOp) backfillBTree(tree *nbtree.BTree, tbl *catalog.Table, cols []*ca
 			// Use the format-agnostic decoder (handles both goopg and PG
 			// physical format) so rows written via COPY in PG physical
 			// format (EncodeRowPG) are correctly decoded.
-			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if err := DecodeRowIntoMctxPGTuple(scanRow, tbl.Columns, tuple.Data, tuple.Bitmap, storedNatts, sctxDDL); err != nil {
-				continue
+			if err := o.ctx.decodeHeapTupleInto(scanRow, tbl.Columns, tuple, sctxDDL); err != nil {
+				o.ctx.Pool.Unpin(slot)
+				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, err)
 			}
 			row := scanRow
 			key, hasNullKey, encErr := encodeCompositeBTreeKey(row, cols, pos)
@@ -15347,9 +15324,8 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 		// (postgres/src/backend/utils/adt/network.c:402-420). M0134-0002 C5.
 		return encodeInetBTreeKey(v, col, pos)
 	}
-	// Enum types: encode sort order as float64. M0097-0022.
-	// The caller (collectBTreeEntries) pre-converts KindString enum labels to KindEnum
-	// so both backfill and probe paths use the same float64 encoding.
+	// The key of an enum inside a composite key: its place in the type now. Only an
+	// index comparator that calls this again for each comparison may use it.
 	if v.Kind == KindEnum {
 		return nbtree.EncodeFloat8(v.EnumSortOrder()), nil
 	}
@@ -15360,14 +15336,11 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 	if v.Kind == KindString && ctx != nil {
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				label := v.StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						return nbtree.EncodeFloat8(ev.SortOrder), nil
-					}
+				if ev := labelOfValue(im, et, v.StringValue()); ev != nil {
+					return nbtree.EncodeFloat8(ev.SortOrder), nil
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", col.Type.Name, label)}
+					Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", col.Type.Name, v.StringValue())}
 			}
 		}
 	}
@@ -17307,7 +17280,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		for _, stmt := range stmts {
 			switch stmt.(type) {
 			case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-				_, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+				_, err := optimizer.Plan(stmt, optimizer.WithoutWrappers(ctxPlanCatalog(o.ctx)))
 				if pe := (*optimizer.PlanError)(nil); optimizer.IsLiteralError(err) && errors.As(err, &pe) {
 					return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
 				}
@@ -18094,6 +18067,7 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 	if err != nil || nBlocks == 0 {
 		return
 	}
+	deleted := false
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
 		pinned, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -18123,27 +18097,18 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				countCatalogChange(ctx, rel, recordRelDelete)
 				// No HEAP_XMAX_COMMITTED yet: PostgreSQL trusts hint bits, and
 				// would not see the row of a DROP that was rolled back.
-				// M0146-0063b: a deleted row leaves the page not all-visible.
-				if ctx.VM != nil {
-					ctx.VM.ClearBlock(rel, blk)
+				// The record has the xid: decoding sees a transaction that only drops.
+				if err := markHeapDeleteDirtyAndClearVM(ctx, pinned, rel, blk, lineNo, xmax, nil); err != nil {
+					ctx.Pool.MarkDirtyForceFPI(pinned)
 				}
-				// Use MarkDirtyForceFPI to emit a fresh full-page image of
-				// the post-stamp page. This overrides any stale FPI that
-				// was captured before the row existed (e.g. the mirror
-				// pg_class FPI taken at CREATE TABLE time for DBOid=5
-				// does not contain the index row added later). Without
-				// a fresh FPI, WAL replay would restore the pre-index
-				// state and the subsequent xmax stamp (if WAL-logged)
-				// would reference an invalid slot. Catalog xmax stamps
-				// survive crash recovery via the DDL WAL replay path
-				// (replayDatabaseDDLRecords / replayIndexDDLRecords);
-				// the FPI here is only needed for the heap-based catalog
-				// loader (loadUserTablesFromHeap / loadUserIndexesFromHeap).
-				ctx.Pool.MarkDirtyForceFPI(pinned)
+				deleted = true
 			}
 		}
 		pinned.Unlock()
 		ctx.Pool.Unpin(pinned)
+	}
+	if deleted {
+		logLogicalCatalogChange(ctx, rel)
 	}
 }
 
@@ -21638,6 +21603,14 @@ func (o *ddlOp) isUserTypeName(name string) bool {
 // (domain_in, coerce_to_domain), with the domain's name kept as the second result
 // for pg_attribute.atttypid. Any other type is returned unchanged.
 func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos int) (catalog.Type, string, error) {
+	t, declared, err := domainColumnTypeOf(ctx, t, schema, pos)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && err == nil {
+		t.Class = im.TypeClass(t, ctx.CurrentDatabaseOid)
+	}
+	return t, declared, err
+}
+
+func domainColumnTypeOf(ctx *Context, t catalog.Type, schema string, pos int) (catalog.Type, string, error) {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return t, "", nil
@@ -24032,19 +24005,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// store the fields to enable PL/pgSQL field access/assignment.
 		// M0097-0064, M0097-composite.
 		if s.IsComposite {
-			for _, f := range s.CompositeFields {
-				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
-					return err
-				}
-				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
-					return err
-				}
-				// DefineCompositeType → BuildDescForRelation: USAGE on each
-				// attribute type (M0148-0001j3).
-				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
-					return err
-				}
-			}
 			fields := make([]catalog.CompositeField, len(s.CompositeFields))
 			for i, f := range s.CompositeFields {
 				fields[i] = catalog.CompositeField{Name: f.Name, ColType: f.ColType, Collation: f.Collation}
@@ -24071,6 +24031,26 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			if o.relationTaken(parser.ObjectName{Schema: schema, Name: s.Name}) {
 				return relationExists(s.Name)
+			}
+			seen := map[string]bool{} // MergeAttributes
+			for _, f := range s.CompositeFields {
+				if seen[f.Name] {
+					return &ExecError{Code: "42701", Message: fmt.Sprintf("column %q specified more than once", f.Name)}
+				}
+				seen[f.Name] = true
+			}
+			for _, f := range s.CompositeFields {
+				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
+					return err
+				}
+				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
+					return err
+				}
+				// DefineCompositeType → BuildDescForRelation: USAGE on each
+				// attribute type (M0148-0001j3).
+				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
+					return err
+				}
 			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
@@ -24681,9 +24661,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if pseudoTypeOf(o.ctx, parser.ColumnType{Name: s.BaseType}) != "" {
 		return &ExecError{Code: "42804", Pos: s.TypePos(), Message: fmt.Sprintf("\"%s\" is not a valid base type for a domain", s.BaseType)}
 	}
-	if e := s.ClauseErr; e != nil { // M0110-0001e
-		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
-	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is
 	// keyed per schema (M0110-0001e2a), and pg_type typnamespace records it
@@ -24707,6 +24684,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
 		return err
 	}
+	if e := s.ClauseErr; e != nil { // M0110-0001e
+		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
+	}
+	if err := checkDomainConstraintNames(s); err != nil {
+		return err
+	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		expr, err := bindDomainCheck(o.ctx, c.Expr, baseType)
@@ -24714,6 +24697,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			return err
 		}
 		checks[i].Expr = expr
+	}
+	if err := validateDefaultExpr(s.Default, 0, o.ctx); err != nil {
+		return err
 	}
 	def, err := bindDefault(o.ctx, s.Default, catalog.Column{Name: s.Name, Type: baseType})
 	if err != nil {
@@ -24726,11 +24712,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// "Creator becomes owner" convention, mirroring execCreateType's range
 	// branch. M0122-0005 (domain follow-up).
 	d.Owner = o.currentDDLOwnerOID()
-	// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
-	// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
-	if s.NotNull {
-		cat.AddDomainNotNull(d, s.NotNullName)
-	}
 	// Resolve a user-defined enum base type's dynamically-allocated OID and
 	// record it on the domain. TypeNameToOID falls back to text for enum names,
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
@@ -24769,8 +24750,15 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
 	// may declare several CHECKs. DU-002 slice 96 (single) / slice 385 (multi).
-	for _, clause := range checks {
-		cat.AddDomainCheck(d, clause.Name, clause.Expr)
+	for i := 0; i <= len(checks); i++ {
+		// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
+		// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
+		if s.NotNull && i == s.NotNullAt() {
+			cat.AddDomainNotNull(d, s.NotNullName)
+		}
+		if i < len(checks) {
+			cat.AddDomainCheck(d, checks[i].Name, checks[i].Expr)
+		}
 	}
 	// Write a pg_type heap row (typtype='d') so pg_dump's getTypes discovers the
 	// domain and a column of the domain type round-trips as its declared type.
@@ -24797,6 +24785,37 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 		}
 		if wrote {
 			mirrorConstraintCatalogFiles(o.ctx)
+		}
+	}
+	return nil
+}
+
+// checkDomainConstraintNames refuses a constraint name that another constraint of the
+// new domain has (domainAddCheckConstraint, domainAddNotNullConstraint).
+func checkDomainConstraintNames(s *parser.CreateDomainStmt) error {
+	taken := map[string]bool{}
+	add := func(name, suffix string) error {
+		if name != "" && taken[name] {
+			return &ExecError{Code: "42710", Message: fmt.Sprintf("constraint %q for domain %q already exists", name, s.Name)}
+		}
+		for n, base := 1, s.Name+suffix; name == ""; n++ {
+			if name = base; taken[name] {
+				name, base = "", fmt.Sprintf("%s%s%d", s.Name, suffix, n)
+			}
+		}
+		taken[name] = true
+		return nil
+	}
+	for i := 0; i <= len(s.Checks); i++ {
+		if s.NotNull && i == s.NotNullAt() {
+			if err := add(s.NotNullName, "_not_null"); err != nil {
+				return err
+			}
+		}
+		if i < len(s.Checks) {
+			if err := add(s.Checks[i].Name, "_check"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -24941,6 +24960,9 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		var base catalog.Type
 		if d, ok := cat.LookupDomain(name, dbOid); ok {
 			base = d.Base
+		}
+		if err := validateDefaultExpr(s.DefaultExpr, 0, o.ctx); err != nil {
+			return withoutPosition(err) // AlterDomainDefault has no source text
 		}
 		def, err := bindDefault(o.ctx, s.DefaultExpr, catalog.Column{Name: name, Type: base})
 		if err != nil {

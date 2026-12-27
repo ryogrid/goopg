@@ -224,7 +224,7 @@ func policyUsesColumn(ctx *Context, tbl *catalog.Table, p catalog.PolicyInfo, at
 		if e == nil {
 			continue
 		}
-		_, err := optimizer.ResolveExprOver(e, storedPlanCatalog(ctx), "", []*catalog.Table{&hidden}, []string{""})
+		_, err := optimizer.ResolveExprOver(e, optimizer.WithoutWrappers(storedPlanCatalog(ctx)), "", []*catalog.Table{&hidden}, []string{""})
 		var pe *optimizer.PlanError
 		if errors.As(err, &pe) && pe.Code == "42703" {
 			return true

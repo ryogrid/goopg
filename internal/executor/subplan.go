@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -49,6 +50,8 @@ const (
 	// so an unknown operator's lifecycle assumptions are never
 	// violated.
 	rescanRebuild
+	// rescanReplay: the plan is a Materialize, which returns its rows again.
+	rescanReplay
 )
 
 // subPlanHandle is the per-sublink execution state, keyed by the
@@ -247,7 +250,12 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			kind = rescanRebuild
 		}
 	}
-	walk(n)
+	if m, ok := n.(*optimizer.Materialize); ok { // keepSubPlanRows
+		walk(m.Child)
+		kind = rescanReplay
+	} else {
+		walk(n)
+	}
 	if cacheable && subPlanContainsVolatile(n, ctx) {
 		cacheable = false
 	}
@@ -341,6 +349,16 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 			return nil, nil, err
 		}
 		h.opOpen = true
+	case rescanReplay:
+		r, ok := h.op.(rescannable)
+		if !ok || planMaterializeOp(h.op) == nil {
+			return nil, nil, fmt.Errorf("SubPlan: no materializeOp was built")
+		}
+		stat.Rescans++
+		if err := r.Rescan(); err != nil {
+			h.close()
+			return nil, nil, err
+		}
 	default: // rescanRebuild
 		h.close()
 		stat.Rebuilds++

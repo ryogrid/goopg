@@ -140,7 +140,7 @@ func (op ForeignOp) event() string {
 // error if the table cannot be modified (CheckValidResultRel).
 func newForeignTarget(cat catalog.Catalog, tbl *catalog.Table, only bool, op ForeignOp) (*ForeignTarget, error) {
 	refused := [...]string{"", ForeignInsertRefused, ForeignUpdateRefused, ForeignDeleteRefused}[op]
-	if tbl.ForeignServerName == "" || planStateOf(cat).schemaOnlyPlan() || modifyTreeOf(cat, tbl, only) != nil {
+	if tbl.ForeignServerName == "" || planStateOf(cat).withoutWrappers() || modifyTreeOf(cat, tbl, only) != nil {
 		return nil, nil
 	}
 	srv, routine, err := foreignRoutine(cat, tbl)

@@ -1733,7 +1733,7 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 	if err := fn(ectx); err != nil {
 		return err
 	}
-	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
+	if err := s.commitDatabaseDDL(tx); err != nil {
 		return fmt.Errorf("commit catalog-heap sync transaction: %w", err)
 	}
 	committed = true
@@ -1799,7 +1799,7 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if err := fn(ectx); err != nil {
 		return err
 	}
-	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
+	if err := s.commitDatabaseDDL(tx); err != nil {
 		return fmt.Errorf("commit pg_database sync transaction: %w", err)
 	}
 	committed = true
@@ -1841,7 +1841,7 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if err := executor.SyncDbRoleSettingRow(ectx, setDatabase, setRole, entries); err != nil {
 		return err
 	}
-	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
+	if err := s.commitDatabaseDDL(tx); err != nil {
 		return fmt.Errorf("commit pg_db_role_setting sync transaction: %w", err)
 	}
 	committed = true
@@ -1878,6 +1878,15 @@ func (s *Server) tryHandleDatabaseDDL(sql string, liveDBName string, actingRole 
 // tryHandleDatabaseDDLWith is tryHandleDatabaseDDL with the calling
 // session's statement context and lock identity (st may be nil).
 func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
+	before := s.databaseDDLEnd.Load()
+	handled, notice, err := s.databaseDDL(st, sql, liveDBName, actingRole, resolveCurrent)
+	if handled && err == nil && st != nil && st.syncRep != nil && s.databaseDDLEnd.Load() != before {
+		st.syncRep()
+	}
+	return handled, notice, err
+}
+
+func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
 	// CREATE / ALTER / DROP DATABASE are not read-only commands
 	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
 	// M0149-0009a.
@@ -2659,6 +2668,9 @@ type ddlCallState struct {
 	session     string // session user
 	inBlock     bool   // inside a transaction block
 	checks      settingChecks
+	// syncRep waits for the synchronous standbys: this DDL commits its catalog
+	// rows in transactions of the server's own.
+	syncRep func()
 }
 
 func (st *ddlCallState) settingChecks() settingChecks {

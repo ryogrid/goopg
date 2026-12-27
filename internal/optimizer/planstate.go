@@ -65,6 +65,8 @@ type planState struct {
 	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
 	schemaOnly bool
+	// analysisOnly says that only the errors of the analysis count (WithoutWrappers).
+	analysisOnly bool
 
 	// settings are the planner settings of the statement, for foreign-data
 	// wrappers (FdwEnv).
@@ -94,6 +96,11 @@ type planState struct {
 	// virtualMembers says that a projection has virtualMember.
 	virtualMembers bool
 	fdwErr        error
+	// catching says that planSelectWithSettings or planWithRtableSize, further up, makes
+	// a wrapperFailed the error of its caller. Without it nobody may raise one.
+	catching bool
+	// hashedExists is set in planHashedExists, which drops errFullJoinConditions.
+	hashedExists bool
 	// overlap is the loop over relations of several servers that is running.
 	overlap       *overlapping
 	fdwMemo       map[any]any
@@ -190,6 +197,9 @@ func (l lockScope) passTo(name string) inheritedLock {
 func (st *planState) hasForeignLeaves() bool { return st != nil && st.foreignLeaves }
 
 func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }
+
+// withoutWrappers says that foreign tables are planned without their wrappers.
+func (st *planState) withoutWrappers() bool { return st != nil && (st.schemaOnly || st.analysisOnly) }
 
 // groupedRelRecord is one scope's GROUP_AGG rel and the path that won it.
 type groupedRelRecord struct {

@@ -1,6 +1,7 @@
 package libpq
 
 import (
+	"context"
 	"bufio"
 	"encoding/binary"
 	"errors"
@@ -189,6 +190,17 @@ type FrameWriter struct {
 	// told the client why.
 	Terminated func() bool
 
+	// Ending, when non-nil, reports that the session is to end, and tells the
+	// client nothing.
+	Ending func() bool
+
+	// QueryContext, when non-nil, gives the statement a new context after
+	// ErrClientGone, which a cancel or the end of the session ends.
+	QueryContext func() context.Context
+
+	// OnMute runs before Mute drops the output.
+	OnMute func()
+
 	// TxStatusFn, when non-nil, supplies the 1-byte transaction status that
 	// ReadyForQuery / ReadyForQueryAfterError put in the 'Z' message: 'I'
 	// (idle), 'T' (in a transaction block) or 'E' (in a FAILED transaction
@@ -315,6 +327,31 @@ func (fw *FrameWriter) WriteFrame(typ byte, payload []byte) error {
 func (fw *FrameWriter) WriteRaw(b []byte) error {
 	_, err := fw.w.Write(b)
 	return err
+}
+
+// ErrClientGone is the cause of a statement's cancel when the client closed the
+// connection.
+var ErrClientGone = errors.New("client connection lost")
+
+// WithoutClient is the context to go on with after ErrClientGone.
+func (fw *FrameWriter) WithoutClient() context.Context {
+	if fw.QueryContext == nil {
+		return context.Background()
+	}
+	return fw.QueryContext()
+}
+
+// SessionEnding reports that the session is being terminated.
+func (fw *FrameWriter) SessionEnding() bool { return fw.Ending != nil && fw.Ending() }
+
+// Mute sends what is buffered and drops everything written later
+// (whereToSendOutput = DestNone).
+func (fw *FrameWriter) Mute() {
+	_ = fw.w.Flush()
+	if fw.OnMute != nil {
+		fw.OnMute()
+	}
+	fw.w.Reset(io.Discard)
 }
 
 // Flush flushes the underlying buffered writer.

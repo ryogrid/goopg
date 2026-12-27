@@ -1,0 +1,210 @@
+-- P18-161: functions of text count characters, not bytes
+select substr('äöüß', 2), substr('äöüß', 2, 2), substring('äöüß' from 3), left('äöüß', 2), left('äöüß', -1), right('äöüß', 2), right('äöüß', -1), length('äöüß'), position('ü' in 'äöüß'), strpos('äöüß', 'ß'), reverse('äöü'), lpad('ä', 4, 'öü'), rpad('ä', 4, 'öü'), lpad('äöü', 2), rpad('äöü', 2), octet_length('äö'), char_length('äö'), bit_length('ä');
+ substr | substr | substring | left | left | right | right | length | position | strpos | reverse | lpad | rpad | lpad | rpad | octet_length | char_length | bit_length 
+--------+--------+-----------+------+------+-------+-------+--------+----------+--------+---------+------+------+------+------+--------------+-------------+------------
+ öüß    | öü     | üß        | äö   | äöü  | üß    | öüß   |      4 |        3 |      4 | üöä     | öüöä | äöüö | äö   | äö   |            4 |           2 |         16
+(1 row)
+
+select btrim('äöüä', 'ä'), ltrim('ääö', 'ä'), rtrim('öää', 'ä'), btrim('äöü', 'ü'), translate('äöü', 'öä', 'xß'), translate('äöü', 'ö', ''), ascii('ä'), chr(228), repeat('ä', 3), replace('äöä', 'ä', 'ß'), split_part('aäbäc', 'ä', 2), split_part('aäbäc', 'ä', -1), string_to_array('äöü', null), string_to_array('aäb', 'ä'), regexp_replace('äöü', '.', 'x', 2), regexp_replace('äöü', 'ö', 'x'), regexp_substr('äöü', '.', 2), regexp_instr('äöü', 'ü'), regexp_instr('äöü', '.', 2, 1, 1), regexp_count('äöü', '.', 2), regexp_split_to_array('aäb', 'ä'), regexp_match('äöü', '(.)(.)');
+ btrim | ltrim | rtrim | btrim | translate | translate | ascii | chr | repeat | replace | split_part | split_part | string_to_array | string_to_array | regexp_replace | regexp_replace | regexp_substr | regexp_instr | regexp_instr | regexp_count | regexp_split_to_array | regexp_match 
+-------+-------+-------+-------+-----------+-----------+-------+-----+--------+---------+------------+------------+-----------------+-----------------+----------------+----------------+---------------+--------------+--------------+--------------+-----------------------+--------------
+ öü    | ö     | ö     | äö    | ßxü       | äü        |   228 | ä   | äää    | ßöß     | b          | c          | {ä,ö,ü}         | {a,b}           | äxü            | äxü            | ö             |            3 |            3 |            2 | {a,b}                 | {ä,ö}
+(1 row)
+
+select 'äöü' like '_ö_', 'äöü' like 'ä%', 'äöü' similar to '___', 'äöü'::char(5) || '|', length('äö'::char(5)), 'äöüß'::varchar(2), 'äöüß'::char(2), 'äöüß'::name, format('%5s|%-5s|%L|%I', 'ä', 'ö', 'ü', 'ß'), concat_ws('ä', 'a', 'b'), quote_ident('Ä'), quote_literal('ä'), quote_ident('ä'), quote_nullable('ä''');
+ ?column? | ?column? | ?column? | ?column? | length | varchar | bpchar | name |       format        | concat_ws | quote_ident | quote_literal | quote_ident | quote_nullable 
+----------+----------+----------+----------+--------+---------+--------+------+---------------------+-----------+-------------+---------------+-------------+----------------
+ t        | t        | t        | äöü|     |      2 | äö      | äö     | äöüß |     ä|ö    |'ü'|"ß" | aäb       | "Ä"         | 'ä'           | "ä"         | 'ä'''
+(1 row)
+
+select levenshtein from (select 1 levenshtein) x; select starts_with('äö', 'ä'), string_agg(x, 'ä') from (values ('ö'), ('ü')) v(x); select substring('äöüß' from 'ö(.)'), substring('äöüß' similar 'ä#"_#"%' escape '#'), overlay('äöü'::text placing 'xy' from 3), encode('ä', 'escape'), convert_from(convert_to('ä', 'latin1'), 'latin1'), md5('ä'), to_hex(ascii('€')), unistr('\00e4'), normalize('ä', nfd) = 'ä', normalize('ä', nfd) is nfd normalized, to_char(1234.5, '"ä"9999.9'), to_char(date '2020-03-01', '"ä"YYYY'), to_date('ä2020', '"ä"YYYY'), regexp_matches('äöä', 'ä', 'g'), trim(both 'ä' from 'äxä'), json_build_object('ä', 'ö'), to_json('ä'::text);
+ levenshtein 
+-------------
+           1
+(1 row)
+
+ starts_with | string_agg 
+-------------+------------
+ t           | öäü
+(1 row)
+
+ substring | substring | overlay |  encode  | convert_from |               md5                | to_hex | unistr | ?column? | is_normalized | to_char  | to_char |  to_date   | regexp_matches | btrim | json_build_object | to_json 
+-----------+-----------+---------+----------+--------------+----------------------------------+--------+--------+----------+---------------+----------+---------+------------+----------------+-------+-------------------+---------
+ ü         | ö         | äöxy    | \303\244 | ä            | 8419b71c87a225a2c70b50486fbee545 | 20ac   | ä      | f        | t             | ä 1234.5 | ä2020   | 2020-01-01 | {ä}            | x     | {"ä" : "ö"}       | "ä"
+ ü         | ö         | äöxy    | \303\244 | ä            | 8419b71c87a225a2c70b50486fbee545 | 20ac   | ä      | f        | t             | ä 1234.5 | ä2020   | 2020-01-01 | {ä}            | x     | {"ä" : "ö"}       | "ä"
+(2 rows)
+
+select 'äöü' ~ '^.{3}$', regexp_split_to_table('aäböc', '[äö]'), left('äö', 5), right('äö', 5), substr('äöü', -1, 3), substr('äöü', 0), substr('äöü', 9), length('äöü'::bytea), substr('äöü'::bytea, 2, 2), get_byte('ä'::bytea, 0), 'ä' < 'z', 'ä' < 'b', width_bucket(5, 1, 10, 3), name 'äöü' || 'x', strpos('äöü', ''), position('' in 'ä'), split_part('äöü', '', 1), lpad('ä', 5, ''), translate('aäa', 'aä', 'äa');
+ ?column? | regexp_split_to_table | left | right | substr | substr | substr | length | substr | get_byte | ?column? | ?column? | width_bucket | ?column? | strpos | position | split_part | lpad | translate 
+----------+-----------------------+------+-------+--------+--------+--------+--------+--------+----------+----------+----------+--------------+----------+--------+----------+------------+------+-----------
+ t        | a                     | äö   | äö    | ä      | äöü    |        |      6 | \xa4c3 |      195 | f        | f        |            2 | äöüx     |      1 |        1 | äöü        | ä    | äaä
+ t        | b                     | äö   | äö    | ä      | äöü    |        |      6 | \xa4c3 |      195 | f        | f        |            2 | äöüx     |      1 |        1 | äöü        | ä    | äaä
+ t        | c                     | äö   | äö    | ä      | äöü    |        |      6 | \xa4c3 |      195 | f        | f        |            2 | äöüx     |      1 |        1 | äöü        | ä    | äaä
+(3 rows)
+
+select substr('äöüß', 2, 2), substring('äöüß' from 3), substr('äöüß'::text, 3, 1), substr('äöüß', 0, 3);
+ substr | substring | substr | substr 
+--------+-----------+--------+--------
+ öü     | üß        | ü      | äö
+(1 row)
+
+create table t(a text, c char(6), v varchar(10)); insert into t values ('äöüß', 'äöüß', 'äöüß'), ('日本語', '日本語', '日本語'), ('abc','abc','abc'); select substr(a, 2, 2), substring(a from 3), substr(c, 2, 2), substring(c from 3) || '|', substr(v, 2, 1), substr(v, 3) from t; select count(*) from t where substr(a, 1, 2) = 'äö'; select substring(a, 1, 2), count(*) from t group by 1 order by 1; select format('%5s|%-5s|%*s', a, a, 7, a) from t;
+CREATE TABLE
+INSERT 0 3
+ substr | substring | substr | ?column? | substr | substr 
+--------+-----------+--------+----------+--------+--------
+ öü     | üß        | öü     | üß|      | ö      | üß
+ 本語   | 語        | 本語   | 語|      | 本     | 語
+ bc     | c         | bc     | c|       | b      | c
+(3 rows)
+
+ count 
+-------
+     1
+(1 row)
+
+ substring | count 
+-----------+-------
+ ab        |     1
+ äö        |     1
+ 日本      |     1
+(3 rows)
+
+            format            
+------------------------------
+  äöüß|äöüß |   äöüß
+   日本語|日本語  |    日本語
+   abc|abc  |    abc
+(3 rows)
+
+select overlay('äöü' placing 'x' from 2), overlay('äöü' placing 'ß' from 2 for 1), overlay('abc' placing 'ü' from 2), overlay('äöü' placing 'xyz' from 5), overlay('äöü'::char(5) placing 'x' from 2) || '|', overlay('abc' placing 'x' from 2 for -1), overlay('abc' placing 'x' from 3 for 0);
+ overlay | overlay | overlay | overlay | ?column? | overlay | overlay 
+---------+---------+---------+---------+----------+---------+---------
+ äxü     | äßü     | aüc     | äöüxyz  | äxü|     | axabc   | abxc
+(1 row)
+
+select overlay('abc' placing 'x' from 2 for 2147483647); select overlay('abc' placing 'x' from 0); select overlay(b'101' placing b'1' from 0); select overlay(b'101' placing b'1' from 2 for 2147483647); select overlay('\x0102'::bytea placing '\xff' from 2 for 2147483647); select overlay(b'101' placing b'1' from 9), overlay(b'101' placing b'1' from 2 for -1);
+ERROR:  integer out of range
+ERROR:  negative substring length not allowed
+ERROR:  negative substring length not allowed
+ERROR:  integer out of range
+ERROR:  integer out of range
+ overlay | overlay 
+---------+---------
+ 1011    | 11101
+(1 row)
+
+select substr('äöüß', -2, 4), substr('äöüß', -5, 3), substr('äöüß', 5), substr('äöüß', 99, 2), substr('äöüß', 3, 99), substr('äöüß', 2, 0), substr('äöüß', 4, 2147483647), substr('äöüß', -2147483648, 3), substr('äöüß', 2147483647, 2147483647), substr('', 1, 2), substr(null, 1), substr('ä', null);
+ substr | substr | substr | substr | substr | substr | substr | substr | substr | substr | substr | substr 
+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------
+ ä      |        |        |        | üß     |        | ß      |        |        |        |        | 
+(1 row)
+
+select substr('äöüß', 2, -1);
+ERROR:  negative substring length not allowed
+select substring('äöüß', 2147483647, -1);
+ERROR:  negative substring length not allowed
+select substr('äöü'::bytea, 2, 2), substring('äöü'::bytea from 4), overlay('äöü'::bytea placing '\x00' from 2 for 1), substr('äöü'::bytea, 9), substr('äöü'::bytea, -1, 4), overlay('äöü'::bytea placing 'ß'::bytea from 3), substring(b'10110' from 2 for 3), overlay(b'10110' placing b'0' from 1);
+ substr | substring |    overlay     | substr | substr |    overlay     | substring | overlay 
+--------+-----------+----------------+--------+--------+----------------+-----------+---------
+ \xa4c3 | \xb6c3bc  | \xc300c3b6c3bc | \x     | \xc3a4 | \xc3a4c39fc3bc | 011       | 00110
+(1 row)
+
+select format('%-6s|%6s|%*s|%-*s|%*s|%6I|%-6L|%2$3s', 'äö', 'ü', 5, 'ß', 4, 'ä', -4, 'ö', 'Ä', 'ä'), format('%2s', 'äöü'), format('%-2s|', '日本語');
+                     format                      | format | format  
+-------------------------------------------------+--------+---------
+ äö    |     ü|    ß|ä   |ö   |   "Ä"|'ä'   |  ü | äöü    | 日本語|
+(1 row)
+
+select to_char(12, '"äö"99'), to_char(timestamp '2020-02-03 04:05:06', '"日本" YYYY"年"MM"月"'), lpad('ab', 5, 'äöü'), rpad('日本', 5, '語'), lpad('日本語', 2, 'x'), rpad('', 3, 'ä'), btrim('日本日', '日'), btrim('xäyxö', 'öx'), ltrim('äöä', 'öä'), rtrim('äöxä', 'äö');
+ to_char |     to_char     | lpad  |    rpad    | lpad | rpad | btrim | btrim | ltrim | rtrim 
+---------+-----------------+-------+------------+------+------+-------+-------+-------+-------
+ äö 12   | 日本 2020年02月 | äöüab | 日本語語語 | 日本 | äää  | 本    | äy    |       | äöx
+(1 row)
+
+create index ti on t (substr(a, 1, 2)); set enable_seqscan = off; explain (costs off) select a from t where substr(a, 1, 2) = '日本'; select a from t where substr(a, 1, 2) = '日本'; select a from t where substr(a, 1, 2) > 'a' order by substr(a, 1, 2); reset enable_seqscan;
+CREATE INDEX
+SET
+                   QUERY PLAN                   
+------------------------------------------------
+ Index Scan using ti on t
+   Index Cond: (substr(a, 1, 2) = '日本'::text)
+(2 rows)
+
+   a    
+--------
+ 日本語
+(1 row)
+
+   a    
+--------
+ abc
+ äöüß
+ 日本語
+(3 rows)
+
+RESET
+create extension postgres_fdw; do $$ begin execute format('create server lb foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); execute format('create user mapping for current_user server lb options (user %L)', current_user); end $$;
+CREATE EXTENSION
+DO
+create foreign table f(a text, c char(6), v varchar(10)) server lb options (table_name 't');
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select a from f where substr(a, 2, 1) = 'ö' and substring(c from 3) = 'üß' and substr(v, 2, 2) = 'öü';
+                                                                       QUERY PLAN                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan on public.f
+   Output: a
+   Remote SQL: SELECT a FROM public.t WHERE ((substr(a, 2, 1) = 'ö'::text)) AND ((substr(v, 2, 2) = 'öü'::text)) AND (("substring"(c, 3) = 'üß'::text))
+(3 rows)
+
+select substr(a, 2, 2), substring(c from 3) || '|', overlay(v placing 'x' from 2) from f where substr(a, 2, 1) = 'ö' and substring(c from 3) = 'üß' and substr(v, 2, 2) = 'öü';
+ substr | ?column? | overlay 
+--------+----------+---------
+ öü     | üß|      | äxüß
+(1 row)
+
+select f.a, t.c from f, t where substr(f.a, 1, 1) = substr(t.c, 1, 1) order by 1; select substr(a, 1, 2), count(*) from f group by 1 order by 1;
+   a    |     c     
+--------+-----------
+ abc    | abc   
+ äöüß   | äöüß  
+ 日本語 | 日本語   
+(3 rows)
+
+ substr | count 
+--------+-------
+ ab     |     1
+ äö     |     1
+ 日本   |     1
+(3 rows)
+
+update t set a = substr(a, 2), v = overlay(v placing 'ä' from 3); update f set c = substr(c, 2, 2) where substr(a, 1, 1) = '本'; select *, length(a), length(c), octet_length(a) from f order by a;
+UPDATE 3
+UPDATE 1
+  a   |    c     |   v   | length | length | octet_length 
+------+----------+-------+--------+--------+--------------
+ bc   | abc      | abä   |      2 |      3 |            2
+ öüß  | äöüß     | äöäß  |      3 |      4 |            6
+ 本語 | 本語     | 日本ä |      2 |      2 |            6
+(3 rows)
+
+prepare p(text, int, int) as select substr($1, $2, $3), substr(a, $2, $3) from t order by a; execute p('äöüß', 2, 2); set plan_cache_mode = force_generic_plan; execute p('äöüß', 3, 1);
+PREPARE
+ substr | substr 
+--------+--------
+ öü     | c
+ öü     | üß
+ öü     | 語
+(3 rows)
+
+SET
+ substr | substr 
+--------+--------
+ ü      | 
+ ü      | ß
+ ü      | 
+(3 rows)
+
+do $$ declare s text := 'äöüß'; r text := ''; begin for i in 1..length(s) loop r := r || substr(s, i, 1) || '.'; end loop; raise notice '% % %', r, substring(s from 2 for 2), overlay(s placing 'x' from 4); end $$;
+NOTICE:  ä.ö.ü.ß. öü äöüx
+DO

@@ -1,0 +1,28 @@
+-- P18-147: IS NULL of an outer column that is a row, in a subquery
+create type pt as (x int, t text); create domain dpt as pt;
+create table c(id int, q pt, d dpt); insert into c values (1, '(1,a)', '(1,a)'), (2, '(,)', '(,)'), (3, null, null), (4, '(1,)', '(1,)');
+create table b(id int); insert into b values (1), (2);
+select id from c where 1 in (select b.id from b where c.q is null) order by 1;
+select id from c where 1 in (select b.id from b where c.d is null) order by 1;
+select id from c where 1 in (select b.id from b where c.q is not null) order by 1;
+select id from c where exists (select 1 from b where c.q is null and b.id = c.id) order by 1;
+select id from c where exists (select 1 from b where c.q is null) order by 1;
+select id from c where not exists (select 1 from b where c.q is null) order by 1;
+select id, (select count(*) from b where c.q is null), (select count(*) from b where c.d is null), (select c.q is null), (select c.q is null from b limit 1), (select max(b.id) from b where c.q is not null) from c order by 1;
+select id, array(select b.id from b where c.q is null order by 1), (select count(*) filter (where c.d is null) from b) from c order by 1;
+select id, x from c, lateral (select count(*) as x from b where c.q is null) s order by 1;
+select id, x from c, lateral (select b.id as x from b where c.q is null offset 0) s order by 1, 2;
+select id from c where 1 in (select b.id from b where c is null) order by 1;
+select id, (select count(*) from b where c.q = '(,)'), (select count(*) from b where c.q < row(1,'b')::pt), (select count(*) from b where c.q in (row(1,'a')::pt, c.q)), (select count(*) from b where c.q is distinct from null) from c order by 1;
+prepare p(pt) as select $1 is null, $1 is not null; execute p('(,)'); execute p('(1,)'); execute p(null);
+prepare p2(dpt) as select count(*) from b where $1 is null; execute p2('(,)'); execute p2('(1,)');
+create function f(p pt) returns bool language sql as 'select p is null'; create function g(p pt) returns bool language plpgsql as 'begin return p is null; end'; create function h(p dpt) returns bool language plpgsql as 'begin if p is not null then return false; end if; return p is null; end';
+select f('(,)'), g('(,)'), h('(,)'), f('(1,)'), g('(1,)'), h('(1,)');
+create function v1() returns bool language plpgsql as 'declare r pt; begin select q into r from c where id = 2; return r is null; end'; select v1();
+delete from c where 1 in (select b.id from b where c.q is null) returning id;
+select t from b t join (select (select max(t3.id) from b t4) as c1 from b t3) t2 on true where ('{a}'::text[]) is null;
+explain (costs off) select * from b where ('{a}'::text[]) is null;
+create table tt(id int, ss text[], s text, n int, ch char(4)); insert into tt values (1, '{q}', null, 1, 'ab'), (2, null, 'y', null, 'c'), (3, '{}', 'z', 3, null);
+select id, (select max(tt.ss || b.id::text) from b), (select max(tt.ss || null::text) from b), (select max(null::text || tt.ss) from b), (select max(tt.s || b.id) from b), (select max(tt.ch || b.id) from b), (select max(tt.n || tt.s) from b), (select max(array_remove(tt.ss, 'q') || tt.s) from b) from tt order by 1;
+select id, (select max(tt.ch || '|') from b), (select max(concat(tt.ch, '|')) from b), (select count(*) from b where tt.ch = 'ab'), (select count(*) from b where tt.ch = 'ab '::text), (select max(tt.ch::text) from b) from tt order by 1;
+select id, (select max(b.id) from b where row(tt.n, tt.s) = row(tt.n, 'z')), (select max(row_to_json(row(tt.ss, tt.s, b.id))::text) from b), (select max(to_jsonb(tt.ss)::text) from b), (select max(greatest(tt.ss, '{r}')) from b) from tt order by 1;

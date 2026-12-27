@@ -92,7 +92,7 @@ func domainStorage(d *catalog.Domain) (oid uint32, attrs userTypeAttrs, typcateg
 	}
 	switch {
 	case d.BaseIsEnum:
-		return oid, userTypeAttrs{TypLen: 4, TypAlign: 'i', TypStorage: 'p'}, 'E'
+		return oid, enumTypeAttrs, 'E'
 	case d.StorageTypType == 'A':
 		return oid, userTypeAttrs{TypLen: -1, TypAlign: 'i', TypStorage: 'x'}, 'A'
 	case d.StorageTypType == 'c':

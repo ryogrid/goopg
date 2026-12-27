@@ -44,7 +44,7 @@ func (f *folder) fold(e Expr) Expr {
 			return l
 		}
 		r := f.fold(x.Right)
-		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash}
+		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash, Collation: x.Collation}
 		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil {
 			n, ok := folded.(*NullConst)
 			if ok && (x.Op == parser.OpAnd || x.Op == parser.OpOr) {
@@ -111,7 +111,11 @@ func (f *folder) fold(e Expr) Expr {
 	// ── NullTest / BooleanTest over a constant (M0146-0124) ───────────
 	case *IsNullExpr:
 		operand := f.fold(x.Operand)
-		if isNull, ok := constantNullness(operand); ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
+		isNull, ok := constantNullness(operand)
+		if !ok { // '{a}'::text[] has no node of a literal
+			isNull, ok = isConstForm(operand)
+		}
+		if ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
 			return &BooleanConst{pos: x.pos, Value: isNull != x.Negated}
 		}
 		return &IsNullExpr{pos: x.pos, Operand: operand, Negated: x.Negated}
@@ -148,7 +152,7 @@ func (f *folder) fold(e Expr) Expr {
 		// Subquery rides alongside Plan: this arm REBUILDS the node, so a
 		// field it forgets is a field the rest of the planner never sees
 		// (M0142-0008a-3i-route-a — the retention test caught exactly this).
-		in := &InExpr{pos: x.pos, Operand: f.fold(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse}
+		in := &InExpr{pos: x.pos, Operand: f.fold(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, Collation: x.Collation, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse, cp: x.cp}
 		if v := f.simplify(in); v != nil {
 			return v
 		}
@@ -305,6 +309,25 @@ func FoldConstantsIn(cat catalog.Catalog, e Expr) (Expr, error) { return foldVal
 func IsConst(e Expr) bool {
 	_, ok := isConstForm(e)
 	return ok
+}
+
+// checkLiterals reads the literals of an expression that is not planned: an invalid one is
+// an error of the statement all the same.
+func checkLiterals(e Expr, cat catalog.Catalog) (retErr error) {
+	if e == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fe, ok := r.(foldEvalPanic)
+			if !ok {
+				panic(r)
+			}
+			retErr = fe.err
+		}
+	}()
+	(&folder{cat: cat}).readLiterals(e)
+	return nil
 }
 
 // foldValue is foldQualConstants for an expression that is no condition.
@@ -1359,7 +1382,7 @@ func tryFoldFuncCall(x *FuncCall) Expr {
 	if !ok {
 		return nil
 	}
-	ret := catalog.OIDToTypeName(retOID)
+	ret := builtinTypeName(retOID)
 	switch ret {
 	case "int2", "int4", "int8", "numeric", "bool", "text", "varchar":
 	default:

@@ -47,7 +47,7 @@ func openIndexTreeForTest(t *testing.T, ctx *Context, idxName string) (*catalog.
 // what an index scan does for `WHERE <leading column> = <val>`.
 func indexProbeForTest(t *testing.T, ctx *Context, idx *catalog.Index, val Datum) []byte {
 	t.Helper()
-	cols := pgIndexKeyColumns(idx)
+	cols := pgIndexKeyColumns(nil, idx)
 	if len(cols) == 0 || cols[0] == nil {
 		// An index this layer cannot resolve columns for is a blob index by
 		// definition; fall back to the same per-column encoder the blob path
@@ -81,7 +81,7 @@ func indexProbeForTest(t *testing.T, ctx *Context, idx *catalog.Index, val Datum
 // numeric-bearing compound test's hand-built key stop matching.)
 func indexProbeMultiForTest(t *testing.T, ctx *Context, idx *catalog.Index, vals ...Datum) []byte {
 	t.Helper()
-	cols := pgIndexKeyColumns(idx)
+	cols := pgIndexKeyColumns(nil, idx)
 	if len(cols) < len(vals) {
 		t.Fatalf("index %q: %d search values for %d resolvable key columns", idx.Name, len(vals), len(cols))
 	}

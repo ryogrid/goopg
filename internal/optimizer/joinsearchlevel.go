@@ -343,7 +343,8 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 			if len(rel.Pathlist) == 0 {
 				err := fmt.Errorf("join search: joinrel %#08x has no paths", uint32(rel.Relids))
 				if s.isFullJoin(rel) {
-					err = noteFdwError(s.cat, errFullJoinConditions)
+					err = errFullJoinConditions
+					keepPlanError(s.cat, err)
 				}
 				s.traceFailed(err)
 				return nil, err

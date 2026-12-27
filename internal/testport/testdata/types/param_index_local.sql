@@ -1,0 +1,92 @@
+-- A scan with a parameter of a nested loop takes the conditions of its own table on the
+-- columns of the index, too.
+SET max_parallel_workers_per_gather = 0;
+SET enable_mergejoin = off;
+SET enable_hashjoin = off;
+SET enable_material = off;
+SET enable_memoize = off;
+CREATE TABLE o (k int, w int);
+INSERT INTO o SELECT i, i % 7 FROM generate_series(1, 50) i;
+INSERT INTO o VALUES (NULL, 1);
+CREATE TABLE t (id int, k int, a int, c text, f bool);
+INSERT INTO t SELECT i, (i * 7919) % 500, CASE WHEN i % 50 > 0 THEN i % 50 END, 'c' || i % 9, i % 3 = 0 FROM generate_series(1, 20000) i;
+INSERT INTO t SELECT i, NULL, 40, 'c1', true FROM generate_series(1, 10) i;
+CREATE INDEX t_ka ON t (k, a);
+VACUUM ANALYZE o;
+VACUUM ANALYZE t;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a IS NULL;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a IS NULL;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a = 7;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = 7;
+SET enable_indexscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a > 45;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a >= 10 AND a < 12 AND c = 'c1';
+EXPLAIN (COSTS OFF) SELECT * FROM o LEFT JOIN t ON t.k = o.k AND a = 7 WHERE w = 1;
+SELECT count(*), sum(id), count(id) FROM o LEFT JOIN t ON t.k = o.k AND a = 7 WHERE w = 1;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a IS NULL;
+RESET enable_indexscan;
+-- The key of the join is behind the own condition
+DROP INDEX t_ka;
+CREATE INDEX t_ak ON t (a, k);
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+EXPLAIN (COSTS OFF) SELECT o.w, t.a, t.k FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+SELECT o.w, t.a, count(*) FROM o JOIN t USING (k) WHERE w = 1 AND a = 40 GROUP BY 1, 2;
+EXPLAIN (COSTS OFF) SELECT * FROM o WHERE w = 1 AND NOT EXISTS (SELECT FROM t WHERE a = 40 AND t.k = o.k);
+SELECT count(*), sum(k) FROM o WHERE w = 1 AND NOT EXISTS (SELECT FROM t WHERE a = 40 AND t.k = o.k);
+PREPARE p(int) AS SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = $1;
+SET plan_cache_mode = force_generic_plan;
+EXPLAIN (COSTS OFF) EXECUTE p(40);
+EXECUTE p(40);
+EXECUTE p(41);
+EXECUTE p(NULL);
+RESET plan_cache_mode;
+-- in a correlated subquery
+EXPLAIN (COSTS OFF) SELECT x, (SELECT sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = x) FROM generate_series(39, 41) x;
+SELECT x, (SELECT sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = x) FROM generate_series(39, 41) x;
+SET enable_indexscan = off;
+SET enable_indexonlyscan = off;
+SELECT x, (SELECT sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = x) FROM generate_series(39, 41) x;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND a = 40;
+RESET enable_indexscan;
+RESET enable_indexonlyscan;
+-- a third column, a boolean and a descending one
+DROP INDEX t_ak;
+CREATE INDEX t_fkc ON t (f, k, c DESC);
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND f AND c > 'c5';
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND f AND c > 'c5';
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE w = 1 AND NOT f AND c = 'c5' AND a > 3;
+SELECT count(*), sum(id) FROM o JOIN t USING (k) WHERE w = 1 AND NOT f AND c = 'c5' AND a > 3;
+-- a unique index
+CREATE UNIQUE INDEX t_u ON t (id, k);
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t USING (k) WHERE t.id = 77;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN t ON t.id = o.k WHERE w = 1 AND t.k = 77;
+SELECT count(*) FROM o JOIN t ON t.id = o.k WHERE t.k = 419;
+-- Memoize has the values of the outer row in its key
+RESET enable_memoize;
+CREATE TABLE m AS SELECT i, i % 5 AS k FROM generate_series(1, 2000) i;
+ANALYZE m;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c > 'c5';
+SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c > 'c5';
+EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c = 'c6';
+SELECT count(*), sum(id) FROM m JOIN t USING (k) WHERE f AND c = 'c6';
+SET enable_memoize = off;
+-- partitions
+CREATE TABLE pt (k int, a int, v int) PARTITION BY HASH (k);
+CREATE TABLE pt0 PARTITION OF pt FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt SELECT i % 500, i % 50, i FROM generate_series(1, 20000) i;
+CREATE INDEX ON pt (a, k);
+VACUUM ANALYZE pt;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+SELECT count(*), sum(v) FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+SET enable_indexscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;
+SELECT count(*), sum(v) FROM o JOIN pt USING (k) WHERE w = 1 AND a = 8;

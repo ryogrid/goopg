@@ -1,0 +1,20 @@
+-- EXECUTE runs every statement of the string, the result is that of the last one
+do $$ begin execute 'create table a1(i int); create table a2(i int); insert into a2 values (1)'; end $$;
+select * from a2;
+do $$ begin execute 'drop table a1; create table a1(j int)'; execute 'insert into a1 values (2)'; end $$;
+select * from a1;
+do $$ declare n int; begin execute 'insert into a1 values (3); select count(*) from a1' into n; raise notice '%', n; end $$;
+do $$ declare n int; c int; begin execute 'insert into a1 values (3),(4); delete from a1 where j=3 returning j' into n; get diagnostics c = row_count; raise notice '% %', n, c; end $$;
+do $$ declare n int; c int; begin execute 'select 1 union all select 2; insert into a1 values (7),(8),(9)'; get diagnostics c = row_count; raise notice '%', c; end $$;
+do $$ begin execute 'insert into a1 values (10); selec 1'; end $$;
+do $$ begin execute 'insert into a1 values (10); select 1/0'; end $$;
+do $$ begin execute 'insert into a1 values (10); commit'; end $$;
+do $$ begin execute 'insert into a1 values (10); select * from nosuch'; end $$;
+do $$ begin execute ''; execute ';;'; execute '-- x'; end $$;
+do $$ declare n int; begin execute 'select 1; select 1 union select 2' into strict n; end $$;
+do $$ declare n int; begin execute 'select 1; select 1 where false' into n; raise notice '%', n; end $$;
+do $$ declare n int; begin execute 'select $1; select $1 + 1' into n using 5; raise notice '%', n; end $$;
+do $$ declare r record; begin for r in execute 'select 1; select 2' loop raise notice '%', r; end loop; end $$;
+create table g (i int primary key); do $$ begin execute 'insert into g values (1); update g set i = i + 1; update g set i = i + 1'; end $$; select * from g;
+select * from a1 order by j;
+drop table a1, a2, g;

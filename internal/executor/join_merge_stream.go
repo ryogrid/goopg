@@ -505,7 +505,7 @@ func (s *mergeSortedSource) flushRun() error {
 		s.o.ctx.removeSpillFile(w.Path())
 		return err
 	}
-	rd, err := newSpillReader(w.Path())
+	rd, err := s.o.ctx.openSpillFile(w.Path())
 	if err != nil {
 		s.o.ctx.removeSpillFile(w.Path())
 		return err
@@ -854,7 +854,7 @@ func (m *mergeJoinStream) bufferGroup() error {
 			return err
 		}
 		m.groupWriter = nil
-		rd, err := newSpillReader(m.groupPath)
+		rd, err := m.o.ctx.openSpillFile(m.groupPath)
 		if err != nil {
 			return err
 		}

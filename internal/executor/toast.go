@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // ToastThreshold is the value length above which a column is stored
@@ -271,11 +272,11 @@ func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Dat
 			data = []byte(text)
 		}
 	} else {
-		text, ok, err := longValueText(ctx, col, d, limit)
+		long, ok, err := longValue(ctx, col, d, limit)
 		if err != nil || !ok {
 			return d, false, err
 		}
-		data = []byte(text)
+		data = long
 	}
 	if effectiveAttStorage(&col) == 'p' {
 		return d, false, nil
@@ -303,45 +304,50 @@ func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Dat
 	return NewToastPointerDatum(ptr), true, nil
 }
 
-// longValueText returns the text of an array, a numeric or another value whose
+// longValue returns the text of an array, a numeric or another value whose
 // stored form is not its text, if that form takes more than limit bytes. The
 // value is encoded for it, which also checks it, and read back, so that the text
 // is the one that a scan gives. The chunks hold text because logical decoding
-// sends it as it is (toastValueText).
-func longValueText(ctx *Context, col catalog.Column, d Datum, limit int) (string, bool, error) {
+// sends it as it is (toastValueText). A value with OIDs of the user's types is
+// stored as in the row, without the length.
+func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bool, error) {
 	name := col.Type.Name
 	switch {
 	case !pgPhysicalTypeIsVarlena(col.Type):
-		return "", false, nil
+		return nil, false, nil
 	case col.Type.IsArray:
 		if d.Kind != KindString || arrayStoredBound(name, len(d.StringValue())) <= limit {
-			return "", false, nil
+			return nil, false, nil
 		}
 	case name == "numeric" || name == "decimal":
 		if d.Kind == KindString && len(d.StringValue()) <= limit {
-			return "", false, nil
+			return nil, false, nil
 		}
 	default:
 		// The fields of a row can take more bytes than their text.
 		if d.Kind != KindString || len(d.StringValue()) <= limit/32 {
-			return "", false, nil
+			return nil, false, nil
 		}
 	}
 	enc, err := encodeValuePGCtx(col.Type, d, ctx, 0)
 	if err != nil {
-		return "", false, err
+		return nil, false, err
 	}
 	if len(enc) <= limit {
-		return "", false, nil
+		return nil, false, nil
 	}
-	v, _, err := decodePhysicalPGValueMctx(col.Type, enc, nil)
+	if col.Type.Class != 0 {
+		payload, _, err := decodePhysicalPGVarlena(enc)
+		return payload, err == nil, err
+	}
+	v, err := ctx.decodeValue(col.Type, enc, array.DefaultOutputStyle())
 	if err != nil {
-		return "", false, err
+		return nil, false, err
 	}
 	if v.Kind != KindString && v.Kind != KindNumeric {
-		return "", false, nil
+		return nil, false, nil
 	}
-	return v.Format(), true, nil
+	return []byte(v.Format()), true, nil
 }
 
 // arrayStoredBound is an upper bound of the size of a stored array whose text
@@ -688,6 +694,10 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 // detoastedDatum makes the value of a column from the bytes that toastDatum
 // has stored.
 func detoastedDatum(ctx *Context, col catalog.Column, data []byte) (Datum, error) {
+	if col.Type.Class != 0 {
+		stored := binary.LittleEndian.AppendUint32(make([]byte, 0, 4+len(data)), uint32(4+len(data))<<2)
+		return ctx.decodeValue(col.Type, append(stored, data...), array.DefaultOutputStyle())
+	}
 	if !col.Type.IsArray {
 		switch col.Type.Name {
 		case "bytea":
@@ -789,7 +799,7 @@ func DetoastRowBound(ctx *Context, mainRel storage.RelFileNode, cols []catalog.C
 
 // wholeHeapRow decodes all of a tuple of rel, with its out-of-line values.
 func wholeHeapRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) (Row, error) {
-	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	row, err := ctx.decodeHeapTuple(cols, tup)
 	if err != nil {
 		return nil, scanDecodeError(err)
 	}
@@ -798,7 +808,6 @@ func wholeHeapRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, 
 			return nil, err
 		}
 	}
-	applyEnumColumns(row, ctx.enumColumns(cols))
 	return row, nil
 }
 

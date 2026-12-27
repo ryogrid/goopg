@@ -234,6 +234,9 @@ func typeIsFixedWidth(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
+	if t.Class == catalog.ClassEnum {
+		return true
+	}
 	switch t.Name {
 	case "bool", "boolean",
 		"int2", "smallint",

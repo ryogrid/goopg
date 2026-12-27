@@ -83,7 +83,7 @@ type nodeStats struct {
 	bufHit, bufRead, bufDirtied, bufWritten                 int64
 	bufBaseHit, bufBaseRead, bufBaseDirtied, bufBaseWritten int64
 
-	// tempRead / tempWritten count the blocks of temporary files (tempBlocks).
+	// tempRead / tempWritten count the blocks of temporary files.
 	tempRead, tempWritten         int64
 	tempBaseRead, tempBaseWritten int64
 
@@ -173,15 +173,14 @@ func (o *instrumentedOp) setSources(ctx *Context) {
 }
 
 // startUsage notes the counters when a call of the node begins, as InstrStartNode:
-// what others read between two calls is not the node's.
+// what is read between two calls is not the node's.
 func (s *nodeStats) startUsage(pool *storage.Pool, sctx *mmgr.Context) {
-	if pool != nil {
-		s.bufBaseHit, s.bufBaseRead, s.bufBaseDirtied, s.bufBaseWritten = pool.BufferCounters()
-		s.bufBaseReadTimeNs = pool.ReadTimeNanos()
-		s.bufBaseWriteTimeNs = pool.WriteTimeNanos() + pool.ExtendTimeNanos()
+	if u := pool.Usage(); u != nil {
+		s.bufBaseHit, s.bufBaseRead, s.bufBaseDirtied, s.bufBaseWritten = u.Hit.Load(), u.Read.Load(), u.Dirtied.Load(), u.Written.Load()
+		s.bufBaseReadTimeNs, s.bufBaseWriteTimeNs = u.ReadTime.Load(), u.WriteTime.Load()
+		s.tempBaseRead, s.tempBaseWritten = u.TempRead.Load(), u.TempWritten.Load()
 		s.walBaseRecords, s.walBaseBytes = pool.WalCounters()
 	}
-	s.tempBaseRead, s.tempBaseWritten = tempBlocks.read.Load(), tempBlocks.written.Load()
 	if sctx != nil {
 		s.memBaseAllocated, s.memBasePeak = sctx.Usage()
 	}
@@ -189,20 +188,19 @@ func (s *nodeStats) startUsage(pool *storage.Pool, sctx *mmgr.Context) {
 
 // stopUsage adds what the call has used.
 func (s *nodeStats) stopUsage(pool *storage.Pool, sctx *mmgr.Context) {
-	if pool != nil {
-		hit, read, dirtied, written := pool.BufferCounters()
-		s.bufHit += hit - s.bufBaseHit
-		s.bufRead += read - s.bufBaseRead
-		s.bufDirtied += dirtied - s.bufBaseDirtied
-		s.bufWritten += written - s.bufBaseWritten
-		s.bufReadTimeNs += pool.ReadTimeNanos() - s.bufBaseReadTimeNs
-		s.bufWriteTimeNs += pool.WriteTimeNanos() + pool.ExtendTimeNanos() - s.bufBaseWriteTimeNs
+	if u := pool.Usage(); u != nil {
+		s.bufHit += u.Hit.Load() - s.bufBaseHit
+		s.bufRead += u.Read.Load() - s.bufBaseRead
+		s.bufDirtied += u.Dirtied.Load() - s.bufBaseDirtied
+		s.bufWritten += u.Written.Load() - s.bufBaseWritten
+		s.bufReadTimeNs += u.ReadTime.Load() - s.bufBaseReadTimeNs
+		s.bufWriteTimeNs += u.WriteTime.Load() - s.bufBaseWriteTimeNs
+		s.tempRead += u.TempRead.Load() - s.tempBaseRead
+		s.tempWritten += u.TempWritten.Load() - s.tempBaseWritten
 		recs, bytes := pool.WalCounters()
 		s.walRecords += recs - s.walBaseRecords
 		s.walBytes += bytes - s.walBaseBytes
 	}
-	s.tempRead += tempBlocks.read.Load() - s.tempBaseRead
-	s.tempWritten += tempBlocks.written.Load() - s.tempBaseWritten
 	// EXPLAIN (ANALYZE, MEMORY): diff the mctx context usage.
 	// Independent of pool (mctx is per-statement, not per-pool).
 	if sctx != nil {
@@ -210,6 +208,29 @@ func (s *nodeStats) stopUsage(pool *storage.Pool, sctx *mmgr.Context) {
 		s.memAllocated += allocated - s.memBaseAllocated
 		s.memPeak += peak - s.memBasePeak
 	}
+}
+
+// bufferUsage has the counters of the statement, nil if it does not count.
+func (c *Context) bufferUsage() *storage.BufferUsage {
+	if c == nil {
+		return nil
+	}
+	return c.Pool.Usage()
+}
+
+func (c *Context) tempWritten() int64 {
+	if u := c.bufferUsage(); u != nil {
+		return u.TempWritten.Load()
+	}
+	return 0
+}
+
+// blocks has the counters of blocks alone, for a participant that runs beside others.
+func (s *nodeStats) blocks() nodeStats {
+	var b nodeStats
+	b.addUsage(s)
+	b.walRecords, b.walBytes = 0, 0
+	return b
 }
 
 // addUsage adds the blocks that o has counted (BufferUsageAdd).
@@ -679,6 +700,8 @@ type workerNodeStat struct {
 	// RecheckRejected is the site's nfiltered2; summed into the node like
 	// FilterRejected (instrument.c InstrAggNode).
 	RecheckRejected int64
+	// Blocks has the blocks that the site used.
+	Blocks nodeStats
 	// Leader marks the leader's site (the last slot). PG keeps the
 	// leader's counters in planstate->instrument and prints `Worker N:`
 	// lines only for worker_instrument, so the leader never gets a line
@@ -727,6 +750,7 @@ func foldGatherWorkerStats(ctx *Context, tables []nodeStatsTable) {
 				ExactPages:          st.exactPages,
 				LossyPages:          st.lossyPages,
 				RecheckRejected:     st.recheckRejected,
+				Blocks:              st.blocks(),
 				Leader:              idx == len(tables)-1,
 			})
 		}
@@ -747,9 +771,8 @@ func foldGatherWorkerStats(ctx *Context, tables []nodeStatsTable) {
 // the statement scope legitimately holds counters for such a node — work the
 // leader built lazily in its own Context (a SubPlan, a cooperative build) —
 // while each site's eagerly built tree files only into the site's table, so
-// nothing is counted twice. Buffer, WAL and memory counters are not aggregated: each site's
-// deltas are read off pool-global counters that the other sites advance
-// concurrently, so their sum is not the node's usage (ledger M0122-0021).
+// nothing is counted twice. WAL and memory counters are not aggregated: those of WAL are
+// the server's, which the other sites advance, too.
 func aggregateWorkerInstrumentation(stats nodeStatsTable, workers workerNodeStatsTable, timing bool) nodeStatsTable {
 	if len(workers) == 0 {
 		return stats
@@ -777,6 +800,7 @@ func aggregateWorkerInstrumentation(stats nodeStatsTable, workers workerNodeStat
 			agg.heapFetches += w.HeapFetches
 			agg.indexSearches += w.IndexSearches
 			agg.recheckRejected += w.RecheckRejected
+			agg.addUsage(&w.Blocks)
 			if w.Leader {
 				agg.exactPages += w.ExactPages
 				agg.lossyPages += w.LossyPages
@@ -893,7 +917,41 @@ func foldPrebuildStats(ctx *Context, table nodeStatsTable) {
 			ExactPages:          st.exactPages,
 			LossyPages:          st.lossyPages,
 			RecheckRejected:     st.recheckRejected,
+			Blocks:              st.blocks(),
 			Leader:              true,
 		})
 	}
+}
+
+// foldPrebuildUsage gives the blocks that the leader used for the hash tables of
+// prebuilt to the joins that read them and to the nodes above, up to n. What a
+// participant counts for these does not have them. It returns the sum.
+func foldPrebuildUsage(ctx *Context, n optimizer.Node, prebuilt nodeStatsTable) nodeStats {
+	var sum nodeStats
+	if ctx == nil || n == nil || len(prebuilt) == 0 {
+		return sum
+	}
+	if s := prebuilt[n]; s != nil && s.loops > 0 {
+		return s.blocks()
+	}
+	for _, c := range optimizer.PlanChildren(n) {
+		used := foldPrebuildUsage(ctx, c, prebuilt)
+		sum.addUsage(&used)
+	}
+	if j, ok := n.(*optimizer.Join); ok {
+		build := j.Right
+		if !probeSideIsLeft(j) {
+			build = j.Left
+		}
+		if s := hashInputStats(build, prebuilt); s != nil && s.loops > 0 {
+			sum.tempWritten += ctx.hashJoinStat(j).BuildTempWritten
+		}
+	}
+	if formatBuffersLine(&sum) != "" {
+		if ctx.GatherWorkerStats == nil {
+			ctx.GatherWorkerStats = make(workerNodeStatsTable)
+		}
+		ctx.GatherWorkerStats[n] = append(ctx.GatherWorkerStats[n], workerNodeStat{Worker: -1, Blocks: sum, Leader: true})
+	}
+	return sum
 }

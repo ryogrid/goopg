@@ -876,7 +876,6 @@ type seqScanOp struct {
 	// evicting pool pages.  Activated when nBlocks > pool.Capacity()/4.
 	ring *storage.ScanRing
 
-
 	// scanRow is the per-Next() decode buffer (M0054-0005a). The
 	// pre-fix path called `DecodeRow` on every visible tuple,
 	// allocating a fresh `Row` slice each time. We now allocate
@@ -906,10 +905,6 @@ type seqScanOp struct {
 	// cumulative relation stats (numscans + tuples_returned) at Close.
 	// M0118-0009 (`stats`, rung 6; design 0118-0128).
 	statReturned int64
-
-	// enumTypes[i] is non-nil when cols[i] is a user-defined enum type.
-	// Used to convert KindString heap datums to KindEnum for correct ORDER BY. M0097-enum.
-	enumTypes []*catalog.EnumType
 
 	// typeACLCat / typeACLColIdx / typeACLOidIdx drive the pg_type.typacl
 	// heap-decode override (M0119-0004-ACLHEAP). pg_type is heap-backed for
@@ -1163,7 +1158,7 @@ func (o *seqScanOp) gistTupleMatches(tuple storage.HeapTuple) bool {
 		o.gistScratch = make(Row, len(o.cols))
 	}
 	storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-	if err := DecodeRowIntoMctxPGTuple(o.gistScratch, o.cols, tuple.Data, tuple.Bitmap, storedNatts, o.sctx); err != nil {
+	if err := decodeRowIntoInfo(o.gistScratch, o.cols, o.colInfo, tuple.Data, tuple.Bitmap, storedNatts, o.sctx, array.DefaultOutputStyle()); err != nil {
 		return false
 	}
 	return o.gistRowMatches(o.gistScratch)
@@ -1231,19 +1226,10 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// after the reopen/rewind branch above so a re-Open under a different
 	// Context — the only way the GUCs can differ mid-operator — re-reads them.
 	o.arrayStyleLive = colsHaveArray(o.cols)
-	o.colInfo = resolveColTypeInfo(o.cols)
+	o.colInfo = ctx.resolveColTypes(o.cols)
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)
 	}
-	// Pre-compute which columns are enum types so Next() can inject KindEnum datums
-	// for correct ORDER BY semantics (M0097-enum). Shared with the index scan
-	// via resolveEnumColumns (enumcols.go) so the two paths cannot drift apart
-	// again -- the index scan was doing this per ROW, at 17.94% of TPC-H CPU.
-	//
-	// Behaviour change, deliberate: enumTypes is now nil (rather than a slice
-	// of nils) when no column is an enum, so the hasEnum scans below disarm on
-	// a nil check instead of walking every column per scan.
-	o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.cols)
 	// M0119-0004-ACLHEAP: arm the pg_type.typacl heap-decode override only when
 	// scanning the heap-backed pg_type catalog. Resolved once here (column
 	// positions are stable) so Next() does a single bool/index check per row.
@@ -1363,17 +1349,6 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// taken on every tuple scanned regardless of whether it survives — which
 	// is also what PostgreSQL does.)
 	if o.prefilterSet {
-		// NB: o.enumTypes is nil unless the scan HAS an enum column
-		// (resolveEnumColumns returns nil rather than a slice of nils), so
-		// this range is zero iterations on every TPC-H and TPC-DS table.
-		// It was previously allocated one-slot-per-column for every scan.
-		hasEnum := false
-		for _, et := range o.enumTypes {
-			if et != nil {
-				hasEnum = true
-				break
-			}
-		}
 		// All THREE aclitem columns must be listed. pg_database.datacl gets the
 		// identical post-clone KindBytes -> aclitemout rewrite that typacl and
 		// attacl do, and omitting it would let a predicate on datacl be judged
@@ -1381,7 +1356,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		// the rendered text — a wrong answer now that this scan is the only
 		// evaluator. Found by adversarial review of design-take6.md; exactly
 		// the sibling-path failure mode.
-		if o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 || hasEnum ||
+		if o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 ||
 			o.typeACLColIdx >= 0 || o.attrACLColIdx >= 0 || o.dbACLColIdx >= 0 {
 			o.prefilterSet = false
 		}
@@ -1950,25 +1925,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// the row slice and the arena's page lifetime are shared.
 			if !o.borrowRows {
 				row = cloneRowOwnedPrefixRoom(row, survivorBound, max(0, len(o.schema)-len(o.cols)))
-			}
-			// Inject KindEnum datums for enum-typed columns (M0097-enum).
-			if len(o.enumTypes) > 0 {
-				for i, et := range o.enumTypes {
-					if et == nil || i >= len(row) {
-						continue
-					}
-					d := row[i]
-					if d.Kind != KindString && d.Kind != KindBytes {
-						continue
-					}
-					label := d.StringValue()
-					for _, ev := range et.Values {
-						if ev.Label == label {
-							row[i] = NewEnumDatum(ev.SortOrder, label)
-							break
-						}
-					}
-				}
 			}
 			// M0119-0004-ACLHEAP: render the heap-backed pg_type.typacl blob
 			// (KindBytes _aclitem ArrayType, written by a USAGE GRANT/REVOKE)
@@ -3459,7 +3415,7 @@ func indexScanKey(ix *optimizer.IndexScan, i int) (key optimizer.Expr, ok bool) 
 	if ix.Index.Columns[i] != "" {
 		return indexScanColumnRef(ix, ix.Index.Columns[i])
 	}
-	_, e, ok := pgIndexExprKey(ix.Index, i)
+	_, e, ok := pgIndexExprKey(nil, ix.Index, i)
 	if !ok {
 		return nil, false
 	}
@@ -4228,7 +4184,7 @@ func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column
 	if tbl == nil || im == nil {
 		return tup.MarshalBinary()
 	}
-	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	row, err := ctx.decodeHeapTuple(cols, tup)
 	if err != nil {
 		return nil, err
 	}
@@ -5251,7 +5207,7 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 		}
 		var visible []visibleTuple
 		scanRow := make(Row, len(cols))
-		enums := ctx.enumColumns(cols)
+		info := ctx.colTypes(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
 			if at != nil && slot != at.Offset {
 				continue
@@ -5292,14 +5248,13 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 				return err
 			}
 			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if err := DecodeRowIntoMctxPGTuple(scanRow, cols, tuple.Data, tuple.Bitmap, storedNatts, nil); err != nil {
+			if err := decodeRowIntoInfo(scanRow, cols, info, tuple.Data, tuple.Bitmap, storedNatts, nil, array.DefaultOutputStyle()); err != nil {
 				s.RUnlock()
 				ctx.Pool.Unpin(s)
 				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: slot}, err)
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
-			applyEnumColumns(rowCopy, enums)
 			visible = append(visible, visibleTuple{
 				slot: slot,
 				row:  rowCopy,
@@ -5611,12 +5566,8 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		// so encoding matches the btree probe path. M0097-0022.
 		if v.Kind == KindString && im != nil {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				label := v.StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						v = NewEnumDatum(ev.SortOrder, label)
-						break
-					}
+				if ev := et.ByLabel(v.StringValue()); ev != nil {
+					v = NewEnumDatum(ev)
 				}
 			}
 		}

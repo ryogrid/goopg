@@ -14,6 +14,7 @@ package optimizer
 // costs.
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -120,7 +121,7 @@ func (s *searchCtx) buildOneBitmapPath(
 	relPages int64, relTuples, T, totalPages float64, maxEntries int,
 	leaf Node,
 ) *Path {
-	bitmapIdxPath := s.buildBitmapIndexChild(rel, tbl, idx, relPages, relTuples, totalPages, leaf, extractFilterConjuncts(leaf))
+	bitmapIdxPath := s.buildBitmapIndexChild(rel, tbl, idx, relPages, relTuples, totalPages, leaf, withPatternQuals(extractFilterConjuncts(leaf)))
 	if bitmapIdxPath == nil {
 		return nil
 	}
@@ -466,7 +467,7 @@ func matchBitmapIndexQuals(
 		}
 		for _, conj := range conjuncts {
 			bin, ok := conj.(*BinaryOp)
-			if !ok || bin.Op != parser.OpEq {
+			if !ok || bin.Op != parser.OpEq || !bin.fitsIndex(cat, tbl, idx, pos) {
 				continue
 			}
 			cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
@@ -758,7 +759,7 @@ func findIndexpathQuals(p *Path) (quals, preds []Expr, ok bool) {
 			case c.ri != nil && c.ri.clause != nil:
 				quals = append(quals, c.ri.clause)
 			case c.local != nil:
-				quals = append(quals, c.local)
+				quals = append(quals, matchedPattern(c.local))
 			default:
 				return nil, nil, false
 			}
@@ -855,53 +856,37 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	if idx == nil || idx.HasPredicate {
 		return nil
 	}
-	bound := make(map[string]paramIndexClause, len(cands))
+	var bound []paramIndexClause
 	for _, c := range cands {
-		if !relsSubset(c.outerRels, req) {
-			continue
+		if _, dup := boundClauseForColumn(bound, c.innerCol); !dup && relsSubset(c.outerRels, req) {
+			bound = append(bound, c)
 		}
-		if _, dup := bound[c.innerCol]; dup {
-			continue
-		}
-		bound[c.innerCol] = c
 	}
-	var clauses []indexPathClause
-	sel := 1.0
-	for pos, colName := range idx.Columns {
-		c, ok := bound[colName]
-		if !ok {
-			break
-		}
-		// `ri` carried for the SAME reason `indexPathClauses` carries it
-		// (pathindexclauses.go): `probeEnforcedClauses` identifies a clause the
-		// probe already applies BY its restrictInfo, and `create_nestloop_path`
-		// drops such clauses from the join residual (pathnode.c:2478). Without
-		// it the bitmap inner's own join clause was re-charged by
-		// `qualEvalCost` as a residual — ~5.0 on TPC-H Q2's supplier probe,
-		// enough to flip a 5-loop near-tie to the index inner. The index
-		// producer's list has carried `ri` since P5.5-b; this one silently did
-		// not (rule #2: sibling paths must agree).
-		clauses = append(clauses, indexPathClause{ri: c.ri, indexCol: pos, key: c.outerKey})
-		sel *= varEqNonConstSelectivity(columnStatsByName(tbl, colName), relTuples)
-	}
+	// The clauses keep their restrictInfo, by which create_nestloop_path leaves them
+	// out of the join's residual (probeEnforcedClauses).
+	clauses := paramIndexClauses(s.cat, tbl, idx, rel.baseLeaf, bound)
 	if len(clauses) == 0 {
 		return nil
 	}
-	nameExprKeys(clauses, idx, rel.baseLeaf)
-	// Same NULL-key rule as the unparameterised bitmap and index producers.
-	if !indexUnboundKeysNotNull(tbl, idx, len(clauses)) {
-		return nil
+	joinSel := 1.0
+	for _, c := range clauses {
+		if c.ri != nil {
+			joinSel *= varEqNonConstSelectivity(columnStatsByName(tbl, idx.Columns[c.indexCol]), relTuples)
+		}
 	}
+	joinSel = clampSelectivity(joinSel)
+	sel := joinSel * localClauseSelectivity(clauses, rel.baseLeaf)
+	nameExprKeys(clauses, idx, rel.baseLeaf)
 	sel = clampSelectivity(sel)
 	tuplesFetched := clampRowEst(sel * relTuples)
 	indexPages, indexTuples, treeHeight := estimateIndexGeometry(s.cat, idx, tbl, relTuples)
 	// The probe's path rows are its parameterised row count (ppi_rows) —
 	// cost_bitmap_tree_node's per-row charge (costBitmapIndexScan).
-	paramRows := clampRowEst(parameterizedBaserelRows(rel, nil, sel, false) * s.movableNonEquiJoinSelectivity(rel, req))
+	paramRows := clampRowEst(parameterizedBaserelRows(rel, nil, joinSel, false) * s.movableNonEquiJoinSelectivity(rel, req))
 	// `get_loop_count` (indxpath.c:2328): the smallest row count among the
 	// relations supplying the parameter. The repeated scans share pages of the
 	// index (btcostestimate) as well as of the heap.
-	loopCount := s.loopCountForKeys(rel, req, boundOuterKeys(bound))
+	loopCount := s.loopCountForKeys(rel, req, paramOuterKeys(bound))
 	idxCost, amTotal := costBitmapIndexScan(s.cp, indexScanInputs{
 		relPages: relPages, relTuples: relTuples, indexPages: indexPages,
 		indexTuples: indexTuples, treeHeight: treeHeight, selectivity: sel,
@@ -952,6 +937,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 // (M0148-0001c3a4 (e)). An unproven partial index may not be scanned at
 // all: its missing entries are rows the query can still return.
 func partialPredicateProvenBy(predicate Expr, conjuncts []Expr) bool {
+	conjuncts = slices.DeleteFunc(slices.Clone(conjuncts), isPatternQual)
 	if predicate == nil || len(conjuncts) == 0 {
 		return false
 	}
@@ -960,15 +946,6 @@ func partialPredicateProvenBy(predicate Expr, conjuncts []Expr) bool {
 		clause = &BinaryOp{Op: parser.OpAnd, Left: clause, Right: c}
 	}
 	return predicateImpliedBy(clause, predicate)
-}
-
-// boundOuterKeys lists the outer values of a bitmap probe's bound clauses.
-func boundOuterKeys(bound map[string]paramIndexClause) []Expr {
-	out := make([]Expr, 0, len(bound))
-	for _, c := range bound {
-		out = append(out, c.outerKey)
-	}
-	return out
 }
 
 // bitmapConstKey is a bound the bitmap producers take: a literal, an

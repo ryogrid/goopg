@@ -3,7 +3,6 @@ package optimizer
 import (
 	"errors"
 	"math"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -713,22 +712,30 @@ func isTextValue(e Expr) bool {
 	return false
 }
 
-// hasInvalidLiteral says that a condition which is about to be removed raises an
-// error in parse analysis.
-func hasInvalidLiteral(on parser.Expr, tables map[string]*catalog.Table, cat catalog.Catalog) bool {
-	if !parserExprHasNode(reflect.ValueOf(on), 0, func(x any) bool { _, ok := x.(*parser.StringConst); return ok }) {
-		return false
+// raisesError says that a condition which is about to be removed raises an error in parse
+// analysis or when its constants are folded, both of which come before the removal
+// (preprocess_expression). all says that the analysis has not seen the types of all
+// columns, so that any error counts, not only that of a literal.
+func raisesError(on parser.Expr, tables map[string]*catalog.Table, cat catalog.Catalog, all bool) bool {
+	tbls, aliases := namedTables(tables)
+	x, err := ResolveExprOver(on, cat, "JOIN/ON", tbls, aliases)
+	if err != nil {
+		return all || IsLiteralError(err)
 	}
-	var tbls []*catalog.Table
-	var aliases []string
+	if _, err := foldValue(x, cat); err != nil {
+		return true
+	}
+	return all && CheckExprOver(on, cat, tbls, aliases) != nil
+}
+
+func namedTables(tables map[string]*catalog.Table) (tbls []*catalog.Table, aliases []string) {
 	for alias, t := range tables {
 		if alias == mergedColumnsKey || t == nil {
 			continue
 		}
 		tbls, aliases = append(tbls, t), append(aliases, alias)
 	}
-	_, err := ResolveExprOver(on, cat, "JOIN/ON", tbls, aliases)
-	return IsLiteralError(err)
+	return tbls, aliases
 }
 
 // IsLiteralError says that a literal is not valid for its type: parse analysis

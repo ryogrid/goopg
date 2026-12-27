@@ -1,0 +1,270 @@
+-- P18-143: an operator = that a user made is no equality of an equivalence class or a unique index
+create type mood as enum ('zz', 'mm', 'aa');
+CREATE TYPE
+create type ver as (a int, b int);
+CREATE TYPE
+create function mood_text_eq(mood, text) returns bool language sql immutable as 'select left($1::text, 1) = left($2, 1)';
+CREATE FUNCTION
+create operator = (leftarg = mood, rightarg = text, function = mood_text_eq);
+CREATE OPERATOR
+create function ver_eq(ver, ver) returns bool language sql immutable as 'select abs(($1).a - ($2).a) <= 1';
+CREATE FUNCTION
+create operator = (leftarg = ver, rightarg = ver, function = ver_eq, commutator = =);
+CREATE OPERATOR
+create table a (id int, m mood, w ver, s text);
+CREATE TABLE
+insert into a values (1, 'zz', '(1,1)', 'mm'), (2, 'mm', '(2,2)', 'mx'), (3, 'aa', '(3,3)', 'aa'), (4, null, null, null);
+INSERT 0 4
+create table u (w ver primary key, n int);
+CREATE TABLE
+insert into u values ('(1,1)', 1), ('(2,2)', 2), ('(3,3)', 3);
+INSERT 0 3
+analyze a; analyze u;
+ANALYZE
+ANALYZE
+create view va as select id, m, w, s from a where id > 0;
+CREATE VIEW
+create view vg as select w, s, max(id) as n from a group by w, s;
+CREATE VIEW
+select t4.id from a t2 join va t4 on t2.s = t4.s where 'mm'::mood = t4.s order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select t1.c2 from (select t4.s as c1, max(t2.id) as c2 from a t2 join va t4 on t2.s = t4.s group by t4.s) t1 where 'mm'::mood = t1.c1 order by 1;
+ c2 
+----
+  1
+  2
+(2 rows)
+
+select x.id, y.id from a x join va y on x.w = y.w where x.w = '(1,1)'::ver order by 1, 2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  1
+  2 |  2
+  2 |  3
+(5 rows)
+
+select x.id, y.id from va x join va y on x.w = y.w where y.w = '(3,0)'::ver order by 1, 2;
+ id | id 
+----+----
+  1 |  2
+  2 |  2
+  2 |  3
+  3 |  2
+  3 |  3
+(5 rows)
+
+select x.id, y.n from a x join vg y on x.w = y.w where x.w = '(1,1)'::ver order by 1, 2;
+ id | n 
+----+---
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  2 | 3
+(5 rows)
+
+select x.id from a x where x.w = '(1,1)'::ver and exists (select from a y where y.w = x.w and y.id = 3) order by 1;
+ id 
+----
+  2
+(1 row)
+
+select x.id from a x where x.w = '(1,1)'::ver and not exists (select from a y where y.w = x.w and y.id = 3) order by 1;
+ id 
+----
+  1
+(1 row)
+
+-- a unique index has another equality
+select a.id from a left join u on a.w = u.w order by 1;
+ id 
+----
+  1
+  1
+  2
+  2
+  2
+  3
+  3
+  4
+(8 rows)
+
+select x.n, y.n from u x join u y on x.w = y.w order by 1, 2;
+ n | n 
+---+---
+ 1 | 1
+ 1 | 2
+ 2 | 1
+ 2 | 2
+ 2 | 3
+ 3 | 2
+ 3 | 3
+(7 rows)
+
+select x.n from u x, u y where x.w = y.w order by 1;
+ n 
+---
+ 1
+ 1
+ 2
+ 2
+ 2
+ 3
+ 3
+(7 rows)
+
+select a.id from a where a.w in (select w from u) order by 1;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+select distinct x.n from u x join u y using (w) order by 1;
+ n 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+explain (costs off) select s, count(*) from a where 'mm'::mood = s group by s;
+               QUERY PLAN               
+----------------------------------------
+ GroupAggregate
+   Group Key: s
+   ->  Sort
+         Sort Key: s
+         ->  Seq Scan on a
+               Filter: ('mm'::mood = s)
+(6 rows)
+
+select s, count(*) from a where 'mm'::mood = s group by s order by 1;
+ s  | count 
+----+-------
+ mm |     1
+ mx |     1
+(2 rows)
+
+select s, count(*) from a group by s having 'mm'::mood = s order by 1;
+ s  | count 
+----+-------
+ mm |     1
+ mx |     1
+(2 rows)
+
+select distinct s from a where 'mm'::mood = s order by 1;
+ s  
+----
+ mm
+ mx
+(2 rows)
+
+select s, id from a where 'mm'::mood = s order by s desc, id;
+ s  | id 
+----+----
+ mx |  2
+ mm |  1
+(2 rows)
+
+select w, id from a where w = '(1,1)'::ver order by w desc, id;
+   w   | id 
+-------+----
+ (2,2) |  2
+ (1,1) |  1
+(2 rows)
+
+select w, count(*) from a where w = '(1,1)'::ver group by w order by w;
+   w   | count 
+-------+-------
+ (1,1) |     1
+ (2,2) |     1
+(2 rows)
+
+select distinct w from a where w = '(1,1)'::ver order by w;
+   w   
+-------
+ (1,1)
+ (2,2)
+(2 rows)
+
+select distinct on (w) w, id from a where w = '(1,1)'::ver order by w, id;
+   w   | id 
+-------+----
+ (1,1) |  1
+ (2,2) |  2
+(2 rows)
+
+select id, rank() over (partition by w order by id), row_number() over (order by w desc) from a where w = '(1,1)'::ver order by id;
+ id | rank | row_number 
+----+------+------------
+  1 |    1 |          2
+  2 |    1 |          1
+(2 rows)
+
+select x.id, y.id from a x join a y on x.s = y.s where 'mm'::mood = x.s order by x.s desc, 1, 2;
+ id | id 
+----+----
+  2 |  2
+  1 |  1
+(2 rows)
+
+select w from a where w = '(1,1)'::ver union select w from a where w = '(1,1)'::ver order by 1;
+   w   
+-------
+ (1,1)
+ (2,2)
+(2 rows)
+
+select x.id, y.id, z.id from a x, a y, a z where x.w = y.w and y.w = z.w and x.id = 1 order by 1, 2, 3;
+ id | id | id 
+----+----+----
+  1 |  1 |  1
+  1 |  1 |  2
+  1 |  2 |  1
+  1 |  2 |  2
+  1 |  2 |  3
+(5 rows)
+
+select x.id, y.id from a x, a y where x.w = y.w order by x.w desc, y.w, 1, 2;
+ id | id 
+----+----
+  3 |  2
+  3 |  3
+  2 |  1
+  2 |  2
+  2 |  3
+  1 |  1
+  1 |  2
+(7 rows)
+
+select w, count(*) from a x where exists (select from a y where x.w = y.w) group by w order by w;
+   w   | count 
+-------+-------
+ (1,1) |     1
+ (2,2) |     1
+ (3,3) |     1
+(3 rows)
+
+select id from a where w = '(1,1)'::ver and w = '(3,3)'::ver order by 1;
+ id 
+----
+  2
+(1 row)
+
+select x.id, y.id from a x left join a y on x.w = y.w and y.w = '(3,3)'::ver where x.w = '(1,1)'::ver order by 1, 2;
+ id | id 
+----+----
+  1 |  2
+  2 |  2
+  2 |  3
+(3 rows)
+

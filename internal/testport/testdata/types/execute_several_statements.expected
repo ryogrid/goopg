@@ -1,0 +1,79 @@
+-- EXECUTE runs every statement of the string, the result is that of the last one
+do $$ begin execute 'create table a1(i int); create table a2(i int); insert into a2 values (1)'; end $$;
+DO
+select * from a2;
+ i 
+---
+ 1
+(1 row)
+
+do $$ begin execute 'drop table a1; create table a1(j int)'; execute 'insert into a1 values (2)'; end $$;
+DO
+select * from a1;
+ j 
+---
+ 2
+(1 row)
+
+do $$ declare n int; begin execute 'insert into a1 values (3); select count(*) from a1' into n; raise notice '%', n; end $$;
+NOTICE:  2
+DO
+do $$ declare n int; c int; begin execute 'insert into a1 values (3),(4); delete from a1 where j=3 returning j' into n; get diagnostics c = row_count; raise notice '% %', n, c; end $$;
+NOTICE:  3 2
+DO
+do $$ declare n int; c int; begin execute 'select 1 union all select 2; insert into a1 values (7),(8),(9)'; get diagnostics c = row_count; raise notice '%', c; end $$;
+NOTICE:  3
+DO
+do $$ begin execute 'insert into a1 values (10); selec 1'; end $$;
+ERROR:  syntax error at or near "selec"
+LINE 1: insert into a1 values (10); selec 1
+                                    ^
+QUERY:  insert into a1 values (10); selec 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ begin execute 'insert into a1 values (10); select 1/0'; end $$;
+ERROR:  division by zero
+CONTEXT:  SQL statement "insert into a1 values (10); select 1/0"
+PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ begin execute 'insert into a1 values (10); commit'; end $$;
+ERROR:  EXECUTE of transaction commands is not implemented
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ begin execute 'insert into a1 values (10); select * from nosuch'; end $$;
+ERROR:  relation "nosuch" does not exist
+LINE 1: insert into a1 values (10); select * from nosuch
+                                                  ^
+QUERY:  insert into a1 values (10); select * from nosuch
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ begin execute ''; execute ';;'; execute '-- x'; end $$;
+DO
+do $$ declare n int; begin execute 'select 1; select 1 union select 2' into strict n; end $$;
+ERROR:  query returned more than one row
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at EXECUTE
+do $$ declare n int; begin execute 'select 1; select 1 where false' into n; raise notice '%', n; end $$;
+NOTICE:  <NULL>
+DO
+do $$ declare n int; begin execute 'select $1; select $1 + 1' into n using 5; raise notice '%', n; end $$;
+NOTICE:  6
+DO
+do $$ declare r record; begin for r in execute 'select 1; select 2' loop raise notice '%', r; end loop; end $$;
+ERROR:  cannot open multi-query plan as cursor
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+create table g (i int primary key); do $$ begin execute 'insert into g values (1); update g set i = i + 1; update g set i = i + 1'; end $$; select * from g;
+CREATE TABLE
+DO
+ i 
+---
+ 3
+(1 row)
+
+select * from a1 order by j;
+ j 
+---
+ 2
+ 4
+ 7
+ 8
+ 9
+(5 rows)
+
+drop table a1, a2, g;
+DROP TABLE

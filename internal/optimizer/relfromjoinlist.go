@@ -293,7 +293,8 @@ func planJoinlistSearch(jl joinlist, prob *joinlistProblem) (Node, *RelOptInfo, 
 			rebuildable = true
 		}
 	}
-	if rebuildable && r.info.table != nil && jl.nrels() == 1 {
+	only, _, _ := onlyMember(r.node)
+	if (rebuildable && r.info.table != nil || only != nil) && jl.nrels() == 1 {
 		r, err = prob.searchOneProblem([]joinlistRel{r}, prob.tupleFraction)
 		if err != nil {
 			return nil, nil, err
@@ -799,6 +800,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0231: set_subquery_pathlist's further paths for derived and
 	// inlined-CTE leaves, now that their rels' consider_parallel holds.
 	s.addSubqueryLeafAltPaths()
+	if err := s.addOnlyMemberPaths(); err != nil {
+		return joinlistRel{}, err
+	}
 	s.addBaseRelPartialPaths()
 	// M0145-0004: `add_paths_to_append_rel`'s partial arm — hoist the
 	// Parallel Append candidate a marked UNION ALL leaf's nested scope
@@ -1058,6 +1062,7 @@ func subproblemAltTrees(p *Path, winner Node, base, width int, fill func(int) (S
 func buildSubproblemAltTree(q *Path, base, width int, fill func(int) (SchemaColumn, bool)) (r Node) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			raiseAgain(rec)
 			if dpTraceEnabled() {
 				fmt.Fprintf(os.Stderr, "DPPATH subproblem-alt declined: %v\n", rec)
 			}

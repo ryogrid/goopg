@@ -343,6 +343,8 @@ type InExpr struct {
 	// given operator. Used for non-equality ANY/ALL predicates such as
 	// `col ~ ANY(ARRAY[...])` or `col < ALL(SELECT ...)`.
 	AnyOp parser.OpCode
+	// Collation is that of a pattern match, as in BinaryOp.
+	Collation string
 	// AllOp selects ALL (AND) instead of ANY/SOME (OR) semantics when AnyOp
 	// is set. M0122-0004.
 	AllOp           bool
@@ -376,6 +378,9 @@ type InExpr struct {
 	// non-correlated, or an unlowered shape still on the stack path.
 	ParParam []int
 	Args     []Expr
+	// cp has the settings of the statement that decide whether the subquery is
+	// hashed and, if it is not, whether its rows are kept. nil: the defaults.
+	cp *costParams
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -505,6 +510,7 @@ type SubqueryExpr struct {
 	// row is compared column by column with the row constructor on the
 	// left, so it yields a row, never a scalar value (P0-E16).
 	RowCompare bool
+	valueLevel
 }
 
 // ArraySubqueryExpr represents ARRAY(SELECT ...) — collects all rows of the
@@ -516,6 +522,7 @@ type ArraySubqueryExpr struct {
 	// ParParam/Args: see InExpr — PARAM_EXEC lowering (D4.1).
 	ParParam []int
 	Args     []Expr
+	valueLevel
 }
 
 // CollateExpr wraps an expression with an explicit collation name for
@@ -815,6 +822,10 @@ type BinaryOp struct {
 	// NoMerge and NoHash are set for a user-defined "=" that is not
 	// mergejoinable or not hashjoinable (joinableEqualities).
 	NoMerge, NoHash bool
+	// Collation is the input collation of a pattern match (inputCollation), "" for
+	// the default one.
+	Collation string
+	of        *patternQual // the match with a pattern that this follows from
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.
@@ -862,6 +873,8 @@ type CastExpr struct {
 	// A date or timestamp beyond the range of that type is no error then, but
 	// infinitely late or early (timestamp2timestamptz_opt_overflow).
 	Compared bool
+	// Subtracted marks a date or timestamp cast for `-` (subtractedAs), which EXPLAIN shows.
+	Subtracted bool
 }
 
 // CaseTestExpr stands for the element that CastExpr.Elem converts.
@@ -1024,6 +1037,9 @@ type FuncCall struct {
 	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
+	// Collation is the input collation of a function that maps case or matches a
+	// regular expression, "" for the default one.
+	Collation string
 }
 
 // CastForm is how a cast that calls a function is written.
@@ -1637,6 +1653,8 @@ type IndexOnlyScan struct {
 	// (one Expr per Index.Columns entry, in declared order). When set,
 	// takes priority over Key. Carries the M0054-0006 composite probe
 	// across IOS promotion so multi-column equality stays index-only.
+	// LowKey, HighKey and LeadingNullTest are on the column behind Keys, as
+	// IndexScan has them behind RangePrefix.
 	Keys []Expr
 	// SAOPKeys mirrors IndexScan.SAOPKeys: a ScalarArrayOp probe on the
 	// LEADING column, one element per descent, with LowKey/HighKey (if set)
@@ -1673,6 +1691,9 @@ type IndexOnlyScan struct {
 	// first SkipPrefix key columns are enumerated by the executor.
 	SkipPrefix int
 	Covered []catalog.Column
+	// Unread says that nothing reads the column of Covered, as with count(*): the scan
+	// returns NULL for it.
+	Unread bool
 	// LeadingNullTest / NullTestAfterBounds mirror IndexScan's fields of
 	// the same name (M0148-0001c3a): a `col IS [NOT] NULL` index qual on the
 	// leading key column, executed as SK_SEARCHNULL / SK_SEARCHNOTNULL bounds.
@@ -2607,6 +2628,9 @@ type Project struct {
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
+	// ownNames is set on a leaf that is a search root as it stands: its names are
+	// those of a derived table, not of the search's coordinate map.
+	ownNames bool
 	// rowCopy: the junk columns are a copy of the row (copyRows).
 	rowCopy bool
 	// OwnNulls marks the select list of a derived table that shows NULLs of an
@@ -3194,6 +3218,7 @@ type RegexpMatchesCol struct {
 	StringExpr  Expr // the subject string argument
 	PatternExpr Expr // the regex pattern argument
 	FlagsExpr   Expr // optional flags argument; nil when not given
+	Collation   string // as in FuncCall
 	// Wrapped: see SrfCol.Wrapped. M0149-0001h1a78.
 	Wrapped bool
 }
@@ -3404,6 +3429,7 @@ type FromRegexpMatches struct {
 	StringExpr  Expr
 	PatternExpr Expr
 	FlagsExpr   Expr // nil when not given
+	Collation   string // as in FuncCall
 	schema      Schema
 }
 
@@ -3423,6 +3449,7 @@ type FromRegexpSplitToTable struct {
 	StringExpr  Expr
 	PatternExpr Expr
 	FlagsExpr   Expr // nil when not given
+	Collation   string // as in FuncCall
 	schema      Schema
 }
 

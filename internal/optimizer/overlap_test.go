@@ -9,18 +9,19 @@ import (
 )
 
 // overlapTrace runs a loop over keys whose bodies wait twice, unless wait is false,
-// and notes what they do.
-func overlapTrace(st *planState, keys []any, fail map[int]int, wait bool) (string, error) {
+// and notes what they do. The error is that which ends planning.
+func overlapTrace(st *planState, keys []any, fail map[int]int, wait bool) (_ string, err error) {
 	var trace []string
-	err := st.overlappedErr(keys, func(i int) error {
+	defer func() {
+		if r := recover(); r != nil {
+			err = r.(wrapperFailed).err
+		}
+	}()
+	err = st.overlappedErr(keys, func(i int) error {
 		for step := range 3 {
 			trace = append(trace, fmt.Sprintf("%d%c", i, 'a'+step))
 			if n, ok := fail[i]; ok && n == step {
-				err := fmt.Errorf("error of %d", i)
-				if st.fdwErr == nil { // noteFdwError
-					st.fdwErr = err
-				}
-				return err
+				return noteFdwError(&stmtCatalog{st: st}, fmt.Errorf("error of %d", i))
 			}
 			if wait && step < 2 && st.overlap != nil {
 				st.overlap.wait(st)
@@ -45,7 +46,7 @@ func TestOverlappedOrder(t *testing.T) {
 		{"no server", []any{nil, nil}, "0a 0b 0c 1a 1b 1c"},
 		{"nothing", nil, ""},
 	} {
-		if got, err := overlapTrace(&planState{}, c.keys, nil, true); got != c.want || err != nil {
+		if got, err := overlapTrace(&planState{catching: true}, c.keys, nil, true); got != c.want || err != nil {
 			t.Errorf("%s: %q, %v; want %q", c.name, got, err, c.want)
 		}
 	}
@@ -64,7 +65,7 @@ func TestOverlappedErrors(t *testing.T) {
 				for step := range 9 {
 					fail := map[int]int{a: step % 3}
 					fail[b] = step / 3
-					plain, over := &planState{}, &planState{}
+					plain, over := &planState{catching: true}, &planState{catching: true}
 					_, want := overlapTrace(plain, make([]any, len(keys)), fail, false)
 					trace, got := overlapTrace(over, keys, fail, true)
 					if got == nil || got.Error() != want.Error() || over.fdwErr != got || plain.fdwErr != want {
@@ -78,7 +79,7 @@ func TestOverlappedErrors(t *testing.T) {
 		}
 	}
 	// An error noted before the loop stays.
-	st := &planState{fdwErr: errors.New("before")}
+	st := &planState{catching: true, fdwErr: errors.New("before")}
 	if _, err := overlapTrace(st, []any{1, 2}, map[int]int{1: 1}, true); err == nil || st.fdwErr.Error() != "before" {
 		t.Errorf("%v, noted %v", err, st.fdwErr)
 	}
@@ -100,6 +101,49 @@ func TestOverlappedNotedErrors(t *testing.T) {
 	})
 	if !ok || st.fdwErr == nil || st.fdwErr.Error() != "error of 0" {
 		t.Errorf("%v, %v", ok, st.fdwErr)
+	}
+}
+
+// A relation that declines before one with an error ends the loop as in a plain one.
+func TestOverlappedDeclines(t *testing.T) {
+	for _, first := range []int{0, 2} { // which of them is done first
+		st := &planState{catching: true}
+		if st.overlapped([]any{1, 2, 3}, func(i int) bool {
+			if i != first {
+				st.overlap.wait(st)
+			}
+			if i == 2 {
+				noteFdwError(&stmtCatalog{st: st}, errors.New("error"))
+			}
+			return i != 0
+		}) || st.fdwErr != nil {
+			t.Errorf("first %d: %v", first, st.fdwErr)
+		}
+	}
+}
+
+func TestNoteFdwError(t *testing.T) {
+	remote := errors.New("remote")
+	for _, c := range []struct {
+		name string
+		st   planState
+		want error
+	}{
+		{"nobody catches a panic", planState{}, nil},
+		{"the first error", planState{catching: true, fdwErr: errors.New("before")}, errors.New("before")},
+		{"after a FULL JOIN", planState{catching: true, fdwErr: errFullJoinConditions}, errFullJoinConditions},
+		{"in a hashed EXISTS", planState{catching: true, hashedExists: true, fdwErr: errFullJoinConditions}, remote},
+	} {
+		var raised error
+		func() {
+			defer func() { errorOfPanic(recover(), &raised) }()
+			if err := noteFdwError(&stmtCatalog{st: &c.st}, remote); err != remote {
+				t.Errorf("%s: returned %v", c.name, err)
+			}
+		}()
+		if fmt.Sprint(raised) != fmt.Sprint(c.want) {
+			t.Errorf("%s: %v, want %v", c.name, raised, c.want)
+		}
 	}
 }
 
@@ -189,5 +233,57 @@ func TestDeriveTogether(t *testing.T) {
 		if got := s.deriveTogether(rels, c.keys); got != c.want {
 			t.Errorf("keys %v, %+v: %v", c.keys, c.ri, got)
 		}
+	}
+}
+
+// Reached tells which relations a plain loop had come to.
+func TestOverlappedReached(t *testing.T) {
+	for _, tc := range []struct {
+		fails int
+		want  string
+	}{{-1, "0+ 1+ 2+ 3+"}, {0, "0+ 1- 2- 3-"}, {1, "0+ 1+ 2- 3-"}, {2, "0+ 1+ 2+ 3-"}, {3, "0+ 1+ 2+ 3+"}} {
+		var got []string
+		st := &planState{}
+		env := &FdwEnv{Cat: &stmtCatalog{st: st}}
+		st.overlapped([]any{1, 2, 1, 3}, func(i int) bool {
+			env.Reached(func(reached bool) {
+				got = append(got, fmt.Sprintf("%d%s", i, map[bool]string{true: "+", false: "-"}[reached]))
+			})
+			env.Wait()
+			return i != tc.fails
+		})
+		slices.Sort(got)
+		// A relation that was not begun does not ask.
+		want := slices.DeleteFunc(strings.Fields(tc.want), func(w string) bool { return !slices.Contains(got, w) && w[1] == '-' })
+		if !slices.Equal(got, want) {
+			t.Errorf("%d fails: %v, want %v", tc.fails, got, want)
+		}
+	}
+}
+
+// TestOverlappedReachedPanic: the answers of Reached are given too if a relation ends the
+// loop by a panic that is not the wrapper's, as a cancel request does.
+func TestOverlappedReachedPanic(t *testing.T) {
+	var got []string
+	st := &planState{}
+	env := &FdwEnv{Cat: &stmtCatalog{st: st}}
+	func() {
+		defer func() {
+			if r := recover(); r != "canceled" {
+				t.Errorf("recovered %v", r)
+			}
+		}()
+		st.overlapped([]any{1, 2, 3}, func(i int) bool {
+			env.Reached(func(reached bool) { got = append(got, fmt.Sprint(i, reached)) })
+			env.Wait()
+			if i == 1 {
+				panic("canceled")
+			}
+			return true
+		})
+	}()
+	slices.Sort(got)
+	if want := []string{"0 true", "1 true", "2 false"}; !slices.Equal(got, want) {
+		t.Errorf("%v, want %v", got, want)
 	}
 }
