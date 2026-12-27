@@ -535,11 +535,13 @@ adds up over the shards.
 - The scans below a cursor may return their own row (`BorrowRows`), since the cursor copies what it keeps.
 - **Plan of a cursor** (`PlannerSettings.ForCursor`). It is planned for `cursor_tuple_fraction` of the rows, as in PostgreSQL, so a shard prefers index
   scans, merge joins and sorted aggregation. A `work_mem` of 512 MB, the default of goopg, then gives a nested loop with Memoize where 4 MB, the default
-  of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
+  of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery that is all of FROM
+  is planned for the same part of its rows (`subqueryTupleFraction`), unless the query above it groups, sorts or joins; the arms of UNION ALL are planned for all rows, as in PostgreSQL.
   Checked on 2026-12-28 with one of 16 shards (18,702 orders, 74,275 lines) and the cursors for the joins of Q18, with and without `customer`: the same joins as PostgreSQL
   at 4 MB and at 512 MB, with costs up to 2% apart.
-- **The grouped view** (`order_qty`). For its cursor PostgreSQL groups in the order of the index, since the fraction applies to a subquery too; goopg hashes a sequential scan. All rows are read in the
-  end: 286 million instructions in user mode, against 348 million with PostgreSQL's plan in goopg and 348 million in PostgreSQL (a build with assertions). So the plan stays.
+- **The grouped view** (`order_qty`). For its cursor both group in the order of the index, since the fraction applies to the subquery of the view too, with the same costs (0.42..5990.73 for the index
+  scan, 2722.12 for the first row of a hashed grouping). All rows are read in the end: 348 million instructions in user mode in goopg, 348 million in PostgreSQL (a build with assertions), and 286 million
+  in goopg with the hashed grouping, which `cursor_tuple_fraction = 1` on the shard gives.
 - **Rows of a merge join.** Over sorted inputs it copies each row into the memory of a row it has released, and it builds the joined row in the same
   memory each time. A consumer that keeps the row must copy it, which is the rule for every slot.
 - **Columns that nobody reads.** The probe of a nested loop decodes only what the join, its parent and its own condition read (`nliReadSets`), and a

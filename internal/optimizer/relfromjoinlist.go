@@ -1058,6 +1058,7 @@ func subproblemAltTrees(p *Path, winner Node, base, width int, fill func(int) (S
 func buildSubproblemAltTree(q *Path, base, width int, fill func(int) (SchemaColumn, bool)) (r Node) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			raiseAgain(rec)
 			if dpTraceEnabled() {
 				fmt.Fprintf(os.Stderr, "DPPATH subproblem-alt declined: %v\n", rec)
 			}

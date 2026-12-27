@@ -574,6 +574,7 @@ func searchedBoundaryRebuild(p *Path, exemplar Schema) (r Node) {
 		// signal is not lost because the same path stays priced and the
 		// producer bug it names is still reachable through the search.
 		if rec := recover(); rec != nil {
+			raiseAgain(rec)
 			if dpTraceEnabled() {
 				fmt.Fprintf(os.Stderr, "DPPATH boundaryrebuild declined: %v\n", rec)
 			}

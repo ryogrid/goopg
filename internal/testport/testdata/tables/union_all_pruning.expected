@@ -1,0 +1,319 @@
+-- Partitioned tables whose Appends leave out members at run time are members of the
+-- Append of a UNION ALL, each with its own conditions.
+create schema ua; set search_path=ua;
+CREATE SCHEMA
+SET
+create table r (a int, b int, c text) partition by range (a);
+CREATE TABLE
+create table r1 partition of r for values from (0) to (1000);
+CREATE TABLE
+create table r2 partition of r for values from (1000) to (2000);
+CREATE TABLE
+create table h (a int, b int, c text) partition by hash (a);
+CREATE TABLE
+create table h0 partition of h for values with (modulus 2, remainder 0);
+CREATE TABLE
+create table h1 partition of h for values with (modulus 2, remainder 1);
+CREATE TABLE
+create table n (a int, b int, c text);
+CREATE TABLE
+insert into r select i, i%7, 'x'||i from generate_series(0,1999) i;
+INSERT 0 2000
+insert into h select i, i%7, 'x'||i from generate_series(0,1999) i;
+INSERT 0 2000
+insert into n select i, i%7, 'x'||i from generate_series(0,99) i;
+INSERT 0 100
+analyze r; analyze h; analyze n;
+ANALYZE
+ANALYZE
+ANALYZE
+explain (costs off) select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.b=5) from n;
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on n
+   InitPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Seq Scan on r1 r
+                       Filter: (b = 5)
+                 ->  Seq Scan on r2 r_1
+                       Filter: (b = 5)
+                 ->  Seq Scan on h0 h
+                       Filter: (b = 5)
+                 ->  Seq Scan on h1 h_1
+                       Filter: (b = 5)
+(12 rows)
+
+explain (costs off) select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.a>n.a) from n;
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on n
+   SubPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Seq Scan on r1 r
+                       Filter: (a > n.a)
+                 ->  Seq Scan on r2 r_1
+                       Filter: (a > n.a)
+                 ->  Seq Scan on h0 h
+                       Filter: (a > n.a)
+                 ->  Seq Scan on h1 h_1
+                       Filter: (a > n.a)
+(12 rows)
+
+explain (costs off) select * from n, lateral (select * from (select a,b from r union all select a,b from h) x where x.a=n.a limit 1) y;
+              QUERY PLAN               
+---------------------------------------
+ Nested Loop
+   ->  Seq Scan on n
+   ->  Limit
+         ->  Append
+               ->  Seq Scan on r1 r
+                     Filter: (a = n.a)
+               ->  Seq Scan on r2 r_1
+                     Filter: (a = n.a)
+               ->  Seq Scan on h0 h
+                     Filter: (a = n.a)
+               ->  Seq Scan on h1 h_1
+                     Filter: (a = n.a)
+(12 rows)
+
+explain (costs off) select n.a,(select count(*) from (select a,b from r where a=n.a union all select a,b from h) x) from n;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on n
+   SubPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Subquery Scan on "*SELECT* 1"
+                       ->  Append
+                             ->  Seq Scan on r1 r_1
+                                   Filter: (a = n.a)
+                             ->  Seq Scan on r2 r_2
+                                   Filter: (a = n.a)
+                 ->  Seq Scan on h0 h
+                 ->  Seq Scan on h1 h_1
+(12 rows)
+
+set max_parallel_workers_per_gather=0;
+SET
+set max_parallel_workers_per_gather=0; set plan_cache_mode=force_generic_plan;
+SET
+SET
+prepare a(int,int) as select * from (select a,b from r where a=$1 union all select a,b from r where a=$2 union all select a,b from h where a<$2) x order by 1,2 limit 20;
+PREPARE
+explain (costs off) execute a(3,1500); execute a(3,1500); execute a(1500,3); execute a(-1,5000);
+                 QUERY PLAN                 
+--------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: r.a, r.b
+         ->  Append
+               ->  Append
+                     Subplans Removed: 1
+                     ->  Seq Scan on r1 r_1
+                           Filter: (a = $1)
+               ->  Append
+                     Subplans Removed: 1
+                     ->  Seq Scan on r2 r_3
+                           Filter: (a = $2)
+               ->  Append
+                     ->  Seq Scan on h0 h_1
+                           Filter: (a < $2)
+                     ->  Seq Scan on h1 h_2
+                           Filter: (a < $2)
+(17 rows)
+
+ a  | b 
+----+---
+  0 | 0
+  1 | 1
+  2 | 2
+  3 | 3
+  3 | 3
+  4 | 4
+  5 | 5
+  6 | 6
+  7 | 0
+  8 | 1
+  9 | 2
+ 10 | 3
+ 11 | 4
+ 12 | 5
+ 13 | 6
+ 14 | 0
+ 15 | 1
+ 16 | 2
+ 17 | 3
+ 18 | 4
+(20 rows)
+
+  a   | b 
+------+---
+    0 | 0
+    1 | 1
+    2 | 2
+    3 | 3
+ 1500 | 2
+(5 rows)
+
+ a  | b 
+----+---
+  0 | 0
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | 5
+  6 | 6
+  7 | 0
+  8 | 1
+  9 | 2
+ 10 | 3
+ 11 | 4
+ 12 | 5
+ 13 | 6
+ 14 | 0
+ 15 | 1
+ 16 | 2
+ 17 | 3
+ 18 | 4
+ 19 | 5
+(20 rows)
+
+prepare b(int) as select count(*),sum(a) from (select a,b from r union all select a,b from h union all select a,b from n) x where a=$1;
+PREPARE
+explain (costs off) execute b(3); execute b(3); execute b(1500); execute b(9999);
+           QUERY PLAN           
+--------------------------------
+ Aggregate
+   ->  Append
+         Subplans Removed: 2
+         ->  Seq Scan on r1 r
+               Filter: (a = $1)
+         ->  Seq Scan on h1 h
+               Filter: (a = $1)
+         ->  Seq Scan on n
+               Filter: (a = $1)
+(9 rows)
+
+ count | sum 
+-------+-----
+     3 |   9
+(1 row)
+
+ count | sum  
+-------+------
+     2 | 3000
+(1 row)
+
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+explain (analyze, costs off, timing off, summary off, buffers off) execute b(3);
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Append (actual rows=3.00 loops=1)
+         Subplans Removed: 2
+         ->  Seq Scan on r1 r (actual rows=1.00 loops=1)
+               Filter: (a = $1)
+               Rows Removed by Filter: 999
+         ->  Seq Scan on h1 h (actual rows=1.00 loops=1)
+               Filter: (a = $1)
+               Rows Removed by Filter: 970
+         ->  Seq Scan on n (actual rows=1.00 loops=1)
+               Filter: (a = $1)
+               Rows Removed by Filter: 99
+(12 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) execute b(9999);
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Append (actual rows=0.00 loops=1)
+         Subplans Removed: 3
+         ->  Seq Scan on h0 h (actual rows=0.00 loops=1)
+               Filter: (a = $1)
+               Rows Removed by Filter: 1029
+         ->  Seq Scan on n (actual rows=0.00 loops=1)
+               Filter: (a = $1)
+               Rows Removed by Filter: 100
+(9 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.a=n.a*15) c from n where n.a<100 and b=1;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Seq Scan on n (actual rows=15.00 loops=1)
+   Filter: ((a < 100) AND (b = 1))
+   Rows Removed by Filter: 85
+   SubPlan 1
+     ->  Aggregate (actual rows=1.00 loops=15)
+           ->  Append (actual rows=2.00 loops=15)
+                 ->  Seq Scan on r1 r (actual rows=1.00 loops=10)
+                       Filter: (a = (n.a * 15))
+                       Rows Removed by Filter: 999
+                 ->  Seq Scan on r2 r_1 (actual rows=1.00 loops=5)
+                       Filter: (a = (n.a * 15))
+                       Rows Removed by Filter: 999
+                 ->  Seq Scan on h0 h (actual rows=1.00 loops=9)
+                       Filter: (a = (n.a * 15))
+                       Rows Removed by Filter: 1028
+                 ->  Seq Scan on h1 h_1 (actual rows=1.00 loops=6)
+                       Filter: (a = (n.a * 15))
+                       Rows Removed by Filter: 970
+(18 rows)
+
+select sum(c), count(*) from (select n.a,(select count(*) from (select a,b from r union all select a,b from h) x where x.a=n.a*15) c from n) y;
+ sum | count 
+-----+-------
+ 200 |   100
+(1 row)
+
+select sum(c) from (select n.a,(select sum(x.b) from (select a,b from h union all select a,b from r union all select a,b from r) x where x.a>n.a*15 and x.a<n.a*20) c from n) y;
+  sum   
+--------
+ 221865
+(1 row)
+
+prepare d(int) as select * from (select a,b from r union all select a,b from h) x where a=$1 or a=$1+1000 order by a;
+PREPARE
+explain (costs off) execute d(3); execute d(3);
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Sort
+   Sort Key: r.a
+   ->  Append
+         Subplans Removed: 1
+         ->  Seq Scan on r1 r
+               Filter: ((a = $1) OR (a = ($1 + 1000)))
+         ->  Seq Scan on r2 r_1
+               Filter: ((a = $1) OR (a = ($1 + 1000)))
+         ->  Seq Scan on h1 h
+               Filter: ((a = $1) OR (a = ($1 + 1000)))
+(10 rows)
+
+  a   | b 
+------+---
+    3 | 3
+    3 | 3
+ 1003 | 2
+ 1003 | 2
+(4 rows)
+
+explain (costs off) select * from (select a,b from r union all select a,b from h) x where a=extract(day from now())::int;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Append
+   Subplans Removed: 2
+   ->  Seq Scan on r1 r
+         Filter: (a = (EXTRACT(day FROM now()))::integer)
+   ->  Seq Scan on h0 h
+         Filter: (a = (EXTRACT(day FROM now()))::integer)
+(6 rows)
+
+set client_min_messages = warning; drop schema ua cascade;
+SET
+DROP SCHEMA

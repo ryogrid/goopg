@@ -388,7 +388,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		op := newSetOp(p, left, right)
 		if p.Prune != nil {
-			op.setPruning(&appendPruning{info: p.Prune})
+			op.setPruning()
 		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.RecursiveUnion:

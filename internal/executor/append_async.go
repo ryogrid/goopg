@@ -164,17 +164,18 @@ type asyncResult struct {
 
 // asyncAppendMember is a subplan; areq is nil for a synchronous one.
 type asyncAppendMember struct {
-	op     Operator
-	areq   *AsyncRequest
-	table  uint32 // the partition it scans
-	pruned bool
+	op      Operator
+	areq    *AsyncRequest
+	table   uint32         // the partition it scans
+	pruning *appendPruning // nil: none at run time
+	pruned  bool
 }
 
 // asyncAppendOp is an Append with asynchronous members. All others are setOps.
 type asyncAppendOp struct {
 	plan    *optimizer.SetOp
 	members []asyncAppendMember
-	pruning *appendPruning // nil: no pruning at run time
+	starts  []*appendPruning // the pruning at run time
 	ctx     *Context
 
 	begun       bool
@@ -205,7 +206,13 @@ func buildAsyncAppend(p *optimizer.SetOp, scope *instrumenter) (Operator, error)
 	}
 	a.needRequest = make([]bool, len(a.members))
 	if p.Prune != nil {
-		a.pruning = &appendPruning{info: p.Prune}
+		whole, byMember, starts := newAppendPruning(p)
+		a.starts = starts
+		for i, n := range optimizer.AppendMembers(p) {
+			if a.members[i].pruning = whole; whole == nil {
+				a.members[i].pruning = byMember[n]
+			}
+		}
 	}
 	return maybeInstrument(p, a, scope), nil
 }
@@ -249,12 +256,12 @@ func (a *asyncAppendOp) Open(ctx *Context) error {
 			}
 		}
 	}
-	if a.pruning != nil {
-		a.pruning.start(ctx)
+	for _, p := range a.starts {
+		p.start(ctx)
 	}
 	for i := range a.members {
 		m := &a.members[i]
-		m.pruned = a.pruning.excludes(m.table)
+		m.pruned = m.pruning.excludes(m.table)
 		if m.areq != nil && !m.pruned {
 			if err := m.op.Open(ctx); err != nil {
 				return cmp.Or(a.membersBegun(i), err)

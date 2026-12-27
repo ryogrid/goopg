@@ -35,8 +35,11 @@ type PlannerSettings struct {
 
 	// TupleFraction is the part of the rows that the statement will read, as the
 	// tuple_fraction of standard_planner: 0 for all. Only a cursor has another
-	// value, see ForCursor. The query levels below do not inherit it.
+	// value, see ForCursor. A subquery in FROM can inherit it (subqueryTupleFraction),
+	// other query levels below do not.
 	TupleFraction float64
+	// subqueryFraction is TupleFraction for the subquery that is all of FROM.
+	subqueryFraction float64
 	// CursorTupleFraction is the GUC cursor_tuple_fraction.
 	CursorTupleFraction float64
 	// Verbose is set for EXPLAIN (VERBOSE), which shows more than is executed.

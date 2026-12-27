@@ -1557,7 +1557,9 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		if collOID == 0 {
 			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
 			if isExpr {
-				collOID = userTypeAttrsForOID(catalog.TypeNameToOID(typeName)).TypCollation
+				if oid, ok := catalog.BuiltinTypeOID(typeName); ok {
+					collOID = userTypeAttrsForOID(oid).TypCollation
+				}
 			}
 		}
 		if collOID == 0 && idx.OutdatedRow {

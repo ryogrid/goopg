@@ -84,6 +84,9 @@ func createDistinctPaths(u *upperRels, distinctNode *Distinct, cat catalog.Catal
 	if pc := upperInputPathCost(child); pc.PlanRows > 0 || pc.TotalCost > 0 {
 		seed.Cost = Cost{Startup: pc.StartupCost, Total: pc.TotalCost}
 	}
+	if sr := searchedJoinInputRelOf(child); sr != nil && sr.CheapestTotal != nil {
+		seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+	}
 
 	addDistinctPaths(distinctRel, seed, distinctNode, child, cp, ps)
 	addPresortedDistinctPaths(distinctRel, inputRows, distinctNode, cp)

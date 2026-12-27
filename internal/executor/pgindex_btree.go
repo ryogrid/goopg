@@ -649,6 +649,8 @@ func indexBTreeOptions(ctx *Context, idx *catalog.Index) nbtree.Options {
 		// (docs/design/not_ralph/btree-index-bloat-reclaim/DESIGN.md). nil for
 		// an index with no table behind it, which disables the purge.
 		if idx != nil {
+			opts.FillFactor = idx.Fillfactor
+			opts.PlainItems = idx.Unique || idx.DeduplicateItems != nil && !*idx.DeduplicateItems
 			opts.DeadTIDs = indexDeadTIDFilter(ctx, idx.Table)
 		}
 	}
