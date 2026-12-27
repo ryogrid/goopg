@@ -38,6 +38,8 @@ func planHashedExists(body *parser.SelectStmt, negated bool, parent *resolveCont
 	}
 	sub.Targets, sub.Where = keys, local
 	noted := st.fdwErr
+	defer func(saved bool) { st.hashedExists = saved }(st.hashedExists)
+	st.hashedExists = st.hashedExists || noted == nil
 	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
 	if noted == nil && st.fdwErr == error(errFullJoinConditions) {
 		st.fdwErr = nil // the condition that is taken out can have made it another join

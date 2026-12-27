@@ -153,6 +153,19 @@ func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, 
 	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
 }
 
+// errorOfPanic sets err if the panic r stands for an error that ends planning.
+func errorOfPanic(r any, err *error) bool {
+	switch r := r.(type) {
+	case interrupted:
+		*err = r.planError()
+	case wrapperFailed:
+		*err = r.err
+	default:
+		return false
+	}
+	return true
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -161,12 +174,7 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
-	switch r := r.(type) {
-	case interrupted:
-		*err = r.planError()
-		return
-	case wrapperFailed:
-		*err = r.err
+	if errorOfPanic(r, err) {
 		return
 	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
@@ -232,6 +240,8 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// (query)) already carries its statement's and shares it.
 	cat = withPlanState(cat)
 	st := planStateOf(cat)
+	defer func(saved bool) { st.catching = saved }(st.catching)
+	st.catching = true
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
 	st.settings.TupleFraction = 0
@@ -1878,7 +1888,18 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // subquery_planner recurses per Query. The legacy node-tree pipeline and
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
-func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (_ Node, err error) {
+	// The expressions of DDL statements come here without planWithRtableSize.
+	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	if st := planStateOf(cat); st != nil && !st.catching {
+		st.catching = true
+		defer func() {
+			st.catching = false
+			if r := recover(); r != nil && !errorOfPanic(r, &err) {
+				panic(r) // a caller can know it
+			}
+		}()
+	}
 	// The use is that of s: neither that of its WITH queries nor of the operands of a
 	// set operation, which compares all columns, also those that are not read above.
 	use := plannerSet.subquery
@@ -1897,7 +1918,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if err := analyzer.ResolveNamedWindows(s); err != nil {
 		return nil, err
 	}
-	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
