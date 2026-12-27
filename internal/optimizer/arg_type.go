@@ -198,8 +198,15 @@ func (a argTyper) call(x *FuncCall) uint32 {
 			return t.Array
 		}
 		return 0
-	case "array_slice":
-		return a.typeOf(x.Args[0])
+	case "array_slice": // transformContainerType
+		switch t := a.c.GetBaseType(a.typeOf(x.Args[0])); t {
+		case parsefunc.Int2VectorOID:
+			return a.c.Type(catalog.OIDInt2).Array
+		case parsefunc.OIDVectorOID:
+			return a.c.Type(catalog.OIDOID).Array
+		default:
+			return t
+		}
 	case "array_subscript":
 		return a.c.GetElementType(a.c.GetBaseType(a.typeOf(x.Args[0])))
 	case "coalesce", "greatest", "least":

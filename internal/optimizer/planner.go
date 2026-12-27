@@ -18791,7 +18791,7 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "text[]"}
 		case "array_slice":
 			if len(x.Args) > 0 {
-				if t := exprType(x.Args[0]); t.Name != "" && t.Name != "unknown" {
+				if t := exprType(x.Args[0]); t.Name != "" && t.Name != "unknown" && t.Name != "int2vector" && t.Name != "oidvector" {
 					return t
 				}
 			}
