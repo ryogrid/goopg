@@ -665,6 +665,7 @@ func (o *gatherMergeOp) Close() error {
 	// carrier, copying only rows/loops/time per node.
 	foldGatherWorkerStats(o.ctx, o.workerTables)
 	foldPrebuildStats(o.ctx, o.prebuildTable)
+	foldPrebuildUsage(o.ctx, o.plan.Child, o.prebuildTable)
 	o.prebuildTable = nil
 
 	for _, w := range o.workers {

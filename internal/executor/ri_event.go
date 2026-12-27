@@ -236,7 +236,7 @@ func (ev *fkEvent) storedRow(ctx *Context) (alive bool, row Row, err error) {
 			if !moved {
 				return true, nil, nil
 			}
-			row, err := DecodeHeapTupleRow(ev.stored.Columns, tup, nil)
+			row, err := ctx.decodeHeapTuple(ev.stored.Columns, tup)
 			return true, row, err
 		}
 		if storage.IsMovedToAnotherPartition(h.CTID) || isChainTailCTID(h.CTID, ptr.Block, ptr.Offset) {

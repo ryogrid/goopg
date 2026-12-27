@@ -33,6 +33,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // applyLocalIndex is FindLogicalRepLocalIndex for local table tbl. claimed
@@ -199,7 +200,10 @@ func (c *Context) tupleVisibleDirty(h *storage.HeapTupleHeader) (visible bool, x
 // index entry (_bt_check_unique), which counts no scan.
 func applyFindTupleOpts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, skip *storage.ItemPointer, countScan bool, see func(*storage.HeapTupleHeader) bool) (*applyFoundTuple, error) {
 	colls := nondeterministicCollators(ctx, cols)
-	keyRow = applyStoredForm(ctx, cols, keyRow)
+	keyRow, err := applyStoredForm(ctx, cols, keyRow)
+	if err != nil {
+		return nil, err
+	}
 	if idx != nil && tbl != nil {
 		if found, used, err := applyFindTupleByIndex(ctx, rel, tbl, cols, keyRow, idx, colls, skip, countScan, see); used || err != nil {
 			return found, err
@@ -210,21 +214,21 @@ func applyFindTupleOpts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Tabl
 
 // applyStoredForm returns keyRow with its values as a scan gives them: what
 // arrives is the text of most types.
-func applyStoredForm(ctx *Context, cols []catalog.Column, keyRow Row) Row {
+func applyStoredForm(ctx *Context, cols []catalog.Column, keyRow Row) (Row, error) {
 	out := slices.Clone(keyRow)
 	for i, d := range out {
 		if i >= len(cols) || d.Kind != KindString {
 			continue
 		}
 		enc, err := encodeValuePGCtx(cols[i].Type, d, ctx, 0)
-		if err != nil {
-			continue
+		if err == nil {
+			out[i], err = ctx.decodeValue(cols[i].Type, enc, array.DefaultOutputStyle())
 		}
-		if v, _, err := decodePhysicalPGValueMctx(cols[i].Type, enc, nil); err == nil {
-			out[i] = v
+		if err != nil {
+			return nil, err
 		}
 	}
-	return out
+	return out, nil
 }
 
 // applyRowMatches is rowMatchesKeyCollated for a stored row, whose out-of-line
@@ -320,7 +324,7 @@ func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.T
 			if skip != nil && here == *skip {
 				return false
 			}
-			if err := DecodeHeapTupleRowInto(scanRow, cols, t, nil); err != nil {
+			if err := ctx.decodeHeapTupleInto(scanRow, cols, t, nil); err != nil {
 				bad = unreadableTuple(rel, here, err)
 			} else if row, ok, err := applyRowMatches(ctx, rel, cols, scanRow, keyRow, colls); err != nil {
 				bad = err
@@ -414,7 +418,11 @@ func applyColumnsUnchanged(ctx *Context, tbl *catalog.Table, oldRow, newRow Row)
 			return a.IsNull() && b.IsNull()
 		}
 		if a.Kind != b.Kind {
-			b = applyStoredForm(ctx, tbl.Columns[i:i+1], Row{b})[0]
+			stored, err := applyStoredForm(ctx, tbl.Columns[i:i+1], Row{b})
+			if err != nil {
+				return false // the change itself reports it
+			}
+			b = stored[0]
 		}
 		return a.Kind == b.Kind && a.Kind != KindToastPointer && a.Flags == b.Flags && a.Format() == b.Format()
 	}

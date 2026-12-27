@@ -466,7 +466,7 @@ func getCheapestFractionalPathOrdered(rel *RelOptInfo, tupleFraction float64, qu
 		// incumbent because it is the cheapest-total path, i.e. the one
 		// `create_ordered_paths` would sort, so it represents the rel whether
 		// it is sorted or not.
-		if !pathkeysContainedIn(path.Pathkeys, queryPathkeys) {
+		if !pathkeysContainedInRel(rel, path.Pathkeys, queryPathkeys) {
 			continue
 		}
 		if compareFractionalPathCosts(best, path, tupleFraction) <= 0 {

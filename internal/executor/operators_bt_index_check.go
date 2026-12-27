@@ -489,29 +489,9 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 			return nbtree.LeafEntry{}, false, nil
 		}
 		sctx.Reset()
-		if derr := DecodeHeapTupleRowInto(row, tbl.Columns, t, sctx); derr != nil {
+		if derr := ctx.decodeHeapTupleInto(row, tbl.Columns, t, sctx); derr != nil {
 			// A truncated probe set manufactures spurious findings — surface.
 			return nbtree.LeafEntry{}, false, fmt.Errorf("decoding heap tuple: %w", derr)
-		}
-		// Enum labels decode as KindString; convert to KindEnum (sort order) so
-		// the key encoder produces the bytes the build wrote. M0097-0022.
-		for _, c := range cols {
-			if c == nil {
-				continue
-			}
-			et, isEnum := im.LookupEnum(c.Type.Name)
-			if !isEnum || c.Ordinal < 0 || c.Ordinal >= len(row) {
-				continue
-			}
-			if row[c.Ordinal].Kind == KindString {
-				label := row[c.Ordinal].StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						row[c.Ordinal] = NewEnumDatum(ev.SortOrder, label)
-						break
-					}
-				}
-			}
 		}
 		// Partial index: rows outside the predicate legitimately have no entry.
 		if predExpr != nil {

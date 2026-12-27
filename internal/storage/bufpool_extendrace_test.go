@@ -71,7 +71,7 @@ func TestPinNewLosingExtenderDoesNotKeepDuplicateSlot(t *testing.T) {
 	}
 
 	extendDone := false
-	pool.OnExtendDone = func() {
+	pool.OnExtendDone = func(*Pool) {
 		if extendDone {
 			return // only the first extend is raced
 		}

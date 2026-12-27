@@ -66,7 +66,7 @@ func init() {
 	registerPointMath()
 	registerGeoSearch()
 	registerFunctionProcs()
-	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs, rangeProcs, floatStateProcs, functionProcs} {
+	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs, rangeProcs, floatStateProcs, functionProcs, enumProcs} {
 		for oid, p := range m {
 			builtinProcs[oid] = p
 		}

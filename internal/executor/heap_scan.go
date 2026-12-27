@@ -49,7 +49,7 @@ func scanHeap(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, see 
 			if !see(&tuple.Header) {
 				continue
 			}
-			row, err := DecodeHeapTupleRow(cols, tuple, nil)
+			row, err := ctx.decodeHeapTuple(cols, tuple)
 			if err != nil {
 				return unreadableTuple(rel, ptr, err)
 			}

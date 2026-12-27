@@ -48,7 +48,12 @@ func (p *relPrivate) remoteEstimate(c *optimizer.FdwRelContext, sql string) (rem
 		}
 		if ok {
 			made.entry.unasked = true
-			c.Env.Reached(func(reached bool) { made.entry.unasked = made.entry.unasked && !reached })
+		}
+	}
+	// Also one that was made before, for an estimate that did not count.
+	for _, e := range existingCache(p.ctx).entries {
+		if e.umid == p.conn.OID && e.unasked {
+			c.Env.Reached(func(reached bool) { e.unasked = e.unasked && !reached })
 		}
 	}
 	if conn.SendQuery(sql) != nil {

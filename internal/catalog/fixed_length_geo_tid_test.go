@@ -102,7 +102,7 @@ func TestDefaultBtreeOpclassForIndexableTypes(t *testing.T) {
 	for typ, want := range map[string]uint32{
 		"money": 10047, "time": 10038, "timetz": 10041, "cidr": 10015, "regclass": 1981, "int4": 1978,
 	} {
-		if got := c.ResolveIndexColumnOpclassOID("", typ, 403); got != want {
+		if got := c.ResolveIndexColumnOpclassOID("", Type{Name: typ}, 403); got != want {
 			t.Errorf("default btree opclass for %s = %d, want %d", typ, got, want)
 		}
 	}

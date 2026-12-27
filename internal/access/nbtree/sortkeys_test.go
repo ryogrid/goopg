@@ -1,6 +1,7 @@
 package nbtree
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -10,6 +11,16 @@ import (
 	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/storage"
 )
+
+var enumPlaces = []uint64{3, 1, 0, 5, 2, 4}
+
+func enumLike(a, b []byte) int { return cmp.Compare(enumPlaces[a[0]], enumPlaces[b[0]]) }
+
+func enumRank(known int) func() func([]byte) (uint64, bool) {
+	return func() func([]byte) (uint64, bool) {
+		return func(v []byte) (uint64, bool) { return enumPlaces[v[0]], int(v[0]) < known }
+	}
+}
 
 // A sort with abbreviated keys gives the order of the comparator alone.
 func TestSortBulkEntriesOrder(t *testing.T) {
@@ -64,6 +75,8 @@ func TestSortBulkEntriesOrder(t *testing.T) {
 			b[rnd.Intn(16)] = byte(rnd.Intn(256))
 			return b
 		}},
+		"rank": {PGKeyAttr{PGIndexAttr: PGIndexAttr{Len: 4, ByVal: true, AlignBy: 4}, Compare: enumLike, Rank: enumRank(6)}, func() []byte { return []byte{byte(rnd.Intn(6)), 0, 0, 0} }},
+		"hole": {PGKeyAttr{PGIndexAttr: PGIndexAttr{Len: 4, ByVal: true, AlignBy: 4}, Compare: enumLike, Rank: enumRank(5)}, func() []byte { return []byte{byte(rnd.Intn(6)), 0, 0, 0} }}, // a value without a number
 		"int2": {PGKeyAttr{PGIndexAttr: PGIndexAttr{Len: 2, ByVal: true, AlignBy: 2}, Compare: PGCompareInt2, IntWidth: 2}, fixed(2)},
 		"int4": {PGKeyAttr{PGIndexAttr: PGIndexAttr{Len: 4, ByVal: true, AlignBy: 4}, Compare: PGCompareInt4, IntWidth: 4}, fixed(4)},
 		"int8": {PGKeyAttr{PGIndexAttr: PGIndexAttr{Len: 8, ByVal: true, AlignBy: 8}, Compare: PGCompareInt8, IntWidth: 8}, fixed(8)},

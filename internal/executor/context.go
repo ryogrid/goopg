@@ -251,6 +251,8 @@ type Context struct {
 	// the column list they are for, and DEFAULTs of the statement's targets.
 	generatedCols  map[*catalog.Column]generatedCols
 	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
+	userColTypes   map[columnList][]colTypeInfo       // see colTypes
+	enumStates     map[string]*enumState              // by type name
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// parentVirtual holds the virtual columns of a table for rows of another one
 	// that is below it, by their column lists.

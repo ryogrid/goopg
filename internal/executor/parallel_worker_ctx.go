@@ -68,7 +68,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	// aliases the manager's arrays — which is sound ONLY because those arrays
 	// are never mutated after capture. That is an invariant to preserve, not
 	// a property of the copy.
-	w.Pool = leader.Pool
+	w.Pool = leader.Pool.ForWorker()
 	w.Catalog = leader.Catalog
 	w.PlanCatalog = leader.PlanCatalog
 	w.TxnMgr = leader.TxnMgr
@@ -195,6 +195,7 @@ func MergeWorkerContext(leader, worker *Context) {
 		return
 	}
 	worker.CloseSubPlans()
+	leader.Pool.AddWorker(worker.Pool)
 	leader.Notices = append(leader.Notices, worker.Notices...)
 	leader.NoticesWithDetail = append(leader.NoticesWithDetail, worker.NoticesWithDetail...)
 	leader.Warnings = append(leader.Warnings, worker.Warnings...)

@@ -907,8 +907,8 @@ func TestUserPGAttributeEnumColumn(t *testing.T) {
 	if got := row[attndimsIdx].Int; got != 0 {
 		t.Errorf("enum column: attndims=%d want 0", got)
 	}
-	if got := row[attbyvalIdx].BoolValue(); got != false {
-		t.Errorf("enum column: attbyval=%v want false", got)
+	if got := row[attbyvalIdx].BoolValue(); got != true {
+		t.Errorf("enum column: attbyval=%v want true", got)
 	}
 	if got := row[attalignIdx].StringValue(); got != "i" {
 		t.Errorf("enum column: attalign=%q want \"i\"", got)
@@ -1283,8 +1283,8 @@ func TestUserPGAttributeCompositeFieldEnum(t *testing.T) {
 	if got := a1[attlenIdx].Int; got != 4 {
 		t.Errorf("enum field: attlen=%d want 4", got)
 	}
-	if got := a1[attbyvalIdx].BoolValue(); got != false {
-		t.Errorf("enum field: attbyval=%v want false", got)
+	if got := a1[attbyvalIdx].BoolValue(); got != true {
+		t.Errorf("enum field: attbyval=%v want true", got)
 	}
 	if got := a1[attalignIdx].StringValue(); got != "i" {
 		t.Errorf("enum field: attalign=%q want \"i\"", got)

@@ -1904,7 +1904,7 @@ func (o *sortOp) initMerge() error {
 		tailCTIDs = o.ctids
 	}
 	for _, p := range o.spillFiles {
-		r, err := newSpillReader(p)
+		r, err := o.ctx.openSpillFile(p)
 		if err != nil {
 			return err
 		}

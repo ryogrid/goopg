@@ -174,6 +174,9 @@ func typeWidth(t catalog.Type) int {
 		// returns -1 and get_typavgwidth lands on its "wild guess".
 		return varlenaDefaultWidth
 	}
+	if t.Class == catalog.ClassEnum {
+		return 4
+	}
 	switch t.Name {
 	case "bool", "boolean":
 		return 1

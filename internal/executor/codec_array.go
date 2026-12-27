@@ -63,6 +63,13 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 		return d.BytesValue(), nil
 	}
 	oid, _, align, varlena, ok := arrayElemTypeInfo(t.Name)
+	var enum *enumState
+	if t.Class == catalog.ClassEnum {
+		if enum = ctx.enumState(t.Name); enum == nil {
+			return nil, unresolvedType(t.Name)
+		}
+		oid, align, varlena, ok = enum.seen.Load().OID, 4, false, true
+	}
 	if !ok {
 		// Unknown element type: fall back to a text-element array so the value
 		// still round-trips (the executor never type-checks element contents).
@@ -132,7 +139,15 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 		if pad := alignPad(len(body), align); pad > 0 {
 			body = append(body, make([]byte, pad)...)
 		}
-		eb, err := encodeArrayElem(t.Name, e, varlena, ctx, pos)
+		var eb []byte
+		var err error
+		if enum != nil {
+			var label uint32
+			label, err = enum.oidOf(e, pos)
+			eb = binary.LittleEndian.AppendUint32(nil, label)
+		} else {
+			eb, err = encodeArrayElem(t.Name, e, varlena, ctx, pos)
+		}
 		if err != nil {
 			return nil, err
 		}

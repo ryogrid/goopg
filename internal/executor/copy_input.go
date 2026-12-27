@@ -206,7 +206,7 @@ func (c *CopyFromExecutor) input(in *copyInput, f *copyField) (Datum, error) {
 		d = row[0]
 	}
 	if in.check && (in.maxLen == 0 || len(f.bytes) > in.maxLen) {
-		if _, err := encodeValuePG(*typ, d); err != nil {
+		if _, err := encodeValuePGCtx(*typ, d, c.ctx, 0); err != nil {
 			return d, err
 		}
 		if in.maxLen > 0 { // varchar_input cuts spaces at the end
