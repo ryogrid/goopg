@@ -6374,6 +6374,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
 		}
+		if _, lit := x.Operand.(*optimizer.StringConst); !lit && !x.Explicit && strings.HasSuffix(x.SourceType, "[]") && strings.HasSuffix(x.TargetType, "[]") {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType) // coerceConcatOperands
+		}
 		if belowRelabel(x) != optimizer.Expr(x) {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::bpchar"
 		}
