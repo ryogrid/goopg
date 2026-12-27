@@ -846,9 +846,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			Rows:       [][][]byte{{[]byte(eff)}},
 			CommandTag: "SHOW",
 		}, nil
-	case strings.HasPrefix(upper, "SET CONSTRAINTS "), strings.HasPrefix(upper, "SET TRANSACTION "),
-		strings.HasPrefix(upper, "SET LOCAL TRANSACTION "), strings.HasPrefix(upper, "SET SESSION TRANSACTION "),
-		strings.HasPrefix(upper, "SET SESSION CHARACTERISTICS "):
+	case strings.HasPrefix(upper, "SET CONSTRAINTS "), isSetTransaction(upper):
 		if s.cfg.hasStorage() {
 			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 		}
@@ -899,6 +897,9 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	case strings.HasPrefix(upper, "SET LOCAL "):
 		body := matchable[len("SET LOCAL "):]
 		name, value, ok, err := splitSetFlattened(body)
+		if !ok && s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx) // the syntax error
+		}
 		if !ok {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: fmt.Sprintf("could not parse SET statement: %q", body)}
 		}
@@ -936,6 +937,9 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	case strings.HasPrefix(upper, "SET "):
 		body := matchable[len("SET "):]
 		name, value, ok, err := splitSetFlattened(body)
+		if !ok && s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx) // the syntax error
+		}
 		if !ok {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: fmt.Sprintf("could not parse SET statement: %q", body)}
 		}
@@ -1170,7 +1174,7 @@ func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper
 	if trimmed == "" {
 		return "", "", "", true
 	}
-	matchable = strings.TrimSpace(strings.TrimRight(trimmed, ";"))
+	matchable = dropSessionScope(strings.TrimSpace(strings.TrimRight(trimmed, ";")))
 	// Only the first words are looked at, or all of a short text.
 	upper = strings.ToUpper(matchable[:min(len(matchable), 100)])
 	return trimmed, matchable, upper, false

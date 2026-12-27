@@ -78,7 +78,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	defer s.logDuration(stmtStart, wasLogged, "simple", trimmed, sess, connTx)
 
 	matchable := strings.TrimRight(trimmed, ";")
-	matchable = strings.TrimSpace(matchable)
+	matchable = dropSessionScope(strings.TrimSpace(matchable))
 
 	// Multi-statement queries (internal ';' after stripping trailing ones)
 	// must go through the parser-based executor so each statement is parsed
@@ -149,10 +149,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// setup_connection issues `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ,
 	// READ ONLY`. The "TRANSACTION " trailing space distinguishes this from the
 	// transaction_timeout GUC ("SET TRANSACTION_TIMEOUT ...").
-	case strings.HasPrefix(upper, "SET TRANSACTION "),
-		strings.HasPrefix(upper, "SET LOCAL TRANSACTION "),
-		strings.HasPrefix(upper, "SET SESSION TRANSACTION "),
-		strings.HasPrefix(upper, "SET SESSION CHARACTERISTICS "):
+	case isSetTransaction(upper):
 		if s.cfg.hasStorage() {
 			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
 		}
@@ -262,6 +259,9 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	case strings.HasPrefix(upper, "SET LOCAL "):
+		if _, _, ok := splitSet(matchable[len("SET LOCAL "):]); !ok && s.cfg.hasStorage() {
+			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts) // the syntax error
+		}
 		return s.handleSet(w, sess, matchable[len("SET LOCAL "):], true)
 	// SET SESSION AUTHORIZATION name — track non-superuser role for privilege checks.
 	// Must be checked before the generic "SET " case so splitSet doesn't mis-parse
@@ -305,6 +305,9 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	case strings.HasPrefix(upper, "SET "):
+		if _, _, ok := splitSet(matchable[len("SET "):]); !ok && s.cfg.hasStorage() {
+			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts) // the syntax error
+		}
 		return s.handleSet(w, sess, matchable[len("SET "):], false)
 	case upper == "RESET ALL":
 		sess.ResetAll()
@@ -514,6 +517,43 @@ func (s *Server) handleSet(w *libpq.FrameWriter, sess *misc.SessionRegistry, bod
 		return err
 	}
 	return w.ReadyForQuery()
+}
+
+// isSetTransaction reports whether the statement is SET TRANSACTION or SET SESSION
+// CHARACTERISTICS, with any scope, rather than a setting of such a name.
+func isSetTransaction(upper string) bool {
+	if !strings.HasPrefix(upper, "SET ") {
+		return false
+	}
+	words := strings.Fields(upper)
+	for i := 1; i < len(words)-1 && i <= 3; i++ {
+		next := words[i+1]
+		if next == "TO" || strings.HasPrefix(next, "=") {
+			return false
+		}
+		switch words[i] {
+		case "TRANSACTION", "CHARACTERISTICS":
+			return true
+		case "SESSION", "LOCAL":
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// dropSessionScope turns SET SESSION name into SET name, which means the same.
+func dropSessionScope(stmt string) string {
+	const prefix = "SET SESSION "
+	if len(stmt) < len(prefix) || !strings.EqualFold(stmt[:len(prefix)], prefix) {
+		return stmt
+	}
+	rest := strings.TrimSpace(stmt[len(prefix):])
+	word, _, _ := strings.Cut(strings.ToUpper(rest), " ")
+	if word == "TO" || strings.HasPrefix(word, "=") || word == "AUTHORIZATION" || isSetTransaction(strings.ToUpper(stmt)) {
+		return stmt
+	}
+	return "SET " + rest
 }
 
 // stripSetToOrEquals removes an optional "TO " or "=" separator from the

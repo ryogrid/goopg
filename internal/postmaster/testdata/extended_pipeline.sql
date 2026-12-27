@@ -76,5 +76,11 @@ SELECT a FROM t ORDER BY a
 \msg bind  SELECT 1; execute  0; bind  SET LOCAL work_mem = '8MB'; execute  0; bind  SHOW work_mem; execute  0; sync; bind  SHOW work_mem; execute  0; sync
 \msg bind  SELECT set_config('work_mem', '9MB', true); execute  0; bind  SHOW work_mem; execute  0; sync; bind  SHOW work_mem; execute  0; sync
 \msg bind  RESET work_mem; execute  0; bind  SELECT nosuch; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+# the scopes of SET
+\msg bind  SET SESSION work_mem = '1MB'; execute  0; bind  SHOW work_mem; execute  0; sync
+\msg bind  SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY; execute  0; bind  SHOW transaction_read_only; execute  0; sync
+\msg bind  SHOW transaction_read_only; execute  0; bind  SHOW transaction_isolation; execute  0; sync
+\msg bind  SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; execute  0; sync
+\msg bind  SET SESSION nothing; execute  0; sync
 # a Query message without Sync before it
 \msg bind  INSERT INTO t VALUES (60); execute  0; query SELECT count(*) FROM t WHERE a = 60; sync

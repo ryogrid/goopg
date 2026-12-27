@@ -71,7 +71,6 @@ func portalReply(t *testing.T, conn net.Conn, text string) string {
 func TestExtendedPipeline(t *testing.T) {
 	runExtendedScript(t, "extended_pipeline", map[string]string{
 		`\msg bind p SELECT count(*) FROM t; bind q INSERT INTO t VALUES (21); execute q 0; execute p 0; sync`: "the snapshot of a portal is that of its first Execute, not of Bind",
-		`\msg bind p SELECT a FROM t ORDER BY a FOR UPDATE; execute p 1; bind q DELETE FROM t WHERE a = 21; execute q 0; execute p 0; sync`: "LockRows locks all rows at once",
 		`\msg bind  INSERT INTO t VALUES (60); execute  0; query SELECT count(*) FROM t WHERE a = 60; sync`: "the pipeline ends before the Query, not at Sync",
 	})
 }

@@ -155,6 +155,9 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if o.ctx.SetSetting == nil {
 			return nil, &ExecError{Code: "0A000", Pos: stmt.Pos(), Message: "SET is not supported in this executor context"}
 		}
+		if strings.EqualFold(stmt.Name, "default_transaction_read_only") {
+			o.ctx.keepXactReadOnly()
+		}
 		value := stmt.Value
 		if stmt.Args != nil {
 			v, err := misc.FlattenSetArgs(stmt.Name, stmt.Args)

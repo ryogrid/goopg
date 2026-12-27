@@ -66,6 +66,9 @@ type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
 	Local          bool
+	// Session is SET SESSION CHARACTERISTICS AS TRANSACTION, which sets the
+	// defaults of the transactions to come.
+	Session bool
 	// ReadOnly / ReadWrite: READ ONLY or READ WRITE was given (the later one
 	// wins); neither when the statement names no access mode. M0149-0009a.
 	ReadOnly  bool

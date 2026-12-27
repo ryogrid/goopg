@@ -391,6 +391,29 @@ SELECT a FROM t ORDER BY a
   = 3MB
   SHOW
   ready I
+# the scopes of SET
+\msg bind  SET SESSION work_mem = '1MB'; execute  0; bind  SHOW work_mem; execute  0; sync
+  SET
+  = 1MB
+  SHOW
+  ready I
+\msg bind  SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY; execute  0; bind  SHOW transaction_read_only; execute  0; sync
+  SET
+  = off
+  SHOW
+  ready I
+\msg bind  SHOW transaction_read_only; execute  0; bind  SHOW transaction_isolation; execute  0; sync
+  = on
+  SHOW
+  = serializable
+  SHOW
+  ready I
+\msg bind  SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; execute  0; sync
+  SET
+  ready I
+\msg bind  SET SESSION nothing; execute  0; sync
+  ERROR 42601 syntax error at end of input
+  ready I
 # a Query message without Sync before it
 \msg bind  INSERT INTO t VALUES (60); execute  0; query SELECT count(*) FROM t WHERE a = 60; sync
   INSERT 0 1

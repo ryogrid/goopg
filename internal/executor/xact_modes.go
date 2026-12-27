@@ -65,6 +65,14 @@ func (c *Context) markSerializable() {
 	}
 }
 
+// keepXactReadOnly is called before default_transaction_read_only changes, which must
+// not reach an implicit transaction that has begun already.
+func (c *Context) keepXactReadOnly() {
+	if s, ok := c.Session.(*BasicSession); ok && !s.InExplicitTransaction() && !s.modes.readOnlySet {
+		s.modes.readOnly, s.modes.readOnlySet = XactReadOnly(c), true
+	}
+}
+
 // NoteSnapshot says that a statement of the transaction takes a snapshot. After that its
 // isolation level is fixed.
 func (s *BasicSession) NoteSnapshot() { s.modes.snapshotSet = true }

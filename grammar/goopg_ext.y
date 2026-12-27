@@ -1001,9 +1001,23 @@ set_transaction_stmt:
 				st.Deferrable, st.NotDeferrable = m.def, m.defSet && !m.def
 				$$ = st
 			}
+	/* gram.y's set_rest: SESSION CHARACTERISTICS AS TRANSACTION. SESSION is read
+	   as the scope here, since it is one in SET SESSION characteristics = 1. */
+	| SET set_scope CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{
+				if $2 || $<p>2 < 0 {
+					raiseErr(yylex, &SyntaxError{Pos: $<p>4, Message: sourceWord(yylex, $<p>4, "as")})
+				}
+				$$ = newSessionCharacteristics($6.(*txModes), false)
+			}
+	| SET set_scope SESSION CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{ $$ = newSessionCharacteristics($7.(*txModes), false) }
+	| SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{ $$ = newSessionCharacteristics($7.(*txModes), true) }
 
+/* The position is -1 without a scope. */
 set_scope:
-		/* empty */   { $$ = false }
+		/* empty */   { $$ = false; $<p>$ = -1 }
 	| SESSION          { $$ = false }
 	| LOCAL            { $$ = true }
 
