@@ -87,6 +87,12 @@ func TestPort_PostgresFdwConnects(t *testing.T) {
 		{name: "no table in a savepoint", before: "alter foreign table t1 options (set table_name 'nonesuch');",
 			sql:   "begin; select count(*) from t0; savepoint a; " + query + " rollback to a; select server_name from postgres_fdw_get_connections() order by 1; " + "select count(*) from t3; commit;",
 			after: "alter foreign table t1 options (set table_name 't');"},
+		{name: "second table of the first server is missing",
+			before: "create foreign table t10 partition of t for values in (-2) server s0 options (table_name 't'); create foreign table t11 partition of t for values in (-1) server s0 options (table_name 'nonesuch');",
+			sql:    query, after: "drop foreign table t10, t11;"},
+		{name: "second table of the third server is missing",
+			before: "create foreign table t10 partition of t for values in (-3) server s2 options (table_name 't'); create foreign table t11 partition of t for values in (-2) server s1 options (table_name 't'); create foreign table t12 partition of t for values in (-1) server s2 options (table_name 'nonesuch');",
+			sql:    query, after: "drop foreign table t10, t11, t12;"},
 		{name: "wrong option", before: "alter server s2 options (add keep_connections 'false', add parallel_abort 'true');", refuse: []int{3}, sql: query, after: "alter server s2 options (drop keep_connections, drop parallel_abort);"},
 	} {
 		for _, estimate := range []string{"false", "true"} {

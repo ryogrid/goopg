@@ -72,7 +72,7 @@ type connEntry struct {
 	parallelAbort     bool
 	invalidated       bool // reconnect as soon as possible
 	keepConnections   bool
-	unasked           bool // made for a remote estimate that was not read yet
+	unasked           bool // made for a remote estimate that upstream might not have asked for
 	serverOID         uint32
 
 	// The catalog rows the connection was made with.
@@ -257,7 +257,9 @@ func getConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepS
 		}
 	}
 
-	e.unasked = false
+	if !later {
+		e.unasked = false
+	}
 	later = later && nestLevel(ctx) == 1
 	if p, ok := e.conn.PendingAreq.(*pendingStart); ok {
 		if later {
@@ -777,7 +779,7 @@ func (cc *connCache) xactCallback(ctx context.Context, event executor.XactEvent)
 	cc.processInvalidations()
 	var pending, cancelled []*connEntry
 	for _, e := range cc.entries {
-		if e.conn == nil || e.dropConnect(0) || event == executor.XactAbort && e.dropUnasked(0) {
+		if e.conn == nil || e.dropConnect(0) || e.dropUnasked(0) {
 			continue
 		}
 		if event == executor.XactAbort && e.startLost() {
@@ -859,7 +861,7 @@ func (cc *connCache) subxactCallback(ctx context.Context, event executor.SubXact
 	var pending, cancelled []*connEntry
 	release := fmt.Sprintf("RELEASE SAVEPOINT s%d", level)
 	for _, e := range cc.entries {
-		if e.conn == nil || e.dropConnect(level) || event != executor.SubXactPreCommit && e.dropUnasked(level) || e.xactDepth < level {
+		if e.conn == nil || e.dropConnect(level) || e.dropUnasked(level) || e.xactDepth < level {
 			continue
 		}
 		if e.xactDepth > level {
@@ -1009,6 +1011,9 @@ func (cc *connCache) cancelQueryEnd(conn *RemoteConn, end, retryCancel time.Time
 	case timedOut:
 		cc.warnf("01000", "could not get result of cancel request due to timeout")
 	case failed:
+		if _, starting := conn.PendingAreq.(*pendingStart); starting && conn.Status() == client.StatusBad {
+			break // nothing was done on it (startLost)
+		}
 		cc.warnf("08006", "could not get result of cancel request: %s", conn.ErrorMessage())
 	}
 	return !failed
