@@ -249,7 +249,7 @@ func targetIsVolatile(t Expr, cat catalog.Catalog) bool {
 
 // outputUses is every word of a statement outside the subquery rv: a name that is
 // not among them is not read, however it could be written (USING, a function
-// call for a column, ...). Names of relations and of outputs read nothing, nor does a
+// call for a column, ...). Literals and names of relations and of outputs read nothing, nor does a
 // column of another relation.
 type outputUses struct {
 	rv    *parser.RangeVar
@@ -274,6 +274,7 @@ var (
 	columnRefType       = reflect.TypeOf(parser.ColumnRef{})
 	funcCallType        = reflect.TypeOf(parser.FuncCall{})
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
+	stringConstType     = reflect.TypeOf(parser.StringConst{})
 	selectStmtType      = reflect.TypeOf(parser.SelectStmt{})
 	resTargetType       = reflect.TypeOf(parser.ResTarget{})
 )
@@ -393,6 +394,8 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 			return
 		case indirectionStarType:
 			u.all = true
+			return
+		case stringConstType:
 			return
 		case columnRefType:
 			if v.FieldByName("Column").String() == alias {

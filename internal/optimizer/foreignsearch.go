@@ -118,6 +118,15 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
 	}
 	AddColumns(fp.LocalQuals, n.Needed)
+	n.InRow = nil
+	for _, r := range c.RowValues() {
+		if n.InRow == nil {
+			n.InRow = make([]bool, len(n.Needed))
+		}
+		for _, i := range r.Columns {
+			n.InRow[i] = true
+		}
+	}
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
@@ -151,12 +160,18 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 }
 
 // noteFdwError keeps the first error of a wrapper for the end of planning: the
-// callers of the join search take an error for "plan this another way".
+// callers of the join search take an error for "plan this another way". It returns
+// the first one: another way can fail only because of it, as the transaction on the
+// server is aborted.
 func noteFdwError(cat catalog.Catalog, err error) error {
-	if st := planStateOf(cat); st != nil && err != nil && st.fdwErr == nil {
+	st := planStateOf(cat)
+	if st == nil || err == nil {
+		return err
+	}
+	if st.fdwErr == nil {
 		st.fdwErr = err
 	}
-	return err
+	return st.fdwErr
 }
 
 // joinedColumns are those of the n columns from offset that conditions on several

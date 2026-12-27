@@ -33,13 +33,14 @@ type plpgsqlCached struct {
 	// What plpgsql.Outer was made of.
 	function, returns string
 	args, refcursors  []string
+	resultVar         bool
 }
 
 func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
 	if v, ok := plpgsqlBlockCache.Load(r.Body); ok {
 		c := v.(*plpgsqlCached)
 		if c.function == r.Name && c.returns == r.ReturnType.Name &&
-			slices.Equal(c.args, r.ArgNames) && slices.Equal(c.refcursors, refcursorParams(r)) {
+			slices.Equal(c.args, r.ArgNames) && slices.Equal(c.refcursors, refcursorParams(r)) && c.resultVar == hasResultVar(r) {
 			return c.block, nil
 		}
 	}
@@ -47,8 +48,13 @@ func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
 	if err != nil {
 		return nil, err
 	}
-	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames), refcursorParams(r)})
+	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames), refcursorParams(r), hasResultVar(r)})
 	return blk, nil
+}
+
+// hasResultVar tells whether r has the variable $0, whose type is that of the result.
+func hasResultVar(r *catalog.Routine) bool {
+	return (r.PolymorphicResult || isPolymorphicTypeName(r.ReturnType.Name)) && !slices.ContainsFunc(r.ArgModes, func(m string) bool { return m == "o" || m == "b" || m == "t" })
 }
 
 // outerNames are the names that do_compile makes before it reads the body.
@@ -57,6 +63,9 @@ func outerNames(r *catalog.Routine) *plpgsql.Outer {
 	for i := range max(len(r.ArgTypes), len(r.ArgModes), len(r.ArgNames)) {
 		out.Vars = append(out.Vars, fmt.Sprintf("$%d", i+1))
 		out.Params++
+	}
+	if hasResultVar(r) {
+		out.Vars = append(out.Vars, "$0")
 	}
 	for _, name := range r.ArgNames {
 		if name != "" {
@@ -212,6 +221,8 @@ type plpgsqlFrame struct {
 	scopes []plScope
 	// params are $1, $2, …, if the body has them.
 	params []*plVariable
+	// result is $0, which only a function with a polymorphic result has.
+	resultVar *plVariable
 	// exitLabel is what an EXIT or CONTINUE on its way out names.
 	exitLabel string
 	types          []catalog.Type
@@ -3483,6 +3494,16 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	return out, true
 }
 
+// heldAsText reports a time of day or a bit string, which a variable holds as a text that
+// the operators of the interpreter do not read.
+func heldAsText(e optimizer.Expr) bool {
+	switch t := optimizer.ExprType(e); t.Name {
+	case "time", "timetz", "time without time zone", "time with time zone", "bit", "varbit", "bit varying":
+		return !t.IsArray
+	}
+	return false
+}
+
 // isArrayAndLiteral reports a literal without a type beside an array.
 func isArrayAndLiteral(a, b optimizer.Expr) bool {
 	lit, ok := b.(*optimizer.StringConst)
@@ -3539,6 +3560,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		src, err := lowerPLpgSQLExpr(x.Source, frame)
 		if err != nil {
 			return nil, err
+		}
+		if heldAsText(src) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner reads the time of day"})
 		}
 		return &optimizer.ExtractExpr{Field: x.Field, Source: src}, nil
 	case *parser.CaseExpr:
@@ -3614,8 +3638,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.BooleanConst:
 		return &optimizer.BooleanConst{Value: x.Value}, nil
 	case *parser.ParamRef:
-		if frame != nil && x.Number >= 1 && x.Number <= len(frame.params) {
-			slot := frame.params[x.Number-1].slot
+		if v := frame.numbered(x.Number); v != nil {
+			slot := v.slot
 			return &optimizer.ColumnRef{Index: slot, Name: fmt.Sprintf("$%d", x.Number), Type: frame.types[slot]}, nil
 		}
 		p := &optimizer.ParamRef{Number: x.Number}
@@ -3790,6 +3814,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
+		if heldAsText(op) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner knows the operators of this type"})
+		}
 		return &optimizer.UnaryOp{Op: x.Op, Operand: op}, nil
 	case *parser.BinaryOp:
 		if frame.overloaded(x.Op) {
@@ -3812,7 +3839,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
 			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
-			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) {
+			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) ||
+			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
 		return optimizer.NewArithmetic(x.Op, left, right), nil
@@ -3869,6 +3897,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			pa, err := lowerPLpgSQLExpr(a, frame)
 			if err != nil {
 				return nil, err
+			}
+			if frame.cat != nil && !isRow && heldAsText(pa) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the function would get a text"})
 			}
 			args = append(args, pa)
 		}
@@ -4903,6 +4934,8 @@ func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 	switch {
 	case builtin == "char" && len(t.Args) > 0:
 		name = "bpchar"
+	case !isArray && builtin == "bit" && d.Kind == KindString && strings.Trim(d.StringValue(), "01") == "":
+		return "B" + lit
 	case !isArray && (builtin == "char" || builtin == "bit"):
 		return lit // bare, these names mean length 1
 	case builtin != "":
