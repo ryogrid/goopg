@@ -513,7 +513,7 @@ data directories of older versions (P14-22 and the like come last).
   subquery reads is missing if the condition is false; the outer condition of a lateral left join is a Filter of the Subquery
   Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL; the rescan of a function scan
 - [ ] P17-186 Parallel grouping with `enable_sort = off` and a small `work_mem` takes a disabled Sort, not a Partial HashAggregate
-- [ ] P18-131 `ORDER BY 1 COLLATE "C"` sorts by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
+- [x] P18-131 (done, test: script types/collate_clause) `ORDER BY 1 COLLATE "C"` sorted by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
 - [ ] P18-132 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
   operating system (`en_US.utf8`) do not exist
 - [ ] P18-133 After DROP SCHEMA public CASCADE and CREATE SCHEMA public new objects still get the namespace 2200, and aggregates survive
@@ -522,7 +522,7 @@ data directories of older versions (P14-22 and the like come last).
   for a view with window functions
 - [x] P18-130 (done) `lower`, `upper`, `initcap`, ILIKE, `~` and the regexp functions ignored the collation of their arguments (COLLATE, the
   column's, `C` of the catalogs): `lower('É' COLLATE "C")` was `é`. `initcap` began words at spaces only and joined them with one space.
-  Test: script types/collation_ctype. Left: an unknown collation name in an expression is not refused
+  Test: script types/collation_ctype. (An unknown collation name: P18-136.)
 - [x] P18-135 (done) The body of a function did not get the collation of the call: `f(c)` with `SELECT lower($1)` mapped case with the
   collation of the database. Now parameters and variables of SQL and PL/pgSQL functions, procedures, functions of operators and of
   aggregates have it, NEW and OLD the collations of the columns, and a domain its own (also one over a domain, whose typcollation was
@@ -533,7 +533,8 @@ data directories of older versions (P14-22 and the like come last).
   volatile ones were accepted. An SQL function that is not inlined (it has a FROM) counted by its body; now its own marker decides, as
   does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
   refused if one of the overloads is not immutable
-- [ ] P18-136 Two explicit collations that meet in an operator without a collation of its own, as in `a COLLATE "C" || b COLLATE "x"`, are no error
+- [x] P18-136 (done) Two explicit collations that meet, as in `a COLLATE "C" || b COLLATE "x"`, in a function, an aggregate, CASE, ARRAY or a list, were no
+  error; an unknown name after COLLATE was none either. Test: script types/collate_clause. Left: a missing schema in `COLLATE nos."C"`
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it. The same for an output that only an unread output of the subquery around it hands on.
 - [x] P18-112 (done) `(text_array || text_column) || text_array` took the first part for text: the array became one element of the result. `int_array || 2.5` said to be `int[]` is `numeric[]`.

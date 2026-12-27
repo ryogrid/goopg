@@ -122,6 +122,8 @@ type planState struct {
 
 	// regexes says that the statement has a regular expression (checkRegexes).
 	regexes bool
+	// collateClauses counts the COLLATE clauses that were resolved (checkCollations).
+	collateClauses int
 
 	// unshared says that the plan has the result or the body of a function of a user.
 	unshared bool

@@ -381,6 +381,11 @@ func effectiveCollation(cat catalog.Catalog, name string) string {
 
 // collateCall sets the input collation of a call.
 func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
+	if ctx != nil && !isRowCall(fc) {
+		if err := checkCollations(ctx.cat, fc.Args...); err != nil {
+			return err
+		}
+	}
 	if ctx != nil && ctx.cat == nil && !DispatchesByName(x.Name.Name) {
 		var err error // BindFuncCall
 		fc.Collation, err = ctx.callCollation(x.Args)
@@ -397,6 +402,11 @@ func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
 // collateOperator sets the input collation of an operator.
 func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) error {
 	ctx.noteRegex(op.Op)
+	if ctx != nil {
+		if err := checkCollations(ctx.cat, op.Left, op.Right); err != nil {
+			return err
+		}
+	}
 	if !patternOp(op.Op) || ctx.simpleTexts(args) {
 		return nil
 	}
@@ -407,6 +417,11 @@ func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) er
 
 // collateList is collateOperator for op ANY and op ALL.
 func (ctx *resolveContext) collateList(in *InExpr, x *parser.InExpr) error {
+	if ctx != nil {
+		if err := checkCollations(ctx.cat, append([]Expr{in.Operand}, in.List...)...); err != nil {
+			return err
+		}
+	}
 	if !patternOp(in.AnyOp) {
 		return nil
 	}

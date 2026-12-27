@@ -13527,6 +13527,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	var argExpr2 Expr
 	if len(fc.Args) >= 2 {
 		argExpr2, err = resolveArg(1)
+		if err == nil {
+			err = checkCollations(cat, argExpr, argExpr2)
+		}
 		if err != nil {
 			return AggregateCall{}, err
 		}
