@@ -8668,9 +8668,31 @@ func evalMakeDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || dArg.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(int(yArg.Int), time.Month(mArg.Int), int(dArg.Int), 0, 0, 0, 0, time.UTC)
-	return NewTimeDatum(t), nil
+	// make_date (date.c): a negative year is BC. The messages have the year that
+	// ValidateDate made of it.
+	year, mon, day := yArg.Int, mArg.Int, dArg.Int
+	bad := func(what string) (Datum, error) {
+		return Datum{}, &ExecError{Code: "22008", Message: fmt.Sprintf("%s out of range: %d-%02d-%02d", what, year, mon, day)}
+	}
+	if year == 0 || year == math.MinInt32 {
+		return bad("date field value")
+	}
+	if year < 0 {
+		year++
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > int64(time.Date(int(year), time.Month(mon)+1, 0, 0, 0, 0, 0, time.UTC).Day()) {
+		return bad("date field value")
+	}
+	if days := time.Date(int(year), time.Month(mon), int(day), 0, 0, 0, 0, time.UTC).Unix()/86400 - pgEpochUnixDays; days >= int64(pgDateMinDay) && days < int64(pgDateEndDay) {
+		if d, ok := newDateDatumFromPGDays(int32(days)); ok {
+			return d, nil
+		}
+	}
+	return bad("date")
 }
+
+// pgEpochUnixDays is 2000-01-01, the day 0 of a date, in days since 1970.
+const pgEpochUnixDays = 10957
 
 // evalMakeTimestamp implements make_timestamp/make_timestamptz(y,m,d,h,min,sec).
 // M0097-0004.
@@ -8741,8 +8763,7 @@ func makeTimestampWall(year, month, day, hour, min int, sec float64) (time.Time,
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("date field value out of range: %d-%02d-%02d", year, month, day)}
 	}
-	if hour < 0 || hour > 24 || min < 0 || min >= 60 || sec < 0 || sec > 60 ||
-		(hour == 24 && (min > 0 || sec > 0)) {
+	if timeFieldsOverflow(int64(hour), int64(min), sec) {
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", hour, min, pgFormatG02(sec))}
 	}
@@ -8773,8 +8794,22 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || s.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), int(s.Int), 0, time.UTC)
-	return NewTimeDatum(t), nil
+	sec, _ := datumToFloat64(s)
+	if timeFieldsOverflow(h.Int, m.Int, sec) {
+		return Datum{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", h.Int, m.Int, pgFormatG02(sec))}
+	}
+	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), 0, 0, time.UTC)
+	return NewTimeDatum(t.Add(time.Duration(math.RoundToEven(sec*1e6)) * time.Microsecond)), nil
+}
+
+// timeFieldsOverflow is float_time_overflows (date.c).
+func timeFieldsOverflow(hour, min int64, sec float64) bool {
+	if hour < 0 || hour > 24 || min < 0 || min >= 60 || math.IsNaN(sec) {
+		return true
+	}
+	sec = math.RoundToEven(sec * 1e6)
+	return sec < 0 || sec > 60e6 || (hour*60+min)*60e6+int64(sec) > 86400e6
 }
 
 // evalIsFinite implements isfinite(date/timestamp/timestamptz/interval),
