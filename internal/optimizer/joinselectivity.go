@@ -775,6 +775,9 @@ func (s *searchCtx) joinClauseSelectivityExtUncached(ri *restrictInfo) (float64,
 	if d, ok := ri.clause.(*IsDistinctFromExpr); ok {
 		return s.orConjunctSelectivity(d)
 	}
+	if in, ok := ri.clause.(*InExpr); ok {
+		return s.anyJoinSelectivity(in, parser.JoinInner, nil, nil)
+	}
 	bo, ok := ri.clause.(*BinaryOp)
 	if !ok {
 		return defaultUnhandledClauseSel, true
@@ -1289,11 +1292,16 @@ func (s *searchCtx) joinClauseSelectivityForJoin(ri *restrictInfo, jt parser.Joi
 	if ri == nil || ri.clause == nil {
 		return defaultUnhandledClauseSel, true
 	}
+	if in, ok := ri.clause.(*InExpr); ok {
+		return s.anyJoinSelectivity(in, jt, outer, inner)
+	}
 	bo, ok := ri.clause.(*BinaryOp)
 	if !ok {
 		return defaultUnhandledClauseSel, true
 	}
 	switch bo.Op {
+	case parser.OpOr:
+		return s.orSemiJoinSelectivity(bo, jt, outer, inner)
 	case parser.OpEq:
 		v1, v2 := s.semiJoinOperands(ri, bo, outer)
 		sel, isdefault := eqJoinSelectivitySemi(v1, v2, relRows(inner))
@@ -1322,6 +1330,67 @@ func (s *searchCtx) joinClauseSelectivityForJoin(ri *restrictInfo, jt parser.Joi
 	default:
 		return defaultUnhandledClauseSel, true
 	}
+}
+
+// comparisonOf is a part of a join clause, a comparison, as a clause of its own.
+func (s *searchCtx) comparisonOf(op parser.OpCode, left, right Expr) *restrictInfo {
+	relids := func(e Expr) RelSet {
+		if cr, ok := BelowComparedCast(e).(*ColumnRef); ok {
+			if i, ok := s.relPosForSource(cr.SourceTableIdx); ok {
+				return RelSet(1) << uint(i)
+			}
+		}
+		return 0
+	}
+	return &restrictInfo{clause: &BinaryOp{Op: op, Left: left, Right: right}, opLeftRelids: relids(left), opRightRelids: relids(right)}
+}
+
+// orSemiJoinSelectivity is orJoinSelectivity for SEMI and ANTI, if all arms are
+// equalities.
+func (s *searchCtx) orSemiJoinSelectivity(bo *BinaryOp, jt parser.JoinType, outer, inner *RelOptInfo) (float64, bool) {
+	sel, isdefault := 0.0, false
+	for _, arm := range flattenPlannerOr(bo) {
+		eq, ok := arm.(*BinaryOp)
+		if !ok || eq.Op != parser.OpEq {
+			return defaultUnhandledClauseSel, true
+		}
+		var one float64
+		var guess bool
+		if constOperand(eq.Left) || constOperand(eq.Right) {
+			one, guess = s.orEqualitySelectivity(eq) // a restriction, not a join clause
+		} else {
+			one, guess = s.joinClauseSelectivityForJoin(s.comparisonOf(eq.Op, eq.Left, eq.Right), jt, outer, inner)
+		}
+		sel += one - sel*one
+		isdefault = isdefault || guess
+	}
+	return clampSelectivity(sel), isdefault
+}
+
+// anyJoinSelectivity is scalararraysel for `x = ANY (ARRAY[...])` as a join clause:
+// the elements are join clauses each, constants too, and disjoint. `<> ALL` in an
+// inner join is the complement. Another
+// operator, an array that is not written out and a subquery have the default.
+func (s *searchCtx) anyJoinSelectivity(in *InExpr, jt parser.JoinType, outer, inner *RelOptInfo) (float64, bool) {
+	differs := in.Negated && !in.AllOp && in.AnyOp == 0 || !in.Negated && in.AllOp && in.AnyOp == parser.OpNe // from all
+	equals := !in.Negated && !in.AllOp && (in.AnyOp == 0 || in.AnyOp == parser.OpEq)
+	if in.Plan != nil || in.NotEqualAny || !equals && (!differs || jt == parser.JoinSemi || jt == parser.JoinAnti) || runtimeArrayOperand(in) {
+		return defaultUnhandledClauseSel, true
+	}
+	sel, disjoint, isdefault := 0.0, 0.0, false
+	for _, elem := range estimatedElements(in) {
+		one, guess := s.joinClauseSelectivityForJoin(s.comparisonOf(parser.OpEq, in.Operand, elem), jt, outer, inner)
+		sel += one - sel*one
+		disjoint += one
+		isdefault = isdefault || guess
+	}
+	if disjoint <= 1 {
+		sel = disjoint
+	}
+	if differs {
+		sel = 1 - sel
+	}
+	return clampProbability(sel), isdefault
 }
 
 // semiJoinOperands is `joinClauseOperands` oriented for the semi arms: the
