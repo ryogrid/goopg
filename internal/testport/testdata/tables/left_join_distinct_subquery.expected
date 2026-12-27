@@ -1,0 +1,300 @@
+-- LEFT JOIN to a subquery without equal rows in the join columns, whose columns nobody reads
+create schema ljd; set search_path=ljd;
+CREATE SCHEMA
+SET
+create table m (a int, b int, c text, d bigint, e numeric); insert into m values (1,1,'x',1,1), (2,2,'y',2,2), (2,null,null,null,null), (4,1,'x',3,1.0);
+CREATE TABLE
+INSERT 0 4
+create table r (a int, b int, c text, d bigint, e numeric); insert into r select * from m union all select * from m where a > 1;
+CREATE TABLE
+INSERT 0 7
+explain (costs off) select m.a from m left join (select max(a) as x from r) s on m.a = s.x;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select a from r group by a) s on m.a = s.a;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select a, b from r group by a, b) s on m.a = s.a;
+               QUERY PLAN                
+-----------------------------------------
+ Hash Left Join
+   Hash Cond: (m.a = s.a)
+   ->  Seq Scan on m
+   ->  Hash
+         ->  Subquery Scan on s
+               ->  HashAggregate
+                     Group Key: r.a, r.b
+                     ->  Seq Scan on r
+(8 rows)
+
+select m.a from m left join (select a, b from r group by a, b) s on m.a = s.a order by 1;
+ a 
+---
+ 1
+ 2
+ 2
+ 2
+ 2
+ 4
+(6 rows)
+
+select m.a from m left join (select a, b from r group by a, b) s on m.a = s.a and m.b = s.b order by 1;
+ a 
+---
+ 1
+ 2
+ 2
+ 4
+(4 rows)
+
+explain (costs off) select m.a from m left join (select distinct a, b from r) s on m.a = s.a and s.b = m.b;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select distinct on (a) a, b from r order by a) s on m.a = s.a;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select a from r union select b from r) s on m.a = s.a;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select a from r union all select b from r) s on m.a = s.a;
+             QUERY PLAN              
+-------------------------------------
+ Merge Left Join
+   Merge Cond: (m.a = r.a)
+   ->  Sort
+         Sort Key: m.a
+         ->  Seq Scan on m
+   ->  Sort
+         Sort Key: r.a
+         ->  Append
+               ->  Seq Scan on r
+               ->  Seq Scan on r r_1
+(10 rows)
+
+explain (costs off) select m.a from m left join (select a, generate_series(1, 2) as g from r group by a) s on m.a = s.a;
+                 QUERY PLAN                  
+---------------------------------------------
+ Hash Left Join
+   Hash Cond: (m.a = s.a)
+   ->  Seq Scan on m
+   ->  Hash
+         ->  Subquery Scan on s
+               ->  ProjectSet
+                     ->  HashAggregate
+                           Group Key: r.a
+                           ->  Seq Scan on r
+(9 rows)
+
+select m.a from m left join (select a, generate_series(1, 2) as g from r group by a) s on m.a = s.a order by 1;
+ a 
+---
+ 1
+ 1
+ 2
+ 2
+ 2
+ 2
+ 4
+ 4
+(8 rows)
+
+explain (costs off) select m.a from m left join (select count(*) as n from r group by ()) s on m.d = s.n;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select count(*) as n from r having count(*) > 1) s on true;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+-- the comparison converts the column
+explain (costs off) select m.a from m left join (select e from r group by e) s on m.a = s.e;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select a from r group by a) s on m.d = s.a;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+-- a name in GROUP BY is a column of the table first
+select m.a from m left join (select b as a from r group by a, b) s on m.a = s.a order by 1;
+ a 
+---
+ 1
+ 1
+ 2
+ 2
+ 4
+(5 rows)
+
+explain (costs off) select m.a from m left join (select b as z from r group by z) s on m.a = s.z;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+-- renamed columns, a view, a subquery in a subquery
+explain (costs off) select m.a from m left join (select a, b from r group by a, b) s(b, a) on m.a = s.b and m.b = s.a;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+create view v as select b, count(*) as n from r group by b;
+CREATE VIEW
+explain (costs off) select m.a from m left join v on v.b = m.b;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join v w(x, y) on w.x = m.b;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select m.a from m left join (select b from (select * from r offset 0) q group by b) s on s.b = m.b;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+explain (costs off) select q.x from (select a as x, b as y from m where a > 0 offset 0) q left join (select a from r group by a) s on q.x = s.a;
+       QUERY PLAN        
+-------------------------
+ Subquery Scan on q
+   ->  Seq Scan on m
+         Filter: (a > 0)
+(3 rows)
+
+-- the subquery is read elsewhere
+select m.a, s.n from m left join (select b, count(*) as n from r group by b) s on m.b = s.b order by 1, 2;
+ a | n 
+---+---
+ 1 | 3
+ 2 | 2
+ 2 |  
+ 4 | 3
+(4 rows)
+
+select m.a from m left join (select b, count(*) as n from r group by b) s on m.b = s.b where s.n is null;
+ a 
+---
+ 2
+(1 row)
+
+select m.a, s from m left join (select b, count(*) as n from r group by b) s on m.b = s.b order by 1, 2;
+ a |   s   
+---+-------
+ 1 | (1,3)
+ 2 | (2,2)
+ 2 | 
+ 4 | (1,3)
+(4 rows)
+
+explain (costs off) select m.a from m left join (select b from r group by b) s on m.b = s.b left join (select a from r group by a) t on t.a = s.b;
+  QUERY PLAN   
+---------------
+ Seq Scan on m
+(1 row)
+
+-- errors in it remain
+select m.a from m left join (select a, max('x'::int) as k from r group by a) s on m.a = s.a;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select m.a from m left join (select a, max('x'::int) as k fr...
+                                                   ^
+select m.a from m left join (select max(c) as c from r) s on m.c = s.c and s.c > 1;
+ERROR:  operator does not exist: text > integer
+LINE 1: ...join (select max(c) as c from r) s on m.c = s.c and s.c > 1;
+                                                                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select m.a from m left join (select max(a) as x from r) s on s.x = m.a and s.x = 'k';
+ERROR:  invalid input syntax for type integer: "k"
+LINE 1: ...in (select max(a) as x from r) s on s.x = m.a and s.x = 'k';
+                                                                   ^
+-- WITH, and a table of the name of a WITH query
+with q as (select a from r) select m.a from m left join (select a from q group by a) s on m.a = s.a order by 1;
+ a 
+---
+ 1
+ 2
+ 2
+ 4
+(4 rows)
+
+with r as (select 'x'::text as a) select m.a from m left join (select a from r group by a) s on m.c = s.a order by 1;
+ a 
+---
+ 1
+ 2
+ 2
+ 4
+(4 rows)
+
+-- in a subquery that reads the row around it
+select (select count(*) from m left join (select a from r where a > o.a group by a) s on m.a = s.a) from m o order by 1;
+ count 
+-------
+     4
+     4
+     4
+     4
+(4 rows)
+
+prepare p(int) as select m.a from m left join (select a from r where b = $1 group by a) s on m.a = s.a order by 1;
+PREPARE
+execute p(1);
+ a 
+---
+ 1
+ 2
+ 2
+ 4
+(4 rows)
+
+-- an equality that the grouping does not know
+create function eqm(int, int) returns bool language sql immutable as 'select $1 % 2 operator(pg_catalog.=) $2 % 2';
+CREATE FUNCTION
+create operator ljd.= (leftarg = int, rightarg = int, function = eqm);
+CREATE OPERATOR
+set search_path = ljd, pg_catalog;
+SET
+select m.a from m left join (select a from r group by a) s on m.a = s.a order by 1;
+ a 
+---
+ 1
+ 2
+ 2
+ 2
+ 2
+ 4
+ 4
+(7 rows)
+
+set client_min_messages = warning;
+SET
+drop schema ljd cascade;
+DROP SCHEMA

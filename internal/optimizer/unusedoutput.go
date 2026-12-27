@@ -141,7 +141,13 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		if err != nil {
 			return nil, err
 		}
-		if slices.ContainsFunc(append(aggregateArgExprs(&agg), agg.Filter), func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
+		args := append(aggregateArgExprs(&agg), agg.Filter)
+		for _, e := range args {
+			if err := checkLiterals(e, cat); err != nil {
+				return nil, err
+			}
+		}
+		if slices.ContainsFunc(args, func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
 			continue
 		}
 		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: agg.Type.Name}, nil)

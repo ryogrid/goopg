@@ -719,16 +719,28 @@ func hasInvalidLiteral(on parser.Expr, tables map[string]*catalog.Table, cat cat
 	if !parserExprHasNode(reflect.ValueOf(on), 0, func(x any) bool { _, ok := x.(*parser.StringConst); return ok }) {
 		return false
 	}
-	var tbls []*catalog.Table
-	var aliases []string
+	tbls, aliases := namedTables(tables)
+	_, err := ResolveExprOver(on, cat, "JOIN/ON", tbls, aliases)
+	return IsLiteralError(err)
+}
+
+func namedTables(tables map[string]*catalog.Table) (tbls []*catalog.Table, aliases []string) {
 	for alias, t := range tables {
 		if alias == mergedColumnsKey || t == nil {
 			continue
 		}
 		tbls, aliases = append(tbls, t), append(aliases, alias)
 	}
-	_, err := ResolveExprOver(on, cat, "JOIN/ON", tbls, aliases)
-	return IsLiteralError(err)
+	return tbls, aliases
+}
+
+// validOver says that the condition on has no error of any kind.
+func validOver(on parser.Expr, tables map[string]*catalog.Table, cat catalog.Catalog) bool {
+	tbls, aliases := namedTables(tables)
+	if _, err := ResolveExprOver(on, cat, "JOIN/ON", tbls, aliases); err != nil {
+		return false
+	}
+	return CheckExprOver(on, cat, tbls, aliases) == nil
 }
 
 // IsLiteralError says that a literal is not valid for its type: parse analysis
