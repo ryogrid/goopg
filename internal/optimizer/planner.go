@@ -18184,7 +18184,7 @@ func exprType(e Expr) catalog.Type {
 		if x.RowTypeName != "" {
 			return catalog.Type{Name: x.RowTypeName, RowTypeOID: x.RowTypeOID}
 		}
-		return catalog.Type{Name: "record"} // PG: ROW(...) is an anonymous record (M0146-0053)
+		return x.recordType() // PG: ROW(...) is an anonymous record (M0146-0053)
 	case *MergeActionExpr:
 		return catalog.Type{Name: "text"}
 	case *MergeWholeRowRef:
@@ -18439,6 +18439,9 @@ func exprType(e Expr) catalog.Type {
 		if x.ResultType != "" {
 			return catalog.Type{Name: x.ResultType}
 		}
+		if x.ReturnType == "record" {
+			return recordTypeOfCall(x)
+		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
 		}
@@ -18503,7 +18506,7 @@ func exprType(e Expr) catalog.Type {
 			// `row(a, b)` reaches the planner as a call named row; PG's
 			// RowExpr is an anonymous record (M0146-0053) — a VALUES column
 			// of them is record, not the all-unknown fallback text.
-			return catalog.Type{Name: "record"}
+			return recordTypeOfCall(x)
 		// pg_typeof(expr) declares SQL return type regtype, whose wire/
 		// binary representation is the type's OID (executor/expr.go's
 		// "pg_typeof" case now returns a KindInt OID Datum, not display
@@ -21741,7 +21744,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
+		return x.withElems(elems)
 	default:
 		return e
 	}
@@ -22020,7 +22023,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
+		return x.withElems(elems)
 	default:
 		return e
 	}

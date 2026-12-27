@@ -944,7 +944,6 @@ type RowExpr struct {
 	// whose columns the query named.
 	Aliases []string
 	// FieldNames are the names of the fields of a whole-row reference, for jsonRow.
-	// Expressions that are made of this one do not keep them.
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
@@ -1015,6 +1014,8 @@ type FuncCall struct {
 	RoutineOID uint32
 	ResultOID  uint32
 	Types      *RoutineTypes
+	// Record are the fields of the record that a function with OUT parameters returns.
+	Record *catalog.RecordFields
 	// Cost is the procost of the function of the user.
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.

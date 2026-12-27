@@ -406,6 +406,16 @@ type Type struct {
 	// pg_class.reltype. The name alone is ambiguous, relations of two schemas
 	// may share it.
 	RowTypeOID uint32
+	// Record are the fields of a record whose expression tells them, a row
+	// constructor or the row of a subquery. No column of a table has them.
+	Record *RecordFields `json:"-"`
+}
+
+// RecordFields are the names and types of the fields of a record (PostgreSQL's
+// expandRecordVariable finds them in the expression).
+type RecordFields struct {
+	Names []string
+	Types []Type
 }
 
 // Column is one column of a table.
