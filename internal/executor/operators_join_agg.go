@@ -2763,11 +2763,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	var accum *aggPartialAccum
 	if o.plan.Mode == optimizer.AggModeFinal && o.plan.PartialSource != nil {
 		accum = newAggPartialAccum()
-		if ctx.PartialAggStates == nil {
-			ctx.PartialAggStates = map[*optimizer.Aggregate]*aggPartialAccum{}
-		}
-		ctx.PartialAggStates[o.plan.PartialSource] = accum
-		defer delete(ctx.PartialAggStates, o.plan.PartialSource)
+		own := map[*optimizer.Aggregate]*aggPartialAccum{o.plan.PartialSource: accum}
+		ctx.PartialAggStates = withShared(ctx.PartialAggStates, own)
+		defer func() { ctx.PartialAggStates = withoutShared(ctx.PartialAggStates, own) }()
 	}
 
 	// EX3-05 Cut A: aggregate args/group keys/passthrough are evaluated

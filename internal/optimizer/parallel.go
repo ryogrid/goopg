@@ -2839,10 +2839,15 @@ func partialSubtreeExprsParallelSafe(n Node, cat catalog.Catalog) bool {
 	return safe
 }
 
-// PlanExprsParallelSafe is partialSubtreeExprsParallelSafe for the executor, which
-// divides the build side of a hash join itself.
+// PlanExprsParallelSafe reports whether a worker can evaluate all expressions of n. The
+// key of an index scan inside a nested loop of n is an outer reference, but no parameter
+// from outside.
 func PlanExprsParallelSafe(n Node, cat catalog.Catalog) bool {
-	return partialSubtreeExprsParallelSafe(n, cat)
+	safe := !planHasOuterRef(n)
+	walkPlanExprs(n, func(e Expr) {
+		safe = safe && parallelSafeExpr(e, cat, true)
+	})
+	return safe
 }
 
 // aggregateExprsParallelSafe is make_grouping_rel's test for what the workers of
