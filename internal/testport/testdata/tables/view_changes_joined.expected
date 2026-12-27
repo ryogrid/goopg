@@ -1,0 +1,382 @@
+-- UPDATE and DELETE of views with a join: planned with the relations of FROM and USING, as for a table
+create schema vu; set search_path=vu; create table b (id int primary key, x int, y int, t text); insert into b select i, i%5, i, 't'||i from generate_series(1,20) i;
+CREATE SCHEMA
+SET
+CREATE TABLE
+INSERT 0 20
+create table s (a int, c int); insert into s select i, i%4 from generate_series(1,15) i; analyze b; analyze s;
+CREATE TABLE
+INSERT 0 15
+ANALYZE
+ANALYZE
+create table p (id int, x int, y int, t text) partition by list (x); create table p0 (t text, y int, id int, x int); alter table p attach partition p0 for values in (0,1); create table p1 partition of p default; insert into p select * from b; analyze p;
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+CREATE TABLE
+INSERT 0 20
+ANALYZE
+create view v as select t as x, id as t, y as id from b where x<3; create view v2 as select id as i, x as "X" from v where id>2 with check option; create view vp as select y as id, id as y, x, t, x+y as e from p where x<>4 with local check option; create view vb with (security_barrier) as select * from b where x>0; create view vv as select * from v order by t;
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+begin; with m as (update v set id=s.c from s where v.t=s.a returning v.*, s.*) select * from m order by 2; select * from b order by 1; rollback;
+BEGIN
+  x  | t  | id | a  | c 
+-----+----+----+----+---
+ t1  |  1 |  1 |  1 | 1
+ t2  |  2 |  2 |  2 | 2
+ t5  |  5 |  1 |  5 | 1
+ t6  |  6 |  2 |  6 | 2
+ t7  |  7 |  3 |  7 | 3
+ t10 | 10 |  2 | 10 | 2
+ t11 | 11 |  3 | 11 | 3
+ t12 | 12 |  0 | 12 | 0
+ t15 | 15 |  3 | 15 | 3
+(9 rows)
+
+ id | x | y  |  t  
+----+---+----+-----
+  1 | 1 |  1 | t1
+  2 | 2 |  2 | t2
+  3 | 3 |  3 | t3
+  4 | 4 |  4 | t4
+  5 | 0 |  1 | t5
+  6 | 1 |  2 | t6
+  7 | 2 |  3 | t7
+  8 | 3 |  8 | t8
+  9 | 4 |  9 | t9
+ 10 | 0 |  2 | t10
+ 11 | 1 |  3 | t11
+ 12 | 2 |  0 | t12
+ 13 | 3 | 13 | t13
+ 14 | 4 | 14 | t14
+ 15 | 0 |  3 | t15
+ 16 | 1 | 16 | t16
+ 17 | 2 | 17 | t17
+ 18 | 3 | 18 | t18
+ 19 | 4 | 19 | t19
+ 20 | 0 | 20 | t20
+(20 rows)
+
+ROLLBACK
+begin; with m as (update v2 z set i=s.c+10 from s where z.i=s.a and s.c>0 returning z.*, s.*) select * from m order by 1,2; rollback;
+BEGIN
+ i  |  X  | a  | c 
+----+-----+----+---
+ 11 | t5  |  5 | 1
+ 12 | t10 | 10 | 2
+ 12 | t6  |  6 | 2
+ 13 | t11 | 11 | 3
+ 13 | t15 | 15 | 3
+ 13 | t7  |  7 | 3
+(6 rows)
+
+ROLLBACK
+begin; with m as (update v2 z set i=s.c from s where z.i=s.a and s.c>0 returning z.*, s.*) select * from m order by 1,2; rollback;
+BEGIN
+ERROR:  new row violates check option for view "v2"
+DETAIL:  Failing row contains (5, 0, 1, t5).
+ROLLBACK
+begin; with m as (delete from v2 z using s where z.i=s.a and s.c>0 returning z.*, s.*) select * from m order by 1,2; select count(*) from b; rollback;
+BEGIN
+ i  |  X  | a  | c 
+----+-----+----+---
+  5 | t5  |  5 | 1
+  6 | t6  |  6 | 2
+  7 | t7  |  7 | 3
+ 10 | t10 | 10 | 2
+ 11 | t11 | 11 | 3
+ 15 | t15 | 15 | 3
+(6 rows)
+
+ count 
+-------
+    14
+(1 row)
+
+ROLLBACK
+begin; with m as (update vp set y=s.c from s where vp.id=s.a returning vp.*, s.*) select * from m order by 1; select tableoid::regclass, * from p order by 3,2; rollback;
+BEGIN
+ id | y | x |  t  | e  | a  | c 
+----+---+---+-----+----+----+---
+  1 | 1 | 1 | t1  |  2 |  1 | 1
+  2 | 2 | 2 | t2  |  4 |  2 | 2
+  3 | 3 | 3 | t3  |  6 |  3 | 3
+  5 | 1 | 0 | t5  |  5 |  5 | 1
+  6 | 2 | 1 | t6  |  7 |  6 | 2
+  7 | 3 | 2 | t7  |  9 |  7 | 3
+  8 | 0 | 3 | t8  | 11 |  8 | 0
+ 10 | 2 | 0 | t10 | 10 | 10 | 2
+ 11 | 3 | 1 | t11 | 12 | 11 | 3
+ 12 | 0 | 2 | t12 | 14 | 12 | 0
+ 13 | 1 | 3 | t13 | 16 | 13 | 1
+ 15 | 3 | 0 | t15 | 15 | 15 | 3
+(12 rows)
+
+ tableoid | id | x | y  |  t  
+----------+----+---+----+-----
+ p0       |  1 | 0 |  5 | t5
+ p0       |  2 | 0 | 10 | t10
+ p0       |  3 | 0 | 15 | t15
+ p0       | 20 | 0 | 20 | t20
+ p0       |  1 | 1 |  1 | t1
+ p0       |  2 | 1 |  6 | t6
+ p0       |  3 | 1 | 11 | t11
+ p0       | 16 | 1 | 16 | t16
+ p1       |  0 | 2 | 12 | t12
+ p1       |  2 | 2 |  2 | t2
+ p1       |  3 | 2 |  7 | t7
+ p1       | 17 | 2 | 17 | t17
+ p1       |  0 | 3 |  8 | t8
+ p1       |  1 | 3 | 13 | t13
+ p1       |  3 | 3 |  3 | t3
+ p1       | 18 | 3 | 18 | t18
+ p1       |  4 | 4 |  4 | t4
+ p1       |  9 | 4 |  9 | t9
+ p1       | 14 | 4 | 14 | t14
+ p1       | 19 | 4 | 19 | t19
+(20 rows)
+
+ROLLBACK
+begin; with m as (update vp set x=s.c from s where vp.id=s.a and s.c<3 returning vp.*, s.*) select * from m order by 1; select tableoid::regclass, * from p order by y; rollback;
+BEGIN
+ id | y  | x |  t  | e  | a  | c 
+----+----+---+-----+----+----+---
+  1 |  1 | 1 | t1  |  2 |  1 | 1
+  2 |  2 | 2 | t2  |  4 |  2 | 2
+  5 |  5 | 1 | t5  |  6 |  5 | 1
+  6 |  6 | 2 | t6  |  8 |  6 | 2
+  8 |  8 | 0 | t8  |  8 |  8 | 0
+ 10 | 10 | 2 | t10 | 12 | 10 | 2
+ 12 | 12 | 0 | t12 | 12 | 12 | 0
+ 13 | 13 | 1 | t13 | 14 | 13 | 1
+(8 rows)
+
+ tableoid | id | x | y  |  t  
+----------+----+---+----+-----
+ p0       |  1 | 1 |  1 | t1
+ p1       |  2 | 2 |  2 | t2
+ p1       |  3 | 3 |  3 | t3
+ p1       |  4 | 4 |  4 | t4
+ p0       |  5 | 1 |  5 | t5
+ p1       |  6 | 2 |  6 | t6
+ p1       |  7 | 2 |  7 | t7
+ p0       |  8 | 0 |  8 | t8
+ p1       |  9 | 4 |  9 | t9
+ p1       | 10 | 2 | 10 | t10
+ p0       | 11 | 1 | 11 | t11
+ p0       | 12 | 0 | 12 | t12
+ p0       | 13 | 1 | 13 | t13
+ p1       | 14 | 4 | 14 | t14
+ p0       | 15 | 0 | 15 | t15
+ p0       | 16 | 1 | 16 | t16
+ p1       | 17 | 2 | 17 | t17
+ p1       | 18 | 3 | 18 | t18
+ p1       | 19 | 4 | 19 | t19
+ p0       | 20 | 0 | 20 | t20
+(20 rows)
+
+ROLLBACK
+begin; update vp set x=4 from s where vp.id=s.a; rollback;
+BEGIN
+ERROR:  new row violates check option for view "vp"
+DETAIL:  Failing row contains (1, 4, 1, t1).
+ROLLBACK
+begin; with m as (update vp set x=x+1 where id<4 returning old.*, new.*) select * from m order by 1; rollback;
+BEGIN
+ERROR:  new row violates check option for view "vp"
+DETAIL:  Failing row contains (3, 4, 3, t3).
+ROLLBACK
+begin; with m as (delete from vp where id<4 returning *) select * from m order by 1; rollback;
+BEGIN
+ id | y | x | t  | e 
+----+---+---+----+---
+  1 | 1 | 1 | t1 | 2
+  2 | 2 | 2 | t2 | 4
+  3 | 3 | 3 | t3 | 6
+(3 rows)
+
+ROLLBACK
+begin; with m as (update vb set y=0 from s where s.a=vb.id returning vb, s.a) select * from m order by 2; rollback;
+BEGIN
+      vb      | a  
+--------------+----
+ (1,1,0,t1)   |  1
+ (2,2,0,t2)   |  2
+ (3,3,0,t3)   |  3
+ (4,4,0,t4)   |  4
+ (6,1,0,t6)   |  6
+ (7,2,0,t7)   |  7
+ (8,3,0,t8)   |  8
+ (9,4,0,t9)   |  9
+ (11,1,0,t11) | 11
+ (12,2,0,t12) | 12
+ (13,3,0,t13) | 13
+ (14,4,0,t14) | 14
+(12 rows)
+
+ROLLBACK
+begin; update v set t=t where id in (select a from s where c=1); with m as (update v set x='n' where exists (select 1 from s where s.a=v.id and s.c=2) returning *) select * from m order by 2; rollback;
+BEGIN
+UPDATE 2
+ x | t  | id 
+---+----+----
+ n |  2 |  2
+ n |  6 |  6
+ n | 10 | 10
+(3 rows)
+
+ROLLBACK
+begin; update v set x='n' where t=1 returning *, ctid, tableoid::regclass, v; update v2 as q set "X"='n' where q.i=5 returning q; update v2 set (i,"X")=(select a,'k' from s where a=v2.i) where i<8 returning *; rollback;
+BEGIN
+ERROR:  column "ctid" does not exist
+LINE 1: update v set x='n' where t=1 returning *, ctid, tableoid::re...
+                                                  ^
+HINT:  Perhaps you meant to reference the column "v.id".
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+begin; update vv set x='o' where t<3 returning *; delete from vv where t<3 returning vv; rollback;
+BEGIN
+ x | t | id 
+---+---+----
+ o | 1 |  1
+ o | 2 |  2
+(2 rows)
+
+UPDATE 2
+   vv    
+---------
+ (o,1,1)
+ (o,2,2)
+(2 rows)
+
+DELETE 2
+ROLLBACK
+update v set b.t=1; update v set x=b.t; update vp set e=1; update vp set id=1 where nope=1; delete from v using v where v.t=1; delete from vp using s where e=c and id<3 returning nope;
+ERROR:  column "b" of relation "v" does not exist
+LINE 1: update v set b.t=1;
+                     ^
+ERROR:  missing FROM-clause entry for table "b"
+LINE 1: update v set x=b.t;
+                       ^
+ERROR:  cannot update column "e" of view "vp"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ERROR:  column "nope" does not exist
+LINE 1: update vp set id=1 where nope=1;
+                                 ^
+ERROR:  table name "v" specified more than once
+ERROR:  column "nope" does not exist
+LINE 1: delete from vp using s where e=c and id<3 returning nope;
+                                                            ^
+begin; declare c cursor for select * from v for update; fetch 2 from c; update v set x='cur' where current of c returning *; delete from v where current of c; rollback; begin; declare c cursor for select * from b for update; fetch 2 from c; update v set x='cur' where current of c returning *; rollback;
+BEGIN
+DECLARE CURSOR
+ x  | t | id 
+----+---+----
+ t1 | 1 |  1
+ t2 | 2 |  2
+(2 rows)
+
+ERROR:  WHERE CURRENT OF on a view is not implemented
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+BEGIN
+DECLARE CURSOR
+ id | x | y | t  
+----+---+---+----
+  1 | 1 | 1 | t1
+  2 | 2 | 2 | t2
+(2 rows)
+
+ERROR:  WHERE CURRENT OF on a view is not implemented
+ROLLBACK
+explain (costs off) update v set id=s.c from s where v.t=s.a; explain (costs off, verbose) update v set id=s.c from s where v.t=s.a returning v.*, s.c; explain (costs off) delete from v2 where i=5; explain (costs off) update vp set y=1 from s where vp.id=s.a; explain (costs off) update vb set y=0 where t='t3'; explain (costs off) update v set x='' where t=5;
+             QUERY PLAN              
+-------------------------------------
+ Update on b
+   ->  Hash Join
+         Hash Cond: (s.a = b.id)
+         ->  Seq Scan on s
+         ->  Hash
+               ->  Seq Scan on b
+                     Filter: (x < 3)
+(7 rows)
+
+                QUERY PLAN                
+------------------------------------------
+ Update on vu.b
+   Output: b.t, b.id, b.y, s.c
+   ->  Hash Join
+         Output: s.c, b.ctid, s.ctid
+         Inner Unique: true
+         Hash Cond: (s.a = b.id)
+         ->  Seq Scan on vu.s
+               Output: s.c, s.ctid, s.a
+         ->  Hash
+               Output: b.ctid, b.id
+               ->  Seq Scan on vu.b
+                     Output: b.ctid, b.id
+                     Filter: (b.x < 3)
+(13 rows)
+
+                    QUERY PLAN                     
+---------------------------------------------------
+ Delete on b
+   ->  Seq Scan on b
+         Filter: ((y > 2) AND (x < 3) AND (y = 5))
+(3 rows)
+
+              QUERY PLAN              
+--------------------------------------
+ Update on p
+   Update on p0 p_1
+   Update on p1 p_2
+   ->  Hash Join
+         Hash Cond: (p.y = s.a)
+         ->  Append
+               ->  Seq Scan on p0 p_1
+                     Filter: (x <> 4)
+               ->  Seq Scan on p1 p_2
+                     Filter: (x <> 4)
+         ->  Hash
+               ->  Seq Scan on s
+(12 rows)
+
+                   QUERY PLAN                   
+------------------------------------------------
+ Update on b
+   ->  Seq Scan on b
+         Filter: ((x > 0) AND (t = 't3'::text))
+(3 rows)
+
+               QUERY PLAN               
+----------------------------------------
+ Update on b
+   ->  Seq Scan on b
+         Filter: ((x < 3) AND (id = 5))
+(3 rows)
+
+create function tr() returns trigger language plpgsql as $$ begin raise notice '% % old=% new=%', tg_op, tg_table_name, old, new; return coalesce(new,old); end $$; create trigger tb before update or delete on b for each row execute function tr(); create trigger ta after update or delete on b for each row execute function tr();
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE TRIGGER
+begin; update v set id=s.c from s where v.t=s.a and s.a<4; delete from v using s where v.t=s.a and s.a<4; rollback;
+BEGIN
+NOTICE:  UPDATE b old=(1,1,1,t1) new=(1,1,1,t1)
+NOTICE:  UPDATE b old=(2,2,2,t2) new=(2,2,2,t2)
+NOTICE:  UPDATE b old=(1,1,1,t1) new=(1,1,1,t1)
+NOTICE:  UPDATE b old=(2,2,2,t2) new=(2,2,2,t2)
+UPDATE 2
+NOTICE:  DELETE b old=(1,1,1,t1) new=<NULL>
+NOTICE:  DELETE b old=(2,2,2,t2) new=<NULL>
+NOTICE:  DELETE b old=(1,1,1,t1) new=<NULL>
+NOTICE:  DELETE b old=(2,2,2,t2) new=<NULL>
+DELETE 2
+ROLLBACK
+set client_min_messages=warning; drop schema vu cascade;
+SET
+DROP SCHEMA

@@ -16283,7 +16283,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt, OldNewNames: names,
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}, dmlPlans), nil
 	}
-	if d.proxy == nil && modifyTreeOf(cat, tbl, d.only) != nil {
+	if modifyTreeOf(cat, tbl, d.only) != nil {
 		tree, child, ch, err := planTreeChange(ForeignUpdate, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
@@ -16489,7 +16489,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt, OldNewNames: names,
 			Foreign: foreign}, dmlPlans), nil
 	}
-	if d.proxy == nil && modifyTreeOf(cat, tbl, d.only) != nil {
+	if modifyTreeOf(cat, tbl, d.only) != nil {
 		tree, child, ch, err := planTreeChange(ForeignDelete, change, cat, ps, scope)
 		if err != nil {
 			return nil, err

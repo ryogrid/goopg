@@ -1,0 +1,24 @@
+-- UPDATE and DELETE of views with a join: planned with the relations of FROM and USING, as for a table
+create schema vu; set search_path=vu; create table b (id int primary key, x int, y int, t text); insert into b select i, i%5, i, 't'||i from generate_series(1,20) i;
+create table s (a int, c int); insert into s select i, i%4 from generate_series(1,15) i; analyze b; analyze s;
+create table p (id int, x int, y int, t text) partition by list (x); create table p0 (t text, y int, id int, x int); alter table p attach partition p0 for values in (0,1); create table p1 partition of p default; insert into p select * from b; analyze p;
+create view v as select t as x, id as t, y as id from b where x<3; create view v2 as select id as i, x as "X" from v where id>2 with check option; create view vp as select y as id, id as y, x, t, x+y as e from p where x<>4 with local check option; create view vb with (security_barrier) as select * from b where x>0; create view vv as select * from v order by t;
+begin; with m as (update v set id=s.c from s where v.t=s.a returning v.*, s.*) select * from m order by 2; select * from b order by 1; rollback;
+begin; with m as (update v2 z set i=s.c+10 from s where z.i=s.a and s.c>0 returning z.*, s.*) select * from m order by 1,2; rollback;
+begin; with m as (update v2 z set i=s.c from s where z.i=s.a and s.c>0 returning z.*, s.*) select * from m order by 1,2; rollback;
+begin; with m as (delete from v2 z using s where z.i=s.a and s.c>0 returning z.*, s.*) select * from m order by 1,2; select count(*) from b; rollback;
+begin; with m as (update vp set y=s.c from s where vp.id=s.a returning vp.*, s.*) select * from m order by 1; select tableoid::regclass, * from p order by 3,2; rollback;
+begin; with m as (update vp set x=s.c from s where vp.id=s.a and s.c<3 returning vp.*, s.*) select * from m order by 1; select tableoid::regclass, * from p order by y; rollback;
+begin; update vp set x=4 from s where vp.id=s.a; rollback;
+begin; with m as (update vp set x=x+1 where id<4 returning old.*, new.*) select * from m order by 1; rollback;
+begin; with m as (delete from vp where id<4 returning *) select * from m order by 1; rollback;
+begin; with m as (update vb set y=0 from s where s.a=vb.id returning vb, s.a) select * from m order by 2; rollback;
+begin; update v set t=t where id in (select a from s where c=1); with m as (update v set x='n' where exists (select 1 from s where s.a=v.id and s.c=2) returning *) select * from m order by 2; rollback;
+begin; update v set x='n' where t=1 returning *, ctid, tableoid::regclass, v; update v2 as q set "X"='n' where q.i=5 returning q; update v2 set (i,"X")=(select a,'k' from s where a=v2.i) where i<8 returning *; rollback;
+begin; update vv set x='o' where t<3 returning *; delete from vv where t<3 returning vv; rollback;
+update v set b.t=1; update v set x=b.t; update vp set e=1; update vp set id=1 where nope=1; delete from v using v where v.t=1; delete from vp using s where e=c and id<3 returning nope;
+begin; declare c cursor for select * from v for update; fetch 2 from c; update v set x='cur' where current of c returning *; delete from v where current of c; rollback; begin; declare c cursor for select * from b for update; fetch 2 from c; update v set x='cur' where current of c returning *; rollback;
+explain (costs off) update v set id=s.c from s where v.t=s.a; explain (costs off, verbose) update v set id=s.c from s where v.t=s.a returning v.*, s.c; explain (costs off) delete from v2 where i=5; explain (costs off) update vp set y=1 from s where vp.id=s.a; explain (costs off) update vb set y=0 where t='t3'; explain (costs off) update v set x='' where t=5;
+create function tr() returns trigger language plpgsql as $$ begin raise notice '% % old=% new=%', tg_op, tg_table_name, old, new; return coalesce(new,old); end $$; create trigger tb before update or delete on b for each row execute function tr(); create trigger ta after update or delete on b for each row execute function tr();
+begin; update v set id=s.c from s where v.t=s.a and s.a<4; delete from v using s where v.t=s.a and s.a<4; rollback;
+set client_min_messages=warning; drop schema vu cascade;
