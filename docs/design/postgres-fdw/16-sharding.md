@@ -472,6 +472,10 @@ adds up over the shards.
 - **Plan of a cursor** (`PlannerSettings.ForCursor`). It is planned for `cursor_tuple_fraction` of the rows, as in PostgreSQL, so a shard prefers index
   scans, merge joins and sorted aggregation. A `work_mem` of 512 MB, the default of goopg, then gives a nested loop with Memoize where 4 MB, the default
   of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
+  Checked on 2026-12-28 with one of 16 shards (18,702 orders, 74,275 lines) and the cursors for the joins of Q18, with and without `customer`: the same joins as PostgreSQL
+  at 4 MB and at 512 MB, with costs up to 2% apart.
+- **The grouped view** (`order_qty`). For its cursor PostgreSQL groups in the order of the index, since the fraction applies to a subquery too; goopg hashes a sequential scan. All rows are read in the
+  end: 286 million instructions in user mode, against 348 million with PostgreSQL's plan in goopg and 348 million in PostgreSQL (a build with assertions). So the plan stays.
 - **Rows of a merge join.** Over sorted inputs it copies each row into the memory of a row it has released, and it builds the joined row in the same
   memory each time. A consumer that keeps the row must copy it, which is the rule for every slot.
 - **Columns that nobody reads.** The probe of a nested loop decodes only what the join, its parent and its own condition read (`nliReadSets`), and a
