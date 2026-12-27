@@ -1,0 +1,348 @@
+-- char(n) in fields of records and rows, elements of arrays and variables of PL/pgSQL.
+create table b(id int, ch char(4), v varchar(3), bt bit(3)); insert into b values (1, 'ab','xyz',B'101');
+CREATE TABLE
+INSERT 0 1
+create function p() returns text language plpgsql as $$ declare r record; begin for r in select ch from b loop return md5(r.ch) || strpos(r.ch, ' '); end loop; end $$;
+CREATE FUNCTION
+create function p2() returns text language plpgsql as $$ declare r record; begin select * into r from b; return length(r.ch) || '|' || (r.ch = 'ab   ') || '|' || r.ch || '|' || octet_length(r.ch) || pg_typeof(r.ch); end $$;
+CREATE FUNCTION
+create function p3() returns text language plpgsql as $$ declare r b; begin select * into r from b; return length(r.ch) || '|' || (r.ch = 'ab   ') || '|' || r.ch || '|' || octet_length(r.ch) || pg_typeof(r.ch) || md5(r.ch); end $$;
+CREATE FUNCTION
+create function p4() returns text language plpgsql as $$ declare r b%rowtype; c b.ch%type; begin select * into r from b; c := r.ch; return length(c) || '|' || (c = 'ab   ') || '|' || c || '|' || octet_length(c) || pg_typeof(c) || md5(c); end $$;
+CREATE FUNCTION
+select p(); select p2(); select p3(); select p4();
+                 p                 
+-----------------------------------
+ 187ef4436122d1cc2f40dc2b92f0eba00
+(1 row)
+
+          p2          
+----------------------
+ 2|true|ab|4character
+(1 row)
+
+                          p3                          
+------------------------------------------------------
+ 2|true|ab|4character187ef4436122d1cc2f40dc2b92f0eba0
+(1 row)
+
+                          p4                          
+------------------------------------------------------
+ 2|true|ab|4character187ef4436122d1cc2f40dc2b92f0eba0
+(1 row)
+
+create function p5(c char(4)) returns text language plpgsql as $$ declare d char(4) := 'cd'; t text; begin t := c; return md5(c) || md5(d) || md5(t) || strpos(d, ' ') || length(t) || '[' || c || ']' || quote_literal(d) || concat(d, '|') || format('%s|', d) || replace(d, ' ', '_') || (d || '|') || (d like 'cd  ') || (d like 'cd') || (d ~ ' $') || upper(d) || '|'; end $$;
+CREATE FUNCTION
+select p5('ab');
+                                                                    p5                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------
+ 187ef4436122d1cc2f40dc2b92f0eba06865aeb3a9ed28f9a79ec454b259e5d0187ef4436122d1cc2f40dc2b92f0eba002[ab]'cd'cd  |cd  |cdcd|truefalsetrueCD|
+(1 row)
+
+create function p6() returns text language plpgsql as $$ declare r record; d b; begin select 1 as id, 'ab'::char(4) as ch into r; d := r; d.ch := 'x'; return md5(r.ch) || md5(d.ch) || strpos(d.ch,' ') || quote_literal(r.ch) || concat(r.ch, '|') || format('%s|', r.ch) || replace(r.ch, ' ', '_') || (r.ch || '|') || (r.ch like 'ab  ') || (r.ch ~ ' $') || upper(r.ch) || '|' || case r.ch when 'ab' then 1 else 0 end; end $$;
+CREATE FUNCTION
+select p6();
+                                                p6                                                
+--------------------------------------------------------------------------------------------------
+ 187ef4436122d1cc2f40dc2b92f0eba09dd4e461268c8034f5c8564e155c67a60'ab'ab  |ab  |abab|truetrueAB|1
+(1 row)
+
+create function tr() returns trigger language plpgsql as $$ begin raise notice '% % [%] %', md5(new.ch), strpos(new.ch, ' '), new.ch, length(new.ch); new.v := new.ch; return new; end $$;
+CREATE FUNCTION
+create trigger t before insert on b for each row execute function tr();
+CREATE TRIGGER
+insert into b values (2, 'q');
+NOTICE:  7694f4a66316e53c8cdd9d9954bd611d 0 [q   ] 1
+INSERT 0 1
+select *, length(v) from b;
+ id |  ch  |  v  | bt  | length 
+----+------+-----+-----+--------
+  1 | ab   | xyz | 101 |      3
+  2 | q    | q   |     |      1
+(2 rows)
+
+create function p7() returns text language plpgsql as $$ declare a char(4)[] := '{ab,c}'; r record; begin r := row('ab'::char(4), 2); return md5(a[1]) || strpos(a[2], ' ') || md5(r.f1); end $$;
+CREATE FUNCTION
+select p7();
+                                p7                                 
+-------------------------------------------------------------------
+ 187ef4436122d1cc2f40dc2b92f0eba00187ef4436122d1cc2f40dc2b92f0eba0
+(1 row)
+
+create function p8() returns text language plpgsql as $$ declare c cursor for select ch from b order by id; r record; x text; begin open c; fetch c into r; x := r.ch; close c; return md5(r.ch) || length(x) || octet_length(x); end $$;
+CREATE FUNCTION
+select p8();
+                 p8                 
+------------------------------------
+ 187ef4436122d1cc2f40dc2b92f0eba022
+(1 row)
+
+create function p9() returns setof text language plpgsql as $$ declare r b; begin foreach r in array (select array_agg(b order by id) from b) loop return next md5(r.ch); end loop; return next r.ch; return query select md5(r.ch); execute 'select md5($1)' into r.v using r.ch; end $$;
+CREATE FUNCTION
+select p9();
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL function p9() line 1 at EXECUTE
+create domain dc as char(4);
+CREATE DOMAIN
+create function pa() returns text language plpgsql as $$ declare d dc := 'ab'; r record; begin select 'ab'::dc as x into r; return md5(d) || md5(r.x) || strpos(d,' ') || strpos(r.x,' '); end $$;
+CREATE FUNCTION
+select pa();
+                                 pa                                 
+--------------------------------------------------------------------
+ 187ef4436122d1cc2f40dc2b92f0eba0187ef4436122d1cc2f40dc2b92f0eba000
+(1 row)
+
+drop table b cascade;
+DROP TABLE
+create function f() returns text language plpgsql as $$ declare a char(4)[] := '{ab,c}'; b character(4)[]; c bpchar[] := '{ab ,c}'; d varchar(1)[]; e "char"[] := '{ab,c}'; f numeric(5,1)[] := '{1.25,2}'; begin b := a; d := array['x','y']; return a::text || b::text || c::text || d::text || e::text || f::text || a[1] || '|' || b[1] || '|' || md5(a[1]) || md5(b[1]) || md5(c[1]) || length(a[1]) || strpos(b[2], ' '); end $$;
+CREATE FUNCTION
+select f();
+                                                                                f                                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"ab  ","c   "}{"ab  ","c   "}{ab,c}{x,y}{a,c}{1.3,2.0}ab|ab|187ef4436122d1cc2f40dc2b92f0eba0187ef4436122d1cc2f40dc2b92f0eba0187ef4436122d1cc2f40dc2b92f0eba020
+(1 row)
+
+create function g() returns text language plpgsql as $$ declare a char(4)[]; begin a[1] := 'ab'; a[2] := 'c'; a := a || 'dd'::char(4); return a::text || md5(a[1]) || md5(a[2]) || '[' || a[2] || ']' || pg_typeof(a) || pg_typeof(a[1]); end $$;
+CREATE FUNCTION
+select g();
+                                                       g                                                       
+---------------------------------------------------------------------------------------------------------------
+ {"ab  ","c   ","dd  "}187ef4436122d1cc2f40dc2b92f0eba04a8a08f09d37b73795649038408b5f33[c]character[]character
+(1 row)
+
+create function h(a char(4)[]) returns text language plpgsql as $$ begin return a::text || md5(a[1]) || strpos(a[2], ' ') || pg_typeof(a[1]); end $$;
+CREATE FUNCTION
+select h('{ab,c}'); select h(array['ab','c']::char(4)[]);
+                        h                         
+--------------------------------------------------
+ {ab,c}187ef4436122d1cc2f40dc2b92f0eba00character
+(1 row)
+
+                             h                             
+-----------------------------------------------------------
+ {"ab  ","c   "}187ef4436122d1cc2f40dc2b92f0eba00character
+(1 row)
+
+create function k() returns text language plpgsql as $$ declare a char(4)[]; begin a := array['ab', 'toolong']; return a::text; end $$;
+CREATE FUNCTION
+select k();
+ERROR:  value too long for type character(4)
+CONTEXT:  PL/pgSQL assignment "a := array['ab', 'toolong']"
+PL/pgSQL function k() line 1 at assignment
+create function k2() returns text language plpgsql as $$ declare a char(4)[]; begin a[1] := 'toolong'; return a::text; end $$;
+CREATE FUNCTION
+select k2();
+ERROR:  value too long for type character(4)
+CONTEXT:  PL/pgSQL assignment "a[1] := 'toolong'"
+PL/pgSQL function k2() line 1 at assignment
+drop function f, g;
+DROP FUNCTION
+create table t(a char(4)[], c char(4)); insert into t values ('{ab,c}','ab');
+CREATE TABLE
+INSERT 0 1
+select a[1] || '|', '|' || a[2], md5(a[1]), a[1] = 'ab', a[1] = 'ab '::text, a[1] = 'ab'::text, length(a[1]), upper(a[1]) || '|', substr(a[1],1) || '|', replace(a[1], ' ', '_') from t;
+ ?column? | ?column? |               md5                | ?column? | ?column? | ?column? | length | ?column? | ?column? | replace 
+----------+----------+----------------------------------+----------+----------+----------+--------+----------+----------+---------
+ ab|      | |c       | 187ef4436122d1cc2f40dc2b92f0eba0 | t        | f        | t        |      2 | AB|      | ab|      | ab
+(1 row)
+
+select (a[1:2])[1] || '|', coalesce(a[1], 'x') || '|', case when true then a[1] end || '|', (select a[1]) || '|', (select a[1] from t t2) || '|', max(a[1]) || '|', min(c) || '|', coalesce(c, 'x') || '|', nullif(c, 'x') || '|', greatest(c, c) || '|' from t group by a, c;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ ab|      | ab|      | ab|      | ab|      | ab|      | ab|      | ab|      | ab|      | ab|      | ab|
+(1 row)
+
+select x || '|', y.v || '|' from t, unnest(a) x, lateral (values (t.a[1])) y(v);
+ ?column? | ?column? 
+----------+----------
+ ab|      | ab|
+ c|       | ab|
+(2 rows)
+
+select ('ab'::char(4)) || '|', 'ab'::bpchar || '|', ('ab '::bpchar) || '|', c || c || '|' from t;
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ ab|      | ab|      | ab|      | abab|
+(1 row)
+
+create type ct as (f char(4)); select (row('ab')::ct).f || '|', (row('ab')::ct).f = 'ab'::text;
+CREATE TYPE
+ ?column? | ?column? 
+----------+----------
+ ab|      | t
+(1 row)
+
+create function fb() returns char(4) language sql as $$ select 'ab '::bpchar $$; select fb() || '|', md5(fb());
+CREATE FUNCTION
+ ?column? |               md5                
+----------+----------------------------------
+ ab|      | 187ef4436122d1cc2f40dc2b92f0eba0
+(1 row)
+
+select x || '|' from (select c from t union all select c from t) s(x);
+ ?column? 
+----------
+ ab|
+ ab|
+(2 rows)
+
+drop table t; drop type ct cascade;
+DROP TABLE
+DROP TYPE
+create type ct as (f char(4), g varchar(2), n numeric(5,1), b bit(3), h char, i char(4)[], c "char", t timestamp(0));
+CREATE TYPE
+select ('(ab,,,,,,,)'::ct).f || '|';
+ ?column? 
+----------
+ ab|
+(1 row)
+
+select row('ab','xy',1.25,B'101','q','{ab,c}','z','2020-01-01 01:02:03.6')::ct;
+                                 row                                 
+---------------------------------------------------------------------
+ ("ab  ",xy,1.3,101,q,"{""ab  "",""c   ""}",z,"2020-01-01 01:02:04")
+(1 row)
+
+select row('ab'::text,'xy'::text,1.25,B'101','q'::text,array['ab','c'],'z','2020-01-01 01:02:03.6')::ct;
+                                 row                                 
+---------------------------------------------------------------------
+ ("ab  ",xy,1.3,101,q,"{""ab  "",""c   ""}",z,"2020-01-01 01:02:04")
+(1 row)
+
+select row('abcde'::text,'xyz'::text,1.25,B'101','qq'::text,array['ab','cdefgh'],'zz','2020-01-01 01:02:03.6')::ct;
+                              row                              
+---------------------------------------------------------------
+ (abcd,xy,1.3,101,q,"{""ab  "",cdef}",z,"2020-01-01 01:02:04")
+(1 row)
+
+select row('abcde','xyz',1.25,B'101','qq','{}','zz','2020-01-01 01:02:03.6')::ct;
+                      row                       
+------------------------------------------------
+ (abcd,xy,1.3,101,q,{},z,"2020-01-01 01:02:04")
+(1 row)
+
+select (row('ab ','xy',1.25,B'101','q','{ab,c}','z','2020-01-01 01:02:03.6')::ct).f = 'ab';
+ ?column? 
+----------
+ t
+(1 row)
+
+create table t(v ct); insert into t values (row('ab','xy',1.25,B'101','q','{ab,c}','z','2020-01-01 01:02:03.6')); select * from t; select (v).f || '|', (v).i[1] || '|', md5((v).f) from t;
+CREATE TABLE
+INSERT 0 1
+                                  v                                  
+---------------------------------------------------------------------
+ ("ab  ",xy,1.3,101,q,"{""ab  "",""c   ""}",z,"2020-01-01 01:02:04")
+(1 row)
+
+ ?column? | ?column? |               md5                
+----------+----------+----------------------------------
+ ab|      | ab|      | 187ef4436122d1cc2f40dc2b92f0eba0
+(1 row)
+
+insert into t values (row('abcdef','xy',1.25,B'101','q','{ab,c}','z','2020-01-01 01:02:03.6'));
+ERROR:  value too long for type character(4)
+update t set v.f = 'x', v.i = '{q}'; select * from t;
+UPDATE 1
+                             v                              
+------------------------------------------------------------
+ ("x   ",xy,1.3,101,q,"{""q   ""}",z,"2020-01-01 01:02:04")
+(1 row)
+
+create type c2 as (a ct, x char(3)); select row(row('ab','xy',1.25,B'101','q','{ab,c}','z',null),'u')::c2;
+CREATE TYPE
+                                 row                                  
+----------------------------------------------------------------------
+ ("(""ab  "",xy,1.3,101,q,""{""""ab  """",""""c   """"}"",z,)","u  ")
+(1 row)
+
+select (row('ab',null,null,null,null,null,null,null)::ct)::text::ct;
+       row       
+-----------------
+ ("ab  ",,,,,,,)
+(1 row)
+
+select array[row('ab',null,null,null,null,null,null,null)::ct], array[row('ab',null,null,null,null,null,null,null)]::ct[];
+         array         |         array         
+-----------------------+-----------------------
+ {"(\"ab  \",,,,,,,)"} | {"(\"ab  \",,,,,,,)"}
+(1 row)
+
+drop table t; drop type ct cascade;
+DROP TABLE
+NOTICE:  drop cascades to column a of composite type c2
+DROP TYPE
+create type ct as (f char(4), g varchar(2), n numeric(5,1), b bit(3), h char, i char(4)[], c "char", t timestamp(0), iv interval(0));
+CREATE TYPE
+select (row('abcdef','xyz',1.25,B'1011','qq','{ab,cdefgh}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).f || '|';
+ ?column? 
+----------
+ abcd|
+(1 row)
+
+select (row('ab'::text,'xyz'::text,1.25,B'1011','qq'::text,'{ab,cdefgh}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).f || '|';
+ ?column? 
+----------
+ ab|
+(1 row)
+
+select (row('ab','xyz',1.25,B'1011','qq','{ab,cdefgh}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).g;
+ g  
+----
+ xy
+(1 row)
+
+select (row('ab','xyz'::text,1.25,B'1011','qq','{ab,cdefgh}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).g;
+ g  
+----
+ xy
+(1 row)
+
+select (row('ab','xy',1.25,B'101','q','{ab,cdef}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).n;
+  n  
+-----
+ 1.3
+(1 row)
+
+select (row('ab','xy',1.25,B'1011','q','{ab,cdef}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).b;
+  b  
+-----
+ 101
+(1 row)
+
+select (row('ab','xy',1.25,B'101','qq'::text,'{ab,cdef}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).h;
+ h 
+---
+ q
+(1 row)
+
+select (row('ab','xy',1.25,B'101','q',array['ab','cdefgh'],'zz','2020-01-01 01:02:03.6','1.6 s')::ct).i;
+       i       
+---------------
+ {"ab  ",cdef}
+(1 row)
+
+select (row('ab','xy',1.25,B'101','q',array['ab','cdefgh'],'zz','2020-01-01 01:02:03.6','1.6 s')::ct).c;
+ c 
+---
+ z
+(1 row)
+
+select (row('ab','xy',1.25,B'101','q',array['ab','cdefgh'],'zz','2020-01-01 01:02:03.6','1.6 s')::ct).t;
+          t          
+---------------------
+ 2020-01-01 01:02:04
+(1 row)
+
+select (row('ab','xy',1.25,B'101','q',array['ab','cdefgh'],'zz','2020-01-01 01:02:03.6','1.6 s')::ct).iv;
+    iv    
+----------
+ 00:00:02
+(1 row)
+
+select pg_typeof((row('ab','xy',1.25,B'101','q','{}','zz','2020-01-01 01:02:03.6','1.6 s')::ct).f), pg_typeof((v).f), pg_typeof((v).h), pg_typeof((v).c), octet_length((v).f), length((v).f) from (select row('ab','xy',1.25,B'101','q','{}','zz','2020-01-01 01:02:03.6','1.6 s')::ct offset 0) s(v);
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof | octet_length | length 
+-----------+-----------+-----------+-----------+--------------+--------
+ character | character | character | "char"    |            4 |      2
+(1 row)
+
