@@ -498,10 +498,14 @@ data directories of older versions (P14-22 and the like come last).
   Test: script tables/pattern_index
 - [ ] P17-183 What is left of patterns: `starts_with` and `^@` have no estimate and use no index; the operators `~>=~`, `~<~` ... do not exist;
   a regular expression that is not valid is not reported when no row is read; statistics of another collation than that of the
-  operator are used as they are;
-  with an index of a `*_pattern_ops` class PostgreSQL counts the histogram bounds without interpolation for the size of the index scan (198 rows, goopg 101; `ineq_histogram_selectivity`, operator not that of the statistics).
-- [ ] P17-184 An index-only scan of a partial index is not planned if the query names a column of the predicate only in a condition
-  that the predicate implies; a condition equal to the predicate gives a bitmap scan where PostgreSQL has an index-only scan
+  operator are used as they are.
+  Done: the index scan with a `*_pattern_ops` class or another collation than the statistics counts the bounds of the histogram
+  (198 rows, goopg had 101), and those of bytea are interpolated as bytes. Test: script tables/pattern_ops_estimate
+- [x] P17-184 (done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
+  that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
+  Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
+- [ ] P17-187 There is no index-only scan with equalities and a range on the next column (`a = 5 AND id > 1` with an index on (a, id)):
+  a bitmap or index scan is taken. For the partitions of a parameterized Append there is none of a partial index
 - [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns: the width of a scan counts all columns; a Result that returns nothing has rows=1
   (0 in PostgreSQL); a Function Scan has no alias; no Batches of Partial and Finalize HashAggregate and of grouping sets; costs of
   array_agg and `SELECT DISTINCT *`; `::text[]` of an InitPlan's varchar[] value; `Sort Key: a COLLATE "C"`; a CTE that only a

@@ -377,10 +377,27 @@ func matchedPattern(e Expr) Expr {
 
 func isPatternQual(e Expr) bool { return matchedPattern(e) != e }
 
+// indexInStatisticsOrder reports whether the index column has the operators and the
+// collation of the histogram that ANALYZE makes.
+func indexInStatisticsOrder(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, pos int) bool {
+	if hasPatternOps(idx, pos) {
+		return false
+	}
+	col, ok := tableColumnByName(tbl, idx.Columns[pos])
+	if !ok || pos >= len(idx.ColCollations) || idx.ColCollations[pos] == "" {
+		return true
+	}
+	return idx.ColCollations[pos] == tableColumnCollation(cat, tbl, &col).name
+}
+
+func hasPatternOps(idx *catalog.Index, pos int) bool {
+	return pos < len(idx.ColOpClasses) && strings.HasSuffix(idx.ColOpClasses[pos], "_pattern_ops")
+}
+
 // fitsIndex reports whether the operator class of the index column has the operator
 // and, for a condition of withPatternQuals, the collation that it needs.
 func (b *BinaryOp) fitsIndex(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, pos int) bool {
-	patternOps := pos < len(idx.ColOpClasses) && strings.HasSuffix(idx.ColOpClasses[pos], "_pattern_ops")
+	patternOps := hasPatternOps(idx, pos)
 	if b.of == nil {
 		return b.Op == parser.OpEq || !patternOps
 	}

@@ -824,6 +824,8 @@ type BinaryOp struct {
 	// the default one.
 	Collation string
 	of        *patternQual // the match with a pattern that this follows from
+	// counted: the histogram of the column is not in the order of the operator.
+	counted bool
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.

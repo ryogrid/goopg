@@ -68,6 +68,9 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		case parser.OpNe:
 			return clampProbability(1 - eqOpSelectivity(e.Left, e.Right, child) - comparedNullFraction(e.Left, e.Right, child))
 		case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+			if e.counted {
+				return countedOpSelectivity(e, child)
+			}
 			return rangeOpSelectivity(e.Op, e.Left, e.Right, child)
 		case parser.OpLike, parser.OpILike, parser.OpNotLike, parser.OpNotILike,
 			parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch:
@@ -712,6 +715,54 @@ func rangeOpSelectivityStats(op parser.OpCode, col *ColumnRef, val Expr, stats *
 // probe is get_actual_variable_range for the variable (nil when its relation
 // has no usable index), consulted when the histogram search reaches an end.
 func scalarIneqSelStats(op parser.OpCode, stats *catalog.ColumnStats, literal, typeName string, tuples float64, probe endpointProbe) (float64, bool) {
+	return ineqSelStats(op, stats, literal, typeName, func(bounds []string) float64 {
+		return histogramOpSelectivity(op, bounds, literal, typeName, histogramEqSel(stats, tuples), probe)
+	})
+}
+
+// countedOpSelectivity is rangeOpSelectivity for an operator in whose order the
+// histogram is not.
+func countedOpSelectivity(e *BinaryOp, child Node) float64 {
+	col, val, swapped, ok := normalizeColumnConstRange(e.Left, e.Right)
+	if !ok {
+		return defaultIneqSelectivity
+	}
+	op := e.Op
+	if swapped {
+		op = swapInequalityOp(op)
+	}
+	literal, ok := formatExprConstant(val)
+	if !ok {
+		return defaultIneqSelectivity
+	}
+	typeName := statTypeName(col.Type)
+	sel, ok := ineqSelStats(op, columnStatsForChild(col.Index, child), literal, typeName, func(bounds []string) float64 {
+		return countedHistogramSelectivity(op, bounds, literal, typeName)
+	})
+	if !ok {
+		return defaultIneqSelectivity
+	}
+	return sel
+}
+
+// countedHistogramSelectivity is ineq_histogram_selectivity's part for a histogram
+// that is not sorted as the operator needs it: the share of the bounds that satisfy it.
+func countedHistogramSelectivity(op parser.OpCode, bounds []string, literal, typeName string) float64 {
+	if len(bounds) < 2 {
+		return -1
+	}
+	n := 0
+	for _, b := range bounds {
+		if rangeOpMatches(op, histCmp(b, literal, typeName)) {
+			n++
+		}
+	}
+	cutoff := 0.01 / float64(len(bounds)-1)
+	return max(cutoff, min(1-cutoff, float64(n)/float64(len(bounds))))
+}
+
+// ineqSelStats is scalarineqsel with the estimate histSelectivity from the histogram.
+func ineqSelStats(op parser.OpCode, stats *catalog.ColumnStats, literal, typeName string, histSelectivity func(bounds []string) float64) (float64, bool) {
 	if stats == nil || (len(stats.Histogram) < 2 && len(stats.MCV) == 0) {
 		return 0, false
 	}
@@ -731,7 +782,7 @@ func scalarIneqSelStats(op parser.OpCode, stats *catalog.ColumnStats, literal, t
 	}
 	// scalarineqsel: the histogram's share of the non-MCV mass, or half of it
 	// when ineq_histogram_selectivity has no usable histogram (-1).
-	histSel := histogramOpSelectivity(op, stats.Histogram, literal, typeName, histogramEqSel(stats, tuples), probe)
+	histSel := histSelectivity(stats.Histogram)
 	if histSel < 0 {
 		histSel = 0.5
 	}
@@ -960,6 +1011,9 @@ func bucketFraction(lo, hi, lit, typeName string) float64 {
 		}
 		return (litN - loN) / (hiN - loN)
 	}
+	if typeName == "bytea" {
+		return byteaBucketFraction(lo, hi, lit)
+	}
 	loN, loOK := numericValue(lo, typeName)
 	hiN, hiOK := numericValue(hi, typeName)
 	litN, litOK := numericValue(lit, typeName)
@@ -974,6 +1028,38 @@ func bucketFraction(lo, hi, lit, typeName string) float64 {
 		return 1
 	}
 	return (litN - loN) / (hiN - loN)
+}
+
+// byteaBucketFraction is convert_bytea_to_scalar and the interpolation with it.
+func byteaBucketFraction(lo, hi, lit string) float64 {
+	raw := [3]string{}
+	for i, v := range [3]string{lo, hi, lit} {
+		var ok bool
+		if raw[i], ok = byteaText(v); !ok {
+			return 0.5
+		}
+	}
+	for raw[0] != "" && raw[1] != "" && raw[2] != "" && raw[0][0] == raw[1][0] && raw[0][0] == raw[2][0] {
+		raw[0], raw[1], raw[2] = raw[0][1:], raw[1][1:], raw[2][1:]
+	}
+	n := [3]float64{}
+	for i, v := range raw {
+		denom := 256.0
+		for _, b := range []byte(v[:min(len(v), 10)]) {
+			n[i] += float64(b) / denom
+			denom *= 256
+		}
+	}
+	switch loN, hiN, litN := n[0], n[1], n[2]; {
+	case hiN <= loN:
+		return 0.5
+	case litN <= loN:
+		return 0
+	case litN >= hiN:
+		return 1
+	default:
+		return (litN - loN) / (hiN - loN)
+	}
 }
 
 // rangeOpMatches reports whether `cmp(a,b) <op> 0` holds for the

@@ -132,6 +132,8 @@ type indexPathClause struct {
 	// index's leading column (M0145-0029 slice 2, pathindexrestrict.go);
 	// createIndexScanPlan lowers those onto IndexScan.LowKey/HighKey.
 	op parser.OpCode
+	// counted is that of the BinaryOp: another order than that of the statistics.
+	counted bool
 	// saop is the element list of a ScalarArrayOp index qual (`indexcol IN
 	// (…)` / `= ANY (…)`, M0145-0029 slice 4) — one btree descent per
 	// element, lowered onto IndexScan.SAOPKeys. `key` is nil and `op` is
