@@ -24,7 +24,7 @@ func QuantifiedName(x *parser.InExpr) string {
 // items of x, before any conversion; resolve resolves an expression in their place.
 func userOperatorIn(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr, resolve func(parser.Expr) (Expr, error)) (e Expr, ok bool, err error) {
 	name := QuantifiedName(x)
-	if cat == nil || x.Subquery != nil || name == "" || !catalog.UserOperatorNamed(cat, name) {
+	if cat == nil || x.PgCatalog || x.Subquery != nil || name == "" || !catalog.UserOperatorNamed(cat, name) {
 		return nil, false, nil
 	}
 	if x.Quantified || x.AllOp {

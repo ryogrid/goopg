@@ -12266,7 +12266,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(agg.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12592,7 +12592,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(win.input.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -19697,7 +19697,11 @@ func rowComparisonAsBooleanTree(x parser.Expr) (parser.Expr, error) {
 			return nil, nil
 		}
 		left, right = x.Left, x.Right
-		pair = func(l, r parser.Expr) parser.Expr { return parser.NewBinaryOp(x.Pos(), x.Op, l, r) }
+		pair = func(l, r parser.Expr) parser.Expr {
+			c := parser.NewBinaryOp(x.Pos(), x.Op, l, r)
+			c.PgCatalog = x.PgCatalog
+			return c
+		}
 	case *parser.IsDistinctFromExpr:
 		if distinct = true; !x.Negated {
 			combine = parser.OpOr
@@ -20549,7 +20553,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(ctx.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
