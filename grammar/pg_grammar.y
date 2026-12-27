@@ -2821,29 +2821,29 @@ a_expr:
 
 	/* [NOT] BETWEEN [SYMMETRIC] — gram.y :15190ff with b_expr operands;
 	   desugars via buildBetween (legacy parseBetweenTail parity). */
-	| a_expr BETWEEN b_expr AND b_expr %prec BETWEEN
+	| a_expr BETWEEN b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $3, $5, false, false)
 			}
-	| a_expr BETWEEN SYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr BETWEEN SYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $4, $6, false, true)
 			}
 	/* ASYMMETRIC is the explicit spelling of the DEFAULT, so it desugars like
 	   the bare form, not like SYMMETRIC. */
-	| a_expr BETWEEN ASYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr BETWEEN ASYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $4, $6, false, false)
 			}
-	| a_expr NOT_LA BETWEEN ASYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr NOT_LA BETWEEN ASYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $5, $7, true, false)
 			}
-	| a_expr NOT_LA BETWEEN b_expr AND b_expr %prec BETWEEN
+	| a_expr NOT_LA BETWEEN b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $4, $6, true, false)
 			}
-	| a_expr NOT_LA BETWEEN SYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr NOT_LA BETWEEN SYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $5, $7, true, true)
 			}
@@ -3318,6 +3318,30 @@ b_expr:
 	| '+' b_expr %prec UMINUS
 			{
 				$$ = NewUnaryOp($<p>1, OpUnaryPos, $2)
+			}
+	| b_expr '[' a_expr ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2)
+			}
+	| b_expr '[' a_expr ']' '.' attr_name
+			{
+				$$ = NewFieldSelect($1.Pos(), subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2), $6)
+			}
+	| b_expr '[' a_expr ':' a_expr ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, $5), $<p>2)
+			}
+	| b_expr '[' ':' a_expr ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, $4), $<p>2)
+			}
+	| b_expr '[' a_expr ':' ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, nil), $<p>2)
+			}
+	| b_expr '[' ':' ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, nil), $<p>2)
 			}
 	/* gram.y b_expr also has TYPECAST; POSITION's operands are b_expr, and
 	   strings.sql writes POSITION('x'::bytea IN ''::bytea). */
