@@ -9,18 +9,19 @@ import (
 )
 
 // overlapTrace runs a loop over keys whose bodies wait twice, unless wait is false,
-// and notes what they do.
-func overlapTrace(st *planState, keys []any, fail map[int]int, wait bool) (string, error) {
+// and notes what they do. The error is that which ends planning.
+func overlapTrace(st *planState, keys []any, fail map[int]int, wait bool) (_ string, err error) {
 	var trace []string
-	err := st.overlappedErr(keys, func(i int) error {
+	defer func() {
+		if r := recover(); r != nil {
+			err = r.(wrapperFailed).err
+		}
+	}()
+	err = st.overlappedErr(keys, func(i int) error {
 		for step := range 3 {
 			trace = append(trace, fmt.Sprintf("%d%c", i, 'a'+step))
 			if n, ok := fail[i]; ok && n == step {
-				err := fmt.Errorf("error of %d", i)
-				if st.fdwErr == nil { // noteFdwError
-					st.fdwErr = err
-				}
-				return err
+				return noteFdwError(&stmtCatalog{st: st}, fmt.Errorf("error of %d", i))
 			}
 			if wait && step < 2 && st.overlap != nil {
 				st.overlap.wait(st)
@@ -188,6 +189,31 @@ func TestDeriveTogether(t *testing.T) {
 		s := &searchCtx{clauses: &restrictInfoList{all: []*restrictInfo{c.ri}}}
 		if got := s.deriveTogether(rels, c.keys); got != c.want {
 			t.Errorf("keys %v, %+v: %v", c.keys, c.ri, got)
+		}
+	}
+}
+
+// Reached tells which relations a plain loop had come to.
+func TestOverlappedReached(t *testing.T) {
+	for _, tc := range []struct {
+		fails int
+		want  string
+	}{{-1, "0+ 1+ 2+ 3+"}, {0, "0+ 1- 2- 3-"}, {1, "0+ 1+ 2- 3-"}, {2, "0+ 1+ 2+ 3-"}, {3, "0+ 1+ 2+ 3+"}} {
+		var got []string
+		st := &planState{}
+		env := &FdwEnv{Cat: &stmtCatalog{st: st}}
+		st.overlapped([]any{1, 2, 1, 3}, func(i int) bool {
+			env.Reached(func(reached bool) {
+				got = append(got, fmt.Sprintf("%d%s", i, map[bool]string{true: "+", false: "-"}[reached]))
+			})
+			env.Wait()
+			return i != tc.fails
+		})
+		slices.Sort(got)
+		// A relation that was not begun does not ask.
+		want := slices.DeleteFunc(strings.Fields(tc.want), func(w string) bool { return !slices.Contains(got, w) && w[1] == '-' })
+		if !slices.Equal(got, want) {
+			t.Errorf("%d fails: %v, want %v", tc.fails, got, want)
 		}
 	}
 }

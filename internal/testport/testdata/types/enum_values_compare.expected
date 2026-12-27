@@ -1,0 +1,361 @@
+-- P18-118: an enum value that is a field, an element or a result compares in the order of its type, not as text
+create type mood as enum ('zz', 'mm', 'aa');
+CREATE TYPE
+create type pt as (x int, m mood, t text);
+CREATE TYPE
+create table a (id int, m mood, p pt, ms mood[]);
+CREATE TABLE
+insert into a values (1, 'zz', '(1,mm,a)', '{aa,zz}'), (2, 'mm', '(1,zz,b)', '{mm}'), (3, 'aa', '(1,mm,)', null), (4, 'mm', '(,mm,)', '{NULL}'), (5, 'zz', '(1,aa,)', '{zz,aa}'), (6, null, null, '{aa}');
+INSERT 0 6
+analyze a;
+ANALYZE
+select id from a where (p).m < m order by id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+select id from a where m > (p).m order by id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+select id from a where (p).m < 'aa' order by id;
+ id 
+----
+  1
+  2
+  3
+  4
+(4 rows)
+
+select id from a where (p).m between 'zz' and 'mm' order by id;
+ id 
+----
+  1
+  2
+  3
+  4
+(4 rows)
+
+select id from a where ms[1] < m order by id;
+ id 
+----
+(0 rows)
+
+select id from a where nullif((p).m, m) < m order by id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+select id, (p).m < m as lt, (p).m >= 'mm'::mood as ge, (p).m = m as eq, (p).m is distinct from m as ne, least((p).m, m), greatest(m, (p).m), case (p).m when m then 'same' end from a order by id;
+ id | lt | ge | eq | ne | least | greatest | case 
+----+----+----+----+----+-------+----------+------
+  1 | f  | t  | f  | t  | zz    | mm       | 
+  2 | t  | f  | f  | t  | zz    | mm       | 
+  3 | t  | t  | f  | t  | mm    | aa       | 
+  4 | f  | t  | t  | f  | mm    | mm       | same
+  5 | f  | t  | f  | t  | zz    | aa       | 
+  6 |    |    |    | f  |       |          | 
+(6 rows)
+
+select id, max(m) < 'aa' as mx, min((p).m) < 'aa' as mn from a group by id order by id;
+ id | mx | mn 
+----+----+----
+  1 | t  | t
+  2 | t  | t
+  3 | f  | t
+  4 | t  | t
+  5 | t  | f
+  6 |    | 
+(6 rows)
+
+select id, (array[m])[1] < 'aa' as el, (select ms[1]) < m as sub, coalesce(ms[1], 'zz') < m as co from a order by id;
+ id | el | sub | co 
+----+----+-----+----
+  1 | t  | f   | f
+  2 | t  | f   | f
+  3 | f  |     | t
+  4 | t  |     | t
+  5 | t  | f   | f
+  6 |    |     | 
+(6 rows)
+
+select min((p).m), max((p).m), min(ms[1]), max(ms[1]) from a;
+ min | max | min | max 
+-----+-----+-----+-----
+ zz  | aa  | zz  | aa
+(1 row)
+
+select (p).m, count(*) from a group by (p).m having (p).m > 'zz' order by (p).m;
+ m  | count 
+----+-------
+ mm |     3
+ aa |     1
+(2 rows)
+
+select id, (p).m, rank() over (order by (p).m), lag((p).m) over (order by id) < m as l from a order by id;
+ id | m  | rank | l 
+----+----+------+---
+  1 | mm |    2 | 
+  2 | zz |    1 | f
+  3 | mm |    2 | t
+  4 | mm |    2 | f
+  5 | aa |    5 | f
+  6 |    |    6 | 
+(6 rows)
+
+-- joins of each kind
+select a.id, b.id from a join a b on (a.p).m < b.m order by 1, 2;
+ id | id 
+----+----
+  1 |  3
+  2 |  2
+  2 |  3
+  2 |  4
+  3 |  3
+  4 |  3
+(6 rows)
+
+set enable_hashjoin = off;
+SET
+set enable_nestloop = off;
+SET
+select a.id, b.id from a join a b on (a.p).m = b.m order by 1, 2;
+ id | id 
+----+----
+  1 |  2
+  1 |  4
+  2 |  1
+  2 |  5
+  3 |  2
+  3 |  4
+  4 |  2
+  4 |  4
+  5 |  3
+(9 rows)
+
+select a.id, b.id, (a.p).m from a full join a b on (a.p).m = b.ms[1] order by 1, 2;
+ id | id | m  
+----+----+----
+  1 |  2 | mm
+  2 |  5 | zz
+  3 |  2 | mm
+  4 |  2 | mm
+  5 |  1 | aa
+  5 |  6 | aa
+  6 |    | 
+    |  3 | 
+    |  4 | 
+(9 rows)
+
+select a.id, b.id from (select id, (p).m as m from a offset 0) a join a b on a.m = b.m and b.m > 'zz' order by 1, 2;
+ id | id 
+----+----
+  1 |  2
+  1 |  4
+  3 |  2
+  3 |  4
+  4 |  2
+  4 |  4
+  5 |  3
+(7 rows)
+
+reset enable_hashjoin;
+RESET
+set enable_mergejoin = off;
+SET
+select a.id, b.id from a join a b on (a.p).m = b.m order by 1, 2;
+ id | id 
+----+----
+  1 |  2
+  1 |  4
+  2 |  1
+  2 |  5
+  3 |  2
+  3 |  4
+  4 |  2
+  4 |  4
+  5 |  3
+(9 rows)
+
+reset enable_mergejoin;
+RESET
+reset enable_nestloop;
+RESET
+-- indexes
+create table i as select g as id, (array['zz', 'mm', 'aa'])[g % 3 + 1]::mood as m, row(g, (array['mm', 'aa', 'zz'])[g % 3 + 1]::mood, null)::pt as p from generate_series(1, 300) g;
+SELECT 300
+create index i_m on i (m);
+CREATE INDEX
+create index i_p on i (((p).m));
+CREATE INDEX
+analyze i;
+ANALYZE
+set enable_seqscan = off;
+SET
+set enable_bitmapscan = off;
+SET
+select count(*), min(m), max(m) from i where m > 'zz';
+ count | min | max 
+-------+-----+-----
+   200 | mm  | aa
+(1 row)
+
+select count(*), min(id) from i where (p).m > 'zz';
+ count | min 
+-------+-----
+   200 |   1
+(1 row)
+
+select count(*), min(id) from i where (p).m < 'mm';
+ count | min 
+-------+-----
+   100 |   2
+(1 row)
+
+select min((p).m), max((p).m) from i;
+ min | max 
+-----+-----
+ zz  | aa
+(1 row)
+
+select count(*) from a join i on i.m < (a.p).m;
+ count 
+-------
+   500
+(1 row)
+
+select count(*) from a join i on i.m = (a.p).m where (a.p).m > 'zz';
+ count 
+-------
+   400
+(1 row)
+
+select count(*) from a join i on (i.p).m > a.ms[1];
+ count 
+-------
+   300
+(1 row)
+
+select distinct (p).m from i order by 1 desc;
+ m  
+----
+ aa
+ mm
+ zz
+(3 rows)
+
+reset enable_seqscan;
+RESET
+reset enable_bitmapscan;
+RESET
+-- sorts that do not fit in memory
+set work_mem = '64kB';
+SET
+create table s as select g as id, row(g, (array['mm', 'aa', 'zz'])[g % 3 + 1]::mood, repeat('x', 40))::pt as p from generate_series(1, 6000) g;
+SELECT 6000
+select m, min(n), max(n), count(*) from (select (p).m as m, row_number() over (order by (p).m, id) as n from s) q group by m order by m;
+ m  | min  | max  | count 
+----+------+------+-------
+ zz |    1 | 2000 |  2000
+ mm | 2001 | 4000 |  2000
+ aa | 4001 | 6000 |  2000
+(3 rows)
+
+select (p).m, count(*), count(distinct (p).x) from s group by (p).m order by (p).m;
+ m  | count | count 
+----+-------+-------
+ zz |  2000 |  2000
+ mm |  2000 |  2000
+ aa |  2000 |  2000
+(3 rows)
+
+select count(*) from (select (p).m as m, id from s order by 1, 2 offset 2000) q where m > 'zz';
+ count 
+-------
+  4000
+(1 row)
+
+reset work_mem;
+RESET
+-- partition bounds
+create table r (id int, m mood) partition by range (m);
+CREATE TABLE
+create table r1 partition of r for values from (minvalue) to ('mm');
+CREATE TABLE
+create table r2 partition of r for values from ('mm') to ('aa');
+CREATE TABLE
+create table r3 partition of r for values from ('aa') to (maxvalue);
+CREATE TABLE
+insert into r select id, (p).m from a where p is not null and (p).m is not null;
+INSERT 0 2
+insert into r select id + 10, ms[1] from a where ms[1] is not null;
+INSERT 0 4
+select tableoid::regclass, id, m from r order by id;
+ tableoid | id | m  
+----------+----+----
+ r2       |  1 | mm
+ r1       |  2 | zz
+ r3       | 11 | aa
+ r2       | 12 | mm
+ r1       | 15 | zz
+ r3       | 16 | aa
+(6 rows)
+
+select count(*) from r where m < 'aa';
+ count 
+-------
+     4
+(1 row)
+
+select r.id, a.id from r join a on r.m > (a.p).m order by 1, 2;
+ id | id 
+----+----
+  1 |  2
+ 11 |  1
+ 11 |  2
+ 11 |  3
+ 11 |  4
+ 12 |  2
+ 16 |  1
+ 16 |  2
+ 16 |  3
+ 16 |  4
+(10 rows)
+
+select r.id from r where m = (select (p).m from a where id = 5) order by 1;
+ id 
+----
+ 11
+ 16
+(2 rows)
+
+create table l (id int, m mood) partition by list (((array[m])[1]));
+CREATE TABLE
+create table l1 partition of l for values in ('zz', 'aa');
+CREATE TABLE
+create table l2 partition of l default;
+CREATE TABLE
+insert into l select id, (p).m from a;
+INSERT 0 6
+select tableoid::regclass, id, m from l order by id;
+ tableoid | id | m  
+----------+----+----
+ l2       |  1 | mm
+ l1       |  2 | zz
+ l2       |  3 | mm
+ l2       |  4 | mm
+ l1       |  5 | aa
+ l2       |  6 | 
+(6 rows)
+
+alter table a add check ((p).m >= 'zz'), add check (ms[1] <= 'aa');
+ALTER TABLE
+insert into a values (7, 'zz', '(1,zz,)', '{aa}');
+INSERT 0 1

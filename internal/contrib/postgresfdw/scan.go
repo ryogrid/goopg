@@ -93,6 +93,9 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 	if err != nil {
 		return nil, err
 	}
+	if e := conn.entry(); e != nil {
+		e.unasked = false
+	}
 	s.conn = conn
 	s.cursor.number = conn.GetCursorNumber()
 	return s, nil
