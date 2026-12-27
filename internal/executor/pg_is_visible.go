@@ -56,12 +56,12 @@ func pgObjectIsVisible(fn string, arg Datum, ctx *Context) (result Datum, handle
 		}
 		visible, exists := textSearchVisible(ctx, kind, oid)
 		return trueIfExists(visible, exists), true
-	case "pg_ts_parser_is_visible":
-		_, ok := catalog.TSParserByOID(oid)
-		return trueIfExists(true, ok), true
-	case "pg_ts_template_is_visible":
-		_, ok := catalog.TSTemplateByOID(oid)
-		return trueIfExists(true, ok), true
+	case "pg_ts_parser_is_visible", "pg_ts_template_is_visible", "pg_collation_is_visible", "pg_conversion_is_visible", "pg_opclass_is_visible", "pg_opfamily_is_visible":
+		visible, exists, err := nameIsVisible(ctx, visibleClasses[fn], oid)
+		if err != nil {
+			return NullDatum, false
+		}
+		return trueIfExists(visible, exists), true
 	case "pg_operator_is_visible":
 		// Only a temporary operator is known to be hidden.
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
@@ -373,4 +373,41 @@ func relationRowtypeForName(ctx *Context, schema, typeName string) (uint32, bool
 		return tbl.RowTypeOID - 1, true
 	}
 	return tbl.RowTypeOID, true
+}
+
+// visibleClasses are the catalogs of the objects that nameIsVisible looks at, with what
+// two objects of one name differ in, if anything.
+var visibleClasses = map[string][3]string{
+	"pg_ts_parser_is_visible":   {"pg_ts_parser", "prs"},
+	"pg_ts_template_is_visible": {"pg_ts_template", "tmpl"},
+	"pg_collation_is_visible":   {"pg_collation", "coll"},
+	"pg_conversion_is_visible":  {"pg_conversion", "con"},
+	"pg_opclass_is_visible":     {"pg_opclass", "opc", "opcmethod"},
+	"pg_opfamily_is_visible":    {"pg_opfamily", "opf", "opfmethod"},
+}
+
+// nameIsVisible tells whether the first schema of the search path that has the name of the
+// object has the object.
+func nameIsVisible(ctx *Context, class [3]string, oid uint32) (visible, exists bool, err error) {
+	same := ""
+	if class[2] != "" {
+		same = " AND o." + class[2] + " = c." + class[2]
+	}
+	rows, err := internalCatalogQuery(ctx, fmt.Sprintf(`SELECT o.oid = c.oid, n.nspname::text FROM pg_catalog.%[1]s c
+		JOIN pg_catalog.%[1]s o ON o.%[2]sname = c.%[2]sname%[3]s JOIN pg_catalog.pg_namespace n ON n.oid = o.%[2]snamespace WHERE c.oid = %[4]d`, class[0], class[1], same, oid))
+	if err != nil || len(rows) == 0 {
+		return false, false, err
+	}
+	for _, schema := range textSearchPath(ctx) {
+		own, found := false, false
+		for _, r := range rows {
+			if r[1].StringValue() == schema {
+				own, found = own || r[0].BoolValue(), true
+			}
+		}
+		if found {
+			return own, true, nil
+		}
+	}
+	return false, true, nil
 }

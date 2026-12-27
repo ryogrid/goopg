@@ -3,6 +3,7 @@ package postmaster
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -79,11 +80,48 @@ func TestConnTxBufferNotifyDedup(t *testing.T) {
 	c.bufferNotify("c", "p", 5) // exact duplicate — collapsed
 	c.bufferNotify("c", "q", 5) // different payload — kept
 	c.bufferNotify("d", "p", 5) // different channel — kept
-	out := c.takePendingNotify()
+	out, _ := c.takePendingNotify()
 	if len(out) != 3 {
 		t.Fatalf("buffered %d, want 3: %+v", len(out), out)
 	}
-	if again := c.takePendingNotify(); again != nil {
+	if again, _ := c.takePendingNotify(); again != nil {
 		t.Fatalf("take did not clear: %+v", again)
+	}
+}
+
+// TestListenTakesEffectAtCommit: LISTEN and UNLISTEN are undone with their transaction or
+// savepoint, and are refused in a transaction that is prepared.
+func TestListenTakesEffectAtCommit(t *testing.T) {
+	addr, _, stop := startCopyExecServer(t)
+	defer stop()
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+	r := extendedReader(t, conn)
+	run := func(sql string, fails bool) []libpq.Frame {
+		t.Helper()
+		f := simpleStmt(t, conn, r, sql)
+		if hasError(f) != fails {
+			t.Fatalf("%s: %+v", sql, f)
+		}
+		return f
+	}
+	heard := func(channel string) bool {
+		t.Helper()
+		return hasNotification(append(run("NOTIFY "+channel, false), drainSimple(t, conn, r)...), channel, "")
+	}
+	for _, sql := range []string{"BEGIN", "LISTEN a", "SAVEPOINT s", "LISTEN b", "ROLLBACK TO s", "LISTEN c", "UNLISTEN a", "COMMIT"} {
+		run(sql, false)
+	}
+	run("BEGIN", false)
+	run("UNLISTEN *", false)
+	run("LISTEN d", false)
+	run("ROLLBACK", false)
+	run("BEGIN", false)
+	run("LISTEN e", false)
+	run("PREPARE TRANSACTION 'p'", true)
+	for channel, want := range map[string]bool{"a": false, "b": false, "c": true, "d": false, "e": false} {
+		if got := heard(channel); got != want {
+			t.Errorf("channel %s: heard %v, want %v", channel, got, want)
+		}
 	}
 }

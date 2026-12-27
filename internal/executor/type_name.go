@@ -375,12 +375,19 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 	return t, nil
 }
 
-// pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema.
+// pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema nor a table.
 func pgTypeofOID(ctx *Context, cat catalog.Catalog, name string) uint32 {
 	if ctx != nil && ctx.Catalog != nil && strings.Contains(name, ".") {
 		if oid := functionCatalog(ctx).StoredTypeOID(name); oid != 0 {
 			return oid
 		}
 	}
-	return pgTypeofOIDForName(cat, name)
+	oid := pgTypeofOIDForName(cat, name)
+	if oid == catalog.OIDText && name != "text" && ctx != nil && ctx.Catalog != nil {
+		// The row type of a table is none of the registries there.
+		if row := functionCatalog(ctx).StoredTypeOID(name); row != 0 {
+			return row
+		}
+	}
+	return oid
 }

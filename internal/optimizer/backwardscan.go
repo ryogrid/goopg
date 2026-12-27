@@ -31,7 +31,7 @@ func SupportsBackwardScan(n Node) bool {
 	case *Values:
 		return len(x.schema) > 0 // else a Result
 	case *IndexOnlyScan, *TidScan, *CTEScan, *MaterializedCTEScan, *Materialize, *Sort,
-		*GenerateSeries, *GenerateSubscripts, *FromUnnest, *UserSrfScan, *ScalarFuncScan, *BuiltinSRFScan, *RowsFrom:
+		*GenerateSeries, *GenerateSubscripts, *FromUnnest, *UserSrfScan, *ScalarFuncScan, *RowsFrom:
 		return true
 	}
 	return false

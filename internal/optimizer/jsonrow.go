@@ -42,7 +42,7 @@ func jsonRow(e Expr) Expr {
 
 // jsonFunctionArgs prepares the arguments of the functions that make JSON of any
 // value. to_json and to_jsonb take anyelement, which an untyped literal is not.
-func jsonFunctionArgs(fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
+func jsonFunctionArgs(cat catalog.Catalog, fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
 	name := strings.TrimPrefix(strings.ToLower(fc.Name), "pg_catalog.")
 	switch name {
 	case "to_json", "row_to_json", "array_to_json":
@@ -51,6 +51,13 @@ func jsonFunctionArgs(fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr
 		fc.ReturnType = "jsonb"
 	case "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object":
 		return jsonBuildArgs(fc, name, x, resolve)
+	case "json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset":
+		if fc.RoutineOID != 0 {
+			return nil
+		}
+		var err error
+		fc.Args, err = populateRecordArgs(cat, name, fc.Args)
+		return err
 	default:
 		return nil
 	}

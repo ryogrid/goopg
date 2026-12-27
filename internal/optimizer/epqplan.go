@@ -412,7 +412,7 @@ func copiedLeaf(n Node) bool {
 		return x.Child == nil
 	case *SubqueryScan, *CTEScan, *MaterializedCTEScan, *WorkTableScan, *RecursiveUnion, *LockRows,
 		*Aggregate, *WindowAgg, *Distinct, *DistinctOn, *OrdinalityWrap, *Values,
-		*GenerateSeries, *UserSrfScan, *FromUnnest, *ScalarFuncScan, *BuiltinSRFScan:
+		*GenerateSeries, *UserSrfScan, *FromUnnest, *ScalarFuncScan:
 		return true
 	}
 	return false

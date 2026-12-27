@@ -1,0 +1,479 @@
+create type jt as (a int, b text, c int[], d numeric(5,2));
+CREATE TYPE
+create table jtab (a int default 5, b varchar(3) not null, c date);
+CREATE TABLE
+create domain dp as int check (value > 0); create type jd as (x dp, y jt);
+CREATE DOMAIN
+CREATE TYPE
+select * from json_populate_record(null::jt, '{"a":1,"b":"x","c":[1,2],"d":1.234,"e":3}');
+ a | b |   c   |  d   
+---+---+-------+------
+ 1 | x | {1,2} | 1.23
+(1 row)
+
+select * from jsonb_populate_record(null::jt, '{"a":1,"b":{"q":[1, 2]},"c":[1,2],"d":1.234}');
+ a |       b       |   c   |  d   
+---+---------------+-------+------
+ 1 | {"q": [1, 2]} | {1,2} | 1.23
+(1 row)
+
+select json_populate_record(row(7,'z',null,null)::jt, '{"b":null}');
+ json_populate_record 
+----------------------
+ (7,,,)
+(1 row)
+
+select jsonb_populate_record(row(7,'z',null,null)::jt, '{"a":"12"}');
+ jsonb_populate_record 
+-----------------------
+ (12,z,,)
+(1 row)
+
+select * from json_populate_record(null::jt, null);
+ a | b | c | d 
+---+---+---+---
+   |   |   |  
+(1 row)
+
+select * from json_populate_record(row(1,'q',null,2)::jt, null);
+ a | b | c |  d   
+---+---+---+------
+ 1 | q |   | 2.00
+(1 row)
+
+select json_populate_record(null::jt, null);
+ json_populate_record 
+----------------------
+ 
+(1 row)
+
+select (json_populate_record(null::jt, '{"a":3}')).a;
+ a 
+---
+ 3
+(1 row)
+
+select * from json_populate_record(null::record, '{"a":3}');
+ERROR:  a column definition list is required for functions returning "record"
+LINE 1: select * from json_populate_record(null::record, '{"a":3}');
+                      ^
+select * from json_populate_record(row(1,2), '{"f1":3}');
+ERROR:  a column definition list is required for functions returning "record"
+LINE 1: select * from json_populate_record(row(1,2), '{"f1":3}');
+                      ^
+select * from json_populate_record(row(1,2), '{"f1":3}') as t(p int, q int);
+ p | q 
+---+---
+ 3 | 2
+(1 row)
+
+select * from json_populate_record(1, '{"a":3}');
+ERROR:  first argument of json_populate_record must be a row type
+select * from json_populate_record(null::jt, '[1]');
+ERROR:  cannot call populate_composite on an array
+select * from json_populate_record(null::jt, '3');
+ERROR:  cannot call populate_composite on a scalar
+select * from jsonb_populate_record(null::jt, '[1]');
+ERROR:  cannot call populate_composite on an array
+select * from jsonb_populate_record(null::jt, '3');
+ERROR:  cannot call populate_composite on a scalar
+select * from json_populate_record(null::jt, '{"a":"zz"}');
+ERROR:  invalid input syntax for type integer: "zz"
+select * from json_populate_record(null::jt, '{"c":"zz"}');
+ERROR:  malformed array literal: "zz"
+DETAIL:  Array value must start with "{" or dimension information.
+select * from json_populate_record(null::jt, '{"c":{"a":1}}');
+ERROR:  expected JSON array
+HINT:  See the value of key "c".
+select * from json_populate_record(null::jt, '{"c":[[1,2],[3,4]]}');
+ a | b |       c       | d 
+---+---+---------------+---
+   |   | {{1,2},{3,4}} |  
+(1 row)
+
+select * from json_populate_record(null::jt, '{"c":[[1,2],[3]]}');
+ERROR:  malformed JSON array
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+select * from json_populate_record(null::jt, '{"c":[[1,2],3]}');
+ERROR:  expected JSON array
+HINT:  See the array element [1] of key "c".
+select * from json_populate_record(null::jd, '{"x":0}');
+ERROR:  value for domain dp violates check constraint "dp_check"
+select * from json_populate_record(null::jd, '{"x":4,"y":{"a":9,"c":[7]}}');
+ x |     y     
+---+-----------
+ 4 | (9,,{7},)
+(1 row)
+
+select * from json_populate_record(null::jd, '{"x":4,"y":"(1,b,{2},3)"}');
+ x |       y        
+---+----------------
+ 4 | (1,b,{2},3.00)
+(1 row)
+
+select * from json_populate_record(null::jd, '{"x":4,"y":[1]}');
+ERROR:  cannot call populate_composite on an array
+select * from json_populate_record(null::jd, '{}');
+ x | y 
+---+---
+   | 
+(1 row)
+
+select * from jsonb_populate_record(null::jtab, '{"b":"abcdef","c":"2020-02-03"}');
+ERROR:  value too long for type character varying(3)
+select * from jsonb_populate_record(null::jtab, '{"b":"abc","c":"2020-02-03"}');
+ a |  b  |     c      
+---+-----+------------
+   | abc | 2020-02-03
+(1 row)
+
+insert into jtab values (1, 'a', '2020-01-01'), (2, 'b', null);
+INSERT 0 2
+select r.* from jtab, jsonb_populate_record(jtab, '{"a": 99}') r order by r.b;
+ a  | b |     c      
+----+---+------------
+ 99 | a | 2020-01-01
+ 99 | b | 
+(2 rows)
+
+select r.* from jtab, jsonb_populate_record(null::jtab, to_jsonb(jtab)) r order by r.a;
+ a | b |     c      
+---+---+------------
+ 1 | a | 2020-01-01
+ 2 | b | 
+(2 rows)
+
+select * from json_populate_recordset(null::jt, '[{"a":1,"b":"x"},{"b":"y","c":[3]},{}]');
+ a | b |  c  | d 
+---+---+-----+---
+ 1 | x |     |  
+   | y | {3} |  
+   |   |     |  
+(3 rows)
+
+select * from jsonb_populate_recordset(null::jt, '[{"a":1,"b":"x"},{"b":"y","c":[3]}]');
+ a | b |  c  | d 
+---+---+-----+---
+ 1 | x |     |  
+   | y | {3} |  
+(2 rows)
+
+select * from jsonb_populate_recordset(row(8,'def',null,null)::jt, '[{"a":1,"b":"x"},{"b":"y","c":[3]}]');
+ a | b |  c  | d 
+---+---+-----+---
+ 1 | x |     |  
+ 8 | y | {3} |  
+(2 rows)
+
+select json_populate_recordset(row(8,'def',null,null)::jt, '[{"a":1},{"b":"y"}]');
+ json_populate_recordset 
+-------------------------
+ (1,def,,)
+ (8,y,,)
+(2 rows)
+
+select jsonb_populate_recordset(null::jt, '[{"a":1},{"b":"y"}]');
+ jsonb_populate_recordset 
+--------------------------
+ (1,,,)
+ (,y,,)
+(2 rows)
+
+select * from json_populate_recordset(null::jt, null);
+ a | b | c | d 
+---+---+---+---
+(0 rows)
+
+select * from json_populate_recordset(null::jt, '{"a":1}');
+ERROR:  cannot call json_populate_recordset on an object
+select * from json_populate_recordset(null::jt, '[1]');
+ERROR:  argument of json_populate_recordset must be an array of objects
+select * from jsonb_populate_recordset(null::jt, '{"a":1}');
+ERROR:  cannot call jsonb_populate_recordset on a non-array
+select * from jsonb_populate_recordset(null::jt, '[1]');
+ERROR:  argument of jsonb_populate_recordset must be an array of objects
+select * from json_populate_recordset(null::record, '[{"a":1}]') as t(a int, b text);
+ a | b 
+---+---
+ 1 | 
+(1 row)
+
+select * from json_populate_recordset(row(1,2), '[{"f1":0},{"f2":5}]') as t(f1 int, f2 int);
+ f1 | f2 
+----+----
+  0 |  2
+  1 |  5
+(2 rows)
+
+select * from json_populate_recordset(null::jt, '[{"a":1}]') as x(p, q) where p = 1;
+ p | q | c | d 
+---+---+---+---
+ 1 |   |   |  
+(1 row)
+
+select * from json_to_record('{"a":1,"b":"foo","c":[1,2],"d":{"a":5}}') as x(a int, b text, c int[], d jt);
+ a |  b  |   c   |   d    
+---+-----+-------+--------
+ 1 | foo | {1,2} | (5,,,)
+(1 row)
+
+select * from jsonb_to_record('{"a":1,"b":"foo","c":"bar"}') as x(a int, b text, d text);
+ a |  b  | d 
+---+-----+---
+ 1 | foo | 
+(1 row)
+
+select * from json_to_record('{"a":1}');
+ERROR:  a column definition list is required for functions returning "record"
+LINE 1: select * from json_to_record('{"a":1}');
+                      ^
+select * from json_to_record('[1]') as x(a int);
+ERROR:  cannot call populate_composite on an array
+select * from json_to_record(null) as x(a int);
+ a 
+---
+  
+(1 row)
+
+select * from json_to_recordset('[{"a":1,"b":"foo"},{"a":"2","c":"bar"}]') as x(a int, b text);
+ a |  b  
+---+-----
+ 1 | foo
+ 2 | 
+(2 rows)
+
+select * from jsonb_to_recordset('[{"a":1,"b":"foo"},{"a":"2","c":"bar"}]') as x(a int, b text);
+ a |  b  
+---+-----
+ 1 | foo
+ 2 | 
+(2 rows)
+
+select * from json_to_recordset('{"a":1}') as x(a int);
+ERROR:  cannot call json_to_recordset on an object
+select * from json_to_recordset('[{"a":1,"A":2,"a":3}]') as x("A" text, a text);
+ A | a 
+---+---
+ 2 | 3
+(1 row)
+
+select * from json_to_recordset('[{"a":true,"b":null}]') as x(a bool, b json);
+ a | b 
+---+---
+ t | 
+(1 row)
+
+select * from json_to_record('{"a":" x\u0041y"}') as x(a char(5));
+   a   
+-------
+  xAy 
+(1 row)
+
+select json_to_record('{"a":1}');
+ERROR:  could not determine row type for result of json_to_record
+HINT:  Provide a non-null record argument, or call the function in the FROM clause using a column definition list.
+select * from json_populate_record(null::jtab, '{"b":"q"}') with ordinality;
+ a | b | c | ordinality 
+---+---+---+------------
+   | q |   |          1
+(1 row)
+
+select t.*, x.* from (values (1, '{"a":4}'::json), (2, '{"a":5}')) t(i, j), json_to_record(t.j) as x(a int, b text);
+ i |    j    | a | b 
+---+---------+---+---
+ 1 | {"a":4} | 4 | 
+ 2 | {"a":5} | 5 | 
+(2 rows)
+
+create type mood as enum ('sad', 'ok', 'happy');
+CREATE TYPE
+select * from json_populate_recordset(null::jt, '[{"a":2},{"a":1}]') order by a;
+ a | b | c | d 
+---+---+---+---
+ 1 |   |   |  
+ 2 |   |   |  
+(2 rows)
+
+select * from json_to_recordset('[{"m":"happy"},{"m":"ok"},{"m":"sad"}]') as x(m mood) order by m;
+   m   
+-------
+ sad
+ ok
+ happy
+(3 rows)
+
+select * from json_to_recordset('[{"m":"bad"}]') as x(m mood);
+ERROR:  invalid input value for enum mood: "bad"
+create function idt(anyelement) returns setof anyelement language sql as 'select $1';
+CREATE FUNCTION
+select r.* from jtab, idt(jtab) r order by r.b;
+ a | b |     c      
+---+---+------------
+ 1 | a | 2020-01-01
+ 2 | b | 
+(2 rows)
+
+create view jv as select r.b, r.a from jtab j, json_populate_recordset(j, '[{"a":3},{"a":4}]') r;
+CREATE VIEW
+select * from jv order by a, b;
+ b | a 
+---+---
+ a | 3
+ b | 3
+ a | 4
+ b | 4
+(4 rows)
+
+select * from json_to_record('{"c":"zz"}') as x(c int[]);
+ERROR:  malformed array literal: "zz"
+DETAIL:  Array value must start with "{" or dimension information.
+select json_populate_record(row(1,2), '{"f2":9}'), json_populate_record(row(1,2), '{}');
+ json_populate_record | json_populate_record 
+----------------------+----------------------
+ (1,9)                | (1,2)
+(1 row)
+
+select json_populate_recordset(row(1,2), '[{"f2":9},{"f1":0}]');
+ json_populate_recordset 
+-------------------------
+ (1,9)
+ (0,2)
+(2 rows)
+
+select json_populate_record(null::record, '{"f2":9}');
+ERROR:  could not determine row type for result of json_populate_record
+HINT:  Provide a non-null record argument, or call the function in the FROM clause using a column definition list.
+select count(*) from jtab where (jsonb_populate_record(jtab, '{"a":2}')).a = 2;
+ count 
+-------
+     2
+(1 row)
+
+select (jsonb_populate_recordset(null::jt, '[{"a":1,"b":"q"},{"a":2}]')).*;
+ a | b | c | d 
+---+---+---+---
+ 1 | q |   |  
+ 2 |   |   |  
+(2 rows)
+
+select (json_populate_recordset(null::jt, '[{"a":1,"b":"q"},{"a":2}]')).a + 1;
+ ?column? 
+----------
+        2
+        3
+(2 rows)
+
+select json_populate_record(null::jd, '{"x":0}');
+ERROR:  value for domain dp violates check constraint "dp_check"
+select json_populate_record(row(4,row(1,'b',null,2))::jd, '{"y":{"a":9}}');
+ json_populate_record 
+----------------------
+ (4,"(9,b,,2.00)")
+(1 row)
+
+select json_populate_record(null, '{}');
+ERROR:  could not determine polymorphic type because input has type unknown
+select json_populate_record(null::jt);
+ERROR:  function json_populate_record(jt) does not exist
+LINE 1: select json_populate_record(null::jt);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select json_populate_record(base => null::jt, from_json => '{"a":5}');
+ json_populate_record 
+----------------------
+ (5,,,)
+(1 row)
+
+select * from json_populate_record(null::jt, '{"a":5}', true);
+ a | b | c | d 
+---+---+---+---
+ 5 |   |   |  
+(1 row)
+
+select pg_typeof(json_populate_record(null::jt, '{}')), pg_typeof(jsonb_populate_record(null::jtab, '{"b":"x"}'));
+ pg_typeof | pg_typeof 
+-----------+-----------
+ jt        | jtab
+(1 row)
+
+select * from json_populate_record(null::jt, '{"a":1}') as (a int);
+ERROR:  a column definition list is redundant for a function returning a named composite type
+LINE 1: ...* from json_populate_record(null::jt, '{"a":1}') as (a int);
+                                                                ^
+create table fromj as select * from json_populate_record(null::jtab, '{"b":"x"}');
+SELECT 1
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'fromj'::regclass and attnum > 0;
+ attname |     format_type      
+---------+----------------------
+ a       | integer
+ b       | character varying(3)
+ c       | date
+(3 rows)
+
+insert into jtab select * from json_populate_recordset(null::jtab, '[{"a":7,"b":"n"},{"a":8,"b":"m"}]') returning *;
+ a | b | c 
+---+---+---
+ 7 | n | 
+ 8 | m | 
+(2 rows)
+
+INSERT 0 2
+prepare pj(json) as select * from json_populate_record(null::jt, $1);
+PREPARE
+execute pj('{"a":1}'); execute pj('{"b":"two"}');
+ a | b | c | d 
+---+---+---+---
+ 1 |   |   |  
+(1 row)
+
+ a |  b  | c | d 
+---+-----+---+---
+   | two |   |  
+(1 row)
+
+explain (verbose, costs off) select * from json_populate_recordset(null::jt, '[]') r;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Function Scan on pg_catalog.json_populate_recordset r
+   Output: a, b, c, d
+   Function Call: json_populate_recordset(NULL::jt, '[]'::json, false)
+(3 rows)
+
+explain select * from json_populate_record(null::jt, '{}');
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Function Scan on json_populate_record  (cost=0.00..0.01 rows=1 width=80)
+(1 row)
+
+do $$ declare r jt; begin r := json_populate_record(null::jt, '{"a":11,"c":[1]}'); raise notice '% %', r, r.a; select * into r from jsonb_populate_record(r, '{"b":"z"}'); raise notice '%', r; end $$;
+NOTICE:  (11,,{1},) 11
+NOTICE:  (11,z,{1},)
+DO
+create type fool as (n text, m mood); select * from json_populate_recordset(null::fool, '[{"n":"a","m":"happy"},{"n":"b","m":"sad"}]') order by m;
+CREATE TYPE
+ n |   m   
+---+-------
+ b | sad
+ a | happy
+(2 rows)
+
+select (r).m < 'ok', r from json_populate_recordset(null::fool, '[{"n":"a","m":"happy"},{"n":"b","m":"sad"}]') r;
+ ?column? |     r     
+----------+-----------
+ f        | (a,happy)
+ t        | (b,sad)
+(2 rows)
+
+select * from rows from (json_populate_record(null::jt, '{"a":1}'), generate_series(1, 2)) as t(p, q);
+ p | q | c | d | generate_series 
+---+---+---+---+-----------------
+ 1 |   |   |   |               1
+   |   |   |   |               2
+(2 rows)
+
+select pg_typeof(null::jtab), pg_typeof(idt(null::jtab));
+ pg_typeof | pg_typeof 
+-----------+-----------
+ jtab      | jtab
+(1 row)
+
