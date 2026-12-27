@@ -8537,7 +8537,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, err
 			}
 		}
-		regexpMatchesCols[k] = RegexpMatchesCol{ColIdx: e.colIdx, StringExpr: strResolved, PatternExpr: patResolved, FlagsExpr: flagsResolved}
+		coll, err := ctx.inputCollation(e.stringExpr, e.patternExpr)
+		if err != nil {
+			return nil, err
+		}
+		regexpMatchesCols[k] = RegexpMatchesCol{ColIdx: e.colIdx, StringExpr: strResolved, PatternExpr: patResolved, FlagsExpr: flagsResolved, Collation: coll}
 	}
 
 	// Resolve user SETOF function args against ctx. M0097-0020.
@@ -8557,7 +8561,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				continue
 			}
 			if strings.EqualFold(sl.srfNode.Name, "regexp_matches") {
-				rc := RegexpMatchesCol{ColIdx: sl.slotIdx, StringExpr: sl.srfNode.Args[0], PatternExpr: sl.srfNode.Args[1], Wrapped: true}
+				rc := RegexpMatchesCol{ColIdx: sl.slotIdx, StringExpr: sl.srfNode.Args[0], PatternExpr: sl.srfNode.Args[1], Collation: sl.srfNode.Collation, Wrapped: true}
 				if len(sl.srfNode.Args) == 3 {
 					rc.FlagsExpr = sl.srfNode.Args[2]
 				}
@@ -9308,7 +9312,11 @@ func planFromRegexpMatches(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	colType := catalog.Type{Name: "text[]"}
 	tbl := &catalog.Table{Name: alias, Columns: []catalog.Column{{Name: colName, Type: colType, Ordinal: 0}}}
 	schema := Schema{SchemaColumn{Name: colName, Type: colType, SourceTableIdx: sourceIdx}}
-	node := &FromRegexpMatches{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, schema: schema}
+	coll, err := ctx.inputCollation(tf.Args[:2]...)
+	if err != nil {
+		return nil, rangeBinding{}, err
+	}
+	node := &FromRegexpMatches{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, Collation: coll, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	if tf.WithOrdinality {
 		node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
@@ -9411,7 +9419,11 @@ func planFromRegexpSplitToTable(rv parser.RangeVar, cat catalog.Catalog, sourceI
 	colType := catalog.Type{Name: "text"}
 	tbl := &catalog.Table{Name: alias, Columns: []catalog.Column{{Name: colName, Type: colType, Ordinal: 0}}}
 	schema := Schema{SchemaColumn{Name: colName, Type: colType, SourceTableIdx: sourceIdx}}
-	node := &FromRegexpSplitToTable{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, schema: schema}
+	coll, err := ctx.inputCollation(tf.Args[:2]...)
+	if err != nil {
+		return nil, rangeBinding{}, err
+	}
+	node := &FromRegexpSplitToTable{pos: tf.Pos(), StringExpr: stringExpr, PatternExpr: patternExpr, FlagsExpr: flagsExpr, Collation: coll, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	if tf.WithOrdinality {
 		node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
@@ -12311,7 +12323,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 			node.ResultType = exprType(node).Name
 		}
-		return node, nil
+		return node, agg.input.collateOperator(node, x.Left, x.Right)
 	case *parser.UnaryOp:
 		op, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -12448,7 +12460,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
-		return fc, nil
+		return fc, agg.input.collateCall(fc, x)
 	case *parser.ArraySubscriptExpr:
 		return subscriptExpr(x, agg.cat, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) })
 	case *parser.ArrayConstructorExpr:
@@ -12634,7 +12646,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 			node.ResultType = exprType(node).Name
 		}
-		return node, nil
+		return node, win.input.collateOperator(node, x.Left, x.Right)
 	case *parser.UnaryOp:
 		op, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12742,7 +12754,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
-		return fc, nil
+		return fc, win.input.collateCall(fc, x)
 	case *parser.InExpr:
 		if cmp, ok := oneElementInAsComparison(x); ok {
 			return resolveExprAfterWindow(cmp, win)
@@ -12765,6 +12777,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
+		if err := win.input.collateList(out, x); err != nil {
 			return nil, err
 		}
 		return coerceInList(out), nil
@@ -12921,6 +12936,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	}
 	spliceCastArray(x, out)
 	if err := coerceListLiterals(agg.cat, out); err != nil {
+		return nil, err
+	}
+	if err := agg.input.collateList(out, x); err != nil {
 		return nil, err
 	}
 	return coerceInList(out), nil
@@ -19513,6 +19531,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 				return nil, err
 			}
 		}
+		if err := ctx.collateList(out, x); err != nil {
+			return nil, err
+		}
 		return coerceInList(out), nil
 	}
 	return out, nil
@@ -20604,7 +20625,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := NewArithmetic(x.Op, l, r)
 		node.pos = x.Pos()
-		return node, nil
+		return node, ctx.collateOperator(node, x.Left, x.Right)
 	case *parser.UnaryOp:
 		op, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -20759,7 +20780,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
-		return fc, nil
+		return fc, ctx.collateCall(fc, x)
 	case *parser.StarExpr:
 		// Unqualified * is not valid in expression context. A qualified t.* is a
 		// whole-row variable reference (e.g. `WHERE i.* != excluded.*`) — expand
@@ -21644,6 +21665,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Left:       remapColumnRefsToSchema(x.Left, oldSchema, newIndex),
 			Right:      remapColumnRefsToSchema(x.Right, oldSchema, newIndex),
 			ResultType: x.ResultType,
+			Collation:  x.Collation,
 		}
 	case *CastExpr:
 		return x.withOperand(remapColumnRefsToSchema(x.Operand, oldSchema, newIndex))
@@ -21666,6 +21688,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Negated:     x.Negated,
 			NotEqualAny: x.NotEqualAny,
 			AnyOp:       x.AnyOp,
+			Collation:   x.Collation,
 			AllOp:       x.AllOp,
 			Plan:        x.Plan,
 			// Subquery: a remap copies the SAME sublink, so the retained
@@ -21903,6 +21926,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Left:       shiftColumnRefsBy(x.Left, delta),
 			Right:      shiftColumnRefsBy(x.Right, delta),
 			ResultType: x.ResultType,
+			Collation:  x.Collation,
 		}
 	case *CastExpr:
 		return x.withOperand(shiftColumnRefsBy(x.Operand, delta))
@@ -21938,6 +21962,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Negated:     x.Negated,
 			NotEqualAny: x.NotEqualAny,
 			AnyOp:       x.AnyOp,
+			Collation:   x.Collation,
 			AllOp:       x.AllOp,
 			Plan:        x.Plan,
 			// Subquery: a remap copies the SAME sublink, so the retained

@@ -356,6 +356,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	"expr_result_type.go:ExprResultType": failClosedTypeResolver,
 	// The other types descend by exprChildSlots, and an unknown one has no known collation.
 	"outercollation.go:defaultCollationExpr": failClosedTypeResolver,
+	"inputcollation.go:treeCollation":        failClosedTypeResolver,
 
 	"planner.go:exprSideUnder":                   nonRecursiveClassifier,
 	"planner.go:exprType":                        walkerPending, // 22 of 32 arms

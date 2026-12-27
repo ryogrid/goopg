@@ -835,7 +835,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			// bits 8 and 16.
 			result, err = evalConcat(left, right, x.Pos(), ctx, mode)
 		} else {
-			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
+			result, err = evalBinaryCollated(x.Op, left, right, x.Pos(), ctx, x.Collation)
 		}
 		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
 			result = jsonbScalarElement(x.Op, left, right)
@@ -1330,6 +1330,11 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 // SQL three-valued logic: NULL operand on most operators yields NULL;
 // AND/OR follow Kleene's rules.
 func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Datum, error) {
+	return evalBinaryCollated(op, left, right, pos, ctx, "")
+}
+
+// evalBinaryCollated is evalBinary with the input collation of a pattern match.
+func evalBinaryCollated(op parser.OpCode, left, right Datum, pos int, ctx *Context, collation string) (Datum, error) {
 	if op.IsBoolean() {
 		switch op {
 		case parser.OpAnd:
@@ -1561,7 +1566,11 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 			// bytea LIKE matches bytes, not characters (bytealike).
 			matched = matchSQLLikeBytes(ls, rs)
 		case op == parser.OpILike || op == parser.OpNotILike:
-			matched = matchSQLLike(strings.ToLower(ls), strings.ToLower(rs))
+			fold, err := lowerOf(collation, "ILIKE")
+			if err != nil {
+				return Datum{}, err
+			}
+			matched = matchSQLLike(fold(ls), fold(rs))
 		default:
 			matched = matchSQLLike(ls, rs)
 		}
@@ -1580,7 +1589,7 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		if op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch {
 			flags |= regex.ICase
 		}
-		matched, err := regexMatches(ctx, rs, ls, flags)
+		matched, err := regexMatches(ctx, collation, rs, ls, flags)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -9314,7 +9323,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9338,7 +9347,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -14387,8 +14396,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToUpper(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := upperOf(x.Collation, "upper() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "lower":
 		if len(x.Args) == 1 {
@@ -14402,8 +14414,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToLower(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := lowerOf(x.Collation, "lower() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "initcap":
 		if len(x.Args) == 1 {
@@ -14411,8 +14426,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
-			return NewStringDatum(initCap(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			out, err := initCap(x.Collation, bpcharArgAsText(x.Args[0], s.StringValue()))
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(out), nil
 		}
 	case "btrim":
 		// btrim(text [, chars]) — trim chars from both ends
@@ -17484,22 +17502,6 @@ func currtid2TIDCheck(relname string, tbl *catalog.Table, block uint32, offset u
 	return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 }
 
-// initCap returns s with the first letter of each word capitalized. M0097-0005.
-func initCap(s string) string {
-	words := strings.Fields(s)
-	for i, w := range words {
-		runes := []rune(w)
-		if len(runes) > 0 {
-			runes[0] = unicode.ToUpper(runes[0])
-			for j := 1; j < len(runes); j++ {
-				runes[j] = unicode.ToLower(runes[j])
-			}
-			words[i] = string(runes)
-		}
-	}
-	return strings.Join(words, " ")
-}
-
 // padLeft left-pads s to length n using the fill string. M0097-0005.
 // PG clamps a negative target length to 0 before any buffer sizing
 // (postgres/src/backend/utils/adt/varlena.c text_lpad), returning ''.
@@ -17854,7 +17856,7 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 					return NullDatum, err
 				}
 			}
-			return regexSubstring(ctx, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
+			return regexSubstring(ctx, x.Collation, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr second argument must be integer"}
 	}

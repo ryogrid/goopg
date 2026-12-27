@@ -343,6 +343,8 @@ type InExpr struct {
 	// given operator. Used for non-equality ANY/ALL predicates such as
 	// `col ~ ANY(ARRAY[...])` or `col < ALL(SELECT ...)`.
 	AnyOp parser.OpCode
+	// Collation is that of a pattern match, as in BinaryOp.
+	Collation string
 	// AllOp selects ALL (AND) instead of ANY/SOME (OR) semantics when AnyOp
 	// is set. M0122-0004.
 	AllOp           bool
@@ -818,6 +820,9 @@ type BinaryOp struct {
 	// NoMerge and NoHash are set for a user-defined "=" that is not
 	// mergejoinable or not hashjoinable (joinableEqualities).
 	NoMerge, NoHash bool
+	// Collation is the input collation of a pattern match (inputCollation), "" for
+	// the default one.
+	Collation string
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.
@@ -1026,6 +1031,9 @@ type FuncCall struct {
 	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
+	// Collation is the input collation of a function that maps case or matches a
+	// regular expression, "" for the default one.
+	Collation string
 }
 
 // CastForm is how a cast that calls a function is written.
@@ -3177,6 +3185,7 @@ type RegexpMatchesCol struct {
 	StringExpr  Expr // the subject string argument
 	PatternExpr Expr // the regex pattern argument
 	FlagsExpr   Expr // optional flags argument; nil when not given
+	Collation   string // as in FuncCall
 	// Wrapped: see SrfCol.Wrapped. M0149-0001h1a78.
 	Wrapped bool
 }
@@ -3404,6 +3413,7 @@ type FromRegexpMatches struct {
 	StringExpr  Expr
 	PatternExpr Expr
 	FlagsExpr   Expr // nil when not given
+	Collation   string // as in FuncCall
 	schema      Schema
 }
 
@@ -3423,6 +3433,7 @@ type FromRegexpSplitToTable struct {
 	StringExpr  Expr
 	PatternExpr Expr
 	FlagsExpr   Expr // nil when not given
+	Collation   string // as in FuncCall
 	schema      Schema
 }
 

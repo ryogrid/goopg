@@ -32,7 +32,9 @@ var classNames = [numCClasses]string{
 // Ctype says to which classes a character belongs and what its other case is:
 // the part of a collation that a regular expression sees (regc_pg_locale.c).
 type Ctype struct {
-	c     bool // ASCII only
+	c       bool // ASCII only
+	builtin bool // the functions of unicode_category.c
+	full    bool // not their POSIX compatible variant
 	cache [numCClasses]struct {
 		once sync.Once
 		cv   *cvec
@@ -48,23 +50,38 @@ var (
 	// punctuation, no-break spaces are no spaces. It goes with upper() and
 	// lower(), which map the case of all of Unicode.
 	CtypeUnicode = &Ctype{}
+	// CtypeBuiltin is that of the built-in collation pg_c_utf8, and
+	// CtypeBuiltinFull that of pg_unicode_fast.
+	CtypeBuiltin     = &Ctype{builtin: true}
+	CtypeBuiltinFull = &Ctype{builtin: true, full: true}
 )
 
-func (l *Ctype) isdigit(c chr) bool { return c >= '0' && c <= '9' }
+func (l *Ctype) isdigit(c chr) bool {
+	return c >= '0' && c <= '9' || l.full && unicode.Is(unicode.Nd, c)
+}
 
 func (l *Ctype) isalpha(c chr) bool {
 	if c < 0x80 {
 		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 	}
+	if l.builtin {
+		return unicode.In(c, unicode.L, unicode.Nl, unicode.Other_Alphabetic)
+	}
 	return !l.c && (unicode.In(c, unicode.L, unicode.Nd, unicode.Nl) || unicode.Is(unicode.Other_Alphabetic, c))
 }
 
 func (l *Ctype) isalnum(c chr) bool { return l.isdigit(c) || l.isalpha(c) }
+// IsAlnum reports whether c is a letter or digit.
+func (l *Ctype) IsAlnum(c rune) bool { return l.isalnum(c) }
+
 func (l *Ctype) isword(c chr) bool  { return c == '_' || l.isalnum(c) }
 
 func (l *Ctype) isupper(c chr) bool {
 	if c < 0x80 {
 		return c >= 'A' && c <= 'Z'
+	}
+	if l.builtin {
+		return unicode.In(c, unicode.Lu, unicode.Other_Uppercase)
 	}
 	return !l.c && (unicode.In(c, unicode.Lu, unicode.Lt) || unicode.Is(unicode.Other_Uppercase, c))
 }
@@ -72,6 +89,9 @@ func (l *Ctype) isupper(c chr) bool {
 func (l *Ctype) islower(c chr) bool {
 	if c < 0x80 {
 		return c >= 'a' && c <= 'z'
+	}
+	if l.builtin {
+		return unicode.In(c, unicode.Ll, unicode.Other_Lowercase)
 	}
 	return !l.c && (unicode.Is(unicode.Ll, c) || unicode.Is(unicode.Other_Lowercase, c) ||
 		unicode.Is(unicode.Lt, c) && unicode.ToUpper(c) != c)
@@ -81,7 +101,7 @@ func (l *Ctype) isspace(c chr) bool {
 	if c < 0x80 {
 		return c == ' ' || c >= '\t' && c <= '\r'
 	}
-	return !l.c && unicode.Is(unicode.White_Space, c) && !noBreak(c)
+	return !l.c && unicode.Is(unicode.White_Space, c) && (l.builtin || !noBreak(c))
 }
 
 func noBreak(c chr) bool { return c == 0x85 || c == 0xa0 || c == 0x2007 || c == 0x202f }
@@ -90,6 +110,9 @@ func (l *Ctype) isgraph(c chr) bool {
 	if c < 0x80 {
 		return c > ' ' && c < 0x7f
 	}
+	if l.builtin {
+		return isAssigned(c) && !unicode.In(c, unicode.Cc, unicode.Cs) && !l.isspace(c)
+	}
 	return l.isprint(c) && !l.isspace(c)
 }
 
@@ -97,10 +120,26 @@ func (l *Ctype) isprint(c chr) bool {
 	if c < 0x80 {
 		return c >= ' ' && c < 0x7f
 	}
+	if l.builtin {
+		return l.isgraph(c) || unicode.Is(unicode.Zs, c)
+	}
 	return !l.c && unicode.In(c, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Zs, unicode.Cf, unicode.Co)
 }
 
-func (l *Ctype) ispunct(c chr) bool { return l.isgraph(c) && !l.isalnum(c) }
+// isAssigned reports whether c is a character of Unicode.
+func isAssigned(c chr) bool {
+	return unicode.In(c, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.C)
+}
+
+func (l *Ctype) ispunct(c chr) bool {
+	switch {
+	case l.full:
+		return unicode.Is(unicode.P, c)
+	case l.builtin:
+		return !l.isalpha(c) && unicode.In(c, unicode.P, unicode.S)
+	}
+	return l.isgraph(c) && !l.isalnum(c)
+}
 
 func (l *Ctype) toupper(c chr) chr {
 	if c < 0x80 {

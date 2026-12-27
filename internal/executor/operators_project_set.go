@@ -216,7 +216,7 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 		arrD := NullDatum
 		var err error
 		if split, ok := uc.ArrExpr.(*optimizer.FuncCall); ok && uc.FuncName == "regexp_split_to_table" {
-			vals, err = evalRegexpSplitToTable(childRow, ctx, split.Args)
+			vals, err = evalRegexpSplitToTable(childRow, ctx, split.Collation, split.Args)
 		} else {
 			arrD, err = evalExpr(uc.ArrExpr, childRow, ctx)
 		}
@@ -258,7 +258,7 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 	}
 	regexpMatchesResults := make([]regexpMatchesResult, len(o.plan.RegexpMatchesCols))
 	for k, rc := range o.plan.RegexpMatchesCols {
-		vals, rmErr := evalRegexpMatchesSRF(childRow, ctx, []optimizer.Expr{rc.StringExpr, rc.PatternExpr, rc.FlagsExpr})
+		vals, rmErr := evalRegexpMatchesSRF(childRow, ctx, rc.Collation, []optimizer.Expr{rc.StringExpr, rc.PatternExpr, rc.FlagsExpr})
 		if rmErr != nil {
 			return nil, rmErr
 		}
