@@ -20,21 +20,6 @@ func indeterminateCollation(what string) error {
 		Hint: "Use the COLLATE clause to set the collation explicitly."}
 }
 
-// regexCtype is pg_set_regex_collation.
-func regexCtype(collation string) (*regex.Ctype, error) {
-	switch collation {
-	case optimizer.IndeterminateCollation:
-		return nil, indeterminateCollation("regular expression")
-	case "C":
-		return regex.CtypeC, nil
-	case "pg_c_utf8":
-		return regex.CtypeBuiltin, nil
-	case "pg_unicode_fast":
-		return regex.CtypeBuiltinFull, nil
-	}
-	return regex.CtypeUnicode, nil
-}
-
 // lowerOf is the mapping of str_tolower; what names its caller in an error.
 func lowerOf(collation, what string) (func(string) string, error) {
 	switch collation {
@@ -141,10 +126,7 @@ func initCap(collation, s string) (string, error) {
 		return "", err
 	}
 	full := collation == "pg_unicode_fast" || collation == "unicode"
-	ctype, err := regexCtype(collation)
-	if err != nil {
-		return "", err
-	}
+	ctype := regex.CtypeOf(collation)
 	var out strings.Builder
 	r, inWord := []rune(s), false
 	for i, c := range r {

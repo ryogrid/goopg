@@ -13,6 +13,7 @@ package optimizer
 
 import (
 	"math"
+	"slices"
 	"fmt"
 	"strconv"
 	"strings"
@@ -634,7 +635,7 @@ func (s *searchCtx) bitmapOrHeapPaths(
 	leaf Node,
 ) []*Path {
 	var out []*Path
-	for _, orPath := range s.bitmapOrPathsFor(rel, tbl, indexes, relPages, relTuples, T, totalPages, maxEntries, leaf, extractFilterConjuncts(leaf), nil) {
+	for _, orPath := range s.bitmapOrPathsFor(rel, tbl, indexes, relPages, relTuples, T, totalPages, maxEntries, leaf, withPatternQuals(extractFilterConjuncts(leaf)), nil) {
 		out = append(out, s.bitmapHeapPathOver(rel, tbl, orPath, relTuples, T, totalPages, maxEntries, leaf))
 	}
 	return out
@@ -794,7 +795,13 @@ func (s *searchCtx) bitmapOrArmPath(
 	// column over a restriction clause on the same column. conjuncts holds
 	// the relation's other restriction clauses (not the OR itself).
 	ctx := make([]Expr, 0, len(armClauses)+len(conjuncts))
-	ctx = append(ctx, armClauses...)
+	for _, c := range armClauses {
+		quals := patternQuals(c)
+		for _, q := range quals {
+			inArm[q] = true
+		}
+		ctx = append(append(ctx, c), quals...)
+	}
 	ctx = append(ctx, conjuncts...)
 	var indlist []*Path
 	for _, idx := range indexes {
@@ -856,7 +863,10 @@ func (s *searchCtx) bitmapOrArmPath(
 // concatenated without duplicates; a BitmapOr's arms ORed into one clause.
 // ok is false when a clause is not exact (no `local` conjunct), which the
 // BitmapOr producer never admits.
-func bitmapArmSubqual(p *Path) ([]Expr, bool) {
+//
+// written asks for the conditions of the query rather than those that the indexes
+// test, which can be weaker (patternQuals).
+func bitmapArmSubqual(p *Path, written bool) ([]Expr, bool) {
 	switch p.Kind {
 	case PathBitmapIndexScan:
 		var qual []Expr
@@ -864,7 +874,13 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 			if c.ri != nil || c.local == nil {
 				return nil, false
 			}
-			qual = append(qual, c.local)
+			q := c.local
+			if written {
+				q = matchedPattern(q)
+			}
+			if !slices.Contains(qual, q) {
+				qual = append(qual, q)
+			}
 		}
 		if p.PartialPredicate != nil {
 			implied := false
@@ -882,7 +898,7 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 	case PathBitmapAnd:
 		var qual []Expr
 		for _, ch := range p.Children {
-			sub, ok := bitmapArmSubqual(ch)
+			sub, ok := bitmapArmSubqual(ch, written)
 			if !ok {
 				return nil, false
 			}
@@ -903,7 +919,7 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 	case PathBitmapOr:
 		arms := make([]Expr, 0, len(p.Children))
 		for _, ch := range p.Children {
-			sub, ok := bitmapArmSubqual(ch)
+			sub, ok := bitmapArmSubqual(ch, written)
 			if !ok || len(sub) == 0 {
 				// A qual-free arm makes the OR constant TRUE; the producer
 				// never builds one.
@@ -926,15 +942,18 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 // (one item each, as PG's bitmapqualorig list): the implication test reads
 // the list as their AND, as predicate_implied_by reads indexquals.
 func bitmapOrRecheck(treePath *Path, leaf Node) ([]Expr, map[Expr]bool) {
-	qual, ok := bitmapArmSubqual(treePath)
-	if !ok || len(qual) == 0 || (treePath.Kind == PathBitmapOr && len(qual) != 1) {
+	indexed, ok := bitmapArmSubqual(treePath, false)
+	if !ok || len(indexed) == 0 || (treePath.Kind == PathBitmapOr && len(indexed) != 1) {
 		panic("createPlan: bitmap tree path with an inexact qual")
 	}
-	all := combineAnd(qual)
+	qual, _ := bitmapArmSubqual(treePath, true)
+	all := combineAnd(indexed)
 	drop := map[Expr]bool{}
 	for _, c := range extractFilterConjuncts(leaf) {
 		if predicateImpliedBy(all, c) {
 			drop[c] = true
+		} else {
+			qual = slices.DeleteFunc(qual, func(q Expr) bool { return q == c })
 		}
 	}
 	return qual, drop
@@ -943,7 +962,7 @@ func bitmapOrRecheck(treePath *Path, leaf Node) ([]Expr, map[Expr]bool) {
 // bitmapTreeExact reports whether every index clause in a bitmap tree is
 // exact (bitmapArmSubqual can build its recheck qual).
 func bitmapTreeExact(p *Path) bool {
-	_, ok := bitmapArmSubqual(p)
+	_, ok := bitmapArmSubqual(p, true)
 	return ok
 }
 

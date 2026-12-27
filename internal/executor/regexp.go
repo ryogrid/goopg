@@ -2,10 +2,7 @@ package executor
 
 import (
 	"fmt"
-	"math/rand/v2"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/optimizer"
@@ -16,62 +13,14 @@ import (
 // The regular expression functions of regexp.c, and replace_text_regexp of
 // varlena.c.
 
-type regexKey struct {
-	collation string
-	pattern   string
-	flags     int
-}
-
-// regexCache keeps compiled expressions, as RE_compile_and_cache does, but for
-// all sessions and the workers of a parallel query together. Readers take no
-// lock: a new expression makes a new map.
-var regexCache struct {
-	m    atomic.Pointer[map[regexKey]*regex.Regex]
-	lock sync.Mutex
-	size int // sum of the sizes in the map
-}
-
-const (
-	regexCacheEntries = 256
-	regexCacheSize    = 64 << 20
-)
-
 func compileRegex(ctx *Context, collation, pattern string, flags int) (*regex.Regex, error) {
-	key := regexKey{collation, pattern, flags}
-	c := &regexCache
-	if m := c.m.Load(); m != nil {
-		if re := (*m)[key]; re != nil {
-			return re, nil
-		}
+	if collation == optimizer.IndeterminateCollation {
+		return nil, indeterminateCollation("regular expression")
 	}
-	ctype, err := regexCtype(collation)
-	if err != nil {
-		return nil, err
-	}
-	re, err := regex.Compile(pattern, flags, ctype, regexInterrupt(ctx))
+	re, err := regex.Cached(pattern, flags, regex.CtypeOf(collation), regexInterrupt(ctx))
 	if err != nil {
 		return nil, regexError(err, "invalid regular expression")
 	}
-	key.pattern = strings.Clone(pattern) // it can stand in memory of the query
-
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	next := make(map[regexKey]*regex.Regex, regexCacheEntries)
-	c.size = re.Size()
-	if m := c.m.Load(); m != nil {
-		drop := len(*m) >= regexCacheEntries
-		for k, old := range *m {
-			// Half of a full map goes, chosen by chance: which entry was used
-			// last is not known.
-			if drop && rand.IntN(2) == 0 || k == key || c.size+old.Size() > regexCacheSize {
-				continue
-			}
-			next[k] = old
-			c.size += old.Size()
-		}
-	}
-	next[key] = re
-	c.m.Store(&next)
 	return re, nil
 }
 

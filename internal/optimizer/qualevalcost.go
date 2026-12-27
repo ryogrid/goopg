@@ -286,6 +286,9 @@ func allConstExprs(es []Expr) bool {
 func indexClausesEvalOps(clauses []indexPathClause) float64 {
 	var ops float64
 	for _, c := range clauses {
+		if isPatternQual(c.local) {
+			continue // the match is tested too
+		}
 		_, p := qualEvalOps(c.local)
 		ops += p
 		// M0148-0001c3a4 (i): the column quals merged into an array are

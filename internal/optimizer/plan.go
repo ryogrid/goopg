@@ -823,6 +823,7 @@ type BinaryOp struct {
 	// Collation is the input collation of a pattern match (inputCollation), "" for
 	// the default one.
 	Collation string
+	of        *patternQual // the match with a pattern that this follows from
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.

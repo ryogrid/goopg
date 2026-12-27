@@ -4554,6 +4554,7 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		if lowOp == parser.OpGt {
 			op = ">"
 		}
+		op = patternOperator(index, colPos, op)
 		low = indexCondClause(col, op, lowKey, reg, indexKeyColumnType(tbl, index, colPos))
 	}
 	if highKey != nil {
@@ -4561,6 +4562,7 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		if highOp == parser.OpLt {
 			op = "<"
 		}
+		op = patternOperator(index, colPos, op)
 		high = indexCondClause(col, op, highKey, reg, indexKeyColumnType(tbl, index, colPos))
 	}
 	if len(order) == 0 {
@@ -4603,6 +4605,14 @@ func rangeColumnCondParts(tbl *catalog.Table, index *catalog.Index, colPos int, 
 		}
 	}
 	return parts
+}
+
+// patternOperator is the operator as the class of the index column has it.
+func patternOperator(index *catalog.Index, col int, op string) string {
+	if col < len(index.ColOpClasses) && strings.HasSuffix(index.ColOpClasses[col], "_pattern_ops") {
+		return "~" + op + "~"
+	}
+	return op
 }
 
 // nullTestIndexCondTexts renders a column's NullTest index quals — the
@@ -7387,6 +7397,10 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		if c, isStr := lit.(*optimizer.StringConst); isStr {
 			return "", quoteLiteral(c.Value) + "::text", true
 		}
+	case "bytea":
+		if c, isStr := lit.(*optimizer.StringConst); isStr && strings.HasPrefix(c.Value, `\x`) {
+			return "", quoteLiteral(strings.ToLower(c.Value)) + "::bytea", true
+		}
 	case "money":
 		// The unknown literal resolves to money (cash_in), printed through
 		// cash_out: `(m = '$12.00'::money)`. M0149-0001k5.
@@ -7503,6 +7517,11 @@ var likeOperatorNames = map[parser.OpCode]string{
 	parser.OpNotLike:  "!~~",
 	parser.OpILike:    "~~*",
 	parser.OpNotILike: "!~~*",
+
+	parser.OpRegexMatch:    "~",
+	parser.OpRegexIMatch:   "~*",
+	parser.OpRegexNoMatch:  "!~",
+	parser.OpRegexINoMatch: "!~*",
 }
 
 // formatLikeOpExpr renders a LIKE-family comparison the way PG deparses
@@ -7510,16 +7529,20 @@ var likeOperatorNames = map[parser.OpCode]string{
 // the family takes its pattern as text, so a literal pattern prints as the
 // text Const make_op coerced it to, and a varchar operand on either side
 // shows its implicit cast to text (bpchar and name have their own
-// bpcharlike / namelike left operands and print bare). A pattern with an
-// ESCAPE clause declines: PG folds like_escape() into the Const, which
-// this renderer does not reproduce.
+// bpcharlike / namelike left operands and print bare). like_escape() is
+// folded into the Const.
 func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, bool) {
 	op, ok := likeOperatorNames[x.Op]
 	if !ok {
 		return "", false
 	}
-	if _, esc := x.Right.(*optimizer.LikeEscapePattern); esc {
-		return "", false
+	pattern := x.Right
+	if _, esc := pattern.(*optimizer.LikeEscapePattern); esc {
+		text, ok := optimizer.PatternConst(pattern)
+		if !ok {
+			return "", false
+		}
+		pattern = &optimizer.StringConst{Value: text}
 	}
 	side := func(e optimizer.Expr) string {
 		if c, isStr := e.(*optimizer.StringConst); isStr {
@@ -7531,7 +7554,7 @@ func formatLikeOpExpr(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (str
 		}
 		return s
 	}
-	return "(" + side(x.Left) + " " + op + " " + side(x.Right) + ")", true
+	return "(" + side(x.Left) + " " + op + " " + side(pattern) + ")", true
 }
 
 // textOnlyFuncs take their first argument as text only (pg_proc has no

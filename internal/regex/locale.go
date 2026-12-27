@@ -71,6 +71,19 @@ func (l *Ctype) isalpha(c chr) bool {
 }
 
 func (l *Ctype) isalnum(c chr) bool { return l.isdigit(c) || l.isalpha(c) }
+// CtypeOf is that of a collation as the planner names it.
+func CtypeOf(collation string) *Ctype {
+	switch collation {
+	case "C":
+		return CtypeC
+	case "pg_c_utf8":
+		return CtypeBuiltin
+	case "pg_unicode_fast":
+		return CtypeBuiltinFull
+	}
+	return CtypeUnicode
+}
+
 // IsAlnum reports whether c is a letter or digit.
 func (l *Ctype) IsAlnum(c rune) bool { return l.isalnum(c) }
 

@@ -487,6 +487,29 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P18-99 Enum, composite and range types are registered by database and name, without the schema: a second enum with the name in another schema is refused with `already exists`, a second range type with 0A000, and ALTER TYPE and DROP TYPE accept the name of a type that is in a schema outside of search_path. See also P15-50
 - [ ] P18-100 Part B of P18-79: a composite value is stored as a tuple with the OID of its row type, attributes keep their numbers when one is dropped, and what would need stored values to be converted is refused (`cannot alter type "ct" because column "t.v" uses it`)
 - [ ] P18-101 Part C of P18-79: ranges and multiranges, also built-in ones, are stored as text (`pg_column_size` of an int4range 5, in PostgreSQL 14), so a renamed label of an enum stays in the ranges over it
+- [x] P17-162 (done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
+  Now as in PostgreSQL (`patternsel_common`, `match_pattern_prefix`): estimates of the prefix and the rest, also without statistics,
+  and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
+  rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
+  Test: script tables/pattern_index
+- [ ] P17-163 What is left of patterns: `starts_with` and `^@` have no estimate and use no index; the operators `~>=~`, `~<~` ... do not exist;
+  a regular expression that is not valid is not reported when no row is read; statistics of another collation than that of the
+  operator are used as they are
+- [ ] P17-164 An index-only scan of a partial index is not planned if the query names a column of the predicate only in a condition
+  that the predicate implies; a condition equal to the predicate gives a bitmap scan where PostgreSQL has an index-only scan
+- [ ] P17-165 EXPLAIN differs, found with NOT IN and patterns: the width of a scan counts all columns; a Result that returns nothing has rows=1
+  (0 in PostgreSQL); a Function Scan has no alias; no Batches of Partial and Finalize HashAggregate and of grouping sets; costs of
+  array_agg and `SELECT DISTINCT *`; `::text[]` of an InitPlan's varchar[] value; `Sort Key: a COLLATE "C"`; a CTE that only a
+  subquery reads is missing if the condition is false; the outer condition of a lateral left join is a Filter of the Subquery
+  Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL; the rescan of a function scan
+- [ ] P17-166 Parallel grouping with `enable_sort = off` and a small `work_mem` takes a disabled Sort, not a Partial HashAggregate
+- [ ] P18-121 `ORDER BY 1 COLLATE "C"` sorts by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
+- [ ] P18-122 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
+  operating system (`en_US.utf8`) do not exist
+- [ ] P18-123 After DROP SCHEMA public CASCADE and CREATE SCHEMA public new objects still get the namespace 2200, and aggregates survive
+- [ ] P18-124 `cannot use subquery in DEFAULT expression` has 42P17, in PostgreSQL 0A000; `CONSTRAINT name DEFAULT ...` in CREATE DOMAIN is a syntax
+  error; the context `SQL function "substring" during inlining` is missing; `pg_get_viewdef` gives the text as it was written
+  for a view with window functions
 - [x] P18-120 (done) `lower`, `upper`, `initcap`, ILIKE, `~` and the regexp functions ignored the collation of their arguments (COLLATE, the
   column's, `C` of the catalogs): `lower('É' COLLATE "C")` was `é`. `initcap` began words at spaces only and joined them with one space.
   Test: script types/collation_ctype. Left: the body of an SQL function does not get the collation of the call, and an unknown collation
