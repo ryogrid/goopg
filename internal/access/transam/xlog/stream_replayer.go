@@ -90,6 +90,8 @@ type StreamReplayer struct {
 
 	mu       sync.Mutex
 	applyLSN uint64
+	// applyFeedback: see ApplyFeedback.
+	applyFeedback chan struct{}
 	// lastStart is the StartLSN of the record that set applyLSN (0 before
 	// any): promotion resumes WAL after it with xl_prev naming it.
 	lastStart uint64
@@ -138,7 +140,7 @@ func NewStreamReplayer(mgr *storage.Manager, baselineLSN uint64) *StreamReplayer
 	if mgr == nil {
 		panic("wal: NewStreamReplayer: nil storage manager")
 	}
-	return &StreamReplayer{mgr: mgr, applyLSN: baselineLSN}
+	return &StreamReplayer{mgr: mgr, applyLSN: baselineLSN, applyFeedback: make(chan struct{}, 1)}
 }
 
 // SetXactReplayHook installs a callback that is invoked for every
@@ -502,7 +504,9 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 				finishesPrepared = true
 			}
 		}
+		applyFeedback := false
 		if xid, committed, ok := replayedXactInfo(rec); ok {
+			applyFeedback = committed && wantsApplyFeedback(rec)
 			if sr.onXactReplay != nil {
 				// xact_redo_commit / xact_redo_abort mark the whole
 				// transaction tree: the record's subtransactions first, then
@@ -557,12 +561,32 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			sr.lastStart = rec.StartLSN
 		}
 		sr.mu.Unlock()
+		// WalRcvForceReply, after lastReplayedEndRecPtr has moved.
+		if applyFeedback {
+			select {
+			case sr.applyFeedback <- struct{}{}:
+			default:
+			}
+		}
 		// recoveryStopsAfter: the target ends replay after this record.
 		if ev, stop := sr.targetAfter(rec); stop {
 			sr.reachTarget(ctx, ev)
 			return nil
 		}
 	}
+}
+
+// ApplyFeedback receives a value once a commit whose committer waits for its
+// replay (XACT_COMPLETION_APPLY_FEEDBACK) is in ApplyLSN: walrcv->force_reply.
+func (sr *StreamReplayer) ApplyFeedback() <-chan struct{} { return sr.applyFeedback }
+
+// wantsApplyFeedback is XactCompletionApplyFeedback(xinfo).
+func wantsApplyFeedback(rec Record) bool {
+	if rec.XLog == nil || rec.XLog.Header.Info&xlogXactHasInfo == 0 || len(rec.XLog.MainData) < 12 {
+		return false
+	}
+	// xl_xact_xinfo follows xact_time.
+	return binary.LittleEndian.Uint32(rec.XLog.MainData[8:])&xactCompletionApplyFeedback != 0
 }
 
 func replayedXactInfo(rec Record) (storage.TransactionID, bool, bool) {

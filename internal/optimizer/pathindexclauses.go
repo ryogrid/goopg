@@ -187,14 +187,24 @@ type indexPathClause struct {
 // value `pickIndexCoveringLeadingPrefix` accepted the index on. The two
 // derivations of "the probe value at column X" therefore agree by construction
 // rather than by coincidence (rule #2: sibling paths change together).
-func indexPathClauses(idx *catalog.Index, bound []paramIndexClause) []indexPathClause {
+//
+// local, if any, gives the equality of the relation's own conditions on a column that
+// no clause of `bound` has. nil is also returned if no clause of `bound` takes part.
+func indexPathClauses(idx *catalog.Index, bound []paramIndexClause, local func(pos int) *indexPathClause) []indexPathClause {
 	if idx == nil || len(idx.Columns) == 0 || len(bound) == 0 {
 		return nil
 	}
 	out := make([]indexPathClause, 0, len(idx.Columns))
+	joins := 0
 	for pos, col := range idx.Columns {
 		c, ok := boundClauseForColumn(bound, col)
 		if !ok {
+			if local != nil {
+				if own := local(pos); own != nil {
+					out = append(out, *own)
+					continue
+				}
+			}
 			// The first unbound column ENDS the list rather than voiding
 			// it: everything accumulated so far is a gapless leading
 			// prefix, which is exactly what PG's `amoptionalkey` probe
@@ -206,8 +216,9 @@ func indexPathClauses(idx *catalog.Index, bound []paramIndexClause) []indexPathC
 			break
 		}
 		out = append(out, indexPathClause{ri: c.ri, indexCol: pos, key: c.outerKey})
+		joins++
 	}
-	if len(out) == 0 {
+	if joins == 0 {
 		// Nothing bound the LEADING column. A btree can only start a scan
 		// from column 0, so a list beginning at column 1 names no probe.
 		return nil

@@ -1035,6 +1035,35 @@ func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
 	return out
 }
 
+// BuiltinArrayResult is for the built-in functions of a name with nargs arguments, if
+// all return the same array type: its element type, or poly if that is polymorphic.
+// args tells which arguments then decide it.
+func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []bool) {
+	var found *ProcInfo
+	for _, p := range builtins().procByName[name] {
+		if p.Kind == 'p' || p.RetSet || p.Variadic != 0 || nargs > len(p.ArgTypes) || nargs < len(p.ArgTypes)-p.Defaults {
+			continue
+		}
+		if found != nil && p.RetType != found.RetType {
+			return 0, false, nil
+		}
+		found = p
+	}
+	if found == nil {
+		return 0, false, nil
+	}
+	if found.RetType == AnyArrayOID || found.RetType == AnyCompatibleArrayOID {
+		for _, t := range found.ArgTypes[:nargs] {
+			args = append(args, IsPolymorphic(t))
+		}
+		return 0, true, args
+	}
+	if t := builtins().types[found.RetType]; t != nil && t.Name[0] == '_' {
+		return t.Elem, false, nil
+	}
+	return 0, false, nil
+}
+
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {

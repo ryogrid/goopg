@@ -147,6 +147,15 @@ func CoerceInList(in *InExpr) Expr { return coerceInList(in) }
 
 // coerceArithmeticOperands is coerceMixedOperands for op if it is arithmetic.
 func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
+	if to := subtractedAs(op, scalarTypeName(l), scalarTypeName(r)); to != "" {
+		as := func(e Expr) Expr {
+			if from := scalarTypeName(e); from != to {
+				return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Subtracted: true}
+			}
+			return e
+		}
+		return as(l), as(r)
+	}
 	switch op {
 	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
 		if lt, rt := scalarTypeName(l), scalarTypeName(r); mixedOperandType(lt, rt) == "float8" {
@@ -154,6 +163,19 @@ func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
 		}
 	}
 	return l, r
+}
+
+// subtractedAs is the type of timestamp_mi or timestamptz_mi for operands of two of
+// the types date, timestamp and timestamptz: no operator takes them as they are.
+func subtractedAs(op parser.OpCode, lt, rt string) string {
+	isTime := func(t string) bool { return t == "date" || t == "timestamp" || t == "timestamptz" }
+	switch {
+	case op != parser.OpSub || lt == rt || !isTime(lt) || !isTime(rt):
+		return ""
+	case lt == "timestamptz" || rt == "timestamptz":
+		return "timestamptz"
+	}
+	return "timestamp"
 }
 
 // coerceInList does it for x IN (...) and x op ANY|ALL (array). An item with a

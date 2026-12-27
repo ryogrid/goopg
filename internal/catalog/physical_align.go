@@ -127,6 +127,9 @@ func PhysicalTypeIsVarlena(t Type) bool {
 	if t.IsArray {
 		return true
 	}
+	if t.Class == ClassEnum {
+		return false // the OID of the label
+	}
 	switch t.Name {
 	case "char":
 		// Single-byte internal "char": fixed-length (not varlena).

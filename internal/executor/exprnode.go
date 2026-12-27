@@ -453,7 +453,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if t.Operand == nil || mayBeRecord(ctx, t.Operand) {
+		if t.Operand == nil || mayBeRecord(ctx, t.Operand) || isRowDomain(ctx, t.Operand) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -905,7 +905,7 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 	// those preconditions are tested here first. A scan qual's numeric
 	// or integer comparison then skips two calls that each copy four
 	// Datums: about 9% of a filtered TPC-DS store_sales scan.
-	if op == parser.OpConcat {
+	if op == parser.OpConcat && n.payload[16]&(32|64|128) == 0 { // an element of an array keeps its padding
 		left, right = concatOperandsAsText(op, left, right, lbp, rbp)
 	}
 	if lbp > 0 || rbp > 0 {

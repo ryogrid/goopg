@@ -305,3 +305,75 @@ go test -race -count=1 ./internal/wal/ ./internal/server/ ./internal/executor/ \
 ```
 
 All green as of 2026-05-14.
+
+## Every commit waits (P17-150, 2026-12-27)
+
+The 2026-05-14 implementation put the wait into `execCommit`. The server
+commits client transactions elsewhere (`ownXact.commit`, the COMMIT verb), so
+no ordinary commit ever waited: with an absent standby an INSERT returned in
+some milliseconds, and a commit acknowledged under synchronous replication
+could be lost by a failover. The wait also came after the transaction was
+visible, and the standby replied only every `wal_receiver_status_interval`.
+
+**Primary.** `Context.CommitTransaction` is the one place that decides. It
+reads `synchronous_commit` when the transaction commits (a `SET LOCAL` in a
+function counts) and passes a `transam.CommitWait` to `Manager.FinishWith`:
+
+1. the xact-marker hook writes the commit record, with
+   `XACT_COMPLETION_APPLY_FEEDBACK` for `remote_apply`, flushes it, stamps the
+   clog and leaves the record's end in `CommitWait.EndLSN`;
+2. `finish` runs `CommitWait.Wait(EndLSN)`, outside the hook and its
+   checkpoint barrier;
+3. the transaction leaves the proc array and its locks are released.
+
+This is `RecordTransactionCommit`'s order: nobody sees a transaction that a
+failover could still lose. Without `synchronous_standby_names`, and with a
+level below `remote_apply`, there is no `CommitWait`; the check is one atomic
+load.
+
+The wait cannot fail. A cancel ends it with a WARNING (01000) and the
+statement succeeds. The end of the session gives the WARNING 57P01, and
+nothing more is sent (`FrameWriter.Mute`, PG's `whereToSendOutput = DestNone`):
+a CommandComplete would be taken for a replicated commit.
+
+A client that disconnects does not end the wait: the EOF watcher cancels the
+statement with the cause `libpq.ErrClientGone`, and the wait goes on under a
+new context that a cancel or the end of the session ends.
+
+A SERIALIZABLE transaction is marked prepared when it passes its check, as
+`PreCommit_CheckForSerializationFailure` does: nobody may choose it as the
+victim during the wait. `PinSnapshotAtCommitFence` waits for commits in flight
+and so also for these; it can be canceled, and it pauses other commits less
+and less often.
+
+PREPARE TRANSACTION and ROLLBACK PREPARED wait for the flush at most, because
+only commit records give apply feedback. CREATE, ALTER and DROP DATABASE
+commit their catalog rows in transactions of the server's own
+(`commitDatabaseDDL`), which other sessions see at once; the statement waits
+for the last of them before it reports success. The commits of an apply
+worker follow the subscription's `synchronous_commit`.
+
+**Standby.** As in `WalReceiverMain`: when no more messages are queued, the
+receiver replies, flushes what it has written, and replies again. The reported
+flush position is the durable one; before, received WAL was reported as
+flushed. Replay reads WAL from memory and may be ahead of the flush, so the
+reported replay position is limited to the flushed one. After the replay of a
+commit record with the feedback flag has moved `ApplyLSN`,
+`StreamReplayer.ApplyFeedback` makes the receiver reply at once
+(`WalRcvForceReply`). The flush costs a standby one fsync per batch of messages
+that arrive together.
+
+**Known differences.** A transaction that has an xid but wrote no WAL before
+its commit record (only `txid_current()`, or only rows of temporary tables)
+waits; PostgreSQL's does not (P17-190). The apply worker's PREPARE, COMMIT
+PREPARED and ROLLBACK PREPARED do not wait (P17-191). A cancel during the wait
+also cancels what follows the COMMIT in the same message or procedure (P17-192).
+
+**Tests.** `TestPort_CommitWaitsForSyncStandby` (PG 18.3 runs the same
+statements), `TestPort_RemoteApplyIsVisibleOnStandby` (goopg and PG on either
+side), `TestCommitRecordAsksForApplyFeedback`.
+Two older tests had relied on the defect. `TestE2E_PhysicalReplicationSync`
+created its table before the synchronous standby existed, which now waits for
+ever, as in PostgreSQL; it uses `synchronous_commit = local` there.
+`TestPort_Recovery009Twophase` read the standby right after a commit that waits
+only for the flush; it waits for the replay first.

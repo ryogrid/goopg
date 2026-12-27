@@ -189,7 +189,7 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		if t := exprType(fc).Name; t == UnknownTypeName && !parsefunc.IsPolymorphic(fn.Result) {
 			fc.ResultType = c.GoopgTypeName(fn.Result)
 		}
-		return coerceLiteralArgs(fc, fn, c, given, cat)
+		return coerceBuiltinArgs(fc, fn, c, given, cat)
 	}
 	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		actual := make([]uint32, len(given))
@@ -230,11 +230,20 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 	return nil
 }
 
-// coerceLiteralArgs gives the untyped literals among the arguments of a function that
-// the executor calls by name the types of the parameters. Such a function took '2'
-// for a number that is missing, and returned NULL.
-func coerceLiteralArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalog, given []parsefunc.Arg, cat catalog.Catalog) error {
-	if len(fn.Declared) < len(given) || !slices.ContainsFunc(fc.Args, func(a Expr) bool { return openLiteral(a) != nil }) {
+// coerceBuiltinArgs is make_fn_arguments for a function that the executor calls by
+// name, as far as the executor cannot do it: untyped literals get the types of the
+// parameters ('2' was taken for a number that is missing), and char(n) loses its
+// padding when it becomes text.
+func coerceBuiltinArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalog, given []parsefunc.Arg, cat catalog.Catalog) error {
+	padded := func(i int) bool {
+		return given[i].Type != parsefunc.UnknownOID && c.GetBaseType(given[i].Type) == parsefunc.BpcharOID &&
+			(fn.Declared[i] == parsefunc.TextOID || fn.Declared[i] == parsefunc.NameOID)
+	}
+	todo := false
+	for i, a := range fc.Args {
+		todo = todo || i < len(fn.Declared) && (openLiteral(a) != nil || padded(i))
+	}
+	if len(fn.Declared) < len(given) || !todo {
 		return nil
 	}
 	actual := make([]uint32, len(given))
@@ -245,6 +254,10 @@ func coerceLiteralArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalo
 	args := slices.Clone(fc.Args)
 	for i := range args {
 		want := fn.Declared[i]
+		if padded(i) {
+			args[i] = &CastExpr{pos: args[i].Pos(), Operand: args[i], TargetType: c.GoopgTypeName(want), SourceType: "bpchar"}
+			continue
+		}
 		if parsefunc.IsPolymorphic(want) {
 			want = c.EnforceGenericTypeConsistency(slices.Clone(actual), slices.Clone(fn.Declared[:len(actual)]), want)
 		}

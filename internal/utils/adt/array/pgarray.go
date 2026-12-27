@@ -44,6 +44,8 @@ type OutputStyle struct {
 	RegOut func(typeName string, oid uint32) string
 	// RegAsOID leaves RegOut to the roles in an aclitem.
 	RegAsOID bool
+	// EnumOut is set for an array of an enum of the user: the label for an OID.
+	EnumOut func(oid uint32) (string, error)
 }
 
 // DefaultOutputStyle writes OIDs as numbers.
@@ -284,6 +286,9 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	if !ok {
 		size, align, varlena = -1, 4, true
 	}
+	if st.EnumOut != nil {
+		size, align, varlena = 4, 4, false
+	}
 	// Legacy-blob compatibility for the interval/uuid/numeric element flip.
 	// Before those arms existed, ElemTypeInfo returned !ok for all three and the
 	// encoder wrote the unknown-element fallback: elemtype 25 (text) with
@@ -381,6 +386,10 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 	}
 	if len(data) < size {
 		return "", 0, fmt.Errorf("truncated fixed array element")
+	}
+	if st.EnumOut != nil {
+		label, err := st.EnumOut(binary.LittleEndian.Uint32(data))
+		return QuoteTextElem(label), 4, err
 	}
 	switch lower {
 	case "money":

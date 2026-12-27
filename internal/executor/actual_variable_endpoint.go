@@ -42,7 +42,7 @@ func ActualVariableEndpointProbe(pool *storage.Pool, txn *transam.Manager, vm *s
 		if desc == nil {
 			return "", false
 		}
-		keyCols := pgIndexKeyColumns(idx)
+		keyCols := pgIndexKeyColumns(ctx.inMemory(), idx)
 		if len(keyCols) == 0 {
 			return "", false
 		}
@@ -66,7 +66,7 @@ func ActualVariableEndpointProbe(pool *storage.Pool, txn *transam.Manager, vm *s
 			lastBlock = storage.InvalidBlockNumber
 		)
 		visit := func(key []byte, ptr storage.ItemPointer) (bool, error) {
-			datums, derr := pgIndexTupleKeyDatums(desc, keyCols, key)
+			datums, derr := pgIndexTupleKeyDatums(ctx, desc, keyCols, key)
 			if derr != nil || len(datums) == 0 || datums[0].IsNull() {
 				return true, nil // the scan key is IS NOT NULL
 			}

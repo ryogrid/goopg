@@ -111,7 +111,11 @@ func (f *folder) fold(e Expr) Expr {
 	// ── NullTest / BooleanTest over a constant (M0146-0124) ───────────
 	case *IsNullExpr:
 		operand := f.fold(x.Operand)
-		if isNull, ok := constantNullness(operand); ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
+		isNull, ok := constantNullness(operand)
+		if !ok { // '{a}'::text[] has no node of a literal
+			isNull, ok = isConstForm(operand)
+		}
+		if ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
 			return &BooleanConst{pos: x.pos, Value: isNull != x.Negated}
 		}
 		return &IsNullExpr{pos: x.pos, Operand: operand, Negated: x.Negated}
@@ -305,6 +309,25 @@ func FoldConstantsIn(cat catalog.Catalog, e Expr) (Expr, error) { return foldVal
 func IsConst(e Expr) bool {
 	_, ok := isConstForm(e)
 	return ok
+}
+
+// checkLiterals reads the literals of an expression that is not planned: an invalid one is
+// an error of the statement all the same.
+func checkLiterals(e Expr, cat catalog.Catalog) (retErr error) {
+	if e == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fe, ok := r.(foldEvalPanic)
+			if !ok {
+				panic(r)
+			}
+			retErr = fe.err
+		}
+	}()
+	(&folder{cat: cat}).readLiterals(e)
+	return nil
 }
 
 // foldValue is foldQualConstants for an expression that is no condition.
@@ -1359,7 +1382,7 @@ func tryFoldFuncCall(x *FuncCall) Expr {
 	if !ok {
 		return nil
 	}
-	ret := catalog.OIDToTypeName(retOID)
+	ret := builtinTypeName(retOID)
 	switch ret {
 	case "int2", "int4", "int8", "numeric", "bool", "text", "varchar":
 	default:

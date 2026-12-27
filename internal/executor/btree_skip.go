@@ -75,7 +75,7 @@ func (e *btreeSkipEnum) init(ctx *Context, idx *catalog.Index, skipPrefix int, k
 	outerSlot SlotView, pos int, op string) (empty bool, err error) {
 	e.reset(false)
 	ncols := len(idx.Columns)
-	e.keyCols = pgIndexKeyColumns(idx)
+	e.keyCols = pgIndexKeyColumns(ctx.inMemory(), idx)
 	if len(e.keyCols) != ncols {
 		return false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"%s: skip scan on index %q cannot resolve its %d key columns (expression index?)",
@@ -222,12 +222,12 @@ func (e *btreeSkipEnum) next(ctx *Context, tree *nbtree.BTree, idx *catalog.Inde
 // its pivot, the prefix alone: an entry is still in the group exactly while
 // CompareHighBound(entry, pivot) <= 0, and the next group starts strictly past it.
 func (e *btreeSkipEnum) groupBounds(ctx *Context, idx *catalog.Index, s int, key []byte, pos int, op string) (probe, pivot []byte, err error) {
-	if probe, pivot, ok, rerr := e.groupBoundsRaw(idx, s, key, pos); rerr != nil {
+	if probe, pivot, ok, rerr := e.groupBoundsRaw(ctx, idx, s, key, pos); rerr != nil {
 		return nil, nil, rerr
 	} else if ok {
 		return probe, pivot, nil
 	}
-	datums, derr := pgIndexTupleKeyDatums(e.desc, e.keyCols, key)
+	datums, derr := pgIndexTupleKeyDatums(ctx, e.desc, e.keyCols, key)
 	if derr != nil {
 		return nil, nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"%s: skip scan on index %q could not decode a prefix entry: %v", op, idx.Name, derr)}
@@ -235,7 +235,7 @@ func (e *btreeSkipEnum) groupBounds(ctx *Context, idx *catalog.Index, s int, key
 	// The key images are formed straight from the enumeration's own
 	// descriptor and key columns (M0122-0012 slice 49): they are what
 	// ctx.indexProbeKey resolves on every call — pgIndexKeyDesc(idx) and
-	// pgIndexKeyColumns(idx), the latter a by-name column lookup that
+	// pgIndexKeyColumns(ctx.inMemory(), idx), the latter a by-name column lookup that
 	// allocates — and a part list built from keyCols in order always passes
 	// its prefix check. The bytes and the error text are indexProbeKey's.
 	n := s + len(e.rest)
@@ -243,10 +243,10 @@ func (e *btreeSkipEnum) groupBounds(ctx *Context, idx *catalog.Index, s int, key
 	for _, r := range e.rest {
 		e.vals = append(e.vals, r.val)
 	}
-	if probe, err = e.probeKey(idx, e.vals[:n], pos); err != nil {
+	if probe, err = e.probeKey(ctx, idx, e.vals[:n], pos); err != nil {
 		return nil, nil, err
 	}
-	if pivot, err = e.probeKey(idx, e.vals[:s], pos); err != nil {
+	if pivot, err = e.probeKey(ctx, idx, e.vals[:s], pos); err != nil {
 		return nil, nil, err
 	}
 	return probe, pivot, nil
@@ -263,7 +263,7 @@ func (e *btreeSkipEnum) groupBounds(ctx *Context, idx *catalog.Index, s int, key
 // ok is false — the caller takes the decoding path, which also reports the
 // errors — for an entry that is not a full-arity leaf tuple, a prefix value
 // stored compressed or out of line, or a bound value that is a TOAST pointer.
-func (e *btreeSkipEnum) groupBoundsRaw(idx *catalog.Index, s int, key []byte, pos int) (probe, pivot []byte, ok bool, err error) {
+func (e *btreeSkipEnum) groupBoundsRaw(ctx *Context, idx *catalog.Index, s int, key []byte, pos int) (probe, pivot []byte, ok bool, err error) {
 	nkey := e.desc.NKeyAtts()
 	phys := e.desc.Physical()
 	n := s + len(e.rest)
@@ -278,7 +278,7 @@ func (e *btreeSkipEnum) groupBoundsRaw(idx *catalog.Index, s int, key []byte, po
 				e.restImgs = nil
 				break
 			}
-			img, encErr := encodeValuePG(e.keyCols[s+i].Type, r.val)
+			img, encErr := encodeValuePGCtx(e.keyCols[s+i].Type, r.val, ctx, pos)
 			if encErr != nil {
 				e.restImgs = nil
 				break
@@ -395,8 +395,8 @@ func (e *btreeSkipEnum) formKey(idx *catalog.Index, phys []nbtree.PGIndexAttr, i
 // probeKey is ctx.indexProbeKey's tuple-format arm for a part list naming
 // the first len(vals) key columns: one pgIndexTupleKey image with the zero
 // heap TID.
-func (e *btreeSkipEnum) probeKey(idx *catalog.Index, vals []Datum, pos int) ([]byte, error) {
-	key, _, err := pgIndexTupleKey(e.desc, e.keyCols[:len(vals)], vals, storage.ItemPointer{})
+func (e *btreeSkipEnum) probeKey(ctx *Context, idx *catalog.Index, vals []Datum, pos int) ([]byte, error) {
+	key, _, err := pgIndexTupleKey(ctx, e.desc, e.keyCols[:len(vals)], vals, storage.ItemPointer{})
 	if err != nil {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexProbeKey: index %q: %v", idx.Name, err)}

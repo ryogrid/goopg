@@ -516,6 +516,9 @@ func coerceConcatOperands(l, r Expr) (Expr, Expr) {
 		return l, r
 	}
 	elem := func(e Expr) (string, string) {
+		if t, ok := ExprResultType(e); ok && isArrayType(t) { // array_append(int[], numeric) is numeric[]
+			return commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")), "[]"
+		}
 		name, array := strings.CutSuffix(exprType(e).Name, "[]")
 		if array || exprType(e).IsArray {
 			return commonTypeCanonical(name), "[]"

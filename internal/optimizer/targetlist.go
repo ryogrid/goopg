@@ -1964,11 +1964,6 @@ func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int)
 			}
 		}
 	}
-	ranges := func(idx *catalog.Index, prefix []Expr, low, high Expr) {
-		keys(idx, prefix, 0)
-		keys(idx, []Expr{low}, len(prefix))
-		keys(idx, []Expr{high}, len(prefix))
-	}
 	switch x := n.(type) {
 	case nil:
 		return list
@@ -1983,11 +1978,14 @@ func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int)
 	case *IndexScan:
 		keys(x.Index, []Expr{x.Key}, 0)
 		keys(x.Index, x.Keys, x.SkipPrefix)
-		ranges(x.Index, x.RangePrefix, x.LowKey, x.HighKey)
+		keys(x.Index, x.RangePrefix, 0)
+		keys(x.Index, []Expr{x.LowKey}, x.boundColumn())
+		keys(x.Index, []Expr{x.HighKey}, x.boundColumn())
 	case *IndexOnlyScan:
 		keys(x.Index, []Expr{x.Key}, 0)
 		keys(x.Index, x.Keys, 0)
-		ranges(x.Index, nil, x.LowKey, x.HighKey)
+		keys(x.Index, []Expr{x.LowKey}, x.boundColumn())
+		keys(x.Index, []Expr{x.HighKey}, x.boundColumn())
 	}
 	kids, _ := planChildNodes(n)
 	for _, k := range kids {

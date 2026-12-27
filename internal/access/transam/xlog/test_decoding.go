@@ -252,7 +252,8 @@ func (t *TestDecoding) tuple(b *strings.Builder, rel *RelationDef, raw []byte, s
 			if val, ok, err := c.toast.value(catalog.ToastRelOID(c.Rel.RelOid), ptr); err != nil {
 				return 0, nil, err
 			} else if ok {
-				return pgoColText, toastValueText(col.Type, val), nil
+				text, err := toastValueText(&col, val)
+				return pgoColText, text, err
 			}
 		}
 		return pgoColUnchanged, nil, nil
@@ -338,7 +339,8 @@ func printLiteral(b *strings.Builder, t catalog.Type, s string) {
 // of a built-in type ("integer", "character varying", "text[]"), the
 // type name otherwise.
 func formatTypeBe(t catalog.Type) string {
-	if oid := pgoColumnTypeOID(t); oid != 0 {
+	// A type of the user has no OID by name, which reads as text.
+	if oid := pgoColumnTypeOID(t); oid != 0 && t.Class == 0 {
 		if n, ok := catalog.BuiltinFormatTypeName(oid); ok {
 			return n
 		}

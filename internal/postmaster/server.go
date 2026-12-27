@@ -414,6 +414,10 @@ func (c *Config) defaults() {
 //
 // Once Run returns, the Server cannot be restarted.
 type Server struct {
+	// databaseDDLEnd is the end of the last commit of commitDatabaseDDL that
+	// the standbys must have.
+	databaseDDLEnd atomic.Uint64
+
 	// unixSocketDirs lists the directories whose client socket was
 	// created; the first is postmaster.pid's socket-directory line.
 	unixSocketDirs []string
@@ -2263,6 +2267,7 @@ func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxSta
 
 func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string, scramKeys *auth.SCRAMKeys) {
 	extended := newExtendedState()
+	defer extended.dropPortals()
 	// do_pg_abort_backup at backend exit: a session that called
 	// pg_backup_start and disconnects without pg_backup_stop ends its backup
 	// (the ProcArray slot is reused by the next connection). M0149-0077k.
@@ -2279,6 +2284,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	extended.ProcNum = procNum                                                                   // thread through to executeExtendedQueryViaExecutor
 	extended.DBName = dbName                                                                     // scopes pg_extension per database (M0110-0003 gap #7c)
 	connTx := &connTxState{SessCtx: sessCtx, ProcNum: procNum, DBName: dbName, AdvisoryID: sess} // per-connection explicit transaction state (M0096-0005); DBName scopes pg_extension (M0110-0003 gap #7c); AdvisoryID = stable advisory-lock owner identity (M0118-0003)
+	extended.connTx = connTx
 	// LoginUser/SessionUser seed the session_user()/current_user() identity
 	// from the same StartupMessage "user" value already written into the
 	// session_authorization GUC (server.go, checkAuth caller) so the two
@@ -2434,6 +2440,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.writeTerminationFatal(w, logger, entry, dbName)
 		}
 	}
+	w.Ending = func() bool { return ctx.Err() != nil }
+	w.QueryContext = func() context.Context {
+		queryCtx, cancel := context.WithCancel(ctx)
+		entry.setQueryCancel(cancel)
+		return queryCtx
+	}
 	w.Terminated = func() bool {
 		if ctx.Err() == nil {
 			return false
@@ -2523,7 +2535,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgQuery:
 			// Create a per-query cancellable context and register its
 			// cancel function so an incoming CancelRequest can fire it.
-			queryCtx, queryCancel := context.WithCancel(ctx)
+			queryCtx, cancelCause := context.WithCancelCause(ctx)
+			queryCancel := func() { cancelCause(nil) }
 			entry.setQueryCancel(queryCancel)
 
 			// Replication-mode connections route MsgQuery through the
@@ -2605,10 +2618,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// handler returns, before the loop reads the next frame.
 			var eofWatch *clientEOFWatch
 			if !isReplication {
-				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
+				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			usage := startStatementUsage(sess)
+			extended.dropPortal("")
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
+			extended.endPortals()
 			eofWatch.Stop()
 			endQuery := func() {
 				entry.clearQueryCancel()
@@ -2720,7 +2735,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				extended.syncRequired = true
 			}
 		case libpq.MsgExecute:
-			queryCtx, queryCancel := context.WithCancel(ctx)
+			queryCtx, cancelCause := context.WithCancelCause(ctx)
+			queryCancel := func() { cancelCause(nil) }
 			entry.setQueryCancel(queryCancel)
 			// Same client-EOF watcher as the MsgQuery path: an extended-
 			// protocol Execute is where the long-running work happens.
@@ -2728,7 +2744,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// behind Execute (Sync etc.) are untouched.
 			var eofWatch *clientEOFWatch
 			if !isReplication {
-				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
+				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			em, err := s.handleExecuteFrame(queryCtx, extended, f.Payload, w, sess, connTx)
 			eofWatch.Stop()
@@ -2770,6 +2786,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// finish_xact_command at Sync ends the pipeline's implicit block.
 			// M0095-0004i5a.
 			sess.SetPipelining(false)
+			extended.endPortals()
 			// Deliver queued LISTEN/NOTIFY notifications at this command
 			// boundary, before ReadyForQuery — mirroring the simple path's
 			// deliverNotifications before its ReadyForQuery (dispatch.go:1113).

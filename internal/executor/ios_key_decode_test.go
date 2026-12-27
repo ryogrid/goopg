@@ -27,7 +27,7 @@ func TestKeyDatumsIntoMatchesAllocatingDecode(t *testing.T) {
 	if desc == nil {
 		t.Fatal("not a tuple-format index")
 	}
-	cols := pgIndexKeyColumns(idx)
+	cols := pgIndexKeyColumns(nil, idx)
 	n := desc.NKeyAtts()
 	imgs, nulls, vals := make([][]byte, n), make([]bool, n), make([]Datum, n)
 	entries := [][]Datum{
@@ -37,12 +37,12 @@ func TestKeyDatumsIntoMatchesAllocatingDecode(t *testing.T) {
 		{NewIntDatum(3), NewStringDatum("x"), NewIntDatum(0)},
 	}
 	for ei, e := range entries {
-		key, _, err := pgIndexTupleKey(desc, cols, e, storage.ItemPointer{Block: 9, Offset: uint16(ei + 1)})
+		key, _, err := pgIndexTupleKey(&Context{}, desc, cols, e, storage.ItemPointer{Block: 9, Offset: uint16(ei + 1)})
 		if err != nil {
 			t.Fatalf("entry %d: %v", ei, err)
 		}
-		want, werr := pgIndexTupleKeyDatums(desc, cols, key)
-		got, gerr := pgIndexTupleKeyDatumsInto(desc, cols, key, imgs, nulls, vals)
+		want, werr := pgIndexTupleKeyDatums(&Context{}, desc, cols, key)
+		got, gerr := pgIndexTupleKeyDatumsInto(&Context{}, desc, cols, key, imgs, nulls, vals)
 		if werr != nil || gerr != nil {
 			t.Fatalf("entry %d: errors %v / %v", ei, werr, gerr)
 		}

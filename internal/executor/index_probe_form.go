@@ -55,7 +55,7 @@ func (f *indexProbeForm) colAt(ctx *Context, table *catalog.Table, idx *catalog.
 // applies.
 func (f *indexProbeForm) form(ctx *Context, idx *catalog.Index, parts []indexProbeKeyPart) ([]byte, *ExecError) {
 	if f.tmpl != nil && len(parts) == f.tmplN {
-		if key, ok := f.fill(parts); ok {
+		if key, ok := f.fill(ctx, parts); ok {
 			return key, nil
 		}
 	}
@@ -96,13 +96,13 @@ func (f *indexProbeForm) keepTemplate(ctx *Context, idx *catalog.Index, n int, k
 // fill forms the probe from the template, or ok=false when a value's image
 // is not the template's width (or cannot be encoded), leaving the caller to
 // the general path — and its error.
-func (f *indexProbeForm) fill(parts []indexProbeKeyPart) ([]byte, bool) {
+func (f *indexProbeForm) fill(ctx *Context, parts []indexProbeKeyPart) ([]byte, bool) {
 	key := append([]byte(nil), f.tmpl...)
 	for i, p := range parts {
 		if p.col == nil || p.val.IsNull() || p.val.Kind == KindToastPointer {
 			return nil, false
 		}
-		img, err := encodeValuePG(p.col.Type, p.val)
+		img, err := encodeValuePGCtx(p.col.Type, p.val, ctx, p.pos)
 		if err != nil || len(img) != f.lens[i] {
 			return nil, false
 		}

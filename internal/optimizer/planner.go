@@ -7734,7 +7734,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// M0146-0093: the member wrappers name their columns through the
 		// appendrel's binding.
 		recordAppendRelBinding(inner, sourceIdx, schema)
-		if out := inner.Output(); !sameNames(out, schema) {
+		// A member left alone is a Project, which gets the names of schema below.
+		_, alone := inner.(*Project)
+		if out := inner.Output(); !alone && !sameNames(out, schema) {
 			base := *tbl
 			base.Columns = slices.Clone(cols)
 			for i := range out {
@@ -18234,10 +18236,10 @@ func exprType(e Expr) catalog.Type {
 				(x.Op == parser.OpAdd || x.Op == parser.OpSub) {
 				return catalog.Type{Name: "interval"}
 			}
-			// timestamp - timestamp and timestamptz - timestamptz (timestamp_mi).
-			if x.Op == parser.OpSub && lt.Name != "" && !lt.IsArray && !rt.IsArray &&
-				commonTypeCanonical(lt.Name) == commonTypeCanonical(rt.Name) &&
-				(commonTypeCanonical(lt.Name) == "timestamp" || commonTypeCanonical(lt.Name) == "timestamptz") {
+			// timestamp - timestamp and timestamptz - timestamptz (timestamp_mi); a date
+			// is cast to the type of the other side, a timestamp to timestamptz.
+			if l, r := commonTypeCanonical(lt.Name), commonTypeCanonical(rt.Name); x.Op == parser.OpSub && !lt.IsArray && !rt.IsArray &&
+				(isTimestampResultName(l) || l == "date") && (isTimestampResultName(r) || r == "date") && (l != "date" || r != "date") {
 				return catalog.Type{Name: "interval"}
 			}
 			if lt.Name == "interval" && (x.Op == parser.OpMul || x.Op == parser.OpDiv) {
@@ -18314,6 +18316,10 @@ func exprType(e Expr) catalog.Type {
 			// the `\x…` hex form. M0125-0021.
 			if lt.Name == "bytea" || rt.Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
+			}
+			// jsonb_concat; beside another type, `||` is textanycat or anytextcat.
+			if lt.Name == "jsonb" && (rt.Name == "jsonb" || isUntypedLiteral(x.Right)) || rt.Name == "jsonb" && isUntypedLiteral(x.Left) {
+				return catalog.Type{Name: "jsonb"}
 			}
 			if lt.Name == "tsvector" && !typedText(x.Right) || rt.Name == "tsvector" && !typedText(x.Left) {
 				return catalog.Type{Name: "tsvector"}

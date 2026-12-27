@@ -372,7 +372,7 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 	// The column: attname or attnum, never both.
 	if idx != nil {
 		if tbl = idx.KeyRelation; tbl == nil {
-			tbl, _ = IndexKeyRelation(idx)
+			tbl, _ = IndexKeyRelation(ctx.inMemory(), idx)
 		}
 	}
 	colIdx := -1

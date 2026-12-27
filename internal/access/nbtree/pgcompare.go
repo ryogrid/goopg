@@ -95,6 +95,10 @@ type PGKeyAttr struct {
 	// as Compare orders the values, where it differs (the abbreviated keys of
 	// SortSupport). A sort asks it before Compare.
 	Abbrev func([]byte) uint64
+	// Rank, when set, gives for one sort the numbers of the values, which differ
+	// if the values do: an enum's by the labels that exist at the start. It is
+	// false for a value it does not know.
+	Rank func() func([]byte) (uint64, bool)
 }
 
 // PGIndexKeyDesc is the per-index key descriptor: the first nkeyatts

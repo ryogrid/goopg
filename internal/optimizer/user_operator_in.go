@@ -24,7 +24,7 @@ func QuantifiedName(x *parser.InExpr) string {
 // items of x, before any conversion; resolve resolves an expression in their place.
 func userOperatorIn(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr, resolve func(parser.Expr) (Expr, error)) (e Expr, ok bool, err error) {
 	name := QuantifiedName(x)
-	if cat == nil || x.PgCatalog || x.Subquery != nil || name == "" || !catalog.UserOperatorNamed(cat, name) {
+	if cat == nil || x.Subquery != nil || name == "" || !calledForItems(x) && (x.PgCatalog || !catalog.UserOperatorNamed(cat, name)) {
 		return nil, false, nil
 	}
 	if x.Quantified || x.AllOp {
@@ -100,6 +100,16 @@ func userOperatorIn(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr, 
 	return out, true, nil
 }
 
+// calledForItems tells `op ANY|ALL` with an operator that may run as a call of its
+// built-in function, as those of ranges and jsonb do. ResolveOperator decides.
+func calledForItems(x *parser.InExpr) bool {
+	switch x.AnyOp {
+	case parser.OpUnknown, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		return false
+	}
+	return x.Quantified || x.AllOp || x.Subquery != nil
+}
+
 // commonArray converts the chosen items to the type they have in common with l and
 // makes an array of them. It is nil if there is no such type, or no array of it.
 func commonArray(cat catalog.Catalog, pos int, l Expr, list []Expr, chosen []int) (Expr, error) {
@@ -160,7 +170,7 @@ func userOperatorArray(cat catalog.Catalog, x *parser.InExpr, name string, l, ar
 func userOperatorSublink(cat catalog.Catalog, x *parser.InExpr, l Expr, inner Node) (Expr, bool, error) {
 	name := QuantifiedName(x)
 	columns := visibleColumns(inner)
-	if _, row := x.Operand.(*parser.RowExpr); cat == nil || row || len(columns) != 1 || name == "" || !catalog.UserOperatorNamed(cat, name) {
+	if _, row := x.Operand.(*parser.RowExpr); cat == nil || row || len(columns) != 1 || name == "" || !calledForItems(x) && !catalog.UserOperatorNamed(cat, name) {
 		return nil, false, nil
 	}
 	column := &OuterColumnRef{Level: 1, Name: columns[0].Name, Type: columns[0].Type}

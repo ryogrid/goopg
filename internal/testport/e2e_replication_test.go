@@ -543,7 +543,8 @@ func TestE2E_PhysicalReplicationSync(t *testing.T) {
 		StartupWait:  30 * time.Second,
 		ShutdownWait: 10 * time.Second,
 		PreCloneHook: func(primary *cluster.Cluster) error {
-			_, err := primary.Query(context.Background(), "CREATE TABLE sync_t (id int)")
+			// The standby does not exist yet: a synchronous commit would wait for it.
+			_, err := primary.Query(context.Background(), "SET synchronous_commit = local; CREATE TABLE sync_t (id int)")
 			return err
 		},
 	})

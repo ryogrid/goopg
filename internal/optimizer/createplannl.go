@@ -423,7 +423,7 @@ func createNestLoopIndexJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 	outerLay := in.lay[:len(in.outer.Output())]
 	outerIndex := outerLay.bindingIndex()
 	keys := make([]Expr, 0, len(innerPath.IndexClauses))
-	for i, c := range innerPath.IndexClauses {
+	for i, c := range equalityClauses(innerPath.IndexClauses) {
 		// The same order assertion `createIndexScanPlan` makes, restated because
 		// this arm REPLACES the key list that function built: a silently
 		// reordered list binds the right values to the wrong index columns and
@@ -509,7 +509,7 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 	outerLay := in.lay[:len(in.outer.Output())]
 	outerIndex := outerLay.bindingIndex()
 	keys := make([]Expr, 0, len(innerPath.IndexClauses))
-	for i, c := range innerPath.IndexClauses {
+	for i, c := range equalityClauses(innerPath.IndexClauses) {
 		if c.indexCol != innerPath.IndexSkipPrefix+i {
 			panic(fmt.Sprintf("createPlan: NLI index clause %d of %s claims index column %d; the index-column order was lost",
 				i, innerPath.IndexInfo.Name, c.indexCol))
@@ -540,7 +540,14 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jtNLI),
 	}
-	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys, p.InnerUnique)
+	// The cache is keyed on what the outer row gives.
+	var params []Expr
+	for i, c := range equalityClauses(innerPath.IndexClauses) {
+		if c.ri != nil {
+			params = append(params, keys[i])
+		}
+	}
+	nli.InnerMemo = memoizeNodeFor(memoPath, is, params, p.InnerUnique)
 	stampPlanCost(nli.InnerMemo, memoPath)
 	return nli, in.publishedLayout(jtNLI)
 }
@@ -599,10 +606,11 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 	outerLay := in.lay[:len(in.outer.Output())]
 	outerIndex := outerLay.bindingIndex()
 	keys := make([]Expr, 0, len(idxPath.IndexClauses))
-	for _, c := range idxPath.IndexClauses {
+	eq := equalityClauses(idxPath.IndexClauses)
+	for _, c := range eq {
 		keys = append(keys, translateToLayout("bitmap probe key", c.key, outerLay, outerIndex))
 	}
-	if len(keys) == 1 {
+	if len(keys) == 1 && len(eq) == len(idxPath.IndexClauses) {
 		bis.Key, bis.Keys = keys[0], nil
 	} else {
 		bis.Key, bis.Keys = nil, keys
@@ -639,12 +647,26 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 		panic("createPlan: PathNestLoop(NLI-bitmap) with jointype RIGHT over a parameterized inner; the preserved side is the probe (R64)")
 	}
 	pairs := in.keyPairs("PathNestLoop(NLI-bitmap)", probeClauses)
-	bhs.BitmapQual = make([]Expr, 0, len(pairs))
-	for i, kp := range pairs {
+	bhs.BitmapQual = make([]Expr, 0, len(idxPath.IndexClauses))
+	i := 0
+	for _, c := range idxPath.IndexClauses {
+		if c.ri == nil {
+			if c.local == nil {
+				continue // a bound that is only near: its condition is in the Filter
+			}
+			local, ok := shiftConjunctForInput(c.local, len(in.outer.Output()))
+			if !ok {
+				panic(fmt.Sprintf("createPlan: bitmap recheck condition %T of %s cannot be moved", c.local, idxPath.IndexInfo.Name))
+			}
+			bhs.BitmapQual = append(bhs.BitmapQual, local)
+			continue
+		}
+		kp := pairs[i]
 		first, second := kp.Right, kp.Left
-		if clauseOuterFirst(probeClauses[i], in.outerRelids) {
+		if clauseOuterFirst(c.ri, in.outerRelids) {
 			first, second = kp.Left, kp.Right
 		}
+		i++
 		bhs.BitmapQual = append(bhs.BitmapQual,
 			&BinaryOp{pos: first.Pos(), Op: parser.OpEq, Left: first, Right: second})
 	}
@@ -699,6 +721,10 @@ func nliProbeWithCond(n Node, leafCond Expr) Node {
 func setNLIProbeKeys(n Node, keys []Expr) {
 	switch x := n.(type) {
 	case *IndexScan:
+		if len(x.RangePrefix) > 0 {
+			x.RangePrefix = keys
+			return
+		}
 		x.Key, x.Keys = nil, nil
 		if len(keys) == 1 && x.SkipPrefix == 0 {
 			x.Key = keys[0]
@@ -707,7 +733,7 @@ func setNLIProbeKeys(n Node, keys []Expr) {
 		}
 	case *IndexOnlyScan:
 		x.Key, x.Keys = nil, nil
-		if len(keys) == 1 && x.SkipPrefix == 0 {
+		if len(keys) == 1 && x.SkipPrefix == 0 && x.LowKey == nil && x.HighKey == nil && x.LeadingNullTest == IndexNullTestNone {
 			x.Key = keys[0]
 		} else {
 			x.Keys = keys

@@ -233,7 +233,7 @@ func indexExprKeyOf(e parser.Expr, tbl *catalog.Table) IndexExprKey {
 	if tbl != nil {
 		if pe, err := optimizer.ResolveIndexPredicate(nil, e, tbl); err == nil && pe != nil {
 			if rt, ok := optimizer.ExprResultType(pe); ok {
-				k.TypeName = rt.Name
+				k.Type = rt
 			}
 		}
 	}

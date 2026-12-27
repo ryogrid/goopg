@@ -975,7 +975,7 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		return o.parallelBuildLazyHashTable(ctx, buildLeft)
 	}
 
-	buildStart := startHashBuild()
+	buildStart := startHashBuild(ctx)
 	if buildLeft {
 		if err := o.left.Open(ctx); err != nil {
 			return false, err
@@ -1033,7 +1033,7 @@ func (o *joinOp) recordBuildTime(ctx *Context, start hashBuildStart) {
 	if ns := time.Since(start.at).Nanoseconds(); ns > st.BuildTimeNs {
 		st.BuildTimeNs = ns
 	}
-	st.BuildTempWritten += tempBlocks.written.Load() - start.tempWritten
+	st.BuildTempWritten += ctx.tempWritten() - start.tempWritten
 }
 
 // releaseBatches drops the batch files a failed or finished join still owns.

@@ -47,6 +47,10 @@ const (
 	concatTSVector
 )
 
+func (m concatMode) isArray() bool {
+	return m == concatArrayCat || m == concatArrayAppend || m == concatArrayPrepend
+}
+
 // concatModeOf is the `||` operator PG resolves for operands l and r. An
 // untyped string literal next to jsonb resolves to jsonb, as an unknown
 // literal adopts the other operand's type; jsonb next to a typed character

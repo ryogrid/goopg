@@ -206,7 +206,8 @@ func (p *PgOutput) newTupleExternal(rel *RelationDef, c Change, fill bool) exter
 		case err != nil:
 			return 0, nil, err
 		case ok:
-			return pgoColText, toastValueText(col.Type, val), nil
+			text, err := toastValueText(&col, val)
+			return pgoColText, text, err
 		case c.Kind != ChangeUpdate:
 			return 0, nil, fmt.Errorf("no chunks for an out-of-line value of an inserted row")
 		case col.ReplIdent && len(c.OldTuple) == 0:
@@ -234,15 +235,20 @@ func oldTupleExternal(keyOnly bool) externalFunc {
 
 // toastValueText is the text form of a rebuilt value. The executor stores
 // bytea's bytes out of line and every other type's text
-// (ToastLargeColumnsIfNeeded, detoastedDatumForType).
-func toastValueText(t catalog.Type, val []byte) []byte {
+// (ToastLargeColumnsIfNeeded, detoastedDatumForType), but an array of an enum as in
+// the row.
+func toastValueText(col *ColumnDef, val []byte) ([]byte, error) {
+	t := col.Type
+	if t.Class != 0 {
+		return enumText(col, val)
+	}
 	if !t.IsArray && strings.EqualFold(t.Name, "bytea") {
 		out := make([]byte, 2+hex.EncodedLen(len(val)))
 		out[0], out[1] = '\\', 'x'
 		hex.Encode(out[2:], val)
-		return out
+		return out, nil
 	}
-	return val
+	return val, nil
 }
 
 // dropToast forgets the values c's new tuple points to once c has been

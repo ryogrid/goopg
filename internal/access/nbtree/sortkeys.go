@@ -40,14 +40,28 @@ func sortByKey[T any](f indexFormat, items []T, key func(*T) ([]byte, storage.It
 	if sorted {
 		return
 	}
+	abbrev, exact := f.abbreviation()
 	keys := make([]sortKey, len(items))
 	for i := range items {
 		k, ptr := key(&items[i])
-		keys[i] = sortKey{f.abbrev(k), k, ptr, i}
+		keys[i] = sortKey{0, k, ptr, i}
+		if abbrev == nil {
+			continue
+		}
+		var ok bool
+		if keys[i].abbrev, ok = abbrev(k); !ok {
+			abbrev, exact = nil, false
+			for j := range i + 1 {
+				keys[j].abbrev = 0
+			}
+		}
 	}
 	slices.SortFunc(keys, func(a, b sortKey) int {
 		if a.abbrev != b.abbrev {
 			return cmp.Compare(a.abbrev, b.abbrev)
+		}
+		if exact {
+			return compareItemPointers(a.ptr, b.ptr)
 		}
 		return compare(a.key, b.key, a.ptr, b.ptr)
 	})
@@ -58,36 +72,50 @@ func sortByKey[T any](f indexFormat, items []T, key func(*T) ([]byte, storage.It
 	copy(items, out)
 }
 
-// abbrev is the abbreviated key of the first attribute. Two keys whose
-// abbreviations are equal have to be compared.
-func (f indexFormat) abbrev(key []byte) uint64 {
+// abbreviation gives the abbreviated key of the first attribute, or nil. Two keys
+// whose abbreviations are equal have to be compared unless they are exact.
+func (f indexFormat) abbreviation() (abbrev func(key []byte) (x uint64, ok bool), exact bool) {
 	if !f.tupleKeys() {
-		return abbrevBytes(key)
+		return func(key []byte) (uint64, bool) { return abbrevBytes(key), true }, false
 	}
 	att := &f.desc.Attrs[0]
-	if att.IntWidth == 0 && att.Abbrev == nil {
-		return 0
+	var value func([]byte) (uint64, bool)
+	switch {
+	case att.Rank != nil:
+		value = att.Rank()
+	case att.IntWidth == 0 && att.Abbrev == nil:
+		return nil, false
 	}
+	// The numbers of an int8 can be those of NULL.
+	exact = len(f.desc.Attrs) == 1 && (att.Rank != nil || att.IntWidth == 2 || att.IntWidth == 4)
+	return func(key []byte) (uint64, bool) { return abbrevAttr(att, value, key) }, exact
+}
+
+func abbrevAttr(att *PGKeyAttr, value func([]byte) (uint64, bool), key []byte) (x uint64, ok bool) {
 	var w pgIndexTupleWalk
 	if w.init(key) != nil {
-		return 0
+		return 0, false
 	}
 	v, null, err := w.next(0, att.PGIndexAttr)
 	switch {
 	case err != nil:
-		return 0
+		return 0, false
 	case null && att.NullsFirst:
-		return 0
+		return 0, true
 	case null:
-		return math.MaxUint64
+		return math.MaxUint64, true
 	}
-	var x uint64
-	switch att.IntWidth {
-	case 0:
+	switch {
+	case value != nil:
+		if x, ok = value(v); !ok {
+			return 0, false
+		}
+		x++ // 0 is NULL
+	case att.IntWidth == 0:
 		x = att.Abbrev(v)
-	case 2:
+	case att.IntWidth == 2:
 		x = uint64(int64(int16(binary.LittleEndian.Uint16(v)))) ^ 1<<63
-	case 4:
+	case att.IntWidth == 4:
 		x = uint64(int64(int32(binary.LittleEndian.Uint32(v)))) ^ 1<<63
 	default:
 		x = binary.LittleEndian.Uint64(v) ^ 1<<63
@@ -95,7 +123,7 @@ func (f indexFormat) abbrev(key []byte) uint64 {
 	if att.Desc {
 		x = ^x
 	}
-	return x
+	return x, true
 }
 
 func abbrevBytes(b []byte) uint64 {

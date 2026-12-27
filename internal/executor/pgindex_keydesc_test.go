@@ -37,7 +37,7 @@ func TestBuildPGIndexKeyDescPhysicalLayout(t *testing.T) {
 		col("d", "timestamptz"),
 	)
 	idx := &catalog.Index{Name: "i", Table: tbl, Method: "btree", Columns: []string{"a", "b", "c", "d"}}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(nil, idx)
 	if err != nil {
 		t.Fatalf("buildPGIndexKeyDesc: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestBuildPGIndexKeyDescPhysicalLayout(t *testing.T) {
 func TestBuildPGIndexKeyDescComparatorIsTheTypesOwn(t *testing.T) {
 	tbl := keyDescTable(col("a", "int4"), col("b", "float8"), col("c", "oid"))
 	idx := &catalog.Index{Name: "i", Table: tbl, Columns: []string{"a", "b", "c"}}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(nil, idx)
 	if err != nil {
 		t.Fatalf("buildPGIndexKeyDesc: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestBuildPGIndexKeyDescOrderingBits(t *testing.T) {
 		ColDescending: []bool{false, true, true},
 		ColNullsFirst: []bool{true, true, false},
 	}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(nil, idx)
 	if err != nil {
 		t.Fatalf("buildPGIndexKeyDesc: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestBuildPGIndexKeyDescOrderingSlicesAreBoundsChecked(t *testing.T) {
 				Name: "i", Table: tbl, Columns: []string{"a", "b", "c"},
 				ColDescending: tc.desc, ColNullsFirst: tc.nullsFF,
 			}
-			d, err := buildPGIndexKeyDesc(idx)
+			d, err := buildPGIndexKeyDesc(nil, idx)
 			if err != nil {
 				t.Fatalf("buildPGIndexKeyDesc: %v", err)
 			}
@@ -167,7 +167,7 @@ func TestBuildPGIndexKeyDescOrderingSlicesAreBoundsChecked(t *testing.T) {
 func TestBuildPGIndexKeyDescCharVsBpchar(t *testing.T) {
 	tbl := keyDescTable(col("q", "char"), col("p", "char", 10))
 	idx := &catalog.Index{Name: "i", Table: tbl, Columns: []string{"q", "p"}}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(nil, idx)
 	if err != nil {
 		t.Fatalf("buildPGIndexKeyDesc: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestBuildPGIndexKeyDescRejects(t *testing.T) {
 		{"array key", &catalog.Index{Name: "i", Table: arrTbl, Columns: []string{"t"}}, "no btree comparator"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := buildPGIndexKeyDesc(tc.idx)
+			d, err := buildPGIndexKeyDesc(nil, tc.idx)
 			if err == nil {
 				t.Fatalf("buildPGIndexKeyDesc returned a descriptor (%d attrs), want an error", d.NKeyAtts())
 			}
@@ -256,7 +256,7 @@ func TestBuildPGIndexKeyDescAcceptsEverySupportedSpelling(t *testing.T) {
 	for _, sp := range spellings {
 		t.Run(sp, func(t *testing.T) {
 			tbl := keyDescTable(col("a", sp))
-			d, err := buildPGIndexKeyDesc(&catalog.Index{Name: "i", Table: tbl, Columns: []string{"a"}})
+			d, err := buildPGIndexKeyDesc(nil, &catalog.Index{Name: "i", Table: tbl, Columns: []string{"a"}})
 			if err != nil {
 				t.Fatalf("type %q: %v", sp, err)
 			}
@@ -277,7 +277,7 @@ func TestBuildPGIndexKeyDescDomainFollowsBaseType(t *testing.T) {
 	tbl := keyDescTable(catalog.Column{
 		Name: "d", Type: catalog.Type{Name: "int8"}, DeclaredTypeName: "positive_bigint",
 	})
-	d, err := buildPGIndexKeyDesc(&catalog.Index{Name: "i", Table: tbl, Columns: []string{"d"}})
+	d, err := buildPGIndexKeyDesc(nil, &catalog.Index{Name: "i", Table: tbl, Columns: []string{"d"}})
 	if err != nil {
 		t.Fatalf("buildPGIndexKeyDesc: %v", err)
 	}

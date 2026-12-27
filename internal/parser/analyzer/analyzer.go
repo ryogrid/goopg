@@ -1786,6 +1786,13 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				(isBits(rightTyp) && isUnknownType(leftTyp)) {
 				return catalog.Type{Name: "varbit"}, nil
 			}
+			// A cast is reported as unknown: the planner knows its type.
+			if _, isCast := x.Left.(*parser.CastExpr); isCast && isUnknownType(leftTyp) && isUnknownType(rightTyp) {
+				return catalog.Type{Name: "unknown"}, nil
+			}
+			if _, isCast := x.Right.(*parser.CastExpr); isCast && isUnknownType(leftTyp) && isUnknownType(rightTyp) {
+				return catalog.Type{Name: "unknown"}, nil
+			}
 			// Require at least one string-like (or unknown) operand.
 			// When one side is non-string but the other is string-like,
 			// PostgreSQL implicitly casts the non-string side to text

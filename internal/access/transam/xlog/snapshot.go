@@ -26,6 +26,7 @@
 package xlog
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -79,6 +80,9 @@ type ColumnDef struct {
 	// a subtransaction that was rolled back is one (M0149-0067).
 	Dropped bool
 	Type    catalog.Type
+	// Enum is the type of the values if Type is an enum of the user or an array of
+	// one: a stored value is the OID of a label.
+	Enum    *catalog.EnumType `json:",omitempty"`
 	NotNull bool
 	Ordinal int
 	// Typmod is pg_attribute.atttypmod (-1 for none), which the Relation
@@ -105,7 +109,7 @@ type ColumnDef struct {
 // reports none. The executor installs it (xlog cannot import the executor,
 // which owns the Datum type); nil leaves every missing attribute NULL.
 // M0149-0073d.
-var MissingValueText func(col catalog.Column) (string, bool)
+var MissingValueText func(cat *catalog.InMemory, dbOid uint32, col catalog.Column) (string, bool)
 
 // CatalogSnapshot is the slot-creation-time view of all user
 // tables. Lookup is keyed by RelOid because the WAL records
@@ -178,6 +182,7 @@ func relationDefFor(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) *Rel
 			Dropped:   col.Dropped,
 			Name:      col.Name,
 			Type:      col.Type,
+			Enum:      c.EnumOfColumn(&t.Columns[i], t.DBOid),
 			NotNull:   col.NotNull,
 			Ordinal:   col.Ordinal,
 			Typmod:    nodes.ColumnTypmod(col.Type.Name, col.Type.Args),
@@ -185,7 +190,7 @@ func relationDefFor(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) *Rel
 			Generated: columnGenerated(col),
 		}
 		if MissingValueText != nil {
-			def.Columns[i].Missing, def.Columns[i].HasMissing = MissingValueText(col)
+			def.Columns[i].Missing, def.Columns[i].HasMissing = MissingValueText(c, t.DBOid, col)
 		}
 	}
 	return def
@@ -267,7 +272,7 @@ func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, ch
 	if !found {
 		return def, false, ok
 	}
-	if ok && relationDefMatches(def, t) {
+	if ok && relationDefMatches(s.live, def, t) {
 		return def, false, true
 	}
 	fresh := relationDefFor(s.live, t, s.dbOid...)
@@ -281,7 +286,7 @@ func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, ch
 // describes t: the names, the replica identity and every column's name,
 // type, array-ness and NOT NULL. A typmod-only change (varchar(10) →
 // varchar(20)) is not detected.
-func relationDefMatches(def *RelationDef, t *catalog.Table) bool {
+func relationDefMatches(c *catalog.InMemory, def *RelationDef, t *catalog.Table) bool {
 	if def.Name != t.Name || def.Schema != t.Schema || len(def.Columns) != len(t.Columns) ||
 		def.ReplIdent != catalog.ReplIdentOrDefault(t.ReplicaIdentity)[0] {
 		return false
@@ -289,11 +294,23 @@ func relationDefMatches(def *RelationDef, t *catalog.Table) bool {
 	for i, col := range t.Columns {
 		dc := def.Columns[i]
 		if dc.Name != col.Name || dc.Dropped != col.Dropped || dc.NotNull != col.NotNull || dc.Type.IsArray != col.Type.IsArray ||
-			dc.Type.Name != col.Type.Name {
+			dc.Type.Name != col.Type.Name || !sameLabels(dc.Enum, c.EnumOfColumn(&t.Columns[i], t.DBOid)) {
 			return false
 		}
 	}
 	return true
+}
+
+// sameLabels says that two states of an enum type give the same labels.
+func sameLabels(a, b *catalog.EnumType) bool {
+	if a == b {
+		return true
+	}
+	return a != nil && b != nil && a.OID == b.OID && len(a.Values) == len(b.Values) &&
+		!slices.ContainsFunc(a.Values, func(v catalog.EnumValue) bool {
+			w := b.ByOID(v.OID)
+			return w == nil || w.Label != v.Label
+		})
 }
 
 // Len reports the number of tables captured. Used by tests and
