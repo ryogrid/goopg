@@ -358,6 +358,105 @@ each. Nothing is sent before the answer is read: if the cached connection turns 
 anew as in upstream's `GetConnection`, for all scans that have it. An error is reported by the same statement as before. Below a savepoint the
 answer is waited for at once.
 
+## 10b. Remote estimates of several servers at once (S-17)
+
+With `use_remote_estimate` the planner asks a server with EXPLAIN for the cost of each path that it could send there, and START TRANSACTION comes before
+the first one. Upstream, and goopg until now, waits for each answer before it plans the next partition. 16 PostgreSQL shards with a round trip
+of 4 ms, TPC-H-like data of scale factor 0.2, second and later runs in a session, ms (busy host):
+
+| query | planning, one after the other | planning, overlapped | execution, both | PostgreSQL, planning | PostgreSQL, execution |
+|---|---|---|---|---|---|
+| Q12 with the join in a CTE | 903–943 | 77–213 | 73–331 | 739–1296 | 250–637 |
+| Q18 by `order_qty` | 987–1193 | 130–316 | 376–808 | 695–1329 | 432–939 |
+| Q12 | 1234–1539 | 108–253 | 1017–2627 | 927–1231 | 1207–1900 |
+| Q18 | 1778–2024 | 212–343 | 1638–3109 | 1770–2369 | 3678–7120 |
+
+The statements for different servers do not depend on each other. While one server answers, the partitions on the others can be planned.
+
+**What the core offers.** Two things in `optimizer/fdwapi.go`, both optional and without any knowledge of a wrapper:
+
+- `FdwWaitRoutine`, an interface that the routine of a wrapper can have: `PlanningWaitsFor(scan *ForeignScan) any` names what its planning
+  callbacks for this table, or for a join or grouping of it, may wait for. It is a comparable value, nil if they never wait. postgres_fdw gives the server's OID if `use_remote_estimate`
+  is on for the table, else nil.
+- `FdwEnv.Wait()`, which a callback calls after it has sent a request and before it reads the answer. The core may plan other relations before it
+  returns. Where there is nothing else to do it returns at once.
+
+A wrapper without the interface, a local table and a wrapper that never calls `Wait` are planned as before.
+
+**`planState.overlapped(keys, f)`** (`optimizer/overlap.go`) replaces the `for` of a loop over relations. `keys[i]` is the value of `PlanningWaitsFor`
+for relation i; `f(i)` plans it and returns false to end the loop.
+
+- With fewer than two different keys that are not nil it is the plain loop: no coroutine is made for one server, without remote estimates, or for local tables.
+- Otherwise there is one coroutine (`iter.Pull`) for each key, which runs `f` for the relations of that key in their order. Those without a key are run
+  by the caller, before the others.
+- The coroutines are resumed in turn, in the order of their first relation. `Wait` gives the turn to the next. When all have had a turn, the first reads
+  its answer, for which it has waited one round trip; the others' have arrived meanwhile. No answer is polled for.
+- **One goroutine runs at any time.** A coroutine switch is a direct hand-over, so nothing in the planner needs a lock, and there are no data races. What
+  can differ from the plain loop is only the order in which bodies that contain a `Wait` are interleaved.
+
+Loops that use it: the sizes and then the paths of the members of an Append (`sizeAppendMembers`, `addAppendRelChildPaths`), `partitionBuilder.level`,
+the joins of partitions (`tryPartitionwiseJoin`), their grouping (`groupPartitions`), base relations of a join search (`sizeForeignRels`,
+`addForeignPaths`), and scans outside a join search (`planForeignLeaves`). Joins of the search itself, the last ORDER BY and LIMIT stay as they are.
+
+**Same statements.** A key is a server, and connections belong to a server and a user, so one connection is used by one coroutine only. Several partitions
+on a server are planned one after the other, and each server gets the same statements in the same order as without this. What a body computes must not
+depend on the bodies of other servers. Two things did:
+
+- `RelationIndex`, which is the alias of a subquery in the remote SQL (`s5`), counts the joins of members that exist. `tryPartitionwiseJoin` gives each
+  member its number before the loop.
+- `derive`: which side of an equality of a class is on the left is decided by the first relation that asks for its clauses. If such an equality
+  compares two foreign tables on different servers, the paths of the base relations are made in a plain loop (`deriveTogether`); their sizes still
+  overlap. Members of partitioned tables have their own copies of the clauses.
+
+More statements than before are sent only where the loop ends early. With row marks (`FOR UPDATE`) `level` refuses the first member, so that loop stays a
+plain one. A grouping without any path for one partition, or an error, can leave EXPLAINs sent to other servers that the plain loop had not reached.
+
+**Nested partitions.** Where a member is partitioned itself, the numbers of its joins are not known beforehand, and that level stays a plain loop; the level
+of its partitions, where the servers are, overlaps. A loop inside a coroutine is a plain loop. So coroutines are never nested. The members of an
+Append are a flat list for all levels, so their estimates overlap across them. With 12 months of 16 shards the joins of partitions take 12 round trips and not 192.
+
+**planState.** Its fields are of three kinds. Memos (`fdwMemo`, `indexFiles`, …) can be filled in any order. Fields that hold for the time of a call
+(`draft`, `lock`, `parent`, `ctes`, `viewOwner`, …) are set where a query level is planned, and no body of these loops plans one. `Wait` checks this: it does not
+give up its turn if a query level is being planned that was not when the loop began (`depth`), or if `draft` has been changed.
+`fdwErr`, the first error of a wrapper, is kept per relation during the loop, see below.
+
+**Errors.** Upstream reports the first error in the order of the partitions, and stops there. With the plain loop goopg does the same. In `overlapped`, when
+`f(i)` fails, no relation after i is begun, and coroutines that are at one after i are stopped; those at a relation before i go on until
+they have passed i. The error of the smallest i is reported, which is the one of the plain loop, also if two servers fail.
+
+The price: a server after the failed one may have an open EXPLAIN, which the abort cancels. If that server does not answer at all, the abort waits for it up
+to 30 seconds and gives a warning, as upstream does for an asynchronous FETCH; the plain loop would not have asked it. With several such servers
+`parallel_abort` makes that one wait instead of one for each.
+
+**Panics.** A panic in a coroutine goes on in the caller of `next`, as if the loop had been plain (`iter.Pull` does this); the `recover` of the planner turns
+it into an error, and `planningStopped` ends the first planning. `overlapped` stops the other coroutines in a `defer`. A stopped one gets a private panic value out of `Wait`, which
+unwinds its frames with their `defer`s and is caught at the bottom of the coroutine, so none is left behind. The stack that is logged for a panic is that of the loop, not of the
+coroutine.
+
+**Locks.** No callback may hold a mutex when it calls `Wait`, which its comment says. postgres_fdw holds none: the connection cache belongs to the session, and the
+functions of the catalog release theirs before they return. No code of the server binds a goroutine to a thread (`LockOSThread`). The activity of a backend is found by the labels of
+the goroutine, which a coroutine inherits.
+
+**postgres_fdw.** `remoteEstimate` gets the connection with START TRANSACTION as its pending request (§10a) and calls `Wait` if there is one; then reads that
+answer, sends EXPLAIN, makes it the pending request (`pendingEstimate`), calls `Wait`, and reads the answer.
+
+- **Unread answers.** After an error, answers of other servers can be unread. They are pending requests like the FETCH of an async scan. The abort of the
+  transaction, or of the savepoint, treats them as that: an answer that is there is read, else the statement is cancelled (`pgfdw_cancel_query`). If
+  a connection is used again without an abort, `getConnection` processes the pending request first. COMMIT and RELEASE do so too (`finishPending`); an
+  EXPLAIN that failed fails them, since the remote transaction is lost. Whoever reads an answer leaves it, or its error, in the request for its owner.
+- **Dead connections.** START TRANSACTION is read before anything else is sent, so a cached connection that is dead is replaced as in §10a.
+- **Savepoints.** Below a savepoint START TRANSACTION and SAVEPOINT are waited for at once, as in §10a. Only the EXPLAINs overlap.
+- **Cancel and statement_timeout** end the wait for the answer that is being read, by the context of the statement as before. This is the error of relation i above. The relations before it
+  that still wait end in the same way, as the context is done, and the abort cancels the open EXPLAINs. While other coroutines run, nothing waits, so there is no place where a cancel is not noticed.
+
+**Not changed.** Making a new connection (seven round trips) is still done one server after the other. The transaction and all statements are those of upstream.
+
+**Tests.** `optimizer/overlap_test.go`: order of turns, one key, no key, every combination of two errors compared with the plain loop, errors that are only noted, panic and stop with
+`defer`s, a loop in a loop, another query level, `deriveTogether`. `postgresfdw/estimate_pending_test.go`: COMMIT and abort with an unread EXPLAIN or START TRANSACTION, on good and
+dead connections. `TestPort_PostgresFdwEstimates` makes EXPLAINs wait by locks on the shards: three servers are asked at the same time; plans with costs equal to those of the same partitions on one
+server, which is the plain loop; a cancel in a savepoint and of the statement; two servers that fail, the later one first; the session afterwards. The comparisons with PostgreSQL run as before.
+By hand: plans with costs, and the statements in the logs of 16 shards, of 26 queries with and without partitionwise joins, equal byte for byte to those of the version before.
+
 ## 11. goopg as a shard (S-14)
 
 A coordinator reads a shard with `DECLARE`, then `FETCH` 100 or more rows at a time. Only the FETCH is asynchronous, so what a shard does at DECLARE
