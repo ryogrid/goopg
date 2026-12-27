@@ -112,6 +112,9 @@ func pgIndexTupleKey(ctx *Context, desc *nbtree.PGIndexKeyDesc, cols []*catalog.
 			// pointer would index the reference rather than the value.
 			return nil, false, fmt.Errorf("pgIndexTupleKey: key attribute %d is an unresolved TOAST pointer", i+1)
 		}
+		if err := ctx.recordOrderError(cols[i].Type); err != nil {
+			return nil, false, err
+		}
 		img, encErr := encodeValuePGCtx(cols[i].Type, d, ctx, 0)
 		if encErr != nil {
 			return nil, false, fmt.Errorf("pgIndexTupleKey: key attribute %d (%s): %w", i+1, cols[i].Type.Name, encErr)

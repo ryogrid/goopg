@@ -675,7 +675,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 		} else {
 			col = findColumnByName(idx.Table, name)
 		}
-		if col == nil || col.Type.IsArray {
+		if col == nil || col.Type.IsArray || col.Type.Class == catalog.ClassComposite {
 			return false
 		}
 		typ := col.Type.Name
@@ -853,6 +853,14 @@ func init() {
 	catalog.SetIndexFormatStoresNullKeysFunc(func(idx *catalog.Index) bool {
 		if !pgIndexTupleKeys || idx == nil {
 			return false
+		}
+		if indexHasUserKey(nil, idx) { // cannot be described without the catalog
+			for i, name := range idx.Columns {
+				if _, _, ok := pgIndexExprKey(nil, idx, i); name == "" && !ok {
+					return false
+				}
+			}
+			return true
 		}
 		_, err := buildPGIndexKeyDesc(nil, idx)
 		return err == nil

@@ -3,6 +3,7 @@ package optimizer
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -11,12 +12,13 @@ import (
 // `x IS NOT NULL` is implied by a clause strict for x — never by a
 // non-strict one, and `x IS NULL` by nothing but itself.
 func TestProvePartialIndexPredicateNullTest(t *testing.T) {
-	x := func() Expr { return &ColumnRef{Name: "x"} }
-	y := func() Expr { return &ColumnRef{Name: "y", Index: 1} }
+	x := func() Expr { return &ColumnRef{Name: "x", Type: catalog.Type{Name: "int4"}} }
+	y := func() Expr { return &ColumnRef{Name: "y", Index: 1, Type: catalog.Type{Name: "int4"}} }
 	notNull := func(e Expr) Expr { return &IsNullExpr{Operand: e, Negated: true} }
 	isNull := func(e Expr) Expr { return &IsNullExpr{Operand: e} }
 	bin := func(op parser.OpCode, l, r Expr) Expr { return &BinaryOp{Op: op, Left: l, Right: r} }
 	one := func() Expr { return &IntegerConst{Value: 1} }
+	row := &ColumnRef{Name: "r", Type: catalog.Type{Name: "ct", Class: catalog.ClassComposite}}
 	for _, tc := range []struct {
 		name        string
 		pred, claus Expr
@@ -32,6 +34,7 @@ func TestProvePartialIndexPredicateNullTest(t *testing.T) {
 		{"IS NULL predicate is not implied by a strict clause", isNull(x()), bin(parser.OpGt, x(), one()), false},
 		{"OR is not strict", notNull(x()), bin(parser.OpOr, bin(parser.OpGt, x(), one()), bin(parser.OpGt, y(), one())), false},
 		{"concat is not proven strict", notNull(x()), bin(parser.OpEq, bin(parser.OpConcat, x(), one()), one()), false},
+		{"a row can have NULL fields", notNull(row), bin(parser.OpGt, row, row), false},
 		{"negation mismatch", isNull(x()), notNull(x()), false},
 	} {
 		if got := provePartialIndexPredicate(tc.pred, tc.claus); got != tc.want {

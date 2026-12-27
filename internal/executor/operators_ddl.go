@@ -14257,14 +14257,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
 						if !isSupportedBTreeKeyType(typ.Name) {
-							// Also accept user-defined enum types (M0097-0022)
-							// and composite types (record_ops, M0149-0046b).
-							isEnum := false
-							if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-								_, isEnum = im.LookupEnum(typ.Name)
-								isEnum = isEnum || len(im.LookupCompositeTypeFields(typ.Name)) > 0
-							}
-							if !isEnum {
+							if o.ctx.inMemory().TypeClass(typ, tbl.DBOid) == 0 {
 								return btreeKeyTypeRejectionError(typ.Name, pos)
 							}
 						}
@@ -14282,14 +14275,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			return checkIndexColumns(tbl, []string{name}, xp != nil && xp.IsConstraint)
 		}
 		if !isSupportedBTreeKeyType(col.Type.Name) {
-			// Also accept user-defined enum types (M0097-0022) and
-			// composite types (record_ops, M0149-0046b).
-			isEnum := false
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				_, isEnum = im.LookupEnum(col.Type.Name)
-				isEnum = isEnum || len(im.LookupCompositeTypeFields(col.Type.Name)) > 0
-			}
-			if !isEnum {
+			if col.Type.Class == 0 {
 				return btreeKeyTypeRejectionError(col.Type.Name, pos)
 			}
 		}
@@ -21701,7 +21687,7 @@ func domainColumnType(t, base catalog.Type) catalog.Type {
 	if t.IsArray && base.IsArray {
 		base.Name += "[]"
 	}
-	t.Name, t.IsArray = base.Name, t.IsArray || base.IsArray
+	t.Name, t.IsArray, t.RowTypeOID = base.Name, t.IsArray || base.IsArray, base.RowTypeOID
 	if len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}

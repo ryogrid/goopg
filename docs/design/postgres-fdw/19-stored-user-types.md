@@ -160,10 +160,18 @@ but it touches every place that reads the text (over 40) and is not needed for r
 
 **Attribute numbers.** `CompositeField` gets `Dropped` and keeps its place; the number is the place plus one. `DROP ATTRIBUTE` marks the field, and
 `pg_attribute` gets the row `........pg.dropped.N........`. All loops over `Fields` that mean the visible ones must skip it. To let the compiler help, `Fields`
-is renamed to `Attrs` and a method `Visible()` is added. The row type of a table takes the table's columns, which know both already.
+is renamed to `Attrs` and a method `Visible()` is added.
+
+The row type of a table takes the table's columns. goopg's `ALTER TABLE ... DROP COLUMN` takes the column out of the rows and gives those behind it new numbers, so a
+table never has a dropped attribute, and values of its row type that are stored elsewhere would be read wrongly. Therefore DROP COLUMN writes those tables again
+(`row_type_changes.go`): each value is read with the old row type, in which the column is marked as dropped, and stored with the new one; their indexes are built
+again, the statistics of these columns go. PostgreSQL touches none of them. ADD COLUMN and RENAME COLUMN need nothing.
 
 **Index keys.** The stored value, with a comparator of `record_cmp`: for each attribute that is not dropped, the comparator of its type from part A. The row type
 is looked up by the OID in the value's header.
+An attribute without an order (json) is refused at the first row (`could not identify a comparison function for type json`), by PostgreSQL at the first comparison.
+
+**Statistics.** `pg_statistic` has the values as tuples, in memory they are texts. A change of a type in them (attributes, labels) encodes the texts before and decodes them after it.
 
 **DDL.** `find_composite_type_dependencies` over `pg_depend`, called where PostgreSQL calls it (ALTER TYPE, ALTER TABLE, and typecmds.c for domain
 constraints), with its messages. Without it a value with an attribute of the old type would be read as the new one, so it belongs to this part.
@@ -196,7 +204,8 @@ Until then `RENAME VALUE` of an enum that is the subtype of a range used in a co
 
 Not supported, and there is no conversion. `goopg_features` of a new directory has the line `enum-oids`. The server refuses a directory without that line if
 an enum type exists in one of its databases (`checkUserTypeFormats`, `database files are incompatible with server`, with the hint to dump and load); otherwise it adds the line.
-Directories without enum types, the TPC-H and TPC-DS ones included, go on working. A directory that PostgreSQL made gets the line when it is adopted. Parts B and C get lines of their own.
+Directories without enum types, the TPC-H and TPC-DS ones included, go on working. A directory that PostgreSQL made gets the line when it is adopted. Part B has the line `composite-tuples`; it counts
+composite types and columns with the row type of a relation. Part C gets one of its own.
 
 ## 9. What must not get worse
 
@@ -215,7 +224,7 @@ Plans can change for tables with enum columns, by smaller tables and right histo
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 6 are done.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 7 are done.
 
 1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
 2. Immutable `EnumType`; even and odd OIDs.
@@ -229,13 +238,17 @@ Each step is a commit that passes all tests. Steps 1 to 5 are right without the 
      no key is an enum or an array of one (a composite with an enum attribute), or if an expression beside an enum has no known type; the latter is not refused.
    - A hash index with an enum has the tuple format too, but is not published: PostgreSQL would look for hash pages.
    - `RENAME VALUE` renames the labels in the loaded statistics; they are not dropped. The `stavalues` of an array column are an array of arrays (`_int4` in the header), for built-in elements
-     too: PostgreSQL crashed on the texts that were there. For a composite column they are still texts.
+     too: PostgreSQL crashed on the texts that were there.
    - `pg_index.indcollation` of a key of a user's type is 0 and `indclass` is `enum_ops` or `array_ops`; with the values before PostgreSQL used no such index, or refused the table.
    - A label that a statement meets for the first time in the text of an array or a composite value is looked up in the live state too (`labelOfValue`), as an unknown OID is; what a user
      writes is not.
    - An index build numbers the labels once and sorts by the numbers.
    - BRIN on an enum is still accepted (without storage).
-7. **B:** dropped attributes and refusals, then format and index comparator.
+7. **B:** dropped attributes and refusals, then format and index comparator. What came out differently:
+   - Tables with values of a table's row type are written again by DROP COLUMN (section 5).
+   - `x IS [NOT] NULL` of a composite column was taken as a condition for an index and folded for a NOT NULL column; it is a question about the fields (`argisrow`).
+   - The planner knew nothing of NULLs in indexes with a key of a user's type and did not use them for an order.
+   - The row of a domain in `pg_type` had `textout` for each base type that is not a scalar of the system; PostgreSQL printed the bytes.
 8. **C:** ranges.
 
 A is estimated at 1,200 to 1,800 lines with tests, more than the first estimate, because steps 1 to 5 are in it; B at 1,500 to 2,500; C at 300 to 500.
@@ -249,6 +262,8 @@ across a rename.
 
 ## 11. Known gaps
 
-- Between A and B an enum inside a composite is still a label in a text; a rename stays wrong there, and in a range until C.
+- A rename of a label stays wrong in a range until C.
+- PostgreSQL cannot follow goopg's TOAST pointers (13 bytes instead of 18), in columns of any type.
+- `ROW(...)::ct` in a stored expression (DEFAULT, CHECK) is a text: it fails after an attribute is dropped or a label in it renamed. PostgreSQL has a constant there.
 - Sorting across a renumbering within one statement (section 3).
 - A PL/pgSQL variable, and a cursor that is open, show the old label after `RENAME VALUE` in the same transaction; the scans of the function that renames follow it.

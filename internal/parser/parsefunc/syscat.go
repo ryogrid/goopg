@@ -1246,3 +1246,21 @@ func (c *Catalog) BtreeOpclass(name string, typeOID uint32) (uint32, error) {
 	}
 	return oid, nil
 }
+
+// TypeFunction is the typoutput ("out") or typsend ("send") of a built-in type that has
+// functions of its own, or 0.
+func TypeFunction(oid uint32, kind string) uint32 {
+	b := builtins()
+	t := b.types[oid]
+	if t == nil {
+		return 0
+	}
+	for _, name := range []string{t.Name + kind, t.Name + "_" + kind} {
+		for _, p := range b.procByName[name] {
+			if len(p.ArgTypes) == 1 && p.ArgTypes[0] == oid {
+				return p.OID
+			}
+		}
+	}
+	return 0
+}

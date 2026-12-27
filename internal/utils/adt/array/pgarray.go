@@ -44,8 +44,15 @@ type OutputStyle struct {
 	RegOut func(typeName string, oid uint32) string
 	// RegAsOID leaves RegOut to the roles in an aclitem.
 	RegAsOID bool
-	// EnumOut is set for an array of an enum of the user: the label for an OID.
-	EnumOut func(oid uint32) (string, error)
+	// Elem is set for an array of an enum or a composite type.
+	Elem *ElemReader
+}
+
+// ElemReader reads the elements of a type that is not built in.
+type ElemReader struct {
+	Align int
+	// Text is the text of the element at the start of data and its stored length.
+	Text func(data []byte) (string, int, error)
 }
 
 // DefaultOutputStyle writes OIDs as numbers.
@@ -286,8 +293,8 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	if !ok {
 		size, align, varlena = -1, 4, true
 	}
-	if st.EnumOut != nil {
-		size, align, varlena = 4, 4, false
+	if st.Elem != nil {
+		size, align, varlena, ok = 0, st.Elem.Align, false, false
 	}
 	// Legacy-blob compatibility for the interval/uuid/numeric element flip.
 	// Before those arms existed, ElemTypeInfo returned !ok for all three and the
@@ -387,9 +394,9 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 	if len(data) < size {
 		return "", 0, fmt.Errorf("truncated fixed array element")
 	}
-	if st.EnumOut != nil {
-		label, err := st.EnumOut(binary.LittleEndian.Uint32(data))
-		return QuoteTextElem(label), 4, err
+	if st.Elem != nil {
+		text, n, err := st.Elem.Text(data)
+		return QuoteTextElem(text), n, err
 	}
 	switch lower {
 	case "money":
@@ -557,6 +564,39 @@ func QuoteTextElem(s string) string {
 		return sb.String()
 	}
 	return s
+}
+
+// QuoteRecordField quotes the field that begins at start, as record_out does.
+func QuoteRecordField(out []byte, start int) []byte {
+	field := out[start:]
+	quote, double := len(field) == 0, 0
+	for _, c := range field {
+		switch c {
+		case '"', '\\':
+			quote = true
+			double++
+		case '(', ')', ',', ' ', '\t', '\n', '\r', '\v', '\f':
+			quote = true
+		}
+	}
+	if !quote {
+		return out
+	}
+	if double == 0 {
+		out = append(out, '"', '"')
+		copy(out[start+1:], out[start:len(out)-2])
+		out[start] = '"'
+		return out
+	}
+	raw := bytes.Clone(field)
+	out = append(out[:start], '"')
+	for _, c := range raw {
+		if c == '"' || c == '\\' {
+			out = append(out, c)
+		}
+		out = append(out, c)
+	}
+	return append(out, '"')
 }
 
 func alignPad(off, align int) int {

@@ -175,7 +175,9 @@ func negatedClause(e Expr) Expr {
 	case *BooleanConst:
 		return &BooleanConst{pos: x.pos, Value: !x.Value}
 	case *IsNullExpr:
-		return &IsNullExpr{pos: x.pos, Operand: x.Operand, Negated: !x.Negated}
+		if plainNullTest(x) {
+			return &IsNullExpr{pos: x.pos, Operand: x.Operand, Negated: !x.Negated}
+		}
 	case *IsBoolExpr:
 		c := *x
 		c.Negated = !x.Negated

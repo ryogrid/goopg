@@ -443,7 +443,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	indexOnly, unread := false, false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rel.baseLeaf) && !hasExprKeyColumn(idx) {
 		if needed := s.neededColumnsOfRel(rel, tbl); needed != nil {
-			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
+			ioCovered, indexOnly = indexCoversColumns(idx, needed)
 			unread = len(needed) == 0
 		}
 	}
@@ -627,7 +627,7 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 	indexOnly, unread := false, false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) {
 		if needed := s.neededColumnsOfRel(rel, tbl); needed != nil {
-			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
+			ioCovered, indexOnly = indexCoversColumns(idx, needed)
 			unread = len(needed) == 0
 		}
 	}

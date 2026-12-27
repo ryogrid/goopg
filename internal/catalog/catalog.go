@@ -403,7 +403,7 @@ type Type struct {
 	// DU-002 slice 62.
 	IsArray bool
 	// Class says of a stored column how the values of a user's type, or the
-	// elements of an array of it, are stored: ClassEnum, or 0 for a built-in type
+	// elements of an array of it, are stored: ClassEnum, ClassComposite, or 0 for a built-in type
 	// and for one that is stored as its text. A domain has the class of its base
 	// type. It is known where a column gets its type, and so a tuple can be
 	// walked without the type.
@@ -22272,33 +22272,12 @@ func (c *InMemory) AllEnums() []*EnumType {
 	return out
 }
 
-// ClassEnum is the Class of a type of enum.
-const ClassEnum = 'e'
-
-// TypeClass is the Class of a column of type t in a database.
-func (c *InMemory) TypeClass(t Type, dbOid uint32) byte {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.typeClassLocked(&t, dbOid)
-}
-
-func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
-	if c.enumOfTypeLocked(t, dbOid) != nil {
-		return ClassEnum
-	}
-	return 0
-}
-
 func (c *InMemory) enumOfTypeLocked(t *Type, dbOid uint32) *EnumType {
 	if t.RowTypeOID != 0 || t.Name == "text" || TypeNameToOID(t.Name) != OIDText {
 		return nil
 	}
-	dbs := []uint32{dbOid}
-	if NamespaceDBOid(dbOid) == DefaultDBOid { // one database, by two numbers
-		dbs = []uint32{DefaultDBOid, PostgresDBOid}
-	}
-	for i := range dbs {
-		if et := c.enumOfNameLocked(t.Name, dbs[i:i+1]); et != nil {
+	for _, db := range sameDatabase(dbOid) {
+		if et := c.enumOfNameLocked(t.Name, []uint32{db}); et != nil {
 			return et
 		}
 	}
@@ -22974,7 +22953,7 @@ func (c *InMemory) ResolveIndexColumnOpclassOID(explicitName string, t Type, met
 // defaultColumnOpclass is the class of an index column of type t without an
 // explicit one, or 0.
 func defaultColumnOpclass(t Type, methodOID uint32) uint32 {
-	const enumHashOps, arrayHashOps = 10070, 10001
+	const enumHashOps, arrayHashOps, recordHashOps = 10070, 10001, 10035
 	hash := methodOID == AccessMethodOIDByName("hash")
 	switch {
 	case t.IsArray && hash:
@@ -22985,6 +22964,10 @@ func defaultColumnOpclass(t Type, methodOID uint32) uint32 {
 		return enumHashOps
 	case t.Class == ClassEnum:
 		return builtinColumnOpclassOIDs["enum_ops"]
+	case t.Class == ClassComposite && hash:
+		return recordHashOps
+	case t.Class == ClassComposite:
+		return builtinColumnOpclassOIDs["record_ops"]
 	}
 	name, _ := defaultColumnOpclassNameForType(t.Name)
 	return builtinColumnOpclassOIDs[name]

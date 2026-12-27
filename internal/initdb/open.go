@@ -4971,7 +4971,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
 				columns := make(map[int]catalog.ColumnStats, len(rows))
 				for _, sr := range rows {
-					columns[int(sr.StaAttNum)-1] = columnStatsOf(cat, sr)
+					columns[int(sr.StaAttNum)-1] = columnStatsOf(cat, nsDBOid, sr)
 				}
 				executor.RestoreIndexKeyRelation(cat, idx, columns)
 			}
@@ -4987,7 +4987,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx < 0 || idx >= len(colStats) {
 				continue
 			}
-			cs := columnStatsOf(cat, sr)
+			cs := columnStatsOf(cat, nsDBOid, sr)
 			if sr.StaInherit {
 				if inhStats == nil {
 					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
@@ -5031,13 +5031,21 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 }
 
 // columnStatsOf is a row of pg_statistic as the planner's statistics.
-func columnStatsOf(cat *catalog.InMemory, sr catalog.PGStatisticRow) catalog.ColumnStats {
-	if sr.EnumOID != 0 {
-		et := cat.LiveEnum(sr.EnumOID)
+func columnStatsOf(cat *catalog.InMemory, dbOid uint32, sr catalog.PGStatisticRow) catalog.ColumnStats {
+	if sr.ElemOID != 0 {
+		et := cat.LiveEnum(sr.ElemOID)
 		if et == nil {
-			et, _ = cat.LookupEnumByArrayOID(sr.EnumOID)
+			et, _ = cat.LookupEnumByArrayOID(sr.ElemOID)
 		}
-		if et == nil || !executor.EnumStatLabels(et, sr.MCVValues) || !executor.EnumStatLabels(et, sr.HistBounds) {
+		switch {
+		case et == nil:
+			if sr.Values[0] != nil {
+				sr.MCVValues, _ = executor.RowStatValues(cat, dbOid, sr.Values[0])
+			}
+			if sr.Values[1] != nil && sr.StaKind2 == 2 {
+				sr.HistBounds, _ = executor.RowStatValues(cat, dbOid, sr.Values[1])
+			}
+		case !executor.EnumStatLabels(et, sr.MCVValues) || !executor.EnumStatLabels(et, sr.HistBounds):
 			sr.MCVValues, sr.HistBounds = nil, nil
 		}
 	}

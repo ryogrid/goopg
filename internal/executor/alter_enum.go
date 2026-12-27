@@ -76,6 +76,7 @@ func (o *ddlOp) renameEnumLabel(cat *catalog.InMemory, s *parser.AlterTypeStmt) 
 		return err
 	}
 	follow := o.storedLabels(cat, old, s.RenameOldValue, s.RenameNewValue)
+	followStats := o.keepTypeStatistics(old.OID)
 	if err := cat.RenameEnumValue(old.Name, s.RenameOldValue, s.RenameNewValue, o.ctx.CurrentDatabaseOid); err != nil {
 		return enumLabelError(err)
 	}
@@ -83,21 +84,7 @@ func (o *ddlOp) renameEnumLabel(cat *catalog.InMemory, s *parser.AlterTypeStmt) 
 	if err := o.storeEnumLabels(cat, old); err != nil {
 		return err
 	}
-	if et, ok := cat.LookupEnumByOID(old.OID); ok {
-		inArray := func(text string) string {
-			renamed, ok := mapArrayElems(text, func(label string) (string, bool) {
-				if label == s.RenameOldValue {
-					return s.RenameNewValue, true
-				}
-				return label, true
-			})
-			if !ok {
-				return text
-			}
-			return renamed
-		}
-		cat.RenameLabelInStats(et, s.RenameOldValue, s.RenameNewValue, inArray, func(undo func()) { recordCatalogUndo(o.ctx, undo) })
-	}
+	followStats()
 	for _, change := range follow {
 		if err := change(); err != nil {
 			return err

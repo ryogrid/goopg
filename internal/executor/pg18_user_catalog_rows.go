@@ -1753,7 +1753,7 @@ func buildUserPGStatisticRow(tableOID uint32, attNum int16, stats catalog.Column
 // type: its stavalues slots are anyarrays of that type (pgStatValuesBytes),
 // readable by a PG node, where the zero Type keeps the legacy text-element
 // blob. M0149-0001j.
-func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, et *catalog.EnumType, stats catalog.ColumnStats) Row {
+func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, enc statEncoder, stats catalog.ColumnStats) Row {
 	// float4 columns (stanullfrac, stadistinct) are encoded as varlena text
 	// by EncodeRowPG's "float4" branch; pass KindString.
 	nullFracStr := strconv.FormatFloat(stats.NullFrac, 'g', -1, 32)
@@ -1789,11 +1789,11 @@ func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog
 			vals[i] = e.Value
 		}
 		stanumbers1 = NewBytesDatum(pgFloat4ArrayBytes(freqs))
-		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, et, vals))
+		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, enc, vals))
 	}
 	if len(stats.Histogram) > 0 {
 		stakind2 = statisticKindHistogram
-		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, et, stats.Histogram))
+		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, enc, stats.Histogram))
 	}
 	// Correlation rides in slot 3, as a one-element stanumbers array — PG's
 	// layout for STATISTIC_KIND_CORRELATION, which carries no stavalues.
@@ -2607,23 +2607,6 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	}
 }
 
-// pgTypeCategoryForOID returns the PG18 pg_type.typcategory single-byte code for
-// a built-in base type OID, used when a domain inherits its base type's category.
-// It mirrors the typcategory values in postgres/src/include/catalog/pg_type.dat.
-// Unknown OIDs fall back to 'U' (TYPCATEGORY_USER). DU-002 slice 90.
-func pgTypeCategoryForOID(oid uint32) byte {
-	switch oid {
-	case catalog.OIDBool:
-		return 'B'
-	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDInt8, catalog.OIDFloat4, catalog.OIDFloat8, catalog.OIDNumeric, catalog.OIDOID:
-		return 'N'
-	case catalog.OIDChar, catalog.OIDText, catalog.OIDBpChar, catalog.OIDVarChar, catalog.OIDName:
-		return 'S'
-	default:
-		return 'U'
-	}
-}
-
 // buildUserPGTypeRowForDomain builds a 32-column pg_type Row for a user-defined
 // DOMAIN type (typtype='d'). A domain stores values physically as its base type,
 // so typlen/typbyval/typalign/typstorage/typcollation are inherited from the base
@@ -2655,7 +2638,11 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		modOID = elem
 	}
 	typmod := pgAttTypmod(modOID, d.Base.Args)
-	domIn, domOut, domRecv, domSend := pgTypeIOProcsForOID(storageOID)
+	domOut, domSend, domAnalyze := domainFunctions(d, storageOID)
+	ndims := int64(0)
+	if _, builtin := catalog.BaseOIDForArray(baseOID); builtin || strings.HasSuffix(d.Base.Name, "[]") {
+		ndims = 1
+	}
 	typdefaultbin := NullDatum
 	if bin := d.DefaultBin(); bin != "" {
 		typdefaultbin = NewStringDatum(bin)
@@ -2673,22 +2660,22 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		NewBoolDatum(true),                             // typisdefined
 		NewStringDatum(","),                            // typdelim
 		NewIntDatum(0),                                 // typrelid
-		NewIntDatum(domainTypsubscript(d.Base)),        // typsubscript: the base type's (DefineDomain)
+		NewIntDatum(0),                                 // typsubscript
 		NewIntDatum(0),                                 // typelem
 		NewIntDatum(int64(d.ArrayOID)),                 // typarray (auto-generated `_name` array type, slice 251)
-		NewIntDatum(domIn),                             // typinput (base type's — DefineDomain copies them; B2.1b)
+		NewIntDatum(2597),                              // typinput: domain_in
 		NewIntDatum(domOut),                            // typoutput (PG's getTypeOutputInfo reads the DOMAIN row directly)
-		NewIntDatum(domRecv),                           // typreceive
+		NewIntDatum(2598),                              // typreceive
 		NewIntDatum(domSend),                           // typsend
 		NewIntDatum(0),                                 // typmodin
 		NewIntDatum(0),                                 // typmodout
-		NewIntDatum(domainTypanalyze(baseOID, d.Base)), // typanalyze: the base type's (DefineDomain)
+		NewIntDatum(domAnalyze),                        // typanalyze: the base type's
 		NewStringDatum(string(attrs.TypAlign)),         // typalign (inherit base)
 		NewStringDatum(string(attrs.TypStorage)),       // typstorage (inherit base)
 		NewBoolDatum(d.NotNull),                        // typnotnull (declared NOT NULL)
 		NewIntDatum(int64(baseOID)),                    // typbasetype
 		NewIntDatum(typmod),                            // typtypmod (base typmod)
-		NewIntDatum(0),                                 // typndims
+		NewIntDatum(ndims),                             // typndims
 		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		typdefaultbin,                                  // typdefaultbin (rendered DEFAULT expr, NULL if none)
 		NullDatum,                                      // typdefault: see domainTypeRow
@@ -3067,34 +3054,31 @@ func userRelACLDatum(cat catalog.Catalog, tbl *catalog.Table) Datum {
 	return storedACLDatum(im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
 }
 
-// domainTypanalyze is the typanalyze DefineDomain copies from the base type
-// (typecmds.c: analyzeProcedure = baseType->typanalyze): array_typanalyze for
-// an array base, range_typanalyze / multirange_typanalyze for the built-in
-// range and multirange types, ts_typanalyze for tsvector, 0 otherwise.
-// M0149-0001h1a15.
-func domainTypanalyze(baseOID uint32, base catalog.Type) int64 {
-	if base.IsArray {
-		return 3816
+// domainFunctions are the typoutput, typsend and typanalyze that DefineDomain copies
+// from the base type of d, whose values are of the type storage.
+func domainFunctions(d *catalog.Domain, storage uint32) (out, send, analyze int64) {
+	kind := d.StorageTypType
+	if t := parsefunc.NewCatalog(nil).Type(storage); t != nil && kind == 0 {
+		if kind = t.TypType; t.Category == 'A' {
+			kind = 'A'
+		}
 	}
-	switch baseOID {
-	case 3904, 3906, 3908, 3910, 3912, 3926:
-		return 3916
-	case 4451, 4532, 4533, 4534, 4535, 4536:
-		return 4242
-	case 3614:
-		return 3688
+	switch {
+	case d.BaseIsEnum:
+		return 3507, 3533, 0
+	case kind == 'A':
+		return 751, 2401, 3816
+	case kind == 'c':
+		return 2291, 2403, 0
+	case kind == 'r':
+		return 3835, 3837, 3916
+	case kind == 'm':
+		return 4232, 4234, 4242
 	}
-	return 0
-}
-
-// domainTypsubscript is the typsubscript DefineDomain copies from the base
-// type (subscriptProcedure = baseType->typsubscript): array_subscript_handler
-// for an array base. M0149-0001h1a15.
-func domainTypsubscript(base catalog.Type) int64 {
-	if base.IsArray {
-		return 6179
+	if storage == 3614 { // tsvector
+		analyze = 3688
 	}
-	return 0
+	return int64(parsefunc.TypeFunction(storage, "out")), int64(parsefunc.TypeFunction(storage, "send")), analyze
 }
 
 // catalogRelfilenodeForIndex is relfilenode for an index's pg_class row: 0

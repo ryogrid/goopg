@@ -630,6 +630,8 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	}
 	if t.Class == catalog.ClassEnum {
 		return encodeEnum(ctx, &t, d, pos)
+	} else if t.Class == catalog.ClassComposite {
+		return encodeRowValue(ctx, &t, d, pos)
 	}
 	switch t.Name {
 	case "bool", "boolean":

@@ -3230,12 +3230,13 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 	}
 	if kind != 0 {
 		t := catalog.Type{Name: name, IsArray: isArray}
-		if kind == catalog.ClassEnum {
+		if kind == catalog.ClassEnum || kind == catalog.ClassComposite {
 			t.Class = kind
 		}
 		return t, ""
 	}
 	if row, ok := cat.StoredRowType(typOID); ok {
+		row.Type.Class = catalog.ClassComposite
 		return row.Type, ""
 	}
 	// An array column persists its array (_typename) OID in atttypid;

@@ -80,8 +80,7 @@ func minmaxCall(a *AggregateCall, cat catalog.Catalog) bool {
 		a.Filter != nil || len(a.OrderBy) > 0 || a.WithinGroup {
 		return false
 	}
-	if im := inMemoryCat(cat); im != nil && !a.InputType.IsArray && !isBuiltinKeyTypeName(a.InputType.Name) &&
-		len(im.LookupCompositeTypeFields(a.InputType.Name)) > 0 {
+	if !a.InputType.IsArray && catalog.RowTypeColumns(cat, a.InputType) != nil {
 		return false // IS NOT NULL would have weird semantics
 	}
 	return !targetIsVolatile(a.Arg, cat)

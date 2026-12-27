@@ -573,7 +573,7 @@ func restrictionNullTestOnColumn(idx *catalog.Index, pos int, conjuncts []Expr) 
 	}
 	for _, conj := range conjuncts {
 		nt, ok := conj.(*IsNullExpr)
-		if !ok {
+		if !ok || !plainNullTest(nt) {
 			continue
 		}
 		cr, ok := nt.Operand.(*ColumnRef)

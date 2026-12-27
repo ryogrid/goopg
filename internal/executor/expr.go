@@ -20365,30 +20365,9 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 // evalRowExpr evaluates a row constructor `(a, b, c)` and returns its
 // PostgreSQL composite text representation `(v1,v2,...,vN)`. NULL elements
 // appear as empty fields. Used for whole-row variable refs. M0097-0020.
-// recordFieldQuote quotes a field of a record's text form as record_out does
-// (rowtypes.c): when it is empty or holds a comma, parenthesis, double quote,
-// backslash or whitespace, with each quote and backslash doubled.
+// recordFieldQuote quotes a field of a record's text form as record_out does.
 func recordFieldQuote(s string) string {
-	needsQuote := s == ""
-	for _, c := range s {
-		if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
-			needsQuote = true
-			break
-		}
-	}
-	if !needsQuote {
-		return s
-	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, c := range s {
-		if c == '"' || c == '\\' {
-			b.WriteRune(c)
-		}
-		b.WriteRune(c)
-	}
-	b.WriteByte('"')
-	return b.String()
+	return string(array.QuoteRecordField([]byte(s), 0))
 }
 
 // recordText renders fields as a record's text form "(f1,f2,…)"; a NULL

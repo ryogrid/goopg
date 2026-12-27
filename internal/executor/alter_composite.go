@@ -109,6 +109,7 @@ func (o *ddlOp) checkAttribute(ct *catalog.CompositeType, cmd parser.AlterTypeAt
 }
 
 func (o *ddlOp) alterAttribute(cat *catalog.InMemory, ct *catalog.CompositeType, cmd parser.AlterTypeAttrCmd) error {
+	followStats := o.keepTypeStatistics(ct.OID)
 	at := attributeNumber(ct, cmd.Name)
 	attrs := slices.Clone(ct.Attrs)
 	switch cmd.Kind {
@@ -136,6 +137,7 @@ func (o *ddlOp) alterAttribute(cat *catalog.InMemory, ct *catalog.CompositeType,
 		attrs = append(attrs, catalog.CompositeField{Name: cmd.Name, ColType: cmd.Type, Collation: cmd.Collation})
 	}
 	o.replaceCompositeFields(cat, ct, attrs)
+	followStats()
 	return nil
 }
 
@@ -146,6 +148,7 @@ func (o *ddlOp) dropCompositeAttribute(cat *catalog.InMemory, ct *catalog.Compos
 	if at < 0 {
 		return nil
 	}
+	followStats := o.keepTypeStatistics(ct.OID)
 	row := buildUserPGAttributeRowForCompositeField(o.ctx.Catalog, ct, ct.Attrs[at], at+1)
 	attrs := slices.Clone(ct.Attrs)
 	attrs[at] = catalog.CompositeField{Name: droppedColumnName(int16(at + 1)), Dropped: true,
@@ -156,6 +159,7 @@ func (o *ddlOp) dropCompositeAttribute(cat *catalog.InMemory, ct *catalog.Compos
 		}
 	}
 	o.replaceCompositeFields(cat, ct, attrs)
+	followStats()
 	return nil
 }
 

@@ -33,6 +33,13 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		return err
 	}
 
+	users := o.rowTypeUsers(tbl)
+	var reader *Context
+	if len(users) > 0 {
+		if reader = o.rowTypeReader(tbl, drop); reader == nil {
+			return &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for type %d", tbl.RowTypeOID)}
+		}
+	}
 	before := []int{drop}
 	for _, at := range tbl.DroppedBefore {
 		if at > drop {
@@ -73,6 +80,9 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		return err
 	}
 	if err := rewriteStoredRules(ctx, rules); err != nil {
+		return err
+	}
+	if err := o.rewriteRowTypeUsers(users, reader); err != nil {
 		return err
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {

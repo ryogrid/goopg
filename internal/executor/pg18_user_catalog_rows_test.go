@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -2618,14 +2619,19 @@ func TestUserPGTypeRowSupportProcs(t *testing.T) {
 			t.Errorf("%s typsubscript = %d, want %d", name, got, tc.subscr)
 		}
 	}
-	if got := domainTypanalyze(1007, catalog.Type{Name: "int4", IsArray: true}); got != 3816 {
-		t.Errorf("domain over int4[] typanalyze = %d", got)
-	}
-	if got := domainTypsubscript(catalog.Type{Name: "int4", IsArray: true}); got != 6179 {
-		t.Errorf("domain over int4[] typsubscript = %d", got)
-	}
-	if got := domainTypanalyze(23, catalog.Type{Name: "int4"}); got != 0 {
-		t.Errorf("domain over int4 typanalyze = %d", got)
+	for _, tc := range []struct {
+		base               string
+		out, send, analyze int64
+	}{{"int4", 43, 2407, 0}, {"int4[]", 751, 2401, 3816}, {"int4range", 3835, 3837, 3916}, {"jsonb", 3804, 3803, 0}, {"tsvector", 3611, 3638, 3688}} {
+		d := &catalog.Domain{Base: catalog.Type{Name: strings.TrimSuffix(tc.base, "[]"), IsArray: strings.HasSuffix(tc.base, "[]")}}
+		d.BaseOID = catalog.TypeNameToOID(d.Base.Name)
+		if d.Base.IsArray {
+			d.BaseOID = catalog.ArrayOIDForBase(d.BaseOID)
+		}
+		out, send, analyze := domainFunctions(d, d.BaseOID)
+		if out != tc.out || send != tc.send || analyze != tc.analyze {
+			t.Errorf("domain over %s: typoutput %d, typsend %d, typanalyze %d", tc.base, out, send, analyze)
+		}
 	}
 }
 

@@ -1562,7 +1562,10 @@ type PGStatisticRow struct {
 	StaKind1    int16     // stakind1 (1=MCV, 2=histogram, 3=correlation, 0=empty)
 	StaKind2    int16     // stakind2
 	StaKind3    int16     // stakind3
-	EnumOID     uint32    // the type of the values if that is an enum or an array of one; they are the OIDs of its labels then
+	// ElemOID is the type of the values if that is not built in, and Values has the arrays.
+	// Those of an enum or arrays of one are the OIDs of its labels in the texts.
+	ElemOID uint32
+	Values  [5][]byte
 	MCVFreqs    []float32 // stanumbers1 when stakind1==STATISTIC_KIND_MCV
 	MCVValues   []string  // stavalues1 decoded as text
 	HistBounds  []string  // stavalues2 decoded as text when stakind2==STATISTIC_KIND_HISTOGRAM
@@ -1737,7 +1740,7 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 			continue
 		}
 		if elem := binary.LittleEndian.Uint32(blob[min(12, len(blob)-4):]); elem >= FirstNormalObjectId {
-			r.EnumOID = elem
+			r.ElemOID, r.Values[col-27] = elem, blob
 		}
 		switch col {
 		case 27:
