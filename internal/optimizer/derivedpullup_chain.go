@@ -1051,12 +1051,7 @@ func onlyStrict(e parser.Expr, tables map[string]*catalog.Table, cat catalog.Cat
 	case *parser.CollateExpr:
 		return all(x.Operand)
 	case *parser.CastExpr:
-		// A domain can refuse NULL, and the function of a user's cast can be not strict.
-		if cat == nil || catalog.TypeNameToOID(x.Type.Name) == 0 {
-			return false
-		}
-		_, isDomain := cat.LookupDomain(x.Type.Name)
-		return !isDomain && all(x.Operand)
+		return strictCast(x, cat) && all(x.Operand)
 	case *parser.FuncCall:
 		return !strings.Contains(x.Name.Name, "_extract_path") && strictFunction(x, cat) && all(x.Args...)
 	}
