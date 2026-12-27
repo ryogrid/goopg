@@ -793,7 +793,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// values look like (M0146-0053; the compiled twin reads the same
 		// decision from payload[16] bit 2). Ahead of the pg_lsn shape test,
 		// which would otherwise claim an "X/Y"-shaped text value.
-		if isComparisonOpCode(x.Op) && left.Kind == KindString && right.Kind == KindString && comparesByImage(ctx, x.Left, x.Right) {
+		if isComparisonOpCode(x.Op) && needImages(left, right) && comparesByImage(ctx, x.Left, x.Right) {
 			left, right = pairImages(ctx, x.Left, x.Right, left, right)
 		}
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
@@ -20471,23 +20471,12 @@ func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error
 //	row IS NOT NULL  → true iff EVERY field is non-null
 //
 // These are deliberately not inverses — a row mixing null and non-null fields
-// returns false for both — and the rule applies recursively to nested row
-// fields. This is what lets `whole_row IS NOT NULL` correctly report false for
+// returns false for both. A field that is itself a row counts as a value,
+// whatever its fields are (ExecEvalRowNullInt). This is what lets `whole_row IS NOT NULL` correctly report false for
 // an outer-join non-match (all fields null), as in pg_amcheck's database
 // resolution query `COUNT(*) FILTER (WHERE d IS NOT NULL)`. M0110-0003.
 func evalRowNullTest(re *optimizer.RowExpr, negated bool, slot SlotView, ctx *Context) (bool, error) {
 	for _, el := range re.Elems {
-		if sub, ok := el.(*optimizer.RowExpr); ok {
-			// Nested row: recurse with the same test (per SQL standard).
-			ok2, err := evalRowNullTest(sub, negated, slot, ctx)
-			if err != nil {
-				return false, err
-			}
-			if !ok2 {
-				return false, nil
-			}
-			continue
-		}
 		d, err := evalExprSlot(el, slot, ctx)
 		if err != nil {
 			return false, err
