@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -186,7 +187,17 @@ func caseExprResultType(x *CaseExpr) (catalog.Type, bool) {
 			continue
 		}
 		if t, ok := ExprResultType(w.Then); ok {
-			return t, true
+			if len(t.Args) == 0 {
+				return t, true
+			}
+			vals := []Expr{x.Else} // without ELSE it is NULL, which has no length
+			if x.Else == nil {
+				vals[0] = &NullConst{}
+			}
+			for _, w := range x.Whens {
+				vals = append(vals, w.Then)
+			}
+			return withoutUncommonTypmod(t, vals), true
 		}
 	}
 	if x.Else != nil {
@@ -282,7 +293,8 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 				literal = true
 				continue
 			}
-			return ExprResultType(a)
+			t, ok := ExprResultType(a)
+			return withoutUncommonTypmod(t, x.Args), ok
 		}
 		if literal {
 			return catalog.Type{Name: "text"}, true
@@ -364,6 +376,24 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		return catalog.Type{}, false
 	}
 	return catalog.Type{Name: name}, true
+}
+
+// withoutUncommonTypmod is select_common_typmod: t keeps its length or precision only
+// if all of args have it. A literal and a NULL have none.
+func withoutUncommonTypmod(t catalog.Type, args []Expr) catalog.Type {
+	if len(t.Args) == 0 {
+		return t
+	}
+	for _, a := range args {
+		if at, ok := ExprResultType(a); !ok || !slices.Equal(at.Args, t.Args) {
+			t.Args = nil
+			if t.Name == "char" || t.Name == "character" {
+				t.Name = "bpchar" // "char" alone is the type of one byte
+			}
+			break
+		}
+	}
+	return t
 }
 
 // builtinTypeName is catalog.OIDToTypeName, but "" for a type that it does not know:

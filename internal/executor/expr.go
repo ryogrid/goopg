@@ -3911,9 +3911,7 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "bpchar":
-		return NewStringDatum(strings.TrimRight(elem, " ")), true
-	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
+	case "text", "varchar", "character varying", "name", "char", "bpchar", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -11195,13 +11193,23 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		// field; typmod stays 0 and normalises to the bare-char default 1.
 		name = n.Type
 	case *optimizer.FuncCall:
-		// coalesce/greatest/least/nullif take the first argument's type
-		// (planner.exprType), so octet_length(coalesce(charcol, '')) still sees
-		// the declared width.
 		switch strings.ToLower(n.Name) {
-		case "coalesce", "greatest", "least", "nullif":
+		case "coalesce", "greatest", "least":
+			t, ok := optimizer.ExprResultType(n)
+			if !ok || !bpcharCatalogType(t) {
+				return 0
+			}
+			if len(t.Args) > 0 {
+				return t.Args[0]
+			}
+			return 1 // the arguments have different lengths: no blanks are added
+		case "nullif":
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
+			}
+		case optimizer.FieldSelectFuncName:
+			if n.ReturnType == "bpchar" {
+				return 1
 			}
 		case "array_subscript":
 			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
@@ -16272,6 +16280,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 	case "greatest":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -16284,7 +16293,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp > 0 {
 				best = v
 			}
@@ -16292,6 +16305,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return best, nil
 	case "least":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -16304,7 +16318,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp < 0 {
 				best = v
 			}
@@ -19382,6 +19400,9 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		if from.Name == "inet" && castTargetType == "name" {
 			from.Name = "cidr" // no cast function: CoerceViaIO
 		}
+		if castTargetType == "name" && v.Kind == KindString && isTextTypeName(from.Name) && !from.IsArray && !bpcharCatalogType(from) {
+			return evalNameCast(v.StringValue()), nil // evalCast takes '{a"b}' for an array
+		}
 		if text, ok := typedCastText(ctx, from, v); ok {
 			v = NewStringDatum(text)
 			if castTargetType == "text" {
@@ -21024,6 +21045,18 @@ func isBpcharTypeName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// evalNameCast is text_name: a text of at most NAMEDATALEN - 1 bytes.
+func evalNameCast(s string) Datum {
+	if len(s) < 64 {
+		return NewStringDatum(s)
+	}
+	n := 63
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return NewStringDatum(s[:n])
 }
 
 // isTextTargetTypeName reports whether name is a target the bpchar cast strips
