@@ -72,6 +72,8 @@ func readsOwnQuals(n Node) bool {
 		return x.Foreign != nil || x.Tree != nil && x.Tree.recheckable()
 	case *Delete:
 		return x.Foreign != nil || x.Tree != nil && x.Tree.recheckable()
+	case *Merge:
+		return x.Tree != nil // it tests ON itself
 	}
 	return false
 }

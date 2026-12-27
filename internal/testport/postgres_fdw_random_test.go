@@ -242,6 +242,26 @@ func (r *randomRunner) plan(kind string, stmts, settings []string) string {
 	return out
 }
 
+var (
+	remoteUpdate    = regexp.MustCompile(`Remote SQL: UPDATE `)
+	remoteParamScan = regexp.MustCompile(`Remote SQL: SELECT .*\$\d.* FOR UPDATE`)
+)
+
+// readsOwnUpdate reports whether a statement updates foreign tables that the inner
+// side of a nested loop reads with a parameter. Each scan is a new cursor on the
+// remote server, which sees the rows that the statement has updated already, so a
+// row can come twice. The original postgres_fdw returns the same rows with that
+// plan; local tables do not.
+func (r *randomRunner) readsOwnUpdate(kind string, stmts, settings []string) bool {
+	for i := range stmts {
+		plan := r.plan(kind, stmts[:i+1], settings)
+		if remoteUpdate.MatchString(plan) && remoteParamScan.MatchString(plan) {
+			return true
+		}
+	}
+	return false
+}
+
 // smallest takes parts out of a statement as long as the difference stays.
 func (r *randomRunner) smallest(kind, class string, made []int) []int {
 	stop := time.Now().Add(30 * time.Second)
@@ -372,6 +392,10 @@ func runRandomStatements(t *testing.T, set randomTableSet, variable string, coun
 		for _, kind := range append(slices.Clone(randomKinds), "q") {
 			class, _ := r.difference(kind, stmts, settings)
 			if class == "" {
+				continue
+			}
+			if class == "rows" && r.readsOwnUpdate(kind, stmts, settings) {
+				t.Logf("seed %d, tables of %s: not compared, the UPDATE scans the remote table again for each outer row", seed, kind)
 				continue
 			}
 			if same[class]++; class != "rows" && same[class] > 3 || same[class] > 25 {

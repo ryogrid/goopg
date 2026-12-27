@@ -137,6 +137,18 @@ func (r *planRewriter) node(n Node, depth int) Node {
 				x.orderBy, changed = keys, true
 			}
 		}
+	case *SeqScan:
+		if ts := x.TableSample; ts != nil {
+			own := false
+			x.TableSample, _ = ts.rewrite(func(e Expr) (Expr, error) {
+				out := r.expr(e, depth)
+				own = own || out != e
+				return out, nil
+			})
+			if changed = changed || own; !own {
+				x.TableSample = ts
+			}
+		}
 	case *WindowAgg:
 		if es, ch := r.exprs(x.partition, depth); ch {
 			x.partition, changed = es, true

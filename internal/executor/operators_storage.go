@@ -838,6 +838,7 @@ type seqScanOp struct {
 	// block cursor is passed in), so rewind() needs no reset for a rescan.
 	sampleSpec *optimizer.TableSampleSpec
 	sampler    tableSampler
+	sampleSeed uint32
 
 	// pscan, when non-nil, makes this a PARALLEL scan: curBlock is then
 	// claimed from a shared atomic allocator instead of being incremented
@@ -1488,11 +1489,12 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// rather than plan time. Without REPEATABLE upstream draws one random seed
 	// per scan and reuses it across rescans; randSeedForSample does the same.
 	if o.sampleSpec != nil {
-		sampler, err := buildSamplerFromSpec(o.sampleSpec, ctx, randSeedForSample())
-		if err != nil {
+		if o.sampleSeed == 0 {
+			o.sampleSeed = randSeedForSample()
+		}
+		if err := o.initSampler(); err != nil {
 			return err
 		}
-		o.sampler = sampler
 	}
 	// M0073-0004 / M0107-0001: per-operator mctx for varchar / char /
 	// text / bytea payload. Reset on block-advance; Release on Close.
@@ -1542,6 +1544,13 @@ func (o *seqScanOp) releaseScanState() {
 	}
 }
 
+// initSampler evaluates the parameters of TABLESAMPLE, which PostgreSQL does for each
+// rescan (ExecReScanSampleScan): they can read the outer row. The seed stays.
+func (o *seqScanOp) initSampler() (err error) {
+	o.sampler, err = buildSamplerFromSpec(o.sampleSpec, o.ctx, o.sampleSeed)
+	return err
+}
+
 // rewind re-positions an already-open scan at block 0 for a rescan
 // (S2a, design bundle ch.04 §4.2). It reuses the held mctx arena —
 // after a Reset, exactly the lifetime contract the scan's own
@@ -1574,6 +1583,11 @@ func (o *seqScanOp) rewind() error {
 	o.curBlock = 0
 	o.curSlot = 0
 	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
+	if o.sampleSpec != nil {
+		if err := o.initSampler(); err != nil {
+			return err
+		}
+	}
 	o.sctx.Reset()
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)
@@ -2792,13 +2806,6 @@ func (o *insertOp) insertRows() error {
 			}
 		}
 
-		// WITH CHECK OPTION of the view that the INSERT named.
-		if o.plan.ViewCheckQual != nil && !isPartitioned {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-				return withFailingRow(o.ctx, err, cols, row)
-			}
-		}
-
 		// Partition routing (M0096-0007): if the target table is partitioned,
 		// route the row to the appropriate partition child BEFORE the FK check
 		// so that violation MESSAGEs name the leaf partition (matches upstream
@@ -2860,13 +2867,11 @@ func (o *insertOp) insertRows() error {
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
 				return err
 			}
-			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-					return withFailingRow(o.ctx, err, cols, row)
-				}
-			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return uerr
+			}
+			if err := o.checkView(row); err != nil {
+				return err
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
 			if werr != nil {
@@ -2923,6 +2928,9 @@ func (o *insertOp) insertRows() error {
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
 			return uerr
 		}
+		if err := o.checkView(row); err != nil {
+			return err
+		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
 		if werr != nil {
 			return werr
@@ -2975,6 +2983,18 @@ func (o *insertOp) insertRows() error {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkView checks the WITH CHECK OPTION of the view that the INSERT named. It comes
+// after the check of the unique indexes, whose error ExecInsert raises first.
+func (o *insertOp) checkView(row Row) error {
+	if o.plan.ViewCheckQual == nil {
+		return nil
+	}
+	if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+		return withFailingRow(o.ctx, err, o.plan.Table.Columns, row)
 	}
 	return nil
 }
@@ -6132,7 +6152,6 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			}
 			return (&ExecError{
 				Code:    "23505",
-				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 				Detail:  nndDetail(ctx, idx, cols, row),
 			}).aboutConstraint(tbl, idx.Name)
@@ -6477,7 +6496,6 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 	if liveConflict {
 		return (&ExecError{
 			Code:    "23505",
-			Pos:     pos,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
 			Detail:  detail(),
 		}).aboutConstraint(tbl, idxName)

@@ -176,6 +176,9 @@ func (w *aggWalker) function(x *parser.FuncCall) error {
 		return err
 	}
 	if x.Over != nil {
+		if len(w.scopes) > 0 && w.scopes[len(w.scopes)-1].clause == "MERGE WHEN conditions" {
+			return &PlanError{Pos: x.Pos(), Code: "42P20", Message: "window functions are not allowed in MERGE WHEN conditions"}
+		}
 		if err := w.setInCall(last, "window"); err != nil {
 			return err
 		}

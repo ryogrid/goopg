@@ -67,6 +67,7 @@ type ExecError struct {
 	ErrorObject          // what the error is about
 	noPartition   bool   // no partition takes a row (findLeafPartition)
 	AtStart       bool   // Pos, or InternalPos if there is an InternalQuery, is set though it is 0
+	AfterCopyIn   bool   // as in optimizer.PlanError
 	contextDone   bool   // Context has the lines of the error context stack
 }
 
@@ -20514,8 +20515,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 			return nil, true, err
 		}
 	}
-	if len(x.Elems) == 0 {
-		return nil, true, nil
+	if len(x.Elems) == 0 && x.NotNullElem >= 0 && !x.Constructor {
+		return nil, true, nil // it can be the missing row of an outer join, which nothing tells
 	}
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's

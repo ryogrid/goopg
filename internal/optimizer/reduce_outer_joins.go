@@ -214,6 +214,10 @@ func collectTableNames(item *parser.FromExpr, cat catalog.Catalog, dst map[strin
 			return
 		}
 		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); ok {
+			if alias, view := viewOfTarget(cat, &rv, tbl); view != nil {
+				dst[alias] = view
+				return
+			}
 			dst[rangeVarPrimaryName(rv)] = aliasedTable(rv, tbl)
 		}
 	}

@@ -1,0 +1,66 @@
+-- COPY FROM STDIN into what takes no rows: the data is asked for, and is not run as statements
+create schema cv; set search_path=cv; create table t (a int, b text); create view v as select * from t; create materialized view m as select * from t; create sequence s;
+CREATE SCHEMA
+SET
+CREATE TABLE
+CREATE VIEW
+SELECT 0
+CREATE SEQUENCE
+copy v from stdin;
+ERROR:  cannot copy to view "v"
+HINT:  To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+select 1 as after;
+ after 
+-------
+     1
+(1 row)
+
+copy m from stdin;
+ERROR:  cannot copy to materialized view "m"
+copy s from stdin;
+ERROR:  cannot copy to sequence "s"
+copy v (nope) from stdin;
+ERROR:  column "nope" of relation "v" does not exist
+copy v from stdin (format nope);
+ERROR:  COPY format "nope" not recognized
+LINE 1: copy v from stdin (format nope);
+                           ^
+copy v (a, a) from stdin;
+ERROR:  column "a" specified more than once
+copy pg_catalog.pg_tables from stdin;
+ERROR:  cannot copy to view "pg_tables"
+HINT:  To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+begin; copy v from stdin;
+BEGIN
+ERROR:  cannot copy to view "v"
+HINT:  To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+select 2; rollback;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+select 3 \; copy v from stdin \; select 4;
+ ?column? 
+----------
+        3
+(1 row)
+
+ERROR:  cannot copy to view "v"
+HINT:  To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+copy v from stdin csv;
+ERROR:  cannot copy to view "v"
+HINT:  To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+select * from t; copy t from stdin;
+ a | b 
+---+---
+(0 rows)
+
+COPY 1
+select * from t;
+ a | b 
+---+---
+ 4 | y
+(1 row)
+
+copy v to stdout; copy s to stdout;
+ERROR:  cannot copy from view "v"
+HINT:  Try the COPY (SELECT ...) TO variant.
+ERROR:  cannot copy from sequence "s"

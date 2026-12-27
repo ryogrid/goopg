@@ -1311,7 +1311,6 @@ func (o *upsertOp) checkSecondTime(rel storage.RelFileNode, ptr storage.ItemPoin
 	}
 	return &ExecError{
 		Code:    "21000",
-		Pos:     o.plan.Pos(),
 		Message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
 		Hint:    "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
 	}
