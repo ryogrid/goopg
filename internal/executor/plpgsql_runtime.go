@@ -2948,7 +2948,8 @@ func mixesFloat(op parser.OpCode, l, r optimizer.Expr) bool {
 }
 
 // needsCommonType says that the values, of which an expression returns one, have different
-// types, so that select_common_type casts some of them. The integers are one type here.
+// types, so that select_common_type casts some of them. The integers are one type here,
+// and a value whose type the interpreter does not know does not count.
 func needsCommonType(values []optimizer.Expr) bool {
 	first, literal := "", false
 	for _, v := range values {
@@ -2965,7 +2966,7 @@ func needsCommonType(values []optimizer.Expr) bool {
 		name := t.Name
 		switch name {
 		case "", optimizer.UnknownTypeName:
-			return true
+			continue
 		case "int2", "int4", "int8", "smallint", "integer", "bigint":
 			name = "int8"
 		}
@@ -2978,6 +2979,15 @@ func needsCommonType(values []optimizer.Expr) bool {
 		first = name
 	}
 	return literal && first != "" && first != "text" && first != "varchar"
+}
+
+// hasUserType says that a value has a type of the user. Its literals, as those of an
+// enum, are the text that the interpreter has.
+func hasUserType(values []optimizer.Expr) bool {
+	return slices.ContainsFunc(values, func(v optimizer.Expr) bool {
+		t := optimizer.ExprType(v)
+		return v != nil && !t.IsArray && !strings.HasSuffix(t.Name, "[]") && t.Name != "" && t.Name != optimizer.UnknownTypeName && !parsefunc.IsBuiltinType(parsefunc.BuiltinTypeName(t.Name))
+	})
 }
 
 func canonicalNumberType(name string) string {
@@ -3634,12 +3644,23 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			}
 			out.Else = els
 		}
-		results := []optimizer.Expr{out.Else}
+		results := make([]optimizer.Expr, 0, len(out.Whens)+1)
+		if out.Else != nil {
+			results = append(results, out.Else)
+		}
 		for _, w := range out.Whens {
 			results = append(results, w.Then)
 		}
 		if needsCommonType(results) {
-			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner casts the results to their common type"})
+			if known, err := optimizer.CastToCommonType(results); err != nil || !known && !hasUserType(results) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner casts the results to their common type"})
+			}
+			if out.Else != nil {
+				out.Else, results = results[0], results[1:]
+			}
+			for i := range out.Whens {
+				out.Whens[i].Then = results[i]
+			}
 		}
 		return out, nil
 	case *parser.InExpr:
@@ -3953,13 +3974,15 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			(catalog.BuiltinProcReturnsSet(x.Name.Name) || optimizer.IsBuiltinSRF(x.Name.Name)) { // or one record, which only a plan has
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: setInScalarContext})
 		}
-		switch strings.ToLower(x.Name.String()) {
+		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
+		switch strings.ToLower(call.Name) {
 		case "coalesce", "greatest", "least", "nullif":
 			if needsCommonType(args) {
-				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner casts the arguments to their common type"})
+				if known, err := optimizer.CastArgsToCommonType(call); err != nil || !known && !hasUserType(args) {
+					return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner casts the arguments to their common type"})
+				}
 			}
 		}
-		call := &optimizer.FuncCall{Name: x.Name.String(), Args: args, Star: x.Star}
 		if frame.cat != nil && !isRow && parsefunc.NeedsOverload(x.Name.Name) {
 			if err := optimizer.ResolveOverload(call, x, frame.cat); err != nil {
 				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: err.Error()}) // which reports it

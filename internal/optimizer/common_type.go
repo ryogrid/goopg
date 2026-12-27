@@ -255,6 +255,23 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	return coerceCommonType(context, fc.Args)
 }
 
+// CastArgsToCommonType is coerceCommonTypeArgs for an expression of PL/pgSQL. known is
+// false if the types are not among those that selectCommonType knows.
+func CastArgsToCommonType(fc *FuncCall) (known bool, err error) {
+	if _, _, known, err = selectCommonType(strings.ToUpper(fc.Name), fc.Args); err != nil || !known {
+		return known, err
+	}
+	return true, coerceCommonTypeArgs(fc)
+}
+
+// CastToCommonType is the same for the results of CASE.
+func CastToCommonType(results []Expr) (known bool, err error) {
+	if _, _, known, err = selectCommonType("CASE", results); err != nil || !known {
+		return known, err
+	}
+	return true, coerceCommonType("CASE", results)
+}
+
 // coerceCommonType casts the expressions to their common type.
 func coerceCommonType(context string, args []Expr) error {
 	ptype, types, modelled, err := selectCommonType(context, args)
