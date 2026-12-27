@@ -43,6 +43,8 @@ type PlanError struct {
 	Hint    string // optional hint message (emitted as 'H' field in wire protocol)
 	Detail  string // optional detail message (emitted as 'D' field in wire protocol)
 	Context string // of an input function that ran while planning
+	// AfterCopyIn: a COPY FROM STDIN asks the client for the data before it fails.
+	AfterCopyIn bool
 
 	literal bool // see IsLiteralError
 	// analysis: parse analysis or the rewriter raises it, whatever its code is.

@@ -67,6 +67,7 @@ type ExecError struct {
 	ErrorObject          // what the error is about
 	noPartition   bool   // no partition takes a row (findLeafPartition)
 	AtStart       bool   // Pos, or InternalPos if there is an InternalQuery, is set though it is 0
+	AfterCopyIn   bool   // as in optimizer.PlanError
 	contextDone   bool   // Context has the lines of the error context stack
 }
 
