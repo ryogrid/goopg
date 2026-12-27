@@ -20438,8 +20438,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 			return nil, true, err
 		}
 	}
-	if len(x.Elems) == 0 {
-		return nil, true, nil
+	if len(x.Elems) == 0 && x.NotNullElem >= 0 && !x.Constructor {
+		return nil, true, nil // it can be the missing row of an outer join, which nothing tells
 	}
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
