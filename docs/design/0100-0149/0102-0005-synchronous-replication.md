@@ -365,9 +365,9 @@ that arrive together.
 
 **Known differences.** A transaction that has an xid but wrote no WAL before
 its commit record (only `txid_current()`, or only rows of temporary tables)
-waits; PostgreSQL's does not (P17-151). The apply worker's PREPARE, COMMIT
-PREPARED and ROLLBACK PREPARED do not wait (P17-152). A cancel during the wait
-also cancels what follows the COMMIT in the same message or procedure (P17-153).
+waits; PostgreSQL's does not (P17-190). The apply worker's PREPARE, COMMIT
+PREPARED and ROLLBACK PREPARED do not wait (P17-191). A cancel during the wait
+also cancels what follows the COMMIT in the same message or procedure (P17-192).
 
 **Tests.** `TestPort_CommitWaitsForSyncStandby` (PG 18.3 runs the same
 statements), `TestPort_RemoteApplyIsVisibleOnStandby` (goopg and PG on either
