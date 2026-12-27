@@ -6334,6 +6334,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + right + ")"
 	case *optimizer.UnaryOp:
+		if l, r, negated, ok := optimizer.UserDistinct(x); ok {
+			text := "(" + formatExprQual(l, reg, qualify) + " IS DISTINCT FROM " + formatExprQual(r, reg, qualify) + ")"
+			if negated {
+				return "(NOT " + text + ")"
+			}
+			return text
+		}
 		// M0146-0005ch: negate_clause pushes NOT into a literal-list
 		// ScalarArrayOpExpr (`NOT (b IN (3, 4))` plans as
 		// `b <> ALL ('{3,4}'::bigint[])`), the same node NOT IN builds.
@@ -6709,6 +6716,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.PlaceHolder {
 			return wrapParen(formatExprQual(x.Whens[0].Then, reg, qualify))
 		}
+		if l, r, ok := optimizer.UserNullIf(x); ok {
+			return "NULLIF(" + formatExprQual(l, reg, qualify) + ", " + formatExprQual(r, reg, qualify) + ")"
+		}
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder
 		b.WriteString("CASE")
@@ -6731,8 +6741,14 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			return formatExprQual(e, reg, qualify)
 		}
 		for _, w := range x.Whens {
+			when := w.When
+			if x.Tests {
+				if v := optimizer.TestedValue(when); v != nil {
+					when = v
+				}
+			}
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(belowRelabel(w.When), reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
