@@ -174,7 +174,7 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 	// (subscription/t/002_types.pl, M0149-0046k).
 	for i := range parts {
 		if p := parts[i]; p.col != nil && p.col.Type.IsArray && p.val.Kind == KindString {
-			if norm, err := evalCast(p.val, p.col.Type.Name+"[]", p.pos, ctx); err == nil {
+			if norm, err := evalCast(p.val, valueTypeName(p.col.Type), p.pos, ctx); err == nil {
 				parts[i].val = norm
 			} else if ee, ok := err.(*ExecError); ok {
 				return nil, ee

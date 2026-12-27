@@ -49,12 +49,21 @@ type InitPlanCharge struct {
 	mergedLevels int
 	// elided marks the top node of a subquery whose Subquery Scan is gone.
 	elided bool
+	// elidedAs is that Subquery Scan.
+	elidedAs *SubqueryScan
+	// loneMember marks the scan of a simple UNION ALL member that is left alone: a
+	// relation of the query, but no RELOPT_BASEREL.
+	loneMember bool
 	// dropped are the CTEs read by what a dummy rel replaced (dropped_cte.go).
 	dropped *droppedCTEs
 }
 
-func (c *InitPlanCharge) setElided()     { c.elided = true }
-func (c *InitPlanCharge) isElided() bool { return c.elided }
+func (c *InitPlanCharge) setElided(as *SubqueryScan) { c.elided, c.elidedAs = true, as }
+func (c *InitPlanCharge) isElided() bool             { return c.elided }
+func (c *InitPlanCharge) elidedScan() *SubqueryScan  { return c.elidedAs }
+
+func (c *InitPlanCharge) setLoneMember()     { c.loneMember = true }
+func (c *InitPlanCharge) isLoneMember() bool { return c.loneMember }
 
 func (c *InitPlanCharge) merged() int { return c.mergedLevels }
 
@@ -129,6 +138,9 @@ func LevelInitPlansOf(n Node) []SublinkRef {
 	case *Delete:
 		modified = x.Child
 	case *Merge:
+		if x.Tree != nil {
+			modified = x.Source
+		}
 	default:
 		if top, ok := n.(initPlanCharger); !ok || !top.isQueryLevelTop() {
 			return nil

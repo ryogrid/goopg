@@ -81,6 +81,9 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 	if st == nil || !st.statement || st.schemaOnly || InlineBody == nil || x.Variadic || x.Star {
 		return nil, nil
 	}
+	if slices.ContainsFunc(x.Args, readsCaseOperand) {
+		return nil, nil // the body can have a CASE of its own (contain_context_dependent_node)
+	}
 	oid := x.RoutineOID
 	if x.Op != nil {
 		if oid = x.Op.Proc; x.Op.ProcSchema == "" || x.Op.Quantifier != "" {

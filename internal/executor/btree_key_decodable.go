@@ -92,6 +92,9 @@ func indexKeyColumnRendersHeapText(col catalog.Column) bool {
 	if !indexKeyColumnIsDecodable(col) {
 		return false
 	}
+	if col.Type.IsArray && valueTypeName(col.Type) == "bpchar[]" {
+		return false // the key of a char(n) has no blanks at the end
+	}
 	// Type.Name is the ELEMENT type name for an array column, so this one test
 	// covers `numeric` and `numeric[]` alike — the element's key is the same
 	// zero-stripped digit run, and array_out prints elements with numeric_out.

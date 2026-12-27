@@ -70,6 +70,8 @@ func (a argTyper) expr(e Expr) uint32 {
 		return x.DomainTypeOID
 	case *OuterColumnRef:
 		return x.DomainTypeOID
+	case *CaseTestExpr:
+		return x.TypeOID
 	case *ParamRef:
 		return a.named(x.Type)
 	case *CollateExpr:

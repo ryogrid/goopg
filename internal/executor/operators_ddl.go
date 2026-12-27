@@ -24472,6 +24472,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 		SetDomainBaseOID(cat, d, oid)
 	} else if d.Base.Name == "char" && len(d.Base.Args) == 0 {
 		d.BaseOID = catalog.OIDChar // char(n) has the same name
+	} else if valueTypeName(d.Base) == "bpchar[]" {
+		d.BaseOID = catalog.OIDArrayBpChar // not that of "char"[]
 	}
 	// COLLATE (DefineDomain domaincoll): get_collation_oid, then refuse a
 	// collation on an uncollatable base type. M0110-0001e1.

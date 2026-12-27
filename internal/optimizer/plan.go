@@ -616,6 +616,13 @@ type CaseExpr struct {
 	// outer join that can replace it by NULL, a PlaceHolderVar. The one WHEN tells
 	// whether the row of the subquery is there; THEN is E.
 	PlaceHolder bool
+	// Tests marks a CASE x WHEN whose operator = a user made for one of the values.
+	// Each When is the whole condition then. In it and in the results a CaseTestExpr
+	// is the value of Operand, which is evaluated once.
+	Tests bool
+	// Second stores that value for the CaseTestExpr that are Second. A CASE within
+	// the results of another one can so read the operands of both.
+	Second bool
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
@@ -877,8 +884,14 @@ type CastExpr struct {
 	Subtracted bool
 }
 
-// CaseTestExpr stands for the element that CastExpr.Elem converts.
-type CaseTestExpr struct{ Type catalog.Type }
+// CaseTestExpr stands for the element that CastExpr.Elem converts, or for the operand of
+// a CaseExpr with Tests.
+type CaseTestExpr struct {
+	Type catalog.Type
+	// TypeOID is the type where Type does not tell it, a domain, else 0.
+	TypeOID uint32
+	Second  bool
+}
 
 func (*CaseTestExpr) Pos() int  { return 0 }
 func (*CaseTestExpr) exprNode() {}
@@ -957,7 +970,6 @@ type RowExpr struct {
 	// whose columns the query named.
 	Aliases []string
 	// FieldNames are the names of the fields of a whole-row reference, for jsonRow.
-	// Expressions that are made of this one do not keep them.
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
@@ -1028,6 +1040,8 @@ type FuncCall struct {
 	RoutineOID uint32
 	ResultOID  uint32
 	Types      *RoutineTypes
+	// Record are the fields of the record that a function with OUT parameters returns.
+	Record *catalog.RecordFields
 	// Cost is the procost of the function of the user.
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
@@ -1078,6 +1092,25 @@ type TableSampleSpec struct {
 // Pos returns the method name's byte offset — the position upstream stamps
 // (gram.y:14001 `n->location = @2`) and the one the oracle's caret points at.
 func (t *TableSampleSpec) Pos() int { return t.pos }
+
+// rewrite returns t with f applied to its expressions.
+func (t *TableSampleSpec) rewrite(f func(Expr) (Expr, error)) (*TableSampleSpec, error) {
+	if t == nil {
+		return nil, nil
+	}
+	out := *t
+	out.Args = make([]Expr, len(t.Args))
+	var err error
+	for i, e := range t.Args {
+		if out.Args[i], err = f(e); err != nil {
+			return nil, err
+		}
+	}
+	if t.Repeatable != nil {
+		out.Repeatable, err = f(t.Repeatable)
+	}
+	return &out, err
+}
 
 type SeqScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
@@ -1471,6 +1504,7 @@ type NestedLoopIndexJoin struct {
 	InnerUnique bool
 	NoMatch     bool  // that of a Join
 	marks       []int // as those of a Join
+	constJoins  []constJoin
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1919,6 +1953,8 @@ type Join struct {
 	// behind the outer row, by their position there (EvalPlanQual).
 	marks  []int
 	schema Schema
+	// constJoins are for EXPLAIN.
+	constJoins []constJoin
 }
 
 func (n *Join) Pos() int { return n.pos }
@@ -3855,7 +3891,8 @@ type MergeWhenClause struct {
 	// UPDATE: parallel to target columns (nil = keep existing).
 	UpdateSet []Expr
 
-	// INSERT: InsertExprs are evaluated against the source row at runtime.
+	// INSERT: InsertExprs are evaluated at runtime, as Condition, against the row of
+	// target and source; that of the target is NULL.
 	// InsertColIdx maps them to target column ordinals (same length). The
 	// planner appends resolved DEFAULT expressions for DEFAULT markers and
 	// omitted columns; a column missing from InsertColIdx is filled by the
@@ -3874,7 +3911,11 @@ type Merge struct {
 	pos             int
 	Target          *catalog.Table
 	Only            bool // MERGE INTO ONLY
-	Source          Node // USING clause scan
+	Source          Node // USING clause scan, or with Tree the join of target and source
+	Tree            *ModifyTree
+	// SourceMarks are the columns of the join of which one is not NULL if it has a row of
+	// the source. nil if each row has one.
+	SourceMarks []int
 	// A target that a view names: what its row has to meet to be one, and the
 	// view's check of a new row. TargetRows is set if Target is a view with
 	// INSTEAD OF triggers.

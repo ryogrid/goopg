@@ -51,6 +51,13 @@ func jsonTypeOf(ctx *Context, typ catalog.Type) (jsonType, error) {
 	case "json", "jsonb":
 		t.cat = jsonJSON
 	case "record":
+		if r := typ.Record; r != nil {
+			t.cat = jsonComposite
+			for i, name := range r.Names {
+				t.fields = append(t.fields, catalog.Column{Name: name, Type: r.Types[i]})
+			}
+			return t, nil
+		}
 		return t, &ExecError{Code: "0A000", Message: "cannot make JSON of a record whose fields are not known here",
 			Hint: "Use a named composite type, or make the JSON value where the row is made."}
 	case "", "unknown", "text", "varchar", "bpchar", "char", "name":

@@ -431,11 +431,10 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 	for _, b := range c.BaseContexts() {
 		quals := append(slices.Clone(done(b.Scan.need)), restrict...)
 		if b.Scan.need != nil {
+			// Also those of a pulled-up sublink, which has a need of its own.
 			var scans []*ForeignScan
 			for _, o := range c.BaseContexts() {
-				if o.Scan.need.sameQuery(b.Scan.need) {
-					scans = append(scans, o.Scan)
-				}
+				scans = append(scans, o.Scan)
 			}
 			quals = append(quals, b.Scan.need.impliedIn(scans...)...)
 		}

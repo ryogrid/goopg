@@ -112,7 +112,7 @@ func checkValidTarget(p *optimizer.RelPermission) error {
 	case !p.Insert && !p.Update && !p.Delete:
 		return nil
 	}
-	return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot %s %s \"%s\"", verb, kind, p.Table.Name), Hint: hint}
+	return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot %s %s \"%s\"", verb, kind, p.Table.Name), Hint: hint, AfterCopyIn: p.Insert && p.Copy}
 }
 
 // checkLockTable is LockTableAclCheck, and LockViewRecurse for a view: what it
