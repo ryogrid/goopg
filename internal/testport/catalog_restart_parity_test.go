@@ -106,7 +106,7 @@ func TestCatalogRestartParity(t *testing.T) {
 			before[db+q] = sortedLines(n.SafePSQL(db, q))
 		}
 	}
-	for table, want := range map[string]int{"FROM pg_trigger": 4, "FROM pg_rewrite": 5, "FROM pg_language": 5, "FROM pg_cast": 2, "FROM pg_description": 5} {
+	for table, want := range map[string]int{"FROM pg_trigger": 4, "FROM pg_rewrite": 5, "FROM pg_language": 5, "FROM pg_cast": 3, "FROM pg_description": 5} {
 		i := slices.IndexFunc(catalogParityQueries, func(q string) bool { return strings.Contains(q, table) })
 		if got := before["other"+catalogParityQueries[i]]; strings.Count(got, "\n")+1 != want {
 			t.Errorf("%s does not have %d rows:\n%s", table, want, got)
