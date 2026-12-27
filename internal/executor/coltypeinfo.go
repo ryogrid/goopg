@@ -3,6 +3,7 @@ package executor
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -398,6 +399,9 @@ func colTypeDescriptor(t catalog.Type) userTypeAttrs {
 			align = 'd'
 		}
 		return userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: align, TypStorage: 'x'}
+	}
+	if len(t.Args) == 0 && strings.EqualFold(t.Name, "char") {
+		return userTypeAttrsForOID(18) // the type of one byte, not char(n)
 	}
 	return userTypeAttrsForOID(catalog.TypeNameToOID(t.Name))
 }
