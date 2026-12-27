@@ -18647,7 +18647,7 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "tsquery"}
 		case "numnode", "tsquery_cmp", "tsvector_cmp":
 			return catalog.Type{Name: "int4"}
-		case "tsvector_to_array":
+		case "tsvector_to_array", "ts_lexize":
 			return catalog.Type{Name: "text[]"}
 		case "tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
 			"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt",

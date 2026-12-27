@@ -13594,7 +13594,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, err
 		}
 		return NewIntDatum(int64(oid)), nil
-	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
+	case "ts_lexize", "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
 		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
 		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",
 		"tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",

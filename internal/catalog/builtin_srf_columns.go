@@ -27,7 +27,8 @@ func LookupBuiltinSRFColumns(name string) (BuiltinSRFColumns, bool) {
 	return c, ok
 }
 
-func (s BuiltinSRFColumns) columnType(i int) Type {
+// ColumnType is the type of column i.
+func (s BuiltinSRFColumns) ColumnType(i int) Type {
 	name, array := strings.CutSuffix(s.Types[i], "[]")
 	return Type{Name: name, IsArray: array}
 }
@@ -44,7 +45,7 @@ func (s BuiltinSRFColumns) Columns(alias string, colAliases []string) []Column {
 		if i < len(colAliases) && colAliases[i] != "" {
 			n = colAliases[i]
 		}
-		cols[i] = Column{Name: n, Type: s.columnType(i), Ordinal: i}
+		cols[i] = Column{Name: n, Type: s.ColumnType(i), Ordinal: i}
 	}
 	return cols
 }
@@ -76,10 +77,10 @@ func BuiltinSRFRoutine(name string) *Routine {
 	for i, n := range s.Names {
 		r.ArgNames = append(r.ArgNames, n)
 		r.ArgModes = append(r.ArgModes, "o")
-		r.ArgTypes = append(r.ArgTypes, s.columnType(i))
+		r.ArgTypes = append(r.ArgTypes, s.ColumnType(i))
 	}
 	if len(s.Types) == 1 {
-		r.ReturnType = s.columnType(0)
+		r.ReturnType = s.ColumnType(0)
 	}
 	builtinSRFRoutines.Store(name, r)
 	return r

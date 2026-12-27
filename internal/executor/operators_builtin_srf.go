@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -107,8 +108,15 @@ func builtinSRFRows(ctx *Context, name string, args []Datum) ([]Row, error) {
 // list (a UserSrfCol whose routine is Language "internal"): one value per
 // result row — the column itself for a SETOF scalar, the record_out text
 // for a multi-column result. A NULL argument of a strict function yields
-// no rows. M0149-0035a.
+// no rows, or one NULL if it returns no set. M0149-0035a.
 func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, error) {
+	cols, _ := catalog.LookupBuiltinSRFColumns(name)
+	if cols.Single && !cols.NotStrict && slices.ContainsFunc(args, Datum.IsNull) {
+		if err := checkBuiltinExecute(ctx, name, len(args)); err != nil {
+			return nil, err
+		}
+		return []Datum{NullDatum}, nil
+	}
 	rows, err := builtinSRFRows(ctx, name, args)
 	if err != nil {
 		return nil, err
@@ -119,7 +127,13 @@ func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, er
 			vals[i] = r[0]
 			continue
 		}
-		vals[i] = NewStringDatum(recordText(r))
+		parts := make([]string, len(r))
+		for j, d := range r {
+			if !d.IsNull() {
+				parts[j] = recordFieldQuote(recordFieldText(ctx, cols.ColumnType(j), d))
+			}
+		}
+		vals[i] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
 	}
 	return vals, nil
 }
