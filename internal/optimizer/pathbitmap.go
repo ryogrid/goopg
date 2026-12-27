@@ -169,6 +169,26 @@ func (s *searchCtx) bitmapHeapPathOver(
 	}
 }
 
+// ofLeaf is the predicate of an index with the columns of the scan, which has the same
+// ones at the same places: EXPLAIN names the table by them.
+func ofLeaf(pred Expr, id *scanIdentity) Expr {
+	if pred == nil || id == nil {
+		return nil
+	}
+	out, ok := CloneExprReplacingColumnRefs(pred, func(cr *ColumnRef) Expr {
+		if cr.Index >= len(id.schema) || id.schema[cr.Index].Name != cr.Name {
+			return nil
+		}
+		cp := *cr
+		cp.SourceTableIdx = id.schema[cr.Index].SourceTableIdx
+		return &cp
+	})
+	if !ok {
+		return pred
+	}
+	return out
+}
+
 // buildBitmapIndexChild builds the Bitmap Index Scan path of one index from
 // the restriction clauses in conjuncts — build_index_paths' ST_BITMAPSCAN
 // arm. conjuncts is the leaf's own conjunct list for a plain bitmap path, and
@@ -216,6 +236,7 @@ func (s *searchCtx) buildBitmapIndexChild(
 	if partialPredicate != nil && !partialPredicateProvenBy(partialPredicate, conjuncts) {
 		return nil
 	}
+	partialPredicate = ofLeaf(partialPredicate, id)
 	view := newExprKeyView(s.cat, tbl, idx, leaf, conjuncts)
 	if view != nil {
 		tbl, idx, conjuncts = view.table, view.index, view.conjuncts

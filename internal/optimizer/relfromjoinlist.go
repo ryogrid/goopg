@@ -163,6 +163,7 @@ type joinlistProblem struct {
 	// the STATEMENT, not of a FROM subset.
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool
 
 	// outputCols / outputColsKnown carry the statement's above-tree
 	// needed-column set (outputColumnNames) to `searchCtx`. Take2 P4-01
@@ -765,7 +766,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// leaves, now that the clause list and query pathkeys it reads exist.
 	s.target = prob.target
 	s.addCTEScanPathkeys()
-	s.neededCols, s.neededColsKnown = prob.neededCols, prob.neededColsKnown
+	s.neededCols, s.neededColsKnown, s.neededWithout = prob.neededCols, prob.neededColsKnown, prob.neededWithout
 	s.outputCols, s.outputColsKnown = prob.outputCols, prob.outputColsKnown
 	// Take2 P4-01 Slice 3: parent-aware narrowing is eligible only for the
 	// problem covering its statement's whole prefix (a strict sub-joinlist

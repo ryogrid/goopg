@@ -67,6 +67,7 @@ package optimizer
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -383,6 +384,7 @@ func createIndexScanPlan(p *Path) Node {
 		}
 		ioKeys := make([]Expr, 0, len(p.IndexClauses))
 		ioDrop := map[Expr]bool{}
+		maps.Copy(ioDrop, p.IndexOnlyImplied)
 		// M0146-0061: a leading-column range (indexOnlyLeafClauses) lowers
 		// onto LowKey/HighKey, as the plain range scan below does; a
 		// composite index's bounds carry no `local` and stay the Filter.

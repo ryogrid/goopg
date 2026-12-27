@@ -1,0 +1,232 @@
+-- Index-only scans of partial indexes: a column that only a condition reads which the
+-- predicate implies need not be in the index.
+CREATE TABLE t (id int PRIMARY KEY, a int, b int, c text, x int);
+CREATE TABLE
+INSERT INTO t SELECT g, g%1000, g%7, 'c'||g, CASE WHEN g%50=0 THEN g END FROM generate_series(1,20000) g;
+INSERT 0 20000
+CREATE INDEX t_a ON t (a) WHERE x IS NOT NULL;
+CREATE INDEX
+CREATE INDEX t_b ON t (a, id) WHERE b = 3;
+CREATE INDEX
+CREATE TABLE u (a int, y int);
+CREATE TABLE
+INSERT INTO u SELECT g, g FROM generate_series(1,20) g;
+INSERT 0 20
+CREATE VIEW v AS SELECT t.a, t.id FROM t WHERE t.b = 3;
+CREATE VIEW
+VACUUM ANALYZE t; VACUUM ANALYZE u;
+VACUUM
+VACUUM
+EXPLAIN (COSTS OFF) SELECT a FROM t WHERE x IS NOT NULL;
+           QUERY PLAN           
+--------------------------------
+ Index Only Scan using t_a on t
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT a FROM t WHERE x IS NOT NULL AND a < 100;
+           QUERY PLAN           
+--------------------------------
+ Index Only Scan using t_a on t
+   Index Cond: (a < 100)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT a FROM t WHERE x IS NOT NULL ORDER BY a;
+           QUERY PLAN           
+--------------------------------
+ Index Only Scan using t_a on t
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t WHERE x IS NOT NULL;
+              QUERY PLAN              
+--------------------------------------
+ Aggregate
+   ->  Index Only Scan using t_a on t
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT min(a) FROM t WHERE x IS NOT NULL;
+                  QUERY PLAN                  
+----------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Only Scan using t_a on t
+                 Index Cond: (a IS NOT NULL)
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT a, id FROM t WHERE b = 3 AND a = 10;
+           QUERY PLAN           
+--------------------------------
+ Index Only Scan using t_b on t
+   Index Cond: (a = 10)
+(2 rows)
+
+-- these read a column that the index does not have
+EXPLAIN (COSTS OFF) SELECT a, id FROM t WHERE b = 3 AND a = 10 AND c = 'c10';
+               QUERY PLAN               
+----------------------------------------
+ Bitmap Heap Scan on t
+   Recheck Cond: ((a = 10) AND (b = 3))
+   Filter: (c = 'c10'::text)
+   ->  Bitmap Index Scan on t_b
+         Index Cond: (a = 10)
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT a, b FROM t WHERE b = 3 AND a = 10;
+               QUERY PLAN               
+----------------------------------------
+ Bitmap Heap Scan on t
+   Recheck Cond: ((a = 10) AND (b = 3))
+   ->  Bitmap Index Scan on t_b
+         Index Cond: (a = 10)
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT a, x FROM t WHERE x IS NOT NULL AND a < 100;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Bitmap Heap Scan on t
+   Recheck Cond: ((a < 100) AND (x IS NOT NULL))
+   ->  Bitmap Index Scan on t_a
+         Index Cond: (a < 100)
+(4 rows)
+
+-- joins, subqueries and views
+EXPLAIN (COSTS OFF) SELECT u.y, t.id FROM u JOIN t ON t.a = u.a WHERE t.b = 3 AND t.a < 5;
+              QUERY PLAN              
+--------------------------------------
+ Merge Join
+   Merge Cond: (u.a = t.a)
+   ->  Sort
+         Sort Key: u.a
+         ->  Seq Scan on u
+   ->  Index Only Scan using t_b on t
+         Index Cond: (a < 5)
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT u.y, t.id FROM u, t WHERE t.a = u.a AND t.b = 3 AND u.y = 3;
+              QUERY PLAN              
+--------------------------------------
+ Merge Join
+   Merge Cond: (u.a = t.a)
+   ->  Sort
+         Sort Key: u.a
+         ->  Seq Scan on u
+               Filter: (y = 3)
+   ->  Index Only Scan using t_b on t
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT u.a, t.a, t.id FROM u JOIN t ON t.a = u.a AND t.b = 3 WHERE t.a < 5;
+              QUERY PLAN              
+--------------------------------------
+ Merge Join
+   Merge Cond: (u.a = t.a)
+   ->  Sort
+         Sort Key: u.a
+         ->  Seq Scan on u
+   ->  Index Only Scan using t_b on t
+         Index Cond: (a < 5)
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT y FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a AND t.b = 3);
+              QUERY PLAN              
+--------------------------------------
+ Merge Semi Join
+   Merge Cond: (u.a = t.a)
+   ->  Sort
+         Sort Key: u.a
+         ->  Seq Scan on u
+   ->  Index Only Scan using t_b on t
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM v WHERE a = 5;
+           QUERY PLAN           
+--------------------------------
+ Index Only Scan using t_b on t
+   Index Cond: (a = 5)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT x.id, y.id FROM v x, v y WHERE x.a = 5 AND y.a = 6;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   ->  Index Only Scan using t_b on t
+         Index Cond: (a = 5)
+   ->  Materialize
+         ->  Index Only Scan using t_b on t t_1
+               Index Cond: (a = 6)
+(6 rows)
+
+WITH w AS (SELECT a, id FROM t WHERE b = 3) SELECT id FROM w WHERE a = 5 ORDER BY id LIMIT 2;
+  id  
+------
+ 2005
+ 9005
+(2 rows)
+
+SELECT u.y, t.id FROM u, t WHERE t.a = u.a AND t.b = 3 AND u.y = 3 ORDER BY 2;
+ y |  id   
+---+-------
+ 3 |     3
+ 3 |  7003
+ 3 | 14003
+(3 rows)
+
+SELECT a, id FROM t WHERE b = 3 AND a = 10 ORDER BY 2;
+ a  |  id   
+----+-------
+ 10 |    10
+ 10 |  7010
+ 10 | 14010
+(3 rows)
+
+SELECT count(*), sum(a) FROM t WHERE x IS NOT NULL;
+ count |  sum   
+-------+--------
+   400 | 190000
+(1 row)
+
+SELECT count(*) FROM t WHERE x IS NOT NULL;
+ count 
+-------
+   400
+(1 row)
+
+SELECT a, count(*) FROM t WHERE x IS NOT NULL AND a < 200 GROUP BY a ORDER BY a;
+  a  | count 
+-----+-------
+   0 |    20
+  50 |    20
+ 100 |    20
+ 150 |    20
+(4 rows)
+
+SELECT x.id, y.id FROM v x, v y WHERE x.a = 5 AND y.a = 6 ORDER BY 1, 2 LIMIT 2;
+  id  |  id   
+------+-------
+ 2005 |  3006
+ 2005 | 10006
+(2 rows)
+
+SELECT y FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a AND t.b = 3) ORDER BY 1 LIMIT 3;
+ y 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+SELECT v FROM v WHERE a = 5 ORDER BY 1 LIMIT 2;
+    v     
+----------
+ (5,2005)
+ (5,9005)
+(2 rows)
+
+UPDATE t SET b = 4 WHERE id = 10;
+UPDATE 1
+SELECT a, id FROM t WHERE b = 3 AND a = 10 ORDER BY 2;
+ a  |  id   
+----+-------
+ 10 |  7010
+ 10 | 14010
+(2 rows)
+

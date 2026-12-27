@@ -1072,6 +1072,7 @@ type resolveContext struct {
 	// and the search boundary can license padded holes (M0134-0187).
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool // see neededWithoutConditions
 
 	// outputCols / outputColsKnown: the statement's above-tree needed-column
 	// set (outputColumnNames, pathindexonlyneed.go), computed beside
@@ -2744,6 +2745,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		ctx.neededWithout = neededWithoutConditions(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		// M0145-0003: the WHERE-clause sublinks are pulled up HERE —
 		// PG's pull_up_sublinks position, before join-order search —
@@ -2855,6 +2857,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		ctx.neededWithout = neededWithoutConditions(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		if len(ctx.onSublinks) > 0 {
 			if err := pullUpSublinks(node, nil); err != nil {

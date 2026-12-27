@@ -564,6 +564,9 @@ type Path struct {
 	// `baseRelLayout` re-bases it by name (M0134-0187).
 	IndexOnly        bool
 	IndexOnlyCovered []catalog.Column
+	// IndexOnlyImplied: conditions that the index predicate implies and that read
+	// columns the scan does not have.
+	IndexOnlyImplied map[Expr]bool
 
 	// MemoizeInfo is the `MemoizePath`-only payload (M0127-P5.4b-ii-b-2): the
 	// entry-count estimate `cost_memoize_rescan` computed on the way to the

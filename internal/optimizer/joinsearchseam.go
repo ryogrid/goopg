@@ -1413,6 +1413,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
 		neededCols:      withConditionColumns(ctx.neededCols, conjuncts),
 		neededColsKnown: ctx.neededColsKnown,
+		neededWithout:   ctx.neededWithout,
 		// Take2 P4-01 Slice 3: the above-tree set, plus the pinned-spine
 		// gates and the correlated-statement gate. A non-empty outer spine
 		// reads the prefix output from above (its ON quals); a pinned
