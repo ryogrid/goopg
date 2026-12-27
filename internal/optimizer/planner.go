@@ -12260,7 +12260,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+			l, r = coerceConcatOperands(l, r)
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
@@ -12583,7 +12583,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+			l, r = coerceConcatOperands(l, r)
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
@@ -20563,7 +20563,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
-			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+			l, r = coerceConcatOperands(l, r)
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
 		node := NewArithmetic(x.Op, l, r)

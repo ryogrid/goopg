@@ -157,6 +157,15 @@ func unaryOpResultType(x *UnaryOp) (catalog.Type, bool) {
 func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 	lt, lok := ExprResultType(x.Left)
 	rt, rok := ExprResultType(x.Right)
+	if x.Op == parser.OpConcat && lok && rok {
+		// array_cat and its kin are polymorphic; text[] || text is not text || any.
+		switch {
+		case isArrayType(lt):
+			return lt, true
+		case isArrayType(rt):
+			return rt, true
+		}
+	}
 	if lok && rok {
 		lOID, lresolved := exactTypeOID(lt)
 		rOID, rresolved := exactTypeOID(rt)
@@ -172,15 +181,8 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 			}
 		}
 	}
-	if x.Op == parser.OpConcat && lok && rok {
-		switch { // the polymorphic ones: array_cat and its kin, textanycat, anytextcat
-		case lt.IsArray:
-			return lt, true
-		case rt.IsArray:
-			return rt, true
-		case typedText(x.Left), typedText(x.Right):
-			return catalog.Type{Name: "text"}, true
-		}
+	if x.Op == parser.OpConcat && lok && rok && (typedText(x.Left) || typedText(x.Right)) {
+		return catalog.Type{Name: "text"}, true // textanycat, anytextcat
 	}
 	if x.ResultType != "" {
 		return catalog.Type{Name: x.ResultType}, true
