@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // SlotKind narrows what a slot is for. Physical slots support
@@ -1119,7 +1120,7 @@ func (s *Slots) writeSlotLocked(slot *Slot) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("slots: write %q: %w", slot.Name, err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := file.Sync(tmp); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("slots: sync %q: %w", slot.Name, err)
@@ -1136,11 +1137,11 @@ func (s *Slots) writeSlotLocked(slot *Slot) error {
 	// Fsync state file and slot directory to make the rename durable,
 	// mirroring upstream's SaveSlotToPath fsync sequence.
 	if f, err := os.Open(finalName); err == nil {
-		_ = f.Sync()
+		_ = file.Sync(f)
 		_ = f.Close()
 	}
 	if d, err := os.Open(slotDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return nil

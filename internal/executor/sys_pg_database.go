@@ -240,123 +240,18 @@ func decodePgDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.
 	return nil, false, nil
 }
 
-// PersistDatConnLimit does an in-place update of the on-disk pg_database
-// heap tuple (global/1262) for the database identified by dbOid, setting
-// datconnlimit to newLimit. It mirrors the heap_inplace_update
-// pattern: scan every page, locate the live tuple whose oid matches dbOid,
-// decode it, overwrite the datconnlimit column, re-encode, and
-// PageReplaceItemRaw. The caller (nextVirtualPgDatabase) treats any error as
-// non-fatal — the in-memory registry (SetDatabaseConnLimit) is goopg's truth;
-// this heap write exists purely for restart durability and standby parity
-// (M0122-0006).
-//
-// This takes dbOid explicitly because the UPDATE's WHERE clause can name any
-// database.
-func PersistDatConnLimit(ctx *Context, dbOid uint32, newLimit int32) error {
-	if !catalogHeapSyncAvailable(ctx) {
-		return nil
-	}
-	rel := pgDatabaseRel()
-	cols := catalog.PgDatabaseColumnsPG18()
-
-	nblocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return err
-	}
-	for blk := storage.BlockNumber(0); blk < nblocks; blk++ {
-		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return err
-		}
-		updated, done, err := updatePgDatabaseIntColumnOnPage(ctx, slot, cols, dbOid, catalog.PgDatabaseDatConnLimitOrdinal, int64(newLimit))
-		ctx.Pool.Unpin(slot)
-		if err != nil {
-			return err
-		}
-		if done {
-			_ = updated
-			return nil
-		}
-	}
-	return nil
+// PersistDatConnLimit gives the pg_database row of rowOid a new datconnlimit.
+func PersistDatConnLimit(ctx *Context, rowOid uint32, newLimit int32) error {
+	return setPgDatabaseInt(ctx, rowOid, catalog.PgDatabaseDatConnLimitOrdinal, int64(newLimit))
 }
 
-// PersistDatTablespace overwrites pg_database.dattablespace of dbOid's row in
-// place — movedb's new tablespace. Same in-place, unlogged write as
-// PersistDatConnLimit (PG heap_updates the row; ledgered). M0149-0030a.
-func PersistDatTablespace(ctx *Context, dbOid, spcOid uint32) error {
-	if !catalogHeapSyncAvailable(ctx) {
-		return nil
-	}
-	rel := pgDatabaseRel()
-	cols := catalog.PgDatabaseColumnsPG18()
-	nblocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return err
-	}
-	for blk := storage.BlockNumber(0); blk < nblocks; blk++ {
-		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return err
-		}
-		_, done, err := updatePgDatabaseIntColumnOnPage(ctx, slot, cols, dbOid, catalog.PgDatabaseDatTablespaceOrdinal, int64(spcOid))
-		ctx.Pool.Unpin(slot)
-		if err != nil || done {
-			return err
-		}
-	}
-	return nil
+// PersistDatTablespace gives the pg_database row of rowOid a new dattablespace
+// (movedb's CatalogTupleUpdate). A standby finds the files of the database
+// through it, so the change has to be in the WAL.
+func PersistDatTablespace(ctx *Context, rowOid, spcOid uint32) error {
+	return setPgDatabaseInt(ctx, rowOid, catalog.PgDatabaseDatTablespaceOrdinal, int64(spcOid))
 }
 
-// updatePgDatabaseIntColumnOnPage scans one pg_database page for the live
-// tuple whose oid matches dbOid, performs an in-place overwrite of the
-// fixed-width column at ordinal ord (datconnlimit, dattablespace), and marks
-// the page dirty. done is true once the row has been located on this page.
-func updatePgDatabaseIntColumnOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Column, dbOid uint32, ord int, val int64) (updated, done bool, err error) {
-	slot.Lock()
-	defer slot.Unlock()
-	page := slot.Page()
-	count, err := storage.PageLinePointerCount(page)
-	if err != nil {
-		return false, false, err
-	}
-	for s := uint16(1); s <= uint16(count); s++ {
-		tup, terr := storage.PageGetHeapTuple(page, s)
-		if terr != nil {
-			continue
-		}
-		if !catalogTupleLive(ctx, tup.Header) {
-			continue
-		}
-		if len(tup.Data) < 4 || binary.LittleEndian.Uint32(tup.Data[0:4]) != dbOid {
-			continue
-		}
-
-		natts := int(tup.Header.Infomask2 & 0x07FF)
-		row := make(Row, len(cols))
-		if derr := DecodeRowIntoMctxPGTuple(row, cols, tup.Data, tup.Bitmap, natts, nil); derr != nil {
-			return false, true, derr
-		}
-
-		if row[ord].Int == val {
-			return false, true, nil // already at target — no write
-		}
-		row[ord] = NewIntDatum(val)
-
-		newData, eerr := EncodeRowPG(cols, row)
-		if eerr != nil {
-			return false, true, eerr
-		}
-		newTup := storage.HeapTuple{Header: tup.Header, Bitmap: tup.Bitmap, Data: newData}
-		raw, merr := newTup.MarshalBinary()
-		if merr != nil {
-			return false, true, merr
-		}
-		if rerr := storage.PageReplaceItemRaw(page, s, raw); rerr != nil {
-			return false, true, rerr
-		}
-		ctx.Pool.MarkDirtyUnlogged(slot, "pg_database in-place update: no WAL record exists for it (M0131-S26 class B)")
-		return true, true, nil
-	}
-	return false, false, nil
+func setPgDatabaseInt(ctx *Context, rowOid uint32, ord int, val int64) error {
+	return rewritePgDatabaseRow(ctx, rowOid, func(row Row) { row[ord] = NewIntDatum(val) })
 }

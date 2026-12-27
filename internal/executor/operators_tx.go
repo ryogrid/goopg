@@ -556,29 +556,36 @@ func (o *setConstraintsOp) Next() (TupleSlot, error) {
 	if !ok {
 		return nil, EOF
 	}
+	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
+		o.ctx.AddWarningWithHint("25P01", "SET CONSTRAINTS can only be used in transaction blocks", "")
+	}
+	found, err := findDeferrable(o.ctx, o.stmt)
+	if err != nil {
+		return nil, err
+	}
 	if !o.ctx.defersChecks() {
 		return nil, EOF
 	}
 	if o.stmt.All {
 		sess.SetConstraintsAll(o.stmt.Deferred)
 	} else {
-		sess.SetConstraintsNamed(o.stmt.Names, o.stmt.Deferred)
+		sess.SetConstraintsNamed(found, o.stmt.Deferred)
 	}
 	// IMMEDIATE: run any pending deferred FK + UNIQUE checks the change makes
 	// immediate right away, so a violation raises at this statement (PG semantics).
 	if !o.stmt.Deferred {
-		if err := fireDeferredTriggerEvents(o.ctx, sess.TakeDeferredTriggerEventsMatching(o.stmt.All, o.stmt.Names)); err != nil {
+		if err := fireDeferredTriggerEvents(o.ctx, sess.TakeDeferredTriggerEventsMatching(o.stmt.All, found)); err != nil {
 			return nil, err
 		}
-		checks := sess.TakeDeferredFKChecksMatching(o.stmt.All, o.stmt.Names)
+		checks := sess.TakeDeferredFKChecksMatching(o.stmt.All, found)
 		if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
 			return nil, err
 		}
-		uChecks := sess.TakeDeferredUniqueChecksMatching(o.stmt.All, o.stmt.Names)
+		uChecks := sess.TakeDeferredUniqueChecksMatching(o.stmt.All, found)
 		if err := runAllDeferredUniqueChecks(o.ctx, uChecks); err != nil {
 			return nil, err
 		}
-		xChecks := sess.TakeDeferredExclusionChecksMatching(o.stmt.All, o.stmt.Names)
+		xChecks := sess.TakeDeferredExclusionChecksMatching(o.stmt.All, found)
 		if err := runAllDeferredExclusionChecks(o.ctx, xChecks); err != nil {
 			return nil, err
 		}

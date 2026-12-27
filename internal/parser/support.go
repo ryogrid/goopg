@@ -692,7 +692,7 @@ type caseBody struct {
 // scalarSub is reserved for future use when internal/parser gains a
 // dedicated ScalarSublink Expr node type (P2.2 remainder).
 
-func lowerIdent(s string) string { return strings.ToLower(s) }
+func lowerIdent(s string) string { return downcaseIdentifier(s) }
 
 // intervalRangeOK mirrors legacy intervalRangeLowField: valid `<hi> TO <lo>`
 // pairs for the interval typmod qualifier. The stored Unit is the LOW field.

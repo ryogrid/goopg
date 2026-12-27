@@ -962,6 +962,19 @@ const (
 // is one argument of its OR in PG, and its ScalarArrayOp index qual an OR of
 // its elements).
 func predicateClassify(e Expr) (predClass, []Expr) {
+	// A list of constants is an OR of equalities, or an AND of inequalities, up
+	// to MAX_SAOP_ARRAY_SIZE elements.
+	if in, ok := e.(*InExpr); ok && in.Plan == nil && in.AnyOp == 0 && !in.NotEqualAny && !in.Quantified && len(in.List) > 0 && len(in.List) <= 100 {
+		class, op := predOr, parser.OpEq
+		if in.Negated {
+			class, op = predAnd, parser.OpNe
+		}
+		items := make([]Expr, len(in.List))
+		for i, v := range in.List {
+			items[i] = &BinaryOp{Op: op, Left: in.Operand, Right: v}
+		}
+		return class, items
+	}
 	b, ok := e.(*BinaryOp)
 	if !ok || (b.Op != parser.OpAnd && b.Op != parser.OpOr) {
 		return predAtom, nil

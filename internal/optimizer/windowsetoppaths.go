@@ -494,7 +494,11 @@ func createSetOpPaths(u *upperRels, setOpNode *SetOp, ps PlannerSettings, tupleF
 	// M0141-S2b-4b: a distinct UNION's folded input is generate_union_paths'
 	// territory at any nesting depth, so it takes the top-level (pure-arm
 	// only) placement rule.
-	addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
+	// The search did not see the branches' target lists: one that is not
+	// parallel-safe ends consider_parallel of its query (grouping_planner).
+	if partialSubtreeExprsParallelSafe(setOpNode, u.catalog()) {
+		addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
+	}
 
 	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp, ps.EnableHashAgg)
 	// M0140-0006b-2: the upper-rel Gather reader — the live site. Reads the
@@ -1434,38 +1438,20 @@ func cheapestRunnableSetOpBranchPartial(branch *RelOptInfo) *Path {
 	return nil
 }
 
-// appendNonPartialCost is `append_nonpartial_cost` (costsize.c:2168-2243)
-// specialised to goopg's two-child shape: a greedy LPT scheduling simulation
-// over min(workers, n) buckets — each non-partial child (PG walks them in
-// descending cost, irrelevant at n <= 2) is assigned to the currently
-// lightest bucket, and the answer is the heaviest bucket, i.e. the makespan
-// of running the claimed-whole branches concurrently. With one child it is
-// its total cost; with two children and workers >= 2 it is max(left, right);
-// with fewer workers than children it degenerates to a single bucket's sum.
+// appendNonPartialCost is append_nonpartial_cost: the time after which the workers
+// have run the paths whole, if each takes the next one of npCosts, which descend.
 func appendNonPartialCost(npCosts []float64, workers int) float64 {
-	n := len(npCosts)
-	if n == 0 {
+	if len(npCosts) == 0 {
 		return 0
 	}
-	buckets := workers
-	if n < buckets {
-		buckets = n
+	n := min(max(workers, 1), len(npCosts))
+	busy := slices.Clone(npCosts[:n])
+	at := n - 1
+	for _, c := range npCosts[n:] {
+		busy[at] += c
+		at = slices.Index(busy, slices.Min(busy))
 	}
-	if buckets <= 1 {
-		sum := 0.0
-		for _, c := range npCosts {
-			sum += c
-		}
-		return sum
-	}
-	// buckets >= 2 and n <= 2: each child gets its own bucket.
-	max := npCosts[0]
-	for _, c := range npCosts[1:] {
-		if c > max {
-			max = c
-		}
-	}
-	return max
+	return slices.Max(busy)
 }
 
 // swapIntersectInputs is generate_nonunion_paths' input swap (prepunion.c):

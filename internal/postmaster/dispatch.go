@@ -643,7 +643,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							}
 							prepStmts.SetResultSchema(ps.Name, resultNames, resultTypes)
 						}
-					} else if code, msg := planErrorFields(planErr); (analysisErrorCode(string(code)) || optimizer.IsSetPlacementError(planErr)) && analyzableStmt(ps.Query) != nil {
+					} else if code, msg := planErrorFields(planErr); (analysisErrorCode(string(code)) || optimizer.IsAnalysisError(planErr)) && analyzableStmt(ps.Query) != nil {
 						prepStmts.Delete(ps.Name)
 						return s.writeQueryError(w, code, msg, planErrorHintFields(planErr)...)
 					}
@@ -1665,8 +1665,14 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 			ps.MinParallelTableScanSize = n
 		}
 	}
+	if eff, ok := get("min_parallel_index_scan_size"); ok {
+		if n, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && n >= 0 {
+			ps.MinParallelIndexScanSize = n
+		}
+	}
 	readBool("parallel_leader_participation", &ps.ParallelLeaderParticipation)
 	readBool("enable_gathermerge", &ps.EnableGatherMerge)
+	readBool("enable_parallel_append", &ps.EnableParallelAppend)
 
 	// M0145-0029 follow-up: the scan and sort toggles B-17a/B-17d count as
 	// Path.DisabledNodes (costsize.c:295, 560, 1023; enable_sort in
@@ -1708,6 +1714,8 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 		}
 	}
 	readIntMin("geqo_effort", &ps.GeqoEffort, 1)
+	readIntMin("from_collapse_limit", &ps.FromCollapseLimit, 1)
+	readIntMin("join_collapse_limit", &ps.JoinCollapseLimit, 1)
 	readIntMin("geqo_pool_size", &ps.GeqoPoolSize, 0)
 	readIntMin("geqo_generations", &ps.GeqoGenerations, 0)
 	readFloat("geqo_selection_bias", &ps.GeqoSelectionBias)
@@ -1825,6 +1833,8 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableGroupByReordering),
 		bit(ps.Geqo),
 		strconv.Itoa(ps.GeqoThreshold),
+		strconv.Itoa(ps.FromCollapseLimit),
+		strconv.Itoa(ps.JoinCollapseLimit),
 		strconv.Itoa(ps.GeqoEffort),
 		strconv.Itoa(ps.GeqoPoolSize),
 		strconv.Itoa(ps.GeqoGenerations),
@@ -1849,6 +1859,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		strconv.FormatInt(ps.MinParallelIndexScanSize, 10),
 		bit(ps.ParallelLeaderParticipation),
 		bit(ps.EnableGatherMerge),
+		bit(ps.EnableParallelAppend),
 		ps.TimeZone,
 		ps.DateStyle,
 		ps.TimezoneAbbreviations,

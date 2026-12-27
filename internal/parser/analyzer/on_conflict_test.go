@@ -29,7 +29,6 @@ func TestAnalyzeOnConflictDoNothingWithTarget(t *testing.T) {
 }
 
 // TestAnalyzeOnConflictDoUpdateBasic — the headline Stage A path.
-// Bare column refs in DO UPDATE SET resolve to the target table;
 // `excluded.col` resolves via the pseudo-table scope. Type
 // compatibility is enforced just like in plain UPDATE.
 func TestAnalyzeOnConflictDoUpdateBasic(t *testing.T) {
@@ -42,16 +41,15 @@ func TestAnalyzeOnConflictDoUpdateBasic(t *testing.T) {
 }
 
 // TestAnalyzeOnConflictDoUpdateMixedRefs — a SET expression mixing
-// the target's own column (bare) with `excluded.col`. Pins the
-// "bare column resolves to target only" rule: were it not for
-// `qualifiedOnly`, this would error with 42702 ambiguous.
+// the target's own column with `excluded.col`. A bare name is ambiguous.
 func TestAnalyzeOnConflictDoUpdateMixedRefs(t *testing.T) {
 	cat := analyzerCatalog(t)
 	sql := `INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0)
-		ON CONFLICT (aid) DO UPDATE SET abalance = abalance + excluded.abalance`
+		ON CONFLICT (aid) DO UPDATE SET abalance = pgbench_accounts.abalance + excluded.abalance`
 	if err := Analyze(parseOne(t, sql), cat); err != nil {
 		t.Fatal(err)
 	}
+	expectAnalyzeCode(t, cat, "INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) ON CONFLICT (aid) DO UPDATE SET abalance = abalance + 1", "42702")
 }
 
 // TestAnalyzeOnConflictDoUpdateWithWhere — the optional predicate.
@@ -185,7 +183,7 @@ func TestAnalyzeOnConflictUpdateTypeMismatch(t *testing.T) {
 func TestAnalyzeOnConflictUpdateWhereNonBoolean(t *testing.T) {
 	cat := analyzerCatalog(t)
 	expectAnalyzeCode(t, cat,
-		"INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) ON CONFLICT (aid) DO UPDATE SET abalance = 1 WHERE abalance",
+		"INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) ON CONFLICT (aid) DO UPDATE SET abalance = 1 WHERE excluded.abalance",
 		"42804")
 }
 

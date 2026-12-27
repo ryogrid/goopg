@@ -193,8 +193,21 @@ func (a argTyper) call(x *FuncCall) uint32 {
 		if len(x.Args) == 2 {
 			return a.typeOf(x.Args[0])
 		}
-	case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
-		"current_user", "session_user", "current_role", "user", "current_catalog", "current_schema", "system_user", "row", "grouping":
+	case "current_date": // SQLValueFunction
+		return catalog.OIDDate
+	case "current_time":
+		return catalog.OIDTimeTZ
+	case "current_timestamp":
+		return catalog.OIDTimestampTZ
+	case "localtime":
+		return catalog.OIDTime
+	case "localtimestamp":
+		return catalog.OIDTimestamp
+	case "current_user", "session_user", "current_role", "user", "current_catalog", "current_schema":
+		return catalog.OIDName
+	case "grouping":
+		return parsefunc.Int4OID
+	case "system_user", "row":
 		return 0
 	}
 	schema := ""

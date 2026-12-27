@@ -103,17 +103,26 @@ func (s *Server) alterDatabaseSetTablespace(name, spcName, liveDBName, actingRol
 		_ = os.RemoveAll(dstDir)
 		return err
 	}
-	if s.cfg.WAL != nil {
-		if rec, err := xlog.EncodeDbaseCreateFileCopyPG(dbOid, dstSpc, dbOid, srcSpc, 0); err == nil {
-			_, _, _ = s.cfg.WAL.Append(rec)
+	// Without the record or the row the old directory stays the database's:
+	// movedb_failure_callback.
+	if err := func() error {
+		if s.cfg.WAL != nil {
+			rec, err := xlog.EncodeDbaseCreateFileCopyPG(dbOid, dstSpc, dbOid, srcSpc, 0)
+			if err != nil {
+				return err
+			}
+			if _, _, err := s.cfg.WAL.Append(rec); err != nil {
+				return err
+			}
 		}
+		return s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
+			return executor.PersistDatTablespace(ectx, catalog.PgDatabaseRowOid(dbOid), dstSpc)
+		})
+	}(); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return err
 	}
 	storage.SetDatabaseTablespace(dbOid, dstSpc)
-	if err := s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
-		return executor.PersistDatTablespace(ectx, catalog.PgDatabaseRowOid(dbOid), dstSpc)
-	}); err != nil && s.cfg.Logger != nil {
-		s.cfg.Logger.Warn("pg_database dattablespace update failed", "database", name, "err", err)
-	}
 	// The new directory must be durable before the old one goes: replay
 	// must never need the CREATE_FILE_COPY above.
 	if s.cfg.Checkpointer != nil {
@@ -124,8 +133,12 @@ func (s *Server) alterDatabaseSetTablespace(name, spcName, liveDBName, actingRol
 		s.cfg.Logger.Warn(fmt.Sprintf("some useless files may be left behind in old database directory %q", srcDir))
 	}
 	if s.cfg.WAL != nil {
-		if rec, err := xlog.EncodeDbaseDropPG(dbOid, []uint32{srcSpc}, 0); err == nil {
-			_, _, _ = s.cfg.WAL.Append(rec)
+		rec, err := xlog.EncodeDbaseDropPG(dbOid, []uint32{srcSpc}, 0)
+		if err != nil {
+			return err
+		}
+		if _, _, err := s.cfg.WAL.Append(rec); err != nil {
+			return err
 		}
 	}
 	return nil

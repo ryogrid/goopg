@@ -1,0 +1,81 @@
+-- participants share a backward index scan
+create table m(id int, a int, b int, pad text);
+CREATE TABLE
+insert into m select i, i%1000, nullif(i%7,3), repeat('y',300) from generate_series(1,40000) i;
+INSERT 0 40000
+create index mi on m(id); create index ma on m(a,b); vacuum analyze m;
+CREATE INDEX
+CREATE INDEX
+VACUUM
+set work_mem='4MB'; set max_parallel_workers_per_gather=2; set enable_sort=off; set enable_seqscan=off; set enable_bitmapscan=off; set enable_hashagg=off;set parallel_setup_cost=10;set parallel_tuple_cost=0.001; set min_parallel_table_scan_size='1MB';set min_parallel_index_scan_size=0;
+SET
+SET
+SET
+SET
+SET
+SET
+SET
+SET
+SET
+SET
+set random_page_cost=1;
+SET
+explain (costs off) select id, a from m where md5(pad)||md5(pad||'x')||md5(pad||'y') > 'f'::text order by id;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Parallel Index Scan using mi on m
+         Filter: (((md5(pad) || md5((pad || 'x'::text))) || md5((pad || 'y'::text))) > 'f'::text)
+(4 rows)
+
+explain (costs off) select id, a from m where md5(pad)||md5(pad||'x')||md5(pad||'y') > 'f'::text order by id desc;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Parallel Index Scan Backward using mi on m
+         Filter: (((md5(pad) || md5((pad || 'x'::text))) || md5((pad || 'y'::text))) > 'f'::text)
+(4 rows)
+
+select md5(string_agg(z::text,',')) from (select id, a from m where md5(pad)||md5(pad||'x')||md5(pad||'y') > 'f'::text order by id desc) z;
+ md5 
+-----
+ 
+(1 row)
+
+explain (costs off) select a, b from m where md5(a::text)||md5(a||'x')||md5(b||'y') > 'f'::text order by a desc, b desc;
+                                                     QUERY PLAN                                                     
+--------------------------------------------------------------------------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Parallel Index Only Scan Backward using ma on m
+         Filter: (((md5((a)::text) || md5(((a)::text || 'x'::text))) || md5(((b)::text || 'y'::text))) > 'f'::text)
+(4 rows)
+
+select md5(string_agg(z::text,',')) from (select a, b from m where md5(a::text)||md5(a||'x')||md5(b||'y') > 'f'::text order by a desc, b desc) z;
+               md5                
+----------------------------------
+ c03cd3b11b76280553f70353cf0fa879
+(1 row)
+
+set enable_hashjoin=off;
+SET
+explain (costs off) select x.id, y.a from m x join m y on x.id = y.id where md5(x.pad||x.id::text)>'c' order by x.id desc;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Gather Merge
+   Workers Planned: 2
+   ->  Nested Loop
+         ->  Parallel Index Scan Backward using mi on m x
+               Filter: (md5((pad || (id)::text)) > 'c'::text)
+         ->  Index Scan using mi on m y
+               Index Cond: (id = x.id)
+(7 rows)
+
+select md5(string_agg(z::text,',')) from (select x.id, y.a from m x join m y on x.id = y.id where md5(x.pad||x.id::text)>'c' order by x.id desc) z;
+               md5                
+----------------------------------
+ 29e1a1a2c68ace79030044e8ce3e64b7
+(1 row)
+

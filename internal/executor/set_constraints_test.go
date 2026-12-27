@@ -12,43 +12,43 @@ import (
 func TestFKConstraintDeferredPrecedence(t *testing.T) {
 	// No SET CONSTRAINTS in effect: the declared default decides.
 	s := NewBasicSession()
-	if got := s.FKConstraintDeferred("fk1", true); !got {
+	if got := s.constraintDeferred(1, "fk1", true); !got {
 		t.Errorf("default INITIALLY DEFERRED: got %v want true", got)
 	}
-	if got := s.FKConstraintDeferred("fk1", false); got {
+	if got := s.constraintDeferred(1, "fk1", false); got {
 		t.Errorf("default INITIALLY IMMEDIATE: got %v want false", got)
 	}
 
 	// SET CONSTRAINTS ALL DEFERRED overrides an IMMEDIATE default.
 	s.SetConstraintsAll(true)
-	if got := s.FKConstraintDeferred("fk1", false); !got {
+	if got := s.constraintDeferred(1, "fk1", false); !got {
 		t.Errorf("ALL DEFERRED over IMMEDIATE default: got %v want true", got)
 	}
 
 	// SET CONSTRAINTS ALL IMMEDIATE overrides a DEFERRED default.
 	s.SetConstraintsAll(false)
-	if got := s.FKConstraintDeferred("fk1", true); got {
+	if got := s.constraintDeferred(1, "fk1", true); got {
 		t.Errorf("ALL IMMEDIATE over DEFERRED default: got %v want false", got)
 	}
 
 	// A per-name DEFERRED overrides ALL IMMEDIATE for just that constraint.
-	s.SetConstraintsNamed([]string{"fk1"}, true)
-	if got := s.FKConstraintDeferred("fk1", false); !got {
+	s.SetConstraintsNamed(map[constraintKey]bool{{1, "fk1"}: true}, true)
+	if got := s.constraintDeferred(1, "fk1", false); !got {
 		t.Errorf("named DEFERRED over ALL IMMEDIATE: got %v want true", got)
 	}
-	if got := s.FKConstraintDeferred("fk2", false); got {
+	if got := s.constraintDeferred(2, "fk2", false); got {
 		t.Errorf("unnamed constraint still ALL IMMEDIATE: got %v want false", got)
 	}
 
 	// A subsequent ALL supersedes the per-name overrides.
 	s.SetConstraintsAll(true)
-	if got := s.FKConstraintDeferred("fk1", false); !got {
+	if got := s.constraintDeferred(1, "fk1", false); !got {
 		t.Errorf("ALL DEFERRED supersedes named: got %v want true", got)
 	}
 
 	// EndExplicitTransaction resets to the declared defaults.
 	s.EndExplicitTransaction()
-	if got := s.FKConstraintDeferred("fk1", false); got {
+	if got := s.constraintDeferred(1, "fk1", false); got {
 		t.Errorf("after txn end: got %v want false (declared default)", got)
 	}
 }
@@ -76,7 +76,7 @@ func TestTakeDeferredFKChecksMatching(t *testing.T) {
 
 	// Named: takes only fk2, keeps fk1 and fk3 queued.
 	s = mk()
-	got = s.TakeDeferredFKChecksMatching(false, []string{"fk2"})
+	got = s.TakeDeferredFKChecksMatching(false, map[constraintKey]bool{{2, "fk2"}: true})
 	if len(got) != 1 || got[0].FK.Name != "fk2" {
 		t.Fatalf("named: took %d %v, want [fk2]", len(got), got)
 	}

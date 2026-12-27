@@ -355,6 +355,18 @@ func BeginForeignScans(ctx *Context, node optimizer.Node) error {
 		}
 		ctx.begunScans[scan] = state
 	}
+	for _, scan := range scans {
+		if err := foreignScanBegun(ctx.begunScans[scan]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func foreignScanBegun(state ForeignScanState) error {
+	if s, ok := state.(ForeignAsyncScanState); ok {
+		return s.Begun()
+	}
 	return nil
 }
 
@@ -422,9 +434,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 			r.ReuseRow()
 		}
 		if o.areq != nil {
-			return o.areq.setState(state)
+			return o.areq.setState(state) // the Append calls Begun
 		}
-		return nil
+		return foreignScanBegun(state)
 	}
 	if o.member = ctx.directTargets[o.plan]; o.member != nil {
 		o.target = o.member.target

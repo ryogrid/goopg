@@ -11556,14 +11556,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
-		} else if name := strings.TrimSpace(arg.StringValue()); name != "" {
-			if parsed, perr := parser.Parse("SELECT 1 FROM " + name); perr == nil && len(parsed) == 1 {
-				if sel, ok := parsed[0].(*parser.SelectStmt); ok && len(sel.From) == 1 {
-					rv := sel.From[0]
-					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-						view = t
-					}
-				}
+		} else {
+			oid, err := regIdentifierInput(NewStringDatum(arg.StringValue()), "regclass", ctx, 0)
+			if err != nil {
+				return NullDatum, err
+			}
+			if t, found := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
+				view = t
 			}
 		}
 		if view == nil || view.View == nil || view.ViewDef == "" {

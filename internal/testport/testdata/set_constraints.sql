@@ -1,0 +1,100 @@
+create table p(a int primary key);
+create table c(a int references p deferrable initially deferred, constraint cu unique(a) deferrable initially deferred);
+begin;
+set constraints all immediate \bind \g
+insert into c values (1);
+rollback;
+begin;
+insert into c values (1);
+set constraints all immediate \bind \g
+rollback;
+begin;
+insert into c values (1);
+set constraints c_a_fkey immediate;
+rollback;
+begin;
+set constraints c_a_fkey immediate;
+insert into c values (1);
+rollback;
+begin;
+set constraints nosuch immediate;
+rollback;
+begin;
+set constraints p_pkey deferred;
+rollback;
+set constraints all deferred;
+insert into p values (1);
+begin;
+insert into c values (1),(1);
+set constraints cu immediate;
+rollback;
+begin;
+insert into c values (1);
+insert into c values (1);
+set constraints all immediate \bind \g
+rollback;
+begin; savepoint s; set constraints all immediate; rollback to s; insert into c values (7); set constraints public.c_a_fkey immediate; rollback;
+drop table c, p;
+-- names
+create schema s1; create schema s2;
+create table s1.p(a int primary key); create table s2.p(a int primary key);
+create table s1.c(a int, constraint fk foreign key (a) references s1.p deferrable initially deferred);
+create table s2.c(a int, constraint fk foreign key (a) references s2.p deferrable initially deferred);
+begin; set constraints fk immediate; rollback;
+begin; set constraints s1.fk immediate; insert into s2.c values (1); insert into s1.c values (1); rollback;
+begin; set constraints nos.fk immediate; rollback;
+set search_path = s2, s1;
+begin; set constraints fk immediate; insert into s1.c values (1); insert into s2.c values (1); rollback;
+begin; insert into s1.c values (1); insert into s2.c values (1); set constraints s1.fk immediate; rollback;
+begin; insert into s1.c values (1); set constraints fk immediate; commit;
+begin; insert into s1.c values (1); set constraints s1.fk immediate, nosuch immediate; rollback;
+begin; insert into s1.c values (1); set constraints s1.fk, nosuch immediate; rollback;
+reset search_path;
+drop schema s1 cascade; drop schema s2 cascade;
+-- kinds
+create table k(a int primary key, b int not null check (b > 0), c int unique deferrable, constraint e exclude using btree (b with =) deferrable initially deferred);
+begin; set constraints k_pkey immediate; set constraints k_b_check immediate; set constraints k_b_not_null deferred; rollback;
+begin; set constraints k_b_check deferred; rollback;
+begin; set constraints k_c_key deferred; insert into k values (1,1,1),(2,2,1); set constraints k_c_key immediate; rollback;
+begin; insert into k values (1,1,1),(2,1,2); set constraints e immediate; rollback;
+create index k_plain on k(a); create unique index k_u on k(a);
+begin; set constraints k_plain immediate; rollback;
+begin; set constraints k_u immediate; rollback;
+create domain dd as int constraint ddc check (value > 0);
+begin; set constraints ddc immediate; rollback;
+begin; set constraints ddc deferred; rollback;
+drop domain dd;
+create function tf() returns trigger language plpgsql as $$ begin raise notice 'fired %', new.a; return null; end $$;
+create constraint trigger ct after insert on k deferrable initially deferred for each row execute function tf();
+create trigger plain after insert on k for each row execute function tf();
+begin; insert into k values (3,3,3); set constraints ct immediate; insert into k values (4,4,4); rollback;
+begin; set constraints plain immediate; rollback;
+drop table k;
+-- partitions
+create table r(a int primary key); insert into r values (1);
+create table pt(a int, b int references r deferrable initially deferred, unique (a) deferrable initially deferred) partition by range (a);
+create table pt1 partition of pt for values from (0) to (10) partition by range (a);
+create table pt11 partition of pt1 for values from (0) to (5);
+create table pt2 (b int, a int); alter table pt attach partition pt2 for values from (10) to (20);
+begin; set constraints pt_b_fkey immediate; insert into pt values (1, 2); rollback;
+begin; set constraints pt_b_fkey immediate; insert into pt values (11, 2); rollback;
+begin; set constraints pt_b_fkey immediate; insert into pt11 values (1, 2); rollback;
+begin; insert into pt values (1, 2); set constraints pt_b_fkey immediate; rollback;
+begin; insert into pt values (1, 1),(1, 1); set constraints pt_a_key immediate; rollback;
+begin; set constraints pt_a_key immediate; insert into pt values (1, 1),(1, 1); rollback;
+begin; set constraints pt_a_key immediate; insert into pt2 values (1, 11),(1, 11); rollback;
+begin; set constraints all immediate; set constraints pt_a_key deferred; insert into pt values (1, 1),(1, 1); insert into pt values (2, 2); rollback;
+drop table pt, r;
+-- in a function
+create table p(a int primary key); create table c(a int references p deferrable initially deferred);
+do $$ begin insert into c values (1); set constraints c_a_fkey immediate; exception when foreign_key_violation then raise notice 'caught'; end $$;
+do $$ begin insert into c values (1); set constraints nosuch immediate; end $$;
+create temp table c2(a int, constraint fk2 unique (a) deferrable);
+begin; set constraints fk2 deferred; insert into c2 values (1),(1); set constraints pg_temp.fk2 immediate; rollback;
+insert into p values (1); insert into c values (1);
+begin; delete from p; set constraints c_a_fkey immediate; rollback;
+begin; set constraints c_a_fkey immediate; delete from p; rollback;
+set constraints nosuch immediate \bind \g
+set constraints all immediate \bind \g
+drop table c, p, c2;
+drop function tf();

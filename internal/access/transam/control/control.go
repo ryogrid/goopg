@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // PIDFileName is the filename goopg writes its pid metadata to,
@@ -245,7 +246,7 @@ func CreateDataDirLockFile(dir string, p PIDFile) error {
 				_ = os.Remove(path)
 				return fmt.Errorf("could not write lock file %q: %w", PIDFileName, werr)
 			}
-			if serr := f.Sync(); serr != nil {
+			if serr := file.Sync(f); serr != nil {
 				_ = f.Close()
 				_ = os.Remove(path)
 				return fmt.Errorf("could not write lock file %q: %w", PIDFileName, serr)
@@ -313,18 +314,46 @@ func leadingInt(s string) int {
 	return n
 }
 
+// OwnsDataDirLockFile reports whether <dir>/postmaster.pid names this
+// process.
+func OwnsDataDirLockFile(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, PIDFileName))
+	return err == nil && leadingInt(string(data)) == os.Getpid()
+}
+
+// UpdateDataDirLockFile is AddToDataDirLockFile: it changes the lines of the
+// lock file that this process holds. A file that is gone, or that names
+// another server, is left as it is.
+func UpdateDataDirLockFile(dir string, p PIDFile) error {
+	if !OwnsDataDirLockFile(dir) {
+		return fmt.Errorf("lock file %q does not belong to this server", PIDFileName)
+	}
+	return WritePIDFile(dir, p)
+}
+
+// RecheckDataDirLockFile is miscinit.c's function of that name: false means
+// that the lock file was removed or names another process, and the server
+// must stop before it damages what a successor writes. An error of another
+// kind is reported and does not count.
+func RecheckDataDirLockFile(dir string) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(dir, PIDFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, fmt.Errorf("could not open file %q: %w", PIDFileName, err)
+		}
+		return true, fmt.Errorf("could not open file %q: %w; continuing anyway", PIDFileName, err)
+	}
+	if pid := leadingInt(string(data)); pid != os.Getpid() {
+		return false, fmt.Errorf("lock file %q contains wrong PID: %d instead of %d", PIDFileName, pid, os.Getpid())
+	}
+	return true, nil
+}
+
 // RemoveDataDirLockFile removes <dir>/postmaster.pid when it still names
 // this process — the lock file's on_proc_exit unlink (UnlinkLockFiles).
 // A file another process has since written is left alone.
 func RemoveDataDirLockFile(dir string) error {
-	data, err := os.ReadFile(filepath.Join(dir, PIDFileName))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if leadingInt(string(data)) != os.Getpid() {
+	if !OwnsDataDirLockFile(dir) {
 		return nil
 	}
 	return RemovePIDFile(dir)

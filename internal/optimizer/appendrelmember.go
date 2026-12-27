@@ -156,7 +156,7 @@ func (s *searchCtx) memberRel(parent *RelOptInfo, member Node, restrict *Filter,
 	}
 	scan := newRelOptInfo(parent.Relids, rows, parent.Width)
 	scan.NCols, scan.AvgVarBytes = len(base.Output()), parent.AvgVarBytes
-	scan.ConsiderStartup = parent.ConsiderStartup
+	scan.ConsiderStartup, scan.ConsiderParallel = parent.ConsiderStartup, parent.ConsiderParallel
 	scan.baseLeaf = base
 	if s.nrels > 1 {
 		// Behind the columns of the whole search, so that no clause mixes them up.

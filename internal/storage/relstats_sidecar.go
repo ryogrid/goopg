@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // The goopg relation-size sidecar (catalog.GoopgRelStatsRelationId) is a
@@ -180,7 +181,7 @@ func writeFileSync(path string, data []byte) error {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -193,5 +194,5 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer d.Close()
-	return d.Sync()
+	return file.Sync(d)
 }

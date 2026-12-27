@@ -109,8 +109,10 @@ func negated(e Expr) Expr {
 	case *NullConst:
 		return x
 	case *BinaryOp:
-		if op, ok := negatorOf(x.Op); ok {
-			return &BinaryOp{pos: x.pos, Op: op, Left: x.Left, Right: x.Right}
+		if op, ok := negatorOf(x.Op); ok && hasNegators(x) {
+			cp := *x
+			cp.Op, cp.NoMerge, cp.NoHash = op, false, false
+			return &cp
 		}
 		switch x.Op {
 		case parser.OpAnd:
@@ -155,6 +157,23 @@ func negatorOf(op parser.OpCode) (parser.OpCode, bool) {
 		}
 	}
 	return 0, false
+}
+
+// hasNegators is false for the types whose comparisons have no oprnegate in
+// pg_operator, and for a comparison of rows, which is a RowCompareExpr.
+func hasNegators(x *BinaryOp) bool {
+	for _, side := range []Expr{x.Left, x.Right} {
+		if _, isRow := RowConstructor(side); isRow {
+			return false
+		}
+		if t, ok := ExprResultType(side); ok && !t.IsArray {
+			switch t.Name {
+			case "box", "path", "line", "cid", "aclitem":
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // plainNullTest is !argisrow: a row IS NULL if all its columns are.

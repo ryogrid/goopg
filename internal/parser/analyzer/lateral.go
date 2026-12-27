@@ -21,6 +21,7 @@ const (
 type hiddenRel struct {
 	scopeRel
 	ifLateral bool // LATERAL would make it visible
+	at        int  // how many of the relations of the scope come before it
 }
 
 func (r scopeRel) refname() string {
@@ -61,6 +62,14 @@ func hideRels(rels []scopeRel, inSubquery bool) []hiddenRel {
 		out[i] = hiddenRel{scopeRel: r, ifLateral: inSubquery && r.lateral == lateralOK}
 	}
 	return out
+}
+
+// hideAt adds rels to the hidden ones, behind the first n relations of s.
+func (s *scope) hideAt(n int, rels []hiddenRel) {
+	for _, r := range rels {
+		r.at = n
+		s.hidden = append(s.hidden, r)
+	}
 }
 
 // barred are copies of rels as a LATERAL item right of them sees them.
@@ -110,11 +119,11 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		// The join is part of this query level. An alias hides its tables.
 		beside.siblings, beside.checkOn = true, ctx.checkOn
 		rels, err := buildSelectScopeIn(rv.Subquery, beside)
-		ctx.hidden = append(ctx.hidden, beside.hidden...)
+		ctx.hideAt(len(left), beside.hidden)
 		if grouped || err != nil {
 			return rels, err
 		}
-		ctx.hidden = append(ctx.hidden, hideRels(rels, false)...)
+		ctx.hideAt(len(left), hideRels(rels, false))
 		cols := expandInnerStarColumns(&parser.StarExpr{}, &scope{cat: ctx.cat, rels: rels})
 		if len(rv.Columns) > len(cols) {
 			return nil, analyzeError(0, "42601", fmt.Sprintf("join expression %q has %d columns available but %d columns specified", rv.Alias, len(cols), len(rv.Columns)))
@@ -122,7 +131,7 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		for i, name := range rv.Columns {
 			cols[i].Name = name
 		}
-		tbl = &catalog.Table{Name: rv.Alias, Columns: cols}
+		return []scopeRel{{table: &catalog.Table{Name: rv.Alias, Columns: cols}, alias: rv.Alias, joinAlias: true}}, nil
 	case rv.Subquery != nil:
 		if !rv.MayBeLateral() {
 			beside = &scope{parent: ctx.withoutSiblings(true), cat: ctx.cat, hidden: hideRels(beside.rels, true)}
@@ -225,26 +234,4 @@ func (s *scope) addFromList(items []parser.RangeVar) error {
 	}
 	s.hidden = append(s.hidden, from.hidden...)
 	return nil
-}
-
-// hiddenColumn is the part of errorMissingColumn (parse_relation.c) for a name
-// that only relations have which cannot be referenced.
-func hiddenColumn(name string, ctx *scope) (detail, hint string) {
-	n := 0
-	for cur := ctx; cur != nil; cur = cur.parent {
-		for _, h := range cur.hidden {
-			if _, ok := lookupColumn(h.table, name); !ok {
-				continue
-			}
-			if n++; n > 1 {
-				return fmt.Sprintf("There are columns named %q, but they are in tables that cannot be referenced from this part of the query.", name),
-					"Try using a table-qualified name."
-			}
-			detail = fmt.Sprintf("There is a column named %q in table %q, but it cannot be referenced from this part of the query.", name, h.refname())
-			if h.ifLateral {
-				hint = "To reference that column, you must mark this subquery with LATERAL."
-			}
-		}
-	}
-	return detail, hint
 }
