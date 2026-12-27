@@ -12118,7 +12118,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(agg.cat, x, inner)
 	case *parser.InExpr:
 		if x.Subquery == nil {
 			return resolveInListAfterAggregate(x, agg)
@@ -13978,7 +13978,11 @@ func parserExprKey(e parser.Expr) string {
 		}
 		return pfx + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.BinaryOp:
-		return "b:" + x.Op.String() + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
+		op := x.Op.String()
+		if x.PgCatalog {
+			op = "pg_catalog." + op
+		}
+		return "b:" + op + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.FuncCall:
 		k := strings.Builder{}
 		k.WriteString("f:")
@@ -20487,7 +20491,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(ctx.cat, x, inner)
 	case *parser.InExpr:
 		return planInExpr(x, ctx)
 	case *parser.ExistsExpr:

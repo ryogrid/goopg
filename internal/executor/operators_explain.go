@@ -7627,11 +7627,7 @@ func procParamAccepts(param string, t catalog.Type) bool {
 	if isArr != t.IsArray {
 		return false
 	}
-	a, b := catalog.TypeNameToOID(want), catalog.TypeNameToOID(t.Name)
-	if a != 0 && b != 0 {
-		return a == b
-	}
-	return want == t.Name
+	return want == t.Name || catalog.SameBuiltinType(want, t.Name)
 }
 
 // stringTypeName classifies e's static type as "varchar", "bpchar" or

@@ -18721,7 +18721,7 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line ../../tmp/goopg_grammar.y:4572
 		{
-			yyVAL.node = &colConstraint{kind: "collate", text: yyDollar[2].str}
+			yyVAL.node = &colConstraint{kind: "collate", text: yyDollar[2].str, pos: yyDollar[1].p}
 		}
 	case 888:
 		yyDollar = yyS[yypt-2 : yypt+1]

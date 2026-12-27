@@ -452,7 +452,11 @@ func (g *pruneGen) strategyOf(i int, op partition.Cmp, oid uint32, right string)
 	}
 	if oid == 0 {
 		symbol := map[partition.Cmp]string{partition.CmpLT: "<", partition.CmpLE: "<=", partition.CmpEq: "=", partition.CmpGE: ">=", partition.CmpGT: ">"}[op]
-		l, r := catalog.TypeNameToOID(g.key.Cols[i].Type.Name), catalog.TypeNameToOID(right)
+		l, known := catalog.BuiltinTypeOID(g.key.Cols[i].Type.Name)
+		r, same := catalog.BuiltinTypeOID(right)
+		if !known || !same {
+			return 0, false
+		}
 		for _, o := range catalog.BuiltinOperatorsByName(symbol) {
 			if o.LeftType == l && o.RightType == r {
 				oid = o.OID

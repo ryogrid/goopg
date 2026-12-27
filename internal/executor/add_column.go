@@ -61,7 +61,7 @@ func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (cata
 	if err := validateColumnCompression(o.ctx.Catalog, col); err != nil {
 		return col, err
 	}
-	if err := validateColumnCollation(c.Collation, c.Type.Name, typ.Name, c.Pos()); err != nil {
+	if err := validateColumnCollation(o.ctx, c.Collation, c.Type, c.CollationPos()); err != nil {
 		return col, err
 	}
 	return col, nil
@@ -290,6 +290,13 @@ func defaultHasOneValue(ctx *Context, e parser.Expr) bool {
 	return false
 }
 
+func collationNameOf(c catalog.Column) string {
+	if c.Collation == "" {
+		return "default"
+	}
+	return c.Collation
+}
+
 // addColumnRecursive adds the column to tbl and its children. A child that has
 // a column of the name keeps it.
 func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot bool) error {
@@ -299,10 +306,13 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	if !isRoot {
 		col.Inherited, col.FDWOptions = true, nil
 		if old, exists := ctx.Catalog.LookupColumn(tbl, col.Name); exists {
-			if old.Type.Name != col.Type.Name || old.Type.IsArray != col.Type.IsArray || !slices.Equal(old.Type.Args, col.Type.Args) {
-				if catalog.TypeNameToOID(old.Type.Name) != catalog.TypeNameToOID(col.Type.Name) || old.Type.IsArray != col.Type.IsArray {
-					return &ExecError{Code: "42804", Message: fmt.Sprintf("child table %q has different type for column %q", tbl.Name, col.Name)}
-				}
+			differs := attributeDiffers(ctx.Catalog, tbl, col, tbl, *old)
+			if differs("atttypid") || differs("atttypmod") {
+				return &ExecError{Code: "42804", Message: fmt.Sprintf("child table \"%s\" has different type for column \"%s\"", tbl.Name, col.Name)}
+			}
+			if differs("attcollation") {
+				return &ExecError{Code: "42P21", Message: fmt.Sprintf("child table \"%s\" has different collation for column \"%s\"", tbl.Name, col.Name),
+					Detail: fmt.Sprintf("\"%s\" versus \"%s\"", collationNameOf(col), collationNameOf(*old))}
 			}
 			ctx.AddNotice(fmt.Sprintf("merging definition of column %q for child %q", col.Name, tbl.Name))
 			return o.addColumnToChildren(tbl, add)
