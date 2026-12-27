@@ -12123,7 +12123,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(agg.cat, x, inner)
 	case *parser.InExpr:
 		if x.Subquery == nil {
 			return resolveInListAfterAggregate(x, agg)
@@ -12271,7 +12271,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(agg.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12597,7 +12597,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(win.input.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12766,6 +12766,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
+		if e, ok, err := userOperatorIn(win.input.cat, x, op, list, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); ok || err != nil {
+			return e, err
+		}
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
@@ -12917,6 +12920,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		}
 		out.List[i] = r
 	}
+	if e, ok, err := userOperatorIn(agg.cat, x, op, out.List, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); ok || err != nil {
+		return e, err
+	}
 	if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 		return nil, err
 	}
@@ -12950,6 +12956,9 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	inner, err := planSelectWithParent(x.Subquery, ctx.cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil {
 		return nil, err
+	}
+	if e, ok, err := userOperatorSublink(ctx.cat, x, op, inner); ok || err != nil {
+		return e, err
 	}
 	if op, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 		return nil, err
@@ -13974,7 +13983,11 @@ func parserExprKey(e parser.Expr) string {
 		}
 		return pfx + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.BinaryOp:
-		return "b:" + x.Op.String() + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
+		op := x.Op.String()
+		if x.PgCatalog {
+			op = "pg_catalog." + op
+		}
+		return "b:" + op + ":(" + parserExprKey(x.Left) + "):(" + parserExprKey(x.Right) + ")"
 	case *parser.FuncCall:
 		k := strings.Builder{}
 		k.WriteString("f:")
@@ -19474,6 +19487,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := userOperatorSublink(ctx.cat, x, op, inner); ok || err != nil {
+			return e, err
+		}
 		if out.Operand, err = checkAnySublink(x, ctx.cat, op, inner); err != nil {
 			return nil, err
 		}
@@ -19489,6 +19505,14 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			out.List[i] = r
+		}
+		if ctx != nil {
+			if e, ok, err := userOperatorIn(ctx.cat, x, op, out.List, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); ok || err != nil {
+				return e, err
+			}
+		}
+		for i, r := range out.List {
 			if t := timestampLiteralType(op); t != "" {
 				switch lit, isLit := r.(*StringConst); {
 				case !x.Quantified:
@@ -19677,7 +19701,11 @@ func rowComparisonAsBooleanTree(x parser.Expr) (parser.Expr, error) {
 			return nil, nil
 		}
 		left, right = x.Left, x.Right
-		pair = func(l, r parser.Expr) parser.Expr { return parser.NewBinaryOp(x.Pos(), x.Op, l, r) }
+		pair = func(l, r parser.Expr) parser.Expr {
+			c := parser.NewBinaryOp(x.Pos(), x.Op, l, r)
+			c.PgCatalog = x.PgCatalog
+			return c
+		}
 	case *parser.IsDistinctFromExpr:
 		if distinct = true; !x.Negated {
 			combine = parser.OpOr
@@ -20463,7 +20491,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &CollateExpr{pos: x.Pos(), Operand: inner, CollationName: x.CollationName}, nil
+		return newCollate(ctx.cat, x, inner)
 	case *parser.InExpr:
 		return planInExpr(x, ctx)
 	case *parser.ExistsExpr:
@@ -20529,7 +20557,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(ctx.cat, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {

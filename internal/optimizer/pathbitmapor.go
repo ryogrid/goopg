@@ -314,8 +314,9 @@ func saopArrayKey(col catalog.Column, e Expr) ([]Expr, bool) {
 		e = &typed
 	}
 	text := func(oid uint32) bool { return oid == catalog.OIDText || oid == catalog.OIDVarChar }
-	eo, co := catalog.TypeNameToOID(elem), catalog.TypeNameToOID(col.Type.Name)
-	if eo != co && !(text(eo) && text(co)) {
+	eo, _ := catalog.BuiltinTypeOID(elem)
+	co, _ := catalog.BuiltinTypeOID(col.Type.Name)
+	if !strings.EqualFold(elem, col.Type.Name) && (eo == 0 || eo != co) && !(text(eo) && text(co)) {
 		return nil, false
 	}
 	return []Expr{e}, true

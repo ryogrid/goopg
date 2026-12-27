@@ -6402,6 +6402,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// An operator implemented as a call (money arithmetic → cash_*) is an
 		// OpExpr upstream and prints infix. M0149-0001k1.
 		if x.Operator != "" && len(x.Args) == 2 {
+			if x.Op != nil && x.Op.Quantifier != "" {
+				return "(" + formatExprQual(x.Args[0], reg, qualify) + " " + x.Operator + " " + x.Op.Quantifier + " (" + formatExprQual(x.Args[1], reg, qualify) + "))"
+			}
 			return "(" + formatExprQual(x.Args[0], reg, qualify) + " " + x.Operator + " " + formatExprQual(x.Args[1], reg, qualify) + ")"
 		}
 		if x.Operator != "" && len(x.Args) == 1 {
@@ -7625,11 +7628,7 @@ func procParamAccepts(param string, t catalog.Type) bool {
 	if isArr != t.IsArray {
 		return false
 	}
-	a, b := catalog.TypeNameToOID(want), catalog.TypeNameToOID(t.Name)
-	if a != 0 && b != 0 {
-		return a == b
-	}
-	return want == t.Name
+	return want == t.Name || catalog.SameBuiltinType(want, t.Name)
 }
 
 // stringTypeName classifies e's static type as "varchar", "bpchar" or

@@ -4381,7 +4381,7 @@ col_constraint:
 	   (gram.y puts COLLATE in ColQualList; COMPRESSION sits just before it).
 	   ColId, not a_expr, so `DEFAULT x COLLATE "C"` keeps binding the COLLATE
 	   into the DEFAULT expression exactly as it did before. */
-	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", text: $2} }
+	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", text: $2, pos: $<p>1} }
 	| COMPRESSION ColId   { $$ = &colConstraint{kind: "compression", text: $2} }
 	/* gram.y columnDef has create_generic_options between the storage clauses
 	   and ColQualList; col_constraints' action keeps that order. */
