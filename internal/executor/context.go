@@ -1598,8 +1598,8 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1670,8 +1670,8 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return errDeadlock()
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1818,6 +1818,9 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 	statementLockPIDs.Delete(b)
 }
 
+// errRelLockNotAvailable is for a caller that knows the name of the relation.
+var errRelLockNotAvailable error = &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
 // tableLockMgr under the *transaction* backend identity
 // (TxnLockBackendID) rather than the per-statement BackendID, so the
@@ -1854,7 +1857,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 			return nil
 		}
 		if err == lmgr.ErrLockNotAvailable {
-			return &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+			return errRelLockNotAvailable
 		}
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -1872,8 +1875,8 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -2105,8 +2108,8 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 		}
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee

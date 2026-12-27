@@ -146,8 +146,8 @@ func wfgReaches(from, to storage.TransactionID) bool {
 		seen[cur] = true
 		if next, ok := waitForGraph[cur]; ok {
 			todo = append(todo, next)
-		} else if blockers, ok := relLockWaits[cur]; ok {
-			todo = append(todo, blockers()...)
+		} else if w, ok := relLockWaits[cur]; ok {
+			todo = append(todo, w.blockers()...)
 		} else if resolve, ok := tupleLockWaits[cur]; ok {
 			todo = append(todo, resolve()...)
 		} else if resolve, ok := wfgPseudo[cur]; ok {

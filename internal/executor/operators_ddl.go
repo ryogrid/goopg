@@ -25656,7 +25656,11 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		if err := checkLockTable(o.ctx, tbl, lmMode); err != nil {
 			return err
 		}
-		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, rel.Only, o.ctx.Catalog, visited); err != nil {
+		name := rel.Name
+		if rel.Schema != "" {
+			name = rel.Schema + "." + name
+		}
+		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, name, rel.Only, o.ctx.Catalog, visited); err != nil {
 			return err
 		}
 	}
@@ -25678,7 +25682,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 // (TxnLockBackendID == 0) the acquire is a no-op and only the display
 // registration happens, matching historical autocommit behaviour.
 // M0118-0003 (lock-nowait).
-func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode string, lmMode lmgr.Mode, nowait bool, tbl *catalog.Table, only bool, cat catalog.Catalog, visited map[uint32]bool) error {
+func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode string, lmMode lmgr.Mode, nowait bool, tbl *catalog.Table, name string, only bool, cat catalog.Catalog, visited map[uint32]bool) error {
 	if visited[tbl.OID] {
 		return nil
 	}
@@ -25696,6 +25700,9 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 	if lmMode != lmgr.NoLock {
 		rel := storage.RelFileNode{DBOid: lockTagDBOid(dbOID, tbl.OID), RelOid: tbl.OID}
 		if err := ctx.acquireRelLockTxn(rel, lmMode, nowait); err != nil {
+			if err == errRelLockNotAvailable {
+				return &ExecError{Code: "55P03", Message: fmt.Sprintf("could not obtain lock on relation \"%s\"", name)}
+			}
 			return err
 		}
 	}
@@ -25710,7 +25717,7 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 			if !ok {
 				continue
 			}
-			if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, dep, false, cat, visited); err != nil {
+			if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, dep, dep.Name, false, cat, visited); err != nil {
 				return err
 			}
 		}
@@ -25719,7 +25726,7 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 		// locks on all children when a parent table is locked).
 		if im, ok := cat.(*catalog.InMemory); ok {
 			for _, child := range collectInheritanceAndPartitionChildren(im, tbl) {
-				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, false, cat, visited); err != nil {
+				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, child.Name, false, cat, visited); err != nil {
 					return err
 				}
 			}

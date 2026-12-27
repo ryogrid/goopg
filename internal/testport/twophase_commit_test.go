@@ -112,15 +112,17 @@ func TestPort_TwoPhaseCommitSameBackend(t *testing.T) {
 		}
 	})
 
-	// PREPARE TRANSACTION outside a transaction block is an error (25P01).
+	// PREPARE TRANSACTION outside a transaction block only warns, and prepares
+	// nothing (EndTransactionBlock).
 	t.Run("prepare outside txn block", func(t *testing.T) {
 		db, conn := twoPhaseConn(t, c)
 		defer db.Close()
 		defer conn.Close()
-		if err := exec(conn, "PREPARE TRANSACTION 'g3'"); err == nil {
-			t.Fatalf("PREPARE TRANSACTION outside txn block should error")
-		} else if !strings.Contains(err.Error(), "transaction blocks") {
-			t.Fatalf("unexpected error: %v", err)
+		if err := exec(conn, "PREPARE TRANSACTION 'g3'"); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec(conn, "COMMIT PREPARED 'g3'"); err == nil || !strings.Contains(err.Error(), "does not exist") {
+			t.Fatalf("COMMIT PREPARED: %v", err)
 		}
 	})
 

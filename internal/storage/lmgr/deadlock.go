@@ -144,6 +144,30 @@ func (lm *LockManager) checkDeadlockHardOnlyLocked() bool {
 	return true
 }
 
+// LockWait is one wait of a deadlock, for the next in the cycle (DEADLOCK_INFO).
+type LockWait struct {
+	Backend BackendID
+	Tag     LockTag
+	Mode    Mode
+}
+
+// DeadlockError is ErrDeadlockDetected with the cycle, from the victim on. It is
+// empty if the check was not made for the victim.
+type DeadlockError struct{ Waits []LockWait }
+
+func (e *DeadlockError) Error() string { return ErrDeadlockDetected.Error() }
+func (e *DeadlockError) Unwrap() error { return ErrDeadlockDetected }
+
+// simpleDeadlock is RememberSimpleDeadLock for the case of hasSimpleDeadlock.
+func simpleDeadlock(st *lockState, t LockTag, b BackendID, m Mode) error {
+	for _, w := range st.waiters {
+		if w.Backend != b && ConflictsWith(w.Mode, st.holders[b]) {
+			return &DeadlockError{Waits: []LockWait{{b, t, m}, {w.Backend, t, w.Mode}}}
+		}
+	}
+	return ErrDeadlockDetected
+}
+
 // waitEdge is a soft (queue-order) wait-for edge that can potentially be
 // eliminated by rearranging `tag`'s wait queue: `waiter` is parked behind
 // `blocker` in the queue with a conflicting request. Reversing the edge
@@ -211,6 +235,7 @@ func (lm *LockManager) queueOrder(tag LockTag, waitOrders map[LockTag][]BackendI
 func (lm *LockManager) findLockCycle(start BackendID, waitOrders map[LockTag][]BackendID) (bool, []waitEdge) {
 	visited := make([]BackendID, 0, len(lm.states))
 	var soft []waitEdge
+	var cycle []LockWait
 
 	var recurse func(check BackendID, depth int) bool
 	recurse = func(check BackendID, depth int) bool {
@@ -242,6 +267,7 @@ func (lm *LockManager) findLockCycle(start BackendID, waitOrders map[LockTag][]B
 			}
 			if ConflictsWith(mode, hMask) {
 				if recurse(h, depth+1) {
+					cycle = append(cycle, LockWait{check, tag, mode})
 					return true
 				}
 			}
@@ -261,6 +287,7 @@ func (lm *LockManager) findLockCycle(start BackendID, waitOrders map[LockTag][]B
 			if ConflictsWith(mode, bit(am)) {
 				if recurse(ahead, depth+1) {
 					soft = append(soft, waitEdge{waiter: check, blocker: ahead, tag: tag})
+					cycle = append(cycle, LockWait{check, tag, mode})
 					return true
 				}
 			}
@@ -269,6 +296,10 @@ func (lm *LockManager) findLockCycle(start BackendID, waitOrders map[LockTag][]B
 	}
 
 	found := recurse(start, 0)
+	if found {
+		slices.Reverse(cycle)
+		lm.cycle = cycle
+	}
 	return found, soft
 }
 
@@ -579,6 +610,7 @@ func (lm *LockManager) cancelVictimLocked(victim BackendID) {
 			// Splice out, signal, run wake-pass for any backends
 			// queued behind the victim that may now be grantable.
 			st.waiters = append(st.waiters[:i], st.waiters[i+1:]...)
+			w.cycle, lm.cycle = lm.cycle, nil
 			select {
 			case w.victim <- struct{}{}:
 			default:

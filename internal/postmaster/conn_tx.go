@@ -211,6 +211,8 @@ type connTxState struct {
 	// executor.ReleaseTableLocks) on COMMIT/ROLLBACK. Assigned once at
 	// connection start in runPostStartupLoop. M0118-0003 (lock-nowait).
 	LockBackendID lmgr.BackendID
+	// prepared says that this is a prepared transaction, not a connection.
+	prepared bool
 
 	// StmtFastLocks and TxnFastLocks are the connection's fast-path lock slots,
 	// for a statement outside a transaction block and for a block.
@@ -610,7 +612,12 @@ func (c *connTxState) End() {
 		if advID == nil {
 			advID = c.sess
 		}
-		executor.ReleaseAdvisoryTransactionLocks(advID)
+		if c.prepared {
+			// Those of the session belong to its present transaction.
+			executor.ReleasePreparedAdvisoryLocks(c.LockBackendID)
+		} else {
+			executor.ReleaseAdvisoryTransactionLocks(advID)
+		}
 		executor.ReleaseRelationLocks(c.sess)
 		// Drop transaction-scoped LOCK TABLE heavyweight locks held under the
 		// stable per-connection backend identity. Per-statement locks use a
@@ -675,6 +682,7 @@ func (c *connTxState) DetachPrepared(newTx transam.Transaction) *connTxState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := &connTxState{
+		prepared:                 true,
 		active:                   true,
 		failed:                   c.failed,
 		tx:                       newTx,

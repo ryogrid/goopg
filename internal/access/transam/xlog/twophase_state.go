@@ -44,11 +44,18 @@ const (
 	invalMessageSize       = 16
 )
 
-// TwoPhaseLock is a relation lock that a prepared transaction holds. Mode is the
+const lockTagAdvisory = 10 // LOCKTAG_ADVISORY
+
+// TwoPhaseLock is a relation or advisory lock that a prepared transaction holds. Mode is the
 // LOCKMODE.
 type TwoPhaseLock struct {
 	DB, Rel uint32
 	Mode    int32
+	// Advisory says that it is an advisory lock. Rel, Key2 and Sub are the rest
+	// of its tag.
+	Advisory bool
+	Key2     uint32
+	Sub      uint16
 }
 
 // TwoPhaseState is the part of a prepared transaction's state goopg writes
@@ -145,6 +152,11 @@ func EncodeTwoPhaseState(st TwoPhaseState) []byte {
 		le.PutUint32(rec[8:], l.DB)
 		le.PutUint32(rec[12:], l.Rel)
 		rec[8+15] = 1 // DEFAULT_LOCKMETHOD; the type LOCKTAG_RELATION is 0
+		if l.Advisory {
+			le.PutUint32(rec[8+8:], l.Key2)
+			le.PutUint16(rec[8+12:], l.Sub)
+			rec[8+14], rec[8+15] = lockTagAdvisory, 2 // USER_LOCKMETHOD
+		}
 		le.PutUint32(rec[8+16:], uint32(l.Mode))
 		buf = appendAligned(buf, rec)
 	}
@@ -271,6 +283,10 @@ func ParseTwoPhaseState(buf []byte) (ParsedTwoPhaseState, error) {
 		// Relation locks of the default method (LOCKTAG_RELATION).
 		if hdr[4] == twoPhaseRMLock && len(data) == twoPhaseLockRecordSize && data[14] == 0 && data[15] == 1 {
 			out.Locks = append(out.Locks, TwoPhaseLock{DB: le.Uint32(data), Rel: le.Uint32(data[4:]), Mode: int32(le.Uint32(data[16:]))})
+		}
+		if hdr[4] == twoPhaseRMLock && len(data) == twoPhaseLockRecordSize && data[14] == lockTagAdvisory && data[15] == 2 {
+			out.Locks = append(out.Locks, TwoPhaseLock{DB: le.Uint32(data), Rel: le.Uint32(data[4:]), Mode: int32(le.Uint32(data[16:])),
+				Advisory: true, Key2: le.Uint32(data[8:]), Sub: le.Uint16(data[12:])})
 		}
 	}
 }

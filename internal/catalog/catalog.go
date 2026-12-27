@@ -10733,6 +10733,13 @@ func (c *InMemory) registerSystemTables() {
 		if VirtualSpecLockRowsFunc != nil {
 			rows = append(rows, VirtualSpecLockRowsFunc()...)
 		}
+		for _, row := range rows {
+			for i, v := range row {
+				if v == "" && pgLocks.Columns[i].Name != "virtualtransaction" {
+					row[i] = VirtualNull
+				}
+			}
+		}
 		return rows
 	}
 

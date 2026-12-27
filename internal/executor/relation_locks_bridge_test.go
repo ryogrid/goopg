@@ -102,10 +102,10 @@ func TestTableLockMgrBridgeWaiterNotGranted(t *testing.T) {
 	tableLockMgr.ReleaseAll(waiter)
 }
 
-// TestTableLockMgrBridgeUnknownBackendPidZero: a lock held under a backend that
-// was never registered surfaces with pid "0" (filtered by the pg_stat_activity
-// join, but row-count-honest for un-joined readers).
-func TestTableLockMgrBridgeUnknownBackendPidZero(t *testing.T) {
+// TestTableLockMgrBridgeUnknownBackendPid: a lock held under a backend that was
+// never registered, like one of a prepared transaction, has no pid. pg_locks shows
+// NULL (pg_lock_status).
+func TestTableLockMgrBridgeUnknownBackendPid(t *testing.T) {
 	const backend lmgr.BackendID = 90020
 	const relOID = uint32(778003)
 	tag := lmgr.LockTag{DB: 5, Rel: relOID}
@@ -119,8 +119,8 @@ func TestTableLockMgrBridgeUnknownBackendPidZero(t *testing.T) {
 	if !found {
 		t.Fatalf("ShareLock on rel 778003 not surfaced: %+v", tableLockMgrPgLockRows())
 	}
-	if pid != "0" {
-		t.Errorf("unregistered-backend pid = %q, want 0", pid)
+	if pid != "" {
+		t.Errorf("unregistered-backend pid = %q, want none", pid)
 	}
 }
 
