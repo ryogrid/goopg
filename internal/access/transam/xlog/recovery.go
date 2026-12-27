@@ -18,6 +18,7 @@ import (
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 const (
@@ -7170,7 +7171,7 @@ func replayDecodedXLogClogZeroPage(mgr *storage.Manager, xlog *XLogDecodedRecord
 	if _, err := f.WriteAt(zero, off); err != nil {
 		return fmt.Errorf("wal: clog-zeropage replay write %q@%d: %w", segPath, off, err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		return fmt.Errorf("wal: clog-zeropage replay sync %q: %w", segPath, err)
 	}
 	return nil

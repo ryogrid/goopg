@@ -446,7 +446,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	// and anti-joined catalog_sales before web_sales. Nested pull-ups (a body's
 	// own sublinks) keep the flat append: their JoinExprs sit inside the parent
 	// body's rarg, which this fold does not model.
-	ctx.joinlist, pos = foldPulledBodyLeaves(ctx.joinlist, pos, pu.bodies, defaultCollapseLimits().joinCollapseLimit)
+	ctx.joinlist, pos = foldPulledBodyLeaves(ctx.joinlist, pos, pu.bodies, collapseLimitsOf(ctx.settings).joinCollapseLimit)
 	pu.nLeaves = pos - pu.base
 	if _, _, ok := ctx.joinlist.leafRange(); !ok && len(pu.onPulled) > 0 {
 		// The leaves of a part of the list have to follow each other. Those of
@@ -745,7 +745,7 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
-		if where, err = foldQualConstants(where, cat); err != nil {
+		if where, err = foldWhere(where, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
 	}
@@ -2322,7 +2322,7 @@ func pullUpFlatAnyBody(in *InExpr, sub *parser.SelectStmt, parent *resolveContex
 		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
-		if where, err = foldQualConstants(where, cat); err != nil {
+		if where, err = foldWhere(where, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
 	}

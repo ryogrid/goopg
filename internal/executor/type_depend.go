@@ -125,9 +125,13 @@ func typeDependRows(ctx *Context) (out [][]string) {
 	}
 	for _, c := range im.ListCasts(db) {
 		self := dependObject{class: pgCastRelOID, oid: c.OID}
-		add(self, named(c.SourceOID, c.SourceType), 'n')
-		add(self, named(c.TargetOID, c.TargetType), 'n')
-		add(self, proc(c.FuncOID), 'n')
+		kind := byte('n')
+		if isRangeCast(im, c) {
+			kind = 'i'
+		}
+		add(self, named(c.SourceOID, c.SourceType), kind)
+		add(self, named(c.TargetOID, c.TargetType), kind)
+		add(self, proc(c.FuncOID), kind)
 		flush()
 	}
 	return out

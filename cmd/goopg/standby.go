@@ -1313,7 +1313,6 @@ func endInterruptedArchiveRecovery(rt *initdb.Runtime, err error, immediate bool
 			fmt.Fprintf(stderr, "goopg start: archive recovery: could not update pg_control: %v\n", uerr)
 			return 1
 		}
-		logger.Info("database system is shut down")
 		return 0
 	}
 	var recFatal *xlog.RecoveryFatalError
@@ -1541,7 +1540,6 @@ func endInterruptedCrashRecovery(dataDir string, immediate bool, logger *slog.Lo
 		fmt.Fprintf(stderr, "goopg start: crash recovery: could not update pg_control: %v\n", err)
 		return 1
 	}
-	logger.Info("database system is shut down")
 	return 0
 }
 

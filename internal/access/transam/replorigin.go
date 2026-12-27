@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // Replication origin progress (origin.c replication_states): how far each
@@ -217,7 +218,7 @@ func (m *Manager) CheckPointReplicationOrigin(dataDir string, flush func(lsn uin
 		f.Close()
 		return fmt.Errorf("could not write to file %q: %w", tmp, err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		return fmt.Errorf("could not fsync file %q: %w", tmp, err)
 	}
@@ -229,7 +230,7 @@ func (m *Manager) CheckPointReplicationOrigin(dataDir string, flush func(lsn uin
 		return fmt.Errorf("could not rename file %q to %q: %w", tmp, path, err)
 	}
 	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return nil

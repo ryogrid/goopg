@@ -1,0 +1,392 @@
+-- x = x is x IS NOT NULL, NOT goes into the condition, and <> does not count NULLs.
+create table t(id int primary key, a int, s text, n int not null); create table u(id int, a int);
+CREATE TABLE
+CREATE TABLE
+insert into t select i, nullif(i%5,0), 's'||i, i from generate_series(1,100) i; insert into u select i, i%7 from generate_series(1,50) i;
+INSERT 0 100
+INSERT 0 50
+analyze t; analyze u;
+ANALYZE
+ANALYZE
+create function est(cond text) returns text language plpgsql as $$ declare l text; begin execute 'explain select * from t where ' || cond into l; return substring(l from 'rows=[0-9]+'); end $$;
+CREATE FUNCTION
+select c, est(c) from unnest(array['a = a', 's = s and a > 2', 'n = n and a = 1', 'a <> 3', 'a <> 77', 'a <> n', 'n <> 3', 'not (a = 3)', 'not (a = n)',
+ 'not (a = 3 or a = 4)', 'a not in (3,4)', 'not (a in (3,4))', 'a not in (3,77,1,2)', 'n not in (3,4)', 'a <> all (array[1,2])', 'not (s like ''s1%'')', 'not (a < 3)', 'a is distinct from 3', 'not (a in (1,null))']) c;
+           c           |   est    
+-----------------------+----------
+ a = a                 | rows=80
+ s = s and a > 2       | rows=40
+ n = n and a = 1       | rows=20
+ a <> 3                | rows=60
+ a <> 77               | rows=80
+ a <> n                | rows=100
+ n <> 3                | rows=99
+ not (a = 3)           | rows=60
+ not (a = n)           | rows=100
+ not (a = 3 or a = 4)  | rows=36
+ a not in (3,4)        | rows=20
+ not (a in (3,4))      | rows=20
+ a not in (3,77,1,2)   | rows=17
+ n not in (3,4)        | rows=98
+ a <> all (array[1,2]) | rows=20
+ not (s like 's1%')    | rows=89
+ not (a < 3)           | rows=40
+ a is distinct from 3  | rows=80
+ not (a in (1,null))   | rows=1
+(19 rows)
+
+explain (costs off) select * from t where a = a;
+        QUERY PLAN         
+---------------------------
+ Seq Scan on t
+   Filter: (a IS NOT NULL)
+(2 rows)
+
+explain (costs off) select * from t where s = s and a > 2;
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on t
+   Filter: ((s IS NOT NULL) AND (a > 2))
+(2 rows)
+
+explain (costs off) select * from t where n = n;
+  QUERY PLAN   
+---------------
+ Seq Scan on t
+(1 row)
+
+explain (costs off) select * from t where a + 1 = a + 1;
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on t
+   Filter: ((a + 1) IS NOT NULL)
+(2 rows)
+
+explain (costs off) select * from t where a = a or n = 3;
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on t
+   Filter: ((a = a) OR (n = 3))
+(2 rows)
+
+explain (costs off) select * from t where not (a = a);
+     QUERY PLAN     
+--------------------
+ Seq Scan on t
+   Filter: (a <> a)
+(2 rows)
+
+explain (costs off) select * from t where a <= a;
+     QUERY PLAN     
+--------------------
+ Seq Scan on t
+   Filter: (a <= a)
+(2 rows)
+
+explain (costs off) select * from t join u on t.id = u.id and t.a = t.a;
+              QUERY PLAN               
+---------------------------------------
+ Hash Join
+   Hash Cond: (u.id = t.id)
+   ->  Seq Scan on u
+   ->  Hash
+         ->  Seq Scan on t
+               Filter: (a IS NOT NULL)
+(6 rows)
+
+explain (costs off) select * from t left join u on t.id = u.id and u.a = u.a;
+           QUERY PLAN            
+---------------------------------
+ Hash Right Join
+   Hash Cond: (u.id = t.id)
+   ->  Seq Scan on u
+         Filter: (a IS NOT NULL)
+   ->  Hash
+         ->  Seq Scan on t
+(6 rows)
+
+explain (costs off) select * from t left join u on t.id = u.id where u.a = u.a;
+           QUERY PLAN            
+---------------------------------
+ Hash Join
+   Hash Cond: (u.id = t.id)
+   ->  Seq Scan on u
+         Filter: (a IS NOT NULL)
+   ->  Hash
+         ->  Seq Scan on t
+(6 rows)
+
+explain (costs off) select * from t left join u on t.id = u.id and t.a = t.a;
+         QUERY PLAN         
+----------------------------
+ Hash Right Join
+   Hash Cond: (u.id = t.id)
+   Join Filter: (t.a = t.a)
+   ->  Seq Scan on u
+   ->  Hash
+         ->  Seq Scan on t
+(6 rows)
+
+explain (costs off) select * from t where random() = random();
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on t
+   Filter: (random() = random())
+(2 rows)
+
+explain (costs off) select a from t where a = a group by a having count(*) > 1;
+           QUERY PLAN            
+---------------------------------
+ HashAggregate
+   Group Key: a
+   Filter: (count(*) > 1)
+   ->  Seq Scan on t
+         Filter: (a IS NOT NULL)
+(5 rows)
+
+explain (costs off) select * from (select a, count(*) c from t group by a) q where a = a;
+           QUERY PLAN            
+---------------------------------
+ HashAggregate
+   Group Key: t.a
+   ->  Seq Scan on t
+         Filter: (a IS NOT NULL)
+(4 rows)
+
+explain (costs off) delete from t where a = a;
+           QUERY PLAN            
+---------------------------------
+ Delete on t
+   ->  Seq Scan on t
+         Filter: (a IS NOT NULL)
+(3 rows)
+
+explain (costs off) select * from t where not (a = 5);
+     QUERY PLAN     
+--------------------
+ Seq Scan on t
+   Filter: (a <> 5)
+(2 rows)
+
+explain (costs off) select * from t where not (a < 5);
+     QUERY PLAN     
+--------------------
+ Seq Scan on t
+   Filter: (a >= 5)
+(2 rows)
+
+explain (costs off) select * from t where not (a < 5 and n = 3);
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on t
+   Filter: ((a >= 5) OR (n <> 3))
+(2 rows)
+
+explain (costs off) select * from t where not (s like 's1%');
+          QUERY PLAN           
+-------------------------------
+ Seq Scan on t
+   Filter: (s !~~ 's1%'::text)
+(2 rows)
+
+explain (costs off) select * from t where not (a = any (array[1,2]));
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on t
+   Filter: (a <> ALL ('{1,2}'::integer[]))
+(2 rows)
+
+explain (costs off) select * from t where not (a in (1,2));
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on t
+   Filter: (a <> ALL ('{1,2}'::integer[]))
+(2 rows)
+
+explain (costs off) select * from t where not (a is distinct from 3);
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on t
+   Filter: (NOT (a IS DISTINCT FROM 3))
+(2 rows)
+
+explain (costs off) select * from t where not (a is null);
+        QUERY PLAN         
+---------------------------
+ Seq Scan on t
+   Filter: (a IS NOT NULL)
+(2 rows)
+
+explain (costs off, verbose) select not (a = 5), not (a is null), not not (a < 3) from t;
+                  QUERY PLAN                  
+----------------------------------------------
+ Seq Scan on public.t
+   Output: (a <> 5), (a IS NOT NULL), (a < 3)
+(2 rows)
+
+explain (costs off) select * from t join u on not (t.a = u.a);
+         QUERY PLAN          
+-----------------------------
+ Nested Loop
+   Join Filter: (t.a <> u.a)
+   ->  Seq Scan on t
+   ->  Materialize
+         ->  Seq Scan on u
+(5 rows)
+
+explain (costs off) select * from t where not ((a = 5) is true);
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on t
+   Filter: ((a = 5) IS NOT TRUE)
+(2 rows)
+
+explain (costs off) select * from t where not ((a,n) = (1,1)); explain (costs off) select * from t where not ((a,n) < (1,1));explain (costs off) select * from t where not (a in (select a from u));
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on t
+   Filter: ((a <> 1) OR (n <> 1))
+(2 rows)
+
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on t
+   Filter: (NOT (ROW(a, n) < ROW(1, 1)))
+(2 rows)
+
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on t
+   Filter: (NOT (ANY (a = (hashed SubPlan 1).col1)))
+   SubPlan 1
+     ->  Seq Scan on u
+(4 rows)
+
+create index on t ((not (a = 5))); create index on t (n) where not (a < 3);
+CREATE INDEX
+CREATE INDEX
+set enable_seqscan = off;
+SET
+explain (costs off) select * from t where not (a = 5) and n < 9;
+            QUERY PLAN            
+----------------------------------
+ Index Scan using t_expr_idx on t
+   Index Cond: ((a <> 5) = true)
+   Filter: (n < 9)
+(3 rows)
+
+reset enable_seqscan;
+RESET
+select count(*) from t where a = a; select count(*) from t left join u on t.id = u.id where u.a = u.a;
+ count 
+-------
+    80
+(1 row)
+
+ count 
+-------
+    50
+(1 row)
+
+select t.id, u.id from t left join u on t.id = u.id and u.a = u.a and u.a > 5 where t.id < 8 order by 1;
+ id | id 
+----+----
+  1 |   
+  2 |   
+  3 |   
+  4 |   
+  5 |   
+  6 |  6
+  7 |   
+(7 rows)
+
+select not (a = 5), count(*) from t group by not (a = 5) order by 1; select count(*) from t where not (a < 3 or s like 's1%');
+ ?column? | count 
+----------+-------
+ t        |    80
+          |    20
+(2 rows)
+
+ count 
+-------
+    36
+(1 row)
+
+select not (row(a,n) = row(1,1)), not (row(a,n) < row(3,3)), count(*) from t group by 1,2 order by 1,2;
+ ?column? | ?column? | count 
+----------+----------+-------
+ f        | f        |     1
+ t        | f        |    39
+ t        | t        |    40
+ t        |          |    20
+(4 rows)
+
+select not ('((0,0),(1,1))'::box = '((0,0),(1,1))'::box), not ('((0,0),(1,1))'::box < '((0,0),(2,2))'::box);
+ ?column? | ?column? 
+----------+----------
+ f        | f
+(1 row)
+
+select count(*) from t where not (a in (1,null)); select count(*) from t where not (a = all (array[1,2]));
+ count 
+-------
+     0
+(1 row)
+
+ count 
+-------
+    80
+(1 row)
+
+select count(*) from t where not (a is null or n > 50);
+ count 
+-------
+    40
+(1 row)
+
+create view vn as select not (a = 5) as x, not (a is null and n = 3) as y from t; select pg_get_viewdef('vn'::regclass);
+CREATE VIEW
+              pg_get_viewdef              
+------------------------------------------
+  SELECT (NOT (a = 5)) AS x,             +
+     (NOT ((a IS NULL) AND (n = 3))) AS y+
+    FROM t;
+(1 row)
+
+alter table t add check (not (a = 77)); select pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass and contype = 'c';
+ALTER TABLE
+  pg_get_constraintdef  
+------------------------
+ CHECK ((NOT (a = 77)))
+(1 row)
+
+insert into t values (200, 77, '', 1);
+ERROR:  new row for relation "t" violates check constraint "t_a_check"
+DETAIL:  Failing row contains (200, 77, , 1).
+drop table t, u cascade;
+NOTICE:  drop cascades to view vn
+DROP TABLE
+create table t (a int, b int);
+CREATE TABLE
+explain (costs off) select * from t where now() = now();
+             QUERY PLAN             
+------------------------------------
+ Result
+   One-Time Filter: (now() = now())
+   ->  Seq Scan on t
+(3 rows)
+
+explain (costs off) select * from t o where exists (select 1 from t i where i.a = o.b and o.a = o.a offset 0);
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on t o
+   Filter: EXISTS(SubPlan 1)
+   SubPlan 1
+     ->  Result
+           One-Time Filter: (o.a = o.a)
+           ->  Seq Scan on t i
+                 Filter: (a = o.b)
+(7 rows)
+
+drop table t;
+DROP TABLE

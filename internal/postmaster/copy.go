@@ -127,6 +127,7 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 		}
 		return nil, nil
 	}
+	w.Statement = q
 	_, matchable, upper, empty := normalizeSimpleQuery(q)
 	// Multi-statement simple-query batches (psql's `\;`-joined commands
 	// arrive as a single Query message with internal ';') must go through

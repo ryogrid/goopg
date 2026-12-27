@@ -4754,13 +4754,13 @@ func (o *updateOp) updateVirtualPgDatabase() error {
 			if datnameOrd >= 0 && datnameOrd < len(rawRow) {
 				datname = rawRow[datnameOrd]
 			}
-			im.SetDatabaseConnLimit(datname, int32(newVal.Int))
-			// M0122-0006: persist the new datconnlimit to the on-disk
-			// pg_database heap row (global/1262) so it survives restart.
-			// Best-effort — the in-memory registry is goopg's truth.
+			// The heap row is what a restart and a standby read. M0122-0006.
 			if dbOid, ok := im.ResolveDatabaseOid(datname); ok && dbOid != 0 {
-				_ = PersistDatConnLimit(o.ctx, catalog.PgDatabaseRowOid(dbOid), int32(newVal.Int))
+				if err := PersistDatConnLimit(o.ctx, catalog.PgDatabaseRowOid(dbOid), int32(newVal.Int)); err != nil {
+					return err
+				}
 			}
+			im.SetDatabaseConnLimit(datname, int32(newVal.Int))
 			row[connLimitOrd] = newVal
 		}
 		if err := o.appendUpdateRetRow(oldRow, row); err != nil {

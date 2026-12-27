@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // AutoConfFileName is PG_AUTOCONF_FILENAME: the file ALTER SYSTEM rewrites,
@@ -136,7 +137,7 @@ func writeAutoConfFile(path string, entries []ConfigEntry) error {
 		os.Remove(tmp)
 		return &AlterSystemError{Code: "58030", Msg: fmt.Sprintf("could not write to file %q: %v", AutoConfFileName+".tmp", err)}
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return &AlterSystemError{Code: "58030", Msg: fmt.Sprintf("could not fsync file %q: %v", AutoConfFileName+".tmp", err)}
@@ -150,7 +151,7 @@ func writeAutoConfFile(path string, entries []ConfigEntry) error {
 		return &AlterSystemError{Code: "58030", Msg: fmt.Sprintf("could not rename file %q to %q: %v", AutoConfFileName+".tmp", AutoConfFileName, err)}
 	}
 	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return nil

@@ -357,7 +357,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(r.OID, r.Name, c.schemaName(r.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupRangeTypeByMultirangeOID(oid); ok {
-		return &TypeInfo{OID: oid, Name: r.MultirangeName, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'R', TypType: 'm', Array: r.MultirangeArrayOID, Typmod: -1, Subscript: '-'}
+		return &TypeInfo{OID: oid, Name: r.MultirangeName, Schema: c.schemaName(r.MultirangeNamespaceOID), Len: -1, Category: 'R', TypType: 'm', Array: r.MultirangeArrayOID, Typmod: -1, Subscript: '-'}
 	}
 	if d, ok := c.mem.LookupDomainByOID(oid); ok {
 		base := d.BaseOID
@@ -580,7 +580,7 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
 	if r, ok := mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
-		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.NamespaceOID))
+		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.MultirangeNamespaceOID))
 	}
 	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && (!t.Virtual || t.OID >= catalog.FirstUserOID) {
 		oid, array := c.rowType(t)

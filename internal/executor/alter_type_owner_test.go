@@ -50,6 +50,7 @@ func TestAlterTypeOwnerTo(t *testing.T) {
 	if err := runDDL(t, ctx, `ALTER TYPE ownertest_enum OWNER TO typeowner`); err != nil {
 		t.Fatalf("ALTER TYPE ... OWNER TO (enum): %v", err)
 	}
+	et, _ = im.LookupEnum("ownertest_enum") // another one after each change
 	if et.OwnerOrDefault() != wantOID {
 		t.Errorf("enum OwnerOrDefault() after OWNER TO = %d, want %d", et.OwnerOrDefault(), wantOID)
 	}

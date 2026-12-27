@@ -47,6 +47,18 @@ var randomPartitions = map[string][][2]string{
 // those of the reference server, whose schema l has the tables of the reference.
 var randomKinds = []string{"l", "f", "p"}
 
+// randomParallel are the settings for schema q of the random queries, which has
+// partitioned tables of goopg itself: they make parallel plans as cheap as possible.
+var randomParallel = []string{"set local parallel_setup_cost = 0", "set local parallel_tuple_cost = 0", "set local min_parallel_table_scan_size = 0",
+	"set local min_parallel_index_scan_size = 0", "set local max_parallel_workers_per_gather = 2"}
+
+func randomKindSettings(kind string, settings []string) []string {
+	if kind == "q" {
+		return slices.Concat(randomParallel, settings)
+	}
+	return settings
+}
+
 // randomSetup has the statements for the reference server ref and for goopg, g,
 // which can be the same.
 func randomSetup(ref, g *tapnode.Node) (onRef, onGoopg []string) {
@@ -54,7 +66,7 @@ func randomSetup(ref, g *tapnode.Node) (onRef, onGoopg []string) {
 	onGoopg = []string{"create extension postgres_fdw",
 		fmt.Sprintf("create server remote foreign data wrapper postgres_fdw options (dbname 'postgres', host '%s', port '%s')", ref.Host(), ref.Port()),
 		fmt.Sprintf("create user mapping for current_user server remote options (user '%s', password_required 'false')", ref.User()),
-		"create schema f", "create schema p"}
+		"create schema f", "create schema p", "create schema q"}
 	local := []*[]string{&onRef}
 	if ref != g {
 		onGoopg = append(onGoopg, "create schema l")
@@ -66,16 +78,19 @@ func randomSetup(ref, g *tapnode.Node) (onRef, onGoopg []string) {
 		}
 		onGoopg = append(onGoopg,
 			"create foreign table f."+t.name+" ("+t.columns+") server remote options (schema_name 'l', table_name '"+t.name+"', use_remote_estimate 'true')",
-			"create table p."+t.name+" ("+t.columns+") partition by "+t.parts)
+			"create table p."+t.name+" ("+t.columns+") partition by "+t.parts,
+			"create table q."+t.name+" ("+t.columns+") partition by "+t.parts)
 		for i, p := range randomPartitions[t.parts] {
 			part := fmt.Sprintf("%s%d", t.name, i+1)
 			onRef = append(onRef, fmt.Sprintf("create table r.%s as select * from l.%s where %s", part, t.name, p[1]), "analyze r."+part)
-			onGoopg = append(onGoopg, fmt.Sprintf("create foreign table p.%s partition of p.%s %s server remote options (schema_name 'r', table_name '%s')", part, t.name, p[0], part))
+			onGoopg = append(onGoopg, fmt.Sprintf("create foreign table p.%s partition of p.%s %s server remote options (schema_name 'r', table_name '%s')", part, t.name, p[0], part),
+				fmt.Sprintf("create table q.%s partition of q.%s %s", part, t.name, p[0]))
 		}
+		onGoopg = append(onGoopg, "insert into q."+t.name+" values "+t.rows, "analyze q."+t.name)
 	}
 	views := func(schema string) []string { return append([]string{"set search_path = " + schema}, baseViewSQL...) }
 	onRef = append(onRef, views("l")...)
-	for _, kind := range randomKinds {
+	for _, kind := range append(slices.Clone(randomKinds), "q") {
 		if kind == "l" && ref == g {
 			continue
 		}
@@ -169,7 +184,7 @@ func (r *randomRunner) difference(kind string, stmts, settings []string) (class,
 	if err != nil {
 		r.t.Fatalf("%s: %v\n%s", r.name, err, strings.Join(stmts, ";\n"))
 	}
-	got, err := randomRun(r.g, kind, stmts, settings)
+	got, err := randomRun(r.g, kind, stmts, randomKindSettings(kind, settings))
 	if err != nil {
 		r.g.Close()
 		if r.g, err = r.gDB.Conn(context.Background()); err != nil {
@@ -194,7 +209,7 @@ func (r *randomRunner) difference(kind string, stmts, settings []string) (class,
 func (r *randomRunner) plan(kind string, stmts, settings []string) string {
 	ctx := context.Background()
 	defer r.g.ExecContext(ctx, "rollback")
-	for _, s := range slices.Concat([]string{"begin", "set local search_path = " + kind}, settings, stmts[:len(stmts)-1]) {
+	for _, s := range slices.Concat([]string{"begin", "set local search_path = " + kind}, randomKindSettings(kind, settings), stmts[:len(stmts)-1]) {
 		if _, err := r.g.ExecContext(ctx, s); err != nil {
 			return ""
 		}
@@ -333,7 +348,7 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 			t.Logf("seed %d: %s refuses: %s %s\n%s", seed, r.name, want.code, want.message, strings.Join(stmts, ";\n"))
 			continue
 		}
-		for _, kind := range randomKinds {
+		for _, kind := range append(slices.Clone(randomKinds), "q") {
 			class, _ := r.difference(kind, stmts, settings)
 			if class == "" {
 				continue

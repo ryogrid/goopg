@@ -1,0 +1,960 @@
+-- Operators and assignments between types that do not fit, in every clause.
+create table a (i int, b bigint, s text, n name, c "char", d date, ts timestamp, vc varchar, bp char(3), nu numeric, f float8, bo bool, ia int[], ta text[], j jsonb, u uuid, iv interval, by bytea, o oid);
+CREATE TABLE
+select 1 from a x join a y on x.i = y.s;
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a x join a y on x.i = y.s;
+                                          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a x join a y on x.s = y.i and x.i = y.i;
+ERROR:  operator does not exist: text = integer
+LINE 1: select 1 from a x join a y on x.s = y.i and x.i = y.i;
+                                          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a x left join a y on x.d = y.s;
+ERROR:  operator does not exist: date = text
+LINE 1: select 1 from a x left join a y on x.d = y.s;
+                                               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i in (s);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i in (s);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i in (1, s);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i in (1, s);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where s in (1, 2);
+ERROR:  operator does not exist: text = integer
+LINE 1: select 1 from a where s in (1, 2);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i in ('1', '2');
+ ?column? 
+----------
+(0 rows)
+
+select 1 from a where i not in (d, 1);
+ERROR:  operator does not exist: integer <> date
+LINE 1: select 1 from a where i not in (d, 1);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select nullif(i, s) from a;
+ERROR:  operator does not exist: integer = text
+LINE 1: select nullif(i, s) from a;
+               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select nullif(s, 1) from a;
+ERROR:  operator does not exist: text = integer
+LINE 1: select nullif(s, 1) from a;
+               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select nullif(d, 1) from a;
+ERROR:  operator does not exist: date = integer
+LINE 1: select nullif(d, 1) from a;
+               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select nullif(i, '1') from a;
+ nullif 
+--------
+(0 rows)
+
+select case when bo then i else s end from a;
+ERROR:  CASE types text and integer cannot be matched
+LINE 1: select case when bo then i else s end from a;
+                                 ^
+select case when bo then 1 else s end from a;
+ERROR:  CASE types text and integer cannot be matched
+LINE 1: select case when bo then 1 else s end from a;
+                                 ^
+select case when bo then i else 'x' end from a;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select case when bo then i else 'x' end from a;
+                                        ^
+select case when bo then d else 1 end from a;
+ERROR:  CASE types integer and date cannot be matched
+LINE 1: select case when bo then d else 1 end from a;
+                                 ^
+select case i when 'x' then 1 end from a;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select case i when 'x' then 1 end from a;
+                           ^
+select case when i then 1 end from a;
+ERROR:  argument of CASE/WHEN must be type boolean, not type integer
+LINE 1: select case when i then 1 end from a;
+                         ^
+select coalesce(i, s) from a;
+ERROR:  COALESCE types integer and text cannot be matched
+LINE 1: select coalesce(i, s) from a;
+                           ^
+select coalesce(d, 1) from a;
+ERROR:  COALESCE types date and integer cannot be matched
+LINE 1: select coalesce(d, 1) from a;
+                           ^
+select greatest(i, s) from a;
+ERROR:  GREATEST types integer and text cannot be matched
+LINE 1: select greatest(i, s) from a;
+                           ^
+select least(d, i) from a;
+ERROR:  LEAST types date and integer cannot be matched
+LINE 1: select least(d, i) from a;
+                        ^
+select 1 from a where i = (select s from a);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i = (select s from a);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i = (select 'x');
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i = (select 'x');
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where s = (select 1);
+ERROR:  operator does not exist: text = integer
+LINE 1: select 1 from a where s = (select 1);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i in (select s from a);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i in (select s from a);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i = any (select s from a);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i = any (select s from a);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i = any (ta);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i = any (ta);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where s = any (ia);
+ERROR:  operator does not exist: text = integer
+LINE 1: select 1 from a where s = any (ia);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i = any (array['1']);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i = any (array['1']);
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where (i, s) = (s, i);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where (i, s) = (s, i);
+                                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where (i, s) in (select s, i from a);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where (i, s) in (select s, i from a);
+                                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where row(i, s) < row(s, 1);
+ERROR:  operator does not exist: integer < text
+LINE 1: select 1 from a where row(i, s) < row(s, 1);
+                                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where n = i;
+ERROR:  operator does not exist: name = integer
+LINE 1: select 1 from a where n = i;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where c = i;
+ERROR:  operator does not exist: "char" = integer
+LINE 1: select 1 from a where c = i;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where d = s;
+ERROR:  operator does not exist: date = text
+LINE 1: select 1 from a where d = s;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where d = vc;
+ERROR:  operator does not exist: date = character varying
+LINE 1: select 1 from a where d = vc;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where d = i;
+ERROR:  operator does not exist: date = integer
+LINE 1: select 1 from a where d = i;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where ts = i;
+ERROR:  operator does not exist: timestamp without time zone = integer
+LINE 1: select 1 from a where ts = i;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where ts = d;
+ ?column? 
+----------
+(0 rows)
+
+select 1 from a where j = s;
+ERROR:  operator does not exist: jsonb = text
+LINE 1: select 1 from a where j = s;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where j = i;
+ERROR:  operator does not exist: jsonb = integer
+LINE 1: select 1 from a where j = i;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where u = s;
+ERROR:  operator does not exist: uuid = text
+LINE 1: select 1 from a where u = s;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where bo = i;
+ERROR:  operator does not exist: boolean = integer
+LINE 1: select 1 from a where bo = i;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where bo = 1;
+ERROR:  operator does not exist: boolean = integer
+LINE 1: select 1 from a where bo = 1;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where by = s;
+ERROR:  operator does not exist: bytea = text
+LINE 1: select 1 from a where by = s;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where iv = i;
+ERROR:  operator does not exist: interval = integer
+LINE 1: select 1 from a where iv = i;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where ia = i;
+ERROR:  operator does not exist: integer[] = integer
+LINE 1: select 1 from a where ia = i;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where ia = ta;
+ERROR:  operator does not exist: integer[] = text[]
+LINE 1: select 1 from a where ia = ta;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where nu = s;
+ERROR:  operator does not exist: numeric = text
+LINE 1: select 1 from a where nu = s;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where f = vc;
+ERROR:  operator does not exist: double precision = character varying
+LINE 1: select 1 from a where f = vc;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where bp = i;
+ERROR:  operator does not exist: character = integer
+LINE 1: select 1 from a where bp = i;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where o = s;
+ERROR:  operator does not exist: oid = text
+LINE 1: select 1 from a where o = s;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where o = i;
+ ?column? 
+----------
+(0 rows)
+
+select 1 from a where i between s and 3;
+ERROR:  operator does not exist: integer >= text
+LINE 1: select 1 from a where i between s and 3;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where d between 1 and 3;
+ERROR:  operator does not exist: date >= integer
+LINE 1: select 1 from a where d between 1 and 3;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select o - b from a;
+ERROR:  operator does not exist: oid - bigint
+LINE 1: select o - b from a;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select o + 1 from a;
+ERROR:  operator does not exist: oid + integer
+LINE 1: select o + 1 from a;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select i + s from a;
+ERROR:  operator does not exist: integer + text
+LINE 1: select i + s from a;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d + s from a;
+ERROR:  operator does not exist: date + text
+LINE 1: select d + s from a;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d + 1 from a;
+ ?column? 
+----------
+(0 rows)
+
+select d - ts from a;
+ ?column? 
+----------
+(0 rows)
+
+select s || i from a;
+ ?column? 
+----------
+(0 rows)
+
+select i || i from a;
+ERROR:  operator does not exist: integer || integer
+LINE 1: select i || i from a;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select j - 1 from a;
+ ?column? 
+----------
+(0 rows)
+
+select iv * i from a;
+ ?column? 
+----------
+(0 rows)
+
+select iv * s from a;
+ERROR:  operator does not exist: interval * text
+LINE 1: select iv * s from a;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select -s from a;
+ERROR:  operator does not exist: - text
+LINE 1: select -s from a;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+select not i from a;
+ERROR:  argument of NOT must be type boolean, not type integer
+LINE 1: select not i from a;
+                   ^
+select 1 from a where i;
+ERROR:  argument of WHERE must be type boolean, not type integer
+LINE 1: select 1 from a where i;
+                              ^
+select 1 from a where s;
+ERROR:  argument of WHERE must be type boolean, not type text
+LINE 1: select 1 from a where s;
+                              ^
+select 1 from a where i and bo;
+ERROR:  argument of AND must be type boolean, not type integer
+LINE 1: select 1 from a where i and bo;
+                              ^
+select 1 from a having count(*);
+ERROR:  argument of HAVING must be type boolean, not type bigint
+LINE 1: select 1 from a having count(*);
+                               ^
+select i from a union select s from a;
+ERROR:  UNION types integer and text cannot be matched
+LINE 1: select i from a union select s from a;
+                                     ^
+select d from a union select i from a;
+ERROR:  UNION types date and integer cannot be matched
+LINE 1: select d from a union select i from a;
+                                     ^
+select i from a intersect select 'x';
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select i from a intersect select 'x';
+                                         ^
+select i from a except select d from a;
+ERROR:  EXCEPT types integer and date cannot be matched
+LINE 1: select i from a except select d from a;
+                                      ^
+values (1), ('x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: values (1), ('x');
+                     ^
+values (1), (now());
+ERROR:  VALUES types integer and timestamp with time zone cannot be matched
+LINE 1: values (1), (now());
+                     ^
+select array[i, s] from a;
+ERROR:  ARRAY types integer and text cannot be matched
+LINE 1: select array[i, s] from a;
+                        ^
+select array[i, d] from a;
+ERROR:  ARRAY types integer and date cannot be matched
+LINE 1: select array[i, d] from a;
+                        ^
+select 1 from a where i like s;
+ERROR:  operator does not exist: integer ~~ text
+LINE 1: select 1 from a where i like s;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where s like i;
+ERROR:  operator does not exist: text ~~ integer
+LINE 1: select 1 from a where s like i;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i is distinct from s;
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 from a where i is distinct from s;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a where i is distinct from d;
+ERROR:  operator does not exist: integer = date
+LINE 1: select 1 from a where i is distinct from d;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a group by i having s = 1;
+ERROR:  operator does not exist: text = integer
+LINE 1: select 1 from a group by i having s = 1;
+                                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a x join a y using (i) where x.i = y.d;
+ERROR:  operator does not exist: integer = date
+LINE 1: select 1 from a x join a y using (i) where x.i = y.d;
+                                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 from a order by i limit s;
+ERROR:  argument of LIMIT must be type bigint, not type text
+LINE 1: select 1 from a order by i limit s;
+                                         ^
+select 1 from a limit 'x';
+ERROR:  invalid input syntax for type bigint: "x"
+LINE 1: select 1 from a limit 'x';
+                              ^
+select sum(s) from a;
+ERROR:  function sum(text) does not exist
+LINE 1: select sum(s) from a;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select avg(d) from a;
+ERROR:  function avg(date) does not exist
+LINE 1: select avg(d) from a;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select max(j) from a;
+ERROR:  function max(jsonb) does not exist
+LINE 1: select max(j) from a;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select i::uuid from a;
+ERROR:  cannot cast type integer to uuid
+LINE 1: select i::uuid from a;
+                ^
+select u::int from a;
+ERROR:  cannot cast type uuid to integer
+LINE 1: select u::int from a;
+                ^
+select d::int from a;
+ERROR:  cannot cast type date to integer
+LINE 1: select d::int from a;
+                ^
+select bo::date from a;
+ERROR:  cannot cast type boolean to date
+LINE 1: select bo::date from a;
+                 ^
+insert into a (i) select s from a;
+ERROR:  column "i" is of type integer but expression is of type text
+LINE 1: insert into a (i) select s from a;
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (i) values (current_date);
+ERROR:  column "i" is of type integer but expression is of type date
+LINE 1: insert into a (i) values (current_date);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+update a set i = s;
+ERROR:  column "i" is of type integer but expression is of type text
+LINE 1: update a set i = s;
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update a set d = i;
+ERROR:  column "d" is of type date but expression is of type integer
+LINE 1: update a set d = i;
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update a set (i, d) = (s, d);
+ERROR:  column "i" is of type integer but expression is of type text
+LINE 1: update a set (i, d) = (s, d);
+                               ^
+HINT:  You will need to rewrite or cast the expression.
+update a set (i, d) = (select s, d from a);
+ERROR:  column "i" is of type integer but expression is of type text
+LINE 1: update a set (i, d) = (select s, d from a);
+                                      ^
+HINT:  You will need to rewrite or cast the expression.
+merge into a x using a y on x.i = y.s when matched then delete;
+ERROR:  operator does not exist: integer = text
+LINE 1: merge into a x using a y on x.i = y.s when matched then dele...
+                                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+merge into a x using a y on x.i = y.i when matched and x.s = 1 then delete;
+ERROR:  operator does not exist: text = integer
+LINE 1: ...o a x using a y on x.i = y.i when matched and x.s = 1 then d...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+merge into a x using a y on x.i = y.i when matched then update set i = y.d;
+ERROR:  column "i" is of type integer but expression is of type date
+LINE 1: ...using a y on x.i = y.i when matched then update set i = y.d;
+                                                                   ^
+HINT:  You will need to rewrite or cast the expression.
+delete from a using a y where a.i = y.s;
+ERROR:  operator does not exist: integer = text
+LINE 1: delete from a using a y where a.i = y.s;
+                                          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+insert into a (i) values (1) returning i = s;
+ERROR:  operator does not exist: integer = text
+LINE 1: insert into a (i) values (1) returning i = s;
+                                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+drop table a;
+DROP TABLE
+create table a (i int, b bigint, s text, n name, c "char", d date, ts timestamp, vc varchar, bp char(3), nu numeric, f float8, bo bool, ia int[], ta text[], j jsonb, u uuid, iv interval, by bytea, o oid);
+CREATE TABLE
+insert into a (i) values (now());
+ERROR:  column "i" is of type integer but expression is of type timestamp with time zone
+LINE 1: insert into a (i) values (now());
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (i) values (localtime);
+ERROR:  column "i" is of type integer but expression is of type time without time zone
+LINE 1: insert into a (i) values (localtime);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (i) values (current_user);
+ERROR:  column "i" is of type integer but expression is of type name
+LINE 1: insert into a (i) values (current_user);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (d) values (1);
+ERROR:  column "d" is of type date but expression is of type integer
+LINE 1: insert into a (d) values (1);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (d) values (current_date);
+INSERT 0 1
+insert into a (d, i) values (now(), 1), (current_date, 2);
+INSERT 0 2
+insert into a (i) values (bool 'true');
+ERROR:  column "i" is of type integer but expression is of type boolean
+LINE 1: insert into a (i) values (bool 'true');
+                                       ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (i) values (date '2020-01-01');
+ERROR:  column "i" is of type integer but expression is of type date
+LINE 1: insert into a (i) values (date '2020-01-01');
+                                       ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (bo) values (1);
+ERROR:  column "bo" is of type boolean but expression is of type integer
+LINE 1: insert into a (bo) values (1);
+                                   ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (j) values (1);
+ERROR:  column "j" is of type jsonb but expression is of type integer
+LINE 1: insert into a (j) values (1);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (u) values (md5('a'));
+ERROR:  column "u" is of type uuid but expression is of type text
+LINE 1: insert into a (u) values (md5('a'));
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (ia) values (array['a'::text]);
+ERROR:  column "ia" is of type integer[] but expression is of type text[]
+LINE 1: insert into a (ia) values (array['a'::text]);
+                                   ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (ia) values (array['1','2']);
+ERROR:  column "ia" is of type integer[] but expression is of type text[]
+LINE 1: insert into a (ia) values (array['1','2']);
+                                   ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (ia) values (1);
+ERROR:  column "ia" is of type integer[] but expression is of type integer
+LINE 1: insert into a (ia) values (1);
+                                   ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (i) values ((select d from a limit 1));
+ERROR:  column "i" is of type integer but expression is of type date
+LINE 1: insert into a (i) values ((select d from a limit 1));
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into a (i, d) values (1, current_date), (2, 3);
+ERROR:  column "d" is of type date but expression is of type integer
+LINE 1: insert into a (i, d) values (1, current_date), (2, 3);
+                                                           ^
+HINT:  You will need to rewrite or cast the expression.
+update a set i = current_date;
+ERROR:  column "i" is of type integer but expression is of type date
+LINE 1: update a set i = current_date;
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update a set d = 3 + 1;
+ERROR:  column "d" is of type date but expression is of type integer
+LINE 1: update a set d = 3 + 1;
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update a set bo = i;
+ERROR:  column "bo" is of type boolean but expression is of type integer
+LINE 1: update a set bo = i;
+                          ^
+HINT:  You will need to rewrite or cast the expression.
+select x.k = y.s from (select i + 1 as k from a) x, a y;
+ERROR:  operator does not exist: integer = text
+LINE 1: select x.k = y.s from (select i + 1 as k from a) x, a y;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = y.i from (select upper(s) as k from a) x, a y;
+ERROR:  operator does not exist: text = integer
+LINE 1: select x.k = y.i from (select upper(s) as k from a) x, a y;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = y.i from (select max(s) as k from a) x, a y;
+ERROR:  operator does not exist: text = integer
+LINE 1: select x.k = y.i from (select max(s) as k from a) x, a y;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = y.s from (select count(*) as k from a) x, a y;
+ERROR:  operator does not exist: bigint = text
+LINE 1: select x.k = y.s from (select count(*) as k from a) x, a y;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = y.s from (select max(ts - ts) as k from a) x, a y;
+ERROR:  operator does not exist: interval = text
+LINE 1: select x.k = y.s from (select max(ts - ts) as k from a) x, a...
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = y.i from (select 'a' as k) x, a y;
+ERROR:  operator does not exist: text = integer
+LINE 1: select x.k = y.i from (select 'a' as k) x, a y;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = y.i from (select 'a' as k union all select 'b') x, a y;
+ERROR:  operator does not exist: text = integer
+LINE 1: select x.k = y.i from (select 'a' as k union all select 'b')...
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+with x as (select 'a' as k) select x.k = y.i from x, a y;
+ERROR:  operator does not exist: text = integer
+LINE 1: with x as (select 'a' as k) select x.k = y.i from x, a y;
+                                               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+with x as (select i || 'a' as k from a) select x.k = y.i from x, a y;
+ERROR:  operator does not exist: text = integer
+LINE 1: ...ith x as (select i || 'a' as k from a) select x.k = y.i from...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select g = 'a'::text from generate_series(1, 2) g;
+ERROR:  operator does not exist: integer = text
+LINE 1: select g = 'a'::text from generate_series(1, 2) g;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select g = 1 from unnest(array['a']) g;
+ERROR:  operator does not exist: text = integer
+LINE 1: select g = 1 from unnest(array['a']) g;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select g = 1 from regexp_split_to_table('a', 'b') g;
+ERROR:  operator does not exist: text = integer
+LINE 1: select g = 1 from regexp_split_to_table('a', 'b') g;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = 1 from (values ('a')) x(k);
+ERROR:  operator does not exist: text = integer
+LINE 1: select x.k = 1 from (values ('a')) x(k);
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select x.k = 1 from (values ('a'), (null)) x(k);
+ERROR:  operator does not exist: text = integer
+LINE 1: select x.k = 1 from (values ('a'), (null)) x(k);
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select relname = 1 from pg_class;
+ERROR:  operator does not exist: name = integer
+LINE 1: select relname = 1 from pg_class;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select relkind = 1 from pg_class;
+ERROR:  operator does not exist: "char" = integer
+LINE 1: select relkind = 1 from pg_class;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select oid = relname from pg_class;
+ERROR:  operator does not exist: oid = name
+LINE 1: select oid = relname from pg_class;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select oid = relkind from pg_class;
+ERROR:  operator does not exist: oid = "char"
+LINE 1: select oid = relkind from pg_class;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select relacl = 'a'::text from pg_class;
+ERROR:  operator does not exist: aclitem[] = text
+LINE 1: select relacl = 'a'::text from pg_class;
+                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select n.nspname = c.relname, c.relnamespace = n.oid from pg_class c, pg_namespace n limit 0;
+ ?column? | ?column? 
+----------+----------
+(0 rows)
+
+select c.relkind = 'r' and c.relkind::text = 'r' and c.relkind = any ('{r}') and c.relkind in ('r', 'v') from pg_class c limit 0;
+ ?column? 
+----------
+(0 rows)
+
+select a.attname = 1 from pg_attribute a;
+ERROR:  operator does not exist: name = integer
+LINE 1: select a.attname = 1 from pg_attribute a;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a.attnum = b.conkey from pg_attribute a, pg_constraint b;
+ERROR:  operator does not exist: smallint = smallint[]
+LINE 1: select a.attnum = b.conkey from pg_attribute a, pg_constrain...
+                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a.attnum = any (b.conkey) from pg_attribute a, pg_constraint b limit 0;
+ ?column? 
+----------
+(0 rows)
+
+select setting = 1 from pg_settings;
+ERROR:  operator does not exist: text = integer
+LINE 1: select setting = 1 from pg_settings;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select datname = 1 from pg_database;
+ERROR:  operator does not exist: name = integer
+LINE 1: select datname = 1 from pg_database;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t.typname = 'a'::text, t.typlen = '1' from pg_type t limit 0;
+ ?column? | ?column? 
+----------+----------
+(0 rows)
+
+select backend_start = 1 from pg_stat_activity;
+ERROR:  operator does not exist: timestamp with time zone = integer
+LINE 1: select backend_start = 1 from pg_stat_activity;
+                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select query = 1 from pg_stat_activity;
+ERROR:  operator does not exist: text = integer
+LINE 1: select query = 1 from pg_stat_activity;
+                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select c = 1 from pg_proc p, lateral unnest(p.proargnames) c;
+ERROR:  operator does not exist: text = integer
+LINE 1: select c = 1 from pg_proc p, lateral unnest(p.proargnames) c...
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select proname = 1 from pg_proc;
+ERROR:  operator does not exist: name = integer
+LINE 1: select proname = 1 from pg_proc;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select ts = 'a'::text, d = now() from a;
+ERROR:  operator does not exist: timestamp without time zone = text
+LINE 1: select ts = 'a'::text, d = now() from a;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d = now(), ts = now(), d = ts, iv = '1 day' from a;
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ f        |          |          | 
+ f        |          |          | 
+ f        |          |          | 
+(3 rows)
+
+select iv = 'x'::text from a;
+ERROR:  operator does not exist: interval = text
+LINE 1: select iv = 'x'::text from a;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select time '10:00' = ts from a;
+ERROR:  operator does not exist: time without time zone = timestamp without time zone
+LINE 1: select time '10:00' = ts from a;
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select bit '1' = 1;
+ERROR:  operator does not exist: bit = integer
+LINE 1: select bit '1' = 1;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select money '1' = 1;
+ERROR:  operator does not exist: money = integer
+LINE 1: select money '1' = 1;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select inet '1.1.1.1' = 'x'::text;
+ERROR:  operator does not exist: inet = text
+LINE 1: select inet '1.1.1.1' = 'x'::text;
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select point '(1,1)' = 'x'::text;
+ERROR:  operator does not exist: point = text
+LINE 1: select point '(1,1)' = 'x'::text;
+                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select int4range(1, 2) = 1;
+ERROR:  operator does not exist: int4range = integer
+LINE 1: select int4range(1, 2) = 1;
+                               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select tsvector 'a' = 'x'::text;
+ERROR:  operator does not exist: tsvector = text
+LINE 1: select tsvector 'a' = 'x'::text;
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select xid '1' = 1;
+ ?column? 
+----------
+ t
+(1 row)
+
+select xid '1' = 'a'::text;
+ERROR:  operator does not exist: xid = text
+LINE 1: select xid '1' = 'a'::text;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select cid '1' = 1;
+ERROR:  operator does not exist: cid = integer
+LINE 1: select cid '1' = 1;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select o = 'a'::text, o = 1::int8, o = 1.5 from a;
+ERROR:  operator does not exist: oid = text
+LINE 1: select o = 'a'::text, o = 1::int8, o = 1.5 from a;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select o = 1::int8, o = 1::int2 from a;
+ ?column? | ?column? 
+----------+----------
+          | 
+          | 
+          | 
+(3 rows)
+
+select regclass 'pg_class' = 1, regclass 'pg_class' = o from a;
+ ?column? | ?column? 
+----------+----------
+ f        | 
+ f        | 
+ f        | 
+(3 rows)
+
+select regclass 'pg_class' = 'pg_class'::text;
+ERROR:  operator does not exist: regclass = text
+LINE 1: select regclass 'pg_class' = 'pg_class'::text;
+                                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select pg_lsn '0/0' = 'x'::text;
+ERROR:  operator does not exist: pg_lsn = text
+LINE 1: select pg_lsn '0/0' = 'x'::text;
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select nu = money '1' from a;
+ERROR:  operator does not exist: numeric = money
+LINE 1: select nu = money '1' from a;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select bp = s, bp = vc, vc = n, n = s, n = bp from a;
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+          |          |          |          | 
+          |          |          |          | 
+          |          |          |          | 
+(3 rows)
+
+select c = s, c = vc, c = 'a' from a;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+          |          | 
+          |          | 
+          |          | 
+(3 rows)
+
+select by = by, by = 'a' from a;
+ ?column? | ?column? 
+----------+----------
+          | 
+          | 
+          | 
+(3 rows)
+
+select uuid '00000000-0000-0000-0000-000000000000' = md5('a');
+ERROR:  operator does not exist: uuid = text
+LINE 1: ...elect uuid '00000000-0000-0000-0000-000000000000' = md5('a')...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+create table b(bp char, c "char", bp3 char(3), i int, i2 smallint, b bigint);
+CREATE TABLE
+select bp = 1 from b; select c = 1 from b; select bp3 = 1 from b; select c = i from b; select bp = i from b; select bp3::char = i from b; select i::char = i from b;select i::"char" = i from b;
+ERROR:  operator does not exist: character = integer
+LINE 1: select bp = 1 from b;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: "char" = integer
+LINE 1: select c = 1 from b;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: character = integer
+LINE 1: select bp3 = 1 from b;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: "char" = integer
+LINE 1: select c = i from b;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: character = integer
+LINE 1: select bp = i from b;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: character = integer
+LINE 1: select bp3::char = i from b;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: character = integer
+LINE 1: select i::char = i from b;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: "char" = integer
+LINE 1: select i::"char" = i from b;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select i + 1 = 'a'::text from b; select i2 + 1::int2 = 'a'::text from b; select i2 + i = 'a'::text from b;select b * i = 'a'::text from b; select -i = 'a'::text from b; select i % 3 = 'a'::text from b; select i / 2.0 = 'a'::text from b;
+ERROR:  operator does not exist: integer = text
+LINE 1: select i + 1 = 'a'::text from b;
+                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: smallint = text
+LINE 1: select i2 + 1::int2 = 'a'::text from b;
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer = text
+LINE 1: select i2 + i = 'a'::text from b;
+                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: bigint = text
+LINE 1: select b * i = 'a'::text from b;
+                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer = text
+LINE 1: select -i = 'a'::text from b;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer = text
+LINE 1: select i % 3 = 'a'::text from b;
+                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: numeric = text
+LINE 1: select i / 2.0 = 'a'::text from b;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select b.i from b where b.i + 1 = bp;
+ERROR:  operator does not exist: integer = character
+LINE 1: select b.i from b where b.i + 1 = bp;
+                                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.

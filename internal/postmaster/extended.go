@@ -93,7 +93,7 @@ type extendedMessageError struct {
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
 	Routine  string
-	Position int // 1-based byte offset; 0 = omit FieldPosition
+	Position int // 1-based offset; 0 = omit FieldPosition
 	// Context is the CONTEXT (W) field: error-context lines, innermost
 	// first, one per line. M0095-0004i4a.
 	Context string
@@ -123,7 +123,7 @@ type extendedQueryError struct {
 	Message  string
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
-	Position int    // 1-based byte offset; 0 = omit FieldPosition
+	Position int    // 1-based offset; 0 = omit FieldPosition
 	Context  string // CONTEXT (W) field text; "" = omit. M0095-0004i4a.
 	Object   executor.ErrorObject
 }
@@ -204,6 +204,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	nparams := max(inferParamCount(query), len(declaredOIDs))
 	a, em := s.analyzeAtParse(state.ctx, query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
 	if em != nil {
+		em.Position = characterPosition(query, em.Position)
 		return em
 	}
 	// exec_parse_message's check_log_duration line. M0095-0004i4c.
@@ -344,7 +345,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	}
 	if perr != nil && query1 == stmts[0] {
 		var pe *optimizer.PlanError
-		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsSetPlacementError(pe) {
+		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsAnalysisError(pe) {
 			return a, nil
 		}
 		qe := newPlannerExtendedQueryError(perr)
@@ -700,7 +701,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				}
 				ctxText += pc
 			}
-			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
+			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: characterPosition(portal.Statement.Query, qerr.Position), Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
 		if len(res.WarnFields) > 0 {
 			if err := w.WriteNoticeResponse(res.WarnFields); err != nil {
@@ -920,12 +921,9 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	case strings.HasPrefix(upper, "SET CONSTRAINTS "):
-		// SET CONSTRAINTS is not a GUC. The extended fast path holds only the
-		// GUC SessionRegistry, not the executor BasicSession where FK-deferral
-		// state lives, so accept it here as a correctly-tagged no-op rather than
-		// mis-parsing it as a configuration parameter. Runtime deferral via
-		// SET CONSTRAINTS is supported on the simple-query protocol (the path
-		// psql and the isolation harness use). 0119-0004.
+		if s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
+		}
 		return &extendedQueryResult{CommandTag: "SET CONSTRAINTS"}, nil
 	case strings.HasPrefix(upper, "SET "):
 		body := matchable[len("SET "):]

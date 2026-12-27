@@ -54,7 +54,7 @@ func excludeCheckDeferred(ctx *Context, idx *catalog.Index) bool {
 		return false
 	}
 	if sess, ok := ctx.Session.(*BasicSession); ok {
-		return sess.ExclusionConstraintDeferred(idx.Name, idx.InitiallyDeferred)
+		return sess.constraintDeferred(idx.Table.OID, idx.Name, idx.InitiallyDeferred)
 	}
 	return idx.InitiallyDeferred
 }

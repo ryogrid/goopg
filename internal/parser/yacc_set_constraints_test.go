@@ -14,8 +14,6 @@ func TestSetConstraints(t *testing.T) {
 		"SET CONSTRAINTS a DEFERRED",
 		"SET CONSTRAINTS a, b DEFERRED",
 		"SET CONSTRAINTS a, b, c IMMEDIATE",
-		// A dotted name keeps only its LAST component — legacy's
-		// parseQualifiedConstraintName overwrites instead of appending.
 		"SET CONSTRAINTS s.a IMMEDIATE",
 		"SET CONSTRAINTS s.a, t.b DEFERRED",
 	} {

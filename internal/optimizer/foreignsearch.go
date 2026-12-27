@@ -777,11 +777,13 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	}
 	restricts, number := make(map[int]int, len(quals)), make(map[int]int, len(quals))
 	sublinks := make(map[int]bool)
+	checked := make(map[foreignRefPos]bool)
 	for _, q := range slices.Concat(quals, n.impliedIn(scan)) {
 		refs := 0
 		WalkExprHostScope(q, func(e Expr) {
-			if _, ok := e.(*ColumnRef); ok {
+			if cr, ok := e.(*ColumnRef); ok {
 				refs++
+				checked[foreignRefPos{cr.Name, cr.pos}] = true
 			} else if _, ok := e.(*OuterColumnRef); ok {
 				refs++
 			}
@@ -790,6 +792,25 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		sublinks[q.Pos()] = exprHasSublinkPlan(q)
 		restricts[q.Pos()] = refs
 		number[q.Pos()]++
+	}
+	// The planner also changes conditions: it takes a common part out of an OR,
+	// makes an ANY of it, or compares rows column by column. Such a condition is
+	// checked here if it is on this relation alone and a part of it is.
+	restricted := func(c *foreignConjunct) bool {
+		if c.ambiguous || c.sublink || len(c.refs.whole) > 0 || !slices.ContainsFunc(c.refs.at, func(r foreignRefPos) bool { return r.pos > 0 && checked[r] }) {
+			return false
+		}
+		for name, quals := range c.refs.cols {
+			if !schemaHasColumn(scan.schema, name) {
+				return false
+			}
+			for q := range quals {
+				if !mine(q) {
+					return false
+				}
+			}
+		}
+		return true
 	}
 	for i := range scan.schema {
 		out[i] = reads(&n.refs, i)
@@ -800,6 +821,9 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 			}
 			refs, isRestriction := restricts[c.pos]
 			if !c.opaque && isRestriction && number[c.pos] > c.twins && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
+				continue
+			}
+			if restricted(c) {
 				continue
 			}
 			out[i] = reads(&c.refs, i)

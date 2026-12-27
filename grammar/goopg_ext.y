@@ -546,14 +546,6 @@ pub_name_list:
 		ColId                              { $$ = []string{$1} }
 	| pub_name_list ',' ColId              { $$ = append($1, $3) }
 
-constr_name_list:
-		constr_name                        { $$ = []string{$1} }
-	| constr_name_list ',' constr_name     { $$ = append($1, $3) }
-
-constr_name:
-		ColId              { $$ = $1 }
-	| ColId '.' ColId      { $$ = $3 }
-
 /* The attributes of a table-level CHECK. NOT VALID says nothing for a new
    table, which has no rows (transformCheckConstraints). */
 tbl_check_tail:
@@ -907,8 +899,8 @@ set_stmt:
 	   which overwrites rather than appends. */
 		SET CONSTRAINTS ALL constraints_set_mode
 			{ $$ = NewSetConstraintsStmt(0, true, nil, $4) }
-	| SET CONSTRAINTS constr_name_list constraints_set_mode
-			{ $$ = NewSetConstraintsStmt(0, false, $3, $4) }
+	| SET CONSTRAINTS drop_name_list constraints_set_mode
+			{ $$ = NewSetConstraintsStmt(0, false, val($3), $4) }
 	| SET set_scope set_guc_name set_eq_to set_value_list
 			{
 				// One alternative, not two: `SET x = DEFAULT` differs from
@@ -2514,6 +2506,12 @@ create_type_stmt:
 				st.HasOptions, st.Options = true, val($5)
 				$$ = st
 			}
+	| CREATE TYPE_P qualified_name AS ENUM_P '(' ')'
+			{
+				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
+				st.IsEnum = true
+				$$ = st
+			}
 	| CREATE TYPE_P qualified_name AS ENUM_P '(' enum_val_list ')'
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
@@ -2540,8 +2538,6 @@ create_type_stmt:
 				$$ = st
 			}
 
-/* Legacy rejects an EMPTY enum list ("expected string literal in ENUM value
-   list"), so this is not an optional list. */
 enum_val_list:
 		SCONST                       { $$ = []string{$1} }
 	| enum_val_list ',' SCONST       { $$ = append($1, $3) }
@@ -2677,7 +2673,7 @@ domain_constraints:
 domain_constraint:
 		NOT NULL_P                { $$ = domainNull(true, "", $<p>1) }
 	| NULL_P                      { $$ = domainNull(false, "", $<p>1) }
-	| DEFAULT a_expr              { $$ = domainDefault($2) }
+	| DEFAULT a_expr              { $$ = domainDefault($2, $<p>1) }
 	| check_body                  { $$ = domainCheck(yylex, "", $<p>1) }
 	| CONSTRAINT ColId check_body { $$ = domainCheck(yylex, $2, $<p>3) }
 	/* gram.y DomainConstraint: CONSTRAINT name DomainConstraintElem, whose

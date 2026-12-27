@@ -34,6 +34,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -303,7 +304,7 @@ func addGoopgFeature(dataDir string, names ...string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := file.Sync(tmp); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -570,7 +571,7 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 			_ = f.Close()
 			return err
 		}
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			_ = f.Close()
 			return err
 		}
@@ -582,7 +583,7 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 		}
 	}
 	if d, err := os.Open(dstDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	// The relation-size sidecar is part of the database's files but lives
@@ -635,7 +636,7 @@ func copyBootstrapCatalogImage(dataDir string, dbOID uint32) error {
 			_ = f.Close()
 			return fmt.Errorf("write %s: %w", tmp, err)
 		}
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("fsync %s: %w", tmp, err)
 		}
@@ -647,7 +648,7 @@ func copyBootstrapCatalogImage(dataDir string, dbOID uint32) error {
 		}
 	}
 	if d, err := os.Open(dstDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return nil
@@ -905,7 +906,7 @@ func fsyncPath(path string, isDir bool) error {
 		return fmt.Errorf("open %q for fsync: %w", path, err)
 	}
 	defer f.Close()
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		if isDir && (errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL)) {
 			return nil
 		}

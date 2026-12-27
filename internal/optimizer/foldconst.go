@@ -93,6 +93,11 @@ func (f *folder) fold(e Expr) Expr {
 			// PostgreSQL has NOT above a DistinctExpr in both cases.
 			return &IsDistinctFromExpr{pos: x.pos, Left: d.Left, Right: d.Right, Negated: !d.Negated}
 		}
+		if x.Op == parser.OpNot {
+			if n, isNot := negated(operand).(*UnaryOp); !isNot || n.Op != parser.OpNot || n.Operand != operand {
+				return negated(operand)
+			}
+		}
 		out := &UnaryOp{pos: x.pos, Op: x.Op, Operand: operand}
 		if v := f.simplify(out); v != nil {
 			return v

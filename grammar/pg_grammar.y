@@ -167,12 +167,12 @@
 %type <node>	func_arg_expr func_arg_list opt_func_arg_list
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list
-%type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
+%type <str>	sort_using_op func_name_keyword opt_part_opclass
 %type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail paren_limit opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
 %type <exprs>	opt_execute_params
 
-%type <strs>	constr_name_list pub_name_list
+%type <strs>	pub_name_list
 %type <b>	constraints_set_mode opt_no_inherit opt_ctas_with_data
 %type <node>	trunc_name_list trunc_name
 %type <exprs>	opt_func_call_args
@@ -4095,10 +4095,10 @@ opt_on_conflict:
 
 opt_arbiter:
 		/* empty */               { $$ = nil }
-	| '(' arbiter_elem_list ')'           { $$ = arbiterAt(arbiterFromExprs($2), $<p>2) } /* items may be expressions, not just names */
+	| '(' arbiter_elem_list ')'           { $$ = arbiterAt(arbiterFromExprs($2), $<p>1) } /* items may be expressions, not just names */
 	| '(' arbiter_elem_list ')' WHERE a_expr
 			{
-				t := arbiterAt(arbiterFromExprs($2), $<p>2)
+				t := arbiterAt(arbiterFromExprs($2), $<p>1)
 				t.Where = $5
 				$$ = t
 			}

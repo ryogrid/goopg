@@ -257,7 +257,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	casts := im.ListCasts(dbOid)
 	castNode := func(c *catalog.Cast) *typeDepNode {
 		return node("cast", c.OID, 0, func() *typeDepNode {
-			return &typeDepNode{kind: "cast", oid: c.OID, classID: pgCastClassOID, desc: castDependencyDesc(ctx, c), cast: c}
+			return &typeDepNode{kind: "cast", oid: c.OID, classID: pgCastClassOID, desc: castDependencyDesc(ctx, c), cast: c, internal: isRangeCast(im, c)}
 		})
 	}
 	arrayNode := func(base *typeDepNode) *typeDepNode {

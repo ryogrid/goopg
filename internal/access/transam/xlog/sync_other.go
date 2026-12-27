@@ -2,7 +2,11 @@
 
 package xlog
 
-import "os"
+import (
+	"os"
+
+	"github.com/goopg/goopg/internal/storage/file"
+)
 
 // dataSync falls back to full fsync(2) on platforms without a
 // portable Go wrapper for fdatasync(2). macOS lacks fdatasync
@@ -13,7 +17,7 @@ import "os"
 // for inode metadata updates that fdatasync would have skipped.
 // See docs/design/0007-0002-fdatasync-commit-path.md.
 func dataSync(f *os.File) error {
-	return f.Sync()
+	return file.Sync(f)
 }
 
 // fullSync backs wal_sync_method=fsync on non-Linux platforms.
@@ -22,5 +26,5 @@ func dataSync(f *os.File) error {
 // identical to dataSync — matching upstream, which also collapses
 // fsync/fdatasync on platforms without a real fdatasync(2).
 func fullSync(f *os.File) error {
-	return f.Sync()
+	return file.Sync(f)
 }

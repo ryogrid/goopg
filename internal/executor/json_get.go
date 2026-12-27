@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // The element at a path of a json or jsonb value (jsonfuncs.c get_worker,
@@ -244,4 +245,31 @@ func evalJSONBFetch(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, 
 		return NullDatum, nil
 	}
 	return jsonGet(base.StringValue(), jsonPathSteps(path), false, x.Pos())
+}
+
+func isJSONArrow(op parser.OpCode) bool {
+	return op == parser.OpJSONGet || op == parser.OpJSONGetText
+}
+
+// jsonbOperand says that the left operand of an arrow is jsonb and not json.
+func jsonbOperand(x *optimizer.BinaryOp) bool {
+	t := optimizer.ExprType(x.Left)
+	return t.Name == "jsonb" && !t.IsArray
+}
+
+// jsonbScalarElement is an arrow without a result for a jsonb operand: a scalar
+// is an array with one element inside (jsonb_array_element).
+func jsonbScalarElement(op parser.OpCode, left, right Datum) Datum {
+	if left.IsNull() || right.Kind != KindInt || right.Int != 0 && right.Int != -1 {
+		return NullDatum
+	}
+	s := left.StringValue()
+	if s == "" || s[0] == '{' || s[0] == '[' {
+		return NullDatum
+	}
+	d, err := jsonGet(s, nil, op == parser.OpJSONGetText, 0)
+	if err != nil {
+		return NullDatum
+	}
+	return d
 }

@@ -45,3 +45,22 @@ func TestCompareISOTimes(t *testing.T) {
 		}
 	}
 }
+
+// TestISOForm changes each byte of both forms to every value.
+func TestISOForm(t *testing.T) {
+	for _, form := range []string{"0000-00-00", "0000-00-00 00:00:00"} {
+		for at := range len(form) {
+			for c := range 256 {
+				b := []byte("1985-06-29 13:59:47"[:len(form)])
+				b[at] = byte(c)
+				want := c == int(form[at])
+				if form[at] == '0' {
+					want = c >= '0' && c <= '9'
+				}
+				if got := hasISOForm(string(b)); got != want {
+					t.Fatalf("hasISOForm(%q) = %v", b, got)
+				}
+			}
+		}
+	}
+}

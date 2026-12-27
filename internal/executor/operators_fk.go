@@ -72,12 +72,12 @@ func multixactUpdaterIsKeyChanging(mxs *multixact.Store, xmax storage.Transactio
 // instead of run immediately. It honours both the constraint's declared
 // DEFERRABLE INITIALLY {DEFERRED|IMMEDIATE} mode and any in-effect
 // SET CONSTRAINTS override on the session (0119-0004).
-func fkCheckDeferred(ctx *Context, fk catalog.ForeignKey) bool {
+func fkCheckDeferred(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKey) bool {
 	if !fk.Deferrable || !ctx.defersChecks() {
 		return false
 	}
 	if sess, ok := ctx.Session.(*BasicSession); ok {
-		return sess.FKConstraintDeferred(fk.Name, fk.InitiallyDeferred)
+		return sess.constraintDeferred(tbl.OID, fk.Name, fk.InitiallyDeferred)
 	}
 	return fk.InitiallyDeferred
 }

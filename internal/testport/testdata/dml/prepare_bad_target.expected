@@ -1,0 +1,101 @@
+-- PREPARE and CREATE FUNCTION refuse a target that cannot be changed.
+create table t (a int); create sequence sq; create view v as select count(*) from t; create materialized view mv as select 1 as a;
+CREATE TABLE
+CREATE SEQUENCE
+CREATE VIEW
+SELECT 1
+prepare p0 as merge into sq using t on true when matched then do nothing;
+ERROR:  cannot execute MERGE on relation "sq"
+DETAIL:  This operation is not supported for sequences.
+prepare p1 as merge into mv using t on true when matched then do nothing;
+ERROR:  cannot execute MERGE on relation "mv"
+DETAIL:  This operation is not supported for materialized views.
+prepare p2 as merge into v using t on true when matched then delete;
+ERROR:  cannot delete from view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable deleting from the view using MERGE, provide an INSTEAD OF DELETE trigger.
+prepare p3 as insert into sq values (1);
+PREPARE
+prepare p4 as update v set count = 1;
+ERROR:  cannot update view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.
+prepare p5 as select x from t;
+ERROR:  column "x" does not exist
+LINE 1: prepare p5 as select x from t;
+                             ^
+prepare p7 as insert into t select 'x'::int;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: prepare p7 as insert into t select 'x'::int;
+                                           ^
+prepare p8 as insert into t values (current_date);
+ERROR:  column "a" is of type integer but expression is of type date
+LINE 1: prepare p8 as insert into t values (current_date);
+                                            ^
+HINT:  You will need to rewrite or cast the expression.
+prepare p9 as select 1/0;
+PREPARE
+prepare p10 as merge into t using t b on true when matched then update set b = 1;
+ERROR:  column "b" of relation "t" does not exist
+LINE 1: ...into t using t b on true when matched then update set b = 1;
+                                                                 ^
+prepare p11 as update t set a = date '2020-01-01';
+ERROR:  column "a" is of type integer but expression is of type date
+LINE 1: prepare p11 as update t set a = date '2020-01-01';
+                                             ^
+HINT:  You will need to rewrite or cast the expression.
+prepare p12 as select t.a = 'a'::text from t;
+ERROR:  operator does not exist: integer = text
+LINE 1: prepare p12 as select t.a = 'a'::text from t;
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+prepare p13 as insert into v values (1);
+ERROR:  cannot insert into view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+execute p0;
+ERROR:  prepared statement "p0" does not exist
+execute p2;
+ERROR:  prepared statement "p2" does not exist
+execute p4;
+ERROR:  prepared statement "p4" does not exist
+execute p9;
+ERROR:  division by zero
+execute p13;
+ERROR:  prepared statement "p13" does not exist
+merge into sq using t on true when matched then do nothing;
+ERROR:  cannot execute MERGE on relation "sq"
+DETAIL:  This operation is not supported for sequences.
+create view v2 as select * from t;
+CREATE VIEW
+create or replace function fm() returns void language sql as 'merge into v using t on true when matched then delete';
+ERROR:  cannot delete from view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable deleting from the view using MERGE, provide an INSTEAD OF DELETE trigger.
+CONTEXT:  SQL function "fm"
+create or replace function fm() returns void language sql as 'merge into mv using t on true when matched then delete';
+ERROR:  cannot execute MERGE on relation "mv"
+DETAIL:  This operation is not supported for materialized views.
+CONTEXT:  SQL function "fm"
+create or replace function fm() returns void language sql as 'insert into v values (1)';
+ERROR:  cannot insert into view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+CONTEXT:  SQL function "fm"
+insert into mv values (1); update mv set a = 1; delete from mv; delete from mv where false;
+ERROR:  cannot change materialized view "mv"
+ERROR:  cannot change materialized view "mv"
+ERROR:  cannot change materialized view "mv"
+ERROR:  cannot change materialized view "mv"
+insert into sq values (1); update sq set last_value = 1; delete from sq;
+ERROR:  cannot change sequence "sq"
+ERROR:  cannot change sequence "sq"
+ERROR:  cannot change sequence "sq"
+prepare q2(int) as insert into v values ($1);
+ERROR:  cannot insert into view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+prepare q3 as insert into v values ($1);
+ERROR:  cannot insert into view "v"
+DETAIL:  Views that return aggregate functions are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.

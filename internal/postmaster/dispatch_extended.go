@@ -398,8 +398,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			ectx.SetCmdCounter(bs.CmdCounter())
 			ectx.SetComboCIDStore(bs.ComboCIDStore())
 		}
-		ectx.PendingEnumValues = connTx.PendingEnumValues
-		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
+		ectx.UncommittedEnums = connTx.UncommittedEnums
 		// Transaction-scoped lock identity: a LOCK TABLE (or a maintenance
 		// lock) taken by an in-block statement must be held for the block,
 		// not for the statement. dispatch.go keeps the same invariant.

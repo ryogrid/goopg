@@ -76,7 +76,7 @@ func resolveViewTarget(v *catalog.Table, cat catalog.Catalog, cmds viewCmds, pos
 			why = "Views that do not select from a single table or view are not automatically updatable."
 		}
 		if why != "" {
-			return nil, viewNotUpdatableError(pos, v, cmds, why)
+			return nil, viewNotUpdatableError(v, cmds, why)
 		}
 		if cmds&viewCmdMerge != 0 {
 			for _, a := range viewActions {
@@ -533,7 +533,7 @@ type dmlTarget struct {
 func planDMLTarget(tbl *catalog.Table, rv parser.RangeVar, cat catalog.Catalog, cmds viewCmds, ps PlannerSettings, pos int, lists ...[]string) (dmlTarget, error) {
 	d := dmlTarget{tbl: tbl, alias: rv.Alias, only: rv.Only}
 	if tbl.IsMatView {
-		return d, &PlanError{Pos: pos, Code: "42809", Message: fmt.Sprintf("cannot change materialized view \"%s\"", tbl.Name)}
+		return d, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot change materialized view \"%s\"", tbl.Name)}
 	}
 	if tbl.View == nil {
 		return d, nil
@@ -761,7 +761,7 @@ func andExpr(pos int, left, right Expr) Expr {
 }
 
 // viewNotUpdatableError is error_view_not_updatable.
-func viewNotUpdatableError(pos int, v *catalog.Table, cmds viewCmds, detail string) *PlanError {
+func viewNotUpdatableError(v *catalog.Table, cmds viewCmds, detail string) *PlanError {
 	for _, a := range viewActions {
 		if cmds&a.cmd == 0 || hasInsteadOf(v, a.cmd) {
 			continue
@@ -770,7 +770,7 @@ func viewNotUpdatableError(pos int, v *catalog.Table, cmds viewCmds, detail stri
 		if cmds&viewCmdMerge != 0 {
 			hint = fmt.Sprintf("To enable %s the view using MERGE, provide an INSTEAD OF %s trigger.", a.ing, a.trig)
 		}
-		return &PlanError{Pos: pos, Code: "55000", Message: fmt.Sprintf("cannot %s view \"%s\"", a.verb, v.Name), Detail: detail, Hint: hint}
+		return &PlanError{Code: "55000", Message: fmt.Sprintf("cannot %s view \"%s\"", a.verb, v.Name), Detail: detail, Hint: hint, analysis: true}
 	}
-	return &PlanError{Pos: pos, Code: "XX000", Message: fmt.Sprintf("view \"%s\" is not updatable", v.Name)}
+	return &PlanError{Code: "XX000", Message: fmt.Sprintf("view \"%s\" is not updatable", v.Name)}
 }

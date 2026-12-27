@@ -141,13 +141,8 @@ type connTxState struct {
 	SeqLastVal  int64
 	SeqLastSet  bool
 	SeqLastName string
-	// PendingEnumValues tracks enum labels added via ALTER TYPE … ADD VALUE
-	// inside the current explicit transaction.  They are "unsafe" until COMMIT.
-	// map[enumTypeName][label]=true.  Cleared on COMMIT/ROLLBACK (End()).
-	PendingEnumValues map[string]map[string]bool
-	// PendingCreatedEnums tracks CREATE TYPE … AS ENUM within the current tx.
-	// map[name(lowercase)]=true.  M0097-0022.
-	PendingCreatedEnums map[string]bool
+	// UncommittedEnums is that of the statements' contexts, for the open block.
+	UncommittedEnums *executor.UncommittedEnums
 	// NonSuperuserRole is the effective role's name when that role is not a
 	// superuser, else empty; every privilege check keys on it. Derived from
 	// LoginUser / SessionUser / ActiveRole by Server.nonSuperuserRole at
@@ -641,11 +636,10 @@ func (c *connTxState) End() {
 	c.failed = false
 	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
-	c.PendingEnumValues = nil
-	c.PendingCreatedEnums = nil
+	c.UncommittedEnums = nil
 	// Restore a pending SET LOCAL ROLE / SET LOCAL SESSION AUTHORIZATION to
 	// its pre-transaction value on both COMMIT and ROLLBACK — see
-	// SnapshotLocalRoleIfNeeded. Mirrors PendingEnumValues et al.: cleared
+	// SnapshotLocalRoleIfNeeded. Mirrors UncommittedEnums et al.: cleared
 	// unconditionally here (not only via EndLocalTransaction) so a stale
 	// snapshot can never leak into the connection's next transaction even on
 	// paths that skip EndLocalTransaction (e.g. connection teardown).
@@ -740,8 +734,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 		AdvisoryID:               c.AdvisoryID,
 		BackendPID:               c.BackendPID,
 		NotifySession:            c.NotifySession,
-		PendingEnumValues:        c.PendingEnumValues,
-		PendingCreatedEnums:      c.PendingCreatedEnums,
+		UncommittedEnums:         c.UncommittedEnums,
 		pendingNotify:            c.pendingNotify,
 	}
 	// Reset the live connection to free/auto-commit, keeping the per-connection
@@ -751,8 +744,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.sess = nil
-	c.PendingEnumValues = nil
-	c.PendingCreatedEnums = nil
+	c.UncommittedEnums = nil
 	c.pendingNotify = nil
 	return p
 }

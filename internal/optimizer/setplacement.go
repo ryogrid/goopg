@@ -41,7 +41,7 @@ func (w *aggWalker) columns(i int, cat catalog.Catalog) *resolveContext {
 	var bindings []rangeBinding
 	var schema Schema
 	for n, r := range sc.rels {
-		bindings = append(bindings, rangeBinding{table: r.Table, alias: r.Alias, offset: len(schema), sourceIdx: int16(n + 1), qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar})
+		bindings = append(bindings, rangeBinding{table: r.Table, alias: r.Alias, offset: len(schema), sourceIdx: int16(n + 1), qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, view: r.NoSystem})
 		schema = append(schema, tableSchemaWithSource(r.Table, int16(n+1))...)
 	}
 	ctx := newResolveContext(bindings, schema, DefaultPlannerSettings())
@@ -56,14 +56,15 @@ func (w *aggWalker) setMisplaced(construct string) error {
 
 func notASet(construct string) string { return "argument of " + construct + " must not return a set" }
 
-// IsSetPlacementError reports that a set-returning function was not allowed at its
-// place, which parse analysis finds though the code is that of a missing feature.
-func IsSetPlacementError(err error) bool {
+// IsAnalysisError reports an error that parse analysis or the rewriter raises though
+// its code is not of class 42: a set-returning function at a place where none is
+// allowed, a target that cannot be changed.
+func IsAnalysisError(err error) bool {
 	var pe *PlanError
-	return errors.As(err, &pe) && pe.Code == "0A000" && slices.ContainsFunc([]string{
+	return errors.As(err, &pe) && (pe.analysis || pe.Code == "0A000" && slices.ContainsFunc([]string{
 		"set-returning functions are not allowed", "set-returning functions must appear",
 		"aggregate function calls cannot contain set-", "window function calls cannot contain set-",
-	}, func(s string) bool { return strings.HasPrefix(pe.Message, s) })
+	}, func(s string) bool { return strings.HasPrefix(pe.Message, s) }))
 }
 
 // boolean is walk for an expression that coerce_to_boolean takes.

@@ -50,6 +50,9 @@ func canonicalDateTimeLiteral(typ, value string, s optimizer.PlannerSettings) (t
 	for _, style := range []string{s.DateStyle, "ISO, MDY"} {
 		c := settings(style)
 		out := dateTimeLiteralText(typ, d, c)
+		if out == value {
+			return out, lit.CachedTime, lit.CacheValid, true
+		}
 		if back, ok := read(out, ctx); ok && back.Int == d.Int && back.Scale == d.Scale && back.TimeSub == d.TimeSub {
 			return out, lit.CachedTime, lit.CacheValid, true
 		}

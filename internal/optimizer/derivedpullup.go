@@ -999,7 +999,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if q, err = expandVirtualBody(q, c.body, bodyCtx.bindings, cat); err != nil {
 				return nil, nil, nil, false
 			}
-			if q, err = foldQualConstants(q, cat); err != nil {
+			if q, err = foldWhere(q, cat); err != nil {
 				return nil, nil, nil, false
 			}
 			lowered, lok := lower(q)

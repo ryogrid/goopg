@@ -72,7 +72,13 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 			root = n
 			continue
 		}
-		root = &SetOp{Left: root, Right: n, All: true, MergeKeys: mergeKeys}
+		link := &SetOp{Left: root, Right: n, All: true, MergeKeys: mergeKeys}
+		if p.ParallelWorkers > 0 {
+			link.ParallelAware = p.ParallelAware
+			link.LeftNonPartial = i == 1 && p.Children[0].ParallelWorkers == 0
+			link.RightNonPartial = p.Children[i].ParallelWorkers == 0
+		}
+		root = link
 	}
 	if so, ok := root.(*SetOp); ok {
 		so.ordered = !p.pwMerge && len(p.Pathkeys) > 0
