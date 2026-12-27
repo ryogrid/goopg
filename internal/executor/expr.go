@@ -13605,6 +13605,20 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt", "tsquery_cmp",
 		"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt", "tsvector_cmp":
 		return evalTextSearchFunc(name, x, slot, ctx)
+	case "pg_stat_get_backend_activity", "pg_stat_get_backend_activity_start", "pg_stat_get_backend_client_addr", "pg_stat_get_backend_client_port",
+		"pg_stat_get_backend_dbid", "pg_stat_get_backend_pid", "pg_stat_get_backend_start", "pg_stat_get_backend_userid", "pg_stat_get_backend_wait_event",
+		"pg_stat_get_backend_wait_event_type", "pg_stat_get_backend_xact_start", "pg_xact_commit_timestamp":
+		args := make([]Datum, len(x.Args))
+		for i, a := range x.Args {
+			var err error
+			if args[i], err = evalExprSlot(a, slot, ctx); err != nil {
+				return NullDatum, err
+			}
+		}
+		if name == "pg_xact_commit_timestamp" {
+			return pgXactCommitTimestamp(ctx, args)
+		}
+		return statGetBackend(ctx, name, args)
 
 	case "macaddr8_set7bit":
 		// macaddr8_set7bit(macaddr8) → macaddr8 (mac8.c:499-521): sets the
@@ -13865,9 +13879,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
-	case "pg_sequence_parameters":
-		// SRF returning sequence parameters — stub returns NULL.
-		return NullDatum, nil
 	case "pg_sequence_last_value":
 		// pg_sequence_last_value(regclass) → int8 (sequence.c): last_value
 		// when is_called, else NULL. NULL as well for another session's

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -56,7 +57,7 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		return err
 	case r.Language == "internal":
 		var rows []Row
-		rows, err = builtinSRFRows(ctx, r.Name, args)
+		rows, err = builtinSRFRows(ctx, cmp.Or(r.Body, r.Name), args)
 		if len(rows) == 0 && !r.ReturnsSet {
 			rows = []Row{make(Row, len(o.plan.Output()))}
 		}

@@ -400,6 +400,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.notify != nil {
 		ectx.NotifyQueueUsage = s.notify.QueueUsage
 	}
+	if s.notify != nil && connTx != nil {
+		ectx.ListeningChannels = func() []string { return s.notify.Channels(connTx.NotifySession) }
+	}
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
 		ectx.XactCallbacks = connTx.XactCallbacks

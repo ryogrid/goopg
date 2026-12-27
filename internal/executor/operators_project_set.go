@@ -13,6 +13,7 @@ package executor
 // row and zips multiple SRFs together (parallel expansion with NULL padding).
 
 import (
+	"cmp"
 	"math"
 	"strings"
 
@@ -296,7 +297,7 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 		if usc.Routine.OID == 0 && optimizer.IsPopulateRecordFunc(usc.Routine.Name) {
 			vals, srfErr = populateRecordValues(ctx, usc.Routine.Name, usc.Args[0], args)
 		} else if strings.EqualFold(usc.Routine.Language, "internal") {
-			vals, srfErr = builtinSRFSetofValues(usc.Routine.Name, args, ctx)
+			vals, srfErr = builtinSRFSetofValues(cmp.Or(usc.Routine.Body, usc.Routine.Name), args, ctx)
 		} else if strings.EqualFold(usc.Routine.Language, "c") {
 			var rows []Row
 			rows, srfErr = evalCFunctionSetof(usc.Routine, args, ctx)

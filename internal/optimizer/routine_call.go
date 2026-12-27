@@ -52,6 +52,11 @@ func bindTableFunc(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, 
 		}
 	}
 	bound, err := bindRoutineCall(cat, rc, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) })
+	if bound == nil && err == nil && len(args) == 1 && !variadic && (schema == "" || schema == "pg_catalog") && strings.EqualFold(name, "unnest") {
+		if arg, err := resolveExpr(args[0], ctx); err == nil && isTSVector(arg) { // an error is reported by the planning of the call
+			return &boundCall{routine: catalog.BuiltinSRFRoutine("tsvector_unnest"), args: []Expr{arg}}, nil
+		}
+	}
 	if err != nil || !IsPopulateRecordFunc(name) || bound != nil && bound.builtinArgs == nil || schema != "" && schema != "pg_catalog" {
 		return bound, err
 	}
@@ -59,6 +64,11 @@ func bindTableFunc(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, 
 		args = bound.builtinArgs
 	}
 	return bindPopulateRecord(cat, tf, name, args, ctx)
+}
+
+func isTSVector(e Expr) bool {
+	t := exprType(e)
+	return t.Name == "tsvector" && !t.IsArray
 }
 
 // planUserTableFunc plans a call of a user's function in FROM.
@@ -128,7 +138,7 @@ func rangeFunction(cat catalog.Catalog, schema string, tf *parser.TableFuncRef) 
 		}
 	}
 	bound, err := bindTableFunc(cat, schema, tf, tf.Name, tf.Args, tf.ArgNames, tf.Variadic, nil)
-	if err != nil && beside != nil {
+	if (err != nil || bound == nil) && beside != nil {
 		bound, err = bindTableFunc(cat, schema, tf, tf.Name, tf.Args, tf.ArgNames, tf.Variadic, beside)
 	}
 	if err == nil {

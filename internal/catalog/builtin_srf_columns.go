@@ -50,6 +50,11 @@ func (s BuiltinSRFColumns) Columns(alias string, colAliases []string) []Column {
 	return cols
 }
 
+func init() {
+	// unnest(tsvector), under its prosrc: the name is that of the function of arrays too.
+	builtinSRFColumns["tsvector_unnest"] = BuiltinSRFColumns{Names: []string{"lexeme", "positions", "weights"}, Types: []string{"text", "int2[]", "text[]"}, Rows: "10"}
+}
+
 var builtinSRFRoutines sync.Map // name -> *Routine
 
 // BuiltinSRFRoutine is the pg_proc row of a built-in table function, or nil. It has
@@ -78,6 +83,9 @@ func BuiltinSRFRoutine(name string) *Routine {
 		r.ArgNames = append(r.ArgNames, n)
 		r.ArgModes = append(r.ArgModes, "o")
 		r.ArgTypes = append(r.ArgTypes, s.ColumnType(i))
+	}
+	if name == "tsvector_unnest" {
+		r.Name, r.Body = "unnest", name
 	}
 	if len(s.Types) == 1 {
 		r.ReturnType = s.ColumnType(0)

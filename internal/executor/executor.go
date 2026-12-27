@@ -79,8 +79,6 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return maybeInstrument(p, newPgGetSequenceDataOp(p), scope), nil
 	case *optimizer.PgWalSummaryContents:
 		return maybeInstrument(p, newPgWalSummaryContentsOp(p), scope), nil
-	case *optimizer.PgSequenceParameters:
-		return maybeInstrument(p, newPgSequenceParametersOp(p), scope), nil
 	case *optimizer.TSTokenType:
 		return maybeInstrument(p, newTSTokenTypeOp(p), scope), nil
 	case *optimizer.VerifyHeapam:

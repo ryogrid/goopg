@@ -106,6 +106,22 @@ func (s *scope) joinSiblings() {
 	}
 }
 
+// InlineExpandArray replaces information_schema._pg_expandarray by its body, as
+// inline_set_returning_function does: unnest($1) WITH ORDINALITY with the names x and n.
+func InlineExpandArray(rv parser.RangeVar) parser.RangeVar {
+	tf := rv.TableFunc
+	if tf == nil || rv.Schema != "information_schema" || tf.Name != "_pg_expandarray" || len(tf.Args) != 1 || tf.WithOrdinality || len(tf.ColDefs) > 0 || len(rv.Columns) > 2 {
+		return rv
+	}
+	cp := *tf
+	cp.Name, cp.WithOrdinality = "unnest", true
+	if rv.Schema, rv.TableFunc = "pg_catalog", &cp; rv.Alias == "" {
+		rv.Alias = tf.Name
+	}
+	rv.Columns = append(append([]string(nil), rv.Columns...), []string{"x", "n"}[len(rv.Columns):]...)
+	return rv
+}
+
 // LateralCatalog tells RangeFunction which relations the arguments of the function can
 // name: they decide what a polymorphic function returns.
 type LateralCatalog struct {
@@ -158,6 +174,7 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		}
 		tbl, err = synthesizeSubqueryTable(ctx.cat, rv, beside)
 	default:
+		rv = InlineExpandArray(rv)
 		beside.joinSiblings()
 		if err := checkFunctionItem(rv.TableFunc, beside); err != nil {
 			return nil, err

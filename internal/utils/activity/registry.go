@@ -372,7 +372,14 @@ func (r *ActivityRegistry) UpdateState(procNum int32, state, query string) {
 	now := runtimeshim.Nanotime()
 	r.slots[procNum].stateChange.Store(now)
 	if state != "" {
-		c.State.Store(uint32(parseBackendState(state)))
+		bs := parseBackendState(state)
+		c.State.Store(uint32(bs))
+		// A statement outside of a block has its own transaction.
+		if bs == bsIdle {
+			c.XactStart.Store(0)
+		} else if bs == bsActive && query != "" && c.BackendType != "walsender" {
+			c.XactStart.CompareAndSwap(0, now)
+		}
 	}
 	if query != "" {
 		c.Query.Store(&query)

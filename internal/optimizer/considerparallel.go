@@ -295,7 +295,7 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 			return false
 		}
 	case *PgInputErrorInfo, *PgGetPublicationTables, *PgGetSequenceData, *PgWalSummaryContents,
-		*PgSequenceParameters, *PgAvailableWalSummaries, *PgGetCatalogForeignKeys,
+		*PgAvailableWalSummaries, *PgGetCatalogForeignKeys,
 		*PgPartitionTree, *PgOptionsToTable:
 		// Catalog SRFs backed by the same leader-only callbacks a worker
 		// context nils (the hazard tableIsUnsafeForParallel refuses for

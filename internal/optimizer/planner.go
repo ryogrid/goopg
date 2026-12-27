@@ -8217,6 +8217,10 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, &PlanError{Pos: fc.Pos(), Code: "42883",
 					Message: "unnest requires exactly 1 argument"}
 			}
+			if arg, err := resolve(fc.Args[0]); err == nil && isTSVector(arg) {
+				userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: []Expr{arg}, routine: catalog.BuiltinSRFRoutine("tsvector_unnest")})
+				continue
+			}
 			unnests = append(unnests, unnestEntry{colIdx: i, pos: fc.Pos(), arrExpr: fc.Args[0], castType: srfCastType})
 			continue
 		}
@@ -8314,8 +8318,8 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			return r
 		case r == nil && IsPopulateRecordFunc(fc.Name) && strings.HasSuffix(strings.ToLower(fc.Name), "set"):
 			return populateRecordRoutine(fc.Name, fc.Args)
-		case r == nil && IsBuiltinSRF(fc.Name):
-			return catalog.BuiltinSRFRoutine(fc.Name)
+		case r == nil && (IsBuiltinSRF(fc.Name) || strings.EqualFold(fc.Name, "unnest") && len(fc.Args) == 1 && isTSVector(fc.Args[0])):
+			return builtinCallRoutine(fc)
 		}
 		return nil
 	}
@@ -8748,6 +8752,7 @@ func userRoutineColumnSchema(cat catalog.Catalog, r *catalog.Routine, alias stri
 // Currently only generate_series(start, stop[, step]) and pg_input_error_info(value, type)
 // are supported.
 func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
+	rv = analyzer.InlineExpandArray(rv)
 	tf := rv.TableFunc
 	if userCasts(cat) != nil && len(tf.RowsFuncs) == 0 {
 		ctx := &resolveContext{cat: cat}
@@ -8831,9 +8836,6 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	}
 	if strings.EqualFold(tf.Name, "pg_wal_summary_contents") {
 		return planPgWalSummaryContents(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
-	}
-	if strings.EqualFold(tf.Name, "pg_sequence_parameters") {
-		return planPgSequenceParameters(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "ts_token_type") {
 		return planTSTokenType(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
@@ -9826,51 +9828,6 @@ func planPgWalSummaryContents(rv parser.RangeVar, cat catalog.Catalog, sourceIdx
 	}
 	tbl := &catalog.Table{Name: alias, Columns: cols}
 	node := &PgWalSummaryContents{pos: tf.Pos(), Args: args, schema: schema}
-	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
-	return node, b, nil
-}
-
-// planPgSequenceParameters translates a table-function reference to
-// pg_sequence_parameters(regclass) into a PgSequenceParameters plan node.
-// Takes a single, plain (non-lateral) regclass argument. PG oracle:
-// postgres/src/backend/commands/sequence.c:1740 pg_sequence_parameters;
-// pg_proc.dat:3426-3431. M0134-0069.
-func planPgSequenceParameters(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
-	tf := rv.TableFunc
-	ctx := lateralCtx
-	if ctx == nil {
-		ctx = &resolveContext{cat: cat}
-	}
-	if len(tf.Args) != 1 {
-		return nil, rangeBinding{}, &PlanError{
-			Code:    "42883",
-			Message: fmt.Sprintf("function pg_sequence_parameters(%d args) does not exist", len(tf.Args))}
-	}
-	arg, err := resolveExpr(tf.Args[0], ctx)
-	if err != nil {
-		return nil, rangeBinding{}, err
-	}
-	alias := rv.Alias
-	if alias == "" {
-		alias = "pg_sequence_parameters"
-	}
-	colNames := []string{"start_value", "minimum_value", "maximum_value", "increment", "cycle_option", "cache_size", "data_type"}
-	if len(rv.Columns) > 0 {
-		for i := range colNames {
-			if i < len(rv.Columns) {
-				colNames[i] = rv.Columns[i]
-			}
-		}
-	}
-	colTypes := []string{"int8", "int8", "int8", "int8", "bool", "int8", "oid"}
-	schema := make(Schema, len(colNames))
-	cols := make([]catalog.Column, len(colNames))
-	for i := range colNames {
-		schema[i] = SchemaColumn{Name: colNames[i], Type: catalog.Type{Name: colTypes[i]}, SourceTableIdx: sourceIdx}
-		cols[i] = catalog.Column{Name: colNames[i], Type: catalog.Type{Name: colTypes[i]}, Ordinal: i}
-	}
-	tbl := &catalog.Table{Name: alias, Columns: cols}
-	node := &PgSequenceParameters{pos: tf.Pos(), Arg: arg, schema: schema}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	return node, b, nil
 }
@@ -19018,6 +18975,9 @@ func exprType(e Expr) catalog.Type {
 			// Strip ALL [] suffixes to handle 2D arrays (e.g. int[][] → int). M0097-0125.
 			if x.ResultType != "" { // of a multirange
 				return catalog.Type{Name: x.ResultType}
+			}
+			if len(x.Args) == 1 && isTSVector(x.Args[0]) {
+				return catalog.Type{Name: "record"}
 			}
 			if len(x.Args) == 1 {
 				return unnestElemType(x.Args[0])

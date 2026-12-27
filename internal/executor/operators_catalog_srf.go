@@ -35,6 +35,7 @@ var viewFunctions = map[string]string{
 	"pg_stat_get_io":                    "pg_stat_io",
 	"pg_stat_get_slru":                  "pg_stat_slru",
 	"pg_stat_get_wal":                   "pg_stat_wal",
+	"pg_stat_get_wal_senders":           "pg_stat_replication",
 }
 
 // queryFunctions are written as queries, with the literals of the arguments for %s.
@@ -44,6 +45,17 @@ var queryFunctions = map[string]string{
 	"pg_get_replication_slots": `select slot_name, plugin, slot_type, datoid, temporary, active, active_pid, xmin, catalog_xmin, restart_lsn,
 		confirmed_flush_lsn, wal_status, safe_wal_size, two_phase, two_phase_at, inactive_since, conflicting, invalidation_reason,
 		failover, synced from pg_catalog.pg_replication_slots`,
+	// One row in any case.
+	"pg_stat_get_wal_receiver": `select r.* from (select 1) o left join pg_catalog.pg_stat_wal_receiver r on true`,
+	"pg_stat_get_replication_slot": `select %[1]s::text, coalesce(spill_txns, 0), coalesce(spill_count, 0), coalesce(spill_bytes, 0), coalesce(stream_txns, 0),
+		coalesce(stream_count, 0), coalesce(stream_bytes, 0), coalesce(total_txns, 0), coalesce(total_bytes, 0), stats_reset
+		from (select 1) o left join pg_catalog.pg_stat_replication_slots s on s.slot_name = %[1]s`,
+	"pg_stat_get_subscription_stats": `select %[1]s::oid, coalesce(apply_error_count, 0), coalesce(sync_error_count, 0), coalesce(confl_insert_exists, 0),
+		coalesce(confl_update_origin_differs, 0), coalesce(confl_update_exists, 0), coalesce(confl_update_missing, 0), coalesce(confl_delete_origin_differs, 0),
+		coalesce(confl_delete_missing, 0), coalesce(confl_multiple_unique_conflicts, 0), stats_reset
+		from (select 1) o left join pg_catalog.pg_stat_subscription_stats s on s.subid = %[1]s::oid`,
+	"pg_stat_get_subscription": `select subid, relid, pid, leader_pid, received_lsn, last_msg_send_time, last_msg_receipt_time, latest_end_lsn, latest_end_time,
+		worker_type from pg_catalog.pg_stat_subscription where pid is not null and (%[1]s::oid is null or subid = %[1]s::oid)`,
 	// system_functions.sql
 	"ts_debug": `select tt.alias, tt.description, parse.token,
 		array(select m.mapdict::regdictionary from pg_catalog.pg_ts_config_map m
@@ -67,15 +79,17 @@ func init() {
 		builtinSRFFuncs[name] = func(ctx *Context, args []Datum) ([]Row, error) {
 			literals := make([]any, len(args))
 			for i, a := range args {
-				literals[i] = pgQuoteLiteral(a.StringValue())
-			}
-			if name == "ts_debug" {
-				if len(args) == 1 {
-					literals = []any{"get_current_ts_config()", literals[0]}
+				if literals[i] = "null"; !a.IsNull() {
+					literals[i] = pgQuoteLiteral(plainText(a))
 				}
-				return internalCatalogQuery(ctx, fmt.Sprintf(sql, literals...))
 			}
-			return internalCatalogQuery(ctx, sql)
+			if name == "ts_debug" && len(args) == 1 {
+				literals = []any{"get_current_ts_config()", literals[0]}
+			}
+			if len(args) == 0 {
+				return internalCatalogQuery(ctx, sql)
+			}
+			return internalCatalogQuery(ctx, fmt.Sprintf(sql, literals...))
 		}
 	}
 	builtinSRFFuncs["aclexplode"] = aclexplode
