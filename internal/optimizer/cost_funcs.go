@@ -120,6 +120,7 @@ type costParams struct {
 	// this conversion once P5-04 landed real GatherMerge paths. `cost_gather`
 	// has no flag upstream, so there is no enableGather beside it.
 	enableGatherMerge bool
+	enableHashAgg     bool
 	// enableParallelAppend is enable_parallel_append.
 	enableParallelAppend bool
 	geqo            bool
@@ -179,6 +180,7 @@ func defaultCostParams() costParams {
 		enableBitmapScan: true,
 		enableTidScan:    true,
 		enableGatherMerge: true,
+		enableHashAgg:     true,
 
 		enableParallelAppend: true,
 		enableMemoize:   true,

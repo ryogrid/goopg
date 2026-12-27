@@ -401,7 +401,7 @@ func addFinalGroupingPaths(grouped, partial *RelOptInfo, agg *Aggregate, cp cost
 		serial, final := *agg, *agg
 		final.Mode, final.PartialEmit, final.PartialSource = AggModeFinal, true, &serial
 		final.InputTarget, final.InputTargetKnown = nil, false
-		width := aggInputPGWidth(agg.Child, agg)
+		width := partialGroupPGWidth(agg.Child, agg)
 		addPath(grouped, &Path{Kind: PathAgg, AggStrategy: strategy, Agg: &final, Rel: grouped, Rows: grouped.Rows,
 			Cost: costAggClause(cp, strategy, in.Rows, in.Cost.Startup, in.Cost.Total, len(agg.GroupExprs), grouped.Rows,
 				len(agg.Aggs), width, aggClauseCosts(cp, agg, aggSplitFinalDeserial)),

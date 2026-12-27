@@ -506,13 +506,20 @@ data directories of older versions (P14-22 and the like come last).
   that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
   Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
 - [ ] P17-187 There is no index-only scan with equalities and a range on the next column (`a = 5 AND id > 1` with an index on (a, id)):
-  a bitmap or index scan is taken. For the partitions of a parameterized Append there is none of a partial index
-- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns: the width of a scan counts all columns; a Result that returns nothing has rows=1
-  (0 in PostgreSQL); a Function Scan has no alias; no Batches of Partial and Finalize HashAggregate and of grouping sets; costs of
-  array_agg and `SELECT DISTINCT *`; `::text[]` of an InitPlan's varchar[] value; `Sort Key: a COLLATE "C"`; a CTE that only a
-  subquery reads is missing if the condition is false; the outer condition of a lateral left join is a Filter of the Subquery
-  Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL; the rescan of a function scan
-- [ ] P17-186 Parallel grouping with `enable_sort = off` and a small `work_mem` takes a disabled Sort, not a Partial HashAggregate
+  another index, a bitmap or an index scan is taken. IndexOnlyScan could carry it as Keys with LowKey and HighKey, as a bitmap index scan
+  does. First the index-only scan must become lazy: it reads its whole range when it is opened, so `ORDER BY id LIMIT 20` would lose
+  the early stop that the index scan has. For the partitions of a parameterized Append there is none of a partial index
+- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan counts all columns; a Result
+  that returns nothing has rows=1 (0 in PostgreSQL); no Batches of a HashAggregate with grouping sets; `::text[]` of an InitPlan's
+  varchar[] value; a CTE that only a subquery reads is missing if the condition is false; the outer condition of a lateral left join
+  is a Filter of the Subquery Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL
+- [x] P17-186 (done) Parallel grouping with `enable_sort = off` took a disabled Sort, not a Partial HashAggregate: the arms of the split did not
+  count disabled nodes. The hash table of the partial step was priced with the width of all columns, that of the final step with the input's
+  width and not that of the partial groups, so with a small `work_mem` the split looked too expensive. Test: script
+  tables/parallel_grouping_disabled. Left: no Sort above a Gather for the final step (`enable_gathermerge = off`), no hashed partial
+  step for DISTINCT and GROUP BY without aggregates
+- [ ] P17-188 `SET work_mem` in a message with several statements holds for the planner at once, for the memory limits of the executor only
+  from the next message on
 - [x] P18-131 (done, test: script types/collate_clause) `ORDER BY 1 COLLATE "C"` sorted by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
 - [ ] P18-132 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
   operating system (`en_US.utf8`) do not exist
