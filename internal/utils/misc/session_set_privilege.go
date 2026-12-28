@@ -40,7 +40,7 @@ func (s *SessionRegistry) CheckSetPrivilege(name string) error {
 	if mapped, ok := mapOldGUCNames[lname]; ok {
 		lname = mapped
 	}
-	v, ok := s.global.Get(lname)
+	v, ok := s.tables.get(lname)
 	if !ok {
 		v, ok = s.lookupModuleVar(lname)
 	}

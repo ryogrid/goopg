@@ -491,16 +491,16 @@ func TestCheckpointerSetInterval(t *testing.T) {
 	defer w.Close()
 	flusher := &fakeFlusher{flushSignalChan: make(chan struct{}, 1)}
 	cp := NewCheckpointer(flusher, w, CheckpointerConfig{})
-	if cp.cfg.Interval != 10*time.Second {
-		t.Fatalf("default Interval=%v want 10s", cp.cfg.Interval)
+	if cp.interval() != 10*time.Second {
+		t.Fatalf("default Interval=%v want 10s", cp.interval())
 	}
 	cp.SetInterval(5 * time.Minute)
-	if cp.cfg.Interval != 5*time.Minute {
-		t.Fatalf("after SetInterval(5m): Interval=%v", cp.cfg.Interval)
+	if cp.interval() != 5*time.Minute {
+		t.Fatalf("after SetInterval(5m): Interval=%v", cp.interval())
 	}
 	// Non-positive values are ignored (defensive).
 	cp.SetInterval(0)
-	if cp.cfg.Interval != 5*time.Minute {
+	if cp.interval() != 5*time.Minute {
 		t.Fatalf("SetInterval(0) clobbered the existing value")
 	}
 }

@@ -254,7 +254,7 @@ func PGSettingShortDesc(name string) string {
 	if m, ok := pgSettingsMeta[lname]; ok {
 		return m.ShortDesc
 	}
-	if mv, ok := builtinRegistry().moduleVars[lname]; ok {
+	if mv, ok := builtinRegistry().tables.Load().moduleVars[lname]; ok {
 		return mv.v.ShortDesc
 	}
 	return customSettingShortDescs[lname]
