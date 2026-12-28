@@ -457,6 +457,9 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 // found.
 func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
+	if err := refuseCatalogChange(m.tbl); err != nil {
+		return false, err
+	}
 	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
@@ -942,6 +945,9 @@ func (o *updateOp) updateLocal() error {
 // deleteRow deletes the row at ptr, whose version row the scan found.
 func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
+	if err := refuseCatalogChange(m.tbl); err != nil {
+		return false, err
+	}
 	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
