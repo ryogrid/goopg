@@ -839,6 +839,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [x] P17-12 Partitionwise aggregation, full and partial (§9)
 - [x] P17-200 (done) Wrong rows: a correlated sublink that calls a function (SQL that is not inlined, or PL/pgSQL) went on with the outer value that a sublink of the function had set. Test: tables/function_sublink_params
+- [x] P17-224 (done) TestInsertFillsMissingColumnDefaultCurrentTimestamp failed on a busy machine: it took its lower bound after the start of the transaction, which is the value of current_timestamp
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
