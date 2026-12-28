@@ -440,7 +440,7 @@ type Options struct {
 	// (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) is rejected
 	// before any filesystem work, with initdb's exact "is not a valid server
 	// encoding name" wording. When empty, the default is UTF8 (goopg's locale
-	// is fixed at C/UTF8 pending the --locale option family). The chosen
+	// does not decide it). The chosen
 	// encoding ID is written into pg_database.encoding.
 	Encoding string
 
@@ -457,9 +457,8 @@ type Options struct {
 	// Locale and the LC* fields mirror initdb's --locale and the per-category
 	// --lc-collate/--lc-ctype/--lc-messages/--lc-monetary/--lc-numeric/--lc-time
 	// (initdb.c setlocales). Locale supplies the default for any unset
-	// category; each unset category ultimately falls back to "C" (goopg's
-	// fixed locale — the running engine does not vary collation, so these are
-	// recorded on disk for PG-compat only). For a non-libc provider, --locale
+	// category; each unset category ultimately falls back to "C". SetLocales
+	// fills in those of the environment. For a non-libc provider, --locale
 	// also supplies the per-database collation (datlocale) when no
 	// provider-specific locale is given.
 	Locale     string

@@ -106,15 +106,10 @@ var icuUnsupportedEncodings = map[string]bool{
 //   - from a template other than template0 the provider must match the
 //     template's (22023, with createdb's hint).
 //
-// Every goopg database uses libc with no datlocale (pg_database's
-// datlocprovider 'c'), so the template's provider is libc and its locale
-// absent. provider is createDatabaseLocaleProvider's result; encoding the
-// resolved database encoding name. M0095-0004m2.
-func checkCreateDatabaseLocale(sql, templateName string, provider byte, encoding string) error {
-	const srcProvider = byte('c')
-	// Every goopg database's pg_database row carries datcollate = datctype =
-	// "C" (catalog.go pg_database rows), so that is the template's setting.
-	const srcCollate, srcCtype = "C", "C"
+// It returns the locale of the new database. provider is createDatabaseLocaleProvider's
+// result; encoding the resolved database encoding name. M0095-0004m2.
+func checkCreateDatabaseLocale(sql, templateName string, template catalog.DatabaseLocale, provider byte, encoding string) (l catalog.DatabaseLocale, err error) {
+	srcProvider, srcCollate, srcCtype := template.Provider, template.Collate, template.Ctype
 	dblocale, haveLocale := createDatabaseOptionRaw(sql, createDatabaseLocaleRe)
 	_, haveBuiltin := createDatabaseOptionRaw(sql, createDatabaseBuiltinLocaleRe)
 	if v, ok := createDatabaseOptionRaw(sql, createDatabaseBuiltinLocaleRe); ok {
@@ -128,7 +123,9 @@ func checkCreateDatabaseLocale(sql, templateName string, provider byte, encoding
 	if provider == 0 {
 		provider = srcProvider
 	}
-	// The template's libc database has no datlocale to inherit.
+	if !haveLocale && provider == srcProvider && template.Locale != "" {
+		dblocale, haveLocale = template.Locale, true
+	}
 
 	// LC_COLLATE / LC_CTYPE: LOCALE sets both, the explicit options override
 	// it, and an unset one is the template's. M0095-0004m4.
@@ -142,72 +139,75 @@ func checkCreateDatabaseLocale(sql, templateName string, provider byte, encoding
 	if v, ok := createDatabaseOptionRaw(sql, createDatabaseLCCtypeRe); ok {
 		dbctype = v
 	}
-	var err error
 	if dbcollate, err = checkCreateDatabaseLCName("LC_COLLATE", dbcollate, provider); err != nil {
-		return err
+		return l, err
 	}
 	if dbctype, err = checkCreateDatabaseLCName("LC_CTYPE", dbctype, provider); err != nil {
-		return err
+		return l, err
 	}
 	if err := checkEncodingLocaleMatches(encoding, dbcollate, dbctype); err != nil {
-		return err
+		return l, err
 	}
 
 	if provider != 'b' && haveBuiltin {
-		return &databaseDDLError{code: errcodes.InvalidObjectDefinition,
+		return l, &databaseDDLError{code: errcodes.InvalidObjectDefinition,
 			msg: "BUILTIN_LOCALE cannot be specified unless locale provider is builtin"}
 	}
 	if provider != 'i' {
 		if haveICULocale {
-			return &databaseDDLError{code: errcodes.InvalidObjectDefinition,
+			return l, &databaseDDLError{code: errcodes.InvalidObjectDefinition,
 				msg: "ICU locale cannot be specified unless locale provider is ICU"}
 		}
 		if haveICURules {
-			return &databaseDDLError{code: errcodes.InvalidObjectDefinition,
+			return l, &databaseDDLError{code: errcodes.InvalidObjectDefinition,
 				msg: "ICU rules cannot be specified unless locale provider is ICU"}
 		}
 	}
 	switch provider {
 	case 'b':
 		if !haveLocale {
-			return &databaseDDLError{code: errcodes.InvalidParameterValue,
+			return l, &databaseDDLError{code: errcodes.InvalidParameterValue,
 				msg: "LOCALE or BUILTIN_LOCALE must be specified"}
 		}
 		if err := builtinValidateLocale(encoding, dblocale); err != nil {
-			return err
+			return l, err
 		}
 	case 'i':
 		if icuUnsupportedEncodings[strings.ToUpper(encoding)] {
-			return &databaseDDLError{code: errcodes.InvalidParameterValue,
+			return l, &databaseDDLError{code: errcodes.InvalidParameterValue,
 				msg: fmt.Sprintf("encoding %q is not supported with ICU provider", encoding)}
 		}
 		if !haveLocale {
-			return &databaseDDLError{code: errcodes.InvalidParameterValue,
+			return l, &databaseDDLError{code: errcodes.InvalidParameterValue,
 				msg: "LOCALE or ICU_LOCALE must be specified"}
 		}
 		// icu_language_tag in a build without ICU.
-		return &databaseDDLError{code: errcodes.FeatureNotSupported,
+		return l, &databaseDDLError{code: errcodes.FeatureNotSupported,
 			msg: "ICU is not supported in this build"}
 	}
 	if templateName != "template0" && dbcollate != srcCollate {
-		return &databaseDDLError{code: errcodes.InvalidParameterValue,
+		return l, &databaseDDLError{code: errcodes.InvalidParameterValue,
 			msg: fmt.Sprintf("new collation (%s) is incompatible with the collation of the template database (%s)",
 				dbcollate, srcCollate),
 			hint: "Use the same collation as in the template database, or use template0 as template."}
 	}
 	if templateName != "template0" && dbctype != srcCtype {
-		return &databaseDDLError{code: errcodes.InvalidParameterValue,
+		return l, &databaseDDLError{code: errcodes.InvalidParameterValue,
 			msg: fmt.Sprintf("new LC_CTYPE (%s) is incompatible with the LC_CTYPE of the template database (%s)",
 				dbctype, srcCtype),
 			hint: "Use the same LC_CTYPE as in the template database, or use template0 as template."}
 	}
 	if templateName != "template0" && provider != srcProvider {
-		return &databaseDDLError{code: errcodes.InvalidParameterValue,
+		return l, &databaseDDLError{code: errcodes.InvalidParameterValue,
 			msg: fmt.Sprintf("new locale provider (%s) does not match locale provider of the template database (%s)",
 				collProviderName(provider), collProviderName(srcProvider)),
 			hint: "Use the same locale provider as in the template database, or use template0 as template."}
 	}
-	return nil
+	l = catalog.DatabaseLocale{Provider: provider, Collate: dbcollate, Ctype: dbctype}
+	if provider != 'c' {
+		l.Locale = strings.Replace(dblocale, "C.UTF8", "C.UTF-8", 1)
+	}
+	return l, nil
 }
 
 // builtinValidateLocale is pg_locale.c builtin_validate_locale: the builtin

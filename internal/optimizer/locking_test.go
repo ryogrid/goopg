@@ -124,9 +124,6 @@ func TestPlanSkipLockedLiftsLimitAboveLockRows(t *testing.T) {
 	if !ok {
 		t.Fatalf("Limit.Child = %T, want *LockRows", lim.Child)
 	}
-	if lr.LimitCount == nil {
-		t.Errorf("LockRows.LimitCount = nil, want the lifted LIMIT expression for drain capping")
-	}
 	if lr.Locks[0].WaitPolicy != LockWaitSkipLocked {
 		t.Errorf("WaitPolicy = %v, want LockWaitSkipLocked", lr.Locks[0].WaitPolicy)
 	}

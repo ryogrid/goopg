@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"crypto/md5"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
@@ -844,7 +843,13 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			// bits 8 and 16.
 			result, err = evalConcat(left, right, x.Pos(), ctx, mode)
 		} else {
+			if x.Op == parser.OpBitShiftLeft || x.Op == parser.OpBitShiftRight {
+				narrowShift(x.Op, overflowCodeForType(x.ResultType), &right)
+			}
 			result, err = evalBinaryCollated(x.Op, left, right, x.Pos(), ctx, x.Collation)
+			if x.Op == parser.OpBitShiftLeft && result.Kind == KindInt {
+				truncateShift(overflowCodeForType(x.ResultType), &result)
+			}
 		}
 		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
 			result = jsonbScalarElement(x.Op, left, right)
@@ -1552,9 +1557,9 @@ func evalBinaryCollated(op parser.OpCode, left, right Datum, pos int, ctx *Conte
 		case parser.OpBitXor:
 			return Datum{Kind: KindInt, Int: left.Int ^ right.Int}, nil
 		case parser.OpBitShiftLeft:
-			return Datum{Kind: KindInt, Int: left.Int << uint(right.Int)}, nil
+			return Datum{Kind: KindInt, Int: left.Int << (uint64(right.Int) & 63)}, nil
 		case parser.OpBitShiftRight:
-			return Datum{Kind: KindInt, Int: left.Int >> uint(right.Int)}, nil
+			return Datum{Kind: KindInt, Int: left.Int >> (uint64(right.Int) & 63)}, nil
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: "unknown bitwise operator"}
 	case parser.OpEq, parser.OpLt, parser.OpGt, parser.OpLe, parser.OpGe, parser.OpNe:
@@ -5367,6 +5372,10 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		case "float4", "real":
 			if !isFloat4Source { // dtof
+				// From the double, not from its shortest text, which can lie beside a tie.
+				if f, ok := datumToFloat64(d); ok && (float32(f) != 0 || f == 0) && (!math.IsInf(float64(float32(f)), 0) || math.IsInf(f, 0)) {
+					return floatTextDatum(PGFloatOut(float64(float32(f)), 32)), nil
+				}
 				out, err := evalCast(d, targetType, pos, ctx)
 				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
 					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
@@ -7250,12 +7259,7 @@ func sizePrettyBig(s string) string {
 				curInt.Quo(curInt, big.NewInt(2))
 				return fmt.Sprintf("%s %s", curInt.String(), u.name)
 			}
-			// bytes: display exact value (preserve fractional part like PG).
-			if cur.IsInt() {
-				return fmt.Sprintf("%s %s", cur.Num().String(), u.name)
-			}
-			f, _ := strconv.ParseFloat(cur.FloatString(20), 64)
-			return fmt.Sprintf("%g %s", f, u.name)
+			return s + " " + u.name // with its scale
 		}
 		next := szUnits[i+1]
 		bits := uint(next.unitbits - u.unitbits)
@@ -8105,6 +8109,9 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 			return Datum{}, err
 		}
 	}
+	if src.Kind == KindInterval {
+		return truncInterval(fieldArg.StringValue(), src)
+	}
 	if src.Kind != KindTime {
 		return NullDatum, nil
 	}
@@ -8153,6 +8160,34 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	}
 	// A smaller unit keeps the offset the value had.
 	return zonedTimestampResult(timeToCarrier(t.Add(instant.Sub(wall))), true)
+}
+
+// truncInterval is interval_trunc (timestamp.c). The divisions cut towards zero.
+func truncInterval(field string, d Datum) (Datum, error) {
+	unit, err := decodeTruncUnit(field, "interval")
+	if err != nil {
+		return Datum{}, err
+	}
+	if unit == "week" {
+		return Datum{}, &ExecError{Code: "0A000", Message: fmt.Sprintf("unit \"%s\" not supported for type interval", strings.ToLower(field)),
+			Detail: "Months usually have fractional weeks."}
+	}
+	if d.IsIntervalNotFinite() {
+		return d, nil
+	}
+	months, days, micros := d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
+	step := map[string]int32{"millennium": 12000, "century": 1200, "decade": 120, "year": 12, "quarter": 3, "month": 1}[unit]
+	if step > 0 {
+		return NewIntervalDatumFull(months/step*step, 0, 0), nil
+	}
+	cut := map[string]int64{"day": math.MaxInt64, "hour": 3600e6, "minute": 60e6, "second": 1e6, "milliseconds": 1000, "microseconds": 1}[unit]
+	if cut == 0 {
+		return Datum{}, &ExecError{Code: "0A000", Message: fmt.Sprintf("unit \"%s\" not supported for type interval", strings.ToLower(field))}
+	}
+	if unit == "day" {
+		return NewIntervalDatumFull(months, days, 0), nil
+	}
+	return NewIntervalDatumFull(months, days, micros/cut*cut), nil
 }
 
 // truncTimestampWall truncates a wall clock to unit, as timestamp_trunc's field
@@ -10077,7 +10112,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		// gate, ch.07 M13). Non-correlated sublinks cache regardless —
 		// upstream's InitPlan is evaluated once per statement even when
 		// volatile (see subplan.go).
-		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 		// Only param-lowered keys are scope-independent (Stage 10);
 		// everything else lives in the scoped store with the
 		// historical clear-on-depth-change guard.
@@ -10111,7 +10146,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			defer pop()
 			defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return nil, err
 			}
@@ -10137,7 +10172,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			return out, nil
 		}
-		op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+		op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 		if err != nil {
 			return nil, err
 		}
@@ -10296,10 +10331,8 @@ func existsWithScope(x *optimizer.ExistsExpr, slot SlotView, ctx *Context, lower
 func existsImpl(x *optimizer.ExistsExpr, ctx *Context) (Datum, error) {
 	// Stage 9 (D4.2): the inner plan is built once per statement and
 	// re-run via its handle; only the legacy path (kill switch off)
-	// re-instantiates per call. The lockRowsOp maxDrain=1 EXISTS
-	// optimisation (M0100-0005) is applied at handle build inside
-	// acquireSubPlanOp.
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, true)
+	// re-instantiates per call.
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -10379,7 +10412,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum
 	// Correlated results may be served from the cache only when the
 	// inner plan is volatility/LockRows-free (Stage 9 gate, ch.07 M13);
 	// non-correlated results follow InitPlan semantics and always cache.
-	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 	// Stage 10: lowered keys are scope-independent; the rest keep the
 	// clear-on-depth-change guard (see Context field comment).
 	scoped := !lowered
@@ -10431,7 +10464,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// handle serves this, classified rescanReOpen (the retired
 		// CorrSubqOps registry had the same lifecycle; M0147-0036).
 		if planIsIndexScanBased(x.Plan) {
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -10444,7 +10477,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// statement, so it is a result cache — gated on cacheability
 		// (volatile projections must re-execute per row, ch.07 M13).
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
-			subPlanResultCacheable(ctx, x, x.Plan, false) {
+			subPlanResultCacheable(ctx, x, x.Plan) {
 			if ctx.CorrSubqHashMaps == nil {
 				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
@@ -10462,7 +10495,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 				// just uncached.
 				reserved, fits := ctx.corrSubqHashMapReserve(info.scan)
 				if !fits {
-					op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+					op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 					if err != nil {
 						return Datum{}, err
 					}
@@ -10506,7 +10539,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		}
 	}
 
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -12612,13 +12645,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				timeMid := uint64(b[4])<<8 | uint64(b[5])
 				timeHi := uint64(b[6]&0x0F)<<8 | uint64(b[7])
 				gregTicks := (timeHi << 48) | (timeMid << 32) | timeLow
-				const gregToUnix = uint64(0x01B21DD213814000)
-				unixNs := (int64(gregTicks) - int64(gregToUnix)) * 100
-				return NewTimeDatum(time.Unix(0, unixNs).UTC()), nil
+				const unixToGregorian = (2451545 - 2299161) * 86400e6 // in microseconds, from 2000
+				return zonedTimestampResult(int64(gregTicks)/10-unixToGregorian, true)
 			case 7:
 				ms := int64(b[0])<<40 | int64(b[1])<<32 | int64(b[2])<<24 |
 					int64(b[3])<<16 | int64(b[4])<<8 | int64(b[5])
-				return NewTimeDatum(time.UnixMilli(ms).UTC()), nil
+				return zonedTimestampResult(ms*1000-pgEpochUnixDays*86400e6, true)
 			}
 		}
 		return NullDatum, nil
@@ -13107,7 +13139,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if obj, ok := im.StatisticsByOID(targetOID); ok {
+			if obj, ok := im.StatisticsByOID(targetOID, ctxSeqDBOid(ctx)); ok {
 				tbl, found := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
 				def := im.BuildStatisticsObjDef(statisticsTexts(ctx, obj, tbl), ctxSeqDBOid(ctx))
 				if def == "" {
@@ -13142,7 +13174,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if obj, ok := im.StatisticsByOID(targetOID); ok {
+			if obj, ok := im.StatisticsByOID(targetOID, ctxSeqDBOid(ctx)); ok {
 				tbl, _ := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
 				def := im.BuildStatisticsObjDefColumns(statisticsTexts(ctx, obj, tbl))
 				if def == "" {
@@ -13165,7 +13197,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if im == nil {
 			return NullDatum, nil
 		}
-		obj, ok := im.StatisticsByOID(uint32(arg.Int))
+		obj, ok := im.StatisticsByOID(uint32(arg.Int), ctxSeqDBOid(ctx))
 		if !ok || len(obj.Exprs) == 0 {
 			return NullDatum, nil
 		}
@@ -13421,7 +13453,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found {
 			return NullDatum, nil
 		}
-		def, err := partitionConstraint(ctx, tbl)
+		def, err := partitionConstraint(ctx, tbl, false)
 		if err != nil || def == "" {
 			return NullDatum, err
 		}
@@ -14214,6 +14246,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 							ret = "SETOF " + ret
 						}
 						return NewStringDatum(ret), nil
+					}
+				}
+				if im, ok := underlyingInMemory(ctx.Catalog); ok {
+					if agg, ok := im.LookupUserAggregateByOID(uint32(oidArg.Int)); ok {
+						return NewStringDatum(routineTypeText(ctx, agg.ResultType, 0)), nil
 					}
 				}
 				// A built-in function: PG 18.3's own text; NULL for a
@@ -15541,206 +15578,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
 		result := mean + stddev*z
 		return floatTextDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
-
-	// ── float8 aggregate state functions ─────────────────────────────────
-	// These back stddev, variance, regression aggregates in PostgreSQL.
-	// State arrays are represented as PostgreSQL array literals: {n1,n2,...}
-
-	case "float8_accum":
-		// float8_accum(float8[], float8) -> float8[]
-		// Accumulates one value into a 3-element Youngs-Cramer state {N, Sx, Sxx}.
-		if len(x.Args) == 2 {
-			stateD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			valD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || valD.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			var state [3]float64
-			if !stateD.IsNull() {
-				elems := parseTextArray(stateD.StringValue())
-				if len(elems) == 3 {
-					for i := range state {
-						state[i], _ = strconv.ParseFloat(elems[i], 64)
-					}
-				}
-			}
-			newval, _ := strconv.ParseFloat(valD.Format(), 64)
-			nOld := state[0]
-			sxOld := state[1]
-			sxxOld := state[2]
-			n := nOld + 1
-			sx := sxOld + newval
-			var sxx float64
-			if nOld > 0 {
-				tmp := newval*n - sx
-				sxx = sxxOld + tmp*tmp/(n*nOld)
-			} else {
-				if math.IsInf(newval, 0) || math.IsNaN(newval) {
-					sxx = math.NaN()
-				} else {
-					sxx = 0
-				}
-			}
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
-	case "float8_regr_accum":
-		// float8_regr_accum(float8[], float8, float8) -> float8[]
-		// Accumulates one (Y, X) pair into a 6-element regression state
-		// {N, Sx, Sxx, Sy, Syy, Sxy}.
-		if len(x.Args) == 3 {
-			stateD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			yD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			xD, e3 := evalExprSlot(x.Args[2], slot, ctx)
-			if e1 != nil || e2 != nil || e3 != nil || yD.IsNull() || xD.IsNull() {
-				return NullDatum, cmp.Or(e1, e2, e3)
-			}
-			var state [6]float64
-			if !stateD.IsNull() {
-				elems := parseTextArray(stateD.StringValue())
-				if len(elems) == 6 {
-					for i := range state {
-						state[i], _ = strconv.ParseFloat(elems[i], 64)
-					}
-				}
-			}
-			yVal, _ := strconv.ParseFloat(yD.Format(), 64)
-			xVal, _ := strconv.ParseFloat(xD.Format(), 64)
-			nOld := state[0]
-			sxOld, sxxOld := state[1], state[2]
-			syOld, syyOld, sxyOld := state[3], state[4], state[5]
-			n := nOld + 1
-			sx := sxOld + xVal
-			sy := syOld + yVal
-			var sxx, syy, sxy float64
-			if nOld > 0 {
-				tmpX := xVal*n - sx
-				tmpY := yVal*n - sy
-				scale := 1.0 / (n * nOld)
-				sxx = sxxOld + tmpX*tmpX*scale
-				syy = syyOld + tmpY*tmpY*scale
-				sxy = sxyOld + tmpX*tmpY*scale
-			}
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-				strconv.FormatFloat(sy, 'g', -1, 64),
-				strconv.FormatFloat(syy, 'g', -1, 64),
-				strconv.FormatFloat(sxy, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
-	case "float8_combine":
-		// float8_combine(float8[], float8[]) -> float8[]
-		// Merges two 3-element Youngs-Cramer states {N, Sx, Sxx}.
-		if len(x.Args) == 2 {
-			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			parse3 := func(d Datum) ([3]float64, bool) {
-				var s [3]float64
-				if d.IsNull() {
-					return s, false
-				}
-				elems := parseTextArray(d.StringValue())
-				if len(elems) != 3 {
-					return s, false
-				}
-				for i := range s {
-					s[i], _ = strconv.ParseFloat(elems[i], 64)
-				}
-				return s, true
-			}
-			st1, ok1 := parse3(s1D)
-			st2, ok2 := parse3(s2D)
-			if !ok1 || st1[0] == 0 {
-				if ok2 {
-					return s2D, nil
-				}
-				return NullDatum, nil
-			}
-			if !ok2 || st2[0] == 0 {
-				return s1D, nil
-			}
-			n1, sx1, sxx1 := st1[0], st1[1], st1[2]
-			n2, sx2, sxx2 := st2[0], st2[1], st2[2]
-			n := n1 + n2
-			sx := sx1 + sx2
-			tmp := sx1/n1 - sx2/n2
-			sxx := sxx1 + sxx2 + n1*n2*tmp*tmp/n
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
-	case "float8_regr_combine":
-		// float8_regr_combine(float8[], float8[]) -> float8[]
-		// Merges two 6-element regression states {N, Sx, Sxx, Sy, Syy, Sxy}.
-		if len(x.Args) == 2 {
-			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			parse6 := func(d Datum) ([6]float64, bool) {
-				var s [6]float64
-				if d.IsNull() {
-					return s, false
-				}
-				elems := parseTextArray(d.StringValue())
-				if len(elems) != 6 {
-					return s, false
-				}
-				for i := range s {
-					s[i], _ = strconv.ParseFloat(elems[i], 64)
-				}
-				return s, true
-			}
-			st1, ok1 := parse6(s1D)
-			st2, ok2 := parse6(s2D)
-			if !ok1 || st1[0] == 0 {
-				if ok2 {
-					return s2D, nil
-				}
-				return NullDatum, nil
-			}
-			if !ok2 || st2[0] == 0 {
-				return s1D, nil
-			}
-			n1, sx1, sxx1 := st1[0], st1[1], st1[2]
-			sy1, syy1, sxy1 := st1[3], st1[4], st1[5]
-			n2, sx2, sxx2 := st2[0], st2[1], st2[2]
-			sy2, syy2, sxy2 := st2[3], st2[4], st2[5]
-			n := n1 + n2
-			sx := sx1 + sx2
-			sy := sy1 + sy2
-			tmpX := sx1/n1 - sx2/n2
-			tmpY := sy1/n1 - sy2/n2
-			sxx := sxx1 + sxx2 + n1*n2*tmpX*tmpX/n
-			syy := syy1 + syy2 + n1*n2*tmpY*tmpY/n
-			sxy := sxy1 + sxy2 + n1*n2*tmpX*tmpY/n
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-				strconv.FormatFloat(sy, 'g', -1, 64),
-				strconv.FormatFloat(syy, 'g', -1, 64),
-				strconv.FormatFloat(sxy, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
 
 	// ── Array functions ──────────────────────────────────────────────────
 
@@ -17674,120 +17511,63 @@ func parseNumericOrZero(s string) *big.Int {
 	return m
 }
 
-// evalAdvisoryLock implements the blocking and non-blocking advisory-lock
-// acquisition variants.
-//
-//   - tryOnly=true : non-blocking (pg_try_advisory_*); returns true/false.
-//   - tryOnly=false: blocking (pg_advisory_lock, pg_advisory_xact_lock);
-//     blocks until the lock is acquired or ctx is cancelled.
-//   - shared=true  : ShareLock mode (pg_advisory_*_shared variants).
-//   - shared=false : ExclusiveLock mode.
-//
-// Argument forms:
-//
-//	(bigint)        → key = bigint, twoArg=false
-//	(int4, int4)    → key = (classid, objid), twoArg=true
-func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnly bool, xactScoped bool, shared bool) (Datum, error) {
-	sess := advisorySessionIDFromContext(ctx)
-
-	var key advisoryKey
-	var twoArg bool
-	switch len(x.Args) {
-	case 1:
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
+// evalAdvisoryKey evaluates the key of an advisory lock function. The functions
+// are strict.
+func evalAdvisoryKey(x *optimizer.FuncCall, slot SlotView, ctx *Context) (key advisoryKey, ok bool, err error) {
+	var n [2]int64
+	if len(x.Args) != 1 && len(x.Args) != 2 {
+		return key, false, nil
+	}
+	ok = true
+	for i, a := range x.Args {
+		v, err := evalExprSlot(a, slot, ctx)
 		if err != nil {
-			return NullDatum, err
+			return key, false, err
 		}
-		n, ok := datumInt64(v)
-		if !ok {
-			return NullDatum, nil
-		}
-		key = bigintToKey(n)
-		twoArg = false
-	case 2:
-		v0, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		v1, err2 := evalExprSlot(x.Args[1], slot, ctx)
-		if err2 != nil {
-			return NullDatum, err2
-		}
-		n0, _ := datumInt64(v0)
-		n1, _ := datumInt64(v1)
-		key = int4ToKey(int32(n0), int32(n1))
-		twoArg = true
-	default:
-		return NullDatum, nil
+		var isInt bool
+		n[i], isInt = datumInt64(v)
+		ok = ok && isInt
 	}
-
-	if tryOnly {
-		ok := globalAdvisoryMgr.tryAcquire(key, sess, xactScoped, shared, twoArg)
-		return NewBoolDatum(ok), nil
+	if len(x.Args) == 1 {
+		return bigintToKey(ctx.CurrentDatabaseOid, n[0]), ok, nil
 	}
-
-	// Blocking acquire — respects ctx cancellation.
-	qctx := ctx.Ctx
-	if qctx == nil {
-		qctx = context.Background()
-	}
-	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg, ctx.deadlockTimeout()); err != nil {
-		// deadlock_timeout found a cycle: 40P01, as ProcSleep reports it.
-		// M0095-0004i11.
-		if ee, ok := err.(*ExecError); ok {
-			return Datum{}, ee
-		}
-		// Context cancelled (step timed out or runner aborted).
-		return NullDatum, nil
-	}
-	// Return a non-NULL void-like empty string (PostgreSQL advisory lock functions
-	// return void; non-NULL so `IS NOT NULL` in WHERE clauses is true).
-	return NewStringDatum(""), nil
+	return int4ToKey(ctx.CurrentDatabaseOid, int32(n[0]), int32(n[1])), ok, nil
 }
 
-// evalAdvisoryUnlock implements pg_advisory_unlock(bigint), pg_advisory_unlock(int4,int4),
-// pg_advisory_unlock_shared(bigint), and pg_advisory_unlock_shared(int4,int4).
-// Returns true if the lock was held by this session and has been released, false otherwise.
-// Emits WARNING "you don't own a lock of type <mode>" when returning false. M0097-0021.
+// evalAdvisoryLock is pg_advisory_[xact_]lock[_shared], and with tryOnly
+// pg_try_advisory_[xact_]lock[_shared].
+func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnly bool, xactScoped bool, shared bool) (Datum, error) {
+	key, ok, err := evalAdvisoryKey(x, slot, ctx)
+	if err != nil || !ok {
+		return NullDatum, err
+	}
+	got := globalAdvisoryMgr.tryAcquire(key, advisorySessionIDFromContext(ctx), xactScoped, shared)
+	if !got && !tryOnly {
+		if err := ctx.acquireAdvisory(key, xactScoped, shared); err != nil {
+			return NullDatum, err
+		}
+		got = true
+	}
+	if got && xactScoped {
+		ctx.releaseAtSubAbort(key, shared)
+	}
+	if tryOnly {
+		return NewBoolDatum(got), nil
+	}
+	return NewStringDatum(""), nil // void, which is not NULL
+}
+
+// evalAdvisoryUnlock is pg_advisory_unlock[_shared].
 func evalAdvisoryUnlock(x *optimizer.FuncCall, slot SlotView, ctx *Context, shared bool) (Datum, error) {
-	sess := advisorySessionIDFromContext(ctx)
-
-	var key advisoryKey
-	switch len(x.Args) {
-	case 1:
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		n, _ := datumInt64(v)
-		key = bigintToKey(n)
-	case 2:
-		v0, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		v1, err2 := evalExprSlot(x.Args[1], slot, ctx)
-		if err2 != nil {
-			return NullDatum, err2
-		}
-		n0, _ := datumInt64(v0)
-		n1, _ := datumInt64(v1)
-		key = int4ToKey(int32(n0), int32(n1))
-	default:
-		return NewBoolDatum(false), nil
+	key, ok, err := evalAdvisoryKey(x, slot, ctx)
+	if err != nil || !ok {
+		return NullDatum, err
 	}
-
-	ok := globalAdvisoryMgr.release(key, sess)
-	if !ok {
-		lockType := "ExclusiveLock"
-		if shared {
-			lockType = "ShareLock"
-		}
-		if ctx != nil {
-			ctx.AddWarning("you don't own a lock of type " + lockType)
-		}
+	released := globalAdvisoryMgr.release(key, advisorySessionIDFromContext(ctx), shared)
+	if !released {
+		ctx.AddWarning("you don't own a lock of type " + advisoryMode(shared).String())
 	}
-	return NewBoolDatum(ok), nil
+	return NewBoolDatum(released), nil
 }
 
 // evalAdvisoryUnlockAll implements pg_advisory_unlock_all(). Releases every
@@ -18994,15 +18774,7 @@ func charTypeParseOctalEscape(s string) (byte, bool) {
 // - ASCII → single character
 // - with the high bit → \NNN (3-digit octal escape)
 // M0097-0003.
-func charTypeDisplayForm(b byte) string {
-	if b == 0 {
-		return ""
-	}
-	if b < 0x80 {
-		return string([]byte{b})
-	}
-	return fmt.Sprintf("\\%03o", b)
-}
+func charTypeDisplayForm(b byte) string { return array.CharOut(b) }
 
 // currentSchemaFromSearchPath resolves current_schema by walking the effective
 // search_path and returning the first schema that exists. Built-in schemas

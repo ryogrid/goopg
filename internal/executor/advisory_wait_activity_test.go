@@ -23,7 +23,7 @@ func TestAdvisoryWaitReportsLockAdvisory(t *testing.T) {
 
 	key := advisoryKey{hi: 1, lo: 2}
 	holder := uintptr(0xAAAA)
-	if !globalAdvisoryMgr.tryAcquire(key, holder, false, false, false) {
+	if !globalAdvisoryMgr.tryAcquire(key, holder, false, false) {
 		t.Fatal("holder tryAcquire failed")
 	}
 
@@ -46,13 +46,13 @@ func TestAdvisoryWaitReportsLockAdvisory(t *testing.T) {
 		case <-saw:
 		case <-time.After(5 * time.Second):
 		}
-		globalAdvisoryMgr.release(key, holder)
+		globalAdvisoryMgr.release(key, holder, false)
 	}()
 
-	if err := globalAdvisoryMgr.acquire(context.Background(), key, uintptr(0xBBBB), false, false, false, 0); err != nil {
+	if err := globalAdvisoryMgr.acquire(context.Background(), key, uintptr(0xBBBB), false, false, 0); err != nil {
 		t.Fatalf("acquire returned %v, want nil", err)
 	}
-	globalAdvisoryMgr.release(key, uintptr(0xBBBB))
+	globalAdvisoryMgr.release(key, uintptr(0xBBBB), false)
 
 	select {
 	case <-saw:

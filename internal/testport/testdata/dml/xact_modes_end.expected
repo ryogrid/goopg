@@ -1,0 +1,361 @@
+create table c1 (a int);
+CREATE TABLE
+set default_transaction_read_only = on;
+SET
+\set show 'select current_setting(\'transaction_isolation\'), current_setting(\'transaction_read_only\') ro, current_setting(\'transaction_deferrable\') d;'
+start transaction isolation level repeatable read, read write, deferrable;
+START TRANSACTION
+insert into c1 values (1);
+INSERT 0 1
+select 1/0;
+ERROR:  division by zero
+commit and chain;
+ROLLBACK
+:show
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+commit;
+COMMIT
+start transaction isolation level serializable, read write, not deferrable;
+START TRANSACTION
+savepoint x;
+SAVEPOINT
+select 1/0;
+ERROR:  division by zero
+rollback and chain;
+ROLLBACK
+:show
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ serializable    | off | off
+(1 row)
+
+commit;
+COMMIT
+start transaction isolation level serializable, read write;
+START TRANSACTION
+savepoint x; release x;
+SAVEPOINT
+RELEASE
+select 1/0;
+ERROR:  division by zero
+rollback and chain;
+ROLLBACK
+:show
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+commit;
+COMMIT
+start transaction isolation level serializable, read write;
+START TRANSACTION
+select 1/0; commit and chain; 
+ERROR:  division by zero
+ROLLBACK
+:show
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+commit;
+COMMIT
+start transaction isolation level serializable, read write\; select 1/0;
+START TRANSACTION
+ERROR:  division by zero
+commit and chain; 
+ROLLBACK
+:show
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+commit;
+COMMIT
+start transaction isolation level repeatable read, read write, deferrable;
+START TRANSACTION
+syntax;
+ERROR:  syntax error at or near "syntax"
+LINE 1: syntax;
+        ^
+commit and chain;
+ROLLBACK
+:show
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+commit;
+COMMIT
+start transaction isolation level repeatable read, read write, deferrable;
+START TRANSACTION
+insert into c1 values (1);
+INSERT 0 1
+insert into c1 values (1/0);
+ERROR:  division by zero
+rollback and chain;
+ROLLBACK
+:show
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+commit;
+COMMIT
+reset default_transaction_read_only;
+RESET
+begin; savepoint x; set transaction read only; :show rollback to x; :show release x; :show commit;
+BEGIN
+SAVEPOINT
+SET
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+ROLLBACK
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+RELEASE
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+COMMIT
+begin; savepoint x; set transaction read only; release x; :show commit;
+BEGIN
+SAVEPOINT
+SET
+RELEASE
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+COMMIT
+begin; set transaction read only; savepoint x; set transaction read only; savepoint y; release y; :show rollback to x; :show commit;
+BEGIN
+SET
+SAVEPOINT
+SET
+SAVEPOINT
+RELEASE
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+ROLLBACK
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+COMMIT
+begin; savepoint x; set local transaction_read_only = on; :show rollback to x; :show insert into c1 values (2); commit;
+BEGIN
+SAVEPOINT
+SET
+ current_setting | ro |  d  
+-----------------+----+-----
+ read committed  | on | off
+(1 row)
+
+ROLLBACK
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+INSERT 0 1
+COMMIT
+begin; savepoint a; savepoint b; set transaction read only; release b; :show release a; :show commit;
+BEGIN
+SAVEPOINT
+SAVEPOINT
+SET
+RELEASE
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+RELEASE
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+COMMIT
+create function cf() returns text language plpgsql as $$ begin begin perform set_config('transaction_read_only', 'on', true); raise division_by_zero; exception when division_by_zero then return current_setting('transaction_read_only'); end; end $$;
+CREATE FUNCTION
+begin; select cf(); :show commit;
+BEGIN
+ cf  
+-----
+ off
+(1 row)
+
+ current_setting | ro  |  d  
+-----------------+-----+-----
+ read committed  | off | off
+(1 row)
+
+COMMIT
+drop function cf(); drop table c1;
+DROP FUNCTION
+DROP TABLE
+-- the modes of a second BEGIN count, after a warning
+begin; begin; commit;
+BEGIN
+WARNING:  there is already a transaction in progress
+BEGIN
+COMMIT
+begin; start transaction isolation level serializable; show transaction_isolation; commit;
+BEGIN
+WARNING:  there is already a transaction in progress
+START TRANSACTION
+ transaction_isolation 
+-----------------------
+ serializable
+(1 row)
+
+COMMIT
+begin; begin read only; show transaction_read_only; commit;
+BEGIN
+WARNING:  there is already a transaction in progress
+BEGIN
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+COMMIT
+begin; select 1; start transaction isolation level serializable; commit;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+WARNING:  there is already a transaction in progress
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+ROLLBACK
+begin\; begin\; select 1\; commit;
+WARNING:  there is already a transaction in progress
+BEGIN
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+COMMIT
+begin; select 1; begin; commit;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+WARNING:  there is already a transaction in progress
+BEGIN
+COMMIT
+begin;
+BEGIN
+select 1;
+ ?column? 
+----------
+        1
+(1 row)
+
+start transaction isolation level serializable;
+WARNING:  there is already a transaction in progress
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+commit;
+ROLLBACK
+begin; start transaction read write read only; show transaction_read_only; begin read write; commit;
+BEGIN
+WARNING:  there is already a transaction in progress
+START TRANSACTION
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+WARNING:  there is already a transaction in progress
+BEGIN
+COMMIT
+-- NOT DEFERRABLE against the default; START TRANSACTION has a command tag of its own
+set default_transaction_deferrable = on;
+SET
+begin not deferrable; show transaction_deferrable; commit;
+BEGIN
+ transaction_deferrable 
+------------------------
+ off
+(1 row)
+
+COMMIT
+begin; show transaction_deferrable; commit;
+BEGIN
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+COMMIT
+start transaction not deferrable, deferrable; show transaction_deferrable; commit;
+START TRANSACTION
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+COMMIT
+begin deferrable, not deferrable; show transaction_deferrable; commit;
+BEGIN
+ transaction_deferrable 
+------------------------
+ off
+(1 row)
+
+COMMIT
+start transaction read only; start transaction; commit;
+START TRANSACTION
+WARNING:  there is already a transaction in progress
+START TRANSACTION
+COMMIT
+reset default_transaction_deferrable;
+RESET
+-- a function cannot set them
+create function xf1() returns int language sql set transaction_read_only = on as 'select 1';
+ERROR:  parameter "transaction_read_only" cannot be set locally in functions
+create function xf1() returns int language sql set transaction_isolation = 'serializable' as 'select 1';
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+create function xf1() returns int language sql as 'select 1';
+CREATE FUNCTION
+alter function xf1() set transaction_deferrable = on;
+ERROR:  SET TRANSACTION [NOT] DEFERRABLE must be called before any query
+alter function xf1() reset transaction_read_only;
+ERROR:  parameter "transaction_read_only" cannot be reset
+select xf1(), proconfig from pg_proc where proname = 'xf1';
+ xf1 | proconfig 
+-----+-----------
+   1 | 
+(1 row)
+
+drop function xf1();
+DROP FUNCTION

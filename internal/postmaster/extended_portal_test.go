@@ -67,12 +67,18 @@ func portalReply(t *testing.T, conn net.Conn, text string) string {
 	return strings.Join(out, "\n")
 }
 
+// TestExtendedPipeline: the Execute messages up to a Sync are one transaction.
+func TestExtendedPipeline(t *testing.T) {
+	runExtendedScript(t, "extended_pipeline", map[string]string{
+		`\msg bind p SELECT count(*) FROM t; bind q INSERT INTO t VALUES (21); execute q 0; execute p 0; sync`: "the snapshot of a portal is that of its first Execute, not of Bind",
+		`\msg bind  INSERT INTO t VALUES (60); execute  0; query SELECT count(*) FROM t WHERE a = 60; sync`: "the pipeline ends before the Query, not at Sync",
+	})
+}
+
 // TestExtendedPortal: Execute with a number of rows, portals that end with their
 // transaction, and results that are there before the first row goes out.
 func TestExtendedPortal(t *testing.T) {
-	runExtendedScript(t, "extended_portal", map[string]string{
-		`\msg bind p SELECT 6 / (3 - a) FROM t; execute p 2; execute p 2; sync`: "outside of a block the transaction ends with the Execute, so all rows are read by the first one",
-	})
+	runExtendedScript(t, "extended_portal", nil)
 }
 
 // TestExtendedPortalClose: the end of a portal fails if its foreign scan cannot close

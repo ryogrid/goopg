@@ -1,0 +1,109 @@
+-- P18-173: an addition with a cast to inet compared with a column
+create table t(h inet, l pg_lsn, m macaddr, u uuid, n "char", ts tsvector, q tsquery, r int4range, x xid, id int); insert into t(h, id) values ('10.0.0.0', 1);
+CREATE TABLE
+INSERT 0 1
+select ('10.0.0.1'::inet + 1) > h from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('10.0.0.1'::inet - 1) > h from t; 
+ ?column? 
+----------
+ f
+(1 row)
+
+select (1 + '10.0.0.1'::inet) > h from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+select (inet '10.0.0.1' + 1) > h from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('10.0.0.1'::text::inet + 1) > h from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('10.0.0.1'::cidr + 1) > h from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('0/1'::pg_lsn + 1) > coalesce(l, '0/0') from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('10.0.0.1'::inet - '10.0.0.0'::inet) > id from t; 
+ ?column? 
+----------
+ f
+(1 row)
+
+select ('10.0.0.1'::inet & '10.0.0.0'::inet) = h, (~ '10.0.0.1'::inet) > h  from t; 
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+select ('[1,2)'::int4range + '[2,3)'::int4range) = coalesce(r, '[1,3)') from t; 
+ ?column? 
+----------
+ t
+(1 row)
+
+create table t2(h inet, c cidr, i int, b bigint); insert into t2 values ('10.0.0.0', '10.0.0.0/8', 1, 2);
+CREATE TABLE
+INSERT 0 1
+select (h + 1) > h from t2;
+ ?column? 
+----------
+ t
+(1 row)
+
+select ('10.0.0.1'::inet + 0) > h from t2;
+ ?column? 
+----------
+ t
+(1 row)
+
+select (i + h) > h from t2;
+ ?column? 
+----------
+ t
+(1 row)
+
+select (h - 1) < h from t2;
+ ?column? 
+----------
+ t
+(1 row)
+
+select (h - h) > i from t2;
+ ?column? 
+----------
+ f
+(1 row)
+
+select (c + i) > h, pg_typeof(c + i), pg_typeof(h - c), pg_typeof(b + c) from t2;
+ ?column? | pg_typeof | pg_typeof | pg_typeof 
+----------+-----------+-----------+-----------
+ f        | inet      | bigint    | inet
+(1 row)
+
+select * from t2 where h + 1 > h and h - h = 0;
+    h     |     c      | i | b 
+----------+------------+---+---
+ 10.0.0.0 | 10.0.0.0/8 | 1 | 2
+(1 row)
+

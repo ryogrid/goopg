@@ -220,7 +220,7 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 			return false
 		}
 		if !exprsParallelSafe(cat, x.Key, x.LowKey, x.HighKey) ||
-			!exprListParallelSafe(cat, x.Keys) || !exprListParallelSafe(cat, x.SAOPKeys) ||
+			!exprListParallelSafe(cat, x.Keys) || !exprListParallelSafe(cat, SAOPProbeExprs(x.SAOPKeys, x.SAOPTail)) ||
 			!exprListParallelSafe(cat, x.RangePrefix) {
 			return false
 		}
@@ -229,7 +229,7 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 			return false
 		}
 		if !exprsParallelSafe(cat, x.Key, x.LowKey, x.HighKey) ||
-			!exprListParallelSafe(cat, x.Keys) || !exprListParallelSafe(cat, x.SAOPKeys) {
+			!exprListParallelSafe(cat, x.Keys) || !exprListParallelSafe(cat, SAOPProbeExprs(x.SAOPKeys, x.SAOPTail)) {
 			return false
 		}
 	case *TidScan:

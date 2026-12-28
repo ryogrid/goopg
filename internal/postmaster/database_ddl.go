@@ -44,6 +44,7 @@ package postmaster
 // a crash, connections to a recovered database succeeding) still holds.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1748,9 +1749,9 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 // real PG18 standby replays the XLOG_HEAP_INSERT; goopg's own pg_database is
 // still served from the registry VirtualRows. A nil Pool/TxnMgr (test/embedded)
 // is a no-op, matching syncCopiedTableCatalogHeap.
-func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, tablespace uint32) error {
+func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, locale catalog.DatabaseLocale, tablespace uint32) error {
 	return s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
-		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride, tablespace)
+		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride, locale, tablespace)
 	})
 }
 
@@ -2009,7 +2010,12 @@ func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, ac
 		}
 		// The provider-specific locale checks follow the strategy check in
 		// createdb. M0095-0004m2.
-		if err := checkCreateDatabaseLocale(sql, templateName, locProvider, databaseEncodingName(s.cfg.Catalog, templateName, dbEncodingID)); err != nil {
+		template := catalog.DefaultLocale
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+			template, _ = im.DatabaseLocale(im.DatabaseOid(cmp.Or(templateName, "template1")))
+		}
+		dbLocale, err := checkCreateDatabaseLocale(sql, templateName, template, locProvider, databaseEncodingName(s.cfg.Catalog, templateName, dbEncodingID))
+		if err != nil {
 			return true, "", err
 		}
 		// STRATEGY=FILE_COPY copies the template's directory as
@@ -2218,7 +2224,7 @@ func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, ac
 		}
 		// The template's pg_database ROW oid, not its namespace oid: they
 		// differ for template1 (catalog.PgDatabaseRowOid).
-		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID, storage.DatabaseTablespace(oid)); err != nil && s.cfg.Logger != nil {
+		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID, dbLocale, storage.DatabaseTablespace(oid)); err != nil && s.cfg.Logger != nil {
 			s.cfg.Logger.Warn("pg_database heap row sync failed", "database", name, "err", err)
 		}
 		// The RM_DBASE XLOG_DBASE_CREATE_WAL_LOG record + the template0 catalog

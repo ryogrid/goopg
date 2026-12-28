@@ -139,9 +139,9 @@ func TestParseAlterFunctionGenericSetReset(t *testing.T) {
 		{sql: "ALTER FUNCTION myfunc(int4) SET search_path = app", name: "myfunc",
 			wantOps: []FunctionConfigOp{{Name: "search_path", Value: "app"}}},
 		{sql: "ALTER FUNCTION myfunc(int4) SET search_path FROM CURRENT", name: "myfunc",
-			wantOps: nil},
+			wantOps: []FunctionConfigOp{{Name: "search_path", FromCurrent: true}}},
 		{sql: "ALTER FUNCTION myfunc(int4) SET search_path TO DEFAULT", name: "myfunc",
-			wantOps: nil},
+			wantOps: []FunctionConfigOp{{Reset: true, Name: "search_path"}}},
 		{sql: "ALTER FUNCTION myfunc(int4) RESET search_path", name: "myfunc",
 			wantOps: []FunctionConfigOp{{Reset: true, Name: "search_path"}}},
 		{sql: "ALTER FUNCTION myfunc(int4) RESET ALL", name: "myfunc",
@@ -225,7 +225,7 @@ func TestParseCreateFunctionSetClause(t *testing.T) {
 		},
 		{
 			sql:     `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path FROM CURRENT AS $$ SELECT 1 $$`,
-			wantOps: nil,
+			wantOps: []FunctionConfigOp{{Name: "search_path", FromCurrent: true}},
 		},
 		{
 			sql:     `CREATE FUNCTION f() RETURNS int LANGUAGE sql RESET search_path AS $$ SELECT 1 $$`,

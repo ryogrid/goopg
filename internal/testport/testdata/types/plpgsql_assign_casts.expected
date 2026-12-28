@@ -1,0 +1,1863 @@
+-- P18-179: a value of another type is cast when PL/pgSQL assigns it, in every way to assign
+create table sink(a int);
+CREATE TABLE
+set timezone = 'Asia/Tokyo';
+SET
+\echo == int <- 2.7::numeric
+== int <- 2.7::numeric
+do $$ declare v int; n int; c refcursor; begin v := 2.7::numeric; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin select 2.7::numeric into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin select 1, 2.7::numeric into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin execute $q$select 2.7::numeric$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin for v in select 2.7::numeric loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 3 3
+NOTICE:  for: 3 3 integer
+DO
+do $$ declare v int := 2.7::numeric; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin insert into sink values (1) returning 2.7::numeric into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin open c for select 2.7::numeric; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 3 3 integer
+DO
+do $$ declare v int; n int; c refcursor; begin foreach v in array array[2.7::numeric] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 3 3
+NOTICE:  arr: 3 3 integer
+DO
+create function fa(v int) returns text language plpgsql as $$ begin return v::text; end $$; select fa((2.7::numeric)::int); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ 3
+(1 row)
+
+DROP FUNCTION
+create function fr() returns int language plpgsql as $$ begin return 2.7::numeric; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+  3
+(1 row)
+
+DROP FUNCTION
+\echo == int <- 3.5::float8
+== int <- 3.5::float8
+do $$ declare v int; n int; c refcursor; begin v := 3.5::float8; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin select 3.5::float8 into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin select 1, 3.5::float8 into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin execute $q$select 3.5::float8$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin for v in select 3.5::float8 loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 4 4
+NOTICE:  for: 4 4 integer
+DO
+do $$ declare v int := 3.5::float8; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin insert into sink values (1) returning 3.5::float8 into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin open c for select 3.5::float8; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 4 4 integer
+DO
+do $$ declare v int; n int; c refcursor; begin foreach v in array array[3.5::float8] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 4 4
+NOTICE:  arr: 4 4 integer
+DO
+create function fa(v int) returns text language plpgsql as $$ begin return v::text; end $$; select fa((3.5::float8)::int); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ 4
+(1 row)
+
+DROP FUNCTION
+create function fr() returns int language plpgsql as $$ begin return 3.5::float8; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+  4
+(1 row)
+
+DROP FUNCTION
+\echo == numeric(5,1) <- 2.77::numeric
+== numeric(5,1) <- 2.77::numeric
+do $$ declare v numeric(5,1); n int; c refcursor; begin v := 2.77::numeric; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin select 2.77::numeric into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin select 1, 2.77::numeric into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin execute $q$select 2.77::numeric$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin for v in select 2.77::numeric loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 2.8 2.8
+NOTICE:  for: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1) := 2.77::numeric; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin insert into sink values (1) returning 2.77::numeric into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin open c for select 2.77::numeric; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 2.8 2.8 numeric
+DO
+do $$ declare v numeric(5,1); n int; c refcursor; begin foreach v in array array[2.77::numeric] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 2.8 2.8
+NOTICE:  arr: 2.8 2.8 numeric
+DO
+create function fa(v numeric(5,1)) returns text language plpgsql as $$ begin return v::text; end $$; select fa((2.77::numeric)::numeric(5,1)); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ 2.8
+(1 row)
+
+DROP FUNCTION
+create function fr() returns numeric(5,1) language plpgsql as $$ begin return 2.77::numeric; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr  
+------
+ 2.77
+(1 row)
+
+DROP FUNCTION
+\echo == numeric <- 1.5::float4
+== numeric <- 1.5::float4
+do $$ declare v numeric; n int; c refcursor; begin v := 1.5::float4; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin select 1.5::float4 into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin select 1, 1.5::float4 into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin execute $q$select 1.5::float4$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin for v in select 1.5::float4 loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 1.5 1.5
+NOTICE:  for: 1.5 1.5 numeric
+DO
+do $$ declare v numeric := 1.5::float4; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin insert into sink values (1) returning 1.5::float4 into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin open c for select 1.5::float4; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 1.5 1.5 numeric
+DO
+do $$ declare v numeric; n int; c refcursor; begin foreach v in array array[1.5::float4] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 1.5 1.5
+NOTICE:  arr: 1.5 1.5 numeric
+DO
+create function fa(v numeric) returns text language plpgsql as $$ begin return v::text; end $$; select fa((1.5::float4)::numeric); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ 1.5
+(1 row)
+
+DROP FUNCTION
+create function fr() returns numeric language plpgsql as $$ begin return 1.5::float4; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr  
+-----
+ 1.5
+(1 row)
+
+DROP FUNCTION
+\echo == float4 <- 0.1::float8
+== float4 <- 0.1::float8
+do $$ declare v float4; n int; c refcursor; begin v := 0.1::float8; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin select 0.1::float8 into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin select 1, 0.1::float8 into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin execute $q$select 0.1::float8$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin for v in select 0.1::float8 loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 0.1 0.1
+NOTICE:  for: 0.1 0.1 real
+DO
+do $$ declare v float4 := 0.1::float8; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin insert into sink values (1) returning 0.1::float8 into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin open c for select 0.1::float8; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 0.1 0.1 real
+DO
+do $$ declare v float4; n int; c refcursor; begin foreach v in array array[0.1::float8] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 0.1 0.1
+NOTICE:  arr: 0.1 0.1 real
+DO
+create function fa(v float4) returns text language plpgsql as $$ begin return v::text; end $$; select fa((0.1::float8)::float4); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ 0.1
+(1 row)
+
+DROP FUNCTION
+create function fr() returns float4 language plpgsql as $$ begin return 0.1::float8; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr  
+-----
+ 0.1
+(1 row)
+
+DROP FUNCTION
+\echo == float8 <- 0.1::numeric
+== float8 <- 0.1::numeric
+do $$ declare v float8; n int; c refcursor; begin v := 0.1::numeric; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin select 0.1::numeric into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin select 1, 0.1::numeric into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin execute $q$select 0.1::numeric$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin for v in select 0.1::numeric loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 0.1 0.1
+NOTICE:  for: 0.1 0.1 double precision
+DO
+do $$ declare v float8 := 0.1::numeric; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin insert into sink values (1) returning 0.1::numeric into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin open c for select 0.1::numeric; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 0.1 0.1 double precision
+DO
+do $$ declare v float8; n int; c refcursor; begin foreach v in array array[0.1::numeric] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 0.1 0.1
+NOTICE:  arr: 0.1 0.1 double precision
+DO
+create function fa(v float8) returns text language plpgsql as $$ begin return v::text; end $$; select fa((0.1::numeric)::float8); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ 0.1
+(1 row)
+
+DROP FUNCTION
+create function fr() returns float8 language plpgsql as $$ begin return 0.1::numeric; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr  
+-----
+ 0.1
+(1 row)
+
+DROP FUNCTION
+\echo == bigint <- '5'::text
+== bigint <- 5::text
+do $$ declare v bigint; n int; c refcursor; begin v := '5'::text; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin select '5'::text into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin select 1, '5'::text into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin execute $q$select '5'::text$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin for v in select '5'::text loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 5 5
+NOTICE:  for: 5 5 bigint
+DO
+do $$ declare v bigint := '5'::text; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin insert into sink values (1) returning '5'::text into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin open c for select '5'::text; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 5 5 bigint
+DO
+do $$ declare v bigint; n int; c refcursor; begin foreach v in array array['5'::text] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 5 5
+NOTICE:  arr: 5 5 bigint
+DO
+create function fa(v bigint) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('5'::text)::bigint); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ 5
+(1 row)
+
+DROP FUNCTION
+create function fr() returns bigint language plpgsql as $$ begin return '5'::text; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+  5
+(1 row)
+
+DROP FUNCTION
+\echo == text <- 2.50::numeric
+== text <- 2.50::numeric
+do $$ declare v text; n int; c refcursor; begin v := 2.50::numeric; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin select 2.50::numeric into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin select 1, 2.50::numeric into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin execute $q$select 2.50::numeric$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin for v in select 2.50::numeric loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 2.50 2.50
+NOTICE:  for: 2.50 2.50 text
+DO
+do $$ declare v text := 2.50::numeric; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin insert into sink values (1) returning 2.50::numeric into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin open c for select 2.50::numeric; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 2.50 2.50 text
+DO
+do $$ declare v text; n int; c refcursor; begin foreach v in array array[2.50::numeric] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 2.50 2.50
+NOTICE:  arr: 2.50 2.50 text
+DO
+create function fa(v text) returns text language plpgsql as $$ begin return v::text; end $$; select fa((2.50::numeric)::text); drop function fa;
+CREATE FUNCTION
+  fa  
+------
+ 2.50
+(1 row)
+
+DROP FUNCTION
+create function fr() returns text language plpgsql as $$ begin return 2.50::numeric; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr  
+------
+ 2.50
+(1 row)
+
+DROP FUNCTION
+\echo == text <- true
+== text <- true
+do $$ declare v text; n int; c refcursor; begin v := true; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin select true into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin select 1, true into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin execute $q$select true$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin for v in select true loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: true true
+NOTICE:  for: true true text
+DO
+do $$ declare v text := true; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin insert into sink values (1) returning true into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin open c for select true; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: true true text
+DO
+do $$ declare v text; n int; c refcursor; begin foreach v in array array[true] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: true true
+NOTICE:  arr: true true text
+DO
+create function fa(v text) returns text language plpgsql as $$ begin return v::text; end $$; select fa((true)::text); drop function fa;
+CREATE FUNCTION
+  fa  
+------
+ true
+(1 row)
+
+DROP FUNCTION
+create function fr() returns text language plpgsql as $$ begin return true; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr  
+------
+ true
+(1 row)
+
+DROP FUNCTION
+\echo == text <- 'a  '::char(5)
+== text <- a  ::char(5)
+do $$ declare v text; n int; c refcursor; begin v := 'a  '::char(5); raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin select 'a  '::char(5) into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin select 1, 'a  '::char(5) into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin execute $q$select 'a  '::char(5)$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin for v in select 'a  '::char(5) loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: a a
+NOTICE:  for: a a text
+DO
+do $$ declare v text := 'a  '::char(5); begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin insert into sink values (1) returning 'a  '::char(5) into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin open c for select 'a  '::char(5); fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: a a text
+DO
+do $$ declare v text; n int; c refcursor; begin foreach v in array array['a  '::char(5)] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: a a
+NOTICE:  arr: a a text
+DO
+create function fa(v text) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('a  '::char(5))::text); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ a
+(1 row)
+
+DROP FUNCTION
+create function fr() returns text language plpgsql as $$ begin return 'a  '::char(5); end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+ a
+(1 row)
+
+DROP FUNCTION
+\echo == char(4) <- 'ab'::text
+== char(4) <- ab::text
+do $$ declare v char(4); n int; c refcursor; begin v := 'ab'::text; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin select 'ab'::text into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin select 1, 'ab'::text into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin execute $q$select 'ab'::text$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin for v in select 'ab'::text loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: ab   ab
+NOTICE:  for: ab   ab character
+DO
+do $$ declare v char(4) := 'ab'::text; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin insert into sink values (1) returning 'ab'::text into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin open c for select 'ab'::text; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: ab   ab character
+DO
+do $$ declare v char(4); n int; c refcursor; begin foreach v in array array['ab'::text] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: ab   ab
+NOTICE:  arr: ab   ab character
+DO
+create function fa(v char(4)) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('ab'::text)::char(4)); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ ab
+(1 row)
+
+DROP FUNCTION
+create function fr() returns char(4) language plpgsql as $$ begin return 'ab'::text; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+ ab
+(1 row)
+
+DROP FUNCTION
+\echo == varchar(2) <- 'ab  '::text
+== varchar(2) <- ab  ::text
+do $$ declare v varchar(2); n int; c refcursor; begin v := 'ab  '::text; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin select 'ab  '::text into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin select 1, 'ab  '::text into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin execute $q$select 'ab  '::text$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin for v in select 'ab  '::text loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: ab ab
+NOTICE:  for: ab ab character varying
+DO
+do $$ declare v varchar(2) := 'ab  '::text; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin insert into sink values (1) returning 'ab  '::text into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin open c for select 'ab  '::text; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: ab ab character varying
+DO
+do $$ declare v varchar(2); n int; c refcursor; begin foreach v in array array['ab  '::text] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: ab ab
+NOTICE:  arr: ab ab character varying
+DO
+create function fa(v varchar(2)) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('ab  '::text)::varchar(2)); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ ab
+(1 row)
+
+DROP FUNCTION
+create function fr() returns varchar(2) language plpgsql as $$ begin return 'ab  '::text; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr  
+------
+ ab  
+(1 row)
+
+DROP FUNCTION
+\echo == time <- '10:20:30'::time
+== time <- 10:20:30::time
+do $$ declare v time; n int; c refcursor; begin v := '10:20:30'::time; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select '10:20:30'::time into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select 1, '10:20:30'::time into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin execute $q$select '10:20:30'::time$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin for v in select '10:20:30'::time loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10:20:30 10:20:30
+NOTICE:  for: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time := '10:20:30'::time; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin insert into sink values (1) returning '10:20:30'::time into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin open c for select '10:20:30'::time; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin foreach v in array array['10:20:30'::time] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10:20:30 10:20:30
+NOTICE:  arr: 10:20:30 10:20:30 time without time zone
+DO
+create function fa(v time) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('10:20:30'::time)::time); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 10:20:30
+(1 row)
+
+DROP FUNCTION
+create function fr() returns time language plpgsql as $$ begin return '10:20:30'::time; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+    fr    
+----------
+ 10:20:30
+(1 row)
+
+DROP FUNCTION
+\echo == time <- timestamp '2020-01-02 03:04:05'
+== time <- timestamp 2020-01-02 03:04:05
+do $$ declare v time; n int; c refcursor; begin v := timestamp '2020-01-02 03:04:05'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select timestamp '2020-01-02 03:04:05' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select 1, timestamp '2020-01-02 03:04:05' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin execute $q$select timestamp '2020-01-02 03:04:05'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin for v in select timestamp '2020-01-02 03:04:05' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 03:04:05 03:04:05
+NOTICE:  for: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time := timestamp '2020-01-02 03:04:05'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin insert into sink values (1) returning timestamp '2020-01-02 03:04:05' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin open c for select timestamp '2020-01-02 03:04:05'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 03:04:05 03:04:05 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin foreach v in array array[timestamp '2020-01-02 03:04:05'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 03:04:05 03:04:05
+NOTICE:  arr: 03:04:05 03:04:05 time without time zone
+DO
+create function fa(v time) returns text language plpgsql as $$ begin return v::text; end $$; select fa((timestamp '2020-01-02 03:04:05')::time); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 03:04:05
+(1 row)
+
+DROP FUNCTION
+create function fr() returns time language plpgsql as $$ begin return timestamp '2020-01-02 03:04:05'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+    fr    
+----------
+ 03:04:05
+(1 row)
+
+DROP FUNCTION
+\echo == time <- interval '25:00'
+== time <- interval 25:00
+do $$ declare v time; n int; c refcursor; begin v := interval '25:00'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select interval '25:00' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select 1, interval '25:00' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin execute $q$select interval '25:00'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin for v in select interval '25:00' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 01:00:00 01:00:00
+NOTICE:  for: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time := interval '25:00'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin insert into sink values (1) returning interval '25:00' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin open c for select interval '25:00'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 01:00:00 01:00:00 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin foreach v in array array[interval '25:00'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 01:00:00 01:00:00
+NOTICE:  arr: 01:00:00 01:00:00 time without time zone
+DO
+create function fa(v time) returns text language plpgsql as $$ begin return v::text; end $$; select fa((interval '25:00')::time); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 01:00:00
+(1 row)
+
+DROP FUNCTION
+create function fr() returns time language plpgsql as $$ begin return interval '25:00'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+    fr    
+----------
+ 01:00:00
+(1 row)
+
+DROP FUNCTION
+\echo == time(0) <- '10:20:30.7'::time
+== time(0) <- 10:20:30.7::time
+do $$ declare v time(0); n int; c refcursor; begin v := '10:20:30.7'::time; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin select '10:20:30.7'::time into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin select 1, '10:20:30.7'::time into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin execute $q$select '10:20:30.7'::time$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin for v in select '10:20:30.7'::time loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10:20:31 10:20:31
+NOTICE:  for: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0) := '10:20:30.7'::time; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin insert into sink values (1) returning '10:20:30.7'::time into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin open c for select '10:20:30.7'::time; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10:20:31 10:20:31 time without time zone
+DO
+do $$ declare v time(0); n int; c refcursor; begin foreach v in array array['10:20:30.7'::time] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10:20:31 10:20:31
+NOTICE:  arr: 10:20:31 10:20:31 time without time zone
+DO
+create function fa(v time(0)) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('10:20:30.7'::time)::time(0)); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 10:20:31
+(1 row)
+
+DROP FUNCTION
+create function fr() returns time(0) language plpgsql as $$ begin return '10:20:30.7'::time; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+     fr     
+------------
+ 10:20:30.7
+(1 row)
+
+DROP FUNCTION
+\echo == timetz <- '10:20:30+05'::timetz
+== timetz <- 10:20:30+05::timetz
+do $$ declare v timetz; n int; c refcursor; begin v := '10:20:30+05'::timetz; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin select '10:20:30+05'::timetz into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin select 1, '10:20:30+05'::timetz into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin execute $q$select '10:20:30+05'::timetz$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin for v in select '10:20:30+05'::timetz loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10:20:30+05 10:20:30+05
+NOTICE:  for: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz := '10:20:30+05'::timetz; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin insert into sink values (1) returning '10:20:30+05'::timetz into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin open c for select '10:20:30+05'::timetz; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10:20:30+05 10:20:30+05 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin foreach v in array array['10:20:30+05'::timetz] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10:20:30+05 10:20:30+05
+NOTICE:  arr: 10:20:30+05 10:20:30+05 time with time zone
+DO
+create function fa(v timetz) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('10:20:30+05'::timetz)::timetz); drop function fa;
+CREATE FUNCTION
+     fa      
+-------------
+ 10:20:30+05
+(1 row)
+
+DROP FUNCTION
+create function fr() returns timetz language plpgsql as $$ begin return '10:20:30+05'::timetz; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+     fr      
+-------------
+ 10:20:30+05
+(1 row)
+
+DROP FUNCTION
+\echo == timetz <- '10:20'::time
+== timetz <- 10:20::time
+do $$ declare v timetz; n int; c refcursor; begin v := '10:20'::time; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin select '10:20'::time into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin select 1, '10:20'::time into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin execute $q$select '10:20'::time$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin for v in select '10:20'::time loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10:20:00+09 10:20:00+09
+NOTICE:  for: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz := '10:20'::time; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin insert into sink values (1) returning '10:20'::time into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin open c for select '10:20'::time; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10:20:00+09 10:20:00+09 time with time zone
+DO
+do $$ declare v timetz; n int; c refcursor; begin foreach v in array array['10:20'::time] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10:20:00+09 10:20:00+09
+NOTICE:  arr: 10:20:00+09 10:20:00+09 time with time zone
+DO
+create function fa(v timetz) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('10:20'::time)::timetz); drop function fa;
+CREATE FUNCTION
+     fa      
+-------------
+ 10:20:00+09
+(1 row)
+
+DROP FUNCTION
+create function fr() returns timetz language plpgsql as $$ begin return '10:20'::time; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+     fr      
+-------------
+ 10:20:00+09
+(1 row)
+
+DROP FUNCTION
+\echo == time <- '10:20:30+05'::timetz
+== time <- 10:20:30+05::timetz
+do $$ declare v time; n int; c refcursor; begin v := '10:20:30+05'::timetz; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select '10:20:30+05'::timetz into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin select 1, '10:20:30+05'::timetz into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin execute $q$select '10:20:30+05'::timetz$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin for v in select '10:20:30+05'::timetz loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10:20:30 10:20:30
+NOTICE:  for: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time := '10:20:30+05'::timetz; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin insert into sink values (1) returning '10:20:30+05'::timetz into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin open c for select '10:20:30+05'::timetz; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10:20:30 10:20:30 time without time zone
+DO
+do $$ declare v time; n int; c refcursor; begin foreach v in array array['10:20:30+05'::timetz] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10:20:30 10:20:30
+NOTICE:  arr: 10:20:30 10:20:30 time without time zone
+DO
+create function fa(v time) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('10:20:30+05'::timetz)::time); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 10:20:30
+(1 row)
+
+DROP FUNCTION
+create function fr() returns time language plpgsql as $$ begin return '10:20:30+05'::timetz; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+    fr    
+----------
+ 10:20:30
+(1 row)
+
+DROP FUNCTION
+\echo == date <- timestamp '2020-01-02 03:04:05'
+== date <- timestamp 2020-01-02 03:04:05
+do $$ declare v date; n int; c refcursor; begin v := timestamp '2020-01-02 03:04:05'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin select timestamp '2020-01-02 03:04:05' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin select 1, timestamp '2020-01-02 03:04:05' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin execute $q$select timestamp '2020-01-02 03:04:05'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin for v in select timestamp '2020-01-02 03:04:05' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 2020-01-02 2020-01-02
+NOTICE:  for: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date := timestamp '2020-01-02 03:04:05'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin insert into sink values (1) returning timestamp '2020-01-02 03:04:05' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin open c for select timestamp '2020-01-02 03:04:05'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 2020-01-02 2020-01-02 date
+DO
+do $$ declare v date; n int; c refcursor; begin foreach v in array array[timestamp '2020-01-02 03:04:05'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 2020-01-02 2020-01-02
+NOTICE:  arr: 2020-01-02 2020-01-02 date
+DO
+create function fa(v date) returns text language plpgsql as $$ begin return v::text; end $$; select fa((timestamp '2020-01-02 03:04:05')::date); drop function fa;
+CREATE FUNCTION
+     fa     
+------------
+ 2020-01-02
+(1 row)
+
+DROP FUNCTION
+create function fr() returns date language plpgsql as $$ begin return timestamp '2020-01-02 03:04:05'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+     fr     
+------------
+ 2020-01-02
+(1 row)
+
+DROP FUNCTION
+\echo == timestamptz <- date '2020-01-02'
+== timestamptz <- date 2020-01-02
+do $$ declare v timestamptz; n int; c refcursor; begin v := date '2020-01-02'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin select date '2020-01-02' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin select 1, date '2020-01-02' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin execute $q$select date '2020-01-02'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin for v in select date '2020-01-02' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09
+NOTICE:  for: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz := date '2020-01-02'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin insert into sink values (1) returning date '2020-01-02' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin open c for select date '2020-01-02'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+do $$ declare v timestamptz; n int; c refcursor; begin foreach v in array array[date '2020-01-02'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09
+NOTICE:  arr: 2020-01-02 00:00:00+09 2020-01-02 00:00:00+09 timestamp with time zone
+DO
+create function fa(v timestamptz) returns text language plpgsql as $$ begin return v::text; end $$; select fa((date '2020-01-02')::timestamptz); drop function fa;
+CREATE FUNCTION
+           fa           
+------------------------
+ 2020-01-02 00:00:00+09
+(1 row)
+
+DROP FUNCTION
+create function fr() returns timestamptz language plpgsql as $$ begin return date '2020-01-02'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+           fr           
+------------------------
+ 2020-01-02 00:00:00+09
+(1 row)
+
+DROP FUNCTION
+\echo == timestamp <- timestamptz '2020-01-02 03:04:05+00'
+== timestamp <- timestamptz 2020-01-02 03:04:05+00
+do $$ declare v timestamp; n int; c refcursor; begin v := timestamptz '2020-01-02 03:04:05+00'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin select timestamptz '2020-01-02 03:04:05+00' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin select 1, timestamptz '2020-01-02 03:04:05+00' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin execute $q$select timestamptz '2020-01-02 03:04:05+00'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin for v in select timestamptz '2020-01-02 03:04:05+00' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 2020-01-02 12:04:05 2020-01-02 12:04:05
+NOTICE:  for: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp := timestamptz '2020-01-02 03:04:05+00'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin insert into sink values (1) returning timestamptz '2020-01-02 03:04:05+00' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin open c for select timestamptz '2020-01-02 03:04:05+00'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+do $$ declare v timestamp; n int; c refcursor; begin foreach v in array array[timestamptz '2020-01-02 03:04:05+00'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 2020-01-02 12:04:05 2020-01-02 12:04:05
+NOTICE:  arr: 2020-01-02 12:04:05 2020-01-02 12:04:05 timestamp without time zone
+DO
+create function fa(v timestamp) returns text language plpgsql as $$ begin return v::text; end $$; select fa((timestamptz '2020-01-02 03:04:05+00')::timestamp); drop function fa;
+CREATE FUNCTION
+         fa          
+---------------------
+ 2020-01-02 12:04:05
+(1 row)
+
+DROP FUNCTION
+create function fr() returns timestamp language plpgsql as $$ begin return timestamptz '2020-01-02 03:04:05+00'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+         fr          
+---------------------
+ 2020-01-02 12:04:05
+(1 row)
+
+DROP FUNCTION
+\echo == timestamp(0) <- timestamp '2020-01-02 03:04:05.7'
+== timestamp(0) <- timestamp 2020-01-02 03:04:05.7
+do $$ declare v timestamp(0); n int; c refcursor; begin v := timestamp '2020-01-02 03:04:05.7'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin select timestamp '2020-01-02 03:04:05.7' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin select 1, timestamp '2020-01-02 03:04:05.7' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin execute $q$select timestamp '2020-01-02 03:04:05.7'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin for v in select timestamp '2020-01-02 03:04:05.7' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 2020-01-02 03:04:06 2020-01-02 03:04:06
+NOTICE:  for: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0) := timestamp '2020-01-02 03:04:05.7'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin insert into sink values (1) returning timestamp '2020-01-02 03:04:05.7' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin open c for select timestamp '2020-01-02 03:04:05.7'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+do $$ declare v timestamp(0); n int; c refcursor; begin foreach v in array array[timestamp '2020-01-02 03:04:05.7'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 2020-01-02 03:04:06 2020-01-02 03:04:06
+NOTICE:  arr: 2020-01-02 03:04:06 2020-01-02 03:04:06 timestamp without time zone
+DO
+create function fa(v timestamp(0)) returns text language plpgsql as $$ begin return v::text; end $$; select fa((timestamp '2020-01-02 03:04:05.7')::timestamp(0)); drop function fa;
+CREATE FUNCTION
+         fa          
+---------------------
+ 2020-01-02 03:04:06
+(1 row)
+
+DROP FUNCTION
+create function fr() returns timestamp(0) language plpgsql as $$ begin return timestamp '2020-01-02 03:04:05.7'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+          fr           
+-----------------------
+ 2020-01-02 03:04:05.7
+(1 row)
+
+DROP FUNCTION
+\echo == interval <- time '10:20'
+== interval <- time 10:20
+do $$ declare v interval; n int; c refcursor; begin v := time '10:20'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin select time '10:20' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin select 1, time '10:20' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin execute $q$select time '10:20'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin for v in select time '10:20' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10:20:00 10:20:00
+NOTICE:  for: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval := time '10:20'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin insert into sink values (1) returning time '10:20' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin open c for select time '10:20'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10:20:00 10:20:00 interval
+DO
+do $$ declare v interval; n int; c refcursor; begin foreach v in array array[time '10:20'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10:20:00 10:20:00
+NOTICE:  arr: 10:20:00 10:20:00 interval
+DO
+create function fa(v interval) returns text language plpgsql as $$ begin return v::text; end $$; select fa((time '10:20')::interval); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 10:20:00
+(1 row)
+
+DROP FUNCTION
+create function fr() returns interval language plpgsql as $$ begin return time '10:20'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+    fr    
+----------
+ 10:20:00
+(1 row)
+
+DROP FUNCTION
+\echo == interval(0) <- interval '1.7 sec'
+== interval(0) <- interval 1.7 sec
+do $$ declare v interval(0); n int; c refcursor; begin v := interval '1.7 sec'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin select interval '1.7 sec' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin select 1, interval '1.7 sec' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin execute $q$select interval '1.7 sec'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin for v in select interval '1.7 sec' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 00:00:02 00:00:02
+NOTICE:  for: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0) := interval '1.7 sec'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin insert into sink values (1) returning interval '1.7 sec' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin open c for select interval '1.7 sec'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 00:00:02 00:00:02 interval
+DO
+do $$ declare v interval(0); n int; c refcursor; begin foreach v in array array[interval '1.7 sec'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 00:00:02 00:00:02
+NOTICE:  arr: 00:00:02 00:00:02 interval
+DO
+create function fa(v interval(0)) returns text language plpgsql as $$ begin return v::text; end $$; select fa((interval '1.7 sec')::interval(0)); drop function fa;
+CREATE FUNCTION
+    fa    
+----------
+ 00:00:02
+(1 row)
+
+DROP FUNCTION
+create function fr() returns interval(0) language plpgsql as $$ begin return interval '1.7 sec'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+     fr     
+------------
+ 00:00:01.7
+(1 row)
+
+DROP FUNCTION
+\echo == bit(3) <- b'101'
+== bit(3) <- b101
+do $$ declare v bit(3); n int; c refcursor; begin v := b'101'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin select b'101' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin select 1, b'101' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin execute $q$select b'101'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin for v in select b'101' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 101 101
+NOTICE:  for: 101 101 bit
+DO
+do $$ declare v bit(3) := b'101'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin insert into sink values (1) returning b'101' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin open c for select b'101'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 101 101 bit
+DO
+do $$ declare v bit(3); n int; c refcursor; begin foreach v in array array[b'101'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 101 101
+NOTICE:  arr: 101 101 bit
+DO
+create function fa(v bit(3)) returns text language plpgsql as $$ begin return v::text; end $$; select fa((b'101')::bit(3)); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ 101
+(1 row)
+
+DROP FUNCTION
+create function fr() returns bit(3) language plpgsql as $$ begin return b'101'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr  
+-----
+ 101
+(1 row)
+
+DROP FUNCTION
+\echo == varbit <- b'101'
+== varbit <- b101
+do $$ declare v varbit; n int; c refcursor; begin v := b'101'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin select b'101' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin select 1, b'101' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin execute $q$select b'101'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin for v in select b'101' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 101 101
+NOTICE:  for: 101 101 bit varying
+DO
+do $$ declare v varbit := b'101'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin insert into sink values (1) returning b'101' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin open c for select b'101'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 101 101 bit varying
+DO
+do $$ declare v varbit; n int; c refcursor; begin foreach v in array array[b'101'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 101 101
+NOTICE:  arr: 101 101 bit varying
+DO
+create function fa(v varbit) returns text language plpgsql as $$ begin return v::text; end $$; select fa((b'101')::varbit); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ 101
+(1 row)
+
+DROP FUNCTION
+create function fr() returns varbit language plpgsql as $$ begin return b'101'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr  
+-----
+ 101
+(1 row)
+
+DROP FUNCTION
+\echo == bit varying(4) <- b'1010'
+== bit varying(4) <- b1010
+do $$ declare v bit varying(4); n int; c refcursor; begin v := b'1010'; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin select b'1010' into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin select 1, b'1010' into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin execute $q$select b'1010'$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin for v in select b'1010' loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 1010 1010
+NOTICE:  for: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4) := b'1010'; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin insert into sink values (1) returning b'1010' into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin open c for select b'1010'; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 1010 1010 bit varying
+DO
+do $$ declare v bit varying(4); n int; c refcursor; begin foreach v in array array[b'1010'] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 1010 1010
+NOTICE:  arr: 1010 1010 bit varying
+DO
+create function fa(v bit varying(4)) returns text language plpgsql as $$ begin return v::text; end $$; select fa((b'1010')::bit varying(4)); drop function fa;
+CREATE FUNCTION
+  fa  
+------
+ 1010
+(1 row)
+
+DROP FUNCTION
+create function fr() returns bit varying(4) language plpgsql as $$ begin return b'1010'; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr  
+------
+ 1010
+(1 row)
+
+DROP FUNCTION
+do $$ declare v cidr; n int; c refcursor; begin v := '10.0.0.0/8'::inet; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin select '10.0.0.0/8'::inet into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin select 1, '10.0.0.0/8'::inet into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin execute $q$select '10.0.0.0/8'::inet$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin for v in select '10.0.0.0/8'::inet loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 10.0.0.0/8 10.0.0.0/8
+NOTICE:  for: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr := '10.0.0.0/8'::inet; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin insert into sink values (1) returning '10.0.0.0/8'::inet into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin open c for select '10.0.0.0/8'::inet; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+do $$ declare v cidr; n int; c refcursor; begin foreach v in array array['10.0.0.0/8'::inet] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 10.0.0.0/8 10.0.0.0/8
+NOTICE:  arr: 10.0.0.0/8 10.0.0.0/8 cidr
+DO
+create function fr() returns cidr language plpgsql as $$ begin return '10.0.0.0/8'::inet; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+     fr     
+------------
+ 10.0.0.0/8
+(1 row)
+
+DROP FUNCTION
+\echo == jsonb <- '{"b":1,"a":2}'::json
+== jsonb <- {"b":1,"a":2}::json
+do $$ declare v jsonb; n int; c refcursor; begin v := '{"b":1,"a":2}'::json; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin select '{"b":1,"a":2}'::json into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin select 1, '{"b":1,"a":2}'::json into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin execute $q$select '{"b":1,"a":2}'::json$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin for v in select '{"b":1,"a":2}'::json loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: {"a": 2, "b": 1} {"a": 2, "b": 1}
+NOTICE:  for: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb := '{"b":1,"a":2}'::json; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin insert into sink values (1) returning '{"b":1,"a":2}'::json into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin open c for select '{"b":1,"a":2}'::json; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+do $$ declare v jsonb; n int; c refcursor; begin foreach v in array array['{"b":1,"a":2}'::json] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: {"a": 2, "b": 1} {"a": 2, "b": 1}
+NOTICE:  arr: {"a": 2, "b": 1} {"a": 2, "b": 1} jsonb
+DO
+create function fa(v jsonb) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('{"b":1,"a":2}'::json)::jsonb); drop function fa;
+CREATE FUNCTION
+        fa        
+------------------
+ {"a": 2, "b": 1}
+(1 row)
+
+DROP FUNCTION
+create function fr() returns jsonb language plpgsql as $$ begin return '{"b":1,"a":2}'::json; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+        fr        
+------------------
+ {"a": 2, "b": 1}
+(1 row)
+
+DROP FUNCTION
+\echo == bool <- 'yes'::text
+== bool <- yes::text
+do $$ declare v bool; n int; c refcursor; begin v := 'yes'::text; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin select 'yes'::text into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin select 1, 'yes'::text into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin execute $q$select 'yes'::text$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin for v in select 'yes'::text loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: t true
+NOTICE:  for: t true boolean
+DO
+do $$ declare v bool := 'yes'::text; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin insert into sink values (1) returning 'yes'::text into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin open c for select 'yes'::text; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: t true boolean
+DO
+do $$ declare v bool; n int; c refcursor; begin foreach v in array array['yes'::text] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: t true
+NOTICE:  arr: t true boolean
+DO
+create function fa(v bool) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('yes'::text)::bool); drop function fa;
+CREATE FUNCTION
+  fa  
+------
+ true
+(1 row)
+
+DROP FUNCTION
+create function fr() returns bool language plpgsql as $$ begin return 'yes'::text; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+ t
+(1 row)
+
+DROP FUNCTION
+\echo == bytea <- '\x4142'::bytea
+== bytea <- A42::bytea
+do $$ declare v bytea; n int; c refcursor; begin v := '\x4142'::bytea; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin select '\x4142'::bytea into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin select 1, '\x4142'::bytea into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin execute $q$select '\x4142'::bytea$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin for v in select '\x4142'::bytea loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: \x4142 \x4142
+NOTICE:  for: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea := '\x4142'::bytea; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin insert into sink values (1) returning '\x4142'::bytea into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin open c for select '\x4142'::bytea; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: \x4142 \x4142 bytea
+DO
+do $$ declare v bytea; n int; c refcursor; begin foreach v in array array['\x4142'::bytea] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: \x4142 \x4142
+NOTICE:  arr: \x4142 \x4142 bytea
+DO
+create function fa(v bytea) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('\x4142'::bytea)::bytea); drop function fa;
+CREATE FUNCTION
+   fa   
+--------
+ \x4142
+(1 row)
+
+DROP FUNCTION
+create function fr() returns bytea language plpgsql as $$ begin return '\x4142'::bytea; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+   fr   
+--------
+ \x4142
+(1 row)
+
+DROP FUNCTION
+\echo == name <- 'abc'::text
+== name <- abc::text
+do $$ declare v name; n int; c refcursor; begin v := 'abc'::text; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin select 'abc'::text into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin select 1, 'abc'::text into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin execute $q$select 'abc'::text$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin for v in select 'abc'::text loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: abc abc
+NOTICE:  for: abc abc name
+DO
+do $$ declare v name := 'abc'::text; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin insert into sink values (1) returning 'abc'::text into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin open c for select 'abc'::text; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: abc abc name
+DO
+do $$ declare v name; n int; c refcursor; begin foreach v in array array['abc'::text] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: abc abc
+NOTICE:  arr: abc abc name
+DO
+create function fa(v name) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('abc'::text)::name); drop function fa;
+CREATE FUNCTION
+ fa  
+-----
+ abc
+(1 row)
+
+DROP FUNCTION
+create function fr() returns name language plpgsql as $$ begin return 'abc'::text; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr  
+-----
+ abc
+(1 row)
+
+DROP FUNCTION
+\echo == oid <- 7
+== oid <- 7
+do $$ declare v oid; n int; c refcursor; begin v := 7; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin select 7 into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin select 1, 7 into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin execute $q$select 7$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin for v in select 7 loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 7 7
+NOTICE:  for: 7 7 oid
+DO
+do $$ declare v oid := 7; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin insert into sink values (1) returning 7 into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin open c for select 7; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 7 7 oid
+DO
+do $$ declare v oid; n int; c refcursor; begin foreach v in array array[7] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 7 7
+NOTICE:  arr: 7 7 oid
+DO
+create function fa(v oid) returns text language plpgsql as $$ begin return v::text; end $$; select fa((7)::oid); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ 7
+(1 row)
+
+DROP FUNCTION
+create function fr() returns oid language plpgsql as $$ begin return 7; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+  7
+(1 row)
+
+DROP FUNCTION
+\echo == uuid <- 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text
+== uuid <- A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11::text
+do $$ declare v uuid; n int; c refcursor; begin v := 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin select 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin select 1, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin execute $q$select 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin for v in select 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+NOTICE:  for: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid := 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin insert into sink values (1) returning 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin open c for select 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+do $$ declare v uuid; n int; c refcursor; begin foreach v in array array['A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+NOTICE:  arr: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 uuid
+DO
+create function fa(v uuid) returns text language plpgsql as $$ begin return v::text; end $$; select fa(('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text)::uuid); drop function fa;
+CREATE FUNCTION
+                  fa                  
+--------------------------------------
+ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+(1 row)
+
+DROP FUNCTION
+create function fr() returns uuid language plpgsql as $$ begin return 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+                  fr                  
+--------------------------------------
+ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+(1 row)
+
+DROP FUNCTION
+\echo == int[] <- array[1.6,2.4]
+== int[] <- array[1.6,2.4]
+do $$ declare v int[]; n int; c refcursor; begin v := array[1.6,2.4]; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[]; n int; c refcursor; begin select array[1.6,2.4] into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[]; n int; c refcursor; begin select 1, array[1.6,2.4] into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[]; n int; c refcursor; begin execute $q$select array[1.6,2.4]$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[]; n int; c refcursor; begin for v in select array[1.6,2.4] loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: {2,2} {2,2}
+NOTICE:  for: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[] := array[1.6,2.4]; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[]; n int; c refcursor; begin insert into sink values (1) returning array[1.6,2.4] into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: {2,2} {2,2} integer[]
+DO
+do $$ declare v int[]; n int; c refcursor; begin open c for select array[1.6,2.4]; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: {2,2} {2,2} integer[]
+DO
+create function fa(v int[]) returns text language plpgsql as $$ begin return v::text; end $$; select fa((array[1.6,2.4])::int[]); drop function fa;
+CREATE FUNCTION
+  fa   
+-------
+ {2,2}
+(1 row)
+
+DROP FUNCTION
+create function fr() returns int[] language plpgsql as $$ begin return array[1.6,2.4]; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr   
+-------
+ {2,2}
+(1 row)
+
+DROP FUNCTION
+\echo == text[] <- array[1,2]
+== text[] <- array[1,2]
+do $$ declare v text[]; n int; c refcursor; begin v := array[1,2]; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: {1,2} {1,2} text[]
+DO
+do $$ declare v text[]; n int; c refcursor; begin select array[1,2] into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: {1,2} {1,2} text[]
+DO
+do $$ declare v text[]; n int; c refcursor; begin select 1, array[1,2] into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: {1,2} {1,2} text[]
+DO
+do $$ declare v text[]; n int; c refcursor; begin execute $q$select array[1,2]$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: {1,2} {1,2} text[]
+DO
+do $$ declare v text[]; n int; c refcursor; begin for v in select array[1,2] loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: {1,2} {1,2}
+NOTICE:  for: {1,2} {1,2} text[]
+DO
+do $$ declare v text[] := array[1,2]; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: {1,2} {1,2} text[]
+DO
+do $$ declare v text[]; n int; c refcursor; begin insert into sink values (1) returning array[1,2] into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: {1,2} {1,2} text[]
+DO
+do $$ declare v text[]; n int; c refcursor; begin open c for select array[1,2]; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: {1,2} {1,2} text[]
+DO
+create function fa(v text[]) returns text language plpgsql as $$ begin return v::text; end $$; select fa((array[1,2])::text[]); drop function fa;
+CREATE FUNCTION
+  fa   
+-------
+ {1,2}
+(1 row)
+
+DROP FUNCTION
+create function fr() returns text[] language plpgsql as $$ begin return array[1,2]; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+  fr   
+-------
+ {1,2}
+(1 row)
+
+DROP FUNCTION
+\echo == date[] <- array[timestamp '2020-01-02 03:04:05']
+== date[] <- array[timestamp 2020-01-02 03:04:05]
+do $$ declare v date[]; n int; c refcursor; begin v := array[timestamp '2020-01-02 03:04:05']; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[]; n int; c refcursor; begin select array[timestamp '2020-01-02 03:04:05'] into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[]; n int; c refcursor; begin select 1, array[timestamp '2020-01-02 03:04:05'] into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[]; n int; c refcursor; begin execute $q$select array[timestamp '2020-01-02 03:04:05']$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[]; n int; c refcursor; begin for v in select array[timestamp '2020-01-02 03:04:05'] loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: {2020-01-02} {2020-01-02}
+NOTICE:  for: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[] := array[timestamp '2020-01-02 03:04:05']; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[]; n int; c refcursor; begin insert into sink values (1) returning array[timestamp '2020-01-02 03:04:05'] into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: {2020-01-02} {2020-01-02} date[]
+DO
+do $$ declare v date[]; n int; c refcursor; begin open c for select array[timestamp '2020-01-02 03:04:05']; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: {2020-01-02} {2020-01-02} date[]
+DO
+create function fa(v date[]) returns text language plpgsql as $$ begin return v::text; end $$; select fa((array[timestamp '2020-01-02 03:04:05'])::date[]); drop function fa;
+CREATE FUNCTION
+      fa      
+--------------
+ {2020-01-02}
+(1 row)
+
+DROP FUNCTION
+create function fr() returns date[] language plpgsql as $$ begin return array[timestamp '2020-01-02 03:04:05']; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+      fr      
+--------------
+ {2020-01-02}
+(1 row)
+
+DROP FUNCTION
+\echo == money <- 12.5::numeric
+== money <- 12.5::numeric
+do $$ declare v money; n int; c refcursor; begin v := 12.5::numeric; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin select 12.5::numeric into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin select 1, 12.5::numeric into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin execute $q$select 12.5::numeric$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin for v in select 12.5::numeric loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: $12.50 $12.50
+NOTICE:  for: $12.50 $12.50 money
+DO
+do $$ declare v money := 12.5::numeric; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin insert into sink values (1) returning 12.5::numeric into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin open c for select 12.5::numeric; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: $12.50 $12.50 money
+DO
+do $$ declare v money; n int; c refcursor; begin foreach v in array array[12.5::numeric] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: $12.50 $12.50
+NOTICE:  arr: $12.50 $12.50 money
+DO
+create function fa(v money) returns text language plpgsql as $$ begin return v::text; end $$; select fa((12.5::numeric)::money); drop function fa;
+CREATE FUNCTION
+   fa   
+--------
+ $12.50
+(1 row)
+
+DROP FUNCTION
+create function fr() returns money language plpgsql as $$ begin return 12.5::numeric; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+   fr   
+--------
+ $12.50
+(1 row)
+
+DROP FUNCTION
+\echo == real <- 1::int
+== real <- 1::int
+do $$ declare v real; n int; c refcursor; begin v := 1::int; raise notice 'assign: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  assign: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin select 1::int into v; raise notice 'into: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin select 1, 1::int into n, v; raise notice 'into2: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  into2: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin execute $q$select 1::int$q$ into v; raise notice 'exec: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  exec: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin for v in select 1::int loop raise notice 'for: % %', v, v::text; end loop; raise notice 'for: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  for: 1 1
+NOTICE:  for: 1 1 real
+DO
+do $$ declare v real := 1::int; begin  raise notice 'default: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  default: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin insert into sink values (1) returning 1::int into v; raise notice 'returning: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  returning: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin open c for select 1::int; fetch c into v; close c; raise notice 'fetch: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  fetch: 1 1 real
+DO
+do $$ declare v real; n int; c refcursor; begin foreach v in array array[1::int] loop raise notice 'arr: % %', v, v::text; end loop; raise notice 'arr: % % %', v, v::text, pg_typeof(v); end $$;
+NOTICE:  arr: 1 1
+NOTICE:  arr: 1 1 real
+DO
+create function fa(v real) returns text language plpgsql as $$ begin return v::text; end $$; select fa((1::int)::real); drop function fa;
+CREATE FUNCTION
+ fa 
+----
+ 1
+(1 row)
+
+DROP FUNCTION
+create function fr() returns real language plpgsql as $$ begin return 1::int; end $$; select fr(); drop function fr;
+CREATE FUNCTION
+ fr 
+----
+  1
+(1 row)
+
+DROP FUNCTION

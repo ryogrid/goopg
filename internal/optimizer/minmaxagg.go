@@ -151,19 +151,31 @@ func minmaxInitPlan(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catal
 }
 
 // minmaxOfConstant is it for a constant: "arg IS NOT NULL" is the one-time filter
-// of a Result above the first row of the table.
+// of a Result above the first row of the table, which any path gives.
 func minmaxOfConstant(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog, child Node, a *AggregateCall) Node {
-	id := scanIdentityOf(child)
 	typ, ok := ExprResultType(a.Arg)
-	if !ok || s.Where != nil || id == nil || id.table == nil || id.table.ForeignServerName != "" {
+	if pr, isProject := child.(*Project); isProject && len(NodeSublinks(pr)) == 0 {
+		child = pr.Child // a constant reads no column
+	}
+	scan := child
+	if f, isFilter := child.(*Filter); isFilter {
+		scan = f.Child
+	}
+	table := scanTable(scan)
+	if !ok || table == nil || table.ForeignServerName != "" {
 		return nil
 	}
 	pos := s.Pos()
 	col := SchemaColumn{Name: a.Name, Type: typ, SourceTableIdx: 1}
-	seq := &SeqScan{pos: pos, Table: id.table, schema: tableSchemaWithSource(id.table, 1)}
-	stampMinMaxSeqScanCost(seq, cat, ctx.settings.costParams(), id.table, nil, 1, TupleWidth(Schema{col}))
+	if _, whole := scan.(*IndexOnlyScan); whole && s.Where == nil && ctx.settings.EnableSeqScan {
+		seq := &SeqScan{pos: pos, Table: table, schema: tableSchemaWithSource(table, 1)} // gives the first row sooner
+		stampMinMaxSeqScanCost(seq, cat, ctx.settings.costParams(), table, nil, 1, TupleWidth(Schema{col}))
+		child = seq
+	} else if planHasOuterRef(child) || len(NodeSublinks(child)) > 0 || len(NodeSublinks(scan)) > 0 {
+		return nil // the plan of the aggregation is one query level further out
+	}
 	res := &Result{pos: pos, Targets: []Expr{a.Arg}, OneTimeFilter: &IsNullExpr{pos: pos, Operand: a.Arg, Negated: true},
-		Child: seq, schema: Schema{col}}
+		Child: child, schema: Schema{col}}
 	return &Limit{pos: pos, Child: res, Limit: &IntegerConst{pos: pos, Value: 1}}
 }
 

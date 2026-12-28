@@ -18,8 +18,12 @@ func (x *ownXact) wireStatementLocks(ectx *executor.Context, epoch uint64) {
 	if !x.open {
 		return // the block's locks are held by the connection
 	}
+	if x.backendID != 0 {
+		ectx.BackendID = x.backendID // a later statement of a pipeline
+		return
+	}
 	backendID := lmgr.BackendID(x.s.nextBackendID.Add(1))
-	ectx.BackendID = backendID
+	x.backendID, ectx.BackendID = backendID, backendID
 	x.releaseLocks = func() {
 		if x.connTx != nil {
 			x.connTx.StmtFastLocks.Release()

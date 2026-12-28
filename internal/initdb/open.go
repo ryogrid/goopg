@@ -864,6 +864,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return storage.LSN(end), nil
 	}
 
+	logHeapMultiInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offsets []uint16, tuples [][]byte, initPage, last bool, images ...storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeHeapMultiInsertPG(rel, blk, offsets, tuples, initPage, last, visibleCleared(rel, blk), images...)
+		if err != nil {
+			return 0, err
+		}
+		_, end, err := walWriter.Append(payload)
+		return storage.LSN(end), err
+	}
+
 	// Logical btree non-split insert change record.
 	logBtreeInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum, postingOff uint16, item []byte, images ...storage.Page) (storage.LSN, error) {
 		// A5: emit a PostgreSQL xl_btree_insert (INSERT_LEAF) record with the
@@ -1172,6 +1181,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		LogBtreeSplit:  logBtreeSplit,
 		LogHeapInsert:  logHeapInsert,
 		LogBtreeInsert: logBtreeInsert,
+
+		LogHeapMultiInsert: logHeapMultiInsert,
 
 		// M0122-0010: XLOG_BTREE_INSERT_UPPER for no-split downlink inserts.
 		LogBtreeInsertUpper: logBtreeInsertUpper,
@@ -1535,6 +1546,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	cat.SetDatabaseHorizons(func(dbOid uint32) (storage.TransactionID, multixact.MultiXactId) {
 		ids := executor.DatabaseFrozenIDs(pool, txnMgr, dbOid)
 		return ids.XID, ids.Multi
+	})
+	cat.SetDatabaseLocales(func(rowOid uint32) (catalog.DatabaseLocale, bool) {
+		return executor.ReadDatabaseLocale(pool, txnMgr, rowOid)
 	})
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
@@ -3809,9 +3823,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		schema := ""
 		if tr.RelNamespace == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if recovered.physical && tr.RelNamespace == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(tr.RelNamespace); name != "" {
+		} else if name := cat.SchemaNameForOID(tr.RelNamespace, nsDBOid); name != "" {
 			// M0110-0003: a user table created in a CREATE SCHEMA namespace
 			// carries that schema's OID in relnamespace (written by
 			// syncTableToCatalogHeap via namespaceOIDForSchema). The schema
@@ -4718,9 +4730,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		schema := ""
 		if ir.nsp == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if ir.nsp == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(ir.nsp); name != "" {
+		} else if name := cat.SchemaNameForOID(ir.nsp, nsDBOid); name != "" {
 			// M0110-0003: reverse-map a user schema's namespace OID (sibling of
 			// the loadUserTablesFromHeap path) so a user-schema index reloads in
 			// its schema.

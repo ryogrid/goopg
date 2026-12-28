@@ -405,11 +405,6 @@ type Context struct {
 	// the several NewContext() sites that never populate these (COPY, DDL)
 	// then simply behave serially rather than reading a sentinel.
 
-	// MaxParallelWorkersPerGather is the effective
-	// `max_parallel_workers_per_gather`. Zero — whether set by the user or
-	// left unpopulated — means no Gather fan-out.
-	MaxParallelWorkersPerGather int
-
 	// MaxParallelWorkers is the effective cluster-wide `max_parallel_workers`
 	// cap. It bounds workers launched across all concurrent Gathers, which is
 	// what makes EXPLAIN's `Workers Launched:` differ from `Workers Planned:`.
@@ -433,11 +428,6 @@ type Context struct {
 	// Gather exists, and a Gather is only built by the wire path, which
 	// populates this.
 	ParallelLeaderParticipation bool
-
-	// DebugParallelQuery is the effective `debug_parallel_query`
-	// ("off" / "on" / "regress") — upstream's lever for forcing parallel
-	// plans in testing. Empty is equivalent to "off".
-	DebugParallelQuery string
 
 	// SharedHashBuilds carries hash-join build tables that a Gather built ONCE
 	// in the leader and published before fanning out (P8, chapter 07). A
@@ -593,6 +583,8 @@ type Context struct {
 	// operators that call TxnMgr.Begin (e.g. execBegin) can supply it.
 	ProcNum int32
 
+	// namedStores are the transition tables that the trigger function sees.
+	namedStores []catalog.NamedStore
 	// workTables are those of the recursive queries whose recursive term is running.
 	workTables map[*optimizer.WorkTable]*workTable
 
@@ -600,6 +592,15 @@ type Context struct {
 	// spill-to-disk. Zero means unlimited (no spill). Defaults to
 	// 512 MiB when the GUC is active. See milestone 0037.
 	WorkMem int64
+
+	// SessionLimits returns the settings of ExecLimits as they are now, also if this
+	// message, a function or its SET clause has changed them. If it is nil, the
+	// fields of the same names count.
+	SessionLimits func() ExecLimits
+
+	// NoWorkers: a plan that is opened now may not be run to its end, so it
+	// starts no parallel workers.
+	NoWorkers bool
 
 	// tempFiles owns every spill file WorkMem's budget forces to disk, so
 	// the statement's end unlinks them whether or not the operator that
@@ -719,6 +720,13 @@ type Context struct {
 	// a multi-statement message's implicit block. SET LOCAL outside one
 	// warns (WarnNoTransactionBlock). nil = assume inside.
 	InTransactionBlock func() bool
+	// NeedImmediateCommit is XACT_FLAGS_NEEDIMMEDIATECOMMIT: the transaction ends with
+	// the statement also where others would go on until Sync.
+	NeedImmediateCommit bool
+	// CommittedItself is set by a command that needs it and commits on its way. The
+	// flag goes with its first transaction, so in a pipeline the next statement is in
+	// a transaction block all the same.
+	CommittedItself bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
 	// the current transaction and immediately begins a fresh one (with the
@@ -1688,8 +1696,8 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1760,8 +1768,8 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return errDeadlock()
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1908,6 +1916,9 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 	statementLockPIDs.Delete(b)
 }
 
+// errRelLockNotAvailable is for a caller that knows the name of the relation.
+var errRelLockNotAvailable error = &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
 // tableLockMgr under the *transaction* backend identity
 // (TxnLockBackendID) rather than the per-statement BackendID, so the
@@ -1928,6 +1939,22 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 // historical display-only behaviour and never leaks a lock that nothing
 // would release.
 func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
+	bs, _ := c.Session.(*BasicSession)
+	if bs == nil || bs.SavepointDepth() == 0 || c.TxnLockBackendID == 0 || c.TxnFastLocks == nil {
+		return c.lockRelTxn(rel, mode, nowait)
+	}
+	tag := c.relLockTag(rel)
+	if c.TxnFastLocks.Holds(c.TxnLockBackendID, tag, mode) {
+		return nil
+	}
+	err := c.lockRelTxn(rel, mode, nowait)
+	if err == nil {
+		bs.recordSubxactLock(tag, mode)
+	}
+	return err
+}
+
+func (c *Context) lockRelTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
 	if mode == lmgr.AccessExclusiveLock {
 		c.logAccessExclusiveLock(rel)
 	}
@@ -1944,7 +1971,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 			return nil
 		}
 		if err == lmgr.ErrLockNotAvailable {
-			return &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+			return errRelLockNotAvailable
 		}
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -1962,8 +1989,8 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -2195,8 +2222,8 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 		}
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -2667,4 +2694,24 @@ func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
 		// XACT_XINFO_HAS_AE_LOCKS, or a standby never releases the lock.
 		c.TxnMgr.MarkAccessExclusiveLocked(c.TxnMgr.TopLevelXid(storage.TransactionID(xid)))
 	}
+}
+
+// ExecLimits are the settings that operators read when they start.
+type ExecLimits struct {
+	WorkMem                     int64
+	StatsTarget                 int
+	MaxParallelWorkers          int
+	MinParallelTableScanBlocks  int64
+	ParallelLeaderParticipation bool
+}
+
+func (c *Context) limits() ExecLimits {
+	l := ExecLimits{c.WorkMem, c.StatsTarget, c.MaxParallelWorkers, c.MinParallelTableScanBlocks, c.ParallelLeaderParticipation}
+	if c.SessionLimits != nil {
+		l = c.SessionLimits()
+	}
+	if c.NoWorkers {
+		l.MaxParallelWorkers = 0
+	}
+	return l
 }

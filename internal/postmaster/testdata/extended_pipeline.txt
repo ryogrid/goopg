@@ -1,0 +1,424 @@
+# setup
+CREATE TABLE t (a int PRIMARY KEY, b text)
+  CREATE TABLE
+CREATE TABLE c (a int REFERENCES t DEFERRABLE INITIALLY DEFERRED)
+  CREATE TABLE
+CREATE SEQUENCE s
+  CREATE SEQUENCE
+CREATE PROCEDURE p(n int) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (n); COMMIT; INSERT INTO t VALUES (n + 1); ROLLBACK; END $$
+  CREATE PROCEDURE
+CREATE PROCEDURE q(n int) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (n); END $$
+  CREATE PROCEDURE
+# an error undoes the statements since the last Sync
+\msg bind  INSERT INTO t VALUES (1); execute  0; bind  SELECT 1/0; execute  0; bind  INSERT INTO t VALUES (2); execute  0; sync
+  INSERT 0 1
+  ERROR 22012 division by zero
+  ready I
+\msg bind  SELECT count(*) FROM t; execute  0; sync
+  = 0
+  SELECT 1
+  ready I
+\msg bind  INSERT INTO t VALUES (3); execute  0; bind  INSERT INTO t VALUES (3); execute  0; sync
+  INSERT 0 1
+  ERROR 23505 duplicate key value violates unique constraint "t_pkey"
+  DETAIL Key (a)=(3) already exists.
+  ready I
+\msg bind  INSERT INTO t VALUES (4); execute  0; sync; bind  SELECT 1/0; execute  0; sync
+  INSERT 0 1
+  ready I
+  ERROR 22012 division by zero
+  ready I
+\msg bind  INSERT INTO t VALUES (5); execute  0; bind  SELECT nosuch; execute  0; sync
+  INSERT 0 1
+  ERROR 42703 column "nosuch" does not exist
+  ready I
+\msg bind  INSERT INTO t VALUES (6); execute  0; execute nosuch 0; sync
+  INSERT 0 1
+  ERROR 34000 portal "nosuch" does not exist
+  ready I
+\msg bind  SELECT a FROM t ORDER BY a; execute  0; sync
+  = 4
+  SELECT 1
+  ready I
+# a statement sees those before it
+\msg bind  INSERT INTO t VALUES (10, 'x'); execute  0; bind  UPDATE t SET b = b || 'y' WHERE a = 10; execute  0; bind  SELECT a, b FROM t ORDER BY a; execute  0; bind  DELETE FROM t WHERE a = 10; execute  0; bind  SELECT a, b FROM t ORDER BY a; execute  0; sync
+  INSERT 0 1
+  UPDATE 1
+  = 4|NULL
+  = 10|xy
+  SELECT 2
+  DELETE 1
+  = 4|NULL
+  SELECT 1
+  ready I
+\msg bind  CREATE TABLE n (a int); execute  0; bind  INSERT INTO n VALUES (1), (2); execute  0; bind  SELECT sum(a) FROM n; execute  0; bind  SELECT 1/0; execute  0; sync
+  CREATE TABLE
+  INSERT 0 2
+  = 3
+  SELECT 1
+  ERROR 22012 division by zero
+  ready I
+\msg bind  SELECT to_regclass('n'); execute  0; sync
+  = NULL
+  SELECT 1
+  ready I
+\msg bind  CREATE TABLE n (a int); execute  0; bind  INSERT INTO n VALUES (1), (2); execute  0; sync; bind  SELECT sum(a) FROM n; execute  0; sync
+  CREATE TABLE
+  INSERT 0 2
+  ready I
+  = 3
+  SELECT 1
+  ready I
+\msg bind  CREATE TYPE mood AS ENUM ('a'); execute  0; bind  ALTER TYPE mood ADD VALUE 'b'; execute  0; bind  SELECT 'b'::mood; execute  0; sync
+  CREATE TYPE
+  ALTER TYPE
+  = b
+  SELECT 1
+  ready I
+\msg bind  SELECT now() AS a INTO TEMP n1; execute  0; bind  SELECT pg_sleep(0.01); execute  0; bind  SELECT a = now() FROM n1; execute  0; sync; bind  SELECT a = now() FROM n1; execute  0; sync
+  SELECT 1
+  = 
+  SELECT 1
+  = t
+  SELECT 1
+  ready I
+  = f
+  SELECT 1
+  ready I
+\msg bind  SELECT nextval('s'); execute  0; bind  SELECT currval('s'), lastval(); execute  0; sync
+  = 1
+  SELECT 1
+  = 1|1
+  SELECT 1
+  ready I
+# rows in parts
+\msg bind p SELECT a FROM generate_series(1, 5) a; execute p 2; bind q INSERT INTO t VALUES (20); execute q 0; execute p 2; execute p 2; execute p 2; sync; execute p 2; sync
+  = 1
+  = 2
+  suspended
+  INSERT 0 1
+  = 3
+  = 4
+  suspended
+  = 5
+  SELECT 1
+  SELECT 0
+  ready I
+  ERROR 34000 portal "p" does not exist
+  ready I
+\msg bind p SELECT 6 / (3 - a) FROM generate_series(1, 5) a; execute p 2; sync
+  = 3
+  = 6
+  suspended
+  ready I
+\msg bind p SELECT 6 / (3 - a) FROM generate_series(1, 5) a; execute p 2; execute p 2; sync
+  = 3
+  = 6
+  suspended
+  ERROR 22012 division by zero
+  ready I
+\msg bind p SELECT count(*) FROM t; bind q INSERT INTO t VALUES (21); execute q 0; execute p 0; sync
+  INSERT 0 1
+  = 2
+  SELECT 1
+  ready I
+\msg bind p SELECT a FROM t ORDER BY a FOR UPDATE; execute p 1; bind q DELETE FROM t WHERE a = 21; execute q 0; execute p 0; sync
+  = 4
+  suspended
+  DELETE 1
+  = 20
+  SELECT 1
+  ready I
+# the commit fails
+\msg bind  INSERT INTO c VALUES (99); execute  0; sync
+  INSERT 0 1
+  ERROR 23503 insert or update on table "c" violates foreign key constraint "c_a_fkey"
+  DETAIL Key (a)=(99) is not present in table "t".
+  ready I
+\msg bind  INSERT INTO c VALUES (98); execute  0; bind  INSERT INTO t VALUES (98); execute  0; sync
+  INSERT 0 1
+  INSERT 0 1
+  ready I
+\msg bind  INSERT INTO c VALUES (97); execute  0; bind  INSERT INTO t VALUES (96); execute  0; sync
+  INSERT 0 1
+  INSERT 0 1
+  ERROR 23503 insert or update on table "c" violates foreign key constraint "c_a_fkey"
+  DETAIL Key (a)=(97) is not present in table "t".
+  ready I
+\msg bind  SET CONSTRAINTS ALL IMMEDIATE; execute  0; bind  INSERT INTO c VALUES (95); execute  0; sync
+  SET CONSTRAINTS
+  ERROR 23503 insert or update on table "c" violates foreign key constraint "c_a_fkey"
+  DETAIL Key (a)=(95) is not present in table "t".
+  ready I
+SELECT a FROM c
+  = 98
+  SELECT 1
+SELECT a FROM t ORDER BY a
+  = 4
+  = 20
+  = 98
+  SELECT 3
+# transaction control
+\msg bind  INSERT INTO t VALUES (30); execute  0; bind  ROLLBACK; execute  0; bind  INSERT INTO t VALUES (31); execute  0; sync
+  INSERT 0 1
+  ROLLBACK
+  INSERT 0 1
+  ready I
+\msg bind  INSERT INTO t VALUES (32); execute  0; bind  COMMIT; execute  0; bind  SELECT 1/0; execute  0; sync
+  INSERT 0 1
+  COMMIT
+  ERROR 22012 division by zero
+  ready I
+\msg bind  INSERT INTO t VALUES (33); execute  0; bind  BEGIN; execute  0; bind  INSERT INTO t VALUES (34); execute  0; sync; query ROLLBACK
+  INSERT 0 1
+  BEGIN
+  INSERT 0 1
+  ready T
+  ROLLBACK
+  ready I
+\msg bind  BEGIN; execute  0; bind  INSERT INTO t VALUES (35); execute  0; bind  COMMIT; execute  0; bind  INSERT INTO t VALUES (36); execute  0; bind  SELECT 1/0; execute  0; sync
+  BEGIN
+  INSERT 0 1
+  COMMIT
+  INSERT 0 1
+  ERROR 22012 division by zero
+  ready I
+\msg bind  INSERT INTO t VALUES (37); execute  0; bind  SAVEPOINT x; execute  0; sync
+  INSERT 0 1
+  ERROR 25P01 SAVEPOINT can only be used in transaction blocks
+  ready I
+\msg bind  SAVEPOINT x; execute  0; sync
+  ERROR 25P01 SAVEPOINT can only be used in transaction blocks
+  ready I
+\msg bind  INSERT INTO t VALUES (38); execute  0; bind  COMMIT AND CHAIN; execute  0; sync
+  INSERT 0 1
+  ERROR 25P01 COMMIT AND CHAIN can only be used in transaction blocks
+  ready I
+\msg bind  SELECT count(*) FROM c; execute  0; bind  SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 SET TRANSACTION ISOLATION LEVEL must be called before any query
+  ready I
+\msg bind  SET TRANSACTION READ ONLY; execute  0; bind  INSERT INTO t VALUES (39); execute  0; sync
+  SET
+  ERROR 25006 cannot execute INSERT in a read-only transaction
+  ready I
+SELECT a FROM t ORDER BY a
+  = 4
+  = 20
+  = 31
+  = 32
+  = 35
+  = 98
+  SELECT 6
+# statements that need a transaction block
+\msg bind  LOCK TABLE t; execute  0; sync
+  ERROR 25P01 LOCK TABLE can only be used in transaction blocks
+  ready I
+\msg bind  SELECT 1; execute  0; bind  LOCK TABLE t; execute  0; sync
+  = 1
+  SELECT 1
+  LOCK TABLE
+  ready I
+\msg bind  DECLARE x CURSOR FOR SELECT a FROM t; execute  0; sync
+  ERROR 25P01 DECLARE CURSOR can only be used in transaction blocks
+  ready I
+\msg bind  SELECT 1; execute  0; bind  DECLARE x CURSOR FOR SELECT a FROM t ORDER BY a; execute  0; bind  FETCH 2 FROM x; execute  0; sync; bind  FETCH 2 FROM x; execute  0; sync
+  = 1
+  SELECT 1
+  DECLARE CURSOR
+  = 4
+  = 20
+  FETCH 2
+  ready I
+  ERROR 34000 cursor "x" does not exist
+  ready I
+\msg bind  DECLARE y CURSOR WITH HOLD FOR SELECT a FROM t ORDER BY a; execute  0; bind  FETCH 1 FROM y; execute  0; sync; bind  FETCH 1 FROM y; execute  0; bind  CLOSE y; execute  0; sync
+  DECLARE CURSOR
+  = 4
+  FETCH 1
+  ready I
+  = 20
+  FETCH 1
+  CLOSE CURSOR
+  ready I
+# statements that cannot run in one
+\msg bind  VACUUM t; execute  0; bind  VACUUM t; execute  0; sync
+  VACUUM
+  ERROR 25001 VACUUM cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  VACUUM t; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 VACUUM cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  COMMIT; execute  0; bind  VACUUM t; execute  0; sync
+  = 1
+  SELECT 1
+  COMMIT
+  VACUUM
+  ready I
+\msg bind  INSERT INTO t VALUES (40); execute  0; bind  CREATE INDEX CONCURRENTLY i ON t (b); execute  0; sync
+  INSERT 0 1
+  ERROR 25001 CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+  ready I
+\msg bind  CREATE INDEX CONCURRENTLY i ON t (b); execute  0; bind  DROP INDEX CONCURRENTLY i; execute  0; bind  SELECT 1/0; execute  0; sync
+  CREATE INDEX
+  ERROR 25001 DROP INDEX CONCURRENTLY cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  DROP DATABASE nosuch; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 DROP DATABASE cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  CREATE DATABASE d1; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 CREATE DATABASE cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  DISCARD ALL; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 DISCARD ALL cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  ALTER SYSTEM SET work_mem = '5MB'; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 ALTER SYSTEM cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  DROP TABLESPACE nosuch; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 DROP TABLESPACE cannot run inside a transaction block
+  ready I
+\msg bind  SELECT 1; execute  0; bind  REINDEX TABLE CONCURRENTLY t; execute  0; sync
+  = 1
+  SELECT 1
+  ERROR 25001 REINDEX CONCURRENTLY cannot run inside a transaction block
+  ready I
+\msg bind  ANALYZE t; execute  0; bind  ANALYZE t, c; execute  0; sync
+  ANALYZE
+  ANALYZE
+  ready I
+\msg bind  CALL p(50); execute  0; sync
+  CALL
+  ready I
+\msg bind  INSERT INTO t VALUES (52); execute  0; bind  CALL p(53); execute  0; sync
+  INSERT 0 1
+  ERROR 2D000 invalid transaction termination
+  ready I
+\msg bind  INSERT INTO t VALUES (54); execute  0; bind  CALL q(55); execute  0; sync
+  INSERT 0 1
+  CALL
+  ready I
+SELECT a FROM t ORDER BY a
+  = 4
+  = 20
+  = 31
+  = 32
+  = 35
+  = 50
+  = 54
+  = 55
+  = 98
+  SELECT 9
+\msg begin; bind  SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; execute  0; bind  SHOW transaction_isolation; execute  0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  SET
+  = serializable
+  SHOW
+  ready T
+  ROLLBACK
+  ready I
+\msg begin; bind  SET LOCAL TRANSACTION READ ONLY; execute  0; bind  SHOW transaction_read_only; execute  0; bind  INSERT INTO t VALUES (59); execute  0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  SET
+  = on
+  SHOW
+  ERROR 25006 cannot execute INSERT in a read-only transaction
+  ready E
+  ROLLBACK
+  ready I
+# settings
+\msg bind  SET work_mem = '3MB'; execute  0; bind  SHOW work_mem; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+  SET
+  = 3MB
+  SHOW
+  ready I
+  = 3MB
+  SHOW
+  ready I
+\msg bind  SET work_mem = '7MB'; execute  0; bind  SELECT 1/0; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+  SET
+  ERROR 22012 division by zero
+  ready I
+  = 3MB
+  SHOW
+  ready I
+\msg bind  SET LOCAL work_mem = '8MB'; execute  0; bind  SHOW work_mem; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+  SET
+  = 8MB
+  SHOW
+  ready I
+  = 3MB
+  SHOW
+  ready I
+\msg bind  SELECT 1; execute  0; bind  SET LOCAL work_mem = '8MB'; execute  0; bind  SHOW work_mem; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+  = 1
+  SELECT 1
+  SET
+  = 8MB
+  SHOW
+  ready I
+  = 3MB
+  SHOW
+  ready I
+\msg bind  SELECT set_config('work_mem', '9MB', true); execute  0; bind  SHOW work_mem; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+  = 9MB
+  SELECT 1
+  = 9MB
+  SHOW
+  ready I
+  = 3MB
+  SHOW
+  ready I
+\msg bind  RESET work_mem; execute  0; bind  SELECT nosuch; execute  0; sync; bind  SHOW work_mem; execute  0; sync
+  RESET
+  ERROR 42703 column "nosuch" does not exist
+  ready I
+  = 3MB
+  SHOW
+  ready I
+# the scopes of SET
+\msg bind  SET SESSION work_mem = '1MB'; execute  0; bind  SHOW work_mem; execute  0; sync
+  SET
+  = 1MB
+  SHOW
+  ready I
+\msg bind  SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY; execute  0; bind  SHOW transaction_read_only; execute  0; sync
+  SET
+  = off
+  SHOW
+  ready I
+\msg bind  SHOW transaction_read_only; execute  0; bind  SHOW transaction_isolation; execute  0; sync
+  = on
+  SHOW
+  = serializable
+  SHOW
+  ready I
+\msg bind  SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; execute  0; sync
+  SET
+  ready I
+\msg bind  SET SESSION nothing; execute  0; sync
+  ERROR 42601 syntax error at end of input
+  ready I
+# a Query message without Sync before it
+\msg bind  INSERT INTO t VALUES (60); execute  0; query SELECT count(*) FROM t WHERE a = 60; sync
+  INSERT 0 1
+  columns
+  = 1
+  SELECT 1
+  ready T
+  ready I

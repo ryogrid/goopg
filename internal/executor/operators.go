@@ -1088,8 +1088,8 @@ func (o *sortOp) chunkLimit() int64 {
 	// (at bench settings a 4x band: 64 MB priced vs 256 MiB acted on).
 	// ctx.WorkMem carries session work_mem in bytes (0 = unset);
 	// explicit test override still wins, unset keeps today's constant.
-	if o.ctx != nil && o.ctx.WorkMem > 0 {
-		return o.ctx.WorkMem
+	if o.ctx != nil && o.ctx.limits().WorkMem > 0 {
+		return o.ctx.limits().WorkMem
 	}
 	return sortChunkBytes
 }
@@ -1530,7 +1530,7 @@ func (o *sortOp) sortKeyValsTID(row Row, c sortCTID) ([]Datum, error) {
 //
 // Callers are the side-channel's consumers, each before opening its child:
 // lockRowsOp (unconditional — ORDER BY ... FOR UPDATE reads the channel via
-// drainAndStamp's ms.hasCTID fallback) and the operators that evaluate
+// nextLocked's ms.hasCTID fallback) and the operators that evaluate
 // *optimizer.CTIDExpr against child slots (project/filter/aggregate, gated
 // on exprTreeUsesCTID).
 func markSortWantCTIDs(op Operator) {

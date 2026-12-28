@@ -1,3 +1,5 @@
+create database utf template template0 lc_collate 'C.UTF-8' lc_ctype 'C.UTF-8';
+\c utf
 -- The longest match wins, not the first alternative, and a part takes over the
 -- greediness of the whole.
 SELECT regexp_match('foobarbequebaz', 'foo|foobar'), substring('xabcabcy' from 'ab|abc|abcabc');

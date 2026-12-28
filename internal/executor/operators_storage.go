@@ -146,8 +146,8 @@ func wfgReaches(from, to storage.TransactionID) bool {
 		seen[cur] = true
 		if next, ok := waitForGraph[cur]; ok {
 			todo = append(todo, next)
-		} else if blockers, ok := relLockWaits[cur]; ok {
-			todo = append(todo, blockers()...)
+		} else if w, ok := relLockWaits[cur]; ok {
+			todo = append(todo, w.blockers()...)
 		} else if resolve, ok := tupleLockWaits[cur]; ok {
 			todo = append(todo, resolve()...)
 		} else if resolve, ok := wfgPseudo[cur]; ok {
@@ -2026,7 +2026,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 		// consumed by the parent or had their arena Datums
 		// promoted to owned []byte via slot.Materialize() at the
 		// retention boundary (sortOp.Open / windowOp.Open /
-		// lockRowsOp.drainAndStamp / executor.Run; aggregateOp's
+		// lockRowsOp.nextLocked / executor.Run; aggregateOp's
 		// targeted MaterializeArena in evalGroupKey + applyAgg).
 		// Reset rewinds chunk len to 0 but keeps capacity, so the
 		// next page's decode reuses the same backing bytes — no
@@ -2089,6 +2089,8 @@ func (o *seqScanOp) releasePinned() {
 // xmin = ctx.Tx.XID, and writes them through the buffer pool. Each
 // successful insert bumps RowsAffected.
 type insertOp struct {
+	capture *transitionCapture
+
 	leaves       routedLeaves
 	plan         *optimizer.Insert
 	ctx          *Context
@@ -2664,6 +2666,10 @@ func (o *insertOp) insertRows() error {
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "insert"); err != nil {
+			return err
+		}
 	}
 	// insertMissing[i]=true for every target column the source row does
 	// not provide. Computed once per Open since ColumnIndex is immutable
@@ -2801,7 +2807,7 @@ func (o *insertOp) insertRows() error {
 		}
 
 		if !isPartitioned {
-			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row, unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, o.plan.Table, cols, row, unchecked); err != nil {
 				return err
 			}
 		}
@@ -2861,7 +2867,7 @@ func (o *insertOp) insertRows() error {
 			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return cerr
 			}
-			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow, unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, partTable, partTable.Columns, partRow, unchecked); err != nil {
 				return err
 			}
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
@@ -2905,6 +2911,9 @@ func (o *insertOp) insertRows() error {
 				return serr
 			}
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
+				return err
+			}
+			if err := o.capture.add(o.ctx, "insert", partTable, nil, partRow); err != nil {
 				return err
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
@@ -2964,6 +2973,9 @@ func (o *insertOp) insertRows() error {
 		}
 		// AFTER INSERT triggers (M0097-0140) and foreign keys, queued to the
 		// end of the query (M0146-0076).
+		if err := o.capture.add(o.ctx, "insert", o.plan.Table, nil, row); err != nil {
+			return err
+		}
 		if err := queueAfterRowEvent(o.ctx, o.plan.Table, "insert", nil, row, nil, fkCheckOf(o.ctx, o.plan.Table, o.plan.Table, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 			return err
 		}
@@ -3568,6 +3580,28 @@ func indexScanBounds(ix *optimizer.IndexScan) optimizer.Expr {
 				qe = optimizer.NewComparison(q.Op, ref, q.Key)
 			}
 			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+		}
+		for _, t := range ix.SAOPTail {
+			np++
+			tref, tok := indexScanKey(ix, np)
+			if !tok {
+				return nil
+			}
+			var qe optimizer.Expr
+			if t.Array {
+				qe = optimizer.CoerceInList(&optimizer.InExpr{Operand: tref, List: append([]optimizer.Expr(nil), t.Keys...), Quantified: optimizer.SAOPArrayKey(t.Keys)})
+			} else {
+				qe = optimizer.NewComparison(parser.OpEq, tref, t.Keys[0])
+			}
+			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+			for _, q := range t.ColQuals {
+				if q.Array != nil {
+					qe = &optimizer.InExpr{Operand: tref, List: append([]optimizer.Expr(nil), q.Array...)}
+				} else {
+					qe = optimizer.NewComparison(q.Op, tref, q.Key)
+				}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+			}
 		}
 		// M0145-0029: a SAOP probe's bounds sit on the index column after it.
 		if (ix.LowKey != nil || ix.HighKey != nil) && len(ix.Index.Columns) > np+1 {
@@ -4458,6 +4492,8 @@ func tryApplyHOTUpdateOut(
 // the page has space. Falls back to the classic delete+insert pattern
 // when HOT is ineligible or the page is full.
 type updateOp struct {
+	capture *transitionCapture
+
 	plan         *optimizer.Update
 	set, check   memberExprs     // SET and WITH CHECK OPTION
 	updCols      map[string]bool // updateColumns' cache
@@ -4848,6 +4884,10 @@ func (o *updateOp) Next() (TupleSlot, error) {
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
 			return err
 		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "update"); err != nil {
+			return err
+		}
 		if err := o.updateRows(); err != nil {
 			return err
 		}
@@ -4897,6 +4937,8 @@ func (o *updateOp) updateRows() error {
 // deleteOp scans the target relation and stamps xmax on visible
 // matching tuples. v0 doesn't reclaim space here — VACUUM does that.
 type deleteOp struct {
+	capture *transitionCapture
+
 	plan         *optimizer.Delete
 	scan         *optimizer.SeqScan
 	pred         optimizer.Expr
@@ -5092,6 +5134,10 @@ func (o *deleteOp) Next() (TupleSlot, error) {
 			return o.deleteRows()
 		}
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
+			return err
+		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "delete"); err != nil {
 			return err
 		}
 		if err := o.deleteRows(); err != nil {
@@ -6840,10 +6886,6 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// which upstream also exempts from the fillfactor test (hio.c:859 checks
 	// only that the tuple physically fits) — otherwise a low-fillfactor table
 	// could reject its own brand-new page and extend forever.
-	// appendedToEmpty reports whether the last successful tryAppendToBlock
-	// put the tuple on a page that held none — heap_multi_insert's
-	// starting_with_empty_page, which the bulk path's page plan reads.
-	appendedToEmpty := false
 	onTarget := false
 	tryAppendToBlock := func(blk storage.BlockNumber, reserve int) (bool, error) {
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
@@ -6880,9 +6922,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 			ctx.Pool.Unpin(slot)
 			return false, nil
 		}
-		wasEmpty := int(storage.MustHeader(slot.Page()).Lower()) == storage.SizeOfPageHeaderData
 		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
-			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
 			// Update FSM with remaining free space (M0046-0003). Not for the
 			// session's own target page: other sessions would come to it, and it
@@ -6929,7 +6969,11 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// bistate page choice: current page, the bulk extension's next free
 	// page, the FSM, then a ramped extension (M0146-0009h).
 	if bs := ctx.bulkInsert; bs != nil && bs.rel == rel {
-		err := bs.place(ctx, targetFreeSpace, tryAppendToBlock, func() bool { return appendedToEmpty })
+		onTarget = true
+		blk, err := bs.getBuffer(ctx, targetFreeSpace, 1, tryAppendToBlock, false)
+		if err == nil {
+			bs.cur, bs.haveCur = blk, true
+		}
 		return ptr, err
 	}
 	defer func() {

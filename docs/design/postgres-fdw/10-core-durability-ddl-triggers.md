@@ -265,7 +265,7 @@ fires none. Partitions created or attached later have no trigger, and pg_trigger
 - `ExecBRInsertTriggers`: after a BEFORE ROW trigger of a cloned trigger, check the partition constraint: 0A000 `moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported`, DETAIL as there.
 - UPDATE that moves a row: BEFORE UPDATE on the source, then BEFORE DELETE and BEFORE INSERT, AFTER DELETE and AFTER INSERT; no AFTER UPDATE row trigger (`ExecCrossPartitionUpdate`).
 - ROW triggers with transition tables on a partitioned table: 0A000 (trigger.c:261); on partitions and inheritance children 465, 469.
-- Statement triggers with REFERENCING are skipped silently in `fireStatementTriggersCols`. Raise 0A000 until they work; the full feature (tuplestores per statement and command) is M, P14-17.
+- Statement triggers with REFERENCING: see "Transition tables" below.
 
 **As built (P14-4), rows and reload.** `catalog.Trigger` has `FuncOID`, `ParentOID`, `Internal`; the rows of RI and `unique_key_recheck` triggers are in `Table.InternalTriggers`, which nothing fires. The function is found by OID after ALTER FUNCTION ... RENAME; if it does not exist or goopg does not
 have it (`suppress_redundant_updates_trigger`, `tsvector_update_trigger`), firing raises an error instead of doing nothing. `tgqual` is PostgreSQL's node tree with OLD as range table entry 1 and NEW as 2. A condition without a node tree here (`old.* IS DISTINCT FROM new.*`, subscripts, ...) is stored
@@ -278,6 +278,50 @@ Not done: copies for directories of an older version (no upgrade work).
 copy indexes and foreign keys; it does now. Firing a statement trigger with REFERENCING raises 0A000 until P14-17.
 **Risk.** Trigger order: by name among the leaf's triggers; the clone has the parent's name, so the order changes only where goopg fired parent triggers separately. Deferred triggers keep the leaf's OID. pg_dump must not dump clones (`tgparentid <> 0`).
 **Tests.** Matrix of operation × through parent or leaf × created before, after, attached, detached, two levels; regress `triggers`; upstream lines of foreign partitions unchanged.
+
+### Transition tables (P14-17)
+
+**PostgreSQL 18.** A trigger `AFTER INSERT | UPDATE | DELETE ... REFERENCING OLD TABLE AS o NEW TABLE AS n` sees, as relations `o` and `n`, all rows that the statement changed through the table that it names. `MakeTransitionCaptureState` (trigger.c)
+looks at the triggers of that table, not of the partition or child that holds the row, and gives the statement up to three pairs of tuplestores, for INSERT, UPDATE and DELETE. `AfterTriggerSaveEvent` puts each row there, in the columns of the named table
+(`ExecGetChildToRootMap`). The stores belong to the query level (`AfterTriggersTableData`: relation OID, command, `closed`, `before_trig_done`, `after_trig_done`), so statements of one WITH query share them. `closed` is set when the first trigger that uses them runs;
+rows that are changed later at the same level, by actions of foreign keys, go to new stores and fire the statement triggers once more. The same record decides that statement triggers fire once (`before_stmt_triggers_fired`, `cancel_prior_stmt_triggers`).
+PL/pgSQL registers the stores for the statements of this call of the function (`SPI_register_trigger_data`): an *ephemeral named relation*, looked up after the WITH queries and before the catalog, if the name has no schema.
+
+**Before.** The clause was parsed, stored and shown by `pg_get_triggerdef`. Statement triggers with it raised 0A000 when they fired; row triggers ignored it and the function did not find the relation.
+Foreign partitions already refused to collect rows (`capturesRows`, `foreignRouter.captures`), and COPY into a partitioned table with such a trigger inserts row by row, as PostgreSQL does.
+
+**Collecting.** `transition_tables.go`:
+
+- `triggerTable{tbl, event, taken, beforeDone, old, new *tupleStore}`, a list in `afterTriggerQuery`; `tableOf(tbl, event)` is `GetAfterTriggersTableData`. `queueAfterStatementTriggers` cancels only events of the same record, so a closed one keeps its triggers.
+- `captureTransitions(ctx, target, events...)` is `MakeTransitionCaptureState`: nil without such a trigger (disabled ones count, as in PostgreSQL), and then nothing else happens for any row. A trigger's `tgenabled` and WHEN are looked at when it fires.
+- `capture.add(event, member, oldRow, newRow)` before the row's event is queued. The row is detoasted and put into the columns of the target by name (`rowOfParent`), without columns that only the child has. It owns its bytes: a scanned row can point into a page. The caller names the event: a row that
+  UPDATE moves to another partition is an update for the stores and DELETE and INSERT for the row triggers; one that MERGE moves is DELETE and INSERT for both (`mtstate->operation == CMD_UPDATE` in `ExecInsert` and `ExecDelete`). A member without triggers of its own is the usual case, so this comes
+  before the early return of `queueAfterRowEvent`.
+- Callers: INSERT (also the batches), COPY, UPDATE and DELETE of tables, partitions and inheritance trees, ON CONFLICT DO UPDATE (update stores for the changed row, insert stores for a new one), MERGE (all three), and the actions of foreign keys, whose target is the table that has the key.
+  The operators that foreign keys and MERGE build without Open get it from their maker. No capture: TRUNCATE, views (refused at CREATE TRIGGER), and logical replication's apply, as `execReplication.c`; there a function does not find the name (42P01). COPY has its own level, and its statement triggers go through the queue as well. A foreign member raises 0A000 `cannot collect transition tuples from child foreign tables` when a row of it is changed, not before (`ExecAR*Triggers`), and a change that the server could do alone is not sent.
+- The stores are `tupleStore`s with `work_mem`, which go to disk when they grow. They exist from the start, so no rows is an empty relation. `endTables` closes them when the level ends or is given up, so that a loop with exception blocks keeps none. A closed store is not an empty one: a scan of it (a returned cursor) raises an error. PostgreSQL has no test there and reads freed memory.
+- Without a level (`ctx.afterTrigQuery == nil`) a table with such a trigger raises an internal error, as `MakeTransitionCaptureState() called outside of query`.
+
+**Queue.** `afterTriggerEvent` gets the record. A row or statement trigger with the clause gets its stores when it fires, and the record is closed then; one whose WHEN is false does not close it. Known deviation, as before: `tgenabled`, WHEN and the columns are looked at when the trigger fires, in PostgreSQL when the event is queued. A row trigger sees all rows of the statement, not its own: the events run after the statement.
+
+**The name in a statement of the function.** `Context.namedStores` (name, columns, row count, store) is set for the body and its DECLARE defaults, and cleared for a function, DO block or CALL below it (a new SPI level). `ctxPlanCatalog` adds them to the catalog it makes; `storedPlanCatalog` (CHECK, defaults, generated columns,
+WHEN, index predicates) does not, and the result is never kept in `PlanCatalog`. From there they are entries of `planState.ctes` before the first WITH list is planned, as the working table of a recursive query is, so what looks at that scope knows the kind already; `hideStatementScope` clears them for the body of a view. The analyzer and
+`permissions.go` have scopes of their own and ask for the names after the WITH queries, without an outer scope: a statement of the function is still at the top level, where a WITH query may change data.
+
+- A WITH query of the same name wins in FROM; a name with a schema is the table. A target is the other way round (`setTargetTable`): `WITH o AS (...) INSERT INTO o` is refused.
+- CREATE TABLE AS sees the names. CREATE MATERIALIZED VIEW does, and raises 0A000 `transition table "o" cannot be referenced in a persistent object`; CREATE VIEW does not see them. COPY, LOCK, TRUNCATE and other commands with a table's name take the table.
+- The plan node is a `WorkTableScan` with a `Store`: rows as counted, the costs are the same (`cost_namedtuplestorescan`); EXPLAIN writes `Named Tuplestore Scan`, without the name, as PostgreSQL. Statistics are none (`examine_variable` knows no such relation), types and collations are the table's. No parallel plan (`set_rel_consider_parallel`).
+- The whole row (`o`, `o.*`, `o::text`) has the table's row type (`reliddesc`). There are no system columns: 42703.
+- INSERT, UPDATE, DELETE, MERGE into the name: 0A000 `relation "o" cannot be the target of a modifying statement`, before a table of that name is looked up. `FOR UPDATE OF o`: 0A000 `FOR UPDATE cannot be applied to a named tuplestore`. A plain FOR UPDATE leaves it out.
+- `EXECUTE`, cursors and FOR loops see it, since they plan in the same context. goopg plans each execution, so no kept plan points to an old store. The store is read by several scans at once: each has its own reader. 
+
+**Errors at CREATE TRIGGER.** All of `CreateTriggerFiringOn` (trigger.c:416-600), in its order. The grammar knows `OLD ROW` and `NEW ROW` for their message, and no REFERENCING for constraint triggers.
+
+**Virtual generated columns.** PostgreSQL 18.3 raises an internal error (`unexpected virtual generated column reference`) when a function reads one of a transition table. goopg computes the value.
+
+**Risk.** A statement without such triggers must not become slower: one test of a pointer for each row. The planner sees another name scope only in a trigger with these relations. TPC-H and TPC-DS plans do not change.
+
+**Tests.** `testdata/tables/transition_tables.sql` with PostgreSQL's output; `placement.sql` for foreign partitions.
 
 ## 10. Locking clauses
 

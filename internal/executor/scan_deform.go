@@ -331,8 +331,8 @@ func deformBoundBelow(parent optimizer.Node, incoming int) int {
 		// filterPred (EPQ recheck) is extracted from the child Filter's
 		// own predicate at Open, already folded while descending through
 		// that Filter in the same coordinates — nothing extra to fold
-		// here beyond the lifted LIMIT/OFFSET expressions.
-		return deformFoldRefs(incoming, p.LimitCount, p.OffsetCount)
+		// here.
+		return incoming
 	case *optimizer.Result:
 		bound := deformFoldRefs(incoming, p.Targets...)
 		return deformFoldRefs(bound, p.OneTimeFilter)
@@ -894,9 +894,7 @@ func deformLateralOuterRefs(right optimizer.Node) int {
 	case *optimizer.Memoize:
 		return deformLateralOuterRefs(in.Child)
 	case *optimizer.IndexScan:
-		keys = append(deformNLIOuterKeyExprs(in), in.SAOPKeys...)
-		keys = append(keys, in.RangePrefix...)
-		cond = in.Cond
+		keys, cond = deformNLIOuterKeyExprs(in), in.Cond
 	case *optimizer.IndexOnlyScan:
 		keys, cond = deformNLIOuterKeyExprs(in), in.Cond
 	default:
@@ -1027,13 +1025,15 @@ func deformNLIOuterBound(p *optimizer.NestedLoopIndexJoin, incoming int) int {
 func deformNLIOuterKeyExprs(inner optimizer.Node) []optimizer.Expr {
 	switch in := inner.(type) {
 	case *optimizer.IndexScan:
-		out := make([]optimizer.Expr, 0, len(in.Keys)+3)
+		out := make([]optimizer.Expr, 0, len(in.Keys)+len(in.RangePrefix)+len(in.SAOPKeys)+3)
 		out = append(out, in.Key, in.LowKey, in.HighKey)
-		return append(out, in.Keys...)
+		out = append(out, in.Keys...)
+		out = append(out, in.RangePrefix...)
+		return append(out, optimizer.SAOPProbeExprs(in.SAOPKeys, in.SAOPTail)...)
 	case *optimizer.IndexOnlyScan:
 		out := make([]optimizer.Expr, 0, len(in.Keys)+len(in.SAOPKeys)+3)
 		out = append(out, in.Key, in.LowKey, in.HighKey)
-		out = append(out, in.SAOPKeys...)
+		out = append(out, optimizer.SAOPProbeExprs(in.SAOPKeys, in.SAOPTail)...)
 		return append(out, in.Keys...)
 	default:
 		return nil

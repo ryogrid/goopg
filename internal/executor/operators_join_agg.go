@@ -23,7 +23,7 @@ import (
 
 // joinRowCTID carries the heap tuple identifier captured for one left-side row
 // during the eager nested-loop drain. Used by lockRowsOp when the scan has
-// been closed before drainAndStamp runs (M0100-0010).
+// been closed before nextLocked runs (M0100-0010).
 type joinRowCTID struct {
 	rel     storage.RelFileNode
 	ptr     storage.ItemPointer
@@ -353,7 +353,7 @@ type joinOp struct {
 	// M0118-0009 (eval-plan-qual): when a downstream LockRows (FOR UPDATE OF
 	// <rel>) needs to lock a relation that ends up on the BUILD side of a lazy
 	// hash join, the build scan is drained + closed at Open so its currentTID
-	// is gone by the time lockRowsOp.drainAndStamp runs. preserveCTIDRel is set
+	// is gone by the time lockRowsOp.nextLocked runs. preserveCTIDRel is set
 	// by lockRowsOp.Open (before child Open) to that relation; when the build
 	// side contains it, the build loop captures each build row's heap ctid into
 	// lazyHashCTID (parallel to lazyHash) and nextLazy stamps it onto the
@@ -1090,7 +1090,7 @@ const maxPresizeBuckets = 1 << 20
 func (o *joinOp) buildGeometry(ctx *Context, buildNode optimizer.Node, buildWidth int, buildIsLeft bool) hashsize.Sizing {
 	var workMem int64
 	if ctx != nil {
-		workMem = ctx.WorkMem
+		workMem = ctx.limits().WorkMem
 	}
 	// M0128-P3.2: read the post-qual row estimate from the plan — the join
 	// search's RelOptInfo.Rows already has baserestrictinfo selectivity applied,

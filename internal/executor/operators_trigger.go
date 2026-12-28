@@ -110,6 +110,12 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
+		var err error
+		if timingLow == "after" {
+			if trigCtx.Stores, err = transitionTables(ctx, trig); err != nil {
+				return nil, false, err
+			}
+		}
 		retRow, ok, err := executePLpgSQLTriggerBody(r, trigCtx, ctx)
 		if err != nil {
 			// A trigger body raised an exception or hit a runtime error;
@@ -172,10 +178,6 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 		} else if !pass {
 			continue
 		}
-		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
-			return &ExecError{Code: "0A000", Message: "transition tables of a trigger are not supported",
-				Detail: fmt.Sprintf("Trigger \"%s\" on table \"%s\" has a REFERENCING clause.", trig.Name, tbl.Name)}
-		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
 			return missingTriggerFunction(trig)
@@ -191,7 +193,11 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
-		_, _, err := executePLpgSQLTriggerBody(r, trigCtx, ctx)
+		var err error
+		if trigCtx.Stores, err = transitionTables(ctx, trig); err != nil {
+			return err
+		}
+		_, _, err = executePLpgSQLTriggerBody(r, trigCtx, ctx)
 		if err != nil {
 			return err
 		}

@@ -1173,7 +1173,7 @@ type ctTail struct {
 	modulus   int64
 	remainder int64
 	isHash    bool
-	hashPos   int
+	boundPos   int
 
 	withKv    []string
 	inherits  []ObjectName
@@ -1642,13 +1642,14 @@ type indexElem struct {
 // name form) or, for the parenthesised expression form, as a CollateExpr that
 // a_expr already absorbed; legacy records both as ColOrders[i].Collation
 // rather than as a CollateExpr node, so the wrapper is unwrapped here.
-func newIndexElem(e Expr, collation string, opclass opClassRef, desc bool, nullsFirst *bool) indexElem {
-	el := indexElem{order: IndexColOrder{Descending: desc, OpClass: opclass.name, Collation: collation}}
+func newIndexElem(e Expr, collation qname, opclass opClassRef, desc bool, nullsFirst *bool) indexElem {
+	n := objectNameFromQn(collation)
+	el := indexElem{order: IndexColOrder{Descending: desc, OpClass: opclass.name, Collation: n.Name, CollationSchema: n.Schema}}
 	if opclass.withOptions {
 		el.optsOpClass = opclass.name
 	}
 	if ce, ok := e.(*CollateExpr); ok {
-		el.order.Collation = ce.CollationName
+		el.order.Collation, el.order.CollationSchema = ce.CollationName, ce.CollationSchema
 		e = ce.Operand
 	}
 	if cr, ok := e.(*ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
@@ -1736,7 +1737,7 @@ type partBound struct {
 	// them as a third mutually exclusive shape alongside IN and FROM/TO.
 	modulus, remainder int64
 	isHash             bool
-	hashPos            int // of WITH
+	boundPos            int // of WITH
 }
 
 // truncTargets carries TRUNCATE's relation list, whose entries each have their
@@ -1764,7 +1765,7 @@ type partKey struct {
 	pos       int         // byte offset of the column token; 0 for an expression key
 	expr      Expr // expression key; nil for a plain column key
 	opClass   string
-	collation string
+	collation ObjectName
 }
 
 // newPartKey classifies one part_elem the way newIndexElem classifies an index
@@ -1772,10 +1773,10 @@ type partKey struct {
 // for M0134-0016b errposition), anything else is an EXPRESSION key. A COLLATE
 // that rode in on the expression is unwrapped into its own field, because
 // legacy records it in Collations rather than as a CollateExpr.
-func newPartKey(e Expr, pos int, collation, opClass string) partKey {
-	k := partKey{collation: collation, opClass: opClass}
+func newPartKey(e Expr, pos int, collation qname, opClass string) partKey {
+	k := partKey{collation: objectNameFromQn(collation), opClass: opClass}
 	if ce, ok := e.(*CollateExpr); ok {
-		k.collation = ce.CollationName
+		k.collation = ce.CollationRef()
 		e = ce.Operand
 	}
 	if cr, ok := e.(*ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
@@ -1801,7 +1802,15 @@ func partitionByFrom(clausePos int, method string, methodPos int, keys []partKey
 		pb.KeyColPos = append(pb.KeyColPos, k.pos)
 		pb.KeyExprs = append(pb.KeyExprs, k.expr)
 		pb.OpClasses = append(pb.OpClasses, k.opClass)
-		pb.Collations = append(pb.Collations, k.collation)
+		pb.Collations = append(pb.Collations, k.collation.Name)
+	}
+	for i, k := range keys {
+		if k.collation.Schema != "" {
+			if pb.CollationSchemas == nil {
+				pb.CollationSchemas = make([]string, len(keys))
+			}
+			pb.CollationSchemas[i] = k.collation.Schema
+		}
 	}
 	return pb
 }
@@ -2236,7 +2245,7 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	if src.partOf.Name != "" {
 		dst.partOf = src.partOf
 		dst.fromVals, dst.toVals, dst.inVals, dst.bDefault = src.fromVals, src.toVals, src.inVals, src.bDefault
-		dst.modulus, dst.remainder, dst.isHash, dst.hashPos = src.modulus, src.remainder, src.isHash, src.hashPos
+		dst.modulus, dst.remainder, dst.isHash, dst.boundPos = src.modulus, src.remainder, src.isHash, src.boundPos
 		dst.partOfElems = src.partOfElems
 	}
 	if src.onCommit != "" {
@@ -2678,17 +2687,17 @@ func tableArgs(base []FunctionArg, cols []FunctionArg) []FunctionArg {
 	return base
 }
 
-// fnConfigUnset is the sentinel a SET clause returns for the two forms legacy
-// records NO config op for: `SET x FROM CURRENT` and `SET x TO DEFAULT`
-// (function.go parseFunctionConfigSetClause returns ok=false for both).
+// fnConfigUnset is what ALTER FUNCTION ... SET SCHEMA gets for a value that is
+// none: FROM CURRENT and TO DEFAULT.
 const fnConfigUnset = "\x00\x00unset"
 
 // fnConfigVal is a function SET clause's value: the comma-joined atom text
 // legacy records plus the typed list the executor flattens with the
-// variable's flags. A nil *fnConfigVal is FROM CURRENT / TO DEFAULT.
+// variable's flags. A nil *fnConfigVal is TO DEFAULT.
 type fnConfigVal struct {
-	text string
-	args []misc.SetArg
+	text    string
+	args    []misc.SetArg
+	current bool // FROM CURRENT
 }
 
 func fnConfigOf(n any) *fnConfigVal {
@@ -2699,20 +2708,20 @@ func fnConfigOf(n any) *fnConfigVal {
 // textOrUnset is the clause text, or fnConfigUnset for FROM CURRENT / TO
 // DEFAULT (what ALTER FUNCTION ... SET SCHEMA receives for those).
 func (cv *fnConfigVal) textOrUnset() string {
-	if cv == nil {
+	if cv == nil || cv.current {
 		return fnConfigUnset
 	}
 	return cv.text
 }
 
-// op builds the SET config op for name. A nil receiver yields an op with an
-// empty value, which callers drop.
+// op builds the config op for name. SET x TO DEFAULT is RESET x
+// (update_proconfig_value).
 func (cv *fnConfigVal) op(name string) FunctionConfigOp {
 	if cv == nil {
-		return NewFunctionConfigOp(false, false, name, fnConfigUnset)
+		return NewFunctionConfigOp(true, false, name, "")
 	}
 	op := NewFunctionConfigOp(false, false, name, cv.text)
-	op.Args = cv.args
+	op.Args, op.FromCurrent = cv.args, cv.current
 	return op
 }
 
@@ -3194,7 +3203,8 @@ func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
-			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+			i := strings.LastIndexByte(o.val, '.')
+			st.RangeCollationSchema, st.RangeCollationName = o.val[:max(i, 0)], o.val[i+1:]
 		default:
 			if st.RangeUnknownOption == "" {
 				st.RangeUnknownOption = o.key
@@ -3531,22 +3541,10 @@ func trigTiming(word string) int {
 	return 0
 }
 
-// trigTransition is one REFERENCING entry; which side it names is decided by
-// its first word, and an unrecognised word is legacy's "expected OLD or NEW".
-type trigTransition2 struct {
-	old  bool
-	new_ bool
-	name string
-}
-
+// trigTransition is one REFERENCING entry: "old" or "new" for OLD TABLE and NEW
+// TABLE, "row" for OLD ROW and NEW ROW.
 func trigTransition(side, name string) any {
-	switch strings.ToLower(side) {
-	case "old":
-		return &trigTransition2{old: true, name: name}
-	case "new":
-		return &trigTransition2{new_: true, name: name}
-	}
-	return &trigTransition2{name: name}
+	return &TriggerTransition{Side: side, Name: name}
 }
 
 // buildTrigger assembles CREATE [CONSTRAINT] TRIGGER from the pieces the
@@ -3571,14 +3569,15 @@ func buildTrigger(pos int, name string, table ObjectName, isConstraint bool,
 		st.Deferrable, st.InitDeferred = defer_.deferrable, defer_.initDeferred
 	}
 	for _, raw := range asAnySlice(refs) {
-		r, ok := raw.(*trigTransition2)
+		r, ok := raw.(*TriggerTransition)
 		if !ok {
 			continue
 		}
-		if r.old {
-			st.OldTransitionTable = r.name
-		} else if r.new_ {
-			st.NewTransitionTable = r.name
+		st.Transitions = append(st.Transitions, *r)
+		if r.Side == "old" {
+			st.OldTransitionTable = r.Name
+		} else if r.Side == "new" {
+			st.NewTransitionTable = r.Name
 		}
 	}
 	if each != nil {
@@ -3689,12 +3688,8 @@ func alterFnSchema(name string) alterFnOp {
 
 // alterFnConfig records a SET/RESET clause. keep is false for the two forms
 // legacy drops (`FROM CURRENT`, `TO DEFAULT`).
-func alterFnConfig(op FunctionConfigOp, keep bool) alterFnOp {
-	if !keep {
-		return alterFnNoop()
-	}
-	o := op
-	return func(a *AlterFunctionStmt) { a.ConfigOps = append(a.ConfigOps, o) }
+func alterFnConfig(op FunctionConfigOp) alterFnOp {
+	return func(a *AlterFunctionStmt) { a.ConfigOps = append(a.ConfigOps, op) }
 }
 
 func applyAlterFnActions(st *AlterFunctionStmt, v any) {

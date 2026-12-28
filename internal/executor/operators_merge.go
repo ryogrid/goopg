@@ -17,6 +17,8 @@ import (
 //
 // M0096-0010.
 type mergeOp struct {
+	capture *transitionCapture
+
 	leaves       routedLeaves
 	plan         *optimizer.Merge
 	updCols      map[string]bool // updateColumns' cache
@@ -171,6 +173,10 @@ func (o *mergeOp) mergeWithTriggers() error {
 		}
 	}
 	events := [3]string{"insert", "update", "delete"}
+	var err error
+	if o.capture, err = captureTransitions(o.ctx, tbl, events[:]...); err != nil {
+		return err
+	}
 	cols := [3]map[string]bool{1: o.updateColumns()}
 	for i, ev := range events {
 		if has[i] {
@@ -243,13 +249,13 @@ func (o *mergeOp) merge() error {
 	for i, c := range o.plan.Clauses {
 		o.when = append(o.when, c.Condition)
 		if c.Action == optimizer.MergeActionUpdate {
-			o.updates[i] = &updateOp{ctx: ctx, plan: o.plan.UpdateAction(c), updCols: o.updateColumns(), merge: mr, foreignParts: foreignParts{route: o.route}}
+			o.updates[i] = &updateOp{ctx: ctx, plan: o.plan.UpdateAction(c), updCols: o.updateColumns(), merge: mr, capture: o.capture, foreignParts: foreignParts{route: o.route}}
 			if tbl.View == nil {
 				o.updates[i].prepare()
 			}
 		}
 	}
-	o.deletes = &deleteOp{ctx: ctx, plan: o.plan.DeleteAction(), merge: mr, foreignParts: foreignParts{route: o.route}}
+	o.deletes = &deleteOp{ctx: ctx, plan: o.plan.DeleteAction(), merge: mr, capture: o.capture, foreignParts: foreignParts{route: o.route}}
 	if o.tree != nil {
 		return o.mergeJoined()
 	}
@@ -722,7 +728,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src, joined Row
 	if err := computeStoredGenerated(o.ctx, insertTbl, insertTbl.Columns, row); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(o.ctx, insertTbl, insertTbl.Columns, row, uncheckedColumns(tbl.Columns, clause.Uncertain, insertMissing)); err != nil {
+	if err := checkRowConstraintsForWrite(o.ctx, tbl, insertTbl, insertTbl.Columns, row, uncheckedColumns(tbl.Columns, clause.Uncertain, insertMissing)); err != nil {
 		return err
 	}
 
@@ -755,6 +761,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src, joined Row
 	// AFTER INSERT triggers, queued to the end of the query (M0146-0076).
 	parentRow, err := rowOfParent(o.ctx, tbl, insertTbl.Columns, row)
 	if err != nil {
+		return err
+	}
+	if err := o.capture.add(o.ctx, "insert", insertTbl, nil, row); err != nil {
 		return err
 	}
 	if err := queueAfterRowEvent(o.ctx, insertTbl, "insert", nil, row, nil, fkCheckOf(o.ctx, tbl, insertTbl, ptr, nil, parentRow, tbl.ForeignKeys)); err != nil {

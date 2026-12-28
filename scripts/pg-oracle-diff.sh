@@ -130,7 +130,7 @@ start_servers() {
     (cd "${REPO_ROOT}" && go build -o bin/goopg ./cmd/goopg 2>&1)
 
     echo "pg-oracle-diff: initialising data dirs..."
-    "${REPO_ROOT}/bin/goopg" init -D "${GOOPG_DATADIR}"
+    "${REPO_ROOT}/bin/goopg" init --locale=C -D "${GOOPG_DATADIR}"
     # No -q: PG 18.3's initdb has no quiet option (it never did upstream);
     # --no-sync alone is the supported throwaway-cluster spelling. -U pins
     # the superuser to $USER_ (default postgres): without it initdb names

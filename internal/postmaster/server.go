@@ -1639,6 +1639,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			clientAddr = taddr.IP.String()
 			clientPort = fmt.Sprintf("%d", taddr.Port)
 		}
+		serverAddr, serverPort := "", ""
+		if taddr, ok := raw.LocalAddr().(*net.TCPAddr); ok {
+			serverAddr, serverPort = taddr.IP.String(), strconv.Itoa(taddr.Port)
+		}
 		// RegisterAt (not Register): procNum here is the SAME TxnMgr conn-slot
 		// value used below for WaitEventStart/UpdateState/PIDForProcNum on this
 		// connection's hot path. Register's own PID-hash slot is an independent
@@ -1665,6 +1669,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			ApplicationName: app,
 			ClientAddr:      clientAddr,
 			ClientPort:      clientPort,
+			ServerAddr:      serverAddr,
+			ServerPort:      serverPort,
 			BackendStart:    time.Now().UTC().Format(time.RFC3339Nano),
 			State:           "active",
 			BackendType:     backendType,
@@ -2343,7 +2349,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		}
 	}
 	connTx.Modules = executor.NewSessionModules(info)
-	s.installXactHooks(w, connTx)
+	s.installXactHooks(w, sess, connTx)
 	// Runs after the deferred rollback of an open transaction below, which the
 	// modules take part in.
 	defer connTx.Modules.Close()
@@ -2627,9 +2633,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			var err error
 			if em := portalError(extended.dropPortal(""), ""); em != nil {
 				failExplicitBlock(connTx)
+				sess.SetPipelining(false)
 				if err = s.writeExtendedMessageError(w, em); err == nil {
 					err = cmp.Or(w.ReadyForQueryAfterError(), errQueryErrorSent)
 				}
+			} else if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				err = errQueryErrorSent
 			} else {
 				nextCopyIn, err = s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			}
@@ -2688,6 +2697,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// libpq PQfn, used by the lo_* client API). See fastpath.go.
 			queryCtx, queryCancel := context.WithCancel(ctx)
 			entry.setQueryCancel(queryCancel)
+			if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				entry.clearQueryCancel()
+				queryCancel()
+				break
+			}
 			ferr := s.handleFunctionCall(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			entry.clearQueryCancel()
 			queryCancel()
@@ -2796,8 +2810,18 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			extended.syncRequired = false
 			// finish_xact_command at Sync ends the pipeline's implicit block.
 			// M0095-0004i5a.
+			syncCtx, syncCancel := context.WithCancel(ctx)
+			entry.setQueryCancel(syncCancel)
+			em := s.endPipeline(syncCtx, w, sess, connTx)
+			entry.clearQueryCancel()
+			syncCancel()
 			sess.SetPipelining(false)
 			extended.endPortals()
+			if em != nil {
+				if err := s.writeExtendedMessageError(w, em); err != nil {
+					return
+				}
+			}
 			// Deliver queued LISTEN/NOTIFY notifications at this command
 			// boundary, before ReadyForQuery — mirroring the simple path's
 			// deliverNotifications before its ReadyForQuery (dispatch.go:1113).

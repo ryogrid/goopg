@@ -114,7 +114,7 @@ SELECT * FROM %s%.d ORDER BY id`},
 	{name: "partition bound", sql: `INSERT INTO %s%.p1 VALUES (12)`},
 	{name: "inheritance", sql: `SELECT setval('%s%.par_a_seq', 80); INSERT INTO %s%.par DEFAULT VALUES; INSERT INTO %s%.chi DEFAULT VALUES; INSERT INTO %s%.chi VALUES (DEFAULT, DEFAULT, 1); UPDATE %s%.par SET b = DEFAULT; SELECT * FROM %s%.par ORDER BY a; SELECT * FROM %s%.chi ORDER BY a`},
 	{name: "added columns", sql: `SELECT setval('%s%.added_c_seq', 90); INSERT INTO %s%.added VALUES (2); INSERT INTO %s%.added (a) VALUES (3); INSERT INTO %s%.added VALUES (4, DEFAULT, DEFAULT, DEFAULT); SELECT * FROM %s%.added ORDER BY a`},
-	// goopg keeps the definition of a rule and does not apply it.
+	// goopg keeps the definition of a rule and refuses the statement.
 	{name: "rule", sql: `INSERT INTO %s%.ruled VALUES (1); SELECT * FROM %s%.ruled; SELECT m FROM %s%.log`},
 }
 

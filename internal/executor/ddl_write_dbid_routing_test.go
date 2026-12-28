@@ -221,7 +221,7 @@ func TestExecCreateStatisticsFindsOwnDistinctDBOidTable(t *testing.T) {
 	if !ok {
 		t.Fatal("LookupTable(otherDBOid) did not find the table")
 	}
-	obj, ok := im.LookupStatistics("stx1")
+	obj, ok := im.LookupStatistics("stx1", otherDBOid)
 	if !ok {
 		t.Fatal("LookupStatistics(stx1) not found")
 	}

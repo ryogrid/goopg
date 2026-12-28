@@ -124,7 +124,7 @@ func storedPlanCatalog(ctx *Context) catalog.Catalog {
 	if sp, ok := ctxPlanCatalogBase(ctx).(*catalog.SearchPathCatalog); ok {
 		c = *sp
 	}
-	c.Usage, c.Resolved = nil, true
+	c.Usage, c.Resolved, c.Named = nil, true, nil
 	return optimizer.WithFdwSession(&c, ctx)
 }
 

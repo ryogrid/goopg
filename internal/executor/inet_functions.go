@@ -6,6 +6,8 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // The functions and operators of network.c for inet and cidr.
@@ -65,7 +67,32 @@ func twoInets(f func(a, b inetValue) (Datum, error)) builtinProc {
 	}}
 }
 
+// ownAddress is the function for an address of the connection, or its port: NULL for
+// a Unix socket.
+func ownAddress(client, port bool) builtinProc {
+	return builtinProc{typed: func(ctx *Context, _ *optimizer.FuncCall, _ []Datum) (Datum, error) {
+		addr, clientPort, serverAddr, serverPort := ctx.Activity.Addresses(ctx.ProcNum)
+		p := clientPort
+		if !client {
+			addr, p = serverAddr, serverPort
+		}
+		if addr == "" {
+			return NullDatum, nil
+		}
+		if !port {
+			return NewStringDatum(addr), nil
+		}
+		n, err := strconv.ParseInt(p, 10, 32)
+		return NewIntDatum(n), err
+	}}
+}
+
 var inetProcs = map[uint32]builtinProc{
+	2196: ownAddress(true, false), // inet_client_addr
+	2197: ownAddress(true, true),
+	2198: ownAddress(false, false), // inet_server_addr
+	2199: ownAddress(false, true),
+
 	598: oneInet(func(v inetValue) Datum { return v.datum(false) }), // inet_abbrev
 	599: oneInet(func(v inetValue) Datum { return NewStringDatum(cidrAbbrev(v)) }),
 	605: {fn: setMasklen(false)}, // inet_set_masklen

@@ -124,7 +124,7 @@
 %type <strs>	enum_val_list column_type_ref
 %type <tflds>	type_field_list
 %type <tfld>	type_field
-%type <str>	opt_field_collate range_opt_value typmod_list type_zone words_type_name opt_typmod_p
+%type <str>	range_opt_value typmod_list type_zone words_type_name opt_typmod_p
 %type <node>	range_opt seq_opt domain_constraint domain_constraint_elem
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
@@ -178,7 +178,7 @@
 %type <exprs>	opt_func_call_args
 %type <node>	opt_call_args call_arg_list call_arg
 %type <rvar>	relation_expr_opt_alias
-%type <qn>	qualified_name
+%type <qn>	qualified_name collation_name opt_index_collate opt_field_collate
 %type <expr>	a_expr c_expr where_clause having_clause b_expr name_or_call field_select_expr
 %type <expr>	func_expr_common_subexpr
 %type <str>	sql_value_func_name unicode_normal_form
@@ -191,7 +191,6 @@
 %type <b>	opt_ONLY_kw opt_or_replace opt_with_data
 %type <node>	opt_COLUMN
 %type <node>	index_col_list index_col opt_index_nulls
-%type <str>	opt_index_collate
 %type <node>	opt_index_opclass
 %type <ival>	opclass_opt_list opclass_opt
 %type <b>	opt_index_dir
@@ -213,7 +212,7 @@
 %type <expr>	values_item
 %type <ival>	like_op
 %type <str>	attr_name
-%type <str>	collation_name set_guc_name set_value_list set_value_atom
+%type <str>	set_guc_name set_value_list set_value_atom
 %type <b>	opt_transaction opt_savepoint_kw
 %type <stmt>	set_transaction_stmt
 %type <stmt>	refresh_matview_stmt drop_matview_stmt
@@ -2554,7 +2553,7 @@ a_expr:
 	   multi-character spelling routed here by the adapter. */
 	| a_expr COLLATE collation_name
 			{
-				$$ = NewCollateExpr($<p>2, $1, $3)
+				$$ = NewCollateExpr($<p>2, $1, objectNameFromQn($3))
 			}
 	/* AT TIME ZONE / AT LOCAL — gram.y :15540ff. Both are rewritten into a
 	   timezone() call with the ZONE argument FIRST (gram.y builds
@@ -3876,11 +3875,10 @@ any_or_some:
    grammar calls as_col_label. Using ColId for it rejected `COLLATE
    pg_catalog.default`, the spelling psql appends to every pattern-matching
    \d query (processSQLNamePattern, fe_utils/string_utils.c:1121) and the one
-   `default` is RESERVED in, so it is unreachable through ColId. The qualifier
-   is still discarded: goopg resolves collations by bare name. */
+   `default` is RESERVED in, so it is unreachable through ColId. */
 collation_name:
-		ColId                    { $$ = $1 }
-	| ColId '.' as_col_label     { $$ = $3 }
+		ColId                    { $$ = qname{parts: []string{$1}, pos: $<p>1} }
+	| ColId '.' as_col_label     { $$ = qname{parts: []string{$1, $3}, pos: $<p>1} }
 
 as_col_label:
 		ColLabel          { $$ = $1 }
@@ -4422,7 +4420,7 @@ col_constraint:
 	   (gram.y puts COLLATE in ColQualList; COMPRESSION sits just before it).
 	   ColId, not a_expr, so `DEFAULT x COLLATE "C"` keeps binding the COLLATE
 	   into the DEFAULT expression exactly as it did before. */
-	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", text: $2, pos: $<p>1} }
+	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", collation: objectNameFromQn($2), pos: $<p>1} }
 	| COMPRESSION ColId   { $$ = &colConstraint{kind: "compression", text: $2} }
 	/* gram.y columnDef has create_generic_options between the storage clauses
 	   and ColQualList; col_constraints' action keeps that order. */

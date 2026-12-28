@@ -263,6 +263,19 @@ func (s *searchCtx) buildBitmapIndexChild(
 			}
 			numSAScans = saopDescents(*sc)
 			saop = true
+			// The conditions on the columns behind it, with constant bounds only as below.
+			var behind []indexPathClause
+			for _, c := range clausesBehindSAOP(s.cat, tbl, idx, *sc, conjuncts) {
+				if c.op == parser.OpUnknown || bitmapConstKey(c.key) && !c.redundantBound {
+					behind = append(behind, c)
+				}
+			}
+			if len(behind) > 0 {
+				sel, descents := saopClausesSelectivity(s.cat, leaf, tbl, idx, behind, 0, relTuples, conjuncts)
+				qualSelectivity = clampSelectivity(qualSelectivity * sel)
+				numSAScans *= descents
+				indexClauses = append(indexClauses, behind...)
+			}
 		}
 	}
 	// M0148-0001c3a1 / c3a2: on the column after the equality prefix, its
@@ -896,7 +909,8 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 		}
 	}
 	joinSel = clampSelectivity(joinSel)
-	sel := joinSel * localClauseSelectivity(clauses, rel.baseLeaf)
+	localSel, descents := localClauseSelectivity(s.cat, tbl, idx, clauses, rel.baseLeaf)
+	sel := joinSel * localSel
 	nameExprKeys(clauses, idx, rel.baseLeaf)
 	sel = clampSelectivity(sel)
 	tuplesFetched := clampRowEst(sel * relTuples)
@@ -912,7 +926,8 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 		relPages: relPages, relTuples: relTuples, indexPages: indexPages,
 		indexTuples: indexTuples, treeHeight: treeHeight, selectivity: sel,
 		correlation: indexCorrelationFor(idx, leadingKeyStats(idx, tbl)), totalTablePages: totalPages,
-		numIndexQuals: float64(len(clauses)),
+		numIndexQuals: indexQualCount(clauses),
+		numSAScans:    descents,
 		loopCount:     loopCount,
 	}, paramRows)
 	// The path cost stays per-execution — PG

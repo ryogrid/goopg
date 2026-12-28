@@ -145,7 +145,7 @@ func (o *bitmapIndexScanOp) buildBitmap(ctx *Context) (*TIDBitmap, error) {
 		}
 	}
 	// tbm is sized by work_mem.
-	maxEntries := tbmCalculateMaxEntries(o.ctx.WorkMem)
+	maxEntries := tbmCalculateMaxEntries(o.ctx.limits().WorkMem)
 	tbm := &TIDBitmap{maxEntries: maxEntries}
 	o.lastTuples = 0
 
@@ -278,7 +278,8 @@ func (o *bitmapIndexScanOp) buildSAOPBitmap(tbm *TIDBitmap, recheck bool) error 
 	// so the three ScalarArrayOp probes cannot disagree.
 	windows, err := o.ctx.saopWindows(saopProbeSpec{
 		table: o.plan.Table, index: o.plan.Index, prefix: o.plan.Keys, elems: o.plan.SAOPKeys,
-		pos: o.plan.Pos(), op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals,
+		pos: o.plan.Pos(), op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals, tail: o.plan.SAOPTail,
+		low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp,
 	}, o.tree, o.outerSlot)
 	if err != nil {
 		return err
@@ -311,7 +312,7 @@ func (o *bitmapIndexScanOp) needsRecheck() bool {
 		return false
 	}
 	if len(o.plan.SAOPKeys) > 0 {
-		return len(o.plan.Keys)+1 < len(o.plan.Index.Columns)
+		return len(o.plan.Keys)+1+len(o.plan.SAOPTail) < len(o.plan.Index.Columns)
 	}
 	// M0148-0001c3a4 (j): the skip scan checks every entry exactly.
 	if o.plan.SkipPrefix > 0 {
@@ -918,7 +919,7 @@ func (o *bitmapHeapScanOp) finishTuple(v *visibleTuple) (TupleSlot, error) {
 //     row through the plan tree to lockRowsOp's CtidResno read.
 //  2. slot side-channel: hasCTID/ctidBlock/ctidOff on the emitted slot —
 //     the same stamp seqScanOp applies (M0097-0038), consumed by
-//     drainAndStamp's ms.hasCTID fallback for shapes the column path
+//     nextLocked's ms.hasCTID fallback for shapes the column path
 //     cannot cover (self-joins skip injection).
 func (o *bitmapHeapScanOp) emitRow(block storage.BlockNumber, offset uint16) TupleSlot {
 	// A parent that consumes each row before its next Next() and keeps

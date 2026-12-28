@@ -129,17 +129,14 @@ func TestParallelNLIWalkerAdmission(t *testing.T) {
 
 // TestParallelNLIWalkerRefusals pins the refusal matrix on all three
 // walks: every non-INNER jointype outside the probe set, a bitmap inner
-// missing its probe shape, an unkeyed inner, an SAOP probe, a
-// range-bounded probe, nil plan, nil state.
+// missing its probe shape, an unkeyed inner, a probe with nothing but an array or
+// bounds, nil plan, nil state.
 func TestParallelNLIWalkerRefusals(t *testing.T) {
 	bitmapInner := &optimizer.BitmapHeapScan{}
 	saopInner := &optimizer.IndexScan{Index: &catalog.Index{},
-		Key:      &optimizer.OuterColumnRef{Level: 1, Index: 1},
 		SAOPKeys: []optimizer.Expr{&optimizer.OuterColumnRef{Level: 1, Index: 2}}}
 	unkeyedInner := &optimizer.IndexScan{Index: &catalog.Index{}}
-	rangedInner := &optimizer.IndexScan{Index: &catalog.Index{},
-		Key:    &optimizer.OuterColumnRef{Level: 1, Index: 1},
-		LowKey: &optimizer.NumericConst{Value: "1"}}
+	rangedInner := &optimizer.IndexScan{Index: &catalog.Index{}, LowKey: &optimizer.NumericConst{Value: "1"}}
 
 	refusals := map[string]*optimizer.NestedLoopIndexJoin{
 		"right": nliPlan(optimizer.JoinTypeRight, nliProbePlan(), false),
@@ -188,6 +185,18 @@ func TestParallelNLIWalkerRefusals(t *testing.T) {
 	}
 	if !attachParallelIndexScan(&nestedLoopIndexJoinOp{plan: semiPlan, outer: &indexOnlyScanOp{}}, newParallelIndexScanState()) {
 		t.Error("semi: index walk must accept (M0137-0019b)")
+	}
+
+	param := []optimizer.Expr{&optimizer.OuterColumnRef{Level: 1, Index: 1}}
+	one := &optimizer.NumericConst{Value: "1"}
+	for name, inner := range map[string]*optimizer.IndexScan{
+		"bounds behind a key": {Index: &catalog.Index{}, RangePrefix: param, LowKey: one},
+		"key behind an array": {Index: &catalog.Index{}, SAOPKeys: []optimizer.Expr{one}, SAOPTail: []optimizer.SAOPTailKey{{Keys: param}}},
+	} {
+		op := &nestedLoopIndexJoinOp{plan: nliPlan(optimizer.JoinTypeInner, inner, false), outer: &seqScanOp{}}
+		if !attachParallelScan(op, newParallelScanState(0)) {
+			t.Errorf("%s: sequential walk must accept", name)
+		}
 	}
 
 	// Nil plan fails closed on every walk.

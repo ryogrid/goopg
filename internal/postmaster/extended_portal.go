@@ -115,10 +115,9 @@ func openPortal(ectx *executor.Context, connTx *connTxState, portal *portalState
 	name := portalCursorName(portal.Name)
 	cur := connTx.cursorCreate(name, portal.Statement.Query, parser.CursorNoScroll, connTx.Session())
 	// ExecutePlan does not start workers for a plan that is not run to its end.
-	workers := ectx.MaxParallelWorkers
-	ectx.MaxParallelWorkers = 0
+	ectx.NoWorkers = true
 	err := startPortal(ectx, cur, node, nil, connTx.SessCtx)
-	ectx.MaxParallelWorkers = workers
+	ectx.NoWorkers = false
 	if err != nil {
 		_ = connTx.cursorClose(name)
 		return err
@@ -280,7 +279,7 @@ func (state *extendedState) dropPortals() {
 
 // endPortals drops the portals if the transaction they belong to is over.
 func (state *extendedState) endPortals() {
-	if len(state.portals) > 0 && (state.connTx == nil || !state.connTx.InExplicit()) {
+	if len(state.portals) > 0 && (state.connTx == nil || state.connTx.pipeline == nil && !state.connTx.InExplicit()) {
 		state.dropPortals()
 	}
 }

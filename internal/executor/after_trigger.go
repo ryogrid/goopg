@@ -32,6 +32,7 @@ package executor
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -54,18 +55,16 @@ type afterTriggerEvent struct {
 	// says that there are no triggers of the user, and no rows.
 	fk     *fkEvent
 	noUser bool
-}
-
-type stmtTriggerKey struct {
-	oid   uint32
-	name  string
-	event string
+	table  *triggerTable
 }
 
 // afterTriggerQuery is one query level's trigger state.
 type afterTriggerQuery struct {
-	events  []afterTriggerEvent
-	bsFired map[stmtTriggerKey]bool
+	events []afterTriggerEvent
+	// tables is what the level knows of the tables that its statements name.
+	tables []*triggerTable
+	// firingTable is that of the event that fires.
+	firingTable *triggerTable
 	// failed is for Context.StatementFailed.
 	failed bool
 	// endErr is the first error of EndForeignScan. Not every operator above the scan
@@ -79,10 +78,6 @@ type afterTriggerQuery struct {
 	waited bool
 	// parentFKs has the answers of parentForeignKeys.
 	parentFKs map[*catalog.Table][]catalog.ForeignKey
-}
-
-func stmtKey(tbl *catalog.Table, event string) stmtTriggerKey {
-	return stmtTriggerKey{oid: uint32(tbl.OID), name: tbl.Schema + "." + tbl.Name, event: event}
 }
 
 // tableHasTrigger reports whether tbl has a trigger at this timing and level
@@ -139,14 +134,11 @@ func fireBeforeStatementTriggers(ctx *Context, tbl *catalog.Table, event string,
 		return nil
 	}
 	if q := ctx.afterTrigQuery; q != nil {
-		k := stmtKey(tbl, event)
-		if q.bsFired[k] {
+		t := q.tableOf(tbl, event)
+		if t.beforeDone {
 			return nil
 		}
-		if q.bsFired == nil {
-			q.bsFired = make(map[stmtTriggerKey]bool)
-		}
-		q.bsFired[k] = true
+		t.beforeDone = true
 	}
 	return fireStatementTriggersCols(ctx, tbl, "before", event, updCols)
 }
@@ -162,15 +154,9 @@ func queueAfterStatementTriggers(ctx *Context, tbl *catalog.Table, event string,
 	if q == nil {
 		return fireStatementTriggersCols(ctx, tbl, "after", event, updCols)
 	}
-	k := stmtKey(tbl, event)
-	kept := q.events[:0]
-	for _, ev := range q.events {
-		if ev.stmt && stmtKey(ev.tbl, ev.event) == k {
-			continue
-		}
-		kept = append(kept, ev)
-	}
-	q.events = append(kept, afterTriggerEvent{tbl: tbl, event: event, stmt: true, updCols: updCols})
+	t := q.tableOf(tbl, event)
+	q.events = slices.DeleteFunc(q.events, func(ev afterTriggerEvent) bool { return ev.stmt && ev.table == t })
+	q.events = append(q.events, afterTriggerEvent{tbl: tbl, event: event, stmt: true, updCols: updCols, table: t})
 	return nil
 }
 
@@ -201,6 +187,9 @@ func queueAfterRowEvent(ctx *Context, tbl *catalog.Table, event string, oldRow, 
 	}
 	if q == nil {
 		return ev.fire(ctx)
+	}
+	if !noUser && optimizer.CapturesRows(tbl, ev.event) {
+		ev.table = q.knownTable(tbl, ev.event)
 	}
 	q.events = append(q.events, ev)
 	return nil
@@ -234,10 +223,14 @@ func (ev *afterTriggerEvent) fire(ctx *Context) error {
 // trigger body's own statements open levels of their own beneath it.
 func fireAfterTriggerQuery(ctx *Context, q *afterTriggerQuery) error {
 	q.firing = true
-	defer func() { q.firing, q.riSnap = false, nil }()
+	defer func() {
+		q.firing, q.riSnap = false, nil
+		q.endTables()
+	}()
 	for i := 0; i < len(q.events); i++ {
 		ev := q.events[i]
 		q.events[i] = afterTriggerEvent{} // its rows are not needed again
+		q.firingTable = ev.table
 		if ev.stmt {
 			q.riSnap = nil
 			if err := fireStatementTriggersCols(ctx, ev.tbl, "after", ev.event, ev.updCols); err != nil {
@@ -296,6 +289,9 @@ func (s *stmtAfterTriggers) noteErr(ctx *Context, err error) {
 // finish fires the level's queued events once, after the root has closed
 // cleanly. It must run between swapIn and swapOut.
 func (s *stmtAfterTriggers) finish(ctx *Context, closeErr error) error {
+	if s.level != nil {
+		defer s.level.endTables()
+	}
 	if closeErr != nil {
 		s.failed = true
 		return closeErr
@@ -335,6 +331,7 @@ func BeginAfterTriggerQuery(ctx *Context) func(fire bool) error {
 			return nil
 		}
 		done = true
+		defer q.endTables()
 		var err error
 		if fire {
 			err = cmp.Or(fireAfterTriggerQuery(ctx, q), q.endErr)

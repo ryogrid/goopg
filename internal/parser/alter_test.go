@@ -1189,6 +1189,9 @@ func TestParseAlterTableDetachPartition(t *testing.T) {
 		if act.DetachConcurrently != tc.wantConcurr {
 			t.Errorf("Parse(%q): concurrently=%v want %v", tc.sql, act.DetachConcurrently, tc.wantConcurr)
 		}
+		if want := strings.HasSuffix(tc.sql, " FINALIZE"); act.DetachFinalize != want {
+			t.Errorf("Parse(%q): finalize=%v want %v", tc.sql, act.DetachFinalize, want)
+		}
 	}
 }
 

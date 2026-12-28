@@ -1,0 +1,121 @@
+-- P18-160: functions that had no implementation
+select jsonb_pretty('{"a": [1, {"b": null}], "c": {}, "d": []}'); select pg_catalog.jsonb_pretty('[]'), jsonb_pretty('1.50'), jsonb_pretty('"x"'), jsonb_pretty(null);
+     jsonb_pretty      
+-----------------------
+ {                    +
+     "a": [           +
+         1,           +
+         {            +
+             "b": null+
+         }            +
+     ],               +
+     "c": {           +
+     },               +
+     "d": [           +
+     ]                +
+ }
+(1 row)
+
+ jsonb_pretty | jsonb_pretty | jsonb_pretty | jsonb_pretty 
+--------------+--------------+--------------+--------------
+ [           +| 1.50         | "x"          | 
+ ]            |              |              | 
+(1 row)
+
+select casefold('ABC'), casefold('ABC Ä ß Σς İ ẞ' collate pg_c_utf8), casefold('ABC Ä ß Σς İ ẞ' collate pg_unicode_fast), casefold('AB'::char(4)) || '|', casefold('Ä' collate "C");
+ casefold |    casefold    |     casefold     | ?column? | casefold 
+----------+----------------+------------------+----------+----------
+ abc      | abc ä ß σσ İ ß | abc ä ss σσ i̇ ss | ab|      | Ä
+(1 row)
+
+select jsonb_object('{a,1,b,2,a,3}'); select jsonb_object('{a,b}', '{1,null}'), jsonb_object('{}'), jsonb_object('{}', '{}'), jsonb_object('{{b,"1 \" 2"},{a,NULL}}'), jsonb_object(null); select json_object('{a,1,a,"q\\"}'::text[]), json_object('{a,b}', '{1,null}'), json_object('{}');
+     jsonb_object     
+----------------------
+ {"a": "3", "b": "2"}
+(1 row)
+
+     jsonb_object      | jsonb_object | jsonb_object |        jsonb_object        | jsonb_object 
+-----------------------+--------------+--------------+----------------------------+--------------
+ {"a": "1", "b": null} | {}           | {}           | {"a": null, "b": "1 \" 2"} | 
+(1 row)
+
+       json_object        |       json_object       | json_object 
+--------------------------+-------------------------+-------------
+ {"a" : "1", "a" : "q\\"} | {"a" : "1", "b" : null} | {}
+(1 row)
+
+select jsonb_object('{a}'); select jsonb_object('{{a,b,c}}'); select jsonb_object('{{{a,b}}}'); select jsonb_object('{NULL,b}'); select json_object('{a}', '{b,c}'); select json_object('{{a}}', '{b}');
+ERROR:  array must have even number of elements
+ERROR:  array must have two columns
+ERROR:  wrong number of array subscripts
+ERROR:  null value not allowed for object key
+ERROR:  mismatched array dimensions
+ERROR:  wrong number of array subscripts
+select jsonb_set_lax('{"a":1}', '{a}', null, true, 'delete_key'), jsonb_set_lax('{"a":1}', '{b}', null), jsonb_set_lax('{"a":1}', '{b}', null, false), jsonb_set_lax('{"a":1}', '{a}', null, true, 'return_target'), jsonb_set_lax('{"a":1}', '{a}', '5', true, 'x'), jsonb_set_lax(null, '{a}', null);
+ jsonb_set_lax |    jsonb_set_lax    | jsonb_set_lax | jsonb_set_lax | jsonb_set_lax | jsonb_set_lax 
+---------------+---------------------+---------------+---------------+---------------+---------------
+ {}            | {"a": 1, "b": null} | {"a": 1}      | {"a": 1}      | {"a": 5}      | 
+(1 row)
+
+select jsonb_set_lax('{"a":1}', '{a}', null, true, 'raise_exception'); select jsonb_set_lax('{"a":1}', '{a}', null, true, 'x'); select jsonb_set_lax('{"a":1}', '{a}', null, true, null);
+ERROR:  JSON value must not be null
+DETAIL:  Exception was raised because null_value_treatment is "raise_exception".
+HINT:  To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.
+ERROR:  null_value_treatment must be "delete_key", "return_target", "use_json_null", or "raise_exception"
+ERROR:  null_value_treatment must be "delete_key", "return_target", "use_json_null", or "raise_exception"
+select int4larger(1,2), int4smaller(1,2), text_larger('a', 'b'), date_smaller('2020-01-01', '2021-01-01'), numeric_larger(1.0, 1.00), numeric_smaller(1.0, 1.00), bpchar_larger('a '::char(3), 'a'), bpchar_smaller('b ', 'a') || '|', interval_larger('30 d', '1 mon'), float8larger('nan', 1), float8smaller('nan', 1), network_larger('10.0.0.1', '9.0.0.1'), array_larger('{1,2}'::int[], '{3}'), tidsmaller('(1,2)', '(0,3)'), timetz_larger('01:00+00', '02:00+05'), cashlarger('1', '2'), pg_lsn_larger('0/A', 'A/0'), xid8_larger('5', '10'), bytea_larger('a', 'b');
+ int4larger | int4smaller | text_larger | date_smaller | numeric_larger | numeric_smaller | bpchar_larger | ?column? | interval_larger | float8larger | float8smaller | network_larger | array_larger | tidsmaller | timetz_larger | cashlarger | pg_lsn_larger | xid8_larger | bytea_larger 
+------------+-------------+-------------+--------------+----------------+-----------------+---------------+----------+-----------------+--------------+---------------+----------------+--------------+------------+---------------+------------+---------------+-------------+--------------
+          2 |           1 | b           | 2020-01-01   |           1.00 |            1.00 | a             | a|       | 1 mon           |          NaN |             1 | 10.0.0.1       | {3}          | (0,3)      | 01:00:00+00   |      $2.00 | A/0           |          10 | \x62
+(1 row)
+
+select int2send(1::int2), int4send(-1), int8send(5), textsend('aä'), float8send(1.5), float4send(1.5), numeric_send(-12.345), boolsend(true), date_send('2020-01-01'), timestamp_send('2020-01-01 12:00'), interval_send('1 mon 2 d 03:00'), uuid_send('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), inet_send('10.0.0.1'), jsonb_send('{"a":1}'), array_send('{1,2}'::int[]), range_send('[1,5)'::int4range), charsend('a'), namesend('ab'), oidsend(23), bit_send(b'101'), byteasend('x'), box_send('(1,1),(0,0)'), tsvectorsend('''a'':1A'), regclasssend('pg_class'), money(5)::text, cash_send('5'), macaddr_send('08:00:2b:01:02:03'), timetz_send('12:00+02'), bpcharsend('ab '::char(4)), varcharsend('ab '), json_send('[1, 2]'), tidsend('(1,2)');
+ int2send |  int4send  |      int8send      | textsend |     float8send     | float4send |        numeric_send        | boolsend | date_send  |   timestamp_send   |           interval_send            |             uuid_send              |     inet_send      |      jsonb_send      |                                 array_send                                 |              range_send              | charsend | namesend |  oidsend   |   bit_send   | byteasend |                              box_send                              |      tsvectorsend      | regclasssend | money |     cash_send      |  macaddr_send  |        timetz_send         | bpcharsend | varcharsend |   json_send    |    tidsend     
+----------+------------+--------------------+----------+--------------------+------------+----------------------------+----------+------------+--------------------+------------------------------------+------------------------------------+--------------------+----------------------+----------------------------------------------------------------------------+--------------------------------------+----------+----------+------------+--------------+-----------+--------------------------------------------------------------------+------------------------+--------------+-------+--------------------+----------------+----------------------------+------------+-------------+----------------+----------------
+ \x0001   | \xffffffff | \x0000000000000005 | \x61c3a4 | \x3ff8000000000000 | \x3fc00000 | \x0002000040000003000c0d7a | \x01     | \x00001c89 | \x00023e1195ae1000 | \x0000000283baec000000000200000001 | \xa0eebc999c0b4ef8bb6d6bb9bd380a11 | \x022000040a000001 | \x017b2261223a20317d | \x000000010000000000000017000000020000000100000004000000010000000400000002 | \x0200000004000000010000000400000005 | \x61     | \x6162   | \x00000017 | \x00000003a0 | \x78      | \x3ff00000000000003ff000000000000000000000000000000000000000000000 | \x0000000161000001c001 | \x000004eb   | $5.00 | \x00000000000001f4 | \x08002b010203 | \x0000000a0eebb000ffffe3e0 | \x61622020 | \x616220    | \x5b312c20325d | \x000000010002
+(1 row)
+
+create type fc as (a int, b text); create type en as enum ('x', 'y'); select record_send(row(1, 'a')::fc), enum_send('y'::en), array_send(array['x']::en[]);
+CREATE TYPE
+CREATE TYPE
+                     record_send                      | enum_send |                      array_send                      
+------------------------------------------------------+-----------+------------------------------------------------------
+ \x00000002000000170000000400000001000000190000000161 | \x79      | \x00000001000000000000400400000001000000010000000178
+(1 row)
+
+create aggregate mymax(date) (sfunc = date_larger, stype = date); select mymax(d) from (values ('2020-01-01'::date), (null), ('2021-05-05')) v(d); create table t(a text, j jsonb); insert into t values ('AbC', '{"x":[1]}'), (null, null); select casefold(a), jsonb_pretty(j), jsonb_object(array[a, 'v']) from t where a is not null; select casefold(a), length(jsonb_pretty(j)), textsend(a), text_larger(a, 'B') from t;
+CREATE AGGREGATE
+   mymax    
+------------
+ 2021-05-05
+(1 row)
+
+CREATE TABLE
+INSERT 0 2
+ casefold | jsonb_pretty | jsonb_object 
+----------+--------------+--------------
+ abc      | {           +| {"AbC": "v"}
+          |     "x": [  +| 
+          |         1   +| 
+          |     ]       +| 
+          | }            | 
+(1 row)
+
+ casefold | length | textsend | text_larger 
+----------+--------+----------+-------------
+ abc      |     30 | \x416243 | B
+          |        |          | 
+(2 rows)
+
+select array_eq('{1,2}'::int[], '{1,2}'), array_ne(a, a), array_lt(a, array['z']), array_gt(a, a), array_le(a, a), array_ge(a, null), arraycontains('{1,2,3}'::int[], '{2}'), arraycontained(a, array['q']), arrayoverlap(array[1, 2], array[2, 3]) from (select array[a] a from t) x;
+ array_eq | array_ne | array_lt | array_gt | array_le | array_ge | arraycontains | arraycontained | arrayoverlap 
+----------+----------+----------+----------+----------+----------+---------------+----------------+--------------
+ t        | f        | t        | f        | t        |          | t             | f              | t
+ t        | f        | f        | f        | t        |          | t             | f              | t
+(2 rows)
+
+select array_eq('{1}'::int[], '{a}'::text[]);
+ERROR:  function array_eq(integer[], text[]) does not exist
+LINE 1: select array_eq('{1}'::int[], '{a}'::text[]);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.

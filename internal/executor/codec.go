@@ -100,23 +100,11 @@ func appendRowPGCtx(out []byte, cols []catalog.Column, row Row, ctx *Context, po
 			continue
 		}
 		if d.Kind == KindToastPointer {
-			// Encode as PG external varlena reference: VARATT_IS_1B_E (0x01)
-			// followed by a 12-byte pointer = 13 bytes total.
-			// 0x01 is reserved in PG's varlena encoding as the 1-byte external
-			// marker; it can never be a data varlena (0x01>>1=0 = zero-length).
-			// This avoids the 0x1B collision where any 12-char string also
-			// produces header (13<<1)|1 = 0x1B and was misidentified as TOAST.
-			// Aligned to 4 bytes (PG TOAST pointers are int-aligned).
-			off = alignPhysicalPGOffset(off, 4)
-			ptr := d.BytesValue()
-			buf := make([]byte, 13)
-			buf[0] = 0x01 // VARATT_IS_1B_E: external varlena, unambiguous
-			copy(buf[1:], ptr)
-			for len(out) < off+13 {
-				out = append(out, 0)
-			}
-			copy(out[off:off+13], buf)
-			off += 13
+			// The byte 0x01 of an external value and the 12 bytes of its pointer. Not
+			// aligned, whatever the type is (fill_val): a reader takes a zero byte for
+			// the padding of the type, which can go beyond the pointer.
+			out = append(append(out, 0x01), d.BytesValue()[:12]...)
+			off = len(out)
 			continue
 		}
 		if stored, ok := appendUsualValue(out, c, d); ok {
@@ -972,11 +960,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		if len(t.Args) == 0 {
 			// Single-byte internal "char" type.
 			if d.Kind == KindString {
-				s := d.StringValue()
-				if len(s) > 0 {
-					return []byte{s[0]}, nil
-				}
-				return []byte{0}, nil
+				return []byte{array.CharIn(d.StringValue())}, nil
 			}
 			if d.Kind == KindInt {
 				return []byte{byte(d.Int)}, nil
@@ -1529,7 +1513,7 @@ func DecodeRowInto(dst Row, cols []catalog.Column, data []byte) error {
 //     through slot.Materialize(), which calls cloneRowOwned to
 //     deep-copy arena bytes into owned []byte. The 4 retention
 //     sites (executor.Run, sortOp.Open, windowOp.Open,
-//     lockRowsOp.drainAndStamp) already do this.
+//     lockRowsOp.nextLocked) already do this.
 //
 // arena == nil falls back to the legacy `make([]byte)` path —
 // behaviour byte-for-byte identical to DecodeRowInto.
@@ -2102,15 +2086,7 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 			if len(data) < 1 {
 				return Datum{}, 0, fmt.Errorf("truncated char")
 			}
-			// Mirror encodeValuePGCtx's "char" branch (encodes "" as byte 0)
-			// and charTypeDisplayForm's byte-0 rule (expr.go): a stored NUL
-			// byte normalizes to the empty string, keeping encode/decode
-			// symmetric. Other bytes decode to their raw 1-byte string form
-			// unchanged (display-side octal escaping does not apply here).
-			if data[0] == 0 {
-				return NewStringDatum(""), 1, nil
-			}
-			return NewStringDatum(string(data[:1])), 1, nil
+			return NewStringDatum(array.CharOut(data[0])), 1, nil
 		}
 		// char(N) = bpchar = varlena; fall through to varlena branch.
 		if len(data) >= 13 && data[0] == 0x01 {
