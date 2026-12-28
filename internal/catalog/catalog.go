@@ -15290,6 +15290,10 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		if newK != k {
 			delete(n.indexes, k)
 			n.indexes[newK] = idx
+			if perTable := n.byTable[idx.Table.OID]; perTable[k] == idx {
+				delete(perTable, k)
+				perTable[newK] = idx
+			}
 		}
 	}
 	oid := n.schemas[new]
