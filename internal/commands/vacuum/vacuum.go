@@ -241,7 +241,10 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		page := slot.Page()
 		// Skip uninitialised pages; an extension may have allocated
 		// the block without writing tuples yet.
-		if storage.IsNew(page) {
+		slot.RLock()
+		isNew := storage.IsNew(page)
+		slot.RUnlock()
+		if isNew {
 			pool.Unpin(slot)
 			stats.Pages++
 			continue
