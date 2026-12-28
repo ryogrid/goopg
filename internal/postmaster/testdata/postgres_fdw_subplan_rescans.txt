@@ -1,0 +1,209 @@
+# setup
+CREATE FOREIGN TABLE f (id int, k int, v text) SERVER s1 OPTIONS (schema_name 'r', fetch_size '5')
+CREATE TABLE o (a int, b int)
+INSERT INTO o SELECT g, g % 2 FROM generate_series(1, 4) g
+ANALYZE o
+ANALYZE f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('r.f'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.f'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT id, k, v FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SET enable_hashjoin = off
+SET enable_mergejoin = off
+# a Materialize
+SELECT a, (SELECT count(*) FROM f x JOIN o p ON x.id = p.a AND random() >= 0 WHERE p.b = o.b) FROM o
+  = 1|2
+  = 2|2
+  = 3|2
+  = 4|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# a condition that is tested once
+SELECT a, (SELECT count(*) FROM f WHERE o.b = 1 AND random() >= 0) FROM o
+  = 1|12
+  = 2|0
+  = 3|12
+  = 4|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# a row before IN
+SELECT a FROM o WHERE (a, b) IN (SELECT id, k % 2 FROM f WHERE k = o.b AND random() >= 0) OR a < 0
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a FROM o WHERE (a, b) NOT IN (SELECT id, k % 2 FROM f WHERE k = o.b AND random() >= 0) OR a < 0
+  = 2
+  = 3
+  = 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# DISTINCT ON
+SELECT a, (SELECT sum(id) FROM (SELECT DISTINCT ON (k) id FROM f WHERE id > o.a ORDER BY k, id) q WHERE random() >= 0) FROM o
+  = 1|20
+  = 2|25
+  = 3|30
+  = 4|35
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((id > $1::integer)) ORDER BY k ASC NULLS LAST, id ASC NULLS LAST [$1 = '1']
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((id > $1::integer)) ORDER BY k ASC NULLS LAST, id ASC NULLS LAST [$1 = '2']
+  s1: FETCH 5 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((id > $1::integer)) ORDER BY k ASC NULLS LAST, id ASC NULLS LAST [$1 = '3']
+  s1: FETCH 5 FROM c1
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.f WHERE ((id > $1::integer)) ORDER BY k ASC NULLS LAST, id ASC NULLS LAST [$1 = '4']
+  s1: FETCH 5 FROM c1
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# WITH, read twice
+SELECT a, (WITH w AS MATERIALIZED (SELECT id FROM f WHERE k = o.b AND random() >= 0) SELECT count(*) FROM w x JOIN w y USING (id)) FROM o
+  = 1|3
+  = 2|2
+  = 3|3
+  = 4|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# an Append, and a SubPlan in a SubPlan
+SELECT a, (SELECT count(*) FROM (SELECT id FROM f WHERE k = o.b UNION ALL SELECT id FROM f WHERE id = o.a) q WHERE random() >= 0) FROM o
+  = 1|4
+  = 2|3
+  = 3|4
+  = 4|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c2
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c2
+  s1: DECLARE c2 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '2']
+  s1: FETCH 5 FROM c2
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c2
+  s1: DECLARE c2 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '3']
+  s1: FETCH 5 FROM c2
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((k = $1::integer)) [$1 = '0']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c2
+  s1: DECLARE c2 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '4']
+  s1: FETCH 5 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+SELECT a, (SELECT max((SELECT count(*) FROM f WHERE id = p.a AND random() >= 0)) FROM o p WHERE p.b = o.b AND random() >= 0) FROM o
+  = 1|1
+  = 2|1
+  = 3|1
+  = 4|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '3']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '2']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '4']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '1']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '3']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '2']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.f WHERE ((id = $1::integer)) [$1 = '4']
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# without a parameter the first batch is not fetched again
+SELECT a, (SELECT id + o.a FROM (SELECT id FROM f OFFSET 0) q LIMIT 1) FROM o
+  = 1|2
+  = 2|3
+  = 3|4
+  = 4|5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.f
+  s1: FETCH 5 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

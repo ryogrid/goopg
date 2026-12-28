@@ -189,6 +189,13 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			// (rows/idx cleared, child re-drained); the tree's kind is
 			// then decided by the child.
 			walk(x.Child)
+		case *optimizer.DistinctOn:
+			walk(x.Child)
+		case *optimizer.CTEScan: // a recursive query has nodes that are not modelled
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
 		case *optimizer.WindowAgg:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
@@ -206,6 +213,21 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			}
 			walk(x.Left)
 			walk(x.Right)
+		case *optimizer.Materialize:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
+		case *optimizer.Memoize:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
+		case *optimizer.Result:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
 		case *optimizer.SetOp:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
