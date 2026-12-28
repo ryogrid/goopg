@@ -119,10 +119,7 @@ func settingFreeText(typ catalog.Type) bool {
 
 // constOf is the literal that reads back as v under any settings, or nil.
 func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Datum) optimizer.Expr {
-	name := typ.Name
-	if typ.IsArray {
-		name += "[]"
-	}
+	name := valueTypeName(typ)
 	if v.IsNull() {
 		return optimizer.NewTypedConst(pos, name, "", true)
 	}

@@ -429,7 +429,12 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.Merge:
-		return maybeInstrument(p, newMergeOp(p), scope), nil
+		op := newMergeOp(p)
+		var err error
+		if op.tree, err = newChangeTree(p.Tree, p.Source, nestedBuild(scope)); err != nil {
+			return nil, err
+		}
+		return maybeInstrument(p, op, scope), nil
 	case *optimizer.DDL:
 		return newDDLOp(p), nil
 	case *optimizer.Transaction:

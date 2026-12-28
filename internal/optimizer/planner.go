@@ -43,6 +43,8 @@ type PlanError struct {
 	Hint    string // optional hint message (emitted as 'H' field in wire protocol)
 	Detail  string // optional detail message (emitted as 'D' field in wire protocol)
 	Context string // of an input function that ran while planning
+	// AfterCopyIn: a COPY FROM STDIN asks the client for the data before it fails.
+	AfterCopyIn bool
 
 	literal bool // see IsLiteralError
 	// analysis: parse analysis or the rewriter raises it, whatever its code is.
@@ -936,6 +938,8 @@ type resolveContext struct {
 	// allowMergeAction enables resolution of merge_action() FuncCall to
 	// MergeActionExpr in MERGE RETURNING context. M0100-0007.
 	allowMergeAction bool
+	// targetLast says that `*` has the first binding last (transformMergeStmt).
+	targetLast bool
 
 	// havingAgg, when non-nil, marks this context as the outer parent
 	// for a HAVING clause subquery. Aggregate function calls that match
@@ -2482,6 +2486,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
 		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
+		if change != nil {
+			change.rewritten = s
+		}
 		from := plannerSet
 		from.subquery = use
 		from.subqueryFraction = subqueryTupleFraction(s, tupleFraction, cat)
@@ -2567,7 +2574,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if change.cursor != "" {
 			node = currentRowScans(node, ctx.bindings[0].rtid, rtableScopeFrom(ctx), change.cursor)
 		}
-		if change.viewQual != nil {
+		if change.viewQual != nil && change.merge == nil {
 			pulledQuals = append(pulledQuals[:len(pulledQuals):len(pulledQuals)], change.viewQual)
 		}
 	}
@@ -4201,6 +4208,10 @@ func wireMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope) (
 			if s.Source != nil {
 				walk(s.Source)
 			}
+		case *Merge:
+			if s.Tree != nil {
+				walk(s.Source)
+			}
 		}
 	}
 	walk(root)
@@ -5514,6 +5525,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				lock = owner.lockIn(lock)
 			}
+			if mergeLocks(cat, lock) {
+				continue // a row that is not there is not changed
+			}
 			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat), scope); err != nil {
 				return nil, nil, false, err
 			}
@@ -5680,6 +5694,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	leftNode = mergeView(leftNode, &leftBinding, &item.Base, cat)
 	// M0145-0005 slice 3: record the leaf/link table the jointree
 	// pipeline's seam reads instead of re-walking this chain
 	// (jointreescope.go). One leaf per attachment point, one link per
@@ -6139,7 +6154,9 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 	// Sample Scan over a Seq-Scan Append. Sharing one descriptor across the
 	// children also shares the seed, which is what makes the per-leaf
 	// samples jointly reproducible under REPEATABLE.
-	tsSpec, err := resolveTableSample(rv.TableSample, ctx)
+	tsCtx := newResolveContext(nil, nil, ps)
+	tsCtx.cat, tsCtx.rtScope, tsCtx.parent = cat, scope, planParentOf(cat)
+	tsSpec, err := resolveTableSample(rv.TableSample, tsCtx)
 	if err != nil {
 		return nil, rangeBinding{}, err
 	}
@@ -6568,17 +6585,10 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 }
 
 // resolveTableSample lifts the parser's RangeTableSample into a
-// TableSampleSpec, resolving the argument and REPEATABLE expressions against
-// the scan's own scope. Nil in, nil out — the overwhelmingly common case.
-//
-// Upstream resolves these with EXPR_KIND_FROM_FUNCTION (parse_clause.c:960),
-// which is what makes `TABLESAMPLE bernoulli(('1'::text < '0'::text)::int)`
-// legal: the argument is an ordinary scalar expression, merely one that cannot
-// see the relation being sampled (it is not in scope yet at that point in
-// upstream's transform). goopg resolves against a context that DOES include
-// the sampled relation, so a column reference here would resolve rather than
-// error — a laxity, recorded in the deferral ledger rather than papered over,
-// since rejecting it needs a scope distinction the resolver does not have.
+// TableSampleSpec, resolving the argument and REPEATABLE expressions in ctx.
+// Nil in, nil out — the overwhelmingly common case.
+// Upstream resolves these with EXPR_KIND_FROM_FUNCTION (parse_clause.c:960): they see
+// the outer queries, but no relation of their own FROM list.
 func resolveTableSample(ts *parser.RangeTableSample, ctx *resolveContext) (*TableSampleSpec, error) {
 	if ts == nil {
 		return nil, nil
@@ -14303,7 +14313,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 			// (coerceArrayLiterals): '{1, 2, 3}' must probe and
 			// recheck as {1,2,3}. M0149-0046k.
 			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
-				TargetType: col.Type.Name + "[]", SourceType: "unknown"}
+				TargetType: arrayNameOf(col.Type), SourceType: "unknown"}
 		} else if col2 := inMemoryCat(cat); col2 != nil {
 			if _, isEnum := col2.LookupEnum(col.Type.Name); isEnum {
 				resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey, TargetType: col.Type.Name}
@@ -16645,6 +16655,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot execute MERGE on relation \"%s\"", tbl.Name),
 			Detail: "This operation is not supported for " + unsupported + ".", analysis: true}
 	}
+	if err := checkMergeClauses(s); err != nil {
+		return nil, err
+	}
 	// MERGE into a view changes the table below it, or fires its INSTEAD OF
 	// triggers. From here on tbl is what is changed.
 	view := tbl
@@ -16686,178 +16699,174 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		targetAlias = tbl.Name
 	}
 	n := len(tbl.Columns)
-	targetBinding := d.binding()
-	targetBinding.alias = targetAlias
-	// The rows of the target and the source together: the target's columns first.
-	bindings, sources, sourceSchema, err := planJoinedItems([]parser.RangeVar{s.Source}, []rangeBinding{targetBinding}, n, cat, ps, scope)
-	if err != nil {
-		return nil, err
-	}
-	sourceNode := sources[0]
-	mergedSchema := make(Schema, 0, n+len(sourceSchema))
-	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 1)...)
-	mergedSchema = append(mergedSchema, sourceSchema...)
-	mergedCtx := newResolveContext(bindings, mergedSchema, ps)
-	mergedCtx.cat = cat
-	// A-01(ii) cut 2: ON / WHEN sublinks allocate from the statement scope.
-	mergedCtx.rtScope = scope
-
-	// Source-only context for NOT MATCHED INSERT VALUES.
-	hidden := targetBinding
-	hidden.qualifiedOnly, hidden.notReferenceable = true, true
-	only := []rangeBinding{hidden}
-	targetSide := []rangeBinding{targetBinding}
-	for _, b := range bindings[1:] {
-		h := b
-		h.qualifiedOnly, h.notReferenceable = true, true
-		targetSide = append(targetSide, h)
-		b.offset -= n
-		only = append(only, b)
-	}
-	sourceOnly := newResolveContext(only, sourceSchema, ps)
-	sourceOnly.cat = cat
-	// A-01(ii) cut 2: keep the statement scope (see mergedCtx above).
-	sourceOnly.rtScope = scope
-	// NOT MATCHED BY SOURCE sees the target only (setNamespaceForMergeWhen).
-	targetOnly := newResolveContext(targetSide, mergedSchema, ps)
-	targetOnly.cat, targetOnly.rtScope = cat, scope
-
-	onExpr, err := resolveExpr(s.On, mergedCtx)
-	if err != nil {
-		return nil, err
-	}
-	if err = coerceToBoolean(cat, &onExpr, "JOIN/ON"); err != nil {
-		return nil, err
-	}
-
-	clauses := make([]*MergeWhenClause, 0, len(s.Clauses))
-	for _, wc := range s.Clauses {
-		pc := &MergeWhenClause{
-			Matched:  wc.Matched,
-			BySource: wc.BySource,
-			Action:   MergeActionKind(wc.Action),
-		}
-		// NOT MATCHED [BY TARGET] sees the source only.
-		whenCtx := mergedCtx
-		if wc.BySource {
-			whenCtx = targetOnly
-		} else if !wc.Matched {
-			whenCtx = sourceOnly
-		}
-		if wc.Condition != nil {
-			cond, err := resolveExpr(wc.Condition, whenCtx)
-			if err != nil {
-				return nil, err
+	resolveClauses := func(mergedCtx *resolveContext) ([]*MergeWhenClause, error) {
+		// NOT MATCHED [BY TARGET] sees the source only, and NOT MATCHED BY SOURCE the
+		// target (setNamespaceForMergeWhen).
+		sourceOnly, targetOnly := mergedCtx.mergeSide(false), mergedCtx.mergeSide(true)
+		clauses := make([]*MergeWhenClause, 0, len(s.Clauses))
+		for _, wc := range s.Clauses {
+			pc := &MergeWhenClause{
+				Matched:  wc.Matched,
+				BySource: wc.BySource,
+				Action:   MergeActionKind(wc.Action),
 			}
-			if at, name := readsRowHeader(cond, whenCtx); at != nil {
-				return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: fmt.Sprintf("cannot use system column %q in MERGE WHEN condition", name)}
+			// NOT MATCHED [BY TARGET] sees the source only.
+			whenCtx := mergedCtx
+			if wc.BySource {
+				whenCtx = targetOnly
+			} else if !wc.Matched {
+				whenCtx = sourceOnly
 			}
-			pc.Condition = cond
-		}
-		values := newAssigner(cat, scopeTbl)
-		switch wc.Action {
-		case parser.MergeActionUpdate:
-			set := make([]Expr, n)
-			if err := d.checkAssignedBelow(wc.UpdateAssigns, cat); err != nil {
-				return nil, err
-			}
-			assigns, err := defaultAssignments(wc.UpdateAssigns, view, cat)
-			if err != nil {
-				return nil, err
-			}
-			for _, a := range assigns {
-				for _, t := range a.Targets() {
-					if _, ok := cat.LookupColumn(scopeTbl, t.Column); !ok {
-						e := &PlanError{Pos: t.Pos, Code: "42703",
-							Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, view.Name)}
-						if t.Path != nil && t.Column == targetAlias {
-							e.Hint = "SET target columns cannot be qualified with the relation name."
-						}
-						return nil, e
-					}
-				}
-				if err := applyUpdateAssign(a, values, set, whenCtx, cat, scope); err != nil {
+			if wc.Condition != nil {
+				cond, err := resolveExpr(wc.Condition, whenCtx)
+				if err != nil {
 					return nil, err
 				}
-			}
-			pc.UpdateSet, pc.Uncertain = set, values.uncertain
-		case parser.MergeActionDelete:
-			// nothing extra
-		case parser.MergeActionInsert:
-			ordinals, err := buildInsertColIdx(scopeTbl, wc, cat)
-			if len(wc.InsertColumns) == 0 && d.proxy != nil {
-				ordinals = slices.Clone(d.star)
-			}
-			if err != nil {
-				return nil, err
-			}
-			if err := checkInsertColumns(wc.InsertColumns, wc.InsertColumnPos, wc.InsertColumnPaths); err != nil {
-				return nil, err
-			}
-			// transformInsertRow's arity rules (parse_target.c via
-			// transformMergeStmt): more expressions than target columns is
-			// an error; fewer is an error only with an explicit column list,
-			// and without one the leading columns are filled.
-			if n := len(wc.InsertValues); wc.InsertValues != nil && n != len(ordinals) {
-				if n > len(ordinals) {
-					return nil, &PlanError{Pos: wc.InsertValues[len(ordinals)].Pos(), Code: "42601",
-						Message: "INSERT has more expressions than target columns"}
+				if at, name := readsRowHeader(cond, whenCtx); at != nil {
+					return nil, &PlanError{Pos: at.Pos(), Code: "42P10", Message: fmt.Sprintf("cannot use system column %q in MERGE WHEN condition", name)}
 				}
-				if len(wc.InsertColumns) > 0 {
-					return nil, &PlanError{Pos: posOf(wc.InsertColumnPos, n, wc.Pos()), Code: "42601",
-						Message: "INSERT has more target columns than expressions"}
+				pc.Condition = cond
+			}
+			values := newAssigner(cat, scopeTbl)
+			switch wc.Action {
+			case parser.MergeActionUpdate:
+				set := make([]Expr, n)
+				if err := d.checkAssignedBelow(wc.UpdateAssigns, cat); err != nil {
+					return nil, err
 				}
-				ordinals = ordinals[:n]
-			}
-			// Every column gets an expression the way planInsert builds
-			// one (rewriteTargetListIU, rewriteHandler.c): a value, a
-			// DEFAULT marker's or an omitted column's resolved DEFAULT
-			// expression. A column whose DEFAULT is not an expression here
-			// — no default, serial/identity, generated — stays out of
-			// InsertColIdx, and the executor fills it as omitted (NULL,
-			// nextval, the generation expression). M0146-0075.
-			exprs := make([]Expr, 0, len(tbl.Columns))
-			colIdx := make([]int, 0, len(tbl.Columns))
-			parts, err := values.insertTargets(ordinals, wc.InsertColumnPos, wc.InsertColumnPaths, sourceOnly)
-			if err != nil {
-				return nil, err
-			}
-			var kept []*pathTarget // those of colIdx
-			present := make(map[int]bool, len(tbl.Columns))
-			defaultCtx := &resolveContext{cat: cat, settings: ps}
-			defaultCtx.rtScope = scope
-			resolveDefault := func(ord int) (Expr, bool, error) {
-				col := tbl.Columns[ord]
-				def, err := viewDefault(viewDefaults, tbl, ord, wc.Overriding)
+				assigns, err := defaultAssignments(wc.UpdateAssigns, view, cat)
 				if err != nil {
-					return nil, false, err
+					return nil, err
 				}
-				if def == nil {
-					def = ColumnDefault(cat, tbl, ord)
+				for _, a := range assigns {
+					for _, t := range a.Targets() {
+						if _, ok := cat.LookupColumn(scopeTbl, t.Column); !ok {
+							e := &PlanError{Pos: t.Pos, Code: "42703",
+								Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, view.Name)}
+							if t.Path != nil && t.Column == targetAlias {
+								e.Hint = "SET target columns cannot be qualified with the relation name."
+							}
+							return nil, e
+						}
+					}
+					if err := applyUpdateAssign(a, values, set, whenCtx, cat, scope); err != nil {
+						return nil, err
+					}
 				}
-				if col.GeneratedAlways || def == nil {
-					return nil, false, nil
+				pc.UpdateSet, pc.Uncertain = set, values.uncertain
+			case parser.MergeActionDelete:
+				// nothing extra
+			case parser.MergeActionInsert:
+				ordinals, err := buildInsertColIdx(scopeTbl, wc, cat)
+				if len(wc.InsertColumns) == 0 && d.proxy != nil {
+					ordinals = slices.Clone(d.star)
 				}
-				pe, err := resolveExpr(def, defaultCtx)
 				if err != nil {
-					return nil, false, err
+					return nil, err
 				}
-				return pe, true, nil
-			}
-			for i, ve := range wc.InsertValues {
-				ord := ordinals[i]
-				present[ord] = true
-				_, isDefault := ve.(*parser.DefaultMarker)
-				if !isDefault {
-					override, err := insertsDefault(&tbl.Columns[ord], wc.Overriding)
+				if err := checkInsertColumns(wc.InsertColumns, wc.InsertColumnPos, wc.InsertColumnPaths); err != nil {
+					return nil, err
+				}
+				// transformInsertRow's arity rules (parse_target.c via
+				// transformMergeStmt): more expressions than target columns is
+				// an error; fewer is an error only with an explicit column list,
+				// and without one the leading columns are filled.
+				if n := len(wc.InsertValues); wc.InsertValues != nil && n != len(ordinals) {
+					if n > len(ordinals) {
+						return nil, &PlanError{Pos: wc.InsertValues[len(ordinals)].Pos(), Code: "42601",
+							Message: "INSERT has more expressions than target columns"}
+					}
+					if len(wc.InsertColumns) > 0 {
+						return nil, &PlanError{Pos: posOf(wc.InsertColumnPos, n, wc.Pos()), Code: "42601",
+							Message: "INSERT has more target columns than expressions"}
+					}
+					ordinals = ordinals[:n]
+				}
+				// Every column gets an expression the way planInsert builds
+				// one (rewriteTargetListIU, rewriteHandler.c): a value, a
+				// DEFAULT marker's or an omitted column's resolved DEFAULT
+				// expression. A column whose DEFAULT is not an expression here
+				// — no default, serial/identity, generated — stays out of
+				// InsertColIdx, and the executor fills it as omitted (NULL,
+				// nextval, the generation expression). M0146-0075.
+				exprs := make([]Expr, 0, len(tbl.Columns))
+				colIdx := make([]int, 0, len(tbl.Columns))
+				parts, err := values.insertTargets(ordinals, wc.InsertColumnPos, wc.InsertColumnPaths, sourceOnly)
+				if err != nil {
+					return nil, err
+				}
+				var kept []*pathTarget // those of colIdx
+				present := make(map[int]bool, len(tbl.Columns))
+				defaultCtx := &resolveContext{cat: cat, settings: ps}
+				defaultCtx.rtScope = scope
+				resolveDefault := func(ord int) (Expr, bool, error) {
+					col := tbl.Columns[ord]
+					def, err := viewDefault(viewDefaults, tbl, ord, wc.Overriding)
+					if err != nil {
+						return nil, false, err
+					}
+					if def == nil {
+						def = ColumnDefault(cat, tbl, ord)
+					}
+					if col.GeneratedAlways || def == nil {
+						return nil, false, nil
+					}
+					pe, err := resolveExpr(def, defaultCtx)
+					if err != nil {
+						return nil, false, err
+					}
+					return pe, true, nil
+				}
+				for i, ve := range wc.InsertValues {
+					ord := ordinals[i]
+					present[ord] = true
+					_, isDefault := ve.(*parser.DefaultMarker)
+					if !isDefault {
+						override, err := insertsDefault(&tbl.Columns[ord], wc.Overriding)
+						if err != nil {
+							return nil, err
+						}
+						isDefault = override
+					}
+					if isDefault {
+						if p := pathAt(wc.InsertColumnPaths, i); p != nil {
+							return nil, defaultInPart(p, posOf(wc.InsertColumnPos, i, wc.Pos()))
+						}
+						pe, ok, err := resolveDefault(ord)
+						if err == nil && ok {
+							pe, err = values.assign(ord, pe)
+						}
+						if err != nil {
+							return nil, err
+						}
+						if ok {
+							kept = append(kept, nil)
+							exprs = append(exprs, pe)
+							colIdx = append(colIdx, ord)
+						}
+						continue
+					}
+					expr, err := resolveExpr(ve, sourceOnly)
+					if err == nil {
+						expr, err = values.assignInsert(ordinals, parts, i, expr, 0, true)
+					}
 					if err != nil {
 						return nil, err
 					}
-					isDefault = override
+					exprs = append(exprs, expr)
+					colIdx = append(colIdx, ord)
+					if parts != nil {
+						kept = append(kept, parts[i])
+					}
 				}
-				if isDefault {
-					if p := pathAt(wc.InsertColumnPaths, i); p != nil {
-						return nil, defaultInPart(p, posOf(wc.InsertColumnPos, i, wc.Pos()))
+				if parts != nil {
+					if colIdx, exprs, err = values.joinParts(colIdx, kept, exprs); err != nil {
+						return nil, err
+					}
+				}
+				for ord := range tbl.Columns {
+					if present[ord] {
+						continue
 					}
 					pe, ok, err := resolveDefault(ord)
 					if err == nil && ok {
@@ -16867,55 +16876,51 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 						return nil, err
 					}
 					if ok {
-						kept = append(kept, nil)
 						exprs = append(exprs, pe)
 						colIdx = append(colIdx, ord)
 					}
-					continue
 				}
-				expr, err := resolveExpr(ve, sourceOnly)
-				if err == nil {
-					expr, err = values.assignInsert(ordinals, parts, i, expr, 0, true)
-				}
-				if err != nil {
-					return nil, err
-				}
-				exprs = append(exprs, expr)
-				colIdx = append(colIdx, ord)
-				if parts != nil {
-					kept = append(kept, parts[i])
-				}
+				pc.InsertExprs, pc.InsertColIdx, pc.Uncertain = exprs, colIdx, values.uncertain
+			case parser.MergeActionDoNothing:
+				// DO NOTHING — no extra fields needed. M0097-0016.
 			}
-			if parts != nil {
-				if colIdx, exprs, err = values.joinParts(colIdx, kept, exprs); err != nil {
-					return nil, err
-				}
-			}
-			for ord := range tbl.Columns {
-				if present[ord] {
-					continue
-				}
-				pe, ok, err := resolveDefault(ord)
-				if err == nil && ok {
-					pe, err = values.assign(ord, pe)
-				}
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					exprs = append(exprs, pe)
-					colIdx = append(colIdx, ord)
-				}
-			}
-			pc.InsertExprs, pc.InsertColIdx, pc.Uncertain = exprs, colIdx, values.uncertain
-		case parser.MergeActionDoNothing:
-			// DO NOTHING — no extra fields needed. M0097-0016.
+			clauses = append(clauses, pc)
 		}
-		clauses = append(clauses, pc)
+		return clauses, nil
 	}
-	m := &Merge{pos: s.Pos(), Target: tbl, Only: d.only, Source: sourceNode, On: onExpr, Clauses: clauses,
-		TargetQual: d.qual, ViewCheckQual: d.check, ViewCheckNames: d.checkNames}
+	m := &Merge{pos: s.Pos(), Target: tbl, Only: d.only, TargetQual: d.qual, ViewCheckQual: d.check, ViewCheckNames: d.checkNames}
 	m.CheckRole, m.CheckRoleSet = viewCheckRole(d.chain)
+	if modifyTreeOf(cat, tbl, d.only) != nil {
+		if err := planMergeJoin(m, s, d, resolveClauses, cat, ps, scope); err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(m, dmlPlans), nil
+	}
+	// A view with triggers, or a table without partitions: the executor makes the join.
+	targetBinding := d.binding()
+	targetBinding.alias = targetAlias
+	// The rows of the target and the source together: the target's columns first.
+	bindings, sources, sourceSchema, err := planJoinedItems([]parser.RangeVar{s.Source}, []rangeBinding{targetBinding}, n, cat, ps, scope)
+	if err != nil {
+		return nil, err
+	}
+	m.Source = sources[0]
+	mergedSchema := make(Schema, 0, n+len(sourceSchema))
+	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 1)...)
+	mergedSchema = append(mergedSchema, sourceSchema...)
+	mergedCtx := newResolveContext(bindings, mergedSchema, ps)
+	mergedCtx.cat = cat
+	// A-01(ii) cut 2: ON / WHEN sublinks allocate from the statement scope.
+	mergedCtx.rtScope = scope
+	if m.On, err = resolveExpr(s.On, mergedCtx); err != nil {
+		return nil, err
+	}
+	if err = coerceToBoolean(cat, &m.On, "JOIN/ON"); err != nil {
+		return nil, err
+	}
+	if m.Clauses, err = resolveClauses(mergedCtx); err != nil {
+		return nil, err
+	}
 	if tbl.View != nil {
 		if m.TargetRows, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 			return nil, err
@@ -16923,12 +16928,8 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 
 	if len(s.Returning) > 0 {
-		// transformMergeStmt: the source stands before the target for `*`.
-		retCtx := newResolveContext(append(slices.Clone(bindings[1:]), targetBinding), mergedSchema, ps)
-		retCtx.cat = cat
-		retCtx.rtScope = scope
-		retCtx.allowMergeAction = true
-		m.Returning, m.ReturningSchema, m.OldNewAt, err = resolveReturningOf(s.Returning, s.ReturningOptions, retCtx, targetBinding)
+		mergedCtx.allowMergeAction, mergedCtx.targetLast = true, true
+		m.Returning, m.ReturningSchema, m.OldNewAt, err = resolveReturningOf(s.Returning, s.ReturningOptions, mergedCtx, targetBinding)
 		if err != nil {
 			return nil, err
 		}
@@ -17231,7 +17232,11 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 	// bset[k]; the entry at len(bset) catches a table whose body leaves are
 	// the last bindings.
 	bsetPulled := map[int][]*pulledDerivedRel{}
-	for i, b := range ctx.bindings {
+	for i := range ctx.bindings {
+		if ctx.targetLast {
+			i = (i + 1) % len(ctx.bindings)
+		}
+		b := ctx.bindings[i]
 		for _, r := range ctx.pulledDerived {
 			if r.firstBinding == i {
 				bsetPulled[len(bset)] = append(bsetPulled[len(bset)], r)
@@ -17615,6 +17620,9 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// CASE expression: PostgreSQL's FigureColname() tries ELSE first, then
 	// each WHEN result, then falls back to "case". M0097-0065.
 	if ce, ok := e.(*CaseExpr); ok {
+		if _, _, ok := UserNullIf(ce); ok {
+			return "nullif", exprType(e)
+		}
 		if ce.Else != nil {
 			if name, _ := targetMeta(ce.Else, t); name != "?column?" {
 				return name, exprType(e)
@@ -18158,7 +18166,7 @@ func exprType(e Expr) catalog.Type {
 		if x.RowTypeName != "" {
 			return catalog.Type{Name: x.RowTypeName, RowTypeOID: x.RowTypeOID}
 		}
-		return catalog.Type{Name: "record"} // PG: ROW(...) is an anonymous record (M0146-0053)
+		return x.recordType() // PG: ROW(...) is an anonymous record (M0146-0053)
 	case *MergeActionExpr:
 		return catalog.Type{Name: "text"}
 	case *MergeWholeRowRef:
@@ -18417,6 +18425,9 @@ func exprType(e Expr) catalog.Type {
 		if x.ResultType != "" {
 			return catalog.Type{Name: x.ResultType}
 		}
+		if x.ReturnType == "record" {
+			return recordTypeOfCall(x)
+		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
 		}
@@ -18481,7 +18492,7 @@ func exprType(e Expr) catalog.Type {
 			// `row(a, b)` reaches the planner as a call named row; PG's
 			// RowExpr is an anonymous record (M0146-0053) — a VALUES column
 			// of them is record, not the all-unknown fallback text.
-			return catalog.Type{Name: "record"}
+			return recordTypeOfCall(x)
 		// pg_typeof(expr) declares SQL return type regtype, whose wire/
 		// binary representation is the type's OID (executor/expr.go's
 		// "pg_typeof" case now returns a KindInt OID Datum, not display
@@ -19244,7 +19255,7 @@ func coerceValuesColumn(planRows [][]Expr, col int, typ catalog.Type) (catalog.T
 	}
 	target := typ.Name
 	if typ.IsArray && !strings.HasSuffix(target, "[]") {
-		target += "[]"
+		target = arrayNameOf(typ)
 	}
 	for r, cell := range cells {
 		if lit, ok := cell.(*StringConst); ok {
@@ -20220,6 +20231,8 @@ func outerRefEscapes(inner Expr, depth int, esc outerRefPred) bool {
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
 	case *MultiAssignSubqRow:
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
+	case *MultiAssignSubqElem:
+		return x.Row != nil && outerRefEscapes(x.Row, depth, esc)
 	case *InExpr:
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
 	case *ExistsExpr:
@@ -20728,7 +20741,10 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return n, err
 		}
 		// merge_action() is only valid in MERGE RETURNING context. M0100-0007.
-		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star && ctx.inMergeReturning() {
+		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star {
+			if !ctx.inMergeReturning() {
+				return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"}
+			}
 			return &MergeActionExpr{pos: x.Pos()}, nil
 		}
 		if x.Over != nil {
@@ -21789,6 +21805,8 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Else:    remapColumnRefsToSchema(x.Else, oldSchema, newIndex),
 
 			PlaceHolder: x.PlaceHolder,
+			Tests:       x.Tests,
+			Second:      x.Second,
 		}
 	case *ExtractExpr:
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex), SourceTypeName: x.SourceTypeName}
@@ -21807,7 +21825,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
+		return x.withElems(elems)
 	default:
 		return e
 	}
@@ -22063,6 +22081,8 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Else:    shiftColumnRefsBy(x.Else, delta),
 
 			PlaceHolder: x.PlaceHolder,
+			Tests:       x.Tests,
+			Second:      x.Second,
 		}
 	case *ExtractExpr:
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta), SourceTypeName: x.SourceTypeName}
@@ -22088,7 +22108,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
+		return x.withElems(elems)
 	default:
 		return e
 	}

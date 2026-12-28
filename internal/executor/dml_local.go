@@ -192,6 +192,8 @@ func treeOf(n optimizer.Node) *optimizer.ModifyTree {
 		return x.Tree
 	case *optimizer.Delete:
 		return x.Tree
+	case *optimizer.Merge:
+		return x.Tree
 	}
 	return nil
 }

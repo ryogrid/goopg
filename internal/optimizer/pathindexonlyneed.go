@@ -771,6 +771,13 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 	if !collectStmtColumnNames(s, dst) {
 		return false
 	}
+	if s.With != nil {
+		for _, cte := range s.With.CTEs { // their derived tables can read the outer query, too
+			if !collectFromBodyNames(cte.Query, dst) {
+				return false
+			}
+		}
+	}
 	for _, rv := range groupedFromItems(s.From) {
 		qual := rv.Alias
 		if qual == "" {

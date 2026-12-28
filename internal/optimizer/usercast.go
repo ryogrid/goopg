@@ -653,7 +653,7 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 			c.Whens[i].Then = common[i]
 		}
 	}
-	if x.Operand != nil {
+	if x.Operand != nil && !x.Tests {
 		// Every WHEN has its own operator, so the operand can have to be converted to
 		// several types.
 		operands, whens := make([]Expr, len(x.Whens)), make([]Expr, len(x.Whens))
@@ -675,10 +675,21 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 				c.Whens[i].When = whens[i]
 			}
 		case cast:
-			if exprListHasVolatileBuiltin([]Expr{x.Operand}, cat) {
-				return nil, &PlanError{Pos: x.pos, Code: "0A000", Message: "CASE with a volatile operand that needs a user-defined cast is not supported"}
+			// The operand is evaluated once, and each WHEN converts its value.
+			value := caseOperand(cat, x.Operand, false)
+			if _, constant := isConstForm(x.Operand); constant || value == nil {
+				c.Operand = nil
+			} else {
+				c.Tests = true
+				for i, w := range x.Whens {
+					in, _, err := castOperands(cat, w.When.Pos(), "=", value, w.When)
+					if err != nil {
+						return nil, err
+					}
+					operands[i], whens[i] = in[0], in[1]
+				}
 			}
-			c.Operand, changed = nil, true
+			changed = true
 			for i := range c.Whens {
 				c.Whens[i].When = &BinaryOp{pos: whens[i].Pos(), Op: parser.OpEq, Left: operands[i], Right: whens[i]}
 			}
@@ -774,10 +785,8 @@ func castIn(cat catalog.Catalog, x *InExpr) (Expr, error) {
 		y.Operand, y.List = in[0], in[1:]
 		return &y, nil
 	}
-	// Each item is compared by an operator of its own.
-	if exprListHasVolatileBuiltin(all[:1], cat) {
-		return nil, &PlanError{Pos: x.pos, Code: "0A000", Message: "IN with a volatile operand that needs a user-defined cast is not supported"}
-	}
+	// Each item is compared by an operator of its own, and has the operand for itself,
+	// like in transformAExprIn.
 	join := parser.OpOr
 	if x.Negated != x.AllOp {
 		join = parser.OpAnd

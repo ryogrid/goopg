@@ -433,6 +433,12 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 				cp.Tree = t
 				return &cp
 			}
+		case *Merge:
+			if t := r.withoutMembers(x.Tree, gone); t != x.Tree {
+				cp := *x
+				cp.Tree = t
+				return &cp
+			}
 		}
 		so, ok := n.(*SetOp)
 		if !ok || so.Prune == nil {

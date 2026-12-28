@@ -415,6 +415,9 @@ func newQualItem(rv parser.RangeVar, chain, pos int, pulled bool, cat catalog.Ca
 			return x
 		}
 		x.table = aliasedTable(rv, tbl)
+		if alias, view := viewOfTarget(cat, &rv, tbl); view != nil {
+			x.alias, x.table = alias, view
+		}
 		for _, c := range x.table.Columns {
 			name := c.Name
 			if c.Dropped {

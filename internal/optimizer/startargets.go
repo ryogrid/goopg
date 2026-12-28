@@ -193,16 +193,28 @@ func sameColumn(a, b Expr) bool {
 	return exprEqual(a, b)
 }
 
+// namesRelation reports whether name is that of a FROM item in scope. Then a column
+// of it is not a relation's row, though its value can be one.
+func namesRelation(ctx *resolveContext, name string) bool {
+	for cur := ctx; cur != nil && name != ""; cur = cur.parent {
+		if _, ok := findBindingByName(cur.bindings, name); ok || pulledDerivedAliasMatches(cur, name, "") != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // fieldTargets is ExpandRowReference: `(expr).*` is a FieldSelect for each field.
 func fieldTargets(is *parser.IndirectionStar, n int, ctx *resolveContext) ([]parser.ResTarget, error) {
 	arg, err := resolveExpr(is.Source, ctx)
 	if err != nil {
 		return nil, err
 	}
-	if _, isRow := arg.(*RowExpr); isRow {
+	row, isRow := arg.(*RowExpr)
+	if isRow {
 		// The row of a relation: `(t).*` is `t.*`.
 		var rel *parser.StarExpr
-		if c, ok := is.Source.(*parser.ColumnRef); ok {
+		if c, ok := is.Source.(*parser.ColumnRef); ok && !namesRelation(ctx, c.Table) {
 			rel = &parser.StarExpr{Schema: c.Table, Table: c.Column}
 		} else if star, ok := is.Source.(*parser.StarExpr); ok {
 			rel = star
@@ -218,7 +230,11 @@ func fieldTargets(is *parser.IndirectionStar, n int, ctx *resolveContext) ([]par
 			typ = declared
 		}
 	}
-	if elems, ok := anonymousRowElems(arg); ok {
+	if isRow {
+		names = row.namesOfFields(ctx.cat)
+	}
+	if names != nil {
+	} else if elems, ok := anonymousRowElems(arg); ok {
 		for i := range elems {
 			names = append(names, fmt.Sprintf("f%d", i+1))
 		}

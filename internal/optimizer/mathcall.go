@@ -230,6 +230,13 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 	return nil
 }
 
+// IsBpchar tells whether e is a char(n) or a domain over it.
+func IsBpchar(e Expr, cat catalog.Catalog) bool {
+	c := parsefunc.NewCatalog(cat)
+	t := argTyper{c}.typeOf(e)
+	return t != 0 && t != parsefunc.UnknownOID && c.GetBaseType(t) == parsefunc.BpcharOID
+}
+
 // coerceBuiltinArgs is make_fn_arguments for a function that the executor calls by
 // name, as far as the executor cannot do it: untyped literals get the types of the
 // parameters ('2' was taken for a number that is missing), and char(n) loses its
@@ -283,7 +290,12 @@ var operatorFunctionsByName = map[string]bool{
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
-	if len(args) != len(fn.Declared) || slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if len(args) != len(fn.Declared) {
+		return parser.OpUnknown
+	}
+	// array_eq and the other functions that compare two arrays
+	arrays := len(args) == 2 && fn.Declared[0] == parsefunc.AnyArrayOID && fn.Declared[1] == parsefunc.AnyArrayOID && strings.HasPrefix(fn.Name, "array")
+	if !arrays && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)
