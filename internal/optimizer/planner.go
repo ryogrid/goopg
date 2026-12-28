@@ -287,6 +287,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if err != nil {
 		return node, size, err
 	}
+	if st.regexes && outermost {
+		if err := checkRegexes(node); err != nil {
+			return nil, 0, err
+		}
+	}
 	if st.depth == 1 {
 		node = placeTargets(node, cat, plannerSet.TupleFraction > 0)
 	}
@@ -1076,6 +1081,7 @@ type resolveContext struct {
 	// and the search boundary can license padded holes (M0134-0187).
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool // see neededWithoutConditions
 
 	// outputCols / outputColsKnown: the statement's above-tree needed-column
 	// set (outputColumnNames, pathindexonlyneed.go), computed beside
@@ -1143,7 +1149,8 @@ type rangeBinding struct {
 	neverNull bool
 	// view marks a target that is a view, and excluded of ON CONFLICT: they have
 	// no system columns, though table is a base table.
-	view bool
+	view      bool
+	belowJoin bool // see parser.JoinExpr.Written
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
 	// alias-only (never via the underlying table's catalog name).
@@ -1907,10 +1914,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	// The use is that of s: neither that of its WITH queries nor of the operands of a
 	// set operation, which compares all columns, also those that are not read above.
-	use := plannerSet.subquery
-	plannerSet.subquery = nil
+	use, memberOf, whole := plannerSet.subquery, plannerSet.memberOf, (*subqueryUse)(nil)
+	plannerSet.subquery, plannerSet.memberOf = nil, nil
 	if s.SetOp != nil || s.SetOpOperand != nil {
-		use = nil
+		use, whole = nil, use
 	}
 	checkInterrupts(plannerSet.ctx)
 	// The body of a view has not been analyzed.
@@ -2111,7 +2118,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// B-12e: and the statement's settings (plannerSet), resolved
 		// directly from this parameter — never parent/lateral — so each
 		// operand's join search prices under the session's GUCs.
-		left, err := planSelectWithSettings(s, cat, plannerSet, scope)
+		memberSet := plannerSet
+		if appendRel != nil && whole != nil {
+			memberSet.memberOf = whole.ofMembers(s.Targets)
+		}
+		left, err := planSelectWithSettings(s, cat, memberSet, scope)
 		leftSafe := err == nil && flatUnion && isSafeAppendMember(s, left, scope)
 		// Restore everything (plan cache may reuse the AST).
 		s.SetOp = savedSetOps[0]
@@ -2149,7 +2160,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// A-01(ii) cut 2: shares the statement scope (see left branch above).
 			// B-12e: and the statement's settings (plannerSet) — same
 			// hand-threading as the left branch.
-			right, rerr := planSelectWithSettings(seg.stmt, cat, plannerSet, scope)
+			right, rerr := planSelectWithSettings(seg.stmt, cat, memberSet, scope)
 			if seg.cutAt != nil {
 				seg.cutAt.SetOp = savedSetOps[i+1] // restore for plan-cache
 			}
@@ -2346,6 +2357,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		// M0146-0112: a UNION ALL member that is a dummy rel (a constant-false
 		// WHERE) is dropped, as PG's Append skips it.
+		if whole != nil {
+			whole.loneMember = loneAppendMember(left)
+		}
 		left = pruneDummyUnionAllArms(left)
 		// Restore final ORDER BY / LIMIT / OFFSET.
 		s.OrderBy = savedOrderBy
@@ -2484,7 +2498,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			change.rewritten = s
 		}
 		from := plannerSet
-		from.subquery = use
+		from.subquery = cmp.Or(use, memberOf)
 		from.subqueryFraction = subqueryTupleFraction(s, tupleFraction, cat)
 		node, ctx, err = planFromClause(s, cat, from, scope)
 		if err != nil {
@@ -2751,6 +2765,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		ctx.neededWithout = neededWithoutConditions(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		// M0145-0003: the WHERE-clause sublinks are pulled up HERE —
 		// PG's pull_up_sublinks position, before join-order search —
@@ -2862,6 +2877,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		ctx.neededWithout = neededWithoutConditions(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		if len(ctx.onSublinks) > 0 {
 			if err := pullUpSublinks(node, nil); err != nil {
@@ -3687,6 +3703,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if err := change.target.wireOldRow(out, cat); err != nil {
 			return nil, err
 		}
+	}
+	if use != nil {
+		// Before the folding, which would raise an error of an output that nobody reads.
+		out = removeUnusedOutputs(out, use.names(out.Output()), use, cat)
 	}
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
@@ -5694,6 +5714,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	tab := &jtScopeTable{}
 	tab.addLeaf(leftNode, false)
 	*nextSourceIdx++
+	leftBinding.belowJoin = item.Base.BelowJoin
 	leftBindings := []rangeBinding{leftBinding}
 	leftCtx := newResolveContext(leftBindings, leftNode.Output(), ps)
 	// M0134-0011c: give every per-join resolve context a catalog handle
@@ -5923,6 +5944,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// M0145-0005 slice 3: record the link + right leaf (or fold the
 		// table to one opaque leaf for a non-descendable join type).
 		tab.addJoin(jn, rightTab)
+		belowJoin(j, mergedCtx.bindings)
 		leftNode = jn
 		leftCtx = mergedCtx
 	}
@@ -7715,9 +7737,6 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// (Go zero-value = unknown).
 		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
 	}
-	if scope != nil {
-		inner = removeUnusedOutputs(inner, outputNames(schema), ps.subquery, cat)
-	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}
 	// M0145-0004: mark the appendrel candidate — the admissibility
@@ -7752,13 +7771,18 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
 		markPartialWall(inner)
 	}
-	needsScan := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner)
+	needsScan, scanAlias := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner), rv.Alias
+	if ps.subquery != nil && ps.subquery.loneMember > 0 {
+		// setrefs removes the Append, not the scan of the member.
+		needsScan, scanAlias = true, appendMemberName(ps.subquery.loneMember)
+	}
 	if needsScan || appendrelSubquery {
-		markForeignOutputsOf(inner, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+		markForeignOutputsOf(inner, rv.Subquery, ps.subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
 	}
 	if needsScan {
-		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
+		inner = &SubqueryScan{pos: rv.Pos(), Alias: scanAlias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
+		inner.(*SubqueryScan).loneMember = scanAlias != rv.Alias
 		if partialWallAt(inner.(*SubqueryScan).Child) {
 			markPartialWall(inner)
 		}
@@ -11219,7 +11243,11 @@ func groupByNameIsInputColumn(name string, ctx *resolveContext) bool {
 			}
 		}
 	}
-	return false
+	// colNameToVar finds the system columns of a relation, too.
+	if _, is := catalog.SystemColumnType(name); !is {
+		return false
+	}
+	return slices.ContainsFunc(ctx.bindings, rangeBinding.showsSystemColumns)
 }
 
 func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext, cat catalog.Catalog) (Node, *resolveContext, *aggregateSurface, Expr, error) {
@@ -11233,6 +11261,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
 	groupByBound, groupByPruned := map[string]int{}, map[string]bool{}
+	groupByWritten := map[string]int{} // by the key as written in GROUP BY
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	var items []GroupItem
@@ -11318,11 +11347,11 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		}
 		if at, same := groupByBound[bound]; same && s.GroupingSets != nil {
 			// One column under two names is null in the sets that have neither.
-			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)] = at, at
+			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)], groupByWritten[qualifiedGroupKey(written)] = at, at, at
 			continue
 		}
 		groupByExpr[key] = idx
-		groupByExprQual[qualifiedGroupKey(g)] = idx
+		groupByExprQual[qualifiedGroupKey(g)], groupByWritten[qualifiedGroupKey(written)] = idx, idx
 		groupByBound[bound] = idx
 		if c, ok := r.(*ColumnRef); ok {
 			groupByInputCol[c.Index] = idx
@@ -11625,7 +11654,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	var groupCommonSlots map[int]bool
 	groupingCallCol := map[string]int{}
 	if s.GroupingSets != nil {
-		gsSets, err = groupingSetIndices(s.GroupingSets, s.Targets, groupByExpr, groupByExprQual)
+		gsSets, err = groupingSetIndices(s.GroupingSets, groupByWritten)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -11644,7 +11673,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			maskSets = [][]int{all}
 		}
 		for _, gc := range calls {
-			masks, slots, mErr := groupingCallMasksSlots(gc, maskSets, s.Targets, groupByExpr, groupByExprQual)
+			masks, slots, mErr := groupingCallMasksSlots(gc, maskSets, inputCtx, groupByBound)
 			if mErr != nil {
 				return nil, nil, nil, nil, mErr
 			}
@@ -12252,7 +12281,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveBinaryOp(agg.cat, x, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(agg.cat, agg.input, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12302,7 +12331,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, op); ok || err != nil {
+		if e, ok, err := resolveOverloadedOperator(agg.cat, operands{agg.input, []parser.Expr{x.Operand}}, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
 		op = overBaseType(agg.cat, op)
@@ -12354,7 +12383,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: agg.output.schema[b.index].Name, Type: b.typ}, nil
 		}
-		if e, ok, err := resolveRoutineCall(agg.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
+		if e, ok, err := resolveRoutineCall(agg.cat, agg.input, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
 			return e, err
 		}
 		x = systemCall(x)
@@ -12420,7 +12449,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 		}
 		if x.Operator != nil {
-			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
+			return resolveNamedOperator(agg.cat, operands{agg.input, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		if err := resolveMathCall(fc, x, agg.cat); err != nil {
@@ -12578,7 +12607,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveBinaryOp(win.input.cat, x, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(win.input.cat, win.input, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12625,7 +12654,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, op); ok || err != nil {
+		if e, ok, err := resolveOverloadedOperator(win.input.cat, operands{win.input, []parser.Expr{x.Operand}}, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
 		op = overBaseType(win.input.cat, op)
@@ -12698,7 +12727,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: win.output.schema[b.index].Name, Type: b.typ}, nil
 		}
-		if e, ok, err := resolveRoutineCall(win.input.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
+		if e, ok, err := resolveRoutineCall(win.input.cat, win.input, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
 			return e, err
 		}
 		x = systemCall(x)
@@ -12711,7 +12740,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			args = append(args, pa)
 		}
 		if x.Operator != nil {
-			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
+			return resolveNamedOperator(win.input.cat, operands{win.input, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		if x.Name.String() == "pg_typeof" && len(args) == 1 {
 			return foldPgTypeof(x.Pos(), args[0]), nil
@@ -13534,6 +13563,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	var argExpr2 Expr
 	if len(fc.Args) >= 2 {
 		argExpr2, err = resolveArg(1)
+		if err == nil {
+			err = checkCollations(cat, argExpr, argExpr2)
+		}
 		if err != nil {
 			return AggregateCall{}, err
 		}
@@ -13828,6 +13860,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 						argExpr2, extraArgs = args[1], args[2:]
 					}
 				}
+			}
+			if ua, err = inputCtx.collateAggregate(ua, fc); err != nil {
+				return AggregateCall{}, err
 			}
 			transOps, finalOps := userAggOps(ua, cat)
 			return AggregateCall{
@@ -17309,6 +17344,17 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx})
 		outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
 	}
+	if j := ctx.bindings[0].joined; ctx.targetLast && j != nil && !qualified && !star.OldJoinOrder() {
+		// The join of a MERGE has the target first.
+		for _, target := range []bool{false, true} {
+			for _, c := range j.cols {
+				if (c.Rel == 0) == target {
+					column(&ctx.bindings[c.Rel], c.Col)
+				}
+			}
+		}
+		return outExpr, outSchema, nil
+	}
 	for k := 0; k < len(bset); k++ {
 		b := bset[k]
 		emitPulled(k)
@@ -20381,7 +20427,7 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 		if b.pulledHidden {
 			continue
 		}
-		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar, NoSystem: b.view})
+		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar, NoSystem: b.view, BelowJoin: b.belowJoin})
 		for _, u := range b.usingAs {
 			rels = append(rels, analyzer.OuterRelation{Table: u.table, Alias: u.table.Name, QualifiedOnly: true})
 		}
@@ -20640,7 +20686,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveBinaryOp(ctx.cat, x, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(ctx.cat, ctx, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -20719,7 +20765,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, op); ok || err != nil {
+		if e, ok, err := resolveOverloadedOperator(ctx.cat, operands{ctx, []parser.Expr{x.Operand}}, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
 		if op, err = unaryOperand(ctx.cat, x.Pos(), x.Op, op); err != nil {
@@ -20755,7 +20801,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				return r, err
 			}
 		}
-		if e, ok, err := resolveRoutineCall(ctx.cat, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
+		if e, ok, err := resolveRoutineCall(ctx.cat, ctx, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
 			return e, err
 		}
 		x = systemCall(x)
@@ -20857,7 +20903,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			}
 		}
 		if x.Operator != nil {
-			return resolveNamedOperator(ctx.cat, x.Pos(), *x.Operator, args)
+			return resolveNamedOperator(ctx.cat, operands{ctx, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
@@ -21078,7 +21124,7 @@ func errorMissingColumnPlan(x *parser.ColumnRef, ctx *resolveContext) *PlanError
 		for _, b := range bindings {
 			// `old` and `new` of RETURNING are the target, which has its own binding.
 			if !b.pulledHidden && b.mergeRowKind == 0 && b.table != nil {
-				add(b.alias, b.table, bindingIsRelation(b), b.qualifiedOnly && !b.notReferenceable)
+				add(b.alias, b.table, bindingIsRelation(b), (b.qualifiedOnly || b.belowJoin) && !b.notReferenceable)
 			}
 		}
 		for _, r := range cur.pulledDerived {
@@ -21368,20 +21414,18 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 	}
 	// An unqualified system column is ambiguous if more than one relation could
 	// supply it.
-	if _, is := catalog.SystemColumnType(x.Column); found == nil && is {
-		var matchB *rangeBinding
-		for i := range ctx.bindings {
-			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingIsRelation(ctx.bindings[i]) {
+	if _, is := catalog.SystemColumnType(x.Column); is {
+		for _, b := range ctx.bindings {
+			if !b.showsSystemColumns() {
 				continue
 			}
-			if matchB != nil {
+			if found != nil {
 				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 			}
-			matchB = &ctx.bindings[i]
-		}
-		if matchB != nil {
-			e, err := resolveSystemColumn(x.Column, *matchB, level, x.Pos())
-			return e, err == nil, err
+			var err error
+			if found, err = resolveSystemColumn(x.Column, b, level, x.Pos()); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	if found != nil {
@@ -21817,7 +21861,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 	case *IsDistinctFromExpr:
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: remapColumnRefsToSchema(x.Left, oldSchema, newIndex), Right: remapColumnRefsToSchema(x.Right, oldSchema, newIndex), Negated: x.Negated}
 	case *CollateExpr:
-		return &CollateExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), CollationName: x.CollationName}
+		return &CollateExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), CollationName: x.CollationName, Implicit: x.Implicit}
 	case *SortUsing:
 		return x.withOperand(remapColumnRefsToSchema(x.Operand, oldSchema, newIndex))
 	case *RowExpr:
@@ -22100,7 +22144,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 	case *IsDistinctFromExpr:
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: shiftColumnRefsBy(x.Left, delta), Right: shiftColumnRefsBy(x.Right, delta), Negated: x.Negated}
 	case *CollateExpr:
-		return &CollateExpr{pos: x.Pos(), Operand: shiftColumnRefsBy(x.Operand, delta), CollationName: x.CollationName}
+		return &CollateExpr{pos: x.Pos(), Operand: shiftColumnRefsBy(x.Operand, delta), CollationName: x.CollationName, Implicit: x.Implicit}
 	case *SortUsing:
 		return x.withOperand(shiftColumnRefsBy(x.Operand, delta))
 	case *RowExpr:

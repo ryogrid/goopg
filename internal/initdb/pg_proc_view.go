@@ -9,6 +9,7 @@
 package initdb
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -405,19 +406,9 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				}
 				argOIDs[i] = userRoutineTypeOIDStr(cat, t.Name, resolved, r.DBOid)
 			}
-			// pronamespace: use schema OID. public=2200, pg_catalog=11.
-			// For user-created schemas, look up the OID from the catalog.
-			ns := "2200" // default to public
-			switch r.Schema {
-			case "pg_catalog":
-				ns = "11"
-			case "public", "":
-				ns = "2200"
-			default:
-				// Look up user-created schema OID via catalog.
-				if schOID := cat.SchemaOID(r.Schema, db); schOID != 0 {
-					ns = fmt.Sprintf("%d", schOID)
-				}
+			ns := "2200"
+			if oid := cat.SchemaOID(cmp.Or(r.Schema, "public"), db); oid != 0 {
+				ns = strconv.FormatUint(uint64(oid), 10)
 			}
 			volatile := r.Volatile
 			if volatile == "" {

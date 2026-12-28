@@ -509,6 +509,7 @@ func (s *searchCtx) freshEvalCtx() *searchCtx {
 		itemRank:        s.itemRank,
 		neededCols:      s.neededCols,
 		neededColsKnown: s.neededColsKnown,
+		neededWithout:   s.neededWithout,
 		// Take2 P4-01 Slice 3: the above-tree set and its eligibility ride
 		// along, so joinrels a GEQO tour creates stamp exactly as the DP
 		// ones do.

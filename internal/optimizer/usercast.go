@@ -957,7 +957,7 @@ func ApplyUserCasts(cat catalog.Catalog, e Expr) (Expr, error) {
 func castOperator(cat catalog.Catalog, pos int, code parser.OpCode, args []Expr, e Expr) (Expr, error) {
 	switch code {
 	case parser.OpAnd, parser.OpOr, parser.OpNot:
-		out, changed, err := resolveOverloadedOperator(cat, pos, code, args...)
+		out, changed, err := resolveOverloadedOperator(cat, operands{}, pos, code, args...)
 		if changed || err != nil {
 			return out, err
 		}

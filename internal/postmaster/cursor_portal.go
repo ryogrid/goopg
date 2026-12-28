@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -102,7 +103,8 @@ func (c *portalOpenContext) follow(stmt context.Context) (stop func() bool) {
 // a plan that sees its context cancelled leaves its foreign cursors to the
 // remote transaction's end.
 //
-// The error is that of the triggers of a statement that changes rows.
+// The error is that of a foreign scan's end, or of the triggers of a statement that
+// changes rows.
 func (p *cursorPortal) close(abort bool) error {
 	if p == nil {
 		return nil
@@ -122,7 +124,9 @@ func (p *cursorPortal) close(abort bool) error {
 		err = p.op.Close()
 	}
 	p.ectx.EndForeignScans()
-	p.ectx.CloseSubPlans()
+	if serr := p.ectx.CloseSubPlans(); err == nil {
+		err = serr
+	}
 	p.ectx.ReleaseSpillFiles()
 	if p.mctx != nil {
 		p.mctx.Release()
@@ -352,7 +356,9 @@ func (cur *cursorEntry) dropPassed() error {
 // recall runs the plan again up to row n, after which the cursor keeps its rows.
 // For n = 0, the cursor starts again and nothing is known of its next steps.
 func (cur *cursorEntry) recall(ctx context.Context, n int) error {
-	cur.closePortal(false)
+	if err := cur.closePortal(false); err != nil {
+		return err
+	}
 	cur.Rows.Close()
 	if err := cur.again(); err != nil {
 		return err
@@ -472,21 +478,22 @@ func (c *connTxState) cursorUses(oid uint32) bool {
 	return false
 }
 
-func (cur *cursorEntry) closePortal(abort bool) {
-	if cur.portal != nil {
-		cur.portal.close(abort)
-		cur.portal = nil
-	}
+func (cur *cursorEntry) closePortal(abort bool) error {
+	p := cur.portal
+	cur.portal = nil
+	return p.close(abort)
 }
 
 // closeCursors drops the portals and the rows of the given cursors.
-func closeCursors(entries []*cursorEntry, abort bool) {
+func closeCursors(entries []*cursorEntry, abort bool) (err error) {
 	for _, e := range entries {
 		if e.forget != nil {
 			e.forget()
 		}
-		e.closePortal(abort)
+		// After an error the transaction aborts.
+		err = cmp.Or(err, e.closePortal(abort || err != nil))
 		e.Rows.Close()
 		e.closed = true
 	}
+	return err
 }

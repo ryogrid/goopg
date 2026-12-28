@@ -395,7 +395,10 @@ var exprSwitchInventory = map[string]walkerRole{
 	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
 	"agglevel.go:(aggregateSurface).rowIsDependent": nonRecursiveClassifier, // the walk is walkExprRefs
 	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,
+	"likeprefix.go:patternQuals":                nonRecursiveClassifier,
 	"patternsel.go:PatternConst":                nonRecursiveClassifier,
+	// AND, OR and NOT are what clause_selectivity descends into.
+	"patternsel.go:checkRegexes": boundedQualSpine,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms
 	"selectivity.go:clauseSelectivity":           walkerPending, // 4 of 32 arms
 	"selectivity.go:clauseSelectivityWithSource": walkerPending, // 4 of 32 arms

@@ -31,6 +31,9 @@ type ForeignAsyncScanState interface {
 	// Begun is called when all scans that are begun together are, before anything
 	// else. BeginForeignScan can leave to it to wait for the remote server.
 	Begun() error
+	// Ended is called when all scans of the Append are closed without an error.
+	// EndForeignScan can leave to it to wait for the remote server.
+	Ended() error
 	// ForeignAsyncRequest produces a row, or starts to and leaves the request
 	// pending.
 	ForeignAsyncRequest(areq *AsyncRequest) error
@@ -298,16 +301,29 @@ func (a *asyncAppendOp) membersBegun(n int) error {
 
 func (a *asyncAppendOp) Close() error {
 	var first error
+	var ended []ForeignAsyncScanState
 	for _, m := range a.members {
 		if m.areq == nil && !a.syncOpen {
 			continue
+		}
+		if m.areq != nil && m.areq.state != nil {
+			ended = append(ended, m.areq.state) // Close forgets it
 		}
 		if err := m.op.Close(); err != nil && first == nil {
 			first = err
 		}
 	}
 	a.syncOpen = false
-	return first
+	if first != nil || len(ended) == 0 || a.ctx.StatementFailed() {
+		return first
+	}
+	for _, state := range ended {
+		if err := state.Ended(); err != nil {
+			a.ctx.noteEndError(err)
+			return err
+		}
+	}
+	return nil
 }
 
 // Next is ExecAppend.

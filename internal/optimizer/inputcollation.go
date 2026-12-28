@@ -76,21 +76,28 @@ func collatedFunction(name string) bool {
 // over the FROM items of ctx: "" for that of the database, or
 // IndeterminateCollation.
 func (ctx *resolveContext) inputCollation(args ...parser.Expr) (string, error) {
-	var state collState
-	if !simpleTexts(args) {
-		for _, a := range args {
-			if err := ctx.collationOfTree(a, &state); err != nil {
-				return "", err
-			}
-		}
-	}
+	state, err := ctx.collationOfArgs(args)
 	switch {
+	case err != nil:
+		return "", err
 	case state.strength == collConflict:
 		return IndeterminateCollation, nil
 	case ctx == nil:
 		return effectiveCollation(nil, state.name), nil
 	}
 	return effectiveCollation(ctx.cat, state.name), nil
+}
+
+func (ctx *resolveContext) collationOfArgs(args []parser.Expr) (state collState, err error) {
+	if ctx.simpleTexts(args) {
+		return state, nil
+	}
+	for _, a := range args {
+		if err := ctx.collationOfTree(a, &state); err != nil {
+			return state, err
+		}
+	}
+	return state, nil
 }
 
 // collationOfTree merges the collations in the tree of an argument. An operator or a
@@ -109,8 +116,19 @@ func (ctx *resolveContext) collationOfTree(e parser.Expr, state *collState) (fai
 	}, func(e parser.Expr) bool {
 		switch x := e.(type) {
 		case *parser.CollateExpr:
-			merge(collState{collExplicit, x.CollationName}, x.Pos())
+			merge(collateClause(x.CollationName, x.Implicit), x.Pos())
 			return true
+		case *parser.CastExpr:
+			if ctx != nil {
+				if name := domainCollation(ctx.cat, x.Type.Name); name != "" {
+					merge(collState{collImplicit, name}, x.Pos())
+					return true
+				}
+			}
+		case *parser.ParamRef:
+			if ctx != nil {
+				merge(parameterCollation(ctx.cat, paramType(ctx.cat, x.Number)), x.Pos())
+			}
 		case *parser.BinaryOp:
 			return x.Op != parser.OpConcat
 		case *parser.FuncCall:
@@ -167,7 +185,7 @@ func (ctx *resolveContext) columnCollation(cr *ColumnRef) collState {
 		}
 		break
 	}
-	return typeCollation(cr.Type)
+	return collationOfType(ctx.cat, cr.Type)
 }
 
 func tableColumnCollation(cat catalog.Catalog, tbl *catalog.Table, col *catalog.Column) collState {
@@ -178,19 +196,55 @@ func tableColumnCollation(cat catalog.Catalog, tbl *catalog.Table, col *catalog.
 		s.name = col.Collation
 	case tbl.Schema == "pg_catalog":
 		s.name = "C"
-	case col.DeclaredTypeName != "" && cat != nil:
-		if d, ok := cat.LookupDomain(col.DeclaredTypeName); ok && d.Collation != 0 {
-			if im := inMemoryCat(cat); im != nil {
-				if name := im.ResolveIndexColumnCollationName(d.Collation); name != "" {
-					s.name = name
-				}
-			}
+	default:
+		if name := domainCollation(cat, col.DeclaredTypeName); name != "" {
+			s.name = name
 		}
 	}
 	return s
 }
 
-// typeCollation is the collation that a type gives (typcollation).
+// domainCollation is the collation in the COLLATE clause of a domain, or "".
+func domainCollation(cat catalog.Catalog, domain string) string {
+	if domain == "" || cat == nil {
+		return ""
+	}
+	d, ok := cat.LookupDomain(domain)
+	if !ok || d.Collation == 0 {
+		return ""
+	}
+	im := inMemoryCat(cat)
+	if im == nil {
+		return ""
+	}
+	return im.ResolveIndexColumnCollationName(d.Collation)
+}
+
+// collationOfType is typeCollation for any type, a domain too.
+func collationOfType(cat catalog.Catalog, t catalog.Type) collState {
+	s := typeCollation(t)
+	if s.strength != collNone || cat == nil || t.Name == "" {
+		return s
+	}
+	name := ""
+	for depth := 0; s.strength == collNone && depth < 64; depth++ {
+		d, ok := cat.LookupDomain(t.Name)
+		if !ok {
+			return s
+		}
+		if name == "" {
+			name = domainCollation(cat, t.Name)
+		}
+		t = d.Base
+		s = typeCollation(t)
+	}
+	if name != "" && s.strength != collNone {
+		s.name = name
+	}
+	return s
+}
+
+// typeCollation is the collation that a built-in type gives (typcollation).
 func typeCollation(t catalog.Type) collState {
 	switch strings.TrimSuffix(t.Name, "[]") {
 	case "text", "varchar", "character varying", "bpchar", "char", "character":
@@ -213,6 +267,14 @@ func outputCollation(n Node, cat catalog.Catalog, i int) collState {
 	}
 	child := n.Output()[i].Type
 	switch x := n.(type) {
+	case *UserSrfScan:
+		if !x.Row { // the columns of a row have those of their types
+			return resultCollation(cat, child, x.Routine.InputCollation)
+		}
+	case *ScalarFuncScan:
+		if fc, ok := x.Func.(*FuncCall); ok && fc.RoutineOID != 0 && !x.Row {
+			return resultCollation(cat, child, fc.Collation)
+		}
 	case *Project:
 		return implicit(treeCollation(x.Targets[i], cat, func(cr *ColumnRef) collState { return outputCollation(x.Child, cat, cr.Index) }))
 	case *Filter:
@@ -243,7 +305,7 @@ func outputCollation(n Node, cat catalog.Catalog, i int) collState {
 			return implicit(treeCollation(x.GroupExprs[i], cat, over))
 		}
 	}
-	return typeCollation(child)
+	return collationOfType(cat, child)
 }
 
 // implicit is a collation as the column of a subquery has it.
@@ -264,13 +326,15 @@ func treeCollation(e Expr, cat catalog.Catalog, column func(*ColumnRef) collStat
 	case *ColumnRef:
 		return column(x)
 	case *CollateExpr:
-		return collState{collExplicit, x.CollationName}
+		return collateClause(x.CollationName, x.Implicit)
+	case *ParamRef:
+		return parameterCollation(cat, exprType(x))
 	case *OuterColumnRef:
 		if x.Column != nil && x.Column.Collation != "" {
 			return collState{collImplicit, x.Column.Collation}
 		}
 	}
-	own := typeCollation(exprType(e))
+	own := collationOfType(cat, exprType(e))
 	if own.strength == collNone {
 		return own
 	}
@@ -351,6 +415,16 @@ func databaseCharacterTypes(cat catalog.Catalog) string {
 
 // collateCall sets the input collation of a call.
 func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
+	if ctx != nil && !isRowCall(fc) {
+		if err := checkCollations(ctx.cat, fc.Args...); err != nil {
+			return err
+		}
+	}
+	if ctx != nil && ctx.cat == nil && !DispatchesByName(x.Name.Name) {
+		var err error // BindFuncCall
+		fc.Collation, err = ctx.callCollation(x.Args)
+		return err
+	}
 	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 {
 		return nil
 	}
@@ -378,6 +452,12 @@ func SetInputCollation(e Expr, x parser.Expr, cat catalog.Catalog) error {
 
 // collateOperator sets the input collation of an operator.
 func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) error {
+	ctx.noteRegex(op.Op)
+	if ctx != nil {
+		if err := checkCollations(ctx.cat, op.Left, op.Right); err != nil {
+			return err
+		}
+	}
 	if !patternOp(op.Op) {
 		return nil
 	}
@@ -388,19 +468,138 @@ func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) er
 
 // collateList is collateOperator for op ANY and op ALL.
 func (ctx *resolveContext) collateList(in *InExpr, x *parser.InExpr) error {
+	if ctx != nil {
+		if err := checkCollations(ctx.cat, append([]Expr{in.Operand}, in.List...)...); err != nil {
+			return err
+		}
+	}
 	if !patternOp(in.AnyOp) {
 		return nil
 	}
+	ctx.noteRegex(in.AnyOp)
 	coll, err := ctx.inputCollation(append([]parser.Expr{x.Operand}, x.List...)...)
 	in.Collation = coll
 	return err
 }
 
-func simpleTexts(args []parser.Expr) bool {
+func (ctx *resolveContext) noteRegex(op parser.OpCode) {
+	if m, ok := patternMatchOf(op); ok && m.regex {
+		if st := planStateOf(ctx.cat); st != nil {
+			st.regexes = true
+		}
+	}
+}
+
+// operands are the arguments of an operator, over the FROM items of ctx.
+type operands struct {
+	ctx  *resolveContext
+	args []parser.Expr
+}
+
+func (o operands) collation() (string, error) {
+	if o.ctx == nil {
+		return "", nil
+	}
+	return o.ctx.callCollation(o.args)
+}
+
+// callCollation is the input collation for a function of a user, "" for the default one. One that is
+// indeterminate leaves the parameters the collation of their types
+// (sql_fn_make_param, plpgsql_build_datatype).
+func (ctx *resolveContext) callCollation(args []parser.Expr) (string, error) {
+	state, err := ctx.collationOfArgs(args)
+	if err != nil || state.strength == collConflict || state.name == "" || state.name == defaultCollationName {
+		return "", err
+	}
+	return effectiveCollation(ctx.cat, state.name), nil
+}
+
+// collate sets the input collation of a call with args.
+func (bc *boundCall) collate(ctx *resolveContext, args []parser.Expr) error {
+	if bc.routine == nil || bc.routine.OID == 0 {
+		return nil
+	}
+	coll, err := ctx.callCollation(args)
+	if coll == "" {
+		// The arguments are coerced to the parameters' types, of which a domain can have
+		// a collation.
+		for _, t := range bc.routine.ArgTypes {
+			if name := domainCollation(ctx.cat, t.Name); name != "" {
+				coll = effectiveCollation(ctx.cat, name)
+				break
+			}
+		}
+	}
+	bc.routine = bc.routine.WithInputCollation(coll)
+	return err
+}
+
+func (ctx *resolveContext) collateAggregate(ua *catalog.UserAggregate, fc *parser.FuncCall) (*catalog.UserAggregate, error) {
+	coll, err := ctx.callCollation(fc.Args)
+	if coll == "" || err != nil {
+		return ua, err
+	}
+	cp := *ua
+	cp.InputCollation = coll
+	return &cp, nil
+}
+
+func collateClause(name string, implicit bool) collState {
+	if implicit {
+		return collState{collImplicit, name}
+	}
+	return collState{collExplicit, name}
+}
+
+// resultCollation is the collation of the result of a call.
+func resultCollation(cat catalog.Catalog, t catalog.Type, input string) collState {
+	s := collationOfType(cat, t)
+	if s.strength != collNone && input != "" {
+		s.name = input
+	}
+	return s
+}
+
+// parameterCollation is the collation of a parameter of type t.
+func parameterCollation(cat catalog.Catalog, t catalog.Type) collState {
+	name, _ := bodyCollation(cat)
+	return resultCollation(cat, t, name)
+}
+
+// bodyCollation is the collation of the call whose body is planned with cat.
+func bodyCollation(cat catalog.Catalog) (string, bool) {
+	for cat != nil {
+		if c, ok := cat.(interface{ ParameterCollation() (string, bool) }); ok {
+			if name, ok := c.ParameterCollation(); ok {
+				return name, true
+			}
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			break
+		}
+		cat = u.Unwrap()
+	}
+	return "", false
+}
+
+// Collatable reports whether values of type t have a collation.
+func Collatable(cat catalog.Catalog, t catalog.Type) bool {
+	return collationOfType(cat, t).strength != collNone
+}
+
+// simpleTexts reports that args have no collation but the default one.
+func (ctx *resolveContext) simpleTexts(args []parser.Expr) bool {
 	return !slices.ContainsFunc(args, func(a parser.Expr) bool {
 		switch a.(type) {
-		case *parser.StringConst, *parser.IntegerConst, *parser.ParamRef, *parser.NullConst:
+		case *parser.StringConst, *parser.IntegerConst, *parser.NullConst:
 			return false
+		case *parser.ParamRef:
+			if ctx == nil {
+				return false
+			}
+			name, _ := bodyCollation(ctx.cat)
+			return name != ""
 		}
 		return true
 	})

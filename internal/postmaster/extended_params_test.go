@@ -119,7 +119,8 @@ func runExtendedScript(t *testing.T, name string, differs map[string]string) {
 			continue
 		}
 		text, bin := strings.CutPrefix(step, `\bin `)
-		parts := strings.Split(text, " | ")
+		_, port, _ := strings.Cut(addr, ":")
+		parts := strings.Split(strings.ReplaceAll(text, ":port", port), " | ")
 		steps = append(steps, fdwStep{section, step, extendedReply(t, conn, parts[0], parts[1:], bin)})
 	}
 	file := "testdata/" + name + ".txt"

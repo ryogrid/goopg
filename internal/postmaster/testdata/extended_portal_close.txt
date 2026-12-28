@@ -1,0 +1,112 @@
+# setup
+CREATE TABLE t (a int)
+  CREATE TABLE
+INSERT INTO t SELECT g FROM generate_series(1, 5) g
+  INSERT 0 5
+CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '127.0.0.1', port ':port', dbname 'postgres', application_name 'shard')
+  CREATE SERVER
+CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS (user 'postgres')
+  CREATE USER MAPPING
+CREATE FOREIGN TABLE f (a int) SERVER s OPTIONS (table_name 't', fetch_size '2')
+  CREATE FOREIGN TABLE
+# the remote connection is lost while a portal is open
+\msg begin; bind p SELECT a FROM f; execute p 1; sync; query SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'shard'; close p; execute p 1; sync; query SELECT 1; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  ready T
+  columns
+  = t
+  SELECT 1
+  ready T
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+  server closed the connection unexpectedly
+  	This probably means the server terminated abnormally
+  	before or while processing the request.
+  invalid socket
+  ready E
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; bind  SELECT a FROM f; execute  1; sync; query SELECT 'a query closes the unnamed portal'; query COMMIT
+  BEGIN
+  ready T
+  = 1
+  suspended
+  ready T
+  columns
+  = a query closes the unnamed portal
+  SELECT 1
+  ready T
+  COMMIT
+  ready I
+\msg begin; bind p SELECT a FROM f; bind  SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'shard'; execute p 1; execute  0; sync; query COMMIT; query SELECT 1
+  BEGIN
+  ready T
+  = 1
+  suspended
+  = t
+  SELECT 1
+  ready T
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+  server closed the connection unexpectedly
+  	This probably means the server terminated abnormally
+  	before or while processing the request.
+  invalid socket
+  ready I
+  columns
+  = 1
+  SELECT 1
+  ready I
+\msg begin; bind  SELECT a FROM f; execute  1; sync; bind p SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'shard'; execute p 0; bind  SELECT 1; execute  0; sync; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  ready T
+  = t
+  SELECT 1
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+  server closed the connection unexpectedly
+  	This probably means the server terminated abnormally
+  	before or while processing the request.
+  invalid socket
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; bind  SELECT a FROM f; execute  1; bind p SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'shard'; execute p 0; sync; query SELECT 1; query SELECT 2; query ROLLBACK
+  BEGIN
+  ready T
+  = 1
+  suspended
+  = t
+  SELECT 1
+  ready T
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+  server closed the connection unexpectedly
+  	This probably means the server terminated abnormally
+  	before or while processing the request.
+  invalid socket
+  ready E
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+  ready E
+  ROLLBACK
+  ready I
+\msg begin; bind  SELECT a FROM f; execute  1; bind p SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'shard'; execute p 0; sync; query ROLLBACK; query SELECT 1
+  BEGIN
+  ready T
+  = 1
+  suspended
+  = t
+  SELECT 1
+  ready T
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+  server closed the connection unexpectedly
+  	This probably means the server terminated abnormally
+  	before or while processing the request.
+  invalid socket
+  ready E
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+  ready E

@@ -689,7 +689,7 @@ func exprSelfKey(e Expr) (string, bool) {
 	// ---- two-operand operators -------------------------------------
 	case *BinaryOp:
 		// ResultType is derived from Op and the operand types.
-		return fmt.Sprintf("binary:%d", x.Op), true
+		return fmt.Sprintf("binary:%d", x.Op) + collationKey(x.Collation), true
 	case *IsDistinctFromExpr:
 		return fmt.Sprintf("isdistinct:%t", x.Negated), true
 	case *LikeEscapePattern:
@@ -704,12 +704,12 @@ func exprSelfKey(e Expr) (string, bool) {
 		// Star must be keyed even though it adds no child: count(*)
 		// and a zero-arg count() are different calls.
 		if x.Op != nil {
-			return fmt.Sprintf("op:%d/%s", x.Op.OID, x.Op.Quantifier), true
+			return fmt.Sprintf("op:%d/%s", x.Op.OID, x.Op.Quantifier) + collationKey(x.Collation), true
 		}
 		if x.RoutineOID != 0 { // its name is as written, with a schema or without
-			return fmt.Sprintf("fn:%t/%d", x.Variadic, x.RoutineOID), true
+			return fmt.Sprintf("fn:%t/%d", x.Variadic, x.RoutineOID) + collationKey(x.Collation), true
 		}
-		return fmt.Sprintf("fn:%s/%t/%t/%d", strings.ToLower(x.Name), x.Star, x.Variadic, x.RoutineOID), true
+		return fmt.Sprintf("fn:%s/%t/%t/%d", strings.ToLower(x.Name), x.Star, x.Variadic, x.RoutineOID) + collationKey(x.Collation), true
 	case *RowExpr:
 		return "row", true
 	case *CaseExpr:
@@ -725,7 +725,7 @@ func exprSelfKey(e Expr) (string, bool) {
 	// shapes — an IN-list, or a node built before lowering.
 	case *InExpr:
 		return fmt.Sprintf("in:%t/%t/%d/%t/%d/%t",
-			x.Negated, x.NotEqualAny, x.AnyOp, x.AllOp, len(x.List), x.Plan != nil), true
+			x.Negated, x.NotEqualAny, x.AnyOp, x.AllOp, len(x.List), x.Plan != nil) + collationKey(x.Collation), true
 	case *ExistsExpr:
 		return fmt.Sprintf("exists:%t", x.Negated), true
 	case *SubqueryExpr:
@@ -888,4 +888,13 @@ func shallowCloneExpr(e Expr) (Expr, bool) {
 	}
 
 	return nil, false
+}
+
+// collationKey tells apart what a body that was inlined does with the collation of its
+// call from the same expression outside of it.
+func collationKey(name string) string {
+	if name == "" {
+		return ""
+	}
+	return "/" + name
 }

@@ -99,6 +99,9 @@ func userWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggregat
 	if err != nil {
 		return w, err
 	}
+	if ua, err = inputCtx.collateAggregate(ua, fc); err != nil {
+		return w, err
+	}
 	name := strings.ToLower(fc.Name.Name)
 	if parsefunc.IsBuiltinFunction(name) { // what goes by the name must not take it for that one
 		name = cmp.Or(fc.Name.Schema, "public") + "." + name

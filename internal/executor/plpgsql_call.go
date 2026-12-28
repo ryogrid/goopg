@@ -55,7 +55,7 @@ func execPLpgSQLCall(sql string, frame *plpgsqlFrame, ctx *Context) error {
 		if slot != nil {
 			row = cloneRowOwned(slotRow(slot))
 		}
-		return nil
+		return built.Close()
 	})
 	if err != nil || refused != nil || len(targets) == 0 {
 		return firstError(err, refused)

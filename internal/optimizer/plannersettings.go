@@ -292,6 +292,9 @@ type PlannerSettings struct {
 	// through the lateral-context arm, and is the same appendrel in PG.
 	// The fold reads it; planSelectImpl clears it in every member scope.
 	appendrelLabel bool
+	// memberOf is the subquery that a member of a simple UNION ALL belongs to: what it
+	// does not read of the member, the subqueries in the member need not give.
+	memberOf *subqueryUse
 	// subquery is set for a subquery in FROM, and only for its own level.
 	subquery *subqueryUse
 
@@ -422,6 +425,7 @@ func (ps PlannerSettings) costParams() costParams {
 		enableBitmapScan: ps.EnableBitmapScan,
 		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
+		enableHashAgg:     ps.EnableHashAgg,
 
 		enableParallelAppend: ps.EnableParallelAppend,
 		enableMemoize:   ps.EnableMemoize,

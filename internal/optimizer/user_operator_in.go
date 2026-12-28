@@ -208,7 +208,7 @@ func userEquality(cat catalog.Catalog, pos int, l, r Expr) (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return inlineOperator(cat, call)
+	return inlineOperator(cat, operands{}, call)
 }
 
 // caseOperand is the CaseTestExpr that stands for e, the operand of a CASE, NULLIF or

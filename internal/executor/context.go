@@ -2403,6 +2403,13 @@ func (c *Context) StatementFailed() bool {
 	return c.afterTrigQuery != nil && c.afterTrigQuery.failed
 }
 
+// noteEndError keeps an error of EndForeignScan for the end of the statement.
+func (c *Context) noteEndError(err error) {
+	if q := c.afterTrigQuery; err != nil && q != nil && q.endErr == nil {
+		q.endErr = err
+	}
+}
+
 // checkInterrupts is CHECK_FOR_INTERRUPTS.
 func checkInterrupts(ctx *Context) error {
 	if ctx != nil && ctx.Ctx != nil {

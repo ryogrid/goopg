@@ -29,6 +29,10 @@ func (f *folder) fold(e Expr) Expr {
 	if e == nil {
 		return nil
 	}
+	if f.literals {
+		f.readLiterals(e)
+		return e
+	}
 	switch x := e.(type) {
 	// ── Literals: return unchanged ─────────────────────────────────────
 	case *IntegerConst, *StringConst, *NumericConst, *BooleanConst, *NullConst,
@@ -41,6 +45,7 @@ func (f *folder) fold(e Expr) Expr {
 		// simplify_and_arguments / simplify_or_arguments stop at the arm that
 		// decides the result, so `false AND 1/0 = 1` does not fail.
 		if b, ok := l.(*BooleanConst); ok && (x.Op == parser.OpAnd && !b.Value || x.Op == parser.OpOr && b.Value) {
+			f.readLiterals(x.Right)
 			return l
 		}
 		r := f.fold(x.Right)
@@ -168,6 +173,9 @@ func (f *folder) fold(e Expr) Expr {
 				// folding them could raise an error that PostgreSQL does not.
 				if isNull, ok := constantNullness(foldedArgs[i]); ok && !isNull {
 					copy(foldedArgs[i+1:], x.Args[i+1:])
+					for _, rest := range x.Args[i+1:] {
+						f.readLiterals(rest)
+					}
 					break
 				}
 			}
@@ -267,7 +275,7 @@ func foldPlanConstants(node Node, cat catalog.Catalog) (retErr error) {
 		}
 		return nil
 	}
-	(&folder{cat: cat}).foldPlan(node)
+	newFolder(cat).foldPlan(node)
 	return nil
 }
 
@@ -345,7 +353,7 @@ func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 		(&folder{cat: cat}).readLiterals(e)
 		return e, nil
 	}
-	return (&folder{cat: cat}).fold(e), nil
+	return newFolder(cat).fold(e), nil
 }
 
 // reduceQualConstArms is the constant-input handling of PG's
@@ -451,6 +459,12 @@ func (f *folder) foldPlan(node Node) {
 			n.Written[i].Expr = f.fold(n.Written[i].Expr)
 		}
 		for i, a := range n.Aggs {
+			if f.literals {
+				for _, e := range append(aggregateArgExprs(&a), a.Filter) {
+					f.readLiterals(e)
+				}
+				continue
+			}
 			if a.Arg != nil {
 				n.Aggs[i].Arg = f.fold(a.Arg)
 			}
@@ -948,6 +962,11 @@ func isTextOrUnknownConst(e Expr) bool {
 // not throw, but a THEN under a non-constant WHEN (potentially reachable) IS
 // folded and may throw if it contains a constant evaluation error. M0097-0047.
 func (f *folder) foldCase(x *CaseExpr) Expr {
+	for _, w := range x.Whens { // also those of the arms that go
+		f.readLiterals(w.When)
+		f.readLiterals(w.Then)
+	}
+	f.readLiterals(x.Else)
 	e := f.reduceCase(x)
 	if s, ok := e.(*StringConst); ok && s.IsUntyped() && !s.BitString {
 		if t := foldedNullType(x); t.Name == "text" && !t.IsArray {
