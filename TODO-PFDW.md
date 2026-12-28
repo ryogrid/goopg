@@ -23,20 +23,23 @@ PostgreSQL 18.3, 63f27f2eb and a5e976f91; what needs a restart, a standby, concu
 1. P18-230 Reading all of pg_wal at the start (being repaired)
 2. P17-207 (being finished)
 3. P17-270 (repaired in 37aa3aef5); P17-140, the visibility of open savepoints (repaired in 18824d9c4)
-4. S-9 Parallel shards, and the times against PostgreSQL: not a defect, the last open item of the goal
+4. P18-258 (repaired in a02e24cec) After a transaction that added a partition and took another one away, ROLLBACK did not bring that one back:
+   its rows were not found any more
+5. S-9 Parallel shards, and the times against PostgreSQL: not a defect, the last open item of the goal
 
 **[ours]**, by weight for the shards:
 
-1. P18-253 CREATE TABLE ... PARTITION OF is slower than before and its time grows with the number of partitions: 900 statements 12.6 s, on
-   63f27f2eb 2.7 s; in one DO block the partitions 501 to 1000 take 9.2 s, before 1.0 s (one run each on a busy host, cause not known)
+1. P18-253 (repaired in 5a3710de2) The time of CREATE TABLE ... PARTITION OF grew with the number of partitions. Instructions of the server for the
+   partitions 251 to 500: 1870 M on 63f27f2eb, 9049 M on a5e976f91, 3937 M now; 100 ATTACH beside 500: 23820, 40938, 10912 M
 2. P18-255 The limit of 10000 index probes for several arrays: only slower (branch pfdw3-part, 8968a497e removes it, untested)
-3. P18-254 `c = ANY ('{a,b}'::char(3)[])` over a foreign table is tested here, PostgreSQL sends it; EXPLAIN prints `'{"{a,b}"}'::name[]` for
-   `'{a,b}'::name[]`. The rows are right
+3. P18-254 (repaired in ee13013ef) `c = ANY ('{a,b}'::char(3)[])` over a foreign table is sent; EXPLAIN prints the array in `'{a,b}'::name[]` as it
+   is. An array constant of two dimensions with a length, such as `'{{a,b},{c,d}}'::char(3)[]`, is still tested here
 4. P17-80, second half: the foreign scans of a SubPlan are ended and begun again for each outer row, PostgreSQL rescans them
-5. P15-50 With the types `c` and `s.c`, `row(1)::c` fails with "type "c" does not exist"; before, `c` worked and `s.c` did not
-6. P16-29 UPDATE, DELETE and MERGE on pg_proc and pg_constraint fail with XX001
-7. P18-252 `text[] || c` with c of type char(3) keeps the padding: `{x,"ab "}`, PostgreSQL `{x,ab}`
-8. P17-122 A join is sent that the original does not send; the rows are the same
+5. P15-50 (repaired in 102ea2d84) The same composite type in two schemas is found under both names. With different fields the two still share one
+   entry, and DROP TYPE of one takes the columns of the other: older, P18-99
+6. P16-29 (repaired in 6616e0e72) UPDATE, DELETE and MERGE on pg_proc and pg_constraint that find no row answer as PostgreSQL; the change of a row that
+   they find is an error (0A000), on 63f27f2eb it was "UPDATE 0"
+7. P18-252 (repaired in 40b031890) `text[] || c` with c of type char(3) takes the padding away
 
 **Limit for shards of PostgreSQL next to goopg** (P18-186, P15-81, both recorded): goopg orders text by its bytes. The order of a shard with
 another collation, such as en_US.UTF-8, is another one, and a Merge Append or merge join over it can give wrong rows. The collation must be
@@ -55,12 +58,27 @@ collation everywhere.
 - [ ] P18-203, P18-210 (large and deep statements): the time of planning grows with the square (3000 times `+ 1`: 12.8 s; 500 scalar subqueries:
   more than 20 s), statement_timeout does not end the planning; a malformed record of 20 MB closes the connection [PFDW-R4]
 - [ ] P14-115 TOAST: reads scan the whole TOAST file for each value, old values are never removed, VACUUM of the TOAST relation does nothing;
-  a standby of PostgreSQL crashes on out-of-line values and on jsonb (its base was not run). Branch pfdw3-part-toast, not fully tested [PFDW-R5]
+  a standby of PostgreSQL, and PostgreSQL started on the directory, crash on out-of-line values (execTuples.c:1087; 63f27f2eb, too) and on
+  jsonb; one such value costs about 2 ms to read (3000 rows, 7.2 MB: 6 s). Branch pfdw3-part-toast, not fully tested [PFDW-R5]
 - [ ] P14-114 ON CONFLICT: a killed row keeps its xmin, nobody waits for the speculative token, 40P01 is possible (by reading) [PFDW-R6]
 - [ ] P17-271 bt_index_check of some system indexes checks nothing [PFDW-R5]; P17-272 REINDEX SYSTEM takes no lock on the catalogs (by reading;
   ledger M0095-0004n2e2)
-- [ ] P18-257 SERIALIZABLE takes no predicate lock on index pages, a 40001 is missing: reported, not reproduced (three write skews by index give 40001
-  on 63f27f2eb, a5e976f91 and PostgreSQL) [PFDW-R6]
+- P18-257 SERIALIZABLE, a 40001 that PostgreSQL gives and goopg does not: no defect. PostgreSQL locks the whole index page for reading, so that it
+  also ends transactions that do not touch each other's rows; the result of goopg is serializable [PFDW-R6, corrected by PFDW-R13]
+- [ ] P17-275 After a crash, what a subtransaction of a prepared transaction wrote is visible before COMMIT PREPARED, and is not locked; P17-276 after
+  a crash an UPDATE that waits for a prepared UPDATE that is not HOT changes nothing, without an error (the link in t_ctid is not logged);
+  P17-277 fewer transactions can be prepared than max_prepared_transactions says. postgres_fdw does not use PREPARE TRANSACTION [PFDW-R10]
+- [ ] P17-278 No record CLOG_ZEROPAGE is written when the transaction ids begin a new page of pg_xact (each 32768): PostgreSQL started on the
+  directory after a crash, and probably a standby of PostgreSQL, stop with "could not access status of transaction 32768"; goopg recovers
+  (reported, not run again here) [PFDW-R11]
+- [ ] P17-122 A join is sent that the original does not send; the rows are right and it is less data. An output of a subquery below an outer join,
+  a constant or a value of the outer row, is a PlaceHolderVar in PostgreSQL and stays one if a condition makes an inner join of the outer one;
+  goopg drops it then. To keep it would change the plans of local queries, too [PFDW-R14]
+- [ ] P18-259 Catalogs, found with P18-258 and P16-29: the unique and primary key constraints of partitions have conislocal t and coninhcount 0 in
+  pg_constraint, PostgreSQL f and 1; inhdetachpending stays f after a cancelled DETACH CONCURRENTLY (FINALIZE works); pg_statistic and
+  pg_user_mapping are missing as relations; pg_database can only be updated in datconnlimit; the error of lock_timeout has no LINE;
+  PREPARE does not wait for the lock of a partition that is being attached or detached; the rest of P16-29: row locks on joined system
+  views and MERGE into pg_settings are accepted, PostgreSQL refuses them (0A000) [PFDW-R12]
 - [ ] P14-102 A race of RENAME COLUMN: repaired in 05f7ed853 (branch pfdw22-misc), which goes in later [PFDW-R2]
 - P18-204 and P18-206 are older, too, but done on branch pfdw26-enumarray (da254e09a, 5b7a2197a)
 
@@ -516,7 +534,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-78 (done) The index scan on the inner side of an outer join was estimated with the selectivity of a condition above that join
 - [x] P17-82 (done) The hashed form of an EXISTS in an ON clause looked its names up among relations that are joined later
 - [x] P17-86 (done) A condition on a subquery whose only aggregate belongs to an outer query (`select (select count(*) from (select b.id, sum(a.x) s from b) q where s > 3) from a`) went into HAVING, which made a grouping of the subquery: "must appear in the GROUP BY clause". Regression of P17-66, never in pfdw-w4.
-- [ ] P17-122 [ours] (was a second P17-84) A value of the outer row that a LATERAL subquery shows above an outer join is a placeholder in PostgreSQL, and foreign_join_ok does not push a join down that has to evaluate one below its top. goopg sends the join (entry 1100 of the upstream test): same rows, less data, another plan. Low value.
+- [ ] P17-122 [recorded: ledger PFDW-R14] (was a second P17-84) A value of the outer row that a LATERAL subquery shows above an outer join is a placeholder in PostgreSQL, and foreign_join_ok does not push a join down that has to evaluate one below its top. goopg sends the join (entry 1100 of the upstream test): same rows, less data, another plan. Low value.
 - [ ] P17-89 [recorded: ledger PFDW-R4] Slow statements, rows are right: a subplan that is opened for each outer row costs more than in PostgreSQL (nested correlated or LATERAL subqueries of the fuzz scripts: 23.7 s against 6.2 s in the worst case found).
 - [ ] P17-90 [recorded: ledger PFDW-R3] Plans that differ from PostgreSQL, rows are right. No Hash Right Semi Join over a ProjectSet; NOT IN (subquery) is planned with another tuple fraction; no removal of a self join written with JOIN … USING; two correlated value subqueries stay SubPlan filters above a grouping; no parameterised index-only scan for `a.x < b.x`; no InitPlans inside the arms of a BitmapOr, and no array of an InitPlan as index key if its integer type is another one; `b.id = ANY (ARRAY[a.x, …])` is no index key; selectivity of IS [NOT] DISTINCT FROM between two tables; ORDER BY without LIMIT over inheritance or UNION ALL prefers a Sort to a Merge Append; an ordered Append of three levels is flattened. The length coercion of a cast (`b::varchar(3)`) has no cost in castOps, which can change the order of filters (`order_qual_clauses`). In EXPLAIN: implicit casts are not printed, a Sort Key can be named by another member of its class, widths ignore avg_width. A scan with a disabled path below a partial aggregate wins over an enabled index scan (enable_seqscan = off). A query that reads `ctid` gets no index path for that table. No index-only scan for the partitions of a table that is joined to a foreign join, nor for the unrestricted partitions in a hashed subplan; the index condition there names another member of the equivalence class. An equivalence class with two columns of an outer query gives no One-Time Filter; a condition without relations is shown in a join filter instead of a Result; a constant column of a subquery below an outer join is no hash key; a partitioned member of UNION ALL that is read whole uses Seq Scan where PostgreSQL uses Index Only Scan. A condition with a sublink moves into the members of a UNION ALL (PostgreSQL leaves it at the Subquery Scan: qual_is_pushdown_safe); EXPLAIN shows `$0` instead of the name for the parameter of a sublink above a Subquery Scan, and NULL for the column of the subquery that only the sublink reads. Seen in the random joins of large tables: a grouping over a Gather without partial paths below takes its costs from the serial plan (parallelSeedCost), so it is chosen too often; UNION of ordered members sorts their Append instead of merging them; the cursors of foreign partitions get their numbers when they are opened, in PostgreSQL all at the start; a grouping with ORDER BY on its keys is sorted above the grouping where PostgreSQL merges sorted streams; `id IS NOT NULL` is a filter, not an index condition; the widths of EXPLAIN do not use the average width of the statistics; no parallel bitmap scan of a partition; `max_parallel_maintenance_workers` is not read.
 - [x] P17-83 (done) A merge join whose outer rows are kept (LEFT, ANTI) was refused with an error, or not considered, if the order had its NULLs first (`ORDER BY 1, 2 DESC` above a LEFT JOIN): the operator put NULL keys last. It takes the place of the NULLs from the order of the outer side now, like the direction (tables/merge_nulls_first). Found by `GOOPG_RANDOM_QUERIES=21172:1` and 30636:1.
@@ -839,7 +857,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-47 (closed 2026-12-28: the cases below give the answers of PostgreSQL) `'{ab}'::char(4)[]` and `::varchar(3)[]` are syntax errors
 - [ ] P15-48 [recorded: ledger PFDW-R1; left: INSERT of row(...) into a composite column, DISTINCT over a composite type with json] Accepted, but errors in PostgreSQL: `INSERT ... SELECT row(...)` into a column of a composite type, `row(1,2) = row(1,'x'::text)`, DISTINCT and GROUP BY of a composite type with a json column
 - [x] P15-49 (closed 2026-12-28: the cases below give the answers of PostgreSQL) `CREATE TABLE`, `CREATE DOMAIN`, `CREATE TYPE` and `CREATE FUNCTION` accept types that do not exist and make text of them; with a schema the name loses its case in the message
-- [ ] P15-50 [ours] Of two composite types with the same name in different schemas, a ROW constructor, a cast and the argument of a function take the wrong one, also in a domain or a field (TestPort_RoutineTypesBySchema, TestPort_RowTypeColumns and TestPort_TypeReferencesFollowRename fail since af828079b)
+- [x] P15-50 (done, 102ea2d84) Of two composite types with the same name in different schemas, a ROW constructor, a cast and the argument of a function take the wrong one, also in a domain or a field (TestPort_RoutineTypesBySchema, TestPort_RowTypeColumns and TestPort_TypeReferencesFollowRename fail since af828079b)
 - [x] P15-52 (closed 2026-12-28: the cases below give the answers of PostgreSQL) An error in the body of a function, DO or rule has no position in the statement, and shows the whole body as QUERY where PostgreSQL shows the statement or expression with a caret
 - [ ] P15-53 [recorded: ledger PFDW-R1; left: a btree index on a range type of a user] Ranges: no `isempty`, `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `range_merge`; a range type of a user has no constructor function and no btree index; `subtype_diff` and `canonical` of CREATE TYPE are ignored
 - [x] P15-54 (closed 2026-12-28: the cases below give the answers of PostgreSQL) A numeric with a negative scale (`numeric(3,-1)`) is a syntax error, and so is SETOF before the type of an argument
@@ -898,7 +916,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
 - [x] P16-25 Role statements: options are searched in the statement text, literals included (`PASSWORD 'a superuser b'` makes a superuser; with P16-24); `IN ROLE` is ignored; a CREATEROLE user gets no ADMIN OPTION on the roles it creates; CREATE/ALTER ROLE survive ROLLBACK
 - [x] P16-28 `SELECT t.*, generate_series(1,2) FROM t` returns the row as one column; `GROUP BY 1, 2` with a star in the list is refused ("position 1 is not in select list")
-- [ ] P16-29 [ours] A superuser's UPDATE, DELETE or MERGE on `pg_proc` or `pg_constraint` fails with XX001 "could not read tuple (0,1)", even with WHERE false; row locks on joined system views are accepted (0A000), and MERGE into `pg_settings`
+- [x] P16-29 (done, 6616e0e72) A superuser's UPDATE, DELETE or MERGE on `pg_proc` or `pg_constraint` fails with XX001 "could not read tuple (0,1)", even with WHERE false; row locks on joined system views are accepted (0A000), and MERGE into `pg_settings`
 - [x] P16-30 Wrong results seen by the P16-28 work: `MERGE ... RETURNING *` without the source columns, `row(a.*)` nested, set-returning functions only in ORDER BY do not multiply the rows, `VALUES ... WITH TIES`, `EXISTS (SELECT 1/0)`
 - [ ] P16-31 [recorded: ledger PFDW-R1] Accepted without error: `x IN (SELECT null)` for an integer x (the others of this entry are refused now)
 - [x] P16-32 (closed 2026-12-28: the cases below give the answers of PostgreSQL) Rejected although valid: (done: `(y).*` of the row of a table that a subquery returns; test types/fields_of_pulled_row) columns that differ only in case (to be checked again), column definition lists of other functions than `json_to_recordset` (to be checked again)
