@@ -167,7 +167,7 @@ func TestPort_TriggersOnStandby(t *testing.T) {
 	primary.SafePSQL("postgres", triggerFunction+`CREATE TABLE t (a int);
 CREATE TRIGGER t1 BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 1) EXECUTE FUNCTION tf(); CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf(); CREATE TRIGGER t3 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()`)
 	catchup()
-	const list = "SELECT string_agg(tgname || tgenabled, ' ' ORDER BY tgname) FROM pg_trigger"
+	const list = "SELECT string_agg(tgname || tgenabled::text, ' ' ORDER BY tgname) FROM pg_trigger"
 	if got := standby.SafePSQL("postgres", list); got != "t1O t2O t3O" {
 		t.Errorf("standby: %q", got)
 	}
