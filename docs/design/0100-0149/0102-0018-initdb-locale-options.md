@@ -21,6 +21,25 @@ non-ICU locale cases of upstream `initdb`'s
 - `--locale-provider libc --icu-locale en` → fail (invalid combination)
 - `--locale-provider icu` → fail (no ICU support in this build)
 
+## Update 2026-12-28 (P18-185): the environment
+
+The text below was written when the engine ignored the locale. Now `datctype`
+decides about `upper`, `ILIKE` and regular expressions, so `goopg init` takes what
+no option names from `LC_ALL`, `LC_<category>` and `LANG` as `initdb` does
+(`Options.SetLocales`), prints the locale it chose, and refuses a name that the
+host does not have. `--no-locale` is `--locale=C`. Differences from `initdb`:
+
+- Text is ordered and compared by its bytes. `LC_COLLATE` of the environment is
+  taken only if that is its order too (`C`, `POSIX`, `C.UTF-8`); otherwise the
+  cluster gets `C` and init says so. An explicit `--locale` or `--lc-collate` of another
+  order is recorded, with a warning (P18-186).
+- The encoding stays UTF8 without `--encoding`, also for `C`, where `initdb`
+  takes SQL_ASCII. A locale of the environment with another encoding is not used,
+  and init says so.
+
+Clusters of tests and benchmarks name `--locale=C`, so that they do not depend on
+the environment.
+
 ## Scope
 
 This slice adds the **libc and builtin collation providers** plus the

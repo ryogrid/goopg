@@ -12,18 +12,15 @@ import (
 //
 // initdb records, per the chosen collation provider, the lc_* settings and
 // the per-database collation into pg_database (datlocprovider, datcollate,
-// datctype, datlocale). goopg's server runs with a fixed C / UTF8 locale, so
-// these options affect only the on-disk catalog (PG-compat surface, like the
-// -E/--encoding work in encoding.go and the --pwfile verifier) — the running
-// engine does not change collation behavior. What this file faithfully
-// reproduces is initdb's acceptance/rejection of the option combinations and
-// the values written into pg_database.
+// datctype, datlocale). The server follows datctype (upper, ILIKE, regular
+// expressions) but orders text by its bytes whatever datcollate says. What
+// initdb takes from the environment is in locale_environment.go.
 //
 // Scope: the libc and builtin providers. The icu provider is recognized for
 // validation but rejected ("ICU is not supported in this build"), mirroring an
 // initdb compiled without USE_ICU. The locale-derived default encoding
 // (pg_get_encoding_from_locale on an unset encoding) is still out of scope —
-// goopg's fixed C locale makes the default UTF8 (see encoding.go).
+// the default is UTF8 (see encoding.go).
 
 // collprovider byte codes match Form_pg_database.datlocprovider
 // (postgres/src/include/catalog/pg_collation.h: COLLPROVIDER_LIBC='c',
@@ -145,9 +142,8 @@ func resolveLocale(opts Options, encodingID int32) (localeSettings, error) {
 		return localeSettings{}, fmt.Errorf("goopg init: %s cannot be specified unless locale provider %q is chosen", "--icu-rules", "icu")
 	}
 
-	// setlocales(): each unset lc_* falls back to --locale, then to "C"
-	// (goopg's fixed locale; upstream would canonicalize from the
-	// environment via setlocale, which goopg cannot do).
+	// setlocales(): each unset lc_* falls back to --locale, then to "C".
+	// `goopg init` has filled in those of the environment (SetLocales).
 	pick := func(specific string) string {
 		if specific != "" {
 			return specific
