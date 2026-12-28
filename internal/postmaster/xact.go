@@ -350,6 +350,7 @@ func (c *connTxState) abortCurrentLevel(mgr *transam.Manager) {
 	}
 	c.Fail()
 	c.ReleasePinnedSnapshotOnFail(mgr)
+	c.releaseAbortedXIDs(mgr)
 	c.XactCallbacks.AbortCurrent(level)
 }
 

@@ -450,13 +450,13 @@ func (w *ApplyWorker) stopParallelWorkers() {
 // duplicate is left to applyFindConflicts (insert_exists); a wait cycle is
 // 40P01.
 func applyWaitForUniqueInserters(ctx *Context, tbl *catalog.Table, row Row) error {
-	return applyUniqueWait(ctx, func() error { return checkUniqueIndexesForInsert(ctx, tbl, tbl.Columns, row, 0) })
+	return applyUniqueWait(ctx, func() error { return checkUniqueIndexesForInsertExcept(ctx, tbl, tbl.Columns, row, 0, 0, true) })
 }
 
 // applyWaitForUniqueUpdaters is applyWaitForUniqueInserters for an UPDATE that
 // replaces oldRow with newRow.
 func applyWaitForUniqueUpdaters(ctx *Context, tbl *catalog.Table, oldRow, newRow Row) error {
-	return applyUniqueWait(ctx, func() error { return checkUniqueIndexesForUpdate(ctx, tbl, tbl.Columns, oldRow, newRow, false, 0) })
+	return applyUniqueWait(ctx, func() error { return checkUniqueIndexesForUpdate(ctx, tbl, tbl.Columns, oldRow, newRow, false, 0, true) })
 }
 
 func applyUniqueWait(ctx *Context, check func() error) error {

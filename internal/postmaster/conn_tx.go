@@ -414,37 +414,20 @@ func (c *connTxState) ReleasePinnedSnapshotOnFail(mgr *transam.Manager) {
 	}
 }
 
-// AbortInPlaceOnFail releases this transaction's XID for the purpose of
-// WaitForXID / IsXIDActive the moment a top-level statement is aborted as a
-// deadlock victim, WITHOUT clearing its proc-array slot. This mirrors
-// PostgreSQL's AbortTransaction releasing the transaction's XID at the abort, so
-// a concurrent session blocked on this transaction's catalog-tuple xmax (the
-// intra-grant-inplace pg_class in-place wait) unblocks at the abort rather than
-// at the eventual explicit ROLLBACK. The slot stays open so the subsequent
-// COMMIT/ROLLBACK on this block still finalises it through the canonical path —
-// the victim is write-less (its statement errored before writing), so there is
-// nothing to make visible or roll back.
-//
-// Gated on SavepointDepth()==0 exactly like Fail()/ReleasePinnedSnapshotOnFail:
-// when a savepoint is open the error aborts only the subtransaction and ROLLBACK
-// TO SAVEPOINT resumes the same top-level XID, which must therefore stay active.
-// Used only when the executor flagged the statement as a deadlock victim
-// (Context.DeadlockVictim), so the blast radius is confined to the pg_class
-// in-place deadlock path. Design 0118-0115 (intra-grant-inplace perm 8).
-func (c *connTxState) AbortInPlaceOnFail(mgr *transam.Manager) {
-	if mgr == nil {
-		return
-	}
+// releaseAbortedXIDs makes the changes and the row locks of the innermost level, which an
+// error aborts, those of an aborted transaction (RecordTransactionAbort): others do not
+// wait until the client ends the block.
+func (c *connTxState) releaseAbortedXIDs(mgr *transam.Manager) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sess == nil || c.sess.SavepointDepth() != 0 {
+	if mgr == nil || c.sess == nil {
 		return
 	}
-	tx := c.tx
-	if curTx, _, ok := c.sess.CurrentTransaction(); ok {
-		tx = curTx
+	if c.sess.SavepointDepth() > 0 {
+		c.sess.AbortXIDsOfLevel(mgr)
+		return
 	}
-	mgr.ReleaseXIDWaiters(tx.XID)
+	mgr.ReleaseXIDWaiters(mgr.AssignedXID(c.tx))
 }
 
 // ClearFailed clears the failed transaction state.  Used after ROLLBACK TO

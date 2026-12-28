@@ -23,6 +23,9 @@ func TestPartialUniqueIndexConstrainsOnlyAdmittedRows(t *testing.T) {
 	if _, err := runQueryWithErr(ctx, "INSERT INTO pu VALUES (1, 6)"); err == nil || !strings.Contains(err.Error(), "duplicate key") {
 		t.Fatalf("second admitted (1, 6): err = %v, want a duplicate key error", err)
 	}
+	// The fixture runs in one transaction, so the row of the failed statement is still
+	// in the heap, as in PostgreSQL before the abort.
+	runSQL(t, ctx, "DELETE FROM pu WHERE b = 6")
 	runSQL(t, ctx, "UPDATE pu SET b = 0 WHERE b = 5")
 	runSQL(t, ctx, "UPDATE pu SET b = 7 WHERE b = -1")
 	// ON CONFLICT over the partial arbiter: an outside row is inserted, an

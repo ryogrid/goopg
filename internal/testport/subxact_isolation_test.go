@@ -25,7 +25,7 @@ func TestPort_SubxactIsolation(t *testing.T) {
 	}
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 	runner := &framework.IsolationRunner{DSN: buildDSNForDB(t, c, "postgres")}
-	for _, spec := range []string{"subxact_visibility", "subxact_writers", "subxact_serializable"} {
+	for _, spec := range []string{"subxact_visibility", "subxact_writers", "subxact_serializable", "unique_savepoint"} {
 		t.Run(spec, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()

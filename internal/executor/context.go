@@ -474,6 +474,9 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+	// openIndexes has the indexes of the tables that the statement inserts into
+	// (index_insert.go).
+	openIndexes *openIndexes
 
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config
@@ -1073,18 +1076,6 @@ type Context struct {
 	// CTE that turns out to be read anyway still runs before its first row is
 	// needed. M0125-0054.
 	pendingDMLCTEs *cteDMLPrefixOp
-
-	// DeadlockVictim is set by the pg_class in-place lock waits
-	// (waitPgClassInplaceXID) when this statement is chosen as a deadlock
-	// victim and raises SQLSTATE 40P01. The wire dispatch layer reads it on the
-	// failure path to abort this transaction's MVCC state in place — clearing
-	// its proc-array slot and waking any WaitForXID waiter — while keeping the
-	// transaction block open, mirroring PostgreSQL's AbortTransaction releasing
-	// the XID the moment the deadlock is reported (the winner blocked on the
-	// victim's catalog-tuple xmax must unblock at the abort, not at the victim's
-	// later explicit ROLLBACK). Reset per statement. Design 0118-0115
-	// (intra-grant-inplace perm 8).
-	DeadlockVictim bool
 
 	// heldTupleLocks are the tuple locks of the statement (acquireTupleLock).
 	heldTupleLocks []heldTupleLock

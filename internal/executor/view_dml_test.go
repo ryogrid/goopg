@@ -19,6 +19,7 @@ package executor
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -105,7 +106,7 @@ func TestInsertViewCheckOptionViolation(t *testing.T) {
 	must("CREATE TABLE t4 (id int primary key, val int)")
 	must("CREATE VIEW v4 AS SELECT id, val FROM t4 WHERE val > 15 WITH CHECK OPTION")
 
-	err := runDDL(t, ctx, "INSERT INTO v4 VALUES (1, 5)")
+	err := runAborted(t, ctx, "INSERT INTO v4 VALUES (1, 5)")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("INSERT violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -140,7 +141,7 @@ func TestInsertViewCheckOptionReloptionFormViolation(t *testing.T) {
 	must("CREATE TABLE t4b (id int primary key, val int)")
 	must("CREATE VIEW v4b WITH (check_option=local) AS SELECT id, val FROM t4b WHERE val > 15")
 
-	err := runDDL(t, ctx, "INSERT INTO v4b VALUES (1, 5)")
+	err := runAborted(t, ctx, "INSERT INTO v4b VALUES (1, 5)")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("INSERT violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -328,7 +329,7 @@ func TestChainedViewCheckOptionCascadeReachesInnerView(t *testing.T) {
 	// val=5 satisfies v_out2's own qual (5<100) but violates v_in2's qual
 	// (5 is not >10). Without cascading this loop's own single-level check
 	// would have wrongly accepted it; CASCADED must reject it.
-	err := runDDL(t, ctx, "INSERT INTO v_out2 VALUES (1, 5)")
+	err := runAborted(t, ctx, "INSERT INTO v_out2 VALUES (1, 5)")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("INSERT violating cascaded inner qual: err=%v, want ExecError 44000", err)
@@ -339,7 +340,7 @@ func TestChainedViewCheckOptionCascadeReachesInnerView(t *testing.T) {
 	}
 
 	// val=150 violates v_out2's own qual directly.
-	err = runDDL(t, ctx, "INSERT INTO v_out2 VALUES (2, 150)")
+	err = runAborted(t, ctx, "INSERT INTO v_out2 VALUES (2, 150)")
 	ee, ok = err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("INSERT violating outer qual: err=%v, want ExecError 44000", err)
@@ -409,7 +410,7 @@ func TestChainedViewCheckOptionInnerEnforcedRegardlessOfOuter(t *testing.T) {
 
 	// val=5 violates v_in4's own CHECK OPTION qual — enforced even though
 	// v_out4 (the DML target) declares no CHECK OPTION itself.
-	err := runDDL(t, ctx, "INSERT INTO v_out4 VALUES (1, 5)")
+	err := runAborted(t, ctx, "INSERT INTO v_out4 VALUES (1, 5)")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("INSERT violating inner's own CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -901,4 +902,25 @@ func TestUpdatableViewStarWithColumnListRename(t *testing.T) {
 	if len(rows) != 2 || rows[0][0].Format() != "2" || rows[1][0].Format() != "99" {
 		t.Fatalf("after UPDATE through column-list-renamed star view: got %v, want [2 99]", rows)
 	}
+}
+
+// runAborted runs a statement that is expected to fail in a transaction of its own and
+// rolls it back: a check option is checked after the row and its index entries are written.
+func runAborted(t *testing.T, ctx *Context, sql string) error {
+	t.Helper()
+	tx, snap := ctx.Tx, ctx.Snap
+	own, err := ctx.TxnMgr.Begin(transam.IsolationReadCommitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.Tx = own
+	if ctx.Snap, err = ctx.TxnMgr.SnapshotFor(own); err != nil {
+		t.Fatal(err)
+	}
+	failed := runDDL(t, ctx, sql)
+	if err := ctx.TxnMgr.Rollback(own); err != nil {
+		t.Fatal(err)
+	}
+	ctx.Tx, ctx.Snap = tx, snap
+	return failed
 }
