@@ -151,10 +151,20 @@ func resolveLocaleSetting(name, categoryEnv string) string {
 	return "C"
 }
 
-var localeStringCache sync.Map // "category\x00name" -> []string
+// localeStringKey is what localeStrings has read; items has one bit for each.
+type localeStringKey struct {
+	name     string
+	category int
+	items    uint64
+}
+
+var localeStringCache sync.Map // localeStringKey -> []string
 
 func localeStrings(name string, category int, items ...int) []string {
-	key := localeCategoryFileName(category) + "\x00" + name
+	key := localeStringKey{name: name, category: category}
+	for _, item := range items {
+		key.items |= 1 << item
+	}
 	if v, ok := localeStringCache.Load(key); ok {
 		return v.([]string)
 	}
