@@ -4,12 +4,12 @@
 \pset null NULL
 set client_min_messages = warning;
 \c :shard1
-create view slow as select 1 as a from pg_sleep(60);
+create function sleeps() returns int language plpgsql as $$ begin perform pg_sleep(60); return 1; end $$; create view slow as select sleeps() as a;
 create function nap() returns trigger language plpgsql as $$ begin if new.v = tg_argv[0] then perform pg_sleep(60); end if; return new; end $$;
 create trigger t1 before insert on mv_1 for each row execute function nap('slow');
 create constraint trigger t2 after insert on mv_1 deferrable initially deferred for each row execute function nap('slow commit');
 \c :shard2
-create view slow as select 1 as a from pg_sleep(60);
+create function sleeps() returns int language plpgsql as $$ begin perform pg_sleep(60); return 1; end $$; create view slow as select sleeps() as a;
 create function nap() returns trigger language plpgsql as $$ begin if new.v = tg_argv[0] then perform pg_sleep(60); end if; return new; end $$;
 create trigger t1 before insert on mv_2 for each row execute function nap('slow');
 create constraint trigger t2 after insert on mv_2 deferrable initially deferred for each row execute function nap('slow commit');
@@ -19,12 +19,37 @@ alter server s1 options (add parallel_commit :'parallel', add parallel_abort :'p
 alter server s2 options (add parallel_commit :'parallel', add parallel_abort :'parallel');
 \c
 truncate mv; insert into mv (k, v) values (1, 'one'), (101, 'two');
+-- The connections are committed in the order of a hash table by the OID of the user
+-- mapping: here shard :n is the first or the second one, as position says.
+create procedure in_order(want text) language plpgsql as $$
+begin
+  for i in 1..6 loop -- with more than 8 entries the table splits its buckets
+    perform count(*) from mv;
+    exit when (select string_agg(server_name, ',') from postgres_fdw_get_connections()) = want;
+    commit;
+    drop user mapping for postgres server s2;
+    create user mapping for postgres server s2 options (user 'postgres', password_required 'false');
+    commit;
+    perform postgres_fdw_disconnect_all();
+    commit;
+  end loop;
+end $$;
+select case when :'position' = 'first' then 's' || :n || ',s' || :m else 's' || :m || ',s' || :n end as wanted \gset
+call in_order(:'wanted');
+\c
+call in_order(:'wanted');
+\c
+call in_order(:'wanted');
+\c
+set client_min_messages = warning; select count(*) from mv;
+select string_agg(server_name, ',') = :'wanted' as in_order from postgres_fdw_get_connections();
 \set here '(' :n ' - 1) * 100'
 \set there '(' :m ' - 1) * 100'
 \echo a query
 select count(*) from mv;
 \! $MIXED during $N &
 select a, (select count(*) from mv) from slow;
+\! $MIXED stopped $N
 \echo the shard is down
 select 1;
 select k, v from mv where k = 1 + :there;
@@ -41,6 +66,7 @@ select k, v from mv order by k;
 begin; insert into mv (k, v) values (5, 'no'), (105, 'no');
 \! $MIXED during $N &
 select a from slow;
+\! $MIXED stopped $N
 select 1;
 rollback;
 \! $MIXED start $N
@@ -54,6 +80,7 @@ select k, v from mv order by k;
 begin; insert into mv (k, v) values (7 + :there, 'no'); savepoint s;
 \! $MIXED during $N &
 insert into mv (k, v) values (7 + :here, 'slow');
+\! $MIXED stopped $N
 rollback to s; select count(*) from mv where k > 100 or k < 100; commit;
 \! $MIXED start $N
 select k, v from mv order by k;
@@ -61,6 +88,7 @@ select k, v from mv order by k;
 begin; insert into mv (k, v) values (8 + :there, 'other'); insert into mv (k, v) values (8 + :here, 'slow commit');
 \! $MIXED during $N &
 commit;
+\! $MIXED stopped $N
 select count(*) from mv where k = 8 + :there;
 \! $MIXED start $N
 select k, v from mv order by k;

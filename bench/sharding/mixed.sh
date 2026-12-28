@@ -7,7 +7,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 usage() {
 	cat >&2 <<'U'
-usage: mixed.sh up | sql [NAME...] | tpch | failures | down
+usage: mixed.sh up | sql [NAME...] | tpch | times | failures | down
 
   up        make and start the four servers, each on 127.0.0.1:
               PORT      goopg, the coordinator
@@ -17,7 +17,8 @@ usage: mixed.sh up | sql [NAME...] | tpch | failures | down
                         shards) and "coord" (the second coordinator)
   sql       run the scripts of internal/testport/testdata/fdwmixed on the three and
             show the differences (all scripts, or those named)
-  tpch      the 22 queries of TPC-H: rows compared, times
+  tpch      the 22 queries of TPC-H: rows compared, then times
+  times     only the times, of the queries QUERIES (all)
   failures  stop a shard in a query, in a write and at COMMIT
   down      stop the servers; the data stays
 
@@ -38,7 +39,7 @@ export PGUSER=postgres PGHOST=127.0.0.1 PATH=$PGBIN:$PATH
 scripts=$repo/internal/testport/testdata/fdwmixed
 PORTS=${PORTS:-$PORT $((PORT + 1)) $((PORT + 2)) $((PORT + 3))}
 read -r coord shard1 shard2 single <<<"$PORTS"
-out=$DATA/out variables=()
+out=$DATA/out variables=() N=${N:-} PG_OPTIONS=${PG_OPTIONS:-} SELF=${SELF:-} WAIT1=${WAIT1:-} WAIT2=${WAIT2:-}
 
 ready() { for _ in $(seq 300); do pg_isready -q -p "$1" && return; sleep .1; done; echo "no server on port $1" >&2; exit 1; }
 start_goopg() { # start_goopg PORT
@@ -87,8 +88,12 @@ run_script() {
 			-v "shard1=$(conn "$first" "$shards")" -v "shard2=$(conn "$shard2" "$shards")")
 	fi
 	vars+=("${variables[@]}")
+	SELF="$(conn "$port" "$name")" WAIT1=$first WAIT2=$shard2
+	[ "$shards" ] || WAIT1=$port WAIT2=$port
 	psql -X -q -p "$port" -d "$name" "${vars[@]}" -f "$scripts/setup.sql" >"$out/$2.$1.setup" 2>&1 || { tail -5 "$out/$2.$1.setup"; return 1; }
-	psql -X -a -p "$port" -d "$name" "${vars[@]}" -f - <"$scripts/$2.sql" 2>&1 | sed 's/^psql:<stdin>:[0-9]*: //' >"$out/$2.$1"
+	psql -X -a -p "$port" -d "$name" "${vars[@]}" -f - <"$scripts/$2.sql" 2>&1 | sed 's/^psql:<stdin>:[0-9]*: //; /^You are now connected to/d' |
+		# psql may show a warning that follows an error before or after it.
+		awk '/^WARNING:  no connection/ { held = held $0 "\n"; next } /^\\/ { printf "%s", held; held = "" } { print } END { printf "%s", held }' >"$out/$2.$1"
 }
 compare() { # compare WHAT A B
 	if diff "$out/$2" "$out/$3" >"$out/$1.diff"; then echo "$1: equal"; else echo "$1: $(grep -c '^[<>]' "$out/$1.diff") lines differ, see $out/$1.diff"; fi
@@ -98,7 +103,7 @@ compare() { # compare WHAT A B
 # shards, which both coordinators use.
 tpch() {
 	local all=(env "SCHEMA=tpch_mixed" "SF=${SF:-0.1}" "ONE=127.0.0.1:$single/tpch" "SHARDS=127.0.0.1:$shard1/tpch_mixed 127.0.0.1:$shard2/tpch_mixed")
-	local role n r t
+	local role t
 	if [ "${SOURCE:-}" ]; then
 		db "$single" tpch; db "$single" tpch_coord; db "$coord" tpch_coord; db "$shard1" tpch_mixed; db "$shard2" tpch_mixed
 		"${all[@]}" bash "$here/tpch_all.sh" one
@@ -114,9 +119,12 @@ tpch() {
 		echo "=== the coordinator on port $role against the single server"
 		"${all[@]}" "COORD=127.0.0.1:$role/tpch_coord" bash "$here/tpch_all.sh" check || true
 	done
+}
+tpch_times() {
+	local role n r
 	echo "=== best of ${ROUNDS:-3} in ms: the single server, the PostgreSQL coordinator, the goopg coordinator"
 	uptime
-	for n in $(seq 22); do
+	for n in ${QUERIES:-$(seq 22)}; do
 		printf 'Q%s' "$n"
 		for role in "$single/tpch" "$single/tpch_coord" "$coord/tpch_coord"; do
 			{
@@ -130,6 +138,8 @@ tpch() {
 	done
 }
 
+# The scripts call back to stop a shard or to use a second session.
+export MIXED="bash $here/mixed.sh control" N DATA GOOPG PGBIN PORTS PG_OPTIONS SELF WAIT1 WAIT2
 case $1 in
 up)
 	mkdir -p "$out"
@@ -141,7 +151,7 @@ up)
 sql)
 	shift
 	mkdir -p "$out"
-	[ $# -gt 0 ] || set -- queries plans types writes transactions
+	[ $# -gt 0 ] || set -- queries plans types writes transactions sessions
 	for n; do
 		for role in single pgpg pg goopg; do
 			[ "$n/$role" = plans/single ] || run_script $role "$n"
@@ -154,26 +164,53 @@ sql)
 tpch)
 	mkdir -p "$out"
 	tpch
+	tpch_times
 	;;
+times) tpch_times ;;
 failures)
 	mkdir -p "$out"
-	export MIXED="bash $here/mixed.sh control" N DATA GOOPG PGBIN PORTS PG_OPTIONS
 	for N in ${VICTIMS:-1 2}; do
-		for parallel in ${PARALLEL:-false true}; do
+		for how in ${HOW:-false-first false-second true-first}; do # parallel_commit, and when the shard is committed
 			for role in pgpg pg goopg; do
 				[ $role/$N != pgpg/1 ] || continue # there shard 1 is in the coordinator's server
-				variables=(-v "n=$N" -v "m=$((3 - N))" -v "parallel=$parallel")
+				variables=(-v "n=$N" -v "m=$((3 - N))" -v "parallel=${how%-*}" -v "position=${how#*-}")
 				run_script $role failures
-				mv "$out/failures.$role" "$out/failures-$N-$parallel.$role"
+				mv "$out/failures.$role" "$out/failures-$N-$how.$role"
 			done
-			[ "$N" = 1 ] || compare "failures-$N-$parallel-goopg-shard" "failures-$N-$parallel.pgpg" "failures-$N-$parallel.pg"
-			compare "failures-$N-$parallel-goopg-coordinator" "failures-$N-$parallel.pg" "failures-$N-$parallel.goopg"
+			[ "$N" = 1 ] || compare "failures-$N-$how-goopg-shard" "failures-$N-$how.pgpg" "failures-$N-$how.pg"
+			compare "failures-$N-$how-goopg-coordinator" "failures-$N-$how.pg" "failures-$N-$how.goopg"
 		done
 	done
 	;;
-control) # for failures.sql: control during|start|restart N
+control) # for the scripts: control during|stopped|start|restart N, other SQL, behind N SQL, result
 	port=$shard1
-	[ "$3" = 1 ] || port=$shard2
+	[ "${3:-1}" = 1 ] || port=$shard2
+	session() { psql -X -d "$SELF" -c "$1" 2>&1; }
+	case $2 in
+	other)
+		session "$3"
+		exit
+		;;
+	behind)
+		[ "$3" = 1 ] && port=$WAIT1 || port=$WAIT2
+		{
+			session "$4" >"$out/behind" || true
+			mv "$out/behind" "$out/behind.done"
+		} </dev/null >/dev/null 2>&1 &
+		for _ in $(seq 100); do
+			[ "$(psql -X -A -t -p "$port" -d postgres -c "select count(*) from pg_stat_activity where wait_event_type = 'Lock'")" = 0 ] || exit 0
+			sleep .1
+		done
+		echo "nothing waits on shard $3"
+		exit
+		;;
+	result)
+		for _ in $(seq 100); do [ -f "$out/behind.done" ] && break; sleep .1; done
+		cat "$out/behind.done"
+		rm "$out/behind.done"
+		exit
+		;;
+	esac
 	{
 		case $2 in
 		during)
@@ -183,7 +220,11 @@ control) # for failures.sql: control during|start|restart N
 			done
 			crash "$port"
 			;;
-		start) start "$port" ;;
+		stopped) while [ -e "$DATA/$port/postmaster.pid" ] && kill -0 "$(head -1 "$DATA/$port/postmaster.pid")" 2>/dev/null; do sleep .1; done ;;
+		start)
+			"$0" control stopped "$3"
+			start "$port"
+			;;
 		restart)
 			crash "$port"
 			start "$port"

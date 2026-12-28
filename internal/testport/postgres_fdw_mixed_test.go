@@ -59,17 +59,22 @@ func TestPort_PostgresFdwMixedShards(t *testing.T) {
 	}
 	t.Cleanup(func() { run("down") })
 	run("up")
-	for _, command := range []string{"sql", "failures"} {
+	for _, c := range []struct {
+		command, victim, how string
+		least                int
+	}{{"sql", "", "", 13}, {"failures", "1", "false-second", 1}, {"failures", "2", "true-first", 2}} {
+		t.Setenv("VICTIMS", c.victim)
+		t.Setenv("HOW", c.how)
 		n := 0
-		for _, line := range strings.Split(strings.TrimSpace(run(command)), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(run(c.command)), "\n") {
 			name, result, _ := strings.Cut(line, ": ")
 			if n++; result != "equal" {
 				diff, _ := os.ReadFile(filepath.Join(dir, "data/out", name+".diff"))
 				t.Errorf("%s\n%s", line, diff)
 			}
 		}
-		if n < 6 {
-			t.Errorf("%s has compared only %d outputs", command, n)
+		if n < c.least {
+			t.Errorf("%s %s has compared only %d outputs", c.command, c.victim, n)
 		}
 	}
 }
