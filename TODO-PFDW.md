@@ -77,6 +77,10 @@ collation everywhere.
   pg_user_mapping are missing as relations; pg_database can only be updated in datconnlimit; the error of lock_timeout has no LINE;
   PREPARE does not wait for the lock of a partition that is being attached or detached; the rest of P16-29: row locks on joined system
   views and MERGE into pg_settings are accepted, PostgreSQL refuses them (0A000) [PFDW-R12]
+- [ ] P18-235 Recovery, found with P18-233 and older: the checkpoint at the end of a start removes no old WAL (pg_wal had 1.2 GB after 20 crashes with
+  max_wal_size at 256 MB); a standby raises its minimum recovery point only at restartpoints, not when it writes a page out of the buffer pool; a
+  recovery target that lies in the WAL already in pg_wal is ignored; with recovery.signal and the redo segment missing after a crash as a primary
+  goopg fetches it from the archive, PostgreSQL refuses to start [PFDW-R17]
 - [ ] P18-234 Speed of local plans, found with S-9 (user instructions, 300000 orders; PostgreSQL with assertions): the scan below
   `ORDER BY ... LIMIT 5` of `SELECT *` decodes all columns of each row, PostgreSQL only up to the sort key (1555 against 600 million);
   `count(DISTINCT)` over a sort 4291 against 1134 million, most of it in the comparisons of the sort [PFDW-R16]
