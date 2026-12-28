@@ -455,7 +455,7 @@ func (f *folder) castProc(t argTyper, x *CastExpr) (*foldProc, uint32) {
 // NewTypedConst makes the node that goopg has for a constant of a built-in type.
 func NewTypedConst(pos int, typ, text string, isNull bool) Expr {
 	if isNull {
-		return &CastExpr{pos: pos, Operand: &NullConst{pos: pos}, TargetType: typ, Explicit: true}
+		return &CastExpr{pos: pos, Operand: &NullConst{pos: pos, Type: unknownType()}, TargetType: typ, Explicit: true}
 	}
 	switch typ {
 	case "int2":
