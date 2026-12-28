@@ -18517,7 +18517,7 @@ func exprType(e Expr) catalog.Type {
 			return recordTypeOfCall(x)
 		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
-			return catalog.Type{Name: x.ReturnType}
+			return catalog.Type{Name: x.ReturnType, Args: x.ReturnArgs}
 		}
 		// A pg_catalog-qualified call names the same builtin (the executor
 		// strips the qualifier too); without this every

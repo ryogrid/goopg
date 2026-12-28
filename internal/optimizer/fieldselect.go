@@ -195,7 +195,7 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 		}
 	}
 
-	return &FuncCall{pos: x.Pos(), Name: FieldSelectFuncName, ReturnType: typeNameWithArray(ft),
+	return &FuncCall{pos: x.Pos(), Name: FieldSelectFuncName, ReturnType: typeNameWithArray(ft), ReturnArgs: ft.Args,
 		Args: []Expr{arg, &IntegerConst{pos: x.Pos(), Value: int64(idx)}, &StringConst{pos: x.Pos(), Value: field}}}, nil
 }
 
