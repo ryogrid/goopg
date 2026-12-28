@@ -791,6 +791,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-202 An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
 - [ ] P17-204 Wrong rows are accepted: a unique index `on t (f(a)) nulls not distinct` over an expression does not refuse a second row for which f returns NULL (resolveNNDKeyColsFromRow knows columns only)
 - [ ] P17-205 `exclude using btree (f(a) with =)`, an expression in an exclusion constraint, is a syntax error
+- [ ] P17-206 Catalogs: pg_index.indcollation is 0 for a column without a COLLATE clause, and indclass for an expression key; pg_statistic_ext.stxkeys is empty; `to_json(indkey)` gives a string instead of an array
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
   Now used for WHERE, except an index on a function of a user: `pgIndexExprKey` types the key without a catalog, does not find the
   function, and leaves the index in the old key format, for which newExprKeyView makes no path. PostgreSQL uses it
