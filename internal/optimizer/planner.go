@@ -17308,6 +17308,17 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx})
 		outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
 	}
+	if j := ctx.bindings[0].joined; ctx.targetLast && j != nil && !qualified && !star.OldJoinOrder() {
+		// The join of a MERGE has the target first.
+		for _, target := range []bool{false, true} {
+			for _, c := range j.cols {
+				if (c.Rel == 0) == target {
+					column(&ctx.bindings[c.Rel], c.Col)
+				}
+			}
+		}
+		return outExpr, outSchema, nil
+	}
 	for k := 0; k < len(bset); k++ {
 		b := bset[k]
 		emitPulled(k)

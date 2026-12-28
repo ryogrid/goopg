@@ -1,0 +1,71 @@
+-- RETURNING * of a MERGE: the columns of the source, then those of the target,
+-- where the source is a join that merges columns
+CREATE TABLE f1 (id int, v int, w text);
+CREATE TABLE
+CREATE TABLE f2 (id int, k int, x text);
+CREATE TABLE
+CREATE TABLE f3 (y text, k int, id int);
+CREATE TABLE
+INSERT INTO f1 SELECT i, i, 'a' || i FROM generate_series(1, 8) i;
+INSERT 0 8
+INSERT INTO f2 SELECT i, i * 10, 'b' || i FROM generate_series(5, 12) i;
+INSERT 0 8
+INSERT INTO f3 SELECT 'c' || i, i * 10, i FROM generate_series(7, 14) i;
+INSERT 0 8
+MERGE INTO f1 t USING f2 b JOIN f3 c USING (id) ON t.id = c.id WHEN MATCHED THEN UPDATE SET v = b.k RETURNING *;
+ id | k  | x  | y  | k  | id | v  | w  
+----+----+----+----+----+----+----+----
+  7 | 70 | b7 | c7 | 70 |  7 | 70 | a7
+  8 | 80 | b8 | c8 | 80 |  8 | 80 | a8
+(2 rows)
+
+MERGE 2
+MERGE INTO f1 t USING f2 b JOIN f3 c USING (id) ON t.id = c.id AND c.id = 10 WHEN NOT MATCHED AND b.id > 9 THEN INSERT VALUES (id, c.k, b.x) RETURNING *;
+ id |  k  |  x  |  y  |  k  | id |  v  |  w  
+----+-----+-----+-----+-----+----+-----+-----
+ 10 | 100 | b10 | c10 | 100 | 10 | 100 | b10
+ 11 | 110 | b11 | c11 | 110 | 11 | 110 | b11
+ 12 | 120 | b12 | c12 | 120 | 12 | 120 | b12
+(3 rows)
+
+MERGE 3
+MERGE INTO f1 t USING f2 b NATURAL JOIN f3 c ON t.id = b.id WHEN MATCHED THEN DELETE RETURNING merge_action(), *, t.*, b.*, old.v;
+ merge_action | id |  k  |  x  |  y  | id |  v  |  w  | id |  v  |  w  | id |  k  |  x  |  v  
+--------------+----+-----+-----+-----+----+-----+-----+----+-----+-----+----+-----+-----+-----
+ DELETE       |  7 |  70 | b7  | c7  |  7 |  70 | a7  |  7 |  70 | a7  |  7 |  70 | b7  |  70
+ DELETE       |  8 |  80 | b8  | c8  |  8 |  80 | a8  |  8 |  80 | a8  |  8 |  80 | b8  |  80
+ DELETE       | 10 | 100 | b10 | c10 | 10 | 100 | b10 | 10 | 100 | b10 | 10 | 100 | b10 | 100
+ DELETE       | 11 | 110 | b11 | c11 | 11 | 110 | b11 | 11 | 110 | b11 | 11 | 110 | b11 | 110
+ DELETE       | 12 | 120 | b12 | c12 | 12 | 120 | b12 | 12 | 120 | b12 | 12 | 120 | b12 | 120
+(5 rows)
+
+MERGE 5
+MERGE INTO f1 t USING (f2 b FULL JOIN f3 c USING (k, id)) ON t.id = id WHEN NOT MATCHED THEN INSERT VALUES (id, k, y) RETURNING *;
+ERROR:  column reference "id" is ambiguous
+LINE 1: ...ING (f2 b FULL JOIN f3 c USING (k, id)) ON t.id = id WHEN NO...
+                                                             ^
+MERGE INTO f1 t USING (f2 JOIN f3 USING (id)) j ON t.id = j.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING *;
+ id | k | x | y | k | id | v | w  
+----+---+---+---+---+----+---+----
+    |   |   |   |   |  1 | 1 | a1
+    |   |   |   |   |  2 | 2 | a2
+    |   |   |   |   |  3 | 3 | a3
+    |   |   |   |   |  4 | 4 | a4
+    |   |   |   |   |  5 | 5 | a5
+    |   |   |   |   |  6 | 6 | a6
+(6 rows)
+
+MERGE 6
+MERGE INTO f1 t USING f3 c ON t.id = c.id WHEN MATCHED THEN UPDATE SET v = 0 RETURNING *;
+ y | k | id | id | v | w 
+---+---+----+----+---+---
+(0 rows)
+
+MERGE 0
+SELECT * FROM f1 ORDER BY id, v;
+ id | v | w 
+----+---+---
+(0 rows)
+
+DROP TABLE f1, f2, f3;
+DROP TABLE
