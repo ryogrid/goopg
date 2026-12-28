@@ -1,0 +1,8 @@
+-- UPDATE ... SET (columns) = ROW(x.*), and ROW(x.*) in functions.
+\set VERBOSITY terse
+create table ex (a int primary key, b int, c int); insert into ex values (1, 2, 3); insert into ex values (1, 5, 6) on conflict (a) do update set (a, b, c) = row(excluded.*); table ex; update ex x set (a, b, c) = row(x.*) returning *; update ex set (b, c) = (9, 10); update ex set (a, b, c) = row(e.*) from (values (4, 5, 6)) e returning ex.*; update ex set (b, c) = row(ex.*); update ex set (a, b, c) = row((e).*) from (select row(1, 2, 3)::ex e) x returning ex.*;
+merge into ex using (values (1, 11, 12)) s(a, b, c) on s.a = ex.a when matched then update set (a, b, c) = row(s.*); table ex; create view vx as select a, b, c from ex; update vx set (a, b, c) = row(vx.*) returning *; update vx set (a, b, c) = row(s.*) from (values (20, 21, 22)) s returning vx.*;
+create function fx() returns void language plpgsql as $$ declare r ex; begin r := row(30, 31, 32); update ex set (a, b, c) = row(r.*); end $$; select fx(); table ex; prepare pm as update ex set (a, b, c) = row(ex.*); execute pm; execute pm; table ex;
+drop table ex cascade;
+create table ex (a int primary key, b int); insert into ex values (1, 2); create function f1() returns text language plpgsql as $$ declare r ex; begin select * into r from ex; return (select (row(r.*) = row(1, 2))::text from ex); end $$; select f1();
+create function f2(ex) returns text language sql as $$ select row($1.*)::text || row($1)::text $$; select f2(ex) from ex; create function f3(e ex) returns text language sql as $$ select row(e.*)::text || row(e)::text || (row(e.*) = row(1, 2))::text $$; select f3(ex) from ex; update ex set (a, b) = row(5); update ex set (a, b) = (5, 6, 7); update ex set (a, b) = (select 1);

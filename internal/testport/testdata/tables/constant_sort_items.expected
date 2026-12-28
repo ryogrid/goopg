@@ -1,0 +1,108 @@
+-- A constant that is no position in ORDER BY, GROUP BY and DISTINCT ON.
+\set VERBOSITY terse
+create table tp (a int, b text); insert into tp values (1,'x'),(2,'y');
+CREATE TABLE
+INSERT 0 2
+select a from tp order by 'x'; select a from tp order by null; select a from tp order by true; select a from tp order by 1.5; select a from tp order by -1; select a from tp order by (1); select a from tp order by 1::int; select a from tp order by 'x'::text; select a from tp order by 3; select a from tp order by 0;
+ERROR:  non-integer constant in ORDER BY at character 27
+ERROR:  non-integer constant in ORDER BY at character 27
+ERROR:  non-integer constant in ORDER BY at character 27
+ERROR:  non-integer constant in ORDER BY at character 27
+ERROR:  ORDER BY position -1 is not in select list at character 27
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+ERROR:  ORDER BY position 3 is not in select list at character 27
+ERROR:  ORDER BY position 0 is not in select list at character 27
+select count(*) from tp group by 'x'; select count(*) from tp group by null; select count(*) from tp group by (null); select count(*) from tp group by 1.5; select distinct on ('x') a from tp; select distinct on (null) a from tp; select distinct on (1) a from tp order by 1;  select distinct on (2) a from tp; select count(*) from tp group by grouping sets ((), ('x')); select count(*) from tp group by rollup (null);
+ERROR:  non-integer constant in GROUP BY at character 34
+ERROR:  non-integer constant in GROUP BY at character 34
+ERROR:  non-integer constant in GROUP BY at character 35
+ERROR:  non-integer constant in GROUP BY at character 34
+ERROR:  non-integer constant in DISTINCT ON at character 21
+ERROR:  non-integer constant in DISTINCT ON at character 21
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+ERROR:  DISTINCT ON position 2 is not in select list at character 21
+ERROR:  non-integer constant in GROUP BY at character 54
+ERROR:  non-integer constant in GROUP BY at character 42
+select row_number() over (order by 'x'), row_number() over (order by null), row_number() over (partition by 'x'), row_number() over (order by 1), row_number() over (order by 5) from tp; select string_agg(b, ',' order by 'x'), string_agg(b, ',' order by null), array_agg(a order by 1) from tp; select a from tp union select 1 order by 'x'; select a from tp union select 1 order by null; values (1), (2) order by 'x'; select a from tp order by ('x'); select a from tp order by x'1f'; select a from tp order by b'1'; select a from tp order by 99999999999; select percentile_disc(0.5) within group (order by 'x'::text) from tp;
+ row_number | row_number | row_number | row_number | row_number 
+------------+------------+------------+------------+------------
+          1 |          1 |          1 |          1 |          1
+          2 |          2 |          2 |          2 |          2
+(2 rows)
+
+ string_agg | string_agg | array_agg 
+------------+------------+-----------
+ x,y        | x,y        | {1,2}
+(1 row)
+
+ERROR:  non-integer constant in ORDER BY at character 42
+ERROR:  non-integer constant in ORDER BY at character 42
+ERROR:  non-integer constant in ORDER BY at character 26
+ERROR:  non-integer constant in ORDER BY at character 28
+ERROR:  non-integer constant in ORDER BY at character 27
+ERROR:  non-integer constant in ORDER BY at character 27
+ERROR:  non-integer constant in ORDER BY at character 27
+ percentile_disc 
+-----------------
+ x
+(1 row)
+
+create function p1(o int, s text, f bool) returns text language plpgsql as $$ declare r text; begin select string_agg(a::text, ',') into r from (select a from tp order by o desc, a) x; select count(*)::text || r into r from tp group by s; select r || count(*) into r from tp group by f; select r || a into r from tp order by f, a limit 1; select r || a into r from tp group by o, a order by found, a limit 1; return r; end $$; select p1(1, 'x', true), p1(null, null, null);
+CREATE FUNCTION
+   p1    |   p1    
+---------+---------
+ 21,2211 | 21,2211
+(1 row)
+
+create function p2(o int, s text, f bool) returns bigint language sql as $$ select count(*) from tp group by o, s, f order by o, s, f $$; select p2(1, 'x', true), p2(null, null, null);
+CREATE FUNCTION
+ p2 | p2 
+----+----
+  2 |  2
+(1 row)
+
+create view vp as select a from tp order by a + 0, b; select pg_get_viewdef('vp'); drop view vp; insert into tp select 3, 'z' order by 'x'; insert into tp select a, b from tp order by 1, 2 returning a; with w as (select 1 order by 'x') select * from w; select (select 1 order by 'x');
+CREATE VIEW
+     pg_get_viewdef     
+------------------------
+  SELECT a             +
+    FROM tp            +
+   ORDER BY (a + 0), b;
+(1 row)
+
+DROP VIEW
+ERROR:  non-integer constant in ORDER BY at character 39
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+INSERT 0 2
+ERROR:  non-integer constant in ORDER BY at character 30
+ERROR:  non-integer constant in ORDER BY at character 27
+drop function p1, p2; drop table tp;
+DROP FUNCTION
+DROP TABLE

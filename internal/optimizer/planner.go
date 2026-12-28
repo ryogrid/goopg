@@ -16144,8 +16144,13 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 		case *parser.RowExpr:
 			// Row-constructor form: (c1,c2,c3) = (e1,e2,e3).
 			// defaultAssignments has replaced the DefaultMarkers.
+			if e, err := expandRowStars(rhs, ctx); err != nil {
+				return err
+			} else if row, ok := e.(*parser.RowExpr); ok {
+				rhs = row
+			}
 			if len(rhs.Elems) != len(a.Columns) {
-				return &PlanError{Pos: a.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
+				return &PlanError{Pos: rhs.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
 			}
 			for i, elem := range rhs.Elems {
 				expr, err := resolveExpr(elem, ctx)
@@ -16175,6 +16180,9 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 			innerPlan, err := planSelectWithParent(rhs.Inner, cat, ctx, ctx.settings, innerScope)
 			if err != nil {
 				return err
+			}
+			if len(visibleColumns(innerPlan)) != len(a.Columns) {
+				return &PlanError{Pos: rhs.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
 			}
 			sharedRow := &MultiAssignSubqRow{
 				pos:             a.Pos(),

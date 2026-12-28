@@ -576,11 +576,15 @@ func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, arg
 }
 
 // castToCommon is select_common_type and coerce_to_common_type. It returns nil if no
-// user cast is concerned.
+// user cast is concerned and selectCommonType knows the types.
 func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error) {
 	c := implicitUserCasts(cat, es...)
-	if c == nil {
-		return nil, nil
+	builtin := c == nil
+	if builtin {
+		if cat == nil || allModelled(es) {
+			return nil, nil
+		}
+		c = parsefunc.NewCatalog(cat)
 	}
 	types := make([]uint32, len(es))
 	same := true
@@ -607,6 +611,12 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 	user := false
 	for i, e := range es {
 		if !c.CanCoerceType(types[i:i+1], []uint32{common}, parsefunc.CoerceImplicit) {
+			if context == "CASE" {
+				context = "CASE/WHEN"
+				if i == 0 {
+					context = "CASE/ELSE"
+				}
+			}
 			return nil, &PlanError{Pos: exprStartPos(e), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
 				context, c.FormatTypeBE(types[i]), c.FormatTypeBE(common))}
 		}
@@ -615,8 +625,11 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 			return nil, err
 		}
 		user = user || castsByUser(cat, out[i], e)
+		if builtin && out[i] == e && types[i] != common && c.GetElementType(common) == 0 {
+			out[i] = &CastExpr{pos: e.Pos(), Operand: e, TargetType: c.GoopgTypeName(common), SourceType: exprType(e).Name}
+		}
 	}
-	if !user {
+	if !user && !builtin {
 		return nil, nil
 	}
 	return out, nil
@@ -634,6 +647,8 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	results := make([]Expr, 0, len(x.Whens)+1) // ELSE comes first in transformCaseExpr
 	if x.Else != nil {
 		results = append(results, x.Else)
+	} else {
+		results = append(results, &NullConst{pos: x.pos, Type: unknownType()})
 	}
 	for _, w := range x.Whens {
 		results = append(results, w.Then)
@@ -647,10 +662,10 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	changed := common != nil
 	if changed {
 		if x.Else != nil {
-			c.Else, common = common[0], common[1:]
+			c.Else = common[0]
 		}
 		for i := range c.Whens {
-			c.Whens[i].Then = common[i]
+			c.Whens[i].Then = common[i+1]
 		}
 	}
 	if x.Operand != nil && !x.Tests {
@@ -877,12 +892,12 @@ func columnRefs(s Schema) []Expr {
 
 // castValuesColumn is coerceValuesColumn for a column that a user's cast concerns.
 func castValuesColumn(cat catalog.Catalog, rows [][]Expr, col int) error {
-	if userCasts(cat) == nil {
-		return nil
-	}
 	cells := make([]Expr, len(rows))
 	for r := range rows {
 		cells[r] = rows[r][col]
+	}
+	if userCasts(cat) == nil && allModelled(cells) {
+		return nil
 	}
 	in, err := castToCommon(cat, "VALUES", cells)
 	for r := range in {

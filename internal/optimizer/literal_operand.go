@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"errors"
 	"math"
 	"slices"
@@ -510,6 +511,14 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 			have := t.operandType(*r)
 			if have == typ {
 				continue
+			}
+			if !t.c.CanCoerceType([]uint32{have}, []uint32{typ}, parsefunc.CoerceImplicit) {
+				context := "CASE/WHEN"
+				if r == &c.Else {
+					context = "CASE/ELSE"
+				}
+				return &PlanError{Pos: exprStartPos(*r), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
+					context, t.c.FormatTypeBE(have), t.c.FormatTypeBE(typ))}
 			}
 			from = t.c.GoopgTypeName(have)
 		} else if typ != parsefunc.Int2OID { // coerce leaves that to an operator

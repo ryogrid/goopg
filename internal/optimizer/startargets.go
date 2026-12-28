@@ -214,7 +214,7 @@ func fieldTargets(is *parser.IndirectionStar, n int, ctx *resolveContext) ([]par
 	if isRow {
 		// The row of a relation: `(t).*` is `t.*`.
 		var rel *parser.StarExpr
-		if c, ok := is.Source.(*parser.ColumnRef); ok && !namesRelation(ctx, c.Table) {
+		if c, ok := is.Source.(*parser.ColumnRef); ok && !namesRelation(ctx, c.Table) && (c.Table != "" || namesRelation(ctx, c.Column)) {
 			rel = &parser.StarExpr{Schema: c.Table, Table: c.Column}
 		} else if star, ok := is.Source.(*parser.StarExpr); ok {
 			rel = star
