@@ -285,11 +285,13 @@ func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullT
 	if e == nil || t.Name == "" {
 		return name, nullText
 	}
-	var err error
-	v, known := checkedExprValue(ctx, row, idx, k)
-	if !known {
-		v, err = evalExpr(e, row, ctx)
+	if v, known := checkedExprValue(ctx, row, idx, k); known {
+		if v.IsNull() {
+			return name, nullText
+		}
+		return name, detailValueText(ctx, t, v)
 	}
+	v, err := evalExpr(e, row, ctx)
 	if err != nil || v.IsNull() {
 		return name, nullText
 	}
