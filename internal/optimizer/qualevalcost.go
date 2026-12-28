@@ -2,7 +2,9 @@ package optimizer
 
 import (
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -79,7 +81,15 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 					cost = 0 // no functions in PostgreSQL, so cost_qual_eval_walker has no charge
 				}
 			}
-			perTuple += cost
+			perTuple += cost + argCastOps(n)
+		case *ExtractExpr:
+			perTuple++
+		case *CaseExpr:
+			if n.Operand != nil && !n.Tests {
+				for _, w := range n.Whens { // CASE x WHEN v is x = v
+					perTuple += 1 + implicitNumericCoercionOps(n.Operand, w.When)
+				}
+			}
 		case *IsDistinctFromExpr:
 			perTuple++
 		case *InExpr:
@@ -235,6 +245,40 @@ func castOps(c *CastExpr) float64 {
 		return 2
 	}
 	return 0
+}
+
+// argCastTypes keeps what ImplicitArgTypes returns for a built-in function by its
+// name and the OIDs of the types of the arguments.
+var argCastTypes sync.Map
+
+// argCastOps prices the casts that parse analysis puts around the arguments of a
+// built-in function, which goopg's expressions do not have.
+func argCastOps(f *FuncCall) (ops float64) {
+	if f.RoutineOID != 0 || f.Op != nil || f.Cast != nil || f.Variadic || f.Math != nil && f.Math.Coercion {
+		return 0
+	}
+	if !slices.ContainsFunc(f.Args, func(a Expr) bool { return !isPlanTimeConst(a) }) {
+		return 0
+	}
+	name := strings.ToLower(f.Name)
+	key := name
+	for _, a := range f.Args {
+		t := typeOrZero(builtinTypes(), a)
+		if t == 0 || t >= parsefunc.FirstGenbkiObjectID {
+			return 0
+		}
+		key += "," + strconv.FormatUint(uint64(t), 10)
+	}
+	types, ok := argCastTypes.Load(key)
+	if !ok {
+		types, _ = argCastTypes.LoadOrStore(key, ImplicitArgTypes(nil, name, f.Args, nil))
+	}
+	for i, typ := range types.([]string) {
+		if typ != "" && !strings.HasSuffix(typ, "[]") {
+			ops += castOps(&CastExpr{Operand: f.Args[i], TargetType: typ})
+		}
+	}
+	return ops
 }
 
 var builtinTypes = sync.OnceValue(func() *parsefunc.Catalog { return parsefunc.NewCatalog(nil) })

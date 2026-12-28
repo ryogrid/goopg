@@ -2245,7 +2245,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		var list []OutputEntry
 		for _, e := range below {
 			if e.Home == Node(x) { // computed by each member
-				list = append(list, OutputEntry{Expr: e.Expr, Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
+				list = append(list, OutputEntry{Expr: overAppend(e, x, columns), Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
 				continue
 			}
 			at := slices.IndexFunc(columns, func(c OutputEntry) bool { return sameEntry(c, e) })
@@ -2263,6 +2263,23 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		w.walk(m, list, nil, listExact, true)
 	}
 	return out
+}
+
+// overAppend is the expression of e over the row of x, whose entries are columns.
+// It can be over another row with the columns of x: that of a projection above it.
+func overAppend(e OutputEntry, x *SetOp, columns []OutputEntry) Expr {
+	if e.Over == nil || e.Over == Node(x) {
+		return e.Expr
+	}
+	moved, ok := moveColumns(e.Expr, func(i int) (int, bool) {
+		c, known := EntryOf(e.Over, i)
+		at := slices.IndexFunc(columns, func(o OutputEntry) bool { return sameEntry(o, c) })
+		return at, known && at >= 0
+	})
+	if !ok {
+		return e.Expr
+	}
+	return moved
 }
 
 // appendMemberRTIDs has the RTIDs of the partitioned tables of x for those of the

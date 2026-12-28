@@ -94,6 +94,9 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 	}
 	if len(p.pwParents) == 1 && !isInheritanceAppendRel(p.pwParents[0]) {
 		labelUnionAll(root, p.pwParents[0], p.pwNumbers)
+		if so, ok := root.(*SetOp); ok {
+			_, _, _, so.memberOf = appendMemberList(p.pwParents[0], func(m Node) Node { return m })
+		}
 	} else if so, ok := root.(*SetOp); ok {
 		so.PartitionwiseParents = p.pwParents
 		if len(p.pwParents) == 1 {

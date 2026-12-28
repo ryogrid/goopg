@@ -4229,6 +4229,9 @@ type SetOp struct {
 	subpartRTIDs map[uint32]int32
 	// partitioned is what this chain scans if that is a partitioned table.
 	partitioned *partitionedRel
+	// memberOf is set on the top link of an Append that has the partitions of
+	// several tables as its members: for each of AppendMembers its table, or nil.
+	memberOf []*partitionedRel
 	// Prune is set on the top link if members can be left out at run time.
 	Prune *PartitionPrune
 	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members
@@ -4247,6 +4250,9 @@ type SetOp struct {
 	// Append apprelids, the parent RTEs EXPLAIN names before the children
 	// and deparses the Append's columns with (M0148-0001c3a9).
 	PartitionwiseParents []*SetOp
+	// KeysOf is the branch of a UNION that this Merge Append reads in order, as it
+	// was planned without an order: EXPLAIN shows the keys as its columns.
+	KeysOf Node
 	// Op is the set-operation kind (UNION / INTERSECT / EXCEPT).
 	// The zero value (parser.SetOpUnion) keeps the implicit
 	// partition/inheritance UNION ALL construction sites working

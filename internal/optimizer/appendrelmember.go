@@ -428,14 +428,14 @@ func isForeignMember(m Node) bool {
 // appendrel that is itself a member in its place (accumulate_append_subpath), and
 // for each the number that wrapAppendRelMembers gives it.
 func flatAppendMembers(so *SetOp) ([]Node, []int) {
-	members, numbers, _ := appendMemberList(so, func(m Node) Node { return m })
+	members, numbers, _, _ := appendMemberList(so, func(m Node) Node { return m })
 	return members, numbers
 }
 
 // childMembers are the same members before their planning: a foreign table that is
 // a member of UNION ALL has been planned as a query of its own.
 func childMembers(so *SetOp) ([]Node, []int) {
-	members, numbers, _ := appendMemberList(so, beforeForeignPlan)
+	members, numbers, _, _ := appendMemberList(so, beforeForeignPlan)
 	return members, numbers
 }
 
@@ -466,11 +466,14 @@ func beforeForeignPlan(m Node) Node {
 	return m
 }
 
-// appendMemberList also has the pruning at run time of each member, nil for none.
-func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, numbers []int, prunes []*PartitionPrune) {
+// appendMemberList also has the pruning at run time of each member, nil for none,
+// and the partitioned table to which it belongs.
+func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, numbers []int, prunes []*PartitionPrune, tables []*partitionedRel) {
 	if !unionAllAppendLink(so) || len(unionAllMembers(so)) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
+	partitions := isInheritanceAppendRel(so) || len(so.PartitionwiseParents) == 1
+	top := so
 	var walk func(so *SetOp)
 	side := func(n Node, number int, pulledUp bool) {
 		if l, ok := n.(*SetOp); ok {
@@ -479,13 +482,15 @@ func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, number
 		}
 		inner, over := memberAppendRel(n)
 		if inner == nil || number != 0 || !pulledUp {
-			if pulledUp && number == 0 {
+			if (pulledUp || partitions) && number == 0 {
 				n = pulled(n)
 			}
 			members, numbers, prunes = append(members, n), append(numbers, number), append(prunes, nil)
+			tables = append(tables, top.partitioned)
 			return
 		}
-		below, _, belowPrunes := appendMemberList(inner, pulled)
+		below, _, belowPrunes, belowTables := appendMemberList(inner, pulled)
+		tables = append(tables, belowTables...)
 		for i, m := range below {
 			members, numbers, prunes = append(members, over(m)), append(numbers, 0), append(prunes, belowPrunes[i])
 		}
@@ -504,7 +509,7 @@ func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, number
 			prunes[i] = p
 		}
 	}
-	return members, numbers, prunes
+	return members, numbers, prunes, tables
 }
 
 // memberAppendRel is the appendrel that a member of UNION ALL reads, and a
@@ -579,7 +584,7 @@ func flattenAppendRels(root Node) {
 			if inner == nil || !so.pulledUp[i] {
 				continue
 			}
-			members, _, below := appendMemberList(inner, func(m Node) Node { return m })
+			members, _, below, _ := appendMemberList(inner, func(m Node) Node { return m })
 			for at, m := range members {
 				members[at] = over(m)
 				if below[at] != nil {

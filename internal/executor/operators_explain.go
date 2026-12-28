@@ -3221,7 +3221,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// (M0146-0005bg: TPC-DS Q38/Q87).
 		if len(p.MergeKeys) > 0 && p.Op != parser.SetOpIntersect && p.Op != parser.SetOpExcept {
 			full, ok := appendRelMergeKeyParts(p, reg, qualify)
-			if branches := setOpAppendBranches(p, nil); !ok && len(branches) > 0 {
+			branches := setOpAppendBranches(p, nil)
+			if of := branchKeysOf(p, branches); of != nil {
+				full, _ = sortKeyParts(of, p.MergeKeys, reg, qualify)
+				ok = true
+			}
+			if !ok && len(branches) > 0 {
 				keyNode, keys := branches[0], p.MergeKeys
 				if s, ok := keyNode.(*optimizer.Sort); ok && len(s.Keys) == len(keys) {
 					keyNode, keys = s.Child, s.Keys
@@ -6603,6 +6608,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if sc, isStr := a.(*optimizer.StringConst); isStr && literalArgIsText(x, i) {
 				args[i] = quoteLiteral(sc.Value) + "::text"
 			}
+			if name == "nullif" && len(x.Args) == 2 {
+				if text, ok := comparedLiteralText(a, x.Args[1-i]); ok {
+					args[i] = text
+				}
+			}
 		}
 		if n := len(args); x.Variadic && n > 0 && isArrayExpr(x.Args[n-1]) {
 			args[n-1] = "VARIADIC " + args[n-1]
@@ -6763,6 +6773,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if _, isNull := e.(*optimizer.NullConst); isNull && nullLabel != "" {
 				return "NULL::" + nullLabel
 			}
+			if lit, ok := e.(*optimizer.StringConst); ok && !lit.BitString && nullLabel != "" {
+				return quoteLiteral(lit.Value) + "::" + nullLabel
+			}
 			return formatExprQual(e, reg, qualify)
 		}
 		for _, w := range x.Whens {
@@ -6773,7 +6786,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
+			if text, ok := comparedLiteralText(when, x.Operand); ok {
+				b.WriteString(text)
+			} else {
+				b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
+			}
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -6856,6 +6873,26 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return fmt.Sprintf("(%s).col%d", subPlanName(reg, x, x.Row.Plan), x.ColIdx+1)
 	}
 	return fmt.Sprintf("<%T>", e)
+}
+
+// comparedLiteralText is the string literal e with the type that the = operator for
+// other, of a string type, takes.
+func comparedLiteralText(e, other optimizer.Expr) (string, bool) {
+	lit, ok := e.(*optimizer.StringConst)
+	if !ok || lit.BitString || other == nil {
+		return "", false
+	}
+	t, ok := optimizer.ExprResultType(other)
+	if !ok || t.IsArray {
+		return "", false
+	}
+	switch label := nullConstTypeLabel(t); label {
+	case "text", "character varying":
+		return quoteLiteral(lit.Value) + "::text", true
+	case "bpchar", "name":
+		return quoteLiteral(lit.Value) + "::" + label, true
+	}
+	return "", false
 }
 
 // belowRelabel is e without the cast that a comparison of varchar with bpchar has
@@ -10252,6 +10289,19 @@ func setOpCommandName(p *optimizer.SetOp) string {
 		cmd += " All"
 	}
 	return cmd
+}
+
+// branchKeysOf is SetOp.KeysOf of p, or of its first branch.
+func branchKeysOf(p *optimizer.SetOp, branches []optimizer.Node) optimizer.Node {
+	if p.KeysOf != nil || len(branches) == 0 {
+		return p.KeysOf
+	}
+	if pr, ok := branches[0].(*optimizer.Project); ok {
+		if so, ok := pr.Child.(*optimizer.SetOp); ok {
+			return so.KeysOf
+		}
+	}
+	return nil
 }
 
 // setOpAppendBranches flattens a left-deep chain of UNION ALL SetOps

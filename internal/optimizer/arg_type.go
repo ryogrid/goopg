@@ -101,7 +101,10 @@ func (a argTyper) expr(e Expr) uint32 {
 	case *ArraySubqueryExpr:
 		d := x.Plan.Output()[0].Domain
 		if d.Type != 0 && d.Elem == 0 {
-			return a.c.Type(d.Type).Array
+			if t := a.c.Type(d.Type); t != nil {
+				return t.Array
+			}
+			return 0
 		}
 		return d.Type
 	case *UnaryOp:

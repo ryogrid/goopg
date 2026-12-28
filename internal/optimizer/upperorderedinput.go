@@ -898,7 +898,9 @@ func orderPreservingExpr(e Expr) bool {
 		switch f := x.(type) {
 		case *ColumnRef, *IntegerConst, *StringConst, *NumericConst, *BooleanConst,
 			*NullConst, *TypedStringLit, *CaseExpr, *IsNullExpr, *IsBoolExpr,
-			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *SortUsing, *BinaryOp, *UnaryOp:
+			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *SortUsing, *BinaryOp, *UnaryOp, *ExtractExpr:
+		case *InExpr:
+			ok = ok && f.Plan == nil
 		case *FuncCall:
 			// A built-in whose every overload is non-volatile and returns
 			// a scalar (`abs(b)`, `lower(k)`). M0148-0001c3a8.

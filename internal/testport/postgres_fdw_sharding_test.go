@@ -56,6 +56,12 @@ func TestPort_PostgresFdwShardingSingle(t *testing.T) {
 	compareFdwSharding(t, "single.sql", "single_", "GOOPG_FDW_SINGLE_OUT")
 }
 
+// TestPort_PostgresFdwShardingUnions does the same with unions.sql: ORDER BY over UNION
+// and UNION ALL, which the shards sort and the coordinator merges.
+func TestPort_PostgresFdwShardingUnions(t *testing.T) {
+	compareFdwSharding(t, "unions.sql", "unions_", "GOOPG_FDW_UNIONS_OUT")
+}
+
 // compareFdwSharding runs a script of testdata/fdwsharding. The lists of
 // differences have names with prefix; out names the variable with a file for what
 // PostgreSQL answers.

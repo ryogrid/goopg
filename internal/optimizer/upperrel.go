@@ -80,6 +80,8 @@ type upperRels struct {
 	// the catalog places them, as get_relation_info does). nil in unit
 	// fixtures, which then use the default-database lookup.
 	cat catalog.Catalog
+	// unions has the paths of a UNION that have an order.
+	unions map[Node][]*Path
 }
 
 func newUpperRels() *upperRels { return &upperRels{} }

@@ -1,0 +1,56 @@
+create table o (id int, cust int, amt numeric, d date, note text) partition by hash (id); create table o0 partition of o for values with (modulus 2, remainder 0); create table o1 partition of o for values with (modulus 2, remainder 1); insert into o select g, g % 100, g * 1.5, date '2020-01-01' + g % 365, 'n' || g from generate_series(1, 6000) g; analyze o;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 6000
+ANALYZE
+set enable_partitionwise_aggregate=off; explain (verbose, costs off) select id from o order by d + 1;explain (verbose, costs off) select id, d+1 from o order by d + 1;explain (verbose, costs off) select id, d from o order by d + 1;explain (verbose, costs off) select amt from o order by id+cust;
+SET
+                QUERY PLAN                 
+-------------------------------------------
+ Sort
+   Output: o.id, ((o.d + 1))
+   Sort Key: ((o.d + 1))
+   ->  Append
+         ->  Seq Scan on public.o0 o_1
+               Output: o_1.id, (o_1.d + 1)
+         ->  Seq Scan on public.o1 o_2
+               Output: o_2.id, (o_2.d + 1)
+(8 rows)
+
+                QUERY PLAN                 
+-------------------------------------------
+ Sort
+   Output: o.id, ((o.d + 1))
+   Sort Key: ((o.d + 1))
+   ->  Append
+         ->  Seq Scan on public.o0 o_1
+               Output: o_1.id, (o_1.d + 1)
+         ->  Seq Scan on public.o1 o_2
+               Output: o_2.id, (o_2.d + 1)
+(8 rows)
+
+                    QUERY PLAN                    
+--------------------------------------------------
+ Sort
+   Output: o.id, o.d, ((o.d + 1))
+   Sort Key: ((o.d + 1))
+   ->  Append
+         ->  Seq Scan on public.o0 o_1
+               Output: o_1.id, o_1.d, (o_1.d + 1)
+         ->  Seq Scan on public.o1 o_2
+               Output: o_2.id, o_2.d, (o_2.d + 1)
+(8 rows)
+
+                     QUERY PLAN                     
+----------------------------------------------------
+ Sort
+   Output: o.amt, ((o.id + o.cust))
+   Sort Key: ((o.id + o.cust))
+   ->  Append
+         ->  Seq Scan on public.o0 o_1
+               Output: o_1.amt, (o_1.id + o_1.cust)
+         ->  Seq Scan on public.o1 o_2
+               Output: o_2.amt, (o_2.id + o_2.cust)
+(8 rows)
+

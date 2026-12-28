@@ -1,0 +1,480 @@
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host ''127.0.0.1'', dbname %L, port %L, use_remote_estimate ''true'')', current_database(), current_setting('port')); execute format('create user mapping for current_user server s options (user %L)', current_user); end $$;
+DO
+create schema r; create table r.o0 (id int primary key, cust int, amt numeric, d date, note text); create table r.o1 (like r.o0 including all); create table r.o2 (like r.o0 including all); create table r.l0 (oid int, no int, qty int, price numeric, primary key (oid, no)); create table r.l1 (like r.l0 including all); create table r.l2 (like r.l0 including all);
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table o (id int, cust int, amt numeric, d date, note text) partition by hash (id); create table l (oid int, no int, qty int, price numeric) partition by hash (oid);
+CREATE TABLE
+CREATE TABLE
+create foreign table o0 partition of o for values with (modulus 3, remainder 0) server s options (schema_name 'r', table_name 'o0'); create foreign table o1 partition of o for values with (modulus 3, remainder 1) server s options (schema_name 'r', table_name 'o1'); create foreign table o2 partition of o for values with (modulus 3, remainder 2) server s options (schema_name 'r', table_name 'o2'); create foreign table l0 partition of l for values with (modulus 3, remainder 0) server s options (schema_name 'r', table_name 'l0'); create foreign table l1 partition of l for values with (modulus 3, remainder 1) server s options (schema_name 'r', table_name 'l1'); create foreign table l2 partition of l for values with (modulus 3, remainder 2) server s options (schema_name 'r', table_name 'l2');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+insert into o select g, g % 100, g * 1.5, date '2020-01-01' + g % 365, 'n' || g from generate_series(1, 6000) g; insert into l select g, n, g % 7, n * 2.5 from generate_series(1, 6000) g, generate_series(1, 3) n; analyze r.o0; analyze r.o1; analyze r.o2; analyze r.l0; analyze r.l1; analyze r.l2; analyze o; analyze l;
+INSERT 0 6000
+INSERT 0 18000
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+set enable_partitionwise_join = on; set enable_partitionwise_aggregate = on;
+SET
+SET
+explain (verbose, costs off) select * from o order by id;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Merge Append
+   Sort Key: o.id
+   ->  Foreign Scan on public.o0 o_1
+         Output: o_1.id, o_1.cust, o_1.amt, o_1.d, o_1.note
+         Remote SQL: SELECT id, cust, amt, d, note FROM r.o0 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o1 o_2
+         Output: o_2.id, o_2.cust, o_2.amt, o_2.d, o_2.note
+         Remote SQL: SELECT id, cust, amt, d, note FROM r.o1 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o2 o_3
+         Output: o_3.id, o_3.cust, o_3.amt, o_3.d, o_3.note
+         Remote SQL: SELECT id, cust, amt, d, note FROM r.o2 ORDER BY id ASC NULLS LAST
+(11 rows)
+
+explain (verbose, costs off) select * from o order by id limit 5;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Limit
+   Output: o.id, o.cust, o.amt, o.d, o.note
+   ->  Merge Append
+         Sort Key: o.id
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, o_1.cust, o_1.amt, o_1.d, o_1.note
+               Remote SQL: SELECT id, cust, amt, d, note FROM r.o0 ORDER BY id ASC NULLS LAST
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, o_2.cust, o_2.amt, o_2.d, o_2.note
+               Remote SQL: SELECT id, cust, amt, d, note FROM r.o1 ORDER BY id ASC NULLS LAST
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, o_3.cust, o_3.amt, o_3.d, o_3.note
+               Remote SQL: SELECT id, cust, amt, d, note FROM r.o2 ORDER BY id ASC NULLS LAST
+(13 rows)
+
+explain (verbose, costs off) select id, case when amt > 100 then 1 else 2 end from o order by 2, id;
+                                                                 QUERY PLAN                                                                 
+--------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
+   Sort Key: (CASE WHEN (o.amt > '100'::numeric) THEN 1 ELSE 2 END), o.id
+   ->  Foreign Scan on public.o0 o_1
+         Output: o_1.id, CASE WHEN (o_1.amt > '100'::numeric) THEN 1 ELSE 2 END
+         Remote SQL: SELECT id, amt FROM r.o0 ORDER BY (CASE WHEN (amt > 100::numeric) THEN 1 ELSE 2 END) ASC NULLS LAST, id ASC NULLS LAST
+   ->  Foreign Scan on public.o1 o_2
+         Output: o_2.id, CASE WHEN (o_2.amt > '100'::numeric) THEN 1 ELSE 2 END
+         Remote SQL: SELECT id, amt FROM r.o1 ORDER BY (CASE WHEN (amt > 100::numeric) THEN 1 ELSE 2 END) ASC NULLS LAST, id ASC NULLS LAST
+   ->  Foreign Scan on public.o2 o_3
+         Output: o_3.id, CASE WHEN (o_3.amt > '100'::numeric) THEN 1 ELSE 2 END
+         Remote SQL: SELECT id, amt FROM r.o2 ORDER BY (CASE WHEN (amt > 100::numeric) THEN 1 ELSE 2 END) ASC NULLS LAST, id ASC NULLS LAST
+(11 rows)
+
+explain (verbose, costs off) select id, case when amt > 100 then 'a' else note end from o0 order by 2;
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan on public.o0
+   Output: id, CASE WHEN (amt > '100'::numeric) THEN 'a'::text ELSE note END
+   Remote SQL: SELECT id, amt, note FROM r.o0 ORDER BY (CASE WHEN (amt > 100::numeric) THEN 'a'::text ELSE note END) ASC NULLS LAST
+(3 rows)
+
+explain (verbose, costs off) select id, case cust when 1 then 1 when 2 then 5 else id end from o order by 2;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Sort
+   Output: o.id, (CASE o.cust WHEN 1 THEN 1 WHEN 2 THEN 5 ELSE o.id END)
+   Sort Key: (CASE o.cust WHEN 1 THEN 1 WHEN 2 THEN 5 ELSE o.id END)
+   ->  Append
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, CASE o_1.cust WHEN 1 THEN 1 WHEN 2 THEN 5 ELSE o_1.id END
+               Remote SQL: SELECT id, cust FROM r.o0
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, CASE o_2.cust WHEN 1 THEN 1 WHEN 2 THEN 5 ELSE o_2.id END
+               Remote SQL: SELECT id, cust FROM r.o1
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, CASE o_3.cust WHEN 1 THEN 1 WHEN 2 THEN 5 ELSE o_3.id END
+               Remote SQL: SELECT id, cust FROM r.o2
+(13 rows)
+
+explain (verbose, costs off) select id, cust in (1, 2) from o order by 2 desc, id limit 3; select id, cust in (1, 2) from o order by 2 desc, id limit 3;
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: o.id, ((o.cust = ANY ('{1,2}'::integer[])))
+   ->  Merge Append
+         Sort Key: ((o.cust = ANY ('{1,2}'::integer[]))) DESC, o.id
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, (o_1.cust = ANY ('{1,2}'::integer[]))
+               Remote SQL: SELECT id, cust FROM r.o0 ORDER BY (cust = ANY ('{1,2}'::integer[])) DESC NULLS FIRST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, (o_2.cust = ANY ('{1,2}'::integer[]))
+               Remote SQL: SELECT id, cust FROM r.o1 ORDER BY (cust = ANY ('{1,2}'::integer[])) DESC NULLS FIRST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, (o_3.cust = ANY ('{1,2}'::integer[]))
+               Remote SQL: SELECT id, cust FROM r.o2 ORDER BY (cust = ANY ('{1,2}'::integer[])) DESC NULLS FIRST, id ASC NULLS LAST
+(13 rows)
+
+ id  | ?column? 
+-----+----------
+   1 | t
+   2 | t
+ 101 | t
+(3 rows)
+
+explain (verbose, costs off) select id, cust is null from o order by cust is null, id limit 3;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: o.id, ((o.cust IS NULL))
+   ->  Merge Append
+         Sort Key: ((o.cust IS NULL)), o.id
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, (o_1.cust IS NULL)
+               Remote SQL: SELECT id, cust FROM r.o0 ORDER BY (cust IS NULL) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, (o_2.cust IS NULL)
+               Remote SQL: SELECT id, cust FROM r.o1 ORDER BY (cust IS NULL) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, (o_3.cust IS NULL)
+               Remote SQL: SELECT id, cust FROM r.o2 ORDER BY (cust IS NULL) ASC NULLS LAST, id ASC NULLS LAST
+(13 rows)
+
+explain (verbose, costs off) select id from o order by (cust > 5) is not true, id limit 3;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Limit
+   Output: o.id, (((o.cust > 5) IS NOT TRUE))
+   ->  Sort
+         Output: o.id, (((o.cust > 5) IS NOT TRUE))
+         Sort Key: (((o.cust > 5) IS NOT TRUE)), o.id
+         ->  Append
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id, ((o_1.cust > 5) IS NOT TRUE)
+                     Remote SQL: SELECT id, cust FROM r.o0
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id, ((o_2.cust > 5) IS NOT TRUE)
+                     Remote SQL: SELECT id, cust FROM r.o1
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id, ((o_3.cust > 5) IS NOT TRUE)
+                     Remote SQL: SELECT id, cust FROM r.o2
+(15 rows)
+
+explain (verbose, costs off) select id from o order by cust is distinct from 5, id limit 3; select id from o order by cust is distinct from 5, id limit 3;
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: o.id, ((o.cust IS DISTINCT FROM 5))
+   ->  Merge Append
+         Sort Key: ((o.cust IS DISTINCT FROM 5)), o.id
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, (o_1.cust IS DISTINCT FROM 5)
+               Remote SQL: SELECT id, cust FROM r.o0 ORDER BY (cust IS DISTINCT FROM 5) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, (o_2.cust IS DISTINCT FROM 5)
+               Remote SQL: SELECT id, cust FROM r.o1 ORDER BY (cust IS DISTINCT FROM 5) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, (o_3.cust IS DISTINCT FROM 5)
+               Remote SQL: SELECT id, cust FROM r.o2 ORDER BY (cust IS DISTINCT FROM 5) ASC NULLS LAST, id ASC NULLS LAST
+(13 rows)
+
+ id  
+-----
+   5
+ 105
+ 205
+(3 rows)
+
+explain (verbose, costs off) select id from o order by extract(month from d), id limit 3;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Limit
+   Output: o.id, (EXTRACT(month FROM o.d))
+   ->  Sort
+         Output: o.id, (EXTRACT(month FROM o.d))
+         Sort Key: (EXTRACT(month FROM o.d)), o.id
+         ->  Append
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id, EXTRACT(month FROM o_1.d)
+                     Remote SQL: SELECT id, d FROM r.o0
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id, EXTRACT(month FROM o_2.d)
+                     Remote SQL: SELECT id, d FROM r.o1
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id, EXTRACT(month FROM o_3.d)
+                     Remote SQL: SELECT id, d FROM r.o2
+(15 rows)
+
+explain (verbose, costs off) select id from o order by nullif(cust, 3), id limit 3;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Limit
+   Output: o.id, (NULLIF(o.cust, 3))
+   ->  Sort
+         Output: o.id, (NULLIF(o.cust, 3))
+         Sort Key: (NULLIF(o.cust, 3)), o.id
+         ->  Append
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id, NULLIF(o_1.cust, 3)
+                     Remote SQL: SELECT id, cust FROM r.o0
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id, NULLIF(o_2.cust, 3)
+                     Remote SQL: SELECT id, cust FROM r.o1
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id, NULLIF(o_3.cust, 3)
+                     Remote SQL: SELECT id, cust FROM r.o2
+(15 rows)
+
+explain (verbose, costs off) select id from o order by greatest(cust, 3), id limit 3;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Limit
+   Output: o.id, (GREATEST(o.cust, 3))
+   ->  Sort
+         Output: o.id, (GREATEST(o.cust, 3))
+         Sort Key: (GREATEST(o.cust, 3)), o.id
+         ->  Append
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id, GREATEST(o_1.cust, 3)
+                     Remote SQL: SELECT id, cust FROM r.o0
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id, GREATEST(o_2.cust, 3)
+                     Remote SQL: SELECT id, cust FROM r.o1
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id, GREATEST(o_3.cust, 3)
+                     Remote SQL: SELECT id, cust FROM r.o2
+(15 rows)
+
+explain (verbose, costs off) select id from o order by cust = any (array[1, 2]), id limit 3;
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: o.id, ((o.cust = ANY ('{1,2}'::integer[])))
+   ->  Merge Append
+         Sort Key: ((o.cust = ANY ('{1,2}'::integer[]))), o.id
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, (o_1.cust = ANY ('{1,2}'::integer[]))
+               Remote SQL: SELECT id, cust FROM r.o0 ORDER BY (cust = ANY ('{1,2}'::integer[])) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, (o_2.cust = ANY ('{1,2}'::integer[]))
+               Remote SQL: SELECT id, cust FROM r.o1 ORDER BY (cust = ANY ('{1,2}'::integer[])) ASC NULLS LAST, id ASC NULLS LAST
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, (o_3.cust = ANY ('{1,2}'::integer[]))
+               Remote SQL: SELECT id, cust FROM r.o2 ORDER BY (cust = ANY ('{1,2}'::integer[])) ASC NULLS LAST, id ASC NULLS LAST
+(13 rows)
+
+explain (verbose, costs off) select case when cust > 5 then 1 else 2 end, count(*) from o group by 1 order by 1;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: (CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END), count(*)
+   Group Key: (CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END)
+   ->  Sort
+         Output: (CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END), (PARTIAL count(*))
+         Sort Key: (CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END)
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: (CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END), PARTIAL count(*)
+                     Group Key: CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END
+                     ->  Foreign Scan on public.o0 o
+                           Output: CASE WHEN (o.cust > 5) THEN 1 ELSE 2 END
+                           Remote SQL: SELECT cust FROM r.o0
+               ->  Partial HashAggregate
+                     Output: (CASE WHEN (o_1.cust > 5) THEN 1 ELSE 2 END), PARTIAL count(*)
+                     Group Key: CASE WHEN (o_1.cust > 5) THEN 1 ELSE 2 END
+                     ->  Foreign Scan on public.o1 o_1
+                           Output: CASE WHEN (o_1.cust > 5) THEN 1 ELSE 2 END
+                           Remote SQL: SELECT cust FROM r.o1
+               ->  Partial HashAggregate
+                     Output: (CASE WHEN (o_2.cust > 5) THEN 1 ELSE 2 END), PARTIAL count(*)
+                     Group Key: CASE WHEN (o_2.cust > 5) THEN 1 ELSE 2 END
+                     ->  Foreign Scan on public.o2 o_2
+                           Output: CASE WHEN (o_2.cust > 5) THEN 1 ELSE 2 END
+                           Remote SQL: SELECT cust FROM r.o2
+(25 rows)
+
+explain (verbose, costs off) select case when cust > 5 then 'x' end, count(*) from o group by 1 order by 1;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: (CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END), count(*)
+   Group Key: (CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END)
+   ->  Sort
+         Output: (CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END), (PARTIAL count(*))
+         Sort Key: (CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END)
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: (CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END), PARTIAL count(*)
+                     Group Key: CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END
+                     ->  Foreign Scan on public.o0 o
+                           Output: CASE WHEN (o.cust > 5) THEN 'x'::text ELSE NULL::text END
+                           Remote SQL: SELECT cust FROM r.o0
+               ->  Partial HashAggregate
+                     Output: (CASE WHEN (o_1.cust > 5) THEN 'x'::text ELSE NULL::text END), PARTIAL count(*)
+                     Group Key: CASE WHEN (o_1.cust > 5) THEN 'x'::text ELSE NULL::text END
+                     ->  Foreign Scan on public.o1 o_1
+                           Output: CASE WHEN (o_1.cust > 5) THEN 'x'::text ELSE NULL::text END
+                           Remote SQL: SELECT cust FROM r.o1
+               ->  Partial HashAggregate
+                     Output: (CASE WHEN (o_2.cust > 5) THEN 'x'::text ELSE NULL::text END), PARTIAL count(*)
+                     Group Key: CASE WHEN (o_2.cust > 5) THEN 'x'::text ELSE NULL::text END
+                     ->  Foreign Scan on public.o2 o_2
+                           Output: CASE WHEN (o_2.cust > 5) THEN 'x'::text ELSE NULL::text END
+                           Remote SQL: SELECT cust FROM r.o2
+(25 rows)
+
+create table loc(a int, b int); create index on loc ((case when b > 5 then a else b end)); create index on loc ((a in (1, 2))); insert into loc select g, g % 10 from generate_series(1, 3000) g; analyze loc; explain (costs off) select * from loc order by case when b > 5 then a else b end limit 5; explain (costs off) select * from loc order by a in (1, 2) limit 5;
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+INSERT 0 3000
+ANALYZE
+               QUERY PLAN                
+-----------------------------------------
+ Limit
+   ->  Index Scan using loc_b_idx on loc
+(2 rows)
+
+                 QUERY PLAN                 
+--------------------------------------------
+ Limit
+   ->  Index Scan using loc_expr_idx on loc
+(2 rows)
+
+select id, d, extract(month from d) from o order by extract(month from d) desc, id limit 3;
+ id  |     d      | extract 
+-----+------------+---------
+ 335 | 2020-12-01 |      12
+ 336 | 2020-12-02 |      12
+ 337 | 2020-12-03 |      12
+(3 rows)
+
+explain (verbose, costs off) select extract(month from d), count(*) from o group by 1 order by 1;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Sort
+   Output: (EXTRACT(month FROM o.d)), (count(*))
+   Sort Key: (EXTRACT(month FROM o.d))
+   ->  Finalize HashAggregate
+         Output: (EXTRACT(month FROM o.d)), count(*)
+         Group Key: (EXTRACT(month FROM o.d))
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: (EXTRACT(month FROM o.d)), PARTIAL count(*)
+                     Group Key: EXTRACT(month FROM o.d)
+                     ->  Foreign Scan on public.o0 o
+                           Output: EXTRACT(month FROM o.d)
+                           Remote SQL: SELECT d FROM r.o0
+               ->  Partial HashAggregate
+                     Output: (EXTRACT(month FROM o_1.d)), PARTIAL count(*)
+                     Group Key: EXTRACT(month FROM o_1.d)
+                     ->  Foreign Scan on public.o1 o_1
+                           Output: EXTRACT(month FROM o_1.d)
+                           Remote SQL: SELECT d FROM r.o1
+               ->  Partial HashAggregate
+                     Output: (EXTRACT(month FROM o_2.d)), PARTIAL count(*)
+                     Group Key: EXTRACT(month FROM o_2.d)
+                     ->  Foreign Scan on public.o2 o_2
+                           Output: EXTRACT(month FROM o_2.d)
+                           Remote SQL: SELECT d FROM r.o2
+(25 rows)
+
+explain (verbose, costs off) select date_trunc('month', d), sum(amt) from o group by 1;
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ HashAggregate
+   Output: (date_trunc('month'::text, (o.d)::timestamp with time zone)), sum(o.amt)
+   Group Key: (date_trunc('month'::text, (o.d)::timestamp with time zone))
+   ->  Append
+         ->  Foreign Scan on public.o0 o_1
+               Output: date_trunc('month'::text, (o_1.d)::timestamp with time zone), o_1.amt
+               Remote SQL: SELECT amt, d FROM r.o0
+         ->  Foreign Scan on public.o1 o_2
+               Output: date_trunc('month'::text, (o_2.d)::timestamp with time zone), o_2.amt
+               Remote SQL: SELECT amt, d FROM r.o1
+         ->  Foreign Scan on public.o2 o_3
+               Output: date_trunc('month'::text, (o_3.d)::timestamp with time zone), o_3.amt
+               Remote SQL: SELECT amt, d FROM r.o2
+(13 rows)
+
+explain (verbose, costs off) select cust + 1 - 1, sum(amt) from o group by 1;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: (((o.cust + 1) - 1)), sum(o.amt)
+   Group Key: (((o.cust + 1) - 1))
+   ->  Sort
+         Output: (((o.cust + 1) - 1)), (PARTIAL sum(o.amt))
+         Sort Key: (((o.cust + 1) - 1))
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: (((o.cust + 1) - 1)), PARTIAL sum(o.amt)
+                     Group Key: ((o.cust + 1) - 1)
+                     ->  Foreign Scan on public.o0 o
+                           Output: ((o.cust + 1) - 1), o.amt
+                           Remote SQL: SELECT cust, amt FROM r.o0
+               ->  Partial HashAggregate
+                     Output: (((o_1.cust + 1) - 1)), PARTIAL sum(o_1.amt)
+                     Group Key: ((o_1.cust + 1) - 1)
+                     ->  Foreign Scan on public.o1 o_1
+                           Output: ((o_1.cust + 1) - 1), o_1.amt
+                           Remote SQL: SELECT cust, amt FROM r.o1
+               ->  Partial HashAggregate
+                     Output: (((o_2.cust + 1) - 1)), PARTIAL sum(o_2.amt)
+                     Group Key: ((o_2.cust + 1) - 1)
+                     ->  Foreign Scan on public.o2 o_2
+                           Output: ((o_2.cust + 1) - 1), o_2.amt
+                           Remote SQL: SELECT cust, amt FROM r.o2
+(25 rows)
+
+select date_trunc('month', d)::date, sum(amt) from o group by 1 order by 1 limit 3;
+ date_trunc |    sum    
+------------+-----------
+ 2020-01-01 | 2320117.5
+ 2020-02-01 | 2192617.5
+ 2020-03-01 | 2367547.5
+(3 rows)
+
+explain (verbose, costs off) select id, case when cust > 5 then 'a' else note end from o where case cust when 1 then 'x' else 'y' end = 'x' order by 2, 1;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Sort
+   Output: o.id, (CASE WHEN (o.cust > 5) THEN 'a'::text ELSE o.note END)
+   Sort Key: (CASE WHEN (o.cust > 5) THEN 'a'::text ELSE o.note END), o.id
+   ->  Append
+         ->  Foreign Scan on public.o0 o_1
+               Output: o_1.id, CASE WHEN (o_1.cust > 5) THEN 'a'::text ELSE o_1.note END
+               Filter: (CASE o_1.cust WHEN 1 THEN 'x'::text ELSE 'y'::text END = 'x'::text)
+               Remote SQL: SELECT id, cust, note FROM r.o0
+         ->  Foreign Scan on public.o1 o_2
+               Output: o_2.id, CASE WHEN (o_2.cust > 5) THEN 'a'::text ELSE o_2.note END
+               Filter: (CASE o_2.cust WHEN 1 THEN 'x'::text ELSE 'y'::text END = 'x'::text)
+               Remote SQL: SELECT id, cust, note FROM r.o1
+         ->  Foreign Scan on public.o2 o_3
+               Output: o_3.id, CASE WHEN (o_3.cust > 5) THEN 'a'::text ELSE o_3.note END
+               Filter: (CASE o_3.cust WHEN 1 THEN 'x'::text ELSE 'y'::text END = 'x'::text)
+               Remote SQL: SELECT id, cust, note FROM r.o2
+(16 rows)
+
+select id, case when cust > 5 then 'a' else note end from o order by 2 desc, 1 limit 4;
+ id  | note 
+-----+------
+ 905 | n905
+ 904 | n904
+ 903 | n903
+ 902 | n902
+(4 rows)
+

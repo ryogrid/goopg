@@ -129,6 +129,14 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 			final += cost.Final
 		}
 	}
+	if split == aggSplitInitialSerial {
+		// The target of the partial groups has the keys (create_agg_path); the
+		// planner charges the target of whole groups later.
+		for _, e := range agg.GroupExprs {
+			_, ops := targetExprOps(e)
+			final += ops
+		}
+	}
 	return aggCosts{transPerTuple: trans * cp.cpuOperatorCost, finalPerGroup: final * cp.cpuOperatorCost,
 		transStates: states, transitionSpace: space}
 }
