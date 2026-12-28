@@ -69,6 +69,17 @@ type standbyController struct {
 	// restoreCommand reads restore_command (PGC_SIGHUP): promotion probes
 	// the archive for timelines a sibling already took (M0149-0018c).
 	restoreCommand func() string
+	// archiveEnd is set if the server has only paused at the target of an
+	// archive recovery (recovery.signal). stopped is the target that recovery
+	// ended at.
+	archiveEnd *archiveRecoveryEnd
+	stopped    atomic.Pointer[xlog.StopEval]
+	// wired is closed when the server has the hooks below. A promotion waits
+	// for it. nil: no server.
+	wired <-chan struct{}
+	// fixedTimeline: recovery_target_timeline is not 'latest', so a newer
+	// timeline in pg_wal was not followed.
+	fixedTimeline bool
 
 	receiverCancel context.CancelFunc
 	receiverDone   chan struct{}
@@ -196,6 +207,10 @@ func (sc *standbyController) recoveryLSNs() (receive, replay uint64) {
 // Close. registry supplies the GUC values the receiver needs
 // (`primary_conninfo` and friends).
 func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger) *standbyController {
+	return startWiredStandby(parent, rt, registry, logger, nil)
+}
+
+func startWiredStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger, wired <-chan struct{}) *standbyController {
 	rcvCtx, rcvCancel := context.WithCancel(parent)
 	rplCtx, rplCancel := context.WithCancel(parent)
 	sigCtx, sigCancel := context.WithCancel(parent)
@@ -218,6 +233,8 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// M0149-0023b: a recovery target stops continuous replay there, and
 	// recovery_target_action decides what follows (PerformWalRecovery).
 	var scRef atomic.Pointer[standbyController]
+	// Replay moves the point in pg_control.
+	consistentAt, backupEndRequired := recoveryConsistencyPoint(rt.DataDir)
 	replayer := startStandbyReplayer(rplCtx, rplDone, rt, logger, standbyRecoveryTarget(registry, logger, &scRef), func(sr *xlog.StreamReplayer) {
 		cd, err := control.ReadControlFile(rt.DataDir)
 		if err != nil || cd == nil || cd.BackupStartPoint == 0 {
@@ -306,7 +323,9 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	}
 	// Without primary_conninfo, a standby with restore_command takes its
 	// WAL from the archive instead (M0149-0018b).
-	if stringGUC(registry, "primary_conninfo", "") == "" && stringGUC(registry, "restore_command", "") != "" {
+	if rt.ReachedTarget != nil {
+		close(rcvDone) // no more WAL is needed
+	} else if stringGUC(registry, "primary_conninfo", "") == "" && stringGUC(registry, "restore_command", "") != "" {
 		go runArchiveThenStream(rcvCtx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
 	} else {
 		startWalReceiverForStandby(rcvCtx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
@@ -323,6 +342,8 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	}
 
 	sc := &standbyController{
+		wired:              wired,
+		fixedTimeline:      recoveryTargetTimeline(registry).Goal != xlog.TargetTimelineLatest,
 		rt:                 rt,
 		logger:             logger,
 		recoveryEndCommand: func() string { return stringGUC(registry, "recovery_end_command", "") },
@@ -336,7 +357,7 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 		signalDone:         sigDone,
 		walLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
 	}
-	sc.setConsistencyPoint()
+	sc.setConsistencyPoint(consistentAt, backupEndRequired)
 	scRef.Store(sc)
 	// dbase_redo's recovery_create_dbdir decides by reachedConsistency and
 	// allow_in_place_tablespaces (M0149-0030c).
@@ -383,15 +404,20 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// calls CheckForStandbyTrigger; a residual file would otherwise
 	// cause an immediate promote on the next start, surprising the
 	// operator.
-	if rt.DataDir != "" {
-		path := filepath.Join(rt.DataDir, initdb.PromoteSignalFile)
-		if err := os.Remove(path); err == nil {
-			logger.Warn("removed stale promote signal file at standby startup",
-				"path", path)
-		}
-	}
+	removeStalePromoteSignal(rt.DataDir, logger)
 	go sc.promoteSignalWatcher(sigCtx)
 	return sc
+}
+
+func removeStalePromoteSignal(dataDir string, logger *slog.Logger) {
+	if dataDir == "" {
+		return
+	}
+	path := filepath.Join(dataDir, initdb.PromoteSignalFile)
+	if err := os.Remove(path); err == nil {
+		logger.Warn("removed stale promote signal file at standby startup",
+			"path", path)
+	}
 }
 
 func standbyApplyLSNFunc(replayer *xlog.StreamReplayer) func() uint64 {
@@ -444,6 +470,13 @@ func (sc *standbyController) Promote(ctx context.Context) error {
 	// PROMOTE — control socket and promote signal file alike — behind a
 	// misleading "already in progress" (review/260831-2 CM-1).
 	defer sc.promoting.Store(false)
+	if sc.wired != nil {
+		select {
+		case <-sc.wired:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	// A promote may have completed between the two loads above.
 	if sc.promoted.Load() {
 		return nil
@@ -508,7 +541,7 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 		if sc.replayer != nil {
 			applied = sc.replayer.ApplyLSN()
 		}
-		if applied >= target {
+		if applied >= target || sc.replayer != nil && sc.replayer.AtTarget() {
 			break
 		}
 		// `target` is a byte position, `applied` a record boundary, and
@@ -541,9 +574,6 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 		}
 	}
 
-	if sc.backupEndRequired.Load() {
-		return errors.New("promote: WAL ends before end of online backup")
-	}
 	sc.logger.Info("promote: replay drained; cancelling replayer",
 		"apply_lsn", sc.replayer.ApplyLSN(), "target_lsn", target)
 	sc.replayerCancel()
@@ -551,6 +581,22 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 	case <-sc.replayerDone:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	// The end of PerformWalRecovery and the checks of StartupXLOG behind it are
+	// FATAL: the server ends, still a standby.
+	var err error
+	switch {
+	case sc.replayer.TargetPending():
+		err = errors.New("recovery ended before configured recovery target was reached")
+	case sc.backupEndRequired.Load():
+		err = errors.New("WAL ends before end of online backup")
+	case !sc.Consistent():
+		err = errors.New("WAL ends before consistent recovery point")
+	}
+	if err != nil {
+		sc.logger.Log(context.Background(), xlog.LogLevelFatal, err.Error())
+		fatalShutdown()
+		return fmt.Errorf("promote: %w", err)
 	}
 
 	return sc.finalizePromotion()
@@ -573,6 +619,15 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 // standby half-promoted is preferable to silently masking an
 // inconsistency that a heterogeneous reattach would later trip on.
 func (sc *standbyController) finalizePromotion() error {
+	if sc.archiveEnd != nil {
+		err := sc.finalizeArchiveRecovery()
+		if err != nil {
+			// A second try would begin with half a promotion.
+			sc.logger.Log(context.Background(), xlog.LogLevelFatal, err.Error())
+			fatalShutdown()
+		}
+		return err
+	}
 	if sc.rt.DataDir != "" {
 		oldTLI, err := initdb.LoadOrCreateTimelineID(sc.rt.DataDir)
 		if err != nil {
@@ -592,7 +647,7 @@ func (sc *standbyController) finalizePromotion() error {
 		// the writer still name the older one; recovery is on the newer
 		// timeline (expectedTLEs, recovery_target_timeline = latest), and the
 		// new history must descend from it (M0149-0016).
-		if sc.rt.WAL != nil {
+		if sc.rt.WAL != nil && !sc.fixedTimeline {
 			endLSN, _ := sc.endOfLog()
 			oldTLI = xlog.ReplayTimelineAt(walDir, endLSN, sc.rt.WAL.SegmentSize(), oldTLI)
 		}
@@ -621,10 +676,14 @@ func (sc *standbyController) finalizePromotion() error {
 		if err != nil {
 			return fmt.Errorf("promote: read prior history: %w", err)
 		}
+		reason := xlog.ArchiveRecoveryResult{}.StopReason()
+		if ev := sc.stopped.Load(); ev != nil {
+			reason = ev.Result().StopReason()
+		}
 		entries := append(prev, xlog.TimelineHistoryEntry{
 			TLI:       oldTLI,
 			SwitchLSN: endLSN,
-			Reason:    "no recovery target specified",
+			Reason:    reason,
 		})
 		if err := xlog.WriteHistory(walDir, newTLI, entries); err != nil {
 			return fmt.Errorf("promote: write timeline history: %w", err)
@@ -632,17 +691,7 @@ func (sc *standbyController) finalizePromotion() error {
 		if err := initdb.WriteTimelineID(sc.rt.DataDir, newTLI); err != nil {
 			return fmt.Errorf("promote: persist new timeline_id: %w", err)
 		}
-		// M0130-S8: update pg_control's CheckPoint copy so the
-		// authoritative TLI source reflects the promotion. Mirrors
-		// upstream CreateEndOfRecoveryRecord's control-file update
-		// (xlog.c:5638-5642). The flat file above is updated first so a
-		// crash between WriteTimelineID and UpdateControlFile still has
-		// the correct TLI in at least one place — LoadOrCreateTimelineID
-		// gives pg_control precedence on restart.
-		if err := control.UpdateControlFile(sc.rt.DataDir, func(cd *control.ControlFileData) {
-			cd.CheckPointCopyThisTLI = newTLI
-			cd.CheckPointCopyPrevTLI = oldTLI
-		}); err != nil {
+		if err := stampTimelineWithoutWAL(sc.rt, oldTLI, newTLI, endLSN); err != nil {
 			return fmt.Errorf("promote: update pg_control TLI: %w", err)
 		}
 		if err := switchWriterToNewTimeline(sc.rt, oldTLI, newTLI, endLSN, prevRecPtr, sc.walLevel); err != nil {
@@ -668,6 +717,19 @@ func (sc *standbyController) finalizePromotion() error {
 	if sc.rt.Pool != nil {
 		sc.rt.Pool.SetHotStandby(false) // replay has ended; hint bits may be written again
 	}
+	// RecoverPreparedTransactions runs before StartupXLOG ends recovery:
+	// the prepared transactions replay kept are back in progress, and
+	// finishable, before pg_control says DB_IN_PRODUCTION — which is when
+	// pg_ctl promote returns — and before recovery snapshots end, after
+	// which an xid with no clog status below a snapshot's xmin would read as
+	// committed (M0149-0015b). EndRecovery must not meet a transaction of this
+	// server, so sessions cannot write yet.
+	if sc.rt.TxnMgr != nil {
+		sc.restorePreparedAtPromotion()
+		if err := sc.rt.TxnMgr.EndRecovery(); err != nil {
+			return fmt.Errorf("promote: %w", err)
+		}
+	}
 	sc.rt.Standby = false
 	// exitArchiveRecovery: the files archive recovery restored into are
 	// removed once it ends.
@@ -692,15 +754,6 @@ func (sc *standbyController) finalizePromotion() error {
 	}
 	if err := runRecoveryEndCommand(sc.rt, endCmd, sc.logger); err != nil {
 		return fmt.Errorf("promote: %w", err)
-	}
-	// RecoverPreparedTransactions runs before StartupXLOG ends recovery:
-	// the prepared transactions replay kept are back in progress, and
-	// finishable, before pg_control says DB_IN_PRODUCTION — which is when
-	// pg_ctl promote returns — and before recovery snapshots end, after
-	// which an xid with no clog status below a snapshot's xmin would read as
-	// committed. M0149-0015b.
-	if sc.rt.TxnMgr != nil {
-		sc.restorePreparedAtPromotion()
 	}
 	// ShutdownRecoveryTransactionEnvironment: the locks replay took for
 	// primary transactions go (StandbyReleaseAllLocks). M0149-0031a.
@@ -910,6 +963,20 @@ func walDirFor(rt *initdb.Runtime) string {
 	return filepath.Join(rt.DataDir, "pg_wal")
 }
 
+// stampTimelineWithoutWAL names the new timeline in pg_control's checkpoint if
+// there is no WAL to switch at. Otherwise the checkpoint stays on its own
+// timeline, or a start after a crash would look for its WAL on the new one;
+// minRecoveryPointTLI (CreateEndOfRecoveryRecord) and the next checkpoint name it.
+func stampTimelineWithoutWAL(rt *initdb.Runtime, oldTLI, newTLI uint32, endLSN uint64) error {
+	if rt.WAL != nil && endLSN != 0 {
+		return nil
+	}
+	return control.UpdateControlFile(rt.DataDir, func(cd *control.ControlFileData) {
+		cd.CheckPointCopyThisTLI = newTLI
+		cd.CheckPointCopyPrevTLI = oldTLI
+	})
+}
+
 // switchWriterToNewTimeline moves the running WAL writer onto newTLI at
 // endLSN — the end of the last replayed record — and makes
 // XLOG_END_OF_RECOVERY its first record, as StartupXLOG does at the end of
@@ -1091,8 +1158,10 @@ func adoptRestoredWAL(rt *initdb.Runtime, startOfLog, endOfLog uint64, timelines
 // archive recovery that preceded it.
 type archiveRecoveryEnd struct {
 	Recovery           xlog.ArchiveRecoveryResult // what RunArchiveRecovery replayed
-	RecoveryEndCommand string
+	RecoveryEndCommand func() string
 	WalLevel           int32
+	// ReportParameters is XLogReportParameters for a server that has paused.
+	ReportParameters func() error
 }
 
 // promoteAfterRecovery runs the post-recovery promotion sequence for
@@ -1124,14 +1193,13 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 		return fmt.Errorf("promote after recovery: load timeline_id: %w", err)
 	}
 	rec := end.Recovery
-	// Recovery may have followed the history onto a newer timeline: the
-	// parent of the new one is the timeline recovery ended on (EndOfLogTLI),
-	// and the new one is past every timeline the archive knows
-	// (findNewestTimeLine + 1, StartupXLOG), so it cannot collide.
-	if rec.EndTLI > oldTLI {
-		oldTLI = rec.EndTLI
-	}
-	newTLI := max(oldTLI, rec.NewestTLI) + 1
+	// The WAL ends on EndOfLogTLI, which the first record of the new timeline
+	// names. The parent in the history is recoveryTargetTLI, also if the WAL
+	// ends in front of the fork to it. The new timeline is past every one that
+	// the archive knows (StartupXLOG).
+	oldTLI = max(oldTLI, rec.EndTLI)
+	parentTLI := max(oldTLI, rec.TargetTLI)
+	newTLI := max(parentTLI, rec.NewestTLI) + 1
 	walDir := walDirFor(rt)
 
 	// The switch point is PG's EndOfLog: the end of the last record
@@ -1154,6 +1222,9 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 		if err := adoptRestoredWAL(rt, rec.StartOfLog, rec.EndOfLog, rec.Timelines); err != nil {
 			return fmt.Errorf("promote after recovery: %w", err)
 		}
+	}
+	if rec.EndOfLog != 0 {
+		// Local WAL can also reach behind a recovery target.
 		endLSN, prevRecPtr = rec.EndOfLog, rec.LastStart-1
 	}
 
@@ -1162,14 +1233,14 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 	// keeping it in pg_wal, so the parent's entries come from there when the
 	// parent is the target; otherwise from the pg_wal copy.
 	prev := rec.TargetHistory
-	if oldTLI != rec.TargetTLI || rec.TargetTLI == 0 {
+	if parentTLI != rec.TargetTLI {
 		var err error
-		if prev, err = xlog.ReadHistory(walDir, oldTLI); err != nil {
+		if prev, err = xlog.ReadHistory(walDir, parentTLI); err != nil {
 			return fmt.Errorf("promote after recovery: read prior history: %w", err)
 		}
 	}
 	entries := append(append([]xlog.TimelineHistoryEntry(nil), prev...), xlog.TimelineHistoryEntry{
-		TLI:       oldTLI,
+		TLI:       parentTLI,
 		SwitchLSN: endLSN,
 		Reason:    rec.StopReason(), // getRecoveryStopReason
 	})
@@ -1179,10 +1250,7 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 	if err := initdb.WriteTimelineID(rt.DataDir, newTLI); err != nil {
 		return fmt.Errorf("promote after recovery: persist new timeline_id: %w", err)
 	}
-	if err := control.UpdateControlFile(rt.DataDir, func(cd *control.ControlFileData) {
-		cd.CheckPointCopyThisTLI = newTLI
-		cd.CheckPointCopyPrevTLI = oldTLI
-	}); err != nil {
+	if err := stampTimelineWithoutWAL(rt, oldTLI, newTLI, endLSN); err != nil {
 		return fmt.Errorf("promote after recovery: update pg_control TLI: %w", err)
 	}
 	// Archive recovery ran with recovery-mode checkpoints (no WAL records);
@@ -1207,7 +1275,11 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 	// CleanupAfterArchiveRecovery runs recovery_end_command once archive
 	// recovery has ended (xlog.c). A signal-killed command is FATAL: the
 	// recovery.signal stays, so the next start retries recovery.
-	if err := runRecoveryEndCommand(rt, end.RecoveryEndCommand, logger); err != nil {
+	endCommand := ""
+	if end.RecoveryEndCommand != nil {
+		endCommand = end.RecoveryEndCommand()
+	}
+	if err := runRecoveryEndCommand(rt, endCommand, logger); err != nil {
 		return fmt.Errorf("promote after recovery: %w", err)
 	}
 
@@ -1336,7 +1408,13 @@ func endInterruptedArchiveRecovery(rt *initdb.Runtime, err error, immediate bool
 		// ereport(FATAL) during archive recovery (xlog_redo): PG's message,
 		// detail and hint (M0149-0020).
 		logger.Log(context.Background(), xlog.LogLevelFatal, recFatal.Msg, "detail", recFatal.Detail, "hint", recFatal.Hint)
-		fmt.Fprintf(stderr, "goopg start: FATAL:  %s\nDETAIL:  %s\nHINT:  %s\n", recFatal.Msg, recFatal.Detail, recFatal.Hint)
+		fmt.Fprintf(stderr, "goopg start: FATAL:  %s\n", recFatal.Msg)
+		if recFatal.Detail != "" {
+			fmt.Fprintf(stderr, "DETAIL:  %s\n", recFatal.Detail)
+		}
+		if recFatal.Hint != "" {
+			fmt.Fprintf(stderr, "HINT:  %s\n", recFatal.Hint)
+		}
 		return 1
 	}
 	fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
@@ -1448,44 +1526,20 @@ func recoveryTargetAction(registry *misc.Registry) string {
 	return action
 }
 
-// checkRecoveryTargetReached is the end-of-redo target check of
-// PerformWalRecovery: a target that was never reached is FATAL ("recovery
-// ended before configured recovery target was reached"), and one reached
-// before the recovery became consistent is FATAL too ("requested recovery
-// stop point is before consistent recovery point"). goopg's crash replay in
-// initdb.Open has already applied the local WAL, so its end (the writer's
-// written position, a PG position) is the earliest point the recovery can
-// stop at.
-func checkRecoveryTargetReached(stop xlog.RecoveryStop, res xlog.ArchiveRecoveryResult, localEnd uint64) error {
-	if !stop.Set && !stop.XidSet && !stop.NameSet && !stop.TimeSet && !stop.Immediate {
-		return nil
-	}
-	if !res.ReachedTarget {
-		return &xlog.RestoreFatalError{Msg: "recovery ended before configured recovery target was reached"}
-	}
-	if res.StopPoint < localEnd {
-		return &xlog.RestoreFatalError{Msg: "requested recovery stop point is before consistent recovery point"}
-	}
-	return nil
-}
-
-// shutdownAtRecoveryTarget is recovery_target_action = 'shutdown' (and
-// 'pause', which goopg cannot honour — see below): the startup process
-// logs "shutdown at recovery target" and exits, the postmaster shuts down
-// normally, the checkpointer's shutdown restartpoint records
-// DB_SHUTDOWNED_IN_RECOVERY, and recovery.signal stays — the next start
+// shutdownAtRecoveryTarget is recovery_target_action = 'shutdown': the startup
+// process logs "shutdown at recovery target" and exits, the postmaster shuts
+// down normally, the checkpointer's shutdown restartpoint records
+// DB_SHUTDOWNED_IN_RECOVERY, and the signal file stays — the next start
 // recovers again. No promotion, no WAL written.
 //
-// 'pause' with hot_standby on keeps the server up, paused in recovery and
-// accepting read-only connections until pg_wal_replay_resume(); goopg's
-// archive recovery runs before the server accepts connections, so it
-// cannot pause there and shuts down instead, with a WARNING.
-func shutdownAtRecoveryTarget(rt *initdb.Runtime, action string, logger *slog.Logger, stderr io.Writer) int {
-	if action == "pause" {
-		logger.Warn("recovery_target_action = 'pause' is not supported during start-time archive recovery; shutting down at the recovery target instead")
-	}
+// end and tli are where replay stopped: the server must not become consistent
+// before that, for the pages have it all.
+func shutdownAtRecoveryTarget(rt *initdb.Runtime, end uint64, tli uint32, logger *slog.Logger, stderr io.Writer) int {
 	rt.SetImmediateShutdown()
 	if err := control.UpdateControlFile(rt.DataDir, func(cd *control.ControlFileData) {
+		if cd.MinRecoveryPoint < end {
+			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = end, max(tli, cd.CheckPointCopyThisTLI)
+		}
 		cd.State = control.DBStateShutdownedInRecovery
 		cd.Time = time.Now().Unix()
 	}); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1511,8 +1565,7 @@ func recoveryConsistencyPoint(dataDir string) (at uint64, endRequired bool) {
 	return at, cd.BackupEndRequired && cd.BackupEndPoint == 0
 }
 
-func (sc *standbyController) setConsistencyPoint() {
-	at, endRequired := recoveryConsistencyPoint(sc.rt.DataDir)
+func (sc *standbyController) setConsistencyPoint(at uint64, endRequired bool) {
 	sc.consistentAt.Store(at)
 	sc.backupEndRequired.Store(endRequired)
 }
@@ -1720,28 +1773,43 @@ func startStandbyFromBackupLabel(rt *initdb.Runtime, logger *slog.Logger) {
 // server. No target means no option. M0149-0023b.
 func standbyRecoveryTarget(registry *misc.Registry, logger *slog.Logger, scRef *atomic.Pointer[standbyController]) func(*xlog.StreamReplayer) {
 	stop := recoveryStop(registry)
-	if !stop.Set && !stop.XidSet && !stop.NameSet && !stop.TimeSet && !stop.Immediate {
+	if !stop.Requested() {
 		return func(*xlog.StreamReplayer) {}
 	}
+	controller := func() *standbyController {
+		for scRef.Load() == nil { // redo in initdb.Open can have ended at the target
+			time.Sleep(time.Millisecond)
+		}
+		return scRef.Load()
+	}
 	promote := func() {
-		if sc := scRef.Load(); sc != nil {
-			if err := sc.Promote(context.Background()); err != nil {
-				logger.Warn("promotion at recovery target failed", "err", err)
-			}
+		if err := controller().Promote(context.Background()); err != nil {
+			logger.Warn("promotion at recovery target failed", "err", err)
 		}
 	}
 	return func(sr *xlog.StreamReplayer) {
 		sr.SetRecoveryTarget(xlog.ReplayTarget{
 			Stop: stop,
 			Consistent: func() bool {
-				sc := scRef.Load()
-				return sc != nil && sc.Consistent()
+				return controller().Consistent()
+			},
+			ConsistentAt: func(end uint64) bool {
+				sc := controller()
+				return !sc.backupEndRequired.Load() && end >= sc.consistentAt.Load()
 			},
 			Reached: func(ev xlog.StopEval) bool {
 				logger.Info(ev.Result().StopMessage())
+				sc := controller()
+				sc.stopped.Store(&ev)
+				if !sc.Consistent() {
+					err := xlog.ErrStopBeforeConsistent()
+					logger.Log(context.Background(), xlog.LogLevelFatal, err.Error())
+					fatalShutdown()
+					return false
+				}
 				switch recoveryTargetAction(registry) {
 				case "pause":
-					logger.Info("pausing at the end of recovery", "hint", "Execute pg_wal_replay_resume() to promote.")
+					logPauseAtEnd(logger)
 					return true
 				case "promote":
 					go promote()
@@ -1841,4 +1909,86 @@ func standbyLimitTime(registry *misc.Registry) time.Time {
 		return time.Time{}
 	}
 	return time.Now().Add(time.Duration(d) * time.Millisecond)
+}
+
+// pauseAtRecoveryTarget is recovery_target_action = 'pause' for a server with
+// recovery.signal: it stays in recovery and takes read-only connections, as a
+// standby does, until pg_wal_replay_resume or a promotion ends the recovery.
+func pauseAtRecoveryTarget(parent context.Context, rt *initdb.Runtime, end archiveRecoveryEnd, logger *slog.Logger, wired <-chan struct{}) *standbyController {
+	rplCtx, rplCancel := context.WithCancel(parent)
+	sigCtx, sigCancel := context.WithCancel(parent)
+	sc := &standbyController{
+		wired: wired, rt: rt, logger: logger, archiveEnd: &end, walLevel: end.WalLevel,
+		receiverCancel: func() {}, receiverDone: make(chan struct{}),
+		replayerCancel: rplCancel, replayerDone: make(chan struct{}),
+		signalCancel: sigCancel, signalDone: make(chan struct{}),
+	}
+	close(sc.receiverDone)
+	sc.consistent.Store(true)
+	rt.Standby = true
+	if rt.TxnMgr != nil {
+		rt.TxnMgr.SetInRecovery(true)
+	}
+	if rt.Pool != nil {
+		rt.Pool.SetHotStandby(true)
+	}
+	replayed := end.Recovery.EndOfLog
+	if replayed == 0 && rt.WAL != nil {
+		replayed = rt.WAL.WrittenLSN()
+	}
+	sc.replayer = xlog.NewStreamReplayer(rt.StorageMgr, replayed)
+	if rt.Checkpointer != nil {
+		rt.Checkpointer.SetReplayPositionSource(sc.replayer.ApplyLSN)
+	}
+	promote := func() {
+		if err := sc.Promote(context.Background()); err != nil {
+			logger.Warn("promotion at recovery target failed", "err", err)
+		}
+	}
+	sc.replayer.SetRecoveryTarget(xlog.ReplayTarget{
+		Reached: func(xlog.StopEval) bool {
+			logPauseAtEnd(logger)
+			return true
+		},
+		Resumed: func() { go promote() },
+	})
+	removeStalePromoteSignal(rt.DataDir, logger)
+	go func() {
+		defer close(sc.replayerDone)
+		sc.replayer.HoldAtTarget(rplCtx, xlog.StopEval{})
+	}()
+	go sc.promoteSignalWatcher(sigCtx)
+	return sc
+}
+
+func logPauseAtEnd(logger *slog.Logger) {
+	logger.Info("pausing at the end of recovery", "hint", "Execute pg_wal_replay_resume() to promote.")
+}
+
+// finalizeArchiveRecovery is finalizePromotion for pauseAtRecoveryTarget.
+func (sc *standbyController) finalizeArchiveRecovery() error {
+	rt := sc.rt
+	if rt.TxnMgr != nil {
+		sc.restorePreparedAtPromotion()
+		if err := rt.TxnMgr.EndRecovery(); err != nil {
+			return err
+		}
+	}
+	if err := promoteAfterRecovery(rt, *sc.archiveEnd, sc.logger); err != nil {
+		return err
+	}
+	if rt.Pool != nil {
+		rt.Pool.SetHotStandby(false)
+	}
+	if rt.Checkpointer != nil {
+		rt.Checkpointer.SetReplayPositionSource(nil)
+	}
+	if sc.archiveEnd.ReportParameters != nil {
+		if err := sc.archiveEnd.ReportParameters(); err != nil {
+			return err
+		}
+	}
+	rt.Standby = false
+	walArchiver.Wakeup()
+	return nil
 }

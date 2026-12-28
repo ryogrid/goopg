@@ -69,36 +69,35 @@ func (sr *StreamReplayer) recoveryPausesHere(ctx context.Context) {
 // recoveryApplyDelay). The delay is re-read while waiting; a promotion
 // trigger ends the wait.
 func (sr *StreamReplayer) recoveryApplyDelay(ctx context.Context, rec Record) {
-	delayFn := sr.applyDelay.Load()
-	if delayFn == nil || rec.XLog == nil || rec.XLog.Header.Rmid != RmgrXact {
-		return
-	}
-	op := rec.XLog.Header.Info & xlogXactOpMask
-	if op != xlogXactCommit && op != xlogXactCommitPrepared {
-		return
-	}
-	if len(rec.XLog.MainData) < 8 {
-		return
-	}
-	xtime := pgEpochTime.Add(time.Duration(int64(binary.LittleEndian.Uint64(rec.XLog.MainData[:8]))) * time.Microsecond)
 	for {
-		delay := (*delayFn)()
-		if delay <= 0 || sr.promoteTriggered.Load() {
-			return
-		}
-		wait := time.Until(xtime.Add(delay))
+		wait := sr.applyDelayLeft(rec)
 		if wait <= 0 {
 			return
-		}
-		if wait > 100*time.Millisecond {
-			wait = 100 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-time.After(min(wait, 100*time.Millisecond)):
 		}
 	}
+}
+
+// applyDelayLeft is how long rec is still to be held back, if at all.
+func (sr *StreamReplayer) applyDelayLeft(rec Record) time.Duration {
+	delayFn := sr.applyDelay.Load()
+	if delayFn == nil || rec.XLog == nil || rec.XLog.Header.Rmid != RmgrXact {
+		return 0
+	}
+	op := rec.XLog.Header.Info & xlogXactOpMask
+	if op != xlogXactCommit && op != xlogXactCommitPrepared || len(rec.XLog.MainData) < 8 {
+		return 0
+	}
+	delay := (*delayFn)()
+	if delay <= 0 || sr.promoteTriggered.Load() {
+		return 0
+	}
+	xtime := pgEpochTime.Add(time.Duration(int64(binary.LittleEndian.Uint64(rec.XLog.MainData[:8]))) * time.Microsecond)
+	return time.Until(xtime.Add(delay))
 }
 
 var pgEpochTime = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)

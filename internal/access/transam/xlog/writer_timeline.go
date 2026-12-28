@@ -71,7 +71,15 @@ func (w *Writer) SwitchTimeline(newTLI uint32, endOfLog, prevRecPtr uint64) erro
 	segSize := uint64(s.cfg.SegmentSize)
 	endSeg := endOfLog / segSize
 	if off := endOfLog % segSize; off != 0 {
-		from := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(endSeg, oldTLI))
+		// A target can lie in front of the fork to oldTLI: the file is then one
+		// of an older timeline (EndOfLogTLI).
+		from, ok, err := newestSegmentPath(s.cfg.WALDir, endSeg, oldTLI)
+		if err == nil && !ok {
+			err = fmt.Errorf("segment %s not found", FormatSegmentNameTLI(endSeg, oldTLI))
+		}
+		if err != nil {
+			return fmt.Errorf("wal: switch timeline: %w", err)
+		}
 		to := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(endSeg, newTLI))
 		if err := copySegmentPrefix(from, to, int64(off), s.cfg.SegmentSize); err != nil {
 			return fmt.Errorf("wal: switch timeline: %w", err)
@@ -219,8 +227,11 @@ func removeSegmentsAfter(walDir string, tli uint32, lastSeg uint64) error {
 	}
 	for _, e := range entries {
 		segTLI, segNo, ok := ParseXLogFileName(e.Name(), 0)
-		if !ok || segTLI != tli || segNo <= lastSeg {
+		if !ok || segTLI > tli || segNo <= lastSeg {
 			continue
+		}
+		if _, err := os.Stat(filepath.Join(walDir, "archive_status", e.Name()+".ready")); err == nil {
+			continue // removed when it is archived
 		}
 		if err := os.Remove(filepath.Join(walDir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove %s: %w", e.Name(), err)

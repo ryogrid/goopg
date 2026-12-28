@@ -2179,6 +2179,32 @@ type redoRun struct {
 	interrupted func() bool
 	record      func(Record) error // before the pages of a record
 	stats       ReplayStats
+
+	// Set in archive recovery only. checkpoint is the location of the
+	// checkpoint that recovery starts from: PostgreSQL does not replay that
+	// record if it is the first, so no target is looked for in it.
+	cons          *Consistency
+	stop          RecoveryStop
+	checkpoint    uint64
+	segSize       int64
+	logConsistent bool
+	reached       *StopEval
+	min           *minRecoveryPoint // nil in crash recovery
+	inGroup       bool              // see grouped
+	// lastStart and lastEnd are of the last record applied (0 if none), the
+	// end behind a segment switch being the start of the next segment.
+	lastStart, lastEnd uint64
+}
+
+// replayed is CheckRecoveryConsistency.
+func (rr *redoRun) replayed(r *Record, end uint64) {
+	if rr.cons == nil || rr.cons.Reached {
+		return
+	}
+	rr.cons.Replayed(r, end)
+	if rr.cons.Reached && rr.logConsistent {
+		slog.Info(fmt.Sprintf("consistent recovery state reached at %X/%X", uint32(end>>32), uint32(end)))
+	}
 }
 
 // run applies what next returns. ahead reads the records behind the given one,
@@ -2188,13 +2214,23 @@ func (rr *redoRun) run(next func() (Record, bool, error), ahead func(Record) (fu
 	if legacyEnd != 0 {
 		defer storage.SetLegacyRedoDBOidMap(false)
 	}
+	if rr.min != nil && rr.cons != nil {
+		next = rr.grouped(next)
+	}
 	for {
 		r, ok, err := next()
 		if !ok || err != nil {
 			return err
 		}
-		if rr.interrupted != nil && rr.interrupted() {
+		if rr.interrupted != nil && !rr.inGroup && rr.interrupted() {
 			return fmt.Errorf("wal: replay stopped before lsn %d: %w", r.StartLSN, ErrRecoveryShutdown)
+		}
+		stops := rr.looksForStop(r)
+		if stops {
+			if ev, hit := rr.stop.StopsBefore(r, rr.cons.Reached); hit {
+				rr.reached = &ev
+				return nil
+			}
 		}
 		if err := verifyOverwriteContrecord(r); err != nil {
 			return err
@@ -2239,6 +2275,17 @@ func (rr *redoRun) run(next func() (Record, bool, error), ahead func(Record) (fu
 		if applied {
 			rr.stats.Applied++
 		}
+		rr.lastStart, rr.lastEnd = r.StartLSN, r.EndLSN
+		if rr.segSize != 0 {
+			rr.lastEnd = endOfRecord(r, rr.segSize)
+		}
+		rr.replayed(&r, rr.lastEnd)
+		if stops {
+			if ev, hit := rr.stop.StopsAfter(r, rr.cons.Reached); hit {
+				rr.reached = &ev
+				return nil
+			}
+		}
 	}
 }
 
@@ -2254,6 +2301,19 @@ type RedoOptions struct {
 	// Interrupted is asked before each record. Redo then ends with an error
 	// that wraps ErrRecoveryShutdown.
 	Interrupted func() bool
+	// Consistency is given in archive recovery and kept up to date. Only then
+	// Stop is looked at. Checkpoint is where the checkpoint record of pg_control
+	// is, which need not be in walDir.
+	Consistency   *Consistency
+	Stop          RecoveryStop
+	Checkpoint    uint64
+	LogConsistent bool
+	// DataDir is given in archive recovery if pg_control has a minimum recovery
+	// point, which is then moved ahead of the pages.
+	DataDir string
+	// Timelines, if not nil, says which segment files belong to the history of
+	// the target timeline. Otherwise those of the newest timeline are read.
+	Timelines *RecoveryTimelines
 }
 
 // RedoResult says where the WAL ends.
@@ -2262,12 +2322,17 @@ type RedoResult struct {
 	// EndLSN is behind the last record, LastRecPtr the start of that record
 	// (EndOfWalRecoveryInfo's endOfLog and lastRec), both 0 if none was read.
 	EndLSN, LastRecPtr uint64
+	EndTLI             uint32 // of the file read last, 0 without Timelines
 	SegmentSize        int64
 	EndMessage         string // PostgreSQL's reason, or ""
 	// Missing is set if the last record is not complete (abortedRecPtr and
 	// missingContrecPtr).
 	Missing    MissingContrecord
 	HasMissing bool
+	// Reached is set if redo ended at the recovery target. EndLSN and
+	// LastRecPtr are then of the last record applied, and nothing is said about
+	// the WAL behind it.
+	Reached *StopEval
 	// EarlyEnd wraps ErrEarlyEndOfWAL if a complete record stands behind the
 	// end.
 	EarlyEnd error
@@ -2285,7 +2350,7 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 	if o.CheckpointLSN != 0 {
 		ok := first >= 0
 		if ok {
-			if _, ok, err = readCheckpointRecord(walDir, segSize, o.CheckpointLSN); err != nil {
+			if _, ok, err = readCheckpointRecord(walDir, segSize, o.CheckpointLSN, nil); err != nil {
 				return res, err
 			}
 		}
@@ -2304,8 +2369,18 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 		}
 	}
 	// from returns the records that end behind lsn.
+	var files *timelineFiles
+	if tl := o.Timelines; tl != nil {
+		files = &timelineFiles{walDir: walDir, segSize: segSize, spans: tl.Spans, cur: tl.Start, have: func(name string) (bool, error) {
+			_, err := os.Stat(filepath.Join(walDir, name))
+			return err == nil, nil
+		}}
+	}
 	from := func(lsn uint64) (*walReader, *walFiles, func() (Record, bool, error), error) {
 		src := newWALFiles(walDir, segSize)
+		if files != nil {
+			src.find = files.find
+		}
 		r, err := newWALReader(src, segSize, lsn)
 		return r, src, func() (Record, bool, error) {
 			for {
@@ -2341,7 +2416,16 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 		}
 	}
 	if err == nil {
-		rr := redoRun{mgr: mgr, interrupted: o.Interrupted, record: o.Record}
+		rr := redoRun{mgr: mgr, interrupted: o.Interrupted, record: o.Record,
+			cons: o.Consistency, stop: o.Stop, checkpoint: o.Checkpoint, segSize: segSize, logConsistent: o.LogConsistent}
+		if o.DataDir != "" {
+			if rr.min, err = newMinRecoveryPoint(o.DataDir, nil); err != nil {
+				return res, err
+			}
+		}
+		if start < o.Checkpoint {
+			rr.replayed(nil, start)
+		}
 		counted := func() (Record, bool, error) {
 			rec, ok, err := next()
 			if ok && err == nil {
@@ -2360,6 +2444,16 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 			return next, src.close
 		})
 		res.Stats = rr.stats
+		if rr.reached != nil && err == nil {
+			res.Reached, res.EndLSN = rr.reached, start
+			if rr.lastEnd != 0 {
+				res.EndLSN, res.LastRecPtr = rr.lastEnd, rr.lastStart-1
+				if files != nil {
+					res.EndTLI = files.endTLI(rr.lastStart, rr.lastEnd)
+				}
+			}
+			return res, nil
+		}
 	}
 	if errors.Is(err, ErrEarlyEndOfWAL) {
 		res.EarlyEnd, err = err, nil
@@ -2369,6 +2463,9 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 	}
 	if r.last.EndLSN != 0 {
 		res.EndLSN, res.LastRecPtr = r.last.EndLSN, r.last.StartLSN-1
+		if files != nil {
+			res.EndTLI = files.endTLI(r.last.StartLSN, r.last.EndLSN)
+		}
 	}
 	res.EndMessage, res.Missing, res.HasMissing, err = r.end()
 	return res, err
@@ -2404,8 +2501,8 @@ func lastCheckpointRedo(walDir string, segSize int64, start uint64) (uint64, err
 
 // readCheckpointRecord returns the checkpoint record that begins at lsn
 // (ReadCheckpointRecord).
-func readCheckpointRecord(walDir string, segSize int64, lsn uint64) (cp ReplayedCheckpoint, ok bool, err error) {
-	rec, ok, err := readRecordAt(walDir, segSize, lsn)
+func readCheckpointRecord(walDir string, segSize int64, lsn uint64, find func(uint64) (string, error)) (cp ReplayedCheckpoint, ok bool, err error) {
+	rec, ok, err := readRecordAt(walDir, segSize, lsn, find)
 	if !ok || err != nil || !isCheckpointRecord(rec) {
 		return cp, false, err
 	}
@@ -2419,13 +2516,16 @@ func readCheckpointRecord(walDir string, segSize int64, lsn uint64) (cp Replayed
 }
 
 // recordAt reports whether a record begins at lsn.
-func recordAt(walDir string, segSize int64, lsn uint64) (bool, error) {
-	_, ok, err := readRecordAt(walDir, segSize, lsn)
+func recordAt(walDir string, segSize int64, lsn uint64, find func(uint64) (string, error)) (bool, error) {
+	_, ok, err := readRecordAt(walDir, segSize, lsn, find)
 	return ok, err
 }
 
-func readRecordAt(walDir string, segSize int64, lsn uint64) (Record, bool, error) {
+func readRecordAt(walDir string, segSize int64, lsn uint64, find func(uint64) (string, error)) (Record, bool, error) {
 	src := newWALFiles(walDir, segSize)
+	if find != nil {
+		src.find = find
+	}
 	defer src.close()
 	r := pageReader(src, segSize, lsn, walReaderWindow)
 	r.noLookBehind = true

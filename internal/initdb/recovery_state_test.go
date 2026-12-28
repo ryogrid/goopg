@@ -23,7 +23,7 @@ import (
 func TestBeginRecoveryReadsPgControlState(t *testing.T) {
 	t.Run("clean shutdown is not recovery", func(t *testing.T) {
 		dir := freshDataDir(t)
-		d, err := beginRecovery(dir, false)
+		d, err := beginRecovery(dir, false, false)
 		if err != nil {
 			t.Fatalf("beginRecovery: %v", err)
 		}
@@ -43,7 +43,7 @@ func TestBeginRecoveryReadsPgControlState(t *testing.T) {
 		dir := freshDataDir(t)
 		setState(t, dir, control.DBStateInProduction)
 
-		d, err := beginRecovery(dir, false)
+		d, err := beginRecovery(dir, false, false)
 		if err != nil {
 			t.Fatalf("beginRecovery: %v", err)
 		}
@@ -68,7 +68,7 @@ func TestBeginRecoveryReadsPgControlState(t *testing.T) {
 		dir := freshDataDir(t)
 		setState(t, dir, control.DBStateShutdownedInRecovery)
 
-		d, err := beginRecovery(dir, false)
+		d, err := beginRecovery(dir, false, false)
 		if err != nil {
 			t.Fatalf("beginRecovery: %v", err)
 		}
@@ -90,7 +90,7 @@ func TestBeginRecoveryReadsPgControlState(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		d, err := beginRecovery(dir, false)
+		d, err := beginRecovery(dir, false, false)
 		if err != nil {
 			t.Fatalf("beginRecovery: %v", err)
 		}
@@ -108,7 +108,7 @@ func TestBeginRecoveryReadsPgControlState(t *testing.T) {
 	// checks only PG_VERSION). It must start, not fail, and must fall back to
 	// the stream scan by reporting redo 0.
 	t.Run("absent pg_control degrades to the scan", func(t *testing.T) {
-		d, err := beginRecovery(t.TempDir(), false)
+		d, err := beginRecovery(t.TempDir(), false, false)
 		if err != nil {
 			t.Fatalf("beginRecovery on a directory with no pg_control: %v", err)
 		}
@@ -202,21 +202,42 @@ func setState(t *testing.T, dir string, state uint32) {
 // DB_IN_ARCHIVE_RECOVERY, not DB_IN_CRASH_RECOVERY (xlogrecovery.c:946-961) —
 // whether the standby was running (DB_IN_ARCHIVE_RECOVERY) or shut down by a
 // restartpoint (DB_SHUTDOWNED_IN_RECOVERY), both of which still need replay.
+// Only a server that crashed as a primary, without a minimum recovery point,
+// begins with crash recovery (InitWalRecovery), unless it has a backup_label.
 // stampInArchiveRecovery is the state the standby then serves in.
 func TestBeginRecoveryStandbyIsArchiveRecovery(t *testing.T) {
-	for _, prev := range []uint32{control.DBStateInArchiveRecovery, control.DBStateShutdownedInRecovery, control.DBStateInProduction} {
+	for _, c := range []struct {
+		prev       uint32
+		min        uint64
+		label      bool
+		want       uint32
+		crashFirst bool
+	}{
+		{control.DBStateInArchiveRecovery, 1, false, control.DBStateInArchiveRecovery, false},
+		{control.DBStateShutdownedInRecovery, 1, false, control.DBStateInArchiveRecovery, false},
+		{control.DBStateShutdowned, 0, false, control.DBStateInArchiveRecovery, false},
+		{control.DBStateInProduction, 0, true, control.DBStateInArchiveRecovery, false},
+		{control.DBStateInProduction, 0, false, control.DBStateInCrashRecovery, true},
+	} {
 		dir := freshDataDir(t)
-		setState(t, dir, prev)
-		d, err := beginRecovery(dir, true)
+		if err := control.UpdateControlFile(dir, func(cd *control.ControlFileData) {
+			cd.State, cd.MinRecoveryPoint = c.prev, c.min
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := beginRecovery(dir, true, c.label)
 		if err != nil {
-			t.Fatalf("prev=%d: beginRecovery: %v", prev, err)
+			t.Fatalf("prev=%d: beginRecovery: %v", c.prev, err)
 		}
-		if !d.crashRecovery {
-			t.Fatalf("prev=%d: a standby start skipped replay", prev)
+		if !d.crashRecovery && c.prev != control.DBStateShutdowned {
+			t.Fatalf("prev=%d: a standby start skipped replay", c.prev)
 		}
-		if got := readControl(t, dir).State; got != control.DBStateInArchiveRecovery {
-			t.Fatalf("prev=%d: state stamped before replay = %d, want %d (DB_IN_ARCHIVE_RECOVERY)",
-				prev, got, control.DBStateInArchiveRecovery)
+		cd := readControl(t, dir)
+		if cd.State != c.want || d.crashFirst != c.crashFirst {
+			t.Fatalf("%+v: state stamped before replay = %d, crashFirst %v", c, cd.State, d.crashFirst)
+		}
+		if want := cd.CheckPointCopyRedo; !c.crashFirst && cd.MinRecoveryPoint != want {
+			t.Errorf("%+v: minimum recovery point %X, want the redo point %X", c, cd.MinRecoveryPoint, want)
 		}
 	}
 	dir := freshDataDir(t)
@@ -244,7 +265,7 @@ func TestBeginRecoveryDidCrash(t *testing.T) {
 	} {
 		dir := freshDataDir(t)
 		setState(t, dir, c.state)
-		d, err := beginRecovery(dir, true)
+		d, err := beginRecovery(dir, true, false)
 		if err != nil {
 			t.Fatalf("state=%d: %v", c.state, err)
 		}

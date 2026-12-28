@@ -43,6 +43,9 @@ import (
 // constructor-supplied baseline when no records have been applied
 // yet).
 type StreamReplayer struct {
+	atTarget atomic.Bool
+	minDir   string // SetMinRecoveryPointDir
+	onXid    func(xid storage.TransactionID)
 	mgr *storage.Manager
 
 	// onXactReplay is an optional hook called for every commit/abort
@@ -155,6 +158,10 @@ func NewStreamReplayer(mgr *storage.Manager, baselineLSN uint64) *StreamReplayer
 func (sr *StreamReplayer) SetXactReplayHook(fn func(xid storage.TransactionID, committed bool)) {
 	sr.onXactReplay = fn
 }
+
+// SetXidReplayHook installs fn to get the transaction of each record that has
+// one, before the record is applied (AdvanceNextFullTransactionIdPastXid).
+func (sr *StreamReplayer) SetXidReplayHook(fn func(xid storage.TransactionID)) { sr.onXid = fn }
 
 // SetTwoPhaseReplayHooks installs the two-phase replay callbacks: prepare
 // is called with each XLOG_XACT_PREPARE record's end LSN and state buffer
@@ -434,8 +441,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 	sr.mu.Lock()
 	sr.iter = iter
 	sr.mu.Unlock()
+	groups, err := sr.groups(iter)
+	if err != nil {
+		return err
+	}
 	for {
-		rec, err := iter.Next(ctx)
+		rec, target, err := groups.next(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
@@ -445,19 +456,15 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			}
 			return fmt.Errorf("wal: stream replay read: %w", err)
 		}
-		// The recovery loop checks for a requested pause before each record,
-		// and holds commit records for recovery_min_apply_delay
-		// (xlogrecovery.c PerformWalRecovery). M0149-0013.
-		sr.recoveryPausesHere(ctx)
-		sr.recoveryApplyDelay(ctx, rec)
-		sr.recoveryPausesHere(ctx)
-		// recoveryStopsBefore: the target ends replay before this record.
-		if ev, stop := sr.targetBefore(rec); stop {
-			sr.reachTarget(ctx, ev)
+		if target != nil {
+			sr.reachTarget(ctx, *target)
 			return nil
 		}
 		if err := verifyOverwriteContrecord(rec); err != nil {
 			return err
+		}
+		if sr.onXid != nil && rec.XLog != nil && rec.XLog.Header.XID != 0 {
+			sr.onXid(storage.TransactionID(rec.XLog.Header.XID))
 		}
 		sr.dropReplayedRelBuffers(rec)
 		sr.acquireStandbyLocks(ctx, rec)

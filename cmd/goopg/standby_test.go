@@ -454,6 +454,7 @@ func TestStandbyControllerPromoteRetryableAfterFailure(t *testing.T) {
 // (failOnSignal), leaving the node a standby that can retry.
 func TestStandbyControllerPromoteRunsRecoveryEndCommand(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var restartPoint *control.ControlFileData // before the promotion's checkpoint
 	promote := func(t *testing.T, cmd string) (*initdb.Runtime, string, error) {
 		t.Helper()
 		dataDir := initStandbyDir(t)
@@ -468,19 +469,19 @@ func TestStandbyControllerPromoteRunsRecoveryEndCommand(t *testing.T) {
 		t.Cleanup(sc.Close)
 		sc.recoveryEndCommand = func() string { return cmd }
 		time.Sleep(20 * time.Millisecond)
+		if restartPoint, err = control.ReadControlFile(dataDir); err != nil {
+			t.Fatal(err)
+		}
 		return rt, dataDir, sc.Promote(context.Background())
 	}
 
 	t.Run("runs with the restartpoint file", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "r.txt")
-		rt, dataDir, err := promote(t, "echo %r > '"+out+"'")
+		rt, _, err := promote(t, "echo %r > '"+out+"'")
 		if err != nil {
 			t.Fatalf("Promote: %v", err)
 		}
-		cd, err := control.ReadControlFile(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cd := restartPoint
 		seg := rt.WAL.SegmentSize()
 		want := xlog.XLogFileName(cd.CheckPointCopyThisTLI, cd.CheckPointCopyRedo/uint64(seg), seg)
 		got, err := os.ReadFile(out)
@@ -548,7 +549,7 @@ func TestPromoteAfterRecoveryRunsRecoveryEndCommand(t *testing.T) {
 
 	rt, dir := open(t)
 	out := filepath.Join(t.TempDir(), "r.txt")
-	if err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: "echo %r > '" + out + "'"}, logger); err != nil {
+	if err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: func() string { return "echo %r > '" + out + "'" }}, logger); err != nil {
 		t.Fatalf("promoteAfterRecovery: %v", err)
 	}
 	if got, err := os.ReadFile(out); err != nil || len(strings.TrimSpace(string(got))) != 24 {
@@ -559,7 +560,7 @@ func TestPromoteAfterRecoveryRunsRecoveryEndCommand(t *testing.T) {
 	}
 
 	rt, dir = open(t)
-	err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: "kill -9 $$"}, logger)
+	err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: func() string { return "kill -9 $$" }}, logger)
 	if err == nil || !strings.Contains(err.Error(), "recovery_end_command") {
 		t.Fatalf("signal-killed recovery_end_command: err = %v, want a recovery_end_command error", err)
 	}
@@ -1178,35 +1179,10 @@ func TestRecoveryTargetTimelineReadsRawValue(t *testing.T) {
 	}
 }
 
-// TestRecoveryTargetChecksAndAction pins the end-of-redo target rules of
-// PerformWalRecovery and validateRecoveryParameters: an unreached target is
-// FATAL "recovery ended before configured recovery target was reached"; a
-// stop point before the WAL initdb.Open already replayed is FATAL
-// "requested recovery stop point is before consistent recovery point";
-// recovery_target_action 'pause' becomes 'shutdown' without hot_standby.
-func TestRecoveryTargetChecksAndAction(t *testing.T) {
-	stop := xlog.RecoveryStop{Set: true, LSN: 0x5000}
-	fatalMsg := func(err error) string {
-		var f *xlog.RestoreFatalError
-		if errors.As(err, &f) {
-			return f.Msg
-		}
-		return fmt.Sprint(err)
-	}
-	if err := checkRecoveryTargetReached(xlog.RecoveryStop{}, xlog.ArchiveRecoveryResult{}, 0x9000); err != nil {
-		t.Errorf("no target: %v", err)
-	}
-	if got := fatalMsg(checkRecoveryTargetReached(stop, xlog.ArchiveRecoveryResult{}, 0x1000)); got != "recovery ended before configured recovery target was reached" {
-		t.Errorf("unreached: %q", got)
-	}
-	reached := xlog.ArchiveRecoveryResult{ReachedTarget: true, StopLSN: 0x5000, StopPoint: 0x5000}
-	if got := fatalMsg(checkRecoveryTargetReached(stop, reached, 0x6000)); got != "requested recovery stop point is before consistent recovery point" {
-		t.Errorf("before the local end: %q", got)
-	}
-	if err := checkRecoveryTargetReached(stop, reached, 0x5000); err != nil {
-		t.Errorf("at the local end: %v", err)
-	}
-
+// TestRecoveryTargetAction: recovery_target_action 'pause' becomes 'shutdown'
+// without hot_standby. The errors of the end of redo are in
+// TestStartRecoveryTargetLSNFatals and TestPort_WALStart.
+func TestRecoveryTargetAction(t *testing.T) {
 	for _, c := range []struct {
 		action, hotStandby, want string
 	}{
@@ -1295,8 +1271,8 @@ func TestPromoteAfterRecoveryToTargetLSN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkRecoveryTargetReached(stop, recovered, localEnd); err != nil {
-		t.Fatal(err)
+	if !recovered.ReachedTarget {
+		t.Fatal("target not reached")
 	}
 	if recovered.EndOfLog != recs[k].end {
 		t.Fatalf("EndOfLog %X, want the target record's end %X", recovered.EndOfLog, recs[k].end)
@@ -1429,7 +1405,7 @@ func TestStandbyConsistencyPoint(t *testing.T) {
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dir})
 	controller := func(applied uint64) *standbyController {
 		sc := &standbyController{replayer: xlog.NewStreamReplayer(mgr, applied), rt: &initdb.Runtime{DataDir: dir}}
-		sc.setConsistencyPoint()
+		sc.setConsistencyPoint(recoveryConsistencyPoint(dir))
 		return sc
 	}
 	behind := controller(0x4fff)

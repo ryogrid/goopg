@@ -14,13 +14,11 @@ package xlog
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/storage"
@@ -144,8 +142,19 @@ func RunArchiveRecovery(mgr *storage.Manager, dataDir, restoreCommand string, se
 // stamping (TransactionIdCommitTree), which goopg keeps in the live
 // transaction manager rather than in page replay. M0149-0021.
 type ArchiveReplayHooks struct {
-	// LocalEnd is where the first pass over pg_wal ended, 0 if there was none.
-	LocalEnd uint64
+	// LocalEnd is where the first pass over pg_wal ended, 0 if there was none,
+	// and LocalEndTLI the timeline there. Timelines is what that pass followed.
+	// Reached is set if it ended at the recovery target, LocalLastRec is then
+	// the start of its last record, and Consistent says that it has reported
+	// the consistent state.
+	LocalEnd, LocalLastRec uint64
+	LocalEndTLI            uint32
+	Timelines              *RecoveryTimelines
+	Reached                *StopEval
+	Consistent             bool
+	// Xid gets the transaction of each record that has one, before the record is
+	// applied (AdvanceNextFullTransactionIdPastXid).
+	Xid  func(xid storage.TransactionID)
 	Xact func(xid storage.TransactionID, committed bool)
 	// Prepare gets each replayed XLOG_XACT_PREPARE's end LSN and state
 	// buffer (xact_redo's PrepareRedoAdd), so the prepared transaction
@@ -203,179 +212,46 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 	if err != nil {
 		return res, err
 	}
-	// consistentAt is where archive recovery is consistent for
-	// recovery_target = 'immediate': pg_control's minimum recovery point or
-	// backup end, and never before the redo point.
-	consistentAt := redoLSN
-	var backupEnd uint64 // of a backup made on a standby
+	// The position of the end of a backup made on a standby is in the minimum
+	// recovery point of its pg_control.
+	cons, haveControl := Consistency{Reached: true}, false
+	var minPoint uint64
+	var minTLI uint32
 	if cd, err := control.ReadControlFile(dataDir); err == nil && cd != nil {
-		consistentAt = max(consistentAt, cd.MinRecoveryPoint, cd.BackupEndPoint)
-		backupEnd = cd.MinRecoveryPoint
+		cons, haveControl = ConsistencyOf(cd), true
+		minPoint, minTLI = cd.MinRecoveryPoint, cd.MinRecoveryPointTLI
 	}
 	if haveLabel {
+		cons = Consistency{MinRecoveryPoint: max(cons.MinRecoveryPoint, label.StartLSN), BackupStart: label.StartLSN, BackupEndRequired: label.EndRequired}
+		if label.FromStandby {
+			cons.BackupEnd = cons.MinRecoveryPoint
+		}
 		redoLSN, checkPointLoc = label.StartLSN, label.CheckpointLSN
-		consistentAt = max(consistentAt, label.StartLSN)
 		if label.TLI != 0 {
 			startTLI = label.TLI
 		}
 		slog.Info(label.StartingBackupRecoveryMessage())
 	}
-	// have reports whether name was restored from the archive or, failing
-	// that, is in pg_wal — XLogFileReadAnyTLI tries XLOG_FROM_ARCHIVE
-	// before XLOG_FROM_PG_WAL because the local copy may be an old or
-	// partly-filled version restored with the base backup; a restored copy
-	// replaces it. A shutdown request or a FATAL restore failure is
-	// returned as the error.
-	have := func(name, recoverName string, expectedSize int64) (bool, error) {
-		if ctx.Err() != nil {
-			return false, ErrRecoveryShutdown
-		}
-		if cmd := restoreCommand(); cmd != "" {
-			err := RestoreArchivedFileContext(ctx, cmd, walDir, name, recoverName, expectedSize, lastRestartPointFname)
-			if err == nil {
-				return true, nil
-			}
-			var fatal *RestoreFatalError
-			if errors.Is(err, ErrRecoveryShutdown) || errors.As(err, &fatal) {
-				return false, err
-			}
-		}
-		if _, err := os.Stat(filepath.Join(walDir, name)); err == nil {
-			return true, nil
-		}
-		return false, nil
-	}
-	// FinishWalRecovery: a partial RECOVERYXLOG or a leftover
-	// RECOVERYHISTORY is removed when archive recovery ends.
-	defer func() {
-		_ = os.Remove(filepath.Join(walDir, RecoveryXLogName))
-		_ = os.Remove(filepath.Join(walDir, RecoveryHistoryName))
-	}()
-	// historyPath finds tli's history file the way readTimeLineHistory and
-	// existsTimeLineHistory do in archive recovery: restored from the
-	// archive into RECOVERYHISTORY (not kept in pg_wal), else the pg_wal
-	// copy. ok is false when neither has it.
-	historyPath := func(tli uint32) (string, bool, error) {
-		if ctx.Err() != nil {
-			return "", false, ErrRecoveryShutdown
-		}
-		name := TimelineHistoryFileName(tli)
-		if cmd := restoreCommand(); cmd != "" {
-			err := RestoreArchivedFileTemp(ctx, cmd, walDir, name, RecoveryHistoryName, lastRestartPointFname)
-			if err == nil {
-				return filepath.Join(walDir, RecoveryHistoryName), true, nil
-			}
-			var fatal *RestoreFatalError
-			if errors.Is(err, ErrRecoveryShutdown) || errors.As(err, &fatal) {
-				return "", false, err
-			}
-		}
-		local := filepath.Join(walDir, name)
-		if _, err := os.Stat(local); err == nil {
-			return local, true, nil
-		}
-		return "", false, nil
-	}
-	// findNewestTimeLine: the newest timeline whose history file exists,
-	// probing upward from start.
-	findNewest := func(start uint32) (uint32, error) {
-		newest := start
-		for probe := start + 1; ; probe++ {
-			_, ok, err := historyPath(probe)
-			if err != nil {
-				return 0, err
-			}
-			if !ok {
-				return newest, nil
-			}
-			newest = probe
+	src := &archiveSource{ctx: ctx, walDir: walDir, restoreCommand: restoreCommand, lastRestartPoint: lastRestartPointFname}
+	defer src.removeRecoveryFiles()
+	var local ArchiveReplayHooks // what the first pass did
+	for _, h := range hooks {
+		if h.LocalEnd != 0 && !haveLabel {
+			local = h
 		}
 	}
-	// validateRecoveryParameters' recovery_target_timeline step.
-	targetTLI := startTLI
-	switch target.Goal {
-	case TargetTimelineNumeric:
-		// Timeline 1 does not have a history file, all else should.
-		if target.TLI != 1 {
-			_, ok, err := historyPath(target.TLI)
-			if err != nil {
-				return res, fmt.Errorf("wal: archive recovery: %w", err)
-			}
-			if !ok {
-				return res, &RestoreFatalError{Msg: fmt.Sprintf("recovery target timeline %d does not exist", target.TLI)}
-			}
-		}
-		targetTLI = target.TLI
-	case TargetTimelineLatest:
-		newest, err := findNewest(startTLI)
-		if err != nil {
+	tl := local.Timelines
+	if tl == nil {
+		if tl, err = src.timelines(target, startTLI, checkPointLoc, minPoint, minTLI); err != nil {
 			return res, fmt.Errorf("wal: archive recovery: %w", err)
 		}
-		targetTLI = newest
 	}
-	res.TargetTLI = targetTLI
-	// The promotion's new timeline is findNewestTimeLine(recoveryTargetTLI)
-	// + 1 whatever the target, so it cannot collide with an archived one.
-	res.NewestTLI = targetTLI
-	if target.Goal != TargetTimelineLatest {
-		newest, err := findNewest(targetTLI)
-		if err != nil {
-			return res, fmt.Errorf("wal: archive recovery: %w", err)
-		}
-		res.NewestTLI = newest
-	}
-	// expectedTLEs = readTimeLineHistory(recoveryTargetTLI), read through
-	// RECOVERYHISTORY; the entries are kept verbatim for the promotion's
-	// writeTimeLineHistory, which copies the parent's history the same way.
-	// The start timeline must be on it (InitWalRecovery's "not a child"
-	// FATAL).
-	res.Timelines = []TimelineSpan{{TLI: startTLI}}
-	if targetTLI != 1 {
-		path, ok, err := historyPath(targetTLI)
-		if err != nil {
-			return res, fmt.Errorf("wal: archive recovery: %w", err)
-		}
-		var entries []TimelineHistoryEntry
-		if ok {
-			if entries, err = ReadHistoryFile(path); err != nil {
-				return res, fmt.Errorf("wal: archive recovery: %w", err)
-			}
-		}
-		res.TargetHistory = entries
-	}
-	if targetTLI != startTLI {
-		res.Timelines = res.Timelines[:0]
-		var begin uint64
-		onHistory := false
-		for _, e := range res.TargetHistory {
-			res.Timelines = append(res.Timelines, TimelineSpan{TLI: e.TLI, Begin: begin})
-			begin = e.SwitchLSN
-			onHistory = onHistory || e.TLI == startTLI
-		}
-		res.Timelines = append(res.Timelines, TimelineSpan{TLI: targetTLI, Begin: begin})
-		// InitWalRecovery: the checkpoint must lie on its own timeline in
-		// the target's history. tliSwitchPoint fails first when the start
-		// timeline is not in that history at all; otherwise the checkpoint
-		// must precede the point where the target forked off from it
-		// (tliOfPointInHistory(CheckPointLoc, expectedTLEs) == CheckPointTLI).
-		if !onHistory {
-			return res, &RestoreFatalError{Msg: fmt.Sprintf("requested timeline %d is not in this server's history", startTLI)}
-		}
-		for _, e := range res.TargetHistory {
-			if e.TLI == startTLI && checkPointLoc >= e.SwitchLSN {
-				return res, &RestoreFatalError{
-					Msg: fmt.Sprintf("requested timeline %d is not a child of this server's history", targetTLI),
-					Detail: fmt.Sprintf("Latest checkpoint in file \"pg_control\" is at %X/%X on timeline %d, but in the history of the requested timeline, the server forked off from that timeline at %X/%X.",
-						uint32(checkPointLoc>>32), uint32(checkPointLoc), startTLI, uint32(e.SwitchLSN>>32), uint32(e.SwitchLSN)),
-				}
-			}
-		}
-	}
+	res.TargetTLI, res.NewestTLI, res.TargetHistory, res.Timelines = tl.Target, tl.Newest, tl.History, tl.Spans
 	// restoreTimeLineHistoryFiles(checkpoint TLI, recoveryTargetTLI)
 	// (StartupXLOG): the history files of the timelines between the start
 	// and the target — not the target's own — are copied into pg_wal for a
 	// cascading standby or a later archive.
-	for tli := startTLI; tli < targetTLI; tli++ {
+	for tli := startTLI; tli < tl.Target; tli++ {
 		if tli == 1 {
 			continue
 		}
@@ -390,100 +266,73 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 	if start == 0 && highestSeg >= 0 {
 		start = uint64(highestSeg) * uint64(segmentSize)
 	}
-	stops := stop.Set || stop.XidSet || stop.NameSet || stop.TimeSet || stop.Immediate
-	if !haveLabel {
-		for _, h := range hooks {
-			start = max(start, h.LocalEnd) // replayed before
-		}
-	}
+	start = max(start, local.LocalEnd)
 	res.StartOfLog = start - start%uint64(segmentSize)
-	if stops {
-		start = res.StartOfLog // the target can be in front of LocalEnd
+	if local.Reached != nil {
+		local.Reached.fill(&res)
+		res.ReachedTarget, res.StopAfter = true, local.Reached.After
+		res.EndOfLog, res.LastStart, res.StopPoint = local.LocalEnd, local.LocalLastRec+1, local.LocalEnd
+		res.EndTLI = local.LocalEndTLI
+		return res, nil
 	}
 
-	// The segments are one stream: a record can go on in the next one. For
-	// each segment the timeline is chosen when it is reached.
-	curTLI := startTLI
-	chosen := map[uint64]uint32{}
-	find := func(seg uint64) (string, error) {
-		if tli, ok := chosen[seg]; ok {
-			return filepath.Join(walDir, FormatSegmentNameTLI(seg, tli)), nil
+	// The segments are one stream: a record can go on in the next one.
+	files := &timelineFiles{walDir: walDir, segSize: segmentSize, spans: tl.Spans, cur: max(startTLI, local.LocalEndTLI), have: func(name string) (bool, error) {
+		return src.have(name, RecoveryXLogName, segmentSize)
+	}}
+	if haveLabel && haveControl {
+		// The label's checkpoint and redo point go to pg_control before anything
+		// is replayed, or a later start would begin behind WAL that is needed.
+		if _, err := files.find(checkPointLoc / uint64(segmentSize)); err != nil {
+			return res, fmt.Errorf("wal: archive recovery: %w", err)
 		}
-		for i := len(res.Timelines) - 1; i >= 0; i-- {
-			sp := res.Timelines[i]
-			if sp.TLI < curTLI {
-				break // don't bother looking at too-old timelines
-			}
-			if sp.Begin != 0 && seg < sp.Begin/uint64(segmentSize) {
-				continue // the segment predates this timeline
-			}
-			name := FormatSegmentNameTLI(seg, sp.TLI)
-			ok, err := have(name, RecoveryXLogName, segmentSize)
-			if err != nil {
-				return "", err
-			}
-			if ok {
-				chosen[seg], curTLI = sp.TLI, sp.TLI
-				return filepath.Join(walDir, name), nil
-			}
+		if _, err := label.adopt(dataDir, false, files.find); err != nil {
+			return res, fmt.Errorf("wal: archive recovery: %w", err)
 		}
-		return "", nil // archive exhausted — the normal end
 	}
 	open := func(lsn uint64) (*walReader, *walFiles, error) {
 		src := newWALFiles(walDir, segmentSize)
-		src.find = find
+		src.find = files.find
 		r := pageReader(src, segmentSize, lsn, walReaderWindow)
 		r.noLookBehind = true
 		return r, src, r.skipContRecord()
 	}
-	r, src, err := open(start)
-	defer src.close()
+	r, wal, err := open(start)
+	defer wal.close()
 	if err != nil {
 		return res, fmt.Errorf("wal: archive recovery: %w", err)
 	}
 
-	// recoveryStopsBefore / recoveryStopsAfter: recovery ends before the
-	// record that reaches the target, or after applying it.
-	//
-	// recovery_target_xid: only the end record of that transaction —
-	// a COMMIT or an ABORT whose xl_xid equals the target (equality,
-	// never "greater": xids are assigned at start, not in completion
-	// order) — ends recovery, before it or after applying it.
+	if local.LocalLastRec != 0 && start == local.LocalEnd {
+		// The next record must name the last one of the first pass.
+		r.last = Record{StartLSN: local.LocalLastRec + 1, EndLSN: local.LocalEnd}
+	}
+
 	next := func() (Record, bool, error) {
-		for !res.ReachedTarget {
+		for {
 			rec, ok, err := r.next()
-			if !ok || err != nil {
-				return rec, false, err
-			}
-			if label.EndRequired && (IsBackupEnd(rec, label.StartLSN) || label.FromStandby && rec.EndLSN >= backupEnd) {
-				label.EndRequired = false
-			}
-			if stops {
-				if ev, hit := EvaluateRecoveryStop(stop, rec, rec.EndLSN >= consistentAt && !label.EndRequired); hit {
-					ev.fill(&res)
-					res.ReachedTarget, res.StopAfter = true, ev.After
-					res.StopPoint = rec.StartLSN - 1 // 1-based internal start -> PG ReadRecPtr
-					if !ev.After {
-						break
-					}
-					res.StopPoint = rec.EndLSN
-				}
-			}
-			// Behind a segment switch the new timeline begins in the next segment.
-			res.EndOfLog, res.LastStart = endOfRecord(rec, segmentSize), rec.StartLSN
-			res.EndTLI = chosen[(rec.EndLSN-1)/uint64(segmentSize)]
-			if rec.EndLSN > start {
-				return rec, true, nil
+			if !ok || err != nil || rec.EndLSN > start {
+				return rec, ok && err == nil, err
 			}
 		}
-		return Record{}, false, nil
 	}
 	rr := redoRun{mgr: mgr, interrupted: func() bool { return ctx.Err() != nil }, record: func(rec Record) error {
 		for _, h := range hooks {
 			h.replayed(rec)
 		}
 		return nil
-	}}
+	}, cons: &cons, stop: stop, checkpoint: checkPointLoc, segSize: segmentSize, logConsistent: !local.Consistent}
+	if haveControl {
+		if rr.min, err = newMinRecoveryPoint(dataDir, nil); err != nil {
+			return res, fmt.Errorf("wal: archive recovery: %w", err)
+		}
+	}
+	if local.LocalEnd != 0 || start < checkPointLoc {
+		rr.replayed(nil, start)
+	}
+	if local.LocalEnd != 0 {
+		rr.checkpoint = 0 // it has been replayed
+	}
 	err = rr.run(next, func(rec Record) (func() (Record, bool, error), func()) {
 		ahead, src, err := open(rec.EndLSN)
 		return func() (Record, bool, error) {
@@ -499,16 +348,45 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 	if err != nil {
 		return res, fmt.Errorf("wal: archive recovery: %w", err)
 	}
-	if label.EndRequired && res.ReachedTarget {
-		return res, &RestoreFatalError{Msg: "requested recovery stop point is before consistent recovery point"}
-	} else if label.EndRequired {
+	end := start
+	res.EndTLI = local.LocalEndTLI
+	if rr.lastEnd != 0 {
+		// Behind a segment switch the new timeline begins in the next segment.
+		res.EndOfLog, res.LastStart = rr.lastEnd, rr.lastStart
+		res.EndTLI = files.endTLI(rr.lastStart, rr.lastEnd)
+		end = rr.lastEnd
+	}
+	if haveControl && !cons.BackupEndRequired && cons.BackupEnd == 0 {
+		if err := CheckBackup(dataDir, end, true, false); err != nil {
+			return res, fmt.Errorf("wal: archive recovery: %w", err)
+		}
+	}
+	if rr.reached != nil {
+		rr.reached.fill(&res)
+		res.ReachedTarget, res.StopAfter, res.StopPoint = true, rr.reached.After, end
+		if !cons.Reached {
+			return res, ErrStopBeforeConsistent()
+		}
+		return res, nil
+	}
+	if stop.Requested() {
+		return res, &RestoreFatalError{Msg: "recovery ended before configured recovery target was reached"}
+	}
+	// The checks of StartupXLOG behind the redo.
+	if cons.BackupEndRequired || cons.BackupEnd != 0 {
 		return res, errBackupEndMissing()
+	}
+	if end < cons.MinRecoveryPoint {
+		return res, &RecoveryFatalError{Msg: "WAL ends before consistent recovery point"}
 	}
 	return res, nil
 }
 
 // replayed calls the hooks for a record.
 func (h ArchiveReplayHooks) replayed(r Record) {
+	if h.Xid != nil && r.XLog != nil && r.XLog.Header.XID != 0 {
+		h.Xid(storage.TransactionID(r.XLog.Header.XID))
+	}
 	finishesPrepared := false
 	if r.XLog != nil && r.XLog.Header.Rmid == RmgrXact {
 		switch r.XLog.Header.Info & xlogXactOpMask {
@@ -533,83 +411,6 @@ func (h ArchiveReplayHooks) replayed(r Record) {
 	if finishesPrepared && h.PreparedFinish != nil {
 		h.PreparedFinish(xid)
 	}
-}
-
-// RecoveryStop is the recovery target: recovery_target_lsn (Set when that
-// setting is non-empty), recovery_target_xid (XidSet), and
-// recovery_target_inclusive. At most one target is set (the
-// "multiple recovery targets specified" check).
-type RecoveryStop struct {
-	Set       bool
-	LSN       uint64 // PG LSN (0-based)
-	XidSet    bool
-	Xid       uint32
-	NameSet   bool   // recovery_target_name
-	Name      string // a restore point (pg_create_restore_point)
-	TimeSet   bool   // recovery_target_time
-	Time      int64  // TimestampTz: microseconds since 2000-01-01
-	Immediate bool   // recovery_target = 'immediate'
-	Inclusive bool
-}
-
-// StopKind is which recovery target stopped recovery.
-type StopKind int
-
-const (
-	StopAtLSN StopKind = iota + 1
-	StopAtXid
-	StopAtTime
-	StopAtName
-	StopAtImmediate
-)
-
-// StopReason is getRecoveryStopReason's text, which the promotion writes
-// as the new timeline history's reason: "before|after LSN X/X\n" (the
-// trailing newline is upstream's) when an LSN target stopped recovery,
-// "no recovery target specified" otherwise.
-func (r ArchiveRecoveryResult) StopReason() string {
-	if !r.ReachedTarget {
-		return "no recovery target specified"
-	}
-	when := "before"
-	if r.StopAfter {
-		when = "after"
-	}
-	switch r.StopKind {
-	case StopAtXid:
-		return fmt.Sprintf("%s transaction %d", when, r.StopXid)
-	case StopAtTime:
-		return fmt.Sprintf("%s %s", when, pgTimestampTzString(r.StopXactTime))
-	case StopAtName:
-		return fmt.Sprintf("at restore point \"%s\"", r.StopName)
-	case StopAtImmediate:
-		return "reached consistency"
-	}
-	return fmt.Sprintf("%s LSN %X/%X\n", when, uint32(r.StopLSN>>32), uint32(r.StopLSN))
-}
-
-// StopMessage is the LOG line recoveryStopsBefore/After writes when the
-// target is reached: "recovery stopping before|after WAL location (LSN)
-// "X/X"", or "recovery stopping before|after commit|abort of transaction N,
-// time T" (T as timestamptz_to_str in the server's zone).
-func (r ArchiveRecoveryResult) StopMessage() string {
-	when := "before"
-	if r.StopAfter {
-		when = "after"
-	}
-	switch r.StopKind {
-	case StopAtXid, StopAtTime:
-		what := "abort"
-		if r.StopIsCommit {
-			what = "commit"
-		}
-		return fmt.Sprintf("recovery stopping %s %s of transaction %d, time %s", when, what, r.StopXid, pgTimestampTzString(r.StopXactTime))
-	case StopAtName:
-		return fmt.Sprintf("recovery stopping at restore point \"%s\", time %s", r.StopName, pgTimestampTzString(r.StopXactTime))
-	case StopAtImmediate:
-		return "recovery stopping after reaching consistency"
-	}
-	return fmt.Sprintf("recovery stopping %s WAL location (LSN) \"%X/%X\"", when, uint32(r.StopLSN>>32), uint32(r.StopLSN))
 }
 
 // highestLocalSegment returns the highest segment number found in walDir
@@ -657,95 +458,4 @@ func ReadSegmentRecords(walDir string, segNo uint64, segmentSize int64) ([]Recor
 	}
 	baseOffset := segNo * uint64(segmentSize)
 	return readAllPageAware(stream, segmentSize, baseOffset)
-}
-
-// pgTimestampTzString is timestamptz_to_str for a TimestampTz (microseconds
-// since 2000-01-01) in the server's local zone.
-func pgTimestampTzString(ts int64) string {
-	const pgEpochUnixMicros = 946684800 * 1000000
-	return time.UnixMicro(ts + pgEpochUnixMicros).Format("2006-01-02 15:04:05.999999-07")
-}
-
-// StopEval is one record's recovery-target verdict: which target it reaches,
-// whether recovery stops after applying it (else before), and what
-// StopMessage / StopReason report.
-type StopEval struct {
-	Kind     StopKind
-	After    bool
-	LSN      uint64 // the record's PG ReadRecPtr (LSN targets)
-	Xid      uint32
-	IsCommit bool
-	Time     int64 // xact_time, or the restore point's time
-	Name     string
-}
-
-func (ev StopEval) fill(res *ArchiveRecoveryResult) {
-	res.StopKind = ev.Kind
-	switch ev.Kind {
-	case StopAtLSN:
-		res.StopLSN = ev.LSN
-	case StopAtXid, StopAtTime:
-		res.StopXid, res.StopIsCommit, res.StopXactTime = ev.Xid, ev.IsCommit, ev.Time
-	case StopAtName:
-		res.StopName, res.StopXactTime = ev.Name, ev.Time
-	}
-}
-
-// Result is the ArchiveRecoveryResult view of a reached target, for its
-// StopMessage and StopReason texts.
-func (ev StopEval) Result() ArchiveRecoveryResult {
-	res := ArchiveRecoveryResult{ReachedTarget: true, StopAfter: ev.After}
-	ev.fill(&res)
-	return res
-}
-
-// EvaluateRecoveryStop is recoveryStopsBefore and recoveryStopsAfter for one
-// record (xlogrecovery.c), shared by archive recovery and a standby's
-// continuous replay:
-//   - an LSN target stops at the first record whose ReadRecPtr reaches it,
-//     after it when recovery_target_inclusive, else before;
-//   - an xid target at that transaction's COMMIT or ABORT, likewise;
-//   - a time target at a transaction end: inclusive stops after one at
-//     exactly the target and before a later one, exclusive before one at or
-//     past it;
-//   - a name target after the matching XLOG_RESTORE_POINT;
-//   - 'immediate' after the record that makes recovery consistent.
-//
-// consistent reports whether recovery is consistent once r is applied.
-func EvaluateRecoveryStop(stop RecoveryStop, r Record, consistent bool) (StopEval, bool) {
-	readRecPtr := r.StartLSN - 1 // 1-based internal start -> PG ReadRecPtr
-	isXactEnd, isCommit, xactTime := false, false, int64(0)
-	if r.XLog != nil && r.XLog.Header.Rmid == RmgrXact {
-		op := r.XLog.Header.Info & xlogXactOpMask
-		if op == xlogXactCommit || op == xlogXactAbort {
-			isXactEnd, isCommit = true, op == xlogXactCommit
-			if len(r.XLog.MainData) >= 8 {
-				xactTime = int64(binary.LittleEndian.Uint64(r.XLog.MainData[:8]))
-			}
-		}
-	}
-	ev := StopEval{After: stop.Inclusive}
-	switch {
-	case stop.Set && readRecPtr >= stop.LSN:
-		ev.Kind, ev.LSN = StopAtLSN, readRecPtr
-	case stop.XidSet && isXactEnd && r.XLog.Header.XID == stop.Xid:
-		ev.Kind = StopAtXid
-	case stop.TimeSet && isXactEnd && xactTime >= stop.Time:
-		ev.Kind = StopAtTime
-		ev.After = stop.Inclusive && xactTime == stop.Time
-	case stop.NameSet:
-		name, rpTime, ok := RestorePointOf(r)
-		if !ok || name != stop.Name {
-			return ev, false
-		}
-		ev.Kind, ev.After, ev.Name, ev.Time = StopAtName, true, name, rpTime
-	case stop.Immediate && consistent:
-		ev.Kind, ev.After = StopAtImmediate, true
-	default:
-		return ev, false
-	}
-	if ev.Kind == StopAtXid || ev.Kind == StopAtTime {
-		ev.Xid, ev.IsCommit, ev.Time = r.XLog.Header.XID, isCommit, xactTime
-	}
-	return ev, true
 }

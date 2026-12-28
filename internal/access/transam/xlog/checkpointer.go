@@ -1696,9 +1696,7 @@ func (c *Checkpointer) runArchiveCleanupCommand(rp ReplayedCheckpoint) {
 // minRecoveryPoint unset nothing moves (updateMinRecoveryPoint goes false);
 // otherwise minRecoveryPoint is raised to the replay position —
 // GetCurrentReplayRecPtr, PG's lastReplayedEndRecPtr, which is replayEnd
-// (StreamReplayer.ApplyLSN) — when that is later. The timeline stays
-// pg_control's: goopg's replayer follows one timeline and tracks none, so
-// minRecoveryPointTLI (or, unset, checkPointCopy's) is the replay timeline.
+// (StreamReplayer.ApplyLSN) — when that is later.
 func raiseMinRecoveryPointToReplay(dataDir string, replayEnd uint64) error {
 	raise := func(cd *control.ControlFileData) bool {
 		return cd.MinRecoveryPoint != 0 && cd.MinRecoveryPoint < replayEnd
@@ -1711,6 +1709,8 @@ func raiseMinRecoveryPointToReplay(dataDir string, replayEnd uint64) error {
 		if !raise(cd) {
 			return
 		}
+		// The replayer moves the point before a record that changes the timeline
+		// is replayed, so what follows the point is on the same one.
 		cd.MinRecoveryPoint = replayEnd
 		if cd.MinRecoveryPointTLI == 0 {
 			cd.MinRecoveryPointTLI = cd.CheckPointCopyThisTLI

@@ -18,6 +18,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage/file"
@@ -301,8 +302,13 @@ func encodeControlFileData(buf []byte, cd *ControlFileData) {
 // Mirrors upstream update_controlfile() (src/common/controldata_utils.c:189).
 // The fn receives the current decoded state; only the fields fn explicitly
 // sets are changed — all other bytes in the buffer are preserved.
+//
+// Recovery and the checkpointer change the file at the same time; fn must not
+// come back to this package's readers.
 func UpdateControlFile(dataDir string, fn func(*ControlFileData)) error {
-	buf, err := BuildUpdatedControlImage(dataDir, fn)
+	fileLock.Lock() // ControlFileLock
+	defer fileLock.Unlock()
+	buf, err := buildUpdatedControlImage(dataDir, fn)
 	if err != nil {
 		return err
 	}
@@ -325,6 +331,14 @@ func UpdateControlFile(dataDir string, fn func(*ControlFileData)) error {
 // touches the source either — basebackup.c:352-360 sends XLOG_CONTROL_FILE
 // through plain sendFile().
 func BuildUpdatedControlImage(dataDir string, fn func(*ControlFileData)) ([]byte, error) {
+	fileLock.RLock()
+	defer fileLock.RUnlock()
+	return buildUpdatedControlImage(dataDir, fn)
+}
+
+var fileLock sync.RWMutex
+
+func buildUpdatedControlImage(dataDir string, fn func(*ControlFileData)) ([]byte, error) {
 	path := filepath.Join(dataDir, pgControlFilePath)
 	buf, err := os.ReadFile(path)
 	if err != nil {
@@ -399,7 +413,9 @@ func writeControlFileDurably(path string, buf []byte) error {
 // use this to avoid a spurious read+write cycle via UpdateControlFile.
 func ReadControlFile(dataDir string) (*ControlFileData, error) {
 	path := filepath.Join(dataDir, pgControlFilePath)
+	fileLock.RLock()
 	buf, err := os.ReadFile(path)
+	fileLock.RUnlock()
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
