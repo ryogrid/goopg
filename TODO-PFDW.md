@@ -545,8 +545,14 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-133 (done) After DROP SCHEMA public CASCADE and CREATE SCHEMA public new functions, row types and constraints still had the namespace
   2200, which no longer exists: `pronamespace = 'public'::regnamespace` was false. Aggregates and operators read from the log looked for
   their schema in all databases. Test: script types/public_schema_again
-- [ ] P18-139 CREATE STATISTICS keeps its objects by schema and name for all databases together: one database shows those of another, and two
-  databases cannot have the same name
+- [x] P18-139 (done, test: script catalogstmts/statistics_databases) CREATE STATISTICS kept its objects by schema and name for all databases
+  together: one database showed those of another, and two databases could not have the same name. An existing object of the name was
+  replaced without a word, IF NOT EXISTS had no effect, and a missing table was accepted. After ALTER SCHEMA public RENAME in one database
+  the next start put its tables, indexes, types and functions back into public
+- [ ] P17-220 The rest of CREATE STATISTICS: the checks of the relation kind, the schema, the number of columns, duplicates, the kinds and
+  types without a btree operator class; aggregates and subqueries in an expression; the tag of a statement without a name and the name
+  PostgreSQL chooses; `(LIKE t INCLUDING STATISTICS)` copies neither columns nor kinds and writes no row, so the copy is gone after a
+  restart; `stxkeys` is empty and `stxstattarget` is -1 instead of NULL in `pg_statistic_ext`; the limits of the statistics target
 - [x] P18-134 (done) `cannot use subquery in DEFAULT expression` had 42P17 (0A000); CREATE DOMAIN did not know `CONSTRAINT name DEFAULT`, UNIQUE,
   PRIMARY KEY and REFERENCES, which DefineDomain refuses by name; CREATE TABLE took a clause after `CONSTRAINT name` that is no
   constraint (COLLATE, STORAGE, DEFERRABLE). Test: script types/domain_clauses

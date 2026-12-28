@@ -344,7 +344,7 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 			}
 		}
 	case "statistics":
-		if st, ok := p.d.im.LookupStatistics(name.String()); ok {
+		if st, ok := p.d.im.LookupStatistics(name.String(), p.d.dbOid); ok {
 			return &ownedObject{kind: "statistics object", name: st.Name, written: written, schema: cmpOrPublic(st.Schema), owner: st.Owner}
 		}
 	case "publication":

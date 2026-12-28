@@ -83,7 +83,7 @@ func syncStatisticExtRow(ctx *Context, obj *catalog.StatisticsObject) error {
 	// resolved it, and reload runs after the table load).
 	var attnums []int16
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && obj.TableOID != 0 && len(obj.Columns) > 0 {
-		if tbl, _, ok := im.LookupTableByOIDAllDBs(obj.TableOID); ok && tbl != nil {
+		if tbl, ok := im.LookupTableByOID(obj.TableOID, obj.DBOid); ok && tbl != nil {
 			for _, colName := range obj.Columns {
 				for i := range tbl.Columns {
 					if tbl.Columns[i].Name == colName {

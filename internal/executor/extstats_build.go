@@ -130,7 +130,7 @@ func buildAndStoreExtStatistics(ctx *Context, tbl *catalog.Table, target int, re
 		return nil
 	}
 	// fetch_statentries_for_relation: only objects on this table.
-	objects := im.StatisticsObjectsForTable(tbl.OID)
+	objects := im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx))
 	for _, obj := range objects {
 		// B-05a ledger-defer, expression statistics: an object with
 		// expression targets needs per-expression ANALYZE

@@ -2995,6 +2995,8 @@ func databaseRows(cat catalog.Catalog, pubSub *catalog.PubSub, dbName string, db
 		return im.PGSequenceRowsForDBOid(dbOid), true
 	case "pg_foreign_server":
 		return im.PGForeignServerRowsForDBOid(dbOid), true
+	case "pg_statistic_ext":
+		return im.PGStatisticExtRowsForDBOid(dbOid), true
 	case "pg_collation":
 		return im.PGCollationRowsForDBOid(dbOid), true
 	case "pg_conversion":

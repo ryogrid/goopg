@@ -5703,12 +5703,12 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			const oidPgStatExt = uint32(3381)
 			for _, lss := range likeStatisticsSources {
-				for _, srcStat := range im.AllStatistics() {
+				for _, srcStat := range im.AllStatistics(ctxSeqDBOid(o.ctx)) {
 					if srcStat.TableOID != lss.src.OID {
 						continue
 					}
 					newName := deriveStatisticsName(srcStat.Name, lss.src.Name, tbl.Name)
-					newStat := im.RegisterStatistics(srcStat.Schema, newName, tbl.OID)
+					newStat := im.RegisterStatistics(srcStat.Schema, newName, tbl.OID, srcStat.DBOid)
 					newStat.Owner = o.currentDDLOwnerOID()
 					// Copy any existing comment for this statistics object.
 					if desc, ok := im.GetComment(oidPgStatExt, srcStat.OID, 0, commentDBOid(o.ctx)); ok && desc != "" {
@@ -8093,7 +8093,7 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 		}
 	}
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		for _, st := range im.StatisticsObjectsForTable(relOID) {
+		for _, st := range im.StatisticsObjectsForTable(relOID, ctxSeqDBOid(o.ctx)) {
 			if err := dropStatisticsObject(o.ctx, im, st); err != nil {
 				return err
 			}
@@ -20962,10 +20962,10 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				// RecordKindDropStatistics(96) replacement). A real PG standby
 				// replays the heap delete.
 				var droppedOID uint32
-				if obj, ok := im.LookupStatistics(schema + "." + name.Name); ok {
+				if obj, ok := im.LookupStatistics(schema+"."+name.Name, ctxSeqDBOid(o.ctx)); ok {
 					droppedOID = obj.OID
 				}
-				if im.DropStatistics(name.Name, schema) {
+				if im.DropStatistics(name.Name, schema, ctxSeqDBOid(o.ctx)) {
 					if droppedOID != 0 && catalogHeapSyncAvailable(o.ctx) {
 						if err := o.ctx.MaterializeWriterXID(); err == nil {
 							stampStatisticExtRows(o.ctx, droppedOID, o.ctx.Tx.XID)
@@ -23105,7 +23105,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q does not exist", s.SubName, tbl.Name)}
 	case "statistics":
-		stat, ok := im.LookupStatistics(s.ObjName.String())
+		stat, ok := im.LookupStatistics(s.ObjName.String(), ctxSeqDBOid(o.ctx))
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("statistics object %q does not exist", s.ObjName.String())}
@@ -23121,27 +23121,27 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	if !ok {
 		return nil
 	}
-	// Resolve the table that this statistics object refers to.
-	var tableOID uint32
-	if s.FromTable.Name != "" {
-		tbl, ok := o.lookupTableWithSearch(s.FromTable)
-		if ok {
-			tableOID = tbl.OID
-			for _, c := range s.Columns {
-				if !hasColumnNamed(tbl.Columns, c) && !isSystemColumn(c) {
-					return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
-				}
-			}
-		}
-		if slices.ContainsFunc(s.Columns, isSystemColumn) {
-			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}
-		}
+	tbl, ok := o.lookupTableWithSearch(s.FromTable)
+	if !ok {
+		return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", s.FromTable.String())}
 	}
 	schema := s.Name.Schema
 	if schema == "" {
-		schema = currentWritableSchema(o.ctx)
-		if schema == "" {
-			schema = "public"
+		schema = cmp.Or(currentWritableSchema(o.ctx), "public")
+	}
+	if im.StatisticsExists(schema, s.Name.Name, ctxSeqDBOid(o.ctx)) {
+		if s.IfNotExists {
+			o.ctx.AddNoticeFields("42710", fmt.Sprintf("statistics object \"%s\" already exists, skipping", s.Name.Name), "", "")
+			return nil
+		}
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists", s.Name.Name)}
+	}
+	for _, c := range s.Columns {
+		if isSystemColumn(c) {
+			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}
+		}
+		if !hasColumnNamed(tbl.Columns, c) {
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
 		}
 	}
 	// Deparse any expression targets to their final SQL form. defaultExprToSQL
@@ -23151,16 +23151,14 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	// expression element. DU-002 slice 316.
 	var exprs []string
 	for _, e := range s.Exprs {
-		if tbl, ok := o.lookupTableWithSearch(s.FromTable); ok {
-			var err error
-			if e, err = bindKeyOperators(o.ctx, e, tbl.Name, tbl.Columns, "a statistics expression", ""); err != nil {
-				return err
-			}
-			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
+		e, err := bindKeyOperators(o.ctx, e, tbl.Name, tbl.Columns, "a statistics expression", "")
+		if err != nil {
+			return err
 		}
+		e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
-	obj := im.RegisterStatisticsFull(schema, s.Name.Name, tableOID, s.Kinds, s.Columns, exprs, s.HasExpr)
+	obj := im.RegisterStatisticsFull(schema, s.Name.Name, tbl.OID, s.Kinds, s.Columns, exprs, s.HasExpr, ctxSeqDBOid(o.ctx))
 	obj.Owner = o.currentDDLOwnerOID()
 	// B5 Bstat: CREATE STATISTICS journals a real pg_statistic_ext heap row
 	// (base/<dbOid>/3381) instead of the retired RecordKindCreateStatistics(95)
@@ -23222,13 +23220,14 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 	// RecordKindAlterStatistics{Rename,Owner,SetSchema}(97/98/99) records. The
 	// *StatisticsObject pointer is stable across the in-place mutation, so
 	// capture it once up front (its OID never changes) and re-sync afterward.
-	obj, _ := im.LookupStatistics(name)
+	db := ctxSeqDBOid(o.ctx)
+	obj, _ := im.LookupStatistics(name, db)
 	switch s.Action {
 	case "rename":
-		if obj != nil && im.StatisticsExists(obj.Schema, s.NewName) {
+		if obj != nil && im.StatisticsExists(obj.Schema, s.NewName, db) {
 			return statisticsExist(s.NewName, obj.Schema)
 		}
-		if !im.RenameStatisticsObject(name, s.NewName) {
+		if !im.RenameStatisticsObject(name, s.NewName, db) {
 			return notFound()
 		}
 		if err := o.resyncStatisticExtHeap(obj); err != nil {
@@ -23244,7 +23243,7 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 			}
 			ownerOID = oid
 		}
-		if !im.SetStatisticsOwner(name, ownerOID) {
+		if !im.SetStatisticsOwner(name, ownerOID, db) {
 			return notFound()
 		}
 		if err := o.resyncStatisticExtHeap(obj); err != nil {
@@ -23252,10 +23251,10 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		}
 		return nil
 	case "setschema":
-		if obj != nil && cmp.Or(obj.Schema, "public") != s.NewSchema && im.StatisticsExists(s.NewSchema, obj.Name) {
+		if obj != nil && cmp.Or(obj.Schema, "public") != s.NewSchema && im.StatisticsExists(s.NewSchema, obj.Name, db) {
 			return statisticsExist(obj.Name, s.NewSchema)
 		}
-		if !im.SetStatisticsSchema(name, s.NewSchema) {
+		if !im.SetStatisticsSchema(name, s.NewSchema, db) {
 			return notFound()
 		}
 		if err := o.resyncStatisticExtHeap(obj); err != nil {
@@ -23271,7 +23270,7 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		v := s.Target
 		target = &v
 	}
-	im.SetStatisticsTarget(name, target)
+	im.SetStatisticsTarget(name, target, db)
 	if err := o.resyncStatisticExtHeap(obj); err != nil {
 		return fmt.Errorf("pg_statistic_ext set statistics: %w", err)
 	}

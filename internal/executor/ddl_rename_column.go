@@ -252,7 +252,7 @@ func renameInStatistics(ctx *Context, tbl *catalog.Table, old, newName string) (
 	if !ok {
 		return nil
 	}
-	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+	for _, st := range im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx)) {
 		cols, exprs := st.Columns, st.Exprs
 		recordCatalogUndo(ctx, func() { st.Columns, st.Exprs = cols, exprs })
 		st.Columns = renameInList(cols, old, newName)
