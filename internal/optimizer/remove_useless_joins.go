@@ -108,6 +108,7 @@ func removeOneUselessLeftJoin(s *parser.SelectStmt, cat catalog.Catalog, subs ma
 			out.FromExprs = append([]parser.FromExpr(nil), s.FromExprs...)
 			item := out.FromExprs[ci]
 			item.Joins = append(append([]parser.JoinExpr(nil), it.Joins[:k]...), it.Joins[k+1:]...)
+			item.Base.BelowJoin = true
 			out.FromExprs[ci] = item
 			out.From = append(append([]parser.RangeVar(nil), s.From[:flatIdx]...), s.From[flatIdx+1:]...)
 			return &out, true

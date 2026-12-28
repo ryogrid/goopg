@@ -1,0 +1,1080 @@
+-- a key of GROUP BY means a column of FROM, a system column too, before one of the select list
+create schema gsc; set search_path=gsc;
+CREATE SCHEMA
+SET
+create table gc_t (a int, b int);
+CREATE TABLE
+insert into gc_t values (1,1),(1,2),(2,3),(2,null),(null,5),(3,6);
+INSERT 0 6
+create table gc_l (a tid);
+CREATE TABLE
+insert into gc_l select ctid from gc_t limit 3;
+INSERT 0 3
+create view gc_v as select a, b from gc_t;
+CREATE VIEW
+select 1 as ctid from gc_t group by ctid;
+ ctid 
+------
+    1
+    1
+    1
+    1
+    1
+    1
+(6 rows)
+
+select a as ctid, count(*) from gc_t group by ctid;
+ERROR:  column "gc_t.a" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select a as ctid, count(*) from gc_t group by ctid;
+               ^
+select a as ctid, count(*) from gc_t group by a, ctid order by ctid;
+ ctid | count 
+------+-------
+    1 |     1
+    1 |     1
+    2 |     1
+    2 |     1
+    3 |     1
+      |     1
+(6 rows)
+
+select a as ctid, count(*) from gc_t group by gc_t.a order by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     2
+    3 |     1
+      |     1
+(4 rows)
+
+select count(*) as ctid from gc_t group by ctid;
+ ctid 
+------
+    1
+    1
+    1
+    1
+    1
+    1
+(6 rows)
+
+select a % 2 as tableoid, count(*) from gc_t group by tableoid order by 1;
+ERROR:  column "gc_t.a" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select a % 2 as tableoid, count(*) from gc_t group by tableo...
+               ^
+select 1 as tableoid, count(*) from gc_t group by tableoid;
+ tableoid | count 
+----------+-------
+        1 |     6
+(1 row)
+
+select 1 as xmin, count(*) from gc_t group by xmin;
+ xmin | count 
+------+-------
+    1 |     6
+(1 row)
+
+select a as ctid, count(*) from gc_v group by ctid order by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     2
+    3 |     1
+      |     1
+(4 rows)
+
+select a as ctid, count(*) from (select a, b from gc_t) s group by ctid order by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     2
+    3 |     1
+      |     1
+(4 rows)
+
+select a as ctid, count(*) from (select a, b from gc_t offset 0) s group by ctid order by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     2
+    3 |     1
+      |     1
+(4 rows)
+
+with s as (select a, b from gc_t) select a as ctid, count(*) from s group by ctid order by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     2
+    3 |     1
+      |     1
+(4 rows)
+
+with s as materialized (select a, b from gc_t) select a as ctid, count(*) from s group by ctid order by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     2
+    3 |     1
+      |     1
+(4 rows)
+
+select 1 as ctid from gc_t x, gc_t y group by ctid;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select 1 as ctid from gc_t x, gc_t y group by ctid;
+                                                      ^
+select 1 as ctid from gc_t x, gc_v y group by ctid;
+ ctid 
+------
+    1
+    1
+    1
+    1
+    1
+    1
+(6 rows)
+
+select x as ctid, count(*) from generate_series(1,2) x group by ctid order by 1;
+ ctid | count 
+------+-------
+    1 |     1
+    2 |     1
+(2 rows)
+
+select x as ctid, count(*) from (values (1),(1),(2)) v(x) group by ctid order by 1;
+ ctid | count 
+------+-------
+    1 |     2
+    2 |     1
+(2 rows)
+
+select l.a, s.ctid from gc_l l left join (select 1 as ctid from gc_t group by ctid) s on s.ctid = 1;
+   a   | ctid 
+-------+------
+ (0,1) |    1
+ (0,1) |    1
+ (0,1) |    1
+ (0,1) |    1
+ (0,1) |    1
+ (0,1) |    1
+ (0,2) |    1
+ (0,2) |    1
+ (0,2) |    1
+ (0,2) |    1
+ (0,2) |    1
+ (0,2) |    1
+ (0,3) |    1
+ (0,3) |    1
+ (0,3) |    1
+ (0,3) |    1
+ (0,3) |    1
+ (0,3) |    1
+(18 rows)
+
+select distinct on (ctid) 1 as ctid from gc_t;
+ ctid 
+------
+    1
+(1 row)
+
+select a as ctid from gc_t order by ctid;
+ ctid 
+------
+    1
+    1
+    2
+    2
+    3
+     
+(6 rows)
+
+select 1 as ctid, count(*) from gc_t group by grouping sets ((ctid), ()) order by 1, 2;
+ ctid | count 
+------+-------
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     6
+(7 rows)
+
+select 1 as ctid, count(*) from gc_t group by rollup (ctid) order by 1, 2;
+ ctid | count 
+------+-------
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     6
+(7 rows)
+
+select (select a as ctid from gc_l group by ctid limit 1) from gc_t limit 1;
+ERROR:  column "gc_l.a" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select (select a as ctid from gc_l group by ctid limit 1) fr...
+                       ^
+select (select x as ctid from generate_series(1,1) x group by ctid) from gc_t;
+ ctid 
+------
+    1
+    1
+    1
+    1
+    1
+    1
+(6 rows)
+
+select generate_series(1,2) as ctid from gc_t group by ctid order by 1;
+ ctid 
+------
+    1
+    1
+    1
+    1
+    1
+    1
+    2
+    2
+    2
+    2
+    2
+    2
+(12 rows)
+
+select ctid from gc_t, (select 1 as ctid) s;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select ctid from gc_t, (select 1 as ctid) s;
+               ^
+select a as ctid, count(*) from gc_t group by ctid, a order by a, 2;
+ ctid | count 
+------+-------
+    1 |     1
+    1 |     1
+    2 |     1
+    2 |     1
+    3 |     1
+      |     1
+(6 rows)
+
+select 1 as "tableoid", b from gc_t group by b, tableoid order by b;
+ tableoid | b 
+----------+---
+        1 | 1
+        1 | 2
+        1 | 3
+        1 | 5
+        1 | 6
+        1 |  
+(6 rows)
+
+select 1 as ctid from gc_t full join gc_v using (a) group by ctid;
+ ctid 
+------
+    1
+(1 row)
+
+select 1 as ctid from (gc_t join gc_v using (a)) as j group by ctid;
+ ctid 
+------
+    1
+(1 row)
+
+-- grouping sets
+create table g (a int, b int); insert into g values (1,1),(1,2),(2,2),(3,1);
+CREATE TABLE
+INSERT 0 4
+\pset null N
+Null display is "N".
+select b as a, count(*) from g group by grouping sets ((a),()) order by 1,2;
+ERROR:  column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select b as a, count(*) from g group by grouping sets ((a),(...
+               ^
+select t.b as a, count(*) from g group by grouping sets ((a),(b)) order by 1,2;
+ERROR:  missing FROM-clause entry for table "t"
+LINE 1: select t.b as a, count(*) from g group by grouping sets ((a)...
+               ^
+select a as x, b as a, count(*) from g group by grouping sets ((a),(b)) order by 1,2,3;
+ x | a | count 
+---+---+-------
+ 1 | N |     2
+ 2 | N |     1
+ 3 | N |     1
+ N | 1 |     2
+ N | 2 |     2
+(5 rows)
+
+select a as x, b as a, count(*) from g group by rollup (a,b) order by 1,2,3;
+ x | a | count 
+---+---+-------
+ 1 | 1 |     1
+ 1 | 2 |     1
+ 1 | N |     2
+ 2 | 2 |     1
+ 2 | N |     1
+ 3 | 1 |     1
+ 3 | N |     1
+ N | N |     4
+(8 rows)
+
+select a as x, b as a, grouping(a), grouping(b), count(*) from g group by cube (a,b) order by 1,2,3,4,5;
+ x | a | grouping | grouping | count 
+---+---+----------+----------+-------
+ 1 | 1 |        0 |        0 |     1
+ 1 | 2 |        0 |        0 |     1
+ 1 | N |        0 |        1 |     2
+ 2 | 2 |        0 |        0 |     1
+ 2 | N |        0 |        1 |     1
+ 3 | 1 |        0 |        0 |     1
+ 3 | N |        0 |        1 |     1
+ N | 1 |        1 |        0 |     2
+ N | 2 |        1 |        0 |     2
+ N | N |        1 |        1 |     4
+(10 rows)
+
+select a+b as a, count(*) from g group by grouping sets ((a),()) ;
+ERROR:  column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select a+b as a, count(*) from g group by grouping sets ((a)...
+                 ^
+select a+b as s, count(*) from g group by grouping sets ((s),()) order by 1,2;
+ s | count 
+---+-------
+ 2 |     1
+ 3 |     1
+ 4 |     2
+ N |     4
+(4 rows)
+
+select a as s, count(*) from g group by grouping sets ((s),(1),(a)) order by 1,2;
+ s | count 
+---+-------
+ 1 |     2
+ 1 |     2
+ 1 |     2
+ 2 |     1
+ 2 |     1
+ 2 |     1
+ 3 |     1
+ 3 |     1
+ 3 |     1
+(9 rows)
+
+select 1 as ctid, count(*) from g group by grouping sets ((ctid), ()) order by 1,2;
+ ctid | count 
+------+-------
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     1
+    1 |     4
+(5 rows)
+
+select a as b, b as a, count(*) from g group by grouping sets ((a),(b)) order by 1,2,3;
+ b | a | count 
+---+---+-------
+ 1 | N |     2
+ 2 | N |     1
+ 3 | N |     1
+ N | 1 |     2
+ N | 2 |     2
+(5 rows)
+
+select a as b, b as a, grouping(a), count(*) from g group by grouping sets ((a),(b)) order by 1,2,3;
+ b | a | grouping | count 
+---+---+----------+-------
+ 1 | N |        0 |     2
+ 2 | N |        0 |     1
+ 3 | N |        0 |     1
+ N | 1 |        1 |     2
+ N | 2 |        1 |     2
+(5 rows)
+
+select b as a, count(*) from g group by a, b order by 1,2;
+ a | count 
+---+-------
+ 1 |     1
+ 1 |     1
+ 2 |     1
+ 2 |     1
+(4 rows)
+
+select b as a, count(*) from g group by a;
+ERROR:  column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select b as a, count(*) from g group by a;
+               ^
+select a as s, grouping(s) from g group by a;
+ERROR:  column "s" does not exist
+LINE 1: select a as s, grouping(s) from g group by a;
+                                ^
+select a as s, grouping(a) from g group by s order by 1;
+ s | grouping 
+---+----------
+ 1 |        0
+ 2 |        0
+ 3 |        0
+(3 rows)
+
+select a, grouping(b) from g group by a;
+ERROR:  arguments to GROUPING must be grouping expressions of the associated query level
+LINE 1: select a, grouping(b) from g group by a;
+                           ^
+select x.a, y.a, grouping(x.a), grouping(y.a), count(*) from g x join g y on x.b=y.b group by grouping sets ((x.a),(y.a)) order by 1,2,3;
+ a | a | grouping | grouping | count 
+---+---+----------+----------+-------
+ 1 | N |        0 |        1 |     4
+ 2 | N |        0 |        1 |     2
+ 3 | N |        0 |        1 |     2
+ N | 1 |        1 |        0 |     4
+ N | 2 |        1 |        0 |     2
+ N | 3 |        1 |        0 |     2
+(6 rows)
+
+select grouping(a), count(*) from g group by t.a order by 2;
+ERROR:  missing FROM-clause entry for table "t"
+LINE 1: select grouping(a), count(*) from g group by t.a order by 2;
+                                                     ^
+select x.a, grouping(y.a) from g x, g y group by x.a;
+ERROR:  arguments to GROUPING must be grouping expressions of the associated query level
+LINE 1: select x.a, grouping(y.a) from g x, g y group by x.a;
+                             ^
+select a+b as s, grouping(a+b), count(*) from g group by grouping sets ((s),(a+b),()) order by 1,2,3;
+ s | grouping | count 
+---+----------+-------
+ 2 |        0 |     1
+ 2 |        0 |     1
+ 3 |        0 |     1
+ 3 |        0 |     1
+ 4 |        0 |     2
+ 4 |        0 |     2
+ N |        1 |     4
+(7 rows)
+
+select a+b as s, grouping(a+b), count(*) from g group by grouping sets ((1),(s,1),()) order by 1,2,3;
+ s | grouping | count 
+---+----------+-------
+ 2 |        0 |     1
+ 2 |        0 |     1
+ 3 |        0 |     1
+ 3 |        0 |     1
+ 4 |        0 |     2
+ 4 |        0 |     2
+ N |        1 |     4
+(7 rows)
+
+select (select max(a) from g) as m, b, grouping((select max(a) from g)), count(*) from g group by grouping sets ((m),(b)) order by 1,2,3,4;
+ m | b | grouping | count 
+---+---+----------+-------
+ 3 | N |        0 |     4
+ N | 1 |        1 |     2
+ N | 2 |        1 |     2
+(3 rows)
+
+select a, grouping((select 1)) from g group by a;
+ERROR:  arguments to GROUPING must be grouping expressions of the associated query level
+LINE 1: select a, grouping((select 1)) from g group by a;
+                           ^
+select a, count(*) from g group by grouping sets (distinct (a),(1),(a)) order by 1;
+ERROR:  syntax error at or near "distinct"
+LINE 1: select a, count(*) from g group by grouping sets (distinct (...
+                                                          ^
+explain (costs off) select a, b, count(*) from g group by rollup (a, b) order by a,b;
+        QUERY PLAN         
+---------------------------
+ Sort
+   Sort Key: a, b
+   ->  MixedAggregate
+         Hash Key: a, b
+         Hash Key: a
+         Group Key: ()
+         ->  Seq Scan on g
+(7 rows)
+
+select a as x from g group by grouping sets ((x), (y));
+ERROR:  column "y" does not exist
+LINE 1: select a as x from g group by grouping sets ((x), (y));
+                                                           ^
+select random() < 2 as r, count(*) from g group by grouping sets ((r), ()) order by 1;
+ r | count 
+---+-------
+ t |     4
+ N |     4
+(2 rows)
+
+select a from g group by grouping sets ((a),(5));
+ERROR:  GROUP BY position 5 is not in select list
+LINE 1: select a from g group by grouping sets ((a),(5));
+                                                     ^
+select a as c, b as c, count(*) from g group by grouping sets ((c));
+ERROR:  GROUP BY "c" is ambiguous
+LINE 1: ... as c, b as c, count(*) from g group by grouping sets ((c));
+                                                                   ^
+select generate_series(1, a) as s, count(*) from g group by rollup (s) order by 1, 2;
+ s | count 
+---+-------
+ 1 |     4
+ 2 |     2
+ 3 |     1
+ N |     7
+(4 rows)
+
+select generate_series(1, a) as s, b, count(*) from g group by grouping sets ((generate_series(1, a)), (s, b), (g.b)) order by 1, 2, 3;
+ s | b | count 
+---+---+-------
+ 1 | 1 |     2
+ 1 | 2 |     2
+ 1 | N |     4
+ 2 | 1 |     1
+ 2 | 2 |     1
+ 2 | N |     2
+ 3 | 1 |     1
+ 3 | N |     1
+ N | 1 |     4
+ N | 2 |     3
+(10 rows)
+
+-- a system column of a relation below a JOIN needs a qualified name
+create table t (a int, b int); insert into t values (1,1),(2,2); create table u (a int, c int); insert into u values (1,1),(2,3);
+CREATE TABLE
+INSERT 0 2
+CREATE TABLE
+INSERT 0 2
+select ctid from t join u using (a);
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from t join u using (a);
+               ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select ctid from t join u on t.a = u.a;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from t join u on t.a = u.a;
+               ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select ctid from t left join (select 1 as x) s on true;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from t left join (select 1 as x) s on true;
+               ^
+DETAIL:  There is a column named "ctid" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must use a table-qualified name.
+select ctid from t cross join (select 1 as x) s;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from t cross join (select 1 as x) s;
+               ^
+DETAIL:  There is a column named "ctid" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must use a table-qualified name.
+select ctid from t, (select 1 as x) s;
+ ctid  
+-------
+ (0,1)
+ (0,2)
+(2 rows)
+
+select ctid from t, (u join (select 1 as x) s on true);
+ ctid  
+-------
+ (0,1)
+ (0,1)
+ (0,2)
+ (0,2)
+(4 rows)
+
+select ctid from (select 1 as x) t, (u join (select 1 as x) s on true);
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from (select 1 as x) t, (u join (select 1 as x) ...
+               ^
+DETAIL:  There is a column named "ctid" in table "u", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must use a table-qualified name.
+select 1 from t join u using (a) where ctid is not null;
+ERROR:  column "ctid" does not exist
+LINE 1: select 1 from t join u using (a) where ctid is not null;
+                                               ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select 1 from t join u using (a) order by ctid;
+ERROR:  column "ctid" does not exist
+LINE 1: select 1 from t join u using (a) order by ctid;
+                                                  ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select ctid from (select 1 as ctid) s, t;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select ctid from (select 1 as ctid) s, t;
+               ^
+select ctid from (select 1 as ctid) s join t on true;
+ ctid 
+------
+    1
+    1
+(2 rows)
+
+select tableoid from t join u using (a);
+ERROR:  column "tableoid" does not exist
+LINE 1: select tableoid from t join u using (a);
+               ^
+DETAIL:  There are columns named "tableoid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select t.a from t where exists (select 1 from u join (select 1 as x) s on true where ctid = '(0,1)');
+ a 
+---
+ 1
+(1 row)
+
+select t.a from t where exists (select 1 from u cross join (select 1 as x) s where ctid = '(0,1)' and c=3);
+ a 
+---
+ 1
+(1 row)
+
+select (select ctid from (select 1 as ctid) s, u limit 1) from t;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select (select ctid from (select 1 as ctid) s, u limit 1) fr...
+                       ^
+delete from t using u join (select 1 as x) s on true where ctid = '(0,1)' and u.a = t.a returning *;
+ a | b | a | c | x 
+---+---+---+---+---
+ 1 | 1 | 1 | 1 | 1
+(1 row)
+
+DELETE 1
+delete from t using (select 1 as ctid) s where ctid = 1;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: delete from t using (select 1 as ctid) s where ctid = 1;
+                                                       ^
+drop table t, u;
+DROP TABLE
+create table t (a int, b int); insert into t values (1,1),(2,2),(3,1); create table u (a int primary key, c int); insert into u values (1,1),(2,3);
+CREATE TABLE
+INSERT 0 3
+CREATE TABLE
+INSERT 0 2
+create table p (a int, b int) partition by list (a); create table p1 partition of p for values in (1); create table p2 partition of p for values in (2); insert into p values (1,1),(2,2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+create view v as select * from t;
+CREATE VIEW
+select ctid from t where a in (select c from u) order by 1;
+ ctid  
+-------
+ (0,1)
+ (0,3)
+(2 rows)
+
+select ctid from t where exists (select 1 from u where u.a = t.a) order by 1;
+ ctid  
+-------
+ (0,1)
+ (0,2)
+(2 rows)
+
+select a from t where exists (select 1 from u where u.a = t.a and ctid = '(0,1)') order by 1;
+ a 
+---
+ 1
+(1 row)
+
+select ctid, x from t, (select max(c) x from u join t y on y.a = u.a) s order by 1;
+ ctid  | x 
+-------+---
+ (0,1) | 3
+ (0,2) | 3
+ (0,3) | 3
+(3 rows)
+
+select ctid from t, (select u.a x from u join t y on y.a = u.a) s order by 1;
+ ctid  
+-------
+ (0,1)
+ (0,1)
+ (0,2)
+ (0,2)
+ (0,3)
+ (0,3)
+(6 rows)
+
+select ctid from t, (select a from u) s order by 1;
+ ctid  
+-------
+ (0,1)
+ (0,1)
+ (0,2)
+ (0,2)
+ (0,3)
+ (0,3)
+(6 rows)
+
+select ctid from (select a from u) s, t order by 1;
+ ctid  
+-------
+ (0,1)
+ (0,1)
+ (0,2)
+ (0,2)
+ (0,3)
+ (0,3)
+(6 rows)
+
+select t.a from t join u on ctid = '(0,1)';
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select t.a from t join u on ctid = '(0,1)';
+                                    ^
+select t.a from t join (select 1 x) s on ctid = '(0,1)';
+ a 
+---
+ 1
+(1 row)
+
+select t.a from t join (select 1 x) s on true join (select 1 y) r on ctid = '(0,1)';
+ERROR:  column "ctid" does not exist
+LINE 1: ...oin (select 1 x) s on true join (select 1 y) r on ctid = '(0...
+                                                             ^
+DETAIL:  There is a column named "ctid" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must use a table-qualified name.
+select t.a from t join u on t.a = u.a join (select 1 y) r on ctid = '(0,1)';
+ERROR:  column "ctid" does not exist
+LINE 1: ...from t join u on t.a = u.a join (select 1 y) r on ctid = '(0...
+                                                             ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select t.a, l.* from t join lateral (select ctid) l on true order by 1;
+ a | ctid  
+---+-------
+ 1 | (0,1)
+ 2 | (0,2)
+ 3 | (0,3)
+(3 rows)
+
+select t.a, l.* from t join u on t.a = u.a join lateral (select ctid) l on true order by 1;
+ERROR:  column "ctid" does not exist
+LINE 1: ...* from t join u on t.a = u.a join lateral (select ctid) l on...
+                                                             ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select t.a, l.* from t, lateral (select ctid) l order by 1;
+ a | ctid  
+---+-------
+ 1 | (0,1)
+ 2 | (0,2)
+ 3 | (0,3)
+(3 rows)
+
+select t.a, l.* from t join u using (a), lateral (select ctid) l order by 1;
+ERROR:  column "ctid" does not exist
+LINE 1: ...t.a, l.* from t join u using (a), lateral (select ctid) l or...
+                                                             ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select t.a, (select ctid) from t join u using (a) order by 1;
+ERROR:  column "ctid" does not exist
+LINE 1: select t.a, (select ctid) from t join u using (a) order by 1...
+                            ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select t.a, (select ctid) from t order by 1;
+ a | ctid  
+---+-------
+ 1 | (0,1)
+ 2 | (0,2)
+ 3 | (0,3)
+(3 rows)
+
+update t set b = 5 from u join (select 1 as x) s on true where ctid = '(0,1)' and u.a = t.a returning t.*;
+ a | b 
+---+---
+ 1 | 5
+(1 row)
+
+UPDATE 1
+update t set b = 6 from u where ctid = '(0,1)' and u.a = t.a returning t.*;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: update t set b = 6 from u where ctid = '(0,1)' and u.a = t.a...
+                                        ^
+update t set b = 7 from (select 1 as x) s where ctid = '(0,4)' returning t.*;
+ a | b 
+---+---
+ 1 | 7
+(1 row)
+
+UPDATE 1
+delete from t using (select 1 as x) s join u on true where ctid = '(0,2)' returning t.*;
+ a | b 
+---+---
+ 2 | 2
+(1 row)
+
+DELETE 1
+insert into u values (1,5) on conflict (a) do update set c = 9 where ctid is not null returning a, c, ctid;
+ a | c | ctid  
+---+---+-------
+ 1 | 9 | (0,3)
+(1 row)
+
+INSERT 0 1
+merge into t using (select 1 as a) s on t.a = s.a when matched and ctid is not null then update set b = 1 returning t.a, t.b;
+ERROR:  cannot use system column "ctid" in MERGE WHEN condition
+LINE 1: ...g (select 1 as a) s on t.a = s.a when matched and ctid is no...
+                                                             ^
+merge into t using (select 1 as a) s on t.a = s.a when matched then update set b = 2 returning ctid is null;
+ ?column? 
+----------
+ f
+(1 row)
+
+MERGE 1
+select tableoid::regclass, a from p order by 2;
+ tableoid | a 
+----------+---
+ p1       | 1
+ p2       | 2
+(2 rows)
+
+select tableoid::regclass, p.a from p join u using (a);
+ERROR:  column "tableoid" does not exist
+LINE 1: select tableoid::regclass, p.a from p join u using (a);
+               ^
+DETAIL:  There are columns named "tableoid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select tableoid::regclass, p.a from p left join (select a from u group by a) s on s.a = p.a order by 2;
+ERROR:  column "tableoid" does not exist
+LINE 1: select tableoid::regclass, p.a from p left join (select a fr...
+               ^
+DETAIL:  There is a column named "tableoid" in table "p", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must use a table-qualified name.
+select tableoid::regclass, p.a from p, (select a from u group by a) s where s.a = p.a order by 2;
+ tableoid | a 
+----------+---
+ p1       | 1
+ p2       | 2
+(2 rows)
+
+select ctid from t left join (select a from u group by a) s on s.a = t.a;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from t left join (select a from u group by a) s ...
+               ^
+DETAIL:  There is a column named "ctid" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must use a table-qualified name.
+select 1 as ctid, count(*) from t left join (select a from u group by a) s on s.a = t.a group by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+(1 row)
+
+select 1 as ctid, count(*) from t left join u on u.a = t.a group by ctid;
+ ctid | count 
+------+-------
+    1 |     2
+(1 row)
+
+select (select ctid from u left join (select a from t group by a) s on s.a = u.a limit 1) from t order by 1;
+ ctid  
+-------
+ (0,3)
+ (0,6)
+(2 rows)
+
+select (select ctid from u x join u y on x.a = y.a limit 1) from t order by 1;
+ ctid  
+-------
+ (0,3)
+ (0,6)
+(2 rows)
+
+select a.ctid from t a join t b on a.a = b.a order by 1;
+ ctid  
+-------
+ (0,3)
+ (0,6)
+(2 rows)
+
+select ctid from v; select 1 as ctid, count(*) from v group by ctid; select ctid from v, t;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from v;
+               ^
+ ctid | count 
+------+-------
+    1 |     2
+(1 row)
+
+ ctid  
+-------
+ (0,3)
+ (0,6)
+ (0,3)
+ (0,6)
+(4 rows)
+
+select ctid from (t join u using (a)) j; select 1 from (t join u using (a)) j, u where ctid is null;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from (t join u using (a)) j;
+               ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+ ?column? 
+----------
+(0 rows)
+
+with w as (select * from t) select ctid from w; with w as (select * from t) select ctid from w, t order by 1;
+ERROR:  column "ctid" does not exist
+LINE 1: with w as (select * from t) select ctid from w;
+                                           ^
+ ctid  
+-------
+ (0,3)
+ (0,3)
+ (0,6)
+ (0,6)
+(4 rows)
+
+select count(ctid) from t; select count(ctid) from t join u using (a); select distinct on (ctid) ctid, a from t order by ctid;
+ count 
+-------
+     2
+(1 row)
+
+ERROR:  column "ctid" does not exist
+LINE 1: select count(ctid) from t join u using (a);
+                     ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+ ctid  | a 
+-------+---
+ (0,3) | 3
+ (0,6) | 1
+(2 rows)
+
+select ctid from t union all select ctid from u order by 1; select ctid from only p; select xmin is null from t join u using (a);
+ ctid  
+-------
+ (0,2)
+ (0,3)
+ (0,3)
+ (0,6)
+(4 rows)
+
+ ctid 
+------
+(0 rows)
+
+ERROR:  column "xmin" does not exist
+LINE 1: select xmin is null from t join u using (a);
+               ^
+DETAIL:  There are columns named "xmin", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select ctid from t for update; select ctid from t join u using (a) for update;
+ ctid  
+-------
+ (0,3)
+ (0,6)
+(2 rows)
+
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from t join u using (a) for update;
+               ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+create view vw as select 1 as "ctid" from t; select * from vw;
+CREATE VIEW
+ ctid 
+------
+    1
+    1
+(2 rows)
+
+select ctid from vw, t; select ctid from vw join t on true;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select ctid from vw, t;
+               ^
+ ctid 
+------
+    1
+    1
+    1
+    1
+(4 rows)
+
+select ctid from generate_series(1,2) g; select ctid from generate_series(1,2) g, t order by 1; select ctid from (values (1)) x(ctid), t;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from generate_series(1,2) g;
+               ^
+ ctid  
+-------
+ (0,3)
+ (0,3)
+ (0,6)
+ (0,6)
+(4 rows)
+
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select ctid from (values (1)) x(ctid), t;
+               ^
+create function f() returns bigint language sql as 'select count(*) from t join u using (a) where ctid is not null';
+ERROR:  column "ctid" does not exist
+LINE 1: ...as 'select count(*) from t join u using (a) where ctid is no...
+                                                             ^
+DETAIL:  There are columns named "ctid", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+create function f2(ctid int) returns bigint language sql as 'select count(*) from t join u using (a) where ctid > 0'; select f2(1);
+CREATE FUNCTION
+ f2 
+----
+  1
+(1 row)
+
+create view vb as select b as "ctid" from t;
+CREATE VIEW
+select ctid from vw x join vw y using (ctid);
+ ctid 
+------
+    1
+    1
+    1
+    1
+(4 rows)
+
+select ctid from vb join t on true;
+ ctid 
+------
+    1
+    1
+    2
+    2
+(4 rows)
+
+select ctid from t join vb on true;
+ ctid 
+------
+    1
+    2
+    1
+    2
+(4 rows)
+
+select ctid from (select b as ctid from t) s join t on true;
+ ctid 
+------
+    1
+    1
+    2
+    2
+(4 rows)
+
+select ctid from (select b as ctid from t) s left join t on true;
+ ctid 
+------
+    1
+    1
+    2
+    2
+(4 rows)
+
+select ctid from (select b as ctid from t) s, t;
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: select ctid from (select b as ctid from t) s, t;
+               ^
+set client_min_messages = warning;
+SET
+drop schema gsc cascade;
+DROP SCHEMA

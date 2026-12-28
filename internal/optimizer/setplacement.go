@@ -42,7 +42,7 @@ func (w *aggWalker) columns(i int, cat catalog.Catalog) *resolveContext {
 	var bindings []rangeBinding
 	var schema Schema
 	for n, r := range sc.rels {
-		bindings = append(bindings, rangeBinding{table: r.Table, alias: r.Alias, offset: len(schema), sourceIdx: int16(n + 1), qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, view: r.NoSystem})
+		bindings = append(bindings, rangeBinding{table: r.Table, alias: r.Alias, offset: len(schema), sourceIdx: int16(n + 1), qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, view: r.NoSystem, belowJoin: r.BelowJoin})
 		schema = append(schema, tableSchemaWithSource(r.Table, int16(n+1))...)
 	}
 	ctx := newResolveContext(bindings, schema, DefaultPlannerSettings())

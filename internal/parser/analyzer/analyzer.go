@@ -133,6 +133,7 @@ type scopeRel struct {
 	joinAlias   bool        // a join with an alias, whose relations are hidden
 	scalar      bool        // a function that returns no row: its name means its column
 	noSystem    bool        // excluded, which has no system columns
+	belowJoin   bool        // see parser.JoinExpr.Written
 	// lateral says that a LATERAL item sees this relation, but must not read it.
 	lateral lateralBar
 }
@@ -190,6 +191,8 @@ type OuterRelation struct {
 	Scalar bool
 	// NoSystem: it has no system columns, though Table has.
 	NoSystem bool
+	// BelowJoin: see parser.JoinExpr.Written.
+	BelowJoin bool
 }
 
 // OuterScope is an opaque handle to a lexical-scope parent
@@ -205,7 +208,7 @@ type OuterScope struct{ inner *scope }
 func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope) *OuterScope {
 	rs := make([]scopeRel, len(rels))
 	for i, r := range rels {
-		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, noSystem: r.NoSystem}
+		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, noSystem: r.NoSystem, belowJoin: r.BelowJoin}
 	}
 	s := &scope{rels: rs, cat: cat}
 	if parent != nil {
@@ -2472,24 +2475,20 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	if found == nil && unknown {
 		found = &catalog.Type{}
 	}
-	if found == nil {
-		// Unqualified system column: ambiguous if more than one relation of
-		// this level has it. M0100-0005y, M0097-0038.
-		if t, is := catalog.SystemColumnType(x.Column); is {
-			var match *scopeRel
-			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly || !scopeRelIsRelation(ctx.rels[i]) {
-					continue
-				}
-				if match != nil {
-					return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
-				}
-				match = &ctx.rels[i]
+	// Unqualified system column: ambiguous if more than one relation of
+	// this level has it. M0100-0005y, M0097-0038.
+	if t, is := catalog.SystemColumnType(x.Column); is {
+		for _, rel := range ctx.rels {
+			if rel.qualifiedOnly || rel.belowJoin || !scopeRelIsRelation(rel) {
+				continue
 			}
-			if match != nil {
-				return t, true, nil
+			if found != nil {
+				return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
 			}
+			found = &t
 		}
+	}
+	if found == nil {
 		return catalog.Type{}, false, nil
 	}
 	return *found, true, nil
@@ -3048,6 +3047,9 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 					return nil, err
 				}
 			}
+			for i := range rels[first:] {
+				rels[first+i].belowJoin = rels[first+i].belowJoin || j.Written()
+			}
 		}
 		if err := checkNameSpace(rels[:first], rels[first:]); err != nil {
 			return nil, err
@@ -3083,7 +3085,7 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	}
 	out := make([]OuterRelation, len(rels))
 	for i, r := range rels {
-		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar, NoSystem: r.noSystem}
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar, NoSystem: r.noSystem, BelowJoin: r.belowJoin}
 	}
 	return out, nil
 }
