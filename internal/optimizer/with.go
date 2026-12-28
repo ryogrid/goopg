@@ -342,9 +342,12 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 			refsBefore[e] = e.refs
 		}
 		body, err := planSelectWithSettings(cte.Query, cat, ps, scope)
+		unplannable := false
 		if err != nil {
-			restore()
-			return nil, nil, err
+			if body, unplannable = cteBodyToInline(owner, cte, err, refsBefore, cat, ps, scope); !unplannable {
+				restore()
+				return nil, nil, err
+			}
 		}
 		schema := body.Output()
 		if schema, err = renameCTEColumns(cte, schema); err != nil {
@@ -388,7 +391,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 		for k, v := range cur {
 			entry.declScope[k] = v
 		}
-		entry.eachRef = entry.inlineEligible && eachReferenceInlineGate(owner, cte, body, entry.volatile)
+		entry.eachRef = unplannable || entry.inlineEligible && eachReferenceInlineGate(owner, cte, body, entry.volatile)
 		// M0146-0065: counted before the later siblings are planned, so that
 		// their bodies already inline their reference to this CTE — PG's
 		// inline_cte runs on the whole WITH list before any body is planned.
@@ -396,6 +399,32 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 		cur[cte.Name] = entry
 	}
 	return restore, dmlPlans, nil
+}
+
+// cteBodyToInline is the plan of a WITH query of which a constant cannot be computed, for
+// its columns only. PostgreSQL does not plan a query that nobody reads, and one that it
+// inlines is planned as a subquery where it is read, without the outputs that are not. It
+// fails if PostgreSQL plans the query by itself, which reports err.
+func cteBodyToInline(owner parser.Stmt, cte *parser.CommonTableExpr, err error, refs map[*plannedCTE]int, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, bool) {
+	if pe, ok := err.(*PlanError); !ok || !strings.HasPrefix(pe.Code, "22") {
+		return nil, false
+	}
+	n := countCTEReferences(owner, cte.Name)
+	if n > 0 && (cte.Materialized == "materialized" || n > 1 && cte.Materialized != "not materialized" || selectTreeHasLocking(cte.Query)) {
+		return nil, false
+	}
+	for e, before := range refs {
+		e.refs = before // the plan that failed read nothing
+	}
+	st := mustPlanState(cat)
+	saved := st.analysisOnly
+	st.analysisOnly = true
+	body, failed := planSelectWithSettings(cte.Query, cat, ps, scope)
+	st.analysisOnly = saved
+	if failed != nil || n > 0 && (planHasVolatileExpr(body, cat) || ReadsWorkTable(body) || planHasOuterRef(body)) {
+		return nil, false
+	}
+	return body, true
 }
 
 // planRecursiveCTE plans a query that refers to itself as a RecursiveUnion.
