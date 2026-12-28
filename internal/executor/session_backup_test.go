@@ -51,7 +51,7 @@ func TestSessionBackupState(t *testing.T) {
 // (build_backup_content).
 func TestBuildBackupLabel(t *testing.T) {
 	ts := time.Date(2026, 11, 24, 13, 37, 13, 0, time.UTC)
-	got := string(BuildBackupLabel("x", 0x39000028, 0x39000080, 1, 16<<20, ts))
+	got := string(BuildBackupLabel("x", 0x39000028, 0x39000080, 1, 16<<20, ts, false))
 	want := "START WAL LOCATION: 0/39000028 (file 000000010000000000000039)\n" +
 		"CHECKPOINT LOCATION: 0/39000080\n" +
 		"BACKUP METHOD: streamed\n" +

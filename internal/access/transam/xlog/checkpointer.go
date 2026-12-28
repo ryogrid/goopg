@@ -1766,24 +1766,7 @@ func adoptRestartPointPrior(dataDir string, rp ReplayedCheckpoint, haveRP, shutd
 		if !(cd.CheckPointCopyRedo < f.RedoLSN0) {
 			return
 		}
-		cd.CheckPoint = rp.StartLSN - 1
-		cd.CheckPointCopyRedo = f.RedoLSN0
-		cd.CheckPointCopyThisTLI = f.ThisTLI
-		cd.CheckPointCopyPrevTLI = f.PrevTLI
-		cd.CheckPointCopyFullPageWrites = f.FullPageWrites
-		cd.CheckPointCopyWalLevel = f.WalLevel
-		cd.CheckPointCopyNextXid = f.NextXid
-		cd.CheckPointCopyNextOid = f.NextOid
-		cd.CheckPointCopyNextMulti = f.NextMulti
-		cd.CheckPointCopyNextMultiOffset = f.NextMultiOffset
-		cd.CheckPointCopyOldestXid = f.OldestXid
-		cd.CheckPointCopyOldestXidDB = f.OldestXidDB
-		cd.CheckPointCopyOldestMulti = f.OldestMulti
-		cd.CheckPointCopyOldestMultiDB = f.OldestMultiDB
-		cd.CheckPointCopyTime = rp.Time
-		cd.CheckPointCopyOldestCommitTsXid = f.OldestCommitTsXid
-		cd.CheckPointCopyNewestCommitTsXid = f.NewestCommitTsXid
-		cd.CheckPointCopyOldestActiveXid = f.OldestActiveXid
+		rp.setCheckPoint(cd)
 		if cd.State == control.DBStateInArchiveRecovery {
 			if cd.MinRecoveryPoint < rp.EndLSN {
 				cd.MinRecoveryPoint = rp.EndLSN
@@ -1795,6 +1778,30 @@ func adoptRestartPointPrior(dataDir string, rp ReplayedCheckpoint, haveRP, shutd
 		}
 	})
 	return err == nil, priorRedo, err
+}
+
+// setCheckPoint makes the checkpoint pg_control's checkPoint and
+// checkPointCopy.
+func (rp ReplayedCheckpoint) setCheckPoint(cd *control.ControlFileData) {
+	f := rp.Fields
+	cd.CheckPoint = rp.StartLSN - 1
+	cd.CheckPointCopyRedo = f.RedoLSN0
+	cd.CheckPointCopyThisTLI = f.ThisTLI
+	cd.CheckPointCopyPrevTLI = f.PrevTLI
+	cd.CheckPointCopyFullPageWrites = f.FullPageWrites
+	cd.CheckPointCopyWalLevel = f.WalLevel
+	cd.CheckPointCopyNextXid = f.NextXid
+	cd.CheckPointCopyNextOid = f.NextOid
+	cd.CheckPointCopyNextMulti = f.NextMulti
+	cd.CheckPointCopyNextMultiOffset = f.NextMultiOffset
+	cd.CheckPointCopyOldestXid = f.OldestXid
+	cd.CheckPointCopyOldestXidDB = f.OldestXidDB
+	cd.CheckPointCopyOldestMulti = f.OldestMulti
+	cd.CheckPointCopyOldestMultiDB = f.OldestMultiDB
+	cd.CheckPointCopyTime = rp.Time
+	cd.CheckPointCopyOldestCommitTsXid = f.OldestCommitTsXid
+	cd.CheckPointCopyNewestCommitTsXid = f.NewestCommitTsXid
+	cd.CheckPointCopyOldestActiveXid = f.OldestActiveXid
 }
 
 // flushDirty drains the buffer pool's dirty set, using the paced

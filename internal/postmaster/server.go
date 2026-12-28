@@ -698,6 +698,13 @@ func New(cfg Config) *Server {
 			WALSegmentSize: cfg.WALSegmentSize,
 			Checkpointer:   cfg.Checkpointer,
 			IsStandby:      func() bool { return s.cfg.IsStandby != nil && s.cfg.IsStandby() },
+			ReplayLSN: func() uint64 {
+				if s.cfg.RecoveryLSNs == nil {
+					return 0
+				}
+				_, replay := s.cfg.RecoveryLSNs()
+				return replay
+			},
 		}, s.writeQueryError),
 	)
 	s.AddRecoveredPrepared(cfg.RecoveredPrepared)

@@ -42,6 +42,9 @@ type Runtime struct {
 	// (pg_twophase files and PREPARE records after redo), still waiting for
 	// COMMIT PREPARED or ROLLBACK PREPARED. M0149-0015a.
 	RecoveredPrepared []RecoveredPrepared
+	// RedoEnd is where the redo of this start ended, 0 if pg_wal did not have
+	// the segment of the redo point.
+	RedoEnd uint64
 
 	skippedPages map[skippedPage]storage.LSN // see RefreshCatalogAfterReplay
 	timeZone     string                      // of partition bounds, see catalogLoader
@@ -520,7 +523,33 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		startStandby, _ = IsStandby(abs)
 		startRecovery, _ = IsRecovery(abs)
 	}
-	recov, err := beginRecovery(abs, startStandby || startRecovery)
+	// With recovery.signal, RunArchiveRecoveryWith begins at the label.
+	adopted, labelLeft := false, false
+	if abs != "" {
+		label, ok, err := xlog.ReadBackupLabel(abs)
+		if err == nil && ok {
+			err = label.CheckControl(abs)
+		}
+		labelLeft = ok && startRecovery && !startStandby
+		if err == nil && ok && !labelLeft {
+			slog.Default().Info(label.StartingBackupRecoveryMessage())
+			adopted, err = label.Adopt(abs, startStandby)
+			if walDir := filepath.Join(abs, "pg_wal"); err == nil && !adopted && xlog.HasSegments(walDir) {
+				if xlog.HasSegmentOf(walDir, label.StartLSN) {
+					// The checkpoint record itself comes from the primary.
+					err, adopted = label.AdoptLocation(abs), true
+				} else {
+					err = &xlog.RecoveryFatalError{Msg: fmt.Sprintf("could not locate required checkpoint record at %X/%X", uint32(label.CheckpointLSN>>32), uint32(label.CheckpointLSN)),
+						Hint: "goopg does not fetch WAL in front of the segments in pg_wal. Add the missing segments or empty the directory."}
+				}
+			}
+		}
+		if err != nil {
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: %w", err)
+		}
+	}
+	recov, err := beginRecovery(abs, startStandby || startRecovery || adopted)
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: stamp pg_control DB_IN_CRASH_RECOVERY: %w", err)
@@ -593,14 +622,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: reset unlogged relations (cleanup): %w", err)
 		}
 	}
-	// M0149-0017a: crash recovery that ends inside a record whose
-	// continuation never reached disk writes XLOG_OVERWRITE_CONTRECORD where
-	// the continuation should have begun, and WAL continues from there
-	// (xlog.c StartupXLOG: EndOfLog = missingContrecPtr,
-	// CreateOverwriteContrecordRecord). Not under archive recovery or as a
-	// standby (xlogrecovery.c). Written before replay: replay stops at the
-	// incomplete record either way, and the segment run stays contiguous for
-	// the reader and the WAL writer's resume scan.
+	// PostgreSQL's WAL ends at the first missing segment behind the redo point.
 	//
 	// A standby's local WAL ends at a missing segment the same way: it
 	// replays up to the hole and streams the rest from the primary, whose WAL
@@ -615,30 +637,106 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			slog.Default().Info("WAL ends at a missing segment after the redo point; removed the segments past it", "removed", removed)
 		}
 	}
-	// The end-of-WAL message is xlogreader.c's error for the WAL as it was
-	// read during replay — before any overwrite record repairs the stream
-	// (StartupXLOG writes it only after recovery ends). Compute it first.
-	endOfWALMsg := ""
-	if abs != "" && recov.crashRecovery {
-		endOfWALMsg = xlog.PGEndOfWALMessage(filepath.Join(abs, "pg_wal"), 0)
+	// The commit log and the state of transactions are ready before redo, which
+	// moves them on record by record (StartupCLOG, StartupReplicationOrigin and
+	// restoreTwoPhaseData in StartupXLOG).
+	txnMgr := transam.NewManager()
+	txnMgr.SetTwoPhaseDir(filepath.Join(abs, transam.TwoPhaseDirName))
+	// Open the commit log (pg_xact). Created by bootstrapCLog during initdb;
+	// upgraded on old clusters by InitializeAsCommitted.
+	clogPath := filepath.Join(abs, "global", "pg_xact")
+	clog, err := transam.OpenCLog(clogPath)
+	if err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: open clog: %w", err)
 	}
-	if abs != "" && recov.crashRecovery && !startStandby && !startRecovery {
-		walDir := filepath.Join(abs, "pg_wal")
-		if mc, ok, ferr := xlog.FindMissingContrecord(walDir, opts.WALSegmentSize, recov.redoLSN); ferr != nil {
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: find missing contrecord: %w", ferr)
-		} else if ok {
-			if _, werr := xlog.WriteOverwriteContrecord(walDir, opts.WALSegmentSize, mc, xlog.TimestampTzNow()); werr != nil {
-				_ = mgr.Close()
-				return nil, fmt.Errorf("goopg: write overwrite contrecord: %w", werr)
+	// M0117-0006 Part B follow-up: size the live CLOG SLRU buffer pool from
+	// the transaction_buffers GUC before EnablePGSLRUMirror creates it. 0 (the
+	// boot default) keeps the auto-tuned 16-page floor; a non-zero override is
+	// honoured (clamped in EffectiveCLOGBuffers). Must precede the mirror call —
+	// SetCLOGBuffers is a no-op once the pool exists.
+	clog.SetCLOGBuffers(opts.TransactionBuffers)
+	// M0106-0010 batched-44: wire the PG-canonical pg_xact/ SLRU mirror so
+	// every commit/abort updates the SLRU segment that the basebackup-shipped
+	// standby reads via SimpleLruReadPage_ReadOnly. Since M0117-0006 Part C the
+	// pool created here IS the CLOG store (no flat-file backfill round-trip);
+	// it lazily faults pages in directly from the on-disk SLRU segments.
+	if err := clog.EnablePGSLRUMirror(filepath.Join(abs, "pg_xact")); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: enable pg_xact slru mirror: %w", err)
+	}
+	clog.StartAt(recov.oldestXid)
+	// fsync=off (test harnesses only): skip the CLOG store's per-segment
+	// fsyncs. See ci/design/test-gate-speedups/02.
+	if opts.FsyncDisabled {
+		clog.SetFsyncDisabled(true)
+	}
+	clogWasEmpty := clog.IsEmpty()
+	if err := txnMgr.StartupReplicationOrigin(abs); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", err)
+	}
+	twoPhase, err := readTwoPhaseFiles(abs)
+	if err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: restore prepared transactions: %w", err)
+	}
+	xacts := &xactRedo{clog: clog, txnMgr: txnMgr, twoPhase: twoPhase}
+	walDir := filepath.Join(abs, "pg_wal")
+	redoOpts := xlog.RedoOptions{RedoLSN: recov.redoLSN, Interrupted: opts.Interrupted}
+	if abs != "" && !startStandby && !startRecovery {
+		redoOpts.CheckpointLSN = recov.checkpointLSN
+	}
+	backupEnded := false
+	redoOpts.Record = func(rec xlog.Record) error {
+		if !recov.crashRecovery && recov.checkpointLSN != 0 && rec.StartLSN > recov.checkpointLSN+1 {
+			// pg_control says that the server was shut down, but WAL follows
+			// the checkpoint.
+			slog.Default().Warn("WAL follows the shutdown checkpoint; recovering", "lsn", rec.StartLSN)
+			recov.crashRecovery, inRecovery = true, true
+			if err := storage.ResetUnloggedRelations(abs, storage.UnloggedRelationCleanup); err != nil {
+				return err
 			}
-			slog.Default().Info(fmt.Sprintf("wrote XLOG_OVERWRITE_CONTRECORD at %X/%X for the missing continuation of the record at %X/%X",
-				uint32(mc.MissingContrecPtr>>32), uint32(mc.MissingContrecPtr), uint32(mc.AbortedRecPtr>>32), uint32(mc.AbortedRecPtr)))
 		}
+		backupEnded = backupEnded || xlog.IsBackupEnd(rec, recov.backupStart)
+		return xacts.record(rec)
 	}
-	if _, err := xlog.ReplayFromDirWithMgrAtInterruptible(mgr, filepath.Join(abs, "pg_wal"), 0, recov.redoLSN, opts.Interrupted); err != nil {
+	redo, err := xlog.Redo(mgr, walDir, redoOpts)
+	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: wal replay: %w", err)
+	}
+	if redo.EarlyEnd != nil {
+		// PostgreSQL does not look behind the end. After a crash of the system
+		// it can be WAL that was never flushed as a whole.
+		slog.Default().Warn("a complete WAL record stands behind the end of the WAL; it is not replayed", "detail", redo.EarlyEnd)
+	}
+	if recov.backupStart != 0 {
+		if err := xlog.CheckBackup(abs, redo.EndLSN, backupEnded, !startStandby && !startRecovery); err != nil {
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: %w", err)
+		}
+	}
+	redoEnd := redo.EndLSN // 0 if nothing was read
+	if redo.EndLSN == 0 && recov.redoLSN != 0 && redo.SegmentSize != 0 && !labelLeft && (startStandby || startRecovery) {
+		// The segment of the redo point is to come; that later ones are there
+		// does not move the start.
+		redo.EndLSN = recov.redoLSN - recov.redoLSN%uint64(redo.SegmentSize)
+	}
+	if opts.WALSegmentSize != 0 && opts.WALSegmentSize != redo.SegmentSize {
+		redo.EndLSN = 0 // a bootstrap segment of another size; the writer skips it
+	}
+	// Not under archive recovery or as a standby (xlogrecovery.c).
+	if redo.HasMissing && recov.crashRecovery && !startStandby && !startRecovery {
+		mc := redo.Missing
+		end, err := xlog.WriteOverwriteContrecord(walDir, redo.SegmentSize, mc, xlog.TimestampTzNow())
+		if err != nil {
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: write overwrite contrecord: %w", err)
+		}
+		redo.EndLSN, redo.LastRecPtr = (end+7)&^7, mc.OverwriteRecPtr(redo.SegmentSize)
+		slog.Default().Info(fmt.Sprintf("wrote XLOG_OVERWRITE_CONTRECORD at %X/%X for the missing continuation of the record at %X/%X",
+			uint32(mc.MissingContrecPtr>>32), uint32(mc.MissingContrecPtr), uint32(mc.AbortedRecPtr>>32), uint32(mc.AbortedRecPtr)))
 	}
 	// A directory of PostgreSQL has no features; there redo knows all multis.
 	features := readGoopgFeatures(abs)
@@ -649,8 +747,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// M0149-0076: crash recovery ends where the WAL stops decoding, and
 	// PostgreSQL logs xlogreader.c's reason at LOG ("invalid record length at
 	// 0/...: expected at least 24, got 0" for an ordinary zero tail).
-	if recov.crashRecovery && endOfWALMsg != "" {
-		slog.Default().Info(endOfWALMsg)
+	if recov.crashRecovery && redo.EndMessage != "" {
+		slog.Default().Info(redo.EndMessage)
 	}
 	// A standby keeps replaying; PG runs the init pass when recovery ends
 	// (promotion), which this startup path does not reach.
@@ -757,6 +855,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		PageHeaders: true,
 		SystemID:    systemID,
 		TimelineID:  tli,
+		EndOfLog:    redo.EndLSN,
+		LastRecPtr:  redo.LastRecPtr,
 		// M0107-0005: closure-captures walProcNum (int32) as the FALLBACK
 		// slot for unregistered callers. Probe-audit fix 2026-08-26: the
 		// primary attribution is the CALLING goroutine's own slot — the
@@ -1445,8 +1545,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		return int64(n), true
 	})
-	txnMgr := transam.NewManager()
-	txnMgr.SetTwoPhaseDir(filepath.Join(abs, transam.TwoPhaseDirName))
 	var recoveredPrepared []RecoveredPrepared
 	// M0130-S11.5d-3c: b-tree page deletion's recycle horizon. `next` is
 	// upstream's ReadNextFullTransactionId (stamped into the deleted page as
@@ -1465,34 +1563,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// buffer. Errors propagate back through Commit / Rollback so
 	// a WAL-append failure stops the txn from finishing. See
 	// docs/design/0008-0001-logical-decoding-pipeline.md.
-	// Open the commit log (pg_xact). Created by bootstrapCLog during initdb;
-	// upgraded on old clusters by InitializeAsCommitted.
-	clogPath := filepath.Join(abs, "global", "pg_xact")
-	clog, err := transam.OpenCLog(clogPath)
-	if err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: open clog: %w", err)
-	}
-	// M0117-0006 Part B follow-up: size the live CLOG SLRU buffer pool from
-	// the transaction_buffers GUC before EnablePGSLRUMirror creates it. 0 (the
-	// boot default) keeps the auto-tuned 16-page floor; a non-zero override is
-	// honoured (clamped in EffectiveCLOGBuffers). Must precede the mirror call —
-	// SetCLOGBuffers is a no-op once the pool exists.
-	clog.SetCLOGBuffers(opts.TransactionBuffers)
-	// M0106-0010 batched-44: wire the PG-canonical pg_xact/ SLRU mirror so
-	// every commit/abort updates the SLRU segment that the basebackup-shipped
-	// standby reads via SimpleLruReadPage_ReadOnly. Since M0117-0006 Part C the
-	// pool created here IS the CLOG store (no flat-file backfill round-trip);
-	// it lazily faults pages in directly from the on-disk SLRU segments.
-	if err := clog.EnablePGSLRUMirror(filepath.Join(abs, "pg_xact")); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: enable pg_xact slru mirror: %w", err)
-	}
-	clog.StartAt(recov.oldestXid)
 	// M0117-0007 Part B: wire the CLOG SLRU buffer pool's async-commit write
 	// barrier (M0117-0007 Part A, previously never connected to a live WAL
 	// writer) to walWriter.FlushUpTo. From here on, any dirty CLOG page
@@ -1514,12 +1584,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// sum(pgbench_history.delta).
 	txnMgr.SetCLog(clog)
 	cat.SetOldestXmin(txnMgr.OldestXmin)
-	// fsync=off (test harnesses only): skip the CLOG store's per-segment
-	// fsyncs; write-through and ordering (including the FlushWAL barrier
-	// above) are unchanged. See ci/design/test-gate-speedups/02.
-	if opts.FsyncDisabled {
-		clog.SetFsyncDisabled(true)
-	}
 	// M0117-0003: wire the persistent pg_subtrans SLRU so subtransaction
 	// parentage survives a restart (gap G5 read path). EnablePersistence opens
 	// the bootstrapped pg_subtrans/ directory (created by initdb) for write-through
@@ -1835,11 +1899,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// nextOid in its WAL tail than in its control file. Without this the
 		// OIDs of catalog rows PG created after its last checkpoint would be
 		// handed out again to new objects.
-		if walNextOID, oerr := replayNextOIDFromWAL(filepath.Join(abs, "pg_wal")); oerr == nil {
-			cat.AdvanceNextOIDPast(walNextOID)
-		} else {
-			slog.Warn("initdb.Open: XLOG_NEXTOID scan failed; OID counter seeded from pg_control only", "err", oerr)
-		}
+		cat.AdvanceNextOIDPast(xacts.nextOID)
 		// M0106-0013: also advance txnMgr.NextXID from the checkpoint's
 		// nextXid so snapshots taken after restart have Xmax >= the
 		// last-checkpointed NextXID. The low 32 bits of the FullTransactionId
@@ -1854,39 +1914,17 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Upgrade path: if the clog is empty (old cluster started before M0030-0007
 	// landed), initialize all prior XIDs as committed so loadUserTablesFromHeap
 	// doesn't reject their rows.
-	// Recovery-window ReadAll memoization (perf-optimize2 fix-05). Hoisted
-	// above the IsEmpty branch (C2-S3) so walHasXactRecords shares the
-	// decode with every replay pass below; nothing appends to the WAL in
-	// this window.
-	xlog.BeginRecoveryCache(filepath.Join(abs, "pg_wal"))
-	defer xlog.EndRecoveryCache()
-	// StartupReplicationOrigin: the origins' progress saved by the last
-	// checkpoint, which the commit records replayed below move on.
-	// M0149-0056d.
-	if oerr := txnMgr.StartupReplicationOrigin(abs); oerr != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: %w", oerr)
-	}
 	// C2-S3 (review MUST-FIX): IsEmpty alone no longer implies "no txn
 	// history" — post-cut, a crashed cluster that never reached its first
 	// checkpoint has an all-zero on-disk pg_xact. Any xact record in the
 	// WAL proves history and forces the crash-recovery sweep branch;
 	// misrouting into the upgrade branch would stamp crashed in-flight
 	// XIDs Committed (row resurrection).
-	hasXactHistory, xerr := walHasXactRecords(filepath.Join(abs, "pg_wal"))
-	if xerr != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: scan wal for xact history: %w", xerr)
-	}
 	// M0146-0152: a cluster this binary initialised is never an old one, so
 	// an empty commit log with no xact record in the WAL only means nothing
 	// has committed yet — run the crash-recovery sweep, which stamps any xid
 	// that crashed in progress Aborted.
-	if clog.IsEmpty() && !hasXactHistory && !readGoopgFeatures(abs)[clogCompleteHistoryFeature] {
+	if clogWasEmpty && !xacts.seen && !readGoopgFeatures(abs)[clogCompleteHistoryFeature] {
 		if uerr := clog.InitializeAsCommitted(txnMgr.NextXID()); uerr != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
@@ -1894,29 +1932,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: clog upgrade: %w", uerr)
 		}
 	} else {
-		// C2-S3 (review MUST-FIX rework): re-stamp CLOG from durable WAL
-		// commit/abort records FIRST — post-cut, runtime lanes are
-		// memory-only, so the on-disk SLRU can lag arbitrarily and every
-		// acked transaction's status must be reconstructed from its WAL
-		// record BEFORE the implicit-abort sweep below and before any
-		// catalog load consults the clog. (The pre-C2 order — sweep first,
-		// replay later — relied on the eager lane flush having already
-		// persisted committed DDL lanes; without it the sweep stamped an
-		// acked DDL commit Aborted and loadUserTablesFromHeap dropped the
-		// table.) The sweep stays Unknown-only, so it cannot clobber these
-		// replayed stamps; replay also advances NextXID past every durable
-		// record's XID, tightening the sweep bound.
-		if rerr := replayCLogFromWAL(filepath.Join(abs, "pg_wal"), clog, txnMgr); rerr != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: clog replay from WAL: %w", rerr)
-		}
 		// restoreTwoPhaseData + the PREPARE records after redo: prepared
 		// transactions come back in progress before the sweep below, which
 		// must not abort them (M0149-0015a).
 		sb, _ := IsStandby(abs)
-		restored, terr := restoreTwoPhaseData(abs, txnMgr, sb)
+		// Archive recovery can still finish them; it gives them their slots.
+		restored, terr := twoPhase.restore(txnMgr, clog, sb || startRecovery)
 		if terr != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
@@ -2549,10 +2570,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, err
 	}
 
-	// fix-05: last WAL-scanning recovery pass done — release the memoized WAL
-	// decode now (the deferred EndRecoveryCache remains as a harmless no-op).
-	xlog.EndRecoveryCache()
-
 	// pg_sequences: virtual catalog view listing all registered sequences.
 	// M0097-0024.
 	if err := registerPgSequencesView(cat); err != nil {
@@ -2778,6 +2795,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		replayWritesForks: replayWritesForks,
 	}
 	rt.RecoveredPrepared = recoveredPrepared
+	rt.RedoEnd = redoEnd
 	xlog.NewDecodingHistory(cat, pubsub, walWriter, slotsReg)
 	// M0149-0010b: FSM fork files carry pd_checksum on a checksummed cluster.
 	rt.FSM.SetChecksums(checksumsEnabled)

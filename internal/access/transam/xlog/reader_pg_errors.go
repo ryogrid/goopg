@@ -2,6 +2,7 @@ package xlog
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 )
 
@@ -172,44 +173,43 @@ const unknownPrevRecPtr = ^uint64(0)
 // length at 0/1530A28: expected at least 24, got 0" for an ordinary zero
 // tail). "" when there is no WAL or the reader cannot say. M0149-0076.
 func PGEndOfWALMessage(walDir string, segmentSize int64) string {
-	firstSegNoI, err := firstAvailableSegment(walDir)
-	if err != nil || firstSegNoI < 0 {
+	r, done, err := readToEnd(walDir, segmentSize, 0)
+	defer done()
+	if r == nil || err != nil {
 		return ""
 	}
-	firstSegNo := uint64(firstSegNoI)
-	if segmentSize <= 0 {
-		segmentSize = detectSegmentSizeAt(walDir, firstSegNo)
+	msg, _, _, _ := r.end()
+	return msg
+}
+
+// EndOfRecords returns the end of the last record in walDir, 0 if there is
+// none.
+func EndOfRecords(walDir string) (uint64, error) {
+	r, done, err := readToEnd(walDir, 0, 0)
+	defer done()
+	if r == nil || err != nil {
+		return 0, err
 	}
-	if segmentSize <= 0 {
-		segmentSize = WALSegmentSize()
+	return r.last.EndLSN, nil
+}
+
+// readToEnd reads the WAL in walDir from the page of start, or from the first
+// segment, to its end. The reader is nil if there is no WAL.
+func readToEnd(walDir string, segSize int64, start uint64) (*walReader, func(), error) {
+	first, segSize, err := walDirSegment(walDir, segSize)
+	if err != nil || first < 0 {
+		return nil, func() {}, err
 	}
-	stream, err := readStreamFrom(walDir, segmentSize, firstSegNo)
-	if err != nil || len(stream) == 0 {
-		return ""
-	}
-	baseOffset := firstSegNo * uint64(segmentSize)
-	recs, _ := readAllPageAware(stream, segmentSize, baseOffset)
-	if len(recs) == 0 {
-		return ""
-	}
-	last := recs[len(recs)-1]
-	next := last.EndLSN // PG NextRecPtr: the end of the MAXALIGNed record
-	if last.XLog != nil && isXLogSwitchHeader(last.XLog.Header) {
-		if rem := next % uint64(segmentSize); rem != 0 {
-			next += uint64(segmentSize) - rem
+	src := newWALFiles(walDir, segSize)
+	r, err := newWALReader(src, segSize, max(start, uint64(first)*uint64(segSize)))
+	for err == nil {
+		var ok bool
+		if _, ok, err = r.next(); !ok {
+			break
 		}
 	}
-	if next < baseOffset {
-		return ""
+	if errors.Is(err, ErrEarlyEndOfWAL) {
+		err = nil // redo reports it
 	}
-	tli := uint32(1)
-	segStart := next - next%uint64(segmentSize)
-	if o := int64(segStart - baseOffset); o+8 <= int64(len(stream)) {
-		if t := binary.LittleEndian.Uint32(stream[o+4 : o+8]); t != 0 {
-			tli = t
-		}
-	} else {
-		return ""
-	}
-	return pgDecodeFailure(stream, int(next-baseOffset), segmentSize, baseOffset, last.StartLSN-1, tli)
+	return r, src.close, err
 }

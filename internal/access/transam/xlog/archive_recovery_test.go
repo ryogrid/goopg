@@ -160,10 +160,10 @@ func TestRunArchiveRecoveryWithReadsRestoreCommandPerFetch(t *testing.T) {
 	if res.EndOfLog != recEnd {
 		t.Errorf("EndOfLog = %X, want %X: the changed restore_command was not used", res.EndOfLog, recEnd)
 	}
-	// One read for the history probe, one per segment fetch (segment 0
-	// restored, segment 1 the end of the archive).
-	if calls < 3 {
-		t.Errorf("restore_command read %d times, want once per fetch (>= 3)", calls)
+	// One read for the history probe, one per segment fetch. The WAL ends in
+	// segment 0, so PostgreSQL does not ask for segment 1 either.
+	if calls != 2 {
+		t.Errorf("restore_command read %d times, want once per fetch (2)", calls)
 	}
 }
 
