@@ -340,7 +340,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 		if colOnRight {
 			op = swapInequalityOp(op)
 		}
-		c := &indexPathClause{indexCol: pos, key: val, op: op}
+		c := &indexPathClause{indexCol: pos, key: val, op: op, counted: bin.of != nil && !indexInStatisticsOrder(cat, tbl, idx, pos)}
 		if withLocal && exact {
 			c.local = conj
 		}
@@ -524,6 +524,12 @@ func rangeIndexSelectivity(leaf Node, conjuncts []Expr, clauses []indexPathClaus
 		if c.rowCompare && c.local != nil || isPatternQual(c.local) {
 			// rowcomparesel over the comparison (M0148-0001c3a12). The
 			// conditions of a pattern are not the same expressions each time.
+			if bin, ok := c.local.(*BinaryOp); ok && c.counted {
+				cp := *bin
+				cp.counted = true
+				quals = append(quals, &cp)
+				continue
+			}
 			quals = append(quals, c.local)
 			continue
 		}
@@ -1268,7 +1274,7 @@ func coercedLiteralKey(e Expr) Expr {
 	if _, isStr := c.Operand.(*StringConst); isStr {
 		return c.Operand
 	}
-	if _, isTyped := c.Operand.(*TypedStringLit); isTyped {
+	if _, isTyped := c.Operand.(*TypedStringLit); isTyped && c.TargetType != "timetz" { // a time is read in the session's zone
 		return c.Operand
 	}
 	return e

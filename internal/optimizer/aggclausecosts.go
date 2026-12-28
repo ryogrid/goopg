@@ -144,6 +144,24 @@ func transStateSpace(c AggregateCall, typ string, declared int, arrayAppend bool
 		}
 		return 8192 // ALLOCSET_DEFAULT_INITSIZE
 	}
+	t := transStateType(c, typ)
+	if !t.IsArray && passedByValue(t.Name) {
+		return 0
+	}
+	width := declared
+	if width <= 0 && arrayAppend {
+		width = 1024 // ALLOCSET_SMALL_INITSIZE
+	} else if width <= 0 {
+		width = typeWidth(t)
+	}
+	return (width+7)&^7 + 16 // MAXALIGN, 2 * sizeof(void *)
+}
+
+// transStateType is the type typ of a transition state for the call c.
+func transStateType(c AggregateCall, typ string) catalog.Type {
+	if typ == "internal" {
+		return catalog.Type{Name: "bytea"} // serialized
+	}
 	t := catalog.Type{Name: strings.TrimPrefix(typ, "_"), IsArray: strings.HasPrefix(typ, "_")}
 	if elem, ok := strings.CutSuffix(typ, "[]"); ok {
 		t = catalog.Type{Name: elem, IsArray: true}
@@ -155,16 +173,7 @@ func transStateSpace(c AggregateCall, typ string, declared int, arrayAppend bool
 	if strings.HasPrefix(typ, "any") || normalizePushTypeName(arg.Name) == normalizePushTypeName(t.Name) && arg.IsArray == t.IsArray {
 		t = arg // with its typmod
 	}
-	if !t.IsArray && passedByValue(t.Name) {
-		return 0
-	}
-	width := declared
-	if width <= 0 && arrayAppend {
-		width = 1024 // ALLOCSET_SMALL_INITSIZE
-	} else if width <= 0 {
-		width = typeWidth(t)
-	}
-	return (width+7)&^7 + 16 // MAXALIGN, 2 * sizeof(void *)
+	return t
 }
 
 // passedByValue is pg_type.typbyval of a type that can be the state of an aggregate.

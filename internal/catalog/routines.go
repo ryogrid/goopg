@@ -33,6 +33,9 @@ import (
 // PL/pgSQL interpreter consumes ArgTypes / ReturnType / Language /
 // Body once those slices land.
 type Routine struct {
+	// InputCollation is the collation of a call (fncollation) in the copy that the
+	// call runs, "" for the default one.
+	InputCollation string
 	OID             uint32
 	Schema          string
 	Name            string
@@ -1594,4 +1597,14 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 		colName = colAliases[0]
 	}
 	return []Column{{Name: colName, Type: Type{Name: retTypeName}, Ordinal: 0}}
+}
+
+// WithInputCollation is r for a call with an input collation.
+func (r *Routine) WithInputCollation(name string) *Routine {
+	if r == nil || r.InputCollation == name {
+		return r
+	}
+	cp := *r
+	cp.InputCollation = name
+	return &cp
 }

@@ -214,3 +214,19 @@ select o.a, (select count(*) from t i where k1(3) is not null and i.b = o.b and 
  7 | 8 | t
 (7 rows)
 
+-- the collation of the call is one of the kept plan
+create function low(text) returns text volatile language sql as 'select 1; select lower($1)'; create table w(x text collate "C", y text collate pg_c_utf8); insert into w values ('ÉB', 'ÉB');
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 1
+select low('ÉB' collate "C"), low('ÉB' collate pg_c_utf8), low('ÉB' collate "C"); select distinct low(x), low(y), low(x) from w, generate_series(1, 9);
+ low | low | low 
+-----+-----+-----
+ Éb  | éb  | Éb
+(1 row)
+
+ low | low | low 
+-----+-----+-----
+ Éb  | éb  | Éb
+(1 row)
+

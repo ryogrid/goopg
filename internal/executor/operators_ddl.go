@@ -8181,7 +8181,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Name, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
 		}
-		if merr := checkIndexPredicateMutability(s.Predicate, ctxPlanCatalogBase(o.ctx), s.Pos()); merr != nil {
+		if merr := checkIndexPredicateMutability(s.Predicate, tbl, o.ctx, s.Pos()); merr != nil {
 			return merr
 		}
 	}
@@ -8218,7 +8218,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 			return planErrorAsExec(err)
 		}
 	}
-	if merr := checkIndexExprMutability(s.ColExprs, ctxPlanCatalogBase(o.ctx), s.Pos()); merr != nil {
+	if merr := checkIndexExprMutability(s.ColExprs, tbl, o.ctx, s.Pos()); merr != nil {
 		return merr
 	}
 	if err := rejectSystemColumnsInIndex(s); err != nil {
@@ -11120,7 +11120,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// subqueries, SRFs) runs here. DU-002 slice 269.
 			if act.DefaultExpr != nil {
 				if err := validateDefaultExpr(act.DefaultExpr, act.Pos(), o.ctx); err != nil {
-					return err
+					return withoutPosition(err) // ATExecColumnDefault has no source text
 				}
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
@@ -18555,6 +18555,11 @@ func tableCatalogDBOids(ctx *Context) []uint32 {
 // back to pg_catalog, preserving the pre-M0110-0003 behaviour.
 func namespaceOIDForSchema(cat catalog.Catalog, schema string, dbOid ...uint32) uint32 {
 	if schema == "" || schema == "public" {
+		if cat != nil {
+			if oid := cat.SchemaOID("public", dbOid...); oid != 0 {
+				return oid // another one after DROP SCHEMA public
+			}
+		}
 		return catalog.PublicNamespaceOID
 	}
 	if schema == "pg_catalog" {
@@ -24699,6 +24704,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			return cerr
 		}
 		d.Collation = collOID
+	} else if base, ok := cat.LookupDomainByOID(d.BaseOID); ok {
+		d.Collation = base.Collation
 	}
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.

@@ -214,7 +214,7 @@ func joinableCall(x *FuncCall) bool {
 }
 
 // resolveNamedOperator is make_op for an operator without an OpCode.
-func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (Expr, error) {
+func resolveNamedOperator(cat catalog.Catalog, in operands, pos int, op parser.OperatorName, args []Expr) (Expr, error) {
 	unsupported := &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("unsupported operator %q", op.Name)}
 	if cat == nil { // see ResolveIndexPredicate
 		return nil, unsupported
@@ -237,11 +237,11 @@ func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, 
 	if err != nil {
 		return nil, err
 	}
-	return inlineOperator(cat, call)
+	return inlineOperator(cat, in, call)
 }
 
 // inlineOperator is inlineResolved for the function of a user's operator.
-func inlineOperator(cat catalog.Catalog, e Expr) (Expr, error) {
+func inlineOperator(cat catalog.Catalog, in operands, e Expr) (Expr, error) {
 	fc, ok := e.(*FuncCall)
 	if !ok || fc.Op == nil || fc.Op.ProcSchema == "" {
 		return e, nil
@@ -249,26 +249,30 @@ func inlineOperator(cat catalog.Catalog, e Expr) (Expr, error) {
 	if rs := cat.Routines(); rs != nil {
 		noteRoutine(cat, rs.LookupByOID(fc.Op.Proc))
 	}
+	var err error
+	if fc.Collation, err = in.collation(); err != nil {
+		return nil, err
+	}
 	return inlineResolved(cat, fc)
 }
 
 // resolveOverloadedOperator looks for a user-defined operator with the symbol
 // of a built-in one. ok is false when the built-in operators decide.
-func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
-	return resolveOperatorIn(cat, "", pos, code, args...)
+func resolveOverloadedOperator(cat catalog.Catalog, in operands, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
+	return resolveOperatorIn(cat, in, "", pos, code, args...)
 }
 
 // resolveBinaryOp is resolveOverloadedOperator for the operator of x, which can be
 // OPERATOR(pg_catalog.op).
-func resolveBinaryOp(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) (e Expr, ok bool, err error) {
+func resolveBinaryOp(cat catalog.Catalog, ctx *resolveContext, x *parser.BinaryOp, l, r Expr) (e Expr, ok bool, err error) {
 	schema := ""
 	if x.PgCatalog {
 		schema = "pg_catalog"
 	}
-	return resolveOperatorIn(cat, schema, x.Pos(), x.Op, l, r)
+	return resolveOperatorIn(cat, operands{ctx, []parser.Expr{x.Left, x.Right}}, schema, x.Pos(), x.Op, l, r)
 }
 
-func resolveOperatorIn(cat catalog.Catalog, schema string, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
+func resolveOperatorIn(cat catalog.Catalog, in operands, schema string, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
 	if code == parser.OpAnd || code == parser.OpOr || code == parser.OpNot {
 		cast := false
 		for i, a := range args {
@@ -322,7 +326,7 @@ func resolveOperatorIn(cat catalog.Catalog, schema string, pos int, code parser.
 	if e, err = operatorFuncCall(cat, pos, r, args); err != nil {
 		return nil, false, err
 	}
-	e, err = inlineOperator(cat, e)
+	e, err = inlineOperator(cat, in, e)
 	return e, err == nil, err
 }
 

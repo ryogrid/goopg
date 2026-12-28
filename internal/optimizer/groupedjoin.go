@@ -127,7 +127,9 @@ func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBin
 			}
 			var right *resolveContext
 			if right, err = operand(j.Right); err == nil {
-				left, err = joinedContext(&j, left, right)
+				if left, err = joinedContext(&j, left, right); err == nil {
+					belowJoin(j, left.bindings)
+				}
 			}
 		}
 		return left, err

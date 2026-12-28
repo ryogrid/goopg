@@ -154,6 +154,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 	child.Params = make([]Datum, len(r.ArgTypes))
 	bindRoutineScope(child, r, r.ArgTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.paramTypes = r.ArgTypes
 
 	// o.args is POSITION-aligned (resolve() scatters, reorders and pads it to

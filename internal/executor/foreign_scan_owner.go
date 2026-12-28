@@ -27,17 +27,21 @@ func (w *foreignScanOwner) begin(ctx *Context, plans []*optimizer.ForeignScan) {
 	ctx.scanOwners = append(ctx.scanOwners[:n:n], w)
 }
 
-// end ends the scans.
-func (w *foreignScanOwner) end() {
+// end ends the scans. It returns the first error.
+func (w *foreignScanOwner) end() error {
 	if w.ctx == nil {
-		return
+		return nil
 	}
+	var first error
 	w.ctx.scanOwners = slices.DeleteFunc(slices.Clone(w.ctx.scanOwners), func(o *foreignScanOwner) bool { return o == w })
 	for _, scan := range w.scans {
 		scan.owner = nil
-		_ = scan.end()
+		if err := scan.end(); first == nil {
+			first = err
+		}
 	}
 	w.ctx, w.scans = nil, nil
+	return first
 }
 
 // ownForeignScan returns the owner of o, or nil if its operator ends it. It is the

@@ -66,6 +66,9 @@ func removeUnusedOutputs(n Node, names []string, of *subqueryUse, cat catalog.Ca
 			if !u.found || u.all || u.words[names[i]] {
 				continue
 			}
+			if checkLiterals(t, cat) != nil {
+				continue // the folding reports it
+			}
 			if out == nil {
 				c := *x
 				c.Targets = append([]Expr(nil), x.Targets...)
@@ -86,6 +89,32 @@ type subqueryUse struct {
 	stmt parser.Stmt
 	up   *subqueryUse // that of stmt
 	read *outputUses
+	// loneMember is set for a UNION ALL (loneAppendMember).
+	loneMember int
+}
+
+// ofMembers is u for the members of a UNION ALL, whose columns are named by targets, the
+// select list of the first one; nil if the names are not known.
+func (u *subqueryUse) ofMembers(targets []parser.ResTarget) *subqueryUse {
+	names, ok := namesOfTargets(targets)
+	if !ok || len(u.rv.Columns) > len(names) {
+		return nil
+	}
+	copy(names, u.rv.Columns)
+	rv := *u.rv
+	rv.Columns = names
+	return &subqueryUse{rv: &rv, stmt: u.stmt, up: u.up}
+}
+
+// names are those that stmt has for the outputs of the subquery.
+func (u *subqueryUse) names(outputs Schema) []string {
+	out := outputNames(outputs)
+	for i, name := range u.rv.Columns {
+		if i < len(out) && name != "" {
+			out[i] = name
+		}
+	}
+	return out
 }
 
 // readsRow is for a statement that reads the row, or that is no query.

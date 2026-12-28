@@ -384,6 +384,6 @@ func (s *Server) discardAllSessionState(connTx *connTxState, prepStmts *prepared
 	if prepStmts != nil {
 		prepStmts.DeleteAll()
 	}
-	connTx.cursorClose("")
+	_ = connTx.cursorClose("") // held ones, which have no plan
 	s.notify.UnlistenAll(connTx.NotifySession)
 }

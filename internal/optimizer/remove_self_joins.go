@@ -257,6 +257,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 		item := out.FromExprs[x.ci]
 		on := item.Joins[0].On
 		item.Base = item.Joins[0].Right
+		item.Base.BelowJoin = true
 		item.Joins = append([]parser.JoinExpr(nil), item.Joins[1:]...)
 		out.FromExprs[x.ci] = item
 		moved = splitParserConjuncts(on, nil)

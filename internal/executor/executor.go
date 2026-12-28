@@ -1515,11 +1515,11 @@ func (o *stmtCTEScopeOp) end() error {
 	o.ended = true
 	defer o.held.Release()
 	defer o.enter()()
-	defer o.ctx.CloseSubPlans()
-	if err := o.trig.finish(o.ctx, o.Operator.Close()); err != nil || o.trig.failed {
-		return err
+	err := o.trig.finish(o.ctx, o.Operator.Close())
+	if err == nil && !o.trig.failed {
+		err = o.ctx.CheckQueuedUnique(o.uniqueFrom)
 	}
-	return o.ctx.CheckQueuedUnique(o.uniqueFrom)
+	return o.trig.ended(err, o.ctx.CloseSubPlans())
 }
 
 func (o *stmtCTEScopeOp) Close() error {

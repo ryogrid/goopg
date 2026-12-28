@@ -6405,8 +6405,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.IsOperandCast() && !x.Compared {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::double precision"
 		}
-		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
-			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
+		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" || (x.SourceType == "time" || x.SourceType == "time without time zone") && x.TargetType == "timetz" {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType)
 		}
 		if x.Subtracted {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType)

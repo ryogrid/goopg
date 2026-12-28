@@ -74,3 +74,9 @@ func TestExtendedPortal(t *testing.T) {
 		`\msg bind p SELECT 6 / (3 - a) FROM t; execute p 2; execute p 2; sync`: "outside of a block the transaction ends with the Execute, so all rows are read by the first one",
 	})
 }
+
+// TestExtendedPortalClose: the end of a portal fails if its foreign scan cannot close
+// the remote cursor.
+func TestExtendedPortalClose(t *testing.T) {
+	runExtendedScript(t, "extended_portal_close", nil)
+}

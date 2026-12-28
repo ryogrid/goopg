@@ -23,3 +23,6 @@ create function p1(v int) returns int language plpgsql as $$ declare r int; begi
 create function k1(v int) returns int volatile language sql as 'select (select sum((select max(x.a) from t x where x.b = y.b)) from t y where y.b = $1)::int';
 select o.a, (select count(*) from t i where i.b = o.b and k1(i.b) is not null and i.a >= o.a) as n from t o where o.a < 8 order by 1;
 select o.a, (select count(*) from t i where k1(3) is not null and i.b = o.b and i.a > o.a + k1(i.b) * 0) as n, exists (select from t i where k1(i.b) > 0 and i.a = o.a and i.b = o.b) as e from t o where o.a < 8 order by 1;
+-- the collation of the call is one of the kept plan
+create function low(text) returns text volatile language sql as 'select 1; select lower($1)'; create table w(x text collate "C", y text collate pg_c_utf8); insert into w values ('ÉB', 'ÉB');
+select low('ÉB' collate "C"), low('ÉB' collate pg_c_utf8), low('ÉB' collate "C"); select distinct low(x), low(y), low(x) from w, generate_series(1, 9);

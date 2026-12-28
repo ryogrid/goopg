@@ -172,6 +172,9 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-24 `x = ANY (ARRAY(SELECT ...))` is sent for text types, if the subquery has the default collation, and for an array of arrays; so is
   `x = (SELECT min(x) ...)`. The elements of an array that is a parameter or the result of an InitPlan are parsed once, and nine or more are
   looked up in a set, also for `<> ALL` (150000 rows and 54 elements: 1.6 s before, 0.08 s now, PostgreSQL 0.04 s)
+- [x] S-25 (done) A CLOSE that failed was an error of the next statement on the connection, or of COMMIT, when other shards were committed already: nobody
+  waited for the answer (S-22). An Append waits now for the answers of all its scans together, before the statement ends. CLOSE of a cursor, SQL and PL/pgSQL
+  functions and sublinks dropped such an error, also of a scan that is not async. Test: two scenarios in fdwsharding/transactions.sql
 - [x] S-17 (done) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network. The last part: the EXPLAINs of remote estimates run on all servers at once (design 16 §10b); with 16 shards 4 ms away planning took 0.9 to 2 s, now 0.1 to 0.3 s
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
 - [x] S-14 (done) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; a shard chooses the joins of Q18 as PostgreSQL does with the same
@@ -511,29 +514,54 @@ data directories of older versions (P14-22 and the like come last).
   and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
   rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
   Test: script tables/pattern_index
-- [ ] P17-183 What is left of patterns: `starts_with` and `^@` have no estimate and use no index; the operators `~>=~`, `~<~` ... do not exist;
-  a regular expression that is not valid is not reported when no row is read; statistics of another collation than that of the
-  operator are used as they are;
-  with an index of a `*_pattern_ops` class PostgreSQL counts the histogram bounds without interpolation for the size of the index scan (198 rows, goopg 101; `ineq_histogram_selectivity`, operator not that of the statistics).
-- [ ] P17-184 An index-only scan of a partial index is not planned if the query names a column of the predicate only in a condition
-  that the predicate implies; a condition equal to the predicate gives a bitmap scan where PostgreSQL has an index-only scan
-- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns: the width of a scan counts all columns; a Result that returns nothing has rows=1
-  (0 in PostgreSQL); a Function Scan has no alias; no Batches of Partial and Finalize HashAggregate and of grouping sets; costs of
-  array_agg and `SELECT DISTINCT *`; `::text[]` of an InitPlan's varchar[] value; `Sort Key: a COLLATE "C"`; a CTE that only a
-  subquery reads is missing if the condition is false; the outer condition of a lateral left join is a Filter of the Subquery
-  Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL; the rescan of a function scan
-- [ ] P17-186 Parallel grouping with `enable_sort = off` and a small `work_mem` takes a disabled Sort, not a Partial HashAggregate
-- [ ] P18-131 `ORDER BY 1 COLLATE "C"` sorts by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
+- [x] P17-183 (done) What was left of patterns: `starts_with` and `^@` had no estimate and used no index, `~<~`, `~<=~`, `~>=~`, `~>~` no index and
+  a constant estimate; `bpchar_pattern_*` did not ignore the padding; a regular expression in a condition that is not valid was reported
+  only when a row was compared. Test: script tables/pattern_prefix. Left: statistics of another collation (`a COLLATE "C" LIKE`) are used as
+  they are, and EXPLAIN shows no cast of a varchar column to text with operators like `^@`.
+  Done: the index scan with a `*_pattern_ops` class or another collation than the statistics counts the bounds of the histogram
+  (198 rows, goopg had 101), and those of bytea are interpolated as bytes. Test: script tables/pattern_ops_estimate
+- [x] P17-184 (done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
+  that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
+  Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
+- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan counts all columns; a Result
+  that returns nothing has rows=1 (0 in PostgreSQL); no Batches of a HashAggregate with grouping sets; `::text[]` of an InitPlan's
+  varchar[] value; a CTE that only a subquery reads is missing if the condition is false; the outer condition of a lateral left join
+  is a Filter of the Subquery Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL
+- [x] P17-186 (done) Parallel grouping with `enable_sort = off` took a disabled Sort, not a Partial HashAggregate: the arms of the split did not
+  count disabled nodes. The hash table of the partial step was priced with the width of all columns, that of the final step with the input's
+  width and not that of the partial groups, so with a small `work_mem` the split looked too expensive. Test: script
+  tables/parallel_grouping_disabled. Left: no Sort above a Gather for the final step (`enable_gathermerge = off`), no hashed partial
+  step for DISTINCT and GROUP BY without aggregates
+- [ ] P17-210 `SET work_mem` in a message with several statements holds for the planner at once, for the memory limits of the executor only
+  from the next message on
+- [x] P18-131 (done, test: script types/collate_clause) `ORDER BY 1 COLLATE "C"` sorted by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
 - [ ] P18-132 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
   operating system (`en_US.utf8`) do not exist
-- [ ] P18-133 After DROP SCHEMA public CASCADE and CREATE SCHEMA public new objects still get the namespace 2200, and aggregates survive
-- [ ] P18-134 `cannot use subquery in DEFAULT expression` has 42P17, in PostgreSQL 0A000; `CONSTRAINT name DEFAULT ...` in CREATE DOMAIN is a syntax
-  error; the context `SQL function "substring" during inlining` is missing; `pg_get_viewdef` gives the text as it was written
-  for a view with window functions
+- [x] P18-133 (done) After DROP SCHEMA public CASCADE and CREATE SCHEMA public new functions, row types and constraints still had the namespace
+  2200, which no longer exists: `pronamespace = 'public'::regnamespace` was false. Aggregates and operators read from the log looked for
+  their schema in all databases. Test: script types/public_schema_again
+- [ ] P18-139 CREATE STATISTICS keeps its objects by schema and name for all databases together: one database shows those of another, and two
+  databases cannot have the same name
+- [x] P18-134 (done) `cannot use subquery in DEFAULT expression` had 42P17 (0A000); CREATE DOMAIN did not know `CONSTRAINT name DEFAULT`, UNIQUE,
+  PRIMARY KEY and REFERENCES, which DefineDomain refuses by name; CREATE TABLE took a clause after `CONSTRAINT name` that is no
+  constraint (COLLATE, STORAGE, DEFERRABLE). Test: script types/domain_clauses
+- [ ] P18-138 pg_get_viewdef gives a view with joins, set operations or window functions as it was written, not as PostgreSQL prints it;
+  DEFAULT takes any expression, in PostgreSQL only a b_expr (`DEFAULT 1 IN (...)` is a syntax error there); `CONSTRAINT c NOT DEFERRABLE` is taken
 - [x] P18-130 (done) `lower`, `upper`, `initcap`, ILIKE, `~` and the regexp functions ignored the collation of their arguments (COLLATE, the
   column's, `C` of the catalogs): `lower('É' COLLATE "C")` was `é`. `initcap` began words at spaces only and joined them with one space.
-  Test: script types/collation_ctype. Left: the body of an SQL function does not get the collation of the call, and an unknown collation
-  name in an expression is not refused
+  Test: script types/collation_ctype. (An unknown collation name: P18-136.)
+- [x] P18-135 (done) The body of a function did not get the collation of the call: `f(c)` with `SELECT lower($1)` mapped case with the
+  collation of the database. Now parameters and variables of SQL and PL/pgSQL functions, procedures, functions of operators and of
+  aggregates have it, NEW and OLD the collations of the columns, and a domain its own (also one over a domain, whose typcollation was
+  wrong). Test: script types/function_collation. Left: the fields of a record that a query filled have the default collation;
+  `x op ANY (...)`, IN, CASE and NULLIF with a user's operator, and casts by a user's function, give none
+- [x] P18-137 (done) Whether a function may be in an index, a partition key or a generated column was asked of all functions with its name in
+  any schema: an immutable one was refused because of its namesake. In a database other than the default one no function was found, so
+  volatile ones were accepted. An SQL function that is not inlined (it has a FROM) counted by its body; now its own marker decides, as
+  does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
+  refused if one of the overloads is not immutable
+- [x] P18-136 (done) Two explicit collations that meet, as in `a COLLATE "C" || b COLLATE "x"`, in a function, an aggregate, CASE, ARRAY or a list, were no
+  error; an unknown name after COLLATE was none either. Test: script types/collate_clause. Left: a missing schema in `COLLATE nos."C"`
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it. The same for an output that only an unread output of the subquery around it hands on.
 - [x] P18-112 (done) `(text_array || text_column) || text_array` took the first part for text: the array became one element of the result. `int_array || 2.5` said to be `int[]` is `numeric[]`.
@@ -594,7 +622,6 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-187 (done) `CASE x WHEN`, `NULLIF` and `IS DISTINCT FROM` with a user's operator `=` or cast refused a volatile operand (a regression of P17-162) and evaluated any other one several times. The operand is evaluated once now, and the operator reads its value (CaseTestExpr). NULLIF calls the operator only for two values that are not NULL. EXPLAIN shows the statement as written. New functions: `array_eq` and the others that compare arrays. Tests: tables/case_operand_*, foreign/case_user_operator.
 - [ ] P17-188 (rows done: a column of a subquery, CTE, view, function or group keeps its domain, and `VALUES`, `UNION`, `CASE`, `COALESCE` over a domain and NULL have the base type; tests types/domain_derived_operator, types/domain_derived_type, types/min_max_type) Left, found with P17-187: that an operator's function is volatile is not seen: a view with one is pulled up, and it is accepted in an index expression. `CASE NULL WHEN y` without an operator `text = y` is accepted. EXPLAIN leaves out the implicit cast of a domain argument. `ORDER BY v::text` over an index on a varchar column sorts, PostgreSQL uses the order of the index.
 - [x] P17-196 (done) Every call of an SQL function that is not inlined parsed and planned its body: 150 µs, PostgreSQL 2-3 µs. The plans are kept in the session as in SQLFunctionCache and plancache.c (five custom plans, then the generic one if it is not dearer); a call takes 9 µs. Also: an SQL function with a pseudo-type argument or result was accepted, and an unnamed OUT column of CALL had no name. Test: tables/sql_function_plans.
-- [ ] P17-197 Found with P17-196: the queries and expressions in a PL/pgSQL function are planned for each execution, PostgreSQL keeps their plans in the session (SPI_prepare). A plan with a foreign scan in an SQL function is made for each call, PostgreSQL keeps it too.
 - [x] P17-163 (done) Two types of users, or one of them and text, counted as the same type (`TypeNameToOID` is text for every name it does not know): `ADD COLUMN` merged a child's column of another type, type modifier or collation; a partition bound of another enum type was taken; `COLLATE` was allowed for every type in expressions, indexes and columns of a user's type; `CREATE OPERATOR CLASS` took operators that do not exist, `CREATE TRANSFORM` another result type; `oprresult` and `trftype` were wrong. `BuiltinTypeOID` reports an unknown name. Tests: tables/user_types_told_apart, collate_types, opclass_operator_types.
 - [ ] P17-164 A user's operator `=`, what is left. `IN`, `CASE x WHEN`, `NULLIF` and `IS DISTINCT FROM` in a view, constraint or index are resolved again at each use: no dependency on the operator, another one with another search_path, which returns wrong rows if the operator is not in it. `(a, b) = (...)`, `(a, b) IN (...)` and `JOIN ... USING` accept operands that PostgreSQL refuses, as does `c1 = row(...)`. A subquery whose column is an array is refused. `x OPERATOR(s.=) ANY (SELECT ...)` is refused. Messages about `OPERATOR(pg_catalog.=)` name the operator without the schema. No semijoin for `IN (SELECT ...)`.
 - [ ] P17-165 Found with P17-163: `ALTER COLUMN ... TYPE t COLLATE c` is a syntax error; a second enum of one name in another schema is refused; `CREATE OPERATOR FAMILY` ignores search_path; an index expression with a cast of an enum to text is taken for immutable.
@@ -627,6 +654,14 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-88 (done) A hash join built its table in the workers also when the hashed side has a SubPlan or a function that is not PARALLEL SAFE: with postgres_fdw below it "connections can only be used in a client session".
 - [x] P18-89 (done) PREPARE and CREATE FUNCTION accepted MERGE into a foreign table and changes of views that are not updatable, the error came at EXECUTE; MERGE into a sequence did nothing and reported success. The table functions of the core that FROM did not know are there too, with the names and types of their OUT columns. Open: `jsonb_path_query[_tz]` (no jsonpath), `pg_get_aios`, `pg_get_shmem_allocations[_numa]`, `pg_stat_get_recovery_prefetch`, `pg_stat_get_backend_io`, `pg_stat_get_backend_wal`, `pg_stat_get_backend_subxact` (no such data; they stay errors). Found with them, open: CREATE TEXT SEARCH TEMPLATE and PARSER report success and make nothing; pg_rewrite and pg_depend have no rows for the rule `_RETURN` of a view of a user; a text assigned to an array, json[b], point, inet, uuid or tsvector variable of PL/pgSQL does not go through the input function; `r := pg_stat_file(...)` gives a record without field names; the sequence of a serial column gets its OID after the table and not before it.
 - [x] P18-169 (done) char(n)[] was taken for "char"[] in many places, so that only the first character of each element was left: UPDATE and INSERT of a foreign table, ALTER COLUMN TYPE, domains (also after a restart and in a dump), fields, PL/pgSQL, the keys of an index. Tests: scripts types/bpchar_arrays and foreign/bpchar_arrays, TestPort_BpcharArrays
+- [x] P18-177 (done) replace(x, '', y) inserted y before each character; starts_with took the padding of a char(n) for part of the prefix in PL/pgSQL. Test: script types/replace_empty
+- [x] P18-178 (done) time -> timetz took the offset +00 instead of that of the session's time zone, and stored it; time < timetz compared without the cast. Test: script types/time_to_timetz
+- [ ] P18-179 PL/pgSQL expressions, step 0: every write to a variable stores the form of its type (time, timetz, bit strings, floats, the columns of NEW and OLD). Design: docs/design/postgres-fdw/20-plpgsql-expressions.md
+- [ ] P18-180 PL/pgSQL expressions, step a: simple expressions are planned once with the variables as parameters, and the kept tree is evaluated. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 2.1 to 2.3
+- [ ] P18-181 PL/pgSQL expressions, step b: the other expressions run a kept plan; the casts of assignments are planned and kept. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 2.4 and 2.5
+- [ ] P18-182 PL/pgSQL expressions, step c: remove the interpreter's own rules about types (lowerPLpgSQLNode), after the speed is measured. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 4
+- [ ] P17-197 PL/pgSQL statements, step d: statements, cursors and queries over foreign tables use kept plans with parameters. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 4
+- [x] P18-175 (done) in PL/pgSQL, CASE, COALESCE, GREATEST, LEAST and NULLIF over several types returned a value without the cast to the common type: a date became a timestamptz of midnight UTC, a char(n) kept its padding. Test: script types/plpgsql_result_types
 - [x] P17-112 (done) Joins of foreign tables with a condition `column IN (SELECT constant FROM … JOIN … USING …)` can fail with XX000 "createPlan: join clause references binding column" (random queries, seed 133466; an error, no wrong rows) Repaired by P17-108: the values of an IN have names. Test: script sublink_value_above_joins.
 - [x] P17-101 (done) A parallel index scan or index-only scan returned rows twice while other sessions split pages of the index (inserts, rolled back or not): the participants walked the leaf pages each for itself and claimed them by number, and the right half of a page that split after its owner had read it was claimed by another one. The position is shared now, as in PostgreSQL (`_bt_parallel_seize`, `_bt_parallel_release`): the next page is the neighbour that the page had when it was read. Backward scans too, though the planner makes no parallel one yet
 - [x] P17-100 (done) A pushed-down join under a subquery or view did not fetch a column that only a condition of the query reads which is checked in a LATERAL subquery beside it: the column was NULL there and rows were lost
@@ -755,6 +790,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-201 CREATE INDEX, REINDEX, ANALYZE, VACUUM and CLUSTER run functions with the search path of the session; PostgreSQL restricts it (RestrictSearchPath), so that a function that names a type of `public` without the schema fails
 - [ ] P17-202 An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
+  Now used for WHERE, except an index on a function of a user: `pgIndexExprKey` types the key without a catalog, does not find the
+  function, and leaves the index in the old key format, for which newExprKeyView makes no path. PostgreSQL uses it
 - [ ] P16-51 `TestTPCHScaleLoadAndQueryRun` cannot finish Q20: give its tables the indexes of the TPC-H schema, or compare the plan and the time with PostgreSQL on the same tables
 - [x] P16-52 Rows lost without an error: a nested loop or LockRows over a hash join switched off the read-ahead of a filter below only after opening it (since `ffe1d020f`)
 - [x] P16-53 The body of a view sees the CTEs and columns of the statement that uses it: `WITH t AS (...) SELECT ... FROM view_over_t` reads the CTE, and a DELETE deletes the wrong rows

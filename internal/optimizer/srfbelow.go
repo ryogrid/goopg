@@ -112,6 +112,23 @@ func expandSetsBelow(s *parser.SelectStmt, node Node, ctx *resolveContext, cat c
 	for i, g := range c.GroupBy {
 		c.GroupBy[i] = replaceWritten(g, read)
 	}
+	if s.GroupingSets != nil { // its sets have the keys as s.GroupBy has them
+		now := make(map[string]parser.Expr, len(c.GroupBy))
+		for i, g := range s.GroupBy {
+			now[qualifiedGroupKey(g)] = c.GroupBy[i]
+		}
+		spec := *s.GroupingSets
+		spec.Sets = make([][]parser.Expr, len(s.GroupingSets.Sets))
+		for i, set := range s.GroupingSets.Sets {
+			for _, e := range set {
+				if g := now[qualifiedGroupKey(e)]; g != nil {
+					e = g
+				}
+				spec.Sets[i] = append(spec.Sets[i], e)
+			}
+		}
+		c.GroupingSets = &spec
+	}
 	c.OrderBy = slices.Clone(s.OrderBy)
 	for i, o := range c.OrderBy {
 		c.OrderBy[i].Expr = replaceWritten(o.Expr, read)

@@ -243,13 +243,15 @@ func newSQLBody(ctx *Context, r *catalog.Routine, names []string, use string) (*
 	return b, nil
 }
 
-// sqlFunctionKey names r with its types, "" if the plans depend on the fields of a record.
+// sqlFunctionKey names r with its types and the collation of the call, "" if the plans
+// depend on the fields of a record.
 func sqlFunctionKey(r *catalog.Routine, use string) string {
 	if r.OID == 0 {
 		return ""
 	}
 	key := make([]byte, 0, 64)
 	key = append(strconv.AppendUint(key, uint64(r.OID), 10), use...)
+	key = append(append(key, 0), r.InputCollation...)
 	add := func(t catalog.Type) bool {
 		key = append(append(key, 0), t.Name...)
 		if t.IsArray {

@@ -6179,8 +6179,15 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			clock, offset := sessionClock(d.TimeValue(), ctx)
 			return NewTimeTZDatum(clock, offset), nil
 		}
-		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+		if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
 			return NewTimeTZDatum(d.TimeValue(), d.TimeTZOffsetSecs()), nil
+		}
+		if d.Kind == KindTime && d.TimeSub == TimeSubTime { // time_timetz: today's offset of the session's zone
+			ts, offset, err := decodeTimeOnlyText(timeOfDayText(d), dateInputFromCtx(ctx), true)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewTimeTZDatum(ts, offset), nil
 		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
@@ -14719,6 +14726,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
+			if f.StringValue() == "" { // ReplaceAll would insert t before each character
+				return s, nil
+			}
 			return NewStringDatum(strings.ReplaceAll(s.StringValue(), f.StringValue(), t.StringValue())), nil
 		}
 	case "translate":
@@ -14941,6 +14951,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil || s.IsNull() || p.IsNull() {
 				return NullDatum, cmp.Or(e1, e2)
 			}
+			s, p = coerceBpcharArgDatum(x.Args[0], s), coerceBpcharArgDatum(x.Args[1], p)
 			return NewBoolDatum(strings.HasPrefix(s.StringValue(), p.StringValue())), nil
 		}
 	case "reverse":

@@ -121,6 +121,9 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 // coerceDistinct is coerceLiterals for IS DISTINCT FROM, which is a null test and no
 // comparison if one side is NULL.
 func coerceDistinct(cat catalog.Catalog, pos int, l, r *Expr) error {
+	if err := checkCollations(cat, *l, *r); err != nil {
+		return err
+	}
 	for _, e := range []Expr{*l, *r} {
 		if _, null := e.(*NullConst); null {
 			return nil
@@ -474,6 +477,13 @@ func coerceCaseLiterals(cat catalog.Catalog, c *CaseExpr) error {
 
 // coerceCaseResults casts the results of a CASE to their common type.
 func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
+	branches := make([]Expr, 0, len(c.Whens)+1)
+	for _, w := range c.Whens {
+		branches = append(branches, w.Then)
+	}
+	if err := checkCollations(cat, append(branches, c.Else)...); err != nil {
+		return err
+	}
 	results := []*Expr{}
 	if c.Else != nil {
 		results = append(results, &c.Else) // comes first in transformCaseExpr
@@ -539,6 +549,11 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 
 // coerceCommonArgs is coerceCommonTypeArgs with the values of the literals read.
 func coerceCommonArgs(cat catalog.Catalog, fc *FuncCall) error {
+	if fc.Name == "array_construct" {
+		if err := checkCollations(cat, fc.Args...); err != nil {
+			return err
+		}
+	}
 	if strings.EqualFold(fc.Name, "nullif") && len(fc.Args) == 2 {
 		if err := coerceLiterals(cat, fc.pos, "=", &fc.Args[0], &fc.Args[1]); err != nil {
 			return err
