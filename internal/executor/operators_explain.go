@@ -6580,6 +6580,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if sc, isStr := a.(*optimizer.StringConst); isStr && literalArgIsText(x, i) {
 				args[i] = quoteLiteral(sc.Value) + "::text"
 			}
+			if name == "nullif" && len(x.Args) == 2 {
+				if text, ok := comparedLiteralText(a, x.Args[1-i]); ok {
+					args[i] = text
+				}
+			}
 		}
 		if n := len(args); x.Variadic && n > 0 && isArrayExpr(x.Args[n-1]) {
 			args[n-1] = "VARIADIC " + args[n-1]
@@ -6740,6 +6745,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if _, isNull := e.(*optimizer.NullConst); isNull && nullLabel != "" {
 				return "NULL::" + nullLabel
 			}
+			if lit, ok := e.(*optimizer.StringConst); ok && !lit.BitString && nullLabel != "" {
+				return quoteLiteral(lit.Value) + "::" + nullLabel
+			}
 			return formatExprQual(e, reg, qualify)
 		}
 		for _, w := range x.Whens {
@@ -6750,7 +6758,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
+			if text, ok := comparedLiteralText(when, x.Operand); ok {
+				b.WriteString(text)
+			} else {
+				b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
+			}
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -6833,6 +6845,26 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return fmt.Sprintf("(%s).col%d", subPlanName(reg, x, x.Row.Plan), x.ColIdx+1)
 	}
 	return fmt.Sprintf("<%T>", e)
+}
+
+// comparedLiteralText is the string literal e with the type that the = operator for
+// other, of a string type, takes.
+func comparedLiteralText(e, other optimizer.Expr) (string, bool) {
+	lit, ok := e.(*optimizer.StringConst)
+	if !ok || lit.BitString || other == nil {
+		return "", false
+	}
+	t, ok := optimizer.ExprResultType(other)
+	if !ok || t.IsArray {
+		return "", false
+	}
+	switch label := nullConstTypeLabel(t); label {
+	case "text", "character varying":
+		return quoteLiteral(lit.Value) + "::text", true
+	case "bpchar", "name":
+		return quoteLiteral(lit.Value) + "::" + label, true
+	}
+	return "", false
 }
 
 // belowRelabel is e without the cast that a comparison of varchar with bpchar has

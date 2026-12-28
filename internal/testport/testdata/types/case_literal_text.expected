@@ -1,0 +1,41 @@
+create type en as enum ('a', 'b'); create domain dt as text; create table t (id int, note text, v varchar(5), b char(3), n name, e en, d date, x dt, bb bytea, bi bit(3)); insert into t values (1, 'q', 'v', 'c', 'n', 'a', '2020-01-01', 'x', 'y', '101');
+CREATE TYPE
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 1
+explain (verbose, costs off) select case when id > 1 then 'a' else note end, case when id > 1 then 'a' end, case when id > 1 then 'a' else 'b' end, case when id > 1 then 'a' else v end, case when id > 1 then 'a' else b end, case when id > 1 then 'a' else n end, case when id > 1 then 'a' else e end, case when id > 1 then '2020-01-01' else d end, case when id > 1 then 'a' else bb end, case when id > 1 then '110' else bi end from t;
+                                                                                                                                                                                                                                                               QUERY PLAN                                                                                                                                                                                                                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: CASE WHEN (id > 1) THEN 'a'::text ELSE note END, CASE WHEN (id > 1) THEN 'a'::text ELSE NULL::text END, CASE WHEN (id > 1) THEN 'a'::text ELSE 'b'::text END, CASE WHEN (id > 1) THEN 'a'::character varying ELSE v END, CASE WHEN (id > 1) THEN 'a'::bpchar ELSE b END, CASE WHEN (id > 1) THEN 'a'::name ELSE n END, CASE WHEN (id > 1) THEN 'a'::en ELSE e END, CASE WHEN (id > 1) THEN '2020-01-01'::date ELSE d END, CASE WHEN (id > 1) THEN '\x61'::bytea ELSE bb END, CASE WHEN (id > 1) THEN '110'::"bit" ELSE bi END
+(2 rows)
+
+explain (verbose, costs off) select coalesce(note, 'a'), coalesce(v, 'a'), coalesce(b, 'a'), coalesce(n, 'a'), coalesce(e, 'a'), coalesce(x, 'a'), greatest(note, 'a'), nullif(note, 'a'), array[note, 'a'], note || 'a', upper('a' || note), note in ('a', 'b'), v in ('a', 'b') from t;
+                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                     
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: COALESCE(note, 'a'::text), COALESCE(v, 'a'::character varying), COALESCE(b, 'a'::bpchar), COALESCE(n, 'a'::name), COALESCE(e, 'a'::en), COALESCE((x)::text, 'a'::text), GREATEST(note, 'a'::text), NULLIF(note, 'a'::text), ARRAY[note, 'a'::text], (note || 'a'::text), upper(('a'::text || note)), (note = ANY ('{a,b}'::text[])), ((v)::text = ANY ('{a,b}'::text[]))
+(2 rows)
+
+explain (verbose, costs off) select case note when 'a' then 1 else 2 end, case v when 'a' then 1 end, case b when 'a' then 1 end, case e when 'a' then 1 end from t;
+                                                                                                     QUERY PLAN                                                                                                      
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: CASE note WHEN 'a'::text THEN 1 ELSE 2 END, CASE v WHEN 'a'::text THEN 1 ELSE NULL::integer END, CASE b WHEN 'a'::bpchar THEN 1 ELSE NULL::integer END, CASE e WHEN 'a'::en THEN 1 ELSE NULL::integer END
+(2 rows)
+
+select case when id > 0 then 'a' else note end, case when id > 1 then 'a' else v end, case when id > 0 then 'a' else b end from t;
+ note | v | b 
+------+---+---
+ a    | v | a
+(1 row)
+
+explain (costs off) select 1 from t where case when id > 1 then 'a' else note end = 'b' order by case when id > 1 then 'a' else v end;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Sort
+   Sort Key: (CASE WHEN (id > 1) THEN 'a'::character varying ELSE v END)
+   ->  Seq Scan on t
+         Filter: (CASE WHEN (id > 1) THEN 'a'::text ELSE note END = 'b'::text)
+(4 rows)
+
