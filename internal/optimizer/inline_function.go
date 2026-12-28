@@ -373,11 +373,30 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		if x.Op == parser.OpAnd || x.Op == parser.OpOr {
 			return nonstrict
 		}
+		if x.Op == parser.OpConcat {
+			return f.concatProc(t, x)
+		}
+		plain := *x
+		plain.Left, plain.Right = uncompared(x.Left), uncompared(x.Right)
+		p, _ := f.procOf(t, &plain, foldOperands(&plain))
+		return p
+	case *IsDistinctFromExpr:
+		plain := *x
+		plain.Left, plain.Right = uncompared(x.Left), uncompared(x.Right)
+		p, _ := f.procOf(t, &plain, foldOperands(&plain))
+		return p
+	case *InExpr:
+		if slices.ContainsFunc(append([]Expr{x.Operand}, x.List...), func(e Expr) bool { return uncompared(e) != e }) {
+			return nil
+		}
 	case *UnaryOp:
 		if x.Op == parser.OpNot {
 			return quiet
 		}
 	case *CastExpr:
+		if x.Compared {
+			return quiet
+		}
 		if isUntypedString(x.Operand) {
 			if _, ok := isConstForm(x); !ok {
 				return &foldProc{volatile: 's', strict: true}
@@ -390,8 +409,16 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		}
 		plain := *x
 		plain.Typmod, plain.Assigned = 0, nil
-		p, _ := f.castProc(t, &plain)
-		return p
+		if p, _ := f.castProc(t, &plain); p != nil || target == 0 {
+			return p
+		}
+		from := t.typeOf(x.Operand)
+		if path, _ := f.c.FindCoercionPathway(target, from, parsefunc.CoerceExplicit); path == parsefunc.PathViaIO {
+			if volatile := f.c.IOVolatility(from, target); volatile != 0 {
+				return &foldProc{volatile: volatile, strict: true}
+			}
+		}
+		return nil
 	case *FuncCall:
 		switch {
 		case x.Op != nil:
@@ -413,4 +440,35 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 	}
 	p, _ := f.procOf(t, e, foldOperands(e))
 	return p
+}
+
+// concatProc is nodeProc of ||. Those with one side of any type are stable, but SQL
+// functions that are inlined: what is left is the output function of that type.
+func (f *folder) concatProc(t argTyper, x *BinaryOp) *foldProc {
+	p, _ := f.procOf(t, x, foldOperands(x))
+	if p == nil || p.volatile != 's' {
+		return p
+	}
+	out := &foldProc{volatile: 'i', strict: p.strict}
+	for _, side := range []Expr{x.Left, x.Right} {
+		if typ := t.typeOf(side); typ == parsefunc.TextOID || typ == parsefunc.UnknownOID {
+			continue
+		}
+		c := f.nodeProc(t, &CastExpr{Operand: side, TargetType: "text"})
+		if c == nil {
+			return nil
+		}
+		if c.volatile != 'i' {
+			out.volatile = c.volatile
+		}
+	}
+	return out
+}
+
+// uncompared is the operand that an operator of two types has.
+func uncompared(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && c.Compared {
+		return c.Operand
+	}
+	return e
 }

@@ -546,6 +546,13 @@ data directories of older versions (P14-22 and the like come last).
   of one name in different schemas are the same and ALTER COLLATION RENAME loses that of the column; a bare name is found without regard to
   search_path; CREATE TABLE AS and CREATE VIEW give their columns no collation; `ON CONFLICT (a COLLATE ...)` ignores it; DROP COLLATION
   does not see what uses it; EXPLAIN shows no schema; errors in CHECK and GENERATED of CREATE TABLE have no position
+- [x] P17-217 (done, test: script types/mutable_after_planning) A call of an overloaded function in the body of an SQL function was refused in
+  an index, a partition key or a generated column if one overload is not immutable; casts and operators were never asked, so an index on
+  `(a::date)`, `(c::text)` or `(d > c)` of a date and a timestamptz was made. Now the planned expression decides. Left: `d = ANY (ARRAY[c])`
+  of a date and a timestamptz is taken
+- [ ] P17-224 A partial index gives no parameterized path to most joins: `a JOIN u ON a.k = u.k WHERE a.v = 5` with an index a(k, id)
+  WHERE v = 5 is a hash join, in PostgreSQL a nested loop with `Index Cond: (k = u.k)`. The number of entries of such an index is estimated
+  from its predicate, so the noise of a division can cost one page more (`numIndexPages` in costindex.go)
 - [ ] P17-219 Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
   function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
   the lock manager, as in PostgreSQL
@@ -579,8 +586,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-137 (done) Whether a function may be in an index, a partition key or a generated column was asked of all functions with its name in
   any schema: an immutable one was refused because of its namesake. In a database other than the default one no function was found, so
   volatile ones were accepted. An SQL function that is not inlined (it has a FROM) counted by its body; now its own marker decides, as
-  does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
-  refused if one of the overloads is not immutable
+  does IMMUTABLE. Test: script types/function_mutability
 - [x] P18-136 (done) Two explicit collations that meet, as in `a COLLATE "C" || b COLLATE "x"`, in a function, an aggregate, CASE, ARRAY or a list, were no
   error; an unknown name after COLLATE was none either. Test: script types/collate_clause
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.

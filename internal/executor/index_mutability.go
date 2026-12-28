@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -241,11 +242,29 @@ func boundToTable(ctx *Context, e parser.Expr, tbl *catalog.Table) parser.Expr {
 
 // checkIndexPredicateMutability is CheckPredicate (indexcmds.c:1843).
 func checkIndexPredicateMutability(pred parser.Expr, tbl *catalog.Table, ctx *Context, pos int) error {
-	if pred == nil || !exprHasNonImmutableFunction(boundToTable(ctx, pred, tbl), ctx) {
+	return checkMutable(ctx, pred, tbl, pos, "functions in index predicate must be marked IMMUTABLE")
+}
+
+// checkMutable raises message if contain_mutable_functions_after_planning is true for e
+// over tbl. The names in e decide about what the planner does not know here.
+func checkMutable(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, message string) error {
+	if e == nil {
 		return nil
 	}
-	return &ExecError{Code: "42P17", Pos: pos,
-		Message: "functions in index predicate must be marked IMMUTABLE"}
+	_, err := checkPlanned(ctx, e, tbl, pos, message)
+	return err
+}
+
+func checkPlanned(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, message string) (constant bool, err error) {
+	e = boundToTable(ctx, e, tbl)
+	traits, err := optimizer.TraitsAfterPlanning(e, storedPlanCatalog(ctx), tbl)
+	if err != nil {
+		return false, planErrorAsExec(err)
+	}
+	if traits.Mutable || !traits.Known && exprHasNonImmutableFunction(e, ctx) {
+		return false, &ExecError{Code: "42P17", Pos: pos, Message: message}
+	}
+	return traits.Constant, nil
 }
 
 // checkIndexExprMutability is ComputeIndexAttrs' per-expression test
@@ -253,12 +272,8 @@ func checkIndexPredicateMutability(pred parser.Expr, tbl *catalog.Table, ctx *Co
 // for plain column keys — those are Vars upstream and are never tested.
 func checkIndexExprMutability(exprs []parser.Expr, tbl *catalog.Table, ctx *Context, pos int) error {
 	for _, e := range exprs {
-		if e == nil {
-			continue
-		}
-		if exprHasNonImmutableFunction(boundToTable(ctx, e, tbl), ctx) {
-			return &ExecError{Code: "42P17", Pos: pos,
-				Message: "functions in index expression must be marked IMMUTABLE"}
+		if err := checkMutable(ctx, e, tbl, pos, "functions in index expression must be marked IMMUTABLE"); err != nil {
+			return err
 		}
 	}
 	return nil
