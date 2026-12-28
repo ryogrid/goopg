@@ -4862,9 +4862,7 @@ func (r *Runtime) RefreshFrozenIDsAfterReplay(tag storage.BufferTag, line uint16
 		return // changed since by a later record of the same page
 	}
 	if oid, ids, ok := executor.ClassFrozenIDs(row.Data); ok {
-		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok {
-			tbl.RelFrozenXID, tbl.RelMinMXID = ids.XID, ids.Multi
-		}
+		executor.NoteFrozenIDs(cat, oid, tag.Rel.DBOid, ids)
 	}
 }
 

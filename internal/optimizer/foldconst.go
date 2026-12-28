@@ -551,6 +551,9 @@ func (f *folder) foldPlan(node Node) {
 		if n.Arg != nil {
 			n.Arg = f.fold(n.Arg)
 		}
+		if n.CheckToast != nil {
+			n.CheckToast = f.fold(n.CheckToast)
+		}
 		if n.StartBlock != nil {
 			n.StartBlock = f.fold(n.StartBlock)
 		}

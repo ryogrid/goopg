@@ -259,6 +259,11 @@ func (ctx *Context) colTypes(cols []catalog.Column) []colTypeInfo {
 	if !user {
 		return nil
 	}
+	return ctx.allColTypes(cols)
+}
+
+// allColTypes is resolveColTypes for the statement, which must not change it.
+func (ctx *Context) allColTypes(cols []catalog.Column) []colTypeInfo {
 	key := columnList{&cols[0], len(cols)}
 	info, ok := ctx.userColTypes[key]
 	if !ok {

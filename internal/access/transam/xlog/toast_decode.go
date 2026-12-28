@@ -212,7 +212,7 @@ func oldTupleExternal(keyOnly bool) externalFunc {
 // handled, whether or not it was published (ReorderBufferToastReset). A
 // later change of the row in the same transaction then sends them as
 // unchanged, as PG does, and a streamed transaction does not keep them.
-func (p *PgOutput) dropToast(leaf *RelationDef, c Change) {
+func dropToast(leaf *RelationDef, c Change) {
 	if c.toast == nil || len(c.toast.values) == 0 || len(c.NewTuple) == 0 {
 		return
 	}

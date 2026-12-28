@@ -1130,6 +1130,9 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 	}
 	old, err := loggedOldTuple(t.ctx, t.rel, t.cols, tup)
 	if err == nil {
+		t.external, err = externalValues(t.ctx, t.cols, &tup)
+	}
+	if err == nil {
 		if moved {
 			err = stampMovedPartitionOldTuple(t.ctx, s.Page(), t.ptr.Offset)
 		} else {
@@ -1141,6 +1144,9 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 	}
 	s.Unlock()
 	t.ctx.Pool.Unpin(s)
+	if err == nil && (t.deletes || moved) {
+		err = toastDeleteReplaced(t.ctx, t.rel, t.cols, t.external, nil)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1152,7 +1158,7 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 // so that they do not take it for a duplicate.
 func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (stored storage.ItemPointer, ok bool, err error) {
 	ctx := t.ctx
-	kept, err := t.keepToasted(tbl, oldRow, newRow)
+	kept, err := keepToasted(ctx, tbl, t.cols, oldRow, newRow)
 	if err != nil {
 		return stored, false, err
 	}
@@ -1184,6 +1190,9 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 	if stored, err = placeHeapTuple(ctx, t.rel, tup); err != nil {
 		return stored, false, err
 	}
+	if err = toastDeleteReplaced(ctx, t.rel, t.cols, t.external, &tup); err != nil {
+		return stored, false, err
+	}
 	if err = maintainUniqueIndexesForInsert(ctx, tbl, t.cols, newRow, stored); err != nil {
 		return stored, false, err
 	}
@@ -1192,7 +1201,7 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 
 // keepToasted returns newRow with the pointers of oldRow, the version before it, for
 // the values that have not changed, so that they are not stored again.
-func (t *rowTarget) keepToasted(tbl *catalog.Table, oldRow, newRow Row) (Row, error) {
+func keepToasted(ctx *Context, tbl *catalog.Table, cols []catalog.Column, oldRow, newRow Row) (Row, error) {
 	out := newRow
 	for i := range min(len(oldRow), len(newRow)) {
 		old, d := &oldRow[i], &newRow[i]
@@ -1200,7 +1209,7 @@ func (t *rowTarget) keepToasted(tbl *catalog.Table, oldRow, newRow Row) (Row, er
 			d.Kind != old.Kind || !bytes.Equal(d.BytesValue(), old.BytesValue()) {
 			continue
 		}
-		enc, err := encodeValuePGCtx(t.cols[i].Type, *old, t.ctx, 0)
+		enc, err := encodeValuePGCtx(cols[i].Type, *old, ctx, 0)
 		if err != nil {
 			return nil, err
 		}

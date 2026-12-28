@@ -86,18 +86,14 @@ func evalBtIndexCheck(x *optimizer.FuncCall, slot SlotView, ctx *Context, parent
 		return NullDatum, nil
 	}
 	idx, ok := btIndexResolve(argVal, im, ctx.CurrentDatabaseOid)
+	if db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid); !ok && argVal.Kind == KindInt {
+		if t, is := im.ToastParentTable(uint32(argVal.Int), db); is && t.HasToast && uint32(argVal.Int) == t.ToastIndexOID() {
+			_, idx = toastTableOf(ctx, t)
+			ok = true
+		}
+	}
 	if !ok {
 		if argVal.Kind == KindInt {
-			if _, isToast := im.ToastParentTable(uint32(argVal.Int)); isToast {
-				// Synthetic pg_toast_<oid>_index OID (catalog.go's
-				// toastIndexOidOffset scheme): goopg exposes it only as a
-				// pg_class/pg_index join target with no real backing index
-				// (mirrors the verify_heapam TOAST-heap case above) — no
-				// entry is ever actually stored there, so it is vacuously
-				// always a healthy, empty index. Report no findings instead
-				// of erroring.
-				return NullDatum, nil
-			}
 			if catalog.IsCapturedSystemRelation(uint32(argVal.Int)) {
 				// A captured system index pg_class lists (M0149-0001h1a35)
 				// with no goopg index behind it — sibling of the

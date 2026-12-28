@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
@@ -480,7 +481,7 @@ func (o *upsertOp) insertRows() error {
 				// Another session inserted the key since the probe. Cancel our
 				// row, if it was written, and handle the conflict below.
 				if specPtr.Offset != 0 {
-					if cerr := o.cancelSpeculativeRow(rel, specPtr); cerr != nil {
+					if cerr := o.cancelSpeculativeRow(rel, cols, specPtr); cerr != nil {
 						return cerr
 					}
 				}
@@ -638,7 +639,7 @@ func (o *upsertOp) insertRows() error {
 						}
 						if conflict != nil {
 							if retryPtr.Offset != 0 {
-								if cerr := o.cancelSpeculativeRow(rel, retryPtr); cerr != nil {
+								if cerr := o.cancelSpeculativeRow(rel, cols, retryPtr); cerr != nil {
 									return cerr
 								}
 							}
@@ -1406,6 +1407,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// column (StatusUpdate vs StatusNoKeyUpdate).
 	var upErr error
 	var oldImage []byte
+	var replaced []varatt.Pointer
 	if oldHdrTup, herr := storage.PageGetHeapTuple(pinned.Page(), oldPtr.Offset); herr == nil {
 		// heap_lock_tuple's TM_Updated / TM_Deleted: stamping the old version a
 		// second time would leave two live versions of the row. M0149-0124.
@@ -1422,6 +1424,9 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 			return errConflictRowChanged
 		}
 		if oldImage, upErr = loggedOldTuple(o.ctx, rel, cols, oldHdrTup); upErr == nil {
+			replaced, upErr = externalValues(o.ctx, cols, &oldHdrTup)
+		}
+		if upErr == nil {
 			upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
 		}
 	} else {
@@ -1460,8 +1465,19 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if uerr := checkUniqueIndexesForUpdate(o.ctx, tbl, cols, oldRow, updatedLeaf, false, o.plan.Pos()); uerr != nil {
 		return uerr
 	}
-	newPtr, err := writeHeapRowReturning(o.ctx, rel, cols, updatedLeaf)
+	kept, err := keepToasted(o.ctx, tbl, cols, oldRow, updatedLeaf)
 	if err != nil {
+		return err
+	}
+	tup, err := prepareHeapTuple(o.ctx, rel, cols, kept)
+	if err != nil {
+		return err
+	}
+	newPtr, err := placeHeapTuple(o.ctx, rel, tup)
+	if err != nil {
+		return err
+	}
+	if err := toastDeleteReplaced(o.ctx, rel, cols, replaced, &tup); err != nil {
 		return err
 	}
 	o.retTID, o.hasRetTID = newPtr, true
@@ -1850,7 +1866,7 @@ func (o *upsertOp) probeSpeculativeConflict(rel storage.RelFileNode, cols []cata
 // cancelSpeculativeRow stamps xmax=selfXID on a speculatively-inserted heap row,
 // making it dead to subsequent scans. Called when a post-insert speculative conflict
 // is detected and the new row must be discarded in favour of DO UPDATE / DO NOTHING.
-func (o *upsertOp) cancelSpeculativeRow(rel storage.RelFileNode, ptr storage.ItemPointer) error {
+func (o *upsertOp) cancelSpeculativeRow(rel storage.RelFileNode, cols []catalog.Column, ptr storage.ItemPointer) error {
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
@@ -1863,7 +1879,13 @@ func (o *upsertOp) cancelSpeculativeRow(rel storage.RelFileNode, ptr storage.Ite
 	// producer). This is a DELETE (StatusUpdate, keysUpdated=true) → no-op unless
 	// a non-conflicting locker survives; wired for sibling-path parity.
 	var serr error
+	var external []varatt.Pointer
 	if oldHdrTup, herr := storage.PageGetHeapTuple(pinned.Page(), ptr.Offset); herr == nil {
+		if external, err = externalValues(o.ctx, cols, &oldHdrTup); err != nil {
+			pinned.Unlock()
+			o.ctx.Pool.Unpin(pinned)
+			return err
+		}
 		serr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), ptr.Offset, oldHdrTup.Header, true)
 	} else {
 		serr = storage.PageSetHeapTupleXmax(pinned.Page(), ptr.Offset, effectiveWriterXID(o.ctx))
@@ -1877,7 +1899,10 @@ func (o *upsertOp) cancelSpeculativeRow(rel storage.RelFileNode, ptr storage.Ite
 	if serr != nil {
 		return serr
 	}
-	return derr
+	if derr != nil {
+		return derr
+	}
+	return toastDeleteReplaced(o.ctx, rel, cols, external, nil)
 }
 
 func (o *upsertOp) maintainArbiterRow(row Row, ptr storage.ItemPointer) error {

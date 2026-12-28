@@ -57,15 +57,13 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	}
 	copyHeap.Append = into(w.newRel)
 	st, err := copyHeap.Run()
-	stats := []vacuum.Stats{{NewRelFrozenXID: st.FrozenXID, NewRelMinMXID: st.MinMulti}}
+	var toastStats vacuum.RewriteStats
 	if err == nil && w.hasOld {
 		// The chunks of a value have the xmin and xmax of its row, so the same
 		// ones stay. They keep their identifiers.
 		toast := *copyHeap
 		toast.Old, toast.Order, toast.Reform, toast.Reserve, toast.Append = w.oldToast, nil, nil, 0, into(w.newToast)
-		var ts vacuum.RewriteStats
-		ts, err = toast.Run()
-		stats = append(stats, vacuum.Stats{NewRelFrozenXID: ts.FrozenXID, NewRelMinMXID: ts.MinMulti})
+		toastStats, err = toast.Run()
 		if err == nil {
 			err = w.indexToast()
 		}
@@ -89,7 +87,14 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	if err := setRewriteStats(ctx, tbl, true, int64(st.Live)); err != nil {
 		return err
 	}
-	return freezing.Finish(stats...)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && w.hasOld {
+		ofToast := *freezing
+		ofToast.tbl = im.ToastTable(tbl)
+		if err := ofToast.Finish(vacuum.Stats{NewRelFrozenXID: toastStats.FrozenXID, NewRelMinMXID: toastStats.MinMulti}); err != nil {
+			return err
+		}
+	}
+	return freezing.Finish(vacuum.Stats{NewRelFrozenXID: st.FrozenXID, NewRelMinMXID: st.MinMulti})
 }
 
 func rewriteError(err error) error {

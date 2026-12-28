@@ -3697,7 +3697,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	if err != nil {
 		return fmt.Errorf("loadUserTablesFromHeap: %w", err)
 	}
-	toastFileNodes, toastNames := map[uint32]uint32{}, map[uint32]string{}
+	toastRows := map[uint32]catalog.PGClassRow{}
 	var userTableRows []recoveredPGClassRow
 	for _, r := range classRows {
 		rec := r.(recoveredPGClassRow)
@@ -3721,8 +3721,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// TOAST relations (relkind 't'): their relfilenodes, for the
 		// tables whose pg_class row names a real one. M0149-0029c.
 		if rec.row.RelKind == "t" {
-			toastFileNodes[rec.row.OID] = rec.row.RelFileNode
-			toastNames[rec.row.OID] = rec.row.RelName
+			toastRows[rec.row.OID] = rec.row
 		}
 		if (rec.row.RelKind == "r" || rec.row.RelKind == "p" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
 			userTableRows = append(userTableRows, rec)
@@ -3944,10 +3943,15 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// detoasting and pg_class read PG's TOAST file. M0149-0029c.
 		if tr.RelToastRelid != 0 && tr.RelToastRelid != catalog.ToastRelOID(tr.OID) {
 			tbl.PGToastRelOID = tr.RelToastRelid
-			tbl.PGToastRelFileNode = toastFileNodes[tr.RelToastRelid]
+			tbl.PGToastRelFileNode = toastRows[tr.RelToastRelid].RelFileNode
 		}
 		tbl.HasToast = tr.RelToastRelid != 0
-		if name := toastNames[tr.RelToastRelid]; name != "" && name != fmt.Sprintf("pg_toast_%d", tr.OID) {
+		toast := toastRows[tr.RelToastRelid]
+		tbl.Toast.RelFrozenXID, tbl.Toast.RelMinMXID = storage.TransactionID(toast.RelFrozenXID), multixact.MultiXactId(toast.RelMinMXID)
+		if o := toast.RelOptions; len(o) > 2 {
+			tbl.ToastReloptions = strings.Split(o[1:len(o)-1], ",")
+		}
+		if name := toast.RelName; name != "" && name != fmt.Sprintf("pg_toast_%d", tr.OID) {
 			cat.RenameToastRel(tr.RelToastRelid, name)
 		}
 		tbl.OfTypeOID = tr.RelOfType
@@ -5014,6 +5018,13 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	for relid, rows := range byRelid {
 		tbl, ok := cat.LookupTableByOID(relid, nsDBOid)
 		if !ok {
+			if parent, ok := cat.ToastParentTable(relid, nsDBOid); ok {
+				if sz := sizeMap[relid]; sz.rowCount >= 0 {
+					parent.Toast.Stats = &catalog.TableStats{RowCount: sz.rowCount, Pages: int(sz.pages), Analyzed: true,
+						AllVisible: int32(max(sz.allVisible, 0)), AllVisibleSet: sz.allVisible >= 0}
+				}
+				continue
+			}
 			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
 				columns := make(map[int]catalog.ColumnStats, len(rows))
 				for _, sr := range rows {

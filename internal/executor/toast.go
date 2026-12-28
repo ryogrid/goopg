@@ -119,93 +119,14 @@ func needsDetoastPrefix(row Row, n int) bool {
 	return false
 }
 
-// writeHeapTupleToRel appends tuple to the last (or new) page of rel.
-// Lightweight version of writeHeapRowReturning that skips TOAST recursion
-// and FSM/VM updates (TOAST tables are not tracked in those maps).
-func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.HeapTuple) (tid storage.ItemPointer, err error) {
+// writeHeapTupleToRel adds a tuple to a relation other than the target of the
+// statement.
+func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.HeapTuple) (storage.ItemPointer, error) {
 	raw, err := tuple.MarshalBinary()
 	if err != nil {
-		return tid, err
+		return storage.ItemPointer{}, err
 	}
-	// Mirror markHeapInsertDirty/operators_storage.go's per-insert WAL
-	// discipline (not a bare ctx.Pool.MarkDirty): MarkDirty's FPI-on-
-	// first-dirty-only behaviour means the 2nd-4th TOAST chunk written
-	// into an already-dirty page in the same checkpoint epoch would
-	// otherwise produce zero WAL output, losing those chunks on an
-	// unclean crash before the next checkpoint even though the pointer
-	// in the (WAL-protected) main tuple survives. See deferral-ledger
-	// row appended by root-0022.
-	logHeap := ctx.Pool.LogHeapInsert()
-	tryAppend := func(blk storage.BlockNumber) (bool, error) {
-		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return false, err
-		}
-		slot.Lock()
-		if storage.IsNew(slot.Page()) {
-			if err := storage.InitPage(slot.Page()); err != nil {
-				slot.Unlock()
-				ctx.Pool.Unpin(slot)
-				return false, err
-			}
-		}
-		lineSlot, addErr := storage.PageAddHeapTuple(slot.Page(), tuple)
-		if addErr == nil {
-			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, raw)
-			// M0146-0063b: an insert leaves the page no longer all-visible
-			// (heap_insert's visibilitymap_clear).
-			if ctx.VM != nil {
-				ctx.VM.ClearBlockNoWAL(rel, blk)
-			}
-			slot.Unlock()
-			ctx.Pool.Unpin(slot)
-			if derr != nil {
-				return false, derr
-			}
-			tid = storage.ItemPointer{Block: blk, Offset: lineSlot}
-			return true, nil
-		}
-		slot.Unlock()
-		ctx.Pool.Unpin(slot)
-		if addErr.Error() == storage.ErrNoSpaceInPage.Error() {
-			return false, nil
-		}
-		return false, addErr
-	}
-loop:
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return tid, err
-	}
-	if nBlocks > 0 {
-		ok, err := tryAppend(nBlocks - 1)
-		if err != nil || ok {
-			return tid, err
-		}
-	}
-	slot, blk, err := ctx.Pool.PinNewWithXID(rel, ctx.Tx.XID)
-	if err != nil {
-		return tid, err
-	}
-	slot.Lock()
-	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
-	if err != nil {
-		retry := filledByOthers(slot.Page(), err)
-		slot.Unlock()
-		ctx.Pool.Unpin(slot)
-		if retry {
-			goto loop
-		}
-		return tid, err
-	}
-	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, raw)
-	// M0146-0063b: as above.
-	if ctx.VM != nil {
-		ctx.VM.ClearBlockNoWAL(rel, blk)
-	}
-	slot.Unlock()
-	ctx.Pool.Unpin(slot)
-	return storage.ItemPointer{Block: blk, Offset: lineSlot}, derr
+	return placeHeapTuple(ctx, rel, preparedHeapTuple{tuple: tuple, bytes: raw})
 }
 
 // DetoastValue returns the bytes, without a length word, of the value that a TOAST

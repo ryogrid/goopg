@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -1042,6 +1043,7 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	if err != nil {
 		return err
 	}
+	var replaced []varatt.Pointer
 	if found != nil {
 		// heap_update: no new index entries if the new version fits on the page
 		// and no indexed column changes.
@@ -1060,9 +1062,13 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 		if err := applyStampTuple(t, "update"); err != nil {
 			return err
 		}
+		replaced = t.external
 	}
 	ptr, err := placeHeapTuple(ctx, rel, tup)
 	if err != nil {
+		return err
+	}
+	if err := toastDeleteReplaced(ctx, rel, cols, replaced, &tup); err != nil {
 		return err
 	}
 	if tbl != nil {

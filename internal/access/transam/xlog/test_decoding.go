@@ -160,6 +160,7 @@ func (t *TestDecoding) Change(c Change) error {
 	if err := t.wroteChange(); err != nil {
 		return err
 	}
+	defer dropToast(rel, c)
 	var b strings.Builder
 	b.WriteString("table ")
 	b.WriteString(qualifiedName(rel))

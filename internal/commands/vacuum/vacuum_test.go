@@ -326,7 +326,7 @@ func TestVacuumVMSkipAndAllFrozenBits(t *testing.T) {
 	tx2.XID = xid2
 	mvccMgr.Commit(tx2)
 
-	const nBlocks = 4
+	const nBlocks = 40
 	if _, err := pool.ExtendRelationBatch(rel, nBlocks); err != nil {
 		t.Fatalf("ExtendRelationBatch: %v", err)
 	}
@@ -539,7 +539,7 @@ func TestVacuumTailTruncationKeepsVMSkippedBlocks(t *testing.T) {
 	tx1.XID = xid1
 	mvccMgr.Commit(tx1)
 
-	const nBlocks = 4
+	const nBlocks = 40
 	if _, err := pool.ExtendRelationBatch(rel, nBlocks); err != nil {
 		t.Fatalf("ExtendRelationBatch: %v", err)
 	}

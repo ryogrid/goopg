@@ -15,7 +15,7 @@ const (
 	PointerSize = 18
 
 	external  = 0x01 // the first byte, VARATT_IS_1B_E
-	tagOnDisk = 18   // VARTAG_ONDISK
+	TagOnDisk = 18   // VARTAG_ONDISK
 	// tagInside is VARTAG_INDIRECT, which is never on disk: the size and the bytes
 	// of a value as it is stored follow, in a tuple in memory.
 	tagInside = 1
@@ -66,7 +66,7 @@ func Inside(data []byte) (stored []byte, size int, ok bool) {
 
 // ParsePointer reads the pointer that stored begins with.
 func ParsePointer(stored []byte) (p Pointer, err error) {
-	if len(stored) < PointerSize || stored[0] != external || stored[1] != tagOnDisk {
+	if len(stored) < PointerSize || stored[0] != external || stored[1] != TagOnDisk {
 		return p, fmt.Errorf("invalid TOAST pointer % x", stored[:min(len(stored), PointerSize)])
 	}
 	u := func(at int) uint32 { return binary.LittleEndian.Uint32(stored[at:]) }
@@ -79,7 +79,7 @@ func ParsePointer(stored []byte) (p Pointer, err error) {
 
 // Append appends the pointer as it is in a row.
 func (p Pointer) Append(out []byte) []byte {
-	out = append(out, external, tagOnDisk)
+	out = append(out, external, TagOnDisk)
 	for _, v := range [...]uint32{uint32(p.RawSize), p.ExtInfo, p.ValueID, p.ToastRelID} {
 		out = binary.LittleEndian.AppendUint32(out, v)
 	}

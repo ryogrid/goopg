@@ -206,6 +206,7 @@ func toastSave(ctx *Context, toast *toastFiles, stored []byte) ([]byte, error) {
 		return nil, err
 	}
 	ptr := varatt.NewPointer(rawSize, len(data), compressed, id, toast.oid)
+	recordRelInsert(ctx, toast.oid, int64((len(data)+ToastMaxChunkSize-1)/ToastMaxChunkSize))
 	xmin, cid := effectiveWriterXID(ctx), ctx.outputCommandID()
 	for seq := int32(0); len(data) > 0; seq++ {
 		if err := checkInterrupts(ctx); err != nil {

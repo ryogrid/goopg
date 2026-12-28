@@ -369,7 +369,7 @@ func (p *PgOutput) Change(c Change) error {
 		return nil
 	}
 	leaf := rel
-	defer func() { p.dropToast(leaf, c) }()
+	defer func() { dropToast(leaf, c) }()
 	if !relationIsPublishable(rel) {
 		// System catalogs never reach the output plugin: reorderbuffer.c
 		// skips a change whose relation is not RelationIsLogicallyLogged

@@ -787,11 +787,12 @@ type Table struct {
 	// `docs/design/0125-0043-smalldimension-name-tag-extinction.md`.
 	SmallDimension bool
 
-	// RelFrozenXID and RelMinMXID are pg_class.relfrozenxid and relminmxid, of
-	// a relation and its TOAST table: neither has an older id. Zero means that
-	// they are not known.
+	// RelFrozenXID and RelMinMXID are pg_class.relfrozenxid and relminmxid: the
+	// relation has no older id. Zero means that they are not known.
 	RelFrozenXID storage.TransactionID
 	RelMinMXID   multixact.MultiXactId
+	// Toast is the same of the TOAST relation.
+	Toast ToastState
 
 	// CheckConstraints holds the raw SQL expressions for table-level and
 	// column-level CHECK constraints. M0097-0014.
@@ -9128,6 +9129,11 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// M0118-0008 TOAST-exposure slice 1 (0118-0084).
 		if hasToastRel {
 			toastOID := int(t.ToastOID())
+			toast := ToastTableNamed(t, "")
+			toastPages, toastTuples := "0", "-1"
+			if st := toast.Stats; st != nil && st.Analyzed {
+				toastPages, toastTuples = strconv.Itoa(st.Pages), strconv.FormatInt(st.RowCount, 10)
+			}
 			toastFile := strconv.Itoa(int(t.ToastFileOID()))
 			// reloptions is NULL unless the table set explicit toast.* params.
 			toastReloptions := ""
@@ -9145,9 +9151,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"2",                    // 6:  relam (heap: RELKIND_TOASTVALUE has a table AM)
 				toastFile,              // 7:  relfilenode
 				strconv.Itoa(int(t.Tablespace)), // 8:  reltablespace
-				"0",                    // 9:  relpages
-				"0",                    // 10: reltuples
-				c.relAllVisibleCell(t), // 11: relallvisible
+				toastPages,             // 9:  relpages
+				toastTuples,            // 10: reltuples
+				c.relAllVisibleCell(toast), // 11: relallvisible
 				"0",                    // 12: relallfrozen
 				"0",                    // 13: reltoastrelid
 				"t",                    // 14: relhasindex (pg_toast_<oid>_index)
@@ -9165,8 +9171,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"n",                    // 26: relreplident
 				"f",                    // 27: relispartition
 				"0",                    // 28: relrewrite
-				frozenXID,              // 29: relfrozenxid
-				minMXID,                // 30: relminmxid
+				strconv.FormatUint(uint64(max(toast.RelFrozenXID, storage.FirstNormalTransactionID)), 10), // 29: relfrozenxid
+				strconv.FormatUint(uint64(max(toast.RelMinMXID, multixact.FirstMultiXactId)), 10),         // 30: relminmxid
 				"",                     // 31: relacl (NULL)
 				toastReloptions,        // 32: reloptions ({autovacuum_enabled=false})
 				"",                     // 33: relpartbound

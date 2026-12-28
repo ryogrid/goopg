@@ -4186,9 +4186,26 @@ func stampMovedPartitionOldTuple(ctx *Context, page storage.Page, slot uint16) e
 // old tuple: RelationIsLogicallyLogged at wal_level = logical with REPLICA
 // IDENTITY FULL, or with an out-of-line value that can belong to the identity
 // (heap_update → ExtractReplicaIdentity, heapam.c).
-func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, old *storage.HeapTuple) bool {
+func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, old *storage.HeapTuple) (bool, error) {
 	tbl := logicallyLoggedTable(ctx, rel)
-	return tbl != nil && (catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' || old.Header.Infomask&storage.HeapHasExternal != 0)
+	if tbl == nil || catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' {
+		return tbl != nil, nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || old.Header.Infomask&storage.HeapHasExternal == 0 {
+		return false, nil
+	}
+	row, err := ctx.decodeHeapTuple(cols, *old)
+	if err != nil {
+		return false, err
+	}
+	ident := xlog.IdentityColumns(im, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	for i, c := range cols {
+		if row[i].Kind == KindToastPointer && (ident == nil || ident[c.Name]) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // logicallyLoggedTable returns the table of rel if its changes are decoded
@@ -4315,6 +4332,24 @@ func tryApplyHOTUpdate(
 		ctx.Pool.Unpin(s)
 		return false, nil
 	}
+	external, err := externalValues(ctx, cols, &oldTuple)
+	// heap_update logs the old tuple for logical decoding when the
+	// relation's replica identity is FULL (ExtractReplicaIdentity); captured
+	// before the stamp below rewrites its xmax. A HOT update changes no key
+	// column, so DEFAULT / USING INDEX identities need none.
+	var oldImage []byte
+	logsOld := false
+	if err == nil {
+		logsOld, err = hotUpdateLogsOldTuple(ctx, rel, cols, &oldTuple)
+	}
+	if err == nil && logsOld {
+		oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple)
+	}
+	if err != nil {
+		s.Unlock()
+		ctx.Pool.Unpin(s)
+		return false, err
+	}
 	newSlot, addErr := storage.PageAddHeapTuple(s.Page(), tup)
 	if addErr != nil && errors.Is(addErr, storage.ErrNoSpaceInPage) {
 		// Page full: attempt opportunistic pruning before giving up on HOT.
@@ -4352,19 +4387,6 @@ func tryApplyHOTUpdate(
 	// instead of clobbering it with the plain single-xid stamp (M0118-0004
 	// producer). A HOT update never changes a key column, so the updater status
 	// is always no-key (keysUpdated=false).
-	// heap_update logs the old tuple for logical decoding when the
-	// relation's replica identity is FULL (ExtractReplicaIdentity); captured
-	// before the stamp below rewrites its xmax. A HOT update changes no key
-	// column, so DEFAULT / USING INDEX identities need none.
-	var oldImage []byte
-	if hotUpdateLogsOldTuple(ctx, rel, &oldTuple) {
-		var err error
-		if oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple); err != nil {
-			s.Unlock()
-			ctx.Pool.Unpin(s)
-			return false, err
-		}
-	}
 	stampErr := func() error {
 		// Carry the old tuple's non-conflicting lockers forward onto the new
 		// version BEFORE re-stamping the old tuple's xmax (the stamp below
@@ -4428,6 +4450,9 @@ func tryApplyHOTUpdate(
 	}
 	s.Unlock()
 	ctx.Pool.Unpin(s)
+	if derr == nil {
+		derr = toastDeleteReplaced(ctx, rel, cols, external, &new)
+	}
 	return true, derr
 }
 

@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // Freezing is the part of a VACUUM of a relation that freezes and keeps account
@@ -42,48 +43,66 @@ func StartFreezing(opts *vacuum.VacuumOptions, pool *storage.Pool, mgr *transam.
 	return f, nil
 }
 
-// Finish stores the horizons after the VACUUM, which has frozen the relation's
-// TOAST table too if that exists.
-func (f *Freezing) Finish(stats ...vacuum.Stats) error {
-	to := FrozenIDs{XID: stats[0].NewRelFrozenXID, Multi: stats[0].NewRelMinMXID}
-	for _, st := range stats {
-		if st.NewRelFrozenXID == storage.InvalidTransactionID {
-			return nil // it has skipped pages that can have older ids
-		}
-		to.lower(FrozenIDs{XID: st.NewRelFrozenXID, Multi: st.NewRelMinMXID})
+// Finish stores the horizons after the VACUUM.
+func (f *Freezing) Finish(st vacuum.Stats) error {
+	if st.NewRelFrozenXID == storage.InvalidTransactionID {
+		return nil // it has skipped pages that can have older ids
 	}
+	to := FrozenIDs{XID: st.NewRelFrozenXID, Multi: st.NewRelMinMXID}
 	if f.inRow {
 		var err error
 		if to, err = f.store.updateRelation(f.dbOid, f.tbl.OID, to); err != nil {
 			return err
 		}
-		if toast := f.tbl.ToastRows.RelOID; toast != 0 {
-			if _, err = f.store.updateRelation(f.dbOid, toast, to); err != nil {
-				return err
-			}
-		}
 	}
 	f.tbl.RelFrozenXID, f.tbl.RelMinMXID = to.XID, to.Multi
 	// tbl can be a copy.
 	if im, ok := underlyingInMemory(f.cat); ok {
-		if live, db, ok := im.LookupTableByOIDAllDBs(f.tbl.OID); ok && db == f.dbOid {
-			live.RelFrozenXID, live.RelMinMXID = to.XID, to.Multi
-		}
+		NoteFrozenIDs(im, f.tbl.OID, f.dbOid, to)
 	}
 	return nil
 }
 
-// VacuumToast freezes the TOAST table of the relation in the file rel. goopg has
-// no pg_class row for it: the relation's horizons are for both.
-func VacuumToast(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode, opts vacuum.VacuumOptions) (st vacuum.Stats, ok bool, err error) {
-	toast := ToastRelFor(rel)
-	if !pool.Exists(toast) {
-		return st, false, nil
+// NoteFrozenIDs keeps the horizons in the pg_class row of a relation, which can be
+// a TOAST relation, in memory too.
+func NoteFrozenIDs(im *catalog.InMemory, oid, dbOid uint32, ids FrozenIDs) {
+	if t, db, ok := im.LookupTableByOIDAllDBs(oid); ok {
+		if db == dbOid {
+			if t.HasToast && t.Toast.RelFrozenXID == storage.InvalidTransactionID {
+				t.Toast.RelFrozenXID, t.Toast.RelMinMXID = t.RelFrozenXID, t.RelMinMXID
+			}
+			t.RelFrozenXID, t.RelMinMXID = ids.XID, ids.Multi
+		}
+	} else if t, ok := im.ToastParentTable(oid, dbOid); ok && oid == t.ToastOID() {
+		t.Toast.RelFrozenXID, t.Toast.RelMinMXID = ids.XID, ids.Multi
 	}
-	defer vacuum.LockRelationForVacuum(toast)()
-	opts.Truncate, opts.LockForTruncate = false, nil
-	opts.FlushDeadItems, opts.LastDeadItems, opts.MaxDeadItemBytes, opts.Progress = nil, nil, 0, nil
-	st, err = vacuum.VacuumWithOptions(pool, mgr, toast, opts)
+}
+
+// toastTarget is the TOAST relation of a table.
+func toastTarget(ctx *Context, tbl *catalog.Table) (t vacuumTarget, ok bool) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || !tbl.HasToast || tbl.PartitionMethod != "" {
+		return t, false
+	}
+	rel := ToastRelFor(ctx.Catalog.RelFileNode(tbl))
+	return vacuumTarget{tbl: im.ToastTable(tbl), heapRel: &rel, toastOf: tbl}, true
+}
+
+// vacuumToast is the VACUUM of a TOAST relation. The gate of its table keeps the
+// files.
+func (o *vacuumOp) vacuumToast(vs *parser.VacuumStmt, t vacuumTarget, skipLocked bool, ages vacuum.FreezeAges) (st vacuum.Stats, ok bool, err error) {
+	ctx := o.ctx
+	main, release, ok, err := ctx.gateRelation(t.toastOf, lmgr.ShareUpdateExclusiveLock, skipLocked)
+	if err != nil || !ok {
+		return st, ok, err
+	}
+	defer release()
+	if !relationStillExists(ctx, t.toastOf) {
+		return st, true, nil
+	}
+	now, _ := toastTarget(ctx, t.toastOf)
+	now.main = main
+	st, err = o.vacuumRelation(vs, now, *now.heapRel, ages)
 	return st, true, err
 }
 

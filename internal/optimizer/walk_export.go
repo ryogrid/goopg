@@ -460,6 +460,9 @@ func nodeOwnExprs(n Node) []Expr {
 		if t.Arg != nil {
 			exprs = append(exprs, t.Arg)
 		}
+		if t.CheckToast != nil {
+			exprs = append(exprs, t.CheckToast)
+		}
 		if t.StartBlock != nil {
 			exprs = append(exprs, t.StartBlock)
 		}

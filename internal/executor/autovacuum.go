@@ -205,7 +205,7 @@ func (w *AutovacuumWorker) Run(stop context.Context) error {
 			if ids, ok, err := (frozenStore{pool: ctx.Pool, mgr: ctx.TxnMgr}).relation(tableCatalogHeapDBOid(ctx), t.tbl.OID); err == nil && ok {
 				t.ids = ids
 			}
-			if need := w.need(ctx, t); need.any() && (t.idsOnly || relationStillExists(ctx, t.tbl)) {
+			if need := w.need(ctx, t); need.any() && (t.idsOnly || t.toastOf != nil || relationStillExists(ctx, t.tbl)) {
 				did = true
 				w.process(ctx, t, need)
 			}
@@ -222,6 +222,9 @@ func (n AutovacuumNeed) any() bool { return n.Vacuum || n.Analyze }
 func (w *AutovacuumWorker) need(ctx *Context, t vacuumTarget) AutovacuumNeed {
 	need := AutovacuumNeeds(ctx, t.tbl, t.ids)
 	need.Analyze = need.Analyze && !t.idsOnly && !t.tbl.ForeignDroppedColumn
+	if t.toastOf != nil {
+		need.Analyze = false
+	}
 	return need
 }
 
@@ -263,7 +266,27 @@ func (w *AutovacuumWorker) targets(ctx *Context) ([]vacuumTarget, error) {
 		}
 		out = append(out, t)
 	}
+	for _, t := range out {
+		if toast, ok := toastTarget(ctx, t.tbl); ok && !t.idsOnly {
+			if len(t.tbl.ToastReloptions) == 0 {
+				toast.tbl = withAutovacuumOptions(t.tbl, toast.tbl)
+			}
+			if toast.ids, ok = rows[toast.tbl.OID]; !ok {
+				toast.ids = FrozenIDs{XID: toast.tbl.RelFrozenXID, Multi: toast.tbl.RelMinMXID}
+			}
+			out = append(out, toast)
+		}
+	}
 	return out, nil
+}
+
+// withAutovacuumOptions is toast with the options of its table, which count if it
+// has none.
+func withAutovacuumOptions(tbl, toast *catalog.Table) *catalog.Table {
+	t := *tbl
+	t.OID, t.RelFileNodeOID, t.Schema, t.Name = toast.OID, toast.RelFileNodeOID, toast.Schema, toast.Name
+	t.Columns, t.Stats, t.RelFrozenXID, t.RelMinMXID = toast.Columns, toast.Stats, toast.RelFrozenXID, toast.RelMinMXID
+	return &t
 }
 
 // process is autovacuum_do_vac_analyze.
@@ -292,8 +315,12 @@ func (w *AutovacuumWorker) process(ctx *Context, t vacuumTarget, need Autovacuum
 
 	ctx.Autovacuum = true
 	rel := ctx.Catalog.RelFileNode(tbl)
+	wanted := rel
 	if t.heapRel != nil {
-		rel = *t.heapRel
+		rel, wanted = *t.heapRel, *t.heapRel
+	}
+	if t.toastOf != nil {
+		wanted = ctx.Catalog.RelFileNode(t.toastOf)
 	}
 	ctx.VacuumDelay = vacuumDelay(ctx, func() (float64, int) { return w.costs(ctx, tbl, balance) }, func() error {
 		if ctx.Ctx.Err() != nil {
@@ -301,7 +328,7 @@ func (w *AutovacuumWorker) process(ctx *Context, t vacuumTarget, need Autovacuum
 		}
 		// Somebody who wants to work on the table's file waits until the
 		// deadlock check, and then cancels a worker that is in the way.
-		if !need.Wraparound && vacuum.RelationWantedFor(rel) > w.deadlockTimeout(ctx) {
+		if !need.Wraparound && vacuum.RelationWantedFor(wanted) > w.deadlockTimeout(ctx) {
 			return &ExecError{Code: "57014", Message: "canceling autovacuum task"}
 		}
 		return nil
@@ -382,6 +409,15 @@ func (w *AutovacuumWorker) costs(ctx *Context, tbl *catalog.Table, balance bool)
 }
 
 func (w *AutovacuumWorker) vacuum(ctx *Context, t vacuumTarget, rel storage.RelFileNode, wraparound bool) (stats vacuum.Stats, err error) {
+	vs := &parser.VacuumStmt{}
+	op := &vacuumOp{plan: &optimizer.Utility{Stmt: vs}, ctx: ctx}
+	if t.toastOf != nil {
+		stats, ok, err := op.vacuumToast(vs, t, !wraparound, w.freezeAges(ctx, t.tbl))
+		if err == nil && !ok {
+			err = errLockNotAvailable
+		}
+		return stats, err
+	}
 	var release func()
 	if t.heapRel != nil {
 		ok := true
@@ -407,8 +443,6 @@ func (w *AutovacuumWorker) vacuum(ctx *Context, t vacuumTarget, rel storage.RelF
 		}
 	}
 	defer release()
-	vs := &parser.VacuumStmt{}
-	op := &vacuumOp{plan: &optimizer.Utility{Stmt: vs}, ctx: ctx}
 	return op.vacuumRelation(vs, t, rel, w.freezeAges(ctx, t.tbl))
 }
 

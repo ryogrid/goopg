@@ -230,11 +230,11 @@ func (w *tableRewrite) abandon() {
 // savepoint, switches back. The caller writes the pg_class row.
 func (w *tableRewrite) swap() error {
 	ctx, tbl := w.ctx, w.tbl
-	prevFile, prevStats := tbl.RelFileNodeOID, tbl.Stats
+	prevFile, prevStats, prevToast := tbl.RelFileNodeOID, tbl.Stats, tbl.Toast
 	prevToastFile, prevIndexFile, had := tbl.PGToastRelFileNode, tbl.ToastIndexFileNode, tbl.HasToast
 	if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 		sess.RecordSavepointUndo(func() {
-			tbl.RelFileNodeOID, tbl.Stats = prevFile, prevStats
+			tbl.RelFileNodeOID, tbl.Stats, tbl.Toast = prevFile, prevStats, prevToast
 			tbl.PGToastRelFileNode, tbl.ToastIndexFileNode, tbl.HasToast = prevToastFile, prevIndexFile, had
 			w.abandon()
 		})
@@ -253,6 +253,12 @@ func (w *tableRewrite) swap() error {
 	if w.hasOld {
 		if err := dropRelationStorage(ctx, w.oldToast, true); err != nil {
 			return err
+		}
+		if t, ok := toastTarget(ctx, tbl); ok && t.tbl.Stats != nil {
+			tbl.Toast.Stats = nil
+			if err := persistRelSize(ctx, t.tbl, -1, 0); err != nil {
+				return err
+			}
 		}
 	}
 	if ctx.Pool.Exists(w.oldIndex) {

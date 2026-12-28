@@ -2,7 +2,9 @@ package catalog
 
 import (
 	"strconv"
+	"strings"
 
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -114,12 +116,33 @@ func (c *InMemory) ToastTable(t *Table) *Table {
 
 // ToastTableNamed is ToastTable with the name known.
 func ToastTableNamed(t *Table, name string) *Table {
-	return &Table{
+	toast := &Table{
 		OID: t.ToastOID(), RelFileNodeOID: t.ToastFileOID(), Schema: "pg_toast", Name: name, Columns: ToastCols,
 		DBOid: t.DBOid, Owner: t.OwnerOID(), Tablespace: t.Tablespace,
 		Temp: t.Temp, TempOwner: t.TempOwner, Unlogged: t.Unlogged,
-		RelFrozenXID: t.RelFrozenXID, RelMinMXID: t.RelMinMXID,
+		RelFrozenXID: t.Toast.RelFrozenXID, RelMinMXID: t.Toast.RelMinMXID, Stats: t.Toast.Stats,
 	}
+	if toast.RelFrozenXID == storage.InvalidTransactionID { // it began with the table
+		toast.RelFrozenXID, toast.RelMinMXID = t.RelFrozenXID, t.RelMinMXID
+	}
+	if len(t.ToastReloptions) > 0 {
+		ApplyTableReloptions(toast, "{"+strings.Join(t.ToastReloptions, ",")+"}")
+	}
+	return toast
+}
+
+// ToastState is what a VACUUM leaves in the pg_class row of a TOAST relation.
+type ToastState struct {
+	Stats        *TableStats
+	RelFrozenXID storage.TransactionID
+	RelMinMXID   multixact.MultiXactId
+}
+
+// SetToastState keeps the state of toast, which ToastTable has made for t.
+func (c *InMemory) SetToastState(t, toast *Table) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.Toast = ToastState{Stats: toast.Stats, RelFrozenXID: toast.RelFrozenXID, RelMinMXID: toast.RelMinMXID}
 }
 
 // ToastIndexRelFileNode is the file of the index of the TOAST relation that

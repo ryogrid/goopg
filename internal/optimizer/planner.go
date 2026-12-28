@@ -9950,7 +9950,7 @@ func planTSTokenType(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, l
 // positional argument is the relation; the optional 5th/6th positional arguments
 // (matching the upstream signature relation, on_error_stop, check_toast, skip,
 // startblock, endblock) are the block-range bounds. The intermediate
-// on_error_stop / check_toast / skip arguments are accepted (so the upstream
+// on_error_stop / skip arguments are accepted (so the upstream
 // argument list type-checks) but carry no semantics here — see the VerifyHeapam
 // node doc. Output schema is the upstream SETOF (blkno int8, offnum int8,
 // attnum int4, msg text). M0110-0003.
@@ -9973,20 +9973,23 @@ func planVerifyHeapam(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if ctx == nil {
 		ctx = &resolveContext{cat: cat}
 	}
-	arg, err := resolveExpr(tf.Args[0], ctx)
-	if err != nil {
-		return nil, rangeBinding{}, err
-	}
-	var startBlock, endBlock Expr
-	if len(tf.Args) >= 5 {
-		if startBlock, err = resolveExpr(tf.Args[4], ctx); err != nil {
+	names := []string{"relation", "on_error_stop", "check_toast", "skip", "startblock", "endblock"}
+	args := make([]Expr, len(names))
+	for i, a := range tf.Args {
+		at := i
+		if i < len(tf.ArgNames) && tf.ArgNames[i] != "" {
+			at = slices.Index(names, tf.ArgNames[i])
+		}
+		if at < 0 || at >= len(names) || args[at] != nil {
+			return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "42883", Message: "function verify_heapam does not have these arguments"}
+		}
+		var err error
+		if args[at], err = resolveExpr(a, ctx); err != nil {
 			return nil, rangeBinding{}, err
 		}
 	}
-	if len(tf.Args) >= 6 {
-		if endBlock, err = resolveExpr(tf.Args[5], ctx); err != nil {
-			return nil, rangeBinding{}, err
-		}
+	if args[0] == nil {
+		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "42883", Message: "verify_heapam requires a relation argument"}
 	}
 
 	alias := rv.Alias
@@ -10004,7 +10007,7 @@ func planVerifyHeapam(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		schema[i] = SchemaColumn{Name: colNames[i], Type: catalog.Type{Name: colTypes[i]}, SourceTableIdx: sourceIdx}
 		cols[i] = catalog.Column{Name: colNames[i], Type: catalog.Type{Name: colTypes[i]}, Ordinal: i}
 	}
-	node := &VerifyHeapam{pos: tf.Pos(), Arg: arg, StartBlock: startBlock, EndBlock: endBlock, schema: schema}
+	node := &VerifyHeapam{pos: tf.Pos(), Arg: args[0], CheckToast: args[2], StartBlock: args[4], EndBlock: args[5], schema: schema}
 	tbl := &catalog.Table{Name: alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	return node, b, nil

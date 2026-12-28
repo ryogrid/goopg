@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/catalog"
@@ -109,6 +110,8 @@ type rowTarget struct {
 	follow bool
 	// deletes and locks are set if the change is no update.
 	deletes, locks bool
+	// external are the values out of line of the version that was marked as deleted.
+	external []varatt.Pointer
 }
 
 // waitingFor says for what settle waits, at a version whose state is st. prior is the
