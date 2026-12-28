@@ -2573,7 +2573,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// unconditional.
 		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat)
 		var err error
-		if s, err = use.dropUnusedAggregates(s, ctx, cat); err != nil {
+		if err = checkWindowConstants(s, ctx, cat); err != nil {
+			return nil, err
+		}
+		if s, err = use.dropUnusedCalls(s, ctx, cat); err != nil {
 			return nil, err
 		}
 		ctx.rootCheapestTotal = needsAggregateStage(s, ctx, cat)
@@ -7950,7 +7953,7 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 		len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil ||
 		len(s.OrderBy) > 0 || s.Distinct || len(s.DistinctOn) > 0 ||
 		s.Limit != nil || s.Offset != nil || s.WithTies ||
-		s.With != nil || len(s.Locking) > 0 {
+		s.With != nil || len(s.Locking) > 0 || needsWindowStage(s) {
 		return true
 	}
 	return derivedSubqueryComputes(inner)
