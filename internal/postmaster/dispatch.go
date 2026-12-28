@@ -3193,7 +3193,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		for i, sc := range schema {
 			fields[i] = wireFieldDescription(ctx.Catalog, ctx.CurrentDatabaseOid, sc.Name, sc.Type)
 			fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-			setWireTypeOverride(&fields[i], sc.WireTypeOID)
+			setWireTypeOverride(&fields[i], sc.WireOverride())
 		}
 		if err := w.WriteRowDescription(fields); err != nil {
 			_ = op.Close()

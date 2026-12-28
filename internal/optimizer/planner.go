@@ -8440,6 +8440,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				}
 			}
 			retType := catalog.Type{Name: "int8"} // generate_series default
+			var domain catalog.DomainOIDs
 			// Check if this is an unnest SRF and get its element type.
 			for _, u := range unnests {
 				if u.colIdx == i {
@@ -8457,7 +8458,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
 						if resolved, err2 := resolve(fc2.Args[0]); err2 == nil {
-							arrType = unnestType(cat, resolved).Name
+							arrType, domain = unnestType(cat, resolved).Name, elementDomain(cat, resolved)
 						}
 					}
 					retType = catalog.Type{Name: arrType}
@@ -8478,7 +8479,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					break
 				}
 			}
-			schema[i] = SchemaColumn{Name: name, Type: retType}
+			schema[i] = SchemaColumn{Name: name, Type: retType, Domain: domain}
 			// otherExprs[i] stays nil — executor fills this from SRF
 		} else {
 			expr, err := resolve(t.Expr)

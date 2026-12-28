@@ -659,7 +659,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		for i, sc := range schema {
 			res.Fields[i] = wireFieldDescription(s.cfg.Catalog, connDBOid, sc.Name, sc.Type)
 			res.Fields[i].TableOID, res.Fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-			setWireTypeOverride(&res.Fields[i], sc.WireTypeOID)
+			setWireTypeOverride(&res.Fields[i], sc.WireOverride())
 		}
 	}
 

@@ -491,6 +491,9 @@ type Column struct {
 	// Domain is what DeclaredTypeName says of a stored column for the output column
 	// of a query. Only the planner sets it.
 	Domain DomainOIDs `json:"-"`
+	// NoDims says that attndims is 0 although the column is an array: the type
+	// was not written in DDL but comes from a query or from another table.
+	NoDims bool
 	// Storage is the column storage type: "plain", "main", "external", "extended".
 	// Empty means the default for the column's type.
 	Storage string
