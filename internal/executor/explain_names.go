@@ -836,6 +836,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.Delete:
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Merge:
+		if p.Tree == nil {
+			return p.Target.Name, true
+		}
+		return targetBaseName(p.Target, p.Tree.Alias, nil), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).
@@ -1165,7 +1170,8 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan,
+		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 		return true
 	}
 	return false

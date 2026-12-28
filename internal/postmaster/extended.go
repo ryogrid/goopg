@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"time"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -229,9 +230,6 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 		return &extendedMessageError{Code: errcodes.DuplicatePstatement, Message: fmt.Sprintf("prepared statement %q already exists", name), Routine: "StorePreparedStatement"}
 	}
 	state.statements[name] = stmt
-	if name == "" {
-		state.dropPortal("")
-	}
 	return nil
 }
 
@@ -417,7 +415,9 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 		)
 	}
 	if portalName == "" {
-		state.dropPortal("")
+		if err := state.dropPortal(""); err != nil {
+			return portalError(err, "postmaster.handleBindFrame")
+		}
 	} else {
 		_, exists := state.portals[portalName]
 		if !exists && state.connTx != nil {
@@ -639,7 +639,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 		if connTx.IsFailed() { // the error closed its plan, the portal stays until ROLLBACK
 			return &extendedMessageError{Code: "25P02", Message: abortedBlockMessage, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
-		state.dropPortal(portalName)
+		_ = state.dropPortal(portalName) // it is closed
 		return noPortal(portalName), nil
 	}
 	if res := portal.Result; res != nil && !res.Empty {
@@ -750,15 +750,15 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 		} else {
 			state.prepared.Delete(name)
 		}
+		var err error
 		for pname, p := range state.portals {
 			if p.Statement != nil && p.Statement.Name == name {
-				state.dropPortal(pname)
+				err = cmp.Or(err, state.dropPortal(pname))
 			}
 		}
-		return nil
+		return portalError(err, "postmaster.handleCloseFrame")
 	case 'P':
-		state.dropPortal(name)
-		return nil
+		return portalError(state.dropPortal(name), "postmaster.handleCloseFrame")
 	default:
 		return protoViolation("invalid Close message: target must be 'S' or 'P'", "postmaster.handleCloseFrame")
 	}

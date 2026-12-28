@@ -15,7 +15,7 @@ import (
 // Upstream waits for the answers to DECLARE CURSOR and CLOSE, for one scan after
 // the other: with many partitions on servers that are some milliseconds away that
 // takes longer than the scans. Here the first FETCH is sent behind the DECLARE, and
-// the answer to CLOSE is read when the connection is used again; for new
+// the answers to all CLOSEs are read together when all scans of the Append are closed; for new
 // connections see pendingConnect, for START TRANSACTION pendingStart. The servers get the same statements in the same
 // order.
 
@@ -101,6 +101,18 @@ func (s *scanState) SetAsync() { s.pending = &pendingFetch{scan: s} }
 func (s *scanState) Begun() error {
 	switch p := s.conn.PendingAreq.(type) {
 	case *pendingConnect, *pendingStart, failedConnect:
+		return p.Process(s.ctx)
+	}
+	return nil
+}
+
+// Ended implements executor.ForeignAsyncScanState: a CLOSE that fails is an error of
+// this statement, not of the next one that uses the connection or of a COMMIT.
+func (s *scanState) Ended() error {
+	if stmtContext(s.ctx).Err() != nil {
+		return nil
+	}
+	if p, ok := s.conn.PendingAreq.(*pendingClose); ok {
 		return p.Process(s.ctx)
 	}
 	return nil

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -6334,6 +6335,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + right + ")"
 	case *optimizer.UnaryOp:
+		if l, r, negated, ok := optimizer.UserDistinct(x); ok {
+			text := "(" + formatExprQual(l, reg, qualify) + " IS DISTINCT FROM " + formatExprQual(r, reg, qualify) + ")"
+			if negated {
+				return "(NOT " + text + ")"
+			}
+			return text
+		}
 		// M0146-0005ch: negate_clause pushes NOT into a literal-list
 		// ScalarArrayOpExpr (`NOT (b IN (3, 4))` plans as
 		// `b <> ALL ('{3,4}'::bigint[])`), the same node NOT IN builds.
@@ -6396,8 +6404,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.IsOperandCast() && !x.Compared {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::double precision"
 		}
-		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
-			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
+		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" || (x.SourceType == "time" || x.SourceType == "time without time zone") && x.TargetType == "timetz" {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType)
+		}
+		if x.Subtracted {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType)
 		}
 		if _, lit := x.Operand.(*optimizer.StringConst); !lit && !x.Explicit && strings.HasSuffix(x.SourceType, "[]") && strings.HasSuffix(x.TargetType, "[]") {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType) // coerceConcatOperands
@@ -6706,6 +6717,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.PlaceHolder {
 			return wrapParen(formatExprQual(x.Whens[0].Then, reg, qualify))
 		}
+		if l, r, ok := optimizer.UserNullIf(x); ok {
+			return "NULLIF(" + formatExprQual(l, reg, qualify) + ", " + formatExprQual(r, reg, qualify) + ")"
+		}
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder
 		b.WriteString("CASE")
@@ -6728,8 +6742,14 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			return formatExprQual(e, reg, qualify)
 		}
 		for _, w := range x.Whens {
+			when := w.When
+			if x.Tests {
+				if v := optimizer.TestedValue(when); v != nil {
+					when = v
+				}
+			}
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(belowRelabel(w.When), reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(when), reg, qualify))
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -9360,7 +9380,7 @@ func schemaQualify(name string) string {
 // AS clause — IS the function name, so it is omitted.
 func srfFunctionScanLabel(funcName, alias string) string {
 	if alias != "" && alias != funcName {
-		return "Function Scan on " + funcName + " " + alias
+		return "Function Scan on " + funcName + " " + explainIdent(alias)
 	}
 	return "Function Scan on " + funcName
 }
@@ -9373,7 +9393,7 @@ func srfFunctionScanLabel(funcName, alias string) string {
 func srfFunctionScanLabelQualified(qualified, bareFuncName, alias string) string {
 	label := "Function Scan on " + qualified
 	if alias != "" && alias != bareFuncName {
-		label += " " + alias
+		label += " " + explainIdent(alias)
 	}
 	return label
 }
@@ -9526,10 +9546,12 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Update on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
 	case *optimizer.Delete:
 		return modifyTargetLabel(foreignModifyLabel(p.Foreign, "Delete on "+modifyTargetRef(schemaQualify(explainRelName(p.Table, true)), p.Tree)), p.Table, p.Alias)
+	case *optimizer.Merge:
+		return "Merge on " + modifyTargetRef(schemaQualify(explainRelName(p.Target, true)), p.Tree)
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
-		return srfFunctionScanLabelQualified("pg_catalog.generate_series", "generate_series", p.Alias)
+		return srfFunctionScanLabelQualified("pg_catalog.generate_series", "generate_series", cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.GenerateSubscripts:
 		return srfFunctionScanLabelQualified("pg_catalog.generate_subscripts", "generate_subscripts", p.Alias)
 	case *optimizer.FromUnnest:
@@ -9538,7 +9560,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		}
 		return srfFunctionScanLabelQualified("pg_catalog.unnest", "unnest", p.Alias)
 	case *optimizer.UserSrfScan:
-		return srfFunctionScanLabelQualified(p.Routine.QualifiedName(), p.Routine.Name, p.Alias)
+		return srfFunctionScanLabelQualified(p.Routine.QualifiedName(), p.Routine.Name, cmp.Or(nm.disambiguatedName(n), p.Alias))
 	}
 	// Every node type with no verbose-specific arm above lands here. It must
 	// ask for the VERBOSE rendering, or the schema qualification PG emits in
@@ -9959,7 +9981,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 	case *optimizer.Materialize:
 		return "Materialize"
 	case *optimizer.Merge:
-		return fmt.Sprintf("Merge on %s", explainRelName(p.Target, verbose))
+		return "Merge on " + modifyTargetRef(explainRelName(p.Target, verbose), p.Tree)
 	case *optimizer.MaterializedCTEScan:
 		if dname := nm.disambiguatedName(n); dname != "" {
 			return "CTE Scan on " + scanTargetRef(p.Name, dname)
@@ -9992,7 +10014,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// M0134-0001 P2 S2: SRF FROM-clause scans render as PG's
 		// `Function Scan on <func> [<alias>]` (explain.c T_FunctionScan
 		// 1465-1466) instead of leaking the Go type via the %T fallback.
-		return srfFunctionScanLabel("generate_series", p.Alias)
+		return srfFunctionScanLabel("generate_series", cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.GenerateSubscripts:
 		return srfFunctionScanLabel("generate_subscripts", p.Alias)
 	case *optimizer.FromUnnest:
@@ -10005,7 +10027,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// and verbose modes; the schema is prepended only under VERBOSE
 		// (explain.c:4490-4500: plain emits ` <objectname>`, verbose emits
 		// ` <namespace>.<objectname>`). So plain output must not qualify.
-		return srfFunctionScanLabel(p.Routine.Name, p.Alias)
+		return srfFunctionScanLabel(p.Routine.Name, cmp.Or(nm.disambiguatedName(n), p.Alias))
 	case *optimizer.ProjectSet:
 		// PG renders a SELECT-list SRF as a bare `ProjectSet` label
 		// (explain.c T_ProjectSet 1382-1384): no `on <funcname>`, no

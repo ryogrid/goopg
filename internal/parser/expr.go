@@ -423,6 +423,9 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	// Implicit is set for a parameter or variable of a function, which has its
+	// collation without a COLLATE clause.
+	Implicit bool
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }

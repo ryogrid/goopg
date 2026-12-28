@@ -508,6 +508,10 @@ func boundaryWalkChildren(n Node) []Node {
 		return []Node{x.Child}
 	case *Insert:
 		return []Node{x.Source}
+	case *Merge:
+		if x.Tree != nil {
+			return []Node{x.Source}
+		}
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -103,6 +104,19 @@ func fieldSelectRelationRef(arg parser.Expr) string {
 // not a relation's whole-row reference.
 func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Expr, error) {
 	field := x.Field
+	// The row of a relation, that a subquery which was pulled up returned.
+	if row, ok := arg.(*RowExpr); ok {
+		if names := row.namesOfFields(ctx.cat); names != nil {
+			if i := slices.Index(names, field); i >= 0 {
+				return row.Elems[i], nil
+			}
+			msg := fmt.Sprintf("could not identify column %q in record data type", field)
+			if row.RowTypeOID != 0 {
+				msg = fmt.Sprintf("column %q not found in data type %s", field, exprType(row).Name)
+			}
+			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703", Message: msg}
+		}
+	}
 	// Anonymous row constructor: fields f1..fN.
 	if elems, ok := anonymousRowElems(arg); ok {
 		if n, ok := anonymousRecordFieldOrdinal(field); ok && n <= len(elems) {
@@ -153,7 +167,7 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 		}
 	}
 	if idx < 0 {
-		if outRecord {
+		if outRecord || typ.Record != nil {
 			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703",
 				Message: fmt.Sprintf("could not identify column %q in record data type", field)}
 		}
@@ -161,6 +175,9 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 			Message: fmt.Sprintf("column %q not found in data type %s", field, typ.Name)}
 	}
 	ft := fields[idx].typ
+	if typmod := encodeTypmod(ft.Name, ft.Args); typmod != 0 {
+		ft.Name = elemWithTypmod(ft.Name, typmod) // without its length, char(3) is the type of one byte
+	}
 	if ft.RowTypeOID != 0 { // a FuncCall has only a name, that can need the schema
 		ft.Name = parsefunc.NewCatalog(ctx.cat).GoopgTypeName(ft.RowTypeOID)
 	}
@@ -170,8 +187,11 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 	if c, isCast := arg.(*CastExpr); isCast {
 		if elems, ok := anonymousRowElems(c.Operand); ok && idx < len(elems) {
 			el := elems[idx]
+			if ft.IsArray && len(ft.Args) > 0 {
+				return castArrayTypmod(ctx.cat, x.Pos(), el, ft.Name, encodeTypmod(ft.Name, ft.Args))
+			}
 			return &CastExpr{pos: x.Pos(), Operand: el, TargetType: typeNameWithArray(ft),
-				SourceType: exprType(el).Name}, nil
+				SourceType: exprType(el).Name, Typmod: encodeTypmod(ft.Name, ft.Args)}, nil
 		}
 	}
 
@@ -232,6 +252,62 @@ func fieldSelectElemName(e Expr) string {
 	return ""
 }
 
+// namesOfFields are the names of the fields of the row of a relation, or nil.
+func (r *RowExpr) namesOfFields(cat catalog.Catalog) []string {
+	names := r.FieldNames
+	if fields, ok := compositeTypeFields(cat, exprType(r)); ok && r.RowTypeOID != 0 {
+		names = nil
+		for _, f := range fields {
+			names = append(names, f.name)
+		}
+	}
+	if r.Constructor || len(names) != len(r.Elems) {
+		return nil
+	}
+	return names
+}
+
+// withElems is the same row with other expressions for its elements.
+func (r *RowExpr) withElems(elems []Expr) *RowExpr {
+	out := *r
+	out.Elems = elems
+	return &out
+}
+
+// recordType is the type record with the fields of the row.
+func (r *RowExpr) recordType() catalog.Type {
+	names := r.FieldNames
+	if r.Constructor || len(names) != len(r.Elems) {
+		names = nil
+	}
+	return recordOf(names, r.Elems)
+}
+
+func recordOf(names []string, elems []Expr) catalog.Type {
+	f := &catalog.RecordFields{Names: names, Types: make([]catalog.Type, len(elems))}
+	for i, e := range elems {
+		f.Types[i] = exprType(e)
+		if len(names) < len(elems) {
+			f.Names = append(f.Names[:i:i], "f"+strconv.Itoa(i+1))
+		}
+	}
+	return catalog.Type{Name: "record", Record: f}
+}
+
+// recordTypeOfCall is the type of a call that returns a record.
+func recordTypeOfCall(x *FuncCall) catalog.Type {
+	if x.Name == FieldSelectFuncName {
+		if n, ok := x.Args[1].(*IntegerConst); ok {
+			if of := exprType(x.Args[0]).Record; of != nil && int(n.Value) < len(of.Types) {
+				return of.Types[n.Value]
+			}
+		}
+	} else if elems, ok := anonymousRowElems(x); ok {
+		return recordOf(nil, elems)
+	}
+	return catalog.Type{Name: "record", Record: x.Record}
+}
+
 // anonymousRowElems returns the elements of an anonymous row constructor:
 // the implicit `(a, b)` (RowExpr) or `ROW(a, b)` (a call named row).
 // A shape check on one node, not a walker.
@@ -272,18 +348,39 @@ func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool
 			return nil, false
 		}
 	}
-	var fields []compositeField
+	out := outRecordOf(r)
+	if out == nil {
+		return nil, false
+	}
+	return fieldsOfRecord(out), true
+}
+
+func fieldsOfRecord(r *catalog.RecordFields) []compositeField {
+	out := make([]compositeField, len(r.Names))
+	for i, name := range r.Names {
+		out[i] = compositeField{name: name, typ: r.Types[i]}
+	}
+	return out
+}
+
+// outRecordOf are the fields of the record that r returns, nil if it has not
+// several output parameters.
+func outRecordOf(r *catalog.Routine) *catalog.RecordFields {
+	var f catalog.RecordFields
 	for i, t := range r.ArgTypes {
 		if i >= len(r.ArgModes) || r.ArgModes[i] != "o" && r.ArgModes[i] != "b" {
 			continue
 		}
-		fname := ""
+		name := ""
 		if i < len(r.ArgNames) {
-			fname = r.ArgNames[i]
+			name = r.ArgNames[i]
 		}
-		fields = append(fields, compositeField{name: fname, typ: t})
+		f.Names, f.Types = append(f.Names, name), append(f.Types, t)
 	}
-	return fields, len(fields) > 1
+	if len(f.Names) < 2 {
+		return nil
+	}
+	return &f
 }
 
 // builtinCallRoutine is the routine of a call of a built-in function that returns a set
@@ -303,6 +400,9 @@ type compositeField struct {
 // compositeTypeFields lists typ's fields when it is a composite type: a
 // CREATE TYPE ... AS (...) type, or a table's row type.
 func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeField, bool) {
+	if r := typ.Record; r != nil && !typ.IsArray {
+		return fieldsOfRecord(r), true
+	}
 	cols, ok := catalog.CompositeColumns(cat, typ)
 	out := make([]compositeField, len(cols))
 	for i, c := range cols {
@@ -314,7 +414,7 @@ func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeFiel
 // typeNameWithArray spells t as a cast target name.
 func typeNameWithArray(t catalog.Type) string {
 	if t.IsArray {
-		return t.Name + "[]"
+		return arrayNameOf(t)
 	}
 	return t.Name
 }

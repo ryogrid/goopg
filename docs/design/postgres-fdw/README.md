@@ -53,6 +53,7 @@ beforehand. The framework itself is core functionality, as upstream.
 | [17-expression-indexes.md](17-expression-indexes.md) | Indexes on expressions: statistics, conditions, join clauses, and what they are worth on a shard (P16-60) |
 | [18-regular-expressions.md](18-regular-expressions.md) | The port of the regular expression engine, and what it means for pushed conditions |
 | [19-stored-user-types.md](19-stored-user-types.md) | How values of the user's enum, composite and range types are stored, their index keys, and how decoders get the type (P18-79) |
+| [20-plpgsql-expressions.md](20-plpgsql-expressions.md) | Expressions of PL/pgSQL functions are analyzed and planned once and evaluated with parameters (P18-179 to P18-182, P17-197) |
 | [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design); [a5](appendix/a5-postgresql-pruned-foreign-modify.md), [a6](appendix/a6-postgresql-limit-over-one-time-filter.md) is a defect of PostgreSQL 18.3 that goopg does not have |
 
 Line numbers of goopg files are as of commit 63f27f2eb and will drift; function

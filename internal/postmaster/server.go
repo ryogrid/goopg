@@ -28,6 +28,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -2621,8 +2622,16 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			usage := startStatementUsage(sess)
-			extended.dropPortal("")
-			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
+			var nextCopyIn *copyInState
+			var err error
+			if em := portalError(extended.dropPortal(""), ""); em != nil {
+				failExplicitBlock(connTx)
+				if err = s.writeExtendedMessageError(w, em); err == nil {
+					err = cmp.Or(w.ReadyForQueryAfterError(), errQueryErrorSent)
+				}
+			} else {
+				nextCopyIn, err = s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
+			}
 			extended.endPortals()
 			eofWatch.Stop()
 			endQuery := func() {
@@ -2772,6 +2781,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgClose:
 			em := s.handleCloseFrame(extended, f.Payload)
 			if em != nil {
+				failExplicitBlock(connTx)
 				if err := s.writeExtendedMessageError(w, em); err != nil {
 					return
 				}

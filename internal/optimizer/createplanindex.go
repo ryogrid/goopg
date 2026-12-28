@@ -67,6 +67,7 @@ package optimizer
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -383,6 +384,7 @@ func createIndexScanPlan(p *Path) Node {
 		}
 		ioKeys := make([]Expr, 0, len(p.IndexClauses))
 		ioDrop := map[Expr]bool{}
+		maps.Copy(ioDrop, p.IndexOnlyImplied)
 		// M0146-0061: a leading-column range (indexOnlyLeafClauses) lowers
 		// onto LowKey/HighKey, as the plain range scan below does; a
 		// composite index's bounds carry no `local` and stay the Filter.
@@ -1059,6 +1061,11 @@ func rewrapLeafDropping(leaf Node, scan Node, drop map[Expr]bool) Node {
 // passed through remap (nil = unchanged): an index-only scan's residual
 // Filter re-based onto the covered columns (M0146-0019a).
 func rewrapLeafDroppingRemapped(leaf Node, scan Node, drop map[Expr]bool, remap func(Expr) Expr) Node {
+	for e := range maps.Clone(drop) {
+		if t := testedByIndex(e); t != nil {
+			drop[t] = true
+		}
+	}
 	var wrappers []*Filter
 	for n := leaf; ; {
 		f, ok := n.(*Filter)

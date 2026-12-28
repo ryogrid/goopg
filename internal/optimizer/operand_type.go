@@ -29,6 +29,8 @@ func mixedOperandType(l, r string) string {
 	switch {
 	case l == "timestamptz" && (r == "timestamp" || r == "date"), r == "timestamptz" && (l == "timestamp" || l == "date"):
 		return "timestamptz"
+	case l == "time" && r == "timetz", l == "timetz" && r == "time": // no operator takes both
+		return "timetz"
 	case (l == "float4" || r == "float4") && number(l) && number(r):
 		return "float8"
 	case l == "float8" && number(r), r == "float8" && number(l):
@@ -122,7 +124,7 @@ func asOperandType(e Expr, from, to string) Expr {
 	}
 	// An integer or numeric is cast by oper(): no operator takes it with a float8.
 	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from,
-		Compared: to != "float8" && to != "bpchar" && to != "varchar" || from == "float4"}
+		Compared: to != "float8" && to != "bpchar" && to != "varchar" && to != "timetz" || from == "float4"}
 }
 
 // coerceMixedOperands casts the operands of a comparison, or of a calculation
@@ -147,6 +149,15 @@ func CoerceInList(in *InExpr) Expr { return coerceInList(in) }
 
 // coerceArithmeticOperands is coerceMixedOperands for op if it is arithmetic.
 func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
+	if to := subtractedAs(op, scalarTypeName(l), scalarTypeName(r)); to != "" {
+		as := func(e Expr) Expr {
+			if from := scalarTypeName(e); from != to {
+				return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Subtracted: true}
+			}
+			return e
+		}
+		return as(l), as(r)
+	}
 	switch op {
 	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
 		if lt, rt := scalarTypeName(l), scalarTypeName(r); mixedOperandType(lt, rt) == "float8" {
@@ -154,6 +165,19 @@ func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
 		}
 	}
 	return l, r
+}
+
+// subtractedAs is the type of timestamp_mi or timestamptz_mi for operands of two of
+// the types date, timestamp and timestamptz: no operator takes them as they are.
+func subtractedAs(op parser.OpCode, lt, rt string) string {
+	isTime := func(t string) bool { return t == "date" || t == "timestamp" || t == "timestamptz" }
+	switch {
+	case op != parser.OpSub || lt == rt || !isTime(lt) || !isTime(rt):
+		return ""
+	case lt == "timestamptz" || rt == "timestamptz":
+		return "timestamptz"
+	}
+	return "timestamp"
 }
 
 // coerceInList does it for x IN (...) and x op ANY|ALL (array). An item with a

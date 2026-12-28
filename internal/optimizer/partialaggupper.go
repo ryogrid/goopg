@@ -388,7 +388,7 @@ func addPartialGroupOnlyPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggN
 		traceUpperGate("agg-upper", "refused", "gate=keys route=partialgroup")
 		return nil
 	}
-	inWidth := aggInputPGWidth(child, &unwrapped)
+	inWidth := aggInputPGWidth(child, aggNode)
 	return addPartialGroupArm(grouped, partialRel, pseed, &unwrapped, keyRefs, cp,
 		workers, d, perWorkerRows, partialGroups, finalGroups,
 		len(aggNode.GroupExprs), inWidth)
@@ -462,6 +462,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 	// than bypassed: there is genuinely no Gather left in the input, so the
 	// two-Gather hazard it protects against cannot arise.
 	scanJoinChild := child // M0146-0190: the serial input the search candidates describe
+	inWidth := aggInputPGWidth(child, aggNode)
 	if g, ok := gatherToUnwrapForPartialAgg(child); ok {
 		child = g
 		// The aggregate's B-01c input target was derived against the child
@@ -580,7 +581,6 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 
 	nAggs := len(aggNode.Aggs)
 	nGroupCols := len(aggNode.GroupExprs)
-	inWidth := aggInputPGWidth(child, aggNode)
 
 	// ── the SPLIT family, offered only for a DECOMPOSABLE aggregate ─────────
 	//
@@ -770,7 +770,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 					pathkeysForSortKeys(presortedKeys), cp, -1)
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				sortSpec := *aggNode
-				addPath(grouped, &Path{
+				addAggPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &sortSpec,
 					Rel: grouped, Rows: 1,
 					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gatheredRows, sortedGather.Cost.Startup, sortedGather.Cost.Total,
@@ -783,7 +783,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 			if workerGM != nil && scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				gmSpec := *aggNode
-				addPath(grouped, &Path{
+				addAggPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &gmSpec,
 					Rel: grouped, Rows: 1,
 					Cost: costAggNode(cp, aggNode, AggStrategyHashed, sorted.Rows, sorted.Cost.Startup, sorted.Cost.Total,
@@ -801,7 +801,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 			if keepGather {
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				plainSpec := *aggNode
-				addPath(grouped, &Path{
+				addAggPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &plainSpec,
 					Rel: grouped, Rows: 1,
 					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gatheredRows, nsGatherCost.Startup, nsGatherCost.Total,
@@ -846,7 +846,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 			sortedInput := sortPathForBounded(nsGather, pathkeysForSortKeys(gatheredKeys), cp, -1)
 			// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 			sortSpec := *aggNode
-			addPath(grouped, &Path{
+			addAggPath(grouped, &Path{
 				Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &sortSpec,
 				Rel: grouped, Rows: finalGroups,
 				Cost: costAggClause(cp, AggStrategySorted, gatheredRows, sortedInput.Cost.Startup, sortedInput.Cost.Total,
@@ -878,7 +878,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 		if workerGM != nil && scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
 			// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 			gmSpec := *aggNode
-			addPath(grouped, &Path{
+			addAggPath(grouped, &Path{
 				Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &gmSpec,
 				Rel: grouped, Rows: finalGroups,
 				Cost: costAggClause(cp, AggStrategySorted, sorted.Rows, sorted.Cost.Startup, sorted.Cost.Total,
@@ -890,7 +890,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 	if keepGather && (groupingHashable(aggNode, presorted) || groupingSetsHashable(aggNode)) {
 		// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 		hashSpec := *aggNode
-		addPath(grouped, &Path{
+		addAggPath(grouped, &Path{
 			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &hashSpec,
 			Rel: grouped, Rows: finalGroups,
 			DisabledNodes: disabledNodesFor(!ps.EnableHashAgg, nsGather),
@@ -1023,7 +1023,7 @@ func addPartialGroupArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode *A
 			nGroupCols, finalGroups, 0, inWidth),
 		Pathkeys: gmPath.Pathkeys, Children: []*Path{gmPath},
 	}
-	addPath(grouped, finalPath, partialGroupMergeProducer)
+	addAggPath(grouped, finalPath, partialGroupMergeProducer)
 	return finalPath
 }
 
@@ -1240,7 +1240,8 @@ func addPartialAggSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode
 	partialSpec := *aggNode
 	partialPath := &Path{
 		Kind: PathAgg, AggStrategy: strategy, Agg: &partialSpec,
-		Rel: partialRel, Rows: partialGroups, Cost: partialCost,
+		DisabledNodes: disabledNodesFor(nGroupCols > 0 && strategy == AggStrategyHashed && !cp.enableHashAgg, pseed),
+		Rel:           partialRel, Rows: partialGroups, Cost: partialCost,
 		ParallelSafe: true, ParallelWorkers: workers,
 		Children: []*Path{pseed},
 	}
@@ -1266,15 +1267,17 @@ func addPartialAggSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode
 	// and the final function per output group.
 	// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 	finalSpec := *aggNode
+	finalWidth := partialGroupPGWidth(pseed.node, aggNode)
 	split := &Path{
 		Kind: PathFinalizeAgg, AggStrategy: strategy, Agg: &finalSpec,
-		Rel: grouped, Rows: finalGroups,
+		DisabledNodes: disabledNodesFor(nGroupCols > 0 && strategy == AggStrategyHashed && !cp.enableHashAgg, gatherPath),
+		Rel:           grouped, Rows: finalGroups,
 		Cost: costAggNode(cp, aggNode, strategy, crossedRows, gatherAbove.Startup, gatherAbove.Total,
-			nGroupCols, finalGroups, inWidth, aggClauseCosts(cp, aggNode, aggSplitFinalDeserial)),
+			nGroupCols, finalGroups, finalWidth, aggClauseCosts(cp, aggNode, aggSplitFinalDeserial)),
 		ParallelWorkers: workers,
 		Children:        []*Path{gatherPath},
 	}
-	addPath(grouped, split, partialAggSplitPathProducer)
+	addAggPath(grouped, split, partialAggSplitPathProducer)
 	return split
 }
 
@@ -1325,7 +1328,8 @@ func addPartialAggSortedSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, a
 	partialSpec := *aggNode
 	partialPath := &Path{
 		Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &partialSpec,
-		Rel: partialRel, Rows: partialGroups, Cost: partialCost,
+		DisabledNodes: disabledNodesFor(!cp.enableHashAgg, pseed),
+		Rel:           partialRel, Rows: partialGroups, Cost: partialCost,
 		ParallelSafe: true, ParallelWorkers: workers,
 		Children: []*Path{pseed},
 	}
@@ -1369,7 +1373,7 @@ func addPartialAggSortedSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, a
 		ParallelWorkers: workers,
 		Children:        []*Path{gmPath},
 	}
-	addPath(grouped, sorted, partialAggSortedSplitProducer)
+	addAggPath(grouped, sorted, partialAggSortedSplitProducer)
 	return sorted
 }
 
@@ -1445,7 +1449,7 @@ func addPartialAggSortedInputArm(grouped, partialRel *RelOptInfo, pseed *Path, a
 		ParallelWorkers: workers,
 		Children:        []*Path{gmPath},
 	}
-	addPath(grouped, sorted, partialAggSortedInputProducer)
+	addAggPath(grouped, sorted, partialAggSortedInputProducer)
 	return sorted
 }
 

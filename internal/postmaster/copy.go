@@ -252,6 +252,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// Such a COPY is planned below, once ectx exists.
 	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
 	if err != nil && !needsSession {
+		if err := askForRefusedData(w, stmts[0], err); err != nil {
+			return nil, err
+		}
 		code, msg := planErrorFields(err)
 		// Carry any planner hint (e.g. "Try the COPY (SELECT ...) TO
 		// variant." for a COPY-from-view rejection) onto the wire.
@@ -436,6 +439,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		node, err = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
 	}
 	if err != nil {
+		if err := askForRefusedData(w, stmts[0], err); err != nil {
+			return nil, err
+		}
 		code, msg := planErrorFields(err)
 		return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
 	}
@@ -533,6 +539,9 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 		node, perr = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
 	}
 	if perr != nil {
+		if err := askForRefusedData(w, cs, perr); err != nil {
+			return err
+		}
 		code, msg := planErrorFields(perr)
 		return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
 	}
@@ -576,6 +585,24 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 		return s.runInlineCopyFromStdin(r, w, ectx, plan)
 	}
 	return s.writeQueryError(w, errcodes.FeatureNotSupported, "unknown COPY direction")
+}
+
+// askForRefusedData sends CopyInResponse before the error of a COPY FROM STDIN if
+// PostgreSQL does (BeginCopyFrom). Else psql takes the lines of data for statements.
+// What the client sends is ignored, as after any COPY that failed.
+func askForRefusedData(w *libpq.FrameWriter, stmt parser.Stmt, refused error) error {
+	var pe *optimizer.PlanError
+	var ee *executor.ExecError
+	cs, ok := stmt.(*parser.CopyStmt)
+	if !ok || cs.Direction != parser.CopyFrom || cs.Endpoint != parser.CopyEndpointStdin ||
+		!(errors.As(refused, &pe) && pe.AfterCopyIn || errors.As(refused, &ee) && ee.AfterCopyIn) {
+		return nil
+	}
+	format := byte(0)
+	if executor.IsBinaryFormat(cs.Options) {
+		format = 1
+	}
+	return w.WriteCopyInResponse(format, nil)
 }
 
 // runInlineCopyFromStdin drives the CopyInResponse / CopyData* / CopyDone

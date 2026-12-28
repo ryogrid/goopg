@@ -26,7 +26,7 @@ func TestRangeOperators(t *testing.T) {
 		{parser.OpSub, rng, rng, 3869, "int4range"},
 		{parser.OpContains, multi, rng, 4250, "bool"},
 	} {
-		e, ok, err := resolveOverloadedOperator(cat, 1, tc.op, tc.l, tc.r)
+		e, ok, err := resolveOverloadedOperator(cat, operands{}, 1, tc.op, tc.l, tc.r)
 		fc, _ := e.(*FuncCall)
 		if err != nil || !ok || fc == nil || fc.Op == nil || fc.Op.Proc != tc.proc || fc.ReturnType != tc.result {
 			t.Errorf("%s = %#v, %v", tc.op, e, err)
@@ -38,10 +38,10 @@ func TestRangeOperators(t *testing.T) {
 			}
 		}
 	}
-	if _, ok, _ := resolveOverloadedOperator(cat, 1, parser.OpEq, rng, rng); ok {
+	if _, ok, _ := resolveOverloadedOperator(cat, operands{}, 1, parser.OpEq, rng, rng); ok {
 		t.Error("= stays an ordinary operator")
 	}
-	if _, ok, _ := resolveOverloadedOperator(cat, 1, parser.OpAdd, &IntegerConst{Value: 1}, &IntegerConst{Value: 2}); ok {
+	if _, ok, _ := resolveOverloadedOperator(cat, operands{}, 1, parser.OpAdd, &IntegerConst{Value: 1}, &IntegerConst{Value: 2}); ok {
 		t.Error("no range operand")
 	}
 }

@@ -1,0 +1,65 @@
+CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE t (c text, i int);
+CREATE SCHEMA
+CREATE SCHEMA
+CREATE TABLE
+CREATE FUNCTION s1.f(text) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'; CREATE FUNCTION s2.f(text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END'; CREATE FUNCTION s2.f(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE INDEX ON t (s1.f(c)); CREATE INDEX ON t (s2.f(c)); CREATE INDEX ON t (s2.f(i));
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+SET search_path = s2, s1, public; CREATE INDEX ON t (f(c)); CREATE INDEX ON t (f(i)); CREATE INDEX ON t (i) WHERE f(c) = 'a'; CREATE INDEX ON t (i) WHERE f(i) = 1;
+SET
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+ERROR:  functions in index predicate must be marked IMMUTABLE
+SET search_path = s1, s2, public; CREATE INDEX ON t (f(c)); CREATE INDEX ON t (f(i)); CREATE INDEX ON t (i) WHERE f(c) = 'a';
+SET
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index predicate must be marked IMMUTABLE
+CREATE FUNCTION s2.h(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT s1.f($1)'; CREATE INDEX ON t (s2.h(c));
+CREATE FUNCTION
+CREATE INDEX
+SET search_path = s2, public; CREATE TABLE p (c text, i int) PARTITION BY RANGE (f(c)); CREATE TABLE p2 (c text) PARTITION BY RANGE (s1.f(c)); CREATE TABLE g (c text, d text GENERATED ALWAYS AS (f(c)) STORED); CREATE TABLE g2 (c text, d text GENERATED ALWAYS AS (s1.f(c)) STORED); CREATE TABLE g3 (i int, d int GENERATED ALWAYS AS (f(i)) STORED); CREATE TABLE p3 (i int) PARTITION BY RANGE (f(i));
+SET
+CREATE TABLE
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+CREATE TABLE
+ERROR:  generation expression is not immutable
+ERROR:  generation expression is not immutable
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+CREATE INDEX ON t (now()); CREATE INDEX ON t (lower(c)); CREATE INDEX ON t ((random() * i)); CREATE FUNCTION s2.lower(text) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'; CREATE INDEX ON t (lower(c)); CREATE INDEX ON t (s2.lower(c));
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE FUNCTION
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+SET search_path = public;
+SET
+CREATE FUNCTION a1(int) RETURNS float8 LANGUAGE sql RETURN random() * $1;
+CREATE FUNCTION
+CREATE FUNCTION a2(int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT $1 + 1; END;
+CREATE FUNCTION
+CREATE FUNCTION a3(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + 1';
+CREATE FUNCTION
+CREATE FUNCTION a4(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1 FROM pg_class LIMIT 1';
+CREATE FUNCTION
+CREATE FUNCTION a5(x int) RETURNS int LANGUAGE sql AS 'SELECT CASE WHEN x > 0 THEN x ELSE random()::int END';
+CREATE FUNCTION
+CREATE FUNCTION a6(x int, y int DEFAULT 2) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END';
+CREATE FUNCTION
+CREATE FUNCTION a7(VARIADIC x int[]) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END';
+CREATE FUNCTION
+CREATE INDEX ON t (a1(i)); CREATE INDEX ON t (a2(i)); CREATE INDEX ON t (a3(i)); CREATE INDEX ON t (a4(i)); CREATE INDEX ON t (a5(i)); CREATE INDEX ON t (a6(i)); CREATE INDEX ON t (a7(i, i, i));
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE

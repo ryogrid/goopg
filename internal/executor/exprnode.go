@@ -419,9 +419,9 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// argument, a projection or a qual no longer flattens the slot into a
 		// Row and re-boxes it for every branch it evaluates (evalCaseExpr's
 		// path through evalExprSlot). A malformed arm keeps the adapter, and so does
-		// one that compares key images.
+		// one that compares key images or with an operator of a user.
 		for _, w := range t.Whens {
-			if w.When == nil || w.Then == nil || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
+			if w.When == nil || w.Then == nil || t.Tests || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
 				idx := int32(len(*s))
 				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 				return idx
@@ -905,7 +905,7 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 	// those preconditions are tested here first. A scan qual's numeric
 	// or integer comparison then skips two calls that each copy four
 	// Datums: about 9% of a filtered TPC-DS store_sales scan.
-	if op == parser.OpConcat {
+	if op == parser.OpConcat && n.payload[16]&(32|64|128) == 0 { // an element of an array keeps its padding
 		left, right = concatOperandsAsText(op, left, right, lbp, rbp)
 	}
 	if lbp > 0 || rbp > 0 {

@@ -429,7 +429,12 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.Merge:
-		return maybeInstrument(p, newMergeOp(p), scope), nil
+		op := newMergeOp(p)
+		var err error
+		if op.tree, err = newChangeTree(p.Tree, p.Source, nestedBuild(scope)); err != nil {
+			return nil, err
+		}
+		return maybeInstrument(p, op, scope), nil
 	case *optimizer.DDL:
 		return newDDLOp(p), nil
 	case *optimizer.Transaction:
@@ -1307,6 +1312,7 @@ type stmtCTEScopeOp struct {
 	rows   cteCache
 	ctes   cteCache
 	subs   map[optimizer.Expr]*subPlanHandle
+	params execParams
 	trig   stmtAfterTriggers
 	// held are the statement's tables.
 	held HeldTables
@@ -1315,6 +1321,19 @@ type stmtCTEScopeOp struct {
 	ended      bool
 	kept       *keptRows
 	uniqueFrom int
+}
+
+// execParams are the values of the ExecParamRefs of one statement. Each statement numbers
+// its own from 0, so those of a function must not reach the caller's.
+type execParams struct {
+	values     []Datum
+	set, dirty []bool
+}
+
+func (c *Context) swapExecParams(p execParams) (was execParams) {
+	was = execParams{c.ParamExec, c.ParamSet, c.ParamDirty}
+	c.ParamExec, c.ParamSet, c.ParamDirty = p.values, p.set, p.dirty
+	return was
 }
 
 // scopeStatementCTEs wraps op, the root of one statement's operator tree.
@@ -1345,16 +1364,18 @@ func (o *stmtCTEScopeOp) enter() func() {
 	savedRows, savedCTEs := ctx.CTERowCache, ctx.startedCTEs
 	savedSubs := ctx.SubPlanHandles
 	ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = o.rows, o.ctes, o.subs
+	savedParams := ctx.swapExecParams(o.params)
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
 		o.rows, o.ctes, o.subs = ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles
 		ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = savedRows, savedCTEs, savedSubs
+		o.params = ctx.swapExecParams(savedParams)
 	}
 }
 
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
-	o.ctx, o.rows, o.ctes = ctx, nil, nil
+	o.ctx, o.rows, o.ctes, o.params = ctx, nil, nil, execParams{}
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()
 	}
@@ -1454,11 +1475,11 @@ func (o *stmtCTEScopeOp) end() error {
 	o.ended = true
 	defer o.held.Release()
 	defer o.enter()()
-	defer o.ctx.CloseSubPlans()
-	if err := o.trig.finish(o.ctx, o.Operator.Close()); err != nil || o.trig.failed {
-		return err
+	err := o.trig.finish(o.ctx, o.Operator.Close())
+	if err == nil && !o.trig.failed {
+		err = o.ctx.CheckQueuedUnique(o.uniqueFrom)
 	}
-	return o.ctx.CheckQueuedUnique(o.uniqueFrom)
+	return o.trig.ended(err, o.ctx.CloseSubPlans())
 }
 
 func (o *stmtCTEScopeOp) Close() error {

@@ -36,8 +36,9 @@ type Context struct {
 	creating parser.ObjectName
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
-	// caseTest is the value of a CaseTestExpr.
-	caseTest Datum
+	// caseTest is the value of a CaseTestExpr, caseTest2 of one that is Second.
+	caseTest  Datum
+	caseTest2 Datum
 	// permsChecked says that checkPlanPermissions accepted the running
 	// statement; a plan that did not pass there is checked by its scans.
 	permsChecked bool
@@ -2400,6 +2401,13 @@ func (c *Context) NoteStatementFailed() {
 // work that the abort makes unnecessary is to be left out.
 func (c *Context) StatementFailed() bool {
 	return c.afterTrigQuery != nil && c.afterTrigQuery.failed
+}
+
+// noteEndError keeps an error of EndForeignScan for the end of the statement.
+func (c *Context) noteEndError(err error) {
+	if q := c.afterTrigQuery; err != nil && q != nil && q.endErr == nil {
+		q.endErr = err
+	}
 }
 
 // checkInterrupts is CHECK_FOR_INTERRUPTS.

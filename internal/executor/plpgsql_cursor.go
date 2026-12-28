@@ -270,12 +270,16 @@ func (f *plpgsqlFrame) fetch(s *plpgsql.FetchStmt, ctx *Context) error {
 }
 
 // forQuery is exec_stmt_fors and exec_stmt_dynfors.
-func (f *plpgsqlFrame) forQuery(s *plpgsql.ForSelectStmt, r *catalog.Routine, ctx *Context) (Datum, controlFlow, error) {
+func (f *plpgsqlFrame) forQuery(s *plpgsql.ForSelectStmt, r *catalog.Routine, ctx *Context) (d Datum, flow controlFlow, err error) {
 	next, end, err := f.openLoop(s, ctx)
 	if err != nil {
 		return Datum{}, flowNone, err
 	}
-	defer end()
+	defer func() {
+		if eerr := end(); err == nil && eerr != nil {
+			d, flow, err = Datum{}, flowNone, eerr
+		}
+	}()
 	found := false
 	for n := 10; ; n = 50 {
 		if ctx.PLpgSQLCommitChain != nil {
@@ -315,7 +319,7 @@ func (f *plpgsqlFrame) forQuery(s *plpgsql.ForSelectStmt, r *catalog.Routine, ct
 type nextRows func(ctx *Context, n int) ([]Row, optimizer.Schema, error)
 
 // openLoop opens the query of a loop, as a cursor if there is a session.
-func (f *plpgsqlFrame) openLoop(s *plpgsql.ForSelectStmt, ctx *Context) (next nextRows, end func(), err error) {
+func (f *plpgsqlFrame) openLoop(s *plpgsql.ForSelectStmt, ctx *Context) (next nextRows, end func() error, err error) {
 	sql, at := s.SQL, sqlStatementContext(s.SQL)
 	dynamic := s.Execute != nil
 	if dynamic {
@@ -337,13 +341,13 @@ func (f *plpgsqlFrame) openLoop(s *plpgsql.ForSelectStmt, ctx *Context) (next ne
 	}
 	unpin := ctx.Portals.Pin(name)
 	return func(ctx *Context, n int) ([]Row, optimizer.Schema, error) { return ctx.Portals.Next(ctx, name, n) },
-		func() {
+		func() error {
 			unpin()
-			_ = ctx.Portals.Close(name)
+			return ctx.Portals.Close(name)
 		}, nil
 }
 
-func allRows(ctx *Context, plan optimizer.Node) (nextRows, func(), error) {
+func allRows(ctx *Context, plan optimizer.Node) (nextRows, func() error, error) {
 	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return nil, nil, err
@@ -364,10 +368,13 @@ func allRows(ctx *Context, plan optimizer.Node) (nextRows, func(), error) {
 		rows = append(rows, cloneRowOwned(slotRow(slot)))
 	}
 	cols := op.Schema()
+	if err := op.Close(); err != nil {
+		return nil, nil, err
+	}
 	return func(*Context, int) (out []Row, _ optimizer.Schema, _ error) {
 		out, rows = rows, nil
 		return out, cols, nil
-	}, func() {}, nil
+	}, func() error { return nil }, nil
 }
 
 // forCursor is exec_stmt_forc.

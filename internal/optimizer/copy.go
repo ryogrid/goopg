@@ -112,10 +112,8 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		}
 	}
 
-	// Reject COPY against a plain view. PostgreSQL checks the relation
-	// kind before anything else: a view has no heap to stream from or
-	// load into, so `COPY v TO` / `COPY v FROM` fail with
-	// ERRCODE_WRONG_OBJECT_TYPE (42809). Materialised views are exempt —
+	// Reject COPY TO of a plain view, which has no heap to stream from
+	// (42809). COPY FROM comes to it last, see below. Materialised views are exempt —
 	// they store rows in the heap like a table. The `COPY (SELECT ...)`
 	// query form (handled above) is the supported way to dump a view.
 	// M0097-0009 (copyselect).
@@ -128,22 +126,11 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 				Hint:    "Try the COPY (SELECT ...) TO variant.",
 			}
 		}
-		if !hasInsteadOf(tbl, viewCmdInsert) {
-			return nil, &PlanError{
-				Code:    "42809",
-				Message: fmt.Sprintf("cannot copy to view %q", tbl.Name),
-				Hint:    "To enable copying to a view, provide an INSTEAD OF INSERT trigger.",
-			}
-		}
 	}
 
 	if tbl.PartitionMethod != "" && s.Direction == parser.CopyTo {
 		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from partitioned table \"%s\"", tbl.Name),
 			Hint: "Try the COPY (SELECT ...) TO variant."}
-	}
-
-	if tbl.IsMatView && s.Direction != parser.CopyTo {
-		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy to materialized view \"%s\"", tbl.Name)}
 	}
 
 	if tbl.ForeignServerName != "" {
@@ -207,6 +194,21 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	where, volatile, err := copyWhere(s.Where, tbl, cat)
 	if err != nil {
 		return nil, err
+	}
+
+	// CopyFrom refuses the kind of the relation when BeginCopyFrom has checked the rest
+	// and has asked for the data.
+	if s.Direction != parser.CopyTo {
+		refused := PlanError{Code: "42809", AfterCopyIn: true}
+		switch {
+		case tbl.IsMatView:
+			refused.Message = fmt.Sprintf("cannot copy to materialized view \"%s\"", tbl.Name)
+			return nil, &refused
+		case tbl.View != nil && !hasInsteadOf(tbl, viewCmdInsert):
+			refused.Message = fmt.Sprintf("cannot copy to view \"%s\"", tbl.Name)
+			refused.Hint = "To enable copying to a view, provide an INSTEAD OF INSERT trigger."
+			return nil, &refused
+		}
 	}
 
 	dir := CopyFrom

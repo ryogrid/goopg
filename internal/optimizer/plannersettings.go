@@ -425,6 +425,7 @@ func (ps PlannerSettings) costParams() costParams {
 		enableBitmapScan: ps.EnableBitmapScan,
 		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
+		enableHashAgg:     ps.EnableHashAgg,
 
 		enableParallelAppend: ps.EnableParallelAppend,
 		enableMemoize:   ps.EnableMemoize,

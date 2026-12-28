@@ -19,7 +19,7 @@ func (ctx *Context) saopArrayElems(col catalog.Column, keys []optimizer.Expr, ou
 	key := keys[0]
 	if p, isParam := key.(*optimizer.ParamRef); isParam {
 		// The parameter may have come without a type.
-		key = &optimizer.CastExpr{Operand: p, TargetType: p.Type.Name + "[]"}
+		key = &optimizer.CastExpr{Operand: p, TargetType: valueTypeName(catalog.Type{Name: p.Type.Name, Args: p.Type.Args, IsArray: true})}
 	}
 	v, err := evalExprSlot(key, outerSlot, ctx)
 	if err != nil || v.IsNull() {

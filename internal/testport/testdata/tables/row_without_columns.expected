@@ -1,0 +1,68 @@
+-- the whole row of a relation without columns
+select row() as a, row() is null as b, row() is not null as c;
+ a  | b | c 
+----+---+---
+ () | t | t
+(1 row)
+
+select q, q is null, q::text from (select) q;
+ q  | ?column? | q  
+----+----------+----
+ () | t        | ()
+(1 row)
+
+create schema rn; set search_path=rn; create table z(); insert into z default values; insert into z default values;
+CREATE SCHEMA
+SET
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+select q from z q; select q::text, count(*) from z q group by 1; select q from (select from z) q; select q from (select from z offset 0) q; select count(q), count(*) from (select from z) q;
+ q  
+----
+ ()
+ ()
+(2 rows)
+
+ q  | count 
+----+-------
+ () |     2
+(1 row)
+
+ q  
+----
+ ()
+ ()
+(2 rows)
+
+ q  
+----
+ ()
+ ()
+(2 rows)
+
+ count | count 
+-------+-------
+     2 |     2
+(1 row)
+
+select array_agg(q) from z q; select row_to_json(q) from z q; select to_jsonb(q) from (select) q;
+ array_agg 
+-----------
+ {(),()}
+(1 row)
+
+ row_to_json 
+-------------
+ {}
+ {}
+(2 rows)
+
+ to_jsonb 
+----------
+ {}
+(1 row)
+
+set client_min_messages=warning; drop schema rn cascade;
+SET
+DROP SCHEMA

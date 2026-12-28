@@ -1289,7 +1289,7 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 		return nil, nil, "body-leaf-count-mismatch", false
 	}
 	for _, l := range leaves {
-		if _, isScan := l.(*SeqScan); isScan {
+		if scan, isScan := l.(*SeqScan); isScan && scan.TableSample == nil {
 			continue
 		}
 		if _, isForeign := l.(*ForeignScan); isForeign {
