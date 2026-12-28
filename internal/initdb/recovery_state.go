@@ -26,6 +26,10 @@ type startupRecoveryDecision struct {
 	// crashRecovery is true when the previous run did not shut down
 	// cleanly, i.e. upstream would have set InRecovery = true.
 	crashRecovery bool
+	// crashFirst: archive recovery was requested for a server that crashed as a
+	// primary. All of pg_wal is needed before it is consistent
+	// (InitWalRecovery); then archive recovery begins.
+	crashFirst bool
 	// didCrash is StartupXLOG's didCrash: pg_control's state is neither
 	// DB_SHUTDOWNED nor DB_SHUTDOWNED_IN_RECOVERY. Unlike crashRecovery it
 	// leaves a standby that shut down cleanly in recovery uncrashed, so its
@@ -85,11 +89,12 @@ type startupRecoveryDecision struct {
 // the pre-M0131-S20 behaviour: replay everything the scan finds, stamp
 // nothing.
 //
-// archiveRecovery (standby.signal present) is upstream's ArchiveRecoveryRequested:
-// the stamped state is then DB_IN_ARCHIVE_RECOVERY rather than
-// DB_IN_CRASH_RECOVERY (xlogrecovery.c:946-961), and stays so until promotion
-// (M0122-0013).
-func beginRecovery(dataDir string, archiveRecovery bool) (startupRecoveryDecision, error) {
+// archiveRecovery (a signal file, or a backup_label) is upstream's
+// ArchiveRecoveryRequested: the stamped state is then DB_IN_ARCHIVE_RECOVERY
+// rather than DB_IN_CRASH_RECOVERY (xlogrecovery.c:946-961), also after a clean
+// shutdown, and stays so until promotion (M0122-0013). Only crashFirst delays
+// it; not with a backup_label.
+func beginRecovery(dataDir string, archiveRecovery, label bool) (startupRecoveryDecision, error) {
 	cd, err := control.ReadControlFile(dataDir)
 	if err != nil || cd == nil {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -113,16 +118,12 @@ func beginRecovery(dataDir string, archiveRecovery bool) (startupRecoveryDecisio
 	onlineCheckpoint := cd.CheckPointCopyRedo < cd.CheckPoint
 	d.crashRecovery = cd.State != control.DBStateShutdowned || onlineCheckpoint
 	d.didCrash = cd.State != control.DBStateShutdowned && cd.State != control.DBStateShutdownedInRecovery
-	if !d.crashRecovery {
-		return d, nil
+	d.crashFirst = archiveRecovery && !label && cd.State != control.DBStateShutdowned &&
+		cd.MinRecoveryPoint == 0 && !cd.BackupEndRequired && cd.BackupEndPoint == 0
+	if archiveRecovery && !d.crashFirst {
+		return d, switchIntoArchiveRecovery(dataDir, cd.CheckPointCopyRedo)
 	}
-
-	if archiveRecovery {
-		if err := control.UpdateControlFile(dataDir, func(cd *control.ControlFileData) {
-			cd.State = control.DBStateInArchiveRecovery
-		}); err != nil {
-			return d, err
-		}
+	if !d.crashRecovery {
 		return d, nil
 	}
 
@@ -147,6 +148,18 @@ func beginRecovery(dataDir string, archiveRecovery bool) (startupRecoveryDecisio
 		return d, err
 	}
 	return d, nil
+}
+
+// switchIntoArchiveRecovery is SwitchIntoArchiveRecovery, and what
+// InitWalRecovery does if archive recovery begins at once: the server is not
+// consistent before end.
+func switchIntoArchiveRecovery(dataDir string, end uint64) error {
+	return control.UpdateControlFile(dataDir, func(cd *control.ControlFileData) {
+		cd.State = control.DBStateInArchiveRecovery
+		if cd.MinRecoveryPoint < end {
+			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = end, cd.CheckPointCopyThisTLI
+		}
+	})
 }
 
 // clearRelcacheInitFiles sweeps every pg_internal.init in the cluster before

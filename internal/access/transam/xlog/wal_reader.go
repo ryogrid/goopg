@@ -113,7 +113,11 @@ func (w *walFiles) limit(addr uint64) uint64 {
 	}
 	hdr := make([]byte, SizeOfXLogLongPHD)
 	for segNo := addr/seg + 1; ; segNo++ {
-		f, err := openSegmentFile(w.dir, segNo)
+		path, err := w.find(segNo)
+		if err != nil || path == "" {
+			return end
+		}
+		f, err := os.Open(path)
 		if err != nil {
 			return end
 		}

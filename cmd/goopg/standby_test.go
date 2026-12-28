@@ -548,7 +548,7 @@ func TestPromoteAfterRecoveryRunsRecoveryEndCommand(t *testing.T) {
 
 	rt, dir := open(t)
 	out := filepath.Join(t.TempDir(), "r.txt")
-	if err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: "echo %r > '" + out + "'"}, logger); err != nil {
+	if err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: func() string { return "echo %r > '" + out + "'" }}, logger); err != nil {
 		t.Fatalf("promoteAfterRecovery: %v", err)
 	}
 	if got, err := os.ReadFile(out); err != nil || len(strings.TrimSpace(string(got))) != 24 {
@@ -559,7 +559,7 @@ func TestPromoteAfterRecoveryRunsRecoveryEndCommand(t *testing.T) {
 	}
 
 	rt, dir = open(t)
-	err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: "kill -9 $$"}, logger)
+	err := promoteAfterRecovery(rt, archiveRecoveryEnd{RecoveryEndCommand: func() string { return "kill -9 $$" }}, logger)
 	if err == nil || !strings.Contains(err.Error(), "recovery_end_command") {
 		t.Fatalf("signal-killed recovery_end_command: err = %v, want a recovery_end_command error", err)
 	}
@@ -1178,35 +1178,10 @@ func TestRecoveryTargetTimelineReadsRawValue(t *testing.T) {
 	}
 }
 
-// TestRecoveryTargetChecksAndAction pins the end-of-redo target rules of
-// PerformWalRecovery and validateRecoveryParameters: an unreached target is
-// FATAL "recovery ended before configured recovery target was reached"; a
-// stop point before the WAL initdb.Open already replayed is FATAL
-// "requested recovery stop point is before consistent recovery point";
-// recovery_target_action 'pause' becomes 'shutdown' without hot_standby.
-func TestRecoveryTargetChecksAndAction(t *testing.T) {
-	stop := xlog.RecoveryStop{Set: true, LSN: 0x5000}
-	fatalMsg := func(err error) string {
-		var f *xlog.RestoreFatalError
-		if errors.As(err, &f) {
-			return f.Msg
-		}
-		return fmt.Sprint(err)
-	}
-	if err := checkRecoveryTargetReached(xlog.RecoveryStop{}, xlog.ArchiveRecoveryResult{}, 0x9000); err != nil {
-		t.Errorf("no target: %v", err)
-	}
-	if got := fatalMsg(checkRecoveryTargetReached(stop, xlog.ArchiveRecoveryResult{}, 0x1000)); got != "recovery ended before configured recovery target was reached" {
-		t.Errorf("unreached: %q", got)
-	}
-	reached := xlog.ArchiveRecoveryResult{ReachedTarget: true, StopLSN: 0x5000, StopPoint: 0x5000}
-	if got := fatalMsg(checkRecoveryTargetReached(stop, reached, 0x6000)); got != "requested recovery stop point is before consistent recovery point" {
-		t.Errorf("before the local end: %q", got)
-	}
-	if err := checkRecoveryTargetReached(stop, reached, 0x5000); err != nil {
-		t.Errorf("at the local end: %v", err)
-	}
-
+// TestRecoveryTargetAction: recovery_target_action 'pause' becomes 'shutdown'
+// without hot_standby. The errors of the end of redo are in
+// TestStartRecoveryTargetLSNFatals and TestPort_WALStart.
+func TestRecoveryTargetAction(t *testing.T) {
 	for _, c := range []struct {
 		action, hotStandby, want string
 	}{
@@ -1295,8 +1270,8 @@ func TestPromoteAfterRecoveryToTargetLSN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkRecoveryTargetReached(stop, recovered, localEnd); err != nil {
-		t.Fatal(err)
+	if !recovered.ReachedTarget {
+		t.Fatal("target not reached")
 	}
 	if recovered.EndOfLog != recs[k].end {
 		t.Fatalf("EndOfLog %X, want the target record's end %X", recovered.EndOfLog, recs[k].end)

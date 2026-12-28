@@ -522,7 +522,7 @@ func TestRunArchiveRecoveryStopsAtTargetLSN(t *testing.T) {
 		}
 		mgr := storage.NewManager(storage.ManagerConfig{DataDir: dataDir})
 		res, err := RunArchiveRecoveryWith(context.Background(), mgr, dataDir, func() string { return "cp " + filepath.Join(archive, "%f") + " %p" }, segSize, TargetTimeline{}, stop)
-		if err != nil {
+		if err != nil && (res.ReachedTarget || err.Error() != "recovery ended before configured recovery target was reached") {
 			t.Fatal(err)
 		}
 		return res
@@ -613,7 +613,7 @@ func TestRunArchiveRecoveryStopsAtTargetXid(t *testing.T) {
 		}
 		mgr := storage.NewManager(storage.ManagerConfig{DataDir: dataDir})
 		res, err := RunArchiveRecoveryWith(context.Background(), mgr, dataDir, func() string { return "cp " + filepath.Join(archive, "%f") + " %p" }, segSize, TargetTimeline{}, stop)
-		if err != nil {
+		if err != nil && (res.ReachedTarget || err.Error() != "recovery ended before configured recovery target was reached") {
 			t.Fatal(err)
 		}
 		return res
@@ -712,7 +712,7 @@ func TestRunArchiveRecoveryStopsAtNameAndTime(t *testing.T) {
 		}
 		mgr := storage.NewManager(storage.ManagerConfig{DataDir: dataDir})
 		res, err := RunArchiveRecoveryWith(context.Background(), mgr, dataDir, func() string { return "cp " + filepath.Join(archive, "%f") + " %p" }, segSize, TargetTimeline{}, stop)
-		if err != nil {
+		if err != nil && (res.ReachedTarget || err.Error() != "recovery ended before configured recovery target was reached") {
 			t.Fatal(err)
 		}
 		return res
@@ -733,10 +733,12 @@ func TestRunArchiveRecoveryStopsAtNameAndTime(t *testing.T) {
 	}
 
 	res = run(RecoveryStop{TimeSet: true, Time: xactTime[801], Inclusive: true})
-	if !res.ReachedTarget || res.StopKind != StopAtTime || !res.StopAfter || res.StopXid != 801 || res.EndOfLog != ends["c801"].end {
-		t.Errorf("inclusive time: %+v; want stop after commit 801", res)
+	// Commits can share a time, so it stops in front of the first later one
+	// (recoveryStopsBefore).
+	if !res.ReachedTarget || res.StopKind != StopAtTime || res.StopAfter || res.StopXid != 802 || res.EndOfLog != ends["c801"].end {
+		t.Errorf("inclusive time: %+v; want stop before commit 802", res)
 	}
-	if got := res.StopMessage(); !strings.HasPrefix(got, "recovery stopping after commit of transaction 801, time ") {
+	if got := res.StopMessage(); !strings.HasPrefix(got, "recovery stopping before commit of transaction 802, time ") {
 		t.Errorf("message %q", got)
 	}
 	res = run(RecoveryStop{TimeSet: true, Time: xactTime[801], Inclusive: false})

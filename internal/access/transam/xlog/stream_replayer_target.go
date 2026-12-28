@@ -31,8 +31,7 @@ func (sr *StreamReplayer) targetBefore(rec Record) (StopEval, bool) {
 	if sr.target == nil {
 		return StopEval{}, false
 	}
-	ev, hit := EvaluateRecoveryStop(sr.target.Stop, rec, false)
-	return ev, hit && !ev.After
+	return sr.target.Stop.StopsBefore(rec, sr.target.consistent())
 }
 
 // targetAfter reports whether replay stops after having applied rec.
@@ -41,16 +40,28 @@ func (sr *StreamReplayer) targetAfter(rec Record) (StopEval, bool) {
 	if t == nil {
 		return StopEval{}, false
 	}
-	consistent := t.Consistent != nil && t.Consistent()
-	ev, hit := EvaluateRecoveryStop(t.Stop, rec, consistent)
-	return ev, hit && ev.After
+	return t.Stop.StopsAfter(rec, t.consistent())
 }
+
+func (t *ReplayTarget) consistent() bool { return t.Consistent != nil && t.Consistent() }
+
+// HoldAtTarget is Run for a server that has reached its target before the
+// replayer was started.
+func (sr *StreamReplayer) HoldAtTarget(ctx context.Context, ev StopEval) { sr.reachTarget(ctx, ev) }
+
+// AtTarget reports that replay has ended at the recovery target. WAL behind it
+// is not replayed.
+func (sr *StreamReplayer) AtTarget() bool { return sr.atTarget.Load() }
+
+// TargetPending reports a target that replay has not reached.
+func (sr *StreamReplayer) TargetPending() bool { return sr.target != nil && !sr.AtTarget() }
 
 // reachTarget ends replay at the target: Reached reports it, and with
 // recovery_target_action = pause replay waits paused at the end of recovery
 // (recoveryPausesHere with endOfRecovery) until pg_wal_replay_resume —
 // which ends recovery, so Resumed is called — or a promotion or shutdown.
 func (sr *StreamReplayer) reachTarget(ctx context.Context, ev StopEval) {
+	sr.atTarget.Store(true)
 	if sr.target.Reached == nil || !sr.target.Reached(ev) {
 		return
 	}

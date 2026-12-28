@@ -673,7 +673,22 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// included — subject to archive recovery's checks (M0149-0020).
 		xlog.SetArchiveRecoveryRequested(fileExists(filepath.Join(*dataDir, "standby.signal")) ||
 			fileExists(filepath.Join(*dataDir, "recovery.signal")))
+		// The recovery-target settings are checked when the configuration loads
+		// (their assign hooks; validateRecoveryParameters' timestamptz_in), so a
+		// bad combination stops any server (M0149-0023a).
+		err = checkSingleRecoveryTarget(registry)
+		if err == nil {
+			err = recoveryTargetTimeError(registry)
+		}
+		if err != nil {
+			reportStartupFatal(err, logger, stderr)
+			return 1
+		}
 		rt, err = initdb.Open(initdb.OpenOptions{
+			RecoveryTarget:   recoveryStop(registry),
+			RecoveryTimeline: recoveryTargetTimeline(registry),
+			RestoreCommand:   func() string { return stringGUC(registry, "restore_command", "") },
+			RecoveryContext:  ctx,
 			DataDir:  *dataDir,
 			TimeZone: stringGUC(registry, "TimeZone", ""),
 			// A shutdown request (SIGTERM/SIGINT/SIGQUIT cancel ctx) stops
@@ -704,7 +719,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		if err != nil && errors.Is(err, xlog.ErrRecoveryShutdown) {
 			return endInterruptedCrashRecovery(*dataDir, quit.Requested(), logger, stderr)
 		}
-		if fatal := (*xlog.RecoveryFatalError)(nil); errors.As(err, &fatal) {
+		if fatal, restore := (*xlog.RecoveryFatalError)(nil), (*xlog.RestoreFatalError)(nil); errors.As(err, &fatal) || errors.As(err, &restore) {
 			reportStartupFatal(err, logger, stderr)
 			return 1
 		}
@@ -1196,40 +1211,23 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
 		return 1
 	}
-	// The recovery-target settings are checked when the configuration loads
-	// (their assign hooks; validateRecoveryParameters' timestamptz_in), so a
-	// bad combination stops any server — a standby as much as archive
-	// recovery (M0149-0023a).
-	targetErr := checkSingleRecoveryTarget(registry)
-	if targetErr == nil {
-		targetErr = recoveryTargetTimeError(registry)
-	}
-	if targetErr != nil {
-		if rt != nil && rt.Recovery && !rt.Standby {
-			return endInterruptedArchiveRecovery(rt, targetErr, quit.Requested(), logger, stderr)
-		}
-		reportStartupFatal(targetErr, logger, stderr)
-		return 1
-	}
+	var sc *standbyController
+	wired := make(chan struct{})
 	if rt != nil && rt.Recovery && !rt.Standby {
 		logger.Info("archive recovery starting", "restore_command", stringGUC(registry, "restore_command", ""))
 		// restore_command is PGC_SIGHUP: each fetch first processes a
 		// pending reload (ProcessStartupProcInterrupts), then reads it.
 		// ctx is the shutdown request (SIGTERM/SIGINT): it stops recovery
 		// at the next fetch or segment and cancels a running restore_command.
-		stop := recoveryStop(registry)
-		// Crash replay in initdb.Open has already applied the local WAL; a
-		// stop point inside it cannot be honoured.
-		localEnd := uint64(0)
-		if rt.WAL != nil {
-			localEnd = rt.WAL.WrittenLSN()
-		}
 		recovered, err := xlog.RunArchiveRecoveryWith(ctx, rt.StorageMgr, rt.DataDir, func() string {
 			startupHup.process(registry, cfg.ConfigPath, *dataDir)
 			return stringGUC(registry, "restore_command", "")
-		}, 0, recoveryTargetTimeline(registry), stop, xlog.ArchiveReplayHooks{LocalEnd: rt.RedoEnd}, archiveReplayHooks(rt, logger))
-		if err == nil {
-			err = checkRecoveryTargetReached(stop, recovered, localEnd)
+		}, 0, recoveryTargetTimeline(registry), recoveryStop(registry), xlog.ArchiveReplayHooks{
+			LocalEnd: rt.RedoEnd, LocalLastRec: rt.RedoLastRec, Reached: rt.ReachedTarget, Consistent: rt.RedoConsistent,
+			LocalEndTLI: rt.RedoTLI, Timelines: rt.RedoTimelines,
+		}, archiveReplayHooks(rt, logger))
+		if recovered.ReachedTarget {
+			logger.Info(recovered.StopMessage())
 		}
 		if err != nil {
 			return endInterruptedArchiveRecovery(rt, err, quit.Requested(), logger, stderr)
@@ -1239,39 +1237,43 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		if rerr := rt.RefreshCatalogAfterReplay(); rerr != nil {
 			logger.Warn("archive recovery: catalog refresh failed", "err", rerr)
 		}
-		// backup_label has done its job: it is renamed so a later start
-		// recovers from pg_control (StartupXLOG, BACKUP_LABEL_OLD).
-		if _, serr := os.Stat(filepath.Join(rt.DataDir, xlog.BackupLabelFile)); serr == nil {
-			if rerr := xlog.RenameBackupLabel(rt.DataDir); rerr != nil {
-				fmt.Fprintf(stderr, "goopg start: FATAL:  %v\n", rerr)
+		action := "promote"
+		if recovered.ReachedTarget {
+			action = recoveryTargetAction(registry)
+		}
+		end := archiveRecoveryEnd{
+			Recovery:           recovered,
+			RecoveryEndCommand: func() string { return stringGUC(registry, "recovery_end_command", "") },
+			WalLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
+		}
+		switch action {
+		case "shutdown":
+			return shutdownAtRecoveryTarget(rt, recovered.EndOfLog, recovered.EndTLI, logger, stderr)
+		case "pause":
+			// The server takes connections as a hot standby until recovery is
+			// resumed, which ends it.
+			attachWALArchiver(rt, registry, logger)
+			end.ReportParameters = func() error { return reportParameters(rt, registry, logger) }
+			sc = pauseAtRecoveryTarget(ctx, rt, end, logger, wired)
+		default:
+			// RecoverPreparedTransactions: prepared transactions archive replay
+			// left open survive into the promoted server (M0149-0024).
+			cfg.RecoveredPrepared = append(cfg.RecoveredPrepared, restoreReplayedPrepared(rt, logger, cfg.RecoveredPrepared)...)
+			if err := rt.TxnMgr.EndRecovery(); err != nil {
+				fmt.Fprintf(stderr, "goopg start: promote after recovery: %v\n", err)
 				return 1
 			}
-		}
-		if recovered.ReachedTarget {
-			logger.Info(recovered.StopMessage())
-			// recovery_target_action: shutdown ends here, leaving recovery
-			// unfinished; pause becomes shutdown without hot_standby.
-			if action := recoveryTargetAction(registry); action != "promote" {
-				return shutdownAtRecoveryTarget(rt, action, logger, stderr)
+			logger.Info("archive recovery complete; promoting to primary")
+			// The promotion's history file and the new timeline's segments are
+			// archived (M0149-0027).
+			attachWALArchiver(rt, registry, logger)
+			// Promote: bump TLI, write history, update pg_control,
+			// and remove recovery.signal. Mirrors finalizePromotion
+			// in standby.go but without the standby controller.
+			if err := promoteAfterRecovery(rt, end, logger); err != nil {
+				fmt.Fprintf(stderr, "goopg start: promote after recovery: %v\n", err)
+				return 1
 			}
-		}
-		// RecoverPreparedTransactions: prepared transactions archive replay
-		// left open survive into the promoted server (M0149-0024).
-		cfg.RecoveredPrepared = append(cfg.RecoveredPrepared, restoreReplayedPrepared(rt, logger, cfg.RecoveredPrepared)...)
-		logger.Info("archive recovery complete; promoting to primary")
-		// The promotion's history file and the new timeline's segments are
-		// archived (M0149-0027).
-		attachWALArchiver(rt, registry, logger)
-		// Promote: bump TLI, write history, update pg_control,
-		// and remove recovery.signal. Mirrors finalizePromotion
-		// in standby.go but without the standby controller.
-		if err := promoteAfterRecovery(rt, archiveRecoveryEnd{
-			Recovery:           recovered,
-			RecoveryEndCommand: stringGUC(registry, "recovery_end_command", ""),
-			WalLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
-		}, logger); err != nil {
-			fmt.Fprintf(stderr, "goopg start: promote after recovery: %v\n", err)
-			return 1
 		}
 	}
 	// XLogReportParameters (end of StartupXLOG): a primary whose settings
@@ -1315,9 +1317,14 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	var sc *standbyController
-	if rt != nil && rt.Standby {
-		sc = startStandby(ctx, rt, registry, logger)
+	if rt != nil && rt.Standby && sc == nil {
+		if rt.ReachedTarget != nil && recoveryTargetAction(registry) == "shutdown" {
+			logger.Info(rt.ReachedTarget.Result().StopMessage())
+			return shutdownAtRecoveryTarget(rt, rt.RedoEnd, rt.RedoTLI, logger, stderr)
+		}
+		sc = startWiredStandby(ctx, rt, registry, logger, wired)
+	}
+	if sc != nil {
 		cfg.Promote = boundPromoteToServer(sc)
 		cfg.IsStandby = func() bool { return sc.rt.Standby }
 		cfg.HotStandbyConsistent = sc.Consistent
@@ -1388,6 +1395,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		sc.onBufferPinConflict.Store(&resolvePin)
 		resolveTblspc := srv.ResolveRecoveryConflictWithTablespace
 		sc.onTablespaceConflict.Store(&resolveTblspc)
+		close(wired)
 	}
 	quit.setServer(srv)
 	if quit.Requested() {
@@ -1443,6 +1451,7 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// snapshot's Xmax equals the committed XID, making every replayed
 	// tuple invisible ("xid >= Xmax → future").
 	txnMgr := rt.TxnMgr
+	sr.SetXidReplayHook(func(xid storage.TransactionID) { txnMgr.SetNextXID(xid + 1) })
 	sr.SetXactReplayHook(func(xid storage.TransactionID, committed bool) {
 		if committed {
 			txnMgr.ReplayXactCommit(xid)
@@ -1495,6 +1504,10 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	}
 	go func() {
 		defer close(done)
+		if rt.ReachedTarget != nil {
+			sr.HoldAtTarget(ctx, *rt.ReachedTarget)
+			return
+		}
 		iter, err := xlog.NewRecordIterator(rt.WAL, walDir, 0, iterStartLSN)
 		if err != nil {
 			logger.Error("standby replay: iterator init failed", "err", err)
@@ -2218,6 +2231,7 @@ func archiveReplayHooks(rt *initdb.Runtime, logger *slog.Logger) xlog.ArchiveRep
 		return h
 	}
 	txnMgr := rt.TxnMgr
+	h.Xid = func(xid storage.TransactionID) { txnMgr.SetNextXID(xid + 1) }
 	h.Prepare = func(endLSN uint64, state []byte) {
 		st, err := xlog.ParseTwoPhaseState(state)
 		if err != nil {

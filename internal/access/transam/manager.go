@@ -283,6 +283,17 @@ func (m *Manager) SetInRecovery(on bool) { m.inRecovery.Store(on) }
 // InRecovery says whether the manager serves a hot standby.
 func (m *Manager) InRecovery() bool { return m.inRecovery.Load() }
 
+// EndRecovery makes the transactions that were running at the end of the
+// replayed WAL aborted: their commit is not part of it. PostgreSQL takes any
+// transaction without a status for that; here a status is needed.
+func (m *Manager) EndRecovery() error {
+	c := m.CLog()
+	if c == nil {
+		return nil
+	}
+	return c.MarkUnknownAsAbortedExcept(m.NextXID(), m.IsPreparedXID)
+}
+
 // CLog returns the manager's commit log, or nil when none is wired. The
 // standby's live catalog refresh reads catalog rows through it (M0149-0010a).
 func (m *Manager) CLog() *CLog {

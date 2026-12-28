@@ -120,6 +120,12 @@ func (bl BackupLabel) CheckControl(dataDir string) error {
 // point is not in pg_wal. A standby gets them from elsewhere; without a signal
 // file that is an error.
 func (bl BackupLabel) Adopt(dataDir string, standby bool) (ok bool, err error) {
+	return bl.adopt(dataDir, standby, nil)
+}
+
+// adopt is Adopt with the function that names the segment files; nil takes those
+// of the newest timeline.
+func (bl BackupLabel) adopt(dataDir string, standby bool, find func(uint64) (string, error)) (ok bool, err error) {
 	walDir := filepath.Join(dataDir, "pg_wal")
 	first, segSize, err := walDirSegment(walDir, 0)
 	if err != nil {
@@ -130,7 +136,7 @@ func (bl BackupLabel) Adopt(dataDir string, standby bool) (ok bool, err error) {
 		"Be careful: removing \"%[1]s/backup_label\" will result in a corrupt cluster if restoring from a backup.", dataDir)
 	var cp ReplayedCheckpoint
 	if first >= 0 {
-		if cp, ok, err = readCheckpointRecord(walDir, segSize, bl.CheckpointLSN); err != nil {
+		if cp, ok, err = readCheckpointRecord(walDir, segSize, bl.CheckpointLSN, find); err != nil {
 			return false, err
 		}
 	}
@@ -142,7 +148,7 @@ func (bl BackupLabel) Adopt(dataDir string, standby bool) (ok bool, err error) {
 	}
 	redo := cp.Fields.RedoLSN0
 	if redo < bl.CheckpointLSN {
-		if ok, err = recordAt(walDir, segSize, redo); err != nil {
+		if ok, err = recordAt(walDir, segSize, redo, find); err != nil {
 			return false, err
 		}
 	}

@@ -1,6 +1,7 @@
 package initdb
 
 import (
+	"context"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -45,6 +46,16 @@ type Runtime struct {
 	// RedoEnd is where the redo of this start ended, 0 if pg_wal did not have
 	// the segment of the redo point.
 	RedoEnd uint64
+	// ReachedTarget is set if that redo ended at the recovery target, RedoLastRec
+	// is then the start (0-based) of the last record before RedoEnd.
+	// RedoConsistent says that the server was consistent at RedoEnd.
+	ReachedTarget  *xlog.StopEval
+	RedoLastRec    uint64
+	RedoConsistent bool
+	// RedoTimelines is what that redo followed in archive recovery, and RedoTLI
+	// the timeline at RedoEnd. nil and 0 if there was no such redo.
+	RedoTimelines *xlog.RecoveryTimelines
+	RedoTLI       uint32
 
 	skippedPages map[skippedPage]storage.LSN // see RefreshCatalogAfterReplay
 	timeZone     string                      // of partition bounds, see catalogLoader
@@ -234,6 +245,15 @@ type OpenOptions struct {
 	// xlog.ErrRecoveryShutdown — a shutdown request during crash recovery
 	// (goopg start's SIGTERM / SIGINT / SIGQUIT).
 	Interrupted func() bool
+
+	// RecoveryTarget is looked at with standby.signal or recovery.signal: redo
+	// ends there if the target lies in the WAL in pg_wal.
+	RecoveryTarget xlog.RecoveryStop
+	// RecoveryTimeline is recovery_target_timeline. RestoreCommand gets history
+	// files from the archive; a done RecoveryContext ends it. Both may be nil.
+	RecoveryTimeline xlog.TargetTimeline
+	RestoreCommand   func() string
+	RecoveryContext  context.Context
 
 	// TimeZone is the server's TimeZone setting. Partition bounds stored by
 	// older versions can hold a timestamptz without a zone.
@@ -523,18 +543,22 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		startStandby, _ = IsStandby(abs)
 		startRecovery, _ = IsRecovery(abs)
 	}
-	// With recovery.signal, RunArchiveRecoveryWith begins at the label.
-	adopted, labelLeft := false, false
+	// With recovery.signal and a label whose checkpoint is not in pg_wal,
+	// RunArchiveRecoveryWith begins at the label, and nothing is replayed here.
+	adopted, labelLeft, haveLabel := false, false, false
 	if abs != "" {
 		label, ok, err := xlog.ReadBackupLabel(abs)
 		if err == nil && ok {
 			err = label.CheckControl(abs)
 		}
-		labelLeft = ok && startRecovery && !startStandby
-		if err == nil && ok && !labelLeft {
-			slog.Default().Info(label.StartingBackupRecoveryMessage())
-			adopted, err = label.Adopt(abs, startStandby)
-			if walDir := filepath.Join(abs, "pg_wal"); err == nil && !adopted && xlog.HasSegments(walDir) {
+		haveLabel = ok
+		if err == nil && ok {
+			adopted, err = label.Adopt(abs, startStandby || startRecovery)
+			labelLeft = !adopted && startRecovery && !startStandby
+			if !labelLeft {
+				slog.Default().Info(label.StartingBackupRecoveryMessage())
+			}
+			if walDir := filepath.Join(abs, "pg_wal"); err == nil && !adopted && !labelLeft && xlog.HasSegments(walDir) {
 				if xlog.HasSegmentOf(walDir, label.StartLSN) {
 					// The checkpoint record itself comes from the primary.
 					err, adopted = label.AdoptLocation(abs), true
@@ -549,7 +573,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: %w", err)
 		}
 	}
-	recov, err := beginRecovery(abs, startStandby || startRecovery || adopted)
+	recov, err := beginRecovery(abs, startStandby || startRecovery || adopted, haveLabel)
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: stamp pg_control DB_IN_CRASH_RECOVERY: %w", err)
@@ -701,7 +725,43 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		backupEnded = backupEnded || xlog.IsBackupEnd(rec, recov.backupStart)
 		return xacts.record(rec)
 	}
-	redo, err := xlog.Redo(mgr, walDir, redoOpts)
+	var consistency *xlog.Consistency
+	if startStandby || startRecovery {
+		cd, err := control.ReadControlFile(abs)
+		if err != nil || cd == nil {
+			cd = &control.ControlFileData{}
+		}
+		c := xlog.ConsistencyOf(cd)
+		if recov.crashFirst {
+			c.MinRecoveryPoint = 0
+		}
+		consistency = &c
+		redoOpts.Consistency, redoOpts.Stop, redoOpts.Checkpoint = consistency, opts.RecoveryTarget, recov.checkpointLSN
+		redoOpts.LogConsistent = !startStandby // a standby reports it itself
+		if cd.CheckPointCopyThisTLI != 0 && !labelLeft {
+			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, opts.RestoreCommand, opts.RecoveryTimeline,
+				cd.CheckPointCopyThisTLI, cd.CheckPoint, cd.CheckPointCopyRedo)
+			if err != nil {
+				_ = mgr.Close()
+				return nil, fmt.Errorf("goopg: %w", err)
+			}
+		}
+	}
+	var redo xlog.RedoResult
+	if !labelLeft {
+		redo, err = xlog.Redo(mgr, walDir, redoOpts)
+	}
+	if err == nil && redo.Reached != nil && !consistency.Reached {
+		slog.Default().Info(redo.Reached.Result().StopMessage())
+		err = xlog.ErrStopBeforeConsistent()
+	}
+	if err == nil && recov.crashFirst && redo.Reached == nil {
+		end := max(redo.EndLSN, recov.redoLSN)
+		if err = switchIntoArchiveRecovery(abs, end); err == nil {
+			consistency.MinRecoveryPoint = end
+			consistency.Replayed(nil, end)
+		}
+	}
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: wal replay: %w", err)
@@ -809,7 +869,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// onto the primary's new timeline, its next start must replay
 			// and write there, or a later promotion copies the switch
 			// segment's prefix from the older timeline's file (M0149-0016).
-			if t := xlog.LatestLocalTimeline(filepath.Join(abs, "pg_wal"), tli); t > tli {
+			t := xlog.LatestLocalTimeline(filepath.Join(abs, "pg_wal"), tli)
+			if redoOpts.Timelines != nil {
+				t = min(t, redoOpts.Timelines.Target)
+			}
+			if t > tli {
 				if err := WriteTimelineID(abs, t); err != nil {
 					_ = mgr.Close()
 					return nil, fmt.Errorf("goopg: adopt standby timeline %d: %w", t, err)
@@ -817,7 +881,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				tli = t
 			}
 		}
-		if !isStby {
+		if startRecovery && !isStby {
+			tli = max(tli, redo.EndTLI) // a promotion writes the history
+		} else if !isStby {
 			walDir := filepath.Join(abs, "pg_wal")
 			if newTLI, wrote, tliErr := xlog.WriteHistoryAfterRecovery(walDir, tli, 0); tliErr != nil {
 				_ = mgr.Close()
@@ -2796,6 +2862,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	rt.RecoveredPrepared = recoveredPrepared
 	rt.RedoEnd = redoEnd
+	rt.ReachedTarget, rt.RedoLastRec = redo.Reached, redo.LastRecPtr
+	rt.RedoConsistent = consistency != nil && consistency.Reached
+	rt.RedoTimelines, rt.RedoTLI = redoOpts.Timelines, redo.EndTLI
 	xlog.NewDecodingHistory(cat, pubsub, walWriter, slotsReg)
 	// M0149-0010b: FSM fork files carry pd_checksum on a checksummed cluster.
 	rt.FSM.SetChecksums(checksumsEnabled)
