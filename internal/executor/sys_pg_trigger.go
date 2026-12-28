@@ -310,6 +310,15 @@ func checkColumnUsers(ctx *Context, tbl *catalog.Table, column string) error {
 			}
 		}
 	}
+	if err := publicationsOfTable(ctx, tbl, func(pub *catalog.Publication, q string) error {
+		if pub.RowFilters[q] == "" || !sqlExprUsesColumn(pub.RowFilters[q], column) {
+			return nil
+		}
+		return &ExecError{Code: "0A000", Message: "cannot alter type of a column used by a publication WHERE clause",
+			Detail: fmt.Sprintf("%s depends on column \"%s\"", publicationMemberDesc(ctx, tbl, pub), column)}
+	}); err != nil {
+		return err
+	}
 	for i := range tbl.Triggers {
 		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
 			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a trigger definition",

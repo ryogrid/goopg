@@ -16,6 +16,7 @@ import (
 func (o *ddlOp) renameColumnInTree(tbl *catalog.Table, colIdx int, newName string) error {
 	old := tbl.Columns[colIdx].Name
 	tree, parents := o.inheritanceTree(tbl)
+	im, isIM := underlyingInMemory(o.ctx.Catalog)
 	for _, child := range tree[1:] {
 		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(child), lmgr.AccessExclusiveLock); err != nil {
 			return err
@@ -32,7 +33,7 @@ func (o *ddlOp) renameColumnInTree(tbl *catalog.Table, colIdx int, newName strin
 				return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", old)}
 			}
 		}
-		if o.columnParents(t, old) > parents[t.OID] {
+		if isIM && columnParents(im, t, old) > parents[t.OID] {
 			return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot rename inherited column \"%s\"", old)}
 		}
 		if columnNumber(t, newName) >= 0 {
@@ -77,19 +78,19 @@ func (o *ddlOp) inheritanceTree(tbl *catalog.Table) ([]*catalog.Table, map[uint3
 	return tree, parents
 }
 
-// columnParents is attinhcount: how many parents of t have the column.
-func (o *ddlOp) columnParents(t *catalog.Table, col string) int {
-	im, ok := underlyingInMemory(o.ctx.Catalog)
-	if !ok {
-		return 0
-	}
+// columnParents is attinhcount: how many parents of t have the column, not
+// counting those in without.
+func columnParents(im *catalog.InMemory, t *catalog.Table, col string, without ...map[uint32]bool) int {
 	oids := t.InheritsParentOIDs
-	if oid, ok := im.PartitionParentOf(t.OID); ok {
-		oids = []uint32{oid}
+	if t.PartitionParentOID != 0 {
+		oids = []uint32{t.PartitionParentOID}
 	}
 	n := 0
 	for _, oid := range oids {
-		if o.parentStillHasColumn(im, oid, t.OID, col) {
+		if len(without) > 0 && without[0][oid] {
+			continue
+		}
+		if p, ok := im.LookupTableByOID(oid, catalog.NamespaceDBOid(t.DBOid)); ok && columnNumber(p, col) >= 0 {
 			n++
 		}
 	}
@@ -125,6 +126,9 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 	renameInTriggers(o.ctx, tbl, old, newName)
 	exprIndexes := renameInIndexes(o.ctx, tbl, old, newName)
 	statistics := renameInStatistics(o.ctx, tbl, old, newName)
+	if err := renameInPublications(o.ctx, tbl, old, newName); err != nil {
+		return err
+	}
 	if isIM {
 		// Stored views refer to the columns of a table by name. RENAME COLUMN of
 		// a view changes only its own output column, not the query below it.

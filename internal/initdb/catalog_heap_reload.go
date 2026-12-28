@@ -3273,32 +3273,9 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	if err != nil || len(rows) == 0 {
 		return err
 	}
-	types := parsefunc.NewCatalog(cat)
-	// User-type OID → name (domains/enums/etc. as cast endpoints).
-	typeName := func(oid uint32) string {
-		if e, ok := pgTypeCanonical(oid); ok && !strings.HasPrefix(e.Name, "_") {
-			return e.Name
-		}
-		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
-			return tbl.Name
-		}
-		if d, ok := cat.LookupDomainByOID(oid); ok && d != nil {
-			return cat.TypeReference(d.EffectiveTypeNamespace(), d.Name)
-		}
-		if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
-			return cat.TypeReference(et.NamespaceOID, et.Name)
-		}
-		if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
-			return cat.TypeReference(ct.NamespaceOID, ct.Name)
-		}
-		if types.Type(oid) != nil { // the other built-in types, and arrays
-			return types.FormatType(oid, -1)
-		}
-		return ""
-	}
 	for _, raw := range rows {
 		cr := raw.(castRow)
-		src, tgt := typeName(cr.source), typeName(cr.target)
+		src, tgt := reloadTypeNameForOID(cat, cr.source), reloadTypeNameForOID(cat, cr.target)
 		if src == "" || tgt == "" {
 			continue // endpoint type gone (dropped) — dead cast
 		}
@@ -3370,6 +3347,10 @@ func reloadUserAggregatesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 			}
 			if r.KindChar != "a" || r.Aggregate == nil {
 				return nil, false, errSkipBuiltinRow
+			}
+			// The stored name is that at the time the row was written.
+			if schema := cat.SchemaNameForOID(uint32(decoded[2].Int), heapDBOid); schema != "" {
+				r.Schema = schema
 			}
 			return aggRow{r: r, tid: tid}, false, nil
 		})
@@ -3475,14 +3456,13 @@ func builtinTypeName(oid uint32) string {
 	return name
 }
 
-// reloadTypeNameForOID reverses a pg_type OID to the name the string-keyed
-// registries store — the cast-reload pattern (builtin → table/composite →
-// domain → enum). "" for InvalidOid (a unary operator's absent side).
+// reloadTypeNameForOID is the name by which the registries of operators, casts and
+// transforms have a type; "" for InvalidOid and for a type that is gone.
 func reloadTypeNameForOID(cat *catalog.InMemory, oid uint32) string {
 	if oid == 0 {
 		return ""
 	}
-	if name := builtinTypeName(oid); name != "" {
+	if name := builtinTypeName(oid); name != "" && name[0] != '_' {
 		return name
 	}
 	if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
@@ -3493,6 +3473,13 @@ func reloadTypeNameForOID(cat *catalog.InMemory, oid uint32) string {
 	}
 	if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
 		return cat.TypeReference(et.NamespaceOID, et.Name)
+	}
+	if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
+		return cat.TypeReference(ct.NamespaceOID, ct.Name)
+	}
+	// Ranges, arrays and the row types of tables.
+	if types := parsefunc.NewCatalog(cat); types.Type(oid) != nil {
+		return types.GoopgTypeName(oid)
 	}
 	return ""
 }

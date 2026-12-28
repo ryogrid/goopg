@@ -124,6 +124,9 @@ func New(name string, opts Options) (*Cluster, error) {
 	goopg := opts.GoopgCommand
 	if len(goopg) == 0 {
 		goopg = []string{"go", "run", "./cmd/goopg"}
+		if bin := os.Getenv("GOOPG_TEST_BINARY"); bin != "" { // for runs with many starts
+			goopg = []string{bin}
+		}
 	}
 	psql := opts.PSQLPath
 	if strings.TrimSpace(psql) == "" {

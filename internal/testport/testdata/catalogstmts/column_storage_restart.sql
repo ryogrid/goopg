@@ -1,0 +1,32 @@
+-- The storage and the compression of columns, also after the server started again.
+create table big (a int, b text, c text compression pglz, d numeric, e numeric, f int[]);
+alter table big alter b set storage plain, alter c set storage external, alter d set storage plain;
+alter table big alter b set compression pglz;
+create domain dt as text;
+create type en as enum ('a','b');
+create type co as (a int);
+create table k (a dt, b en, c co, d int4range, e dt, f "char", g name, h inet, i en[]);
+alter table k alter e set storage plain;
+alter table k alter d set storage external;
+create foreign data wrapper w;
+create server s foreign data wrapper w;
+create foreign table ft (a int, b text) server s;
+alter foreign table ft alter b set storage main;
+create materialized view mv as select repeat('x', 10) x;
+alter materialized view mv alter x set storage external;
+alter table big add g text storage external;
+alter table big alter g type text;
+\restart
+insert into big values (1, repeat('a',5000), repeat('b',5000), 1, 1, null);
+insert into big values (1, repeat('a',5000), 'x', 1, 1, null);
+insert into big select 1, repeat('a',4000), 'x', 1, 1, null from generate_series(1,3);
+select ctid from big;
+alter table big alter e set storage main;
+alter table k alter a set storage external;
+alter table ft add c int;
+alter table mv rename x to y;
+alter table big alter b type varchar;
+alter table big alter c type varchar;
+create table l (like big including storage including compression);
+create table l2 (like big);
+select attrelid::regclass, attname, attstorage, attcompression from pg_attribute where attrelid::regclass::text in ('big','k','ft','mv','l','l2') and attnum>0 order by 1,attnum;

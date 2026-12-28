@@ -1,0 +1,21 @@
+-- An index that is dropped after its schema was renamed is not used any more.
+create schema sa;
+create table sa.t (a int, b int);
+create unique index i on sa.t (a);
+create index j on sa.t (b);
+insert into sa.t select g, g from generate_series(1,1000) g;
+alter schema sa rename to sb;
+drop index sb.i;
+insert into sb.t values (1, 1);
+select count(*) from sb.t where a = 1;
+explain (costs off) select * from sb.t where a = 5;
+alter index sb.j rename to k;
+drop index sb.k;
+set enable_seqscan = off;
+explain (costs off) select * from sb.t where b = 5;
+select tablename, indexname, indexdef from pg_indexes where schemaname = 'sb';
+create unique index u on sb.t (b, a);
+drop schema sb cascade;
+create schema sa;
+create table sa.t (a int);
+select * from sa.t;

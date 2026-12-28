@@ -92,10 +92,13 @@ func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, recurse bool, behavi
 	used := false
 	var columns []*dropObject
 	var add func(tbl *catalog.Table, at int)
+	dropped := map[uint32]bool{}
 	add = func(tbl *catalog.Table, at int) {
+		dropped[tbl.OID] = true
 		if recurse {
 			for _, child := range append(d.im.PartitionChildren(tbl.OID, d.dbOid), d.im.InheritanceChildren(tbl.OID, d.dbOid)...) {
-				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) {
+				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) &&
+					!dropped[child.OID] && columnParents(d.im, child, tbl.Columns[at].Name, dropped) == 0 {
 					add(child, i)
 				}
 			}
@@ -124,6 +127,7 @@ func (d *foreignDDL) columnUsers(o *ddlOp, tbl *catalog.Table, at int) (users []
 			users = append(users, d.dropTriggerObject(tbl, *t))
 		}
 	}
+	users = append(users, d.columnPublications(tbl, tbl.Columns[at].Name)...)
 	for _, t := range d.im.UserRelations(d.dbOid) {
 		for _, p := range t.Policies {
 			if t.OID == tbl.OID && policyUsesColumn(o.ctx, tbl, p, at) || policySubqueryUsesColumn(o.ctx, t, p, tbl, at) {

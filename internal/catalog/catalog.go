@@ -3665,15 +3665,9 @@ type inMemoryState struct {
 	// OIDs). Key: lowercase "<type>\x00<lang>". DU-002 (M0119-0004).
 	transforms map[string]*Transform
 
-	// userOperators tracks user-defined operators (CREATE OPERATOR) with a
-	// stable OID so they round-trip through pg_dump's getOperators (pg_operator
-	// virtual view → dumpOpr). goopg does not execute the operator (no runtime
-	// dispatch through a custom FUNCTION); only enough metadata is kept for
-	// dump fidelity (left/right/result type OIDs, oprcode). Key: lowercase
-	// "<schema>.<name>(<leftType>,<rightType>)" to allow the same operator
-	// symbol to be overloaded across schemas/arg-type pairs, mirroring
-	// dropCompat's operator key shape. DU-002 (M0119-0004).
-	userOperators map[string]*UserOperator
+	// userOperators has the operators of CREATE OPERATOR by OID: the names of their
+	// operand types do not tell types of several schemas apart.
+	userOperators map[uint32]*UserOperator
 
 	// userOperatorFamilies tracks user-defined operator families (CREATE
 	// OPERATOR FAMILY name USING method) with a stable OID so they round-trip
@@ -15324,12 +15318,13 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		if newK != k {
 			delete(n.indexes, k)
 			n.indexes[newK] = idx
+			if perTable := n.byTable[idx.Table.OID]; perTable[k] == idx {
+				delete(perTable, k)
+				perTable[newK] = idx
+			}
 		}
 	}
 	oid := n.schemas[new]
-	rekey(c.userOperators, func(op *UserOperator) (string, bool) {
-		return userOperatorKey(db, new, op.Name, op.LeftType, op.RightType), op.DBOid == db && op.NamespaceOIDOrDefault() == oid
-	})
 	rekey(c.userOperatorFamilies, func(f *UserOperatorFamily) (string, bool) {
 		return userOpFamilyKey(db, new, f.Name, f.Method), f.DBOid == db && f.NamespaceOIDOrDefault() == oid
 	})
@@ -19139,18 +19134,11 @@ func rekey[T any](m map[string]*T, moved func(*T) (string, bool)) {
 	}
 }
 
-// RekeyTypeNames files operators, casts and transforms under the names that their
+// RekeyTypeNames files casts and transforms under the names that their
 // types have now, after a type was renamed.
 func (c *InMemory) RekeyTypeNames() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	rekey(c.userOperators, func(op *UserOperator) (string, bool) {
-		schema := "public"
-		if ns := op.NamespaceOIDOrDefault(); ns != PublicNamespaceOID {
-			schema = c.schemaNameForOIDLocked(ns)
-		}
-		return userOperatorKey(op.DBOid, schema, op.Name, op.LeftType, op.RightType), schema != ""
-	})
 	rekey(c.casts, func(cs *Cast) (string, bool) { return castKey(cs.SourceType, cs.TargetType, []uint32{cs.DBOid}), true })
 	rekey(c.transforms, func(t *Transform) (string, bool) { return t.TypeName + "\x00" + strings.ToLower(t.Lang), true })
 }
@@ -19164,46 +19152,25 @@ func (o *UserOperator) NamespaceOIDOrDefault() uint32 {
 	return o.NamespaceOID
 }
 
-// userOperatorKey builds the operator registry's lookup key. PG allows the
-// same operator symbol to be overloaded across distinct (left, right) type
-// pairs (and, separately, across schemas), so the key must include both —
-// unlike Cast/Transform, which forbid duplicate (source,target)/(type,lang)
-// pairs outright.
-func userOperatorKey(dbOid uint32, schema, name, leftType, rightType string) string {
-	if schema == "" {
-		schema = "public"
-	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + name + "(" + leftType + "," + rightType + ")"
-}
-
-// RegisterUserOperator records a user-defined operator, allocating a stable
-// OID on first sight. Idempotent: re-registering the same (schema, name,
-// leftType, rightType) key refreshes FuncOID but keeps the OID. DU-002
-// (M0119-0004).
-func (c *InMemory) RegisterUserOperator(schema, name, leftType, rightType string, namespaceOID, funcOID, owner uint32, dbOid ...uint32) *UserOperator {
+// RegisterUserOperator records a new user-defined operator. With funcOID 0 it is a
+// shell (OperatorShellMake), which a COMMUTATOR or NEGATOR clause makes and the
+// operator's own CREATE OPERATOR fills in.
+func (c *InMemory) RegisterUserOperator(name, leftType, rightType string, leftOID, rightOID, namespaceOID, funcOID, owner uint32, dbOid ...uint32) *UserOperator {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.userOperators == nil {
-		c.userOperators = make(map[string]*UserOperator)
-	}
-	db := schemaDBOid(dbOid)
-	key := userOperatorKey(db, schema, name, leftType, rightType)
-	if op, ok := c.userOperators[key]; ok {
-		op.FuncOID = funcOID
-		if namespaceOID != 0 {
-			op.NamespaceOID = namespaceOID
-		}
-		if owner != 0 {
-			op.Owner = owner
-		}
-		return op
-	}
 	op := &UserOperator{
-		OID: c.allocOIDLocked(), Name: name, NamespaceOID: namespaceOID,
-		LeftType: leftType, RightType: rightType, FuncOID: funcOID, Owner: owner, DBOid: db,
+		OID: c.allocOIDLocked(), Name: name, NamespaceOID: namespaceOID, LeftOID: leftOID, RightOID: rightOID,
+		LeftType: leftType, RightType: rightType, FuncOID: funcOID, Owner: owner, DBOid: schemaDBOid(dbOid),
 	}
-	c.userOperators[key] = op
+	c.addUserOperatorLocked(op)
 	return op
+}
+
+func (c *InMemory) addUserOperatorLocked(op *UserOperator) {
+	if c.userOperators == nil {
+		c.userOperators = make(map[uint32]*UserOperator)
+	}
+	c.userOperators[op.OID] = op
 }
 
 // DropUserOperator removes a user-defined operator from the registry.
@@ -19215,14 +19182,10 @@ func (c *InMemory) RegisterUserOperator(schema, name, leftType, rightType string
 // oprnegate on the surviving sibling dangles at a now-nonexistent OID
 // (M0134-0119, drop_operator.sql's two catalog-integrity SELECTs). DU-002
 // (M0119-0004).
-func (c *InMemory) DropUserOperator(schema, name, leftType, rightType string, dbOid ...uint32) bool {
+func (c *InMemory) DropUserOperator(oid uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.userOperators == nil {
-		return false
-	}
-	key := userOperatorKey(schemaDBOid(dbOid), schema, name, leftType, rightType)
-	op, ok := c.userOperators[key]
+	op, ok := c.userOperators[oid]
 	if !ok {
 		return false
 	}
@@ -19241,19 +19204,12 @@ func (c *InMemory) DropUserOperator(schema, name, leftType, rightType string, db
 			t.NegatorOID = 0
 		}
 	}
-	delete(c.userOperators, key)
+	delete(c.userOperators, oid)
 	return true
 }
 
 // userOperatorByOIDLocked finds a UserOperator by OID. Caller must hold c.mu.
-func (c *InMemory) userOperatorByOIDLocked(oid uint32) *UserOperator {
-	for _, op := range c.userOperators {
-		if op.OID == oid {
-			return op
-		}
-	}
-	return nil
-}
+func (c *InMemory) userOperatorByOIDLocked(oid uint32) *UserOperator { return c.userOperators[oid] }
 
 // RegisterUserOperatorDuringRecovery is the idempotent version of
 // RegisterUserOperator used by the WAL-replay driver
@@ -19273,9 +19229,6 @@ func (c *InMemory) userOperatorByOIDLocked(oid uint32) *UserOperator {
 func (c *InMemory) RegisterUserOperatorDuringRecovery(op *UserOperator, schema string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.userOperators == nil {
-		c.userOperators = make(map[string]*UserOperator)
-	}
 	nsOID := c.schemaOIDInLocked(schema, []uint32{op.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
@@ -19283,26 +19236,8 @@ func (c *InMemory) RegisterUserOperatorDuringRecovery(op *UserOperator, schema s
 	out := *op
 	out.NamespaceOID = nsOID
 	out.DBOid = NamespaceDBOid(out.DBOid)
-	key := userOperatorKey(out.DBOid, schema, op.Name, op.LeftType, op.RightType)
-	c.userOperators[key] = &out
+	c.addUserOperatorLocked(&out)
 	c.advanceNextOIDLocked(op.OID)
-}
-
-// DropUserOperatorByOIDDuringRecovery is the recovery counterpart used for
-// replaying RecordKindDropOperator. Identical in spirit to DropUserOperator
-// but keyed by OID (DROP OPERATOR's own overload resolution already
-// happened live, so the WAL record carries the OID directly, mirroring
-// DropByOIDDuringRecovery for routines). Discards the found/not-found
-// result — replay does not care whether the operator was still present.
-func (c *InMemory) DropUserOperatorByOIDDuringRecovery(oid uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key, op := range c.userOperators {
-		if op.OID == oid {
-			delete(c.userOperators, key)
-			return
-		}
-	}
 }
 
 // ListUserOperators returns the user operators of a database, or of all when
@@ -19324,17 +19259,21 @@ func (c *InMemory) ListUserOperators(dbOid ...uint32) []*UserOperator {
 	return out
 }
 
-// LookupUserOperator finds a previously-registered operator by its identity
-// key (schema, name, leftType, rightType), returning both real operators and
-// shell operators created via EnsureUserOperatorShell (a shell is just a
-// UserOperator with FuncOID==0). Used by the CREATE OPERATOR executor to
-// resolve COMMUTATOR/NEGATOR references (PG's OperatorLookup, pg_operator.c).
-// DU-002 slice 407.
+// LookupUserOperator finds an operator, or a shell, by the names that its operand
+// types were declared with. By their OIDs see findUserOperator of the executor.
 func (c *InMemory) LookupUserOperator(schema, name, leftType, rightType string, dbOid ...uint32) (*UserOperator, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	op, ok := c.userOperators[userOperatorKey(schemaDBOid(dbOid), schema, name, leftType, rightType)]
-	return op, ok
+	for _, op := range c.userOperators {
+		if op.Name != name || op.LeftType != leftType || op.RightType != rightType || op.DBOid != schemaDBOid(dbOid) {
+			continue
+		}
+		if ns := op.NamespaceOIDOrDefault(); ns == PublicNamespaceOID && (schema == "" || schema == "public") ||
+			ns != PublicNamespaceOID && c.schemaNameForOIDLocked(ns) == schema {
+			return op, true
+		}
+	}
+	return nil, false
 }
 
 // LookupUserOperatorByNameAndTypeOIDs finds a registered operator by symbol
@@ -19365,17 +19304,11 @@ func (c *InMemory) LookupUserOperatorByNameAndTypeOIDs(name string, leftOID, rig
 // LookupUserOperatorByOID finds a previously-registered operator by its OID.
 // Used to back-patch a COMMUTATOR/NEGATOR's own oprcom/oprnegate to point
 // back at the operator that just referenced it (PG's OperatorUpd,
-// pg_operator.c). Linear scan: the registry only ever holds the handful of
-// user-defined operators a session creates. DU-002 slice 407.
+// pg_operator.c).
 func (c *InMemory) LookupUserOperatorByOID(oid uint32) *UserOperator {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for _, op := range c.userOperators {
-		if op.OID == oid {
-			return op
-		}
-	}
-	return nil
+	return c.userOperators[oid]
 }
 
 // LookupUserOperatorByName finds a registered operator by name alone,
@@ -19408,33 +19341,6 @@ func (c *InMemory) LookupUserOperatorByName(name string, dbOid ...uint32) (*User
 		return nil, false
 	}
 	return best, true
-}
-
-// EnsureUserOperatorShell returns the existing operator registered under
-// (schema, name, leftType, rightType) — real or shell — creating a shell
-// (FuncOID==0) placeholder with a stable OID if none exists yet. Mirrors
-// PG's OperatorShellMake (pg_operator.c): a COMMUTATOR/NEGATOR clause may
-// forward-reference an operator that does not exist yet, so a minimal row
-// is inserted purely to mint an OID; the operator's own later CREATE
-// OPERATOR statement fills it in (RegisterUserOperator is idempotent by the
-// same key, so it naturally reuses the shell's OID). DU-002 slice 407.
-func (c *InMemory) EnsureUserOperatorShell(schema, name, leftType, rightType string, namespaceOID uint32, dbOid ...uint32) *UserOperator {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.userOperators == nil {
-		c.userOperators = make(map[string]*UserOperator)
-	}
-	db := schemaDBOid(dbOid)
-	key := userOperatorKey(db, schema, name, leftType, rightType)
-	if op, ok := c.userOperators[key]; ok {
-		return op
-	}
-	op := &UserOperator{
-		OID: c.allocOIDLocked(), Name: name, NamespaceOID: namespaceOID,
-		LeftType: leftType, RightType: rightType, DBOid: db,
-	}
-	c.userOperators[key] = op
-	return op
 }
 
 // UserOperatorFamily models a user-defined operator family (CREATE OPERATOR
@@ -19957,10 +19863,17 @@ func (c *InMemory) AlterUserOperatorFamily(f *UserOperatorFamily, name, schema s
 func (c *InMemory) AlterUserOperator(op *UserOperator, schema string, owner uint32) *UserOperator {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return alterOpObject(c.userOperators, op, func(n *UserOperator) string {
-		n.NamespaceOID, n.Owner = c.movedNamespaceLocked(n.NamespaceOIDOrDefault(), schema, n.DBOid), cmp.Or(owner, n.Owner)
-		return userOperatorKey(n.DBOid, c.schemaNameForOIDLocked(n.NamespaceOID), n.Name, n.LeftType, n.RightType)
-	})
+	n := *op
+	n.NamespaceOID, n.Owner = c.movedNamespaceLocked(op.NamespaceOIDOrDefault(), schema, op.DBOid), cmp.Or(owner, op.Owner)
+	left, right := n.OperandOIDs()
+	for _, other := range c.userOperators {
+		if l, r := other.OperandOIDs(); other.OID != op.OID && other.Name == n.Name && l == left && r == right &&
+			other.DBOid == n.DBOid && other.NamespaceOIDOrDefault() == n.NamespaceOID {
+			return nil
+		}
+	}
+	c.userOperators[op.OID] = &n
+	return &n
 }
 
 // AlterUserOperatorClass is AlterUserOperatorFamily for a class.

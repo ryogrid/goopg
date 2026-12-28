@@ -8093,8 +8093,12 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 	// (schema="") found via a schema-qualified lookup can be removed correctly.
 	// M0097-0023.
 	dropName := tbl.ExplicitName()
+	follow := publicationMembers(o.ctx)
 	if err := o.ctx.Catalog.DropTable(dropName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	if err := follow(); err != nil {
+		return err
 	}
 	// Drop sequences that are owned by columns of this table (created via
 	// ALTER SEQUENCE ... OWNED BY table.col, or SERIAL column defaults).
@@ -9332,12 +9336,16 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// qualified name, so `newschema.t` did not resolve afterwards
 		// (AlterTableNamespaceInternal). M0149-0053b.
 		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+			follow := publicationMembers(o.ctx)
 			if err := im.SetTableSchema(tbl, s.SetSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				var taken *catalog.RelationExistsInSchema
 				if errors.As(err, &taken) {
 					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", taken.Name, s.SetSchema)}
 				}
 				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
+			}
+			if err := follow(); err != nil {
+				return err
 			}
 		} else {
 			tbl.Schema = s.SetSchema
@@ -10563,11 +10571,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			oldObjName := tbl.ExplicitName()
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
+			follow := publicationMembers(o.ctx)
 			rename := func() error {
 				if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 					return &ExecError{Code: "42P07", Message: err.Error()}
 				}
-				return nil
+				return follow()
 			}
 			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !tbl.IsSequence {
 				r := typeRenamer{old: tbl.Name, new: newName, schema: cmpOrPublic(tbl.Schema), row: tbl.RowTypeOID, byName: ownsRowType(im, tbl, ctxSeqDBOid(o.ctx))}
@@ -11397,6 +11406,20 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !found {
 				return &ExecError{Code: "42703", Pos: act.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
+			}
+			if at := columnNumber(tbl, act.ColumnName); !tbl.Columns[at].IdentityColumn {
+				if im, ok := underlyingInMemory(o.ctx.Catalog); ok && tbl.PartitionParentOID != 0 {
+					if parent, ok := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(tbl.DBOid)); ok {
+						if p := columnNumber(parent, act.ColumnName); p >= 0 && parent.Columns[p].NotNull && tbl.Columns[at].NotNull {
+							return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" is marked NOT NULL in parent table", act.ColumnName)}
+						}
+					}
+				}
+				for _, nn := range tbl.NotNullConstraints {
+					if nn.ColName == act.ColumnName && nn.InhCount > 0 {
+						return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot drop inherited constraint \"%s\" of relation \"%s\"", nn.Name, tbl.Name)}
+					}
+				}
 			}
 			// PK guard — mirrors dropconstraint_internal's CONSTRAINT_NOTNULL
 			// branch (tablecmds.c:14128-14159): a column that participates in
@@ -21120,12 +21143,12 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							}
 							im.RemoveOpClass(oc.Name)
 							im.DropUserOperatorClass(cmpOrPublic(im.SchemaNameForOID(oc.NamespaceOID)), oc.Name, famMethodOID, dbOid)
-							deleteOpclassFamilyRowByOID(o.ctx, pgOpclassRelOID, oc.OID)
+							deleteOpclassOrFamily(o.ctx, pgOpclassRelOID, oc.OID)
 						}
 						im.DropUserOperatorFamily(famSchema, name.Name, famMethodOID, dbOid)
 						// B2.2 slice 5: stamp xmax on the family's
 						// pg_opfamily heap row (kind 92 retired).
-						deleteOpclassFamilyRowByOID(o.ctx, pgOpfamilyRelOID, fam.OID)
+						deleteOpclassOrFamily(o.ctx, pgOpfamilyRelOID, fam.OID)
 						return nil
 					}
 				}
@@ -21151,7 +21174,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 						// e.g. an unparseable USING method at CREATE time) —
 						// nothing to journal in that case.
 						if ocFound {
-							deleteOpclassFamilyRowByOID(o.ctx, pgOpclassRelOID, oc.OID)
+							deleteOpclassOrFamily(o.ctx, pgOpclassRelOID, oc.OID)
 						}
 					}
 					return nil
@@ -21879,9 +21902,8 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherNsOID == 0 {
 		otherNsOID = ownNsOID
 	}
-	shell := im.EnsureUserOperatorShell(otherSchema, ref.Name, otherLeft, otherRight, otherNsOID, o.ctx.CurrentDatabaseOid)
-	shell.LeftOID, shell.RightOID = operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)
-	return shell.OID, false
+	return im.RegisterUserOperator(ref.Name, otherLeft, otherRight, operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight),
+		otherNsOID, 0, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid).OID, false
 }
 
 // execAlterOperatorSet handles `ALTER OPERATOR name (left_type, right_type)
@@ -22196,14 +22218,17 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 
 			// OperatorCreate: a shell is filled in, a complete operator is not
 			// replaced.
-			if old := o.findUserOperator(im, schema, s.ObjName.Name, leftArg, rightArg); old != nil {
-				if old.FuncOID != 0 {
-					return &ExecError{Code: "42723", Message: fmt.Sprintf("operator %s already exists", s.ObjName.Name)}
-				}
-				leftArg, rightArg = old.LeftType, old.RightType
+			op := o.findUserOperator(im, schema, s.ObjName.Name, leftArg, rightArg)
+			switch {
+			case op == nil:
+				op = im.RegisterUserOperator(s.ObjName.Name, leftArg, rightArg, operandTypeOID(o.ctx, leftArg), operandTypeOID(o.ctx, rightArg),
+					nsOID, funcOID, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid)
+			case op.FuncOID != 0:
+				return &ExecError{Code: "42723", Message: fmt.Sprintf("operator %s already exists", s.ObjName.Name)}
+			default:
+				leftArg, rightArg = op.LeftType, op.RightType
+				op.FuncOID, op.Owner = funcOID, cmp.Or(currentRoleOID(im, o.ctx), op.Owner)
 			}
-			op := im.RegisterUserOperator(schema, s.ObjName.Name, leftArg, rightArg, nsOID, funcOID, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid)
-			op.LeftOID, op.RightOID = operandTypeOID(o.ctx, leftArg), operandTypeOID(o.ctx, rightArg)
 			op.CanMerge = s.OpCanMerge
 			op.CanHash = s.OpCanHash
 
@@ -23393,27 +23418,28 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 			}
 		}
 		var moved []*catalog.Table
+		follow := publicationMembers(o.ctx)
 		if err := o.renameType(im, typeRenamer{refs: o.typesOfSchema(im, s.Name)}, func() (err error) {
 			if moved, err = im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
 			}
-			return nil
+			// The registry finds routines by the name of their schema; pg_proc has
+			// its OID. The rows that renameType writes need the new name here.
+			rs, db := im.Routines(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+			for _, r := range rs.List() {
+				if r.Schema != s.Name || r.DBOid != db {
+					continue
+				}
+				if err := rs.SetSchema(r, s.NewName); err != nil {
+					return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+				}
+				if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+					sess.RecordSavepointUndo(func() { _ = rs.SetSchema(r, s.Name) })
+				}
+			}
+			return follow()
 		}); err != nil {
 			return err
-		}
-		// The registry finds routines by the name of their schema; pg_proc has
-		// its OID, so no row changes.
-		rs, db := im.Routines(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		for _, r := range rs.List() {
-			if r.Schema != s.Name || r.DBOid != db {
-				continue
-			}
-			if err := rs.SetSchema(r, s.NewName); err != nil {
-				return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
-			}
-			if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-				sess.RecordSavepointUndo(func() { _ = rs.SetSchema(r, s.Name) })
-			}
 		}
 		// B1.1: journal the rename as a non-HOT pg_namespace heap UPDATE
 		// (xl_heap_update; nspname is indexed → fresh entries in BOTH
@@ -23934,7 +23960,7 @@ func resolveOpClassOperator(ctx *Context, im *catalog.InMemory, schema string, m
 	dbOid := ctx.CurrentDatabaseOid
 	if m.LeftType != "" {
 		left, right := operandTypeOID(ctx, m.LeftType), operandTypeOID(ctx, m.RightType)
-		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
+		if op := userOperatorOf(ctx, im, schema, m.Name, m.LeftType, m.RightType); op != nil {
 			return op.OID, left, right, true
 		}
 		// Not a user-defined operator — try the small hand-curated builtin
@@ -25265,8 +25291,8 @@ func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAct
 	if err := o.dropColumn(tbl, act, only, false); err != nil {
 		return err
 	}
-	if had && !only {
-		return o.dropColumnFromChildren(tbl, act)
+	if had {
+		return o.dropColumnFromChildren(tbl, act, only)
 	}
 	return nil
 }
@@ -25274,11 +25300,12 @@ func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAct
 // dropColumnFromChildren is ATExecDropColumn's recursion (tablecmds.c): the
 // column goes from every child that inherits it — always from a partition
 // (a partition's columns are all inherited, attislocal = false), and from an
-// inheritance child whose column came from the parent — and so on down.
+// inheritance child whose column came from no other parent — and so on down.
+// With only the children keep it as a column of their own.
 // It used to stop at the named table, so a partitioned table and its
 // partitions disagreed on their columns after `ALTER TABLE parent DROP b`.
 // M0149-0061g.
-func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTableAction) error {
+func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTableAction, only bool) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -25291,16 +25318,18 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 			continue
 		}
 		seen[child.OID] = true
-		inherits := false
-		has := false
-		for _, c := range child.Columns {
-			if c.Name == act.ColumnName {
-				has = true
-				inherits = child.PartitionParentOID != 0 || c.Inherited
-				break
-			}
+		at := columnNumber(child, act.ColumnName)
+		if at < 0 {
+			continue
 		}
-		if !has || !inherits {
+		inherits := child.PartitionParentOID != 0 || child.Columns[at].Inherited
+		if only || !inherits || columnParents(im, child, act.ColumnName) > 0 {
+			// It has the column from elsewhere too, or keeps it as its own.
+			undoColumnsAndConstraints(o.ctx, child)
+			child.Columns[at].Inherited = child.Columns[at].Inherited && !only
+			if err := o.resyncNotNullCatalogHeap(child); err != nil {
+				return err
+			}
 			continue
 		}
 		childAct := act
@@ -25308,7 +25337,7 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 		if err := o.dropColumn(child, childAct, false, true); err != nil {
 			return err
 		}
-		if err := o.dropColumnFromChildren(child, act); err != nil {
+		if err := o.dropColumnFromChildren(child, act, false); err != nil {
 			return err
 		}
 	}
@@ -25668,6 +25697,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if oldCatalogType.Name == newCatalogType.Name && oldCatalogType.IsArray == newCatalogType.IsArray && act.UsingExpr == nil &&
 		tbl.Columns[colIdx].DeclaredTypeName == newDeclaredType &&
 		tbl.Columns[colIdx].Collation == act.Column.Collation &&
+		tbl.Columns[colIdx].Storage == "" && tbl.Columns[colIdx].Compression == "" &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}

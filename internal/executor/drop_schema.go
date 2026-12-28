@@ -60,7 +60,11 @@ func (d *foreignDDL) dropSchemaObject(o *ddlOp, name string, behavior parser.Dro
 					}
 				}
 			}
+			follow := publicationMembers(d.ctx)
 			d.im.UnregisterSchema(name, d.dbOid)
+			if err := follow(); err != nil {
+				return err
+			}
 			d.forget(describeClassNamespace, oid)
 			return nil
 		}}
@@ -196,7 +200,6 @@ func (d *foreignDDL) dropStatisticsObject(st *catalog.StatisticsObject) *dropObj
 }
 
 func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dropObject {
-	schema := userOperatorSchema(d.im, op)
 	operand := func(t string) string {
 		if t == "" || strings.EqualFold(t, "none") {
 			return "none"
@@ -224,7 +227,7 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 			return append(out, d.storedUses(o, op.OID)...)
 		},
 		drop: func() error {
-			if !d.im.DropUserOperator(schema, op.Name, op.LeftType, op.RightType, d.dbOid) {
+			if !d.im.DropUserOperator(op.OID) {
 				return concurrentUpdate()
 			}
 			d.im.DropCompatObject("operator", op.Name+"("+operand(op.LeftType)+","+operand(op.RightType)+")")
@@ -237,7 +240,7 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 func (d *foreignDDL) dropOpFamilyObject(schema string, f *catalog.UserOperatorFamily) *dropObject {
 	fam := d.registered(pgOpfamilyRelOID, f.OID, "operator family", schema, f.Name,
 		func() bool { return d.im.DropUserOperatorFamily(schema, f.Name, f.Method, d.dbOid) },
-		func() { deleteOpclassFamilyRowByOID(d.ctx, pgOpfamilyRelOID, f.OID) })
+		func() { deleteOpclassOrFamily(d.ctx, pgOpfamilyRelOID, f.OID) })
 	fam.desc += d.accessMethod(f.Method)
 	fam.deps = func() (out []*dropObject) {
 		for _, c := range d.im.ListUserOperatorClasses() {
@@ -257,7 +260,7 @@ func (d *foreignDDL) dropOpClassObject(schema string, c *catalog.UserOperatorCla
 		func() bool { return d.im.DropUserOperatorClass(schema, c.Name, c.Method, d.dbOid) },
 		func() {
 			d.im.RemoveOpClass(c.Name)
-			deleteOpclassFamilyRowByOID(d.ctx, pgOpclassRelOID, c.OID)
+			deleteOpclassOrFamily(d.ctx, pgOpclassRelOID, c.OID)
 		})
 	class.desc += d.accessMethod(c.Method)
 	class.auto = true

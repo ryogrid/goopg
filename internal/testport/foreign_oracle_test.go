@@ -55,9 +55,20 @@ func runOracleScripts(t *testing.T, dir string) {
 			n := tapnode.NewGoopg(t, repo, "main")
 			n.Start()
 			cmd := n.PSQLCommandsCmd(n.ConnStr())
-			cmd.Args = append(cmd.Args, "-a", "-f", script)
-			out, _ := cmd.CombinedOutput()
-			got := psqlNoise.ReplaceAllString(string(out), "")
+			cmd.Args = append(cmd.Args, "-a")
+			var out string
+			if restartMode(t) != "" {
+				text, err := os.ReadFile(script)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = withRestarts(t, n, cmd, string(text), true)
+			} else {
+				cmd.Args = append(cmd.Args, "-f", script)
+				printed, _ := cmd.CombinedOutput()
+				out = string(printed)
+			}
+			got := psqlNoise.ReplaceAllString(out, "")
 			if got != string(want) {
 				t.Errorf("output differs from PostgreSQL's:\n%s", scriptDiff(t, string(want), got))
 			}

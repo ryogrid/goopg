@@ -315,7 +315,7 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 					Detail: fmt.Sprintf("\"%s\" versus \"%s\"", collationNameOf(col), collationNameOf(*old))}
 			}
 			ctx.AddNotice(fmt.Sprintf("merging definition of column %q for child %q", col.Name, tbl.Name))
-			return o.addColumnToChildren(tbl, add)
+			return o.resyncNotNullCatalogHeap(tbl) // attinhcount
 		}
 	}
 	o.recordAddColumnUndo(tbl)
