@@ -158,7 +158,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
 - [x] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
-- [x] S-6 (done; COPY into local and foreign partitions reports the errors in another order until S-19, transition tables are P14-17) Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
+- [x] S-6 (done; transition tables are P14-17) Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
   - [x] Compared with PostgreSQL as coordinator, 335 statements more (`fdwsharding/routing.sql`, design 16 §12): what is sent, batches, errors, moves, levels, defaults and prepared
     statements are the same; the hash is the same for 48 combinations of types
   - [x] `DETACH PARTITION ... CONCURRENTLY` ran inside a transaction block and beside a default partition and left no CHECK constraint; `FINALIZE` was ignored, and a plain DETACH completed
@@ -702,6 +702,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-90 `SET TRANSACTION ISOLATION LEVEL` after `BEGIN` is ignored without an error; `BEGIN ISOLATION LEVEL …` works (repaired in the later version)
 - [ ] P15-91 A function that returns void gives NULL; in PostgreSQL the value is empty, not NULL
 - [ ] `CREATE DATABASE;` and other unfinished CREATE statements end with a syntax error in goopg's own words ("expected TABLE, INDEX, ...") and at CREATE instead of at the end
+- [ ] COPY into a table with a unique index costs three times PostgreSQL's instructions (74000 for each row against 12000 for the index): the indexes are looked up and opened, the key is built and the tree descended several times for each row; numerics with another scale than the column's go through math/big (16-sharding.md §13)
 - [x] S-26 (done; the commits of 2026-12-26 call it S-19) `DISTINCT`, set operations, window functions and recursive CTEs kept all rows in memory, `work_mem` did not limit them (hash aggregation: S-18).
   400000 rows at `work_mem` 1 MB: the plans of PostgreSQL, and files where it has them. The hash tables of INTERSECT, EXCEPT and of a recursive UNION stay in memory, as in PostgreSQL
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these

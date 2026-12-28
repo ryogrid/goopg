@@ -143,3 +143,38 @@ SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT count(id), sum(id)
 		t.Errorf("after the crash\n%s\nwant\n%s", got, want)
 	}
 }
+
+// TestPort_CopySerializable: two serializable transactions that each read a table
+// and COPY into the one the other has read cannot both commit. COPY took no part
+// in the checks. The same with an index scan of a hash index. S-19.
+func TestPort_CopySerializable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts servers")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	for name, mk := range map[string]func(testing.TB, string, string, ...string) *tapnode.Node{"goopg": tapnode.NewGoopg, "pg18": tapnode.NewPG} {
+		t.Run(name, func(t *testing.T) {
+			n := mk(t, repo, "main")
+			n.Start()
+			n.SafePSQL("postgres", `CREATE TABLE a (k int, v int); CREATE INDEX ON a USING hash (k); CREATE TABLE b (LIKE a INCLUDING ALL);
+INSERT INTO a SELECT g, 0 FROM generate_series(1, 1000) g; INSERT INTO b SELECT * FROM a; ANALYZE a, b`)
+			for _, tc := range []struct{ read, row string }{
+				{"SELECT count(*) FROM %s", "5000"},
+				{"SET LOCAL enable_seqscan = off; SELECT count(*) FROM %s WHERE k = 5001", "5001"},
+			} {
+				s1, s2 := n.BackgroundPSQL("postgres", false), n.BackgroundPSQL("postgres", false)
+				s1.QuerySafe("BEGIN ISOLATION LEVEL SERIALIZABLE; " + fmt.Sprintf(tc.read, "a"))
+				s2.QuerySafe("BEGIN ISOLATION LEVEL SERIALIZABLE; " + fmt.Sprintf(tc.read, "b"))
+				s1.Query(`\copy b FROM PROGRAM 'printf "` + tc.row + `\\t1\\n"'`)
+				s2.Query(`\copy a FROM PROGRAM 'printf "` + tc.row + `\\t1\\n"'`)
+				s1.Query("COMMIT;")
+				s2.Query("COMMIT;")
+				if errs := s1.Stderr() + s2.Stderr(); strings.Count(errs, "could not serialize access due to read/write dependencies among transactions") != 1 {
+					t.Errorf("%s: want one serialization failure, got %q", tc.read, errs)
+				}
+				_, _ = s1.Quit(), s2.Quit()
+			}
+		})
+	}
+}

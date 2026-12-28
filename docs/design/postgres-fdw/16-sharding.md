@@ -584,8 +584,6 @@ adds up over the shards.
 
 What differs:
 
-- **COPY into local and foreign partitions, more than one error.** PostgreSQL keeps up to 1000 rows of all partitions before it writes any (`CopyMultiInsertInfo`), goopg writes a local row at once. If a later local
-  row and an earlier row for a shard are both wrong, the errors are found in the other order. Nothing is stored in either case. It goes away with S-19.
 - **The end of an INSERT in a WITH query.** goopg closes it, with its DEALLOCATE, when it has run; PostgreSQL at the end of the whole statement.
 - **Transition tables** of statement triggers are not there (P14-17).
 
@@ -600,14 +598,8 @@ XLOG_HEAP2_MULTI_INSERT record for all rows that go to it. Only COPY and the cat
 (`table_tuple_insert` in `createas.c`, `matview.c`, `tablecmds.c`), one record per row; goopg already does the same and stays so.
 
 **goopg before.** COPY into one table batches as PostgreSQL does and chooses the same pages (`bulk_insert.go`), but locks the page and writes a record for each row. COPY into a partitioned table writes local rows one by one,
-and keeps the rows of foreign partitions apart (`foreignRouter.hold`), so errors come in another order (§12). Redo and logical decoding of the record exist, since a data directory or WAL of PostgreSQL has it:
-`replayDecodedXLogHeapMultiInsert`, `Decoder.applyMultiInsert`. 400000 rows like `lineitem`, 61 MB, user instructions and WAL:
-
-| | PostgreSQL | goopg before |
-|---|---|---|
-| one table | 10.1 G, 50 MB | 23.6 G, 68 MB |
-| with a primary key of three columns | 15.0 G, 89 MB | 53.6 G, 107 MB |
-| 8 hash partitions | 10.2 G, 51 MB | 25 to 29 G, 68 MB |
+and keeps the rows of foreign partitions apart (`foreignRouter.hold`), so of two errors another one was found first. Redo and logical decoding of the record exist, since a data directory or WAL of PostgreSQL has it:
+`replayDecodedXLogHeapMultiInsert`, `Decoder.applyMultiInsert`.
 
 **The heap.** `heapMultiInsert(ctx, rel, tuples, bs)` is the loop of `heap_multi_insert`: count the pages that the rest needs, get a page for the next tuple (`bulkInsertState.getBuffer`, unchanged), and under one content lock
 put that tuple and as many of the following as leave the fillfactor's reserve; the first tuple of a new page goes in without regard to the reserve. Then set each `t_ctid`, write one record and clear the page's bits in the
@@ -644,14 +636,15 @@ And `INSERT ... ON CONFLICT` checks NOT NULL, CHECK and the bound before it look
 pages it wrote to when all are written, as INSERT does (`ssiRecordTupleInsert`), and the indexes that have no predicate locks on pages of their own (`ssiRecordIndexInserts`).
 
 **Tests.** `copy_multi_insert.sql` and `failing_row_of_partition.sql` (output as in PostgreSQL); `TestPort_CopyMultiInsertWAL` (several COPY at once, rows undone, pages that were all-visible; `ctid` and contents on a standby of
-either kind and after a crash, index-only scans, `pg_waldump`, the decoder of goopg with out-of-line values and that of PostgreSQL); `TestHeapMultiInsertRecord` (the record).
+either kind and after a crash, index-only scans, `pg_waldump`, the decoder of goopg with out-of-line values and that of PostgreSQL); `TestPort_CopySerializable`; `TestHeapMultiInsertRecord` (the record).
 
-**Result.** The same 400000 rows after the change; `ctid`s as in PostgreSQL:
+**Result.** 400000 rows like `lineitem` (49 MB of text, 59 MB of heap) from a file on the server: time on a loaded host, user instructions, WAL. The `ctid`s are PostgreSQL's.
 
-| | goopg |
-|---|---|
-| one table | 20.8 G, 50 MB |
-| with a primary key of three columns | 50.6 G, 89 MB |
-| 8 hash partitions | 24.8 G, 50 MB |
+| | PostgreSQL | goopg before | goopg now |
+|---|---|---|---|
+| one table | 1.6 s, 9.1 G, 50 MB | 2.9 s, 14.0 G, 68 MB | 1.9 s, 11.1 G, 50 MB |
+| with a primary key of three columns | 2.8 s, 14.0 G, 89 MB | 8.2 s, 43.8 G, 107 MB | 7.2 s, 40.8 G, 89 MB |
+| 8 hash partitions | 1.7 s, 9.2 G, 50 MB | 4.0 s, 18 to 20 G, 68 MB | 2.8 s, 15.0 G, 50 MB |
 
-The WAL is as large as PostgreSQL's. What is left of the time is the input of `numeric`, allocations and the maintenance of indexes.
+What is left is the index: for each row goopg looks up the table's indexes, opens each, builds the key for the unique check and again for the entry, and descends for both; PostgreSQL opens the indexes once and checks and
+inserts in one descent (`_bt_doinsert`). A `numeric` whose text has another scale than the column (`17` for `numeric(15,2)`) is converted with `math/big`.
