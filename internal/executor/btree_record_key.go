@@ -29,6 +29,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 const (
@@ -38,9 +39,9 @@ const (
 )
 
 // compositeKeyFields resolves the field columns of a composite type for key
-// encoding, or ok=false when typeName is not a composite type in ctx's
-// catalog.
-func compositeKeyFields(ctx *Context, typeName string) ([]catalog.Column, bool) {
+// encoding, or the columns of a relation for its row type, or ok=false when t is
+// neither in ctx's catalog.
+func compositeKeyFields(ctx *Context, t catalog.Type) ([]catalog.Column, bool) {
 	if ctx == nil {
 		return nil, false
 	}
@@ -48,15 +49,38 @@ func compositeKeyFields(ctx *Context, typeName string) ([]catalog.Column, bool) 
 	if !ok {
 		return nil, false
 	}
-	fields := im.LookupCompositeTypeFields(typeName)
+	fields := im.LookupCompositeTypeFields(t.Name)
 	if len(fields) == 0 {
-		return nil, false
+		return rowTypeColumns(ctx, im, t)
 	}
 	cols := make([]catalog.Column, len(fields))
 	for i, f := range fields {
 		cols[i] = catalog.Column{Name: f.Name, Type: declaredFieldType(ctx, f)}
 	}
 	return cols, true
+}
+
+func rowTypeColumns(ctx *Context, im *catalog.InMemory, t catalog.Type) ([]catalog.Column, bool) {
+	tbl, isArray, ok := im.LookupTableByRowTypeOID(t.RowTypeOID)
+	if t.RowTypeOID == 0 || !ok || isArray {
+		if t.Name == "" || t.Name == "text" || catalog.TypeNameToOID(t.Name) != catalog.OIDText || im.UserTypeOID(t.Name, ctx.CurrentDatabaseOid) != 0 {
+			return nil, false
+		}
+		schema, name, qualified := strings.Cut(t.Name, ".")
+		if !qualified {
+			schema, name = "", t.Name
+		}
+		if tbl, ok = ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: name}, ctx.CurrentDatabaseOid); !ok {
+			return nil, false
+		}
+	}
+	cols := make([]catalog.Column, 0, len(tbl.Columns))
+	for _, c := range tbl.Columns {
+		if !c.Dropped {
+			cols = append(cols, catalog.Column{Name: c.Name, Type: c.Type, Collation: c.Collation})
+		}
+	}
+	return cols, len(cols) > 0
 }
 
 // underlyingInMemory is cat's *catalog.InMemory, looking through the

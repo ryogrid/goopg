@@ -171,7 +171,7 @@ func (c *Catalog) wrongKind(f FuncName, types []uint32, message, hint string) *E
 }
 
 func (f *FuncName) String() string {
-	if f.Schema != "" {
+	if f.Schema != "" && !catalog.IsStoredName(f.Schema) {
 		return f.Schema + "." + f.Name
 	}
 	return f.Name

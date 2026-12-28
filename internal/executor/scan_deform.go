@@ -1070,7 +1070,7 @@ func deformIndexLeafBound(incoming int, cond optimizer.Expr, index *catalog.Inde
 		return bound
 	}
 	if index != nil && table != nil {
-		for _, kc := range append(indexExpressionColumns(index, table), index.Columns...) {
+		for _, kc := range append(indexExpressionColumns(nil, index, table), index.Columns...) {
 			for j, tc := range table.Columns {
 				if tc.Name == kc {
 					if j > bound {

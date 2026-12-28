@@ -865,7 +865,7 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 		var n int
 		var derr error
 		if col.Type.Class != 0 {
-			val, n, derr = decodeEnumColumn(&col, body[off:])
+			val, n, derr = decodeUserColumn(&col, body[off:], regOut)
 		} else {
 			val, n, derr = pgoDecodePhysicalValue(col.Type, body[off:], regOut)
 		}
@@ -887,40 +887,20 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 	return out, nil
 }
 
-// decodeEnumColumn is pgoDecodePhysicalValue for a column of an enum type.
-func decodeEnumColumn(col *ColumnDef, data []byte) (text []byte, n int, err error) {
-	payload := data
-	if n = 4; col.Type.IsArray {
-		if payload, n, err = pgoDecodePhysicalVarlena(data); err != nil {
-			return nil, 0, err
-		}
+// decodeUserColumn is pgoDecodePhysicalValue for a column whose type has a Class.
+func decodeUserColumn(col *ColumnDef, data []byte, regOut func(string, uint32) string) (text []byte, n int, err error) {
+	if !col.Dropped {
+		return col.userValue().decode(data, regOut)
 	}
-	switch {
-	case col.Dropped:
-		return nil, n, nil
-	case len(data) < n:
-		return nil, 0, fmt.Errorf("enum: short read")
+	if col.Type.Class == catalog.ClassEnum && !col.Type.IsArray {
+		return nil, 4, nil
 	}
-	text, err = enumText(col, payload)
-	return text, n, err
+	_, n, err = pgoDecodePhysicalVarlena(data)
+	return nil, n, err
 }
 
-// enumText is the text of a value: the bytes of an array begin after its length.
-func enumText(col *ColumnDef, payload []byte) ([]byte, error) {
-	label := func(oid uint32) (string, error) {
-		if col.Enum != nil {
-			if v := col.Enum.ByOID(oid); v != nil {
-				return v.Label, nil
-			}
-		}
-		return "", fmt.Errorf("invalid internal value for enum: %d", oid)
-	}
-	if col.Type.IsArray {
-		s, err := array.RenderTextStyled(col.Type.Name, payload, array.OutputStyle{EnumOut: label})
-		return []byte(s), err
-	}
-	s, err := label(binary.LittleEndian.Uint32(payload))
-	return []byte(s), err
+func (col *ColumnDef) userValue() userValue {
+	return userValue{t: &col.Type, enum: col.Enum, row: col.Row}
 }
 
 // pgoPhysicalAlign rounds off up to the PG storage alignment for t's physical

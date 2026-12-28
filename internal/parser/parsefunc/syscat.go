@@ -342,8 +342,8 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(e.OID, e.Name, c.schemaName(e.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
-			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
+		if r.Base != nil { // CREATE TYPE (input = ...)
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: !r.Base.Defined}
 		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}
@@ -415,7 +415,7 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 		return slices.ContainsFunc(t.Columns, func(col catalog.Column) bool { return col.Name == name })
 	}
 	if t, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		return slices.ContainsFunc(t.Fields, func(f catalog.CompositeField) bool { return f.Name == name })
+		return slices.ContainsFunc(t.Visible(), func(f catalog.CompositeField) bool { return f.Name == name })
 	}
 	return true
 }
@@ -1295,4 +1295,22 @@ func (c *Catalog) BtreeOpclass(name string, typeOID uint32) (uint32, error) {
 		return 0, &Error{Code: "42804", Message: `operator class "` + name + `" does not accept data type ` + c.FormatTypeBE(typeOID)}
 	}
 	return oid, nil
+}
+
+// TypeFunction is the typoutput ("out") or typsend ("send") of a built-in type that has
+// functions of its own, or 0.
+func TypeFunction(oid uint32, kind string) uint32 {
+	b := builtins()
+	t := b.types[oid]
+	if t == nil {
+		return 0
+	}
+	for _, name := range []string{t.Name + kind, t.Name + "_" + kind} {
+		for _, p := range b.procByName[name] {
+			if len(p.ArgTypes) == 1 && p.ArgTypes[0] == oid {
+				return p.OID
+			}
+		}
+	}
+	return 0
 }

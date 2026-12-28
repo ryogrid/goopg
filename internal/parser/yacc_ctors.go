@@ -920,9 +920,9 @@ func NewAlterDomainStmt(pos int, name, action string) *AlterDomainStmt {
 	return &AlterDomainStmt{pos: pos, Name: name, Action: action}
 }
 
-func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation qname, ifExists bool) AlterTypeAttrCmd {
+func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation qname, ifExists, cascade bool) AlterTypeAttrCmd {
 	n := objectNameFromQn(collation)
-	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: n.Name, CollationSchema: n.Schema, collatePos: n.pos, IfExists: ifExists}
+	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: n.Name, CollationSchema: n.Schema, collatePos: n.pos, IfExists: ifExists, Cascade: cascade}
 }
 
 // MirrorFirstAttrCmd copies AttrCmds[0] into AlterTypeStmt's legacy scalar

@@ -433,7 +433,7 @@ func applyColumnsUnchanged(ctx *Context, tbl *catalog.Table, oldRow, newRow Row)
 				hot, keys = false, keys && !isKeyIndex(idx)
 			}
 		}
-		for _, names := range [][]string{idx.IncludeColumns, indexPredicateColumns(idx, tbl), indexExpressionColumns(idx, tbl)} {
+		for _, names := range [][]string{idx.IncludeColumns, indexPredicateColumns(ctx.inMemory(), idx, tbl), indexExpressionColumns(ctx.inMemory(), idx, tbl)} {
 			hot = hot && !slices.ContainsFunc(names, func(name string) bool { return !same(name) })
 		}
 	}

@@ -54,28 +54,110 @@ var typedStatValueTypes = map[string]string{
 // text-element blob. The blob always carries a 4-byte varlena header, the
 // form the pg_statistic row writer and catalog.DecodePGStatisticRow expect.
 //
-// et is the type of an enum column or nil; its values are stored as OIDs.
-func pgStatValuesBytes(colType catalog.Type, et *catalog.EnumType, vals []string) []byte {
-	if !colType.IsArray {
-		if et != nil {
-			if blob, ok := pgEnumArrayBytes(et, vals); ok {
+// enc is for a column of a type of the user, see statEncoderOf.
+func pgStatValuesBytes(colType catalog.Type, enc statEncoder, vals []string) []byte {
+	if enc != nil {
+		if blob, ok := enc(vals); ok {
+			return blob
+		}
+		return pgTextArrayBytes(vals)
+	}
+	if colType.IsArray {
+		if blob, ok := pgArrayOfArraysBytes(colType, nil, vals); ok {
+			return blob
+		}
+	} else if name, ok := typedStatValueTypes[colType.Name]; ok {
+		if blob, ok := pgTypedArrayBytes(catalog.Type{Name: name, IsArray: true}, vals); ok {
+			if back, ok := decodeTypedStatValues(blob); ok && slices.Equal(back, vals) {
 				return blob
 			}
 		}
-		if name, ok := typedStatValueTypes[colType.Name]; ok {
-			if blob, ok := pgTypedArrayBytes(catalog.Type{Name: name, IsArray: true}, vals); ok {
-				if back, ok := decodeTypedStatValues(blob); ok && slices.Equal(back, vals) {
-					return blob
-				}
-			}
-		}
-	}
-	if colType.IsArray {
-		if blob, ok := pgArrayOfArraysBytes(colType, et, vals); ok {
-			return blob
-		}
 	}
 	return pgTextArrayBytes(vals)
+}
+
+// statEncoder makes the array of values of a column whose type has a Class, or false.
+type statEncoder func(vals []string) ([]byte, bool)
+
+// statEncoderOf is nil for a built-in type.
+func statEncoderOf(ctx *Context, col *catalog.Column, db uint32) statEncoder {
+	t := col.Type
+	if et := ctx.inMemory().EnumOfColumn(col, db); et != nil {
+		return func(vals []string) ([]byte, bool) {
+			if t.IsArray {
+				return pgArrayOfArraysBytes(t, et, vals)
+			}
+			return pgEnumArrayBytes(et, vals)
+		}
+	}
+	if t.Class == 0 || t.Class == catalog.ClassEnum || col.Dropped {
+		return nil
+	}
+	return func(vals []string) ([]byte, bool) {
+		s := ctx.storedType(&t)
+		if s == nil {
+			return nil, false
+		}
+		if !t.IsArray {
+			t := t
+			t.IsArray = true
+			blob, err := encodeArrayValuePGCtx(t, NewStringDatum(formatTextArray(vals)), ctx, 0)
+			return blob, err == nil
+		}
+		var data []byte
+		for _, val := range vals {
+			enc, err := encodeArrayValuePGCtx(t, NewStringDatum(val), ctx, 0)
+			if err != nil {
+				return nil, false
+			}
+			align := catalog.PhysicalTypeAlignName(catalog.Type{Class: t.Class})
+			data = append(appendPadding(data, align), enc...)
+		}
+		blob := singletonArray(s.arrayTypeOID(), data)
+		binary.LittleEndian.PutUint32(blob[16:20], uint32(len(vals)))
+		return blob, true
+	}
+}
+
+// RowStatValues reads an array of values of a composite type, or of arrays of one or of
+// a range type, in pg_statistic.
+func RowStatValues(im *catalog.InMemory, db uint32, blob []byte) ([]string, bool) {
+	if len(blob) < 24 {
+		return nil, false
+	}
+	oid := binary.LittleEndian.Uint32(blob[12:])
+	t, ok := im.RowTypeName(oid)
+	if !ok {
+		if t, ok = im.RangeTypeName(oid); !ok {
+			return nil, false
+		}
+	}
+	ctx := &Context{Catalog: im, CurrentDatabaseOid: db}
+	s := ctx.storedType(&t)
+	if s == nil {
+		return nil, false
+	}
+	if !t.IsArray {
+		t.IsArray = true
+		d, _, err := s.decode(&t, blob, array.DefaultOutputStyle())
+		return parseTextArray(d.StringValue()), err == nil
+	}
+	n := int(binary.LittleEndian.Uint32(blob[16:]))
+	var vals []string
+	align := catalog.PhysicalTypeAlignName(catalog.Type{Class: t.Class})
+	for at := 24; len(vals) < n; {
+		at = alignPhysicalPGOffset(at, align)
+		if at >= len(blob) {
+			return nil, false
+		}
+		d, size, err := s.decode(&t, blob[at:], array.DefaultOutputStyle())
+		if err != nil {
+			return nil, false
+		}
+		vals = append(vals, d.StringValue())
+		at += size
+	}
+	return vals, true
 }
 
 // pgArrayOfArraysBytes is an array of the values of an array column (of the enum et

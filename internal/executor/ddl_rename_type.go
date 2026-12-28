@@ -55,10 +55,11 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 		if im.ByBareTypeName().LookupCompositeType(ct.Name, db) != ct {
 			continue
 		}
-		for i := range ct.Fields {
-			if spelled := r.spelling(ct.Fields[i].ColType); spelled != ct.Fields[i].ColType {
+		for i := range ct.Attrs {
+			if spelled := r.spelling(ct.Attrs[i].ColType); spelled != ct.Attrs[i].ColType {
 				catalog.Track(im, ct)
-				ct.Fields[i].ColType = spelled
+				ct.Attrs = slices.Clone(ct.Attrs)
+				ct.Attrs[i].ColType = spelled
 			}
 		}
 	}

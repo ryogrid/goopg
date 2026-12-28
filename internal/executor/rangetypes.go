@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/utils/adt/ranges"
 )
 
 // Range type input, output and the range constructor functions.
@@ -77,7 +78,10 @@ const (
 type builtinRangeType struct {
 	subtype   string
 	canonical rangeCanonicalKind
+	compare   compareFunc // of the subtype; nil means compareDatum, which has no types
 }
+
+type compareFunc func(a, b Datum) (int, error)
 
 var builtinRangeTypes = map[string]builtinRangeType{
 	"int4range": {subtype: "int4", canonical: rangeCanonicalInt4},
@@ -105,6 +109,12 @@ func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
 		return builtinRangeType{}, false
 	}
 	if rt, ok := ctx.Catalog.LookupRangeType(lower); ok {
+		if im := ctx.inMemory(); im != nil {
+			t := catalog.Type{Name: im.TypeReference(rt.NamespaceOID, rt.Name)}
+			if s := ctx.rangeState(&t); s != nil && s.oid == rt.OID {
+				return s.info, true
+			}
+		}
 		return builtinRangeType{subtype: rt.SubtypeName, canonical: rangeCanonicalNone}, true
 	}
 	return builtinRangeType{}, false
@@ -128,6 +138,15 @@ type rangeBound struct {
 	infinite  bool
 	inclusive bool
 	lower     bool
+	compare   compareFunc // as in builtinRangeType
+}
+
+// compareValue compares the values of two bounds.
+func (b rangeBound) compareValue(other rangeBound, pos int) (int, error) {
+	if b.compare != nil {
+		return b.compare(b.val, other.val)
+	}
+	return compareDatum(b.val, other.val, pos)
 }
 
 func rangeMalformed(input, detail string, pos int) error {
@@ -264,61 +283,6 @@ func isRangeSpace(c byte) bool {
 	return false
 }
 
-// rangeDeparse is range_deparse (rangetypes.c:2571).
-func rangeDeparse(flags byte, lbound, ubound string) string {
-	if flags&rangeFlagEmpty != 0 {
-		return rangeEmptyLiteral
-	}
-	var buf strings.Builder
-	if flags&rangeFlagLbInc != 0 {
-		buf.WriteByte('[')
-	} else {
-		buf.WriteByte('(')
-	}
-	if rangeHasLbound(flags) {
-		buf.WriteString(rangeBoundEscape(lbound))
-	}
-	buf.WriteByte(',')
-	if rangeHasUbound(flags) {
-		buf.WriteString(rangeBoundEscape(ubound))
-	}
-	if flags&rangeFlagUbInc != 0 {
-		buf.WriteByte(']')
-	} else {
-		buf.WriteByte(')')
-	}
-	return buf.String()
-}
-
-// rangeBoundEscape is range_bound_escape (rangetypes.c:2601): quote the bound
-// when it is empty or contains a character that would confuse range_parse.
-func rangeBoundEscape(value string) string {
-	nq := value == ""
-	for i := 0; i < len(value); i++ {
-		ch := value[i]
-		if ch == '"' || ch == '\\' || ch == '(' || ch == ')' ||
-			ch == '[' || ch == ']' || ch == ',' || isRangeSpace(ch) {
-			nq = true
-			break
-		}
-	}
-	var buf strings.Builder
-	if nq {
-		buf.WriteByte('"')
-	}
-	for i := 0; i < len(value); i++ {
-		ch := value[i]
-		if ch == '"' || ch == '\\' {
-			buf.WriteByte(ch)
-		}
-		buf.WriteByte(ch)
-	}
-	if nq {
-		buf.WriteByte('"')
-	}
-	return buf.String()
-}
-
 // rangeMakeText is make_range (rangetypes.c:2016) followed by range_out: it
 // validates the bound pair, applies the type's canonical procedure and returns
 // the canonical text spelling.
@@ -327,17 +291,39 @@ func rangeBoundEscape(value string) string {
 // 22000, equal-but-not-both-inclusive collapses to `empty`, and an infinite
 // bound is never inclusive.
 func rangeMakeText(info builtinRangeType, lower, upper rangeBound, empty bool, pos int, ctx *Context) (string, error) {
+	flags, lower, upper, err := info.make(lower, upper, empty, pos)
+	if err != nil {
+		return "", err
+	}
+	return info.text(flags, lower, upper, ctx), nil
+}
+
+func (info builtinRangeType) text(flags byte, lower, upper rangeBound, ctx *Context) string {
+	var lbText, ubText string
+	if rangeHasLbound(flags) {
+		lbText = fieldText(ctx, catalog.Type{Name: info.subtype}, lower.val)
+	}
+	if rangeHasUbound(flags) {
+		ubText = fieldText(ctx, catalog.Type{Name: info.subtype}, upper.val)
+	}
+	return string(ranges.AppendText(nil, flags, lbText, ubText))
+}
+
+// make is the part of make_range before the value is built.
+func (info builtinRangeType) make(lower, upper rangeBound, empty bool, pos int) (byte, rangeBound, rangeBound, error) {
+	lower.compare, upper.compare = info.compare, info.compare
+	fail := func(err error) (byte, rangeBound, rangeBound, error) { return 0, lower, upper, err }
 	var flags byte
 	if empty {
 		flags = rangeFlagEmpty
 	} else {
 		cmp, err := rangeCmpBoundValues(lower, upper, pos)
 		if err != nil {
-			return "", err
+			return fail(err)
 		}
 		if cmp > 0 {
-			return "", &ExecError{Code: "22000", Pos: pos,
-				Message: "range lower bound must be less than or equal to range upper bound"}
+			return fail(&ExecError{Code: "22000", Pos: pos,
+				Message: "range lower bound must be less than or equal to range upper bound"})
 		}
 		if cmp == 0 && !(lower.inclusive && upper.inclusive) {
 			flags |= rangeFlagEmpty
@@ -359,26 +345,19 @@ func rangeMakeText(info builtinRangeType, lower, upper rangeBound, empty bool, p
 		var err error
 		flags, lower, upper, err = rangeCanonicalize(info, flags, lower, upper, pos)
 		if err != nil {
-			return "", err
+			return fail(err)
 		}
 		if info.canonical != rangeCanonicalNone && rangeHasLbound(flags) && rangeHasUbound(flags) {
 			// (1,2) of integers has nothing between its bounds.
 			if c, err := rangeCmpBoundValues(lower, upper, pos); err != nil {
-				return "", err
+				return fail(err)
 			} else if c == 0 && flags&(rangeFlagLbInc|rangeFlagUbInc) != rangeFlagLbInc|rangeFlagUbInc {
 				flags = rangeFlagEmpty
 			}
 		}
 	}
 
-	var lbText, ubText string
-	if rangeHasLbound(flags) {
-		lbText = fieldText(ctx, catalog.Type{Name: info.subtype}, lower.val)
-	}
-	if rangeHasUbound(flags) {
-		ubText = fieldText(ctx, catalog.Type{Name: info.subtype}, upper.val)
-	}
-	return rangeDeparse(flags, lbText, ubText), nil
+	return flags, lower, upper, nil
 }
 
 // rangeCmpBoundValues is range_cmp_bound_values (rangetypes.c:2057) reduced to
@@ -396,7 +375,7 @@ func rangeCmpBoundValues(lower, upper rangeBound, pos int) (int, error) {
 	if upper.infinite {
 		return -1, nil
 	}
-	return compareDatum(lower.val, upper.val, pos)
+	return lower.compareValue(upper, pos)
 }
 
 // rangeCanonicalize applies the discrete range types' canonical procedure:
@@ -491,27 +470,35 @@ func rangeIn(typeName, input string, pos int, ctx *Context) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("not a range type: %s", typeName)
 	}
-	flags, lbStr, ubStr, err := rangeParse(input, pos)
+	flags, lower, upper, err := info.read(input, pos, ctx)
 	if err != nil {
 		return "", err
 	}
-	var lower, upper rangeBound
+	return info.text(flags, lower, upper, ctx), nil
+}
+
+// read is range_in up to the value.
+func (info builtinRangeType) read(input string, pos int, ctx *Context) (flags byte, lower, upper rangeBound, err error) {
+	flags, lbStr, ubStr, err := rangeParse(input, pos)
+	if err != nil {
+		return 0, lower, upper, err
+	}
 	lower.lower = true
 	if rangeHasLbound(flags) {
 		if lower.val, err = rangeBoundIn(info, lbStr, pos, ctx); err != nil {
-			return "", err
+			return 0, lower, upper, err
 		}
 	}
 	if rangeHasUbound(flags) {
 		if upper.val, err = rangeBoundIn(info, ubStr, pos, ctx); err != nil {
-			return "", err
+			return 0, lower, upper, err
 		}
 	}
 	lower.infinite = flags&rangeFlagLbInf != 0
 	lower.inclusive = flags&rangeFlagLbInc != 0
 	upper.infinite = flags&rangeFlagUbInf != 0
 	upper.inclusive = flags&rangeFlagUbInc != 0
-	return rangeMakeText(info, lower, upper, flags&rangeFlagEmpty != 0, pos, ctx)
+	return info.make(lower, upper, flags&rangeFlagEmpty != 0, pos)
 }
 
 // rangeConstructorFlags decodes the third argument of range_constructor3

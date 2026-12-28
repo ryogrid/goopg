@@ -361,17 +361,24 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 		return nil
 	}
 	if info, ok := lookupRangeTypeForIO(name, ctx); ok {
-		return rangeKeyEncoder(ctx, name, info)
+		enc := rangeKeyEncoder(ctx, info)
+		return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
+			r, err := info.deserialize(name, d, 0, ctx)
+			if err != nil {
+				return nil, err
+			}
+			return enc(ctx, buf, r)
+		}
 	}
 	if r, ok := multirangeElement(ctx, name); ok {
 		if info, ok := lookupRangeTypeForIO(r, ctx); ok {
-			return multirangeKeyEncoder(rangeKeyEncoder(ctx, r, info))
+			return multirangeKeyEncoder(&rangeCalc{name: r, info: info}, rangeKeyEncoder(ctx, info))
 		}
 	}
 	if ctx.Catalog == nil {
 		return nil
 	}
-	if fields, ok := compositeKeyFields(ctx, t.Name); ok {
+	if fields, ok := compositeKeyFields(ctx, t); ok {
 		if !recordHasOrder(ctx, fields, 0) {
 			return nil // recordComparer reports the column that has none
 		}
@@ -508,7 +515,7 @@ func recordHasOrder(ctx *Context, fields []catalog.Column, depth int) bool {
 		if !comparableType(f.Type, false) || depth > 20 {
 			return false
 		}
-		if sub, ok := compositeKeyFields(ctx, f.Type.Name); ok && !recordHasOrder(ctx, sub, depth+1) {
+		if sub, ok := compositeKeyFields(ctx, f.Type); ok && !recordHasOrder(ctx, sub, depth+1) {
 			return false
 		}
 	}
@@ -522,6 +529,17 @@ func recordKeyEncoder(ctx *Context, fields []catalog.Column) keyEncoder {
 		encs[i] = memberKeyEncoder(ctx, f.Type)
 	}
 	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
+		if v := rowValueOf(&d); v != nil && len(v.desc.visible) == len(encs) {
+			err := v.fields(func(i int, d Datum) (err error) {
+				if d.IsNull() {
+					buf = append(buf, recordKeyFieldNull)
+					return nil
+				}
+				buf, err = encs[i](ctx, append(buf, recordKeyFieldPresent), d)
+				return err
+			})
+			return append(buf, recordKeyEnd), err
+		}
 		vals, nulls, err := parseRecordText(d.StringValue())
 		if err != nil {
 			return nil, err
@@ -540,8 +558,10 @@ func recordKeyEncoder(ctx *Context, fields []catalog.Column) keyEncoder {
 	}
 }
 
+type rangeEncoder func(ctx *Context, buf []byte, r rangeValue) ([]byte, error)
+
 // rangeKeyEncoder is the order of range_cmp.
-func rangeKeyEncoder(ctx *Context, name string, info builtinRangeType) keyEncoder {
+func rangeKeyEncoder(ctx *Context, info builtinRangeType) rangeEncoder {
 	enc := memberKeyEncoder(ctx, catalog.Type{Name: info.subtype})
 	// An infinite bound is below or above all; an exclusive lower bound is after
 	// its value, an exclusive upper one before it.
@@ -561,11 +581,7 @@ func rangeKeyEncoder(ctx *Context, name string, info builtinRangeType) keyEncode
 		}
 		return append(buf, 0), err
 	}
-	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
-		r, err := rangeDeserialize(name, d.StringValue(), 0, ctx)
-		if err != nil {
-			return nil, err
-		}
+	return func(ctx *Context, buf []byte, r rangeValue) (_ []byte, err error) {
 		if r.empty {
 			return append(buf, 0), nil
 		}
@@ -597,14 +613,16 @@ func multirangeElement(ctx *Context, name string) (string, bool) {
 }
 
 // multirangeKeyEncoder is the order of multirange_cmp.
-func multirangeKeyEncoder(enc keyEncoder) keyEncoder {
+func multirangeKeyEncoder(calc *rangeCalc, enc rangeEncoder) keyEncoder {
 	return func(ctx *Context, buf []byte, d Datum) ([]byte, error) {
-		texts, err := splitMultirange(d.StringValue(), 0)
+		c := *calc
+		c.ctx = ctx
+		values, err := c.spansOf(d)
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range texts {
-			if buf, err = enc(ctx, append(buf, arrayKeyElemPresent), NewStringDatum(t)); err != nil {
+		for _, r := range values {
+			if buf, err = enc(ctx, append(buf, arrayKeyElemPresent), r); err != nil {
 				return nil, err
 			}
 		}

@@ -167,7 +167,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureChildren(&s.partitionChildren), captureChildren(&s.inheritanceChildren),
 		captureValues(&s.toastRenames),
 		captureObjects(&s.enumTypes), captureObjects(&s.domains), captureObjects(&s.rangeTypes),
-		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
+		captureValues(&s.compositeTypeNames), captureObjects(&s.compositeTypes),
 		captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
 		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),

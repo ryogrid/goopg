@@ -2987,7 +2987,7 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	}
 	for _, ct := range composites {
 		if old, ok := cat.LookupCompositeTypeByOID(ct.OID); ok {
-			ct.Fields = old.Fields // until the new ones are known
+			ct.Attrs = old.Attrs // until the new ones are known
 		}
 	}
 	cat.ReplaceCompositeTypes(dbOid, composites)
@@ -3008,7 +3008,7 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	for i, ct := range composites {
 		withFields := *ct
 		if ct.Base == nil {
-			withFields.Fields = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
+			withFields.Attrs = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
 		}
 		complete[i] = &withFields
 	}
@@ -3062,6 +3062,9 @@ type compositeAttr struct {
 	typOID    uint32
 	typmod    int64
 	collation uint32
+	dropped   bool
+	len       int16
+	align     byte
 }
 
 // scanUserCompositeTypes reads the shell, base and composite types of one database: pg_class
@@ -3130,11 +3133,13 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 	}
 	attrCols := executor.PGAttributeColumnsPG18()
 	collation := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attcollation" })
+	attlen := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attlen" })
+	align := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attalign" })
 	rel.RelOid = catalog.AttributeRelationId
 	attrRows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_attribute",
 		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
 			fixed, err := catalog.DecodePGAttributePhysicalRow(ht.Data)
-			if err != nil || fixed.AttIsDropped {
+			if err != nil {
 				return nil, false, errSkipBuiltinRow
 			}
 			if _, ok := attrs[fixed.AttRelID]; !ok {
@@ -3145,7 +3150,8 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 				return nil, false, err
 			}
 			return [2]any{fixed.AttRelID, compositeAttr{num: int64(fixed.AttNum), name: fixed.AttName,
-				typOID: fixed.AttTypID, typmod: int64(fixed.AttTypMod), collation: uint32(d[collation].Int)}}, false, nil
+				typOID: fixed.AttTypID, typmod: int64(fixed.AttTypMod), collation: uint32(d[collation].Int),
+				dropped: fixed.AttIsDropped, len: int16(d[attlen].Int), align: d[align].StringValue()[0]}}, false, nil
 		})
 	if err != nil {
 		return nil, nil, err
@@ -3168,6 +3174,10 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []catalog.CompositeField {
 	fields := make([]catalog.CompositeField, len(attrs))
 	for i, a := range attrs {
+		if a.dropped {
+			fields[i] = catalog.CompositeField{Name: a.name, Dropped: true, Len: a.len, Align: a.align}
+			continue
+		}
 		fields[i] = catalog.CompositeField{Name: a.name, ColType: spelledType(cat, a.typOID, a.typmod)}
 		if a.collation != 0 && a.collation != defaultCollationOID {
 			fields[i].Collation = cat.ResolveIndexColumnCollationName(a.collation)
@@ -3222,13 +3232,21 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		return t, name
 	}
 	if kind != 0 {
-		t := catalog.Type{Name: name, IsArray: isArray}
-		if kind == catalog.ClassEnum {
-			t.Class = kind
+		t := catalog.Type{Name: name, IsArray: isArray, Class: kind}
+		switch kind {
+		case catalog.ClassEnum:
+		case catalog.ClassComposite:
+			if _, ok := cat.RowTypeName(typOID); !ok {
+				t.Class = 0 // a base type
+			}
+		default:
+			rt, _ := cat.RangeTypeName(typOID)
+			t.Class = rt.Class
 		}
 		return t, ""
 	}
 	if row, ok := cat.StoredRowType(typOID); ok {
+		row.Type.Class = catalog.ClassComposite
 		return row.Type, ""
 	}
 	// An array column persists its array (_typename) OID in atttypid;
@@ -3237,7 +3255,11 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 	if base, ok := catalog.BaseOIDForArray(typOID); ok {
 		typOID, isArray = base, true
 	}
-	return catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}, ""
+	t := catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}
+	if catalog.IsBuiltinRangeType(t.Name) {
+		t.Class = cat.TypeClass(t, 0)
+	}
+	return t, ""
 }
 
 // reloadUserCastsFromHeap is B2.2a's cast reload — the generic heap-scan

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -956,7 +957,7 @@ func TestUserPGTypeRowForComposite(t *testing.T) {
 		t.Fatalf("RegisterCompositeTypeWithFields OID alloc: %+v", ct)
 	}
 	// Re-registration (e.g. CREATE OR REPLACE-style re-run) keeps OIDs stable.
-	ct2 := cat.RegisterCompositeTypeWithFields("addr", ct.Fields)
+	ct2 := cat.RegisterCompositeTypeWithFields("addr", ct.Attrs)
 	if ct2.OID != ct.OID || ct2.ArrayOID != ct.ArrayOID || ct2.RelOID != ct.RelOID {
 		t.Fatalf("re-register changed OIDs: %+v vs %+v", ct2, ct)
 	}
@@ -1165,7 +1166,7 @@ func TestUserPGClassAndAttributeForComposite(t *testing.T) {
 	}
 
 	// Field 1: street text → atttypid=text, atttypmod=-1, attnum=1.
-	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[0], 1)
+	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[0], 1)
 	if got := uint32(a0[attrelidIdx].Int); got != ct.RelOID {
 		t.Errorf("field0 attrelid=%d want %d", got, ct.RelOID)
 	}
@@ -1179,7 +1180,7 @@ func TestUserPGClassAndAttributeForComposite(t *testing.T) {
 		t.Errorf("field0 attnum=%d want 1", got)
 	}
 	// Field 2: zip int → atttypid=int4, attnum=2.
-	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != catalog.OIDInt4 {
 		t.Errorf("field1 atttypid=%d want %d (int4)", got, catalog.OIDInt4)
 	}
@@ -1192,7 +1193,7 @@ func TestUserPGClassAndAttributeForComposite(t *testing.T) {
 	ctn := cat.RegisterCompositeTypeWithFields("money_row", []catalog.CompositeField{
 		{Name: "amt", ColType: "numeric ( 10 , 2 )"},
 	})
-	an := buildUserPGAttributeRowForCompositeField(cat, ctn, ctn.Fields[0], 1)
+	an := buildUserPGAttributeRowForCompositeField(cat, ctn, ctn.Attrs[0], 1)
 	if got := uint32(an[atttypidIdx].Int); got != catalog.OIDNumeric {
 		t.Errorf("numeric field atttypid=%d want %d", got, catalog.OIDNumeric)
 	}
@@ -1219,23 +1220,23 @@ func TestUserPGAttributeCompositeFieldCollation(t *testing.T) {
 		{Name: "n", ColType: "int", Collation: "C"}, // non-collatable: ignore
 	})
 	// Field a: COLLATE "C" → attcollation 950 (C_COLLATION_OID).
-	a := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[0], 1)
+	a := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[0], 1)
 	if got := uint32(a[attcollationIdx].Int); got != 950 {
 		t.Errorf("field a attcollation=%d want 950 (COLLATE \"C\")", got)
 	}
 	// Field b: no COLLATE → text default 100 (DEFAULT_COLLATION_OID).
-	b := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	b := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(b[attcollationIdx].Int); got != 100 {
 		t.Errorf("field b attcollation=%d want 100 (text default)", got)
 	}
 	// Field p: COLLATE "POSIX" → attcollation 951.
-	p := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[2], 3)
+	p := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[2], 3)
 	if got := uint32(p[attcollationIdx].Int); got != 951 {
 		t.Errorf("field p attcollation=%d want 951 (COLLATE \"POSIX\")", got)
 	}
 	// Field n: COLLATE on a non-collatable type (int4, typcollation 0) → 0, the
 	// override is suppressed exactly as the table-column path does.
-	n := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[3], 4)
+	n := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[3], 4)
 	if got := uint32(n[attcollationIdx].Int); got != 0 {
 		t.Errorf("field n attcollation=%d want 0 (COLLATE on non-collatable int ignored)", got)
 	}
@@ -1270,13 +1271,13 @@ func TestUserPGAttributeCompositeFieldEnum(t *testing.T) {
 	})
 
 	// Built-in field is untouched: name → text.
-	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[0], 1)
+	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[0], 1)
 	if got := uint32(a0[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("text field: atttypid=%d want %d (text)", got, catalog.OIDText)
 	}
 
 	// Enum field resolves to the enum's scalar pg_type OID, not text.
-	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != et.OID {
 		t.Errorf("enum field: atttypid=%d want %d (enum OID)", got, et.OID)
 	}
@@ -1295,7 +1296,7 @@ func TestUserPGAttributeCompositeFieldEnum(t *testing.T) {
 
 	// Without a catalog the enum cannot be resolved → text fallback preserved
 	// (the row must still build for nil-catalog callers).
-	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Fields[1], 2)
+	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Attrs[1], 2)
 	if got := uint32(aNil[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("enum field (nil cat): atttypid=%d want %d (text fallback)", got, catalog.OIDText)
 	}
@@ -1333,7 +1334,7 @@ func TestUserPGAttributeCompositeFieldArray(t *testing.T) {
 	})
 
 	// Built-in array element → _text (1009), varlena array shape, attndims=1.
-	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[0], 1)
+	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[0], 1)
 	if got := uint32(a0[atttypidIdx].Int); got != catalog.OIDArrayText {
 		t.Errorf("text[] field: atttypid=%d want %d (_text)", got, catalog.OIDArrayText)
 	}
@@ -1346,7 +1347,7 @@ func TestUserPGAttributeCompositeFieldArray(t *testing.T) {
 
 	// numeric(10,2)[] → _numeric, attndims=1, atttypmod carries the ELEMENT
 	// precision/scale (the same encoding numeric(10,2) yields for a scalar).
-	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != catalog.OIDArrayNumeric {
 		t.Errorf("numeric(10,2)[] field: atttypid=%d want %d (_numeric)", got, catalog.OIDArrayNumeric)
 	}
@@ -1359,7 +1360,7 @@ func TestUserPGAttributeCompositeFieldArray(t *testing.T) {
 	}
 
 	// Enum array element → et.ArrayOID, attndims=1, varlena-array shape.
-	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[2], 3)
+	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[2], 3)
 	if got := uint32(a2[atttypidIdx].Int); got != et.ArrayOID {
 		t.Errorf("mood[] field: atttypid=%d want %d (enum array OID)", got, et.ArrayOID)
 	}
@@ -1416,13 +1417,13 @@ func TestUserPGAttributeCompositeFieldDomain(t *testing.T) {
 	})
 
 	// Built-in field is untouched: name → text.
-	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[0], 1)
+	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[0], 1)
 	if got := uint32(a0[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("text field: atttypid=%d want %d (text)", got, catalog.OIDText)
 	}
 
 	// text-based domain field → domain OID, base (text) varlena layout, typmod -1.
-	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != dz.OID {
 		t.Errorf("zipcode field: atttypid=%d want %d (domain OID)", got, dz.OID)
 	}
@@ -1435,7 +1436,7 @@ func TestUserPGAttributeCompositeFieldDomain(t *testing.T) {
 
 	// int-based domain field → domain OID, base (int4) fixed layout: 4-byte,
 	// byval, plain storage. This distinctly proves base-attr inheritance.
-	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[2], 3)
+	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[2], 3)
 	if got := uint32(a2[atttypidIdx].Int); got != ds.OID {
 		t.Errorf("score field: atttypid=%d want %d (domain OID)", got, ds.OID)
 	}
@@ -1450,7 +1451,7 @@ func TestUserPGAttributeCompositeFieldDomain(t *testing.T) {
 	}
 
 	// Without a catalog the domain cannot be resolved → text fallback preserved.
-	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Fields[1], 2)
+	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Attrs[1], 2)
 	if got := uint32(aNil[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("zipcode field (nil cat): atttypid=%d want %d (text fallback)", got, catalog.OIDText)
 	}
@@ -1487,13 +1488,13 @@ func TestUserPGAttributeCompositeFieldNestedComposite(t *testing.T) {
 	})
 
 	// Built-in field is untouched: name → text.
-	a0 := buildUserPGAttributeRowForCompositeField(cat, outer, outer.Fields[0], 1)
+	a0 := buildUserPGAttributeRowForCompositeField(cat, outer, outer.Attrs[0], 1)
 	if got := uint32(a0[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("text field: atttypid=%d want %d (text)", got, catalog.OIDText)
 	}
 
 	// Nested-composite field → inner composite OID + pass-by-ref varlena layout.
-	a1 := buildUserPGAttributeRowForCompositeField(cat, outer, outer.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, outer, outer.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != inner.OID {
 		t.Errorf("home field: atttypid=%d want %d (inner composite OID)", got, inner.OID)
 	}
@@ -1519,7 +1520,7 @@ func TestUserPGAttributeCompositeFieldNestedComposite(t *testing.T) {
 	}
 
 	// Without a catalog the inner composite cannot be resolved → text fallback.
-	aNil := buildUserPGAttributeRowForCompositeField(nil, outer, outer.Fields[1], 2)
+	aNil := buildUserPGAttributeRowForCompositeField(nil, outer, outer.Attrs[1], 2)
 	if got := uint32(aNil[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("home field (nil cat): atttypid=%d want %d (text fallback)", got, catalog.OIDText)
 	}
@@ -1554,7 +1555,7 @@ func TestUserPGAttributeCompositeFieldRange(t *testing.T) {
 		{Name: "mspan", ColType: rt.MultirangeName},
 	})
 
-	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[0], 1)
+	a0 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[0], 1)
 	if got := uint32(a0[atttypidIdx].Int); got != rt.OID {
 		t.Errorf("span field: atttypid=%d want %d (range OID)", got, rt.OID)
 	}
@@ -1571,7 +1572,7 @@ func TestUserPGAttributeCompositeFieldRange(t *testing.T) {
 		t.Errorf("span field: attstorage=%q want \"x\" (extended)", got)
 	}
 
-	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != rt.ArrayOID {
 		t.Errorf("spans field: atttypid=%d want %d (range array OID)", got, rt.ArrayOID)
 	}
@@ -1579,13 +1580,13 @@ func TestUserPGAttributeCompositeFieldRange(t *testing.T) {
 		t.Errorf("spans field: attndims=%d want 1", got)
 	}
 
-	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[2], 3)
+	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[2], 3)
 	if got := uint32(a2[atttypidIdx].Int); got != rt.MultirangeOID {
 		t.Errorf("mspan field: atttypid=%d want %d (multirange OID)", got, rt.MultirangeOID)
 	}
 
 	// Without a catalog the range cannot be resolved → text fallback.
-	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Fields[0], 1)
+	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Attrs[0], 1)
 	if got := uint32(aNil[atttypidIdx].Int); got != catalog.OIDText {
 		t.Errorf("span field (nil cat): atttypid=%d want %d (text fallback)", got, catalog.OIDText)
 	}
@@ -1623,7 +1624,7 @@ func TestUserPGAttributeCompositeFieldCompositeArray(t *testing.T) {
 	})
 
 	// Composite-array field → inner composite ARRAY OID + varlena-array layout.
-	a1 := buildUserPGAttributeRowForCompositeField(cat, outer, outer.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, outer, outer.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != inner.ArrayOID {
 		t.Errorf("stops field: atttypid=%d want %d (inner composite array OID)", got, inner.ArrayOID)
 	}
@@ -1656,7 +1657,7 @@ func TestUserPGAttributeCompositeFieldCompositeArray(t *testing.T) {
 	// Without a catalog the inner composite cannot be resolved, so the array
 	// suffix degrades to the built-in text array (`text[]`, OID 1009), the same
 	// fallback an unknown scalar element would take through ArrayOIDForBase.
-	aNil := buildUserPGAttributeRowForCompositeField(nil, outer, outer.Fields[1], 2)
+	aNil := buildUserPGAttributeRowForCompositeField(nil, outer, outer.Attrs[1], 2)
 	if got := uint32(aNil[atttypidIdx].Int); got != catalog.OIDArrayText {
 		t.Errorf("stops field (nil cat): atttypid=%d want %d (text[] fallback)", got, catalog.OIDArrayText)
 	}
@@ -1703,7 +1704,7 @@ func TestUserPGAttributeCompositeFieldDomainArray(t *testing.T) {
 
 	// text-based domain array field → domain array OID + varlena-array layout,
 	// int-aligned (text base).
-	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[1], 2)
+	a1 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[1], 2)
 	if got := uint32(a1[atttypidIdx].Int); got != dz.ArrayOID {
 		t.Errorf("zips field: atttypid=%d want %d (domain array OID)", got, dz.ArrayOID)
 	}
@@ -1725,7 +1726,7 @@ func TestUserPGAttributeCompositeFieldDomainArray(t *testing.T) {
 
 	// int8-based domain array field → domain array OID, double-aligned (int8 base):
 	// distinctly proves base-element alignment inheritance.
-	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Fields[2], 3)
+	a2 := buildUserPGAttributeRowForCompositeField(cat, ct, ct.Attrs[2], 3)
 	if got := uint32(a2[atttypidIdx].Int); got != dq.ArrayOID {
 		t.Errorf("qs field: atttypid=%d want %d (domain array OID)", got, dq.ArrayOID)
 	}
@@ -1749,7 +1750,7 @@ func TestUserPGAttributeCompositeFieldDomainArray(t *testing.T) {
 	// Without a catalog the domain cannot be resolved, so the array suffix degrades
 	// to the built-in text array (`text[]`, OID 1009) — the same fallback an
 	// unknown scalar element takes through ArrayOIDForBase.
-	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Fields[1], 2)
+	aNil := buildUserPGAttributeRowForCompositeField(nil, ct, ct.Attrs[1], 2)
 	if got := uint32(aNil[atttypidIdx].Int); got != catalog.OIDArrayText {
 		t.Errorf("zips field (nil cat): atttypid=%d want %d (text[] fallback)", got, catalog.OIDArrayText)
 	}
@@ -2618,14 +2619,19 @@ func TestUserPGTypeRowSupportProcs(t *testing.T) {
 			t.Errorf("%s typsubscript = %d, want %d", name, got, tc.subscr)
 		}
 	}
-	if got := domainTypanalyze(1007, catalog.Type{Name: "int4", IsArray: true}); got != 3816 {
-		t.Errorf("domain over int4[] typanalyze = %d", got)
-	}
-	if got := domainTypsubscript(catalog.Type{Name: "int4", IsArray: true}); got != 6179 {
-		t.Errorf("domain over int4[] typsubscript = %d", got)
-	}
-	if got := domainTypanalyze(23, catalog.Type{Name: "int4"}); got != 0 {
-		t.Errorf("domain over int4 typanalyze = %d", got)
+	for _, tc := range []struct {
+		base               string
+		out, send, analyze int64
+	}{{"int4", 43, 2407, 0}, {"int4[]", 751, 2401, 3816}, {"int4range", 3835, 3837, 3916}, {"jsonb", 3804, 3803, 0}, {"tsvector", 3611, 3638, 3688}} {
+		d := &catalog.Domain{Base: catalog.Type{Name: strings.TrimSuffix(tc.base, "[]"), IsArray: strings.HasSuffix(tc.base, "[]")}}
+		d.BaseOID = catalog.TypeNameToOID(d.Base.Name)
+		if d.Base.IsArray {
+			d.BaseOID = catalog.ArrayOIDForBase(d.BaseOID)
+		}
+		out, send, analyze := domainFunctions(d, d.BaseOID)
+		if out != tc.out || send != tc.send || analyze != tc.analyze {
+			t.Errorf("domain over %s: typoutput %d, typsend %d, typanalyze %d", tc.base, out, send, analyze)
+		}
 	}
 }
 

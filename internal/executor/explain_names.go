@@ -251,7 +251,7 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 // current node scans, its columns with the prefix of indexCondColumnPrefix.
 func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
-	if _, e, ok := pgIndexExprKey(nil, idx, i); ok {
+	if _, e, ok := pgIndexExprKey(reg.inMemory(), idx, i); ok {
 		// A function of it that the query inlines is inlined here too.
 		if own := optimizer.InlinedIndexExpr(reg.stored, idx, i); own != nil {
 			e = own

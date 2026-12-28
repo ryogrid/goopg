@@ -333,7 +333,7 @@ func recordRecv(ctx *Context, name string, fields []catalog.Column, payload []by
 
 // rangeSend is range_send.
 func rangeSend(ctx *Context, name string, d Datum) ([]byte, error) {
-	r, err := rangeDeserialize(name, d.StringValue(), 0, ctx)
+	r, err := rangeDeserialize(name, d, 0, ctx)
 	if err != nil {
 		return nil, err
 	}

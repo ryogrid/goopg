@@ -1,0 +1,423 @@
+-- Changes of the types below ranges, and ranges of composite values, arrays and domains.
+set timezone='UTC';
+SET
+create type mood as enum ('sad','ok','happy'); create type er as range (subtype=mood);
+CREATE TYPE
+CREATE TYPE
+create type co as (a int, b text); create type cor as range (subtype=co); create type ho as (r er, m int4multirange);
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+create domain dr as int4range; create domain dts as timestamptz; create type dtr as range (subtype=dts);
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE TYPE
+create table r (id int primary key, i4 int4range, n numrange, tz tstzrange, d daterange, e er, me er_multirange, ae er[], c cor, h ho, x dr, dt dtr, m8 int8multirange);
+CREATE TABLE
+alter table r replica identity full;
+ALTER TABLE
+insert into r values (1,'[1,4]','(1.50,]','[2020-01-01,2020-02-01 10:00+01]','[2020-01-01,2020-01-05]','[sad,ok)','{[sad,sad],[happy,]}',array['[sad,ok]'::er,null,'empty'],'["(1,x)","(2,""y z"")"]',row('[sad,]','{[1,2],[7,8]}'),'[2,3]','[2020-01-01,)','{[1,2],[5,6],[9,10],[13,14],[17,18]}');
+INSERT 0 1
+insert into r(id,i4,me) values (2,'empty','{}');
+INSERT 0 1
+alter type mood rename value 'sad' to 'bad';
+ALTER TYPE
+update r set i4='[7,8]' where id=1;
+UPDATE 1
+delete from r where id=2;
+DELETE 1
+create table a (r int4range); insert into a values ('[1,3)');
+CREATE TABLE
+INSERT 0 1
+alter table a add b er default '[bad,ok]'; alter type mood rename value 'bad' to 'awful'; select * from a; insert into a values('[2,3)'); select * from a;
+ALTER TABLE
+ALTER TYPE
+   r   |     b      
+-------+------------
+ [1,3) | [awful,ok]
+(1 row)
+
+INSERT 0 1
+   r   |     b      
+-------+------------
+ [1,3) | [awful,ok]
+ [2,3) | [awful,ok]
+(2 rows)
+
+create table t1 (id int, p int4range, k er); insert into t1 select g, int4range(g,g+1), case g%2 when 0 then '[ok,ok]' else '[awful,ok]' end::er from generate_series(1,10) g;
+CREATE TABLE
+INSERT 0 10
+select id from t1 where k='[awful,ok]' order by id; alter type mood rename value 'awful' to 'zz'; select id from t1 where k='[zz,ok]' order by id;
+ id 
+----
+  1
+  3
+  5
+  7
+  9
+(5 rows)
+
+ALTER TYPE
+ id 
+----
+  1
+  3
+  5
+  7
+  9
+(5 rows)
+
+alter type mood add value 'mid' before 'ok'; select k from t1 where k > '[zz,mid]' order by k limit 2;
+ALTER TYPE
+    k    
+---------
+ [zz,ok]
+ [zz,ok]
+(2 rows)
+
+drop type er; drop type er cascade; \d r
+ERROR:  cannot drop type er because other objects depend on it
+DETAIL:  column ae of table r depends on type er[]
+column me of table r depends on type er_multirange
+column r of composite type ho depends on type er
+column e of table r depends on type er
+column b of table a depends on type er
+column k of table t1 depends on type er
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+NOTICE:  drop cascades to 6 other objects
+DETAIL:  drop cascades to column ae of table r
+drop cascades to column me of table r
+drop cascades to column r of composite type ho
+drop cascades to column e of table r
+drop cascades to column b of table a
+drop cascades to column k of table t1
+DROP TYPE
+                     Table "public.r"
+ Column |      Type      | Collation | Nullable | Default 
+--------+----------------+-----------+----------+---------
+ id     | integer        |           | not null | 
+ i4     | int4range      |           |          | 
+ n      | numrange       |           |          | 
+ tz     | tstzrange      |           |          | 
+ d      | daterange      |           |          | 
+ c      | cor            |           |          | 
+ h      | ho             |           |          | 
+ x      | dr             |           |          | 
+ dt     | dtr            |           |          | 
+ m8     | int8multirange |           |          | 
+Indexes:
+    "r_pkey" PRIMARY KEY, btree (id)
+
+create table olt (a mood); create type mm as range (subtype = olt); create table mmt (r mm); insert into mmt values ('["(ok)","(happy)"]'); alter table olt add q int; alter table olt drop column a; select * from mmt;
+CREATE TABLE
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+ALTER TABLE
+ALTER TABLE
+      r      
+-------------
+ ["()","()"]
+(1 row)
+
+create type fd as range (subtype=date, canonical=daterange_canonical);
+ERROR:  cannot specify a canonical function without a pre-created shell type
+HINT:  Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE.
+create table lk (r int4range, primary key (r)); insert into lk values ('[1,2)'),('[3,4)'); insert into lk values ('[1,1]'); select * from lk where r in ('[1,1]','[3,3]') order by r desc; 
+CREATE TABLE
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "lk_pkey"
+DETAIL:  Key (r)=([1,2)) already exists.
+   r   
+-------
+ [3,4)
+ [1,2)
+(2 rows)
+
+create table fk (r int4range references lk); insert into fk values ('[1,1]'); insert into fk values ('[1,3]'); delete from lk where r='[1,1]'; 
+CREATE TABLE
+INSERT 0 1
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_r_fkey"
+DETAIL:  Key (r)=([1,4)) is not present in table "lk".
+ERROR:  update or delete on table "lk" violates foreign key constraint "fk_r_fkey" on table "fk"
+DETAIL:  Key (r)=([1,2)) is still referenced from table "fk".
+select a.r from lk a join fk b on a.r=b.r; select r from lk union select r from fk order by 1; select distinct r from lk order by 1;
+   r   
+-------
+ [1,2)
+(1 row)
+
+   r   
+-------
+ [1,2)
+ [3,4)
+(2 rows)
+
+   r   
+-------
+ [1,2)
+ [3,4)
+(2 rows)
+
+prepare q(int4range) as select * from lk where r=$1; execute q('[3,4)'); 
+PREPARE
+   r   
+-------
+ [3,4)
+(1 row)
+
+merge into lk using (values ('[3,3]'::int4range),('[9,9]')) v(x) on r=x when matched then update set r=int4range(100,200) when not matched then insert values (x); table lk;
+MERGE 2
+     r     
+-----------
+ [1,2)
+ [100,200)
+ [9,10)
+(3 rows)
+
+begin; declare c scroll cursor for select r from lk order by r; fetch 1 c; fetch last c; fetch prior c; commit;
+BEGIN
+DECLARE CURSOR
+   r   
+-------
+ [1,2)
+(1 row)
+
+     r     
+-----------
+ [100,200)
+(1 row)
+
+   r    
+--------
+ [9,10)
+(1 row)
+
+COMMIT
+create view vr as select r, lower(r) l from lk; select * from vr order by l; create materialized view mvr as select * from vr; select * from mvr order by 1;
+CREATE VIEW
+     r     |  l  
+-----------+-----
+ [1,2)     |   1
+ [9,10)    |   9
+ [100,200) | 100
+(3 rows)
+
+SELECT 3
+     r     |  l  
+-----------+-----
+ [1,2)     |   1
+ [9,10)    |   9
+ [100,200) | 100
+(3 rows)
+
+select array_agg(r order by r), string_agg(r::text,',' order by r), jsonb_agg(r order by r) from lk; select max(r) over (order by lower(r)) from lk;
+           array_agg            |       string_agg       |            jsonb_agg             
+--------------------------------+------------------------+----------------------------------
+ {"[1,2)","[9,10)","[100,200)"} | [1,2),[9,10),[100,200) | ["[1,2)", "[9,10)", "[100,200)"]
+(1 row)
+
+ERROR:  function max(int4range) does not exist
+LINE 1: select max(r) over (order by lower(r)) from lk;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create function ff(int4range) returns int4range language plpgsql as 'begin return $1 + int4range(upper($1), upper($1)+1); end'; select ff(r) from lk order by 1; select (select r from lk limit 1) = int4range(3,4);
+CREATE FUNCTION
+    ff     
+-----------
+ [1,3)
+ [9,11)
+ [100,201)
+(3 rows)
+
+ ?column? 
+----------
+ f
+(1 row)
+
+with recursive w(r) as (select int4range(1,2) union all select int4range(lower(r)+1, upper(r)+1) from w where lower(r)<3) select * from w;
+   r   
+-------
+ [1,2)
+ [2,3)
+ [3,4)
+(3 rows)
+
+drop schema public cascade; create schema public;
+NOTICE:  drop cascades to 18 other objects
+DETAIL:  drop cascades to type mood
+drop cascades to type co
+drop cascades to type cor
+drop cascades to type ho
+drop cascades to type dr
+drop cascades to type dts
+drop cascades to type dtr
+drop cascades to table r
+drop cascades to table a
+drop cascades to table t1
+drop cascades to table olt
+drop cascades to type mm
+drop cascades to table mmt
+drop cascades to table lk
+drop cascades to table fk
+drop cascades to view vr
+drop cascades to materialized view mvr
+drop cascades to function ff(int4range)
+DROP SCHEMA
+CREATE SCHEMA
+create type co as (a int, b text); create type cor as range (subtype=co); create type mood as enum ('zz','aa'); create type em as (m mood); create type emr as range (subtype=em);
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+select '["(9,x)","(10,a)"]'::cor; select '["(zz)","(aa)"]'::emr; select '["(9,x)","(10,a)"]'::cor @> '(9,z)'::co, '["(9,x)","(10,a)"]'::cor && '["(9,z)",)'::cor, cor('(9,x)','(10,a)'), '["(9,x)","(9,x)"]'::cor < '["(10,x)","(11,x)"]'::cor;
+        cor         
+--------------------
+ ["(9,x)","(10,a)"]
+(1 row)
+
+       emr       
+-----------------
+ ["(zz)","(aa)"]
+(1 row)
+
+ ?column? | ?column? |        cor         | ?column? 
+----------+----------+--------------------+----------
+ t        | t        | ["(9,x)","(10,a)") | t
+(1 row)
+
+create table c (r cor); insert into c values ('["(9,x)",)'),('["(10,x)",)'),('["(1,x)",)'),('(,"(1,x)")'); select * from c order by r; create index on c(r); set enable_seqscan=off; select * from c order by r;
+CREATE TABLE
+INSERT 0 4
+      r      
+-------------
+ (,"(1,x)")
+ ["(1,x)",)
+ ["(9,x)",)
+ ["(10,x)",)
+(4 rows)
+
+CREATE INDEX
+SET
+      r      
+-------------
+ (,"(1,x)")
+ ["(1,x)",)
+ ["(9,x)",)
+ ["(10,x)",)
+(4 rows)
+
+create type txr as range (subtype=text, collation="C"); select '[10,9]'::txr; select '[9,10]'::txr; select '[10,9]'::txr @> '2'::text, '[10,9]'::txr && '[5,6]'; create type ar as range (subtype=int[]); select '["{2,3}","{10,1}"]'::ar, ar('{2}','{10}') @> '{9}'::int[];
+CREATE TYPE
+  txr   
+--------
+ [10,9]
+(1 row)
+
+ERROR:  range lower bound must be less than or equal to range upper bound
+LINE 1: select '[9,10]'::txr;
+               ^
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+CREATE TYPE
+         ar         | ?column? 
+--------------------+----------
+ ["{2,3}","{10,1}"] | t
+(1 row)
+
+create domain pos as int check (value>0); create type pr as range (subtype=pos); select '[-1,3]'::pr; create table pt (p pr, m pr_multirange); insert into pt values ('[1,3]','{[1,2],[9,12]}'); select * from pt; insert into pt values ('[-1,3]');
+CREATE DOMAIN
+CREATE TYPE
+ERROR:  value for domain pos violates check constraint "pos_check"
+LINE 1: select '[-1,3]'::pr;
+               ^
+CREATE TABLE
+INSERT 0 1
+   p   |       m        
+-------+----------------
+ [1,3] | {[1,2],[9,12]}
+(1 row)
+
+ERROR:  value for domain pos violates check constraint "pos_check"
+LINE 1: insert into pt values ('[-1,3]');
+                               ^
+create type rr as range (subtype=int4range); create table rrt (r rr); insert into rrt values ('["[1,2]","[3,4)"]'); select * from rrt; create type vr as range(subtype=varbit); select vr('1','11');
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+         r         
+-------------------
+ ["[1,3)","[3,4)"]
+(1 row)
+
+CREATE TYPE
+   vr   
+--------
+ [1,11)
+(1 row)
+
+drop schema public cascade; create schema public;
+NOTICE:  drop cascades to 14 other objects
+DETAIL:  drop cascades to type co
+drop cascades to type cor
+drop cascades to type mood
+drop cascades to type em
+drop cascades to type emr
+drop cascades to table c
+drop cascades to type txr
+drop cascades to type ar
+drop cascades to type pos
+drop cascades to type pr
+drop cascades to table pt
+drop cascades to type rr
+drop cascades to table rrt
+drop cascades to type vr
+DROP SCHEMA
+CREATE SCHEMA
+create type mood as enum ('zz','aa'); create table olt (a mood); insert into olt values ('zz'),('aa');
+CREATE TYPE
+CREATE TABLE
+INSERT 0 2
+create table o2 (o olt); insert into o2 select olt from olt; select * from o2 order by o; select '(zz)'::olt < '(aa)'::olt; select min(o) from o2;
+CREATE TABLE
+INSERT 0 2
+  o   
+------
+ (zz)
+ (aa)
+(2 rows)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ min  
+------
+ (zz)
+(1 row)
+
+create type mm as range (subtype = olt); select mm('(zz)','(aa)'); select '["(zz)","(aa)"]'::mm;
+CREATE TYPE
+       mm        
+-----------------
+ ["(zz)","(aa)")
+(1 row)
+
+       mm        
+-----------------
+ ["(zz)","(aa)"]
+(1 row)
+
+create table t (r mm); insert into t values ('["(zz)","(aa)"]'); select * from t;
+CREATE TABLE
+INSERT 0 1
+        r        
+-----------------
+ ["(zz)","(aa)"]
+(1 row)
+

@@ -33,7 +33,6 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
-	indexKeys *resolvedIndexKeys // see indexExprKey
 	// creating is the table that CREATE TABLE makes. The constraints and the partition
 	// key may already use its row type.
 	creating parser.ObjectName
@@ -257,6 +256,8 @@ type Context struct {
 	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
 	userColTypes   map[columnList][]colTypeInfo       // see colTypes
 	enumStates     map[string]*enumState              // by type name
+	rowStates      map[rowStateKey]*rowState          // see rowState
+	rangeStates    map[string]*rangeState             // by type name
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// parentVirtual holds the virtual columns of a table for rows of another one
 	// that is below it, by their column lists.

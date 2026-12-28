@@ -397,7 +397,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 			if name != "" || i >= len(keyCols) {
 				continue
 			}
-			col, _, ok := ctx.indexExprKey(idx, i)
+			col, _, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
 			if !ok {
 				keyCols = nil
 				break
@@ -421,7 +421,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 				e = keyExprs[i]
 			}
 			if e == nil {
-				_, e, _ = ctx.indexExprKey(idx, i)
+				_, e, _ = pgIndexExprKey(ctx.inMemory(), idx, i)
 			}
 			if e == nil {
 				return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -714,7 +714,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 		} else {
 			col = findColumnByName(idx.Table, name)
 		}
-		if col == nil || col.Type.IsArray {
+		if col == nil || col.Type.IsArray || col.Type.Class != 0 && col.Type.Class != catalog.ClassEnum {
 			return false
 		}
 		typ := col.Type.Name
@@ -892,6 +892,14 @@ func init() {
 	catalog.SetIndexFormatStoresNullKeysFunc(func(idx *catalog.Index) bool {
 		if !pgIndexTupleKeys || idx == nil {
 			return false
+		}
+		if indexHasUserKey(nil, idx) { // cannot be described without the catalog
+			for i, name := range idx.Columns {
+				if _, _, ok := pgIndexExprKey(nil, idx, i); name == "" && !ok {
+					return false
+				}
+			}
+			return true
 		}
 		_, err := buildPGIndexKeyDesc(nil, idx)
 		return err == nil

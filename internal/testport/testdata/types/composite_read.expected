@@ -1,0 +1,325 @@
+set timezone='UTC'; set datestyle='ISO, MDY';
+SET
+SET
+create type e as enum ('b','a');
+CREATE TYPE
+create type i2 as (x int, y numeric);
+CREATE TYPE
+create type p as (i int, t text, c char(5), n numeric(10,3), f float8, d date, ts timestamptz, iv interval, e e, a int[], s i2, u uuid, b bool, j jsonb, by bytea, r int4range);
+CREATE TYPE
+create table t (k int, v p);
+CREATE TABLE
+insert into t select i, row(i, 'x y'||i, 'c', i*1.5, i/3.0, date '2020-01-01'+i, timestamptz '2020-01-01 00:00Z' + i*interval '1 h', i*interval '1 day', 'a', array[i,null], row(i,1.50), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', true, '{"a": 1}', '\x00ff', int4range(1,i+2))::p from generate_series(1,5) i;
+INSERT 0 5
+insert into t values (6, null), (7, row(null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null));
+INSERT 0 2
+insert into t select k+10, v from t;
+INSERT 0 7
+insert into t select k+20, (v::text)::p from t where k < 10;
+INSERT 0 7
+select v, count(*) from t group by v order by v;
+                                                                                           v                                                                                            | count 
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------
+ (1,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)")  |     3
+ (2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,4)") |     3
+ (3,"x y3","c    ",4.500,1,2020-01-04,"2020-01-01 03:00:00+00","3 days",a,"{3,NULL}","(3,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,5)")                  |     3
+ (4,"x y4","c    ",6.000,1.3333333333333333,2020-01-05,"2020-01-01 04:00:00+00","4 days",a,"{4,NULL}","(4,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,6)") |     3
+ (5,"x y5","c    ",7.500,1.6666666666666667,2020-01-06,"2020-01-01 05:00:00+00","5 days",a,"{5,NULL}","(5,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,7)") |     3
+ (,,,,,,,,,,,,,,,)                                                                                                                                                                      |     3
+                                                                                                                                                                                        |     3
+(7 rows)
+
+select distinct v from t order by 1 desc limit 2;
+         v         
+-------------------
+ 
+ (,,,,,,,,,,,,,,,)
+(2 rows)
+
+select count(*) from t a join t b on a.v = b.v;
+ count 
+-------
+    54
+(1 row)
+
+select count(*) from t a join t b on a.v is not distinct from b.v where a.k < 10;
+ count 
+-------
+    21
+(1 row)
+
+set enable_hashjoin = off; select count(*) from t a join t b on a.v = b.v; reset enable_hashjoin;
+SET
+ count 
+-------
+    54
+(1 row)
+
+RESET
+select k, (v).i, (v).t, (v).c||'|', (v).n, (v).f, (v).d, (v).ts, (v).iv, (v).e, (v).a, (v).s, ((v).s).y, (v).u, (v).b, (v).j, (v).by, (v).r from t where k < 10 or k > 23 order by k;
+ k  | i |  t   | ?column? |   n   |         f          |     d      |           ts           |   iv   | e |    a     |    s     |  y   |                  u                   | b |    j     |   by   |   r   
+----+---+------+----------+-------+--------------------+------------+------------------------+--------+---+----------+----------+------+--------------------------------------+---+----------+--------+-------
+  1 | 1 | x y1 | c|       | 1.500 | 0.3333333333333333 | 2020-01-02 | 2020-01-01 01:00:00+00 | 1 day  | a | {1,NULL} | (1,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,3)
+  2 | 2 | x y2 | c|       | 3.000 | 0.6666666666666666 | 2020-01-03 | 2020-01-01 02:00:00+00 | 2 days | a | {2,NULL} | (2,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,4)
+  3 | 3 | x y3 | c|       | 4.500 |                  1 | 2020-01-04 | 2020-01-01 03:00:00+00 | 3 days | a | {3,NULL} | (3,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,5)
+  4 | 4 | x y4 | c|       | 6.000 | 1.3333333333333333 | 2020-01-05 | 2020-01-01 04:00:00+00 | 4 days | a | {4,NULL} | (4,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,6)
+  5 | 5 | x y5 | c|       | 7.500 | 1.6666666666666667 | 2020-01-06 | 2020-01-01 05:00:00+00 | 5 days | a | {5,NULL} | (5,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,7)
+  6 |   |      |          |       |                    |            |                        |        |   |          |          |      |                                      |   |          |        | 
+  7 |   |      |          |       |                    |            |                        |        |   |          |          |      |                                      |   |          |        | 
+ 24 | 4 | x y4 | c|       | 6.000 | 1.3333333333333333 | 2020-01-05 | 2020-01-01 04:00:00+00 | 4 days | a | {4,NULL} | (4,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,6)
+ 25 | 5 | x y5 | c|       | 7.500 | 1.6666666666666667 | 2020-01-06 | 2020-01-01 05:00:00+00 | 5 days | a | {5,NULL} | (5,1.50) | 1.50 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,7)
+ 26 |   |      |          |       |                    |            |                        |        |   |          |          |      |                                      |   |          |        | 
+ 27 |   |      |          |       |                    |            |                        |        |   |          |          |      |                                      |   |          |        | 
+(11 rows)
+
+select k from t where (v).e = 'a' and (v).c = 'c' and (v).a[1] = 2 order by k;
+ k  
+----
+  2
+ 12
+ 22
+(3 rows)
+
+select max((v).f), min((v).ts), sum((v).n) from t;
+        max         |          min           |  sum   
+--------------------+------------------------+--------
+ 1.6666666666666667 | 2020-01-01 01:00:00+00 | 67.500
+(1 row)
+
+select k from t where v = (select v from t where k = 3) order by k;
+ k  
+----
+  3
+ 13
+ 23
+(3 rows)
+
+select k, v is null, v is not null, count(v) over (order by k) from t order by k;
+ k  | ?column? | ?column? | count 
+----+----------+----------+-------
+  1 | f        | t        |     1
+  2 | f        | t        |     2
+  3 | f        | t        |     3
+  4 | f        | t        |     4
+  5 | f        | t        |     5
+  6 | t        | f        |     5
+  7 | t        | f        |     6
+ 11 | f        | t        |     7
+ 12 | f        | t        |     8
+ 13 | f        | t        |     9
+ 14 | f        | t        |    10
+ 15 | f        | t        |    11
+ 16 | t        | f        |    11
+ 17 | t        | f        |    12
+ 21 | f        | t        |    13
+ 22 | f        | t        |    14
+ 23 | f        | t        |    15
+ 24 | f        | t        |    16
+ 25 | f        | t        |    17
+ 26 | t        | f        |    17
+ 27 | t        | f        |    18
+(21 rows)
+
+select first_value(v) over (order by k desc) from t limit 1;
+    first_value    
+-------------------
+ (,,,,,,,,,,,,,,,)
+(1 row)
+
+select array_agg(v order by k) from t where k in (1,6,12);
+                                                                                                                                                                                                                array_agg                                                                                                                                                                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"(1,\"x y1\",\"c    \",1.500,0.3333333333333333,2020-01-02,\"2020-01-01 01:00:00+00\",\"1 day\",a,\"{1,NULL}\",\"(1,1.50)\",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,\"{\"\"a\"\": 1}\",\"\\\\x00ff\",\"[1,3)\")",NULL,"(2,\"x y2\",\"c    \",3.000,0.6666666666666666,2020-01-03,\"2020-01-01 02:00:00+00\",\"2 days\",a,\"{2,NULL}\",\"(2,1.50)\",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,\"{\"\"a\"\": 1}\",\"\\\\x00ff\",\"[1,4)\")"}
+(1 row)
+
+select jsonb_agg(v order by k) from t where k in (2);
+                                                                                                                                                 jsonb_agg                                                                                                                                                  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"a": [2, null], "b": true, "c": "c    ", "d": "2020-01-03", "e": "a", "f": 0.6666666666666666, "i": 2, "j": {"a": 1}, "n": 3.000, "r": "[1,4)", "s": {"x": 2, "y": 1.50}, "t": "x y2", "u": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "by": "\\x00ff", "iv": "2 days", "ts": "2020-01-01T02:00:00+00:00"}]
+(1 row)
+
+select string_agg(v::text, ';' order by k) from t where k < 3;
+                                                                                                                                                                                  string_agg                                                                                                                                                                                  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (1,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)");(2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,4)")
+(1 row)
+
+select md5(string_agg(t::text, ';' order by k)) from t;
+               md5                
+----------------------------------
+ 958f1cea95b25cc01e6308f107b14293
+(1 row)
+
+select coalesce(v, row(1)::text::p) from t where k = 1;
+                                                                                       coalesce                                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (1,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)")
+(1 row)
+
+with c as materialized (select k, v from t) select c1.k, (c2.v).i from c c1 join c c2 using (k) order by 1 limit 3;
+ k | i 
+---+---
+ 1 | 1
+ 2 | 2
+ 3 | 3
+(3 rows)
+
+update t set v.i = 100 where k = 1 returning v;
+                                                                                            v                                                                                            
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (100,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)")
+(1 row)
+
+UPDATE 1
+update t set v = (select v from t where k = 2) where k = 3 returning v;
+                                                                                           v                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,4)")
+(1 row)
+
+UPDATE 1
+create table t2 (k int, v p unique); insert into t2 select k, v from t on conflict (v) do nothing; select k from t2 order by k;
+CREATE TABLE
+INSERT 0 10
+ k  
+----
+  1
+  2
+  4
+  5
+  6
+  7
+ 11
+ 13
+ 16
+ 26
+(10 rows)
+
+insert into t2 select k, v from t where k = 2 on conflict (v) do update set k = excluded.k + 1000, v.i = (excluded.v).i returning k, v;
+  k   |                                                                                           v                                                                                            
+------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ 1002 | (2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,4)")
+(1 row)
+
+INSERT 0 1
+merge into t2 using t on t2.v = t.v when matched and t.k = 5 then update set k = -5 when not matched then do nothing; select k from t2 order by k;
+MERGE 1
+  k   
+------
+   -5
+    1
+    4
+    6
+    7
+   11
+   13
+   16
+   26
+ 1002
+(10 rows)
+
+create function f(p) returns int language sql as 'select ($1).i + 1'; select f(v) from t where k < 4 order by k;
+CREATE FUNCTION
+  f  
+-----
+ 101
+   3
+   3
+(3 rows)
+
+create function g(x p) returns text language plpgsql as $$ declare y p; begin select v into y from t where v = x limit 1; return y.i || x.t || (y = x); end $$; select g(v) from t where k < 4 order by k;
+CREATE FUNCTION
+ERROR:  invalid input syntax for type integer: "(100,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)")"
+CONTEXT:  PL/pgSQL function g(p) line 1 at SQL statement
+create function h() returns setof p language plpgsql as $$ declare r record; begin for r in select v, k from t order by k loop return next r.v; end loop; end $$; select count(*), sum(i) from h();
+CREATE FUNCTION
+ count | sum 
+-------+-----
+    21 | 143
+(1 row)
+
+select (v).* from t where k = 4;
+ i |  t   |   c   |   n   |         f          |     d      |           ts           |   iv   | e |    a     |    s     |                  u                   | b |    j     |   by   |   r   
+---+------+-------+-------+--------------------+------------+------------------------+--------+---+----------+----------+--------------------------------------+---+----------+--------+-------
+ 4 | x y4 | c     | 6.000 | 1.3333333333333333 | 2020-01-05 | 2020-01-01 04:00:00+00 | 4 days | a | {4,NULL} | (4,1.50) | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | t | {"a": 1} | \x00ff | [1,6)
+(1 row)
+
+select v from t where k = 4 union select v from t where k = 14;
+                                                                                           v                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (4,"x y4","c    ",6.000,1.3333333333333333,2020-01-05,"2020-01-01 04:00:00+00","4 days",a,"{4,NULL}","(4,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,6)")
+(1 row)
+
+select v from t where k < 5 except select v from t where k in (1, 2) order by 1;
+                                                                                           v                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (4,"x y4","c    ",6.000,1.3333333333333333,2020-01-05,"2020-01-01 04:00:00+00","4 days",a,"{4,NULL}","(4,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,6)")
+(1 row)
+
+select row_to_json(v) from t where k = 4;
+                                                                                                                              row_to_json                                                                                                                              
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"i":4,"t":"x y4","c":"c    ","n":6.000,"f":1.3333333333333333,"d":"2020-01-05","ts":"2020-01-01T04:00:00+00:00","iv":"4 days","e":"a","a":[4,null],"s":{"x":4,"y":1.50},"u":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","b":true,"j":{"a": 1},"by":"\\x00ff","r":"[1,6)"}
+(1 row)
+
+select hash_record(v) = hash_record(v::text::p) from t where k = 4;
+ ?column? 
+----------
+ t
+(1 row)
+
+copy (select k, v from t order by k limit 3) to stdout;
+1	(100,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\\\x00ff","[1,3)")
+2	(2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\\\x00ff","[1,4)")
+3	(2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\\\x00ff","[1,4)")
+begin; declare c scroll cursor for select v from t order by k; fetch 2 from c; fetch backward 1 from c; commit;
+BEGIN
+DECLARE CURSOR
+                                                                                            v                                                                                            
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (100,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)")
+ (2,"x y2","c    ",3.000,0.6666666666666666,2020-01-03,"2020-01-01 02:00:00+00","2 days",a,"{2,NULL}","(2,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,4)")
+(2 rows)
+
+                                                                                            v                                                                                            
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (100,"x y1","c    ",1.500,0.3333333333333333,2020-01-02,"2020-01-01 01:00:00+00","1 day",a,"{1,NULL}","(1,1.50)",a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,t,"{""a"": 1}","\\x00ff","[1,3)")
+(1 row)
+
+COMMIT
+-- the type of one byte, alone and before other attributes
+create type o as (c "char", t text, m macaddr, x point, k int);
+CREATE TYPE
+create table ot (k int, v o);
+CREATE TABLE
+insert into ot select i, row(chr(100 - i), 'a' || i, '08:00:2b:01:02:03', point(i, 1), i)::o from generate_series(1, 30) i;
+INSERT 0 30
+select v, (v).c, (v).t, (v).m, (v).k from ot where k < 3 order by k;
+                 v                  | c | t  |         m         | k 
+------------------------------------+---+----+-------------------+---
+ (c,a1,08:00:2b:01:02:03,"(1,1)",1) | c | a1 | 08:00:2b:01:02:03 | 1
+ (b,a2,08:00:2b:01:02:03,"(2,1)",2) | b | a2 | 08:00:2b:01:02:03 | 2
+(2 rows)
+
+create type o2 as (c "char", k int);
+CREATE TYPE
+create table ot2 (v o2 unique);
+CREATE TABLE
+insert into ot2 select row(chr(100 - i), i)::o2 from generate_series(1, 30) i;
+INSERT 0 30
+insert into ot2 values (row('b', 2)::o2);
+ERROR:  duplicate key value violates unique constraint "ot2_v_key"
+DETAIL:  Key (v)=((b,2)) already exists.
+set enable_seqscan = off;
+SET
+select v from ot2 where v < row('J', 0)::o2 order by v;
+   v    
+--------
+ (F,30)
+ (G,29)
+ (H,28)
+ (I,27)
+(4 rows)
+
+reset enable_seqscan;
+RESET

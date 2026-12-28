@@ -24,6 +24,9 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if !ok {
 		return NullDatum, &ExecError{Code: "XX000", Pos: x.Pos(), Message: "malformed field selection"}
 	}
+	if row := rowValueOf(&v); row != nil {
+		return row.field(int(idxConst.Value))
+	}
 	text := v.StringValue()
 	fields, nulls, perr := parseRecordText(text)
 	if perr != nil {

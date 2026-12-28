@@ -155,26 +155,42 @@ array, and the texts are made when it is loaded; `RENAME VALUE` drops the loaded
 enums inside need nothing more. `Class` `c` gives alignment `d` and a varlena length; compression and TOAST work on it as on any varlena. A field that is
 an external TOAST pointer is fetched first.
 
-**In memory** a composite value stays its text: the decoder runs `record_out`, the encoder `record_in`. A binary form in memory would make field access cheaper,
-but it touches every place that reads the text (over 40) and is not needed for right results. It is not part of this.
+**In memory** a composite value stays its text for all that reads it (over 40 places): the encoder runs `record_in`. But a scan does not make the text. Its Datum is a
+string whose `ArenaID` is `mmgr.NoContextID` and whose `Buf` is a `rowValue`: the stored tuple and its type. `StringValue` runs `record_out` once, when it is asked;
+`(v).a`, the key for GROUP BY and hash joins and storing the value in a column of the same type take the tuple. The `ArenaID` makes operators that keep or hand over a row turn it
+into the text, so a `rowValue` stays with the goroutine that read it. A scan checks the sizes of the attributes, as `StringValue` cannot return an error.
 
 **Attribute numbers.** `CompositeField` gets `Dropped` and keeps its place; the number is the place plus one. `DROP ATTRIBUTE` marks the field, and
 `pg_attribute` gets the row `........pg.dropped.N........`. All loops over `Fields` that mean the visible ones must skip it. To let the compiler help, `Fields`
-is renamed to `Attrs` and a method `Visible()` is added. The row type of a table takes the table's columns, which know both already.
+is renamed to `Attrs` and a method `Visible()` is added.
+
+The row type of a table takes the table's columns. goopg's `ALTER TABLE ... DROP COLUMN` takes the column out of the rows and gives those behind it new numbers, so a
+table never has a dropped attribute, and values of its row type that are stored elsewhere would be read wrongly. Therefore DROP COLUMN writes those tables again
+(`row_type_changes.go`): each value is read with the old row type, in which the column is marked as dropped, and stored with the new one; their indexes are built
+again, the statistics of these columns go. PostgreSQL touches none of them. ADD COLUMN and RENAME COLUMN need nothing.
 
 **Index keys.** The stored value, with a comparator of `record_cmp`: for each attribute that is not dropped, the comparator of its type from part A. The row type
 is looked up by the OID in the value's header.
+An attribute without an order (json) is refused at the first row (`could not identify a comparison function for type json`), by PostgreSQL at the first comparison.
+
+**Statistics.** `pg_statistic` has the values as tuples, in memory they are texts. A change of a type in them (attributes, labels) encodes the texts before and decodes them after it.
 
 **DDL.** `find_composite_type_dependencies` over `pg_depend`, called where PostgreSQL calls it (ALTER TYPE, ALTER TABLE, and typecmds.c for domain
 constraints), with its messages. Without it a value with an attribute of the old type would be read as the new one, so it belongs to this part.
 
 ## 6. Part C: ranges
 
-`er` as a range over an enum is stored as the text `[a,b)`, and so are all other ranges and multiranges, built-in ones too. A renamed label is therefore still
-wrong in a range after part A. PostgreSQL's format (`range_serialize`, `multirange_serialize`: type OID, bounds as stored values, flag byte) is a change of the
-codec, not of the text in memory. The byte keys of the btree and hash indexes on ranges are made from that text and can stay for built-in subtypes; one
-over an enum has none (btree refuses it, GiST has no storage). It is separate because it concerns columns that have no user type.
-Until then `RENAME VALUE` of an enum that is the subtype of a range used in a column stays wrong in these columns, and P18-101 says so.
+`er` as a range over an enum was stored as the text `[a,b)`, and so were all other ranges and multiranges, built-in ones too. A renamed label was therefore still
+wrong in a range after part A. Now they are stored as `range_serialize` and `multirange_serialize` do: type OID, bounds as stored values, flag byte (package
+`internal/utils/adt/ranges`). `Type.Class` is also set for the built-in ranges (`r` and `m`; `R` and `M` if the subtype and so the type is aligned to 8 bytes).
+
+- In memory a value stays its text, or is made on demand as in part B (`storedValue`). The range functions, keys and `INSERT ... SELECT` read the bounds from the stored form. The text
+  of a range is read once for an INSERT.
+- The bounds are laid out as the attributes of a row of two columns, so `appendRowPGCtx` and the row decoder read and write them.
+- An index has the stored value in PostgreSQL's tuple format, with `range_cmp` as comparator (`range_ops`, `multirange_ops`). The byte keys that were made from the text are gone.
+  An index on a range over composite values was refused before.
+- Bounds of a composite type, text or array were compared as untyped texts: `["(zz)","(aa)"]` over an enum attribute was refused.
+- ANALYZE makes what `compute_range_stats` makes, null fraction, width and `n_distinct` -1, and no most common values. The histograms of bounds and lengths are missing, as nothing uses them.
 
 ## 7. WAL, decoding, replicas, restart
 
@@ -196,7 +212,9 @@ Until then `RENAME VALUE` of an enum that is the subtype of a range used in a co
 
 Not supported, and there is no conversion. `goopg_features` of a new directory has the line `enum-oids`. The server refuses a directory without that line if
 an enum type exists in one of its databases (`checkUserTypeFormats`, `database files are incompatible with server`, with the hint to dump and load); otherwise it adds the line.
-Directories without enum types, the TPC-H and TPC-DS ones included, go on working. A directory that PostgreSQL made gets the line when it is adopted. Parts B and C get lines of their own.
+Directories without enum types, the TPC-H and TPC-DS ones included, go on working. A directory that PostgreSQL made gets the line when it is adopted. Part B has the line `composite-tuples`; it counts
+composite types and columns with the row type of a relation. Part C has `range-bounds` and counts
+columns of range and multirange types.
 
 ## 9. What must not get worse
 
@@ -208,14 +226,15 @@ Before each merge, against the commit before, in instructions of the server proc
 | Sequential scan, index scan and INSERT ... SELECT of a table with only built-in types | the decoder's inner loop |
 | TPC-H and TPC-DS plans and times (coordinator) | the same; plans must be identical |
 | Enum: scan with a condition, sort, GROUP BY, hash join, index build, index-only scan, COPY in and out | fewer bytes, no search of the label by text; expected better |
-| Composite: scan of `c`, scan of `(c).id`, INSERT, index build | expected **worse** for scans of whole values, which are formatted now; limit 1.5 times, otherwise the text is made only when it is asked for |
+| Composite: scan of `c`, scan of `(c).id`, INSERT, index build | the text is made when it is asked for. Measured with 5 attributes and 100,000 rows, new to old: INSERT 1.3, INSERT ... SELECT 0.6, `(c).id` 0.4, index build 0.3, GROUP BY 1.4, `count(c)` 1.8 (3,400 instructions a row), output of `c` 6 (it is formatted now; 3.1 times PostgreSQL) |
+| Ranges: 100,000 rows `(int, int4range, numrange, int4multirange)` | measured, new to old: INSERT 1.15, INSERT ... SELECT 0.5, `r @> 500` 1.2, `lower(r)` 1.05, join on `r` 0.9, index build 0.8 and 0.6, ORDER BY 0.7; output of `r` 2.7 (it is formatted now) |
 
 Sizes of the tables and indexes of section 1: those with an enum must reach PostgreSQL's within 2 %.
 Plans can change for tables with enum columns, by smaller tables and right histograms; TPC has none.
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 6 are done.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. All are done.
 
 1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
 2. Immutable `EnumType`; even and odd OIDs.
@@ -229,14 +248,19 @@ Each step is a commit that passes all tests. Steps 1 to 5 are right without the 
      no key is an enum or an array of one (a composite with an enum attribute), or if an expression beside an enum has no known type; the latter is not refused.
    - A hash index with an enum has the tuple format too, but is not published: PostgreSQL would look for hash pages.
    - `RENAME VALUE` renames the labels in the loaded statistics; they are not dropped. The `stavalues` of an array column are an array of arrays (`_int4` in the header), for built-in elements
-     too: PostgreSQL crashed on the texts that were there. For a composite column they are still texts.
+     too: PostgreSQL crashed on the texts that were there.
    - `pg_index.indcollation` of a key of a user's type is 0 and `indclass` is `enum_ops` or `array_ops`; with the values before PostgreSQL used no such index, or refused the table.
    - A label that a statement meets for the first time in the text of an array or a composite value is looked up in the live state too (`labelOfValue`), as an unknown OID is; what a user
      writes is not.
    - An index build numbers the labels once and sorts by the numbers.
    - BRIN on an enum is still accepted (without storage).
-7. **B:** dropped attributes and refusals, then format and index comparator.
-8. **C:** ranges.
+7. **B:** dropped attributes and refusals, then format and index comparator. What came out differently:
+   - Tables with values of a table's row type are written again by DROP COLUMN (section 5).
+   - `x IS [NOT] NULL` of a composite column was taken as a condition for an index and folded for a NOT NULL column; it is a question about the fields (`argisrow`).
+   - The planner knew nothing of NULLs in indexes with a key of a user's type and did not use them for an order.
+   - The text on demand (section 5): without it `count(c)` cost 12 times as much as before.
+   - The row of a domain in `pg_type` had `textout` for each base type that is not a scalar of the system; PostgreSQL printed the bytes.
+8. **C:** ranges (section 6).
 
 A is estimated at 1,200 to 1,800 lines with tests, more than the first estimate, because steps 1 to 5 are in it; B at 1,500 to 2,500; C at 300 to 500.
 
@@ -249,6 +273,8 @@ across a rename.
 
 ## 11. Known gaps
 
-- Between A and B an enum inside a composite is still a label in a text; a rename stays wrong there, and in a range until C.
+- GiST and SP-GiST indexes on ranges have no storage, as before.
+- PostgreSQL cannot follow goopg's TOAST pointers (13 bytes instead of 18), in columns of any type.
+- `ROW(...)::ct` in a stored expression (DEFAULT, CHECK) is a text: it fails after an attribute is dropped or a label in it renamed. PostgreSQL has a constant there.
 - Sorting across a renumbering within one statement (section 3).
 - A PL/pgSQL variable, and a cursor that is open, show the old label after `RENAME VALUE` in the same transaction; the scans of the function that renames follow it.

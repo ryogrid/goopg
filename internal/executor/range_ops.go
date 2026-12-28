@@ -1,6 +1,9 @@
 package executor
 
-import "fmt"
+import (
+	"cmp"
+	"fmt"
+)
 
 // The internal functions of rangetypes.c over goopg's text carrier of a range
 // value. rangeProcs has the functions of pg_proc.
@@ -13,18 +16,26 @@ type rangeValue struct {
 	lower, upper rangeBound
 }
 
-func rangeDeserialize(typeName string, text string, pos int, ctx *Context) (rangeValue, error) {
+func rangeDeserialize(typeName string, d Datum, pos int, ctx *Context) (rangeValue, error) {
 	info, ok := lookupRangeTypeForIO(typeName, ctx)
 	if !ok {
 		return rangeValue{}, fmt.Errorf("not a range type: %s", typeName)
 	}
-	flags, lb, ub, err := rangeParse(text, pos)
+	return info.deserialize(typeName, d, pos, ctx)
+}
+
+func (info builtinRangeType) deserialize(typeName string, d Datum, pos int, ctx *Context) (rangeValue, error) {
+	if stored, ok, err := storedRanges(d); ok || err != nil {
+		if err != nil || len(stored) != 1 {
+			return rangeValue{}, cmp.Or(err, fmt.Errorf("not a range"))
+		}
+		return stored[0], nil
+	}
+	flags, lb, ub, err := rangeParse(d.StringValue(), pos)
 	if err != nil {
 		return rangeValue{}, err
 	}
-	v := rangeValue{info: info, typeName: typeName, empty: flags&rangeFlagEmpty != 0}
-	v.lower = rangeBound{lower: true, infinite: flags&rangeFlagLbInf != 0, inclusive: flags&rangeFlagLbInc != 0}
-	v.upper = rangeBound{lower: false, infinite: flags&rangeFlagUbInf != 0, inclusive: flags&rangeFlagUbInc != 0}
+	v := info.value(typeName, flags, Datum{}, Datum{})
 	if rangeHasLbound(flags) {
 		if v.lower.val, err = rangeBoundIn(info, lb, pos, ctx); err != nil {
 			return rangeValue{}, err
@@ -36,6 +47,14 @@ func rangeDeserialize(typeName string, text string, pos int, ctx *Context) (rang
 		}
 	}
 	return v, nil
+}
+
+func (info builtinRangeType) value(typeName string, flags byte, lower, upper Datum) rangeValue {
+	return rangeValue{
+		info: info, typeName: typeName, empty: flags&rangeFlagEmpty != 0,
+		lower: rangeBound{val: lower, lower: true, infinite: flags&rangeFlagLbInf != 0, inclusive: flags&rangeFlagLbInc != 0, compare: info.compare},
+		upper: rangeBound{val: upper, infinite: flags&rangeFlagUbInf != 0, inclusive: flags&rangeFlagUbInc != 0, compare: info.compare},
+	}
 }
 
 // rangeCmpBounds is range_cmp_bounds: bounds ordered by value, with an
@@ -52,7 +71,7 @@ func rangeCmpBounds(b1, b2 rangeBound, pos int) (int, error) {
 	case b2.infinite:
 		return -infiniteSide(b2.lower), nil
 	}
-	c, err := compareDatum(b1.val, b2.val, pos)
+	c, err := b1.compareValue(b2, pos)
 	if err != nil || c != 0 {
 		return c, err
 	}
@@ -84,7 +103,7 @@ func rangeCmpBoundValuesOnly(b1, b2 rangeBound, pos int) (int, error) {
 	case b2.infinite:
 		return -infiniteSide(b2.lower), nil
 	}
-	return compareDatum(b1.val, b2.val, pos)
+	return b1.compareValue(b2, pos)
 }
 
 func infiniteSide(lower bool) int {
@@ -118,13 +137,13 @@ func rangeContainsElem(r rangeValue, elem Datum, pos int) (bool, error) {
 		return false, nil
 	}
 	if !r.lower.infinite {
-		c, err := compareDatum(r.lower.val, elem, pos)
+		c, err := r.lower.compareValue(rangeBound{val: elem}, pos)
 		if err != nil || c > 0 || (c == 0 && !r.lower.inclusive) {
 			return false, err
 		}
 	}
 	if !r.upper.infinite {
-		c, err := compareDatum(r.upper.val, elem, pos)
+		c, err := r.upper.compareValue(rangeBound{val: elem}, pos)
 		if err != nil || c < 0 || (c == 0 && !r.upper.inclusive) {
 			return false, err
 		}

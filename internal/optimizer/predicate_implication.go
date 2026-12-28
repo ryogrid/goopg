@@ -48,7 +48,7 @@ func provePartialIndexPredicate(predicate, clause Expr) bool {
 		if cn, cIsNT := clause.(*IsNullExpr); cIsNT && cn.Negated == pn.Negated && sameNamedColumn(pn.Operand, cn.Operand) {
 			return true
 		}
-		if pn.Negated && isPlainColumn(pn.Operand) && nullStrictFor(clause, pn.Operand) {
+		if pn.Negated && isPlainColumn(pn.Operand) && plainNullTest(pn) && nullStrictFor(clause, pn.Operand) {
 			return true
 		}
 		return false

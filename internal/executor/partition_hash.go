@@ -240,7 +240,7 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 			return c.hashRange(text, seed, true)
 		}
 	}
-	if fields, ok := compositeKeyFields(ctx, typ.Name); ok {
+	if fields, ok := compositeKeyFields(ctx, typ); ok {
 		return hashRecordExtended(ctx, fields, d, seed)
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
@@ -301,7 +301,7 @@ func hashTID(tid storage.ItemPointer, seed uint64) uint64 {
 
 // rangeHashes has the flags of a range and the hashes of its bounds.
 func rangeHashes(ctx *Context, typeName, text string, seed uint64) (flags uint32, hashes [2]uint64, err error) {
-	r, err := rangeDeserialize(typeName, text, 0, ctx)
+	r, err := rangeDeserialize(typeName, NewStringDatum(text), 0, ctx)
 	if err != nil {
 		return 0, hashes, err
 	}

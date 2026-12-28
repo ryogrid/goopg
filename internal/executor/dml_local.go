@@ -64,8 +64,8 @@ func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
 			for i, col := range m.cols {
 				if slices.Contains(idx.Columns, col.Name) && isKeyIndex(idx) {
 					m.attrs.key = append(m.attrs.key, i)
-				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
-					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
+				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(ctx.inMemory(), idx, m.tbl), col.Name) ||
+					slices.Contains(indexExpressionColumns(ctx.inMemory(), idx, m.tbl), col.Name) {
 					m.attrs.other = append(m.attrs.other, i)
 				}
 			}

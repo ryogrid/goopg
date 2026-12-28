@@ -320,6 +320,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 		}
+		if ct := compositeRelation(ctx, objName); ct != nil {
+			return NewIntDatum(int64(ct.RelOID)), nil
+		}
 		// A system catalog's index or TOAST relation, or an
 		// information_schema relation, from the seeded pg_class rows; an
 		// unqualified name is looked up in pg_catalog, which is always
@@ -823,6 +826,10 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			if idx, ok := im.LookupIndexByOID(oid, dbOid...); ok {
 				own, hidden := im.TempVisibility(idx.Schema, idx.Name, dbOid...)
 				return regOutQualified(cmp.Or(idx.Schema, "public"), idx.Name, !own && (hidden || qualify(idx.Schema)))
+			}
+			if ct, ok := im.LookupCompositeTypeByRelOID(oid); ok {
+				schema := im.SchemaNameForOID(ct.EffectiveNamespace())
+				return regOutQualified(schema, ct.Name, qualify(schema))
 			}
 			// A synthetic TOAST relation OID (parent OID + 100M) or TOAST index
 			// OID (+200M) lives only in the virtual pg_class builder, not

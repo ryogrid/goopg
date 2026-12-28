@@ -4174,9 +4174,9 @@ func altViewDropDefault(pos int, col string) alterViewOp {
 	return altViewAction(pos, AlterTableDropDefault, func(a *AlterTableAction) { a.ColumnName = c })
 }
 
-func altTypeRenameAttr(old, new_ string) alterTypeOp {
+func altTypeRenameAttr(old, new_ string, cascade bool) alterTypeOp {
 	o, n := old, new_
-	return func(a *AlterTypeStmt) { a.RenameAttrOld, a.RenameAttrNew = o, n }
+	return func(a *AlterTypeStmt) { a.RenameAttrOld, a.RenameAttrNew, a.RenameAttrCascade = o, n, cascade }
 }
 
 // subscriptAfter marks a subscript whose base is a parenthesized expression

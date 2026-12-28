@@ -26007,7 +26007,7 @@ yydefault:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9279
 		{
-			yyVAL.node = altTypeRenameAttr(yyDollar[3].str, yyDollar[5].str)
+			yyVAL.node = altTypeRenameAttr(yyDollar[3].str, yyDollar[5].str, yyDollar[6].str == "cascade")
 		}
 	case 2927:
 		yyDollar = yyS[yypt-3 : yypt+1]
@@ -26091,19 +26091,19 @@ yydefault:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9312
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("add", yyDollar[3].str, typeSpelling(yylex, yyDollar[4].node, yyDollar[4].p), yyDollar[4].p, yyDollar[5].qn, false)
+			yyVAL.node = NewAlterTypeAttrCmd("add", yyDollar[3].str, typeSpelling(yylex, yyDollar[4].node, yyDollar[4].p), yyDollar[4].p, yyDollar[5].qn, false, yyDollar[6].str == "cascade")
 		}
 	case 2941:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9314
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("drop", yyDollar[4].str, "", 0, qname{}, yyDollar[3].b)
+			yyVAL.node = NewAlterTypeAttrCmd("drop", yyDollar[4].str, "", 0, qname{}, yyDollar[3].b, yyDollar[5].str == "cascade")
 		}
 	case 2942:
 		yyDollar = yyS[yypt-8 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9316
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("alter", yyDollar[3].str, typeSpelling(yylex, yyDollar[6].node, yyDollar[6].p), yyDollar[6].p, yyDollar[7].qn, false)
+			yyVAL.node = NewAlterTypeAttrCmd("alter", yyDollar[3].str, typeSpelling(yylex, yyDollar[6].node, yyDollar[6].p), yyDollar[6].p, yyDollar[7].qn, false, yyDollar[8].str == "cascade")
 		}
 	case 2943:
 		yyDollar = yyS[yypt-1 : yypt+1]

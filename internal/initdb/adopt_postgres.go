@@ -25,7 +25,7 @@ func adoptPostgresCluster(dataDir string) error {
 	}
 	return addGoopgFeature(dataDir, catalog.NullKeyedIndexEntriesFeature, storage.HeapLinePointerLifecycleFeature,
 		catalog.FixedLengthGeoTidFeature, catalog.FixedLengthMoneyFeature, catalog.FixedLengthAclItemFeature,
-		catalog.ExpressionIndexTupleKeysFeature, enumOIDsFeature)
+		catalog.ExpressionIndexTupleKeysFeature, enumOIDsFeature, compositeTuplesFeature, rangeBoundsFeature)
 }
 
 // madeByPostgres looks at pg_class_relname_nsp_index of template1: PostgreSQL

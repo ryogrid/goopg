@@ -42,6 +42,7 @@ type ContextID uint16
 const (
 	InvalidContextID ContextID = 0
 	PermContextID    ContextID = 1 // process-global permanent context; never reset
+	NoContextID      ContextID = 2 // never a context's: for a Datum with a payload of another form
 )
 
 // Kind classifies the lifetime tier of a Context.
@@ -105,7 +106,7 @@ func (c *Context) ensureLC() {
 // the ordering actually matters.
 var (
 	ctxRegistry     [65536]atomic.Pointer[Context]
-	ctxRegistryNext = ContextID(2) // 0=invalid, 1=perm
+	ctxRegistryNext = ContextID(3) // after the constants
 	ctxFreeList     []ContextID
 	ctxMu           sync.Mutex
 )
