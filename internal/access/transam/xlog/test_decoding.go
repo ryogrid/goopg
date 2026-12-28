@@ -252,7 +252,7 @@ func (t *TestDecoding) tuple(b *strings.Builder, rel *RelationDef, raw []byte, s
 			if val, ok, err := c.toast.value(catalog.ToastRelOID(c.Rel.RelOid), ptr); err != nil {
 				return 0, nil, err
 			} else if ok {
-				text, err := toastValueText(&col, val)
+				text, err := toastValueText(&col, val, t.snap.RegOut)
 				return pgoColText, text, err
 			}
 		}

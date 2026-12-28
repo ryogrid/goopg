@@ -397,7 +397,11 @@ func hasArrayType(e Expr) bool {
 // checkArrayList is checkArrayOperator for an array compared with the members of a
 // list or by ANY and ALL.
 func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) error {
-	if !hasArrayType(l) && !(x.Quantified && hasCertainType(l) && !slices.ContainsFunc(list, func(e Expr) bool { return !hasCertainType(e) })) {
+	if !hasArrayType(l) && !x.Quantified && !x.AllOp {
+		if comparesAsCommonType(cat, x, l, list) {
+			return nil
+		}
+	} else if !hasArrayType(l) && !(x.Quantified && hasCertainType(l) && !slices.ContainsFunc(list, func(e Expr) bool { return !hasCertainType(e) })) {
 		return nil
 	}
 	op := parser.OperatorName{Name: "="}
@@ -427,6 +431,66 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 		}
 	}
 	return nil
+}
+
+// comparesAsCommonType reports that `l IN (list)` needs no look for an operator of each
+// item (transformAExprIn), or that the types are not known.
+func comparesAsCommonType(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) bool {
+	if _, row := l.(*RowExpr); row || cat == nil || x.AnyOp != 0 || isUntypedLiteral(l) || allModelled(append([]Expr{l}, list...)) {
+		return true
+	}
+	c := parsefunc.NewCatalog(cat)
+	common := []uint32{typeOrZero(c, l)}
+	if common[0] == 0 || common[0] == parsefunc.RecordOID {
+		return true
+	}
+	constants := 0
+	for _, e := range list {
+		t := typeOrZero(c, e)
+		if t == 0 || t == parsefunc.RecordOID {
+			return true
+		}
+		if !exprContainsColumnRef(e) {
+			common = append(common, t)
+			constants++
+		}
+	}
+	if constants < len(list) || constants < 2 {
+		return false
+	}
+	t := c.SelectCommonType(common)
+	return t != 0 && c.VerifyCommonType(t, common)
+}
+
+// allModelled reports that selectCommonType knows the types of the expressions, or that
+// they are all the same.
+func allModelled(es []Expr) bool {
+	var first catalog.Type
+	same, modelled := true, true
+	for _, e := range es {
+		if e == nil || isUnknownTypedArg(e) || isOpenParam(e) {
+			continue
+		}
+		t := exprType(e)
+		if first.Name == "" {
+			first = t
+		}
+		same = same && t.Name == first.Name && t.IsArray == first.IsArray
+		if modelled {
+			_, _, ok := commonTypeCategory(commonTypeCanonical(t.Name))
+			modelled = ok && !t.IsArray
+		}
+		if !same && !modelled {
+			return false
+		}
+	}
+	return true
+}
+
+// isOpenParam reports a parameter whose type its use will tell (deduceNode).
+func isOpenParam(e Expr) bool {
+	p, ok := e.(*ParamRef)
+	return ok && (p.Type.Name == "" || p.Type.Name == UnknownTypeName)
 }
 
 // hasCertainType is isConditionLeaf, or a cast or a string.

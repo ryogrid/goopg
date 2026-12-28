@@ -1,0 +1,130 @@
+create table t (a int, b int, c text); create index i on t (b, a); create unique index j on t (c, b); create statistics st on a, b from t; create table p (a int, b int) partition by range (b, a); create function tf() returns trigger language plpgsql as 'begin return new; end'; create trigger tr before update of a, c on t for each row execute function tf();
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+CREATE STATISTICS
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+select indkey, indclass, indoption, indkey[0], indkey[1], indkey::int2[], array_lower(indkey, 1), array_length(indkey, 1), pg_typeof(indkey), pg_typeof(indclass), pg_typeof(indclass[0]) from pg_index where indrelid = 't'::regclass order by indexrelid;
+ indkey | indclass  | indoption | indkey | indkey |   indkey    | array_lower | array_length | pg_typeof  | pg_typeof | pg_typeof 
+--------+-----------+-----------+--------+--------+-------------+-------------+--------------+------------+-----------+-----------
+ 2 1    | 1978 1978 | 0 0       |      2 |      1 | [0:1]={2,1} |           0 |            2 | int2vector | oidvector | oid
+ 3 2    | 3126 1978 | 0 0       |      3 |      2 | [0:1]={3,2} |           0 |            2 | int2vector | oidvector | oid
+(2 rows)
+
+select partattrs, partclass, partcollation, partattrs[1], partattrs::int2[] from pg_partitioned_table where partrelid = 'p'::regclass; select tgattr, tgattr::int2[], tgattr[0] from pg_trigger where tgname = 'tr';
+ partattrs | partclass | partcollation | partattrs |  partattrs  
+-----------+-----------+---------------+-----------+-------------
+ 2 1       | 1978 1978 | 0 0           |         1 | [0:1]={2,1}
+(1 row)
+
+ tgattr |   tgattr    | tgattr 
+--------+-------------+--------
+ 1 3    | [0:1]={1,3} |      1
+(1 row)
+
+select a.attname from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any (i.indkey) where indrelid = 't'::regclass order by 1; select unnest(indkey) from pg_index where indexrelid = 'i'::regclass; select generate_subscripts(indkey, 1) from pg_index where indexrelid = 'i'::regclass; select indexrelid::regclass from pg_index where indkey = '2 1' and indrelid = 't'::regclass; select indkey::text, indclass::text, array_to_string(indkey, ',') from pg_index where indexrelid = 'i'::regclass; select 2 = any (indkey), 1 = all (indkey::int2[]), indkey[0:0], string_to_array(indkey::text, ' ') from pg_index where indexrelid = 'i'::regclass; select format_type(atttypid, atttypmod), attname from pg_attribute where attrelid in ('pg_index'::regclass, 'pg_trigger'::regclass, 'pg_partitioned_table'::regclass, 'pg_statistic_ext'::regclass) and attname ~ 'key|class$|coll|option$|attr' order by 2; create view iv as select indkey, indclass from pg_index; \d iv
+ attname 
+---------
+ a
+ b
+ b
+ c
+(4 rows)
+
+ unnest 
+--------
+      2
+      1
+(2 rows)
+
+ generate_subscripts 
+---------------------
+                   0
+                   1
+(2 rows)
+
+ indexrelid 
+------------
+ i
+(1 row)
+
+ indkey | indclass  | array_to_string 
+--------+-----------+-----------------
+ 2 1    | 1978 1978 | 2,1
+(1 row)
+
+ ?column? | ?column? | indkey | string_to_array 
+----------+----------+--------+-----------------
+ t        | f        | {2}    | {2,1}
+(1 row)
+
+ format_type |    attname    
+-------------+---------------
+ oidvector   | indclass
+ oidvector   | indcollation
+ int2vector  | indkey
+ smallint    | indnkeyatts
+ int2vector  | indoption
+ int2vector  | partattrs
+ oidvector   | partclass
+ oidvector   | partcollation
+ int2vector  | stxkeys
+ int2vector  | tgattr
+(10 rows)
+
+CREATE VIEW
+                    View "public.iv"
+  Column  |    Type    | Collation | Nullable | Default 
+----------+------------+-----------+----------+---------
+ indkey   | int2vector |           |          | 
+ indclass | oidvector  |           |          | 
+
+select ix.indexrelid::regclass, k.n, a.attname from pg_index ix, unnest(ix.indkey) with ordinality k(attnum, n) join pg_attribute a on a.attnum = k.attnum where a.attrelid = ix.indrelid and ix.indrelid = 't'::regclass order by 1, 2;
+ indexrelid | n | attname 
+------------+---+---------
+ i          | 1 | b
+ i          | 2 | a
+ j          | 1 | c
+ j          | 2 | b
+(4 rows)
+
+select conkey, pg_typeof(conkey) from pg_constraint where conrelid = 't'::regclass; prepare q as select indkey from pg_index where indkey = $1; execute q('2 1'); select max(indkey::text) from pg_index where indrelid = 't'::regclass; select indkey, count(*) from pg_index where indrelid = 't'::regclass group by indkey order by indkey; select array_agg(indkey::text order by indkey::text) from pg_index where indrelid = 't'::regclass; select row(indkey, indclass) from pg_index where indexrelid = 'i'::regclass; select (indkey::int2[])[0:0] || 7::int2 from pg_index where indexrelid = 'i'::regclass;
+ conkey | pg_typeof 
+--------+-----------
+(0 rows)
+
+PREPARE
+ indkey 
+--------
+ 2 1
+ 2 1
+(2 rows)
+
+ max 
+-----
+ 3 2
+(1 row)
+
+ indkey | count 
+--------+-------
+ 2 1    |     1
+ 3 2    |     1
+(2 rows)
+
+   array_agg   
+---------------
+ {"2 1","3 2"}
+(1 row)
+
+         row         
+---------------------
+ ("2 1","1978 1978")
+(1 row)
+
+ ?column? 
+----------
+ {2,7}
+(1 row)
+

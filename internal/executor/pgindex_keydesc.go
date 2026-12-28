@@ -291,10 +291,10 @@ func describeIndexKeys(im *catalog.InMemory, idx *catalog.Index) (desc *nbtree.P
 	if idx == nil {
 		return nil, false, fmt.Errorf("btree key descriptor: nil index")
 	}
-	hasEnum := indexHasEnumKey(im, idx)
+	hasUser := indexHasUserKey(im, idx)
 	inPGOrder = true
 	// The entries of a hash index are in a btree.
-	if idx.Method != "" && !strings.EqualFold(idx.Method, "btree") && !(hasEnum && strings.EqualFold(idx.Method, "hash")) {
+	if idx.Method != "" && !strings.EqualFold(idx.Method, "btree") && !(hasUser && strings.EqualFold(idx.Method, "hash")) {
 		return nil, false, fmt.Errorf("btree key descriptor: index %q uses access method %q, not btree", idx.Name, idx.Method)
 	}
 	if idx.Table == nil {
@@ -326,29 +326,36 @@ func describeIndexKeys(im *catalog.InMemory, idx *catalog.Index) (desc *nbtree.P
 		// operator class, with no registry mapping it to a comparator, so an
 		// explicit one cannot be honoured — and honouring the type default
 		// instead would silently mis-order e.g. text_pattern_ops.
-		if col.Type.Class == catalog.ClassEnum {
-			a := enumKeyAttr(im, idx, col, i)
-			if im != nil && a.Compare == nil {
+		if col.Type.Class != 0 {
+			if im == nil {
 				return nil, false, unresolvedType(col.Type.Name)
 			}
-			attrs = append(attrs, a)
+			compare, same := imageComparator(im, col, idx.Table.DBOid)
+			a := keyAttr(idx, i, colTypeDescriptor(col.Type), compare)
+			if col.Type.Class == catalog.ClassEnum && !col.Type.IsArray {
+				if et := im.EnumOfColumn(col, idx.Table.DBOid); et != nil {
+					a.Rank = im.NewEnumComparator(et.OID).Rank
+				}
+			}
+			attrs, inPGOrder = append(attrs, a), inPGOrder && same
 			continue
 		}
-		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" && !hasEnum {
+		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" && !hasUser {
 			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q uses operator class %q", idx.Name, name, idx.ColOpClasses[i])
 		}
-		if i < len(idx.ColCollations) && !pgIndexCollationOrderable(idx.ColCollations[i]) && !hasEnum {
+		if i < len(idx.ColCollations) && !pgIndexCollationOrderable(idx.ColCollations[i]) && !hasUser {
 			return nil, false, fmt.Errorf("btree key descriptor: index %q key %q uses collation %q, which does not order bytewise", idx.Name, name, idx.ColCollations[i])
 		}
 		typOID, ok := pgIndexKeyTypeOID(col)
-		if hasEnum {
+		if hasUser {
 			known := ok && pgIndexComparatorForOID(typOID) != nil
 			if !known || i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" ||
 				i < len(idx.ColCollations) && !pgIndexCollationOrderable(idx.ColCollations[i]) {
 				inPGOrder = false
 			}
 			if !known {
-				attrs = append(attrs, byteFormatKeyAttr(im, idx, col, i))
+				compare := byteFormatComparator(im, col, idx.Table.DBOid)
+				attrs = append(attrs, keyAttr(idx, i, colTypeDescriptor(col.Type), compare))
 				continue
 			}
 		}

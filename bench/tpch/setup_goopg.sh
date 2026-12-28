@@ -54,7 +54,7 @@ fi
 if [[ ! -s "${PGDATA}/PG_VERSION" ]]; then
     mkdir -p "${PGDATA}"
     echo "Running goopg init under ${PGDATA}"
-    "${GOOPG_BIN}" init -D "${PGDATA}"
+    "${GOOPG_BIN}" init --locale=C -D "${PGDATA}"
 
     # postgresql.conf knobs sized for SF=1 TPC-H.
     # shared_buffers=2GiB: arena fits in Go heap under GC control

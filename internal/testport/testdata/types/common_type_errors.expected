@@ -1,0 +1,262 @@
+-- Types without a common type in COALESCE, CASE, GREATEST, ARRAY, VALUES and IN.
+create type ea as enum ('x'); create type eb as enum ('x','y'); create domain di as int; create table ti (a int, t text, d date, e ea, u uuid, i inet, di di, n name, v varchar(5), b bool, ip int4range);insert into ti values (1,'x','2020-01-01','x','11111111-1111-1111-1111-111111111111','1.1.1.1',1,'x','x',true,'[1,2)');
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 1
+select 1 from ti where e in ('x'::eb); select 2 from ti where e in ('x'::eb, 'y'::eb); select 3 from ti where e not in ('x'::eb, 'y'); select 4 from ti where e in ('x', 'x'::ea); select 5 from ti where a in ('1'::text, '2'::text); select 6 from ti where t in (1,2); select 7 from ti where d in (1, 2);
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 1 from ti where e in ('x'::eb);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 2 from ti where e in ('x'::eb, 'y'::eb);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea <> eb
+LINE 1: select 3 from ti where e not in ('x'::eb, 'y');
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? 
+----------
+        4
+(1 row)
+
+ERROR:  operator does not exist: integer = text
+LINE 1: select 5 from ti where a in ('1'::text, '2'::text);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: text = integer
+LINE 1: select 6 from ti where t in (1,2);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: date = integer
+LINE 1: select 7 from ti where d in (1, 2);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 8 from ti where u in (i, i); select 9 from ti where u in ('1.1.1.1'::inet, '1.1.1.2'); select 10 from ti where di in (1, 2.5); select 11 from ti where n in ('x'::text, v); select 12 from ti where t in (n, 'x'::varchar); select 13 from ti where b in (1, 2); select 14 from ti where ip in ('x'::text, '[1,2)'); select 15 from ti where d in ('2020-01-01'::timestamp, '2020-01-01'::timestamptz);
+ERROR:  operator does not exist: uuid = inet
+LINE 1: select 8 from ti where u in (i, i);
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: uuid = inet
+LINE 1: select 9 from ti where u in ('1.1.1.1'::inet, '1.1.1.2');
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? 
+----------
+       10
+(1 row)
+
+ ?column? 
+----------
+       11
+(1 row)
+
+ ?column? 
+----------
+       12
+(1 row)
+
+ERROR:  operator does not exist: boolean = integer
+LINE 1: select 13 from ti where b in (1, 2);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: int4range = text
+LINE 1: select 14 from ti where ip in ('x'::text, '[1,2)');
+                                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? 
+----------
+       15
+(1 row)
+
+select 16 from ti where d in ('2020-01-01'::timestamp, '2020-01-01'); select 17 from ti where e in (e, 'x'::eb); select 18 from ti where e = any (array['x'::eb]); select 19 from ti where a in (1, 2.5, 3::int8); select 20 from ti where e in (t); select 21 from ti where t in (e); select 22 from ti where e in (null::eb); select 23 from ti where u in (a, i); select 24 from ti where a in (a, t); select 25 from ti where a in (1, 'x'::text);
+ ?column? 
+----------
+       16
+(1 row)
+
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 17 from ti where e in (e, 'x'::eb);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 18 from ti where e = any (array['x'::eb]);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? 
+----------
+       19
+(1 row)
+
+ERROR:  operator does not exist: ea = text
+LINE 1: select 20 from ti where e in (t);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: text = ea
+LINE 1: select 21 from ti where t in (e);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 22 from ti where e in (null::eb);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: uuid = integer
+LINE 1: select 23 from ti where u in (a, i);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer = text
+LINE 1: select 24 from ti where a in (a, t);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer = text
+LINE 1: select 25 from ti where a in (1, 'x'::text);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 26 from ti where e between 'x'::eb and 'y'::eb; select 27 from ti where nullif(e, 'x'::eb) is null; select 28 from ti where e is distinct from 'x'::eb;  select 30 from ti where (e, a) = ('x'::eb, 1); select 31 from ti where (e, a) in (('x'::eb, 1));select 32 from ti where e in (select 'x'::eb); select 33 from ti where e = 'x'::eb; select 34 from ti group by u, a having u in ('1.1.1.1'::inet, '1.1.1.2');
+ERROR:  operator does not exist: ea >= eb
+LINE 1: select 26 from ti where e between 'x'::eb and 'y'::eb;
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 27 from ti where nullif(e, 'x'::eb) is null;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 28 from ti where e is distinct from 'x'::eb;
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 30 from ti where (e, a) = ('x'::eb, 1);
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 31 from ti where (e, a) in (('x'::eb, 1));
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 32 from ti where e in (select 'x'::eb);
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: ea = eb
+LINE 1: select 33 from ti where e = 'x'::eb;
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: uuid = inet
+LINE 1: select 34 from ti group by u, a having u in ('1.1.1.1'::inet...
+                                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select coalesce(e, 'x'::eb) from ti; select case when true then e else 'x'::eb end from ti; select greatest(u, i) from ti; select array[u, i] from ti; select coalesce('{a}'::text[], '{1}'::int[]); select coalesce('{1}'::int8[], '{1}'::int[]); select coalesce(ip, int8range(1,2)) from ti; select e from ti union select 'x'::eb; values ('x'::ea), ('x'::eb); select coalesce(u, null, i) from ti; select coalesce(null, u, 'z') from ti; select coalesce(i, '1.1.1.0/24'::cidr), coalesce('1.1.1.0/24'::cidr, i), pg_typeof(coalesce('1.1.1.0/24'::cidr, i)) from ti; select coalesce(ti, 1) from ti; select coalesce(row(1,2), ti) from ti; select coalesce('{a}'::varchar[], '{b}'::text[]), pg_typeof(coalesce('{a}'::varchar[], '{b}'::text[])); select coalesce(e, t) from ti; select coalesce(b, 1) from ti; select case a when 1 then u else i end from ti; select coalesce('a'::name, 'b'::text), pg_typeof(coalesce('a'::name, 'b'::text)); select least('1'::money, 1), 1; select coalesce('1'::json, '1'::jsonb); select coalesce('b'::bit(1), 'b'::varbit) ; select coalesce(1::oid, 2), pg_typeof(coalesce(1::oid, 2)), pg_typeof(coalesce(2, 1::oid)); select coalesce('pg_class'::regclass, 1::oid), pg_typeof(coalesce(1::oid, 'pg_class'::regclass));
+ERROR:  COALESCE could not convert type eb to ea
+LINE 1: select coalesce(e, 'x'::eb) from ti;
+                           ^
+ERROR:  CASE/WHEN could not convert type ea to eb
+LINE 1: select case when true then e else 'x'::eb end from ti;
+                                   ^
+ERROR:  GREATEST types uuid and inet cannot be matched
+LINE 1: select greatest(u, i) from ti;
+                           ^
+ERROR:  ARRAY types uuid and inet cannot be matched
+LINE 1: select array[u, i] from ti;
+                        ^
+ERROR:  COALESCE could not convert type integer[] to text[]
+LINE 1: select coalesce('{a}'::text[], '{1}'::int[]);
+                                       ^
+ coalesce 
+----------
+ {1}
+(1 row)
+
+ERROR:  COALESCE could not convert type int8range to int4range
+LINE 1: select coalesce(ip, int8range(1,2)) from ti;
+                            ^
+ERROR:  UNION could not convert type eb to ea
+LINE 1: select e from ti union select 'x'::eb;
+                                      ^
+ERROR:  VALUES could not convert type eb to ea
+LINE 1: values ('x'::ea), ('x'::eb);
+                           ^
+ERROR:  COALESCE types uuid and inet cannot be matched
+LINE 1: select coalesce(u, null, i) from ti;
+                                 ^
+ERROR:  invalid input syntax for type uuid: "z"
+LINE 1: select coalesce(null, u, 'z') from ti;
+                                 ^
+ coalesce |  coalesce  | pg_typeof 
+----------+------------+-----------
+ 1.1.1.1  | 1.1.1.0/24 | inet
+(1 row)
+
+ERROR:  COALESCE types ti and integer cannot be matched
+LINE 1: select coalesce(ti, 1) from ti;
+                            ^
+ERROR:  COALESCE types record and ti cannot be matched
+LINE 1: select coalesce(row(1,2), ti) from ti;
+                                  ^
+ coalesce |      pg_typeof      
+----------+---------------------
+ {a}      | character varying[]
+(1 row)
+
+ERROR:  COALESCE types ea and text cannot be matched
+LINE 1: select coalesce(e, t) from ti;
+                           ^
+ERROR:  COALESCE types boolean and integer cannot be matched
+LINE 1: select coalesce(b, 1) from ti;
+                           ^
+ERROR:  CASE types inet and uuid cannot be matched
+LINE 1: select case a when 1 then u else i end from ti;
+                                  ^
+ coalesce | pg_typeof 
+----------+-----------
+ a        | name
+(1 row)
+
+ERROR:  LEAST could not convert type integer to money
+LINE 1: select least('1'::money, 1), 1;
+                                 ^
+ERROR:  COALESCE could not convert type jsonb to json
+LINE 1: select coalesce('1'::json, '1'::jsonb);
+                                   ^
+ coalesce 
+----------
+ 0
+(1 row)
+
+ coalesce | pg_typeof | pg_typeof 
+----------+-----------+-----------
+        1 | oid       | oid
+(1 row)
+
+ coalesce | pg_typeof 
+----------+-----------
+ pg_class | oid
+(1 row)
+
+drop table ti; drop type ea, eb; drop domain di;
+DROP TABLE
+DROP TYPE
+DROP DOMAIN
+create type ea as enum ('x'); create type eb as enum ('x','y'); create table ti (a int, e ea); insert into ti values (1,'x');
+CREATE TYPE
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+select case when true then e else 'x'::eb end from ti; select case when a = 1 then e else 'x'::eb end from ti; select case when false then e else 'x'::eb end from ti; select case when a > 0 then e when a = 1 then 'x'::eb end from ti;
+ERROR:  CASE/WHEN could not convert type ea to eb
+LINE 1: select case when true then e else 'x'::eb end from ti;
+                                   ^
+ERROR:  CASE/WHEN could not convert type ea to eb
+LINE 1: select case when a = 1 then e else 'x'::eb end from ti;
+                                    ^
+ERROR:  CASE/WHEN could not convert type ea to eb
+LINE 1: select case when false then e else 'x'::eb end from ti;
+                                    ^
+ERROR:  CASE/WHEN could not convert type eb to ea
+LINE 1: select case when a > 0 then e when a = 1 then 'x'::eb end fr...
+                                                      ^
+drop table ti; drop type ea, eb;
+DROP TABLE
+DROP TYPE

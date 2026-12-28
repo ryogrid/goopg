@@ -360,7 +360,7 @@ func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *C
 		return btree
 	}
 	ctx := &Context{Catalog: im}
-	if _, ok := compositeKeyFields(ctx, col.Type.Name); ok {
+	if _, ok := compositeKeyFields(ctx, col.Type); ok {
 		return btree
 	}
 	if _, ok := enumInputType(ctx, col.Type.Name); ok {

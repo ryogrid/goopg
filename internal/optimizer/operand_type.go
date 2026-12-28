@@ -167,6 +167,19 @@ func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
 	return l, r
 }
 
+// FloatOperands returns the operands of a calculation of a floating-point number and
+// another type of number with the casts of coerceArithmeticOperands. ok is false for others.
+func FloatOperands(op parser.OpCode, l, r Expr) (_, _ Expr, ok bool) {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
+		if mixedOperandType(scalarTypeName(l), scalarTypeName(r)) == "float8" {
+			l, r = coerceArithmeticOperands(op, l, r)
+			return l, r, true
+		}
+	}
+	return l, r, false
+}
+
 // subtractedAs is the type of timestamp_mi or timestamptz_mi for operands of two of
 // the types date, timestamp and timestamptz: no operator takes them as they are.
 func subtractedAs(op parser.OpCode, lt, rt string) string {

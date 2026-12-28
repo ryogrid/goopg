@@ -21,28 +21,181 @@ import (
 // expression_index_tuple_keys capability use it; elsewhere expression indexes
 // keep the blob format.
 
-// pgIndexExprKey resolves idx's key attribute i when it is an expression:
-// a synthetic column typed by the expression's result, and the expression
-// resolved against idx.Table. ok is false when the capability is off, the
-// attribute is a plain column, or the expression cannot be resolved or typed.
-func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr, bool) {
-	if !catalog.ExpressionIndexTupleKeys() || idx == nil || idx.Table == nil ||
-		i >= len(idx.Columns) || idx.Columns[i] != "" ||
-		i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
-		return nil, nil, false
+// indexExprs is what the expressions of an index resolve to in one version of the
+// catalog. It is never changed, and neither are the expressions.
+type indexExprs struct {
+	version uint64
+	table   *catalog.Table
+	keys    map[*parser.Expr]indexExprKey
+
+	predicate    parser.Expr
+	admits       optimizer.Expr
+	predicateErr error
+}
+
+type indexExprKey struct {
+	expr optimizer.Expr
+	err  error
+	typ  catalog.Type    // no name if it is not known
+	col  *catalog.Column // see indexKeyColumn, nil without typ
+}
+
+// indexExprsOf resolves the expressions of idx over idx.Table, once for each version
+// of the catalog. Without a catalog that of the index's owner is asked, which does
+// not see what the session has not committed yet: then the last answer holds.
+func indexExprsOf(im *catalog.InMemory, idx *catalog.Index) *indexExprs {
+	rc := idx.Relcache
+	if rc == nil {
+		return resolveIndexExprs(im, idx)
 	}
-	e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
-	if err != nil || e == nil {
-		return nil, nil, false
+	kept, _ := rc.Exprs.Load().(*indexExprs)
+	if kept != nil && !kept.holds(idx) {
+		kept = nil
 	}
-	t, ok := optimizer.ExprResultType(e)
-	if !ok || t.Name == "" {
-		return nil, nil, false
+	session := im != nil
+	if !session {
+		im = idx.Owner()
 	}
+	// Read before the catalog, see InMemory.Version.
+	version := uint64(0)
 	if im != nil {
-		t.Class = im.TypeClass(t, idx.Table.DBOid)
+		version = im.Version()
 	}
-	return &catalog.Column{Type: t, Ordinal: -1}, e, true
+	if kept != nil && kept.version == version {
+		return kept
+	}
+	x := resolveIndexExprs(im, idx)
+	if !session && kept != nil {
+		for e, k := range kept.keys {
+			if k.typ.Name != "" && x.keys[e].typ.Name == "" {
+				return kept
+			}
+		}
+	}
+	x.version = version
+	rc.Exprs.Store(x)
+	return x
+}
+
+// holds reports whether x was made for the expressions that idx has now. A copy of
+// an index can have fewer of its columns (shiftIndexKeys).
+func (x *indexExprs) holds(idx *catalog.Index) bool {
+	if x.table != idx.Table || x.predicate != optimizer.IndexPredicateExpr(idx) {
+		return false
+	}
+	for _, e := range idx.ColExprs {
+		if _, ok := x.keys[e]; e != nil && !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveIndexExprs(im *catalog.InMemory, idx *catalog.Index) *indexExprs {
+	cat := storedExprCatalog(im, idx.Table)
+	x := &indexExprs{table: idx.Table, keys: map[*parser.Expr]indexExprKey{}, predicate: optimizer.IndexPredicateExpr(idx)}
+	for _, e := range idx.ColExprs {
+		if e == nil {
+			continue
+		}
+		var k indexExprKey
+		if k.expr, k.err = optimizer.ResolveIndexPredicate(cat, *e, idx.Table); k.err != nil {
+			k.expr = nil
+		} else if k.expr != nil {
+			if t, ok := optimizer.ExprResultType(k.expr); ok {
+				col := indexKeyColumn(im, t, idx.Table.DBOid)
+				if im != nil {
+					t.Class = im.TypeClass(t, idx.Table.DBOid)
+				}
+				if k.typ = t; t.Name != "" {
+					k.col = &col
+				}
+			}
+		}
+		x.keys[e] = k
+	}
+	if x.predicate != nil {
+		x.admits, x.predicateErr = optimizer.ResolveIndexPredicate(cat, x.predicate, idx.Table)
+	}
+	return x
+}
+
+// indexKeyExpr is the expression of key i of idx over the columns of idx.Table, nil
+// if there is none or it cannot be resolved.
+func indexKeyExpr(im *catalog.InMemory, idx *catalog.Index, i int) (optimizer.Expr, catalog.Type) {
+	if idx == nil || idx.Table == nil || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+		return nil, catalog.Type{}
+	}
+	k := indexExprsOf(im, idx).keys[idx.ColExprs[i]]
+	return k.expr, k.typ
+}
+
+// pgIndexExprKey is idx's key attribute i when it is an expression: a synthetic
+// column typed by the expression's result, and the expression over idx.Table. ok is
+// false when the capability is off, the attribute is a plain column, or the
+// expression cannot be resolved or typed.
+func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr, bool) {
+	if !catalog.ExpressionIndexTupleKeys() || idx == nil || i >= len(idx.Columns) || idx.Columns[i] != "" {
+		return nil, nil, false
+	}
+	if idx.Table == nil || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+		return nil, nil, false
+	}
+	k := indexExprsOf(im, idx).keys[idx.ColExprs[i]]
+	return k.col, k.expr, k.col != nil
+}
+
+// indexKeyColumn is a column of an index for an expression of type t. It has the type
+// in the form of a table's column: a domain is its base type and DeclaredTypeName.
+func indexKeyColumn(im *catalog.InMemory, t catalog.Type, dbOid uint32) catalog.Column {
+	c := catalog.Column{Type: t.SplitArray(), Ordinal: -1}
+	if im == nil {
+		return c
+	}
+	if d, ok := im.LookupDomain(c.Type.Name, catalog.NamespaceDBOid(dbOid)); ok && !isBuiltinTypeName(c.Type.Name) {
+		if base, ok := im.DomainBaseType(c.Type.Name, catalog.NamespaceDBOid(dbOid)); ok {
+			c.Type, c.DeclaredTypeName = domainColumnType(c.Type, base), im.DomainReference(d)
+		}
+	}
+	c.Type.Class = im.TypeClass(c.Type, dbOid)
+	return c
+}
+
+// storedExprCatalog is the catalog for an expression that belongs to tbl, whose names
+// were resolved when it was stored: nobody's rights are checked. nil without im.
+func storedExprCatalog(im *catalog.InMemory, tbl *catalog.Table) catalog.Catalog {
+	if im == nil {
+		return nil
+	}
+	return &catalog.SearchPathCatalog{Catalog: im, DBOid: catalog.NamespaceDBOid(tbl.DBOid), Resolved: true,
+		GetSchemas: func() []string { return []string{"public"} }}
+}
+
+// indexBuildExprs is what a build of idx over tbl evaluates: the expressions among the
+// keys, parallel to idx.Columns, nil if there are none, and the predicate.
+func indexBuildExprs(im *catalog.InMemory, idx *catalog.Index, tbl *catalog.Table) (keys []optimizer.Expr, predicate optimizer.Expr, err error) {
+	if indexHasExprKey(idx) {
+		keys = make([]optimizer.Expr, len(idx.Columns))
+		own := *idx
+		if own.Table != tbl {
+			own.Table, own.Relcache = tbl, nil
+		}
+		x := indexExprsOf(im, &own)
+		for i, name := range idx.Columns {
+			if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+				continue
+			}
+			k := x.keys[idx.ColExprs[i]]
+			if k.err != nil {
+				return nil, nil, k.err
+			}
+			keys[i] = k.expr
+		}
+	}
+	if idx.HasPredicate {
+		predicate, err = indexPredicate(im, idx, tbl)
+	}
+	return keys, predicate, err
 }
 
 // indexHasExprKey reports whether any key attribute of idx is an expression.
@@ -65,7 +218,16 @@ func indexHasExprKey(idx *catalog.Index) bool {
 // and keepNull is off — the projection's "no entry" answer. An error raised
 // by a key expression is returned, as FormIndexDatum's ereport aborts the
 // INSERT/UPDATE in PG; swallowing it would leave the row out of the index.
-func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalog.Column, row Row, keepNull bool) ([]*catalog.Column, []Datum, bool, error) {
+//
+// known, if it is not nil, has the values of the expressions by their number, or
+// gets them if it is empty: FormIndexDatum runs once for the unique check and the
+// entry.
+func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalog.Column, row Row, keepNull bool, known *[]Datum) ([]*catalog.Column, []Datum, bool, error) {
+	have := known != nil && len(*known) == len(idx.Columns)
+	if known != nil && !have {
+		*known = make([]Datum, len(idx.Columns))
+	}
+	noEntry := false // but the other expressions are evaluated
 	keyCols := make([]*catalog.Column, 0, len(idx.Columns))
 	vals := make([]Datum, 0, len(idx.Columns))
 	for i, name := range idx.Columns {
@@ -73,7 +235,8 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 			one := &catalog.Index{Columns: []string{name}}
 			kc, kv, ok := indexRowKeyValuesOpt(one, cols, row, keepNull, ctx.Catalog)
 			if !ok || len(kc) != 1 {
-				return nil, nil, false, nil
+				noEntry = true
+				continue
 			}
 			keyCols = append(keyCols, kc[0])
 			vals = append(vals, kv[0])
@@ -81,17 +244,30 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 		}
 		col, e, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
 		if !ok {
-			return nil, nil, false, nil
-		}
-		v, err := evalExpr(e, row, ctx)
-		if err != nil {
+			var err error
+			if idx.Table != nil && i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
+				err = indexExprsOf(ctx.inMemory(), idx).keys[idx.ColExprs[i]].err
+			}
 			return nil, nil, false, err
 		}
-		if v.IsNull() && !keepNull {
-			return nil, nil, false, nil
+		var v Datum
+		if have {
+			v = (*known)[i]
+		} else {
+			var err error
+			if v, err = evalExpr(e, row, ctx); err != nil {
+				return nil, nil, false, err
+			}
+			if known != nil {
+				(*known)[i] = v
+			}
 		}
+		noEntry = noEntry || v.IsNull() && !keepNull
 		keyCols = append(keyCols, col)
 		vals = append(vals, v)
+	}
+	if noEntry {
+		return nil, nil, false, nil
 	}
 	return keyCols, vals, true, nil
 }
@@ -105,15 +281,15 @@ func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullT
 	if k >= len(idx.ColExprs) || idx.ColExprs[k] == nil || idx.Table == nil {
 		return name, nullText
 	}
-	e, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[k], idx.Table)
-	if err != nil || e == nil {
+	e, t := indexKeyExpr(ctx.inMemory(), idx, k)
+	if e == nil || t.Name == "" {
 		return name, nullText
 	}
-	t, ok := optimizer.ExprResultType(e)
-	if !ok {
-		return name, nullText
+	var err error
+	v, known := checkedExprValue(ctx, row, idx, k)
+	if !known {
+		v, err = evalExpr(e, row, ctx)
 	}
-	v, err := evalExpr(e, row, ctx)
 	if err != nil || v.IsNull() {
 		return name, nullText
 	}
@@ -156,9 +332,9 @@ type IndexExprKey struct {
 // the expression keys' SQL joined by ", ") back into its expressions, typed
 // over tbl, so restart can restore an expression index's keys instead of
 // dropping them. M0148-0001c3a8.
-func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error) {
+func ParseIndexExprsText(im *catalog.InMemory, text string, tbl *catalog.Table) ([]IndexExprKey, error) {
 	if strings.HasPrefix(text, "({") {
-		return storedIndexKeys(text, tbl)
+		return storedIndexKeys(im, text, tbl)
 	}
 	stmts, err := parser.Parse("SELECT " + text)
 	if err != nil {
@@ -173,7 +349,7 @@ func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error
 	}
 	out := make([]IndexExprKey, 0, len(sel.Targets))
 	for _, t := range sel.Targets {
-		out = append(out, indexExprKeyOf(t.Expr, tbl))
+		out = append(out, indexExprKeyOf(im, t.Expr, tbl))
 	}
 	return out, nil
 }

@@ -1,7 +1,9 @@
 package testport
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
@@ -32,7 +34,18 @@ func TestStandbyDatabaseTablespace(t *testing.T) {
 			t.Helper()
 			waitForReplayOf(t, primary, standby)
 			for _, n := range []*tapnode.Node{primary, standby} {
-				if got := n.SafePSQL("moved", "SELECT a FROM t"); got != a {
+				got, stderr, rc := n.PSQLExit("moved", "SELECT a FROM t")
+				// movedb logs the drop of the old directory after its commit, and
+				// the replay of the drop ends the sessions of the database, with
+				// a PostgreSQL primary too.
+				for i := 0; i < 20 && n == standby && strings.Contains(stderr, "conflict with recovery"); i++ {
+					time.Sleep(50 * time.Millisecond)
+					got, stderr, rc = n.PSQLExit("moved", "SELECT a FROM t")
+				}
+				if rc != 0 {
+					t.Fatalf("%s: %s: %s", step, n.Name(), stderr)
+				}
+				if got != a {
 					t.Errorf("%s: %s reads %q, want %q", step, n.Name(), got, a)
 				}
 				q := "SELECT spcname, datconnlimit FROM pg_database d JOIN pg_tablespace s ON s.oid = dattablespace WHERE datname = 'moved'"

@@ -251,7 +251,11 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 // current node scans, its columns with the prefix of indexCondColumnPrefix.
 func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
-	if _, e, ok := pgIndexExprKey(nil, idx, i); ok {
+	if _, e, ok := pgIndexExprKey(reg.inMemory(), idx, i); ok {
+		// A function of it that the query inlines is inlined here too.
+		if own := optimizer.InlinedIndexExpr(reg.stored, idx, i); own != nil {
+			e = own
+		}
 		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
 		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
 			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}
@@ -282,7 +286,7 @@ func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string)
 // explainIdent is quote_identifier. A name that is the text of an expression,
 // as goopg gives to some computed columns, is left alone.
 func explainIdent(name string) string {
-	if name == "" || strings.ContainsAny(name, "(?*") {
+	if name == "" || strings.ContainsAny(name, "(?*") && !strings.HasPrefix(name, "*SELECT* ") {
 		return name
 	}
 	return pgQuoteIdent(name)

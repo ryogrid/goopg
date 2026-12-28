@@ -52,6 +52,8 @@ type SchemaColumn struct {
 	// its output and whole-row dedup (distinctOp) excludes them from the
 	// dedup key. M0143-0009.
 	Resjunk bool
+	// Domain is set if the column is of a domain or an array of one; Type is the base type.
+	Domain catalog.DomainOIDs
 	// OrigTable / OrigCol are the target's origin when it is a plain
 	// reference to a column of a table, view or other relation: PG's
 	// resorigtbl / resorigcol (markTargetListOrigins, parse_target.c), sent in
@@ -1042,6 +1044,8 @@ type FuncCall struct {
 	// Types its types in this call if it is polymorphic.
 	RoutineOID uint32
 	ResultOID  uint32
+	// Volatile is the provolatile of that function, 0 if it returns a set.
+	Volatile byte
 	Types      *RoutineTypes
 	// Record are the fields of the record that a function with OUT parameters returns.
 	Record *catalog.RecordFields
@@ -2408,6 +2412,7 @@ type WindowFunc struct {
 	// AggregateCall.
 	UserAgg       *catalog.UserAggregate
 	ExplicitArray bool
+	domain        catalog.DomainOIDs // of the result
 }
 
 func (w WindowFunc) Pos() int { return w.pos }
@@ -2766,7 +2771,7 @@ func (n *SubqueryScan) Pos() int       { return n.pos }
 // subquery RTE (`Subquery Scan on "*SELECT* n"`, M0146-0093). A Var above the
 // Append deparses at this scan with its alias (ruleutils.c get_variable), not
 // through it into the member's own relations.
-func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil }
+func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil || n.loneMember }
 func (n *SubqueryScan) Output() Schema { return n.schema }
 
 // CTEDMLPrefix runs Body, the plan of a statement, and the data-modifying CTEs
@@ -4307,11 +4312,18 @@ func (n *SetOp) Output() Schema {
 func withCommonTypmods(l, r Schema) Schema {
 	out := l
 	for i := range min(len(l), len(r)) {
-		if len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args) {
+		sameArgs := len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args)
+		if sameArgs && (l[i].Domain.Type == 0 || l[i].Domain == r[i].Domain) {
 			continue
 		}
 		if &out[0] == &l[0] {
 			out = slices.Clone(l)
+		}
+		if l[i].Domain != r[i].Domain {
+			out[i].Domain = catalog.DomainOIDs{} // select_common_type: the base type
+		}
+		if sameArgs {
+			continue
 		}
 		out[i].Type.Args = nil
 		if n := out[i].Type.Name; n == "char" || n == "character" {

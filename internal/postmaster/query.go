@@ -100,6 +100,10 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// gate stays: it is the one that covers each statement of a multi-statement
 	// message, which this single-statement gate deliberately does not touch.
 	if connTx != nil && connTx.IsFailed() && !allowedInAbortedBlock(upper) {
+		// Raw parsing comes first in exec_simple_query, so a syntax error is one here too.
+		if _, err := parser.Parse(trimmed); err != nil && s.cfg.hasStorage() {
+			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
+		}
 		return s.writeQueryError(w, "25P02", abortedBlockMessage)
 	}
 

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // From a user-defined type's pg_type OID back to its name, as CREATE DOMAIN and
@@ -52,10 +53,22 @@ func UserTypeByOID(im *catalog.InMemory, oid uint32) (name string, isArray bool,
 func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
 	name, isArray, kind := UserTypeByOID(im, baseOID)
 	if kind == 0 {
-		return
+		row, ok := im.RowTypeName(baseOID)
+		if !ok {
+			stored, found := im.StoredRowType(baseOID)
+			if row = stored.Type; !found {
+				return
+			}
+		}
+		name, isArray, kind, d.Base.RowTypeOID = row.Name, row.IsArray, catalog.ClassComposite, row.RowTypeOID
 	}
 	d.BaseOID, d.BaseIsEnum, d.StorageTypType = baseOID, false, 0
 	d.Base.Name = name
+	if kind == catalog.ClassEnum {
+		d.Base.Class = kind
+	} else if _, ok := im.RowTypeName(baseOID); ok {
+		d.Base.Class = catalog.ClassComposite
+	}
 	switch {
 	case isArray:
 		if elem, ok := im.LookupDomainByArrayOID(baseOID); ok {
@@ -68,6 +81,7 @@ func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
 	case kind == 'd':
 		if base, ok := im.LookupDomainByOID(baseOID); ok {
 			d.Base.Name = im.DomainReference(base)
+			d.Base.Class = base.Base.Class
 			d.BaseIsEnum, d.StorageTypType = base.BaseIsEnum, base.StorageTypType
 			if d.StorageOID = base.StorageOID; d.StorageOID == 0 {
 				if d.StorageOID = base.BaseOID; d.StorageOID == 0 {
@@ -94,13 +108,21 @@ func domainStorage(d *catalog.Domain) (oid uint32, attrs userTypeAttrs, typcateg
 	case d.BaseIsEnum:
 		return oid, enumTypeAttrs, 'E'
 	case d.StorageTypType == 'A':
-		return oid, userTypeAttrs{TypLen: -1, TypAlign: 'i', TypStorage: 'x'}, 'A'
+		align := byte('i')
+		if catalog.PhysicalTypeAlignName(d.Base.SplitArray()) == 8 {
+			align = 'd'
+		}
+		return oid, userTypeAttrs{TypLen: -1, TypAlign: align, TypStorage: 'x'}, 'A'
 	case d.StorageTypType == 'c':
 		return oid, userTypeAttrs{TypLen: -1, TypAlign: 'd', TypStorage: 'x'}, 'C'
 	case d.StorageTypType != 0:
 		return oid, userTypeAttrs{TypLen: -1, TypAlign: 'i', TypStorage: 'x'}, 'R'
 	}
-	return oid, userTypeAttrsForOID(oid), pgTypeCategoryForOID(oid)
+	typcategory = 'U'
+	if t := parsefunc.NewCatalog(nil).Type(oid); t != nil {
+		typcategory = t.Category
+	}
+	return oid, userTypeAttrsForOID(oid), typcategory
 }
 
 // DomainColumnType is the storage type of a column declared over domain d, the

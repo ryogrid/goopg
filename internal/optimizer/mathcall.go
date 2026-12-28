@@ -186,12 +186,12 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		fc.ResultType = multirangeElement(cat, exprType(fc.Args[0])).Name
 	}
 	if call.Proc == 0 && call.Operator == parser.OpUnknown && call.CastFrom == "" {
-		if t := exprType(fc).Name; t == UnknownTypeName && !parsefunc.IsPolymorphic(fn.Result) {
-			fc.ResultType = c.GoopgTypeName(fn.Result)
+		if t := exprType(fc).Name; t == UnknownTypeName {
+			fc.ResultType = resultTypeName(c, fn, given)
 		}
 		return coerceBuiltinArgs(fc, fn, c, given, cat)
 	}
-	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		actual := make([]uint32, len(given))
 		for i, g := range given {
 			actual[i] = g.Type
@@ -287,18 +287,18 @@ var operatorFunctionsByName = map[string]bool{
 	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true,
 }
 
+const tsvectorOID, tsqueryOID = 3614, 3615
+
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
-	if len(args) != len(fn.Declared) {
-		return parser.OpUnknown
-	}
-	// array_eq and the other functions that compare two arrays
-	arrays := len(args) == 2 && fn.Declared[0] == parsefunc.AnyArrayOID && fn.Declared[1] == parsefunc.AnyArrayOID && strings.HasPrefix(fn.Name, "array")
-	if !arrays && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if len(args) != len(fn.Declared) || len(args) == 0 {
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)
+	if fn.Declared[0] == tsvectorOID || fn.Declared[0] == tsqueryOID {
+		return parser.OpUnknown // the operator is the call
+	}
 	if len(args) == 1 {
 		return map[string]parser.OpCode{"-": parser.OpUnaryNeg, "+": parser.OpUnaryPos, "~": parser.OpBitNot}[name]
 	}
@@ -329,4 +329,29 @@ func startsAndEnds(fc *FuncCall, cat catalog.Catalog) error {
 func checkExtract(e *ExtractExpr, cat catalog.Catalog) error {
 	field := &StringConst{Value: e.Field, Type: catalog.Type{Name: UnknownTypeName}}
 	return checkBuiltinCall(&FuncCall{pos: e.pos, Args: []Expr{field, e.Source}}, parser.ObjectName{Schema: "pg_catalog", Name: "extract"}, false, cat)
+}
+
+// resultTypeName is the type that a call of fn has for these arguments, "" if they
+// do not decide a polymorphic one.
+func resultTypeName(c *parsefunc.Catalog, fn *parsefunc.Function, given []parsefunc.Arg) string {
+	if !parsefunc.IsPolymorphic(fn.Result) {
+		return c.GoopgTypeName(fn.Result)
+	}
+	if len(given) != len(fn.Declared) {
+		return ""
+	}
+	actual := make([]uint32, len(given))
+	for i, g := range given {
+		actual[i] = g.Type
+	}
+	own := *fn
+	own.Declared = slices.Clone(fn.Declared)
+	if c.Enforce(&own, actual) != nil {
+		return ""
+	}
+	name := c.GoopgTypeName(own.Result)
+	if strings.HasSuffix(name, "]") {
+		return "" // see arrayCallResultType
+	}
+	return name
 }

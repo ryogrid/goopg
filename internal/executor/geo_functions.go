@@ -6,7 +6,8 @@ import (
 )
 
 // The functions of geo_ops.c that compare two geometric values, measure one or combine
-// two paths or boxes. Those that search intersections and closest points are missing.
+// two paths or boxes. geo_closest.go has
+// those that search intersections and closest points.
 
 func fpLt(a, b float64) bool { return a+geoEpsilon < b }
 func fpLe(a, b float64) bool { return a <= b+geoEpsilon }

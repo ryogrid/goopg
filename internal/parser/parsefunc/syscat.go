@@ -342,7 +342,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(e.OID, e.Name, c.schemaName(e.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
+		if r.Base != nil { // CREATE TYPE (input = ...)
 			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
 		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
@@ -415,7 +415,7 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 		return slices.ContainsFunc(t.Columns, func(col catalog.Column) bool { return col.Name == name })
 	}
 	if t, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		return slices.ContainsFunc(t.Fields, func(f catalog.CompositeField) bool { return f.Name == name })
+		return slices.ContainsFunc(t.Visible(), func(f catalog.CompositeField) bool { return f.Name == name })
 	}
 	return true
 }
@@ -1035,20 +1035,35 @@ func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
 	return out
 }
 
-// BuiltinArrayResult is for the built-in functions of a name with nargs arguments, if
-// all return the same array type: its element type, or poly if that is polymorphic.
-// args tells which arguments then decide it.
-func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []bool) {
-	var found *ProcInfo
+// commonOverload is one of the built-in functions of a name that take nargs arguments, if
+// all return the same type.
+func commonOverload(name string, nargs int) (found *ProcInfo) {
 	for _, p := range builtins().procByName[name] {
 		if p.Kind == 'p' || p.RetSet || p.Variadic != 0 || nargs > len(p.ArgTypes) || nargs < len(p.ArgTypes)-p.Defaults {
 			continue
 		}
 		if found != nil && p.RetType != found.RetType {
-			return 0, false, nil
+			return nil
 		}
 		found = p
 	}
+	return found
+}
+
+// BuiltinResult is the type that all built-in functions of a name with nargs arguments
+// return, or 0.
+func BuiltinResult(name string, nargs int) uint32 {
+	if p := commonOverload(name, nargs); p != nil && !IsPolymorphic(p.RetType) {
+		return p.RetType
+	}
+	return 0
+}
+
+// BuiltinArrayResult is for the built-in functions of a name with nargs arguments, if
+// all return the same array type: its element type, or poly if that is polymorphic.
+// args tells which arguments then decide it.
+func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []bool) {
+	found := commonOverload(name, nargs)
 	if found == nil {
 		return 0, false, nil
 	}
@@ -1245,4 +1260,22 @@ func (c *Catalog) BtreeOpclass(name string, typeOID uint32) (uint32, error) {
 		return 0, &Error{Code: "42804", Message: `operator class "` + name + `" does not accept data type ` + c.FormatTypeBE(typeOID)}
 	}
 	return oid, nil
+}
+
+// TypeFunction is the typoutput ("out") or typsend ("send") of a built-in type that has
+// functions of its own, or 0.
+func TypeFunction(oid uint32, kind string) uint32 {
+	b := builtins()
+	t := b.types[oid]
+	if t == nil {
+		return 0
+	}
+	for _, name := range []string{t.Name + kind, t.Name + "_" + kind} {
+		for _, p := range b.procByName[name] {
+			if len(p.ArgTypes) == 1 && p.ArgTypes[0] == oid {
+				return p.OID
+			}
+		}
+	}
+	return 0
 }

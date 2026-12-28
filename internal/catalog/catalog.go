@@ -403,7 +403,7 @@ type Type struct {
 	// DU-002 slice 62.
 	IsArray bool
 	// Class says of a stored column how the values of a user's type, or the
-	// elements of an array of it, are stored: ClassEnum, or 0 for a built-in type
+	// elements of an array of it, are stored: ClassEnum and the others there, or 0 for most built-in types
 	// and for one that is stored as its text. A domain has the class of its base
 	// type. It is known where a column gets its type, and so a tuple can be
 	// walked without the type.
@@ -488,6 +488,9 @@ type Column struct {
 	// Used for DROP DOMAIN dependency tracking. Empty when the type was not a domain.
 	// M0097-0023.
 	DeclaredTypeName string
+	// Domain is what DeclaredTypeName says of a stored column for the output column
+	// of a query. Only the planner sets it.
+	Domain DomainOIDs `json:"-"`
 	// Storage is the column storage type: "plain", "main", "external", "extended".
 	// Empty means the default for the column's type.
 	Storage string
@@ -2589,6 +2592,7 @@ type MCVEntry struct {
 
 // Index is one index relation in the catalog.
 type Index struct {
+	owner   *InMemory // the catalog that has it, see Owner
 	Schema  string
 	Name    string
 	Table   *Table
@@ -2641,6 +2645,10 @@ type Index struct {
 	// StoredExprs and StoredPredicate are pg_index.indexprs and indpred as a
 	// PostgreSQL server wrote them (Column.StoredExpr).
 	StoredExprs, StoredPredicate string
+
+	// Relcache is shared by all copies of the index. nil in one that no catalog made.
+	Relcache *IndexRelcache `json:"-"`
+
 	// KeyRelation is the index as a relation of its key columns, with what ANALYZE
 	// found in the expressions among them (compute_index_stats): Columns are
 	// parallel to those of the index, and so are Stats.Columns. nil without such
@@ -3180,6 +3188,8 @@ type catalogCommon struct {
 
 	storedRowTypes   map[uint32]StoredRowType // see SetStoredRowTypes
 	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
+	databaseLocales  atomic.Pointer[func(uint32) (DatabaseLocale, bool)]
+	localeOfDatabase sync.Map // of the OID in pg_database to DatabaseLocale
 	tempLeftovers    []TempLeftover // see TakeTempLeftovers
 	indexHold        indexHold
 
@@ -3436,10 +3446,6 @@ type inMemoryState struct {
 	// by compositeKey (folds in dbOid, mirrors enumTypes/domains). M0122-0007 4e
 	// follow-up.
 	compositeTypeNames map[string]bool
-	// compositeTypeFields stores the ordered field list for composite types so
-	// that PL/pgSQL can perform field access and assignment. M0097-composite.
-	// Keyed by compositeKey. M0122-0007 4e follow-up.
-	compositeTypeFields map[string][]CompositeField
 	// compositeTypes holds OID-bearing metadata for composite types created via
 	// CREATE TYPE ... AS (...), so a pg_type heap row (typtype='c') can be
 	// synthesized for pg_dump / catalog parity. DU-002 slice 242. Keyed by
@@ -4127,6 +4133,12 @@ type CompositeField struct {
 	Name      string // lower-case field name
 	ColType   string // column type string (e.g. "bigint", "text")
 	Collation string // per-field COLLATE name (e.g. "C"); empty = type default
+
+	// Dropped marks an attribute that ALTER TYPE removed. It keeps its number, as stored
+	// values have it; Len and Align are what is left of its type.
+	Dropped bool
+	Len     int16
+	Align   byte
 }
 
 // BaseType is what pg_type has of a type made by CREATE TYPE name (...). A
@@ -4160,13 +4172,13 @@ type CompositeType struct {
 	OID      uint32           // pg_type.oid of the composite type
 	ArrayOID uint32           // OID of the auto-generated `_name` array type
 	RelOID   uint32           // pg_class.oid of the implicit relation (relkind='c')
-	Fields   []CompositeField // ordered field list
+	Attrs    []CompositeField // all attributes by number, with the dropped ones; see Visible
 	// Owner is the typowner role OID, settable via `ALTER TYPE ... OWNER TO`.
 	// 0 means "unset, defaults to the bootstrap superuser" — see
 	// OwnerOrDefault. M0122-0005 (m0097-0017 follow-up).
 	Owner uint32
 	// DBOid is the database this composite type was CREATE TYPE'd under,
-	// folded into the c.compositeTypes/compositeTypeNames/compositeTypeFields
+	// folded into the c.compositeTypes/compositeTypeNames
 	// registry keys via compositeKey so two databases may each register a
 	// same-named composite type without colliding. Mirrors EnumType.DBOid/
 	// Domain.DBOid. M0122-0007 4e follow-up.
@@ -4175,6 +4187,20 @@ type CompositeType struct {
 	// type was created in, mirroring UserCollation.NamespaceOID. M0119-0006
 	// (deferral ledger row 1355).
 	NamespaceOID uint32
+}
+
+// Visible lists the attributes that are not dropped.
+func (ct *CompositeType) Visible() []CompositeField {
+	if !slices.ContainsFunc(ct.Attrs, func(f CompositeField) bool { return f.Dropped }) {
+		return ct.Attrs
+	}
+	out := make([]CompositeField, 0, len(ct.Attrs))
+	for _, f := range ct.Attrs {
+		if !f.Dropped {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // EffectiveNamespace is the type's schema, public where none was recorded.
@@ -4795,8 +4821,8 @@ func enumKey(dbOid uint32, name string) string {
 	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + name
 }
 
-// compositeKey builds the c.compositeTypes/compositeTypeNames/
-// compositeTypeFields registry key, folding dbOid into the case-insensitive
+// compositeKey builds the c.compositeTypes/compositeTypeNames
+// registry key, folding dbOid into the case-insensitive
 // name so two distinct databases may each register a same-named composite
 // type without colliding. Mirrors domainKey/enumKey. M0122-0007 4e follow-up.
 func compositeKey(dbOid uint32, name string) string {
@@ -4845,7 +4871,6 @@ func NewInMemory() *InMemory {
 		enumTypes:              make(map[string]*EnumType),
 		domains:                make(map[string]*Domain),
 		compositeTypeNames:     make(map[string]bool),
-		compositeTypeFields:    make(map[string][]CompositeField),
 		compositeTypes:         make(map[string]*CompositeType),
 		rangeTypes:             make(map[string]*RangeType),
 		opClassHashFuncs:       make(map[string]string),
@@ -7837,6 +7862,7 @@ func (c *InMemory) RegisterIndexDuringRecoveryForDB(
 		// insert, which the metadata assertions alone all passed.
 		DBOid: dbOid,
 	}
+	idx.setOwner(c)
 	c.ns(dbOid).indexes[k] = idx
 	if c.ns(dbOid).byTable[tbl.OID] == nil {
 		c.ns(dbOid).byTable[tbl.OID] = map[string]*Index{}
@@ -8781,32 +8807,11 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			}
 		}
 		indkey := strings.Join(keyParts, " ")
-		// indclass: one opclass OID per key column, via the shared
-		// resolver (also used by buildUserPGIndexRow's heap-row twin —
-		// internal/executor/pg18_user_catalog_rows.go — so the live and
-		// heap-persisted renderings never diverge).
-		opclassMethodOID := AccessMethodOIDByName(idx.Method)
-		if opclassMethodOID == 0 {
-			opclassMethodOID = btreeAccessMethodOID
+		var classes, collations []uint32
+		if IndexKeyClasses != nil {
+			classes, collations = IndexKeyClasses(c, idx)
 		}
-		classOIDs := make([]string, len(idx.Columns))
-		for i, col := range idx.Columns {
-			var explicit string
-			var typ Type
-			if i < len(idx.ColOpClasses) {
-				explicit = idx.ColOpClasses[i]
-			}
-			if col != "" {
-				for _, tc := range idx.Table.Columns {
-					if tc.Name == col {
-						typ = tc.Type
-						break
-					}
-				}
-			}
-			classOIDs[i] = fmt.Sprintf("%d", c.ResolveIndexColumnOpclassOID(explicit, typ, opclassMethodOID))
-		}
-		indclass := strings.Join(classOIDs, " ")
+		indclass, indcollation := oidVectorText(classes), oidVectorText(collations)
 		boolStr := func(b bool) string {
 			if b {
 				return "t"
@@ -8815,19 +8820,6 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 		}
 		natts := len(idx.Columns) + len(idx.IncludeColumns)
 		nkeyatts := len(idx.Columns)
-		// indcollation: per-key-column explicit COLLATE OID via the shared
-		// resolver (0 = not collatable / no explicit collation given; see
-		// ResolveIndexColumnCollationOID's doc comment for why this is also
-		// shared with buildUserPGIndexRow's heap-row twin).
-		collationParts := make([]string, nkeyatts)
-		for i := range collationParts {
-			var explicit string
-			if i < len(idx.ColCollations) {
-				explicit = idx.ColCollations[i]
-			}
-			collationParts[i] = fmt.Sprintf("%d", c.ResolveIndexColumnCollationOID(explicit))
-		}
-		indcollation := strings.Join(collationParts, " ")
 		// indoption: per-key ASC/DESC + NULLS FIRST/LAST bitmask, mirroring
 		// upstream's INDOPTION_DESC (0x1) / INDOPTION_NULLS_FIRST (0x2).
 		indoptionParts := make([]string, nkeyatts)
@@ -9434,7 +9426,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			"f",                          // 15: relisshared
 			"p",                          // 16: relpersistence
 			"c",                          // 17: relkind (composite type)
-			strconv.Itoa(len(ct.Fields)), // 18: relnatts
+			strconv.Itoa(len(ct.Attrs)),  // 18: relnatts
 			"0",                          // 19: relchecks
 			"f",                          // 20: relhasrules
 			"f",                          // 21: relhastriggers
@@ -10290,6 +10282,12 @@ func (c *InMemory) registerSystemTables() {
 					frozenXID, minMXID = (*read)(uint32(db))
 				}
 			}
+			locale, datlocale := DefaultLocale, VirtualNull
+			if db, err := strconv.ParseUint(oid, 10, 32); err == nil {
+				if locale, _ = c.DatabaseLocale(uint32(db)); locale.Locale != "" {
+					datlocale = locale.Locale
+				}
+			}
 			out = append(out, []string{
 				oid, // oid: conventional database OID (M0097-0021)
 				n,
@@ -10305,10 +10303,10 @@ func (c *InMemory) registerSystemTables() {
 				strconv.FormatUint(uint64(frozenXID), 10), // datfrozenxid
 				strconv.FormatUint(uint64(minMXID), 10),   // datminmxid
 				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
-				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
-				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
-				"c",            // datlocprovider: 'c' = libc (bootstrap default provider)
-				VirtualNull,    // datlocale: NULL under the libc provider
+				locale.Collate, // datcollate
+				locale.Ctype,   // datctype
+				string(locale.Provider), // datlocprovider
+				datlocale,      // datlocale: NULL under the libc provider
 				VirtualNull,    // daticurules: NULL (no ICU rules)
 				VirtualNull,    // datcollversion: NULL (recomputed on restore, mirrors pg_collation)
 				datacl,         // datacl: GRANT/REVOKE … ON DATABASE … projection (M0119-0004-ACLHEAP)
@@ -11752,10 +11750,10 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "indisready", Type: Type{Name: "bool"}, Ordinal: 12},
 			{Name: "indislive", Type: Type{Name: "bool"}, Ordinal: 13},
 			{Name: "indisreplident", Type: Type{Name: "bool"}, Ordinal: 14},
-			{Name: "indkey", Type: Type{Name: "int2[]"}, Ordinal: 15},
-			{Name: "indcollation", Type: Type{Name: "oid[]"}, Ordinal: 16},
-			{Name: "indclass", Type: Type{Name: "oid[]"}, Ordinal: 17},
-			{Name: "indoption", Type: Type{Name: "int2[]"}, Ordinal: 18},
+			{Name: "indkey", Type: Type{Name: "int2vector"}, Ordinal: 15},
+			{Name: "indcollation", Type: Type{Name: "oidvector"}, Ordinal: 16},
+			{Name: "indclass", Type: Type{Name: "oidvector"}, Ordinal: 17},
+			{Name: "indoption", Type: Type{Name: "int2vector"}, Ordinal: 18},
 			{Name: "indexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 19},
 			{Name: "indpred", Type: Type{Name: "pg_node_tree"}, Ordinal: 20},
 			{Name: "indcoloptions", Type: Type{Name: "int2[]"}, Ordinal: 21},
@@ -11779,7 +11777,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "stxnamespace", Type: Type{Name: "oid"}, Ordinal: 3},
 			{Name: "stxowner", Type: Type{Name: "oid"}, Ordinal: 4},
 			{Name: "stxstattarget", Type: Type{Name: "int4"}, Ordinal: 5},
-			{Name: "stxkeys", Type: Type{Name: "int2[]"}, Ordinal: 6},
+			{Name: "stxkeys", Type: Type{Name: "int2vector"}, Ordinal: 6},
 			{Name: "stxexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 7},
 			// PG's stxkind is "char"[] (pg_statistic_ext.h), as the
 			// executor's PGStatisticExtColumnsPG18 and pg_attribute already
@@ -12931,9 +12929,9 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "partstrat", Type: Type{Name: "char"}, Ordinal: 1},
 			{Name: "partnatts", Type: Type{Name: "int2"}, Ordinal: 2},
 			{Name: "partdefid", Type: Type{Name: "oid"}, Ordinal: 3},
-			{Name: "partattrs", Type: Type{Name: "int2[]"}, Ordinal: 4},
-			{Name: "partclass", Type: Type{Name: "oid[]"}, Ordinal: 5},
-			{Name: "partcollation", Type: Type{Name: "oid[]"}, Ordinal: 6},
+			{Name: "partattrs", Type: Type{Name: "int2vector"}, Ordinal: 4},
+			{Name: "partclass", Type: Type{Name: "oidvector"}, Ordinal: 5},
+			{Name: "partcollation", Type: Type{Name: "oidvector"}, Ordinal: 6},
 			{Name: "partexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 7},
 		},
 		OID: 3350,
@@ -12993,7 +12991,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "tgdeferrable", Type: Type{Name: "bool"}, Ordinal: 11},
 			{Name: "tginitdeferred", Type: Type{Name: "bool"}, Ordinal: 12},
 			{Name: "tgnargs", Type: Type{Name: "int2"}, Ordinal: 13},
-			{Name: "tgattr", Type: Type{Name: "int2[]"}, Ordinal: 14},
+			{Name: "tgattr", Type: Type{Name: "int2vector"}, Ordinal: 14},
 			{Name: "tgargs", Type: Type{Name: "bytea"}, Ordinal: 15},
 			{Name: "tgqual", Type: Type{Name: "pg_node_tree"}, Ordinal: 16},
 			{Name: "tgoldtable", Type: Type{Name: "name"}, Ordinal: 17},
@@ -14142,6 +14140,17 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 	return t, nil
 }
 
+// Owner is the catalog in which idx is registered. The functions and types in the
+// expressions of the index are found there. nil for one that is not registered.
+func (idx *Index) Owner() *InMemory {
+	if idx == nil {
+		return nil
+	}
+	return idx.owner
+}
+
+func (idx *Index) setOwner(c *InMemory) { idx.owner, idx.Relcache = c, &IndexRelcache{} }
+
 // CreateIndex installs a new index in the catalog. Returns an error
 // when an index with the same name already exists.
 func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []string, unique bool, method string, primary bool, dbOid ...uint32) (*Index, error) {
@@ -14168,6 +14177,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 	}
 	c.nextOID++
 	c.noteIndex(ns, k, table.OID)
+	idx.setOwner(c)
 	ns.indexes[k] = idx
 	if ns.byTable[table.OID] == nil {
 		ns.byTable[table.OID] = map[string]*Index{}
@@ -14345,6 +14355,7 @@ func (c *InMemory) RestoreIndex(idx *Index, dbOid ...uint32) {
 	k := key(parser.ObjectName{Schema: idx.Schema, Name: idx.Name})
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	c.noteIndex(ns, k, idx.Table.OID)
+	idx.setOwner(c)
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}
@@ -22339,33 +22350,12 @@ func (c *InMemory) AllEnums() []*EnumType {
 	return out
 }
 
-// ClassEnum is the Class of a type of enum.
-const ClassEnum = 'e'
-
-// TypeClass is the Class of a column of type t in a database.
-func (c *InMemory) TypeClass(t Type, dbOid uint32) byte {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.typeClassLocked(&t, dbOid)
-}
-
-func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
-	if c.enumOfTypeLocked(t, dbOid) != nil {
-		return ClassEnum
-	}
-	return 0
-}
-
 func (c *InMemory) enumOfTypeLocked(t *Type, dbOid uint32) *EnumType {
 	if t.RowTypeOID != 0 || t.Name == "text" || TypeNameToOID(t.Name) != OIDText {
 		return nil
 	}
-	dbs := []uint32{dbOid}
-	if NamespaceDBOid(dbOid) == DefaultDBOid { // one database, by two numbers
-		dbs = []uint32{DefaultDBOid, PostgresDBOid}
-	}
-	for i := range dbs {
-		if et := c.enumOfNameLocked(t.Name, dbs[i:i+1]); et != nil {
+	for _, db := range sameDatabase(dbOid) {
+		if et := c.enumOfNameLocked(t.Name, []uint32{db}); et != nil {
 			return et
 		}
 	}
@@ -22467,11 +22457,9 @@ func (c *InMemory) RenameCompositeType(oldName, newName string, dbOid ...uint32)
 	}
 	delete(c.compositeTypes, ok)
 	delete(c.compositeTypeNames, ok)
-	delete(c.compositeTypeFields, ok)
 	ct.Name = newName
 	c.compositeTypes[nk] = ct
 	c.compositeTypeNames[nk] = true
-	c.compositeTypeFields[nk] = ct.Fields
 	return nil
 }
 
@@ -22593,7 +22581,6 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 	defer c.mu.Unlock()
 	k, owner := c.newTypeKey(compositeKey(oid, name), nsOID)
 	c.compositeTypeNames[k] = true
-	c.compositeTypeFields[k] = fields
 	// Allocate three OIDs (the type itself, its auto-generated `_name` array
 	// type, then the implicit pg_class relation of relkind='c' that carries the
 	// field columns) once per type, mirroring RegisterEnum so re-registration
@@ -22606,7 +22593,7 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 		c.nextOID += 3
 		c.compositeTypes[k] = ct
 	}
-	ct.Fields = fields
+	ct.Attrs = fields
 	return ct
 }
 
@@ -22620,7 +22607,6 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 		if ct.DBOid == dbOid && ct.TempOwner == "" {
 			delete(c.compositeTypes, k)
 			delete(c.compositeTypeNames, k)
-			delete(c.compositeTypeFields, k)
 		}
 	}
 	for _, ct := range cts {
@@ -22628,7 +22614,6 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 		k := compositeKey(dbOid, ct.Name)
 		c.compositeTypes[k] = ct
 		c.compositeTypeNames[k] = true
-		c.compositeTypeFields[k] = ct.Fields
 		c.advanceNextOIDLocked(ct.OID)
 		c.advanceNextOIDLocked(ct.ArrayOID)
 		c.advanceNextOIDLocked(ct.RelOID)
@@ -23046,7 +23031,7 @@ func (c *InMemory) ResolveIndexColumnOpclassOID(explicitName string, t Type, met
 // defaultColumnOpclass is the class of an index column of type t without an
 // explicit one, or 0.
 func defaultColumnOpclass(t Type, methodOID uint32) uint32 {
-	const enumHashOps, arrayHashOps = 10070, 10001
+	const enumHashOps, arrayHashOps, recordHashOps = 10070, 10001, 10035
 	hash := methodOID == AccessMethodOIDByName("hash")
 	switch {
 	case t.IsArray && hash:
@@ -23057,6 +23042,14 @@ func defaultColumnOpclass(t Type, methodOID uint32) uint32 {
 		return enumHashOps
 	case t.Class == ClassEnum:
 		return builtinColumnOpclassOIDs["enum_ops"]
+	case t.Class == ClassComposite && hash:
+		return recordHashOps
+	case t.Class == ClassComposite:
+		return builtinColumnOpclassOIDs["record_ops"]
+	case IsMultirangeClass(t.Class):
+		return map[uint32]uint32{403: 10080, 405: 10081, 783: 10082}[methodOID] // multirange_ops
+	case IsRangeClass(t.Class):
+		return map[uint32]uint32{403: 10076, 405: 10077, 783: 10078, 4000: 10079}[methodOID] // range_ops
 	}
 	name, _ := defaultColumnOpclassNameForType(t.Name)
 	return builtinColumnOpclassOIDs[name]
@@ -23374,9 +23367,14 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	dbOid = c.databaseOr(dbOid)
+	rt := c.rangeOfMultirangeLocked(name, dbOid)
+	return rt, rt != nil
+}
+
+func (c *InMemory) rangeOfMultirangeLocked(name string, dbOid []uint32) *RangeType {
 	name, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok {
-		return nil, false
+		return nil
 	}
 	var temp *RangeType
 	for _, rt := range c.rangeTypes {
@@ -23385,12 +23383,12 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 		}
 		if rt.MultirangeName == name && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
 			if rt.TempOwner == "" {
-				return rt, true
+				return rt
 			}
 			temp = rt
 		}
 	}
-	return temp, temp != nil
+	return temp
 }
 
 // LookupRangeTypeByOID finds a user-defined range type by its pg_type OID,
@@ -23537,7 +23535,7 @@ func (c *InMemory) DropRangeTypeDuringRecovery(name string) {
 func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []CompositeField {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if len(c.compositeTypes) == 0 && len(c.compositeTypeFields) == 0 {
+	if len(c.compositeTypes) == 0 {
 		return nil
 	}
 	dbOid = c.databaseOr(dbOid)
@@ -23547,13 +23545,16 @@ func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []Com
 	}
 	name = bare
 	if len(dbOid) > 0 {
-		return c.compositeTypeFields[sessionTypeKey(c, c.compositeTypeFields, compositeKey(dbOid[0], name))]
+		if ct := c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid[0], name))]; ct != nil {
+			return ct.Visible()
+		}
+		return nil
 	}
 	// No dbOid supplied: fall back to the dbOid-agnostic composite lookup so
 	// existing callers keep working unchanged. Mirrors LookupCompositeType's
 	// identical fallback. M0122-0007 4e follow-up.
 	if ct := c.lookupCompositeTypeByNameLocked(name); ct != nil {
-		return ct.Fields
+		return ct.Visible()
 	}
 	return nil
 }
@@ -23583,7 +23584,6 @@ func (c *InMemory) DropCompositeType(name string, dbOid ...uint32) error {
 		return fmt.Errorf("type %q does not exist", name)
 	}
 	delete(c.compositeTypeNames, k)
-	delete(c.compositeTypeFields, k)
 	delete(c.compositeTypes, k)
 	return nil
 }
@@ -23793,6 +23793,16 @@ func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 		return d, true
 	}
 	return nil, false
+}
+
+// DomainOIDs is a type that is a domain, or that is an array of the domain Elem.
+type DomainOIDs struct{ Type, Elem uint32 }
+
+// HasDomains reports whether there is any domain.
+func (c *InMemory) HasDomains() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.domains) > 0
 }
 
 // AllDomains returns a snapshot slice of every registered domain. Used by
@@ -24551,7 +24561,7 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		ct = c.compositeTypeLocked(base, nil)
 	}
 	if ct != nil {
-		for _, f := range ct.Fields {
+		for _, f := range ct.Visible() {
 			if c.typeUsesDomainLocked(f.ColType, domainKeyLower, dbOid, visited, depth+1) {
 				return true
 			}
@@ -25186,6 +25196,7 @@ func (c *InMemory) RegisterClonedIndex(idx *Index, dbOid uint32) error {
 	}
 	idx.DBOid = dbOid
 	c.noteIndex(ns, k, idx.Table.OID)
+	idx.setOwner(c)
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}

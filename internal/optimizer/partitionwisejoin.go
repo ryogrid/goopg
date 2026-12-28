@@ -448,7 +448,7 @@ func (s *searchCtx) someIndexCovers(rel *RelOptInfo, tbl *catalog.Table) bool {
 	}
 	needed := s.neededColumnsOfRel(rel, tbl)
 	return needed != nil && slices.ContainsFunc(plannerIndexes(s.cat, tbl), func(idx *catalog.Index) bool {
-		_, ok := indexCoversColumns(s.cat, idx, needed)
+		_, ok := indexCoversColumns(idx, needed)
 		return ok && !idx.HasPredicate
 	})
 }

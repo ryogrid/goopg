@@ -229,8 +229,8 @@ func TestAlignLivePGGolden(t *testing.T) {
 }
 
 // TestAlignToastAmidShorts pins the TOAST-pointer interplay: a pointer
-// blob (0x01 first byte — never a short header) still aligns to 4 even
-// when surrounded by packed shorts, and round-trips as a pointer.
+// blob (0x01 first byte — never a short header) follows a packed short without
+// padding, as in fill_val, and round-trips as a pointer.
 func TestAlignToastAmidShorts(t *testing.T) {
 	cols := []catalog.Column{
 		{Name: "a", Type: catalog.Type{Name: "int2"}},
@@ -244,12 +244,12 @@ func TestAlignToastAmidShorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeRowPG: %v", err)
 	}
-	// int2[0:2], short 'hi' packed[2:5], pad[5:8], 13B pointer[8:21],
-	// short 'yo' packed[21:24].
-	if len(body) != 24 {
-		t.Fatalf("body len = %d, want 24:\n%x", len(body), body)
+	// int2[0:2], short 'hi' packed[2:5], 13B pointer[5:18],
+	// short 'yo' packed[18:21].
+	if len(body) != 21 {
+		t.Fatalf("body len = %d, want 21:\n%x", len(body), body)
 	}
-	if body[2] != 0x07 || body[8] != 0x01 {
+	if body[2] != 0x07 || body[5] != 0x01 {
 		t.Fatalf("placement wrong:\n%x", body)
 	}
 	dst := make(Row, len(cols))

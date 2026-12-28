@@ -49,6 +49,18 @@ insert into pa values (1,1),(1,1),(1,11),(1,11);`
 		`begin; merge into a1 using (values (1), (2)) s(i) on i = k and exists (select 1 from a1 z where z.k = a1.k and z.ctid < a1.ctid) when matched then delete; select ctid, * from a1; rollback;`,
 		`begin; merge into a1 using (values (1), (2)) s(i) on i = k when matched and 1 in (select z.k from a1 z where z.ctid < a1.ctid) then update set v = (select count(*) from b1 where ctid <= a1.ctid); select * from a1; rollback;`,
 		`merge into a1 using (values (1)) s(i) on i = k when matched and a1.ctid = '(0,1)' then delete;`,
+		// What a Tid Scan does not test itself is a filter.
+		`select * from a1 where ctid = '(0,1)' and k = 2;`,
+		`select * from a1 where ctid = '(0,1)' and ctid = '(0,2)';`,
+		`select * from a1 where ctid in ('(0,1)', '(0,4)') and k = 2;`,
+		`select * from a1 where (ctid = '(0,1)' or ctid = '(0,4)') and k = 2 and v = 1;`,
+		`select * from pa where ctid = '(0,1)' and v > 10;`,
+		`select * from b1 left join a1 on a1.ctid = b1.ctid and k = 2;`,
+		`select x, (select k from a1 where ctid = b1.ctid and k = x + 1) from b1;`,
+		`begin; update a1 set v = 8 where ctid = '(0,1)' and k = 2; delete from a1 where ctid = '(0,2)' and k = 2; select * from a1; rollback;`,
+		`begin; create view vk as select * from a1 where k = 2; create view vc as select ctid as c, * from a1 where k = 2; update vk set v = 8 where ctid = '(0,1)'; delete from vc where c = '(0,2)'; select * from a1; rollback;`,
+		`begin; create unique index on b1(x); insert into b1 values (1, 1), (2, 2) on conflict (x) do update set y = excluded.y + 10 where exists (select 1 from a1 where a1.ctid = b1.ctid and k = excluded.x) returning *, (select v from a1 where ctid = b1.ctid and k = x + 1); rollback;`,
+		`begin; merge into a1 using (values (2)) s(i) on a1.ctid = '(0,1)' and k = i when matched then update set v = 7 when not matched then insert values (9, 9); select * from a1; rollback;`,
 	} {
 		if got, want := joinSemanticsAnswer(g, q), joinSemanticsAnswer(pg, q); got != want {
 			t.Errorf("%s\ngoopg:\n%s\nPG 18.3:\n%s", q, got, want)

@@ -28,6 +28,7 @@ package xlog
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
@@ -67,6 +68,10 @@ type RelationDef struct {
 	// AncestorNames (publish_via_partition_root publishes a partition's
 	// change as an ancestor's). M0149-0057d.
 	AncestorOIDs []uint32
+
+	// rowsAt is the version of the catalog with which the row types in Columns were
+	// last compared.
+	rowsAt atomic.Uint64
 }
 
 // ColumnDef mirrors `catalog.Column` but lives in the snapshot
@@ -83,6 +88,8 @@ type ColumnDef struct {
 	// Enum is the type of the values if Type is an enum of the user or an array of
 	// one: a stored value is the OID of a label.
 	Enum    *catalog.EnumType `json:",omitempty"`
+	// Row has the attributes if it is a composite type or an array of one.
+	Row     *RowDef `json:",omitempty"`
 	NotNull bool
 	Ordinal int
 	// Typmod is pg_attribute.atttypmod (-1 for none), which the Relation
@@ -183,6 +190,7 @@ func relationDefFor(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) *Rel
 			Name:      col.Name,
 			Type:      col.Type,
 			Enum:      c.EnumOfColumn(&t.Columns[i], t.DBOid),
+			Row:       rowDefFor(c, col.Type, t.DBOid),
 			NotNull:   col.NotNull,
 			Ordinal:   col.Ordinal,
 			Typmod:    nodes.ColumnTypmod(col.Type.Name, col.Type.Args),
@@ -291,12 +299,22 @@ func relationDefMatches(c *catalog.InMemory, def *RelationDef, t *catalog.Table)
 		def.ReplIdent != catalog.ReplIdentOrDefault(t.ReplicaIdentity)[0] {
 		return false
 	}
+	rows := false
 	for i, col := range t.Columns {
 		dc := def.Columns[i]
 		if dc.Name != col.Name || dc.Dropped != col.Dropped || dc.NotNull != col.NotNull || dc.Type.IsArray != col.Type.IsArray ||
 			dc.Type.Name != col.Type.Name || !sameLabels(dc.Enum, c.EnumOfColumn(&t.Columns[i], t.DBOid)) {
 			return false
 		}
+		rows = rows || dc.Row != nil
+	}
+	if version := c.Version(); rows && def.rowsAt.Load() != version {
+		for i := range t.Columns {
+			if def.Columns[i].Row != nil && !sameRow(def.Columns[i].Row, rowDefFor(c, t.Columns[i].Type, t.DBOid)) {
+				return false
+			}
+		}
+		def.rowsAt.Store(version)
 	}
 	return true
 }

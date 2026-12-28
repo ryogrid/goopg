@@ -239,6 +239,18 @@ func unpadded(e Expr) Expr {
 	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: "text", SourceType: "bpchar", Explicit: true}
 }
 
+// cidrAsInet casts an argument of type cidr to inet, which is shown without the length
+// of a single address, and has the functions of cidr.
+func cidrAsInet(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	if t := exprType(e); t.IsArray || t.Name != "cidr" {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: "inet", SourceType: "cidr"}
+}
+
 // isHashSafeTypeName whitelists the types whose datumKey encoding is a
 // faithful equality encoding.
 //

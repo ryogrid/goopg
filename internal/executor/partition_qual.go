@@ -10,8 +10,9 @@ import (
 )
 
 // partitionConstraint is get_partition_qual_relid as pg_get_partition_constraintdef
-// prints it, "" for a table that is no partition or has no constraint.
-func partitionConstraint(ctx *Context, tbl *catalog.Table) (string, error) {
+// prints it, "" for a table that is no partition or has no constraint. With stored it
+// is as a CHECK constraint keeps it.
+func partitionConstraint(ctx *Context, tbl *catalog.Table, stored bool) (string, error) {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return "", nil
@@ -42,6 +43,7 @@ func partitionConstraint(ctx *Context, tbl *catalog.Table) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		q.stored = stored
 		own, err := q.bound(d.Spec(i))
 		if err != nil {
 			return "", err
@@ -58,6 +60,9 @@ type partitionQual struct {
 	ctx  *Context
 	desc *partition.Desc
 	cols []partitionQualCol
+	// stored: constants do not depend on the settings of the session, and lists of them
+	// are folded.
+	stored bool
 }
 
 type partitionQualCol struct {
@@ -136,7 +141,7 @@ func (q *partitionQual) list(b *partition.Bound) ([]string, error) {
 	}
 	c := q.cols[0]
 	hasNull := false
-	var elems []string
+	var elems, texts []string
 	for _, v := range vals {
 		if v.Kind == partition.Null {
 			hasNull = true
@@ -146,7 +151,7 @@ func (q *partitionQual) list(b *partition.Bound) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		elems = append(elems, s)
+		elems, texts = append(elems, s), append(texts, quoteArrayTextElem(v.Text))
 	}
 	op := ""
 	switch {
@@ -157,6 +162,8 @@ func (q *partitionQual) list(b *partition.Bound) ([]string, error) {
 			elems[i] = "(" + c.operand + " = " + elems[i] + ")"
 		}
 		op = sqlOr(elems)
+	case len(elems) > 1 && q.stored:
+		op = "(" + c.operand + " = ANY (" + pgQuoteLiteral("{"+strings.Join(texts, ",")+"}") + c.label + "[]" + c.collate + "))"
 	case len(elems) > 1:
 		op = "(" + c.operand + " = ANY (ARRAY[" + strings.Join(elems, ", ") + "]))"
 	}
@@ -283,9 +290,12 @@ func (q *partitionQual) rangeOf(b *partition.Bound, forDefault bool) ([]string, 
 
 // literal is get_const_expr with a type label.
 func (q *partitionQual) literal(i int, v partition.Value) (string, error) {
-	text, err := partitionSessionText(q.ctx, q.desc.Key.Cols[i].Type, v.Text)
-	if err != nil {
-		return "", err
+	text := v.Text
+	if !q.stored {
+		var err error
+		if text, err = partitionSessionText(q.ctx, q.desc.Key.Cols[i].Type, text); err != nil {
+			return "", err
+		}
 	}
 	s := q.desc.Key.Cols[i].Literal(partition.Value{Text: text})
 	bare := !strings.HasPrefix(s, "'")

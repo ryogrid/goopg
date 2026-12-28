@@ -72,6 +72,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	defer catalogGeneration.Add(1)
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		return nil, &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "ANALYZE requires Pool/Catalog/TxnMgr in Context"}
 	}
@@ -402,10 +403,10 @@ func persistStatsToPGStatistic(ctx *Context, tbl *catalog.Table, stats *catalog.
 // An oversized row is truncated to fit, as there (B-02).
 func writeColumnStatRow(ctx *Context, statRel storage.RelFileNode, cols []catalog.Column, tbl *catalog.Table, col catalog.Column, cs catalog.ColumnStats, inh bool) error {
 	attNum := int16(col.Ordinal + 1)
-	et := ctx.inMemory().EnumOfColumn(&col, tbl.DBOid)
-	row := buildUserPGStatisticRowTyped(tbl.OID, attNum, col.Type, et, cs)
+	enc := statEncoderOf(ctx, &col, tbl.DBOid)
+	row := buildUserPGStatisticRowTyped(tbl.OID, attNum, col.Type, enc, cs)
 	if n, serr := pgStatisticRowTupleLen(cols, row); serr == nil && n > storage.MaxHeapTupleSize {
-		row, _ = truncateColumnStatsToFitTyped(tbl.OID, attNum, col.Type, et, cols, cs)
+		row, _ = truncateColumnStatsToFitTyped(tbl.OID, attNum, col.Type, enc, cols, cs)
 	}
 	row[2] = NewBoolDatum(inh) // stainherit
 	if _, err := writeHeapRowCanonical(ctx, statRel, cols, row); err != nil {
@@ -523,8 +524,8 @@ func pgStatisticRowTupleLen(cols []catalog.Column, row Row) (int, error) {
 // pgStatisticRowIfFits builds the row for cs and reports whether its tuple
 // fits on a heap page. Encode failures report not-fits; the caller then falls
 // through to the scalar-only last resort.
-func pgStatisticRowIfFits(tableOID uint32, attNum int16, colType catalog.Type, et *catalog.EnumType, cols []catalog.Column, cs catalog.ColumnStats) (Row, bool) {
-	row := buildUserPGStatisticRowTyped(tableOID, attNum, colType, et, cs)
+func pgStatisticRowIfFits(tableOID uint32, attNum int16, colType catalog.Type, enc statEncoder, cols []catalog.Column, cs catalog.ColumnStats) (Row, bool) {
+	row := buildUserPGStatisticRowTyped(tableOID, attNum, colType, enc, cs)
 	n, err := pgStatisticRowTupleLen(cols, row)
 	if err != nil {
 		return row, false
@@ -544,8 +545,8 @@ func truncateColumnStatsToFit(tableOID uint32, attNum int16, cols []catalog.Colu
 
 // truncateColumnStatsToFitTyped is truncateColumnStatsToFit for a column of
 // type colType (typed stavalues, M0149-0001j).
-func truncateColumnStatsToFitTyped(tableOID uint32, attNum int16, colType catalog.Type, et *catalog.EnumType, cols []catalog.Column, cs catalog.ColumnStats) (Row, catalog.ColumnStats) {
-	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, et, cols, cs); ok {
+func truncateColumnStatsToFitTyped(tableOID uint32, attNum int16, colType catalog.Type, enc statEncoder, cols []catalog.Column, cs catalog.ColumnStats) (Row, catalog.ColumnStats) {
+	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, cs); ok {
 		return row, cs
 	}
 	trunc := cs
@@ -557,24 +558,24 @@ func truncateColumnStatsToFitTyped(tableOID uint32, attNum int16, colType catalo
 	for i, e := range cs.MCV {
 		trunc.MCV[i] = catalog.MCVEntry{Value: truncateUTF8Prefix(e.Value, pgStatisticMaxBoundBytes), Frequency: e.Frequency}
 	}
-	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, et, cols, trunc); ok {
+	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, trunc); ok {
 		return row, trunc
 	}
 	for len(trunc.Histogram) > 2 {
 		trunc.Histogram = thinStatisticBounds(trunc.Histogram, (len(trunc.Histogram)+1)/2)
-		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, et, cols, trunc); ok {
+		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, trunc); ok {
 			return row, trunc
 		}
 	}
 	for len(trunc.MCV) > 0 {
 		trunc.MCV = trunc.MCV[:len(trunc.MCV)/2]
-		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, et, cols, trunc); ok {
+		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, trunc); ok {
 			return row, trunc
 		}
 	}
 	trunc.Histogram = nil
 	trunc.MCV = nil
-	return buildUserPGStatisticRowTyped(tableOID, attNum, colType, et, trunc), trunc
+	return buildUserPGStatisticRowTyped(tableOID, attNum, colType, enc, trunc), trunc
 }
 
 // persistRelSize writes one relation's ANALYZE/VACUUM-measured size to the
@@ -1329,6 +1330,9 @@ const analyzeWidthThreshold = 1024
 func datumVariablePayloadWidth(d Datum) int {
 	switch d.Kind {
 	case KindString, KindBytes, KindEnum:
+		if v := storedValueOf(&d); v != nil {
+			return len(v.String())
+		}
 		if d.ArenaID != 0 {
 			return int(uint32(d.Int & 0xFFFFFFFF))
 		}
@@ -1461,8 +1465,14 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			continue
 		}
 		nonNull++
-		totalPayloadWidth += int64(analyzeVarsizeAny(d))
-		if !fixedWidth && datumVariablePayloadWidth(d)+4 > analyzeWidthThreshold {
+		width, payload := analyzeVarsizeAny(d), datumVariablePayloadWidth(d)
+		if (colType.IsArray || colType.Class != 0 && colType.Class != catalog.ClassEnum) && dsCtx != nil { // d is a text
+			if n, ok := storedSize(dsCtx, colType, d, true); ok {
+				width, payload = n, n-4
+			}
+		}
+		totalPayloadWidth += int64(width)
+		if !fixedWidth && payload+4 > analyzeWidthThreshold {
 			tooWide++
 			continue
 		}
@@ -1484,6 +1494,13 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	}
 
 	if nonNull == 0 {
+		return stats
+	}
+	if catalog.IsRangeClass(colType.Class) && !colType.IsArray {
+		// compute_range_stats has no most common values. Its histograms of the bounds and
+		// of the lengths are not made: no estimate uses them.
+		stats.NDistinctFrac = 1 - stats.NullFrac
+		stats.NDistinct = int64(stats.NDistinctFrac*float64(totalRows) + 0.5)
 		return stats
 	}
 	// Without a value to sort, nothing is repeated: the column is taken as unique.

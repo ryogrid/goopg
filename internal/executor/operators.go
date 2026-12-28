@@ -2066,6 +2066,9 @@ func (h *sortHeap) Pop() any {
 // the alias; an arena-backed value is detached as usual. P0-E12.
 func ownComputedValue(d Datum) Datum {
 	if d.ArenaID != 0 {
+		if storedValueOf(&d) != nil { // it has its own bytes
+			return d
+		}
 		return d.MaterializeArena()
 	}
 	if (d.Kind == KindString || d.Kind == KindBytes) && len(d.Buf) > 0 {

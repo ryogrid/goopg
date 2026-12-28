@@ -109,14 +109,14 @@ create_table_stmt:
 part_bound_spec2:
 		FOR VALUES IN_P '(' expr_list ')'
 			{
-				$$ = &partBound{inVals: $5}
+				$$ = &partBound{inVals: $5, boundPos: $<p>3}
 			}
 	/* A range bound's elements are NOT plain expressions: bare MINVALUE and
 	   MAXVALUE are sentinels with their own node, and both are unreserved
 	   words that a_expr would otherwise read as column references. */
 	| FOR VALUES FROM '(' expr_list ')' TO '(' expr_list ')'
 			{
-				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9)}
+				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9), boundPos: $<p>3}
 			}
 	/* MODULUS / REMAINDER are not kwlist keywords in this build, so they arrive
 	   as plain IDENTs; the action validates the spelling. begin_pos is reduced
@@ -127,7 +127,7 @@ part_bound_spec2:
 				if !eqFold($6, "modulus") || !eqFold($9, "remainder") {
 					lerr(yylex, "expected MODULUS m, REMAINDER r", yylex.(*lexerState).lastConsumedPos())
 				}
-				$$ = &partBound{modulus: m, remainder: r, isHash: true, hashPos: $5}
+				$$ = &partBound{modulus: m, remainder: r, isHash: true, boundPos: $5}
 			}
 	| DEFAULT
 			{
@@ -604,7 +604,7 @@ ct_tail_item:
 				i.partOf = par
 				b := $4.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+				i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 				$$ = i
 			}
 	/* `PARTITION OF p ( elements ) bound` — gram.y's OptTypedTableElementList
@@ -619,7 +619,7 @@ ct_tail_item:
 				i.partOf = objectNameFromQn($3)
 				b := $7.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+				i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 				i.partOfElems = val($5)
 				$$ = i
 			}
@@ -1537,13 +1537,19 @@ alter_table_action:
 			{
 				b := $4.(*partBound)
 				a := NewATAttachPartition($<p>3, objectNameFromQn($3), b.from, b.to, b.inVals, b.isDefault)
-				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.hashPos)
+				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.boundPos)
 				$$ = a
 			}
 	| DETACH PARTITION qualified_name opt_detach_tail
 			{
 				a := NewATDetachPartition(0, objectNameFromQn($3))
 				a.DetachConcurrently = $4
+				$$ = a
+			}
+	| DETACH PARTITION qualified_name FINALIZE
+			{
+				a := NewATDetachPartition(0, objectNameFromQn($3))
+				a.DetachFinalize = true
 				$$ = a
 			}
 
@@ -1611,8 +1617,6 @@ at_constraint:
 			}
 
 /* `USING expr` on a column type change. */
-/* DETACH PARTITION's tail — CONCURRENTLY is recorded, FINALIZE is not (legacy
-   accepts and drops it). */
 /* `ALTER TABLE e_star* ...` — the inheritance star, consumed and recorded
    nowhere, exactly as in a FROM clause. */
 opt_inh_star:
@@ -1657,7 +1661,6 @@ identity_change:
 opt_detach_tail:
 		/* empty */     { $$ = false }
 	| CONCURRENTLY      { $$ = true }
-	| FINALIZE          { $$ = false }
 
 opt_at_using:
 		/* empty */    { $$ = (Expr)(nil) }
@@ -3499,7 +3502,7 @@ alter_type_action:
 			{ $$ = altTypeAddValue($3, $4, $5.(*enumPos)) }
 	| RENAME VALUE_P SCONST TO SCONST      { $$ = altTypeRenameValue($3, $5) }
 	| RENAME ATTRIBUTE ColId TO ColId opt_drop_behavior
-			{ $$ = altTypeRenameAttr($3, $5) }
+			{ $$ = altTypeRenameAttr($3, $5, $6 == "cascade") }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
 	| SET SCHEMA ColId                     { $$ = altTypeSchema($3) }
@@ -3532,11 +3535,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false, $6 == "cascade") }
 	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, qname{}, $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, qname{}, $3, $5 == "cascade") }
 	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false, $8 == "cascade") }
 
 /* ColLabel in gram.y: every keyword can name a column after a dot. */
 attr_name:

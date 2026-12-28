@@ -1,0 +1,18 @@
+#### 62 vector
+# SELECT * FROM places('{oidvector}', '(g||'' ''||g+1)::oidvector');
+-43 47 36 49 39 49 37|aacb613e39d74ca17b1d84a5ed8b0551
++XX000|expected bytes for oidvector, got kind 3
+#### 109 copybuffer
+# COPY e FROM stdin;
+# 1	41	a
+# 2	42	bad
+# 0	43	a
+# 0	43	a
+# \.
+-ERROR:  new row for relation "e" violates check constraint "e_w_check"
+-DETAIL:  Failing row contains (2, 42, bad).
+-CONTEXT:  remote SQL command: INSERT INTO public.e(k, v, w) VALUES ($1, $2, $3)
+-COPY e
++ERROR:  duplicate key value violates unique constraint "e_0_pkey"
++DETAIL:  Key (v)=(43) already exists.
++CONTEXT:  COPY e, line 4: "0	43	a"

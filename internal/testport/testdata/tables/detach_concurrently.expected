@@ -1,0 +1,282 @@
+-- DETACH PARTITION ... CONCURRENTLY and FINALIZE: what they refuse, and the CHECK
+-- constraint that stands for the partition constraint. Constraints that imply a bound.
+CREATE TABLE r (a int, b text, d date) PARTITION BY RANGE (a, d);
+CREATE TABLE
+CREATE TABLE r_1 PARTITION OF r FOR VALUES FROM (1, '2020-01-01') TO (1, '2021-01-01');
+CREATE TABLE
+CREATE TABLE r_2 PARTITION OF r FOR VALUES FROM (2, MINVALUE) TO (5, MAXVALUE);
+CREATE TABLE
+INSERT INTO r VALUES (1, 'x', '2020-05-05'), (3, 'y', '2020-05-05');
+INSERT 0 2
+BEGIN;
+BEGIN
+ALTER TABLE r DETACH PARTITION r_1 CONCURRENTLY;
+ERROR:  ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+DO $$ BEGIN ALTER TABLE r DETACH PARTITION r_1 CONCURRENTLY; END $$;
+ERROR:  ALTER TABLE ... DETACH CONCURRENTLY cannot be executed from a function
+CONTEXT:  SQL statement "ALTER TABLE r DETACH PARTITION r_1 CONCURRENTLY"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+ALTER TABLE r DETACH PARTITION r_1 FINALIZE;
+ERROR:  cannot complete detaching partition "r_1"
+DETAIL:  There's no pending concurrent detach.
+ALTER TABLE r DETACH PARTITION nosuch FINALIZE;
+ERROR:  relation "nosuch" does not exist
+ALTER TABLE r DETACH PARTITION nosuch CONCURRENTLY;
+ERROR:  relation "nosuch" does not exist
+ALTER TABLE r_1 DETACH PARTITION r_2 FINALIZE;
+ERROR:  ALTER action DETACH PARTITION ... FINALIZE cannot be performed on relation "r_1"
+DETAIL:  This operation is not supported for tables.
+ALTER TABLE r DETACH PARTITION r_1 CONCURRENTLY;
+ALTER TABLE
+ALTER TABLE r DETACH PARTITION r_2 CONCURRENTLY;
+ALTER TABLE
+SELECT conrelid::regclass, conname, convalidated, conislocal, coninhcount, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('r_1'::regclass, 'r_2'::regclass) ORDER BY 1, 2;
+ conrelid |  conname  | convalidated | conislocal | coninhcount |                                                 pg_get_constraintdef                                                 
+----------+-----------+--------------+------------+-------------+----------------------------------------------------------------------------------------------------------------------
+ r_1      | r_1_check | t            | t          |           0 | CHECK (((a IS NOT NULL) AND (d IS NOT NULL) AND (a = 1) AND (d >= '2020-01-01'::date) AND (d < '2021-01-01'::date)))
+ r_2      | r_2_check | t            | t          |           0 | CHECK (((a IS NOT NULL) AND (d IS NOT NULL) AND (a >= 2) AND (a <= 5)))
+(2 rows)
+
+INSERT INTO r_1 VALUES (1, 'z', '2022-01-01');
+ERROR:  new row for relation "r_1" violates check constraint "r_1_check"
+DETAIL:  Failing row contains (1, z, 2022-01-01).
+INSERT INTO r_1 VALUES (NULL, 'z', '2020-01-01');
+ERROR:  new row for relation "r_1" violates check constraint "r_1_check"
+DETAIL:  Failing row contains (null, z, 2020-01-01).
+SELECT count(*) FROM r;
+ count 
+-------
+     0
+(1 row)
+
+ALTER TABLE r ATTACH PARTITION r_1 FOR VALUES FROM (1, '2020-01-01') TO (1, '2021-01-01');
+ALTER TABLE
+ALTER TABLE r DETACH PARTITION r_1 CONCURRENTLY;
+ALTER TABLE
+SELECT conname FROM pg_constraint WHERE conrelid = 'r_1'::regclass ORDER BY 1;
+  conname  
+-----------
+ r_1_check
+(1 row)
+
+\d r_1
+                Table "public.r_1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+ b      | text    |           |          | 
+ d      | date    |           |          | 
+Check constraints:
+    "r_1_check" CHECK (a IS NOT NULL AND d IS NOT NULL AND a = 1 AND d >= '2020-01-01'::date AND d < '2021-01-01'::date)
+
+ALTER TABLE r ATTACH PARTITION r_2 DEFAULT;
+ALTER TABLE
+ALTER TABLE r ATTACH PARTITION r_1 FOR VALUES FROM (1, '2020-01-01') TO (1, '2021-01-01');
+ALTER TABLE
+ALTER TABLE r DETACH PARTITION r_1 CONCURRENTLY;
+ERROR:  cannot detach partitions concurrently when a default partition exists
+ALTER TABLE r DETACH PARTITION r_2 CONCURRENTLY;
+ERROR:  cannot detach partitions concurrently when a default partition exists
+CREATE TABLE l (a text, b int) PARTITION BY LIST (a);
+CREATE TABLE
+CREATE TABLE l_1 PARTITION OF l FOR VALUES IN ('x', NULL, 'y''z') PARTITION BY RANGE (b);
+CREATE TABLE
+CREATE TABLE l_1a PARTITION OF l_1 FOR VALUES FROM (0) TO (10);
+CREATE TABLE
+CREATE TABLE l_2 PARTITION OF l FOR VALUES IN ('one');
+CREATE TABLE
+CREATE TABLE l_3 PARTITION OF l FOR VALUES IN (NULL);
+ERROR:  partition "l_3" would overlap partition "l_1"
+LINE 1: CREATE TABLE l_3 PARTITION OF l FOR VALUES IN (NULL);
+                                                       ^
+ALTER TABLE l DETACH PARTITION l_1 CONCURRENTLY;
+ALTER TABLE
+ALTER TABLE l_1 DETACH PARTITION l_1a CONCURRENTLY;
+ALTER TABLE
+ALTER TABLE l DETACH PARTITION l_2 CONCURRENTLY;
+ALTER TABLE
+SELECT conrelid::regclass, conname, conislocal, coninhcount, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text LIKE 'l\_%' AND contype = 'c' ORDER BY 1, 2;
+ conrelid |   conname    | conislocal | coninhcount |                  pg_get_constraintdef                   
+----------+--------------+------------+-------------+---------------------------------------------------------
+ l_1      | l_1_a_check  | t          |           0 | CHECK (((a IS NULL) OR (a = ANY ('{x,y''z}'::text[]))))
+ l_1a     | l_1_a_check  | t          |           0 | CHECK (((a IS NULL) OR (a = ANY ('{x,y''z}'::text[]))))
+ l_1a     | l_1a_b_check | t          |           0 | CHECK (((b IS NOT NULL) AND (b >= 0) AND (b < 10)))
+ l_2      | l_2_a_check  | t          |           0 | CHECK (((a IS NOT NULL) AND (a = 'one'::text)))
+(4 rows)
+
+CREATE TABLE h (a int, b int) PARTITION BY HASH (a);
+CREATE TABLE
+CREATE TABLE h_1 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE
+ALTER TABLE h DETACH PARTITION h_1 CONCURRENTLY;
+ALTER TABLE
+SELECT count(*) FROM pg_constraint WHERE conrelid = 'h_1'::regclass;
+ count 
+-------
+     0
+(1 row)
+
+-- A constraint that already says as much is not repeated; one that lets NULL pass, is
+-- not valid or is not enforced does not say as much
+CREATE TABLE c (k int, v text) PARTITION BY RANGE (k);
+CREATE TABLE
+CREATE TABLE c_1 (k int NOT NULL, v text, CONSTRAINT mine CHECK (k >= 3 AND k < 7));
+CREATE TABLE
+CREATE TABLE c_2 (k int, v text, CONSTRAINT mine CHECK (k >= 10 AND k < 20));
+CREATE TABLE
+CREATE TABLE c_3 (k int NOT NULL, v text, CONSTRAINT mine CHECK (k >= 20 AND k < 30) NOT ENFORCED);
+CREATE TABLE
+INSERT INTO c_1 VALUES (4);
+INSERT 0 1
+INSERT INTO c_2 VALUES (NULL);
+INSERT 0 1
+INSERT INTO c_3 VALUES (1);
+INSERT 0 1
+ALTER TABLE c ATTACH PARTITION c_1 FOR VALUES FROM (0) TO (10);
+ALTER TABLE
+ALTER TABLE c ATTACH PARTITION c_2 FOR VALUES FROM (10) TO (20);
+ERROR:  partition constraint of relation "c_2" is violated by some row
+ALTER TABLE c ATTACH PARTITION c_3 FOR VALUES FROM (20) TO (30);
+ERROR:  partition constraint of relation "c_3" is violated by some row
+DELETE FROM c_2;
+DELETE 1
+DELETE FROM c_3;
+DELETE 1
+ALTER TABLE c_3 DROP CONSTRAINT mine;
+ALTER TABLE
+INSERT INTO c_3 VALUES (1);
+INSERT 0 1
+ALTER TABLE c_3 ADD CONSTRAINT mine CHECK (k >= 20 AND k < 30) NOT VALID;
+ALTER TABLE
+ALTER TABLE c ATTACH PARTITION c_3 FOR VALUES FROM (20) TO (30);
+ERROR:  partition constraint of relation "c_3" is violated by some row
+ALTER TABLE c ATTACH PARTITION c_2 FOR VALUES FROM (10) TO (20);
+ALTER TABLE
+ALTER TABLE c DETACH PARTITION c_1 CONCURRENTLY;
+ALTER TABLE
+ALTER TABLE c DETACH PARTITION c_2 CONCURRENTLY;
+ALTER TABLE
+SELECT conrelid::regclass, conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('c_1'::regclass, 'c_2'::regclass) ORDER BY 1, 2;
+ conrelid |    conname     |                 pg_get_constraintdef                 
+----------+----------------+------------------------------------------------------
+ c_1      | c_1_k_not_null | NOT NULL k
+ c_1      | mine           | CHECK (((k >= 3) AND (k < 7)))
+ c_2      | c_2_k_check    | CHECK (((k IS NOT NULL) AND (k >= 10) AND (k < 20)))
+ c_2      | mine           | CHECK (((k >= 10) AND (k < 20)))
+(4 rows)
+
+-- The default partition
+CREATE TABLE c_d (v text, k int, CONSTRAINT other CHECK (k > 100 OR k IS NULL));
+CREATE TABLE
+INSERT INTO c_d VALUES ('n', NULL), ('b', 200);
+INSERT 0 2
+ALTER TABLE c ATTACH PARTITION c_d DEFAULT;
+ALTER TABLE
+CREATE TABLE c_4 PARTITION OF c FOR VALUES FROM (50) TO (60);
+CREATE TABLE
+CREATE TABLE c_5 PARTITION OF c FOR VALUES FROM (150) TO (250);
+ERROR:  updated partition constraint for default partition "c_d" would be violated by some row
+CREATE TABLE c_5 PARTITION OF c FOR VALUES FROM (100) TO (150);
+CREATE TABLE
+SELECT tableoid::regclass, * FROM c ORDER BY k;
+ tableoid |  k  | v 
+----------+-----+---
+ c_d      | 200 | b
+ c_d      |     | n
+(2 rows)
+
+-- The constraint and the proof do not depend on the settings of the session
+SET datestyle = 'SQL, DMY';
+SET
+SET timezone = 'Asia/Tokyo';
+SET
+CREATE TABLE d (k date, t timestamptz, i interval, n numeric(6,2)) PARTITION BY RANGE (k);
+CREATE TABLE
+CREATE TABLE d_1 PARTITION OF d FOR VALUES FROM ('01/02/2020') TO ('03/02/2020');
+CREATE TABLE
+CREATE TABLE d_2 (k date NOT NULL, t timestamptz, i interval, n numeric(6,2), CHECK (k > '05/02/2020' AND k < '07/02/2020'));
+CREATE TABLE
+INSERT INTO d_2 VALUES ('06/02/2020');
+INSERT 0 1
+ALTER TABLE d DETACH PARTITION d_1 CONCURRENTLY;
+ALTER TABLE
+ALTER TABLE d ATTACH PARTITION d_2 FOR VALUES FROM ('01/05/2020') TO ('01/07/2020');
+ERROR:  partition constraint of relation "d_2" is violated by some row
+ALTER TABLE d ATTACH PARTITION d_2 FOR VALUES FROM ('05/02/2020') TO ('08/02/2020');
+ALTER TABLE
+CREATE TABLE dl (k date, t timestamptz, i interval, n numeric(6,2)) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE dl_1 PARTITION OF dl FOR VALUES IN ('01/02/2020', '03/02/2020');
+CREATE TABLE
+ALTER TABLE dl DETACH PARTITION dl_1 CONCURRENTLY;
+ALTER TABLE
+CREATE TABLE tl (k date, t timestamptz, i interval, n numeric(6,2)) PARTITION BY LIST (t);
+CREATE TABLE
+CREATE TABLE tl_1 PARTITION OF tl FOR VALUES IN ('01/02/2020 10:00', '03/02/2020 11:00');
+CREATE TABLE
+ALTER TABLE tl DETACH PARTITION tl_1 CONCURRENTLY;
+ALTER TABLE
+CREATE TABLE nl (k date, t timestamptz, i interval, n numeric(6,2)) PARTITION BY LIST (n);
+CREATE TABLE
+CREATE TABLE nl_1 PARTITION OF nl FOR VALUES IN (1.5, 2);
+CREATE TABLE
+CREATE TABLE nl_2 PARTITION OF nl FOR VALUES IN (3);
+CREATE TABLE
+ALTER TABLE nl DETACH PARTITION nl_1 CONCURRENTLY;
+ALTER TABLE
+ALTER TABLE nl DETACH PARTITION nl_2 CONCURRENTLY;
+ALTER TABLE
+CREATE TABLE il (k date, t timestamptz, i interval, n numeric(6,2)) PARTITION BY LIST (i);
+CREATE TABLE
+CREATE TABLE il_1 PARTITION OF il FOR VALUES IN ('1 day 02:00', '1 month');
+CREATE TABLE
+ALTER TABLE il DETACH PARTITION il_1 CONCURRENTLY;
+ALTER TABLE
+CREATE TYPE mood AS ENUM ('sad', 'it is ok', 'happy');
+CREATE TYPE
+CREATE TABLE el (m mood) PARTITION BY LIST (m);
+CREATE TABLE
+CREATE TABLE el_1 PARTITION OF el FOR VALUES IN ('sad', 'it is ok');
+CREATE TABLE
+ALTER TABLE el DETACH PARTITION el_1 CONCURRENTLY;
+ALTER TABLE
+CREATE TABLE xl (a text, b text) PARTITION BY RANGE (a, lower(b));
+CREATE TABLE
+CREATE TABLE xl_1 PARTITION OF xl FOR VALUES FROM ('a', 'b') TO ('c', 'd');
+CREATE TABLE
+ALTER TABLE xl DETACH PARTITION xl_1 CONCURRENTLY;
+ALTER TABLE
+RESET datestyle;
+RESET
+RESET timezone;
+RESET
+SET timezone = 'UTC';
+SET
+SELECT conrelid::regclass, conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text IN ('d_1', 'dl_1', 'tl_1', 'nl_1', 'nl_2', 'il_1', 'el_1', 'xl_1') AND contype = 'c' ORDER BY 1, 2;
+ conrelid |   conname    |                                                                                       pg_get_constraintdef                                                                                        
+----------+--------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ d_1      | d_1_k_check  | CHECK (((k IS NOT NULL) AND (k >= '2020-02-01'::date) AND (k < '2020-02-03'::date)))
+ dl_1     | dl_1_k_check | CHECK (((k IS NOT NULL) AND (k = ANY ('{2020-02-01,2020-02-03}'::date[]))))
+ tl_1     | tl_1_t_check | CHECK (((t IS NOT NULL) AND (t = ANY ('{"2020-02-01 01:00:00+00","2020-02-03 02:00:00+00"}'::timestamp with time zone[]))))
+ nl_1     | nl_1_n_check | CHECK (((n IS NOT NULL) AND (n = ANY ('{1.50,2.00}'::numeric(6,2)[]))))
+ nl_2     | nl_2_n_check | CHECK (((n IS NOT NULL) AND (n = 3.00::numeric(6,2))))
+ il_1     | il_1_i_check | CHECK (((i IS NOT NULL) AND (i = ANY ('{"1 day 02:00:00","1 mon"}'::interval[]))))
+ el_1     | el_1_m_check | CHECK (((m IS NOT NULL) AND (m = ANY ('{sad,"it is ok"}'::mood[]))))
+ xl_1     | xl_1_check   | CHECK (((a IS NOT NULL) AND (lower(b) IS NOT NULL) AND ((a > 'a'::text) OR ((a = 'a'::text) AND (lower(b) >= 'b'::text))) AND ((a < 'c'::text) OR ((a = 'c'::text) AND (lower(b) < 'd'::text)))))
+(8 rows)
+
+INSERT INTO d_1 VALUES ('2020-02-02');
+INSERT 0 1
+INSERT INTO d_1 VALUES ('2020-02-03');
+ERROR:  new row for relation "d_1" violates check constraint "d_1_k_check"
+DETAIL:  Failing row contains (2020-02-03, null, null, null).
+INSERT INTO tl_1 (t) VALUES ('2020-02-01 01:00+00');
+INSERT 0 1
+INSERT INTO tl_1 (t) VALUES ('2020-02-01 02:00+00');
+ERROR:  new row for relation "tl_1" violates check constraint "tl_1_t_check"
+DETAIL:  Failing row contains (null, 2020-02-01 02:00:00+00, null, null).
+INSERT INTO el_1 VALUES ('happy');
+ERROR:  new row for relation "el_1" violates check constraint "el_1_m_check"
+DETAIL:  Failing row contains (happy).

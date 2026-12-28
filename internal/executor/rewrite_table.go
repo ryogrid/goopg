@@ -521,6 +521,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 			return err
 		}
 	}
+	if err := refuseUsedRowType(ctx, tbl); err != nil {
+		return err
+	}
 	oldCols := tbl.Columns
 	newCols := append([]catalog.Column(nil), oldCols...)
 	c.oldType = oldCols[col].Type
@@ -535,6 +538,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		}
 	} else {
 		newCols[col].Type, newCols[col].DeclaredTypeName, newCols[col].Collation = c.newType, c.declared, c.collation
+	}
+	if err := o.checkIndexExprsOver(tbl, newCols); err != nil {
+		return err
 	}
 
 	setColumns := func() {
@@ -638,6 +644,24 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		}
 		if err := o.validateCheckConstraintRows(tbl, ck.Name, ck.Expr, true); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkIndexExprsOver parses the expressions of tbl's indexes for the new columns, as
+// ATPostAlterTypeParse does: a function may not take the new type.
+func (o *ddlOp) checkIndexExprsOver(tbl *catalog.Table, cols []catalog.Column) error {
+	altered := *tbl
+	altered.Columns = cols
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		for _, e := range idx.ColExprs {
+			if e == nil {
+				continue
+			}
+			if _, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), *e, &altered); err != nil {
+				return withoutPosition(err)
+			}
 		}
 	}
 	return nil

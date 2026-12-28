@@ -1,0 +1,393 @@
+-- A constant that cannot be computed is no error in an output that nobody reads, also
+-- in a WITH query that is inlined and beside window functions. Unread window functions
+-- are not computed.
+create schema cww;
+CREATE SCHEMA
+set search_path = cww;
+SET
+create table r (a int, b int);
+CREATE TABLE
+insert into r values (1, 1), (2, 2), (2, 3);
+INSERT 0 3
+with c as (select a, 1/0 as z from r) select a from c;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r offset 0) select a from c;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r) select z from c;
+ERROR:  division by zero
+with c as (select a, 1/0 as z from r) select 1;
+ ?column? 
+----------
+        1
+(1 row)
+
+with c as (select 1/0) select 1;
+ ?column? 
+----------
+        1
+(1 row)
+
+with c as materialized (select a, 1/0 as z from r) select a from c;
+ERROR:  division by zero
+with c as not materialized (select a, 1/0 as z from r) select a from c;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as not materialized (select a, 1/0 as z from r) select x.a from c x, c y;
+ a 
+---
+ 1
+ 1
+ 1
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+(9 rows)
+
+with c as (select a, 1/0 as z from r) select x.a from c x, c y;
+ERROR:  division by zero
+with c(p, q) as (select a, 1/0 from r) select p from c;
+ p 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r), d as (select * from c) select a from d;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r), d as (select * from c) select z from d;
+ERROR:  division by zero
+with c as (select a, 1/0 as z from r where b > 1/0) select a from c;
+ERROR:  division by zero
+with c as (select a, 1/0 as z from r) select (select a from c limit 1);
+ a 
+---
+ 1
+(1 row)
+
+with c as (select a, 1/0 as z from r) select a from r where a in (select a from c);
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r) select a from r where exists (select from c);
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 'x'::int as z from r) select a from c;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: with c as (select a, 'x'::int as z from r) select a from c;
+                             ^
+with c as (select a, 'x'::int as z from r) select 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: with c as (select a, 'x'::int as z from r) select 1;
+                             ^
+with c as (select 1/0 union all select 2) select 1 from c;
+ERROR:  division by zero
+with c as (select a, 1/0 as z from r limit 1/0) select a from c;
+ERROR:  division by zero
+with c as (select a, 1/0 as z from r) insert into r select a from c where false returning a;
+ a 
+---
+(0 rows)
+
+INSERT 0 0
+with recursive c as (select 1 a, 1/0 z union all select a+1, z from c where a<3) select a from c;
+ERROR:  division by zero
+with c as (select 1/0 z) update r set b = 1 where false returning a;
+ a 
+---
+(0 rows)
+
+UPDATE 0
+select a from (select a, rank() over (order by b) k, 1/0 as z from r) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select a, rank() over (order by b) k, 1/0 as z from r offset 0) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a, k from (select a, rank() over (order by b) k, 1/0 as z from r) s;
+ a | k 
+---+---
+ 1 | 1
+ 2 | 2
+ 2 | 3
+(3 rows)
+
+select a, z from (select a, rank() over (order by b) k, 1/0 as z from r) s;
+ERROR:  division by zero
+select a from (select a, sum(1/0) over (order by b) k from r) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select a, sum(b) over (order by 1/0) k from r) s;
+ERROR:  division by zero
+select a from (select a, sum(b) over (partition by b, 1/0) k, 1/0 z from r) s;
+ERROR:  division by zero
+select a from (select a, sum(b) over (order by 1/0) k, sum(b) over (order by b) l from r) s;
+ERROR:  division by zero
+with c as (select a, rank() over (order by b) k, 1/0 as z from r) select a from c;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c(p, q) as (select a, 1/0 from r) select p from c;
+ p 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c(p, q) as (select a, 1/0 from r offset 0) select p from c;
+ p 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c(p, q) as not materialized (select a, 1/0 from r) select p from c;
+ p 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select p from (select a, 1/0 from r) c(p, q);
+ p 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r), d as (select a from c) select a from d;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as (select a, 1/0 as z from r), d as (select * from c offset 0) select a from d;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+with c as not materialized (select a, 1/0 as z from r), d as (select * from c) select a from d;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select * from (select a, 1/0 as z from r) c) d;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select sum(b) over (partition by 1/0) from r;
+ERROR:  division by zero
+select sum(b) over (partition by b, 1/0) from r;
+ERROR:  division by zero
+select sum(b) over (order by 1/0) from r;
+ERROR:  division by zero
+select a from (select a, sum(b) over w k from r window w as (partition by 1/0)) s;
+ERROR:  division by zero
+select a from (select a, sum(b) over (order by b rows 1/0 preceding) k from r) s;
+ERROR:  division by zero
+select a from (select a, sum(b) over (order by b rows -1 preceding) k from r) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select a, sum(b) over (order by a range 1 preceding) k from r) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select a, sum(b) over (order by a, b range 1 preceding) k from r) s;
+ERROR:  RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+LINE 1: select a from (select a, sum(b) over (order by a, b range 1 ...
+                                             ^
+select a from (select a, sum(b) over (partition by b) k from r order by k) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select a, sum(b) over (partition by b) k from r order by 2 desc limit 1) s;
+ a 
+---
+ 2
+(1 row)
+
+select a from (select distinct a, sum(b) over (partition by b) k from r) s;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select a from (select a, lag(b, 'x') over (order by b) k from r) s;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select a from (select a, lag(b, 'x') over (order by b) k fro...
+                                        ^
+select s from (select a, sum(b) over (partition by a) k from r) s;
+   s   
+-------
+ (1,1)
+ (2,5)
+ (2,5)
+(3 rows)
+
+select count(*) from (select a, sum(b) over (partition by a) k from r) s;
+ count 
+-------
+     3
+(1 row)
+
+select a from (select a, max(b), rank() over (order by max(b)) k, 1/0 as z from r group by a) s order by a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+create view vw as select a, rank() over (order by b) k, 1/0 as z from r;
+CREATE VIEW
+select a from vw;
+ a 
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+select z from vw;
+ERROR:  division by zero
+explain (verbose, costs off) with c as (select a, 1/0 as z from r offset 0) select a from c;
+             QUERY PLAN             
+------------------------------------
+ Subquery Scan on c
+   Output: c.a
+   ->  Seq Scan on cww.r
+         Output: r.a, NULL::integer
+(4 rows)
+
+explain (verbose, costs off) with c as (select a, 1/0 as z from r) select 1;
+ QUERY PLAN  
+-------------
+ Result
+   Output: 1
+(2 rows)
+
+explain (verbose, costs off) select a, k from (select a, rank() over (order by b) k, b + 1 as z from r) s;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Subquery Scan on s
+   Output: s.a, s.k
+   ->  WindowAgg
+         Output: r.a, rank() OVER w1, NULL::integer, r.b
+         Window: w1 AS (ORDER BY r.b ROWS UNBOUNDED PRECEDING)
+         ->  Sort
+               Output: r.b, r.a
+               Sort Key: r.b
+               ->  Seq Scan on cww.r
+                     Output: r.b, r.a
+(10 rows)
+
+explain (costs off) select a from (select a, sum(b + 2) over (order by b) k, sum(b + 3) over (order by a) l from r) s;
+     QUERY PLAN      
+---------------------
+ Subquery Scan on s
+   ->  Seq Scan on r
+(2 rows)
+
+explain (costs off) select a from (select a, b, row_number() over (partition by b) k from r) s where b < 3;
+       QUERY PLAN        
+-------------------------
+ Subquery Scan on s
+   ->  Seq Scan on r
+         Filter: (b < 3)
+(3 rows)
+
+explain (costs off) select count(*) from (select a, sum(b) over (partition by a) k from r) s;
+     QUERY PLAN      
+---------------------
+ Aggregate
+   ->  Seq Scan on r
+(2 rows)
+
+set client_min_messages = warning;
+SET
+drop schema cww cascade;
+DROP SCHEMA

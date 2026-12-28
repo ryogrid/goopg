@@ -3,7 +3,6 @@ package catalog
 import (
 	"cmp"
 	"encoding/binary"
-	"slices"
 	"sync/atomic"
 )
 
@@ -119,66 +118,5 @@ func (e *EnumComparator) Rank() func(image []byte) (uint64, bool) {
 	return func(image []byte) (uint64, bool) {
 		x, ok := place[binary.LittleEndian.Uint32(image)]
 		return x, ok
-	}
-}
-
-// RenameLabelInStats follows a new name of a label of et in the statistics, which
-// have the labels in memory. inArray replaces it in the text of an array, replaced is
-// called with what undoes each change.
-func (c *InMemory) RenameLabelInStats(et *EnumType, from, to string, inArray func(string) string, replaced func(undo func())) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	follow := func(t *Table) {
-		old := t.Stats
-		if old == nil {
-			return
-		}
-		stats := *old
-		changed := false
-		for _, cols := range []*[]ColumnStats{&stats.Columns, &stats.InhColumns} {
-			*cols = slices.Clone(*cols)
-			for i := range min(len(*cols), len(t.Columns)) {
-				ty := &t.Columns[i].Type
-				if ty.Class != ClassEnum || c.enumOfTypeLocked(ty, et.DBOid) != et {
-					continue
-				}
-				cs := &(*cols)[i]
-				renamed := func(s string) string {
-					switch {
-					case ty.IsArray:
-						s, old := inArray(s), s
-						changed = changed || s != old
-						return s
-					case s == from:
-						changed = true
-						return to
-					}
-					return s
-				}
-				cs.MCV, cs.Histogram = slices.Clone(cs.MCV), slices.Clone(cs.Histogram)
-				for j := range cs.MCV {
-					cs.MCV[j].Value = renamed(cs.MCV[j].Value)
-				}
-				for j := range cs.Histogram {
-					cs.Histogram[j] = renamed(cs.Histogram[j])
-				}
-			}
-		}
-		if changed {
-			t.Stats = &stats
-			replaced(func() {
-				if t.Stats == &stats {
-					t.Stats = old
-				}
-			})
-		}
-	}
-	for _, t := range c.ns(et.DBOid).tables {
-		follow(t)
-	}
-	for _, idx := range c.ns(et.DBOid).indexes {
-		if idx.KeyRelation != nil {
-			follow(idx.KeyRelation)
-		}
 	}
 }

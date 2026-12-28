@@ -168,7 +168,7 @@ func forgetIndexStatistics(ctx *Context, tbl *catalog.Table, col int) error {
 	}
 	for _, idx := range expressionIndexes(ctx, tbl) {
 		old := idx.KeyRelation
-		uses := append(append(indexExpressionColumns(idx, tbl), indexPredicateColumns(idx, tbl)...), idx.Columns...)
+		uses := append(append(indexExpressionColumns(ctx.inMemory(), idx, tbl), indexPredicateColumns(ctx.inMemory(), idx, tbl)...), idx.Columns...)
 		if old == nil || !slices.Contains(uses, tbl.Columns[col].Name) {
 			continue
 		}

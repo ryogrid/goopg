@@ -64,8 +64,8 @@ func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
 			for i, col := range m.cols {
 				if slices.Contains(idx.Columns, col.Name) && isKeyIndex(idx) {
 					m.attrs.key = append(m.attrs.key, i)
-				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
-					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
+				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(ctx.inMemory(), idx, m.tbl), col.Name) ||
+					slices.Contains(indexExpressionColumns(ctx.inMemory(), idx, m.tbl), col.Name) {
 					m.attrs.other = append(m.attrs.other, i)
 				}
 			}
@@ -706,9 +706,6 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 	}
 	row := inParentOrder(full, m.colMap)
 	if dst.ForeignServerName != "" {
-		if err := o.tree.checkRoute(dst); err != nil {
-			return nil, nil, err
-		}
 		return dst, row, nil
 	}
 	return dst, remapRowForPartition(o.plan.Table.Columns, dst.Columns, row), nil
@@ -764,6 +761,9 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 		return err
 	}
 	if dst.ForeignServerName != "" {
+		if err := o.tree.checkRoute(dst); err != nil {
+			return err
+		}
 		// The router counts the row, if a trigger did not drop it, and has it for
 		// RETURNING.
 		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, from, oldParent, o.tree.in(dst, joined)))

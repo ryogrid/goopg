@@ -254,6 +254,8 @@ type Context struct {
 	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
 	userColTypes   map[columnList][]colTypeInfo       // see colTypes
 	enumStates     map[string]*enumState              // by type name
+	rowStates      map[rowStateKey]*rowState          // see rowState
+	rangeStates    map[string]*rangeState             // by type name
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// parentVirtual holds the virtual columns of a table for rows of another one
 	// that is below it, by their column lists.
@@ -800,6 +802,8 @@ type Context struct {
 	// Sequence session state — maps sequence key → last nextval result
 	// for currval(); LastSeqVal/LastSeqSet track the lastval() return. M0097-0009.
 	CurrSeqVals map[string]int64
+	// SessionPlans is that of the connection, nil if there is none.
+	SessionPlans *SessionPlans
 
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.

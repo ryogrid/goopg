@@ -101,7 +101,7 @@ func storedIndexExprs(cat catalog.Catalog, idx *catalog.Index) (string, bool) {
 		return "", false
 	}
 	now, _ := catalog.IndexExprsText(idx)
-	if keys, err := ParseIndexExprsText(idx.StoredExprs, idx.Table); err == nil && storedVarsMatch(cat, idx.Table, idx.StoredExprs) {
+	if keys, err := ParseIndexExprsText(nil, idx.StoredExprs, idx.Table); err == nil && storedVarsMatch(cat, idx.Table, idx.StoredExprs) {
 		texts := make([]string, len(keys))
 		for i, k := range keys {
 			texts[i] = k.Text
@@ -110,7 +110,7 @@ func storedIndexExprs(cat catalog.Catalog, idx *catalog.Index) (string, bool) {
 			return idx.StoredExprs, true
 		}
 	}
-	keys, err := ParseIndexExprsText(now, idx.Table)
+	keys, err := ParseIndexExprsText(nil, now, idx.Table)
 	if err != nil {
 		return "", false
 	}
@@ -216,22 +216,22 @@ func storedStatisticsExprs(cat catalog.Catalog, tbl *catalog.Table, obj *catalog
 }
 
 // storedIndexKeys reads the expression keys out of PostgreSQL's indexprs.
-func storedIndexKeys(tree string, tbl *catalog.Table) ([]IndexExprKey, error) {
+func storedIndexKeys(im *catalog.InMemory, tree string, tbl *catalog.Table) ([]IndexExprKey, error) {
 	exprs, err := nodes.DecodeKeyExprs(tree, attributeNames(tbl))
 	if err != nil {
 		return nil, err
 	}
 	out := make([]IndexExprKey, len(exprs))
 	for i, e := range exprs {
-		out[i] = indexExprKeyOf(e, tbl)
+		out[i] = indexExprKeyOf(im, e, tbl)
 	}
 	return out, nil
 }
 
-func indexExprKeyOf(e parser.Expr, tbl *catalog.Table) IndexExprKey {
+func indexExprKeyOf(im *catalog.InMemory, e parser.Expr, tbl *catalog.Table) IndexExprKey {
 	k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
 	if tbl != nil {
-		if pe, err := optimizer.ResolveIndexPredicate(nil, e, tbl); err == nil && pe != nil {
+		if pe, err := optimizer.ResolveIndexPredicate(storedExprCatalog(im, tbl), e, tbl); err == nil && pe != nil {
 			if rt, ok := optimizer.ExprResultType(pe); ok {
 				k.Type = rt
 			}

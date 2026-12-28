@@ -71,3 +71,24 @@ select id from a where id = any (a[1]);
 ERROR:  op ANY/ALL (array) requires array on right side
 LINE 1: select id from a where id = any (a[1]);
                                   ^
+create domain ints2 as ints; create table b (v ints2); insert into b values ('{1,2,3}');
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 1
+select pg_typeof(v[1:2]), pg_typeof(v[1]), (select pg_typeof(indkey[0:0]) from pg_index limit 1), (select pg_typeof(proargtypes[0:1]) from pg_proc limit 1), v[2:3] from b;
+ pg_typeof | pg_typeof | pg_typeof  | pg_typeof |   v   
+-----------+-----------+------------+-----------+-------
+ integer[] | integer   | smallint[] | oid[]     | {2,3}
+(1 row)
+
+select x, pg_typeof(x) from (select v[1:2] as x from b) s; select max(v[1:2]), pg_typeof(max(v[1:2])) from b;
+   x   | pg_typeof 
+-------+-----------
+ {1,2} | integer[]
+(1 row)
+
+  max  | pg_typeof 
+-------+-----------
+ {1,2} | integer[]
+(1 row)
+

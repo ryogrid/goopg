@@ -243,8 +243,9 @@ func volatileOutputs(p *Project, kept []bool, cat catalog.Catalog) []bool {
 
 // markForeignOutputsOf is markForeignLeavesOf for a subquery that is not pulled up:
 // one with ORDER BY or LIMIT, or a simple UNION ALL. n is its plan.
-// remove_unused_subquery_outputs leaves other set operations alone.
-func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name string, schema Schema, cat catalog.Catalog) {
+// remove_unused_subquery_outputs leaves other set operations alone. use tells what is not
+// read either where the query around is a subquery itself.
+func markForeignOutputsOf(n Node, s *parser.SelectStmt, use *subqueryUse, sourceIdx int16, name string, schema Schema, cat catalog.Catalog) {
 	if sourceIdx == 0 || s.SetOpOperand != nil || s.SetOp != nil && !subqueryChainIsSimpleUnionAll(s) || !sameNames(n.Output(), schema) {
 		return
 	}
@@ -298,6 +299,16 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 			if below := belowSorts(x.Child); below != nil {
 				walk(below, exprs, kept)
 				return
+			}
+			if use != nil && !use.readsRow() {
+				if u := use.uses(); u.found && !u.all {
+					exprs = slices.Clone(exprs)
+					for i, c := range schema {
+						if !kept[i] && !u.words[c.Name] {
+							exprs[i] = &NullConst{pos: x.pos, Type: c.Type}
+						}
+					}
+				}
 			}
 			for _, l := range foreignLeavesOf(x.Child) {
 				if l.need == nil || l.Operation != ForeignSelect || l.outputs != nil {

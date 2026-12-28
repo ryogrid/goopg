@@ -524,13 +524,13 @@ func NewDefaultMarker(pos int) *DefaultMarker { return &DefaultMarker{pos: pos} 
 // NewRowExpr builds a row constructor `(a, b, ...)` (gram.y's implicit_row).
 func NewRowExpr(pos int, elems []Expr) *RowExpr { return &RowExpr{pos: pos, Elems: elems} }
 
-// SetPartitionOfHashBound applies a HASH partition bound
-// (`FOR VALUES WITH (modulus m, remainder r)`) to an already-built clause.
+// SetPartitionOfHashBound sets the position of the bound, and for HASH
+// (`FOR VALUES WITH (modulus m, remainder r)`) its values, in an already-built clause.
 func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool, pos int) {
-	if !isHash {
-		return
+	c.pos = pos
+	if isHash {
+		c.Modulus, c.Remainder, c.IsHash = modulus, remainder, true
 	}
-	c.Modulus, c.Remainder, c.IsHash, c.pos = modulus, remainder, true, pos
 }
 
 // NewSetConstraintsStmt builds `SET CONSTRAINTS { ALL | name [, ...] }
@@ -911,9 +911,9 @@ func NewAlterDomainStmt(pos int, name, action string) *AlterDomainStmt {
 	return &AlterDomainStmt{pos: pos, Name: name, Action: action}
 }
 
-func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation qname, ifExists bool) AlterTypeAttrCmd {
+func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation qname, ifExists, cascade bool) AlterTypeAttrCmd {
 	n := objectNameFromQn(collation)
-	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: n.Name, CollationSchema: n.Schema, collatePos: n.pos, IfExists: ifExists}
+	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: n.Name, CollationSchema: n.Schema, collatePos: n.pos, IfExists: ifExists, Cascade: cascade}
 }
 
 // MirrorFirstAttrCmd copies AttrCmds[0] into AlterTypeStmt's legacy scalar

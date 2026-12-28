@@ -84,7 +84,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 		return nil, notForeignTable(tbl.Name)
 	}
 	// The order of these checks is PG's; none has an error position.
-	if tbl.OfTypeOID != 0 {
+	if tbl.OfTypeOID != 0 && !o.ofTypedTable {
 		return nil, &ExecError{Code: "42809", Message: "cannot add column to typed table"}
 	}
 	im, inMemory := o.ctx.Catalog.(*catalog.InMemory)
@@ -142,6 +142,11 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	col, err := o.columnFromDef(tbl.Name, tbl.Temp, def)
 	if err != nil {
 		return nil, err
+	}
+	if types := newTypeContents(o.ctx); types.im != nil {
+		if err := types.refuseMemberOfItself(types.columnType(tbl, col), tbl.RowTypeOID); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateDefaultExpr(col.DefaultExpr, 0, o.ctx); err != nil {
 		return nil, withoutPosition(err)
@@ -241,6 +246,16 @@ func (o *ddlOp) resolveAddedDefault(add *addedColumn) error {
 	return err
 }
 
+// hasValues reports whether PostgreSQL computes the column for the rows that exist, which
+// it does also if there are none.
+func (a *addedColumn) hasValues() bool {
+	if a.sequence.Name != "" || a.col.GeneratedExpr != "" && !a.col.GeneratedVirtual {
+		return true
+	}
+	_, null := a.def.(*optimizer.NullConst)
+	return a.def != nil && !null
+}
+
 func (a *addedColumn) evalDefault(ctx *Context) (Datum, error) {
 	v, err := evalExprSlot(a.def, nil, ctx)
 	if err != nil {
@@ -330,6 +345,11 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	if isRoot && add.sequence.Name != "" {
 		// Its pg_depend row names the column, which must exist.
 		if err := o.createColumnSequence(add.sequence, tbl, col, col.IdentityOptions); err != nil {
+			return err
+		}
+	}
+	if add.hasValues() {
+		if err := refuseUsedRowType(ctx, tbl); err != nil {
 			return err
 		}
 	}

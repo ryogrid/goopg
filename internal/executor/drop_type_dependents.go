@@ -349,8 +349,8 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 			// Attributes of composite types (the composite type's
 			// relation carries the same per-attribute dependency).
 			for _, ct := range comps {
-				for fi, f := range ct.Fields {
-					if !matchesName(base, f.ColType, wantArray) {
+				for fi, f := range ct.Attrs {
+					if f.Dropped || !matchesName(base, f.ColType, wantArray) {
 						continue
 					}
 					c, fname, sub := ct, f.Name, fi+1
@@ -471,19 +471,6 @@ func dependencyTypeName(name string, isArray bool) string {
 		canon += "[]"
 	}
 	return canon
-}
-
-// dropCompositeAttribute removes attribute name from composite type ct, as
-// ALTER TYPE … DROP ATTRIBUTE does (execAlterTypeAttrCmds' re-sync).
-func (o *ddlOp) dropCompositeAttribute(cat *catalog.InMemory, ct *catalog.CompositeType, name string) error {
-	fields := make([]catalog.CompositeField, 0, len(ct.Fields))
-	for _, f := range ct.Fields {
-		if f.Name != name {
-			fields = append(fields, f)
-		}
-	}
-	o.replaceCompositeFields(cat, ct, fields)
-	return nil
 }
 
 // dropDomainObject removes a domain whose dependents are already gone: its

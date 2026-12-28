@@ -216,6 +216,7 @@ func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
 // Invalidate drops all cached entries. Called after DDL statements to
 // prevent stale schema references. M0098-0005.
 func (pc *planCache) Invalidate() {
+	executor.CatalogChanged()
 	pc.params.clear()
 	pc.results.clear()
 	for i := range pc.shards {

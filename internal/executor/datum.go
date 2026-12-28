@@ -183,6 +183,7 @@ const (
 //	KindInt          — Int = the integer value (signed int64 semantics).
 //	KindString       — ArenaID=0: Buf = UTF-8 bytes (Buf-backed, cold path).
 //	                   ArenaID≠0: Int=(offset<<32|length) into mctx (hot path).
+//	                   ArenaID=mmgr.NoContextID: Buf is a storedValue.
 //	KindBytes        — same encoding as KindString.
 //	KindTime         — Int = Unix nanoseconds (UTC).
 //	KindInterval     — Int = (int64(months)<<32)|(int64(days)&0xFFFFFFFF);
@@ -235,6 +236,9 @@ func (d Datum) StringValue() string {
 		// mctx-backed (hot path from seqScan/indexScan decode).
 		ctx := mmgr.Lookup(d.ArenaID)
 		if ctx == nil {
+			if v := storedValueOf(&d); v != nil {
+				return v.String()
+			}
 			return ""
 		}
 		buf := ctx.Bytes(uint32(d.Int>>32), uint32(d.Int&0xFFFFFFFF))
@@ -269,6 +273,9 @@ func (d Datum) BytesValue() []byte {
 	if d.ArenaID != 0 {
 		ctx := mmgr.Lookup(d.ArenaID)
 		if ctx == nil {
+			if v := storedValueOf(&d); v != nil {
+				return []byte(v.String())
+			}
 			return nil
 		}
 		return ctx.Bytes(uint32(d.Int>>32), uint32(d.Int&0xFFFFFFFF))
@@ -633,6 +640,9 @@ func (d Datum) MaterializeArena() Datum {
 	if d.ArenaID == 0 {
 		return d
 	}
+	if v := storedValueOf(&d); v != nil {
+		return NewStringDatum(v.String())
+	}
 	// Big-numeric (flagBigNumeric) is mctx-backed just like an arena
 	// string, but on a different Kind. It must be detached at the same
 	// retention boundary or a producer arena reset corrupts its
@@ -969,7 +979,7 @@ func (d Datum) AppendValueText(dst []byte) []byte {
 			if ctx != nil {
 				return append(dst, ctx.Bytes(uint32(d.Int>>32), uint32(d.Int&0xFFFFFFFF))...)
 			}
-			return dst
+			return append(dst, d.StringValue()...)
 		}
 		return append(dst, d.Buf...)
 	case KindBytes:

@@ -2003,7 +2003,7 @@ type PartitionByClause struct {
 // Only one of InValues, FromValues+ToValues, or Modulus+Remainder is populated.
 // M0096-0007; HASH bounds added M0097-0015.
 type PartitionOfClause struct {
-	pos    int // of a HASH bound
+	pos    int // of IN, FROM or WITH
 	Parent ObjectName
 	// LIST partitioning: FOR VALUES IN (v1, v2, …)
 	InValues []Expr
@@ -2021,7 +2021,7 @@ type PartitionOfClause struct {
 	ColumnOptions []ColumnDef
 }
 
-// Pos is the position of a HASH bound.
+// Pos is the position of the bound after FOR VALUES.
 func (c *PartitionOfClause) Pos() int { return c.pos }
 
 // PartitionCheckConstraint is one CHECK constraint. M0097-0023.
@@ -4166,6 +4166,7 @@ type AlterTableAction struct {
 	// detach semantics can branch on it. The executor currently performs a
 	// synchronous detach regardless. M0118-0008.
 	DetachConcurrently bool
+	DetachFinalize     bool // DETACH PARTITION child FINALIZE
 
 	// RuleName is the target rule name for AlterTableEnableDisableRule
 	// (`{ENABLE|DISABLE} [REPLICA|ALWAYS] RULE name`). DU-002 slice 325.
@@ -4666,6 +4667,7 @@ type AlterTypeStmt struct {
 	// RENAME ATTRIBUTE old TO new — renames a composite type field. DU-002 slice 254.
 	RenameAttrOld string // existing attribute name (empty when not RENAME ATTRIBUTE)
 	RenameAttrNew string // replacement attribute name
+	RenameAttrCascade bool `dump:"omitempty"` // rename the columns of typed tables, too
 	// DROP ATTRIBUTE [IF EXISTS] attname — removes a composite type field. DU-002 slice 255.
 	DropAttrName     string // attribute to drop (empty when not DROP ATTRIBUTE)
 	DropAttrIfExists bool   // DROP ATTRIBUTE IF EXISTS — missing attr → NOTICE, not error
@@ -4704,6 +4706,7 @@ type AlterTypeAttrCmd struct {
 	CollationSchema string `dump:"omitempty"`
 	collatePos      int
 	IfExists        bool // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
+	Cascade         bool `dump:"omitempty"` // to the typed tables
 }
 
 // TypePos is the position of the type.

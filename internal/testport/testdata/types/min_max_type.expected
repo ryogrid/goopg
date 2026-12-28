@@ -1,0 +1,76 @@
+-- min and max of a type without own ones have the type of the function that is called.
+create temp table a(v varchar, c char(3)); insert into a values ('a','b'); select pg_typeof(max(v)), pg_typeof(max(c)), pg_typeof(max(v) over ()) from a group by v; create temp table b as select max(v) m from a; select pg_typeof(m) from b;
+CREATE TABLE
+INSERT 0 1
+ pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------
+ text      | character | text
+(1 row)
+
+SELECT 1
+ pg_typeof 
+-----------
+ text
+(1 row)
+
+create temp table d(v varchar(9), n name, c cidr, ca varchar(3)[], g regclass); insert into d values ('a','b','10.0.0.0/8','{a}','pg_class'),('B','A','10.1.0.0/16',null,null);
+CREATE TABLE
+INSERT 0 2
+select max(v), min(n), max(c), max(ca), max(g), pg_typeof(max(v)), pg_typeof(min(n)), pg_typeof(max(c)), pg_typeof(max(ca)), pg_typeof(max(g)) from d; select max(v) over (), min(n) over (), max(c) over () from d;
+ max | min |     max     | max | max  | pg_typeof | pg_typeof | pg_typeof |      pg_typeof      | pg_typeof 
+-----+-----+-------------+-----+------+-----------+-----------+-----------+---------------------+-----------
+ a   | A   | 10.1.0.0/16 | {a} | 1259 | text      | text      | inet      | character varying[] | oid
+(1 row)
+
+ max | min |     max     
+-----+-----+-------------
+ a   | A   | 10.1.0.0/16
+ a   | A   | 10.1.0.0/16
+(2 rows)
+
+create temp table e as select max(v) v, min(n) n, max(c) c, max(ca) ca, max(g) g from d; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'e'::regclass and attnum > 0 order by attnum;
+SELECT 1
+ attname |     format_type     
+---------+---------------------
+ v       | text
+ n       | text
+ c       | inet
+ ca      | character varying[]
+ g       | oid
+(5 rows)
+
+create index on d (v); create index on d (n); set enable_seqscan = off; explain (costs off) select max(v) from d; explain (costs off) select max(v), min(n) from d; select max(v), min(n) from d; select max(v)||'x', max(n)='b' , max(v) = 'a' from d; select * from (select max(v) m from d) x join d on x.m = d.v;
+CREATE INDEX
+CREATE INDEX
+SET
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Only Scan Backward using d_v_idx on d
+                 Index Cond: (v IS NOT NULL)
+(5 rows)
+
+       QUERY PLAN       
+------------------------
+ Aggregate
+   ->  Seq Scan on d
+         Disabled: true
+(3 rows)
+
+ max | min 
+-----+-----
+ a   | A
+(1 row)
+
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ ax       | t        | t
+(1 row)
+
+ m | v | n |     c      | ca  |    g     
+---+---+---+------------+-----+----------
+ a | a | b | 10.0.0.0/8 | {a} | pg_class
+(1 row)
+

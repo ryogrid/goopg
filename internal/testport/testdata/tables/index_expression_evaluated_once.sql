@@ -1,0 +1,12 @@
+create function noisy(i int) returns int language plpgsql immutable as $$ begin raise notice 'noisy(%)', i; return case when i < 0 then null else i end; end $$;
+create function noisy2(i int) returns int language plpgsql immutable as $$ begin raise notice 'noisy2(%)', i; return case when i < 0 then null else i end; end $$;
+create table iu (a int, b int); create unique index iu_a on iu (noisy(a));
+insert into iu values (1, 1); insert into iu values (-1, 1); insert into iu values (1, 2);
+insert into iu values (2, 3) on conflict do nothing;
+insert into iu values (3, 3) on conflict (noisy(a)) do nothing;
+insert into iu values (5, 3);
+update iu set a = 6 where a = 5; update iu set b = 6 where a = 6; update iu set a = 6 where a = 1;
+delete from iu where a = 6;
+create table im (a int, b int); create unique index im_ab on im (noisy(a), noisy2(b)); create index im_b on im (noisy2(b)) where noisy(a) > 0;
+insert into im values (1, 1); insert into im values (-1, 2); insert into im values (1, -2); insert into im values (1, 1);
+set enable_seqscan = off; select * from iu where noisy(a) = 2; select * from im order by a, b;

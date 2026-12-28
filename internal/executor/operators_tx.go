@@ -344,6 +344,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 // production-server Context (which has Pool set).  Must be called BEFORE
 // TxnMgr.Rollback so catalog.DropTable/DropIndex can still find entries.
 func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
+	defer CatalogChanged()
 	sess.runCursorClosesToDepth(0)
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)

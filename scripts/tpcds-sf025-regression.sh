@@ -479,7 +479,7 @@ cmd_load_goopg() {
     log "Initialising fresh goopg cluster at ${SF025_GOOPG_DATA} (port ${SF025_PORT})"
     sf025_goopg_stop
     rm -rf "${SF025_GOOPG_DATA}"
-    "${GOOPG_BIN}" init -D "${SF025_GOOPG_DATA}" >/dev/null
+    "${GOOPG_BIN}" init --locale=C -D "${SF025_GOOPG_DATA}" >/dev/null
     # Measurement convention (2026-09-24): every measurement cluster carries
     # work_mem explicitly in its own postgresql.conf. `goopg init` writes
     # PG's all-commented template, so the line is added here — as

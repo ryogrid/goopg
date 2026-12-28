@@ -69,6 +69,8 @@ type ddlOp struct {
 	// reportProcessed false: its tag is plain REFRESH MATERIALIZED VIEW.
 	processed       int64
 	reportProcessed bool
+	// ofTypedTable allows changes of the columns that a typed table has from its type.
+	ofTypedTable bool
 }
 
 // DDLProcessedReporter is implemented by the DDL operator: ok is true when the
@@ -378,6 +380,7 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 			}
 		}()
 	}
+	defer beginCatalogChange(o.ctx)()
 	defer forgetDomains(o.ctx)
 	defer forgetEnums(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
@@ -3753,13 +3756,6 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			return err
 		}
 	}
-	for _, c := range s.Constraints {
-		if c.ForeignKey != nil {
-			if err := checkForeignReferenced(o.ctx, c.ForeignKey.RefTable); err != nil {
-				return err
-			}
-		}
-	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
 	// not in a permanent schema like public.
 	stmt := *s // may be run again, also by another session
@@ -3783,9 +3779,6 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	}
 	if s.Temporary {
 		s.Name.Schema = o.tempSchema()
-	}
-	if err := o.checkCreateReferences(s); err != nil {
-		return err
 	}
 	// ON COMMIT is only valid on temporary tables (DefineRelation guard,
 	// tablecmds.c:799-803). The implicit pg_temp promotion above has already
@@ -3889,8 +3882,8 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				Message: fmt.Sprintf("type %q does not exist", s.OfType.String())}
 		}
 		ofTypeOID = ct.OID
-		derived := make([]parser.ColumnDef, 0, len(ct.Fields))
-		for _, f := range ct.Fields {
+		derived := make([]parser.ColumnDef, 0, len(ct.Attrs))
+		for _, f := range ct.Visible() {
 			derived = append(derived, parser.ColumnDef{
 				Name:      f.Name,
 				Type:      splitTypeName(compositeFieldColumnType(f.ColType)),
@@ -5611,9 +5604,6 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 			}
 		}
-	if err := o.addTableForeignKeys(s, tbl); err != nil {
-		return err
-	}
 	// Register implicit sequences for SERIAL / BIGSERIAL / SMALLSERIAL columns
 	// and GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
 	// Uses `cols` (not s.Columns) so LIKE-copied identity columns are also covered.
@@ -6090,7 +6080,10 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	// M0143-0003e: the named EXCLUDE constraint block above (:4042, both the
 	// btree-equality and stub-index arms) sets idx.IsExclusion after the same
 	// early sync — tableHasExclusionConstraintIndex joins the trigger too.
-	if (notNullHeapDirty || len(tbl.NamedChecks) > 0 ||
+	if err := o.addTableForeignKeys(s, tbl); err != nil {
+		return err
+	}
+	if (notNullHeapDirty || len(tbl.NamedChecks) > 0 || len(tbl.ForeignKeys) > 0 ||
 		tableHasUniqueConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx)) ||
 		tableHasExclusionConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx))) &&
 		catalogHeapSyncAvailable(o.ctx) {
@@ -6451,13 +6444,22 @@ func resultColumnType(t catalog.Type) catalog.Type {
 // declareResultDomains gives the columns made from a result that are of a domain its
 // base type, as columns declared with one have it, and those of a table's row type
 // the OID of that type.
-func (o *ddlOp) declareResultDomains(cols []catalog.Column) {
+func (o *ddlOp) declareResultDomains(cols []catalog.Column, result optimizer.Schema) {
 	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
 		return
 	}
 	for i := range cols {
 		c := &cols[i]
+		if i < len(result) {
+			c.DeclaredTypeName = declaredDomain(o.ctx, result[i])
+		}
+		if c.DeclaredTypeName != "" {
+			if base, ok := im.DomainBaseType(c.DeclaredTypeName, o.ctx.CurrentDatabaseOid); ok {
+				c.Type = domainColumnType(c.Type, base)
+			}
+			continue
+		}
 		if isBuiltinTypeName(c.Type.Name) {
 			continue
 		}
@@ -6586,7 +6588,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			Name: colName, Type: catalog.Type{Name: typeName, Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, outSchema)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}
@@ -7508,7 +7510,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
-			cols[i] = catalog.Column{Name: name, Type: typ, DeclaredTypeName: declaredTypeOfOrigin(o.ctx, sc)}
+			cols[i] = catalog.Column{Name: name, Type: typ}
 		}
 	} else {
 		// Fallback: use target list when planning fails (0A000 cases or cycles).
@@ -7545,7 +7547,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			return err
 		}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, planSchema)
 	if err := checkAttributeNamesTypes(cols, true); err != nil {
 		if replaced != nil && err.(*ExecError).Code == "42701" { // ATExecAddColumn
 			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
@@ -9018,21 +9020,6 @@ func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
 	return nil
 }
 
-// fkColumnExists reports whether tbl has a live (non-dropped) column named
-// col — a case-sensitive match, mirroring PG's SearchSysCacheAttName lookup in
-// transformColumnNameList (tablecmds.c:13327-13346) and NOT the
-// case-insensitive InMemory.LookupColumn. The scan is the same dropped-skipping
-// pattern resolveAnalyzeColumns uses (operators_analyze.go:141-146).
-// M0134-0002 C4 (ADD FOREIGN KEY column validation).
-func fkColumnExists(tbl *catalog.Table, col string) bool {
-	for i := range tbl.Columns {
-		if tbl.Columns[i].Name == col && !tbl.Columns[i].Dropped {
-			return true
-		}
-	}
-	return false
-}
-
 // fkConstraintNameInUse reports whether name is already a constraint on tbl
 // across every kind execAlterTableDropConstraint enumerates: FK + CHECK +
 // PK/UNIQUE/EXCLUDE index + named NOT NULL. Mirrors PG's ConstraintNameIsUsed
@@ -9217,6 +9204,13 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 }
 
 func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
+	for i := range s.Actions {
+		if s.Actions[i].DetachConcurrently {
+			if err := preventInTransactionBlock(o.ctx, "ALTER TABLE ... DETACH CONCURRENTLY"); err != nil {
+				return err
+			}
+		}
+	}
 	if tbl, ok := o.lookupTableWithSearch(s.Name); ok {
 		if err := checkForeignDroppedColumn(tbl); err != nil {
 			return err
@@ -9497,6 +9491,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// Other ALTER actions on index: silently accept in v0.
 			return nil
 		}
+		if ct := compositeRelation(o.ctx, s.Name); ct != nil {
+			return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is a composite type", ct.Name), Hint: "Use ALTER TYPE instead."}
+		}
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 			return nil
@@ -9665,13 +9662,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			refTbl, ok := lookupTableOnSearchPath(o.ctx, act.RefTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
-				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.RefTable.String())}
-			}
-			if err := checkForeignReferenced(o.ctx, act.RefTable); err != nil {
-				return err
-			}
-			if err := checkReferencedPersistence(tbl.Temp, tbl.Unlogged, refTbl); err != nil {
-				return err
+				return o.checkForeignKey(tbl, act.RefTable, catalog.ForeignKey{})
 			}
 			// 42710 duplicate-name guard: an explicit CONSTRAINT name must not
 			// collide with a constraint of any kind already on the table (FK +
@@ -9682,25 +9673,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// branch. No errposition. M0134-0002 C4.
 			if act.ConstraintName != "" && o.fkConstraintNameInUse(tbl, act.ConstraintName) {
 				return &ExecError{Code: "42710", Pos: 0, Message: fmt.Sprintf("constraint %q for relation %q already exists", act.ConstraintName, tbl.Name)}
-			}
-			// 42703 source-column check: each local column must exist on the
-			// altered table (case-sensitive, dropped-skipping — transformColumnNameList,
-			// tablecmds.c:13327-13346). No errposition. M0134-0002 C4.
-			for _, c := range act.Columns {
-				if !fkColumnExists(tbl, c) {
-					return &ExecError{Code: "42703", Pos: 0, Message: fmt.Sprintf("column %q referenced in foreign key constraint does not exist", c)}
-				}
-			}
-			// 42703 ref-column check: same scan against the referenced table,
-			// skipped entirely when no ref columns are named (PG infers the PK —
-			// transformFkeyGetPrimaryKey, tablecmds.c:13382; goopg's scan infers
-			// via pkColumns). Source columns resolve before ref columns
-			// (ATAddForeignKeyConstraint :10166 then :10192/10205). No errposition.
-			// M0134-0002 C4.
-			for _, c := range act.RefColumns {
-				if !fkColumnExists(refTbl, c) {
-					return &ExecError{Code: "42703", Pos: 0, Message: fmt.Sprintf("column %q referenced in foreign key constraint does not exist", c)}
-				}
 			}
 			// Surface the FK in pg_constraint (contype='f') so pg_dump can
 			// re-emit it: honour an explicit CONSTRAINT name, else PG's
@@ -9726,10 +9698,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 
 				InitiallyDeferred: act.InitiallyDeferred,
 			}
-			if err := checkReferencedIndex(o.ctx, fk); err != nil {
-				return err
-			}
-			if err := checkFkeyPermissions(o.ctx, fk); err != nil {
+			if err := o.checkForeignKey(tbl, act.RefTable, fk); err != nil {
 				return err
 			}
 			// 23503 existing-row scan: unless NOT VALID, ADD FOREIGN KEY validates
@@ -10236,14 +10205,35 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !ok {
 				break
 			}
+			action := alterActionName(act.Kind)
+			if act.DetachFinalize {
+				action += " ... FINALIZE"
+			}
 			if tbl.PartitionMethod == "" {
 				return &ExecError{Code: "42809",
-					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", action, tbl.Name),
 					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+			if act.DetachConcurrently {
+				d, err := describePartitions(o.ctx, tbl)
+				if err != nil {
+					return err
+				}
+				if d.DefaultIndex() >= 0 {
+					return &ExecError{Code: "55000", Message: "cannot detach partitions concurrently when a default partition exists"}
+				}
 			}
 			childTbl, err := o.partitionByName(act.DetachPartitionChild)
 			if err != nil {
 				return err
+			}
+			if pending := childTbl.PartitionParentOID == tbl.OID && childTbl.DetachPendingEpoch != 0; pending && !act.DetachConcurrently && !act.DetachFinalize {
+				return &ExecError{Code: "55000", Message: fmt.Sprintf("cannot detach partition \"%s\"", childTbl.Name),
+					Detail: "The partition is being detached concurrently or has an unfinished detach.",
+					Hint:   "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation."}
+			} else if childTbl.PartitionParentOID == tbl.OID && !pending && act.DetachFinalize {
+				return &ExecError{Code: "55000", Message: fmt.Sprintf("cannot complete detaching partition \"%s\"", childTbl.Name),
+					Detail: "There's no pending concurrent detach."}
 			}
 			if childTbl.PartitionParentOID != tbl.OID {
 				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
@@ -10303,7 +10293,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						}
 						return &ExecError{Code: "55000", Pos: act.Pos(),
 							Message: fmt.Sprintf("partition %q already pending detach in partitioned table %q",
-								sib.Name, parentSchema+"."+tbl.Name)}
+								sib.Name, parentSchema+"."+tbl.Name),
+							Hint: "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation."}
 					}
 				}
 				if ferr := detachPartitionFKRefCheck(o.ctx, tbl, childTbl); ferr != nil {
@@ -10311,6 +10302,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						ee.Pos = act.Pos()
 					}
 					return ferr
+				}
+				if !strings.EqualFold(tbl.PartitionMethod, "hash") {
+					if err := o.constrainDetached(childTbl); err != nil {
+						return err
+					}
 				}
 				epoch := transam.NextPartitionDetachEpoch()
 				im.MarkPartitionDetachPending(childTbl.OID, epoch)
@@ -10335,20 +10331,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					werr = o.ctx.waitForRelationLockers(o.ctx.Catalog.RelFileNode(wr))
 				}
-				if werr == nil && o.ctx.TxnMgr != nil {
-					werr = o.ctx.TxnMgr.WaitForPinnedSnapshotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle)
-					// WaitForPinnedSnapshotsToCommit returns the raw context error
-					// (context.Canceled / DeadlineExceeded) on interruption, not an
-					// ExecError; map it to the matching SQLSTATE-57014 cancel/timeout
-					// message exactly as the lock-wait helpers do, so a cancel during
-					// the pinned-snapshot wait reports "canceling statement due to user
-					// request" rather than the bare "context canceled". M0118-0008
-					// (detach-partition-concurrently-4). Design 0118-0063.
-					if werr != nil {
-						if ee := lockWaitCancelError(werr); ee != nil {
-							werr = ee
-						}
-					}
+				if werr == nil {
+					werr = o.waitForPinnedSnapshots()
 				}
 				if werr != nil {
 					// Interrupted before finalize (lock/statement timeout, cancel):
@@ -10470,6 +10454,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					return werr
 				}
+				if act.DetachFinalize {
+					// The session that was interrupted may not have waited for them.
+					if err := o.waitForPinnedSnapshots(); err != nil {
+						return err
+					}
+				}
 				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
@@ -10524,6 +10514,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			oldObjName := tbl.ExplicitName()
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
+			if compositeRelation(o.ctx, parser.ObjectName{Schema: cmpOrPublic(tbl.Schema), Name: newName}) != nil {
+				return relationExists(newName)
+			}
 			rename := func() error {
 				if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 					return &ExecError{Code: "42P07", Message: err.Error()}
@@ -10572,7 +10565,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// check in renameatt_check (postgres/src/backend/commands/
 			// tablecmds.c:3798-3802), which runs before the ONLY+children
 			// check just below. 42809, no errposition.
-			if tbl.OfTypeOID != 0 {
+			if tbl.OfTypeOID != 0 && !o.ofTypedTable {
 				return &ExecError{Code: "42809", Pos: 0, Message: "cannot rename column of typed table"}
 			}
 
@@ -11659,7 +11652,7 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 	// require that the order also match. However, attnotnull need not match.
 	// tablecmds.c:18255-18317.
 	colIdx := 0
-	for _, f := range ct.Fields {
+	for _, f := range ct.Visible() {
 		// Get the next non-dropped table attribute.
 		var col *catalog.Column
 		for {
@@ -14279,15 +14272,9 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl)
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
+						typ = indexKeyColumn(o.ctx.inMemory(), typ, tbl.DBOid).Type
 						if !isSupportedBTreeKeyType(typ.Name) {
-							// Also accept user-defined enum types (M0097-0022)
-							// and composite types (record_ops, M0149-0046b).
-							isEnum := false
-							if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-								_, isEnum = im.LookupEnum(typ.Name)
-								isEnum = isEnum || len(im.LookupCompositeTypeFields(typ.Name)) > 0
-							}
-							if !isEnum {
+							if o.ctx.inMemory().TypeClass(typ, tbl.DBOid) == 0 {
 								return btreeKeyTypeRejectionError(typ.Name, pos)
 							}
 						}
@@ -14305,14 +14292,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			return checkIndexColumns(tbl, []string{name}, xp != nil && xp.IsConstraint)
 		}
 		if !isSupportedBTreeKeyType(col.Type.Name) {
-			// Also accept user-defined enum types (M0097-0022) and
-			// composite types (record_ops, M0149-0046b).
-			isEnum := false
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				_, isEnum = im.LookupEnum(col.Type.Name)
-				isEnum = isEnum || len(im.LookupCompositeTypeFields(col.Type.Name)) > 0
-			}
-			if !isEnum {
+			if col.Type.Class == 0 {
 				return btreeKeyTypeRejectionError(col.Type.Name, pos)
 			}
 		}
@@ -14439,7 +14419,6 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		}
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-	var buildErr error
 	var predExpr optimizer.Expr
 	checkDup := unique
 	if xp != nil {
@@ -14451,8 +14430,10 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	// M0119-0006: resolve expression key columns so the build indexes them too.
 	// Before this, `CREATE INDEX ON t(lower(c))` over pre-existing rows built an
 	// EMPTY index while INSERT-time maintenance did populate it.
-	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx)
-	buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
+	keyExprs, _, buildErr := indexBuildExprs(o.ctx.inMemory(), idx, tbl)
+	if buildErr == nil {
+		buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
+	}
 	if buildErr != nil && xp != nil && xp.Concurrent {
 		// The concurrent build failed after PG's phase 1 committed the
 		// index: it stays, empty, not ready and not valid, until DROP INDEX
@@ -15106,31 +15087,6 @@ func encodeCompositeBTreeKeyWithExprs(ctx *Context, row Row, cols []*catalog.Col
 	return out, false, nil
 }
 
-// resolveIndexKeyExprs resolves idx's stored expression key columns
-// (idx.ColExprs, set where idx.Columns[i] == "") against tbl so the bulk-build
-// path can evaluate them per row. Returns nil when idx has no expression key
-// column, which keeps every plain index on the byte-for-byte-unchanged path.
-func resolveIndexKeyExprs(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index) []optimizer.Expr {
-	if idx == nil || len(idx.ColExprs) == 0 {
-		return nil
-	}
-	var out []optimizer.Expr
-	for i, name := range idx.Columns {
-		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
-			continue
-		}
-		planExpr, err := optimizer.ResolveIndexPredicate(cat, *idx.ColExprs[i], tbl)
-		if err != nil || planExpr == nil {
-			continue
-		}
-		if out == nil {
-			out = make([]optimizer.Expr, len(idx.Columns))
-		}
-		out[i] = planExpr
-	}
-	return out
-}
-
 // nndNullKeyDedupKey builds an in-memory-only dedup key for a row that has at
 // least one NULL key column, used to validate NULLS NOT DISTINCT uniqueness
 // during index build. Each key column contributes a presence byte
@@ -15185,7 +15141,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 	// Composite (row) type: record_ops, keyed field by field
 	// (btree_record_key.go). M0149-0046b.
 	if !isSupportedBTreeKeyType(col.Type.Name) {
-		if fields, ok := compositeKeyFields(ctx, col.Type.Name); ok {
+		if fields, ok := compositeKeyFields(ctx, col.Type); ok {
 			return encodeRecordBTreeKey(ctx, v, col, fields, pos)
 		}
 	}
@@ -18470,7 +18426,7 @@ func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType
 		RelOid: catalog.AttributeRelationId,
 		Fork:   storage.MainFork,
 	}
-	for i, field := range ct.Fields {
+	for i, field := range ct.Attrs {
 		attnum := i + 1 // 1-based
 		compRow := buildUserPGAttributeRowForCompositeField(ctx.Catalog, ct, field, attnum)
 		attrTID, err := writeHeapRowCanonical(ctx, attrRel, pgAttributeColumnsPG18(), compRow)
@@ -20505,7 +20461,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		}
 		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, schema)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}
@@ -21730,7 +21686,7 @@ func domainColumnType(t, base catalog.Type) catalog.Type {
 	if t.IsArray && base.IsArray {
 		base.Name += "[]"
 	}
-	t.Name, t.IsArray = base.Name, t.IsArray || base.IsArray
+	t.Name, t.IsArray, t.RowTypeOID = base.Name, t.IsArray || base.IsArray, base.RowTypeOID
 	if len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}
@@ -22976,8 +22932,8 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if !ok {
 			ct := im.LookupCompositeType(typeLookupName(s.ObjName), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if ct != nil && ct.RelOID != 0 && (s.ObjName.Schema == "" || s.ObjName.Schema == cmpOrPublic(im.SchemaNameForOID(ct.NamespaceOID))) {
-				for i, f := range ct.Fields {
-					if f.Name == s.SubName {
+				for i, f := range ct.Attrs {
+					if f.Name == s.SubName && !f.Dropped {
 						return setComment(o.ctx, oidPgClass, ct.RelOID, int32(i+1), s.Description)
 					}
 				}
@@ -24192,177 +24148,14 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		return nil
 	}
 	cat = cat.ByBareTypeName()
-	// Multi-subcommand ALTER TYPE — a comma-combined list of ADD/DROP/ALTER
-	// ATTRIBUTE actions (DU-002 slice 260). The single-subcommand forms keep
-	// their proven dedicated branches below (the parser mirrors AttrCmds[0] into
-	// the legacy scalar fields), so this only fires when more than one action was
-	// combined. execAlterTypeAttrCmds folds every action into one field slice and
-	// re-syncs the composite heap once.
-	if len(s.AttrCmds) > 1 {
-		return o.execAlterTypeAttrCmds(cat, s)
+	if len(s.AttrCmds) > 0 {
+		return o.alterAttributes(cat, s)
+	}
+	if s.RenameAttrOld != "" {
+		return o.renameAttribute(cat, s)
 	}
 	if s.SetOptions != nil {
 		return o.execAlterTypeSetOptions(cat, s)
-	}
-	// ADD ATTRIBUTE col_name type — append a field to a composite type so the
-	// new attribute round-trips through pg_dump's dumpCompositeType. DU-002
-	// slice 253. The composite type's OIDs (type / `_name` array / implicit
-	// pg_class relation) are stable across re-registration, so we stamp xmax on
-	// the existing heap rows and re-sync the full row set with the appended
-	// field — there is no in-place pg_attribute update / relnatts bump path.
-	if s.AddAttrName != "" {
-		ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-		if ct == nil {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("type %q does not exist", s.Name)}
-		}
-		for _, f := range ct.Fields {
-			if f.Name == s.AddAttrName {
-				return &ExecError{Code: "42701", Pos: s.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q already exists", s.AddAttrName, s.Name)}
-			}
-		}
-		// ATExecAddColumn: USAGE on the attribute type (M0148-0001j3).
-		if err := attributeTypeName(o.ctx, s.AddAttrType, s.AttrCmds[0].TypePos()); err != nil {
-			return err
-		}
-		if err := o.checkTypeFor(ct.TempOwner != "", s.AddAttrType); err != nil {
-			return err
-		}
-		if err := checkAttributeType(o.ctx, s.AddAttrName, compositeFieldColumnType(s.AddAttrType)); err != nil {
-			return err
-		}
-		if err := checkAttributeCollation(o.ctx, s.AttrCmds[0]); err != nil {
-			return err
-		}
-		newFields := make([]catalog.CompositeField, len(ct.Fields)+1)
-		copy(newFields, ct.Fields)
-		newFields[len(ct.Fields)] = catalog.CompositeField{Name: s.AddAttrName, ColType: s.AddAttrType, Collation: s.AddAttrCollation}
-		// Stamp xmax on the existing composite heap rows (pg_type ×2, the
-		// implicit pg_class relation + its pg_attribute field rows) before the
-		// re-sync re-writes them, mirroring execDropType's composite branch.
-		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
-		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
-		return nil
-	}
-	// RENAME ATTRIBUTE old TO new — rename a composite type field so the new
-	// name round-trips through pg_dump's dumpCompositeType. DU-002 slice 254.
-	// Same re-sync mechanism as ADD ATTRIBUTE: the composite's OIDs are stable
-	// across re-registration, so stamp xmax on the existing heap rows and
-	// re-sync the field set with the renamed attribute.
-	if s.RenameAttrOld != "" {
-		ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-		if ct == nil {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("type %q does not exist", s.Name)}
-		}
-		idx := -1
-		for i, f := range ct.Fields {
-			if f.Name == s.RenameAttrOld {
-				idx = i
-			}
-			if f.Name == s.RenameAttrNew {
-				return &ExecError{Code: "42701", Pos: s.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q already exists", s.RenameAttrNew, s.Name)}
-			}
-		}
-		if idx < 0 {
-			return &ExecError{Code: "42703", Pos: s.Pos(),
-				Message: fmt.Sprintf("column %q does not exist", s.RenameAttrOld)}
-		}
-		newFields := make([]catalog.CompositeField, len(ct.Fields))
-		copy(newFields, ct.Fields)
-		newFields[idx].Name = s.RenameAttrNew
-		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
-		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
-		return nil
-	}
-	// DROP ATTRIBUTE [IF EXISTS] attname — remove a composite type field so it no
-	// longer round-trips through pg_dump's dumpCompositeType. DU-002 slice 255.
-	// Same re-sync mechanism as ADD/RENAME ATTRIBUTE: the composite's OIDs are
-	// stable across re-registration, so stamp xmax on the existing heap rows and
-	// re-sync the field set without the dropped attribute.
-	if s.DropAttrName != "" {
-		ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-		if ct == nil {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("type %q does not exist", s.Name)}
-		}
-		idx := -1
-		for i, f := range ct.Fields {
-			if f.Name == s.DropAttrName {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			// Match PG renameatt/dropatt: "column %q of relation %q does not
-			// exist"; IF EXISTS downgrades the error to a skipping NOTICE.
-			if s.DropAttrIfExists {
-				o.ctx.AddNotice(fmt.Sprintf("column %q of relation %q does not exist, skipping", s.DropAttrName, s.Name))
-				return nil
-			}
-			return &ExecError{Code: "42703", Pos: s.Pos(),
-				Message: fmt.Sprintf("column %q of relation %q does not exist", s.DropAttrName, s.Name)}
-		}
-		newFields := make([]catalog.CompositeField, 0, len(ct.Fields)-1)
-		newFields = append(newFields, ct.Fields[:idx]...)
-		newFields = append(newFields, ct.Fields[idx+1:]...)
-		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
-		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
-		return nil
-	}
-	// ALTER ATTRIBUTE attname [SET DATA] TYPE newtype — re-type a composite type
-	// field in place so the new type round-trips through pg_dump's
-	// dumpCompositeType. DU-002 slice 256. Same re-sync mechanism as ADD/RENAME/
-	// DROP ATTRIBUTE: the composite's OIDs are stable across re-registration, so
-	// stamp xmax on the existing heap rows and re-sync the field set with the
-	// re-typed attribute (syncCompositeTypeToCatalogHeap re-resolves ColType to
-	// atttypid/atttypmod, so a typmod like numeric(12,3) survives intact).
-	if s.AlterAttrName != "" {
-		ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-		if ct == nil {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("type %q does not exist", s.Name)}
-		}
-		idx := -1
-		for i, f := range ct.Fields {
-			if f.Name == s.AlterAttrName {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			return &ExecError{Code: "42703", Pos: s.Pos(),
-				Message: fmt.Sprintf("column %q of relation %q does not exist", s.AlterAttrName, s.Name)}
-		}
-		// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
-		if err := attributeTypeName(o.ctx, s.AlterAttrType, s.AttrCmds[0].TypePos()); err != nil {
-			return err
-		}
-		if err := o.checkTypeFor(ct.TempOwner != "", s.AlterAttrType); err != nil {
-			return err
-		}
-		if err := checkAttributeType(o.ctx, s.AlterAttrName, compositeFieldColumnType(s.AlterAttrType)); err != nil {
-			return err
-		}
-		if err := checkAttributeCollation(o.ctx, s.AttrCmds[0]); err != nil {
-			return err
-		}
-		newFields := make([]catalog.CompositeField, len(ct.Fields))
-		copy(newFields, ct.Fields)
-		newFields[idx].ColType = s.AlterAttrType
-		// ALTER ATTRIBUTE … TYPE replaces the attribute's type, so the prior
-		// collation no longer applies: set it from an explicit COLLATE clause if
-		// present (DU-002 slice 259), else reset to the new type's default (empty).
-		newFields[idx].Collation = s.AlterAttrCollation
-		o.deleteCompositeCatalogRows(ct)
-		ct2 := cat.RegisterCompositeTypeIn(s.Name, newFields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
-		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
-		return nil
 	}
 	if s.RenamesValue {
 		return o.renameEnumLabel(cat, s)
@@ -24458,102 +24251,8 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	return nil // unmodelled ALTER TYPE variant — no-op
 }
 
-// execAlterTypeAttrCmds applies a comma-combined list of ALTER TYPE attribute
-// subcommands (ADD/DROP/ALTER ATTRIBUTE) to a composite type in one shot. It
-// folds every subcommand into a working field slice — reusing the same
-// per-subcommand validation and SQLSTATEs as the single-subcommand branches in
-// execAlterType — then stamps xmax on the existing composite heap rows once and
-// re-syncs the final field set. The composite's OIDs (type / `_name` array /
-// implicit pg_class relation) are stable across re-registration, so a single
-// re-sync suffices and every changed attribute round-trips through pg_dump's
-// dumpCompositeType. Subcommands are processed left to right, so each one sees
-// the result of its predecessors (e.g. ADD a, then ALTER a TYPE …). DU-002
-// slice 260 (multi-subcommand ALTER TYPE).
-func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterTypeStmt) error {
-	ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
-	if ct == nil {
-		return &ExecError{Code: "42704", Pos: s.Pos(),
-			Message: fmt.Sprintf("type %q does not exist", s.Name)}
-	}
-	fields := make([]catalog.CompositeField, len(ct.Fields))
-	copy(fields, ct.Fields)
-	for _, cmd := range s.AttrCmds {
-		// ALTER TYPE … ADD / ALTER ATTRIBUTE … TYPE: USAGE on the attribute
-		// type (ATExecAddColumn / ATPrepAlterColumnType; M0148-0001j3).
-		if cmd.Kind == "add" || cmd.Kind == "alter" {
-			if err := attributeTypeName(o.ctx, cmd.Type, cmd.TypePos()); err != nil {
-				return err
-			}
-			if err := o.checkTypeFor(ct.TempOwner != "", cmd.Type); err != nil {
-				return err
-			}
-		}
-		switch cmd.Kind {
-		case "add":
-			for _, f := range fields {
-				if f.Name == cmd.Name {
-					return &ExecError{Code: "42701", Pos: s.Pos(),
-						Message: fmt.Sprintf("column %q of relation %q already exists", cmd.Name, s.Name)}
-				}
-			}
-			if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
-				return err
-			}
-			if err := checkAttributeCollation(o.ctx, cmd); err != nil {
-				return err
-			}
-			fields = append(fields, catalog.CompositeField{Name: cmd.Name, ColType: cmd.Type, Collation: cmd.Collation})
-		case "drop":
-			idx := -1
-			for i, f := range fields {
-				if f.Name == cmd.Name {
-					idx = i
-					break
-				}
-			}
-			if idx < 0 {
-				// IF EXISTS downgrades the missing-attribute error to a skipping NOTICE.
-				if cmd.IfExists {
-					o.ctx.AddNotice(fmt.Sprintf("column %q of relation %q does not exist, skipping", cmd.Name, s.Name))
-					continue
-				}
-				return &ExecError{Code: "42703", Pos: s.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q does not exist", cmd.Name, s.Name)}
-			}
-			fields = append(fields[:idx], fields[idx+1:]...)
-		case "alter":
-			idx := -1
-			for i, f := range fields {
-				if f.Name == cmd.Name {
-					idx = i
-					break
-				}
-			}
-			if idx < 0 {
-				return &ExecError{Code: "42703", Pos: s.Pos(),
-					Message: fmt.Sprintf("column %q of relation %q does not exist", cmd.Name, s.Name)}
-			}
-			if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
-				return err
-			}
-			if err := checkAttributeCollation(o.ctx, cmd); err != nil {
-				return err
-			}
-			// ALTER ATTRIBUTE … TYPE replaces the type, so the prior collation no
-			// longer applies: set it from an explicit COLLATE clause if present,
-			// else reset to the new type's default (empty). Mirrors slice 256/259.
-			fields[idx].ColType = cmd.Type
-			fields[idx].Collation = cmd.Collation
-		}
-	}
-	o.replaceCompositeFields(cat, ct, fields)
-	return nil
-}
-
-// replaceCompositeFields installs a composite type's new attribute list: one
-// xmax-stamp of its pg_type / pg_class / pg_attribute rows and one re-sync
-// (see execAlterType's single-subcommand branches for the per-relation
-// rationale). Shared with DROP TYPE … CASCADE's attribute drop (M0148-0001j2).
+// replaceCompositeFields gives a composite type a new list of attributes and writes its
+// rows in pg_type, pg_class and pg_attribute anew.
 func (o *ddlOp) replaceCompositeFields(cat *catalog.InMemory, ct *catalog.CompositeType, fields []catalog.CompositeField) {
 	o.deleteCompositeCatalogRows(ct)
 	ct2 := cat.RegisterCompositeTypeIn(ct.Name, fields, ct.NamespaceOID, o.ctx.CurrentDatabaseOid)
@@ -25357,7 +25056,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	// (postgres/src/backend/commands/tablecmds.c:9260-9263), which runs in
 	// PG's prep pass before ATExecDropColumn's checks below — precedes even
 	// the IF EXISTS / column-existence check. 42809, no errposition.
-	if tbl.OfTypeOID != 0 && !fromDependency {
+	if tbl.OfTypeOID != 0 && !fromDependency && !o.ofTypedTable {
 		return &ExecError{Code: "42809", Pos: 0, Message: "cannot drop column from typed table"}
 	}
 	if err := o.ctx.lockForRewrite(tbl); err != nil {
@@ -25527,7 +25226,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// tablecmds.c:14395-14400), which runs before the column-existence
 	// lookup just below — unlike its DROP/RENAME siblings this one DOES
 	// carry parser_errposition(pstate, def->location), so Pos is act.Pos().
-	if tbl.OfTypeOID != 0 {
+	if tbl.OfTypeOID != 0 && !o.ofTypedTable {
 		return &ExecError{Code: "42809", Pos: act.Pos(), Message: "cannot alter column type of typed table"}
 	}
 	colIdx := -1
@@ -26492,6 +26191,35 @@ func isBuiltinTypeName(name string) bool {
 		return true
 	}
 	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
+}
+
+// waitForPinnedSnapshots waits for the transactions with a snapshot of their own, which
+// can still see a partition that is being detached.
+func (o *ddlOp) waitForPinnedSnapshots() error {
+	if o.ctx.TxnMgr == nil {
+		return nil
+	}
+	err := o.ctx.TxnMgr.WaitForPinnedSnapshotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle)
+	if ee := lockWaitCancelError(err); err != nil && ee != nil {
+		return ee
+	}
+	return err
+}
+
+// constrainDetached is DetachAddConstraintIfNeeded: a partition that is detached
+// concurrently gets its partition constraint as a CHECK constraint.
+func (o *ddlOp) constrainDetached(part *catalog.Table) error {
+	cond, err := partitionConstraint(o.ctx, part, true)
+	if err != nil || cond == "" || optimizer.ImpliedByConstraints(o.ctx.Catalog, part, cond) {
+		return err
+	}
+	expr, err := bindCheck(o.ctx, cond, part.Name, part.Columns)
+	if err != nil {
+		return err
+	}
+	name := o.autoCheckName(part, expr)
+	part.AddCheckFull(name, expr, o.allocConstraintOID(name), false, false, false)
+	return o.cascadeCheckToChildren(part, name, expr, false, false, false)
 }
 
 // partitionByName finds the table of ATTACH or DETACH PARTITION.

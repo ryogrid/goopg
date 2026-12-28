@@ -139,7 +139,6 @@ func (c *InMemory) dropSessionTempTypesLocked(owner string) {
 	for k := range c.compositeTypeNames {
 		if strings.HasPrefix(k, prefix) {
 			delete(c.compositeTypeNames, k)
-			delete(c.compositeTypeFields, k)
 			delete(c.compositeTypes, k)
 		}
 	}

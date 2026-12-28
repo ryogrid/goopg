@@ -107,8 +107,8 @@ func TestAlterTypeRenameToComposite(t *testing.T) {
 	if ct == nil {
 		t.Fatal("renamed composite type not found via LookupCompositeType")
 	}
-	if len(ct.Fields) != 1 || ct.Fields[0].Name != "x" {
-		t.Errorf("Fields after rename = %+v, want [{x ...}] (rename must preserve fields)", ct.Fields)
+	if len(ct.Attrs) != 1 || ct.Attrs[0].Name != "x" {
+		t.Errorf("Fields after rename = %+v, want [{x ...}] (rename must preserve fields)", ct.Attrs)
 	}
 }
 

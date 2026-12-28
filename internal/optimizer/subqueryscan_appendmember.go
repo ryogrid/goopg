@@ -131,9 +131,12 @@ func wrapAppendRelArm(arm Node, member int, label *appendRelLabel) Node {
 	if sq, ok := arm.(*SubqueryScan); ok && sq.appendRel != nil {
 		return arm
 	}
-	return &SubqueryScan{pos: arm.Pos(), Alias: fmt.Sprintf("*SELECT* %d", member), Child: arm,
+	return &SubqueryScan{pos: arm.Pos(), Alias: appendMemberName(member), Child: arm,
 		schema: arm.Output(), appendRel: label}
 }
+
+// appendMemberName is the name of the subquery that pull_up_simple_union_all makes.
+func appendMemberName(member int) string { return fmt.Sprintf("*SELECT* %d", member) }
 
 // recordAppendRelBinding fills the label of the appendrel leaf `inner` with
 // the leaf's binding — its sourceIdx and column names, the coordinates the

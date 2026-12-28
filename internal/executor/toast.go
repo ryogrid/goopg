@@ -228,7 +228,7 @@ func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Dat
 		d = NewBytesDatum(b)
 	}
 	var data []byte
-	if isToastableType(col.Type.Name) && !col.Type.IsArray {
+	if isToastableType(col.Type.Name) && !col.Type.IsArray && col.Type.Class == 0 {
 		switch d.Kind {
 		case KindString:
 			// M0143-0007b slice 2: a width-carrying bpchar is stored
@@ -316,7 +316,7 @@ func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bo
 	case !pgPhysicalTypeIsVarlena(col.Type):
 		return nil, false, nil
 	case col.Type.IsArray:
-		if d.Kind != KindString || arrayStoredBound(name, len(d.StringValue())) <= limit {
+		if d.Kind != KindString || arrayStoredBound(col.Type, len(d.StringValue())) <= limit {
 			return nil, false, nil
 		}
 	case name == "numeric" || name == "decimal":
@@ -324,6 +324,9 @@ func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bo
 			return nil, false, nil
 		}
 	default:
+		if v := storedValueOf(&d); v != nil && len(v.stored)+4 <= limit && v.isOf(ctx, &col.Type) {
+			return nil, false, nil
+		}
 		// The fields of a row can take more bytes than their text.
 		if d.Kind != KindString || len(d.StringValue()) <= limit/32 {
 			return nil, false, nil
@@ -352,8 +355,11 @@ func longValue(ctx *Context, col catalog.Column, d Datum, limit int) ([]byte, bo
 
 // arrayStoredBound is an upper bound of the size of a stored array whose text
 // has n bytes: an element takes a separator and a character at least.
-func arrayStoredBound(elem string, n int) int {
-	_, size, _, varlena, ok := arrayElemTypeInfo(elem)
+func arrayStoredBound(t catalog.Type, n int) int {
+	if t.Class != 0 && t.Class != catalog.ClassEnum {
+		return arrayHeaderSize + 32*n // "()" has a header too
+	}
+	_, size, _, varlena, ok := arrayElemTypeInfo(t.Name)
 	if varlena || !ok {
 		return arrayHeaderSize + n + 8*(n/2+1)
 	}

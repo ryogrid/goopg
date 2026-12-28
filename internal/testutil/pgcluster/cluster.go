@@ -199,6 +199,8 @@ func (c *Cluster) runInitdb() error {
 		"-U", c.user,
 		"--auth-local=trust", "--auth-host=trust",
 		"--no-sync",
+		// Not the locale of the environment; the encoding is that of `goopg init`.
+		"--locale=C", "--encoding=UTF8",
 	)
 	cmd.Args = append(cmd.Args, c.initDBArgs...)
 	cmd.Env = c.env()
