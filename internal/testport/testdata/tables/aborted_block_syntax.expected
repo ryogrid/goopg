@@ -1,0 +1,43 @@
+-- A statement is parsed before a failed transaction block refuses it
+BEGIN;
+BEGIN
+SELECT 1/0;
+ERROR:  division by zero
+SELECT 1;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+SELEC 1;
+ERROR:  syntax error at or near "SELEC"
+LINE 1: SELEC 1;
+        ^
+SELECT FROM WHERE;
+ERROR:  syntax error at or near "WHERE"
+LINE 1: SELECT FROM WHERE;
+                    ^
+SHOW work_mem;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+SET work_mem = '1MB';
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+SELECT nosuch FROM nosuch;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+SAVEPOINT a;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+VACUUM;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+COPY pg_class TO stdout;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+SELECT 1; SELEC 2;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  syntax error at or near "SELEC"
+LINE 1: SELEC 2;
+        ^
+SELECT 1; SELECT 2;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK;
+ROLLBACK
+SELECT 1;
+ ?column? 
+----------
+        1
+(1 row)
+

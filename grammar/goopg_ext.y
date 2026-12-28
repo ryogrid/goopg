@@ -109,14 +109,14 @@ create_table_stmt:
 part_bound_spec2:
 		FOR VALUES IN_P '(' expr_list ')'
 			{
-				$$ = &partBound{inVals: $5}
+				$$ = &partBound{inVals: $5, boundPos: $<p>3}
 			}
 	/* A range bound's elements are NOT plain expressions: bare MINVALUE and
 	   MAXVALUE are sentinels with their own node, and both are unreserved
 	   words that a_expr would otherwise read as column references. */
 	| FOR VALUES FROM '(' expr_list ')' TO '(' expr_list ')'
 			{
-				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9)}
+				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9), boundPos: $<p>3}
 			}
 	/* MODULUS / REMAINDER are not kwlist keywords in this build, so they arrive
 	   as plain IDENTs; the action validates the spelling. begin_pos is reduced
@@ -127,7 +127,7 @@ part_bound_spec2:
 				if !eqFold($6, "modulus") || !eqFold($9, "remainder") {
 					lerr(yylex, "expected MODULUS m, REMAINDER r", yylex.(*lexerState).lastConsumedPos())
 				}
-				$$ = &partBound{modulus: m, remainder: r, isHash: true, hashPos: $5}
+				$$ = &partBound{modulus: m, remainder: r, isHash: true, boundPos: $5}
 			}
 	| DEFAULT
 			{
@@ -604,7 +604,7 @@ ct_tail_item:
 				i.partOf = par
 				b := $4.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+				i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 				$$ = i
 			}
 	/* `PARTITION OF p ( elements ) bound` — gram.y's OptTypedTableElementList
@@ -619,7 +619,7 @@ ct_tail_item:
 				i.partOf = objectNameFromQn($3)
 				b := $7.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+				i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 				i.partOfElems = val($5)
 				$$ = i
 			}
@@ -1535,7 +1535,7 @@ alter_table_action:
 			{
 				b := $4.(*partBound)
 				a := NewATAttachPartition($<p>3, objectNameFromQn($3), b.from, b.to, b.inVals, b.isDefault)
-				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.hashPos)
+				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.boundPos)
 				$$ = a
 			}
 	| DETACH PARTITION qualified_name opt_detach_tail
