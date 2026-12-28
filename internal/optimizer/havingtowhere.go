@@ -58,23 +58,10 @@ func moveHavingToWhere(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSett
 		return s
 	}
 	out := *s
-	where := s.Where
-	for _, c := range move {
-		if where == nil {
-			where = c
-			continue
-		}
-		where = &parser.BinaryOp{Op: parser.OpAnd, Left: where, Right: c}
+	if s.Where != nil {
+		move = append([]parser.Expr{s.Where}, move...)
 	}
-	out.Where = where
-	out.Having = nil
-	for _, c := range keep {
-		if out.Having == nil {
-			out.Having = c
-			continue
-		}
-		out.Having = &parser.BinaryOp{Op: parser.OpAnd, Left: out.Having, Right: c}
-	}
+	out.Where, out.Having = andChain(move), andChain(keep)
 	return &out
 }
 

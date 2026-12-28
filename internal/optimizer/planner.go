@@ -19529,7 +19529,7 @@ func planRowExprIn(row *parser.RowExpr, valuesRows [][]parser.Expr, negated bool
 			andExpr = andTerms[0]
 		} else {
 			andExpr = andTerms[0]
-			for _, t := range andTerms[1:] {
+			for _, t := range andTerms[1:] { // at most the columns of a row
 				andExpr = &BinaryOp{pos: pos, Op: parser.OpAnd, Left: andExpr, Right: t}
 			}
 		}
@@ -19541,6 +19541,8 @@ func planRowExprIn(row *parser.RowExpr, valuesRows [][]parser.Expr, negated bool
 	var orExpr Expr
 	if len(orTerms) == 1 {
 		orExpr = orTerms[0]
+	} else if len(orTerms) > parser.LongChain {
+		orExpr = balancedChain(parser.OpOr, orTerms)
 	} else {
 		orExpr = orTerms[0]
 		for _, t := range orTerms[1:] {

@@ -558,9 +558,22 @@ func combineAnd(conjuncts []Expr) Expr {
 	if len(conjuncts) == 0 {
 		return nil
 	}
+	if len(conjuncts) > parser.LongChain {
+		return balancedChain(parser.OpAnd, conjuncts)
+	}
 	out := conjuncts[0]
 	for _, c := range conjuncts[1:] {
 		out = &BinaryOp{pos: out.Pos(), Op: parser.OpAnd, Left: out, Right: c}
 	}
 	return out
+}
+
+// balancedChain is parser.BalancedChain: a long chain that is left-deep takes a lot of
+// stack, and time in what looks at the tree below each node.
+func balancedChain(op parser.OpCode, terms []Expr) Expr {
+	if len(terms) == 1 {
+		return terms[0]
+	}
+	half := len(terms) / 2
+	return &BinaryOp{pos: terms[0].Pos(), Op: op, Left: balancedChain(op, terms[:half]), Right: balancedChain(op, terms[half:])}
 }

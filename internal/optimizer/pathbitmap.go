@@ -977,11 +977,7 @@ func partialPredicateProvenBy(predicate Expr, conjuncts []Expr) bool {
 	if predicate == nil || len(conjuncts) == 0 {
 		return false
 	}
-	var clause Expr = conjuncts[0]
-	for _, c := range conjuncts[1:] {
-		clause = &BinaryOp{Op: parser.OpAnd, Left: clause, Right: c}
-	}
-	return predicateImpliedBy(clause, predicate)
+	return predicateImpliedBy(combineAnd(conjuncts), predicate)
 }
 
 // bitmapConstKey is a bound the bitmap producers take: a literal, an

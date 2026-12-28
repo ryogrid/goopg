@@ -558,7 +558,7 @@ func (u *unionAllPushItem) rebuild(scope *rtableScope) *parser.SelectStmt {
 // window or aggregate call, or a call that is not a known non-volatile
 // built-in (pullupSafeTargetCall's test).
 func collectPushableRefs(v reflect.Value, depth int, refs *[]*parser.ColumnRef, ok *bool, cat catalog.Catalog) {
-	if !*ok || depth > 64 || !v.IsValid() {
+	if !*ok || depth > parser.MaxWalkDepth || !v.IsValid() {
 		return
 	}
 	switch v.Kind() {
@@ -620,7 +620,7 @@ func replaceParserExprs(e parser.Expr, repl func(parser.Expr) (parser.Expr, bool
 	exprType := reflect.TypeOf((*parser.Expr)(nil)).Elem()
 	var rewrite func(v reflect.Value, depth int) reflect.Value
 	rewrite = func(v reflect.Value, depth int) reflect.Value {
-		if !ok || depth > 64 || !v.IsValid() {
+		if !ok || depth > parser.MaxWalkDepth || !v.IsValid() {
 			return v
 		}
 		switch v.Kind() {

@@ -86,11 +86,7 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	// (predicate_implied_by(indpred, subqual), M0148-0001c3a4 (e)).
 	for _, pp := range partialPreds {
 		if len(bitmapQual) > 0 {
-			var quals Expr = bitmapQual[0]
-			for _, q := range bitmapQual[1:] {
-				quals = &BinaryOp{Op: parser.OpAnd, Left: quals, Right: q}
-			}
-			if predicateImpliedBy(quals, pp) {
+			if predicateImpliedBy(combineAnd(bitmapQual), pp) {
 				continue
 			}
 		}

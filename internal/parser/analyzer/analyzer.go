@@ -3143,7 +3143,7 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 // reachable from v through exported fields, not descending into nested
 // SELECTs (their own FROM lists can shadow outer names).
 func visitColumnRefsOutsideSubqueries(v reflect.Value, visit func(*parser.ColumnRef), depth int) {
-	if depth > 64 || !v.IsValid() {
+	if depth > parser.MaxWalkDepth || !v.IsValid() {
 		return
 	}
 	switch v.Kind() {

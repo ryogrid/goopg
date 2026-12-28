@@ -209,6 +209,9 @@ func boolChain(parts []parser.Expr, op parser.OpCode) parser.Expr {
 	if len(parts) == 0 {
 		return nil
 	}
+	if len(parts) > parser.LongChain {
+		return parser.BalancedChain(0, op, parts)
+	}
 	out := parts[0]
 	for _, p := range parts[1:] {
 		out = &parser.BinaryOp{Op: op, Left: out, Right: p}
