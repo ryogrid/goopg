@@ -159,16 +159,28 @@ func (o *ddlOp) checkCreationNamespace() error {
 			schema = s.Name.Schema
 		}
 	case *parser.CreateCollationStmt:
-		return refuseTempSchema("collations", s.Name.Schema)
+		schema = s.Name.Schema
+		if err := refuseTempSchema("collations", schema); err != nil {
+			return err
+		}
 	case *parser.CreateOpClassStmt:
-		return refuseTempSchema("operator classes", s.Schema)
+		schema = s.Schema
+		if err := refuseTempSchema("operator classes", schema); err != nil {
+			return err
+		}
 	case *parser.CreateStatisticsStmt:
-		return refuseTempSchema("statistics objects", s.Name.Schema)
+		schema = s.Name.Schema
+		if err := refuseTempSchema("statistics objects", schema); err != nil {
+			return err
+		}
 	case *parser.CompatNoopStmt:
 		switch s.ObjType {
 		case "conversion", "operator family", "text search dictionary", "text search configuration", "text search parser", "text search template":
 			if strings.HasPrefix(s.Tag, "CREATE ") {
-				return refuseTempSchema(s.ObjType+" objects", s.ObjName.Schema)
+				schema = s.ObjName.Schema
+				if err := refuseTempSchema(s.ObjType+" objects", schema); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -848,9 +860,12 @@ func (o *ddlOp) execCreateCollation(s *parser.CreateCollationStmt) error {
 	}
 	if s.FromName.Name != "" {
 		// CREATE COLLATION new FROM existing — copy the source's attributes.
-		src, found := im.CollationAttrsByName(s.FromName.Name, dbOid)
-		if !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("collation %q for current database encoding does not exist", s.FromName.Name)}
+		if _, err := collationOID(o.ctx, 0, s.FromName); err != nil {
+			return err
+		}
+		src, _ := im.CollationAttrsByName(s.FromName.Name, dbOid)
+		if uc := im.FindCollation(s.FromName.Name, s.FromName.Schema, dbOid); uc != nil && s.FromName.Schema != "" {
+			src = uc
 		}
 		uc.Provider = src.Provider
 		uc.Encoding = src.Encoding
@@ -933,6 +948,10 @@ func (o *ddlOp) execCreateCollation(s *parser.CreateCollationStmt) error {
 			}
 		}
 	}
+	if s.IfNotExists && im.FindCollation(s.Name.Name, schema, dbOid) != nil {
+		o.ctx.AddNoticeFields("42710", fmt.Sprintf("collation \"%s\" already exists, skipping", s.Name.Name), "", "")
+		return nil
+	}
 	if _, err := im.CreateCollation(uc, schema, s.IfNotExists, dbOid); err != nil {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 	}
@@ -980,7 +999,10 @@ func (o *ddlOp) execAlterCollation(s *parser.AlterCollationStmt) error {
 			o.ctx.AddNotice(fmt.Sprintf("collation %q does not exist, skipping", s.Name.Name))
 			return nil
 		}
-		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("collation %q does not exist", s.Name.Name)}
+		return noSuchCollation(s.Name)
+	}
+	if _, err := o.missingSchema(s.Name, false); err != nil {
+		return err
 	}
 	switch s.Action {
 	case "rename":
@@ -1025,6 +1047,9 @@ func (o *ddlOp) execAlterCollation(s *parser.AlterCollationStmt) error {
 		newSchema := s.NewSchema
 		if newSchema == "" {
 			newSchema = "public"
+		}
+		if _, err := o.missingSchema(parser.ObjectName{Schema: newSchema}, false); err != nil {
+			return err
 		}
 		if newSchema != schema && im.FindCollation(s.Name.Name, newSchema, dbOid) != nil {
 			return &ExecError{Code: "42710", Pos: s.Pos(),
@@ -3489,15 +3514,14 @@ func validateColumnCompression(cat catalog.Catalog, col catalog.Column) *ExecErr
 	}
 }
 
-// validateColumnCollation rejects an inline `COLLATE <name>` clause on a
-// column whose type carries no typcollation — PostgreSQL only lets you
-// specify a collation for text/varchar/bpchar/name (and domains/arrays over
-// them); everything else (int, bool, numeric, …) errors 42804 before the
-// collation name is even looked up (transformColumnType,
-// parse_utilcmd.c:4044-4067: "collations are not supported by type %s").
-func validateColumnCollation(ctx *Context, collation string, typ parser.ColumnType, pos int) error {
-	if collation == "" {
+// checkColumnCollation checks the COLLATE clause of a column: LookupCollation and
+// GetColumnDefCollation (transformColumnType). Only a type with a collation takes one.
+func checkColumnCollation(ctx *Context, collation parser.ObjectName, typ parser.ColumnType, pos int) error {
+	if collation.Name == "" {
 		return nil
+	}
+	if _, err := collationOID(ctx, pos, collation); err != nil {
+		return err
 	}
 	c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
 	t := catalogTypeFromColumnType(typ)
@@ -5703,12 +5727,12 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			const oidPgStatExt = uint32(3381)
 			for _, lss := range likeStatisticsSources {
-				for _, srcStat := range im.AllStatistics() {
+				for _, srcStat := range im.AllStatistics(ctxSeqDBOid(o.ctx)) {
 					if srcStat.TableOID != lss.src.OID {
 						continue
 					}
 					newName := deriveStatisticsName(srcStat.Name, lss.src.Name, tbl.Name)
-					newStat := im.RegisterStatistics(srcStat.Schema, newName, tbl.OID)
+					newStat := im.RegisterStatistics(srcStat.Schema, newName, tbl.OID, srcStat.DBOid)
 					newStat.Owner = o.currentDDLOwnerOID()
 					// Copy any existing comment for this statistics object.
 					if desc, ok := im.GetComment(oidPgStatExt, srcStat.OID, 0, commentDBOid(o.ctx)); ok && desc != "" {
@@ -7134,6 +7158,9 @@ func defaultExprToSQL(e parser.Expr) string {
 		for i, p := range parts {
 			parts[i] = pgQuoteIdent(p)
 		}
+		if v.CollationSchema != "" && v.CollationSchema != "pg_catalog" {
+			parts = slices.Insert(parts, 0, pgQuoteIdent(v.CollationSchema))
+		}
 		return "(" + defaultExprToSQL(v.Operand) + " COLLATE " + strings.Join(parts, ".") + ")"
 	case *parser.IsDistinctFromExpr:
 		// `DEFAULT (1 IS DISTINCT FROM 2)`. Mirror the catalog twin (DU-002 slice 181).
@@ -7718,16 +7745,18 @@ func (o *ddlOp) dropRelations(kind string, names []parser.ObjectName, ifExists b
 	}
 	var roots []*dropObject
 	for _, name := range names {
-		if ifExists && o.dropSchemaQualifiedNotice(name) {
+		if skip, err := o.missingSchema(name, ifExists); err != nil {
+			return err
+		} else if skip {
 			continue
 		}
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			if ifExists {
-				o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", kind, name.String()))
+				o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", kind, name.Name))
 				continue
 			}
-			return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("%s %q does not exist", kind, name.String())}
+			return &ExecError{Code: "42P01", Pos: pos, Message: fmt.Sprintf("%s %q does not exist", kind, name.Name)}
 		}
 		if err := dropWrongRelkind(tbl, kind); err != nil {
 			return err
@@ -8093,7 +8122,7 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 		}
 	}
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		for _, st := range im.StatisticsObjectsForTable(relOID) {
+		for _, st := range im.StatisticsObjectsForTable(relOID, ctxSeqDBOid(o.ctx)) {
 			if err := dropStatisticsObject(o.ctx, im, st); err != nil {
 				return err
 			}
@@ -8741,7 +8770,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 	for queue := slices.Clone(s.Names); len(queue) > 0; {
 		name := queue[0]
 		queue = queue[1:]
-		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
+		if skip, err := o.missingSchema(name, s.IfExists); err != nil {
+			return err
+		} else if skip {
 			continue
 		}
 		idx, ok := o.lookupIndexWithSearch(name)
@@ -20703,19 +20734,18 @@ next:
 	return out
 }
 
-// it emits a NOTICE; otherwise it silently succeeds (no catalog check). M0097-0008.
-// dropSchemaQualifiedNotice emits "schema X does not exist, skipping" when
-// the name is schema-qualified and the schema is not registered. Returns true
-// if the notice was emitted (and the caller should skip this name).
-func (o *ddlOp) dropSchemaQualifiedNotice(name parser.ObjectName) bool {
-	if name.Schema == "" {
-		return false
+// missingSchema reports that the schema of an object to be dropped does not exist:
+// with ifExists a notice, and the caller skips the name, else an error
+// (DropErrorMsgNonExistent, LookupExplicitNamespace).
+func (o *ddlOp) missingSchema(name parser.ObjectName, ifExists bool) (skip bool, err error) {
+	if name.Schema == "" || o.ctx.Catalog.SchemaExists(name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		return false, nil
 	}
-	if !o.ctx.Catalog.SchemaExists(name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", name.Schema))
-		return true
+	if !ifExists {
+		return false, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", name.Schema)}
 	}
-	return false
+	o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", name.Schema))
+	return true, nil
 }
 
 func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
@@ -20939,7 +20969,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	if objType == "collation" {
 		im, imOK := o.ctx.Catalog.(*catalog.InMemory)
 		for _, name := range s.Names {
-			if o.dropSchemaQualifiedNotice(name) {
+			if skip, err := o.missingSchema(name, s.IfExists); err != nil {
+				return err
+			} else if skip {
 				continue
 			}
 			schema := name.Schema
@@ -20960,11 +20992,14 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				}
 				continue
 			}
+			if _, builtin := catalog.BuiltinCollationOIDByName(name.Name); builtin && (name.Schema == "" || name.Schema == "pg_catalog") {
+				return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop collation %s because it is required by the database system", pgQuoteIdent(name.Name))}
+			}
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("collation %q does not exist, skipping", name.Name))
 				continue
 			}
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("collation %q does not exist", name.Name)}
+			return noSuchCollation(name)
 		}
 		return nil
 	}
@@ -20977,7 +21012,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	if objType == "statistics" {
 		im, imOK := o.ctx.Catalog.(*catalog.InMemory)
 		for _, name := range s.Names {
-			if o.dropSchemaQualifiedNotice(name) {
+			if skip, err := o.missingSchema(name, s.IfExists); err != nil {
+				return err
+			} else if skip {
 				continue
 			}
 			schema := name.Schema
@@ -20990,10 +21027,10 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				// RecordKindDropStatistics(96) replacement). A real PG standby
 				// replays the heap delete.
 				var droppedOID uint32
-				if obj, ok := im.LookupStatistics(schema + "." + name.Name); ok {
+				if obj, ok := im.LookupStatistics(schema+"."+name.Name, ctxSeqDBOid(o.ctx)); ok {
 					droppedOID = obj.OID
 				}
-				if im.DropStatistics(name.Name, schema) {
+				if im.DropStatistics(name.Name, schema, ctxSeqDBOid(o.ctx)) {
 					if droppedOID != 0 && catalogHeapSyncAvailable(o.ctx) {
 						if err := o.ctx.MaterializeWriterXID(); err == nil {
 							stampStatisticExtRows(o.ctx, droppedOID, o.ctx.Tx.XID)
@@ -21016,8 +21053,10 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	// Known access methods: btree, hash, gist, gin, spgist, brin, heap.
 	if objType == "operator class" || objType == "operator family" {
 		// Schema-qualified name with non-existent schema takes priority. M0097-0071.
-		if s.IfExists && len(s.Names) > 0 && o.dropSchemaQualifiedNotice(s.Names[0]) {
-			return nil
+		if len(s.Names) > 0 {
+			if skip, err := o.missingSchema(s.Names[0], s.IfExists); skip || err != nil {
+				return err
+			}
 		}
 		knownAMs := map[string]bool{
 			"btree": true, "hash": true, "gist": true,
@@ -21119,7 +21158,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	// the generic IF EXISTS block so IF EXISTS correctly checks existence. M0097-0038.
 	if objType == "sequence" {
 		for _, name := range s.Names {
-			if o.dropSchemaQualifiedNotice(name) {
+			if skip, err := o.missingSchema(name, s.IfExists); err != nil {
+				return err
+			} else if skip {
 				continue
 			}
 			if tbl, ok := o.lookupTableWithSearch(name); ok {
@@ -21145,11 +21186,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					o.ctx.AddNotice(fmt.Sprintf("sequence %q does not exist, skipping", name.String()))
 					continue
 				}
-				return &ExecError{
-					Code:    "42704",
-					Pos:     s.Pos(),
-					Message: fmt.Sprintf("sequence %q does not exist", name.String()),
-				}
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("sequence %q does not exist", name.Name)}
 			}
 			// Restart persistence: record the removal so startup replay does
 			// not resurrect the sequence. See RecordKindDropSequence.
@@ -21274,6 +21311,11 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		if o.dropRegisteredObject(objType, name) {
 			continue
 		}
+		if skip, err := o.missingSchema(name, s.IfExists); err != nil {
+			return err
+		} else if skip {
+			continue
+		}
 		if !s.IfExists {
 			return &ExecError{
 				Code:    "42704",
@@ -21281,9 +21323,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				Message: fmt.Sprintf("%s %q does not exist", s.ObjType, name.String()),
 			}
 		}
-		if !o.dropSchemaQualifiedNotice(name) {
-			o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", s.ObjType, name.String()))
-		}
+		o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", s.ObjType, name.String()))
 	}
 	return nil
 }
@@ -22515,7 +22555,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 	return nil
 }
 
-// checkIndexCollations refuses COLLATE for a key whose type has none (ComputeIndexAttrs).
+// checkIndexCollations checks the COLLATE clauses of the keys (ComputeIndexAttrs).
 func (o *ddlOp) checkIndexCollations(tbl *catalog.Table, s *parser.CreateIndexStmt) error {
 	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
@@ -22525,6 +22565,9 @@ func (o *ddlOp) checkIndexCollations(tbl *catalog.Table, s *parser.CreateIndexSt
 	for i, ord := range s.ColOrders {
 		if ord.Collation == "" {
 			continue
+		}
+		if _, err := collationOID(o.ctx, 0, parser.ObjectName{Schema: ord.CollationSchema, Name: ord.Collation}); err != nil {
+			return err
 		}
 		oid := uint32(0)
 		if i < len(s.ColExprs) && s.ColExprs[i] != nil {
@@ -22918,16 +22961,11 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// A COMMENT on a built-in raises real PG's own "for encoding" wording
 		// (get_collation_oid, namespace.c) — goopg is always UTF8. DU-002
 		// slice 390.
-		uc := im.FindCollation(s.ObjName.Name, s.ObjName.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if uc == nil || uc.OID == 0 {
-			enc, err := evalGetDatabaseEncoding(o.ctx)
-			if err != nil {
-				return err
-			}
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("collation \"%s\" for encoding \"%s\" does not exist", s.ObjName.String(), enc.StringValue())}
+		oid, err := collationOID(o.ctx, 0, s.ObjName)
+		if err != nil {
+			return err
 		}
-		return setComment(o.ctx, oidPgCollation, uc.OID, 0, s.Description)
+		return setComment(o.ctx, oidPgCollation, oid, 0, s.Description)
 	case "conversion":
 		// Conversions live in pg_conversion (classoid 2607, DU-002 slice 399).
 		// This case was entirely missing — the switch's implicit no-op
@@ -23133,7 +23171,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q does not exist", s.SubName, tbl.Name)}
 	case "statistics":
-		stat, ok := im.LookupStatistics(s.ObjName.String())
+		stat, ok := im.LookupStatistics(s.ObjName.String(), ctxSeqDBOid(o.ctx))
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("statistics object %q does not exist", s.ObjName.String())}
@@ -23149,27 +23187,27 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	if !ok {
 		return nil
 	}
-	// Resolve the table that this statistics object refers to.
-	var tableOID uint32
-	if s.FromTable.Name != "" {
-		tbl, ok := o.lookupTableWithSearch(s.FromTable)
-		if ok {
-			tableOID = tbl.OID
-			for _, c := range s.Columns {
-				if !hasColumnNamed(tbl.Columns, c) && !isSystemColumn(c) {
-					return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
-				}
-			}
-		}
-		if slices.ContainsFunc(s.Columns, isSystemColumn) {
-			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}
-		}
+	tbl, ok := o.lookupTableWithSearch(s.FromTable)
+	if !ok {
+		return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", s.FromTable.String())}
 	}
 	schema := s.Name.Schema
 	if schema == "" {
-		schema = currentWritableSchema(o.ctx)
-		if schema == "" {
-			schema = "public"
+		schema = cmp.Or(currentWritableSchema(o.ctx), "public")
+	}
+	if im.StatisticsExists(schema, s.Name.Name, ctxSeqDBOid(o.ctx)) {
+		if s.IfNotExists {
+			o.ctx.AddNoticeFields("42710", fmt.Sprintf("statistics object \"%s\" already exists, skipping", s.Name.Name), "", "")
+			return nil
+		}
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists", s.Name.Name)}
+	}
+	for _, c := range s.Columns {
+		if isSystemColumn(c) {
+			return &ExecError{Code: "0A000", Message: "statistics creation on system columns is not supported"}
+		}
+		if !hasColumnNamed(tbl.Columns, c) {
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
 		}
 	}
 	// Deparse any expression targets to their final SQL form. defaultExprToSQL
@@ -23179,16 +23217,14 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	// expression element. DU-002 slice 316.
 	var exprs []string
 	for _, e := range s.Exprs {
-		if tbl, ok := o.lookupTableWithSearch(s.FromTable); ok {
-			var err error
-			if e, err = bindKeyOperators(o.ctx, e, tbl.Name, tbl.Columns, "a statistics expression", ""); err != nil {
-				return err
-			}
-			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
+		e, err := bindKeyOperators(o.ctx, e, tbl.Name, tbl.Columns, "a statistics expression", "")
+		if err != nil {
+			return err
 		}
+		e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
-	obj := im.RegisterStatisticsFull(schema, s.Name.Name, tableOID, s.Kinds, s.Columns, exprs, s.HasExpr)
+	obj := im.RegisterStatisticsFull(schema, s.Name.Name, tbl.OID, s.Kinds, s.Columns, exprs, s.HasExpr, ctxSeqDBOid(o.ctx))
 	obj.Owner = o.currentDDLOwnerOID()
 	// B5 Bstat: CREATE STATISTICS journals a real pg_statistic_ext heap row
 	// (base/<dbOid>/3381) instead of the retired RecordKindCreateStatistics(95)
@@ -23250,13 +23286,14 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 	// RecordKindAlterStatistics{Rename,Owner,SetSchema}(97/98/99) records. The
 	// *StatisticsObject pointer is stable across the in-place mutation, so
 	// capture it once up front (its OID never changes) and re-sync afterward.
-	obj, _ := im.LookupStatistics(name)
+	db := ctxSeqDBOid(o.ctx)
+	obj, _ := im.LookupStatistics(name, db)
 	switch s.Action {
 	case "rename":
-		if obj != nil && im.StatisticsExists(obj.Schema, s.NewName) {
+		if obj != nil && im.StatisticsExists(obj.Schema, s.NewName, db) {
 			return statisticsExist(s.NewName, obj.Schema)
 		}
-		if !im.RenameStatisticsObject(name, s.NewName) {
+		if !im.RenameStatisticsObject(name, s.NewName, db) {
 			return notFound()
 		}
 		if err := o.resyncStatisticExtHeap(obj); err != nil {
@@ -23272,7 +23309,7 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 			}
 			ownerOID = oid
 		}
-		if !im.SetStatisticsOwner(name, ownerOID) {
+		if !im.SetStatisticsOwner(name, ownerOID, db) {
 			return notFound()
 		}
 		if err := o.resyncStatisticExtHeap(obj); err != nil {
@@ -23280,10 +23317,10 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		}
 		return nil
 	case "setschema":
-		if obj != nil && cmp.Or(obj.Schema, "public") != s.NewSchema && im.StatisticsExists(s.NewSchema, obj.Name) {
+		if obj != nil && cmp.Or(obj.Schema, "public") != s.NewSchema && im.StatisticsExists(s.NewSchema, obj.Name, db) {
 			return statisticsExist(obj.Name, s.NewSchema)
 		}
-		if !im.SetStatisticsSchema(name, s.NewSchema) {
+		if !im.SetStatisticsSchema(name, s.NewSchema, db) {
 			return notFound()
 		}
 		if err := o.resyncStatisticExtHeap(obj); err != nil {
@@ -23299,7 +23336,7 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		v := s.Target
 		target = &v
 	}
-	im.SetStatisticsTarget(name, target)
+	im.SetStatisticsTarget(name, target, db)
 	if err := o.resyncStatisticExtHeap(obj); err != nil {
 		return fmt.Errorf("pg_statistic_ext set statistics: %w", err)
 	}
@@ -24040,6 +24077,10 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		if s.IsComposite {
 			fields := make([]catalog.CompositeField, len(s.CompositeFields))
 			for i, f := range s.CompositeFields {
+				collation := parser.ObjectName{Schema: f.CollationSchema, Name: f.Collation}
+				if err := checkColumnCollation(o.ctx, collation, compositeFieldColumnType(f.ColType), 0); err != nil {
+					return err
+				}
 				fields[i] = catalog.CompositeField{Name: f.Name, ColType: f.ColType, Collation: f.Collation}
 			}
 			// Resolve the type's schema to a namespace OID so pg_type
@@ -24219,6 +24260,9 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		if err := checkAttributeType(o.ctx, s.AddAttrName, compositeFieldColumnType(s.AddAttrType)); err != nil {
 			return err
 		}
+		if err := checkAttributeCollation(o.ctx, s.AttrCmds[0]); err != nil {
+			return err
+		}
 		newFields := make([]catalog.CompositeField, len(ct.Fields)+1)
 		copy(newFields, ct.Fields)
 		newFields[len(ct.Fields)] = catalog.CompositeField{Name: s.AddAttrName, ColType: s.AddAttrType, Collation: s.AddAttrCollation}
@@ -24331,6 +24375,9 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			return err
 		}
 		if err := checkAttributeType(o.ctx, s.AlterAttrName, compositeFieldColumnType(s.AlterAttrType)); err != nil {
+			return err
+		}
+		if err := checkAttributeCollation(o.ctx, s.AttrCmds[0]); err != nil {
 			return err
 		}
 		newFields := make([]catalog.CompositeField, len(ct.Fields))
@@ -24480,6 +24527,9 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 			if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
 				return err
 			}
+			if err := checkAttributeCollation(o.ctx, cmd); err != nil {
+				return err
+			}
 			fields = append(fields, catalog.CompositeField{Name: cmd.Name, ColType: cmd.Type, Collation: cmd.Collation})
 		case "drop":
 			idx := -1
@@ -24512,6 +24562,9 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 					Message: fmt.Sprintf("column %q of relation %q does not exist", cmd.Name, s.Name)}
 			}
 			if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
+				return err
+			}
+			if err := checkAttributeCollation(o.ctx, cmd); err != nil {
 				return err
 			}
 			// ALTER ATTRIBUTE … TYPE replaces the type, so the prior collation no
@@ -24548,7 +24601,9 @@ func (o *ddlOp) dropTypes(names []parser.ObjectName, ifExists, cascade, domains 
 	}
 	var roots []*dropObject
 	for _, name := range names {
-		if ifExists && o.dropSchemaQualifiedNotice(name) {
+		if skip, err := o.missingSchema(name, ifExists); err != nil {
+			return err
+		} else if skip {
 			continue
 		}
 		t, ok := d.typeToDrop(name)
@@ -24762,7 +24817,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// COLLATE (DefineDomain domaincoll): get_collation_oid, then refuse a
 	// collation on an uncollatable base type. M0110-0001e1.
 	if s.Collation != nil {
-		collOID, cerr := resolveDomainCollation(o.ctx, 0, *s.Collation)
+		collOID, cerr := collationOID(o.ctx, 0, *s.Collation)
 		if cerr == nil {
 			if _, attrs, _ := domainStorage(d); attrs.TypCollation == 0 {
 				cerr = &ExecError{Code: "42804", Pos: s.TypePos(),
@@ -25582,6 +25637,10 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
 	}
 
+	if err := checkColumnCollation(o.ctx, act.Column.CollationRef(), act.NewType, act.Column.CollationPos()); err != nil {
+		return err
+	}
+
 	// No-op when the type name is unchanged — unless a USING clause is
 	// present, in which case PG still rewrites the column (the USING expr
 	// result must still be coerced to the target type).
@@ -25590,6 +25649,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// (M0146-0087).
 	if oldCatalogType.Name == newCatalogType.Name && oldCatalogType.IsArray == newCatalogType.IsArray && act.UsingExpr == nil &&
 		tbl.Columns[colIdx].DeclaredTypeName == newDeclaredType &&
+		tbl.Columns[colIdx].Collation == act.Column.Collation &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}
@@ -25600,7 +25660,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		}
 	}
 
-	change := &columnTypeChange{column: act.ColumnName, newType: newCatalogType, declared: newDeclaredType, using: act.UsingExpr, pos: act.Pos()}
+	change := &columnTypeChange{column: act.ColumnName, newType: newCatalogType, declared: newDeclaredType, collation: act.Column.Collation, using: act.UsingExpr, pos: act.Pos()}
 	targets := []*catalog.Table{tbl}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		children := allDescendants(im, tbl, 0)
@@ -26408,28 +26468,25 @@ func (o *ddlOp) syncDomainNotNullRow(cat *catalog.InMemory, name string, oldOID,
 	mirrorConstraintCatalogFiles(o.ctx)
 }
 
-// resolveDomainCollation is get_collation_oid(collname, missing_ok=false) for
-// a CREATE DOMAIN COLLATE clause: a qualified name in that schema (the seeded
-// collations live in pg_catalog), a bare one built-in first, then
-// user-created; a miss is 42704. M0110-0001e1.
-func resolveDomainCollation(ctx *Context, pos int, n parser.ObjectName) (uint32, error) {
-	im, _ := ctx.Catalog.(*catalog.InMemory)
-	var oid uint32
-	if n.Schema != "" {
-		if im != nil {
-			if uc := im.FindCollation(n.Name, n.Schema, ctx.CurrentDatabaseOid); uc != nil {
-				oid = uc.OID
-			}
-		}
-		if oid == 0 && n.Schema == "pg_catalog" {
-			oid, _ = catalog.BuiltinCollationOIDByName(n.Name)
-		}
-	} else if im != nil {
-		oid = im.CollationOIDByName(n.Name)
+// checkAttributeCollation is checkColumnCollation for an attribute of a composite type.
+func checkAttributeCollation(ctx *Context, cmd parser.AlterTypeAttrCmd) error {
+	n := cmd.CollationRef()
+	return checkColumnCollation(ctx, n, compositeFieldColumnType(cmd.Type), n.Pos())
+}
+
+func noSuchCollation(n parser.ObjectName) *ExecError {
+	return &ExecError{Code: "42704", Message: fmt.Sprintf("collation \"%s\" for encoding \"UTF8\" does not exist", n.String())}
+}
+
+// collationOID is get_collation_oid(collname, missing_ok=false). M0110-0001e1.
+func collationOID(ctx *Context, pos int, n parser.ObjectName) (uint32, error) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return 0, nil
 	}
-	if oid == 0 {
-		return 0, &ExecError{Code: "42704", Pos: pos,
-			Message: fmt.Sprintf("collation %q for encoding %q does not exist", n.String(), "UTF8")}
+	oid, err := im.LookupCollation(n.Schema, n.Name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if err != nil {
+		return 0, &ExecError{Code: err.Code, Pos: pos, Message: err.Message}
 	}
 	return oid, nil
 }

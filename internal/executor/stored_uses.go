@@ -190,7 +190,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 	if slices.ContainsFunc(tbl.PartitionKeyExprs, func(e parser.Expr) bool { return uses(&e) }) {
 		out = append(out, d.dropTableObject(o, tbl))
 	}
-	for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
+	for _, st := range d.im.StatisticsObjectsForTable(tbl.OID, d.dbOid) {
 		if uses(st.StoredExprs) || slices.ContainsFunc(st.Exprs, func(e string) bool { return uses(e) }) {
 			out = append(out, &dropObject{class: pgStatisticExtRelOID, oid: st.OID, table: tbl,
 				desc: "statistics object " + dropCascadeObjectName(parser.ObjectName{Schema: st.Schema, Name: st.Name}, d.ctx),

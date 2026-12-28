@@ -760,8 +760,8 @@ index_col:
    end, because by the time the outer action runs the ')' is no longer the last
    consumed token. */
 opt_index_collate:
-		/* empty */   { $$ = "" }
-	| COLLATE collation_name { $$ = $2 }
+		/* empty */   { $$ = qname{} }
+	| COLLATE collation_name { $$ = qname{parts: $2.parts, pos: $<p>1} }
 
 /* IDENT, not ColId: an opclass name is always a real identifier
    (float8_ops, text_pattern_ops), and ColId also admits FILTER and WITHIN,
@@ -1238,13 +1238,14 @@ alter_table_action:
 				a.IfExists = true
 				$$ = a
 			}
-	| ALTER opt_COLUMN ColId TYPE_P col_type_name opt_at_using
+	| ALTER opt_COLUMN ColId TYPE_P col_type_name opt_index_collate opt_at_using
 			{
 				ct := $5.(*typeWithArgs)
 				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
 				a.ColumnName = $3
 				a.NewType = colTypeOf(yylex, ct, $<p>5)
-				a.UsingExpr, _ = $6.(Expr)
+				a.Column.setCollation($6)
+				a.UsingExpr, _ = $7.(Expr)
 				$$ = a
 			}
 	| RENAME TO ColId
@@ -1401,13 +1402,14 @@ alter_table_action:
 				a.Column.GeneratedExpr = joinLegacyTokens(yylex, $<p>7, $<p>9)
 				$$ = a
 			}
-	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_at_using
+	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_index_collate opt_at_using
 			{
 				ct := $7.(*typeWithArgs)
 				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
 				a.ColumnName = $3
 				a.NewType = colTypeOf(yylex, ct, $<p>7)
-				a.UsingExpr, _ = $8.(Expr)
+				a.Column.setCollation($8)
+				a.UsingExpr, _ = $9.(Expr)
 				$$ = a
 			}
 	| ALTER opt_COLUMN ColId identity_changes
@@ -2558,8 +2560,8 @@ type_field:
 			{ $$ = box(NewTypeField($1, typeSpelling(yylex, $2, $<p>2), $3)) }
 
 opt_field_collate:
-		/* empty */          { $$ = "" }
-	| COLLATE qualified_name { $$ = qnLastPart($2) }
+		/* empty */          { $$ = qname{} }
+	| COLLATE collation_name { $$ = qname{parts: $2.parts, pos: $<p>1} }
 
 /* The base-type option list reaches the AST only as HasOptions, so the values
    are accepted in the shapes gram.y allows and then dropped. */
@@ -3535,7 +3537,7 @@ attr_cmd:
 		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, qname{}, $3) }
 	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
 

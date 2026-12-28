@@ -98,6 +98,10 @@ func storeNames(ctx *Context, sql string, node any, found namesFound) string {
 				sql = sql[:start] + "'" + strings.ReplaceAll(qualifiedText(stored, name), "'", "''") + "'" + sql[end:]
 			}
 			continue
+		case parser.CollationRef:
+			if oid, err := collationOID(ctx, 0, parser.ObjectName{Schema: r.Schema, Name: r.Name}); err == nil && oid >= catalog.FirstUserOID {
+				schema = catalog.StoredName(oid)
+			}
 		default:
 			switch f, ok := found.functions[r.Pos]; {
 			case !ok:
@@ -212,6 +216,9 @@ func displayNames(ctx *Context, sql string) string {
 		}
 		now, ok := im.LookupTableByOID(oid, db)
 		if !ok {
+			if c := im.CollationByOID(oid); c != nil {
+				sql = sql[:q.Start] + displayCollation(ctx, im, c) + sql[q.End:]
+			}
 			continue
 		}
 		text, end := displayRelation(ctx, im, now), q.End
@@ -243,6 +250,23 @@ func displayRelation(ctx *Context, im *catalog.InMemory, t *catalog.Table) strin
 		return pgQuoteIdent(t.Name)
 	}
 	return qualifiedText(schema, t.Name)
+}
+
+// displayCollation is generate_collation_name.
+func displayCollation(ctx *Context, im *catalog.InMemory, c *catalog.UserCollation) string {
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	schema := im.SchemaNameForOID(c.NamespaceOID, db)
+	if _, builtin := catalog.BuiltinCollationOIDByName(c.Name); !builtin {
+		for _, s := range searchPathSchemas(ctx) {
+			if im.FindCollation(c.Name, s, db) != nil {
+				if s == schema {
+					return pgQuoteIdent(c.Name)
+				}
+				break
+			}
+		}
+	}
+	return qualifiedText(schema, c.Name)
 }
 
 // displayFunction names a function or an aggregate of a user; "" if it is gone.

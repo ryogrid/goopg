@@ -264,7 +264,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 				owned.auto, owned.drop = true, nil // dropTableByRef drops it
 				out = append(out, owned)
 			}
-			for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
+			for _, st := range d.im.StatisticsObjectsForTable(tbl.OID, d.dbOid) {
 				own := d.dropStatisticsObject(st)
 				own.auto = true
 				out = append(out, own)

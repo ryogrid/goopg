@@ -513,7 +513,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P18-102 `enum = domain over the enum` is accepted, PostgreSQL has no operator for the two types (anyenum = anyenum wants one type)
 - [x] P18-103 (done) PL/pgSQL `EXECUTE` of a string with several statements ran only the first one and reported nothing: `EXECUTE 'create table a(i int); insert into a values (1)'` left the table empty. Test: script types/execute_several_statements. `RETURN QUERY EXECUTE` of several is refused (0A000), PostgreSQL returns the rows of all
 - [x] P18-104 (done) PL/pgSQL kept a text assigned to a variable of an array, json[b], uuid, inet, bytea, bit, time, geometric or text search type as it was written, instead of reading it with the input function. Test: script types/plpgsql_assign_input
-- [x] P17-182 (done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
+- [x] P17-213 (was a second P17-182, done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
   Now as in PostgreSQL (`patternsel_common`, `match_pattern_prefix`): estimates of the prefix and the rest, also without statistics,
   and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
   rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
@@ -526,7 +526,7 @@ data directories of older versions (P14-22 and the like come last).
   they are, and EXPLAIN shows no cast of a varchar column to text with operators like `^@`.
   Done: the index scan with a `*_pattern_ops` class or another collation than the statistics counts the bounds of the histogram
   (198 rows, goopg had 101), and those of bytea are interpolated as bytes. Test: script tables/pattern_ops_estimate
-- [x] P17-184 (done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
+- [x] P17-214 (was a second P17-184, also in the message of commit 53d5d590a; done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
   that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
   Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
 - [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan counts all columns; a Result
@@ -538,16 +538,37 @@ data directories of older versions (P14-22 and the like come last).
   width and not that of the partial groups, so with a small `work_mem` the split looked too expensive. Test: script
   tables/parallel_grouping_disabled. Left: no Sort above a Gather for the final step (`enable_gathermerge = off`), no hashed partial
   step for DISTINCT and GROUP BY without aggregates
-- [ ] P17-210 `SET work_mem` in a message with several statements holds for the planner at once, for the memory limits of the executor only
-  from the next message on
+- [x] P17-210 (done) `SET work_mem` in a message with several statements, in the SET clause of a function or by set_config held for the planner
+  at once, for the memory limits of the executor only from the next message on; so did `default_statistics_target`, `max_parallel_workers`,
+  `min_parallel_table_scan_size` and `parallel_leader_participation`. `COPY (query) TO` on its own had no memory limit and no workers. Test:
+  script tables/settings_within_message
+- [x] P17-215 (done, test: TestPgCtlDrivesGoopgAsPostgres) `inet_client_addr()`, `inet_client_port()`, `inet_server_addr()` and
+  `inet_server_port()` did not exist
+- [x] P17-216 (done, test: script types/collation_schema) The schema after COLLATE was dropped: `a COLLATE nos."C"` was accepted. Columns,
+  indexes, partition keys, attributes and defaults took any unknown name of a collation, too. `ALTER COLUMN ... TYPE ... COLLATE` was a
+  syntax error, and without COLLATE the column kept its old collation. Stored expressions keep the collation now, whatever its schema is
+  called later, and show it with the schema. DROP of a qualified name in a missing schema was a notice also without IF EXISTS
+- [ ] P17-221 What is left of the names of collations: a column, an index key and a partition key keep the bare name of a user's collation, so two
+  of one name in different schemas are the same and ALTER COLLATION RENAME loses that of the column; a bare name is found without regard to
+  search_path; CREATE TABLE AS and CREATE VIEW give their columns no collation; `ON CONFLICT (a COLLATE ...)` ignores it; DROP COLLATION
+  does not see what uses it; EXPLAIN shows no schema; errors in CHECK and GENERATED of CREATE TABLE have no position
+- [ ] P17-219 Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
+  function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
+  the lock manager, as in PostgreSQL
 - [x] P18-131 (done, test: script types/collate_clause) `ORDER BY 1 COLLATE "C"` sorted by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
 - [ ] P18-132 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
   operating system (`en_US.utf8`) do not exist
 - [x] P18-133 (done) After DROP SCHEMA public CASCADE and CREATE SCHEMA public new functions, row types and constraints still had the namespace
   2200, which no longer exists: `pronamespace = 'public'::regnamespace` was false. Aggregates and operators read from the log looked for
   their schema in all databases. Test: script types/public_schema_again
-- [ ] P18-139 CREATE STATISTICS keeps its objects by schema and name for all databases together: one database shows those of another, and two
-  databases cannot have the same name
+- [x] P18-139 (done, test: script catalogstmts/statistics_databases) CREATE STATISTICS kept its objects by schema and name for all databases
+  together: one database showed those of another, and two databases could not have the same name. An existing object of the name was
+  replaced without a word, IF NOT EXISTS had no effect, and a missing table was accepted. After ALTER SCHEMA public RENAME in one database
+  the next start put its tables, indexes, types and functions back into public
+- [ ] P17-220 The rest of CREATE STATISTICS: the checks of the relation kind, the schema, the number of columns, duplicates, the kinds and
+  types without a btree operator class; aggregates and subqueries in an expression; the tag of a statement without a name and the name
+  PostgreSQL chooses; `(LIKE t INCLUDING STATISTICS)` copies neither columns nor kinds and writes no row, so the copy is gone after a
+  restart; `stxkeys` is empty and `stxstattarget` is -1 instead of NULL in `pg_statistic_ext`; the limits of the statistics target
 - [x] P18-134 (done) `cannot use subquery in DEFAULT expression` had 42P17 (0A000); CREATE DOMAIN did not know `CONSTRAINT name DEFAULT`, UNIQUE,
   PRIMARY KEY and REFERENCES, which DefineDomain refuses by name; CREATE TABLE took a clause after `CONSTRAINT name` that is no
   constraint (COLLATE, STORAGE, DEFERRABLE). Test: script types/domain_clauses
@@ -567,7 +588,7 @@ data directories of older versions (P14-22 and the like come last).
   does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
   refused if one of the overloads is not immutable
 - [x] P18-136 (done) Two explicit collations that meet, as in `a COLLATE "C" || b COLLATE "x"`, in a function, an aggregate, CASE, ARRAY or a list, were no
-  error; an unknown name after COLLATE was none either. Test: script types/collate_clause. Left: a missing schema in `COLLATE nos."C"`
+  error; an unknown name after COLLATE was none either. Test: script types/collate_clause
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it. The same for an output that only an unread output of the subquery around it hands on.
 - [x] P18-112 (done) `(text_array || text_column) || text_array` took the first part for text: the array became one element of the result. `int_array || 2.5` said to be `int[]` is `numeric[]`.
@@ -625,10 +646,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-107 (done) Rows were lost without an error by a condition on the merged column of USING or NATURAL JOIN, written without a qualifier, when one side of the outer join is a subquery, VALUES, a WITH query or a function: `select k, id, w from a full join (select * from b) b using (k) where k > 1`. The reduction of outer joins knows the columns of tables only, so it took the column for that of the one table that has it and made FULL a LEFT join. A merged column belongs to neither side now. Test: scripts merged_columns (tables and foreign tables).
 - [x] P17-108 (done) Joins with semijoins that the search could not plan. The value that an IN body gives (`min`, `?column?`) was narrowed away when a join above the semijoin compares it ("join clause references binding column N"). A semijoin is made unique by one member of each equivalence class, and one clause of a class is checked also beside outer joins, as in PostgreSQL. A condition that reads no relation, in an inner join below an outer join, no longer ends the search. Tests: scripts sublink_value_above_joins, semijoin_unique_keys, gate_below_outer_join.
 - [x] P17-111 (done) Partitions and members of a UNION ALL on the inner side of a nested loop are read by index-only scans, and Memoize counts the distinct values over the whole parent. A correlated EXISTS is planned for its first row (`make_subplan`: just like a LIMIT 1), its conditions reach the relations of the body, and EXPLAIN names the outer side of a loop also when it is a partitioned table. Test: script partition_probes.
-- [x] P17-180 (done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
+- [x] P17-211 (was a second P17-180, done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
   subquery again for each outer row. The rows are kept in a Materialize or a hash table, and the plan has its cost (`build_subplan`,
   `cost_subplan`). Left: `EXPLAIN ANALYZE` counts one loop of the Materialize, since the values are read from it once if they fit
-- [x] P17-181 (done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
+- [x] P17-212 (was a second P17-181, done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
   could name a column. Repeated labels of an enum are left to the change of the enum code (branch pfdw13-types)
 - [x] P17-118 (done) A partitioned table was only read in parallel by one worker with an approximate cost, and never joined in parallel. Its scan has partial paths now (Parallel Append, or Append with `enable_parallel_append` off, a setting that was ignored), with the costs of `cost_append`; a member with a cheaper serial path is run whole by one participant. Members with dropped, reordered or additional columns as well. Test: scripts parallel_append, parallel_append_layouts (tables), schema q of the random queries.
 - [x] P17-117 (done) ANALYZE put values wider than 1024 bytes into the most common values and the histogram, and chose the most common values with the number of distinct values of the sample instead of the estimate for the table. Test: script analyze_wide_values (tables).

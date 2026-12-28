@@ -193,8 +193,8 @@ func newTypedLitCast(strPos int, val string, typ ObjectName, typePos int) *CastE
 	return &CastExpr{pos: strPos, Operand: NewStringConst(strPos, val), Type: typ, typedLiteral: true, typePos: typePos}
 }
 
-func NewCollateExpr(pos int, operand Expr, collation string) *CollateExpr {
-	return &CollateExpr{pos: pos, Operand: operand, CollationName: collation}
+func NewCollateExpr(pos int, operand Expr, collation ObjectName) *CollateExpr {
+	return &CollateExpr{pos: pos, Operand: operand, CollationName: collation.Name, CollationSchema: collation.Schema, namePos: collation.pos}
 }
 
 func NewWindowDef(pos int) *WindowDef { return &WindowDef{pos: pos} }
@@ -774,8 +774,9 @@ func NewCreateTypeStmt(pos int, name ObjectName) *CreateTypeStmt {
 	return &CreateTypeStmt{pos: pos, Name: name.Name, Schema: name.Schema}
 }
 
-func NewTypeField(name, colType, collation string) TypeField {
-	return TypeField{Name: name, ColType: colType, Collation: collation}
+func NewTypeField(name, colType string, collation qname) TypeField {
+	n := objectNameFromQn(collation)
+	return TypeField{Name: name, ColType: colType, Collation: n.Name, CollationSchema: n.Schema}
 }
 
 func NewDropTypeStmt(pos int, names []ObjectName, ifExists, cascade bool) *DropTypeStmt {
@@ -910,8 +911,9 @@ func NewAlterDomainStmt(pos int, name, action string) *AlterDomainStmt {
 	return &AlterDomainStmt{pos: pos, Name: name, Action: action}
 }
 
-func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation string, ifExists bool) AlterTypeAttrCmd {
-	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: collation, IfExists: ifExists}
+func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation qname, ifExists bool) AlterTypeAttrCmd {
+	n := objectNameFromQn(collation)
+	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: n.Name, CollationSchema: n.Schema, collatePos: n.pos, IfExists: ifExists}
 }
 
 // MirrorFirstAttrCmd copies AttrCmds[0] into AlterTypeStmt's legacy scalar

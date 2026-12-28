@@ -817,7 +817,7 @@ func analyzeSeedFor(tbl *catalog.Table) int64 {
 // dead is the estimated number of dead rows, and keys are the statistics of the
 // expressions of indexes.
 func analyzeRelationCtx(ctx *Context, tbl *catalog.Table, indexes []*catalog.Index) (stats *catalog.TableStats, keys []*catalog.Table, dead int64, err error) {
-	target := ctx.StatsTarget
+	target := ctx.limits().StatsTarget
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
 	}

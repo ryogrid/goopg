@@ -403,11 +403,8 @@ func collationSQLName(ctx *Context, oid uint32) string {
 	if !ok {
 		return ""
 	}
-	name := pgQuoteIdent(im.ResolveIndexColumnCollationName(oid))
-	for _, uc := range im.ListUserCollations() {
-		if schema := im.SchemaNameForOID(uc.NamespaceOID); uc.OID == oid && !RegObjectSchemaVisible(ctx, schema) {
-			name = pgQuoteIdent(schema) + "." + name
-		}
+	if c := im.CollationByOID(oid); c != nil {
+		return displayCollation(ctx, im, c)
 	}
-	return name
+	return pgQuoteIdent(im.ResolveIndexColumnCollationName(oid))
 }

@@ -13142,7 +13142,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if obj, ok := im.StatisticsByOID(targetOID); ok {
+			if obj, ok := im.StatisticsByOID(targetOID, ctxSeqDBOid(ctx)); ok {
 				tbl, found := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
 				def := im.BuildStatisticsObjDef(statisticsTexts(ctx, obj, tbl), ctxSeqDBOid(ctx))
 				if def == "" {
@@ -13177,7 +13177,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if obj, ok := im.StatisticsByOID(targetOID); ok {
+			if obj, ok := im.StatisticsByOID(targetOID, ctxSeqDBOid(ctx)); ok {
 				tbl, _ := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
 				def := im.BuildStatisticsObjDefColumns(statisticsTexts(ctx, obj, tbl))
 				if def == "" {
@@ -13200,7 +13200,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if im == nil {
 			return NullDatum, nil
 		}
-		obj, ok := im.StatisticsByOID(uint32(arg.Int))
+		obj, ok := im.StatisticsByOID(uint32(arg.Int), ctxSeqDBOid(ctx))
 		if !ok || len(obj.Exprs) == 0 {
 			return NullDatum, nil
 		}
@@ -14249,6 +14249,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 							ret = "SETOF " + ret
 						}
 						return NewStringDatum(ret), nil
+					}
+				}
+				if im, ok := underlyingInMemory(ctx.Catalog); ok {
+					if agg, ok := im.LookupUserAggregateByOID(uint32(oidArg.Int)); ok {
+						return NewStringDatum(routineTypeText(ctx, agg.ResultType, 0)), nil
 					}
 				}
 				// A built-in function: PG 18.3's own text; NULL for a

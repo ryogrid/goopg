@@ -3812,9 +3812,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		schema := ""
 		if tr.RelNamespace == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if recovered.physical && tr.RelNamespace == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(tr.RelNamespace); name != "" {
+		} else if name := cat.SchemaNameForOID(tr.RelNamespace, nsDBOid); name != "" {
 			// M0110-0003: a user table created in a CREATE SCHEMA namespace
 			// carries that schema's OID in relnamespace (written by
 			// syncTableToCatalogHeap via namespaceOIDForSchema). The schema
@@ -4721,9 +4719,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		schema := ""
 		if ir.nsp == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if ir.nsp == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(ir.nsp); name != "" {
+		} else if name := cat.SchemaNameForOID(ir.nsp, nsDBOid); name != "" {
 			// M0110-0003: reverse-map a user schema's namespace OID (sibling of
 			// the loadUserTablesFromHeap path) so a user-schema index reloads in
 			// its schema.

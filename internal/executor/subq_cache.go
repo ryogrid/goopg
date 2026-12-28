@@ -22,8 +22,8 @@ func (c *Context) subqBudgetInit() {
 		return
 	}
 	var limit int64
-	if c.WorkMem > 0 {
-		limit = c.WorkMem / 4
+	if c.limits().WorkMem > 0 {
+		limit = c.limits().WorkMem / 4
 	}
 	c.subqBudget = kvcache.NewBudget(limit)
 	c.subqCacheSafe = kvcache.NewShared(c.subqBudget)

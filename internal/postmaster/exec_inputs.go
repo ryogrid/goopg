@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -46,18 +47,20 @@ func readExecInputs(sess *misc.SessionRegistry) execInputs {
 	}
 }
 
-func sessionStatsTarget(sess *misc.SessionRegistry) int {
+// sessionLimits is executor.Context.SessionLimits.
+func sessionLimits(sess *misc.SessionRegistry) executor.ExecLimits {
 	if sess == nil {
-		return readStatsTarget(nil)
+		return executor.ExecLimits{StatsTarget: readStatsTarget(nil), MinParallelTableScanBlocks: readMinParallelTableScanSize(nil),
+			ParallelLeaderParticipation: readParallelLeaderParticipation(nil)}
 	}
-	return plannerInputsOf(sess).exec.statsTarget
-}
-
-func sessionWorkMem(sess *misc.SessionRegistry) int64 {
-	if sess == nil {
-		return readWorkMem(nil)
+	in := plannerInputsOf(sess).exec
+	return executor.ExecLimits{
+		WorkMem:                     in.workMem,
+		StatsTarget:                 in.statsTarget,
+		MaxParallelWorkers:          in.maxParallelWorkers,
+		MinParallelTableScanBlocks:  in.minParallelTableScanSize,
+		ParallelLeaderParticipation: in.parallelLeaderParticipation,
 	}
-	return plannerInputsOf(sess).exec.workMem
 }
 
 func sessionMaxParallelWorkersPerGather(sess *misc.SessionRegistry) int {

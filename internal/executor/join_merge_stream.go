@@ -264,7 +264,7 @@ func newMergeSortedSource(o *joinOp, child Operator, isLeft bool) (*mergeSortedS
 		rowSlot:  SlotFromRow(child.Schema(), nil),
 	}
 	if o.ctx != nil {
-		s.limit = o.ctx.WorkMem
+		s.limit = o.ctx.limits().WorkMem
 	}
 	return s, nil
 }
@@ -819,7 +819,7 @@ func (m *mergeJoinStream) bufferGroup() error {
 	m.groupCount = 0
 	limit := int64(0)
 	if m.o.ctx != nil {
-		limit = m.o.ctx.WorkMem
+		limit = m.o.ctx.limits().WorkMem
 	}
 	for {
 		if err := m.loadRight(); err != nil {

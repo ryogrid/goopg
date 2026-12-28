@@ -569,10 +569,7 @@ func resolveColumnDefinition(cat catalog.Catalog, d parser.ColumnDefinition) (ca
 		c.Type.Name, c.DeclaredTypeName = name, c.Type.Name
 	}
 	if d.Collation != nil {
-		if _, err := resolveDomainCollation(ctx, d.CollationPos(), *d.Collation); err != nil {
-			return c, err
-		}
-		if err := validateColumnCollation(ctx, d.Collation.Name, d.Type, d.CollationPos()); err != nil {
+		if err := checkColumnCollation(ctx, *d.Collation, d.Type, d.CollationPos()); err != nil {
 			return c, err
 		}
 		c.Collation = d.Collation.Name
