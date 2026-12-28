@@ -76,7 +76,18 @@ func collatedFunction(name string) bool {
 // over the FROM items of ctx: "" for that of the database, or
 // IndeterminateCollation.
 func (ctx *resolveContext) inputCollation(args ...parser.Expr) (string, error) {
+	return ctx.resolvedCollation(args)
+}
+
+// resolvedCollation is inputCollation for arguments that are resolved too, so that the
+// column of a scalar subquery is known.
+func (ctx *resolveContext) resolvedCollation(args []parser.Expr, resolved ...Expr) (string, error) {
 	state, err := ctx.collationOfArgs(args)
+	for _, e := range resolved {
+		if q, ok := e.(*SubqueryExpr); ok && ctx != nil && err == nil {
+			err = state.merge(outputCollation(q.Plan, ctx.cat, 0))
+		}
+	}
 	switch {
 	case err != nil:
 		return "", err
@@ -102,7 +113,7 @@ func (ctx *resolveContext) collationOfArgs(args []parser.Expr) (state collState,
 
 // collationOfTree merges the collations in the tree of an argument. An operator or a
 // test with a result that has no collation hides those below it, as a subquery does,
-// which is taken for one of the default collation.
+// whose column resolvedCollation adds.
 func (ctx *resolveContext) collationOfTree(e parser.Expr, state *collState) (failed error) {
 	merge := func(s collState, pos int) {
 		if err := state.merge(s); err != nil && failed == nil {
@@ -291,6 +302,12 @@ func outputCollation(n Node, cat catalog.Catalog, i int) collState {
 		return outputCollation(x.Child, cat, i)
 	case *CTEScan:
 		return outputCollation(x.Child, cat, i)
+	case *Distinct:
+		return outputCollation(x.Child, cat, i)
+	case *DistinctOn:
+		return outputCollation(x.Child, cat, i)
+	case *LockRows:
+		return outputCollation(x.Child, cat, i)
 	case *Gather:
 		return outputCollation(x.Child, cat, i)
 	case *GatherMerge:
@@ -304,8 +321,52 @@ func outputCollation(n Node, cat catalog.Catalog, i int) collState {
 		if i < len(x.GroupExprs) {
 			return implicit(treeCollation(x.GroupExprs[i], cat, over))
 		}
+		if at := i - len(x.GroupExprs); at < len(x.Aggs) {
+			a := &x.Aggs[at]
+			return callResultCollation(cat, child, append([]Expr{a.Arg, a.Arg2}, a.ExtraArgs...), over)
+		}
+	case *WindowAgg:
+		below := len(x.Child.Output())
+		if i < below {
+			return outputCollation(x.Child, cat, i)
+		}
+		if at := i - below; at < len(x.Funcs) {
+			return callResultCollation(cat, child, x.Funcs[at].Args, func(cr *ColumnRef) collState { return outputCollation(x.Child, cat, cr.Index) })
+		}
+	case *Values:
+		var column []Expr
+		for _, row := range x.Rows {
+			if i < len(row) {
+				column = append(column, row[i])
+			}
+		}
+		return callResultCollation(cat, child, column, func(cr *ColumnRef) collState { return collationOfType(cat, cr.Type) })
+	case *FromUnnest:
+		if x.ArrExprs == nil {
+			return callResultCollation(cat, child, []Expr{x.ArrExpr}, func(cr *ColumnRef) collState { return collationOfType(cat, cr.Type) })
+		}
 	}
 	return collationOfType(cat, child)
+}
+
+// callResultCollation is the collation that a column of type t has from the expressions
+// that it is made of.
+func callResultCollation(cat catalog.Catalog, t catalog.Type, args []Expr, column func(*ColumnRef) collState) collState {
+	own := collationOfType(cat, t)
+	if own.strength == collNone {
+		return own
+	}
+	var s collState
+	for _, a := range args {
+		if a != nil {
+			_ = s.merge(treeCollation(a, cat, column))
+		}
+	}
+	// The constant of a domain does not say so.
+	if s.strength == collNone || s.name == defaultCollationName && own.name != defaultCollationName {
+		return own
+	}
+	return implicit(s)
 }
 
 // implicit is a collation as the column of a subquery has it.
@@ -333,6 +394,8 @@ func treeCollation(e Expr, cat catalog.Catalog, column func(*ColumnRef) collStat
 		if x.Column != nil && x.Column.Collation != "" {
 			return collState{collImplicit, x.Column.Collation}
 		}
+	case *SubqueryExpr:
+		return outputCollation(x.Plan, cat, 0)
 	}
 	own := collationOfType(cat, exprType(e))
 	if own.strength == collNone {
@@ -428,7 +491,7 @@ func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
 	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 {
 		return nil
 	}
-	coll, err := ctx.inputCollation(x.Args...)
+	coll, err := ctx.resolvedCollation(x.Args, fc.Args...)
 	fc.Collation = coll
 	return err
 }
@@ -461,7 +524,7 @@ func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) er
 	if !patternOp(op.Op) {
 		return nil
 	}
-	coll, err := ctx.inputCollation(args...)
+	coll, err := ctx.resolvedCollation(args, op.Left, op.Right)
 	op.Collation = coll
 	return err
 }
@@ -477,7 +540,7 @@ func (ctx *resolveContext) collateList(in *InExpr, x *parser.InExpr) error {
 		return nil
 	}
 	ctx.noteRegex(in.AnyOp)
-	coll, err := ctx.inputCollation(append([]parser.Expr{x.Operand}, x.List...)...)
+	coll, err := ctx.resolvedCollation(append([]parser.Expr{x.Operand}, x.List...), append([]Expr{in.Operand}, in.List...)...)
 	in.Collation = coll
 	return err
 }
@@ -511,7 +574,17 @@ func (ctx *resolveContext) callCollation(args []parser.Expr) (string, error) {
 	if err != nil || state.strength == collConflict || state.name == "" || state.name == defaultCollationName {
 		return "", err
 	}
-	return effectiveCollation(ctx.cat, state.name), nil
+	return ctx.passedCollation(state.name), nil
+}
+
+// passedCollation is effectiveCollation for the body of a function. There "" stands for
+// the collation of the database, so one that is not as it is keeps its name.
+func (ctx *resolveContext) passedCollation(name string) string {
+	coll := effectiveCollation(ctx.cat, name)
+	if coll == "" && databaseCharacterTypes(ctx.cat) != "" {
+		return name
+	}
+	return coll
 }
 
 // collate sets the input collation of a call with args.
@@ -525,7 +598,7 @@ func (bc *boundCall) collate(ctx *resolveContext, args []parser.Expr) error {
 		// a collation.
 		for _, t := range bc.routine.ArgTypes {
 			if name := domainCollation(ctx.cat, t.Name); name != "" {
-				coll = effectiveCollation(ctx.cat, name)
+				coll = ctx.passedCollation(name)
 				break
 			}
 		}
