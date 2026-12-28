@@ -3449,7 +3449,7 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	routineCommandCounterIncrement(o.ctx, r)
 	// The DO body is not top-level (PG runs it through the inline handler's
 	// SPI connection), so e.g. LOCK TABLE inside it needs no transaction block.
-	leave, derr := enterRoutineBody(o.ctx, s.Pos())
+	leave, derr := enterRoutineBody(o.ctx)
 	if derr != nil {
 		return derr
 	}
@@ -4247,7 +4247,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 				for _, sc := range src.Columns {
 					c := sc
-					c.FDWOptions = nil
+					c.FDWOptions, c.NoDims = nil, true
 					// Clear IdentityColumn unless INCLUDING IDENTITY or INCLUDING ALL was specified.
 					c.IdentityOptions = nil
 					if !includeIdentity {
@@ -5484,7 +5484,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		for i := range cols {
 			lname := cols[i].Name
 			if inheritedColNames[lname] && !localCols[lname] {
-				cols[i].Inherited = true
+				cols[i].Inherited, cols[i].NoDims = true, true
 			}
 		}
 	}
@@ -6495,13 +6495,8 @@ func (o *ddlOp) declareResultDomains(cols []catalog.Column, result optimizer.Sch
 	}
 	for i := range cols {
 		c := &cols[i]
-		if i < len(result) {
-			c.DeclaredTypeName = declaredDomain(o.ctx, result[i])
-		}
-		if c.DeclaredTypeName != "" {
-			if base, ok := im.DomainBaseType(c.DeclaredTypeName, o.ctx.CurrentDatabaseOid); ok {
-				c.Type = domainColumnType(c.Type, base)
-			}
+		c.NoDims = true // makeColumnDef has no array bounds
+		if i < len(result) && setResultDomain(im, c, result[i]) {
 			continue
 		}
 		if isBuiltinTypeName(c.Type.Name) {
@@ -6816,7 +6811,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	copy(cols, parent.Columns)
 	for i := range cols {
 		cols[i] = sharedSerialColumn(o.ctx, parent, cols[i])
-		cols[i].Inherited = true
+		cols[i].Inherited, cols[i].NoDims = true, true
 	}
 	if err := o.applyPartitionOptions(s, cols); err != nil {
 		return err
@@ -7588,12 +7583,12 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if replaced != nil && len(planSchema) == 0 {
 		cols = slices.Clone(replaced.Columns) // not known: the views are a cycle already
 	}
+	o.declareResultDomains(cols, planSchema)
 	if replaced != nil {
 		if err := checkViewColumns(o.ctx, replaced, cols); err != nil {
 			return err
 		}
 	}
-	o.declareResultDomains(cols, planSchema)
 	if err := checkAttributeNamesTypes(cols, true); err != nil {
 		if replaced != nil && err.(*ExecError).Code == "42701" { // ATExecAddColumn
 			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
@@ -7712,20 +7707,16 @@ func checkViewColumns(ctx *Context, old *catalog.Table, cols []catalog.Column) e
 	if len(cols) < len(old.Columns) {
 		return invalid("", "cannot drop columns from view")
 	}
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok {
-		return nil
-	}
-	typeName := func(t catalog.Type) string {
-		oid := columnTypeOID(im, old, t)
-		return formatTypeWithTypmod(ctx, oid, int64(catalog.AttTypmodForOID(oid, t.Args)))
+	typeName := func(c catalog.Column) string {
+		typ, typmod := columnTypeTypmod(ctx, old, c)
+		return formatTypeWithTypmod(ctx, typ, int64(typmod))
 	}
 	for i, was := range old.Columns {
 		if cols[i].Name != was.Name {
 			return invalid("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.",
 				"cannot change name of view column \"%s\" to \"%s\"", was.Name, cols[i].Name)
 		}
-		if from, to := typeName(was.Type), typeName(cols[i].Type); from != to && was.Type.Name != "unknown" && cols[i].Type.Name != "unknown" {
+		if from, to := typeName(was), typeName(cols[i]); from != to && was.Type.Name != "unknown" && cols[i].Type.Name != "unknown" {
 			return invalid("", "cannot change data type of view column \"%s\" from %s to %s", was.Name, from, to)
 		}
 	}
@@ -14461,8 +14452,8 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			}
 		}
 		methodOID := catalog.AccessMethodOIDByName(idx.Method)
-		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typ, methodOID); named != 0 &&
-			named == o.ctx.Catalog.ResolveIndexColumnOpclassOID("", typ, methodOID) {
+		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typ, methodOID, tbl.DBOid); named != 0 &&
+			named == o.ctx.Catalog.ResolveIndexColumnOpclassOID("", typ, methodOID, tbl.DBOid) {
 			idx.ColOpClasses[i] = ""
 		}
 	}

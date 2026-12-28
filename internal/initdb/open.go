@@ -3805,6 +3805,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				GeneratedVirtual: ar.AttGenerated == 'v',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
+				NoDims:           ar.AttNDims == 0,
 				Collation:        columnCollation(cat, ar),
 				StatTarget:       ar.StatTarget,
 				Options:          optionsFromLiteral(ar.Options),
@@ -4641,8 +4642,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				}
 				exprKey = &exprKeys[nextExpr]
 				nextExpr++
-				col = catalog.Column{Type: exprKey.Type}
-				col.Type.Class = cat.TypeClass(col.Type, tbl.DBOid)
+				col = executor.IndexExprColumn(cat, *exprKey.Expr, tbl)
 			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
 				continue
 			} else {

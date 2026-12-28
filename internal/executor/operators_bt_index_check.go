@@ -649,7 +649,7 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 			kc := keyCol{col: catalog.Column{Name: "", Type: surrogate}}
 			if allowRoutine && i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" {
 				if procOID, found := im.LookupOpClassSupportProcOID(idx.ColOpClasses[i],
-					catalog.AccessMethodOIDByName(method), 1); found {
+					catalog.AccessMethodOIDByName(method), 1, idx.Table.DBOid); found {
 					if r := routineRegistry(ctx).LookupByOID(procOID); r != nil && len(r.ArgTypes) == 2 {
 						kc.routine = r
 						anyRoutine = true
@@ -672,7 +672,7 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 		kc := keyCol{col: *col}
 		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" {
 			if procOID, ok := im.LookupOpClassSupportProcOID(idx.ColOpClasses[i],
-				catalog.AccessMethodOIDByName(method), 1); ok {
+				catalog.AccessMethodOIDByName(method), 1, idx.Table.DBOid); ok {
 				if r := routineRegistry(ctx).LookupByOID(procOID); r != nil && len(r.ArgTypes) == 2 {
 					kc.routine = r
 					anyRoutine = true

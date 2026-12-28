@@ -786,6 +786,81 @@ Index scans, index-only scans and TID scans fetch one tuple under the lock and e
 
 A build with the tag `goopg_latchcheck` panics if a goroutine locks a page that it has locked already, or returns a row of a statement while it holds the lock of a page. For the executor: `go test -tags goopg_latchcheck ./internal/executor`; for the servers of testport: `GOFLAGS=-tags=goopg_latchcheck`.
 
+## 27. Rewrite rules (P16-26)
+
+**PostgreSQL.** `QueryRewrite` turns a statement into a list of queries. `RewriteQuery` takes the enabled rules for the event (`matchLocks`, in the order of their names), makes one query for each action (`rewriteRuleAction`) and treats each of them the same way again. An action is planned with the FROM items and conditions of the original statement added to its own: OLD is the target relation of the original, NEW.x is the expression that the original assigns to x. An unconditional INSTEAD rule replaces the original; a conditional one adds `(condition) IS NOT TRUE` to it. The original comes first for INSERT and last for UPDATE and DELETE, and each query sees what the queries before it did.
+
+Only the relation that the statement names counts. Rules of the partition that a row goes to, or of a child that an UPDATE of the parent changes, do not fire; OLD in an action of the parent's rule does read the children, unless the statement says ONLY. COPY FROM runs no rules. The queries of foreign key actions do.
+
+DO ALSO NOTHING is stored and does nothing, but counts for MERGE and, if it is ON UPDATE, for ON CONFLICT.
+
+**goopg** has no query tree but plans the parse tree, so the rewriting is a step from statements to statements before one is planned (`optimizer/rules.go`). A rewritten query is a statement, where it comes from (original, INSTEAD, conditional INSTEAD, ALSO), and whether it sets the command tag. The original is analyzed first, also if it will not run: its errors (unknown columns, 428C9 for GENERATED ALWAYS) come before those of the rules, and the types of `$n` are taken from it alone.
+
+**The source.** For an action that needs rows of the original, the FROM items and the WHERE of the original become a derived table in the FROM of the action (USING of a DELETE; INSERT ... VALUES becomes INSERT ... SELECT):
+
+    UPDATE t SET a = a + u.n FROM u WHERE t.id = u.id
+    ON UPDATE TO t DO ALSO INSERT INTO log VALUES (old.id, new.a)
+    INSERT INTO log SELECT s."t.id", s."t.a" + s."u.n"
+      FROM (SELECT t.id AS "t.id", t.a AS "t.a", u.n AS "u.n" FROM t, u WHERE t.id = u.id) s
+
+- The source has only *columns* of the original's FROM items. The expression for NEW.x stands in the action at each reference, over the columns of the source. It is therefore evaluated where and as often as in PostgreSQL: `nextval` in a SET runs for each reference and each row of the action's join, and a division by zero under a false CASE is not met.
+- INSERT ... SELECT and INSERT with several rows of VALUES: the query is the source, and NEW.x is its output column, evaluated once per row whatever the number of references. So is a DEFAULT written in one of several rows. The default of a column that the INSERT leaves out is an expression at each reference.
+- INSERT with one row of VALUES has no source; its expressions are put in place of NEW.x.
+- Expressions of the original are resolved in the scope of the original, never in that of the action: an expression that is moved carries its resolved columns, and a name that the original does not know is an error although the action would know it.
+- The source is not seen by `*` nor by plain names. `RangeVar.OfTarget` says so today for table functions and in the analyzer only; it must hold for derived tables, pulled up or not.
+- NEW.x has the *assignment* coercion of the column, for a written value as for a default: `'abcdef'` for a varchar(3) is an error, not 'abc'; an integer column refuses a text value with 42804. It is a node of its own (`parser.AssignedExpr`), since a cast in SQL is an explicit one. `SET arr[2] = 5` and `SET c.f = 1` give NEW.arr and NEW.c as the whole new value, in the same node.
+- NEW.x without an assignment is OLD.x for UPDATE; for INSERT the default, or NULL. A generated column is not assigned: NULL for INSERT, the old value for UPDATE. Several rows of VALUES with DEFAULT into a view: NULL for the actions, while the original keeps DEFAULT for the base table.
+- A system column of NEW is that of OLD for UPDATE and NULL for INSERT. `new`, `new.*` and `old` are rows of the table's type, with NULL for dropped columns.
+- `UPDATE t SET (a, b) = (SELECT ...)` with a rule that uses NEW.a is PostgreSQL's error about a multiple assignment.
+- `WHERE CURRENT OF c` belongs to the source, for which SELECT gets that condition as an internal form.
+- The target relation is left out of the source if neither OLD nor NEW nor a condition needs it (`keeporig`).
+- An action with UNION to which a source or a condition would be added is "conditional UNION/INTERSECT/EXCEPT statements are not implemented".
+- A subquery in the FROM of the action that uses OLD or NEW becomes LATERAL.
+
+**The original** stays, or gets `AND (condition) IS NOT TRUE`. An INSERT with one row of VALUES then becomes INSERT ... SELECT ... WHERE.
+
+**WITH.** The WITH of the original is copied into each query, with PostgreSQL's errors for equal names, for data-modifying items in INSERT ... SELECT, and for more than one resulting query (utility queries do not count). A data-modifying item of any statement, SELECT included, has the rules of its own target applied first; it may only become one query, with the five errors of `RewriteQuery`. A name in the action must not be caught by a WITH query of the user, since the action runs as the owner. So the marks below come before this.
+
+**Refused by PostgreSQL**, with its texts: a relation and event met again on the way down ("infinite recursion detected in rules for relation"), only if queries came out of the rules, so not for INSTEAD NOTHING; ON CONFLICT if queries came out of the rules or the table has any ON UPDATE rule, a disabled one included; MERGE into a relation with an enabled rule; RETURNING without a matching list (below).
+
+**Views.** Without an unconditional INSTEAD rule a view is changed through its base table or its INSTEAD OF triggers as now (`resolveViewTarget`), with the rules of each relation on the way applied: a level that has rules ends the walk. A conditional INSTEAD rule makes a view not updatable, with PostgreSQL's DETAIL. The INSERT that a rule makes is planned as any other, triggers included, which repairs `european_city_view` of triggers.sql.
+
+**RETURNING.** With only ALSO rules the original keeps its list. If an unconditional INSTEAD rule has a list, the target's columns in the user's list, under the names that the user gave to OLD and NEW, are replaced by the rule's expressions, and other FROM items come from the source. If an INSTEAD rule applies and none has a list: "cannot perform INSERT RETURNING on relation", with the HINT.
+
+**Execution.** `RuleQueries` is one node with the plans of all queries, each with its own scope of parameters, WITH queries and triggers. They run one after the other, each with a new command id, with their triggers at the end of each. All of them run before the first row of RETURNING is given out, also for a cursor and for Execute with a row limit.
+
+What becomes of the rows of a query that does not set the tag depends on the caller (`PortalRunMulti`):
+
+| Caller | A SELECT action | Tag, count |
+|---|---|---|
+| simple protocol | each is sent as a result set of its own | of the query that sets the tag |
+| simple protocol, that query has RETURNING | dropped | the same |
+| extended protocol | dropped; Describe says NoData | the same |
+| SPI | dropped; if no query sets the tag: FOUND false, ROW_COUNT 0, and no error about a missing destination | the same |
+| SQL function | dropped | rows of the last query that sets the tag |
+
+So the node has the output of the query that sets the tag only, and the simple protocol gives it a receiver for the others. A query sets the tag if it is the original, or, if that does not run, the last INSTEAD query of the same command. If there is none, the tag is `INSERT 0 0` and so on. The count of the original leaves out the rows that a conditional INSTEAD took.
+
+EXPLAIN prints the plans one after the other, "NOTIFY" for a NOTIFY and "Query rewrites to nothing" for none; with ANALYZE it runs all of them.
+
+**Permissions.** What the rule touches is checked as the owner of the relation with the rule (`setRuleCheckAsUser`). What the original names is checked as the user, in each query that is made from it; if no query is left, nothing is checked, as in PostgreSQL. `findPermissions` must return those of all queries.
+
+**Names in actions.** Actions and conditions are stored as text. They get the marks of section 23 at CREATE RULE, so that they follow renamed objects and depend neither on `search_path` nor on the user's WITH; `pg_get_ruledef` shows the present names.
+
+**Rules that a PostgreSQL server made** (`RuleInfo.Tree`) hold a query tree. A statement that needs one is refused (0A000).
+
+**Where it is called.** At the common entry of the planner and in `planDMLCTEBody`, which plans the DML of a WITH directly. Foreign key actions build their operators without a plan (`ri_event.go`); a table with a rule for the event must take the way over a statement, with PostgreSQL's "gave unexpected result" if the rule changes the number of rows. Places that ask for the type of the top node must know `RuleQueries`: the command tag, the lazy portal, PL/pgSQL's DML test, parallel plans, plan walks, `PlanIsPrivate`, `HasForeignScan`. The plan caches must drop a plan when a rule changes, and have `session_replication_role` in their key.
+
+**Order of work.**
+1. A statement that a rule would change is refused everywhere: planner entry, WITH items, foreign key actions (done).
+2. Marks in actions and conditions.
+3. INSERT, UPDATE and DELETE on tables: source, original, errors (MERGE, ON CONFLICT, UNION, multiple assignment), tag, receivers, EXPLAIN, permissions.
+4. RETURNING. 5. Views. 6. WITH. 7. Foreign key actions.
+
+Until a step is done, its statements stay refused, never ignored.
+
+**Tests.** `tables/rules_*` against PostgreSQL 18.3 for each paragraph; one test for each row of the table of callers; a random test that makes tables, rules and statements and compares all tables with PostgreSQL after each statement; regress `rules`, `updatable_views`, `with`, `returning`, `triggers`.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.
