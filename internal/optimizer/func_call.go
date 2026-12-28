@@ -210,7 +210,7 @@ func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
 
 func (bc *boundCall) call(pos int, name string) *FuncCall {
 	return &FuncCall{pos: pos, Name: name, Args: bc.args, Variadic: bc.variadic, ReturnType: typeNameWithArray(bc.routine.ReturnType),
-		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Record: outRecordOf(bc.types.Apply(bc.routine)), Cost: routineProCost(bc.routine), Collation: bc.routine.InputCollation}
+		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Record: outRecordOf(bc.types.Apply(bc.routine)), Cost: routineProCost(bc.routine), Volatile: scalarVolatility(bc.routine), Collation: bc.routine.InputCollation}
 }
 
 // ResolveRoutineCall is resolveRoutineCall for the expressions of PL/pgSQL,
@@ -472,4 +472,15 @@ func checkPlainFunction(x *parser.FuncCall) error {
 		return nil
 	}
 	return &PlanError{Pos: x.Pos(), Code: "42809", Message: what + " specified, but " + name + " is not an aggregate function"}
+}
+
+// scalarVolatility is FuncCall.Volatile.
+func scalarVolatility(r *catalog.Routine) byte {
+	switch {
+	case r.ReturnsSet:
+		return 0
+	case r.Volatile == "":
+		return 'v'
+	}
+	return r.Volatile[0]
 }

@@ -84,6 +84,8 @@ type cursorEntry struct {
 // connTxState is the per-connection explicit-transaction holder.
 // Zero value means "no explicit transaction active" (auto-commit mode).
 type connTxState struct {
+	plans executor.SessionPlans
+
 	// finishesPrepared: COMMIT PREPARED or ROLLBACK PREPARED is ending the
 	// transaction.
 	finishesPrepared bool

@@ -422,6 +422,12 @@ func (d *viewDeparser) targetList(targets []parser.ResTarget, colnames []string)
 			}
 		} else {
 			d.expr(t.Expr)
+			// A cast to the column's own type is not in PostgreSQL's tree.
+			if x, ok := t.Expr.(*parser.CastExpr); ok {
+				if c, ok := x.Operand.(*parser.ColumnRef); ok && strings.HasSuffix("."+string(d.buf), "."+pgQuoteIdent(c.Column)) {
+					attname, isVar = c.Column, true
+				}
+			}
 		}
 		colname := parser.OutputName(t)
 		if i < len(colnames) {

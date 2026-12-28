@@ -208,11 +208,6 @@ func (o *ddlOp) addTableForeignKeys(s *parser.CreateTableStmt, tbl *catalog.Tabl
 		if def == nil {
 			continue
 		}
-		for _, column := range def.Columns {
-			if !fkColumnExists(tbl, column) {
-				return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" referenced in foreign key constraint does not exist", column)}
-			}
-		}
 		name := def.Name
 		if name == "" {
 			name = o.autoForeignKeyName(tbl, def.Columns)
@@ -237,17 +232,7 @@ func (o *ddlOp) addTableForeignKeys(s *parser.CreateTableStmt, tbl *catalog.Tabl
 			NotValid:    def.NotEnforced,
 			NotEnforced: def.NotEnforced,
 		}
-		if len(def.Columns) == 1 {
-			if col, ok := o.ctx.Catalog.LookupColumn(tbl, def.Columns[0]); ok {
-				if err := checkFKColumnTypeCompatibility(o.ctx, tbl, fk, col.Type.Name, s.Pos()); err != nil {
-					return err
-				}
-			}
-		}
-		if err := checkReferencedIndex(o.ctx, fk); err != nil {
-			return err
-		}
-		if err := checkFkeyPermissions(o.ctx, fk); err != nil {
+		if err := o.checkForeignKey(tbl, def.RefTable, fk); err != nil {
 			return err
 		}
 		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)

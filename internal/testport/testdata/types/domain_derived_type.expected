@@ -1,0 +1,217 @@
+-- The type of a result column that is of a domain.
+set client_min_messages=warning; create schema rn; set search_path=rn; create domain fd as text; create domain di as int check (value < 100); create domain vc as varchar(5); create domain nd as numeric(8,2); create domain d2 as di;
+SET
+CREATE SCHEMA
+SET
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+create function fe(fd,fd) returns boolean as 'begin return lower($1::text) = lower($2::text); end' language plpgsql; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+CREATE FUNCTION
+CREATE OPERATOR
+create table l (id int primary key, f fd, i di, v vc, n nd, e d2, j di[]); insert into l select g, chr(96+g), g, 'v'||g, g/3.0, g*2, array[g,g+1] from generate_series(1,20) g; analyze l;
+CREATE TABLE
+INSERT 0 20
+ANALYZE
+select id from (select id, f from l offset 0) q where f = 'A'; select id from (select id, f from l) q where f = 'A'; select id from (select id, f from l offset 0) q where f in ('A', 'b') order by 1; select id from (select id, f from l offset 0) q where f = 'A'::text;
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  2
+(1 row)
+
+ id 
+----
+(0 rows)
+
+select q.i + 1, sum(q.n), max(q.v), q.v || 'x', pg_typeof(max(q.v)), pg_typeof(q.i + 1), pg_typeof(sum(q.n)) from (select i, n, v from l offset 0) q where i < 4 group by q.i, q.v order by 1;
+ ?column? | sum  | max | ?column? | pg_typeof | pg_typeof | pg_typeof 
+----------+------+-----+----------+-----------+-----------+-----------
+        2 | 0.33 | v1  | v1x      | text      | integer   | numeric
+        3 | 0.67 | v2  | v2x      | text      | integer   | numeric
+        4 | 1.00 | v3  | v3x      | text      | integer   | numeric
+(3 rows)
+
+create table c as select i, v, n, e, j, coalesce(v, v) cv, max(n) over () mn, lag(n) over (order by id) ln, j[1] j1, -i ni, (select x.v from l x where x.id = l.id) sv from l; 
+SELECT 20
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'c'::regclass and attnum > 0 order by attnum;
+ attname | format_type 
+---------+-------------
+ i       | di
+ v       | vc
+ n       | nd
+ e       | d2
+ j       | di[]
+ cv      | vc
+ mn      | numeric
+ ln      | nd
+ j1      | di
+ ni      | integer
+ sv      | vc
+(11 rows)
+
+create view w as select i, v, n, e, j, coalesce(v, v) cv, max(n) over () mn, lag(n) over (order by id) ln, j[1] j1, -i ni, (select x.v from l x where x.id = l.id) sv, x.* from l, lateral (select l.i as p, l.v as q, array[l.i] r) x; 
+CREATE VIEW
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'w'::regclass and attnum > 0 order by attnum;
+ attname | format_type 
+---------+-------------
+ i       | di
+ v       | vc
+ n       | nd
+ e       | d2
+ j       | di[]
+ cv      | vc
+ mn      | numeric
+ ln      | nd
+ j1      | di
+ ni      | integer
+ sv      | vc
+ p       | di
+ q       | vc
+ r       | di[]
+(14 rows)
+
+insert into c (i) values (100); insert into c (v) values ('abcdef'); insert into c (cv) values ('abcdef'); insert into c (j1) values (200); insert into c (j) values ('{200}'); insert into c (sv) values ('abcdef'); insert into c (ln) values (1.239) returning ln, pg_typeof(ln);
+ERROR:  value for domain di violates check constraint "di_check"
+ERROR:  value too long for type character varying(5)
+ERROR:  value too long for type character varying(5)
+ERROR:  value for domain di violates check constraint "di_check"
+ERROR:  value for domain di violates check constraint "di_check"
+LINE 1: insert into c (j) values ('{200}');
+                                  ^
+ERROR:  value too long for type character varying(5)
+  ln  | pg_typeof 
+------+-----------
+ 1.24 | nd
+(1 row)
+
+INSERT 0 1
+select x.i from (select i from l union select e from l) x order by 1 limit 3; select pg_typeof(i), pg_typeof(v) from (select i, v from l union all select e, f from l) x limit 1; select pg_typeof(i) from (select i from l intersect select i from l) x limit 1; select pg_typeof(i) from (select i from l except select 5) x limit 1;
+ i 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+ pg_typeof |     pg_typeof     
+-----------+-------------------
+ integer   | character varying
+(1 row)
+
+ pg_typeof 
+-----------
+ di
+(1 row)
+
+ pg_typeof 
+-----------
+ integer
+(1 row)
+
+select pg_typeof(x), pg_typeof(y) from (values (1::di, 'a'), (2::di, 'b'::vc)) v(x, y) limit 1; values ('a'::vc), ('b'::text); select j[1] = 3::di from (select j from l offset 0) q limit 3; select 3 = any(j) from (select j from l where id = 3 offset 0) q; select pg_typeof(array(select i from l)), pg_typeof(array(select j from l));
+ pg_typeof |     pg_typeof     
+-----------+-------------------
+ di        | character varying
+(1 row)
+
+ column1 
+---------
+ a
+ b
+(2 rows)
+
+ ?column? 
+----------
+ f
+ f
+ t
+(3 rows)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ pg_typeof | pg_typeof 
+-----------+-----------
+ di[]      | di[]
+(1 row)
+
+with recursive r(a) as (select i from l where id = 1 union all select (a + 1)::di from r where a < 4) select a, pg_typeof(a) from r; with recursive r(a) as (select i from l where id = 1 union all select a + 1 from r where a < 4) select a from r;
+ a | pg_typeof 
+---+-----------
+ 1 | di
+ 2 | di
+ 3 | di
+ 4 | di
+(4 rows)
+
+ERROR:  recursive query "r" column 1 has type di in non-recursive term but type integer overall
+LINE 1: with recursive r(a) as (select i from l where id = 1 union a...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+select q.i, q.i::text, q.i::numeric, q.n::int, to_char(q.n, '99.99'), abs(q.i), greatest(q.i, 3), q.v like 'v%', length(q.v), q.i between 2 and 4 from (select i, n, v from l offset 0) q where i in (2, 5) order by 1;
+ i | i | i | n | to_char | abs | greatest | ?column? | length | ?column? 
+---+---+---+---+---------+-----+----------+----------+--------+----------
+ 2 | 2 | 2 | 1 |    .67  |   2 |        3 | t        |      2 | t
+ 5 | 5 | 5 | 2 |   1.67  |   5 |        5 | t        |      2 | f
+(2 rows)
+
+create type cp as (a di, b vc); select (x).a, pg_typeof((x).a), pg_typeof((x).b) from (select row(1, 'a')::cp x) q; create function sf(di) returns di language sql as 'select $1 + 1'; select sf(i), pg_typeof(sf(i)) from (select i from l offset 0) q limit 2; select sf(99);
+CREATE TYPE
+ a | pg_typeof | pg_typeof 
+---+-----------+-----------
+ 1 | di        | vc
+(1 row)
+
+CREATE FUNCTION
+ sf | pg_typeof 
+----+-----------
+  2 | di
+  3 | di
+(2 rows)
+
+ERROR:  value for domain di violates check constraint "di_check"
+prepare p(di) as select $1, pg_typeof($1), pg_typeof(x) from (select $1 x) q; execute p(5); execute p(100);
+PREPARE
+ ?column? | pg_typeof | pg_typeof 
+----------+-----------+-----------
+        5 | di        | di
+(1 row)
+
+ERROR:  value for domain di violates check constraint "di_check"
+select t, pg_typeof((t).i) from (select i, v from l where id = 1) t; select row_to_json(t) from (select i, v from l where id = 1) t; select pg_typeof(i) from l where id = 1 group by i; select pg_typeof(i) from l group by grouping sets ((i), ()) limit 1;
+   t    | pg_typeof 
+--------+-----------
+ (1,v1) | di
+(1 row)
+
+   row_to_json    
+------------------
+ {"i":1,"v":"v1"}
+(1 row)
+
+ pg_typeof 
+-----------
+ di
+(1 row)
+
+ pg_typeof 
+-----------
+ di
+(1 row)
+
+drop schema rn cascade;
+DROP SCHEMA

@@ -1,0 +1,72 @@
+create function noisy(i int) returns int language plpgsql immutable as $$ begin raise notice 'noisy(%)', i; return case when i < 0 then null else i end; end $$;
+CREATE FUNCTION
+create function noisy2(i int) returns int language plpgsql immutable as $$ begin raise notice 'noisy2(%)', i; return case when i < 0 then null else i end; end $$;
+CREATE FUNCTION
+create table iu (a int, b int); create unique index iu_a on iu (noisy(a));
+CREATE TABLE
+CREATE INDEX
+insert into iu values (1, 1); insert into iu values (-1, 1); insert into iu values (1, 2);
+NOTICE:  noisy(1)
+INSERT 0 1
+NOTICE:  noisy(-1)
+INSERT 0 1
+NOTICE:  noisy(1)
+ERROR:  duplicate key value violates unique constraint "iu_a"
+DETAIL:  Key (noisy(a))=(1) already exists.
+insert into iu values (2, 3) on conflict do nothing;
+NOTICE:  noisy(2)
+NOTICE:  noisy(2)
+INSERT 0 1
+insert into iu values (3, 3) on conflict (noisy(a)) do nothing;
+NOTICE:  noisy(3)
+NOTICE:  noisy(3)
+INSERT 0 1
+insert into iu values (5, 3);
+NOTICE:  noisy(5)
+INSERT 0 1
+update iu set a = 6 where a = 5; update iu set b = 6 where a = 6; update iu set a = 6 where a = 1;
+NOTICE:  noisy(6)
+UPDATE 1
+UPDATE 1
+NOTICE:  noisy(6)
+ERROR:  duplicate key value violates unique constraint "iu_a"
+DETAIL:  Key (noisy(a))=(6) already exists.
+delete from iu where a = 6;
+DELETE 1
+create table im (a int, b int); create unique index im_ab on im (noisy(a), noisy2(b)); create index im_b on im (noisy2(b)) where noisy(a) > 0;
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+insert into im values (1, 1); insert into im values (-1, 2); insert into im values (1, -2); insert into im values (1, 1);
+NOTICE:  noisy(1)
+NOTICE:  noisy2(1)
+NOTICE:  noisy(1)
+NOTICE:  noisy2(1)
+INSERT 0 1
+NOTICE:  noisy(-1)
+NOTICE:  noisy2(2)
+NOTICE:  noisy(-1)
+INSERT 0 1
+NOTICE:  noisy(1)
+NOTICE:  noisy2(-2)
+NOTICE:  noisy(1)
+NOTICE:  noisy2(-2)
+INSERT 0 1
+NOTICE:  noisy(1)
+NOTICE:  noisy2(1)
+ERROR:  duplicate key value violates unique constraint "im_ab"
+DETAIL:  Key (noisy(a), noisy2(b))=(1, 1) already exists.
+set enable_seqscan = off; select * from iu where noisy(a) = 2; select * from im order by a, b;
+SET
+ a | b 
+---+---
+ 2 | 3
+(1 row)
+
+ a  | b  
+----+----
+ -1 |  2
+  1 | -2
+  1 |  1
+(3 rows)
+

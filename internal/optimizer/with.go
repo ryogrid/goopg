@@ -280,7 +280,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 			schema := body.Output()
 			cols := make([]catalog.Column, len(schema))
 			for i, c := range schema {
-				cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
+				cols[i] = catalog.Column{Name: c.Name, Type: c.Type, Domain: c.Domain}
 			}
 			cur[cte.Name] = &plannedCTE{
 				name:      cte.Name,
@@ -307,7 +307,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 			}
 			cols := make([]catalog.Column, len(schema))
 			for i, c := range schema {
-				cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
+				cols[i] = catalog.Column{Name: c.Name, Type: c.Type, Domain: c.Domain}
 			}
 			entry := &plannedCTE{
 				name:      cte.Name,
@@ -356,7 +356,7 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 		}
 		cols := make([]catalog.Column, len(schema))
 		for i, c := range schema {
-			cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
+			cols[i] = catalog.Column{Name: c.Name, Type: c.Type, Domain: c.Domain}
 		}
 		entry := &plannedCTE{
 			name:      cte.Name,
@@ -453,7 +453,7 @@ func planRecursiveCTE(cte parser.WithItem, cat catalog.Catalog, ps PlannerSettin
 	table := &WorkTable{Name: cte.Name}
 	cols := make([]catalog.Column, len(schema))
 	for i, c := range schema {
-		cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
+		cols[i] = catalog.Column{Name: c.Name, Type: c.Type, Domain: c.Domain}
 	}
 	outer, hidden := st.ctes[cte.Name]
 	ctes := st.ctes
@@ -521,7 +521,7 @@ func renameCTEColumns(cte *parser.CommonTableExpr, schema Schema) (Schema, error
 		if i < len(cte.Columns) {
 			name = cte.Columns[i]
 		}
-		renamed[i] = SchemaColumn{Name: name, Type: c.Type}
+		renamed[i] = SchemaColumn{Name: name, Type: c.Type, Domain: c.Domain}
 	}
 	return renamed, nil
 }
@@ -575,7 +575,7 @@ func checkRecursiveTypes(cat catalog.Catalog, name string, anchor, rec Node) err
 		}
 		return &PlanError{Pos: setOpColumnPos(anchor, i), Code: "42804",
 			Message: fmt.Sprintf("recursive query \"%s\" column %d has type %s in non-recursive term but type %s overall",
-				name, i+1, c.FormatType(types[0], typmod), c.FormatType(common, commonTypmod)),
+				name, i+1, c.FormatTypeVisible(types[0], typmod), c.FormatTypeVisible(common, commonTypmod)),
 			Hint: "Cast the output of the non-recursive term to the correct type."}
 	}
 	return nil

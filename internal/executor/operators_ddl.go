@@ -378,6 +378,7 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 			}
 		}()
 	}
+	defer beginCatalogChange(o.ctx)()
 	defer forgetDomains(o.ctx)
 	defer forgetEnums(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
@@ -3753,13 +3754,6 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			return err
 		}
 	}
-	for _, c := range s.Constraints {
-		if c.ForeignKey != nil {
-			if err := checkForeignReferenced(o.ctx, c.ForeignKey.RefTable); err != nil {
-				return err
-			}
-		}
-	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
 	// not in a permanent schema like public.
 	stmt := *s // may be run again, also by another session
@@ -3783,9 +3777,6 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	}
 	if s.Temporary {
 		s.Name.Schema = o.tempSchema()
-	}
-	if err := o.checkCreateReferences(s); err != nil {
-		return err
 	}
 	// ON COMMIT is only valid on temporary tables (DefineRelation guard,
 	// tablecmds.c:799-803). The implicit pg_temp promotion above has already
@@ -5611,9 +5602,6 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 			}
 		}
-	if err := o.addTableForeignKeys(s, tbl); err != nil {
-		return err
-	}
 	// Register implicit sequences for SERIAL / BIGSERIAL / SMALLSERIAL columns
 	// and GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
 	// Uses `cols` (not s.Columns) so LIKE-copied identity columns are also covered.
@@ -6090,7 +6078,10 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	// M0143-0003e: the named EXCLUDE constraint block above (:4042, both the
 	// btree-equality and stub-index arms) sets idx.IsExclusion after the same
 	// early sync — tableHasExclusionConstraintIndex joins the trigger too.
-	if (notNullHeapDirty || len(tbl.NamedChecks) > 0 ||
+	if err := o.addTableForeignKeys(s, tbl); err != nil {
+		return err
+	}
+	if (notNullHeapDirty || len(tbl.NamedChecks) > 0 || len(tbl.ForeignKeys) > 0 ||
 		tableHasUniqueConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx)) ||
 		tableHasExclusionConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx))) &&
 		catalogHeapSyncAvailable(o.ctx) {
@@ -6451,13 +6442,22 @@ func resultColumnType(t catalog.Type) catalog.Type {
 // declareResultDomains gives the columns made from a result that are of a domain its
 // base type, as columns declared with one have it, and those of a table's row type
 // the OID of that type.
-func (o *ddlOp) declareResultDomains(cols []catalog.Column) {
+func (o *ddlOp) declareResultDomains(cols []catalog.Column, result optimizer.Schema) {
 	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
 		return
 	}
 	for i := range cols {
 		c := &cols[i]
+		if i < len(result) {
+			c.DeclaredTypeName = declaredDomain(o.ctx, result[i])
+		}
+		if c.DeclaredTypeName != "" {
+			if base, ok := im.DomainBaseType(c.DeclaredTypeName, o.ctx.CurrentDatabaseOid); ok {
+				c.Type = domainColumnType(c.Type, base)
+			}
+			continue
+		}
 		if isBuiltinTypeName(c.Type.Name) {
 			continue
 		}
@@ -6586,7 +6586,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			Name: colName, Type: catalog.Type{Name: typeName, Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, outSchema)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}
@@ -7508,7 +7508,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
-			cols[i] = catalog.Column{Name: name, Type: typ, DeclaredTypeName: declaredTypeOfOrigin(o.ctx, sc)}
+			cols[i] = catalog.Column{Name: name, Type: typ}
 		}
 	} else {
 		// Fallback: use target list when planning fails (0A000 cases or cycles).
@@ -7545,7 +7545,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			return err
 		}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, planSchema)
 	if err := checkAttributeNamesTypes(cols, true); err != nil {
 		if replaced != nil && err.(*ExecError).Code == "42701" { // ATExecAddColumn
 			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
@@ -9018,21 +9018,6 @@ func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
 	return nil
 }
 
-// fkColumnExists reports whether tbl has a live (non-dropped) column named
-// col — a case-sensitive match, mirroring PG's SearchSysCacheAttName lookup in
-// transformColumnNameList (tablecmds.c:13327-13346) and NOT the
-// case-insensitive InMemory.LookupColumn. The scan is the same dropped-skipping
-// pattern resolveAnalyzeColumns uses (operators_analyze.go:141-146).
-// M0134-0002 C4 (ADD FOREIGN KEY column validation).
-func fkColumnExists(tbl *catalog.Table, col string) bool {
-	for i := range tbl.Columns {
-		if tbl.Columns[i].Name == col && !tbl.Columns[i].Dropped {
-			return true
-		}
-	}
-	return false
-}
-
 // fkConstraintNameInUse reports whether name is already a constraint on tbl
 // across every kind execAlterTableDropConstraint enumerates: FK + CHECK +
 // PK/UNIQUE/EXCLUDE index + named NOT NULL. Mirrors PG's ConstraintNameIsUsed
@@ -9672,13 +9657,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			refTbl, ok := lookupTableOnSearchPath(o.ctx, act.RefTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
-				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.RefTable.String())}
-			}
-			if err := checkForeignReferenced(o.ctx, act.RefTable); err != nil {
-				return err
-			}
-			if err := checkReferencedPersistence(tbl.Temp, tbl.Unlogged, refTbl); err != nil {
-				return err
+				return o.checkForeignKey(tbl, act.RefTable, catalog.ForeignKey{})
 			}
 			// 42710 duplicate-name guard: an explicit CONSTRAINT name must not
 			// collide with a constraint of any kind already on the table (FK +
@@ -9689,25 +9668,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// branch. No errposition. M0134-0002 C4.
 			if act.ConstraintName != "" && o.fkConstraintNameInUse(tbl, act.ConstraintName) {
 				return &ExecError{Code: "42710", Pos: 0, Message: fmt.Sprintf("constraint %q for relation %q already exists", act.ConstraintName, tbl.Name)}
-			}
-			// 42703 source-column check: each local column must exist on the
-			// altered table (case-sensitive, dropped-skipping — transformColumnNameList,
-			// tablecmds.c:13327-13346). No errposition. M0134-0002 C4.
-			for _, c := range act.Columns {
-				if !fkColumnExists(tbl, c) {
-					return &ExecError{Code: "42703", Pos: 0, Message: fmt.Sprintf("column %q referenced in foreign key constraint does not exist", c)}
-				}
-			}
-			// 42703 ref-column check: same scan against the referenced table,
-			// skipped entirely when no ref columns are named (PG infers the PK —
-			// transformFkeyGetPrimaryKey, tablecmds.c:13382; goopg's scan infers
-			// via pkColumns). Source columns resolve before ref columns
-			// (ATAddForeignKeyConstraint :10166 then :10192/10205). No errposition.
-			// M0134-0002 C4.
-			for _, c := range act.RefColumns {
-				if !fkColumnExists(refTbl, c) {
-					return &ExecError{Code: "42703", Pos: 0, Message: fmt.Sprintf("column %q referenced in foreign key constraint does not exist", c)}
-				}
 			}
 			// Surface the FK in pg_constraint (contype='f') so pg_dump can
 			// re-emit it: honour an explicit CONSTRAINT name, else PG's
@@ -9733,10 +9693,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 
 				InitiallyDeferred: act.InitiallyDeferred,
 			}
-			if err := checkReferencedIndex(o.ctx, fk); err != nil {
-				return err
-			}
-			if err := checkFkeyPermissions(o.ctx, fk); err != nil {
+			if err := o.checkForeignKey(tbl, act.RefTable, fk); err != nil {
 				return err
 			}
 			// 23503 existing-row scan: unless NOT VALID, ADD FOREIGN KEY validates
@@ -14307,6 +14264,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl)
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
+						typ = indexKeyColumn(o.ctx.inMemory(), typ, tbl.DBOid).Type
 						if !isSupportedBTreeKeyType(typ.Name) {
 							// Also accept user-defined enum types (M0097-0022)
 							// and composite types (record_ops, M0149-0046b).
@@ -20533,7 +20491,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		}
 		cols[i] = catalog.Column{Name: name, Type: resultColumnType(sc.Type), Ordinal: i}
 	}
-	o.declareResultDomains(cols)
+	o.declareResultDomains(cols, schema)
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
 	}

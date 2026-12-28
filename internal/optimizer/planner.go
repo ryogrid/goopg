@@ -1592,6 +1592,17 @@ func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right N
 		lt, rt := ls[i].Type, rs[i].Type
 		c, ok := setOpTypeName(lt), sameSetOpType(lt, rt)
 		le, re := setOpLiteral(left, i), setOpLiteral(right, i)
+		if ls[i].Domain != rs[i].Domain && le == nil {
+			// Not all of the domain, so of its base type (select_common_type).
+			if base := baseType(cat, lt); setOpTypeName(base) != setOpTypeName(lt) {
+				if common[i], anyLeft = setOpTypeName(base), true; re != nil {
+					continue
+				}
+				lt = base
+			}
+			rt = baseType(cat, rt)
+			c, ok = setOpTypeName(lt), sameSetOpType(lt, rt)
+		}
 		switch {
 		case le != nil && re != nil:
 			// A later branch meets text. The literal itself may stay as it is.
@@ -1900,7 +1911,7 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // subquery_planner recurses per Query. The legacy node-tree pipeline and
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
-func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (_ Node, err error) {
+func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (planned Node, err error) {
 	// The expressions of DDL statements come here without planWithRtableSize.
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	if st := planStateOf(cat); st != nil && !st.catching {
@@ -3473,6 +3484,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	if err != nil {
 		return nil, err
+	}
+	if domains := columnDomains(schema); domains != nil {
+		defer func() {
+			if err == nil {
+				stampDomains(planned, domains)
+			}
+		}()
 	}
 	// Constant-degenerate-aggregate optimization: when the aggregate has no
 	// GROUP BY, no aggregate calls, all SELECT targets are constants, and the
@@ -7252,22 +7270,18 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	schema := make(Schema, nCols)
 	for i := 0; i < nCols; i++ {
 		name := fmt.Sprintf("column%d", i+1)
-		if err := castValuesColumn(cat, planRows, i); err != nil {
-			return nil, err
-		}
-		typ := resolveValuesColumnType(planRows, i)
-		typ, err := coerceValuesColumn(planRows, i, typ)
+		typ, domain, err := oneTypeValuesColumn(cat, planRows, i)
 		if err != nil {
 			return nil, err
 		}
-		schema[i] = SchemaColumn{Name: name, Type: typ}
+		schema[i] = SchemaColumn{Name: name, Type: typ, Domain: domain}
 	}
 	var node Node = &Values{pos: s.Pos(), Rows: planRows, schema: schema}
 
 	// Apply ORDER BY if present (e.g. VALUES (3),(1) ORDER BY 1).
 	item := &catalog.Table{Name: "*VALUES*"}
 	for _, c := range schema {
-		item.Columns = append(item.Columns, catalog.Column{Name: c.Name, Type: c.Type})
+		item.Columns = append(item.Columns, catalog.Column{Name: c.Name, Type: c.Type, Domain: c.Domain})
 	}
 	sortCtx := newResolveContext([]rangeBinding{{table: item, alias: item.Name}}, schema, ps)
 	sortCtx.cat = cat
@@ -7484,16 +7498,12 @@ func planValuesSubquery(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 		// Type: select_common_type over every row, not just the first —
 		// `(VALUES ('2015-01-02'), ('2015-04-01'::date))` must resolve to date
 		// whichever row carries the cast. M0134-0156.
-		if err := castValuesColumn(cat, planRows, i); err != nil {
-			return nil, rangeBinding{}, err
-		}
-		typ := resolveValuesColumnType(planRows, i)
-		typ, err := coerceValuesColumn(planRows, i, typ)
+		typ, domain, err := oneTypeValuesColumn(cat, planRows, i)
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
-		cols[i] = catalog.Column{Name: name, Type: typ}
-		schema[i] = SchemaColumn{Name: name, Type: typ}
+		cols[i] = catalog.Column{Name: name, Type: typ, Domain: domain}
+		schema[i] = SchemaColumn{Name: name, Type: typ, Domain: cols[i].Domain}
 	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	node := &Values{pos: rv.Pos(), Rows: planRows, schema: schema}
@@ -7730,7 +7740,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		if name == "" {
 			name = fmt.Sprintf("?column?%d", i+1)
 		}
-		cols = append(cols, catalog.Column{Name: name, Type: sc.Type})
+		cols = append(cols, catalog.Column{Name: name, Type: sc.Type, Domain: sc.Domain})
 		// Subquery columns are derived (an inner SELECT's
 		// computed targets); they have no base-table identity at
 		// the outer scope. The binding's sourceIdx still gets the
@@ -7738,7 +7748,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// references can be disambiguated against sibling
 		// bindings, but the columns themselves stay at 0
 		// (Go zero-value = unknown).
-		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
+		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type, Domain: sc.Domain})
 	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}
@@ -7920,7 +7930,7 @@ func sameNames(a, b Schema) bool {
 func columnRefsOf(s Schema) []Expr {
 	out := make([]Expr, len(s))
 	for i, c := range s {
-		out[i] = &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+		out[i] = withDomain(&ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}, c.Domain)
 	}
 	return out
 }
@@ -8093,7 +8103,7 @@ func nestedSRFArityOK(fc *FuncCall) bool {
 // set-returning call inside the argument still has to run, because it sets the
 // number of rows, so the argument is kept as a second argument that the
 // executor does not read; buildSelectSrfProjectSet finds the call there.
-func foldPgTypeof(pos int, arg Expr) *FuncCall {
+func foldPgTypeof(pos int, cat catalog.Catalog, arg Expr) *FuncCall {
 	typ := exprType(arg)
 	if p, ok := arg.(*ParamRef); ok {
 		typ = p.Type
@@ -8108,7 +8118,7 @@ func foldPgTypeof(pos int, arg Expr) *FuncCall {
 	}
 	// A column declared over a domain is of the domain type, not its base
 	// (the Var's vartype is the attribute's atttypid). M0149-0001h1a41.
-	if oid := declaredDomainTypeOID(arg); oid != 0 {
+	if oid := domainOf(cat, arg).Type; oid != 0 {
 		args[0] = &IntegerConst{pos: pos, Value: int64(oid)}
 	}
 	if findFirstNestedSRF(arg) != nil {
@@ -8473,7 +8483,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, err
 			}
 			name, ty := targetMeta(expr, t)
-			schema[i] = SchemaColumn{Name: name, Type: ty}
+			schema[i] = SchemaColumn{Name: name, Type: ty, Domain: domainOf(ctx.cat, expr)}
 			otherExprs[i] = expr
 		}
 	}
@@ -9246,10 +9256,10 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		tbl := &catalog.Table{
 			Name: alias,
 			Columns: []catalog.Column{
-				{Name: colName, Type: elemType, Ordinal: 0},
+				{Name: colName, Type: elemType, Ordinal: 0, Domain: elementDomain(cat, arrExpr)},
 			},
 		}
-		schema := Schema{SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx}}
+		schema := Schema{SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx, Domain: tbl.Columns[0].Domain}}
 		node := &FromUnnest{pos: tf.Pos(), ArrExpr: arrExpr, Alias: alias, schema: schema}
 		b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
 		if tf.WithOrdinality {
@@ -9276,8 +9286,9 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 			colName = colAliases[i]
 		}
 		elemType := unnestType(cat, arrExpr)
-		tableCols = append(tableCols, catalog.Column{Name: colName, Type: elemType, Ordinal: i})
-		schema = append(schema, SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx})
+		domain := elementDomain(cat, arrExpr)
+		tableCols = append(tableCols, catalog.Column{Name: colName, Type: elemType, Ordinal: i, Domain: domain})
+		schema = append(schema, SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx, Domain: domain})
 	}
 	tbl := &catalog.Table{Name: alias, Columns: tableCols}
 	node := &FromUnnest{pos: tf.Pos(), ArrExprs: arrExprs, Alias: alias, schema: schema}
@@ -10549,7 +10560,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			}
 			idx := len(outputSchema)
 			funcs = append(funcs, wf)
-			outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: wf.Type})
+			outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: wf.Type, Domain: wf.domain})
 			byKey[k] = windowBinding{index: idx, typ: wf.Type}
 		}
 
@@ -11375,7 +11386,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		}
 		groupExprs = append(groupExprs, r)
 		groupOrigIdx = append(groupOrigIdx, at)
-		outputSchema = append(outputSchema, SchemaColumn{Name: groupExprName(r), Type: exprType(r)})
+		outputSchema = append(outputSchema, SchemaColumn{Name: groupExprName(r), Type: exprType(r), Domain: domainOf(cat, r)})
 	}
 
 	// M0134-0001 S7: single-relation arm of PG's remove_useless_groupby_columns
@@ -11572,7 +11583,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		aggByKey[k] = aggregateBinding{index: idx, typ: pa.Type}
 		aggByKeyQual[qk] = aggregateBinding{index: idx, typ: pa.Type}
 		plannedAggs = append(plannedAggs, pa)
-		outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: pa.Type})
+		outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: pa.Type, Domain: aggregateDomain(cat, fc, &pa)})
 	}
 
 	// Assign shared state slots for user-defined aggregates that share sfunc/stype/args/distinct/filter.
@@ -12016,7 +12027,7 @@ func (agg *aggregateSurface) dependentSlot(col *ColumnRef) int {
 	// The executor evaluates Passthrough expressions from the first row
 	// of each group and appends them to the output row.
 	outIdx := len(agg.node.schema)
-	sc := SchemaColumn{Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+	sc := SchemaColumn{Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx, Domain: domainOf(agg.cat, col)}
 	agg.node.schema = append(agg.node.schema, sc)
 	agg.output.schema = append(agg.output.schema, sc)
 	// Passthrough expression references the child/input ColumnRef.
@@ -12082,7 +12093,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 				Message: "arguments to GROUPING must be grouping expressions of the associated query level",
 			}
 		}
-		return &ColumnRef{pos: gc.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
+		return agg.outputRef(idx, gc.Pos()), nil
 	}
 	e = withoutUsingAlias(e, agg.input)
 	e, err := expandRowStars(e, agg.input)
@@ -12092,7 +12103,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	// A column of a relation is not one that a join has merged from it, unless both
 	// are the same variable (flatten_join_alias_vars).
 	if idx, ok := agg.groupSlot(e); ok {
-		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
+		return agg.outputRef(idx, e.Pos()), nil
 	}
 	if len(agg.groupByPruned) > 0 && agg.groupByPruned[boundGroupKey(e, agg.input)] {
 		// It is grouped (check_ungrouped_columns), but it is a constant since a
@@ -12257,7 +12268,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		idx, ok := agg.groupByInputCol[col.Index]
 		if !ok {
 			if idx = agg.dependentSlot(col); idx >= 0 {
-				return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
+				return agg.outputRef(idx, x.Pos()), nil
 			}
 			colName, ok := pulledOutputName(x, agg.input)
 			if !ok {
@@ -12269,7 +12280,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 				Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", colName),
 			}
 		}
-		return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
+		return agg.outputRef(idx, x.Pos()), nil
 	case *parser.BinaryOp:
 		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
 			return nil, err
@@ -12384,7 +12395,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 				typName := pgTypeofDisplayName(b.typ)
 				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&StringConst{Value: typName}}}, nil
 			}
-			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: agg.output.schema[b.index].Name, Type: b.typ}, nil
+			return withDomain(&ColumnRef{pos: x.Pos(), Index: b.index, Name: agg.output.schema[b.index].Name, Type: b.typ}, agg.output.schema[b.index].Domain), nil
 		}
 		if e, ok, err := resolveRoutineCall(agg.cat, agg.input, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
 			return e, err
@@ -12399,24 +12410,14 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			// A grouped whole-row reference keeps the relation's rowtype:
 			// only the type is read, so take it from the pre-aggregation
 			// resolution (M0149-0001h1a36).
-			// Likewise a grouped column declared over a domain keeps the
-			// domain type (M0149-0001h1a41).
-			_, isCol := x.Args[0].(*parser.ColumnRef)
-			_, isSub := x.Args[0].(*parser.ArraySubscriptExpr)
-			if (isCol || isSub) && agg.input != nil {
+			if _, isCol := x.Args[0].(*parser.ColumnRef); isCol && agg.input != nil {
 				if pre, perr := resolveExpr(x.Args[0], agg.input); perr == nil {
 					if row, ok := pre.(*RowExpr); ok && row.RowTypeOID != 0 {
-						return foldPgTypeof(x.Pos(), pre), nil
-					}
-					if declaredDomainTypeOID(pre) != 0 {
-						return foldPgTypeof(x.Pos(), pre), nil
+						return foldPgTypeof(x.Pos(), agg.cat, pre), nil
 					}
 				}
 			}
-			if oid := subqueryDomainTypeOID(agg.cat, x.Args[0]); oid != 0 {
-				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&IntegerConst{pos: x.Pos(), Value: int64(oid)}}}, nil
-			}
-			return foldPgTypeof(x.Pos(), arg), nil
+			return foldPgTypeof(x.Pos(), agg.cat, arg), nil
 		}
 		// pg_collation_for(ordered-set-agg(...) WITHIN GROUP (...)): the same
 		// structural problem pg_typeof solves just above -- a compile-time
@@ -12518,12 +12519,12 @@ func resolveTargetsAfterAggregate(targets []parser.ResTarget, agg *aggregateSurf
 				cr := colExpr.(*ColumnRef)
 				var outExpr Expr
 				if outIdx, ok2 := agg.groupByInputCol[cr.Index]; ok2 {
-					outExpr = &ColumnRef{pos: cr.pos, Index: outIdx, Name: agg.output.schema[outIdx].Name, Type: agg.output.schema[outIdx].Type}
+					outExpr = agg.outputRef(outIdx, cr.pos)
 				} else if outIdx, already := agg.funcDepCols[cr.Index]; already {
-					outExpr = &ColumnRef{pos: cr.pos, Index: outIdx, Name: agg.output.schema[outIdx].Name, Type: agg.output.schema[outIdx].Type}
+					outExpr = agg.outputRef(outIdx, cr.pos)
 				} else if agg.prunedInputCols[cr.Index] || isColumnFunctionallyDetermined(cr, agg) {
 					outIdx := len(agg.node.schema)
-					sc := SchemaColumn{Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
+					sc := SchemaColumn{Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx, Domain: domainOf(agg.cat, cr)}
 					agg.node.schema = append(agg.node.schema, sc)
 					agg.output.schema = append(agg.output.schema, sc)
 					agg.node.Passthrough = append(agg.node.Passthrough, cr)
@@ -12532,7 +12533,7 @@ func resolveTargetsAfterAggregate(targets []parser.ResTarget, agg *aggregateSurf
 					// flips the payload to unknown. Payload-only, no plan change.
 					stampAggregateInputTarget(agg.node, nil)
 					agg.funcDepCols[cr.Index] = outIdx
-					outExpr = &ColumnRef{pos: cr.pos, Index: outIdx, Name: sc.Name, Type: sc.Type}
+					outExpr = agg.outputRef(outIdx, cr.pos)
 				} else {
 					colName := cr.Name
 					for _, b := range agg.input.bindings {
@@ -12554,7 +12555,7 @@ func resolveTargetsAfterAggregate(targets []parser.ResTarget, agg *aggregateSurf
 					}
 				}
 				out = append(out, outExpr)
-				schema = append(schema, SchemaColumn{Name: expandedSchema[i].Name, Type: expandedSchema[i].Type})
+				schema = append(schema, SchemaColumn{Name: expandedSchema[i].Name, Type: expandedSchema[i].Type, Domain: expandedSchema[i].Domain})
 			}
 			continue
 		}
@@ -12564,7 +12565,7 @@ func resolveTargetsAfterAggregate(targets []parser.ResTarget, agg *aggregateSurf
 		}
 		name, typ := targetMeta(e, t)
 		out = append(out, e)
-		schema = append(schema, SchemaColumn{Name: name, Type: typ})
+		schema = append(schema, SchemaColumn{Name: name, Type: typ, Domain: domainOf(agg.cat, e)})
 	}
 	return out, schema, nil
 }
@@ -12728,7 +12729,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			if !ok {
 				return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "window call could not be resolved"}
 			}
-			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: win.output.schema[b.index].Name, Type: b.typ}, nil
+			return withDomain(&ColumnRef{pos: x.Pos(), Index: b.index, Name: win.output.schema[b.index].Name, Type: b.typ}, win.output.schema[b.index].Domain), nil
 		}
 		if e, ok, err := resolveRoutineCall(win.input.cat, win.input, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
 			return e, err
@@ -12746,7 +12747,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return resolveNamedOperator(win.input.cat, operands{win.input, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		if x.Name.String() == "pg_typeof" && len(args) == 1 {
-			return foldPgTypeof(x.Pos(), args[0]), nil
+			return foldPgTypeof(x.Pos(), win.input.cat, args[0]), nil
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		if err := resolveMathCall(fc, x, win.input.cat); err != nil {
@@ -12910,7 +12911,7 @@ func resolveTargetsAfterWindow(targets []parser.ResTarget, win *windowSurface) (
 		}
 		name, typ := targetMeta(e, t)
 		out = append(out, e)
-		schema = append(schema, SchemaColumn{Name: name, Type: typ})
+		schema = append(schema, SchemaColumn{Name: name, Type: typ, Domain: domainOf(win.input.cat, e)})
 	}
 	return out, schema, nil
 }
@@ -16187,8 +16188,13 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 		case *parser.RowExpr:
 			// Row-constructor form: (c1,c2,c3) = (e1,e2,e3).
 			// defaultAssignments has replaced the DefaultMarkers.
+			if e, err := expandRowStars(rhs, ctx); err != nil {
+				return err
+			} else if row, ok := e.(*parser.RowExpr); ok {
+				rhs = row
+			}
 			if len(rhs.Elems) != len(a.Columns) {
-				return &PlanError{Pos: a.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
+				return &PlanError{Pos: rhs.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
 			}
 			for i, elem := range rhs.Elems {
 				expr, err := resolveExpr(elem, ctx)
@@ -16218,6 +16224,9 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 			innerPlan, err := planSelectWithParent(rhs.Inner, cat, ctx, ctx.settings, innerScope)
 			if err != nil {
 				return err
+			}
+			if len(visibleColumns(innerPlan)) != len(a.Columns) {
+				return &PlanError{Pos: rhs.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
 			}
 			sharedRow := &MultiAssignSubqRow{
 				pos:             a.Pos(),
@@ -17042,7 +17051,7 @@ func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Sc
 		if cr, ok := expr.(*ColumnRef); ok {
 			srcIdx = cr.SourceTableIdx
 		}
-		schema = append(schema, SchemaColumn{Name: name, Type: typ, SourceTableIdx: srcIdx})
+		schema = append(schema, SchemaColumn{Name: name, Type: typ, SourceTableIdx: srcIdx, Domain: domainOf(ctx.cat, expr)})
 	}
 	return out, schema, nil
 }
@@ -17106,10 +17115,11 @@ func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, 
 	}
 	column := func(i int) Expr {
 		c := b.table.Columns[i]
+		dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
 		if level == 0 {
-			return &ColumnRef{pos: pos, Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
+			return &ColumnRef{pos: pos, Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}
 		}
-		return &OuterColumnRef{pos: pos, Level: level, Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
+		return &OuterColumnRef{pos: pos, Level: level, Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}
 	}
 	if b.scalar {
 		return column(0), nil
@@ -17204,7 +17214,7 @@ func expandOuterStar(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema
 				} else {
 					name = b.viewCols[-1-i].name
 				}
-				cols = append(cols, SchemaColumn{Name: name, Type: exprType(exprs[k])})
+				cols = append(cols, SchemaColumn{Name: name, Type: exprType(exprs[k]), Domain: domainOf(ctx.cat, exprs[k])})
 			}
 			return exprs, cols, true, nil
 		}
@@ -17236,7 +17246,7 @@ func expandOuterStar(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema
 				return nil, nil, false, err
 			}
 			exprs = append(exprs, e)
-			cols = append(cols, SchemaColumn{Name: name, Type: exprType(e)})
+			cols = append(cols, SchemaColumn{Name: name, Type: exprType(e), Domain: domainOf(ctx.cat, e)})
 		}
 		return exprs, cols, true, nil
 	}
@@ -17312,7 +17322,7 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 			var cols Schema
 			for i, c := range u.table.Columns {
 				exprs = append(exprs, shiftMergedColumn(u.cols[i], at, 0))
-				cols = append(cols, SchemaColumn{Name: c.Name, Type: c.Type})
+				cols = append(cols, SchemaColumn{Name: c.Name, Type: c.Type, Domain: c.Domain})
 			}
 			return exprs, cols, nil
 		}
@@ -17341,11 +17351,12 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 		c := b.table.Columns[i]
 		if m := b.mergedAt(i, 0); m != nil && !qualified {
 			outExpr = append(outExpr, m)
-			outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: exprType(m)})
+			outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: exprType(m), Domain: domainOf(ctx.cat, m)})
 			return
 		}
-		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx})
-		outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+		dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
+		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem})
+		outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Domain: catalog.DomainOIDs{Type: dom, Elem: elem}})
 	}
 	if j := ctx.bindings[0].joined; ctx.targetLast && j != nil && !qualified && !star.OldJoinOrder() {
 		// The join of a MERGE has the target first.
@@ -17379,7 +17390,7 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 					return nil, nil, err
 				}
 				outExpr = append(outExpr, e)
-				outSchema = append(outSchema, SchemaColumn{Name: b.viewCols[-1-i].name, Type: exprType(e)})
+				outSchema = append(outSchema, SchemaColumn{Name: b.viewCols[-1-i].name, Type: exprType(e), Domain: domainOf(ctx.cat, e)})
 			}
 			continue
 		}
@@ -18119,8 +18130,17 @@ func typeWithoutTypmod(t catalog.Type) catalog.Type {
 	return t
 }
 
-// minMaxType: the reg* types have no min and max of their own, they use those of oid.
+// minMaxType: some types have no min and max of their own, they use those of the type
+// to which they are converted.
 func minMaxType(arg catalog.Type) catalog.Type {
+	if !arg.IsArray {
+		switch strings.ToLower(arg.Name) {
+		case "varchar", "character varying", "name":
+			return catalog.Type{Name: "text"}
+		case "cidr":
+			return catalog.Type{Name: "inet"}
+		}
+	}
 	switch t := arg.Name; {
 	case arg.IsArray, !strings.HasPrefix(t, "reg"):
 	case catalog.TypeNameToOID(t) != catalog.OIDText:
@@ -18842,7 +18862,7 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "text[]"}
 		case "array_slice":
 			if len(x.Args) > 0 {
-				if t := exprType(x.Args[0]); t.Name != "" && t.Name != "unknown" {
+				if t := exprType(x.Args[0]); t.Name != "" && t.Name != "unknown" && t.Name != "int2vector" && t.Name != "oidvector" {
 					return t
 				}
 			}
@@ -20818,10 +20838,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			if oid := subqueryDomainTypeOID(ctx.cat, x.Args[0]); oid != 0 {
-				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&IntegerConst{pos: x.Pos(), Value: int64(oid)}}}, nil
-			}
-			return foldPgTypeof(x.Pos(), arg), nil
+			return foldPgTypeof(x.Pos(), ctx.cat, arg), nil
 		}
 		// pg_collation_for(expr): PostgreSQL resolves the collation OID during
 		// parse analysis (exprCollation), so the result is a static property of
@@ -21152,6 +21169,9 @@ func errorMissingColumnPlan(x *parser.ColumnRef, ctx *resolveContext) *PlanError
 // resolves the column's Type to the base and keeps the domain spelling in
 // DeclaredTypeName. M0149-0001h1a41.
 func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (typ, elem uint32) {
+	if c.Domain.Type != 0 {
+		return c.Domain.Type, c.Domain.Elem
+	}
 	d, array := columnDomain(cat, tbl, c)
 	switch {
 	case d == nil:
@@ -21181,50 +21201,15 @@ func columnDomain(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (d 
 	}
 	name = strings.Trim(name, `"`)
 	// With the database: a lookup without one does not know qualified names.
-	d, ok := im.LookupDomain(name, tbl.DBOid)
+	db := tbl.DBOid
+	if db == 0 {
+		db = catalog.DatabaseOf(cat) // the result of a function
+	}
+	d, ok := im.LookupDomain(name, db)
 	if !ok || d == nil {
 		return nil, false
 	}
-	return d, isArray && !(c.Type.IsArray && !im.IsArrayOfDomain(c.Type, d, tbl.DBOid))
-}
-
-// declaredDomainTypeOID is the domain type pg_typeof reports for e: a
-// reference to a column declared over a domain, or one element or a slice
-// of a domain-array column (SubscriptingRef's refrestype is the element
-// type, its refcontainertype for a slice). 0 when e's type is not a domain.
-// M0149-0001h1a41.
-func declaredDomainTypeOID(e Expr) uint32 {
-	if typ, _ := refDomainOIDs(e); typ != 0 {
-		return typ
-	}
-	fc, ok := e.(*FuncCall)
-	if !ok || len(fc.Args) == 0 {
-		return 0
-	}
-	typ, elem := refDomainOIDs(fc.Args[0])
-	if elem == 0 {
-		return 0
-	}
-	if fc.Name == "array_subscript" {
-		return elem
-	}
-	if fc.Name == "array_slice" {
-		return typ
-	}
-	return 0
-}
-
-// refDomainOIDs reads DomainTypeOID / DomainElemOID off a column reference
-// (local or outer); zeros for any other expression. It inspects only the
-// node itself, not a tree. M0149-0001h1a41.
-func refDomainOIDs(e Expr) (typ, elem uint32) {
-	if c, ok := e.(*ColumnRef); ok {
-		return c.DomainTypeOID, c.DomainElemOID
-	}
-	if c, ok := e.(*OuterColumnRef); ok {
-		return c.DomainTypeOID, c.DomainElemOID
-	}
-	return 0, 0
+	return d, isArray && !(c.Type.IsArray && !im.IsArrayOfDomain(c.Type, d, db))
 }
 
 func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Expr, bool, error) {
@@ -21239,7 +21224,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			for i, col := range ctx.schema {
 				if col.Name == x.Column {
 					if level == 0 {
-						return &ColumnRef{pos: x.Pos(), Index: i, Name: col.Name, Type: col.Type}, true, nil
+						return withDomain(&ColumnRef{pos: x.Pos(), Index: i, Name: col.Name, Type: col.Type}, col.Domain), true, nil
 					}
 					return &OuterColumnRef{pos: x.Pos(), Level: level, Index: i, Name: col.Name, Type: col.Type}, true, nil
 				}

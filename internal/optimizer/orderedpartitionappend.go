@@ -349,10 +349,8 @@ func keyMatchesTableColumn(cat catalog.Catalog, tbl *catalog.Table, key Expr, na
 		}
 		return false
 	}
-	rc := singleBindingContext(tbl, "", DefaultPlannerSettings())
-	rc.cat = cat
-	resolved, err := resolveExpr(*expr, rc)
-	if err != nil || resolved == nil {
+	resolved := resolveStoredExpr(cat, *expr, tbl)
+	if resolved == nil {
 		return false
 	}
 	return exprEqual(key, resolved)

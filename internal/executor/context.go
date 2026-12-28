@@ -31,6 +31,7 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
+	indexKeys *resolvedIndexKeys // see indexExprKey
 	// creating is the table that CREATE TABLE makes. The constraints and the partition
 	// key may already use its row type.
 	creating parser.ObjectName
@@ -800,6 +801,8 @@ type Context struct {
 	// Sequence session state — maps sequence key → last nextval result
 	// for currval(); LastSeqVal/LastSeqSet track the lastval() return. M0097-0009.
 	CurrSeqVals map[string]int64
+	// SessionPlans is that of the connection, nil if there is none.
+	SessionPlans *SessionPlans
 
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.

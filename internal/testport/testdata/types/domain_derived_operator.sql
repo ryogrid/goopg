@@ -1,0 +1,36 @@
+-- A column of a subquery, CTE, view or function keeps its domain, so that an operator of
+-- the domain is found for it.
+set client_min_messages=warning; create schema rn; set search_path=rn; create domain fd as text; create domain ad as int[]; create function fe(fd,fd) returns boolean as 'begin return lower($1::text) = lower($2::text); end' language plpgsql; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+create function ae(ad,ad) returns boolean as 'begin return $1[1] = $2[1]; end' language plpgsql; create operator = (procedure = ae, leftarg = ad, rightarg = ad);
+create function idf(fd) returns fd as 'begin return $1; end' language plpgsql;
+create table l (id int, f fd, a ad); insert into l values (1,'a','{1,2}'),(2,'B','{2}'),(3,null,null);
+create view v as select id, f, a from l; create materialized view mv as select id, f from l; create table m (id int, f text); insert into m values (1,'A'),(2,'B');
+select id, (select x.f from l x where x.id = l.id) = 'A'::fd a, case (select x.f from l x where x.id = l.id) when 'A'::fd then 'sub' end b, (select l.f) = 'A'::fd c, (select x.a from l x where x.id = l.id) = '{1,5}'::ad d, pg_typeof((select x.f from l x limit 1)) from l order by 1;
+select id from (select id, f from l offset 0) q where f = 'A'::fd; select id from (select id, f g from l union all select id, f from l) q where g = 'A'::fd; select id from (select distinct id, f from l) q where f = 'A'::fd; select id from (select id, max(f) f from l group by id) q where f = 'A'::fd;
+with w as materialized (select id, f from l) select id from w where f = 'A'::fd; select id from v where f = 'A'::fd; select id from mv where f = 'A'::fd;
+select 'A'::fd in (select f from l), 'A'::fd not in (select f from l where f is not null), 'A'::fd = any (select f from l), exists (select 1 from l where f = 'A'::fd);
+select id from l where f in (select 'A'::fd) order by 1; select id from l where f in (select x.f from l x where x.id = l.id) order by 1; select l.id from l where l.f in (select upper(x.f)::fd from l x) order by 1;
+select (select idf(f) from l where id = 1) = 'A'::fd, (select 'a'::fd) = 'A'::fd, (select case when true then f else f end from l where id = 1) = 'A'::fd, (select coalesce(f, f) from l where id = 1) = 'A'::fd, (select f from l where id = 1 union select f from l where id = 1) = 'A'::fd, (select min(f) from l) = 'A'::fd, (select x.f from (select f from l where id = 1 offset 0) x) = 'A'::fd;
+select l.id from l join lateral (select l.f as g offset 0) s on s.g = 'A'::fd; select id, first_value(f) over (order by id) = 'A'::fd from l order by 1; select id, lag(f) over (order by id) = 'A'::fd from l order by 1;
+select l.id, r.id from l join (select id, f from l offset 0) r on l.f = upper(r.f)::fd order by 1, 2; select id from l group by id, f having f = 'A'::fd; select (array_agg(f))[1] = 'A'::fd from l where id = 1;
+select row(f) = row('A'::fd), (select row(f)) is not null from l where id = 1; update l set id = id where f = 'A'::fd returning id, f = 'A'::fd, (select f) = 'A'::fd;
+drop schema rn cascade;
+set client_min_messages=warning; create schema rn; set search_path=rn; create domain fd as text; create function fe(fd,fd) returns boolean as 'begin return lower($1::text) = lower($2::text); end' language plpgsql; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+create table l (id int, f fd, a fd[]); insert into l values (1,'a','{a}'),(2,'B',null),(3,null,null);
+select 'A'::fd in (select f from l), 'A'::fd in (select f from l where id = 1), 'A'::fd in (select 'a'::fd), ('A'::fd || '')::fd in (select f from l), (select f from l where id = 1) in (select 'A'::fd);
+create table c as select f, a, idf.x, id from l, lateral (select f as x) idf; select attname, atttypid::regtype from pg_attribute where attrelid = 'c'::regclass and attnum > 0 order by attnum;
+create materialized view mv as select f, a, f||'' as t, coalesce(f, f) c, (select f) s, max(f) over () m, lag(f) over () g from l; select attname, atttypid::regtype from pg_attribute where attrelid = 'mv'::regclass and attnum > 0 order by attnum;
+create view v as select f, a, f||'' as t, coalesce(f, f) c, (select f) s, case when true then f end k, f::fd z, a[1] a1, x from (select * from l) l, lateral (select l.f x) y; select attname, atttypid::regtype from pg_attribute where attrelid = 'v'::regclass and attnum > 0 order by attnum;
+select id from c where f = 'A'::fd; select f from mv where f = 'A'::fd; select f from v where c = 'A'::fd and k = 'A'::fd;
+create type ct as (f fd, i int); create function rf() returns setof l language sql as 'select * from rn.l'; create function rt() returns table (f fd, n int) language sql as 'select f, id from rn.l';
+select f from rf() where f = 'A'::fd; select f from rt() where f = 'A'::fd; select pg_typeof(f), pg_typeof(a), pg_typeof(a[1]), pg_typeof(coalesce(f, 'x')), pg_typeof(coalesce(f,f)), pg_typeof(array[f]), pg_typeof(greatest(f,f)), pg_typeof(nullif(f,f)) from rf() limit 1;
+select pg_typeof(f), pg_typeof(a[1]), pg_typeof(max(f)), pg_typeof(array_agg(f)), pg_typeof(coalesce(f,f)) from l group by f, a limit 1; select pg_typeof(x) from (values ('a'::fd), ('b'::fd)) v(x) limit 1; select pg_typeof(x) from (values ('a'::fd), ('b'::text)) v(x) limit 1; select pg_typeof(x) from (values ('a'::fd), (null)) v(x) limit 1; select pg_typeof(x) from (select 'a'::fd x union all select 'b'::fd) v limit 1;  select pg_typeof(x) from (select 'a'::fd x union all select 'b'::text) v limit 1; select pg_typeof(x) from (select 'a'::fd x union all select null) v limit 1;
+select pg_typeof(x) from unnest(array['a'::fd]) x; select pg_typeof(x) from l, unnest(a) x; select x = 'A'::fd from l, unnest(a) x; select pg_typeof(f) from l join (select f from l) r using (f) limit 1; select pg_typeof((l).f) from l limit 1; select pg_typeof((row('a',1)::ct).f); select f = 'A'::fd from (select (row('a',1)::ct).f) x;
+select pg_typeof(case when id = 1 then f end) from l limit 1; select pg_typeof(case when id = 1 then f else f end) from l limit 1; select mode() within group (order by f) = 'B'::fd from l;
+with recursive r as (select f, 1 n from l where id = 1 union all select f, n + 1 from r where n < 3) select n from r where f = 'A'::fd; with u as (update l set id = id returning *) select id from u where f = 'A'::fd; insert into l values (9, 'a') returning f = 'A'::fd, (select f) = 'A'::fd;
+drop schema rn cascade;
+set client_min_messages=warning; create schema rn; set search_path=rn; create domain fd as text; create function fe(fd,fd) returns boolean as 'begin return lower($1::text) = lower($2::text); end' language plpgsql; create operator = (procedure = fe, leftarg = fd, rightarg = fd);
+create table l (id int, f fd, a fd[]); insert into l values (1,'a','{a}'),(2,'B',null),(3,null,null);
+select pg_typeof((select f from l limit 1)), 'A'::fd = any (select f from l where id < 2), 'A'::fd = any (select f from l where id < 2 limit 5), 'A'::fd = (select f from l where id < 2), pg_typeof((select f from l where id < 2));
+select * from (select 'A'::fd x) q where x in (select f from l); select id from l where f in (select f from l where id = 1); select id from l where 'A'::fd in (select f from l);
+drop schema rn cascade;

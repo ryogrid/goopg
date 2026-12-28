@@ -860,6 +860,9 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	for i := len(run) - 1; i >= 0; i-- {
 		run[i].fn()
 	}
+	if len(run) > 0 {
+		catalogGeneration.Add(1)
+	}
 	return len(run) > 0
 }
 

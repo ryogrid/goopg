@@ -13,3 +13,6 @@ select x.id from a x join a y on x.id = any (y.a[1:2]) order by 1;
 explain (costs off) select id = any (a[1:2]) from a where m = any ((ms)[1:2]);
 select id from a where id = any (id[1:2]);
 select id from a where id = any (a[1]);
+create domain ints2 as ints; create table b (v ints2); insert into b values ('{1,2,3}');
+select pg_typeof(v[1:2]), pg_typeof(v[1]), (select pg_typeof(indkey[0:0]) from pg_index limit 1), (select pg_typeof(proargtypes[0:1]) from pg_proc limit 1), v[2:3] from b;
+select x, pg_typeof(x) from (select v[1:2] as x from b) s; select max(v[1:2]), pg_typeof(max(v[1:2])) from b;

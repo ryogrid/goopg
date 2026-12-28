@@ -890,9 +890,8 @@ func projectEmissionPathkeys(p *Project) []PathKey {
 
 // orderPreservingExpr reports whether e is built only from nodes whose value
 // is a deterministic function of the row: column references, constants, CASE,
-// NULL/boolean/distinctness tests, casts, collations and operators. Function
-// calls (whose volatility this package cannot always see) and sublinks are
-// refused.
+// NULL/boolean/distinctness tests, casts, collations, operators and functions that
+// are not volatile. Sublinks are refused.
 func orderPreservingExpr(e Expr) bool {
 	ok := true
 	walkExprTree(e, func(x Expr) {
@@ -902,8 +901,11 @@ func orderPreservingExpr(e Expr) bool {
 			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *SortUsing, *BinaryOp, *UnaryOp:
 		case *FuncCall:
 			// A built-in whose every overload is non-volatile and returns
-			// a scalar (`abs(b)`, `lower(k)`); a user-defined routine's
-			// volatility is not visible here. M0148-0001c3a8.
+			// a scalar (`abs(b)`, `lower(k)`). M0148-0001c3a8.
+			if f.RoutineOID != 0 {
+				ok = ok && (f.Volatile == 'i' || f.Volatile == 's')
+				return
+			}
 			if f.ReturnType != "" || !catalog.IsBuiltinProcName(f.Name) ||
 				catalog.FuncNameIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
 				ok = false

@@ -731,7 +731,7 @@ func exprKeyColumnType(idx *catalog.Index, i int) (surrogate catalog.Type, allow
 	if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil || idx.Table == nil {
 		return catalog.Type{}, false, false
 	}
-	planExpr, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
+	planExpr, err := optimizer.ResolveIndexPredicate(storedExprCatalog(idx.Owner(), idx.Table), *idx.ColExprs[i], idx.Table)
 	if err != nil || planExpr == nil {
 		return catalog.Type{}, false, false
 	}

@@ -72,6 +72,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	defer catalogGeneration.Add(1)
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		return nil, &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "ANALYZE requires Pool/Catalog/TxnMgr in Context"}
 	}

@@ -104,7 +104,7 @@ func indexExpressionColumns(idx *catalog.Index, tbl *catalog.Table) []string {
 		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 			continue
 		}
-		e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], tbl)
+		e, err := optimizer.ResolveIndexPredicate(storedExprCatalog(idx.Owner(), tbl), *idx.ColExprs[i], tbl)
 		if err != nil || e == nil {
 			all := make([]string, 0, len(tbl.Columns))
 			for _, c := range tbl.Columns {

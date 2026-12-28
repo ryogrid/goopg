@@ -42,3 +42,4 @@ select x.id, y.id from a x, a y where x.w = y.w order by x.w desc, y.w, 1, 2;
 select w, count(*) from a x where exists (select from a y where x.w = y.w) group by w order by w;
 select id from a where w = '(1,1)'::ver and w = '(3,3)'::ver order by 1;
 select x.id, y.id from a x left join a y on x.w = y.w and y.w = '(3,3)'::ver where x.w = '(1,1)'::ver order by 1, 2;
+select x.id from a x where x.w = '(1,1)'::ver and x.w in (select w from a y where y.id = 3) order by 1;

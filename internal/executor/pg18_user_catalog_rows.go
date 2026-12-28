@@ -1368,7 +1368,7 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 			// parent): no heap column to copy from.
 			src = catalog.Column{Name: attname, Type: catalog.Type{Name: "text"}}
 			if key, _, ok := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i); ok {
-				src.Type = key.Type
+				src.Type, src.DeclaredTypeName = key.Type, key.DeclaredTypeName
 			}
 		}
 		row := buildUserPGAttributeRow(cat, idx.Table, src)

@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // analysisErrors are the errors that parse analysis raises for a wrong name or type.
@@ -24,6 +25,9 @@ var analysisErrors = map[string]bool{
 // checkSQLBody is fmgr_sql_validator for the new routine r, which its body can call. A
 // body without quotes is analyzed whatever check_function_bodies says.
 func checkSQLBody(ctx *Context, r *catalog.Routine) error {
+	if err := checkSQLSignature(ctx, r); err != nil {
+		return err
+	}
 	unquoted := r.BeginAtomic || r.IsReturnForm
 	if !unquoted && !checkFunctionBodies(ctx) {
 		return nil
@@ -62,6 +66,29 @@ func checkSQLBody(ctx *Context, r *catalog.Routine) error {
 			return &out
 		}
 		return errorInBody(ctx, r.Body, ee)
+	}
+	return nil
+}
+
+// checkSQLSignature is the check of fmgr_sql_validator for the types of the result and of
+// the arguments.
+func checkSQLSignature(ctx *Context, r *catalog.Routine) error {
+	c := functionCatalog(ctx)
+	pseudo := func(t catalog.Type) (uint32, bool) {
+		oid := c.TypeOID(t)
+		ti := c.Type(oid)
+		return oid, ti != nil && ti.TypType == 'p' && !parsefunc.IsPolymorphic(oid)
+	}
+	if oid, ok := pseudo(r.ReturnType); ok && !r.IsProcedure && oid != parsefunc.RecordOID && r.ReturnType.Name != "void" {
+		return &ExecError{Code: "42P13", Message: "SQL functions cannot return type " + c.FormatTypeBE(oid)}
+	}
+	for i, t := range r.ArgTypes {
+		if i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t") {
+			continue
+		}
+		if oid, ok := pseudo(t); ok {
+			return &ExecError{Code: "42P13", Message: "SQL functions cannot have arguments of type " + c.FormatTypeBE(oid)}
+		}
 	}
 	return nil
 }

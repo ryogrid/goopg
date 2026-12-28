@@ -78,10 +78,10 @@ func rangeVarFromName(q qname, alias string) RangeVar {
 func foldNegate(pos int, e Expr) Expr {
 	switch v := e.(type) {
 	case *IntegerConst:
-		v.Value = -v.Value
+		v.Value, v.pos = -v.Value, pos
 		return v
 	case *NumericConst:
-		v.Value = "-" + v.Value
+		v.Value, v.pos = "-"+v.Value, pos
 		return v
 	default:
 		return NewUnaryOp(pos, OpUnaryNeg, e)

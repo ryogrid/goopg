@@ -5010,6 +5010,7 @@ type explainEnv struct {
 	// regText is what the output function writes for such a literal.
 	regText func(typ, text string) string
 	catalog catalog.Catalog
+	stored  catalog.Catalog // for expressions of an index
 	storage    map[optimizer.Node]*[2]storageStat // Context.StorageStats
 	cteStorage map[string]*storageStat            // Context.CTEStorage
 	hashAggs   map[optimizer.Node]*hashAggStat    // Context.HashAggStats
@@ -5038,7 +5039,7 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 			return text
 		}
 		return OutputText(ctx, catalog.Type{Name: typ}, v)
-	}, ctx.Catalog, ctx.StorageStats, ctx.CTEStorage, ctx.HashAggStats}
+	}, ctx.Catalog, storedPlanCatalog(ctx), ctx.StorageStats, ctx.CTEStorage, ctx.HashAggStats}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink

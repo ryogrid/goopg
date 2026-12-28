@@ -151,8 +151,17 @@ func bindParamNames(cat catalog.Catalog, stmt parser.Stmt, names paramNames) (_ 
 			}
 			return nil
 		}
-		if _, number := to.(*parser.IntegerConst); number && scan.positions[x] {
-			return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "int4"}, nil) // else the number of a column
+		if scan.positions[x] { // a constant is the number of a column, or refused
+			switch to.(type) {
+			case *parser.IntegerConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "int4"}, nil)
+			case *parser.BooleanConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "bool"}, nil)
+			case *parser.NumericConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "numeric"}, nil)
+			case *parser.StringConst, *parser.NullConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "text"}, nil)
+			}
 		}
 		return to
 	}
@@ -219,8 +228,13 @@ func expandFields(v reflect.Value, fields func(*parser.StarExpr) []parser.ResTar
 		return inner, true
 	case reflect.Struct:
 		out, changed := v, false
+		whole := false // f(x.*) is f(x), ROW(x.*) has the fields
+		if v.Type() == funcCallType {
+			name := v.FieldByName("Name").Interface().(parser.ObjectName)
+			whole = name.Schema != "" || name.Name != "row"
+		}
 		for i := range v.NumField() {
-			if !v.Type().Field(i).IsExported() || v.Type() == funcCallType && v.Type().Field(i).Type == exprListType {
+			if !v.Type().Field(i).IsExported() || whole && v.Type().Field(i).Type == exprListType {
 				continue
 			}
 			if f, ok := expandFields(v.Field(i), fields, depth+1); ok {

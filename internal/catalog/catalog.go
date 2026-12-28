@@ -488,6 +488,9 @@ type Column struct {
 	// Used for DROP DOMAIN dependency tracking. Empty when the type was not a domain.
 	// M0097-0023.
 	DeclaredTypeName string
+	// Domain is what DeclaredTypeName says of a stored column for the output column
+	// of a query. Only the planner sets it.
+	Domain DomainOIDs `json:"-"`
 	// Storage is the column storage type: "plain", "main", "external", "extended".
 	// Empty means the default for the column's type.
 	Storage string
@@ -2589,6 +2592,7 @@ type MCVEntry struct {
 
 // Index is one index relation in the catalog.
 type Index struct {
+	owner   *InMemory // the catalog that has it, see Owner
 	Schema  string
 	Name    string
 	Table   *Table
@@ -7839,6 +7843,7 @@ func (c *InMemory) RegisterIndexDuringRecoveryForDB(
 		// insert, which the metadata assertions alone all passed.
 		DBOid: dbOid,
 	}
+	idx.owner = c
 	c.ns(dbOid).indexes[k] = idx
 	if c.ns(dbOid).byTable[tbl.OID] == nil {
 		c.ns(dbOid).byTable[tbl.OID] = map[string]*Index{}
@@ -11760,10 +11765,10 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "indisready", Type: Type{Name: "bool"}, Ordinal: 12},
 			{Name: "indislive", Type: Type{Name: "bool"}, Ordinal: 13},
 			{Name: "indisreplident", Type: Type{Name: "bool"}, Ordinal: 14},
-			{Name: "indkey", Type: Type{Name: "int2[]"}, Ordinal: 15},
-			{Name: "indcollation", Type: Type{Name: "oid[]"}, Ordinal: 16},
-			{Name: "indclass", Type: Type{Name: "oid[]"}, Ordinal: 17},
-			{Name: "indoption", Type: Type{Name: "int2[]"}, Ordinal: 18},
+			{Name: "indkey", Type: Type{Name: "int2vector"}, Ordinal: 15},
+			{Name: "indcollation", Type: Type{Name: "oidvector"}, Ordinal: 16},
+			{Name: "indclass", Type: Type{Name: "oidvector"}, Ordinal: 17},
+			{Name: "indoption", Type: Type{Name: "int2vector"}, Ordinal: 18},
 			{Name: "indexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 19},
 			{Name: "indpred", Type: Type{Name: "pg_node_tree"}, Ordinal: 20},
 			{Name: "indcoloptions", Type: Type{Name: "int2[]"}, Ordinal: 21},
@@ -11787,7 +11792,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "stxnamespace", Type: Type{Name: "oid"}, Ordinal: 3},
 			{Name: "stxowner", Type: Type{Name: "oid"}, Ordinal: 4},
 			{Name: "stxstattarget", Type: Type{Name: "int4"}, Ordinal: 5},
-			{Name: "stxkeys", Type: Type{Name: "int2[]"}, Ordinal: 6},
+			{Name: "stxkeys", Type: Type{Name: "int2vector"}, Ordinal: 6},
 			{Name: "stxexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 7},
 			// PG's stxkind is "char"[] (pg_statistic_ext.h), as the
 			// executor's PGStatisticExtColumnsPG18 and pg_attribute already
@@ -12939,9 +12944,9 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "partstrat", Type: Type{Name: "char"}, Ordinal: 1},
 			{Name: "partnatts", Type: Type{Name: "int2"}, Ordinal: 2},
 			{Name: "partdefid", Type: Type{Name: "oid"}, Ordinal: 3},
-			{Name: "partattrs", Type: Type{Name: "int2[]"}, Ordinal: 4},
-			{Name: "partclass", Type: Type{Name: "oid[]"}, Ordinal: 5},
-			{Name: "partcollation", Type: Type{Name: "oid[]"}, Ordinal: 6},
+			{Name: "partattrs", Type: Type{Name: "int2vector"}, Ordinal: 4},
+			{Name: "partclass", Type: Type{Name: "oidvector"}, Ordinal: 5},
+			{Name: "partcollation", Type: Type{Name: "oidvector"}, Ordinal: 6},
 			{Name: "partexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 7},
 		},
 		OID: 3350,
@@ -13001,7 +13006,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "tgdeferrable", Type: Type{Name: "bool"}, Ordinal: 11},
 			{Name: "tginitdeferred", Type: Type{Name: "bool"}, Ordinal: 12},
 			{Name: "tgnargs", Type: Type{Name: "int2"}, Ordinal: 13},
-			{Name: "tgattr", Type: Type{Name: "int2[]"}, Ordinal: 14},
+			{Name: "tgattr", Type: Type{Name: "int2vector"}, Ordinal: 14},
 			{Name: "tgargs", Type: Type{Name: "bytea"}, Ordinal: 15},
 			{Name: "tgqual", Type: Type{Name: "pg_node_tree"}, Ordinal: 16},
 			{Name: "tgoldtable", Type: Type{Name: "name"}, Ordinal: 17},
@@ -14150,6 +14155,15 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 	return t, nil
 }
 
+// Owner is the catalog in which idx is registered. The functions and types in the
+// expressions of the index are found there. nil for one that is not registered.
+func (idx *Index) Owner() *InMemory {
+	if idx == nil {
+		return nil
+	}
+	return idx.owner
+}
+
 // CreateIndex installs a new index in the catalog. Returns an error
 // when an index with the same name already exists.
 func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []string, unique bool, method string, primary bool, dbOid ...uint32) (*Index, error) {
@@ -14176,6 +14190,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 	}
 	c.nextOID++
 	c.noteIndex(ns, k, table.OID)
+	idx.owner = c
 	ns.indexes[k] = idx
 	if ns.byTable[table.OID] == nil {
 		ns.byTable[table.OID] = map[string]*Index{}
@@ -14353,6 +14368,7 @@ func (c *InMemory) RestoreIndex(idx *Index, dbOid ...uint32) {
 	k := key(parser.ObjectName{Schema: idx.Schema, Name: idx.Name})
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	c.noteIndex(ns, k, idx.Table.OID)
+	idx.owner = c
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}
@@ -23803,6 +23819,16 @@ func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 	return nil, false
 }
 
+// DomainOIDs is a type that is a domain, or that is an array of the domain Elem.
+type DomainOIDs struct{ Type, Elem uint32 }
+
+// HasDomains reports whether there is any domain.
+func (c *InMemory) HasDomains() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.domains) > 0
+}
+
 // AllDomains returns a snapshot slice of every registered domain. Used by
 // pg_get_constraintdef to find a domain CHECK constraint by its OID. DU-002 slice 96.
 func (c *InMemory) AllDomains() []*Domain {
@@ -25194,6 +25220,7 @@ func (c *InMemory) RegisterClonedIndex(idx *Index, dbOid uint32) error {
 	}
 	idx.DBOid = dbOid
 	c.noteIndex(ns, k, idx.Table.OID)
+	idx.owner = c
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}
