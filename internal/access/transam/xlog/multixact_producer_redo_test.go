@@ -6,8 +6,8 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// A delete, an update or a lock whose xmax is a MultiXactId gives the same tuple
-// again when its record is replayed.
+// A delete, an update or a lock whose xmax is a MultiXactId, and a move to another
+// partition, give the same tuple again when the record is replayed.
 func TestRedoOfProducedMultiXmax(t *testing.T) {
 	const multi, writer = 7, 99
 	stamped := func(t *testing.T, stamp func(storage.Page) error) (*storage.Manager, storage.RelFileNode, storage.Page) {
@@ -32,6 +32,11 @@ func TestRedoOfProducedMultiXmax(t *testing.T) {
 	}{
 		{"delete", []uint16{1}, func(p storage.Page) error {
 			return storage.PageSetHeapTupleXmaxMulti(p, 1, multi, updater, storage.HeapKeysUpdated)
+		}, func(rel storage.RelFileNode, _ storage.Page, old storage.TupleXmax) ([]byte, error) {
+			return EncodeHeapDeletePGVis(rel, 0, 1, old, nil, false)
+		}},
+		{"delete by a move to another partition", []uint16{1}, func(p storage.Page) error {
+			return storage.PageSetHeapTupleMovedPartition(p, 1, writer)
 		}, func(rel storage.RelFileNode, _ storage.Page, old storage.TupleXmax) ([]byte, error) {
 			return EncodeHeapDeletePGVis(rel, 0, 1, old, nil, false)
 		}},
@@ -75,6 +80,7 @@ func TestRedoOfProducedMultiXmax(t *testing.T) {
 				}
 				_, got := readRedoTuple(t, mgr, rel, slot)
 				if got.Header.Xmax != want.Header.Xmax ||
+					storage.IsMovedToAnotherPartition(got.Header.CTID) != storage.IsMovedToAnotherPartition(want.Header.CTID) ||
 					(got.Header.Infomask^want.Header.Infomask)&storage.HeapXmaxBits != 0 ||
 					(got.Header.Infomask2^want.Header.Infomask2)&storage.HeapKeysUpdated != 0 {
 					t.Errorf("slot %d: xmax %d infomask %#x %#x, want %d %#x %#x", slot, got.Header.Xmax, got.Header.Infomask,
