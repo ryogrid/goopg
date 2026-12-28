@@ -210,10 +210,9 @@ const xlhDeleteContainsOldTuple uint8 = 0x02
 const xlhDeleteContainsOldKey uint8 = 0x04
 
 // xlhDeleteIsSuper / xlhDeleteIsPartitionMove are PG's XLH_DELETE_IS_SUPER and
-// XLH_DELETE_IS_PARTITION_MOVE (heapam_xlog.h:105-106). goopg emits neither —
-// its upsert path locks before inserting rather than speculating, and it has no
-// partitioning — but replay honours both, because a hosted PG's WAL carries
-// them (M0131-S21h).
+// XLH_DELETE_IS_PARTITION_MOVE (heapam_xlog.h:105-106). goopg does not emit the
+// first, as its upsert path locks before inserting rather than speculating, but
+// replay honours it, because a hosted PG's WAL carries it (M0131-S21h).
 const (
 	xlhDeleteIsSuper         uint8 = 0x08
 	xlhDeleteIsPartitionMove uint8 = 0x10
@@ -228,9 +227,8 @@ const (
 // past the fixed header, and XLH_DELETE_CONTAINS_OLD_TUPLE is set — mirroring
 // PG's log_heap_delete.
 //
-// infobits_set is 0: goopg stamps a plain deleter xmax (no HEAP_KEYS_UPDATED, no
-// lock bits), and replay reproduces it with PageSetHeapTupleXmax, matching the
-// native replay. xl_xid = xmax (the deleting xact).
+// infobits_set is 0 here; the server uses EncodeHeapDeletePGVis, which takes the
+// bits from the tuple. xl_xid = xmax (the deleting xact).
 func EncodeHeapDeletePG(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte) ([]byte, error) {
 	return EncodeHeapDeletePGVis(rel, blk, lineSlot, storage.TupleXmax{Xid: xmax, Xmax: xmax}, oldTuple, false)
 }
@@ -246,6 +244,9 @@ func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 	var flags uint8
 	if visCleared {
 		flags |= xlhDeleteAllVisibleCleared
+	}
+	if xmax.Moved {
+		flags |= xlhDeleteIsPartitionMove
 	}
 	if len(oldTuple) >= storage.SizeOfHeapTupleHeaderData {
 		flags |= xlhDeleteContainsOldTuple
