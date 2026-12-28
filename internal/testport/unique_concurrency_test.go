@@ -46,6 +46,8 @@ func TestPort_UniqueUnderConcurrency(t *testing.T) {
 				// of its statements update no row at all (M0150-0049).
 				{"deferred", "ALTER TABLE t ADD UNIQUE (a) DEFERRABLE INITIALLY DEFERRED", "INSERT INTO t VALUES (1, %[1]d);"},
 				{"nulls not distinct", "CREATE UNIQUE INDEX ON t (id, a) NULLS NOT DISTINCT", "INSERT INTO t VALUES (NULL, %[1]d);"},
+				{"nulls not distinct, expressions", "CREATE UNIQUE INDEX ON t (abs(id), (a + 0)) NULLS NOT DISTINCT", "INSERT INTO t VALUES (NULL, %[1]d);"},
+				{"nulls not distinct, do nothing", "CREATE UNIQUE INDEX ON t (abs(id), (a + 0)) NULLS NOT DISTINCT", "INSERT INTO t VALUES (NULL, %[1]d) ON CONFLICT (abs(id), (a + 0)) DO NOTHING;"},
 				{"exclusion", "ALTER TABLE t ADD EXCLUDE (a WITH =)", "INSERT INTO t VALUES (1, %[1]d);"},
 			} {
 				n.SafePSQL("postgres", "DROP TABLE IF EXISTS t")
