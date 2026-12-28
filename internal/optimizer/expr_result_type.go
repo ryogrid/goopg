@@ -212,8 +212,8 @@ func unaryOpResultType(x *UnaryOp) (catalog.Type, bool) {
 	switch x.Op {
 	case parser.OpNot:
 		return catalog.Type{Name: "bool"}, true
-	case parser.OpUnaryNeg, parser.OpUnaryPos:
-		// Unary +/- preserve the operand's type (PG resolves them through
+	case parser.OpUnaryNeg, parser.OpUnaryPos, parser.OpBitNot:
+		// Unary +, - and ~ preserve the operand's type (PG resolves them through
 		// pg_operator's prefix rows, whose result type equals the operand's
 		// for every numeric type).
 		return ExprResultType(x.Operand)
@@ -234,9 +234,9 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 		// array_cat and its kin are polymorphic; text[] || text is not text || any.
 		switch {
 		case isArrayType(lt):
-			return lt, true
+			return withoutTypmod(lt), true
 		case isArrayType(rt):
-			return rt, true
+			return withoutTypmod(rt), true
 		}
 	}
 	if lok && rok {
@@ -352,6 +352,16 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		// list to key the pg_proc lookup on.
 		return catalog.Type{}, false
 	}
+	if t, ok := exactOverloadType(x); ok {
+		return t, true
+	}
+	name := builtinTypeName(parsefunc.BuiltinResult(strings.ToLower(x.Name), len(x.Args)))
+	return catalog.Type{Name: name}, name != ""
+}
+
+// exactOverloadType is the result of the built-in function that takes the types of the
+// arguments without a cast.
+func exactOverloadType(x *FuncCall) (catalog.Type, bool) {
 	argOIDs := make([]uint32, 0, len(x.Args))
 	for _, a := range x.Args {
 		at, ok := ExprResultType(a)
@@ -392,11 +402,23 @@ func withoutUncommonTypmod(t catalog.Type, args []Expr) catalog.Type {
 	}
 	for _, a := range args {
 		if at, ok := ExprResultType(a); !ok || !slices.Equal(at.Args, t.Args) {
-			t.Args = nil
-			if t.Name == "char" || t.Name == "character" {
-				t.Name = "bpchar" // "char" alone is the type of one byte
-			}
-			break
+			return withoutTypmod(t)
+		}
+	}
+	return t
+}
+
+// withoutTypmod is t without a length or precision.
+func withoutTypmod(t catalog.Type) catalog.Type {
+	if len(t.Args) == 0 {
+		return t
+	}
+	t.Args = nil
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	if name == "char" || name == "character" {
+		t.Name = "bpchar" // "char" alone is the type of one byte
+		if isArray {
+			t.Name += "[]"
 		}
 	}
 	return t

@@ -43,6 +43,13 @@ func TestPort_PostgresFdwShardingPlacement(t *testing.T) {
 	compareFdwSharding(t, "placement.sql", "placement_", "GOOPG_FDW_PLACEMENT_OUT")
 }
 
+// TestPort_PostgresFdwShardingRouting does the same with routing.sql: the hash of many
+// values and of several keys, errors within a batch, moves between a local partition and
+// a shard, ATTACH and DETACH, levels, defaults and prepared statements.
+func TestPort_PostgresFdwShardingRouting(t *testing.T) {
+	compareFdwSharding(t, "routing.sql", "routing_", "GOOPG_FDW_ROUTING_OUT")
+}
+
 // TestPort_PostgresFdwShardingSingle does the same with single.sql: what is sent if
 // one member of a partitioned table or a UNION ALL is left.
 func TestPort_PostgresFdwShardingSingle(t *testing.T) {

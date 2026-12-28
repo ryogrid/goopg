@@ -257,8 +257,8 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// version read it and which would have made `SET max_parallel_workers = 0`
 	// silently ineffective. This matches the P1 readers, whose fallback for an
 	// unreadable GUC is 0 precisely because that is the safe direction.
-	if n > ctx.MaxParallelWorkers {
-		n = ctx.MaxParallelWorkers
+	if n > ctx.limits().MaxParallelWorkers {
+		n = ctx.limits().MaxParallelWorkers
 	}
 	if n < 0 {
 		n = 0
@@ -324,7 +324,7 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// workers were all refused would otherwise return no rows at all. A
 	// silently empty result is a wrong-results bug, not a degraded plan, so
 	// the leader always runs the child when nothing else will.
-	o.leaderRuns = n == 0 || ctx.ParallelLeaderParticipation
+	o.leaderRuns = n == 0 || ctx.limits().ParallelLeaderParticipation
 
 	for i := 0; i < n; i++ {
 		wctx := o.workers[i]

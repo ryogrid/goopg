@@ -47,7 +47,7 @@ func inlineQuery(cat catalog.Catalog, r *catalog.Routine) *optimizer.InlinedQuer
 			if p, ok := e.(*parser.ParamRef); ok && p.Number >= 1 && p.Number <= len(args) {
 				arg := args[p.Number-1]
 				if r.InputCollation != "" && len(r.BodyPath) == 0 && optimizer.Collatable(cat, types[p.Number-1]) {
-					c := parser.NewCollateExpr(arg.Pos(), arg, r.InputCollation)
+					c := parser.NewCollateExpr(arg.Pos(), arg, parser.ObjectName{Name: r.InputCollation})
 					c.Implicit = true
 					return c, true
 				}

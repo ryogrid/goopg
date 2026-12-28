@@ -260,7 +260,7 @@ func renumberStoredExprs(ctx *Context, tbl *catalog.Table, gone int) {
 		}
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+		for _, st := range im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx)) {
 			if tree := st.StoredExprs; tree != "" {
 				recordCatalogUndo(ctx, func() { st.StoredExprs = tree })
 				st.StoredExprs = nodes.RenumberVars(tree, gone)

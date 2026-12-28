@@ -17,6 +17,9 @@ func columnSize(ctx *Context, arg optimizer.Expr, v Datum) int64 {
 	if im := ctx.inMemory(); im != nil && t.Class == 0 {
 		t.Class = im.TypeClass(t, ctx.CurrentDatabaseOid)
 	}
+	if t.Name == "char" && len(t.Args) == 0 && !t.IsArray {
+		return 1
+	}
 	if a := colTypeDescriptor(t); a.TypLen > 0 {
 		return int64(a.TypLen)
 	}

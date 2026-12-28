@@ -1035,20 +1035,35 @@ func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
 	return out
 }
 
-// BuiltinArrayResult is for the built-in functions of a name with nargs arguments, if
-// all return the same array type: its element type, or poly if that is polymorphic.
-// args tells which arguments then decide it.
-func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []bool) {
-	var found *ProcInfo
+// commonOverload is one of the built-in functions of a name that take nargs arguments, if
+// all return the same type.
+func commonOverload(name string, nargs int) (found *ProcInfo) {
 	for _, p := range builtins().procByName[name] {
 		if p.Kind == 'p' || p.RetSet || p.Variadic != 0 || nargs > len(p.ArgTypes) || nargs < len(p.ArgTypes)-p.Defaults {
 			continue
 		}
 		if found != nil && p.RetType != found.RetType {
-			return 0, false, nil
+			return nil
 		}
 		found = p
 	}
+	return found
+}
+
+// BuiltinResult is the type that all built-in functions of a name with nargs arguments
+// return, or 0.
+func BuiltinResult(name string, nargs int) uint32 {
+	if p := commonOverload(name, nargs); p != nil && !IsPolymorphic(p.RetType) {
+		return p.RetType
+	}
+	return 0
+}
+
+// BuiltinArrayResult is for the built-in functions of a name with nargs arguments, if
+// all return the same array type: its element type, or poly if that is polymorphic.
+// args tells which arguments then decide it.
+func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []bool) {
+	found := commonOverload(name, nargs)
 	if found == nil {
 		return 0, false, nil
 	}

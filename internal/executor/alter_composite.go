@@ -42,6 +42,9 @@ func (o *ddlOp) alterAttributes(cat *catalog.InMemory, s *parser.AlterTypeStmt) 
 				collate := ""
 				if cmd.Collation != "" {
 					collate = " COLLATE " + pgQuoteIdent(cmd.Collation)
+					if cmd.CollationSchema != "" {
+						collate = " COLLATE " + pgQuoteIdent(cmd.CollationSchema) + "." + pgQuoteIdent(cmd.Collation)
+					}
 				}
 				switch kind {
 				case "drop":
@@ -102,6 +105,9 @@ func (o *ddlOp) checkAttribute(ct *catalog.CompositeType, cmd parser.AlterTypeAt
 		return err
 	}
 	if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
+		return err
+	}
+	if err := checkAttributeCollation(o.ctx, cmd); err != nil {
 		return err
 	}
 	field := catalog.CompositeField{Name: cmd.Name, ColType: cmd.Type}

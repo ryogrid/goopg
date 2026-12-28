@@ -103,7 +103,7 @@ func (s *tupleStore) reset(ctx *Context, stat *storageStat) {
 	s.close()
 	s.ctx, s.limit, s.stat = ctx, 0, stat
 	if ctx != nil {
-		s.limit = ctx.WorkMem
+		s.limit = ctx.limits().WorkMem
 	}
 	if stat == nil {
 		s.stat = &s.own

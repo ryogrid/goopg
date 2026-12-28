@@ -326,6 +326,9 @@ func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 		for i := range parts {
 			parts[i] = pgQuoteIdent(parts[i])
 		}
+		if x.CollationSchema != "" && x.CollationSchema != "pg_catalog" {
+			parts = slices.Insert(parts, 0, pgQuoteIdent(x.CollationSchema))
+		}
 		return &ruleNode{kind: ruleCollate, typ: arg.typ, typmod: arg.typmod, name: strings.Join(parts, "."), args: []*ruleNode{arg}}, nil
 	case *parser.CastExpr:
 		return p.cast(x)

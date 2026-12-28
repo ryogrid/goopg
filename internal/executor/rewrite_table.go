@@ -462,6 +462,7 @@ type columnTypeChange struct {
 	oldType   catalog.Type
 	newType   catalog.Type
 	declared  string
+	collation string
 	using     parser.Expr
 	pos       int
 	checks    []catalog.Column // the changed column, for the constraints of a domain
@@ -536,7 +537,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 			return err
 		}
 	} else {
-		newCols[col].Type, newCols[col].DeclaredTypeName = c.newType, c.declared
+		newCols[col].Type, newCols[col].DeclaredTypeName, newCols[col].Collation = c.newType, c.declared, c.collation
 	}
 	if err := o.checkIndexExprsOver(tbl, newCols); err != nil {
 		return err

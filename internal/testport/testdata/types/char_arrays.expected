@@ -1,0 +1,92 @@
+-- P18-170, P18-171: array || value has no length; "char"[] is stored with elements of one byte
+create table k(a char(3)[], b bpchar[], c "char"[], e "char", f varchar(3)[], n numeric(5,2)[]); insert into k values ('{ab,abc}', '{ab,abcde}', '{a,b,"",NULL}', 'x', '{a,ab}', '{1,2.5}'), ('{NULL}', '{}', '{{a,b},{c,d}}', '', '{}', null), (null, null, '{}', null, null, null);
+CREATE TABLE
+INSERT 0 3
+insert into k(c, e) values ('{"\\351",a}', '\351'); select c, e, ascii(e), c[1], c::text[] from k; select pg_column_size(c), pg_column_size(e) from k;
+INSERT 0 1
+       c       |  e   | ascii |  c   |       c       
+---------------+------+-------+------+---------------
+ {a,b,"",NULL} | x    |   120 | a    | {a,b,"",NULL}
+ {{a,b},{c,d}} |      |     0 |      | {{a,b},{c,d}}
+ {}            |      |       |      | {}
+ {"\\351",a}   | \351 |    92 | \351 | {"\\351",a}
+(4 rows)
+
+ pg_column_size | pg_column_size 
+----------------+----------------
+             32 |              1
+             33 |              1
+             13 |               
+             23 |              1
+(4 rows)
+
+create table k2 as select a || b as x, a || 'zz'::char(5) as y, f || 'abcde'::varchar as z, n || 3.14159 as n, f || f as ff, c || c as cc, a || a as aa from k; select attname, atttypid::regtype, atttypmod from pg_attribute where attrelid = 'k2'::regclass and attnum > 0 order by attnum; select * from k2;
+SELECT 4
+ attname |      atttypid       | atttypmod 
+---------+---------------------+-----------
+ x       | character[]         |        -1
+ y       | character[]         |        -1
+ z       | character varying[] |        -1
+ n       | numeric[]           |        -1
+ ff      | character varying[] |        -1
+ cc      | "char"[]            |        -1
+ aa      | character[]         |        -1
+(7 rows)
+
+          x           |          y          |      z       |          n          |     ff      |            cc             |          aa           
+----------------------+---------------------+--------------+---------------------+-------------+---------------------------+-----------------------
+ {"ab ",abc,ab,abcde} | {"ab ",abc,"zz   "} | {a,ab,abcde} | {1.00,2.50,3.14159} | {a,ab,a,ab} | {a,b,"",NULL,a,b,"",NULL} | {"ab ",abc,"ab ",abc}
+ {NULL}               | {NULL,"zz   "}      | {abcde}      | {3.14159}           | {}          | {{a,b},{c,d},{a,b},{c,d}} | {NULL,NULL}
+                      | {"zz   "}           | {abcde}      | {3.14159}           |             | {}                        | 
+                      | {"zz   "}           | {abcde}      | {3.14159}           |             | {"\\351",a,"\\351",a}     | 
+(4 rows)
+
+create view kv as select a || b as x, f || 'abcde'::varchar as z from k; select attname, atttypid::regtype, atttypmod from pg_attribute where attrelid = 'kv'::regclass and attnum > 0 order by attnum; select * from kv;
+CREATE VIEW
+ attname |      atttypid       | atttypmod 
+---------+---------------------+-----------
+ x       | character[]         |        -1
+ z       | character varying[] |        -1
+(2 rows)
+
+          x           |      z       
+----------------------+--------------
+ {"ab ",abc,ab,abcde} | {a,ab,abcde}
+ {NULL}               | {abcde}
+                      | {abcde}
+                      | {abcde}
+(4 rows)
+
+create index on k (c); analyze k; select attname, n_distinct from pg_stats where tablename = 'k' order by attname; select c from k where c = '{a,b,"",NULL}'; select c from k where c is null or c[1] <> '\351' order by c;
+CREATE INDEX
+ANALYZE
+ attname | n_distinct 
+---------+------------
+ a       |       -0.5
+ b       |       -0.5
+ c       |         -1
+ e       |      -0.75
+ f       |       -0.5
+ n       |      -0.25
+(6 rows)
+
+       c       
+---------------
+ {a,b,"",NULL}
+(1 row)
+
+       c       
+---------------
+ {a,b,"",NULL}
+(1 row)
+
+create type cc as (c "char"[], d char(2)[]); create table kc(r cc); insert into kc values (row('{ab,c}', '{ab,c}')); select r, (r).c from kc; update k set c[2] = 'zq' where a is not null returning c;
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+            r            |   c   
+-------------------------+-------
+ ("{a,c}","{ab,""c ""}") | {a,c}
+(1 row)
+
+ERROR:  wrong number of array subscripts

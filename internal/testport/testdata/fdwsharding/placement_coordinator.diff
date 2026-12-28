@@ -1,27 +1,3 @@
-#### 197 route
-# UPDATE t SET k = 1 WHERE v = 'd';
- NOTICE:  s BEFORE UPDATE on t
- NOTICE:  b BEFORE UPDATE on t_l: (0,d) -> (1,d)
--NOTICE:  b BEFORE DELETE on t_l: (0,d) -> <NULL>
- ERROR:  cannot route tuples into foreign table to be updated "t_1"
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < ABORT TRANSACTION
- s1 < DEALLOCATE ALL
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < ABORT TRANSACTION
- s2 < DEALLOCATE ALL
-#### 198 route
-# UPDATE t SET k = 2 WHERE v = 'e' RETURNING tableoid::regclass, *;
- NOTICE:  s BEFORE UPDATE on t
- NOTICE:  b BEFORE UPDATE on t_l: (0,e) -> (2,e)
--NOTICE:  b BEFORE DELETE on t_l: (0,e) -> <NULL>
- ERROR:  cannot route tuples into foreign table to be updated "t_2"
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < ABORT TRANSACTION
- s1 < DEALLOCATE ALL
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < ABORT TRANSACTION
- s2 < DEALLOCATE ALL
 #### 221 transition
 # INSERT INTO t VALUES (0, 'l1'), (5, 'l2');
  NOTICE:  s BEFORE INSERT on t

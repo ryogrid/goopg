@@ -1061,8 +1061,8 @@ func rewrapLeafDropping(leaf Node, scan Node, drop map[Expr]bool) Node {
 // passed through remap (nil = unchanged): an index-only scan's residual
 // Filter re-based onto the covered columns (M0146-0019a).
 func rewrapLeafDroppingRemapped(leaf Node, scan Node, drop map[Expr]bool, remap func(Expr) Expr) Node {
-	for e := range maps.Clone(drop) {
-		if t := testedByIndex(e); t != nil {
+	for e, dropped := range maps.Clone(drop) {
+		if t := testedByIndex(e); dropped && t != nil {
 			drop[t] = true
 		}
 	}

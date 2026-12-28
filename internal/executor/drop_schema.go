@@ -136,14 +136,10 @@ func (d *foreignDDL) schemaMembers(o *ddlOp, schema string, oid uint32, behavior
 			out = append(out, d.dropOperatorObject(o, op))
 		}
 	}
-	for _, st := range d.im.AllStatistics() {
-		if cmpSchema(st.Schema) != schema {
-			continue
+	for _, st := range d.im.AllStatistics(d.dbOid) {
+		if cmpSchema(st.Schema) == schema {
+			out = append(out, d.dropStatisticsObject(st))
 		}
-		if _, ok := d.im.LookupTableByOID(st.TableOID, d.dbOid); !ok {
-			continue // of another database
-		}
-		out = append(out, d.dropStatisticsObject(st))
 	}
 	for _, f := range d.im.ListUserOperatorFamilies() {
 		if in(f.NamespaceOID) && f.DBOid == d.dbOid {

@@ -122,8 +122,8 @@ func newHashAgg(o *aggregateOp, ctx *Context, p optimizer.Node) *hashAgg {
 	}
 	h.groupSize = int64(countVarianceAggs(o.plan))*int64(unsafe.Sizeof(varianceState{})) + int64(unsafe.Sizeof(groupRuntime{})) + int64(len(o.plan.Aggs))*int64(state) +
 		int64(unsafe.Sizeof(intGroupEntry{}))*2 + 16
-	if ctx.WorkMem > 0 && !aggPlanUsesCTID(o.plan) { // a saved row has no ctid
-		h.limit = hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+	if ctx.limits().WorkMem > 0 && !aggPlanUsesCTID(o.plan) { // a saved row has no ctid
+		h.limit = hashsize.HashMemLimit(ctx.limits().WorkMem, ctxHashMemMultiplier(ctx))
 		h.live = consumerLiveColumns(aggConsumerExprs(o.plan))
 		h.grows = h.keepsRow
 	}

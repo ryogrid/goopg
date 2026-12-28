@@ -172,7 +172,7 @@ func statisticsObjIsVisible(oid uint32, ctx *Context) Datum {
 	if !ok {
 		return NullDatum
 	}
-	obj, found := im.StatisticsByOID(oid)
+	obj, found := im.StatisticsByOID(oid, ctxSeqDBOid(ctx))
 	if !found {
 		return NullDatum
 	}
@@ -184,7 +184,7 @@ func statisticsObjIsVisible(oid uint32, ctx *Context) Datum {
 		if s == schema {
 			return NewBoolDatum(true)
 		}
-		if _, rival := im.LookupStatistics(s + "." + obj.Name); rival {
+		if _, rival := im.LookupStatistics(s+"."+obj.Name, obj.DBOid); rival {
 			return NewBoolDatum(false)
 		}
 	}

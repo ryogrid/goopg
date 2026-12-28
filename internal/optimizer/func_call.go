@@ -436,6 +436,9 @@ func coerceArgument(cat catalog.Catalog, c *parsefunc.Catalog, e Expr, from, to 
 		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 	}
 	if c.IsRowType(from) && !c.IsRowType(to) || from != parsefunc.UnknownOID && c.IsBinaryCoercible(from, to) {
+		if name == "inet" {
+			return cidrAsInet(e), nil
+		}
 		return e, nil
 	}
 	if n, ok := e.(*NullConst); ok {

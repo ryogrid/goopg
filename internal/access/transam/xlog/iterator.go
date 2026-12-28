@@ -466,6 +466,9 @@ func (it *RecordIterator) AtEndOfWAL() bool {
 // iterator's current byte position. Unlike Next, it preserves page headers and
 // zero padding so PostgreSQL-compatible peers can persist the bytes verbatim.
 // It stops at the read limit (SetReadLimit, SetFlushedReads), if one is set.
+//
+// A chunk ends there or at a page end, never elsewhere: a walreceiver relies on
+// a message not splitting a record within a page (XLogSendPhysical).
 func (it *RecordIterator) NextRaw(ctx context.Context, maxBytes int) (RawChunk, error) {
 	if it.closed.Load() {
 		return RawChunk{}, io.EOF
@@ -482,6 +485,9 @@ func (it *RecordIterator) NextRaw(ctx context.Context, maxBytes int) (RawChunk, 
 			want := int64(end) - it.pos
 			if want > int64(maxBytes) {
 				want = int64(maxBytes)
+				if over := (it.pos + want) % XLOGBlockSize; over < want {
+					want -= over
+				}
 			}
 			buf, err := it.readBytesAt(it.pos, int(want))
 			if err != nil {

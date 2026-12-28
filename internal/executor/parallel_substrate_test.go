@@ -86,7 +86,7 @@ func TestAssertTransferableAllowsPermanentArena(t *testing.T) {
 func TestNewWorkerContextSharesAndSeparates(t *testing.T) {
 	leader := NewContext()
 	leader.WorkMem = 1234
-	leader.MaxParallelWorkersPerGather = 4
+	leader.MaxParallelWorkers = 4
 	leader.MinParallelTableScanBlocks = 2048
 	leader.Notices = []string{"leader notice"}
 	leader.ParamExec = []Datum{NewIntDatum(7), NewIntDatum(9)}
@@ -104,7 +104,7 @@ func TestNewWorkerContextSharesAndSeparates(t *testing.T) {
 	w := NewWorkerContext(leader, arena, wctx)
 
 	// Shared settings ride along.
-	if w.WorkMem != 1234 || w.MaxParallelWorkersPerGather != 4 || w.MinParallelTableScanBlocks != 2048 {
+	if w.WorkMem != 1234 || w.MaxParallelWorkers != 4 || w.MinParallelTableScanBlocks != 2048 {
 		t.Error("shared settings did not reach the worker context")
 	}
 

@@ -6958,7 +6958,7 @@ func explainHashMem(ctx *Context) int64 {
 	if ctx == nil {
 		return 0
 	}
-	return hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+	return hashsize.HashMemLimit(ctx.limits().WorkMem, ctxHashMemMultiplier(ctx))
 }
 
 // formatInExprPG renders an InExpr — a sublink form through

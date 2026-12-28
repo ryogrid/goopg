@@ -10829,6 +10829,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if err != nil {
 			return WindowFunc{}, err
 		}
+		if name == "min" || name == "max" {
+			argResolved = cidrAsInet(argResolved)
+		}
 		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
 			return WindowFunc{}, err
 		}
@@ -13769,6 +13772,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	}
 	if name == "string_agg" {
 		argExpr, argExpr2 = unpadded(argExpr), unpadded(argExpr2)
+	}
+	if name == "min" || name == "max" {
+		argExpr = cidrAsInet(argExpr)
 	}
 	outType, plain := plainAggregateType(cat, name, argExpr)
 	switch name {
@@ -18368,10 +18374,10 @@ func exprType(e Expr) catalog.Type {
 			// Twin of analyzer analyzeExpr's OpConcat arm — both must detect
 			// arrays the same way and return the same result type. M0134-0002 C1.
 			if lt.IsArray || strings.HasSuffix(lt.Name, "[]") {
-				return lt
+				return withoutTypmod(lt)
 			}
 			if rt.IsArray || strings.HasSuffix(rt.Name, "[]") {
-				return rt
+				return withoutTypmod(rt)
 			}
 			// byteacat: bytea || bytea is bytea. The executor's OpConcat arm
 			// returns a KindBytes datum for that shape, so advertising text
@@ -18606,15 +18612,23 @@ func exprType(e Expr) catalog.Type {
 			// executor keys off the argument's Kind, so the advertised type
 			// must key off the argument's type or the wire layer prints a
 			// bytea slice as raw bytes. M0125-0021.
-			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
-				return catalog.Type{Name: "bytea"}
+			if len(x.Args) > 0 {
+				if t := exprType(x.Args[0]); isBitStringType(t) {
+					return catalog.Type{Name: "bit"}
+				} else if t.Name == "bytea" {
+					return catalog.Type{Name: "bytea"}
+				}
 			}
 			return catalog.Type{Name: "text"}
 		case "overlay":
 			// text_overlay/bytea_overlay (varlena.c): same argument-typed
 			// dispatch as substr/substring above. M0134-0070.
-			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
-				return catalog.Type{Name: "bytea"}
+			if len(x.Args) > 0 {
+				if t := exprType(x.Args[0]); isBitStringType(t) {
+					return catalog.Type{Name: "bit"}
+				} else if t.Name == "bytea" {
+					return catalog.Type{Name: "bytea"}
+				}
 			}
 			return catalog.Type{Name: "text"}
 		case "btrim", "ltrim", "rtrim":

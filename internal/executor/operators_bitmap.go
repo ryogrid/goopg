@@ -145,7 +145,7 @@ func (o *bitmapIndexScanOp) buildBitmap(ctx *Context) (*TIDBitmap, error) {
 		}
 	}
 	// tbm is sized by work_mem.
-	maxEntries := tbmCalculateMaxEntries(o.ctx.WorkMem)
+	maxEntries := tbmCalculateMaxEntries(o.ctx.limits().WorkMem)
 	tbm := &TIDBitmap{maxEntries: maxEntries}
 	o.lastTuples = 0
 

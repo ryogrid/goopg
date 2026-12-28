@@ -467,12 +467,12 @@ func predicateExcludesNulls(cat catalog.Catalog, tbl *catalog.Table, idx *catalo
 // partialIndexOnlyInputs corrects the selectivity and the number of filter
 // operators of a scan of a partial index: the predicate is an index condition for
 // the estimate (add_predicate_to_index_quals), and implied conditions are not
-// tested.
+// tested. It reports whether the selectivity counts the predicate.
 func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
-	clauses []indexPathClause, sel, qpquals float64) (float64, float64) {
+	clauses []indexPathClause, sel, qpquals float64) (float64, float64, bool) {
 	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
 	if err != nil || pred == nil {
-		return sel, qpquals
+		return sel, qpquals, false
 	}
 	var bound []Expr
 	for _, c := range clauses {
@@ -491,7 +491,7 @@ func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.T
 			qpquals -= ops
 		}
 	}
-	return sel, qpquals
+	return sel, qpquals, true
 }
 
 // plainRestrictionBindsOnlyPrefix reports whether the plain restriction
@@ -624,8 +624,9 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		sel, unique = restrictionIndexSelectivity(tbl, idx, clauses, relTuples)
 	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
+	withPredicate := false
 	if idx.HasPredicate {
-		sel, qpquals = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qpquals)
+		sel, qpquals, withPredicate = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qpquals)
 	}
 	if qpquals < 0 {
 		qpquals = 0
@@ -651,6 +652,8 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		numIndexQuals:    indexQualCount(clauses),
 		numSAScans:       numSAScans,
 		boundSelectivity: boundSel,
+		// boundSel is a share of the index.
+		predicateInSelectivity: withPredicate && boundSel == 0,
 	}
 	cost := costIndexScan(s.cp, in)
 	// take2 P4-01 Slice 1: the scan Target, computed from NeededCols at

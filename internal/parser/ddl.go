@@ -9094,11 +9094,10 @@ func (p *parser) parseAlterTableAction() (AlterTableAction, error) {
 		}
 		// The optional CONCURRENTLY / FINALIZE trailer (PG14+) follows the
 		// child name, not precedes it. CONCURRENTLY is recorded for the
-		// (deferred) two-phase detach; FINALIZE is accepted and ignored. The
-		// executor performs a synchronous detach in either case for now.
+		// two-phase detach, FINALIZE for the completion of one that was interrupted.
 		concurrently := p.acceptIdentKeyword("concurrently")
-		p.acceptIdentKeyword("finalize")
-		return AlterTableAction{pos: p.cur().Pos, Kind: AlterTableDetachPartition, DetachPartitionChild: childName, DetachConcurrently: concurrently}, nil
+		finalize := !concurrently && p.acceptIdentKeyword("finalize")
+		return AlterTableAction{pos: p.cur().Pos, Kind: AlterTableDetachPartition, DetachPartitionChild: childName, DetachConcurrently: concurrently, DetachFinalize: finalize}, nil
 	}
 	// INHERIT parent_table (M0097-0048)
 	if p.acceptIdentKeyword("inherit") {

@@ -61,7 +61,7 @@ func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (cata
 	if err := validateColumnCompression(o.ctx.Catalog, col); err != nil {
 		return col, err
 	}
-	if err := validateColumnCollation(o.ctx, c.Collation, c.Type, c.CollationPos()); err != nil {
+	if err := checkColumnCollation(o.ctx, c.CollationRef(), c.Type, c.CollationPos()); err != nil {
 		return col, err
 	}
 	return col, nil

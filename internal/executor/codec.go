@@ -964,11 +964,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		if len(t.Args) == 0 {
 			// Single-byte internal "char" type.
 			if d.Kind == KindString {
-				s := d.StringValue()
-				if len(s) > 0 {
-					return []byte{s[0]}, nil
-				}
-				return []byte{0}, nil
+				return []byte{array.CharIn(d.StringValue())}, nil
 			}
 			if d.Kind == KindInt {
 				return []byte{byte(d.Int)}, nil
@@ -2094,15 +2090,7 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 			if len(data) < 1 {
 				return Datum{}, 0, fmt.Errorf("truncated char")
 			}
-			// Mirror encodeValuePGCtx's "char" branch (encodes "" as byte 0)
-			// and charTypeDisplayForm's byte-0 rule (expr.go): a stored NUL
-			// byte normalizes to the empty string, keeping encode/decode
-			// symmetric. Other bytes decode to their raw 1-byte string form
-			// unchanged (display-side octal escaping does not apply here).
-			if data[0] == 0 {
-				return NewStringDatum(""), 1, nil
-			}
-			return NewStringDatum(string(data[:1])), 1, nil
+			return NewStringDatum(array.CharOut(data[0])), 1, nil
 		}
 		// char(N) = bpchar = varlena; fall through to varlena branch.
 		if len(data) >= 13 && data[0] == 0x01 {

@@ -1,4 +1,6 @@
 -- The body of a function sees its parameters with the input collation of the call.
+create database utf template template0 lc_collate 'C.UTF-8' lc_ctype 'C.UTF-8';
+\c utf
 CREATE SCHEMA fc; SET search_path = fc;
 CREATE TABLE t (a text, c text COLLATE "C", p text COLLATE "pg_c_utf8"); INSERT INTO t VALUES ('É','É','É'), ('éa','éa','éa');
 CREATE FUNCTION f1(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT lower($1) $$;

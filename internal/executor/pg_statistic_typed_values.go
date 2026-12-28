@@ -163,7 +163,10 @@ func RowStatValues(im *catalog.InMemory, db uint32, blob []byte) ([]string, bool
 // pgArrayOfArraysBytes is an array of the values of an array column (of the enum et
 // or a built-in type).
 func pgArrayOfArraysBytes(colType catalog.Type, et *catalog.EnumType, vals []string) ([]byte, bool) {
-	arrayOID, elemType := catalog.ArrayOIDForBase(catalog.TypeNameToOID(colType.Name)), catalog.Type{Name: colType.Name, IsArray: true}
+	arrayOID, elemType := catalog.ArrayOIDForBase(catalog.TypeNameToOID(colType.Name)), catalog.Type{Name: colType.Name, Args: colType.Args, IsArray: true}
+	if name := strings.TrimSuffix(valueTypeName(elemType), "[]"); name == "char" {
+		arrayOID = catalog.OIDArrayChar
+	}
 	_, _, align, _, ok := arrayElemTypeInfo(colType.Name)
 	if et != nil {
 		arrayOID, elemType.Name, align, ok = et.ArrayOID, "oid", 4, true
