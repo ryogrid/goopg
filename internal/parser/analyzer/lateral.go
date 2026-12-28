@@ -192,8 +192,9 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 	if err != nil {
 		return nil, err
 	}
-	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget,
-		scalar: IsScalarFunction(ctx.cat, rv, tbl)}}, nil
+	rels := []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget,
+		scalar: IsScalarFunction(ctx.cat, rv, tbl)}}
+	return rels, checkSample(rv.TableSample, beside, rels)
 }
 
 // IsScalarFunction reports a function in FROM, with the columns of tbl, that
@@ -226,6 +227,25 @@ func checkFunctionItem(tf *parser.TableFuncRef, beside *scope) error {
 		lists = append(lists, rf.Args)
 	}
 	return checkRelationRefs(lists, beside)
+}
+
+// checkSample checks the names in a TABLESAMPLE clause of rels. It reads columns of
+// outer queries only, but rels are in the range table already (transformRangeTableSample).
+func checkSample(ts *parser.RangeTableSample, beside *scope, rels []scopeRel) error {
+	if ts == nil {
+		return nil
+	}
+	ctx := &scope{parent: beside.parent, cat: beside.cat, hidden: append(hideRels(beside.rels, true), beside.hidden...)}
+	ctx.hideAt(0, hideRels(rels, false))
+	for _, e := range append(ts.Args[:len(ts.Args):len(ts.Args)], ts.Repeatable) {
+		if e == nil {
+			continue
+		}
+		if _, err := analyzeExpr(e, ctx); nameError(err) != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // nameError is err if it is about a name. The other checks are left to the

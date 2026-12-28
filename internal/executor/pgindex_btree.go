@@ -278,16 +278,17 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 func (ctx *Context) indexEntryKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer) ([]byte, error) {
 	// An entry keeps its NULL key values in a cluster with
 	// null_keyed_index_entries (tuple format only; see indexRowKey).
-	return ctx.indexRowKey(idx, cols, row, tid, catalog.NullKeyedIndexEntries())
+	return ctx.indexRowKey(idx, cols, row, tid, catalog.NullKeyedIndexEntries(), nil)
 }
 
 // indexRowProbeKey — see indexEntryKey. A probe never keeps NULLs: a NULL
 // key value matches nothing, so there is no probe.
 func (ctx *Context) indexRowProbeKey(idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
-	return ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, false)
+	return ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, false, nil)
 }
 
-func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer, keepNull bool) ([]byte, error) {
+// indexRowKey is both; known is that of indexRowKeyValuesWithExprs.
+func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer, keepNull bool, known *[]Datum) ([]byte, error) {
 	row, err := ctx.detoastIndexRow(idx, cols, row)
 	if err != nil {
 		return nil, err
@@ -307,7 +308,7 @@ func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row R
 		// Expression keys are evaluated over the row (FormIndexDatum);
 		// M0148-0001c3a8.
 		var err error
-		keyCols, vals, ok, err = ctx.indexRowKeyValuesWithExprs(idx, cols, row, keepNull)
+		keyCols, vals, ok, err = ctx.indexRowKeyValuesWithExprs(idx, cols, row, keepNull, known)
 		if err != nil {
 			return nil, err
 		}
@@ -502,7 +503,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 // indexes `buildPGIndexKeyDesc` refuses, which resolve to a nil descriptor and
 // keep the blob path whole.
 func (ctx *Context) arbiterProbeKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, pos int) ([]byte, error) {
-	return ctx.arbiterKey(oc, tbl, row, storage.ItemPointer{}, pos, false)
+	return ctx.arbiterKey(oc, tbl, row, storage.ItemPointer{}, pos, false, nil)
 }
 
 // arbiterEntryKey — see arbiterProbeKey.
@@ -510,10 +511,12 @@ func (ctx *Context) arbiterEntryKey(oc *optimizer.OnConflictPlan, tbl *catalog.T
 	// An arbiter ENTRY keeps NULL conflict-key values in a cluster with
 	// null_keyed_index_entries (tuple format; the probe above never does —
 	// NULL never conflicts).
-	return ctx.arbiterKey(oc, tbl, row, tid, pos, catalog.NullKeyedIndexEntries())
+	return ctx.arbiterKey(oc, tbl, row, tid, pos, catalog.NullKeyedIndexEntries(), nil)
 }
 
-func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, tid storage.ItemPointer, pos int, keepNull bool) ([]byte, error) {
+// arbiterKey is both. known has the values of the expressions, or gets them, as in
+// indexRowKeyValuesWithExprs.
+func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, tid storage.ItemPointer, pos int, keepNull bool, known *[]Datum) ([]byte, error) {
 	if oc == nil || oc.ArbiterIndex == nil || len(oc.ArbiterColumns) == 0 {
 		return nil, nil
 	}
@@ -546,20 +549,30 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 			"arbiterKey: index %q: %d arbiter columns / %d resolved key columns / %d descriptor attributes",
 			idx.Name, len(oc.ArbiterColumns), len(keyCols), desc.NKeyAtts())}
 	}
+	have := known != nil && len(*known) == len(keyCols)
+	if known != nil && !have {
+		*known = make([]Datum, len(keyCols))
+	}
+	noEntry := false // but the other expressions are evaluated
 	vals := make([]Datum, len(keyCols))
 	for i, ord := range oc.ArbiterColumns {
 		if ord == -1 && i < len(oc.ArbiterExprs) && oc.ArbiterExprs[i] != nil &&
 			i < len(idx.Columns) && idx.Columns[i] == "" && keyCols[i] != nil {
 			// An expression arbiter attribute of a tuple-format expression
 			// index (expression_index_tuple_keys, M0148-0001c3a8).
-			v, evErr := evalExpr(oc.ArbiterExprs[i], row, ctx)
-			if evErr != nil {
-				return nil, evErr
+			if have {
+				vals[i] = (*known)[i]
+			} else {
+				v, evErr := evalExpr(oc.ArbiterExprs[i], row, ctx)
+				if evErr != nil {
+					return nil, evErr
+				}
+				vals[i] = v
+				if known != nil {
+					(*known)[i] = v
+				}
 			}
-			if v.IsNull() && !keepNull {
-				return nil, nil
-			}
-			vals[i] = v
+			noEntry = noEntry || vals[i].IsNull() && !keepNull
 			continue
 		}
 		if ord < 0 || ord >= len(tbl.Columns) || ord >= len(row) || keyCols[i] == nil {
@@ -572,11 +585,11 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 				"arbiterKey: index %q: arbiter column %d is %q, index key attribute %d is %q",
 				idx.Name, i+1, tbl.Columns[ord].Name, i+1, keyCols[i].Name)}
 		}
-		v := row[ord]
-		if v.IsNull() && !keepNull {
-			return nil, nil
-		}
-		vals[i] = v
+		vals[i] = row[ord]
+		noEntry = noEntry || vals[i].IsNull() && !keepNull
+	}
+	if noEntry {
+		return nil, nil
 	}
 	// keyCols, not tbl's columns: the descriptor was derived from these, and the
 	// per-attribute physical layout has to come from the same catalog.Column the
