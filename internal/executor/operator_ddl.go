@@ -139,11 +139,12 @@ func (o *ddlOp) findUserOperator(im *catalog.InMemory, schema, name, left, right
 		}
 		return nil
 	}
-	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if op, ok := im.LookupUserOperator(schema, name, left, right, db); ok {
-		return op
-	}
-	l, r := operandTypeOID(o.ctx, left), operandTypeOID(o.ctx, right)
+	return userOperatorOf(o.ctx, im, schema, name, left, right)
+}
+
+func userOperatorOf(ctx *Context, im *catalog.InMemory, schema, name, left, right string) *catalog.UserOperator {
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	l, r := operandTypeOID(ctx, left), operandTypeOID(ctx, right)
 	for _, op := range im.ListUserOperators(db) {
 		if opl, opr := op.OperandOIDs(); op.Name == name && opl == l && opr == r &&
 			userOperatorSchema(im, op) == schema {

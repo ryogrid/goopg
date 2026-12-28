@@ -196,7 +196,6 @@ func (d *foreignDDL) dropStatisticsObject(st *catalog.StatisticsObject) *dropObj
 }
 
 func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dropObject {
-	schema := userOperatorSchema(d.im, op)
 	operand := func(t string) string {
 		if t == "" || strings.EqualFold(t, "none") {
 			return "none"
@@ -224,7 +223,7 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 			return append(out, d.storedUses(o, op.OID)...)
 		},
 		drop: func() error {
-			if !d.im.DropUserOperator(schema, op.Name, op.LeftType, op.RightType, d.dbOid) {
+			if !d.im.DropUserOperator(op.OID) {
 				return concurrentUpdate()
 			}
 			d.im.DropCompatObject("operator", op.Name+"("+operand(op.LeftType)+","+operand(op.RightType)+")")

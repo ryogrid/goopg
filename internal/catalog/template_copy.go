@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
-	"strings"
 )
 
 // TemplateObjects are the objects CREATE DATABASE copies from its template
@@ -136,14 +134,7 @@ func (c *InMemory) copyOperators(t *TemplateObjects, dst uint32) {
 		n := *op
 		n.OID, n.DBOid = c.allocOIDLocked(), dst
 		t.OIDs[ObjectAddress{classPgOperator, op.OID}] = n.OID
-		for key, o := range c.userOperators {
-			if o == op {
-				// The key is the database, a NUL and the signature.
-				_, signature, _ := strings.Cut(key, "\x00")
-				c.userOperators[strconv.FormatUint(uint64(dst), 10)+"\x00"+signature] = &n
-				break
-			}
-		}
+		c.addUserOperatorLocked(&n)
 		t.Operators = append(t.Operators, &n)
 	}
 	for _, op := range t.Operators {

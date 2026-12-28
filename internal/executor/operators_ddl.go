@@ -21860,9 +21860,8 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherNsOID == 0 {
 		otherNsOID = ownNsOID
 	}
-	shell := im.EnsureUserOperatorShell(otherSchema, ref.Name, otherLeft, otherRight, otherNsOID, o.ctx.CurrentDatabaseOid)
-	shell.LeftOID, shell.RightOID = operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)
-	return shell.OID, false
+	return im.RegisterUserOperator(ref.Name, otherLeft, otherRight, operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight),
+		otherNsOID, 0, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid).OID, false
 }
 
 // execAlterOperatorSet handles `ALTER OPERATOR name (left_type, right_type)
@@ -22177,14 +22176,17 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 
 			// OperatorCreate: a shell is filled in, a complete operator is not
 			// replaced.
-			if old := o.findUserOperator(im, schema, s.ObjName.Name, leftArg, rightArg); old != nil {
-				if old.FuncOID != 0 {
-					return &ExecError{Code: "42723", Message: fmt.Sprintf("operator %s already exists", s.ObjName.Name)}
-				}
-				leftArg, rightArg = old.LeftType, old.RightType
+			op := o.findUserOperator(im, schema, s.ObjName.Name, leftArg, rightArg)
+			switch {
+			case op == nil:
+				op = im.RegisterUserOperator(s.ObjName.Name, leftArg, rightArg, operandTypeOID(o.ctx, leftArg), operandTypeOID(o.ctx, rightArg),
+					nsOID, funcOID, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid)
+			case op.FuncOID != 0:
+				return &ExecError{Code: "42723", Message: fmt.Sprintf("operator %s already exists", s.ObjName.Name)}
+			default:
+				leftArg, rightArg = op.LeftType, op.RightType
+				op.FuncOID, op.Owner = funcOID, cmp.Or(currentRoleOID(im, o.ctx), op.Owner)
 			}
-			op := im.RegisterUserOperator(schema, s.ObjName.Name, leftArg, rightArg, nsOID, funcOID, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid)
-			op.LeftOID, op.RightOID = operandTypeOID(o.ctx, leftArg), operandTypeOID(o.ctx, rightArg)
 			op.CanMerge = s.OpCanMerge
 			op.CanHash = s.OpCanHash
 
@@ -23915,7 +23917,7 @@ func resolveOpClassOperator(ctx *Context, im *catalog.InMemory, schema string, m
 	dbOid := ctx.CurrentDatabaseOid
 	if m.LeftType != "" {
 		left, right := operandTypeOID(ctx, m.LeftType), operandTypeOID(ctx, m.RightType)
-		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
+		if op := userOperatorOf(ctx, im, schema, m.Name, m.LeftType, m.RightType); op != nil {
 			return op.OID, left, right, true
 		}
 		// Not a user-defined operator — try the small hand-curated builtin
