@@ -302,6 +302,29 @@ busy with other work, so only large differences mean anything.
 | rank over a window | 1674 | 1093 | 867 | 460 |
 | one order by key | 3.4 | 1.3 | 0.4 | 0.3 |
 
+**Instructions** (user, millions, least of three runs), which other work on the host does not change. The same data; TPC-H queries with the constants changed for
+its size. Plans and statements sent are PostgreSQL's in all 19 statements compared, up to columns in `Output`: goopg leaves out one that nothing reads.
+The PostgreSQL here is built with assertions and does more than a usual one, so a ratio of 1 is not yet equal speed. "Estimate" is with `use_remote_estimate`.
+
+| Statement | coordinator goopg | PostgreSQL | estimate: goopg | PostgreSQL | shards goopg | PostgreSQL |
+|---|---|---|---|---|---|---|
+| all rows of `orders` | 3559 | 6797 | 3557 | 6729 | 3787 | 2243 |
+| `count(*)` | 425 | 826 | 425 | 826 | 954 | 684 |
+| `count(DISTINCT)` | 2114 | 1945 | 2029 | 1945 | 1314 | 915 |
+| GROUP BY priority | 1208 | 2196 | 1208 | 2196 | 1655 | 1286 |
+| join on the key, `count(*)` | 5194 | 10152 | 1421 | 1770 | 9107 | 5184 |
+| join on the key, sum by priority | 10351 | 19072 | 6231 | 11048 | 14741 | 10539 |
+| join on the key, top 10 | 10941 | 18625 | 1055 | 2798 | 12060 | 10080 |
+| three tables | 4213 | 10425 | 1093 | 1818 | 8302 | 4699 |
+| top 5 of `orders` | 5 | 39 | 6 | 40 | 5090 | 1698 |
+| Q12 | 746 | 1889 | 75 | 35 | 3219 | 3732 |
+| Q4 | 1314 | 4475 | 78 | 34 | 4016 | 3281 |
+| Q18 | 3765 | 12928 | 4865 | 15418 | 23192 | 19925 |
+
+Where the shards do all the work, as in Q12 with estimates, only planning is left to the coordinator, and goopg's costs more. A goopg shard needs most
+in comparison for the top 5: its scan reads all columns of each row, PostgreSQL only those of the sort key. A join sent whole returns rows without columns to a
+partial aggregate; the projection between visited all columns of both tables for each of them and now only those that are read (2170 before, 1421 now).
+
 **Planning.** PostgreSQL prunes partitions before it makes paths; goopg planned with all of them and, when one was left, again without the others.
 `pruneBeforeScan` prunes by the WHERE clause of a query on one table before the scans are made. For joins and UPDATE, `stopWhenPruned` ends the first
 planning in the join search, before any path is made. It does so only for a statement of one query level without views: another level can use the same
