@@ -1176,8 +1176,12 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 			return storage.ItemPointer{Block: t.ptr.Block, Offset: slot}, true, ssiRecordTupleWrite(ctx, t.rel, t.ptr.Block, t.ptr.Offset)
 		}
 	}
-	if ok, err = t.stamp(false); err != nil || !ok {
-		return stored, ok, err
+	if ok, err = t.stamp(false); err != nil {
+		return stored, false, err
+	}
+	if !ok {
+		// The caller comes again with another row, whose values are stored anew.
+		return stored, false, toastDeleteNew(ctx, t.rel, t.cols, &tup, kept)
 	}
 	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0); err != nil {
 		return stored, false, err

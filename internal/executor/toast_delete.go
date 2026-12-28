@@ -75,6 +75,26 @@ func toastDeleteReplaced(ctx *Context, rel storage.RelFileNode, cols []catalog.C
 	return nil
 }
 
+// toastDeleteNew deletes the values that were stored for tup, a tuple made of row that
+// is not placed. Those that row has as pointers belong to the version before.
+func toastDeleteNew(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup *preparedHeapTuple, row Row) error {
+	ptrs, err := externalValues(ctx, cols, &tup.tuple)
+	if err != nil {
+		return err
+	}
+	for _, d := range row {
+		if d.Kind != KindToastPointer {
+			continue
+		}
+		old, err := varatt.ParsePointer(d.Buf)
+		if err != nil {
+			return err
+		}
+		ptrs = slices.DeleteFunc(ptrs, func(p varatt.Pointer) bool { return p == old })
+	}
+	return toastDeleteReplaced(ctx, rel, cols, ptrs, nil)
+}
+
 // toastDelete is toast_delete_datum: it deletes the chunks of a value.
 func toastDelete(ctx *Context, mainRel storage.RelFileNode, ptr varatt.Pointer) error {
 	toast, err := ctx.openToast(mainRel)
@@ -123,10 +143,14 @@ func toastDeleteChunk(ctx *Context, rel storage.RelFileNode, tid storage.ItemPoi
 	if got, _, _, err := toastChunk(s.Page(), tid.Offset); err != nil || got != id {
 		return err
 	}
-	switch st, _ := ctx.heapTupleUpdateStatus(&tup.Header, tid); st {
+	switch st, f := ctx.heapTupleUpdateStatus(&tup.Header, tid); st {
 	case tmOK:
 	case tmInvisible:
-		return nil
+		if f.xmax != storage.InvalidTransactionID {
+			return nil // deleted before
+		}
+		// Stored by this command for a row that was not placed, or taken back
+		// (heap_abort_speculative).
 	default: // simple_heap_delete
 		return &ExecError{Code: "XX000", Message: "tuple concurrently updated"}
 	}

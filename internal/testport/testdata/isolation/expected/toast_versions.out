@@ -1,0 +1,325 @@
+Parsed test spec with 4 sessions
+
+starting permutation: ab an ba ac t vac t r
+step ab: BEGIN;
+step an: UPDATE tv SET n = n + 1 WHERE id = 1;
+step ba: UPDATE tv SET a = repeat('e', 9000) WHERE id = 1; <waiting ...>
+step ac: COMMIT;
+step ba: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|1|  9000|e
+ 2|0|  5000|b
+(2 rows)
+
+
+starting permutation: ab an ba ar t vac t r
+step ab: BEGIN;
+step an: UPDATE tv SET n = n + 1 WHERE id = 1;
+step ba: UPDATE tv SET a = repeat('e', 9000) WHERE id = 1; <waiting ...>
+step ar: ROLLBACK;
+step ba: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  9000|e
+ 2|0|  5000|b
+(2 rows)
+
+
+starting permutation: ab aa ba ac t vac t r
+step ab: BEGIN;
+step aa: UPDATE tv SET a = repeat('c', 7000) WHERE id = 1;
+step ba: UPDATE tv SET a = repeat('e', 9000) WHERE id = 1; <waiting ...>
+step ac: COMMIT;
+step ba: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  9000|e
+ 2|0|  5000|b
+(2 rows)
+
+
+starting permutation: ab aa ba ar t vac t r
+step ab: BEGIN;
+step aa: UPDATE tv SET a = repeat('c', 7000) WHERE id = 1;
+step ba: UPDATE tv SET a = repeat('e', 9000) WHERE id = 1; <waiting ...>
+step ar: ROLLBACK;
+step ba: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  9000|e
+ 2|0|  5000|b
+(2 rows)
+
+
+starting permutation: ab ad ba ac t vac t r
+step ab: BEGIN;
+step ad: DELETE FROM tv WHERE id = 1;
+step ba: UPDATE tv SET a = repeat('e', 9000) WHERE id = 1; <waiting ...>
+step ac: COMMIT;
+step ba: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   1|     3|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   1|     3|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 2|0|  5000|b
+(1 row)
+
+
+starting permutation: ab an bk ac t vac t r
+step ab: BEGIN;
+step an: UPDATE tv SET n = n + 1 WHERE id = 1;
+step bk: UPDATE tv SET id = 5, a = repeat('e', 9000) WHERE id = 1; <waiting ...>
+step ac: COMMIT;
+step bk: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     8|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 2|0|  5000|b
+ 5|1|  9000|e
+(2 rows)
+
+
+starting permutation: ab ai bi ac t vac t r
+step ab: BEGIN;
+step ai: INSERT INTO tv VALUES (3, 0, repeat('d', 5000));
+step bi: INSERT INTO tv VALUES (3, 9, repeat('f', 9000)) ON CONFLICT (id) DO UPDATE SET a = excluded.a; <waiting ...>
+step ac: COMMIT;
+step bi: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   3|    11|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   3|    11|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+ 3|0|  9000|f
+(3 rows)
+
+
+starting permutation: ab ai bi ar t vac t r
+step ab: BEGIN;
+step ai: INSERT INTO tv VALUES (3, 0, repeat('d', 5000));
+step bi: INSERT INTO tv VALUES (3, 9, repeat('f', 9000)) ON CONFLICT (id) DO UPDATE SET a = excluded.a; <waiting ...>
+step ar: ROLLBACK;
+step bi: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   3|    11|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   3|    11|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+ 3|9|  9000|f
+(3 rows)
+
+
+starting permutation: ab ai bn ac t vac t r
+step ab: BEGIN;
+step ai: INSERT INTO tv VALUES (3, 0, repeat('d', 5000));
+step bn: INSERT INTO tv VALUES (3, 9, repeat('f', 9000)) ON CONFLICT DO NOTHING; <waiting ...>
+step ac: COMMIT;
+step bn: <... completed>
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   3|     9|      0
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   3|     9|      0
+(1 row)
+
+step r: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+ 3|0|  5000|d
+(3 rows)
+
+
+starting permutation: ob or aa vac or t oc or vac t
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step or: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+(2 rows)
+
+step aa: UPDATE tv SET a = repeat('c', 7000) WHERE id = 1;
+step vac: VACUUM tv;
+step or: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+(2 rows)
+
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     7|      0
+(1 row)
+
+step oc: COMMIT;
+step or: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  7000|c
+ 2|0|  5000|b
+(2 rows)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   2|     7|      0
+(1 row)
+
+
+starting permutation: ob or ad vac or t oc or vac t
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step or: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+(2 rows)
+
+step ad: DELETE FROM tv WHERE id = 1;
+step vac: VACUUM tv;
+step or: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 1|0|  5000|a
+ 2|0|  5000|b
+(2 rows)
+
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   1|     3|      0
+(1 row)
+
+step oc: COMMIT;
+step or: SELECT id, n, length(a), left(a, 1) AS a FROM tv ORDER BY id;
+id|n|length|a
+--+-+------+-
+ 2|0|  5000|b
+(1 row)
+
+step vac: VACUUM tv;
+step t: SELECT * FROM tv_values();
+vals|chunks|deleted
+----+------+-------
+   1|     3|      0
+(1 row)
+

@@ -304,10 +304,7 @@ func verifyHeapamResolveTable(d Datum, im *catalog.InMemory, dbOid uint32) (*cat
 	switch d.Kind {
 	case KindInt:
 		oid := uint32(d.Int)
-		if t, ok := im.ToastParentTable(oid, dbOid); ok && oid == t.ToastOID() && t.HasToast {
-			return im.ToastTable(t), true
-		}
-		return im.LookupTableByOID(oid, dbOid)
+		return tableOrToast(im, oid, dbOid)
 	case KindString:
 		return im.LookupTable(parser.ObjectName{Name: d.StringValue()}, dbOid)
 	default:
