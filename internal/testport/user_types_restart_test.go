@@ -259,3 +259,18 @@ func TestPort_RowTypeColumns(t *testing.T) {
 	})
 	userTypeRestarts(t, c, func(when string) { userTypeWant(t, c, when, append(fields, [2]string{attributes, types("t2")})) })
 }
+
+// The same composite type in several schemas is found in each of them, also
+// after a restart.
+func TestPort_CompositeTypeInTwoSchemas(t *testing.T) {
+	c := userTypeCluster(t, "composite_two_schemas")
+	userTypeSteps(t, c, [][2]string{
+		{`create schema s; create type c as (a int, b text); create type s.c as (a int, b text); create table t (v c, w s.c); insert into t values (row(1, 'x'), row(2, 'y'))`, ""},
+	})
+	userTypeRestarts(t, c, func(when string) {
+		userTypeWant(t, c, when, [][2]string{
+			{`select row(1, 'x')::c, row(2, 'y')::s.c, '(3,z)'::public.c`, "(1,x)|(2,y)|(3,z)"},
+			{`select (v).a, (w).b from t`, "1|y"},
+		})
+	})
+}

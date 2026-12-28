@@ -3154,8 +3154,10 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 		relOID := pair[0].(uint32)
 		attrs[relOID] = append(attrs[relOID], pair[1].(compositeAttr))
 	}
-	for _, as := range attrs {
+	for relOID, as := range attrs {
 		slices.SortFunc(as, func(a, b compositeAttr) int { return cmp.Compare(a.num, b.num) })
+		// Types of one name in several schemas share one entry (CompositeType.SameIn).
+		attrs[relOID] = slices.CompactFunc(as, func(a, b compositeAttr) bool { return a == b })
 	}
 	return composites, attrs, nil
 }
