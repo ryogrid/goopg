@@ -275,7 +275,7 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		return catalog.Type{Name: "regtype"}, true
 	}
 	if x.ReturnType != "" {
-		return catalog.Type{Name: x.ReturnType}, true
+		return catalog.Type{Name: x.ReturnType, Args: x.ReturnArgs}, true
 	}
 	if x.ResultType != "" {
 		return typeOfName(x.ResultType), true

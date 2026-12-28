@@ -1021,6 +1021,8 @@ type FuncCall struct {
 	Distinct   bool
 	Variadic   bool   // true when args were expanded from VARIADIC array syntax
 	ReturnType string // return type for user-defined functions; empty for unknown
+	// ReturnArgs is the type modifier of a field (FieldSelectFuncName).
+	ReturnArgs []int64
 	// Operator is the SQL operator symbol when the call implements one
 	// (moneyArithCall rewrites `m * 2` to cash_mul_int4): the target-list
 	// column is then "?column?" and EXPLAIN renders the infix form, as PG's

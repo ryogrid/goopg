@@ -1,0 +1,157 @@
+-- A field of a composite has the length and the precision of its attribute.
+create type ct as (v varchar(3), n numeric(5,2)); create table t (v varchar(3), n numeric(5,2), c ct); insert into t values ('abc', 1.5, row('ab',1));
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+create function p() returns t language plpgsql as 'declare r t; begin return r; end'; create function q() returns ct language plpgsql as 'declare r ct; begin return r; end';
+CREATE FUNCTION
+CREATE FUNCTION
+create table w (r t);
+CREATE TABLE
+select (c).v from t \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+(1 row)
+
+select (r).v from w \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+(1 row)
+
+select (p()).v \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+(1 row)
+
+select (q()).v \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+(1 row)
+
+select (q()).v from t \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+(1 row)
+
+select ((p()).c).v from t \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+(1 row)
+
+select coalesce((c).v, 'abcdef') a, (c).v::varchar(2) b, (c).v::varchar(5) c, (c).v || 'x' d, case when true then (c).v else 'defgh' end e, greatest((c).n, 1.23456) f, array[(c).v] g, (c).n::numeric(4,1) h, (c).n + 1 i, max((c).v) over () j from t \gdesc
+ Column |          Type          
+--------+------------------------
+ a      | character varying
+ b      | character varying(2)
+ c      | character varying(5)
+ d      | text
+ e      | character varying
+ f      | numeric
+ g      | character varying(3)[]
+ h      | numeric(4,1)
+ i      | numeric
+ j      | text
+(10 rows)
+
+select coalesce((c).v, 'abcdef') a, (c).v::varchar(2) b, (c).v::varchar(5) c, (c).v || 'x' d, greatest((c).n, 1.23456) f, array[(c).v, 'defgh'] g, (c).n::numeric(4,1) h, (c).n::numeric(8,4) k from t;
+ a  | b  | c  |  d  |    f    |     g      |  h  |   k    
+----+----+----+-----+---------+------------+-----+--------
+ ab | ab | ab | abx | 1.23456 | {ab,defgh} | 1.0 | 1.0000
+(1 row)
+
+select (c).v from t union select 'abcdefg' order by 1; values ((select (c).v from t)), ('abcdef');
+    v    
+---------
+ ab
+ abcdefg
+(2 rows)
+
+ column1 
+---------
+ ab
+ abcdef
+(2 rows)
+
+create table u as select (c).v, (c).n from t; insert into u values ('abcd', 1); insert into u values ('abc', 1.239); table u;
+SELECT 1
+ERROR:  value too long for type character varying(3)
+INSERT 0 1
+  v  |  n   
+-----+------
+ ab  | 1.00
+ abc | 1.24
+(2 rows)
+
+create type cc as (c char(3), i interval(2), ts timestamp(1), d varchar(3)[]); create table ccc (x cc); insert into ccc values (row('a','1.23456 s','2020-01-01 10:00:00.26','{ab,abc}'));
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+select (x).c, (x).i, (x).ts, (x).d, (x).d[1] from ccc \gdesc
+ Column |              Type              
+--------+--------------------------------
+ c      | character(3)
+ i      | interval(2)
+ ts     | timestamp(1) without time zone
+ d      | character varying(3)[]
+ d      | character varying(3)
+(5 rows)
+
+select (x).c || '|', (x).i, (x).ts, (x).d, (x).d[1], (x).c = 'a' from ccc;
+ ?column? |      i      |          ts           |    d     | d  | ?column? 
+----------+-------------+-----------------------+----------+----+----------
+ a|       | 00:00:01.23 | 2020-01-01 10:00:00.3 | {ab,abc} | ab | t
+(1 row)
+
+update ccc set x.c = 'zz', x.d[2] = 'q' returning (x).c || '|', x;
+ ?column? |                          x                           
+----------+------------------------------------------------------
+ zz|      | ("zz ",00:00:01.23,"2020-01-01 10:00:00.3","{ab,q}")
+(1 row)
+
+UPDATE 1
+create index on ccc (((x).c)); set enable_seqscan = off; explain (costs off) select * from ccc where (x).c = 'zz'; select (x).d from ccc where (x).c = 'zz'; explain (costs off, verbose) select (x).c::char(5), (x).c::varchar(4) from ccc;
+CREATE INDEX
+SET
+              QUERY PLAN              
+--------------------------------------
+ Index Scan using ccc_c_idx on ccc
+   Index Cond: ((x).c = 'zz'::bpchar)
+(2 rows)
+
+   d    
+--------
+ {ab,q}
+(1 row)
+
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Seq Scan on public.ccc
+   Disabled: true
+   Output: ((x).c)::character(5), ((x).c)::character varying(4)
+(3 rows)
+
+reset enable_seqscan; create function f() returns setof t language sql as 'select * from t'; create function h(out v varchar(3), out n numeric(5,2)) returns setof record language sql as 'select v, n from t';
+RESET
+CREATE FUNCTION
+CREATE FUNCTION
+select (f()).v, (f()).n, (h()).n from t \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric(5,2)
+ n      | numeric
+(3 rows)
+
+create view fv as select (c).v from t; \d fv
+CREATE VIEW
+                        View "public.fv"
+ Column |         Type         | Collation | Nullable | Default 
+--------+----------------------+-----------+----------+---------
+ v      | character varying(3) |           |          | 
+

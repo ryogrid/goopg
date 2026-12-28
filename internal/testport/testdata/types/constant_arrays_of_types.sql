@@ -1,0 +1,27 @@
+-- Arrays of constants of a user's type are one constant and serve a Bitmap Index Scan.
+create type mood as enum ('a','b','it''s','two words'); create type ct as (x int, m mood); create domain dm as mood; create type rr as range (subtype = int4);
+create table n1 (k int, c ct, m mood, d dm, r rr, dt date, u uuid, iv interval, am mood[]);
+insert into n1 select g, row(g, (array['a','b','it''s','two words']::mood[])[g%4+1])::ct, (array['a','b','it''s','two words']::mood[])[g%4+1], (array['a','b','it''s','two words']::mood[])[g%4+1], rr(g,g+2), date '2020-01-01'+g, md5(g::text)::uuid, g*interval '1 h', array['a','b']::mood[] from generate_series(1,2000) g;
+create index on n1 (((c).m)); create index on n1 (m); create index on n1 (d); create index on n1 (r); create index on n1 (dt); create index on n1(u); create index on n1 (c); create index on n1 (iv);
+analyze n1;
+set enable_seqscan = off; set enable_indexscan = off; set enable_indexonlyscan=off;
+explain (costs off) select * from n1 where (c).m = any(array['a','it''s']::mood[]);
+explain (costs off) select * from n1 where m in ('a','two words'); select count(*) from n1 where m in ('a','two words');
+explain (costs off) select * from n1 where m in ('a',null,'b');
+explain (costs off) select * from n1 where m = any('{a,b}');
+explain (costs off) select * from n1 where m = any(array['a'::mood,'b']) or m = 'it''s';
+explain (costs off) select * from n1 where r in ('[1,3)','[5,7)'); select k from n1 where r in ('[1,3)','[5,7)') order by 1;
+explain (costs off) select * from n1 where dt in ('2020-01-05', date '2020-02-01'); select k from n1 where dt = any(array['2020-01-05','2020-02-01']::date[]) order by 1;
+explain (costs off) select * from n1 where dt = any(array['2020-01-05','2020-02-01']::date[]);
+explain (costs off) select * from n1 where u in ('c4ca4238-a0b9-2382-0dcc-509a6f75849b','c81e728d-9d4c-2f63-6f06-7f89cc14862c'); select k from n1 where u in ('c4ca4238-a0b9-2382-0dcc-509a6f75849b','c81e728d-9d4c-2f63-6f06-7f89cc14862c') order by 1;
+explain (costs off) select * from n1 where iv in ('1 h','2 h'); select k from n1 where iv in ('1 h','2 h') order by 1;
+explain (costs off) select * from n1 where c in (row(1,'b')::ct, row(2,'it''s')::ct); select k from n1 where c in (row(1,'b')::ct, row(2,'it''s')::ct) order by 1;
+explain (costs off) select * from n1 where c in ('(1,b)','(2,it''s)'); select k from n1 where c in ('(1,b)','(2,it''s)') order by 1;
+reset enable_indexscan; set enable_bitmapscan = off; explain (costs off) select * from n1 where m in ('a','b') order by m;
+explain (costs off) select * from n1 where (c).m in ('a','b');
+reset all; explain (costs off) select * from n1 where m not in ('a','b') and am = array['a','b']::mood[] and k < 5;
+explain (verbose, costs off) select array['a','b']::mood[], array['2020-01-05'::date, '2020-02-01'], array['1 h'::interval], array[1.5::float8, 2], array[true,false], array['a','b']::dm[], array[null, 'b'::mood], array['[1,3)'::rr], array['x'::name] from n1;
+explain (costs off) select * from n1 where array['a','b']::mood[] @> array[m] and dt <> all (array['2020-01-05'::date, '2020-02-01']);
+set enable_seqscan=off; explain (costs off) select * from n1 where (c).m = any('{a,b}'); explain (costs off) select count(*) from n1 where m = any('{a,null,"two words"}'); select count(*) from n1 where m = any('{a,null,"two words"}');
+select count(*) from n1 where m = any('{a,zz}'); select count(*) from n1 where m = any('{}'); select count(*) from n1 where m <> all('{a,b}');
+prepare p(mood[]) as select count(*) from n1 where m = any($1); execute p('{a,b}');
