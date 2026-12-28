@@ -2744,6 +2744,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// The origin file names no commit that is not flushed (XLogFlush of each
 	// origin's local_lsn). M0149-0056d.
 	cp.SetTwoPhaseCheckpointFn(func(redo uint64) error {
+		txnMgr.WaitDelayedCheckpoint()
 		if err := txnMgr.CheckPointReplicationOrigin(abs, flushOriginCommit(walWriter)); err != nil {
 			return err
 		}

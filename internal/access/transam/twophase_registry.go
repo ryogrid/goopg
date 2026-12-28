@@ -43,6 +43,8 @@ type twoPhaseRegistry struct {
 	byXID   map[storage.TransactionID]*PreparedXact
 	subToXx map[storage.TransactionID]storage.TransactionID
 	dir     string // <datadir>/pg_twophase, "" = no files
+	// preparing is held from the PREPARE record until it is in byXID.
+	preparing sync.RWMutex
 }
 
 // TwoPhaseDirName is the data-directory subdirectory holding the state files.
@@ -162,6 +164,22 @@ func (m *Manager) RemoveTwoPhaseFile(xid storage.TransactionID) {
 	if dir != "" {
 		_ = os.Remove(filepath.Join(dir, TwoPhaseFileName(xid)))
 	}
+}
+
+// DelayCheckpoint holds back the part of a checkpoint that saves prepared
+// transactions and replication origins until done is called. PREPARE calls it
+// before it writes its record (DELAY_CHKPT_START in EndPrepare): a redo point
+// behind the record with a state that is not registered yet would lose it.
+func (m *Manager) DelayCheckpoint() (done func()) {
+	m.twoPhase.preparing.RLock()
+	return m.twoPhase.preparing.RUnlock
+}
+
+// WaitDelayedCheckpoint waits for the callers of DelayCheckpoint.
+func (m *Manager) WaitDelayedCheckpoint() {
+	m.twoPhase.preparing.Lock()
+	//lint:ignore SA2001 empty critical section is the barrier
+	m.twoPhase.preparing.Unlock()
 }
 
 // CheckPointTwoPhase is CheckPointTwoPhase(redo_horizon): every prepared
