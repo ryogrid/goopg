@@ -1562,7 +1562,7 @@ func simplifyConditionalCall(x *FuncCall) Expr {
 		if !ok || t.IsArray {
 			return nil
 		}
-		return &CastExpr{pos: x.pos, Operand: &NullConst{pos: x.pos}, TargetType: t.Name}
+		return &CastExpr{pos: x.pos, Operand: &NullConst{pos: x.pos, Type: unknownType()}, TargetType: t.Name}
 	}
 	op := parser.OpGt
 	if name == "least" {
