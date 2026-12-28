@@ -8255,6 +8255,17 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// sits exactly here: after the access-method capability block and before
 	// transformRelOptions/index_reloptions. M0134-0170.
 	var err error
+	// CREATE INDEX CONCURRENTLY waits for transactions that were already running
+	// when it started to drain before it completes (PostgreSQL waits for any
+	// snapshot that could predate the new index). Capture that set NOW, before
+	// the checks and the const-fold below call a function that may itself block:
+	// waiting on a start-time snapshot (rather than re-scanning at wait time) keeps
+	// two simultaneous concurrent builds from waiting on each other. The wait itself
+	// happens after the build.
+	var cicWaitSlots []int
+	if s.Concurrently && o.ctx.TxnMgr != nil && o.ctx.Tx.Handle != 0 {
+		cicWaitSlots = o.ctx.TxnMgr.SnapshotActiveOtherSlots(o.ctx.Tx.Handle)
+	}
 	if s.HasPredicate {
 		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Name, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
@@ -8409,16 +8420,6 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	}
 	if method != "btree" {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("index method %q is not supported in v0", method)}
-	}
-	// CREATE INDEX CONCURRENTLY waits for transactions that were already running
-	// when it started to drain before it completes (PostgreSQL waits for any
-	// snapshot that could predate the new index). Capture that set NOW, before
-	// the const-fold below may itself block — waiting on a start-time snapshot
-	// (rather than re-scanning at wait time) keeps two simultaneous concurrent
-	// builds from waiting on each other. The wait itself happens after the build.
-	var cicWaitSlots []int
-	if s.Concurrently && o.ctx.TxnMgr != nil && o.ctx.Tx.Handle != 0 {
-		cicWaitSlots = o.ctx.TxnMgr.SnapshotActiveOtherSlots(o.ctx.Tx.Handle)
 	}
 	// For partial indexes, resolve the WHERE predicate so bulk build can filter rows.
 	var resolvedPred optimizer.Expr

@@ -10711,7 +10711,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// Regression guard for the recursive-view RawDef synthesis.
 		recViewDefs := []string{
 			"CREATE VIEW public.foo_rec AS",
-			"WITH RECURSIVE foo_rec(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM foo_rec WHERE n < 5) SELECT n FROM foo_rec;",
+			" WITH RECURSIVE foo_rec(n) AS (\n         SELECT 1 AS \"?column?\"\n        UNION ALL\n         SELECT (foo_rec_1.n + 1)\n" +
+				"           FROM foo_rec foo_rec_1\n          WHERE (foo_rec_1.n < 5)\n        )\n SELECT n\n   FROM foo_rec;",
 		}
 		for _, sub := range recViewDefs {
 			if !strings.Contains(res.Stdout, sub) {
