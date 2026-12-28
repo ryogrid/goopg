@@ -126,6 +126,9 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 	renameInTriggers(o.ctx, tbl, old, newName)
 	exprIndexes := renameInIndexes(o.ctx, tbl, old, newName)
 	statistics := renameInStatistics(o.ctx, tbl, old, newName)
+	if err := renameInPublications(o.ctx, tbl, old, newName); err != nil {
+		return err
+	}
 	if isIM {
 		// Stored views refer to the columns of a table by name. RENAME COLUMN of
 		// a view changes only its own output column, not the query below it.

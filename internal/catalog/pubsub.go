@@ -526,6 +526,46 @@ func (p *PubSub) SetPublicationTables(name string, tables []string, dbOid ...uin
 	return &out, nil
 }
 
+// RenamePublicationMembers gives member tables and schemas of a publication
+// their new names, by the old ones; those that become "" are members no longer.
+func (p *PubSub) RenamePublicationMembers(name string, tables, schemas map[string]string, dbOid ...uint32) error {
+	defer p.changePublications()()
+	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return fmt.Errorf("publication %q does not exist", name)
+	}
+	pub.Tables, pub.Schemas = renamedMembers(pub.Tables, tables), renamedMembers(pub.Schemas, schemas)
+	pub.Columns, pub.RowFilters = renamedMemberKeys(pub.Columns, tables), renamedMemberKeys(pub.RowFilters, tables)
+	pub.TableRowOIDs, pub.SchemaRowOIDs = renamedMemberKeys(pub.TableRowOIDs, tables), renamedMemberKeys(pub.SchemaRowOIDs, schemas)
+	return nil
+}
+
+func renamedMembers(members []string, names map[string]string) []string {
+	var out []string
+	for _, m := range members {
+		if to, ok := names[m]; ok {
+			m = to
+		}
+		if m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func renamedMemberKeys[V any](of map[string]V, names map[string]string) map[string]V {
+	out := make(map[string]V, len(of))
+	for m, v := range of {
+		if to, ok := names[m]; ok {
+			m = to
+		}
+		if m != "" {
+			out[m] = v
+		}
+	}
+	return out
+}
+
 // SetPublicationSchemas replaces a publication's FOR TABLES IN SCHEMA
 // members (CREATE PUBLICATION ... TABLES IN SCHEMA, ALTER PUBLICATION ...
 // ADD / SET / DROP TABLES IN SCHEMA; the caller computes the new list).

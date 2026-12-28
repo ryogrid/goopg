@@ -127,6 +127,7 @@ func (d *foreignDDL) columnUsers(o *ddlOp, tbl *catalog.Table, at int) (users []
 			users = append(users, d.dropTriggerObject(tbl, *t))
 		}
 	}
+	users = append(users, d.columnPublications(tbl, tbl.Columns[at].Name)...)
 	for _, t := range d.im.UserRelations(d.dbOid) {
 		for _, p := range t.Policies {
 			if t.OID == tbl.OID && policyUsesColumn(o.ctx, tbl, p, at) || policySubqueryUsesColumn(o.ctx, t, p, tbl, at) {

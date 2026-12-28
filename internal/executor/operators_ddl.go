@@ -8080,8 +8080,12 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 	// (schema="") found via a schema-qualified lookup can be removed correctly.
 	// M0097-0023.
 	dropName := tbl.ExplicitName()
+	follow := publicationMembers(o.ctx)
 	if err := o.ctx.Catalog.DropTable(dropName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	if err := follow(); err != nil {
+		return err
 	}
 	// Drop sequences that are owned by columns of this table (created via
 	// ALTER SEQUENCE ... OWNED BY table.col, or SERIAL column defaults).
@@ -9311,12 +9315,16 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// qualified name, so `newschema.t` did not resolve afterwards
 		// (AlterTableNamespaceInternal). M0149-0053b.
 		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+			follow := publicationMembers(o.ctx)
 			if err := im.SetTableSchema(tbl, s.SetSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				var taken *catalog.RelationExistsInSchema
 				if errors.As(err, &taken) {
 					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", taken.Name, s.SetSchema)}
 				}
 				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
+			}
+			if err := follow(); err != nil {
+				return err
 			}
 		} else {
 			tbl.Schema = s.SetSchema
@@ -10542,11 +10550,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			oldObjName := tbl.ExplicitName()
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
+			follow := publicationMembers(o.ctx)
 			rename := func() error {
 				if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 					return &ExecError{Code: "42P07", Message: err.Error()}
 				}
-				return nil
+				return follow()
 			}
 			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !tbl.IsSequence {
 				r := typeRenamer{old: tbl.Name, new: newName, schema: cmpOrPublic(tbl.Schema), row: tbl.RowTypeOID, byName: ownsRowType(im, tbl, ctxSeqDBOid(o.ctx))}
@@ -23390,27 +23399,28 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 			}
 		}
 		var moved []*catalog.Table
+		follow := publicationMembers(o.ctx)
 		if err := o.renameType(im, typeRenamer{refs: o.typesOfSchema(im, s.Name)}, func() (err error) {
 			if moved, err = im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
 			}
-			return nil
+			// The registry finds routines by the name of their schema; pg_proc has
+			// its OID. The rows that renameType writes need the new name here.
+			rs, db := im.Routines(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+			for _, r := range rs.List() {
+				if r.Schema != s.Name || r.DBOid != db {
+					continue
+				}
+				if err := rs.SetSchema(r, s.NewName); err != nil {
+					return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+				}
+				if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+					sess.RecordSavepointUndo(func() { _ = rs.SetSchema(r, s.Name) })
+				}
+			}
+			return follow()
 		}); err != nil {
 			return err
-		}
-		// The registry finds routines by the name of their schema; pg_proc has
-		// its OID, so no row changes.
-		rs, db := im.Routines(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		for _, r := range rs.List() {
-			if r.Schema != s.Name || r.DBOid != db {
-				continue
-			}
-			if err := rs.SetSchema(r, s.NewName); err != nil {
-				return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
-			}
-			if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-				sess.RecordSavepointUndo(func() { _ = rs.SetSchema(r, s.Name) })
-			}
 		}
 		// B1.1: journal the rename as a non-HOT pg_namespace heap UPDATE
 		// (xl_heap_update; nspname is indexed → fresh entries in BOTH

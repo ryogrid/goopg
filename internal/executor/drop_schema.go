@@ -60,7 +60,11 @@ func (d *foreignDDL) dropSchemaObject(o *ddlOp, name string, behavior parser.Dro
 					}
 				}
 			}
+			follow := publicationMembers(d.ctx)
 			d.im.UnregisterSchema(name, d.dbOid)
+			if err := follow(); err != nil {
+				return err
+			}
 			d.forget(describeClassNamespace, oid)
 			return nil
 		}}
