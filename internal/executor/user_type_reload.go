@@ -64,8 +64,10 @@ func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
 	}
 	d.BaseOID, d.BaseIsEnum, d.StorageTypType = baseOID, false, 0
 	d.Base.Name = name
-	if kind == catalog.ClassEnum || kind == catalog.ClassComposite {
+	if kind == catalog.ClassEnum {
 		d.Base.Class = kind
+	} else if _, ok := im.RowTypeName(baseOID); ok {
+		d.Base.Class = catalog.ClassComposite
 	}
 	switch {
 	case isArray:

@@ -25,6 +25,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // PGClassColumnsPG18 exports pgClassColumnsPG18 for initdb's
@@ -2395,6 +2396,10 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	if i := strings.LastIndexByte(base, '.'); i >= 0 {
 		schema, name = base[:i], base[i+1:]
 	}
+	typeName := name
+	if sqlkeywords.IsBuiltinTypeName(name) {
+		typeName = base // without its schema the name is the built-in type's
+	}
 	inSchema := func(ns uint32) bool {
 		return schema == "" || cat.SchemaNameForOID(typeNamespace(ns)) == schema
 	}
@@ -2402,7 +2407,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	enumArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var et *catalog.EnumType
-		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(name, db...); return ok && inSchema(et.NamespaceOID) }) {
+		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(typeName, db...); return ok && inSchema(et.NamespaceOID) }) {
 			if isArray {
 				enumArrayOID = et.ArrayOID
 			} else {
@@ -2478,7 +2483,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	rangeTypeAlign := byte(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var rt *catalog.RangeType
-		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
+		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(typeName, db...); return ok && inSchema(rt.NamespaceOID) }) {
 			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.ArrayOID
@@ -2486,7 +2491,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 				typOID = rt.OID
 				rangeOID = rt.OID
 			}
-		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(name, db...); return ok && inSchema(rt.MultirangeNamespaceOID) }) {
+		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(typeName, db...); return ok && inSchema(rt.MultirangeNamespaceOID) }) {
 			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.MultirangeArrayOID
