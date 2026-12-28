@@ -117,11 +117,11 @@ func TestTopLevelXidChain(t *testing.T) {
 func TestSeesCommittedXIDWithSubxactsNilResolver(t *testing.T) {
 	snap := makeSnap(100, 200)
 	// xid=50: below Xmin → committed → true.
-	if got := SeesCommittedXIDWithSubxacts(snap, 50, nil); !got {
+	if got := SeesCommittedXIDWithSubxacts(snap, 50, NoSubxacts{}); !got {
 		t.Error("SeesCommittedXIDWithSubxacts with nil resolver: xid<Xmin should be true")
 	}
 	// xid=250: above Xmax → false.
-	if got := SeesCommittedXIDWithSubxacts(snap, 250, nil); got {
+	if got := SeesCommittedXIDWithSubxacts(snap, 250, NoSubxacts{}); got {
 		t.Error("SeesCommittedXIDWithSubxacts with nil resolver: xid>Xmax should be false")
 	}
 }
@@ -136,7 +136,7 @@ func TestTupleVisibleSubxactDegrades(t *testing.T) {
 		Infomask: 0,
 	}
 	want := TupleVisible(h, snap, 999, storage.InvalidCommandId, nil, nil)
-	got := TupleVisibleSubxact(h, snap, 999, nil, storage.InvalidCommandId, nil, nil)
+	got := TupleVisibleSubxact(h, snap, 999, NoSubxacts{}, storage.InvalidCommandId, nil, nil)
 	if got != want {
 		t.Errorf("TupleVisibleSubxact degraded: got %v want %v", got, want)
 	}
@@ -274,7 +274,7 @@ func TestTupleVisibleSubxactMultiXact(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			// nil SubxactResolver: the multixact branch must match TupleVisible
 			// exactly (the updater xids are plain top-level xids).
-			if got := TupleVisibleSubxact(c.h, snap, current, nil, storage.InvalidCommandId, nil, c.mxs); got != c.want {
+			if got := TupleVisibleSubxact(c.h, snap, current, NoSubxacts{}, storage.InvalidCommandId, nil, c.mxs); got != c.want {
 				t.Errorf("TupleVisibleSubxact = %v, want %v; header=%+v", got, c.want, c.h)
 			}
 		})

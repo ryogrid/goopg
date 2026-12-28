@@ -47,6 +47,9 @@ type SubxactMap struct {
 	// Kept in step with parents under mu; read without it. A zero count means
 	// the map is empty, so the guarded lookup could only have returned false.
 	nParents atomic.Int64
+	// oldest is not younger than any subxid in parents. Most rows are older, and
+	// their xids are not looked up.
+	oldest atomic.Uint32
 
 	// slru, when non-nil, is the persistent pg_subtrans mirror that parent
 	// links are written through to. nil = persistence disabled (default).
@@ -81,6 +84,9 @@ func (m *SubxactMap) link(subxid, parent storage.TransactionID) {
 	}
 	if ok {
 		m.children[old] = slices.DeleteFunc(m.children[old], func(x storage.TransactionID) bool { return x == subxid })
+	}
+	if len(m.parents) == 0 || storage.XIDPrecedes(subxid, storage.TransactionID(m.oldest.Load())) {
+		m.oldest.Store(uint32(subxid))
 	}
 	m.parents[subxid] = parent
 	m.children[parent] = append(m.children[parent], subxid)
@@ -208,6 +214,9 @@ func (m *SubxactMap) Truncate(oldestXact storage.TransactionID) error {
 			m.children[parent] = subs
 		}
 	}
+	if storage.XIDPrecedes(storage.TransactionID(m.oldest.Load()), oldestXact) {
+		m.oldest.Store(uint32(oldestXact))
+	}
 	m.nParents.Store(int64(len(m.parents)))
 	for subxid := range m.aborted {
 		if storage.XIDPrecedes(subxid, oldestXact) {
@@ -299,7 +308,7 @@ func (m *SubxactMap) TopLevelXid(xid storage.TransactionID) storage.TransactionI
 func (m *SubxactMap) IsSubxact(xid storage.TransactionID) bool {
 	// Empty map: the locked lookup below could only return false, so skip it.
 	// This is the whole point of nParents — see its comment.
-	if m.nParents.Load() == 0 {
+	if m.nParents.Load() == 0 || storage.XIDPrecedes(xid, storage.TransactionID(m.oldest.Load())) {
 		return false
 	}
 	m.mu.RLock()
@@ -319,6 +328,14 @@ type SubxactResolver interface {
 	// IsSubxact reports whether xid is a subtransaction XID.
 	IsSubxact(xid storage.TransactionID) bool
 }
+
+// NoSubxacts is the resolver where no transaction has subtransactions. It is not for
+// a transaction that has none itself: the rows of the others have their ids.
+type NoSubxacts struct{}
+
+func (NoSubxacts) TopLevelXid(xid storage.TransactionID) storage.TransactionID { return xid }
+func (NoSubxacts) IsAborted(storage.TransactionID) bool                        { return false }
+func (NoSubxacts) IsSubxact(storage.TransactionID) bool                        { return false }
 
 // SeesCommittedXIDWithSubxacts is an extension of Snapshot.SeesCommittedXID
 // that resolves subxact XIDs through the parent chain. It is called by
@@ -343,7 +360,7 @@ func seesCommittedXIDWithSubxactsPtr(snap *Snapshot, xid storage.TransactionID, 
 	if xid == storage.InvalidTransactionID {
 		return false
 	}
-	if r != nil && r.IsSubxact(xid) {
+	if r.IsSubxact(xid) {
 		// Rule 1: individually rolled-back subxact rows are always invisible.
 		if r.IsAborted(xid) {
 			return false
@@ -356,10 +373,18 @@ func seesCommittedXIDWithSubxactsPtr(snap *Snapshot, xid storage.TransactionID, 
 	return snap.SeesCommittedXID(xid)
 }
 
-// TupleVisibleSubxact is TupleVisible extended with subxact-aware
-// visibility resolution. When resolver is nil it degrades to the
-// standard TupleVisible behaviour, so all existing callers continue
-// to work.
+// inSnapshot gives the id under which snap has a committed xid: a snapshot lists
+// only top-level transactions as running, and those before Xmin all have ended.
+func inSnapshot(xid storage.TransactionID, snap *Snapshot, r SubxactResolver) storage.TransactionID {
+	if xid >= snap.Xmin && r.IsSubxact(xid) {
+		return r.TopLevelXid(xid)
+	}
+	return xid
+}
+
+// TupleVisibleSubxact is HeapTupleSatisfiesVisibility. There is no variant without
+// the resolver, and it must not be nil: the id of an open subtransaction is in no
+// snapshot, so it would look like that of a committed transaction.
 func TupleVisibleSubxact(h storage.HeapTupleHeader, snap Snapshot, currentXID storage.TransactionID, r SubxactResolver, curcid storage.CommandId, combo *ComboCIDStore, mxs *multixact.Store) bool {
 	return TupleVisibleSubxactPtr(&h, &snap, currentXID, r, curcid, combo, mxs)
 }
@@ -426,7 +451,7 @@ func TupleVisibleSubxactPtr(h *storage.HeapTupleHeader, snap *Snapshot, currentX
 			if !seesCommittedXIDWithSubxactsPtr(snap, h.Xmin, r) {
 				return false
 			}
-		} else if !snap.SeesCommittedXIDHinted(h.Xmin) {
+		} else if !snap.SeesCommittedXIDHinted(inSnapshot(h.Xmin, snap, r)) {
 			// HeapXminCommitted cached that xmin committed, but this snapshot
 			// may have been taken before xmin committed (xmin was in-progress).
 			return false
@@ -487,7 +512,7 @@ func TupleVisibleSubxactPtr(h *storage.HeapTupleHeader, snap *Snapshot, currentX
 		// HeapXmaxCommitted cached that xmax committed, but this snapshot
 		// may have been taken before xmax committed (xmax was in-progress
 		// when the snapshot was taken, e.g. origSnap in EPQ re-evaluation).
-		return !snap.SeesCommittedXID(effXmax)
+		return !snap.SeesCommittedXID(inSnapshot(effXmax, snap, r))
 	}
 	return !seesCommittedXIDWithSubxactsPtr(snap, effXmax, r)
 }
@@ -512,7 +537,7 @@ func isCurrentTxXID(xid, currentXID storage.TransactionID, r SubxactResolver) bo
 	if xid == currentXID {
 		return true
 	}
-	if r == nil {
+	if currentXID == storage.InvalidTransactionID {
 		return false
 	}
 	// Ancestor direction: currentXID is a subtransaction and xid is an XID at an
