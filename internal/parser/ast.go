@@ -400,6 +400,10 @@ const (
 	TriggerInsteadOf
 )
 
+// TriggerTransition is an entry of REFERENCING; Side is "old" or "new", or "row" for
+// the OLD ROW and NEW ROW that are refused.
+type TriggerTransition struct{ Side, Name string }
+
 // CreateTriggerStmt — `CREATE [CONSTRAINT] TRIGGER name
 //
 //	BEFORE|AFTER|INSTEAD OF {INSERT|UPDATE|DELETE[, ...]}
@@ -430,11 +434,12 @@ type CreateTriggerStmt struct {
 	// (an AFTER trigger's statement-level row sets). Empty when absent. PG stores
 	// these in pg_trigger.tgoldtable / tgnewtable and pg_get_triggerdef emits
 	// `REFERENCING OLD TABLE AS … NEW TABLE AS …` between the ON-table name and
-	// FOR EACH ROW. goopg records them for dump fidelity only (the transition
-	// tables are not materialised for trigger execution). DU-002 slice 328.
+	// FOR EACH ROW. DU-002 slice 328.
 	OldTransitionTable string
 	NewTransitionTable string
-	ForEachRow         bool // true = ROW, false = STATEMENT
+	// Transitions is the whole REFERENCING clause, for the checks of the executor.
+	Transitions []TriggerTransition
+	ForEachRow  bool // true = ROW, false = STATEMENT
 	// WhenExpr is the parsed `WHEN (condition)` qualification — a boolean
 	// expression evaluated before the trigger fires, typically comparing
 	// OLD.<col>/NEW.<col> values. nil when absent. PG stores it as a serialized

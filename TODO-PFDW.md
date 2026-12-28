@@ -159,6 +159,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [x] S-6 (done; transition tables are P14-17) Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
+- [x] S-6 (done) Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
   - [x] Compared with PostgreSQL as coordinator, 335 statements more (`fdwsharding/routing.sql`, design 16 §12): what is sent, batches, errors, moves, levels, defaults and prepared
     statements are the same; the hash is the same for 48 combinations of types
   - [x] `DETACH PARTITION ... CONCURRENTLY` ran inside a transaction block and beside a default partition and left no CHECK constraint; `FINALIZE` was ignored, and a plain DETACH completed
@@ -372,7 +373,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-12 (done) MERGE joined the target and the source with nested loops in the executor, one evaluation of ON for each pair: 8000 rows of the source and 20000 of the target took 32 s (PostgreSQL 65 ms), now 0.2 s. The planner makes the join of transform_MERGE_to_join and the executor streams it, as UPDATE and DELETE; RETURNING comes in the order of the join, EXPLAIN shows the plan, and partitions are pruned. Also new: the errors for an unreachable WHEN clause, for one name of target and source, for window functions in WHEN conditions and for merge_action() elsewhere. Tests: tables/merge_join.
 - [x] P17-167 (done) `UPDATE v ... FROM (SELECT DISTINCT ...) s WHERE s.a = v.x` and DELETE ... USING through a view of a foreign table failed with "missing FROM-clause entry": the conditions that are moved into subqueries did not know the view's names. Test: foreign/change_view_subquery.
 - [x] P17-168 (done) `TABLESAMPLE bernoulli (t.p)` in a LATERAL subquery or a sublink failed with "missing FROM-clause entry"; EXPLAIN printed the filter of a function scan with its prefix (`g.g`) and aliases of subqueries and functions without quotes. Test: tables/sample_parameters.
-- [ ] P17-166 MERGE, left by P16-12: EXPLAIN shows the name of a view for its table; EXPLAIN VERBOSE lists the columns of the source in another order and not for each node; row security policies are not applied to the actions (permissions: recorded only); triggers with transition tables are refused; `MERGE INTO t AS x (a)` is accepted; a source that names the target has the error without DETAIL.
+- [ ] P17-166 MERGE, left by P16-12: EXPLAIN shows the name of a view for its table; EXPLAIN VERBOSE lists the columns of the source in another order and not for each node; row security policies are not applied to the actions (permissions: recorded only); `MERGE INTO t AS x (a)` is accepted; a source that names the target has the error without DETAIL.
 - [x] P17-170 (done) UPDATE ... FROM and DELETE ... USING on a view of a local or partitioned table joined by nested loops in the executor. They are planned as for a table. Test: tables/view_changes_joined.
 - [ ] P17-169 A reference to an item of the same FROM list that is not visible: goopg says "missing FROM-clause entry", PostgreSQL "invalid reference to FROM-clause entry" with DETAIL ("There is an entry for table ..., but it cannot be referenced from this part of the query.", for columns "There is a column named ...") and the hint about LATERAL (errorMissingRTE, errorMissingColumn).
 - [x] P17-171 (done) `(q.s).d` and `(q.s).*` where s is the row of a table in a subquery that is pulled up: 42703 or 42P01. Tests: types/fields_of_row_columns, tables/merge_row_values.
@@ -715,6 +716,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-177 (done) replace(x, '', y) inserted y before each character; starts_with took the padding of a char(n) for part of the prefix in PL/pgSQL. Test: script types/replace_empty
 - [x] P18-178 (done) time -> timetz took the offset +00 instead of that of the session's time zone, and stored it; time < timetz compared without the cast. Test: script types/time_to_timetz
 - [x] P18-179 (done) PL/pgSQL expressions, step 0: a value is assigned with the cast that an INSERT plans, kept by its two types (get_cast_hashentry), and a variable holds the form of its type. `date[] := timestamp[]` and `RETURN` of numeric[] for int[] kept the elements, `time := interval '25:00'` gave 25:00:00, a bit field '011' was read as 11. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 2.1. Test: scripts types/plpgsql_assign_casts, types/plpgsql_typed_variables
+- [x] P18-200 (done; the commit 5b0121eee calls it P18-190) A parameter with the name of a column was taken instead of the column in RETURNING of INSERT and UPDATE, in ON CONFLICT DO UPDATE, everywhere in MERGE and in the changes of WITH, in FILTER and ORDER BY of aggregates and in DISTINCT ON: wrong values and wrong changes. PL/pgSQL gave no 42702 there, took the variable also under use_column, and under use_variable refused `ORDER BY n` and `GROUP BY n`. Tests: scripts types/parameter_names and types/parameter_names_statements. Open: which of several ambiguous names the 42702 message gives; `n[1]` of an integer variable `n` has another SQLSTATE; json_table and xmltable with COLUMNS.
+- [ ] P18-201 CREATE FUNCTION f(old int) … LANGUAGE sql AS 'UPDATE … RETURNING old' is accepted and the call fails; PostgreSQL takes `old` for the old row and refuses the CREATE (return type mismatch).
 - [ ] P18-180 PL/pgSQL expressions, step a: simple expressions are planned once with the variables as parameters, and the kept tree is evaluated. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 2.1 to 2.3
 - [ ] P18-181 PL/pgSQL expressions, step b: the other expressions run a kept plan; the casts of assignments are planned and kept. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 2.4 and 2.5
 - [ ] P18-182 PL/pgSQL expressions, step c: remove the interpreter's own rules about types (lowerPLpgSQLNode), after the speed is measured. Design: docs/design/postgres-fdw/20-plpgsql-expressions.md, 4
@@ -834,7 +837,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
 - [x] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
 - [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
-- [ ] P14-17 Transition tables for statement triggers (§9)
+- [x] P14-17 Transition tables for statement triggers (§9)
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
 - [ ] P16-14 Ordered inputs for DISTINCT and windows; pathkeys through views (§8)
 - [ ] P16-15 Memoize for any parameterised inner path; parameterised joins and subqueries (§8)
@@ -893,6 +896,13 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-31 Multiranges are plain text: the input is not checked or put in canonical form, and there are no constructors, operators, `range_agg` or `range_intersect_agg`
 - [ ] P16-59 (done: `SET (a, b) = row(x.*)` was refused, also in ON CONFLICT and PL/pgSQL; test tables/assign_row_star) `SET (a) = (5)` is accepted; a wider predicate infers a partial index; an ORDER BY key known from an equality is not removed
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied; the action is kept and printed (`pg_get_ruledef`, `pg_dump`) as the text of the statement, so it does not follow renamed objects and its literals are read under the settings of the reading session
+- [ ] P16-59 `ON CONFLICT ... DO UPDATE SET (a, b) = row(excluded.*)` is refused; a wider predicate infers a partial index; an ORDER BY key known from an equality is not removed
+- [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied; the action is kept and printed (`pg_get_ruledef`, `pg_dump`) as the text of the statement, so it does not follow renamed objects and its literals are read under the settings of the reading session. A statement on a table or view with a rule runs as if there were none, without an error: `ON INSERT TO v DO INSTEAD INSERT INTO w ...` fires the INSTEAD OF trigger of v, and the row of a table with such a rule goes into the table (triggers.sql, `european_city_view`)
+- [ ] P14-111 WHEN and `tgenabled` of AFTER triggers are looked at when the trigger fires, in PostgreSQL when the row is queued (TriggerEnabled in AfterTriggerSaveEvent): functions in WHEN run later, between the triggers
+- [ ] P14-112 `information_schema.triggers` is missing
+- [ ] P14-113 `suppress_redundant_updates_trigger` is missing; firing it raises an error
+- [ ] P16-88 CREATE TRIGGER: `UPDATE OR UPDATE OF a` is accepted (PostgreSQL: "duplicate trigger events specified"); `CREATE CONSTRAINT TRIGGER ... FROM table` is a syntax error
+- [ ] P16-89 PL/pgSQL: a whole row of a table whose name is a variable too (`SELECT n::text FROM n` with a variable n) reads the variable; PostgreSQL raises 42702 "column reference is ambiguous"
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
 - [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)

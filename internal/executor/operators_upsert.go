@@ -61,6 +61,8 @@ import (
 //     M0017-0003 inherits — non-arbiter indexes are populated via
 //     CREATE INDEX backfill.
 type upsertOp struct {
+	capture *transitionCapture
+
 	// awaited is the row that findInProgressConflictKey found.
 	awaited storage.ItemPointer
 
@@ -220,6 +222,14 @@ func (o *upsertOp) insertWithTriggers() error {
 		if err := fireBeforeStatementTriggers(o.ctx, tbl, "update", updCols); err != nil {
 			return err
 		}
+	}
+	events := []string{"insert"}
+	if doUpdate {
+		events = append(events, "update")
+	}
+	var err error
+	if o.capture, err = captureTransitions(o.ctx, tbl, events...); err != nil {
+		return err
 	}
 	if err := o.insertRows(); err != nil {
 		return err
@@ -489,6 +499,9 @@ func (o *upsertOp) insertRows() error {
 				conflictPtr = conflict.ptr
 				conflictRow = conflict.row
 			} else {
+				if err := o.capture.add(o.ctx, "insert", writeTbl, nil, insertedForLeaf); err != nil {
+					return err
+				}
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, specPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
 					return err
 				}
@@ -640,6 +653,9 @@ func (o *upsertOp) insertRows() error {
 							}
 							continue
 						}
+						if err := o.capture.add(o.ctx, "insert", writeTbl, nil, insertedForLeaf); err != nil {
+							return err
+						}
 						if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, retryPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
 							return err
 						}
@@ -740,6 +756,9 @@ func (o *upsertOp) insertRows() error {
 				fk := fkCheckOf(o.ctx, o.plan.Table, writeTbl, o.retTID, evalConflictRow, updated, o.plan.Table.ForeignKeys)
 				if m.referenced(o.ctx) {
 					fk = fk.withAction(writeTbl, conflictRow, updatedForLeaf)
+				}
+				if err := o.capture.add(o.ctx, "update", writeTbl, conflictRow, updatedForLeaf); err != nil {
+					return err
 				}
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns(), fk); err != nil {
 					return err

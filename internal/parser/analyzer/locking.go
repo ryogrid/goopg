@@ -172,6 +172,8 @@ func lockedKind(name string, from []parser.FromExpr, ctx *scope) (kind string, o
 				kind = "a function"
 			case rv.Subquery == nil && rv.Schema == "" && ctx.cte(rv.Name) != nil:
 				kind = "a WITH query"
+			case rv.Subquery == nil && rv.Schema == "" && namedStore(ctx.cat, rv.Name) != nil:
+				kind = "a named tuplestore"
 			}
 			return true
 		}

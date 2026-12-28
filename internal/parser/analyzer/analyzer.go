@@ -167,6 +167,26 @@ func outerScopeSlot(cat catalog.Catalog) *any {
 	return nil
 }
 
+// NamedStores is implemented by the planner's per-statement catalog: the transition
+// tables that a statement of a trigger function sees, which its WITH queries hide.
+type NamedStores interface {
+	NamedStore(name string) *catalog.Table
+}
+
+func namedStore(cat catalog.Catalog, name string) *catalog.Table {
+	for i := 0; cat != nil && i < 16; i++ {
+		if c, ok := cat.(NamedStores); ok {
+			return c.NamedStore(name)
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil
+		}
+		cat = u.Unwrap()
+	}
+	return nil
+}
+
 // outerScopeOf is the lexical-scope parent cat's statement set for the next
 // Analyze call, or nil.
 func outerScopeOf(cat catalog.Catalog) *scope {
@@ -314,7 +334,7 @@ func analyzeSelectWithParent(s *parser.SelectStmt, cat catalog.Catalog, parent *
 // analyzeSelectStmt is analyzeSelectWithParent plus the statement-root
 // flag, which only analyzeSelect (the top-level entry) can set. See
 // M0125-0051 / docs/design/0125-0051-data-modifying-cte-top-level-only.md.
-func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope, stmtRoot bool) error {
+func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope, stmtRoot bool) (err error) {
 	// A grouping node has no target list, FROM or WHERE of its own — it stands
 	// for the parenthesised operand `( SetOpOperand )` and holds only what was
 	// written after the ')'. Analyze the operand; the trailing sort/limit is
@@ -427,6 +447,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		ctx.rels = []scopeRel{{table: tbl, alias: "*VALUES*"}}
 	}
 
+	if columnParams(cat) != nil {
+		defer func() { nameSelect(s, ctx, err != nil) }()
+	}
 	if err := ResolveNamedWindows(s); err != nil {
 		return err
 	}
@@ -2338,6 +2361,11 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 			err = errorMissingColumn(x, ctx)
 		}
 		if err != nil {
+			if ae, is := err.(*AnalyzeError); is && ae.Code == "42702" {
+				if p := columnParams(ctx.cat); p != nil {
+					p.Ambiguous(x)
+				}
+			}
 			return catalog.Type{}, err
 		}
 		if ok {
@@ -2775,7 +2803,11 @@ func compositeFuncColumns(funcName string) []catalog.Column {
 // CTE — Stage A scope explicitly forbids data-modifying CTE chains.
 func resolveTable(ctx *scope, rv parser.RangeVar) (*catalog.Table, error) {
 	if rv.Subquery == nil && rv.Schema == "" && rv.Name != "" {
-		if tbl := ctx.cte(rv.Name); tbl != nil {
+		tbl := ctx.cte(rv.Name)
+		if tbl == nil {
+			tbl = namedStore(ctx.cat, rv.Name)
+		}
+		if tbl != nil {
 			// The scopeRel carries the alias of the FROM reference.
 			cp := *tbl
 			return &cp, nil
@@ -2876,6 +2908,14 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 			// the outer query knows the name exists. IsDMLCTE lets
 			// resolveColumnRefTypeAt accept any column ref on this
 			// table without strict validation.
+			if columnParams(ctx.cat) != nil { // it has to know which names are columns
+				cols := nameChange(cte.DMLBody, ctx, false)
+				for i, alias := range cte.Columns[:min(len(cte.Columns), len(cols))] {
+					cols[i].Name = alias
+				}
+				ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, Columns: cols}
+				continue
+			}
 			if err := analyzeChangeSources(cte.DMLBody, ctx); err != nil {
 				return err
 			}

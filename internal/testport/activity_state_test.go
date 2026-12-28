@@ -63,10 +63,20 @@ func TestPort_ActivityState(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { _, err := observed.ExecContext(ctx, query, args...); done <- err }()
 		expect(query, "active")
-		if _, err := db.ExecContext(ctx, "select pg_cancel_backend($1)", pid); err != nil {
-			t.Fatal(err)
+		// The state is active from Parse on. A cancel that comes before the next
+		// message is read is lost, in PostgreSQL too, so it is repeated.
+		var err error
+		for ended := false; !ended; {
+			if _, err := db.ExecContext(ctx, "select pg_cancel_backend($1)", pid); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err = <-done:
+				ended = true
+			case <-time.After(time.Second):
+			}
 		}
-		if err, ok := (<-done).(*pq.Error); !ok || err.Code != "57014" {
+		if e, ok := err.(*pq.Error); !ok || e.Code != "57014" {
 			t.Errorf("%s: %v", query, err)
 		}
 		expect(query, "idle")

@@ -585,7 +585,6 @@ adds up over the shards.
 What differs:
 
 - **The end of an INSERT in a WITH query.** goopg closes it, with its DEALLOCATE, when it has run; PostgreSQL at the end of the whole statement.
-- **Transition tables** of statement triggers are not there (P14-17).
 
 DETACH PARTITION ... CONCURRENTLY is refused in a transaction block and beside a default partition. A partition by LIST or RANGE gets a CHECK constraint that says what its bound said, unless its constraints imply that already
 (`DetachAddConstraintIfNeeded`). The other way round, ATTACH scans no table whose constraints imply the bound, and a new partition does not scan the default partition if the constraints of that one exclude the rows. The proof is

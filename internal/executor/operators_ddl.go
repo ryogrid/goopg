@@ -94,7 +94,20 @@ func (o *ddlOp) planCatalog() catalog.Catalog {
 // ctxPlanCatalog returns the search-path-aware catalog from a Context.
 // Used throughout the executor for all planner.Plan calls. M0097-0022.
 func ctxPlanCatalog(ctx *Context) catalog.Catalog {
-	return optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx)
+	cat := optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx)
+	sp, ok := cat.(*catalog.SearchPathCatalog)
+	if len(ctx.namedStores) == 0 && (!ok || len(sp.Named) == 0) {
+		return cat
+	}
+	if ok {
+		cp := *sp
+		sp = &cp
+	} else {
+		sp = catalog.WithSearchPath(cat, nil)
+		sp.DBOid = ctx.CurrentDatabaseOid
+	}
+	sp.Named = ctx.namedStores
+	return sp
 }
 
 func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
@@ -372,6 +385,13 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 		return nil, EOF
 	}
 	o.done = true
+	switch o.plan.Stmt.(type) {
+	case *parser.CreateTableStmt, *parser.CreateMatViewStmt:
+	default:
+		// Only the query of a CREATE TABLE AS sees transition tables.
+		defer func(was []catalog.NamedStore) { o.ctx.namedStores = was }(o.ctx.namedStores)
+		o.ctx.namedStores = nil
+	}
 	if !commitsMidway(o.plan.Stmt) {
 		done := recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))
 		defer func() {
@@ -20454,8 +20474,16 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// non-default database with a bogus 42P01 even though the table
 	// genuinely existed (same shape as the ctxPlanCatalog gap M0122-0007
 	// slice 4d-ii-part-2b item 3 fixed for CREATE VIEW's FROM clause).
-	if err := analyzer.Analyze(s.Query, o.planCatalog()); err != nil {
+	cat := o.planCatalog()
+	var store string
+	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
+		sp.NamedRead = func(name string) { store = cmp.Or(store, name) }
+	}
+	if err := analyzer.Analyze(s.Query, cat); err != nil {
 		return ctasError(err, "42P01", s.Pos())
+	}
+	if store != "" {
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf("transition table \"%s\" cannot be referenced in a persistent object", store)}
 	}
 	// Only for the columns; the view is filled as REFRESH does it.
 	columns, err := optimizer.PlanSchemaOnly(s.Query, o.planCatalog())
