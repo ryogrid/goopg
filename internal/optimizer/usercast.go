@@ -90,9 +90,10 @@ func sameTypeCast(cat catalog.Catalog, x *CastExpr) bool {
 	if cat == nil || x.Typmod != encodeTypmod(x.TargetType, exprType(x.Operand).Args) {
 		return false
 	}
-	switch x.Operand.(type) {
-	case *ColumnRef, *OuterColumnRef, *FuncCall, *BinaryOp:
-	default:
+	_, column := x.Operand.(*ColumnRef)
+	_, outer := x.Operand.(*OuterColumnRef)
+	_, call := x.Operand.(*FuncCall)
+	if _, op := x.Operand.(*BinaryOp); !column && !outer && !call && !op {
 		return false
 	}
 	c := parsefunc.NewCatalog(cat)

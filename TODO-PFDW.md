@@ -791,6 +791,9 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-202 An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
 - [ ] P17-207 Plans over partitioned foreign tables that differ from PostgreSQL, rows are right: `ORDER BY` over `UNION ALL` is a Sort over an Append, PostgreSQL merges the sorted partitions (Merge Append with ORDER BY sent to the servers); `UNION ... ORDER BY` hashes and sorts, PostgreSQL has Unique over such a Merge Append
 - [ ] P17-208 Plans and texts only: no Parallel Append over partial groupings of the partitions; a partial scan has no cost of the scan/join target (`Parallel Seq Scan` 2524 instead of 2530 for `group by cust + 1 - 1`); the width of a scan with expressions in its target is that of the whole row; a sort key that is computed a second time by the members is shown twice in their Output
+- [ ] P17-204 Wrong rows are accepted: a unique index `on t (f(a)) nulls not distinct` over an expression does not refuse a second row for which f returns NULL (resolveNNDKeyColsFromRow knows columns only)
+- [ ] P17-205 `exclude using btree (f(a) with =)`, an expression in an exclusion constraint, is a syntax error
+- [ ] P17-206 Catalogs: pg_index.indcollation is 0 for a column without a COLLATE clause, and indclass for an expression key; pg_statistic_ext.stxkeys is empty; `to_json(indkey)` gives a string instead of an array
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
   Now used for WHERE, except an index on a function of a user: `pgIndexExprKey` types the key without a catalog, does not find the
   function, and leaves the index in the old key format, for which newExprKeyView makes no path. PostgreSQL uses it

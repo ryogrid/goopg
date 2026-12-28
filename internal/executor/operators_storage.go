@@ -5633,7 +5633,13 @@ func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols
 	if tree == nil || err != nil {
 		return nil, err
 	}
-	key, err := ctx.indexEntryKey(idx, cols, row, ptr)
+	var known *[]Datum
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) != nil {
+		if k, ok := takeExpr(ctx, row, idx); ok {
+			known = &k.vals
+		}
+	}
+	key, err := ctx.indexRowKey(idx, cols, row, ptr, catalog.NullKeyedIndexEntries(), known)
 	if err != nil {
 		return nil, indexRowError(err, idx, ptr, 0)
 	}
@@ -6120,12 +6126,17 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	if err != nil {
 		return nil
 	}
-	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
+	var key []byte
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) != nil {
+		var vals []Datum
+		if key, err = ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, false, &vals); err == nil {
+			keepExprValues(ctx, row, idx, vals)
+		}
+	} else if key, err = uniqueProbeKey(ctx, tbl, idx, cols, row); err == nil && indexHasExprKey(idx) {
+		keepExprKey(ctx, row, idx, key)
+	}
 	if err != nil {
 		return nil // it fails again, and with the row, when the entry is made
-	}
-	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) == nil {
-		keepExprKey(ctx, row, idx, key)
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.

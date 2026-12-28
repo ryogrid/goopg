@@ -127,7 +127,16 @@ func indexHasExprKey(idx *catalog.Index) bool {
 // and keepNull is off — the projection's "no entry" answer. An error raised
 // by a key expression is returned, as FormIndexDatum's ereport aborts the
 // INSERT/UPDATE in PG; swallowing it would leave the row out of the index.
-func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalog.Column, row Row, keepNull bool) ([]*catalog.Column, []Datum, bool, error) {
+//
+// known, if it is not nil, has the values of the expressions by their number, or
+// gets them if it is empty: FormIndexDatum runs once for the unique check and the
+// entry.
+func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalog.Column, row Row, keepNull bool, known *[]Datum) ([]*catalog.Column, []Datum, bool, error) {
+	have := known != nil && len(*known) == len(idx.Columns)
+	if known != nil && !have {
+		*known = make([]Datum, len(idx.Columns))
+	}
+	noEntry := false // but the other expressions are evaluated
 	keyCols := make([]*catalog.Column, 0, len(idx.Columns))
 	vals := make([]Datum, 0, len(idx.Columns))
 	for i, name := range idx.Columns {
@@ -135,7 +144,8 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 			one := &catalog.Index{Columns: []string{name}}
 			kc, kv, ok := indexRowKeyValuesOpt(one, cols, row, keepNull, ctx.Catalog)
 			if !ok || len(kc) != 1 {
-				return nil, nil, false, nil
+				noEntry = true
+				continue
 			}
 			keyCols = append(keyCols, kc[0])
 			vals = append(vals, kv[0])
@@ -145,15 +155,24 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 		if !ok {
 			return nil, nil, false, nil
 		}
-		v, err := evalExpr(e, row, ctx)
-		if err != nil {
-			return nil, nil, false, err
+		var v Datum
+		if have {
+			v = (*known)[i]
+		} else {
+			var err error
+			if v, err = evalExpr(e, row, ctx); err != nil {
+				return nil, nil, false, err
+			}
+			if known != nil {
+				(*known)[i] = v
+			}
 		}
-		if v.IsNull() && !keepNull {
-			return nil, nil, false, nil
-		}
+		noEntry = noEntry || v.IsNull() && !keepNull
 		keyCols = append(keyCols, col)
 		vals = append(vals, v)
+	}
+	if noEntry {
+		return nil, nil, false, nil
 	}
 	return keyCols, vals, true, nil
 }
@@ -175,7 +194,10 @@ func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullT
 	if !ok {
 		return name, nullText
 	}
-	v, err := evalExpr(e, row, ctx)
+	v, known := checkedExprValue(ctx, row, idx, k)
+	if !known {
+		v, err = evalExpr(e, row, ctx)
+	}
 	if err != nil || v.IsNull() {
 		return name, nullText
 	}

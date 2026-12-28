@@ -161,23 +161,45 @@ type exprKey struct {
 	idxOID uint32
 	row    *Datum
 	key    []byte
+	vals   []Datum // in the tuple format: those of the expressions
 }
 
 func keepExprKey(ctx *Context, row Row, idx *catalog.Index, key []byte) {
 	if len(row) > 0 {
-		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], key})
+		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], key, nil})
+	}
+}
+
+func keepExprValues(ctx *Context, row Row, idx *catalog.Index, vals []Datum) {
+	if len(row) > 0 {
+		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], nil, vals})
 	}
 }
 
 // takeExprKey returns and forgets the key of row in idx.
 func takeExprKey(ctx *Context, row Row, idx *catalog.Index) ([]byte, bool) {
+	k, ok := takeExpr(ctx, row, idx)
+	return k.key, ok
+}
+
+func takeExpr(ctx *Context, row Row, idx *catalog.Index) (exprKey, bool) {
 	for i, k := range ctx.exprKeys {
 		if k.idxOID == idx.OID && len(row) > 0 && k.row == &row[0] {
 			ctx.exprKeys = append(ctx.exprKeys[:i], ctx.exprKeys[i+1:]...)
-			return k.key, true
+			return k, true
 		}
 	}
-	return nil, false
+	return exprKey{}, false
+}
+
+// checkedExprValue is the value of expression key i of row that its check had.
+func checkedExprValue(ctx *Context, row Row, idx *catalog.Index, i int) (Datum, bool) {
+	for _, k := range ctx.exprKeys {
+		if k.idxOID == idx.OID && len(row) > 0 && k.row == &row[0] && i < len(k.vals) {
+			return k.vals[i], true
+		}
+	}
+	return Datum{}, false
 }
 
 // insertUnique runs insert, which files an entry in a unique index, in one step
