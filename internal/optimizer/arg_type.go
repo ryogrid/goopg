@@ -100,7 +100,7 @@ func (a argTyper) expr(e Expr) uint32 {
 		}
 	case *ArraySubqueryExpr:
 		d := x.Plan.Output()[0].Domain
-		if d.Type != 0 && d.Elem == 0 && !x.Plan.Output()[0].Type.IsArray {
+		if d.Type != 0 && d.Elem == 0 {
 			return a.c.Type(d.Type).Array
 		}
 		return d.Type
@@ -212,8 +212,8 @@ func (a argTyper) call(x *FuncCall) uint32 {
 	case "coalesce", "greatest", "least":
 		return a.common(x.Args)
 	case "nullif":
-		if len(x.Args) == 2 {
-			return a.typeOf(x.Args[0])
+		if len(x.Args) == 2 { // the operator takes the base type of a domain
+			return a.c.GetBaseType(a.typeOf(x.Args[0]))
 		}
 	case "current_date": // SQLValueFunction
 		return catalog.OIDDate

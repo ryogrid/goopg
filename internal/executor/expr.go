@@ -10801,11 +10801,11 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *C
 	var elems []string
 	var nulls []bool
 	// Arrays become the sub-arrays of the result (accumArrayResultArr).
-	elem := catalog.Type{}
-	if out := x.Plan.Output(); len(out) > 0 {
-		elem = out[0].Type
+	// A domain over an array type is an element like any other.
+	ofArrays := false
+	if out := x.Plan.Output(); len(out) > 0 && (out[0].Domain.Type == 0 || out[0].Domain.Elem != 0) {
+		ofArrays = out[0].Type.IsArray || strings.HasSuffix(out[0].Type.Name, "[]")
 	}
-	ofArrays := elem.IsArray || strings.HasSuffix(elem.Name, "[]")
 	var dims []int
 	for {
 		slot, err := op.Next()

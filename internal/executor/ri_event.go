@@ -565,6 +565,11 @@ func (r *fkReference) setChildren(ctx *Context) error {
 
 // changeChildren calls change for the rows that refer to the old key.
 func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[string]bool, change func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error)) error {
+	if len(r.child.Rules) > 0 {
+		if err := optimizer.RefuseActionRules(r.child, ctxPlanCatalog(ctx), event); err != nil {
+			return planErrorAsExec(err)
+		}
+	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}

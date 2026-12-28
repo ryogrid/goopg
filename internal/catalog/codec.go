@@ -685,6 +685,7 @@ type PGAttributeRow struct {
 	// PG-physical decoder; the legacy encoder/decoder does not carry it.
 	// M0119-0010.
 	AttTypMod int32
+	AttNDims  int16 // attndims, likewise
 	// AttHasMissing is atthasmissing, decoded by the PG-physical decoder only.
 	AttHasMissing bool
 	AttHasDef     bool // atthasdef, likewise
@@ -1075,6 +1076,7 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 		AttIdentity:  data[pgAttributeOffIdentity],
 		AttGenerated: data[pgAttributeOffGenerated],
 		AttTypMod:    int32(binary.LittleEndian.Uint32(data[pgAttributeOffTypMod : pgAttributeOffTypMod+4])),
+		AttNDims:     int16(binary.LittleEndian.Uint16(data[pgAttributeOffTypMod+4:])),
 		AttCollation: binary.LittleEndian.Uint32(data[pgAttributeOffCollation : pgAttributeOffCollation+4]),
 	}
 	if !r.AttIsDropped && r.AttTypID == 0 {

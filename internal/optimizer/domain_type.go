@@ -132,3 +132,12 @@ func stampDomains(n Node, domains []catalog.DomainOIDs) {
 		}
 	}
 }
+
+// WireOverride is WireTypeOID; a column that is of an array of a domain is reported so,
+// while a domain is replaced by its base type (SendRowDescriptionMessage).
+func (c SchemaColumn) WireOverride() uint32 {
+	if c.WireTypeOID == 0 && c.Domain.Elem != 0 {
+		return c.Domain.Type
+	}
+	return c.WireTypeOID
+}
