@@ -941,6 +941,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-228 (done) Data race: a reload wrote checkpoint_timeout, max_wal_size and checkpoint_completion_target while the checkpointer read them
 - [x] P17-230 (done) Data race: CREATE TEMP TABLE, VIEW and SEQUENCE wrote the owner, a string, into a relation that is registered already, while the end of another session compared it: a length without its address stops the server
 - [x] P17-204 (done) Wrong rows were accepted: a unique index with NULLS NOT DISTINCT over an expression did not refuse a second NULL; one with a predicate refused rows because of rows that are not in it. The check asks the index now. Tests: tables/nulls_not_distinct_keys, TestPort_UniqueUnderConcurrency
+- [x] P17-273 (done; came with P14-26, 30e6c4187) A foreign key was violated without an error when another session moved the referenced row to another partition at the same time: the old row had no HEAP_KEYS_UPDATED, so that FOR KEY SHARE and the check of the key did not wait. PostgreSQL's heap_delete sets it. Test TestPort_LocksOfMovedRows (91 cases against PostgreSQL); the isolation spec partition-key-update-1, which showed it as SKIP, must pass now
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)

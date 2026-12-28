@@ -1115,7 +1115,7 @@ func TestPort_IsolationPartitionKeyUpdate1(t *testing.T) {
 	c := newCluster(t, "iso_part_ku1")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-1.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-1.spec")
 }
 
 // TestPort_IsolationPartitionKeyUpdate2 exercises the partition-key-update-2 spec.
