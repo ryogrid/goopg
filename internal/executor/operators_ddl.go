@@ -3715,6 +3715,17 @@ func (o *ddlOp) touchHeapMainForkFile(tbl *catalog.Table) error {
 	return o.ctx.Pool.CreateFile(o.ctx.Catalog.RelFileNode(tbl))
 }
 
+// markTemp makes a new relation a temporary one of the session. Other sessions
+// can find it already.
+func (o *ddlOp) markTemp(tbl *catalog.Table) {
+	owner := sessionTempOwner(o.ctx)
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		im.SetTempOwner(tbl, owner)
+		return
+	}
+	tbl.Temp, tbl.TempOwner = true, owner
+}
+
 func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if s.ForeignServer == "" {
 		if err := checkNoForeignOptions(s); err != nil {
@@ -5490,10 +5501,11 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		return err
 	}
 	tbl.OfTypeOID = ofTypeOID // typed table `OF type` → pg_class.reloftype (DU-002 slice 374)
-	tbl.Temp = s.Temporary
+	if s.Temporary {
+		o.markTemp(tbl)
+	}
 	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
-		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
 		// Lazily establish the session's per-backend temp namespace
 		// (pg_temp_<id>) so the relation renders in it and
@@ -6594,10 +6606,11 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err := o.createHeapInitFork(tbl); err != nil {
 		return err
 	}
-	tbl.Temp = s.Temporary
+	if s.Temporary {
+		o.markTemp(tbl)
+	}
 	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
-		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
 		if tbl.TempOwner != "" {
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -6812,10 +6825,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if err := o.createHeapInitFork(tbl); err != nil {
 		return err
 	}
-	tbl.Temp = s.Temporary
+	if s.Temporary {
+		o.markTemp(tbl)
+	}
 	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
-		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
 		if tbl.TempOwner != "" {
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -7577,8 +7591,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		// aggregates.sql's `drop table t1 cascade` dropped them (M0148-0001h
 		// cause 4).
 		if viewIsTemp {
-			vt.Temp = true
-			vt.TempOwner = sessionTempOwner(o.ctx)
+			o.markTemp(vt)
 		}
 		// A `WITH [CASCADED|LOCAL] CHECK OPTION` clause surfaces as the
 		// `check_option=<mode>` pg_class.reloption; pg_dump re-emits it as the
@@ -20067,8 +20080,7 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		// M0146-0039: a TEMP sequence's row carries relpersistence 't' so a
 		// restart does not bring it back as a permanent sequence.
 		if temp {
-			seqTbl.Temp = true
-			seqTbl.TempOwner = sessionTempOwner(o.ctx)
+			o.markTemp(seqTbl)
 		}
 		if unlogged {
 			seqTbl.Unlogged = true
@@ -20454,7 +20466,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	tbl.IsPopulated = !s.WithNoData
 	tbl.Owner = o.currentDDLOwnerOID()
 	if temp {
-		tbl.Temp, tbl.TempOwner = true, sessionTempOwner(o.ctx)
+		o.markTemp(tbl)
 		o.adoptTempStorage(tbl)
 	}
 	// Store the SELECT AST as the view query (for REFRESH).

@@ -332,11 +332,11 @@ func TestCheckpointerCheckPointSegments(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cp := &Checkpointer{cfg: CheckpointerConfig{
+			cp := NewCheckpointer(nil, nil, CheckpointerConfig{
 				MaxWALBytes:      tc.maxWAL,
 				SegmentSize:      tc.segSize,
 				CompletionTarget: tc.target,
-			}}
+			})
 			if got := cp.checkpointSegments(); got != tc.wantSegs {
 				t.Errorf("checkpointSegments = %d; want %d", got, tc.wantSegs)
 			}
@@ -359,11 +359,11 @@ func TestCheckpointerVolumeTriggerThreshold(t *testing.T) {
 	// max_wal_size = 4 segments, completion target 0 -> CheckPointSegments
 	// = 4 -> fire once segment 3 is finished, i.e. the position is 4
 	// segments past the anchor's segment (M0149-0078k: 3 fired early).
-	cp := &Checkpointer{cfg: CheckpointerConfig{
+	cp := NewCheckpointer(nil, nil, CheckpointerConfig{
 		MaxWALBytes:      4 * seg,
 		SegmentSize:      seg,
 		CompletionTarget: 0,
-	}}
+	})
 
 	// No checkpoint yet: the anchor is where Run observed the writer.
 	// Segment 2 finished -> no fire; segment 3 finished -> fire.
@@ -406,7 +406,7 @@ func TestCheckpointerVolumeTriggerThreshold(t *testing.T) {
 // TestCheckpointerVolumeTriggerDisabled pins that max_wal_size = 0 never
 // fires, independent of the writer position.
 func TestCheckpointerVolumeTriggerDisabled(t *testing.T) {
-	cp := &Checkpointer{cfg: CheckpointerConfig{SegmentSize: 4096}}
+	cp := NewCheckpointer(nil, nil, CheckpointerConfig{SegmentSize: 4096})
 	if cp.volumeTriggerFires(stubReporter{lsn: 1 << 40}) {
 		t.Error("fired with MaxWALBytes = 0")
 	}
@@ -421,7 +421,7 @@ func TestCheckpointerVolumeTriggerDisabled(t *testing.T) {
 // the anchor where it was. Outside recovery the source is ignored.
 func TestCheckpointerVolumeTriggerRecoveryMeasuresReplay(t *testing.T) {
 	const seg = 4096
-	cp := &Checkpointer{cfg: CheckpointerConfig{MaxWALBytes: 4 * seg, SegmentSize: seg}}
+	cp := NewCheckpointer(nil, nil, CheckpointerConfig{MaxWALBytes: 4 * seg, SegmentSize: seg})
 	cp.volumeAnchor.Store(10 * seg)
 	replay := uint64(10*seg + 100)
 	cp.SetReplayPositionSource(func() uint64 { return replay })
