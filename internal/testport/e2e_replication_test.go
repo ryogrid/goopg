@@ -498,7 +498,7 @@ func TestE2E_LogicalReplication(t *testing.T) {
 			if err != nil {
 				continue
 			}
-			if !transam.TupleVisible(tup.Header, subSnap, tx.XID, storage.InvalidCommandId, nil, nil) {
+			if !transam.TupleVisibleSubxact(tup.Header, subSnap, tx.XID, transam.NoSubxacts{}, storage.InvalidCommandId, nil, nil) {
 				continue
 			}
 			row, _ := executor.DecodeRow(pubCols, tup.Data)

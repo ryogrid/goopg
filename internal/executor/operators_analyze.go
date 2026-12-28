@@ -1037,7 +1037,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 				curcid = dsCtx.CmdID
 				combo = dsCtx.comboStore()
 			}
-			if !transam.TupleVisible(t.Header, snap, ownXID, curcid, combo, mxs) {
+			if !transam.TupleVisibleSubxact(t.Header, snap, ownXID, mgr, curcid, combo, mxs) {
 				if t.Header.Xmin == ownXID || !mgr.IsXIDActive(t.Header.Xmin) {
 					deadrows++
 				}
