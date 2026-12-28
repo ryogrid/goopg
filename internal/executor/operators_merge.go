@@ -742,12 +742,6 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src, joined Row
 	if uerr := checkUniqueIndexesForInsert(o.ctx, insertTbl, insertTbl.Columns, row, o.plan.Pos()); uerr != nil {
 		return uerr
 	}
-	if o.plan.ViewCheckQual != nil {
-		parentRow := remapRowForPartition(insertTbl.Columns, tbl.Columns, row)
-		if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, parentRow); err != nil {
-			return withFailingRow(o.ctx, err, tbl.Columns, parentRow)
-		}
-	}
 	ptr, werr := writeHeapRowReturning(o.ctx, insertRel, insertTbl.Columns, row)
 	if werr != nil {
 		return werr
@@ -757,6 +751,12 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src, joined Row
 	}
 	if err := maintainUniqueIndexesForInsert(o.ctx, insertTbl, insertTbl.Columns, row, ptr); err != nil {
 		return err
+	}
+	if o.plan.ViewCheckQual != nil {
+		parentRow := remapRowForPartition(insertTbl.Columns, tbl.Columns, row)
+		if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, parentRow); err != nil {
+			return withFailingRow(o.ctx, err, tbl.Columns, parentRow)
+		}
 	}
 	// AFTER INSERT triggers, queued to the end of the query (M0146-0076).
 	parentRow, err := rowOfParent(o.ctx, tbl, insertTbl.Columns, row)

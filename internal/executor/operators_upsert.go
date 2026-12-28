@@ -89,11 +89,7 @@ type upsertOp struct {
 	// open tree.  Keyed by leaf table OID.  M0100-0005t.
 	leafTrees map[uint32]*nbtree.BTree
 	members   map[uint32]*dmlMember // the tables whose rows were updated
-	// arbiterProbe is the arbiter check the current row passed, until its entry
-	// is inserted (unique_insert.go); writeTbl is the table the row goes to.
-	// M0149-0124.
-	arbiterProbe uniqueProbe
-	updateProbe  *uniqueProbe // the updated row's passed arbiter check
+	updateProbe *uniqueProbe // the arbiter check of the row that is written
 	immediateTbl *catalog.Table // passed checkArbitersImmediate
 	writeTbl     *catalog.Table
 	// specIndexKeys caches the non-arbiter index keys computed during the
@@ -625,7 +621,6 @@ func (o *upsertOp) insertRows() error {
 							o.ctx.Snap = snap.Clone()
 						}
 					}
-					o.beginArbiterProbe(arbiterKey)
 					conflictPtr, conflictRow, conflicted, err = o.probeArbiterByKey(rel, cols, arbiterKey)
 					if err != nil {
 						return err
@@ -888,22 +883,16 @@ var errConflictRowChanged = errors.New("conflicting row changed")
 // ExecUpdate leaves it alone.
 var errConflictRowDone = errors.New("conflicting row updated by this command")
 
-// insertArbiterEntry files the row's entry in the arbiter index under the
-// key's stripe lock and reports whether another entry for the key may have been
-// inserted since the probe. Only then can the row conflict, and the caller
-// searches the index again once the row's other entries are in, as PG checks
-// a speculative insertion after ExecInsertIndexTuples.
-func (o *upsertOp) insertArbiterEntry(entryKey []byte, ptr storage.ItemPointer) (raced bool, err error) {
-	st := o.arbiterProbe.stripe
-	if st == nil {
-		return true, o.insertArbiterKey(entryKey, ptr)
+// insertArbiterEntry files the row's entry in the arbiter index and reports whether
+// another row has the key now (UNIQUE_CHECK_PARTIAL). The caller searches the index
+// again then, once the row's other entries are in, as PG checks a speculative
+// insertion after ExecInsertIndexTuples.
+func (o *upsertOp) insertArbiterEntry(rel storage.RelFileNode, entryKey []byte, ptr storage.ItemPointer) (raced bool, err error) {
+	if o.arbiterTree == nil {
+		return false, nil
 	}
-	st.mu.Lock()
-	raced = st.gen.Load() != o.arbiterProbe.gen
-	err = o.insertArbiterKey(entryKey, ptr)
-	st.gen.Add(1)
-	st.mu.Unlock()
-	return raced, err
+	raced, err = o.arbiterTree.InsertUnique(entryKey, ptr, &uniqueKeyCheck{ctx: o.ctx, rel: rel}, nbtree.UniquePartial)
+	return raced, indexInsertError(err, o.plan.OnConflict.ArbiterIndex, ptr)
 }
 
 // resolveLeafArbiter finds the leaf-partition index whose column list
@@ -1083,17 +1072,8 @@ func (o *upsertOp) findInProgressConflict(rel storage.RelFileNode, inserted Row)
 	if err != nil || key == nil {
 		return 0, false, false, nil
 	}
-	o.beginArbiterProbe(key)
 	xid, isInsert, ok := o.findInProgressConflictKey(rel, key)
 	return xid, isInsert, ok, key
-}
-
-// beginArbiterProbe notes the counter of the arbiter key's stripe before the
-// arbiter index is searched.
-func (o *upsertOp) beginArbiterProbe(key []byte) {
-	if idx := o.arbiterIndexOn(o.writeTbl); idx != nil && key != nil {
-		o.arbiterProbe = beginUniqueProbe(o.ctx, idx, o.writeTbl.Columns, key)
-	}
 }
 
 func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte) (xid storage.TransactionID, isInFlightInsert bool, found bool) {
@@ -1221,7 +1201,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// whatever else it violates.
 		ok, err := partialIndexAdmits(o.ctx, excl, tbl, cols, insertedLeaf)
 		if ok && err == nil {
-			err = checkUniqueIndex(o.ctx, tbl, excl, cols, insertedLeaf, rel, o.plan.Pos())
+			err = checkUniqueIndex(o.ctx, tbl, excl, cols, insertedLeaf, rel, o.plan.Pos(), true)
 		}
 		if skipsRow(err) {
 			return none, &upsertConflict{otherIndex: true}, nil
@@ -1230,7 +1210,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 			return none, nil, err
 		}
 	}
-	if uerr := checkUniqueIndexesForInsertExcept(o.ctx, tbl, cols, insertedLeaf, o.plan.Pos(), except); uerr != nil {
+	if uerr := checkUniqueIndexesForInsertExcept(o.ctx, tbl, cols, insertedLeaf, o.plan.Pos(), except, true); uerr != nil {
 		if skipsRow(uerr) {
 			return none, &upsertConflict{otherIndex: true}, nil
 		}
@@ -1260,7 +1240,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 			}
 			entryKey = k
 		}
-		if raced, err = o.insertArbiterEntry(entryKey, ptr); err != nil {
+		if raced, err = o.insertArbiterEntry(rel, entryKey, ptr); err != nil {
 			return none, nil, err
 		}
 		// Register the speculative insertion token now that the unique index
@@ -1280,7 +1260,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 			return none, nil, err
 		}
 		o.updateProbe = takeUniqueProbe(o.ctx, insertedLeaf, o.arbiterIndexOn(tbl))
-		err = o.maintainArbiter(k, ptr)
+		err = o.maintainArbiter(k, ptr, insertedLeaf)
 		o.updateProbe = nil
 		if err != nil {
 			return none, nil, err
@@ -1457,7 +1437,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	}
 	// Unique indexes whose key changed (the arbiter included) are probed
 	// for the new version; unchanged ones are skipped.
-	if uerr := checkUniqueIndexesForUpdate(o.ctx, tbl, cols, oldRow, updatedLeaf, false, o.plan.Pos()); uerr != nil {
+	if uerr := checkUniqueIndexesForUpdate(o.ctx, tbl, cols, oldRow, updatedLeaf, false, o.plan.Pos(), false); uerr != nil {
 		return uerr
 	}
 	newPtr, err := writeHeapRowReturning(o.ctx, rel, cols, updatedLeaf)
@@ -1489,7 +1469,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		if idx := o.arbiterIndexOn(tbl); idx != nil {
 			o.updateProbe = takeUniqueProbe(o.ctx, updatedLeaf, idx)
 		}
-		err = o.maintainArbiter(key, newPtr)
+		err = o.maintainArbiter(key, newPtr, updatedLeaf)
 		o.updateProbe = nil
 		if err != nil {
 			return err
@@ -1573,27 +1553,15 @@ func (o *upsertOp) onConflictUpdateTouchesKeyColumn() bool {
 // arbiter index. A nil key means no entry: a NULL conflict-key column in the
 // blob format or in a cluster without null_keyed_index_entries (with the
 // capability the entry key carries the NULLs and is filed).
-func (o *upsertOp) maintainArbiter(key []byte, ptr storage.ItemPointer) error {
-	if o.arbiterTree == nil {
-		return nil
-	}
-	if key == nil {
+func (o *upsertOp) maintainArbiter(key []byte, ptr storage.ItemPointer, row Row) error {
+	if o.arbiterTree == nil || key == nil {
 		return nil
 	}
 	idx := o.arbiterIndexOn(o.writeTbl)
 	if idx == nil {
-		return o.insertArbiterKey(key, ptr)
+		return indexInsertError(o.arbiterTree.Insert(key, ptr), o.plan.OnConflict.ArbiterIndex, ptr)
 	}
-	// The new version of an updated row carries a changed arbiter key only after
-	// checkUniqueIndexesForUpdate passed it, which left a probe for it.
-	return insertUnique(uniqueStripeOf(o.ctx, idx, o.writeTbl.Columns, key), o.updateProbe, func() error { return o.insertArbiterKey(key, ptr) })
-}
-
-func (o *upsertOp) insertArbiterKey(key []byte, ptr storage.ItemPointer) error {
-	if o.arbiterTree == nil || key == nil {
-		return nil
-	}
-	return indexInsertError(o.arbiterTree.Insert(key, ptr), o.plan.OnConflict.ArbiterIndex, ptr)
+	return insertCheckedEntry(o.ctx, idx, o.writeTbl, o.writeTbl.Columns, row, o.updateProbe, &openIndex{tree: o.arbiterTree}, key, ptr)
 }
 
 // maintainNonArbiterIndexesCapture inserts a (key → ptr) entry into every
@@ -1623,7 +1591,7 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 		if err != nil {
 			return nil, err
 		}
-		if key != nil {
+		if key != nil && indexHasExprKey(idx) {
 			captured[idx.OID] = key
 		}
 	}
@@ -1661,14 +1629,14 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 				cached = slices.Clone(cached)
 				nbtree.SetPGIndexTupleTID(cached, ptr)
 			}
-			tree, err := openIndexForInsert(o.ctx, idx, ptr)
+			open, err := openIndexForInsert(o.ctx, idx, ptr)
 			if err != nil {
 				return err
 			}
-			if tree == nil {
+			if open.tree == nil {
 				continue
 			}
-			if err := indexInsertError(insertUniqueEntry(o.ctx, idx, cols, nil, tree, cached, ptr), idx, ptr); err != nil {
+			if err := insertCheckedEntry(o.ctx, idx, tbl, cols, row, takeUniqueProbe(o.ctx, row, idx), open, cached, ptr); err != nil {
 				return err
 			}
 			continue
@@ -1878,14 +1846,6 @@ func (o *upsertOp) cancelSpeculativeRow(rel storage.RelFileNode, ptr storage.Ite
 		return serr
 	}
 	return derr
-}
-
-func (o *upsertOp) maintainArbiterRow(row Row, ptr storage.ItemPointer) error {
-	key, err := o.ctx.arbiterEntryKey(o.plan.OnConflict, o.plan.Table, row, ptr, o.plan.Pos())
-	if err != nil {
-		return err
-	}
-	return o.maintainArbiter(key, ptr)
 }
 
 // evalUpdate builds the merged 2N-wide row (existing || inserted)

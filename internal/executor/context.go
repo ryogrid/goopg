@@ -472,6 +472,9 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+	// openIndexes has the indexes of the tables that the statement inserts into
+	// (index_insert.go).
+	openIndexes *openIndexes
 
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config

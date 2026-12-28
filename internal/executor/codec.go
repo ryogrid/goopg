@@ -182,7 +182,7 @@ func appendUsualValue(out []byte, c *catalog.Column, d *Datum) (stored []byte, o
 		return nil, false
 	}
 	switch name := c.Type.Name; name {
-	case "int4", "integer":
+	case "int4", "integer", "int":
 		if d.Kind != KindInt || d.Int != int64(int32(d.Int)) {
 			return nil, false
 		}

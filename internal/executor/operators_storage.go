@@ -2876,9 +2876,6 @@ func (o *insertOp) insertRows() error {
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return uerr
 			}
-			if err := o.checkView(row); err != nil {
-				return err
-			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
 			if werr != nil {
 				return werr
@@ -2913,6 +2910,9 @@ func (o *insertOp) insertRows() error {
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
 				return err
 			}
+			if err := o.checkView(row); err != nil {
+				return err
+			}
 			if err := o.capture.add(o.ctx, "insert", partTable, nil, partRow); err != nil {
 				return err
 			}
@@ -2936,9 +2936,6 @@ func (o *insertOp) insertRows() error {
 		}
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
 			return uerr
-		}
-		if err := o.checkView(row); err != nil {
-			return err
 		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
 		if werr != nil {
@@ -2969,6 +2966,9 @@ func (o *insertOp) insertRows() error {
 			return serr
 		}
 		if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, ptr); err != nil {
+			return err
+		}
+		if err := o.checkView(row); err != nil {
 			return err
 		}
 		// AFTER INSERT triggers (M0097-0140) and foreign keys, queued to the
@@ -5633,7 +5633,7 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range ctx.indexesOf(tbl) {
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
 		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
@@ -5646,71 +5646,6 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 		}
 	}
 	return nil
-}
-
-// openIndexForInsert opens idx's btree. It returns nil for an index that has
-// none: another access method, or one registered without storage (a
-// partitioned index, a GiST exclusion constraint).
-func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointer) (*nbtree.BTree, error) {
-	rel := ctx.Catalog.IndexRelFileNode(idx)
-	tree, err := openIndexBTree(ctx, idx, rel)
-	if err == nil {
-		return tree, nil
-	}
-	if n, nerr := ctx.Pool.NBlocks(rel); errors.Is(err, nbtree.ErrNotABTree) || nerr == nil && n == 0 {
-		return nil, nil
-	}
-	return nil, indexRowError(err, idx, ptr, 0)
-}
-
-// insertIndexEntry files the entry of the heap row at ptr in idx and returns
-// its key. The key is nil when the row has no entry: a NULL key in an index
-// that does not store them.
-func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
-	if idx.IsExclusion && idx.ExclusionOp == "&&" {
-		// There is no entry: the others find the row in the heap.
-		if p := takeUniqueProbe(ctx, row, idx); p != nil {
-			*p.own = ptr
-			return nil, insertUnique(p.stripe, p, func() error { return nil })
-		}
-		return nil, nil
-	}
-	tree, err := openIndexForInsert(ctx, idx, ptr)
-	if tree == nil || err != nil {
-		return nil, err
-	}
-	var known *[]Datum
-	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) != nil {
-		if k, ok := takeExpr(ctx, row, idx); ok {
-			known = &k.vals
-		}
-	}
-	key, err := ctx.indexRowKey(idx, cols, row, ptr, catalog.NullKeyedIndexEntries(), known)
-	if err != nil {
-		return nil, indexRowError(err, idx, ptr, 0)
-	}
-	if key == nil && ctx.pgIndexKeyDesc(idx) == nil {
-		// The blob projection answers nil for an expression key too
-		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
-		// format needs this: a tuple-format index evaluates its expressions in
-		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-		var known bool
-		if key, known = takeExprKey(ctx, row, idx); !known {
-			if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
-				return nil, indexRowError(err, idx, ptr, 0)
-			}
-		}
-	}
-	p := takeUniqueProbe(ctx, row, idx)
-	if key == nil {
-		if p == nil {
-			return nil, nil
-		}
-		// A NULLS NOT DISTINCT row without an entry: the others find it in the
-		// heap, where it already is.
-		return nil, insertUnique(p.stripe, p, func() error { return nil })
-	}
-	return key, indexInsertError(insertUniqueEntry(ctx, idx, cols, p, tree, key, ptr), idx, ptr)
 }
 
 // encodeExprIndexKey encodes a btree key for an expression-based index by
@@ -5989,18 +5924,18 @@ func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 // would create a duplicate" diagnostic emitted at INSERT time, while
 // avoiding the full XID-wait dance (deferred to a later milestone).
 func checkUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int) error {
-	return checkUniqueIndexesForInsertExcept(ctx, tbl, cols, row, pos, 0)
+	return checkUniqueIndexesForInsertExcept(ctx, tbl, cols, row, pos, 0, false)
 }
 
 // checkUniqueIndexesForInsertExcept skips the index exceptOID: ON CONFLICT's
 // arbiter, which upsertOp checks itself.
-func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int, exceptOID uint32) error {
+func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int, exceptOID uint32, now bool) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range ctx.indexesOf(tbl) {
 		if !idx.Unique && !idx.Primary && !idx.IsExclusion || exceptOID != 0 && idx.OID == exceptOID {
 			continue
 		}
@@ -6011,7 +5946,7 @@ func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []
 		} else if !ok {
 			continue
 		}
-		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos); err != nil {
+		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos, now); err != nil {
 			return err
 		}
 	}
@@ -6075,13 +6010,13 @@ func indexKeyColumnsChanged(idx *catalog.Index, cols []catalog.Column, oldRow, n
 // whether the key changed. It is set for cross-partition moves, which are an
 // internal DELETE+INSERT into a different relation that may already hold the
 // key independently of this row's prior version.
-func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalog.Column, oldRow, newRow Row, forceAll bool, pos int) error {
+func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalog.Column, oldRow, newRow Row, forceAll bool, pos int, now bool) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range ctx.indexesOf(tbl) {
 		if !idx.Unique && !idx.Primary && !idx.IsExclusion {
 			continue
 		}
@@ -6104,12 +6039,15 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 		if !forceAll && oldRow != nil && !newlyAdmitted &&
 			(indexHasExprKey(idx) && indexColumnsEqual(idx, cols, oldRow, newRow) || !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog)) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
+			if !idx.IsExclusion {
+				keepUniqueProbe(ctx, newRow, uniqueProbe{idxOID: idx.OID, unchanged: true})
+			}
 			continue
 		}
 		// The old version is already stamped deleted by this transaction, so the
 		// check sees it as dead and never reports it as a duplicate of the new
 		// one.
-		if err := checkUniqueIndex(ctx, tbl, idx, cols, newRow, rel, pos); err != nil {
+		if err := checkUniqueIndex(ctx, tbl, idx, cols, newRow, rel, pos, now); err != nil {
 			return err
 		}
 	}
@@ -6128,14 +6066,17 @@ func uniqueProbeKey(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols [
 }
 
 // checkUniqueIndex checks row's key in the unique index idx, or queues the
-// check of a deferrable constraint. The passed check is kept for the insert of
-// the entry (unique_insert.go).
-func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+// check of a deferrable constraint. Without now the insertion of the entry checks
+// it (insertCheckedEntry), if the index can.
+func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int, now bool) error {
 	if idx.Order.Wrong() {
 		return misorderedIndexError(idx)
 	}
 	if idx.IsExclusion {
 		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
+	}
+	if !now && (!idx.NullsNotDistinct || ctx.probeKeepsNulls(idx)) && !uniqueCheckDeferred(ctx, idx) {
+		return nil // insertCheckedEntry checks
 	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
 	if err != nil {
@@ -6198,17 +6139,12 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		queueDeferredUniqueCheck(ctx, tbl, idx, cols, row, key)
 		return nil
 	}
-	detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
-	p := beginUniqueProbe(ctx, idx, cols, key)
-	p.check = func() error { return uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
-	if err := p.check(); err != nil {
-		return err
+	if now {
+		detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
+		if err := uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail); err != nil {
+			return err
+		}
 	}
-	p.free = func() bool {
-		holder, live, _, err := scanUniqueKey(ctx, rel, tree, key)
-		return err == nil && holder == storage.InvalidTransactionID && !live
-	}
-	keepUniqueProbe(ctx, row, p)
 	return nil
 }
 
@@ -6392,47 +6328,12 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 // scanUniqueKey looks for the first row holding key: one that another open
 // transaction inserted or is deleting (its xid is returned), or a live one.
 func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer, err error) {
+	c := uniqueKeyCheck{ctx: ctx, rel: rel}
 	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-		if perr != nil {
-			return false, perr
-		}
-		slot.RLock()
-		// The index entry references the update-chain ROOT: after a
-		// committed HOT update that member is dead while the live row
-		// sits deeper in the same-page chain. Reading only the root let
-		// a duplicate INSERT bypass UNIQUE entirely (M0143-0010), so
-		// each member is checked in chain order.
-		stop := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, mslot uint16) bool {
-			// In-flight other-xact insert: must wait. A sub-XID of our own
-			// transaction tree must never enter this branch (the row is live and
-			// the caller raises 23505 instead), or the wait blocks forever on
-			// goopg's own subtransaction. M0134-0077.
-			if openForeignXID(ctx, tuple.Header.Xmin) {
-				holder = tuple.Header.Xmin
-				stop = true
-				return false
-			}
-			if tupleHoldsUniqueKey(ctx, tuple.Header) {
-				// Whether the key stays is decided by the open deleter.
-				if xmax := openForeignDeleter(ctx, tuple.Header); xmax != storage.InvalidTransactionID {
-					holder = xmax
-					stop = true
-					return false
-				}
-				liveConflict = true
-				conflictPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
-				stop = true
-				return false
-			}
-			return true // dead member — try the HOT successor
-		})
-		slot.RUnlock()
-		ctx.Pool.Unpin(slot)
-		return !stop, nil
+		conflict, err := c.Conflicts(ptr)
+		return !conflict, err
 	})
-	return holder, liveConflict, conflictPtr, err
+	return c.holder, c.row != storage.ItemPointer{}, c.row, err
 }
 
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
@@ -6445,7 +6346,7 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 // produces the <waiting ...> interleaving seen in read-write-unique.spec.
 // detail renders the DETAIL only when a conflict is raised: the typed output
 // path is too costly for every insert into a unique index (M0146-0083).
-func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
+func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string) error {
 	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
@@ -6467,7 +6368,7 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
 		for holder != storage.InvalidTransactionID {
-			// PostgreSQL names the new tuple, which goopg stores after the check.
+			// PostgreSQL names the new tuple, which there is none of yet.
 			if err := waitForXact(ctx, holder, nil); err != nil {
 				return err
 			}
@@ -6475,57 +6376,9 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 				return err
 			}
 		}
-		if liveConflict {
-			if ctx.Tx.Isolation == transam.IsolationSerializable {
-				// M0118-0001: a post-wait unique conflict between two SERIALIZABLE
-				// writers is a serialization failure (40001) only when THIS writer
-				// is the pivot of a dangerous rw-structure — i.e. another
-				// SERIALIZABLE reader holds a predicate lock covering the
-				// conflicting key AND this writer has an out-conflict to an
-				// already-committed xact. We must NOT blanket-raise 40001: that
-				// over-fires for read-write-unique-4 permutations `r1 w1 w2 …`
-				// and `r2 w1 w2 …`, where only one xact read first so there is no
-				// pivot and upstream raises a plain 23505 duplicate-key error.
-				//
-				// Defer the decision to the SSI conflict-in walk against the
-				// committed conflicting tuple's location (tuple → page →
-				// relation holders, incl. retained-committed readers). It fires
-				// 40001 for read-write-unique{,-2,-4} permutation 1 (both xacts
-				// read first → the pivot closes to the just-committed peer) and
-				// stays silent when no dangerous structure exists, where the
-				// duplicate falls through to the 23505 below — mirroring
-				// upstream's _bt_check_unique / CheckForSerializableConflictIn
-				// ordering.
-				if conflictPtr.Offset != 0 {
-					if serr := ssiRecordTupleWrite(ctx, rel, conflictPtr.Block, conflictPtr.Offset); serr != nil {
-						return serr
-					}
-					// No dangerous structure → fall through to 23505 below.
-				} else {
-					// liveConflict was forced by a THIRD still-in-flight xact
-					// (no committed location to walk). Preserve the prior
-					// conservative serialization failure.
-					return &ExecError{
-						Code:    "40001",
-						Pos:     pos,
-						Message: "could not serialize access due to read/write dependencies among transactions",
-						Detail:  "Reason code: Canceled on identification as a pivot, during write.",
-						Hint:    "The transaction might succeed if retried.",
-					}
-				}
-			}
-		} else {
-			// Other xact rolled back — no conflict.
-			return nil
-		}
 	}
-
 	if liveConflict {
-		return (&ExecError{
-			Code:    "23505",
-			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
-			Detail:  detail(),
-		}).aboutConstraint(tbl, idxName)
+		return uniqueViolation(ctx, tbl, rel, idxName, detail(), conflictPtr)
 	}
 	return nil
 }

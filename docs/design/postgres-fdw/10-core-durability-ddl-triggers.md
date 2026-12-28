@@ -786,6 +786,57 @@ Index scans, index-only scans and TID scans fetch one tuple under the lock and e
 
 A build with the tag `goopg_latchcheck` panics if a goroutine locks a page that it has locked already, or returns a row of a statement while it holds the lock of a page. For the executor: `go test -tags goopg_latchcheck ./internal/executor`; for the servers of testport: `GOFLAGS=-tags=goopg_latchcheck`.
 
+## 26. Insertion into unique indexes
+
+`_bt_doinsert` checks for a duplicate and inserts the entry in one step, with the leaf latched. goopg looked for the duplicate with an index scan before it wrote the heap row, and inserted the entry afterwards with a second descent. A counter per hash of the key (`unique_insert.go`) told whether someone had inserted the key in between, and then the check was repeated. A row of a table with a primary key cost four times as many instructions for its index as in PostgreSQL.
+
+**The insertion.** `BTree.InsertUnique(key, ptr, dup, mode)` (`access/nbtree/doinsert.go`) is `_bt_doinsert`:
+
+1. The search key is the entry without a heap TID, so the descent ends at the first leaf that can have an entry with the key. In the blob format, whose separators have no heap TID, it takes the leaf before a separator that is equal to the key. All inserters of a key begin there. If the leaf that was the rightmost one at the last insertion still is, has room, and its first entry sorts before the key, it is taken without a descent (`_bt_search_insert`); it is tried with TryLock and forgotten when it does not fit.
+2. The leaf is latched exclusively. `checkUnique` finds the first entry with the key by a binary search that compares on the page, and asks `dup.Conflicts` for the heap TID of each entry of that key, each one of a posting list, except those marked dead. If the high key has the key too, it goes on to the pages on the right with a shared latch on one of them at a time, while the first leaf stays latched.
+3. Without a conflict, `stepRight` goes to the leaf where the entry with its heap TID belongs. The page on the left stays latched until the next one is (`_bt_stepright`); an unfinished split on the way is finished first. The place found by step 2 is used if the leaf is still the same and has no entry with the key.
+4. The entry is put on the page and logged under the same latch. If it does not fit, deduplication and splits work as before, with the latch that is already held.
+
+Another inserter of the same key waits for the latch of step 2 and then finds the entry. So nothing has to be repeated and the counters are not needed.
+
+**Waiting for another transaction.** `Conflicts` never waits. When the row that has the key was inserted, or is being deleted, by another open transaction, it answers "conflict" and leaves the transaction's number. `InsertUnique` returns, which releases all latches and pins, and nothing has been inserted. `insertUniqueKey` (`executor/index_insert.go`) then waits for the end of that transaction, with the error context `while inserting index tuple (b,o) in relation "t"`, and begins with step 1 again, as `goto search` does: the page may have been split, and others may have inserted the key. The heap row that the entry points to is already there, so two transactions that insert the same two keys in different order wait for each other, and the deadlock check finds it.
+A live row with the key gives 23505 at once. Under SERIALIZABLE the check for a conflict with readers comes first and can give 40001.
+
+**Order of latches.** Index page before heap page: `Conflicts` takes the shared latch of one heap page while the leaf is latched, as `table_index_fetch_tuple_check` does. This is safe if nothing latches an index page while it holds a heap page. That was already required, since the removal of dead entries before a split reads the heap under the leaf's latch. Within the index the order is left to right and child before parent. A shared latch in step 2 is taken only to the right of a held page. Vacuum latches in the same directions.
+
+**When the check is made.** `insertCheckedEntry` checks each entry of a unique index, unless the constraint is deferrable or the check of an UPDATE has left the note that the key is as it was (`uniqueProbe.unchanged`). A note that gets lost costs a check and not a duplicate. The body of a function has its own notes, since it can store rows while the caller is between the check and the entry. The cases:
+
+| Case | Entry | Check |
+|---|---|---|
+| unique, not deferrable, or deferrable and now immediate | `UniqueYes` | in the insertion |
+| UPDATE that does not change the key | plain insertion, or none for a HOT update | none (`UNIQUE_CHECK_NO` with `indexUnchanged`) |
+| deferred to the end of the statement or transaction | plain insertion | queued with the key; at the end the index is searched and open transactions are waited for (`unique_key_recheck`). Both rows have their entries by then, so one of two transactions finds the other |
+| key with a NULL | plain insertion | none; NULLs are distinct |
+| NULLS NOT DISTINCT | `UniqueYes` | in the insertion: the index has entries for NULLs, and NULL is equal to NULL in the comparison (P17-204) |
+| NULLS NOT DISTINCT, index without entries for NULLs (blob format) | plain insertion under the lock of the key's counter | before, by a scan of the heap, as until now |
+| exclusion constraint | plain insertion under the lock of the key's counter | before, as until now |
+| arbiter of ON CONFLICT | `UniquePartial` | see below |
+| other unique indexes with ON CONFLICT | `UniqueYes` | before the row is written, as until now, and again in the insertion |
+
+**ON CONFLICT.** `ExecInsert` first asks for a conflict without inserting (`ExecCheckIndexConstraints`), which can wait. Then it writes the heap row speculatively and inserts the arbiter's entry with `UniquePartial`: the entry is inserted in any case, and a conflict is only reported. With a conflict the heap row is killed (`heap_abort_speculative`) and everything starts again with the first question. The answer "conflict" of `UniquePartial` includes rows of transactions that are open, and the wait for them happens in the first question, after the own row has been killed; so two sessions with the same key do not wait for each other. With DO NOTHING without a target every index is an arbiter in PostgreSQL; goopg inserts into the others with `UniqueYes` and turns 23505 into a skipped row. The result is the same, but under SERIALIZABLE a conflict with a reader can be 40001 there.
+
+Two differences from PostgreSQL stay as they were (P14-114). The killed row keeps its xmin, where `heap_abort_speculative` makes it invalid, so a third session waits for the transaction. And an inserter that meets a speculative row in another unique index waits for the transaction and not for the speculative token (`SpeculativeInsertionWait`). Both can end in a deadlock (40P01) that PostgreSQL does not have.
+
+**Open indexes.** `ExecOpenIndices` opens the indexes of a result relation once for a statement. The context of the statement keeps the list of indexes of each table it inserts into, and for each index the tree, the check and the form of the tuple. Each has the version of the catalog it was read at, and is read again if the version has changed, so a function in the statement can create an index. The file is compared for each row, since REINDEX and its undoing change it without a new version.
+
+**The key.** `indexTupleForm.key` writes the index tuple for the usual types directly from the row into a buffer that is used for all rows. NULLs, expressions and other types go through `indexEntryKey` as before. The test `TestIndexTupleFormIsTheGeneralTuple` compares both. The search key of step 1 is a copy of the tuple with TID (0,0), since heap offsets begin at 1.
+
+**Instructions for 400,000 rows by COPY** (in 10^9; the table alone, and with an index):
+
+| | PostgreSQL | before | now |
+|---|---|---|---|
+| no index | 9.1 | 11.1 | 10.6 |
+| unique (orderkey, linenumber), ascending | 13.8 | 36.7 | 21.6 |
+| unique, random | 16.4 | 44.9 | 30.4 |
+| not unique, ascending | 13.9 | 29.0 | 20.7 |
+
+What remains is the allocation per row for the entry and the WAL record, and the split with its copies of all items of the page.
+
 ## 27. Rewrite rules (P16-26)
 
 **PostgreSQL.** `QueryRewrite` turns a statement into a list of queries. `RewriteQuery` takes the enabled rules for the event (`matchLocks`, in the order of their names), makes one query for each action (`rewriteRuleAction`) and treats each of them the same way again. An action is planned with the FROM items and conditions of the original statement added to its own: OLD is the target relation of the original, NEW.x is the expression that the original assigns to x. An unconditional INSTEAD rule replaces the original; a conditional one adds `(condition) IS NOT TRUE` to it. The original comes first for INSERT and last for UPDATE and DELETE, and each query sees what the queries before it did.
