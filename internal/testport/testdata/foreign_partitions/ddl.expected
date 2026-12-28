@@ -1,0 +1,397 @@
+-- Partitions of postgres_fdw: attached, detached, renamed, with other columns and options.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server l foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server l options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create schema r;
+CREATE SCHEMA
+create table r.p1 (a int, b text, c int, "R d" numeric);
+CREATE TABLE
+create table r.p2 (c int, b text, a int, d numeric);
+CREATE TABLE
+create table r.p3 (a int, bb text, c int, d numeric);
+CREATE TABLE
+create table r.p4 (a int, b text, c int, d numeric);
+CREATE TABLE
+create table m (a int, b text, c int default 7, d numeric) partition by range (a);
+CREATE TABLE
+create foreign table m1 partition of m for values from (0) to (10) server l options (schema_name 'r', table_name 'p1');
+CREATE FOREIGN TABLE
+alter foreign table m1 alter d options (add column_name 'R d');
+ALTER FOREIGN TABLE
+create foreign table m2 (c int, b text, a int, d numeric) server l options (schema_name 'r', table_name 'p2');
+CREATE FOREIGN TABLE
+alter table m attach partition m2 for values from (10) to (20);
+ALTER TABLE
+create foreign table m3 partition of m for values from (20) to (30) server l options (schema_name 'r', table_name 'p3');
+CREATE FOREIGN TABLE
+alter foreign table m3 alter b options (add column_name 'bb');
+ALTER FOREIGN TABLE
+create table m4 partition of m for values from (30) to (40);
+CREATE TABLE
+create table lp partition of m for values from (40) to (60) partition by list (c);
+CREATE TABLE
+create foreign table lp1 partition of lp for values in (7) server l options (schema_name 'r', table_name 'p4');
+CREATE FOREIGN TABLE
+create table lp2 partition of lp default;
+CREATE TABLE
+insert into m values (1, 'one', 1, 1.5), (11, 'el', 2, 2.5), (21, 'tw', 3, 3.5), (31, 'th', 4, 4.5), (41, 'fo', 7, 5.5), (42, 'fz', 8, 6.5);
+INSERT 0 6
+select tableoid::regclass, * from m order by a;
+ tableoid | a  |  b  | c |  d  
+----------+----+-----+---+-----
+ m1       |  1 | one | 1 | 1.5
+ m2       | 11 | el  | 2 | 2.5
+ m3       | 21 | tw  | 3 | 3.5
+ m4       | 31 | th  | 4 | 4.5
+ lp1      | 41 | fo  | 7 | 5.5
+ lp2      | 42 | fz  | 8 | 6.5
+(6 rows)
+
+insert into m values (2, 'x', null, 0), (12, 'y', 1, 1), (22, 'z', 2, 2), (43, 'q', 7, 3) returning tableoid::regclass, *;
+ tableoid | a  | b | c | d 
+----------+----+---+---+---
+ m1       |  2 | x |   | 0
+ m2       | 12 | y | 1 | 1
+ m3       | 22 | z | 2 | 2
+ lp1      | 43 | q | 7 | 3
+(4 rows)
+
+INSERT 0 4
+update m set b = b || '!', d = d + 1 where a in (2, 12, 22) returning *;
+ a  | b  | c | d 
+----+----+---+---
+  2 | x! |   | 1
+ 12 | y! | 1 | 2
+ 22 | z! | 2 | 3
+(3 rows)
+
+UPDATE 3
+explain (verbose, costs off) select a, b, d from m;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Append
+   ->  Foreign Scan on public.m1 m_1
+         Output: m_1.a, m_1.b, m_1.d
+         Remote SQL: SELECT a, b, "R d" FROM r.p1
+   ->  Foreign Scan on public.m2 m_2
+         Output: m_2.a, m_2.b, m_2.d
+         Remote SQL: SELECT b, a, d FROM r.p2
+   ->  Foreign Scan on public.m3 m_3
+         Output: m_3.a, m_3.b, m_3.d
+         Remote SQL: SELECT a, bb, d FROM r.p3
+   ->  Seq Scan on public.m4 m_4
+         Output: m_4.a, m_4.b, m_4.d
+   ->  Foreign Scan on public.lp1 m_5
+         Output: m_5.a, m_5.b, m_5.d
+         Remote SQL: SELECT a, b, d FROM r.p4
+   ->  Seq Scan on public.lp2 m_6
+         Output: m_6.a, m_6.b, m_6.d
+(17 rows)
+
+alter table m rename b to bee;
+ALTER TABLE
+select tableoid::regclass, * from m order by a;
+ERROR:  column "bee" does not exist
+CONTEXT:  remote SQL command: SELECT a, bee, c, "R d" FROM r.p1 ORDER BY a ASC NULLS LAST
+explain (verbose, costs off) select a, bee from m where bee = 'x';
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Append
+   ->  Foreign Scan on public.m1 m_1
+         Output: m_1.a, m_1.bee
+         Remote SQL: SELECT a, bee FROM r.p1 WHERE ((bee = 'x'))
+   ->  Foreign Scan on public.m2 m_2
+         Output: m_2.a, m_2.bee
+         Remote SQL: SELECT bee, a FROM r.p2 WHERE ((bee = 'x'))
+   ->  Foreign Scan on public.m3 m_3
+         Output: m_3.a, m_3.bee
+         Remote SQL: SELECT a, bb FROM r.p3 WHERE ((bb = 'x'))
+   ->  Seq Scan on public.m4 m_4
+         Output: m_4.a, m_4.bee
+         Filter: (m_4.bee = 'x'::text)
+   ->  Foreign Scan on public.lp1 m_5
+         Output: m_5.a, m_5.bee
+         Remote SQL: SELECT a, bee FROM r.p4 WHERE ((bee = 'x'))
+   ->  Seq Scan on public.lp2 m_6
+         Output: m_6.a, m_6.bee
+         Filter: (m_6.bee = 'x'::text)
+(19 rows)
+
+insert into m (a, bee) values (3, 'r');
+ERROR:  column "bee" of relation "p1" does not exist
+CONTEXT:  remote SQL command: INSERT INTO r.p1(a, bee, c, "R d") VALUES ($1, $2, $3, $4)
+alter foreign table m2 alter b options (add column_name 'b');
+ERROR:  column "b" of relation "m2" does not exist
+alter foreign table m2 alter bee options (add column_name 'b');
+ALTER FOREIGN TABLE
+alter foreign table m1 alter bee options (column_name 'b');
+ALTER FOREIGN TABLE
+alter foreign table m1 alter bee options (add column_name 'b');
+ERROR:  option "column_name" provided more than once
+alter foreign table lp1 alter bee options (add column_name 'b');
+ALTER FOREIGN TABLE
+alter table m rename bee to bb;
+ALTER TABLE
+alter foreign table m3 alter bb options (set column_name 'bb');
+ALTER FOREIGN TABLE
+select attrelid::regclass, attname, attnum, attislocal, attinhcount, attfdwoptions from pg_attribute where attrelid in ('m1'::regclass, 'm2'::regclass, 'm3'::regclass, 'lp1'::regclass) and attnum > 0 and not attisdropped order by 1, 3;
+ attrelid | attname | attnum | attislocal | attinhcount |    attfdwoptions    
+----------+---------+--------+------------+-------------+---------------------
+ m1       | a       |      1 | f          |           1 | 
+ m1       | bb      |      2 | f          |           1 | {column_name=b}
+ m1       | c       |      3 | f          |           1 | 
+ m1       | d       |      4 | f          |           1 | {"column_name=R d"}
+ m2       | c       |      1 | f          |           1 | 
+ m2       | bb      |      2 | f          |           1 | {column_name=b}
+ m2       | a       |      3 | f          |           1 | 
+ m2       | d       |      4 | f          |           1 | 
+ m3       | a       |      1 | f          |           1 | 
+ m3       | bb      |      2 | f          |           1 | {column_name=bb}
+ m3       | c       |      3 | f          |           1 | 
+ m3       | d       |      4 | f          |           1 | 
+ lp1      | a       |      1 | f          |           1 | 
+ lp1      | bb      |      2 | f          |           1 | {column_name=b}
+ lp1      | c       |      3 | f          |           1 | 
+ lp1      | d       |      4 | f          |           1 | 
+(16 rows)
+
+select tableoid::regclass, * from m order by a, bb;
+ tableoid | a  | bb  | c |  d  
+----------+----+-----+---+-----
+ m1       |  1 | one | 1 | 1.5
+ m1       |  2 | x!  |   |   1
+ m2       | 11 | el  | 2 | 2.5
+ m2       | 12 | y!  | 1 |   2
+ m3       | 21 | tw  | 3 | 3.5
+ m3       | 22 | z!  | 2 |   3
+ m4       | 31 | th  | 4 | 4.5
+ lp1      | 41 | fo  | 7 | 5.5
+ lp2      | 42 | fz  | 8 | 6.5
+ lp1      | 43 | q   | 7 |   3
+(10 rows)
+
+alter table m drop column c;
+ERROR:  cannot drop column "c" because it is part of the partition key of relation "lp"
+alter table m1 drop column c;
+ERROR:  cannot drop inherited column "c"
+alter table lp detach partition lp1;
+ALTER TABLE
+alter table m detach partition lp;
+ALTER TABLE
+alter table m drop column c;
+ALTER TABLE
+select tableoid::regclass, * from m order by a, bb;
+ tableoid | a  | bb  |  d  
+----------+----+-----+-----
+ m1       |  1 | one | 1.5
+ m1       |  2 | x!  |   1
+ m2       | 11 | el  | 2.5
+ m2       | 12 | y!  |   2
+ m3       | 21 | tw  | 3.5
+ m3       | 22 | z!  |   3
+ m4       | 31 | th  | 4.5
+(7 rows)
+
+explain (verbose, costs off) select * from m;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Append
+   ->  Foreign Scan on public.m1 m_1
+         Output: m_1.a, m_1.bb, m_1.d
+         Remote SQL: SELECT a, b, "R d" FROM r.p1
+   ->  Foreign Scan on public.m2 m_2
+         Output: m_2.a, m_2.bb, m_2.d
+         Remote SQL: SELECT b, a, d FROM r.p2
+   ->  Foreign Scan on public.m3 m_3
+         Output: m_3.a, m_3.bb, m_3.d
+         Remote SQL: SELECT a, bb, d FROM r.p3
+   ->  Seq Scan on public.m4 m_4
+         Output: m_4.a, m_4.bb, m_4.d
+(12 rows)
+
+insert into m values (4, 'aft', 9.5), (14, 'aft', 9.5) returning tableoid::regclass, *;
+ tableoid | a  | bb  |  d  
+----------+----+-----+-----
+ m1       |  4 | aft | 9.5
+ m2       | 14 | aft | 9.5
+(2 rows)
+
+INSERT 0 2
+select * from r.p1 order by a;
+ a |  b  | c | R d 
+---+-----+---+-----
+ 1 | one | 1 | 1.5
+ 2 | x!  |   |   1
+ 4 | aft |   | 9.5
+(3 rows)
+
+select * from r.p2 order by a;
+ c |  b  | a  |  d  
+---+-----+----+-----
+ 2 | el  | 11 | 2.5
+ 1 | y!  | 12 |   2
+   | aft | 14 | 9.5
+(3 rows)
+
+update m set d = 0 where a = 14 returning *;
+ a  | bb  | d 
+----+-----+---
+ 14 | aft | 0
+(1 row)
+
+UPDATE 1
+update m set d = 3 where bb = 'aft';
+UPDATE 2
+delete from m where a = 4 returning *;
+ a | bb  | d 
+---+-----+---
+ 4 | aft | 3
+(1 row)
+
+DELETE 1
+alter table m add column e int default 5;
+ALTER TABLE
+select * from m;
+ERROR:  column "e" does not exist
+CONTEXT:  remote SQL command: SELECT a, b, "R d", e FROM r.p1
+alter table r.p1 add e int;
+ALTER TABLE
+alter table r.p2 add e int;
+ALTER TABLE
+alter table r.p3 add e int;
+ALTER TABLE
+select tableoid::regclass, * from m order by a, bb;
+ tableoid | a  | bb  |  d  | e 
+----------+----+-----+-----+---
+ m1       |  1 | one | 1.5 |  
+ m1       |  2 | x!  |   1 |  
+ m2       | 11 | el  | 2.5 |  
+ m2       | 12 | y!  |   2 |  
+ m2       | 14 | aft |   3 |  
+ m3       | 21 | tw  | 3.5 |  
+ m3       | 22 | z!  |   3 |  
+ m4       | 31 | th  | 4.5 | 5
+(8 rows)
+
+insert into m (a, bb) values (5, 'n5'), (15, 'n15'), (32, 'n32') returning *;
+ a  | bb  | d | e 
+----+-----+---+---
+  5 | n5  |   | 5
+ 15 | n15 |   | 5
+ 32 | n32 |   | 5
+(3 rows)
+
+INSERT 0 3
+alter foreign table m1 alter e options (add column_name 'b');
+ALTER FOREIGN TABLE
+select e from m1;
+ERROR:  invalid input syntax for type integer: "one"
+CONTEXT:  column "e" of foreign table "m1"
+alter foreign table m1 alter e options (drop column_name);
+ALTER FOREIGN TABLE
+alter table m detach partition m2;
+ALTER TABLE
+select * from m2 order by a;
+ bb  | a  |  d  | e 
+-----+----+-----+---
+ el  | 11 | 2.5 |  
+ y!  | 12 |   2 |  
+ aft | 14 |   3 |  
+ n15 | 15 |     | 5
+(4 rows)
+
+alter table m2 drop column bb;
+ALTER TABLE
+alter table m attach partition m2 for values from (10) to (20);
+ERROR:  child table is missing column "bb"
+alter table m2 add column bb text;
+ALTER TABLE
+alter table m attach partition m2 for values from (10) to (20);
+ALTER TABLE
+select * from m where a > 10;
+ERROR:  column "bb" does not exist
+HINT:  Perhaps you meant to reference the column "p2.b".
+CONTEXT:  remote SQL command: SELECT a, d, e, bb FROM r.p2 WHERE ((a > 10))
+alter foreign table m2 alter bb options (add column_name 'b');
+ALTER FOREIGN TABLE
+select tableoid::regclass, * from m order by a, bb;
+ tableoid | a  | bb  |  d  | e 
+----------+----+-----+-----+---
+ m1       |  1 | one | 1.5 |  
+ m1       |  2 | x!  |   1 |  
+ m1       |  5 | n5  |     | 5
+ m2       | 11 | el  | 2.5 |  
+ m2       | 12 | y!  |   2 |  
+ m2       | 14 | aft |   3 |  
+ m2       | 15 | n15 |     | 5
+ m3       | 21 | tw  | 3.5 |  
+ m3       | 22 | z!  |   3 |  
+ m4       | 31 | th  | 4.5 | 5
+ m4       | 32 | n32 |     | 5
+(11 rows)
+
+alter table m rename to mm;
+ALTER TABLE
+alter table m1 rename to m1x;
+ALTER TABLE
+create schema s2;
+CREATE SCHEMA
+alter table m3 set schema s2;
+ALTER TABLE
+alter table m2 rename e to ee;
+ERROR:  cannot rename inherited column "e"
+select tableoid::regclass, * from mm order by a, bb;
+ tableoid | a  | bb  |  d  | e 
+----------+----+-----+-----+---
+ m1x      |  1 | one | 1.5 |  
+ m1x      |  2 | x!  |   1 |  
+ m1x      |  5 | n5  |     | 5
+ m2       | 11 | el  | 2.5 |  
+ m2       | 12 | y!  |   2 |  
+ m2       | 14 | aft |   3 |  
+ m2       | 15 | n15 |     | 5
+ s2.m3    | 21 | tw  | 3.5 |  
+ s2.m3    | 22 | z!  |   3 |  
+ m4       | 31 | th  | 4.5 | 5
+ m4       | 32 | n32 |     | 5
+(11 rows)
+
+alter table mm rename e to ee;
+ALTER TABLE
+select ee from mm where a = 1;
+ERROR:  column "ee" does not exist
+HINT:  Perhaps you meant to reference the column "p1.e".
+CONTEXT:  remote SQL command: SELECT ee FROM r.p1 WHERE ((a = 1))
+alter table mm alter bb type varchar(20);
+ALTER TABLE
+select * from mm where a = 11;
+ERROR:  column "ee" does not exist
+HINT:  Perhaps you meant to reference the column "p2.e".
+CONTEXT:  remote SQL command: SELECT a, d, ee, b FROM r.p2 WHERE ((a = 11))
+alter table mm alter d set not null;
+ERROR:  column "d" of relation "m4" contains null values
+alter table mm add constraint ck check (a < 1000);
+ALTER TABLE
+insert into mm (a, bb) values (6, 'z');
+ERROR:  column "ee" of relation "p1" does not exist
+CONTEXT:  remote SQL command: INSERT INTO r.p1(a, b, "R d", ee) VALUES ($1, $2, $3, $4)
+drop foreign table m1x;
+DROP FOREIGN TABLE
+select a from s2.m3;
+ a  
+----
+ 21
+ 22
+(2 rows)
+
+drop table mm;
+DROP TABLE
+select ftrelid::regclass, ftoptions from pg_foreign_table;
+ ftrelid |           ftoptions           
+---------+-------------------------------
+ lp1     | {schema_name=r,table_name=p4}
+(1 row)
+
