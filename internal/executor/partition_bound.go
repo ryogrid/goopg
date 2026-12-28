@@ -54,7 +54,7 @@ func transformPartitionBound(ctx *Context, parent *catalog.Table, key *partition
 		strategy = partition.List
 	}
 	if strategy != key.Strategy {
-		return nil, invalid("invalid bound specification for a %s partition", key.Strategy)
+		return nil, &ExecError{Code: "42P16", Pos: poc.Pos(), Message: fmt.Sprintf("invalid bound specification for a %s partition", key.Strategy)}
 	}
 	b := &partition.Bound{}
 	switch strategy {
