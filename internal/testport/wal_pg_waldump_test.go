@@ -125,7 +125,9 @@ CHECKPOINT;
 `
 	res, err := util.RunCommand(util.CommandSpec{
 		Name:    psqlBin,
-		Args:    []string{"-h", host, "-p", port, "-U", "postgres", "-d", "postgres", "-c", workload},
+		// Not with -c, as CREATE TABLESPACE cannot be in a message with others.
+		Args:    []string{"-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", port, "-U", "postgres", "-d", "postgres"},
+		Stdin:   workload,
 		Env:     psqlEnv,
 		Timeout: 30e9, // 30s
 	})

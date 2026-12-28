@@ -1762,6 +1762,8 @@ func PageSetHeapTupleLockKeysUpdated(p Page, slot uint16, keysUpdated bool) erro
 //
 // Like PageSetHeapTupleXmax it clears HeapXmaxLockOnly/Mask bits so
 // readers see the xmax as a real delete (not a lingering row lock).
+// It sets HeapKeysUpdated, as heap_delete does for every deletion: the key is gone
+// from this table, and FOR KEY SHARE, so a foreign key check, has to wait.
 // Returns ErrUnsupportedItem if the slot isn't LP_NORMAL,
 // ErrInvalidSlot for out-of-range slot numbers.
 func PageSetHeapTupleMovedPartition(p Page, slot uint16, xmax TransactionID) error {
@@ -1797,7 +1799,7 @@ func PageSetHeapTupleMovedPartition(p Page, slot uint16, xmax TransactionID) err
 	infomask &^= HeapXmaxLockOnly | HeapXmaxLockMask | HeapXmaxInvalid | HeapXmaxIsMulti
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)
 	infomask2 := binary.LittleEndian.Uint16(p[off+18 : off+20])
-	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2&^HeapHotUpdated)
+	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2&^HeapHotUpdated|HeapKeysUpdated)
 	pageSetPrunablePG(p, xmax)
 	// A deleting or updating xmax clears PD_ALL_VISIBLE, as heap_delete /
 	// heap_update do (M0122-0012 C47); a row lock stamps through

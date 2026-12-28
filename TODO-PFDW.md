@@ -899,6 +899,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-111 WHEN and `tgenabled` of AFTER triggers are looked at when the trigger fires, in PostgreSQL when the row is queued (TriggerEnabled in AfterTriggerSaveEvent): functions in WHEN run later, between the triggers
 - [ ] P14-112 `information_schema.triggers` is missing
 - [ ] P14-113 `suppress_redundant_updates_trigger` is missing; firing it raises an error
+- [ ] P14-116 NEW and OLD are variables of the table's type; PostgreSQL's are of type record. So `new := row(...)` and `SELECT ... INTO new` convert the values to the types of the columns, where PostgreSQL takes the row as it is and refuses another structure at RETURN (42804), and a field of NEW after `new := NULL` is NULL instead of the error "record \"new\" is not assigned yet"
 - [ ] P16-88 CREATE TRIGGER: `UPDATE OR UPDATE OF a` is accepted (PostgreSQL: "duplicate trigger events specified"); `CREATE CONSTRAINT TRIGGER ... FROM table` is a syntax error
 - [ ] P16-89 PL/pgSQL: a whole row of a table whose name is a variable too (`SELECT n::text FROM n` with a variable n) reads the variable; PostgreSQL raises 42702 "column reference is ambiguous"
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
@@ -939,6 +940,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-270 (done; older than this work) Sessions that ran DDL at the same time damaged the indexes of the system catalogs: a split read pages, built them anew and wrote them back without a lock. Statements failed with "parent blk has no downlink" or "lazy root sys btree", and the index stayed damaged: PostgreSQL on the directory reports "failed to re-find parent key". One session at a time writes to such an index now. Test TestPort_CatalogIndexesUnderParallelDDL
 - [ ] P17-271 (older than this work, recorded only) bt_index_check() of a system index without an entry in goopg's catalog (those of pg_attribute, pg_type, pg_attrdef, pg_proc, pg_rewrite) returns without an error and has checked nothing; without `::regclass` the same call fails with "could not open relation"
 - [ ] P17-272 (older than this work, found by reading, recorded only) REINDEX SYSTEM takes no lock on the catalogs: rows that another session inserts meanwhile can be missing from the new index
+- [x] P17-273 (done; came with P14-26, 30e6c4187) A foreign key was violated without an error when another session moved the referenced row to another partition at the same time: the old row had no HEAP_KEYS_UPDATED, so that FOR KEY SHARE and the check of the key did not wait. PostgreSQL's heap_delete sets it. Test TestPort_LocksOfMovedRows (91 cases against PostgreSQL); the isolation spec partition-key-update-1, which showed it as SKIP, must pass now
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)

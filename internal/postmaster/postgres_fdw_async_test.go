@@ -65,7 +65,36 @@ func startFdwAsync(t *testing.T, oracle string) (*fdwLocal, func(script string) 
 	for _, name := range []string{"s1", "s2"} {
 		createServer(l, remote.Port(), name, ", async_capable 'true'", false)
 	}
-	return l, func(script string) []fdwStep { return runFdwScript(t, l, remote, script) }
+	var arrived func(i int, reply string) bool
+	if oracle == "" {
+		arrived = fdwArrived(t, fdwAsyncFile, fdwAsyncDiffers, asRecorded)
+	}
+	return l, func(script string) []fdwStep { return runFdwScriptUntil(t, l, remote, script, arrived) }
+}
+
+// fdwArrived tells runFdwScriptUntil that the remote servers have what is recorded
+// for the step, or, where another reply is expected, that nothing came for a while.
+func fdwArrived(t *testing.T, file string, differs map[string]string, same func(string) string) func(i int, reply string) bool {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := parseFdwSteps(string(b))
+	last, before, since := -1, "", time.Time{}
+	return func(i int, reply string) bool {
+		if i >= len(want) {
+			return true
+		}
+		// As it is written and read again.
+		got := parseFdwSteps(formatFdwSteps([]fdwStep{{step: want[i].step, reply: reply}}))[0].reply
+		if same(got) == same(want[i].reply) {
+			return true
+		}
+		if i != last || reply != before {
+			last, before, since = i, reply, time.Now()
+		}
+		return differs[want[i].step] != "" && time.Since(since) > 200*time.Millisecond
+	}
 }
 
 // TestPostgresFdwAsync runs the part "test asynchronous execution" of the test
