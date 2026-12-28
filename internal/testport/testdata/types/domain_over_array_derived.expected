@@ -1,0 +1,1220 @@
+create domain dom as int check (value <> 99);
+CREATE DOMAIN
+create domain dom2 as dom;
+CREATE DOMAIN
+create domain domi as int[];
+CREATE DOMAIN
+create domain domi2 as domi check (cardinality(value) < 4);
+CREATE DOMAIN
+create domain domc as char(4)[];
+CREATE DOMAIN
+create domain dv as varchar(5);
+CREATE DOMAIN
+create domain doma as dom[];
+CREATE DOMAIN
+create domain dt as text[];
+CREATE DOMAIN
+create type cp as (i domi, a dom[], d dom, ia domi[], c domc);
+CREATE TYPE
+create domain dcp as cp;
+CREATE DOMAIN
+create domain dcpa as cp[];
+CREATE DOMAIN
+create table t(k int, d dom, d2 dom2, i domi, i2 domi2, c domc, v dv, da doma, a dom[], a2 dom2[], ia domi[], ca domc[], va dv[], x int[], xx int[], ch char(4)[], r cp, ra cp[], dr dcp, dra dcpa, tt dt);
+CREATE TABLE
+insert into t values
+ (1, 1, 2, '{1,2}', '{3}', '{ab,c}', 'v', '{4,5}', '{6,7}', '{8}', '{"{1,2}","{3}"}', '{"{a}"}', '{q}', '{9}', '{{1,2},{3,4}}', '{x,yz}', row('{1}', '{2}', 3, '{"{4}"}', '{e}'), array[row('{1}', '{2}', 3, null, null)::cp], row('{5}', null, 6, null, null), array[row(null, null, 7, null, null)::cp], '{t1,t2}'),
+ (2, 5, 6, '{7,8,9}', '{1,2,3}', '{}', 'w', '{}', '{1}', '{2,3}', null, null, '{r,s}', null, null, '{abcd}', null, null, null, null, '{}'),
+ (3, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+INSERT 0 3
+create view attrs as select c.relname, attnum as n, attname, attndims as nd, atttypmod as tm, format_type(atttypid, atttypmod) as type, typname from pg_attribute a join pg_class c on c.oid = attrelid join pg_type y on y.oid = atttypid where attnum > 0 and c.relname <> 'attrs' and relkind in ('r', 'v', 'm', 'f', 'p', 'c') and relnamespace in (select oid from pg_namespace where nspname in ('public') or nspname like 'pg_temp%');
+CREATE VIEW
+create function dump(rel text) returns table (l text) language sql as $$ select attname || ' ' || nd || ' ' || tm || ' ' || type || ' ' || typname from attrs where relname = rel order by n $$;
+CREATE FUNCTION
+select * from dump('t');
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 1 -1 dom[] _dom
+ a2 1 -1 dom2[] _dom2
+ ia 1 -1 domi[] _domi
+ ca 1 -1 domc[] _domc
+ va 1 -1 dv[] _dv
+ x 1 -1 integer[] _int4
+ xx 1 -1 integer[] _int4
+ ch 1 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 1 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+select typname, typtypmod, typbasetype::regtype, typelem::regtype from pg_type where typname in ('dom', 'dom2', 'domi', 'domi2', 'domc', 'dv', 'doma', 'dcp', 'dcpa', 'dt') order by 1;
+ typname | typtypmod |    typbasetype    | typelem 
+---------+-----------+-------------------+---------
+ dcp     |        -1 | cp                | -
+ dcpa    |        -1 | cp[]              | -
+ dom     |        -1 | integer           | -
+ dom2    |        -1 | dom               | -
+ doma    |        -1 | dom[]             | -
+ domc    |         8 | character[]       | -
+ domi    |        -1 | integer[]         | -
+ domi2   |        -1 | domi              | -
+ dt      |        -1 | text[]            | -
+ dv      |         9 | character varying | -
+(10 rows)
+
+select * from dump('cp');
+          l           
+----------------------
+ i 0 -1 domi domi
+ a 1 -1 dom[] _dom
+ d 0 -1 dom dom
+ ia 1 -1 domi[] _domi
+ c 0 -1 domc domc
+(5 rows)
+
+create table ctas as table t; select * from dump('ctas'); select * from ctas order by k;
+SELECT 3
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+ k | d | d2 |    i    |   i2    |        c        | v |  da   |   a   |  a2   |       ia        |       ca       |  va   |  x  |      xx       |       ch        |                  r                   |        ra         |     dr     |     dra     |   tt    
+---+---+----+---------+---------+-----------------+---+-------+-------+-------+-----------------+----------------+-------+-----+---------------+-----------------+--------------------------------------+-------------------+------------+-------------+---------
+ 1 | 1 |  2 | {1,2}   | {3}     | {"ab  ","c   "} | v | {4,5} | {6,7} | {8}   | {"{1,2}","{3}"} | {"{\"a   \"}"} | {q}   | {9} | {{1,2},{3,4}} | {"x   ","yz  "} | ({1},{2},3,"{""{4}""}","{""e   ""}") | {"({1},{2},3,,)"} | ({5},,6,,) | {"(,,7,,)"} | {t1,t2}
+ 2 | 5 |  6 | {7,8,9} | {1,2,3} | {}              | w | {}    | {1}   | {2,3} |                 |                | {r,s} |     |               | {abcd}          |                                      |                   |            |             | {}
+ 3 |   |    |         |         |                 |   |       |       |       |                 |                |       |     |               |                 |                                      |                   |            |             | 
+(3 rows)
+
+select * into sinto from t; select * from dump('sinto'); select count(*) from sinto;
+SELECT 3
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+ count 
+-------
+     3
+(1 row)
+
+create table nodata as select * from t with no data; select * from dump('nodata');
+CREATE TABLE AS
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+create view vw as select * from t; select * from dump('vw'); select * from vw order by k;
+CREATE VIEW
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+ k | d | d2 |    i    |   i2    |        c        | v |  da   |   a   |  a2   |       ia        |       ca       |  va   |  x  |      xx       |       ch        |                  r                   |        ra         |     dr     |     dra     |   tt    
+---+---+----+---------+---------+-----------------+---+-------+-------+-------+-----------------+----------------+-------+-----+---------------+-----------------+--------------------------------------+-------------------+------------+-------------+---------
+ 1 | 1 |  2 | {1,2}   | {3}     | {"ab  ","c   "} | v | {4,5} | {6,7} | {8}   | {"{1,2}","{3}"} | {"{\"a   \"}"} | {q}   | {9} | {{1,2},{3,4}} | {"x   ","yz  "} | ({1},{2},3,"{""{4}""}","{""e   ""}") | {"({1},{2},3,,)"} | ({5},,6,,) | {"(,,7,,)"} | {t1,t2}
+ 2 | 5 |  6 | {7,8,9} | {1,2,3} | {}              | w | {}    | {1}   | {2,3} |                 |                | {r,s} |     |               | {abcd}          |                                      |                   |            |             | {}
+ 3 |   |    |         |         |                 |   |       |       |       |                 |                |       |     |               |                 |                                      |                   |            |             | 
+(3 rows)
+
+create materialized view mv as select * from t; select * from dump('mv'); select * from mv order by k;
+SELECT 3
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+ k | d | d2 |    i    |   i2    |        c        | v |  da   |   a   |  a2   |       ia        |       ca       |  va   |  x  |      xx       |       ch        |                  r                   |        ra         |     dr     |     dra     |   tt    
+---+---+----+---------+---------+-----------------+---+-------+-------+-------+-----------------+----------------+-------+-----+---------------+-----------------+--------------------------------------+-------------------+------------+-------------+---------
+ 1 | 1 |  2 | {1,2}   | {3}     | {"ab  ","c   "} | v | {4,5} | {6,7} | {8}   | {"{1,2}","{3}"} | {"{\"a   \"}"} | {q}   | {9} | {{1,2},{3,4}} | {"x   ","yz  "} | ({1},{2},3,"{""{4}""}","{""e   ""}") | {"({1},{2},3,,)"} | ({5},,6,,) | {"(,,7,,)"} | {t1,t2}
+ 2 | 5 |  6 | {7,8,9} | {1,2,3} | {}              | w | {}    | {1}   | {2,3} |                 |                | {r,s} |     |               | {abcd}          |                                      |                   |            |             | {}
+ 3 |   |    |         |         |                 |   |       |       |       |                 |                |       |     |               |                 |                                      |                   |            |             | 
+(3 rows)
+
+create table lk (like t); select * from dump('lk');
+CREATE TABLE
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+create table inh () inherits (t); select * from dump('inh'); drop table inh;
+CREATE TABLE
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+DROP TABLE
+create temp table tmp as select * from t; select * from dump('tmp'); select i, i2, c, da, ia, dra from tmp order by k;
+SELECT 3
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+    i    |   i2    |        c        |  da   |       ia        |     dra     
+---------+---------+-----------------+-------+-----------------+-------------
+ {1,2}   | {3}     | {"ab  ","c   "} | {4,5} | {"{1,2}","{3}"} | {"(,,7,,)"}
+ {7,8,9} | {1,2,3} | {}              | {}    |                 | 
+         |         |                 |       |                 | 
+(3 rows)
+
+insert into ctas select * from t; insert into lk select * from t; insert into ctas (i, ia) values ('{5,6}', '{"{7}"}'); select i, ia, i[2], (ia[1])[1] from ctas where k is null;
+INSERT 0 3
+INSERT 0 3
+INSERT 0 1
+   i   |   ia    | i | ia 
+-------+---------+---+----
+ {5,6} | {"{7}"} | 6 |  7
+(1 row)
+
+create table un as select * from t union all select * from t; select * from dump('un'); select i, i2, c, ia, da from un where k = 1;
+SELECT 6
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+   i   | i2  |        c        |       ia        |  da   
+-------+-----+-----------------+-----------------+-------
+ {1,2} | {3} | {"ab  ","c   "} | {"{1,2}","{3}"} | {4,5}
+ {1,2} | {3} | {"ab  ","c   "} | {"{1,2}","{3}"} | {4,5}
+(2 rows)
+
+create table un2 as select i, i2, c from t union select i, i2, c from t; select * from dump('un2'); select * from un2 order by 1;
+SELECT 3
+          l          
+---------------------
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+(3 rows)
+
+    i    |   i2    |        c        
+---------+---------+-----------------
+ {1,2}   | {3}     | {"ab  ","c   "}
+ {7,8,9} | {1,2,3} | {}
+         |         | 
+(3 rows)
+
+create table un3 as select i, i2, da from t union all select '{1}'::int[], '{2}'::int[], '{3}'::int[]; select * from dump('un3'); select * from un3;
+SELECT 4
+            l            
+-------------------------
+ i 0 -1 integer[] _int4
+ i2 0 -1 integer[] _int4
+ da 0 -1 dom[] _dom
+(3 rows)
+
+    i    |   i2    |  da   
+---------+---------+-------
+ {1,2}   | {3}     | {4,5}
+ {7,8,9} | {1,2,3} | {}
+         |         | 
+ {1}     | {2}     | {3}
+(4 rows)
+
+create table un4 as select i from t union all select i2 from t; select * from dump('un4');
+SELECT 6
+           l            
+------------------------
+ i 0 -1 integer[] _int4
+(1 row)
+
+create table un5 as select i from t except select i from t where k = 1; select * from dump('un5');
+SELECT 2
+        l         
+------------------
+ i 0 -1 domi domi
+(1 row)
+
+create table va as values ('{1}'::domi, '{"{2}"}'::domi[], '{3}'::dom[], '{ab}'::domc), ('{4}'::domi, null, null, '{c}'::domc); select * from dump('va'); select * from va;
+SELECT 2
+             l             
+---------------------------
+ column1 0 -1 domi domi
+ column2 0 -1 domi[] _domi
+ column3 0 -1 dom[] _dom
+ column4 0 -1 domc domc
+(4 rows)
+
+ column1 | column2 | column3 | column4  
+---------+---------+---------+----------
+ {1}     | {"{2}"} | {3}     | {"ab  "}
+ {4}     |         |         | {"c   "}
+(2 rows)
+
+create table va2 as select * from (values ('{1}'::domi, '{1}'::doma), ('{4}'::int[], '{5}'::doma)) w(p, q); select * from dump('va2');
+SELECT 2
+           l            
+------------------------
+ p 0 -1 integer[] _int4
+ q 0 -1 doma doma
+(2 rows)
+
+create table ca as select case when k = 1 then i else i end c1, case when k = 1 then i else x end c2, coalesce(i, i) c3, coalesce(i, x) c4, coalesce(i2, i2) c5, case when k = 1 then a else a end c6, coalesce(ia, ia) c7, coalesce(da, da) c8, nullif(i, i2) c9, coalesce(c, c) c10, greatest(d, d) c11, greatest(i, i) c12 from t; select * from dump('ca'); select * from ca;
+SELECT 3
+            l            
+-------------------------
+ c1 0 -1 domi domi
+ c2 0 -1 integer[] _int4
+ c3 0 -1 domi domi
+ c4 0 -1 integer[] _int4
+ c5 0 -1 domi2 domi2
+ c6 0 -1 dom[] _dom
+ c7 0 -1 domi[] _domi
+ c8 0 -1 doma doma
+ c9 0 -1 integer[] _int4
+ c10 0 -1 domc domc
+ c11 0 -1 dom dom
+ c12 0 -1 domi domi
+(12 rows)
+
+   c1    |  c2   |   c3    |   c4    |   c5    |  c6   |       c7        |  c8   |   c9    |       c10       | c11 |   c12   
+---------+-------+---------+---------+---------+-------+-----------------+-------+---------+-----------------+-----+---------
+ {1,2}   | {1,2} | {1,2}   | {1,2}   | {3}     | {6,7} | {"{1,2}","{3}"} | {4,5} | {1,2}   | {"ab  ","c   "} |   1 | {1,2}
+ {7,8,9} |       | {7,8,9} | {7,8,9} | {1,2,3} | {1}   |                 | {}    | {7,8,9} | {}              |   5 | {7,8,9}
+         |       |         |         |         |       |                 |       |         |                 |     | 
+(3 rows)
+
+create table sq as select * from (select i, i2, a, ia, c, da, dra, r from t) s; select * from dump('sq'); select * from sq;
+SELECT 3
+          l           
+----------------------
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ a 0 -1 dom[] _dom
+ ia 0 -1 domi[] _domi
+ c 0 -1 domc domc
+ da 0 -1 doma doma
+ dra 0 -1 dcpa dcpa
+ r 0 -1 cp cp
+(8 rows)
+
+    i    |   i2    |   a   |       ia        |        c        |  da   |     dra     |                  r                   
+---------+---------+-------+-----------------+-----------------+-------+-------------+--------------------------------------
+ {1,2}   | {3}     | {6,7} | {"{1,2}","{3}"} | {"ab  ","c   "} | {4,5} | {"(,,7,,)"} | ({1},{2},3,"{""{4}""}","{""e   ""}")
+ {7,8,9} | {1,2,3} | {1}   |                 | {}              | {}    |             | 
+         |         |       |                 |                 |       |             | 
+(3 rows)
+
+create table ct as with w as (select i, i2, a, ia, c, da from t), m as materialized (select * from w) select * from m; select * from dump('ct'); select * from ct;
+SELECT 3
+          l           
+----------------------
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ a 0 -1 dom[] _dom
+ ia 0 -1 domi[] _domi
+ c 0 -1 domc domc
+ da 0 -1 doma doma
+(6 rows)
+
+    i    |   i2    |   a   |       ia        |        c        |  da   
+---------+---------+-------+-----------------+-----------------+-------
+ {1,2}   | {3}     | {6,7} | {"{1,2}","{3}"} | {"ab  ","c   "} | {4,5}
+ {7,8,9} | {1,2,3} | {1}   |                 | {}              | {}
+         |         |       |                 |                 | 
+(3 rows)
+
+create table rc as with recursive w as (select 1 as n, i, da from t where k = 1 union all select n + 1, i, da from w where n < 3) select * from w; select * from dump('rc'); select * from rc;
+SELECT 3
+          l          
+---------------------
+ n 0 -1 integer int4
+ i 0 -1 domi domi
+ da 0 -1 doma doma
+(3 rows)
+
+ n |   i   |  da   
+---+-------+-------
+ 1 | {1,2} | {4,5}
+ 2 | {1,2} | {4,5}
+ 3 | {1,2} | {4,5}
+(3 rows)
+
+create table ju as select * from (select i, i2, c, k from t) p join (select i, i2, c, v from t) q using (i, i2, c); select * from dump('ju'); select * from ju order by k;
+SELECT 2
+          l          
+---------------------
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ k 0 -1 integer int4
+ v 0 -1 dv dv
+(5 rows)
+
+    i    |   i2    |        c        | k | v 
+---------+---------+-----------------+---+---
+ {1,2}   | {3}     | {"ab  ","c   "} | 1 | v
+ {7,8,9} | {1,2,3} | {}              | 2 | w
+(2 rows)
+
+create table jf as select * from (select i, k from t where k < 3) p full join (select i, v from t where k > 1) q using (i); select * from dump('jf'); select * from jf order by k;
+SELECT 3
+          l          
+---------------------
+ i 0 -1 domi domi
+ k 0 -1 integer int4
+ v 0 -1 dv dv
+(3 rows)
+
+    i    | k | v 
+---------+---+---
+ {1,2}   | 1 | 
+ {7,8,9} | 2 | w
+         |   | 
+(3 rows)
+
+create table jl as select p.i, q.a, q.ia, q.da from t p left join t q on q.k = p.k + 1; select * from dump('jl'); select * from jl;
+SELECT 3
+          l           
+----------------------
+ i 0 -1 domi domi
+ a 0 -1 dom[] _dom
+ ia 0 -1 domi[] _domi
+ da 0 -1 doma doma
+(4 rows)
+
+    i    |  a  | ia | da 
+---------+-----+----+----
+ {1,2}   | {1} |    | {}
+ {7,8,9} |     |    | 
+         |     |    | 
+(3 rows)
+
+create function f1() returns domi language sql as $$ select '{1,2}'::int[] $$;
+CREATE FUNCTION
+create function f2() returns setof domi language sql as $$ select i from t $$;
+CREATE FUNCTION
+create function f3() returns table (i domi, a dom[], ia domi[], c domc) language sql as $$ select i, a, ia, c from t $$;
+CREATE FUNCTION
+create function f4() returns setof t language sql as $$ select * from t $$;
+CREATE FUNCTION
+create function f5(out o domi2, out p doma) language plpgsql as $$ begin o := '{1}'; p := '{2}'; end $$;
+CREATE FUNCTION
+create function f6(domi) returns domi language sql as $$ select $1 $$;
+CREATE FUNCTION
+create function f7(cp) returns cp language sql as $$ select $1 $$;
+CREATE FUNCTION
+create table fn as select f1() c1, f6(i) c2, (f7(r)).i c3, (f7(r)).a c4, (r).ia c5, (r).c c6 from t; select * from dump('fn'); select * from fn;
+SELECT 3
+          l           
+----------------------
+ c1 0 -1 domi domi
+ c2 0 -1 domi domi
+ c3 0 -1 domi domi
+ c4 0 -1 dom[] _dom
+ c5 0 -1 domi[] _domi
+ c6 0 -1 domc domc
+(6 rows)
+
+  c1   |   c2    | c3  | c4  |   c5    |    c6    
+-------+---------+-----+-----+---------+----------
+ {1,2} | {1,2}   | {1} | {2} | {"{4}"} | {"e   "}
+ {1,2} | {7,8,9} |     |     |         | 
+ {1,2} |         |     |     |         | 
+(3 rows)
+
+create table fn2 as select * from f2(); select * from dump('fn2'); select * from fn2;
+SELECT 3
+         l         
+-------------------
+ f2 0 -1 domi domi
+(1 row)
+
+   f2    
+---------
+ {1,2}
+ {7,8,9}
+ 
+(3 rows)
+
+create table fn3 as select * from f3(); select * from dump('fn3'); select * from fn3;
+SELECT 3
+          l           
+----------------------
+ i 0 -1 domi domi
+ a 0 -1 dom[] _dom
+ ia 0 -1 domi[] _domi
+ c 0 -1 domc domc
+(4 rows)
+
+    i    |   a   |       ia        |        c        
+---------+-------+-----------------+-----------------
+ {1,2}   | {6,7} | {"{1,2}","{3}"} | {"ab  ","c   "}
+ {7,8,9} | {1}   |                 | {}
+         |       |                 | 
+(3 rows)
+
+create table fn4 as select * from f4(); select * from dump('fn4'); select count(*) from fn4;
+SELECT 3
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+ count 
+-------
+     3
+(1 row)
+
+create table fn5 as select * from f5(); select * from dump('fn5'); select * from fn5;
+SELECT 1
+         l          
+--------------------
+ o 0 -1 domi2 domi2
+ p 0 -1 doma doma
+(2 rows)
+
+  o  |  p  
+-----+-----
+ {1} | {2}
+(1 row)
+
+create table ag as select min(i) c1, max(i2) c2, max(a) c3, array_agg(d) c4, array_agg(i) c5, min(d) c6, min(da) c7, min(c) c8, array_agg(k) c9, count(i) c10, min(v) c11 from t where k = 1; select * from dump('ag'); select * from ag;
+SELECT 1
+            l             
+--------------------------
+ c1 0 -1 integer[] _int4
+ c2 0 -1 integer[] _int4
+ c3 0 -1 dom[] _dom
+ c4 0 -1 dom[] _dom
+ c5 0 -1 integer[] _int4
+ c6 0 -1 integer int4
+ c7 0 -1 dom[] _dom
+ c8 0 -1 bpchar[] _bpchar
+ c9 0 -1 integer[] _int4
+ c10 0 -1 bigint int8
+ c11 0 -1 text text
+(11 rows)
+
+  c1   | c2  |  c3   | c4  |   c5    | c6 |  c7   |       c8        | c9  | c10 | c11 
+-------+-----+-------+-----+---------+----+-------+-----------------+-----+-----+-----
+ {1,2} | {3} | {6,7} | {1} | {{1,2}} |  1 | {4,5} | {"ab  ","c   "} | {1} |   1 | v
+(1 row)
+
+create table gr as select i, i2, a, count(*) n from t group by i, i2, a; select * from dump('gr'); select * from gr order by 1;
+SELECT 3
+          l          
+---------------------
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ a 0 -1 dom[] _dom
+ n 0 -1 bigint int8
+(4 rows)
+
+    i    |   i2    |   a   | n 
+---------+---------+-------+---
+ {1,2}   | {3}     | {6,7} | 1
+ {7,8,9} | {1,2,3} | {1}   | 1
+         |         |       | 1
+(3 rows)
+
+create table gs as select i, da, count(*) n from t group by rollup (i, da); select * from dump('gs'); select * from gs order by 1, 2, 3;
+SELECT 7
+         l          
+--------------------
+ i 0 -1 domi domi
+ da 0 -1 doma doma
+ n 0 -1 bigint int8
+(3 rows)
+
+    i    |  da   | n 
+---------+-------+---
+ {1,2}   | {4,5} | 1
+ {1,2}   |       | 1
+ {7,8,9} | {}    | 1
+ {7,8,9} |       | 1
+         |       | 1
+         |       | 1
+         |       | 3
+(7 rows)
+
+create table di as select distinct i, c from t; select * from dump('di'); select * from di order by 1;
+SELECT 3
+        l         
+------------------
+ i 0 -1 domi domi
+ c 0 -1 domc domc
+(2 rows)
+
+    i    |        c        
+---------+-----------------
+ {1,2}   | {"ab  ","c   "}
+ {7,8,9} | {}
+         | 
+(3 rows)
+
+create table wi as select first_value(i) over (order by k) c1, lag(i2) over (order by k) c2, lag(a) over (order by k) c3, max(i) over (order by k) c4, last_value(ia) over () c5, nth_value(da, 1) over (order by k) c6 from t; select * from dump('wi'); select * from wi;
+SELECT 3
+            l            
+-------------------------
+ c1 0 -1 domi domi
+ c2 0 -1 domi2 domi2
+ c3 0 -1 dom[] _dom
+ c4 0 -1 integer[] _int4
+ c5 0 -1 domi[] _domi
+ c6 0 -1 doma doma
+(6 rows)
+
+  c1   |   c2    |  c3   |   c4    | c5 |  c6   
+-------+---------+-------+---------+----+-------
+ {1,2} |         |       | {1,2}   |    | {4,5}
+ {1,2} | {3}     | {6,7} | {7,8,9} |    | {4,5}
+ {1,2} | {1,2,3} | {1}   | {7,8,9} |    | {4,5}
+(3 rows)
+
+create table su as select i[1] c1, i2[1] c2, a[1] c3, a[1:1] c4, i[1:2] c5, ia[1] c6, (ia[1])[2] c7, c[1] c8, da[1] c9, da[1:2] c10, xx[1][2] c11, ch[1] c12, tt[1] c13, dra[1] c14, (dra[1]).d c15, va[1] c16, ca[1] c17, a2[1] c18, ia[1:1] c19 from t; select * from dump('su'); select * from su;
+SELECT 3
+              l              
+-----------------------------
+ c1 0 -1 integer int4
+ c2 0 -1 integer int4
+ c3 0 -1 dom dom
+ c4 0 -1 dom[] _dom
+ c5 0 -1 integer[] _int4
+ c6 0 -1 domi domi
+ c7 0 -1 integer int4
+ c8 0 8 character(4) bpchar
+ c9 0 -1 dom dom
+ c10 0 -1 dom[] _dom
+ c11 0 -1 integer int4
+ c12 0 8 character(4) bpchar
+ c13 0 -1 text text
+ c14 0 -1 cp cp
+ c15 0 -1 dom dom
+ c16 0 -1 dv dv
+ c17 0 -1 domc domc
+ c18 0 -1 dom2 dom2
+ c19 0 -1 domi[] _domi
+(19 rows)
+
+ c1 | c2 | c3 | c4  |  c5   |  c6   | c7 |  c8  | c9 |  c10  | c11 | c12  | c13 |   c14   | c15 | c16 |   c17    | c18 |    c19    
+----+----+----+-----+-------+-------+----+------+----+-------+-----+------+-----+---------+-----+-----+----------+-----+-----------
+  1 |  3 |  6 | {6} | {1,2} | {1,2} |  2 | ab   |  4 | {4,5} |   2 | x    | t1  | (,,7,,) |   7 | q   | {"a   "} |   8 | {"{1,2}"}
+  7 |  1 |  1 | {1} | {7,8} |       |    |      |    | {}    |     | abcd |     |         |     | r   |          |   2 | 
+    |    |    |     |       |       |    |      |    |       |     |      |     |         |     |     |          |     | 
+(3 rows)
+
+create table us as select unnest(i) c1, unnest(a) c2, unnest(da) c3, unnest(c) c4, unnest(i2) c5 from t; select * from dump('us'); select * from us;
+SELECT 5
+           l           
+-----------------------
+ c1 0 -1 integer int4
+ c2 0 -1 dom dom
+ c3 0 -1 dom dom
+ c4 0 -1 bpchar bpchar
+ c5 0 -1 integer int4
+(5 rows)
+
+ c1 | c2 | c3 |  c4  | c5 
+----+----+----+------+----
+  1 |  6 |  4 | ab   |  3
+  2 |  7 |  5 | c    |   
+  7 |  1 |    |      |  1
+  8 |    |    |      |  2
+  9 |    |    |      |  3
+(5 rows)
+
+create table us2 as select * from t, unnest(i, a, ia, c, da) u(p, q, s, w, y) where k = 1; select l from dump('us2') offset 21; select p, q, s, w, y from us2;
+SELECT 2
+          l           
+----------------------
+ p 0 -1 integer int4
+ q 0 -1 dom dom
+ s 0 -1 domi domi
+ w 0 -1 bpchar bpchar
+ y 0 -1 dom dom
+(5 rows)
+
+ p | q |   s   |  w   | y 
+---+---+-------+------+---
+ 1 | 6 | {1,2} | ab   | 4
+ 2 | 7 | {3}   | c    | 5
+(2 rows)
+
+create table us3 as select u.* from t, unnest(ia) with ordinality u(p, n); select * from dump('us3'); select * from us3;
+SELECT 2
+         l          
+--------------------
+ p 0 -1 domi domi
+ n 0 -1 bigint int8
+(2 rows)
+
+   p   | n 
+-------+---
+ {1,2} | 1
+ {3}   | 2
+(2 rows)
+
+create table op as select i || 5 c1, i || i2 c2, array_append(a, 3::dom) c3, array_cat(i, x) c4, a || a c5, array_remove(i, 1) c6, array[d, d] c9, i::int[] c10, x::domi c11, array(select i from t) c12, array(select d from t) c13, (select i from t where k = 1) c14 from t where k = 1; select * from dump('op'); select * from op;
+SELECT 1
+            l             
+--------------------------
+ c1 0 -1 integer[] _int4
+ c2 0 -1 integer[] _int4
+ c3 0 -1 dom[] _dom
+ c4 0 -1 integer[] _int4
+ c5 0 -1 dom[] _dom
+ c6 0 -1 integer[] _int4
+ c9 0 -1 dom[] _dom
+ c10 0 -1 integer[] _int4
+ c11 0 -1 domi domi
+ c12 0 -1 domi[] _domi
+ c13 0 -1 dom[] _dom
+ c14 0 -1 domi domi
+(12 rows)
+
+   c1    |   c2    |   c3    |   c4    |    c5     | c6  |  c9   |  c10  | c11 |           c12            |    c13     |  c14  
+---------+---------+---------+---------+-----------+-----+-------+-------+-----+--------------------------+------------+-------
+ {1,2,5} | {1,2,3} | {6,7,3} | {1,2,9} | {6,7,6,7} | {2} | {1,1} | {1,2} | {9} | {"{1,2}","{7,8,9}",NULL} | {1,5,NULL} | {1,2}
+(1 row)
+
+create table rw as select r, ra, dr, dra, row(i, a) from t; 
+ERROR:  column "row" has pseudo-type record
+create table rw as select r, ra, dr, dra, (dr).i, (dr).d, (ra[1]).a from t; select * from dump('rw'); select * from rw;
+SELECT 3
+         l          
+--------------------
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ i 0 -1 domi domi
+ d 0 -1 dom dom
+ a 0 -1 dom[] _dom
+(7 rows)
+
+                  r                   |        ra         |     dr     |     dra     |  i  | d |  a  
+--------------------------------------+-------------------+------------+-------------+-----+---+-----
+ ({1},{2},3,"{""{4}""}","{""e   ""}") | {"({1},{2},3,,)"} | ({5},,6,,) | {"(,,7,,)"} | {5} | 6 | {2}
+                                      |                   |            |             |     |   | 
+                                      |                   |            |             |     |   | 
+(3 rows)
+
+with ins as (insert into lk (k, i, i2, a, ia, da, c) values (10, '{1}', '{2}', '{3}', '{"{4}"}', '{5}', '{f}') returning i, i2, a, ia, da, c) select pg_typeof(i), pg_typeof(i2), pg_typeof(a), pg_typeof(ia), pg_typeof(da), pg_typeof(c), ins.* from ins;
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof |  i  | i2  |  a  |   ia    | da  |    c     
+-----------+-----------+-----------+-----------+-----------+-----------+-----+-----+-----+---------+-----+----------
+ domi      | domi2     | dom[]     | domi[]    | doma      | domc      | {1} | {2} | {3} | {"{4}"} | {5} | {"f   "}
+(1 row)
+
+insert into lk (k, i, i2, ia) values (11, '{1}', '{2}', '{"{4}"}') returning *; update lk set i[2] = 7, i2 = i2 || 4 where k = 11 returning i, i2, ia; delete from lk where k = 11 returning i, ia, c;
+ k  | d | d2 |  i  | i2  | c | v | da | a | a2 |   ia    | ca | va | x | xx | ch | r | ra | dr | dra | tt 
+----+---+----+-----+-----+---+---+----+---+----+---------+----+----+---+----+----+---+----+----+-----+----
+ 11 |   |    | {1} | {2} |   |   |    |   |    | {"{4}"} |    |    |   |    |    |   |    |    |     | 
+(1 row)
+
+INSERT 0 1
+   i   |  i2   |   ia    
+-------+-------+---------
+ {1,7} | {2,4} | {"{4}"}
+(1 row)
+
+UPDATE 1
+   i   |   ia    | c 
+-------+---------+---
+ {1,7} | {"{4}"} | 
+(1 row)
+
+DELETE 1
+insert into ctas (i2) values ('{1,2,3,4}'); insert into ctas (d) values (99); insert into ctas (a) values ('{99}'); insert into ctas (da) values ('{99}'); insert into lk (i2) values ('{1,2,3,4}');
+ERROR:  value for domain domi2 violates check constraint "domi2_check"
+ERROR:  value for domain dom violates check constraint "dom_check"
+ERROR:  value for domain dom violates check constraint "dom_check"
+LINE 1: insert into ctas (a) values ('{99}');
+                                     ^
+ERROR:  value for domain dom violates check constraint "dom_check"
+LINE 1: insert into ctas (da) values ('{99}');
+                                      ^
+ERROR:  value for domain domi2 violates check constraint "domi2_check"
+select i, i2, c, v, da, a, a2, ia, ca, va, x, xx, ch, r, ra, dr, dra from t \gdesc
+ Column |         Type         
+--------+----------------------
+ i      | integer[]
+ i2     | integer[]
+ c      | character(4)[]
+ v      | character varying(5)
+ da     | dom[]
+ a      | dom[]
+ a2     | dom2[]
+ ia     | domi[]
+ ca     | domc[]
+ va     | dv[]
+ x      | integer[]
+ xx     | integer[]
+ ch     | character(4)[]
+ r      | cp
+ ra     | cp[]
+ dr     | cp
+ dra    | cp[]
+(17 rows)
+
+select * from vw \gdesc
+ Column |         Type         
+--------+----------------------
+ k      | integer
+ d      | integer
+ d2     | integer
+ i      | integer[]
+ i2     | integer[]
+ c      | character(4)[]
+ v      | character varying(5)
+ da     | dom[]
+ a      | dom[]
+ a2     | dom2[]
+ ia     | domi[]
+ ca     | domc[]
+ va     | dv[]
+ x      | integer[]
+ xx     | integer[]
+ ch     | character(4)[]
+ r      | cp
+ ra     | cp[]
+ dr     | cp
+ dra    | cp[]
+ tt     | text[]
+(21 rows)
+
+select i, a, ia from t union all select i, a, ia from t \gdesc
+ Column |   Type    
+--------+-----------
+ i      | integer[]
+ a      | dom[]
+ ia     | domi[]
+(3 rows)
+
+select f1(), min(i), array_agg(d), array_agg(a) from t \gdesc
+  Column   |   Type    
+-----------+-----------
+ f1        | integer[]
+ min       | integer[]
+ array_agg | dom[]
+ array_agg | dom[]
+(4 rows)
+
+insert into lk (k) values (12) returning i, i2, a, ia, da, c \gdesc
+ Column |      Type      
+--------+----------------
+ i      | integer[]
+ i2     | integer[]
+ a      | dom[]
+ ia     | domi[]
+ da     | dom[]
+ c      | character(4)[]
+(6 rows)
+
+select pg_typeof(i), pg_typeof(i2), pg_typeof(c), pg_typeof(da), pg_typeof(a), pg_typeof(ia), pg_typeof(dr), pg_typeof(dra), pg_typeof(i[1]), pg_typeof(ia[1]), pg_typeof(da[1]) from ctas where k = 1;
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------
+ domi      | domi2     | domc      | doma      | dom[]     | domi[]    | dcp       | dcpa      | integer   | domi      | dom
+ domi      | domi2     | domc      | doma      | dom[]     | domi[]    | dcp       | dcpa      | integer   | domi      | dom
+(2 rows)
+
+select pg_typeof(i), pg_typeof(i2), pg_typeof(c), pg_typeof(da), pg_typeof(a), pg_typeof(ia), pg_typeof(dr), pg_typeof(dra) from vw where k = 1;
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------
+ domi      | domi2     | domc      | doma      | dom[]     | domi[]    | dcp       | dcpa
+(1 row)
+
+alter table ctas add column n1 domi, add column n2 domi[], alter column i type int[], alter column x type domi, alter column a type doma; select * from dump('ctas'); select i, x, a, n1, n2 from ctas order by k;
+ALTER TABLE
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 1 -1 integer[] _int4
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 doma doma
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 domi domi
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+ n1 0 -1 domi domi
+ n2 1 -1 domi[] _domi
+(23 rows)
+
+    i    |  x  |   a   | n1 | n2 
+---------+-----+-------+----+----
+ {1,2}   | {9} | {6,7} |    | 
+ {1,2}   | {9} | {6,7} |    | 
+ {7,8,9} |     | {1}   |    | 
+ {7,8,9} |     | {1}   |    | 
+         |     |       |    | 
+         |     |       |    | 
+ {5,6}   |     |       |    | 
+(7 rows)
+
+create table pt (k int, i domi, ia domi[], x int[]) partition by list (k); create table pt1 partition of pt for values in (1); select * from dump('pt'); select * from dump('pt1'); insert into pt values (1, '{1}', '{"{2}"}'::domi[], '{3}'); select * from pt;
+CREATE TABLE
+CREATE TABLE
+           l            
+------------------------
+ k 0 -1 integer int4
+ i 0 -1 domi domi
+ ia 1 -1 domi[] _domi
+ x 1 -1 integer[] _int4
+(4 rows)
+
+           l            
+------------------------
+ k 0 -1 integer int4
+ i 0 -1 domi domi
+ ia 0 -1 domi[] _domi
+ x 0 -1 integer[] _int4
+(4 rows)
+
+INSERT 0 1
+ k |  i  |   ia    |  x  
+---+-----+---------+-----
+ 1 | {1} | {"{2}"} | {3}
+(1 row)
+
+create view vv as select * from vw; create table cc as select * from vv; select * from dump('vv'); select * from dump('cc'); select i, ia, da, c, dra from cc order by k;
+CREATE VIEW
+SELECT 3
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ i 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+    i    |       ia        |  da   |        c        |     dra     
+---------+-----------------+-------+-----------------+-------------
+ {1,2}   | {"{1,2}","{3}"} | {4,5} | {"ab  ","c   "} | {"(,,7,,)"}
+ {7,8,9} |                 | {}    | {}              | 
+         |                 |       |                 | 
+(3 rows)
+
+create or replace view vw as select * from t; alter view vv rename column i to j; select * from dump('vv'); select pg_get_viewdef('vv'::regclass, true);
+CREATE VIEW
+ALTER VIEW
+               l               
+-------------------------------
+ k 0 -1 integer int4
+ d 0 -1 dom dom
+ d2 0 -1 dom2 dom2
+ j 0 -1 domi domi
+ i2 0 -1 domi2 domi2
+ c 0 -1 domc domc
+ v 0 -1 dv dv
+ da 0 -1 doma doma
+ a 0 -1 dom[] _dom
+ a2 0 -1 dom2[] _dom2
+ ia 0 -1 domi[] _domi
+ ca 0 -1 domc[] _domc
+ va 0 -1 dv[] _dv
+ x 0 -1 integer[] _int4
+ xx 0 -1 integer[] _int4
+ ch 0 8 character(4)[] _bpchar
+ r 0 -1 cp cp
+ ra 0 -1 cp[] _cp
+ dr 0 -1 dcp dcp
+ dra 0 -1 dcpa dcpa
+ tt 0 -1 dt dt
+(21 rows)
+
+ pg_get_viewdef 
+----------------
+  SELECT k,    +
+     d,        +
+     d2,       +
+     i AS j,   +
+     i2,       +
+     c,        +
+     v,        +
+     da,       +
+     a,        +
+     a2,       +
+     ia,       +
+     ca,       +
+     va,       +
+     x,        +
+     xx,       +
+     ch,       +
+     r,        +
+     ra,       +
+     dr,       +
+     dra,      +
+     tt        +
+    FROM vw;
+(1 row)
+
+refresh materialized view mv; select i, ia from mv order by k;
+REFRESH MATERIALIZED VIEW
+    i    |       ia        
+---------+-----------------
+ {1,2}   | {"{1,2}","{3}"}
+ {7,8,9} | 
+         | 
+(3 rows)
+

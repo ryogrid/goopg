@@ -1,0 +1,15 @@
+create domain domi as int[]; create domain domi2 as domi; create domain dom as int; create domain doma as dom[];
+create table t (k int, i domi, j domi2, a dom[], da doma, x int[]); insert into t values (1, '{1,2}', '{3}', '{4}', '{5}', '{6}'), (2, '{7,8,9}', null, null, '{1,2}', '{7}'), (3, null, '{}', '{4}', null, '{8}');
+select array_agg(i order by k), array_agg(j order by k), array_agg(da order by k), pg_typeof(array_agg(i)), pg_typeof(array_agg(da)) from t;
+select array_agg(x order by k), pg_typeof(array_agg(x)) from t;
+select array_agg(i order by k) over (order by k) from t;
+select array(select i from t order by k), array(select da from t order by k), pg_typeof(array(select i from t));
+select (array(select i from t order by k))[2], (array(select i from t order by k))[2][1];
+select array_length(array_agg(i), 1), array_ndims(array_agg(i)) from t;
+select unnest(array_agg(i order by k)) from t;
+select k, unnest(i), unnest(a), unnest(da) from t where k = 1;
+select pg_typeof(unnest(i)), pg_typeof(unnest(a)), pg_typeof(unnest(da)), pg_typeof(unnest(j)) from t where k = 1;
+create table us as select unnest(i) c1, unnest(a) c2, unnest(da) c3, unnest(j) c5 from t; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'us'::regclass and attnum > 0 order by attnum;
+create table us4 as select u.p, u.q from t, unnest(a, da) u(p, q); select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'us4'::regclass and attnum > 0 order by attnum;
+create table us5 as select unnest(a) p from t; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'us5'::regclass and attnum > 0 order by attnum;
+select min(i), max(i), min(j), min(a), max(da) from t; select i from t order by i; select da, count(*) from t group by da order by da;

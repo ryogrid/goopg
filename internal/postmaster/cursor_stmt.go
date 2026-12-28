@@ -108,7 +108,7 @@ func (s *Server) cursorFields(cur *cursorEntry, dbOid uint32) []libpq.FieldDescr
 	for i, sc := range cur.Schema {
 		fields[i] = wireFieldDescription(s.cfg.Catalog, dbOid, sc.Name, sc.Type)
 		fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-		setWireTypeOverride(&fields[i], sc.WireTypeOID)
+		setWireTypeOverride(&fields[i], sc.WireOverride())
 	}
 	return fields
 }

@@ -1006,7 +1006,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 			attndims = 1
 		case domainArrayOID != 0:
 			// Domain array OIDs are dynamic too. DU-002 slice 251.
-			typOID = domainArrayOID
+			typOID, typmod = domainArrayOID, -1
 			attndims = 1
 		case compositeArrayOID != 0:
 			// Composite array OIDs are dynamic too. DU-002 slice 373.
@@ -1023,6 +1023,9 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 				attndims = 1
 			}
 		}
+	}
+	if col.NoDims {
+		attndims = 0
 	}
 	attrs := userTypeAttrsForOID(typOID)
 	switch {

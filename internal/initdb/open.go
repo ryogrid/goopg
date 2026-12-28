@@ -3805,6 +3805,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				GeneratedVirtual: ar.AttGenerated == 'v',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
+				NoDims:           ar.AttNDims == 0,
 				Collation:        columnCollation(cat, ar),
 				StatTarget:       ar.StatTarget,
 				Options:          optionsFromLiteral(ar.Options),
