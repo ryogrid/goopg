@@ -5804,37 +5804,6 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 	return true
 }
 
-// nndDetail builds the 23505 DETAIL for a NULLS-NOT-DISTINCT conflict, rendering
-// a NULL key column as the literal `null` (PostgreSQL prints
-// `Key (a)=(null) already exists.`). Datum.Format() returns "" for KindNull, so
-// NULL columns are mapped explicitly rather than via Format(). Design 0119-0004.
-func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row) string {
-	colNames := make([]string, 0, len(idx.Columns))
-	colVals := make([]string, 0, len(idx.Columns))
-	for k, idxCol := range idx.Columns {
-		if idxCol == "" {
-			// Expression key (BuildIndexValueDescription). M0148-0001c3a8.
-			name, val := expressionKeyDetail(ctx, idx, k, row, "null")
-			colNames = append(colNames, name)
-			colVals = append(colVals, val)
-			continue
-		}
-		colNames = append(colNames, pgQuoteIdent(idxCol))
-		val := "null"
-		for i, col := range cols {
-			if col.Name == idxCol && i < len(row) {
-				if !row[i].IsNull() {
-					val = detailValueText(ctx, col.Type, row[i])
-				}
-				break
-			}
-		}
-		colVals = append(colVals, val)
-	}
-	return fmt.Sprintf("Key (%s)=(%s) already exists.",
-		strings.Join(colNames, ", "), strings.Join(colVals, ", "))
-}
-
 // checkNullsNotDistinctViaHeapScan enforces NULLS NOT DISTINCT uniqueness for a
 // candidate row that has one or more NULL key columns on an NND index. Such rows
 // are never stored in the btree (encodeIndexKeyFromCols returns nil), so the
@@ -6129,7 +6098,7 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	var key []byte
 	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) != nil {
 		var vals []Datum
-		if key, err = ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, false, &vals); err == nil {
+		if key, err = ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, ctx.probeKeepsNulls(idx), &vals); err == nil {
 			keepExprValues(ctx, row, idx, vals)
 		}
 	} else if key, err = uniqueProbeKey(ctx, tbl, idx, cols, row); err == nil && indexHasExprKey(idx) {
@@ -6140,7 +6109,8 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.
-		// Under NULLS NOT DISTINCT they do, and a heap scan finds the other row.
+		// Under NULLS NOT DISTINCT they do; for an index without entries for them
+		// (probeKeepsNulls) a heap scan finds the other row.
 		// Design 0119-0004.
 		if !idx.NullsNotDistinct || !rowHasNullKeyColumn(idx, cols, row) {
 			return nil
@@ -6164,7 +6134,7 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			return (&ExecError{
 				Code:    "23505",
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
-				Detail:  nndDetail(ctx, idx, cols, row),
+				Detail:  buildUniqueConstraintDetail(ctx, idx, cols, row),
 			}).aboutConstraint(tbl, idx.Name)
 		}
 		p := beginUniqueProbe(ctx, idx, cols, nil)
@@ -6522,13 +6492,13 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 	for k, idxCol := range idx.Columns {
 		if idxCol == "" {
 			// Expression key (BuildIndexValueDescription). M0148-0001c3a8.
-			name, val := expressionKeyDetail(ctx, idx, k, row, "")
+			name, val := expressionKeyDetail(ctx, idx, k, row, "null")
 			colNames = append(colNames, name)
 			colVals = append(colVals, val)
 			continue
 		}
 		colNames = append(colNames, pgQuoteIdent(idxCol))
-		val := ""
+		val := "null"
 		for i, col := range cols {
 			if col.Name == idxCol && i < len(row) {
 				if !row[i].IsNull() {
