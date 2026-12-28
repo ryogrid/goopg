@@ -65,7 +65,7 @@ func jsonParts(d Datum, asText bool, refuse func(kind byte) string) ([]Row, erro
 	s := d.StringValue()
 	if strings.Contains(s, `\u`) {
 		if l := (&jsonLexer{in: s, lineNo: 1, needEscapes: true}); l.parse() != jsonOK {
-			return nil, jsonInputError(s, true)
+			return nil, jsonInputError(nil, s, true)
 		}
 	}
 	g := jsonGetter{s: s}

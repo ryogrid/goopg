@@ -546,7 +546,7 @@ func init() {
 		}
 		of("hstore_to_json"+suffix, func(hs []hstorePair, _ Datum) (Datum, error) { return NewStringDatum(hstoreJSON(hs, loose)), nil })
 		of("hstore_to_jsonb"+suffix, func(hs []hstorePair, _ Datum) (Datum, error) {
-			s, err := canonicalizeJSONB(hstoreJSON(hs, loose))
+			s, err := canonicalizeJSONB(nil, hstoreJSON(hs, loose))
 			return NewStringDatum(s), err
 		})
 	}

@@ -22,14 +22,14 @@ func TestJSONInputError(t *testing.T) {
 		{"[\n1,\n2,\nx]", `Token "x" is invalid.`, "JSON data, line 4: x...", false},
 		{`"\u0000"`, `\u0000 cannot be converted to text.`, `JSON data, line 1: "\u0000...`, true},
 	} {
-		e := jsonInputError(tc.in, tc.jsonb)
+		e := jsonInputError(nil, tc.in, tc.jsonb)
 		if e.Detail != tc.detail || e.Context != tc.ctx {
 			t.Errorf("%q:\n got %q / %q\nwant %q / %q", tc.in, e.Detail, e.Context, tc.detail, tc.ctx)
 		}
 	}
 	// Context keeps the last 50 bytes of a long line, with a "..." prefix.
 	long := "[" + "1," + string(make([]byte, 0)) + "\"" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "\" x]"
-	if e := jsonInputError(long, false); e.Context[:23] != "JSON data, line 1: ...a" {
+	if e := jsonInputError(nil, long, false); e.Context[:23] != "JSON data, line 1: ...a" {
 		t.Errorf("long line context: %q", e.Context)
 	}
 }

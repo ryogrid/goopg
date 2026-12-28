@@ -388,7 +388,7 @@ func evalToJSON(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context)
 		return Datum{}, err
 	}
 	if name == "to_jsonb" {
-		s, err := canonicalizeJSONB(b.String())
+		s, err := canonicalizeJSONB(ctx, b.String())
 		if err != nil {
 			return Datum{}, err
 		}
@@ -483,7 +483,7 @@ func evalJSONBuild(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if !jsonb {
 		return NewStringDatum(b.String()), nil
 	}
-	s, err := canonicalizeJSONB(b.String())
+	s, err := canonicalizeJSONB(ctx, b.String())
 	if err != nil {
 		return Datum{}, err
 	}
@@ -572,7 +572,7 @@ func (s *jsonAggState) add(ctx *Context, call *optimizer.AggregateCall, first, s
 	}
 	p.value = b.String()
 	if agg.JSONB {
-		if p.value, err = canonicalizeJSONB(p.value); err != nil {
+		if p.value, err = canonicalizeJSONB(ctx, p.value); err != nil {
 			return false, err
 		}
 	}

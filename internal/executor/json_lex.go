@@ -7,10 +7,10 @@ import (
 
 // A port of the non-incremental lexer and recursive-descent parser of
 // PostgreSQL's src/common/jsonapi.c (json_lex, json_lex_string,
-// json_lex_number, parse_*), used only to describe malformed input the way
+// json_lex_number, parse_*), used to describe malformed input the way
 // PG does: json_errdetail's DETAIL text and jsonfuncs.c
-// report_json_context's "JSON data, line N: ..." CONTEXT. goopg still
-// parses valid input with encoding/json; this runs only after that fails.
+// report_json_context's "JSON data, line N: ..." CONTEXT, and to check json.
+// encoding/json reads the values of jsonb.
 // M0095-0004i4b.
 
 type jsonTok int
@@ -50,6 +50,7 @@ const (
 	jsonUnicodeEscapeFormat
 	jsonUnicodeHighSurrogate
 	jsonUnicodeLowSurrogate
+	jsonTooDeep // the ereport of check_stack_depth
 )
 
 type jsonParseCtx int
@@ -73,6 +74,8 @@ type jsonLexer struct {
 	lineNo      int
 	lineStart   int
 	needEscapes bool
+	depth       int
+	ctx         *Context // for max_stack_depth; may be nil
 }
 
 func jsonAlnum(c byte) bool {
@@ -105,11 +108,25 @@ func (l *jsonLexer) lex() jsonErr {
 		l.tokType = jtokEnd
 		return jsonOK
 	}
-	single := map[byte]jsonTok{'{': jtokObjectStart, '}': jtokObjectEnd, '[': jtokArrayStart, ']': jtokArrayEnd, ',': jtokComma, ':': jtokColon}
 	c := l.in[s]
-	if t, ok := single[c]; ok {
+	single := jtokInvalid
+	switch c {
+	case '{':
+		single = jtokObjectStart
+	case '}':
+		single = jtokObjectEnd
+	case '[':
+		single = jtokArrayStart
+	case ']':
+		single = jtokArrayEnd
+	case ',':
+		single = jtokComma
+	case ':':
+		single = jtokColon
+	}
+	if single != jtokInvalid {
 		l.tokTerm = s + 1
-		l.tokType = t
+		l.tokType = single
 		return jsonOK
 	}
 	switch {
@@ -358,6 +375,10 @@ func (l *jsonLexer) parseObjectField() jsonErr {
 }
 
 func (l *jsonLexer) parseObject() jsonErr {
+	if l.depth++; !stackAllows(l.ctx, l.depth, jsonLevelBytes) {
+		return jsonTooDeep
+	}
+	defer func() { l.depth-- }()
 	if e := l.lex(); e != jsonOK {
 		return e
 	}
@@ -381,6 +402,10 @@ func (l *jsonLexer) parseObject() jsonErr {
 }
 
 func (l *jsonLexer) parseArray() jsonErr {
+	if l.depth++; !stackAllows(l.ctx, l.depth, jsonLevelBytes) {
+		return jsonTooDeep
+	}
+	defer func() { l.depth-- }()
 	if e := l.lex(); e != jsonOK {
 		return e
 	}
@@ -487,9 +512,15 @@ func (l *jsonLexer) context() string {
 // de-escapes strings and so rejects \u0000 and lone surrogates. When the
 // port finds no error (input encoding/json rejected for another reason),
 // it returns the bare message.
-func jsonInputError(s string, needEscapes bool) *ExecError {
-	l := &jsonLexer{in: s, lineNo: 1, needEscapes: needEscapes}
-	e := l.parse()
+func jsonInputError(ctx *Context, s string, needEscapes bool) *ExecError {
+	l := &jsonLexer{in: s, lineNo: 1, needEscapes: needEscapes, ctx: ctx}
+	return l.inputError(l.parse())
+}
+
+func (l *jsonLexer) inputError(e jsonErr) *ExecError {
+	if e == jsonTooDeep {
+		return stackDepthError(l.ctx)
+	}
 	if e == jsonOK {
 		return &ExecError{Code: "22P02", Message: "invalid input syntax for type json"}
 	}

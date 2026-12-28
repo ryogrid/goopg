@@ -1,0 +1,163 @@
+-- The depth of json and jsonb is limited by max_stack_depth, wherever a value is read.
+-- Without the limit the server ended.
+create table d (n int, a text, o text);
+CREATE TABLE
+insert into d select n, repeat('[', n) || repeat(']', n), repeat('{"a":', n) || '1' || repeat('}', n) from (values (1000), (14000), (1000000)) v(n);
+INSERT 0 3
+select length(a::json::text), length(o::json::text) from d where n = 14000;
+ length | length 
+--------+--------
+  28000 |  84001
+(1 row)
+
+select length(a::jsonb::text), length(o::jsonb::text) from d where n = 14000;
+ length | length 
+--------+--------
+  28000 |  98001
+(1 row)
+
+select a::json from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select o::json from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select a::jsonb from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select o::jsonb from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select left(a, 500000)::json from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select repeat('[', 1000000)::json;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select repeat('[', 1000000)::jsonb;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+-- functions
+select json_array_length(('[' || a || ']')::json), jsonb_typeof(a::jsonb), length(jsonb_strip_nulls(o::jsonb)::text), length((o::jsonb -> 'a')::text), length((o::jsonb || '{"b": 2}')::text) from d where n = 14000;
+ json_array_length | jsonb_typeof | length | length | length 
+-------------------+--------------+--------+--------+--------
+                 1 | array        |  98001 |  97994 |  98009
+(1 row)
+
+select length((a::json -> 0)::text), length(a::json ->> 0), (select count(*) from json_array_elements(a::json)) from d where n = 14000;
+ length | length | count 
+--------+--------+-------
+  27998 |  27998 |     1
+(1 row)
+
+create type jr as (a int[], j jsonb);
+CREATE TYPE
+select length((json_populate_record(null::jr, ('{"j":' || a || '}')::json)).j::text) from d where n = 14000;
+ length 
+--------
+  28000
+(1 row)
+
+select json_populate_record(null::jr, ('{"j":' || a || '}')::json) from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select * from d, json_to_record(('{"a":' || d.a || '}')::json) as x(j json) where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+select jsonb_populate_record(null::jr, ('{"a":' || a || '}')::jsonb) from d where n = 14000;
+ERROR:  number of array dimensions (14000) exceeds the maximum allowed (6)
+select jsonb_populate_record(null::jr, '{"a":[[[[[[[]]]]]]]}');
+ERROR:  number of array dimensions (7) exceeds the maximum allowed (6)
+select jsonb_populate_record(null::jr, '{"a":[[[[[[[1]]]]]]]}');
+ERROR:  number of array dimensions (7) exceeds the maximum allowed (6)
+select jsonb_populate_record(null::jr, '{"a":[[[[[[1]]]]]]}');
+ jsonb_populate_record 
+-----------------------
+ ({{{{{{1}}}}}},)
+(1 row)
+
+-- columns and COPY
+create table t (j json, b jsonb);
+CREATE TABLE
+insert into t(j) select a::json from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+insert into t(b) select o::jsonb from d where n = 1000000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+insert into t(b) select o::jsonb from d where n = 14000;
+INSERT 0 1
+create table u (like t);
+CREATE TABLE
+\set f `echo ${TMPDIR:-/tmp}/goopg-json-depth-$$`
+copy (select b from t) to :'f' (format binary);
+COPY 1
+copy u(b) from :'f' (format binary);
+COPY 1
+select count(b), max(length(b::text)) from u;
+ count |  max  
+-------+-------
+     1 | 98001
+(1 row)
+
+copy (select a from d where n = 1000000) to :'f';
+COPY 1
+\set SHOW_CONTEXT never
+copy u(j) from :'f';
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+copy u(b) from :'f';
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+\! rm -f ${TMPDIR:-/tmp}/goopg-json-depth-*
+-- max_stack_depth
+show max_stack_depth;
+ max_stack_depth 
+-----------------
+ 2MB
+(1 row)
+
+set max_stack_depth = '100kB';
+SET
+show max_stack_depth;
+ max_stack_depth 
+-----------------
+ 100kB
+(1 row)
+
+select length(a::json::text) from d where n = 1000;
+ length 
+--------
+   2000
+(1 row)
+
+select length(a::json::text) from d where n = 14000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 100kB), after ensuring the platform's stack depth limit is adequate.
+select length(a::jsonb::text) from d where n = 14000;
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 100kB), after ensuring the platform's stack depth limit is adequate.
+select '[1, {"a": 2}]'::jsonb;
+     jsonb     
+---------------
+ [1, {"a": 2}]
+(1 row)
+
+set max_stack_depth = 99;
+ERROR:  99 kB is outside the valid range for parameter "max_stack_depth" (100 kB .. 2147483647 kB)
+set max_stack_depth = '1GB';
+ERROR:  invalid value for parameter "max_stack_depth": 1048576
+DETAIL:  "max_stack_depth" must not exceed 7680kB.
+HINT:  Increase the platform's stack depth limit via "ulimit -s" or local equivalent.
+reset max_stack_depth;
+RESET
+select name, setting, unit, boot_val, reset_val, source, context from pg_settings where name = 'max_stack_depth';
+      name       | setting | unit | boot_val | reset_val | source  |  context  
+-----------------+---------+------+----------+-----------+---------+-----------
+ max_stack_depth | 2048    | kB   | 100      | 2048      | default | superuser
+(1 row)
+
+drop table d, t, u;
+DROP TABLE
+drop type jr;
+DROP TYPE

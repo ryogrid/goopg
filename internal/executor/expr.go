@@ -4789,9 +4789,9 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		// M0134-0133: `jsonb '...'` must share the same validate+canonicalize
 		// chokepoint as `::jsonb` (the `case "jsonb"` arm of evalCast, above) —
 		// twin input boundaries for jsonb (Hard-won Rule #2).
-		canon, err := canonicalizeJSONB(x.Value)
+		canon, err := canonicalizeJSONB(ctx, x.Value)
 		if err != nil {
-			if ee, ok := err.(*ExecError); ok {
+			if ee, ok := err.(*ExecError); ok && ee.Code != "54001" {
 				ee.Pos = x.Pos()
 			}
 			return Datum{}, err
@@ -4801,8 +4801,8 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		// M0134-0133: `json '...'` preserves the input spelling verbatim (no
 		// re-serialisation, unlike `jsonb` above) but still validates JSON
 		// syntax at the input boundary, mirroring `::json`'s evalCast arm.
-		if err := validateJSONText(x.Value); err != nil {
-			if ee, ok := err.(*ExecError); ok {
+		if err := validateJSONText(ctx, x.Value); err != nil {
+			if ee, ok := err.(*ExecError); ok && ee.Code != "54001" {
 				ee.Pos = x.Pos()
 			}
 			return Datum{}, err
@@ -6447,9 +6447,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// boundaries for jsonb and must agree (Hard-won Rule #2). `json` is
 		// untouched: it preserves the input spelling. M0119-0006 (64th slice).
 		if s, ok := datumAsString(d); ok {
-			canon, err := canonicalizeJSONB(s)
+			canon, err := canonicalizeJSONB(ctx, s)
 			if err != nil {
-				if ee, ok := err.(*ExecError); ok {
+				if ee, ok := err.(*ExecError); ok && ee.Code != "54001" {
 					ee.Pos = pos
 				}
 				return Datum{}, err
@@ -6467,7 +6467,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// ee.Pos is deliberately left at its zero value here (the wire layer
 		// only emits LINE when Pos > 0). M0134-0120.
 		if s, ok := datumAsString(d); ok {
-			if err := validateJSONText(s); err != nil {
+			if err := validateJSONText(ctx, s); err != nil {
 				return Datum{}, err
 			}
 		}
