@@ -337,7 +337,7 @@
  s2 < COMMIT TRANSACTION
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < COMMIT TRANSACTION
-#### 417 initplan
+#### 430 initplan
 # SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
  20
  s1 < CLOSE c1
@@ -354,7 +354,7 @@
 -s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 -s3 < COMMIT TRANSACTION
 -s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-#### 432 traffic
+#### 445 traffic
 # SELECT r.id, (SELECT max(o.oid) FROM orders o WHERE o.cust = r.id) FROM ref1 r ORDER BY 1;
  1|3001
  2|1802
@@ -807,7 +807,7 @@
 +s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-#### 435 async,output
+#### 448 async,output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
  Update on public.orders
    Foreign Update on public.orders_1
@@ -830,7 +830,7 @@
                Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
 -              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
-#### 445 output
+#### 458 output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
  Update on public.orders
    Foreign Update on public.orders_1
@@ -853,55 +853,7 @@
                Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
 -              Filter: (random() >= '0'::double precision)
                Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
-#### 453 inherit,output
-# EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.oid = 42;
- Delete on public.items i
-   Foreign Delete on public.items_1 i_1
-     Remote SQL: DELETE FROM public.items WHERE ctid = $1
-   ->  Nested Loop
-         Output: o.ctid, i_1.tableoid, i_1.ctid, ((o.*)::orders), o.tableoid
-         ->  Foreign Scan on public.items_1 i_1
--              Output: i_1.oid, i_1.tableoid, i_1.ctid
-+              Output: i_1.tableoid, i_1.ctid, i_1.oid
-               Remote SQL: SELECT oid, ctid FROM public.items WHERE ((oid = 42)) FOR UPDATE
-         ->  Materialize
--              Output: o.ctid, o.oid, ((o.*)::orders), o.tableoid
-+              Output: o.ctid, ((o.*)::orders), o.tableoid, o.oid
-               ->  Foreign Scan on public.orders_1 o
--                    Output: o.ctid, o.oid, o.*, o.tableoid
-+                    Output: o.ctid, o.*, o.tableoid, o.oid
-                     Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 42))
-#### 523 output,rowmark
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty FROM orders o JOIN items i USING (oid) WHERE o.cust = 5 FOR UPDATE OF o;
- LockRows
--  Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
-+  Output: o.oid, i.qty, o.ctid, i.ctid, o.*, o.tableoid, i.*, i.tableoid
-   ->  Hash Join
-         Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
-         Hash Cond: (i.oid = o.oid)
-         ->  Append
-               ->  Foreign Scan on public.items_1 i_1
-                     Output: i_1.qty, i_1.ctid, i_1.oid, i_1.*, i_1.tableoid
-                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-               ->  Foreign Scan on public.items_2 i_2
-                     Output: i_2.qty, i_2.ctid, i_2.oid, i_2.*, i_2.tableoid
-                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-               ->  Foreign Scan on public.items_3 i_3
-                     Output: i_3.qty, i_3.ctid, i_3.oid, i_3.*, i_3.tableoid
-                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
-         ->  Hash
-               Output: o.oid, o.ctid, ((o.*)::orders), o.tableoid
-               ->  Append
-                     ->  Foreign Scan on public.orders_1 o_1
-                           Output: o_1.oid, o_1.ctid, o_1.*, o_1.tableoid
-                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-                     ->  Foreign Scan on public.orders_2 o_2
-                           Output: o_2.oid, o_2.ctid, o_2.*, o_2.tableoid
-                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-                     ->  Foreign Scan on public.orders_3 o_3
-                           Output: o_3.oid, o_3.ctid, o_3.*, o_3.tableoid
-                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
-#### 532 output,partitionwise
+#### 545 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) WITH t AS (SELECT oid, sum(qty) q FROM items GROUP BY oid) SELECT o.oid, q FROM orders o JOIN t USING (oid) WHERE o.cust = 8;
  Hash Join
    Output: o.oid, (sum(items.qty))

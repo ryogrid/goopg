@@ -739,7 +739,7 @@ func isTargetLeaf(n Node) bool {
 	switch x := n.(type) {
 	case *SetOp:
 		return isMemberAppend(x)
-	case *SubqueryScan, *CTEScan:
+	case *SubqueryScan, *CTEScan, *BitmapHeapScan:
 		return true
 	}
 	kids, _ := planChildNodes(n)
@@ -1544,6 +1544,9 @@ func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]Output
 	if flags&(listExact|listSmall) != 0 || w.joinedMembers {
 		return nil, false
 	}
+	if x, ok := n.(interface{ isLoneMember() bool }); ok && x.isLoneMember() {
+		return nil, false
+	}
 	dropped := false
 	switch x := n.(type) {
 	case *SeqScan:
@@ -1564,7 +1567,7 @@ func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]Output
 		}
 		dropped = tableDropsColumn(x.Table)
 	case *ForeignScan:
-		if x.Rels != nil || x.LockParentOID != 0 || x.InheritParentOID != 0 {
+		if x.Rels != nil || x.alone || x.LockParentOID != 0 || x.InheritParentOID != 0 {
 			return nil, false
 		}
 		dropped = tableDropsColumn(x.Table)
@@ -1861,6 +1864,7 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 	for _, q := range joinQuals(n) {
 		below = w.readsFrom(below, q, n, w.pair(left, right))
 	}
+	below = w.constJoinReads(below, constJoinsAt(n), left, right)
 	below = w.parameters(below, left, right)
 	leftFlags, rightFlags := 0, 0
 	first, second := left, right
@@ -2018,6 +2022,16 @@ func joinQuals(n Node) []Expr {
 	return quals
 }
 
+func constJoinsAt(n Node) []constJoin {
+	switch x := n.(type) {
+	case *Join:
+		return x.constJoins
+	case *NestedLoopIndexJoin:
+		return x.constJoins
+	}
+	return nil
+}
+
 // tableDropsColumn reports a dropped column: build_physical_tlist gives up then.
 func tableDropsColumn(t *catalog.Table) bool {
 	return t == nil || t.ForeignDroppedColumn || len(t.DroppedBefore) > 0 || slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.Dropped })
@@ -2116,9 +2130,15 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 			for _, q := range joinQuals(x) {
 				add(q, n, w.pair(x.Left, x.Right))
 			}
+			for i, c := range x.constJoins {
+				clauses = append(clauses, clause{c.pos, w.constJoinReads(nil, x.constJoins[i:i+1], x.Left, x.Right)})
+			}
 		case *NestedLoopIndexJoin:
 			for _, q := range joinQuals(x) {
 				add(q, n, w.pair(x.Outer, x.Inner))
+			}
+			for i, c := range x.constJoins {
+				clauses = append(clauses, clause{c.pos, w.constJoinReads(nil, x.constJoins[i:i+1], x.Outer, x.Inner)})
 			}
 			clauses = append(clauses, clause{reads: w.parameters(nil, x.Outer, x.Inner)})
 		case *Filter:

@@ -574,9 +574,9 @@ func stripPlanRebuild(n Node, trivial map[*SubqueryScan]bool) Node {
 	}
 	if sq, ok := n.(*SubqueryScan); ok && trivial[sq] {
 		body := stripPlanRebuild(sq.Child, trivial)
-		if _, ok := body.(interface{ setElided() }); ok {
+		if _, ok := body.(interface{ setElided(*SubqueryScan) }); ok {
 			body = shallowNode(body)
-			body.(interface{ setElided() }).setElided()
+			body.(interface{ setElided(*SubqueryScan) }).setElided(sq)
 		}
 		if to, ok := chargeTarget(body).(initPlanCharger); ok && sq.queryLevelTop {
 			to.mergeLevel(&sq.InitPlanCharge)

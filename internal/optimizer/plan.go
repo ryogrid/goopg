@@ -1507,6 +1507,7 @@ type NestedLoopIndexJoin struct {
 	InnerUnique bool
 	NoMatch     bool  // that of a Join
 	marks       []int // as those of a Join
+	constJoins  []constJoin
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1955,6 +1956,8 @@ type Join struct {
 	// behind the outer row, by their position there (EvalPlanQual).
 	marks  []int
 	schema Schema
+	// constJoins are for EXPLAIN.
+	constJoins []constJoin
 }
 
 func (n *Join) Pos() int { return n.pos }

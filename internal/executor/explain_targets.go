@@ -17,6 +17,9 @@ func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, boo
 	if reg.names() == nil || reg.root == nil {
 		return nil, false
 	}
+	if _, ok := n.(*optimizer.BitmapIndexScan); ok {
+		return nil, true // it returns no rows
+	}
 	reg.findTargets()
 	if _, ok := reg.targets[n]; !ok {
 		return nil, false
@@ -24,8 +27,7 @@ func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, boo
 	if so, isSetOp := n.(*optimizer.SetOp); isSetOp && setOpRendersAsAppend(so) {
 		return nil, true // "The tlist of an Append isn't real helpful"
 	}
-	switch n.(type) {
-	case *optimizer.RecursiveUnion, *optimizer.BitmapIndexScan:
+	if _, ok := n.(*optimizer.RecursiveUnion); ok {
 		return nil, true
 	}
 	return reg.listText(reg.targets[n], n, qualify), true
@@ -137,7 +139,8 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 				}
 				if ok {
 					leaves := optimizer.RecheckLeaves(at)
-					return lr.RowText(e.Column, rel, len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
+					_, isLock := at.(*optimizer.LockRows) // a leaf there
+					return lr.RowText(e.Column, rel, !isLock && len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
 				}
 			}
 			return reg.rowText(e.Column, text, at)

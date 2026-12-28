@@ -1,164 +1,3 @@
-#### 66 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), count(region) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o;
- Aggregate
-   Output: count(*), count(orders_1.region)
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.region
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT region FROM public.orders
-#### 68 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 94 output
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE p2(5);
- GroupAggregate
-   Output: o.cust, count(*), sum(i.qty)
-   Group Key: o.cust
-   ->  Nested Loop
-         Output: o.cust, i.qty
-         ->  Merge Append
-               Sort Key: o.cust
-               Subplans Removed: 2
-               ->  Foreign Scan on public.orders_3 o_1
--                    Output: o_1.cust, o_1.oid
-+                    Output: o_1.cust
-                     Remote SQL: SELECT oid, cust FROM public.orders WHERE ((oid = $1::integer)) ORDER BY cust ASC NULLS LAST
-         ->  Materialize
--              Output: i.qty, i.oid
-+              Output: i.qty
-               ->  Append
-                     Subplans Removed: 2
-                     ->  Foreign Scan on public.items_3 i_1
--                          Output: i_1.qty, i_1.oid
-+                          Output: i_1.qty
-                           Remote SQL: SELECT oid, qty FROM public.items WHERE ((oid = $1::integer))
-#### 132 columns
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- Foreign Scan
-   Output: o.cust
-   Relations: (public.orders_3 o) SEMI JOIN (public.items_3 i)
--  Remote SQL: SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+  Remote SQL: SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-#### 133 columns
-# SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- 5
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
- s3 < bind: 
- s3 < FETCH 100 FROM c1
- s3 < CLOSE c1
- s3 < COMMIT TRANSACTION
-#### 142 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), count(region) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o;
- Aggregate
-   Output: count(*), count(orders_1.region)
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.region
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT region FROM public.orders
-#### 144 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 218 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), count(region) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o;
- Aggregate
-   Output: count(*), count(orders_1.region)
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.region
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT region FROM public.orders
-#### 220 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 246 output
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE p2(5);
- GroupAggregate
-   Output: o.cust, count(*), sum(i.qty)
-   Group Key: o.cust
-   ->  Nested Loop
-         Output: o.cust, i.qty
-         ->  Merge Append
-               Sort Key: o.cust
-               Subplans Removed: 2
-               ->  Foreign Scan on public.orders_3 o_1
--                    Output: o_1.cust, o_1.oid
-+                    Output: o_1.cust
-                     Remote SQL: SELECT oid, cust FROM public.orders WHERE ((oid = $1::integer)) ORDER BY cust ASC NULLS LAST
-         ->  Materialize
--              Output: i.qty, i.oid
-+              Output: i.qty
-               ->  Append
-                     Subplans Removed: 2
-                     ->  Foreign Scan on public.items_3 i_1
--                          Output: i_1.qty, i_1.oid
-+                          Output: i_1.qty
-                           Remote SQL: SELECT oid, qty FROM public.items WHERE ((oid = $1::integer))
-#### 284 columns
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- Foreign Scan
-   Output: o.cust
-   Relations: (public.orders_3 o) SEMI JOIN (public.items_3 i)
--  Remote SQL: SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+  Remote SQL: SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-#### 285 columns
-# SELECT o.cust FROM orders o WHERE o.oid = 5 AND EXISTS (SELECT 1 FROM items i WHERE i.oid = o.oid AND i.qty IS NULL);
- 5
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
--s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
-+s3 < prepare: DECLARE c1 CURSOR FOR SELECT r3.cust, r3.oid FROM public.orders r3 WHERE ((r3.oid = 5)) AND EXISTS (SELECT NULL FROM public.items r4 WHERE ((r4.qty IS NULL)) AND ((r4.oid = 5)))
- s3 < bind: 
- s3 < FETCH 100 FROM c1
- s3 < CLOSE c1
- s3 < COMMIT TRANSACTION
-#### 294 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), count(region) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o;
- Aggregate
-   Output: count(*), count(orders_1.region)
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.region
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT region FROM public.orders
-#### 296 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders WHERE oid = 5 FOR UPDATE LIMIT 1;
- Limit
-   Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-   ->  LockRows
--        Output: orders.oid, orders.ctid, ((orders.*)::orders), orders.tableoid
-+        Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-         ->  Foreign Scan on public.orders_3 orders
-               Output: orders.oid, orders.ctid, orders.*, orders.tableoid
-               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 5)) FOR UPDATE
-#### 336 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, count(*) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o GROUP BY 1;
- GroupAggregate
-   Output: orders_1.cust, count(*)
-   Group Key: orders_1.cust
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.cust
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
 #### 352 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
  Limit
@@ -171,40 +10,6 @@
 +  ->  Foreign Scan on public.orders_1
 +        Output: orders_1.oid, abs((orders_1.cust - 3))
 +        Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
-#### 358 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, p.line FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o LEFT JOIN plain p ON p.oid = o.oid AND p.line = 1 ORDER BY o.oid LIMIT 8;
- Limit
-   Output: orders_1.oid, p.line
-   ->  Nested Loop Left Join
-         Output: orders_1.oid, p.line
-         Join Filter: (p.oid = orders_1.oid)
-         ->  Foreign Scan on public.orders_1
--              Output: orders_1.oid
-+              Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-               Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
-         ->  Materialize
-               Output: p.line, p.oid
-               ->  Foreign Scan on public.plain p
-                     Output: p.line, p.oid
-                     Remote SQL: SELECT oid, line FROM public.items WHERE ((line = 1))
-#### 362 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, max(oid) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false UNION ALL SELECT * FROM orders_3 WHERE 1 = 0) o GROUP BY cust ORDER BY cust DESC;
- GroupAggregate
-   Output: orders_1.cust, max(orders_1.oid)
-   Group Key: orders_1.cust
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.cust, orders_1.oid
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT oid, cust FROM public.orders ORDER BY cust DESC NULLS FIRST
-#### 365 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, count(*) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o GROUP BY 1;
- GroupAggregate
-   Output: orders_1.cust, count(*)
-   Group Key: orders_1.cust
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.cust
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT cust FROM public.orders ORDER BY cust ASC NULLS LAST
 #### 381 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
  Limit
@@ -217,31 +22,6 @@
 +  ->  Foreign Scan on public.orders_1
 +        Output: orders_1.oid, abs((orders_1.cust - 3))
 +        Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
-#### 387 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, p.line FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o LEFT JOIN plain p ON p.oid = o.oid AND p.line = 1 ORDER BY o.oid LIMIT 8;
- Limit
-   Output: orders_1.oid, p.line
-   ->  Nested Loop Left Join
-         Output: orders_1.oid, p.line
-         Join Filter: (p.oid = orders_1.oid)
-         ->  Foreign Scan on public.orders_1
--              Output: orders_1.oid
-+              Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-               Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
-         ->  Materialize
-               Output: p.line, p.oid
-               ->  Foreign Scan on public.plain p
-                     Output: p.line, p.oid
-                     Remote SQL: SELECT oid, line FROM public.items WHERE ((line = 1))
-#### 391 output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT cust, max(oid) FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false UNION ALL SELECT * FROM orders_3 WHERE 1 = 0) o GROUP BY cust ORDER BY cust DESC;
- GroupAggregate
-   Output: orders_1.cust, max(orders_1.oid)
-   Group Key: orders_1.cust
-   ->  Foreign Scan on public.orders_1
--        Output: orders_1.cust, orders_1.oid
-+        Output: orders_1.oid, orders_1.cust, orders_1.region, orders_1.d, orders_1.amount
-         Remote SQL: SELECT oid, cust FROM public.orders ORDER BY cust DESC NULLS FIRST
 #### 396 columns,output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT p.oid, p.line, o.oid FROM plain p, LATERAL (SELECT * FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) i WHERE i.oid = p.oid OFFSET 0) o ORDER BY o.oid, p.line LIMIT 5;
  Limit
@@ -293,3 +73,10 @@
          ->  Foreign Scan on big_1  (cost=100.00..673.20 rows=2560 width=8)
          ->  Hash  (cost=44.00..44.00 rows=3000 width=8)
                ->  Seq Scan on numbers n  (cost=0.00..44.00 rows=3000 width=8)
+#### 406 equivalence
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust, i.qty FROM orders_1 o LEFT JOIN items_1 i ON i.oid = o.oid WHERE o.oid = 1;
+ Foreign Scan
+   Output: o.cust, i.qty
+   Relations: (public.orders_1 o) LEFT JOIN (public.items_1 i)
+-  Remote SQL: SELECT r1.cust, r2.qty FROM (public.orders r1 LEFT JOIN public.items r2 ON ((true) AND ((r2.oid = 1)))) WHERE ((r1.oid = 1))
++  Remote SQL: SELECT r1.cust, r2.qty FROM (public.orders r1 LEFT JOIN public.items r2 ON (((r2.oid = 1)))) WHERE ((r1.oid = 1))

@@ -1274,7 +1274,7 @@ func coercedLiteralKey(e Expr) Expr {
 	if _, isStr := c.Operand.(*StringConst); isStr {
 		return c.Operand
 	}
-	if _, isTyped := c.Operand.(*TypedStringLit); isTyped {
+	if _, isTyped := c.Operand.(*TypedStringLit); isTyped && c.TargetType != "timetz" { // a time is read in the session's zone
 		return c.Operand
 	}
 	return e

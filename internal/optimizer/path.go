@@ -672,6 +672,8 @@ type RelOptInfo struct {
 	// targetApplied: the paths compute the scan/join target.
 	targetApplied bool
 	ecWant ecOrientation
+	// constJoins are the join clauses that constants replaced, likewise.
+	constJoins []constJoin
 	Relids RelSet
 	Rows   float64
 	Width  int
