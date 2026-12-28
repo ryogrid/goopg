@@ -24,15 +24,26 @@ type cached struct {
 	from    []source
 	key     []string // with exprs, what the key was made of; a renaming replaces both
 	exprs   []parser.Expr
+	types   []string // of the key's columns
 	desc    *Desc
 }
 
 func (c *cached) current(parent *catalog.Table) bool {
 	return c != nil && c.desc.Parent == parent && slices.Equal(c.key, parent.PartitionKey) && slices.Equal(c.exprs, parent.PartitionKeyExprs) &&
 		// goopg has types by name, and a type can get another one.
-		!slices.ContainsFunc(c.desc.Key.Cols, func(k KeyCol) bool {
-			return k.AttNum >= 0 && parent.Columns[k.AttNum].Type.Name != k.Type.Name
-		})
+		slices.Equal(c.types, keyTypeNames(parent, c.desc.Key))
+}
+
+// keyTypeNames has the type names of the columns in the key. That of a KeyCol is
+// the base type of a domain.
+func keyTypeNames(parent *catalog.Table, key *Key) []string {
+	names := make([]string, len(key.Cols))
+	for i, k := range key.Cols {
+		if k.AttNum >= 0 {
+			names[i] = parent.Columns[k.AttNum].Type.Name
+		}
+	}
+	return names
 }
 
 // source is what a descriptor was built from. Another change of the catalog
@@ -62,7 +73,7 @@ func Describe(env Env, cat *catalog.InMemory, parent *catalog.Table) (*Desc, err
 		}
 	}
 	if old.current(parent) && slices.Equal(old.from, from) {
-		cache.Store(parent.OID, &cached{version, from, old.key, old.exprs, old.desc})
+		cache.Store(parent.OID, &cached{version, from, old.key, old.exprs, old.types, old.desc})
 		return old.desc, nil
 	}
 	var known map[string]*Bound
@@ -73,7 +84,7 @@ func Describe(env Env, cat *catalog.InMemory, parent *catalog.Table) (*Desc, err
 	if err != nil {
 		return nil, err
 	}
-	cache.Store(parent.OID, &cached{version, from, slices.Clone(parent.PartitionKey), slices.Clone(parent.PartitionKeyExprs), d})
+	cache.Store(parent.OID, &cached{version, from, slices.Clone(parent.PartitionKey), slices.Clone(parent.PartitionKeyExprs), keyTypeNames(parent, d.Key), d})
 	return d, nil
 }
 
