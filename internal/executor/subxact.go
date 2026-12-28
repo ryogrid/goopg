@@ -85,6 +85,7 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 		}
 	}
 	undoSubxactCatalog(ctx, sess, level)
+	sess.releaseSubxactLocks(ctx, level)
 	if ctx.EndSubxacts != nil {
 		ctx.EndSubxacts(depth, false)
 	}

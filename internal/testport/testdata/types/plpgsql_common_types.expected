@@ -1,0 +1,40 @@
+-- P18-175: CASE, COALESCE, GREATEST and NULLIF over several types in PL/pgSQL
+set timezone = 'America/New_York'; create table a(id int, t text); insert into a values (1, 'ab'), (2, ''), (3, null);
+SET
+CREATE TABLE
+INSERT 0 3
+create function f1(id int) returns timestamptz language plpgsql as $fn$ begin return case when null::bool then '2020-07-01 12:00+00'::timestamptz else '2020-01-31'::date end; end $fn$; select f1(1);
+CREATE FUNCTION
+           f1           
+------------------------
+ 2020-01-31 00:00:00-05
+(1 row)
+
+do $$ declare b bool; begin raise notice '% % %', case when b then '2020-07-01 12:00+00'::timestamptz else '2020-01-31'::date end, coalesce(null::timestamptz, date '2020-01-31'), coalesce(null::timestamp, date '2020-01-31'); raise notice '% %', greatest('2020-01-31 00:00+00'::timestamptz, date '2020-01-31'), case when b then 1.5 else 2 end; raise notice '% %', case when b then 1.5::float8 else 2 end / 4, case when b then 'x'::text else 'ab'::char(4) end || '|'; end $$;
+NOTICE:  2020-01-31 00:00:00-05 2020-01-31 00:00:00-05 2020-01-31 00:00:00
+NOTICE:  2020-01-31 00:00:00-05 2
+NOTICE:  0.5 ab|
+DO
+create function f2(id int, t text) returns char(4) language plpgsql as $fn$ begin return t::char(4); end $fn$; select id, f2(id, t), f2(id, t)::text || '|' , octet_length(f2(id, t)) from a;
+CREATE FUNCTION
+ id |  f2  | ?column? | octet_length 
+----+------+----------+--------------
+  1 | ab   | ab|      |            4
+  2 |      | |        |            4
+  3 |      |          |             
+(3 rows)
+
+do $$ declare x jsonb; j json; begin x := row_to_json(row(0, '2020-01-31'::date))::jsonb; raise notice '%', x; j := row_to_json(row('a', null, 1.50)); raise notice '%', j; x := to_jsonb(row(1, 'a')); raise notice '%', x;  x := jsonb_build_array(row(1, 'a')); raise notice '%', x; raise notice '%', row_to_json(row(1, (select 2))); end $$;
+NOTICE:  {"f1": 0, "f2": "2020-01-31"}
+NOTICE:  {"f1":"a","f2":null,"f3":1.50}
+NOTICE:  {"f1": 1, "f2": "a"}
+NOTICE:  [{"f1": 1, "f2": "a"}]
+NOTICE:  {"f1":1,"f2":2}
+DO
+do $$ declare b bool; d date := '2020-01-31'; i int := 1; begin raise notice '% % %', case when b then d else '02/03/2020' end, coalesce(null::date, '02/03/2020'), coalesce(null::int, i, 2::bigint); raise notice '% %', nullif(d, '01/31/2020'), least(d, '01/01/2020'); raise notice '%', case when b then i else 2.50 end / 4; raise notice '%', case when b then array[1] else '{1, 2}' end; raise notice '% %', coalesce(null, 'a'), case when b then null else i end; end $$;
+NOTICE:  2020-02-03 2020-02-03 1
+NOTICE:  <NULL> 2020-01-01
+NOTICE:  0.62500000000000000000
+NOTICE:  {1,2}
+NOTICE:  a 1
+DO

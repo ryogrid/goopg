@@ -35,7 +35,11 @@ func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.C
 	if im == nil {
 		im = idx.Owner()
 	}
-	e, err := optimizer.ResolveIndexPredicate(storedExprCatalog(im, idx.Table), *idx.ColExprs[i], idx.Table)
+	return exprKeyColumn(im, *idx.ColExprs[i], idx.Table)
+}
+
+func exprKeyColumn(im *catalog.InMemory, expr parser.Expr, tbl *catalog.Table) (*catalog.Column, optimizer.Expr, bool) {
+	e, err := optimizer.ResolveIndexPredicate(storedExprCatalog(im, tbl), expr, tbl)
 	if err != nil || e == nil {
 		return nil, nil, false
 	}
@@ -43,8 +47,17 @@ func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.C
 	if !ok || t.Name == "" {
 		return nil, nil, false
 	}
-	col := indexKeyColumn(im, t, idx.Table.DBOid)
+	col := indexKeyColumn(im, t, tbl.DBOid)
 	return &col, e, true
+}
+
+// IndexExprColumn is the column of an index over tbl for the key expr, while the
+// catalog is loaded. It has no type if expr has none.
+func IndexExprColumn(im *catalog.InMemory, expr parser.Expr, tbl *catalog.Table) catalog.Column {
+	if col, _, ok := exprKeyColumn(im, expr, tbl); ok {
+		return *col
+	}
+	return catalog.Column{Ordinal: -1}
 }
 
 // indexKeyColumn is a column of an index for an expression of type t. It has the type
@@ -194,10 +207,13 @@ func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullT
 	if !ok {
 		return name, nullText
 	}
-	v, known := checkedExprValue(ctx, row, idx, k)
-	if !known {
-		v, err = evalExpr(e, row, ctx)
+	if v, known := checkedExprValue(ctx, row, idx, k); known {
+		if v.IsNull() {
+			return name, nullText
+		}
+		return name, detailValueText(ctx, t, v)
 	}
+	v, err := evalExpr(e, row, ctx)
 	if err != nil || v.IsNull() {
 		return name, nullText
 	}
@@ -232,13 +248,11 @@ func expressionBuildKeyDescription(ctx *Context, idx *catalog.Index, row Row, nu
 // IndexExprKey is one expression key restored from pg_index.indexprs.
 type IndexExprKey struct {
 	Expr *parser.Expr
-	Text string       // ColExprStrings form (defaultExprToSQL)
-	Type catalog.Type // result type over the owning table, without its Class; no name if unresolved
+	Text string // ColExprStrings form (defaultExprToSQL)
 }
 
 // ParseIndexExprsText splits a heap-persisted indexprs text (IndexExprsText:
-// the expression keys' SQL joined by ", ") back into its expressions, typed
-// over tbl, so restart can restore an expression index's keys instead of
+// the expression keys' SQL joined by ", ") back into its expressions, so restart can restore an expression index's keys instead of
 // dropping them. M0148-0001c3a8.
 func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error) {
 	if strings.HasPrefix(text, "({") {
@@ -257,7 +271,7 @@ func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error
 	}
 	out := make([]IndexExprKey, 0, len(sel.Targets))
 	for _, t := range sel.Targets {
-		out = append(out, indexExprKeyOf(t.Expr, tbl))
+		out = append(out, indexExprKeyOf(t.Expr))
 	}
 	return out, nil
 }

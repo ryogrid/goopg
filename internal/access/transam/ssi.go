@@ -228,6 +228,26 @@ func (m *Manager) registerSerializableLocked(handle TxnHandle) *SerializableXact
 	return sx
 }
 
+// moveSerializable gives the state of the SERIALIZABLE transaction from to the
+// handle to (PostPrepare_PredicateLocks). The conflicts point to it and stay.
+func (m *Manager) moveSerializable(from, to TxnHandle) {
+	m.ssiMu.Lock()
+	defer m.ssiMu.Unlock()
+	sx, ok := m.ssiState.xacts[from]
+	if !ok {
+		return
+	}
+	delete(m.ssiState.xacts, from)
+	m.ssiState.xacts[to] = sx
+	sx.Handle = to
+	for tag := range sx.predicateLocks {
+		if tgt := m.predicateLocks.targets[tag]; tgt != nil {
+			delete(tgt.holders, from)
+			tgt.holders[to] = struct{}{}
+		}
+	}
+}
+
 // releaseSerializableLocked stamps the FinishedAt commit sequence
 // number, removes the SerializableXact from the registry, and
 // returns it for callers that want to observe the cleared state

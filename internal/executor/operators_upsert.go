@@ -61,6 +61,8 @@ import (
 //     M0017-0003 inherits — non-arbiter indexes are populated via
 //     CREATE INDEX backfill.
 type upsertOp struct {
+	capture *transitionCapture
+
 	// awaited is the row that findInProgressConflictKey found.
 	awaited storage.ItemPointer
 
@@ -220,6 +222,14 @@ func (o *upsertOp) insertWithTriggers() error {
 		if err := fireBeforeStatementTriggers(o.ctx, tbl, "update", updCols); err != nil {
 			return err
 		}
+	}
+	events := []string{"insert"}
+	if doUpdate {
+		events = append(events, "update")
+	}
+	var err error
+	if o.capture, err = captureTransitions(o.ctx, tbl, events...); err != nil {
+		return err
 	}
 	if err := o.insertRows(); err != nil {
 		return err
@@ -404,6 +414,14 @@ func (o *upsertOp) insertRows() error {
 			}
 		}
 
+		// A row that violates a constraint is an error even if it conflicts (ExecInsert).
+		if err := checkRoutedRow(o.ctx, o.plan.Table, writeTbl, insertedForLeaf); err != nil {
+			return err
+		}
+		if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, writeTbl, cols, insertedForLeaf, o.uncheckedInserted); err != nil {
+			return err
+		}
+
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
 		// columns and reads inserted[parent_col_ord]. Always pass parent-order
 		// inserted for key encoding; conflictRow is decoded in leaf order (cols).
@@ -481,6 +499,9 @@ func (o *upsertOp) insertRows() error {
 				conflictPtr = conflict.ptr
 				conflictRow = conflict.row
 			} else {
+				if err := o.capture.add(o.ctx, "insert", writeTbl, nil, insertedForLeaf); err != nil {
+					return err
+				}
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, specPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
 					return err
 				}
@@ -632,6 +653,9 @@ func (o *upsertOp) insertRows() error {
 							}
 							continue
 						}
+						if err := o.capture.add(o.ctx, "insert", writeTbl, nil, insertedForLeaf); err != nil {
+							return err
+						}
 						if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, retryPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
 							return err
 						}
@@ -732,6 +756,9 @@ func (o *upsertOp) insertRows() error {
 				fk := fkCheckOf(o.ctx, o.plan.Table, writeTbl, o.retTID, evalConflictRow, updated, o.plan.Table.ForeignKeys)
 				if m.referenced(o.ctx) {
 					fk = fk.withAction(writeTbl, conflictRow, updatedForLeaf)
+				}
+				if err := o.capture.add(o.ctx, "update", writeTbl, conflictRow, updatedForLeaf); err != nil {
+					return err
 				}
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns(), fk); err != nil {
 					return err
@@ -947,7 +974,8 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 	return o.probeSpeculativeConflict(rel, cols, key, storage.InvalidTransactionID)
 }
 
-// probeArbiterNND handles the NULLS NOT DISTINCT arbiter case.  When a
+// probeArbiterNND handles the NULLS NOT DISTINCT arbiter case for an index
+// without entries for NULLs (probeKeepsNulls).  When a
 // conflict-key column of the proposed row is NULL, encodeArbiterKey returns a
 // nil key because the default (NULLS DISTINCT) semantics treat NULLs as never
 // colliding — so a plain INSERT … ON CONFLICT would wrongly insert a duplicate
@@ -964,7 +992,7 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 // the arbiter index is not NND, no key column is NULL, or no live duplicate exists.
 func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, inserted Row) (storage.ItemPointer, Row, bool, error) {
 	idx := o.plan.OnConflict.ArbiterIndex
-	if idx == nil || !idx.NullsNotDistinct {
+	if idx == nil || !idx.NullsNotDistinct || o.ctx.probeKeepsNulls(idx) {
 		return storage.ItemPointer{}, nil, false, nil
 	}
 	if !rowHasNullKeyColumn(idx, cols, inserted) {
@@ -1164,20 +1192,11 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	var phaseBValues []Datum // of the arbiter's expressions
 	raced := false
 	if o.plan.OnConflict != nil && o.plan.OnConflict.ArbiterIndex != nil {
-		key, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, none, o.plan.Pos(), false, &phaseBValues)
+		key, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, none, o.plan.Pos(), o.ctx.arbiterKeepsNulls(o.plan.OnConflict), &phaseBValues)
 		if err != nil {
 			return none, nil, err
 		}
 		phaseBKey = key
-	}
-	// NOT NULL / CHECK / domain constraint enforcement on the finalized
-	// inserted row, mirroring insertOp.Next (M0122-0005 follow-up — the
-	// INSERT arm of ON CONFLICT previously enforced none of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf, o.uncheckedInserted); cerr != nil {
-		return none, nil, cerr
-	}
-	if err := checkRoutedRow(o.ctx, o.plan.Table, tbl, insertedLeaf); err != nil {
-		return none, nil, err
 	}
 	// The other unique indexes: a duplicate there is an error, or skips the row
 	// when the statement names no conflict target (ExecCheckIndexConstraints).
@@ -1433,7 +1452,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// updated row, mirroring the plain-UPDATE write paths (M0122-0005
 	// follow-up — the DO UPDATE arm of ON CONFLICT previously enforced none
 	// of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, o.plan.Table, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
 		return cerr
 	}
 	// Unique indexes whose key changed (the arbiter included) are probed

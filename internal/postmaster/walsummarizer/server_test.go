@@ -82,12 +82,18 @@ func TestServerSummarizesWAL(t *testing.T) {
 	exec("CREATE TABLE ws(a int)")
 	exec("INSERT INTO ws SELECT generate_series(1, 3000)")
 	exec("CHECKPOINT")
-	first := waitFiles(1)
+	// The checkpoint of the start may have a summary of its own before that one.
 	rel := exec("SELECT relfilenode FROM pg_class WHERE relname = 'ws'")[0][0]
-	n := exec("SELECT count(*) FROM pg_available_wal_summaries() s, pg_wal_summary_contents(s.tli, s.start_lsn, s.end_lsn) c WHERE c.relfilenode = " + rel)
-	if n[0][0] == "0" {
-		t.Errorf("no summary lists a block of ws (relfilenode %s)", rel)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		n := exec("SELECT count(*) FROM pg_available_wal_summaries() s, pg_wal_summary_contents(s.tli, s.start_lsn, s.end_lsn) c WHERE c.relfilenode = " + rel)
+		if n[0][0] != "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no summary lists a block of ws (relfilenode %s): %v", rel, files())
+		}
 	}
+	first := files()
 
 	// Off: no new summary, even across a checkpoint.
 	if err := c.AppendPostgresqlConf("summarize_wal = off"); err != nil {

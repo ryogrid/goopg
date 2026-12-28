@@ -29,33 +29,36 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 		return err
 	}
 	frame.values[idx] = v
-	// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
-	// embedded SQL (substituteTriggerRefs in execPLpgSQLEmbeddedSQL)
-	// observes the mutation within the trigger body. M0100-0005aa.
-	// The row of the caller stays as it is: RETURNING and later triggers
-	// read it.
-	if frame.trig != nil {
-		if strings.HasPrefix(name, "_old_") && frame.trig.OldRow != nil {
-			col := name[len("_old_"):]
-			for i, c := range frame.trig.Cols {
-				if c.Name == col && i < len(frame.trig.OldRow) {
-					frame.trig.OldRow = slices.Clone(frame.trig.OldRow)
-					frame.trig.OldRow[i] = v
-					break
-				}
-			}
-		} else if strings.HasPrefix(name, "_new_") && frame.trig.NewRow != nil {
-			col := name[len("_new_"):]
-			for i, c := range frame.trig.Cols {
-				if c.Name == col && i < len(frame.trig.NewRow) {
-					frame.trig.NewRow = slices.Clone(frame.trig.NewRow)
-					frame.trig.NewRow[i] = v
-					break
-				}
-			}
+	frame.syncTriggerRow(ctx, name)
+	return nil
+}
+
+// syncTriggerRow puts the value of the variable name, if it is a field of OLD or NEW,
+// into the row, for the statements that read it whole. A row that the event does not
+// have is one from then on. The caller's row stays as it is: RETURNING and later
+// triggers read it.
+func (f *plpgsqlFrame) syncTriggerRow(ctx *Context, name string) {
+	if !f.isTriggerField(name) {
+		return
+	}
+	row, prefix := &f.trig.OldRow, "_old_"
+	if strings.HasPrefix(name, "_new_") {
+		row, prefix = &f.trig.NewRow, "_new_"
+	}
+	if *row = slices.Clone(*row); *row == nil {
+		*row = make(Row, len(f.trig.Cols))
+		for i := range *row {
+			(*row)[i] = NullDatum
 		}
 	}
-	return nil
+	for i, c := range f.trig.Cols {
+		if idx, ok := f.lookup(name); ok && c.Name == name[len(prefix):] && i < len(*row) {
+			(*row)[i] = f.values[idx]
+		}
+	}
+	if whole, ok := f.lookup(prefix[1:4]); ok {
+		f.values[whole] = NewStringDatum(rowToCompositeText(ctx, f.trig.Cols, *row))
+	}
 }
 
 // fieldOf finds a field of the composite variable name: the slot of the variable, the

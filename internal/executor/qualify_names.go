@@ -30,6 +30,9 @@ func (o *ddlOp) qualifyNames(stmt parser.Stmt) (parser.Stmt, error) {
 			o.ctx.AddNotice(msg + ", skipping")
 			return name, false, nil
 		}
+		if kind == "collation" {
+			return name, false, noSuchCollation(name)
+		}
 		return name, false, &ExecError{Code: "42704", Message: msg}
 	}
 	var ok bool
@@ -96,7 +99,7 @@ func (o *ddlOp) qualifyName(kind string, name parser.ObjectName) (parser.ObjectN
 	case "conversion":
 		exists = func(schema string) bool { return im.FindConversion(name.Name, schema, db) != nil }
 	case "statistics":
-		exists = func(schema string) bool { _, ok := im.LookupStatistics(schema + "." + name.Name); return ok }
+		exists = func(schema string) bool { _, ok := im.LookupStatistics(schema+"."+name.Name, db); return ok }
 	case "text search dictionary":
 		exists = func(schema string) bool { return im.FindTSDict(name.Name, schema, db) != nil }
 	case "text search configuration":

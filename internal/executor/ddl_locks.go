@@ -402,10 +402,10 @@ func (l *ddlLocks) alterTable(s *parser.AlterTableStmt) {
 
 // finalizes returns the partition of DETACH PARTITION ... FINALIZE.
 func (l *ddlLocks) finalizes(act parser.AlterTableAction) *catalog.Table {
-	if act.Kind != parser.AlterTableDetachPartition || act.DetachConcurrently {
+	if act.Kind != parser.AlterTableDetachPartition || !act.DetachFinalize {
 		return nil
 	}
-	if part, ok := l.o.lookupTableWithSearch(act.DetachPartitionChild); ok && part.DetachPendingEpoch != 0 {
+	if part, ok := l.o.lookupTableWithSearch(act.DetachPartitionChild); ok {
 		return part
 	}
 	return nil
@@ -469,7 +469,7 @@ func alterTableLockLevel(t *catalog.Table, act parser.AlterTableAction) lmgr.Mod
 			return lmgr.ShareUpdateExclusiveLock
 		}
 	case parser.AlterTableDetachPartition:
-		if act.DetachConcurrently {
+		if act.DetachConcurrently || act.DetachFinalize {
 			return lmgr.ShareUpdateExclusiveLock
 		}
 	}

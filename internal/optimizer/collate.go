@@ -18,8 +18,14 @@ func newCollate(cat catalog.Catalog, x *parser.CollateExpr, operand Expr) (Expr,
 			}
 		}
 	}
-	if im := inMemoryCat(cat); im != nil && !x.Implicit && im.CollationOIDByName(x.CollationName) == 0 {
-		return nil, &PlanError{Pos: x.Pos(), Code: "42704", Message: fmt.Sprintf("collation %q for encoding %q does not exist", x.CollationName, "UTF8")}
+	if im := inMemoryCat(cat); im != nil && !x.Implicit {
+		db := uint32(0)
+		if sp := searchPathOf(cat); sp != nil {
+			db = sp.DBOid
+		}
+		if _, err := im.LookupCollation(x.CollationSchema, x.CollationName, catalog.NamespaceDBOid(db)); err != nil {
+			return nil, &PlanError{Pos: x.Pos(), Code: err.Code, Message: err.Message}
+		}
 	}
 	if st := planStateOf(cat); st != nil {
 		st.collateClauses++

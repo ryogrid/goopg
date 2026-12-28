@@ -61,5 +61,5 @@ type RowCounter interface {
 // The producer-side "skip clone when borrowed" branches are
 // gone — producers always cloneRow for stable output, and
 // Stage B's retention-site Materialize calls (sortOp.Open,
-// windowOp.Open, lockRowsOp.drainAndStamp, executor.Run)
+// windowOp.Open, lockRowsOp.nextLocked, executor.Run)
 // continue to handle the lifetime boundary.)

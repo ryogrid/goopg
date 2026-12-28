@@ -177,7 +177,7 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 	if !ok {
 		return nil
 	}
-	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+	for _, st := range im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx)) {
 		uses := slices.ContainsFunc(st.Columns, is) ||
 			slices.Contains(nodes.VarColumns(st.StoredExprs), int16(tableColumnIndex(tbl, column)+1))
 		for _, e := range st.Exprs {
@@ -196,7 +196,7 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 // dropStatisticsObject is DROP STATISTICS of an object that goes with its
 // table or a column.
 func dropStatisticsObject(ctx *Context, im *catalog.InMemory, st *catalog.StatisticsObject) error {
-	if !im.DropStatistics(st.Name, st.Schema) {
+	if !im.DropStatistics(st.Name, st.Schema, st.DBOid) {
 		return nil
 	}
 	recordCatalogUndo(ctx, func() { im.RestoreStatistics(st) })

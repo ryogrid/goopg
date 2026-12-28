@@ -21,7 +21,9 @@ var sessionIDCounter atomic.Uint64
 // Not goroutine-safe — one SessionRegistry per connection-handler
 // goroutine.
 type SessionRegistry struct {
-	global  *Registry
+	global *Registry
+	// tables are the server's values that the session uses until AcceptReload.
+	tables  *gucTables
 	id      uint64            // stable, process-unique per-session identity (see UniqueID)
 	session map[string]string // session-scoped values, canonicalised
 	local   map[string]string // transaction-scoped values, canonicalised
@@ -105,12 +107,27 @@ func NewSessionRegistry(global *Registry) *SessionRegistry {
 		txPrior: map[string]*string{},
 	}
 	if global != nil {
+		s.tables = global.tables.Load()
 		// The server has reported the warnings of these.
 		for _, m := range global.sharedModules {
 			s.LoadModule(m)
 		}
 	}
 	return s
+}
+
+// AcceptReload gives the session the server's present values, which a reload of
+// the configuration may have changed since. PostgreSQL's backends read the
+// configuration files after a client's message has come (PostgresMain), and its
+// other processes in their loops.
+func (s *SessionRegistry) AcceptReload() {
+	if s == nil || s.global == nil {
+		return
+	}
+	if t := s.global.tables.Load(); t != s.tables {
+		s.tables = t
+		noteChange()
+	}
 }
 
 // UniqueID returns this session's stable, process-unique identity. It is fixed
@@ -193,7 +210,7 @@ func (s *SessionRegistry) lookupVariableLower(lname string) (*Variable, bool) {
 	if s == nil {
 		return nil, false
 	}
-	if v, ok := s.global.getLower(lname); ok {
+	if v, ok := s.tables.vars[lname]; ok {
 		return v, true
 	}
 	return s.lookupCustom(lname)
@@ -484,7 +501,7 @@ func (s *SessionRegistry) lookupVariable(name string) (*Variable, bool) {
 	if s == nil {
 		return nil, false
 	}
-	if v, ok := s.global.Get(name); ok {
+	if v, ok := s.tables.get(name); ok {
 		return v, true
 	}
 	return s.lookupCustom(strings.ToLower(name))
@@ -620,7 +637,7 @@ func (s *SessionRegistry) EndTransaction(committed bool) {
 func (s *SessionRegistry) endXact(committed bool) {
 	s.subxacts = nil
 	for name := range s.local {
-		v, _ := s.global.Get(name)
+		v, _ := s.tables.get(name)
 		delete(s.local, name)
 		noteChange()
 		if v != nil && v.Flags&FlagReport != 0 && s.onReportableChange != nil {
@@ -658,7 +675,7 @@ func (s *SessionRegistry) endXact(committed bool) {
 // *effective* (session-layered) value. Used to seed the startup
 // ParameterStatus block.
 func (s *SessionRegistry) ReportableVariables() []ReportableValue {
-	all := s.global.All()
+	all := s.tables.all()
 	var out []ReportableValue
 	for _, v := range all {
 		if v.Flags&FlagReport == 0 {
@@ -692,7 +709,7 @@ type ReportableValue struct {
 // as "modified" even at boot, so BootVal is canonicalized the same way
 // NewVariable canonicalizes the initial Value before the comparison.
 func (s *SessionRegistry) ExplainVariables() []ReportableValue {
-	all := s.global.All()
+	all := s.tables.all()
 	var out []ReportableValue
 	for _, v := range all {
 		if v.Flags&FlagExplain == 0 {

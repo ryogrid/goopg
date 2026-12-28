@@ -4150,88 +4150,10 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 	// behind an equality prefix (RangePrefix) the array binds
 	// Columns[len(RangePrefix)], printed after the prefix's equalities
 	// (`((thousand = 42) AND (tenthous = ANY (…)))`).
-	if np := len(p.RangePrefix); len(p.SAOPKeys) > 0 && np < len(p.Index.Columns) {
-		var clauses []string
-		for i, k := range p.RangePrefix {
-			clauses = append(clauses, indexCondClause(indexColumnShown(reg, p.Index, i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
-		}
-		parts := make([]string, 0, len(p.SAOPKeys))
-		for _, k := range p.SAOPKeys {
-			parts = append(parts, formatIndexCondKey(k, reg))
-		}
-		arrCol := indexColumnShown(reg, p.Index, np, prefix)
-		anyOp := saopOpText(p.SAOPOp)
-		cond := arrCol + " " + anyOp + " ANY (" + strings.Join(parts, ", ") + ")"
-		// M0146-0005ch: the same folded array Const the Filter-side
-		// formatInExprPG prints (sibling renderers of one SAOP).
-		if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
-			if cast, lit, ok := inListArrayConst(*t, p.SAOPKeys); ok {
-				col := arrCol
-				if cast != "" {
-					col = "(" + col + ")::" + cast
-				}
-				cond = col + " " + anyOp + " ANY (" + lit + ")"
-			}
-		}
-		// M0148-0001c3a4 (i): the column quals merged into the array, in
-		// restriction order around it.
-		colQual := func(q optimizer.SAOPColQual) string {
-			if q.ArrayText != "" {
-				// M0148-0001c3a6 (i): a cross-type literal prints as its
-				// own Const — `(unique1 = ANY ('{33,44}'::bigint[]))`.
-				return arrCol + " = ANY (" + q.ArrayText + ")"
-			}
-			if q.Array != nil {
-				keys := make([]string, 0, len(q.Array))
-				for _, k := range q.Array {
-					keys = append(keys, formatIndexCondKey(k, reg))
-				}
-				text := arrCol + " = ANY (" + strings.Join(keys, ", ") + ")"
-				if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
-					if cast, lit, ok := inListArrayConst(*t, q.Array); ok {
-						c := arrCol
-						if cast != "" {
-							c = "(" + c + ")::" + cast
-						}
-						text = c + " = ANY (" + lit + ")"
-					}
-				}
-				return text
-			}
-			return indexCondClause(arrCol, saopOpText(q.Op), q.Key, reg, indexKeyColumnType(p.Table, p.Index, np))
-		}
-		for _, q := range p.SAOPColQuals {
-			if q.BeforeArray {
-				clauses = append(clauses, colQual(q))
-			}
-		}
-		clauses = append(clauses, cond)
-		for _, q := range p.SAOPColQuals {
-			if !q.BeforeArray {
-				clauses = append(clauses, colQual(q))
-			}
-		}
-		// M0145-0029: bounds on the column after the array (PG
-		// `Index Cond: ((a = ANY (...)) AND (b > 1))`).
-		if (p.LowKey != nil || p.HighKey != nil) && len(p.Index.Columns) > np+1 {
-			col := indexColumnShown(reg, p.Index, np+1, prefix)
-			if p.LowKey != nil {
-				op := ">="
-				if p.LowOp == parser.OpGt {
-					op = ">"
-				}
-				clauses = append(clauses, indexCondClause(col, op, p.LowKey, reg, indexKeyColumnType(p.Table, p.Index, np+1)))
-			}
-			if p.HighKey != nil {
-				op := "<="
-				if p.HighOp == parser.OpLt {
-					op = "<"
-				}
-				clauses = append(clauses, indexCondClause(col, op, p.HighKey, reg, indexKeyColumnType(p.Table, p.Index, np+1)))
-			}
-		}
+	if len(p.SAOPKeys) > 0 && len(p.RangePrefix) < len(p.Index.Columns) {
+		clauses := saopCondParts(p, reg, prefix)
 		if len(clauses) == 1 {
-			return wrapParen(cond)
+			return wrapParen(clauses[0])
 		}
 		// Each clause carries its own parens inside the AND list
 		// (make_ands_explicit).
@@ -4274,6 +4196,108 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 	}
 	rng, nRange := rangeCondWithExtraBounds(p.Table, p.Index, p.Keys, p.Key, p.LowKey, p.HighKey, p.LowOp, p.HighOp, p.ExtraBounds, reg, prefix, p.IndexCondOrder)
 	return withTrailingSAOPCond(rng, nRange, p.Table, p.Index, p.TrailingSAOP, reg, prefix)
+}
+
+// saopCondParts are the clauses of the Index Cond of a scan with SAOPKeys, by the
+// column of the index.
+func saopCondParts(p *optimizer.IndexScan, reg *subPlanReg, prefix string) []string {
+	np := len(p.RangePrefix)
+	var clauses []string
+	for i, k := range p.RangePrefix {
+		clauses = append(clauses, indexCondClause(indexColumnShown(reg, p.Index, i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
+	}
+	parts := make([]string, 0, len(p.SAOPKeys))
+	for _, k := range p.SAOPKeys {
+		parts = append(parts, formatIndexCondKey(k, reg))
+	}
+	arrCol := indexColumnShown(reg, p.Index, np, prefix)
+	anyOp := saopOpText(p.SAOPOp)
+	list := strings.Join(parts, ", ")
+	if !optimizer.SAOPArrayKey(p.SAOPKeys) {
+		list = "ARRAY[" + list + "]"
+	}
+	cond := arrCol + " " + anyOp + " ANY (" + list + ")"
+	// M0146-0005ch: the same folded array Const the Filter-side
+	// formatInExprPG prints (sibling renderers of one SAOP).
+	if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
+		if cast, lit, ok := inListArrayConst(*t, p.SAOPKeys); ok {
+			col := arrCol
+			if cast != "" {
+				col = "(" + col + ")::" + cast
+			}
+			cond = col + " " + anyOp + " ANY (" + lit + ")"
+		}
+	}
+	// M0148-0001c3a4 (i): the column quals merged into the array, in
+	// restriction order around it.
+	colQual := func(q optimizer.SAOPColQual) string {
+		if q.ArrayText != "" {
+			// M0148-0001c3a6 (i): a cross-type literal prints as its
+			// own Const — `(unique1 = ANY ('{33,44}'::bigint[]))`.
+			return arrCol + " = ANY (" + q.ArrayText + ")"
+		}
+		if q.Array != nil {
+			keys := make([]string, 0, len(q.Array))
+			for _, k := range q.Array {
+				keys = append(keys, formatIndexCondKey(k, reg))
+			}
+			text := arrCol + " = ANY (" + strings.Join(keys, ", ") + ")"
+			if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
+				if cast, lit, ok := inListArrayConst(*t, q.Array); ok {
+					c := arrCol
+					if cast != "" {
+						c = "(" + c + ")::" + cast
+					}
+					text = c + " = ANY (" + lit + ")"
+				}
+			}
+			return text
+		}
+		return indexCondClause(arrCol, saopOpText(q.Op), q.Key, reg, indexKeyColumnType(p.Table, p.Index, np))
+	}
+	for _, q := range p.SAOPColQuals {
+		if q.BeforeArray {
+			clauses = append(clauses, colQual(q))
+		}
+	}
+	clauses = append(clauses, cond)
+	for _, q := range p.SAOPColQuals {
+		if !q.BeforeArray {
+			clauses = append(clauses, colQual(q))
+		}
+	}
+	for _, t := range p.SAOPTail {
+		if np++; np >= len(p.Index.Columns) {
+			break
+		}
+		if !t.Array {
+			clauses = append(clauses, indexCondClause(indexColumnShown(reg, p.Index, np, prefix), "=", t.Keys[0], reg, indexKeyColumnType(p.Table, p.Index, np)))
+			continue
+		}
+		shifted := *p.Index
+		shiftIndexKeys(&shifted, np)
+		clauses = append(clauses, saopCondParts(&optimizer.IndexScan{Table: p.Table, Index: &shifted, SAOPKeys: t.Keys, SAOPColQuals: t.ColQuals}, reg, prefix)...)
+	}
+	// M0145-0029: bounds on the column after these (PG
+	// `Index Cond: ((a = ANY (...)) AND (b > 1))`).
+	if (p.LowKey != nil || p.HighKey != nil) && len(p.Index.Columns) > np+1 {
+		col := indexColumnShown(reg, p.Index, np+1, prefix)
+		if p.LowKey != nil {
+			op := ">="
+			if p.LowOp == parser.OpGt {
+				op = ">"
+			}
+			clauses = append(clauses, indexCondClause(col, op, p.LowKey, reg, indexKeyColumnType(p.Table, p.Index, np+1)))
+		}
+		if p.HighKey != nil {
+			op := "<="
+			if p.HighOp == parser.OpLt {
+				op = "<"
+			}
+			clauses = append(clauses, indexCondClause(col, op, p.HighKey, reg, indexKeyColumnType(p.Table, p.Index, np+1)))
+		}
+	}
+	return clauses
 }
 
 // formatIndexOnlyCond is formatIndexCond for an IndexOnlyScan. The two nodes
@@ -4335,7 +4359,7 @@ func formatIndexOnlyCondRelabeled(p *optimizer.IndexOnlyScan, reg *subPlanReg, p
 	// as the index scan's (one renderer for the one probe shape).
 	if len(p.SAOPKeys) > 0 {
 		return formatIndexCondPrefixed(&optimizer.IndexScan{Table: p.Table, Index: p.Index, RangePrefix: p.Keys, SAOPKeys: p.SAOPKeys, SAOPOp: p.SAOPOp,
-			SAOPColQuals: p.SAOPColQuals, LowKey: p.LowKey, HighKey: p.HighKey, LowOp: p.LowOp, HighOp: p.HighOp}, reg, prefix)
+			SAOPColQuals: p.SAOPColQuals, SAOPTail: p.SAOPTail, LowKey: p.LowKey, HighKey: p.HighKey, LowOp: p.LowOp, HighOp: p.HighOp}, reg, prefix)
 	}
 	// M0148-0001c3a4 (j): a skip scan's range on a later column prints
 	// only the bounds, under that column (`Index Cond: (tenthous < 2)`).
@@ -4471,44 +4495,8 @@ func formatPrefixRangeIndexCond(tbl *catalog.Table, index *catalog.Index, prefix
 // `((thousand = 42) AND (tenthous = ANY ('{1,3,42}'::integer[])))` — with
 // the folded array Const formatIndexCondPrefixed prints for IndexScan's.
 func formatBitmapSAOPIndexCond(p *optimizer.BitmapIndexScan, reg *subPlanReg, prefix string) string {
-	np := len(p.Keys)
-	if np >= len(p.Index.Columns) {
-		return ""
-	}
-	parts := make([]string, 0, np+1)
-	for i, k := range p.Keys {
-		parts = append(parts, indexCondClause(indexColumnShown(reg, p.Index, i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
-	}
-	col := indexColumnShown(reg, p.Index, np, prefix)
-	elems := make([]string, 0, len(p.SAOPKeys))
-	for _, k := range p.SAOPKeys {
-		elems = append(elems, formatIndexCondKey(k, reg))
-	}
-	anyOp := saopOpText(p.SAOPOp)
-	cond := col + " " + anyOp + " ANY (" + strings.Join(elems, ", ") + ")"
-	if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
-		if cast, lit, ok := inListArrayConst(*t, p.SAOPKeys); ok {
-			if cast != "" {
-				col = "(" + col + ")::" + cast
-			}
-			cond = col + " " + anyOp + " ANY (" + lit + ")"
-		}
-	}
-	if len(p.SAOPColQuals) == 0 {
-		return indexCondAndText(append(parts, cond))
-	}
-	// M0148-0001c3a4 (i): the column quals merged into the array print
-	// around it in restriction order, as the index scan's renderer prints
-	// them (shared through formatIndexCondPrefixed over the index shifted to
-	// the array's column).
-	shifted := *p.Index
-	shiftIndexKeys(&shifted, np)
-	arr := formatIndexCondPrefixed(&optimizer.IndexScan{Table: p.Table, Index: &shifted, SAOPKeys: p.SAOPKeys,
-		SAOPOp: p.SAOPOp, SAOPColQuals: p.SAOPColQuals}, reg, prefix)
-	if np == 0 {
-		return arr
-	}
-	return "(" + indexCondInner(indexCondAndText(parts), np) + " AND " + indexCondInner(arr, 1+len(p.SAOPColQuals)) + ")"
+	return formatIndexCondPrefixed(&optimizer.IndexScan{Table: p.Table, Index: p.Index, RangePrefix: p.Keys, SAOPKeys: p.SAOPKeys, SAOPOp: p.SAOPOp,
+		SAOPColQuals: p.SAOPColQuals, SAOPTail: p.SAOPTail, LowKey: p.LowKey, HighKey: p.HighKey, LowOp: p.LowOp, HighOp: p.HighOp}, reg, prefix)
 }
 
 // saopOpText is a ScalarArrayOp index qual's operator: `=` for the equality
@@ -6988,7 +6976,7 @@ func explainHashMem(ctx *Context) int64 {
 	if ctx == nil {
 		return 0
 	}
-	return hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+	return hashsize.HashMemLimit(ctx.limits().WorkMem, ctxHashMemMultiplier(ctx))
 }
 
 // formatInExprPG renders an InExpr — a sublink form through
@@ -7066,6 +7054,9 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 			}
 		}
 		rhs = strings.Join(parts, ", ")
+		if !x.Quantified || x.SplicedArray {
+			rhs = "ARRAY[" + rhs + "]"
+		}
 	}
 
 	s := "(" + operand + " " + op + " " + quant + " (" + rhs + "))"
@@ -9906,6 +9897,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			alias := p.Alias
 			if name := nm.disambiguatedName(n); name != "" {
 				alias = name
+			}
+			if p.Child.(*optimizer.WorkTableScan).Store != nil {
+				return "Named Tuplestore Scan"
 			}
 			if alias != "" && alias != p.Name {
 				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(alias))

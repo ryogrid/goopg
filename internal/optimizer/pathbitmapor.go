@@ -149,8 +149,17 @@ func groupSimilarOrArgs(cat catalog.Catalog, tbl *catalog.Table, indexes []*cata
 // keys differ here (`tenthous = 1::int2` and `tenthous = 3::int8`) use
 // different operators in PG and do not group.
 func keyTypeTag(e Expr) string {
+	t, _ := runtimeKeyType(e)
+	name := t.Name
 	if c, ok := e.(*CastExpr); ok {
-		return "cast:" + c.TargetType
+		name = c.TargetType
+	} else if _, ok := e.(*IntegerConst); ok {
+		name = exprType(e).Name
+	}
+	if oid, ok := catalog.BuiltinTypeOID(name); ok {
+		return fmt.Sprint(oid)
+	} else if name != "" {
+		return name
 	}
 	return fmt.Sprintf("%T", e)
 }
@@ -178,7 +187,7 @@ func orEqualitySAOP(cat catalog.Catalog, tbl *catalog.Table, colName string, con
 		// M0148-0001c3a6 (i): a cross-type integer Const (`3::int8`) is a
 		// key too; group_similar_or_args has already kept one type per OR.
 		if !ok || c.Index < 0 || c.Index >= len(tbl.Columns) || tbl.Columns[c.Index].Name != colName ||
-			!bitmapConstKey(val) || !restrictionKeyUsable(cat, tbl.Columns[c.Index], val) {
+			!bitmapConstKey(val) && !isRuntimeKey(val) || !restrictionKeyUsable(cat, tbl.Columns[c.Index], val) {
 			return nil, false
 		}
 		// match_orclause_to_indexcol: every constant of one type (one
@@ -599,7 +608,7 @@ func bitmapSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 					continue
 				}
 				_, isParam := e.(*ParamRef)
-				if !isConstExpr(e) && !isParam || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
+				if !isConstExpr(e) && !isParam && !isRuntimeKey(e) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
 					usable = false
 					break
 				}

@@ -1,0 +1,264 @@
+-- The statements of one Query message are an implicit transaction block, which COMMIT
+-- and ROLLBACK end.
+CREATE TABLE t (a int);
+CREATE TABLE
+INSERT INTO t VALUES (1)\; ROLLBACK;
+WARNING:  there is no transaction in progress
+INSERT 0 1
+ROLLBACK
+SELECT * FROM t;
+ a 
+---
+(0 rows)
+
+INSERT INTO t VALUES (2)\; COMMIT\; SELECT 1/0;
+WARNING:  there is no transaction in progress
+INSERT 0 1
+COMMIT
+ERROR:  division by zero
+SELECT * FROM t;
+ a 
+---
+ 2
+(1 row)
+
+INSERT INTO t VALUES (3)\; COMMIT\; INSERT INTO t VALUES (4)\; ROLLBACK\; INSERT INTO t VALUES (5);
+WARNING:  there is no transaction in progress
+INSERT 0 1
+WARNING:  there is no transaction in progress
+COMMIT
+INSERT 0 1
+ROLLBACK
+INSERT 0 1
+INSERT INTO t VALUES (6)\; ROLLBACK\; SELECT 1/0;
+WARNING:  there is no transaction in progress
+INSERT 0 1
+ROLLBACK
+ERROR:  division by zero
+INSERT INTO t VALUES (7)\; SAVEPOINT s;
+INSERT 0 1
+ERROR:  SAVEPOINT can only be used in transaction blocks
+INSERT INTO t VALUES (8)\; COMMIT AND CHAIN;
+INSERT 0 1
+ERROR:  COMMIT AND CHAIN can only be used in transaction blocks
+INSERT INTO t VALUES (9)\; BEGIN\; INSERT INTO t VALUES (10)\; ROLLBACK;
+INSERT 0 1
+BEGIN
+INSERT 0 1
+ROLLBACK
+INSERT INTO t VALUES (11)\; COMMIT\; BEGIN\; INSERT INTO t VALUES (12)\; ROLLBACK\; INSERT INTO t VALUES (13);
+WARNING:  there is no transaction in progress
+INSERT 0 1
+COMMIT
+BEGIN
+INSERT 0 1
+ROLLBACK
+INSERT 0 1
+SELECT * FROM t ORDER BY a;
+ a  
+----
+  2
+  3
+  5
+ 11
+ 13
+(5 rows)
+
+CREATE TABLE u (a int)\; ROLLBACK\; SELECT to_regclass('u');
+WARNING:  there is no transaction in progress
+CREATE TABLE
+ROLLBACK
+ to_regclass 
+-------------
+ 
+(1 row)
+
+CREATE TYPE mood AS ENUM ('a')\; ALTER TYPE mood ADD VALUE 'b'\; COMMIT\; SELECT 'b'::mood;
+WARNING:  there is no transaction in progress
+CREATE TYPE
+ALTER TYPE
+COMMIT
+ mood 
+------
+ b
+(1 row)
+
+CREATE TABLE p (a int PRIMARY KEY);
+CREATE TABLE
+CREATE TABLE c (a int REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE
+INSERT INTO c VALUES (1)\; COMMIT\; INSERT INTO p VALUES (1);
+WARNING:  there is no transaction in progress
+INSERT 0 1
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+INSERT INTO c VALUES (1)\; INSERT INTO p VALUES (1)\; COMMIT\; SELECT * FROM c;
+WARNING:  there is no transaction in progress
+INSERT 0 1
+INSERT 0 1
+COMMIT
+ a 
+---
+ 1
+(1 row)
+
+SET work_mem = '4MB';
+SET
+SET work_mem = '3MB'\; ROLLBACK;
+WARNING:  there is no transaction in progress
+SET
+ROLLBACK
+SHOW work_mem;
+ work_mem 
+----------
+ 4MB
+(1 row)
+
+SET LOCAL work_mem = '3MB'\; SHOW work_mem\; COMMIT\; SHOW work_mem;
+WARNING:  there is no transaction in progress
+SET
+ work_mem 
+----------
+ 3MB
+(1 row)
+
+COMMIT
+ work_mem 
+----------
+ 4MB
+(1 row)
+
+SELECT 1\; LOCK TABLE t\; COMMIT\; LOCK TABLE t;
+WARNING:  there is no transaction in progress
+ ?column? 
+----------
+        1
+(1 row)
+
+LOCK TABLE
+COMMIT
+LOCK TABLE
+LOCK TABLE t;
+ERROR:  LOCK TABLE can only be used in transaction blocks
+SAVEPOINT s;
+ERROR:  SAVEPOINT can only be used in transaction blocks
+RELEASE s;
+ERROR:  RELEASE SAVEPOINT can only be used in transaction blocks
+-- commands that need a transaction of their own
+SELECT 1\; VACUUM t;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  VACUUM cannot run inside a transaction block
+SELECT 1\; CREATE INDEX CONCURRENTLY i ON t (a);
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+SELECT 1\; DROP INDEX CONCURRENTLY i;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  DROP INDEX CONCURRENTLY cannot run inside a transaction block
+SELECT 1\; DISCARD ALL;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  DISCARD ALL cannot run inside a transaction block
+SELECT 1\; ALTER SYSTEM SET work_mem = '5MB';
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  ALTER SYSTEM cannot run inside a transaction block
+SELECT 1\; DROP TABLESPACE nosuch;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  DROP TABLESPACE cannot run inside a transaction block
+SELECT 1\; REINDEX TABLE CONCURRENTLY t;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  REINDEX CONCURRENTLY cannot run inside a transaction block
+BEGIN;
+BEGIN
+CREATE INDEX CONCURRENTLY i ON t (a);
+ERROR:  CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+BEGIN;
+BEGIN
+DROP TABLESPACE nosuch;
+ERROR:  DROP TABLESPACE cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+DO $$ BEGIN EXECUTE 'CREATE INDEX CONCURRENTLY i ON t (a)'; END $$;
+ERROR:  CREATE INDEX CONCURRENTLY cannot be executed from a function
+CONTEXT:  SQL statement "CREATE INDEX CONCURRENTLY i ON t (a)"
+PL/pgSQL function inline_code_block line 1 at EXECUTE
+-- recorded with max_prepared_transactions = 5
+INSERT INTO t VALUES (20)\; PREPARE TRANSACTION 'x'\; INSERT INTO t VALUES (21)\; SELECT 1/0;
+WARNING:  there is no transaction in progress
+INSERT 0 1
+PREPARE TRANSACTION
+INSERT 0 1
+ERROR:  division by zero
+SELECT a FROM t WHERE a > 19;
+ a 
+---
+(0 rows)
+
+PREPARE TRANSACTION 'x';
+WARNING:  there is no transaction in progress
+ROLLBACK
+SELECT 1\; COMMIT PREPARED 'x';
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  COMMIT PREPARED cannot run inside a transaction block
+BEGIN;
+BEGIN
+ROLLBACK PREPARED 'x';
+ERROR:  ROLLBACK PREPARED cannot run inside a transaction block
+ROLLBACK;
+ROLLBACK
+BEGIN;
+BEGIN
+SET LOCAL work_mem = '3MB';
+SET
+INSERT INTO t VALUES (22);
+INSERT 0 1
+PREPARE TRANSACTION 'x';
+ERROR:  transaction identifier "x" is already in use
+SHOW work_mem;
+ work_mem 
+----------
+ 4MB
+(1 row)
+
+VACUUM t;
+VACUUM
+COMMIT PREPARED 'x';
+COMMIT PREPARED
+SELECT a FROM t WHERE a > 19 ORDER BY a;
+ a  
+----
+ 20
+(1 row)
+

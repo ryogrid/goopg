@@ -218,11 +218,12 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	pwFile := fs.String("pwfile", "", "read password for the new superuser from file")
 	// Locale provider + locale settings (upstream initdb --locale-provider,
 	// --locale, --lc-*, --builtin-locale, --icu-locale, --icu-rules). All are
-	// long-form only, matching upstream (no short forms). goopg runs with a
-	// fixed C/UTF8 locale, so these affect the on-disk pg_database catalog
-	// (datlocprovider/datcollate/datctype/datlocale) and the seeded lc_* GUCs.
+	// long-form only, matching upstream (no short forms). LC_CTYPE
+	// decides about upper, ILIKE and the classes of regular expressions; text
+	// is ordered by its bytes whatever LC_COLLATE says.
 	localeProvider := fs.String("locale-provider", "", "set default locale provider for new databases (libc or builtin)")
 	locale := fs.String("locale", "", "set default locale for new databases")
+	noLocale := fs.Bool("no-locale", false, "equivalent to --locale=C")
 	lcCollate := fs.String("lc-collate", "", "set default locale for string sorting")
 	lcCtype := fs.String("lc-ctype", "", "set default locale for character classification")
 	lcMessages := fs.String("lc-messages", "", "set default locale for message display")
@@ -260,7 +261,21 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	// -k/--data-checksums enables; --no-data-checksums overrides it back off
 	// (and is the current goopg default).
 	useDataChecksums := *dataChecksums && !*noDataChecksums
-	if err := initdb.Init(initdb.Options{DataDir: *dataDir, WALSegSizeMB: *walSegSize, SuperuserName: *username, WALDir: *walDir, NoSync: *noSync, SyncOnly: *syncOnly, SyncMethod: *syncMethod, NoSyncDataFiles: *noSyncDataFiles, TextSearchConfig: *tsConfig, Encoding: *encoding, AllowGroupAccess: *allowGroupAccess, DataChecksums: useDataChecksums, AuthMethodHost: resolvedAuthHost, AuthMethodLocal: resolvedAuthLocal, PwFile: *pwFile, ExtraGUC: extraGUC.settings, LocaleProvider: *localeProvider, Locale: *locale, LCCollate: *lcCollate, LCCtype: *lcCtype, LCMessages: *lcMessages, LCMonetary: *lcMonetary, LCNumeric: *lcNumeric, LCTime: *lcTime, BuiltinLocale: *builtinLocale, ICULocale: *icuLocale, ICURules: *icuRules}); err != nil {
+	if *noLocale {
+		*locale = "C"
+	}
+	opts := initdb.Options{DataDir: *dataDir, WALSegSizeMB: *walSegSize, SuperuserName: *username, WALDir: *walDir, NoSync: *noSync, SyncOnly: *syncOnly, SyncMethod: *syncMethod, NoSyncDataFiles: *noSyncDataFiles, TextSearchConfig: *tsConfig, Encoding: *encoding, AllowGroupAccess: *allowGroupAccess, DataChecksums: useDataChecksums, AuthMethodHost: resolvedAuthHost, AuthMethodLocal: resolvedAuthLocal, PwFile: *pwFile, ExtraGUC: extraGUC.settings, LocaleProvider: *localeProvider, Locale: *locale, LCCollate: *lcCollate, LCCtype: *lcCtype, LCMessages: *lcMessages, LCMonetary: *lcMonetary, LCNumeric: *lcNumeric, LCTime: *lcTime, BuiltinLocale: *builtinLocale, ICULocale: *icuLocale, ICURules: *icuRules}
+	if !*syncOnly {
+		messages, err := opts.SetLocales(os.Getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+		for _, m := range messages {
+			fmt.Fprintln(stdout, m)
+		}
+	}
+	if err := initdb.Init(opts); err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
@@ -1735,9 +1750,8 @@ func intGUC(registry *misc.Registry, name string, fallback int) int {
 	return n
 }
 
-// poolSlotsFromGUC reads the shared_buffers GUC (canonical KB) and
-// converts it to a buffer-pool slot count. shared_buffers/8 because
-// each slot is BlockSize=8 KB. Returns 0 (which Open treats as "use
+// poolSlotsFromGUC reads the shared_buffers GUC, whose unit is a block: a slot
+// of the buffer pool. Returns 0 (which Open treats as "use
 // default") if the GUC isn't present, isn't parseable, or yields a
 // non-positive count — the registry guarantees a value at boot, so
 // the fallback is purely defensive.
@@ -1749,12 +1763,8 @@ func poolSlotsFromGUC(registry *misc.Registry) int {
 	if !ok {
 		return 0
 	}
-	kb, err := strconv.Atoi(v.Display())
-	if err != nil || kb <= 0 {
-		return 0
-	}
-	slots := kb / 8
-	if slots <= 0 {
+	slots, err := strconv.Atoi(v.Display())
+	if err != nil || slots <= 0 {
 		return 0
 	}
 	return slots

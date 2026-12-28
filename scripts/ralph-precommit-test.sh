@@ -213,7 +213,7 @@ go build -o bin/goopg ./cmd/goopg
 # Throwaway per-commit instance — skip the recursive durability fsync, exactly
 # as upstream pg_regress does for its temp instance (pg_regress.c: initdb
 # --no-clean --no-sync). The data dir is deleted in the EXIT trap.
-./bin/goopg init -D "$DATADIR" --no-sync
+./bin/goopg init --locale=C -D "$DATADIR" --no-sync
 
 # Start the server under the memory cap (AGENT.md mandates that any goopg
 # server / pgbench run go through scripts/goopg-test-run.sh on this WSL2 box;

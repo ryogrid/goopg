@@ -981,7 +981,8 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 		segSize = xlog.WALSegmentSize()
 	}
 
-	it, err := xlog.NewRecordIterator(s.cfg.WAL, walDir, segSize, args.StartLSN)
+	// The iterator counts from 1.
+	it, err := xlog.NewRecordIterator(s.cfg.WAL, walDir, segSize, args.StartLSN+1)
 	if err != nil {
 		// The CopyBoth stream is already open; report the failure
 		// and end the conversation rather than rolling back.
@@ -1098,7 +1099,7 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	recErrCh := make(chan error, 1)
 	go func() {
 		for {
-			chunk, err := it.NextRaw(streamCtx, xlog.XLOGBlockSize)
+			chunk, err := it.NextRaw(streamCtx, maxSendSize)
 			if err != nil {
 				recErrCh <- err
 				return
@@ -1225,6 +1226,9 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 		}
 	}
 }
+
+// maxSendSize is MAX_SEND_SIZE.
+const maxSendSize = 16 * xlog.XLOGBlockSize
 
 // historicTimeline is StartReplication's sendTimeLineIsHistoric state: the
 // requested timeline's WAL ends at validUpto, where nextTLI begins.

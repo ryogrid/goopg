@@ -1,0 +1,221 @@
+-- arrays and ORs of values that are known when the scan starts, as index conditions
+create table i1 (a int, b int, t text); insert into i1 select i % 500, i % 7, 't' || i % 9 from generate_series(1, 50000) i;
+CREATE TABLE
+INSERT 0 50000
+create index i1_a on i1(a); vacuum analyze i1;
+CREATE INDEX
+VACUUM
+create table i2 (a int, b int); insert into i2 select i, i * 2 from generate_series(1, 40) i; vacuum analyze i2;
+CREATE TABLE
+INSERT 0 40
+VACUUM
+set max_parallel_workers_per_gather = 0;
+SET
+explain (costs off) select * from i1 where a in (1, 2, (select max(b) from i2));
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: (a = ANY (ARRAY[1, 2, (InitPlan 1).col1]))
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on i2
+   ->  Bitmap Index Scan on i1_a
+         Index Cond: (a = ANY (ARRAY[1, 2, (InitPlan 1).col1]))
+(7 rows)
+
+explain (costs off) select * from i1 where a = any (array[(select max(b) from i2), 2]);
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: (a = ANY (ARRAY[(InitPlan 1).col1, 2]))
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on i2
+   ->  Bitmap Index Scan on i1_a
+         Index Cond: (a = ANY (ARRAY[(InitPlan 1).col1, 2]))
+(7 rows)
+
+explain (costs off) select * from i1 where a = (select max(b) from i2);
+                 QUERY PLAN                  
+---------------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: (a = (InitPlan 1).col1)
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on i2
+   ->  Bitmap Index Scan on i1_a
+         Index Cond: (a = (InitPlan 1).col1)
+(7 rows)
+
+explain (costs off) select * from i2 where (select count(*) from i1 where i1.a in (i2.a, i2.b)) > 3;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Seq Scan on i2
+   Filter: ((SubPlan 1) > 3)
+   SubPlan 1
+     ->  Aggregate
+           ->  Index Only Scan using i1_a on i1
+                 Index Cond: (a = ANY (ARRAY[i2.a, i2.b]))
+(6 rows)
+
+explain (costs off) select * from i2 where (select count(*) from i1 where i1.a in (i2.a, 5)) > 3;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Seq Scan on i2
+   Filter: ((SubPlan 1) > 3)
+   SubPlan 1
+     ->  Aggregate
+           ->  Index Only Scan using i1_a on i1
+                 Index Cond: (a = ANY (ARRAY[i2.a, 5]))
+(6 rows)
+
+explain (costs off) select * from i2 where (select count(*) from i1 where i1.a = i2.a or i1.a = i2.b) > 3;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Seq Scan on i2
+   Filter: ((SubPlan 1) > 3)
+   SubPlan 1
+     ->  Aggregate
+           ->  Index Only Scan using i1_a on i1
+                 Index Cond: (a = ANY (ARRAY[i2.a, i2.b]))
+(6 rows)
+
+explain (costs off) select * from i2, lateral (select * from i1 where i1.a in (i2.a, i2.b) limit 3) s;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on i2
+   ->  Limit
+         ->  Index Scan using i1_a on i1
+               Index Cond: (a = ANY (ARRAY[i2.a, i2.b]))
+(5 rows)
+
+select count(*) from i1 where a in (1, 2, (select max(b) from i2));
+ count 
+-------
+   300
+(1 row)
+
+select sum((select count(*) from i1 where i1.a in (i2.a, i2.b))) from i2;
+ sum  
+------
+ 8000
+(1 row)
+
+select count(*) from i2, i1 where i1.a in (i2.a, i2.b);
+ count 
+-------
+  8000
+(1 row)
+
+select count(*) from i2 where exists (select 1 from i1 where i1.a in (i2.a, i2.b, 77));
+ count 
+-------
+    40
+(1 row)
+
+select count(*), count(i1.a) from i2 left join i1 on i1.a in (i2.a * 100, i2.b, null);
+ count | count 
+-------+-------
+  4400 |  4400
+(1 row)
+
+explain (costs off) select * from i1 where a = 3 or a = (select max(b) from i2) or a = 7::int4;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Bitmap Heap Scan on i1
+   Recheck Cond: ((a = 3) OR (a = (InitPlan 1).col1) OR (a = 7))
+   InitPlan 1
+     ->  Aggregate
+           ->  Seq Scan on i2
+   ->  Bitmap Index Scan on i1_a
+         Index Cond: (a = ANY (ARRAY[3, (InitPlan 1).col1, 7]))
+(7 rows)
+
+select count(*) from i1 where a = 3 or a = (select max(b) from i2) or a = 7::int4;
+ count 
+-------
+   300
+(1 row)
+
+select sum((select count(*) from i1 where i1.a = i2.a or i1.a = i2.b or i1.a = 5)) from i2;
+  sum  
+-------
+ 11900
+(1 row)
+
+select sum((select count(t) from i1 where i1.a = i2.a or i1.a = i2.b or i1.a is null)) from i2;
+ sum  
+------
+ 8000
+(1 row)
+
+select sum((select count(t) from i1 where i1.a in (i2.a, i2.b, null) and b = 3)) from i2;
+ sum  
+------
+ 1142
+(1 row)
+
+select sum((select count(t) from i1 where i1.a in (i2.a, i2.b) or t = 't1' and i1.a = 4)) from i2;
+ sum  
+------
+ 8418
+(1 row)
+
+create index i1_ab on i1(a, b);
+CREATE INDEX
+select sum((select count(t) from i1 where i1.a in (i2.a, i2.b) and i1.b in (i2.a, 3))) from i2;
+ sum  
+------
+ 1288
+(1 row)
+
+explain (costs off) select (select count(t) from i1 where i1.a in (i2.a, i2.b) and i1.b in (i2.a, 3)) from i2;
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Seq Scan on i2
+   SubPlan 1
+     ->  Aggregate
+           ->  Bitmap Heap Scan on i1
+                 Recheck Cond: ((a = ANY (ARRAY[i2.a, i2.b])) AND (b = ANY (ARRAY[i2.a, 3])))
+                 ->  Bitmap Index Scan on i1_ab
+                       Index Cond: ((a = ANY (ARRAY[i2.a, i2.b])) AND (b = ANY (ARRAY[i2.a, 3])))
+(7 rows)
+
+create table t1 (t text, v varchar, i int8); insert into t1 select 't' || i, 't' || i, i from generate_series(1, 20000) i; create index on t1(t); create index on t1(v); create index on t1(i); analyze t1;
+CREATE TABLE
+INSERT 0 20000
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ANALYZE
+create table t2 (t text, u text, i int, j int8); insert into t2 select 't' || i, 't' || i + 1, i, i + 1 from generate_series(1, 30) i; analyze t2;
+CREATE TABLE
+INSERT 0 30
+ANALYZE
+select sum((select count(*) from t1 where t in (t2.t, t2.u, 't7'))) from t2;
+ sum 
+-----
+  88
+(1 row)
+
+select sum((select count(*) from t1 where v in (t2.t, t2.u, 't7'))) from t2;
+ sum 
+-----
+  88
+(1 row)
+
+select sum((select count(*) from t1 where i in (t2.i, t2.j, 7))) from t2;
+ sum 
+-----
+  88
+(1 row)
+
+select sum((select count(*) from t1 where t1.i = t2.i or t1.i = t2.j or t1.i = 7)) from t2;
+ sum 
+-----
+  88
+(1 row)
+
+drop table i1, i2, t1, t2;
+DROP TABLE

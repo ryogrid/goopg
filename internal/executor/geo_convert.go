@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/goopg/goopg/internal/libm"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -110,8 +111,7 @@ func circlePolygon(n int64, circle string) (Datum, error) {
 	step := 2 * math.Pi / float64(n)
 	pts := make([][2]float64, n)
 	for i := range pts {
-		sin, cos := math.Sincos(step * float64(i))
-		pts[i] = [2]float64{x - r*cos, y + r*sin}
+		pts[i] = [2]float64{x - r*libm.Cos(step*float64(i)), y + r*libm.Sin(step*float64(i))}
 	}
 	return NewStringDatum(polygonCanonicalText(pts)), nil
 }

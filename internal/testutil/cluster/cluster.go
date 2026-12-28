@@ -163,7 +163,8 @@ func New(name string, opts Options) (*Cluster, error) {
 		startupWait:  startup,
 		shutdownWait: shutdown,
 		logPath:      filepath.Join(dataDir, "cluster.log"),
-		initArgs:     opts.InitArgs,
+		// The locale of the environment must not decide the result of a test.
+		initArgs:     append([]string{"--locale=C"}, opts.InitArgs...),
 		syncInit:     opts.SyncInit,
 		syncRuntime:  opts.SyncRuntime,
 	}, nil
@@ -202,6 +203,10 @@ func (c *Cluster) Init() error {
 		if err := c.AppendPostgresqlConf("fsync = off"); err != nil {
 			return fmt.Errorf("append fsync=off: %w", err)
 		}
+	}
+	// As pg_regress has it.
+	if err := c.AppendPostgresqlConf("max_prepared_transactions = 10"); err != nil {
+		return fmt.Errorf("append max_prepared_transactions: %w", err)
 	}
 	return nil
 }

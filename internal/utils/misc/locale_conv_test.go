@@ -85,3 +85,12 @@ func TestLocaleConvFromArchive(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 }
+
+// to_char and money read different fields of the same category.
+func TestMonetaryConvAfterLocaleConv(t *testing.T) {
+	const name = "xx_NOSUCH.UTF-8"
+	LocaleConvFor(name, name)
+	if got := MonetaryConvFor(name); got.FracDigits != 127 || got.PSignPosn != 127 {
+		t.Errorf("without data: %+v", got)
+	}
+}

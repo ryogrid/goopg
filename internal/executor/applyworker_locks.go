@@ -308,10 +308,14 @@ func HeldRelationLocks(b lmgr.BackendID) []xlog.TwoPhaseLock {
 	return out
 }
 
-// RecoverRelationLocks gives b the locks that a prepared transaction had before
+// RecoverLocks gives b the locks that a prepared transaction had before
 // the restart (lock_twophase_recover).
-func RecoverRelationLocks(b lmgr.BackendID, locks []xlog.TwoPhaseLock) {
+func RecoverLocks(b lmgr.BackendID, locks []xlog.TwoPhaseLock) {
 	for _, l := range locks {
+		if l.Advisory {
+			recoverAdvisoryLock(b, l)
+			continue
+		}
 		tableLockMgr.GrantRecovered(b, lmgr.LockTag{DB: l.DB, Rel: l.Rel}, lmgr.Mode(l.Mode))
 	}
 }

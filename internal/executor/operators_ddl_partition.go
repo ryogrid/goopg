@@ -80,6 +80,12 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 	case *parser.CastExpr:
 		return validateDefaultExpr(v.Operand, pos, ctx)
 	case *parser.CollateExpr:
+		if pos > 0 {
+			pos = v.Pos()
+		}
+		if _, err := collationOID(ctx, pos, v.CollationRef()); err != nil {
+			return err
+		}
 		return validateDefaultExpr(v.Operand, pos, ctx)
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, …]
@@ -291,8 +297,8 @@ func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, name str
 		}
 		typ := key.Cols[i].Type
 		if name := sliceItem(pb.Collations, i); name != "" {
-			if im.CollationOIDByName(name) == 0 {
-				return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("collation \"%s\" for encoding \"UTF8\" does not exist", name)}
+			if _, err := collationOID(ctx, 0, parser.ObjectName{Schema: sliceItem(pb.CollationSchemas, i), Name: name}); err != nil {
+				return err
 			}
 			if t.typeCollation == 0 {
 				return &ExecError{Code: "42804", Message: "collations are not supported by type " + formatTypeWithTypmod(ctx, t.oid, -1)}

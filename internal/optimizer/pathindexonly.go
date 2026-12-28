@@ -310,9 +310,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		// Only Scan with `((hundred = 42) AND (unique1 = ANY (…)))`.
 		if sa := restrictionSAOPOnColumn(cat, tbl, idx, n, conjuncts); len(sa) > 0 {
 			clauses = append(clauses, sa...)
-			if n+1 < len(idx.Columns) && sa[0].saopOp == parser.OpUnknown {
-				clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, n+1, conjuncts)...)
-			}
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, sa[0], conjuncts)...)
 			bound = boundIndexColumns(clauses)
 		}
 	}
@@ -325,9 +323,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		// leading range) — PG's Index Only Scan with
 		// `((thousand = ANY (…)) AND (tenthous > 7550))`.
 		clauses = saop
-		if len(idx.Columns) > 1 && saop[0].saopOp == parser.OpUnknown {
-			clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, 1, conjuncts)...)
-		}
+		clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, saop[0], conjuncts)...)
 		bound = boundIndexColumns(clauses)
 	case !plainRestrictionBindsOnlyPrefix(cat, tbl, idx, conjuncts, len(clauses)):
 		// M0146-0061: with no equality on the leading column, the plain
@@ -467,12 +463,12 @@ func predicateExcludesNulls(cat catalog.Catalog, tbl *catalog.Table, idx *catalo
 // partialIndexOnlyInputs corrects the selectivity and the number of filter
 // operators of a scan of a partial index: the predicate is an index condition for
 // the estimate (add_predicate_to_index_quals), and implied conditions are not
-// tested.
+// tested. It reports whether the selectivity counts the predicate.
 func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
-	clauses []indexPathClause, sel, qpquals float64) (float64, float64) {
+	clauses []indexPathClause, sel, qpquals float64) (float64, float64, bool) {
 	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
 	if err != nil || pred == nil {
-		return sel, qpquals
+		return sel, qpquals, false
 	}
 	var bound []Expr
 	for _, c := range clauses {
@@ -491,7 +487,7 @@ func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.T
 			qpquals -= ops
 		}
 	}
-	return sel, qpquals
+	return sel, qpquals, true
 }
 
 // plainRestrictionBindsOnlyPrefix reports whether the plain restriction
@@ -583,22 +579,7 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	case trailing:
 		sel, boundSel, numSAScans = trailingSAOPSelectivity(cat, rel, tbl, idx, clauses, trailingAt, relTuples, extractFilterConjuncts(rel.baseLeaf))
 	case isSAOP:
-		// M0148-0001c3a4 (h): scalararraysel over the array, times the
-		// equality prefix ahead of it ((i)) and the bounds on the column
-		// after it, one descent per element — the plain producer's SAOP
-		// pricing.
-		sel = clampSelectivity(clauseSelectivity(saopPricedClause(cat, tbl, idx, clauses[saopAt]), rel.baseLeaf))
-		if saopAt > 0 {
-			eqSel, _ := restrictionIndexSelectivity(tbl, idx, clauses[:saopAt], relTuples)
-			sel = clampSelectivity(sel * eqSel)
-		}
-		if len(clauses) > saopAt+1 {
-			sel = clampSelectivity(sel * rangeIndexSelectivity(rel.baseLeaf, extractFilterConjuncts(rel.baseLeaf), clauses[saopAt+1:]))
-		}
-		numSAScans = saopDescents(clauses[saopAt])
-		for _, q := range clauses[saopAt].saopColQuals {
-			sel = clampSelectivity(sel * clauseSelectivity(q.local, rel.baseLeaf))
-		}
+		sel, numSAScans = saopClausesSelectivity(cat, rel.baseLeaf, tbl, idx, clauses, saopAt, relTuples, extractFilterConjuncts(rel.baseLeaf))
 	case clausesSkipRange(clauses) > 0:
 		// M0148-0001c3a4 (j): a skip scan's range on a later column —
 		// btcostestimate's skip arrays over the skipped prefix (one descent
@@ -624,8 +605,9 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		sel, unique = restrictionIndexSelectivity(tbl, idx, clauses, relTuples)
 	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
+	withPredicate := false
 	if idx.HasPredicate {
-		sel, qpquals = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qpquals)
+		sel, qpquals, withPredicate = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qpquals)
 	}
 	if qpquals < 0 {
 		qpquals = 0
@@ -651,6 +633,8 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		numIndexQuals:    indexQualCount(clauses),
 		numSAScans:       numSAScans,
 		boundSelectivity: boundSel,
+		// boundSel is a share of the index.
+		predicateInSelectivity: withPredicate && boundSel == 0,
 	}
 	cost := costIndexScan(s.cp, in)
 	// take2 P4-01 Slice 1: the scan Target, computed from NeededCols at

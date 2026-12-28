@@ -1,0 +1,57 @@
+-- P18-158: date_trunc of an interval
+select date_trunc('hour', '1 day'::interval); select date_trunc('hour', '1 day 2:30'::interval), date_trunc('day', '1 mon 1 day 2:30'::interval), date_trunc('month', '14 mon 3 days'::interval), date_trunc('quarter', '14 mon'::interval), date_trunc('century', '1234 years'::interval);
+ date_trunc 
+------------
+ 1 day
+(1 row)
+
+   date_trunc   | date_trunc  |  date_trunc   | date_trunc | date_trunc 
+----------------+-------------+---------------+------------+------------
+ 1 day 02:00:00 | 1 mon 1 day | 1 year 2 mons | 1 year     | 1200 years
+(1 row)
+
+select u, date_trunc(u, '-3456 years -11 mons -5 days -13:14:15.678912'::interval), date_trunc(u, '3456 years 11 mons 5 days 13:14:15.678912'::interval), date_trunc(u, 'infinity'::interval) from unnest(array['millennium','century','decade','year','quarter','month','day','hour','minute','second','milliseconds','microseconds','MIN','hrs','years','mil','ms','us','c','y']) u;
+      u       |                  date_trunc                   |                date_trunc                 | date_trunc 
+--------------+-----------------------------------------------+-------------------------------------------+------------
+ millennium   | -3000 years                                   | 3000 years                                | infinity
+ century      | -3400 years                                   | 3400 years                                | infinity
+ decade       | -3450 years                                   | 3450 years                                | infinity
+ year         | -3456 years                                   | 3456 years                                | infinity
+ quarter      | -3456 years -9 mons                           | 3456 years 9 mons                         | infinity
+ month        | -3456 years -11 mons                          | 3456 years 11 mons                        | infinity
+ day          | -3456 years -11 mons -5 days                  | 3456 years 11 mons 5 days                 | infinity
+ hour         | -3456 years -11 mons -5 days -13:00:00        | 3456 years 11 mons 5 days 13:00:00        | infinity
+ minute       | -3456 years -11 mons -5 days -13:14:00        | 3456 years 11 mons 5 days 13:14:00        | infinity
+ second       | -3456 years -11 mons -5 days -13:14:15        | 3456 years 11 mons 5 days 13:14:15        | infinity
+ milliseconds | -3456 years -11 mons -5 days -13:14:15.678    | 3456 years 11 mons 5 days 13:14:15.678    | infinity
+ microseconds | -3456 years -11 mons -5 days -13:14:15.678912 | 3456 years 11 mons 5 days 13:14:15.678912 | infinity
+ MIN          | -3456 years -11 mons -5 days -13:14:00        | 3456 years 11 mons 5 days 13:14:00        | infinity
+ hrs          | -3456 years -11 mons -5 days -13:00:00        | 3456 years 11 mons 5 days 13:00:00        | infinity
+ years        | -3456 years                                   | 3456 years                                | infinity
+ mil          | -3000 years                                   | 3000 years                                | infinity
+ ms           | -3456 years -11 mons -5 days -13:14:15.678    | 3456 years 11 mons 5 days 13:14:15.678    | infinity
+ us           | -3456 years -11 mons -5 days -13:14:15.678912 | 3456 years 11 mons 5 days 13:14:15.678912 | infinity
+ c            | -3400 years                                   | 3400 years                                | infinity
+ y            | -3456 years                                   | 3456 years                                | infinity
+(20 rows)
+
+select date_trunc('week', '1 mon'::interval); select date_trunc('Week', 'infinity'::interval); select date_trunc('dow', '1 mon'::interval); select date_trunc('epoch', '1 mon'::interval); select date_trunc('foo', '1 mon'::interval); select date_trunc('timezone', '1 mon'::interval); select date_trunc('hour', null::interval), pg_typeof(date_trunc('hour', '1 day'::interval));
+ERROR:  unit "week" not supported for type interval
+DETAIL:  Months usually have fractional weeks.
+ERROR:  unit "week" not supported for type interval
+DETAIL:  Months usually have fractional weeks.
+ERROR:  unit "dow" not recognized for type interval
+ERROR:  unit "epoch" not recognized for type interval
+ERROR:  unit "foo" not recognized for type interval
+ERROR:  unit "timezone" not supported for type interval
+ date_trunc | pg_typeof 
+------------+-----------
+            | interval
+(1 row)
+
+select date_trunc('hour', (select min('1 day 1:20'::interval)));
+   date_trunc   
+----------------
+ 1 day 01:00:00
+(1 row)
+

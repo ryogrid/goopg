@@ -98,6 +98,15 @@ func tableExprPrinter(ctx *Context, tbl *catalog.Table, pretty bool, aliases ...
 		}}
 }
 
+// columnTypeTypmod is atttypid and atttypmod of the column col of tbl.
+func columnTypeTypmod(ctx *Context, tbl *catalog.Table, col catalog.Column) (typ uint32, typmod int32) {
+	row := buildUserPGAttributeRow(ctx.Catalog, tbl, col)
+	at := func(name string) int64 {
+		return row[slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == name })].Int
+	}
+	return uint32(at("atttypid")), int32(at("atttypmod"))
+}
+
 // tableColumn is the type of a column of tbl.
 func tableColumn(ctx *Context, tbl *catalog.Table, c *parser.ColumnRef) (typ uint32, typmod int32, name string, ok bool) {
 	if tbl == nil || c.Schema != "" {
@@ -106,11 +115,8 @@ func tableColumn(ctx *Context, tbl *catalog.Table, c *parser.ColumnRef) (typ uin
 	name = pgQuoteIdent(c.Column)
 	for _, col := range tbl.Columns {
 		if !col.Dropped && col.Name == c.Column {
-			row := buildUserPGAttributeRow(ctx.Catalog, tbl, col)
-			at := func(name string) int64 {
-				return row[slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == name })].Int
-			}
-			return uint32(at("atttypid")), int32(at("atttypmod")), name, true
+			typ, typmod = columnTypeTypmod(ctx, tbl, col)
+			return typ, typmod, name, true
 		}
 	}
 	if c.Column == "tableoid" {
@@ -325,6 +331,9 @@ func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 		parts := strings.Split(x.CollationName, ".")
 		for i := range parts {
 			parts[i] = pgQuoteIdent(parts[i])
+		}
+		if x.CollationSchema != "" && x.CollationSchema != "pg_catalog" {
+			parts = slices.Insert(parts, 0, pgQuoteIdent(x.CollationSchema))
 		}
 		return &ruleNode{kind: ruleCollate, typ: arg.typ, typmod: arg.typmod, name: strings.Join(parts, "."), args: []*ruleNode{arg}}, nil
 	case *parser.CastExpr:

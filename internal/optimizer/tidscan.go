@@ -215,7 +215,9 @@ func createTidScanPlan(p *Path) Node {
 	// all of them.
 	drop := map[Expr]bool{}
 	for _, c := range extractFilterConjuncts(p.Rel.baseLeaf) {
-		drop[c] = slices.Equal(flattenExprOr(c), p.tidQuals)
+		if slices.Equal(flattenExprOr(c), p.tidQuals) {
+			drop[c] = true
+		}
 	}
 	return rewrapLeafDropping(p.Rel.baseLeaf, &TidScan{
 		pos: id.pos, Table: id.table, Alias: id.alias, RTID: id.rtid, LockParentOID: id.lockParentOID,

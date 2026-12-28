@@ -186,9 +186,9 @@ func TestSequenceRelkindGenuineNotFoundUnchanged(t *testing.T) {
 
 	err = runDDL(t, ctx, "DROP SEQUENCE seq_relkind_does_not_exist")
 	if err == nil {
-		t.Fatal("expected 42704, got nil")
+		t.Fatal("expected 42P01, got nil")
 	}
-	if ee := mustExecErr(t, err); ee.Code != "42704" {
-		t.Fatalf("expected 42704, got %s (%v)", ee.Code, ee)
+	if ee := mustExecErr(t, err); ee.Code != "42P01" {
+		t.Fatalf("expected 42P01, got %s (%v)", ee.Code, ee)
 	}
 }

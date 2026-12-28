@@ -125,7 +125,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
+		} else if err := o.ctx.lockForMaintenance(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
 			return nil, err
 		}
 		// After taking the lock the relation may have been dropped by a
@@ -161,6 +161,9 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 			return errLockNotAvailable
 		}
 		defer release()
+		if err := ctx.lockIndexesOf(tbl, lmgr.AccessShareLock); err != nil {
+			return err
+		}
 	}
 	start := time.Now()
 	selected := columnsToAnalyze(tbl, cols)
@@ -818,7 +821,7 @@ func analyzeSeedFor(tbl *catalog.Table) int64 {
 // dead is the estimated number of dead rows, and keys are the statistics of the
 // expressions of indexes.
 func analyzeRelationCtx(ctx *Context, tbl *catalog.Table, indexes []*catalog.Index) (stats *catalog.TableStats, keys []*catalog.Table, dead int64, err error) {
-	target := ctx.StatsTarget
+	target := ctx.limits().StatsTarget
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
 	}

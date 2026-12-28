@@ -2,6 +2,7 @@ package tsearch
 
 import (
 	"cmp"
+	"encoding/binary"
 	"hash/crc32"
 	"slices"
 	"strings"
@@ -57,12 +58,34 @@ func (q *Query) compareNode(r *Query) int {
 	if q.Op != r.Op {
 		return cmp.Compare(r.Op, q.Op)
 	}
-	if q.Op != OpNot {
-		if c := q.Left.compareNode(r.Left); c != 0 {
-			return c
-		}
+	// The right operand comes first in a tsquery.
+	c := q.Right.compareNode(r.Right)
+	if c == 0 && q.Op != OpNot {
+		c = q.Left.compareNode(r.Left)
 	}
-	return cmp.Or(q.Right.compareNode(r.Right), cmp.Compare(r.Distance, q.Distance))
+	return cmp.Or(c, cmp.Compare(r.Distance, q.Distance))
+}
+
+// AppendKey appends bytes that sort as Compare does.
+func (q *Query) AppendKey(buf []byte) []byte {
+	buf = binary.BigEndian.AppendUint32(buf, uint32(q.Nodes()))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(q.size()))
+	return q.appendNodeKey(buf)
+}
+
+func (q *Query) appendNodeKey(buf []byte) []byte {
+	switch {
+	case q == nil:
+		return buf
+	case q.Op == opValue:
+		buf = binary.BigEndian.AppendUint32(append(buf, 255), ^(uint32(legacyCRC(q.Word)) ^ 1<<31))
+		return append(append(buf, q.Word...), 0)
+	}
+	buf = q.Right.appendNodeKey(append(buf, 254-byte(q.Op)))
+	if q.Op != OpNot {
+		buf = q.Left.appendNodeKey(buf)
+	}
+	return binary.BigEndian.AppendUint16(buf, ^uint16(q.Distance))
 }
 
 // Contains is tsq_mcontains: every word of r is in q.

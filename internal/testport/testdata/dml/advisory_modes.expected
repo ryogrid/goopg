@@ -1,0 +1,338 @@
+-- Modes, keyspaces and prepared transactions of advisory locks
+create temp view a as select classid, objid, objsubid, mode, granted, pid is null as prepared
+  from pg_locks where locktype = 'advisory' and classid = 77 order by 1, 2, 3, 4, 6;
+CREATE VIEW
+-- 77 << 32 = 330712481792
+begin;
+BEGIN
+select pg_advisory_xact_lock_shared(330712481793);
+ pg_advisory_xact_lock_shared 
+------------------------------
+ 
+(1 row)
+
+select pg_advisory_xact_lock_shared(77, 1);
+ pg_advisory_xact_lock_shared 
+------------------------------
+ 
+(1 row)
+
+select pg_advisory_xact_lock(330712481794);
+ pg_advisory_xact_lock 
+-----------------------
+ 
+(1 row)
+
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     1 |        1 | ShareLock     | t       | f
+      77 |     1 |        2 | ShareLock     | t       | f
+      77 |     2 |        1 | ExclusiveLock | t       | f
+(3 rows)
+
+rollback;
+ROLLBACK
+begin;
+BEGIN
+select pg_advisory_xact_lock_shared(330712481793);
+ pg_advisory_xact_lock_shared 
+------------------------------
+ 
+(1 row)
+
+select pg_advisory_xact_lock_shared(77, 1);
+ pg_advisory_xact_lock_shared 
+------------------------------
+ 
+(1 row)
+
+select pg_advisory_xact_lock(330712481794);
+ pg_advisory_xact_lock 
+-----------------------
+ 
+(1 row)
+
+prepare transaction 'adv1';
+PREPARE TRANSACTION
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     1 |        1 | ShareLock     | t       | t
+      77 |     1 |        2 | ShareLock     | t       | t
+      77 |     2 |        1 | ExclusiveLock | t       | t
+(3 rows)
+
+select pg_try_advisory_lock_shared(330712481793);
+ pg_try_advisory_lock_shared 
+-----------------------------
+ t
+(1 row)
+
+select pg_try_advisory_lock(330712481793);
+ pg_try_advisory_lock 
+----------------------
+ f
+(1 row)
+
+select pg_try_advisory_lock(77, 1);
+ pg_try_advisory_lock 
+----------------------
+ f
+(1 row)
+
+select pg_try_advisory_lock(77, 2);
+ pg_try_advisory_lock 
+----------------------
+ t
+(1 row)
+
+select pg_try_advisory_lock_shared(330712481794);
+ pg_try_advisory_lock_shared 
+-----------------------------
+ f
+(1 row)
+
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     1 |        1 | ShareLock     | t       | f
+      77 |     1 |        1 | ShareLock     | t       | t
+      77 |     1 |        2 | ShareLock     | t       | t
+      77 |     2 |        1 | ExclusiveLock | t       | t
+      77 |     2 |        2 | ExclusiveLock | t       | f
+(5 rows)
+
+-- the mode counts at unlock
+select pg_advisory_unlock(330712481793);
+WARNING:  you don't own a lock of type ExclusiveLock
+ pg_advisory_unlock 
+--------------------
+ f
+(1 row)
+
+select pg_advisory_unlock_shared(330712481793);
+ pg_advisory_unlock_shared 
+---------------------------
+ t
+(1 row)
+
+select pg_advisory_unlock_shared(330712481793);
+WARNING:  you don't own a lock of type ShareLock
+ pg_advisory_unlock_shared 
+---------------------------
+ f
+(1 row)
+
+select pg_advisory_unlock_shared(77, 2);
+WARNING:  you don't own a lock of type ShareLock
+ pg_advisory_unlock_shared 
+---------------------------
+ f
+(1 row)
+
+select pg_advisory_unlock(77, 2);
+ pg_advisory_unlock 
+--------------------
+ t
+(1 row)
+
+select pg_advisory_unlock_shared(330712481794);
+WARNING:  you don't own a lock of type ShareLock
+ pg_advisory_unlock_shared 
+---------------------------
+ f
+(1 row)
+
+-- a wait ends with an error
+set lock_timeout = '50ms';
+SET
+select pg_advisory_lock(330712481793);
+ERROR:  canceling statement due to lock timeout
+select pg_advisory_lock_shared(330712481794);
+ERROR:  canceling statement due to lock timeout
+reset lock_timeout;
+RESET
+set statement_timeout = '50ms';
+SET
+select pg_advisory_lock(330712481793);
+ERROR:  canceling statement due to statement timeout
+reset statement_timeout;
+RESET
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     1 |        1 | ShareLock     | t       | t
+      77 |     1 |        2 | ShareLock     | t       | t
+      77 |     2 |        1 | ExclusiveLock | t       | t
+(3 rows)
+
+commit prepared 'adv1';
+COMMIT PREPARED
+table a;
+ classid | objid | objsubid | mode | granted | prepared 
+---------+-------+----------+------+---------+----------
+(0 rows)
+
+-- both modes
+select pg_advisory_lock_shared(77, 3), pg_advisory_lock(77, 3), pg_advisory_lock(77, 3);
+ pg_advisory_lock_shared | pg_advisory_lock | pg_advisory_lock 
+-------------------------+------------------+------------------
+                         |                  | 
+(1 row)
+
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     3 |        2 | ExclusiveLock | t       | f
+      77 |     3 |        2 | ShareLock     | t       | f
+(2 rows)
+
+select pg_advisory_unlock(77, 3), pg_advisory_unlock(77, 3), pg_advisory_unlock(77, 3);
+WARNING:  you don't own a lock of type ExclusiveLock
+ pg_advisory_unlock | pg_advisory_unlock | pg_advisory_unlock 
+--------------------+--------------------+--------------------
+ t                  | t                  | f
+(1 row)
+
+table a;
+ classid | objid | objsubid |   mode    | granted | prepared 
+---------+-------+----------+-----------+---------+----------
+      77 |     3 |        2 | ShareLock | t       | f
+(1 row)
+
+begin;
+BEGIN
+select pg_advisory_xact_lock(77, 3);
+ pg_advisory_xact_lock 
+-----------------------
+ 
+(1 row)
+
+prepare transaction 'adv2';
+ERROR:  cannot PREPARE while holding both session-level and transaction-level locks on the same object
+select pg_advisory_unlock_shared(77, 3);
+ pg_advisory_unlock_shared 
+---------------------------
+ t
+(1 row)
+
+begin;
+BEGIN
+select pg_advisory_lock(77, 4);
+ pg_advisory_lock 
+------------------
+ 
+(1 row)
+
+select pg_advisory_xact_lock(77, 5);
+ pg_advisory_xact_lock 
+-----------------------
+ 
+(1 row)
+
+prepare transaction 'adv2';
+PREPARE TRANSACTION
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     4 |        2 | ExclusiveLock | t       | f
+      77 |     5 |        2 | ExclusiveLock | t       | t
+(2 rows)
+
+select pg_try_advisory_lock(77, 5);
+ pg_try_advisory_lock 
+----------------------
+ f
+(1 row)
+
+rollback prepared 'adv2';
+ROLLBACK PREPARED
+select pg_try_advisory_lock(77, 5);
+ pg_try_advisory_lock 
+----------------------
+ t
+(1 row)
+
+select pg_advisory_unlock_all();
+ pg_advisory_unlock_all 
+------------------------
+ 
+(1 row)
+
+table a;
+ classid | objid | objsubid | mode | granted | prepared 
+---------+-------+----------+------+---------+----------
+(0 rows)
+
+select pg_advisory_lock(null), pg_try_advisory_lock(1, null), pg_advisory_unlock(null);
+ pg_advisory_lock | pg_try_advisory_lock | pg_advisory_unlock 
+------------------+----------------------+--------------------
+                  |                      | 
+(1 row)
+
+-- savepoints
+begin;
+BEGIN
+select pg_advisory_xact_lock(77, 6);
+ pg_advisory_xact_lock 
+-----------------------
+ 
+(1 row)
+
+savepoint s;
+SAVEPOINT
+select pg_advisory_xact_lock(77, 6), pg_advisory_xact_lock(77, 7), pg_advisory_lock(77, 8);
+ pg_advisory_xact_lock | pg_advisory_xact_lock | pg_advisory_lock 
+-----------------------+-----------------------+------------------
+                       |                       | 
+(1 row)
+
+rollback to s;
+ROLLBACK
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     6 |        2 | ExclusiveLock | t       | f
+      77 |     8 |        2 | ExclusiveLock | t       | f
+(2 rows)
+
+commit;
+COMMIT
+table a;
+ classid | objid | objsubid |     mode      | granted | prepared 
+---------+-------+----------+---------------+---------+----------
+      77 |     8 |        2 | ExclusiveLock | t       | f
+(1 row)
+
+select pg_advisory_unlock_all();
+ pg_advisory_unlock_all 
+------------------------
+ 
+(1 row)
+
+-- NOWAIT names the relation
+create table adv_t (a int);
+CREATE TABLE
+begin;
+BEGIN
+lock adv_t in share mode;
+LOCK TABLE
+prepare transaction 'adv3';
+PREPARE TRANSACTION
+begin;
+BEGIN
+lock table adv_t nowait;
+ERROR:  could not obtain lock on relation "adv_t"
+rollback;
+ROLLBACK
+begin;
+BEGIN
+lock table public.adv_t in row exclusive mode nowait;
+ERROR:  could not obtain lock on relation "public.adv_t"
+rollback;
+ROLLBACK
+commit prepared 'adv3';
+COMMIT PREPARED
+drop table adv_t;
+DROP TABLE

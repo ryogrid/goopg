@@ -1,0 +1,94 @@
+-- The DETAIL shows a row of a partition with the columns of the table that the statement names
+CREATE TABLE p (k int, v text, w int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE p1 (w int CHECK (w < 100), x int, v text NOT NULL, k int);
+CREATE TABLE
+ALTER TABLE p1 DROP COLUMN x;
+ALTER TABLE
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES IN (1);
+ALTER TABLE
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+CREATE TABLE
+CREATE UNIQUE INDEX ON p (k, w);
+CREATE INDEX
+INSERT INTO p VALUES (1, 'a', 200);
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (1, a, 200).
+INSERT INTO p VALUES (1, NULL, 2);
+ERROR:  null value in column "v" of relation "p1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 2).
+INSERT INTO p1 VALUES (200, 'a', 1);
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (200, a, 1).
+INSERT INTO p1 VALUES (1, 'a', 2);
+ERROR:  new row for relation "p1" violates partition constraint
+DETAIL:  Failing row contains (1, a, 2).
+INSERT INTO p VALUES (1, 'a', 2), (2, 'b', 300), (2, NULL, 5);
+INSERT 0 3
+UPDATE p SET w = 100 WHERE k = 1;
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (1, a, 100).
+UPDATE p SET v = NULL WHERE k = 1;
+ERROR:  null value in column "v" of relation "p1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 2).
+UPDATE p SET k = 1 WHERE v = 'b';
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (1, b, 300).
+UPDATE p SET k = 1 WHERE w = 5;
+ERROR:  null value in column "v" of relation "p1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 5).
+UPDATE p1 SET w = 100;
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (100, a, 1).
+INSERT INTO p VALUES (1, NULL, 2) ON CONFLICT (k, w) DO UPDATE SET w = 7;
+ERROR:  null value in column "v" of relation "p1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 2).
+INSERT INTO p VALUES (1, 'c', 2) ON CONFLICT (k, w) DO UPDATE SET w = 700;
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (1, a, 700).
+MERGE INTO p USING (VALUES (1, 900)) s (k, w) ON p.k = s.k AND p.w = s.w WHEN NOT MATCHED THEN INSERT VALUES (s.k, 'm', s.w);
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (1, m, 900).
+MERGE INTO p USING (VALUES (1, 2)) s (k, w) ON p.k = s.k AND p.w = s.w WHEN MATCHED THEN UPDATE SET v = NULL;
+ERROR:  null value in column "v" of relation "p1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 2).
+COPY p FROM stdin;
+ERROR:  new row for relation "p1" violates check constraint "p1_w_check"
+DETAIL:  Failing row contains (1, a, 200).
+CONTEXT:  COPY p, line 1: "1	a	200"
+COPY p FROM stdin;
+ERROR:  null value in column "v" of relation "p1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 20).
+CONTEXT:  COPY p, line 1: "1	\N	20"
+SELECT tableoid::regclass, * FROM p ORDER BY 1, 2, 4;
+ tableoid | k | v |  w  
+----------+---+---+-----
+ p1       | 1 | a |   2
+ p2       | 2 |   |   5
+ p2       | 2 | b | 300
+(3 rows)
+
+-- The constraints are checked before the conflict
+CREATE TABLE c (id int PRIMARY KEY, v text NOT NULL, w int CHECK (w < 10));
+CREATE TABLE
+INSERT INTO c VALUES (1, 'a', 1);
+INSERT 0 1
+INSERT INTO c VALUES (1, NULL, 1) ON CONFLICT DO NOTHING;
+ERROR:  null value in column "v" of relation "c" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 1).
+INSERT INTO c VALUES (1, 'b', 20) ON CONFLICT (id) DO NOTHING;
+ERROR:  new row for relation "c" violates check constraint "c_w_check"
+DETAIL:  Failing row contains (1, b, 20).
+INSERT INTO c VALUES (1, 'b', 20) ON CONFLICT (id) DO UPDATE SET w = 2;
+ERROR:  new row for relation "c" violates check constraint "c_w_check"
+DETAIL:  Failing row contains (1, b, 20).
+INSERT INTO c VALUES (1, 'b', 2) ON CONFLICT (id) DO UPDATE SET w = 20;
+ERROR:  new row for relation "c" violates check constraint "c_w_check"
+DETAIL:  Failing row contains (1, a, 20).
+INSERT INTO c VALUES (1, 'b', 2) ON CONFLICT (id) DO UPDATE SET w = excluded.w RETURNING *;
+ id | v | w 
+----+---+---
+  1 | a | 2
+(1 row)
+
+INSERT 0 1

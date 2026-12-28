@@ -71,21 +71,15 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		// the RETURNING rows are what gets streamed out. PostgreSQL
 		// requires the RETURNING clause — without it there are no rows
 		// to copy. EX3-03 cut 1: under ps, like any other DML path.
+		if msg := copyDMLRuleError(s.QueryDML, cat); msg != "" {
+			return nil, &PlanError{Pos: s.Pos(), Code: "0A000", Message: msg}
+		}
 		inner, err := PlanWithSettings(s.QueryDML, cat, ps)
 		if err != nil {
 			return nil, err
 		}
 		schema := returningSchemaOf(inner)
 		if schema == nil {
-			// If the target table has rules registered, return a rule-specific
-			// error matching PostgreSQL's DoCopy rule checks. M0097-0140.
-			if msg := copyDMLRuleError(s.QueryDML, cat); msg != "" {
-				return nil, &PlanError{
-					Pos:     s.Pos(),
-					Code:    "0A000",
-					Message: msg,
-				}
-			}
 			return nil, &PlanError{
 				Pos:     s.Pos(),
 				Code:    "0A000",

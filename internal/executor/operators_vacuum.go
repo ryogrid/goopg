@@ -55,7 +55,7 @@ func (o *vacuumOp) Open(ctx *Context) error {
 	// vacuum(): the VACUUM command (not ANALYZE alone) calls
 	// PreventInTransactionBlock. M0095-0004i5a.
 	if _, ok := o.plan.Stmt.(*parser.VacuumStmt); ok {
-		if err := preventInTransactionBlock(ctx, "VACUUM"); err != nil {
+		if err := runsOwnTransactions(ctx, "VACUUM"); err != nil {
 			return err
 		}
 	}
@@ -158,7 +158,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmMode); err != nil {
+		} else if err := o.ctx.lockForMaintenance(rel, lmMode); err != nil {
 			// Without SKIP_LOCKED the per-relation lock is acquired blocking
 			// (vacuum.c vacuum_open_relation → LockRelationOid), so VACUUM waits
 			// behind a conflicting holder such as LOCK ... IN SHARE MODE.
@@ -209,9 +209,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			continue
 		}
 		// One VACUUM per relation from the first heap pass through the second
-		// (PG holds ShareUpdateExclusiveLock for the whole run; goopg's lock
-		// above is only waited for). SKIP_LOCKED skips a relation another
-		// VACUUM or autovacuum is processing.
+		// SKIP_LOCKED skips a relation another VACUUM or autovacuum is processing.
+		// The gate is for system catalogs, which nobody locks.
 		var releaseVacuum func()
 		if vt.heapRel != nil {
 			releaseVacuum = vacuum.LockRelationForVacuum(rel)

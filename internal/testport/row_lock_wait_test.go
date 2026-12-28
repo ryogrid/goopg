@@ -91,6 +91,18 @@ func TestPort_RowLockDeadlock(t *testing.T) {
 		// session 2.
 		{"behind another waiter", []string{"select from r where a = 3 for update", "select from r where a = 2 for update", "select from r where a = 1 for update"},
 			[]string{"select from r where a = 1 for update", "select from r where a = 1 for update", "select from r where a = 2 for update"}},
+		{"advisory locks", []string{"select pg_advisory_xact_lock(1)", "select pg_advisory_xact_lock(2)"},
+			[]string{"select pg_advisory_xact_lock_shared(2)", "select pg_advisory_xact_lock_shared(1)"}},
+		{"shared advisory lock, then exclusive", []string{"select pg_advisory_xact_lock_shared(1)", "select pg_advisory_xact_lock_shared(1)"},
+			[]string{"select pg_advisory_xact_lock(1)", "select pg_advisory_xact_lock(1)"}},
+		{"advisory lock and row", []string{"select pg_advisory_xact_lock(1)", "update r set b = 1 where a = 1"},
+			[]string{"update r set b = 1 where a = 1", "select pg_advisory_xact_lock(1)"}},
+		{"row and advisory lock", []string{"update r set b = 1 where a = 1", "select pg_advisory_xact_lock(1)"},
+			[]string{"select pg_advisory_xact_lock(1)", "update r set b = 1 where a = 1"}},
+		{"advisory lock and table", []string{"select pg_advisory_xact_lock(1)", "lock table r"},
+			[]string{"select count(*) from r", "select pg_advisory_xact_lock(1)"}},
+		{"table and advisory lock", []string{"lock table r", "select pg_advisory_xact_lock(1)"},
+			[]string{"select pg_advisory_xact_lock(1)", "lock table r in share mode"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for i, q := range tc.held {

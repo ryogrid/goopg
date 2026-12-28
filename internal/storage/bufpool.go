@@ -167,6 +167,8 @@ type poolState struct {
 	logBtreeSplit LogBtreeSplitFunc
 	// logHeapInsert emits a logical heap-insert WAL record.
 	logHeapInsert LogHeapInsertFunc
+	// logHeapMultiInsert emits one record for several tuples of a page.
+	logHeapMultiInsert LogHeapMultiInsertFunc
 	// logBtreeInsert emits a logical B-tree non-split insert WAL record.
 	logBtreeInsert LogBtreeInsertFunc
 	// logBtreeInsertUpper emits the internal-page insert record that also
@@ -718,6 +720,7 @@ type PoolConfig struct {
 
 	LogBtreeSplit            LogBtreeSplitFunc
 	LogHeapInsert            LogHeapInsertFunc
+	LogHeapMultiInsert       LogHeapMultiInsertFunc
 	LogBtreeInsert           LogBtreeInsertFunc
 	LogBtreeInsertUpper      LogBtreeInsertUpperFunc
 	LogHeapDelete            LogHeapDeleteFunc
@@ -781,6 +784,11 @@ type LogBtreeSplitFunc func(rel RelFileNode, leftBlk, rightBlk BlockNumber, preP
 // the first tuple on a freshly-initialised page (XLOG_HEAP_INIT_PAGE) so a
 // heterogeneous PG standby PageInit's the page before applying (A9).
 type LogHeapInsertFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, tuple []byte, initPage bool, images ...Page) (LSN, error)
+
+// LogHeapMultiInsertFunc emits one record for tuples that were added to a page
+// together (XLOG_HEAP2_MULTI_INSERT). They have one xmin. offsets are their line
+// numbers, last says that the caller has no more of them.
+type LogHeapMultiInsertFunc func(rel RelFileNode, blk BlockNumber, offsets []uint16, tuples [][]byte, initPage, last bool, images ...Page) (LSN, error)
 
 // LogBtreeInsertFunc emits one logical B-tree non-split insert redo record.
 // `offnum` is the physical 1-based offset number the item was placed at, which
@@ -957,6 +965,7 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 		logHintFPI:               cfg.LogHintPageImage,
 		logBtreeSplit:            cfg.LogBtreeSplit,
 		logHeapInsert:            cfg.LogHeapInsert,
+		logHeapMultiInsert:       cfg.LogHeapMultiInsert,
 		logBtreeInsert:           cfg.LogBtreeInsert,
 		logBtreeInsertUpper:      cfg.LogBtreeInsertUpper,
 		logHeapDelete:            cfg.LogHeapDelete,
@@ -1078,6 +1087,9 @@ func (p *Pool) RelNeedsWAL(rel RelFileNode) bool { return !p.relSkipsWAL(rel) }
 
 // LogHeapInsert returns the configured heap-insert change-record hook.
 func (p *Pool) LogHeapInsert() LogHeapInsertFunc { return p.logHeapInsert }
+
+// LogHeapMultiInsert returns the hook for several tuples on one page.
+func (p *Pool) LogHeapMultiInsert() LogHeapMultiInsertFunc { return p.logHeapMultiInsert }
 
 // LogSmgrCreate emits XLOG_SMGR_CREATE for rel (its fork included), for a
 // caller that creates a fork file without pinning a new block, such as an

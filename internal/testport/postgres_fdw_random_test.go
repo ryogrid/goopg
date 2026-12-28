@@ -138,7 +138,7 @@ func randomRun(conn *sql.Conn, schema string, stmts, settings []string) (a rando
 		}
 		return a, e
 	}
-	for _, s := range append([]string{"set local search_path = " + schema, "set local statement_timeout = '20s'"}, settings...) {
+	for _, s := range append([]string{"set local search_path = " + schema, "set local statement_timeout = '20s'", "set local timezone = 'America/New_York'"}, settings...) {
 		if _, err := conn.ExecContext(ctx, s); err != nil {
 			return fail(err)
 		}
@@ -326,11 +326,11 @@ func runRandomStatements(t *testing.T, set randomTableSet, variable string, coun
 		}
 	}
 	repo := repoRoot(t)
-	g := tapnode.NewGoopg(t, repo, "goopg")
+	g := tapnode.NewGoopg(t, repo, "goopg", "--encoding=UTF8", "--locale=C")
 	g.Start()
 	r, ref := &randomRunner{randomTableSet: set, t: t, name: "goopg, local tables"}, g
 	if _, err := os.Stat(filepath.Join(tapnode.BinDir(repo), "postgres")); err == nil {
-		ref, r.name = tapnode.NewPG(t, repo, "pg"), "PostgreSQL"
+		ref, r.name = tapnode.NewPG(t, repo, "pg", "--encoding=UTF8", "--locale=C"), "PostgreSQL"
 		ref.Start()
 	}
 	onRef, onGoopg := randomSetup(ref, g, set)

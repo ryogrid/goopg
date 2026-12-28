@@ -16,7 +16,7 @@ func checkTriggerAllowed(tbl *catalog.Table, s *parser.CreateTriggerStmt) error 
 	var (
 		insteadOf   = catalog.TriggerTiming(s.Timing) == catalog.TriggerInsteadOf
 		truncate    = slices.Contains(s.Events, "truncate")
-		transitions = s.OldTransitionTable != "" || s.NewTransitionTable != ""
+		transitions = len(s.Transitions) > 0
 		view        = tbl.View != nil && !tbl.IsMatView
 		foreign     = tbl.ForeignServerName != ""
 	)
@@ -66,7 +66,18 @@ func checkTriggerAllowed(tbl *catalog.Table, s *parser.CreateTriggerStmt) error 
 			return unsupported("INSTEAD OF triggers cannot have column lists")
 		}
 	}
-	if transitions {
+	var seen, events []string
+	for _, e := range []string{"insert", "update", "delete"} {
+		if slices.Contains(s.Events, e) {
+			events = append(events, e)
+		}
+	}
+	for _, t := range s.Transitions {
+		invalid := func(message string) error { return &ExecError{Code: "42P17", Message: message} }
+		if t.Side == "row" {
+			return &ExecError{Code: "0A000", Message: "ROW variable naming in the REFERENCING clause is not supported",
+				Hint: "Use OLD TABLE or NEW TABLE for naming transition tables."}
+		}
 		if foreign {
 			return wrongKind("foreign table", "Triggers on foreign tables cannot have transition tables.")
 		}
@@ -79,6 +90,24 @@ func checkTriggerAllowed(tbl *catalog.Table, s *parser.CreateTriggerStmt) error 
 		if s.ForEachRow && len(tbl.InheritsParentOIDs) > 0 {
 			return unsupported("ROW triggers with transition tables are not supported on inheritance children")
 		}
+		switch side, only := strings.ToUpper(t.Side), map[string]string{"old": "a DELETE", "new": "an INSERT"}[t.Side]; {
+		case catalog.TriggerTiming(s.Timing) != catalog.TriggerAfter:
+			return invalid("transition table name can only be specified for an AFTER trigger")
+		case truncate:
+			return unsupported("TRUNCATE triggers with transition tables are not supported")
+		case len(events) != 1:
+			return unsupported("transition tables cannot be specified for triggers with more than one event")
+		case len(s.UpdateColumns) > 0:
+			return unsupported("transition tables cannot be specified for triggers with column lists")
+		case events[0] == map[string]string{"old": "insert", "new": "delete"}[t.Side]:
+			return invalid(fmt.Sprintf("%s TABLE can only be specified for %s or UPDATE trigger", side, only))
+		case slices.Contains(seen, t.Side):
+			return invalid(side + " TABLE cannot be specified multiple times")
+		}
+		seen = append(seen, t.Side)
+	}
+	if len(seen) == 2 && s.OldTransitionTable == s.NewTransitionTable {
+		return &ExecError{Code: "42P17", Message: "OLD TABLE name and NEW TABLE name cannot be the same"}
 	}
 	return nil
 }

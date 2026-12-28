@@ -45,9 +45,9 @@ func pgDatabaseRel() storage.RelFileNode {
 // existing heap row and overwriting the identity columns. encodingOverride, when
 // >= 0, replaces the template's encoding with the user-specified pg_enc ID
 // (e.g. from CREATE DATABASE ... ENCODING 'LATIN1'); when -1 the template's
-// encoding is inherited verbatim. It maintains the 2671/2672 indexes. Exported
+// encoding is inherited verbatim. The locale is locale. It maintains the 2671/2672 indexes. Exported
 // for the server-layer CREATE DATABASE handler. M0122-0008.
-func SyncPgDatabaseCatalogRow(ctx *Context, newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, tablespace uint32) error {
+func SyncPgDatabaseCatalogRow(ctx *Context, newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, locale catalog.DatabaseLocale, tablespace uint32) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
@@ -67,6 +67,7 @@ func SyncPgDatabaseCatalogRow(ctx *Context, newOid uint32, name string, owner, t
 		return err
 	}
 	row := clonePgDatabaseRowForCreate(tmpl, newOid, name, owner, encodingOverride)
+	setDatabaseLocale(row, locale)
 	// tablespace, when non-zero, is createdb's dst_deftablespace
 	// (M0149-0030a); 0 inherits the template's dattablespace.
 	if tablespace != 0 {
@@ -156,8 +157,10 @@ func rewritePgDatabaseRow(ctx *Context, rowOid uint32, change func(Row)) error {
 
 // Positions in PgDatabaseColumnsPG18.
 const (
-	pgDatabaseDatnameOrdinal = 1
-	pgDatabaseDatdbaOrdinal  = 2
+	pgDatabaseDatnameOrdinal  = 1
+	pgDatabaseDatdbaOrdinal   = 2
+	pgDatabaseProviderOrdinal = 4
+	pgDatabaseCollateOrdinal  = 12 // datctype and datlocale follow
 )
 
 // clonePgDatabaseRowForCreate copies the template database's decoded row and

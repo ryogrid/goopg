@@ -118,19 +118,17 @@ func (o *deleteOp) deleteViewRow(row, from Row) error {
 	return o.appendDeleteRetRowWithUsing(row, from)
 }
 
-// declaredDomain is the Column.DeclaredTypeName of a column made from the result column
-// sc, "" if that is not of a domain.
-func declaredDomain(ctx *Context, sc optimizer.SchemaColumn) string {
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok || sc.Domain.Type == 0 {
-		return ""
+// setResultDomain makes c, a column made from the result column sc, a column of the
+// domain that sc is of, or of an array of it. It reports whether sc is of one.
+func setResultDomain(im *catalog.InMemory, c *catalog.Column, sc optimizer.SchemaColumn) bool {
+	oid, isArray := sc.Domain.Type, sc.Domain.Elem != 0
+	if isArray {
+		oid = sc.Domain.Elem
 	}
-	oid := sc.Domain.Type
-	if sc.Domain.Elem != 0 {
-		oid = sc.Domain.Elem // IsArray of the type says the rest
+	d, ok := im.LookupDomainByOID(oid)
+	if oid == 0 || !ok {
+		return false
 	}
-	if d, ok := im.LookupDomainByOID(oid); ok {
-		return im.DomainReference(d)
-	}
-	return ""
+	c.DeclaredTypeName, c.Type = im.DomainReference(d), DomainColumnType(im, d, isArray)
+	return true
 }

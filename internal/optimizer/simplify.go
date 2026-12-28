@@ -66,6 +66,11 @@ func isConstForm(e Expr) (isNull, ok bool) {
 		case *StringConst, *NullConst, *IntegerConst, *NumericConst:
 			return isConstForm(x.Operand)
 		}
+		if x.Compared { // the operator takes the operand as it is
+			if isNull, ok := isConstForm(x.Operand); ok && isNull {
+				return true, true
+			}
+		}
 	}
 	return false, false
 }
@@ -439,9 +444,10 @@ func (f *folder) castProc(t argTyper, x *CastExpr) (*foldProc, uint32) {
 	case parsefunc.PathRelabel:
 		return &foldProc{volatile: 'i', strict: true}, target
 	case parsefunc.PathViaIO:
-		if parsefunc.ImmutableIO(from) && parsefunc.ImmutableIO(target) {
-			return &foldProc{volatile: 'i', strict: true}, target
+		if !parsefunc.ImmutableIO(from) || !parsefunc.ImmutableIO(target) {
+			return &foldProc{volatile: 's', strict: true}, target
 		}
+		return &foldProc{volatile: 'i', strict: true}, target
 	}
 	return nil, 0
 }
@@ -449,7 +455,7 @@ func (f *folder) castProc(t argTyper, x *CastExpr) (*foldProc, uint32) {
 // NewTypedConst makes the node that goopg has for a constant of a built-in type.
 func NewTypedConst(pos int, typ, text string, isNull bool) Expr {
 	if isNull {
-		return &CastExpr{pos: pos, Operand: &NullConst{pos: pos}, TargetType: typ, Explicit: true}
+		return &CastExpr{pos: pos, Operand: &NullConst{pos: pos, Type: unknownType()}, TargetType: typ, Explicit: true}
 	}
 	switch typ {
 	case "int2":

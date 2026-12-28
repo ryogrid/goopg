@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -190,10 +191,11 @@ func TestE2E_PGColdStartOnGoopgDataDir(t *testing.T) {
 		}
 	}
 
-	// Guard 5 — PG boots with NO edit to goopg's postgresql.conf. A plain
-	// `goopg init` writes config.SampleConfig() with every setting commented out
-	// but default_text_search_config, and the harness appends `fsync = off`
-	// (cluster.Init): both are real PG GUCs. An active goopg-private
+	// Guard 5 — PG boots with NO edit to goopg's postgresql.conf. `goopg init`
+	// with the harness's --locale=C writes config.SampleConfig() with every
+	// setting commented out but the lc_* and default_text_search_config, which
+	// initdb sets too, and the harness appends `fsync = off` (cluster.Init): all
+	// are real PG GUCs. An active goopg-private
 	// setting would FATAL PG at startup, so this test is also the guard against
 	// one ever being seeded uncommented.
 	confPath := filepath.Join(goopgDir, "postgresql.conf")
@@ -352,7 +354,7 @@ func pgLogPathFor(dataDir string) string {
 
 // assertOnlyPGSettingsAreActive enforces guard 5's precondition: the only
 // uncommented assignments in the goopg-generated postgresql.conf are
-// default_text_search_config, which PostgreSQL's initdb writes too, and the
+// the lc_* and default_text_search_config, which initdb writes too, and the
 // harness's `fsync = off`. Any other active line is a goopg-private GUC that
 // would FATAL the hosted postmaster, and the failure should name the line
 // rather than surface as an opaque startup error.
@@ -366,10 +368,11 @@ func assertOnlyPGSettingsAreActive(t *testing.T, conf string) {
 		}
 		active = append(active, trimmed)
 	}
-	if len(active) != 2 || !strings.HasPrefix(active[0], "default_text_search_config =") || !strings.HasPrefix(active[1], "fsync =") {
+	want := []string{"lc_messages =", "lc_monetary =", "lc_numeric =", "lc_time =", "default_text_search_config =", "fsync =", "max_prepared_transactions ="}
+	if !slices.EqualFunc(active, want, strings.HasPrefix) {
 		t.Fatalf("goopg's postgresql.conf carries %d active line(s) %q; the forward cold start "+
-			"requires all of them to be real PG GUCs, and a plain `goopg init` should leave only "+
-			"default_text_search_config and the harness's `fsync = off`", len(active), active)
+			"requires all of them to be real PG GUCs, and `goopg init --locale` should leave only "+
+			"the lc_* of initdb, default_text_search_config and the harness's fsync and max_prepared_transactions", len(active), active)
 	}
 }
 

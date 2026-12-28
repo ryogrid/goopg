@@ -47,6 +47,13 @@ func evalBtreeCompare(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 	if strings.EqualFold(x.Name, "bpcharcmp") {
 		v[0], v[1] = trimStringDatum(v[0]), trimStringDatum(v[1])
 	}
+	switch strings.ToLower(x.Name) { // which give the difference
+	case "btint2cmp":
+		return NewIntDatum(v[0].Int - v[1].Int), nil
+	case "btcharcmp":
+		a, b := append([]byte(v[0].StringValue()), 0), append([]byte(v[1].StringValue()), 0)
+		return NewIntDatum(int64(a[0]) - int64(b[0])), nil
+	}
 	c, err := compareDatumTyped(v[0], v[1], x.Pos(), x.Args[0])
 	return NewIntDatum(int64(c)), err
 }

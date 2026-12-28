@@ -11,9 +11,8 @@ package xlog
 // not write: an UPDATE sends it as unchanged.
 //
 // PG forgets the chunks after each row, except within a multi-insert, whose
-// chunks all precede its rows. goopg's batched inserts look the same in
-// WAL but are logged row by row, so a value is dropped when its own row has
-// been handled instead.
+// chunks all precede its rows (XLH_INSERT_LAST_IN_MULTI). goopg drops a value
+// when its own row has been handled instead.
 
 import (
 	"encoding/binary"

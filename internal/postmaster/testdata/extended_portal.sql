@@ -51,3 +51,9 @@ SET min_parallel_table_scan_size = 0
 \msg bind p SELECT FROM t; execute p 0; execute p 0; sync
 \msg begin; bind p SELECT FROM t; execute p 4; execute p 4; sync; query ROLLBACK
 \msg begin; bind p DELETE FROM t WHERE a > 100 RETURNING a; execute p 0; execute p 0; sync; query ROLLBACK
+# START TRANSACTION has a tag of its own; a second BEGIN warns, and its modes count
+START TRANSACTION READ ONLY;
+START TRANSACTION READ WRITE;
+SHOW transaction_read_only;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+ROLLBACK;

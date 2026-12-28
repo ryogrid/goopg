@@ -34,7 +34,7 @@ type tableRewrite struct {
 }
 
 // lockForRewrite locks tbl against readers and writers to the end of the
-// transaction and waits for an autovacuum of it, which takes no lock, to end.
+// transaction and waits for a VACUUM of it that has no lock identity to end.
 func (c *Context) lockForRewrite(tbl *catalog.Table) error {
 	if tbl.ForeignServerName != "" || c.Pool == nil {
 		return c.lockRelationExclusive(c.Catalog.RelFileNode(tbl))
@@ -115,7 +115,7 @@ func (c *Context) gateRelation(tbl *catalog.Table, mode lmgr.Mode, skipLocked bo
 		if skipLocked {
 			return rel, nil, false, nil
 		}
-		if err := c.acquireRelLockMaybeTransient(rel, mode); err != nil {
+		if err := c.lockForMaintenance(rel, mode); err != nil {
 			return rel, nil, false, err
 		}
 	}
@@ -462,6 +462,7 @@ type columnTypeChange struct {
 	oldType   catalog.Type
 	newType   catalog.Type
 	declared  string
+	collation string
 	using     parser.Expr
 	pos       int
 	checks    []catalog.Column // the changed column, for the constraints of a domain
@@ -533,7 +534,8 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 			return err
 		}
 	} else {
-		newCols[col].Type, newCols[col].DeclaredTypeName = c.newType, c.declared
+		newCols[col].Type, newCols[col].DeclaredTypeName, newCols[col].Collation = c.newType, c.declared, c.collation
+		newCols[col].NoDims = false
 	}
 	if err := o.checkIndexExprsOver(tbl, newCols); err != nil {
 		return err

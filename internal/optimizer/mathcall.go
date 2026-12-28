@@ -191,7 +191,7 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		}
 		return coerceBuiltinArgs(fc, fn, c, given, cat)
 	}
-	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		actual := make([]uint32, len(given))
 		for i, g := range given {
 			actual[i] = g.Type
@@ -287,18 +287,18 @@ var operatorFunctionsByName = map[string]bool{
 	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true,
 }
 
+const tsvectorOID, tsqueryOID = 3614, 3615
+
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
-	if len(args) != len(fn.Declared) {
-		return parser.OpUnknown
-	}
-	// array_eq and the other functions that compare two arrays
-	arrays := len(args) == 2 && fn.Declared[0] == parsefunc.AnyArrayOID && fn.Declared[1] == parsefunc.AnyArrayOID && strings.HasPrefix(fn.Name, "array")
-	if !arrays && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if len(args) != len(fn.Declared) || len(args) == 0 {
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)
+	if fn.Declared[0] == tsvectorOID || fn.Declared[0] == tsqueryOID {
+		return parser.OpUnknown // the operator is the call
+	}
 	if len(args) == 1 {
 		return map[string]parser.OpCode{"-": parser.OpUnaryNeg, "+": parser.OpUnaryPos, "~": parser.OpBitNot}[name]
 	}

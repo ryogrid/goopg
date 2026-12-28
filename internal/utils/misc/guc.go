@@ -3,10 +3,10 @@ package misc
 import (
 	"errors"
 	"fmt"
-	"math"
+	"maps"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -208,21 +208,6 @@ func (v *Variable) canonicalize(value string) (string, error) {
 	return v.canonicalizeFrom(v.Value, value)
 }
 
-// realNumericPrefixLen returns the length of the longest prefix of s that
-// parses as a float, i.e. what strtod() would consume — the rest is the unit
-// suffix. review/260831-2 UT-2: the previous scan accepted only sign/digit/dot,
-// so scientific notation split in the wrong place ("1e-2" → number "1", suffix
-// "e-2") and the bogus suffix was then silently DROPPED for unitless GUCs,
-// storing 1 where PG (parse_real -> strtod) stores 0.01.
-func realNumericPrefixLen(s string) int {
-	for i := len(s); i > 0; i-- {
-		if _, err := strconv.ParseFloat(strings.TrimSpace(s[:i]), 64); err == nil {
-			return i
-		}
-	}
-	return 0
-}
-
 // canonicalizeFrom is canonicalize with an explicit current-value
 // baseline. DateStyle is the only GUC whose canonical form depends on it
 // (a partial spec like "SET datestyle = 'SQL'" must keep the existing
@@ -246,124 +231,18 @@ func (v *Variable) canonicalizeType(current, value string) (string, error) {
 	}
 	switch v.Type {
 	case TypeBool:
-		b, ok := parseBoolish(value)
+		b, ok := parseBool(value)
 		if !ok {
-			return "", fmt.Errorf("invalid bool value %q", value)
+			return "", &ValidationError{Msg: fmt.Sprintf("parameter \"%s\" requires a Boolean value", v.Name)}
 		}
 		if b {
 			return "on", nil
 		}
 		return "off", nil
 	case TypeInt:
-		n, err := parseIntWithUnit(value, v.Unit)
-		if err != nil {
-			return "", err
-		}
-		if v.MinVal != 0 || v.MaxVal != 0 {
-			if float64(n) < v.MinVal || float64(n) > v.MaxVal {
-				return "", fmt.Errorf("value %d out of range [%g, %g]", n, v.MinVal, v.MaxVal)
-			}
-		}
-		return strconv.FormatInt(n, 10), nil
+		return v.canonicalizeInt(value)
 	case TypeReal:
-		// Strip leading/trailing whitespace and attempt to separate numeric
-		// part from unit suffix (e.g. "900us" → 900, "us").
-		trimmed := strings.TrimSpace(value)
-		numEnd := realNumericPrefixLen(trimmed)
-		suffix := strings.TrimSpace(strings.ToLower(trimmed[numEnd:]))
-		numStr := strings.TrimSpace(trimmed[:numEnd])
-		if numStr == "" {
-			// No numeric prefix (e.g. "NaN", "Inf") — treat entire string as value.
-			numStr = trimmed
-			suffix = ""
-		}
-		f, err := strconv.ParseFloat(numStr, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || suffix != "" && v.Unit == UnitNone {
-			return "", fmt.Errorf("invalid value for parameter %q: %q", v.Name, value)
-		}
-		// Convert unit suffix for time-unit GUCs (e.g. vacuum_cost_delay in ms).
-		if suffix != "" && v.Unit != UnitNone {
-			// Handle "us" (microseconds) specially: 1 us = 0.001 ms.
-			if suffix == "us" {
-				switch v.Unit {
-				case UnitMs:
-					f = f * 0.001
-				default:
-					return "", fmt.Errorf("invalid unit %q for parameter %q", suffix, v.Name)
-				}
-			} else {
-				suffixUnit, ok := unitFromSuffix(suffix)
-				if !ok {
-					return "", fmt.Errorf("invalid unit %q for parameter %q", suffix, v.Name)
-				}
-				// Map suffix unit to ms multiplier.
-				var fromMs float64
-				switch suffixUnit {
-				case UnitMs:
-					fromMs = 1
-				case UnitS:
-					fromMs = 1000
-				case UnitMin:
-					fromMs = 60000
-				case UnitH:
-					fromMs = 3600000
-				case UnitD:
-					fromMs = 86400000
-				default:
-					return "", fmt.Errorf("unsupported unit suffix %q for real parameter", suffix)
-				}
-				// Convert to native unit.
-				var toMs float64
-				switch v.Unit {
-				case UnitMs:
-					toMs = 1
-				case UnitS:
-					toMs = 1000
-				case UnitMin:
-					toMs = 60000
-				default:
-					toMs = 1
-				}
-				f = f * fromMs / toMs
-			}
-		}
-		if v.MinVal != 0 || v.MaxVal != 0 {
-			if f < v.MinVal || f > v.MaxVal {
-				// Produce range error similar to PostgreSQL format.
-				nativeStr := func(x float64) string {
-					switch v.Unit {
-					case UnitMs:
-						if x == float64(int64(x)) {
-							return fmt.Sprintf("%g ms", x)
-						}
-						return fmt.Sprintf("%g ms", x)
-					default:
-						return fmt.Sprintf("%g", x)
-					}
-				}
-				return "", fmt.Errorf("%s is outside the valid range for parameter %q (%s .. %s)",
-					nativeStr(f), v.Name, nativeStr(v.MinVal), nativeStr(v.MaxVal))
-			}
-		}
-		fStr := strconv.FormatFloat(f, 'g', -1, 64)
-		// For time-unit GUCs, format the display value with units like PostgreSQL:
-		// - Use "us" if the value has sub-ms precision or is < 1ms
-		// - Use "ms" if the value is an exact integer number of ms
-		if v.Unit == UnitMs && (f != 0) {
-			usVal := f * 1000 // convert to microseconds
-			if usVal == float64(int64(usVal)) && f < 1.0 {
-				// Exact µs value, less than 1ms → show in µs
-				fStr = fmt.Sprintf("%gus", usVal)
-			} else if f == float64(int64(f)) {
-				// Exact integer ms → show in ms
-				fStr = fmt.Sprintf("%gms", f)
-			} else {
-				// Fractional ms → show in µs (e.g. 80.1ms → 80100us)
-				usRounded := math.Round(f * 1000)
-				fStr = fmt.Sprintf("%gus", usRounded)
-			}
-		}
-		return fStr, nil
+		return v.canonicalizeReal(value)
 	case TypeString:
 		switch strings.ToLower(v.Name) {
 		case "client_encoding":
@@ -401,22 +280,17 @@ func (v *Variable) canonicalizeType(current, value string) (string, error) {
 		// true/false/yes/no/1/0 with hidden=true. `SET
 		// debug_parallel_query = true` is therefore accepted, while the
 		// synonyms stay out of pg_settings.enumvals and out of the error
-		// HINT. Reproduce that by falling back to the boolean parser only
+		// HINT. Reproduce that by accepting them only
 		// when the enum actually offers both "on" and "off" — which keeps
 		// enums like IntervalStyle unaffected — and by NOT adding the
 		// synonyms to EnumOptions, so enumvals and the error text below
 		// stay PG-shaped.
 		//
-		// One deliberate superset: parseBoolish also accepts "t"/"f", which
-		// upstream's hidden list omits for this GUC (it does accept them for
-		// real TypeBool GUCs). Accepting a strict superset of PG here is
-		// harmless — no valid PG input is rejected — and keeps one boolean
-		// parser rather than two.
 		if enumHasBoolPair(v.EnumOptions) {
-			if b, ok := parseBoolish(value); ok {
-				if b {
-					return "on", nil
-				}
+			switch strings.ToLower(value) {
+			case "true", "yes", "1":
+				return "on", nil
+			case "false", "no", "0":
 				return "off", nil
 			}
 		}
@@ -453,11 +327,13 @@ func (v *Variable) Set(value string, source Source) error {
 	return nil
 }
 
-// Reset returns the variable to its boot value and SourceDefault.
-func (v *Variable) Reset() {
-	v.Value = v.BootVal
-	noteChange()
-	v.Source = SourceDefault
+// reset is a copy of the variable that has its boot value, in the form of Value.
+func (v *Variable) reset() *Variable {
+	boot, err := v.canonicalizeFrom(v.BootVal, v.BootVal)
+	if err != nil { // NewVariable has accepted it
+		boot = v.BootVal
+	}
+	return v.with(boot, SourceDefault)
 }
 
 // Display returns the canonical wire-form value for SHOW /
@@ -465,96 +341,6 @@ func (v *Variable) Reset() {
 // with units we keep the canonical no-unit form (callers needing the
 // human-readable "8MB" can format separately).
 func (v *Variable) Display() string { return v.Value }
-
-// unitConversion is one (suffix, base-units-per-suffix-unit) entry, mirroring
-// a row of guc.c's memory_unit_conversion_table / time_unit_conversion_table
-// (postgres/src/backend/utils/misc/guc.c) restricted to the rows for a single
-// base unit, ordered greatest-to-smallest as upstream requires.
-type unitConversion struct {
-	suffix     string
-	multiplier int64
-}
-
-// memoryDisplayUnits/timeDisplayUnits give, for each possible native storage
-// Unit, the ordered (greatest-to-smallest, terminating at the base unit
-// itself) list of display units convert_int_from_base_unit walks.
-var memoryDisplayUnits = map[Unit][]unitConversion{
-	UnitBytes: {{"TB", 1024 * 1024 * 1024 * 1024}, {"GB", 1024 * 1024 * 1024}, {"MB", 1024 * 1024}, {"kB", 1024}, {"B", 1}},
-	UnitKB:    {{"TB", 1024 * 1024 * 1024}, {"GB", 1024 * 1024}, {"MB", 1024}, {"kB", 1}},
-	UnitMB:    {{"TB", 1024 * 1024}, {"GB", 1024}, {"MB", 1}},
-	UnitGB:    {{"TB", 1024}, {"GB", 1}},
-	UnitTB:    {{"TB", 1}},
-	// UnitBlocks mirrors upstream's GUC_UNIT_BLOCKS rows in
-	// memory_unit_conversion_table. Note the kB row's multiplier is
-	// NEGATIVE: a block (8 kB) is LARGER than the display unit, so
-	// convert_int_from_base_unit multiplies instead of dividing. See the
-	// negative-multiplier branch in FormatDisplayValue.
-	//
-	//	{"TB", (1024*1024*1024)/(BLCKSZ/1024)} == 134217728
-	//	{"GB", (1024*1024)/(BLCKSZ/1024)}      ==    131072
-	//	{"MB", (1024)/(BLCKSZ/1024)}           ==       128
-	//	{"kB", -(BLCKSZ/1024)}                 ==        -8
-	UnitBlocks: {
-		{"TB", (1024 * 1024 * 1024) / (blockSize / 1024)},
-		{"GB", (1024 * 1024) / (blockSize / 1024)},
-		{"MB", 1024 / (blockSize / 1024)},
-		{"kB", -(blockSize / 1024)},
-	},
-}
-
-var timeDisplayUnits = map[Unit][]unitConversion{
-	UnitMs:  {{"d", 86400000}, {"h", 3600000}, {"min", 60000}, {"s", 1000}, {"ms", 1}},
-	UnitS:   {{"d", 86400}, {"h", 3600}, {"min", 60}, {"s", 1}},
-	UnitMin: {{"d", 1440}, {"h", 60}, {"min", 1}},
-	UnitH:   {{"d", 24}, {"h", 1}},
-	UnitD:   {{"d", 1}},
-}
-
-// FormatDisplayValue renders raw — the variable's canonical bare-number
-// string — the way a client-visible display renders it: with a
-// human-friendly unit suffix chosen so it divides evenly, mirroring
-// upstream's ShowGUCOption(record, use_units=true) ->
-// convert_int_from_base_unit (postgres/src/backend/utils/misc/guc.c). Used
-// by SHOW, current_setting(), and ALTER DATABASE/ROLE ... SET ... FROM
-// CURRENT (all three route through GetConfigOptionByName(name, NULL, false)
-// upstream, which always passes use_units=true).
-//
-// Only TypeInt variables with a declared Unit are reformatted; upstream also
-// restricts unit conversion to result > 0, so 0 and negative values (e.g. the
-// "disabled" sentinel used by statement_timeout/lock_timeout) are returned
-// unchanged, matching real PG's bare "0" for SHOW statement_timeout.
-func (v *Variable) FormatDisplayValue(raw string) string {
-	if v.Type != TypeInt || v.Unit == UnitNone {
-		return raw
-	}
-	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || n <= 0 {
-		return raw
-	}
-	table, ok := memoryDisplayUnits[v.Unit]
-	if !ok {
-		table, ok = timeDisplayUnits[v.Unit]
-	}
-	if !ok {
-		return raw
-	}
-	for _, u := range table {
-		// Negative multiplier: the storage unit is LARGER than the display
-		// unit, so upstream's convert_int_from_base_unit multiplies rather
-		// than divides (and the division-evenness test does not apply — the
-		// result is always exact). Only UnitBlocks' kB row has this today.
-		// Without this branch a blocks-valued GUC whose value is smaller
-		// than one MB (e.g. min_parallel_index_scan_size = 64 blocks) would
-		// match no row and print as a bare number instead of "512kB".
-		if u.multiplier < 0 {
-			return strconv.FormatInt(n*(-u.multiplier), 10) + u.suffix
-		}
-		if u.multiplier <= 1 || n%u.multiplier == 0 {
-			return strconv.FormatInt(n/u.multiplier, 10) + u.suffix
-		}
-	}
-	return raw
-}
 
 // NewVariable constructs a Variable with its boot value installed.
 // Panics if the boot value fails validation — boot values are author
@@ -581,23 +367,49 @@ func NewVariable(spec Variable) *Variable {
 // either set it up before launching the listener (the common case) or
 // guard external access through a SessionRegistry.
 type Registry struct {
-	vars     map[string]*Variable
+	tables atomic.Pointer[gucTables]
+	// writing is held from the load of tables to the store of their successor.
+	writing  sync.Mutex
 	onChange map[string]func(value string) // M0054-0006e-followup
 
 	// See modules.go.
-	moduleVars    map[string]moduleVar
 	sharedModules []string
-	placeholders  atomic.Pointer[map[string]*Variable]
+}
+
+// gucTables are the variables and their values. Tables that the registry has
+// published are never written, nor are the variables in them: a change makes
+// new ones, so that any goroutine reads them without a lock and a session can
+// keep the values it has (SessionRegistry.AcceptReload).
+type gucTables struct {
+	vars         map[string]*Variable
+	moduleVars   map[string]moduleVar
+	placeholders map[string]*Variable
+}
+
+// change publishes the tables that f has made of copies of the present ones. f
+// replaces variables, see with, and does not write to them.
+func (r *Registry) change(f func(t *gucTables)) {
+	r.writing.Lock()
+	defer r.writing.Unlock()
+	old := r.tables.Load()
+	next := &gucTables{maps.Clone(old.vars), maps.Clone(old.moduleVars), maps.Clone(old.placeholders)}
+	f(next)
+	r.tables.Store(next)
+	noteChange()
+}
+
+// with is a copy of the variable that has the value.
+func (v *Variable) with(value string, source Source) *Variable {
+	c := *v
+	c.Value, c.Source = value, source
+	return &c
 }
 
 // NewRegistry returns an empty registry. Most callers want
 // BuildDefaultRegistry instead.
 func NewRegistry() *Registry {
-	r := &Registry{
-		vars:     map[string]*Variable{},
-		onChange: map[string]func(value string){},
-	}
-	r.defineModules()
+	r := &Registry{onChange: map[string]func(value string){}}
+	r.tables.Store(&gucTables{vars: map[string]*Variable{}, moduleVars: definedModuleVars(), placeholders: map[string]*Variable{}})
 	return r
 }
 
@@ -634,12 +446,16 @@ func (r *Registry) invokeOnChange(name, value string) {
 // supplied so display paths (SHOW, ParameterStatus) emit the original
 // spelling — `DateStyle` and `TimeZone` rather than the lowercased
 // forms. Upstream uses the same convention.
+//
+// It writes to the published table, and belongs to the time before any other
+// goroutine reads the registry.
 func (r *Registry) Register(v *Variable) error {
 	key := strings.ToLower(v.Name)
-	if existing, ok := r.vars[key]; ok && existing.Type != v.Type {
+	vars := r.tables.Load().vars
+	if existing, ok := vars[key]; ok && existing.Type != v.Type {
 		return fmt.Errorf("re-registering %q with different type", v.Name)
 	}
-	r.vars[key] = v
+	vars[key] = v
 	noteChange()
 	return nil
 }
@@ -662,19 +478,16 @@ func (r *Registry) MustRegister(v *Variable) {
 // turns a full-string scan plus a lookup into just the lookup. ToLower does not
 // allocate for an already-lowercase string, but it still scans every byte on
 // every call, and it does not stop early.
-func (r *Registry) Get(name string) (*Variable, bool) {
-	if v, ok := r.vars[name]; ok {
+//
+// The variable keeps its value: a later change of the setting is in the one that
+// the next Get returns.
+func (r *Registry) Get(name string) (*Variable, bool) { return r.tables.Load().get(name) }
+
+func (t *gucTables) get(name string) (*Variable, bool) {
+	if v, ok := t.vars[name]; ok {
 		return v, true
 	}
-	v, ok := r.vars[strings.ToLower(name)]
-	return v, ok
-}
-
-// getLower is Get for a name the caller has ALREADY lowercased. It exists so a
-// caller needing the canonical key for its own maps (SessionRegistry.Get)
-// lowercases once instead of once per lookup layer.
-func (r *Registry) getLower(lname string) (*Variable, bool) {
-	v, ok := r.vars[lname]
+	v, ok := t.vars[strings.ToLower(name)]
 	return v, ok
 }
 
@@ -685,13 +498,20 @@ func (r *Registry) Set(name, value string, source Source) error {
 		_, err := r.setCustomGlobal(name, value, source)
 		return err
 	}
-	return v.Set(value, source)
+	c := *v
+	if err := c.Set(value, source); err != nil {
+		return err
+	}
+	r.change(func(t *gucTables) { t.vars[strings.ToLower(name)] = &c })
+	return nil
 }
 
 // All returns every variable, sorted by name.
-func (r *Registry) All() []*Variable {
-	out := make([]*Variable, 0, len(r.vars))
-	for _, v := range r.vars {
+func (r *Registry) All() []*Variable { return r.tables.Load().all() }
+
+func (t *gucTables) all() []*Variable {
+	out := make([]*Variable, 0, len(t.vars))
+	for _, v := range t.vars {
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -718,9 +538,13 @@ func (r *Registry) ApplyConfigEntries(entries []ConfigEntry) error {
 			errs = append(errs, fmt.Sprintf("%s:%d: unknown parameter %q", e.SourceFile, e.SourceLine, e.Name))
 			continue
 		}
-		if err := setFromFile(v, e.Value); err != nil {
+		// The configuration file sets variables that SET cannot (PGC_POSTMASTER).
+		canon, err := v.canonicalize(e.Value)
+		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s:%d: %v", e.SourceFile, e.SourceLine, err))
+			continue
 		}
+		r.change(func(t *gucTables) { t.vars[strings.ToLower(e.Name)] = v.with(canon, SourceConfigFile) })
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
@@ -754,8 +578,12 @@ type ReloadResult struct {
 // is already live, unlike at boot — each successful change also fires
 // the registry's OnChange bridge so process-global toggles observe the new
 // value immediately.
+//
+// Sessions see the new values from their next message on (AcceptReload).
 func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 	var res ReloadResult
+	// set has the new variables, all published at once below.
+	set := map[string]*Variable{}
 	present := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		present[strings.ToLower(e.Name)] = true
@@ -764,7 +592,7 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 	// (ProcessConfigFileInternal): a variable whose value came from the
 	// configuration files but no longer appears in them reverts to its boot
 	// value — how ALTER SYSTEM RESET takes effect on pg_reload_conf().
-	for _, v := range r.vars {
+	for key, v := range r.tables.Load().vars {
 		if v.Source != SourceConfigFile || present[strings.ToLower(v.Name)] {
 			continue
 		}
@@ -775,18 +603,18 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 		if v.Context == ContextInternal {
 			continue
 		}
-		changed := v.Value != v.BootVal
-		v.Value = v.BootVal
-		noteChange()
-		v.Source = SourceDefault
-		if changed {
-			r.invokeOnChange(v.Name, v.Value)
+		set[key] = v.reset()
+		if v.Value != set[key].Value {
 			res.Changed = append(res.Changed, v.Name)
 		}
 	}
 	res.Changed = append(res.Changed, r.reloadPlaceholders(present)...)
 	for _, e := range entries {
-		v, ok := r.Get(e.Name)
+		key := strings.ToLower(e.Name)
+		v, ok := set[key] // the file can name a variable twice
+		if !ok {
+			v, ok = r.Get(key)
+		}
 		if !ok {
 			if isCustomGUCName(e.Name) {
 				changed, err := r.setCustomGlobal(e.Name, e.Value, SourceConfigFile)
@@ -814,32 +642,21 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 			continue
 		}
 		if canon != v.Value {
-			v.Value = canon
-			noteChange()
-			v.Source = SourceConfigFile
-			r.invokeOnChange(v.Name, canon)
+			set[key] = v.with(canon, SourceConfigFile)
 			res.Changed = append(res.Changed, v.Name)
+		}
+	}
+	if len(set) > 0 {
+		r.change(func(t *gucTables) { maps.Copy(t.vars, set) })
+	}
+	for _, name := range res.Changed {
+		if v, ok := set[strings.ToLower(name)]; ok {
+			r.invokeOnChange(v.Name, v.Value)
 		}
 	}
 	return res
 }
 
-// setFromFile bypasses Variable.Set's context gating — the config
-// file is allowed to set Postmaster-context variables at startup, even
-// though SET would not be.
-func setFromFile(v *Variable, value string) error {
-	canon, err := v.canonicalize(value)
-	if err != nil {
-		return err
-	}
-	v.Value = canon
-	noteChange()
-	v.Source = SourceConfigFile
-	return nil
-}
-
-// parseBoolish recognises every spelling upstream guc.c:parse_bool
-// accepts.
 // enumHasBoolPair reports whether opts contains both "on" and "off", which is
 // how this package recognises an enum for which upstream also accepts the
 // hidden boolean synonyms (true/false/yes/no/1/0). See the TypeEnum arm of
@@ -855,144 +672,4 @@ func enumHasBoolPair(opts []string) bool {
 		}
 	}
 	return on && off
-}
-
-func parseBoolish(s string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "on", "true", "yes", "1", "t":
-		return true, true
-	case "off", "false", "no", "0", "f":
-		return false, true
-	}
-	return false, false
-}
-
-// parseIntWithUnit honours unit suffixes ("8MB", "1500ms") and
-// converts the result to the variable's native unit.
-func parseIntWithUnit(s string, native Unit) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, errors.New("empty integer value")
-	}
-	// Find where the digits end.
-	end := 0
-	for end < len(s) && (s[end] == '+' || s[end] == '-' || (s[end] >= '0' && s[end] <= '9')) {
-		end++
-	}
-	if end == 0 {
-		return 0, fmt.Errorf("invalid integer value %q", s)
-	}
-	n, err := strconv.ParseInt(strings.TrimSpace(s[:end]), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid integer value %q: %w", s, err)
-	}
-	suffix := strings.TrimSpace(strings.ToLower(s[end:]))
-	if suffix == "" {
-		return n, nil
-	}
-	suffixUnit, ok := unitFromSuffix(suffix)
-	if !ok {
-		return 0, fmt.Errorf("unrecognised unit suffix %q", suffix)
-	}
-	if native == UnitNone {
-		return 0, fmt.Errorf("variable does not accept unit %q", suffix)
-	}
-	return convertUnit(n, suffixUnit, native)
-}
-
-func unitFromSuffix(s string) (Unit, bool) {
-	switch s {
-	case "b":
-		return UnitBytes, true
-	case "kb":
-		return UnitKB, true
-	case "mb":
-		return UnitMB, true
-	case "gb":
-		return UnitGB, true
-	case "tb":
-		return UnitTB, true
-	case "us", "ms":
-		return UnitMs, true
-	case "s":
-		return UnitS, true
-	case "min":
-		return UnitMin, true
-	case "h":
-		return UnitH, true
-	case "d":
-		return UnitD, true
-	}
-	return UnitNone, false
-}
-
-// convertUnit converts a value from `from` to `to`. Only conversions
-// within a unit family (bytes ↔ KB ↔ MB ↔ GB ↔ TB or ms ↔ s ↔ min ↔ h ↔ d)
-// are valid; cross-family conversions (e.g. KB → s) are rejected.
-func convertUnit(n int64, from, to Unit) (int64, error) {
-	bytesFamily := func(u Unit) (int64, bool) {
-		switch u {
-		case UnitBytes:
-			return 1, true
-		case UnitKB:
-			return 1024, true
-		case UnitMB:
-			return 1024 * 1024, true
-		case UnitGB:
-			return 1024 * 1024 * 1024, true
-		case UnitTB:
-			return 1024 * 1024 * 1024 * 1024, true
-		case UnitBlocks:
-			// A block is BLCKSZ bytes, so blocks sit in the byte family
-			// with a multiplier of 8192. `SET x = '8MB'` on a blocks-valued
-			// GUC therefore stores 1024.
-			return blockSize, true
-		}
-		return 0, false
-	}
-	timeFamily := func(u Unit) (int64, bool) {
-		switch u {
-		case UnitMs:
-			return 1, true
-		case UnitS:
-			return 1000, true
-		case UnitMin:
-			return 60 * 1000, true
-		case UnitH:
-			return 60 * 60 * 1000, true
-		case UnitD:
-			return 24 * 60 * 60 * 1000, true
-		}
-		return 0, false
-	}
-	if fb, ok := bytesFamily(from); ok {
-		tb, ok := bytesFamily(to)
-		if !ok {
-			return 0, fmt.Errorf("cannot convert byte unit to time unit")
-		}
-		return scaleUnit(n, fb, tb)
-	}
-	if ft, ok := timeFamily(from); ok {
-		tt, ok := timeFamily(to)
-		if !ok {
-			return 0, fmt.Errorf("cannot convert time unit to byte unit")
-		}
-		return scaleUnit(n, ft, tt)
-	}
-	return 0, fmt.Errorf("unconvertible unit pair (%v -> %v)", from, to)
-}
-
-// scaleUnit computes n*mul/div with an overflow check. The bare `n * mul / div`
-// it replaces wrapped silently, so `SET work_mem = '9000000TB'` stored a
-// wrapped (often negative, sometimes in-range and therefore ACCEPTED) value
-// instead of being rejected. PG's convert_to_base_unit uses
-// pg_mul_s64_overflow for exactly this and reports `invalid value for
-// parameter … HINT: Value exceeds integer range.` (review/260831-2 UT-3).
-func scaleUnit(n, mul, div int64) (int64, error) {
-	if mul != 0 {
-		if p := n * mul; p/mul != n {
-			return 0, errors.New("value exceeds integer range")
-		}
-	}
-	return n * mul / div, nil
 }

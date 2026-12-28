@@ -167,6 +167,26 @@ func outerScopeSlot(cat catalog.Catalog) *any {
 	return nil
 }
 
+// NamedStores is implemented by the planner's per-statement catalog: the transition
+// tables that a statement of a trigger function sees, which its WITH queries hide.
+type NamedStores interface {
+	NamedStore(name string) *catalog.Table
+}
+
+func namedStore(cat catalog.Catalog, name string) *catalog.Table {
+	for i := 0; cat != nil && i < 16; i++ {
+		if c, ok := cat.(NamedStores); ok {
+			return c.NamedStore(name)
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil
+		}
+		cat = u.Unwrap()
+	}
+	return nil
+}
+
 // outerScopeOf is the lexical-scope parent cat's statement set for the next
 // Analyze call, or nil.
 func outerScopeOf(cat catalog.Catalog) *scope {
@@ -314,7 +334,7 @@ func analyzeSelectWithParent(s *parser.SelectStmt, cat catalog.Catalog, parent *
 // analyzeSelectStmt is analyzeSelectWithParent plus the statement-root
 // flag, which only analyzeSelect (the top-level entry) can set. See
 // M0125-0051 / docs/design/0125-0051-data-modifying-cte-top-level-only.md.
-func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope, stmtRoot bool) error {
+func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope, stmtRoot bool) (err error) {
 	// A grouping node has no target list, FROM or WHERE of its own — it stands
 	// for the parenthesised operand `( SetOpOperand )` and holds only what was
 	// written after the ')'. Analyze the operand; the trailing sort/limit is
@@ -427,6 +447,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		ctx.rels = []scopeRel{{table: tbl, alias: "*VALUES*"}}
 	}
 
+	if columnParams(cat) != nil {
+		defer func() { nameSelect(s, ctx, err != nil) }()
+	}
 	if err := ResolveNamedWindows(s); err != nil {
 		return err
 	}
@@ -1599,6 +1622,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+			if x.Op == parser.OpSub {
+				leftTyp, rightTyp = castToPointInTime(x.Left, leftTyp), castToPointInTime(x.Right, rightTyp)
+			}
 			if t, handled, err := timeArithResultType(x, leftTyp, rightTyp); handled {
 				return t, err
 			}
@@ -1715,7 +1741,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
 				leftTyp, rightTyp = l, r
 			}
-			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
+			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || castHasOwnArithmetic(x.Left) || castHasOwnArithmetic(x.Right) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
 				return catalog.Type{Name: "unknown"}, nil
 			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
@@ -1766,6 +1792,12 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if (isJSONB(leftTyp) && (isJSONB(rightTyp) || isUnknownType(rightTyp))) ||
 				(isJSONB(rightTyp) && isUnknownType(leftTyp)) {
 				return catalog.Type{Name: "jsonb"}, nil
+			}
+			for _, name := range []string{"tsvector", "tsquery"} { // tsvector_concat, tsquery_or
+				is := func(t catalog.Type) bool { return !t.IsArray && t.Name == name }
+				if is(leftTyp) && (is(rightTyp) || isUnknownType(rightTyp)) || is(rightTyp) && isUnknownType(leftTyp) {
+					return catalog.Type{Name: name}, nil
+				}
 			}
 			// An unknown literal beside bytea is a bytea (byteacat).
 			isBytea := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "bytea") }
@@ -2329,6 +2361,11 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 			err = errorMissingColumn(x, ctx)
 		}
 		if err != nil {
+			if ae, is := err.(*AnalyzeError); is && ae.Code == "42702" {
+				if p := columnParams(ctx.cat); p != nil {
+					p.Ambiguous(x)
+				}
+			}
 			return catalog.Type{}, err
 		}
 		if ok {
@@ -2766,7 +2803,11 @@ func compositeFuncColumns(funcName string) []catalog.Column {
 // CTE — Stage A scope explicitly forbids data-modifying CTE chains.
 func resolveTable(ctx *scope, rv parser.RangeVar) (*catalog.Table, error) {
 	if rv.Subquery == nil && rv.Schema == "" && rv.Name != "" {
-		if tbl := ctx.cte(rv.Name); tbl != nil {
+		tbl := ctx.cte(rv.Name)
+		if tbl == nil {
+			tbl = namedStore(ctx.cat, rv.Name)
+		}
+		if tbl != nil {
 			// The scopeRel carries the alias of the FROM reference.
 			cp := *tbl
 			return &cp, nil
@@ -2867,6 +2908,14 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 			// the outer query knows the name exists. IsDMLCTE lets
 			// resolveColumnRefTypeAt accept any column ref on this
 			// table without strict validation.
+			if columnParams(ctx.cat) != nil { // it has to know which names are columns
+				cols := nameChange(cte.DMLBody, ctx, false)
+				for i, alias := range cte.Columns[:min(len(cte.Columns), len(cols))] {
+					cols[i].Name = alias
+				}
+				ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, Columns: cols}
+				continue
+			}
 			if err := analyzeChangeSources(cte.DMLBody, ctx); err != nil {
 				return err
 			}
@@ -3893,6 +3942,15 @@ func timeArithResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.Type, b
 	return catalog.Type{}, true, ae
 }
 
+// castToPointInTime is the type of e, that analyzeExpr reports as unknown for most casts,
+// if it is a cast to timestamp or timestamptz.
+func castToPointInTime(e parser.Expr, t catalog.Type) catalog.Type {
+	if c, ok := e.(*parser.CastExpr); ok && isUnknownType(t) && (c.Type.Name == "timestamp" || c.Type.Name == "timestamptz") {
+		return catalog.Type{Name: c.Type.Name}
+	}
+	return t
+}
+
 // isUntypedLiteral reports whether e is a string literal or NULL, the operands
 // PG types as unknown.
 func isUntypedLiteral(e parser.Expr) bool {
@@ -3911,7 +3969,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		if c, ok := e.(*parser.CastExpr); ok {
 			// analyzeExpr types most casts as unknown; the target is known.
 			switch n := numberTypeName(c.Type.Name); n {
-			case "timestamp", "timestamptz", "interval", "date",
+			case "timestamp", "timestamptz", "interval", "date", "time",
 				"int2", "int4", "int8", "numeric", "float4", "float8":
 				return n
 			}
@@ -3940,6 +3998,11 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		return n
 	}
 	ln, rn := name(x.Left, l), name(x.Right, r)
+	if rn == "" && ln == "time" && (x.Op == parser.OpMul || x.Op == parser.OpDiv) || parser.TimeAsInterval(x.Op, ln, rn) {
+		ln = "interval"
+	} else if x.Op == parser.OpMul && (ln == "" && rn == "time" || parser.TimeAsInterval(x.Op, rn, ln)) {
+		rn = "interval"
+	}
 	if x.Op == parser.OpMul && (ln == "" && rn == "interval" || ln == "interval" && rn == "") || x.Op == parser.OpDiv && ln == "interval" && rn == "" {
 		if isUnknownType(l) && !l.IsArray || isUnknownType(r) && !r.IsArray {
 			// The planner knows the type of the operand and looks for the operator.
@@ -4308,6 +4371,12 @@ func hasOwnArithmetic(t catalog.Type) bool {
 		return !t.IsArray
 	}
 	return false
+}
+
+// castHasOwnArithmetic is hasOwnArithmetic of a cast, whose type is unknown here.
+func castHasOwnArithmetic(e parser.Expr) bool {
+	c, ok := e.(*parser.CastExpr)
+	return ok && !strings.HasSuffix(c.Type.Name, "[]") && hasOwnArithmetic(catalog.Type{Name: strings.ToLower(c.Type.Name)})
 }
 
 // rangeSetResultType is the result of +, - and * of two ranges of one type, of which one

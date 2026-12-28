@@ -26,6 +26,7 @@ type BackgroundPSQL struct {
 	out    chan string // stdout lines
 	mu     sync.Mutex
 	stderr strings.Builder
+	warned chan string // the banners on stderr
 	seq    int
 }
 
@@ -57,7 +58,7 @@ func (n *Node) BackgroundPSQL(db string, onErrorStop bool) *BackgroundPSQL {
 	if err := cmd.Start(); err != nil {
 		n.t.Fatalf("tapnode: start background psql: %v", err)
 	}
-	b := &BackgroundPSQL{t: n.t, cmd: cmd, stdin: stdin, out: make(chan string, 1024)}
+	b := &BackgroundPSQL{t: n.t, cmd: cmd, stdin: stdin, out: make(chan string, 1024), warned: make(chan string, 16)}
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
@@ -67,7 +68,12 @@ func (n *Node) BackgroundPSQL(db string, onErrorStop bool) *BackgroundPSQL {
 	}()
 	go func() {
 		sc := bufio.NewScanner(stderr)
+		defer close(b.warned)
 		for sc.Scan() {
+			if strings.HasPrefix(sc.Text(), queryBanner) {
+				b.warned <- sc.Text()
+				continue
+			}
 			b.mu.Lock()
 			b.stderr.WriteString(sc.Text() + "\n")
 			b.mu.Unlock()
@@ -89,13 +95,16 @@ func (n *Node) connParams() (host, port, user string) {
 	return n.p.Host(), fmt.Sprint(n.p.Port()), n.p.User()
 }
 
+const queryBanner = "background_psql: QUERY_SEPARATOR "
+
 // Query is BackgroundPsql::query: it runs sql and returns its stdout, with
-// the trailing newline removed, once the banner after it arrives.
+// the trailing newline removed, once the banner after it arrives. The banner goes to
+// stderr too, so that Stderr has all that sql wrote there.
 func (b *BackgroundPSQL) Query(sql string) string {
 	b.t.Helper()
 	b.seq++
-	banner := fmt.Sprintf("background_psql: QUERY_SEPARATOR %d:", b.seq)
-	if _, err := io.WriteString(b.stdin, sql+"\n;\n\\echo "+banner+"\n"); err != nil {
+	banner := fmt.Sprintf("%s%d:", queryBanner, b.seq)
+	if _, err := io.WriteString(b.stdin, sql+"\n;\n\\echo "+banner+" \\\\ \\warn "+banner+"\n"); err != nil {
 		b.t.Fatalf("tapnode: background psql write: %v", err)
 	}
 	var lines []string
@@ -107,6 +116,11 @@ func (b *BackgroundPSQL) Query(sql string) string {
 				b.t.Fatalf("tapnode: background psql exited before %q; stderr:\n%s", sql, b.Stderr())
 			}
 			if line == banner {
+				for warned := range b.warned {
+					if warned == banner {
+						break
+					}
+				}
 				return strings.TrimRight(strings.Join(lines, "\n"), "\n")
 			}
 			lines = append(lines, line)

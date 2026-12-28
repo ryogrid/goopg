@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -301,7 +302,7 @@ func (c *CheckpointerConfig) withDefaults() {
 	if c.Interval <= 0 {
 		c.Interval = 10 * time.Second
 	}
-	if c.MaxWALBytes > 0 && c.VolumeCheckInterval <= 0 {
+	if c.VolumeCheckInterval <= 0 {
 		c.VolumeCheckInterval = time.Second
 	}
 	if c.Logger == nil {
@@ -352,11 +353,12 @@ type Checkpointer struct {
 	// (PGC_SIGHUP, read at each restartpoint); nil: none (M0122-0013).
 	archiveCleanupSrc atomic.Pointer[func() string]
 
-	// intervalOverrideNS carries SIGHUP/reload-driven interval changes to
-	// the Run loop (parity bundle D-2): the armed ticker is rebuilt from
-	// this value at every fire, so a live SET/postgresql.conf reload takes
-	// effect on the NEXT timeout checkpoint without restart.
-	intervalOverrideNS     atomic.Int64
+	// The settings that a reload changes while the loop runs: checkpoint_timeout
+	// (ns), max_wal_size (bytes) and checkpoint_completion_target (the bits of
+	// the float64). cfg has only their first values.
+	intervalNS             atomic.Int64
+	maxWALBytes            atomic.Uint64
+	completionTargetBits   atomic.Uint64
 	lastCheckpointLSN      atomic.Uint64
 	lastCheckpointRedoLSN  atomic.Uint64
 	lastCheckpointStartLSN atomic.Uint64
@@ -481,6 +483,9 @@ func NewCheckpointer(flusher DirtyPageFlusher, wal checkpointWAL, cfg Checkpoint
 		immediateWake: make(chan struct{}, 1),
 		requestC:      make(chan struct{}, 1),
 	}
+	c.intervalNS.Store(int64(cfg.Interval))
+	c.maxWALBytes.Store(cfg.MaxWALBytes)
+	c.completionTargetBits.Store(math.Float64bits(cfg.CompletionTarget))
 	c.statsResetAt.Store(time.Now().UnixNano())
 	c.logCheckpoints.Store(true) // log_checkpoints defaults to on (PG 15+)
 	return c
@@ -600,18 +605,20 @@ func (c *Checkpointer) SetInterval(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	c.intervalOverrideNS.Store(int64(d))
-	c.cfg.Interval = d
+	c.intervalNS.Store(int64(d))
+}
+
+func (c *Checkpointer) interval() time.Duration { return time.Duration(c.intervalNS.Load()) }
+
+func (c *Checkpointer) completionTarget() float64 {
+	return math.Float64frombits(c.completionTargetBits.Load())
 }
 
 // SetMaxWALBytes updates the volume-driven trigger threshold,
 // mirroring upstream's max_wal_size. Call before Run starts.
 // Zero disables the trigger.
 func (c *Checkpointer) SetMaxWALBytes(b uint64) {
-	c.cfg.MaxWALBytes = b
-	if b > 0 && c.cfg.VolumeCheckInterval <= 0 {
-		c.cfg.VolumeCheckInterval = time.Second
-	}
+	c.maxWALBytes.Store(b)
 }
 
 // SetRetainer installs the post-marker WAL pruning hook. nil
@@ -646,20 +653,14 @@ func (c *Checkpointer) SetCompletionTarget(t float64) {
 	if t > 1 {
 		t = 1
 	}
-	c.cfg.CompletionTarget = t
+	c.completionTargetBits.Store(math.Float64bits(t))
 }
 
 // Run starts the periodic checkpoint loop and returns when ctx is canceled.
 func (c *Checkpointer) Run(ctx context.Context) error {
 	// Parity D-2: timer (not ticker) so a reloaded checkpoint_timeout is
-	// picked up at the next fire via effectiveInterval().
-	effectiveInterval := func() time.Duration {
-		if ns := c.intervalOverrideNS.Load(); ns > 0 {
-			return time.Duration(ns)
-		}
-		return c.cfg.Interval
-	}
-	timer := time.NewTimer(effectiveInterval())
+	// picked up at the next fire.
+	timer := time.NewTimer(c.interval())
 	defer timer.Stop()
 
 	// volumeTicker is non-nil only when MaxWALBytes is set AND
@@ -668,7 +669,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 	// far longer than that.
 	var volumeC <-chan time.Time
 	vr, _ := c.wal.(volumeReporter)
-	if c.cfg.MaxWALBytes > 0 && vr != nil {
+	if c.maxWALBytes.Load() > 0 && vr != nil {
 		// Seed the pre-first-checkpoint RedoRecPtr stand-in — see
 		// volumeAnchor's doc comment.
 		c.volumeAnchor.Store(vr.WrittenLSN())
@@ -727,7 +728,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 				default:
 				}
 			}
-			timer.Reset(effectiveInterval())
+			timer.Reset(c.interval())
 		case <-volumeC:
 			if !c.volumeTriggerFires(vr) {
 				continue
@@ -764,7 +765,7 @@ func (c *Checkpointer) segmentSize() uint64 {
 // 32 segments = 512 MiB — half as often as the oracle under identical
 // settings.
 func (c *Checkpointer) checkpointSegments() uint64 {
-	segs := uint64(float64(c.cfg.MaxWALBytes/c.segmentSize()) / (1.0 + c.completionTargetForSegments()))
+	segs := uint64(float64(c.maxWALBytes.Load()/c.segmentSize()) / (1.0 + c.completionTargetForSegments()))
 	if segs < 1 {
 		segs = 1
 	}
@@ -775,7 +776,7 @@ func (c *Checkpointer) checkpointSegments() uint64 {
 // segment math. SetCompletionTarget already clamps, but the field is also
 // settable directly through a CheckpointerConfig literal.
 func (c *Checkpointer) completionTargetForSegments() float64 {
-	t := c.cfg.CompletionTarget
+	t := c.completionTarget()
 	if t < 0 {
 		return 0
 	}
@@ -798,7 +799,7 @@ func (c *Checkpointer) completionTargetForSegments() float64 {
 // flush phase plus the running-xacts record, so anchoring on it silently
 // shortened every window after the first by that gap.
 func (c *Checkpointer) volumeTriggerFires(vr volumeReporter) bool {
-	if c.cfg.MaxWALBytes == 0 {
+	if c.maxWALBytes.Load() == 0 {
 		return false
 	}
 	written := vr.WrittenLSN()
@@ -1810,10 +1811,10 @@ func (c *Checkpointer) flushDirty(pacer func(progress float64) error) error {
 // nil when spreading is disabled or the inputs are degenerate;
 // flushDirty then takes the IMMEDIATE-speed FlushAll path.
 func (c *Checkpointer) buildPacer(ctx context.Context, spread bool, start time.Time) func(float64) error {
-	if !spread || c.cfg.CompletionTarget <= 0 || c.cfg.Interval <= 0 {
+	if !spread || c.completionTarget() <= 0 || c.interval() <= 0 {
 		return nil
 	}
-	target := time.Duration(float64(c.cfg.Interval) * c.cfg.CompletionTarget)
+	target := time.Duration(float64(c.interval()) * c.completionTarget())
 	if target <= 0 {
 		return nil
 	}

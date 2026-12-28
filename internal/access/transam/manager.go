@@ -24,10 +24,6 @@ const (
 var (
 	ErrUnknownTransaction = errors.New("mvcc: unknown transaction")
 	ErrXIDWraparound      = errors.New("mvcc: xid wraparound is not implemented")
-	// ErrUnsupportedDetach is returned by DetachToDedicatedSlot for a
-	// SERIALIZABLE transaction, whose SSI bookkeeping is keyed by the
-	// transaction Handle and cannot be relocated without re-keying. M0118-0009.
-	ErrUnsupportedDetach = errors.New("mvcc: cannot detach a SERIALIZABLE transaction to a dedicated slot")
 )
 
 // TxnHandle is an opaque, monotonically-allocated identifier for an
@@ -764,15 +760,9 @@ func (m *Manager) Rollback(tx Transaction) error {
 // abortable later from ANY backend via Commit/Rollback on the returned
 // Transaction.
 //
-// Restricted to READ COMMITTED / REPEATABLE READ (ErrUnsupportedDetach for
-// SERIALIZABLE): SSI predicate locks and rw-conflict records are keyed by the
-// transaction Handle and would need re-keying. The SERIALIZABLE 2PC paths keep
-// the transaction on its original slot (same-backend finalisation) instead.
+// The predicate locks and conflicts of a SERIALIZABLE one go with it.
 // M0118-0009 (stats — cross-backend two-phase commit).
 func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
-	if tx.Isolation == IsolationSerializable {
-		return Transaction{}, ErrUnsupportedDetach
-	}
 	oldProc := int32(tx.Handle) - 1
 	if oldProc < 0 || int(oldProc) >= len(m.procArray.slots) {
 		return Transaction{}, ErrUnknownTransaction
@@ -806,6 +796,10 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	ns.isolation = old.isolation
 	ns.pinnedSnap.Store(old.pinnedSnap.Load())
 	// ns.inTxn already 1 from the CAS above.
+	h := TxnHandle(newProc + 1)
+	if tx.Isolation == IsolationSerializable {
+		m.moveSerializable(tx.Handle, h)
+	}
 	// A prepared transaction has no origin of its own: the session that
 	// finishes it supplies one. Left on the released slot, it would go to
 	// whichever transaction uses the slot next, even a local one.
@@ -818,7 +812,6 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	old.xmin.Store(^uint64(0))
 	old.snapshotXmin = ^uint32(0)
 	old.release()
-	h := TxnHandle(newProc + 1)
 	m.onTxnEndMu.Lock()
 	if fns := m.atEnd[tx.Handle]; fns != nil {
 		delete(m.atEnd, tx.Handle)

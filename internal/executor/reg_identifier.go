@@ -595,25 +595,13 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
 			return NullDatum, err
 		}
-		var oid uint32
-		if schema != "" {
-			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-				if uc := im.FindCollation(coll, schema, ctx.CurrentDatabaseOid); uc != nil {
-					oid = uc.OID
-				}
-			}
-			// The seeded collations live in pg_catalog.
-			if oid == 0 && schema == "pg_catalog" {
-				oid, _ = catalog.BuiltinCollationOIDByName(coll)
-			}
-		} else if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			oid = im.CollationOIDByName(coll)
+		oid, err := collationOID(ctx, pos, parser.ObjectName{Schema: schema, Name: coll})
+		if err != nil {
+			missing := noSuchCollation(parser.ObjectName{Schema: schema, Name: coll}) // also if the schema does not exist
+			missing.Pos = pos
+			return NullDatum, missing
 		}
-		if oid != 0 {
-			return NewIntDatum(int64(oid)), nil
-		}
-		return NullDatum, &ExecError{Code: "42704", Pos: pos,
-			Message: fmt.Sprintf("collation %q for encoding %q does not exist", regDisplayName(schema, coll), "UTF8")}
+		return NewIntDatum(int64(oid)), nil
 	}
 	return v, nil
 }

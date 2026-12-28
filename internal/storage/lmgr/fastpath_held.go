@@ -88,6 +88,33 @@ func (fp *FastPathLocks) Acquire(b BackendID, t LockTag, m Mode) bool {
 	return true
 }
 
+// Holds reports whether b has the lock in the slots or in the lock table.
+func (fp *FastPathLocks) Holds(b BackendID, t LockTag, m Mode) bool {
+	fp.mu.Lock()
+	at := fp.find(t)
+	held := fp.backend == b && at >= 0 && fp.held[at].modes&bit(m) != 0
+	fp.mu.Unlock()
+	if held {
+		return true
+	}
+	fp.lm.mu.Lock()
+	defer fp.lm.mu.Unlock()
+	st := fp.lm.states[t]
+	return st != nil && st.holders[b]&bit(m) != 0
+}
+
+// ReleaseLock releases one lock of b, wherever it is.
+func (fp *FastPathLocks) ReleaseLock(b BackendID, t LockTag, m Mode) {
+	fp.mu.Lock()
+	if at := fp.find(t); fp.backend == b && at >= 0 && fp.held[at].modes&bit(m) != 0 {
+		if fp.held[at].modes &^= bit(m); fp.held[at].modes == 0 {
+			fp.remove(at)
+		}
+	}
+	fp.mu.Unlock()
+	fp.lm.Release(b, t, m)
+}
+
 // find returns the position of t in held, or -1. The caller holds fp.mu.
 func (fp *FastPathLocks) find(t LockTag) int {
 	if fp.last < len(fp.held) && fp.held[fp.last].tag == t {
@@ -113,6 +140,19 @@ func (fp *FastPathLocks) find(t LockTag) int {
 		return i
 	}
 	return -1
+}
+
+// remove takes entry i out of the slots. The caller holds fp.mu.
+func (fp *FastPathLocks) remove(i int) {
+	last, tag := len(fp.held)-1, fp.held[i].tag
+	fp.held[i] = fp.held[last]
+	fp.held = fp.held[:last]
+	if fp.index != nil {
+		delete(fp.index, tag)
+		if i < last {
+			fp.index[fp.held[i].tag] = i
+		}
+	}
 }
 
 // clear empties the slots. The caller holds fp.mu.
@@ -146,15 +186,7 @@ func (lm *LockManager) beginStrongLocked(t LockTag, st *lockState, m Mode) (end 
 		if i := fp.find(t); i >= 0 {
 			st.holders[fp.backend] |= fp.held[i].modes
 			st.granted |= fp.held[i].modes
-			last := len(fp.held) - 1
-			fp.held[i] = fp.held[last]
-			fp.held = fp.held[:last]
-			if fp.index != nil {
-				delete(fp.index, t)
-				if i < last {
-					fp.index[fp.held[i].tag] = i
-				}
-			}
+			fp.remove(i)
 		}
 		fp.mu.Unlock()
 	}

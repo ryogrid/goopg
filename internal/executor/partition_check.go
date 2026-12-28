@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/partition"
 )
@@ -45,7 +46,11 @@ func (o *ddlOp) checkDefaultPartitionContents(parent *catalog.Table, d *partitio
 		return nil
 	}
 	def := d.Parts[i]
-	return o.forEachPartitionKey(parent, def, d.Key, func(leaf *catalog.Table) {
+	bound, err := o.boundCondition(d, b)
+	if err != nil {
+		return err
+	}
+	return o.forEachPartitionKey(parent, def, d.Key, notCondition(bound), func(leaf *catalog.Table) {
 		if !attach {
 			o.ctx.AddWarningWithHint("23514", fmt.Sprintf("skipped scanning foreign table \"%s\" which is a partition of default partition \"%s\"", leaf.Name, def.Name), "")
 		}
@@ -68,7 +73,11 @@ func (o *ddlOp) checkAttachedRows(parent, child *catalog.Table, d *partition.Des
 	violated := func(leaf *catalog.Table) error {
 		return (&ExecError{Code: "23514", Message: fmt.Sprintf("partition constraint of relation \"%s\" is violated by some row", leaf.Name)}).aboutTable(leaf)
 	}
-	err := o.forEachPartitionKey(parent, child, d.Key, nil, func(leaf *catalog.Table, vals []partition.Value) error {
+	bound, err := o.boundCondition(d, b)
+	if err != nil {
+		return err
+	}
+	err = o.forEachPartitionKey(parent, child, d.Key, bound, nil, func(leaf *catalog.Table, vals []partition.Value) error {
 		if b.Default {
 			at, err := d.Route(o.ctx, vals)
 			if err != nil {
@@ -109,7 +118,11 @@ func (o *ddlOp) checkAttachedRows(parent, child *catalog.Table, d *partition.Des
 		if i < 0 {
 			break
 		}
-		err = o.forEachPartitionKey(above, child, d.Key, nil, func(leaf *catalog.Table, vals []partition.Value) error {
+		bound, err := o.boundCondition(d, d.Spec(i))
+		if err != nil {
+			return err
+		}
+		err = o.forEachPartitionKey(above, child, d.Key, bound, nil, func(leaf *catalog.Table, vals []partition.Value) error {
 			in, err := d.Accepts(o.ctx, i, vals)
 			if err != nil || in {
 				return partitionError(err)
@@ -124,9 +137,43 @@ func (o *ddlOp) checkAttachedRows(parent, child *catalog.Table, d *partition.Des
 	return nil
 }
 
+// boundCondition writes the constraint of a partition with bound b, "" if there is none.
+func (o *ddlOp) boundCondition(d *partition.Desc, b *partition.Bound) (string, error) {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || b == nil {
+		return "", nil
+	}
+	q, err := newPartitionQual(o.ctx, im, d)
+	if err != nil {
+		return "", err
+	}
+	q.stored = true
+	quals, err := q.bound(b)
+	if err != nil {
+		return "", err
+	}
+	return sqlAnd(quals), nil
+}
+
+// notCondition is the condition of the rows that a default partition keeps beside a
+// partition with the condition cond.
+func notCondition(cond string) string {
+	if cond == "" {
+		return ""
+	}
+	return "NOT (" + cond + ")"
+}
+
 // forEachPartitionKey calls fn with the key, by the key of parent, of each row
-// in the leaves of tree, and foreign with each leaf that is not scanned.
-func (o *ddlOp) forEachPartitionKey(parent, tree *catalog.Table, key *partition.Key, foreign func(leaf *catalog.Table), fn func(leaf *catalog.Table, vals []partition.Value) error) error {
+// in the leaves of tree, and foreign with each leaf that is not scanned. Where the
+// constraints of tree or of a leaf imply cond there is nothing to look for.
+func (o *ddlOp) forEachPartitionKey(parent, tree *catalog.Table, key *partition.Key, cond string, foreign func(leaf *catalog.Table), fn func(leaf *catalog.Table, vals []partition.Value) error) error {
+	implied := func(t *catalog.Table) bool {
+		return cond != "" && optimizer.ImpliedByConstraints(o.ctx.Catalog, t, cond)
+	}
+	if implied(tree) {
+		return nil
+	}
 	leaves := []*catalog.Table{tree}
 	if tree.PartitionMethod != "" {
 		im, ok := underlyingInMemory(o.ctx.Catalog)
@@ -136,6 +183,9 @@ func (o *ddlOp) forEachPartitionKey(parent, tree *catalog.Table, key *partition.
 		leaves = collectDMLPartitionLeaves(im, tree.OID, snapDetachEpoch(o.ctx), catalog.NamespaceDBOid(tree.DBOid))
 	}
 	for _, leaf := range leaves {
+		if leaf != tree && implied(leaf) {
+			continue
+		}
 		if leaf.ForeignServerName != "" {
 			if foreign != nil {
 				foreign(leaf)

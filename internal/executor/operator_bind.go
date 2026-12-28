@@ -300,7 +300,7 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope, what string
 		if errors.As(err, &pe) && len(scope.tables) > 0 && pe.Message == `type "`+scope.tables[0].Name+`" does not exist` {
 			return e, nil, nil // the row type of the table that is being made
 		}
-		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42") {
+		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42" && pe.Code != "3F000") {
 			return e, nil, nil // of the value, or goopg cannot plan it
 		}
 		return nil, nil, err

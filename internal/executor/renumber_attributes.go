@@ -92,7 +92,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 			return slices.ContainsFunc(columns, func(name string) bool { return name == c.Name })
 		})
 	}
-	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+	for _, st := range im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx)) {
 		if !moved(st.Columns) && st.StoredExprs == "" {
 			continue
 		}

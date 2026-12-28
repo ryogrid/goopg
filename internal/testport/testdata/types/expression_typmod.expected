@@ -1,0 +1,624 @@
+-- The length or precision of an expression is that of exprTypmod, and a cast to a
+-- type that the operand has already with another length is not left out.
+CREATE TABLE tm_t (v varchar(3), c char(4), n numeric(5,1), b bit(3), vb varbit(5), ts timestamp(1), i interval(1), va varchar(3)[], na numeric(5,1)[], w varchar(6), w2 varchar, t text, k int, tz timestamptz(2), ti time(1), iy interval year to month);
+CREATE TABLE
+INSERT INTO tm_t VALUES ('abc', 'ab', 1.25, '101', '10110', '2020-01-01 01:01:01.26', '4.56 s', '{abc,d}', '{1.25,2}', 'abcdef', '0123456789', 'text value', 1, '2020-01-01 01:01:01.267+00', '01:01:01.26', '1 year');
+INSERT 0 1
+SELECT v, c, n, b, vb, ts, i, va, na, w, w2, tz, ti, iy FROM tm_t \gdesc
+ Column |              Type              
+--------+--------------------------------
+ v      | character varying(3)
+ c      | character(4)
+ n      | numeric(5,1)
+ b      | bit(3)
+ vb     | bit varying(5)
+ ts     | timestamp(1) without time zone
+ i      | interval(1)
+ va     | character varying(3)[]
+ na     | numeric(5,1)[]
+ w      | character varying(6)
+ w2     | character varying
+ tz     | timestamp(2) with time zone
+ ti     | time(1) without time zone
+ iy     | interval year to month
+(14 rows)
+
+-- the same type and length in every argument, or not
+SELECT CASE WHEN k = 1 THEN v ELSE v END a1, CASE WHEN k = 1 THEN v ELSE w END a2, CASE WHEN k = 1 THEN v END a3, CASE WHEN k = 1 THEN v ELSE '0123456789' END a4, CASE WHEN k = 1 THEN v ELSE NULL END a5,
+       COALESCE(v, v) b1, COALESCE(v, w) b2, COALESCE(v, '0123456789') b3, COALESCE(n, 1.234) b4, COALESCE(c, 'x') b5,
+       GREATEST(v, v) d1, LEAST(v, w) d2, GREATEST(n, n) d3, GREATEST(n, 2) d4,
+       NULLIF(v, 'x') e1, NULLIF(n, 1) e2, NULLIF(c, 'q') e3, NULLIF(w, v) e4 FROM tm_t \gdesc
+ Column |         Type         
+--------+----------------------
+ a1     | character varying(3)
+ a2     | character varying
+ a3     | character varying
+ a4     | character varying
+ a5     | character varying
+ b1     | character varying(3)
+ b2     | character varying
+ b3     | character varying
+ b4     | numeric
+ b5     | bpchar
+ d1     | character varying(3)
+ d2     | character varying
+ d3     | numeric(5,1)
+ d4     | numeric
+ e1     | text
+ e2     | numeric(5,1)
+ e3     | character(4)
+ e4     | text
+(18 rows)
+
+SELECT ARRAY[v, v] a1, ARRAY[v, w] a2, ARRAY[v, '0123456789'] a3, ARRAY[n, n] a4, ARRAY[n, 1.234] a5, ARRAY[ARRAY[v], ARRAY[v]] a6, ARRAY[va, va] a7, ARRAY[c] a8,
+       va[1] b1, na[1] b2, va[1:1] b3, (ARRAY[v, v])[1] b4, (ARRAY[v, w])[2] b5, (ARRAY[n, n])[1] b6, ARRAY(SELECT v FROM tm_t) b7, (SELECT v FROM tm_t) b8, (SELECT n FROM tm_t) b9, ARRAY[]::varchar(3)[] b10 FROM tm_t \gdesc
+ Column |          Type          
+--------+------------------------
+ a1     | character varying(3)[]
+ a2     | character varying[]
+ a3     | character varying[]
+ a4     | numeric(5,1)[]
+ a5     | numeric[]
+ a6     | character varying(3)[]
+ a7     | character varying(3)[]
+ a8     | character(4)[]
+ b1     | character varying(3)
+ b2     | numeric(5,1)
+ b3     | character varying(3)[]
+ b4     | character varying(3)
+ b5     | character varying
+ b6     | numeric(5,1)
+ b7     | character varying(3)[]
+ b8     | character varying(3)
+ b9     | numeric(5,1)
+ b10    | character varying(3)[]
+(18 rows)
+
+-- functions, operators and aggregates have none
+SELECT upper(v) a1, abs(n) a2, n + n a3, -n a4, +n a5, b | b a6, ~b a7, b || b a8, v || v a9, c || c a10, i * 2 a11, -i a12, ts + i a13, date_trunc('day', ts) a14, round(n, 1) a15, va || va a16, va || v a17, array_append(va, v) a18, array_cat(na, na) a19, unnest(va) a20, substring(b, 1) a21, ts - ts a22, b << 1 a23, ti + i a24, tz + i a25 FROM tm_t \gdesc
+ Column |            Type             
+--------+-----------------------------
+ a1     | text
+ a2     | numeric
+ a3     | numeric
+ a4     | numeric
+ a5     | numeric
+ a6     | "bit"
+ a7     | "bit"
+ a8     | bit varying
+ a9     | text
+ a10    | text
+ a11    | interval
+ a12    | interval
+ a13    | timestamp without time zone
+ a14    | timestamp without time zone
+ a15    | numeric
+ a16    | character varying[]
+ a17    | character varying[]
+ a18    | character varying[]
+ a19    | numeric[]
+ a20    | character varying
+ a21    | "bit"
+ a22    | interval
+ a23    | "bit"
+ a24    | time without time zone
+ a25    | timestamp with time zone
+(25 rows)
+
+SELECT max(v) a1, min(c) a2, max(n) a3, sum(n) a4, array_agg(v) a5, array_agg(n) a6, bit_or(b) a7, max(ts) a8, sum(i) a9, max(i) a10, any_value(v) a11, any_value(n) a12, max(va) a13, mode() WITHIN GROUP (ORDER BY v) a14, percentile_disc(0.5) WITHIN GROUP (ORDER BY n) a15, max(ti) a16 FROM tm_t \gdesc
+ Column |            Type             
+--------+-----------------------------
+ a1     | text
+ a2     | bpchar
+ a3     | numeric
+ a4     | numeric
+ a5     | character varying[]
+ a6     | numeric[]
+ a7     | "bit"
+ a8     | timestamp without time zone
+ a9     | interval
+ a10    | interval
+ a11    | character varying
+ a12    | numeric
+ a13    | character varying[]
+ a14    | character varying
+ a15    | numeric
+ a16    | time without time zone
+(16 rows)
+
+SELECT lag(v) OVER x a1, lead(n, 1) OVER x a2, lag(v, 1, '0123456789') OVER x a3, first_value(v) OVER x a4, last_value(n) OVER x a5, nth_value(c, 1) OVER x a6, max(n) OVER x a7, max(v) OVER x a8, first_value(va) OVER x a9, any_value(b) OVER x a10 FROM tm_t WINDOW x AS (ORDER BY k) \gdesc
+ Column |        Type         
+--------+---------------------
+ a1     | character varying
+ a2     | numeric
+ a3     | character varying
+ a4     | character varying
+ a5     | numeric
+ a6     | bpchar
+ a7     | numeric
+ a8     | text
+ a9     | character varying[]
+ a10    | "bit"
+(10 rows)
+
+-- casts
+SELECT v::varchar(3) a1, v::varchar a2, v::varchar(9) a3, v::text a4, w::varchar(3) a5, n::numeric a6, n::numeric(7,2) a7, c::char(4) a8, c::bpchar a9, c::char a10, va::varchar(3)[] a11, va::varchar[] a12, va::varchar(2)[] a13, ts::timestamp a14, ts::timestamp(0) a15, i::interval a16, i::interval(3) a17, b::bit(3) a18, b::bit(2) a19, b::varbit a20, (v COLLATE "C") a21, v::varchar(3) COLLATE "C" a22, current_timestamp(2) a23, localtime(1) a24, localtimestamp(3) a30, current_time(0) a31, current_time a25, k::numeric(5,1) a26, NULL::varchar(3) a27, iy::interval(1) a28, i::interval year a29 FROM tm_t \gdesc
+ Column |              Type              
+--------+--------------------------------
+ a1     | character varying(3)
+ a2     | character varying
+ a3     | character varying(9)
+ a4     | text
+ a5     | character varying(3)
+ a6     | numeric
+ a7     | numeric(7,2)
+ a8     | character(4)
+ a9     | bpchar
+ a10    | character(1)
+ a11    | character varying(3)[]
+ a12    | character varying[]
+ a13    | character varying(2)[]
+ a14    | timestamp without time zone
+ a15    | timestamp(0) without time zone
+ a16    | interval
+ a17    | interval(3)
+ a18    | bit(3)
+ a19    | bit(2)
+ a20    | bit varying
+ a21    | character varying(3)
+ a22    | character varying(3)
+ a23    | timestamp(2) with time zone
+ a24    | time(1) without time zone
+ a30    | timestamp(3) without time zone
+ a31    | time(0) with time zone
+ a25    | time with time zone
+ a26    | numeric(5,1)
+ a27    | character varying(3)
+ a28    | interval(1)
+ a29    | interval year
+(31 rows)
+
+-- VALUES and set operations
+SELECT * FROM (VALUES ('abc'::varchar(3), 1.5::numeric(4,1), 'x'::char(3), '{a}'::varchar(3)[]), ('0123456789', 2.345, 'abcdef', '{abcdef}')) v(a, n, c, va) \gdesc
+ Column |        Type         
+--------+---------------------
+ a      | character varying
+ n      | numeric
+ c      | bpchar
+ va     | character varying[]
+(4 rows)
+
+SELECT * FROM (VALUES ('abc'::varchar(3), 1.5::numeric(4,1)), ('012'::varchar(3), 2.3::numeric(4,1))) v(a, n) \gdesc
+ Column |         Type         
+--------+----------------------
+ a      | character varying(3)
+ n      | numeric(4,1)
+(2 rows)
+
+VALUES ('abc'::varchar(3), 1.5::numeric(4,1), 1::numeric(5,1)), ('0123456789', 2.345, 2) \gdesc
+ Column  |       Type        
+---------+-------------------
+ column1 | character varying
+ column2 | numeric
+ column3 | numeric
+(3 rows)
+
+VALUES ('abc'::varchar(3)), (NULL) \gdesc
+ Column  |       Type        
+---------+-------------------
+ column1 | character varying
+(1 row)
+
+SELECT v, n, c, v x, va FROM tm_t UNION ALL SELECT w, n, 'x', v, va FROM tm_t \gdesc
+ Column |          Type          
+--------+------------------------
+ v      | character varying
+ n      | numeric(5,1)
+ c      | bpchar
+ x      | character varying(3)
+ va     | character varying(3)[]
+(5 rows)
+
+SELECT v, n, NULL x, c FROM tm_t UNION SELECT v, 1.234, v, NULL FROM tm_t \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric
+ x      | character varying
+ c      | bpchar
+(4 rows)
+
+SELECT v FROM tm_t UNION SELECT v FROM tm_t UNION ALL SELECT w FROM tm_t \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+SELECT v FROM tm_t INTERSECT SELECT w FROM tm_t \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+WITH RECURSIVE r(v, n, q) AS (SELECT v, n, 1 FROM tm_t UNION ALL SELECT v, n, q + 1 FROM r WHERE q < 2) SELECT * FROM r \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric(5,1)
+ q      | integer
+(3 rows)
+
+-- joins
+SELECT v, n FROM tm_t a FULL JOIN tm_t b USING (v, n) \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric(5,1)
+(2 rows)
+
+SELECT v FROM (SELECT v FROM tm_t) a FULL JOIN (SELECT w FROM tm_t) b(v) USING (v) \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+SELECT v FROM (SELECT v FROM tm_t) a JOIN (SELECT w FROM tm_t) b(v) USING (v) \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+SELECT v FROM (SELECT v FROM tm_t) a RIGHT JOIN (SELECT w FROM tm_t) b(v) USING (v) \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+SELECT v FROM (SELECT v FROM tm_t) a LEFT JOIN (SELECT w FROM tm_t) b(v) USING (v) \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+SELECT v FROM (SELECT v FROM tm_t) a FULL JOIN (SELECT t FROM tm_t) b(v) USING (v) \gdesc
+ Column |       Type        
+--------+-------------------
+ v      | character varying
+(1 row)
+
+SELECT x.* FROM (SELECT n FROM tm_t) a FULL JOIN (SELECT n::numeric(7,2) FROM tm_t) b USING (n) AS x \gdesc
+ Column |  Type   
+--------+---------
+ n      | numeric
+(1 row)
+
+-- subqueries, composites and functions
+SELECT (a).v x1, (a).n x2, (a).va[1] x3, q.v x4 FROM (SELECT a, v FROM tm_t a) q \gdesc
+ Column |         Type         
+--------+----------------------
+ x1     | character varying(3)
+ x2     | numeric(5,1)
+ x3     | character varying(3)
+ x4     | character varying(3)
+(4 rows)
+
+CREATE FUNCTION tm_f1(varchar(3)) RETURNS varchar(3) LANGUAGE sql AS 'SELECT ''0123456789''::varchar';
+CREATE FUNCTION
+CREATE FUNCTION tm_f2(OUT a varchar(3), OUT n numeric(5,1)) LANGUAGE sql AS 'SELECT ''0123456789''::varchar, 1.234';
+CREATE FUNCTION
+CREATE FUNCTION tm_f3() RETURNS TABLE (a varchar(3), n numeric(5,1)) LANGUAGE sql AS 'SELECT ''0123456789''::varchar, 1.234';
+CREATE FUNCTION
+CREATE FUNCTION tm_f4() RETURNS SETOF tm_t LANGUAGE sql AS 'SELECT * FROM tm_t';
+CREATE FUNCTION
+CREATE FUNCTION tm_f5(x anyelement) RETURNS anyelement LANGUAGE sql AS 'SELECT x';
+CREATE FUNCTION
+SELECT tm_f1('a') a1, (tm_f2()).a a2, tm_f5(v) a4, tm_f5(n) a5 FROM tm_t \gdesc
+ Column |       Type        
+--------+-------------------
+ a1     | character varying
+ a2     | character varying
+ a4     | character varying
+ a5     | numeric
+(4 rows)
+
+SELECT * FROM tm_f1('a') \gdesc
+ Column |       Type        
+--------+-------------------
+ tm_f1  | character varying
+(1 row)
+
+SELECT * FROM tm_f2() \gdesc
+ Column |       Type        
+--------+-------------------
+ a      | character varying
+ n      | numeric
+(2 rows)
+
+SELECT * FROM tm_f3() \gdesc
+ Column |       Type        
+--------+-------------------
+ a      | character varying
+ n      | numeric
+(2 rows)
+
+SELECT v, n, c FROM tm_f4() \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric(5,1)
+ c      | character(4)
+(3 rows)
+
+SELECT * FROM unnest(ARRAY['abc'::varchar(3)], ARRAY[1.5::numeric(4,1)]) \gdesc
+ Column |       Type        
+--------+-------------------
+ unnest | character varying
+ unnest | numeric
+(2 rows)
+
+SELECT * FROM json_to_record('{"a":"0123","b":1.234}') r(a varchar(3), b numeric(5,1)) \gdesc
+ Column |         Type         
+--------+----------------------
+ a      | character varying(3)
+ b      | numeric(5,1)
+(2 rows)
+
+SELECT tm_f1('a')::varchar(3), tm_f1('a') FROM tm_t;
+ tm_f1 |   tm_f1    
+-------+------------
+ 012   | 0123456789
+(1 row)
+
+SELECT a::varchar(3), n::numeric(5,1), a, n FROM tm_f2();
+  a  |  n  |     a      |   n   
+-----+-----+------------+-------
+ 012 | 1.2 | 0123456789 | 1.234
+(1 row)
+
+SELECT a::varchar(3), n::numeric(5,1), a, n FROM tm_f3();
+  a  |  n  |     a      |   n   
+-----+-----+------------+-------
+ 012 | 1.2 | 0123456789 | 1.234
+(1 row)
+
+SELECT tm_f5('0123456789'::varchar)::varchar(3), tm_f5(1.234)::numeric(5,1);
+ tm_f5 | tm_f5 
+-------+-------
+ 012   |   1.2
+(1 row)
+
+-- the values
+SELECT a::varchar(3) FROM (VALUES ('abc'::varchar(3)), ('0123456789')) v(a);
+  a  
+-----
+ abc
+ 012
+(2 rows)
+
+SELECT a::varchar(3) FROM (VALUES ('0123456789'), ('abc'::varchar(3)) ORDER BY 1) v(a);
+  a  
+-----
+ 012
+ abc
+(2 rows)
+
+SELECT n::numeric(4,1) FROM (VALUES (1.5::numeric(4,1)), (2.345)) v(n);
+  n  
+-----
+ 1.5
+ 2.3
+(2 rows)
+
+SELECT c::char(3) || '|' FROM (VALUES ('x'::char(3)), ('abcdef')) v(c);
+ ?column? 
+----------
+ x|
+ abc|
+(2 rows)
+
+SELECT (lag(a, 1, '0123456789') OVER (ORDER BY a))::varchar(3), (first_value(a) OVER ())::varchar(3) FROM (SELECT v a FROM tm_t) v;
+ lag | first_value 
+-----+-------------
+ 012 | abc
+(1 row)
+
+SELECT (ARRAY['abc'::varchar(3), '0123456789'])[2]::varchar(3), (ARRAY['abc'::varchar(3), '0123456789'])::varchar(3)[];
+ array |   array   
+-------+-----------
+ 012   | {abc,012}
+(1 row)
+
+SELECT unnest(ARRAY['abc'::varchar(3), '0123456789'])::varchar(3);
+ unnest 
+--------
+ abc
+ 012
+(2 rows)
+
+SELECT x::varchar(3) FROM (SELECT unnest(ARRAY['abc'::varchar(3), '0123456789']) x) v;
+  x  
+-----
+ abc
+ 012
+(2 rows)
+
+SELECT x::varchar(3) FROM unnest(ARRAY['abc'::varchar(3), '0123456789']) x;
+  x  
+-----
+ abc
+ 012
+(2 rows)
+
+SELECT a::varchar(3) FROM (SELECT v FROM tm_t) x(a) FULL JOIN (SELECT w2 FROM tm_t) y(a) USING (a) ORDER BY 1;
+  a  
+-----
+ 012
+ abc
+(2 rows)
+
+SELECT a::varchar(3) FROM (SELECT v FROM tm_t UNION ALL SELECT w2 FROM tm_t) x(a);
+  a  
+-----
+ abc
+ 012
+(2 rows)
+
+SELECT v::varchar(3), n::numeric(5,1) FROM (SELECT CASE WHEN k = 1 THEN w2 ELSE v END v, GREATEST(n, 9.876) n FROM tm_t) x;
+  v  |  n  
+-----+-----
+ 012 | 9.9
+(1 row)
+
+-- stored columns
+CREATE TABLE tm_c1 AS SELECT a, n FROM (VALUES ('abc'::varchar(3), 1.5::numeric(4,1)), ('0123456789', 2.345)) v(a, n);
+SELECT 2
+CREATE TABLE tm_c2 AS SELECT lag(v, 1, '0123456789') OVER () a, ARRAY[v, w2] b, COALESCE(NULLIF(v, 'abc'), w2) c, max(n) OVER () d, unnest(va || w2) e, tm_f1('a') f, NULLIF(n, 9) g FROM tm_t;
+SELECT 3
+SELECT v, n, c INTO tm_c3 FROM (SELECT v, n, c FROM tm_t UNION ALL SELECT w2, 1.234, 'abcdefgh' FROM tm_t) u;
+SELECT 2
+CREATE VIEW tm_v AS SELECT CASE WHEN k = 1 THEN w2 ELSE v END a, (ARRAY[v, w2])[2] b, v, n, max(c) OVER () m FROM tm_t;
+CREATE VIEW
+CREATE MATERIALIZED VIEW tm_m AS SELECT * FROM (VALUES ('abc'::varchar(3)), ('0123456789')) v(a);
+SELECT 2
+CREATE TABLE tm_c4 AS SELECT * FROM tm_v;
+SELECT 1
+CREATE TABLE tm_c5 AS SELECT v FROM (SELECT v FROM tm_t) a FULL JOIN (SELECT w2 FROM tm_t) b(v) USING (v);
+SELECT 2
+SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid::regclass::text LIKE 'tm\__' AND attnum > 0 OR attrelid::regclass::text LIKE 'tm\_c_' AND attnum > 0 ORDER BY attrelid::regclass::text, attnum;
+ attrelid | attname |          format_type           
+----------+---------+--------------------------------
+ tm_c1    | a       | character varying
+ tm_c1    | n       | numeric
+ tm_c2    | a       | character varying
+ tm_c2    | b       | character varying[]
+ tm_c2    | c       | text
+ tm_c2    | d       | numeric
+ tm_c2    | e       | character varying
+ tm_c2    | f       | character varying
+ tm_c2    | g       | numeric(5,1)
+ tm_c3    | v       | character varying
+ tm_c3    | n       | numeric
+ tm_c3    | c       | bpchar
+ tm_c4    | a       | character varying
+ tm_c4    | b       | character varying
+ tm_c4    | v       | character varying(3)
+ tm_c4    | n       | numeric(5,1)
+ tm_c4    | m       | bpchar
+ tm_c5    | v       | character varying
+ tm_m     | a       | character varying
+ tm_t     | v       | character varying(3)
+ tm_t     | c       | character(4)
+ tm_t     | n       | numeric(5,1)
+ tm_t     | b       | bit(3)
+ tm_t     | vb      | bit varying(5)
+ tm_t     | ts      | timestamp(1) without time zone
+ tm_t     | i       | interval(1)
+ tm_t     | va      | character varying(3)[]
+ tm_t     | na      | numeric(5,1)[]
+ tm_t     | w       | character varying(6)
+ tm_t     | w2      | character varying
+ tm_t     | t       | text
+ tm_t     | k       | integer
+ tm_t     | tz      | timestamp(2) with time zone
+ tm_t     | ti      | time(1) without time zone
+ tm_t     | iy      | interval year to month
+ tm_v     | a       | character varying
+ tm_v     | b       | character varying
+ tm_v     | v       | character varying(3)
+ tm_v     | n       | numeric(5,1)
+ tm_v     | m       | bpchar
+(40 rows)
+
+SELECT * FROM tm_c1; SELECT * FROM tm_c2; SELECT * FROM tm_c3; SELECT * FROM tm_c4; SELECT * FROM tm_c5 ORDER BY 1; SELECT * FROM tm_m; SELECT a::varchar(3), b::varchar(3) FROM tm_v;
+     a      |   n   
+------------+-------
+ abc        |   1.5
+ 0123456789 | 2.345
+(2 rows)
+
+     a      |        b         |     c      |  d  |     e      |     f      |  g  
+------------+------------------+------------+-----+------------+------------+-----
+ 0123456789 | {abc,0123456789} | 0123456789 | 1.3 | abc        | 0123456789 | 1.3
+ 0123456789 | {abc,0123456789} | 0123456789 | 1.3 | d          | 0123456789 | 1.3
+ 0123456789 | {abc,0123456789} | 0123456789 | 1.3 | 0123456789 | 0123456789 | 1.3
+(3 rows)
+
+     v      |   n   |    c     
+------------+-------+----------
+ abc        |   1.3 | ab  
+ 0123456789 | 1.234 | abcdefgh
+(2 rows)
+
+     a      |     b      |  v  |  n  |  m   
+------------+------------+-----+-----+------
+ 0123456789 | 0123456789 | abc | 1.3 | ab  
+(1 row)
+
+     v      
+------------
+ 0123456789
+ abc
+(2 rows)
+
+     a      
+------------
+ abc
+ 0123456789
+(2 rows)
+
+  a  |  b  
+-----+-----
+ 012 | 012
+(1 row)
+
+INSERT INTO tm_t (v, n) VALUES ('x', 2) RETURNING v, n, v || 'y' vy, COALESCE(v, w2) cv, n::numeric(4,1) \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric(5,1)
+ vy     | text
+ cv     | character varying
+ n      | numeric(4,1)
+(5 rows)
+
+UPDATE tm_t SET v = 'x' WHERE k = 1 RETURNING v, n, old.v ov, new.n nn, NULLIF(w, v) \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ n      | numeric(5,1)
+ ov     | character varying(3)
+ nn     | numeric(5,1)
+ nullif | text
+(5 rows)
+
+WITH u AS (UPDATE tm_t SET v = 'z' WHERE k = 1 RETURNING v, COALESCE(v, w2) c) SELECT v, c, c::varchar(1) FROM u \gdesc
+ Column |         Type         
+--------+----------------------
+ v      | character varying(3)
+ c      | character varying
+ c      | character varying(1)
+(3 rows)
+
+DROP MATERIALIZED VIEW tm_m; DROP VIEW tm_v; DROP FUNCTION tm_f1, tm_f2, tm_f3, tm_f4, tm_f5; DROP TABLE tm_c1, tm_c2, tm_c3, tm_c4, tm_c5, tm_t;
+DROP MATERIALIZED VIEW
+DROP VIEW
+DROP FUNCTION
+DROP TABLE
+CREATE TABLE tm_c6 AS SELECT localtimestamp a, localtimestamp(2) b, current_time(1) c;
+SELECT 1
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'tm_c6'::regclass AND attnum > 0 ORDER BY attnum;
+ attname |          format_type           
+---------+--------------------------------
+ a       | timestamp without time zone
+ b       | timestamp(2) without time zone
+ c       | time(1) with time zone
+(3 rows)
+
+SELECT extract(microseconds FROM b) % 10000 = 0 AS rounded, pg_typeof(localtimestamp), localtimestamp = localtimestamp::timestamp FROM tm_c6;
+ rounded |          pg_typeof          | ?column? 
+---------+-----------------------------+----------
+ t       | timestamp without time zone | t
+(1 row)
+
+DROP TABLE tm_c6;
+DROP TABLE

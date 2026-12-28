@@ -7,7 +7,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
-	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -223,21 +222,13 @@ func storedIndexKeys(tree string, tbl *catalog.Table) ([]IndexExprKey, error) {
 	}
 	out := make([]IndexExprKey, len(exprs))
 	for i, e := range exprs {
-		out[i] = indexExprKeyOf(e, tbl)
+		out[i] = indexExprKeyOf(e)
 	}
 	return out, nil
 }
 
-func indexExprKeyOf(e parser.Expr, tbl *catalog.Table) IndexExprKey {
-	k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
-	if tbl != nil {
-		if pe, err := optimizer.ResolveIndexPredicate(nil, e, tbl); err == nil && pe != nil {
-			if rt, ok := optimizer.ExprResultType(pe); ok {
-				k.Type = rt
-			}
-		}
-	}
-	return k
+func indexExprKeyOf(e parser.Expr) IndexExprKey {
+	return IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
 }
 
 // renumberStoredExprs follows column number gone out of tbl in the trees.
@@ -260,7 +251,7 @@ func renumberStoredExprs(ctx *Context, tbl *catalog.Table, gone int) {
 		}
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+		for _, st := range im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx)) {
 			if tree := st.StoredExprs; tree != "" {
 				recordCatalogUndo(ctx, func() { st.StoredExprs = tree })
 				st.StoredExprs = nodes.RenumberVars(tree, gone)

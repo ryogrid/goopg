@@ -359,11 +359,11 @@ func columnNamed(tbl *catalog.Table, name string) int {
 // boundColumn is the column of the index that LowKey and HighKey are on: behind the
 // equalities, the array and the columns that a skip scan goes through.
 func (n *IndexScan) boundColumn() int {
-	return boundColumn(len(n.RangePrefix), len(n.SAOPKeys) > 0, n.SkipPrefix)
+	return boundColumn(len(n.RangePrefix), len(n.SAOPKeys) > 0, n.SkipPrefix) + len(n.SAOPTail)
 }
 
 func (n *IndexOnlyScan) boundColumn() int {
-	return boundColumn(len(n.Keys), len(n.SAOPKeys) > 0, n.SkipPrefix)
+	return boundColumn(len(n.Keys), len(n.SAOPKeys) > 0, n.SkipPrefix) + len(n.SAOPTail)
 }
 
 func boundColumn(equalities int, array bool, skipped int) int {
