@@ -345,7 +345,7 @@ func TestDecodedXLogHeapInsertVisibleThroughPreloadedBufferPoolAfterCommit(t *te
 	if err != nil {
 		t.Fatalf("PageGetHeapTuple: %v", err)
 	}
-	if !transam.TupleVisible(tup.Header, snap, tx.XID, storage.InvalidCommandId, nil, nil) {
+	if !transam.TupleVisibleSubxact(tup.Header, snap, tx.XID, transam.NoSubxacts{}, storage.InvalidCommandId, nil, nil) {
 		t.Fatalf("tuple header=%+v not visible through preloaded buffer-pool page", tup.Header)
 	}
 	if string(tup.Data) != "hello" {

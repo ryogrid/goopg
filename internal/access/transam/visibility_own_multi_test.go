@@ -42,7 +42,7 @@ func TestOwnVersionWithMultiXmax(t *testing.T) {
 		if got := TupleVisible(h, Snapshot{}, tc.self, tc.curcid, nil, mxs); got != tc.want {
 			t.Errorf("TupleVisible: %s: %t", tc.name, got)
 		}
-		if got := TupleVisibleSubxact(h, Snapshot{}, tc.self, nil, tc.curcid, nil, mxs); got != tc.want {
+		if got := TupleVisibleSubxact(h, Snapshot{}, tc.self, NoSubxacts{}, tc.curcid, nil, mxs); got != tc.want {
 			t.Errorf("TupleVisibleSubxact: %s: %t", tc.name, got)
 		}
 	}

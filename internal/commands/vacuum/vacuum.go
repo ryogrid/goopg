@@ -610,7 +610,7 @@ func Analyze(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode, 
 			// Resolves an updater-bearing multi xmax to its updater before
 			// judging visibility so the live-row count does not undercount a
 			// live, only-row-locked tuple as invisible. M0118-0003.
-			if !transam.TupleVisible(t.Header, snap, tx.XID, storage.InvalidCommandId, nil, mxs) {
+			if !transam.TupleVisibleSubxact(t.Header, snap, tx.XID, mgr, storage.InvalidCommandId, nil, mxs) {
 				continue
 			}
 			out.Rows++

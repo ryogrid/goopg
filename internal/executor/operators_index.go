@@ -94,7 +94,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 		if !hotChainContinues(prev, t.Header) {
 			return storage.HeapTuple{}, 0, false
 		}
-		if heapTupleVisible(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
+		if transam.TupleVisibleSubxactPtr(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {
@@ -144,7 +144,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 		if !hotChainContinues(prev, t.Header) {
 			return storage.HeapTuple{}, 0, false
 		}
-		if heapTupleVisible(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
+		if transam.TupleVisibleSubxactPtr(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {

@@ -810,7 +810,7 @@ func (c *Context) crosscheckSees(rel storage.RelFileNode, ptr storage.ItemPointe
 	if err != nil {
 		return false, unreadableTuple(rel, ptr, err)
 	}
-	return heapTupleVisible(&tup.Header, c.riCrosscheck, c.Tx.XID, c.TxnMgr, c.CmdID, c.comboStore(), c.MultiXact), nil
+	return transam.TupleVisibleSubxactPtr(&tup.Header, c.riCrosscheck, c.Tx.XID, c.TxnMgr, c.CmdID, c.comboStore(), c.MultiXact), nil
 }
 
 // detachPartitionFKRefCheck implements RI_PartitionRemove_Check
@@ -1272,7 +1272,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// Walk the UPDATE chain (not just the recorded slot) because a row
 		// updated multiple times in the same xact only carries the sentinel
 		// on the final in-xact version's t_ctid.  M0100-0005n / M0100-0005q.
-		if !ctx.Snap.HasAborted(pending.xid) &&
+		if ctx.xidStatus(pending.xid) != transam.XidVisAborted &&
 			epqChainCheckMovedPartition(ctx, pending.rel, pending.blk, pending.slot) {
 			return false, errMovedToAnotherPartition(pos)
 		}
