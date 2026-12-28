@@ -6971,7 +6971,8 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 	// folds to one array Const: `(a = ANY ('{1,2}'::integer[]))`. NOT IN
 	// is the `<> ALL` form of the same node (negate_clause turns an
 	// explicit NOT (a IN …) into it too).
-	if x.AnyOp == 0 && !x.AllOp {
+	oneArray := x.Quantified && !x.SplicedArray && len(x.List) == 1 // the array itself, not an element
+	if x.AnyOp == 0 && !x.AllOp && !oneArray {
 		lt, ok := optimizer.ExprResultType(x.Operand)
 		// M0146-0005cz: a text-only function over a char/varchar argument
 		// returns text through the argument's implicit coercion, which the
@@ -7312,7 +7313,7 @@ func unknownLiteralText(e optimizer.Expr, t catalog.Type) (string, bool) {
 	switch strings.TrimSuffix(name, "[]") {
 	case "interval", "jsonb", "json", "bytea", "uuid", "inet", "cidr", "macaddr", "macaddr8", "pg_lsn", "tid", "xid", "xid8", "oid",
 		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange", "int4multirange", "int8multirange", "nummultirange",
-		"int2", "int4", "int8", "float4", "float8", "numeric", "text", "bool":
+		"int2", "int4", "int8", "float4", "float8", "numeric", "text", "name", "bpchar", "bool":
 	default:
 		return "", false
 	}

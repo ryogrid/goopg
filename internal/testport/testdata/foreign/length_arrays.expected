@@ -1,0 +1,186 @@
+-- Array constants with a length or precision are evaluated and sent.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server lo foreign data wrapper postgres_fdw options (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database()); execute format('create user mapping for current_user server lo options (user %L)', current_user); end $$;
+DO
+create table tt (a name, b varchar(3), c char(3), d text, k int, n numeric, ts timestamp, bi bit(3)); insert into tt values ('a','a','a','a',1, 1.23, '2020-01-01 00:00:01', '101'), ('b','b','b','b',2, 2.5, '2020-01-02', '111'), ('c','c','c','c',3, 3, null, null);
+CREATE TABLE
+INSERT 0 3
+create foreign table ft (a name, b varchar(3), c char(3), d text, k int, n numeric, ts timestamp, bi bit(3)) server lo options (table_name 'tt');
+CREATE FOREIGN TABLE
+\set q 'explain (verbose, costs off) select k from ft where :w; select k from ft where :w order by k;'
+\set w 'c = any (''{a,b}''::char(3)[])'
+:q
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((c = ANY ('{"a  ","b  "}'::character(3)[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'c <> all (''{a,NULL}''::char(3)[])'
+:q
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((c <> ALL ('{"a  ",NULL}'::character(3)[])))
+(3 rows)
+
+ k 
+---
+(0 rows)
+
+\set w 'c = any (''{abcd,b}''::char(1)[])'
+:q
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((c = ANY ('{a,b}'::character(1)[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'b = any (''{abcd,b}''::varchar(1)[])'
+:q
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((b = ANY ('{a,b}'::text[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'b = any (''{abcd,b}''::varchar[])'
+:q
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((b = ANY ('{abcd,b}'::text[])))
+(3 rows)
+
+ k 
+---
+ 2
+(1 row)
+
+\set w 'n = any (''{1.234,2.5}''::numeric(5,2)[])'
+:q
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((n = ANY ('{1.23,2.50}'::numeric(5,2)[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'n = any (''{1.23,2.5}''::numeric[])'
+:q
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((n = ANY ('{1.23,2.5}'::numeric[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'ts = any (''{2020-01-01 00:00:01.4}''::timestamp(0)[])'
+:q
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((ts = ANY ('{"2020-01-01 00:00:01"}'::timestamp(0) without time zone[])))
+(3 rows)
+
+ k 
+---
+ 1
+(1 row)
+
+\set w 'bi = any (''{101,111}''::bit(3)[])'
+:q
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((bi = ANY ('{101,111}'::bit(3)[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'c = any (array[''a'',''b'']::char(3)[])'
+:q
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((c = ANY ('{"a  ","b  "}'::character(3)[])))
+(3 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+\set w 'c = any (null::char(3)[])'
+:q
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((c = ANY (NULL::character(3)[])))
+(3 rows)
+
+ k 
+---
+(0 rows)
+
+\set w 'c = any (''{}''::char(3)[])'
+:q
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: k
+   Remote SQL: SELECT k FROM public.tt WHERE ((c = ANY ('{}'::character(3)[])))
+(3 rows)
+
+ k 
+---
+(0 rows)
+
+select k from ft where n = any ('{12345678.9}'::numeric(5,2)[]);
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 5, scale 2 must round to an absolute value less than 10^3.

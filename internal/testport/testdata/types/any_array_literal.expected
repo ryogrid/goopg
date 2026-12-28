@@ -1,0 +1,109 @@
+-- An array literal beside ANY and ALL in EXPLAIN.
+create type e as enum ('a','b'); create table t (n name, d text, c char(3), x "char", en e, by bytea, dd date, bo bool, iv interval, i int);
+CREATE TYPE
+CREATE TABLE
+explain (costs off) select * from t where n = any ('{a,b}'::name[]);
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on t
+   Filter: (n = ANY ('{a,b}'::name[]))
+(2 rows)
+
+explain (costs off) select * from t where n = any ('{a,b}');
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on t
+   Filter: (n = ANY ('{a,b}'::name[]))
+(2 rows)
+
+explain (costs off) select * from t where n <> all ('{a,b}'::name[]);
+               QUERY PLAN               
+----------------------------------------
+ Seq Scan on t
+   Filter: (n <> ALL ('{a,b}'::name[]))
+(2 rows)
+
+explain (costs off) select * from t where n = any (array['a','b']::name[]);
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on t
+   Filter: (n = ANY ('{a,b}'::name[]))
+(2 rows)
+
+explain (costs off) select * from t where n = any ('{a,b}'::text[]);
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on t
+   Filter: (n = ANY ('{a,b}'::text[]))
+(2 rows)
+
+explain (costs off) select * from t where d = any ('{a,b}'::name[]);
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on t
+   Filter: (d = ANY ('{a,b}'::name[]))
+(2 rows)
+
+explain (costs off) select * from t where c = any ('{a,b}'::char(3)[]);
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Seq Scan on t
+   Filter: (c = ANY ('{"a  ","b  "}'::character(3)[]))
+(2 rows)
+
+explain (costs off) select * from t where c = any ('{a,b}'::char(5)[]);
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Seq Scan on t
+   Filter: (c = ANY ('{"a    ","b    "}'::character(5)[]))
+(2 rows)
+
+explain (costs off) select * from t where x = any ('{a,b}'::"char"[]);
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on t
+   Filter: (x = ANY ('{a,b}'::"char"[]))
+(2 rows)
+
+explain (costs off) select * from t where en = any ('{a,b}'::e[]);
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on t
+   Filter: (en = ANY ('{a,b}'::e[]))
+(2 rows)
+
+explain (costs off) select * from t where by = any ('{a,b}'::bytea[]);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on t
+   Filter: (by = ANY ('{"\\x61","\\x62"}'::bytea[]))
+(2 rows)
+
+explain (costs off) select * from t where dd = any ('{2020-01-01}'::date[]);
+                  QUERY PLAN                   
+-----------------------------------------------
+ Seq Scan on t
+   Filter: (dd = ANY ('{2020-01-01}'::date[]))
+(2 rows)
+
+explain (costs off) select * from t where bo = any ('{t}'::bool[]);
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on t
+   Filter: (bo = ANY ('{t}'::boolean[]))
+(2 rows)
+
+explain (costs off) select * from t where iv = any ('{1 day}'::interval[]);
+                   QUERY PLAN                   
+------------------------------------------------
+ Seq Scan on t
+   Filter: (iv = ANY ('{"1 day"}'::interval[]))
+(2 rows)
+
+explain (costs off) select * from t where n = 'a' and i = any ('{1,2}') and d = any ('{a,NULL}') and c = any ('{a,b}');
+                                                             QUERY PLAN                                                              
+-------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on t
+   Filter: ((i = ANY ('{1,2}'::integer[])) AND (d = ANY ('{a,NULL}'::text[])) AND (c = ANY ('{a,b}'::bpchar[])) AND (n = 'a'::name))
+(2 rows)
+
