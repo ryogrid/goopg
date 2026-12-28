@@ -559,9 +559,11 @@ data directories of older versions (P14-22 and the like come last).
   `(a::date)`, `(c::text)` or `(d > c)` of a date and a timestamptz was made. Now the planned expression decides. Left: `d = ANY (ARRAY[c])`
   of a date and a timestamptz is taken
 - [ ] P17-231 The CONTEXT of PL/pgSQL names the function as the search path of the moment of the error wants it (`public.f(integer)`); PostgreSQL keeps the name from the first use in the session
-- [ ] P17-230 A partial index gives no parameterized path to most joins: `a JOIN u ON a.k = u.k WHERE a.v = 5` with an index a(k, id)
-  WHERE v = 5 is a hash join, in PostgreSQL a nested loop with `Index Cond: (k = u.k)`. The number of entries of such an index is estimated
-  from its predicate, so the noise of a division can cost one page more (`numIndexPages` in costindex.go)
+- [x] P17-230 (done, test: script tables/partial_index_joins) A partial index gave no parameterized path to a join: `a JOIN u ON a.k = u.k WHERE
+  a.v = 5` with an index a(k, id) WHERE v = 5 was a hash join. Index, index-only and bitmap scans of the inner side take it now, if the
+  conditions of the table prove the predicate, or the join clause proves `k IS NOT NULL`. The number of its entries is a whole number, so
+  that numIndexPages is not one too high. Left: an ordered scan for a merge join (`WHERE k IS NOT NULL` proven by the join clause), a skip
+  scan, and join clauses with `<` as index conditions (also of a full index).
 - [ ] P17-219 Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
   function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
   the lock manager, as in PostgreSQL

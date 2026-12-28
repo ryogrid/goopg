@@ -627,6 +627,22 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 		bhs.BitmapQual = append(bhs.BitmapQual,
 			&BinaryOp{pos: first.Pos(), Op: parser.OpEq, Left: first, Right: second})
 	}
+	var tested []Expr
+	for _, c := range idxPath.IndexClauses {
+		if c.ri == nil {
+			tested = append(tested, localIndexQuals(c)...)
+		}
+	}
+	for _, pred := range collectBitmapPartialPredicates(idxPath) { // see create_bitmap_subplan
+		if partialPredicateProvenBy(pred, tested) {
+			continue
+		}
+		local, ok := shiftConjunctForInput(pred, len(in.outer.Output()))
+		if !ok {
+			panic(fmt.Sprintf("createPlan: the predicate of %s cannot be moved", idxPath.IndexInfo.Name))
+		}
+		bhs.BitmapQual = append(bhs.BitmapQual, local)
+	}
 	// M0142-0005e: same stamp-loss as the index arm — the funnel stamped the
 	// outermost emitted node (a leaf-local *Filter when the leaf carried
 	// quals), and the absorbableLeafCond unwrap leaves the bare heap scan

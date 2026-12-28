@@ -887,7 +887,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	cands []paramIndexClause, req RelSet,
 	relPages int64, relTuples, T, totalPages float64, maxEntries int,
 ) *Path {
-	if idx == nil || idx.HasPredicate {
+	if idx == nil {
 		return nil
 	}
 	var bound []paramIndexClause
@@ -913,6 +913,16 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	sel := joinSel * localSel
 	nameExprKeys(clauses, idx, rel.baseLeaf)
 	sel = clampSelectivity(sel)
+	var predicate Expr
+	if idx.HasPredicate {
+		pred, err := ResolveIndexPredicateOf(s.cat, idx, tbl)
+		if err != nil || pred == nil {
+			return nil
+		}
+		id, _, _ := scanLeafFor(rel.baseLeaf)
+		predicate = ofLeaf(pred, id)
+		sel, _, _ = partialIndexOnlyInputs(s.cat, rel, tbl, idx, clauses, sel, 0)
+	}
 	tuplesFetched := clampRowEst(sel * relTuples)
 	indexPages, indexTuples, treeHeight := estimateIndexGeometry(s.cat, idx, tbl, relTuples)
 	// The probe's path rows are its parameterised row count (ppi_rows) —
@@ -938,7 +948,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	child := &Path{
 		Kind: PathBitmapIndexScan, Rel: rel, Rows: tuplesFetched, Cost: idxCost, BitmapIndexAMTotal: amTotal,
 		BitmapSelectivity: sel, IndexInfo: of, IndexScanDir: NoMovementScanDirection,
-		IndexClauses: clauses, RequiredOuter: req,
+		IndexClauses: clauses, RequiredOuter: req, PartialPredicate: predicate,
 		ParallelSafe: rel.ParallelSafeForPath(),
 	}
 	return &Path{

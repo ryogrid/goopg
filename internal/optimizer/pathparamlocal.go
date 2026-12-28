@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -12,10 +13,10 @@ import (
 // leaf itself, and behind these the constant bounds of the leaf on the next column. It is
 // nil if no join clause takes part, or if the index has not all rows for the clauses.
 func paramIndexClauses(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, leaf Node, bound []paramIndexClause) []indexPathClause {
-	if idx == nil || idx.HasPredicate || !isBTreeIndex(idx) {
+	conjuncts := extractFilterConjuncts(leaf)
+	if idx == nil || !isBTreeIndex(idx) || !partialIndexProbeable(cat, tbl, idx, conjuncts, bound) {
 		return nil
 	}
-	conjuncts := extractFilterConjuncts(leaf)
 	var arrays saopLimit
 	out := indexPathClauses(idx, bound, func(pos int) *indexPathClause {
 		if eq := restrictionEqualityOn(cat, tbl, idx, pos, conjuncts); eq != nil {
@@ -38,10 +39,26 @@ func paramIndexClauses(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Ind
 		}
 		out = append(out, rng...)
 	}
-	if !indexUnboundKeysNotNull(tbl, idx, boundIndexColumns(out)) {
+	if n := boundIndexColumns(out); !indexUnboundKeysNotNull(tbl, idx, n) && !predicateExcludesNulls(cat, tbl, idx, n) {
 		return nil
 	}
 	return out
+}
+
+// partialIndexProbeable is partialIndexUsable for a scan with join clauses: these
+// prove that their columns are not NULL.
+func partialIndexProbeable(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr, bound []paramIndexClause) bool {
+	if !idx.HasPredicate {
+		return true
+	}
+	all := slices.Clone(conjuncts)
+	for _, c := range bound {
+		at := slices.IndexFunc(tbl.Columns, func(col catalog.Column) bool { return col.Name == c.innerCol })
+		if at >= 0 {
+			all = append(all, &IsNullExpr{Operand: &ColumnRef{Index: at, Name: c.innerCol, Type: tbl.Columns[at].Type}, Negated: true})
+		}
+	}
+	return partialIndexUsable(cat, tbl, idx, all)
 }
 
 // equalityClauses is the part of clauses that the keys of a probe bind: the
@@ -119,7 +136,7 @@ func boundProbeKeys(p *Path, what string, bind func(Expr) Expr) (keys []Expr, ta
 
 // clausesTakeAllQuals tells whether clauses leave nothing of the
 // leaf's conditions for a Filter.
-func clausesTakeAllQuals(clauses []indexPathClause, leaf Node) bool {
+func clausesTakeAllQuals(clauses []indexPathClause, conjuncts []Expr) bool {
 	taken := map[Expr]bool{}
 	for _, c := range clauses {
 		if c.local != nil {
@@ -129,7 +146,7 @@ func clausesTakeAllQuals(clauses []indexPathClause, leaf Node) bool {
 			taken[q.local] = true
 		}
 	}
-	for _, q := range extractFilterConjuncts(leaf) {
+	for _, q := range conjuncts {
 		if !taken[q] {
 			return false
 		}
