@@ -85,8 +85,6 @@ collation everywhere.
 - [ ] P18-234 Speed of local plans, found with S-9 (user instructions, 300000 orders; PostgreSQL with assertions): the scan below
   `ORDER BY ... LIMIT 5` of `SELECT *` decodes all columns of each row, PostgreSQL only up to the sort key (1555 against 600 million);
   `count(DISTINCT)` over a sort 4291 against 1134 million, most of it in the comparisons of the sort [PFDW-R16]
-- [ ] P14-102 A race of RENAME COLUMN: repaired in 05f7ed853 (branch pfdw22-misc), which goes in later [PFDW-R2]
-- P18-204 and P18-206 are older, too, but done on branch pfdw26-enumarray (da254e09a, 5b7a2197a)
 
 - [x] P18-236 (done) A recovery target in the WAL already in pg_wal was ignored by a standby and refused with recovery.signal. All forms, actions and
   timelines as in PostgreSQL; design 21. Tests: TestPort_WALStartTarget (goopg and PostgreSQL), TestRecoveryStopsRules. A difference stays: with
@@ -603,7 +601,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-101 (done) Part C of P18-79: ranges and multiranges, also built-in ones, are stored as PostgreSQL does, with the OID of the type and the bounds in stored form, in arrays, index entries, missing values and statistics too, so a renamed label of an enum reaches the ranges over it. Indexes compare with `range_cmp`. Bounds of composite, text and array types were compared as untyped texts. `min`/`max` and range bounds of a row type of a table compare by its columns. ANALYZE makes no most common values for ranges, as in PostgreSQL. A directory of an older version with columns of range types is refused at the start. Tests: scripts types/range_stored, range_changed, `TestPort_RangeStoredAsPostgres`, `internal/utils/adt/ranges`
 - [x] P18-103 (done) PL/pgSQL `EXECUTE` of a string with several statements ran only the first one and reported nothing: `EXECUTE 'create table a(i int); insert into a values (1)'` left the table empty. Test: script types/execute_several_statements. `RETURN QUERY EXECUTE` of several is refused (0A000), PostgreSQL returns the rows of all
 - [x] P18-104 (done) PL/pgSQL kept a text assigned to a variable of an array, json[b], uuid, inet, bytea, bit, time, geometric or text search type as it was written, instead of reading it with the input function. Test: script types/plpgsql_assign_input
-- [x] P17-213 (was a second P17-182, done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
+- [x] P17-254 (was a second P17-182, done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
   Now as in PostgreSQL (`patternsel_common`, `match_pattern_prefix`): estimates of the prefix and the rest, also without statistics,
   and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
   rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
@@ -646,8 +644,16 @@ data directories of older versions (P14-22 and the like come last).
   search_path; CREATE TABLE AS and CREATE VIEW give their columns no collation; `ON CONFLICT (a COLLATE ...)` ignores it; DROP COLLATION
   does not see what uses it; EXPLAIN shows no schema; errors in CHECK and GENERATED of CREATE TABLE have no position
 - [x] P17-219 (closed 2026-12-28: the cases below give the answers of PostgreSQL) Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
-  function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
-  the lock manager, as in PostgreSQL
+- [x] P17-217 (done, test: script types/mutable_after_planning) A call of an overloaded function in the body of an SQL function was refused in
+  an index, a partition key or a generated column if one overload is not immutable; casts and operators were never asked, so an index on
+  `(a::date)`, `(c::text)` or `(d > c)` of a date and a timestamptz was made. Now the planned expression decides. Left: `d = ANY (ARRAY[c])`
+  of a date and a timestamptz is taken
+- [ ] P17-255 The CONTEXT of PL/pgSQL names the function as the search path of the moment of the error wants it (`public.f(integer)`); PostgreSQL keeps the name from the first use in the session
+- [x] P17-256 (done, test: script tables/partial_index_joins) A partial index gave no parameterized path to a join: `a JOIN u ON a.k = u.k WHERE
+  a.v = 5` with an index a(k, id) WHERE v = 5 was a hash join. Index, index-only and bitmap scans of the inner side take it now, if the
+  conditions of the table prove the predicate, or the join clause proves `k IS NOT NULL`. The number of its entries is a whole number, so
+  that numIndexPages is not one too high. Left: an ordered scan for a merge join (`WHERE k IS NOT NULL` proven by the join clause), a skip
+  scan, and join clauses with `<` as index conditions (also of a full index).
 - [x] P18-131 (done, test: script types/collate_clause) `ORDER BY 1 COLLATE "C"` sorted by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
 - [ ] P18-132 [recorded: ledger M0095-0004m4] The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
   operating system (`en_US.utf8`) do not exist
@@ -665,8 +671,21 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-134 (done) `cannot use subquery in DEFAULT expression` had 42P17 (0A000); CREATE DOMAIN did not know `CONSTRAINT name DEFAULT`, UNIQUE,
   PRIMARY KEY and REFERENCES, which DefineDomain refuses by name; CREATE TABLE took a clause after `CONSTRAINT name` that is no
   constraint (COLLATE, STORAGE, DEFERRABLE). Test: script types/domain_clauses
-- [ ] P18-138 [recorded: ledger M0149-0001h1a81a] pg_get_viewdef gives a view with joins, set operations or window functions as it was written, not as PostgreSQL prints it;
-  DEFAULT takes any expression, in PostgreSQL only a b_expr (`DEFAULT 1 IN (...)` is a syntax error there); `CONSTRAINT c NOT DEFERRABLE` is taken
+- [x] P18-138 (done) pg_get_viewdef gave a view with joins, set operations, subqueries, WITH, aggregates or window functions as it was written.
+  The query is now analyzed as far as ruleutils.c needs it (viewdef_query.go) and printed as there: names of relations and columns as
+  set_deparse_for_query makes them, USING and its merged columns after renames, casts, SQL syntax of functions, both pretty forms. `x NOT BETWEEN a
+  AND b` is `x < a OR x > b` now, as transformAExprBetween makes it. Tests: scripts types/view_text, _after_changes, _joins, _values (198 views).
+  The views of the regression tests create_view, rules, with, window, groupingsets, union, aggregates, rangefuncs, select_views, matview,
+  updatable_views, join, subselect and tablesample are printed alike, except where P17-257 to P17-259 matter.
+- [ ] P17-257 A view over two relations of the same name in two schemas (`FROM s.t WHERE EXISTS (SELECT 1 FROM t WHERE s.t.a = t.a)`) keeps the names as
+  they were written: storeNames cannot give both a stored name, because the columns would lose the schema. It is looked up with the
+  search path of the reader, does not follow RENAME, and pg_get_viewdef gives the text as written.
+- [ ] P17-258 FROM takes no function in SQL syntax: `FROM current_date`, `FROM COALESCE(1, 2) c`, `FROM CAST(1 AS int) x`, `COLLATION FOR (...)`
+  (func_expr_windowless); 42601.
+- [ ] P17-259 Accepted by goopg and refused by PostgreSQL: CREATE OR REPLACE VIEW that changes the collation of a column; security_barrier=100 and
+  unknown options of CREATE VIEW; `CREATE VIEW s.v` over a temporary table with a permanent schema s; ALTER TABLE DROP COLUMN of a row type that a
+  view reads from a function; DEFAULT with an a_expr (`DEFAULT 1 IN (...)`, only b_expr there); `CONSTRAINT c NOT DEFERRABLE`. Names longer
+  than 63 bytes are not cut, and "will be a temporary view" is not told.
 - [x] P18-130 (done) `lower`, `upper`, `initcap`, ILIKE, `~` and the regexp functions ignored the collation of their arguments (COLLATE, the
   column's, `C` of the catalogs): `lower('É' COLLATE "C")` was `é`. `initcap` began words at spaces only and joined them with one space.
   Test: script types/collation_ctype. (An unknown collation name: P18-136.)
@@ -678,8 +697,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-137 (done) Whether a function may be in an index, a partition key or a generated column was asked of all functions with its name in
   any schema: an immutable one was refused because of its namesake. In a database other than the default one no function was found, so
   volatile ones were accepted. An SQL function that is not inlined (it has a FROM) counted by its body; now its own marker decides, as
-  does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
-  refused if one of the overloads is not immutable
+  does IMMUTABLE. Test: script types/function_mutability
 - [x] P18-136 (done) Two explicit collations that meet, as in `a COLLATE "C" || b COLLATE "x"`, in a function, an aggregate, CASE, ARRAY or a list, were no
   error; an unknown name after COLLATE was none either. Test: script types/collate_clause
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
@@ -739,10 +757,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-107 (done) Rows were lost without an error by a condition on the merged column of USING or NATURAL JOIN, written without a qualifier, when one side of the outer join is a subquery, VALUES, a WITH query or a function: `select k, id, w from a full join (select * from b) b using (k) where k > 1`. The reduction of outer joins knows the columns of tables only, so it took the column for that of the one table that has it and made FULL a LEFT join. A merged column belongs to neither side now. Test: scripts merged_columns (tables and foreign tables).
 - [x] P17-108 (done) Joins with semijoins that the search could not plan. The value that an IN body gives (`min`, `?column?`) was narrowed away when a join above the semijoin compares it ("join clause references binding column N"). A semijoin is made unique by one member of each equivalence class, and one clause of a class is checked also beside outer joins, as in PostgreSQL. A condition that reads no relation, in an inner join below an outer join, no longer ends the search. Tests: scripts sublink_value_above_joins, semijoin_unique_keys, gate_below_outer_join.
 - [x] P17-111 (done) Partitions and members of a UNION ALL on the inner side of a nested loop are read by index-only scans, and Memoize counts the distinct values over the whole parent. A correlated EXISTS is planned for its first row (`make_subplan`: just like a LIMIT 1), its conditions reach the relations of the body, and EXPLAIN names the outer side of a loop also when it is a partitioned table. Test: script partition_probes.
-- [x] P17-211 (was a second P17-180, done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
+- [x] P17-260 (was a second P17-180, done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
   subquery again for each outer row. The rows are kept in a Materialize or a hash table, and the plan has its cost (`build_subplan`,
   `cost_subplan`). Left: `EXPLAIN ANALYZE` counts one loop of the Materialize, since the values are read from it once if they fit
-- [x] P17-212 (was a second P17-181, done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
+- [x] P17-261 (was a second P17-181, done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
   could name a column. Repeated labels of an enum are left to the change of the enum code (branch pfdw13-types)
 - [x] P17-118 (done) A partitioned table was only read in parallel by one worker with an approximate cost, and never joined in parallel. Its scan has partial paths now (Parallel Append, or Append with `enable_parallel_append` off, a setting that was ignored), with the costs of `cost_append`; a member with a cheaper serial path is run whole by one participant. Members with dropped, reordered or additional columns as well. Test: scripts parallel_append, parallel_append_layouts (tables), schema q of the random queries.
 - [x] P17-117 (done) ANALYZE put values wider than 1024 bytes into the most common values and the histogram, and chose the most common values with the number of distinct values of the sample instead of the estimate for the table. Test: script analyze_wide_values (tables).
@@ -980,12 +998,14 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-232 (done by P17-139) `vacuum_cost_delay` and `autovacuum_vacuum_cost_delay` had no effect as settings: they were kept as text with their unit, which the executor could not read. Test misc/real_unit_test.go
 - [ ] P17-233 `VACUUM VERBOSE` prints none of PostgreSQL's INFO messages
 - [ ] P17-234 `SET seed = 0.5` is `unrecognized configuration parameter`, PostgreSQL has the setting (the rest of this entry, the reading of integer settings, was done by P17-139). With it: random(), setseed() and random_normal() share one generator of the process; PostgreSQL has one for each session (pg_prng), and the same numbers after the same setseed(); setseed(2) is accepted; the bounds of random(min, max) give 22003 for 22023
-- [ ] P17-201 [recorded: ledger PFDW-R2] CREATE INDEX, REINDEX, ANALYZE, VACUUM and CLUSTER run functions with the search path of the session; PostgreSQL restricts it (RestrictSearchPath), so that a function that names a type of `public` without the schema fails
-- [ ] P17-202 [recorded: ledger PFDW-R3] An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
 - [ ] P17-205 [recorded: ledger PFDW-R2] `exclude using btree (f(a) with =)`, an expression in an exclusion constraint, is a syntax error
 - [ ] P17-206 [recorded: ledger PFDW-R2] Catalogs: pg_index.indcollation is 0 for a column without a COLLATE clause, and indclass for an expression key; pg_statistic_ext.stxkeys is empty; `to_json(indkey)` gives a string instead of an array
 - [ ] P17-225 [recorded: ledger PFDW-R7] Data race: VACUUM and ANALYZE, also those of autovacuum, replace `catalog.Table.Stats` under the catalog's lock (UpdateRelStats, SetTableStats, SetRelAllVisible), the planner of another session reads the field without it. The pointer is replaced as a whole, so that no value is torn, but one plan can be made of old and new numbers; PostgreSQL changes a relcache entry only where a session accepts invalidations. About 150 uses and 28 copies of the table: a statement needs its own view of the statistics.
   `go build -race`, autovacuum_naptime 1 s, 6 sessions with EXPLAIN of 7 joins, 2 with UPDATE, 90 s: 154 reports. The first: write catalog.(*InMemory).UpdateRelStats catalog.go:14530 < vacuumOp.vacuumRelation vacuum_relation.go:160 < AutovacuumWorker.vacuum; previous read optimizer.columnStatsByName pathparamindex.go:1228 < examineJoinVar joinselectivity.go:245 < hashKeyBucketsOf < addPathsForJointype
+- [x] P17-201 (done, test: script types/restricted_search_path) CREATE INDEX, REINDEX, ANALYZE, VACUUM, CLUSTER and the filling of a materialized view ran functions with the search path of the session; it is `pg_catalog, pg_temp` now, while the names in the expressions and the query themselves are the stored ones. Recorded only: PostgreSQL runs this work as the owner of the table too (SECURITY_RESTRICTED_OPERATION), and `restrict_nonsystem_relation_kind = 'view'` has no effect
+- [x] P17-202 (done, test: script tables/index_only_expression) An index-only scan was not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`), nor did it have the order of the expression.
+  As in check_index_only, the columns that the statement reads must be other keys of the index: the value of the expression itself is not taken from it. EXPLAIN VERBOSE shows the schema of a Bitmap Heap Scan's table
+- [ ] P17-262 An index on an expression with an array as value (`((a || 1))`, `((a[1:1]))`) is not used: such keys have no tuple format (pgIndexKeyTypeOID), and newExprKeyView needs one. An index on an array column is used, but has no entries for NULL
 - [ ] P17-226 [recorded: ledger PFDW-R7] Data race: a reload of the configuration writes `Variable.Value`, a string of two words, while other goroutines read it without a lock: a reader can get the address of one value with the length of the other
   Same run: write misc.(*Registry).ApplyReloadEntries guc.go:817 < Server.reloadConfig < pg_reload_conf(); previous read autovacuum.(*Launcher).setting launcher.go:171 < napTime < sleepTime
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
@@ -1083,18 +1103,17 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-14 (closed 2026-12-28: the cases below give the answers of PostgreSQL) Text search stage A: catalog, regconfig, default configuration
 - [x] P15-15 (closed 2026-12-28: the cases below give the answers of PostgreSQL) Stage B: types, parser, simple dictionary, functions, `@@`
 - [x] P15-16 (closed 2026-12-28: the cases below give the answers of PostgreSQL) Stage C: generated stemmers, stop words
-- [ ] P14-102 RENAME COLUMN (and perhaps other ALTER TABLE) changes the live column before other sessions are shut out: with `begin; alter table t rename m to m2; rollback;` in a loop, a concurrent `update t set m = 'b' where k = 1` fails now and then with `column "m" of relation "t" does not exist`; the race detector shows ddl_rename_column.go writing columns that a planner reads
 - [ ] P18-204 A field of a composite that a SETOF function returns has no length: `create function f() returns setof t …; select (f()).v from t` describes `v varchar(3)` as `character varying` (\gdesc, CREATE TABLE AS); PostgreSQL's FieldSelect has the type modifier of the attribute. Values are not affected.
 - [ ] P18-205 `CURRENT_TIMESTAMP(9)` (and the other SQL value functions with a precision above 6) reduces the precision to 6 without the warning `TIMESTAMP(9) WITH TIME ZONE precision reduced to maximum allowed, 6` (anytimestamp_typmod_check).
 - [ ] P18-206 An array of constants of an enum is not folded into one constant: `m in ('a','b')` and `m = any(array['a','b']::mood[])` are shown as `ARRAY['a'::mood, 'b'::mood]` instead of `'{a,b}'::mood[]`, and an index on `m` is used for them by an Index Scan only, never by a Bitmap Index Scan. The rows are right.
 - [x] P18-204 (done) A field of a composite value (`(c).v` of a column, of the row of a table and of a function's result) had no length or precision: \gdesc, CREATE TABLE AS and views had `character varying` for `varchar(3)`. Test types/composite_field_typmod
 - [ ] P18-205 A precision above 6 for time, timetz, timestamp, timestamptz and interval is kept: `create table w (a timestamp(9))` shows `timestamp(9)`, PostgreSQL stores 6 and warns `TIMESTAMP(9) precision reduced to maximum allowed, 6`, also for a cast, a parameter, a PL/pgSQL variable and `CURRENT_TIMESTAMP(9)`. A view shows `"current_timestamp"(6)` for CURRENT_TIMESTAMP(6). `timestamp(-1)` is accepted. The filter in internal/testport/framework/regress.go that drops the warning can go with it. The values are rounded to 6 digits already.
 - [x] P18-206 (done) An array of constants of a user's type was not one constant: shown as `ARRAY['a'::mood, 'b'::mood]`, `m = any('{a,b}')` without the type and in the output as `'{a,b}'::text`; an index served `m in (...)` only by an Index Scan and `m = any('{a,b}')` not at all. Test types/constant_arrays_of_types
-- [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
-- [ ] P14-19 View and expression deparser over the query tree (§14)
-- [ ] P15-14 Text search stage A: catalog, regconfig, default configuration
-- [ ] P15-15 Stage B: types, parser, simple dictionary, functions, `@@`
-- [ ] P15-16 Stage C: generated stemmers, stop words
+- [x] P14-102 (done, test optimizer/plan_unsettled_test.go) A statement failed now and then with `column "m" of relation "t" does not exist` while another
+  transaction altered the table and rolled back. The changes of an open transaction are hidden from other sessions since P14-83, but a statement
+  that had looked the table up just before the change read it in the middle. Such a plan is made again (`untilSettled`); a plan that did not fail
+  was made again before (`LockPlan`). Checked with ALTER TABLE RENAME COLUMN, ADD, DROP, ALTER TYPE, RENAME, SET SCHEMA, DROP TABLE, ALTER VIEW and
+  ALTER FUNCTION in a loop. Left: the planner still reads such a definition without a lock (the race detector reports it).
 - [x] P15-60 (done) An integer, smallint or decimal column times an interval was refused; IN lists of all types print as one array constant
 - [x] P15-61 (closed 2026-12-28: the cases below give the answers of PostgreSQL) `t IN (constants, expression)` prints as one list; PostgreSQL makes an array of the constants and ORs of the rest. The number of `number * interval` lacks its cast `::double precision`. The error of `text * interval` over a VALUES list has another text
 - [ ] G-W5 [recorded: ledger PFDW-R3] Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists

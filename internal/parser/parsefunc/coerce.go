@@ -604,3 +604,31 @@ var immutableIO = map[uint32]bool{
 // ImmutableIO reports whether a cast through the text of this type may be computed
 // while planning.
 func ImmutableIO(oid uint32) bool { return immutableIO[oid] }
+
+// stableInput lists the built-in types that are no arrays with a stable input function.
+// Their output functions are stable too, but for xml, time and timetz.
+var stableInput = map[uint32]bool{
+	24: true, 142: true, 790: true, 1033: true, 1082: true, 1083: true, 1114: true, 1184: true, 1186: true, 1266: true, 2202: true,
+	2203: true, 2204: true, 2205: true, 2206: true, 3734: true, 3769: true, 3904: true, 3906: true, 3908: true, 3910: true, 3912: true,
+	3926: true, 4089: true, 4096: true, 4191: true, 4451: true, 4532: true, 4533: true, 4534: true, 4535: true, 4536: true,
+}
+
+// IOVolatility is the volatility of a cast through text (CoerceViaIO) as
+// contain_mutable_functions sees it, or 0 if a type has functions of its own.
+func (c *Catalog) IOVolatility(from, to uint32) byte {
+	volatile := byte('i')
+	for _, oid := range []uint32{from, to} {
+		t := c.Type(oid)
+		switch {
+		case t == nil:
+			return 0
+		case t.Subscript == 'a', strings.IndexByte("ermc", t.TypType) >= 0:
+			volatile = 's' // array_in, enum_in and the like
+		case oid >= FirstGenbkiObjectID:
+			return 0
+		case stableInput[oid] && (oid == to || oid != 142 && oid != 1083 && oid != 1266):
+			volatile = 's'
+		}
+	}
+	return volatile
+}

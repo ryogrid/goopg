@@ -66,7 +66,50 @@ func (e *PlanError) Error() string {
 // suppresses runtime evaluation errors (e.g. division by zero) from constant
 // folding. Used by CREATE MATERIALIZED VIEW WITH NO DATA where the query is
 // planned only for schema inference and will never be executed.
-func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (_ Node, err error) {
+func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (node Node, err error) {
+	untilSettled(cat, func() error {
+		node, err = planSchemaOnly(s, cat)
+		return err
+	})
+	return node, err
+}
+
+// untilSettled repeats a plan that failed while another transaction changed a
+// definition: the plan may have read it before and in the middle of the change.
+// PostgreSQL has locked the relation when it reads the definition, goopg locks it
+// afterwards (executor.LockPlan).
+func untilSettled(cat catalog.Catalog, plan func() error) {
+	var im *catalog.InMemory
+	if planStateOf(cat) == nil { // the outermost plan of the statement
+		im = inMemoryUnder(cat)
+	}
+	if im == nil {
+		plan()
+		return
+	}
+	for {
+		before := im.Redefinitions()
+		if plan() == nil || im.Redefinitions() == before {
+			return
+		}
+	}
+}
+
+func inMemoryUnder(cat catalog.Catalog) *catalog.InMemory {
+	for cat != nil {
+		if im, ok := cat.(*catalog.InMemory); ok {
+			return im
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil
+		}
+		cat = u.Unwrap()
+	}
+	return nil
+}
+
+func planSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (_ Node, err error) {
 	defer planPanicAsError(&err)
 	// P0-E8: one planState per top-level statement (planstate.go).
 	cat = withPlanState(cat)
@@ -229,7 +272,15 @@ func PlanWithCost(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSetti
 // subquery or view RTE leaves no node in a plan whose Subquery Scan was
 // pulled up or stripped, yet PG still qualifies upper-node columns
 // (`useprefix = es->rtable_size > 1`) for it. M0148-0001e.
-func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (_ Node, _ int, err error) {
+func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (node Node, relations int, err error) {
+	untilSettled(cat, func() error {
+		node, relations, err = planUnsettled(stmt, cat, plannerSet)
+		return err
+	})
+	return node, relations, err
+}
+
+func planUnsettled(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (_ Node, _ int, err error) {
 	defer planPanicAsError(&err)
 	switch stmt.(type) {
 	case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt, *parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt:

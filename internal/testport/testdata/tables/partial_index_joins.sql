@@ -1,0 +1,34 @@
+-- Joins that read their inner side by a partial index whose predicate the conditions prove.
+set max_parallel_workers_per_gather = 0;
+create table a (id int, k int, v int, w text); insert into a select i, i % 2000, i % 10, 'x' || i from generate_series(1, 40000) i;
+create table u (k int, n text); insert into u select i * 37, 'u' || i from generate_series(1, 30) i;
+create index a_part on a (k, id) where v = 5; create index a_nn on a (k) where k is not null and v = 7;
+vacuum analyze a; vacuum analyze u;
+explain (costs off) select a.id, u.n from a join u on a.k = u.k where a.v = 5;
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 5;
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 5 and a.id > 100;
+explain (costs off) select a.id, u.n, a.w from a left join u on a.k = u.k where a.v = 5;
+explain (costs off) select u.n, a.w from u left join a on a.k = u.k and a.v = 5;
+explain (costs off) select u.n, a.w from u left join a on a.k = u.k and a.v = 5 and a.w > 'x3';
+explain (costs off) select u.n from u where exists (select 1 from a where a.k = u.k and a.v = 5);
+explain (costs off) select u.n from u where not exists (select 1 from a where a.k = u.k and a.v = 5);
+explain (costs off) select a.id, u.n from a join u on a.k = u.k where a.v = 4;
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 5 for update of a;
+explain (costs off) update a set w = 'y' from u where a.k = u.k and a.v = 5;
+select count(*), sum(a.id), max(w) from a join u on a.k = u.k where a.v = 5;
+select count(*), sum(a.id) from a join u on a.k = u.k where a.v = 5;
+select count(*), sum(a.id), count(a.w) from u left join a on a.k = u.k and a.v = 5 and a.w > 'x3';
+set enable_indexscan = off; set enable_indexonlyscan = off; set enable_hashjoin = off; set enable_mergejoin = off;
+select count(*), sum(a.id), max(w) from a join u on a.k = u.k where a.v = 5 and a.w > 'x2';
+set work_mem = '64kB';
+select count(*), sum(a.id), max(w) from a join u on a.k = u.k where a.v = 5;
+reset all;
+set max_parallel_workers_per_gather = 0;
+-- The join proves k is not null.
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 7;
+select count(*), sum(a.id) from a join u on a.k = u.k where a.v = 7;
+create table b (id int, v int);
+insert into b select i, i % 3 from generate_series(1, 20000) i;
+create index b_part on b (id) where v = 1;
+vacuum analyze b;
+explain select id from b where v = 1;

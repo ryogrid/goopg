@@ -1,0 +1,195 @@
+-- Joins that read their inner side by a partial index whose predicate the conditions prove.
+set max_parallel_workers_per_gather = 0;
+SET
+create table a (id int, k int, v int, w text); insert into a select i, i % 2000, i % 10, 'x' || i from generate_series(1, 40000) i;
+CREATE TABLE
+INSERT 0 40000
+create table u (k int, n text); insert into u select i * 37, 'u' || i from generate_series(1, 30) i;
+CREATE TABLE
+INSERT 0 30
+create index a_part on a (k, id) where v = 5; create index a_nn on a (k) where k is not null and v = 7;
+CREATE INDEX
+CREATE INDEX
+vacuum analyze a; vacuum analyze u;
+VACUUM
+VACUUM
+explain (costs off) select a.id, u.n from a join u on a.k = u.k where a.v = 5;
+               QUERY PLAN                
+-----------------------------------------
+ Nested Loop
+   ->  Seq Scan on u
+   ->  Index Only Scan using a_part on a
+         Index Cond: (k = u.k)
+(4 rows)
+
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 5;
+             QUERY PLAN             
+------------------------------------
+ Nested Loop
+   ->  Seq Scan on u
+   ->  Index Scan using a_part on a
+         Index Cond: (k = u.k)
+(4 rows)
+
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 5 and a.id > 100;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on u
+   ->  Index Scan using a_part on a
+         Index Cond: ((k = u.k) AND (id > 100))
+(4 rows)
+
+explain (costs off) select a.id, u.n, a.w from a left join u on a.k = u.k where a.v = 5;
+               QUERY PLAN                
+-----------------------------------------
+ Hash Left Join
+   Hash Cond: (a.k = u.k)
+   ->  Bitmap Heap Scan on a
+         Recheck Cond: (v = 5)
+         ->  Bitmap Index Scan on a_part
+   ->  Hash
+         ->  Seq Scan on u
+(7 rows)
+
+explain (costs off) select u.n, a.w from u left join a on a.k = u.k and a.v = 5;
+             QUERY PLAN             
+------------------------------------
+ Nested Loop Left Join
+   ->  Seq Scan on u
+   ->  Index Scan using a_part on a
+         Index Cond: (k = u.k)
+(4 rows)
+
+explain (costs off) select u.n, a.w from u left join a on a.k = u.k and a.v = 5 and a.w > 'x3';
+             QUERY PLAN             
+------------------------------------
+ Nested Loop Left Join
+   ->  Seq Scan on u
+   ->  Index Scan using a_part on a
+         Index Cond: (k = u.k)
+         Filter: (w > 'x3'::text)
+(5 rows)
+
+explain (costs off) select u.n from u where exists (select 1 from a where a.k = u.k and a.v = 5);
+               QUERY PLAN                
+-----------------------------------------
+ Nested Loop Semi Join
+   ->  Seq Scan on u
+   ->  Index Only Scan using a_part on a
+         Index Cond: (k = u.k)
+(4 rows)
+
+explain (costs off) select u.n from u where not exists (select 1 from a where a.k = u.k and a.v = 5);
+               QUERY PLAN                
+-----------------------------------------
+ Nested Loop Anti Join
+   ->  Seq Scan on u
+   ->  Index Only Scan using a_part on a
+         Index Cond: (k = u.k)
+(4 rows)
+
+explain (costs off) select a.id, u.n from a join u on a.k = u.k where a.v = 4;
+        QUERY PLAN         
+---------------------------
+ Hash Join
+   Hash Cond: (a.k = u.k)
+   ->  Seq Scan on a
+         Filter: (v = 4)
+   ->  Hash
+         ->  Seq Scan on u
+(6 rows)
+
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 5 for update of a;
+                QUERY PLAN                
+------------------------------------------
+ LockRows
+   ->  Nested Loop
+         ->  Seq Scan on u
+         ->  Index Scan using a_part on a
+               Index Cond: (k = u.k)
+               Filter: (v = 5)
+(6 rows)
+
+explain (costs off) update a set w = 'y' from u where a.k = u.k and a.v = 5;
+                QUERY PLAN                
+------------------------------------------
+ Update on a
+   ->  Nested Loop
+         ->  Seq Scan on u
+         ->  Index Scan using a_part on a
+               Index Cond: (k = u.k)
+               Filter: (v = 5)
+(6 rows)
+
+select count(*), sum(a.id), max(w) from a join u on a.k = u.k where a.v = 5;
+ count |   sum   | max  
+-------+---------+------
+    60 | 1173300 | x925
+(1 row)
+
+select count(*), sum(a.id) from a join u on a.k = u.k where a.v = 5;
+ count |   sum   
+-------+---------
+    60 | 1173300
+(1 row)
+
+select count(*), sum(a.id), count(a.w) from u left join a on a.k = u.k and a.v = 5 and a.w > 'x3';
+ count |  sum   | count 
+-------+--------+-------
+    53 | 578800 |    26
+(1 row)
+
+set enable_indexscan = off; set enable_indexonlyscan = off; set enable_hashjoin = off; set enable_mergejoin = off;
+SET
+SET
+SET
+SET
+select count(*), sum(a.id), max(w) from a join u on a.k = u.k where a.v = 5 and a.w > 'x2';
+ count |  sum   | max  
+-------+--------+------
+    44 | 954790 | x925
+(1 row)
+
+set work_mem = '64kB';
+SET
+select count(*), sum(a.id), max(w) from a join u on a.k = u.k where a.v = 5;
+ count |   sum   | max  
+-------+---------+------
+    60 | 1173300 | x925
+(1 row)
+
+reset all;
+RESET
+set max_parallel_workers_per_gather = 0;
+SET
+-- The join proves k is not null.
+explain (costs off) select a.id, u.n, a.w from a join u on a.k = u.k where a.v = 7;
+            QUERY PLAN            
+----------------------------------
+ Nested Loop
+   ->  Seq Scan on u
+   ->  Index Scan using a_nn on a
+         Index Cond: (k = u.k)
+(4 rows)
+
+select count(*), sum(a.id) from a join u on a.k = u.k where a.v = 7;
+ count |   sum   
+-------+---------
+    60 | 1164420
+(1 row)
+
+create table b (id int, v int);
+CREATE TABLE
+insert into b select i, i % 3 from generate_series(1, 20000) i;
+INSERT 0 20000
+create index b_part on b (id) where v = 1;
+CREATE INDEX
+vacuum analyze b;
+VACUUM
+explain select id from b where v = 1;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Index Only Scan using b_part on b  (cost=0.28..184.29 rows=6667 width=4)
+(1 row)
+

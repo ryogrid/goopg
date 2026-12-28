@@ -442,8 +442,10 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	// Filter over its covered schema (M0146-0019a).
 	var ioCovered []catalog.Column
 	indexOnly, unread := false, false
-	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rel.baseLeaf) && !hasExprKeyColumn(idx) {
-		if needed := s.neededColumnsOfRel(rel, tbl); needed != nil {
+	conjuncts := extractFilterConjuncts(rel.baseLeaf)
+	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
+	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rest) {
+		if needed := s.neededColumnsForIndex(cat, rel, tbl, idx, conjuncts); needed != nil {
 			ioCovered, indexOnly = indexCoversColumns(idx, needed)
 			unread = len(needed) == 0
 		}
@@ -451,6 +453,10 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	allVisFrac := 0.0
 	if indexOnly {
 		allVisFrac = relAllVisibleFraction(cat, tbl, relPages)
+	}
+	qualOps := s.paramQualOps(rel, req, clauses) - indexClausesEvalOps(clauses)
+	if idx.HasPredicate {
+		sel, qualOps, _ = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qualOps)
 	}
 	cost := costIndexScan(s.cp, indexScanInputs{
 		indexOnly:       indexOnly,
@@ -469,7 +475,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		correlation:             indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
 		totalTablePages: totalPages,
 		loopCount:       s.loopCountForKeys(rel, req, paramOuterKeys(bound)),
-		numQualOps:    max(0, s.paramQualOps(rel, req, clauses)-indexClausesEvalOps(clauses)),
+		numQualOps:    max(0, qualOps),
 		numIndexQuals: indexQualCount(clauses),
 		numSAScans:    descents,
 	})
@@ -510,6 +516,14 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		// (addOneIndexOnlyPath): the probe emits only the covered columns.
 		path.IndexOnly = true
 		path.IndexOnlyCovered, path.IndexOnlyUnread = ioCovered, unread
+		for _, c := range conjuncts { // the probe has no place for a Filter
+			if !slices.Contains(rest, c) {
+				if path.IndexOnlyImplied == nil {
+					path.IndexOnlyImplied = map[Expr]bool{}
+				}
+				path.IndexOnlyImplied[c] = true
+			}
+		}
 		path.NCols = len(ioCovered)
 		path.AvgVarBytes = coveredAvgVarBytes(tbl, ioCovered)
 		path.OutputWidth = indexOnlyOutputWidth(ioCovered)

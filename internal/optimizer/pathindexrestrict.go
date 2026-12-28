@@ -94,23 +94,30 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 func (s *searchCtx) addRestrictionPathsOf(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
 	conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
 	if v := newExprKeyView(cat, tbl, idx, rel.baseLeaf, conjuncts); v != nil {
-		ordered := colExprs
-		if colExprs != nil {
-			ordered = maps.Clone(colExprs)
-			if r, ok := s.baseRelIndex2(rel.Relids); ok && rel.memberKeys == nil {
-				for i := range idx.Columns {
-					if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, s.queryPathkeys, s.relInfos[r].sourceIdx); ok {
-						ordered[v.index.Columns[i]] = e
-					}
-				}
-			}
-			addConstEquated(ordered, v.conjuncts)
-		}
+		ordered := s.exprViewOrdering(cat, rel, tbl, idx, v, colExprs)
 		if s.addOneRestrictionIndexPath(cat, rel, v.table, v.index, v, v.conjuncts, ordered, relPages, relTuples, totalPages) {
 			return true
 		}
 	}
 	return s.addOneRestrictionIndexPath(cat, rel, tbl, idx, nil, conjuncts, colExprs, relPages, relTuples, totalPages)
+}
+
+// exprViewOrdering is colExprs with the expression keys that v names.
+func (s *searchCtx) exprViewOrdering(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, v *exprKeyView,
+	colExprs map[string]Expr) map[string]Expr {
+	if colExprs == nil {
+		return nil
+	}
+	ordered := maps.Clone(colExprs)
+	if r, ok := s.baseRelIndex2(rel.Relids); ok && rel.memberKeys == nil {
+		for i := range idx.Columns {
+			if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, s.queryPathkeys, s.relInfos[r].sourceIdx); ok {
+				ordered[v.index.Columns[i]] = e
+			}
+		}
+	}
+	addConstEquated(ordered, v.conjuncts)
+	return ordered
 }
 
 // restrictionEqualityPrefix binds `idx`'s gapless leading prefix to the local
@@ -931,7 +938,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	// addIndexOnlyPaths will build that index-only path with these same
 	// clauses, a plain twin here would tie it on cost and — filed first —
 	// win add_path's tie, electing the heap-fetching shape PG never builds.
-	if s.restrictionPathIsIndexOnly(cat, rel, tbl, idx, conjuncts) {
+	if s.restrictionPathIsIndexOnly(cat, rel, tbl, idx, view, conjuncts) {
 		return false
 	}
 	// The byte-key btree stores NO entry whose key has a NULL column

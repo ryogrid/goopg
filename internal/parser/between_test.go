@@ -38,13 +38,12 @@ func TestParseNotBetweenDesugar(t *testing.T) {
 		t.Fatal(err)
 	}
 	sel := stmts[0].(*SelectStmt)
-	notOp, ok := sel.Where.(*UnaryOp)
-	if !ok || notOp.Op != OpNot {
-		t.Fatalf("WHERE root=%T(%v), want UnaryOp{NOT}", sel.Where, sel.Where)
+	or, ok := sel.Where.(*BinaryOp)
+	if !ok || or.Op != OpOr {
+		t.Fatalf("WHERE root=%T(%v), want BinaryOp{OR}", sel.Where, sel.Where)
 	}
-	andOp, ok := notOp.Operand.(*BinaryOp)
-	if !ok || andOp.Op != OpAnd {
-		t.Errorf("NOT.Operand=%T(%v), want BinaryOp{AND}", notOp.Operand, notOp.Operand)
+	if or.Left.(*BinaryOp).Op != OpLt || or.Right.(*BinaryOp).Op != OpGt {
+		t.Errorf("want x < 1 OR x > 10, got %v OR %v", or.Left, or.Right)
 	}
 }
 
@@ -104,20 +103,22 @@ func TestParseBetweenSymmetricDesugar(t *testing.T) {
 	}
 }
 
-// TestParseNotBetweenSymmetricDesugar pins the negated form: the whole
-// SYMMETRIC OR-of-two-orderings expansion is wrapped in a single NOT.
+// TestParseNotBetweenSymmetricDesugar pins the negated form: x is
+// outside of both orderings.
 func TestParseNotBetweenSymmetricDesugar(t *testing.T) {
 	stmts, err := Parse("SELECT * FROM t WHERE x NOT BETWEEN SYMMETRIC 10 AND 1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sel := stmts[0].(*SelectStmt)
-	notOp, ok := sel.Where.(*UnaryOp)
-	if !ok || notOp.Op != OpNot {
-		t.Fatalf("WHERE root=%T(%v), want UnaryOp{NOT}", sel.Where, sel.Where)
+	and, ok := sel.Where.(*BinaryOp)
+	if !ok || and.Op != OpAnd {
+		t.Fatalf("WHERE root=%T(%v), want BinaryOp{AND}", sel.Where, sel.Where)
 	}
-	if orOp, ok := notOp.Operand.(*BinaryOp); !ok || orOp.Op != OpOr {
-		t.Errorf("NOT.Operand=%T(%v), want BinaryOp{OR}", notOp.Operand, notOp.Operand)
+	for _, side := range []Expr{and.Left, and.Right} {
+		if or, ok := side.(*BinaryOp); !ok || or.Op != OpOr {
+			t.Errorf("operand=%T(%v), want BinaryOp{OR}", side, side)
+		}
 	}
 }
 

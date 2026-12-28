@@ -1,0 +1,222 @@
+-- pg_get_viewdef of ROW values, variadic calls and unnamed subqueries
+\set ECHO errors
+CREATE TABLE
+CREATE TYPE
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE SCHEMA
+CREATE VIEW
+CREATE TABLE
+ALTER TABLE
+CREATE VIEW
+ALTER TABLE
+ALTER TABLE
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ERROR:  column reference "a" is ambiguous
+LINE 1: ... (select * from t2), t2 as unnamed_subquery where a = 1 for ...
+                                                             ^
+STATEMENT:  create view va as select * from (select * from t2), t2 as unnamed_subquery where a = 1 for update of unnamed_subquery;
+CREATE TABLE
+CREATE TABLE
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+Output format is unaligned.
+
+== v1
+ SELECT a,
+    ( SELECT concat('b: ', t2.b) AS concat) AS d
+   FROM t2;
+--
+ SELECT a,
+    ( SELECT concat('b: ', t2.b) AS concat) AS d
+   FROM t2;
+== v2
+ SELECT concat('b: ', b) AS d,
+    concat(a, NULL::unknown, b) AS concat
+   FROM t2;
+--
+ SELECT concat('b: ', b) AS d,
+    concat(a, NULL::unknown, b) AS concat
+   FROM t2;
+== v3
+ SELECT ROW(i.*::t2)::nc AS "row"
+   FROM t2 i;
+--
+ SELECT ROW(i.*::t2)::nc AS "row"
+   FROM t2 i;
+== v4
+ SELECT a,
+    b,
+    c,
+    ordinality
+   FROM ROWS FROM(unnest(ARRAY[1, 2]), unnest(ARRAY['a'::text]), generate_series(1, 2)) WITH ORDINALITY z(a, b, c, ordinality);
+--
+ SELECT a,
+    b,
+    c,
+    ordinality
+   FROM ROWS FROM(unnest(ARRAY[1, 2]), unnest(ARRAY['a'::text]), generate_series(1, 2)) WITH ORDINALITY z(a, b, c, ordinality);
+== v5
+ SELECT a
+   FROM t2
+  WHERE (EXISTS ( SELECT 1
+           FROM t2 x
+          WHERE (t2.a = x.a)));
+--
+ SELECT a
+   FROM t2
+  WHERE (EXISTS ( SELECT 1
+           FROM t2 x
+          WHERE t2.a = x.a));
+== v6
+ SELECT a
+   FROM s.t2;
+--
+ SELECT a
+   FROM s.t2;
+== v7
+ SELECT t2_1.a,
+    t2.b
+   FROM t2,
+    s.t2 t2_1
+  WHERE (t2.a = t2_1.a);
+--
+ SELECT t2_1.a,
+    t2.b
+   FROM t2,
+    s.t2 t2_1
+  WHERE t2.a = t2_1.a;
+== v8
+ SELECT unnamed_subquery.a,
+    unnamed_subquery_1.b,
+    unnamed_subquery_2.column1
+   FROM ( SELECT 1 AS a) unnamed_subquery,
+    ( SELECT 2 AS b) unnamed_subquery_1,
+    ( VALUES (3), (4)) unnamed_subquery_2;
+--
+ SELECT unnamed_subquery.a,
+    unnamed_subquery_1.b,
+    unnamed_subquery_2.column1
+   FROM ( SELECT 1 AS a) unnamed_subquery,
+    ( SELECT 2 AS b) unnamed_subquery_1,
+    ( VALUES (3), (4)) unnamed_subquery_2;
+== v9
+ SELECT a
+   FROM ( SELECT t2.a
+           FROM t2
+        UNION
+         SELECT 4) unnamed_subquery;
+--
+ SELECT a
+   FROM ( SELECT t2.a
+           FROM t2
+        UNION
+         SELECT 4) unnamed_subquery;
+== vb
+ SELECT y1 AS x1,
+    f2,
+    f3
+   FROM s.tt1
+  WHERE (EXISTS ( SELECT 1
+           FROM tt1 tt1_1
+          WHERE (tt1.y1 = tt1_1.f1)));
+--
+ SELECT y1 AS x1,
+    f2,
+    f3
+   FROM s.tt1
+  WHERE (EXISTS ( SELECT 1
+           FROM tt1 tt1_1
+          WHERE tt1.y1 = tt1_1.f1));
+== vc
+ SELECT f1,
+    f2,
+    f3
+   FROM tt1
+  WHERE (EXISTS ( SELECT 1
+           FROM s.tt1 tt1_1
+          WHERE (tt1_1.y1 = tt1.f1)));
+--
+ SELECT f1,
+    f2,
+    f3
+   FROM tt1
+  WHERE (EXISTS ( SELECT 1
+           FROM s.tt1 tt1_1
+          WHERE tt1_1.y1 = tt1.f1));
+== vd
+ SELECT f1,
+    f2,
+    f3
+   FROM tt1 a1
+  WHERE (EXISTS ( SELECT 1
+           FROM s.tt1
+          WHERE (tt1.y1 = a1.f1)));
+--
+ SELECT f1,
+    f2,
+    f3
+   FROM tt1 a1
+  WHERE (EXISTS ( SELECT 1
+           FROM s.tt1
+          WHERE tt1.y1 = a1.f1));
+== ve
+ SELECT y1,
+    f2,
+    f3
+   FROM s.tt1
+  WHERE (EXISTS ( SELECT 1
+           FROM tt1 tt1_1
+          WHERE (tt1.y1 = tt1_1.f1)));
+--
+ SELECT y1,
+    f2,
+    f3
+   FROM s.tt1
+  WHERE (EXISTS ( SELECT 1
+           FROM tt1 tt1_1
+          WHERE tt1.y1 = tt1_1.f1));
+== vf
+ SELECT tt1.y1,
+    tt1.f2,
+    tt1.f3
+   FROM s.tt1,
+    tt1 tt1_1
+  WHERE (tt1.y1 = tt1_1.f1);
+--
+ SELECT tt1.y1,
+    tt1.f2,
+    tt1.f3
+   FROM s.tt1,
+    tt1 tt1_1
+  WHERE tt1.y1 = tt1_1.f1;
+== vg
+ SELECT a.f1,
+    a.f2,
+    a.f3,
+    tt1.f2 AS q
+   FROM s.tt1,
+    tt1 a
+  WHERE (tt1.y1 = a.f1);
+--
+ SELECT a.f1,
+    a.f2,
+    a.f3,
+    tt1.f2 AS q
+   FROM s.tt1,
+    tt1 a
+  WHERE tt1.y1 = a.f1;

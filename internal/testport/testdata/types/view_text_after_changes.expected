@@ -1,0 +1,1024 @@
+-- pg_get_viewdef after its relations and columns have changed
+\set ECHO errors
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TYPE
+CREATE TABLE
+CREATE DOMAIN
+CREATE TABLE
+CREATE TYPE
+CREATE TABLE
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE AGGREGATE
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ERROR:  column "c4" has pseudo-type record
+STATEMENT:  create view e01 (c1, c2, c3, c4, c5, c6) as select (rs[1]).f, (r).g, r is null, row(i, 2), (i, 3) = (4, 5), (i, 3) < (4, 5) from k;
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+Output format is unaligned.
+
+== a01
+ SELECT ms(a) AS c1,
+    ms(DISTINCT a) AS c2,
+    count(t.*) AS c3,
+    count(t.*) AS c4
+   FROM t;
+--
+ SELECT ms(a) AS c1,
+    ms(DISTINCT a) AS c2,
+    count(t.*) AS c3,
+    count(t.*) AS c4
+   FROM t;
+== a02
+ SELECT max(a) FILTER (WHERE (bb IS NOT NULL)) OVER (PARTITION BY c) AS max
+   FROM t;
+--
+ SELECT max(a) FILTER (WHERE bb IS NOT NULL) OVER (PARTITION BY c) AS max
+   FROM t;
+== a03
+ SELECT ((sum(a) * 2) + count(*)) AS "?column?",
+    (avg(c))::integer AS avg,
+    round(avg(a), 2) AS round
+   FROM t;
+--
+ SELECT sum(a) * 2 + count(*) AS "?column?",
+    avg(c)::integer AS avg,
+    round(avg(a), 2) AS round
+   FROM t;
+== a04
+ SELECT a,
+    bb AS b,
+    count(*) AS count
+   FROM t
+  GROUP BY a, bb
+ HAVING ((a > 1) AND (max(c) IS NULL));
+--
+ SELECT a,
+    bb AS b,
+    count(*) AS count
+   FROM t
+  GROUP BY a, bb
+ HAVING a > 1 AND max(c) IS NULL;
+== a05
+ SELECT percentile_disc((ARRAY[0.1, 0.9])::double precision[]) WITHIN GROUP (ORDER BY a) AS percentile_disc
+   FROM t;
+--
+ SELECT percentile_disc(ARRAY[0.1, 0.9]::double precision[]) WITHIN GROUP (ORDER BY a) AS percentile_disc
+   FROM t;
+== a06
+ SELECT rank('x'::text) WITHIN GROUP (ORDER BY bb) AS rank
+   FROM t;
+--
+ SELECT rank('x'::text) WITHIN GROUP (ORDER BY bb) AS rank
+   FROM t;
+== a07
+ SELECT string_agg(bb, ','::text ORDER BY (bb COLLATE "C") DESC) AS string_agg,
+    array_agg(DISTINCT a ORDER BY a) AS array_agg
+   FROM t;
+--
+ SELECT string_agg(bb, ','::text ORDER BY (bb COLLATE "C") DESC) AS string_agg,
+    array_agg(DISTINCT a ORDER BY a) AS array_agg
+   FROM t;
+== a08
+ SELECT json_agg(t.*) AS json_agg,
+    jsonb_object_agg(a, bb) AS jsonb_object_agg
+   FROM t;
+--
+ SELECT json_agg(t.*) AS json_agg,
+    jsonb_object_agg(a, bb) AS jsonb_object_agg
+   FROM t;
+== a09
+ SELECT (a % 2) AS g,
+    sum(a) AS sum
+   FROM t
+  GROUP BY (a % 2);
+--
+ SELECT a % 2 AS g,
+    sum(a) AS sum
+   FROM t
+  GROUP BY (a % 2);
+== a10
+ SELECT count(a) AS count
+   FROM t
+  GROUP BY a, bb
+  ORDER BY a;
+--
+ SELECT count(a) AS count
+   FROM t
+  GROUP BY a, bb
+  ORDER BY a;
+== c01
+ WITH RECURSIVE q(n, p) AS (
+         SELECT 1 AS "?column?",
+            'a'::text AS "?column?"
+        UNION ALL
+         SELECT (q_1.n + 1),
+            (q_1.p || 'x'::text)
+           FROM q q_1
+          WHERE (q_1.n < 5)
+        ), z AS (
+         SELECT max(q_1.n) AS m
+           FROM q q_1
+        )
+ SELECT q.n,
+    z.m
+   FROM q,
+    z;
+--
+ WITH RECURSIVE q(n, p) AS (
+         SELECT 1 AS "?column?",
+            'a'::text AS "?column?"
+        UNION ALL
+         SELECT q_1.n + 1,
+            q_1.p || 'x'::text
+           FROM q q_1
+          WHERE q_1.n < 5
+        ), z AS (
+         SELECT max(q_1.n) AS m
+           FROM q q_1
+        )
+ SELECT q.n,
+    z.m
+   FROM q,
+    z;
+== c02
+ WITH a AS (
+         SELECT 1 AS x
+        ), b AS (
+         SELECT (a_1.x + 1) AS y
+           FROM a a_1
+        )
+ SELECT a.x,
+    b.y
+   FROM a,
+    b
+  WHERE (a.x < b.y);
+--
+ WITH a AS (
+         SELECT 1 AS x
+        ), b AS (
+         SELECT a_1.x + 1 AS y
+           FROM a a_1
+        )
+ SELECT a.x,
+    b.y
+   FROM a,
+    b
+  WHERE a.x < b.y;
+== e02
+ SELECT v AS c1,
+    ((v)::integer + 1) AS c2,
+    (v)::text AS c3,
+    ((n)::text || 'x'::text) AS c4,
+    ((ch)::text || 'x'::text) AS c5,
+    bi AS c6,
+    (j -> 'a'::text) AS c7,
+    (j ->> 'a'::text) AS c8,
+    (j #> '{a,b}'::text[]) AS c9,
+    (j @> '{"a": 1}'::jsonb) AS c10
+   FROM dt;
+--
+ SELECT v AS c1,
+    v::integer + 1 AS c2,
+    v::text AS c3,
+    n::text || 'x'::text AS c4,
+    ch::text || 'x'::text AS c5,
+    bi AS c6,
+    j -> 'a'::text AS c7,
+    j ->> 'a'::text AS c8,
+    j #> '{a,b}'::text[] AS c9,
+    j @> '{"a": 1}'::jsonb AS c10
+   FROM dt;
+== e03
+ SELECT ft(t.*) AS c1,
+    va(VARIADIC ARRAY[1, 2]) AS c2,
+    va(VARIADIC ARRAY[1, 2]) AS c3,
+    va(VARIADIC e) AS c4
+   FROM t;
+--
+ SELECT ft(t.*) AS c1,
+    va(VARIADIC ARRAY[1, 2]) AS c2,
+    va(VARIADIC ARRAY[1, 2]) AS c3,
+    va(VARIADIC e) AS c4
+   FROM t;
+== e04
+ SELECT e AS c1,
+    (e = 'p'::en) AS c2,
+    (e)::text AS c3
+   FROM et;
+--
+ SELECT e AS c1,
+    e = 'p'::en AS c2,
+    e::text AS c3
+   FROM et;
+== e05
+ SELECT
+        CASE a
+            WHEN 1 THEN 'x'::text
+            WHEN 2 THEN NULL::text
+            ELSE bb
+        END AS c1,
+    NULLIF(a, 1) AS c2,
+    GREATEST((a)::numeric, 2.5) AS c3,
+    ((a >= 1) AND (a <= 2)) AS c4,
+    ((a < 1) OR (a > 2)) AS c5,
+    (a IS DISTINCT FROM 1) AS c6
+   FROM t;
+--
+ SELECT
+        CASE a
+            WHEN 1 THEN 'x'::text
+            WHEN 2 THEN NULL::text
+            ELSE bb
+        END AS c1,
+    NULLIF(a, 1) AS c2,
+    GREATEST(a::numeric, 2.5) AS c3,
+    a >= 1 AND a <= 2 AS c4,
+    a < 1 OR a > 2 AS c5,
+    a IS DISTINCT FROM 1 AS c6
+   FROM t;
+== e06
+ SELECT (ts AT TIME ZONE 'UTC'::text) AS c1,
+    (ts)::date AS c2,
+    date_trunc('day'::text, ts) AS c3,
+    (ts + '1 day'::interval) AS c4,
+    (now() - ts) AS c5,
+    '1 day'::interval day AS c6,
+    '2020-01-01 00:00:00'::timestamp without time zone AS c7
+   FROM t;
+--
+ SELECT (ts AT TIME ZONE 'UTC'::text) AS c1,
+    ts::date AS c2,
+    date_trunc('day'::text, ts) AS c3,
+    ts + '1 day'::interval AS c4,
+    now() - ts AS c5,
+    '1 day'::interval day AS c6,
+    '2020-01-01 00:00:00'::timestamp without time zone AS c7
+   FROM t;
+== e07
+ SELECT (- a) AS c1,
+    '-1'::integer AS c2,
+    (+ a) AS c3,
+    (NOT (a = 1)) AS c4,
+    (a)::numeric(10,2) AS c5,
+    1.0 AS c6,
+    '10000000000'::numeric AS c7,
+    'x'::character varying(3) AS c8,
+    (bb)::character(5) AS c9,
+    true AS c10,
+    NULL::integer AS int4
+   FROM t;
+--
+ SELECT - a AS c1,
+    '-1'::integer AS c2,
+    + a AS c3,
+    NOT a = 1 AS c4,
+    a::numeric(10,2) AS c5,
+    1.0 AS c6,
+    '10000000000'::numeric AS c7,
+    'x'::character varying(3) AS c8,
+    bb::character(5) AS c9,
+    true AS c10,
+    NULL::integer AS int4
+   FROM t;
+== e08
+ SELECT (a = ANY (ARRAY[1, 2])) AS c1,
+    ((a = 1) OR (a = (bb)::integer)) AS c2,
+    (a <> ALL (ARRAY[1, 2])) AS c3,
+    (a = 1) AS c4,
+    (bb = ANY (ARRAY['x'::text, 'y'::text])) AS c5
+   FROM t;
+--
+ SELECT a = ANY (ARRAY[1, 2]) AS c1,
+    a = 1 OR a = bb::integer AS c2,
+    a <> ALL (ARRAY[1, 2]) AS c3,
+    a = 1 AS c4,
+    bb = ANY (ARRAY['x'::text, 'y'::text]) AS c5
+   FROM t;
+== e09
+ SELECT ARRAY[(1)::bigint, (2)::bigint] AS c1,
+    '{1,2}'::integer[] AS c2,
+    ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS c3,
+    ARRAY[]::text[] AS c4,
+    (e || 3) AS c5,
+    cardinality(e) AS c6
+   FROM t;
+--
+ SELECT ARRAY[1::bigint, 2::bigint] AS c1,
+    '{1,2}'::integer[] AS c2,
+    ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS c3,
+    ARRAY[]::text[] AS c4,
+    e || 3 AS c5,
+    cardinality(e) AS c6
+   FROM t;
+== e10
+ SELECT (bb ~ 'x'::text) AS c1,
+    (bb !~~ 'x'::text) AS c2,
+    (bb ~~* 'y'::text) AS c3,
+    (bb ~~ like_escape('x'::text, '!'::text)) AS c4,
+    (bb ~ similar_to_escape('a%'::text)) AS c5,
+    (bb !~ similar_to_escape('z'::text)) AS c6,
+    (((bb IS NULL) AND ((a = 1) OR (a = 2))) OR (bb IS NOT NULL)) AS c7,
+    (a IS NOT NULL) AS c8
+   FROM t;
+--
+ SELECT bb ~ 'x'::text AS c1,
+    bb !~~ 'x'::text AS c2,
+    bb ~~* 'y'::text AS c3,
+    bb ~~ like_escape('x'::text, '!'::text) AS c4,
+    bb ~ similar_to_escape('a%'::text) AS c5,
+    bb !~ similar_to_escape('z'::text) AS c6,
+    bb IS NULL AND (a = 1 OR a = 2) OR bb IS NOT NULL AS c7,
+    a IS NOT NULL AS c8
+   FROM t;
+== e11
+ SELECT (bb COLLATE "C") AS b
+   FROM t
+  ORDER BY (bb COLLATE "POSIX");
+--
+ SELECT bb COLLATE "C" AS b
+   FROM t
+  ORDER BY (bb COLLATE "POSIX");
+== e12
+ SELECT POSITION(('x'::text) IN (bb)) AS c1,
+    OVERLAY(bb PLACING 'x'::text FROM 1 FOR 2) AS c2,
+    "left"(bb, 1) AS c3,
+    (bb IS NORMALIZED) AS c4,
+    ((a)::boolean IS TRUE) AS c5,
+    ((a = 1) IS NOT UNKNOWN) AS c6
+   FROM t;
+--
+ SELECT POSITION(('x'::text) IN (bb)) AS c1,
+    OVERLAY(bb PLACING 'x'::text FROM 1 FOR 2) AS c2,
+    "left"(bb, 1) AS c3,
+    (bb IS NORMALIZED) AS c4,
+    a::boolean IS TRUE AS c5,
+    (a = 1) IS NOT UNKNOWN AS c6
+   FROM t;
+== e13
+ SELECT xmin,
+    ctid
+   FROM t;
+--
+ SELECT xmin,
+    ctid
+   FROM t;
+== e14
+ SELECT i,
+    r,
+    rs,
+    (f1(1)).f AS f,
+    (f1(1)).g AS g
+   FROM k;
+--
+ SELECT i,
+    r,
+    rs,
+    (f1(1)).f AS f,
+    (f1(1)).g AS g
+   FROM k;
+== e15
+ SELECT f,
+    g
+   FROM f1(3) x(f, g)
+  WHERE (f > 1);
+--
+ SELECT f,
+    g
+   FROM f1(3) x(f, g)
+  WHERE f > 1;
+== e16
+ SELECT a
+   FROM t
+  WHERE ((bb = 'it''s'::text) OR (bb = 'a\b'::text));
+--
+ SELECT a
+   FROM t
+  WHERE bb = 'it''s'::text OR bb = 'a\b'::text;
+== e17
+ SELECT a AS one,
+    bb AS two,
+    c AS three
+   FROM t;
+--
+ SELECT a AS one,
+    bb AS two,
+    c AS three
+   FROM t;
+== e18
+ SELECT a AS "Select",
+    bb AS "from"
+   FROM t "Q";
+--
+ SELECT a AS "Select",
+    bb AS "from"
+   FROM t "Q";
+== e19
+ SELECT t1.a AS c1,
+    t1.bb AS c2,
+    t1.c AS c3,
+    t1.d AS c4,
+    t1.ts AS c5,
+    t1.e AS c6,
+    t.a AS c7,
+    t.bb AS c8,
+    t.c AS c9,
+    t.d AS c10,
+    t.ts AS c11,
+    t.e AS c12
+   FROM t t1,
+    t
+  WHERE (t1.a = t.a);
+--
+ SELECT t1.a AS c1,
+    t1.bb AS c2,
+    t1.c AS c3,
+    t1.d AS c4,
+    t1.ts AS c5,
+    t1.e AS c6,
+    t.a AS c7,
+    t.bb AS c8,
+    t.c AS c9,
+    t.d AS c10,
+    t.ts AS c11,
+    t.e AS c12
+   FROM t t1,
+    t
+  WHERE t1.a = t.a;
+== e20
+ SELECT x.*::t AS x
+   FROM t x;
+--
+ SELECT x.*::t AS x
+   FROM t x;
+== f01
+ SELECT n
+   FROM generate_series(1, 3) g(n)
+  WHERE (n > 1);
+--
+ SELECT n
+   FROM generate_series(1, 3) g(n)
+  WHERE n > 1;
+== f02
+ SELECT g
+   FROM generate_series(( SELECT 1), 3) g(g);
+--
+ SELECT g
+   FROM generate_series(( SELECT 1), 3) g(g);
+== f03
+ SELECT m
+   FROM regexp_matches('a'::text, 'b'::text) m(m);
+--
+ SELECT m
+   FROM regexp_matches('a'::text, 'b'::text) m(m);
+== f04
+ SELECT u.k
+   FROM t,
+    LATERAL unnest(t.e) WITH ORDINALITY u(k, o);
+--
+ SELECT u.k
+   FROM t,
+    LATERAL unnest(t.e) WITH ORDINALITY u(k, o);
+== f05
+ SELECT jsonb_each.key AS c1,
+    jsonb_each.value AS c2,
+    q.value AS c3
+   FROM jsonb_each('{"a": 1}'::jsonb) jsonb_each(key, value),
+    jsonb_array_elements_text('[1]'::jsonb) q(value);
+--
+ SELECT jsonb_each.key AS c1,
+    jsonb_each.value AS c2,
+    q.value AS c3
+   FROM jsonb_each('{"a": 1}'::jsonb) jsonb_each(key, value),
+    jsonb_array_elements_text('[1]'::jsonb) q(value);
+== f07
+ SELECT generate_series(1, 3) AS generate_series,
+    a
+   FROM t;
+--
+ SELECT generate_series(1, 3) AS generate_series,
+    a
+   FROM t;
+== f09
+ SELECT a,
+    b,
+    unnest
+   FROM ROWS FROM(jsonb_to_record('{}'::jsonb) AS (a integer, b text), unnest(ARRAY[1])) z(a, b, unnest);
+--
+ SELECT a,
+    b,
+    unnest
+   FROM ROWS FROM(jsonb_to_record('{}'::jsonb) AS (a integer, b text), unnest(ARRAY[1])) z(a, b, unnest);
+== f10
+ SELECT (oid)::regclass AS oid,
+    relname
+   FROM pg_class
+  WHERE ((relkind = 'r'::"char") AND (oid > (16000)::oid));
+--
+ SELECT oid::regclass AS oid,
+    relname
+   FROM pg_class
+  WHERE relkind = 'r'::"char" AND oid > 16000::oid;
+== j01
+ SELECT t.a
+   FROM ((t
+     JOIN u ON ((t.a = u.a)))
+     JOIN w_new ON (((w_new.y = t.a) AND (w_new.z = (u.y)::text))));
+--
+ SELECT t.a
+   FROM t
+     JOIN u ON t.a = u.a
+     JOIN w_new ON w_new.y = t.a AND w_new.z = u.y::text;
+== j02
+ SELECT jj.a1,
+    jj.a2,
+    jj.a3,
+    jj.a4,
+    jj.a5,
+    jj.a6,
+    jj.a7,
+    jj.a8,
+    jj.a9
+   FROM (t
+     LEFT JOIN u ON ((t.a = u.a_new))) jj(a1, a2, a3, a4, a5, a6, a7, a8, a9, z);
+--
+ SELECT jj.a1,
+    jj.a2,
+    jj.a3,
+    jj.a4,
+    jj.a5,
+    jj.a6,
+    jj.a7,
+    jj.a8,
+    jj.a9
+   FROM (t
+     LEFT JOIN u ON t.a = u.a_new) jj(a1, a2, a3, a4, a5, a6, a7, a8, a9, z);
+== j03
+ SELECT jj.a
+   FROM ((t
+     JOIN u USING (a)) jj
+     JOIN w_new ON ((w_new.y = jj.a)));
+--
+ SELECT jj.a
+   FROM (t
+     JOIN u USING (a)) jj
+     JOIN w_new ON w_new.y = jj.a;
+== j04
+ SELECT a,
+    s.x
+   FROM (t
+     FULL JOIN ( SELECT u.a,
+            u.a_new AS x
+           FROM u) s USING (a));
+--
+ SELECT a,
+    s.x
+   FROM t
+     FULL JOIN ( SELECT u.a,
+            u.a_new AS x
+           FROM u) s USING (a);
+== j05
+ SELECT t.a
+   FROM (t
+     LEFT JOIN (u
+     CROSS JOIN w_new) ON (((u.a = t.a) AND (w_new.y = 3))));
+--
+ SELECT t.a
+   FROM t
+     LEFT JOIN (u
+     CROSS JOIN w_new) ON u.a = t.a AND w_new.y = 3;
+== j06
+ SELECT t1.a,
+    t2.b
+   FROM ((t t1(a, b, c, d, ts, e)
+     JOIN t t2(a, b, c, d, ts, e) USING (a, b))
+     JOIN t t3 USING (a));
+--
+ SELECT t1.a,
+    t2.b
+   FROM t t1(a, b, c, d, ts, e)
+     JOIN t t2(a, b, c, d, ts, e) USING (a, b)
+     JOIN t t3 USING (a);
+== j07
+ SELECT 1 AS "?column?"
+   FROM ((t
+     LEFT JOIN u USING (a))
+     RIGHT JOIN w_new w_new(a, z) USING (a));
+--
+ SELECT 1 AS "?column?"
+   FROM t
+     LEFT JOIN u USING (a)
+     RIGHT JOIN w_new w_new(a, z) USING (a);
+== j08
+ SELECT t.a
+   FROM (t
+     JOIN u ON (true));
+--
+ SELECT t.a
+   FROM t
+     JOIN u ON true;
+== j09
+ SELECT x.a
+   FROM (t x
+     LEFT JOIN LATERAL ( SELECT max(u.a_new) AS m
+           FROM u
+          WHERE (u.a = x.a)) z ON ((z.m > 1)));
+--
+ SELECT x.a
+   FROM t x
+     LEFT JOIN LATERAL ( SELECT max(u.a_new) AS m
+           FROM u
+          WHERE u.a = x.a) z ON z.m > 1;
+== j10
+ SELECT t.a
+   FROM (t
+     JOIN u USING (a))
+  WHERE ((t.a > 1) AND (u.a < 5))
+  ORDER BY t.a;
+--
+ SELECT t.a
+   FROM t
+     JOIN u USING (a)
+  WHERE t.a > 1 AND u.a < 5
+  ORDER BY t.a;
+== j11
+ SELECT a
+   FROM (t
+     FULL JOIN u USING (a))
+  WHERE (t.a > 1)
+  ORDER BY a;
+--
+ SELECT a
+   FROM t
+     FULL JOIN u USING (a)
+  WHERE t.a > 1
+  ORDER BY a;
+== l01
+ SELECT a
+   FROM t
+  WHERE (a IN ( SELECT u.a
+           FROM u
+          WHERE (u.a_new IN ( SELECT w_new.y AS a
+                   FROM w_new
+                  WHERE (w_new.y = t.a)))));
+--
+ SELECT a
+   FROM t
+  WHERE (a IN ( SELECT u.a
+           FROM u
+          WHERE (u.a_new IN ( SELECT w_new.y AS a
+                   FROM w_new
+                  WHERE w_new.y = t.a))));
+== l02
+ SELECT (( SELECT count(*) AS count
+           FROM u
+          WHERE (u.a = t.a)) + 1) AS p,
+    COALESCE(( SELECT max(u.a_new) AS max
+           FROM u), 0) AS "coalesce"
+   FROM t
+  ORDER BY ( SELECT 1);
+--
+ SELECT (( SELECT count(*) AS count
+           FROM u
+          WHERE u.a = t.a)) + 1 AS p,
+    COALESCE(( SELECT max(u.a_new) AS max
+           FROM u), 0) AS "coalesce"
+   FROM t
+  ORDER BY (( SELECT 1));
+== l03
+ SELECT a
+   FROM t
+  WHERE (NOT ((a, a) IN ( SELECT u.a,
+            u.a_new AS x
+           FROM u)));
+--
+ SELECT a
+   FROM t
+  WHERE NOT ((a, a) IN ( SELECT u.a,
+            u.a_new AS x
+           FROM u));
+== l04
+ SELECT a
+   FROM t
+  WHERE ((bb IN ( SELECT u.y
+           FROM u)) OR (bb ~~ ANY (ARRAY['x'::text, 'y'::text])));
+--
+ SELECT a
+   FROM t
+  WHERE (bb IN ( SELECT u.y
+           FROM u)) OR (bb ~~ ANY (ARRAY['x'::text, 'y'::text]));
+== l05
+ SELECT a
+   FROM t
+  GROUP BY a
+ HAVING (count(*) > ( SELECT count(*) AS count
+           FROM u));
+--
+ SELECT a
+   FROM t
+  GROUP BY a
+ HAVING count(*) > (( SELECT count(*) AS count
+           FROM u));
+== l06
+ SELECT (EXISTS ( SELECT 1
+           FROM u)) AS e,
+    (NOT (EXISTS ( SELECT 1
+           FROM u))) AS ne;
+--
+ SELECT (EXISTS ( SELECT 1
+           FROM u)) AS e,
+    NOT (EXISTS ( SELECT 1
+           FROM u)) AS ne;
+== o01
+ SELECT ntile(4) OVER (ORDER BY a) AS ntile,
+    first_value(bb) OVER (PARTITION BY a, bb ORDER BY c, d DESC ROWS UNBOUNDED PRECEDING) AS first_value
+   FROM t;
+--
+ SELECT ntile(4) OVER (ORDER BY a) AS ntile,
+    first_value(bb) OVER (PARTITION BY a, bb ORDER BY c, d DESC ROWS UNBOUNDED PRECEDING) AS first_value
+   FROM t;
+== o02
+ SELECT sum(a) OVER w1 AS c1,
+    sum(a) OVER w2 AS c2
+   FROM t
+  WINDOW w1 AS (ORDER BY a), w2 AS (w1 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW);
+--
+ SELECT sum(a) OVER w1 AS c1,
+    sum(a) OVER w2 AS c2
+   FROM t
+  WINDOW w1 AS (ORDER BY a), w2 AS (w1 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW);
+== o03
+ SELECT sum(c) OVER (ORDER BY c RANGE BETWEEN 1.5 PRECEDING AND 10 FOLLOWING) AS sum
+   FROM t;
+--
+ SELECT sum(c) OVER (ORDER BY c RANGE BETWEEN 1.5 PRECEDING AND 10 FOLLOWING) AS sum
+   FROM t;
+== o04
+ SELECT sum(a) OVER (ORDER BY ts RANGE BETWEEN '01:00:00'::interval PRECEDING AND CURRENT ROW) AS sum
+   FROM t;
+--
+ SELECT sum(a) OVER (ORDER BY ts RANGE BETWEEN '01:00:00'::interval PRECEDING AND CURRENT ROW) AS sum
+   FROM t;
+== o05
+ SELECT dense_rank() OVER (PARTITION BY ( SELECT 1) ORDER BY (a + 1)) AS dense_rank
+   FROM t;
+--
+ SELECT dense_rank() OVER (PARTITION BY (( SELECT 1)) ORDER BY (a + 1)) AS dense_rank
+   FROM t;
+== s01
+ SELECT t.a,
+    count(*) AS count
+   FROM t
+  GROUP BY t.a
+UNION ALL
+ SELECT u.a_new AS a,
+    1 AS count
+   FROM u;
+--
+ SELECT t.a,
+    count(*) AS count
+   FROM t
+  GROUP BY t.a
+UNION ALL
+ SELECT u.a_new AS a,
+    1 AS count
+   FROM u;
+== s02
+ SELECT t.a
+   FROM t
+UNION
+ SELECT u.a_new AS a
+   FROM u
+  ORDER BY 1 DESC NULLS LAST
+ OFFSET 1
+ LIMIT 3;
+--
+ SELECT t.a
+   FROM t
+UNION
+ SELECT u.a_new AS a
+   FROM u
+  ORDER BY 1 DESC NULLS LAST
+ OFFSET 1
+ LIMIT 3;
+== s03
+(
+         SELECT 1 AS "?column?"
+        UNION
+         SELECT 2
+) UNION ALL (
+         SELECT 3
+        UNION
+         SELECT 4
+);
+--
+(
+         SELECT 1 AS "?column?"
+        UNION
+         SELECT 2
+) UNION ALL (
+         SELECT 3
+        UNION
+         SELECT 4
+);
+== s04
+ SELECT 1 AS "?column?"
+UNION (
+         SELECT 2
+        UNION
+         SELECT 3
+);
+--
+ SELECT 1 AS "?column?"
+UNION (
+         SELECT 2
+        UNION
+         SELECT 3
+);
+== s05
+ SELECT (t.a + 1) AS "?column?"
+   FROM t
+UNION
+ SELECT (u.a_new + 1)
+   FROM u;
+--
+ SELECT t.a + 1 AS "?column?"
+   FROM t
+UNION
+ SELECT u.a_new + 1
+   FROM u;
+== s06
+( WITH q AS (
+         SELECT 1 AS o
+        )
+ SELECT q.o
+   FROM q)
+UNION
+ SELECT 2 AS o;
+--
+( WITH q AS (
+         SELECT 1 AS o
+        )
+ SELECT q.o
+   FROM q)
+UNION
+ SELECT 2 AS o;
+== s07
+ SELECT NULL::date AS n
+UNION
+ SELECT t.d AS n
+   FROM t;
+--
+ SELECT NULL::date AS n
+UNION
+ SELECT t.d AS n
+   FROM t;
+== s08
+ SELECT 1 AS n
+UNION
+ SELECT t.a AS n
+   FROM t;
+--
+ SELECT 1 AS n
+UNION
+ SELECT t.a AS n
+   FROM t;
+== s09
+ SELECT a
+   FROM t
+  WHERE (a IN ( SELECT 1
+        UNION
+         SELECT 2));
+--
+ SELECT a
+   FROM t
+  WHERE (a IN ( SELECT 1
+        UNION
+         SELECT 2));
+== s10
+ SELECT t.a
+   FROM t
+EXCEPT ALL (
+         SELECT u.a_new AS a
+           FROM u
+        INTERSECT ALL
+         SELECT 1 AS a
+);
+--
+ SELECT t.a
+   FROM t
+EXCEPT ALL (
+         SELECT u.a_new AS a
+           FROM u
+        INTERSECT ALL
+         SELECT 1 AS a
+);
+== s11
+ SELECT t.a,
+    t.bb AS b,
+    t.c,
+    t.d,
+    t.ts,
+    t.e
+   FROM t
+UNION
+ SELECT t.a,
+    t.bb AS b,
+    t.c,
+    t.d,
+    t.ts,
+    t.e
+   FROM t;
+--
+ SELECT t.a,
+    t.bb AS b,
+    t.c,
+    t.d,
+    t.ts,
+    t.e
+   FROM t
+UNION
+ SELECT t.a,
+    t.bb AS b,
+    t.c,
+    t.d,
+    t.ts,
+    t.e
+   FROM t;

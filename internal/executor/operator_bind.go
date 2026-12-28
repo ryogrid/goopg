@@ -498,13 +498,22 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 // bindPartitionKey binds the operators and names of the expressions in a key.
 func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, name string, cols []catalog.Column) error {
 	for i, e := range pb.KeyExprs {
+		if e == nil {
+			continue // a column
+		}
 		e, err := bindKeyOperators(ctx, e, name, cols, "a partition key", "functions in partition key expression must be marked IMMUTABLE")
 		if err != nil {
 			return withoutPosition(err)
 		}
-		if pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols)); exprHasNonImmutableFunction(pb.KeyExprs[i], ctx) {
-			return &ExecError{Code: "42P17", Message: "functions in partition key expression must be marked IMMUTABLE"}
+		tbl := &catalog.Table{Name: name, Columns: cols}
+		constant, err := checkPlanned(ctx, e, tbl, 0, "functions in partition key expression must be marked IMMUTABLE")
+		if err != nil {
+			return withoutPosition(err)
 		}
+		if constant || !anyColumnRef(reflect.ValueOf(e), func(*parser.ColumnRef) bool { return true }) {
+			return &ExecError{Code: "42P17", Message: "cannot use constant expression as partition key"}
+		}
+		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols))
 	}
 	return nil
 }
@@ -609,10 +618,7 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	if err != nil {
 		return withoutPosition(err)
 	}
-	if exprHasNonImmutableFunction(boundToTable(ctx, e, &catalog.Table{Columns: cols}), ctx) {
-		return &ExecError{Code: "42P17", Message: "generation expression is not immutable"}
-	}
-	return nil
+	return withoutPosition(checkMutable(ctx, e, &catalog.Table{Columns: cols}, 0, "generation expression is not immutable"))
 }
 
 // displayOperators prints the qualified operators of a stored expression as
