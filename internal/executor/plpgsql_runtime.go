@@ -3964,6 +3964,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
+		if x.Op == parser.OpConcat && frame.cat != nil {
+			e, err := optimizer.ResolveConcat(frame.cat, x.Pos(), left, right)
+			if e == nil && err == nil {
+				err = wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner knows the types of this operator"})
+			}
+			return e, planErrorAsExec(err)
+		}
 		return optimizer.NewArithmetic(x.Op, left, right), nil
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so

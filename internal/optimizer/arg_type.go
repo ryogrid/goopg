@@ -154,6 +154,9 @@ func (a argTyper) call(x *FuncCall) uint32 {
 	if x.ResultOID != 0 {
 		return x.ResultOID
 	}
+	if x.Variadic && x.Op == nil && x.ReturnType == "" {
+		return parsefunc.BuiltinResult(x.Name)
+	}
 	if x.Star || x.Variadic || x.Op != nil {
 		return 0
 	}

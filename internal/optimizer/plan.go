@@ -833,6 +833,7 @@ type BinaryOp struct {
 	// Collation is the input collation of a pattern match (inputCollation), "" for
 	// the default one.
 	Collation string
+	Concat    ConcatFunction // of a `||`
 	of        *patternQual // the match with a pattern that this follows from
 	// counted: the histogram of the column is not in the order of the operator.
 	counted bool

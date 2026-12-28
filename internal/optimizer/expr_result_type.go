@@ -228,6 +228,9 @@ func unaryOpResultType(x *UnaryOp) (catalog.Type, bool) {
 // (`int4 + int4` is annotated int8) rather than the width PG's parse analysis
 // assigns; the annotation is the fallback when no seeded operator matches.
 func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
+	if t, ok := x.concatType(); ok {
+		return t, true
+	}
 	lt, lok := ExprResultType(x.Left)
 	rt, rok := ExprResultType(x.Right)
 	if x.Op == parser.OpConcat && lok && rok {
@@ -273,6 +276,9 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	}
 	if x.ReturnType != "" {
 		return catalog.Type{Name: x.ReturnType}, true
+	}
+	if x.ResultType != "" {
+		return typeOfName(x.ResultType), true
 	}
 	// Functions whose result type pg_proc cannot key from the argument
 	// list (M0146-0074, for `||` resolution):
