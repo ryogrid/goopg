@@ -368,11 +368,11 @@ func assertOnlyPGSettingsAreActive(t *testing.T, conf string) {
 		}
 		active = append(active, trimmed)
 	}
-	want := []string{"lc_messages =", "lc_monetary =", "lc_numeric =", "lc_time =", "default_text_search_config =", "fsync ="}
+	want := []string{"lc_messages =", "lc_monetary =", "lc_numeric =", "lc_time =", "default_text_search_config =", "fsync =", "max_prepared_transactions ="}
 	if !slices.EqualFunc(active, want, strings.HasPrefix) {
 		t.Fatalf("goopg's postgresql.conf carries %d active line(s) %q; the forward cold start "+
 			"requires all of them to be real PG GUCs, and `goopg init --locale` should leave only "+
-			"the lc_* of initdb, default_text_search_config and the harness's `fsync = off`", len(active), active)
+			"the lc_* of initdb, default_text_search_config and the harness's fsync and max_prepared_transactions", len(active), active)
 	}
 }
 
