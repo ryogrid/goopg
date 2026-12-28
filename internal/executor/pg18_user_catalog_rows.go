@@ -1566,7 +1566,7 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		if isExpr {
 			keyType = exprKey.Type
 		}
-		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, keyType, opclassMethodOID)
+		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, keyType, opclassMethodOID, idx.Table.DBOid)
 		// An explicit `COLLATE` on the index column wins; otherwise the entry
 		// is the KEY COLUMN'S OWN collation, not InvalidOid. Upstream's
 		// ComputeIndexAttrs (src/backend/catalog/index.c) fills collationIds[]

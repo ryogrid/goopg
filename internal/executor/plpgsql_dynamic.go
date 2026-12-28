@@ -124,7 +124,7 @@ func (f *plpgsqlFrame) assignQueryRow(ctx *Context, targets []string, row Row, s
 // assignRow assigns the first row of a query to the targets of INTO or of a FOR loop:
 // a record, or variables that each take a column.
 func (f *plpgsqlFrame) assignRow(ctx *Context, targets []string, row Row, schema optimizer.Schema) error {
-	if mapped := f.triggerRowTargets(targets); slices.ContainsFunc(mapped, func(t string) bool { return strings.Contains(t, ".") }) {
+	if mapped := f.triggerRowTargets(targets); slices.ContainsFunc(mapped, func(t string) bool { return strings.Contains(t, ".") || f.isTriggerField(t) }) {
 		return f.assignTargets(ctx, mapped, row, schema)
 	}
 	old := f.valuesToRestore(ctx, targets)
@@ -136,7 +136,8 @@ func (f *plpgsqlFrame) assignRow(ctx *Context, targets []string, row Row, schema
 	return f.checkVariables(ctx, targets, old)
 }
 
-// assignTargets is assignRow for targets of which some are fields of records.
+// assignTargets is assignRow for targets of which some are fields of records. Each is
+// checked and stored before the next one (exec_move_row_from_fields).
 func (f *plpgsqlFrame) assignTargets(ctx *Context, targets []string, row Row, schema optimizer.Schema) error {
 	for i, t := range targets {
 		v, from := NullDatum, catalog.Type{}
@@ -146,6 +147,9 @@ func (f *plpgsqlFrame) assignTargets(ctx *Context, targets []string, row Row, sc
 		name, field, dotted := strings.Cut(t, ".")
 		if !dotted {
 			idx, ok := f.lookup(name)
+			if !ok && f.isTriggerField(name) {
+				return &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name[1:4], name[5:])}
+			}
 			if !ok {
 				return &ExecError{Code: "42601", Message: fmt.Sprintf("\"%s\" is not a known variable", name)}
 			}

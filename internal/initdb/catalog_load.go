@@ -311,6 +311,12 @@ func (l *catalogLoader) loadRelations() error {
 		return fmt.Errorf("goopg: pg_db_role_setting reload: %w", err)
 	}
 
+	// Before the indexes: the type of an index's expression, and with it whether its
+	// operator class is the default one, comes from functions, casts and operators.
+	if err := l.loadFunctionsAndOperators(); err != nil {
+		return err
+	}
+
 	// M0113 / B5 Slice A: recover user indexes from the pg_index heap (2610) +
 	// pg_class (relkind='i'), the PG18-canonical path — reconstructs the full
 	// in-memory index (indkey/unique/primary/indrelid/opclass/collation/
@@ -501,6 +507,58 @@ func (l *catalogLoader) loadRelations() error {
 	return nil
 }
 
+// loadFunctionsAndOperators loads what the expressions and keys of indexes refer to.
+func (l *catalogLoader) loadFunctionsAndOperators() error {
+	mgr, cat, clog := l.mgr, l.cat, l.clog
+	// B3.7: access methods reload from the pg_am HEAP (generic seq-scan, no
+	// index) — replaced replayAccessMethodDDLRecords' bespoke WAL scan
+	// (kinds 70/71, retired).
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserAccessMethodsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		return fmt.Errorf("goopg: pg_am reload: %w", err)
+	}
+
+	// DU-002 restart-persistence follow-up (M0119-0004, loop #71 ledger
+	// resume point): restore CREATE/DROP/ALTER FUNCTION/PROCEDURE objects
+	// from the WAL. Like event triggers, routines are keyed by a plain
+	// schema name string (no NamespaceOID to resolve), so order relative to
+	// schema replay does not matter. Runs after event trigger replay so a
+	// restored event trigger's evtfoid can (in principle) be cross-checked
+	// against a restored routine, though neither replay path validates the
+	// other today.
+	// B1.2 (doc 02c §2): routines reload from the pg_proc HEAP — the generic
+	// reload replacing the retired replayFunctionDDLRecords scanner
+	// (RecordKinds 61-64/121-123 are gone). Same pass slot as the scanner.
+	if err := reloadUserRoutinesFromHeap(mgr, cat, clog); err != nil {
+		return fmt.Errorf("goopg: pg_proc reload: %w", err)
+	}
+
+	// B2.2a: casts reload from the pg_cast HEAP (generic scan) — replaced
+	// replayCastDDLRecords' bespoke WAL scan (kinds 38/39, retired).
+	if cat != nil {
+		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserCastsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+			return fmt.Errorf("goopg: cast heap reload: %w", err)
+		}
+	}
+	// B2.2 slice 3: operators reload from the pg_operator HEAP (generic
+	// scan, doc 02a §2) — replaced replayOperatorDDLRecords' bespoke WAL
+	// scan (kinds 83/84, retired). Still runs after schema replay (above)
+	// since an operator's registry key embeds its schema name.
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserOperatorsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		return fmt.Errorf("goopg: pg_operator reload: %w", err)
+	}
+
+	// B2.2 slice 5: operator families/classes and their pg_amop/pg_amproc
+	// members reload from their HEAPS (generic scans, doc 02a §2) —
+	// replaced replayOperatorClassDDLRecords' bespoke WAL scan (kinds
+	// 85-92, retired). Still runs after the operator reload above (schema
+	// replay must have already run, and a class's AS-list OPERATOR entries
+	// reference user operators by OID).
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadOpClassFamilyFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		return fmt.Errorf("goopg: pg_opclass/pg_opfamily reload: %w", err)
+	}
+	return nil
+}
+
 // loadOthers loads the objects that refer to relations.
 func (l *catalogLoader) loadOthers() error {
 	mgr, cat, clog, pubsub := l.mgr, l.cat, l.clog, l.pubsub
@@ -535,20 +593,6 @@ func (l *catalogLoader) loadOthers() error {
 		return fmt.Errorf("goopg: pg_publication reload: %w", err)
 	}
 
-	// DU-002 restart-persistence follow-up (M0119-0004, loop #71 ledger
-	// resume point): restore CREATE/DROP/ALTER FUNCTION/PROCEDURE objects
-	// from the WAL. Like event triggers, routines are keyed by a plain
-	// schema name string (no NamespaceOID to resolve), so order relative to
-	// schema replay does not matter. Runs after event trigger replay so a
-	// restored event trigger's evtfoid can (in principle) be cross-checked
-	// against a restored routine, though neither replay path validates the
-	// other today.
-	// B1.2 (doc 02c §2): routines reload from the pg_proc HEAP — the generic
-	// reload replacing the retired replayFunctionDDLRecords scanner
-	// (RecordKinds 61-64/121-123 are gone). Same pass slot as the scanner.
-	if err := reloadUserRoutinesFromHeap(mgr, cat, clog); err != nil {
-		return fmt.Errorf("goopg: pg_proc reload: %w", err)
-	}
 	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadTriggersFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		return fmt.Errorf("goopg: pg_trigger reload: %w", err)
 	}
@@ -562,17 +606,9 @@ func (l *catalogLoader) loadOthers() error {
 		return fmt.Errorf("goopg: pg_aggregate reload: %w", err)
 	}
 
-	// B3.7: access methods reload from the pg_am HEAP (generic seq-scan, no
-	// index) — replaced replayAccessMethodDDLRecords' bespoke WAL scan
-	// (kinds 70/71, retired). Keyed by name, so order relative to schema
-	// replay does not matter.
 	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserLanguagesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		return fmt.Errorf("goopg: pg_language reload: %w", err)
 	}
-	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserAccessMethodsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
-		return fmt.Errorf("goopg: pg_am reload: %w", err)
-	}
-
 	// B5 Bstat: restore extended-statistics objects from the pg_statistic_ext
 	// HEAP rows (base/<dbOid>/3381) written by syncStatisticExtRow, replacing
 	// the retired goopg-private RecordKindCreateStatistics(95)/DropStatistics(96)/
@@ -584,21 +620,6 @@ func (l *catalogLoader) loadOthers() error {
 	// replays the heap inserts (no rmid-128).
 	if err := loadStatisticsExtFromHeap(mgr, cat, clog); err != nil {
 		return fmt.Errorf("goopg: pg_statistic_ext reload: %w", err)
-	}
-
-	// B2.2a: casts reload from the pg_cast HEAP (generic scan) — replaced
-	// replayCastDDLRecords' bespoke WAL scan (kinds 38/39, retired).
-	if cat != nil {
-		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserCastsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
-			return fmt.Errorf("goopg: cast heap reload: %w", err)
-		}
-	}
-	// B2.2 slice 3: operators reload from the pg_operator HEAP (generic
-	// scan, doc 02a §2) — replaced replayOperatorDDLRecords' bespoke WAL
-	// scan (kinds 83/84, retired). Still runs after schema replay (above)
-	// since an operator's registry key embeds its schema name.
-	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserOperatorsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
-		return fmt.Errorf("goopg: pg_operator reload: %w", err)
 	}
 
 	// M0130-S3: restore runtime CREATE EXTENSION entries from the pg_extension
@@ -621,15 +642,6 @@ func (l *catalogLoader) loadOthers() error {
 		return fmt.Errorf("goopg: pg_conversion reload: %w", err)
 	}
 
-	// B2.2 slice 5: operator families/classes and their pg_amop/pg_amproc
-	// members reload from their HEAPS (generic scans, doc 02a §2) —
-	// replaced replayOperatorClassDDLRecords' bespoke WAL scan (kinds
-	// 85-92, retired). Still runs after the operator reload above (schema
-	// replay must have already run, and a class's AS-list OPERATOR entries
-	// reference user operators by OID).
-	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadOpClassFamilyFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
-		return fmt.Errorf("goopg: pg_opclass/pg_opfamily reload: %w", err)
-	}
 	executor.LoadPartitionBounds(cat, l.timeZone)
 	if l.running() {
 		return nil
