@@ -918,7 +918,11 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-199 `insert into b values ('1 2')` into a column of type int2vector fails: "expected bytes for int2vector, got kind 3"
 - [ ] P14-100 Both CONCURRENTLY forms therefore stop writers for the time of the build, where PostgreSQL lets them go on; a transaction that has read by the index and then writes can end in a deadlock with it. Needs: the new index in the catalog, not ready, then ready but not valid and kept up by writers; waits for lockers between the steps; a second scan that adds the TIDs that are missing, with the check of unique keys; a wait for older snapshots; the swap (`DefineIndex`, `ReindexRelationConcurrently`)
 - [x] P14-101 btree indexes merged keys that are equal but not the same into one posting list. They follow `_bt_allequalimage` now: `numeric`, `double precision`, `real`, `jsonb`, nondeterministic collations and the like have no posting lists, as in PostgreSQL (`index_equal_not_same`)
-- [ ] P14-102 RENAME COLUMN (and perhaps other ALTER TABLE) changes the live column before other sessions are shut out: with `begin; alter table t rename m to m2; rollback;` in a loop, a concurrent `update t set m = 'b' where k = 1` fails now and then with `column "m" of relation "t" does not exist`; the race detector shows ddl_rename_column.go writing columns that a planner reads
+- [x] P14-102 (done, test optimizer/plan_unsettled_test.go) A statement failed now and then with `column "m" of relation "t" does not exist` while another
+  transaction altered the table and rolled back. The changes of an open transaction are hidden from other sessions since P14-83, but a statement
+  that had looked the table up just before the change read it in the middle. Such a plan is made again (`untilSettled`); a plan that did not fail
+  was made again before (`LockPlan`). Checked with ALTER TABLE RENAME COLUMN, ADD, DROP, ALTER TYPE, RENAME, SET SCHEMA, DROP TABLE, ALTER VIEW and
+  ALTER FUNCTION in a loop. Left: the planner still reads such a definition without a lock (the race detector reports it).
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
 - [ ] P14-19 View and expression deparser over the query tree (§14)
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration

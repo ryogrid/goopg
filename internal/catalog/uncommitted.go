@@ -35,7 +35,8 @@ type sharedState[S any] struct {
 	// version counts the critical sections that could change the state.
 	version atomic.Uint64
 
-	images  atomic.Int64 // of all writers
+	images  atomic.Int64  // of all writers
+	redefs  atomic.Uint64 // see InMemory.Redefinitions
 	writers []*catalogWriter
 	epoch   uint64 // moves with every change of an image
 
@@ -115,6 +116,12 @@ func (c *InMemory) Uncommitted(atEnd func(func())) {
 		c.atEnd = atEnd
 		c.mu.writer = &changeHider[inMemoryState]{&c.sharedState, c.viewer, atEnd, &c.touched.conflict}
 	}
+}
+
+// Redefinitions moves before a transaction changes a definition in place that
+// another session may have in its hands, and when a transaction with changes ends.
+func (c *InMemory) Redefinitions() uint64 {
+	return c.redefs.Load() + c.live.routines.redefs.Load()
 }
 
 // ConflictingChange reports that the handle has changed what another
@@ -234,6 +241,7 @@ func (u *sharedState[S]) changed(images int) {
 }
 
 func (u *sharedState[S]) plansOutdated() {
+	u.redefs.Add(1)
 	if u.outdated != nil {
 		u.outdated()
 	}
@@ -301,6 +309,8 @@ func (u *sharedState[S]) addObject(w *catalogWriter, p, was any) (added bool) {
 	switch p.(type) {
 	case *Table, *Index:
 		u.plansOutdated()
+	default:
+		u.redefs.Add(1)
 	}
 	return true
 }
