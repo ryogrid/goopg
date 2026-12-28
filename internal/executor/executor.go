@@ -1307,6 +1307,7 @@ type stmtCTEScopeOp struct {
 	rows   cteCache
 	ctes   cteCache
 	subs   map[optimizer.Expr]*subPlanHandle
+	params execParams
 	trig   stmtAfterTriggers
 	// held are the statement's tables.
 	held HeldTables
@@ -1315,6 +1316,19 @@ type stmtCTEScopeOp struct {
 	ended      bool
 	kept       *keptRows
 	uniqueFrom int
+}
+
+// execParams are the values of the ExecParamRefs of one statement. Each statement numbers
+// its own from 0, so those of a function must not reach the caller's.
+type execParams struct {
+	values     []Datum
+	set, dirty []bool
+}
+
+func (c *Context) swapExecParams(p execParams) (was execParams) {
+	was = execParams{c.ParamExec, c.ParamSet, c.ParamDirty}
+	c.ParamExec, c.ParamSet, c.ParamDirty = p.values, p.set, p.dirty
+	return was
 }
 
 // scopeStatementCTEs wraps op, the root of one statement's operator tree.
@@ -1345,16 +1359,18 @@ func (o *stmtCTEScopeOp) enter() func() {
 	savedRows, savedCTEs := ctx.CTERowCache, ctx.startedCTEs
 	savedSubs := ctx.SubPlanHandles
 	ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = o.rows, o.ctes, o.subs
+	savedParams := ctx.swapExecParams(o.params)
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
 		o.rows, o.ctes, o.subs = ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles
 		ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = savedRows, savedCTEs, savedSubs
+		o.params = ctx.swapExecParams(savedParams)
 	}
 }
 
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
-	o.ctx, o.rows, o.ctes = ctx, nil, nil
+	o.ctx, o.rows, o.ctes, o.params = ctx, nil, nil, execParams{}
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()
 	}
