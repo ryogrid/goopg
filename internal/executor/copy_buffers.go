@@ -60,9 +60,7 @@ func (c *CopyFromExecutor) flushBuffers(current *catalog.Table) error {
 	if c.buffers.rows == 0 {
 		return nil
 	}
-	saved := c.ctx.afterTrigQuery
-	c.ctx.afterTrigQuery = &c.after
-	defer func() { c.ctx.afterTrigQuery = saved }()
+	defer c.inOwnQuery()()
 	for _, b := range c.buffers.list {
 		if len(b.rows) == 0 {
 			continue
@@ -142,13 +140,14 @@ func (c *CopyFromExecutor) finishRow(tbl *catalog.Table, row Row, ptr storage.It
 	if err := maintainUniqueIndexesForInsert(c.ctx, tbl, tbl.Columns, row, ptr); err != nil {
 		return err
 	}
-	saved := c.ctx.afterTrigQuery
-	c.ctx.afterTrigQuery = &c.after
-	defer func() { c.ctx.afterTrigQuery = saved }()
+	defer c.inOwnQuery()()
 	target := c.plan.Table
 	inTarget := row
 	if tbl != target {
 		inTarget = remapRowForPartition(tbl.Columns, target.Columns, row)
+	}
+	if err := c.capture.add(c.ctx, "insert", tbl, nil, row); err != nil {
+		return err
 	}
 	return queueAfterRowEvent(c.ctx, tbl, "insert", nil, row, nil, fkCheckOf(c.ctx, target, tbl, ptr, nil, inTarget, target.ForeignKeys))
 }

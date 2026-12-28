@@ -2089,6 +2089,8 @@ func (o *seqScanOp) releasePinned() {
 // xmin = ctx.Tx.XID, and writes them through the buffer pool. Each
 // successful insert bumps RowsAffected.
 type insertOp struct {
+	capture *transitionCapture
+
 	leaves       routedLeaves
 	plan         *optimizer.Insert
 	ctx          *Context
@@ -2664,6 +2666,10 @@ func (o *insertOp) insertRows() error {
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "insert"); err != nil {
+			return err
+		}
 	}
 	// insertMissing[i]=true for every target column the source row does
 	// not provide. Computed once per Open since ColumnIndex is immutable
@@ -2907,6 +2913,9 @@ func (o *insertOp) insertRows() error {
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
 				return err
 			}
+			if err := o.capture.add(o.ctx, "insert", partTable, nil, partRow); err != nil {
+				return err
+			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 				return err
 			}
@@ -2964,6 +2973,9 @@ func (o *insertOp) insertRows() error {
 		}
 		// AFTER INSERT triggers (M0097-0140) and foreign keys, queued to the
 		// end of the query (M0146-0076).
+		if err := o.capture.add(o.ctx, "insert", o.plan.Table, nil, row); err != nil {
+			return err
+		}
 		if err := queueAfterRowEvent(o.ctx, o.plan.Table, "insert", nil, row, nil, fkCheckOf(o.ctx, o.plan.Table, o.plan.Table, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 			return err
 		}
@@ -4458,6 +4470,8 @@ func tryApplyHOTUpdateOut(
 // the page has space. Falls back to the classic delete+insert pattern
 // when HOT is ineligible or the page is full.
 type updateOp struct {
+	capture *transitionCapture
+
 	plan         *optimizer.Update
 	set, check   memberExprs     // SET and WITH CHECK OPTION
 	updCols      map[string]bool // updateColumns' cache
@@ -4848,6 +4862,10 @@ func (o *updateOp) Next() (TupleSlot, error) {
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
 			return err
 		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "update"); err != nil {
+			return err
+		}
 		if err := o.updateRows(); err != nil {
 			return err
 		}
@@ -4897,6 +4915,8 @@ func (o *updateOp) updateRows() error {
 // deleteOp scans the target relation and stamps xmax on visible
 // matching tuples. v0 doesn't reclaim space here — VACUUM does that.
 type deleteOp struct {
+	capture *transitionCapture
+
 	plan         *optimizer.Delete
 	scan         *optimizer.SeqScan
 	pred         optimizer.Expr
@@ -5092,6 +5112,10 @@ func (o *deleteOp) Next() (TupleSlot, error) {
 			return o.deleteRows()
 		}
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
+			return err
+		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "delete"); err != nil {
 			return err
 		}
 		if err := o.deleteRows(); err != nil {

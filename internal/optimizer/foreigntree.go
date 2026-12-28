@@ -129,6 +129,9 @@ func capturesRows(tbl *catalog.Table, event string, old bool) bool {
 // transition table.
 func CapturesNewRows(tbl *catalog.Table, event string) bool { return capturesRows(tbl, event, false) }
 
+// CapturesRows reports a trigger of tbl that has rows of event as a transition table.
+func CapturesRows(tbl *catalog.Table, event string) bool { return capturesRows(tbl, event, true) }
+
 // modifyTreeOf is expand_inherited_rtentry for a target: tbl and its children, or
 // its partitions. It is nil for a target whose rows no scan identifies: a view with
 // triggers, a system catalog, or a foreign table alone.

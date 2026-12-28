@@ -247,6 +247,9 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
 	st.settings.TupleFraction = 0
+	if err := refuseNamedTargets(cat, stmt); err != nil {
+		return nil, 0, err
+	}
 	outermost := !st.permsTaken
 	var perms []RelPermission
 	var schemas []parser.ObjectName
@@ -6057,6 +6060,10 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 			if (ce.inlinesEachReference() || ce.inlinesAsUnionAll()) &&
 				rv.TableSample == nil && len(rv.Columns) <= len(ce.schema) {
 				return planCTEReferenceAsSubquery(rv, ce, alias, cat, sourceIdx, lateralCtx, ps, scope)
+			}
+			if rv.TableSample != nil {
+				return nil, rangeBinding{}, &PlanError{Pos: rv.Pos(), Code: "0A000",
+					Message: "TABLESAMPLE clause can only be applied to tables and materialized views"}
 			}
 			if len(rv.Columns) > len(ce.schema) {
 				return nil, rangeBinding{}, tooManyColumnAliases(alias, len(ce.schema), len(rv.Columns))

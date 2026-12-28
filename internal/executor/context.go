@@ -592,6 +592,8 @@ type Context struct {
 	// operators that call TxnMgr.Begin (e.g. execBegin) can supply it.
 	ProcNum int32
 
+	// namedStores are the transition tables that the trigger function sees.
+	namedStores []catalog.NamedStore
 	// workTables are those of the recursive queries whose recursive term is running.
 	workTables map[*optimizer.WorkTable]*workTable
 

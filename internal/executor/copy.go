@@ -12,9 +12,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/utils/mb"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/mb"
 )
 
 // IsBinaryFormat reports whether the COPY options select binary format.
@@ -216,12 +216,13 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 // Text path: the wire layer splits CopyData payloads on '\n' and calls PushLine.
 // Binary path: the wire layer accumulates CopyData payloads and calls PushBinaryData.
 type CopyFromExecutor struct {
+	capture *transitionCapture
 	ignore  *copyIgnore
-	leaves routedLeaves
-	ctx    *Context
-	plan   *optimizer.Copy
-	cols   []catalog.Column // table's full column list, in declared order
-	rowsIn int64
+	leaves  routedLeaves
+	ctx     *Context
+	plan    *optimizer.Copy
+	cols    []catalog.Column // table's full column list, in declared order
+	rowsIn  int64
 	// defaults holds, per column, the resolved DEFAULT expression of a
 	// column the COPY column list omits (nil otherwise). Resolved once per
 	// statement and evaluated per row through the full evaluator, as PG's
@@ -235,21 +236,20 @@ type CopyFromExecutor struct {
 	// before the first row, BEFORE ROW per row (ExecBRInsertTriggers,
 	// which may suppress the row), queues AFTER ROW events and fires them,
 	// then AFTER STATEMENT, when the statement ends (AfterTriggerEndQuery).
-	// hasRowBefore / hasStmtTriggers are computed once;
+	// hasRowBefore is computed once;
 	// stmtBegun / stmtEnded make the statement-level hooks fire exactly
 	// once whichever entry point (text, binary trailer, Finish) reaches
 	// them; after holds the events of the stored rows for the AFTER ROW
 	// triggers and the foreign keys.
-	hasRowBefore    bool
-	hasStmtTriggers bool
-	insteadOf bool // INSTEAD OF INSERT triggers of a view take the rows
-	stmtBegun       bool
-	stmtEnded       bool
-	after           afterTriggerQuery
-	at     copyPosition
-	entry  errContextEntry
-	inputs []copyInput // of the listed columns
-	fields []copyField // of the last record, for their memory
+	hasRowBefore bool
+	insteadOf    bool // INSTEAD OF INSERT triggers of a view take the rows
+	stmtBegun    bool
+	stmtEnded    bool
+	after        afterTriggerQuery
+	at           copyPosition
+	entry        errContextEntry
+	inputs       []copyInput // of the listed columns
+	fields       []copyField // of the last record, for their memory
 	// omitted has the columns that are not listed.
 	omitted map[*catalog.Column]bool
 	binary  bool
@@ -447,7 +447,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		defaults[i] = pe
 	}
 
-	var hasRowBefore, hasStmtTriggers, insteadOf bool
+	var hasRowBefore, insteadOf bool
 	for i := range plan.Table.Triggers {
 		tr := &plan.Table.Triggers[i]
 		if triggerMatchesEvent(tr, "instead of", "insert") {
@@ -457,10 +457,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		if !triggerMatchesEvent(tr, "before", "insert") && !triggerMatchesEvent(tr, "after", "insert") {
 			continue
 		}
-		switch {
-		case !tr.ForEachRow:
-			hasStmtTriggers = true
-		case tr.Timing == catalog.TriggerBefore:
+		if tr.ForEachRow && tr.Timing == catalog.TriggerBefore {
 			hasRowBefore = true
 		}
 	}
@@ -503,7 +500,6 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		cols:             cols,
 		defaults:         defaults,
 		hasRowBefore:     hasRowBefore,
-		hasStmtTriggers:  hasStmtTriggers,
 		insteadOf:        insteadOf,
 		format:           format,
 		headerPending:    format.hasHeader(),
@@ -693,10 +689,21 @@ func (c *CopyFromExecutor) beginStatement() error {
 		return nil
 	}
 	c.stmtBegun = true
-	if c.hasStmtTriggers {
-		return fireStatementTriggers(c.ctx, c.plan.Table, "before", "insert")
+	defer c.inOwnQuery()()
+	if err := fireBeforeStatementTriggers(c.ctx, c.plan.Table, "insert", nil); err != nil {
+		return err
 	}
-	return nil
+	var err error
+	c.capture, err = captureTransitions(c.ctx, c.plan.Table, "insert")
+	return err
+}
+
+// inOwnQuery makes the query level of the COPY the current one until the returned
+// function runs.
+func (c *CopyFromExecutor) inOwnQuery() func() {
+	saved := c.ctx.afterTrigQuery
+	c.ctx.afterTrigQuery = &c.after
+	return func() { c.ctx.afterTrigQuery = saved }
 }
 
 // endStatement runs once, after the last row is stored: the queued AFTER
@@ -719,17 +726,14 @@ func (c *CopyFromExecutor) endStatement() error {
 		c.rowsIn += n
 	}
 	c.ignore.reportSkipped(c.ctx)
-	saved := c.ctx.afterTrigQuery
-	c.ctx.afterTrigQuery = &c.after
-	err := fireAfterTriggerQuery(c.ctx, &c.after)
-	c.ctx.afterTrigQuery = saved
+	restore := c.inOwnQuery()
+	err := queueAfterStatementTriggers(c.ctx, c.plan.Table, "insert", nil)
+	if err == nil {
+		err = fireAfterTriggerQuery(c.ctx, &c.after)
+	}
+	restore()
 	if err != nil {
 		return err
-	}
-	if c.hasStmtTriggers {
-		if err := fireStatementTriggers(c.ctx, c.plan.Table, "after", "insert"); err != nil {
-			return err
-		}
 	}
 	if c.foreign != nil {
 		return c.foreign.state.End()

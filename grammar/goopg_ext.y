@@ -2772,14 +2772,14 @@ create_trigger_stmt:
 	/* CONSTRAINT triggers additionally take the [NOT] DEFERRABLE trailer, and
 	   ONLY they do: parseCreateTriggerTail reads it under `if isConstraint`. */
 	| CREATE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
-		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		opt_constr_defer opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
-			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, val($6), $9, val($10), $11, $12, objectNameFromQn($14), $16)) }
+			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, val($6), $9, nil, $10, $11, objectNameFromQn($13), $15)) }
 	| CREATE OR REPLACE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
-		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		opt_constr_defer opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{
-				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, val($8), $11, val($12), $13, $14, objectNameFromQn($16), $18))
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, val($8), $11, nil, $12, $13, objectNameFromQn($15), $17))
 				$$.(*CreateTriggerStmt).Replace = true
 			}
 
@@ -2829,6 +2829,8 @@ trig_transitions:
 trig_transition:
 		OLD TABLE opt_AS_kw ColId       { $$ = trigTransition("old", $4) }
 	| NEW TABLE opt_AS_kw ColId         { $$ = trigTransition("new", $4) }
+	| OLD ROW opt_AS_kw ColId           { $$ = trigTransition("row", $4) }
+	| NEW ROW opt_AS_kw ColId           { $$ = trigTransition("row", $4) }
 
 /* Spelled out rather than `FOR opt_EACH_kw ColId`: an empty nonterminal after
    FOR reduces before EACH is visible. */

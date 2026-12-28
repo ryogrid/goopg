@@ -278,7 +278,8 @@ type plpgsqlTrigCtx struct {
 	TGOp    string // "insert", "update", "delete", "truncate"
 	TGLevel string // "row" or "statement"
 	TGRel   *catalog.Table
-	TGArgs  []string // trigger function arguments (TG_ARGV)
+	TGArgs  []string             // trigger function arguments (TG_ARGV)
+	Stores  []catalog.NamedStore // the transition tables
 	// changed says that a field of NEW was assigned, maybe with the value it had.
 	changed bool
 }
@@ -1085,6 +1086,7 @@ func internalArityError(name string, want, got int, pos int) error {
 // It also sets the search path that the names in the body are looked up in: for
 // a body that PostgreSQL parses at CREATE, that of the CREATE.
 func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) {
+	child.namedStores = nil // the routine is none of the statements of the trigger function
 	if len(r.BodyPath) > 0 {
 		if child.callerPlanCatalog == nil {
 			child.callerPlanCatalog = ctxPlanCatalogBase(child)
@@ -4634,6 +4636,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		child.Notices = nil
 	}
 	bindRoutineScope(child, r, nil)
+	child.namedStores = trig.Stores
 	frame := newPLpgSQLFrame()
 	frame.setCall(child, r)
 	frame.trig = trig
