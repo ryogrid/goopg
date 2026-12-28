@@ -1071,7 +1071,7 @@ func buildSubproblemAltTree(q *Path, base, width int, fill func(int) (SchemaColu
 	}()
 	r = createPlanAtSearchRootRange(q, base, width, fill)
 	if r != nil && q.Rel != nil {
-		applyECOrientation(r, q.Rel.ecWant)
+		finishSearched(r, q.Rel)
 	}
 	return r
 }

@@ -15,10 +15,6 @@ import (
 // inferTransitiveEqualities added some of the
 // restrictions, but has kept the join clauses.
 func constantClasses(conjuncts []Expr, scans []Node, outerRefs bool) []Expr {
-	var foreign []*ForeignScan
-	for _, s := range scans {
-		foreign = append(foreign, foreignLeavesOf(s)...)
-	}
 	parent := map[columnIdent]columnIdent{}
 	var find func(columnIdent) columnIdent
 	find = func(x columnIdent) columnIdent {
@@ -105,14 +101,24 @@ func constantClasses(conjuncts []Expr, scans []Node, outerRefs bool) []Expr {
 			}
 		}
 	}
+	noteImplied(scans, implied)
+	return out
+}
+
+// noteImplied tells the foreign scans that restrictions stand for the conditions implied.
+func noteImplied(scans []Node, implied []Expr) {
+	if len(implied) == 0 {
+		return
+	}
 	done := map[*foreignNeed]bool{}
-	for _, s := range foreign {
-		if s.need != nil && !done[s.need] {
-			done[s.need] = true
-			s.need.implied = append(s.need.implied, implied...)
+	for _, n := range scans {
+		for _, s := range foreignLeavesOf(n) {
+			if s.need != nil && !done[s.need] {
+				done[s.need] = true
+				s.need.implied = append(s.need.implied, implied...)
+			}
 		}
 	}
-	return out
 }
 
 // memberKey is ecMemberIdent, but for a column its place alone: a subquery that
