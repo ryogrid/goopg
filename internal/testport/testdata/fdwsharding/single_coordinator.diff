@@ -49,8 +49,7 @@
 +                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = $1::integer))
 #### 405 output
 # EXPLAIN SELECT o.b, n.b FROM (SELECT * FROM big_1 UNION ALL SELECT * FROM big_2 WHERE false) o JOIN numbers n ON n.a = o.a ORDER BY n.b;
--Sort  (cost=934.82..941.22 rows=2560 width=8)
-+Sort  (cost=934.82..941.22 rows=2560 width=16)
+ Sort  (cost=934.82..941.22 rows=2560 width=8)
    Sort Key: n.b
 -  ->  Hash Join  (cost=181.50..789.90 rows=2560 width=8)
 +  ->  Hash Join  (cost=181.50..789.90 rows=2560 width=16)
