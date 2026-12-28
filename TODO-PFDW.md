@@ -185,7 +185,7 @@ table); joins and aggregates are done above the Append, not per shard.
   `work_mem`, 4MB or 512MB; the grouped view takes fewer instructions than in PostgreSQL (286 against 348 million for one of 16 shards, design 16 §11). Times were not taken again, the host was busy
 - [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
 - [x] S-18 (done) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
-- [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
+- [x] S-19 (design: 16-sharding.md §13; INSERT ... SELECT, CREATE TABLE AS and REFRESH write one record per row in PostgreSQL too) COPY FROM wrote one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
   of the 12.1 G instructions of a COPY of 400000 rows of lineitem, and the larger part of its WAL
 - [x] S-11 (done) Custom plans for prepared statements as in `plancache.c` (design 16 §9): a prepared join with `key = $1` asks one shard; plans and the
   counters of `pg_prepared_statements` are those of PostgreSQL for a skewed and an even table. Regress `plancache` differs only where

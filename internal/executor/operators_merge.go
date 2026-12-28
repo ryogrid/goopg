@@ -722,7 +722,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src, joined Row
 	if err := computeStoredGenerated(o.ctx, insertTbl, insertTbl.Columns, row); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(o.ctx, insertTbl, insertTbl.Columns, row, uncheckedColumns(tbl.Columns, clause.Uncertain, insertMissing)); err != nil {
+	if err := checkRowConstraintsForWrite(o.ctx, tbl, insertTbl, insertTbl.Columns, row, uncheckedColumns(tbl.Columns, clause.Uncertain, insertMissing)); err != nil {
 		return err
 	}
 

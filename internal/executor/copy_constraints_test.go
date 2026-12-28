@@ -62,8 +62,8 @@ func TestCopyFromCheckConstraintViolationRejected(t *testing.T) {
 	if xe.Code != "23514" {
 		t.Errorf("code=%q want 23514 (%v)", xe.Code, err)
 	}
-	if cf.RowsInserted() != 1 {
-		t.Errorf("RowsInserted=%d want 1 (violating row must not be stored)", cf.RowsInserted())
+	if cf.buffers.rows != 1 {
+		t.Errorf("%d rows wait to be stored, want 1 without the violating row", cf.buffers.rows)
 	}
 }
 
@@ -194,6 +194,9 @@ func TestCopyFromConstraintFreeTableFastPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := cf.PushLine([]byte("2\tworld")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cf.Finish(); err != nil {
 		t.Fatal(err)
 	}
 	if cf.RowsInserted() != 2 {

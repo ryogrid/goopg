@@ -1571,7 +1571,28 @@ func checkDomainsOf(ctx *Context, cols []catalog.Column, row Row, include func(*
 // cols/tbl must describe the row's own ordinal layout (the destination
 // partition's columns for a partition-routed write). unchecked selects the
 // columns whose domains are to be checked (uncheckedColumns).
-func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
+//
+// root is the table that the statement names, tbl or a parent of it: the DETAIL
+// shows the row as one of root (ExecConstraints).
+func checkRowConstraintsForWrite(ctx *Context, root, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
+	return showInRoot(ctx, root, tbl, row, checkRowConstraints(ctx, tbl, cols, row, unchecked))
+}
+
+// showInRoot changes the DETAIL of a constraint that row of tbl violates.
+func showInRoot(ctx *Context, root, tbl *catalog.Table, row Row, err error) error {
+	e, ok := err.(*ExecError)
+	if !ok || root.OID == tbl.OID || !strings.HasPrefix(e.Detail, "Failing row contains") {
+		return err
+	}
+	inRoot, rowErr := rowOfParent(ctx, root, tbl.Columns, row)
+	if rowErr != nil {
+		return rowErr
+	}
+	e.Detail = formatRowForDetail(ctx, root.Columns, inRoot)
+	return err
+}
+
+func checkRowConstraints(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
 	for i, col := range cols {
 		if col.NotNull && i < len(row) && row[i].IsNull() {
 			return (&ExecError{
