@@ -11,11 +11,12 @@ import (
 )
 
 // TestDropIndexConcurrentlyWaitsForOpenTransaction verifies that
-// DROP INDEX CONCURRENTLY blocks until all transactions that were open
-// at the time of the DROP have committed or aborted. M0100-0009.
+// DROP INDEX CONCURRENTLY blocks until the transactions that hold a lock on the
+// table have ended (WaitForLockers), and not for others. M0100-0009, P17-231.
 //
 // Flow:
-//  1. s1 starts a BEGIN (explicit transaction, read-only).
+//  1. s1 starts a BEGIN (explicit transaction) and reads the table; another
+//     transaction, which has not used the table, stays open to the end.
 //  2. s2 issues DROP INDEX CONCURRENTLY — should block because s1 is active.
 //  3. We verify that s2 is blocked for at least 150 ms.
 //  4. s1 commits — s2 should unblock within 10 s.
@@ -53,8 +54,16 @@ func TestDropIndexConcurrentlyWaitsForOpenTransaction(t *testing.T) {
 	if _, err := conn1.ExecContext(ctx, "BEGIN"); err != nil {
 		t.Fatalf("BEGIN: %v", err)
 	}
-	if _, err := conn1.ExecContext(ctx, "SELECT 1"); err != nil {
+	if _, err := conn1.ExecContext(ctx, "SELECT count(*) FROM cic_test"); err != nil {
 		t.Fatalf("SELECT: %v", err)
+	}
+	other, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("other: %v", err)
+	}
+	defer other.Close()
+	if _, err := other.ExecContext(ctx, "BEGIN; SELECT 1"); err != nil {
+		t.Fatalf("BEGIN: %v", err)
 	}
 
 	// s2: DROP INDEX CONCURRENTLY in a goroutine — should block.
