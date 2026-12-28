@@ -546,43 +546,32 @@ func (h *subPlanRowHash) probeForms(rowOp *optimizer.RowExpr, row []Datum, ctx *
 // at the end.
 func sublinkRows(x *optimizer.InExpr, rowOp *optimizer.RowExpr, left []Datum, ctx *Context) (next func() (Row, error), done func(), err error) {
 	noop := func() {}
-	if x.IsNonCorrelated && len(x.ParParam) == 0 {
-		if !x.UnknownEqFalse && hashedSubPlanEnabled() && optimizer.SubPlanIsHashed(x) {
-			h, err, _ := rowHashFor(x, len(left), ctx)
-			if err != nil {
-				return nil, nil, err
-			}
-			rows := h.all
-			if h.answers(ctx, rowOp, left) {
-				rows = h.nulls
-				if _, hit := h.set[rowTupleKey(h.probeForms(rowOp, left, ctx))]; hit {
-					rows = [][]Datum{left}
-				}
-			}
-			return func() (Row, error) {
-				if len(rows) == 0 {
-					return nil, EOF
-				}
-				r := rows[0]
-				rows = rows[1:]
-				return r, nil
-			}, noop, nil
-		}
-		op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
+	if x.IsNonCorrelated && len(x.ParParam) == 0 && !x.UnknownEqFalse && hashedSubPlanEnabled() && optimizer.SubPlanIsHashed(x) {
+		h, err, _ := rowHashFor(x, len(left), ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		return rowsOf(op), done, nil
+		rows := h.all
+		if h.answers(ctx, rowOp, left) {
+			rows = h.nulls
+			if _, hit := h.set[rowTupleKey(h.probeForms(rowOp, left, ctx))]; hit {
+				rows = [][]Datum{left}
+			}
+		}
+		return func() (Row, error) {
+			if len(rows) == 0 {
+				return nil, EOF
+			}
+			r := rows[0]
+			rows = rows[1:]
+			return r, nil
+		}, noop, nil
 	}
-	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := op.Open(ctx); err != nil {
-		_ = op.Close()
-		return nil, nil, err
-	}
-	return rowsOf(op), func() { _ = op.Close() }, nil
+	return rowsOf(op), done, nil
 }
 
 func rowsOf(op Operator) func() (Row, error) {

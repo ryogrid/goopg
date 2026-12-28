@@ -38,7 +38,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a subquery runs again with other cursors": {
 		`SELECT a, (SELECT max(a) FROM async_p1 WHERE b < x.b) FROM async_pt x WHERE b < 20 AND a < 3000 ORDER BY a`,
 		`SELECT a, (SELECT count(*) FROM nap WHERE nap.b < x.b) FROM (SELECT a, b FROM async_p1 WHERE b < 5 UNION ALL SELECT a, b FROM nap) x ORDER BY a DESC`,
-		`SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
 	"a nested append is opened after the first requests, which completes those on its connections": {
 		`INSERT INTO insert_tbl (SELECT * FROM async_pt WHERE b < 10 UNION ALL SELECT * FROM async_p1 WHERE a < 1010)`,
