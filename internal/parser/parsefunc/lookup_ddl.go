@@ -375,6 +375,9 @@ func FunctionArgs(types []string) []parser.FunctionArg {
 	args := make([]parser.FunctionArg, len(types))
 	for i, t := range types {
 		args[i].Type.Name = t
+		if dot := strings.LastIndexByte(t, '.'); dot > 0 {
+			args[i].Type.Schema, args[i].Type.Name = t[:dot], t[dot+1:]
+		}
 	}
 	return args
 }

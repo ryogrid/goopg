@@ -21630,17 +21630,22 @@ func checkBinaryCast(ctx *Context, source, target uint32) error {
 // falling through catalog.TypeNameToOID's "unknown name" safe default, which
 // is OIDText and previously made every user type falsely compare equal to
 // `text`. All errors use SQLSTATE 42P17 (invalid_object_definition), matching
-// PG. DU-002 slice 398, M0134-0110.
-func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *catalog.InMemory, dbOid ...uint32) error {
+// PG. DU-002 slice 398, M0134-0110. sourceOID and targetOID are the types where the
+// caller knows them: the routine has the types of a schema without its name.
+func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *catalog.InMemory, sourceOID, targetOID uint32, dbOid ...uint32) error {
 	source, target := s.ArgTypes[0], s.ArgTypes[1]
 	nargs := 0
 	if routine != nil {
 		// pronargs counts input arguments only (IN/INOUT/VARIADIC); OUT args and
 		// RETURNS TABLE columns (stored as trailing OUT args) do not count.
 		inArgs := make([]catalog.Type, 0, len(routine.ArgTypes))
+		firstOID := uint32(0)
 		for i, t := range routine.ArgTypes {
 			if i < len(routine.ArgModes) && routine.ArgModes[i] == "o" {
 				continue
+			}
+			if len(inArgs) == 0 && i < len(routine.ArgTypeOIDs) {
+				firstOID = routine.ArgTypeOIDs[i]
 			}
 			inArgs = append(inArgs, t)
 		}
@@ -21651,7 +21656,14 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 		// IsBinaryCoercible reduces a domain source to its base type
 		// (getBaseType), so a cast from a domain over int takes an int
 		// function argument. M0148-0001j3.
-		if !castTypeOIDMatch(im, source, inArgs[0].Name, dbOid...) &&
+		// A name fits types of several schemas, so the OIDs decide where they are known.
+		match := func(from, to string, a, b uint32) bool {
+			if a != 0 && b != 0 {
+				return a == b || castUserBinaryCoercible(im, from, to, dbOid...)
+			}
+			return castTypeOIDMatch(im, from, to, dbOid...)
+		}
+		if !match(source, inArgs[0].Name, sourceOID, firstOID) &&
 			!(castDomainBase(im, source, dbOid...) != "" && castTypeOIDMatch(im, castDomainBase(im, source, dbOid...), inArgs[0].Name, dbOid...)) {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "argument of cast function must match or be binary-coercible from source data type"}
 		}
@@ -21661,7 +21673,7 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 		if nargs > 2 && catalog.TypeNameToOID(inArgs[2].Name) != catalog.OIDBool {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "third argument of cast function must be type boolean"}
 		}
-		if !castTypeOIDMatch(im, routine.ReturnType.Name, target, dbOid...) &&
+		if !match(routine.ReturnType.Name, target, routine.ReturnTypeOID, targetOID) &&
 			!(castDomainBase(im, routine.ReturnType.Name, dbOid...) != "" && castTypeOIDMatch(im, castDomainBase(im, routine.ReturnType.Name, dbOid...), target, dbOid...)) {
 			return &ExecError{Code: "42P17", Pos: s.Pos(), Message: "return data type of cast function must match or be binary-coercible to target data type"}
 		}
@@ -22377,10 +22389,10 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			}
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.
-			if err := validateCreateCast(s, routine, im, o.ctx.CurrentDatabaseOid); err != nil {
+			source, target := operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
+			if err := validateCreateCast(s, routine, im, source, target, o.ctx.CurrentDatabaseOid); err != nil {
 				return err
 			}
-			source, target := operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
 			if s.CastMethod == "b" {
 				if err := checkBinaryCast(o.ctx, source, target); err != nil {
 					return err
