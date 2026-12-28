@@ -1,0 +1,260 @@
+-- Arrays of constants of a user's type are one constant and serve a Bitmap Index Scan.
+create type mood as enum ('a','b','it''s','two words'); create type ct as (x int, m mood); create domain dm as mood; create type rr as range (subtype = int4);
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+create table n1 (k int, c ct, m mood, d dm, r rr, dt date, u uuid, iv interval, am mood[]);
+CREATE TABLE
+insert into n1 select g, row(g, (array['a','b','it''s','two words']::mood[])[g%4+1])::ct, (array['a','b','it''s','two words']::mood[])[g%4+1], (array['a','b','it''s','two words']::mood[])[g%4+1], rr(g,g+2), date '2020-01-01'+g, md5(g::text)::uuid, g*interval '1 h', array['a','b']::mood[] from generate_series(1,2000) g;
+INSERT 0 2000
+create index on n1 (((c).m)); create index on n1 (m); create index on n1 (d); create index on n1 (r); create index on n1 (dt); create index on n1(u); create index on n1 (c); create index on n1 (iv);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+analyze n1;
+ANALYZE
+set enable_seqscan = off; set enable_indexscan = off; set enable_indexonlyscan=off;
+SET
+SET
+SET
+explain (costs off) select * from n1 where (c).m = any(array['a','it''s']::mood[]);
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: ((c).m = ANY ('{a,it''s}'::mood[]))
+   ->  Bitmap Index Scan on n1_m_idx
+         Index Cond: ((c).m = ANY ('{a,it''s}'::mood[]))
+(4 rows)
+
+explain (costs off) select * from n1 where m in ('a','two words'); select count(*) from n1 where m in ('a','two words');
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (m = ANY ('{a,"two words"}'::mood[]))
+   ->  Bitmap Index Scan on n1_m_idx1
+         Index Cond: (m = ANY ('{a,"two words"}'::mood[]))
+(4 rows)
+
+ count 
+-------
+  1000
+(1 row)
+
+explain (costs off) select * from n1 where m in ('a',null,'b');
+                      QUERY PLAN                      
+------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (m = ANY ('{a,NULL,b}'::mood[]))
+   ->  Bitmap Index Scan on n1_m_idx1
+         Index Cond: (m = ANY ('{a,NULL,b}'::mood[]))
+(4 rows)
+
+explain (costs off) select * from n1 where m = any('{a,b}');
+                   QUERY PLAN                    
+-------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (m = ANY ('{a,b}'::mood[]))
+   ->  Bitmap Index Scan on n1_m_idx1
+         Index Cond: (m = ANY ('{a,b}'::mood[]))
+(4 rows)
+
+explain (costs off) select * from n1 where m = any(array['a'::mood,'b']) or m = 'it''s';
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: ((m = ANY ('{a,b}'::mood[])) OR (m = 'it''s'::mood))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on n1_m_idx1
+               Index Cond: (m = ANY ('{a,b}'::mood[]))
+         ->  Bitmap Index Scan on n1_m_idx1
+               Index Cond: (m = 'it''s'::mood)
+(7 rows)
+
+explain (costs off) select * from n1 where r in ('[1,3)','[5,7)'); select k from n1 where r in ('[1,3)','[5,7)') order by 1;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (r = ANY ('{"[1,3)","[5,7)"}'::rr[]))
+   ->  Bitmap Index Scan on n1_r_idx
+         Index Cond: (r = ANY ('{"[1,3)","[5,7)"}'::rr[]))
+(4 rows)
+
+ k 
+---
+ 1
+ 5
+(2 rows)
+
+explain (costs off) select * from n1 where dt in ('2020-01-05', date '2020-02-01'); select k from n1 where dt = any(array['2020-01-05','2020-02-01']::date[]) order by 1;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (dt = ANY ('{2020-01-05,2020-02-01}'::date[]))
+   ->  Bitmap Index Scan on n1_dt_idx
+         Index Cond: (dt = ANY ('{2020-01-05,2020-02-01}'::date[]))
+(4 rows)
+
+ k  
+----
+  4
+ 31
+(2 rows)
+
+explain (costs off) select * from n1 where dt = any(array['2020-01-05','2020-02-01']::date[]);
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (dt = ANY ('{2020-01-05,2020-02-01}'::date[]))
+   ->  Bitmap Index Scan on n1_dt_idx
+         Index Cond: (dt = ANY ('{2020-01-05,2020-02-01}'::date[]))
+(4 rows)
+
+explain (costs off) select * from n1 where u in ('c4ca4238-a0b9-2382-0dcc-509a6f75849b','c81e728d-9d4c-2f63-6f06-7f89cc14862c'); select k from n1 where u in ('c4ca4238-a0b9-2382-0dcc-509a6f75849b','c81e728d-9d4c-2f63-6f06-7f89cc14862c') order by 1;
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (u = ANY ('{c4ca4238-a0b9-2382-0dcc-509a6f75849b,c81e728d-9d4c-2f63-6f06-7f89cc14862c}'::uuid[]))
+   ->  Bitmap Index Scan on n1_u_idx
+         Index Cond: (u = ANY ('{c4ca4238-a0b9-2382-0dcc-509a6f75849b,c81e728d-9d4c-2f63-6f06-7f89cc14862c}'::uuid[]))
+(4 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+explain (costs off) select * from n1 where iv in ('1 h','2 h'); select k from n1 where iv in ('1 h','2 h') order by 1;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (iv = ANY ('{01:00:00,02:00:00}'::interval[]))
+   ->  Bitmap Index Scan on n1_iv_idx
+         Index Cond: (iv = ANY ('{01:00:00,02:00:00}'::interval[]))
+(4 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+explain (costs off) select * from n1 where c in (row(1,'b')::ct, row(2,'it''s')::ct); select k from n1 where c in (row(1,'b')::ct, row(2,'it''s')::ct) order by 1;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (c = ANY ('{"(1,b)","(2,it''s)"}'::ct[]))
+   ->  Bitmap Index Scan on n1_c_idx
+         Index Cond: (c = ANY ('{"(1,b)","(2,it''s)"}'::ct[]))
+(4 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+explain (costs off) select * from n1 where c in ('(1,b)','(2,it''s)'); select k from n1 where c in ('(1,b)','(2,it''s)') order by 1;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: (c = ANY ('{"(1,b)","(2,it''s)"}'::ct[]))
+   ->  Bitmap Index Scan on n1_c_idx
+         Index Cond: (c = ANY ('{"(1,b)","(2,it''s)"}'::ct[]))
+(4 rows)
+
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+reset enable_indexscan; set enable_bitmapscan = off; explain (costs off) select * from n1 where m in ('a','b') order by m;
+RESET
+SET
+                QUERY PLAN                 
+-------------------------------------------
+ Index Scan using n1_m_idx1 on n1
+   Index Cond: (m = ANY ('{a,b}'::mood[]))
+(2 rows)
+
+explain (costs off) select * from n1 where (c).m in ('a','b');
+                  QUERY PLAN                   
+-----------------------------------------------
+ Index Scan using n1_m_idx on n1
+   Index Cond: ((c).m = ANY ('{a,b}'::mood[]))
+(2 rows)
+
+reset all; explain (costs off) select * from n1 where m not in ('a','b') and am = array['a','b']::mood[] and k < 5;
+RESET
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Seq Scan on n1
+   Filter: ((m <> ALL ('{a,b}'::mood[])) AND (k < 5) AND (am = '{a,b}'::mood[]))
+(2 rows)
+
+explain (verbose, costs off) select array['a','b']::mood[], array['2020-01-05'::date, '2020-02-01'], array['1 h'::interval], array[1.5::float8, 2], array[true,false], array['a','b']::dm[], array[null, 'b'::mood], array['[1,3)'::rr], array['x'::name] from n1;
+                                                                                                   QUERY PLAN                                                                                                   
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.n1
+   Output: '{a,b}'::mood[], '{2020-01-05,2020-02-01}'::date[], '{01:00:00}'::interval[], '{1.5,2}'::double precision[], '{t,f}'::boolean[], '{a,b}'::dm[], '{NULL,b}'::mood[], '{"[1,3)"}'::rr[], '{x}'::name[]
+(2 rows)
+
+explain (costs off) select * from n1 where array['a','b']::mood[] @> array[m] and dt <> all (array['2020-01-05'::date, '2020-02-01']);
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Seq Scan on n1
+   Filter: (('{a,b}'::mood[] @> ARRAY[m]) AND (dt <> ALL ('{2020-01-05,2020-02-01}'::date[])))
+(2 rows)
+
+set enable_seqscan=off; explain (costs off) select * from n1 where (c).m = any('{a,b}'); explain (costs off) select count(*) from n1 where m = any('{a,null,"two words"}'); select count(*) from n1 where m = any('{a,null,"two words"}');
+SET
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Bitmap Heap Scan on n1
+   Recheck Cond: ((c).m = ANY ('{a,b}'::mood[]))
+   ->  Bitmap Index Scan on n1_m_idx
+         Index Cond: ((c).m = ANY ('{a,b}'::mood[]))
+(4 rows)
+
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on n1
+         Recheck Cond: (m = ANY ('{a,NULL,"two words"}'::mood[]))
+         ->  Bitmap Index Scan on n1_m_idx1
+               Index Cond: (m = ANY ('{a,NULL,"two words"}'::mood[]))
+(5 rows)
+
+ count 
+-------
+  1000
+(1 row)
+
+select count(*) from n1 where m = any('{a,zz}'); select count(*) from n1 where m = any('{}'); select count(*) from n1 where m <> all('{a,b}');
+ERROR:  invalid input value for enum mood: "zz"
+LINE 1: select count(*) from n1 where m = any('{a,zz}');
+                                              ^
+ count 
+-------
+     0
+(1 row)
+
+ count 
+-------
+  1000
+(1 row)
+
+prepare p(mood[]) as select count(*) from n1 where m = any($1); execute p('{a,b}');
+PREPARE
+ count 
+-------
+  1000
+(1 row)
+

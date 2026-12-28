@@ -309,11 +309,15 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 		if elem == nil || elem.Array == 0 || elem.Subscript == 'a' {
 			return nil
 		}
-		text, ok, err := t.input(catalog.Type{Name: t.c.GoopgTypeName(elem.OID), IsArray: true}, lit)
+		name := t.c.GoopgTypeName(elem.OID)
+		text, ok, err := t.input(catalog.Type{Name: name, IsArray: true}, lit)
 		if err == nil && ok && !castTargetTakesStringLiteral(elem.Name) {
 			c := *lit
 			c.Value = text
 			in.List[0] = &c
+		}
+		if err == nil && elem.TypType == 'e' {
+			in.List[0] = &CastExpr{pos: lit.pos, Operand: in.List[0], TargetType: name + "[]", SourceType: UnknownTypeName, Explicit: true}
 		}
 		return err
 	}

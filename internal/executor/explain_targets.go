@@ -238,6 +238,7 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	t = t.SplitArray()
 	oid := columnTypeOID(im, &catalog.Table{}, t)
 	typmod := int64(catalog.AttTypmodForOID(oid, t.Args))
 	label := "::" + formatTypeWithTypmod(ctx, oid, typmod)

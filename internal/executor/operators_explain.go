@@ -6464,6 +6464,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if lit, ok := constArrayLiteral(x.Args); ok {
 				return lit
 			}
+			if len(x.Args) > 0 {
+				if t, ok := optimizer.ExprResultType(x.Args[0]); ok && !t.IsArray {
+					if lit, ok := sameTypeArrayConst(t, x.Args); ok {
+						return lit
+					}
+				}
+			}
 			parts := make([]string, len(x.Args))
 			for i, a := range x.Args {
 				parts[i] = formatExprQual(a, reg, qualify)
@@ -7026,6 +7033,13 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 		rhs = strings.Join(parts, ", ")
 		if !x.Quantified || x.SplicedArray {
 			rhs = "ARRAY[" + rhs + "]"
+			if t, ok := optimizer.ExprResultType(x.Operand); ok {
+				if cast, lit, ok := inListArrayConst(t, x.List); ok {
+					if rhs = lit; cast != "" {
+						operand = "(" + operand + ")::" + cast
+					}
+				}
+			}
 		}
 	}
 
@@ -8260,8 +8274,11 @@ func castLiterals(list []optimizer.Expr) (typ string, literals []optimizer.Expr)
 func sameTypeArrayConst(lt catalog.Type, list []optimizer.Expr) (string, bool) {
 	pc := parsefunc.NewCatalog(nil)
 	oid := pc.TypeOID(lt)
-	if oid == 0 || len(list) == 0 {
+	if len(list) == 0 || lt.Name == "" {
 		return "", false
+	}
+	if oid == 0 {
+		return userTypeArrayConst(lt, list)
 	}
 	typ := ""
 	switch lt.Name {
@@ -8313,6 +8330,38 @@ func sameTypeArrayConst(lt catalog.Type, list []optimizer.Expr) (string, bool) {
 		} else if typ != t {
 			return "", false
 		}
+		elems[i] = arrayOutElem(strings.ReplaceAll(text[1:at], "''", "'"))
+	}
+	if typ == "" {
+		return "", false
+	}
+	return quoteLiteral("{"+strings.Join(elems, ",")+"}") + "::" + typ + "[]", true
+}
+
+// userTypeArrayConst is sameTypeArrayConst for constants of a user's type.
+func userTypeArrayConst(lt catalog.Type, list []optimizer.Expr) (string, bool) {
+	typ := ""
+	elems := make([]string, len(list))
+	for i, e := range list {
+		if _, isNull := e.(*optimizer.NullConst); isNull {
+			elems[i] = "NULL"
+			continue
+		}
+		switch literalOf(e).(type) {
+		case *optimizer.StringConst, *optimizer.TypedStringLit:
+		default:
+			return "", false
+		}
+		t, known := optimizer.ExprResultType(e)
+		if !known || t.Name != lt.Name || t.IsArray {
+			return "", false
+		}
+		text := formatExprQual(e, nil, false)
+		at := strings.LastIndex(text, "'::")
+		if at < 1 || text[0] != '\'' || typ != "" && typ != text[at+3:] {
+			return "", false
+		}
+		typ = text[at+3:]
 		elems[i] = arrayOutElem(strings.ReplaceAll(text[1:at], "''", "'"))
 	}
 	if typ == "" {

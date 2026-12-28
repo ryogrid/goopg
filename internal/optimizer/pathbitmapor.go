@@ -358,7 +358,7 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 		if !isStr || !isArrayLiteralString(sc.Value) {
 			return list, true
 		}
-		if !castIsColumnArrayType(c.TargetType, typ) {
+		if !castIsColumnArrayType(c.TargetType, typ) && !(isUserScalar(typ) && c.TargetType == typ.Name+"[]") {
 			return nil, false
 		}
 		e = sc
@@ -404,10 +404,20 @@ func splitArrayLiteral(sc *StringConst, typ catalog.Type) ([]Expr, bool) {
 		case "timestamp", "timestamptz", "time":
 			out = append(out, NewTypedConst(sc.pos, name, el.Text, false))
 		default:
+			if isUserScalar(typ) {
+				out = append(out, NewTypedConst(sc.pos, typ.Name, el.Text, false))
+				continue
+			}
 			out = append(out, &StringConst{pos: sc.pos, Value: el.Text})
 		}
 	}
 	return out, true
+}
+
+// isUserScalar reports a type of a user that is no array.
+func isUserScalar(t catalog.Type) bool {
+	_, builtin := catalog.BuiltinTypeOID(t.Name)
+	return !builtin && !t.IsArray && t.Name != "" && t.Name != UnknownTypeName && !strings.HasSuffix(t.Name, "[]")
 }
 
 // estimatedElements is the list of in for estimates: the elements of a constant
@@ -608,7 +618,7 @@ func bitmapSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 					continue
 				}
 				_, isParam := e.(*ParamRef)
-				if !isConstExpr(e) && !isParam && !isRuntimeKey(e) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
+				if !isConstantPlanExpr(e) && !isParam && !isRuntimeKey(e) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
 					usable = false
 					break
 				}
