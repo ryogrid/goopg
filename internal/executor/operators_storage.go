@@ -5216,6 +5216,14 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 
 // scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
 func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && shownFromCatalog(statOID) {
+		if tbl, ok := im.LookupTableByOID(statOID, ctxSeqDBOid(ctx)); ok && tbl.Virtual {
+			if at != nil {
+				return nil // these rows have no place
+			}
+			return scanShownRows(ctx, tbl, pred, fn)
+		}
+	}
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
