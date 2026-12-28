@@ -297,10 +297,7 @@ func (b *sqlBody) plan(child *Context, i int, finish func(optimizer.Node) (optim
 	if finish == nil {
 		finish = func(n optimizer.Node) (optimizer.Node, error) { return n, nil }
 	}
-	// What is kept by the nodes of the plan is of one execution.
-	child.InitPlanValues, child.CorrSubqHashMaps, child.MultiAssignSubqCache = nil, nil, nil
-	child.begunScans, child.directTargets, child.workTables = nil, nil, nil
-	child.SharedHashBuilds, child.ParallelHashBuilds, child.PartialAggStates = nil, nil, nil
+	child.begunScans = nil // the caller's; buildStatementScoped sees to the rest
 	if q := &b.fn.queries[i]; q.keep {
 		return q.plan(child, stmt, finish)
 	}
