@@ -4621,7 +4621,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			continue
 		}
 		if pgIdx.exprsText != "" {
-			ek, err := executor.ParseIndexExprsText(cat, pgIdx.exprsText, tbl)
+			ek, err := executor.ParseIndexExprsText(pgIdx.exprsText, tbl)
 			if err != nil {
 				slog.Warn("index expressions not restored", "index", ir.name, "indexprs", pgIdx.exprsText, "err", err)
 				continue
@@ -4642,8 +4642,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				}
 				exprKey = &exprKeys[nextExpr]
 				nextExpr++
-				col = catalog.Column{Type: exprKey.Type}
-				col.Type.Class = cat.TypeClass(col.Type, tbl.DBOid)
+				col = executor.IndexExprColumn(cat, *exprKey.Expr, tbl)
 			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
 				continue
 			} else {

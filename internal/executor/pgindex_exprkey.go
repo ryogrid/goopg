@@ -145,6 +145,18 @@ func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.C
 	return k.col, k.expr, k.col != nil
 }
 
+// IndexExprColumn is the column of an index over tbl for the key expr, while the
+// catalog is loaded. It has no type if expr has none.
+func IndexExprColumn(im *catalog.InMemory, expr parser.Expr, tbl *catalog.Table) catalog.Column {
+	e, err := optimizer.ResolveIndexPredicate(storedExprCatalog(im, tbl), expr, tbl)
+	if err == nil && e != nil {
+		if t, ok := optimizer.ExprResultType(e); ok && t.Name != "" {
+			return indexKeyColumn(im, t, tbl.DBOid)
+		}
+	}
+	return catalog.Column{Ordinal: -1}
+}
+
 // indexKeyColumn is a column of an index for an expression of type t. It has the type
 // in the form of a table's column: a domain is its base type and DeclaredTypeName.
 func indexKeyColumn(im *catalog.InMemory, t catalog.Type, dbOid uint32) catalog.Column {
@@ -326,17 +338,15 @@ func expressionBuildKeyDescription(ctx *Context, idx *catalog.Index, row Row, nu
 // IndexExprKey is one expression key restored from pg_index.indexprs.
 type IndexExprKey struct {
 	Expr *parser.Expr
-	Text string       // ColExprStrings form (defaultExprToSQL)
-	Type catalog.Type // result type over the owning table, without its Class; no name if unresolved
+	Text string // ColExprStrings form (defaultExprToSQL)
 }
 
 // ParseIndexExprsText splits a heap-persisted indexprs text (IndexExprsText:
-// the expression keys' SQL joined by ", ") back into its expressions, typed
-// over tbl, so restart can restore an expression index's keys instead of
-// dropping them. M0148-0001c3a8.
-func ParseIndexExprsText(im *catalog.InMemory, text string, tbl *catalog.Table) ([]IndexExprKey, error) {
+// the expression keys' SQL joined by ", ") back into its expressions, so
+// that restart can restore an expression index's keys instead of dropping them. M0148-0001c3a8.
+func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error) {
 	if strings.HasPrefix(text, "({") {
-		return storedIndexKeys(im, text, tbl)
+		return storedIndexKeys(text, tbl)
 	}
 	stmts, err := parser.Parse("SELECT " + text)
 	if err != nil {
@@ -351,7 +361,7 @@ func ParseIndexExprsText(im *catalog.InMemory, text string, tbl *catalog.Table) 
 	}
 	out := make([]IndexExprKey, 0, len(sel.Targets))
 	for _, t := range sel.Targets {
-		out = append(out, indexExprKeyOf(im, t.Expr, tbl))
+		out = append(out, indexExprKeyOf(t.Expr))
 	}
 	return out, nil
 }

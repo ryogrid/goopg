@@ -3083,7 +3083,7 @@ type Catalog interface {
 	// VirtualRows renderer and the heap-row renderer (buildUserPGIndexRow,
 	// internal/executor/pg18_user_catalog_rows.go) so both agree. M0122-0007
 	// follow-up.
-	ResolveIndexColumnOpclassOID(explicitName string, t Type, methodOID uint32) uint32
+	ResolveIndexColumnOpclassOID(explicitName string, t Type, methodOID, dbOid uint32) uint32
 	// ResolveIndexColumnCollationOID resolves an index key column's
 	// pg_collation OID for pg_index.indcollation rendering, for the same
 	// live/heap-row sharing reason as ResolveIndexColumnOpclassOID.
@@ -20168,10 +20168,10 @@ func (c *InMemory) SetAmProcMemberProc(oid, newProcOID uint32) bool {
 // operator classes are deliberately NOT covered: their comparators are the
 // engine's own key encoding, not a catalog-resolved function.
 // M0119-0006 (005_opclass_damage).
-func (c *InMemory) LookupOpClassSupportProcOID(opClassName string, methodOID, procNum uint32) (uint32, bool) {
+func (c *InMemory) LookupOpClassSupportProcOID(opClassName string, methodOID, procNum, dbOid uint32) (uint32, bool) {
 	var classOID uint32
 	for _, uoc := range c.ListUserOperatorClasses() {
-		if uoc.Method == methodOID && uoc.Name == opClassName {
+		if NamespaceDBOid(uoc.DBOid) == NamespaceDBOid(dbOid) && uoc.Method == methodOID && uoc.Name == opClassName {
 			classOID = uoc.OID
 			break
 		}
@@ -23007,9 +23007,9 @@ func defaultColumnOpclassNameForType(typeName string) (string, bool) {
 // pg_opclass scan covering both). Returns 0 when the name isn't found for
 // that method, so the caller falls back to the column's default opclass.
 // M0122-0007 follow-up.
-func (c *InMemory) resolveColumnOpclassOID(name string, methodOID uint32) uint32 {
+func (c *InMemory) resolveColumnOpclassOID(name string, methodOID, dbOid uint32) uint32 {
 	for _, uoc := range c.ListUserOperatorClasses() {
-		if uoc.Method == methodOID && uoc.Name == name {
+		if NamespaceDBOid(uoc.DBOid) == NamespaceDBOid(dbOid) && uoc.Method == methodOID && uoc.Name == name {
 			return uoc.OID
 		}
 	}
@@ -23029,9 +23029,9 @@ func (c *InMemory) resolveColumnOpclassOID(name string, methodOID uint32) uint32
 // internal/executor/pg18_user_catalog_rows.go, used for restart recovery and
 // a real PG standby's direct heap scan) share one resolution path instead of
 // two that could silently diverge. M0122-0007 follow-up.
-func (c *InMemory) ResolveIndexColumnOpclassOID(explicitName string, t Type, methodOID uint32) uint32 {
+func (c *InMemory) ResolveIndexColumnOpclassOID(explicitName string, t Type, methodOID, dbOid uint32) uint32 {
 	if explicitName != "" {
-		if oid := c.resolveColumnOpclassOID(explicitName, methodOID); oid != 0 {
+		if oid := c.resolveColumnOpclassOID(explicitName, methodOID, dbOid); oid != 0 {
 			return oid
 		}
 	}

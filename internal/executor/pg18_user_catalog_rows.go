@@ -1508,7 +1508,7 @@ func indexKeyClasses(cat catalog.Catalog, idx *catalog.Index) (classes, collatio
 		} else if col := findColumnByName(idx.Table, name); col != nil {
 			typ = col.Type
 		}
-		classes[i] = cat.ResolveIndexColumnOpclassOID(class, typ, method)
+		classes[i] = cat.ResolveIndexColumnOpclassOID(class, typ, method, idx.Table.DBOid)
 		// Without COLLATE it is that of the column or the expression. A zero for a
 		// collatable key makes PostgreSQL refuse each use of the index (42P22).
 		oid := cat.ResolveIndexColumnCollationOID(collation)
