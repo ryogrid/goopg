@@ -3230,7 +3230,13 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 	}
 	if kind != 0 {
 		t := catalog.Type{Name: name, IsArray: isArray, Class: kind}
-		if kind != catalog.ClassEnum && kind != catalog.ClassComposite {
+		switch kind {
+		case catalog.ClassEnum:
+		case catalog.ClassComposite:
+			if _, ok := cat.RowTypeName(typOID); !ok {
+				t.Class = 0 // a base type
+			}
+		default:
 			rt, _ := cat.RangeTypeName(typOID)
 			t.Class = rt.Class
 		}

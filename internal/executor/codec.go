@@ -100,23 +100,11 @@ func appendRowPGCtx(out []byte, cols []catalog.Column, row Row, ctx *Context, po
 			continue
 		}
 		if d.Kind == KindToastPointer {
-			// Encode as PG external varlena reference: VARATT_IS_1B_E (0x01)
-			// followed by a 12-byte pointer = 13 bytes total.
-			// 0x01 is reserved in PG's varlena encoding as the 1-byte external
-			// marker; it can never be a data varlena (0x01>>1=0 = zero-length).
-			// This avoids the 0x1B collision where any 12-char string also
-			// produces header (13<<1)|1 = 0x1B and was misidentified as TOAST.
-			// Aligned to 4 bytes (PG TOAST pointers are int-aligned).
-			off = alignPhysicalPGOffset(off, 4)
-			ptr := d.BytesValue()
-			buf := make([]byte, 13)
-			buf[0] = 0x01 // VARATT_IS_1B_E: external varlena, unambiguous
-			copy(buf[1:], ptr)
-			for len(out) < off+13 {
-				out = append(out, 0)
-			}
-			copy(out[off:off+13], buf)
-			off += 13
+			// The byte 0x01 of an external value and the 12 bytes of its pointer. Not
+			// aligned, whatever the type is (fill_val): a reader takes a zero byte for
+			// the padding of the type, which can go beyond the pointer.
+			out = append(append(out, 0x01), d.BytesValue()[:12]...)
+			off = len(out)
 			continue
 		}
 		if stored, ok := appendUsualValue(out, c, d); ok {
