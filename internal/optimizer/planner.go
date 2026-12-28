@@ -15363,6 +15363,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	if err != nil {
 		return nil, err
 	}
+	if s.OnConflict != nil && slices.ContainsFunc(d.tbl.Rules, func(r catalog.RuleInfo) bool { return r.Event == "UPDATE" }) {
+		return nil, errOnConflictRules()
+	}
 	tbl = d.tbl
 	resolveTbl, viewCheckQual, viewCheckNames := d.proxy, d.check, d.checkNames
 	var viewDefaults map[int]parser.Expr
