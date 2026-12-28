@@ -50,6 +50,7 @@ SELECT upper($1), md5($1) | 02001
 SELECT concat($1::text, 'x') | 02001
 SELECT coalesce($1, 'z') | 02001
 SELECT coalesce($1, 0) | 02001
+SELECT coalesce($1, '00000000-0000-0000-0000-000000000001'::uuid), ARRAY['10.0.0.1'::inet, $2] | NULL | 10.0.0.2
 SELECT CASE WHEN id = 1 THEN $1 ELSE 'q' END FROM t WHERE id < 3 ORDER BY id | 02001
 SELECT CASE WHEN id = 1 THEN $1 ELSE 2.5 END FROM t WHERE id < 3 ORDER BY id | 7
 SELECT CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN $1 END FROM t WHERE id < 3 ORDER BY id | 7

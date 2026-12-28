@@ -625,7 +625,7 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 			return nil, err
 		}
 		user = user || castsByUser(cat, out[i], e)
-		if builtin && out[i] == e && types[i] != common && c.GetElementType(common) == 0 {
+		if builtin && out[i] == e && types[i] != common && c.GetElementType(common) == 0 && !isOpenParam(e) {
 			out[i] = &CastExpr{pos: e.Pos(), Operand: e, TargetType: c.GoopgTypeName(common), SourceType: exprType(e).Name}
 		}
 	}
