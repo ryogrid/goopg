@@ -2870,7 +2870,8 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 			if uint32(decoded[0].Int) < catalog.FirstUserOID {
 				return nil, false, errSkipBuiltinRow
 			}
-			sort, _ := strconv.ParseFloat(decoded[2].Format(), 64)
+			// The values of the type have it as a float4.
+			sort, _ := strconv.ParseFloat(decoded[2].Format(), 32)
 			return labelRow{
 				oid:   uint32(decoded[0].Int),
 				typid: uint32(decoded[1].Int),
