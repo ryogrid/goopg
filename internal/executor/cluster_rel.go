@@ -19,6 +19,11 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	if tbl.IsMatView && !tbl.IsPopulated {
 		return nil
 	}
+	restore, err := restrictSearchPath(ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	oldRel := ctx.Catalog.RelFileNode(tbl)
 	horizon := indexBuildHorizon(ctx, tbl)
 	// It freezes all that it can: the ages of the settings are for a VACUUM that

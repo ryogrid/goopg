@@ -242,7 +242,7 @@ func boundToTable(ctx *Context, e parser.Expr, tbl *catalog.Table) parser.Expr {
 
 // checkIndexPredicateMutability is CheckPredicate (indexcmds.c:1843).
 func checkIndexPredicateMutability(pred parser.Expr, tbl *catalog.Table, ctx *Context, pos int) error {
-	return checkMutable(ctx, pred, tbl, pos, "functions in index predicate must be marked IMMUTABLE")
+	return checkIndexMutable(ctx, pred, tbl, pos, "functions in index predicate must be marked IMMUTABLE")
 }
 
 // checkMutable raises message if contain_mutable_functions_after_planning is true for e
@@ -255,9 +255,28 @@ func checkMutable(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, mess
 	return err
 }
 
-func checkPlanned(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, message string) (constant bool, err error) {
+// checkIndexMutable is checkMutable under the search path of DefineIndex.
+func checkIndexMutable(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, message string) error {
+	if e == nil {
+		return nil
+	}
 	e = boundToTable(ctx, e, tbl)
-	traits, err := optimizer.TraitsAfterPlanning(e, storedPlanCatalog(ctx), tbl)
+	cat := withFixedPath(storedPlanCatalog(ctx))
+	restore, err := restrictSearchPath(ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
+	_, err = checkBound(ctx, e, cat, tbl, pos, message)
+	return err
+}
+
+func checkPlanned(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, message string) (constant bool, err error) {
+	return checkBound(ctx, boundToTable(ctx, e, tbl), storedPlanCatalog(ctx), tbl, pos, message)
+}
+
+func checkBound(ctx *Context, e parser.Expr, cat catalog.Catalog, tbl *catalog.Table, pos int, message string) (constant bool, err error) {
+	traits, err := optimizer.TraitsAfterPlanning(e, cat, tbl)
 	if err != nil {
 		return false, planErrorAsExec(err)
 	}
@@ -272,7 +291,7 @@ func checkPlanned(ctx *Context, e parser.Expr, tbl *catalog.Table, pos int, mess
 // for plain column keys — those are Vars upstream and are never tested.
 func checkIndexExprMutability(exprs []parser.Expr, tbl *catalog.Table, ctx *Context, pos int) error {
 	for _, e := range exprs {
-		if err := checkMutable(ctx, e, tbl, pos, "functions in index expression must be marked IMMUTABLE"); err != nil {
+		if err := checkIndexMutable(ctx, e, tbl, pos, "functions in index expression must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 	}

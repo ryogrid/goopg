@@ -100,6 +100,11 @@ func (o *vacuumOp) truncates(vs *parser.VacuumStmt, tbl *catalog.Table) bool {
 // holds the VACUUM gate of the relation from here to the end.
 func (o *vacuumOp) vacuumRelation(vs *parser.VacuumStmt, vt vacuumTarget, rel storage.RelFileNode, ages vacuum.FreezeAges) (vacuum.Stats, error) {
 	ctx, tbl := o.ctx, vt.tbl
+	restore, err := restrictSearchPath(ctx)
+	if err != nil {
+		return vacuum.Stats{}, err
+	}
+	defer restore()
 	start := time.Now()
 	opts := vacuum.VacuumOptions{
 		FSM: ctx.FSM, VM: ctx.VM, MultiXact: ctx.MultiXact, Delay: ctx.VacuumDelay,

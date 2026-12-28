@@ -162,6 +162,11 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 		}
 		defer release()
 	}
+	restore, err := restrictSearchPath(ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	start := time.Now()
 	selected := columnsToAnalyze(tbl, cols)
 	var indexes []*catalog.Index // with expressions, unless there is a column list

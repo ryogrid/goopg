@@ -559,6 +559,7 @@ data directories of older versions (P14-22 and the like come last).
   an index, a partition key or a generated column if one overload is not immutable; casts and operators were never asked, so an index on
   `(a::date)`, `(c::text)` or `(d > c)` of a date and a timestamptz was made. Now the planned expression decides. Left: `d = ANY (ARRAY[c])`
   of a date and a timestamptz is taken
+- [ ] P17-225 The CONTEXT of PL/pgSQL names the function as the search path of the moment of the error wants it (`public.f(integer)`); PostgreSQL keeps the name from the first use in the session
 - [ ] P17-224 A partial index gives no parameterized path to most joins: `a JOIN u ON a.k = u.k WHERE a.v = 5` with an index a(k, id)
   WHERE v = 5 is a hash join, in PostgreSQL a nested loop with `Index Cond: (k = u.k)`. The number of entries of such an index is estimated
   from its predicate, so the noise of a division can cost one page more (`numIndexPages` in costindex.go)
@@ -850,7 +851,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P16-47 pgbench takes 2 to 7 % more instructions per transaction after wave 2 than after wave 1: find what costs it
 - [ ] P16-48 The support functions of a user-defined operator family are used by no sort, merge or hash; `ORDER BY ... USING` such an operator is 0A000
 - [x] P16-49 (done) An index on a user's function was used neither for WHERE nor for ORDER BY and had no statistics: its key type was looked up without a catalog, so the index had the old key format without order. EXPLAIN shows an inlined function as PostgreSQL does. Along with it: keys that are domains and arrays; `CREATE INDEX` looked for the function's volatility in the database postgres; ALTER COLUMN TYPE did not refuse a type that the function of an index does not take, which lost the entries; the expression is resolved once for a statement instead of for each row (CREATE INDEX on 100,000 rows 0.9 s -> 0.13 s). `id::int` on an integer column kept its cast, so that no index was used. Tests: tables/index_user_function, tables/cast_to_own_type
-- [ ] P17-201 CREATE INDEX, REINDEX, ANALYZE, VACUUM and CLUSTER run functions with the search path of the session; PostgreSQL restricts it (RestrictSearchPath), so that a function that names a type of `public` without the schema fails
+- [x] P17-201 (done, test: script types/restricted_search_path) CREATE INDEX, REINDEX, ANALYZE, VACUUM, CLUSTER and the filling of a materialized view ran functions with the search path of the session; it is `pg_catalog, pg_temp` now, while the names in the expressions and the query themselves are the stored ones. Recorded only: PostgreSQL runs this work as the owner of the table too (SECURITY_RESTRICTED_OPERATION), and `restrict_nonsystem_relation_kind = 'view'` has no effect
 - [ ] P17-202 An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
 - [ ] P17-204 Wrong rows are accepted: a unique index `on t (f(a)) nulls not distinct` over an expression does not refuse a second row for which f returns NULL (resolveNNDKeyColsFromRow knows columns only)
 - [ ] P17-205 `exclude using btree (f(a) with =)`, an expression in an exclusion constraint, is a syntax error

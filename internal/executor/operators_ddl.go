@@ -14550,6 +14550,12 @@ func autoVacuumingActive(ctx *Context) bool {
 // unique (which also drives idx.Unique upstream in createBTreeIndex); every
 // caller other than the ALTER-EXCLUDE btree build passes checkDup == unique.
 func (o *ddlOp) bulkBuildBTreeFull(idx *catalog.Index, idxRel storage.RelFileNode, tbl *catalog.Table, cols []*catalog.Column, keyExprs []optimizer.Expr, unique, checkDup, nullsNotDistinct bool, indexName string, pos int, predExpr optimizer.Expr) error {
+	// index_build. The expressions are resolved already.
+	restore, err := restrictSearchPath(o.ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	entries, err := o.collectBTreeEntries(idx, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, indexName, pos, predExpr)
 	if err != nil {
 		return err
@@ -20429,19 +20435,12 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	if err := analyzer.Analyze(s.Query, o.planCatalog()); err != nil {
 		return ctasError(err, "42P01", s.Pos())
 	}
-	var selectPlan optimizer.Node
-	var err error
-	if s.WithNoData {
-		// WITH NO DATA: use schema-only planning that suppresses runtime
-		// evaluation errors (e.g. division by zero) — the query will never execute.
-		selectPlan, err = optimizer.PlanSchemaOnly(s.Query, o.planCatalog())
-	} else {
-		selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return planInStatement(o.ctx, s.Query, o.planCatalog()) })
-	}
+	// Only for the columns; the view is filled as REFRESH does it.
+	columns, err := optimizer.PlanSchemaOnly(s.Query, o.planCatalog())
 	if err != nil {
 		return planErrorAsExec(err)
 	}
-	schema := selectPlan.Output()
+	schema := columns.Output()
 	if schema == nil {
 		return &ExecError{Code: "42P10", Pos: s.Pos(), Message: "materialized view query has no output columns"}
 	}
@@ -20514,9 +20513,19 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// Populate immediately unless WITH NO DATA (whose tag stays
 	// CREATE MATERIALIZED VIEW, matview.c:389's else-arm).
 	if !s.WithNoData {
+		planCat := optimizer.ViewCatalog(withFixedPath(storedPlanCatalog(o.ctx)), tbl)
+		restore, err := restrictSearchPath(o.ctx)
+		if err != nil {
+			return err
+		}
+		defer restore()
+		plan, err := planLocked(o.ctx, func() (optimizer.Node, error) { return planInStatement(o.ctx, tbl.View, planCat) })
+		if err != nil {
+			return planErrorAsExec(err)
+		}
 		o.reportProcessed = true
 		rel := o.ctx.Catalog.RelFileNode(tbl)
-		if err := o.fillMatView(selectPlan, func(row Row) error {
+		if err := o.fillMatView(plan, func(row Row) error {
 			o.processed++
 			return writeHeapRow(o.ctx, rel, tbl.Columns, row)
 		}); err != nil {
@@ -20590,10 +20599,15 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	// comment) — the raw o.ctx.Catalog previously used here made REFRESH
 	// MATERIALIZED VIEW fail with a bogus error on any non-default database
 	// whose matview's FROM-table lives under that same non-default dbOid.
-	planCat := optimizer.ViewCatalog(storedPlanCatalog(o.ctx), tbl)
+	planCat := optimizer.ViewCatalog(withFixedPath(storedPlanCatalog(o.ctx)), tbl)
 	if err := analyzer.Analyze(tbl.View, planCat); err != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
+	restore, err := restrictSearchPath(o.ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	// The query runs as the owner (RefreshMatViewByOid).
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
 		if name, ok := im.RoleNameAtOID(tbl.OwnerOID()); ok {

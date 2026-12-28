@@ -1,0 +1,229 @@
+-- Maintenance work runs functions with the search path pg_catalog, pg_temp, but
+-- finds what the expressions themselves name.
+create function plus1(int) returns int language sql immutable as 'select $1 + 1';
+CREATE FUNCTION
+create function hidden(int) returns int language plpgsql immutable as 'begin return plus1($1); end';
+CREATE FUNCTION
+create function qualified(int) returns int language plpgsql immutable as 'begin return public.plus1($1); end';
+CREATE FUNCTION
+create function path(int) returns text language plpgsql immutable as 'begin return current_setting(''search_path''); end';
+CREATE FUNCTION
+create type mood as enum ('sad', 'ok');
+CREATE TYPE
+create function same(int, int) returns boolean language sql immutable as 'select $1 = $2';
+CREATE FUNCTION
+create operator === (leftarg = int, rightarg = int, function = same);
+CREATE OPERATOR
+\c
+You are now connected to database "postgres" as user "postgres".
+create table t (a int, b text); insert into t values (1, 'ok'), (2, 'sad');
+CREATE TABLE
+INSERT 0 2
+create index on t (hidden(a)); create unique index on t (hidden(a)); create index concurrently on t (hidden(a)); create index on t (a) where hidden(a) > 0;
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+create index t_path on t (path(a)); select count(*) from t where path(a) = 'pg_catalog, pg_temp'; set enable_seqscan = off; select path(a), a from t order by path(a), a; reset enable_seqscan;
+CREATE INDEX
+ count 
+-------
+     0
+(1 row)
+
+SET
+      path       | a 
+-----------------+---
+ "$user", public | 1
+ "$user", public | 2
+(2 rows)
+
+RESET
+create index on t (qualified(a)); create index on t (plus1(a)); create index on t ((a === 1)); create index on t ((case when a === 1 then 'ok'::mood end));
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+reindex table t; vacuum full t; cluster t using t_path; analyze t; vacuum analyze t; select * from t order by a;
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ANALYZE
+VACUUM
+ a |  b  
+---+-----
+ 1 | ok
+ 2 | sad
+(2 rows)
+
+set search_path = public, pg_catalog; create index on t (hidden(a)); show search_path; reset search_path;
+SET
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+    search_path     
+--------------------
+ public, pg_catalog
+(1 row)
+
+RESET
+create table e (a int); create index e_hidden on e (hidden(a)); insert into e values (1);
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+reindex index e_hidden; reindex table e; vacuum full e; cluster e using e_hidden; analyze e; vacuum e; select * from e;
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+VACUUM
+ a 
+---
+ 1
+(1 row)
+
+begin; set local search_path = public; reindex index t_path; show search_path; savepoint s; reindex table e; rollback to s; show search_path; commit; show search_path;
+BEGIN
+SET
+REINDEX
+ search_path 
+-------------
+ public
+(1 row)
+
+SAVEPOINT
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ROLLBACK
+ search_path 
+-------------
+ public
+(1 row)
+
+COMMIT
+   search_path   
+-----------------
+ "$user", public
+(1 row)
+
+create materialized view m1 as select hidden(a) h from t; create materialized view m2 as select path(a) p, plus1(a), a === 1 o, 'ok'::mood m from t; select * from m2;
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+SELECT 2
+          p          | plus1 | o | m  
+---------------------+-------+---+----
+ pg_catalog, pg_temp |     2 | t | ok
+ pg_catalog, pg_temp |     3 | f | ok
+(2 rows)
+
+refresh materialized view m2; select * from m2; create unique index on m2 (plus1); refresh materialized view concurrently m2; select * from m2;
+REFRESH MATERIALIZED VIEW
+          p          | plus1 | o | m  
+---------------------+-------+---+----
+ pg_catalog, pg_temp |     2 | t | ok
+ pg_catalog, pg_temp |     3 | f | ok
+(2 rows)
+
+CREATE INDEX
+REFRESH MATERIALIZED VIEW
+          p          | plus1 | o | m  
+---------------------+-------+---+----
+ pg_catalog, pg_temp |     2 | t | ok
+ pg_catalog, pg_temp |     3 | f | ok
+(2 rows)
+
+create materialized view m3 as select hidden(a) h from t with no data; refresh materialized view m3; select * from m3;
+CREATE MATERIALIZED VIEW
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  materialized view "m3" has not been populated
+HINT:  Use the REFRESH MATERIALIZED VIEW command.
+alter table t add check (hidden(a) > 0); alter table t add g int generated always as (hidden(a)) stored; select a, g from t order by a; alter table t alter a type bigint using hidden(a);
+ALTER TABLE
+ERROR:  function plus1(integer) does not exist
+LINE 1: plus1($1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  plus1($1)
+CONTEXT:  PL/pgSQL function public.hidden(integer) line 1 at RETURN
+ERROR:  column "g" does not exist
+LINE 1: select a, g from t order by a;
+                  ^
+ERROR:  cannot alter type of a column used by a view or rule
+DETAIL:  rule _RETURN on materialized view m2 depends on column "a"
