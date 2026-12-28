@@ -607,9 +607,13 @@ data directories of older versions (P14-22 and the like come last).
   that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
   Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
 - [ ] P17-185 [recorded: ledger M0149-0001h1a80] EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan counts all columns; a Result
+- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan below another node counts all columns (that of the first line: P18-207); a Result
   that returns nothing has rows=1 (0 in PostgreSQL); no Batches of a HashAggregate with grouping sets; `::text[]` of an InitPlan's
   varchar[] value; a CTE that only a subquery reads is missing if the condition is false; the outer condition of a lateral left join
   is a Filter of the Subquery Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL
+- [x] P18-207 (done) EXPLAIN showed the width of the column types of the whole table, not that of the target list from the statistics. A postgres_fdw
+  with use_remote_estimate reads it, so a goopg shard changed the plans of a PostgreSQL coordinator (TPC-H Q13 and Q14; Q14 needed six times
+  the instructions). Test: script tables/explain_width. Left: UNION ALL and DML with RETURNING have the widths of the types
 - [x] P17-186 (done) Parallel grouping with `enable_sort = off` took a disabled Sort, not a Partial HashAggregate: the arms of the split did not
   count disabled nodes. The hash table of the partial step was priced with the width of all columns, that of the final step with the input's
   width and not that of the partial groups, so with a small `work_mem` the split looked too expensive. Test: script

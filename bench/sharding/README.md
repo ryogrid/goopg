@@ -825,3 +825,115 @@ favour parallel query (`parallel_setup_cost` 0, minimum parallel scan
 sizes 0, partitionwise on). A larger scale factor, a cold cache, or
 default settings can move individual queries either way; nothing here
 says what a second machine would do.
+
+# A goopg shard and a PostgreSQL shard in one cluster
+
+`mixed.sh` makes four servers on this machine and compares them:
+
+| port | server | used as |
+|---|---|---|
+| `PORT` (5614) | goopg | coordinator |
+| `PORT + 1` | goopg | shard 1 |
+| `PORT + 2` | PostgreSQL 18 | shard 2 |
+| `PORT + 3` | PostgreSQL 18 | the same tables without shards, and a second coordinator over the same two shards |
+
+```bash
+export DATA=/var/tmp/mixed GOOPG=$PWD/bin/goopg PGBIN=/usr/lib/postgresql/18/bin
+export PG_OPTIONS="-c fsync=off -c max_prepared_transactions=2"
+bench/sharding/mixed.sh up
+bench/sharding/mixed.sh sql                    # or: sql queries writes
+bench/sharding/mixed.sh failures
+SOURCE=127.0.0.1:5432/tpch SF=0.1 bench/sharding/mixed.sh tpch
+bench/sharding/mixed.sh down
+```
+
+The scripts are in `internal/testport/testdata/fdwmixed`. Each runs behind both
+coordinators, and also behind a PostgreSQL coordinator with two PostgreSQL shards, so
+that a difference can be assigned: `NAME-goopg-shard` compares the shards behind the same
+coordinator, `NAME-goopg-coordinator` the coordinators over the same shards. The complete
+output is compared: rows, command tags, messages, and in `plans` the plans with the remote
+statements. `failures` kills shard 1 and then shard 2 in a query, in a write, in a write in
+a savepoint and at `COMMIT`, with `parallel_commit` off and on.
+`TestPort_PostgresFdwMixedShards` runs `sql` and a part of `failures`.
+
+## What a sharded table does not do, with either engine
+
+- **An `UPDATE` of the partition key does not move a row to another shard.** `postgres_fdw`
+  sends the `UPDATE` to the shard that has the row, and the row stays there. If the remote
+  table has a `CHECK` constraint for its part of the keys, the statement fails; **without
+  one the row is silently in the wrong partition**, and queries that prune partitions no
+  longer find it. So give each remote table the `CHECK` constraint of its partition, and
+  move a row with `DELETE` and `INSERT`:
+
+  ```sql
+  WITH d AS (DELETE FROM t WHERE k = 1 RETURNING *) INSERT INTO t SELECT 101, v FROM d;
+  ```
+
+- `COMMIT` is not atomic over the shards: there is no two-phase commit in `postgres_fdw`.
+  If a shard is lost while the coordinator commits, the other one has committed or not,
+  depending on which came first. That order is the one of `postgres_fdw_get_connections()`
+  and follows from the OIDs of the user mappings.
+- `FOR UPDATE NOWAIT` and `SKIP LOCKED` are not sent to a shard: the query waits.
+- Two sessions that wait for each other on different shards are not seen as a deadlock by
+  any server. Set a `lock_timeout` for the sessions on the shards:
+  `ALTER SERVER s1 OPTIONS (ADD options '-c lock_timeout=3s')`.
+- The order of text is that of the shard. A `MergeAppend` over shards needs the same
+  collation everywhere: use a database locale that both engines have, for example `C`.
+
+## Results of 2026-12-28
+
+goopg 803017296 with P18-207, PostgreSQL 18.3 (built with assertions), all servers on one
+machine, `work_mem` 4MB on all of them.
+
+- `sql`: all outputs equal: 13 comparisons of queries, plans, types, writes, transactions
+  and two sessions. `failures`: all 9 comparisons equal. One plan is not in the script,
+  because goopg shows the sort key of a column with its own collation without `COLLATE "C"`.
+- `tpch`: the 22 queries give the rows of the single server at SF 0.1 and at SF 1, behind
+  both coordinators. This was compared before P18-207 and with goopg's default `work_mem`
+  of 512MB on the goopg servers.
+- P18-207 was found here: the width in the estimates of a goopg shard was too large, and a
+  PostgreSQL coordinator planned Q13 and Q14 differently because of it. Q14 needed 90 G
+  instructions on all servers together, and 14.7 G since.
+
+Instructions of all servers together (10^9), one run:
+
+| | single PostgreSQL | PostgreSQL over two PostgreSQL shards | PostgreSQL over both engines | goopg over both engines |
+|---|---|---|---|---|
+| Q12 | 23.0 | 19.1 | 17.6 | 17.6 |
+| Q14 | 13.4 | 15.1 | 14.2 | 13.6 |
+| Q18 | 80.7 | 191.1 | 200.6 | 139.0 |
+| Q9 | not measured | 371.7 | 422.5 | 366.2 |
+| Q9, `enable_nestloop = off` | not measured | 167.9 | 176.9 | 129.3 |
+
+Seconds at SF 1, the better of two runs. The machine had a load of about 25 from other work
+and its clock was not reliable, so only large differences mean something:
+
+| | single PostgreSQL | PostgreSQL coordinator | goopg coordinator |
+|---|---|---|---|
+| Q1 | 6.2 | 16.8 | 13.2 |
+| Q2 | 0.4 | 11.6 | 7.9 |
+| Q3 | 2.2 | 2.1 | 1.9 |
+| Q4 | 0.8 | 2.2 | 2.6 |
+| Q5 | 1.2 | 2.3 | 2.6 |
+| Q6 | 2.2 | 1.8 | 1.4 |
+| Q7 | 1.7 | 4.6 | 4.0 |
+| Q8 | 0.7 | 2.8 | 2.0 |
+| Q10 | 3.1 | 3.9 | 4.0 |
+| Q11 | 0.1 | 1.7 | 1.1 |
+| Q12 | 2.7 | 1.9 | 1.8 |
+| Q13 | 2.5 | 3.6 | 3.6 |
+| Q14 | 2.5 | 1.8 | 1.6 |
+| Q15 | 4.8 | 5.0 | 4.6 |
+| Q16 | 1.1 | 2.4 | 2.3 |
+| Q17 | 2.1 | 7.9 | 0.5 |
+| Q18 | 8.7 | 13.9 | 9.5 |
+| Q19 | 0.1 | 1.0 | 0.6 |
+| Q20 | 0.2 | 14.1 | 11.7 |
+| Q21 | 4.2 | 16.5 | 14.2 |
+| Q22 | 0.2 | 6.6 | 5.3 |
+
+**Q9** is slow over shards with either engine: about 5 minutes on each of the three
+clusters, and 100 seconds on the single server in the one run made there. The join of
+`lineitem` and `partsupp` is estimated at 165 to 206 rows and has very many more, and each
+of them costs remote queries for its order. With `SET enable_nestloop = off` for this
+query it took 16 to 28 seconds.

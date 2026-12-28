@@ -429,6 +429,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	// the projection is part of the parent / scan's render.
 	if p, ok := n.(*optimizer.Project); ok {
 		reg.noteResult(p)
+		reg.noteTarget(p)
 		// R32 (K42): a Project's targets can carry sublinks (Q9's
 		// fifteen targetlist CASE subqueries) with no detail line to
 		// visit them — the Result-arm precedent in
@@ -551,6 +552,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		// `rows=` comes from the SAME carrier since C-20a's successor, so the
 		// line no longer states one estimator's costs beside another's rows.
 		est, startup, total, width := explainNodeCostFields(rowSrc, est)
+		width = reg.lineWidth(width)
 		if v, ok := n.(*optimizer.Values); ok && attachedFilterNode != nil && reg.results[v] != nil {
 			width = optimizer.TupleWidth(reg.results[v].Output())
 		}
@@ -661,6 +663,30 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		walkPlanFiltered(c, ci, rows, opts, nil, nil, reg)
 		restore()
 	}
+}
+
+// noteTarget remembers the width of the statement's target list, which the first line
+// shows: the node that computes it for PostgreSQL has the columns of its relation here.
+func (reg *subPlanReg) noteTarget(p *optimizer.Project) {
+	if reg == nil || reg.root != optimizer.Node(p) || len(p.Output()) == 0 || srfNeedsResultAbove(p) {
+		return
+	}
+	in := skipProjects(p)
+	for f, ok := in.(*optimizer.Filter); ok; f, ok = in.(*optimizer.Filter) {
+		in = skipProjects(f.Child)
+	}
+	if _, foreign := in.(*optimizer.ForeignScan); !foreign { // that has the remote width
+		reg.rootWidth = optimizer.DisplayWidth(p)
+	}
+}
+
+// lineWidth is the width for the line of a node, whose estimates have width.
+func (reg *subPlanReg) lineWidth(width int) int {
+	if reg == nil || reg.rootWidth == 0 {
+		return width
+	}
+	width, reg.rootWidth = reg.rootWidth, 0
+	return width
 }
 
 // noteResult remembers the target list of a Result without a FROM item, for costSource.
@@ -5058,6 +5084,8 @@ type subPlanReg struct {
 	// (targetList).
 	root    optimizer.Node
 	targets map[optimizer.Node][]optimizer.OutputEntry
+	// rootWidth is that of root's target list, until the first line has shown it.
+	rootWidth int
 	// rowNames are the texts of references to whole rows.
 	rowNames map[*optimizer.RowExpr]string
 	// resultShown has the Appends whose Result is printed.
@@ -8656,6 +8684,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 	}
 	if p, ok := n.(*optimizer.Project); ok {
 		reg.noteResult(p)
+		reg.noteTarget(p)
 		// R32 (K42) twin of the walkPlanFiltered Project visit: target
 		// sublinks must assign here or the ANALYZE text path silently
 		// diverges from plain EXPLAIN. Both walkers must agree.
@@ -8760,6 +8789,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			est = 1
 		}
 		est, startup, total, width := explainNodeCostFields(rowSrc, est)
+		width = reg.lineWidth(width)
 		if v, ok := n.(*optimizer.Values); ok && attachedFilterNode != nil && reg.results[v] != nil {
 			width = optimizer.TupleWidth(reg.results[v].Output())
 		}
@@ -9301,14 +9331,14 @@ func explainCostFields(n optimizer.Node, rows int64) (est int64, startup, total 
 	ch := optimizer.InitPlanChargeOf(n)
 	if c, ok := n.(optimizer.PlanCostCarrier); ok {
 		if pc, set := c.PlanCostInfo(); set {
-			return planCostRows(pc.PlanRows, rows), pc.StartupCost + ch, pc.TotalCost + ch, pc.PlanWidth
+			return planCostRows(pc.PlanRows, rows), pc.StartupCost + ch, pc.TotalCost + ch, optimizer.ShownWidth(n, pc)
 		}
 	}
 	d := optimizer.DeriveLegacyDisplayCost(n, rows)
 	if optimizer.ModifiesWithoutRows(n) {
 		return 0, d.StartupCost + ch, d.TotalCost + ch, 0
 	}
-	return planCostRows(d.PlanRows, rows), d.StartupCost + ch, d.TotalCost + ch, d.PlanWidth
+	return planCostRows(d.PlanRows, rows), d.StartupCost + ch, d.TotalCost + ch, optimizer.ShownWidth(n, d)
 }
 
 // explainNodeCostFields is explainCostFields for a node's own line. A
