@@ -243,6 +243,8 @@ type plpgsqlFrame struct {
 	referenced map[*plpgsql.Declaration]catalog.Type
 	// collations are the names in COLLATE of the variables by slot.
 	collations map[int]string
+	// collation is the input collation of the call, which the others have.
+	collation string
 	// parts are the parts of variables that statements assign to.
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// locals are the variables of nested blocks and of loops, by their declaration or loop.
@@ -713,7 +715,7 @@ func boundRoutine(x *optimizer.FuncCall, ctx *Context) *catalog.Routine {
 	if r == nil {
 		return nil
 	}
-	return x.Types.Apply(r)
+	return x.Types.Apply(r).WithInputCollation(x.Collation)
 }
 
 func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
@@ -1111,15 +1113,19 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	for i, t := range types {
 		declared[i] = parameterType(t)
 	}
+	collation := r.InputCollation
+	if len(r.BodyPath) > 0 {
+		collation = "" // parsed at CREATE, without a call
+	}
 	base := ctxPlanCatalog(child)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
 		cp := *sp
-		cp.ParamTypes, cp.ParamValueOf = declared, nil
+		cp.ParamTypes, cp.ParamCollation, cp.ParamValueOf = declared, collation, nil
 		child.PlanCatalog = &cp
 		return
 	}
 	w := catalog.WithSearchPath(base, nil)
-	w.ParamTypes = declared
+	w.ParamTypes, w.ParamCollation = declared, collation
 	child.PlanCatalog = w
 }
 
@@ -1218,7 +1224,9 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
-			_ = op.Close()
+			if err := op.Close(); err != nil {
+				return Datum{}, child.withErrContext(err)
+			}
 		}
 		if ctx != nil {
 			for _, n := range child.TakeNotices() {
@@ -1264,7 +1272,9 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 					return Datum{}, child.withErrContext(nextErr)
 				}
 			}
-			_ = op.Close()
+			if err := op.Close(); err != nil {
+				return Datum{}, child.withErrContext(err)
+			}
 			continue
 		}
 		// Last statement: collect return value.
@@ -1297,6 +1307,10 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 				}
 			}
 		}
+		cols := op.Schema()
+		if err := op.Close(); err != nil {
+			return Datum{}, child.withErrContext(err)
+		}
 		if ctx != nil {
 			for _, n := range child.TakeNotices() {
 				ctx.AddNotice(n)
@@ -1305,7 +1319,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if !gotRow {
 			return NullDatum, nil // the query's coercions had no row to act on
 		}
-		if cols := op.Schema(); len(cols) > 0 {
+		if len(cols) > 0 {
 			if out, _, err = userCast(child, out, cols[0].Type, r.ReturnType, parsefunc.CoerceAssignment); err != nil {
 				return Datum{}, child.withErrContext(err)
 			}
@@ -1574,7 +1588,9 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 					return child.withErrContext(nextErr)
 				}
 			}
-			_ = op.Close()
+			if err := op.Close(); err != nil {
+				return child.withErrContext(err)
+			}
 			continue
 		}
 		// Last statement: collect SETOF rows.
@@ -1632,6 +1648,9 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			if err := result.appendValue(coerced); err != nil {
 				return err
 			}
+		}
+		if err := op.Close(); err != nil {
+			return child.withErrContext(err)
 		}
 		if ctx != nil {
 			for _, n := range child.TakeNotices() {
@@ -1772,6 +1791,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.record, frame.result = rec, result
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -1896,6 +1916,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
@@ -2473,8 +2494,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					}
 				}
 			}
-			op.Close()
-			return nil
+			return op.Close()
 		})
 		if perr != nil {
 			return Datum{}, flowNone, perr
@@ -3066,13 +3086,16 @@ func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog, plann
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	d := row[0].MaterializeArena()
+	if err := op.Close(); err != nil {
+		return Datum{}, catalog.Type{}, err
+	}
 	if out := plan.Output(); len(out) > 0 && d.Kind == KindString && !out[0].Type.IsArray {
 		// The interpreter's own floats are numeric Datums, which an assignment
 		// to an integer rounds; it takes text for a literal.
@@ -3374,7 +3397,7 @@ func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 // if a query was run for it, the type of its result.
 func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum, pe optimizer.Expr, t catalog.Type, err error) {
 	// Any but an immutable expression has a snapshot (exec_eval_simple_expr).
-	if s, ok := ctx.Session.(*BasicSession); ok && !s.modes.snapshotSet && exprHasNonImmutableFunction(e, ctxPlanCatalog(ctx)) {
+	if s, ok := ctx.Session.(*BasicSession); ok && !s.modes.snapshotSet && exprHasNonImmutableFunction(e, ctx) {
 		if err := ctx.takeSnapshot(); err != nil {
 			return d, nil, t, err
 		}
@@ -3497,11 +3520,11 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.T
 	}
 	if slot == nil || nerr == EOF {
 		// No rows ⇒ NULL.
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	row := slotRow(slot)
 	if len(row) == 0 {
-		return Datum{}, catalog.Type{}, nil
+		return Datum{}, catalog.Type{}, op.Close()
 	}
 	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
@@ -3509,6 +3532,9 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, catalog.T
 		return Datum{}, catalog.Type{}, &ExecError{Code: "21000", Message: multipleRowsSubquery}
 	} else if e2 != nil && e2 != EOF {
 		return Datum{}, catalog.Type{}, e2
+	}
+	if err := op.Close(); err != nil {
+		return Datum{}, catalog.Type{}, err
 	}
 	var t catalog.Type
 	if out := plan.Output(); len(out) > 0 {
@@ -3729,7 +3755,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.ParamRef:
 		if v := frame.numbered(x.Number); v != nil {
 			slot := v.slot
+			if frame.collations[slot] != "" {
+				return frame.variableRef(slot, parser.NewColumnRef(x.Pos(), []string{fmt.Sprintf("$%d", x.Number)}))
+			}
 			return &optimizer.ColumnRef{Index: slot, Name: fmt.Sprintf("$%d", x.Number), Type: frame.types[slot]}, nil
+		}
+		if frame != nil && frame.collation != "" {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a parameter with a collation is read by the interpreter"})
 		}
 		p := &optimizer.ParamRef{Number: x.Number}
 		if frame != nil && x.Number >= 1 && x.Number <= len(frame.paramTypes) {
@@ -3801,7 +3833,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 					return nil, &ExecError{Code: "42703", Pos: x.Pos(),
 						Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", which, x.Column)}
 				}
-				return &optimizer.ColumnRef{Index: idx, Name: varKey, Type: frame.types[idx]}, nil
+				return frame.variableRef(idx, &parser.ColumnRef{Column: varKey})
 			}
 		}
 		if x.Schema != "" || x.Table != "" {
@@ -4487,6 +4519,9 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 				val = rec.row[i]
 			}
 			_ = frame.add(rec.prefix+colKey, typ, val)
+			if i, ok := frame.lookup(rec.prefix + colKey); ok && col.Collation != "" && col.Collation != "default" {
+				frame.setCollation(i, col.Collation)
+			}
 		}
 	}
 	// Inject TG_* string variables.
@@ -4600,6 +4635,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	}
 	bindRoutineScope(child, r, nil)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.trig = trig
 	injectTriggerVars(ctx, frame, trig)
 	frame.enter(child, r, block)
@@ -4942,7 +4978,9 @@ func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (rows 
 			}
 			rows++
 		}
-		op.Close()
+		if err := op.Close(); err != nil {
+			return 0, last, hasRows, err
+		}
 		// A DML statement's count is the rows it processed, not the rows
 		// it returned: PG's SPI_processed (FOUND, ROW_COUNT) is es_processed,
 		// the same count as the command tag, so `INSERT …` without

@@ -28,7 +28,9 @@ package optimizer
 
 import (
 	"maps"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -364,6 +366,128 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	if ctx.neededColsKnown {
 		addVirtualSources(ctx, cat)
 	}
+}
+
+// neededWithoutConditions returns the needed names as they are if the scan of a
+// partial index leaves out conditions that its predicate implies, or nil if that is
+// not known. The conditions are given by their conditionKey.
+func neededWithoutConditions(ctx *resolveContext, s *parser.SelectStmt, cat catalog.Catalog) func(map[string]bool) map[string]bool {
+	if !ctx.neededColsKnown || !ctx.outputColsKnown {
+		return nil
+	}
+	key := func(c parser.Expr) string {
+		var names []string
+		walkParserColumnRefs(reflect.ValueOf(c), func(cr *parser.ColumnRef) { names = append(names, cr.Column) }, func(parser.Expr) bool { return false }, 0)
+		return conditionKey(c.Pos(), names)
+	}
+	// Two texts, that of a view and the statement, can have a key twice.
+	first, differ := map[string]parser.Expr{}, map[string]bool{}
+	count := func(c parser.Expr) parser.Expr {
+		k := key(c)
+		if f, dup := first[k]; dup && !reflect.DeepEqual(f, c) {
+			differ[k] = true
+		}
+		first[k] = c
+		return c
+	}
+	mapConditions(s, count)
+	mapPulledConditions(ctx.pulledDerived, count)
+	before := *ctx
+	return func(implied map[string]bool) map[string]bool {
+		keep := func(c parser.Expr) parser.Expr {
+			if k := key(c); implied[k] && !differ[k] {
+				return nil
+			}
+			return c
+		}
+		c := before
+		c.outputCols, c.outputColsKnown = nil, false
+		c.pulledDerived = mapPulledConditions(before.pulledDerived, keep)
+		rest := mapConditions(s, keep)
+		c.neededCols, c.neededColsKnown = withStarColumns(neededColumnNames, rest, &c)
+		addPulledBodyColumnNames(&c)
+		expandWholeRowColumnNames(&c, rest, cat)
+		if !c.neededColsKnown {
+			return nil
+		}
+		return c.neededCols
+	}
+}
+
+// conditionKey identifies a condition of the text after its resolution. A condition
+// made of a part of another has its position, but not all of its columns.
+func conditionKey(pos int, columns []string) string {
+	return strconv.Itoa(pos) + "\x00" + strings.Join(columns, "\x00")
+}
+
+// mapConditions is s with fn applied to the conditions of WHERE and ON and to those of
+// the IN and EXISTS among them; fn returns nil to leave one out.
+func mapConditions(s *parser.SelectStmt, fn func(parser.Expr) parser.Expr) *parser.SelectStmt {
+	list := func(e parser.Expr) (kept parser.Expr) {
+		if e == nil {
+			return nil
+		}
+		for _, c := range collectAndConjuncts(e) {
+			switch x := c.(type) {
+			case *parser.ExistsExpr:
+				cp := *x
+				cp.Subquery = mapConditions(x.Subquery, fn)
+				c = &cp
+			case *parser.UnaryOp:
+				if e, ok := x.Operand.(*parser.ExistsExpr); ok && x.Op == parser.OpNot {
+					sub, cp := *e, *x
+					sub.Subquery = mapConditions(e.Subquery, fn)
+					cp.Operand = &sub
+					c = &cp
+				} else if !hasParserSublink(c) {
+					c = fn(c)
+				}
+			case *parser.InExpr:
+				if x.Subquery != nil {
+					cp := *x
+					cp.Subquery = mapConditions(x.Subquery, fn)
+					c = &cp
+				}
+			default:
+				if !hasParserSublink(c) {
+					c = fn(c)
+				}
+			}
+			switch {
+			case c == nil:
+			case kept == nil:
+				kept = c
+			default:
+				kept = &parser.BinaryOp{Op: parser.OpAnd, Left: kept, Right: c}
+			}
+		}
+		return kept
+	}
+	cp := *s
+	cp.Where = list(s.Where)
+	cp.FromExprs = slices.Clone(s.FromExprs)
+	for i := range cp.FromExprs {
+		joins := slices.Clone(cp.FromExprs[i].Joins)
+		for k := range joins {
+			joins[k].On = list(joins[k].On)
+		}
+		cp.FromExprs[i].Joins = joins
+	}
+	return &cp
+}
+
+// mapPulledConditions is mapConditions for the bodies of pulled-up tables.
+func mapPulledConditions(pulled []*pulledDerivedRel, fn func(parser.Expr) parser.Expr) []*pulledDerivedRel {
+	out := make([]*pulledDerivedRel, len(pulled))
+	for i, r := range pulled {
+		cp := *r
+		if r.body != nil {
+			cp.body = mapConditions(r.body, fn)
+		}
+		cp.inner = mapPulledConditions(r.inner, fn)
+		out[i] = &cp
+	}
+	return out
 }
 
 // addTableColumnNames adds to the needed names, which are those of the

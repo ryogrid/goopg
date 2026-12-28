@@ -4241,6 +4241,7 @@ func (rt *RangeType) OwnerOrDefault() uint32 {
 // UserAggregate holds metadata for a CREATE AGGREGATE user-defined aggregate.
 // Aggregates of one name differ in the database, the schema or the argument types.
 type UserAggregate struct {
+	InputCollation string // as in Routine
 	OID             uint32   // pg_proc.oid / pg_aggregate.aggfnoid (assigned on first RegisterUserAggregate)
 	Name            string
 	ArgTypes        []string // base argument type names (may be empty for zero-arg like count(*))
@@ -5601,7 +5602,7 @@ func (c *InMemory) RegisterUserAggregateDuringRecovery(agg *UserAggregate, schem
 	if c.userAggregates == nil {
 		c.userAggregates = make(map[uint32]*UserAggregate)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{agg.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -19142,7 +19143,7 @@ func (c *InMemory) RegisterUserOperatorDuringRecovery(op *UserOperator, schema s
 	if c.userOperators == nil {
 		c.userOperators = make(map[string]*UserOperator)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{op.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -24660,6 +24661,9 @@ type SearchPathCatalog struct {
 	// ParamDeclaredType). An entry without a name is an undeclared parameter;
 	// nil when the statement has no declared types.
 	ParamTypes []Type
+	// ParamCollation is the collation of the parameters with a type that has one:
+	// the input collation of the call of a function. "" is the default one.
+	ParamCollation string
 	// ParamValueOf gives the value of $n for a custom plan (boundParams of the
 	// planner), nil for a parameter that stays in the plan.
 	ParamValueOf func(n int) *ParamValue
@@ -24844,6 +24848,11 @@ func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 	}
 	t := c.ParamTypes[n-1]
 	return t, t.Name != ""
+}
+
+// ParameterCollation is ParamCollation, if there are parameters.
+func (c *SearchPathCatalog) ParameterCollation() (string, bool) {
+	return c.ParamCollation, c.ParamTypes != nil
 }
 
 // ParamValue is the value that a custom plan has for parameter $n.

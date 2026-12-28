@@ -61,13 +61,13 @@ import (
 // Unknown names are treated as immutable: an index expression naming a
 // function that does not exist at all is a separate error PG raises earlier,
 // and goopg does not raise it yet (ledger M0134-0170b).
-func exprHasNonImmutableFunction(e parser.Expr, cat catalog.Catalog) bool {
+func exprHasNonImmutableFunction(e parser.Expr, ctx *Context) bool {
 	found := false
 	walkParserExprFuncCalls(e, func(fc *parser.FuncCall) {
 		if found {
 			return
 		}
-		if funcCallIsNonImmutable(fc, cat) {
+		if funcCallIsNonImmutable(fc, ctx) {
 			found = true
 		}
 	})
@@ -75,24 +75,9 @@ func exprHasNonImmutableFunction(e parser.Expr, cat catalog.Catalog) bool {
 }
 
 // funcCallIsNonImmutable is the per-call classification described above.
-func funcCallIsNonImmutable(fc *parser.FuncCall, cat catalog.Catalog) bool {
-	if cat != nil {
-		if rs := cat.Routines(); rs != nil {
-			if routines := rs.LookupByName(fc.Name); len(routines) > 0 {
-				for _, r := range routines {
-					if r.Language == "sql" {
-						if sqlRoutineBodyIsVolatile(r.Body, rs) {
-							return true
-						}
-						continue
-					}
-					if r.Volatile != "i" {
-						return true
-					}
-				}
-				return false
-			}
-		}
+func funcCallIsNonImmutable(fc *parser.FuncCall, ctx *Context, active ...*catalog.Routine) bool {
+	if routines := calledRoutines(ctx, fc); len(routines) > 0 {
+		return slices.ContainsFunc(routines, func(r *catalog.Routine) bool { return routineIsMutable(r, ctx, active...) })
 	}
 	// A schema-qualified name is only a built-in when it is pg_catalog's.
 	if fc.Name.Schema != "" && fc.Name.Schema != "pg_catalog" {
@@ -102,59 +87,62 @@ func funcCallIsNonImmutable(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		nonImmutableBuiltinNames[fc.Name.Name]
 }
 
-// sqlRoutineBodyIsVolatile parses a LANGUAGE sql routine body and reports
-// whether the inlined expression would be non-IMMUTABLE. This is the
-// generalisation of the partition-key path's original body scan: it now walks
-// every expression node kind (via walkParserExprFuncCalls) rather than the
-// five it used to, and consults the pg_proc.dat-derived built-in set rather
-// than a 14-name hand list.
-func sqlRoutineBodyIsVolatile(body string, rs *catalog.Routines) bool {
-	stmts, err := parser.Parse(body)
-	if err != nil {
-		// An unparseable body cannot be inlined; PG would take the declared
-		// marker. Callers reach here only for routines already marked
-		// non-immutable-safe, so report "not volatile" and let the declared
-		// marker decide.
-		return false
+// calledRoutines are the functions of users that fc can mean: the one that its stored
+// name has, or those on the search path that take as many arguments.
+func calledRoutines(ctx *Context, fc *parser.FuncCall) []*catalog.Routine {
+	rs := routineRegistry(ctx)
+	if rs == nil {
+		return nil
 	}
-	for _, stmt := range stmts {
-		sel, ok := stmt.(*parser.SelectStmt)
-		if !ok {
-			continue
-		}
-		for _, col := range sel.Targets {
-			found := false
-			walkParserExprFuncCalls(col.Expr, func(fc *parser.FuncCall) {
-				if found {
-					return
-				}
-				if rs != nil {
-					if inner := rs.LookupByName(fc.Name); len(inner) > 0 {
-						for _, r := range inner {
-							if r.Language == "sql" {
-								// Recursive inline. Guard against a self- or
-								// mutually-recursive SQL body by refusing to
-								// re-enter the same source text.
-								if r.Body != body && sqlRoutineBodyIsVolatile(r.Body, rs) {
-									found = true
-								}
-							} else if r.Volatile != "i" {
-								found = true
-							}
-						}
-						return
-					}
-				}
-				if nonImmutableBuiltinNames[strings.ToLower(fc.Name.Name)] {
-					found = true
-				}
-			})
-			if found {
-				return true
+	all := rs.LookupByName(fc.Name)
+	if len(all) == 0 || fc.Name.Schema != "" {
+		return all
+	}
+	var out []*catalog.Routine
+	hidden := map[string]bool{}
+	for _, schema := range searchPathSchemas(ctx) {
+		for _, r := range all {
+			if n := r.NumInputArgs(); r.Schema != schema || hidden[r.Signature()] || len(fc.Args) > n && !slices.Contains(r.ArgModes, "v") {
+				continue
 			}
+			hidden[r.Signature()] = true
+			out = append(out, r)
 		}
 	}
-	return false
+	return out
+}
+
+// routineIsMutable reports whether a call of r is left with something that is not
+// immutable after planning: r itself, or its body if inline_function takes that.
+// active are the functions whose bodies are being read.
+func routineIsMutable(r *catalog.Routine, ctx *Context, active ...*catalog.Routine) bool {
+	if r.Volatile == "i" {
+		return false // a body that is less than that is not taken
+	}
+	if r.Language != "sql" || r.IsProcedure || r.IsWindow || r.SecurityDefiner || r.ReturnsSet || len(r.Config) > 0 ||
+		slices.Contains(active, r) {
+		return true
+	}
+	stmts, err := parser.Parse(r.Body)
+	if err != nil || len(stmts) != 1 {
+		return true
+	}
+	sel, ok := stmts[0].(*parser.SelectStmt)
+	if !ok || !isBareExpression(sel) {
+		return true
+	}
+	types, names := routineInputParams(r)
+	child := *ctx
+	bindRoutineScope(&child, r, types)
+	if sel, ok = bindSQLFuncParams(&child, sel, r.Name, names).(*parser.SelectStmt); !ok {
+		return true
+	}
+	body, _ := bindTreeNames(&child, sel.Targets[0].Expr, "", exprScope{})
+	mutable := false
+	walkParserExprFuncCalls(body, func(fc *parser.FuncCall) {
+		mutable = mutable || funcCallIsNonImmutable(fc, &child, append(active, r)...)
+	})
+	return mutable
 }
 
 // walkParserExprFuncCalls invokes visit for every parser.FuncCall reachable
@@ -245,9 +233,15 @@ func walkParserExprFuncCalls(e parser.Expr, visit func(*parser.FuncCall)) {
 	// descended into per the doc comment above.
 }
 
+// boundToTable is e over tbl with the stored names of the functions that it calls.
+func boundToTable(ctx *Context, e parser.Expr, tbl *catalog.Table) parser.Expr {
+	bound, _ := bindTreeNames(ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
+	return bound
+}
+
 // checkIndexPredicateMutability is CheckPredicate (indexcmds.c:1843).
-func checkIndexPredicateMutability(pred parser.Expr, cat catalog.Catalog, pos int) error {
-	if pred == nil || !exprHasNonImmutableFunction(pred, cat) {
+func checkIndexPredicateMutability(pred parser.Expr, tbl *catalog.Table, ctx *Context, pos int) error {
+	if pred == nil || !exprHasNonImmutableFunction(boundToTable(ctx, pred, tbl), ctx) {
 		return nil
 	}
 	return &ExecError{Code: "42P17", Pos: pos,
@@ -257,12 +251,12 @@ func checkIndexPredicateMutability(pred parser.Expr, cat catalog.Catalog, pos in
 // checkIndexExprMutability is ComputeIndexAttrs' per-expression test
 // (indexcmds.c:2015-2019). exprs is the ColExprs slice, whose entries are nil
 // for plain column keys — those are Vars upstream and are never tested.
-func checkIndexExprMutability(exprs []parser.Expr, cat catalog.Catalog, pos int) error {
+func checkIndexExprMutability(exprs []parser.Expr, tbl *catalog.Table, ctx *Context, pos int) error {
 	for _, e := range exprs {
 		if e == nil {
 			continue
 		}
-		if exprHasNonImmutableFunction(e, cat) {
+		if exprHasNonImmutableFunction(boundToTable(ctx, e, tbl), ctx) {
 			return &ExecError{Code: "42P17", Pos: pos,
 				Message: "functions in index expression must be marked IMMUTABLE"}
 		}

@@ -64,7 +64,7 @@ func callOperatorRoutine(x *optimizer.FuncCall, args []Datum, ctx *Context) (Dat
 	if r.Language == "c" {
 		defer ctx.setCallArgs(x.Args)()
 	}
-	return executeStoredRoutine(r, args, ctx, x.Pos())
+	return executeStoredRoutine(r.WithInputCollation(x.Collation), args, ctx, x.Pos())
 }
 
 // evalOperatorArray is ExecEvalScalarArrayOp: `x op ANY|ALL (array)`.

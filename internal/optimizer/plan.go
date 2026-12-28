@@ -531,6 +531,7 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	Implicit      bool // as in the parse tree
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }
@@ -833,6 +834,8 @@ type BinaryOp struct {
 	// the default one.
 	Collation string
 	of        *patternQual // the match with a pattern that this follows from
+	// counted: the histogram of the column is not in the order of the operator.
+	counted bool
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.

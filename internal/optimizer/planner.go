@@ -287,6 +287,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if err != nil {
 		return node, size, err
 	}
+	if st.regexes && outermost {
+		if err := checkRegexes(node); err != nil {
+			return nil, 0, err
+		}
+	}
 	if st.depth == 1 {
 		node = placeTargets(node, cat, plannerSet.TupleFraction > 0)
 	}
@@ -1076,6 +1081,7 @@ type resolveContext struct {
 	// and the search boundary can license padded holes (M0134-0187).
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool // see neededWithoutConditions
 
 	// outputCols / outputColsKnown: the statement's above-tree needed-column
 	// set (outputColumnNames, pathindexonlyneed.go), computed beside
@@ -2752,6 +2758,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		ctx.neededWithout = neededWithoutConditions(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		// M0145-0003: the WHERE-clause sublinks are pulled up HERE —
 		// PG's pull_up_sublinks position, before join-order search —
@@ -2863,6 +2870,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		ctx.neededWithout = neededWithoutConditions(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		if len(ctx.onSublinks) > 0 {
 			if err := pullUpSublinks(node, nil); err != nil {
@@ -12258,7 +12266,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveBinaryOp(agg.cat, x, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(agg.cat, agg.input, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12308,7 +12316,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, op); ok || err != nil {
+		if e, ok, err := resolveOverloadedOperator(agg.cat, operands{agg.input, []parser.Expr{x.Operand}}, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
 		op = overBaseType(agg.cat, op)
@@ -12360,7 +12368,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: agg.output.schema[b.index].Name, Type: b.typ}, nil
 		}
-		if e, ok, err := resolveRoutineCall(agg.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
+		if e, ok, err := resolveRoutineCall(agg.cat, agg.input, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
 			return e, err
 		}
 		x = systemCall(x)
@@ -12426,7 +12434,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 		}
 		if x.Operator != nil {
-			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
+			return resolveNamedOperator(agg.cat, operands{agg.input, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		if err := resolveMathCall(fc, x, agg.cat); err != nil {
@@ -12584,7 +12592,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveBinaryOp(win.input.cat, x, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(win.input.cat, win.input, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -12631,7 +12639,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, op); ok || err != nil {
+		if e, ok, err := resolveOverloadedOperator(win.input.cat, operands{win.input, []parser.Expr{x.Operand}}, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
 		op = overBaseType(win.input.cat, op)
@@ -12704,7 +12712,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: win.output.schema[b.index].Name, Type: b.typ}, nil
 		}
-		if e, ok, err := resolveRoutineCall(win.input.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
+		if e, ok, err := resolveRoutineCall(win.input.cat, win.input, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
 			return e, err
 		}
 		x = systemCall(x)
@@ -12717,7 +12725,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			args = append(args, pa)
 		}
 		if x.Operator != nil {
-			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
+			return resolveNamedOperator(win.input.cat, operands{win.input, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		if x.Name.String() == "pg_typeof" && len(args) == 1 {
 			return foldPgTypeof(x.Pos(), args[0]), nil
@@ -13540,6 +13548,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	var argExpr2 Expr
 	if len(fc.Args) >= 2 {
 		argExpr2, err = resolveArg(1)
+		if err == nil {
+			err = checkCollations(cat, argExpr, argExpr2)
+		}
 		if err != nil {
 			return AggregateCall{}, err
 		}
@@ -13831,6 +13842,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 						argExpr2, extraArgs = args[1], args[2:]
 					}
 				}
+			}
+			if ua, err = inputCtx.collateAggregate(ua, fc); err != nil {
+				return AggregateCall{}, err
 			}
 			transOps, finalOps := userAggOps(ua, cat)
 			return AggregateCall{
@@ -20646,7 +20660,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveBinaryOp(ctx.cat, x, l, r); ok || err != nil {
+		if e, ok, err := resolveBinaryOp(ctx.cat, ctx, x, l, r); ok || err != nil {
 			return e, err
 		}
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
@@ -20725,7 +20739,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, op); ok || err != nil {
+		if e, ok, err := resolveOverloadedOperator(ctx.cat, operands{ctx, []parser.Expr{x.Operand}}, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
 		if op, err = unaryOperand(ctx.cat, x.Pos(), x.Op, op); err != nil {
@@ -20761,7 +20775,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				return r, err
 			}
 		}
-		if e, ok, err := resolveRoutineCall(ctx.cat, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
+		if e, ok, err := resolveRoutineCall(ctx.cat, ctx, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
 			return e, err
 		}
 		x = systemCall(x)
@@ -20863,7 +20877,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			}
 		}
 		if x.Operator != nil {
-			return resolveNamedOperator(ctx.cat, x.Pos(), *x.Operator, args)
+			return resolveNamedOperator(ctx.cat, operands{ctx, x.Args}, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
@@ -21821,7 +21835,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 	case *IsDistinctFromExpr:
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: remapColumnRefsToSchema(x.Left, oldSchema, newIndex), Right: remapColumnRefsToSchema(x.Right, oldSchema, newIndex), Negated: x.Negated}
 	case *CollateExpr:
-		return &CollateExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), CollationName: x.CollationName}
+		return &CollateExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), CollationName: x.CollationName, Implicit: x.Implicit}
 	case *SortUsing:
 		return x.withOperand(remapColumnRefsToSchema(x.Operand, oldSchema, newIndex))
 	case *RowExpr:
@@ -22104,7 +22118,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 	case *IsDistinctFromExpr:
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: shiftColumnRefsBy(x.Left, delta), Right: shiftColumnRefsBy(x.Right, delta), Negated: x.Negated}
 	case *CollateExpr:
-		return &CollateExpr{pos: x.Pos(), Operand: shiftColumnRefsBy(x.Operand, delta), CollationName: x.CollationName}
+		return &CollateExpr{pos: x.Pos(), Operand: shiftColumnRefsBy(x.Operand, delta), CollationName: x.CollationName, Implicit: x.Implicit}
 	case *SortUsing:
 		return x.withOperand(shiftColumnRefsBy(x.Operand, delta))
 	case *RowExpr:

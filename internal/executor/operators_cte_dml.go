@@ -384,13 +384,17 @@ func (c *cteRows) finish() error {
 type cteCache map[string]*cteRows
 
 // close ends the queries that are not in keep too, which is the enclosing scope.
-func (c cteCache) close(keep cteCache) {
+func (c cteCache) close(keep cteCache) error {
+	var first error
 	for key, r := range c {
 		if keep[key] != r {
-			_ = r.finish()
+			if err := r.finish(); first == nil {
+				first = err
+			}
 			r.store.close()
 		}
 	}
+	return first
 }
 
 func (o *cteScanOp) Open(ctx *Context) error {

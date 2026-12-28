@@ -795,7 +795,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if connTx != nil {
 				var err error
 				if tag, err = closeCursor(connTx, cs.Name); err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 				}
 			}
 			if err := w.WriteCommandComplete(tag); err != nil {
@@ -3246,7 +3246,9 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	}
 	// Before the commit and before the client hears of the end: a subquery can
 	// have a remote cursor open.
-	ctx.CloseSubPlans()
+	if err := ctx.CloseSubPlans(); err != nil {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
 
 	// Emit the statement's queued NOTICE / WARNING messages before
 	// CommandComplete (M0097-0008/0020/0021); executorNoticeFrames is shared

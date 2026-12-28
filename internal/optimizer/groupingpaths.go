@@ -19,6 +19,7 @@ package optimizer
 // (`createAggPlan`, createplansimple.go).
 
 import (
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -627,24 +628,60 @@ func aggInputPGWidth(child Node, agg *Aggregate) int {
 	if len(cols) == 0 {
 		return 0
 	}
-	var stawidths map[string]float64
-	if sr := searchedJoinInputRelOf(child); sr != nil {
-		stawidths = sr.colVarBytes()
-	}
+	width := columnPGWidth(child)
 	w := 0
 	for _, c := range cols {
-		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
-		// average the same way.
-		if sw := int(stawidths[c.Name]); sw > 0 {
-			w += sw
-			continue
-		}
-		w += typeWidth(c.Type)
+		w += width(c)
 	}
 	if w < 1 {
 		w = 1
 	}
 	return w
+}
+
+// columnPGWidth returns the width of a column of child as get_typavgwidth or
+// pg_statistic gives it.
+func columnPGWidth(child Node) func(c SchemaColumn) int {
+	var stawidths map[string]float64
+	if sr := searchedJoinInputRelOf(child); sr != nil {
+		stawidths = sr.colVarBytes()
+	}
+	return func(c SchemaColumn) int {
+		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
+		// average the same way.
+		if sw := int(stawidths[c.Name]); sw > 0 {
+			return sw
+		}
+		return typeWidth(c.Type)
+	}
+}
+
+// partialGroupPGWidth is the width of the target of partially_grouped_rel
+// (make_partial_grouping_target), the rows that a Finalize Aggregate reads: the
+// group columns and the transition states, those of type internal as bytea.
+func partialGroupPGWidth(child Node, agg *Aggregate) int {
+	cols, width := child.Output(), columnPGWidth(child)
+	w := 0
+	for _, g := range agg.GroupExprs {
+		if c, ok := g.(*ColumnRef); ok && c.Index >= 0 && c.Index < len(cols) {
+			w += width(cols[c.Index])
+		} else if t, ok := ExprResultType(g); ok {
+			w += typeWidth(t)
+		}
+	}
+	for i, c := range agg.Aggs {
+		if slices.ContainsFunc(agg.Aggs[:i], func(prev AggregateCall) bool { return sameAggArgs(prev, c) && prev.Name == c.Name }) {
+			continue
+		}
+		state := "int8"
+		if cost, ok := aggCallCost(c); ok {
+			state = cost.TransType
+		} else if c.UserAgg != nil {
+			state = c.UserAgg.SType
+		}
+		w += typeWidth(transStateType(c, state))
+	}
+	return max(w, 1)
 }
 
 // addGroupingPaths is the per-input body of `add_paths_to_grouping_rel`
