@@ -3373,6 +3373,16 @@ func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 	return plpgsqlAssignCoerce(v, boolean, 0, "condition", ctx)
 }
 
+// positionedAtStart gives an error of planning without a position the first one.
+func positionedAtStart(err error) error {
+	var ee *ExecError
+	if errors.As(planErrorAsExec(err), &ee) && ee.Pos == 0 && strings.HasPrefix(ee.Code, "42") {
+		ee.AtStart = true
+		return ee
+	}
+	return err
+}
+
 // evalPLpgSQLTyped is evalPLpgSQLExpr with the expression that was evaluated or,
 // if a query was run for it, the type of its result.
 func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum, pe optimizer.Expr, t catalog.Type, err error) {
@@ -3448,9 +3458,8 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 						ctx.errContexts = outer
 					}
 				})
-				if ee := (*ExecError)(nil); !planned && errors.As(planErrorAsExec(err), &ee) && ee.Pos == 0 && strings.HasPrefix(ee.Code, "42") {
-					ee.AtStart = true // no position is the first one
-					return ee
+				if !planned {
+					err = positionedAtStart(err)
 				}
 				return err
 			})
