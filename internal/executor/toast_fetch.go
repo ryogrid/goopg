@@ -2,15 +2,18 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// fetchToastSlice is heap_fetch_toast_slice: length bytes from offset on of the
-// size bytes that are stored as value id.
-func fetchToastSlice(ctx *Context, mainRel storage.RelFileNode, id uint32, size, offset, length int) ([]byte, error) {
+// fetchToastSlice is heap_fetch_toast_slice: it appends length bytes, from offset
+// on, of those that are stored for ptr to result.
+func fetchToastSlice(ctx *Context, mainRel storage.RelFileNode, ptr varatt.Pointer, offset, length int, result []byte) ([]byte, error) {
+	id, size := ptr.ValueID, ptr.Size()
 	if length == 0 {
-		return []byte{}, nil
+		return result, nil
 	}
 	toast, err := ctx.openToast(mainRel)
 	if err != nil {
@@ -48,7 +51,7 @@ func fetchToastSlice(ctx *Context, mainRel storage.RelFileNode, id uint32, size,
 		return nil, err
 	}
 
-	result := make([]byte, 0, length)
+	result = slices.Grow(result, length)
 	next := start
 	var slot *storage.Slot
 	var block storage.BlockNumber

@@ -670,7 +670,7 @@ func buildCompleteChild(n optimizer.Node, bound int, consumers []optimizer.Expr,
 		}
 		return finishJoinNode(p, left, right, leftBound, rightBound, scope), nil
 	case *optimizer.NestedLoopIndexJoin:
-		if outer, _ := nliReadSets(p, consumerLiveColumns(consumers)); outer != nil {
+		if outer, _ := nliReadSets(p, consumerLiveColumns(consumers), exprReadSet); outer != nil {
 			return buildNLINode(p, bound, func(b int) (Operator, error) {
 				return buildCompleteChild(p.Outer, b, columnRefs(outer), scope)
 			}, scope)

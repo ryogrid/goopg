@@ -70,7 +70,7 @@ func nodeTreeDatum(s string) Datum {
 	if nodes.IsOutOfLine(s) {
 		return NewBytesDatum([]byte(s))
 	}
-	if len(s) > ToastThreshold {
+	if len(s) > toastTupleTarget {
 		if c := pglz.Compress([]byte(s)); c != nil {
 			if blob := pglz.BuildCompressedVarlena(c, len(s)); len(blob) < len(s) {
 				return NewBytesDatum(blob)

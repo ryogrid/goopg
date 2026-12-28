@@ -3,6 +3,7 @@ package catalog
 import (
 	"strconv"
 
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -98,6 +99,29 @@ func (c *InMemory) ToastRelNames(t *Table) (rel, index string) {
 	return c.toastDisplayNameLocked(t.ToastOID(), base), c.toastDisplayNameLocked(t.ToastIndexOID(), base+"_index")
 }
 
+// ToastCols are the columns of every TOAST relation.
+var ToastCols = []Column{
+	{Name: "chunk_id", Type: Type{Name: "oid"}, Ordinal: 0},
+	{Name: "chunk_seq", Type: Type{Name: "int4"}, Ordinal: 1},
+	{Name: "chunk_data", Type: Type{Name: "bytea"}, Ordinal: 2, Storage: "plain"},
+}
+
+// ToastTable describes t's TOAST relation as a table.
+func (c *InMemory) ToastTable(t *Table) *Table {
+	name, _ := c.ToastRelNames(t)
+	return ToastTableNamed(t, name)
+}
+
+// ToastTableNamed is ToastTable with the name known.
+func ToastTableNamed(t *Table, name string) *Table {
+	return &Table{
+		OID: t.ToastOID(), RelFileNodeOID: t.ToastFileOID(), Schema: "pg_toast", Name: name, Columns: ToastCols,
+		DBOid: t.DBOid, Owner: t.OwnerOID(), Tablespace: t.Tablespace,
+		Temp: t.Temp, TempOwner: t.TempOwner, Unlogged: t.Unlogged,
+		RelFrozenXID: t.RelFrozenXID, RelMinMXID: t.RelMinMXID,
+	}
+}
+
 // ToastIndexRelFileNode is the file of the index of the TOAST relation that
 // the table with the file parent has.
 func (c *InMemory) ToastIndexRelFileNode(parent storage.RelFileNode) (storage.RelFileNode, bool) {
@@ -110,4 +134,34 @@ func (c *InMemory) ToastIndexRelFileNode(parent storage.RelFileNode) (storage.Re
 	parent.RelOid, parent.Fork = t.ToastIndexFileOID(), storage.MainFork
 	c.NoteRelfilenumber(parent.DBOid, parent.RelOid, t.ToastIndexOID())
 	return parent, true
+}
+
+// LookupToastTable finds a TOAST relation by its name, which LookupTable does not:
+// the catalog has it only as a part of its table.
+func LookupToastTable(cat Catalog, name parser.ObjectName) (*Table, bool) {
+	if name.Schema != "pg_toast" {
+		return nil, false
+	}
+	db := uint32(0)
+	for {
+		switch c := cat.(type) {
+		case *InMemory:
+			oid, index, ok := c.LookupToastRel(name.Schema, name.Name, NamespaceDBOid(db))
+			if !ok || index {
+				return nil, false
+			}
+			t, ok := c.ToastParentTable(oid, NamespaceDBOid(db))
+			if !ok {
+				return nil, false
+			}
+			return c.ToastTable(t), true
+		case *SearchPathCatalog:
+			db = c.DBOid
+		}
+		u, ok := cat.(interface{ Unwrap() Catalog })
+		if !ok {
+			return nil, false
+		}
+		cat = u.Unwrap()
+	}
 }

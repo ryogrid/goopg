@@ -2620,6 +2620,9 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok {
+		tbl, ok = catalog.LookupToastTable(cat, parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+	}
+	if !ok {
 		return nil, analyzeError(rv.Pos(), "42P01", fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: rv.Schema, Name: rv.Name}))
 	}
 	return tbl, nil

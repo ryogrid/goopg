@@ -52,13 +52,16 @@ const (
 	// M0107-0002: Big *big.Int removed; big mantissa stored in mctx.
 	KindNumeric
 	// KindToastPointer is an unresolved TOAST reference (M0046-0006).
-	// Datum.Buf carries the 12-byte on-disk TOAST pointer:
-	// [toast_oid(4)|total_len(4)|num_chunks(4)]. The value must be
+	// Datum.Buf carries the pointer as in the row (varatt.Pointer). The value must be
 	// detoasted (via DetoastRow) before it is used in expressions.
 	// Scan operators detoast automatically; callers that operate on
 	// raw decoded rows (e.g. UPDATE predicates) receive already-detoasted
 	// datums from the underlying scan.
 	KindToastPointer
+	// KindStored is a value as it is in the row, whatever its form: Datum.Buf is
+	// the varlena or the pointer. A scan makes it only for a reader that asks for
+	// it (storedReads).
+	KindStored
 	// KindEnum stores an enum value for correct ORDER BY semantics.
 	// Datum.Int = math.Float64bits(sortOrder) for comparison.
 	// Datum.Buf = []byte(label) for display.
@@ -190,7 +193,7 @@ const (
 //	KindNumeric      — Flags&flagBigNumeric=0: Int = int64 fast-path mantissa.
 //	                   Flags&flagBigNumeric≠0: ArenaID+Int=(off<<32|len) encode
 //	                   sign+BE-magnitude bytes in mctx. Scale = digits after '.'.
-//	KindToastPointer — Buf = 12-byte on-disk TOAST pointer.
+//	KindToastPointer — Buf = the TOAST pointer as in the row (varatt.PointerSize bytes).
 //
 // Concurrency: Datum is a value type; copying it is a 48-byte memmove.
 // Buf (when non-nil) is aliased on copy — treat as read-only.
@@ -644,7 +647,7 @@ func (d Datum) MaterializeArena() Datum {
 		src := d.bigNumericPayload()
 		buf := make([]byte, len(src))
 		copy(buf, src)
-		return Datum{Kind: KindNumeric, Flags: flagBigNumeric, Scale: d.Scale, Int: int64(len(buf)), Buf: buf}
+		return Datum{Kind: KindNumeric, Flags: flagBigNumeric, Scale: d.Scale, Int: int64(len(buf)), Buf: buf, Hi: d.Hi}
 	}
 	if d.Kind != KindString && d.Kind != KindBytes {
 		return d
@@ -661,7 +664,7 @@ func (d Datum) MaterializeArena() Datum {
 	src := ctx.Bytes(offset, length)
 	buf := make([]byte, length)
 	copy(buf, src)
-	return Datum{Kind: d.Kind, Buf: buf}
+	return Datum{Kind: d.Kind, Buf: buf, Hi: d.Hi} // with the storedNote
 }
 
 // rowHasArena reports whether any Datum in r is arena-backed.

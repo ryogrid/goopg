@@ -158,7 +158,7 @@ func (t *changeTree) change(ctx *Context, target *catalog.Table, local func(m *d
 		}
 		var stored Row
 		if !t.byPlace || m.rowRead(ctx, "delete") {
-			if stored, err = fetchHeapRow(ctx, m.tbl, ptr); err != nil {
+			if stored, err = m.fetch(ctx, ptr); err != nil {
 				return err
 			}
 			if stored == nil {

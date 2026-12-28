@@ -490,8 +490,10 @@ type OpIterator struct {
 	// replaced, restored at Close so a nested statement leaves its caller's
 	// sets in place.
 	readSets     indexReadSets
+	storedReads  storedReads
 	readSetsDone bool
 	prevReadSets indexReadSets
+	prevStored   storedReads
 }
 
 // BuildFastIterator builds an OpNode tree via BuildFast and wraps it in an
@@ -508,9 +510,10 @@ func BuildFastIterator(plan optimizer.Node) (*OpIterator, error) {
 func (it *OpIterator) Open(ctx *Context) error {
 	it.ctx = ctx
 	if !it.readSetsDone {
-		it.readSets, it.readSetsDone = computeIndexReadSets(it.plan), true
+		it.readSets, it.storedReads, it.readSetsDone = computeIndexReadSets(it.plan), computeStoredReads(it.plan), true
 	}
 	it.prevReadSets, ctx.indexReadSets = ctx.indexReadSets, it.readSets
+	it.prevStored, ctx.storedReads = ctx.storedReads, it.storedReads
 	it.trig = stmtAfterTriggers{}
 	if it.held.session == nil {
 		it.held = ctx.HoldTables()
@@ -543,7 +546,7 @@ func (it *OpIterator) Next() (TupleSlot, error) {
 func (it *OpIterator) Close() error {
 	defer it.held.Release()
 	if it.ctx != nil {
-		it.ctx.indexReadSets = it.prevReadSets
+		it.ctx.indexReadSets, it.ctx.storedReads = it.prevReadSets, it.prevStored
 	}
 	saved := it.trig.swapIn(it.ctx)
 	defer it.trig.swapOut(it.ctx, saved)

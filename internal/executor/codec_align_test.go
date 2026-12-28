@@ -238,16 +238,16 @@ func TestAlignToastAmidShorts(t *testing.T) {
 		{Name: "c", Type: catalog.Type{Name: "json"}},
 		{Name: "d", Type: catalog.Type{Name: "text"}},
 	}
-	ptr := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC}
+	ptr := testToastPointer().BytesValue()
 	row := Row{NewIntDatum(7), NewStringDatum("hi"), NewToastPointerDatum(ptr), NewStringDatum("yo")}
 	body, err := EncodeRowPG(cols, row)
 	if err != nil {
 		t.Fatalf("EncodeRowPG: %v", err)
 	}
-	// int2[0:2], short 'hi' packed[2:5], 13B pointer[5:18],
-	// short 'yo' packed[18:21].
-	if len(body) != 21 {
-		t.Fatalf("body len = %d, want 21:\n%x", len(body), body)
+	// int2[0:2], short 'hi' packed[2:5], pointer[5:23],
+	// short 'yo' packed[23:26].
+	if len(body) != 26 {
+		t.Fatalf("body len = %d, want 26:\n%x", len(body), body)
 	}
 	if body[2] != 0x07 || body[5] != 0x01 {
 		t.Fatalf("placement wrong:\n%x", body)

@@ -6667,6 +6667,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if buildErr != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: buildErr.Error()}
 	}
+	defer UseIndexReadSets(o.ctx, selectNode)()
 	if err := op.Open(o.ctx); err != nil {
 		_ = op.Close()
 		return ctasError(err, "XX000", s.Pos())

@@ -537,6 +537,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		}
 		// C34: walk past the columns no consumer reads.
 		applyIndexReadSet(ctx, o.plan, o.colInfo)
+		applyStoredReads(ctx, o.plan, o.colInfo)
 	} else {
 		o.colInfo = nil
 	}

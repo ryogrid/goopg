@@ -279,7 +279,9 @@ func (c *permCollector) add(t *catalog.Table) *RelPermission {
 func (c *permCollector) lookup(rv parser.RangeVar) *catalog.Table {
 	t, ok := c.cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok {
-		return nil
+		if t, ok = toastTable(c.cat, rv.Schema, rv.Name); !ok {
+			return nil
+		}
 	}
 	return t
 }

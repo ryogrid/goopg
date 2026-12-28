@@ -16,24 +16,12 @@ package xlog
 
 import (
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"slices"
-	"strings"
 
-	"github.com/goopg/goopg/internal/access/common/pglz"
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
-)
-
-const (
-	// toastPointerSize is the stored pointer: the external marker byte
-	// (VARATT_IS_1B_E), then value id, stored length and chunk count, each
-	// 4 bytes big-endian (executor toastStore).
-	toastPointerSize = 13
-	// toastPointerCompressed marks, in the chunk count, stored bytes that
-	// are a PGLZ-compressed inline varlena (executor toastCompressedFlag).
-	toastPointerCompressed = uint32(1) << 31
 )
 
 // toastKey names an out-of-line value: its TOAST relation and value id.
@@ -73,45 +61,34 @@ func (s *toastSet) add(c Change) {
 	s.values[k] = append(s.values[k], toastChunk{int32(binary.LittleEndian.Uint32(tup.Data[4:8])), data})
 }
 
-// value rebuilds the value ptr (the 12 bytes after the marker) points to
+// value rebuilds the value ptr points to, with a length word of 4 bytes
 // (ReorderBufferToastReplace). ok is false when the transaction wrote no
 // chunk of it. Missing or extra chunks are an error, never a short value.
-func (s *toastSet) value(toastRel uint32, ptr []byte) (val []byte, ok bool, err error) {
+func (s *toastSet) value(toastRel uint32, ptr varatt.Pointer) (val []byte, ok bool, err error) {
 	if s == nil {
 		return nil, false, nil
 	}
-	id := binary.BigEndian.Uint32(ptr[0:4])
-	size := binary.BigEndian.Uint32(ptr[4:8])
-	count := binary.BigEndian.Uint32(ptr[8:12])
-	compressed := count&toastPointerCompressed != 0
-	count &^= toastPointerCompressed
-
+	id := ptr.ValueID
 	chunks, found := s.values[toastKey{toastRel, id}]
 	if !found {
 		return nil, false, s.err
 	}
-	if uint32(len(chunks)) != count {
-		return nil, false, fmt.Errorf("got %d chunks for toast value %d instead of %d", len(chunks), id, count)
-	}
-	var total uint64
+	val = make([]byte, 4, 4+ptr.Size())
 	for i, c := range chunks {
 		if c.seq != int32(i) {
 			return nil, false, fmt.Errorf("got sequence entry %d for toast chunk %d instead of seq %d", c.seq, id, i)
 		}
-		total += uint64(len(c.data))
-	}
-	if total != uint64(size) {
-		return nil, false, fmt.Errorf("toast value %d has %d bytes instead of %d", id, total, size)
-	}
-	val = make([]byte, 0, total)
-	for _, c := range chunks {
 		val = append(val, c.data...)
 	}
-	if compressed {
-		if val, _, err = pglz.DecodeInlineCompressed(val); err != nil {
+	if len(val)-4 != ptr.Size() {
+		return nil, false, fmt.Errorf("toast value %d has %d bytes instead of %d", id, len(val)-4, ptr.Size())
+	}
+	if ptr.Compressed() {
+		if val, err = varatt.Decompress(val[4:], 4); err != nil {
 			return nil, false, fmt.Errorf("toast value %d: %w", id, err)
 		}
 	}
+	binary.LittleEndian.PutUint32(val, uint32(len(val))<<2)
 	return val, true, nil
 }
 
@@ -166,9 +143,8 @@ func (t *txn) mergeToast(from *toastSet) {
 }
 
 // externalFunc decides what an out-of-line column of a tuple is sent as: a
-// pgoutput status byte and, for pgoColText, the value's text. ptr is the 12
-// pointer bytes.
-type externalFunc func(col ColumnDef, ptr []byte) (status byte, text []byte, err error)
+// pgoutput status byte and, for pgoColText, the value's text.
+type externalFunc func(col ColumnDef, ptr varatt.Pointer) (status byte, text []byte, err error)
 
 // newTupleExternal handles a new tuple: the rebuilt value, or unchanged
 // (logicalrep_write_tuple's VARATT_IS_EXTERNAL_ONDISK arm).
@@ -199,13 +175,13 @@ func (p *PgOutput) newTupleExternal(rel *RelationDef, c Change, fill bool) exter
 		return old[i].Bytes, true, nil
 	}
 	toastRel := catalog.ToastRelOID(c.Rel.RelOid)
-	return func(col ColumnDef, ptr []byte) (byte, []byte, error) {
+	return func(col ColumnDef, ptr varatt.Pointer) (byte, []byte, error) {
 		val, ok, err := c.toast.value(toastRel, ptr)
 		switch {
 		case err != nil:
 			return 0, nil, err
 		case ok:
-			text, err := toastValueText(&col, val)
+			text, _, err := columnText(&col, val, p.snap.RegOut)
 			return pgoColText, text, err
 		case c.Kind != ChangeUpdate:
 			return 0, nil, fmt.Errorf("no chunks for an out-of-line value of an inserted row")
@@ -224,30 +200,12 @@ func (p *PgOutput) newTupleExternal(rel *RelationDef, c Change, fill bool) exter
 // replica identity in it (loggedOldTuple). The others are NULL in a key-only old
 // tuple.
 func oldTupleExternal(keyOnly bool) externalFunc {
-	return func(col ColumnDef, _ []byte) (byte, []byte, error) {
+	return func(col ColumnDef, _ varatt.Pointer) (byte, []byte, error) {
 		if keyOnly && !col.ReplIdent {
 			return pgoColNull, nil, nil
 		}
 		return 0, nil, fmt.Errorf("out-of-line value in an old row is not supported")
 	}
-}
-
-// toastValueText is the text form of a rebuilt value. The executor stores
-// bytea's bytes out of line and every other type's text
-// (ToastLargeColumnsIfNeeded, detoastedDatumForType), but an array of an enum as in
-// the row.
-func toastValueText(col *ColumnDef, val []byte) ([]byte, error) {
-	t := col.Type
-	if t.Class != 0 {
-		return enumText(col, val)
-	}
-	if !t.IsArray && strings.EqualFold(t.Name, "bytea") {
-		out := make([]byte, 2+hex.EncodedLen(len(val)))
-		out[0], out[1] = '\\', 'x'
-		hex.Encode(out[2:], val)
-		return out, nil
-	}
-	return val, nil
 }
 
 // dropToast forgets the values c's new tuple points to once c has been
@@ -261,8 +219,8 @@ func (p *PgOutput) dropToast(leaf *RelationDef, c Change) {
 	toastRel := catalog.ToastRelOID(c.Rel.RelOid)
 	// The walk's output is not used, and a tuple it cannot decode has
 	// already been reported by the encoder if it was published.
-	_, _ = encodePgoTupleMasked(leaf.Columns, c.NewTuple, nil, nil, func(_ ColumnDef, ptr []byte) (byte, []byte, error) {
-		delete(c.toast.values, toastKey{toastRel, binary.BigEndian.Uint32(ptr[0:4])})
+	_, _ = encodePgoTupleMasked(leaf.Columns, c.NewTuple, nil, nil, func(_ ColumnDef, ptr varatt.Pointer) (byte, []byte, error) {
+		delete(c.toast.values, toastKey{toastRel, ptr.ValueID})
 		return pgoColUnchanged, nil, nil
 	})
 }

@@ -216,7 +216,7 @@ func TestDenseBuildPassThrough(t *testing.T) {
 	src := Row{
 		NewIntDatum(1),
 		testEnumDatum(3, "shipped"),
-		NewToastPointerDatum([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+		testToastPointer(),
 		NewStringDatum("owned-heap"),
 		NewStringDatum(""),
 		NullDatum,

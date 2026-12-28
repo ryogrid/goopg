@@ -64,12 +64,7 @@ func toastTableOf(ctx *Context, tbl *catalog.Table) (*catalog.Table, *catalog.In
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		name, index = im.ToastRelNames(tbl)
 	}
-	toast := &catalog.Table{
-		OID: tbl.ToastOID(), RelFileNodeOID: tbl.ToastFileOID(), Schema: "pg_toast", Name: name, Columns: toastCols,
-		DBOid: tbl.DBOid, Owner: tbl.OwnerOID(), Tablespace: tbl.Tablespace,
-		Temp: tbl.Temp, TempOwner: tbl.TempOwner, Unlogged: tbl.Unlogged,
-		RelFrozenXID: tbl.RelFrozenXID, RelMinMXID: tbl.RelMinMXID,
-	}
+	toast := catalog.ToastTableNamed(tbl, name)
 	return toast, toastIndexOf(toast, tbl.ToastIndexOID(), tbl.ToastIndexFileOID(), index)
 }
 
@@ -133,6 +128,7 @@ func createToastIndex(ctx *Context, rel storage.RelFileNode, unlogged bool) erro
 // toastFiles is a TOAST relation that a statement uses.
 type toastFiles struct {
 	rel, indexRel storage.RelFileNode
+	oid           uint32
 	index         *nbtree.BTree
 }
 
@@ -155,7 +151,8 @@ func (ctx *Context) openToast(mainRel storage.RelFileNode) (*toastFiles, error) 
 		}
 		indexRel = now
 	}
-	t := &toastFiles{rel: ToastRelFor(mainRel), indexRel: indexRel}
+	rel := ToastRelFor(mainRel)
+	t := &toastFiles{rel: rel, oid: ctx.relidOf(rel), indexRel: indexRel}
 	var err error
 	if ctx.Pool.Exists(indexRel) {
 		t.index, err = nbtree.OpenWithOptions(ctx.Pool, indexRel, toastIndexOptions(ctx))

@@ -1493,6 +1493,12 @@ func showInRoot(ctx *Context, root, tbl *catalog.Table, row Row, err error) erro
 func checkRowConstraints(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
 	for i, col := range cols {
 		if col.NotNull && i < len(row) && row[i].IsNull() {
+			if needsDetoast(row) {
+				var err error
+				if row, err = DetoastRow(ctx, ctx.Catalog.RelFileNode(tbl), cols, row); err != nil {
+					return err
+				}
+			}
 			return (&ExecError{
 				Code:    "23502",
 				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, tbl.Name),

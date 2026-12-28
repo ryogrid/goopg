@@ -711,6 +711,7 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	// from a string. seqScanOp already threaded its memo; this is the same
 	// divergence. See decodeRowIntoInfo for the positional precondition.
 	o.colInfo = ctx.resolveColTypes(o.cols)
+	applyStoredReads(ctx, o.plan, o.colInfo)
 	o.arrayStyleLive = colsHaveArray(o.cols)
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)

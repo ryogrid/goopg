@@ -49,6 +49,12 @@ func TestCompressRatioAndRoundTrip(t *testing.T) {
 	wantRatio := map[string]float64{"nodetree": 0.25, "text": 0.75}
 	for name, blob := range benchBlobs() {
 		comp := Compress(blob)
+		if name == "random" {
+			if comp != nil {
+				t.Errorf("random bytes compressed to %d", len(comp))
+			}
+			continue
+		}
 		back, err := Decompress(comp, len(blob))
 		if err != nil {
 			t.Fatalf("%s: Decompress: %v", name, err)

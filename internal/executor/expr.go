@@ -14386,6 +14386,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
+			if s.Kind == KindStored {
+				n, err := storedRawSize(s.BytesValue())
+				return NewIntDatum(n), err
+			}
 			if s.Kind != KindString && s.Kind != KindBytes {
 				typName := "unknown"
 				switch s.Kind {
@@ -14434,6 +14438,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
 				return NullDatum, err
+			}
+			if s.Kind == KindStored {
+				n, err := storedRawSize(s.BytesValue())
+				return NewIntDatum(n), err
 			}
 			if s.Kind == KindBytes {
 				return Datum{Kind: KindInt, Int: int64(len(s.BytesValue()))}, nil
@@ -16430,7 +16438,26 @@ case "pg_char_to_encoding":
 			if err != nil || v.IsNull() {
 				return NullDatum, err
 			}
+			if note, err := noteOf(x.Args[0], v); note != 0 || err != nil {
+				return NewIntDatum(int64(note & (noteCompressed - 1))), err
+			}
 			return NewIntDatum(columnSize(ctx, x.Args[0], v)), nil
+		}
+	case "pg_column_compression", "pg_column_toast_chunk_id":
+		// Only a stored value has them.
+		if len(x.Args) == 1 {
+			v, err := evalExprSlot(x.Args[0], slot, ctx)
+			if err != nil || v.IsNull() {
+				return NullDatum, err
+			}
+			note, err := noteOf(x.Args[0], v)
+			switch {
+			case x.Name == "pg_column_compression" && note&noteCompressed != 0:
+				return NewStringDatum("pglz"), err
+			case x.Name == "pg_column_toast_chunk_id" && note>>32 != 0:
+				return NewIntDatum(int64(note >> 32)), err
+			}
+			return NullDatum, err
 		}
 	case "session_user":
 		// session_user() is the authenticated login role, unaffected by SET
@@ -17703,6 +17730,11 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 	}
 	if src.IsNull() || fromArg.IsNull() {
 		return NullDatum, nil
+	}
+	if src.Kind == KindStored {
+		if src, fromArg, err = storedSubstrArgs(x, slot, ctx, src.BytesValue(), fromArg); err != nil {
+			return NullDatum, err
+		}
 	}
 	if src.Kind != KindString && src.Kind != KindBytes {
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr first argument must be text"}

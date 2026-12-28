@@ -49,7 +49,7 @@ func TestConcurrentHOTUpdateDetectsRace(t *testing.T) {
 	ctxT1.Tx = t1
 	snap1, _ := ctx.TxnMgr.SnapshotFor(t1)
 	ctxT1.Snap = snap1
-	used, err := tryApplyHOTUpdate(&ctxT1, rel, cols, 0, 1,
+	used, err := hotUpdate(&ctxT1, rel, cols, 0, 1,
 		Row{{Kind: KindInt, Int: 1}, {Kind: KindString, Buf: []byte("t1")}})
 	if err != nil {
 		t.Fatalf("T1 tryApplyHOTUpdate: %v", err)
@@ -70,7 +70,7 @@ func TestConcurrentHOTUpdateDetectsRace(t *testing.T) {
 	ctxT2.Tx = t2
 	snap2, _ := ctx.TxnMgr.SnapshotFor(t2)
 	ctxT2.Snap = snap2
-	used2, err2 := tryApplyHOTUpdate(&ctxT2, rel, cols, 0, 1,
+	used2, err2 := hotUpdate(&ctxT2, rel, cols, 0, 1,
 		Row{{Kind: KindInt, Int: 1}, {Kind: KindString, Buf: []byte("t2")}})
 	if err2 != nil {
 		t.Errorf("T2 tryApplyHOTUpdate: got error %v; want nil (EPQ fallback)", err2)
@@ -100,7 +100,7 @@ func TestSelfUpdateInSameTxnNotBlocked(t *testing.T) {
 	ctx.CommandCounterIncrement()
 	// First HOT-update under the same ctx.Tx — stamps slot 1's xmax
 	// = ctx.Tx.XID, writes new tuple at slot 2.
-	used1, err := tryApplyHOTUpdate(ctx, rel, cols, 0, 1,
+	used1, err := hotUpdate(ctx, rel, cols, 0, 1,
 		Row{{Kind: KindInt, Int: 1}, {Kind: KindString, Buf: []byte("self-1")}})
 	if err != nil || !used1 {
 		t.Fatalf("first self-update: used=%v err=%v", used1, err)
@@ -109,7 +109,7 @@ func TestSelfUpdateInSameTxnNotBlocked(t *testing.T) {
 	// Slot 1 now has xmax = ctx.Tx.XID. A second HOT-update on the
 	// SAME slot from the SAME transaction must NOT be flagged as a
 	// concurrent update (re-update of our own row is legal).
-	used2, err := tryApplyHOTUpdate(ctx, rel, cols, 0, 1,
+	used2, err := hotUpdate(ctx, rel, cols, 0, 1,
 		Row{{Kind: KindInt, Int: 1}, {Kind: KindString, Buf: []byte("self-2")}})
 	if err != nil {
 		t.Fatalf("second self-update err: %v (expected nil — xmax == myXID is not a concurrent update)", err)

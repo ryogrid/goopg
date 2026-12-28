@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/common/pglz"
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -56,7 +57,7 @@ func toastTuple(t *testing.T, natts int, body []byte) []byte {
 // row is a tuple of t whose body is the pointer ptr.
 func (f *toastFixture) row(id int32, ptr []byte, n int32) []byte {
 	b := binary.LittleEndian.AppendUint32(nil, uint32(id))
-	b = append(append(b, 0x01), ptr...)
+	b = append(b, ptr...)
 	for len(b)%4 != 0 {
 		b = append(b, 0)
 	}
@@ -72,12 +73,19 @@ func (f *toastFixture) change(xid storage.TransactionID, kind ChangeKind, rel ui
 	}
 }
 
+// noChunks points to a value of which the transaction has no chunk.
+var noChunks = varatt.NewPointer(5000, 5000, false, 1, 0).Append(nil)
+
 // store queues the chunks of stored, except those in skip, and returns the
 // pointer to it.
 func (f *toastFixture) store(xid storage.TransactionID, id uint32, stored []byte, compressed bool, skip ...int) []byte {
 	f.t.Helper()
 	const chunk = 1996
-	count := 0
+	count, rawSize := 0, len(stored)
+	if compressed {
+		stored = stored[4:] // the length word is not in the relation
+		rawSize = int(binary.LittleEndian.Uint32(stored) & (1<<30 - 1))
+	}
 	for off := 0; off < len(stored); off += chunk {
 		data := stored[off:min(off+chunk, len(stored))]
 		b := binary.LittleEndian.AppendUint32(nil, id)
@@ -92,13 +100,7 @@ func (f *toastFixture) store(xid storage.TransactionID, id uint32, stored []byte
 		}
 		count++
 	}
-	word := uint32(count)
-	if compressed {
-		word |= toastPointerCompressed
-	}
-	ptr := binary.BigEndian.AppendUint32(nil, id)
-	ptr = binary.BigEndian.AppendUint32(ptr, uint32(len(stored)))
-	return binary.BigEndian.AppendUint32(ptr, word)
+	return varatt.NewPointer(rawSize, len(stored), compressed, id, catalog.ToastRelOID(toastTestRel)).Append(nil)
 }
 
 // sent lists the row changes written, as "I 1 <body> 5": a value as its
@@ -285,7 +287,7 @@ func (denyAll) Allows(*RelationDef, ChangeKind) bool { return false }
 // "unchanged", which would match no row.
 func TestToastDecodeOldTuple(t *testing.T) {
 	f := newToastFixture(t, "text", 'd')
-	ptr := make([]byte, 12)
+	ptr := noChunks
 	f.change(10, ChangeDelete, toastTestRel, f.row(1, ptr, 9), nil)
 	f.commit(10)
 	f.want("D 1 null null")
@@ -305,29 +307,27 @@ func TestToastDecodeErrors(t *testing.T) {
 		name, want string
 		queue      func(f *toastFixture)
 	}{
-		{"missing chunk", "got 2 chunks", func(f *toastFixture) {
+		{"missing chunk", "got sequence entry 2", func(f *toastFixture) {
 			f.change(10, ChangeInsert, toastTestRel, nil, f.row(1, f.store(10, 1, val, false, 1), 1))
 		}},
 		{"wrong sequence", "got sequence entry", func(f *toastFixture) {
-			ptr := f.store(10, 1, val, false, 0)
-			binary.BigEndian.PutUint32(ptr[8:], 2)
-			f.change(10, ChangeInsert, toastTestRel, nil, f.row(1, ptr, 1))
+			f.change(10, ChangeInsert, toastTestRel, nil, f.row(1, f.store(10, 1, val, false, 0), 1))
 		}},
 		{"wrong size", "bytes instead of", func(f *toastFixture) {
 			ptr := f.store(10, 1, val, false)
-			binary.BigEndian.PutUint32(ptr[4:], 4999)
+			binary.LittleEndian.PutUint32(ptr[6:], 4999)
 			f.change(10, ChangeInsert, toastTestRel, nil, f.row(1, ptr, 1))
 		}},
 		{"insert without chunks", "no chunks", func(f *toastFixture) {
-			f.change(10, ChangeInsert, toastTestRel, nil, f.row(1, make([]byte, 12), 1))
+			f.change(10, ChangeInsert, toastTestRel, nil, f.row(1, noChunks, 1))
 		}},
 		{"unreadable chunk", "toast relation", func(f *toastFixture) {
 			f.change(10, ChangeInsert, catalog.ToastRelOID(toastTestRel), nil, toastTuple(t, 3, []byte{1, 2}))
-			f.change(10, ChangeUpdate, toastTestRel, nil, f.row(1, make([]byte, 12), 1))
+			f.change(10, ChangeUpdate, toastTestRel, nil, f.row(1, noChunks, 1))
 		}},
 		{"unchanged identity column", "replica identity", func(f *toastFixture) {
 			f.rel.Columns[1].ReplIdent = true
-			f.change(10, ChangeUpdate, toastTestRel, nil, f.row(1, make([]byte, 12), 1))
+			f.change(10, ChangeUpdate, toastTestRel, nil, f.row(1, noChunks, 1))
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {

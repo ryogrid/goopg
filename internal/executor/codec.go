@@ -19,6 +19,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/fixedgeo"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/access/common/pglz"
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -99,11 +100,15 @@ func appendRowPGCtx(out []byte, cols []catalog.Column, row Row, ctx *Context, po
 		if d.IsNull() {
 			continue
 		}
+		if d.Kind == KindStored {
+			out = varatt.AppendInside(out, d.BytesValue())
+			off = len(out)
+			continue
+		}
 		if d.Kind == KindToastPointer {
-			// The byte 0x01 of an external value and the 12 bytes of its pointer. Not
-			// aligned, whatever the type is (fill_val): a reader takes a zero byte for
-			// the padding of the type, which can go beyond the pointer.
-			out = append(append(out, 0x01), d.BytesValue()[:12]...)
+			// Not aligned, whatever the type is (fill_val): a reader takes a zero byte
+			// for the padding of the type, which can go beyond the pointer.
+			out = append(out, d.BytesValue()...)
 			off = len(out)
 			continue
 		}
@@ -1685,6 +1690,19 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 				continue
 			}
 		}
+		if info != nil && info[i].stored {
+			if d, n, ok := storedDatum(data[off:]); ok {
+				dst[i] = d
+				off += n
+				continue
+			}
+		}
+		var note uint64
+		if isVarlena && data[off]&3 == 2 { // compressed
+			if n, ok := physicalPGVarlenaSize(data[off:]); ok {
+				note = uint64(n) | noteCompressed
+			}
+		}
 		// M0122-0012: a by-value integer is read straight into the slot, as
 		// PG's fetch_att does. Through the generic decoder the 48-byte Datum
 		// comes back in a stack slot written with mixed-width stores and is
@@ -1713,7 +1731,7 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 			if info[i].isNumeric {
 				if payload, n, err := decodePhysicalPGVarlena(data[off:]); err == nil {
 					if v, scale, ok := nodes.NumericInt64FromStoredPayload(payload); ok {
-						dst[i] = Datum{Kind: KindNumeric, Int: v, Scale: scale}
+						dst[i] = Datum{Kind: KindNumeric, Int: v, Scale: scale, Hi: note}
 						off += n
 						continue
 					}
@@ -1730,6 +1748,9 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 				return off, fmt.Errorf("column %s: %w", c.Name, err)
 			}
 			dst[i] = v
+			if note != 0 {
+				dst[i].Hi = note
+			}
 			off += consumed
 			continue
 		}
@@ -1738,6 +1759,9 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 			return off, fmt.Errorf("DecodePhysicalPGRow: %s: %w", c.Name, err)
 		}
 		dst[i] = v
+		if note != 0 {
+			dst[i].Hi = note
+		}
 		off += consumed
 	}
 	return off, nil
@@ -1917,8 +1941,8 @@ func decodePhysicalPGValueMctxStyled(t catalog.Type, data []byte, sctx *mmgr.Con
 // pointer here would turn a copy into silent aliasing.
 func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sctx *mmgr.Context, st array.OutputStyle) (Datum, int, error) {
 	if t.IsArray {
-		if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer, as for text below
-			return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+		if varatt.IsExternal(data) {
+			return decodeToastPointer(data)
 		}
 		// The array path is rare and not hot; a copy here keeps the change
 		// contained to this signature rather than cascading through the
@@ -2089,10 +2113,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 			return NewStringDatum(array.CharOut(data[0])), 1, nil
 		}
 		// char(N) = bpchar = varlena; fall through to varlena branch.
-		if len(data) >= 13 && data[0] == 0x01 {
-			ptr := make([]byte, 12)
-			copy(ptr, data[1:13])
-			return NewToastPointerDatum(ptr), 13, nil
+		if varatt.IsExternal(data) {
+			return decodeToastPointer(data)
 		}
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
@@ -2108,10 +2130,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// 0x01 is unambiguous: 0x01>>1=0 is an invalid data varlena length,
 		// so no legitimate data string can produce this header byte.
 		// (The previous marker 0x1B collided with 12-char strings.)
-		if len(data) >= 13 && data[0] == 0x01 {
-			ptr := make([]byte, 12)
-			copy(ptr, data[1:13])
-			return NewToastPointerDatum(ptr), 13, nil
+		if varatt.IsExternal(data) {
+			return decodeToastPointer(data)
 		}
 
 		payload, n, err := decodePhysicalPGVarlena(data)
@@ -2162,10 +2182,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		}
 		return NewStringDatum(s), 16, nil
 	case "bytea":
-		if len(data) >= 13 && data[0] == 0x01 {
-			ptr := make([]byte, 12)
-			copy(ptr, data[1:13])
-			return NewToastPointerDatum(ptr), 13, nil
+		if varatt.IsExternal(data) {
+			return decodeToastPointer(data)
 		}
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
@@ -2189,8 +2207,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// for why the two forms are exactly, not heuristically, disjoint.
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
-			if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
-				return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+			if varatt.IsExternal(data) {
+				return decodeToastPointer(data)
 			}
 			return Datum{}, 0, err
 		}
@@ -2322,20 +2340,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		}
 		return NewStringDatum(catalog.ArrayTextLiteral(elems)), n, nil
 	case "json", "jsonb", "xml":
-		// PG external varlena (VARATT_IS_1B_E = 0x01): our TOAST pointer.
-		// EX1-03 gate: these types are in isToastableType, so oversized
-		// values ARE toasted on write (ToastLargeColumnsIfNeeded) and the
-		// pointer is encoded by the type-independent encodeRowPGCtx arm;
-		// without this arm the shared default below raised "decode %q as
-		// varlena" on the 13-byte pointer blob and the scan silently
-		// skipped the tuple (measured: SELECT v over a toasted json
-		// column returned 0 rows pre-EX1-03). The marker is unambiguous
-		// (same argument as the text arm); inline values take the
-		// identical default path as before.
-		if len(data) >= 13 && data[0] == 0x01 {
-			ptr := make([]byte, 12)
-			copy(ptr, data[1:13])
-			return NewToastPointerDatum(ptr), 13, nil
+		if varatt.IsExternal(data) {
+			return decodeToastPointer(data)
 		}
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
@@ -2424,8 +2430,8 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// types.  M0097-0046.
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
-			if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
-				return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+			if varatt.IsExternal(data) {
+				return decodeToastPointer(data)
 			}
 			return Datum{}, 0, fmt.Errorf("decode %q as varlena: %w", t.Name, err)
 		}
@@ -2442,6 +2448,19 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		}
 		return NewStringDatum(string(payload)), n, nil
 	}
+}
+
+// decodeToastPointer reads the pointer to a value that is out of line.
+func decodeToastPointer(data []byte) (Datum, int, error) {
+	if stored, size, ok := varatt.Inside(data); ok {
+		return Datum{Kind: KindStored, Buf: bytes.Clone(stored)}, size, nil
+	}
+	if _, err := varatt.ParsePointer(data); err != nil {
+		return Datum{}, 0, err
+	}
+	d := NewToastPointerDatum(bytes.Clone(data[:varatt.PointerSize]))
+	d.Hi = storedNote(d.Buf)
+	return d, varatt.PointerSize, nil
 }
 
 func decodePhysicalPGVarlena(data []byte) ([]byte, int, error) {

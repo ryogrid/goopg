@@ -1038,6 +1038,10 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	if err := computeStoredGenerated(ctx, tbl, cols, newRow); err != nil {
 		return err
 	}
+	tup, err := prepareHeapTuple(ctx, rel, cols, newRow)
+	if err != nil {
+		return err
+	}
 	if found != nil {
 		// heap_update: no new index entries if the new version fits on the page
 		// and no indexed column changes.
@@ -1048,7 +1052,7 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 				t.req = multixact.StatusNoKeyUpdate
 			}
 			if hot {
-				if used, err := tryApplyHOTUpdate(ctx, rel, cols, found.ptr.Block, found.ptr.Offset, newRow); err != nil || used {
+				if used, err := tryApplyHOTUpdate(ctx, rel, cols, found.ptr.Block, found.ptr.Offset, tup, nil); err != nil || used {
 					return err
 				}
 			}
@@ -1057,7 +1061,7 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 			return err
 		}
 	}
-	ptr, err := writeHeapRowReturning(ctx, rel, cols, newRow)
+	ptr, err := placeHeapTuple(ctx, rel, tup)
 	if err != nil {
 		return err
 	}

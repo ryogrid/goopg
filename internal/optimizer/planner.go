@@ -3991,6 +3991,7 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 		return nil, nil // no FROM, nothing to lock
 	}
 	var out []LockedRel
+	var lockErr error
 	// Assign sequential 1-based rowmarkIds, one per binding (range-table
 	// entry). Self-joins produce distinct bindings for the same physical OID
 	// and each gets its own id. PG's rowmarkId is per-range-table-entry too.
@@ -4004,6 +4005,10 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 		}
 		if b.table.OID == 0 || b.table.View != nil && !b.table.IsMatView {
 			// The relations inside are locked there; see withInheritedLock.
+			return
+		}
+		if _, ok := toastTable(ctx.cat, b.table.Schema, b.table.Name); ok {
+			lockErr = &PlanError{Code: "42809", Message: fmt.Sprintf("cannot lock rows in TOAST relation %q", b.table.Name)}
 			return
 		}
 		key := fmt.Sprintf("%d@%d", b.table.OID, b.offset)
@@ -4031,7 +4036,7 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 	}
 	if change != nil {
 		emit(ctx.bindings[0], LockStrengthForUpdate, LockWaitBlock) // whatever name a view gave it
-		return out, nil
+		return out, lockErr
 	}
 	for _, lc := range s.Locking {
 		strength := lockStrengthFromParser(lc.Strength)
@@ -4061,7 +4066,7 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			emit(b, b.pulledLock.strength, lockWaitPolicyFromParser(b.pulledLock.wait))
 		}
 	}
-	return out, nil
+	return out, lockErr
 }
 
 // lockStrengthFromParser maps a parser row-locking strength to its planner
@@ -6137,6 +6142,9 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 		}
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+	if !ok {
+		tbl, ok = toastTable(cat, rv.Schema, rv.Name)
+	}
 	if !ok {
 		return nil, rangeBinding{}, &PlanError{
 			Pos:     rv.Pos(),
@@ -15338,11 +15346,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	defer restore()
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
 	if !ok {
-		return nil, &PlanError{
-			Pos:     s.Target.Pos(),
-			Code:    "42P01",
-			Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}),
-		}
+		return nil, noTarget(cat, s.Target)
 	}
 	// INSERT into a view changes the table below it, or fires its INSTEAD OF
 	// triggers. From here on tbl is what is changed.
@@ -16289,7 +16293,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	defer restore()
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
 	if !ok {
-		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
+		return nil, noTarget(cat, s.Target)
 	}
 	// UPDATE of a view changes the table below it, or fires its INSTEAD OF
 	// triggers. From here on tbl is what is changed.
@@ -16499,7 +16503,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	defer restore()
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
 	if !ok {
-		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
+		return nil, noTarget(cat, s.Target)
 	}
 	// DELETE from a view changes the table below it, or fires its INSTEAD OF
 	// triggers. WITH CHECK OPTION is for new rows.
@@ -16693,8 +16697,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	defer restore()
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
 	if !ok {
-		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01",
-			Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
+		return nil, noTarget(cat, s.Target)
 	}
 	unsupported := ""
 	switch { // transformMergeStmt

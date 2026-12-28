@@ -1240,6 +1240,8 @@ type Context struct {
 	// (computeIndexReadSets, M0122-0012 C34), published by OpIterator.Open
 	// and copied into worker contexts. Read-only once published.
 	indexReadSets indexReadSets
+	// storedReads are the columns that its scans pass on as they are stored.
+	storedReads storedReads
 }
 
 // SubPlanSiteStats counts what one sublink expression (a

@@ -160,6 +160,12 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 	w.newToast = ToastRelFor(w.newRel)
 	w.oldIndex, w.newIndex = ToastIndexFor(w.oldRel), ToastIndexFor(w.newRel)
 	w.hasToast = w.hasOld || catalog.TableHasToastRelation(tbl)
+	// The values that are written to them get the OID and the settings of the table.
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		im.NoteRelfilenumber(w.newRel.DBOid, w.newRel.RelOid, tbl.OID)
+		im.NoteRelfilenumber(w.newToast.DBOid, w.newToast.RelOid, tbl.ToastOID())
+		im.NoteRelfilenumber(w.newIndex.DBOid, w.newIndex.RelOid, tbl.ToastIndexOID())
+	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return nil, err
 	}
@@ -225,27 +231,21 @@ func (w *tableRewrite) abandon() {
 func (w *tableRewrite) swap() error {
 	ctx, tbl := w.ctx, w.tbl
 	prevFile, prevStats := tbl.RelFileNodeOID, tbl.Stats
-	prevToast, prevToastFile := tbl.PGToastRelOID, tbl.PGToastRelFileNode
-	prevIndex, prevIndexFile, had := tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode, tbl.HasToast
+	prevToastFile, prevIndexFile, had := tbl.PGToastRelFileNode, tbl.ToastIndexFileNode, tbl.HasToast
 	if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 		sess.RecordSavepointUndo(func() {
 			tbl.RelFileNodeOID, tbl.Stats = prevFile, prevStats
-			tbl.PGToastRelOID, tbl.PGToastRelFileNode = prevToast, prevToastFile
-			tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode, tbl.HasToast = prevIndex, prevIndexFile, had
+			tbl.PGToastRelFileNode, tbl.ToastIndexFileNode, tbl.HasToast = prevToastFile, prevIndexFile, had
 			w.abandon()
 		})
 	}
 	tbl.RelFileNodeOID = w.newRel.RelOid
-	// The new file has goopg's own TOAST relation, also when a PostgreSQL
-	// server made the table.
+	// The TOAST relation of a PostgreSQL server keeps its OID, which is in the
+	// pointers.
 	if tbl.PGToastRelOID != 0 {
-		tbl.PGToastRelOID, tbl.PGToastRelFileNode, tbl.ToastIndexOIDOverride = 0, 0, 0
+		tbl.PGToastRelFileNode = w.newToast.RelOid
 	}
 	tbl.ToastIndexFileNode, tbl.HasToast = 0, w.hasToast
-	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		im.NoteRelfilenumber(w.newToast.DBOid, w.newToast.RelOid, tbl.ToastOID())
-		im.NoteRelfilenumber(w.newIndex.DBOid, w.newIndex.RelOid, tbl.ToastIndexOID())
-	}
 	ctx.invalidateHeapFillfactor()
 	if err := dropRelationStorage(ctx, w.oldRel, true); err != nil {
 		return err
@@ -798,6 +798,7 @@ func (o *ddlOp) fillMatView(plan optimizer.Node, fn func(Row) error) error {
 	if err != nil {
 		return err
 	}
+	defer UseIndexReadSets(o.ctx, plan)()
 	defer op.Close()
 	if err := op.Open(o.ctx); err != nil {
 		return err

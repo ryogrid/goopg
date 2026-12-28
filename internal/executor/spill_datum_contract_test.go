@@ -102,6 +102,14 @@ func TestSpillDatumRoundTripCoversEveryKind(t *testing.T) {
 				}
 			},
 		},
+		KindStored: {
+			Datum{Kind: KindStored, Buf: []byte{7, 1, 2}},
+			func(t *testing.T, got Datum) {
+				if string(got.BytesValue()) != "\x07\x01\x02" {
+					t.Errorf("stored value = %v", got.BytesValue())
+				}
+			},
+		},
 		// M0127-P5.9-u: likewise. Both halves matter — Int is what
 		// compareDatum orders enums by, Buf is what Format() prints.
 		KindEnum: {

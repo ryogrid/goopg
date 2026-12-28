@@ -85,6 +85,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.ProcNum = leader.ProcNum
 	w.Params = leader.Params
 	w.indexReadSets = leader.indexReadSets
+	w.storedReads = leader.storedReads
 	w.Now, w.StatementNow = leader.Now, leader.StatementNow
 	w.MaxRows = leader.MaxRows
 	limits := leader.limits()

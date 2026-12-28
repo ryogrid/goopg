@@ -16,7 +16,7 @@ package testport
 // admin-dashboard traffic wrote several oversized (>8 KB) wp_options
 // transients and a clean goopg restart, the neighboring wp_user_roles
 // option (a ~3992-byte toasted value, itself well over the 2000-byte
-// ToastThreshold) read back with foreign bytes from one of the
+// threshold) read back with foreign bytes from one of the
 // post-restart transients.
 //
 // The first value stored in a TOAST relation after a start moves the counter
@@ -54,7 +54,7 @@ func TestPort_ToastValueSurvivesRestartWithoutCollision(t *testing.T) {
 	}
 
 	// Pre-restart TOASTed value (mirrors wp_user_roles: just over the
-	// 2000-byte ToastThreshold).
+	// 2000-byte threshold).
 	if err := runSQLSimple(t, c,
 		"INSERT INTO toastdur (id, v) VALUES (1, repeat('A', 3992))"); err != nil {
 		t.Fatalf("pre-restart INSERT: %v", err)

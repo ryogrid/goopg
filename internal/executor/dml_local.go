@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -27,6 +29,7 @@ type dmlMember struct {
 	colMap    []int
 	inView    []optimizer.Expr // for a MERGE into a view: what makes a row one of its
 	partition bool
+	triggers  bool // the target has some
 	// virtual are the target's virtual columns that the table computes in
 	// another way.
 	target  *catalog.Table
@@ -46,6 +49,8 @@ type dmlMember struct {
 	at *storage.ItemPointer // the only row that is changed, for WHERE CURRENT OF
 
 	refs *bool // the answer of referenced
+	// passed are the columns whose out-of-line values nothing but the statement reads.
+	passed []bool
 
 	attrs *indexAttrs
 }
@@ -64,8 +69,7 @@ func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
 			for i, col := range m.cols {
 				if slices.Contains(idx.Columns, col.Name) && isKeyIndex(idx) {
 					m.attrs.key = append(m.attrs.key, i)
-				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
-					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
+				} else if indexReadsColumn(idx, m.tbl, col.Name) {
 					m.attrs.other = append(m.attrs.other, i)
 				}
 			}
@@ -118,6 +122,48 @@ func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
 		return row, nil
 	}
 	return DetoastRow(ctx, m.rel, m.cols, row)
+}
+
+// fetch reads the row at tid that is changed. Values out of line stay so if only
+// the statement can read them; it does that by detoasted.
+func (m *dmlMember) fetch(ctx *Context, tid storage.ItemPointer) (Row, error) {
+	row, err := fetchStoredRow(ctx, m.tbl, tid)
+	if err != nil || !needsDetoast(row) {
+		return row, err
+	}
+	if m.passed == nil {
+		m.passed = make([]bool, len(m.cols))
+		im, _ := underlyingInMemory(ctx.Catalog)
+		plain := !m.partition && partitionParentTable(im, m.tbl) == nil && m.likeTarget() && !m.triggers && len(m.tbl.Triggers) == 0 && len(m.tbl.CheckConstraints) == 0 &&
+			len(m.tbl.ForeignKeys) == 0 && !m.referenced(ctx)
+		for i, c := range m.cols {
+			plain = plain && c.GeneratedExpr == ""
+			m.passed[i] = c.DeclaredTypeName == ""
+		}
+		for _, idx := range ctx.Catalog.IndexesOnTable(m.tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			for i, c := range m.cols {
+				if indexReadsColumn(idx, m.tbl, c.Name) {
+					m.passed[i] = false
+				}
+			}
+		}
+		if !plain {
+			clear(m.passed)
+		}
+	}
+	for i := range row {
+		if !m.passed[i] {
+			if row[i], err = DetoastAttr(ctx, m.rel, m.cols[i], row[i]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return row, nil
+}
+
+func indexReadsColumn(idx *catalog.Index, tbl *catalog.Table, name string) bool {
+	return slices.Contains(idx.Columns, name) || slices.Contains(idx.IncludeColumns, name) ||
+		slices.Contains(indexPredicateColumns(idx, tbl), name) || slices.Contains(indexExpressionColumns(idx, tbl), name)
 }
 
 // dmlTables returns target and its members, without the partitions for which
@@ -240,7 +286,7 @@ func dmlMembersOf(ctx *Context, target *catalog.Table, tables []*catalog.Table, 
 		} else if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
 			return nil, err
 		}
-		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID] || partition == nil && target.PartitionMethod != ""}
+		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID] || partition == nil && target.PartitionMethod != "", triggers: len(target.Triggers) > 0}
 		if tbl != target {
 			if !partitionColOrderMatches(target.Columns, tbl.Columns) {
 				m.colMap = buildInheritColMap(target.Columns, tbl.Columns)
@@ -1106,9 +1152,17 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 // so that they do not take it for a duplicate.
 func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (stored storage.ItemPointer, ok bool, err error) {
 	ctx := t.ctx
+	kept, err := t.keepToasted(tbl, oldRow, newRow)
+	if err != nil {
+		return stored, false, err
+	}
+	var tup preparedHeapTuple
 	if hot {
+		if tup, err = prepareHeapTuple(ctx, t.rel, t.cols, kept); err != nil {
+			return stored, false, err
+		}
 		var slot uint16
-		used, err := tryApplyHOTUpdateOut(ctx, t.rel, t.cols, t.ptr.Block, t.ptr.Offset, newRow, &slot)
+		used, err := tryApplyHOTUpdate(ctx, t.rel, t.cols, t.ptr.Block, t.ptr.Offset, tup, &slot)
 		if err != nil {
 			return stored, false, err
 		}
@@ -1122,11 +1176,43 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0); err != nil {
 		return stored, false, err
 	}
-	if stored, err = writeHeapRowReturning(ctx, t.rel, t.cols, newRow); err != nil {
+	if tup.bytes == nil {
+		if tup, err = prepareHeapTuple(ctx, t.rel, t.cols, kept); err != nil {
+			return stored, false, err
+		}
+	}
+	if stored, err = placeHeapTuple(ctx, t.rel, tup); err != nil {
 		return stored, false, err
 	}
 	if err = maintainUniqueIndexesForInsert(ctx, tbl, t.cols, newRow, stored); err != nil {
 		return stored, false, err
 	}
 	return stored, true, stampOldCtid(ctx, t.rel, t.ptr.Block, t.ptr.Offset, stored)
+}
+
+// keepToasted returns newRow with the pointers of oldRow, the version before it, for
+// the values that have not changed, so that they are not stored again.
+func (t *rowTarget) keepToasted(tbl *catalog.Table, oldRow, newRow Row) (Row, error) {
+	out := newRow
+	for i := range min(len(oldRow), len(newRow)) {
+		old, d := &oldRow[i], &newRow[i]
+		if old.Kind == KindToastPointer || old.Kind != KindString && old.Kind != KindBytes || old.Hi>>32 == 0 ||
+			d.Kind != old.Kind || !bytes.Equal(d.BytesValue(), old.BytesValue()) {
+			continue
+		}
+		enc, err := encodeValuePGCtx(t.cols[i].Type, *old, t.ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		size, err := storedRawSize(enc)
+		if err != nil {
+			return nil, err
+		}
+		if &out[0] == &newRow[0] {
+			out = slices.Clone(newRow)
+		}
+		ptr := varatt.NewPointer(int(size), int(old.Hi&(noteCompressed-1)), old.Hi&noteCompressed != 0, uint32(old.Hi>>32), tbl.ToastOID())
+		out[i] = NewToastPointerDatum(ptr.Append(nil))
+	}
+	return out, nil
 }

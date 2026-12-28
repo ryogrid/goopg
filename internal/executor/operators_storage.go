@@ -637,6 +637,7 @@ type seqScanOp struct {
 	// time (Phase C.3 migration: seqScanOp no longer holds a GC-traced
 	// *planner.SeqScan pointer; the planner struct can be freed after Open).
 	schema optimizer.Schema
+	plan   *optimizer.SeqScan // the key of Context.storedReads
 	tbl    *catalog.Table
 	pos    int
 	rel    storage.RelFileNode // cached once in Open; avoids catalog lock per Next call
@@ -1066,6 +1067,7 @@ func canonicalTypeClass(im *catalog.InMemory, t catalog.Type) string {
 func newSeqScanOp(p *optimizer.SeqScan) *seqScanOp {
 	return &seqScanOp{
 		schema:                p.Output(),
+		plan:                  p,
 		tbl:                   p.Table,
 		pos:                   p.Pos(),
 		cols:                  p.Table.Columns,
@@ -1227,6 +1229,9 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// Context — the only way the GUCs can differ mid-operator — re-reads them.
 	o.arrayStyleLive = colsHaveArray(o.cols)
 	o.colInfo = ctx.resolveColTypes(o.cols)
+	if o.plan != nil {
+		applyStoredReads(ctx, o.plan, o.colInfo)
+	}
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)
 	}
@@ -4255,82 +4260,22 @@ func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column
 	return flat.MarshalBinary()
 }
 
+// tryApplyHOTUpdate reports the new tuple's line pointer in *outSlot (when
+// non-nil) — the TID RETURNING's `ctid` reads for a HOT update (same block).
+// M0149-0001h1a84. new is prepared once for this and for placeHeapTuple, so that
+// its long values are not stored twice.
 func tryApplyHOTUpdate(
 	ctx *Context,
 	rel storage.RelFileNode,
 	cols []catalog.Column,
 	blk storage.BlockNumber,
 	oldSlot uint16,
-	newRow Row,
-) (bool, error) {
-	return tryApplyHOTUpdateOut(ctx, rel, cols, blk, oldSlot, newRow, nil)
-}
-
-// tryApplyHOTUpdateOut is tryApplyHOTUpdate reporting the new tuple's line
-// pointer in *outSlot (when non-nil) — the TID RETURNING's `ctid` reads for
-// a HOT update (same block). M0149-0001h1a84.
-func tryApplyHOTUpdateOut(
-	ctx *Context,
-	rel storage.RelFileNode,
-	cols []catalog.Column,
-	blk storage.BlockNumber,
-	oldSlot uint16,
-	newRow Row,
+	new preparedHeapTuple,
 	outSlot *uint16,
 ) (bool, error) {
-	// M0093: materialise the transaction's XID BEFORE the
-	// heapTupleUpdateStatus race check (line 646). Calling it
-	// after would feed XID=0 into the check, letting a foreign
-	// xmax stamp slip through as a false negative (orphan visible
-	// tuples — the M0090 invariant we explicitly guard).
-	if err := ctx.MaterializeWriterXID(); err != nil {
-		return false, err
-	}
-	// TOAST oversized column values before encoding (mirrors
-	// writeHeapRowReturning's non-HOT path, M0046-0006). Without this, a HOT
-	// update whose SET-clause produced a freshly-computed oversized value
-	// (e.g. `SET f1 = '-'||f1||'-'` on a TOASTed column) tries to encode the
-	// raw value in place and fails with "tuple too large for line pointer"
-	// instead of externalizing it — surfaced by fixing the SET-eval
-	// detoast bug above (M0134-0129, indirect_toast.sql).
-	//
-	// Always encode in PG-native physical format (M0111-0002): one on-disk
-	// heap-tuple format for HOT and non-HOT updates alike. goopg reads it back
-	// by selecting the decoder from the tuple header (natts/bitmap).
-	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow, 0)
-	if encErr != nil {
-		return false, encErr
-	}
-	bitmap := NullBitmapPG(newRow)
-	// xmin = effective writer XID (sub-XID inside an open savepoint) so a HOT new
-	// version created in a savepoint disappears on ROLLBACK TO, mirroring the
-	// old-tuple xmax stamp below (PageStampHotOldTuple under effectiveWriterXID);
-	// no-op outside a savepoint. M0118-0009.
-	xmin := effectiveWriterXID(ctx)
-	var tup storage.HeapTuple
-	if len(bitmap) > 0 {
-		tup = storage.NewHeapTupleWithNulls(xmin, storage.InvalidTransactionID, bitmap, body)
-	} else {
-		tup = storage.NewHeapTuple(xmin, storage.InvalidTransactionID, body)
-	}
 	// HEAP_ONLY_TUPLE lives in t_infomask2 (M0131-S11; htup_details.h:568).
+	tup := new.tuple
 	tup.Header.SetHeapOnly()
-	tup.Header.SetNatts(len(cols))
-	tup.Header.Infomask |= storage.HeapXmaxInvalid
-	// HEAP_HASVARWIDTH: PG18 nocachegetattr crashes when this bit is
-	// missing on a TupleDesc with varlena attrs. Mirrors PG's
-	// heap_fill_tuple (heaptuple.c:326). M0118-0131.
-	if pgRowHasVarWidth(cols, newRow) {
-		tup.Header.Infomask |= storage.HeapHasVarWidth
-	}
-	// HEAP_HASEXTERNAL: PG's heap_deform_tuple needs this bit to skip
-	// external TOAST pointers. Mirrors heap_fill_tuple (heaptuple.c:343).
-	// M0118-0131.
-	if pgRowHasExternal(cols, newRow) {
-		tup.Header.Infomask |= storage.HeapHasExternal
-	}
-	// M0129-S8.3c: stamp the inserting command id (cmin).
-	tup.Header.SetCmin(ctx.outputCommandID())
 	tupleBytes, err := tup.MarshalBinary()
 	if err != nil {
 		return false, err
@@ -6785,6 +6730,7 @@ func writeHeapRowReturning(ctx *Context, rel storage.RelFileNode, cols []catalog
 // encoded and stamped — but not yet placed on a page.
 type preparedHeapTuple struct {
 	bytes []byte
+	tuple storage.HeapTuple // its parts, which point into bytes
 }
 
 // prepareHeapTuple is writeHeapRowReturning's first half, PG's
@@ -6797,23 +6743,18 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	var none preparedHeapTuple
 
 	// M0093: lazily materialise the transaction's XID before any
-	// xmin stamp. ToastLargeColumnsIfNeeded may itself call
-	// NewHeapTuple for the TOAST chunk relation; doing this at the
-	// top covers both the TOAST writes and the main-heap NewHeapTuple
-	// below.
+	// xmin stamp: that of the TOAST chunks and that of the tuple.
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return none, err
 	}
 
-	// TOAST oversized column values before encoding (M0046-0006).
-	//
 	// Always encode in PG-native physical format (M0111-0002): a single
 	// on-disk heap-tuple format, byte-valid for a PG standby's
 	// heap_deform_tuple. goopg reads it back by selecting the decoder from the
 	// tuple header (natts/bitmap) in DecodeRowIntoMctxPGTuple.
 	bitmap := NullBitmapPG(row)
 	hoff := (storage.SizeOfHeapTupleHeaderData + len(bitmap) + 7) &^ 7
-	row, tupleBytes, encErr := toastAndEncodeRow(ctx, rel, cols, row, hoff)
+	tupleBytes, external, encErr := formHeapData(ctx, rel, cols, row, make([]byte, hoff, hoff+256))
 	if encErr != nil {
 		return none, encErr
 	}
@@ -6848,7 +6789,7 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	// HEAP_HASEXTERNAL: PG's heap_deform_tuple needs this bit to skip
 	// external TOAST pointers when computing attribute offsets.
 	// Mirrors PG's heap_fill_tuple (heaptuple.c:343). M0118-0131.
-	if pgRowHasExternal(cols, row) {
+	if external {
 		tuple.Header.Infomask |= storage.HeapHasExternal
 	}
 	// M0129-S8.3c: stamp the inserting command id (cmin).
@@ -6859,7 +6800,7 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	if err := tuple.MarshalInto(tupleBytes); err != nil {
 		return none, err
 	}
-	return preparedHeapTuple{bytes: tupleBytes}, nil
+	return preparedHeapTuple{bytes: tupleBytes, tuple: tuple}, nil
 }
 
 // placeHeapTuple is writeHeapRowReturning's second half: choose a page with

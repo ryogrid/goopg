@@ -53,6 +53,8 @@ type colTypeInfo struct {
 	// change's clothes. TestColTypeInfoVarlenaMatchesLive pins the equality
 	// against the live function so the two cannot drift.
 	isVarlena bool
+	// stored passes the value on as KindStored.
+	stored bool
 
 	// D-01 (MD-01): the PG TupleDesc descriptor fields the packed-row work
 	// needs — `attlen`, `attbyval`, `attstorage`, mirroring
