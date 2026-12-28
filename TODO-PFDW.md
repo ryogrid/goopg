@@ -20,12 +20,12 @@ PostgreSQL 18.3, 63f27f2eb and a5e976f91; what needs a restart, a standby, concu
 
 **[sharding]**, by weight:
 
-1. P18-230 Reading all of pg_wal at the start (being repaired)
-2. P17-207 (being finished)
+1. P18-230 Reading all of pg_wal at the start (repaired in 24134a462)
+2. P17-207 (repaired in 4890897e2)
 3. P17-270 (repaired in 37aa3aef5); P17-140, the visibility of open savepoints (repaired in 18824d9c4)
 4. P18-258 (repaired in a02e24cec) After a transaction that added a partition and took another one away, ROLLBACK did not bring that one back:
    its rows were not found any more
-5. S-9 Parallel shards, and the times against PostgreSQL: not a defect, the last open item of the goal
+5. S-9 Parallel shards, and the work against PostgreSQL: not a defect (done in 0a3f884f1)
 4. S-9 (done) Parallel shards, and the instructions against PostgreSQL: the last item of the goal
 
 **[ours]**, by weight for the shards:
@@ -80,9 +80,9 @@ collation everywhere.
   PREPARE does not wait for the lock of a partition that is being attached or detached; the rest of P16-29: row locks on joined system
   views and MERGE into pg_settings are accepted, PostgreSQL refuses them (0A000) [PFDW-R12]
 - [ ] P18-235 Recovery, found with P18-233 and older: the checkpoint at the end of a start removes no old WAL (pg_wal had 1.2 GB after 20 crashes with
-  max_wal_size at 256 MB); a standby raises its minimum recovery point only at restartpoints, not when it writes a page out of the buffer pool; a
-  recovery target that lies in the WAL already in pg_wal is ignored; with recovery.signal and the redo segment missing after a crash as a primary
-  goopg fetches it from the archive, PostgreSQL refuses to start [PFDW-R17]
+  max_wal_size at 256 MB); with recovery.signal and the redo segment missing after a crash as a primary goopg fetches it from the archive, PostgreSQL
+  refuses to start [PFDW-R17]; BASE_BACKUP sends the archives of tablespaces after pg_control, so a backup of a standby, or one with -X fetch, can count
+  as consistent too early; with recovery.signal connections are taken only at a pause [PFDW-R20]
 - [ ] P18-234 Speed of local plans, found with S-9 (user instructions, 300000 orders; PostgreSQL with assertions): the scan below
   `ORDER BY ... LIMIT 5` of `SELECT *` decodes all columns of each row, PostgreSQL only up to the sort key (1555 against 600 million);
   `count(DISTINCT)` over a sort 4291 against 1134 million, most of it in the comparisons of the sort [PFDW-R16]
