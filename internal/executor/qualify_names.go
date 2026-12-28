@@ -30,6 +30,9 @@ func (o *ddlOp) qualifyNames(stmt parser.Stmt) (parser.Stmt, error) {
 			o.ctx.AddNotice(msg + ", skipping")
 			return name, false, nil
 		}
+		if kind == "collation" {
+			return name, false, noSuchCollation(name)
+		}
 		return name, false, &ExecError{Code: "42704", Message: msg}
 	}
 	var ok bool

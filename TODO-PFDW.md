@@ -538,6 +538,14 @@ data directories of older versions (P14-22 and the like come last).
   script tables/settings_within_message
 - [x] P17-215 (done, test: TestPgCtlDrivesGoopgAsPostgres) `inet_client_addr()`, `inet_client_port()`, `inet_server_addr()` and
   `inet_server_port()` did not exist
+- [x] P17-216 (done, test: script types/collation_schema) The schema after COLLATE was dropped: `a COLLATE nos."C"` was accepted. Columns,
+  indexes, partition keys, attributes and defaults took any unknown name of a collation, too. `ALTER COLUMN ... TYPE ... COLLATE` was a
+  syntax error, and without COLLATE the column kept its old collation. Stored expressions keep the collation now, whatever its schema is
+  called later, and show it with the schema. DROP of a qualified name in a missing schema was a notice also without IF EXISTS
+- [ ] P17-221 What is left of the names of collations: a column, an index key and a partition key keep the bare name of a user's collation, so two
+  of one name in different schemas are the same and ALTER COLLATION RENAME loses that of the column; a bare name is found without regard to
+  search_path; CREATE TABLE AS and CREATE VIEW give their columns no collation; `ON CONFLICT (a COLLATE ...)` ignores it; DROP COLLATION
+  does not see what uses it; EXPLAIN shows no schema; errors in CHECK and GENERATED of CREATE TABLE have no position
 - [ ] P17-219 Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
   function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
   the lock manager, as in PostgreSQL
@@ -574,7 +582,7 @@ data directories of older versions (P14-22 and the like come last).
   does IMMUTABLE. Test: script types/function_mutability. Left: a call of an overloaded function inside the body of an SQL function is
   refused if one of the overloads is not immutable
 - [x] P18-136 (done) Two explicit collations that meet, as in `a COLLATE "C" || b COLLATE "x"`, in a function, an aggregate, CASE, ARRAY or a list, were no
-  error; an unknown name after COLLATE was none either. Test: script types/collate_clause. Left: a missing schema in `COLLATE nos."C"`
+  error; an unknown name after COLLATE was none either. Test: script types/collate_clause
 - [x] P18-110 (done) A strict function in SQL that is not inlined ran its body for a NULL argument that was no constant: `coalesce($1, 3)` gave 3. The same for casts and operators with such a function.
 - [x] P18-111 (done) An output of a subquery that nobody reads was computed, and could fail, if its name was also that of a table, an alias, an output or a column of another table in the statement around it. The same for an output that only an unread output of the subquery around it hands on.
 - [x] P18-112 (done) `(text_array || text_column) || text_array` took the first part for text: the array became one element of the result. `int_array || 2.5` said to be `int[]` is `numeric[]`.

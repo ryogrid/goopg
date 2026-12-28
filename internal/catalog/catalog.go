@@ -16215,6 +16215,57 @@ func (c *InMemory) CollationOIDByName(name string) uint32 {
 	return c.UserCollationOIDByName(name)
 }
 
+// LookupCollation is get_collation_oid with missing_ok = false for database dbOid. A
+// name without a schema is found in every schema, since columns keep only the name.
+func (c *InMemory) LookupCollation(schema, name string, dbOid uint32) (uint32, *CollationError) {
+	shown := name
+	if oid, stored := StoredOID(schema); stored {
+		if c.CollationByOID(oid) != nil {
+			return oid, nil
+		}
+		return 0, noCollation(name)
+	}
+	switch schema {
+	case "":
+		if uc, ok := c.CollationAttrsByName(name, dbOid); ok {
+			return cmp.Or(uc.OID, c.CollationOIDByName(name)), nil
+		}
+	case "pg_catalog":
+		if oid, ok := builtinCollationOIDByName(name); ok {
+			return oid, nil
+		}
+		shown = schema + "." + name
+	default:
+		if !c.SchemaExists(schema, dbOid) {
+			return 0, &CollationError{Code: "3F000", Message: `schema "` + schema + `" does not exist`}
+		}
+		if uc := c.FindCollation(name, schema, dbOid); uc != nil {
+			return uc.OID, nil
+		}
+		shown = schema + "." + name
+	}
+	return 0, noCollation(shown)
+}
+
+func noCollation(name string) *CollationError {
+	return &CollationError{Code: "42704", Message: `collation "` + name + `" for encoding "UTF8" does not exist`}
+}
+
+// CollationByOID returns a collation of a user, or nil.
+func (c *InMemory) CollationByOID(oid uint32) *UserCollation {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, uc := range c.userCollations {
+		if uc.OID == oid {
+			return uc
+		}
+	}
+	return nil
+}
+
+// CollationError is the error of LookupCollation.
+type CollationError struct{ Code, Message string }
+
 // ListUserCollations returns the user-created collations in creation order.
 // Mirrors ListUserConversions. M0119-0004.
 func (c *InMemory) ListUserCollations() []*UserCollation {
@@ -23231,11 +23282,6 @@ func (c *InMemory) RegisterRangeTypeIn(name, subtypeName, explicitMultirangeName
 		CollationOID: collationOID, MultirangeName: explicitMultirangeName, NamespaceOID: nsOID}, dbOid...), nil
 }
 
-// RangeCollationOID is the collation that a range type names.
-func (c *InMemory) RangeCollationOID(name string) (uint32, *RangeTypeOptionError) {
-	return c.resolveRangeCollation(OIDText, name)
-}
-
 // RegisterRange adds a range type whose subtype, operator class and collation are known.
 func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 	oid, nsOID := resolveDBOid(dbOid), def.NamespaceOID
@@ -24324,6 +24370,9 @@ func formatExprForAttrdef(e parser.Expr) string {
 		parts := strings.Split(v.CollationName, ".")
 		for i, p := range parts {
 			parts[i] = pgQuoteIdentForTSDict(p)
+		}
+		if v.CollationSchema != "" && v.CollationSchema != "pg_catalog" {
+			parts = slices.Insert(parts, 0, pgQuoteIdentForTSDict(v.CollationSchema))
 		}
 		return "(" + formatExprForAttrdef(v.Operand) + " COLLATE " + strings.Join(parts, ".") + ")"
 	}

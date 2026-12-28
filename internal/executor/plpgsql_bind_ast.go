@@ -222,7 +222,7 @@ func (n *frameNames) row(pos int, name string) parser.Expr {
 func (n *frameNames) literal(pos, i int) parser.Expr {
 	e := typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
 	if name := n.f.collations[i]; name != "" {
-		c := parser.NewCollateExpr(pos, e, name)
+		c := parser.NewCollateExpr(pos, e, parser.ObjectName{Name: name})
 		c.Implicit = true
 		return c
 	}

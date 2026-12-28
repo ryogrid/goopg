@@ -1642,13 +1642,14 @@ type indexElem struct {
 // name form) or, for the parenthesised expression form, as a CollateExpr that
 // a_expr already absorbed; legacy records both as ColOrders[i].Collation
 // rather than as a CollateExpr node, so the wrapper is unwrapped here.
-func newIndexElem(e Expr, collation string, opclass opClassRef, desc bool, nullsFirst *bool) indexElem {
-	el := indexElem{order: IndexColOrder{Descending: desc, OpClass: opclass.name, Collation: collation}}
+func newIndexElem(e Expr, collation qname, opclass opClassRef, desc bool, nullsFirst *bool) indexElem {
+	n := objectNameFromQn(collation)
+	el := indexElem{order: IndexColOrder{Descending: desc, OpClass: opclass.name, Collation: n.Name, CollationSchema: n.Schema}}
 	if opclass.withOptions {
 		el.optsOpClass = opclass.name
 	}
 	if ce, ok := e.(*CollateExpr); ok {
-		el.order.Collation = ce.CollationName
+		el.order.Collation, el.order.CollationSchema = ce.CollationName, ce.CollationSchema
 		e = ce.Operand
 	}
 	if cr, ok := e.(*ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
@@ -1764,7 +1765,7 @@ type partKey struct {
 	pos       int         // byte offset of the column token; 0 for an expression key
 	expr      Expr // expression key; nil for a plain column key
 	opClass   string
-	collation string
+	collation ObjectName
 }
 
 // newPartKey classifies one part_elem the way newIndexElem classifies an index
@@ -1772,10 +1773,10 @@ type partKey struct {
 // for M0134-0016b errposition), anything else is an EXPRESSION key. A COLLATE
 // that rode in on the expression is unwrapped into its own field, because
 // legacy records it in Collations rather than as a CollateExpr.
-func newPartKey(e Expr, pos int, collation, opClass string) partKey {
-	k := partKey{collation: collation, opClass: opClass}
+func newPartKey(e Expr, pos int, collation qname, opClass string) partKey {
+	k := partKey{collation: objectNameFromQn(collation), opClass: opClass}
 	if ce, ok := e.(*CollateExpr); ok {
-		k.collation = ce.CollationName
+		k.collation = ce.CollationRef()
 		e = ce.Operand
 	}
 	if cr, ok := e.(*ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
@@ -1801,7 +1802,15 @@ func partitionByFrom(clausePos int, method string, methodPos int, keys []partKey
 		pb.KeyColPos = append(pb.KeyColPos, k.pos)
 		pb.KeyExprs = append(pb.KeyExprs, k.expr)
 		pb.OpClasses = append(pb.OpClasses, k.opClass)
-		pb.Collations = append(pb.Collations, k.collation)
+		pb.Collations = append(pb.Collations, k.collation.Name)
+	}
+	for i, k := range keys {
+		if k.collation.Schema != "" {
+			if pb.CollationSchemas == nil {
+				pb.CollationSchemas = make([]string, len(keys))
+			}
+			pb.CollationSchemas[i] = k.collation.Schema
+		}
 	}
 	return pb
 }
@@ -3194,7 +3203,8 @@ func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
-			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+			i := strings.LastIndexByte(o.val, '.')
+			st.RangeCollationSchema, st.RangeCollationName = o.val[:max(i, 0)], o.val[i+1:]
 		default:
 			if st.RangeUnknownOption == "" {
 				st.RangeUnknownOption = o.key

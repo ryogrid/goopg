@@ -312,8 +312,8 @@ func checkDeclaredCollation(ctx *Context, d *plpgsql.Declaration, r *catalog.Rou
 	fail := func(code, format string, args ...any) *plpgsql.SyntaxError {
 		return &plpgsql.SyntaxError{Code: code, Message: fmt.Sprintf(format, args...), NoPos: true, Near: d.Pos()}
 	}
-	if im, ok := underlyingInMemory(ctx.Catalog); ok && im.CollationOIDByName(d.Collate.Name) == 0 {
-		return fail("42704", "collation \"%s\" for encoding \"UTF8\" does not exist", d.Collate)
+	if _, err := collationOID(ctx, 0, d.Collate); err != nil {
+		return fail(err.(*ExecError).Code, "%s", err.(*ExecError).Message)
 	}
 	if d.TypeOf == nil {
 		c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
