@@ -403,3 +403,5 @@ INSERT INTO numbers SELECT i, i % 100 FROM generate_series(1, 3000) i;
 ANALYZE numbers;
 EXPLAIN SELECT b, count(*) FROM (SELECT * FROM big_1 UNION ALL SELECT * FROM big_2 WHERE false) o GROUP BY b;
 EXPLAIN SELECT o.b, n.b FROM (SELECT * FROM big_1 UNION ALL SELECT * FROM big_2 WHERE false) o JOIN numbers n ON n.a = o.a ORDER BY n.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust, i.qty FROM orders_1 o LEFT JOIN items_1 i ON i.oid = o.oid WHERE o.oid = 1;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders FOR UPDATE;
