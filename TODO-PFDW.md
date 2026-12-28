@@ -326,7 +326,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-9 Aggregate levels (§5)
 - [x] P16-4a Found with it: merged column of FULL JOIN USING, aliases of CTE references, `LIKE ANY/ALL (SELECT …)`, one list of volatile builtins, no system columns on system views
 - [x] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
-- [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing; `pg_get_viewdef` prints raw text for some views
+- [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing
 - [x] P15-1a Move `rexpr` to `internal/rexpr`
 - [x] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
 - [x] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
@@ -585,8 +585,21 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P18-134 (done) `cannot use subquery in DEFAULT expression` had 42P17 (0A000); CREATE DOMAIN did not know `CONSTRAINT name DEFAULT`, UNIQUE,
   PRIMARY KEY and REFERENCES, which DefineDomain refuses by name; CREATE TABLE took a clause after `CONSTRAINT name` that is no
   constraint (COLLATE, STORAGE, DEFERRABLE). Test: script types/domain_clauses
-- [ ] P18-138 pg_get_viewdef gives a view with joins, set operations or window functions as it was written, not as PostgreSQL prints it;
-  DEFAULT takes any expression, in PostgreSQL only a b_expr (`DEFAULT 1 IN (...)` is a syntax error there); `CONSTRAINT c NOT DEFERRABLE` is taken
+- [x] P18-138 (done) pg_get_viewdef gave a view with joins, set operations, subqueries, WITH, aggregates or window functions as it was written.
+  The query is now analyzed as far as ruleutils.c needs it (viewdef_query.go) and printed as there: names of relations and columns as
+  set_deparse_for_query makes them, USING and its merged columns after renames, casts, SQL syntax of functions, both pretty forms. `x NOT BETWEEN a
+  AND b` is `x < a OR x > b` now, as transformAExprBetween makes it. Tests: scripts types/view_text, _after_changes, _joins, _values (198 views).
+  The views of the regression tests create_view, rules, with, window, groupingsets, union, aggregates, rangefuncs, select_views, matview,
+  updatable_views, join, subselect and tablesample are printed alike, except where P17-232 to P17-234 matter.
+- [ ] P17-232 A view over two relations of the same name in two schemas (`FROM s.t WHERE EXISTS (SELECT 1 FROM t WHERE s.t.a = t.a)`) keeps the names as
+  they were written: storeNames cannot give both a stored name, because the columns would lose the schema. It is looked up with the
+  search path of the reader, does not follow RENAME, and pg_get_viewdef gives the text as written.
+- [ ] P17-233 FROM takes no function in SQL syntax: `FROM current_date`, `FROM COALESCE(1, 2) c`, `FROM CAST(1 AS int) x`, `COLLATION FOR (...)`
+  (func_expr_windowless); 42601.
+- [ ] P17-234 Accepted by goopg and refused by PostgreSQL: CREATE OR REPLACE VIEW that changes the collation of a column; security_barrier=100 and
+  unknown options of CREATE VIEW; `CREATE VIEW s.v` over a temporary table with a permanent schema s; ALTER TABLE DROP COLUMN of a row type that a
+  view reads from a function; DEFAULT with an a_expr (`DEFAULT 1 IN (...)`, only b_expr there); `CONSTRAINT c NOT DEFERRABLE`. Names longer
+  than 63 bytes are not cut, and "will be a temporary view" is not told.
 - [x] P18-130 (done) `lower`, `upper`, `initcap`, ILIKE, `~` and the regexp functions ignored the collation of their arguments (COLLATE, the
   column's, `C` of the catalogs): `lower('É' COLLATE "C")` was `é`. `initcap` began words at spaces only and joined them with one space.
   Test: script types/collation_ctype. (An unknown collation name: P18-136.)
