@@ -48,7 +48,7 @@ func TestCanonicalizeJSONB(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := canonicalizeJSONB(tc.in)
+			got, err := canonicalizeJSONB(nil, tc.in)
 			if err != nil {
 				t.Fatalf("canonicalizeJSONB(%q): %v", tc.in, err)
 			}
@@ -65,7 +65,7 @@ func TestCanonicalizeJSONB(t *testing.T) {
 // raises on every later `->`.
 func TestCanonicalizeJSONBRejectsMalformed(t *testing.T) {
 	for _, in := range []string{"not json", "{} {}", "{", "[1,2", `{"a":}`} {
-		if _, err := canonicalizeJSONB(in); err == nil {
+		if _, err := canonicalizeJSONB(nil, in); err == nil {
 			t.Errorf("canonicalizeJSONB(%q) succeeded, want 22P02", in)
 		} else if ee, ok := err.(*ExecError); !ok || ee.Code != "22P02" {
 			t.Errorf("canonicalizeJSONB(%q) error = %v, want ExecError 22P02", in, err)

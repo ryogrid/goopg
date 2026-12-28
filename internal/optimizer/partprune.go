@@ -603,7 +603,7 @@ func (g *pruneGen) matchArray(x *InExpr, i int) pruneMatchResult {
 			return pruneMatchResult{kind: pruneContradiction}
 		}
 	}
-	var clause Expr
+	var clauses []Expr
 	for _, e := range elems {
 		if isNull, isConst := constantNullness(e); isConst && isNull {
 			if any {
@@ -621,20 +621,15 @@ func (g *pruneGen) matchArray(x *InExpr, i int) pruneMatchResult {
 				e = &CastExpr{pos: e.Pos(), Operand: e, TargetType: t, SourceType: from}
 			}
 		}
-		var c Expr = &BinaryOp{pos: x.pos, Op: op, Left: x.Operand, Right: e}
-		switch {
-		case clause == nil:
-			clause = c
-		case any:
-			clause = &BinaryOp{pos: x.pos, Op: parser.OpOr, Left: clause, Right: c}
-		default:
-			clause = &BinaryOp{pos: x.pos, Op: parser.OpAnd, Left: clause, Right: c}
-		}
+		clauses = append(clauses, &BinaryOp{pos: x.pos, Op: op, Left: x.Operand, Right: e})
 	}
-	if clause == nil {
+	if len(clauses) == 0 {
 		return unsupported
 	}
-	return g.nested(splitAnd(clause)...)
+	if any {
+		return g.nested(combineOr(clauses))
+	}
+	return g.nested(clauses...)
 }
 
 // arrayElementType is the element type of a constant array compared with key.

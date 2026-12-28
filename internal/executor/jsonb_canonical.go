@@ -84,14 +84,10 @@ func invalidJSONBError() *ExecError {
 // formatting) and is never re-serialised; only syntax validity is checked
 // at the input boundary, mirroring PG's json_in (postgres/src/backend/utils/
 // adt/json.c). M0134-0120.
-func validateJSONText(s string) error {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	if _, err := parseJSONBValue(dec); err != nil {
-		return jsonInputError(s, false)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return jsonInputError(s, false)
+func validateJSONText(ctx *Context, s string) error {
+	l := &jsonLexer{in: s, lineNo: 1, ctx: ctx}
+	if e := l.parse(); e != jsonOK {
+		return l.inputError(e)
 	}
 	return nil
 }
@@ -99,18 +95,21 @@ func validateJSONText(s string) error {
 // canonicalizeJSONB parses s as a single jsonb value and returns its jsonb_out
 // canonical rendering. It returns invalidJSONBError for malformed input or for
 // a string that holds more than one value (`{} {}`).
-func canonicalizeJSONB(s string) (string, error) {
+func canonicalizeJSONB(ctx *Context, s string) (string, error) {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
 
-	v, err := parseJSONBValue(dec)
+	v, err := parseJSONBValue(ctx, dec, 0)
 	if err != nil {
-		return "", jsonInputError(s, true)
+		if ee, ok := err.(*ExecError); ok {
+			return "", ee
+		}
+		return "", jsonInputError(ctx, s, true)
 	}
 	// The whole string must be exactly one value: anything but a trailing EOF
 	// (the decoder skips whitespace) is trailing garbage.
 	if _, err := dec.Token(); err != io.EOF {
-		return "", jsonInputError(s, true)
+		return "", jsonInputError(ctx, s, true)
 	}
 
 	var b strings.Builder
@@ -124,7 +123,10 @@ func canonicalizeJSONB(s string) (string, error) {
 // preserves object member order (and duplicates) that Decode into
 // map[string]any would drop. Strings arrive already unescaped; numbers arrive
 // as json.Number (the raw literal), so neither loses information.
-func parseJSONBValue(dec *json.Decoder) (jsonbValue, error) {
+func parseJSONBValue(ctx *Context, dec *json.Decoder, depth int) (jsonbValue, error) {
+	if !stackAllows(ctx, depth, jsonbLevelBytes) {
+		return jsonbValue{}, stackDepthError(ctx)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return jsonbValue{}, err
@@ -143,7 +145,7 @@ func parseJSONBValue(dec *json.Decoder) (jsonbValue, error) {
 				if !ok {
 					return jsonbValue{}, fmt.Errorf("json object key is %T, want string", ktok)
 				}
-				val, err := parseJSONBValue(dec)
+				val, err := parseJSONBValue(ctx, dec, depth+1)
 				if err != nil {
 					return jsonbValue{}, err
 				}
@@ -156,7 +158,7 @@ func parseJSONBValue(dec *json.Decoder) (jsonbValue, error) {
 		case '[':
 			var arr []jsonbValue
 			for dec.More() {
-				v, err := parseJSONBValue(dec)
+				v, err := parseJSONBValue(ctx, dec, depth+1)
 				if err != nil {
 					return jsonbValue{}, err
 				}

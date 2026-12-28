@@ -25,7 +25,7 @@ func TestSettingsHaveUnits(t *testing.T) {
 		case "ms", "s", "min":
 			in = "1d"
 		default:
-			in = "1GB"
+			in = "1MB"
 		}
 		if _, err := v.canonicalize(in); err != nil && !strings.Contains(err.Error(), "range") {
 			t.Errorf("%s = %s: %v", name, in, err)

@@ -34,7 +34,7 @@ func jsonPathSteps(path []string) []jsonStep {
 func jsonGet(s string, steps []jsonStep, asText bool, pos int) (Datum, error) {
 	if strings.Contains(s, `\u`) { // a value of type json can have escapes that stand for no character
 		if l := (&jsonLexer{in: s, lineNo: 1, needEscapes: true}); l.parse() != jsonOK {
-			err := jsonInputError(s, true)
+			err := jsonInputError(nil, s, true)
 			err.Pos = pos
 			return NullDatum, err
 		}

@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -609,36 +608,34 @@ func (v jsonValue) text() string {
 	return v.raw
 }
 
-func (v jsonValue) elements() []jsonValue {
-	var raw []json.RawMessage
-	_ = json.Unmarshal([]byte(v.raw), &raw) // the value has been checked
-	out := make([]jsonValue, len(raw))
-	for i, r := range raw {
-		out[i] = jsonValue{v.binary, string(r)}
+// parts calls f for the elements or the fields of the value, which has been checked.
+// raw is the key of a field. encoding/json reads no more than 10000 levels.
+func (v jsonValue) parts(f func(raw string, value jsonValue)) {
+	g := jsonGetter{s: v.raw}
+	start := g.space(0)
+	if c := g.at(start); c != '[' && c != '{' {
+		return
 	}
+	g.members(start, func(raw string, i int) (int, bool) {
+		end := g.skip(i)
+		f(raw, jsonValue{v.binary, g.s[i:end]})
+		return end, true
+	})
+}
+
+func (v jsonValue) elements() (out []jsonValue) {
+	v.parts(func(_ string, e jsonValue) { out = append(out, e) })
 	return out
 }
 
 // fields are those of an object. Of several with one name the last counts.
 func (v jsonValue) fields() map[string]jsonValue {
 	out := map[string]jsonValue{}
-	dec := json.NewDecoder(bytes.NewReader([]byte(v.raw)))
-	if _, err := dec.Token(); err != nil {
-		return out
-	}
-	for dec.More() {
-		key, err := dec.Token()
-		if err != nil {
-			break
+	v.parts(func(raw string, e jsonValue) {
+		if raw != "" { // not an array
+			out[jsonUnquote(raw)] = e
 		}
-		var r json.RawMessage
-		if dec.Decode(&r) != nil {
-			break
-		}
-		if k, ok := key.(string); ok {
-			out[k] = jsonValue{v.binary, string(r)}
-		}
-	}
+	})
 	return out
 }
 
@@ -663,7 +660,7 @@ func jsonToRecord(ctx *Context, cols []catalog.Column, fn string, args []Datum, 
 	text := strings.TrimSpace(arg.StringValue())
 	v := jsonValue{binary: strings.HasPrefix(fn, "jsonb"), raw: text}
 	if l := (&jsonLexer{in: text, lineNo: 1, needEscapes: true}); l.parse() != jsonOK {
-		return jsonInputError(text, true)
+		return jsonInputError(ctx, text, true)
 	}
 	invalid := func(format string) error {
 		return &ExecError{Code: "22023", Message: fmt.Sprintf(format, fn)}
@@ -907,6 +904,9 @@ func populateArray(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 	text, err := fill(v, 1)
 	if err != nil {
 		return nil, err
+	}
+	if ndims > array.MaxDim {
+		return nil, &ExecError{Code: "54000", Message: fmt.Sprintf("number of array dimensions (%d) exceeds the maximum allowed (%d)", ndims, array.MaxDim)}
 	}
 	for i := 1; i < ndims; i++ {
 		if dims[i] == 0 {

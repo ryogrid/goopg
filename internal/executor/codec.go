@@ -296,10 +296,10 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 	// untouched (no re-serialisation) but still validated for syntax — must
 	// agree with evalCast's `::json` arm (Hard-won Rule #2). M0134-0120.
 	if tname == "jsonb" {
-		return canonicalizeJSONB(s)
+		return canonicalizeJSONB(nil, s)
 	}
 	if tname == "json" {
-		if err := validateJSONText(s); err != nil {
+		if err := validateJSONText(nil, s); err != nil {
 			return "", err
 		}
 		return s, nil
