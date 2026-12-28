@@ -6415,12 +6415,15 @@ func userAggInitState(ua *catalog.UserAggregate, ctx *Context) (Datum, error) {
 	if ua.InitCond == nil {
 		return NullDatum, nil
 	}
-	ic := NewStringDatum(*ua.InitCond)
-	switch t := ua.SType; {
+	ic, t := NewStringDatum(*ua.InitCond), ua.SType
+	if ua.Actual != nil {
+		t = parsefunc.NewCatalog(ctxPlanCatalogBase(ctx)).GoopgTypeName(ua.Actual.State)
+	}
+	switch {
 	case strings.HasSuffix(t, "[]"), strings.HasPrefix(t, "any"), t == "internal":
 		return ic, nil // arrays are kept as text
 	default:
-		return evalCast(ic, ua.SType, 0, ctx)
+		return evalCast(ic, t, 0, ctx)
 	}
 }
 
@@ -6462,22 +6465,34 @@ func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, ctx *Context) ag
 	if f, ok := ctx.aggRoutines[key]; ok {
 		return f
 	}
-	types := []string{ua.SType}
+	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
+	state, args := ua.SType, ua.ArgTypes
+	if a := ua.Actual; a != nil {
+		state, args = c.GoopgTypeName(a.State), make([]string, len(a.Args))
+		for i, t := range a.Args {
+			args[i] = c.GoopgTypeName(t)
+		}
+	}
+	types := []string{state}
 	switch {
-	case kind == aggTransition, kind == aggFinal && ua.FinalFuncExtra:
-		types = append(types, ua.ArgTypes...)
+	case kind == aggTransition && ua.NumDirectArgs <= len(args): // the direct ones are for the final function
+		types = append(types, args[ua.NumDirectArgs:]...)
+	case kind == aggFinal && ua.FinalFuncExtra:
+		types = append(types, args...)
 	case kind == aggCombine:
-		types = append(types, ua.SType)
+		types = append(types, state)
 	}
 	columns := make([]catalog.Type, len(types))
+	oids := make([]uint32, len(types))
 	for i, t := range types {
 		columns[i] = catalog.Type{Name: strings.TrimSuffix(t, "[]"), IsArray: strings.HasSuffix(t, "[]")}
+		oids[i] = c.TypeOID(catalog.Type{Name: t})
 	}
 	var found aggFunc
-	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
 	if p := c.Proc(kind.of(ua)); p != nil {
 		found.name, found.strict = p.Name, p.Strict
-		if found.routine = c.Routine(p.OID); found.routine == nil {
+		found.routine = optimizer.ActualTypes(c, p.OID, oids).Apply(c.Routine(p.OID))
+		if found.routine == nil {
 			found.builtin = optimizer.BuiltinFunctionCall(c, p, columns)
 		}
 	}

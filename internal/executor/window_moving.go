@@ -117,6 +117,9 @@ func (o *windowOp) newMovingAggregate(call *optimizer.AggregateCall) (*movingAgg
 func newMovingUserAggregate(ua *catalog.UserAggregate, ctx *Context) *movingAggregate {
 	f := *ua
 	f.SType, f.SFuncOID, f.InitCond = ua.MSType, ua.MSFuncOID, ua.MInitCond
+	if a := ua.Actual; a != nil {
+		f.Actual = &catalog.AggregateTypes{State: a.MovingState, Args: a.Args}
+	}
 	f.FinalFuncOID, f.FinalFuncExtra = ua.MFinalFuncOID, ua.MFinalFuncExtra
 	f.SFuncStrict = lookupAggFunc(&f, aggTransition, ctx).strict
 	inv := f

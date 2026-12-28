@@ -4284,6 +4284,8 @@ func (rt *RangeType) OwnerOrDefault() uint32 {
 // UserAggregate holds metadata for a CREATE AGGREGATE user-defined aggregate.
 // Aggregates of one name differ in the database, the schema or the argument types.
 type UserAggregate struct {
+	// Actual has the types of one call of a polymorphic aggregate.
+	Actual *AggregateTypes
 	InputCollation string // as in Routine
 	OID             uint32   // pg_proc.oid / pg_aggregate.aggfnoid (assigned on first RegisterUserAggregate)
 	Name            string
@@ -25310,4 +25312,10 @@ func (c *InMemory) RegisterClonedIndex(idx *Index, dbOid uint32) error {
 		c.nextOID = idx.OID + 1
 	}
 	return nil
+}
+
+// AggregateTypes are the OIDs of the types that an aggregate has in one call.
+type AggregateTypes struct {
+	State, MovingState uint32
+	Args               []uint32
 }

@@ -114,6 +114,8 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 	}
 	if x.Op == nil {
 		r = x.Types.Apply(r)
+	} else {
+		r = x.Op.Types.Apply(r)
 	}
 	r = r.WithInputCollation(x.Collation)
 	allConst := true

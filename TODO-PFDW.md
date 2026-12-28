@@ -74,6 +74,8 @@ collation everywhere.
 - [ ] P17-122 A join is sent that the original does not send; the rows are right and it is less data. An output of a subquery below an outer join,
   a constant or a value of the outer row, is a PlaceHolderVar in PostgreSQL and stays one if a condition makes an inner join of the outer one;
   goopg drops it then. To keep it would change the plans of local queries, too [PFDW-R14]
+- [ ] P18-260 An ordered-set aggregate of a user whose final function is a function of a user returns NULL (`create aggregate d(order by
+  anyelement) (sfunc = ..., finalfunc = ...)`, also with direct arguments); found with the polymorphic types of P18-251, so on 63f27f2eb too [PFDW-R16]
 - [ ] P18-259 Catalogs, found with P18-258 and P16-29: the unique and primary key constraints of partitions have conislocal t and coninhcount 0 in
   pg_constraint, PostgreSQL f and 1; inhdetachpending stays f after a cancelled DETACH CONCURRENTLY (FINALIZE works); pg_statistic and
   pg_user_mapping are missing as relations; pg_database can only be updated in datconnlimit; the error of lock_timeout has no LINE;

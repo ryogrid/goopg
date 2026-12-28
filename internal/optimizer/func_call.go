@@ -402,6 +402,25 @@ func concreteTypes(c *parsefunc.Catalog, r *catalog.Routine, actual, declared []
 	return out
 }
 
+// ActualTypes are the types of a routine that is not called by its name, but by an
+// operator, a cast or an aggregate, for arguments of the given types. nil means that
+// they are the declared ones.
+func ActualTypes(c *parsefunc.Catalog, oid uint32, actual []uint32) (out *RoutineTypes) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			out = nil
+		}
+	}()
+	p, r := c.Proc(oid), c.Routine(oid)
+	if p == nil || r == nil || len(p.ArgTypes) != len(actual) || !slices.ContainsFunc(p.ArgTypes, parsefunc.IsPolymorphic) {
+		return nil
+	}
+	return concreteTypes(c, r, actual, p.ArgTypes)
+}
+
 // parseDefaults returns the default expressions by parameter.
 func parseDefaults(fn *parsefunc.Function, call bool) (map[int]parser.Expr, error) {
 	if len(fn.Declared) == 0 || len(fn.DefaultSQL) == 0 {

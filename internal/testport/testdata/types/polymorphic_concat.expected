@@ -1,0 +1,361 @@
+create type comp as (a int, b text); create type en as enum ('e1', 'e2');
+CREATE TYPE
+CREATE TYPE
+create function app(a anyarray, e anyelement) returns anyarray language plpgsql as $$ declare x alias for $1; y e%type := e; z a%type; r $0%type; begin z := x || y; raise notice '% %', pg_typeof(x), pg_typeof(y); return z; end $$;
+CREATE FUNCTION
+create function appc(a anycompatiblearray, e anycompatible) returns anycompatiblearray language plpgsql as $$ begin return a || e; end $$;
+CREATE FUNCTION
+create function apps(a anyarray, e anyelement) returns anyarray language sql as 'select a || e';
+CREATE FUNCTION
+create function appsc(a anycompatiblearray, e anycompatible) returns anycompatiblearray language sql as 'select a || e';
+CREATE FUNCTION
+create function pre(e anyelement, a anyarray) returns anyarray language plpgsql as $$ begin return e || a; end $$;
+CREATE FUNCTION
+create function cc(a anyelement, b anyelement) returns text language plpgsql as $$ begin return a || b; end $$;
+CREATE FUNCTION
+create function cct(a anyelement) returns text language plpgsql as $$ begin return a || '-'::text; end $$;
+CREATE FUNCTION
+create function ccp(a anyelement) returns text language plpgsql as $$ begin return pg_typeof(a || a); end $$;
+CREATE FUNCTION
+create function va(variadic v anyarray) returns anyarray language plpgsql as $$ begin return v || v[1]; end $$;
+CREATE FUNCTION
+create function vac(variadic v anycompatiblearray) returns anycompatiblearray language plpgsql as $$ begin return v || v[1]; end $$;
+CREATE FUNCTION
+create function rq(a anyarray, e anyelement) returns setof anyarray language plpgsql as $$ begin return next a || e; return query select a || e; return query execute 'select $1 || $2' using a, e; end $$;
+CREATE FUNCTION
+create function rt(a anyarray, e anyelement) returns table (o anyarray, p text) language plpgsql as $$ begin o := a || e; p := pg_typeof(o); return next; end $$;
+CREATE FUNCTION
+create function rtq(a anyarray, e anyelement) returns table (o anyarray, p anyelement) language sql as 'select a || e, e';
+CREATE FUNCTION
+create function io(inout a anyarray, e anyelement) language plpgsql as $$ begin a := a || e; end $$;
+CREATE FUNCTION
+create procedure pio(inout a anyarray, inout e anyelement) language plpgsql as $$ begin a := a || e; raise notice '% %', pg_typeof(a), pg_typeof(e); end $$;
+CREATE PROCEDURE
+create procedure pios(inout a anyarray, e anyelement) language sql as 'select a || e';
+CREATE PROCEDURE
+create function outer_sql(a anyarray, e anyelement) returns anyarray language sql as 'select app(app(a, e), e)';
+CREATE FUNCTION
+create function outer_pl(a anyarray, e anyelement) returns anyarray language plpgsql as $$ declare q anyarray; begin select app(a, e) into q; return app(q, e) || e; end $$;
+ERROR:  variable "q" has pseudo-type anyarray
+CONTEXT:  compilation of PL/pgSQL function "outer_pl" near line 1
+create function rng(r anyrange, e anyelement) returns anyarray language plpgsql as $$ begin return array[lower(r), upper(r)] || e; end $$;
+CREATE FUNCTION
+create function rngt(r anyrange) returns text language plpgsql as $$ declare x r%type := r; begin return x * x || ' ' || pg_typeof(x) || ' ' || pg_typeof(array[lower(r)] || upper(r)); end $$;
+CREATE FUNCTION
+create function ena(e anyenum) returns anyarray language plpgsql as $$ begin return enum_range(e) || e; end $$;
+CREATE FUNCTION
+create function crng(r anycompatiblerange, e anycompatible) returns anycompatiblearray language plpgsql as $$ begin return array[lower(r)] || e; end $$;
+CREATE FUNCTION
+select app(array[1], 2::int), app(array[1,2]::int8[], 3::int8), app(array['a'], 'b'::text), app(array['a']::varchar[], 'b'::varchar), app(array['{"a":1}']::jsonb[], '[1]'::jsonb), app(array[row(1,'x')::comp], row(2,'y')::comp), app('{a,b}'::char(3)[], 'c'::char(3)), app(array[1.5], 2.25), app('{e1}'::en[], 'e2'::en);
+NOTICE:  integer[] integer
+NOTICE:  bigint[] bigint
+NOTICE:  text[] text
+NOTICE:  character varying[] character varying
+NOTICE:  jsonb[] jsonb
+NOTICE:  comp[] comp
+NOTICE:  character[] character
+NOTICE:  numeric[] numeric
+NOTICE:  en[] en
+  app  |   app   |  app  |  app  |        app         |        app        |         app         |    app     |   app   
+-------+---------+-------+-------+--------------------+-------------------+---------------------+------------+---------
+ {1,2} | {1,2,3} | {a,b} | {a,b} | {"{\"a\": 1}",[1]} | {"(1,x)","(2,y)"} | {"a  ","b  ","c  "} | {1.5,2.25} | {e1,e2}
+(1 row)
+
+select app(null::int8[], 1::int8), app(array[1], null), app(null::text[], null), app(array['{}']::jsonb[], null), app(array['a']::varchar[], null), app(null::comp[], row(1, null)::comp);
+NOTICE:  bigint[] bigint
+NOTICE:  integer[] integer
+NOTICE:  text[] text
+NOTICE:  jsonb[] jsonb
+NOTICE:  character varying[] character varying
+NOTICE:  comp[] comp
+ app |   app    |  app   |     app     |   app    |   app    
+-----+----------+--------+-------------+----------+----------
+ {1} | {1,NULL} | {NULL} | {"{}",NULL} | {a,NULL} | {"(1,)"}
+(1 row)
+
+select apps(array[1], 2), apps(array[1]::int8[], 3::int8), apps(array['a'], 'b'::text), apps(array['a']::varchar[], 'b'::varchar), apps(array['{"a":1}']::jsonb[], '[1]'::jsonb), apps(array[row(1,'x')::comp], row(2,'y')::comp), apps(array[1.5], null), apps(null::text[], 'x');
+ apps  | apps  | apps  | apps  |        apps        |       apps        |    apps    | apps 
+-------+-------+-------+-------+--------------------+-------------------+------------+------
+ {1,2} | {1,3} | {a,b} | {a,b} | {"{\"a\": 1}",[1]} | {"(1,x)","(2,y)"} | {1.5,NULL} | {x}
+(1 row)
+
+select appc(array[1], 2.5), appc(array[1]::int8[], 3), appc(array['a'], 'b'::varchar), appc(array['{"a":1}']::jsonb[], '[1]'::jsonb), appc(array[row(1,'x')::comp], row(2,'y')::comp), appc(array[1], null), appc(null::int[], 5::int8);
+  appc   | appc  | appc  |        appc        |       appc        |   appc   | appc 
+---------+-------+-------+--------------------+-------------------+----------+------
+ {1,2.5} | {1,3} | {a,b} | {"{\"a\": 1}",[1]} | {"(1,x)","(2,y)"} | {1,NULL} | {5}
+(1 row)
+
+select appsc(array[1], 2.5), appsc(array[1]::int8[], 3), appsc(array['a'], 'b'::varchar), appsc(array['{"a":1}']::jsonb[], '[1]'::jsonb), appsc(array[row(1,'x')::comp], row(2,'y')::comp), appsc(array[1], null);
+  appsc  | appsc | appsc |       appsc        |       appsc       |  appsc   
+---------+-------+-------+--------------------+-------------------+----------
+ {1,2.5} | {1,3} | {a,b} | {"{\"a\": 1}",[1]} | {"(1,x)","(2,y)"} | {1,NULL}
+(1 row)
+
+select pre(1, array[2]), pre('a'::text, array['b']), pre('{"a":1}'::jsonb, array['[1]']::jsonb[]), pre(row(1,'x')::comp, array[row(2,'y')::comp]), pre(null, array[2]);
+  pre  |  pre  |        pre         |        pre        |   pre    
+-------+-------+--------------------+-------------------+----------
+ {1,2} | {a,b} | {"{\"a\": 1}",[1]} | {"(1,x)","(2,y)"} | {NULL,2}
+(1 row)
+
+select cc('a'::text, 'b'), cc('a'::varchar, 'b'), cc('{"a":1}'::jsonb, '{"b":2}'), cc(array[1], array[2]), cc('a'::bytea, 'b'), cc(null::text, 'x'), cc(array['x'], null);
+ cc | cc |        cc        |  cc   |   cc   | cc | cc  
+----+----+------------------+-------+--------+----+-----
+ ab | ab | {"a": 1, "b": 2} | {1,2} | \x6162 |    | {x}
+(1 row)
+
+select cc(1, 2);
+ERROR:  operator does not exist: integer || integer
+LINE 1: a || b
+          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  a || b
+CONTEXT:  PL/pgSQL function cc(anyelement,anyelement) line 1 at RETURN
+select cc(row(1,'x')::comp, row(1,'x')::comp);
+ERROR:  operator does not exist: comp || comp
+LINE 1: a || b
+          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  a || b
+CONTEXT:  PL/pgSQL function cc(anyelement,anyelement) line 1 at RETURN
+select cct(1), cct('x'::text), cct('x'::char(4)), cct(row(1,'x')::comp), cct('{"a": 1}'::jsonb), cct(2.50), cct(null::int);
+ cct | cct | cct |  cct   |    cct    |  cct  | cct 
+-----+-----+-----+--------+-----------+-------+-----
+ 1-  | x-  | x-  | (1,x)- | {"a": 1}- | 2.50- | 
+(1 row)
+
+select ccp('x'::text), ccp('x'::varchar), ccp('1'::jsonb), ccp(array[1]), ccp(b'1');
+ ccp  | ccp  |  ccp  |    ccp    |     ccp     
+------+------+-------+-----------+-------------
+ text | text | jsonb | integer[] | bit varying
+(1 row)
+
+select va(1, 2), va(1::int8, 2::int8), va('a'::text, 'b'), va('a'::varchar, 'b'), va('1'::jsonb, '{"a": "b"}'), va(row(1,'x')::comp), va(variadic array[1,2]), va(null::int, 3);
+   va    |   va    |   va    |   va    |           va           |        va         |   va    |      va       
+---------+---------+---------+---------+------------------------+-------------------+---------+---------------
+ {1,2,1} | {1,2,1} | {a,b,a} | {a,b,a} | {1,"{\"a\": \"b\"}",1} | {"(1,x)","(1,x)"} | {1,2,1} | {NULL,3,NULL}
+(1 row)
+
+select vac(1, 2.5), vac('a'::text, 'b'::varchar), vac('1'::jsonb), vac(variadic array[1,2]);
+    vac    |   vac   |  vac  |   vac   
+-----------+---------+-------+---------
+ {1,2.5,1} | {a,b,a} | {1,1} | {1,2,1}
+(1 row)
+
+select rq(array[1], 2); select * from rq(array['a']::varchar[], 'b'::varchar); select * from rq(array['{"a": 1}']::jsonb[], '2'); select * from rq(array[row(1,'x')::comp], row(2,'y')::comp);
+  rq   
+-------
+ {1,2}
+ {1,2}
+ {1,2}
+(3 rows)
+
+  rq   
+-------
+ {a,b}
+ {a,b}
+ {a,b}
+(3 rows)
+
+        rq        
+------------------
+ {"{\"a\": 1}",2}
+ {"{\"a\": 1}",2}
+ {"{\"a\": 1}",2}
+(3 rows)
+
+        rq         
+-------------------
+ {"(1,x)","(2,y)"}
+ {"(1,x)","(2,y)"}
+ {"(1,x)","(2,y)"}
+(3 rows)
+
+select * from rt(array[1], 2); select * from rt(array['1']::jsonb[], '{"a": 1}'); select rt(array[row(1,'x')::comp], null); select * from rtq(array['1']::jsonb[], '{"a": 1}'); select * from rtq(array[1], 2);
+   o   |     p     
+-------+-----------
+ {1,2} | integer[]
+(1 row)
+
+        o         |    p    
+------------------+---------
+ {1,"{\"a\": 1}"} | jsonb[]
+(1 row)
+
+             rt              
+-----------------------------
+ ("{""(1,x)"",NULL}",comp[])
+(1 row)
+
+        o         |    p     
+------------------+----------
+ {1,"{\"a\": 1}"} | {"a": 1}
+(1 row)
+
+   o   | p 
+-------+---
+ {1,2} | 2
+(1 row)
+
+select io(array[1], 2), io(array['a'], 'b'::text), io(array['1']::jsonb[], '{"a": 1}'); select * from io(array[row(1,'x')::comp], row(2,'y')::comp);
+  io   |  io   |        io        
+-------+-------+------------------
+ {1,2} | {a,b} | {1,"{\"a\": 1}"}
+(1 row)
+
+         a         
+-------------------
+ {"(1,x)","(2,y)"}
+(1 row)
+
+call pio(array[1], 2); call pio(array['a']::varchar[], 'b'::varchar); call pio(array['1']::jsonb[], '{"a": 1}'); call pio(array[row(1,'x')::comp], row(2,'y')::comp); call pio(null::int8[], 1::int8);
+NOTICE:  integer[] integer
+   a   | e 
+-------+---
+ {1,2} | 2
+(1 row)
+
+NOTICE:  character varying[] character varying
+   a   | e 
+-------+---
+ {a,b} | b
+(1 row)
+
+NOTICE:  jsonb[] jsonb
+        a         |    e     
+------------------+----------
+ {1,"{\"a\": 1}"} | {"a": 1}
+(1 row)
+
+NOTICE:  comp[] comp
+         a         |   e   
+-------------------+-------
+ {"(1,x)","(2,y)"} | (2,y)
+(1 row)
+
+NOTICE:  bigint[] bigint
+  a  | e 
+-----+---
+ {1} | 1
+(1 row)
+
+call pios(array[1], 2); call pios(array['1']::jsonb[], '{"a": 1}');
+   a   
+-------
+ {1,2}
+(1 row)
+
+        a         
+------------------
+ {1,"{\"a\": 1}"}
+(1 row)
+
+select outer_sql(array[1], 2), outer_sql(array['1']::jsonb[], '{"a": 1}'), outer_sql(array['a'], 'b'::text), outer_sql(array[row(1,'x')::comp], row(2,'y')::comp);
+NOTICE:  integer[] integer
+NOTICE:  integer[] integer
+NOTICE:  jsonb[] jsonb
+NOTICE:  jsonb[] jsonb
+NOTICE:  text[] text
+NOTICE:  text[] text
+NOTICE:  comp[] comp
+NOTICE:  comp[] comp
+ outer_sql |           outer_sql           | outer_sql |         outer_sql         
+-----------+-------------------------------+-----------+---------------------------
+ {1,2,2}   | {1,"{\"a\": 1}","{\"a\": 1}"} | {a,b,b}   | {"(1,x)","(2,y)","(2,y)"}
+(1 row)
+
+select outer_pl(array[1], 2), outer_pl(array['1']::jsonb[], '{"a": 1}'), outer_pl(array['a'], 'b'::text), outer_pl(array[row(1,'x')::comp], row(2,'y')::comp);
+ERROR:  function outer_pl(integer[], integer) does not exist
+LINE 1: select outer_pl(array[1], 2), outer_pl(array['1']::jsonb[], ...
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select rng(int4range(1,5), 7), rng('[1.5,2.5]'::numrange, 3.5), rng(int8range(1,5), null), rng('[2020-01-01,2020-01-05)'::daterange, '2021-01-01'::date);
+   rng   |      rng      |    rng     |                rng                 
+---------+---------------+------------+------------------------------------
+ {1,5,7} | {1.5,2.5,3.5} | {1,5,NULL} | {2020-01-01,2020-01-05,2021-01-01}
+(1 row)
+
+select rngt(int4range(1,5)), rngt('[1.5,2.5]'::numrange), rngt('[2020-01-01 00:00,2020-01-05 00:00)'::tsrange);
+           rngt            |             rngt             |                                        rngt                                         
+---------------------------+------------------------------+-------------------------------------------------------------------------------------
+ [1,5) int4range integer[] | [1.5,2.5] numrange numeric[] | ["2020-01-01 00:00:00","2020-01-05 00:00:00") tsrange timestamp without time zone[]
+(1 row)
+
+select ena('e1'::en), ena(null::en);
+    ena     |     ena      
+------------+--------------
+ {e1,e2,e1} | {e1,e2,NULL}
+(1 row)
+
+select crng(int4range(1,5), 3), crng(numrange(1,5), 3);
+ crng  | crng  
+-------+-------
+ {1,3} | {1,3}
+(1 row)
+
+do $$ declare q anyarray; begin null; end $$;
+ERROR:  variable "q" has pseudo-type anyarray
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare a int[] := '{1}'; b a%type; j jsonb[] := array['1'::jsonb]; begin b := app(a, 2) || 3; a := a || a[1]; raise notice '% % %', a, b, app(j, '{"a": 1}'::jsonb) || j[1]; end $$;
+NOTICE:  integer[] integer
+NOTICE:  jsonb[] jsonb
+NOTICE:  {1,1} {1,2,3} {1,"{\"a\": 1}",1}
+DO
+create table tr (a int[], e int, j jsonb[], k jsonb, v varchar(5)); create function trf() returns trigger language plpgsql as $$ begin new.a := app(new.a, new.e) || new.e; new.j := app(new.j, new.k) || new.k; new.v := new.v || tg_argv[0]; return new; end $$;
+CREATE TABLE
+CREATE FUNCTION
+create trigger t before insert or update on tr for each row execute function trf('q'); insert into tr values ('{1}', 2, array['1'::jsonb], '{"a": 1}', 'v'); update tr set e = 9; select * from tr;
+CREATE TRIGGER
+NOTICE:  integer[] integer
+NOTICE:  jsonb[] jsonb
+INSERT 0 1
+NOTICE:  integer[] integer
+NOTICE:  jsonb[] jsonb
+UPDATE 1
+      a      | e |                            j                            |    k     |  v  
+-------------+---+---------------------------------------------------------+----------+-----
+ {1,2,2,9,9} | 9 | {1,"{\"a\": 1}","{\"a\": 1}","{\"a\": 1}","{\"a\": 1}"} | {"a": 1} | vqq
+(1 row)
+
+create operator ||+ (leftarg = anyarray, rightarg = anyelement, function = app); create operator ||& (leftarg = anycompatiblearray, rightarg = anycompatible, function = appc); create operator ||- (leftarg = anyarray, rightarg = anyelement, function = apps); create operator |# (rightarg = anyelement, function = ccp);
+CREATE OPERATOR
+CREATE OPERATOR
+CREATE OPERATOR
+CREATE OPERATOR
+select array[1] ||+ 2, array['a']::varchar[] ||+ 'b'::varchar, array['1']::jsonb[] ||+ '{"a": 1}'::jsonb, array[row(1,'x')::comp] ||+ row(2,'y')::comp, array[1]::int8[] ||+ null;
+NOTICE:  integer[] integer
+NOTICE:  character varying[] character varying
+NOTICE:  jsonb[] jsonb
+NOTICE:  comp[] comp
+NOTICE:  bigint[] bigint
+ ?column? | ?column? |     ?column?     |     ?column?      | ?column? 
+----------+----------+------------------+-------------------+----------
+ {1,2}    | {a,b}    | {1,"{\"a\": 1}"} | {"(1,x)","(2,y)"} | {1,NULL}
+(1 row)
+
+select array[1] ||& 2.5, array['a'] ||& 'b'::varchar, array['1']::jsonb[] ||& '{"a": 1}'::jsonb, array[row(1,'x')::comp] ||& row(2,'y')::comp;
+ ?column? | ?column? |     ?column?     |     ?column?      
+----------+----------+------------------+-------------------
+ {1,2.5}  | {a,b}    | {1,"{\"a\": 1}"} | {"(1,x)","(2,y)"}
+(1 row)
+
+select array[1] ||- 2, array['a']::varchar[] ||- 'b'::varchar, array['1']::jsonb[] ||- '{"a": 1}'::jsonb, |# 'x'::text, |# '1'::jsonb, |# array[1];
+ ?column? | ?column? |     ?column?     | ?column? | ?column? | ?column?  
+----------+----------+------------------+----------+----------+-----------
+ {1,2}    | {a,b}    | {1,"{\"a\": 1}"} | text     | jsonb    | integer[]
+(1 row)
+
+create type cx as (n int[]); create function tocx(int[]) returns cx language plpgsql as $$ begin return row(app($1, 7)); end $$; create cast (int[] as cx) with function tocx(int[]); select array[1,2]::cx;
+CREATE TYPE
+CREATE FUNCTION
+CREATE CAST
+NOTICE:  integer[] integer
+    array    
+-------------
+ ("{1,2,7}")
+(1 row)
+
+do $$ begin raise notice '% %', array[1] ||+ 2, array['1']::jsonb[] ||+ '{"a": 1}'::jsonb; end $$;
+NOTICE:  integer[] integer
+NOTICE:  jsonb[] jsonb
+NOTICE:  {1,2} {1,"{\"a\": 1}"}
+DO
