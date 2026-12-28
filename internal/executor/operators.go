@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -407,6 +408,9 @@ func (o *projectOp) Next() (TupleSlot, error) {
 			o.fastIdx[i] = o.fast.buildExprCtx(t, o.ctx)
 		}
 		o.varying = projectVarying(o.targets, o.child)
+		if o.live != nil {
+			o.varying = slices.DeleteFunc(o.varying, func(i int) bool { return !o.live[i] })
+		}
 		o.first = true
 	}
 	var inRow Row
@@ -446,14 +450,18 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		}
 		o.out[i] = v
 	}
-	o.first = false
 	if o.ownNulls {
-		for i := range o.out {
+		for k := range n {
+			i := k
+			if !o.first {
+				i = o.varying[k]
+			}
 			if o.out[i].IsNullExtended() {
 				o.out[i] = NullDatum
 			}
 		}
 	}
+	o.first = false
 	// propagate hasCTID so downstream operators can access the row's TID.
 	o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(inSlot)
 	// M0092-0002: the returned slot ALIASES o.out, which is

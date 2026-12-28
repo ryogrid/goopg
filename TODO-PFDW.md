@@ -169,7 +169,7 @@ table); joins and aggregates are done above the Append, not per shard.
   - [x] 150 scripts of random writes over local and foreign partitions, hash partitions below, triggers, batches of 1 to 5 rows: the same rows, answers and errors
 - [x] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
-- [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
+- [x] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server. Plans are the same in 19 statements; instructions in design 16 §10
 - [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
 - [x] S-12 `bench/sharding`: forms of Q18 and Q12 that leave more to the shards, times against one server and against PostgreSQL as coordinator
 - [x] S-16 (done) goopg builds for macOS and Linux on arm64 (`GOOS=darwin|linux GOARCH=arm64 go build ./cmd/goopg`); it has not run there yet
