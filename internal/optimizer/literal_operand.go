@@ -512,8 +512,8 @@ func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
 				continue
 			}
 			from = t.c.GoopgTypeName(have)
-		} else if typ != parsefunc.Int2OID { // coerce leaves that to an operator
-			continue // a string
+		} else if typ == parsefunc.TextOID {
+			continue // what goopg takes a string for
 		}
 		if n, ok := (*r).(*IntegerConst); ok && name == "numeric" {
 			*r = &NumericConst{pos: n.pos, Value: strconv.FormatInt(n.Value, 10)}
