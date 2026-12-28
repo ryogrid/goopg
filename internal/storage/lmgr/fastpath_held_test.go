@@ -2,6 +2,7 @@ package lmgr
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -74,7 +75,7 @@ func TestFastPathHoldingDeadlock(t *testing.T) {
 	go want(1, b)
 	go want(2, a)
 	e1, e2 := <-errs, <-errs
-	if (e1 == ErrDeadlockDetected) == (e2 == ErrDeadlockDetected) {
+	if errors.Is(e1, ErrDeadlockDetected) == errors.Is(e2, ErrDeadlockDetected) {
 		t.Fatalf("want one deadlock victim, got %v and %v", e1, e2)
 	}
 }

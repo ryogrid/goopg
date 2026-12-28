@@ -44,15 +44,14 @@ func (c *CopyFromExecutor) storeForeignRow(row Row) error {
 		row[i] = d
 	}
 	if c.multiInsert && c.foreign.state.BatchSize() > 1 {
-		c.batch = append(c.batch, row)
-		c.batchBytes += c.lineLen
-		c.rowsIn++
-		if len(c.batch) >= copyMaxBufferedTuples || c.batchBytes >= copyMaxBufferedBytes {
-			return c.flushBatch()
-		}
-		return nil
+		return c.buffer(c.plan.Table, row, c.sendForeign)
 	}
-	stored, err := c.foreign.state.Insert([]Row{row})
+	return c.insertForeign([]Row{row})
+}
+
+// insertForeign counts the rows that the server took, and queues their events.
+func (c *CopyFromExecutor) insertForeign(rows []Row) error {
+	stored, err := c.foreign.state.Insert(rows)
 	if err != nil {
 		return err
 	}
@@ -72,12 +71,10 @@ func (c *CopyFromExecutor) queueForeign(row Row) error {
 	return queueAfterRowTriggers(c.ctx, c.plan.Table, "insert", nil, row, nil)
 }
 
-// flushForeign is CopyMultiInsertBufferFlush for a foreign table.
-func (c *CopyFromExecutor) flushForeign() error {
-	rows := c.batch
-	c.batch, c.batchBytes = nil, 0
+// sendForeign is CopyMultiInsertBufferFlush for a foreign table.
+func (c *CopyFromExecutor) sendForeign(rows []Row) error {
 	for chunk := range slices.Chunk(rows, c.foreign.state.BatchSize()) {
-		if _, err := c.foreign.state.Insert(chunk); err != nil {
+		if err := c.insertForeign(chunk); err != nil {
 			return c.copyError(err)
 		}
 	}
@@ -91,59 +88,40 @@ func (c *CopyFromExecutor) copyError(err error) error {
 	return c.ctx.withErrContext(err)
 }
 
-// foreignCopyRoute is for a partitioned target with foreign partitions.
-type foreignCopyRoute struct {
-	*foreignRouter
-	after      *afterTriggerQuery // the triggers wait for the end of the COPY
-	held, size int                // rows and bytes since the last flush
-}
-
+// beginForeignRoute is for a partitioned target with foreign partitions.
 func (c *CopyFromExecutor) beginForeignRoute() {
 	if c.ctx == nil || c.plan.Table.PartitionMethod == "" {
 		return
 	}
 	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, 0, nil); r != nil {
-		r.context, r.hold, r.single = c.copyError, true, r.captures || c.plan.WhereVolatile || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
-		c.route = &foreignCopyRoute{foreignRouter: r, after: &c.after}
+		r.context, r.single = c.copyError, !c.multiInsert
+		c.route = r
 	}
 }
 
-// queued runs f with the queue of the COPY as that of the statement.
-func (r *foreignCopyRoute) queued(f func() error) error {
-	saved := r.ctx.afterTrigQuery
-	r.ctx.afterTrigQuery = r.after
-	defer func() { r.ctx.afterTrigQuery = saved }()
-	return f()
-}
-
-// store reports whether row belongs to a foreign partition, and takes it then.
-func (r *foreignCopyRoute) store(row Row, length int) (bool, error) {
-	leaf, err := r.foreignLeafFor(row)
-	if err != nil {
+// storeInShard reports whether row belongs to a foreign partition, and takes it
+// then.
+func (c *CopyFromExecutor) storeInShard(row Row) (bool, error) {
+	tbl, err := c.route.foreignLeafFor(row)
+	if err != nil || tbl == nil {
 		return false, err
 	}
-	if leaf == nil {
-		return false, nil
+	saved := c.ctx.afterTrigQuery
+	c.ctx.afterTrigQuery = &c.after
+	defer func() { c.ctx.afterTrigQuery = saved }()
+	flush := func() error { return c.flushBuffers(tbl) }
+	leaf, out, ok, err := c.route.prepare(tbl, row, flush)
+	if err != nil || !ok {
+		return true, err
 	}
-	return true, r.queued(func() error {
-		if r.held, r.size = r.held+1, r.size+length; r.held > copyMaxBufferedTuples || r.size > copyMaxBufferedBytes {
-			r.held, r.size = 1, length
-			if err := r.flush(); err != nil {
-				return err
-			}
-		}
-		return r.insert(leaf, row, nil)
-	})
-}
-
-func (r *foreignCopyRoute) finish() (int64, error) {
-	var n int64
-	err := r.queued(func() error {
-		var err error
-		if n, err = r.foreignRouter.finish(); err != nil {
-			return err
-		}
-		return fireAfterTriggerQuery(r.ctx, r.after)
-	})
-	return n, err
+	if leaf.batch > 1 && !tableHasTrigger(tbl, "before", "insert", true) {
+		return true, c.buffer(tbl, out, func(rows []Row) error {
+			leaf.rows = rows
+			return c.route.sendAll(leaf)
+		})
+	}
+	if err := flush(); err != nil {
+		return true, err
+	}
+	return true, c.route.send(leaf, []Row{out}, nil)
 }

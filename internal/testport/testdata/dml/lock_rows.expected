@@ -1,0 +1,180 @@
+-- SELECT ... FOR UPDATE locks a row when it returns it
+create table lr (a int, k int);
+CREATE TABLE
+insert into lr select i, i % 2 from generate_series(1, 6) i;
+INSERT 0 6
+create table lrk (k int primary key, n text);
+CREATE TABLE
+insert into lrk values (0, 'even'), (1, 'odd');
+INSERT 0 2
+create view lr_mine as select a from lr where xmax::text = txid_current()::text;
+CREATE VIEW
+begin;
+BEGIN
+declare c cursor for select a from lr order by a for update;
+DECLARE CURSOR
+fetch 2 from c;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+select * from lr_mine order by a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+update lr set a = 50 where current of c;
+UPDATE 1
+delete from lr where a = 3;
+DELETE 1
+update lr set a = 40 where a = 4;
+UPDATE 1
+-- not the rows that this transaction has changed since
+fetch all from c;
+ a 
+---
+ 5
+ 6
+(2 rows)
+
+fetch 1 from c;
+ a 
+---
+(0 rows)
+
+rollback;
+ROLLBACK
+begin;
+BEGIN
+declare c cursor for select a from lr for share;
+DECLARE CURSOR
+fetch 1 from c;
+ a 
+---
+ 1
+(1 row)
+
+delete from lr where a in (2, 3);
+DELETE 2
+fetch 1 from c;
+ a 
+---
+ 4
+(1 row)
+
+select * from lr_mine order by a;
+ a 
+---
+ 1
+ 4
+(2 rows)
+
+rollback;
+ROLLBACK
+-- a join, of which one side is locked
+begin;
+BEGIN
+declare c cursor for select a, n from lr join lrk using (k) order by a for update of lr;
+DECLARE CURSOR
+fetch 1 from c;
+ a |  n  
+---+-----
+ 1 | odd
+(1 row)
+
+delete from lr where a = 2;
+DELETE 1
+fetch 2 from c;
+ a |  n   
+---+------
+ 3 | odd
+ 4 | even
+(2 rows)
+
+select * from lr_mine order by a;
+ a 
+---
+ 1
+ 3
+ 4
+(3 rows)
+
+rollback;
+ROLLBACK
+-- the rows that OFFSET skips are locked, those behind LIMIT are not
+begin;
+BEGIN
+select a from lr order by a offset 1 limit 2 for update;
+ a 
+---
+ 2
+ 3
+(2 rows)
+
+select * from lr_mine order by a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+rollback;
+ROLLBACK
+begin;
+BEGIN
+select a from lr order by a limit 0 for update;
+ a 
+---
+(0 rows)
+
+select * from lr_mine order by a;
+ a 
+---
+(0 rows)
+
+rollback;
+ROLLBACK
+-- EXISTS takes the first row
+begin;
+BEGIN
+select exists (select from lr where a > 2 for update);
+ exists 
+--------
+ t
+(1 row)
+
+select * from lr_mine order by a;
+ a 
+---
+ 3
+(1 row)
+
+rollback;
+ROLLBACK
+begin;
+BEGIN
+select k, exists (select from lr where lr.k = lrk.k and a > 1 for update) from lrk order by k;
+ k | exists 
+---+--------
+ 0 | t
+ 1 | t
+(2 rows)
+
+select * from lr_mine order by a;
+ a 
+---
+ 2
+ 3
+(2 rows)
+
+rollback;
+ROLLBACK
+drop view lr_mine;
+DROP VIEW
+drop table lr, lrk;
+DROP TABLE

@@ -438,8 +438,12 @@ func (r *fkReference) act(ctx *Context) error {
 		if r.now != nil {
 			return r.setChildren(ctx)
 		}
-		op := &deleteOp{ctx: ctx, plan: &optimizer.Delete{Table: r.child}}
-		err := ctx.inErrContext(r.query("DELETE"), func() error {
+		capture, err := captureTransitions(ctx, r.child, "delete")
+		if err != nil {
+			return err
+		}
+		op := &deleteOp{ctx: ctx, plan: &optimizer.Delete{Table: r.child}, capture: capture}
+		err = ctx.inErrContext(r.query("DELETE"), func() error {
 			return r.changeChildren(ctx, "delete", nil, func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
 				return op.deleteRow(m, ptr, row, nil)
 			})
@@ -531,7 +535,11 @@ func (r *fkReference) setChildren(ctx *Context) error {
 			set[i] = e
 		}
 	}
-	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set, Uncertain: uncertain}, given: given}
+	capture, err := captureTransitions(ctx, r.child, "update")
+	if err != nil {
+		return err
+	}
+	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set, Uncertain: uncertain}, given: given, capture: capture}
 	op.prepare()
 	query := r.query("UPDATE")
 	query.set = cols
@@ -541,7 +549,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 	case parser.FKActionSetDefault:
 		query.value = "DEFAULT"
 	}
-	err := ctx.inErrContext(query, func() error {
+	err = ctx.inErrContext(query, func() error {
 		return r.changeChildren(ctx, "update", op.updateColumns(), func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
 			return op.updateRow(m, ptr, row, nil)
 		})

@@ -611,8 +611,6 @@ var fdwUpstreamReasons = map[string]string{
 	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
 	"traffic":   "the same statements arrive at the shard in another order, or a scan that starts again has a new cursor number",
 	"multirange": "goopg has no multirange functions",
-	"transition": "goopg refuses a statement trigger with REFERENCING, so its rows are missing here and later",
 	"vector":     "goopg cannot store an oidvector in a table",
-	"copybuffer": "goopg's COPY writes the row of a local partition at once, PostgreSQL after up to 1000 rows, so another of two errors is found first",
 	"context":    "goopg does not name the PL/pgSQL statement in the CONTEXT of this error",
 }

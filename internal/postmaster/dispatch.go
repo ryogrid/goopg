@@ -950,7 +950,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				return s.writePlanError(w, perr)
 			}
 		}
-		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &own.open, precached)
+		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, own, precached)
 		stmtCancel()
 		ectx.Ctx = commitCtx
 		ectx.Params = restoreParams
@@ -1006,6 +1006,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.Session = next
 			ectx.UseCommandIDs(next)
 			ectx.Now = ectx.StatementNow
+			ectx.UncommittedEnums = nil
+			sess.BeginImplicitTransaction(true)
 			if err := own.beginNext(ectx, sessionDefaultIsolation(sess)); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
@@ -1722,21 +1724,14 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 		}
 	}
 
-	// effective_cache_size: KB -> BLOCKS.
+	// effective_cache_size is in blocks, like the planner's.
 	if eff, ok := get("effective_cache_size"); ok {
-		if kb, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && kb > 0 {
-			ps.EffectiveCacheSize = float64(kb) * 1024 / blockSizeBytesForPlanner
+		if n, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && n > 0 {
+			ps.EffectiveCacheSize = float64(n)
 		}
 	}
 	return ps
 }
-
-// blockSizeBytesForPlanner mirrors optimizer's blockSizeBytes (relsize.go). It
-// is restated here rather than exported because the optimizer's copy is the
-// authority and a second EXPORTED constant would invite the two to drift; the
-// unit test asserts the conversion against the planner's own default instead of
-// against this number.
-const blockSizeBytesForPlanner = 8192
 
 // sessionPlannerFingerprint returns the plan-cache fingerprint for sess: its
 // full PlannerSettings value plus its four scan-method toggles.
@@ -3063,11 +3058,11 @@ func formatStringList(xs []string) string {
 	return out + "}"
 }
 
-// autoCommitPtr, if non-nil, is set to false when a BEGIN starts an
-// explicit transaction (telling the caller not to auto-commit).
+// own.open is set to false when a BEGIN takes the transaction, or a COMMIT or
+// ROLLBACK ends it.
 // cachedNode, when non-nil, is a pre-validated plan from the cross-session
 // plan cache — planner.Plan is skipped. M0098-0005.
-func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, autoCommitPtr *bool, cachedNode ...optimizer.Node) error {
+func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, own *ownXact, cachedNode ...optimizer.Node) error {
 	// M0127-P3.3: unlink whatever spill files this statement still owns,
 	// success or failure. Operators unlink eagerly when they can, but an
 	// Open that errors after a build spilled — or a cancelled query — never
@@ -3086,7 +3081,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// commit. Handled at the server layer (the planner has no node for them);
 	// COMMIT/ROLLBACK PREPARED re-enter this function with a synthetic
 	// COMMIT/ROLLBACK so the canonical finalisation path runs. M0118-0009.
-	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, autoCommitPtr); handled {
+	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, own); handled {
 		return err
 	}
 	planNow := func() (optimizer.Node, error) {
@@ -3150,15 +3145,18 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// protocol drives the SAME one rather than a re-derived copy (M0132-S2);
 	// this arm only renders the outcome as simple-query wire frames.
 	if txNode, ok := node.(*optimizer.Transaction); ok {
-		if out := s.applyTransactionVerb(ctx, connTx, txNode, autoCommitPtr); out.Handled {
-			if out.Err != nil {
-				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
-			}
+		if out := s.applyTransactionVerb(ctx, connTx, txNode, &own.open); out.Handled {
 			for _, fields := range executorNoticeFrames(ctx) {
 				_ = w.WriteNoticeResponse(fields)
 			}
+			if out.Err != nil {
+				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
+			}
 			if out.Warn {
 				_ = w.WriteNoticeResponse(noTransactionInProgressNotice())
+			}
+			if err := own.endOutsideBlock(txNode.Verb); err != nil {
+				return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 			}
 			return w.WriteCommandComplete(out.Tag)
 		}
@@ -3338,7 +3336,7 @@ func commandTagFor(node optimizer.Node, op executor.Operator, rowCount int64) st
 		// RowsAffected to the body. M0146-0081.
 		return commandTagFor(n.Body, op, rowCount)
 	case *optimizer.Transaction:
-		return transactionTag(n.Verb)
+		return beginTag(n)
 	case *optimizer.Utility:
 		return utilityTag(n.Stmt)
 	case *optimizer.Checkpoint:
@@ -3354,6 +3352,13 @@ func commandTagFor(node optimizer.Node, op executor.Operator, rowCount int64) st
 	// Read-shaped: SELECT N. Catches Project/Sort/Limit/Filter/Aggregate/
 	// Join/SeqScan/IndexScan/Values root nodes.
 	return fmt.Sprintf("SELECT %d", rowCount)
+}
+
+func beginTag(n *optimizer.Transaction) string {
+	if n.Start {
+		return "START TRANSACTION"
+	}
+	return transactionTag(n.Verb)
 }
 
 func transactionTag(v optimizer.TransactionVerb) string {

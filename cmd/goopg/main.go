@@ -1750,9 +1750,8 @@ func intGUC(registry *misc.Registry, name string, fallback int) int {
 	return n
 }
 
-// poolSlotsFromGUC reads the shared_buffers GUC (canonical KB) and
-// converts it to a buffer-pool slot count. shared_buffers/8 because
-// each slot is BlockSize=8 KB. Returns 0 (which Open treats as "use
+// poolSlotsFromGUC reads the shared_buffers GUC, whose unit is a block: a slot
+// of the buffer pool. Returns 0 (which Open treats as "use
 // default") if the GUC isn't present, isn't parseable, or yields a
 // non-positive count — the registry guarantees a value at boot, so
 // the fallback is purely defensive.
@@ -1764,12 +1763,8 @@ func poolSlotsFromGUC(registry *misc.Registry) int {
 	if !ok {
 		return 0
 	}
-	kb, err := strconv.Atoi(v.Display())
-	if err != nil || kb <= 0 {
-		return 0
-	}
-	slots := kb / 8
-	if slots <= 0 {
+	slots, err := strconv.Atoi(v.Display())
+	if err != nil || slots <= 0 {
 		return 0
 	}
 	return slots

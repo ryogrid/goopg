@@ -140,7 +140,7 @@ func queueDeferredNNDUniqueCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 		TableOID:      tbl.OID,
 		IndexName:     idx.Name,
 		NNDKeyCols:    nnd,
-		Detail:        nndDetail(ctx, idx, cols, row),
+		Detail:        buildUniqueConstraintDetail(ctx, idx, cols, row),
 		DeferToCommit: uniqueCheckDeferToCommit(ctx, idx),
 	})
 }

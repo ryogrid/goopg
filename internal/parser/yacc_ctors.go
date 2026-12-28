@@ -502,6 +502,15 @@ func NewSetTransactionStmt(pos int, isolation string, local bool) *SetTransactio
 	return &SetTransactionStmt{pos: pos, IsolationLevel: isolation, Local: local}
 }
 
+// newSessionCharacteristics builds SET SESSION CHARACTERISTICS AS TRANSACTION.
+func newSessionCharacteristics(m *txModes, local bool) *SetTransactionStmt {
+	return &SetTransactionStmt{
+		IsolationLevel: m.iso, Local: local, Session: true,
+		ReadOnly: m.ro, ReadWrite: m.rwSet && !m.ro,
+		Deferrable: m.def, NotDeferrable: m.defSet && !m.def,
+	}
+}
+
 // NewCommitPreparedStmt / NewRollbackPreparedStmt / NewRollbackToSavepointStmt
 // build the two-phase-commit and savepoint-rollback statements (gram.y
 // TransactionStmt). All three carry an unexported pos.

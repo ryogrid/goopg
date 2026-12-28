@@ -238,7 +238,8 @@ func TestXactCallbacksPrepare(t *testing.T) {
 		{"PREPARE TRANSACTION 'a'", "ABORT"},
 	})
 	wantTrace(t, conn, "BEGIN; PREPARE TRANSACTION 'b'; COMMIT PREPARED 'b'",
-		"C BEGIN / C PREPARE TRANSACTION / C COMMIT PREPARED / Z I")
+		"C BEGIN / C PREPARE TRANSACTION / E 25001 COMMIT PREPARED cannot run inside a transaction block / Z I")
+	wantTrace(t, conn, "COMMIT PREPARED 'b'", "C COMMIT PREPARED / Z I")
 	wantTrace(t, conn, "SELECT count(*) FROM t", "T / D 1 / C SELECT 1 / Z I")
 }
 

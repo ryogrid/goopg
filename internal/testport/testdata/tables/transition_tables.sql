@@ -1,0 +1,202 @@
+-- Transition tables: REFERENCING OLD TABLE and NEW TABLE
+CREATE FUNCTION show() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE was text := '-'; now text := '-';
+BEGIN
+ IF TG_OP <> 'INSERT' THEN SELECT coalesce(string_agg(o::text, ' ' ORDER BY o::text), 'none') INTO was FROM o; END IF;
+ IF TG_OP <> 'DELETE' THEN SELECT coalesce(string_agg(n::text, ' ' ORDER BY n::text), 'none') INTO now FROM n; END IF;
+ RAISE NOTICE '% % % %: old % new %', TG_NAME, TG_OP, TG_LEVEL, TG_TABLE_NAME, was, now;
+ RETURN NULL;
+END $$;
+CREATE FUNCTION watch(t text, prefix text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+ EXECUTE format('CREATE TRIGGER %I AFTER INSERT ON %s REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION show()', prefix || '_ins', t);
+ EXECUTE format('CREATE TRIGGER %I AFTER UPDATE ON %s REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION show()', prefix || '_upd', t);
+ EXECUTE format('CREATE TRIGGER %I AFTER DELETE ON %s REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show()', prefix || '_del', t);
+END $$;
+
+-- One table, with a dropped and a generated column
+CREATE TABLE a (id int PRIMARY KEY, gone int, v text, g int GENERATED ALWAYS AS (id * 2) STORED);
+ALTER TABLE a DROP COLUMN gone;
+SELECT watch('a', 'a');
+INSERT INTO a VALUES (1, 'x'), (2, NULL), (3, 'z');
+INSERT INTO a SELECT 9, 'q' WHERE false;
+UPDATE a SET v = v || 'y' WHERE id < 3;
+UPDATE a SET v = 'n' WHERE id > 100;
+INSERT INTO a VALUES (3, 'c'), (4, 'd') ON CONFLICT (id) DO UPDATE SET v = excluded.v || '!';
+INSERT INTO a VALUES (3, 'c'), (5, 'e') ON CONFLICT DO NOTHING;
+MERGE INTO a USING (VALUES (1, 'm'), (2, 'm'), (7, 'm')) s(i, w) ON id = i WHEN MATCHED AND id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET v = w WHEN NOT MATCHED THEN INSERT VALUES (i, w);
+COPY a FROM stdin;
+10	ten
+11	\N
+\.
+WITH d AS (DELETE FROM a WHERE id = 10 RETURNING *), i AS (INSERT INTO a VALUES (12, 'i') RETURNING *) INSERT INTO a SELECT id + 10, v FROM d;
+WITH u AS (UPDATE a SET v = 'u1' WHERE id = 11 RETURNING *) UPDATE a SET v = 'u2' WHERE id = 12;
+DELETE FROM a WHERE id > 4;
+DELETE FROM a WHERE id > 1000;
+TRUNCATE a;
+
+-- An error keeps nothing for the next statement
+INSERT INTO a VALUES (1, 'a'), (1, 'b');
+INSERT INTO a VALUES (1, 'a');
+
+-- A row trigger sees all rows of the statement
+CREATE TRIGGER a_row AFTER UPDATE ON a REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION show();
+INSERT INTO a VALUES (2, 'b');
+UPDATE a SET id = id + 5;
+CREATE TRIGGER a_when AFTER UPDATE ON a REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH ROW WHEN (new.id = 8) EXECUTE FUNCTION show();
+UPDATE a SET id = id + 1;
+ALTER TABLE a DISABLE TRIGGER a_upd;
+UPDATE a SET v = 'last';
+DROP TABLE a;
+
+-- Partitions: the trigger of the table that the statement names, and its columns
+CREATE TABLE p (k int, v text, w int DEFAULT 7) PARTITION BY LIST (k);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+CREATE TABLE p2 (w int, extra int, v text, k int);
+ALTER TABLE p2 DROP COLUMN extra;
+ALTER TABLE p ATTACH PARTITION p2 FOR VALUES IN (2);
+SELECT watch('p', 'p');
+SELECT watch('p2', 'p2');
+INSERT INTO p VALUES (1, 'a'), (2, 'b'), (2, NULL, NULL);
+INSERT INTO p2 (k, v) VALUES (2, 'direct');
+UPDATE p SET v = v || k;
+UPDATE p SET k = 3 - k WHERE v LIKE 'a%' OR v LIKE 'b%';
+UPDATE p2 SET w = 1;
+MERGE INTO p USING (VALUES (1), (2)) s(i) ON k = i AND v LIKE '%1' WHEN MATCHED THEN UPDATE SET k = 3 - k WHEN NOT MATCHED THEN DO NOTHING;
+COPY p FROM stdin;
+1	copy	1
+2	copy	2
+\.
+DELETE FROM p WHERE v = 'copy';
+DELETE FROM p2;
+DROP TABLE p;
+
+-- Inheritance
+CREATE TABLE q (i int, t text);
+CREATE TABLE q1 (more int) INHERITS (q);
+SELECT watch('q', 'q');
+SELECT watch('q1', 'q1');
+INSERT INTO q VALUES (1, 'q'); INSERT INTO q1 VALUES (2, 'q1', 3);
+UPDATE q SET t = t || i;
+UPDATE ONLY q SET t = 'only';
+DELETE FROM q;
+DROP TABLE q CASCADE;
+
+-- Foreign keys: cascades in the same statement, and one after a trigger has the rows
+CREATE TABLE r (id int PRIMARY KEY);
+CREATE TABLE s (id int REFERENCES r ON DELETE CASCADE ON UPDATE CASCADE, n int);
+SELECT watch('s', 's');
+SELECT watch('r', 'r');
+INSERT INTO r VALUES (1), (2), (3);
+INSERT INTO s VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+UPDATE r SET id = id + 100 WHERE id < 3;
+DELETE FROM r WHERE id > 100;
+CREATE TABLE self (id int PRIMARY KEY, parent int REFERENCES self ON DELETE CASCADE);
+SELECT watch('self', 'self');
+CREATE TRIGGER self_row AFTER DELETE ON self REFERENCING OLD TABLE AS o FOR EACH ROW EXECUTE FUNCTION show();
+INSERT INTO self VALUES (1, NULL), (2, 1), (3, 2), (4, 2);
+DELETE FROM self WHERE id = 1;
+DROP TABLE self, s, r;
+
+-- The names in the statements of the function
+CREATE TABLE o (real_one int); INSERT INTO o VALUES (42);
+CREATE TABLE b (id int, v text, big text); CREATE TABLE log (id int, what text); CREATE TABLE other AS SELECT 1 AS id, 'other' AS v;
+CREATE FUNCTION inner_sees() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT string_agg(x::text, ',') FROM o x); END $$;
+CREATE FUNCTION inner_sql() RETURNS bigint LANGUAGE sql AS 'SELECT count(real_one) FROM o';
+CREATE FUNCTION inner_rows() RETURNS SETOF o LANGUAGE sql STABLE AS 'SELECT * FROM o';
+CREATE FUNCTION inner_expr(int) RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(real_one) + $1 FROM o';
+CREATE VIEW ov AS SELECT * FROM o;
+CREATE FUNCTION names() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE c int := (SELECT count(*) FROM o); rec record; cur CURSOR FOR SELECT * FROM o ORDER BY id; txt text; nn int;
+BEGIN
+ RAISE NOTICE 'declared %, public.o %, view %, function % %', c, (SELECT real_one FROM public.o), (SELECT real_one FROM ov), inner_sees(), inner_sql();
+ WITH o AS (SELECT 'with' AS x) SELECT x INTO txt FROM o; RAISE NOTICE '% %', txt, (SELECT pg_typeof(n) FROM n LIMIT 1);
+ FOR rec IN SELECT x.id, y.v, length(x.big) AS l FROM o x JOIN n y USING (id) ORDER BY 1 LOOP RAISE NOTICE 'joined %', rec; END LOOP;
+ RAISE NOTICE 'functions %', (SELECT array_agg((i.real_one, x.id, inner_expr(x.id)) ORDER BY x.id) FROM inner_rows() i, o x);
+ FOR rec IN cur LOOP RAISE NOTICE 'cursor % %', rec.id, rec.v; END LOOP;
+ EXECUTE 'SELECT count(*) FROM o a, o b, n c WHERE a.id = b.id AND EXISTS (SELECT FROM n WHERE n.id = a.id)' INTO nn; RAISE NOTICE 'execute %', nn;
+ WITH w AS (INSERT INTO log SELECT id, 'old ' || v FROM o RETURNING *) INSERT INTO log SELECT id, 'new ' || v FROM n;
+ UPDATE other SET v = n.v || '+' FROM n WHERE other.id = n.id;
+ IF EXISTS (SELECT 1 FROM o WHERE o.v IS NULL) THEN RAISE NOTICE 'a null'; END IF;
+ CREATE TEMP TABLE made AS SELECT id, v FROM o; SELECT count(*) INTO nn FROM made; DROP TABLE made; RAISE NOTICE 'made %', nn;
+ FOR txt IN EXPLAIN (COSTS OFF) SELECT * FROM n "X" JOIN o ON o.id = "X".id WHERE o.id > 0 LOOP RAISE NOTICE '%', txt; END LOOP;
+ FOR txt IN EXPLAIN SELECT * FROM n LOOP RAISE NOTICE '%', txt; END LOOP;
+ PERFORM id FROM o FOR UPDATE;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER b1 AFTER UPDATE ON b REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION names();
+INSERT INTO b SELECT g, 'v' || g, repeat(md5(g::text), 300) FROM generate_series(1, 4) g; INSERT INTO b VALUES (5);
+UPDATE b SET v = upper(v);
+SELECT * FROM log ORDER BY id, what; SELECT * FROM other;
+
+-- What is refused
+CREATE FUNCTION bad() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN EXECUTE TG_ARGV[0]; RETURN NULL; END $$;
+CREATE FUNCTION try(q text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE m text; st text;
+BEGIN
+ EXECUTE format('CREATE TRIGGER b2 AFTER DELETE ON b REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION bad(%L)', q);
+ BEGIN DELETE FROM b WHERE id = 1; RAISE NOTICE 'ok: %', q; RAISE EXCEPTION 'undo';
+ EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS m = MESSAGE_TEXT, st = RETURNED_SQLSTATE; RAISE NOTICE '% % <- %', st, m, q; END;
+ DROP TRIGGER b2 ON b;
+END $$;
+SELECT try(q) FROM unnest(ARRAY[
+ 'INSERT INTO o VALUES (1)', 'UPDATE o SET id = 1', 'DELETE FROM o', 'MERGE INTO o USING b ON false WHEN NOT MATCHED THEN DO NOTHING',
+ 'WITH o AS (SELECT 1) INSERT INTO o SELECT 1', 'WITH x AS (DELETE FROM o RETURNING 1) SELECT 1', 'INSERT INTO public.o VALUES (1)',
+ 'SELECT * FROM o FOR UPDATE OF o', 'SELECT ctid FROM o', 'SELECT tableoid FROM o', 'SELECT nothing FROM o', 'SELECT * FROM n',
+ 'CREATE MATERIALIZED VIEW mv AS SELECT * FROM o', 'CREATE VIEW vv AS SELECT real_one FROM o', 'CREATE TABLE tt AS SELECT * FROM o', 'TRUNCATE o', 'LOCK TABLE o', 'SELECT (o).id, pg_typeof(o) FROM o',
+ 'SELECT * FROM o TABLESAMPLE SYSTEM (10)', 'SELECT o.* FROM ONLY o']) q;
+
+-- CREATE TRIGGER
+CREATE TRIGGER t AFTER INSERT ON b REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER DELETE ON b REFERENCING NEW TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER INSERT OR UPDATE ON b REFERENCING NEW TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER UPDATE OF id ON b REFERENCING NEW TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t BEFORE UPDATE ON b REFERENCING NEW TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER TRUNCATE ON b REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER UPDATE ON b REFERENCING NEW TABLE AS o OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER UPDATE ON b REFERENCING NEW TABLE AS o NEW TABLE AS p FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER UPDATE ON b REFERENCING OLD TABLE AS o OLD TABLE AS p FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER UPDATE ON b REFERENCING NEW ROW AS o FOR EACH ROW EXECUTE FUNCTION show();
+CREATE CONSTRAINT TRIGGER t AFTER UPDATE ON b REFERENCING NEW TABLE AS o FOR EACH ROW EXECUTE FUNCTION show();
+CREATE TRIGGER t AFTER INSERT ON ov REFERENCING NEW TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER t INSTEAD OF INSERT ON ov REFERENCING NEW TABLE AS o FOR EACH ROW EXECUTE FUNCTION show();
+
+-- Triggers of one statement in the order of their names, WHEN, DO and CALL, a trigger inside a trigger
+CREATE TABLE c (id int, v text); CREATE TABLE c2 (id int, v text);
+CREATE PROCEDURE proc() LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'proc %', (SELECT count(*) FROM n); END $$;
+CREATE FUNCTION outside() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO c2 SELECT id + 1, v || '2' FROM n; RAISE NOTICE 'still %', (SELECT array_agg(n) FROM n);
+ BEGIN CALL proc(); EXCEPTION WHEN undefined_table THEN RAISE NOTICE '%', SQLERRM; END;
+ BEGIN DO 'BEGIN PERFORM * FROM n; END'; EXCEPTION WHEN undefined_table THEN RAISE NOTICE '%', SQLERRM; END;
+ RETURN NULL; END $$;
+CREATE TRIGGER z AFTER INSERT ON c REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION outside();
+CREATE TRIGGER a AFTER INSERT ON c REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER c2t AFTER INSERT ON c2 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION show();
+CREATE TRIGGER r AFTER INSERT ON c REFERENCING NEW TABLE AS n FOR EACH ROW WHEN (new.id > 1) EXECUTE FUNCTION show();
+INSERT INTO c VALUES (1, 'a'), (2, 'b');
+CREATE FUNCTION twice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF (SELECT max(id) FROM n) < 13 THEN INSERT INTO c SELECT id + 10, v FROM n; END IF; RETURN NULL; END $$;
+CREATE TRIGGER t AFTER INSERT ON c REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION twice();
+INSERT INTO c VALUES (3, 'c');
+-- Long values, no columns (PostgreSQL cannot read virtual generated columns there)
+CREATE TABLE w (id int, d int GENERATED ALWAYS AS (id * 3) VIRTUAL, v text);
+CREATE FUNCTION wide() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ RAISE NOTICE '%', (SELECT string_agg(concat_ws(',', o.id, length(o.v), md5(o.v), n.id, length(n.v)), ' ' ORDER BY o.id) FROM o JOIN n ON o.id + 1 = n.id); RETURN NULL; END $$;
+CREATE TRIGGER w AFTER UPDATE ON w REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION wide();
+INSERT INTO w (id, v) SELECT g, (SELECT string_agg(md5((g * i)::text), '') FROM generate_series(1, 400) i) FROM generate_series(1, 3) g;
+UPDATE w SET id = id + 1;
+CREATE TABLE empty_row ();
+CREATE FUNCTION counted() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'count %', (SELECT count(*) FROM n); RETURN NULL; END $$;
+CREATE TRIGGER e AFTER INSERT ON empty_row REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION counted();
+INSERT INTO empty_row DEFAULT VALUES;
+
+-- More rows than work_mem, and a loop that fails each time
+SET work_mem = '64kB';
+CREATE TABLE m (id int, v text);
+CREATE FUNCTION many() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ RAISE NOTICE '%', (SELECT (count(*), sum(a.id), sum(length(b.v))) FROM n a JOIN n b USING (id));
+ IF (SELECT max(id) FROM n) < 0 THEN RAISE EXCEPTION 'negative'; END IF;
+ RETURN NULL; END $$;
+CREATE TRIGGER m1 AFTER INSERT ON m REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION many();
+INSERT INTO m SELECT g, repeat('x', g % 100) FROM generate_series(1, 20000) g;
+DO $$ BEGIN FOR i IN 1..3 LOOP BEGIN INSERT INTO m SELECT -g, repeat('y', 100) FROM generate_series(1, 2000) g; EXCEPTION WHEN raise_exception THEN RAISE NOTICE 'caught %', SQLERRM; END; END LOOP; END $$;
+SELECT count(*) FROM m;

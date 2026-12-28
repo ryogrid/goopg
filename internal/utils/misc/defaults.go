@@ -424,14 +424,11 @@ func BuildDefaultRegistry() *Registry {
 
 	// shared_buffers sizes the buffer pool. Upstream's default is 128
 	// MB; goopg matches that so cmd/goopg start with no postgresql.conf
-	// behaves like upstream initdb does. The native unit is KB (matches
-	// postgres/src/backend/utils/misc/guc_tables.c GUC_UNIT_KB), so the
-	// canonical value is the KB count and Display() returns it as a
-	// bare integer. cmd/goopg derives PoolSlots from this at server
-	// start: slots = sharedBuffersKB / (BlockSize/1024) = KB / 8.
+	// behaves like upstream initdb does. The unit is a block, so the value is
+	// the number of slots of the pool.
 	r.MustRegister(NewVariable(Variable{
-		Name: "shared_buffers", Type: TypeInt, Unit: UnitKB, BootVal: "128MB",
-		MinVal: 128, MaxVal: 1 << 40,
+		Name: "shared_buffers", Type: TypeInt, Unit: UnitBlocks, BootVal: "128MB",
+		MinVal: 16, MaxVal: math.MaxInt32 / 2,
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
 	}))
@@ -976,7 +973,7 @@ func BuildDefaultRegistry() *Registry {
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "512MB",
-		MinVal: 64, MaxVal: 1 << 40,
+		MinVal: 64, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
@@ -991,7 +988,7 @@ func BuildDefaultRegistry() *Registry {
 	// (vacuum_truncate, PGC_USERSET, VACUUM_DEFAULT, default on).
 	r.MustRegister(NewVariable(Variable{
 		Name: "maintenance_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "64MB",
-		MinVal: 64, MaxVal: 1 << 40,
+		MinVal: 64, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
@@ -1025,8 +1022,8 @@ func BuildDefaultRegistry() *Registry {
 		Flags:   FlagExplain,
 	}))
 	r.MustRegister(NewVariable(Variable{
-		Name: "effective_cache_size", Type: TypeInt, Unit: UnitKB, BootVal: "4GB",
-		MinVal: 1, MaxVal: 1 << 40,
+		Name: "effective_cache_size", Type: TypeInt, Unit: UnitBlocks, BootVal: "4GB",
+		MinVal: 1, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
@@ -1078,7 +1075,7 @@ func BuildDefaultRegistry() *Registry {
 	// M0149-0063a.
 	r.MustRegister(NewVariable(Variable{
 		Name: "logical_decoding_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "64MB",
-		MinVal: 64, MaxVal: 1 << 31,
+		MinVal: 64, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))

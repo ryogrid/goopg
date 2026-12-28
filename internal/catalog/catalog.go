@@ -10771,6 +10771,13 @@ func (c *InMemory) registerSystemTables() {
 		if VirtualSpecLockRowsFunc != nil {
 			rows = append(rows, VirtualSpecLockRowsFunc()...)
 		}
+		for _, row := range rows {
+			for i, v := range row {
+				if v == "" && pgLocks.Columns[i].Name != "virtualtransaction" {
+					row[i] = VirtualNull
+				}
+			}
+		}
 		return rows
 	}
 
@@ -24698,12 +24705,39 @@ func (c *InMemory) lookupDomainByNameLocked(lowerName string) *Domain {
 	return best
 }
 
+// NamedStore is an ephemeral named relation (queryenvironment.h): a transition
+// table. A name without a schema finds it after the WITH queries and before the
+// tables.
+type NamedStore struct {
+	Name    string
+	Columns []Column
+	Rows    int64
+	Store   any // the executor's
+}
+
+// NamedStore implements analyzer.NamedStores.
+func (c *SearchPathCatalog) NamedStore(name string) *Table {
+	for _, s := range c.Named {
+		if s.Name == name {
+			if c.NamedRead != nil {
+				c.NamedRead(name)
+			}
+			return &Table{Name: name, Columns: s.Columns, Virtual: true}
+		}
+	}
+	return nil
+}
+
 // SearchPathCatalog wraps a Catalog and applies a dynamically-fetched
 // search_path when resolving unqualified table names in LookupTable.
 // All other Catalog methods are delegated to the wrapped catalog unchanged.
 // Use WithSearchPath to construct. M0097-0022.
 type SearchPathCatalog struct {
 	Catalog
+	// Named are the relations that only the statements of a trigger function see.
+	Named []NamedStore
+	// NamedRead is told which of them a statement reads.
+	NamedRead  func(name string)
 	GetSchemas func() []string
 	// OperatorSchemas is the search path of user-defined operators, nil for
 	// GetSchemas.

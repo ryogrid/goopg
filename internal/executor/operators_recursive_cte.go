@@ -2,6 +2,7 @@ package executor
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -239,6 +240,10 @@ func newWorkTableScanOp(p *optimizer.WorkTableScan) *workTableScanOp {
 func (o *workTableScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *workTableScanOp) Open(ctx *Context) error {
+	if s, ok := o.plan.Store.(*tupleStore); ok {
+		o.from, o.idx, o.slot.schema = s, 0, o.plan.Output()
+		return nil
+	}
 	t := ctx.workTables[o.plan.Table]
 	if t == nil {
 		return &ExecError{Code: "XX000", Message: "could not find the working table of the recursive query \"" + o.plan.Table.Name + "\""}
@@ -254,6 +259,9 @@ func (o *workTableScanOp) Close() error {
 }
 
 func (o *workTableScanOp) Next() (TupleSlot, error) {
+	if o.from.ended {
+		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("the statement of transition table \"%s\" has ended", o.plan.Table.Name)}
+	}
 	if o.idx >= o.from.count {
 		return nil, EOF
 	}

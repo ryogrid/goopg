@@ -242,7 +242,7 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		for _, k := range n.Keys {
 			walkExprTree(k, visit)
 		}
-		for _, k := range n.SAOPKeys {
+		for _, k := range SAOPProbeExprs(n.SAOPKeys, n.SAOPTail) {
 			walkExprTree(k, visit)
 		}
 		if n.LowKey != nil {
@@ -272,7 +272,7 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		for _, k := range n.Keys {
 			walkExprTree(k, visit)
 		}
-		for _, k := range n.SAOPKeys {
+		for _, k := range SAOPProbeExprs(n.SAOPKeys, n.SAOPTail) {
 			walkExprTree(k, visit)
 		}
 		if n.LowKey != nil {

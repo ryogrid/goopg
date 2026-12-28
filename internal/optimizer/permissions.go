@@ -138,7 +138,18 @@ func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) ([]RelPermissio
 		return nil, nil // their query is planned, and checked, on its own
 	}
 	c := &permCollector{cat: cat}
-	c.statement(stmt, nil)
+	var outer *permScope
+	if st := planStateOf(cat); st != nil && len(st.named) > 0 {
+		outer = &permScope{ctes: map[string]*permOutput{}}
+		for _, s := range st.named {
+			o := &permOutput{}
+			for _, col := range s.Columns {
+				o.cols = append(o.cols, col.Name)
+			}
+			outer.ctes[s.Name] = o
+		}
+	}
+	c.statement(stmt, outer)
 	if c.circle != nil {
 		return nil, &PlanError{Code: "42P17", Message: fmt.Sprintf("infinite recursion detected in rules for relation \"%s\"", c.circle.Name)}
 	}

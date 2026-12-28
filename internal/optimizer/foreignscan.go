@@ -284,13 +284,13 @@ func hideStatementScope(cat catalog.Catalog) func() {
 	if st == nil {
 		return func() {}
 	}
-	ctes, parent, analyzerScope := st.ctes, st.parent, st.analyzerOuterScope
-	st.ctes, st.parent, st.analyzerOuterScope = nil, nil, nil
+	ctes, parent, analyzerScope, named := st.ctes, st.parent, st.analyzerOuterScope, st.named
+	st.ctes, st.parent, st.analyzerOuterScope, st.named = nil, nil, nil, nil
 	// Each reference to a view has WITH queries of its own; the parsed query is shared.
 	declarations := st.declarations
 	st.declarations = nil
 	return func() {
-		st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope
+		st.ctes, st.parent, st.analyzerOuterScope, st.named = ctes, parent, analyzerScope, named
 		st.declarations = declarations
 	}
 }

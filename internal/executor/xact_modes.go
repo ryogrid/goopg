@@ -1,10 +1,12 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -22,6 +24,9 @@ type xactModes struct {
 	deferrable    bool
 	deferrableSet bool // deferrable counts, not default_transaction_deferrable
 	snapshotSet   bool // FirstSnapshotSet
+	// chained are the modes that AND CHAIN gave the transaction. An abort does not
+	// undo them, for they were not set as parameters.
+	chained *XactModes
 }
 
 // XactModes returns the characteristics of ctx's transaction.
@@ -49,6 +54,23 @@ func (c *Context) DefaultXactModes() XactModes {
 	return m
 }
 
+// KeepInitialXactModes makes the present modes those of InitialXactModes.
+func (c *Context) KeepInitialXactModes() {
+	if s, ok := c.Session.(*BasicSession); ok {
+		m := c.XactModes()
+		s.modes.chained = &m
+	}
+}
+
+// InitialXactModes returns the modes that the transaction began with, without those
+// of its BEGIN.
+func (c *Context) InitialXactModes() XactModes {
+	if s, ok := c.Session.(*BasicSession); ok && s.modes.chained != nil {
+		return *s.modes.chained
+	}
+	return c.DefaultXactModes()
+}
+
 // SetXactModes gives a transaction that has just begun, at the level of m, the rest of m.
 func (c *Context) SetXactModes(m XactModes) {
 	if s, ok := c.Session.(*BasicSession); ok {
@@ -62,6 +84,14 @@ func (c *Context) markSerializable() {
 	if c.TxnMgr != nil && c.Tx.Isolation == transam.IsolationSerializable {
 		m := c.XactModes()
 		c.TxnMgr.MarkSerializableModes(c.Tx.Handle, m.ReadOnly, m.Deferrable)
+	}
+}
+
+// keepXactReadOnly is called before default_transaction_read_only changes, which must
+// not reach an implicit transaction that has begun already.
+func (c *Context) keepXactReadOnly() {
+	if s, ok := c.Session.(*BasicSession); ok && !s.InExplicitTransaction() && !s.modes.readOnlySet {
+		s.modes.readOnly, s.modes.readOnlySet = XactReadOnly(c), true
 	}
 }
 
@@ -149,6 +179,20 @@ func (c *Context) setDeferrable(on bool) error {
 	s.modes.deferrable, s.modes.deferrableSet = on, true
 	c.markSerializable()
 	return nil
+}
+
+// ChangeXactModes gives the running transaction the modes of a BEGIN.
+func (c *Context) ChangeXactModes(n *optimizer.Transaction) error {
+	set := func(name, value string, given bool) error {
+		if !given {
+			return nil
+		}
+		_, err := setXactSetting(c, name, value)
+		return err
+	}
+	return cmp.Or(set("transaction_isolation", n.IsolationLevel, n.IsolationLevel != ""),
+		set("transaction_read_only", onOff(n.ReadOnly), n.ReadOnly || n.ReadWrite),
+		set("transaction_deferrable", onOff(n.Deferrable), n.Deferrable || n.NotDeferrable))
 }
 
 // setXactSetting sets a parameter that belongs to the running transaction; ok is false for

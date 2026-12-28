@@ -125,7 +125,7 @@ func paramJoinLeafOK(p *Path) bool {
 		return true
 	}
 	ip := paramProbeIndexPath(p)
-	return ip != nil && len(ip.IndexClauses) > 0 && len(ip.IndexClauses[0].saop) == 0
+	return ip != nil && len(ip.IndexClauses) > 0
 }
 
 // paramProbeIndexPath is the index path whose clauses a parameterised probe
@@ -382,49 +382,40 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 	if idxPath == nil {
 		panic(fmt.Sprintf("createPlan: %s probe %T has no index path to bind", what, probe))
 	}
-	keys := make([]Expr, 0, len(idxPath.IndexClauses))
-	eq := equalityClauses(idxPath.IndexClauses)
-	for _, c := range eq {
-		if c.key == nil {
-			panic(fmt.Sprintf("createPlan: %s probe clause with no key", what))
-		}
-		keys = append(keys, outerParamKey(what+" probe key", c.key, outerLay, outerIndex))
-	}
-	if len(keys) == 0 {
+	keys, tail, params := boundProbeKeys(idxPath, what+" probe", func(e Expr) Expr {
+		return outerParamKey(what+" probe key", e, outerLay, outerIndex)
+	})
+	if len(params) == 0 {
 		panic(fmt.Sprintf("createPlan: %s probe binds no key", what))
 	}
 	bhs, isBitmap := probe.(*BitmapHeapScan)
 	if !isBitmap {
-		setNLIProbeKeys(probe, keys)
+		setNLIProbeKeys(probe, keys, tail)
 		return
 	}
 	bis, ok := bhs.Outer.(*BitmapIndexScan)
 	if !ok {
 		panic(fmt.Sprintf("createPlan: %s bitmap probe over %T", what, bhs.Outer))
 	}
-	if len(keys) == 1 && len(eq) == len(idxPath.IndexClauses) {
-		bis.Key, bis.Keys = keys[0], nil
-	} else {
-		bis.Key, bis.Keys = nil, keys
-	}
+	setNLIProbeKeys(bis, keys, tail)
 	out := bhs.Output()
 	// The recheck conjuncts lead Cond and ProbeRecheckN counts them, so EXPLAIN
 	// prints them as PG's `Recheck Cond:` and the residual after them as
 	// `Filter:` (M0146-0187).
 	conds := []Expr{}
-	for k, c := range idxPath.IndexClauses {
+	for _, c := range idxPath.IndexClauses {
 		if idxPath.IndexInfo == nil || c.indexCol >= len(idxPath.IndexInfo.Columns) {
 			panic(fmt.Sprintf("createPlan: %s bitmap clause names no index column", what))
 		}
 		if c.ri == nil {
-			if c.local != nil {
-				conds = append(conds, c.local)
-			}
+			conds = append(conds, localIndexQuals(c)...)
 			continue
 		}
+		key := params[0]
+		params = params[1:]
 		name := idxPath.IndexInfo.Columns[c.indexCol]
 		if c.exprKey != nil {
-			conds = append(conds, &BinaryOp{Op: parser.OpEq, Left: overScanOutput(c.exprKey, out), Right: keys[k]})
+			conds = append(conds, &BinaryOp{Op: parser.OpEq, Left: overScanOutput(c.exprKey, out), Right: key})
 			continue
 		}
 		col := -1
@@ -439,7 +430,7 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 		}
 		conds = append(conds, &BinaryOp{Op: parser.OpEq,
 			Left:  &ColumnRef{Index: col, Name: out[col].Name, Type: out[col].Type},
-			Right: keys[k]})
+			Right: key})
 	}
 	bhs.ProbeRecheckN = len(conds)
 	if bhs.Cond != nil {

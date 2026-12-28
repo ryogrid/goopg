@@ -247,6 +247,9 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
 	st.settings.TupleFraction = 0
+	if err := refuseNamedTargets(cat, stmt); err != nil {
+		return nil, 0, err
+	}
 	outermost := !st.permsTaken
 	var perms []RelPermission
 	var schemas []parser.ObjectName
@@ -755,7 +758,8 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		return &DDL{pos: stmt.Pos(), Stmt: stmt}, nil
 
 	case *parser.BeginStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable,
+			NotDeferrable: s.NotDeferrable, Start: s.Start}, nil
 	case *parser.CommitStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxCommit, Chain: s.Chain}, nil
 	case *parser.RollbackStmt:
@@ -3889,13 +3893,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 // `Limit(LockRows(Project(child)))`, so the row lock claims rows in the LIMIT's
 // order and stops after LIMIT (+OFFSET) rows (PG plans `Limit → LockRows →
 // Sort`): a row that is skipped, or that a concurrent update removed from the
-// result, does not count. The
-// LIMIT/OFFSET expressions are duplicated onto the LockRows (LimitCount /
-// OffsetCount) so the executor can cap its drain. Returns the new top node, or
+// result, does not count. Returns the new top node, or
 // nil when no lift applies (caller falls back to the default LockRows wrap):
 //   - the top node is not a Project directly wrapping a Limit, or
-//   - the Limit uses WITH TIES (its emission count is data-dependent and can
-//     exceed LIMIT, which the fixed drain cap cannot model).
+//   - the Limit uses WITH TIES (it compares the sort keys, which the Project
+//     may have dropped).
 func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) Node {
 	proj, ok := out.(*Project)
 	if !ok {
@@ -3913,8 +3915,6 @@ func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) N
 		pos:         pos,
 		Child:       out,
 		Locks:       locks,
-		LimitCount:  lim.Limit,
-		OffsetCount: lim.Offset,
 		NumCtidCols: numCtid,
 	}
 	lim.Child = lock
@@ -4497,9 +4497,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) bool {
 			// M0146-0010: transparent — no exprs of its own to rebase.
 			return walk(v.Child)
 		case *LockRows:
-			cm := walk(v.Child)
-			rebaseExprRefsSeen(v.LimitCount, cm, seen)
-			rebaseExprRefsSeen(v.OffsetCount, cm, seen)
+			walk(v.Child)
 			return identityRemap(oldLen)
 		case *Result:
 			var cm []int
@@ -4952,7 +4950,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 		for _, e := range in.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range in.SAOPKeys {
+		for _, e := range SAOPProbeExprs(in.SAOPKeys, in.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		// M0145-0029 slice 2b: a range probe's equality prefix.
@@ -4966,7 +4964,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 		for _, e := range in.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range in.SAOPKeys {
+		for _, e := range SAOPProbeExprs(in.SAOPKeys, in.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		rebaseExprRefsSeen(in.LowKey, outerMap, seen)
@@ -4985,7 +4983,7 @@ func rebaseBitmapProbeKeys(n Node, outerMap []int, seen *rebased) {
 		for _, e := range b.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range b.SAOPKeys {
+		for _, e := range SAOPProbeExprs(b.SAOPKeys, b.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		rebaseExprRefsSeen(b.LowKey, outerMap, seen)
@@ -6075,6 +6073,10 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 			if (ce.inlinesEachReference() || ce.inlinesAsUnionAll()) &&
 				rv.TableSample == nil && len(rv.Columns) <= len(ce.schema) {
 				return planCTEReferenceAsSubquery(rv, ce, alias, cat, sourceIdx, lateralCtx, ps, scope)
+			}
+			if rv.TableSample != nil {
+				return nil, rangeBinding{}, &PlanError{Pos: rv.Pos(), Code: "0A000",
+					Message: "TABLESAMPLE clause can only be applied to tables and materialized views"}
 			}
 			if len(rv.Columns) > len(ce.schema) {
 				return nil, rangeBinding{}, tooManyColumnAliases(alias, len(ce.schema), len(rv.Columns))
@@ -8216,7 +8218,8 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		targetExpr := t.Expr
 		var srfCastType string
 		if castExpr, isCast := targetExpr.(*parser.CastExpr); isCast {
-			if _, isFc := castExpr.Operand.(*parser.FuncCall); isFc {
+			// A cast with a length is an expression above the function.
+			if _, isFc := castExpr.Operand.(*parser.FuncCall); isFc && len(castExpr.Typmods) == 0 {
 				targetExpr = castExpr.Operand
 				srfCastType = castExpr.Type.Name
 			}
@@ -8648,7 +8651,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 func arrayFuncType(x *FuncCall) catalog.Type {
 	for _, a := range x.Args {
 		if t := exprType(a); t.IsArray || strings.HasSuffix(t.Name, "[]") {
-			return t
+			return withoutTypmod(t)
 		}
 		if strings.HasSuffix(strings.ToLower(x.Name), "array_fill") {
 			if t := exprType(a); t.Name != "" && t.Name != UnknownTypeName {
@@ -8668,6 +8671,16 @@ func unnestedArrayType(arr Expr) string {
 		return "oid[]"
 	}
 	return t
+}
+
+// sqlValueTypmod is the precision of CURRENT_TIMESTAMP(n) and its relatives.
+func sqlValueTypmod(x *FuncCall) []int64 {
+	if len(x.Args) == 1 {
+		if n, ok := x.Args[0].(*IntegerConst); ok {
+			return []int64{min(n.Value, 6)}
+		}
+	}
+	return nil
 }
 
 // unnestElemType is the type of the elements of an array, whatever its dimensions.
@@ -12768,6 +12781,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if cmp, ok := oneElementInAsComparison(x); ok {
 			return resolveExprAfterWindow(cmp, win)
 		}
+		if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
+			return nil, err
+		} else if ok {
+			return resolveExprAfterWindow(tree, win)
+		}
 		op, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
 			return nil, err
@@ -12928,6 +12946,11 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	}
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExprAfterAggregate(cmp, agg)
+	}
+	if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
+		return nil, err
+	} else if ok {
+		return resolveExprAfterAggregate(tree, agg)
 	}
 	op, err := resolveExprAfterAggregate(x.Operand, agg)
 	if err != nil {
@@ -13792,7 +13815,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if len(withinGroupKeys) > 0 {
 			wgType := exprType(withinGroupKeys[0].Expr)
 			if wgType.Name != "" && wgType.Name != "unknown" {
-				outType = wgType
+				outType = withoutTypmod(wgType)
 			} else {
 				outType = catalog.Type{Name: "numeric"}
 			}
@@ -13810,7 +13833,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if len(withinGroupKeys) > 0 {
 			wgType := exprType(withinGroupKeys[0].Expr)
 			if wgType.Name != "" && wgType.Name != "unknown" {
-				outType = wgType
+				outType = withoutTypmod(wgType)
 			} else {
 				outType = catalog.Type{Name: "numeric"}
 			}
@@ -15350,6 +15373,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	d, err := planDMLTarget(tbl, s.Target, cat, viewCmdInsert, ps, s.Pos(), assigned)
 	if err != nil {
 		return nil, err
+	}
+	if s.OnConflict != nil && slices.ContainsFunc(d.tbl.Rules, func(r catalog.RuleInfo) bool { return r.Event == "UPDATE" }) {
+		return nil, errOnConflictRules()
 	}
 	tbl = d.tbl
 	resolveTbl, viewCheckQual, viewCheckNames := d.proxy, d.check, d.checkNames
@@ -18594,15 +18620,17 @@ func exprType(e Expr) catalog.Type {
 			// pg_proc: all four return timestamptz. Typing them timestamp sent
 			// the instant as a UTC wall clock and made AT TIME ZONE rotate the
 			// wrong way. M0149-0001h1a75.
-			return catalog.Type{Name: "timestamptz"}
+			return catalog.Type{Name: "timestamptz", Args: sqlValueTypmod(x)}
 		case "scale", "min_scale":
 			return catalog.Type{Name: "int4"}
 		case "trim_scale":
 			return catalog.Type{Name: "numeric"}
 		case "current_time":
-			return catalog.Type{Name: "timetz"}
+			return catalog.Type{Name: "timetz", Args: sqlValueTypmod(x)}
 		case "localtime":
-			return catalog.Type{Name: "time"}
+			return catalog.Type{Name: "time", Args: sqlValueTypmod(x)}
+		case "localtimestamp":
+			return catalog.Type{Name: "timestamp", Args: sqlValueTypmod(x)}
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
@@ -18875,13 +18903,13 @@ func exprType(e Expr) catalog.Type {
 				if fc, ok := x.Args[0].(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
 					// The element of a multidimensional constructor is the
 					// scalar, however many subscripts (refrestype).
-					et := exprType(typedElement(fc.Args))
+					et := typeWithCommonTypmod(exprType(typedElement(fc.Args)), fc.Args)
 					if et.IsArray {
 						et.IsArray = false
 						return et
 					}
 					if base, ok := strings.CutSuffix(et.Name, "[]"); ok {
-						return catalog.Type{Name: base}
+						return catalog.Type{Name: base, Args: et.Args}
 					}
 					return et
 				}
@@ -18890,7 +18918,7 @@ func exprType(e Expr) catalog.Type {
 					if schema := sq.Plan.Output(); len(schema) > 0 {
 						arrT := schema[0].Type
 						if strings.HasSuffix(arrT.Name, "[]") {
-							return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2]}
+							return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2], Args: arrT.Args}
 						}
 					}
 				}
@@ -18906,7 +18934,7 @@ func exprType(e Expr) catalog.Type {
 					return catalog.Type{Name: arrT.Name, Args: append([]int64(nil), arrT.Args...), RowTypeOID: arrT.RowTypeOID}
 				}
 				if strings.HasSuffix(arrT.Name, "[]") {
-					return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2]}
+					return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2], Args: arrT.Args}
 				}
 				// oidvector / int2vector subscripts are 0-based arrays of
 				// oid / int2 (pg_proc.proargtypes[0], pg_index.indkey[0]).
@@ -19086,7 +19114,7 @@ func exprType(e Expr) catalog.Type {
 				return catalog.Type{Name: "record"}
 			}
 			if len(x.Args) == 1 {
-				return unnestElemType(x.Args[0])
+				return typeWithoutTypmod(unnestElemType(x.Args[0]))
 			}
 			return catalog.Type{Name: "text"}
 		}
@@ -19111,7 +19139,7 @@ func exprType(e Expr) catalog.Type {
 		// more (get_promoted_array_type).
 		if x.Plan != nil {
 			if sch := x.Plan.Output(); len(sch) > 0 && sch[0].Type.Name != "" && sch[0].Type.Name != UnknownTypeName {
-				return catalog.Type{Name: strings.TrimSuffix(sch[0].Type.Name, "[]") + "[]", IsArray: true}
+				return catalog.Type{Name: strings.TrimSuffix(sch[0].Type.Name, "[]") + "[]", Args: sch[0].Type.Args, IsArray: true}
 			}
 		}
 		return catalog.Type{Name: "text[]", IsArray: true}
@@ -19274,6 +19302,11 @@ func resolveValuesColumnType(planRows [][]Expr, col int) catalog.Type {
 	}
 	if n := typ.Name; n == "" || n == "unknown" {
 		return catalog.Type{Name: "text"}
+	}
+	for r := range planRows {
+		if col < len(planRows[r]) {
+			typ = typeWithCommonTypmod(typ, planRows[r][col:col+1])
+		}
 	}
 	return typ
 }
@@ -19534,6 +19567,11 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 	}
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExpr(cmp, ctx)
+	}
+	if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
+		return nil, err
+	} else if ok {
+		return resolveExpr(tree, ctx)
 	}
 	// Row constructor IN (VALUES ...): expand to OR(AND(a=v1,b=v1b), ...) at plan time.
 	// M0097-0020.

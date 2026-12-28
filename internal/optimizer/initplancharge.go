@@ -414,6 +414,9 @@ func (c *initPlanChargeWalk) level(top Node) (raised []raisedInitPlan) {
 			if x.Child == nil {
 				return
 			}
+			if _, ok := x.Child.(*WorkTableScan); ok {
+				return // the scan itself, no query of a WITH list
+			}
 			take(c.level(x.Child))
 			if !x.Inlined() && !c.cteSeen[x.Child] {
 				c.cteSeen[x.Child] = true

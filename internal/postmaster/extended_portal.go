@@ -279,7 +279,7 @@ func (state *extendedState) dropPortals() {
 
 // endPortals drops the portals if the transaction they belong to is over.
 func (state *extendedState) endPortals() {
-	if len(state.portals) > 0 && (state.connTx == nil || !state.connTx.InExplicit()) {
+	if len(state.portals) > 0 && (state.connTx == nil || state.connTx.pipeline == nil && !state.connTx.InExplicit()) {
 		state.dropPortals()
 	}
 }

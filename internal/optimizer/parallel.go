@@ -1591,10 +1591,8 @@ func mergeJoinIsPartialCapable(p *Join) bool {
 }
 
 // lateralProbeIsPartialProbe reports whether n is the bare parameterized
-// index probe R95 admits under a lateral join: an equality probe (Key or
-// Keys) with no SAOP multi-descent and no range bounds; both are refused as
-// scope-minimization (Q96's probe is equality). Both halves apply to an
-// IndexOnlyScan as well.
+// index probe R95 admits under a lateral join: one with an equality key. Arrays and
+// bounds beside it change nothing: each worker reads the probe for its own outer rows.
 //
 // The same probe-shape check guards the fused NLI's Inner
 // (NestedLoopIndexJoinIsPartialCapable, M0142-0005a): a *NestedLoopIndexJoin
@@ -1603,23 +1601,9 @@ func mergeJoinIsPartialCapable(p *Join) bool {
 func lateralProbeIsPartialProbe(n Node) bool {
 	switch x := n.(type) {
 	case *IndexScan:
-		if x == nil || x.Index == nil {
-			return false
-		}
-		if len(x.SAOPKeys) > 0 || x.LowKey != nil || x.HighKey != nil {
-			return false
-		}
-		return x.Key != nil || len(x.Keys) > 0
+		return x != nil && x.Index != nil && (x.Key != nil || len(x.Keys) > 0 || len(x.RangePrefix) > 0 || tailHasEquality(x.SAOPTail))
 	case *IndexOnlyScan:
-		if x == nil || x.Index == nil {
-			return false
-		}
-		// Since M0148-0001c3a4 (h)/(i) an IndexOnlyScan has a SAOP shape too
-		// (SAOPKeys, behind an optional equality prefix in Keys).
-		if len(x.SAOPKeys) > 0 || x.LowKey != nil || x.HighKey != nil {
-			return false
-		}
-		return x.Key != nil || len(x.Keys) > 0
+		return x != nil && x.Index != nil && (x.Key != nil || len(x.Keys) > 0 || tailHasEquality(x.SAOPTail))
 	case *SetOp:
 		// M0146-0049e: a parameterised Append (createParamAppendNode) — a
 		// UNION ALL whose every member is a bare probe re-opened per outer
@@ -1822,7 +1806,7 @@ func nliBitmapProbeIsPartialProbe(n Node) bool {
 	if !ok || bis == nil || bis.Index == nil {
 		return false
 	}
-	return bis.Key != nil || len(bis.Keys) > 0
+	return bis.Key != nil || len(bis.Keys) > 0 || tailHasEquality(bis.SAOPTail)
 }
 
 // partialNestLoopJoinType is the ONE jointype set the partial nested-loop

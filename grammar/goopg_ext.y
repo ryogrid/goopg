@@ -812,7 +812,7 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
-				b.ReadWrite = m.rwSet && !m.ro
+				b.ReadWrite, b.NotDeferrable = m.rwSet && !m.ro, m.defSet && !m.def
 				$$ = b
 			}
 	| START TRANSACTION begin_pos opt_tx_modes
@@ -820,7 +820,8 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
-				b.ReadWrite = m.rwSet && !m.ro
+				b.ReadWrite, b.NotDeferrable = m.rwSet && !m.ro, m.defSet && !m.def
+				b.Start = true
 				$$ = b
 			}
 
@@ -1001,9 +1002,23 @@ set_transaction_stmt:
 				st.Deferrable, st.NotDeferrable = m.def, m.defSet && !m.def
 				$$ = st
 			}
+	/* gram.y's set_rest: SESSION CHARACTERISTICS AS TRANSACTION. SESSION is read
+	   as the scope here, since it is one in SET SESSION characteristics = 1. */
+	| SET set_scope CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{
+				if $2 || $<p>2 < 0 {
+					raiseErr(yylex, &SyntaxError{Pos: $<p>4, Message: sourceWord(yylex, $<p>4, "as")})
+				}
+				$$ = newSessionCharacteristics($6.(*txModes), false)
+			}
+	| SET set_scope SESSION CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{ $$ = newSessionCharacteristics($7.(*txModes), false) }
+	| SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{ $$ = newSessionCharacteristics($7.(*txModes), true) }
 
+/* The position is -1 without a scope. */
 set_scope:
-		/* empty */   { $$ = false }
+		/* empty */   { $$ = false; $<p>$ = -1 }
 	| SESSION          { $$ = false }
 	| LOCAL            { $$ = true }
 
@@ -2005,14 +2020,7 @@ fn_attr:
 	| SET fn_config_name fn_config_value
 			{
 				n, cv := $2, fnConfigOf($3)
-				$$ = func(a *fnAttrs) {
-					/* FROM CURRENT / TO DEFAULT record NO config op: goopg has
-					   no GUC snapshot to capture (function.go
-					   parseFunctionConfigSetClause returns ok=false). */
-					if cv != nil {
-						a.configOps = append(a.configOps, cv.op(n))
-					}
-				}
+				$$ = func(a *fnAttrs) { a.configOps = append(a.configOps, cv.op(n)) }
 			}
 	| RESET ALL                   { $$ = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(false, true, "", "")) } }
 	| RESET fn_config_name        { n := $2; $$ = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(true, false, n, "")) } }
@@ -2047,7 +2055,7 @@ fn_config_value:
 					$$ = &fnConfigVal{text: $2, args: setArgsAt(yylex, $<p>2)}
 				}
 			}
-	| FROM CURRENT_P                { $$ = nil }
+	| FROM CURRENT_P                { $$ = &fnConfigVal{current: true} }
 
 /* set_value_list keeps only its FIRST atom (its callers recover the rest from
    the token stream via lexerState.setValueAtoms, which scans a whole SET
@@ -2383,7 +2391,7 @@ lock_rel_list:
 	| lock_rel_list ',' lock_rel        { $$ = box(append(val($1), *$3)) }
 
 lock_rel:
-		opt_ONLY_kw qualified_name      { n := objectNameFromQn($2); $$ = box(NewLockTableRelation(n.Schema, n.Name, $1)) }
+		vacuum_relation                 { t := $1.(*vacTarget); $$ = box(NewLockTableRelation(t.name.Schema, t.name.Name, t.only)) }
 
 opt_lock_mode:
 		/* empty */                     { $$ = "AccessExclusiveLock" }
@@ -2774,14 +2782,14 @@ create_trigger_stmt:
 	/* CONSTRAINT triggers additionally take the [NOT] DEFERRABLE trailer, and
 	   ONLY they do: parseCreateTriggerTail reads it under `if isConstraint`. */
 	| CREATE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
-		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		opt_constr_defer opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
-			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, val($6), $9, val($10), $11, $12, objectNameFromQn($14), $16)) }
+			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, val($6), $9, nil, $10, $11, objectNameFromQn($13), $15)) }
 	| CREATE OR REPLACE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
-		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		opt_constr_defer opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{
-				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, val($8), $11, val($12), $13, $14, objectNameFromQn($16), $18))
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, val($8), $11, nil, $12, $13, objectNameFromQn($15), $17))
 				$$.(*CreateTriggerStmt).Replace = true
 			}
 
@@ -2831,6 +2839,8 @@ trig_transitions:
 trig_transition:
 		OLD TABLE opt_AS_kw ColId       { $$ = trigTransition("old", $4) }
 	| NEW TABLE opt_AS_kw ColId         { $$ = trigTransition("new", $4) }
+	| OLD ROW opt_AS_kw ColId           { $$ = trigTransition("row", $4) }
+	| NEW ROW opt_AS_kw ColId           { $$ = trigTransition("row", $4) }
 
 /* Spelled out rather than `FOR opt_EACH_kw ColId`: an empty nonterminal after
    FOR reduces before EACH is visible. */
@@ -3001,11 +3011,11 @@ alter_fn_action:
 				if eqFold(n, "schema") {
 					$$ = alterFnSchema(cv.textOrUnset())
 				} else {
-					$$ = alterFnConfig(cv.op(n), cv != nil)
+					$$ = alterFnConfig(cv.op(n))
 				}
 			}
-	| RESET ALL                      { $$ = alterFnConfig(NewFunctionConfigOp(false, true, "", ""), true) }
-	| RESET fn_config_name           { $$ = alterFnConfig(NewFunctionConfigOp(true, false, $2, ""), true) }
+	| RESET ALL                      { $$ = alterFnConfig(NewFunctionConfigOp(false, true, "", "")) }
+	| RESET fn_config_name           { $$ = alterFnConfig(NewFunctionConfigOp(true, false, $2, "")) }
 
 /* CURRENT_USER / SESSION_USER / CURRENT_ROLE all collapse to the sentinel
    "current_user", and so does an unparsable name (ddl.go's else branch). */

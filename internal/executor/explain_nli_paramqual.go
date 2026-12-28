@@ -144,6 +144,7 @@ func probeKeyEqualities(inner optimizer.Node) []probeKeyEquality {
 		key             optimizer.Expr
 		keys, rangePref []optimizer.Expr
 		skip            int
+		tail            []optimizer.SAOPTailKey
 	)
 	switch p := inner.(type) {
 	case *optimizer.IndexScan:
@@ -151,11 +152,12 @@ func probeKeyEqualities(inner optimizer.Node) []probeKeyEquality {
 			return nil
 		}
 		cols, key, keys, rangePref, skip = p.Index.Columns, p.Key, p.Keys, p.RangePrefix, p.SkipPrefix
+		tail = p.SAOPTail
 	case *optimizer.IndexOnlyScan:
 		if p.Index == nil {
 			return nil
 		}
-		cols, key, keys, skip = p.Index.Columns, p.Key, p.Keys, p.SkipPrefix
+		cols, key, keys, skip, tail = p.Index.Columns, p.Key, p.Keys, p.SkipPrefix, p.SAOPTail
 	default:
 		return nil
 	}
@@ -175,6 +177,11 @@ func probeKeyEqualities(inner optimizer.Node) []probeKeyEquality {
 	}
 	for i, k := range rangePref {
 		bind(i, k)
+	}
+	for i, t := range tail {
+		if !t.Array {
+			bind(len(rangePref)+len(keys)+1+i, t.Keys[0])
+		}
 	}
 	return out
 }
@@ -295,14 +302,17 @@ func probeKeyExprs(inner optimizer.Node) []optimizer.Expr {
 	case *optimizer.IndexScan:
 		add(p.Key, p.LowKey, p.HighKey)
 		add(p.Keys...)
-		add(p.SAOPKeys...)
+		add(p.RangePrefix...)
+		add(optimizer.SAOPProbeExprs(p.SAOPKeys, p.SAOPTail)...)
 	case *optimizer.IndexOnlyScan:
 		add(p.Key, p.LowKey, p.HighKey)
 		add(p.Keys...)
+		add(optimizer.SAOPProbeExprs(p.SAOPKeys, p.SAOPTail)...)
 	case *optimizer.BitmapHeapScan:
 		if bis, ok := p.Outer.(*optimizer.BitmapIndexScan); ok {
 			add(bis.Key)
 			add(bis.Keys...)
+			add(optimizer.SAOPProbeExprs(bis.SAOPKeys, bis.SAOPTail)...)
 		}
 	}
 	return out

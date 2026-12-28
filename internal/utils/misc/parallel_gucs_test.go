@@ -121,11 +121,9 @@ func TestDebugParallelQueryAcceptsBooleanSynonyms(t *testing.T) {
 		{"TRUE", "on"},
 		{"yes", "on"},
 		{"1", "on"},
-		{"t", "on"},
 		{"false", "off"},
 		{"no", "off"},
 		{"0", "off"},
-		{"f", "off"},
 	} {
 		t.Run(tc.set, func(t *testing.T) {
 			s := NewSessionRegistry(BuildDefaultRegistry())
@@ -151,6 +149,12 @@ func TestDebugParallelQueryAcceptsBooleanSynonyms(t *testing.T) {
 		case "on", "off", "regress":
 		default:
 			t.Errorf("EnumOptions leaked a hidden synonym %q; PG's enumvals is {off,on,regress}", opt)
+		}
+	}
+	// Only the listed words, not every spelling of a Boolean parameter.
+	for _, word := range []string{"t", "f", "tr", "y"} {
+		if err := NewSessionRegistry(BuildDefaultRegistry()).Set("debug_parallel_query", word, false); err == nil {
+			t.Errorf("SET = %s was accepted", word)
 		}
 	}
 }

@@ -11,11 +11,7 @@ import (
 // each with its session's backend pid. pgbench 001's retry scripts poll
 // pg_locks for the waiter. M0095-0004i9.
 func TestAdvisoryPgLockRowsListWaiters(t *testing.T) {
-	m := &advisoryManager{
-		held:      make(map[advisoryKey]advisoryHold),
-		waiters:   make(map[advisoryKey][]*advisoryWaiter),
-		bySession: make(map[uintptr]*advisorySessionHolds),
-	}
+	m := newAdvisoryManager()
 	holder, waiter := new(int), new(int)
 	RegisterAdvisorySessionPID(holder, 4101)
 	defer UnregisterAdvisorySessionPID(holder)
@@ -23,18 +19,16 @@ func TestAdvisoryPgLockRowsListWaiters(t *testing.T) {
 	defer UnregisterAdvisorySessionPID(waiter)
 	hs, ws := advisoryPointerID(holder), advisoryPointerID(waiter)
 
-	key := bigintToKey(1)
-	if err := m.acquire(context.Background(), key, hs, false, false, false, 0); err != nil {
+	key := bigintToKey(5, 1)
+	if err := m.acquire(context.Background(), key, hs, false, false, 0); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- m.acquire(ctx, key, ws, false, true, false, 0) }()
+	go func() { done <- m.acquire(ctx, key, ws, false, true, 0) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m.mu.Lock()
-		n := len(m.waiters[key])
-		m.mu.Unlock()
+		n := len(m.locks.Waiters(key.tag()))
 		if n == 1 {
 			break
 		}

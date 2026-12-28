@@ -355,11 +355,9 @@ func TestInsertDoesNotOverrideExplicitColumnDefault(t *testing.T) {
 
 // TestInsertFillsMissingColumnDefaultCurrentTimestamp pins M0103-0007 rung 18:
 // a CREATE TABLE DEFAULT of current_timestamp (parser shape: *parser.FuncCall
-// with Name.Name=="current_timestamp", zero Args) must evaluate to wall-clock
-// at INSERT time and store a non-NULL KindTime Datum on every row that
-// omitted the column. Bounded-skew window guards both correctness (the slot
-// didn't get a fixed sentinel or init()-time clock) and order (the helper
-// ran before the heap write, not after).
+// with Name.Name=="current_timestamp", zero Args) must evaluate to the start
+// of the transaction and store a non-NULL KindTime Datum on every row that
+// omitted the column.
 func TestInsertFillsMissingColumnDefaultCurrentTimestamp(t *testing.T) {
 	ctx, cat, cleanup := newStorageFixture(t)
 	defer cleanup()
@@ -393,7 +391,6 @@ func TestInsertFillsMissingColumnDefaultCurrentTimestamp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before := time.Now().UTC()
 	if err := op.Open(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +398,6 @@ func TestInsertFillsMissingColumnDefaultCurrentTimestamp(t *testing.T) {
 		t.Fatalf("Insert.Next: %v", err)
 	}
 	_ = op.Close()
-	after := time.Now().UTC()
 
 	scan := newSeqScanOp(&optimizer.SeqScan{Table: tbl})
 	if err := scan.Open(ctx); err != nil {
@@ -423,12 +419,9 @@ func TestInsertFillsMissingColumnDefaultCurrentTimestamp(t *testing.T) {
 		t.Fatalf("created_at.Kind: got %v want KindTime", got[1].Kind)
 	}
 	gotTime := got[1].TimeValue()
-	// Allow 1 ms slop on each side for clock-resolution differences between
-	// the pre-Open before-stamp and the actual evalGenFuncCall call site.
-	loBound := before.Add(-1 * time.Millisecond)
-	hiBound := after.Add(1 * time.Millisecond)
-	if gotTime.Before(loBound) || gotTime.After(hiBound) {
-		t.Errorf("created_at: got %v, want in [%v, %v]", gotTime, loBound, hiBound)
+	// The value is the start of the transaction (ctx.Now), not of the INSERT.
+	if want := ctx.Now.Truncate(time.Microsecond); !gotTime.Equal(want) {
+		t.Errorf("created_at: got %v, want %v", gotTime, want)
 	}
 }
 

@@ -191,6 +191,7 @@ type Waiter struct {
 	tag     LockTag
 	signal  chan struct{}
 	victim  chan struct{}
+	cycle   []LockWait // set before victim fires
 }
 
 // lockState is the per-tag holder + waiter view. Allocated lazily on
@@ -327,6 +328,9 @@ func (s *lockState) hasSimpleDeadlock(b BackendID, m Mode) bool {
 
 // LockManager is the lock table. Use New to construct.
 type LockManager struct {
+	keepVictimLocks bool
+	// cycle is the last one that findLockCycle found (deadlockDetails).
+	cycle           []LockWait
 	mu              sync.Mutex
 	states          map[LockTag]*lockState
 	deadlockTimeout time.Duration
@@ -485,9 +489,10 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 	// holdings so the surviving upgrader can proceed (mirrors the timeout
 	// victim path's ReleaseAll), then report the deadlock.
 	if st.hasSimpleDeadlock(b, m) {
+		err := simpleDeadlock(st, t, b, m)
 		lm.mu.Unlock()
-		lm.ReleaseAll(b)
-		return ErrDeadlockDetected
+		lm.releaseVictim(b)
+		return err
 	}
 	// Conflict: enqueue and block.
 	w := &Waiter{
@@ -536,8 +541,8 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 		// holder bit it might have momentarily set. Release any
 		// other holdings this backend has so survivors can make
 		// progress without waiting for an explicit ReleaseAll.
-		lm.ReleaseAll(b)
-		return ErrDeadlockDetected
+		lm.releaseVictim(b)
+		return &DeadlockError{Waits: w.cycle}
 	case <-lockTimeoutCh:
 		// lock_timeout elapsed while parked. Unpark with the same
 		// bookkeeping as a cancellation and report the lock-timeout
@@ -628,6 +633,26 @@ func (lm *LockManager) ReleaseAll(b BackendID) {
 		lm.syncStrongLocked(t, st)
 		lm.wakePassLocked(t, st)
 		lm.gcLocked(t, st)
+	}
+}
+
+// KeepLocksOfVictims leaves the locks of a deadlock's victim to the caller, for
+// locks that can outlive the transaction. It is called before the first lock.
+func (lm *LockManager) KeepLocksOfVictims() { lm.keepVictimLocks = true }
+
+func (lm *LockManager) releaseVictim(b BackendID) {
+	if !lm.keepVictimLocks {
+		lm.ReleaseAll(b)
+	}
+}
+
+// Move gives all that from holds on t to another owner (PostPrepare_Locks).
+func (lm *LockManager) Move(t LockTag, from, to BackendID) {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	if st := lm.states[t]; st != nil && st.holders[from] != 0 {
+		st.holders[to] |= st.holders[from]
+		delete(st.holders, from)
 	}
 }
 

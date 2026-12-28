@@ -122,7 +122,7 @@ func TestNestedLoopIndexJoinIsPartialCapable(t *testing.T) {
 		"bitmap-and-or-outer":  nliTestJoin(JoinTypeInner, &BitmapHeapScan{Outer: &BitmapAnd{}}, false),
 		"bitmap-keyless-probe": nliTestJoin(JoinTypeInner, nliBitmapProbeNode(func(b *BitmapIndexScan) { b.Key = nil }), false),
 		"saop-inner": nliTestJoin(JoinTypeInner, latProbeNode(func(n *IndexScan) {
-			n.SAOPKeys = []Expr{&OuterColumnRef{Level: 1}}
+			n.Key, n.SAOPKeys = nil, []Expr{&OuterColumnRef{Level: 1}}
 		}), false),
 		"range-inner": nliTestJoin(JoinTypeInner, latProbeNode(func(n *IndexScan) {
 			n.Key = nil

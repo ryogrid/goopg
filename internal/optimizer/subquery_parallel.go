@@ -353,6 +353,16 @@ func graftNodeUncached(n Node, s ParallelSettings, anc bool, st *sublinkGraftSta
 		}
 		return changed
 	}
+	gt := func(ts []SAOPTailKey, set func([]SAOPTailKey)) bool {
+		cp, changed := append([]SAOPTailKey(nil), ts...), false
+		for i := range cp {
+			changed = gxs(cp[i].Keys, func(v []Expr) { cp[i].Keys = v }) || changed
+		}
+		if changed {
+			set(cp)
+		}
+		return changed
+	}
 	gkeys := func(ks []SortKey, set func([]SortKey)) bool {
 		if len(ks) == 0 {
 			return false
@@ -519,6 +529,8 @@ func graftNodeUncached(n Node, s ParallelSettings, anc bool, st *sublinkGraftSta
 		c := *x
 		changed := gx(x.Key, func(v Expr) { c.Key = v })
 		changed = gxs(x.Keys, func(v []Expr) { c.Keys = v }) || changed
+		changed = gxs(x.SAOPKeys, func(v []Expr) { c.SAOPKeys = v }) || changed
+		changed = gt(x.SAOPTail, func(v []SAOPTailKey) { c.SAOPTail = v }) || changed
 		changed = gxs(x.RangePrefix, func(v []Expr) { c.RangePrefix = v }) || changed
 		changed = gx(x.LowKey, func(v Expr) { c.LowKey = v }) || changed
 		changed = gx(x.HighKey, func(v Expr) { c.HighKey = v }) || changed
@@ -531,6 +543,8 @@ func graftNodeUncached(n Node, s ParallelSettings, anc bool, st *sublinkGraftSta
 		c := *x
 		changed := gx(x.Key, func(v Expr) { c.Key = v })
 		changed = gxs(x.Keys, func(v []Expr) { c.Keys = v }) || changed
+		changed = gxs(x.SAOPKeys, func(v []Expr) { c.SAOPKeys = v }) || changed
+		changed = gt(x.SAOPTail, func(v []SAOPTailKey) { c.SAOPTail = v }) || changed
 		changed = gx(x.LowKey, func(v Expr) { c.LowKey = v }) || changed
 		changed = gx(x.HighKey, func(v Expr) { c.HighKey = v }) || changed
 		changed = gx(x.Cond, func(v Expr) { c.Cond = v }) || changed
@@ -554,6 +568,8 @@ func graftNodeUncached(n Node, s ParallelSettings, anc bool, st *sublinkGraftSta
 		c := *x
 		changed := gx(x.Key, func(v Expr) { c.Key = v })
 		changed = gxs(x.Keys, func(v []Expr) { c.Keys = v }) || changed
+		changed = gxs(x.SAOPKeys, func(v []Expr) { c.SAOPKeys = v }) || changed
+		changed = gt(x.SAOPTail, func(v []SAOPTailKey) { c.SAOPTail = v }) || changed
 		changed = gx(x.LowKey, func(v Expr) { c.LowKey = v }) || changed
 		changed = gx(x.HighKey, func(v Expr) { c.HighKey = v }) || changed
 		changed = gxs(x.Pred, func(v []Expr) { c.Pred = v }) || changed

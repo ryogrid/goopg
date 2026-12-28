@@ -351,7 +351,7 @@ func TestLockRowsStampsTupleLockOnlyXmax(t *testing.T) {
 // UPDATE shape (LockRows above Sort): the TID side-channel must survive the
 // sort — lockRowsOp.Open enables it via markSortWantCTIDs (EX3-05 Cut A) —
 // so every returned row still stamps its own heap tuple. Without the marker
-// drainAndStamp's ms.hasCTID fallback finds no TID and the statement silently
+// nextLocked's ms.hasCTID fallback finds no TID and the statement silently
 // degrades to the relation-level lock only.
 func TestLockRowsStampsTupleLockOnlyXmaxThroughSort(t *testing.T) {
 	ctx, cat, cleanup := newStorageFixture(t)
@@ -417,7 +417,7 @@ func TestLockRowsStampsTupleLockOnlyXmaxThroughSort(t *testing.T) {
 // TestLockRowsStampsTupleLockOnlyXmaxThroughSortSelfJoin is the STRONG pin
 // for the sort TID side-channel (EX3-05 Cut A). A self-join FOR UPDATE leaves
 // the resjunk-ctid column path unwired (CtidResno stays -1; AI-007), so the
-// ONLY way per-row TIDs reach drainAndStamp is the slot side-channel:
+// ONLY way per-row TIDs reach nextLocked is the slot side-channel:
 // join (preserveCTIDRel) → sort (wantCTIDs) → ms.hasCTID fallback. With the
 // marker disabled the statement still returns every row but stamps nothing —
 // a silent downgrade to the relation-level lock — so this test fails loudly
@@ -1513,7 +1513,7 @@ func TestLockRowsBlocksOnExclusiveLock(t *testing.T) {
 // heap tuple in the leaf partition, not just on the parent.
 //
 // Before the M0100-0005 follow-up fix, findScanLeaf returned nil for setOp
-// (the UNION ALL that scans leaf partitions), so drainAndStamp skipped the
+// (the UNION ALL that scans leaf partitions), so nextLocked skipped the
 // per-row stamp pass — leaving the leaf tuple's xmax at InvalidTransactionID.
 // findInProgressConflict Case 3 then missed the FOR UPDATE lock, causing a
 // concurrent INSERT ON CONFLICT to proceed without waiting (as observed in

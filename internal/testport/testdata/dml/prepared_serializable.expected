@@ -1,0 +1,110 @@
+-- A prepared SERIALIZABLE transaction does not belong to the session any more
+create table pser (a text);
+CREATE TABLE
+insert into pser values ('a');
+INSERT 0 1
+begin isolation level serializable;
+BEGIN
+insert into pser values ('b');
+INSERT 0 1
+prepare transaction 'pser1';
+PREPARE TRANSACTION
+select * from pser order by a;
+ a 
+---
+ a
+(1 row)
+
+select gid from pg_prepared_xacts where gid like 'pser%' order by gid;
+  gid  
+-------
+ pser1
+(1 row)
+
+begin isolation level serializable;
+BEGIN
+update pser set a = 'c';
+UPDATE 1
+prepare transaction 'pser2';
+PREPARE TRANSACTION
+select * from pser order by a;
+ a 
+---
+ a
+(1 row)
+
+select gid from pg_prepared_xacts where gid like 'pser%' order by gid;
+  gid  
+-------
+ pser1
+ pser2
+(2 rows)
+
+begin isolation level serializable;
+BEGIN
+prepare transaction 'pser1';
+ERROR:  transaction identifier "pser1" is already in use
+-- also after the end of the session
+\set QUIET on
+\c -
+\set QUIET off
+select * from pser order by a;
+ a 
+---
+ a
+(1 row)
+
+begin;
+BEGIN
+select * from pser order by a;
+ a 
+---
+ a
+(1 row)
+
+insert into pser values ('d');
+INSERT 0 1
+rollback;
+ROLLBACK
+commit prepared 'pser1';
+COMMIT PREPARED
+select * from pser order by a;
+ a 
+---
+ a
+ b
+(2 rows)
+
+rollback prepared 'pser2';
+ROLLBACK PREPARED
+select * from pser order by a;
+ a 
+---
+ a
+ b
+(2 rows)
+
+commit prepared 'pser1';
+ERROR:  prepared transaction with identifier "pser1" does not exist
+begin isolation level serializable;
+BEGIN
+delete from pser;
+DELETE 2
+prepare transaction 'pser3';
+PREPARE TRANSACTION
+select count(*) from pser;
+ count 
+-------
+     2
+(1 row)
+
+commit prepared 'pser3';
+COMMIT PREPARED
+select count(*) from pser;
+ count 
+-------
+     0
+(1 row)
+
+drop table pser;
+DROP TABLE

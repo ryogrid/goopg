@@ -82,7 +82,8 @@ func TestTwoPhaseStateLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	const pgRecord = 0x78 // the file has that of the transaction's xid before it
-	locks := []TwoPhaseLock{{DB: 5, Rel: 16384, Mode: 3}, {DB: 0, Rel: 1262, Mode: 1}}
+	locks := []TwoPhaseLock{{DB: 5, Rel: 16384, Mode: 3}, {DB: 0, Rel: 1262, Mode: 1},
+		{DB: 5, Rel: 77, Mode: 7, Advisory: true, Key2: 1 << 31, Sub: 2}}
 	got := EncodeTwoPhaseState(TwoPhaseState{XID: 753, Database: 5, Owner: 10, GID: "gx1", Locks: locks})
 	if rec := got[72+8:]; !bytes.Equal(rec[:28], raw[pgRecord:pgRecord+28]) {
 		t.Errorf("lock record % x, PG's % x", rec[:28], raw[pgRecord:pgRecord+28])

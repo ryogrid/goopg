@@ -94,7 +94,20 @@ func (o *ddlOp) planCatalog() catalog.Catalog {
 // ctxPlanCatalog returns the search-path-aware catalog from a Context.
 // Used throughout the executor for all planner.Plan calls. M0097-0022.
 func ctxPlanCatalog(ctx *Context) catalog.Catalog {
-	return optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx)
+	cat := optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx)
+	sp, ok := cat.(*catalog.SearchPathCatalog)
+	if len(ctx.namedStores) == 0 && (!ok || len(sp.Named) == 0) {
+		return cat
+	}
+	if ok {
+		cp := *sp
+		sp = &cp
+	} else {
+		sp = catalog.WithSearchPath(cat, nil)
+		sp.DBOid = ctx.CurrentDatabaseOid
+	}
+	sp.Named = ctx.namedStores
+	return sp
 }
 
 func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
@@ -372,6 +385,13 @@ func (o *ddlOp) Next() (slot TupleSlot, err error) {
 		return nil, EOF
 	}
 	o.done = true
+	switch o.plan.Stmt.(type) {
+	case *parser.CreateTableStmt, *parser.CreateMatViewStmt:
+	default:
+		// Only the query of a CREATE TABLE AS sees transition tables.
+		defer func(was []catalog.NamedStore) { o.ctx.namedStores = was }(o.ctx.namedStores)
+		o.ctx.namedStores = nil
+	}
 	if !commitsMidway(o.plan.Stmt) {
 		done := recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))
 		defer func() {
@@ -636,6 +656,9 @@ func (o *ddlOp) inPlaceTablespacesEnabled() bool {
 // errors for a single quote in the location, a non-absolute location and a
 // reserved "pg_" name are PG's, word for word. M0095-0003.
 func (o *ddlOp) execCreateTablespace(s *parser.CreateTablespaceStmt) error {
+	if err := preventInTransactionBlock(o.ctx, "CREATE TABLESPACE"); err != nil {
+		return err
+	}
 	location := s.Location
 	// PG: disallow quotes, else CREATE DATABASE would be at risk.
 	if strings.Contains(location, "'") {
@@ -728,6 +751,9 @@ func (o *ddlOp) execCreateTablespace(s *parser.CreateTablespaceStmt) error {
 // tablespace without IF EXISTS raises the upstream-verbatim
 // "tablespace ... does not exist" (ERRCODE_UNDEFINED_OBJECT). M0095-0003.
 func (o *ddlOp) execDropTablespace(s *parser.DropTablespaceStmt) error {
+	if err := preventInTransactionBlock(o.ctx, "DROP TABLESPACE"); err != nil {
+		return err
+	}
 	// M0122-0007 physical relocation: since CREATE TABLE/INDEX ... TABLESPACE
 	// and ALTER ... SET TABLESPACE now place a relation's real data file under
 	// pg_tblspc/<oid>/..., removing that directory out from under a still-
@@ -1505,6 +1531,11 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	if err != nil {
 		return err
 	}
+	if opts.createSlot { // rolling back would leave the slot
+		if err := preventInTransactionBlock(o.ctx, "CREATE SUBSCRIPTION ... WITH (create_slot = true)"); err != nil {
+			return err
+		}
+	}
 	if err := o.checkCreateSubscriptionPermission(opts); err != nil {
 		return err
 	}
@@ -1773,6 +1804,11 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 	}
 	if err := o.checkSubscriptionOwner(sub); err != nil {
 		return err
+	}
+	if sub.SlotName != "" {
+		if err := preventInTransactionBlock(o.ctx, "DROP SUBSCRIPTION"); err != nil {
+			return err
+		}
 	}
 	dropOID := sub.OID
 	var syncRels []uint32
@@ -2961,9 +2997,8 @@ func (o *ddlOp) execAlterSubscriptionPublications(s *parser.AlterSubscriptionPub
 				Hint:  hint}
 		}
 		// PreventInTransactionBlock (utility.c:4395), goopg's 25001 pattern.
-		if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-			return &ExecError{Code: "25001", Pos: s.Pos(),
-				Message: "ALTER SUBSCRIPTION with refresh cannot run inside a transaction block"}
+		if err := preventInTransactionBlock(o.ctx, "ALTER SUBSCRIPTION with refresh"); err != nil {
+			return err
 		}
 	}
 
@@ -3063,9 +3098,8 @@ func (o *ddlOp) execAlterSubscriptionRefresh(s *parser.AlterSubscriptionPublicat
 		}
 		copyData = b
 	}
-	if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25001", Pos: s.Pos(),
-			Message: "ALTER SUBSCRIPTION ... REFRESH cannot run inside a transaction block"}
+	if err := preventInTransactionBlock(o.ctx, "ALTER SUBSCRIPTION ... REFRESH"); err != nil {
+		return err
 	}
 	if err := o.checkPublicationsOrigin(s.Name, sub.Conninfo, sub.Publications, copyData, sub.Origin, s.Name); err != nil {
 		return err
@@ -8165,6 +8199,11 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// via lookupTableWithSearch/its DROP-TABLE-local twin, only this site and
 	// CREATE TRIGGER's sibling below skipped the fallback). lookupTableWithSearch
 	// is the same search-path-walking helper execAlterTable already uses.
+	if s.Concurrently {
+		if err := runsOwnTransactions(o.ctx, "CREATE INDEX CONCURRENTLY"); err != nil {
+			return err
+		}
+	}
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
@@ -8747,10 +8786,10 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP INDEX requires Pool in Context"}
 	}
 
-	// DROP INDEX CONCURRENTLY cannot run inside an explicit transaction block.
-	// M0100-0009.
-	if s.Concurrent && o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25001", Pos: s.Pos(), Message: "DROP INDEX CONCURRENTLY cannot run inside a transaction block"}
+	if s.Concurrent {
+		if err := runsOwnTransactions(o.ctx, "DROP INDEX CONCURRENTLY"); err != nil {
+			return err
+		}
 	}
 
 	// DROP INDEX CONCURRENTLY: wait for all transactions that were active at
@@ -10239,6 +10278,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
 			}
 			if act.DetachConcurrently {
+				if err := runsOwnTransactions(o.ctx, "ALTER TABLE ... DETACH CONCURRENTLY"); err != nil {
+					return err
+				}
 				// ALTER TABLE … DETACH PARTITION … CONCURRENTLY is two-phase
 				// (tablecmds.c ATExecDetachPartition → DetachPartitionFinalize):
 				// phase 1 marks the partition pg_inherits.inhdetachpending and
@@ -20426,8 +20468,16 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// non-default database with a bogus 42P01 even though the table
 	// genuinely existed (same shape as the ctxPlanCatalog gap M0122-0007
 	// slice 4d-ii-part-2b item 3 fixed for CREATE VIEW's FROM clause).
-	if err := analyzer.Analyze(s.Query, o.planCatalog()); err != nil {
+	cat := o.planCatalog()
+	var store string
+	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
+		sp.NamedRead = func(name string) { store = cmp.Or(store, name) }
+	}
+	if err := analyzer.Analyze(s.Query, cat); err != nil {
 		return ctasError(err, "42P01", s.Pos())
+	}
+	if store != "" {
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf("transition table \"%s\" cannot be referenced in a persistent object", store)}
 	}
 	var selectPlan optimizer.Node
 	var err error
@@ -25428,7 +25478,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		inBlock = true
 	}
 	if o.ctx.RoutineDepth == 0 && o.ctx.Session != nil && !inBlock {
-		return &ExecError{Code: "25P01", Pos: s.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "LOCK TABLE can only be used in transaction blocks"}
 	}
 	sess := o.ctx.Session
@@ -25470,7 +25520,11 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		if err := checkLockTable(o.ctx, tbl, lmMode); err != nil {
 			return err
 		}
-		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, rel.Only, o.ctx.Catalog, visited); err != nil {
+		name := rel.Name
+		if rel.Schema != "" {
+			name = rel.Schema + "." + name
+		}
+		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, name, rel.Only, o.ctx.Catalog, visited); err != nil {
 			return err
 		}
 	}
@@ -25492,7 +25546,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 // (TxnLockBackendID == 0) the acquire is a no-op and only the display
 // registration happens, matching historical autocommit behaviour.
 // M0118-0003 (lock-nowait).
-func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode string, lmMode lmgr.Mode, nowait bool, tbl *catalog.Table, only bool, cat catalog.Catalog, visited map[uint32]bool) error {
+func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode string, lmMode lmgr.Mode, nowait bool, tbl *catalog.Table, name string, only bool, cat catalog.Catalog, visited map[uint32]bool) error {
 	if visited[tbl.OID] {
 		return nil
 	}
@@ -25510,6 +25564,9 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 	if lmMode != lmgr.NoLock {
 		rel := storage.RelFileNode{DBOid: lockTagDBOid(dbOID, tbl.OID), RelOid: tbl.OID}
 		if err := ctx.acquireRelLockTxn(rel, lmMode, nowait); err != nil {
+			if err == errRelLockNotAvailable {
+				return &ExecError{Code: "55P03", Message: fmt.Sprintf("could not obtain lock on relation \"%s\"", name)}
+			}
 			return err
 		}
 	}
@@ -25524,7 +25581,7 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 			if !ok {
 				continue
 			}
-			if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, dep, false, cat, visited); err != nil {
+			if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, dep, dep.Name, false, cat, visited); err != nil {
 				return err
 			}
 		}
@@ -25533,7 +25590,7 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 		// locks on all children when a parent table is locked).
 		if im, ok := cat.(*catalog.InMemory); ok {
 			for _, child := range collectInheritanceAndPartitionChildren(im, tbl) {
-				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, false, cat, visited); err != nil {
+				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, child.Name, false, cat, visited); err != nil {
 					return err
 				}
 			}

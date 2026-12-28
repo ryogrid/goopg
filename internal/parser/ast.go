@@ -55,7 +55,9 @@ type BeginStmt struct {
 	// transaction it requests the GetSafeSnapshot deferral (predicate.c): the
 	// transaction waits for a safe snapshot instead of risking a 40001 abort.
 	// M0118-0001 (read-only-anomaly-3).
-	Deferrable bool
+	Deferrable    bool
+	NotDeferrable bool // NOT DEFERRABLE, against default_transaction_deferrable
+	Start         bool // START TRANSACTION, which has a command tag of its own
 }
 
 func (s *BeginStmt) Pos() int  { return s.pos }
@@ -66,6 +68,9 @@ type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
 	Local          bool
+	// Session is SET SESSION CHARACTERISTICS AS TRANSACTION, which sets the
+	// defaults of the transactions to come.
+	Session bool
 	// ReadOnly / ReadWrite: READ ONLY or READ WRITE was given (the later one
 	// wins); neither when the statement names no access mode. M0149-0009a.
 	ReadOnly  bool
@@ -395,6 +400,10 @@ const (
 	TriggerInsteadOf
 )
 
+// TriggerTransition is an entry of REFERENCING; Side is "old" or "new", or "row" for
+// the OLD ROW and NEW ROW that are refused.
+type TriggerTransition struct{ Side, Name string }
+
 // CreateTriggerStmt — `CREATE [CONSTRAINT] TRIGGER name
 //
 //	BEFORE|AFTER|INSTEAD OF {INSERT|UPDATE|DELETE[, ...]}
@@ -425,11 +434,12 @@ type CreateTriggerStmt struct {
 	// (an AFTER trigger's statement-level row sets). Empty when absent. PG stores
 	// these in pg_trigger.tgoldtable / tgnewtable and pg_get_triggerdef emits
 	// `REFERENCING OLD TABLE AS … NEW TABLE AS …` between the ON-table name and
-	// FOR EACH ROW. goopg records them for dump fidelity only (the transition
-	// tables are not materialised for trigger execution). DU-002 slice 328.
+	// FOR EACH ROW. DU-002 slice 328.
 	OldTransitionTable string
 	NewTransitionTable string
-	ForEachRow         bool // true = ROW, false = STATEMENT
+	// Transitions is the whole REFERENCING clause, for the checks of the executor.
+	Transitions []TriggerTransition
+	ForEachRow  bool // true = ROW, false = STATEMENT
 	// WhenExpr is the parsed `WHEN (condition)` qualification — a boolean
 	// expression evaluated before the trigger fires, typically comparing
 	// OLD.<col>/NEW.<col> values. nil when absent. PG stores it as a serialized
@@ -4458,7 +4468,8 @@ type FunctionConfigOp struct {
 	Value    string // comma-joined flattened value(s), SET only
 	// Args is the typed SET value list; the executor flattens it with the
 	// variable's flags (ExtractSetVariableArgs) before storing proconfig.
-	Args []misc.SetArg
+	Args        []misc.SetArg
+	FromCurrent bool // SET name FROM CURRENT: the executor puts in the value
 }
 
 // AlterFunctionStmt — `ALTER FUNCTION name([argtypes]) attribute ...`

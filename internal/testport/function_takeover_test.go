@@ -112,7 +112,7 @@ func TestPort_ObjectsOfPublicAreNotTakenForOthers(t *testing.T) {
 			(SELECT string_agg(stxnamespace::regnamespace || '.' || stxname, ', ' ORDER BY stxname) FROM pg_statistic_ext)`,
 			want: "public.tc, a.x|public.td, a.x|public.st, a.x"},
 		sessionStep{session: "A", sql: `SET search_path = pg_catalog`},
-		sessionStep{session: "A", sql: `ALTER COLLATION x RENAME TO y`, want: "ERROR: collation \"x\" does not exist"},
+		sessionStep{session: "A", sql: `ALTER COLLATION x RENAME TO y`, want: "ERROR: collation \"x\" for encoding \"UTF8\" does not exist"},
 		sessionStep{session: "A", sql: `DROP COLLATION IF EXISTS x`},
 		sessionStep{session: "A", sql: `DROP STATISTICS a.x; DROP COLLATION a.x; DROP CONVERSION a.x`})
 	runSessionSteps(t, db, steps)
