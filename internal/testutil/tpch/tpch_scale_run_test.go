@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -150,6 +151,18 @@ func TestTPCHScaleLoadAndQueryRun(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	t.Logf("load complete: %d orders in %s", orders, time.Since(loadStart).Round(time.Second))
+
+	// --- keys and indexes ---
+	// Without them the subquery of Q20 reads lineitem once for each row of partsupp, in
+	// PostgreSQL too: neither ends within hours.
+	for _, ddl := range append(slices.Clone(hammerdbPKs), hammerdbIndexes...) {
+		ictx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		_, err := c.Query(ictx, ddl)
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
 
 	// --- ANALYZE so the planner has stats for the big joins ---
 	for _, tbl := range []string{"region", "nation", "supplier", "customer",
