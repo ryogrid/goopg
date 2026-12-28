@@ -22,6 +22,14 @@ const moneyOID = 790
 type folder struct {
 	cat catalog.Catalog
 	c   *parsefunc.Catalog
+	// literals: fold only raises the errors of the literals (analysisOnly).
+	literals bool
+}
+
+// newFolder simplifies as far as the plan being made with cat needs it.
+func newFolder(cat catalog.Catalog) *folder {
+	st := planStateOf(cat)
+	return &folder{cat: cat, literals: st != nil && st.analysisOnly}
 }
 
 func (f *folder) typer() argTyper {

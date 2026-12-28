@@ -1,0 +1,360 @@
+-- constants that cannot be computed in what a query does not need, and literals that parse analysis reads all the same
+create schema cus; set search_path=cus;
+CREATE SCHEMA
+SET
+create table l (a int, v int); insert into l values (1,1),(2,2),(null,3); create table r (a int, b int, t text); insert into r values (1,1,'x'),(1,2,'y'),(2,3,'z');
+CREATE TABLE
+INSERT 0 3
+CREATE TABLE
+INSERT 0 3
+create table one (a int); insert into one values (1);
+CREATE TABLE
+INSERT 0 1
+select l.a from l left join (select a, 1/0 z from r group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a from r where 1/0 = 1 group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select distinct a, 1/0 z from r) s on s.a = l.a order by 1;
+ERROR:  division by zero
+select l.a from l left join (select a, max('x'::int) from r group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select l.a from l left join (select a, max('x'::int) from r ...
+                                                   ^
+select l.a from l left join (select a from r where b = 'x' group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ...t l.a from l left join (select a from r where b = 'x' group ...
+                                                             ^
+select l.a from l left join (select a from r where b in (1, 'x'::int) group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ... from l left join (select a from r where b in (1, 'x'::int) ...
+                                                             ^
+select l.a from l left join (select a from r where b in (1, 'x') group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ... from l left join (select a from r where b in (1, 'x') group...
+                                                             ^
+select l.a from l left join (select a from r where b = (select 'x'::int) group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ...om l left join (select a from r where b = (select 'x'::int) ...
+                                                             ^
+select l.a from l left join (select a from r group by a having max(b) > 1/0) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a from r group by a having max(b) > 'q') s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "q"
+LINE 1: ... join (select a from r group by a having max(b) > 'q') s on ...
+                                                             ^
+select l.a from l left join (select a, nosuch(a) from r group by a) s on s.a = l.a order by 1;
+ERROR:  function nosuch(integer) does not exist
+LINE 1: select l.a from l left join (select a, nosuch(a) from r grou...
+                                               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select l.a from l left join (select a from (select a, 1/0 as q from r where b > 1/0) x group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a from (select a, 'x'::int as q from r) x group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ...ct l.a from l left join (select a from (select a, 'x'::int a...
+                                                             ^
+select l.a from l left join (select a, 1/0 z from r group by a limit 1/0) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a, 1/0 z from r group by a) s on s.a = l.a and 1/0 = 1 order by 1;
+ERROR:  division by zero
+select l.a from l left join (select a, 1/0 z from r group by a) s on s.a = l.a where s.z is null order by 1;
+ERROR:  division by zero
+select l.a, s.a from l left join (select a, 1/0 z from r group by a) s on s.a = l.a order by 1;
+ a | a 
+---+---
+ 1 | 1
+ 2 | 2
+   |  
+(3 rows)
+
+create view gv as select a, 1/0 z from r group by a;
+CREATE VIEW
+select l.a from l left join gv s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a, case when a > 0 then 'x'::int end from r group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ... from l left join (select a, case when a > 0 then 'x'::int e...
+                                                             ^
+select l.a from l left join (select a, coalesce(1, 'x'::int) from r group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ...elect l.a from l left join (select a, coalesce(1, 'x'::int) ...
+                                                             ^
+select l.a from l left join (select a, interval 'foo' from r group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type interval: "foo"
+LINE 1: select l.a from l left join (select a, interval 'foo' from r...
+                                                        ^
+select l.a from l left join (select a, 'nope'::regclass from r group by a) s on s.a = l.a order by 1;
+ERROR:  relation "nope" does not exist
+LINE 1: select l.a from l left join (select a, 'nope'::regclass from...
+                                               ^
+select l.a from l left join (select a, 2147483647 + 1 from r group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a, chr(0) from r group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a from r where b = 1/0 union select 1/0) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a from r join one using (a) where 1/0=1 group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a from r group by a order by 1/0) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a, array[1/0] from r group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a, '{1,x}'::int[] from r group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select l.a from l left join (select a, '{1,x}'::int[] from r...
+                                               ^
+select l.a from l left join (select a, max(b) over (order by 1/0) from r group by a, b) s on s.a = l.a order by 1;
+ERROR:  division by zero
+select l.a from l left join (select distinct a, sum(b) over (order by 1/0) from r) s on s.a = l.a order by 1;
+ERROR:  division by zero
+select l.a from l left join (select a, max(b) filter (where 1/0 = 1) from r group by a) s on s.a = l.a order by 1;
+ a 
+---
+ 1
+ 2
+  
+(3 rows)
+
+select l.a from l left join (select a, max(b) filter (where 'x'::bool) from r group by a) s on s.a = l.a order by 1;
+ERROR:  invalid input syntax for type boolean: "x"
+LINE 1: ... from l left join (select a, max(b) filter (where 'x'::bool)...
+                                                             ^
+explain (costs off) select l.a from l left join (select a, 1/0 z from r group by a) s on s.a = l.a;
+  QUERY PLAN   
+---------------
+ Seq Scan on l
+(1 row)
+
+drop table r cascade;
+NOTICE:  drop cascades to view gv
+DROP TABLE
+create table r(a int,b int); insert into r values (1,1);
+CREATE TABLE
+INSERT 0 1
+select coalesce(1,'x'::int);
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select coalesce(1,'x'::int);
+                          ^
+select coalesce(1,'x'::int) from r;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select coalesce(1,'x'::int) from r;
+                          ^
+select a from (select a, coalesce(1,'x'::int) from r) s;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select a from (select a, coalesce(1,'x'::int) from r) s;
+                                            ^
+select max(b) filter (where 'x'::bool) from r;
+ERROR:  invalid input syntax for type boolean: "x"
+LINE 1: select max(b) filter (where 'x'::bool) from r;
+                                    ^
+select max(b) filter (where 1/0=1) from r;
+ERROR:  division by zero
+select * from r limit 1/0;
+ERROR:  division by zero
+select * from r limit 1 offset 1/0;
+ERROR:  division by zero
+select * from (select * from r limit 1/0) s;
+ERROR:  division by zero
+select a from (select a, 1/0 as z from r offset 0) s;
+ a 
+---
+ 1
+(1 row)
+
+select a from (select a, 1/0 as z from r group by a) s;
+ a 
+---
+ 1
+(1 row)
+
+select a from (select a, 1/0 as z from r) s;
+ a 
+---
+ 1
+(1 row)
+
+select a from (select a, max(1/0) as z from r group by a) s;
+ a 
+---
+ 1
+(1 row)
+
+select a from (select a, 1/0 as z from r order by 1) s;
+ a 
+---
+ 1
+(1 row)
+
+select a from (select distinct on (a) a, 1/0 as z from r) s;
+ a 
+---
+ 1
+(1 row)
+
+select a from (select a, 1/0 as z from r union all select 1,2) s;
+ERROR:  division by zero
+select a from (select a, sum(b) over (order by 1/0) as z from r) s;
+ERROR:  division by zero
+select a from (select a, 'x'::int as z from r offset 0) s;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select a from (select a, 'x'::int as z from r offset 0) s;
+                                 ^
+with s as materialized (select a, 1/0 as z from r) select a from s;
+ERROR:  division by zero
+select count(*) from (select a, 1/0 as z from r offset 0) s;
+ count 
+-------
+     1
+(1 row)
+
+select a from (select a, 1/0 as z from r where 1/0 = 1 offset 0) s;
+ERROR:  division by zero
+select a from r where exists (select 1/0 from r x where x.a = r.a);
+ a 
+---
+ 1
+(1 row)
+
+select a from r where exists (select 1/0);
+ a 
+---
+ 1
+(1 row)
+
+select a from r where a in (select a from (select a, 1/0 z from r offset 0) q);
+ a 
+---
+ 1
+(1 row)
+
+create view w as select a, 1/0 as z from r offset 0; select a from w;
+CREATE VIEW
+ a 
+---
+ 1
+(1 row)
+
+select false and 'x'::bool; select true or 'x'::bool from r; select case when true then 1 else 'x'::int end; select case when false then 'x'::int end from r; select case 1 when 2 then 'x'::int end;
+ERROR:  invalid input syntax for type boolean: "x"
+LINE 1: select false and 'x'::bool;
+                         ^
+ERROR:  invalid input syntax for type boolean: "x"
+LINE 1: select true or 'x'::bool from r;
+                       ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select case when true then 1 else 'x'::int end;
+                                          ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select case when false then 'x'::int end from r;
+                                    ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select case 1 when 2 then 'x'::int end;
+                                  ^
+select nullif(1,'x'::int); select greatest(1,'x'::int);
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select nullif(1,'x'::int);
+                        ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select greatest(1,'x'::int);
+                          ^
+select a from r where false and b = 'x'; select a from r where false and b = 'x'::int;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select a from r where false and b = 'x';
+                                            ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select a from r where false and b = 'x'::int;
+                                            ^
+select z from (select a, 1/0 as z from r offset 0) s;
+ERROR:  division by zero
+select s from (select a, 1/0 as z from r offset 0) s;
+ERROR:  division by zero
+select c1 from (select a, 1/0 as z from r offset 0) s(c1); select c2 from (select a, 1/0 as z from r offset 0) s(c1,c2);
+ c1 
+----
+  1
+(1 row)
+
+ERROR:  division by zero
+select 1 from (select a, 1/0 as z from r offset 0) s where z = 1;
+ERROR:  division by zero
+select a from (select a, 1/0 as z from r order by z) s; select a from (select a, 1/0 as z from r order by 2 limit 1) s;
+ERROR:  division by zero
+ERROR:  division by zero
+select a from (select a, 1/0 as z, random() q from r offset 0) s for update;
+ERROR:  division by zero
+set client_min_messages = warning;
+SET
+drop schema cus cascade;
+DROP SCHEMA

@@ -3682,6 +3682,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, err
 		}
 	}
+	if use != nil {
+		// Before the folding, which would raise an error of an output that nobody reads.
+		out = removeUnusedOutputs(out, use.names(out.Output()), use, cat)
+	}
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
 	// occurred in a potentially-reachable sub-expression. M0097-0047.
@@ -7707,9 +7711,6 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// bindings, but the columns themselves stay at 0
 		// (Go zero-value = unknown).
 		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
-	}
-	if scope != nil {
-		inner = removeUnusedOutputs(inner, outputNames(schema), ps.subquery, cat)
 	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}
