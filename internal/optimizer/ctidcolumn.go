@@ -185,6 +185,18 @@ func bindingIsRelation(b rangeBinding) bool {
 	return catalog.HasSystemColumns(b.table) && !b.cteRef && !b.view
 }
 
+// showsSystemColumns says that an unqualified name can mean a system column of b.
+func (b rangeBinding) showsSystemColumns() bool {
+	return !b.qualifiedOnly && !b.pulledHidden && !b.belowJoin && bindingIsRelation(b)
+}
+
+// belowJoin says of the bindings of both sides of j that they are below it.
+func belowJoin(j parser.JoinExpr, bindings []rangeBinding) {
+	for i := range bindings {
+		bindings[i].belowJoin = bindings[i].belowJoin || j.Written()
+	}
+}
+
 // resolveCtidForBinding is a `ctid` reference to binding b: its ctid column
 // when the scan carries one, else the scan's TID side channel.
 func resolveCtidForBinding(b rangeBinding, level, pos int) Expr {

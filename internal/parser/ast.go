@@ -807,6 +807,10 @@ type RangeVar struct {
 	// query in it. The planner sets it.
 	ViewBody *SelectStmt `dump:"omitempty"`
 
+	// BelowJoin says that the statement has the item below a JOIN that the planner took
+	// away (see JoinExpr.Written).
+	BelowJoin bool `dump:"omitempty"`
+
 	groupedJoin bool `dump:"omitempty"`
 }
 
@@ -938,6 +942,11 @@ type JoinExpr struct {
 }
 
 func (j JoinExpr) Pos() int { return j.pos }
+
+// Written says that the statement has the JOIN: the planner makes some out of commas.
+// An unqualified name does not mean a system column of a relation below a JOIN, whose
+// namespace entry has none (transformFromClauseItem).
+func (j JoinExpr) Written() bool { return j.pos > 0 }
 
 // Reduce gives the join another type because conditions above it make the two
 // equal. The columns that USING merges stay those of WrittenType.

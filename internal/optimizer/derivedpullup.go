@@ -876,6 +876,7 @@ func splitInnerJoinChainForPullup(it parser.FromExpr, cat catalog.Catalog) ([]pa
 	}
 	pieces := make([]parser.FromExpr, 0, len(operands))
 	for _, rv := range operands {
+		rv.BelowJoin = true
 		pieces = append(pieces, parser.FromExpr{Base: rv})
 	}
 	return pieces, ons, true

@@ -151,7 +151,7 @@ func rangeTable(ctx *scope) []RangeEntry {
 		if r.joinAlias || r.rowVersion {
 			return
 		}
-		out = append(out, RangeEntry{Name: r.refname(), Columns: r.table.Columns, System: scopeRelIsRelation(r), IfLateral: ifLateral, IfQualified: r.qualifiedOnly})
+		out = append(out, RangeEntry{Name: r.refname(), Columns: r.table.Columns, System: scopeRelIsRelation(r), IfLateral: ifLateral, IfQualified: r.qualifiedOnly || r.belowJoin})
 	}
 	for cur := ctx; cur != nil; cur = cur.parent {
 		for i := 0; i <= len(cur.rels); i++ {
