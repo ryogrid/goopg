@@ -66,6 +66,9 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 		var ts vacuum.RewriteStats
 		ts, err = toast.Run()
 		stats = append(stats, vacuum.Stats{NewRelFrozenXID: ts.FrozenXID, NewRelMinMXID: ts.MinMulti})
+		if err == nil {
+			err = w.indexToast()
+		}
 	}
 	if err != nil {
 		w.abandon()

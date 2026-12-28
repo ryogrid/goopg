@@ -35,6 +35,8 @@ type reindexOp struct {
 	// skipChecks: rows that were in the table before are not checked for
 	// duplicates again (reindex_index's skip_constraint_checks).
 	skipChecks bool
+	// keepToast: the index of the TOAST relation is new already.
+	keepToast bool
 }
 
 func newReindexOp(s *parser.ReindexStmt) *reindexOp { return &reindexOp{stmt: s} }
@@ -112,14 +114,15 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	// real-relation lookups below (which would only see numeric pg_toast names).
 	// M0118-0008 (reindex-concurrently-toast, design 0118-0088).
 	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && name.Schema == "pg_toast" {
-		toastOID, _, ok := im.LookupToastRel(name.Schema, name.Name)
+		db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+		toastOID, _, ok := im.LookupToastRel(name.Schema, name.Name, db)
 		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
 		}
-		if parent, pok := im.ToastParentTable(toastOID); pok && !maintenancePermitted(o.ctx, parent) {
+		if parent, pok := im.ToastParentTable(toastOID, db); pok && !maintenancePermitted(o.ctx, parent) {
 			return nil, permissionDeniedFor(strings.ToLower(o.stmt.ObjectType), name.Name)
 		}
 		// A TOAST relation is a system relation and cannot be moved to
@@ -127,7 +130,7 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		// even with allow_system_table_mods). The plain forms name the TOAST
 		// index, the CONCURRENTLY forms its TOAST table. M0095-0004n4.
 		if moveTo != 0 {
-			if parent, pok := im.ToastParentTable(toastOID); pok {
+			if parent, pok := im.ToastParentTable(toastOID, db); pok {
 				relOID := parent.ToastIndexOID()
 				if o.stmt.Concurrently {
 					relOID = parent.ToastOID()
@@ -147,7 +150,7 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 			// (which lock the toast rel), not for a bare LOCK TABLE on the parent
 			// (which doesn't). Both REINDEX TABLE and REINDEX INDEX on a toast
 			// object resolve to the same toast relation's lockers.
-			if parent, pok := im.ToastParentTable(toastOID); pok {
+			if parent, pok := im.ToastParentTable(toastOID, db); pok {
 				if toastRel, has := im.ToastRelFileNode(im.RelFileNode(parent)); has {
 					if err := o.ctx.waitForRelationLockers(toastRel); err != nil {
 						return nil, err
@@ -156,7 +159,7 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 			}
 			// The wait above returned once the locking transaction ended; if it
 			// dropped the parent table the synthetic TOAST relation is gone too.
-			if _, _, stillOK := im.LookupToastRel(name.Schema, name.Name); !stillOK {
+			if _, _, stillOK := im.LookupToastRel(name.Schema, name.Name, db); !stillOK {
 				return nil, &ExecError{
 					Code:    "42P01",
 					Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
@@ -168,11 +171,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		// (reindex_index → RelationSetNewRelfilenumber), and under
 		// CONCURRENTLY is replaced by a new index with a new OID too.
 		// M0095-0004n2c, M0095-0004n2d3.
-		if parent, pok := im.ToastParentTable(toastOID); pok {
-			if o.stmt.Concurrently {
-				o.replaceToastIndex(parent)
-			} else {
-				o.rotateToastIndexRelfilenode(parent)
+		if parent, pok := im.ToastParentTable(toastOID, db); pok {
+			if err := rebuildToastIndex(o.ctx, parent, o.stmt.Concurrently && !parent.Temp); err != nil {
+				return nil, err
 			}
 		}
 		return nil, EOF
@@ -512,26 +513,10 @@ func (o *reindexOp) rebuildTableIndexes(tbl *catalog.Table, pos int) error {
 	}
 	// reindex_relation's REINDEX_REL_PROCESS_TOAST: the TOAST table's index
 	// is rebuilt with the table's own. M0095-0004n2c.
-	o.rotateToastIndexRelfilenode(tbl)
-	return nil
-}
-
-// rotateToastIndexRelfilenode gives tbl's TOAST index a new relfilenode, as
-// reindex_index → RelationSetNewRelfilenumber does when REINDEX rebuilds it
-// (GetNewRelFileNumber draws from the OID counter). A ROLLBACK restores the
-// old one through the session's undo. goopg's TOAST index has no file of its
-// own (chunks are found by a TOAST-heap scan), so there is nothing to build
-// and only pg_class.relfilenode moves; the number is not persisted across a
-// restart (the synthetic TOAST rows have no pg_class heap row). M0095-0004n2c.
-func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
-	if tbl == nil || !catalog.TableHasToastRelation(tbl) {
-		return
+	if o.keepToast {
+		return nil
 	}
-	prev := tbl.ToastIndexFileNode
-	tbl.ToastIndexFileNode = o.ctx.Catalog.AllocOID()
-	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-		sess.RecordSavepointUndo(func() { tbl.ToastIndexFileNode = prev })
-	}
+	return rebuildToastIndex(o.ctx, tbl, false)
 }
 
 // rebuildIndexConcurrently is REINDEX INDEX CONCURRENTLY's physical rebuild:
@@ -806,28 +791,7 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	// ReindexRelationConcurrently rebuilds the TOAST table's index with the
 	// table's own (it adds the toast relation's indexes to the list).
 	// M0095-0004n2d1, M0095-0004n2d3.
-	if !tbl.Temp {
-		o.replaceToastIndex(tbl)
-	}
-	return nil
-}
-
-// replaceToastIndex is REINDEX CONCURRENTLY of tbl's TOAST index: PG builds a
-// new index (index_concurrently_create_copy: a new OID, which is also its
-// relfilenode) and swaps it in under the old name, so pg_toast_<oid>_index
-// gets a new OID and relfilenode. goopg's TOAST index has no file, so only
-// the catalog identity moves; a ROLLBACK restores it through the session's
-// undo. Not persisted across a restart, like rotateToastIndexRelfilenode.
-// M0095-0004n2d3.
-func (o *reindexOp) replaceToastIndex(tbl *catalog.Table) {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok || tbl == nil || !catalog.TableHasToastRelation(tbl) {
-		return
-	}
-	undo := im.ReassignToastIndexOID(tbl, o.ctx.Catalog.AllocOID())
-	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-		sess.RecordSavepointUndo(undo)
-	}
+	return rebuildToastIndex(o.ctx, tbl, !tbl.Temp)
 }
 
 // buildIndexShadow physically builds idx's would-be-rebuilt btree contents

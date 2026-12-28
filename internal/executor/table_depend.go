@@ -128,6 +128,13 @@ func tableDependRows(ctx *Context, tbl *catalog.Table, defaults map[int16]uint32
 			onColumns(con, key, 'a')
 		}
 	})
+	if tbl.HasToast {
+		toast := dependObject{class: self.class, oid: tbl.ToastOID()}
+		index := dependObject{class: self.class, oid: tbl.ToastIndexOID()}
+		add(toast, self, 'i')
+		add(index, dependObject{self.class, toast.oid, 1}, 'a')
+		add(index, dependObject{self.class, toast.oid, 2}, 'a')
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, dbOid) {
 		index := dependObject{class: self.class, oid: idx.OID}
 		if !constraintOf[idx.OID] {

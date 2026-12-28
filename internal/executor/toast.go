@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,10 +42,7 @@ const (
 )
 
 // detoastValueCalls counts DetoastValue invocations process-wide (EX1-03).
-// The cost model is honest only when measured: each resolved pointer costs
-// one TOAST-relation sequential scan (no chunk index), so the win is purely
-// fewer resolutions (proportional to referenced columns), never faster
-// resolution. The witness matrix asserts these counts, not just time.
+// The witness matrix asserts these counts, not just time.
 // Tests reset via ResetDetoastValueCalls and read via DetoastValueCalls.
 var detoastValueCalls atomic.Int64
 
@@ -72,7 +68,7 @@ const toastRelOIDOffset = uint32(100_000_000)
 var toastCols = []catalog.Column{
 	{Name: "chunk_id", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
 	{Name: "chunk_seq", Type: catalog.Type{Name: "int4"}, Ordinal: 1},
-	{Name: "chunk_data", Type: catalog.Type{Name: "bytea"}, Ordinal: 2},
+	{Name: "chunk_data", Type: catalog.Type{Name: "bytea"}, Ordinal: 2, Storage: "plain"},
 }
 
 // toastRelOverrides maps a main relation (database, relfilenode) to the
@@ -101,6 +97,7 @@ func ToastRelFor(mainRel storage.RelFileNode) storage.RelFileNode {
 		return storage.RelFileNode{TblOid: mainRel.TblOid, DBOid: mainRel.DBOid, RelOid: v.(uint32), Fork: storage.MainFork}
 	}
 	return storage.RelFileNode{
+		TblOid: mainRel.TblOid,
 		DBOid:  mainRel.DBOid,
 		RelOid: mainRel.RelOid + toastRelOIDOffset,
 		Fork:   storage.MainFork,
@@ -297,7 +294,7 @@ func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Dat
 			}
 		}
 	}
-	ptr, err := toastStore(ctx, ToastRelFor(rel), storeData, compressed)
+	ptr, err := toastStore(ctx, rel, storeData, compressed)
 	if err != nil {
 		return d, false, fmt.Errorf("TOAST %s: %w", col.Name, err)
 	}
@@ -428,10 +425,14 @@ func toastAndEncodeRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Col
 }
 
 // toastStore slices data into ToastMaxChunkSize chunks, writes each chunk
-// as a tuple in the TOAST relation, and returns the 12-byte pointer that
-// will be embedded in the main heap tuple.
-func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compressed bool) ([]byte, error) {
-	oid, err := toastNewID(ctx, toastRel)
+// as a tuple in the TOAST relation of mainRel, and returns the 12-byte pointer
+// that will be embedded in the main heap tuple.
+func toastStore(ctx *Context, mainRel storage.RelFileNode, data []byte, compressed bool) ([]byte, error) {
+	toast, err := ctx.openToast(mainRel)
+	if err != nil {
+		return nil, err
+	}
+	oid, err := toastNewID(toast)
 	if err != nil {
 		return nil, err
 	}
@@ -458,9 +459,17 @@ func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compres
 		tuple := storage.NewHeapTuple(effectiveWriterXID(ctx), storage.InvalidTransactionID, body)
 		tuple.Header.SetNatts(len(toastCols))
 		tuple.Header.Infomask |= storage.HeapXmaxInvalid
-			// M0129-S8.3c: stamp the inserting command id (cmin).
-			tuple.Header.SetCmin(ctx.outputCommandID())
-			if err := writeHeapTupleToRel(ctx, toastRel, tuple); err != nil {
+		// M0129-S8.3c: stamp the inserting command id (cmin).
+		tuple.Header.SetCmin(ctx.outputCommandID())
+		tid, err := writeHeapTupleToRel(ctx, toast.rel, tuple)
+		if err != nil {
+			return nil, err
+		}
+		key, err := toastKey(oid, tid, seq)
+		if err == nil {
+			err = toast.index.Insert(key, tid)
+		}
+		if err != nil {
 			return nil, err
 		}
 		seq++
@@ -484,10 +493,10 @@ func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compres
 // writeHeapTupleToRel appends tuple to the last (or new) page of rel.
 // Lightweight version of writeHeapRowReturning that skips TOAST recursion
 // and FSM/VM updates (TOAST tables are not tracked in those maps).
-func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.HeapTuple) error {
+func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.HeapTuple) (tid storage.ItemPointer, err error) {
 	raw, err := tuple.MarshalBinary()
 	if err != nil {
-		return err
+		return tid, err
 	}
 	// Mirror markHeapInsertDirty/operators_storage.go's per-insert WAL
 	// discipline (not a bare ctx.Pool.MarkDirty): MarkDirty's FPI-on-
@@ -524,6 +533,7 @@ func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.He
 			if derr != nil {
 				return false, derr
 			}
+			tid = storage.ItemPointer{Block: blk, Offset: lineSlot}
 			return true, nil
 		}
 		slot.Unlock()
@@ -536,20 +546,17 @@ func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.He
 loop:
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
-		return err
+		return tid, err
 	}
 	if nBlocks > 0 {
 		ok, err := tryAppend(nBlocks - 1)
-		if err != nil {
-			return err
-		}
-		if ok {
-			return nil
+		if err != nil || ok {
+			return tid, err
 		}
 	}
 	slot, blk, err := ctx.Pool.PinNewWithXID(rel, ctx.Tx.XID)
 	if err != nil {
-		return err
+		return tid, err
 	}
 	slot.Lock()
 	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
@@ -560,7 +567,7 @@ loop:
 		if retry {
 			goto loop
 		}
-		return err
+		return tid, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, raw)
 	// M0146-0063b: as above.
@@ -569,12 +576,11 @@ loop:
 	}
 	slot.Unlock()
 	ctx.Pool.Unpin(slot)
-	return derr
+	return storage.ItemPointer{Block: blk, Offset: lineSlot}, derr
 }
 
-// DetoastValue reads a TOAST pointer and reassembles the original value
-// by scanning the TOAST relation for chunks with the matching OID.
-func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([]byte, error) {
+// DetoastValue reads the value that a TOAST pointer in a row of mainRel names.
+func DetoastValue(ctx *Context, mainRel storage.RelFileNode, pointer []byte) ([]byte, error) {
 	detoastValueCalls.Add(1)
 	if len(pointer) != 12 {
 		return nil, fmt.Errorf("invalid TOAST pointer: %d bytes (want 12)", len(pointer))
@@ -582,103 +588,18 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 	oid := binary.BigEndian.Uint32(pointer[0:4])
 	totalLen := int(binary.BigEndian.Uint32(pointer[4:8]))
 	chunkWord := binary.BigEndian.Uint32(pointer[8:12])
-	compressed := chunkWord&toastCompressedFlag != 0
 	numChunks := int(chunkWord &^ toastCompressedFlag)
-	if totalLen < 0 || totalLen > maxDetoastTotalLen {
+	if totalLen > maxDetoastTotalLen {
 		return nil, fmt.Errorf("invalid TOAST pointer: implausible total length %d", totalLen)
 	}
-	if numChunks <= 0 {
-		if totalLen == 0 {
-			return []byte{}, nil
-		}
-		return nil, fmt.Errorf("invalid TOAST pointer: total length %d with non-positive chunk count %d", totalLen, numChunks)
-	}
-	if numChunks > maxDetoastChunks {
+	if numChunks != (totalLen+ToastMaxChunkSize-1)/ToastMaxChunkSize {
 		return nil, fmt.Errorf("invalid TOAST pointer: implausible chunk count %d", numChunks)
 	}
-	if totalLen > numChunks*ToastMaxChunkSize {
-		return nil, fmt.Errorf("invalid TOAST pointer: total length %d exceeds %d chunks", totalLen, numChunks)
-	}
-	chunks := make([][]byte, numChunks)
-	// review/260831 ES-17: the scan stops as soon as this value's chunks have
-	// all been seen. goopg's TOAST relation has no chunk index yet (upstream
-	// reads chunks through pg_toast_<rel>_index on (chunk_id, chunk_seq)), so
-	// this is still a sequential scan — but it no longer keeps reading the
-	// whole relation after the value has been reassembled.
-	found := 0
-
-	nBlocks, err := ctx.Pool.NBlocks(toastRel)
+	result, err := fetchToastSlice(ctx, mainRel, oid, totalLen, 0, totalLen)
 	if err != nil {
-		return nil, fmt.Errorf("TOAST detoast NBlocks: %w", err)
+		return nil, err
 	}
-	for blk := storage.BlockNumber(0); blk < nBlocks && found < numChunks; blk++ {
-		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: toastRel, Block: blk})
-		if err != nil {
-			return nil, err
-		}
-		slot.RLock()
-		page := slot.Page()
-		if storage.IsNew(page) {
-			slot.RUnlock()
-			ctx.Pool.Unpin(slot)
-			continue
-		}
-		count, _ := storage.PageLinePointerCount(page)
-		for s := uint16(1); s <= uint16(count); s++ {
-			t, err := storage.PageGetHeapTuple(page, s)
-			if err != nil {
-				continue
-			}
-			if !ctx.tupleVisible(&t.Header) {
-				continue
-			}
-			row, err := DecodeHeapTupleRow(toastCols, t, nil)
-			if err != nil {
-				slot.RUnlock()
-				ctx.Pool.Unpin(slot)
-				return nil, unreadableTuple(toastRel, storage.ItemPointer{Block: blk, Offset: s}, err)
-			}
-			if row[0].Kind != KindInt || uint32(row[0].Int) != oid {
-				continue
-			}
-			seq := int(row[1].Int)
-			if seq < 0 || seq >= numChunks {
-				continue
-			}
-			// decodeValue's default case returns KindString for varlen
-			// types (even bytea). Accept both kinds so chunk data
-			// stored as either bytes or string is correctly captured.
-			var chunk []byte
-			switch row[2].Kind {
-			case KindBytes:
-				chunk = row[2].BytesValue()
-			case KindString:
-				chunk = []byte(row[2].StringValue())
-			default:
-				continue
-			}
-			// A chunk_seq is unique per chunk_id, so a second sighting would be
-			// a duplicate (or an older, invisible version already filtered
-			// above); count each sequence once.
-			if chunks[seq] == nil {
-				found++
-			}
-			chunks[seq] = chunk
-			if found == numChunks {
-				break
-			}
-		}
-		slot.RUnlock()
-		ctx.Pool.Unpin(slot)
-	}
-	result := make([]byte, 0, totalLen)
-	for seq, c := range chunks {
-		if c == nil {
-			return nil, &ExecError{Code: "XX001", Message: fmt.Sprintf("missing chunk number %d for toast value %d in pg_toast_%d", seq, oid, toastRel.RelOid-toastRelOIDOffset)}
-		}
-		result = append(result, c...)
-	}
-	if compressed {
+	if chunkWord&toastCompressedFlag != 0 {
 		// The reassembled bytes are the inline-compressed varlena built by
 		// pglz.BuildCompressedVarlena at store time; decode back to the raw
 		// value (the length is self-described in the varlena's va_tcinfo).
@@ -734,7 +655,7 @@ func DetoastAttr(ctx *Context, mainRel storage.RelFileNode, col catalog.Column, 
 	if ctx == nil || ctx.Pool == nil {
 		return d, nil
 	}
-	data, err := DetoastValue(ctx, ToastRelFor(mainRel), d.BytesValue())
+	data, err := DetoastValue(ctx, mainRel, d.BytesValue())
 	if err != nil {
 		return Datum{}, fmt.Errorf("detoast column %s: %w", col.Name, err)
 	}
@@ -770,7 +691,6 @@ func DetoastRowBound(ctx *Context, mainRel storage.RelFileNode, cols []catalog.C
 	if ctx == nil || ctx.Pool == nil || !needsDetoastPrefix(row, bound) {
 		return row, nil
 	}
-	toastRel := ToastRelFor(mainRel)
 	newRow := make(Row, len(row))
 	copy(newRow, row)
 	for i := 0; i < bound; i++ {
@@ -778,7 +698,7 @@ func DetoastRowBound(ctx *Context, mainRel storage.RelFileNode, cols []catalog.C
 		if d.Kind != KindToastPointer {
 			continue
 		}
-		data, err := DetoastValue(ctx, toastRel, d.BytesValue())
+		data, err := DetoastValue(ctx, mainRel, d.BytesValue())
 		if err != nil {
 			colName := ""
 			if i < len(cols) {
@@ -917,23 +837,3 @@ func detoastUpdateEvalRow(ctx *Context, rel storage.RelFileNode, cols []catalog.
 	}
 	return out, nil
 }
-
-// sortChunks orders a slice of (seq, data) pairs by seq for deterministic
-// reassembly. Used when chunks arrive out of order.
-func sortChunks(seqs []int, chunks [][]byte) {
-	type pair struct {
-		seq  int
-		data []byte
-	}
-	pairs := make([]pair, len(seqs))
-	for i := range seqs {
-		pairs[i] = pair{seqs[i], chunks[i]}
-	}
-	sort.Slice(pairs, func(i, j int) bool { return pairs[i].seq < pairs[j].seq })
-	for i, p := range pairs {
-		seqs[i] = p.seq
-		chunks[i] = p.data
-	}
-}
-
-var _ = sortChunks // suppress unused warning; chunks already arrive in order

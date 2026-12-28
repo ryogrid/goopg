@@ -57,6 +57,11 @@ func (f *Freezing) Finish(stats ...vacuum.Stats) error {
 		if to, err = f.store.updateRelation(f.dbOid, f.tbl.OID, to); err != nil {
 			return err
 		}
+		if toast := f.tbl.ToastRows.RelOID; toast != 0 {
+			if _, err = f.store.updateRelation(f.dbOid, toast, to); err != nil {
+				return err
+			}
+		}
 	}
 	f.tbl.RelFrozenXID, f.tbl.RelMinMXID = to.XID, to.Multi
 	// tbl can be a copy.

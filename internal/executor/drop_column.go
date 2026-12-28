@@ -56,6 +56,9 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		err = mapRelationPages(ctx, w.oldRel, w.newRel, remover.page)
 		if err == nil && w.hasOld {
 			err = mapRelationPages(ctx, w.oldToast, w.newToast, remover.toastPage)
+			if err == nil {
+				err = w.indexToast()
+			}
 		}
 		if err != nil {
 			w.abandon()

@@ -304,7 +304,7 @@ func TestToastCompressionRoundTrip(t *testing.T) {
 	const rawLen = 40960
 	compressible := strings.Repeat("goopg-toast-", rawLen/12+1)[:rawLen]
 
-	toastRel := ToastRelFor(storage.RelFileNode{DBOid: 1, RelOid: 900, Fork: storage.MainFork})
+	mainRel := storage.RelFileNode{DBOid: 1, RelOid: 900, Fork: storage.MainFork}
 
 	// Materialise the writer XID so the chunk tuples we write directly are
 	// visible to our own snapshot on read-back (the SQL write path does this
@@ -315,7 +315,7 @@ func TestToastCompressionRoundTrip(t *testing.T) {
 
 	// Store directly through the low-level path so we can inspect the pointer.
 	blob := pglzMustCompress(t, []byte(compressible))
-	ptr, err := toastStore(ctx, toastRel, blob, true)
+	ptr, err := toastStore(ctx, mainRel, blob, true)
 	if err != nil {
 		t.Fatalf("toastStore compressed: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestToastCompressionRoundTrip(t *testing.T) {
 		t.Errorf("compressed 40 KiB value: want 1 chunk, got %d", numChunks)
 	}
 
-	got, err := DetoastValue(ctx, toastRel, ptr)
+	got, err := DetoastValue(ctx, mainRel, ptr)
 	if err != nil {
 		t.Fatalf("DetoastValue compressed: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestToastStorageExternalSkipsCompression(t *testing.T) {
 		t.Errorf("STORAGE EXTERNAL column must not be compressed")
 	}
 	// Full-fidelity detoast still works for the raw out-of-line value.
-	got, err := DetoastValue(ctx, ToastRelFor(rel), out[1].BytesValue())
+	got, err := DetoastValue(ctx, rel, out[1].BytesValue())
 	if err != nil {
 		t.Fatalf("DetoastValue: %v", err)
 	}
@@ -559,19 +559,6 @@ func TestToastOIDCounterWraparound(t *testing.T) {
 	}
 }
 
-// A lookup of chunk_ids does not create the file of a relation without values.
-func TestToastIDsWithoutFile(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
-	toastRel := storage.RelFileNode{DBOid: 1, RelOid: 999_000_000, Fork: storage.MainFork}
-	if _, err := toastNewID(ctx, toastRel); err != nil {
-		t.Fatal(err)
-	}
-	if ctx.Pool.Exists(toastRel) {
-		t.Error("the TOAST file exists")
-	}
-}
-
 // A chunk whose data cannot be decoded still counts, and one whose chunk_id
 // cannot be read does not keep the scan from those after it.
 func TestToastIDsDamagedChunks(t *testing.T) {
@@ -611,7 +598,11 @@ func TestToastIDsDamagedChunks(t *testing.T) {
 		t.Errorf("value without its chunk is read, want an error")
 	}
 	restartToastIDs()
-	next, err := toastNewID(ctx, ToastRelFor(rel))
+	toast, err := ctx.openToast(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := toastNewID(toast)
 	if err != nil || next <= used {
 		t.Errorf("next chunk_id %d, %v; want one above %d", next, err, used)
 	}

@@ -71,7 +71,8 @@ func TestNewPageFilledByOthers(t *testing.T) {
 			return err
 		}},
 		{"toast", func(ctx *Context, rel storage.RelFileNode) error {
-			return writeHeapTupleToRel(ctx, rel, storage.NewHeapTuple(3, 0, make([]byte, 1990)))
+			_, err := writeHeapTupleToRel(ctx, rel, storage.NewHeapTuple(3, 0, make([]byte, 1990)))
+			return err
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

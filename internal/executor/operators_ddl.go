@@ -3649,17 +3649,7 @@ func (o *ddlOp) createHeapInitFork(tbl *catalog.Table) error {
 	// From here the heap's own forks are written without WAL
 	// (RelationNeedsWAL); only the init fork is logged.
 	o.ctx.Pool.SetRelUnlogged(rel, true)
-	rel.Fork = storage.InitFork
-	if err := o.ctx.Pool.CreateFile(rel); err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
-	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return err
-	}
-	if err := o.ctx.Pool.LogSmgrCreate(rel, o.ctx.Tx.XID); err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
-	}
-	return nil
+	return createInitFork(o.ctx, rel)
 }
 
 // adoptTempStorage gives a temporary table its PG file name. CREATE TABLE
@@ -3702,44 +3692,13 @@ func tempBackendNumber(owner string) (uint32, bool) {
 	return uint32(id), true
 }
 
-// createToastStorage is AlterTableCreateToastTable at CREATE TABLE: a table
-// pg_class gives a TOAST relation gets that relation's (empty) file now, as
-// PG creates the toast heap with the table, and the file is removed if the
-// transaction aborts. goopg used to create it on the first out-of-line
-// value, so pg_class named a relation without a file (018_wal_optimize
-// check_orphan_relfilenodes). It returns true so it can join the caller's
-// StorageScheduled expression. M0149-0006.
-func (o *ddlOp) createToastStorage(tbl *catalog.Table) bool {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok || o.ctx.Pool == nil || tbl == nil {
-		return true
-	}
-	toastRel, has := im.ToastRelFileNode(o.ctx.Catalog.RelFileNode(tbl))
-	if !has {
-		return true
-	}
-	// A temporary table's TOAST relation is temporary too: its file is
-	// named t<backend>_<oid> and written without WAL. M0149-0006a.
-	if tbl.Temp {
-		backend, ok := tempBackendNumber(tbl.TempOwner)
-		if !ok {
-			return true
-		}
-		o.ctx.Pool.SetRelTemp(toastRel, backend)
-	}
-	if err := o.ctx.Pool.CreateFile(toastRel); err == nil {
-		createdRelationStorage(o.ctx, toastRel, true)
-	}
-	return true
-}
-
-// createdTableStorage creates the TOAST file of a new table and schedules both
-// files for removal if the transaction aborts. A foreign table has neither.
+// createdTableStorage schedules the file of a new table for removal if the
+// transaction aborts. A foreign table has none.
 func (o *ddlOp) createdTableStorage(tbl *catalog.Table) bool {
 	if tbl.ForeignServerName != "" {
 		return true
 	}
-	return o.createToastStorage(tbl) && createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)
+	return createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)
 }
 
 // placeTableInTablespace sets tbl's tablespace. The main-fork file was
@@ -5680,6 +5639,9 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
 	}
+	if err := ensureToastRelation(o.ctx, tbl); err != nil {
+		return err
+	}
 	createUndoRecorded = true
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
@@ -6683,6 +6645,9 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			sess.RegisterOnCommitAction(tbl.OID, s.OnCommit)
 		}
 	}
+	if err := ensureToastRelation(o.ctx, tbl); err != nil {
+		return err
+	}
 	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
 		return err
 	}
@@ -6911,6 +6876,9 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
+	}
+	if err := ensureToastRelation(o.ctx, tbl); err != nil {
+		return err
 	}
 	// Before the catalog rows, which have the constraints in them.
 	if err := o.addTableChecks(s, tbl, []*catalog.Table{parent}); err != nil {
@@ -7734,9 +7702,32 @@ func deriveTargetName(e parser.Expr) string {
 	return ""
 }
 
+// deleteTableCatalogRows deletes the catalog rows of a dropped table, of its
+// TOAST relation and of its indexes.
+func deleteTableCatalogRows(ctx *Context, tbl *catalog.Table, indexes []uint32) error {
+	xmax := ctx.Tx.XID
+	for _, dbOid := range tableCatalogDBOids(ctx) {
+		deleteCatalogRowsForOID(ctx, dbOid, tbl.OID, xmax)
+		for _, oid := range indexes {
+			deleteCatalogRowsForOID(ctx, dbOid, oid, xmax)
+			stampIndexRowsForIndexOID(ctx, dbOid, oid, xmax)
+		}
+	}
+	if err := deleteToastCatalogRows(ctx, tbl.ToastRows); err != nil {
+		return err
+	}
+	return dropRelationDepend(ctx, append(indexes, tbl.OID)...)
+}
+
 // dropView removes one view or materialized view; performDeletions has seen to
 // what depends on it.
 func (o *ddlOp) dropView(tbl *catalog.Table) error {
+	var indexes []storage.RelFileNode
+	var indexOIDs []uint32
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, ctxSeqDBOid(o.ctx)) {
+		indexes = append(indexes, o.ctx.Catalog.IndexRelFileNode(idx))
+		indexOIDs = append(indexOIDs, idx.OID)
+	}
 	if err := o.ctx.Catalog.DropView(tbl.ExplicitName(), false, ctxSeqDBOid(o.ctx)); err != nil {
 		return &ExecError{Code: "42P01", Message: err.Error()}
 	}
@@ -7748,11 +7739,7 @@ func (o *ddlOp) dropView(tbl *catalog.Table) error {
 	// dropTableByRefImmediate's identical DROP TABLE cleanup.
 	if catalogHeapSyncAvailable(o.ctx) {
 		if xidErr := o.ctx.MaterializeWriterXID(); xidErr == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-			}
-			if err := dropRelationDepend(o.ctx, tbl.OID); err != nil {
+			if err := deleteTableCatalogRows(o.ctx, tbl, indexOIDs); err != nil {
 				return err
 			}
 		}
@@ -7760,8 +7747,13 @@ func (o *ddlOp) dropView(tbl *catalog.Table) error {
 	if !tbl.IsMatView {
 		return nil
 	}
+	for _, rel := range indexes {
+		if err := dropRelationStorage(o.ctx, rel, false); err != nil {
+			return err
+		}
+	}
 	// The file goes at commit. A matview without data may have none.
-	return dropRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)
+	return dropTableStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl))
 }
 
 func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
@@ -8103,17 +8095,8 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 	}
 	// The table's and its indexes' storage is removed at commit
 	// (dropRelationStorage), so a rolled-back DROP keeps the data.
-	if err := dropRelationStorage(o.ctx, rel, true); err != nil {
+	if err := dropTableStorage(o.ctx, rel); err != nil {
 		return err
-	}
-	// The TOAST relation goes with its table (heap_drop_with_catalog drops
-	// the toast heap through its dependency). M0149-0006.
-	if o.ctx.Pool != nil {
-		if toastRel := ToastRelFor(rel); o.ctx.Pool.Manager().Exists(toastRel) {
-			if err := dropRelationStorage(o.ctx, toastRel, true); err != nil {
-				return err
-			}
-		}
 	}
 	for _, idxRel := range idxRels {
 		if err := dropRelationStorage(o.ctx, idxRel, false); err != nil {
@@ -8142,15 +8125,7 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 	// so the XID would otherwise remain InvalidTransactionID (0).
 	if catalogHeapSyncAvailable(o.ctx) {
 		if err := o.ctx.MaterializeWriterXID(); err == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, relOID, xmax)
-				for _, idxOID := range idxOIDs {
-					deleteCatalogRowsForOID(o.ctx, dbOid, idxOID, xmax)
-					stampIndexRowsForIndexOID(o.ctx, dbOid, idxOID, xmax)
-				}
-			}
-			if err := dropRelationDepend(o.ctx, append(idxOIDs, relOID)...); err != nil {
+			if err := deleteTableCatalogRows(o.ctx, tbl, idxOIDs); err != nil {
 				return err
 			}
 		}
@@ -9545,8 +9520,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if act.Kind != parser.AlterTableRenameTable {
 					continue
 				}
-				if toastOID, _, found := im.LookupToastRel(s.Name.Schema, s.Name.Name); found {
+				if toastOID, _, found := im.LookupToastRel(s.Name.Schema, s.Name.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); found {
 					im.RenameToastRel(toastOID, act.NewName)
+					if parent, ok := im.ToastParentTable(toastOID, o.ctx.CurrentDatabaseOid); ok {
+						return syncToastCatalogRows(o.ctx, parent)
+					}
 					return nil
 				}
 			}
@@ -16746,6 +16724,19 @@ func (o *ddlOp) truncateTempInPlace(tbl *catalog.Table) error {
 		if err := empty(toast); err != nil {
 			return err
 		}
+		index := ToastIndexFor(rel)
+		if err := empty(index); err != nil {
+			return err
+		}
+		if err := createToastIndex(ctx, index, false); err != nil {
+			return err
+		}
+		if ctx.FSM != nil {
+			ctx.FSM.DropRelation(toast)
+		}
+		if ctx.VM != nil {
+			ctx.VM.DropRelationNoWAL(toast)
+		}
 	}
 	// Else the next INSERT would look for a page the map remembers.
 	// M0090-0001.
@@ -18223,6 +18214,25 @@ func deleteRelationRowtypeFromCatalogHeap(ctx *Context, dbOid, relOID uint32, xm
 	}
 }
 
+// stampPgAttributeRows ends the pg_attribute rows of the relations.
+func stampPgAttributeRows(ctx *Context, dbOid uint32, xmax storage.TransactionID, relOIDs ...uint32) {
+	attrRel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.AttributeRelationId, Fork: storage.MainFork}
+	stampCatalogRows(ctx, attrRel, xmax, func(data []byte) bool {
+		// Try the PG-physical decoder first — the goopg logical
+		// decoder (DecodePGAttributeRow) uses a null-flag-prefix
+		// format that misinterprets PG-physical heap data whenever
+		// the first byte of attrelid equals 0x00 (null-flag sentinel).
+		row, err := catalog.DecodePGAttributePhysicalRow(data)
+		if err != nil {
+			row, err = catalog.DecodePGAttributeRow(data)
+		}
+		if err == nil {
+			return slices.Contains(relOIDs, row.AttRelID)
+		}
+		return len(data) >= 4 && slices.Contains(relOIDs, binary.LittleEndian.Uint32(data[:4]))
+	})
+}
+
 // deleteCatalogRowsForOID stamps xmax on all live pg_class and pg_attribute
 // rows for relOID. Called from rollbackDDLCreate so that after a crash+restart
 // the startup catalog loader's xmax==0 filter skips the rolled-back rows.
@@ -18234,28 +18244,7 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 		}
 		ctx.replacedClassFlags[relOID] = old
 	}
-	attrRel := storage.RelFileNode{
-		DBOid:  dbOid,
-		RelOid: catalog.AttributeRelationId,
-		Fork:   storage.MainFork,
-	}
-	stampCatalogRows(ctx, attrRel, xmax, func(data []byte) bool {
-		// Try the PG-physical decoder first — the goopg logical
-		// decoder (DecodePGAttributeRow) uses a null-flag-prefix
-		// format that misinterprets PG-physical heap data whenever
-		// the first byte of attrelid equals 0x00 (null-flag sentinel).
-		row, err := catalog.DecodePGAttributePhysicalRow(data)
-		if err != nil {
-			row, err = catalog.DecodePGAttributeRow(data)
-		}
-		if err == nil {
-			return row.AttRelID == relOID
-		}
-		if len(data) >= 4 {
-			return binary.LittleEndian.Uint32(data[:4]) == relOID
-		}
-		return false
-	})
+	stampPgAttributeRows(ctx, dbOid, xmax, relOID)
 	// B5 Slice B: stamp xmax on this relation's pg_attrdef rows too, so an ALTER
 	// re-sync (delete-old-rows + syncTableToCatalogHeap) or a rolled-back CREATE
 	// does not leave stale/duplicate DEFAULT rows visible to the reload. adrelid
@@ -18734,6 +18723,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	if err := checkForeignDroppedColumn(tbl); err != nil {
 		return err
 	}
+	if err := ensureToastRelation(ctx, tbl); err != nil {
+		return err
+	}
 	// M0122-0007 4e follow-up 39: a connection on a distinct-dbOid database
 	// writes its user-table rows into that database's OWN pg_class /
 	// pg_attribute heap (base/<dbOid>/1259|1249, PG's per-database catalog
@@ -19056,6 +19048,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 			return fmt.Errorf("pg_rewrite (view/matview): %w", err)
 		}
 	}
+	if err := syncToastCatalogRows(ctx, tbl); err != nil {
+		return err
+	}
 	if err := syncTableDepend(ctx, tbl, defaults); err != nil {
 		return err
 	}
@@ -19294,6 +19289,29 @@ func SyncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 // layouts match PG18 canonical format so the index is visible to an attaching
 // PG18 standby and is recoverable via heap scan on restart (M0113).
 func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
+	if err := writeIndexCatalogRows(ctx, idx); err != nil {
+		return err
+	}
+	// M0130-S11.6: the BASE relation's `relhasindex` now depends on the set of
+	// indexes on it (pgClassRelhasindex), so creating one has to rewrite the
+	// table's own pg_class row — upstream's index_create → index_update_stats →
+	// heap_inplace_update. Without this the flag keeps whatever CREATE TABLE
+	// wrote, which is always false: no index exists yet at that point, so a PG
+	// 18.3 on this cluster would go on skipping RelationGetIndexList forever.
+	//
+	// It runs in BOTH directions on purpose. Adding an index goopg cannot
+	// describe (an expression key, a `numeric` column, …) must take the flag
+	// back DOWN on a table that had it, because relhasindex is per-relation
+	// while the key format is per-index: PG would otherwise open the new
+	// blob-format tree with the opclass comparator. See pgClassRelhasindex.
+	if err := resyncTableClassHeapRowForIndexSet(ctx, idx.Table); err != nil {
+		return err
+	}
+	return nil
+}
+
+// writeIndexCatalogRows writes the pg_class, pg_index and pg_attribute rows of idx.
+func writeIndexCatalogRows(ctx *Context, idx *catalog.Index) error {
 	// M0127-P5.6-f-pre: route to the connection database's OWN catalog heap,
 	// the same `tableCatalogHeapDBOid` routing syncTableToCatalogHeap has used
 	// since follow-up 39. Until this, every index row went to DefaultDBOid's
@@ -19310,21 +19328,8 @@ func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 	// restart, which is why goopg's plans for it can never match the PG
 	// reference's.
 	heapDBOid := tableCatalogHeapDBOid(ctx)
-	classRel := storage.RelFileNode{
-		DBOid:  heapDBOid,
-		RelOid: catalog.RelationRelationId,
-		Fork:   storage.MainFork,
-	}
-	classTID, err := writeHeapRowCanonical(ctx, classRel, pgClassColumnsPG18(), buildUserPGClassRowForIndex(ctx.Catalog, idx, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
-	if err != nil {
-		return fmt.Errorf("pg_class for index: %w", err)
-	}
-	relnamespace := namespaceOIDForSchema(ctx.Catalog, idx.Schema, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	if err := insertPgClassOidIndexEntry(ctx, idx.OID, classTID); err != nil {
-		return fmt.Errorf("pg_class_oid_index for index: %w", err)
-	}
-	if err := insertPgClassRelnameNspIndexEntry(ctx, idx.Name, relnamespace, classTID); err != nil {
-		return fmt.Errorf("pg_class_relname_nsp_index for index: %w", err)
+	if _, err := writeIndexClassRow(ctx, idx); err != nil {
+		return err
 	}
 
 	// M0113: write pg_index row so the index is recoverable from the heap
@@ -19398,22 +19403,23 @@ func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 			return fmt.Errorf("mirror catalogs to postgres db: %w", err)
 		}
 	}
-	// M0130-S11.6: the BASE relation's `relhasindex` now depends on the set of
-	// indexes on it (pgClassRelhasindex), so creating one has to rewrite the
-	// table's own pg_class row — upstream's index_create → index_update_stats →
-	// heap_inplace_update. Without this the flag keeps whatever CREATE TABLE
-	// wrote, which is always false: no index exists yet at that point, so a PG
-	// 18.3 on this cluster would go on skipping RelationGetIndexList forever.
-	//
-	// It runs in BOTH directions on purpose. Adding an index goopg cannot
-	// describe (an expression key, a `numeric` column, …) must take the flag
-	// back DOWN on a table that had it, because relhasindex is per-relation
-	// while the key format is per-index: PG would otherwise open the new
-	// blob-format tree with the opclass comparator. See pgClassRelhasindex.
-	if err := resyncTableClassHeapRowForIndexSet(ctx, idx.Table); err != nil {
-		return err
-	}
 	return nil
+}
+
+func writeIndexClassRow(ctx *Context, idx *catalog.Index) (storage.ItemPointer, error) {
+	classRel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: catalog.RelationRelationId, Fork: storage.MainFork}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	tid, err := writeHeapRowCanonical(ctx, classRel, pgClassColumnsPG18(), buildUserPGClassRowForIndex(ctx.Catalog, idx, dbOid))
+	if err != nil {
+		return tid, fmt.Errorf("pg_class for index: %w", err)
+	}
+	if err := insertPgClassOidIndexEntry(ctx, idx.OID, tid); err != nil {
+		return tid, fmt.Errorf("pg_class_oid_index for index: %w", err)
+	}
+	if err := insertPgClassRelnameNspIndexEntry(ctx, idx.Name, namespaceOIDForSchema(ctx.Catalog, idx.Schema, dbOid), tid); err != nil {
+		return tid, fmt.Errorf("pg_class_relname_nsp_index for index: %w", err)
+	}
+	return tid, nil
 }
 
 // resyncTableClassHeapRowForIndexSet replaces the pg_class row of a table whose
@@ -19457,6 +19463,9 @@ func resyncTableClassHeapRowForIndexSet(ctx *Context, tbl *catalog.Table) error 
 	}
 	if err := insertPgClassRelnameNspIndexEntry(ctx, tbl.Name, namespaceOIDForSchema(ctx.Catalog, tbl.Schema, dbOid), tid); err != nil {
 		return fmt.Errorf("pg_class_relname_nsp_index resync for %q: %w", tbl.Name, err)
+	}
+	if err := syncToastCatalogRows(ctx, tbl); err != nil {
+		return err
 	}
 	if err := syncTableDepend(ctx, tbl, nil); err != nil {
 		return err
@@ -20585,6 +20594,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
+	}
+	if err := ensureToastRelation(o.ctx, tbl); err != nil {
+		return err
 	}
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {

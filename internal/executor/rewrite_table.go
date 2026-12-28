@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
@@ -29,6 +30,8 @@ type tableRewrite struct {
 	oldRel, newRel   storage.RelFileNode
 	oldToast         storage.RelFileNode
 	newToast         storage.RelFileNode
+	oldIndex         storage.RelFileNode // of the TOAST relation
+	newIndex         storage.RelFileNode
 	hasOld, hasToast bool // the TOAST files exist
 	scheduled        bool // the new files go at abort without our help
 }
@@ -123,13 +126,14 @@ func (c *Context) gateRelation(tbl *catalog.Table, mode lmgr.Mode, skipLocked bo
 
 // newRelFileNumber draws a file number for a new version of rel from the OID
 // counter (GetNewRelFileNumber): one that has no file yet, nor one under the
-// number its TOAST relation would get. A crash can leave a file without owner.
+// numbers its TOAST relation and that one's index would get. A crash can leave a
+// file without owner.
 func newRelFileNumber(ctx *Context, rel storage.RelFileNode) storage.RelFileNode {
 	rel.Fork = storage.MainFork
 	mgr := ctx.Pool.Manager()
 	for {
 		rel.RelOid = ctx.Catalog.AllocOID()
-		if !mgr.Exists(rel) && !mgr.Exists(ToastRelFor(rel)) {
+		if !mgr.Exists(rel) && !mgr.Exists(ToastRelFor(rel)) && !mgr.Exists(ToastIndexFor(rel)) {
 			return rel
 		}
 	}
@@ -154,6 +158,7 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 	}
 	w.newRel = newRelFileNumber(ctx, target)
 	w.newToast = ToastRelFor(w.newRel)
+	w.oldIndex, w.newIndex = ToastIndexFor(w.oldRel), ToastIndexFor(w.newRel)
 	w.hasToast = w.hasOld || catalog.TableHasToastRelation(tbl)
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return nil, err
@@ -162,7 +167,11 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 		return nil, err
 	}
 	if w.hasToast {
-		if err := w.create(w.newToast, false); err != nil {
+		created := func(ctx *Context, rel storage.RelFileNode, heap bool) bool {
+			w.scheduled = createdRewriteStorage(ctx, rel, heap)
+			return w.scheduled
+		}
+		if err := createToastFiles(ctx, tbl, w.newToast, w.newIndex, created); err != nil {
 			w.abandon()
 			return nil, err
 		}
@@ -207,6 +216,7 @@ func (w *tableRewrite) abandon() {
 	_ = removeRelationStorage(w.ctx.Pool, w.ctx.FSM, w.ctx.VM, w.newRel, true)
 	if w.hasToast {
 		_ = removeRelationStorage(w.ctx.Pool, w.ctx.FSM, w.ctx.VM, w.newToast, true)
+		_ = removeRelationStorage(w.ctx.Pool, w.ctx.FSM, w.ctx.VM, w.newIndex, false)
 	}
 }
 
@@ -216,23 +226,37 @@ func (w *tableRewrite) swap() error {
 	ctx, tbl := w.ctx, w.tbl
 	prevFile, prevStats := tbl.RelFileNodeOID, tbl.Stats
 	prevToast, prevToastFile := tbl.PGToastRelOID, tbl.PGToastRelFileNode
+	prevIndex, prevIndexFile, had := tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode, tbl.HasToast
 	if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 		sess.RecordSavepointUndo(func() {
 			tbl.RelFileNodeOID, tbl.Stats = prevFile, prevStats
 			tbl.PGToastRelOID, tbl.PGToastRelFileNode = prevToast, prevToastFile
+			tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode, tbl.HasToast = prevIndex, prevIndexFile, had
 			w.abandon()
 		})
 	}
 	tbl.RelFileNodeOID = w.newRel.RelOid
 	// The new file has goopg's own TOAST relation, also when a PostgreSQL
 	// server made the table.
-	tbl.PGToastRelOID, tbl.PGToastRelFileNode = 0, 0
+	if tbl.PGToastRelOID != 0 {
+		tbl.PGToastRelOID, tbl.PGToastRelFileNode, tbl.ToastIndexOIDOverride = 0, 0, 0
+	}
+	tbl.ToastIndexFileNode, tbl.HasToast = 0, w.hasToast
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		im.NoteRelfilenumber(w.newToast.DBOid, w.newToast.RelOid, tbl.ToastOID())
+		im.NoteRelfilenumber(w.newIndex.DBOid, w.newIndex.RelOid, tbl.ToastIndexOID())
+	}
 	ctx.invalidateHeapFillfactor()
 	if err := dropRelationStorage(ctx, w.oldRel, true); err != nil {
 		return err
 	}
 	if w.hasOld {
-		return dropRelationStorage(ctx, w.oldToast, true)
+		if err := dropRelationStorage(ctx, w.oldToast, true); err != nil {
+			return err
+		}
+	}
+	if ctx.Pool.Exists(w.oldIndex) {
+		return dropRelationStorage(ctx, w.oldIndex, false)
 	}
 	return nil
 }
@@ -297,9 +321,8 @@ func appendPageCopy(ctx *Context, rel storage.RelFileNode, want storage.BlockNum
 	return nil
 }
 
-// copyToast copies the old TOAST file to the new one page by page. The values
-// keep their identifiers, so the pointers in the rows stay valid. Looking each
-// value up instead would read the whole TOAST relation for every value.
+// copyToast copies the old TOAST relation to the new one page by page. The values keep their identifiers, so the pointers in the rows stay
+// valid.
 func (w *tableRewrite) copyToast() error {
 	if !w.hasOld {
 		return nil
@@ -319,6 +342,21 @@ func (w *tableRewrite) copyToast() error {
 		if err := appendPageCopy(w.ctx, w.newToast, blk, buf); err != nil {
 			return err
 		}
+	}
+	return w.indexToast()
+}
+
+// indexToast builds the index of the new TOAST relation after the chunks have
+// been copied to it.
+func (w *tableRewrite) indexToast() error {
+	entries, err := toastIndexEntries(w.ctx, w.newToast)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	opts := toastIndexOptions(w.ctx)
+	opts.CreateXID = w.ctx.Tx.XID
+	if _, err := nbtree.BulkCreateWithOptions(w.ctx.Pool, w.newIndex, entries, opts); err != nil {
+		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	return nil
 }
@@ -372,7 +410,7 @@ func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64, checkUnique 
 	for _, idx := range idxs {
 		delete(o.ctx.pgKeyDescCache, idx.OID)
 	}
-	if err := (&reindexOp{ctx: o.ctx, skipChecks: !checkUnique}).rebuildTableIndexes(tbl, 0); err != nil {
+	if err := (&reindexOp{ctx: o.ctx, skipChecks: !checkUnique, keepToast: true}).rebuildTableIndexes(tbl, 0); err != nil {
 		return err
 	}
 	if err := setRewriteStats(o.ctx, tbl, len(idxs) > 0 && rows > 0, rows); err != nil {
@@ -786,8 +824,7 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 	ctx := o.ctx
 	rel := ctx.Catalog.RelFileNode(tbl)
 	work := newRelFileNumber(ctx, rel)
-	workToast := ToastRelFor(work)
-	for _, r := range []storage.RelFileNode{work, workToast} {
+	for _, r := range []storage.RelFileNode{work, ToastRelFor(work), ToastIndexFor(work)} {
 		ctx.Pool.SetRelUnlogged(r, true)
 		if err := ctx.Pool.CreateFile(r); err != nil {
 			return &ExecError{Code: "XX000", Message: err.Error()}

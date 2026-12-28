@@ -6905,7 +6905,7 @@ func relationFileNodeForOID(cat *catalog.InMemory, oid, dbOid uint32) (storage.R
 	// the catalog helper instead. pg_relation_size(reltoastrelid) then sizes the
 	// live toast heap; mirrors PG, where reltoastrelid is a real relkind='t'
 	// relation (dbsize.c:371-381). M0134-0070.
-	if toastRel, ok := cat.ToastRelFileNodeByOID(oid); ok {
+	if toastRel, ok := cat.ToastRelFileNodeByOID(oid, dbOid); ok {
 		return toastRel, true
 	}
 	return storage.RelFileNode{}, false
@@ -6963,7 +6963,7 @@ func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (
 		}
 		return cat.IndexRelFileNode(idx), true
 	}
-	if toastRel, ok := cat.ToastRelFileNodeByOID(oid); ok {
+	if toastRel, ok := cat.ToastRelFileNodeByOID(oid, dbOid...); ok {
 		return toastRel, true
 	}
 	return storage.RelFileNode{}, false
@@ -7116,6 +7116,9 @@ func evalPgTableSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	total := relationAllForksSize(ctx.Pool, rel)
 	if toastRel, ok := cat.ToastRelFileNode(rel); ok {
 		total += relationAllForksSize(ctx.Pool, toastRel)
+		if index, ok := cat.ToastIndexRelFileNode(rel); ok {
+			total += relationAllForksSize(ctx.Pool, index)
+		}
 	}
 	return Datum{Kind: KindInt, Int: total}, nil
 }
@@ -7136,6 +7139,10 @@ func evalPgIndexesSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	cat, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return NullDatum, nil
+	}
+	if parent, ok := cat.ToastParentTable(oid, ctxSeqDBOid(ctx)); ok && oid == parent.ToastOID() {
+		index, _ := cat.ToastIndexRelFileNode(cat.RelFileNode(parent))
+		return Datum{Kind: KindInt, Int: relationAllForksSize(ctx.Pool, index)}, nil
 	}
 	var total int64
 	for _, idx := range cat.AllIndexes(ctxSeqDBOid(ctx)) {

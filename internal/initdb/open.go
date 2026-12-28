@@ -3682,8 +3682,12 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			// table by its old file, and logical decoding still reads it.
 			if row.RelFileNode != 0 && row.RelFileNode != row.OID {
 				cat.NoteRelfilenumber(heapDBOid, row.RelFileNode, row.OID)
-				cat.NoteRelfilenumber(heapDBOid, catalog.ToastRelOID(row.RelFileNode), catalog.ToastRelOID(row.OID))
-				cat.AdvanceNextOIDPast(row.RelFileNode)
+				if row.RelKind == "r" || row.RelKind == "m" {
+					cat.NoteRelfilenumber(heapDBOid, catalog.ToastRelOID(row.RelFileNode), catalog.ToastRelOID(row.OID))
+				}
+				if !catalog.IsSyntheticToastOID(row.RelFileNode) {
+					cat.AdvanceNextOIDPast(row.RelFileNode)
+				}
 			}
 			// Legacy-layout rows require a locally-committed xmin
 			// (requireCommittedXmin = !physicalRow); PG18-canonical rows
@@ -3693,7 +3697,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	if err != nil {
 		return fmt.Errorf("loadUserTablesFromHeap: %w", err)
 	}
-	toastFileNodes := map[uint32]uint32{}
+	toastFileNodes, toastNames := map[uint32]uint32{}, map[uint32]string{}
 	var userTableRows []recoveredPGClassRow
 	for _, r := range classRows {
 		rec := r.(recoveredPGClassRow)
@@ -3718,6 +3722,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// tables whose pg_class row names a real one. M0149-0029c.
 		if rec.row.RelKind == "t" {
 			toastFileNodes[rec.row.OID] = rec.row.RelFileNode
+			toastNames[rec.row.OID] = rec.row.RelName
 		}
 		if (rec.row.RelKind == "r" || rec.row.RelKind == "p" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
 			userTableRows = append(userTableRows, rec)
@@ -3941,6 +3946,10 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			tbl.PGToastRelOID = tr.RelToastRelid
 			tbl.PGToastRelFileNode = toastFileNodes[tr.RelToastRelid]
 		}
+		tbl.HasToast = tr.RelToastRelid != 0
+		if name := toastNames[tr.RelToastRelid]; name != "" && name != fmt.Sprintf("pg_toast_%d", tr.OID) {
+			cat.RenameToastRel(tr.RelToastRelid, name)
+		}
 		tbl.OfTypeOID = tr.RelOfType
 		if tr.RelType >= catalog.FirstUserOID {
 			tbl.RowTypeOID = tr.RelType
@@ -3973,6 +3982,24 @@ func registerPGToastOverride(cat *catalog.InMemory, tbl *catalog.Table) {
 		return
 	}
 	executor.RegisterToastRelOverride(cat.RelFileNode(tbl), tbl.ToastFileOID())
+}
+
+// registerToastIndex records the index of tbl's TOAST relation as its pg_class
+// row has it.
+func registerToastIndex(cat *catalog.InMemory, tbl *catalog.Table, oid, file uint32, name string) {
+	if oid != tbl.ToastIndexOID() {
+		tbl.ToastIndexOIDOverride = oid
+	}
+	if file != tbl.ToastIndexFileOID() {
+		tbl.ToastIndexFileNode = file
+	}
+	if _, now := cat.ToastRelNames(tbl); name != now {
+		cat.RenameToastRel(oid, name)
+	}
+	rel := cat.RelFileNode(tbl)
+	executor.RegisterToastIndexOverride(rel, file)
+	cat.NoteRelfilenumber(rel.DBOid, file, oid)
+	executor.NoteToastRows(&executor.Context{Catalog: cat}, tbl)
 }
 
 func detectCatalogDBOID(dataDir string) uint32 {
@@ -4510,6 +4537,15 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		name string
 	}
 	newest := map[indexName]uint32{}
+	indexRows = slices.DeleteFunc(indexRows, func(ir indexClassRow) bool {
+		if ir.nsp != pgToastNamespaceOID {
+			return false
+		}
+		if tbl, ok := cat.ToastParentTable(byIndexRelid[ir.oid].indRelid, nsDBOid); ok {
+			registerToastIndex(cat, tbl, ir.oid, ir.filenode, ir.name)
+		}
+		return true
+	})
 	usable := func(ir indexClassRow) bool {
 		row, ok := byIndexRelid[ir.oid]
 		if ok {

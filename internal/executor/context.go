@@ -473,6 +473,10 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// toastFiles are the TOAST relations that the statement has opened, by the
+	// file of the table.
+	toastFiles map[storage.RelFileNode]*toastFiles
+
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config
 	// keyEncoders are the key images of the types that the statement compares
