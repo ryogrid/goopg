@@ -53,6 +53,9 @@ func castVariable(ctx *Context, v Datum, from, to catalog.Type) (_ Datum, done b
 		return v, false, nil
 	case c.viaIO:
 		v, err = typedFieldInput(ctx, to, OutputText(ctx, from, v), 0)
+		if err == nil && len(to.Args) > 0 { // the input function has the length too
+			v, err = plpgsqlAssignCoerce(v, to, 0, "variable", ctx)
+		}
 	case c.expr != nil:
 		v, err = evalWithCaseTest(ctx, c.expr, v)
 	}
