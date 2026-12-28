@@ -848,6 +848,10 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-202 An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
 - [ ] P17-205 `exclude using btree (f(a) with =)`, an expression in an exclusion constraint, is a syntax error
 - [ ] P17-206 Catalogs: pg_index.indcollation is 0 for a column without a COLLATE clause, and indclass for an expression key; pg_statistic_ext.stxkeys is empty; `to_json(indkey)` gives a string instead of an array
+- [ ] P17-225 Data race: VACUUM and ANALYZE, also those of autovacuum, replace `catalog.Table.Stats` under the catalog's lock (UpdateRelStats, SetTableStats, SetRelAllVisible), the planner of another session reads the field without it. The pointer is replaced as a whole, so that no value is torn, but one plan can be made of old and new numbers; PostgreSQL changes a relcache entry only where a session accepts invalidations. About 150 uses and 28 copies of the table: a statement needs its own view of the statistics.
+  `go build -race`, autovacuum_naptime 1 s, 6 sessions with EXPLAIN of 7 joins, 2 with UPDATE, 90 s: 154 reports. The first: write catalog.(*InMemory).UpdateRelStats catalog.go:14530 < vacuumOp.vacuumRelation vacuum_relation.go:160 < AutovacuumWorker.vacuum; previous read optimizer.columnStatsByName pathparamindex.go:1228 < examineJoinVar joinselectivity.go:245 < hashKeyBucketsOf < addPathsForJointype
+- [ ] P17-226 Data race: a reload of the configuration writes `Variable.Value`, a string of two words, while other goroutines read it without a lock: a reader can get the address of one value with the length of the other
+  Same run: write misc.(*Registry).ApplyReloadEntries guc.go:817 < Server.reloadConfig < pg_reload_conf(); previous read autovacuum.(*Launcher).setting launcher.go:171 < napTime < sleepTime
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
   Now used for WHERE, except an index on a function of a user: `pgIndexExprKey` types the key without a catalog, does not find the
   function, and leaves the index in the old key format, for which newExprKeyView makes no path. PostgreSQL uses it
@@ -896,6 +900,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-12 Partitionwise aggregation, full and partial (§9)
 - [x] P17-200 (done) Wrong rows: a correlated sublink that calls a function (SQL that is not inlined, or PL/pgSQL) went on with the outer value that a sublink of the function had set. Test: tables/function_sublink_params
 - [x] P17-204 (done) Wrong rows were accepted: a unique index with NULLS NOT DISTINCT over an expression did not refuse a second NULL; one with a predicate refused rows because of rows that are not in it. The check asks the index now. Tests: tables/nulls_not_distinct_keys, TestPort_UniqueUnderConcurrency
+- [x] P17-224 (done) TestInsertFillsMissingColumnDefaultCurrentTimestamp failed on a busy machine: it took its lower bound after the start of the transaction, which is the value of current_timestamp
+- [x] P17-227 (done) Data race: VACUUM looked whether a page is new before it had a lock on the page, while an INSERT or a prune wrote its header
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
