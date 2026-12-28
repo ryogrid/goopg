@@ -25,7 +25,6 @@ PostgreSQL 18.3, 63f27f2eb and a5e976f91; what needs a restart, a standby, concu
 3. P17-270 (repaired in 37aa3aef5); P17-140, the visibility of open savepoints (repaired in 18824d9c4)
 4. P18-258 (repaired in a02e24cec) After a transaction that added a partition and took another one away, ROLLBACK did not bring that one back:
    its rows were not found any more
-5. S-9 Parallel shards, and the work against PostgreSQL: not a defect (done in 0a3f884f1)
 4. S-9 (done) Parallel shards, and the instructions against PostgreSQL: the last item of the goal
 
 **[ours]**, by weight for the shards:
