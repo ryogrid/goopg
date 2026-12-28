@@ -464,7 +464,7 @@ func allModelled(es []Expr) bool {
 	var first catalog.Type
 	same, modelled := true, true
 	for _, e := range es {
-		if e == nil || isUnknownTypedArg(e) {
+		if e == nil || isUnknownTypedArg(e) || isOpenParam(e) {
 			continue
 		}
 		t := exprType(e)
@@ -481,6 +481,12 @@ func allModelled(es []Expr) bool {
 		}
 	}
 	return true
+}
+
+// isOpenParam reports a parameter whose type its use will tell (deduceNode).
+func isOpenParam(e Expr) bool {
+	p, ok := e.(*ParamRef)
+	return ok && (p.Type.Name == "" || p.Type.Name == UnknownTypeName)
 }
 
 // hasCertainType is isConditionLeaf, or a cast or a string.
