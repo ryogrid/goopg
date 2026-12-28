@@ -215,8 +215,11 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 	// The position of the end of a backup made on a standby is in the minimum
 	// recovery point of its pg_control.
 	cons, haveControl := Consistency{Reached: true}, false
+	var minPoint uint64
+	var minTLI uint32
 	if cd, err := control.ReadControlFile(dataDir); err == nil && cd != nil {
 		cons, haveControl = ConsistencyOf(cd), true
+		minPoint, minTLI = cd.MinRecoveryPoint, cd.MinRecoveryPointTLI
 	}
 	if haveLabel {
 		cons = Consistency{MinRecoveryPoint: max(cons.MinRecoveryPoint, label.StartLSN), BackupStart: label.StartLSN, BackupEndRequired: label.EndRequired}
@@ -239,7 +242,7 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 	}
 	tl := local.Timelines
 	if tl == nil {
-		if tl, err = src.timelines(target, startTLI, checkPointLoc); err != nil {
+		if tl, err = src.timelines(target, startTLI, checkPointLoc, minPoint, minTLI); err != nil {
 			return res, fmt.Errorf("wal: archive recovery: %w", err)
 		}
 	}
@@ -319,6 +322,11 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 		}
 		return nil
 	}, cons: &cons, stop: stop, checkpoint: checkPointLoc, segSize: segmentSize, logConsistent: !local.Consistent}
+	if haveControl {
+		if rr.min, err = newMinRecoveryPoint(dataDir, nil); err != nil {
+			return res, fmt.Errorf("wal: archive recovery: %w", err)
+		}
+	}
 	if local.LocalEnd != 0 || start < checkPointLoc {
 		rr.replayed(nil, start)
 	}

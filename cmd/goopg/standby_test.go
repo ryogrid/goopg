@@ -454,6 +454,7 @@ func TestStandbyControllerPromoteRetryableAfterFailure(t *testing.T) {
 // (failOnSignal), leaving the node a standby that can retry.
 func TestStandbyControllerPromoteRunsRecoveryEndCommand(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var restartPoint *control.ControlFileData // before the promotion's checkpoint
 	promote := func(t *testing.T, cmd string) (*initdb.Runtime, string, error) {
 		t.Helper()
 		dataDir := initStandbyDir(t)
@@ -468,19 +469,19 @@ func TestStandbyControllerPromoteRunsRecoveryEndCommand(t *testing.T) {
 		t.Cleanup(sc.Close)
 		sc.recoveryEndCommand = func() string { return cmd }
 		time.Sleep(20 * time.Millisecond)
+		if restartPoint, err = control.ReadControlFile(dataDir); err != nil {
+			t.Fatal(err)
+		}
 		return rt, dataDir, sc.Promote(context.Background())
 	}
 
 	t.Run("runs with the restartpoint file", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "r.txt")
-		rt, dataDir, err := promote(t, "echo %r > '"+out+"'")
+		rt, _, err := promote(t, "echo %r > '"+out+"'")
 		if err != nil {
 			t.Fatalf("Promote: %v", err)
 		}
-		cd, err := control.ReadControlFile(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cd := restartPoint
 		seg := rt.WAL.SegmentSize()
 		want := xlog.XLogFileName(cd.CheckPointCopyThisTLI, cd.CheckPointCopyRedo/uint64(seg), seg)
 		got, err := os.ReadFile(out)
@@ -1404,7 +1405,7 @@ func TestStandbyConsistencyPoint(t *testing.T) {
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dir})
 	controller := func(applied uint64) *standbyController {
 		sc := &standbyController{replayer: xlog.NewStreamReplayer(mgr, applied), rt: &initdb.Runtime{DataDir: dir}}
-		sc.setConsistencyPoint()
+		sc.setConsistencyPoint(recoveryConsistencyPoint(dir))
 		return sc
 	}
 	behind := controller(0x4fff)

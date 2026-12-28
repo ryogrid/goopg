@@ -233,6 +233,8 @@ func startWiredStandby(parent context.Context, rt *initdb.Runtime, registry *mis
 	// M0149-0023b: a recovery target stops continuous replay there, and
 	// recovery_target_action decides what follows (PerformWalRecovery).
 	var scRef atomic.Pointer[standbyController]
+	// Replay moves the point in pg_control.
+	consistentAt, backupEndRequired := recoveryConsistencyPoint(rt.DataDir)
 	replayer := startStandbyReplayer(rplCtx, rplDone, rt, logger, standbyRecoveryTarget(registry, logger, &scRef), func(sr *xlog.StreamReplayer) {
 		cd, err := control.ReadControlFile(rt.DataDir)
 		if err != nil || cd == nil || cd.BackupStartPoint == 0 {
@@ -355,7 +357,7 @@ func startWiredStandby(parent context.Context, rt *initdb.Runtime, registry *mis
 		signalDone:         sigDone,
 		walLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
 	}
-	sc.setConsistencyPoint()
+	sc.setConsistencyPoint(consistentAt, backupEndRequired)
 	scRef.Store(sc)
 	// dbase_redo's recovery_create_dbdir decides by reachedConsistency and
 	// allow_in_place_tablespaces (M0149-0030c).
@@ -689,17 +691,7 @@ func (sc *standbyController) finalizePromotion() error {
 		if err := initdb.WriteTimelineID(sc.rt.DataDir, newTLI); err != nil {
 			return fmt.Errorf("promote: persist new timeline_id: %w", err)
 		}
-		// M0130-S8: update pg_control's CheckPoint copy so the
-		// authoritative TLI source reflects the promotion. Mirrors
-		// upstream CreateEndOfRecoveryRecord's control-file update
-		// (xlog.c:5638-5642). The flat file above is updated first so a
-		// crash between WriteTimelineID and UpdateControlFile still has
-		// the correct TLI in at least one place — LoadOrCreateTimelineID
-		// gives pg_control precedence on restart.
-		if err := control.UpdateControlFile(sc.rt.DataDir, func(cd *control.ControlFileData) {
-			cd.CheckPointCopyThisTLI = newTLI
-			cd.CheckPointCopyPrevTLI = oldTLI
-		}); err != nil {
+		if err := stampTimelineWithoutWAL(sc.rt, oldTLI, newTLI, endLSN); err != nil {
 			return fmt.Errorf("promote: update pg_control TLI: %w", err)
 		}
 		if err := switchWriterToNewTimeline(sc.rt, oldTLI, newTLI, endLSN, prevRecPtr, sc.walLevel); err != nil {
@@ -969,6 +961,20 @@ func followUpstreamTimeline(w *xlog.Writer, walDir, dataDir string, goal xlog.Ta
 // this avoids drift if the layout ever changes.
 func walDirFor(rt *initdb.Runtime) string {
 	return filepath.Join(rt.DataDir, "pg_wal")
+}
+
+// stampTimelineWithoutWAL names the new timeline in pg_control's checkpoint if
+// there is no WAL to switch at. Otherwise the checkpoint stays on its own
+// timeline, or a start after a crash would look for its WAL on the new one;
+// minRecoveryPointTLI (CreateEndOfRecoveryRecord) and the next checkpoint name it.
+func stampTimelineWithoutWAL(rt *initdb.Runtime, oldTLI, newTLI uint32, endLSN uint64) error {
+	if rt.WAL != nil && endLSN != 0 {
+		return nil
+	}
+	return control.UpdateControlFile(rt.DataDir, func(cd *control.ControlFileData) {
+		cd.CheckPointCopyThisTLI = newTLI
+		cd.CheckPointCopyPrevTLI = oldTLI
+	})
 }
 
 // switchWriterToNewTimeline moves the running WAL writer onto newTLI at
@@ -1244,10 +1250,7 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 	if err := initdb.WriteTimelineID(rt.DataDir, newTLI); err != nil {
 		return fmt.Errorf("promote after recovery: persist new timeline_id: %w", err)
 	}
-	if err := control.UpdateControlFile(rt.DataDir, func(cd *control.ControlFileData) {
-		cd.CheckPointCopyThisTLI = newTLI
-		cd.CheckPointCopyPrevTLI = oldTLI
-	}); err != nil {
+	if err := stampTimelineWithoutWAL(rt, oldTLI, newTLI, endLSN); err != nil {
 		return fmt.Errorf("promote after recovery: update pg_control TLI: %w", err)
 	}
 	// Archive recovery ran with recovery-mode checkpoints (no WAL records);
@@ -1562,8 +1565,7 @@ func recoveryConsistencyPoint(dataDir string) (at uint64, endRequired bool) {
 	return at, cd.BackupEndRequired && cd.BackupEndPoint == 0
 }
 
-func (sc *standbyController) setConsistencyPoint() {
-	at, endRequired := recoveryConsistencyPoint(sc.rt.DataDir)
+func (sc *standbyController) setConsistencyPoint(at uint64, endRequired bool) {
 	sc.consistentAt.Store(at)
 	sc.backupEndRequired.Store(endRequired)
 }
@@ -1790,6 +1792,10 @@ func standbyRecoveryTarget(registry *misc.Registry, logger *slog.Logger, scRef *
 			Stop: stop,
 			Consistent: func() bool {
 				return controller().Consistent()
+			},
+			ConsistentAt: func(end uint64) bool {
+				sc := controller()
+				return !sc.backupEndRequired.Load() && end >= sc.consistentAt.Load()
 			},
 			Reached: func(ev xlog.StopEval) bool {
 				logger.Info(ev.Result().StopMessage())

@@ -67,6 +67,10 @@ collation everywhere.
 - [x] P18-236 (done) A recovery target in the WAL already in pg_wal was ignored by a standby and refused with recovery.signal. All forms, actions and
   timelines as in PostgreSQL; design 21. Tests: TestPort_WALStartTarget (goopg and PostgreSQL), TestRecoveryStopsRules. A difference stays: with
   recovery.signal goopg takes connections only when it pauses at the target, not as soon as it is consistent [PFDW-R17]
+- [x] P18-237 (done) A standby and archive recovery raised the minimum recovery point only at restartpoints; a killed standby answered queries before it
+  had replayed what its pages held. It is raised before a group of records (at most 1 MB) is replayed, and must be on the target timeline's history;
+  design 21. Tests: TestPort_WALStartMinRecoveryPoint (goopg and PostgreSQL), TestMinRecoveryPointGroup. Recorded only: BASE_BACKUP sends tablespaces
+  behind pg_control (PostgreSQL before), so in a backup of a standby, or with -X fetch, their pages can be newer than its consistent point [PFDW-R17]
 
 ## P0 — Design
 

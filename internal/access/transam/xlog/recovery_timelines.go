@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/goopg/goopg/internal/access/transam/control"
 )
 
 // RecoveryTimelines is what recovery knows about timelines before it reads WAL.
@@ -96,9 +98,13 @@ func (a *archiveSource) removeRecoveryFiles() {
 
 // timelines does the recovery_target_timeline step of
 // validateRecoveryParameters and the check of InitWalRecovery that the
-// checkpoint at checkPointLoc is on the target's history.
-func (a *archiveSource) timelines(target TargetTimeline, startTLI uint32, checkPointLoc uint64) (*RecoveryTimelines, error) {
-	t := &RecoveryTimelines{Start: startTLI, Target: startTLI, Spans: []TimelineSpan{{TLI: startTLI}}}
+// checkpoint at checkPointLoc and the minimum recovery point (0: none) are on
+// the target's history.
+func (a *archiveSource) timelines(target TargetTimeline, startTLI uint32, checkPointLoc, minPoint uint64, minTLI uint32) (*RecoveryTimelines, error) {
+	if minTLI == 0 {
+		minTLI = startTLI
+	}
+	t := &RecoveryTimelines{Start: startTLI, Target: max(startTLI, minTLI)}
 	var err error
 	switch target.Goal {
 	case TargetTimelineNumeric:
@@ -114,7 +120,7 @@ func (a *archiveSource) timelines(target TargetTimeline, startTLI uint32, checkP
 		}
 		t.Target = target.TLI
 	case TargetTimelineLatest:
-		if t.Target, err = a.findNewest(startTLI); err != nil {
+		if t.Target, err = a.findNewest(t.Target); err != nil {
 			return nil, err
 		}
 	}
@@ -135,12 +141,8 @@ func (a *archiveSource) timelines(target TargetTimeline, startTLI uint32, checkP
 			}
 		}
 	}
-	if t.Target == startTLI {
-		return t, nil
-	}
-	t.Spans = t.Spans[:0]
 	var begin, forkedAt uint64
-	onHistory := false
+	onHistory := t.Target == startTLI
 	for _, e := range t.History {
 		t.Spans = append(t.Spans, TimelineSpan{TLI: e.TLI, Begin: begin})
 		begin = e.SwitchLSN
@@ -155,14 +157,28 @@ func (a *archiveSource) timelines(target TargetTimeline, startTLI uint32, checkP
 	if !onHistory {
 		return nil, &RestoreFatalError{Msg: fmt.Sprintf("requested timeline %d is not in this server's history", startTLI)}
 	}
-	if checkPointLoc >= forkedAt {
+	if t.Target != startTLI && checkPointLoc >= forkedAt {
 		return nil, &RestoreFatalError{
 			Msg: fmt.Sprintf("requested timeline %d is not a child of this server's history", t.Target),
 			Detail: fmt.Sprintf("Latest checkpoint in file \"pg_control\" is at %X/%X on timeline %d, but in the history of the requested timeline, the server forked off from that timeline at %X/%X.",
 				uint32(checkPointLoc>>32), uint32(checkPointLoc), startTLI, uint32(forkedAt>>32), uint32(forkedAt)),
 		}
 	}
+	if minPoint != 0 && t.tliOf(minPoint-1) != minTLI {
+		return nil, &RestoreFatalError{Msg: fmt.Sprintf("requested timeline %d does not contain minimum recovery point %X/%X on timeline %d",
+			t.Target, uint32(minPoint>>32), uint32(minPoint), minTLI)}
+	}
 	return t, nil
+}
+
+// tliOf is tliOfPointInHistory.
+func (t *RecoveryTimelines) tliOf(lsn uint64) (tli uint32) {
+	for _, sp := range t.Spans {
+		if sp.Begin <= lsn {
+			tli = sp.TLI
+		}
+	}
+	return tli
 }
 
 // timelineFiles names the segment files of a target timeline's history. The
@@ -216,7 +232,7 @@ func (f *timelineFiles) endTLI(start, end uint64) uint32 {
 
 // ResolveRecoveryTimelines finds the timelines for a recovery that begins at
 // pg_control's checkpoint, before anything is replayed.
-func ResolveRecoveryTimelines(ctx context.Context, dataDir string, restoreCommand func() string, target TargetTimeline, startTLI uint32, checkPointLoc, redo uint64) (*RecoveryTimelines, error) {
+func ResolveRecoveryTimelines(ctx context.Context, dataDir string, restoreCommand func() string, target TargetTimeline, cd *control.ControlFileData) (*RecoveryTimelines, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -231,7 +247,7 @@ func ResolveRecoveryTimelines(ctx context.Context, dataDir string, restoreComman
 	if segSize <= 0 {
 		segSize = WALSegmentSize()
 	}
-	a := &archiveSource{ctx: ctx, walDir: walDir, restoreCommand: restoreCommand, lastRestartPoint: XLogFileName(startTLI, redo/uint64(segSize), segSize)}
+	a := &archiveSource{ctx: ctx, walDir: walDir, restoreCommand: restoreCommand, lastRestartPoint: XLogFileName(cd.CheckPointCopyThisTLI, cd.CheckPointCopyRedo/uint64(segSize), segSize)}
 	defer a.removeRecoveryFiles()
-	return a.timelines(target, startTLI, checkPointLoc)
+	return a.timelines(target, cd.CheckPointCopyThisTLI, cd.CheckPoint, cd.MinRecoveryPoint, cd.MinRecoveryPointTLI)
 }

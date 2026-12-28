@@ -1451,6 +1451,9 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// snapshot's Xmax equals the committed XID, making every replayed
 	// tuple invisible ("xid >= Xmax → future").
 	txnMgr := rt.TxnMgr
+	if rt.DataDir != "" {
+		sr.SetMinRecoveryPointDir(rt.DataDir)
+	}
 	sr.SetXidReplayHook(func(xid storage.TransactionID) { txnMgr.SetNextXID(xid + 1) })
 	sr.SetXactReplayHook(func(xid storage.TransactionID, committed bool) {
 		if committed {

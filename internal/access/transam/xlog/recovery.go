@@ -2189,6 +2189,8 @@ type redoRun struct {
 	segSize       int64
 	logConsistent bool
 	reached       *StopEval
+	min           *minRecoveryPoint // nil in crash recovery
+	inGroup       bool              // see grouped
 	// lastStart and lastEnd are of the last record applied (0 if none), the
 	// end behind a segment switch being the start of the next segment.
 	lastStart, lastEnd uint64
@@ -2212,15 +2214,18 @@ func (rr *redoRun) run(next func() (Record, bool, error), ahead func(Record) (fu
 	if legacyEnd != 0 {
 		defer storage.SetLegacyRedoDBOidMap(false)
 	}
+	if rr.min != nil && rr.cons != nil {
+		next = rr.grouped(next)
+	}
 	for {
 		r, ok, err := next()
 		if !ok || err != nil {
 			return err
 		}
-		if rr.interrupted != nil && rr.interrupted() {
+		if rr.interrupted != nil && !rr.inGroup && rr.interrupted() {
 			return fmt.Errorf("wal: replay stopped before lsn %d: %w", r.StartLSN, ErrRecoveryShutdown)
 		}
-		stops := rr.cons != nil && rr.stop.Requested() && (rr.lastEnd != 0 || r.StartLSN-1 != rr.checkpoint)
+		stops := rr.looksForStop(r)
 		if stops {
 			if ev, hit := rr.stop.StopsBefore(r, rr.cons.Reached); hit {
 				rr.reached = &ev
@@ -2303,6 +2308,9 @@ type RedoOptions struct {
 	Stop          RecoveryStop
 	Checkpoint    uint64
 	LogConsistent bool
+	// DataDir is given in archive recovery if pg_control has a minimum recovery
+	// point, which is then moved ahead of the pages.
+	DataDir string
 	// Timelines, if not nil, says which segment files belong to the history of
 	// the target timeline. Otherwise those of the newest timeline are read.
 	Timelines *RecoveryTimelines
@@ -2410,6 +2418,11 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 	if err == nil {
 		rr := redoRun{mgr: mgr, interrupted: o.Interrupted, record: o.Record,
 			cons: o.Consistency, stop: o.Stop, checkpoint: o.Checkpoint, segSize: segSize, logConsistent: o.LogConsistent}
+		if o.DataDir != "" {
+			if rr.min, err = newMinRecoveryPoint(o.DataDir, nil); err != nil {
+				return res, err
+			}
+		}
 		if start < o.Checkpoint {
 			rr.replayed(nil, start)
 		}

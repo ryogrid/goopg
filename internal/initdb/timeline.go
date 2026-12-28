@@ -19,6 +19,7 @@ package initdb
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,7 +44,9 @@ const BootstrapTimeLineID uint32 = 1
 
 // LoadOrCreateTimelineID reads the current TLI with pg_control as the
 // authoritative source. Resolution order:
-//  1. pg_control CheckPointCopy.ThisTimeLineID (authoritative).
+//  1. pg_control CheckPointCopy.ThisTimeLineID (authoritative); after a
+//     promotion, until the next checkpoint, the larger MinRecoveryPointTLI
+//     (InitWalRecovery). In recovery that is only what replay has reached.
 //  2. global/timeline_id flat file (fallback when pg_control is absent).
 //  3. BootstrapTimeLineID (1) — fresh cluster.
 //
@@ -55,6 +58,16 @@ func LoadOrCreateTimelineID(dataDir string) (uint32, error) {
 		// Authoritative TLI from pg_control: correct the flat file if it
 		// disagrees or is absent (crash between control update and rename).
 		ctrlTLI := cd.CheckPointCopyThisTLI
+		if cd.MinRecoveryPointTLI > ctrlTLI {
+			standby, serr := IsStandby(dataDir)
+			recovery, rerr := IsRecovery(dataDir)
+			if err := errors.Join(serr, rerr); err != nil {
+				return 0, err
+			}
+			if !standby && !recovery {
+				ctrlTLI = cd.MinRecoveryPointTLI
+			}
+		}
 		flatTLI, flatErr := readTimelineIDFile(dataDir)
 		if flatErr != nil || flatTLI != ctrlTLI {
 			if err := WriteTimelineID(dataDir, ctrlTLI); err != nil {

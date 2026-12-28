@@ -14,6 +14,9 @@ type ReplayTarget struct {
 	// Consistent reports reachedConsistency, for recovery_target =
 	// 'immediate'.
 	Consistent func() bool
+	// ConsistentAt reports whether the server will be consistent when the WAL up
+	// to end is replayed. nil: it is.
+	ConsistentAt func(end uint64) bool
 	// Reached is called once, when replay reaches the target — before
 	// applying the record, or after when the stop includes it. It returns
 	// whether replay pauses there (recovery_target_action = pause).

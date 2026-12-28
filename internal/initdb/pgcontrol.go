@@ -196,6 +196,7 @@ func BackupControlImage(dataDir string, redoLSN, ckptRecordLSN uint64, tli uint3
 		// stop (backupEndRequired). Pre-setting backupEndPoint = redo made a
 		// standby consistent before replaying anything, which a
 		// recovery_target = 'immediate' standby trips over (M0149-0023d).
+		point, pointTLI := cd.MinRecoveryPoint, cd.MinRecoveryPointTLI
 		cd.MinRecoveryPoint = 0
 		cd.MinRecoveryPointTLI = 0
 		cd.BackupEndPoint = 0
@@ -203,9 +204,13 @@ func BackupControlImage(dataDir string, redoLSN, ckptRecordLSN uint64, tli uint3
 		cd.BackupEndRequired = false
 		if replayed != 0 {
 			// Made on a standby: the state says so, and the files can hold all
-			// changes up to replayed.
+			// changes up to replayed. Pages of the records that are being replayed
+			// can be in it too: pg_control has their end.
 			cd.State = control.DBStateInArchiveRecovery
-			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = replayed, tli
+			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = replayed, max(tli, pointTLI)
+			if point > replayed {
+				cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = point, pointTLI
+			}
 		}
 	})
 }

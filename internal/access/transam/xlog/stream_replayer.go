@@ -44,6 +44,7 @@ import (
 // yet).
 type StreamReplayer struct {
 	atTarget atomic.Bool
+	minDir   string // SetMinRecoveryPointDir
 	onXid    func(xid storage.TransactionID)
 	mgr *storage.Manager
 
@@ -440,8 +441,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 	sr.mu.Lock()
 	sr.iter = iter
 	sr.mu.Unlock()
+	groups, err := sr.groups(iter)
+	if err != nil {
+		return err
+	}
 	for {
-		rec, err := iter.Next(ctx)
+		rec, target, err := groups.next(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
@@ -451,17 +456,10 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			}
 			return fmt.Errorf("wal: stream replay read: %w", err)
 		}
-		// The recovery loop checks for a requested pause before each record,
-		// and holds commit records for recovery_min_apply_delay
-		// (xlogrecovery.c PerformWalRecovery). M0149-0013.
-		sr.recoveryPausesHere(ctx)
-		// recoveryStopsBefore: the target ends replay before this record.
-		if ev, stop := sr.targetBefore(rec); stop {
-			sr.reachTarget(ctx, ev)
+		if target != nil {
+			sr.reachTarget(ctx, *target)
 			return nil
 		}
-		sr.recoveryApplyDelay(ctx, rec)
-		sr.recoveryPausesHere(ctx)
 		if err := verifyOverwriteContrecord(rec); err != nil {
 			return err
 		}

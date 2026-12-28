@@ -187,7 +187,7 @@ func (bl BackupLabel) setBackup(cd *control.ControlFileData, redo uint64) {
 func ClearBackup(dataDir string, end uint64) error {
 	return control.UpdateControlFile(dataDir, func(cd *control.ControlFileData) {
 		if cd.MinRecoveryPoint < end {
-			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = end, cd.CheckPointCopyThisTLI
+			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = end, max(cd.MinRecoveryPointTLI, cd.CheckPointCopyThisTLI)
 		}
 		cd.BackupStartPoint, cd.BackupEndPoint, cd.BackupEndRequired = 0, 0, false
 	})

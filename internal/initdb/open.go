@@ -738,9 +738,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		consistency = &c
 		redoOpts.Consistency, redoOpts.Stop, redoOpts.Checkpoint = consistency, opts.RecoveryTarget, recov.checkpointLSN
 		redoOpts.LogConsistent = !startStandby // a standby reports it itself
+		if !recov.crashFirst {
+			redoOpts.DataDir = abs
+		}
 		if cd.CheckPointCopyThisTLI != 0 && !labelLeft {
-			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, opts.RestoreCommand, opts.RecoveryTimeline,
-				cd.CheckPointCopyThisTLI, cd.CheckPoint, cd.CheckPointCopyRedo)
+			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, opts.RestoreCommand, opts.RecoveryTimeline, cd)
 			if err != nil {
 				_ = mgr.Close()
 				return nil, fmt.Errorf("goopg: %w", err)

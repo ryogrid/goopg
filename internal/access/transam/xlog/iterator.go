@@ -97,6 +97,7 @@ type RecordIterator struct {
 	// waits for new WAL instead of failing (M0149-0028). Standby replay sets
 	// it; lastInvalidPos is where the reason was last logged.
 	endOfWALAtInvalid bool
+	noWait            bool // set by TryNext
 	lastInvalidPos    int64
 }
 
@@ -400,6 +401,20 @@ func (it *RecordIterator) Next(ctx context.Context) (Record, error) {
 	}
 }
 
+var errNoRecordYet = errors.New("wal: no record yet")
+
+// TryNext is Next without waiting: ok is false if no record can be read now. An
+// error is found again by Next.
+func (it *RecordIterator) TryNext() (rec Record, ok bool, err error) {
+	it.noWait = true
+	rec, err = it.Next(context.Background())
+	it.noWait = false
+	if errors.Is(err, errNoRecordYet) {
+		return Record{}, false, nil
+	}
+	return rec, err == nil, err
+}
+
 // parkUntilWake blocks until the writer signals fresh bytes, the
 // context is cancelled, or the writer closes. Returns nil on a
 // wake-up (the caller re-evaluates its cursor), ctx.Err() on
@@ -411,6 +426,9 @@ func (it *RecordIterator) Next(ctx context.Context) (Record, error) {
 // window so AtEndOfWAL can tell those apart, and from "the consumer
 // is still chewing through available records".
 func (it *RecordIterator) parkUntilWake(ctx context.Context, atEndOfWAL bool) error {
+	if it.noWait {
+		return errNoRecordYet
+	}
 	it.parkedAtEnd.Store(atEndOfWAL)
 	defer it.parkedAtEnd.Store(false)
 	select {
