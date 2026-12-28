@@ -456,10 +456,7 @@ func TestReplayNextOIDFromWAL(t *testing.T) {
 	}
 	_ = w.Close()
 
-	got, err := replayNextOIDFromWAL(walDir)
-	if err != nil {
-		t.Fatalf("replayNextOIDFromWAL: %v", err)
-	}
+	got := replayNextOIDFromWAL(t, walDir)
 	if got != 32768 {
 		t.Fatalf("nextOID = %d, want 32768 (highest XLOG_NEXTOID in the tail)", got)
 	}
@@ -481,16 +478,13 @@ func TestReplayNextOIDFromWALNoRecords(t *testing.T) {
 	}
 	_ = w.Close()
 
-	got, err := replayNextOIDFromWAL(walDir)
-	if err != nil {
-		t.Fatalf("replayNextOIDFromWAL: %v", err)
-	}
+	got := replayNextOIDFromWAL(t, walDir)
 	if got != 0 {
 		t.Fatalf("nextOID = %d, want 0 (no XLOG_NEXTOID in this WAL)", got)
 	}
 
-	if got, err = replayNextOIDFromWAL(filepath.Join(dir, "absent_wal")); err != nil || got != 0 {
-		t.Fatalf("missing walDir: got (%d, %v), want (0, nil)", got, err)
+	if got = replayNextOIDFromWAL(t, filepath.Join(dir, "absent_wal")); got != 0 {
+		t.Fatalf("missing walDir: got %d, want 0", got)
 	}
 }
 

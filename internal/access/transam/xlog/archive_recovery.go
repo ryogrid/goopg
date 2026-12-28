@@ -144,6 +144,8 @@ func RunArchiveRecovery(mgr *storage.Manager, dataDir, restoreCommand string, se
 // stamping (TransactionIdCommitTree), which goopg keeps in the live
 // transaction manager rather than in page replay. M0149-0021.
 type ArchiveReplayHooks struct {
+	// LocalEnd is where the first pass over pg_wal ended, 0 if there was none.
+	LocalEnd uint64
 	Xact func(xid storage.TransactionID, committed bool)
 	// Prepare gets each replayed XLOG_XACT_PREPARE's end LSN and state
 	// buffer (xact_redo's PrepareRedoAdd), so the prepared transaction
@@ -205,8 +207,10 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 	// recovery_target = 'immediate': pg_control's minimum recovery point or
 	// backup end, and never before the redo point.
 	consistentAt := redoLSN
+	var backupEnd uint64 // of a backup made on a standby
 	if cd, err := control.ReadControlFile(dataDir); err == nil && cd != nil {
 		consistentAt = max(consistentAt, cd.MinRecoveryPoint, cd.BackupEndPoint)
+		backupEnd = cd.MinRecoveryPoint
 	}
 	if haveLabel {
 		redoLSN, checkPointLoc = label.StartLSN, label.CheckpointLSN
@@ -382,17 +386,29 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 		}
 	}
 
-	seg := uint64(0)
-	if highestSeg >= 0 {
-		seg = uint64(highestSeg)
+	start := redoLSN
+	if start == 0 && highestSeg >= 0 {
+		start = uint64(highestSeg) * uint64(segmentSize)
 	}
-	if haveLabel {
-		seg = label.StartLSN / uint64(segmentSize) // the backup's redo segment
+	stops := stop.Set || stop.XidSet || stop.NameSet || stop.TimeSet || stop.Immediate
+	if !haveLabel {
+		for _, h := range hooks {
+			start = max(start, h.LocalEnd) // replayed before
+		}
 	}
-	res.StartOfLog = seg * uint64(segmentSize)
+	res.StartOfLog = start - start%uint64(segmentSize)
+	if stops {
+		start = res.StartOfLog // the target can be in front of LocalEnd
+	}
+
+	// The segments are one stream: a record can go on in the next one. For
+	// each segment the timeline is chosen when it is reached.
 	curTLI := startTLI
-	for {
-		chosen := uint32(0)
+	chosen := map[uint64]uint32{}
+	find := func(seg uint64) (string, error) {
+		if tli, ok := chosen[seg]; ok {
+			return filepath.Join(walDir, FormatSegmentNameTLI(seg, tli)), nil
+		}
 		for i := len(res.Timelines) - 1; i >= 0; i-- {
 			sp := res.Timelines[i]
 			if sp.TLI < curTLI {
@@ -401,99 +417,121 @@ func RunArchiveRecoveryWith(ctx context.Context, mgr *storage.Manager, dataDir s
 			if sp.Begin != 0 && seg < sp.Begin/uint64(segmentSize) {
 				continue // the segment predates this timeline
 			}
-			ok, err := have(FormatSegmentNameTLI(seg, sp.TLI), RecoveryXLogName, segmentSize)
+			name := FormatSegmentNameTLI(seg, sp.TLI)
+			ok, err := have(name, RecoveryXLogName, segmentSize)
 			if err != nil {
-				return res, fmt.Errorf("wal: archive recovery: %w", err)
+				return "", err
 			}
 			if ok {
-				chosen = sp.TLI
-				break
+				chosen[seg], curTLI = sp.TLI, sp.TLI
+				return filepath.Join(walDir, name), nil
 			}
 		}
-		if chosen == 0 {
-			return res, nil // archive exhausted — the normal end
-		}
-		curTLI = chosen
-		if ctx.Err() != nil {
-			return res, fmt.Errorf("wal: archive recovery: %w", ErrRecoveryShutdown)
-		}
+		return "", nil // archive exhausted — the normal end
+	}
+	open := func(lsn uint64) (*walReader, *walFiles, error) {
+		src := newWALFiles(walDir, segmentSize)
+		src.find = find
+		r := pageReader(src, segmentSize, lsn, walReaderWindow)
+		r.noLookBehind = true
+		return r, src, r.skipContRecord()
+	}
+	r, src, err := open(start)
+	defer src.close()
+	if err != nil {
+		return res, fmt.Errorf("wal: archive recovery: %w", err)
+	}
 
-		records, err := ReadSegmentRecords(walDir, seg, segmentSize)
-		if err != nil {
-			return res, fmt.Errorf("wal: archive recovery: read segment %s: %w", FormatSegmentNameTLI(seg, chosen), err)
-		}
-		// recoveryStopsBefore / recoveryStopsAfter for an LSN target: the
-		// first record whose ReadRecPtr reaches the target ends recovery —
-		// before it (recovery_target_inclusive off) or after applying it
-		// (on). The records after it are never replayed.
-		//
-		// recovery_target_xid: only the end record of that transaction —
-		// a COMMIT or an ABORT whose xl_xid equals the target (equality,
-		// never "greater": xids are assigned at start, not in completion
-		// order) — ends recovery, before it or after applying it.
-		stopped := false
-		if stop.Set || stop.XidSet || stop.NameSet || stop.TimeSet || stop.Immediate {
-			for i, r := range records {
-				readRecPtr := r.StartLSN - 1 // 1-based internal start -> PG ReadRecPtr
-				ev, hit := EvaluateRecoveryStop(stop, r, r.EndLSN >= consistentAt)
-				if !hit {
-					continue
-				}
-				after := ev.After
-				ev.fill(&res)
-				stopped = true
-				res.ReachedTarget, res.StopAfter = true, after
-				res.StopPoint = readRecPtr
-				if after {
-					res.StopPoint = r.EndLSN
-					records = records[:i+1]
-				} else {
-					records = records[:i]
-				}
-				break
+	// recoveryStopsBefore / recoveryStopsAfter: recovery ends before the
+	// record that reaches the target, or after applying it.
+	//
+	// recovery_target_xid: only the end record of that transaction —
+	// a COMMIT or an ABORT whose xl_xid equals the target (equality,
+	// never "greater": xids are assigned at start, not in completion
+	// order) — ends recovery, before it or after applying it.
+	next := func() (Record, bool, error) {
+		for !res.ReachedTarget {
+			rec, ok, err := r.next()
+			if !ok || err != nil {
+				return rec, false, err
 			}
-		}
-		if len(records) > 0 {
-			if _, err := ReplayRecordsFrom(mgr, records, redoLSN); err != nil {
-				return res, fmt.Errorf("wal: archive recovery: replay segment %s: %w", FormatSegmentNameTLI(seg, chosen), err)
+			if label.EndRequired && (IsBackupEnd(rec, label.StartLSN) || label.FromStandby && rec.EndLSN >= backupEnd) {
+				label.EndRequired = false
 			}
-			for _, h := range hooks {
-				for _, r := range records {
-					if r.EndLSN <= redoLSN {
-						continue // before the redo point: already in pg_xact
+			if stops {
+				if ev, hit := EvaluateRecoveryStop(stop, rec, rec.EndLSN >= consistentAt && !label.EndRequired); hit {
+					ev.fill(&res)
+					res.ReachedTarget, res.StopAfter = true, ev.After
+					res.StopPoint = rec.StartLSN - 1 // 1-based internal start -> PG ReadRecPtr
+					if !ev.After {
+						break
 					}
-					finishesPrepared := false
-					if r.XLog != nil && r.XLog.Header.Rmid == RmgrXact {
-						switch r.XLog.Header.Info & xlogXactOpMask {
-						case xlogXactPrepare:
-							if h.Prepare != nil {
-								h.Prepare(r.EndLSN, append([]byte(nil), r.XLog.MainData...))
-							}
-						case xlogXactCommitPrepared, xlogXactAbortPrepared:
-							finishesPrepared = true
-						}
-					}
-					if xid, committed, ok := replayedXactInfo(r); ok {
-						if h.Xact != nil {
-							for _, sub := range replayedSubxacts(r) {
-								h.Xact(sub, committed)
-							}
-							h.Xact(xid, committed)
-						}
-						if finishesPrepared && h.PreparedFinish != nil {
-							h.PreparedFinish(xid)
-						}
-					}
+					res.StopPoint = rec.EndLSN
 				}
 			}
-			if last := records[len(records)-1]; last.EndLSN > res.EndOfLog {
-				res.EndOfLog, res.LastStart, res.EndTLI = last.EndLSN, last.StartLSN, chosen
+			// Behind a segment switch the new timeline begins in the next segment.
+			res.EndOfLog, res.LastStart = endOfRecord(rec, segmentSize), rec.StartLSN
+			res.EndTLI = chosen[(rec.EndLSN-1)/uint64(segmentSize)]
+			if rec.EndLSN > start {
+				return rec, true, nil
 			}
 		}
-		if stopped {
-			return res, nil
+		return Record{}, false, nil
+	}
+	rr := redoRun{mgr: mgr, interrupted: func() bool { return ctx.Err() != nil }, record: func(rec Record) error {
+		for _, h := range hooks {
+			h.replayed(rec)
 		}
-		seg++
+		return nil
+	}}
+	err = rr.run(next, func(rec Record) (func() (Record, bool, error), func()) {
+		ahead, src, err := open(rec.EndLSN)
+		return func() (Record, bool, error) {
+			for err == nil {
+				next, ok, err := ahead.next()
+				if !ok || err != nil || next.EndLSN > rec.EndLSN {
+					return next, ok, err
+				}
+			}
+			return Record{}, false, err
+		}, src.close
+	})
+	if err != nil {
+		return res, fmt.Errorf("wal: archive recovery: %w", err)
+	}
+	if label.EndRequired && res.ReachedTarget {
+		return res, &RestoreFatalError{Msg: "requested recovery stop point is before consistent recovery point"}
+	} else if label.EndRequired {
+		return res, errBackupEndMissing()
+	}
+	return res, nil
+}
+
+// replayed calls the hooks for a record.
+func (h ArchiveReplayHooks) replayed(r Record) {
+	finishesPrepared := false
+	if r.XLog != nil && r.XLog.Header.Rmid == RmgrXact {
+		switch r.XLog.Header.Info & xlogXactOpMask {
+		case xlogXactPrepare:
+			if h.Prepare != nil {
+				h.Prepare(r.EndLSN, append([]byte(nil), r.XLog.MainData...))
+			}
+		case xlogXactCommitPrepared, xlogXactAbortPrepared:
+			finishesPrepared = true
+		}
+	}
+	xid, committed, ok := replayedXactInfo(r)
+	if !ok {
+		return
+	}
+	if h.Xact != nil {
+		for _, sub := range replayedSubxacts(r) {
+			h.Xact(sub, committed)
+		}
+		h.Xact(xid, committed)
+	}
+	if finishesPrepared && h.PreparedFinish != nil {
+		h.PreparedFinish(xid)
 	}
 }
 

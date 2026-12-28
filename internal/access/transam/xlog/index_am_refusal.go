@@ -2,8 +2,6 @@ package xlog
 
 import (
 	"fmt"
-	"sort"
-	"strings"
 )
 
 // M0131-S25 — the index-AM boundary.
@@ -23,20 +21,12 @@ import (
 // with both a GIN and a BRIN index teaches only about whichever record replay
 // reached first — five restart attempts to learn one fact.
 //
-// So this file does two things and deliberately no more:
+// So this file names the refusal (indexAMUnsupportedError): which access method,
+// at which LSN, on which relation.
 //
-//  1. names the refusal (indexAMUnsupportedError), so the message says which
-//     access method, at which LSN, on which relation; and
-//  2. reports the WHOLE boundary at once (preflightIndexAMRecords), scanning
-//     the replay range before the first page is written so one failed start
-//     lists every unimplementable AM in the stream.
-//
-// Point 2 also moves the refusal EARLIER: replay now stops before applying any
-// record, instead of applying the prefix up to the first GIN record and then
-// stopping. Both orders leave the cluster unstarted, but the pre-flight order
-// leaves the data directory untouched, which is the difference between a
-// directory a real PG can still open and one that has been half-advanced by an
-// engine that then refused to finish.
+// Redo ends there, with the records before it applied, as after a crash during
+// recovery. The redo point stays, and pages newer than a record are left alone,
+// so a real PG can still finish the recovery.
 //
 // What is NOT here: any attempt at a full-page-image shortcut. requireFullPageImages
 // (recovery.go) rescues an unimplemented BTREE opcode when every block it
@@ -140,63 +130,4 @@ func indexAMTargetSuffix(xlog *XLogDecodedRecord) string {
 	b := xlog.Blocks[0]
 	return fmt.Sprintf(" rel=%d/%d/%d fork=%d blk=%d",
 		b.Rel.TblOid, b.Rel.DBOid, b.Rel.RelOid, b.Rel.Fork, b.Block)
-}
-
-// indexAMSighting accumulates what the pre-flight scan learned about one AM.
-type indexAMSighting struct {
-	am       string
-	count    int
-	firstRec Record
-	firstXL  *XLogDecodedRecord
-}
-
-// preflightIndexAMRecords scans the records replay is about to apply and, if any
-// of them belong to an index AM goopg cannot replay, returns ONE error naming
-// every distinct AM found — with a count and the first offending LSN per AM.
-//
-// Returning nil means only that no index-AM record is present; it is not a
-// blanket "this stream is replayable". Every other refusal still happens
-// per-record inside replayDecodedXLogRecord. This scan exists because the
-// index-AM boundary is the one refusal an operator is expected to hit for a
-// legitimate reason (their PG cluster has a GIN index), and learning it one
-// restart at a time is the avoidable part.
-func preflightIndexAMRecords(records []Record) error {
-	byRmid := map[Rmgr]*indexAMSighting{}
-	for _, r := range records {
-		if r.XLog == nil {
-			continue
-		}
-		am, ok := indexAMName(r.XLog.Header.Rmid)
-		if !ok {
-			continue
-		}
-		s := byRmid[r.XLog.Header.Rmid]
-		if s == nil {
-			byRmid[r.XLog.Header.Rmid] = &indexAMSighting{
-				am: am, count: 1, firstRec: r, firstXL: r.XLog,
-			}
-			continue
-		}
-		s.count++
-	}
-	if len(byRmid) == 0 {
-		return nil
-	}
-
-	rmids := make([]int, 0, len(byRmid))
-	for rmid := range byRmid {
-		rmids = append(rmids, int(rmid))
-	}
-	sort.Ints(rmids)
-
-	parts := make([]string, 0, len(rmids))
-	for _, rmid := range rmids {
-		s := byRmid[Rmgr(rmid)]
-		parts = append(parts, fmt.Sprintf("%s (rmid=%d, %d record(s), first at lsn[%d,%d]%s)",
-			s.am, rmid, s.count, s.firstRec.StartLSN, s.firstRec.EndLSN,
-			indexAMTargetSuffix(s.firstXL)))
-	}
-	return fmt.Errorf(
-		"%w: this WAL stream contains index-AM records goopg has no redo for: %s; nothing has been replayed. Drop or REINDEX these indexes on the PostgreSQL side (or finish recovery with PostgreSQL) before starting goopg on this data directory",
-		ErrUnsupportedRecord, strings.Join(parts, ", "))
 }

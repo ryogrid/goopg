@@ -668,7 +668,11 @@ func TestPromoteAfterRecoveryAdoptsRestoredWAL(t *testing.T) {
 	if err := rt.WAL.FlushUpTo(rt.WAL.WrittenLSN()); err != nil {
 		t.Fatal(err)
 	}
+	rt.SetImmediateShutdown() // the checkpoint stays in front of the local end
 	rt.Close()
+	if err := os.WriteFile(filepath.Join(dir, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Move every segment past the next one into the archive: the restarted
 	// server's local WAL ends there, and archive recovery restores the rest.
@@ -1255,6 +1259,7 @@ func TestPromoteAfterRecoveryToTargetLSN(t *testing.T) {
 	if err := rt.WAL.FlushUpTo(rt.WAL.WrittenLSN()); err != nil {
 		t.Fatal(err)
 	}
+	rt.SetImmediateShutdown() // the checkpoint stays in front of the local end
 	rt.Close()
 
 	walDir := filepath.Join(dir, "pg_wal")
@@ -1422,17 +1427,37 @@ func TestStandbyConsistencyPoint(t *testing.T) {
 		t.Fatalf("consistency point %X (never %v), want 5000", at, never)
 	}
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dir})
-	behind := &standbyController{replayer: xlog.NewStreamReplayer(mgr, 0x4fff), consistentAt: at}
+	controller := func(applied uint64) *standbyController {
+		sc := &standbyController{replayer: xlog.NewStreamReplayer(mgr, applied), rt: &initdb.Runtime{DataDir: dir}}
+		sc.setConsistencyPoint()
+		return sc
+	}
+	behind := controller(0x4fff)
 	if behind.Consistent() {
 		t.Error("replay at 4FFF reported consistent before 5000")
 	}
-	caught := &standbyController{replayer: xlog.NewStreamReplayer(mgr, 0x5000), consistentAt: at}
+	caught := controller(0x5000)
 	if !caught.Consistent() || !caught.Consistent() {
 		t.Error("replay at 5000 not consistent")
 	}
-	required := &standbyController{replayer: xlog.NewStreamReplayer(mgr, 0x9000), consistentAt: at, neverConsistent: true}
+	if err := control.UpdateControlFile(dir, func(cd *control.ControlFileData) {
+		cd.BackupStartPoint, cd.BackupEndPoint, cd.BackupEndRequired = 0x3000, 0, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	required := controller(0x9000)
 	if required.Consistent() {
 		t.Error("backupEndRequired reported consistent by position")
+	}
+	if err := required.backupEnd(0x8000); err != nil {
+		t.Fatal(err)
+	}
+	if !required.Consistent() {
+		t.Error("not consistent behind the end of the backup")
+	}
+	cd, err := control.ReadControlFile(dir)
+	if err != nil || cd.BackupStartPoint != 0 || cd.BackupEndRequired || cd.MinRecoveryPoint != 0x8000 {
+		t.Errorf("pg_control: %+v, %v", cd, err)
 	}
 }
 

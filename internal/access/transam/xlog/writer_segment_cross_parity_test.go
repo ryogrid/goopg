@@ -153,9 +153,9 @@ func TestAppendPathsAgreeOnSegmentBoundaryLayout(t *testing.T) {
 
 			// Both layouts must also replay completely.
 			for _, dir := range []string{dirA, dirB} {
-				recs, err := readAllUncached(dir, crossParitySegSize)
+				recs, err := ReadAll(dir, crossParitySegSize)
 				if err != nil {
-					t.Fatalf("readAllUncached(%s): %v", dir, err)
+					t.Fatalf("ReadAll(%s): %v", dir, err)
 				}
 				got := make(map[string]bool, len(recs))
 				for _, r := range recs {

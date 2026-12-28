@@ -188,11 +188,14 @@ func TestReadAllAcceptsTrueEndOfWAL(t *testing.T) {
 	}
 }
 
-// TestDurableWALAfterIgnoresZeroTail pins the classifier itself: a stream whose
+// TestLookBehindIgnoresZeroTail pins the classifier itself: a stream whose
 // remainder is the preallocated zero fill carries no durable WAL.
-func TestDurableWALAfterIgnoresZeroTail(t *testing.T) {
-	stream := make([]byte, 4*XLOGBlockSize)
-	if lsn, ok := durableWALAfter(stream, XLOGBlockSize/2, earlyEndSegSize, 0); ok {
-		t.Fatalf("durableWALAfter over an all-zero stream = %d, true; want false", lsn)
+func TestLookBehindIgnoresZeroTail(t *testing.T) {
+	r, err := newWALReader(walMem{data: make([]byte, 4*XLOGBlockSize)}, earlyEndSegSize, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zero, lsn, err := r.lookBehind(XLOGBlockSize / 2); !zero || lsn != 0 || err != nil {
+		t.Fatalf("lookBehind over zeros = %v, %d, %v", zero, lsn, err)
 	}
 }

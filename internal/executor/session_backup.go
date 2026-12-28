@@ -30,6 +30,7 @@ type sessionBackup struct {
 	ckptLSN   uint64 // PG byte LSN of the checkpoint record
 	tli       uint32
 	startTime time.Time
+	standby   bool
 }
 
 var sessionBackups sync.Map // int32 ProcNum → *sessionBackup
@@ -55,8 +56,9 @@ func AbortSessionBackup(procNum int32) bool {
 
 // BuildBackupLabel renders backup_label the way do_pg_backup_start's
 // build_backup_content does for a streamed backup. startLSN and ckptLSN are
-// PG byte LSNs.
-func BuildBackupLabel(label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, startTime time.Time) []byte {
+// PG byte LSNs. A standby has no record for the end of the backup, so the label
+// says where it was made.
+func BuildBackupLabel(label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, startTime time.Time, standby bool) []byte {
 	if ckptLSN == 0 {
 		ckptLSN = startLSN
 	}
@@ -66,7 +68,11 @@ func BuildBackupLabel(label string, startLSN, ckptLSN uint64, tli uint32, segSiz
 	fmt.Fprintf(&b, "START WAL LOCATION: %s (file %s)\n", formatPgLSN(startLSN), walFile)
 	fmt.Fprintf(&b, "CHECKPOINT LOCATION: %s\n", formatPgLSN(ckptLSN))
 	fmt.Fprintf(&b, "BACKUP METHOD: streamed\n")
-	fmt.Fprintf(&b, "BACKUP FROM: primary\n")
+	from := "primary"
+	if standby {
+		from = "standby"
+	}
+	fmt.Fprintf(&b, "BACKUP FROM: %s\n", from)
 	fmt.Fprintf(&b, "START TIME: %s\n", startTime.UTC().Format("2006-01-02 15:04:05 MST"))
 	fmt.Fprintf(&b, "LABEL: %s\n", label)
 	fmt.Fprintf(&b, "START TIMELINE: %d\n", tli)
@@ -128,7 +134,7 @@ func evalPgBackupStart(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	if rec == 0 {
 		rec = redo
 	}
-	b := &sessionBackup{label: label, startTime: time.Now()}
+	b := &sessionBackup{label: label, startTime: time.Now(), standby: ctx.IsStandby}
 	if redo > 0 {
 		b.startLSN = redo - 1
 	}
@@ -226,7 +232,7 @@ func evalPgBackupStop(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 	} else if waitForArchive {
 		ctx.AddNotice("WAL archiving is not enabled; you must ensure that all required WAL segments are copied through other means to complete the backup")
 	}
-	labelFile := BuildBackupLabel(b.label, b.startLSN, b.ckptLSN, b.tli, segSize, b.startTime)
+	labelFile := BuildBackupLabel(b.label, b.startLSN, b.ckptLSN, b.tli, segSize, b.startTime, b.standby)
 	return NewStringDatum("(" + formatPgLSN(stop) + "," + recordOutField(string(labelFile)) + "," + recordOutField("") + ")"), nil
 }
 
@@ -262,7 +268,7 @@ func waitForBackupArchive(ctx *Context, walDir, last, hist string) error {
 // writes into pg_wal: the backup_label contents plus the stop location
 // (build_backup_content with ishistoryfile).
 func BuildBackupHistory(label string, startLSN, ckptLSN uint64, tli uint32, stopLSN uint64, stopTLI uint32, segSize int64, startTime, stopTime time.Time) []byte {
-	lines := strings.SplitAfter(string(BuildBackupLabel(label, startLSN, ckptLSN, tli, segSize, startTime)), "\n")
+	lines := strings.SplitAfter(string(BuildBackupLabel(label, startLSN, ckptLSN, tli, segSize, startTime, false)), "\n")
 	stopFile := xlog.XLogFileName(stopTLI, stopLSN/uint64(segSize), segSize)
 	var b bytes.Buffer
 	b.WriteString(lines[0])

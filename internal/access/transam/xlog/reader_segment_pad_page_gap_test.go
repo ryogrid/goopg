@@ -129,9 +129,9 @@ func TestSegmentPadSpanningPageBoundaryReplays(t *testing.T) {
 		t.Run(fmt.Sprintf("lead%d", lead), func(t *testing.T) {
 			walDir, payloads := writeWALWithPageSpanningSegmentPad(t, lead)
 
-			recs, err := readAllUncached(walDir, padPageGapSegSize)
+			recs, err := ReadAll(walDir, padPageGapSegSize)
 			if err != nil {
-				t.Fatalf("readAllUncached: %v", err)
+				t.Fatalf("ReadAll: %v", err)
 			}
 			got := make(map[string]bool, len(recs))
 			for _, r := range recs {

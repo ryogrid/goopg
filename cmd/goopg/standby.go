@@ -80,11 +80,11 @@ type standbyController struct {
 	// consistent (CheckRecoveryConsistency: minRecoveryPoint, raised to the
 	// checkpoint's redo as InitWalRecovery does, and backupEndPoint), as a
 	// PG position; consistent latches once replay has passed it.
-	// neverConsistent is set when pg_control says backupEndRequired — the
-	// XLOG_BACKUP_END goopg never emits would be needed first.
-	consistentAt    uint64
-	neverConsistent bool
-	consistent      atomic.Bool
+	// backupEndRequired waits for the backup's XLOG_BACKUP_END record, which
+	// raises consistentAt.
+	consistentAt      atomic.Uint64
+	backupEndRequired atomic.Bool
+	consistent        atomic.Bool
 
 	// signalCancel cancels the promote signal file poller goroutine.
 	// Close cancels it explicitly; a successful Promote also
@@ -218,7 +218,18 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// M0149-0023b: a recovery target stops continuous replay there, and
 	// recovery_target_action decides what follows (PerformWalRecovery).
 	var scRef atomic.Pointer[standbyController]
-	replayer := startStandbyReplayer(rplCtx, rplDone, rt, logger, standbyRecoveryTarget(registry, logger, &scRef))
+	replayer := startStandbyReplayer(rplCtx, rplDone, rt, logger, standbyRecoveryTarget(registry, logger, &scRef), func(sr *xlog.StreamReplayer) {
+		cd, err := control.ReadControlFile(rt.DataDir)
+		if err != nil || cd == nil || cd.BackupStartPoint == 0 {
+			return
+		}
+		sr.SetBackupEndHook(cd.BackupStartPoint, func(end uint64) error {
+			for scRef.Load() == nil { // it has read pg_control then
+				time.Sleep(time.Millisecond)
+			}
+			return scRef.Load().backupEnd(end)
+		})
+	})
 	// M0149-0031a: XLOG_STANDBY_LOCK replay takes the primary transaction's
 	// AccessExclusiveLocks; a session holding a conflicting lock is cancelled
 	// once max_standby_streaming_delay has passed.
@@ -325,7 +336,7 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 		signalDone:         sigDone,
 		walLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
 	}
-	sc.consistentAt, sc.neverConsistent = recoveryConsistencyPoint(rt.DataDir)
+	sc.setConsistencyPoint()
 	scRef.Store(sc)
 	// dbase_redo's recovery_create_dbdir decides by reachedConsistency and
 	// allow_in_place_tablespaces (M0149-0030c).
@@ -530,6 +541,9 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 		}
 	}
 
+	if sc.backupEndRequired.Load() {
+		return errors.New("promote: WAL ends before end of online backup")
+	}
 	sc.logger.Info("promote: replay drained; cancelling replayer",
 		"apply_lsn", sc.replayer.ApplyLSN(), "target_lsn", target)
 	sc.replayerCancel()
@@ -697,6 +711,7 @@ func (sc *standbyController) finalizePromotion() error {
 	if err := control.UpdateControlFile(sc.rt.DataDir, func(cd *control.ControlFileData) {
 		cd.State = control.DBStateInProduction
 		cd.Time = time.Now().Unix()
+		cd.BackupStartPoint, cd.BackupEndPoint, cd.BackupEndRequired = 0, 0, false
 	}); err != nil {
 		return fmt.Errorf("promote: stamp pg_control DB_IN_PRODUCTION: %w", err)
 	}
@@ -1184,6 +1199,7 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 	if err := control.UpdateControlFile(rt.DataDir, func(cd *control.ControlFileData) {
 		cd.State = control.DBStateInProduction
 		cd.Time = time.Now().Unix()
+		cd.BackupStartPoint, cd.BackupEndPoint, cd.BackupEndRequired = 0, 0, false
 	}); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("promote after recovery: stamp pg_control DB_IN_PRODUCTION: %w", err)
 	}
@@ -1483,16 +1499,33 @@ func shutdownAtRecoveryTarget(rt *initdb.Runtime, action string, logger *slog.Lo
 // recoveryConsistencyPoint is the replay position at which a standby's
 // recovery becomes consistent, from pg_control as InitWalRecovery leaves it:
 // minRecoveryPoint, raised to the checkpoint's redo when older, and the
-// backup's end point. never reports backupEndRequired, which waits for an
-// XLOG_BACKUP_END record rather than a position. A missing pg_control makes
+// backup's end point. endRequired says that instead of the last the
+// XLOG_BACKUP_END record gives the position. A missing pg_control makes
 // recovery consistent at once.
-func recoveryConsistencyPoint(dataDir string) (at uint64, never bool) {
+func recoveryConsistencyPoint(dataDir string) (at uint64, endRequired bool) {
 	cd, err := control.ReadControlFile(dataDir)
 	if err != nil || cd == nil {
 		return 0, false
 	}
 	at = max(cd.MinRecoveryPoint, cd.CheckPointCopyRedo, cd.BackupEndPoint)
-	return at, cd.BackupEndRequired
+	return at, cd.BackupEndRequired && cd.BackupEndPoint == 0
+}
+
+func (sc *standbyController) setConsistencyPoint() {
+	at, endRequired := recoveryConsistencyPoint(sc.rt.DataDir)
+	sc.consistentAt.Store(at)
+	sc.backupEndRequired.Store(endRequired)
+}
+
+// backupEnd is installed in the replayer for the end of the backup the standby
+// was made from.
+func (sc *standbyController) backupEnd(end uint64) error {
+	if err := xlog.ClearBackup(sc.rt.DataDir, end); err != nil {
+		return err
+	}
+	sc.consistentAt.Store(max(sc.consistentAt.Load(), end))
+	sc.backupEndRequired.Store(false)
+	return nil
 }
 
 // Consistent is reachedConsistency for hot standby: whether replay has
@@ -1503,14 +1536,14 @@ func (sc *standbyController) Consistent() bool {
 	if sc.consistent.Load() {
 		return true
 	}
-	if sc.neverConsistent {
+	if sc.backupEndRequired.Load() {
 		return false
 	}
 	applied := uint64(0)
 	if sc.replayer != nil {
 		applied = sc.replayer.ApplyLSN()
 	}
-	if applied < sc.consistentAt {
+	if applied < sc.consistentAt.Load() {
 		return false
 	}
 	if sc.consistent.CompareAndSwap(false, true) && sc.logger != nil {
@@ -1647,12 +1680,10 @@ func removeRecoveryFiles(walDir string) {
 	_ = os.Remove(filepath.Join(walDir, xlog.RecoveryHistoryName))
 }
 
-// startStandbyFromBackupLabel applies backup_label to a standby's start: it
-// logs "starting backup recovery with redo LSN …", moves an empty WAL writer
-// to the label's redo segment (else pg_control's checkpoint redo segment) so
-// the archive feeder fetches and the replayer reads from there, and renames
-// the label to backup_label.old as StartupXLOG does once recovery has
-// started from it.
+// startStandbyFromBackupLabel moves an empty WAL writer to the redo segment of
+// backup_label (else of pg_control's checkpoint) so the archive feeder fetches
+// and the replayer reads from there. If the label's WAL was in pg_wal,
+// initdb.Open has used the label.
 func startStandbyFromBackupLabel(rt *initdb.Runtime, logger *slog.Logger) {
 	if rt == nil || rt.WAL == nil || rt.DataDir == "" {
 		return
@@ -1665,7 +1696,6 @@ func startStandbyFromBackupLabel(rt *initdb.Runtime, logger *slog.Logger) {
 	var redo uint64
 	if haveLabel {
 		redo = label.StartLSN
-		logger.Info(label.StartingBackupRecoveryMessage())
 	} else if cd, cerr := control.ReadControlFile(rt.DataDir); cerr == nil && cd != nil {
 		redo = cd.CheckPointCopyRedo
 	}
@@ -1676,9 +1706,8 @@ func startStandbyFromBackupLabel(rt *initdb.Runtime, logger *slog.Logger) {
 		}
 	}
 	if haveLabel {
-		from, to := filepath.Join(rt.DataDir, xlog.BackupLabelFile), filepath.Join(rt.DataDir, xlog.BackupLabelOld)
-		if err := os.Rename(from, to); err != nil {
-			logger.Warn(fmt.Sprintf("could not rename file \"%s\" to \"%s\": %v", xlog.BackupLabelFile, xlog.BackupLabelOld, err))
+		if err := label.AdoptLocation(rt.DataDir); err != nil {
+			logger.Warn(err.Error())
 		}
 	}
 }

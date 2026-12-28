@@ -130,9 +130,9 @@ func writeWALWithShortSegmentTailGap(t *testing.T, gapLen, walBuffers int64) (wa
 // missing — the loss signature of the S30.1 defect.
 func assertAllPayloadsReplayed(t *testing.T, walDir string, payloads []string) {
 	t.Helper()
-	recs, err := readAllUncached(walDir, tailGapSegSize)
+	recs, err := ReadAll(walDir, tailGapSegSize)
 	if err != nil {
-		t.Fatalf("readAllUncached: %v", err)
+		t.Fatalf("ReadAll: %v", err)
 	}
 	got := make(map[string]bool, len(recs))
 	for _, r := range recs {

@@ -704,6 +704,10 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		if err != nil && errors.Is(err, xlog.ErrRecoveryShutdown) {
 			return endInterruptedCrashRecovery(*dataDir, quit.Requested(), logger, stderr)
 		}
+		if fatal := (*xlog.RecoveryFatalError)(nil); errors.As(err, &fatal) {
+			reportStartupFatal(err, logger, stderr)
+			return 1
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "goopg start: %v\n", err)
 			return 1
@@ -1223,7 +1227,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		recovered, err := xlog.RunArchiveRecoveryWith(ctx, rt.StorageMgr, rt.DataDir, func() string {
 			startupHup.process(registry, cfg.ConfigPath, *dataDir)
 			return stringGUC(registry, "restore_command", "")
-		}, 0, recoveryTargetTimeline(registry), stop, archiveReplayHooks(rt, logger))
+		}, 0, recoveryTargetTimeline(registry), stop, xlog.ArchiveReplayHooks{LocalEnd: rt.RedoEnd}, archiveReplayHooks(rt, logger))
 		if err == nil {
 			err = checkRecoveryTargetReached(stop, recovered, localEnd)
 		}
@@ -1238,8 +1242,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// backup_label has done its job: it is renamed so a later start
 		// recovers from pg_control (StartupXLOG, BACKUP_LABEL_OLD).
 		if _, serr := os.Stat(filepath.Join(rt.DataDir, xlog.BackupLabelFile)); serr == nil {
-			if rerr := os.Rename(filepath.Join(rt.DataDir, xlog.BackupLabelFile), filepath.Join(rt.DataDir, xlog.BackupLabelOld)); rerr != nil {
-				fmt.Fprintf(stderr, "goopg start: FATAL:  could not rename file \"%s\" to \"%s\": %v\n", xlog.BackupLabelFile, xlog.BackupLabelOld, rerr)
+			if rerr := xlog.RenameBackupLabel(rt.DataDir); rerr != nil {
+				fmt.Fprintf(stderr, "goopg start: FATAL:  %v\n", rerr)
 				return 1
 			}
 		}
@@ -2258,6 +2262,15 @@ func reportStartupFatal(err error, logger *slog.Logger, stderr io.Writer) {
 	var fatal *xlog.RestoreFatalError
 	if errors.As(err, &fatal) {
 		msg, detail = fatal.Msg, fatal.Detail
+	}
+	var recovery *xlog.RecoveryFatalError
+	if errors.As(err, &recovery) {
+		msg, detail = recovery.Msg, recovery.Detail
+		if recovery.Hint != "" {
+			logger.Log(context.Background(), xlog.LogLevelFatal, msg, "hint", recovery.Hint)
+			fmt.Fprintf(stderr, "goopg start: FATAL:  %s\nHINT:  %s\n", msg, recovery.Hint)
+			return
+		}
 	}
 	if detail != "" {
 		logger.Log(context.Background(), xlog.LogLevelFatal, msg, "detail", detail)
