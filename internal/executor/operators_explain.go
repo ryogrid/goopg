@@ -3195,7 +3195,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// (M0146-0005bg: TPC-DS Q38/Q87).
 		if len(p.MergeKeys) > 0 && p.Op != parser.SetOpIntersect && p.Op != parser.SetOpExcept {
 			full, ok := appendRelMergeKeyParts(p, reg, qualify)
-			if branches := setOpAppendBranches(p, nil); !ok && len(branches) > 0 {
+			branches := setOpAppendBranches(p, nil)
+			if of := branchKeysOf(p, branches); of != nil {
+				full, _ = sortKeyParts(of, p.MergeKeys, reg, qualify)
+				ok = true
+			}
+			if !ok && len(branches) > 0 {
 				keyNode, keys := branches[0], p.MergeKeys
 				if s, ok := keyNode.(*optimizer.Sort); ok && len(s.Keys) == len(keys) {
 					keyNode, keys = s.Child, s.Keys
@@ -10252,6 +10257,19 @@ func setOpCommandName(p *optimizer.SetOp) string {
 		cmd += " All"
 	}
 	return cmd
+}
+
+// branchKeysOf is SetOp.KeysOf of p, or of its first branch.
+func branchKeysOf(p *optimizer.SetOp, branches []optimizer.Node) optimizer.Node {
+	if p.KeysOf != nil || len(branches) == 0 {
+		return p.KeysOf
+	}
+	if pr, ok := branches[0].(*optimizer.Project); ok {
+		if so, ok := pr.Child.(*optimizer.SetOp); ok {
+			return so.KeysOf
+		}
+	}
+	return nil
 }
 
 // setOpAppendBranches flattens a left-deep chain of UNION ALL SetOps

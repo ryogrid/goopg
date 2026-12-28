@@ -471,6 +471,7 @@ func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, number
 	if !unionAllAppendLink(so) || len(unionAllMembers(so)) == 0 {
 		return nil, nil, nil
 	}
+	partitions := isInheritanceAppendRel(so) || len(so.PartitionwiseParents) == 1
 	var walk func(so *SetOp)
 	side := func(n Node, number int, pulledUp bool) {
 		if l, ok := n.(*SetOp); ok {
@@ -479,7 +480,7 @@ func appendMemberList(so *SetOp, pulled func(Node) Node) (members []Node, number
 		}
 		inner, over := memberAppendRel(n)
 		if inner == nil || number != 0 || !pulledUp {
-			if pulledUp && number == 0 {
+			if (pulledUp || partitions) && number == 0 {
 				n = pulled(n)
 			}
 			members, numbers, prunes = append(members, n), append(numbers, number), append(prunes, nil)

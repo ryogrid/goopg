@@ -4248,6 +4248,9 @@ type SetOp struct {
 	// Append apprelids, the parent RTEs EXPLAIN names before the children
 	// and deparses the Append's columns with (M0148-0001c3a9).
 	PartitionwiseParents []*SetOp
+	// KeysOf is the branch of a UNION that this Merge Append reads in order, as it
+	// was planned without an order: EXPLAIN shows the keys as its columns.
+	KeysOf Node
 	// Op is the set-operation kind (UNION / INTERSECT / EXCEPT).
 	// The zero value (parser.SetOpUnion) keeps the implicit
 	// partition/inheritance UNION ALL construction sites working
