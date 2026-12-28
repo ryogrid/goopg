@@ -5918,6 +5918,12 @@ func (c *InMemory) PartitionChildren(parentOID uint32, dbOid ...uint32) []*Table
 	return ts
 }
 
+// PartitionChildrenToRead is PartitionChildren for a caller that changes none of
+// them: no statement has to keep a copy of each for its undo.
+func (c *InMemory) PartitionChildrenToRead(parentOID uint32, dbOid ...uint32) []*Table {
+	return c.partitionChildrenUntracked(parentOID, dbOid...)
+}
+
 func (c *InMemory) partitionChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

@@ -111,7 +111,7 @@ func (l *ddlLocks) defaultPartition(parent *catalog.Table) {
 	if parent == nil {
 		return
 	}
-	for _, part := range l.im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
+	for _, part := range l.im.PartitionChildrenToRead(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 		if isDefaultPartition(part) {
 			l.add(part, lmgr.AccessExclusiveLock)
 		}
@@ -142,7 +142,7 @@ func (l *ddlLocks) drop(t *catalog.Table, cascade bool) {
 		for i := range t.ForeignKeys { // its triggers on the referenced table
 			l.add(l.im.ReferencedTable(&t.ForeignKeys[i], l.dbOid), lmgr.AccessExclusiveLock)
 		}
-		for _, part := range l.im.PartitionChildren(t.OID, catalog.NamespaceDBOid(t.DBOid)) {
+		for _, part := range l.im.PartitionChildrenToRead(t.OID, catalog.NamespaceDBOid(t.DBOid)) {
 			visit(part)
 		}
 		if parent != nil && !seen[parent.OID] {
