@@ -25651,6 +25651,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if oldCatalogType.Name == newCatalogType.Name && oldCatalogType.IsArray == newCatalogType.IsArray && act.UsingExpr == nil &&
 		tbl.Columns[colIdx].DeclaredTypeName == newDeclaredType &&
 		tbl.Columns[colIdx].Collation == act.Column.Collation &&
+		tbl.Columns[colIdx].Storage == "" && tbl.Columns[colIdx].Compression == "" &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}

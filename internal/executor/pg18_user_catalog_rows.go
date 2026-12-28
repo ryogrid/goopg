@@ -812,6 +812,15 @@ func storageNameToAttCode(name string) byte {
 	}
 }
 
+// SetColumnStorage gives a column read from pg_attribute its attstorage, if that is
+// not the default of the type, and its attcompression.
+func SetColumnStorage(cat catalog.Catalog, col *catalog.Column, attstorage, attcompression byte) {
+	if attstorage != columnTypeStorageCode(cat, *col) {
+		col.Storage = map[byte]string{'p': "plain", 'm': "main", 'e': "external", 'x': "extended"}[attstorage]
+	}
+	col.Compression = map[byte]string{'p': "pglz", 'l': "lz4"}[attcompression]
+}
+
 // compressionNameToAttCode maps a column's per-column compression-method name (as
 // recorded by `COMPRESSION <method>` / `ALTER COLUMN ... SET COMPRESSION`:
 // "pglz"/"lz4") to the single-char pg_attribute.attcompression code PG uses

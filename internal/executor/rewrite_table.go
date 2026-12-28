@@ -536,6 +536,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 	} else {
 		newCols[col].Type, newCols[col].DeclaredTypeName, newCols[col].Collation = c.newType, c.declared, c.collation
 		newCols[col].NoDims = false
+		newCols[col].Storage, newCols[col].Compression = "", "" // those of the new type
 	}
 	if err := o.checkIndexExprsOver(tbl, newCols); err != nil {
 		return err

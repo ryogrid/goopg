@@ -3811,6 +3811,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				Options:          optionsFromLiteral(ar.Options),
 				FDWOptions:       optionsFromLiteral(ar.FDWOptions),
 			}
+			executor.SetColumnStorage(cat, &cols[i], ar.AttStorage, ar.AttCompress)
 			if ar.MissingVal != "" {
 				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
 					cols[i].MissingValue = mv
