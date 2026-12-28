@@ -13,7 +13,11 @@ import (
 func TestDescribeReadsNewBoundOnly(t *testing.T) {
 	key, bound := ResolveKey, ReadBound
 	defer func() { ResolveKey, ReadBound = key, bound }()
-	ResolveKey = func(_ *catalog.InMemory, _ *catalog.Table, _ bool) (*Key, error) { return &Key{Strategy: List, Cols: []KeyCol{intCol()}}, nil }
+	ResolveKey = func(_ *catalog.InMemory, _ *catalog.Table, _ bool) (*Key, error) { 
+		c := intCol()
+		c.Type = catalog.Type{Name: "int4"}
+		return &Key{Strategy: List, Cols: []KeyCol{c}}, nil
+	}
 	reads := 0
 	ReadBound = func(_ Env, _ *catalog.InMemory, _ *catalog.Table, _ *Key, b *catalog.PartitionBound) (*Bound, error) {
 		reads++
@@ -44,5 +48,13 @@ func TestDescribeReadsNewBoundOnly(t *testing.T) {
 	}
 	if reads != 20 {
 		t.Errorf("%d bounds read for 20 partitions", reads)
+	}
+	// The key has the base type of a domain, a new name of the column's type counts.
+	for i := range 3 {
+		p.Columns[0].Type.Name = "dom"
+		table(fmt.Sprint("other", i))
+		if _, err := Describe(nil, cat, p); err != nil || reads != 40 {
+			t.Errorf("%d bounds read, want 40 (%v)", reads, err)
+		}
 	}
 }
