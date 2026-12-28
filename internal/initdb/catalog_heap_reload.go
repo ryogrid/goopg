@@ -3371,8 +3371,8 @@ func reloadUserAggregatesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 			if r.KindChar != "a" || r.Aggregate == nil {
 				return nil, false, errSkipBuiltinRow
 			}
-			// The stored name is that at the time the row was written.
-			if schema := cat.SchemaNameForOID(uint32(decoded[2].Int), heapDBOid); schema != "" {
+			// The stored name is that at the time the row was written; pg_temp is for noteTempLeftover.
+			if schema := cat.SchemaNameForOID(uint32(decoded[2].Int), heapDBOid); schema != "" && !catalog.IsTempSchemaName(r.Schema) {
 				r.Schema = schema
 			}
 			return aggRow{r: r, tid: tid}, false, nil
