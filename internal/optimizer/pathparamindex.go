@@ -410,8 +410,9 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	probed := boundPrefixClauses(bound, clauses)
 	fullyBound := len(equalityClauses(clauses)) == len(idx.Columns)
 	sel := parameterizedIndexSelectivity(tbl, idx, probed, relTuples, fullyBound)
+	localSel, descents := localClauseSelectivity(cat, tbl, idx, clauses, rel.baseLeaf)
 	if !idx.Unique || !fullyBound {
-		sel = clampSelectivity(sel * localClauseSelectivity(clauses, rel.baseLeaf))
+		sel = clampSelectivity(sel * localSel)
 	}
 	rows := clampRowEst(parameterizedBaserelRows(rel, idx, parameterizedIndexSelectivity(tbl, idx, bound, relTuples, fullyBound), fullyBound) *
 		s.movableNonEquiJoinSelectivity(rel, req))
@@ -469,7 +470,8 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		totalTablePages: totalPages,
 		loopCount:       s.loopCountForKeys(rel, req, paramOuterKeys(bound)),
 		numQualOps:    max(0, s.paramQualOps(rel, req, clauses)-indexClausesEvalOps(clauses)),
-		numIndexQuals: float64(len(clauses)),
+		numIndexQuals: indexQualCount(clauses),
+		numSAScans:    descents,
 	})
 	// take2 P4-01 Slice 1: the scan Target, computed from NeededCols at
 	// path-creation time. Assert-only — never applied, never costed.

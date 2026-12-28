@@ -26,6 +26,7 @@ import (
 // Bind parameters go through the input function of their type (bindDatums) into
 // executor.Context.Params.
 func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, portal *portalState, limit int32, procNum int32, dbName string, connTx *connTxState) (result *extendedQueryResult, _ *extendedQueryError) {
+	inPipeline := connTx != nil && connTx.pipeline != nil
 	query, plans, params := portal.Statement.Query, &portal.Statement.Plans, portal.Params
 	resumed := portal.cur != nil // the statement was planned and started before
 	// DROP DATABASE has real parser grammar (a generic no-op DDL absorption,
@@ -33,7 +34,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
 	// identical pre-parse check (dispatch.go) for the full explanation.
 	if kind, _ := classifyDatabaseDDL(query); kind == databaseDDLDrop {
-		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sess); handled {
+		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: sess.InTransactionBlock(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sess); handled {
 			return res, qerr
 		}
 	}
@@ -84,7 +85,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			// parser grammar (same string-prefix wire-dispatch bypass the
 			// simple-query path uses in dispatchSimpleQueryViaExecutor) — try
 			// that bypass here too before surfacing a syntax error. M0119-0004.
-			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sess); handled {
+			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: sess.InTransactionBlock(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sess); handled {
 				return res, qerr
 			}
 			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.DBName, connTx.actingRole(), connTx.SessionUser); handled {
@@ -126,13 +127,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// (dispatch.go:2671); the extended path must too, or they fail at
 		// planner.go:289 "unsupported statement type %T". M0132-S12.
 		if tag, handled := s.notifyStmtTag(stmt, connTx); handled {
-			// NOTIFY buffers into connTx and publishes at the transaction's commit.
-			// Out of block this Execute IS the whole transaction, so publish now;
-			// in block the block's COMMIT publishes (applyTransactionVerb →
-			// publishPendingNotify).
-			if connTx == nil || !connTx.InExplicit() {
-				s.publishPendingNotify(connTx)
-			}
+			// NOTIFY buffers into connTx and publishes at the transaction's commit,
+			// outside of a block at Sync. LISTEN/UNLISTEN are immediate regardless.
 			return &extendedQueryResult{CommandTag: tag}, nil
 		}
 	} else {
@@ -154,8 +150,11 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// committing one of its own. Mirrors dispatch.go's identical branch.
 	inBlock := connTx != nil && connTx.InExplicit()
 	own := &ownXact{s: s, connTx: connTx, sess: sess, slot: []int32{procNum}}
+	var prior *executor.Context // of the statement before in the pipeline
 	if inBlock {
 		own.tx = connTx.Tx()
+	} else if inPipeline {
+		own, prior = connTx.takePipeline()
 	} else {
 		// Out of block: this Execute owns its transaction, which lives on the
 		// connection's OWN ProcArray slot — exactly as the simple path does
@@ -181,7 +180,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// transaction outlives the Execute and is finalised by its COMMIT /
 		// ROLLBACK (or by connection teardown).
 		if own.open {
-			own.abortUnlessReported()
+			if result == nil {
+				own.abortUnlessReported()
+			}
 			return
 		}
 		sess.EndImplicitTransaction(true)
@@ -408,6 +409,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// what fires. M0132-S10.
 		ectx.Session = executor.NewImplicitSession()
 	}
+	if prior != nil {
+		own.join(ectx, prior)
+	}
 	ectx.CommandCounterIncrement()
 	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	// Seed the statement session's ON COMMIT {DELETE ROWS|DROP} registrations
@@ -509,6 +513,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			ectx.NoteStatementFailed()
 			return nil, newExtendedQueryError(err)
 		}
+		if _, err := own.endExecute(); err != nil {
+			return nil, newExtendedQueryError(err)
+		}
 		s.writeBackConnTxState(ectx, connTx)
 		return res, nil
 	}
@@ -522,7 +529,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		sendQueued()
 		stmtCancel()
 		ectx.Ctx = commitCtx
-		if err := own.commit(); err != nil {
+		if _, err := own.endExecute(); err != nil {
 			return nil, newExtendedQueryError(err)
 		}
 		s.writeBackConnTxState(ectx, connTx)
@@ -547,11 +554,13 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			if out.Err != nil {
 				return nil, extendedQueryErrorFromVerb(out.Err)
 			}
-			// Still open after a COMMIT or ROLLBACK outside a block.
-			if err := own.commit(); err != nil {
+			if err := own.endOutsideBlock(txNode.Verb); err != nil {
 				return nil, newExtendedQueryError(err)
 			}
-			return &extendedQueryResult{CommandTag: out.Tag, WarnFields: verbWarnFields(out)}, nil
+			if own.releaseLocks != nil {
+				own.releaseLocks() // BEGIN has taken the transaction
+			}
+			return &extendedQueryResult{CommandTag: out.Tag, WarnFields: verbWarnFields(out), ended: true}, nil
 		}
 		// Handled == false: SAVEPOINT / RELEASE / ROLLBACK TO are not owned by
 		// the state machine; they fall through to the executor exactly as they
@@ -600,7 +609,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if err != nil {
 		return nil, newPlannerExtendedQueryError(err)
 	}
-	if limit > 0 && inBlock && onlyReads(node) {
+	if limit > 0 && connTx != nil && onlyReads(node) {
 		err := openPortal(ectx, connTx, portal, node)
 		var res *extendedQueryResult
 		if err == nil {
@@ -608,6 +617,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 		if err != nil {
 			ectx.NoteStatementFailed()
+			return nil, newExtendedQueryError(err)
+		}
+		if _, err := own.endExecute(); err != nil {
 			return nil, newExtendedQueryError(err)
 		}
 		s.writeBackConnTxState(ectx, connTx)
@@ -651,8 +663,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 
-	// Outside of a transaction block the transaction ends with this Execute, so
-	// rows beyond limit are read now.
+	// The rows of a statement that cannot stay open are read now.
 	rows := newResultRows(ectx, w, schema, limit > 0 || changesRows(node))
 	defer func() {
 		if result == nil {
@@ -705,12 +716,11 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if err := own.endStatement(); err != nil {
 		return nil, newExtendedQueryError(err)
 	}
-	// M0132-S3: only an Execute that began its own transaction commits one.
-	// In a block the work stays uncommitted until the client's COMMIT, and the
-	// transaction-scoped advisory locks stay held for the block.
 	stmtCancel()
 	ectx.Ctx = commitCtx
-	if err := own.commit(); err != nil {
+	_, isDDL := node.(*optimizer.DDL)
+	own.ddl = own.ddl || isDDL
+	if res.ended, err = own.endExecute(); err != nil {
 		return nil, newExtendedQueryError(err)
 	}
 	s.writeBackConnTxState(ectx, connTx)
@@ -723,7 +733,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		res.CommandTag = "OK"
 	}
 	// DDL invalidates the cross-session plan cache. M0098-0005.
-	if _, isDDL := node.(*optimizer.DDL); isDDL && s.pc != nil {
+	if isDDL && s.pc != nil {
 		s.pc.Invalidate()
 	}
 	return res, nil
@@ -763,7 +773,7 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 			}
 			return nil, &extendedQueryError{Code: databaseDDLErrorSQLState(herr), Message: herr.Error(), Hint: hint, Detail: detail}, true
 		}
-		return &extendedQueryResult{CommandTag: databaseDDLCommandTag(query), Notice: notice}, nil, true
+		return &extendedQueryResult{CommandTag: databaseDDLCommandTag(query), Notice: notice, ended: true}, nil, true
 	}
 	return nil, nil, false
 }

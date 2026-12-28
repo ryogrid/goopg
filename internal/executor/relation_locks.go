@@ -12,6 +12,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -141,6 +142,16 @@ func UnregisterLockBackendPID(b lmgr.BackendID) {
 	lockBackendPIDMu.Unlock()
 }
 
+// tableLockDeadlock is the error of a deadlock among the locks of tableLockMgr.
+func tableLockDeadlock(err error) *ExecError {
+	return deadlockError(err, lookupLockBackendPID, func(t lmgr.LockTag) string {
+		if t.Block != 0 || t.Offset != 0 {
+			return fmt.Sprintf("tuple (%d,%d) of relation %d of database %d", t.Block, t.Offset, t.Rel, t.DB)
+		}
+		return fmt.Sprintf("relation %d of database %d", t.Rel, t.DB)
+	})
+}
+
 func lookupLockBackendPID(b lmgr.BackendID) string {
 	lockBackendPIDMu.RLock()
 	pid := lockBackendPID[b]
@@ -174,11 +185,6 @@ func tableLockMgrPgLockRows() [][]string {
 			continue // tuple-level lock; not a relation lock
 		}
 		pid := lookupLockBackendPID(h.Backend)
-		if pid == "" {
-			// Emit "0" like the display-only registry: pg_stat_activity
-			// has no pid-0 row, so the pg_locks view's join drops it.
-			pid = "0"
-		}
 		granted, fastpath := "f", "f"
 		if h.Granted {
 			granted = "t"
@@ -193,7 +199,7 @@ func tableLockMgrPgLockRows() [][]string {
 			"", "", "", "",               // page, tuple, virtualxid, transactionid
 			"", "", "",                   // classid, objid, objsubid
 			"",                           // virtualtransaction
-			pid,                          // pid
+			pid,                          // pid, NULL for a prepared transaction
 			h.Mode.String(),              // mode
 			granted,                      // granted
 			fastpath,                     // fastpath
@@ -267,8 +273,8 @@ func LockSharedCatalogForDDL(ctx context.Context, backend lmgr.BackendID, relOID
 		if ee := lockWaitCancelError(aerr); ee != nil {
 			return nil, ee
 		}
-		if aerr == lmgr.ErrDeadlockDetected {
-			return nil, &ExecError{Code: "40P01", Message: "deadlock detected"}
+		if errors.Is(aerr, lmgr.ErrDeadlockDetected) {
+			return nil, tableLockDeadlock(aerr)
 		}
 		return nil, &ExecError{Code: "XX000", Message: aerr.Error()}
 	}

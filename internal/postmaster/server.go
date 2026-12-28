@@ -2349,7 +2349,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		}
 	}
 	connTx.Modules = executor.NewSessionModules(info)
-	s.installXactHooks(w, connTx)
+	s.installXactHooks(w, sess, connTx)
 	// Runs after the deferred rollback of an open transaction below, which the
 	// modules take part in.
 	defer connTx.Modules.Close()
@@ -2632,9 +2632,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			var err error
 			if em := portalError(extended.dropPortal(""), ""); em != nil {
 				failExplicitBlock(connTx)
+				sess.SetPipelining(false)
 				if err = s.writeExtendedMessageError(w, em); err == nil {
 					err = cmp.Or(w.ReadyForQueryAfterError(), errQueryErrorSent)
 				}
+			} else if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				err = errQueryErrorSent
 			} else {
 				nextCopyIn, err = s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			}
@@ -2693,6 +2696,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// libpq PQfn, used by the lo_* client API). See fastpath.go.
 			queryCtx, queryCancel := context.WithCancel(ctx)
 			entry.setQueryCancel(queryCancel)
+			if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				entry.clearQueryCancel()
+				queryCancel()
+				break
+			}
 			ferr := s.handleFunctionCall(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			entry.clearQueryCancel()
 			queryCancel()
@@ -2801,8 +2809,18 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			extended.syncRequired = false
 			// finish_xact_command at Sync ends the pipeline's implicit block.
 			// M0095-0004i5a.
+			syncCtx, syncCancel := context.WithCancel(ctx)
+			entry.setQueryCancel(syncCancel)
+			em := s.endPipeline(syncCtx, w, sess, connTx)
+			entry.clearQueryCancel()
+			syncCancel()
 			sess.SetPipelining(false)
 			extended.endPortals()
+			if em != nil {
+				if err := s.writeExtendedMessageError(w, em); err != nil {
+					return
+				}
+			}
 			// Deliver queued LISTEN/NOTIFY notifications at this command
 			// boundary, before ReadyForQuery — mirroring the simple path's
 			// deliverNotifications before its ReadyForQuery (dispatch.go:1113).

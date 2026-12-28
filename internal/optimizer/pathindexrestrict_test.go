@@ -409,23 +409,32 @@ func TestMatchBitmapIndexQualsIsGapless(t *testing.T) {
 	}
 }
 
-// SAOP + range: `a IN (7, 8) AND b > 90` on (a, b) plans one IndexScan with
-// SAOPKeys on a and the bound on b (PG `Index Cond: ((a = ANY (...)) AND
-// (b > 90))`). Since M0148-0001c3a4 (c) the bound is an exact index qual,
-// so no Filter remains, as in PG.
+// SAOP + range: `a IN (7, 8) AND b > 90` on (a, b) has SAOPKeys on a and the bound on b
+// (PG `Index Cond: ((a = ANY (...)) AND (b > 90))`), in a bitmap scan too, which is the
+// cheaper one as in PG.
 func TestRestrictionSAOPPlusRangeOnJointreePipeline(t *testing.T) {
-
 	c := prTestCatalog(t, []string{"a", "b"}, true)
 	node, err := Plan(parseOne(t, "SELECT c FROM pr WHERE a IN (7, 8) AND b > 90"), c)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	scan := findIndexScan(node)
-	if scan == nil || len(scan.SAOPKeys) != 2 || scan.LowKey == nil || scan.LowOp != parser.OpGt || scan.HighKey != nil {
-		t.Fatalf("want SAOPKeys=[7 8] + LowKey > 90, got %+v", scan)
+	var heap *BitmapHeapScan
+	for n := node; n != nil && heap == nil; {
+		heap, _ = n.(*BitmapHeapScan)
+		kids, _ := planChildNodes(n)
+		if n = nil; len(kids) > 0 {
+			n = kids[0]
+		}
 	}
-	if f := findFilterOver(node, scan); f != nil {
-		t.Fatalf("both quals are index quals; want no Filter, got %v", f.Predicate)
+	if heap == nil {
+		t.Fatalf("want a BitmapHeapScan, got %T", node)
+	}
+	scan, ok := heap.Outer.(*BitmapIndexScan)
+	if !ok || len(scan.SAOPKeys) != 2 || scan.LowKey == nil || scan.LowOp != parser.OpGt || scan.HighKey != nil {
+		t.Fatalf("want SAOPKeys=[7 8] + LowKey > 90, got %+v", heap.Outer)
+	}
+	if heap.Cond != nil {
+		t.Fatalf("both quals are index quals; want no Filter, got %v", heap.Cond)
 	}
 }
 

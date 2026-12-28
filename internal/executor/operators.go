@@ -1530,7 +1530,7 @@ func (o *sortOp) sortKeyValsTID(row Row, c sortCTID) ([]Datum, error) {
 //
 // Callers are the side-channel's consumers, each before opening its child:
 // lockRowsOp (unconditional — ORDER BY ... FOR UPDATE reads the channel via
-// drainAndStamp's ms.hasCTID fallback) and the operators that evaluate
+// nextLocked's ms.hasCTID fallback) and the operators that evaluate
 // *optimizer.CTIDExpr against child slots (project/filter/aggregate, gated
 // on exprTreeUsesCTID).
 func markSortWantCTIDs(op Operator) {

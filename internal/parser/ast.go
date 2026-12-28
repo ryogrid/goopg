@@ -55,7 +55,9 @@ type BeginStmt struct {
 	// transaction it requests the GetSafeSnapshot deferral (predicate.c): the
 	// transaction waits for a safe snapshot instead of risking a 40001 abort.
 	// M0118-0001 (read-only-anomaly-3).
-	Deferrable bool
+	Deferrable    bool
+	NotDeferrable bool // NOT DEFERRABLE, against default_transaction_deferrable
+	Start         bool // START TRANSACTION, which has a command tag of its own
 }
 
 func (s *BeginStmt) Pos() int  { return s.pos }
@@ -66,6 +68,9 @@ type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
 	Local          bool
+	// Session is SET SESSION CHARACTERISTICS AS TRANSACTION, which sets the
+	// defaults of the transactions to come.
+	Session bool
 	// ReadOnly / ReadWrite: READ ONLY or READ WRITE was given (the later one
 	// wins); neither when the statement names no access mode. M0149-0009a.
 	ReadOnly  bool
@@ -4458,7 +4463,8 @@ type FunctionConfigOp struct {
 	Value    string // comma-joined flattened value(s), SET only
 	// Args is the typed SET value list; the executor flattens it with the
 	// variable's flags (ExtractSetVariableArgs) before storing proconfig.
-	Args []misc.SetArg
+	Args        []misc.SetArg
+	FromCurrent bool // SET name FROM CURRENT: the executor puts in the value
 }
 
 // AlterFunctionStmt — `ALTER FUNCTION name([argtypes]) attribute ...`

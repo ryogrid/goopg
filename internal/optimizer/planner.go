@@ -755,7 +755,8 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		return &DDL{pos: stmt.Pos(), Stmt: stmt}, nil
 
 	case *parser.BeginStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable,
+			NotDeferrable: s.NotDeferrable, Start: s.Start}, nil
 	case *parser.CommitStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxCommit, Chain: s.Chain}, nil
 	case *parser.RollbackStmt:
@@ -3889,13 +3890,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 // `Limit(LockRows(Project(child)))`, so the row lock claims rows in the LIMIT's
 // order and stops after LIMIT (+OFFSET) rows (PG plans `Limit → LockRows →
 // Sort`): a row that is skipped, or that a concurrent update removed from the
-// result, does not count. The
-// LIMIT/OFFSET expressions are duplicated onto the LockRows (LimitCount /
-// OffsetCount) so the executor can cap its drain. Returns the new top node, or
+// result, does not count. Returns the new top node, or
 // nil when no lift applies (caller falls back to the default LockRows wrap):
 //   - the top node is not a Project directly wrapping a Limit, or
-//   - the Limit uses WITH TIES (its emission count is data-dependent and can
-//     exceed LIMIT, which the fixed drain cap cannot model).
+//   - the Limit uses WITH TIES (it compares the sort keys, which the Project
+//     may have dropped).
 func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) Node {
 	proj, ok := out.(*Project)
 	if !ok {
@@ -3913,8 +3912,6 @@ func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) N
 		pos:         pos,
 		Child:       out,
 		Locks:       locks,
-		LimitCount:  lim.Limit,
-		OffsetCount: lim.Offset,
 		NumCtidCols: numCtid,
 	}
 	lim.Child = lock
@@ -4497,9 +4494,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) bool {
 			// M0146-0010: transparent — no exprs of its own to rebase.
 			return walk(v.Child)
 		case *LockRows:
-			cm := walk(v.Child)
-			rebaseExprRefsSeen(v.LimitCount, cm, seen)
-			rebaseExprRefsSeen(v.OffsetCount, cm, seen)
+			walk(v.Child)
 			return identityRemap(oldLen)
 		case *Result:
 			var cm []int
@@ -4952,7 +4947,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 		for _, e := range in.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range in.SAOPKeys {
+		for _, e := range SAOPProbeExprs(in.SAOPKeys, in.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		// M0145-0029 slice 2b: a range probe's equality prefix.
@@ -4966,7 +4961,7 @@ func rebaseNLIProbeKeys(inner Node, outerMap []int, seen *rebased) {
 		for _, e := range in.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range in.SAOPKeys {
+		for _, e := range SAOPProbeExprs(in.SAOPKeys, in.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		rebaseExprRefsSeen(in.LowKey, outerMap, seen)
@@ -4985,7 +4980,7 @@ func rebaseBitmapProbeKeys(n Node, outerMap []int, seen *rebased) {
 		for _, e := range b.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
-		for _, e := range b.SAOPKeys {
+		for _, e := range SAOPProbeExprs(b.SAOPKeys, b.SAOPTail) {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
 		rebaseExprRefsSeen(b.LowKey, outerMap, seen)
@@ -12768,6 +12763,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if cmp, ok := oneElementInAsComparison(x); ok {
 			return resolveExprAfterWindow(cmp, win)
 		}
+		if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
+			return nil, err
+		} else if ok {
+			return resolveExprAfterWindow(tree, win)
+		}
 		op, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
 			return nil, err
@@ -12928,6 +12928,11 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	}
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExprAfterAggregate(cmp, agg)
+	}
+	if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
+		return nil, err
+	} else if ok {
+		return resolveExprAfterAggregate(tree, agg)
 	}
 	op, err := resolveExprAfterAggregate(x.Operand, agg)
 	if err != nil {
@@ -19534,6 +19539,11 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 	}
 	if cmp, ok := oneElementInAsComparison(x); ok {
 		return resolveExpr(cmp, ctx)
+	}
+	if tree, ok, err := inListWithColumns(x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
+		return nil, err
+	} else if ok {
+		return resolveExpr(tree, ctx)
 	}
 	// Row constructor IN (VALUES ...): expand to OR(AND(a=v1,b=v1b), ...) at plan time.
 	// M0097-0020.

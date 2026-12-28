@@ -407,6 +407,7 @@ func createIndexScanPlan(p *Path) Node {
 		var ioSAOP []Expr
 		ioSAOPOp := parser.OpUnknown
 		var ioColQuals []SAOPColQual
+		var ioTail []SAOPTailKey
 		loopClauses := p.IndexClauses
 		var ioTrailing *TrailingSAOP
 		if at, ok := clausesTrailingSAOP(p.IndexClauses); ok {
@@ -422,47 +423,16 @@ func createIndexScanPlan(p *Path) Node {
 			ioTrailing = &TrailingSAOP{Elems: append([]Expr(nil), c.saop...), ColQuals: trailingClauseColQuals(c, ioDrop)}
 			loopClauses = p.IndexClauses[:at]
 		} else if at >= 0 {
-			// M0148-0001c3a4 (i): an equality prefix ahead of the array
-			// lowers onto Keys (the bitmap SAOP carrier's shape).
-			for i, r := range p.IndexClauses[:at] {
-				if r.indexCol != i || r.key == nil || r.op == parser.OpLt || r.op == parser.OpLe || r.op == parser.OpGt || r.op == parser.OpGe || len(r.saop) > 0 || r.nullTest != IndexNullTestNone || r.local == nil {
-					panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s: clause %d is not an equality-prefix clause", p.IndexInfo.Name, i))
-				}
-				ioKeys = append(ioKeys, r.key)
-				ioDrop[r.local] = true
+			// The equalities before the array are in Keys.
+			if p.IndexSkipPrefix != 0 {
+				panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s skips columns", p.IndexInfo.Name))
 			}
-			c0 := p.IndexClauses[at]
-			if c0.indexCol != at || c0.local == nil || p.RequiredOuter != 0 || p.IndexSkipPrefix != 0 {
-				panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s must be one array behind its equality prefix on an unparameterised scan", p.IndexInfo.Name))
+			probe, problem := lowerSAOPClauses(p.IndexClauses, at, ioDrop)
+			if problem != "" {
+				panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s: %s", p.IndexInfo.Name, problem))
 			}
-			ioSAOP, ioSAOPOp = c0.saop, c0.saopOp
-			ioDrop[c0.local] = true
-			ioColQuals = lowerSAOPColQuals(c0, ioDrop)
-			for i, r := range p.IndexClauses[at+1:] {
-				if r.indexCol != at+1 || r.key == nil || len(r.saop) > 0 || r.nullTest != IndexNullTestNone {
-					panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s: clause %d is not a bound on the column after the array", p.IndexInfo.Name, at+1+i))
-				}
-				if r.redundantBound {
-					continue // implied by the tighter bound; its conjunct stays a Filter
-				}
-				switch r.op {
-				case parser.OpGt, parser.OpGe:
-					if ioLow != nil {
-						panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s carries two lower bounds", p.IndexInfo.Name))
-					}
-					ioLow, ioLowOp = r.key, r.op
-				case parser.OpLt, parser.OpLe:
-					if ioHigh != nil {
-						panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s carries two upper bounds", p.IndexInfo.Name))
-					}
-					ioHigh, ioHighOp = r.key, r.op
-				default:
-					panic(fmt.Sprintf("createPlan: index-only SAOP PathIndexScan on %s: clause %d is not a range bound", p.IndexInfo.Name, at+1+i))
-				}
-				if r.local != nil {
-					ioDrop[r.local] = true
-				}
-			}
+			ioKeys, ioSAOP, ioSAOPOp, ioColQuals, ioTail = probe.prefix, probe.keys, probe.op, probe.colQuals, probe.tail
+			ioLow, ioLowOp, ioHigh, ioHighOp = probe.low, probe.lowOp, probe.high, probe.highOp
 			loopClauses = nil
 		}
 		// An equality prefix goes to Keys, and the bounds and NullTests are on the
@@ -607,7 +577,7 @@ func createIndexScanPlan(p *Path) Node {
 		// prefix (operators_indexonly.go lookupKeys).
 		switch {
 		case ioSAOP != nil:
-			ios.SAOPKeys = append([]Expr(nil), ioSAOP...)
+			ios.SAOPKeys, ios.SAOPTail = ioSAOP, ioTail
 			ios.SAOPOp, ios.SAOPColQuals = ioSAOPOp, ioColQuals
 			if len(ioKeys) > 0 {
 				ios.Keys = ioKeys
@@ -964,61 +934,14 @@ func createRangeIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) 
 // (restrictionLeadingSAOP) onto IndexScan.SAOPKeys — exclusive of every other
 // probe shape, as the executor requires.
 func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) Node {
-	// M0148-0001c3a4 (b): an equality prefix may come first; the array then
-	// binds Columns[len(prefix)] and the bounds the column after it.
-	np := 0
-	for np < len(p.IndexClauses) && len(p.IndexClauses[np].saop) == 0 {
-		np++
-	}
-	if np >= len(p.IndexClauses) {
-		panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s carries no ScalarArrayOp clause", p.IndexInfo.Name))
-	}
-	c := p.IndexClauses[np]
-	if p.IndexOnly || p.RequiredOuter != 0 || c.indexCol != np || c.key != nil || c.op != parser.OpUnknown {
-		panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s must be an equality prefix and one ScalarArrayOp clause on a plain unparameterised scan", p.IndexInfo.Name))
+	at := indexClausesSAOPAt(p.IndexClauses)
+	if at < 0 || p.IndexOnly {
+		panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s must be a plain scan with an array", p.IndexInfo.Name))
 	}
 	drop := map[Expr]bool{}
-	var prefix []Expr
-	for i, e := range p.IndexClauses[:np] {
-		if e.indexCol != i || e.key == nil || e.op != parser.OpUnknown || e.nullTest != IndexNullTestNone || e.local == nil {
-			panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s: prefix clause %d is not a local equality on column %d", p.IndexInfo.Name, i, i))
-		}
-		prefix = append(prefix, e.key)
-		drop[e.local] = true
-	}
-	if c.local != nil {
-		drop[c.local] = true
-	}
-	colQuals := lowerSAOPColQuals(c, drop)
-	var low, high Expr
-	var lowOp, highOp parser.OpCode
-	for i, r := range p.IndexClauses[np+1:] {
-		// Bounds on the column after the array (restrictionRangeBehindPrefix):
-		// exact index quals since M0148-0001c3a4 (c), so a bound's own
-		// conjunct leaves the Filter.
-		if r.local != nil {
-			drop[r.local] = true
-		}
-		if r.indexCol != np+1 || r.key == nil || len(r.saop) > 0 {
-			panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s: clause %d is not a bound on the column after the array", p.IndexInfo.Name, np+1+i))
-		}
-		if r.redundantBound {
-			continue // implied by the tighter bound; its conjunct stays a Filter
-		}
-		switch r.op {
-		case parser.OpGt, parser.OpGe:
-			if low != nil {
-				panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s carries two lower bounds", p.IndexInfo.Name))
-			}
-			low, lowOp = r.key, r.op
-		case parser.OpLt, parser.OpLe:
-			if high != nil {
-				panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s carries two upper bounds", p.IndexInfo.Name))
-			}
-			high, highOp = r.key, r.op
-		default:
-			panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s: clause %d is not a range bound", p.IndexInfo.Name, np+1+i))
-		}
+	probe, problem := lowerSAOPClauses(p.IndexClauses, at, drop)
+	if problem != "" {
+		panic(fmt.Sprintf("createPlan: SAOP PathIndexScan on %s: %s", p.IndexInfo.Name, problem))
 	}
 	is := &IndexScan{
 		pos:                   id.pos,
@@ -1027,14 +950,15 @@ func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) N
 		RTID:                  id.rtid,
 		LockParentOID:         id.lockParentOID,
 		Index:                 p.IndexInfo,
-		SAOPKeys:              append([]Expr(nil), c.saop...),
-		SAOPOp:                c.saopOp,
-		SAOPColQuals:          colQuals,
-		RangePrefix:           prefix,
-		LowKey:                low,
-		LowOp:                 lowOp,
-		HighKey:               high,
-		HighOp:                highOp,
+		SAOPKeys:              probe.keys,
+		SAOPOp:                probe.op,
+		SAOPColQuals:          probe.colQuals,
+		SAOPTail:              probe.tail,
+		RangePrefix:           probe.prefix,
+		LowKey:                probe.low,
+		LowOp:                 probe.lowOp,
+		HighKey:               probe.high,
+		HighOp:                probe.highOp,
 		schema:                id.schema,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,

@@ -375,3 +375,15 @@ SET min_parallel_table_scan_size = 0
   ready T
   ROLLBACK
   ready I
+# START TRANSACTION has a tag of its own; a second BEGIN warns, and its modes count
+START TRANSACTION READ ONLY;
+  START TRANSACTION
+START TRANSACTION READ WRITE;
+  START TRANSACTION
+SHOW transaction_read_only;
+  = off
+  SHOW
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+  BEGIN
+ROLLBACK;
+  ROLLBACK

@@ -1,0 +1,24 @@
+create table mc (a int, b int, t text); insert into mc select i, i, repeat('x', 60) from generate_series(1, 10000) i;
+create index mc_a on mc(a); vacuum analyze mc;
+set max_parallel_workers_per_gather = 0;
+-- a constant: any path gives the row
+explain (costs off) select max(100) from mc;
+select max(100), min('x'::text), max(null::int) from mc;
+select max(100), min(a) from mc;
+explain (costs off) select min(5) from mc having min(5) > 4;
+select min(5) from mc having min(5) > 4;
+set enable_seqscan = off;
+explain (costs off) select max(100) from mc;
+reset enable_seqscan;
+select max(100) from mc tablesample bernoulli (100);
+explain (costs off) select max(100) from mc tablesample bernoulli (100);
+explain (costs off) select max(100) from mc where a < 5;
+select max(100) from mc where a < 5; select max(100) from mc where a < 0;
+create table me (a int primary key); select max(100) from me;
+explain (costs off) select max(100), min(a) from mc where b < 50;
+select max(100), min(a) from mc where b < 50;
+select max(100) from mc where a = (select max(b) from mc);
+select (select max(100) from mc where a = o.a) from (values (1), (0)) o(a);
+select max(100) from mc tablesample bernoulli (0);
+explain (costs off) select max(100) from mc where a = 7;
+drop table mc, me;

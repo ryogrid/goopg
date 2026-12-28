@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"crypto/md5"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
@@ -10113,7 +10112,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		// gate, ch.07 M13). Non-correlated sublinks cache regardless —
 		// upstream's InitPlan is evaluated once per statement even when
 		// volatile (see subplan.go).
-		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 		// Only param-lowered keys are scope-independent (Stage 10);
 		// everything else lives in the scoped store with the
 		// historical clear-on-depth-change guard.
@@ -10147,7 +10146,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			defer pop()
 			defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return nil, err
 			}
@@ -10173,7 +10172,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			return out, nil
 		}
-		op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+		op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 		if err != nil {
 			return nil, err
 		}
@@ -10332,10 +10331,8 @@ func existsWithScope(x *optimizer.ExistsExpr, slot SlotView, ctx *Context, lower
 func existsImpl(x *optimizer.ExistsExpr, ctx *Context) (Datum, error) {
 	// Stage 9 (D4.2): the inner plan is built once per statement and
 	// re-run via its handle; only the legacy path (kill switch off)
-	// re-instantiates per call. The lockRowsOp maxDrain=1 EXISTS
-	// optimisation (M0100-0005) is applied at handle build inside
-	// acquireSubPlanOp.
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, true)
+	// re-instantiates per call.
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -10415,7 +10412,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum
 	// Correlated results may be served from the cache only when the
 	// inner plan is volatility/LockRows-free (Stage 9 gate, ch.07 M13);
 	// non-correlated results follow InitPlan semantics and always cache.
-	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 	// Stage 10: lowered keys are scope-independent; the rest keep the
 	// clear-on-depth-change guard (see Context field comment).
 	scoped := !lowered
@@ -10467,7 +10464,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// handle serves this, classified rescanReOpen (the retired
 		// CorrSubqOps registry had the same lifecycle; M0147-0036).
 		if planIsIndexScanBased(x.Plan) {
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -10480,7 +10477,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// statement, so it is a result cache — gated on cacheability
 		// (volatile projections must re-execute per row, ch.07 M13).
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
-			subPlanResultCacheable(ctx, x, x.Plan, false) {
+			subPlanResultCacheable(ctx, x, x.Plan) {
 			if ctx.CorrSubqHashMaps == nil {
 				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
@@ -10498,7 +10495,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 				// just uncached.
 				reserved, fits := ctx.corrSubqHashMapReserve(info.scan)
 				if !fits {
-					op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+					op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 					if err != nil {
 						return Datum{}, err
 					}
@@ -10542,7 +10539,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		}
 	}
 
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -17514,120 +17511,63 @@ func parseNumericOrZero(s string) *big.Int {
 	return m
 }
 
-// evalAdvisoryLock implements the blocking and non-blocking advisory-lock
-// acquisition variants.
-//
-//   - tryOnly=true : non-blocking (pg_try_advisory_*); returns true/false.
-//   - tryOnly=false: blocking (pg_advisory_lock, pg_advisory_xact_lock);
-//     blocks until the lock is acquired or ctx is cancelled.
-//   - shared=true  : ShareLock mode (pg_advisory_*_shared variants).
-//   - shared=false : ExclusiveLock mode.
-//
-// Argument forms:
-//
-//	(bigint)        → key = bigint, twoArg=false
-//	(int4, int4)    → key = (classid, objid), twoArg=true
-func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnly bool, xactScoped bool, shared bool) (Datum, error) {
-	sess := advisorySessionIDFromContext(ctx)
-
-	var key advisoryKey
-	var twoArg bool
-	switch len(x.Args) {
-	case 1:
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
+// evalAdvisoryKey evaluates the key of an advisory lock function. The functions
+// are strict.
+func evalAdvisoryKey(x *optimizer.FuncCall, slot SlotView, ctx *Context) (key advisoryKey, ok bool, err error) {
+	var n [2]int64
+	if len(x.Args) != 1 && len(x.Args) != 2 {
+		return key, false, nil
+	}
+	ok = true
+	for i, a := range x.Args {
+		v, err := evalExprSlot(a, slot, ctx)
 		if err != nil {
-			return NullDatum, err
+			return key, false, err
 		}
-		n, ok := datumInt64(v)
-		if !ok {
-			return NullDatum, nil
-		}
-		key = bigintToKey(n)
-		twoArg = false
-	case 2:
-		v0, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		v1, err2 := evalExprSlot(x.Args[1], slot, ctx)
-		if err2 != nil {
-			return NullDatum, err2
-		}
-		n0, _ := datumInt64(v0)
-		n1, _ := datumInt64(v1)
-		key = int4ToKey(int32(n0), int32(n1))
-		twoArg = true
-	default:
-		return NullDatum, nil
+		var isInt bool
+		n[i], isInt = datumInt64(v)
+		ok = ok && isInt
 	}
-
-	if tryOnly {
-		ok := globalAdvisoryMgr.tryAcquire(key, sess, xactScoped, shared, twoArg)
-		return NewBoolDatum(ok), nil
+	if len(x.Args) == 1 {
+		return bigintToKey(ctx.CurrentDatabaseOid, n[0]), ok, nil
 	}
-
-	// Blocking acquire — respects ctx cancellation.
-	qctx := ctx.Ctx
-	if qctx == nil {
-		qctx = context.Background()
-	}
-	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg, ctx.deadlockTimeout()); err != nil {
-		// deadlock_timeout found a cycle: 40P01, as ProcSleep reports it.
-		// M0095-0004i11.
-		if ee, ok := err.(*ExecError); ok {
-			return Datum{}, ee
-		}
-		// Context cancelled (step timed out or runner aborted).
-		return NullDatum, nil
-	}
-	// Return a non-NULL void-like empty string (PostgreSQL advisory lock functions
-	// return void; non-NULL so `IS NOT NULL` in WHERE clauses is true).
-	return NewStringDatum(""), nil
+	return int4ToKey(ctx.CurrentDatabaseOid, int32(n[0]), int32(n[1])), ok, nil
 }
 
-// evalAdvisoryUnlock implements pg_advisory_unlock(bigint), pg_advisory_unlock(int4,int4),
-// pg_advisory_unlock_shared(bigint), and pg_advisory_unlock_shared(int4,int4).
-// Returns true if the lock was held by this session and has been released, false otherwise.
-// Emits WARNING "you don't own a lock of type <mode>" when returning false. M0097-0021.
+// evalAdvisoryLock is pg_advisory_[xact_]lock[_shared], and with tryOnly
+// pg_try_advisory_[xact_]lock[_shared].
+func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnly bool, xactScoped bool, shared bool) (Datum, error) {
+	key, ok, err := evalAdvisoryKey(x, slot, ctx)
+	if err != nil || !ok {
+		return NullDatum, err
+	}
+	got := globalAdvisoryMgr.tryAcquire(key, advisorySessionIDFromContext(ctx), xactScoped, shared)
+	if !got && !tryOnly {
+		if err := ctx.acquireAdvisory(key, xactScoped, shared); err != nil {
+			return NullDatum, err
+		}
+		got = true
+	}
+	if got && xactScoped {
+		ctx.releaseAtSubAbort(key, shared)
+	}
+	if tryOnly {
+		return NewBoolDatum(got), nil
+	}
+	return NewStringDatum(""), nil // void, which is not NULL
+}
+
+// evalAdvisoryUnlock is pg_advisory_unlock[_shared].
 func evalAdvisoryUnlock(x *optimizer.FuncCall, slot SlotView, ctx *Context, shared bool) (Datum, error) {
-	sess := advisorySessionIDFromContext(ctx)
-
-	var key advisoryKey
-	switch len(x.Args) {
-	case 1:
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		n, _ := datumInt64(v)
-		key = bigintToKey(n)
-	case 2:
-		v0, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		v1, err2 := evalExprSlot(x.Args[1], slot, ctx)
-		if err2 != nil {
-			return NullDatum, err2
-		}
-		n0, _ := datumInt64(v0)
-		n1, _ := datumInt64(v1)
-		key = int4ToKey(int32(n0), int32(n1))
-	default:
-		return NewBoolDatum(false), nil
+	key, ok, err := evalAdvisoryKey(x, slot, ctx)
+	if err != nil || !ok {
+		return NullDatum, err
 	}
-
-	ok := globalAdvisoryMgr.release(key, sess)
-	if !ok {
-		lockType := "ExclusiveLock"
-		if shared {
-			lockType = "ShareLock"
-		}
-		if ctx != nil {
-			ctx.AddWarning("you don't own a lock of type " + lockType)
-		}
+	released := globalAdvisoryMgr.release(key, advisorySessionIDFromContext(ctx), shared)
+	if !released {
+		ctx.AddWarning("you don't own a lock of type " + advisoryMode(shared).String())
 	}
-	return NewBoolDatum(ok), nil
+	return NewBoolDatum(released), nil
 }
 
 // evalAdvisoryUnlockAll implements pg_advisory_unlock_all(). Releases every

@@ -64,7 +64,6 @@ type subPlanHandle struct {
 	cacheable bool
 	opOpen    bool // op has been Opened and not yet Closed
 	built     bool // op is non-nil and usable
-	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
 	// foreign ends the foreign scans of a plan whose operators stay.
 	foreign foreignScanOwner
 }
@@ -264,14 +263,14 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 
 // getSubPlanHandle returns (allocating on first use) the handle for
 // sublink key whose inner plan is plan.
-func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, forExists bool) *subPlanHandle {
+func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node) *subPlanHandle {
 	if ctx.SubPlanHandles == nil {
 		ctx.SubPlanHandles = make(map[optimizer.Expr]*subPlanHandle)
 	}
 	h, ok := ctx.SubPlanHandles[key]
 	if !ok {
 		kind, cacheable := classifySubPlan(plan, ctx)
-		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable, forExists: forExists}
+		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable}
 		if kind != rescanRebuild {
 			h.foreign.begin(ctx, appendForeignScans(nil, plan))
 		}
@@ -284,8 +283,8 @@ func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 // by key (with inner plan `plan`) may be served from a value cache.
 // Only meaningful for CORRELATED sublinks — non-correlated ones follow
 // InitPlan semantics and cache unconditionally (see the file comment).
-func subPlanResultCacheable(ctx *Context, key optimizer.Expr, plan optimizer.Node, forExists bool) bool {
-	return getSubPlanHandle(ctx, key, plan, forExists).cacheable
+func subPlanResultCacheable(ctx *Context, key optimizer.Expr, plan optimizer.Node) bool {
+	return getSubPlanHandle(ctx, key, plan).cacheable
 }
 
 // acquireSubPlanOp returns an OPEN operator for the sublink's inner
@@ -301,19 +300,14 @@ func subPlanResultCacheable(ctx *Context, key optimizer.Expr, plan optimizer.Nod
 // Rebuilds; a reOpen or Close+Open of the retained tree counts as
 // Rescans (no Build() ran — Close+Open reconstructs runtime state only,
 // which is what upstream's ExecReScan does for hash state too).
-func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, forExists bool) (Operator, func(), error) {
+func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node) (Operator, func(), error) {
 	stat := ctx.subPlanStat(key)
-	h := getSubPlanHandle(ctx, key, plan, forExists)
+	h := getSubPlanHandle(ctx, key, plan)
 	noop := func() {}
 	if !h.built {
 		op, err := buildNode(plan, deformBoundNone, ctx.explainScope)
 		if err != nil {
 			return nil, nil, err
-		}
-		if forExists {
-			if lop, ok := op.(*lockRowsOp); ok {
-				lop.maxDrain = 1
-			}
 		}
 		h.op = op
 		h.built = true
@@ -370,11 +364,6 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 		op, err := buildNode(plan, deformBoundNone, ctx.explainScope)
 		if err != nil {
 			return nil, nil, err
-		}
-		if forExists {
-			if lop, ok := op.(*lockRowsOp); ok {
-				lop.maxDrain = 1
-			}
 		}
 		h.op = op
 		h.built = true

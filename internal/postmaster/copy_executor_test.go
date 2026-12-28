@@ -13,6 +13,7 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // startCopyExecServer launches a Server whose Config is wired with a
@@ -55,6 +56,9 @@ func startCopyExecServerWith(t *testing.T, setup func(*Server)) (addr string, ca
 		Pool:             pool,
 		TxnMgr:           mvccMgr,
 	})
+	if err := srv.cfg.Registry.Set("max_prepared_transactions", "10", misc.SourceConfigFile); err != nil {
+		t.Fatal(err)
+	}
 	setup(srv)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

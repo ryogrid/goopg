@@ -718,6 +718,13 @@ type Context struct {
 	// a multi-statement message's implicit block. SET LOCAL outside one
 	// warns (WarnNoTransactionBlock). nil = assume inside.
 	InTransactionBlock func() bool
+	// NeedImmediateCommit is XACT_FLAGS_NEEDIMMEDIATECOMMIT: the transaction ends with
+	// the statement also where others would go on until Sync.
+	NeedImmediateCommit bool
+	// CommittedItself is set by a command that needs it and commits on its way. The
+	// flag goes with its first transaction, so in a pipeline the next statement is in
+	// a transaction block all the same.
+	CommittedItself bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
 	// the current transaction and immediately begins a fresh one (with the
@@ -1687,8 +1694,8 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1759,8 +1766,8 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return errDeadlock()
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1907,6 +1914,9 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 	statementLockPIDs.Delete(b)
 }
 
+// errRelLockNotAvailable is for a caller that knows the name of the relation.
+var errRelLockNotAvailable error = &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
 // tableLockMgr under the *transaction* backend identity
 // (TxnLockBackendID) rather than the per-statement BackendID, so the
@@ -1927,6 +1937,22 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 // historical display-only behaviour and never leaks a lock that nothing
 // would release.
 func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
+	bs, _ := c.Session.(*BasicSession)
+	if bs == nil || bs.SavepointDepth() == 0 || c.TxnLockBackendID == 0 || c.TxnFastLocks == nil {
+		return c.lockRelTxn(rel, mode, nowait)
+	}
+	tag := c.relLockTag(rel)
+	if c.TxnFastLocks.Holds(c.TxnLockBackendID, tag, mode) {
+		return nil
+	}
+	err := c.lockRelTxn(rel, mode, nowait)
+	if err == nil {
+		bs.recordSubxactLock(tag, mode)
+	}
+	return err
+}
+
+func (c *Context) lockRelTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
 	if mode == lmgr.AccessExclusiveLock {
 		c.logAccessExclusiveLock(rel)
 	}
@@ -1943,7 +1969,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 			return nil
 		}
 		if err == lmgr.ErrLockNotAvailable {
-			return &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+			return errRelLockNotAvailable
 		}
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -1961,8 +1987,8 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -2194,8 +2220,8 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 		}
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee

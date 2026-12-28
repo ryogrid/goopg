@@ -155,6 +155,9 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if o.ctx.SetSetting == nil {
 			return nil, &ExecError{Code: "0A000", Pos: stmt.Pos(), Message: "SET is not supported in this executor context"}
 		}
+		if strings.EqualFold(stmt.Name, "default_transaction_read_only") {
+			o.ctx.keepXactReadOnly()
+		}
 		value := stmt.Value
 		if stmt.Args != nil {
 			v, err := misc.FlattenSetArgs(stmt.Name, stmt.Args)
@@ -234,8 +237,8 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// dropped by the postmaster before this runs; sequences and temp
 		// tables follow below, shared with DISCARD SEQUENCES / TEMP.
 		if stmt.Mode == "ALL" {
-			if o.ctx != nil && o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-				return nil, &ExecError{Code: "25001", Message: "DISCARD ALL cannot run inside a transaction block"}
+			if err := preventInTransactionBlock(o.ctx, "DISCARD ALL"); err != nil {
+				return nil, err
 			}
 			if o.ctx != nil {
 				if o.ctx.SetSessionAuthorization != nil {
@@ -378,8 +381,8 @@ func (o *utilitySettingsOp) execAlterSystem(stmt *parser.AlterSystemStmt) error 
 	if o.ctx == nil || o.ctx.AlterSystem == nil {
 		return &ExecError{Code: "0A000", Message: "ALTER SYSTEM is not supported in this context"}
 	}
-	if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25001", Message: "ALTER SYSTEM cannot run inside a transaction block"}
+	if err := preventInTransactionBlock(o.ctx, "ALTER SYSTEM"); err != nil {
+		return err
 	}
 	name := strings.ToLower(stmt.Name)
 	// ExtractSetVariableArgs runs before the permission check upstream.
@@ -450,6 +453,16 @@ func flattenFunctionConfigOps(ctx *Context, pos int, ops []parser.FunctionConfig
 		}
 		var value *string
 		if !op.Reset {
+			if op.FromCurrent {
+				cur, ok := liveXactSetting(ctx, op.Name)
+				if !ok && ctx.GetSettingDisplay != nil {
+					cur, ok = ctx.GetSettingDisplay(op.Name)
+				}
+				if !ok {
+					return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("unrecognized configuration parameter \"%s\"", op.Name)}
+				}
+				op.Value = cur
+			}
 			if op.Args != nil {
 				v, err := misc.FlattenSetArgs(op.Name, op.Args)
 				if err != nil {
@@ -476,6 +489,17 @@ func flattenFunctionConfigOps(ctx *Context, pos int, ops []parser.FunctionConfig
 			if perr := ctx.CheckSetPrivilege(name); perr != nil {
 				return nil, execErrorFromGUCError(0, perr)
 			}
+		}
+		if value != nil && IsXactSetting(name) {
+			if name != "transaction_read_only" {
+				if _, err := setXactSetting(ctx, name, *value); err != nil {
+					return nil, err
+				}
+			}
+			return nil, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("parameter \"%s\" cannot be set locally in functions", name)}
+		}
+		if op.Reset && IsXactSetting(name) {
+			return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("parameter \"%s\" cannot be reset", name)}
 		}
 		op.Name = name
 	}
