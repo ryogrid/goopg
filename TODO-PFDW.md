@@ -941,6 +941,9 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-271 (older than this work, recorded only) bt_index_check() of a system index without an entry in goopg's catalog (those of pg_attribute, pg_type, pg_attrdef, pg_proc, pg_rewrite) returns without an error and has checked nothing; without `::regclass` the same call fails with "could not open relation"
 - [ ] P17-272 (older than this work, found by reading, recorded only) REINDEX SYSTEM takes no lock on the catalogs: rows that another session inserts meanwhile can be missing from the new index
 - [x] P17-273 (done; came with P14-26, 30e6c4187) A foreign key was violated without an error when another session moved the referenced row to another partition at the same time: the old row had no HEAP_KEYS_UPDATED, so that FOR KEY SHARE and the check of the key did not wait. PostgreSQL's heap_delete sets it. Test TestPort_LocksOfMovedRows (91 cases against PostgreSQL); the isolation spec partition-key-update-1, which showed it as SKIP, must pass now
+- [ ] P17-278 (older, base the same; recorded only) `CREATE FUNCTION f(int8) ... LANGUAGE internal AS 'pg_advisory_xact_lock_shared_int8'`: "there is no built-in function named" that; the advisory lock functions cannot be used under their C names (isolation spec deadlock-parallel)
+- [ ] P17-279 (older, base the same; recorded only) In a database other than `postgres`, an UPDATE of a pg_class row by a second session does not wait for the first session's (isolation spec eval-plan-qual, updwcte on pg_class)
+- [ ] P17-280 (older, base the same; recorded only) In a database other than `postgres`, `pg_toast.pg_toast_N` is not found by name: REINDEX TABLE CONCURRENTLY pg_toast.x (isolation spec reindex-concurrently-toast)
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
