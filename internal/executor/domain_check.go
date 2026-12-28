@@ -238,7 +238,7 @@ func usesDomainDepth(ctx *Context, t catalog.Type, depth int) (bool, error) {
 	}
 	fields, _ := compositeCastTarget(ctx, name)
 	for _, f := range fields {
-		if uses, err := usesDomainDepth(ctx, f.Type, depth+1); uses || err != nil {
+		if uses, err := usesDomainDepth(ctx, columnDeclaredType(ctx, f), depth+1); uses || err != nil {
 			return uses, err
 		}
 	}

@@ -877,7 +877,7 @@ data directories of older versions (P14-22 and the like come last).
   To see it: a table with 20,000 rows and `autovacuum_vacuum_cost_delay = 100, autovacuum_vacuum_cost_limit = 20`, autovacuum_naptime 1 s, delete a third, `reindex table` while pg_stat_progress_vacuum has a row: 42 ms, the vacuum is at page 4 of 607. A repair needs a lock identity for autovacuum, its cancellation by a waiter, SKIP_LOCKED
 - [x] P17-232 (done by P17-139) `vacuum_cost_delay` and `autovacuum_vacuum_cost_delay` had no effect as settings: they were kept as text with their unit, which the executor could not read. Test misc/real_unit_test.go
 - [ ] P17-233 `VACUUM VERBOSE` prints none of PostgreSQL's INFO messages
-- [ ] P17-234 `SET seed = 0.5` is `unrecognized configuration parameter`, PostgreSQL has the setting (the rest of this entry, the reading of integer settings, was done by P17-139)
+- [ ] P17-234 `SET seed = 0.5` is `unrecognized configuration parameter`, PostgreSQL has the setting (the rest of this entry, the reading of integer settings, was done by P17-139). With it: random(), setseed() and random_normal() share one generator of the process; PostgreSQL has one for each session (pg_prng), and the same numbers after the same setseed(); setseed(2) is accepted; the bounds of random(min, max) give 22003 for 22023
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
   Now used for WHERE, except an index on a function of a user: `pgIndexExprKey` types the key without a catalog, does not find the
   function, and leaves the index in the old key format, for which newExprKeyView makes no path. PostgreSQL uses it
@@ -901,6 +901,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-111 WHEN and `tgenabled` of AFTER triggers are looked at when the trigger fires, in PostgreSQL when the row is queued (TriggerEnabled in AfterTriggerSaveEvent): functions in WHEN run later, between the triggers
 - [ ] P14-112 `information_schema.triggers` is missing
 - [ ] P14-113 `suppress_redundant_updates_trigger` is missing; firing it raises an error
+- [ ] P14-116 NEW and OLD are variables of the table's type; PostgreSQL's are of type record. So `new := row(...)` and `SELECT ... INTO new` convert the values to the types of the columns, where PostgreSQL takes the row as it is and refuses another structure at RETURN (42804), and a field of NEW after `new := NULL` is NULL instead of the error "record \"new\" is not assigned yet"
 - [ ] P16-88 CREATE TRIGGER: `UPDATE OR UPDATE OF a` is accepted (PostgreSQL: "duplicate trigger events specified"); `CREATE CONSTRAINT TRIGGER ... FROM table` is a syntax error
 - [ ] P16-89 PL/pgSQL: a whole row of a table whose name is a variable too (`SELECT n::text FROM n` with a variable n) reads the variable; PostgreSQL raises 42702 "column reference is ambiguous"
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
