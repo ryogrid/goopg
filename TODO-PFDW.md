@@ -519,6 +519,8 @@ data directories of older versions (P14-22 and the like come last).
   rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
   Test: script tables/pattern_index
 - [x] P17-183 (done) What was left of patterns: `starts_with` and `^@` had no estimate and used no index, `~<~`, `~<=~`, `~>=~`, `~>~` no index and
+- [x] P17-222 (done, tests testport/outer_ctid_test.go) Since P17-183 a Tid Scan dropped every condition it does not test itself: `WHERE ctid = '(0,1)' AND k = 2` returned, updated and deleted the row whatever k was; also in subqueries, ON CONFLICT and MERGE.
+- [ ] P17-223 `old.ctid` and `new.ctid` in a PL/pgSQL trigger function (42703) and in the WHEN condition of a trigger (0A000) are errors; PostgreSQL has them.
   a constant estimate; `bpchar_pattern_*` did not ignore the padding; a regular expression in a condition that is not valid was reported
   only when a row was compared. Test: script tables/pattern_prefix. Left: statistics of another collation (`a COLLATE "C" LIKE`) are used as
   they are, and EXPLAIN shows no cast of a varchar column to text with operators like `^@`.
