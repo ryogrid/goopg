@@ -360,7 +360,7 @@ func (f *folder) traits(t argTyper, e Expr) (volatile byte, strict, collate, kno
 func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 	quiet, nonstrict := &foldProc{volatile: 'i', strict: true}, &foldProc{volatile: 'i'}
 	switch x := e.(type) {
-	case *IntegerConst, *NumericConst, *BooleanConst, *IntervalLit, *NullConst, *ParamRef, *CollateExpr:
+	case *IntegerConst, *NumericConst, *BooleanConst, *IntervalLit, *NullConst, *ParamRef, *CollateExpr, *CTIDExpr, *TableOidExpr:
 		return quiet
 	case *StringConst, *TypedStringLit:
 		if _, ok := isConstForm(e); !ok {
@@ -407,18 +407,18 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		if _, domain := f.c.IsDomain(target); target != 0 && (domain || target == t.typeOf(x.Operand)) {
 			return quiet
 		}
-		plain := *x
-		plain.Typmod, plain.Assigned = 0, nil
-		if p, _ := f.castProc(t, &plain); p != nil || target == 0 {
-			return p
-		}
-		from := t.typeOf(x.Operand)
-		if path, _ := f.c.FindCoercionPathway(target, from, parsefunc.CoerceExplicit); path == parsefunc.PathViaIO {
-			if volatile := f.c.IOVolatility(from, target); volatile != 0 {
-				return &foldProc{volatile: volatile, strict: true}
+		// castProc calls more stable than is so, as it computes the values.
+		if from := t.typeOf(x.Operand); target != 0 {
+			if path, _ := f.c.FindCoercionPathway(target, from, parsefunc.CoerceExplicit); path == parsefunc.PathViaIO {
+				if volatile := f.c.IOVolatility(from, target); volatile != 0 {
+					return &foldProc{volatile: volatile, strict: true}
+				}
 			}
 		}
-		return nil
+		plain := *x
+		plain.Typmod, plain.Assigned = 0, nil
+		p, _ := f.castProc(t, &plain)
+		return p
 	case *FuncCall:
 		switch {
 		case x.Op != nil:
