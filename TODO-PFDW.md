@@ -48,8 +48,8 @@ collation everywhere.
 
 **Recorded on 2026-12-28, without an entry of their own below** (ledger task-id in brackets):
 
-- [ ] P18-250, P18-251 The function of the concat operator is guessed from the values: jsonb, tsquery, bit and arrays with untyped or
-  computed operands, also in PL/pgSQL. A repair is on branch pfdw-hf-jsonbcat (a334d10f2); testport and regress were not run [PFDW-R1]
+- [x] P18-250, P18-251 (done, by decision of the user on 2026-12-28) The function of the concat operator was guessed from the values: jsonb,
+  tsquery, bit and arrays with untyped or computed operands gave wrong values, also in PL/pgSQL. It is taken by the types as in PostgreSQL now
 - [ ] P18-213 jsonb is stored as text; P18-205 timestamp(9) is stored as 9 without a warning; P17-234 (rest) SET seed is unknown, setseed(2)
   is accepted, one random generator serves the whole process [PFDW-R1]
 - [ ] P18-256 Operators and functions, found by the comparison of all operators with P18-251: `-`, `&`, `#>`, `->`, `&&` and others take operands that

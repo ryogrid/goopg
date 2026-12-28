@@ -284,7 +284,7 @@ func coerceBuiltinArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalo
 var operatorFunctionsByName = map[string]bool{
 	"array_append": true, "array_cat": true, "array_prepend": true, "json_extract_path": true, "json_extract_path_text": true,
 	"jsonb_extract_path": true, "jsonb_extract_path_text": true, "starts_with": true, "bitand": true, "bitcat": true, "bitnot": true,
-	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true,
+	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true, "tsquery_or": true,
 }
 
 const tsvectorOID, tsqueryOID = 3614, 3615

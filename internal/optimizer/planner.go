@@ -12328,6 +12328,15 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if isDateTimeComparison(x.Op) {
 			l, r = coerceComparisonOperands(l, r)
 		}
+		if x.Op == parser.OpConcat && agg.cat != nil {
+			e, err := resolveConcat(agg.cat, x.Pos(), l, r)
+			if b, ok := e.(*BinaryOp); ok && err == nil {
+				return b, agg.input.collateOperator(b, x.Left, x.Right)
+			}
+			if e != nil || err != nil {
+				return e, err
+			}
+		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
 			return fc, nil
 		}
@@ -12640,6 +12649,15 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		if isDateTimeComparison(x.Op) {
 			l, r = coerceComparisonOperands(l, r)
+		}
+		if x.Op == parser.OpConcat && win.input.cat != nil {
+			e, err := resolveConcat(win.input.cat, x.Pos(), l, r)
+			if b, ok := e.(*BinaryOp); ok && err == nil {
+				return b, win.input.collateOperator(b, x.Left, x.Right)
+			}
+			if e != nil || err != nil {
+				return e, err
+			}
 		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
 			return fc, nil
@@ -18393,6 +18411,9 @@ func exprType(e Expr) catalog.Type {
 			}
 			return catalog.Type{Name: "unknown"}
 		case parser.OpConcat:
+			if t, ok := x.concatType(); ok {
+				return t
+			}
 			lt := exprType(x.Left)
 			rt := exprType(x.Right)
 			// Array operands: `||` over arrays is array_cat / array_append /
@@ -20799,6 +20820,15 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: lt.Name}
 			} else if isTextLikePlannerType(lt.Name) && isUserDefinedPlannerType(rt.Name) {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: rt.Name}
+			}
+		}
+		if x.Op == parser.OpConcat && ctx.cat != nil {
+			e, err := resolveConcat(ctx.cat, x.Pos(), l, r)
+			if b, ok := e.(*BinaryOp); ok && err == nil {
+				return b, ctx.collateOperator(b, x.Left, x.Right)
+			}
+			if e != nil || err != nil {
+				return e, err
 			}
 		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {

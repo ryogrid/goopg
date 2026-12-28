@@ -816,6 +816,12 @@ func (x *FuncCall) BinaryForm(l, r Expr) *BinaryOp {
 	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
 		parser.OpBitAnd, parser.OpBitOr, parser.OpBitXor, parser.OpBitShiftLeft, parser.OpBitShiftRight:
 		b.ResultType = x.ReturnType
+	case parser.OpConcat:
+		if x.Math != nil {
+			if b.Concat = concatByName[x.Math.Name]; b.Concat != ConcatUnresolved {
+				b.ResultType = x.ReturnType
+			}
+		}
 	}
 	return b
 }

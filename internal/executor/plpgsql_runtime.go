@@ -4022,6 +4022,16 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
+		if x.Op == parser.OpConcat && frame.cat != nil {
+			e, err := optimizer.ResolveConcat(frame.cat, x.Pos(), left, right)
+			if e == nil && err == nil {
+				err = wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "only the planner knows the types of this operator"})
+			}
+			if err == nil {
+				err = optimizer.SetInputCollation(e, x, frame.cat)
+			}
+			return e, planErrorAsExec(err)
+		}
 		e := optimizer.NewArithmetic(x.Op, left, right)
 		if t := optimizer.ExprType(left); isJSONArrow(x.Op) && t.Name != "json" && t.Name != "jsonb" {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a jsonb scalar has an element, a json one does not"})

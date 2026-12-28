@@ -285,7 +285,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 	case *optimizer.BinaryOp:
 		// The compiled payload has no room for the types of the operands.
 		// concatOperandNodes compiles the usual case.
-		if t.Op == parser.OpConcat && (concatModeOf(t.Left, t.Right) != concatText && concatNeedsTypes(ctx, t) || ctx == nil && concatOfUserType(t)) {
+		if t.Op == parser.OpConcat && (concatModeOf(t) == concatTSVector || concatModeOf(t) != concatText && concatNeedsTypes(ctx, t) || ctx == nil && concatOfUserType(t)) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -402,7 +402,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// static operand types (M0146-0074; the interpreted twin calls
 		// concatModeOf directly).
 		if t.Op == parser.OpConcat {
-			switch concatModeOf(t.Left, t.Right) {
+			switch concatModeOf(t) {
 			case concatText:
 				(*s)[idx].payload[16] |= 8
 			case concatJSONB:

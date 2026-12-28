@@ -1102,6 +1102,18 @@ func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []
 	return 0, false, nil
 }
 
+// BuiltinNameResult is the type that all built-in functions of the name return, 0 if they
+// differ or it is polymorphic.
+func BuiltinNameResult(name string) (typ uint32) {
+	for _, p := range builtins().procByName[strings.TrimPrefix(name, "pg_catalog.")] {
+		if typ != 0 && p.RetType != typ || IsPolymorphic(p.RetType) {
+			return 0
+		}
+		typ = p.RetType
+	}
+	return typ
+}
+
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {
