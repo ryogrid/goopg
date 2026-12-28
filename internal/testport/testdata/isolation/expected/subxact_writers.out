@@ -1,0 +1,3163 @@
+Parsed test spec with 3 sessions
+
+starting permutation: wb wu wsp wupd wdel wins bump upd wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step upd: <... completed>
+id|  n
+--+---
+ 2|107
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|107
+ 4|  0
+ 5|  0
+ 9|  9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|107
+ 4|  0
+ 5|  0
+ 9|  9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump upd wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step upd: <... completed>
+id|  n
+--+---
+ 2|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump upd wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step upd: <... completed>
+id|  n
+--+---
+ 2|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump updall wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step updall: UPDATE sp SET n = n + 100 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step updall: <... completed>
+id|  n
+--+---
+ 1|101
+ 2|107
+ 4|100
+ 5|100
+(4 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|101
+ 2|107
+ 4|100
+ 5|100
+ 9|  9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|101
+ 2|107
+ 4|100
+ 5|100
+ 9|  9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump updall wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step updall: UPDATE sp SET n = n + 100 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step updall: <... completed>
+id|  n
+--+---
+ 1|101
+ 2|100
+ 3|100
+ 4|100
+ 5|100
+(5 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|101
+ 2|100
+ 3|100
+ 4|100
+ 5|100
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|101
+ 2|100
+ 3|100
+ 4|100
+ 5|100
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump updall wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step updall: UPDATE sp SET n = n + 100 RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step updall: <... completed>
+id|  n
+--+---
+ 1|100
+ 2|100
+ 3|100
+ 4|100
+ 5|100
+(5 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|100
+ 2|100
+ 3|100
+ 4|100
+ 5|100
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|100
+ 2|100
+ 3|100
+ 4|100
+ 5|100
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump upd3 wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd3: UPDATE sp SET n = n + 100 WHERE id = 3 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step upd3: <... completed>
+id|n
+--+-
+(0 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump upd3 wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd3: UPDATE sp SET n = n + 100 WHERE id = 3 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step upd3: <... completed>
+id|  n
+--+---
+ 3|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump upd3 wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd3: UPDATE sp SET n = n + 100 WHERE id = 3 RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step upd3: <... completed>
+id|  n
+--+---
+ 3|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump del wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step del: DELETE FROM sp WHERE id = 2 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step del: <... completed>
+id|n
+--+-
+ 2|7
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 4|0
+ 5|0
+ 9|9
+(4 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 4|0
+ 5|0
+ 9|9
+(4 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump del wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step del: DELETE FROM sp WHERE id = 2 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step del: <... completed>
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 3|0
+ 4|0
+ 5|0
+(4 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 3|0
+ 4|0
+ 5|0
+(4 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump del wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step del: DELETE FROM sp WHERE id = 2 RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step del: <... completed>
+id|n
+--+-
+ 2|0
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 3|0
+ 4|0
+ 5|0
+(4 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 3|0
+ 4|0
+ 5|0
+(4 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump ins wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ins: INSERT INTO sp VALUES (9, 100); <waiting ...>
+step wc: COMMIT;
+step ins: <... completed>
+ERROR:  duplicate key value violates unique constraint "sp_pkey"
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump ins wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ins: INSERT INTO sp VALUES (9, 100); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ins: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump ins wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ins: INSERT INTO sp VALUES (9, 100); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ins: <... completed>
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump ins3 wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ins3: INSERT INTO sp VALUES (3, 100); <waiting ...>
+step wc: COMMIT;
+step ins3: <... completed>
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  7
+ 3|100
+ 4|  0
+ 5|  0
+ 9|  9
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  7
+ 3|100
+ 4|  0
+ 5|  0
+ 9|  9
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump ins3 wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ins3: INSERT INTO sp VALUES (3, 100); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ins3: <... completed>
+ERROR:  duplicate key value violates unique constraint "sp_pkey"
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump ins3 wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ins3: INSERT INTO sp VALUES (3, 100); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ins3: <... completed>
+ERROR:  duplicate key value violates unique constraint "sp_pkey"
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump dn wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step dn: INSERT INTO sp VALUES (9, 100) ON CONFLICT DO NOTHING RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step dn: <... completed>
+id|n
+--+-
+(0 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump dn wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step dn: INSERT INTO sp VALUES (9, 100) ON CONFLICT DO NOTHING RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step dn: <... completed>
+id|  n
+--+---
+ 9|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump dn wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step dn: INSERT INTO sp VALUES (9, 100) ON CONFLICT DO NOTHING RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step dn: <... completed>
+id|  n
+--+---
+ 9|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du: INSERT INTO sp VALUES (9, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step du: <... completed>
+id|  n
+--+---
+ 9|109
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  7
+ 4|  0
+ 5|  0
+ 9|109
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  7
+ 4|  0
+ 5|  0
+ 9|109
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du: INSERT INTO sp VALUES (9, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step du: <... completed>
+id|  n
+--+---
+ 9|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du: INSERT INTO sp VALUES (9, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step du: <... completed>
+id|  n
+--+---
+ 9|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du2 wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du2: INSERT INTO sp VALUES (2, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step du2: <... completed>
+id|  n
+--+---
+ 2|107
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|107
+ 4|  0
+ 5|  0
+ 9|  9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|107
+ 4|  0
+ 5|  0
+ 9|  9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du2 wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du2: INSERT INTO sp VALUES (2, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step du2: <... completed>
+id|  n
+--+---
+ 2|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du2 wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du2: INSERT INTO sp VALUES (2, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step du2: <... completed>
+id|  n
+--+---
+ 2|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du3 wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du3: INSERT INTO sp VALUES (3, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step du3: <... completed>
+id|  n
+--+---
+ 3|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  7
+ 3|100
+ 4|  0
+ 5|  0
+ 9|  9
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  7
+ 3|100
+ 4|  0
+ 5|  0
+ 9|  9
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du3 wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du3: INSERT INTO sp VALUES (3, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step du3: <... completed>
+id|  n
+--+---
+ 3|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump du3 wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step du3: INSERT INTO sp VALUES (3, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step du3: <... completed>
+id|  n
+--+---
+ 3|100
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump mrg wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step mrg: MERGE INTO sp USING (VALUES (2), (3), (9)) v (i) ON id = i WHEN MATCHED THEN UPDATE SET n = n + 100 WHEN NOT MATCHED THEN INSERT VALUES (i, 100) RETURNING merge_action(), id, n; <waiting ...>
+step wc: COMMIT;
+step mrg: <... completed>
+ERROR:  duplicate key value violates unique constraint "sp_pkey"
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump mrg wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step mrg: MERGE INTO sp USING (VALUES (2), (3), (9)) v (i) ON id = i WHEN MATCHED THEN UPDATE SET n = n + 100 WHEN NOT MATCHED THEN INSERT VALUES (i, 100) RETURNING merge_action(), id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step mrg: <... completed>
+merge_action|id|  n
+------------+--+---
+UPDATE      | 2|100
+UPDATE      | 3|100
+INSERT      | 9|100
+(3 rows)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|100
+ 3|100
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  1
+ 2|100
+ 3|100
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump mrg wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step mrg: MERGE INTO sp USING (VALUES (2), (3), (9)) v (i) ON id = i WHEN MATCHED THEN UPDATE SET n = n + 100 WHEN NOT MATCHED THEN INSERT VALUES (i, 100) RETURNING merge_action(), id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step mrg: <... completed>
+merge_action|id|  n
+------------+--+---
+UPDATE      | 2|100
+UPDATE      | 3|100
+INSERT      | 9|100
+(3 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|100
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|100
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lck wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lck: SELECT * FROM sp WHERE id = 2 FOR UPDATE; <waiting ...>
+step wc: COMMIT;
+step lck: <... completed>
+id|n
+--+-
+ 2|7
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lck wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lck: SELECT * FROM sp WHERE id = 2 FOR UPDATE; <waiting ...>
+step wrb: ROLLBACK TO a;
+step lck: <... completed>
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lck wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lck: SELECT * FROM sp WHERE id = 2 FOR UPDATE; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step lck: <... completed>
+id|n
+--+-
+ 2|0
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lcks wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lcks: SELECT * FROM sp WHERE id = 2 FOR KEY SHARE;
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lcks wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lcks: SELECT * FROM sp WHERE id = 2 FOR KEY SHARE;
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lcks wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lcks: SELECT * FROM sp WHERE id = 2 FOR KEY SHARE;
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lck3 wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lck3: SELECT * FROM sp WHERE id = 3 FOR KEY SHARE; <waiting ...>
+step wc: COMMIT;
+step lck3: <... completed>
+id|n
+--+-
+(0 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lck3 wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lck3: SELECT * FROM sp WHERE id = 3 FOR KEY SHARE; <waiting ...>
+step wrb: ROLLBACK TO a;
+step lck3: <... completed>
+id|n
+--+-
+ 3|0
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump lck3 wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step lck3: SELECT * FROM sp WHERE id = 3 FOR KEY SHARE; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step lck3: <... completed>
+id|n
+--+-
+ 3|0
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump fk wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step fk: INSERT INTO sc VALUES (3, 3); <waiting ...>
+step wc: COMMIT;
+step fk: <... completed>
+ERROR:  insert or update on table "sc" violates foreign key constraint "sc_p_fkey"
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump fk wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step fk: INSERT INTO sc VALUES (3, 3); <waiting ...>
+step wrb: ROLLBACK TO a;
+step fk: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 3|3
+ 5|5
+(2 rows)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump fk wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step fk: INSERT INTO sc VALUES (3, 3); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step fk: <... completed>
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 3|3
+ 5|5
+(2 rows)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump fk9 wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step fk9: INSERT INTO sc VALUES (9, 9);
+ERROR:  insert or update on table "sc" violates foreign key constraint "sc_p_fkey"
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump fk9 wrb wc r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step fk9: INSERT INTO sc VALUES (9, 9);
+ERROR:  insert or update on table "sc" violates foreign key constraint "sc_p_fkey"
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump fk9 wrel wr r ri rc
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step fk9: INSERT INTO sc VALUES (9, 9);
+ERROR:  insert or update on table "sc" violates foreign key constraint "sc_p_fkey"
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM sp WHERE id > 0 ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump skip wrel skip wc skip r
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step skip: SELECT * FROM sp ORDER BY id FOR UPDATE SKIP LOCKED;
+id|n
+--+-
+ 4|0
+ 5|0
+(2 rows)
+
+step wrel: RELEASE a;
+step skip: SELECT * FROM sp ORDER BY id FOR UPDATE SKIP LOCKED;
+id|n
+--+-
+ 4|0
+ 5|0
+(2 rows)
+
+step wc: COMMIT;
+step skip: SELECT * FROM sp ORDER BY id FOR UPDATE SKIP LOCKED;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump wrb skip wc r
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step skip: SELECT * FROM sp ORDER BY id FOR UPDATE SKIP LOCKED;
+id|n
+--+-
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(4 rows)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump nowait wrel nowait wc nowait r
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step nowait: SELECT * FROM sp WHERE id = 2 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "sp"
+step wrel: RELEASE a;
+step nowait: SELECT * FROM sp WHERE id = 2 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "sp"
+step wc: COMMIT;
+step nowait: SELECT * FROM sp WHERE id = 2 FOR UPDATE NOWAIT;
+id|n
+--+-
+ 2|7
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: wb wu wsp wupd wdel wins bump wrb nowait wc r
+step wb: BEGIN;
+step wu: UPDATE sp SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step nowait: SELECT * FROM sp WHERE id = 2 FOR UPDATE NOWAIT;
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+
+starting permutation: wb wsp wlock bump skip wrb skip wc
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wlock: SELECT id FROM sp WHERE id = 2 FOR UPDATE;
+id
+--
+ 2
+(1 row)
+
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step skip: SELECT * FROM sp ORDER BY id FOR UPDATE SKIP LOCKED;
+id|n
+--+-
+ 1|0
+ 3|0
+ 4|0
+ 5|0
+(4 rows)
+
+step wrb: ROLLBACK TO a;
+step skip: SELECT * FROM sp ORDER BY id FOR UPDATE SKIP LOCKED;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+step wc: COMMIT;
+
+starting permutation: wb wsp wlock bump upd wrb wc r
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wlock: SELECT id FROM sp WHERE id = 2 FOR UPDATE;
+id
+--
+ 2
+(1 row)
+
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step upd: <... completed>
+id|  n
+--+---
+ 2|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+
+starting permutation: wb wsp wlock wupd bump upd wc r
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wlock: SELECT id FROM sp WHERE id = 2 FOR UPDATE;
+id
+--
+ 2
+(1 row)
+
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step upd: <... completed>
+id|  n
+--+---
+ 2|107
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|107
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+
+starting permutation: wb wsp wchild bump delp wc r rc
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wchild: INSERT INTO sc VALUES (4, 4);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step delp: DELETE FROM sp WHERE id = 4 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step delp: <... completed>
+id|n
+--+-
+ 4|0
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 5|0
+(4 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wsp wchild bump delp wrb wc r rc
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wchild: INSERT INTO sc VALUES (4, 4);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step delp: DELETE FROM sp WHERE id = 4 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step delp: <... completed>
+id|n
+--+-
+ 4|0
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 5|0
+(4 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: wb wsp wchild bump delp wrel wr r rc
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wchild: INSERT INTO sc VALUES (4, 4);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step delp: DELETE FROM sp WHERE id = 4 RETURNING id, n; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step delp: <... completed>
+id|n
+--+-
+ 4|0
+(1 row)
+
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 5|0
+(4 rows)
+
+step rc: SELECT * FROM sc ORDER BY id;
+id|p
+--+-
+ 5|5
+(1 row)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins upd wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step upd: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins upd wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step upd: UPDATE sp SET n = n + 100 WHERE id = 2 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step upd: <... completed>
+id|  n
+--+---
+ 2|100
+(1 row)
+
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|100
+ 3|  0
+ 4|  0
+ 5|  0
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins upd3 wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step upd3: UPDATE sp SET n = n + 100 WHERE id = 3 RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step upd3: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins upd3 wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step upd3: UPDATE sp SET n = n + 100 WHERE id = 3 RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step upd3: <... completed>
+id|  n
+--+---
+ 3|100
+(1 row)
+
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|100
+ 4|  0
+ 5|  0
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins dn wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step dn: INSERT INTO sp VALUES (9, 100) ON CONFLICT DO NOTHING RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step dn: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins dn wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step dn: INSERT INTO sp VALUES (9, 100) ON CONFLICT DO NOTHING RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step dn: <... completed>
+id|  n
+--+---
+ 9|100
+(1 row)
+
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins du wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step du: INSERT INTO sp VALUES (9, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wc: COMMIT;
+step du: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins du wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step du: INSERT INTO sp VALUES (9, 100) ON CONFLICT (id) DO UPDATE SET n = sp.n + excluded.n RETURNING id, n; <waiting ...>
+step wrb: ROLLBACK TO a;
+step du: <... completed>
+id|  n
+--+---
+ 9|100
+(1 row)
+
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins ins wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step ins: INSERT INTO sp VALUES (9, 100); <waiting ...>
+step wc: COMMIT;
+step ins: <... completed>
+ERROR:  duplicate key value violates unique constraint "sp_pkey"
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins ins wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step ins: INSERT INTO sp VALUES (9, 100); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ins: <... completed>
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|  n
+--+---
+ 1|  0
+ 2|  0
+ 3|  0
+ 4|  0
+ 5|  0
+ 9|100
+(6 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins fk wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step fk: INSERT INTO sc VALUES (3, 3); <waiting ...>
+step wc: COMMIT;
+step fk: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins fk wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step fk: INSERT INTO sc VALUES (3, 3); <waiting ...>
+step wrb: ROLLBACK TO a;
+step fk: <... completed>
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins lck wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step lck: SELECT * FROM sp WHERE id = 2 FOR UPDATE; <waiting ...>
+step wc: COMMIT;
+step lck: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins lck wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step lck: SELECT * FROM sp WHERE id = 2 FOR UPDATE; <waiting ...>
+step wrb: ROLLBACK TO a;
+step lck: <... completed>
+id|n
+--+-
+ 2|0
+(1 row)
+
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins lck3 wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step lck3: SELECT * FROM sp WHERE id = 3 FOR KEY SHARE; <waiting ...>
+step wc: COMMIT;
+step lck3: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|7
+ 4|0
+ 5|0
+ 9|9
+(5 rows)
+
+
+starting permutation: rrb rrs wb wsp wupd wdel wins lck3 wrb wc oc r
+step rrb: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step rrs: SELECT count(*) FROM sc;
+count
+-----
+    1
+(1 row)
+
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wupd: UPDATE sp SET n = 7 WHERE id = 2;
+step wdel: DELETE FROM sp WHERE id = 3;
+step wins: INSERT INTO sp VALUES (9, 9);
+step lck3: SELECT * FROM sp WHERE id = 3 FOR KEY SHARE; <waiting ...>
+step wrb: ROLLBACK TO a;
+step lck3: <... completed>
+id|n
+--+-
+ 3|0
+(1 row)
+
+step wc: COMMIT;
+step oc: COMMIT;
+step r: SELECT * FROM sp ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+ 5|0
+(5 rows)
+

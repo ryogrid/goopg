@@ -1540,6 +1540,9 @@ func (m *Manager) HasAbortedXID(xid storage.TransactionID) bool {
 	if xid == storage.InvalidTransactionID {
 		return false
 	}
+	if m.IsAborted(xid) {
+		return true // a subtransaction, or in pg_xact
+	}
 	m.abortedMu.RLock()
 	defer m.abortedMu.RUnlock()
 	n := len(m.abortedXIDs)
@@ -1594,6 +1597,9 @@ func (m *Manager) ClassifyXID(xid storage.TransactionID) XidVisibilityStatus {
 		return XidVisUnknown
 	}
 	if m.xidInProgress(xid) {
+		return XidVisInProgress
+	}
+	if top := m.TopLevelXid(xid); top != xid && !m.IsAborted(xid) && m.xidInProgress(top) {
 		return XidVisInProgress
 	}
 	// A rolled-back xact may have no durable CLOG entry yet; the in-memory

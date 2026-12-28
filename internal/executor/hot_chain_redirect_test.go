@@ -46,11 +46,11 @@ func TestHOTChainEndsAtLaterRedirect(t *testing.T) {
 	snap := transam.Snapshot{Xmin: 8, Xmax: 8}
 	for name, follow := range map[string]func(uint16) (uint16, bool){
 		"copy": func(start uint16) (uint16, bool) {
-			_, slot, ok := followHOTChain(page, start, snap, 0, nil, 0, nil, nil)
+			_, slot, ok := followHOTChain(page, start, snap, 0, nil, 0, nil, transam.NoSubxacts{})
 			return slot, ok
 		},
 		"no copy": func(start uint16) (uint16, bool) {
-			_, slot, ok := followHOTChainNoCopy(page, start, snap, 0, nil, 0, nil, nil)
+			_, slot, ok := followHOTChainNoCopy(page, start, snap, 0, nil, 0, nil, transam.NoSubxacts{})
 			return slot, ok
 		},
 	} {
