@@ -8794,13 +8794,15 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 	}
 
-	// DROP INDEX CONCURRENTLY: wait for all transactions that were active at
-	// DROP time to commit/abort before physically removing the index. This
-	// ensures no snapshot taken before the DROP can still reference the index.
-	// M0100-0009.
-	if s.Concurrent && o.ctx.TxnMgr != nil && o.ctx.Ctx != nil {
-		if err := o.ctx.TxnMgr.WaitForOlderSlotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle); err != nil {
-			return statementCanceled(err)
+	// The first WaitForLockers of index_drop: those who hold a lock on the table may
+	// use the index. The locks of ddlLocks.collect are held.
+	if s.Concurrent {
+		for _, name := range s.Names {
+			if idx, ok := o.lookupIndexWithSearch(name); ok && idx.Table != nil {
+				if err := o.ctx.waitForRelationLockers(o.ctx.Catalog.RelFileNode(idx.Table)); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -8855,7 +8857,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 				Hint:    fmt.Sprintf("You can drop constraint %s on table %s instead.", idx.Name, idx.Table.Name),
 			}
 		}
-		// The index, the tables below its table, then their indexes, as
+		// The table, the index, the tables below, then their indexes, as
 		// RangeVarCallbackForDropRelation does. CONCURRENTLY has waited for the
 		// older transactions; the lock keeps out those that planned with the
 		// index since (the second WaitForLockers of index_drop).
@@ -8942,11 +8944,11 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 
 // lockDropIndexTree acquires the full set of AccessExclusiveLocks that
 // PostgreSQL's DROP INDEX (non-CONCURRENTLY) takes, in PG's acquisition order:
-//  1. the target index relation itself (granted before any blocking),
-//  2. the index's table tree — sub-partitions and partitions, top-down — which
-//     blocks if a concurrent reader holds ACCESS SHARE on a leaf partition,
-//  3. the descendant child indexes (locked only after the table tree, i.e. after
-//     the DROP unblocks).
+//  1. the index's table,
+//  2. the target index itself,
+//  3. the partitions of the table, top-down, which blocks if a concurrent reader
+//     holds ACCESS SHARE on a leaf partition,
+//  4. the descendant child indexes.
 //
 // The ordering is load-bearing for the partition-drop-index-locking isolation
 // spec: a pg_locks snapshot taken while the DROP is blocked must show the target
@@ -8954,6 +8956,12 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 // Each acquire is transaction-scoped via acquireDDLLockTxn (a no-op in autocommit
 // and for system catalogs). M0118-0008.
 func (o *ddlOp) lockDropIndexTree(idx *catalog.Index) error {
+	// RangeVarCallbackForDropRelation: queries lock tables before their indexes.
+	if idx != nil && idx.Table != nil {
+		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(idx.Table), lmgr.AccessExclusiveLock); err != nil {
+			return err
+		}
+	}
 	if err := o.lockDropIndexSelf(idx); err != nil {
 		return err
 	}

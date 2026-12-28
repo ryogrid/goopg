@@ -565,7 +565,7 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 		return nil
 	}
 	tblRel := o.ctx.Catalog.RelFileNode(idx.Table)
-	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
+	if err := o.lockTableForConcurrentReindex(tblRel); err != nil {
 		return err
 	}
 	if err := o.lockForConcurrentBuild(tblRel); err != nil {
@@ -769,7 +769,7 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	}
 	idxs := o.concurrentlyReindexableIndexes(tbl, true)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
-	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
+	if err := o.lockTableForConcurrentReindex(tblRel); err != nil {
 		return err
 	}
 	if len(idxs) > 0 {
@@ -901,6 +901,15 @@ type indexShadow struct {
 func (o *reindexOp) removeShadowFile(rel storage.RelFileNode) {
 	dop := &ddlOp{ctx: o.ctx}
 	dop.removeShadowRelationFile(rel)
+}
+
+// lockTableForConcurrentReindex keeps VACUUM, ANALYZE and other DDL off the table,
+// cancelling an autovacuum of it, and waits for the transactions that use it.
+func (o *reindexOp) lockTableForConcurrentReindex(tblRel storage.RelFileNode) error {
+	if err := o.ctx.acquireRelLockHeld(tblRel, lmgr.ShareUpdateExclusiveLock); err != nil {
+		return err
+	}
+	return o.ctx.waitForRelationLockers(tblRel)
 }
 
 // lockForConcurrentBuild keeps writers off the table from the scan of the build

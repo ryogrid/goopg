@@ -125,7 +125,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
+		} else if err := o.ctx.lockForMaintenance(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
 			return nil, err
 		}
 		// After taking the lock the relation may have been dropped by a
@@ -161,6 +161,9 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 			return errLockNotAvailable
 		}
 		defer release()
+		if err := ctx.lockIndexesOf(tbl, lmgr.AccessShareLock); err != nil {
+			return err
+		}
 	}
 	start := time.Now()
 	selected := columnsToAnalyze(tbl, cols)

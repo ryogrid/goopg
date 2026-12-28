@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // The part of vacuum_rel and lazy_vacuum that VACUUM and autovacuum share.
@@ -116,6 +117,11 @@ func (o *vacuumOp) vacuumRelation(vs *parser.VacuumStmt, vt vacuumTarget, rel st
 	if tbl.Temp {
 		// Only its session sees the rows (GlobalVisTempRels). horizons.spec.
 		opts.Horizon = ctx.TxnMgr.OldestXminForProc(int32(ctx.Tx.Handle) - 1)
+	}
+	if vt.heapRel == nil {
+		if err := ctx.lockIndexesOf(tbl, lmgr.RowExclusiveLock); err != nil {
+			return vacuum.Stats{}, err
+		}
 	}
 	prog := &vacuum.Progress{}
 	defer o.startVacuumProgress(tbl, prog)()
