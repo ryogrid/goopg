@@ -356,7 +356,7 @@ func hashRecordExtended(ctx *Context, fields []catalog.Column, d Datum, seed uin
 // setPartitionHash chooses the extended hash function of a key column.
 func setPartitionHash(im *catalog.InMemory, parent *catalog.Table, col *partition.KeyCol, opclass string) {
 	if opclass != "" {
-		if oid, ok := im.LookupOpClassSupportProcOID(opclass, 405, 2); ok {
+		if oid, ok := im.LookupOpClassSupportProcOID(opclass, 405, 2, parent.DBOid); ok {
 			col.Hash = func(env partition.Env, v partition.Value, seed uint64) (uint64, error) {
 				n, err := callPartitionSupport(partitionEnv(env, im), parent, oid, v.V.(Datum), NewIntDatum(int64(seed)))
 				return uint64(n), err
