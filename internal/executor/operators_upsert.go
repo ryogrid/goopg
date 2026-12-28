@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -1160,9 +1161,10 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// speculative btree key. Side-effectful expressions (blurt_and_lock_*) block
 	// here until the controller releases the Phase-B advisory lock.
 	var phaseBKey []byte
+	var phaseBValues []Datum // of the arbiter's expressions
 	raced := false
 	if o.plan.OnConflict != nil && o.plan.OnConflict.ArbiterIndex != nil {
-		key, err := o.ctx.arbiterProbeKey(o.plan.OnConflict, o.plan.Table, insertedParent, o.plan.Pos())
+		key, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, none, o.plan.Pos(), false, &phaseBValues)
 		if err != nil {
 			return none, nil, err
 		}
@@ -1228,13 +1230,12 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// that is exactly the entry key too (no TID in the bytes), and reusing it
 		// is the point — it is what keeps a side-effectful arbiter expression
 		// from being evaluated a second time. Under the tuple format the entry
-		// key embeds the heap TID, so it has to be rebuilt now that there is one;
-		// such an index has no expression key column (buildPGIndexKeyDesc refuses
-		// those), so the rebuild costs a projection and repeats no side effect.
+		// key embeds the heap TID, so it has to be rebuilt now that there is one,
+		// of the values that the expressions had.
 		// M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
 		entryKey := phaseBKey
 		if o.ctx.pgIndexKeyDesc(o.plan.OnConflict.ArbiterIndex) != nil {
-			k, err := o.ctx.arbiterEntryKey(o.plan.OnConflict, o.plan.Table, insertedParent, ptr, o.plan.Pos())
+			k, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, ptr, o.plan.Pos(), catalog.NullKeyedIndexEntries(), &phaseBValues)
 			if err != nil {
 				return none, nil, err
 			}
@@ -1255,7 +1256,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// so there was nothing to probe. The row still gets its arbiter entry
 		// in a cluster with null_keyed_index_entries, as PG files every heap
 		// row in every index (the maintenance below skips the arbiter).
-		k, err := o.ctx.arbiterEntryKey(o.plan.OnConflict, o.plan.Table, insertedParent, ptr, o.plan.Pos())
+		k, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, ptr, o.plan.Pos(), catalog.NullKeyedIndexEntries(), &phaseBValues)
 		if err != nil {
 			return none, nil, err
 		}
@@ -1634,13 +1635,13 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 			continue
 		}
 		// The cache exists to avoid RE-EVALUATING a side-effectful expression
-		// index, and a blob key is TID-free, so the spec row's key is literally
-		// the updated row's key. A tuple-format key is not: it carries the heap
-		// TID of the row it was built for, and this insert points at a different
-		// one. Such an index is never an expression index (buildPGIndexKeyDesc
-		// refuses those), so re-encoding it costs nothing but a projection.
-		// M0130-S11.4 slice 3b-2c-ii-B2-c-iv.
-		if cached, ok := o.specIndexKeys[idx.OID]; ok && o.ctx.pgIndexKeyDesc(idx) == nil && o.indexKeyUnchangedFromSpec(idx, cols, row) {
+		// index. A key in the tuple format has the heap TID of the row that it
+		// was built for.
+		if cached, ok := o.specIndexKeys[idx.OID]; ok && indexHasExprKey(idx) && o.indexKeyUnchangedFromSpec(idx, cols, row) {
+			if o.ctx.pgIndexKeyDesc(idx) != nil {
+				cached = slices.Clone(cached)
+				nbtree.SetPGIndexTupleTID(cached, ptr)
+			}
 			tree, err := openIndexForInsert(o.ctx, idx, ptr)
 			if err != nil {
 				return err
