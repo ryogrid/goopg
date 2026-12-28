@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -24,6 +25,7 @@ func (s *Server) openApplyProc(sub catalog.Subscription, typ xlog.SubscriberWork
 	if s.cfg.Registry != nil {
 		sess := s.workerSession(sub)
 		p.Settings = func(ectx *executor.Context) {
+			sess.AcceptReload()
 			ectx.GetSetting = func(name string) (string, bool) {
 				_, v, ok := sess.Get(name)
 				return v, ok
@@ -90,13 +92,19 @@ func (s *Server) workerSession(sub catalog.Subscription) *misc.SessionRegistry {
 	return sess
 }
 
-// workerSetting is workerSession for the worker's own loop.
+// workerSetting is workerSession for the worker's own loop and that of its parallel
+// workers. They see a reload at once: LogicalRepApplyLoop takes it before each
+// message and while it waits, LogicalParallelApplyLoop too.
 func (s *Server) workerSetting(sub catalog.Subscription) func(name string) (string, bool) {
 	if s.cfg.Registry == nil {
 		return nil
 	}
 	sess := s.workerSession(sub)
+	var mu sync.Mutex // the parallel workers have the function as well
 	return func(name string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		sess.AcceptReload()
 		_, v, ok := sess.Get(name)
 		return v, ok
 	}

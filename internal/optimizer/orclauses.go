@@ -135,6 +135,9 @@ func extractOrClauseFor(or Expr, b int, spans []leafSpan, cat catalog.Catalog) E
 	if len(arms) == 0 {
 		return nil
 	}
+	if len(arms) > parser.LongChain {
+		return balancedChain(parser.OpOr, arms)
+	}
 	out := arms[0]
 	for _, a := range arms[1:] {
 		out = &BinaryOp{Op: parser.OpOr, Left: out, Right: a}

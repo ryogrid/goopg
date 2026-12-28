@@ -182,7 +182,7 @@ func appendUsualValue(out []byte, c *catalog.Column, d *Datum) (stored []byte, o
 		return nil, false
 	}
 	switch name := c.Type.Name; name {
-	case "int4", "integer":
+	case "int4", "integer", "int":
 		if d.Kind != KindInt || d.Int != int64(int32(d.Int)) {
 			return nil, false
 		}
@@ -296,10 +296,10 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 	// untouched (no re-serialisation) but still validated for syntax — must
 	// agree with evalCast's `::json` arm (Hard-won Rule #2). M0134-0120.
 	if tname == "jsonb" {
-		return canonicalizeJSONB(s)
+		return canonicalizeJSONB(nil, s)
 	}
 	if tname == "json" {
-		if err := validateJSONText(s); err != nil {
+		if err := validateJSONText(nil, s); err != nil {
 			return "", err
 		}
 		return s, nil

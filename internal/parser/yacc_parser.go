@@ -12986,7 +12986,8 @@ yystack:
 
 	yyp++
 	if yyp >= len(yyS) {
-		nyys := make([]yySymType, len(yyS)*2)
+		limit := yylex.(*lexerState).stackLimit(); if len(yyS) >= limit { yylex.Error(memoryExhausted); return 2 }
+		nyys := make([]yySymType, min(len(yyS)*2, limit))
 		copy(nyys, yyS)
 		yyS = nyys
 	}
@@ -13104,7 +13105,8 @@ yydefault:
 	// yyp is now the index of $0. Perform the default action. Iff the
 	// reduced production is ε, $1 is possibly out of range.
 	if yyp+1 >= len(yyS) {
-		nyys := make([]yySymType, len(yyS)*2)
+		limit := yylex.(*lexerState).stackLimit(); if len(yyS) >= limit { yylex.Error(memoryExhausted); return 2 }
+		nyys := make([]yySymType, min(len(yyS)*2, limit))
 		copy(nyys, yyS)
 		yyS = nyys
 	}

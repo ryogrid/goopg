@@ -25,7 +25,7 @@ func TestAppendUsualValueAgreesWithEncoder(t *testing.T) {
 		typ    catalog.Type
 		values []Datum
 	}{
-		{catalog.Type{Name: "int4"}, ints[:3]}, {catalog.Type{Name: "integer"}, ints[4:]}, {catalog.Type{Name: "int8"}, ints}, {catalog.Type{Name: "bigint"}, ints},
+		{catalog.Type{Name: "int4"}, ints[:3]}, {catalog.Type{Name: "integer"}, ints[4:]}, {catalog.Type{Name: "int"}, ints[:3]}, {catalog.Type{Name: "int8"}, ints}, {catalog.Type{Name: "bigint"}, ints},
 		{catalog.Type{Name: "date"}, times}, {catalog.Type{Name: "timestamp"}, times}, {catalog.Type{Name: "timestamptz"}, times},
 		{catalog.Type{Name: "timestamp", Args: n(0)}, times},
 		{catalog.Type{Name: "numeric"}, numerics}, {catalog.Type{Name: "numeric", Args: []int64{30, 2}}, numerics},

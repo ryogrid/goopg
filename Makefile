@@ -217,7 +217,8 @@ gen-parser:
 	cd internal/parser && $(GOYACC) -o yacc_parser.go -v y.output ../../tmp/goopg_grammar.y 2> yacc_stderr.txt \
 		|| { cat yacc_stderr.txt; exit 1; }
 	sed -i -e 's/^const yyInitialStackSize = 16$$/const yyInitialStackSize = 64/' \
-		-e 's/^\tfor i := 0; i < len(yyTok3); i += 2 {/\tfor i := tok3Index(char); i < len(yyTok3); i += 2 {/' internal/parser/yacc_parser.go # see parser_pool.go
+		-e 's/^\tfor i := 0; i < len(yyTok3); i += 2 {/\tfor i := tok3Index(char); i < len(yyTok3); i += 2 {/' \
+		-e 's/^\t\tnyys := make(\[\]yySymType, len(yyS)\*2)$$/\t\tlimit := yylex.(*lexerState).stackLimit(); if len(yyS) >= limit { yylex.Error(memoryExhausted); return 2 }\n\t\tnyys := make([]yySymType, min(len(yyS)*2, limit))/' internal/parser/yacc_parser.go # see parser_pool.go, depth.go
 	go run ./cmd/gen-tokennums-go
 	@conflicts=$$(grep -cE '^ *[0-9]+:.*(shift/reduce|reduce/reduce) conflict' internal/parser/y.output 2>/dev/null || echo 999); \
 	if [ "$$conflicts" -ne 59 ]; then \

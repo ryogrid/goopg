@@ -789,7 +789,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err := checkRowConstraintsForWrite(ctx, o.plan.Table, dst, dst.Columns, row, o.unchecked); err != nil {
 		return err
 	}
-	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos()); err != nil {
+	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos(), false); err != nil {
 		return err
 	}
 	rel := ctx.Catalog.RelFileNode(dst)
@@ -1119,7 +1119,7 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 	if ok, err = t.stamp(false); err != nil || !ok {
 		return stored, ok, err
 	}
-	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0); err != nil {
+	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0, false); err != nil {
 		return stored, false, err
 	}
 	if stored, err = writeHeapRowReturning(ctx, t.rel, t.cols, newRow); err != nil {

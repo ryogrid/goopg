@@ -1,0 +1,75 @@
+-- A renamed label is in the bounds of the partitions, before and after another partition is added.
+create type e as enum ('a', 'b', 'c'); create table t (k e, v int) partition by list (k);
+CREATE TYPE
+CREATE TABLE
+create table ta partition of t for values in ('a'); create table tb partition of t for values in ('b'); insert into t values ('a', 1);
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+alter type e rename value 'a' to 'x'; insert into t values ('x', 1); select * from t where k = 'x'; explain (costs off) select * from t where k = 'x'; select pg_get_expr(relpartbound, oid) from pg_class where relispartition order by 1;
+ALTER TYPE
+INSERT 0 1
+ k | v 
+---+---
+ x | 1
+ x | 1
+(2 rows)
+
+       QUERY PLAN       
+------------------------
+ Seq Scan on ta t
+   Filter: (k = 'x'::e)
+(2 rows)
+
+     pg_get_expr     
+---------------------
+ FOR VALUES IN ('b')
+ FOR VALUES IN ('x')
+(2 rows)
+
+alter type e add value 'aa' before 'b'; create table taa partition of t for values in ('aa'); insert into t values ('aa', 7); select * from t where k = 'aa'; select * from t where k < 'b' order by k;
+ALTER TYPE
+CREATE TABLE
+INSERT 0 1
+ k  | v 
+----+---
+ aa | 7
+(1 row)
+
+ k  | v 
+----+---
+ x  | 1
+ x  | 1
+ aa | 7
+(3 rows)
+
+begin; alter type e rename value 'x' to 'y'; insert into t values ('y', 9); rollback; insert into t values ('x', 10); select tableoid::regclass, * from t order by v;
+BEGIN
+ALTER TYPE
+INSERT 0 1
+ROLLBACK
+INSERT 0 1
+ tableoid | k  | v  
+----------+----+----
+ ta       | x  |  1
+ ta       | x  |  1
+ taa      | aa |  7
+ ta       | x  | 10
+(4 rows)
+
+alter type e rename value 'b' to 'bb'; create table tz partition of t default; insert into t values ('bb', 11), ('c', 12); create table tb2 partition of t for values in ('bb');
+ALTER TYPE
+CREATE TABLE
+INSERT 0 2
+ERROR:  partition "tb2" would overlap partition "tb"
+LINE 1: create table tb2 partition of t for values in ('bb');
+                                                       ^
+select relname, pg_get_expr(relpartbound, oid) from pg_class where relispartition order by 1;
+ relname |     pg_get_expr      
+---------+----------------------
+ ta      | FOR VALUES IN ('x')
+ taa     | FOR VALUES IN ('aa')
+ tb      | FOR VALUES IN ('bb')
+ tz      | DEFAULT
+(4 rows)
+

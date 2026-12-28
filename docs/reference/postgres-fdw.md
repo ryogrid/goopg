@@ -245,6 +245,22 @@ keys, and cannot be used with `MERGE` as the target or with `COPY ... TO`. `VACU
 with a warning.
 `ON CONFLICT DO UPDATE` is not supported either.
 
+## Text and collations with mixed servers
+
+goopg orders and compares text by its bytes, as the collation `C` does, whatever the locale of the database is.
+A PostgreSQL server whose database has another collation, for example `en_US.UTF-8`, orders text
+differently. If goopg and PostgreSQL servers are used together, conditions such as `t < 'a'` and `ORDER BY t`
+that are sent to the remote server follow its collation: rows can be missing, and an ordered read of
+several partitions (Merge Append) or a merge join can return wrong results. There is no error or warning.
+The original `postgres_fdw`, too, needs the same collation on both sides.
+
+Do one of these:
+
+- create the databases of all servers with the collation `C` (`initdb --locale=C`, or
+  `CREATE DATABASE ... TEMPLATE template0 LOCALE 'C'`), or
+- declare the text columns with `COLLATE "C"`, both in the table of the remote server and in the foreign table
+  (and in the partitioned table above it).
+
 ## goopg as the remote server
 
 The original `postgres_fdw` of PostgreSQL 18 can use goopg as its remote server. The

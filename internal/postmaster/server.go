@@ -2534,6 +2534,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		if extended.syncRequired && f.Type != libpq.MsgSync && f.Type != libpq.MsgTerminate {
 			continue
 		}
+		sess.AcceptReload()
 		s.refreshSessionRole(connTx)
 		connTx.Modules.MessageStart()
 		switch f.Type {

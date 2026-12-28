@@ -1140,6 +1140,8 @@ func routineContext(ctx *Context) *Context {
 	child := new(Context)
 	*child = *ctx
 	child.PLpgSQLCommitChain = nil
+	// The checks of the row that the caller is storing stay the caller's.
+	child.uniqueProbes, child.uniqueProbeRow, child.exprKeys = nil, nil, nil
 	return child
 }
 

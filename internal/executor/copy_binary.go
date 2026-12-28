@@ -3,10 +3,8 @@ package executor
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strings"
 
@@ -164,22 +162,6 @@ const tzDispLimitSecs = int32(16 * 60 * 60)
 // (postgres/src/backend/utils/adt/jsonb.c:93, :128). It is the ONLY structural
 // difference between the `json` and `jsonb` binary wire formats.
 const jsonbBinaryVersion = byte(1)
-
-// isValidJSONText reports whether s is a single well-formed JSON value, which is
-// the check jsonb_from_cstring performs on the text jsonb_recv extracts. The
-// decoder is configured exactly as evalJSONArrow's (UseNumber, so a number never
-// round-trips through float64), and the trailing-token check is what makes
-// `{} {}` invalid — encoding/json's Decode stops at the end of the first value,
-// while PG's parser requires the whole string to be one value.
-func isValidJSONText(s string) bool {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return false
-	}
-	return !dec.More() && dec.Decode(&v) == io.EOF
-}
 
 // --- type-specific binary encoders ---
 
@@ -475,7 +457,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		// (encodeValuePG canonicalises via coerceTextLikeDatum) for a value that
 		// reached this arm without passing through an input boundary. M0119-0006
 		// (64th slice).
-		s, err := canonicalizeJSONB(s)
+		s, err := canonicalizeJSONB(nil, s)
 		if err != nil {
 			return nil, err
 		}
@@ -771,9 +753,8 @@ func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 				Message: fmt.Sprintf("unsupported jsonb version number %d", payload[0])}
 		}
 		s := string(payload[1:])
-		if !isValidJSONText(s) {
-			return Datum{}, &ExecError{Code: "22P02",
-				Message: "invalid input syntax for type json"}
+		if err := validateJSONText(nil, s); err != nil {
+			return Datum{}, err
 		}
 		return NewStringDatum(s), nil
 	case "numeric", "decimal":

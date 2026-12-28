@@ -8,6 +8,8 @@ import (
 	"math"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/multixact"
@@ -295,14 +297,22 @@ func (w *AutovacuumWorker) process(ctx *Context, t vacuumTarget, need Autovacuum
 	if t.heapRel != nil {
 		rel = *t.heapRel
 	}
+	canceled := func() bool { return false }
+	if !need.Wraparound {
+		var done func()
+		canceled, done = cancelableAutovacuum(ctx)
+		defer done()
+	}
 	ctx.VacuumDelay = vacuumDelay(ctx, func() (float64, int) { return w.costs(ctx, tbl, balance) }, func() error {
+		if canceled() {
+			return errAutovacuumCanceled
+		}
 		if ctx.Ctx.Err() != nil {
 			return &ExecError{Code: "57P01", Message: "terminating autovacuum process due to administrator command"}
 		}
-		// Somebody who wants to work on the table's file waits until the
-		// deadlock check, and then cancels a worker that is in the way.
+		// The same for one who waits at the gate, without a lock identity.
 		if !need.Wraparound && vacuum.RelationWantedFor(rel) > w.deadlockTimeout(ctx) {
-			return &ExecError{Code: "57014", Message: "canceling autovacuum task"}
+			return errAutovacuumCanceled
 		}
 		return nil
 	})
@@ -317,6 +327,9 @@ func (w *AutovacuumWorker) process(ctx *Context, t vacuumTarget, need Autovacuum
 		logAfter = int64(tbl.LogAutovacuumMinDuration)
 	}
 	report := func(err error, verb string, start time.Time, msg func() string) bool {
+		if err != nil && canceled() {
+			err = errAutovacuumCanceled // it can have stopped at any wait
+		}
 		switch {
 		case errors.Is(err, errLockNotAvailable):
 			if logAfter >= 0 {
@@ -357,6 +370,44 @@ func (w *AutovacuumWorker) process(ctx *Context, t vacuumTarget, need Autovacuum
 	}
 }
 
+var errAutovacuumCanceled = &ExecError{Code: "57014", Message: "canceling autovacuum task"}
+
+// autovacuumCancel has, for the lock identity of a worker that works on a table, what
+// cancels that work. A worker that prevents wraparound is not in it.
+var autovacuumCancel sync.Map // lmgr.BackendID -> func()
+
+// cancelableAutovacuum lets those who wait for a lock of ctx cancel its work, until
+// done is called.
+func cancelableAutovacuum(ctx *Context) (canceled func() bool, done func()) {
+	outer := ctx.Ctx
+	inner, cancel := context.WithCancel(outer)
+	var flag atomic.Bool
+	ctx.Ctx = inner
+	if ctx.BackendID != 0 {
+		autovacuumCancel.Store(ctx.BackendID, func() {
+			flag.Store(true)
+			cancel()
+		})
+	}
+	return flag.Load, func() {
+		autovacuumCancel.Delete(ctx.BackendID)
+		cancel()
+		ctx.Ctx = outer
+	}
+}
+
+// cancelBlockingAutovacuum is what ProcSleep does when the deadlock check found that
+// an autovacuum worker holds the lock that b waits for (DS_BLOCKED_BY_AUTOVACUUM).
+func cancelBlockingAutovacuum(b lmgr.BackendID, tag lmgr.LockTag, mode lmgr.Mode) {
+	for h, held := range tableLockMgr.Holders(tag) {
+		if h != b && lmgr.ConflictsWith(mode, held) {
+			if cancel, ok := autovacuumCancel.Load(h); ok {
+				cancel.(func())()
+			}
+		}
+	}
+}
+
 func (w *AutovacuumWorker) deadlockTimeout(ctx *Context) time.Duration {
 	return time.Duration(settingFloat(ctx, "deadlock_timeout", 1000) * float64(time.Millisecond))
 }
@@ -382,6 +433,7 @@ func (w *AutovacuumWorker) costs(ctx *Context, tbl *catalog.Table, balance bool)
 }
 
 func (w *AutovacuumWorker) vacuum(ctx *Context, t vacuumTarget, rel storage.RelFileNode, wraparound bool) (stats vacuum.Stats, err error) {
+	defer tableLockMgr.ReleaseAll(ctx.BackendID)
 	var release func()
 	if t.heapRel != nil {
 		ok := true
@@ -392,7 +444,7 @@ func (w *AutovacuumWorker) vacuum(ctx *Context, t vacuumTarget, rel storage.RelF
 		}
 	} else {
 		if wraparound {
-			err = ctx.acquireRelLockMaybeTransient(rel, lmgr.ShareUpdateExclusiveLock)
+			err = ctx.lockForMaintenance(rel, lmgr.ShareUpdateExclusiveLock)
 		} else if !ctx.tryAcquireMaintenanceLock(rel, lmgr.ShareUpdateExclusiveLock) {
 			err = errLockNotAvailable
 		}
@@ -414,6 +466,7 @@ func (w *AutovacuumWorker) vacuum(ctx *Context, t vacuumTarget, rel storage.RelF
 
 // analyze is analyze_rel in a transaction of its own.
 func (w *AutovacuumWorker) analyze(ctx *Context, tbl *catalog.Table) (err error) {
+	defer tableLockMgr.ReleaseAll(ctx.BackendID)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	if !ctx.tryAcquireMaintenanceLock(rel, lmgr.ShareUpdateExclusiveLock) {
 		return errLockNotAvailable

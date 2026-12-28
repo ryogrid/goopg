@@ -248,7 +248,7 @@ func PGSettingShortDesc(name string) string {
 	if m, ok := pgSettingsMeta[lname]; ok {
 		return m.ShortDesc
 	}
-	if mv, ok := builtinRegistry().moduleVars[lname]; ok {
+	if mv, ok := builtinRegistry().tables.Load().moduleVars[lname]; ok {
 		return mv.v.ShortDesc
 	}
 	return customSettingShortDescs[lname]
@@ -280,6 +280,9 @@ func pgSettingsRows(all []*Variable, eff func(*Variable) (value, source, reset s
 		boot := v.BootVal
 		if canon, err := v.canonicalize(v.BootVal); err == nil {
 			boot = canon
+		}
+		if v.Name == "max_stack_depth" { // the postmaster raises it
+			boot = "100kB"
 		}
 		row := []string{
 			meta.Name,

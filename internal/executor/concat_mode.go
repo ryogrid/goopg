@@ -291,8 +291,11 @@ func jsonbConcat(l, r string) (Datum, error) {
 func parseJSONBText(s string) (jsonbValue, error) {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
-	v, err := parseJSONBValue(dec)
+	v, err := parseJSONBValue(nil, dec, 0)
 	if err != nil {
+		if ee, ok := err.(*ExecError); ok {
+			return jsonbValue{}, ee
+		}
 		return jsonbValue{}, invalidJSONBError()
 	}
 	if _, err := dec.Token(); err != io.EOF {

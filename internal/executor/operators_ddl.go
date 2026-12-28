@@ -3773,6 +3773,17 @@ func (o *ddlOp) touchHeapMainForkFile(tbl *catalog.Table) error {
 	return o.ctx.Pool.CreateFile(o.ctx.Catalog.RelFileNode(tbl))
 }
 
+// markTemp makes a new relation a temporary one of the session. Other sessions
+// can find it already.
+func (o *ddlOp) markTemp(tbl *catalog.Table) {
+	owner := sessionTempOwner(o.ctx)
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		im.SetTempOwner(tbl, owner)
+		return
+	}
+	tbl.Temp, tbl.TempOwner = true, owner
+}
+
 func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if s.ForeignServer == "" {
 		if err := checkNoForeignOptions(s); err != nil {
@@ -5548,10 +5559,11 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		return err
 	}
 	tbl.OfTypeOID = ofTypeOID // typed table `OF type` → pg_class.reloftype (DU-002 slice 374)
-	tbl.Temp = s.Temporary
+	if s.Temporary {
+		o.markTemp(tbl)
+	}
 	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
-		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
 		// Lazily establish the session's per-backend temp namespace
 		// (pg_temp_<id>) so the relation renders in it and
@@ -6647,10 +6659,11 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err := o.createHeapInitFork(tbl); err != nil {
 		return err
 	}
-	tbl.Temp = s.Temporary
+	if s.Temporary {
+		o.markTemp(tbl)
+	}
 	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
-		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
 		if tbl.TempOwner != "" {
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -6865,10 +6878,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if err := o.createHeapInitFork(tbl); err != nil {
 		return err
 	}
-	tbl.Temp = s.Temporary
+	if s.Temporary {
+		o.markTemp(tbl)
+	}
 	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
-		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
 		if tbl.TempOwner != "" {
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -7633,8 +7647,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		// aggregates.sql's `drop table t1 cascade` dropped them (M0148-0001h
 		// cause 4).
 		if viewIsTemp {
-			vt.Temp = true
-			vt.TempOwner = sessionTempOwner(o.ctx)
+			o.markTemp(vt)
 		}
 		// A `WITH [CASCADED|LOCAL] CHECK OPTION` clause surfaces as the
 		// `check_option=<mode>` pg_class.reloption; pg_dump re-emits it as the
@@ -8498,7 +8511,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// ATTACH PARTITION validates it once every partition has a valid
 	// attached index (validatePartitionedIndex). M0148-0001c3a8a.
 	if tbl.PartitionMethod != "" && s.OnOnly {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 {
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 {
 			if pidx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
 				pidx.Invalid = true
 				if catalogHeapSyncAvailable(o.ctx) {
@@ -8781,13 +8794,15 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 	}
 
-	// DROP INDEX CONCURRENTLY: wait for all transactions that were active at
-	// DROP time to commit/abort before physically removing the index. This
-	// ensures no snapshot taken before the DROP can still reference the index.
-	// M0100-0009.
-	if s.Concurrent && o.ctx.TxnMgr != nil && o.ctx.Ctx != nil {
-		if err := o.ctx.TxnMgr.WaitForOlderSlotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle); err != nil {
-			return statementCanceled(err)
+	// The first WaitForLockers of index_drop: those who hold a lock on the table may
+	// use the index. The locks of ddlLocks.collect are held.
+	if s.Concurrent {
+		for _, name := range s.Names {
+			if idx, ok := o.lookupIndexWithSearch(name); ok && idx.Table != nil {
+				if err := o.ctx.waitForRelationLockers(o.ctx.Catalog.RelFileNode(idx.Table)); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -8842,7 +8857,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 				Hint:    fmt.Sprintf("You can drop constraint %s on table %s instead.", idx.Name, idx.Table.Name),
 			}
 		}
-		// The index, the tables below its table, then their indexes, as
+		// The table, the index, the tables below, then their indexes, as
 		// RangeVarCallbackForDropRelation does. CONCURRENTLY has waited for the
 		// older transactions; the lock keeps out those that planned with the
 		// index since (the second WaitForLockers of index_drop).
@@ -8929,11 +8944,11 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 
 // lockDropIndexTree acquires the full set of AccessExclusiveLocks that
 // PostgreSQL's DROP INDEX (non-CONCURRENTLY) takes, in PG's acquisition order:
-//  1. the target index relation itself (granted before any blocking),
-//  2. the index's table tree — sub-partitions and partitions, top-down — which
-//     blocks if a concurrent reader holds ACCESS SHARE on a leaf partition,
-//  3. the descendant child indexes (locked only after the table tree, i.e. after
-//     the DROP unblocks).
+//  1. the index's table,
+//  2. the target index itself,
+//  3. the partitions of the table, top-down, which blocks if a concurrent reader
+//     holds ACCESS SHARE on a leaf partition,
+//  4. the descendant child indexes.
 //
 // The ordering is load-bearing for the partition-drop-index-locking isolation
 // spec: a pg_locks snapshot taken while the DROP is blocked must show the target
@@ -8941,6 +8956,12 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 // Each acquire is transaction-scoped via acquireDDLLockTxn (a no-op in autocommit
 // and for system catalogs). M0118-0008.
 func (o *ddlOp) lockDropIndexTree(idx *catalog.Index) error {
+	// RangeVarCallbackForDropRelation: queries lock tables before their indexes.
+	if idx != nil && idx.Table != nil {
+		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(idx.Table), lmgr.AccessExclusiveLock); err != nil {
+			return err
+		}
+	}
 	if err := o.lockDropIndexSelf(idx); err != nil {
 		return err
 	}
@@ -9025,7 +9046,7 @@ func (o *ddlOp) lockPartitionSubtreeAccessExcl(im *catalog.InMemory, tbl *catalo
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		return err
 	}
-	for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
+	for _, child := range im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		if err := o.lockPartitionSubtreeAccessExcl(im, child, visited); err != nil {
 			return err
 		}
@@ -9038,7 +9059,7 @@ func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
 	if !ok {
 		return nil
 	}
-	for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
+	for _, child := range im.PartitionChildrenToRead(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 		for _, pb := range child.PartitionBounds {
 			if pb.IsDefault {
 				return o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(child), lmgr.AccessExclusiveLock)
@@ -10313,7 +10334,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// detach), reject naming that child. M0118-0008
 				// (detach-partition-concurrently-3, permutation s2detach2 after a
 				// cancelled s2detach).
-				for _, sib := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
+				for _, sib := range im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 					if sib.DetachPendingEpoch != 0 {
 						parentSchema := tbl.Schema
 						if parentSchema == "" {
@@ -12575,7 +12596,6 @@ func waitPgClassRowMarkReleased(ctx *Context, holderXID storage.TransactionID, r
 	if ctx.Tx.XID != storage.InvalidTransactionID {
 		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, holderXID) {
-			ctx.DeadlockVictim = true
 			return true, nil
 		}
 		defer deregisterWFG(ctx.Tx.XID)
@@ -15772,7 +15792,7 @@ func (o *ddlOp) hasInheritanceChildren(tbl *catalog.Table) bool {
 	if !ok {
 		return false
 	}
-	return len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 || len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
+	return len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 || len(im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
 }
 
 // markAttachedColumnsInherited marks every non-dropped CHILD column that has a
@@ -15978,7 +15998,7 @@ func (o *ddlOp) parentStillHasColumn(im *catalog.InMemory, parentOID, childOID u
 		}
 	}
 	if !live {
-		for _, child := range im.PartitionChildren(parentOID, ctxSeqDBOid(o.ctx)) {
+		for _, child := range im.PartitionChildrenToRead(parentOID, ctxSeqDBOid(o.ctx)) {
 			if child.OID == childOID {
 				live = true
 				break
@@ -20159,8 +20179,7 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		// M0146-0039: a TEMP sequence's row carries relpersistence 't' so a
 		// restart does not bring it back as a permanent sequence.
 		if temp {
-			seqTbl.Temp = true
-			seqTbl.TempOwner = sessionTempOwner(o.ctx)
+			o.markTemp(seqTbl)
 		}
 		if unlogged {
 			seqTbl.Unlogged = true
@@ -20554,7 +20573,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	tbl.IsPopulated = !s.WithNoData
 	tbl.Owner = o.currentDDLOwnerOID()
 	if temp {
-		tbl.Temp, tbl.TempOwner = true, sessionTempOwner(o.ctx)
+		o.markTemp(tbl)
 		o.adoptTempStorage(tbl)
 	}
 	// Store the SELECT AST as the view query (for REFRESH).

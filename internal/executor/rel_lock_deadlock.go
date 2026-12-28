@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"time"
 
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -91,7 +92,9 @@ func (c *Context) waitRelLock(ctx context.Context, b lmgr.BackendID, tag lmgr.Lo
 		return err
 	}
 	defer end()
-	return tableLockMgr.AcquireWithTimeout(ctx, b, tag, mode, c.deadlockTimeout())
+	timeout := c.deadlockTimeout()
+	defer time.AfterFunc(timeout, func() { cancelBlockingAutovacuum(b, tag, mode) }).Stop()
+	return tableLockMgr.AcquireWithTimeout(ctx, b, tag, mode, timeout)
 }
 
 // registerLockWait enters a wait of c for a lock into the graph until end is

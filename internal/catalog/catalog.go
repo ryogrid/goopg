@@ -4184,6 +4184,28 @@ type CompositeType struct {
 	// type was created in, mirroring UserCollation.NamespaceOID. M0119-0006
 	// (deferral ledger row 1355).
 	NamespaceOID uint32
+	// SameIn has the other schemas with a type of this name and these fields.
+	// goopg keeps one composite type per name, which stands for all of them.
+	SameIn []uint32
+}
+
+// Schemas lists the schemas in which the type is found.
+func (ct *CompositeType) Schemas() []uint32 { return append([]uint32{ct.NamespaceOID}, ct.SameIn...) }
+
+// standFor makes ct, which takes the place of old, stand for old as well if
+// their fields are the same.
+func (ct *CompositeType) standFor(old *CompositeType, ns uint32) {
+	if old.Base != nil || ct.Base != nil || !slices.Equal(old.Fields, ct.Fields) {
+		ct.SameIn = nil
+		return
+	}
+	var same []uint32
+	for _, in := range old.Schemas() {
+		if in = cmp.Or(in, PublicNamespaceOID); in != cmp.Or(ns, PublicNamespaceOID) && !slices.Contains(same, in) {
+			same = append(same, in)
+		}
+	}
+	ct.SameIn = same
 }
 
 // EffectiveNamespace is the type's schema, public where none was recorded.
@@ -5916,6 +5938,12 @@ func (c *InMemory) PartitionChildren(parentOID uint32, dbOid ...uint32) []*Table
 	ts := c.partitionChildrenUntracked(parentOID, dbOid...)
 	c.touch(ts...)
 	return ts
+}
+
+// PartitionChildrenToRead is PartitionChildren for a caller that changes none of
+// them: no statement has to keep a copy of each for its undo.
+func (c *InMemory) PartitionChildrenToRead(parentOID uint32, dbOid ...uint32) []*Table {
+	return c.partitionChildrenUntracked(parentOID, dbOid...)
 }
 
 func (c *InMemory) partitionChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
@@ -21131,6 +21159,14 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	return nil
 }
 
+// SetTempOwner makes the relation a temporary one of the session, under the lock
+// of those who look for a session's relations.
+func (c *InMemory) SetTempOwner(t *Table, owner string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.Temp, t.TempOwner = true, owner
+}
+
 // DropSessionTempObjects removes the temporary relations and enums of a
 // session from memory, and only there. executor.DropSessionTempRelations drops
 // the relations; this is for the enums and for relations it could not drop. It
@@ -22639,6 +22675,10 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 		ct = &CompositeType{Name: name, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
 		c.nextOID += 3
 		c.compositeTypes[k] = ct
+	} else if cmp.Or(ct.NamespaceOID, PublicNamespaceOID) != cmp.Or(nsOID, PublicNamespaceOID) {
+		old := *ct
+		ct.Fields = fields
+		ct.standFor(&old, nsOID)
 	}
 	ct.Fields = fields
 	return ct
@@ -22660,6 +22700,9 @@ func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
 	for _, ct := range cts {
 		ct.DBOid = dbOid
 		k := compositeKey(dbOid, ct.Name)
+		if old := c.compositeTypes[k]; old != nil && old.TempOwner == "" {
+			ct.standFor(old, ct.NamespaceOID)
+		}
 		c.compositeTypes[k] = ct
 		c.compositeTypeNames[k] = true
 		c.compositeTypeFields[k] = ct.Fields

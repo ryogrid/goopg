@@ -668,8 +668,12 @@ func (m *Manager) TopLevelXid(xid storage.TransactionID) storage.TransactionID {
 	}
 }
 
-// IsAborted reports whether xid was individually rolled back.
+// IsAborted reports whether xid was individually rolled back, or an error has aborted its
+// transaction.
 func (m *Manager) IsAborted(xid storage.TransactionID) bool {
+	if m.releasedCount.Load() > 0 && (m.xidWaitersReleased(xid) || m.xidWaitersReleased(m.TopLevelXid(xid))) {
+		return true
+	}
 	var v bool
 	if sm := m.attachedSubxactMap(); sm != nil {
 		v = sm.IsAborted(xid)

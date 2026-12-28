@@ -94,7 +94,7 @@ func collectParserColumns(e parser.Expr, visit func(*parser.ColumnRef)) {
 // exported fields, stopping at aggregate calls, nested SELECTs and any
 // expression `stop` claims (a grouping expression).
 func walkParserColumnRefs(v reflect.Value, visit func(*parser.ColumnRef), stop func(parser.Expr) bool, depth int) {
-	if depth > 64 || !v.IsValid() {
+	if depth > parser.MaxWalkDepth || !v.IsValid() {
 		return
 	}
 	switch v.Kind() {

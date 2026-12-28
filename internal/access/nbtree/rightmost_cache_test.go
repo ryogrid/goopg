@@ -5,8 +5,7 @@ package nbtree
 // NB-4: the descent stored the cache only when `op.Next == 0`, but readOpaque
 // translates the on-disk P_NONE sibling into storage.InvalidBlockNumber, so
 // the condition was never true on a rightmost page and the cache stayed empty
-// for the life of the tree; tryInsertOnCachedRightmost's mirror-image test
-// (`op.Next != 0`) would have declared every entry stale anyway. The whole
+// for the life of the tree; the insert's mirror-image test (`op.Next != 0`) would have declared every entry stale anyway. The whole
 // fast path was dead.
 //
 // NB-5: with the cache live, the entry point has to refuse a page that is
@@ -89,12 +88,10 @@ func TestRightmostLeafCacheRefusesUnlinkablePage(t *testing.T) {
 
 			before := itemsOnBlock(t, bt, blk)
 			it := item{ptr: storage.ItemPointer{Block: 7, Offset: 7}, key: EncodeInt4(9999)}
-			ok, err := bt.tryInsertOnCachedRightmost(blk, it)
-			if err != nil {
-				t.Fatalf("tryInsertOnCachedRightmost: %v", err)
-			}
-			if ok {
-				t.Errorf("inserted onto a %s page; want a cache miss", tc.name)
+			held := wlatch{bt: bt}
+			if _, ok := bt.latchCachedRightmost(&held, it.key, it); ok {
+				held.release()
+				t.Errorf("a %s page is taken for the insert; want a cache miss", tc.name)
 			}
 			if after := itemsOnBlock(t, bt, blk); after != before {
 				t.Errorf("%s page item count %d -> %d", tc.name, before, after)

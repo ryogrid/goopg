@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -472,6 +474,9 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+	// openIndexes has the indexes of the tables that the statement inserts into
+	// (index_insert.go).
+	openIndexes *openIndexes
 
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config
@@ -1071,18 +1076,6 @@ type Context struct {
 	// CTE that turns out to be read anyway still runs before its first row is
 	// needed. M0125-0054.
 	pendingDMLCTEs *cteDMLPrefixOp
-
-	// DeadlockVictim is set by the pg_class in-place lock waits
-	// (waitPgClassInplaceXID) when this statement is chosen as a deadlock
-	// victim and raises SQLSTATE 40P01. The wire dispatch layer reads it on the
-	// failure path to abort this transaction's MVCC state in place — clearing
-	// its proc-array slot and waking any WaitForXID waiter — while keeping the
-	// transaction block open, mirroring PostgreSQL's AbortTransaction releasing
-	// the XID the moment the deadlock is reported (the winner blocked on the
-	// victim's catalog-tuple xmax must unblock at the abort, not at the victim's
-	// later explicit ROLLBACK). Reset per statement. Design 0118-0115
-	// (intra-grant-inplace perm 8).
-	DeadlockVictim bool
 
 	// heldTupleLocks are the tuple locks of the statement (acquireTupleLock).
 	heldTupleLocks []heldTupleLock
@@ -2252,8 +2245,12 @@ func (c *Context) acquireRelLockHeld(rel storage.RelFileNode, mode lmgr.Mode) er
 	if c.BackendID == 0 {
 		return nil
 	}
-	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.FastLocks != nil)
+	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.releasesStatementLocks())
 }
+
+// releasesStatementLocks reports whether somebody releases what the statement's
+// identity holds when its transaction ends: a session, or an autovacuum worker.
+func (c *Context) releasesStatementLocks() bool { return c.FastLocks != nil || c.Autovacuum }
 
 // releaseStatementRelLock gives a lock of acquireRelLockHeld back before the
 // end of a statement that runs outside a transaction block.
@@ -2288,28 +2285,36 @@ func PlansOutdated() { tableLockMgr.CatalogChanged() }
 // NewFastPathLocks returns the fast-path lock slots for one connection.
 func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }
 
-// tryAcquireMaintenanceLock is the conditional (non-blocking) lock acquire that
-// backs VACUUM/ANALYZE (SKIP_LOCKED): it mirrors PostgreSQL's
-// ConditionalLockRelationOid, returning true when `mode` is free to take on rel
-// and false the instant a conflicting lock is held by any other backend (the
-// caller then skips the relation rather than waiting). The lock is released
-// immediately on success — goopg's VACUUM/ANALYZE is a self-contained statement
-// that needs the lock only to detect contention, not to hold off concurrent
-// access for its duration. System catalogs (OID < firstNormalObjectOID) are
-// never contended this way, so they always report available.
-//
-// The acquire runs under whichever backend identity is active — the transaction
-// backend inside an explicit block, else the per-statement backend — both of
-// which are minted from the same counter and unique, so the targeted Release
-// drops exactly this probe. A zero backend (no identity at all) reports
-// available. M0118-0008 (vacuum-skip-locked).
+// lockForMaintenance takes the lock of a VACUUM or ANALYZE on rel and holds it to
+// the end of the transaction. System catalogs are not locked.
+func (c *Context) lockForMaintenance(rel storage.RelFileNode, mode lmgr.Mode) error {
+	if rel.RelOid < firstNormalObjectOID {
+		return nil
+	}
+	return c.acquireRelLockHeld(rel, mode)
+}
+
+// lockIndexesOf is vac_open_indexes. No index comes or goes while VACUUM or ANALYZE
+// has locked the table.
+func (c *Context) lockIndexesOf(tbl *catalog.Table, mode lmgr.Mode) error {
+	for _, idx := range c.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(c.CurrentDatabaseOid)) {
+		if err := c.lockForMaintenance(c.Catalog.IndexRelFileNode(idx), mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tryAcquireMaintenanceLock is ConditionalLockRelationOid for VACUUM and ANALYZE
+// (SKIP_LOCKED) and for autovacuum: false if somebody has a conflicting lock. The
+// lock is held to the end of the transaction. System catalogs are not locked.
 func (c *Context) tryAcquireMaintenanceLock(rel storage.RelFileNode, mode lmgr.Mode) bool {
 	if rel.RelOid < firstNormalObjectOID {
 		return true
 	}
-	backend := c.BackendID
+	backend, held := c.BackendID, c.releasesStatementLocks()
 	if c.TxnLockBackendID != 0 {
-		backend = c.TxnLockBackendID
+		backend, held = c.TxnLockBackendID, true
 	}
 	if backend == 0 {
 		return true
@@ -2318,7 +2323,9 @@ func (c *Context) tryAcquireMaintenanceLock(rel storage.RelFileNode, mode lmgr.M
 	if err := tableLockMgr.TryAcquire(backend, tag, mode); err != nil {
 		return false
 	}
-	tableLockMgr.Release(backend, tag, mode)
+	if !held {
+		tableLockMgr.Release(backend, tag, mode)
+	}
 	return true
 }
 
@@ -2352,38 +2359,55 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	const pollInterval = 10 * time.Millisecond
-	waiting := false
-	for {
-		hasOther := false
-		for b := range tableLockMgr.Holders(tag) {
-			if b == c.TxnLockBackendID || b == c.BackendID {
-				continue
-			}
-			hasOther = true
-			break
-		}
-		if !hasOther {
-			if waiting && c.Activity != nil {
-				c.Activity.WaitEventEnd(c.ProcNum)
-			}
-			return nil
-		}
-		if !waiting {
-			waiting = true
-			if c.Activity != nil {
-				c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
+	// GetLockConflicts: those who come later are not waited for.
+	others := tableLockMgr.Holders(tag)
+	delete(others, c.TxnLockBackendID)
+	delete(others, c.BackendID)
+	left := func() bool {
+		now := tableLockMgr.Holders(tag)
+		maps.DeleteFunc(others, func(b lmgr.BackendID, _ lmgr.Mask) bool { return now[b] == 0 })
+		return len(others) > 0
+	}
+	if !left() {
+		return nil
+	}
+	waitFor := slices.Collect(maps.Keys(others))
+	end, err := c.registerLockWait(waitXact, func() (out []storage.TransactionID) {
+		now := tableLockMgr.Holders(tag)
+		for _, b := range waitFor {
+			// One that has ended may wait in the queue again with its next statement.
+			if n, ok := lockWaiterNode[b]; ok && now[b] != 0 {
+				out = append(out, n)
 			}
 		}
+		return out
+	})
+	if err != nil {
+		return tableLockDeadlock(err)
+	}
+	defer end()
+	if c.Activity != nil {
+		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
+		defer c.Activity.WaitEventEnd(c.ProcNum)
+	}
+	var expired <-chan time.Time
+	if d, ok := lockwait.Timeout(lockCtx); ok {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		expired = t.C
+	}
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for left() {
 		select {
 		case <-lockCtx.Done():
-			if c.Activity != nil {
-				c.Activity.WaitEventEnd(c.ProcNum)
-			}
 			return statementCanceled(lockCtx.Err())
-		case <-time.After(pollInterval):
+		case <-expired:
+			return statementCanceled(lockwait.ErrLockTimeout)
+		case <-poll.C:
 		}
 	}
+	return nil
 }
 
 // lockWaitCancelError maps the cancellation/timeout error returned by a

@@ -68,7 +68,7 @@ func ConfigArrayItem(name string, value *string) (string, error) {
 	v, ok := r.Get(lname)
 	pg, isPG := pgGUCs[lname]
 	if !ok && !isPG {
-		if mv, ok := r.moduleVars[lname]; ok {
+		if mv, ok := r.tables.Load().moduleVars[lname]; ok {
 			return mv.v.Name, nil
 		}
 		if err := customNameError(name, nil); err != nil {

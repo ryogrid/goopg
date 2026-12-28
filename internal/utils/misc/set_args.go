@@ -45,7 +45,7 @@ func builtinVarFlags(name string) (VarFlag, bool) {
 	builtinFlagsOnce.Do(func() {
 		r := builtinRegistry()
 		builtinFlags = make(map[string]VarFlag)
-		for _, v := range r.vars {
+		for _, v := range r.tables.Load().vars {
 			builtinFlags[strings.ToLower(v.Name)] = v.Flags
 		}
 	})

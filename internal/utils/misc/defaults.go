@@ -1068,6 +1068,15 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
 	}))
+	// 2 MB is what InitializeGUCOptionsFromEnvironment sets with the usual limit of 8 MB
+	// of the platform. It limits the depth of json and jsonb.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_stack_depth", Type: TypeInt, Unit: UnitKB, BootVal: "2MB",
+		MinVal: 100, MaxVal: math.MaxInt32,
+		Context: ContextSuset,
+		Scope:   ScopeSession | ScopeTransaction,
+		CheckFn: checkMaxStackDepth,
+	}))
 	// logical_decoding_work_mem (RESOURCES_MEM, PGC_USERSET, kB, default
 	// 64MB, min 64kB): the reorder buffer's memory limit, past which a
 	// walsender streams the largest in-progress transaction to a

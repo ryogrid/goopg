@@ -33,8 +33,7 @@ func TestVariableUnitConversion(t *testing.T) {
 		Name: "shared_buffers", Type: TypeInt, Unit: UnitKB,
 		BootVal: "128", Context: ContextPostmaster,
 	})
-	// File-driven set bypasses Context gating, exercising
-	// setFromFile via Registry.ApplyConfigEntries.
+	// Registry.ApplyConfigEntries bypasses Context gating.
 	r := NewRegistry()
 	r.MustRegister(v)
 	if err := r.ApplyConfigEntries([]ConfigEntry{
@@ -43,7 +42,7 @@ func TestVariableUnitConversion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 8MB / 1KB = 8192
-	if v.Value != "8192" {
+	if v, _ := r.Get("shared_buffers"); v.Value != "8192" {
 		t.Fatalf("got %q, want 8192", v.Value)
 	}
 }

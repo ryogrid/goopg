@@ -541,6 +541,9 @@ func joinPlannerAnd(conjs []Expr) Expr {
 	if len(conjs) == 0 {
 		return nil
 	}
+	if len(conjs) > parser.LongChain {
+		return balancedChain(parser.OpAnd, conjs)
+	}
 	out := conjs[0]
 	for _, c := range conjs[1:] {
 		out = &BinaryOp{Op: parser.OpAnd, Left: out, Right: c}

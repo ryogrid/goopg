@@ -2061,13 +2061,8 @@ func (s *state) appendPGCompat(payload []byte) (uint64, uint64, error) {
 		break
 	}
 	if err != nil {
-		// Same burned-reservation contract as tryAppend: curr already
-		// advanced past [start0, start0+total), so zero-fill + publish the
-		// range before releasing the claim — otherwise curr - tail exceeds
-		// reservedBytes and later writeReserved calls overshoot the ring
-		// window (TestPort_IsolationSuite cascade, 2026-09-19).
+		// The range holds an empty record instead (appendXLogPayload).
 		if total > 0 {
-			_ = s.walBuf.writeReserved(int64(start0), make([]byte, total))
 			s.core.PublishUpTo(int64(start0) + int64(total))
 		}
 		s.walBuf.releaseReservation(int64(reserveSize))
@@ -2244,19 +2239,12 @@ func (s *state) tryAppend(payload []byte) (start, end uint64, ok bool, err error
 			return 0, 0, false, nil
 		}
 		if err != nil {
-			// The LSN reservation is burned: reserveEmittedAndPublish already
-			// advanced curr past [start0, start0+total), and peer stripes may
-			// have reserved above it — the range cannot be unwound. Releasing
-			// the capacity claim without publishing leaves an uncounted hole
-			// (curr - tail > reservedBytes), after which tryReserve grants
-			// space curr has already consumed — the cascade that wedged the
-			// server in TestPort_IsolationSuite (2026-09-19). Zero-fill the
-			// range so a subsequent drain writes durable zeros (a clean
-			// end-of-WAL for replay, never stale ring bytes that might decode
-			// as a record), then publish over it so tail covers the burn and
-			// the claim can be released without breaking the invariant.
+			// curr is behind [start0, start0+total) already, and peer stripes
+			// may have reserved above it. The range holds an empty record
+			// instead (appendXLogPayload). It is published before the claim is
+			// released: with curr - tail > reservedBytes tryReserve would grant
+			// space twice (TestPort_IsolationSuite, 2026-09-19).
 			if total > 0 {
-				_ = s.walBuf.writeReserved(int64(start0), make([]byte, total))
 				s.core.PublishUpTo(int64(start0) + int64(total))
 			}
 			s.walBuf.releaseReservation(int64(reserveSize))
@@ -2501,7 +2489,11 @@ func (s *state) walSyncStage(rq writeRqst) error {
 		// the default; fsync additionally flushes inode metadata.
 		// See docs/design/0007-0002-fdatasync-commit-path.md.
 		if err := s.doSync(f); err != nil {
-			return fmt.Errorf("wal: %s %s: %w", s.cfg.SyncMethod, f.Name(), err)
+			// The kernel can have dropped the pages and report success the
+			// next time (issue_xlog_fsync).
+			err = fmt.Errorf("wal: could not %s file %s: %w", s.cfg.SyncMethod, f.Name(), err)
+			walPanic(err)
+			return err
 		}
 		if s.walBufferCounters != nil {
 			s.walBufferCounters.fsyncCount.Add(1)
