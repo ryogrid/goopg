@@ -8218,7 +8218,8 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		targetExpr := t.Expr
 		var srfCastType string
 		if castExpr, isCast := targetExpr.(*parser.CastExpr); isCast {
-			if _, isFc := castExpr.Operand.(*parser.FuncCall); isFc {
+			// A cast with a length is an expression above the function.
+			if _, isFc := castExpr.Operand.(*parser.FuncCall); isFc && len(castExpr.Typmods) == 0 {
 				targetExpr = castExpr.Operand
 				srfCastType = castExpr.Type.Name
 			}
@@ -8650,7 +8651,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 func arrayFuncType(x *FuncCall) catalog.Type {
 	for _, a := range x.Args {
 		if t := exprType(a); t.IsArray || strings.HasSuffix(t.Name, "[]") {
-			return t
+			return withoutTypmod(t)
 		}
 		if strings.HasSuffix(strings.ToLower(x.Name), "array_fill") {
 			if t := exprType(a); t.Name != "" && t.Name != UnknownTypeName {
@@ -8670,6 +8671,16 @@ func unnestedArrayType(arr Expr) string {
 		return "oid[]"
 	}
 	return t
+}
+
+// sqlValueTypmod is the precision of CURRENT_TIMESTAMP(n) and its relatives.
+func sqlValueTypmod(x *FuncCall) []int64 {
+	if len(x.Args) == 1 {
+		if n, ok := x.Args[0].(*IntegerConst); ok {
+			return []int64{min(n.Value, 6)}
+		}
+	}
+	return nil
 }
 
 // unnestElemType is the type of the elements of an array, whatever its dimensions.
@@ -13804,7 +13815,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if len(withinGroupKeys) > 0 {
 			wgType := exprType(withinGroupKeys[0].Expr)
 			if wgType.Name != "" && wgType.Name != "unknown" {
-				outType = wgType
+				outType = withoutTypmod(wgType)
 			} else {
 				outType = catalog.Type{Name: "numeric"}
 			}
@@ -13822,7 +13833,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if len(withinGroupKeys) > 0 {
 			wgType := exprType(withinGroupKeys[0].Expr)
 			if wgType.Name != "" && wgType.Name != "unknown" {
-				outType = wgType
+				outType = withoutTypmod(wgType)
 			} else {
 				outType = catalog.Type{Name: "numeric"}
 			}
@@ -18609,15 +18620,17 @@ func exprType(e Expr) catalog.Type {
 			// pg_proc: all four return timestamptz. Typing them timestamp sent
 			// the instant as a UTC wall clock and made AT TIME ZONE rotate the
 			// wrong way. M0149-0001h1a75.
-			return catalog.Type{Name: "timestamptz"}
+			return catalog.Type{Name: "timestamptz", Args: sqlValueTypmod(x)}
 		case "scale", "min_scale":
 			return catalog.Type{Name: "int4"}
 		case "trim_scale":
 			return catalog.Type{Name: "numeric"}
 		case "current_time":
-			return catalog.Type{Name: "timetz"}
+			return catalog.Type{Name: "timetz", Args: sqlValueTypmod(x)}
 		case "localtime":
-			return catalog.Type{Name: "time"}
+			return catalog.Type{Name: "time", Args: sqlValueTypmod(x)}
+		case "localtimestamp":
+			return catalog.Type{Name: "timestamp", Args: sqlValueTypmod(x)}
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
@@ -18890,13 +18903,13 @@ func exprType(e Expr) catalog.Type {
 				if fc, ok := x.Args[0].(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
 					// The element of a multidimensional constructor is the
 					// scalar, however many subscripts (refrestype).
-					et := exprType(typedElement(fc.Args))
+					et := typeWithCommonTypmod(exprType(typedElement(fc.Args)), fc.Args)
 					if et.IsArray {
 						et.IsArray = false
 						return et
 					}
 					if base, ok := strings.CutSuffix(et.Name, "[]"); ok {
-						return catalog.Type{Name: base}
+						return catalog.Type{Name: base, Args: et.Args}
 					}
 					return et
 				}
@@ -18905,7 +18918,7 @@ func exprType(e Expr) catalog.Type {
 					if schema := sq.Plan.Output(); len(schema) > 0 {
 						arrT := schema[0].Type
 						if strings.HasSuffix(arrT.Name, "[]") {
-							return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2]}
+							return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2], Args: arrT.Args}
 						}
 					}
 				}
@@ -18921,7 +18934,7 @@ func exprType(e Expr) catalog.Type {
 					return catalog.Type{Name: arrT.Name, Args: append([]int64(nil), arrT.Args...), RowTypeOID: arrT.RowTypeOID}
 				}
 				if strings.HasSuffix(arrT.Name, "[]") {
-					return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2]}
+					return catalog.Type{Name: arrT.Name[:len(arrT.Name)-2], Args: arrT.Args}
 				}
 				// oidvector / int2vector subscripts are 0-based arrays of
 				// oid / int2 (pg_proc.proargtypes[0], pg_index.indkey[0]).
@@ -19101,7 +19114,7 @@ func exprType(e Expr) catalog.Type {
 				return catalog.Type{Name: "record"}
 			}
 			if len(x.Args) == 1 {
-				return unnestElemType(x.Args[0])
+				return typeWithoutTypmod(unnestElemType(x.Args[0]))
 			}
 			return catalog.Type{Name: "text"}
 		}
@@ -19126,7 +19139,7 @@ func exprType(e Expr) catalog.Type {
 		// more (get_promoted_array_type).
 		if x.Plan != nil {
 			if sch := x.Plan.Output(); len(sch) > 0 && sch[0].Type.Name != "" && sch[0].Type.Name != UnknownTypeName {
-				return catalog.Type{Name: strings.TrimSuffix(sch[0].Type.Name, "[]") + "[]", IsArray: true}
+				return catalog.Type{Name: strings.TrimSuffix(sch[0].Type.Name, "[]") + "[]", Args: sch[0].Type.Args, IsArray: true}
 			}
 		}
 		return catalog.Type{Name: "text[]", IsArray: true}
@@ -19289,6 +19302,11 @@ func resolveValuesColumnType(planRows [][]Expr, col int) catalog.Type {
 	}
 	if n := typ.Name; n == "" || n == "unknown" {
 		return catalog.Type{Name: "text"}
+	}
+	for r := range planRows {
+		if col < len(planRows[r]) {
+			typ = typeWithCommonTypmod(typ, planRows[r][col:col+1])
+		}
 	}
 	return typ
 }

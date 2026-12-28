@@ -13,7 +13,7 @@ import (
 // valueWindowFunc is lag, lead, first_value, last_value or nth_value: its result has the
 // type of its first argument, or for a default of another type the one common to both.
 func valueWindowFunc(cat catalog.Catalog, pos int, name string, args []Expr) (w WindowFunc, err error) {
-	w = WindowFunc{pos: pos, Name: name, Type: exprType(args[0]), Args: args}
+	w = WindowFunc{pos: pos, Name: name, Type: typeWithoutTypmod(exprType(args[0])), Args: args}
 	if cat == nil {
 		return w, nil
 	}
