@@ -56,6 +56,29 @@ func pruneDummyUnionAllArms(n Node) Node {
 	return &cp
 }
 
+// loneAppendMember is the number of the one member of a simple UNION ALL that
+// pruneDummyUnionAllArms leaves, if PostgreSQL keeps it as a subquery; else 0.
+func loneAppendMember(n Node) int {
+	if s, ok := n.(*SetOp); ok && unionAllChainTypesDiffer(s) {
+		return 0
+	}
+	left, number := 0, 0
+	var visit func(n Node, member int)
+	visit = func(n Node, member int) {
+		if s, ok := n.(*SetOp); ok && s.Op == parser.SetOpUnion && s.All && s.appendRel != nil {
+			visit(s.Left, s.appendMemberLeft)
+			visit(s.Right, s.appendMemberRight)
+		} else if !isDummyRelNode(n) {
+			left, number = left+1, member
+		}
+	}
+	visit(n, 0)
+	if left != 1 {
+		return 0
+	}
+	return number
+}
+
 // onlySetOpMember marks the relation of a member that is left alone: it is not the one
 // that the query reads. simple is for one that needs no Subquery Scan. In a chain of
 // three the outer link does not know that of the first member; its scan is marked by the

@@ -1,0 +1,169 @@
+-- The one member of a UNION ALL that is left keeps its scan "*SELECT* n" where it is
+-- not a plain SELECT without conditions, and is read for no more than what is used.
+create schema lms;
+CREATE SCHEMA
+set search_path = lms;
+SET
+set max_parallel_workers_per_gather = 0;
+SET
+create table a (id int, k int, v int);
+CREATE TABLE
+create table b (id int, k int, v int);
+CREATE TABLE
+insert into a select i, i % 3, nullif(i, 4) from generate_series(1, 6) i;
+INSERT 0 6
+insert into b values (1, 10, 100), (2, 20, null), (5, null, 500);
+INSERT 0 3
+analyze a, b;
+ANALYZE
+explain (verbose, costs off) select k from (select * from a where v > 2 union all select * from b where false) o;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Subquery Scan on "*SELECT* 1"
+   Output: "*SELECT* 1".k
+   ->  Seq Scan on lms.a
+         Output: NULL::integer, a.k, NULL::integer
+         Filter: (a.v > 2)
+(5 rows)
+
+explain (verbose, costs off) select k from (select * from b where false union all select * from a where v > 2) o;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Subquery Scan on "*SELECT* 2"
+   Output: "*SELECT* 2".k
+   ->  Seq Scan on lms.a
+         Output: NULL::integer, a.k, NULL::integer
+         Filter: (a.v > 2)
+(5 rows)
+
+explain (verbose, costs off) select k from (select * from a where false union all select * from a where v > 2 union all select * from b where false) o where v < 5;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Subquery Scan on "*SELECT* 2"
+   Output: "*SELECT* 2".k
+   ->  Seq Scan on lms.a
+         Output: NULL::integer, a.k, NULL::integer
+         Filter: ((a.v > 2) AND (a.v < 5))
+(5 rows)
+
+explain (verbose, costs off) select o from (select * from a where v > 2 union all select * from b where false) o;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Subquery Scan on "*SELECT* 1"
+   Output: ROW("*SELECT* 1".id, "*SELECT* 1".k, "*SELECT* 1".v)
+   ->  Seq Scan on lms.a
+         Output: a.id, a.k, a.v
+         Filter: (a.v > 2)
+(5 rows)
+
+explain (verbose, costs off) select count(*) from (select * from a where v > 2 union all select * from b where false) o;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Aggregate
+   Output: count(*)
+   ->  Subquery Scan on "*SELECT* 1"
+         ->  Seq Scan on lms.a
+               Output: NULL::integer, NULL::integer, NULL::integer
+               Filter: (a.v > 2)
+(6 rows)
+
+explain (verbose, costs off) select * from (select * from a where v > 2 union all select * from b where false) o;
+        QUERY PLAN        
+--------------------------
+ Seq Scan on lms.a
+   Output: a.id, a.k, a.v
+   Filter: (a.v > 2)
+(3 rows)
+
+explain (verbose, costs off) select x from (select k from a where v > 2 union all select k from b where false) o(x) where x = 1;
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on lms.a
+   Output: a.k
+   Filter: ((a.v > 2) AND (a.k = 1))
+(3 rows)
+
+explain (verbose, costs off) select k from (select a.k, b.v from a join b using (id) union all select k, v from b where false) o;
+              QUERY PLAN              
+--------------------------------------
+ Subquery Scan on "*SELECT* 1"
+   Output: "*SELECT* 1".k
+   ->  Hash Join
+         Output: a.k, NULL::integer
+         Hash Cond: (a.id = b.id)
+         ->  Seq Scan on lms.a
+               Output: a.id, a.k, a.v
+         ->  Hash
+               Output: b.id
+               ->  Seq Scan on lms.b
+                     Output: b.id
+(11 rows)
+
+explain (verbose, costs off) select k from (select * from a union all select * from b where false) o;
+    QUERY PLAN     
+-------------------
+ Seq Scan on lms.a
+   Output: a.k
+(2 rows)
+
+explain (verbose, costs off) select k from (select k, v from (select * from a offset 0) x union all select k, id from (select * from b offset 0) y) o;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Append
+   ->  Subquery Scan on x
+         Output: x.k
+         ->  Seq Scan on lms.a
+               Output: NULL::integer, a.k, NULL::integer
+   ->  Subquery Scan on y
+         Output: y.k
+         ->  Seq Scan on lms.b
+               Output: NULL::integer, b.k, NULL::integer
+(9 rows)
+
+select k from (select * from a where v > 2 union all select * from b where false) o order by 1;
+ k 
+---
+ 0
+ 0
+ 2
+(3 rows)
+
+select o from (select * from a where v > 2 union all select * from b where false) o order by 1;
+    o    
+---------
+ (3,0,3)
+ (5,2,5)
+ (6,0,6)
+(3 rows)
+
+select count(*) from (select * from a where v > 2 union all select * from b where false) o;
+ count 
+-------
+     3
+(1 row)
+
+select o.k, b.v from (select * from a where v > 1 union all select * from b where false) o join b on o.id = b.id order by 1, 2;
+ k |  v  
+---+-----
+ 2 | 500
+ 2 |    
+(2 rows)
+
+select k from (select k, v from (select * from a offset 0) x union all select k, id from (select * from b offset 0) y) o order by 1;
+ k  
+----
+  0
+  0
+  1
+  1
+  2
+  2
+ 10
+ 20
+   
+(9 rows)
+
+set client_min_messages = warning;
+SET
+drop schema lms cascade;
+DROP SCHEMA

@@ -47,21 +47,6 @@
 -                                      Output: orders_1.oid
 -                                      Remote SQL: SELECT oid FROM public.orders WHERE ((oid = $1::integer))
 +                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = $1::integer))
-#### 397 subquery,output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 WHERE cust < 5 UNION ALL SELECT * FROM orders_2 WHERE false UNION ALL SELECT * FROM orders_3 WHERE false) o ORDER BY oid;
- Sort
--  Output: "*SELECT* 1".oid
--  Sort Key: "*SELECT* 1".oid
--  ->  Subquery Scan on "*SELECT* 1"
--        Output: "*SELECT* 1".oid
--        ->  Foreign Scan on public.orders_1
--              Output: orders_1.oid, NULL::integer, NULL::text, NULL::date, NULL::numeric
--              Remote SQL: SELECT oid FROM public.orders WHERE ((cust < 5))
-+  Output: orders_1.oid
-+  Sort Key: orders_1.oid
-+  ->  Foreign Scan on public.orders_1
-+        Output: orders_1.oid
-+        Remote SQL: SELECT oid FROM public.orders WHERE ((cust < 5))
 #### 405 output
 # EXPLAIN SELECT o.b, n.b FROM (SELECT * FROM big_1 UNION ALL SELECT * FROM big_2 WHERE false) o JOIN numbers n ON n.a = o.a ORDER BY n.b;
 -Sort  (cost=934.82..941.22 rows=2560 width=8)

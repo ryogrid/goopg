@@ -1914,10 +1914,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	// The use is that of s: neither that of its WITH queries nor of the operands of a
 	// set operation, which compares all columns, also those that are not read above.
-	use := plannerSet.subquery
-	plannerSet.subquery = nil
+	use, memberOf, whole := plannerSet.subquery, plannerSet.memberOf, (*subqueryUse)(nil)
+	plannerSet.subquery, plannerSet.memberOf = nil, nil
 	if s.SetOp != nil || s.SetOpOperand != nil {
-		use = nil
+		use, whole = nil, use
 	}
 	checkInterrupts(plannerSet.ctx)
 	// The body of a view has not been analyzed.
@@ -2118,7 +2118,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// B-12e: and the statement's settings (plannerSet), resolved
 		// directly from this parameter — never parent/lateral — so each
 		// operand's join search prices under the session's GUCs.
-		left, err := planSelectWithSettings(s, cat, plannerSet, scope)
+		memberSet := plannerSet
+		if appendRel != nil && whole != nil {
+			memberSet.memberOf = whole.ofMembers(s.Targets)
+		}
+		left, err := planSelectWithSettings(s, cat, memberSet, scope)
 		leftSafe := err == nil && flatUnion && isSafeAppendMember(s, left, scope)
 		// Restore everything (plan cache may reuse the AST).
 		s.SetOp = savedSetOps[0]
@@ -2156,7 +2160,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// A-01(ii) cut 2: shares the statement scope (see left branch above).
 			// B-12e: and the statement's settings (plannerSet) — same
 			// hand-threading as the left branch.
-			right, rerr := planSelectWithSettings(seg.stmt, cat, plannerSet, scope)
+			right, rerr := planSelectWithSettings(seg.stmt, cat, memberSet, scope)
 			if seg.cutAt != nil {
 				seg.cutAt.SetOp = savedSetOps[i+1] // restore for plan-cache
 			}
@@ -2353,6 +2357,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		// M0146-0112: a UNION ALL member that is a dummy rel (a constant-false
 		// WHERE) is dropped, as PG's Append skips it.
+		if whole != nil {
+			whole.loneMember = loneAppendMember(left)
+		}
 		left = pruneDummyUnionAllArms(left)
 		// Restore final ORDER BY / LIMIT / OFFSET.
 		s.OrderBy = savedOrderBy
@@ -2491,7 +2498,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			change.rewritten = s
 		}
 		from := plannerSet
-		from.subquery = use
+		from.subquery = cmp.Or(use, memberOf)
 		from.subqueryFraction = subqueryTupleFraction(s, tupleFraction, cat)
 		node, ctx, err = planFromClause(s, cat, from, scope)
 		if err != nil {
@@ -7764,13 +7771,18 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
 		markPartialWall(inner)
 	}
-	needsScan := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner)
+	needsScan, scanAlias := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner), rv.Alias
+	if ps.subquery != nil && ps.subquery.loneMember > 0 {
+		// setrefs removes the Append, not the scan of the member.
+		needsScan, scanAlias = true, appendMemberName(ps.subquery.loneMember)
+	}
 	if needsScan || appendrelSubquery {
-		markForeignOutputsOf(inner, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+		markForeignOutputsOf(inner, rv.Subquery, ps.subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
 	}
 	if needsScan {
-		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
+		inner = &SubqueryScan{pos: rv.Pos(), Alias: scanAlias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
+		inner.(*SubqueryScan).loneMember = scanAlias != rv.Alias
 		if partialWallAt(inner.(*SubqueryScan).Child) {
 			markPartialWall(inner)
 		}
