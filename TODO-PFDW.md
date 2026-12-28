@@ -532,8 +532,13 @@ data directories of older versions (P14-22 and the like come last).
   width and not that of the partial groups, so with a small `work_mem` the split looked too expensive. Test: script
   tables/parallel_grouping_disabled. Left: no Sort above a Gather for the final step (`enable_gathermerge = off`), no hashed partial
   step for DISTINCT and GROUP BY without aggregates
-- [ ] P17-210 `SET work_mem` in a message with several statements holds for the planner at once, for the memory limits of the executor only
-  from the next message on
+- [x] P17-210 (done) `SET work_mem` in a message with several statements, in the SET clause of a function or by set_config held for the planner
+  at once, for the memory limits of the executor only from the next message on; so did `default_statistics_target`, `max_parallel_workers`,
+  `min_parallel_table_scan_size` and `parallel_leader_participation`. `COPY (query) TO` on its own had no memory limit and no workers. Test:
+  script tables/settings_within_message
+- [ ] P17-219 Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
+  function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
+  the lock manager, as in PostgreSQL
 - [x] P18-131 (done, test: script types/collate_clause) `ORDER BY 1 COLLATE "C"` sorted by the first column; PostgreSQL refuses it (`collations are not supported by type integer`)
 - [ ] P18-132 The database shows the collation C (`datcollate`, `datctype`), but upper and lower know all of Unicode, and collations of the
   operating system (`en_US.utf8`) do not exist

@@ -256,13 +256,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
 	}
-	ectx.StatsTarget = sessionStatsTarget(sess)
-	ectx.WorkMem = sessionWorkMem(sess)
-	ectx.MaxParallelWorkersPerGather = sessionMaxParallelWorkersPerGather(sess)
-	ectx.MaxParallelWorkers = sessionMaxParallelWorkers(sess)
-	ectx.MinParallelTableScanBlocks = sessionMinParallelTableScanSize(sess)
-	ectx.ParallelLeaderParticipation = sessionParallelLeaderParticipation(sess)
-	ectx.DebugParallelQuery = sessionDebugParallelQuery(sess)
+	ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
 		ectx.GetSetting = func(name string) (string, bool) {

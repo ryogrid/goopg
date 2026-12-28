@@ -109,10 +109,10 @@ func (o *memoizeOp) Schema() optimizer.Schema { return o.child.Schema() }
 // (costMemoizeRescan). 0 is no limit. The planner's estimate of the entries does not
 // limit the cache: if it is too low, the cache would evict what it needs next.
 func memoizeBudget(ctx *Context) int64 {
-	if ctx.WorkMem <= 0 {
+	if ctx.limits().WorkMem <= 0 {
 		return 0
 	}
-	return hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+	return hashsize.HashMemLimit(ctx.limits().WorkMem, ctxHashMemMultiplier(ctx))
 }
 
 func (o *memoizeOp) openPrep(ctx *Context) error {

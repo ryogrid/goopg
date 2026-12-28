@@ -219,8 +219,8 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 	if n < 0 {
 		n = 0
 	}
-	if n > ctx.MaxParallelWorkers {
-		n = ctx.MaxParallelWorkers
+	if n > ctx.limits().MaxParallelWorkers {
+		n = ctx.limits().MaxParallelWorkers
 	}
 	if n < 0 {
 		n = 0
@@ -294,7 +294,7 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 
 	// Leader participation: with zero workers it is not optional, or the node
 	// returns nothing.
-	if n == 0 || ctx.ParallelLeaderParticipation {
+	if n == 0 || ctx.limits().ParallelLeaderParticipation {
 		// EX0-03b: leader Open-time instrumented site — fresh table into
 		// slot n.
 		child, err := o.buildChildForSlot(n, nil)

@@ -1088,8 +1088,8 @@ func (o *sortOp) chunkLimit() int64 {
 	// (at bench settings a 4x band: 64 MB priced vs 256 MiB acted on).
 	// ctx.WorkMem carries session work_mem in bytes (0 = unset);
 	// explicit test override still wins, unset keeps today's constant.
-	if o.ctx != nil && o.ctx.WorkMem > 0 {
-		return o.ctx.WorkMem
+	if o.ctx != nil && o.ctx.limits().WorkMem > 0 {
+		return o.ctx.limits().WorkMem
 	}
 	return sortChunkBytes
 }

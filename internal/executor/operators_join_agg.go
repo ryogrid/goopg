@@ -1090,7 +1090,7 @@ const maxPresizeBuckets = 1 << 20
 func (o *joinOp) buildGeometry(ctx *Context, buildNode optimizer.Node, buildWidth int, buildIsLeft bool) hashsize.Sizing {
 	var workMem int64
 	if ctx != nil {
-		workMem = ctx.WorkMem
+		workMem = ctx.limits().WorkMem
 	}
 	// M0128-P3.2: read the post-qual row estimate from the plan — the join
 	// search's RelOptInfo.Rows already has baserestrictinfo selectivity applied,

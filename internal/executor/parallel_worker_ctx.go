@@ -87,8 +87,9 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.indexReadSets = leader.indexReadSets
 	w.Now, w.StatementNow = leader.Now, leader.StatementNow
 	w.MaxRows = leader.MaxRows
-	w.WorkMem = leader.WorkMem
-	w.StatsTarget = leader.StatsTarget
+	limits := leader.limits()
+	w.WorkMem = limits.WorkMem
+	w.StatsTarget = limits.StatsTarget
 	w.DataDir = leader.DataDir
 	w.CurrentDatabase = leader.CurrentDatabase
 	w.CurrentDatabaseOid = leader.CurrentDatabaseOid
@@ -113,11 +114,9 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 
 	// Parallel settings ride along so a worker can reason about its own
 	// fan-out (and so nested planning inside a worker sees the same limits).
-	w.MaxParallelWorkersPerGather = leader.MaxParallelWorkersPerGather
-	w.MaxParallelWorkers = leader.MaxParallelWorkers
-	w.MinParallelTableScanBlocks = leader.MinParallelTableScanBlocks
-	w.ParallelLeaderParticipation = leader.ParallelLeaderParticipation
-	w.DebugParallelQuery = leader.DebugParallelQuery
+	w.MaxParallelWorkers = limits.MaxParallelWorkers
+	w.MinParallelTableScanBlocks = limits.MinParallelTableScanBlocks
+	w.ParallelLeaderParticipation = limits.ParallelLeaderParticipation
 
 	// P8: shared hash tables, by reference. This is deliberately in the
 	// SHARED category rather than copied: the map and every table in it are
