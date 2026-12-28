@@ -79,7 +79,10 @@ func (o *ddlOp) renameEnumLabel(cat *catalog.InMemory, s *parser.AlterTypeStmt) 
 	if err := cat.RenameEnumValue(old.Name, s.RenameOldValue, s.RenameNewValue, o.ctx.CurrentDatabaseOid); err != nil {
 		return enumLabelError(err)
 	}
-	recordCatalogUndo(o.ctx, func() { forgetEnums(o.ctx) })
+	// The descriptors of partitioned tables have the labels in their bounds.
+	forgetBounds := func() { cat.PartitionDescCache().Clear() }
+	forgetBounds()
+	recordCatalogUndo(o.ctx, func() { forgetEnums(o.ctx); forgetBounds() })
 	if err := o.storeEnumLabels(cat, old); err != nil {
 		return err
 	}

@@ -49,7 +49,7 @@ func Describe(env Env, cat *catalog.InMemory, parent *catalog.Table) (*Desc, err
 	if old.current(parent) && old.version == version {
 		return old.desc, nil
 	}
-	children := cat.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
+	children := cat.PartitionChildrenToRead(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 	from := make([]source, len(children))
 	for i, t := range children {
 		from[i].part = t
@@ -61,7 +61,11 @@ func Describe(env Env, cat *catalog.InMemory, parent *catalog.Table) (*Desc, err
 		cache.Store(parent.OID, &cached{version, from, old.key, old.exprs, old.desc})
 		return old.desc, nil
 	}
-	d, err := describe(env, cat, parent, children)
+	var known map[string]*Bound
+	if old.current(parent) {
+		known = old.desc.boundsByText()
+	}
+	d, err := describe(env, cat, parent, children, known)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +84,22 @@ func OwnBound(t *catalog.Table) *catalog.PartitionBound {
 // NewForm reports whether a bound is stored as PostgreSQL's node tree.
 func NewForm(b *catalog.PartitionBound) bool { return strings.HasPrefix(b.Text(), "{") }
 
-func describe(env Env, cat *catalog.InMemory, parent *catalog.Table, children []*catalog.Table) (*Desc, error) {
+// boundsByText has the bounds of d by their stored texts, so that a new partition
+// does not make those of all others be read again.
+func (d *Desc) boundsByText() map[string]*Bound {
+	if d.OldForm {
+		return nil
+	}
+	m := make(map[string]*Bound, len(d.Parts))
+	for i, t := range d.Parts {
+		if b := OwnBound(t); b != nil && d.specs[i] != nil {
+			m[b.Text()] = d.specs[i]
+		}
+	}
+	return m
+}
+
+func describe(env Env, cat *catalog.InMemory, parent *catalog.Table, children []*catalog.Table, known map[string]*Bound) (*Desc, error) {
 	// The order they were loaded in is not always the same.
 	children = slices.Clone(children)
 	slices.SortFunc(children, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
@@ -107,6 +126,11 @@ func describe(env Env, cat *catalog.InMemory, parent *catalog.Table, children []
 		if b == nil {
 			errs[i] = errors.New("it has no bound")
 			continue
+		}
+		if first[0] == nil {
+			if bounds[i] = known[b.Text()]; bounds[i] != nil {
+				continue
+			}
 		}
 		bounds[i], errs[i] = ReadBound(env, cat, parent, key, b)
 	}
