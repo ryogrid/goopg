@@ -625,6 +625,11 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		return
 	}
 	targets = frame.triggerRowTargets(targets)
+	defer func() {
+		for _, t := range targets {
+			frame.syncTriggerRow(ctx, t)
+		}
+	}()
 	// The casts of char(n) and inet to text are not their output.
 	intoVariable := func(i, idx int) Datum {
 		v := row[i]
