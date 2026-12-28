@@ -941,6 +941,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-228 (done) Data race: a reload wrote checkpoint_timeout, max_wal_size and checkpoint_completion_target while the checkpointer read them
 - [x] P17-230 (done) Data race: CREATE TEMP TABLE, VIEW and SEQUENCE wrote the owner, a string, into a relation that is registered already, while the end of another session compared it: a length without its address stops the server
 - [x] P17-204 (done) Wrong rows were accepted: a unique index with NULLS NOT DISTINCT over an expression did not refuse a second NULL; one with a predicate refused rows because of rows that are not in it. The check asks the index now. Tests: tables/nulls_not_distinct_keys, TestPort_UniqueUnderConcurrency
+- [x] P17-281 (done; came with P17-226, de78f1f76) The loops of the logical replication apply, parallel apply and tablesync workers did not see a reload of the configuration (`debug_logical_replication_streaming`, `max_parallel_apply_workers_per_subscription`, `wal_receiver_status_interval`, `wal_writer_delay`): the settings of a session stay until AcceptReload, which only the statements of the workers called. All other processes read the server's settings directly. Tests TestWorkerSettingSeesReload, TestPort_Subscription023TwoPhaseStream
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
