@@ -1,0 +1,851 @@
+-- Partitions made, attached, detached and dropped in one transaction, undone at every step.
+create table r (k int, v text, constraint ck check (k < 1000)) partition by range (k);
+CREATE TABLE
+create table r1 partition of r for values from (0) to (10); create table r2 partition of r for values from (10) to (20) partition by list (k);
+CREATE TABLE
+CREATE TABLE
+create table r2a partition of r2 for values in (10, 11); create table r2b partition of r2 default; create index ri on r (k); alter table r add constraint ru unique (k);
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+ALTER TABLE
+insert into r values (1), (2), (10), (15);
+INSERT 0 4
+\set show 'select tableoid::regclass, k from r order by 2; select inhparent::regclass, inhrelid::regclass from pg_inherits order by 1, 2; select conrelid::regclass, conname from pg_constraint where conrelid::regclass::text ~ ''^r'' order by 1, 2; select indexrelid::regclass, indisvalid from pg_index where indrelid::regclass::text ~ ''^r'' order by 1;'
+-- parent dropped
+begin; create table r3 partition of r for values from (20) to (30); drop table r; create table r (z int); rollback; :show
+BEGIN
+CREATE TABLE
+DROP TABLE
+CREATE TABLE
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r2a      | 10
+ r2b      | 15
+(4 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+insert into r values (3), (11), (16); 
+INSERT 0 3
+-- sub-partitioned dropped
+begin; create table r3 partition of r for values from (20) to (30); drop table r2; rollback; :show
+BEGIN
+CREATE TABLE
+DROP TABLE
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 15
+ r2b      | 16
+(7 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+begin; create table r2c partition of r2 for values in (12); drop table r2; rollback; :show
+BEGIN
+CREATE TABLE
+DROP TABLE
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 15
+ r2b      | 16
+(7 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+insert into r values (12);
+INSERT 0 1
+-- attach and detach
+begin; create table n (k int, v text, constraint ck check (k < 1000)); alter table r attach partition n for values from (30) to (40); alter table r detach partition r1; rollback; :show
+BEGIN
+CREATE TABLE
+ALTER TABLE
+ALTER TABLE
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+begin; alter table r detach partition r1; create table n (k int, v text, constraint ck check (k < 1000)); alter table r attach partition n for values from (0) to (10); insert into r values (7); rollback; :show
+BEGIN
+ALTER TABLE
+CREATE TABLE
+ALTER TABLE
+INSERT 0 1
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+create table n (k int, v text, constraint ck check (k < 1000));
+CREATE TABLE
+begin; alter table r attach partition n for values from (30) to (40); alter table r detach partition n; alter table r detach partition r2; alter table r attach partition r2 for values from (10) to (25); rollback; :show
+BEGIN
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+-- savepoints after each step
+begin; savepoint a; create table r3 partition of r for values from (20) to (30); savepoint b; alter table r detach partition r1; savepoint c; drop table r2; savepoint d; alter table r attach partition n for values from (30) to (40); savepoint e; drop table r3;
+BEGIN
+SAVEPOINT
+CREATE TABLE
+SAVEPOINT
+ALTER TABLE
+SAVEPOINT
+DROP TABLE
+SAVEPOINT
+ALTER TABLE
+SAVEPOINT
+DROP TABLE
+rollback to e; :show
+ROLLBACK
+ tableoid | k 
+----------+---
+(0 rows)
+
+ inhparent | inhrelid 
+-----------+----------
+ r         | n
+ r         | r3
+ ri        | r3_k_idx
+ ri        | n_k_idx
+ ru        | r3_k_key
+ ru        | n_k_key
+(6 rows)
+
+ conrelid | conname  
+----------+----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r3       | ck
+ r3       | r3_k_key
+(6 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ ru         | t
+ r1_k_key   | t
+ r3_k_idx   | t
+ r3_k_key   | t
+(6 rows)
+
+rollback to d; :show
+ROLLBACK
+ tableoid | k 
+----------+---
+(0 rows)
+
+ inhparent | inhrelid 
+-----------+----------
+ r         | r3
+ ri        | r3_k_idx
+ ru        | r3_k_key
+(3 rows)
+
+ conrelid | conname  
+----------+----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r3       | ck
+ r3       | r3_k_key
+(6 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ ru         | t
+ r1_k_key   | t
+ r3_k_idx   | t
+ r3_k_key   | t
+(6 rows)
+
+rollback to c; :show
+ROLLBACK
+ tableoid | k  
+----------+----
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(5 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r2
+ r         | r3
+ r2        | r2a
+ r2        | r2b
+ ri        | r2_k_idx
+ ri        | r3_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r2_k_key
+ ru        | r3_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+ r3       | ck
+ r3       | r3_k_key
+(12 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+ r3_k_idx   | t
+ r3_k_key   | t
+(12 rows)
+
+rollback to b; :show
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r         | r3
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ ri        | r3_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ ru        | r3_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(15 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+ r3       | ck
+ r3       | r3_k_key
+(12 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+ r3_k_idx   | t
+ r3_k_key   | t
+(12 rows)
+
+rollback to a; :show
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+commit; :show
+COMMIT
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+-- an error
+begin; create table r3 partition of r for values from (20) to (30); alter table r detach partition r1; select 1/0; commit; :show
+BEGIN
+CREATE TABLE
+ALTER TABLE
+ERROR:  division by zero
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+begin; create table r3 partition of r for values from (20) to (30); drop table r1; create table r3 (a int); commit; :show
+BEGIN
+CREATE TABLE
+DROP TABLE
+ERROR:  relation "r3" already exists
+ROLLBACK
+ tableoid | k  
+----------+----
+ r1       |  1
+ r1       |  2
+ r1       |  3
+ r2a      | 10
+ r2a      | 11
+ r2b      | 12
+ r2b      | 15
+ r2b      | 16
+(8 rows)
+
+ inhparent | inhrelid  
+-----------+-----------
+ r         | r1
+ r         | r2
+ r2        | r2a
+ r2        | r2b
+ ri        | r1_k_idx
+ ri        | r2_k_idx
+ r2_k_idx  | r2a_k_idx
+ r2_k_idx  | r2b_k_idx
+ ru        | r1_k_key
+ ru        | r2_k_key
+ r2_k_key  | r2a_k_key
+ r2_k_key  | r2b_k_key
+(12 rows)
+
+ conrelid |  conname  
+----------+-----------
+ r        | ck
+ r        | ru
+ r1       | ck
+ r1       | r1_k_key
+ r2       | ck
+ r2       | r2_k_key
+ r2a      | ck
+ r2a      | r2a_k_key
+ r2b      | ck
+ r2b      | r2b_k_key
+(10 rows)
+
+ indexrelid | indisvalid 
+------------+------------
+ ri         | t
+ r1_k_idx   | t
+ r2_k_idx   | t
+ r2a_k_idx  | t
+ r2b_k_idx  | t
+ ru         | t
+ r1_k_key   | t
+ r2_k_key   | t
+ r2a_k_key  | t
+ r2b_k_key  | t
+(10 rows)
+
+insert into r values (4), (13); select * from r where k = 4; explain (costs off) select * from r where k = 4; insert into r values (4);
+INSERT 0 2
+ k | v 
+---+---
+ 4 | 
+(1 row)
+
+            QUERY PLAN             
+-----------------------------------
+ Index Scan using r1_k_key on r1 r
+   Index Cond: (k = 4)
+(2 rows)
+
+ERROR:  duplicate key value violates unique constraint "r1_k_key"
+DETAIL:  Key (k)=(4) already exists.

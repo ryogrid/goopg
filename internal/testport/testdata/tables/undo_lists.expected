@@ -1,0 +1,426 @@
+-- The other lists of a table after a rollback: indexes, constraints, triggers, policies, publications, parents.
+create table t (a int, b int, c text); create index i1 on t (a); create index i2 on t (b); alter table t add constraint c1 check (a > 0), add constraint c2 check (b > 0); create table f (x int primary key); alter table t add constraint k1 foreign key (a) references f, add constraint k2 foreign key (b) references f;
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+ALTER TABLE
+CREATE TABLE
+ALTER TABLE
+create function tf() returns trigger language plpgsql as $$ begin raise notice '%', tg_name; return new; end $$; create trigger t1 before insert on t for each row execute function tf(); create trigger t2 before insert on t for each row execute function tf(); create policy p1 on t using (true); create policy p2 on t using (false); create publication pub for table t, f;
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE POLICY
+CREATE POLICY
+WARNING:  "wal_level" is insufficient to publish logical changes
+HINT:  Set "wal_level" to "logical" before creating subscriptions.
+CREATE PUBLICATION
+\set show 'select relname from pg_class where relname ~ ''^[itnzf][0-9a-z]?$'' order by 1; select conname, contype from pg_constraint where conrelid = ''t''::regclass order by 1; select tgname from pg_trigger where tgrelid = ''t''::regclass and not tgisinternal order by 1; select polname from pg_policy order by 1; select prrelid::regclass from pg_publication_rel order by 1; insert into f values (1), (2) on conflict do nothing; insert into t values (1, 2); select count(*) from t; insert into t values (9, 1); insert into t values (1, 0);'
+:show
+ relname 
+---------
+ f
+ i1
+ i2
+ t
+(4 rows)
+
+ conname | contype 
+---------+---------
+ c1      | c
+ c2      | c
+ k1      | f
+ k2      | f
+(4 rows)
+
+ tgname 
+--------
+ t1
+ t2
+(2 rows)
+
+ polname 
+---------
+ p1
+ p2
+(2 rows)
+
+ prrelid 
+---------
+ t
+ f
+(2 rows)
+
+INSERT 0 2
+NOTICE:  t1
+NOTICE:  t2
+INSERT 0 1
+ count 
+-------
+     1
+(1 row)
+
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  insert or update on table "t" violates foreign key constraint "k1"
+DETAIL:  Key (a)=(9) is not present in table "f".
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  new row for relation "t" violates check constraint "c2"
+DETAIL:  Failing row contains (1, 0, null).
+begin; create table z (q int); create index i3 on t (c); drop index i1; alter table t add constraint c3 check (a > 1); alter table t drop constraint c1; alter table t drop constraint k1; create trigger t3 before insert on t for each row execute function tf(); drop trigger t1 on t; create policy p3 on t using (true); drop policy p1 on t; alter publication pub add table z; alter publication pub drop table f; rollback; :show
+BEGIN
+CREATE TABLE
+CREATE INDEX
+DROP INDEX
+ERROR:  check constraint "c3" of relation "t" is violated by some row
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+ relname 
+---------
+ f
+ i1
+ i2
+ t
+(4 rows)
+
+ conname | contype 
+---------+---------
+ c1      | c
+ c2      | c
+ k1      | f
+ k2      | f
+(4 rows)
+
+ tgname 
+--------
+ t1
+ t2
+(2 rows)
+
+ polname 
+---------
+ p1
+ p2
+(2 rows)
+
+ prrelid 
+---------
+ t
+ f
+(2 rows)
+
+INSERT 0 0
+NOTICE:  t1
+NOTICE:  t2
+INSERT 0 1
+ count 
+-------
+     2
+(1 row)
+
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  insert or update on table "t" violates foreign key constraint "k1"
+DETAIL:  Key (a)=(9) is not present in table "f".
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  new row for relation "t" violates check constraint "c2"
+DETAIL:  Failing row contains (1, 0, null).
+begin; create table z (q int references f); create index i3 on z (q); drop index i2; alter publication pub add table z; drop table t; rollback; :show
+BEGIN
+CREATE TABLE
+CREATE INDEX
+DROP INDEX
+ALTER PUBLICATION
+DROP TABLE
+ROLLBACK
+ relname 
+---------
+ f
+ i1
+ i2
+ t
+(4 rows)
+
+ conname | contype 
+---------+---------
+ c1      | c
+ c2      | c
+ k1      | f
+ k2      | f
+(4 rows)
+
+ tgname 
+--------
+ t1
+ t2
+(2 rows)
+
+ polname 
+---------
+ p1
+ p2
+(2 rows)
+
+ prrelid 
+---------
+ t
+ f
+(2 rows)
+
+INSERT 0 0
+NOTICE:  t1
+NOTICE:  t2
+INSERT 0 1
+ count 
+-------
+     3
+(1 row)
+
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  insert or update on table "t" violates foreign key constraint "k1"
+DETAIL:  Key (a)=(9) is not present in table "f".
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  new row for relation "t" violates check constraint "c2"
+DETAIL:  Failing row contains (1, 0, null).
+begin; create table z (q int primary key); alter table t add constraint k3 foreign key (a) references z; alter table t drop constraint k2; savepoint a; drop table z cascade; rollback to a; alter table t drop constraint k1; rollback; :show
+BEGIN
+CREATE TABLE
+ERROR:  insert or update on table "t" violates foreign key constraint "k3"
+DETAIL:  Key (a)=(1) is not present in table "z".
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  savepoint "a" does not exist
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+ relname 
+---------
+ f
+ i1
+ i2
+ t
+(4 rows)
+
+ conname | contype 
+---------+---------
+ c1      | c
+ c2      | c
+ k1      | f
+ k2      | f
+(4 rows)
+
+ tgname 
+--------
+ t1
+ t2
+(2 rows)
+
+ polname 
+---------
+ p1
+ p2
+(2 rows)
+
+ prrelid 
+---------
+ t
+ f
+(2 rows)
+
+INSERT 0 0
+NOTICE:  t1
+NOTICE:  t2
+INSERT 0 1
+ count 
+-------
+     4
+(1 row)
+
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  insert or update on table "t" violates foreign key constraint "k1"
+DETAIL:  Key (a)=(9) is not present in table "f".
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  new row for relation "t" violates check constraint "c2"
+DETAIL:  Failing row contains (1, 0, null).
+do $$ begin create table z (a int); create index i3 on t (c); drop index i1; drop trigger t2 on t; alter table t drop constraint c2; raise exception 'x'; exception when others then null; end $$; :show
+DO
+ relname 
+---------
+ f
+ i1
+ i2
+ t
+(4 rows)
+
+ conname | contype 
+---------+---------
+ c1      | c
+ c2      | c
+ k1      | f
+ k2      | f
+(4 rows)
+
+ tgname 
+--------
+ t1
+ t2
+(2 rows)
+
+ polname 
+---------
+ p1
+ p2
+(2 rows)
+
+ prrelid 
+---------
+ t
+ f
+(2 rows)
+
+INSERT 0 0
+NOTICE:  t1
+NOTICE:  t2
+INSERT 0 1
+ count 
+-------
+     5
+(1 row)
+
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  insert or update on table "t" violates foreign key constraint "k1"
+DETAIL:  Key (a)=(9) is not present in table "f".
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  new row for relation "t" violates check constraint "c2"
+DETAIL:  Failing row contains (1, 0, null).
+create schema s1; create schema s2;
+CREATE SCHEMA
+CREATE SCHEMA
+begin; create table s1.z (a int); drop table f cascade; alter table t set schema s1; create table t (a int); rollback; :show
+BEGIN
+CREATE TABLE
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to constraint k1 on table t
+drop cascades to constraint k2 on table t
+DROP TABLE
+ALTER TABLE
+CREATE TABLE
+ROLLBACK
+ relname 
+---------
+ f
+ i1
+ i2
+ t
+(4 rows)
+
+ conname | contype 
+---------+---------
+ c1      | c
+ c2      | c
+ k1      | f
+ k2      | f
+(4 rows)
+
+ tgname 
+--------
+ t1
+ t2
+(2 rows)
+
+ polname 
+---------
+ p1
+ p2
+(2 rows)
+
+ prrelid 
+---------
+ t
+ f
+(2 rows)
+
+INSERT 0 0
+NOTICE:  t1
+NOTICE:  t2
+INSERT 0 1
+ count 
+-------
+     6
+(1 row)
+
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  insert or update on table "t" violates foreign key constraint "k1"
+DETAIL:  Key (a)=(9) is not present in table "f".
+NOTICE:  t1
+NOTICE:  t2
+ERROR:  new row for relation "t" violates check constraint "c2"
+DETAIL:  Failing row contains (1, 0, null).
+create table p (a int, b int); create table p2 (d int); create table ch () inherits (p, p2); insert into ch values (1, 2, 3);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+begin; create table ch2 () inherits (p); alter table ch no inherit p; create table ch3 () inherits (p, p2); alter table ch no inherit p2; rollback; select * from p; select * from p2; select inhrelid::regclass, inhparent::regclass, inhseqno from pg_inherits order by 1, 3;
+BEGIN
+CREATE TABLE
+ALTER TABLE
+CREATE TABLE
+ALTER TABLE
+ROLLBACK
+ a | b 
+---+---
+ 1 | 2
+(1 row)
+
+ d 
+---
+ 3
+(1 row)
+
+ inhrelid | inhparent | inhseqno 
+----------+-----------+----------
+ ch       | p         |        1
+ ch       | p2        |        2
+(2 rows)
+
+begin; create table ch2 () inherits (p); drop table p cascade; rollback; select * from p; select * from p2; alter table p add column nn int; select * from ch;
+BEGIN
+CREATE TABLE
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table ch
+drop cascades to table ch2
+DROP TABLE
+ROLLBACK
+ a | b 
+---+---
+ 1 | 2
+(1 row)
+
+ d 
+---
+ 3
+(1 row)
+
+ALTER TABLE
+ a | b | d | nn 
+---+---+---+----
+ 1 | 2 | 3 |   
+(1 row)
+
