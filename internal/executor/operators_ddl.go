@@ -21101,12 +21101,12 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							}
 							im.RemoveOpClass(oc.Name)
 							im.DropUserOperatorClass(cmpOrPublic(im.SchemaNameForOID(oc.NamespaceOID)), oc.Name, famMethodOID, dbOid)
-							deleteOpclassFamilyRowByOID(o.ctx, pgOpclassRelOID, oc.OID)
+							deleteOpclassOrFamily(o.ctx, pgOpclassRelOID, oc.OID)
 						}
 						im.DropUserOperatorFamily(famSchema, name.Name, famMethodOID, dbOid)
 						// B2.2 slice 5: stamp xmax on the family's
 						// pg_opfamily heap row (kind 92 retired).
-						deleteOpclassFamilyRowByOID(o.ctx, pgOpfamilyRelOID, fam.OID)
+						deleteOpclassOrFamily(o.ctx, pgOpfamilyRelOID, fam.OID)
 						return nil
 					}
 				}
@@ -21132,7 +21132,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 						// e.g. an unparseable USING method at CREATE time) —
 						// nothing to journal in that case.
 						if ocFound {
-							deleteOpclassFamilyRowByOID(o.ctx, pgOpclassRelOID, oc.OID)
+							deleteOpclassOrFamily(o.ctx, pgOpclassRelOID, oc.OID)
 						}
 					}
 					return nil

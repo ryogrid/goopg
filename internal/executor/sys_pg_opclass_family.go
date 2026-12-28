@@ -399,10 +399,7 @@ func writeAmProcMemberRow(ctx *Context, m *catalog.AmProcMember) error {
 }
 
 // deleteOpclassFamilyRowByOID stamps xmax on the row of rel whose oid
-// column (col 0) matches (DROP OPERATOR CLASS / FAMILY). Members are NOT
-// cascaded — matching the registry drops, which also leave members behind
-// (pre-existing semantics; full dependency-driven cascade is B3 pg_depend
-// scope).
+// column (col 0) matches. Its members stay: ALTER writes the row again.
 func deleteOpclassFamilyRowByOID(ctx *Context, relOID, rowOID uint32) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
@@ -416,6 +413,46 @@ func deleteOpclassFamilyRowByOID(ctx *Context, relOID, rowOID uint32) {
 		}
 		return binary.LittleEndian.Uint32(data[0:4]) == rowOID
 	})
+	mirrorOpclassFamilyCatalogFiles(ctx)
+}
+
+// deleteOpclassOrFamily deletes the rows of a dropped operator class or family and of
+// its members in pg_amop and pg_amproc.
+func deleteOpclassOrFamily(ctx *Context, relOID, oid uint32) {
+	if !catalogHeapSyncAvailable(ctx) {
+		return
+	}
+	deleteOpclassFamilyRowByOID(ctx, relOID, oid)
+	le := binary.LittleEndian
+	xid := ctx.Tx.XID
+	members := map[[2]uint32]bool{} // by catalog and OID
+	if relOID == pgOpclassRelOID {
+		stampOwnAndLegacyCatalogRows(ctx, pgDependRelOID, xid, func(data []byte) bool {
+			if len(data) < 20 || le.Uint32(data[12:]) != pgOpclassRelOID || le.Uint32(data[16:]) != oid {
+				return false
+			}
+			members[[2]uint32{le.Uint32(data), le.Uint32(data[4:])}] = true
+			return true
+		})
+	}
+	for _, rel := range []uint32{pgAmopRelOID, pgAmprocRelOID} {
+		stampCatalogRows(ctx, sysCatalogRel(ctx, rel), xid, func(data []byte) bool {
+			if len(data) < 8 {
+				return false
+			}
+			member := [2]uint32{rel, le.Uint32(data)}
+			if relOID == pgOpfamilyRelOID && le.Uint32(data[4:]) == oid {
+				members[member] = true
+			}
+			return members[member]
+		})
+	}
+	if relOID == pgOpfamilyRelOID && len(members) > 0 {
+		stampOwnAndLegacyCatalogRows(ctx, pgDependRelOID, xid, func(data []byte) bool {
+			return len(data) >= 8 && members[[2]uint32{le.Uint32(data), le.Uint32(data[4:])}]
+		})
+	}
+	mirrorDependCatalogFiles(ctx)
 	mirrorOpclassFamilyCatalogFiles(ctx)
 }
 
