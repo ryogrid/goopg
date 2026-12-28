@@ -3115,6 +3115,14 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 			return out, err
 		}
 	}
+	if _, literal := pe.(*optimizer.StringConst); !literal {
+		if from.Name == "" && pe != nil && !(v.Kind == KindInt && isIntegerTypeName(typ.Name) || v.Kind == KindBool && isBoolTypeName(typ.Name)) {
+			from = optimizer.ExprType(pe)
+		}
+		if out, done, err := castVariable(ctx, v, from, typ); done || err != nil {
+			return out, err
+		}
+	}
 	v, done, err := assignTyped(ctx, v, from, typ)
 	if done || err != nil {
 		return v, err
@@ -3331,12 +3339,7 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		digits, err := coerceTextLikeDatum(catalog.Type{Name: name}, v) // reads x'1f' too
 		return NewStringDatum(digits), err
 	}
-	v, err := typedFieldInput(ctx, typ, v.StringValue(), 0)
-	if err == nil && v.Kind == KindTime {
-		// The Datum of a time of day prints with a date where its type is not known.
-		v = NewStringDatum(OutputText(ctx, typ, v))
-	}
-	return v, err
+	return typedFieldInput(ctx, typ, v.StringValue(), 0)
 }
 
 func (f *plpgsqlFrame) bindCatalog(ctx *Context) {
@@ -3852,6 +3855,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if _, ok := elemInput(nil, typ.Name, fieldVal); ok || floatDecimalDigits(typ.Name) != 0 {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
 							}
+							if bit, varbit := isBitSourceType(typ.Name); bit || varbit {
+								c := optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false)
+								if c.Typmod = int64(len(fieldVal)); varbit { // bit alone is bit(1)
+									c.Typmod = 0
+								}
+								return c, nil
+							}
 							if t := typ.Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
 								if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
 									return &optimizer.IntegerConst{Value: n}, nil
@@ -4256,16 +4266,8 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 		if tn == "char" || tn == "oid" {
 			return evalCast(v, tn, 0, ctx)
 		}
-		// time / timetz keep the string: their cast (and coerceDatumToType's
-		// time arm) yields a timestamp-shaped Datum that prints with a
-		// 1970-01-01 date wherever the type is not carried, as in RAISE
-		// (deferral ledger 2026-10-07).
-		timeOfDay := strings.HasPrefix(tn, "time") && !strings.HasPrefix(tn, "timestamp")
-		if timeOfDay {
-			return v, nil
-		}
 		if isIntegerTypeName(tn) || isNumericType(tn) || isBoolTypeName(tn) ||
-			(isTimeTypeName(tn) && !timeOfDay) || isIntervalTypeName(tn) {
+			isTimeTypeName(tn) || strings.HasPrefix(tn, "time") || isIntervalTypeName(tn) {
 			return evalCast(v, typ.Name, 0, ctx)
 		}
 		if _, isRange := lookupRangeTypeForIO(tn, ctx); isRange || isMultirangeTypeName(ctx, tn) {
