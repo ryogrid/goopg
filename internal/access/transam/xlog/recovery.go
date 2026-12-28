@@ -2148,32 +2148,56 @@ func ReplayRecordsFrom(mgr *storage.Manager, records []Record, redoLSN uint64) (
 }
 
 func replayRecordsFrom(mgr *storage.Manager, records []Record, redoLSN uint64, interrupted func() bool) (ReplayStats, error) {
-	stats := ReplayStats{Records: len(records)}
 	startIdx, checkpointLSN := replayStartAt(records, redoLSN)
-	stats.CheckpointLSN = checkpointLSN
+	rest := records[startIdx:]
+	rr := redoRun{mgr: mgr, interrupted: interrupted, stats: ReplayStats{Records: len(records), CheckpointLSN: checkpointLSN}}
+	err := rr.run(func() (Record, bool, error) {
+		if len(rest) == 0 {
+			return Record{}, false, nil
+		}
+		r := rest[0]
+		rest = rest[1:]
+		return r, true, nil
+	}, func(Record) (func() (Record, bool, error), func()) {
+		ahead := rest
+		return func() (Record, bool, error) {
+			if len(ahead) == 0 {
+				return Record{}, false, nil
+			}
+			r := ahead[0]
+			ahead = ahead[1:]
+			return r, true, nil
+		}, func() {}
+	})
+	return rr.stats, err
+}
 
-	// M0131-S25: refuse the whole index-AM boundary up front, before the first
-	// page is written. The per-record arm in replayDecodedXLogRecord would
-	// catch these anyway, but only one at a time and only after the prefix has
-	// already been applied — so a cluster with a GIN and a BRIN index costs two
-	// failed starts to diagnose and leaves a half-advanced data directory
-	// behind each time. Scanning the replay range (not the whole slice: records
-	// before the redo point are already durable in the pages) turns that into
-	// one refusal that names every AM present and mutates nothing.
-	if err := preflightIndexAMRecords(records[startIdx:]); err != nil {
-		return stats, err
-	}
+// redoRun applies records one after the other, each before the next is read
+// (PerformWalRecovery's loop).
+type redoRun struct {
+	mgr         *storage.Manager
+	interrupted func() bool
+	record      func(Record) error // before the pages of a record
+	stats       ReplayStats
+}
 
+// run applies what next returns. ahead reads the records behind the given one,
+// independently of next.
+func (rr *redoRun) run(next func() (Record, bool, error), ahead func(Record) (func() (Record, bool, error), func())) error {
 	legacyEnd := legacyLayoutWALEnd.Load()
 	if legacyEnd != 0 {
 		defer storage.SetLegacyRedoDBOidMap(false)
 	}
-	for i, r := range records[startIdx:] {
-		if interrupted != nil && interrupted() {
-			return stats, fmt.Errorf("wal: replay stopped before record %d lsn %d: %w", startIdx+i, r.StartLSN, ErrRecoveryShutdown)
+	for {
+		r, ok, err := next()
+		if !ok || err != nil {
+			return err
+		}
+		if rr.interrupted != nil && rr.interrupted() {
+			return fmt.Errorf("wal: replay stopped before lsn %d: %w", r.StartLSN, ErrRecoveryShutdown)
 		}
 		if err := verifyOverwriteContrecord(r); err != nil {
-			return stats, err
+			return err
 		}
 		if legacyEnd != 0 {
 			// A record written before the M0149-0001a1 S3 layout migration
@@ -2186,32 +2210,241 @@ func replayRecordsFrom(mgr *storage.Manager, records []Record, redoLSN uint64, i
 				// so move it to base/1 before a record names base/1.
 				if hook := legacyLayoutBoundary; hook != nil {
 					if err := hook(); err != nil {
-						return stats, fmt.Errorf("wal: legacy layout boundary at lsn %d: %w", r.StartLSN, err)
+						return fmt.Errorf("wal: legacy layout boundary at lsn %d: %w", r.StartLSN, err)
 					}
 				}
 				legacyEnd = 0
 				storage.SetLegacyRedoDBOidMap(false)
 			}
 		}
-		applied, err := ApplyRecord(mgr, r)
+		if rr.record != nil {
+			if err := rr.record(r); err != nil {
+				return fmt.Errorf("wal: replay lsn[%d,%d]: %w", r.StartLSN, r.EndLSN, err)
+			}
+		}
+		applied, err := ApplyRecord(rr.mgr, r)
 		var torn *storage.ChecksumError
 		if errors.As(err, &torn) && legacyEnd == 0 {
-			restored, rerr := restoreTornFromNextImage(mgr, r, records[startIdx+i+1:])
+			restored, rerr := restoreTornFromNextImage(rr.mgr, r, ahead)
 			if rerr != nil {
-				return stats, fmt.Errorf("wal: replay record %d lsn[%d,%d]: %w", startIdx+i, r.StartLSN, r.EndLSN, rerr)
+				return fmt.Errorf("wal: replay lsn[%d,%d]: %w", r.StartLSN, r.EndLSN, rerr)
 			}
 			if restored {
-				applied, err = ApplyRecord(mgr, r)
+				applied, err = ApplyRecord(rr.mgr, r)
 			}
 		}
 		if err != nil {
-			return stats, fmt.Errorf("wal: replay record %d lsn[%d,%d]: %w", startIdx+i, r.StartLSN, r.EndLSN, err)
+			return fmt.Errorf("wal: replay lsn[%d,%d]: %w", r.StartLSN, r.EndLSN, err)
 		}
 		if applied {
-			stats.Applied++
+			rr.stats.Applied++
 		}
 	}
-	return stats, nil
+}
+
+// RedoOptions is what a start gives to Redo.
+type RedoOptions struct {
+	SegmentSize int64  // 0 is the size in the WAL
+	RedoLSN     uint64 // 0 (no pg_control) is that of the last checkpoint found
+	// CheckpointLSN, if not 0, must hold a checkpoint record. It is left out
+	// where WAL can also come from an archive or a primary.
+	CheckpointLSN uint64
+	// Record is called for each record before its pages are changed.
+	Record func(Record) error
+	// Interrupted is asked before each record. Redo then ends with an error
+	// that wraps ErrRecoveryShutdown.
+	Interrupted func() bool
+}
+
+// RedoResult says where the WAL ends.
+type RedoResult struct {
+	Stats      ReplayStats
+	// EndLSN is behind the last record, LastRecPtr the start of that record
+	// (EndOfWalRecoveryInfo's endOfLog and lastRec), both 0 if none was read.
+	EndLSN, LastRecPtr uint64
+	SegmentSize        int64
+	EndMessage         string // PostgreSQL's reason, or ""
+	// Missing is set if the last record is not complete (abortedRecPtr and
+	// missingContrecPtr).
+	Missing    MissingContrecord
+	HasMissing bool
+	// EarlyEnd wraps ErrEarlyEndOfWAL if a complete record stands behind the
+	// end.
+	EarlyEnd error
+}
+
+// Redo applies the WAL in walDir from the redo point to its end, each record
+// before the next is read. PostgreSQL: InitWalRecovery, PerformWalRecovery and
+// FinishWalRecovery.
+func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error) {
+	var res RedoResult
+	first, segSize, err := walDirSegment(walDir, o.SegmentSize)
+	if err != nil {
+		return res, err
+	}
+	if o.CheckpointLSN != 0 {
+		ok := first >= 0
+		if ok {
+			if _, ok, err = readCheckpointRecord(walDir, segSize, o.CheckpointLSN); err != nil {
+				return res, err
+			}
+		}
+		if !ok {
+			return res, &RecoveryFatalError{Msg: fmt.Sprintf("could not locate a valid checkpoint record at %X/%X", uint32(o.CheckpointLSN>>32), uint32(o.CheckpointLSN))}
+		}
+	}
+	if first < 0 {
+		return res, nil
+	}
+	res.SegmentSize = segSize
+	start := o.RedoLSN
+	if start == 0 {
+		if start, err = lastCheckpointRedo(walDir, segSize, uint64(first)*uint64(segSize)); err != nil {
+			return res, err
+		}
+	}
+	// from returns the records that end behind lsn.
+	from := func(lsn uint64) (*walReader, *walFiles, func() (Record, bool, error), error) {
+		src := newWALFiles(walDir, segSize)
+		r, err := newWALReader(src, segSize, lsn)
+		return r, src, func() (Record, bool, error) {
+			for {
+				rec, ok, err := r.next()
+				if !ok || err != nil || rec.EndLSN > lsn {
+					return rec, ok, err
+				}
+			}
+		}, err
+	}
+	r, src, next, err := from(start)
+	defer src.close()
+	// The checkpoint record is behind the redo point, so a record must be there;
+	// the WAL behind a damaged one is not "an early end".
+	notFound := func(ok bool, err error) error {
+		if !ok && (err == nil || errors.Is(err, ErrEarlyEndOfWAL)) && o.CheckpointLSN > start {
+			return &RecoveryFatalError{Msg: fmt.Sprintf("could not find redo location %X/%08X referenced by checkpoint record at %X/%08X",
+				uint32(start>>32), uint32(start), uint32(o.CheckpointLSN>>32), uint32(o.CheckpointLSN))}
+		}
+		return err
+	}
+	if err != nil {
+		err = notFound(false, err)
+	} else if o.CheckpointLSN > start {
+		inner, checked := next, false
+		next = func() (Record, bool, error) {
+			rec, ok, err := inner()
+			if !checked {
+				err = notFound(ok, err)
+			}
+			checked = true
+			return rec, ok, err
+		}
+	}
+	if err == nil {
+		rr := redoRun{mgr: mgr, interrupted: o.Interrupted, record: o.Record}
+		counted := func() (Record, bool, error) {
+			rec, ok, err := next()
+			if ok && err == nil {
+				rr.stats.Records++
+				if isCheckpointRecord(rec) {
+					rr.stats.CheckpointLSN = rec.EndLSN
+				}
+			}
+			return rec, ok, err
+		}
+		err = rr.run(counted, func(rec Record) (func() (Record, bool, error), func()) {
+			_, src, next, err := from(rec.EndLSN)
+			if err != nil {
+				return func() (Record, bool, error) { return Record{}, false, err }, src.close
+			}
+			return next, src.close
+		})
+		res.Stats = rr.stats
+	}
+	if errors.Is(err, ErrEarlyEndOfWAL) {
+		res.EarlyEnd, err = err, nil
+	}
+	if err != nil {
+		return res, err
+	}
+	if r.last.EndLSN != 0 {
+		res.EndLSN, res.LastRecPtr = r.last.EndLSN, r.last.StartLSN-1
+	}
+	res.EndMessage, res.Missing, res.HasMissing, err = r.end()
+	return res, err
+}
+
+// lastCheckpointRedo is the redo point of the last checkpoint record from
+// start, or start. It is for a directory without pg_control, with which
+// PostgreSQL does not start.
+func lastCheckpointRedo(walDir string, segSize int64, start uint64) (uint64, error) {
+	src := newWALFiles(walDir, segSize)
+	defer src.close()
+	r, err := newWALReader(src, segSize, start)
+	redo := start
+	for err == nil {
+		var rec Record
+		var ok bool
+		if rec, ok, err = r.next(); !ok || err != nil {
+			break
+		}
+		if !isCheckpointRecord(rec) {
+			continue
+		}
+		redo = rec.StartLSN - 1
+		if p := checkpointStructOf(rec); len(p) == 88 {
+			redo = min(redo, max(start, binary.LittleEndian.Uint64(p[0:8])))
+		}
+	}
+	if errors.Is(err, ErrEarlyEndOfWAL) {
+		err = nil // redo reports it
+	}
+	return redo, err
+}
+
+// readCheckpointRecord returns the checkpoint record that begins at lsn
+// (ReadCheckpointRecord).
+func readCheckpointRecord(walDir string, segSize int64, lsn uint64) (cp ReplayedCheckpoint, ok bool, err error) {
+	rec, ok, err := readRecordAt(walDir, segSize, lsn)
+	if !ok || err != nil || !isCheckpointRecord(rec) {
+		return cp, false, err
+	}
+	cp = ReplayedCheckpoint{StartLSN: rec.StartLSN, EndLSN: rec.EndLSN}
+	if p := checkpointStructOf(rec); p != nil {
+		if cp.Fields, cp.Time, ok = decodeCheckPointStruct(p); !ok {
+			return cp, false, nil
+		}
+	}
+	return cp, true, nil
+}
+
+// recordAt reports whether a record begins at lsn.
+func recordAt(walDir string, segSize int64, lsn uint64) (bool, error) {
+	_, ok, err := readRecordAt(walDir, segSize, lsn)
+	return ok, err
+}
+
+func readRecordAt(walDir string, segSize int64, lsn uint64) (Record, bool, error) {
+	src := newWALFiles(walDir, segSize)
+	defer src.close()
+	r := pageReader(src, segSize, lsn, walReaderWindow)
+	r.noLookBehind = true
+	err := r.skipContRecord()
+	for err == nil {
+		var rec Record
+		var ok bool
+		if rec, ok, err = r.next(); !ok || err != nil {
+			break
+		}
+		if rec.StartLSN > lsn {
+			// A redo point at the start of a page is in front of its header.
+			return rec, rec.StartLSN-1-lsn <= SizeOfXLogLongPHD, nil
+		}
+	}
+	if errors.Is(err, ErrUnsupportedRecord) {
+		err = nil // redo reports it, if it reaches it
+	}
+	return Record{}, false, err
 }
 
 // restoreTornFromNextImage makes WAL of older goopg versions replay over torn
@@ -2221,7 +2454,7 @@ func replayRecordsFrom(mgr *storage.Manager, records []Record, redoLSN uint64, i
 // and the change finds its page newer than itself. This hides no corruption
 // that replay would otherwise report: the image replaces the whole page in any
 // case. It reports whether it restored a page of r.
-func restoreTornFromNextImage(mgr *storage.Manager, r Record, rest []Record) (bool, error) {
+func restoreTornFromNextImage(mgr *storage.Manager, r Record, ahead func(Record) (func() (Record, bool, error), func())) (bool, error) {
 	if r.XLog == nil {
 		return false, nil
 	}
@@ -2235,9 +2468,11 @@ func restoreTornFromNextImage(mgr *storage.Manager, r Record, rest []Record) (bo
 		if err := mgr.ReadBlock(b.Rel, b.Block, page); !errors.As(err, &torn) {
 			continue
 		}
-		image, lsn := nextImageOf(b, rest)
-		if image == nil {
-			return false, nil
+		next, done := ahead(r)
+		image, lsn, err := nextImageOf(b, next)
+		done()
+		if image == nil || err != nil {
+			return false, err
 		}
 		if err := restoreDecodedXLogBlockImage(mgr, *image, lsn); err != nil {
 			return false, err
@@ -2249,8 +2484,12 @@ func restoreTornFromNextImage(mgr *storage.Manager, r Record, rest []Record) (bo
 
 // nextImageOf returns b's page as the next record that names it holds it, or
 // nil when that record has no image of it.
-func nextImageOf(b XLogBlockRef, rest []Record) (*XLogBlockRef, storage.LSN) {
-	for _, r := range rest {
+func nextImageOf(b XLogBlockRef, next func() (Record, bool, error)) (*XLogBlockRef, storage.LSN, error) {
+	for {
+		r, ok, err := next()
+		if !ok || err != nil {
+			return nil, 0, err
+		}
 		if r.XLog == nil {
 			continue
 		}
@@ -2260,12 +2499,11 @@ func nextImageOf(b XLogBlockRef, rest []Record) (*XLogBlockRef, storage.LSN) {
 				continue
 			}
 			if c.HasImage && c.ImageApply {
-				return c, storage.LSN(r.EndLSN)
+				return c, storage.LSN(r.EndLSN), nil
 			}
-			return nil, 0
+			return nil, 0, nil
 		}
 	}
-	return nil, 0
 }
 
 // legacyLayoutWALEnd is the end of the WAL that existed when this cluster's
@@ -5907,10 +6145,6 @@ func replayDecodedXLogHeapPrune(mgr *storage.Manager, r Record, xlog *XLogDecode
 
 // ReplayFromDir reads records from <dataDir>/pg_wal and replays them.
 func ReplayFromDir(dataDir string, segmentSize int64) (ReplayStats, error) {
-	records, err := ReadAll(filepath.Join(dataDir, "pg_wal"), segmentSize)
-	if err != nil {
-		return ReplayStats{}, err
-	}
 	// Honor the cluster's data_checksum_version so FPI replay rewrites
 	// pages with valid checksums on a --data-checksums cluster (0 ⇒ the
 	// checksum-less default). The runtime path uses ReplayFromDirWithMgr
@@ -5922,46 +6156,11 @@ func ReplayFromDir(dataDir string, segmentSize int64) (ReplayStats, error) {
 	}
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dataDir, ChecksumsEnabled: checksums})
 	defer func() { _ = mgr.Close() }()
-	return ReplayRecords(mgr, records)
-}
-
-// ReplayFromDirWithMgr replays the WAL segments under walDir into
-// the supplied Manager. Used by initdb.Open at startup so the
-// runtime's single Manager handles both the replay phase and
-// subsequent normal I/O. A missing or empty walDir is treated as
-// "nothing to replay" (a freshly initdb'd cluster).
-//
-// segmentSize of 0 means "the cluster's own wal_segment_size", which ReadAll
-// reads back from the stream's long page header (root-0035). It used to be
-// coerced to DefaultSegmentSize here, which made startup replay of a cluster
-// with a non-default segment size compute every record LSN against the wrong
-// base — see readAllUncached for why that silently defeats pd_lsn idempotency.
-func ReplayFromDirWithMgr(mgr *storage.Manager, walDir string, segmentSize int64) (ReplayStats, error) {
-	return ReplayFromDirWithMgrAt(mgr, walDir, segmentSize, 0)
-}
-
-// ReplayFromDirWithMgrAt is ReplayFromDirWithMgr with the control file's redo
-// pointer (M0131-S20.2). initdb.Open passes pg_control's checkPointCopy.redo
-// here; redoLSN == 0 falls back to the stream scan. See ReplayRecordsFrom.
-func ReplayFromDirWithMgrAt(mgr *storage.Manager, walDir string, segmentSize int64, redoLSN uint64) (ReplayStats, error) {
-	return ReplayFromDirWithMgrAtInterruptible(mgr, walDir, segmentSize, redoLSN, nil)
-}
-
-// ReplayFromDirWithMgrAtInterruptible is ReplayFromDirWithMgrAt that asks
-// interrupted before every record — the redo loop's
-// ProcessStartupProcInterrupts — and stops, returning an error wrapping
-// ErrRecoveryShutdown, once it reports true. nil never interrupts.
-func ReplayFromDirWithMgrAtInterruptible(mgr *storage.Manager, walDir string, segmentSize int64, redoLSN uint64, interrupted func() bool) (ReplayStats, error) {
-	records, err := ReadAll(walDir, segmentSize)
-	if err != nil {
-		// Missing pg_wal on a fresh data dir is fine — no records
-		// to replay.
-		if errors.Is(err, fs.ErrNotExist) {
-			return ReplayStats{}, nil
-		}
-		return ReplayStats{}, err
+	res, err := Redo(mgr, filepath.Join(dataDir, "pg_wal"), RedoOptions{SegmentSize: segmentSize})
+	if err == nil {
+		err = res.EarlyEnd
 	}
-	return replayRecordsFrom(mgr, records, redoLSN, interrupted)
+	return res.Stats, err
 }
 
 // replayHeapVacuum applies one logical heap-vacuum prune record.

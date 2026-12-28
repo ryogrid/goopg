@@ -144,6 +144,11 @@ type Config struct {
 	// when PageHeaders=true.
 	TimelineID uint32
 
+	// EndOfLog is where new WAL begins and LastRecPtr the start of the record
+	// before it, as redo has found them. With 0 the writer looks for the end of
+	// the newest segment.
+	EndOfLog, LastRecPtr uint64
+
 	// OnWALWrite is an optional hook called before each WAL page
 	// write in the state loop.  Set by initdb.Open so the activity
 	// registry can report WALWrite wait events.
@@ -1390,7 +1395,11 @@ func loadState(cfg Config) (*state, error) {
 	// (empty / fresh / unclassifiable) is treated as "no mismatch
 	// signal" — both modes can claim the dir, and detectWritePos's
 	// later record-level scan will catch any deeper incompatibility.
-	detected, _ := DetectWALFormat(cfg.WALDir)
+	// After redo the first segment can be any old one.
+	detected := WALFormatUnknown
+	if cfg.EndOfLog == 0 {
+		detected, _ = DetectWALFormat(cfg.WALDir)
+	}
 	if detected == WALFormatLegacy {
 		// A9: the legacy IEEE-CRC frame is retired — every writer emits the
 		// PG-compat page-headered stream. A pre-A9 legacy data dir cannot be
@@ -1398,7 +1407,10 @@ func loadState(cfg Config) (*state, error) {
 		return nil, fmt.Errorf("%w: data dir contains %s WAL (retired in A9) — re-init required",
 			ErrWALFormatMismatch, detected)
 	}
-	writePos, prevRecPtr, err := detectWritePos(cfg.WALDir, cfg.SegmentSize, cfg.PageHeaders)
+	writePos, prevRecPtr, err := int64(cfg.EndOfLog), cfg.LastRecPtr, error(nil)
+	if cfg.EndOfLog == 0 {
+		writePos, prevRecPtr, err = detectWritePos(cfg.WALDir, cfg.SegmentSize, cfg.PageHeaders)
+	}
 	if err != nil {
 		return nil, err
 	}

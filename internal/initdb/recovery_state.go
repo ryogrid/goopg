@@ -36,6 +36,11 @@ type startupRecoveryDecision struct {
 	// 0 when there is no usable control file — see wal.ReplayRecordsFrom
 	// for what 0 means to the replay path.
 	redoLSN uint64
+	// checkpointLSN is where pg_control says the checkpoint record begins.
+	checkpointLSN uint64
+	// backupStart is the redo point of the backup this start recovers from.
+	backupStart       uint64
+	backupEndRequired bool
 	// prevState is the DBState pg_control carried on entry, kept for the
 	// log line and for the post-replay stamp's before/after reporting.
 	prevState uint32
@@ -96,6 +101,8 @@ func beginRecovery(dataDir string, archiveRecovery bool) (startupRecoveryDecisio
 
 	d := startupRecoveryDecision{
 		redoLSN:         cd.CheckPointCopyRedo,
+		checkpointLSN:   cd.CheckPoint,
+		backupStart: cd.BackupStartPoint, backupEndRequired: cd.BackupEndRequired,
 		prevState:       cd.State,
 		multis: multixact.Counters{
 			Next: multixact.MultiXactId(cd.CheckPointCopyNextMulti), NextOffset: cd.CheckPointCopyNextMultiOffset,

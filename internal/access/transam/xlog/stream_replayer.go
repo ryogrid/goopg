@@ -77,6 +77,8 @@ type StreamReplayer struct {
 	// control file is updated; walLevel is the primary's new wal_level
 	// (RS_INVAL_WAL_LEVEL invalidation, M0149-0039).
 	onParameterChange func(ctx context.Context, walLevel uint32)
+	backupStart       uint64
+	onBackupEnd       func(end uint64) error
 	// onCleanupLock: LockBufferForCleanup's wait in hot standby
 	// (ResolveRecoveryConflictWithBufferPin, M0149-0031c).
 	onCleanupLock func(ctx context.Context, tag storage.BufferTag)
@@ -235,6 +237,12 @@ func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
 // no standby backend's snapshot conflicts with the horizon any longer.
 func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)) {
 	sr.onSnapshotConflict = fn
+}
+
+// SetBackupEndHook installs fn, called with the end of the XLOG_BACKUP_END
+// record of the backup that began at start.
+func (sr *StreamReplayer) SetBackupEndHook(start uint64, fn func(end uint64) error) {
+	sr.backupStart, sr.onBackupEnd = start, fn
 }
 
 // SetParameterChangeHook installs fn, called with the replayed wal_level
@@ -464,6 +472,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			if tag, ok := CleanupLockOf(rec); ok {
 				sr.onCleanupLock(ctx, tag)
 			}
+		}
+		if sr.onBackupEnd != nil && IsBackupEnd(rec, sr.backupStart) {
+			if err := sr.onBackupEnd(rec.EndLSN); err != nil {
+				return err
+			}
+			sr.onBackupEnd = nil
 		}
 		if sr.onParameterChange != nil {
 			if lvl, ok := ParameterChangeWalLevelOf(rec); ok {

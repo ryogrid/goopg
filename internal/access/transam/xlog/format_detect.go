@@ -138,6 +138,9 @@ func DetectWALFormat(walDir string) (WALFormatVersion, error) {
 		return WALFormatUnknown, fmt.Errorf("wal: %s is %d bytes, too short to classify", first, n)
 	}
 
+	if head == [SizeOfXLogLongPHD]byte{} {
+		return WALFormatUnknown, nil // allocated, not written yet
+	}
 	// Try long-form header first (segment 0's expected shape).
 	if _, lerr := DecodeXLogLongPageHeader(head[:]); lerr == nil {
 		return WALFormatPGCompat, nil

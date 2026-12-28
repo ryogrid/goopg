@@ -45,39 +45,33 @@ type MissingContrecord struct {
 // end of WAL (a zero or invalid record header, or a record that fits on its
 // page).
 func FindMissingContrecord(walDir string, segSize int64, redoLSN uint64) (MissingContrecord, bool, error) {
+	r, done, err := readToEnd(walDir, segSize, redoLSN)
+	defer done()
+	if r == nil || err != nil {
+		return MissingContrecord{}, false, err
+	}
+	_, mc, ok, err := r.end()
+	return mc, ok, err
+}
+
+// missingContrecord looks at the record at next, behind the last one, which
+// started at prev. stream begins at the page of next.
+func missingContrecord(stream []byte, base uint64, segSize int64, next, prev uint64) (MissingContrecord, bool) {
 	var mc MissingContrecord
-	if segSize <= 0 {
-		segSize = WALSegmentSize()
-	}
-	firstSeg := redoLSN / uint64(segSize)
-	stream, err := readStreamFrom(walDir, segSize, firstSeg)
-	if err != nil || len(stream) == 0 {
-		return mc, false, err
-	}
-	base := firstSeg * uint64(segSize)
-	recs, _ := readAllPageAware(stream, segSize, base)
-	if len(recs) == 0 {
-		return mc, false, nil
-	}
-	last := recs[len(recs)-1]
-	next := last.EndLSN
-	if last.XLog != nil && isXLogSwitchHeader(last.XLog.Header) {
-		return mc, false, nil // the rest of the segment is the switch's
-	}
 	if next < base || next%XLOGBlockSize == 0 {
 		// A record starting at a page boundary has its header on the next
 		// page: a missing page there is an ordinary end of WAL.
-		return mc, false, nil
+		return mc, false
 	}
 	off := next - base
 	pageStart := next - next%XLOGBlockSize
 	if off+4 > uint64(len(stream)) {
-		return mc, false, nil
+		return mc, false
 	}
 	totLen := uint64(binary.LittleEndian.Uint32(stream[off : off+4]))
 	avail := pageStart + XLOGBlockSize - next
 	if totLen < uint64(xlogRecordHeaderSize) || totLen <= avail {
-		return mc, false, nil
+		return mc, false
 	}
 	// XLogDecodeNextRecord validates a header that lies wholly on this page
 	// before it starts assembling (ValidXLogRecordHeader: a valid rmgr id
@@ -86,24 +80,12 @@ func FindMissingContrecord(walDir string, segSize int64, redoLSN uint64) (Missin
 	// the page boundary is only length-checked.
 	if avail >= uint64(xlogRecordHeaderSize) {
 		if off+uint64(xlogRecordHeaderSize) > uint64(len(stream)) {
-			return mc, false, nil
+			return mc, false
 		}
-		prev := binary.LittleEndian.Uint64(stream[off+8 : off+16])
+		xlPrev := binary.LittleEndian.Uint64(stream[off+8 : off+16])
 		rmid := stream[off+17]
-		if prev != last.StartLSN-1 || !rmgrIDIsValid(rmid) {
-			return mc, false, nil
-		}
-	}
-	tli := uint32(1)
-	if so := pageStart - (pageStart % uint64(segSize)) - base; so+8 <= uint64(len(stream)) {
-		if t := binary.LittleEndian.Uint32(stream[so+4 : so+8]); t != 0 {
-			tli = t
-		}
-	}
-	var sysID uint64
-	if so := pageStart - (pageStart % uint64(segSize)) - base; so+SizeOfXLogLongPHD <= uint64(len(stream)) {
-		if long, lerr := DecodeXLogLongPageHeader(stream[so : so+SizeOfXLogLongPHD]); lerr == nil {
-			sysID = long.SysID
+		if xlPrev != prev || !rmgrIDIsValid(rmid) {
+			return mc, false
 		}
 	}
 	remaining := totLen - avail
@@ -118,12 +100,12 @@ func FindMissingContrecord(walDir string, segSize int64, redoLSN uint64) (Missin
 			missing = derr != nil || hdr.Info&XLPFirstIsContRecord == 0 || uint64(hdr.RemLen) != remaining
 		}
 		if missing {
-			mc = MissingContrecord{AbortedRecPtr: next, MissingContrecPtr: page, PrevRecPtr: last.StartLSN - 1, TLI: tli, SysID: sysID}
-			return mc, true, nil
+			mc = MissingContrecord{AbortedRecPtr: next, MissingContrecPtr: page, PrevRecPtr: prev}
+			return mc, true
 		}
 		chunk := uint64(XLOGBlockSize) - hsize
 		if remaining <= chunk {
-			return mc, false, nil // complete record; it failed for another reason
+			return mc, false // complete record; it failed for another reason
 		}
 		remaining -= chunk
 	}
@@ -131,6 +113,12 @@ func FindMissingContrecord(walDir string, segSize int64, redoLSN uint64) (Missin
 
 // overwriteContrecordInfo is XLOG_OVERWRITE_CONTRECORD.
 const overwriteContrecordInfo = xlogXLogOverwriteContrecord
+
+// OverwriteRecPtr is where the XLOG_OVERWRITE_CONTRECORD for mc begins, behind
+// the page header.
+func (mc MissingContrecord) OverwriteRecPtr(segSize int64) uint64 {
+	return mc.MissingContrecPtr + uint64(pageHeaderSizeAt(int64(mc.MissingContrecPtr), segSize))
+}
 
 // WriteOverwriteContrecord is CreateOverwriteContrecordRecord for goopg's
 // startup: it writes, at mc.MissingContrecPtr, the page header flagged

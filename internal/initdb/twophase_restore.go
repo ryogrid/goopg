@@ -11,7 +11,6 @@ import (
 	"strconv"
 
 	"github.com/goopg/goopg/internal/access/transam"
-	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -33,8 +32,7 @@ type RecoveredPrepared struct {
 	LockID lmgr.BackendID
 }
 
-// restoreTwoPhaseData is restoreTwoPhaseData + the PREPARE half of crash
-// recovery + RecoverPreparedTransactions, for a primary's startup:
+// twoPhaseRedo collects the prepared transactions of a start:
 //
 //  1. every pg_twophase/<XID> file (CRC-checked) is a prepared transaction
 //     whose PREPARE preceded the last checkpoint's redo point;
@@ -46,14 +44,21 @@ type RecoveredPrepared struct {
 //
 // A file for a transaction whose finishing record is replayed is removed.
 // M0149-0015a.
-func restoreTwoPhaseData(dataDir string, txnMgr *transam.Manager, standby bool) ([]RecoveredPrepared, error) {
-	type pending struct {
-		st     xlog.ParsedTwoPhaseState
-		raw    []byte
-		end    uint64
-		onDisk bool
-	}
-	found := map[storage.TransactionID]*pending{}
+type twoPhaseRedo struct {
+	dir   string
+	found map[storage.TransactionID]*pendingPrepared
+}
+
+type pendingPrepared struct {
+	st     xlog.ParsedTwoPhaseState
+	raw    []byte
+	end    uint64
+	onDisk bool
+}
+
+// readTwoPhaseFiles is step 1 (restoreTwoPhaseData).
+func readTwoPhaseFiles(dataDir string) (*twoPhaseRedo, error) {
+	found := map[storage.TransactionID]*pendingPrepared{}
 
 	dir := filepath.Join(dataDir, transam.TwoPhaseDirName)
 	entries, err := os.ReadDir(dir)
@@ -80,62 +85,49 @@ func restoreTwoPhaseData(dataDir string, txnMgr *transam.Manager, standby bool) 
 			slog.Warn("ignoring unreadable two-phase state file", "file", name, "err", perr)
 			continue
 		}
-		found[st.XID] = &pending{st: st, raw: raw, onDisk: true}
+		found[st.XID] = &pendingPrepared{st: st, raw: raw, onDisk: true}
 	}
 
-	walDir := filepath.Join(dataDir, "pg_wal")
-	if _, serr := os.Stat(walDir); serr == nil {
-		records, rerr := xlog.ReadAll(walDir, 0)
-		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			return nil, rerr
-		}
-		// Replay starts at this node's own redo point — pg_control's
-		// checkpoint copy, which on a standby is its last restartpoint, not
-		// the primary's newest checkpoint in the received WAL. The state
-		// files cover every PREPARE before it (CheckPointTwoPhase(redo)).
-		startIdx, _ := xlog.ExportedReplayStart(records)
-		if cd, cerr := control.ReadControlFile(dataDir); cerr == nil && cd != nil && cd.CheckPointCopyRedo != 0 {
-			startIdx = len(records)
-			for i, r := range records {
-				if r.StartLSN >= cd.CheckPointCopyRedo {
-					startIdx = i
-					break
-				}
-			}
-		}
-		for _, r := range records[startIdx:] {
-			if r.XLog == nil || r.XLog.Header.Rmid != xlog.RmgrXact {
-				continue
-			}
-			op := r.XLog.Header.Info & xlog.XlogXactOpMask
-			switch op {
-			case xlog.XlogXactPrepare:
-				st, perr := xlog.ParseTwoPhaseState(r.XLog.MainData)
-				if perr != nil {
-					return nil, fmt.Errorf("prepare record at %X: %w", r.EndLSN, perr)
-				}
-				raw := append([]byte(nil), r.XLog.MainData...)
-				if p, ok := found[st.XID]; ok && p.onDisk {
-					// Already restored from its file (PrepareRedoAdd skips a
-					// transaction whose state file exists).
-					p.end = r.EndLSN
-					continue
-				}
-				found[st.XID] = &pending{st: st, raw: raw, end: r.EndLSN}
-			case xlog.XlogXactCommitPrepared, xlog.XlogXactAbortPrepared:
-				p, perr := xlog.ParseXactRecord(r.XLog.Header.Info, r.XLog.MainData)
-				if perr != nil {
-					return nil, fmt.Errorf("finish-prepared record at %X: %w", r.EndLSN, perr)
-				}
-				xid := storage.TransactionID(p.TwophaseXid)
-				if q, ok := found[xid]; ok && q.onDisk {
-					_ = os.Remove(filepath.Join(dir, transam.TwoPhaseFileName(xid)))
-				}
-				delete(found, xid)
-			}
-		}
-	}
+	return &twoPhaseRedo{dir: dir, found: found}, nil
+}
 
+// record is step 2, for one record of the WAL.
+func (p2 *twoPhaseRedo) record(r xlog.Record) error {
+	if r.XLog == nil || r.XLog.Header.Rmid != xlog.RmgrXact {
+		return nil
+	}
+	op := r.XLog.Header.Info & xlog.XlogXactOpMask
+	switch op {
+	case xlog.XlogXactPrepare:
+		st, perr := xlog.ParseTwoPhaseState(r.XLog.MainData)
+		if perr != nil {
+			return fmt.Errorf("prepare record at %X: %w", r.EndLSN, perr)
+		}
+		raw := append([]byte(nil), r.XLog.MainData...)
+		if p, ok := p2.found[st.XID]; ok && p.onDisk {
+			// Already restored from its file (PrepareRedoAdd skips a
+			// transaction whose state file exists).
+			p.end = r.EndLSN
+			return nil
+		}
+		p2.found[st.XID] = &pendingPrepared{st: st, raw: raw, end: r.EndLSN}
+	case xlog.XlogXactCommitPrepared, xlog.XlogXactAbortPrepared:
+		p, perr := xlog.ParseXactRecord(r.XLog.Header.Info, r.XLog.MainData)
+		if perr != nil {
+			return fmt.Errorf("finish-prepared record at %X: %w", r.EndLSN, perr)
+		}
+		xid := storage.TransactionID(p.TwophaseXid)
+		if q, ok := p2.found[xid]; ok && q.onDisk {
+			_ = os.Remove(filepath.Join(p2.dir, transam.TwoPhaseFileName(xid)))
+		}
+		delete(p2.found, xid)
+	}
+	return nil
+}
+
+// restore is step 3 (RecoverPreparedTransactions).
+func (p2 *twoPhaseRedo) restore(txnMgr *transam.Manager, clog *transam.CLog, standby bool) ([]RecoveredPrepared, error) {
+	found := p2.found
 	xids := make([]storage.TransactionID, 0, len(found))
 	for x := range found {
 		xids = append(xids, x)
@@ -144,6 +136,13 @@ func restoreTwoPhaseData(dataDir string, txnMgr *transam.Manager, standby bool) 
 	var out []RecoveredPrepared
 	for _, x := range xids {
 		p := found[x]
+		if st := clog.GetStatus(x); st == transam.TxnStatusCommitted || st == transam.TxnStatusAborted {
+			slog.Warn(fmt.Sprintf("removing stale two-phase state file for transaction %d", x))
+			if p.onDisk {
+				_ = os.Remove(filepath.Join(p2.dir, transam.TwoPhaseFileName(x)))
+			}
+			continue
+		}
 		px := transam.PreparedXact{
 			XID: x, Subxacts: p.st.Subxacts, GID: p.st.GID, State: p.raw,
 			PrepareEndLSN: p.end, OnDisk: p.onDisk,

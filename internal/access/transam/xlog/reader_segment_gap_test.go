@@ -11,7 +11,7 @@ import (
 // root-0032 regression: a crash in the middle of a checkpoint's retention pass
 // leaves the OLDEST obsolete segments on disk with a hole above them, because
 // removeOldSegments walks the obsolete segments newest-first. Before this fix
-// both the replay side (readAllUncached, via firstAvailableSegment) and the
+// both the replay side (ReadAll, via firstAvailableSegment) and the
 // writer side (detectWritePos) anchored on the globally smallest segment, so
 // the leftovers became the whole stream: replay silently saw only the orphaned
 // prefix and NewWriter refused to open the directory at all with
@@ -64,9 +64,9 @@ func TestSegmentGapFromInterruptedRetention(t *testing.T) {
 	liveStart := segNos[holeEnd]
 
 	// Reader: the live run is the stream; the orphaned prefix is ignored.
-	recs, err := readAllUncached(dir, segSize)
+	recs, err := ReadAll(dir, segSize)
 	if err != nil {
-		t.Fatalf("readAllUncached over a retention hole: %v", err)
+		t.Fatalf("ReadAll over a retention hole: %v", err)
 	}
 	if len(recs) == 0 {
 		t.Fatal("no records read from the live segment run")
@@ -97,9 +97,9 @@ func TestSegmentGapFromInterruptedRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recs2, err := readAllUncached(dir, segSize)
+	recs2, err := ReadAll(dir, segSize)
 	if err != nil {
-		t.Fatalf("readAllUncached after reopen: %v", err)
+		t.Fatalf("ReadAll after reopen: %v", err)
 	}
 	if len(recs2) != len(recs)+1 {
 		t.Fatalf("record count after reopen: got %d want %d", len(recs2), len(recs)+1)
@@ -161,9 +161,9 @@ func TestReopenAfterSegmentStraddlingRecord(t *testing.T) {
 				sawContRecord = true
 			}
 
-			beforeAll, err := readAllUncached(dir, segSize)
+			beforeAll, err := ReadAll(dir, segSize)
 			if err != nil {
-				t.Fatalf("readAllUncached: %v", err)
+				t.Fatalf("ReadAll: %v", err)
 			}
 			before := withoutSegmentPads(beforeAll)
 			if len(before) != n {
@@ -187,9 +187,9 @@ func TestReopenAfterSegmentStraddlingRecord(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			afterAll, err := readAllUncached(dir, segSize)
+			afterAll, err := ReadAll(dir, segSize)
 			if err != nil {
-				t.Fatalf("readAllUncached after reopen: %v", err)
+				t.Fatalf("ReadAll after reopen: %v", err)
 			}
 			after := withoutSegmentPads(afterAll)
 			if len(after) != n+1 {
