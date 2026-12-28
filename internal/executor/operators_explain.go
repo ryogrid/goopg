@@ -9940,14 +9940,18 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		if p.Parallel {
 			label = "Parallel " + label
 		}
+		rel := explainRelName(p.Table, verbose)
+		if verbose {
+			rel = schemaQualify(rel)
+		}
 		if dname := nm.disambiguatedName(n); dname != "" {
-			return label + scanTargetRef(explainRelName(p.Table, verbose), dname)
+			return label + scanTargetRef(rel, dname)
 		}
 		// P0-04: alias branch, same rule as the SeqScan arm.
 		if p.Alias != "" && p.Alias != p.Table.Name {
-			return label + explainRelName(p.Table, verbose) + " " + explainIdent(p.Alias)
+			return label + rel + " " + explainIdent(p.Alias)
 		}
-		return label + explainRelName(p.Table, verbose)
+		return label + rel
 	case *optimizer.TidScan:
 		if dname := nm.disambiguatedName(n); dname != "" {
 			return "Tid Scan on " + scanTargetRef(explainRelName(p.Table, verbose), dname)

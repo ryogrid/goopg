@@ -269,7 +269,15 @@ func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string)
 					}
 				}
 			}
-			return formatExprQual(key, reg, prefix != "")
+			onlyIndex := false
+			if n := reg.currentNode(); n != nil {
+				_, onlyIndex = n.(*optimizer.IndexOnlyScan)
+			}
+			shown := formatExprQual(key, reg, prefix != "")
+			if onlyIndex { // a column of the index: get_special_variable
+				return "(" + shown + ")"
+			}
+			return shown
 		}
 	}
 	if nm := reg.names(); nm != nil && nm.aliases != nil {

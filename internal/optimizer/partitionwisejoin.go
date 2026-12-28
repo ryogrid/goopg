@@ -1249,17 +1249,13 @@ func (s *searchCtx) addChildIndexOnlyPaths(rel *RelOptInfo, tbl *catalog.Table, 
 		if !idx.HasStorage() {
 			continue
 		}
-		var clauses []indexPathClause
 		if !bare {
-			var ok bool
-			clauses, ok = s.indexOnlyLeafClauses(s.cat, rel, tbl, idx, needed, conjuncts)
-			if !ok {
-				continue
-			}
+			s.addRestrictedIndexOnlyPath(s.cat, rel, tbl, idx, needed, conjuncts, colExprs, relPages, relTuples, totalPages)
+			continue
 		} else if idx.HasPredicate || !indexUnboundKeysNotNull(tbl, idx, 0) {
 			continue
 		}
-		s.addOneIndexOnlyPath(s.cat, rel, tbl, idx, needed, clauses, colExprs, relPages, relTuples, totalPages)
+		s.addOneIndexOnlyPath(s.cat, rel, tbl, idx, nil, needed, nil, colExprs, relPages, relTuples, totalPages)
 	}
 }
 

@@ -444,7 +444,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	indexOnly, unread := false, false
 	conjuncts := extractFilterConjuncts(rel.baseLeaf)
 	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
-	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rest) && !hasExprKeyColumn(idx) {
+	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rest) {
 		if needed := s.neededColumnsForIndex(cat, rel, tbl, idx, conjuncts); needed != nil {
 			ioCovered, indexOnly = indexCoversColumns(idx, needed)
 			unread = len(needed) == 0

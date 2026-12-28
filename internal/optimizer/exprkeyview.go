@@ -81,6 +81,15 @@ func newExprKeyView(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index,
 	return v
 }
 
+// written is the conjuncts as the statement has them.
+func (v *exprKeyView) written() []Expr {
+	out := make([]Expr, len(v.conjuncts))
+	for i, c := range v.conjuncts {
+		out[i] = v.source[c]
+	}
+	return out
+}
+
 // leave gives the clauses of a path the conjuncts that they came from.
 func (v *exprKeyView) leave(clauses []indexPathClause) []indexPathClause {
 	out := append([]indexPathClause(nil), clauses...)
