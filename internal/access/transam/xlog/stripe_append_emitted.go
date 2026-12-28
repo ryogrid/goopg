@@ -1,5 +1,7 @@
 package xlog
 
+import "fmt"
+
 // stripeAppendBuiltEmitted is the joint-atomic predict+reserve+build+write
 // composer for M0107-0007 slice B (Phase D4 — 8-stripe WAL insert locks per
 // `docs/design/perf-optimize/07-wal-fsm-insert.md` §2). It bundles
@@ -145,8 +147,9 @@ func stripeAppendBuiltEmitted(
 		return 0, 0, 0, 0, walBufferCapacityExceeded
 	}
 
+	// With an error build can return another record for the reserved range.
 	out, berr := build(start, prev, total, leading)
-	if berr != nil {
+	if berr != nil && len(out) != total {
 		return start, prev, total, leading, berr
 	}
 	if len(out) != total {
@@ -156,6 +159,7 @@ func stripeAppendBuiltEmitted(
 	end := int64(start) + int64(total)
 	if walBuf != nil {
 		if werr := walBuf.writeReserved(int64(start), out); werr != nil {
+			walPanic(fmt.Errorf("wal: record at %d: %w", start, werr))
 			return start, prev, total, leading, werr
 		}
 	}
@@ -177,5 +181,5 @@ func stripeAppendBuiltEmitted(
 		// 2026-09-19.
 		_ = memRing.WriteReserved(int64(start), out)
 	}
-	return start, prev, total, leading, nil
+	return start, prev, total, leading, berr
 }
