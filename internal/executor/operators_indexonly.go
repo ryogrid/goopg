@@ -256,9 +256,10 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// other shape is.
 	var skip *btreeSkipEnum
 	// M0148-0001c3a4 (h): an index-only ScalarArrayOp probe — the same
-	// per-element windows as indexScanOp's (saopWindows: sorted,
+	// per-element windows as indexScanOp's (saopScan: sorted,
 	// de-duplicated, bounds on the second column), each drained in order.
-	var saopWins []saopWindow
+	var saop *saopScan
+	saopFound := true // the last window had an entry
 	// skipRange checks a skip-range scan's entries (M0148-0001c3a4 (j)).
 	var skipRange *trailingKeyCheck
 	switch {
@@ -269,7 +270,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf(
 				"indexOnlyScanOp: ScalarArrayOp probe on index %q carries an incompatible probe shape", o.plan.Index.Name)}
 		}
-		wins, err := ctx.saopWindows(saopProbeSpec{
+		scan, err := ctx.newSAOPScan(saopProbeSpec{
 			table: o.plan.Table, index: o.plan.Index, prefix: o.plan.Keys, elems: o.plan.SAOPKeys,
 			low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp, pos: o.plan.Pos(),
 			op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals, tail: o.plan.SAOPTail,
@@ -277,10 +278,10 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		if err != nil {
 			return err
 		}
-		if len(wins) == 0 {
+		if scan == nil {
 			return nil
 		}
-		saopWins = wins
+		saop = scan
 	case o.plan.SkipPrefix > 0 && len(o.plan.Keys) == 0:
 		// M0148-0001c3a4 (j): a skip scan's range on Columns[SkipPrefix],
 		// with nothing bound before it. The whole index is read in order and
@@ -552,6 +553,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	}
 
 	scanPosFn := func(key []byte, ptr storage.ItemPointer, _ nbtree.ScanPos) (bool, error) {
+		saopFound = true
 		return scanFn(key, ptr)
 	}
 	// The bool flags carry the bound strictness (M0134-0001 S4 class 8); they are
@@ -567,14 +569,14 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// nextRange aims the cursor at the next range of a scan that has several.
 	var nextRange func() (bool, error)
 	switch {
-	case saopWins != nil:
+	case saop != nil:
 		o.cur = nbtree.ScanCursor{}
 		nextRange = func() (bool, error) {
-			if len(saopWins) == 0 {
-				return false, nil
+			w, ok, err := saop.next(saopFound)
+			if err != nil || !ok {
+				return false, err
 			}
-			w := saopWins[0]
-			saopWins = saopWins[1:]
+			saopFound = false
 			return true, bounded(w.lo, w.hi, w.loExcl, w.hiExcl)
 		}
 	case skip != nil && skip.canWalk():
@@ -620,7 +622,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		}
 	}
 	o.nextLeaf = leaf
-	if o.plan.Backward && (saopWins != nil || skip != nil) {
+	if o.plan.Backward && (saop != nil || skip != nil) {
 		// The ranges come in index order, so the rows are read to the end first.
 		for more := true; more; {
 			var err error

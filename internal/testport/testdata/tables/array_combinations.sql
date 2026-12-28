@@ -1,0 +1,37 @@
+create table sm (a int, b int, c int, t text);
+insert into sm select i * 100, j * 50, i + j, 'x' || i from generate_series(1, 60) i, generate_series(1, 40) j;
+insert into sm values (null, 50, 1, 'n'), (100, null, 2, 'n'), (null, null, 3, 'n');
+create index sm_abc on sm (a, b desc, c);
+create index sm_ta on sm (t, a);
+vacuum analyze sm;
+set enable_seqscan = off;
+-- more combinations of two arrays than the index has entries
+prepare p2(int[], int[]) as select count(*), sum(a), sum(b) from sm where a = any ($1) and b = any ($2);
+select array_agg(i) aa from generate_series(1, 7000) i \gset
+execute p2(:'aa', :'aa');
+set enable_bitmapscan = off;
+execute p2(:'aa', :'aa');
+set enable_indexonlyscan = off;
+execute p2(:'aa', :'aa');
+set enable_indexscan = off; reset enable_bitmapscan;
+execute p2(:'aa', :'aa');
+reset enable_indexscan; reset enable_indexonlyscan;
+prepare p3(int[], int[], int[]) as select a, b, c from sm where a = any ($1) and b = any ($2) and c = any ($3) order by a, b desc, c limit 5;
+execute p3(:'aa', :'aa', :'aa');
+prepare p4(int[], int[]) as select count(*), sum(c) from sm where a = any ($1) and b = any ($2) and c > 50;
+execute p4(:'aa', :'aa');
+execute p4('{100, 101, 102, 103, 104, 105, 106, 6000, 7000}', '{1, 2, 3, 4, 5, 2000, 2001, null}');
+execute p4('{100, 6000}', '{}');
+execute p4('{1, 2, 3, 4, 5, 6, 7}', '{1, 2, 3}');
+prepare p5(text[], int[]) as select count(*), min(t), max(a) from sm where t = any ($1) and a = any ($2);
+execute p5('{a, b, c, d, e, f, x, x1, x10, x100, x2, x20, x3a, x3b, x3c, x3d, x3e, x59, y}', :'aa');
+set plan_cache_mode = force_generic_plan;
+explain (costs off) execute p2('{}', '{}');
+explain (costs off) execute p3('{}', '{}', '{}');
+execute p2(:'aa', :'aa');
+begin;
+declare c cursor for select a, b, c from sm where a = any (:'aa'::int[]) and b = any (:'aa'::int[]) order by a desc, b, c desc;
+fetch 3 from c;
+fetch 2 from c;
+commit;
+drop table sm;

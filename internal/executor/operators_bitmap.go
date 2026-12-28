@@ -273,10 +273,10 @@ func (o *bitmapIndexScanOp) buildSAOPBitmap(tbm *TIDBitmap, recheck bool) error 
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "bitmap ScalarArrayOp qual past the index's last column"}
 	}
 	// M0148-0001c3a4: the same per-element windows as the index scans'
-	// (saopWindows: the equality Keys as the prefix, elements sorted and
+	// (saopScan: the equality Keys as the prefix, elements sorted and
 	// de-duplicated, an inequality array reduced to its extreme element),
 	// so the three ScalarArrayOp probes cannot disagree.
-	windows, err := o.ctx.saopWindows(saopProbeSpec{
+	scan, err := o.ctx.newSAOPScan(saopProbeSpec{
 		table: o.plan.Table, index: o.plan.Index, prefix: o.plan.Keys, elems: o.plan.SAOPKeys,
 		pos: o.plan.Pos(), op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals, tail: o.plan.SAOPTail,
 		low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp,
@@ -287,21 +287,30 @@ func (o *bitmapIndexScanOp) buildSAOPBitmap(tbm *TIDBitmap, recheck bool) error 
 	if tbm.entries == nil {
 		tbm.entries = make(map[storage.BlockNumber]*pageEntry)
 	}
+	found := true
 	scanFn := func(_ []byte, ptr storage.ItemPointer, _ nbtree.ScanPos) (bool, error) {
 		if recheck {
 			tbm.recheckAny = true
 		}
 		tbm.addOne(ptr.Block, ptr.Offset, recheck)
 		o.lastTuples++
+		found = true
 		return true, nil
 	}
 	var cur nbtree.ScanCursor
-	for _, w := range windows {
+	for {
+		w, ok, err := scan.next(found)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		found = false
 		if err := o.tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, nil, scanFn); err != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 		}
 	}
-	return nil
 }
 
 // needsRecheck returns true when the index scan uses only a prefix of a

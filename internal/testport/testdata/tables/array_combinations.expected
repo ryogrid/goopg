@@ -1,0 +1,145 @@
+create table sm (a int, b int, c int, t text);
+CREATE TABLE
+insert into sm select i * 100, j * 50, i + j, 'x' || i from generate_series(1, 60) i, generate_series(1, 40) j;
+INSERT 0 2400
+insert into sm values (null, 50, 1, 'n'), (100, null, 2, 'n'), (null, null, 3, 'n');
+INSERT 0 3
+create index sm_abc on sm (a, b desc, c);
+CREATE INDEX
+create index sm_ta on sm (t, a);
+CREATE INDEX
+vacuum analyze sm;
+VACUUM
+set enable_seqscan = off;
+SET
+-- more combinations of two arrays than the index has entries
+prepare p2(int[], int[]) as select count(*), sum(a), sum(b) from sm where a = any ($1) and b = any ($2);
+PREPARE
+select array_agg(i) aa from generate_series(1, 7000) i \gset
+execute p2(:'aa', :'aa');
+ count |   sum   |   sum   
+-------+---------+---------
+  2400 | 7320000 | 2460000
+(1 row)
+
+set enable_bitmapscan = off;
+SET
+execute p2(:'aa', :'aa');
+ count |   sum   |   sum   
+-------+---------+---------
+  2400 | 7320000 | 2460000
+(1 row)
+
+set enable_indexonlyscan = off;
+SET
+execute p2(:'aa', :'aa');
+ count |   sum   |   sum   
+-------+---------+---------
+  2400 | 7320000 | 2460000
+(1 row)
+
+set enable_indexscan = off; reset enable_bitmapscan;
+SET
+RESET
+execute p2(:'aa', :'aa');
+ count |   sum   |   sum   
+-------+---------+---------
+  2400 | 7320000 | 2460000
+(1 row)
+
+reset enable_indexscan; reset enable_indexonlyscan;
+RESET
+RESET
+prepare p3(int[], int[], int[]) as select a, b, c from sm where a = any ($1) and b = any ($2) and c = any ($3) order by a, b desc, c limit 5;
+PREPARE
+execute p3(:'aa', :'aa', :'aa');
+  a  |  b   | c  
+-----+------+----
+ 100 | 2000 | 41
+ 100 | 1950 | 40
+ 100 | 1900 | 39
+ 100 | 1850 | 38
+ 100 | 1800 | 37
+(5 rows)
+
+prepare p4(int[], int[]) as select count(*), sum(c) from sm where a = any ($1) and b = any ($2) and c > 50;
+PREPARE
+execute p4(:'aa', :'aa');
+ count |  sum  
+-------+-------
+  1220 | 82880
+(1 row)
+
+execute p4('{100, 101, 102, 103, 104, 105, 106, 6000, 7000}', '{1, 2, 3, 4, 5, 2000, 2001, null}');
+ count | sum 
+-------+-----
+     1 | 100
+(1 row)
+
+execute p4('{100, 6000}', '{}');
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+execute p4('{1, 2, 3, 4, 5, 6, 7}', '{1, 2, 3}');
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+prepare p5(text[], int[]) as select count(*), min(t), max(a) from sm where t = any ($1) and a = any ($2);
+PREPARE
+execute p5('{a, b, c, d, e, f, x, x1, x10, x100, x2, x20, x3a, x3b, x3c, x3d, x3e, x59, y}', :'aa');
+ count | min | max  
+-------+-----+------
+   200 | x1  | 5900
+(1 row)
+
+set plan_cache_mode = force_generic_plan;
+SET
+explain (costs off) execute p2('{}', '{}');
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using sm_abc on sm
+         Index Cond: ((a = ANY ($1)) AND (b = ANY ($2)))
+(3 rows)
+
+explain (costs off) execute p3('{}', '{}', '{}');
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Limit
+   ->  Index Only Scan using sm_abc on sm
+         Index Cond: ((a = ANY ($1)) AND (b = ANY ($2)) AND (c = ANY ($3)))
+(3 rows)
+
+execute p2(:'aa', :'aa');
+ count |   sum   |   sum   
+-------+---------+---------
+  2400 | 7320000 | 2460000
+(1 row)
+
+begin;
+BEGIN
+declare c cursor for select a, b, c from sm where a = any (:'aa'::int[]) and b = any (:'aa'::int[]) order by a desc, b, c desc;
+DECLARE CURSOR
+fetch 3 from c;
+  a   |  b  | c  
+------+-----+----
+ 6000 |  50 | 61
+ 6000 | 100 | 62
+ 6000 | 150 | 63
+(3 rows)
+
+fetch 2 from c;
+  a   |  b  | c  
+------+-----+----
+ 6000 | 200 | 64
+ 6000 | 250 | 65
+(2 rows)
+
+commit;
+COMMIT
+drop table sm;
+DROP TABLE
