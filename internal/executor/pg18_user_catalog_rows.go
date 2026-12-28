@@ -15,6 +15,7 @@ package executor
 // the canonical PG18 tupdesc and locates the user table correctly.
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -1480,6 +1481,51 @@ func pgIndexColumnsPG18() []catalog.Column {
 	}
 }
 
+func init() { catalog.IndexKeyClasses = indexKeyClasses }
+
+// indexKeyClasses is pg_index.indclass and indcollation, which cover only the key
+// columns (ComputeIndexAttrs).
+func indexKeyClasses(cat catalog.Catalog, idx *catalog.Index) (classes, collations []uint32) {
+	method := cmp.Or(catalog.AccessMethodOIDByName(idx.Method), catalog.AccessMethodOIDByName("btree"))
+	im := (&Context{Catalog: cat}).inMemory()
+	classes, collations = make([]uint32, len(idx.Columns)), make([]uint32, len(idx.Columns))
+	for i, name := range idx.Columns {
+		var class, collation string
+		if i < len(idx.ColOpClasses) {
+			class = idx.ColOpClasses[i]
+		}
+		if i < len(idx.ColCollations) {
+			collation = idx.ColCollations[i]
+		}
+		var typ catalog.Type
+		key, _, isExpr := pgIndexExprKey(im, idx, i)
+		if isExpr {
+			typ = key.Type
+		} else if col := findColumnByName(idx.Table, name); col != nil {
+			typ = col.Type
+		}
+		classes[i] = cat.ResolveIndexColumnOpclassOID(class, typ, method)
+		// Without COLLATE it is that of the column or the expression. A zero for a
+		// collatable key makes PostgreSQL refuse each use of the index (42P22).
+		oid := cat.ResolveIndexColumnCollationOID(collation)
+		if oid == 0 {
+			oid = IndexKeyColumnCollationOID(cat, idx.Table, name)
+			if isExpr && typ.Class == 0 {
+				if t, ok := catalog.BuiltinTypeOID(typ.Name); ok {
+					oid = userTypeAttrsForOID(t).TypCollation
+				}
+			}
+		}
+		if oid == 0 && idx.OutdatedRow {
+			// Another change of the row must not lose the mark by which the next
+			// start of the server knows that REINDEX is due.
+			oid = 100
+		}
+		collations[i] = oid
+	}
+	return classes, collations
+}
+
 // buildUserPGIndexRow constructs the 21-column PG18-canonical pg_index row
 // for a user-defined index. Column names are mapped to 1-based attnums via
 // the index's parent table column list.
@@ -1500,17 +1546,6 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		}
 		return 0
 	}
-	colType := func(colName string) catalog.Type {
-		if idx.Table == nil {
-			return catalog.Type{}
-		}
-		for _, col := range idx.Table.Columns {
-			if col.Name == colName {
-				return col.Type
-			}
-		}
-		return catalog.Type{}
-	}
 	// indkey: key columns first, then INCLUDE columns (M0122-0006 follow-up
 	// 2 of 2) — mirrors real PG's ExecutorGetIndexAttrBitmap layout. Without
 	// appending the INCLUDE attnums here, a checkpointed restart lost every
@@ -1525,57 +1560,7 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 	for _, colName := range idx.IncludeColumns {
 		attnums = append(attnums, colAttnum(colName))
 	}
-	// indcollation/indclass cover only the key columns in real PG (INCLUDE
-	// columns carry no opclass/collation). Per-column OID resolution goes
-	// through the same catalog.Catalog resolvers the live pg_index
-	// VirtualRows renderer uses (internal/catalog/catalog.go,
-	// ResolveIndexColumnOpclassOID/ResolveIndexColumnCollationOID), so a
-	// checkpointed restart or a real PG standby's direct heap scan sees the
-	// same values a live SQL query against pg_index would. M0122-0007
-	// follow-up (previously always zero, ignoring ColOpClasses/ColCollations).
-	opclassMethodOID := catalog.AccessMethodOIDByName(idx.Method)
-	indclassOIDs := make([]uint32, nKey)
-	indcollationOIDs := make([]uint32, nKey)
-	for i, colName := range idx.Columns {
-		var explicitClass, explicitCollation string
-		if i < len(idx.ColOpClasses) {
-			explicitClass = idx.ColOpClasses[i]
-		}
-		if i < len(idx.ColCollations) {
-			explicitCollation = idx.ColCollations[i]
-		}
-		keyType := colType(colName)
-		exprKey, _, isExpr := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i)
-		if isExpr {
-			keyType = exprKey.Type
-		}
-		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, keyType, opclassMethodOID)
-		// An explicit `COLLATE` on the index column wins; otherwise the entry
-		// is the KEY COLUMN'S OWN collation, not InvalidOid. Upstream's
-		// ComputeIndexAttrs (src/backend/catalog/index.c) fills collationIds[]
-		// from the heap attribute's attcollation, and `_bt_mkscankey` hands
-		// that OID to the comparison function — so a zero here on a collatable
-		// key made a real PG 18.3 fail every scan and every insert on the index
-		// with `42P22: could not determine which collation to use for string
-		// comparison`. It was invisible until M0130-S11.6 set relhasindex and
-		// PG actually opened the index. Non-collatable types keep 0, which is
-		// what upstream writes for them.
-		collOID := cat.ResolveIndexColumnCollationOID(explicitCollation)
-		if collOID == 0 {
-			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
-			if isExpr && keyType.Class == 0 {
-				if oid, ok := catalog.BuiltinTypeOID(keyType.Name); ok {
-					collOID = userTypeAttrsForOID(oid).TypCollation
-				}
-			}
-		}
-		if collOID == 0 && idx.OutdatedRow {
-			// Another change of the row must not lose the mark by which the next
-			// start of the server knows that REINDEX is due.
-			collOID = 100
-		}
-		indcollationOIDs[i] = collOID
-	}
+	indclassOIDs, indcollationOIDs := indexKeyClasses(cat, idx)
 
 	// indoption: per-key ASC/DESC + NULLS FIRST/LAST bitmask, mirroring
 	// upstream's INDOPTION_DESC (0x1) / INDOPTION_NULLS_FIRST (0x2). Lost

@@ -466,10 +466,9 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 		}
 		cols[i] = col
 	}
-	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(ctx), tbl, idx)
-	var predExpr optimizer.Expr
-	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(ctx), idx, tbl)
+	keyExprs, predExpr, err := indexBuildExprs(ctx.inMemory(), idx, tbl)
+	if err != nil {
+		return nil, err
 	}
 
 	sctx := mmgr.Acquire(ctx.Mctx, mmgr.KindExpr)
@@ -642,7 +641,7 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 			// (planner.ExprResultType) and map it onto the surrogate type whose
 			// decoder consumes exactly the bytes the expression-key ENCODER
 			// wrote (exprKeyDecodeType). M0119-0006.
-			surrogate, allowRoutine, ok := exprKeyColumnType(idx, i)
+			surrogate, allowRoutine, ok := exprKeyColumnType(ctx, idx, i)
 			if !ok {
 				return nil
 			}
@@ -727,16 +726,12 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 // see its comment for why the two differ. Either failing returns ok=false and
 // the caller falls back to whole-key byte order, which is what this arm did
 // unconditionally before M0119-0006.
-func exprKeyColumnType(idx *catalog.Index, i int) (surrogate catalog.Type, allowRoutine bool, ok bool) {
+func exprKeyColumnType(ctx *Context, idx *catalog.Index, i int) (surrogate catalog.Type, allowRoutine bool, ok bool) {
 	if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil || idx.Table == nil {
 		return catalog.Type{}, false, false
 	}
-	planExpr, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
-	if err != nil || planExpr == nil {
-		return catalog.Type{}, false, false
-	}
-	sqlType, resolved := optimizer.ExprResultType(planExpr)
-	if !resolved {
+	_, sqlType := indexKeyExpr(ctx.inMemory(), idx, i)
+	if sqlType.Name == "" {
 		return catalog.Type{}, false, false
 	}
 	return exprKeyDecodeType(sqlType)

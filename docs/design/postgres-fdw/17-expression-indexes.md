@@ -91,8 +91,11 @@ count columns); and a method `KeyOperand(i)` at all call sites (137 of them, see
 
 An index takes part if `plannerIndexes` accepts it and its entries are in PostgreSQL's format. `pgIndexExprKey` alone does not say so: `buildPGIndexKeyDesc`
 refuses an explicit operator class or a collation that is not bytewise, and such an index keeps the old format, without entries for NULL. The test is
-`catalog.IndexHasNullKeyedEntries`. An index with `text_pattern_ops` on an expression, or on a user's function that `pgIndexExprKey` cannot
-resolve without a catalog, therefore stays unused, unlike in PostgreSQL.
+`catalog.IndexHasNullKeyedEntries`. An index with `text_pattern_ops` on an expression therefore stays unused, unlike in PostgreSQL.
+
+The resolved expressions and the predicate are kept with the index (`Index.Relcache`, as `rd_indexprs` and `rd_indpred`): they are resolved with the
+catalog, once per version of it (`indexExprsOf`). Without the catalog the operators of ranges, the functions and the types of users were unknown there. Callers
+without a catalog ask the handle that made the index. An expression that no longer resolves is an error of the statement that writes or builds, not a missing entry.
 
 Wrong rows are the risk of this task: until now a missing or stale entry of such an index changed an order or a uniqueness check at most, now it loses a
 row. In the executor:

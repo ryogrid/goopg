@@ -4608,7 +4608,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			continue
 		}
 		if pgIdx.exprsText != "" {
-			ek, err := executor.ParseIndexExprsText(pgIdx.exprsText, tbl)
+			ek, err := executor.ParseIndexExprsText(cat, pgIdx.exprsText, tbl)
 			if err != nil {
 				slog.Warn("index expressions not restored", "index", ir.name, "indexprs", pgIdx.exprsText, "err", err)
 				continue

@@ -2641,6 +2641,10 @@ type Index struct {
 	// StoredExprs and StoredPredicate are pg_index.indexprs and indpred as a
 	// PostgreSQL server wrote them (Column.StoredExpr).
 	StoredExprs, StoredPredicate string
+
+	// Relcache is shared by all copies of the index. nil in one that no catalog made.
+	Relcache *IndexRelcache `json:"-"`
+
 	// KeyRelation is the index as a relation of its key columns, with what ANALYZE
 	// found in the expressions among them (compute_index_stats): Columns are
 	// parallel to those of the index, and so are Stats.Columns. nil without such
@@ -7804,6 +7808,7 @@ func (c *InMemory) RegisterIndexDuringRecoveryForDB(
 		// insert, which the metadata assertions alone all passed.
 		DBOid: dbOid,
 	}
+	idx.Relcache = &IndexRelcache{Owner: c}
 	c.ns(dbOid).indexes[k] = idx
 	if c.ns(dbOid).byTable[tbl.OID] == nil {
 		c.ns(dbOid).byTable[tbl.OID] = map[string]*Index{}
@@ -8748,32 +8753,11 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			}
 		}
 		indkey := strings.Join(keyParts, " ")
-		// indclass: one opclass OID per key column, via the shared
-		// resolver (also used by buildUserPGIndexRow's heap-row twin —
-		// internal/executor/pg18_user_catalog_rows.go — so the live and
-		// heap-persisted renderings never diverge).
-		opclassMethodOID := AccessMethodOIDByName(idx.Method)
-		if opclassMethodOID == 0 {
-			opclassMethodOID = btreeAccessMethodOID
+		var classes, collations []uint32
+		if IndexKeyClasses != nil {
+			classes, collations = IndexKeyClasses(c, idx)
 		}
-		classOIDs := make([]string, len(idx.Columns))
-		for i, col := range idx.Columns {
-			var explicit string
-			var typ Type
-			if i < len(idx.ColOpClasses) {
-				explicit = idx.ColOpClasses[i]
-			}
-			if col != "" {
-				for _, tc := range idx.Table.Columns {
-					if tc.Name == col {
-						typ = tc.Type
-						break
-					}
-				}
-			}
-			classOIDs[i] = fmt.Sprintf("%d", c.ResolveIndexColumnOpclassOID(explicit, typ, opclassMethodOID))
-		}
-		indclass := strings.Join(classOIDs, " ")
+		indclass, indcollation := oidVectorText(classes), oidVectorText(collations)
 		boolStr := func(b bool) string {
 			if b {
 				return "t"
@@ -8782,19 +8766,6 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 		}
 		natts := len(idx.Columns) + len(idx.IncludeColumns)
 		nkeyatts := len(idx.Columns)
-		// indcollation: per-key-column explicit COLLATE OID via the shared
-		// resolver (0 = not collatable / no explicit collation given; see
-		// ResolveIndexColumnCollationOID's doc comment for why this is also
-		// shared with buildUserPGIndexRow's heap-row twin).
-		collationParts := make([]string, nkeyatts)
-		for i := range collationParts {
-			var explicit string
-			if i < len(idx.ColCollations) {
-				explicit = idx.ColCollations[i]
-			}
-			collationParts[i] = fmt.Sprintf("%d", c.ResolveIndexColumnCollationOID(explicit))
-		}
-		indcollation := strings.Join(collationParts, " ")
 		// indoption: per-key ASC/DESC + NULLS FIRST/LAST bitmask, mirroring
 		// upstream's INDOPTION_DESC (0x1) / INDOPTION_NULLS_FIRST (0x2).
 		indoptionParts := make([]string, nkeyatts)
@@ -14174,6 +14145,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 		OID:     c.nextOID,
 		DBOid:   resolveDBOid(dbOid),
 	}
+	idx.Relcache = &IndexRelcache{Owner: c}
 	c.nextOID++
 	c.noteIndex(ns, k, table.OID)
 	ns.indexes[k] = idx

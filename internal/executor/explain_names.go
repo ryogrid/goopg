@@ -251,7 +251,7 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 // current node scans, its columns with the prefix of indexCondColumnPrefix.
 func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
-	if _, e, ok := pgIndexExprKey(nil, idx, i); ok {
+	if _, e, ok := pgIndexExprKey(reg.inMemory(), idx, i); ok {
 		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
 		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
 			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}

@@ -111,11 +111,14 @@ func clusterOrder(ctx *Context, heap *vacuum.Rewrite, tbl *catalog.Table, idx *c
 		}
 		cols[i] = col
 	}
-	exprs := resolveIndexKeyExprs(storedPlanCatalog(ctx), tbl, idx)
+	exprs, _, err := indexBuildExprs(ctx.inMemory(), idx, tbl)
+	if err != nil {
+		return nil, err
+	}
 	var entries []nbtree.BulkEntry
 	order := []storage.ItemPointer{}
 	var last []storage.ItemPointer // those without a key
-	err := heap.Scan(func(tid storage.ItemPointer, raw []byte) error {
+	err = heap.Scan(func(tid storage.ItemPointer, raw []byte) error {
 		if heap.Dead(raw) {
 			// The chains need them: a dead version ends the wait for it.
 			last = append(last, tid)

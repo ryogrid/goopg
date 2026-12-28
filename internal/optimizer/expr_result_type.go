@@ -274,6 +274,12 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	if x.ReturnType != "" {
 		return catalog.Type{Name: x.ReturnType}, true
 	}
+	if x.ResultType != "" {
+		return catalog.Type{Name: x.ResultType}, true
+	}
+	if x.Math != nil && x.Math.Result != "" && !strings.HasSuffix(x.Math.Result, "]") {
+		return catalog.Type{Name: x.Math.Result}, true
+	}
 	// Functions whose result type pg_proc cannot key from the argument
 	// list (M0146-0074, for `||` resolution):
 	//   - COALESCE / GREATEST / LEAST: the arguments' common type (PG's

@@ -14402,7 +14402,6 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		}
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-	var buildErr error
 	var predExpr optimizer.Expr
 	checkDup := unique
 	if xp != nil {
@@ -14414,8 +14413,10 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	// M0119-0006: resolve expression key columns so the build indexes them too.
 	// Before this, `CREATE INDEX ON t(lower(c))` over pre-existing rows built an
 	// EMPTY index while INSERT-time maintenance did populate it.
-	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx)
-	buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
+	keyExprs, _, buildErr := indexBuildExprs(o.ctx.inMemory(), idx, tbl)
+	if buildErr == nil {
+		buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
+	}
 	if buildErr != nil && xp != nil && xp.Concurrent {
 		// The concurrent build failed after PG's phase 1 committed the
 		// index: it stays, empty, not ready and not valid, until DROP INDEX
@@ -15067,31 +15068,6 @@ func encodeCompositeBTreeKeyWithExprs(ctx *Context, row Row, cols []*catalog.Col
 		out = append(out, k...)
 	}
 	return out, false, nil
-}
-
-// resolveIndexKeyExprs resolves idx's stored expression key columns
-// (idx.ColExprs, set where idx.Columns[i] == "") against tbl so the bulk-build
-// path can evaluate them per row. Returns nil when idx has no expression key
-// column, which keeps every plain index on the byte-for-byte-unchanged path.
-func resolveIndexKeyExprs(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index) []optimizer.Expr {
-	if idx == nil || len(idx.ColExprs) == 0 {
-		return nil
-	}
-	var out []optimizer.Expr
-	for i, name := range idx.Columns {
-		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
-			continue
-		}
-		planExpr, err := optimizer.ResolveIndexPredicate(cat, *idx.ColExprs[i], tbl)
-		if err != nil || planExpr == nil {
-			continue
-		}
-		if out == nil {
-			out = make([]optimizer.Expr, len(idx.Columns))
-		}
-		out[i] = planExpr
-	}
-	return out
 }
 
 // nndNullKeyDedupKey builds an in-memory-only dedup key for a row that has at

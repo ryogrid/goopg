@@ -1,0 +1,393 @@
+-- Expressions of indexes over the types of users and ranges.
+create type mood as enum ('sad', 'ok', 'happy');
+CREATE TYPE
+create type pair as (a int, m mood);
+CREATE TYPE
+create type fr as range (subtype = float8);
+CREATE TYPE
+create function twice(int) returns int language plpgsql immutable as 'begin return $1 * 2; end';
+CREATE FUNCTION
+create function next(m public.mood) returns public.mood language plpgsql immutable as $$ begin return case m when 'happy' then 'happy' else (enum_range(m, null::public.mood))[2] end; end $$;
+CREATE FUNCTION
+create table t (id int, r int4range, m mood, v pair, f fr, mr int4multirange);
+CREATE TABLE
+create unique index t_lower on t (lower(r));
+CREATE INDEX
+create unique index t_cut on t ((r * '[1,1000)'));
+CREATE INDEX
+create index t_case on t ((case when r @> 3 then m end));
+CREATE INDEX
+create index t_overlap on t ((r && '[1,20)'));
+CREATE INDEX
+create index t_field on t (((v).a));
+CREATE INDEX
+create index t_mood on t (((v).m));
+CREATE INDEX
+create index t_next on t (next(m), twice(id));
+CREATE INDEX
+create index t_upper on t (upper(f) desc);
+CREATE INDEX
+create index t_merge on t (range_merge(mr));
+CREATE INDEX
+create index t_part on t (id) where r && '[1,50)' and m > 'sad';
+CREATE INDEX
+create index t_part2 on t (id) where (v).m = 'ok' and next(m) = 'happy';
+CREATE INDEX
+insert into t select g, int4range(g, g + 2), (array['sad', 'ok', 'happy'])[g % 3 + 1]::mood, row(g, 'ok')::pair, fr(g, g + 0.5), int4multirange(int4range(g, g + 1), int4range(g + 3, g + 4)) from generate_series(1, 990) g;
+INSERT 0 990
+insert into t (id) values (0);
+INSERT 0 1
+analyze t;
+ANALYZE
+select c.relname, a.attnum, a.attname, a.atttypid::regtype, x.indclass, x.indcollation from pg_index x join pg_class c on c.oid = x.indexrelid join pg_attribute a on a.attrelid = c.oid where x.indrelid = 't'::regclass order by 1, 2;
+  relname  | attnum |   attname   |     atttypid     |  indclass  | indcollation 
+-----------+--------+-------------+------------------+------------+--------------
+ t_case    |      1 | case        | mood             | 10069      | 0
+ t_cut     |      1 | expr        | int4range        | 10076      | 0
+ t_field   |      1 | a           | integer          | 1978       | 0
+ t_lower   |      1 | lower       | integer          | 1978       | 0
+ t_merge   |      1 | range_merge | int4range        | 10076      | 0
+ t_mood    |      1 | m           | mood             | 10069      | 0
+ t_next    |      1 | next        | mood             | 10069 1978 | 0 0
+ t_next    |      2 | twice       | integer          | 10069 1978 | 0 0
+ t_overlap |      1 | expr        | boolean          | 10003      | 0
+ t_part    |      1 | id          | integer          | 1978       | 0
+ t_part2   |      1 | id          | integer          | 1978       | 0
+ t_upper   |      1 | upper       | double precision | 3123       | 0
+(12 rows)
+
+-- Unique, with the value in the message.
+insert into t (id, r) values (1, '[5,9)');
+ERROR:  duplicate key value violates unique constraint "t_lower"
+DETAIL:  Key (lower(r))=(5) already exists.
+insert into t (id, r) values (1, '[-5,2)');
+INSERT 0 1
+insert into t (id, r) values (1, '[5,9)') on conflict (lower(r)) do update set id = -t.id returning id, r;
+ id |   r   
+----+-------
+ -5 | [5,7)
+(1 row)
+
+INSERT 0 1
+update t set r = '[7,8)' where id = 6;
+ERROR:  duplicate key value violates unique constraint "t_lower"
+DETAIL:  Key (lower(r))=(7) already exists.
+-- Conditions on the expressions.
+explain (costs off) select id from t where lower(r) = 700;
+           QUERY PLAN           
+--------------------------------
+ Index Scan using t_lower on t
+   Index Cond: (lower(r) = 700)
+(2 rows)
+
+select id from t where lower(r) = 700;
+ id  
+-----
+ 700
+(1 row)
+
+explain (costs off) select id from t where r * '[1,1000)' = '[700,702)';
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Index Scan using t_cut on t
+   Index Cond: ((r * '[1,1000)'::int4range) = '[700,702)'::int4range)
+(2 rows)
+
+select id from t where r * '[1,1000)' = '[700,702)';
+ id  
+-----
+ 700
+(1 row)
+
+explain (costs off) select id from t where (v).a = 9;
+          QUERY PLAN           
+-------------------------------
+ Index Scan using t_field on t
+   Index Cond: ((v).a = 9)
+(2 rows)
+
+select id from t where (v).a = 9;
+ id 
+----
+  9
+(1 row)
+
+explain (costs off) select id from t where next(m) = 'ok' and twice(id) = 1200;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_next on t
+   Index Cond: ((next(m) = 'ok'::mood) AND (twice(id) = 1200))
+(2 rows)
+
+select id from t where next(m) = 'ok' and twice(id) = 1200;
+ id  
+-----
+ 600
+(1 row)
+
+explain (costs off) select id from t where range_merge(mr) = '[8,12)';
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Index Scan using t_merge on t
+   Index Cond: (range_merge(mr) = '[8,12)'::int4range)
+(2 rows)
+
+select id from t where range_merge(mr) = '[8,12)';
+ id 
+----
+  8
+(1 row)
+
+explain (costs off) select id, f from t order by upper(f) desc limit 2;
+             QUERY PLAN              
+-------------------------------------
+ Limit
+   ->  Index Scan using t_upper on t
+(2 rows)
+
+select id, f from t order by upper(f) desc limit 2;
+ id | f 
+----+---
+  0 | 
+  1 | 
+(2 rows)
+
+set enable_seqscan = off;
+SET
+select id from t where case when r @> 3 then m end = 'happy';
+ id 
+----
+  2
+(1 row)
+
+select id from t where case when r @> 3 then m end is not null order by id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+explain (costs off) select id, m from t where id < 10 and r && '[1,50)' and m > 'sad';
+          QUERY PLAN          
+------------------------------
+ Index Scan using t_part on t
+   Index Cond: (id < 10)
+(2 rows)
+
+select id, m from t where id < 10 and r && '[1,50)' and m > 'sad' order by 1;
+ id |   m   
+----+-------
+ -5 | happy
+  1 | ok
+  2 | happy
+  4 | ok
+  7 | ok
+  8 | happy
+(6 rows)
+
+select id from t where id < 6 and (v).m = 'ok' and next(m) = 'happy' order by 1;
+ id 
+----
+ -5
+  1
+  2
+  4
+(4 rows)
+
+-- Rows move in and out of the indexes.
+update t set m = 'sad' where id = 5;
+UPDATE 0
+update t set r = '[3,4)', m = 'happy' where id = 0;
+ERROR:  duplicate key value violates unique constraint "t_lower"
+DETAIL:  Key (lower(r))=(3) already exists.
+update t set r = '[9000,9001)' where id = 4;
+UPDATE 1
+delete from t where id = 2;
+DELETE 1
+select id, m from t where id < 10 and r && '[1,50)' and m > 'sad' order by 1;
+ id |   m   
+----+-------
+ -5 | happy
+  1 | ok
+  7 | ok
+  8 | happy
+(4 rows)
+
+select id from t where case when r @> 3 then m end is not null order by id;
+ id 
+----
+  3
+(1 row)
+
+update t set r = '[4000,4001)' where id = 3;
+ERROR:  duplicate key value violates unique constraint "t_cut"
+DETAIL:  Key ((r * '[1,1000)'::int4range))=(empty) already exists.
+update t set r = '[3,4)', m = 'happy' where id = 0;
+ERROR:  duplicate key value violates unique constraint "t_lower"
+DETAIL:  Key (lower(r))=(3) already exists.
+select id from t where lower(r) in (3, 4000, 9000) order by 1;
+ id 
+----
+  3
+  4
+(2 rows)
+
+-- Built over rows that exist, and again.
+create index t_later on t ((r - '[1,5)'));
+CREATE INDEX
+create unique index t_dup on t ((r * '[3,8)'));
+ERROR:  could not create unique index "t_dup"
+DETAIL:  Key ((r * '[3,8)'::int4range))=(empty) is duplicated.
+reindex table t;
+REINDEX
+cluster t using t_lower;
+CLUSTER
+select id from t where r - '[1,5)' = '[5,6)';
+ id 
+----
+(0 rows)
+
+vacuum t;
+VACUUM
+-- What an expression reads changes.
+alter type mood rename value 'ok' to 'fine';
+ALTER TYPE
+select id from t where next(m) = 'fine' and twice(id) = 12;
+ id 
+----
+  6
+(1 row)
+
+explain (costs off) select id, v from t where id < 10 and (v).m = 'fine' and next(m) = 'happy';
+          QUERY PLAN           
+-------------------------------
+ Index Scan using t_part2 on t
+   Index Cond: (id < 10)
+(2 rows)
+
+alter table t rename column r to range_of;
+ALTER TABLE
+alter type pair add attribute note text;
+ALTER TYPE
+insert into t (id, range_of, v) values (5001, '[1001,1003)', '(5001,sad,x)');
+ERROR:  duplicate key value violates unique constraint "t_cut"
+DETAIL:  Key ((range_of * '[1,1000)'::int4range))=(empty) already exists.
+update t set v = '(5002,happy,)' where id = 5001;
+UPDATE 0
+select id, v from t where (v).a = 5002;
+ id | v 
+----+---
+(0 rows)
+
+select pg_get_indexdef(indexrelid) from pg_index where indrelid = 't'::regclass and indexrelid not in ('t_case'::regclass, 't_part2'::regclass) order by 1;
+                                                 pg_get_indexdef                                                  
+------------------------------------------------------------------------------------------------------------------
+ CREATE INDEX t_field ON public.t USING btree (((v).a))
+ CREATE INDEX t_later ON public.t USING btree (((range_of - '[1,5)'::int4range)))
+ CREATE INDEX t_merge ON public.t USING btree (range_merge(mr))
+ CREATE INDEX t_mood ON public.t USING btree (((v).m))
+ CREATE INDEX t_next ON public.t USING btree (next(m), twice(id))
+ CREATE INDEX t_overlap ON public.t USING btree (((range_of && '[1,20)'::int4range)))
+ CREATE INDEX t_part ON public.t USING btree (id) WHERE ((range_of && '[1,50)'::int4range) AND (m > 'sad'::mood))
+ CREATE INDEX t_upper ON public.t USING btree (upper(f) DESC)
+ CREATE UNIQUE INDEX t_cut ON public.t USING btree (((range_of * '[1,1000)'::int4range)))
+ CREATE UNIQUE INDEX t_lower ON public.t USING btree (lower(range_of))
+(10 rows)
+
+alter table t alter column id type bigint;
+ERROR:  function twice(bigint) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+drop index t_next;
+DROP INDEX
+alter table t alter column id type bigint;
+ALTER TABLE
+insert into t (id, range_of) values (5003, '[1001,1003)');
+ERROR:  duplicate key value violates unique constraint "t_cut"
+DETAIL:  Key ((range_of * '[1,1000)'::int4range))=(empty) already exists.
+insert into t (id, range_of) values (5003, '[5003,5004)');
+ERROR:  duplicate key value violates unique constraint "t_cut"
+DETAIL:  Key ((range_of * '[1,1000)'::int4range))=(empty) already exists.
+select id from t where lower(range_of) = 5003;
+ id 
+----
+(0 rows)
+
+-- In the transaction that makes the type.
+begin;
+BEGIN
+create type tr as range (subtype = int8);
+CREATE TYPE
+create function hi(tr) returns bigint language plpgsql immutable as 'begin return upper($1); end';
+CREATE FUNCTION
+create table u (r tr);
+CREATE TABLE
+create unique index u_hi on u (hi(r));
+CREATE INDEX
+insert into u select tr(g, g + 1) from generate_series(1, 500) g;
+INSERT 0 500
+select * from u where hi(r) = 77;
+    r    
+---------
+ [76,77)
+(1 row)
+
+savepoint s;
+SAVEPOINT
+insert into u values ('[70,77)');
+ERROR:  duplicate key value violates unique constraint "u_hi"
+DETAIL:  Key (hi(r))=(77) already exists.
+rollback to s;
+ROLLBACK
+commit;
+COMMIT
+insert into u values ('[70,77)');
+ERROR:  duplicate key value violates unique constraint "u_hi"
+DETAIL:  Key (hi(r))=(77) already exists.
+analyze u;
+ANALYZE
+explain (costs off) select * from u where hi(r) = 77;
+         QUERY PLAN         
+----------------------------
+ Index Scan using u_hi on u
+   Index Cond: (hi(r) = 77)
+(2 rows)
+
+-- A partitioned table, and ON CONFLICT on a partial index.
+create table p (k int, r int4range) partition by list (k);
+CREATE TABLE
+create table p1 partition of p for values in (1);
+CREATE TABLE
+create unique index p_low on p (k, lower(r));
+CREATE INDEX
+create table p2 partition of p for values in (2);
+CREATE TABLE
+insert into p select g % 2 + 1, int4range(g, g + 1) from generate_series(1, 9) g;
+INSERT 0 9
+insert into p values (2, '[3,9)');
+ERROR:  duplicate key value violates unique constraint "p2_k_lower_idx"
+DETAIL:  Key (k, lower(r))=(2, 3) already exists.
+select tableoid::regclass, * from p where k = 2 and lower(r) = 3;
+ tableoid | k |   r   
+----------+---+-------
+ p2       | 2 | [3,4)
+(1 row)
+
+create table w (r int4range);
+CREATE TABLE
+create unique index w_part on w (upper(r)) where r <@ '[1,100)';
+CREATE INDEX
+insert into w values ('[1,5)'), ('[200,300)'), ('[201,300)');
+INSERT 0 3
+insert into w values ('[2,5)') on conflict (upper(r)) where r <@ '[1,100)' do nothing;
+INSERT 0 0
+insert into w values ('[2,5)');
+ERROR:  duplicate key value violates unique constraint "w_part"
+DETAIL:  Key (upper(r))=(5) already exists.
+select * from w order by 1;
+     r     
+-----------
+ [1,5)
+ [200,300)
+ [201,300)
+(3 rows)
+

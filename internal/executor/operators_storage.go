@@ -3698,9 +3698,9 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	// predicate column can move the row into or out of a partial index.
 	// Neither is a KEY attribute, so updateSetsIndexColumn leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
+		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(ctx.inMemory(), idx, plan.Table)...)
 		// …and the columns its key expressions read (M0148-0001c3a8b).
-		attrs = append(attrs, indexExpressionColumns(idx, plan.Table)...)
+		attrs = append(attrs, indexExpressionColumns(ctx.inMemory(), idx, plan.Table)...)
 		for _, name := range attrs {
 			for i, set := range plan.Set {
 				if set != nil && plan.Table.Columns[i].Name == name {
@@ -5718,19 +5718,20 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[i], tbl)
-			if err != nil || planExpr == nil {
-				return nil, err
+			k := indexExprsOf(ctx.inMemory(), idx).keys[idx.ColExprs[i]]
+			if k.err != nil || k.expr == nil {
+				return nil, k.err
 			}
+			planExpr := k.expr
 			v, err := evalExpr(planExpr, row, ctx)
 			if err != nil || v.IsNull() {
 				return nil, err
 			}
-			k := encodeArbiterExprKey(ctx, v, planExpr, 0)
-			if k == nil {
+			part := encodeArbiterExprKey(ctx, v, planExpr, 0)
+			if part == nil {
 				return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not store an entry in index \"%s\": its expression has no btree encoding", idx.Name)}
 			}
-			out = append(out, k...)
+			out = append(out, part...)
 		} else {
 			return nil, nil // expression column without stored ColExpr
 		}

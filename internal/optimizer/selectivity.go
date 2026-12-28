@@ -1718,6 +1718,11 @@ func formatExprConstant(e Expr) (string, bool) {
 		if s, ok := arrayCastLiteral(x); ok {
 			return s.Value, true
 		}
+		// A literal of a type whose input function runs at execution, as uuid and
+		// ranges: PostgreSQL has a Const.
+		if s, ok := x.Operand.(*StringConst); ok && x.Typmod <= 0 {
+			return s.Value, true
+		}
 	}
 	return "", false
 }
