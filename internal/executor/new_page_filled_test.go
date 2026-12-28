@@ -115,19 +115,11 @@ func TestNewPageFilledByOthers(t *testing.T) {
 // other sessions fill the pages that it found empty. It ended with
 // "ExtendRelationBatch: n=0 must be > 0".
 func TestCopyPagePlanRunsOut(t *testing.T) {
-	ctx, cleanup := newFSMFixture(t)
-	defer cleanup()
-	if err := runDDL(t, ctx, "CREATE TABLE t (v text)"); err != nil {
-		t.Fatal(err)
-	}
-	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "t"})
-	rel := ctx.Catalog.RelFileNode(tbl)
-	bs := newBulkInsertState(rel)
-	bs.beginBatch([]int{1500, 1500}, 0)
-	bs.idx, bs.npages, bs.startingEmpty = 1, 1, true
-	placed := false
-	err := bs.place(ctx, 1500, func(storage.BlockNumber, int) (bool, error) { placed = true; return true, nil }, func() bool { return true })
-	if err != nil || !placed {
-		t.Fatalf("placed %v, %v", placed, err)
+	rest := []preparedHeapTuple{{make([]byte, 5000)}, {make([]byte, 5000)}}
+	var plan heapPagePlan
+	for i, want := range []int{2, 1, 1, 1} {
+		if n := plan.next(rest, 0, i > 0); n != want {
+			t.Errorf("request %d: %d pages, want %d", i, n, want)
+		}
 	}
 }

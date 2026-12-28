@@ -21,9 +21,7 @@ type foreignRouter struct {
 	// context, if set, completes an error of a leaf.
 	context func(error) error
 
-	// single forbids batches, and hold keeps rows after a batch is complete,
-	// as COPY does.
-	single, hold bool
+	single bool // no batches
 
 	leaves    map[uint32]*foreignLeaf
 	all       []*foreignLeaf
@@ -107,9 +105,34 @@ func (r *foreignRouter) leaf(tbl *catalog.Table) (*foreignLeaf, error) {
 // before insert returns if the statement reads the row, and not at all if it
 // does not.
 func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Datum) error) error {
+	l, out, ok, err := r.prepare(tbl, row, r.flush)
+	if err != nil || !ok {
+		return err
+	}
+	if l.batch <= 1 {
+		return r.send(l, []Row{out}, stored)
+	}
+	if len(l.rows) == l.batch {
+		if err := r.sendAll(l); err != nil {
+			return err
+		}
+	}
+	if !r.queued {
+		r.queued = queueInserts(r.ctx, func() error { r.queued = false; return r.flush() })
+	}
+	if !slices.Contains(r.queue, l) {
+		r.queue = append(r.queue, l)
+	}
+	l.rows = append(l.rows, out)
+	return nil
+}
+
+// prepare makes the row for tbl from that of the parent. A trigger can drop it.
+// flush writes the rows before it, which the trigger may look for.
+func (r *foreignRouter) prepare(tbl *catalog.Table, row Row, flush func() error) (*foreignLeaf, Row, bool, error) {
 	l, err := r.leaf(tbl)
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 	cols := l.target.Table.Columns
 	out := make(Row, len(cols))
@@ -122,43 +145,21 @@ func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Dat
 		}
 	}
 	if err := l.assign(out, l.target.UpdatedColumns); err != nil {
-		return err
+		return nil, nil, false, err
 	}
 	if tableHasTrigger(l.target.Table, "before", "insert", true) {
-		// The trigger may look for the rows before this one.
-		if err := r.flush(); err != nil {
-			return err
+		if err := flush(); err != nil {
+			return nil, nil, false, err
 		}
 		var ok bool
 		if out, ok, err = l.beforeRow(nil, out); err != nil || !ok {
-			return err
+			return nil, nil, false, err
 		}
 	}
 	if err := computeStoredGenerated(r.ctx, l.target.Table, cols, out); err != nil {
-		return err
+		return nil, nil, false, err
 	}
-	out = cloneRowOwned(out)
-	if l.batch <= 1 {
-		if r.hold {
-			if err := r.flush(); err != nil {
-				return err
-			}
-		}
-		return r.send(l, []Row{out}, stored)
-	}
-	if len(l.rows) == l.batch && !r.hold {
-		if err := r.sendAll(l); err != nil {
-			return err
-		}
-	}
-	if !r.queued && !r.hold {
-		r.queued = queueInserts(r.ctx, func() error { r.queued = false; return r.flush() })
-	}
-	if !slices.Contains(r.queue, l) {
-		r.queue = append(r.queue, l)
-	}
-	l.rows = append(l.rows, out)
-	return nil
+	return l, cloneRowOwned(out), true, nil
 }
 
 func (r *foreignRouter) sendAll(l *foreignLeaf) error {

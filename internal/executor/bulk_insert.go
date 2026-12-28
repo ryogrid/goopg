@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"errors"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -43,38 +45,36 @@ type bulkInsertState struct {
 	haveFree           bool
 	// already_extended_by: every page this state has extended the relation by.
 	alreadyExtendedBy int
-
-	// The batch a multi-insert flush is placing; lens is nil outside one, and
-	// then every request is for one page (heap_insert passes num_pages 0).
-	lens          []int // t_len of each prepared tuple of the batch
-	saveFree      int   // the fillfactor reserve (saveFreeSpace)
-	idx           int   // the tuple being placed
-	npages        int   // heap_multi_insert's npages
-	npagesUsed    int   // and npages_used
-	startingEmpty bool  // starting_with_empty_page
 }
 
 func newBulkInsertState(rel storage.RelFileNode) *bulkInsertState {
 	return &bulkInsertState{rel: rel}
 }
 
-// beginBatch starts placing a multi-insert batch whose prepared tuples have
-// the given lengths.
-func (bs *bulkInsertState) beginBatch(lens []int, saveFree int) {
-	bs.lens, bs.saveFree = lens, saveFree
-	bs.idx, bs.npages, bs.npagesUsed, bs.startingEmpty = 0, 0, 0, false
-}
+// heapPagePlan is npages and npages_used of heap_multi_insert.
+type heapPagePlan struct{ pages, used int }
 
-func (bs *bulkInsertState) endBatch() { bs.lens = nil }
+// next returns for how many pages the rest of a batch asks. onEmpty says that
+// the last page was empty before the batch came to it.
+func (p *heapPagePlan) next(rest []preparedHeapTuple, saveFree int, onEmpty bool) int {
+	if !onEmpty {
+		p.pages, p.used = heapMultiInsertPages(rest, saveFree), 0
+	} else {
+		p.used++
+	}
+	// The plan can run out: other sessions put tuples on the pages that were
+	// found empty.
+	return max(p.pages-p.used, 1)
+}
 
 // heapMultiInsertPages is heap_multi_insert_pages (heapam.c): the pages the
 // tuples need when packed in order, each page holding what fits after the
 // fillfactor reserve.
-func heapMultiInsertPages(lens []int, saveFree int) int {
+func heapMultiInsertPages(tuples []preparedHeapTuple, saveFree int) int {
 	pageAvail := storage.BlockSize - storage.SizeOfPageHeaderData - saveFree
 	npages := 1
-	for _, l := range lens {
-		tupSz := itemIDSize + (l+7)&^7 // MAXALIGN
+	for _, t := range tuples {
+		tupSz := itemIDSize + maxAlign(len(t.bytes))
 		if pageAvail < tupSz {
 			npages++
 			pageAvail = storage.BlockSize - storage.SizeOfPageHeaderData - saveFree
@@ -82,6 +82,131 @@ func heapMultiInsertPages(lens []int, saveFree int) int {
 		pageAvail -= tupSz
 	}
 	return npages
+}
+
+// heapMultiInsert is heap_multi_insert: it adds the tuples in order, locks each
+// page once and writes one record for all that go to it. It returns their places.
+func heapMultiInsert(ctx *Context, rel storage.RelFileNode, tuples []preparedHeapTuple, bs *bulkInsertState) ([]storage.ItemPointer, error) {
+	ff := ctx.heapFillfactor(rel)
+	if ff <= 0 {
+		ff = storage.HeapDefaultFillfactor
+	}
+	saveFree := storage.BlockSize * (100 - ff) / 100
+	places := make([]storage.ItemPointer, 0, len(tuples))
+	var plan heapPagePlan
+	onEmpty := false
+	put := func(blk storage.BlockNumber, reserve int) (bool, error) {
+		n, empty, err := putHeapTuples(ctx, rel, blk, tuples[len(places):], reserve, saveFree, &places)
+		onEmpty = empty
+		return n > 0, err
+	}
+	for done := 0; done < len(tuples); done = len(places) {
+		if err := checkInterrupts(ctx); err != nil {
+			return nil, err
+		}
+		rest := tuples[done:]
+		pages := plan.next(rest, saveFree, onEmpty)
+		// The current page did not take the next tuple, if it has some already.
+		blk, err := bs.getBuffer(ctx, storage.HeapInsertTargetFreeSpace(len(rest[0].bytes), ff), pages, put, done > 0)
+		if err != nil {
+			return nil, err
+		}
+		bs.cur, bs.haveCur = blk, true
+	}
+	last := storage.InvalidBlockNumber
+	for _, at := range places {
+		if at.Block == last {
+			continue
+		}
+		last = at.Block
+		if err := ssiRecordTupleInsert(ctx, rel, last); err != nil {
+			return nil, err
+		}
+	}
+	return places, nil
+}
+
+// putHeapTuples adds the first of tuples to blk if the page has reserve bytes
+// of room, and then those that leave saveFree bytes. It appends their places,
+// and returns how many there are and whether the page was empty.
+func putHeapTuples(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, tuples []preparedHeapTuple, reserve, saveFree int, places *[]storage.ItemPointer) (int, bool, error) {
+	slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+	if err != nil {
+		return 0, false, err
+	}
+	defer ctx.Pool.Unpin(slot)
+	slot.Lock()
+	defer slot.Unlock()
+	page := slot.Page()
+	if storage.IsNew(page) {
+		if err := storage.InitPage(page); err != nil {
+			return 0, false, err
+		}
+	}
+	empty := int(storage.MustHeader(page).Lower()) == storage.SizeOfPageHeaderData
+	// Without a record the tuples must not stay: their line pointers go away
+	// with the old header.
+	before := slices.Clone(page[:storage.MustHeader(page).Lower()])
+	var offsets []uint16
+	var added [][]byte
+	var failed error
+	for i, t := range tuples {
+		if i > 0 {
+			reserve = maxAlign(len(t.bytes)) + saveFree
+		}
+		if (i > 0 || reserve > 0) && storage.PageGetHeapFreeSpace(page) < reserve {
+			break
+		}
+		at, err := storage.PageAddMarshaledTuple(page, t.bytes)
+		if errors.Is(err, storage.ErrNoSpaceInPage) {
+			break
+		}
+		if err != nil {
+			failed = err // after those that are on the page are logged
+			break
+		}
+		self := storage.ItemPointer{Block: blk, Offset: at}
+		if failed = storage.PageSetHeapTupleCtid(page, at, self); failed != nil {
+			copy(page, before)
+			return 0, false, failed
+		}
+		storage.PutItemPointer(t.bytes[12:18], self)
+		offsets, added = append(offsets, at), append(added, t.bytes)
+		*places = append(*places, self)
+	}
+	if len(added) == 0 {
+		if ctx.FSM != nil {
+			ctx.FSM.RecordFreeSpaceForPage(rel, blk, page)
+		}
+		return 0, empty, failed
+	}
+	if err := logHeapMultiInsert(ctx.Pool, slot, rel, blk, offsets, added, empty, len(added) == len(tuples)); err != nil {
+		copy(page, before)
+		*places = (*places)[:len(*places)-len(added)]
+		return 0, empty, err
+	}
+	if ctx.VM != nil {
+		ctx.VM.ClearBlockNoWAL(rel, blk)
+	}
+	return len(added), empty, failed
+}
+
+// logHeapMultiInsert marks the page in slot, which the caller has locked, as
+// changed by the tuples and writes their record.
+func logHeapMultiInsert(pool *storage.Pool, slot *storage.Slot, rel storage.RelFileNode, blk storage.BlockNumber, offsets []uint16, tuples [][]byte, empty, last bool) error {
+	log := pool.LogHeapMultiInsert()
+	if log == nil {
+		pool.MarkDirty(slot)
+		return nil
+	}
+	if empty {
+		return pool.MarkDirtyWillInitRecord(slot, func() (storage.LSN, error) {
+			return log(rel, blk, offsets, tuples, true, last)
+		})
+	}
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return log(rel, blk, offsets, tuples, false, last, image)
+	})
 }
 
 // heapFreeSpaceOf is PageGetHeapFreeSpace of blk, read under its content
@@ -99,57 +224,30 @@ func heapFreeSpaceOf(ctx *Context, rel storage.RelFileNode, blk storage.BlockNum
 	return free, nil
 }
 
-// place puts the prepared tuple whose targetFreeSpace is given on a page,
-// through try (placeHeapTuple's tryAppendToBlock). wasEmpty reports whether
-// the page try last appended to held no tuple before.
-func (bs *bulkInsertState) place(ctx *Context, targetFreeSpace int,
-	try func(storage.BlockNumber, int) (bool, error), wasEmpty func() bool) error {
-	multi := bs.lens != nil
-	skipCur := false
-	if multi && bs.idx > 0 && bs.haveCur {
-		// heap_multi_insert keeps filling the page the previous tuple went
-		// to while the next one fits; only a tuple that does not fit asks
-		// RelationGetBufferForTuple for a page.
-		ok, err := try(bs.cur, targetFreeSpace)
-		if err != nil {
-			return err
-		}
-		if ok {
-			bs.idx++
-			return nil
-		}
-		skipCur = true
+// recordFreeSpaceOf enters blk into the FSM.
+func recordFreeSpaceOf(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber) error {
+	if ctx.FSM == nil {
+		return nil
 	}
-	numPages := 1
-	if multi {
-		if bs.idx == 0 || !bs.startingEmpty {
-			bs.npages = heapMultiInsertPages(bs.lens[bs.idx:], bs.saveFree)
-			bs.npagesUsed = 0
-		} else {
-			bs.npagesUsed++
-		}
-		// The plan can run out: other sessions put tuples on the same pages,
-		// which are locked for one tuple only.
-		numPages = max(bs.npages-bs.npagesUsed, 1)
-	}
-	blk, err := bs.getBuffer(ctx, targetFreeSpace, numPages, try, skipCur)
+	slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 	if err != nil {
 		return err
 	}
-	bs.cur, bs.haveCur = blk, true
-	if multi {
-		bs.startingEmpty = wasEmpty()
-		bs.idx++
-	}
+	slot.Lock()
+	ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
+	slot.Unlock()
+	ctx.Pool.Unpin(slot)
 	return nil
 }
 
 // getBuffer is RelationGetBufferForTuple with a bistate (hio.c): the current
-// page, the bulk extension's next free page, the FSM, then an extension.
+// page, the bulk extension's next free page, the FSM, then an extension. try
+// adds the tuple to a page with reserve bytes of room. The FSM learns of what a
+// page has left when it is left for another one, not before.
 // skipCur skips the first try of the current page when the caller has just
 // found it full.
 func (bs *bulkInsertState) getBuffer(ctx *Context, targetFreeSpace, numPages int,
-	try func(storage.BlockNumber, int) (bool, error), skipCur bool) (storage.BlockNumber, error) {
+	try func(blk storage.BlockNumber, reserve int) (bool, error), skipCur bool) (storage.BlockNumber, error) {
 	rel := bs.rel
 	var target storage.BlockNumber
 	have := false
@@ -180,10 +278,14 @@ loop:
 				return target, nil
 			}
 		}
-		skipCur = false
-		// try has recorded the page's remaining space in the FSM
-		// (RecordPageWithFreeSpace on the next_free arm).
 		if bs.haveFree {
+			// RecordPageWithFreeSpace; a try that failed has done it.
+			if skipCur {
+				if err := recordFreeSpaceOf(ctx, rel, target); err != nil {
+					return 0, err
+				}
+			}
+			skipCur = false
 			target = bs.nextFree
 			if bs.nextFree >= bs.lastFree {
 				bs.haveFree = false
@@ -192,6 +294,7 @@ loop:
 			}
 			continue
 		}
+		skipCur = false
 		// RecordAndGetPageWithFreeSpace: the old page's FSM leaf first,
 		// searched from its hint, then the whole tree (M0146-0216).
 		pageFree, err := heapFreeSpaceOf(ctx, rel, target)
@@ -267,16 +370,13 @@ func (bs *bulkInsertState) extend(ctx *Context, numPages int,
 // or INSTEAD OF row insert trigger and no volatile default for a column the
 // COPY does not supply — such a trigger or default may query the table, and
 // must see every earlier row already there. nextval does not count
-// (contain_volatile_functions_not_nextval).
+// (contain_volatile_functions_not_nextval). A partitioned table must not have a
+// trigger with a transition table either; the triggers of the partitions are
+// looked at when a row comes to them.
 func copyUsesMultiInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, missing []bool) bool {
-	if tbl == nil || tbl.PartitionMethod != "" {
-		return false // routed row by row: storeRoutedRow
+	if tbl == nil || tbl.PartitionMethod != "" && optimizer.CapturesNewRows(tbl, "insert") {
+		return false
 	}
-	return copyMayBatch(ctx, tbl, cols, missing)
-}
-
-// copyMayBatch is the part of the test that holds for a partitioned table too.
-func copyMayBatch(ctx *Context, tbl *catalog.Table, cols []catalog.Column, missing []bool) bool {
 	for _, tr := range tbl.Triggers {
 		if !tr.ForEachRow || (tr.Timing != catalog.TriggerBefore && tr.Timing != catalog.TriggerInsteadOf) {
 			continue

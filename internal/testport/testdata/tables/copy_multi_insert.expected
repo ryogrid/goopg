@@ -1,0 +1,251 @@
+-- COPY keeps rows of all partitions together and writes them when 1000 are there or at the end
+CREATE TABLE p (k int, v text, w int DEFAULT 7) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+CREATE TABLE
+CREATE TABLE p2 (w int DEFAULT 8, x int, v text, k int);
+CREATE TABLE
+ALTER TABLE p2 DROP COLUMN x;
+ALTER TABLE
+ALTER TABLE p ATTACH PARTITION p2 FOR VALUES IN (2);
+ALTER TABLE
+CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3) PARTITION BY RANGE (w);
+CREATE TABLE
+CREATE TABLE p3a PARTITION OF p3 FOR VALUES FROM (0) TO (10);
+CREATE TABLE
+CREATE TABLE p3b PARTITION OF p3 DEFAULT;
+CREATE TABLE
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  RAISE NOTICE '% % % (% there)', TG_WHEN, TG_TABLE_NAME, NEW, (SELECT count(*) FROM p); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER a AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION note();
+CREATE TRIGGER
+COPY p FROM stdin;
+NOTICE:  AFTER p2 (1,a,2) (6 there)
+NOTICE:  AFTER p2 (4,d,2) (6 there)
+NOTICE:  AFTER p1 (1,b,2) (6 there)
+NOTICE:  AFTER p1 (1,f,6) (6 there)
+NOTICE:  AFTER p3a (3,c,3) (6 there)
+NOTICE:  AFTER p3b (3,e,44) (6 there)
+COPY 6
+SELECT tableoid::regclass, ctid, * FROM p ORDER BY 1, 2;
+ tableoid | ctid  | k | v | w  
+----------+-------+---+---+----
+ p1       | (0,1) | 1 | b |  2
+ p1       | (0,2) | 1 | f |  6
+ p2       | (0,1) | 2 | a |  1
+ p2       | (0,2) | 2 | d |  4
+ p3a      | (0,1) | 3 | c |  3
+ p3b      | (0,1) | 3 | e | 44
+(6 rows)
+
+-- A BEFORE trigger of one partition sees the rows before it
+CREATE TRIGGER b BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION note();
+CREATE TRIGGER
+COPY p (v, k) FROM stdin;
+NOTICE:  BEFORE p1 (1,h,7) (7 there)
+NOTICE:  BEFORE p1 (1,j,7) (9 there)
+NOTICE:  AFTER p2 (7,g,2) (10 there)
+NOTICE:  AFTER p1 (1,h,7) (10 there)
+NOTICE:  AFTER p3a (3,i,7) (10 there)
+NOTICE:  AFTER p1 (1,j,7) (10 there)
+COPY 4
+SELECT tableoid::regclass, ctid, * FROM p ORDER BY 1, 2;
+ tableoid | ctid  | k | v | w  
+----------+-------+---+---+----
+ p1       | (0,1) | 1 | b |  2
+ p1       | (0,2) | 1 | f |  6
+ p1       | (0,3) | 1 | h |  7
+ p1       | (0,4) | 1 | j |  7
+ p2       | (0,1) | 2 | a |  1
+ p2       | (0,2) | 2 | d |  4
+ p2       | (0,3) | 2 | g |  7
+ p3a      | (0,1) | 3 | c |  3
+ p3a      | (0,2) | 3 | i |  7
+ p3b      | (0,1) | 3 | e | 44
+(10 rows)
+
+DROP TRIGGER a ON p;
+DROP TRIGGER
+DROP TRIGGER b ON p1;
+DROP TRIGGER
+-- Errors: constraints when a row is read, indexes when the buffers are written
+ALTER TABLE p2 ADD CONSTRAINT wide CHECK (w < 100);
+ALTER TABLE
+CREATE UNIQUE INDEX ON p1 (v);
+CREATE INDEX
+CREATE UNIQUE INDEX ON p2 (v);
+CREATE INDEX
+COPY p FROM stdin;
+ERROR:  new row for relation "p2" violates check constraint "wide"
+DETAIL:  Failing row contains (2, x, 200).
+CONTEXT:  COPY p, line 2: "2	x	200"
+COPY p FROM stdin;
+ERROR:  duplicate key value violates unique constraint "p2_v_idx"
+DETAIL:  Key (v)=(a) already exists.
+CONTEXT:  COPY p, line 3
+COPY p FROM stdin;
+ERROR:  duplicate key value violates unique constraint "p1_v_idx"
+DETAIL:  Key (v)=(b) already exists.
+CONTEXT:  COPY p, line 3
+COPY p FROM stdin;
+ERROR:  no partition of relation "p" found for row
+DETAIL:  Partition key of the failing row contains (k) = (4).
+CONTEXT:  COPY p, line 2: "4	b	1"
+COPY p1 FROM stdin;
+ERROR:  invalid input syntax for type integer: "z"
+CONTEXT:  COPY p1, line 4, column w: "z"
+COPY p1 FROM stdin;
+ERROR:  duplicate key value violates unique constraint "p1_v_idx"
+DETAIL:  Key (v)=(n1) already exists.
+CONTEXT:  COPY p1, line 3
+SELECT count(*) FROM p;
+ count 
+-------
+    10
+(1 row)
+
+-- More than 1000 rows, and more than 65535 bytes
+\copy (SELECT 1 + g % 3, repeat(chr(97 + g % 26), g % 150) || g, g % 90 FROM generate_series(1, 5000) g) TO 'copy_multi_insert.data'
+COPY 5000
+CREATE TABLE plain (k int, v text, w int);
+CREATE TABLE
+\copy plain FROM 'copy_multi_insert.data'
+COPY 5000
+\copy p FROM 'copy_multi_insert.data'
+COPY 5000
+\! rm copy_multi_insert.data
+SELECT count(*), max(ctid), sum(hashtext(ctid::text || v)) FROM plain;
+ count |   max   |    sum    
+-------+---------+-----------
+  5000 | (73,36) | 392766319
+(1 row)
+
+SELECT tableoid::regclass, count(*), max(ctid), sum(hashtext(ctid::text || v)) FROM p GROUP BY 1 ORDER BY 1;
+ tableoid | count |   max   |     sum      
+----------+-------+---------+--------------
+ p1       |  1670 | (24,24) |  11419436478
+ p2       |  1670 | (24,31) |  87140824793
+ p3a      |   170 | (2,20)  |  24212209327
+ p3b      |  1500 | (22,26) | -29711363957
+(4 rows)
+
+SELECT c.relname, pg_relation_size(c.oid) FROM pg_class c WHERE relname IN ('plain', 'p1', 'p2', 'p3a', 'p3b') ORDER BY 1;
+ relname | pg_relation_size 
+---------+------------------
+ p1      |           237568
+ p2      |           237568
+ p3a     |            24576
+ p3b     |           237568
+ plain   |           786432
+(5 rows)
+
+-- Fillfactor, a row wider than it leaves, wide and compressed values, NULLs
+CREATE TABLE ff (a int, b text, c text) WITH (fillfactor = 20);
+CREATE TABLE
+ALTER TABLE ff ALTER b SET STORAGE PLAIN;
+ALTER TABLE
+\copy ff FROM PROGRAM 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf "%d\\t%0*d\\t\\\\N\\n" $i $((i * 390)) $i; done';
+COPY 20
+SELECT ctid, a, length(b), c FROM ff;
+  ctid  | a  | length | c 
+--------+----+--------+---
+ (0,1)  |  1 |    390 | 
+ (0,2)  |  2 |    780 | 
+ (1,1)  |  3 |   1170 | 
+ (2,1)  |  4 |   1560 | 
+ (3,1)  |  5 |   1950 | 
+ (4,1)  |  6 |   2340 | 
+ (5,1)  |  7 |   2730 | 
+ (6,1)  |  8 |   3120 | 
+ (7,1)  |  9 |   3510 | 
+ (8,1)  | 10 |   3900 | 
+ (9,1)  | 11 |   4290 | 
+ (10,1) | 12 |   4680 | 
+ (11,1) | 13 |   5070 | 
+ (12,1) | 14 |   5460 | 
+ (13,1) | 15 |   5850 | 
+ (14,1) | 16 |   6240 | 
+ (15,1) | 17 |   6630 | 
+ (16,1) | 18 |   7020 | 
+ (17,1) | 19 |   7410 | 
+ (18,1) | 20 |   7800 | 
+(20 rows)
+
+CREATE TABLE toast (a int, b text);
+CREATE TABLE
+\copy toast FROM PROGRAM 'for i in 1 2 3 4 5 6; do printf "%d\\t" $i; seq -s " " 1 $((i * 3000)) | tr -d "\\n"; echo; done';
+COPY 6
+SELECT ctid, a, length(b), md5(b) FROM toast;
+ ctid  | a | length |               md5                
+-------+---+--------+----------------------------------
+ (0,1) | 1 |  13892 | c6b1e83c2322c1928e949f1998973e7c
+ (0,2) | 2 |  28892 | f3d776cec3a62a91ea91c2f8406c445e
+ (0,3) | 3 |  43892 | b60ed0369ca70f5cde93ab1453cb6668
+ (0,4) | 4 |  60893 | 1892d6ef5ed4ba9d7da01a95b3941a51
+ (0,5) | 5 |  78893 | 94f159d2ac60fc44c6f12fddaa7bbf7f
+ (0,6) | 6 |  96893 | 2b3b874c592a92538c757f01b4d76737
+(6 rows)
+
+-- A row that does not fit on a page
+CREATE TABLE big (a int, b text, c text);
+CREATE TABLE
+ALTER TABLE big ALTER b SET STORAGE PLAIN, ALTER c SET STORAGE PLAIN;
+ALTER TABLE
+\copy big FROM PROGRAM 'printf "1\\ta\\tb\\n2\\t%05000d\\t%05000d\\n3\\ta\\tb\\n" 1 2';
+ERROR:  row is too big: size 10040, maximum size 8160
+CONTEXT:  COPY big, line 4
+SELECT count(*) FROM big;
+ count 
+-------
+     0
+(1 row)
+
+-- Savepoints, and a table made in the same transaction
+BEGIN;
+BEGIN
+CREATE TABLE fresh (a int);
+CREATE TABLE
+COPY fresh FROM stdin;
+COPY 2
+SAVEPOINT s;
+SAVEPOINT
+COPY fresh FROM stdin;
+COPY 1
+ROLLBACK TO s;
+ROLLBACK
+COPY fresh FROM stdin;
+COPY 1
+COMMIT;
+COMMIT
+SELECT ctid, * FROM fresh;
+ ctid  | a 
+-------+---
+ (0,1) | 1
+ (0,2) | 2
+ (0,4) | 4
+(3 rows)
+
+-- A foreign key of the partitioned table, and one to it
+CREATE TABLE parent (id int PRIMARY KEY);
+CREATE TABLE
+INSERT INTO parent VALUES (1), (2);
+INSERT 0 2
+CREATE TABLE child (k int, id int REFERENCES parent) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE child1 PARTITION OF child FOR VALUES IN (1);
+CREATE TABLE
+CREATE TABLE child2 PARTITION OF child FOR VALUES IN (2);
+CREATE TABLE
+COPY child FROM stdin;
+COPY 2
+COPY child FROM stdin;
+ERROR:  insert or update on table "child2" violates foreign key constraint "child_id_fkey"
+DETAIL:  Key (id)=(9) is not present in table "parent".
+SELECT * FROM child ORDER BY 1;
+ k | id 
+---+----
+ 1 |  2
+ 2 |  1
+(2 rows)
+

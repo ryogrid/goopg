@@ -864,6 +864,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return storage.LSN(end), nil
 	}
 
+	logHeapMultiInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offsets []uint16, tuples [][]byte, initPage, last bool, images ...storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeHeapMultiInsertPG(rel, blk, offsets, tuples, initPage, last, visibleCleared(rel, blk), images...)
+		if err != nil {
+			return 0, err
+		}
+		_, end, err := walWriter.Append(payload)
+		return storage.LSN(end), err
+	}
+
 	// Logical btree non-split insert change record.
 	logBtreeInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum, postingOff uint16, item []byte, images ...storage.Page) (storage.LSN, error) {
 		// A5: emit a PostgreSQL xl_btree_insert (INSERT_LEAF) record with the
@@ -1172,6 +1181,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		LogBtreeSplit:  logBtreeSplit,
 		LogHeapInsert:  logHeapInsert,
 		LogBtreeInsert: logBtreeInsert,
+
+		LogHeapMultiInsert: logHeapMultiInsert,
 
 		// M0122-0010: XLOG_BTREE_INSERT_UPPER for no-split downlink inserts.
 		LogBtreeInsertUpper: logBtreeInsertUpper,

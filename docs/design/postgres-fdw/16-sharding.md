@@ -584,11 +584,67 @@ adds up over the shards.
 
 What differs:
 
-- **COPY into local and foreign partitions, more than one error.** PostgreSQL keeps up to 1000 rows of all partitions before it writes any (`CopyMultiInsertInfo`), goopg writes a local row at once. If a later local
-  row and an earlier row for a shard are both wrong, the errors are found in the other order. Nothing is stored in either case. It goes away with S-19.
 - **The end of an INSERT in a WITH query.** goopg closes it, with its DEALLOCATE, when it has run; PostgreSQL at the end of the whole statement.
 - **Transition tables** of statement triggers are not there (P14-17).
 
 DETACH PARTITION ... CONCURRENTLY is refused in a transaction block and beside a default partition. A partition by LIST or RANGE gets a CHECK constraint that says what its bound said, unless its constraints imply that already
 (`DetachAddConstraintIfNeeded`). The other way round, ATTACH scans no table whose constraints imply the bound, and a new partition does not scan the default partition if the constraints of that one exclude the rows. The proof is
 weak implication (`predtest.go`): a CHECK that is NULL lets a row pass, so `k > 3` does not prove `k IS NOT NULL`.
+
+## 13. COPY writes a page at a time (S-19)
+
+**PostgreSQL 18.** `CopyFrom` keeps up to 1000 rows or 65535 bytes of input over all target relations (`CopyMultiInsertInfo`) and writes each relation's rows with `heap_multi_insert`: one lock of the page and one
+XLOG_HEAP2_MULTI_INSERT record for all rows that go to it. Only COPY and the catalogs do so. `INSERT ... SELECT`, `CREATE TABLE AS`, `REFRESH MATERIALIZED VIEW` and table rewrites insert row by row
+(`table_tuple_insert` in `createas.c`, `matview.c`, `tablecmds.c`), one record per row; goopg already does the same and stays so.
+
+**goopg before.** COPY into one table batches as PostgreSQL does and chooses the same pages (`bulk_insert.go`), but locks the page and writes a record for each row. COPY into a partitioned table writes local rows one by one,
+and keeps the rows of foreign partitions apart (`foreignRouter.hold`), so of two errors another one was found first. Redo and logical decoding of the record exist, since a data directory or WAL of PostgreSQL has it:
+`replayDecodedXLogHeapMultiInsert`, `Decoder.applyMultiInsert`.
+
+**The heap.** `heapMultiInsert(ctx, rel, tuples, bs)` is the loop of `heap_multi_insert`: count the pages that the rest needs, get a page for the next tuple (`bulkInsertState.getBuffer`, unchanged), and under one content lock
+put that tuple and as many of the following as leave the fillfactor's reserve; the first tuple of a new page goes in without regard to the reserve. Then set each `t_ctid`, write one record and clear the page's bits in the
+visibility map. The record says whether the bits were set, so they are cleared after it, under the same lock. If the record cannot be written, the page's header and line pointers are put back, so that no tuple stays without
+WAL; the pages before it are logged. The free space map gets a page when the statement leaves it. An interrupt is looked for once per page. Without the hook (a pool of a test) the page is only marked dirty.
+
+**The record.** `storage.LogHeapMultiInsertFunc(rel, blk, offsets, tuples, initPage, last, images...)`, encoded by `EncodeHeapMultiInsertPG`:
+
+- main data `xl_heap_multi_insert`: flags, count, and the offsets unless the page was empty (XLOG_HEAP_INIT_PAGE, no page image then);
+- block 0: for each tuple, aligned to two bytes, `xl_multi_insert_tuple` and the tuple after its fixed header. All tuples have the same xmin, the xid of the record: a batch never spans two subtransactions;
+- XLH_INSERT_ALL_VISIBLE_CLEARED as for a single insert, XLH_INSERT_LAST_IN_MULTI in the last record of a call, XLH_INSERT_CONTAINS_NEW_TUPLE when the table is decoded (the single insert of goopg sets it always). A page image replaces the tuples unless they are decoded.
+- No replication origin and no XLOG_HEAP2_NEW_CID, as for the other records of goopg.
+- `RecordKindHeapMultiInsert` (28) is a format that goopg wrote before it had PostgreSQL's records; nothing writes it.
+- A relation without WAL (unlogged, or created in this transaction at `wal_level = minimal`) writes none, as before (`relSkipsWAL`).
+
+goopg accepts FREEZE and ignores it, so XLH_INSERT_ALL_FROZEN_SET is not written.
+
+**The buffers.** `copyBuffers` is `CopyMultiInsertInfo`: a list of buffers, one per relation that got a row, in the order of the first row; each has the rows, their line numbers and, for a local table, its own `bulkInsertState`.
+All are written, in the order of the list, when together they have 1000 rows or 65535 bytes; more than 32 are then trimmed from the front; the one in use moves to the end instead. A buffer for a foreign partition sends its rows in batches of
+`batch_size`. `foreignRouter` keeps its own queue for INSERT and UPDATE only.
+
+- Not buffered at all (CIM_SINGLE): a BEFORE ROW or INSTEAD OF trigger for INSERT on the target, a volatile default for a column not in the list, a volatile WHERE, a foreign target without batches, a partitioned target
+  with a transition table.
+- Not buffered for one partition: it has a BEFORE ROW trigger, or is foreign without batches. A row for it first writes all buffers, since the trigger may look for the earlier rows.
+- After the heap, row by row: unique checks and index entries, then the queue of AFTER ROW events. So these, and the errors of indexes, come when the buffer is written; NOT NULL, CHECK and the bound are checked before the
+  row goes into it.
+- The CONTEXT line names the row of an index error; for the heap itself the last line read, without its text; for a foreign partition only the relation. The relation is always the one that COPY names. The rows are counted when a buffer is written; for a foreign partition those that
+  the wrapper reports.
+
+**Checks of a row for a partition.** The DETAIL "Failing row contains" shows the columns of the table that the statement names, in its order (`ExecConstraints`), also for INSERT, UPDATE and MERGE; goopg showed the partition's.
+And `INSERT ... ON CONFLICT` checks NOT NULL, CHECK and the bound before it looks for a conflict; goopg checked only the rows without one.
+
+**Serializable transactions.** COPY checked nothing: a serializable transaction that had read the table did not conflict with it. `heap_multi_insert` checks the relation before and after the inserts; goopg checks the
+pages it wrote to when all are written, as INSERT does (`ssiRecordTupleInsert`), and the indexes that have no predicate locks on pages of their own (`ssiRecordIndexInserts`).
+
+**Tests.** `copy_multi_insert.sql` and `failing_row_of_partition.sql` (output as in PostgreSQL); `TestPort_CopyMultiInsertWAL` (several COPY at once, rows undone, pages that were all-visible; `ctid` and contents on a standby of
+either kind and after a crash, index-only scans, `pg_waldump`, the decoder of goopg with out-of-line values and that of PostgreSQL); `TestPort_CopySerializable`; `TestHeapMultiInsertRecord` (the record).
+
+**Result.** 400000 rows like `lineitem` (49 MB of text, 59 MB of heap) from a file on the server: time on a loaded host, user instructions, WAL. The `ctid`s are PostgreSQL's.
+
+| | PostgreSQL | goopg before | goopg now |
+|---|---|---|---|
+| one table | 1.6 s, 9.1 G, 50 MB | 2.9 s, 14.0 G, 68 MB | 1.9 s, 11.1 G, 50 MB |
+| with a primary key of three columns | 2.8 s, 14.0 G, 89 MB | 8.2 s, 43.8 G, 107 MB | 7.2 s, 40.8 G, 89 MB |
+| 8 hash partitions | 1.7 s, 9.2 G, 50 MB | 4.0 s, 18 to 20 G, 68 MB | 2.8 s, 15.0 G, 50 MB |
+
+What is left is the index: for each row goopg looks up the table's indexes, opens each, builds the key for the unique check and again for the entry, and descends for both; PostgreSQL opens the indexes once and checks and
+inserts in one descent (`_bt_doinsert`). A `numeric` whose text has another scale than the column (`17` for `numeric(15,2)`) is converted with `math/big`.

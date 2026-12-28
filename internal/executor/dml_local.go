@@ -555,7 +555,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 				return true, o.moveRow(m, dst, t.ptr, row, dstRow, from)
 			}
 		} else {
-			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow, o.unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(ctx, o.plan.Table, m.tbl, m.cols, newRow, o.unchecked); err != nil {
 				return false, err
 			}
 			hot := o.hot && m.tbl == o.plan.Table
@@ -778,7 +778,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err := checkRoutedRow(ctx, o.plan.Table, dst, row); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row, o.unchecked); err != nil {
+	if err := checkRowConstraintsForWrite(ctx, o.plan.Table, dst, dst.Columns, row, o.unchecked); err != nil {
 		return err
 	}
 	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos()); err != nil {

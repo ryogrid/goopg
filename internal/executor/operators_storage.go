@@ -2801,7 +2801,7 @@ func (o *insertOp) insertRows() error {
 		}
 
 		if !isPartitioned {
-			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row, unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, o.plan.Table, cols, row, unchecked); err != nil {
 				return err
 			}
 		}
@@ -2861,7 +2861,7 @@ func (o *insertOp) insertRows() error {
 			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return cerr
 			}
-			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow, unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, partTable, partTable.Columns, partRow, unchecked); err != nil {
 				return err
 			}
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
@@ -6870,10 +6870,6 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// which upstream also exempts from the fillfactor test (hio.c:859 checks
 	// only that the tuple physically fits) — otherwise a low-fillfactor table
 	// could reject its own brand-new page and extend forever.
-	// appendedToEmpty reports whether the last successful tryAppendToBlock
-	// put the tuple on a page that held none — heap_multi_insert's
-	// starting_with_empty_page, which the bulk path's page plan reads.
-	appendedToEmpty := false
 	onTarget := false
 	tryAppendToBlock := func(blk storage.BlockNumber, reserve int) (bool, error) {
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
@@ -6910,9 +6906,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 			ctx.Pool.Unpin(slot)
 			return false, nil
 		}
-		wasEmpty := int(storage.MustHeader(slot.Page()).Lower()) == storage.SizeOfPageHeaderData
 		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
-			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
 			// Update FSM with remaining free space (M0046-0003). Not for the
 			// session's own target page: other sessions would come to it, and it
@@ -6959,7 +6953,11 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// bistate page choice: current page, the bulk extension's next free
 	// page, the FSM, then a ramped extension (M0146-0009h).
 	if bs := ctx.bulkInsert; bs != nil && bs.rel == rel {
-		err := bs.place(ctx, targetFreeSpace, tryAppendToBlock, func() bool { return appendedToEmpty })
+		onTarget = true
+		blk, err := bs.getBuffer(ctx, targetFreeSpace, 1, tryAppendToBlock, false)
+		if err == nil {
+			bs.cur, bs.haveCur = blk, true
+		}
 		return ptr, err
 	}
 	defer func() {
