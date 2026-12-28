@@ -68,6 +68,20 @@ select run('select ' || repeat('(select ', 50000));
  memory exhausted
 (1 row)
 
+select run('select length((repeat(''('', ' || n || ') || ''a'' || repeat('')'', ' || n || '))::tsquery::text)') from (values (7000), (100000), (8000000)) v(n);
+     run     
+-------------
+ 3
+ too complex
+ too complex
+(3 rows)
+
+select run('select length((repeat(''('', 8000000))::tsquery::text)');
+     run     
+-------------
+ too complex
+(1 row)
+
 -- long, not deep
 select run('select count(*) from t where a = 1' || repeat(' or b = 1', 100000));
  run 

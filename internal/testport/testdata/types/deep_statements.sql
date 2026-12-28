@@ -19,6 +19,8 @@ select run('select ' || repeat('(', 100000));
 select run('select ' || repeat('case when true then ', 50000));
 select run('select ' || repeat('not ', 100000) || 'true');
 select run('select ' || repeat('(select ', 50000));
+select run('select length((repeat(''('', ' || n || ') || ''a'' || repeat('')'', ' || n || '))::tsquery::text)') from (values (7000), (100000), (8000000)) v(n);
+select run('select length((repeat(''('', 8000000))::tsquery::text)');
 -- long, not deep
 select run('select count(*) from t where a = 1' || repeat(' or b = 1', 100000));
 select run('select count(*) from t where a = 1' || repeat(' and b <> 5', 100000));
