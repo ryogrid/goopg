@@ -3449,7 +3449,7 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	routineCommandCounterIncrement(o.ctx, r)
 	// The DO body is not top-level (PG runs it through the inline handler's
 	// SPI connection), so e.g. LOCK TABLE inside it needs no transaction block.
-	leave, derr := enterRoutineBody(o.ctx, s.Pos())
+	leave, derr := enterRoutineBody(o.ctx)
 	if derr != nil {
 		return derr
 	}

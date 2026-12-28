@@ -98,7 +98,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 		if o.plan != nil && o.plan.Stmt != nil {
 			callPos = o.plan.Stmt.Pos()
 		}
-		leave, derr := enterRoutineBody(o.ctx, callPos)
+		leave, derr := enterRoutineBody(o.ctx)
 		if derr != nil {
 			return nil, derr
 		}
@@ -135,7 +135,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 		*child = *o.ctx
 	}
 	// The procedure body is not top-level (PG executes it through SPI).
-	leave, derr := enterRoutineBody(child, o.plan.Stmt.Pos())
+	leave, derr := enterRoutineBody(child)
 	if derr != nil {
 		return nil, derr
 	}

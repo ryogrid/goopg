@@ -776,7 +776,7 @@ const maxRoutineCallDepth = 2000
 // `!isTopLevel`: PostgreSQL runs every such body through SPI, so a statement
 // inside it is never top-level (RequireTransactionBlock / PreventInTransaction-
 // Block exempt it). The returned func restores the depth; call it via defer.
-func enterRoutineBody(ctx *Context, pos int) (func(), error) {
+func enterRoutineBody(ctx *Context) (func(), error) {
 	if ctx == nil {
 		return func() {}, nil
 	}
@@ -784,7 +784,7 @@ func enterRoutineBody(ctx *Context, pos int) (func(), error) {
 	leave := func() { ctx.RoutineDepth-- }
 	if ctx.RoutineDepth > maxRoutineCallDepth {
 		leave()
-		return func() {}, &ExecError{Code: "54001", Pos: pos, Message: "stack depth limit exceeded"}
+		return func() {}, &ExecError{Code: "54001", Message: "stack depth limit exceeded"}
 	}
 	return leave, nil
 }
@@ -878,7 +878,7 @@ func executeStoredRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		ctx.RoutineDepth++
 		defer func() { ctx.RoutineDepth-- }()
 		if ctx.RoutineDepth > maxRoutineCallDepth {
-			return Datum{}, &ExecError{Code: "54001", Pos: pos, Message: "stack depth limit exceeded"}
+			return Datum{}, &ExecError{Code: "54001", Message: "stack depth limit exceeded"}
 		}
 	}
 	restore, err := enterRoutineConfig(r, ctx, pos)
@@ -1523,6 +1523,11 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	rec := ctx.takeRecordResult()
+	leave, err := enterRoutineBody(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if r.Strict && anyNull(args) {
 		return nil
 	}
@@ -1779,6 +1784,11 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	rec := ctx.takeRecordResult()
+	leave, err := enterRoutineBody(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	inTypes, inNames := routineInputParams(r)
 	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return empty set without executing the body.
@@ -4661,6 +4671,11 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		return nil, false, cerr
 	}
 	defer restore()
+	leave, err := enterRoutineBody(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer leave()
 	child := routineContext(ctx)
 	if ctx != nil {
 		routineCommandCounterIncrement(child, r)
