@@ -5373,6 +5373,10 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		case "float4", "real":
 			if !isFloat4Source { // dtof
+				// From the double, not from its shortest text, which can lie beside a tie.
+				if f, ok := datumToFloat64(d); ok && (float32(f) != 0 || f == 0) && (!math.IsInf(float64(float32(f)), 0) || math.IsInf(f, 0)) {
+					return floatTextDatum(PGFloatOut(float64(float32(f)), 32)), nil
+				}
 				out, err := evalCast(d, targetType, pos, ctx)
 				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
 					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
