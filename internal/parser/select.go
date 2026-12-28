@@ -4029,21 +4029,7 @@ func (p *parser) parseBetweenTail(left Expr, pos int, negated bool, symmetric bo
 	if err != nil {
 		return nil, err
 	}
-	rangeExpr := func(lo, hi Expr) Expr {
-		ge := &BinaryOp{pos: pos, Op: OpGe, Left: left, Right: lo}
-		le := &BinaryOp{pos: pos, Op: OpLe, Left: left, Right: hi}
-		return &BinaryOp{pos: pos, Op: OpAnd, Left: ge, Right: le}
-	}
-	var combined Expr
-	if symmetric {
-		combined = &BinaryOp{pos: pos, Op: OpOr, Left: rangeExpr(low, high), Right: rangeExpr(high, low)}
-	} else {
-		combined = rangeExpr(low, high)
-	}
-	if negated {
-		combined = &UnaryOp{pos: pos, Op: OpNot, Operand: combined}
-	}
-	return combined, nil
+	return buildBetween(pos, left, low, high, negated, symmetric), nil
 }
 
 // parseCaseExpr parses both forms of CASE:

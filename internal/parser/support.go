@@ -209,6 +209,13 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 	return rv
 }
 
+// Unnamed reports a subquery in FROM without an alias, for which Alias has a
+// made-up name.
+func (rv *RangeVar) Unnamed() bool {
+	digits, ok := strings.CutPrefix(rv.Alias, "__sq_")
+	return ok && rv.Subquery != nil && digits != "" && strings.Trim(digits, "0123456789abcdef") == ""
+}
+
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
 	rv := derivedRangeVar(l, pos, sub, alias, cols, lateral)
 	rv.groupedJoin, rv.GroupedJoinUnaliased = true, alias == ""
@@ -611,33 +618,30 @@ type cteItem struct{ cte *CommonTableExpr }
 //
 //	x >= low AND x <= high
 //	SYMMETRIC: (x>=low AND x<=high) OR (x>=high AND x<=low)
-//	NOT: NOT(<the above>)
+//	NOT: x < low OR x > high (transformAExprBetween)
+//	NOT SYMMETRIC: (x<low OR x>high) AND (x<high OR x>low)
+//
 // buildBetween takes the BETWEEN keyword's own offset: select.go desugars the
 // form into comparisons anchored there, not at the left operand.
 func buildBetween(pos int, left Expr, low, high Expr, negated, symmetric bool) Expr {
-	ge := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpGe, a, b)
-	}
-	le := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpLe, a, b)
-	}
-	and := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpAnd, a, b)
-	}
-	or := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpOr, a, b)
-	}
-
-	var tree Expr
-	if symmetric {
-		tree = or(and(ge(left, low), le(left, high)), and(ge(left, high), le(left, low)))
-	} else {
-		tree = and(ge(left, low), le(left, high))
-	}
+	above, below, both, either := OpGe, OpLe, OpAnd, OpOr
 	if negated {
-		return NewUnaryOp(pos, OpNot, tree)
+		above, below, both, either = OpLt, OpGt, OpOr, OpAnd
 	}
-	return tree
+	within := func(low, high Expr) Expr {
+		return NewBinaryOp(pos, both, NewBinaryOp(pos, above, left, low), NewBinaryOp(pos, below, left, high))
+	}
+	if symmetric {
+		return NewBinaryOp(pos, either, within(low, high), within(high, low))
+	}
+	return within(low, high)
+}
+
+// IsBetween reports whether x was written as [NOT] BETWEEN.
+func IsBetween(x *BinaryOp) bool {
+	l, left := x.Left.(*BinaryOp)
+	r, right := x.Right.(*BinaryOp)
+	return left && right && (x.Op == OpAnd || x.Op == OpOr) && x.pos > 0 && l.pos == x.pos && r.pos == x.pos
 }
 
 

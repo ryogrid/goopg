@@ -1,0 +1,296 @@
+-- pg_get_viewdef of joins with USING, renamed columns and ORDER BY
+\set ECHO errors
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ERROR:  column "c" specified more than once
+STATEMENT:  create view v01 as select * from t join u using (a) join w using (a);
+CREATE VIEW
+CREATE VIEW
+ERROR:  column "c" specified more than once
+STATEMENT:  create view v04 as select * from (t join u using (a)) j;
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ERROR:  column "array" specified more than once
+STATEMENT:  create view v17 as select (select b from w where w.a = t.a limit 1), array[[a, c], [1, 2]], array[array[1.5], '{2}'] from t;
+CREATE VIEW
+CREATE VIEW
+CREATE MATERIALIZED VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER VIEW
+ALTER VIEW
+ALTER TABLE
+CREATE SCHEMA
+ALTER TABLE
+CREATE TABLE
+Output format is unaligned.
+
+== m1
+ SELECT a1 AS a,
+    count(*) AS n
+   FROM t_new
+  GROUP BY a1;
+--
+ SELECT a1 AS a,
+    count(*) AS n
+   FROM t_new
+  GROUP BY a1;
+== v02
+ SELECT t_new.a,
+    t_new.c,
+    t_new.b,
+    u."X y" AS x
+   FROM (t_new t_new(a, b, c)
+     JOIN s.u u(a, "X y", c, a1) USING (a, c));
+--
+ SELECT t_new.a,
+    t_new.c,
+    t_new.b,
+    u."X y" AS x
+   FROM t_new t_new(a, b, c)
+     JOIN s.u u(a, "X y", c, a1) USING (a, c);
+== v03
+ SELECT a,
+    u."X y" AS x
+   FROM ((t_new t_new(a, b, x)
+     FULL JOIN s.u u(a, "X y", c, a1) USING (a))
+     FULL JOIN n n(a, k, b) USING (a));
+--
+ SELECT a,
+    u."X y" AS x
+   FROM t_new t_new(a, b, x)
+     FULL JOIN s.u u(a, "X y", c, a1) USING (a)
+     FULL JOIN n n(a, k, b) USING (a);
+== v05
+ SELECT j.a,
+    j.b,
+    t_1.z
+   FROM ((t_new t_new(a, b, x)
+     JOIN t t(a, z) USING (a)) j
+     JOIN t t_1 ON ((j.a = t_1.z1)));
+--
+ SELECT j.a,
+    j.b,
+    t_1.z
+   FROM (t_new t_new(a, b, x)
+     JOIN t t(a, z) USING (a)) j
+     JOIN t t_1 ON j.a = t_1.z1;
+== v06
+ SELECT t_new.a1 AS a,
+    u.b AS renamed
+   FROM (t_new
+     JOIN s.u ON ((t_new.a1 = u.b)))
+  ORDER BY t_new.a1;
+--
+ SELECT t_new.a1 AS a,
+    u.b AS renamed
+   FROM t_new
+     JOIN s.u ON t_new.a1 = u.b
+  ORDER BY t_new.a1;
+== v08
+ SELECT t_new.a1 AS a
+   FROM t_new,
+    s.u
+  WHERE (EXISTS ( SELECT 1
+           FROM t
+          WHERE ((t.z1 = t_new.a1) AND (u."X y" = 1))));
+--
+ SELECT t_new.a1 AS a
+   FROM t_new,
+    s.u
+  WHERE (EXISTS ( SELECT 1
+           FROM t
+          WHERE t.z1 = t_new.a1 AND u."X y" = 1));
+== v09
+ SELECT t_new.a,
+    t_new.c,
+    t_new.b,
+    u."X y" AS x
+   FROM (t_new t_new(a, b, c)
+     JOIN s.u u(a, "X y", c, a1) USING (a, c));
+--
+ SELECT t_new.a,
+    t_new.c,
+    t_new.b,
+    u."X y" AS x
+   FROM t_new t_new(a, b, c)
+     JOIN s.u u(a, "X y", c, a1) USING (a, c);
+== v10
+ SELECT b
+   FROM t_new
+  GROUP BY b, a1
+ HAVING (a1 > 1);
+--
+ SELECT b
+   FROM t_new
+  GROUP BY b, a1
+ HAVING a1 > 1;
+== v11
+ SELECT a1 AS a
+   FROM t_new
+  WHERE ((((a1 >= 1) AND (a1 <= 2)) AND (b = 'x'::text)) OR (((x < 2) OR (x > 3)) AND (((x < 4) OR (x > 5)) AND ((x < 5) OR (x > 4)))));
+--
+ SELECT a1 AS a
+   FROM t_new
+  WHERE a1 >= 1 AND a1 <= 2 AND b = 'x'::text OR (x < 2 OR x > 3) AND (x < 4 OR x > 5) AND (x < 5 OR x > 4);
+== v12
+ SELECT a
+   FROM ( SELECT t_new.a1 AS a,
+            count(*) AS count
+           FROM t_new
+          GROUP BY t_new.a1) x(a, n)
+  WHERE (n > 1);
+--
+ SELECT a
+   FROM ( SELECT t_new.a1 AS a,
+            count(*) AS count
+           FROM t_new
+          GROUP BY t_new.a1) x(a, n)
+  WHERE n > 1;
+== v13
+ WITH u AS (
+         SELECT t_new.a1 AS a
+           FROM t_new
+        )
+ SELECT a
+   FROM u;
+--
+ WITH u AS (
+         SELECT t_new.a1 AS a
+           FROM t_new
+        )
+ SELECT a
+   FROM u;
+== v14
+ SELECT t_new.a1 AS a
+   FROM t_new
+UNION
+ SELECT u.b AS a
+   FROM s.u
+  ORDER BY 1;
+--
+ SELECT t_new.a1 AS a
+   FROM t_new
+UNION
+ SELECT u.b AS a
+   FROM s.u
+  ORDER BY 1;
+== v15
+ SELECT t_new.*::t_new AS t
+   FROM t_new;
+--
+ SELECT t_new.*::t_new AS t
+   FROM t_new;
+== v16
+ SELECT a1 AS a,
+    b
+   FROM t_new
+  WHERE (NOT ((a1 >= 1) AND (a1 <= 2)));
+--
+ SELECT a1 AS a,
+    b
+   FROM t_new
+  WHERE NOT (a1 >= 1 AND a1 <= 2);
+== v18
+ SELECT t1.a
+   FROM (t_new t1(a, b, x)
+     JOIN (s.u u(a, "X y", c, a1)
+     JOIN t t(a, z) USING (a)) USING (a));
+--
+ SELECT t1.a
+   FROM t_new t1(a, b, x)
+     JOIN (s.u u(a, "X y", c, a1)
+     JOIN t t(a, z) USING (a)) USING (a);
+== v19
+ SELECT a
+   FROM (t_new t_new(a, b, x)
+     LEFT JOIN (s.u u(a, "X y", c, a1)
+     FULL JOIN n n(a, k, b) USING (a)) USING (a));
+--
+ SELECT a
+   FROM t_new t_new(a, b, x)
+     LEFT JOIN (s.u u(a, "X y", c, a1)
+     FULL JOIN n n(a, k, b) USING (a)) USING (a);
+== v20
+ SELECT m1.a,
+    v7.b
+   FROM m1,
+    v7;
+--
+ SELECT m1.a,
+    v7.b
+   FROM m1,
+    v7;
+== v21
+ SELECT a1 AS c,
+    x AS a
+   FROM t_new
+  ORDER BY x, a1;
+--
+ SELECT a1 AS c,
+    x AS a
+   FROM t_new
+  ORDER BY x, a1;
+== v22
+ SELECT s.one,
+    s.two,
+    v.three
+   FROM (( SELECT 1 AS one,
+            'x'::text AS two) s
+     JOIN ( VALUES (1,2)) v(one, three) USING (one));
+--
+ SELECT s.one,
+    s.two,
+    v.three
+   FROM ( SELECT 1 AS one,
+            'x'::text AS two) s
+     JOIN ( VALUES (1,2)) v(one, three) USING (one);
+== v23
+ SELECT sum(x) OVER (PARTITION BY a ORDER BY c) AS sum
+   FROM ( SELECT u.b AS a,
+            u."X y" AS x,
+            u.c
+           FROM s.u
+          WHERE (u.b > 1)
+          ORDER BY u.c) q;
+--
+ SELECT sum(x) OVER (PARTITION BY a ORDER BY c) AS sum
+   FROM ( SELECT u.b AS a,
+            u."X y" AS x,
+            u.c
+           FROM s.u
+          WHERE u.b > 1
+          ORDER BY u.c) q;
+== v7
+ SELECT a1 AS a,
+    b
+   FROM t_new
+  ORDER BY a1;
+--
+ SELECT a1 AS a,
+    b
+   FROM t_new
+  ORDER BY a1;

@@ -257,9 +257,8 @@ func (r *literalRewriter) viewQuery() {
 	if !ok || sel == nil {
 		return
 	}
-	d := &viewDeparser{cat: im, db: catalog.NamespaceDBOid(r.ctx.CurrentDatabaseOid), visible: func(string, string) bool { return true }, ok: true}
-	d.printer = &exprPrinter{ctx: r.ctx, column: d.columnType, literal: r.noteOID}
-	d.selectQuery(sel, nil)
+	// The literals before something that it does not know are noted too.
+	_, _ = analyzeView(&viewEnv{ctx: r.ctx, cat: im, db: catalog.NamespaceDBOid(r.ctx.CurrentDatabaseOid), literal: r.noteOID}, sel)
 }
 
 func (r *literalRewriter) noteOID(pos int, typ uint32, text string) {
