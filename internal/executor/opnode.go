@@ -547,7 +547,7 @@ func (it *OpIterator) Close() error {
 	}
 	saved := it.trig.swapIn(it.ctx)
 	defer it.trig.swapOut(it.ctx, saved)
-	return it.trig.finish(it.ctx, opClose(it.tree, it.rootIdx))
+	return it.trig.ended(it.trig.finish(it.ctx, opClose(it.tree, it.rootIdx)), nil)
 }
 
 // Schema implements Operator. For read plans, returns plan.Output(). For DML

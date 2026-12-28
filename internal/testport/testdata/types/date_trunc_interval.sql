@@ -1,0 +1,5 @@
+-- P18-158: date_trunc of an interval
+select date_trunc('hour', '1 day'::interval); select date_trunc('hour', '1 day 2:30'::interval), date_trunc('day', '1 mon 1 day 2:30'::interval), date_trunc('month', '14 mon 3 days'::interval), date_trunc('quarter', '14 mon'::interval), date_trunc('century', '1234 years'::interval);
+select u, date_trunc(u, '-3456 years -11 mons -5 days -13:14:15.678912'::interval), date_trunc(u, '3456 years 11 mons 5 days 13:14:15.678912'::interval), date_trunc(u, 'infinity'::interval) from unnest(array['millennium','century','decade','year','quarter','month','day','hour','minute','second','milliseconds','microseconds','MIN','hrs','years','mil','ms','us','c','y']) u;
+select date_trunc('week', '1 mon'::interval); select date_trunc('Week', 'infinity'::interval); select date_trunc('dow', '1 mon'::interval); select date_trunc('epoch', '1 mon'::interval); select date_trunc('foo', '1 mon'::interval); select date_trunc('timezone', '1 mon'::interval); select date_trunc('hour', null::interval), pg_typeof(date_trunc('hour', '1 day'::interval));
+select date_trunc('hour', (select min('1 day 1:20'::interval)));

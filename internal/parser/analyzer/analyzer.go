@@ -133,6 +133,7 @@ type scopeRel struct {
 	joinAlias   bool        // a join with an alias, whose relations are hidden
 	scalar      bool        // a function that returns no row: its name means its column
 	noSystem    bool        // excluded, which has no system columns
+	belowJoin   bool        // see parser.JoinExpr.Written
 	// lateral says that a LATERAL item sees this relation, but must not read it.
 	lateral lateralBar
 }
@@ -190,6 +191,8 @@ type OuterRelation struct {
 	Scalar bool
 	// NoSystem: it has no system columns, though Table has.
 	NoSystem bool
+	// BelowJoin: see parser.JoinExpr.Written.
+	BelowJoin bool
 }
 
 // OuterScope is an opaque handle to a lexical-scope parent
@@ -205,7 +208,7 @@ type OuterScope struct{ inner *scope }
 func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope) *OuterScope {
 	rs := make([]scopeRel, len(rels))
 	for i, r := range rels {
-		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, noSystem: r.NoSystem}
+		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, noSystem: r.NoSystem, belowJoin: r.BelowJoin}
 	}
 	s := &scope{rels: rs, cat: cat}
 	if parent != nil {
@@ -1596,6 +1599,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+			if x.Op == parser.OpSub {
+				leftTyp, rightTyp = castToPointInTime(x.Left, leftTyp), castToPointInTime(x.Right, rightTyp)
+			}
 			if t, handled, err := timeArithResultType(x, leftTyp, rightTyp); handled {
 				return t, err
 			}
@@ -1712,7 +1718,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
 				leftTyp, rightTyp = l, r
 			}
-			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
+			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || castHasOwnArithmetic(x.Left) || castHasOwnArithmetic(x.Right) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
 				return catalog.Type{Name: "unknown"}, nil
 			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
@@ -1763,6 +1769,12 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if (isJSONB(leftTyp) && (isJSONB(rightTyp) || isUnknownType(rightTyp))) ||
 				(isJSONB(rightTyp) && isUnknownType(leftTyp)) {
 				return catalog.Type{Name: "jsonb"}, nil
+			}
+			for _, name := range []string{"tsvector", "tsquery"} { // tsvector_concat, tsquery_or
+				is := func(t catalog.Type) bool { return !t.IsArray && t.Name == name }
+				if is(leftTyp) && (is(rightTyp) || isUnknownType(rightTyp)) || is(rightTyp) && isUnknownType(leftTyp) {
+					return catalog.Type{Name: name}, nil
+				}
 			}
 			// An unknown literal beside bytea is a bytea (byteacat).
 			isBytea := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "bytea") }
@@ -2472,24 +2484,20 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	if found == nil && unknown {
 		found = &catalog.Type{}
 	}
-	if found == nil {
-		// Unqualified system column: ambiguous if more than one relation of
-		// this level has it. M0100-0005y, M0097-0038.
-		if t, is := catalog.SystemColumnType(x.Column); is {
-			var match *scopeRel
-			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly || !scopeRelIsRelation(ctx.rels[i]) {
-					continue
-				}
-				if match != nil {
-					return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
-				}
-				match = &ctx.rels[i]
+	// Unqualified system column: ambiguous if more than one relation of
+	// this level has it. M0100-0005y, M0097-0038.
+	if t, is := catalog.SystemColumnType(x.Column); is {
+		for _, rel := range ctx.rels {
+			if rel.qualifiedOnly || rel.belowJoin || !scopeRelIsRelation(rel) {
+				continue
 			}
-			if match != nil {
-				return t, true, nil
+			if found != nil {
+				return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
 			}
+			found = &t
 		}
+	}
+	if found == nil {
 		return catalog.Type{}, false, nil
 	}
 	return *found, true, nil
@@ -3048,6 +3056,9 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 					return nil, err
 				}
 			}
+			for i := range rels[first:] {
+				rels[first+i].belowJoin = rels[first+i].belowJoin || j.Written()
+			}
 		}
 		if err := checkNameSpace(rels[:first], rels[first:]); err != nil {
 			return nil, err
@@ -3083,7 +3094,7 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	}
 	out := make([]OuterRelation, len(rels))
 	for i, r := range rels {
-		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar, NoSystem: r.noSystem}
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar, NoSystem: r.noSystem, BelowJoin: r.belowJoin}
 	}
 	return out, nil
 }
@@ -3891,6 +3902,15 @@ func timeArithResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.Type, b
 	return catalog.Type{}, true, ae
 }
 
+// castToPointInTime is the type of e, that analyzeExpr reports as unknown for most casts,
+// if it is a cast to timestamp or timestamptz.
+func castToPointInTime(e parser.Expr, t catalog.Type) catalog.Type {
+	if c, ok := e.(*parser.CastExpr); ok && isUnknownType(t) && (c.Type.Name == "timestamp" || c.Type.Name == "timestamptz") {
+		return catalog.Type{Name: c.Type.Name}
+	}
+	return t
+}
+
 // isUntypedLiteral reports whether e is a string literal or NULL, the operands
 // PG types as unknown.
 func isUntypedLiteral(e parser.Expr) bool {
@@ -3909,7 +3929,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		if c, ok := e.(*parser.CastExpr); ok {
 			// analyzeExpr types most casts as unknown; the target is known.
 			switch n := numberTypeName(c.Type.Name); n {
-			case "timestamp", "timestamptz", "interval", "date",
+			case "timestamp", "timestamptz", "interval", "date", "time",
 				"int2", "int4", "int8", "numeric", "float4", "float8":
 				return n
 			}
@@ -3938,6 +3958,11 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		return n
 	}
 	ln, rn := name(x.Left, l), name(x.Right, r)
+	if rn == "" && ln == "time" && (x.Op == parser.OpMul || x.Op == parser.OpDiv) || parser.TimeAsInterval(x.Op, ln, rn) {
+		ln = "interval"
+	} else if x.Op == parser.OpMul && (ln == "" && rn == "time" || parser.TimeAsInterval(x.Op, rn, ln)) {
+		rn = "interval"
+	}
 	if x.Op == parser.OpMul && (ln == "" && rn == "interval" || ln == "interval" && rn == "") || x.Op == parser.OpDiv && ln == "interval" && rn == "" {
 		if isUnknownType(l) && !l.IsArray || isUnknownType(r) && !r.IsArray {
 			// The planner knows the type of the operand and looks for the operator.
@@ -4306,6 +4331,12 @@ func hasOwnArithmetic(t catalog.Type) bool {
 		return !t.IsArray
 	}
 	return false
+}
+
+// castHasOwnArithmetic is hasOwnArithmetic of a cast, whose type is unknown here.
+func castHasOwnArithmetic(e parser.Expr) bool {
+	c, ok := e.(*parser.CastExpr)
+	return ok && !strings.HasSuffix(c.Type.Name, "[]") && hasOwnArithmetic(catalog.Type{Name: strings.ToLower(c.Type.Name)})
 }
 
 // rangeSetResultType is the result of +, - and * of two ranges of one type, of which one

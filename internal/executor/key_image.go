@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/partition"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
@@ -346,6 +347,16 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 		}
 	case "oidvector":
 		return oidVectorKey
+	case "tsvector":
+		return func(_ *Context, buf []byte, d Datum) ([]byte, error) {
+			v, err := tsearch.ParseVector(d.StringValue())
+			return v.AppendKey(buf), err
+		}
+	case "tsquery":
+		return func(_ *Context, buf []byte, d Datum) ([]byte, error) {
+			q, err := tsearch.ParseQuery(d.StringValue(), nil)
+			return q.AppendKey(buf), err
+		}
 	case "int2vector":
 		return nil
 	}

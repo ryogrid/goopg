@@ -58,7 +58,7 @@ open(sys.argv[2], "w").write("".join(keep))
 print(f"reference stats: {len(blocks)} calls, {len(keep)} kept")
 EOF
 
-"${BIN}" init -D "${NEW}" >/dev/null
+"${BIN}" init --locale=C -D "${NEW}" >/dev/null
 cp "${SHIPPED}/postgresql.conf" "${SHIPPED}/postgresql.auto.conf" "${SHIPPED}/pg_hba.conf" "${NEW}/"
 
 start_srv() {

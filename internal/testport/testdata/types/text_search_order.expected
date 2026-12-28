@@ -1,0 +1,166 @@
+-- P18-159: tsvector and tsquery sort, group and join by their own order, || of two columns
+set client_min_messages = warning;
+SET
+create table g(i int, b tsquery, c tsvector); insert into g values (1,'cat & !dog','''cat'':3 ''fat'':2'), (2,'fat','''dog'':1'), (3,'fat','''dog'':1'), (4,'cat <-> fat:A*','''cat'':3A,4B ''fat'':2'), (5,'a|b','''cat'' ''fat'':2'), (6,null,null), (7,'fat <2> cat','''cat'':4 ''fat'':2'), (8,'','');
+CREATE TABLE
+INSERT 0 8
+select i, b from g order by b, i; select i, c from g order by c desc, i;
+ i |         b          
+---+--------------------
+ 8 | 
+ 2 | 'fat'
+ 3 | 'fat'
+ 5 | 'a' | 'b'
+ 4 | 'cat' <-> 'fat':*A
+ 7 | 'fat' <2> 'cat'
+ 1 | 'cat' & !'dog'
+ 6 | 
+(8 rows)
+
+ i |          c          
+---+---------------------
+ 6 | 
+ 4 | 'cat':3A,4B 'fat':2
+ 1 | 'cat':3 'fat':2
+ 7 | 'cat':4 'fat':2
+ 5 | 'cat' 'fat':2
+ 2 | 'dog':1
+ 3 | 'dog':1
+ 8 | 
+(8 rows)
+
+select b, count(*) from g group by b order by 1; select distinct c from g order by 1; select max(i), c from g group by c order by c desc;
+         b          | count 
+--------------------+-------
+                    |     1
+ 'fat'              |     2
+ 'a' | 'b'          |     1
+ 'cat' <-> 'fat':*A |     1
+ 'fat' <2> 'cat'    |     1
+ 'cat' & !'dog'     |     1
+                    |     1
+(7 rows)
+
+          c          
+---------------------
+ 
+ 'dog':1
+ 'cat' 'fat':2
+ 'cat':4 'fat':2
+ 'cat':3 'fat':2
+ 'cat':3A,4B 'fat':2
+ 
+(7 rows)
+
+ max |          c          
+-----+---------------------
+   6 | 
+   4 | 'cat':3A,4B 'fat':2
+   1 | 'cat':3 'fat':2
+   7 | 'cat':4 'fat':2
+   5 | 'cat' 'fat':2
+   3 | 'dog':1
+   8 | 
+(7 rows)
+
+select x.i, y.i from g x join g y on x.b = y.b order by 1, 2; select x.i, y.i from g x join g y on x.c < y.c order by 1, 2; select x.i, y.i from g x join g y on tsquery_gt(x.b, y.b) order by 1, 2;
+ i | i 
+---+---
+ 1 | 1
+ 2 | 2
+ 2 | 3
+ 3 | 2
+ 3 | 3
+ 4 | 4
+ 5 | 5
+ 7 | 7
+ 8 | 8
+(9 rows)
+
+ i | i 
+---+---
+ 1 | 4
+ 2 | 1
+ 2 | 4
+ 2 | 5
+ 2 | 7
+ 3 | 1
+ 3 | 4
+ 3 | 5
+ 3 | 7
+ 5 | 1
+ 5 | 4
+ 5 | 7
+ 7 | 1
+ 7 | 4
+ 8 | 1
+ 8 | 2
+ 8 | 3
+ 8 | 4
+ 8 | 5
+ 8 | 7
+(20 rows)
+
+ i | i 
+---+---
+ 1 | 2
+ 1 | 3
+ 1 | 4
+ 1 | 5
+ 1 | 7
+ 1 | 8
+ 2 | 8
+ 3 | 8
+ 4 | 2
+ 4 | 3
+ 4 | 5
+ 4 | 8
+ 5 | 2
+ 5 | 3
+ 5 | 8
+ 7 | 2
+ 7 | 3
+ 7 | 4
+ 7 | 5
+ 7 | 8
+(20 rows)
+
+select i, rank() over (order by c), rank() over (order by b) from g order by 1;
+ i | rank | rank 
+---+------+------
+ 1 |    6 |    7
+ 2 |    2 |    2
+ 3 |    2 |    2
+ 4 |    7 |    5
+ 5 |    4 |    4
+ 6 |    8 |    8
+ 7 |    5 |    6
+ 8 |    1 |    1
+(8 rows)
+
+select i, b || b, c || c, b && b, b || 'x', 'x 1' || c from g order by i;
+ i |                ?column?                 |          ?column?           |                ?column?                 |         ?column?         |          ?column?           
+---+-----------------------------------------+-----------------------------+-----------------------------------------+--------------------------+-----------------------------
+ 1 | 'cat' & !'dog' | 'cat' & !'dog'         | 'cat':3,6 'fat':2,5         | 'cat' & !'dog' & 'cat' & !'dog'         | 'cat' & !'dog' | 'x'     | '1' 'cat':3 'fat':2 'x'
+ 2 | 'fat' | 'fat'                           | 'dog':1,2                   | 'fat' & 'fat'                           | 'fat' | 'x'              | '1' 'dog':1 'x'
+ 3 | 'fat' | 'fat'                           | 'dog':1,2                   | 'fat' & 'fat'                           | 'fat' | 'x'              | '1' 'dog':1 'x'
+ 4 | 'cat' <-> 'fat':*A | 'cat' <-> 'fat':*A | 'cat':3A,4B,7A,8B 'fat':2,6 | 'cat' <-> 'fat':*A & 'cat' <-> 'fat':*A | 'cat' <-> 'fat':*A | 'x' | '1' 'cat':3A,4B 'fat':2 'x'
+ 5 | 'a' | 'b' | 'a' | 'b'                   | 'cat' 'fat':2,4             | ( 'a' | 'b' ) & ( 'a' | 'b' )           | 'a' | 'b' | 'x'          | '1' 'cat' 'fat':2 'x'
+ 6 |                                         |                             |                                         |                          | 
+ 7 | 'fat' <2> 'cat' | 'fat' <2> 'cat'       | 'cat':4,8 'fat':2,6         | 'fat' <2> 'cat' & 'fat' <2> 'cat'       | 'fat' <2> 'cat' | 'x'    | '1' 'cat':4 'fat':2 'x'
+ 8 |                                         |                             |                                         | 'x'                      | '1' 'x'
+(8 rows)
+
+select tsquery_or(b, b), tsquery_and(b, 'x'), tsvector_ge(c, '''dog'':1'), tsquery_lt('cat & !dog'::tsquery, 'fat'::tsquery), tsq_mcontains(b, 'fat') from g order by i;
+               tsquery_or                |       tsquery_and        | tsvector_ge | tsquery_lt | tsq_mcontains 
+-----------------------------------------+--------------------------+-------------+------------+---------------
+ 'cat' & !'dog' | 'cat' & !'dog'         | 'cat' & !'dog' & 'x'     | t           | f          | f
+ 'fat' | 'fat'                           | 'fat' & 'x'              | t           | f          | t
+ 'fat' | 'fat'                           | 'fat' & 'x'              | t           | f          | t
+ 'cat' <-> 'fat':*A | 'cat' <-> 'fat':*A | 'cat' <-> 'fat':*A & 'x' | t           | f          | t
+ 'a' | 'b' | 'a' | 'b'                   | ( 'a' | 'b' ) & 'x'      | t           | f          | f
+                                         |                          |             | f          | 
+ 'fat' <2> 'cat' | 'fat' <2> 'cat'       | 'fat' <2> 'cat' & 'x'    | t           | f          | t
+                                         | 'x'                      | f           | f          | f
+(8 rows)
+

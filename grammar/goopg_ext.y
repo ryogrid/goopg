@@ -760,8 +760,8 @@ index_col:
    end, because by the time the outer action runs the ')' is no longer the last
    consumed token. */
 opt_index_collate:
-		/* empty */   { $$ = "" }
-	| COLLATE collation_name { $$ = $2 }
+		/* empty */   { $$ = qname{} }
+	| COLLATE collation_name { $$ = qname{parts: $2.parts, pos: $<p>1} }
 
 /* IDENT, not ColId: an opclass name is always a real identifier
    (float8_ops, text_pattern_ops), and ColId also admits FILTER and WITHIN,
@@ -1253,13 +1253,14 @@ alter_table_action:
 				a.IfExists = true
 				$$ = a
 			}
-	| ALTER opt_COLUMN ColId TYPE_P col_type_name opt_at_using
+	| ALTER opt_COLUMN ColId TYPE_P col_type_name opt_index_collate opt_at_using
 			{
 				ct := $5.(*typeWithArgs)
 				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
 				a.ColumnName = $3
 				a.NewType = colTypeOf(yylex, ct, $<p>5)
-				a.UsingExpr, _ = $6.(Expr)
+				a.Column.setCollation($6)
+				a.UsingExpr, _ = $7.(Expr)
 				$$ = a
 			}
 	| RENAME TO ColId
@@ -1416,13 +1417,14 @@ alter_table_action:
 				a.Column.GeneratedExpr = joinLegacyTokens(yylex, $<p>7, $<p>9)
 				$$ = a
 			}
-	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_at_using
+	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_index_collate opt_at_using
 			{
 				ct := $7.(*typeWithArgs)
 				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
 				a.ColumnName = $3
 				a.NewType = colTypeOf(yylex, ct, $<p>7)
-				a.UsingExpr, _ = $8.(Expr)
+				a.Column.setCollation($8)
+				a.UsingExpr, _ = $9.(Expr)
 				$$ = a
 			}
 	| ALTER opt_COLUMN ColId identity_changes
@@ -1559,6 +1561,12 @@ alter_table_action:
 				a.DetachConcurrently = $4
 				$$ = a
 			}
+	| DETACH PARTITION qualified_name FINALIZE
+			{
+				a := NewATDetachPartition(0, objectNameFromQn($3))
+				a.DetachFinalize = true
+				$$ = a
+			}
 
 /* One table constraint as ALTER TABLE ADD takes it. Every alternative ends in
    at_constr_tail, the FLAT trailing-word list (see atConstrTail). */
@@ -1624,8 +1632,6 @@ at_constraint:
 			}
 
 /* `USING expr` on a column type change. */
-/* DETACH PARTITION's tail — CONCURRENTLY is recorded, FINALIZE is not (legacy
-   accepts and drops it). */
 /* `ALTER TABLE e_star* ...` — the inheritance star, consumed and recorded
    nowhere, exactly as in a FROM clause. */
 opt_inh_star:
@@ -1670,7 +1676,6 @@ identity_change:
 opt_detach_tail:
 		/* empty */     { $$ = false }
 	| CONCURRENTLY      { $$ = true }
-	| FINALIZE          { $$ = false }
 
 opt_at_using:
 		/* empty */    { $$ = (Expr)(nil) }
@@ -2563,8 +2568,8 @@ type_field:
 			{ $$ = box(NewTypeField($1, typeSpelling(yylex, $2, $<p>2), $3)) }
 
 opt_field_collate:
-		/* empty */          { $$ = "" }
-	| COLLATE qualified_name { $$ = qnLastPart($2) }
+		/* empty */          { $$ = qname{} }
+	| COLLATE collation_name { $$ = qname{parts: $2.parts, pos: $<p>1} }
 
 /* The base-type option list reaches the AST only as HasOptions, so the values
    are accepted in the shapes gram.y allows and then dropped. */
@@ -2679,17 +2684,20 @@ domain_constraints:
 	| domain_constraints domain_constraint    { $$ = box(append(val($1), $2)) }
 
 domain_constraint:
-		NOT NULL_P                { $$ = domainNull(true, "", $<p>1) }
-	| NULL_P                      { $$ = domainNull(false, "", $<p>1) }
-	| DEFAULT a_expr              { $$ = domainDefault($2, $<p>1) }
-	| check_body                  { $$ = domainCheck(yylex, "", $<p>1) }
-	| CONSTRAINT ColId check_body { $$ = domainCheck(yylex, $2, $<p>3) }
-	/* gram.y DomainConstraint: CONSTRAINT name DomainConstraintElem, whose
-	   elements include NOT NULL / NULL (M0110-0001e). */
-	| CONSTRAINT ColId NOT NULL_P { $$ = domainNull(true, $2, $<p>1) }
-	| CONSTRAINT ColId NULL_P     { $$ = domainNull(false, "", $<p>1) }
+		domain_constraint_elem    { $$ = domainConstraint($1, "", $<p>1) }
+	| CONSTRAINT ColId domain_constraint_elem { $$ = domainConstraint($3, $2, $<p>1) }
 	/* COLLATE: DefineDomain's collClause (M0110-0001e1). */
 	| COLLATE qualified_name      { $$ = domainCollate(objectNameFromQn($2)) }
+
+/* ColConstraintElem; DefineDomain refuses the last three. */
+domain_constraint_elem:
+		NOT NULL_P                { $$ = domainNullClause{notNull: true} }
+	| NULL_P                      { $$ = domainNullClause{} }
+	| DEFAULT a_expr              { $$ = $2 }
+	| check_body                  { $$ = DomainCheckClause{Expr: domainCheckText(yylex, $<p>1)} }
+	| UNIQUE opt_unique_nnd { $$ = "unique" }
+	| PRIMARY KEY                 { $$ = "primary key" }
+	| REFERENCES qualified_name opt_ref_cols opt_fk_match opt_fk_actions { $$ = "foreign key" }
 
 create_sequence_stmt:
 		CREATE opt_create_modifier SEQUENCE opt_if_not_exists qualified_name seq_opts
@@ -3537,7 +3545,7 @@ attr_cmd:
 		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, qname{}, $3) }
 	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
 

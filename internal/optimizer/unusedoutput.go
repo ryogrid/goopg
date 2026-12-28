@@ -66,6 +66,9 @@ func removeUnusedOutputs(n Node, names []string, of *subqueryUse, cat catalog.Ca
 			if !u.found || u.all || u.words[names[i]] {
 				continue
 			}
+			if checkLiterals(t, cat) != nil {
+				continue // the folding reports it
+			}
 			if out == nil {
 				c := *x
 				c.Targets = append([]Expr(nil), x.Targets...)
@@ -86,6 +89,32 @@ type subqueryUse struct {
 	stmt parser.Stmt
 	up   *subqueryUse // that of stmt
 	read *outputUses
+	// loneMember is set for a UNION ALL (loneAppendMember).
+	loneMember int
+}
+
+// ofMembers is u for the members of a UNION ALL, whose columns are named by targets, the
+// select list of the first one; nil if the names are not known.
+func (u *subqueryUse) ofMembers(targets []parser.ResTarget) *subqueryUse {
+	names, ok := namesOfTargets(targets)
+	if !ok || len(u.rv.Columns) > len(names) {
+		return nil
+	}
+	copy(names, u.rv.Columns)
+	rv := *u.rv
+	rv.Columns = names
+	return &subqueryUse{rv: &rv, stmt: u.stmt, up: u.up}
+}
+
+// names are those that stmt has for the outputs of the subquery.
+func (u *subqueryUse) names(outputs Schema) []string {
+	out := outputNames(outputs)
+	for i, name := range u.rv.Columns {
+		if i < len(out) && name != "" {
+			out[i] = name
+		}
+	}
+	return out
 }
 
 // readsRow is for a statement that reads the row, or that is no query.
@@ -94,19 +123,21 @@ func (u *subqueryUse) readsRow() bool {
 	return !ok || s == nil || len(s.Locking) > 0
 }
 
-// dropUnusedAggregates replaces the aggregates in the select list of s, the
-// subquery of u, that the statement does not read, so that nobody computes them:
-// removeUnusedOutputs comes when the grouping is planned.
-func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (*parser.SelectStmt, error) {
+// dropUnusedCalls replaces the aggregates and window functions in the select list of s,
+// the subquery of u, that the statement does not read, so that nobody computes them:
+// removeUnusedOutputs comes when the grouping and the windows are planned.
+func (u *subqueryUse) dropUnusedCalls(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (*parser.SelectStmt, error) {
 	if u == nil || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct && len(s.DistinctOn) == 0 || s.GroupingSets != nil ||
-		slices.ContainsFunc(s.Targets, isStarTarget) || !mayNeedAggregateStage(s, cat) {
+		slices.ContainsFunc(s.Targets, isStarTarget) || !mayNeedAggregateStage(s, cat) && !needsWindowStage(s) {
 		return s, nil
 	}
 	if u.readsRow() {
 		return s, nil
 	}
 	own := func(e parser.Expr) (*parser.FuncCall, error) {
-		if fc, ok := e.(*parser.FuncCall); ok && fc.Over == nil {
+		if fc, ok := e.(*parser.FuncCall); ok && fc.Over != nil {
+			return fc, nil
+		} else if ok {
 			agg, err := ownAggCall(fc, ctx, cat)
 			if agg == parser.Expr(fc) || err != nil {
 				return fc, err
@@ -115,6 +146,7 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		return nil, nil
 	}
 	var uses *outputUses
+	aggregates := false
 	keys, targets := sortGroupKeys(s), s.Targets
 	for i, t := range s.Targets {
 		fc, err := own(t.Expr)
@@ -137,11 +169,20 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		if !uses.found || uses.all || uses.words[as] {
 			continue
 		}
-		agg, err := buildAggregateCall(fc, ctx, cat)
-		if err != nil {
-			return nil, err
+		var args []Expr
+		var typ catalog.Type
+		if fc.Over != nil {
+			var ok bool
+			if args, typ, ok = windowCallParts(fc, ctx, cat); !ok {
+				continue
+			}
+		} else {
+			agg, err := buildAggregateCall(fc, ctx, cat)
+			if err != nil {
+				return nil, err
+			}
+			args, typ = append(aggregateArgExprs(&agg), agg.Filter), agg.Type
 		}
-		args := append(aggregateArgExprs(&agg), agg.Filter)
 		for _, e := range args {
 			if err := checkLiterals(e, cat); err != nil {
 				return nil, err
@@ -150,25 +191,111 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		if slices.ContainsFunc(args, func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
 			continue
 		}
-		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: agg.Type.Name}, nil)
-		if as, err := resolveExpr(null, ctx); err != nil || !sameTypeAs(exprType(as), agg.Type) {
+		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: typ.Name}, nil)
+		if as, err := resolveExpr(null, ctx); err != nil || !sameTypeAs(exprType(as), typ) {
 			continue
 		}
 		if &targets[0] == &s.Targets[0] {
 			targets = slices.Clone(targets)
 		}
 		targets[i].Expr, targets[i].Alias = null, name
+		aggregates = aggregates || fc.Over == nil
 	}
 	if len(targets) == 0 || &targets[0] == &s.Targets[0] {
 		return s, nil
 	}
 	c := *s
 	c.Targets = targets
-	if !needsAggregateStage(&c, ctx, cat) {
+	if aggregates && !needsAggregateStage(&c, ctx, cat) {
 		return s, nil // still one row
 	}
-	ctx.droppedAggs = true
+	ctx.droppedAggs = ctx.droppedAggs || aggregates
 	return &c, nil
+}
+
+// checkWindowConstants reports the constants in the windows of s that cannot be computed.
+// They are in the target list also if nobody reads the window function. Those
+// over a grouping are left to the planning of the window.
+func checkWindowConstants(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) error {
+	calls, err := collectWindowCalls(s)
+	if err != nil || len(calls) == 0 {
+		return err
+	}
+	var defs []*parser.WindowDef
+	for _, w := range s.WindowClause {
+		defs = append(defs, w.Def)
+	}
+	for _, fc := range calls {
+		defs = append(defs, fc.Over)
+	}
+	for _, w := range defs {
+		if w == nil {
+			continue
+		}
+		written := slices.Clone(w.PartitionBy)
+		for _, o := range w.OrderBy {
+			written = append(written, o.Expr)
+		}
+		if w.Frame != nil {
+			written = append(written, w.Frame.StartOffset, w.Frame.EndOffset)
+		}
+		for _, x := range written {
+			if x == nil {
+				continue
+			}
+			e, err := resolveExpr(x, ctx)
+			if err != nil || exprHasSublinkPlan(e) {
+				continue
+			}
+			if _, err := foldValue(e, cat); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// windowCallParts are the expressions of a window function and its window, and its type.
+// It fails if the planning of the window has an error to report, or if they need the
+// grouping of the query.
+func windowCallParts(fc *parser.FuncCall, ctx *resolveContext, cat catalog.Catalog) ([]Expr, catalog.Type, bool) {
+	f, err := buildWindowFunc(fc, ctx, nil)
+	if err != nil {
+		return nil, catalog.Type{}, false
+	}
+	parts := append(slices.Clone(f.Args), f.Filter)
+	for _, p := range fc.Over.PartitionBy {
+		e, err := resolveExpr(p, ctx)
+		if err != nil {
+			return nil, catalog.Type{}, false
+		}
+		parts = append(parts, e)
+	}
+	var order []SortKey
+	for _, o := range fc.Over.OrderBy {
+		e, err := resolveExpr(o.Expr, ctx)
+		if err != nil {
+			return nil, catalog.Type{}, false
+		}
+		k, err := sortKey(cat, o, e)
+		if err != nil {
+			return nil, catalog.Type{}, false
+		}
+		if parts = append(parts, e); !repeatsSortKey(order, k) {
+			order = append(order, k)
+		}
+	}
+	if checkRangeOffsets(cat, fc.Over, order) != nil || slices.ContainsFunc(parts, func(e Expr) bool { return e != nil && (holdsSet(e, cat) || exprHasSublinkPlan(e)) }) {
+		return nil, catalog.Type{}, false
+	}
+	frame, err := resolveWindowFrame(fc.Over.Frame, ctx, nil)
+	if err != nil {
+		return nil, catalog.Type{}, false
+	}
+	if frame != nil {
+		parts = append(parts, frame.StartOffset, frame.EndOffset)
+	}
+	return parts, f.Type, true
 }
 
 // replacesOnly reports whether by is n with other outputs replaced than those
@@ -282,6 +409,7 @@ var (
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
 	stringConstType     = reflect.TypeOf(parser.StringConst{})
 	selectStmtType      = reflect.TypeOf(parser.SelectStmt{})
+	withItemType        = reflect.TypeOf(parser.CommonTableExpr{})
 	resTargetType       = reflect.TypeOf(parser.ResTarget{})
 )
 
@@ -294,12 +422,20 @@ func (of *subqueryUse) uses() *outputUses {
 	of.read = u
 	if up := of.up; up != nil && !up.readsRow() {
 		if above := up.uses(); above.found && !above.all {
+			u.readThroughStar(of.stmt.(*parser.SelectStmt), up.rv, above)
 			u.leaveOpen(of.stmt.(*parser.SelectStmt), up.rv.Alias, up.rv.Columns)
 			u.open = slices.DeleteFunc(u.open, func(o openOutput) bool { return !above.words[o.name] })
 			for _, o := range u.open {
 				u.walk(reflect.ValueOf(o.expr), 0)
 			}
 			u.open = nil
+		}
+	}
+	// The WITH queries of the statement cannot read its FROM list, unless one was pulled up.
+	if s, ok := of.stmt.(*parser.SelectStmt); ok && s != nil && s.With != nil {
+		u.seen[reflect.ValueOf(s.With).Pointer()] = true
+		if u.walk(reflect.ValueOf(s), 0); !u.found {
+			clear(u.seen)
 		}
 	}
 	u.walk(reflect.ValueOf(of.stmt), 0)
@@ -324,6 +460,25 @@ func (of *subqueryUse) uses() *outputUses {
 		}
 	}
 	return u
+}
+
+// readThroughStar takes what above, the statement around the subquery rv, reads of it for
+// its select list, if that is a * whose columns keep their names: s is the subquery.
+func (u *outputUses) readThroughStar(s *parser.SelectStmt, rv *parser.RangeVar, above *outputUses) {
+	if s == nil || len(s.Targets) != 1 || rv.Alias == "" || len(rv.Columns) > 0 || above.words[rv.Alias] ||
+		s.SetOp != nil || s.SetOpOperand != nil || s.Distinct || s.GroupingSets != nil || len(s.Locking) > 0 {
+		return
+	}
+	if star, ok := s.Targets[0].Expr.(*parser.StarExpr); !ok || star.Table != "" {
+		return
+	}
+	if slices.ContainsFunc(sortGroupKeys(s), func(e parser.Expr) bool { _, number := e.(*parser.IntegerConst); return number }) {
+		return
+	}
+	for w := range above.words {
+		u.words[w] = true
+	}
+	u.skip[reflect.ValueOf(s).Pointer()] = map[int]bool{0: true}
 }
 
 type openOutput struct {
@@ -412,6 +567,14 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 				u.qualified[ref] = append(u.qualified[ref], v.FieldByName("Column").String())
 				return
 			}
+		case withItemType:
+			// The names of its columns read nothing.
+			for i := 0; i < v.NumField(); i++ {
+				if v.Type().Field(i).Name != "Columns" {
+					u.walk(v.Field(i), depth+1)
+				}
+			}
+			return
 		case resTargetType:
 			u.walk(v.FieldByName("Expr"), depth+1)
 			return

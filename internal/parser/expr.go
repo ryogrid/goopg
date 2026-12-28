@@ -423,10 +423,21 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	// CollationSchema is set if the name was written with a schema.
+	CollationSchema string `dump:"omitempty"`
+	namePos         int
+	// Implicit is set for a parameter or variable of a function, which has its
+	// collation without a COLLATE clause.
+	Implicit bool
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }
 func (*CollateExpr) exprNode()  {}
+
+// CollationRef is the name of the collation as it was written, at the position of COLLATE.
+func (e *CollateExpr) CollationRef() ObjectName {
+	return ObjectName{pos: e.pos, Schema: e.CollationSchema, Name: e.CollationName}
+}
 
 func (e *IsDistinctFromExpr) Pos() int { return e.pos }
 func (*IsDistinctFromExpr) exprNode()  {}

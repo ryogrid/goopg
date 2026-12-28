@@ -1,0 +1,12 @@
+CREATE FUNCTION old() RETURNS int LANGUAGE sql AS 'SELECT 0'; CREATE AGGREGATE olda(int) (sfunc = int4pl, stype = int);
+DROP SCHEMA public CASCADE; SELECT old(); SELECT olda(1);
+CREATE SCHEMA public; SELECT oid > 16000 AS new FROM pg_namespace WHERE nspname = 'public'; SELECT old(); SELECT olda(1);
+CREATE TABLE z (i int PRIMARY KEY CONSTRAINT zc CHECK (i > 0)); CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TYPE zt AS (a int); CREATE DOMAIN zd AS int CHECK (value > 0); CREATE TYPE ze AS ENUM ('a'); CREATE TYPE zr AS RANGE (subtype = int); CREATE SEQUENCE zs; CREATE VIEW zv AS SELECT 1 AS a; CREATE MATERIALIZED VIEW zm AS SELECT 1 AS a; CREATE INDEX zi ON z (i);
+CREATE AGGREGATE za(int) (sfunc = int4pl, stype = int); CREATE OPERATOR ==> (leftarg = int, rightarg = int, function = int4pl); CREATE COLLATION zl FROM "C"; CREATE PROCEDURE zp() LANGUAGE sql AS 'SELECT 1'; CREATE TABLE zq (a int) PARTITION BY RANGE (a); CREATE TABLE zq1 PARTITION OF zq FOR VALUES FROM (1) TO (2); CREATE TABLE zg (i int GENERATED ALWAYS AS IDENTITY, r int REFERENCES z);
+SELECT relname, relnamespace::regnamespace, relnamespace = 'public'::regnamespace FROM pg_class WHERE relname ~ '^z' ORDER BY 1;
+SELECT proname, pronamespace = 'public'::regnamespace FROM pg_proc WHERE proname ~ '^z[a-z]$' ORDER BY 1;
+SELECT typname, typnamespace = 'public'::regnamespace FROM pg_type WHERE typname ~ '^_?z' ORDER BY 1;
+SELECT conname, connamespace = 'public'::regnamespace FROM pg_constraint WHERE conname ~ '^z' ORDER BY 1;
+SELECT oprname, oprnamespace = 'public'::regnamespace FROM pg_operator WHERE oprname = '==>'; SELECT collname, collnamespace = 'public'::regnamespace FROM pg_collation WHERE collname = 'zl';
+INSERT INTO z VALUES (1), (2); SELECT za(i), public.za(i) FROM z; SELECT 1 ==> 2; SELECT zf(), public.zf();
+DROP SCHEMA public CASCADE; CREATE SCHEMA public; SELECT za(1); SELECT 1 ==> 2; SELECT zf(); SELECT * FROM z; CREATE AGGREGATE za(int) (sfunc = int4pl, stype = int); SELECT za(1);

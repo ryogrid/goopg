@@ -28,6 +28,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -1638,6 +1639,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			clientAddr = taddr.IP.String()
 			clientPort = fmt.Sprintf("%d", taddr.Port)
 		}
+		serverAddr, serverPort := "", ""
+		if taddr, ok := raw.LocalAddr().(*net.TCPAddr); ok {
+			serverAddr, serverPort = taddr.IP.String(), strconv.Itoa(taddr.Port)
+		}
 		// RegisterAt (not Register): procNum here is the SAME TxnMgr conn-slot
 		// value used below for WaitEventStart/UpdateState/PIDForProcNum on this
 		// connection's hot path. Register's own PID-hash slot is an independent
@@ -1664,6 +1669,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			ApplicationName: app,
 			ClientAddr:      clientAddr,
 			ClientPort:      clientPort,
+			ServerAddr:      serverAddr,
+			ServerPort:      serverPort,
 			BackendStart:    time.Now().UTC().Format(time.RFC3339Nano),
 			State:           "active",
 			BackendType:     backendType,
@@ -2621,14 +2628,19 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			usage := startStatementUsage(sess)
-			extended.dropPortal("")
-			if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
-				entry.clearQueryCancel()
-				queryCancel()
-				eofWatch.Stop()
-				break
+			var nextCopyIn *copyInState
+			var err error
+			if em := portalError(extended.dropPortal(""), ""); em != nil {
+				failExplicitBlock(connTx)
+				sess.SetPipelining(false)
+				if err = s.writeExtendedMessageError(w, em); err == nil {
+					err = cmp.Or(w.ReadyForQueryAfterError(), errQueryErrorSent)
+				}
+			} else if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				err = errQueryErrorSent
+			} else {
+				nextCopyIn, err = s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			}
-			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			extended.endPortals()
 			eofWatch.Stop()
 			endQuery := func() {
@@ -2783,6 +2795,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgClose:
 			em := s.handleCloseFrame(extended, f.Payload)
 			if em != nil {
+				failExplicitBlock(connTx)
 				if err := s.writeExtendedMessageError(w, em); err != nil {
 					return
 				}

@@ -80,3 +80,9 @@ func TestExtendedPipeline(t *testing.T) {
 func TestExtendedPortal(t *testing.T) {
 	runExtendedScript(t, "extended_portal", nil)
 }
+
+// TestExtendedPortalClose: the end of a portal fails if its foreign scan cannot close
+// the remote cursor.
+func TestExtendedPortalClose(t *testing.T) {
+	runExtendedScript(t, "extended_portal_close", nil)
+}

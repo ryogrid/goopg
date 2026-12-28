@@ -135,86 +135,26 @@ func TestSessionDebugParallelQuery(t *testing.T) {
 	}
 }
 
-// TestParallelGUCsReachExecutorContext closes the seam that nothing covered
-// before: the assignment lines themselves.
-//
-// Today the GUC→behaviour chain is tested as two disjoint halves — SET→reader
-// (above) and context-field→behaviour (elsewhere) — with the
-// `ectx.X = sessionX(sess)` line covered by neither. That gap is exactly how
-// the pre-existing inconsistency survived, where EnableOpportunisticPrune is
-// assigned on the simple-query path but never on the extended one. This test applies the assignment block the way dispatch
-// does and asserts every field lands, so a field added to one path and
-// forgotten on the other fails here.
-func TestParallelGUCsReachExecutorContext(t *testing.T) {
+// TestSessionLimits: what operators read follows the settings of the session.
+func TestSessionLimits(t *testing.T) {
 	sess := misc.NewSessionRegistry(misc.BuildDefaultRegistry())
-	for name, val := range map[string]string{
-		"max_parallel_workers_per_gather": "4",
-		"max_parallel_workers":            "6",
-		"min_parallel_table_scan_size":    "16MB",
-		"parallel_leader_participation":   "off",
-		"debug_parallel_query":            "on",
-	} {
+	limits := func() executor.ExecLimits { return sessionLimits(sess) }
+	set := func(name, val string) {
 		if err := sess.Set(name, val, false); err != nil {
 			t.Fatalf("Set(%s=%s): %v", name, val, err)
 		}
 	}
-
-	apply := func(ectx *executor.Context) {
-		ectx.MaxParallelWorkersPerGather = sessionMaxParallelWorkersPerGather(sess)
-		ectx.MaxParallelWorkers = sessionMaxParallelWorkers(sess)
-		ectx.MinParallelTableScanBlocks = sessionMinParallelTableScanSize(sess)
-		ectx.ParallelLeaderParticipation = sessionParallelLeaderParticipation(sess)
-		ectx.DebugParallelQuery = sessionDebugParallelQuery(sess)
+	set("work_mem", "1MB")
+	if got := limits().WorkMem; got != 1<<20 {
+		t.Errorf("WorkMem = %d", got)
 	}
-
-	ectx := executor.NewContext()
-	apply(ectx)
-
-	if ectx.MaxParallelWorkersPerGather != 4 {
-		t.Errorf("MaxParallelWorkersPerGather = %d, want 4", ectx.MaxParallelWorkersPerGather)
-	}
-	if ectx.MaxParallelWorkers != 6 {
-		t.Errorf("MaxParallelWorkers = %d, want 6", ectx.MaxParallelWorkers)
-	}
-	if ectx.MinParallelTableScanBlocks != 2048 {
-		t.Errorf("MinParallelTableScanBlocks = %d, want 2048 blocks", ectx.MinParallelTableScanBlocks)
-	}
-	if ectx.ParallelLeaderParticipation {
-		t.Error("ParallelLeaderParticipation = true, want false")
-	}
-	if ectx.DebugParallelQuery != "on" {
-		t.Errorf("DebugParallelQuery = %q, want %q", ectx.DebugParallelQuery, "on")
-	}
-}
-
-// TestParallelGUCsSurviveChildContext pins that PL/pgSQL's derived child
-// contexts carry the parallel settings. plpgsql_runtime.go builds a child with
-// `*child = *ctx`, a whole-struct copy, so new fields propagate for free — but
-// that is a property of the copy style, not a guarantee, and a future switch to
-// field-by-field derivation would silently zero these.
-func TestParallelGUCsSurviveChildContext(t *testing.T) {
-	parent := executor.NewContext()
-	parent.MaxParallelWorkersPerGather = 4
-	parent.MaxParallelWorkers = 6
-	parent.MinParallelTableScanBlocks = 2048
-	parent.ParallelLeaderParticipation = true
-	parent.DebugParallelQuery = "on"
-
-	child := executor.NewContext()
-	*child = *parent
-
-	if child.MaxParallelWorkersPerGather != 4 || child.MaxParallelWorkers != 6 ||
-		child.MinParallelTableScanBlocks != 2048 || !child.ParallelLeaderParticipation ||
-		child.DebugParallelQuery != "on" {
-		t.Errorf("parallel settings did not survive child-context derivation: %+v",
-			struct {
-				PerGather int
-				Total     int
-				MinBlocks int64
-				Leader    bool
-				Debug     string
-			}{child.MaxParallelWorkersPerGather, child.MaxParallelWorkers,
-				child.MinParallelTableScanBlocks, child.ParallelLeaderParticipation,
-				child.DebugParallelQuery})
+	set("work_mem", "64kB")
+	set("default_statistics_target", "5")
+	set("max_parallel_workers", "6")
+	set("min_parallel_table_scan_size", "16MB")
+	set("parallel_leader_participation", "off")
+	want := executor.ExecLimits{WorkMem: 64 << 10, StatsTarget: 5, MaxParallelWorkers: 6, MinParallelTableScanBlocks: 2048}
+	if got := limits(); got != want {
+		t.Errorf("limits = %+v, want %+v", got, want)
 	}
 }

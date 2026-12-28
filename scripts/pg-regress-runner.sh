@@ -270,7 +270,7 @@ if [[ "$AUTO_START" -eq 1 ]]; then
     echo "pg-regress-runner: initialising data dir..."
     OWN_DATADIR=1
     rm -rf "${GOOPG_DATADIR}"
-    "${REPO_ROOT}/bin/goopg" init -D "${GOOPG_DATADIR}"
+    "${REPO_ROOT}/bin/goopg" init --locale=C -D "${GOOPG_DATADIR}"
     echo "max_prepared_transactions = 2" >>"${GOOPG_DATADIR}/postgresql.conf" # as pg_regress
 
     echo "pg-regress-runner: starting goopg on :${PORT}..."

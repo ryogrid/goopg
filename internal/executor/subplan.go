@@ -327,7 +327,7 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node) (Op
 	case rescanReOpen:
 		stat.Rescans++
 		if err := h.op.Open(ctx); err != nil {
-			h.close()
+			_ = h.close()
 			return nil, nil, err
 		}
 		h.opOpen = true
@@ -335,11 +335,14 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node) (Op
 		stat.Rescans++
 		if h.opOpen {
 			keepHashTables(h.op, true)
-			_ = h.op.Close()
+			if err := h.op.Close(); err != nil {
+				_ = h.close()
+				return nil, nil, err
+			}
 			h.opOpen = false
 		}
 		if err := h.op.Open(ctx); err != nil {
-			h.close()
+			_ = h.close()
 			return nil, nil, err
 		}
 		h.opOpen = true
@@ -350,11 +353,13 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node) (Op
 		}
 		stat.Rescans++
 		if err := r.Rescan(); err != nil {
-			h.close()
+			_ = h.close()
 			return nil, nil, err
 		}
 	default: // rescanRebuild
-		h.close()
+		if err := h.close(); err != nil {
+			return nil, nil, err
+		}
 		stat.Rebuilds++
 		op, err := buildNode(plan, deformBoundNone, ctx.explainScope)
 		if err != nil {
@@ -374,30 +379,43 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node) (Op
 }
 
 // close tears down the handle's operator (idempotent).
-func (h *subPlanHandle) close() {
+func (h *subPlanHandle) close() error {
+	var err error
 	if h.built && h.op != nil {
 		keepHashTables(h.op, false)
-		_ = h.op.Close()
+		err = h.op.Close()
 	}
-	h.foreign.end()
+	if ferr := h.foreign.end(); err == nil {
+		err = ferr
+	}
 	h.op = nil
 	h.built = false
 	h.opOpen = false
+	return err
 }
 
 // CloseSubPlans closes every SubPlan handle's operator tree and those of the
 // WITH queries, and clears the tables. Called at the statement-dispatch teardown seam (simple and
 // extended protocol paths); Operator.Close never releases heavyweight
 // locks (design bundle ch.04 §10.5), so this is lock-safe at any point
-// after execution. Idempotent and nil-safe.
-func (c *Context) CloseSubPlans() {
-	if c == nil {
-		return
+// after execution. Idempotent and nil-safe. The error is the first of a foreign
+// scan's end, and one of the statement.
+func (c *Context) CloseSubPlans() error {
+	if c == nil || len(c.startedCTEs) == 0 && len(c.SubPlanHandles) == 0 {
+		return nil
 	}
-	c.startedCTEs.close(nil)
+	var first error
+	note := func(err error) {
+		if first == nil && err != nil {
+			first = err
+			c.NoteStatementFailed()
+		}
+	}
+	note(c.startedCTEs.close(nil))
 	c.startedCTEs = nil
 	for _, h := range c.SubPlanHandles {
-		h.close()
+		note(h.close())
 	}
 	c.SubPlanHandles = nil
+	return first
 }

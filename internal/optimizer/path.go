@@ -564,6 +564,9 @@ type Path struct {
 	// `baseRelLayout` re-bases it by name (M0134-0187).
 	IndexOnly        bool
 	IndexOnlyCovered []catalog.Column
+	// IndexOnlyImplied: conditions that the index predicate implies and that read
+	// columns the scan does not have.
+	IndexOnlyImplied map[Expr]bool
 	// IndexOnlyUnread says that nothing reads the column of IndexOnlyCovered.
 	IndexOnlyUnread bool
 

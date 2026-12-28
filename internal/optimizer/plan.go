@@ -531,6 +531,7 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	Implicit      bool // as in the parse tree
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }
@@ -833,6 +834,8 @@ type BinaryOp struct {
 	// the default one.
 	Collation string
 	of        *patternQual // the match with a pattern that this follows from
+	// counted: the histogram of the column is not in the order of the operator.
+	counted bool
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.
@@ -2768,7 +2771,7 @@ func (n *SubqueryScan) Pos() int       { return n.pos }
 // subquery RTE (`Subquery Scan on "*SELECT* n"`, M0146-0093). A Var above the
 // Append deparses at this scan with its alias (ruleutils.c get_variable), not
 // through it into the member's own relations.
-func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil }
+func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil || n.loneMember }
 func (n *SubqueryScan) Output() Schema { return n.schema }
 
 // CTEDMLPrefix runs Body, the plan of a statement, and the data-modifying CTEs

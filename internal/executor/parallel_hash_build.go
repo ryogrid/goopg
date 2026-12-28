@@ -562,7 +562,7 @@ func (o *joinOp) parallelBuildEligible(ctx *Context, buildLeft bool) bool {
 
 	// Rule 4: enough blocks.
 	nBlocks, err := ctx.Pool.NBlocks(ctx.Catalog.RelFileNode(scan.Table))
-	if err != nil || int64(nBlocks) < ctx.MinParallelTableScanBlocks {
+	if err != nil || int64(nBlocks) < ctx.limits().MinParallelTableScanBlocks {
 		return false
 	}
 
@@ -638,7 +638,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	// Determine worker count. At least 2 producers, capped by
 	// MaxParallelWorkers. One goroutine is the consumer (the leader); the
 	// rest are producers.
-	maxProducers := ctx.MaxParallelWorkers
+	maxProducers := ctx.limits().MaxParallelWorkers
 	if maxProducers < 2 {
 		maxProducers = 2
 	}

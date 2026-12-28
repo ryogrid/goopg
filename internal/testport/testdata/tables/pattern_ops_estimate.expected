@@ -1,0 +1,70 @@
+-- The size of an index scan for a pattern with an index that is not in the order of the
+-- statistics: the bounds of the histogram that match are counted.
+CREATE TABLE acc (aid int PRIMARY KEY, abalance int, name text, n2 text COLLATE "C", n3 varchar(20), b bytea);
+CREATE TABLE
+INSERT INTO acc SELECT g, g, 'name'||g, 'name'||g, 'name'||g, ('name'||g)::bytea FROM generate_series(1,20000) g;
+INSERT 0 20000
+CREATE INDEX acc_name ON acc (name text_pattern_ops);
+CREATE INDEX
+CREATE INDEX acc_name2 ON acc (n2);
+CREATE INDEX
+CREATE INDEX acc_name3 ON acc (n3 COLLATE "C");
+CREATE INDEX
+CREATE INDEX acc_b ON acc (b);
+CREATE INDEX
+VACUUM ANALYZE acc;
+VACUUM
+SET enable_bitmapscan = off;
+SET
+EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE name LIKE 'name123%';
+              QUERY PLAN              
+--------------------------------------
+ Seq Scan on acc
+   Filter: (name ~~ 'name123%'::text)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE n2 LIKE 'name123%';
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using acc_name2 on acc
+   Index Cond: ((n2 >= 'name123'::text) AND (n2 < 'name124'::text))
+   Filter: (n2 ~~ 'name123%'::text)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE n3 LIKE 'name123%';
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on acc
+   Filter: ((n3)::text ~~ 'name123%'::text)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE b LIKE 'name123%'::bytea;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Index Scan using acc_b on acc
+   Index Cond: ((b >= '\x6e616d65313233'::bytea) AND (b < '\x6e616d65313234'::bytea))
+   Filter: (b ~~ '\x6e616d6531323325'::bytea)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT abalance FROM acc WHERE name LIKE 'name1234%';
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Index Scan using acc_name on acc
+   Index Cond: ((name ~>=~ 'name1234'::text) AND (name ~<~ 'name1235'::text))
+   Filter: (name ~~ 'name1234%'::text)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT name FROM acc WHERE name LIKE 'name123%';
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Only Scan using acc_name on acc
+   Index Cond: ((name ~>=~ 'name123'::text) AND (name ~<~ 'name124'::text))
+   Filter: (name ~~ 'name123%'::text)
+(3 rows)
+
+SELECT count(*) FROM acc WHERE name LIKE 'name123%';
+ count 
+-------
+   111
+(1 row)
+

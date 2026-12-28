@@ -269,6 +269,7 @@ type searchCtx struct {
 	// planner assumed unconditionally. Consumed by `addIndexOnlyPaths`.
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool
 
 	// volatileScans caches scanIsVolatile.
 	volatileScans map[*RelOptInfo]bool

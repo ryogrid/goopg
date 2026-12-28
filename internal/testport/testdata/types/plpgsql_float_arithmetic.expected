@@ -1,0 +1,509 @@
+-- P18-183: calculations with float4 or float8 and another type of number in PL/pgSQL
+do $$ declare a float8 := 0.3; b int2 := 7; begin raise notice 'float8 0.3 int2 7: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 int2 7: double precision double precision t
+NOTICE:  + 7.3
+NOTICE:  + 7.3
+NOTICE:  - -6.7
+NOTICE:  - 6.7
+NOTICE:  * 2.1
+NOTICE:  * 2.1
+NOTICE:  / 0.04285714285714286
+NOTICE:  / 23.333333333333336
+DO
+do $$ declare a float8 := 0.3; b int := 3; begin raise notice 'float8 0.3 int 3: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 int 3: double precision double precision t
+NOTICE:  + 3.3
+NOTICE:  + 3.3
+NOTICE:  - -2.7
+NOTICE:  - 2.7
+NOTICE:  * 0.8999999999999999
+NOTICE:  * 0.8999999999999999
+NOTICE:  / 0.09999999999999999
+NOTICE:  / 10
+DO
+do $$ declare a float8 := 0.3; b bigint := 9007199254740993; begin raise notice 'float8 0.3 bigint 9007199254740993: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 bigint 9007199254740993: double precision double precision t
+NOTICE:  + 9.007199254740992e+15
+NOTICE:  + 9.007199254740992e+15
+NOTICE:  - -9.007199254740992e+15
+NOTICE:  - 9.007199254740992e+15
+NOTICE:  * 2.7021597764222975e+15
+NOTICE:  * 2.7021597764222975e+15
+NOTICE:  / 3.3306690738754695e-17
+NOTICE:  / 3.0023997515803308e+16
+DO
+do $$ declare a float8 := 0.3; b numeric := 0.1; begin raise notice 'float8 0.3 numeric 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 numeric 0.1: double precision double precision f
+NOTICE:  + 0.4
+NOTICE:  + 0.4
+NOTICE:  - 0.19999999999999998
+NOTICE:  - -0.19999999999999998
+NOTICE:  * 0.03
+NOTICE:  * 0.03
+NOTICE:  / 2.9999999999999996
+NOTICE:  / 0.33333333333333337
+DO
+do $$ declare a float8 := 0.3; b numeric := 1e25; begin raise notice 'float8 0.3 numeric 1e25: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 numeric 1e25: double precision double precision t
+NOTICE:  + 1e+25
+NOTICE:  + 1e+25
+NOTICE:  - -1e+25
+NOTICE:  - 1e+25
+NOTICE:  * 3e+24
+NOTICE:  * 3e+24
+NOTICE:  / 2.9999999999999995e-26
+NOTICE:  / 3.333333333333334e+25
+DO
+do $$ declare a float8 := 0.3; b float4 := 0.1; begin raise notice 'float8 0.3 float4 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 float4 0.1: double precision double precision f
+NOTICE:  + 0.4000000014901161
+NOTICE:  + 0.4000000014901161
+NOTICE:  - 0.19999999850988387
+NOTICE:  - -0.19999999850988387
+NOTICE:  * 0.030000000447034835
+NOTICE:  * 0.030000000447034835
+NOTICE:  / 2.999999955296517
+NOTICE:  / 0.3333333383003871
+DO
+do $$ declare a float8 := 0.3; b float8 := 0.1; begin raise notice 'float8 0.3 float8 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 float8 0.1: double precision double precision f
+NOTICE:  + 0.4
+NOTICE:  + 0.4
+NOTICE:  - 0.19999999999999998
+NOTICE:  - -0.19999999999999998
+NOTICE:  * 0.03
+NOTICE:  * 0.03
+NOTICE:  / 2.9999999999999996
+NOTICE:  / 0.33333333333333337
+DO
+do $$ declare a float8 := 0.3; b float8 := 1e20; begin raise notice 'float8 0.3 float8 1e20: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 float8 1e20: double precision double precision t
+NOTICE:  + 1e+20
+NOTICE:  + 1e+20
+NOTICE:  - -1e+20
+NOTICE:  - 1e+20
+NOTICE:  * 3e+19
+NOTICE:  * 3e+19
+NOTICE:  / 3e-21
+NOTICE:  / 3.333333333333334e+20
+DO
+do $$ declare a float8 := 0.3; b float8 := 'NaN'; begin raise notice 'float8 0.3 float8 ''NaN'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 float8 'NaN': double precision double precision t
+NOTICE:  + NaN
+NOTICE:  + NaN
+NOTICE:  - NaN
+NOTICE:  - NaN
+NOTICE:  * NaN
+NOTICE:  * NaN
+NOTICE:  / NaN
+NOTICE:  / NaN
+DO
+do $$ declare a float8 := 0.3; b float8 := '-0'; begin raise notice 'float8 0.3 float8 ''-0'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 float8 '-0': double precision double precision f
+NOTICE:  + 0.3
+NOTICE:  + 0.3
+NOTICE:  - 0.3
+NOTICE:  - -0.3
+NOTICE:  * -0
+NOTICE:  * -0
+NOTICE:  / division by zero
+NOTICE:  / -0
+DO
+do $$ declare a float8 := 0.3; b float4 := 'Infinity'; begin raise notice 'float8 0.3 float4 ''Infinity'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 0.3 float4 'Infinity': double precision double precision t
+NOTICE:  + Infinity
+NOTICE:  + Infinity
+NOTICE:  - -Infinity
+NOTICE:  - Infinity
+NOTICE:  * Infinity
+NOTICE:  * Infinity
+NOTICE:  / 0
+NOTICE:  / Infinity
+DO
+do $$ declare a float8 := 0.3; b float8; i int; begin b := a + 1.5; raise notice '% % % %', b, a * 2, 1 / 3.0 + a, -a - 1; b := b * 0.1 + 12345678901234567890; raise notice '%', b; for k in 1..5 loop b := b / 3 + k; end loop; raise notice '%', b; i := a * 2 + 1.5; raise notice '%', i; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  1.8 0.6 0.6333333333333333 -1.3
+NOTICE:  1.2345678901234567e+19
+NOTICE:  5.0805262968043496e+16
+NOTICE:  2
+DO
+do $$ declare a float4 := 0.3; b int2 := 7; begin raise notice 'float4 0.3 int2 7: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 int2 7: double precision double precision t
+NOTICE:  + 7.300000011920929
+NOTICE:  + 7.300000011920929
+NOTICE:  - -6.699999988079071
+NOTICE:  - 6.699999988079071
+NOTICE:  * 2.1000000834465027
+NOTICE:  * 2.1000000834465027
+NOTICE:  / 0.04285714456013271
+NOTICE:  / 23.333332406150006
+DO
+do $$ declare a float4 := 0.3; b int := 3; begin raise notice 'float4 0.3 int 3: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 int 3: double precision double precision t
+NOTICE:  + 3.300000011920929
+NOTICE:  + 3.300000011920929
+NOTICE:  - -2.699999988079071
+NOTICE:  - 2.699999988079071
+NOTICE:  * 0.9000000357627869
+NOTICE:  * 0.9000000357627869
+NOTICE:  / 0.10000000397364299
+NOTICE:  / 9.999999602635718
+DO
+do $$ declare a float4 := 0.3; b bigint := 9007199254740993; begin raise notice 'float4 0.3 bigint 9007199254740993: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 bigint 9007199254740993: double precision double precision t
+NOTICE:  + 9.007199254740992e+15
+NOTICE:  + 9.007199254740992e+15
+NOTICE:  - -9.007199254740992e+15
+NOTICE:  - 9.007199254740992e+15
+NOTICE:  * 2.70215988379648e+15
+NOTICE:  * 2.70215988379648e+15
+NOTICE:  / 3.3306692062243676e-17
+NOTICE:  / 3.0023996322756884e+16
+DO
+do $$ declare a float4 := 0.3; b numeric := 0.1; begin raise notice 'float4 0.3 numeric 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 numeric 0.1: double precision double precision f
+NOTICE:  + 0.40000001192092893
+NOTICE:  + 0.40000001192092893
+NOTICE:  - 0.20000001192092895
+NOTICE:  - -0.20000001192092895
+NOTICE:  * 0.030000001192092896
+NOTICE:  * 0.030000001192092896
+NOTICE:  / 3.0000001192092896
+NOTICE:  / 0.33333332008785727
+DO
+do $$ declare a float4 := 0.3; b numeric := 1e25; begin raise notice 'float4 0.3 numeric 1e25: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 numeric 1e25: double precision double precision t
+NOTICE:  + 1e+25
+NOTICE:  + 1e+25
+NOTICE:  - -1e+25
+NOTICE:  - 1e+25
+NOTICE:  * 3.00000011920929e+24
+NOTICE:  * 3.00000011920929e+24
+NOTICE:  / 3.0000001192092895e-26
+NOTICE:  / 3.3333332008785727e+25
+DO
+do $$ declare a float4 := 0.3; b float4 := 0.1; begin raise notice 'float4 0.3 float4 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 float4 0.1: real real f
+NOTICE:  + 0.4
+NOTICE:  + 0.4
+NOTICE:  - 0.20000002
+NOTICE:  - -0.20000002
+NOTICE:  * 0.030000001
+NOTICE:  * 0.030000001
+NOTICE:  / 3
+NOTICE:  / 0.3333333
+DO
+do $$ declare a float4 := 0.3; b float8 := 0.1; begin raise notice 'float4 0.3 float8 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 float8 0.1: double precision double precision f
+NOTICE:  + 0.40000001192092893
+NOTICE:  + 0.40000001192092893
+NOTICE:  - 0.20000001192092895
+NOTICE:  - -0.20000001192092895
+NOTICE:  * 0.030000001192092896
+NOTICE:  * 0.030000001192092896
+NOTICE:  / 3.0000001192092896
+NOTICE:  / 0.33333332008785727
+DO
+do $$ declare a float4 := 0.3; b float8 := 1e20; begin raise notice 'float4 0.3 float8 1e20: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 float8 1e20: double precision double precision t
+NOTICE:  + 1e+20
+NOTICE:  + 1e+20
+NOTICE:  - -1e+20
+NOTICE:  - 1e+20
+NOTICE:  * 3.0000001192092897e+19
+NOTICE:  * 3.0000001192092897e+19
+NOTICE:  / 3.0000001192092894e-21
+NOTICE:  / 3.3333332008785727e+20
+DO
+do $$ declare a float4 := 0.3; b float8 := 'NaN'; begin raise notice 'float4 0.3 float8 ''NaN'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 float8 'NaN': double precision double precision t
+NOTICE:  + NaN
+NOTICE:  + NaN
+NOTICE:  - NaN
+NOTICE:  - NaN
+NOTICE:  * NaN
+NOTICE:  * NaN
+NOTICE:  / NaN
+NOTICE:  / NaN
+DO
+do $$ declare a float4 := 0.3; b float8 := '-0'; begin raise notice 'float4 0.3 float8 ''-0'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 float8 '-0': double precision double precision f
+NOTICE:  + 0.30000001192092896
+NOTICE:  + 0.30000001192092896
+NOTICE:  - 0.30000001192092896
+NOTICE:  - -0.30000001192092896
+NOTICE:  * -0
+NOTICE:  * -0
+NOTICE:  / division by zero
+NOTICE:  / -0
+DO
+do $$ declare a float4 := 0.3; b float4 := 'Infinity'; begin raise notice 'float4 0.3 float4 ''Infinity'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float4 0.3 float4 'Infinity': real real t
+NOTICE:  + Infinity
+NOTICE:  + Infinity
+NOTICE:  - -Infinity
+NOTICE:  - Infinity
+NOTICE:  * Infinity
+NOTICE:  * Infinity
+NOTICE:  / 0
+NOTICE:  / Infinity
+DO
+do $$ declare a float4 := 0.3; b float4; i int; begin b := a + 1.5; raise notice '% % % %', b, a * 2, 1 / 3.0 + a, -a - 1; b := b * 0.1 + 12345678901234567890; raise notice '%', b; for k in 1..5 loop b := b / 3 + k; end loop; raise notice '%', b; i := a * 2 + 1.5; raise notice '%', i; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  1.8 0.6000000238418579 0.6333333452542622 -1.300000011920929
+NOTICE:  1.2345679e+19
+NOTICE:  5.0805267e+16
+NOTICE:  2
+DO
+do $$ declare a float8 := 1e300; b int2 := 7; begin raise notice 'float8 1e300 int2 7: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 int2 7: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * 7e+300
+NOTICE:  * 7e+300
+NOTICE:  / 1.4285714285714286e+299
+NOTICE:  / 6.999999999999999e-300
+DO
+do $$ declare a float8 := 1e300; b int := 3; begin raise notice 'float8 1e300 int 3: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 int 3: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * 3e+300
+NOTICE:  * 3e+300
+NOTICE:  / 3.3333333333333335e+299
+NOTICE:  / 2.9999999999999996e-300
+DO
+do $$ declare a float8 := 1e300; b bigint := 9007199254740993; begin raise notice 'float8 1e300 bigint 9007199254740993: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 bigint 9007199254740993: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * value out of range: overflow
+NOTICE:  * value out of range: overflow
+NOTICE:  / 1.1102230246251566e+284
+NOTICE:  / 9.007199254740992e-285
+DO
+do $$ declare a float8 := 1e300; b numeric := 0.1; begin raise notice 'float8 1e300 numeric 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 numeric 0.1: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * 1e+299
+NOTICE:  * 1e+299
+NOTICE:  / 1e+301
+NOTICE:  / 1e-301
+DO
+do $$ declare a float8 := 1e300; b numeric := 1e25; begin raise notice 'float8 1e300 numeric 1e25: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 numeric 1e25: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * value out of range: overflow
+NOTICE:  * value out of range: overflow
+NOTICE:  / 1e+275
+NOTICE:  / 1.0000000000000001e-275
+DO
+do $$ declare a float8 := 1e300; b float4 := 0.1; begin raise notice 'float8 1e300 float4 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 float4 0.1: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * 1.0000000149011612e+299
+NOTICE:  * 1.0000000149011612e+299
+NOTICE:  / 9.99999985098839e+300
+NOTICE:  / 1.0000000149011612e-301
+DO
+do $$ declare a float8 := 1e300; b float8 := 0.1; begin raise notice 'float8 1e300 float8 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 float8 0.1: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * 1e+299
+NOTICE:  * 1e+299
+NOTICE:  / 1e+301
+NOTICE:  / 1e-301
+DO
+do $$ declare a float8 := 1e300; b float8 := 1e20; begin raise notice 'float8 1e300 float8 1e20: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 float8 1e20: double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * value out of range: overflow
+NOTICE:  * value out of range: overflow
+NOTICE:  / 1e+280
+NOTICE:  / 1e-280
+DO
+do $$ declare a float8 := 1e300; b float8 := 'NaN'; begin raise notice 'float8 1e300 float8 ''NaN'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 float8 'NaN': double precision double precision t
+NOTICE:  + NaN
+NOTICE:  + NaN
+NOTICE:  - NaN
+NOTICE:  - NaN
+NOTICE:  * NaN
+NOTICE:  * NaN
+NOTICE:  / NaN
+NOTICE:  / NaN
+DO
+do $$ declare a float8 := 1e300; b float8 := '-0'; begin raise notice 'float8 1e300 float8 ''-0'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 float8 '-0': double precision double precision f
+NOTICE:  + 1e+300
+NOTICE:  + 1e+300
+NOTICE:  - 1e+300
+NOTICE:  - -1e+300
+NOTICE:  * -0
+NOTICE:  * -0
+NOTICE:  / division by zero
+NOTICE:  / -0
+DO
+do $$ declare a float8 := 1e300; b float4 := 'Infinity'; begin raise notice 'float8 1e300 float4 ''Infinity'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 1e300 float4 'Infinity': double precision double precision t
+NOTICE:  + Infinity
+NOTICE:  + Infinity
+NOTICE:  - -Infinity
+NOTICE:  - Infinity
+NOTICE:  * Infinity
+NOTICE:  * Infinity
+NOTICE:  / 0
+NOTICE:  / Infinity
+DO
+do $$ declare a float8 := 1e300; b float8; i int; begin b := a + 1.5; raise notice '% % % %', b, a * 2, 1 / 3.0 + a, -a - 1; b := b * 0.1 + 12345678901234567890; raise notice '%', b; for k in 1..5 loop b := b / 3 + k; end loop; raise notice '%', b; i := a * 2 + 1.5; raise notice '%', i; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  1e+300 2e+300 1e+300 -1e+300
+NOTICE:  1e+299
+NOTICE:  4.11522633744856e+296
+NOTICE:  integer out of range
+DO
+do $$ declare a float8 := null; b int2 := 7; begin raise notice 'float8 null int2 7: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null int2 7: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b int := 3; begin raise notice 'float8 null int 3: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null int 3: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b bigint := 9007199254740993; begin raise notice 'float8 null bigint 9007199254740993: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null bigint 9007199254740993: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b numeric := 0.1; begin raise notice 'float8 null numeric 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null numeric 0.1: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b numeric := 1e25; begin raise notice 'float8 null numeric 1e25: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null numeric 1e25: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float4 := 0.1; begin raise notice 'float8 null float4 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null float4 0.1: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float8 := 0.1; begin raise notice 'float8 null float8 0.1: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null float8 0.1: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float8 := 1e20; begin raise notice 'float8 null float8 1e20: % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null float8 1e20: double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float8 := 'NaN'; begin raise notice 'float8 null float8 ''NaN'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null float8 'NaN': double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float8 := '-0'; begin raise notice 'float8 null float8 ''-0'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null float8 '-0': double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float4 := 'Infinity'; begin raise notice 'float8 null float4 ''Infinity'': % % %', pg_typeof(a+b), pg_typeof(a-b), a < b; begin raise notice '+ %', a + b; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '+ %', b + a; exception when others then raise notice '+ %', sqlerrm; end; begin raise notice '- %', a - b; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '- %', b - a; exception when others then raise notice '- %', sqlerrm; end; begin raise notice '* %', a * b; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '* %', b * a; exception when others then raise notice '* %', sqlerrm; end; begin raise notice '/ %', a / b; exception when others then raise notice '/ %', sqlerrm; end; begin raise notice '/ %', b / a; exception when others then raise notice '/ %', sqlerrm; end; end $$;
+NOTICE:  float8 null float4 'Infinity': double precision double precision <NULL>
+NOTICE:  + <NULL>
+NOTICE:  + <NULL>
+NOTICE:  - <NULL>
+NOTICE:  - <NULL>
+NOTICE:  * <NULL>
+NOTICE:  * <NULL>
+NOTICE:  / <NULL>
+NOTICE:  / <NULL>
+DO
+do $$ declare a float8 := null; b float8; i int; begin b := a + 1.5; raise notice '% % % %', b, a * 2, 1 / 3.0 + a, -a - 1; b := b * 0.1 + 12345678901234567890; raise notice '%', b; for k in 1..5 loop b := b / 3 + k; end loop; raise notice '%', b; i := a * 2 + 1.5; raise notice '%', i; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  <NULL> <NULL> <NULL> <NULL>
+NOTICE:  <NULL>
+NOTICE:  <NULL>
+NOTICE:  <NULL>
+DO

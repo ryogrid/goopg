@@ -1536,6 +1536,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		ids := executor.DatabaseFrozenIDs(pool, txnMgr, dbOid)
 		return ids.XID, ids.Multi
 	})
+	cat.SetDatabaseLocales(func(rowOid uint32) (catalog.DatabaseLocale, bool) {
+		return executor.ReadDatabaseLocale(pool, txnMgr, rowOid)
+	})
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
 	// COMMITTED — an aborted DELETE's xmax stamp survives physically and
@@ -3809,9 +3812,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		schema := ""
 		if tr.RelNamespace == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if recovered.physical && tr.RelNamespace == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(tr.RelNamespace); name != "" {
+		} else if name := cat.SchemaNameForOID(tr.RelNamespace, nsDBOid); name != "" {
 			// M0110-0003: a user table created in a CREATE SCHEMA namespace
 			// carries that schema's OID in relnamespace (written by
 			// syncTableToCatalogHeap via namespaceOIDForSchema). The schema
@@ -4718,9 +4719,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		schema := ""
 		if ir.nsp == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if ir.nsp == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(ir.nsp); name != "" {
+		} else if name := cat.SchemaNameForOID(ir.nsp, nsDBOid); name != "" {
 			// M0110-0003: reverse-map a user schema's namespace OID (sibling of
 			// the loadUserTablesFromHeap path) so a user-schema index reloads in
 			// its schema.

@@ -256,13 +256,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
 	}
-	ectx.StatsTarget = sessionStatsTarget(sess)
-	ectx.WorkMem = sessionWorkMem(sess)
-	ectx.MaxParallelWorkersPerGather = sessionMaxParallelWorkersPerGather(sess)
-	ectx.MaxParallelWorkers = sessionMaxParallelWorkers(sess)
-	ectx.MinParallelTableScanBlocks = sessionMinParallelTableScanSize(sess)
-	ectx.ParallelLeaderParticipation = sessionParallelLeaderParticipation(sess)
-	ectx.DebugParallelQuery = sessionDebugParallelQuery(sess)
+	ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
 		ectx.GetSetting = func(name string) (string, bool) {
@@ -795,7 +789,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if connTx != nil {
 				var err error
 				if tag, err = closeCursor(connTx, cs.Name); err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 				}
 			}
 			if err := w.WriteCommandComplete(tag); err != nil {
@@ -2996,6 +2990,8 @@ func databaseRows(cat catalog.Catalog, pubSub *catalog.PubSub, dbName string, db
 		return im.PGSequenceRowsForDBOid(dbOid), true
 	case "pg_foreign_server":
 		return im.PGForeignServerRowsForDBOid(dbOid), true
+	case "pg_statistic_ext":
+		return im.PGStatisticExtRowsForDBOid(dbOid), true
 	case "pg_collation":
 		return im.PGCollationRowsForDBOid(dbOid), true
 	case "pg_conversion":
@@ -3244,7 +3240,9 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	}
 	// Before the commit and before the client hears of the end: a subquery can
 	// have a remote cursor open.
-	ctx.CloseSubPlans()
+	if err := ctx.CloseSubPlans(); err != nil {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
 
 	// Emit the statement's queued NOTICE / WARNING messages before
 	// CommandComplete (M0097-0008/0020/0021); executorNoticeFrames is shared

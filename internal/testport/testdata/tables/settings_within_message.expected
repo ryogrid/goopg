@@ -1,0 +1,169 @@
+CREATE TABLE t (a int, b text);
+CREATE TABLE
+INSERT INTO t SELECT g, 'text ' || g FROM generate_series(1, 20000) g;
+INSERT 0 20000
+ANALYZE t;
+ANALYZE
+CREATE FUNCTION batches(q text) RETURNS text LANGUAGE plpgsql AS $$DECLARE l text; r text := ''; BEGIN FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) ' || q LOOP IF l ~ 'Batches|Sort Method' THEN r := r || regexp_replace(regexp_replace(l, '(Memory|Disk).*', ''), 'Buckets.*Batches: ([2-9]|\d\d).*', 'several batches') || '; '; END IF; END LOOP; RETURN r; END$$;
+CREATE FUNCTION
+CREATE FUNCTION small(q text) RETURNS text LANGUAGE plpgsql SET work_mem = '64kB' SET hash_mem_multiplier = 1 AS $$BEGIN RETURN batches(q); END$$;
+CREATE FUNCTION
+CREATE FUNCTION twice(q text) RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN SET LOCAL work_mem = '64kB'; r := batches(q); SET LOCAL work_mem = '64MB'; r := r || batches(q); PERFORM set_config('work_mem', '64kB', true); RETURN r || batches(q); END$$;
+CREATE FUNCTION
+SET max_parallel_workers_per_gather = 0;
+SET
+SELECT batches('SELECT * FROM t ORDER BY b');
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+SELECT small('SELECT * FROM t ORDER BY b');
+               small               
+-----------------------------------
+   Sort Method: external merge  ; 
+(1 row)
+
+SELECT batches('SELECT * FROM t ORDER BY b');
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+SELECT twice('SELECT * FROM t ORDER BY b');
+                                             twice                                              
+------------------------------------------------------------------------------------------------
+   Sort Method: external merge  ;   Sort Method: quicksort  ;   Sort Method: external merge  ; 
+(1 row)
+
+SELECT batches('SELECT * FROM t ORDER BY b');
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+SET work_mem = '64kB' \; SELECT batches('SELECT * FROM t ORDER BY b') \; SET work_mem = '64MB' \; SELECT batches('SELECT * FROM t ORDER BY b') \; RESET work_mem;
+SET
+              batches              
+-----------------------------------
+   Sort Method: external merge  ; 
+(1 row)
+
+SET
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+RESET
+BEGIN \; SET LOCAL work_mem = '64kB' \; SELECT batches('SELECT * FROM t ORDER BY b') \; COMMIT \; SELECT batches('SELECT * FROM t ORDER BY b');
+BEGIN
+SET
+              batches              
+-----------------------------------
+   Sort Method: external merge  ; 
+(1 row)
+
+COMMIT
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+BEGIN \; SAVEPOINT s \; SET LOCAL work_mem = '64kB' \; ROLLBACK TO s \; SELECT batches('SELECT * FROM t ORDER BY b') \; COMMIT;
+BEGIN
+SAVEPOINT
+SET
+ROLLBACK
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+COMMIT
+SELECT set_config('work_mem', '64kB', false) \; SELECT batches('SELECT * FROM t ORDER BY b') \; RESET ALL \; SELECT batches('SELECT * FROM t ORDER BY b');
+ set_config 
+------------
+ 64kB
+(1 row)
+
+              batches              
+-----------------------------------
+   Sort Method: external merge  ; 
+(1 row)
+
+RESET
+           batches            
+------------------------------
+   Sort Method: quicksort  ; 
+(1 row)
+
+SET work_mem = '64kB' \; SET enable_mergejoin = off \; SELECT batches('SELECT * FROM t t1 JOIN t t2 USING (a)') \; RESET ALL;
+SET
+SET
+          batches          
+---------------------------
+         several batches; 
+(1 row)
+
+RESET
+SET default_statistics_target = 5 \; ANALYZE t \; RESET default_statistics_target;
+SET
+ANALYZE
+RESET
+SELECT array_length(histogram_bounds, 1) FROM pg_stats WHERE tablename = 't' AND attname = 'a';
+ array_length 
+--------------
+            6
+(1 row)
+
+SET parallel_setup_cost = 0 \; SET parallel_tuple_cost = 0 \; SET min_parallel_table_scan_size = 0 \; SET max_parallel_workers_per_gather = 2 \; EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT count(*) FROM t \; RESET ALL;
+SET
+SET
+SET
+SET
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
+         Workers Planned: 2
+         Workers Launched: 2
+         ->  Partial Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Seq Scan on t (actual rows=6666.67 loops=3)
+(6 rows)
+
+RESET
+SET max_parallel_workers_per_gather = 2 \; SET parallel_setup_cost = 0 \; SET parallel_tuple_cost = 0 \; SET min_parallel_table_scan_size = 0 \; SET max_parallel_workers = 0 \; EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT count(*) FROM t \; RESET ALL;
+SET
+SET
+SET
+SET
+SET
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
+         Workers Planned: 2
+         Workers Launched: 0
+         ->  Partial Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Seq Scan on t (actual rows=20000.00 loops=1)
+(6 rows)
+
+RESET
+SET parallel_setup_cost = 0 \; SET parallel_tuple_cost = 0 \; SET min_parallel_table_scan_size = 0 \; SET max_parallel_workers_per_gather = 2;
+SET
+SET
+SET
+SET
+COPY (SELECT count(*), count(DISTINCT b), sum(a) FROM t) TO STDOUT;
+20000	20000	200010000
+SET work_mem = '64kB';
+SET
+COPY (SELECT a FROM t ORDER BY b DESC LIMIT 3) TO STDOUT;
+9999
+9998
+9997
+COPY (SELECT count(*) FROM (SELECT a FROM t ORDER BY b DESC OFFSET 0) x) TO STDOUT;
+20000
+COPY (SELECT count(*) FROM t t1 JOIN t t2 USING (a)) TO STDOUT;
+20000

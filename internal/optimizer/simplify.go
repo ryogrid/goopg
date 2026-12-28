@@ -22,6 +22,14 @@ const moneyOID = 790
 type folder struct {
 	cat catalog.Catalog
 	c   *parsefunc.Catalog
+	// literals: fold only raises the errors of the literals (analysisOnly).
+	literals bool
+}
+
+// newFolder simplifies as far as the plan being made with cat needs it.
+func newFolder(cat catalog.Catalog) *folder {
+	st := planStateOf(cat)
+	return &folder{cat: cat, literals: st != nil && st.analysisOnly}
 }
 
 func (f *folder) typer() argTyper {
@@ -57,6 +65,11 @@ func isConstForm(e Expr) (isNull, ok bool) {
 		switch x.Operand.(type) {
 		case *StringConst, *NullConst, *IntegerConst, *NumericConst:
 			return isConstForm(x.Operand)
+		}
+		if x.Compared { // the operator takes the operand as it is
+			if isNull, ok := isConstForm(x.Operand); ok && isNull {
+				return true, true
+			}
 		}
 	}
 	return false, false
@@ -431,9 +444,10 @@ func (f *folder) castProc(t argTyper, x *CastExpr) (*foldProc, uint32) {
 	case parsefunc.PathRelabel:
 		return &foldProc{volatile: 'i', strict: true}, target
 	case parsefunc.PathViaIO:
-		if parsefunc.ImmutableIO(from) && parsefunc.ImmutableIO(target) {
-			return &foldProc{volatile: 'i', strict: true}, target
+		if !parsefunc.ImmutableIO(from) || !parsefunc.ImmutableIO(target) {
+			return &foldProc{volatile: 's', strict: true}, target
 		}
+		return &foldProc{volatile: 'i', strict: true}, target
 	}
 	return nil, 0
 }

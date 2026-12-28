@@ -255,7 +255,10 @@ func limitClauseEstimate(e Expr, isCount bool) int64 {
 
 // limitConstant is the value of a clause that has only constants in it.
 func limitConstant(e Expr) (v int64, isNull, ok bool) {
-	e = FoldConstants(e)
+	e, err := foldValue(e, nil)
+	if err != nil {
+		return 0, false, false // the folding of the plan reports it
+	}
 	if v, ok := constInt(e); ok {
 		return v, false, true
 	}

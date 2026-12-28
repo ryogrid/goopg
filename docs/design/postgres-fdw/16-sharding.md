@@ -349,8 +349,9 @@ goopg sends the same statements, as separate protocol messages in the same order
 
 - sends the first FETCH behind the DECLARE (`client.Conn.SendQueryAhead`). The answer to the DECLARE is read first and its error is the one
   that is reported; the FETCH then fails too, and its error is dropped. When only the DECLARE has been answered, the Append goes on waiting;
-- keeps the CLOSE as the connection's pending request (`pendingClose`). It is read before the next command on the connection, at the latest
-  before RELEASE SAVEPOINT or COMMIT, so its error still fails the transaction. An abort reads it if it is there, and cancels otherwise.
+- keeps the CLOSE as the connection's pending request (`pendingClose`). When the Append has closed all its scans it reads the answers
+  (`ForeignAsyncScanState.Ended`): one round trip for all servers. An error is so one of the statement that failed, not of the next one, and comes before
+  the COMMIT of another server. An abort reads an answer if it is there, and cancels otherwise.
 
 START TRANSACTION (S-23) is sent when an async scan is begun, and is the connection's pending request (`pendingStart`) until all scans of the
 Append, or of the cursor that is declared, are begun (`ForeignAsyncScanState.Begun`). This is one round trip for all servers and not one for
@@ -564,3 +565,30 @@ adds up over the shards.
 - **Conditions on the page** (`pageQual`). A sequential scan evaluates the leading conditions that compare columns of integers, `numeric`, dates,
   timestamps and character strings with constants or each other (also a short IN list, IS NULL) on the bytes in the page, before it decodes the
   row. A value it cannot judge there (out of line, compressed, NaN, a wide `numeric`) leaves the row to the ordinary qual.
+
+## 12. Placement compared with PostgreSQL as coordinator (S-6)
+
+`placement.sql` and `routing.sql` run the same statements on goopg and on PostgreSQL over three shards behind proxies and compare answers and what each shard receives.
+
+| Subject | Result |
+|---|---|
+| Hash of a key: each type with hash support, NaN, infinity, -0, NULL, empty strings, arrays and ranges, collations, domains, composites; up to ten keys; 300 values each, over 7 partitions | the same partition for each row. `oidvector` cannot be stored in a table by goopg |
+| INSERT ... VALUES, INSERT ... SELECT, COPY into partitions with `batch_size` 1, 2, 3, 4 and 70000 (limited by the number of parameters) | the same statements, the same rows in each batch |
+| What turns batches off: RETURNING, row triggers before or after, a view with a check, `batch_size` 1 or none | the same |
+| Errors in the middle: found here, found by the shard, in a savepoint, in a block with EXCEPTION | the same message, the same batches before it, nothing left. For COPY see below |
+| ON CONFLICT: DO NOTHING without a target is sent; with a target, or DO UPDATE, refused | the same |
+| UPDATE of the key: local to shard, shard to local (stays), local to local, shard to shard (stays), no partition, key NULL, with FROM, with RETURNING old and new, with triggers that change or drop the row; MERGE | the same |
+| ATTACH, DETACH, default partitions, partitions of partitions with other orders of columns | the same since DETACH CONCURRENTLY was repaired |
+| Defaults, serial and identity columns, generated columns of the parent and of the partition | those of the partition's definition here, never of the shard's table; the same |
+| Prepared statements, between whose executions a partition or `batch_size` changes | the same |
+
+What differs:
+
+- **COPY into local and foreign partitions, more than one error.** PostgreSQL keeps up to 1000 rows of all partitions before it writes any (`CopyMultiInsertInfo`), goopg writes a local row at once. If a later local
+  row and an earlier row for a shard are both wrong, the errors are found in the other order. Nothing is stored in either case. It goes away with S-19.
+- **The end of an INSERT in a WITH query.** goopg closes it, with its DEALLOCATE, when it has run; PostgreSQL at the end of the whole statement.
+- **Transition tables** of statement triggers are not there (P14-17).
+
+DETACH PARTITION ... CONCURRENTLY is refused in a transaction block and beside a default partition. A partition by LIST or RANGE gets a CHECK constraint that says what its bound said, unless its constraints imply that already
+(`DetachAddConstraintIfNeeded`). The other way round, ATTACH scans no table whose constraints imply the bound, and a new partition does not scan the default partition if the constraints of that one exclude the rows. The proof is
+weak implication (`predtest.go`): a CHECK that is NULL lets a row pass, so `k > 3` does not prove `k IS NOT NULL`.

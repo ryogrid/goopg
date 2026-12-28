@@ -315,13 +315,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// resolved to os.TempDir() instead of <datadir>/base/pgsql_tmp — the
 	// sibling-path divergence class again. DataDir is read-only state here.
 	ectx.DataDir = s.cfg.DataDir
-	ectx.StatsTarget = sessionStatsTarget(sess)
-	ectx.WorkMem = sessionWorkMem(sess)
-	ectx.MaxParallelWorkersPerGather = sessionMaxParallelWorkersPerGather(sess)
-	ectx.MaxParallelWorkers = sessionMaxParallelWorkers(sess)
-	ectx.MinParallelTableScanBlocks = sessionMinParallelTableScanSize(sess)
-	ectx.ParallelLeaderParticipation = sessionParallelLeaderParticipation(sess)
-	ectx.DebugParallelQuery = sessionDebugParallelQuery(sess)
+	ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
 		ectx.GetSetting = func(name string) (string, bool) {
@@ -701,7 +695,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	// Before the commit and before the client hears of the end: a subquery can
 	// have a remote cursor open.
-	ectx.CloseSubPlans()
+	if err := ectx.CloseSubPlans(); err != nil {
+		return nil, newExtendedQueryError(err)
+	}
 	if err := endAfterTriggers(true); err != nil {
 		return nil, newExtendedQueryError(err)
 	}

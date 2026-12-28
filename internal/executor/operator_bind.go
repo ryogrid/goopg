@@ -300,7 +300,7 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope, what string
 		if errors.As(err, &pe) && len(scope.tables) > 0 && pe.Message == `type "`+scope.tables[0].Name+`" does not exist` {
 			return e, nil, nil // the row type of the table that is being made
 		}
-		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42") {
+		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42" && pe.Code != "3F000") {
 			return e, nil, nil // of the value, or goopg cannot plan it
 		}
 		return nil, nil, err
@@ -440,8 +440,8 @@ func checkOperatorsImmutable(ctx *Context, e parser.Expr, name string, cols []ca
 	for _, op := range calls {
 		volatile := op.Volatile != 'i'
 		if rs := ctx.Catalog.Routines(); rs != nil {
-			if r := rs.LookupByOID(op.Proc); r != nil && r.Language == "sql" {
-				volatile = sqlRoutineBodyIsVolatile(r.Body, rs) // it is inlined
+			if r := rs.LookupByOID(op.Proc); r != nil {
+				volatile = routineIsMutable(r, ctx)
 			}
 		}
 		if volatile {
@@ -502,7 +502,9 @@ func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, name string, c
 		if err != nil {
 			return withoutPosition(err)
 		}
-		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols))
+		if pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols)); exprHasNonImmutableFunction(pb.KeyExprs[i], ctx) {
+			return &ExecError{Code: "42P17", Message: "functions in partition key expression must be marked IMMUTABLE"}
+		}
 	}
 	return nil
 }
@@ -607,7 +609,7 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	if err != nil {
 		return withoutPosition(err)
 	}
-	if exprHasNonImmutableFunction(e, ctx.Catalog) {
+	if exprHasNonImmutableFunction(boundToTable(ctx, e, &catalog.Table{Columns: cols}), ctx) {
 		return &ExecError{Code: "42P17", Message: "generation expression is not immutable"}
 	}
 	return nil

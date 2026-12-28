@@ -171,7 +171,7 @@ func (o *ddlOp) storedLabels(im *catalog.InMemory, et *catalog.EnumType, old, ne
 				follow = append(follow, change)
 			}
 		}
-		for _, st := range im.StatisticsObjectsForTable(t.OID) {
+		for _, st := range im.StatisticsObjectsForTable(t.OID, db) {
 			exprs, changed := slices.Clone(st.Exprs), false
 			for i := range exprs {
 				changed = c.text(&exprs[i], exprScope{tables: []*catalog.Table{t}, aliases: []string{""}}) || changed

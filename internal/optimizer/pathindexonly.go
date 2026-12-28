@@ -88,8 +88,10 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 				continue
 			}
 			var clauses []indexPathClause
+			needed := needed
 			if !bare {
 				var ok bool
+				needed = s.neededColumnsForIndex(cat, rel, tbl, idx, conjuncts)
 				clauses, ok = s.indexOnlyLeafClauses(cat, rel, tbl, idx, needed, conjuncts)
 				if !ok {
 					continue
@@ -144,6 +146,62 @@ func (s *searchCtx) neededColumnsOfRel(rel *RelOptInfo, tbl *catalog.Table) []ca
 	if s.neededCols == nil {
 		return nil
 	}
+	return neededColumnsIn(s.neededCols, rel, tbl)
+}
+
+// neededColumnsForIndex is neededColumnsOfRel without the columns that only conditions
+// read which the predicate of idx implies: check_index_only looks at indrestrictinfo.
+func (s *searchCtx) neededColumnsForIndex(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) []catalog.Column {
+	if !idx.HasPredicate || s.neededWithout == nil {
+		return s.neededColumnsOfRel(rel, tbl)
+	}
+	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
+	if len(rest) == len(conjuncts) {
+		return s.neededColumnsOfRel(rel, tbl)
+	}
+	key := func(c Expr) string {
+		var names []string
+		visitColumnRefsByName(c, func(name string) { names = append(names, name) })
+		return conditionKey(c.Pos(), names)
+	}
+	implied := map[string]bool{}
+	for _, c := range conjuncts {
+		implied[key(c)] = true
+	}
+	for _, c := range rest {
+		delete(implied, key(c))
+	}
+	names := s.neededWithout(implied)
+	if names == nil {
+		return s.neededColumnsOfRel(rel, tbl)
+	}
+	needed := neededColumnsIn(names, rel, tbl)
+	if !s.leafIsSemiAntiRHS(rel) {
+		// The rows above the search must not have a column that is left out.
+		if !s.outputColsKnown {
+			return s.neededColumnsOfRel(rel, tbl)
+		}
+		output := neededColumnsIn(s.outputCols, rel, tbl)
+		for _, c := range s.neededColumnsOfRel(rel, tbl) {
+			same := func(o catalog.Column) bool { return o.Name == c.Name }
+			if slices.ContainsFunc(output, same) && !slices.ContainsFunc(needed, same) {
+				return s.neededColumnsOfRel(rel, tbl)
+			}
+		}
+	}
+	return needed
+}
+
+func (s *searchCtx) leafIsSemiAntiRHS(rel *RelOptInfo) bool {
+	for i, r := range s.levelRels(1) {
+		if r == rel {
+			return i < len(s.relInfos) && s.relInfos[i].isSemiAntiSyntheticLeaf
+		}
+	}
+	return false
+}
+
+func neededColumnsIn(names map[string]bool, rel *RelOptInfo, tbl *catalog.Table) []catalog.Column {
 	qual := ""
 	if rel != nil {
 		if id, _, ok := scanLeafFor(rel.baseLeaf); ok && id != nil {
@@ -155,7 +213,7 @@ func (s *searchCtx) neededColumnsOfRel(rel *RelOptInfo, tbl *catalog.Table) []ca
 	}
 	out := make([]catalog.Column, 0, len(tbl.Columns))
 	for _, c := range tbl.Columns {
-		if neededColumnNamedFor(s.neededCols, qual, c.Name) {
+		if neededColumnNamedFor(names, qual, c.Name) {
 			out = append(out, c)
 		}
 	}
@@ -165,7 +223,7 @@ func (s *searchCtx) neededColumnsOfRel(rel *RelOptInfo, tbl *catalog.Table) []ca
 	// The synthetic entry is never covered, so every index-only producer
 	// declines; a column of the table cannot carry a system column's name.
 	for _, sys := range heapSystemColumnNames {
-		if neededColumnNamedFor(s.neededCols, qual, sys) {
+		if neededColumnNamedFor(names, qual, sys) {
 			out = append(out, catalog.Column{Name: sys})
 		}
 	}
@@ -196,7 +254,7 @@ func (s *searchCtx) restrictionPathIsIndexOnly(cat catalog.Catalog, rel *RelOptI
 	if !s.neededColsKnown || indexOnlyHardDisabled(cat) {
 		return false
 	}
-	needed := s.neededColumnsOfRel(rel, tbl)
+	needed := s.neededColumnsForIndex(cat, rel, tbl, idx, conjuncts)
 	if needed == nil {
 		return false
 	}
@@ -317,11 +375,15 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	for _, c := range clauses {
 		if c.local != nil {
 			used[c.local] = true
+			if t := testedByIndex(c.local); t != nil {
+				used[t] = true
+			}
 		}
 	}
 	var residual []Expr
-	for _, conj := range all { // dropPartialIndexImpliedQuals removes the implied ones
-		if !used[conj] && !isPatternQual(conj) {
+	implied := impliedUncovered(cat, tbl, idx, covered, all)
+	for _, conj := range all { // dropPartialIndexImpliedQuals removes the other implied ones
+		if !used[conj] && !isPatternQual(conj) && !implied[conj] {
 			residual = append(residual, conj)
 		}
 	}
@@ -349,6 +411,27 @@ func conjunctsNotImplied(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.I
 		if !predicateImpliedBy(pred, c) {
 			out = append(out, c)
 		}
+	}
+	return out
+}
+
+// impliedUncovered are the conditions that an index-only scan of a partial index leaves
+// out, since they are implied and read a column that it does not have.
+func impliedUncovered(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, covered []catalog.Column, conjuncts []Expr) map[Expr]bool {
+	out := map[Expr]bool{}
+	if !idx.HasPredicate {
+		return out
+	}
+	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
+	for _, c := range conjuncts {
+		if slices.Contains(rest, c) {
+			continue
+		}
+		visitColumnRefsByName(c, func(name string) {
+			if !columnCovered(covered, name) {
+				out[c] = true
+			}
+		})
 	}
 	return out
 }
@@ -570,6 +653,7 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		IndexScanDir:     ForwardScanDirection,
 		IndexOnly:        true,
 		IndexOnlyCovered: covered,
+		IndexOnlyImplied: impliedUncovered(cat, tbl, idx, covered, extractFilterConjuncts(rel.baseLeaf)),
 		IndexOnlyUnread:  len(needed) == 0,
 		// take2 P4-01: this path emits only the covered columns, so it must
 		// carry its own width. Without it the hash geometry was solved for the

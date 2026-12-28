@@ -68,7 +68,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		}
 	case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
 		// All three carry a nested SELECT in expression position.
-		return &ExecError{Code: "42P17", Pos: v.Pos(),
+		return &ExecError{Code: "0A000", Pos: v.Pos(),
 			Message: "cannot use subquery in DEFAULT expression"}
 	case *parser.BinaryOp:
 		if err := validateDefaultExpr(v.Left, pos, ctx); err != nil {
@@ -80,6 +80,12 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 	case *parser.CastExpr:
 		return validateDefaultExpr(v.Operand, pos, ctx)
 	case *parser.CollateExpr:
+		if pos > 0 {
+			pos = v.Pos()
+		}
+		if _, err := collationOID(ctx, pos, v.CollationRef()); err != nil {
+			return err
+		}
 		return validateDefaultExpr(v.Operand, pos, ctx)
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, …]
@@ -113,7 +119,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		// `x IN (subquery)` is a subquery; `x IN (val_list)` recurses into
 		// the operand and each list element.
 		if v.Subquery != nil {
-			return &ExecError{Code: "42P17", Pos: pos,
+			return &ExecError{Code: "0A000", Pos: pos,
 				Message: "cannot use subquery in DEFAULT expression"}
 		}
 		if err := validateDefaultExpr(v.Operand, pos, ctx); err != nil {
@@ -291,8 +297,8 @@ func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, name str
 		}
 		typ := key.Cols[i].Type
 		if name := sliceItem(pb.Collations, i); name != "" {
-			if im.CollationOIDByName(name) == 0 {
-				return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("collation \"%s\" for encoding \"UTF8\" does not exist", name)}
+			if _, err := collationOID(ctx, 0, parser.ObjectName{Schema: sliceItem(pb.CollationSchemas, i), Name: name}); err != nil {
+				return err
 			}
 			if t.typeCollation == 0 {
 				return &ExecError{Code: "42804", Message: "collations are not supported by type " + formatTypeWithTypmod(ctx, t.oid, -1)}
@@ -377,7 +383,7 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		// Check catalog for SRF or non-immutable.
 		var routines []*catalog.Routine
 		if rs := routineRegistry(ctx); rs != nil {
-			routines = rs.LookupByName(v.Name)
+			routines = calledRoutines(ctx, v)
 			// bindPartitionKey refuses the others.
 			if len(routines) > 0 && !slices.ContainsFunc(routines, func(r *catalog.Routine) bool { return !r.ReturnsSet }) {
 				return &ExecError{Code: "0A000", Pos: pos,
@@ -392,7 +398,8 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		// BUILT-IN (`PARTITION BY RANGE ((a + (random()*10)::int))`) was accepted;
 		// funcCallIsNonImmutable falls through to the pg_proc.dat-derived
 		// built-in set when the name is not a user routine. M0134-0170.
-		if funcCallIsNonImmutable(v, ctx.Catalog) {
+		// bindPartitionKey decides between overloaded functions.
+		if len(routines) < 2 && funcCallIsNonImmutable(v, ctx) {
 			return &ExecError{Code: "42P17", Pos: pos,
 				Message: "functions in partition key expression must be marked IMMUTABLE"}
 		}

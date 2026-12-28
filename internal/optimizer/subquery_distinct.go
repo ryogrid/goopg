@@ -51,8 +51,10 @@ func distinctSubqueryOf(rv parser.RangeVar, cat catalog.Catalog) *distinctSubque
 	return x
 }
 
-// resolveTypes plans the subquery to learn the types of its columns, and that it has no
-// error that would be lost with it. It fails for one that reads a WITH query.
+// resolveTypes learns the types of the columns, and that parse analysis has no error that
+// would be lost with the subquery. PostgreSQL removes the join before it plans the
+// subquery: a constant that cannot be computed is no error. It fails for a subquery that
+// reads a WITH query.
 func (x *distinctSubquery) resolveTypes() bool {
 	if x.typed {
 		return true
@@ -60,8 +62,9 @@ func (x *distinctSubquery) resolveTypes() bool {
 	if namesCTE(planStateOf(x.cat), x.body) {
 		return false
 	}
-	plan, err := planSelectWithSettings(x.body, WithoutWrappers(x.cat), DefaultPlannerSettings(), newRtableScope())
-	if err != nil || len(plan.Output()) != len(x.table.Columns) || foldPlanConstants(plan, x.cat) != nil {
+	cat := WithoutWrappers(x.cat)
+	plan, err := planSelectWithSettings(x.body, cat, DefaultPlannerSettings(), newRtableScope())
+	if err != nil || len(plan.Output()) != len(x.table.Columns) || foldPlanConstants(plan, cat) != nil {
 		return false
 	}
 	t := *x.table

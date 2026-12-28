@@ -63,12 +63,12 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	var drop map[Expr]bool
 	if child := p.Children[0]; child.Kind == PathBitmapIndexScan {
 		for _, c := range child.IndexClauses {
-			if c.ri == nil && c.local != nil && !isPatternQual(c.local) {
+			if c.ri == nil && c.local != nil && testedByIndex(c.local) != nil {
 				if drop == nil {
 					drop = map[Expr]bool{}
 				}
 				drop[c.local] = true
-				bitmapQual = append(bitmapQual, c.local)
+				bitmapQual = append(bitmapQual, testedByIndex(c.local))
 				// M0148-0001c3a4 (i): the column quals merged into the
 				// array are index quals too.
 				for _, q := range c.saopColQuals {

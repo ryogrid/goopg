@@ -1,0 +1,51 @@
+-- P18-164: a cidr that becomes an inet loses the /32 of a single address
+select min(network('10.0.0.1'::inet)), max('10.0.0.1'::cidr), network('10.0.0.1')::inet, min(c), max(c), pg_typeof(min(c)) from (values ('10.0.0.1'::cidr), ('9.0.0.0/8')) v(c);
+   min    |   max    | network  |    min    |   max    | pg_typeof 
+----------+----------+----------+-----------+----------+-----------
+ 10.0.0.1 | 10.0.0.1 | 10.0.0.1 | 9.0.0.0/8 | 10.0.0.1 | inet
+(1 row)
+
+select c::inet, coalesce(c, '1.2.3.4'::inet), greatest(c, '1.2.3.4'::inet), case when true then c else '1.2.3.4'::inet end, c || 'x', host(c), array[c, '1.2.3.4'::inet], (array[c]::inet[])[1], text(c), c::text, c::inet::text, set_masklen(c, 32), set_masklen(c::inet, 32), max(c) over (), inet_larger from (values ('10.0.0.1'::cidr)) v(c), lateral (select network_larger(c, '1.2.3.4') inet_larger) x;
+    c     | coalesce | greatest |   case   |   ?column?   |   host   |       array        |  array   |    text     |      c      |      c      | set_masklen | set_masklen |   max    | inet_larger 
+----------+----------+----------+----------+--------------+----------+--------------------+----------+-------------+-------------+-------------+-------------+-------------+----------+-------------
+ 10.0.0.1 | 10.0.0.1 | 10.0.0.1 | 10.0.0.1 | 10.0.0.1/32x | 10.0.0.1 | {10.0.0.1,1.2.3.4} | 10.0.0.1 | 10.0.0.1/32 | 10.0.0.1/32 | 10.0.0.1/32 | 10.0.0.1/32 | 10.0.0.1    | 10.0.0.1 | 10.0.0.1
+(1 row)
+
+select c from (values ('10.0.0.1'::cidr)) v(c) union all select '1.2.3.4'::inet; create table ci(c cidr, i inet); insert into ci values ('10.0.0.1', '10.0.0.1'); insert into ci select i, c from ci; select *, min(c) over (order by i), nullif(c, i), first_value(c) over (), string_agg(c::text, ','), array_agg(c), array_agg(i) from ci group by c, i; select min(c), max(c), min(i) from ci; update ci set i = c; select * from ci; select json_agg(ci), to_json(min(c)), jsonb_build_object('a', min(c)) from ci; select min(c)::text, 'x' || min(c), (select max(c) from ci) from ci;
+    c     
+----------
+ 10.0.0.1
+ 1.2.3.4
+(2 rows)
+
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+      c      |    i     |   min    | nullif | first_value |       string_agg        |         array_agg         |      array_agg      
+-------------+----------+----------+--------+-------------+-------------------------+---------------------------+---------------------
+ 10.0.0.1/32 | 10.0.0.1 | 10.0.0.1 |        | 10.0.0.1/32 | 10.0.0.1/32,10.0.0.1/32 | {10.0.0.1/32,10.0.0.1/32} | {10.0.0.1,10.0.0.1}
+(1 row)
+
+   min    |   max    |   min    
+----------+----------+----------
+ 10.0.0.1 | 10.0.0.1 | 10.0.0.1
+(1 row)
+
+UPDATE 2
+      c      |    i     
+-------------+----------
+ 10.0.0.1/32 | 10.0.0.1
+ 10.0.0.1/32 | 10.0.0.1
+(2 rows)
+
+               json_agg                |  to_json   | jsonb_build_object 
+---------------------------------------+------------+--------------------
+ [{"c":"10.0.0.1/32","i":"10.0.0.1"}, +| "10.0.0.1" | {"a": "10.0.0.1"}
+  {"c":"10.0.0.1/32","i":"10.0.0.1"}]  |            | 
+(1 row)
+
+     min     |   ?column?   |   max    
+-------------+--------------+----------
+ 10.0.0.1/32 | x10.0.0.1/32 | 10.0.0.1
+(1 row)
+

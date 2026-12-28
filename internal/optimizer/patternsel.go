@@ -108,7 +108,7 @@ func (p *patternOperand) selectivity(child Node) (sel float64, hasStats bool) {
 	if !isCol {
 		if exact {
 			sel = defaultEqSelectivity
-		} else if sel = rest; prefix != "" {
+		} else if sel = rest; prefix != "" || p.prefix {
 			sel *= defaultMatchSelectivity
 		}
 		return p.negated(max(min(sel, 0.9999), 0.0001), 0), false
@@ -141,7 +141,7 @@ func (p *patternOperand) selectivity(child Node) (sel float64, hasStats bool) {
 		selec = float64(n) / float64(size-2)
 	}
 	if size < 100 {
-		if prefix != "" { // prefix_selectivity
+		if prefix != "" || p.prefix { // prefix_selectivity
 			prefixsel := defaultMatchSelectivity
 			if size >= 2 {
 				ineq := func(op parser.OpCode, value string) float64 {
@@ -188,6 +188,8 @@ func (p *patternOperand) negated(sel, nullfrac float64) float64 {
 // matcher tests a value of the statistics.
 func (p *patternOperand) matcher(isBytea bool) func(string) bool {
 	switch {
+	case p.prefix:
+		return func(s string) bool { return strings.HasPrefix(s, p.pattern) }
 	case p.regex:
 		re := p.compiled(p.pattern, p.collation)
 		return func(s string) bool {
@@ -223,6 +225,96 @@ func patternClauseSelectivity(op parser.OpCode, left, right Expr, collation stri
 		return selectivityEstimate{value: 1 - defaultMatchSelectivity}
 	}
 	return selectivityEstimate{value: defaultMatchSelectivity}
+}
+
+// byteComparison is an operator like ~<~ as the comparison that estimates it, and any
+// other condition itself.
+func byteComparison(e Expr) Expr {
+	fc, ok := e.(*FuncCall)
+	if !ok {
+		return e
+	}
+	op, ok := patternOperator(fc)
+	if !ok {
+		return e
+	}
+	return &BinaryOp{pos: fc.pos, Op: op, Left: withoutRelabel(fc.Args[0]), Right: withoutRelabel(fc.Args[1]), counted: true}
+}
+
+// textCallSelectivity is the estimate of ^@, starts_with, and ~<~ and the like.
+func textCallSelectivity(fc *FuncCall, child Node) (est selectivityEstimate, ok bool) {
+	if c := byteComparison(fc); c != fc {
+		return clauseSelectivityWithSource(c, child), true
+	}
+	p, isPrefix, ok := prefixOperandOf(fc)
+	if !isPrefix {
+		return est, false
+	}
+	if !ok {
+		return selectivityEstimate{value: defaultMatchSelectivity}, true
+	}
+	sel, hasStats := p.selectivity(child)
+	return selectivityEstimate{value: sel, reliable: hasStats}, true
+}
+
+// checkRegexes reports a regular expression in the conditions of a plan that is not
+// valid, whether or not a row will be compared with it: PostgreSQL estimates them.
+func checkRegexes(root Node) (err error) {
+	var cond func(e Expr)
+	check := func(op parser.OpCode, right Expr, collation string) {
+		m, ok := patternMatchOf(op)
+		if !ok || !m.regex || err != nil || collation == IndeterminateCollation {
+			return
+		}
+		if lit := literalOperand(right); lit != nil {
+			right = lit
+		}
+		if pattern, ok := PatternConst(right); ok {
+			if _, bad := m.compile(pattern, collation); regex.IsRegexError(bad) {
+				err = &PlanError{Code: "2201B", Message: "invalid regular expression: " + bad.Error()}
+			}
+		}
+	}
+	cond = func(e Expr) {
+		switch x := e.(type) {
+		case *UnaryOp:
+			if x.Op == parser.OpNot {
+				cond(x.Operand)
+			}
+		case *BinaryOp:
+			if x.Op == parser.OpAnd || x.Op == parser.OpOr {
+				cond(x.Left)
+				cond(x.Right)
+				return
+			}
+			check(x.Op, x.Right, x.Collation)
+		case *InExpr:
+			for _, el := range x.List {
+				check(x.AnyOp, el, x.Collation)
+			}
+		}
+	}
+	seen := map[Node]bool{}
+	var walk func(n Node)
+	walk = func(n Node) {
+		if n == nil || seen[n] {
+			return
+		}
+		seen[n] = true
+		switch x := n.(type) {
+		case *Filter:
+			cond(x.Predicate)
+		case *Join:
+			cond(x.Predicate)
+		case *NestedLoopIndexJoin:
+			cond(x.Predicate)
+		}
+		for _, c := range append(PlanChildren(n), NodeSubplans(n)...) {
+			walk(c)
+		}
+	}
+	walk(root)
+	return err
 }
 
 // PatternConst is the text of a constant pattern, with the backslash as its

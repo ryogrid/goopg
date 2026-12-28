@@ -812,6 +812,10 @@ type RangeVar struct {
 	// query in it. The planner sets it.
 	ViewBody *SelectStmt `dump:"omitempty"`
 
+	// BelowJoin says that the statement has the item below a JOIN that the planner took
+	// away (see JoinExpr.Written).
+	BelowJoin bool `dump:"omitempty"`
+
 	groupedJoin bool `dump:"omitempty"`
 }
 
@@ -901,6 +905,16 @@ func (d ColumnDefinition) Pos() int          { return d.pos }
 // CollationPos is the position of COLLATE.
 func (d ColumnDef) CollationPos() int { return d.collatePos }
 
+// CollationRef is the name after COLLATE as it was written, at the position of COLLATE.
+func (d ColumnDef) CollationRef() ObjectName {
+	return ObjectName{pos: d.collatePos, Schema: d.CollationSchema, Name: d.Collation}
+}
+
+func (d *ColumnDef) setCollation(q qname) {
+	n := objectNameFromQn(q)
+	d.Collation, d.CollationSchema, d.collatePos = n.Name, n.Schema, n.pos
+}
+
 func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
@@ -943,6 +957,11 @@ type JoinExpr struct {
 }
 
 func (j JoinExpr) Pos() int { return j.pos }
+
+// Written says that the statement has the JOIN: the planner makes some out of commas.
+// An unqualified name does not mean a system column of a relation below a JOIN, whose
+// namespace entry has none (transformFromClauseItem).
+func (j JoinExpr) Written() bool { return j.pos > 0 }
 
 // Reduce gives the join another type because conditions above it make the two
 // equal. The columns that USING merges stay those of WrittenType.
@@ -1686,9 +1705,9 @@ type ColumnDef struct {
 	// (last-component, unquoted) collation name — e.g. "C", "POSIX", "ucs_basic".
 	// Threaded onto catalog.Column.Collation so the synthesized pg_attribute
 	// row reports the chosen attcollation and pg_dump re-emits the COLLATE
-	// clause. goopg does not actually collate; this is recorded purely for
-	// pg_dump round-trip fidelity. DU-002 slice 188.
-	Collation string
+	// clause. DU-002 slice 188.
+	Collation       string
+	CollationSchema string `dump:"omitempty"`
 	// FDWOptions holds the raw `name value` pairs from a per-column
 	// `OPTIONS ( name 'value', … )` clause on a CREATE FOREIGN TABLE column
 	// (`c1 int OPTIONS (column_name 'col1')`). Threaded onto
@@ -1981,6 +2000,8 @@ type PartitionByClause struct {
 	KeyExprs   []Expr   // expression-based partition keys; nil for plain column keys (M0097-0023)
 	OpClasses  []string // operator class per key col (empty string = default); M0097-0027
 	Collations []string // per-key collation name ("" = default, i.e. not shown); M0097-0023
+	// CollationSchemas has the schemas of the names that were written with one.
+	CollationSchemas []string `dump:"omitempty"`
 }
 
 // PartitionOfClause describes a PARTITION OF parent FOR VALUES … clause.
@@ -2132,7 +2153,8 @@ type IndexColOrder struct {
 	// the column uses its type's default collation. Mirrors pg_index.indcollation
 	// so pg_get_indexdef can re-emit a non-default COLLATE clause after the
 	// column and before the opclass (ruleutils.c, generate_collation_name).
-	Collation string
+	Collation       string
+	CollationSchema string `dump:"omitempty"`
 }
 
 func (s *CreateIndexStmt) Pos() int  { return s.pos }
@@ -4149,6 +4171,7 @@ type AlterTableAction struct {
 	// detach semantics can branch on it. The executor currently performs a
 	// synchronous detach regardless. M0118-0008.
 	DetachConcurrently bool
+	DetachFinalize     bool // DETACH PARTITION child FINALIZE
 
 	// RuleName is the target rule name for AlterTableEnableDisableRule
 	// (`{ENABLE|DISABLE} [REPLICA|ALWAYS] RULE name`). DU-002 slice 325.
@@ -4554,9 +4577,10 @@ func (s *DropProcedureStmt) stmtNode() {}
 // TypeField describes one field in a composite type definition.
 // M0097-composite.
 type TypeField struct {
-	Name      string // lower-case field name
-	ColType   string // column type string (e.g. "bigint", "text")
-	Collation string // per-field COLLATE name (e.g. "C"); empty = type default
+	Name            string // lower-case field name
+	ColType         string // column type string (e.g. "bigint", "text")
+	Collation       string // per-field COLLATE name (e.g. "C"); empty = type default
+	CollationSchema string `dump:"omitempty"`
 }
 
 // CreateTypeStmt — CREATE TYPE name AS ENUM (val1, val2, …) or
@@ -4589,7 +4613,8 @@ type CreateTypeStmt struct {
 	// RangeCollationName is the explicit `collation` value's bare name (schema
 	// qualification dropped). Empty means "use the subtype's own default
 	// collation" (or InvalidOid for a non-collatable subtype).
-	RangeCollationName string
+	RangeCollationName   string
+	RangeCollationSchema string `dump:"omitempty"`
 	RangeSubtypeDiff   ObjectName
 	RangeCanonical     ObjectName
 	RangeUnknownOption string // the first that CREATE TYPE does not have
@@ -4678,16 +4703,23 @@ type AlterTypeStmt struct {
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.
 // DU-002 slice 260 (multi-subcommand ALTER TYPE).
 type AlterTypeAttrCmd struct {
-	typePos   int
-	Kind      string // "add" | "drop" | "alter"
-	Name      string // target attribute name (lowercased)
-	Type      string // ADD/ALTER: the (space-joined) new type string
-	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
-	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
+	typePos         int
+	Kind            string // "add" | "drop" | "alter"
+	Name            string // target attribute name (lowercased)
+	Type            string // ADD/ALTER: the (space-joined) new type string
+	Collation       string // ADD/ALTER: optional COLLATE name (empty when none)
+	CollationSchema string `dump:"omitempty"`
+	collatePos      int
+	IfExists        bool // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
 }
 
 // TypePos is the position of the type.
 func (c AlterTypeAttrCmd) TypePos() int { return c.typePos }
+
+// CollationRef is the name after COLLATE as it was written, at the position of COLLATE.
+func (c AlterTypeAttrCmd) CollationRef() ObjectName {
+	return ObjectName{pos: c.collatePos, Schema: c.CollationSchema, Name: c.Collation}
+}
 
 func (s *AlterTypeStmt) Pos() int  { return s.pos }
 func (s *AlterTypeStmt) stmtNode() {}

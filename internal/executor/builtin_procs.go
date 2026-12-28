@@ -36,10 +36,10 @@ var builtinProcs = map[uint32]builtinProc{
 	2161: {fn: comparePattern(func(c int) bool { return c <= 0 })},
 	2163: {fn: comparePattern(func(c int) bool { return c >= 0 })},
 	2164: {fn: comparePattern(func(c int) bool { return c > 0 })},
-	2174: {fn: comparePattern(func(c int) bool { return c < 0 })}, // bpchar_pattern_lt
-	2175: {fn: comparePattern(func(c int) bool { return c <= 0 })},
-	2177: {fn: comparePattern(func(c int) bool { return c >= 0 })},
-	2178: {fn: comparePattern(func(c int) bool { return c > 0 })},
+	2174: {fn: withoutPadding(comparePattern(func(c int) bool { return c < 0 }))}, // bpchar_pattern_lt
+	2175: {fn: withoutPadding(comparePattern(func(c int) bool { return c <= 0 }))},
+	2177: {fn: withoutPadding(comparePattern(func(c int) bool { return c >= 0 }))},
+	2178: {fn: withoutPadding(comparePattern(func(c int) bool { return c > 0 }))},
 	3696: {fn: func(args []Datum) (Datum, error) { // starts_with
 		return NewBoolDatum(strings.HasPrefix(args[0].StringValue(), args[1].StringValue())), nil
 	}},
@@ -64,7 +64,9 @@ var builtinProcs = map[uint32]builtinProc{
 
 func init() {
 	registerPointMath()
-	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs, rangeProcs, enumProcs} {
+	registerGeoSearch()
+	registerFunctionProcs()
+	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs, rangeProcs, floatStateProcs, functionProcs, enumProcs} {
 		for oid, p := range m {
 			builtinProcs[oid] = p
 		}
@@ -101,6 +103,17 @@ func callBuiltinProc(p builtinProc, x *optimizer.FuncCall, slot SlotView, ctx *C
 func comparePattern(f func(c int) bool) func([]Datum) (Datum, error) {
 	return func(args []Datum) (Datum, error) {
 		return NewBoolDatum(f(strings.Compare(args[0].StringValue(), args[1].StringValue()))), nil
+	}
+}
+
+// withoutPadding is fn for the arguments without the blanks at their ends.
+func withoutPadding(fn func([]Datum) (Datum, error)) func([]Datum) (Datum, error) {
+	return func(args []Datum) (Datum, error) {
+		trimmed := make([]Datum, len(args))
+		for i, a := range args {
+			trimmed[i] = NewStringDatum(strings.TrimRight(a.StringValue(), " "))
+		}
+		return fn(trimmed)
 	}
 }
 

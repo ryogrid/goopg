@@ -163,7 +163,8 @@ func New(name string, opts Options) (*Cluster, error) {
 		startupWait:  startup,
 		shutdownWait: shutdown,
 		logPath:      filepath.Join(dataDir, "cluster.log"),
-		initArgs:     opts.InitArgs,
+		// The locale of the environment must not decide the result of a test.
+		initArgs:     append([]string{"--locale=C"}, opts.InitArgs...),
 		syncInit:     opts.SyncInit,
 		syncRuntime:  opts.SyncRuntime,
 	}, nil

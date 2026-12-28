@@ -29,6 +29,8 @@ func mixedOperandType(l, r string) string {
 	switch {
 	case l == "timestamptz" && (r == "timestamp" || r == "date"), r == "timestamptz" && (l == "timestamp" || l == "date"):
 		return "timestamptz"
+	case l == "time" && r == "timetz", l == "timetz" && r == "time": // no operator takes both
+		return "timetz"
 	case (l == "float4" || r == "float4") && number(l) && number(r):
 		return "float8"
 	case l == "float8" && number(r), r == "float8" && number(l):
@@ -122,7 +124,7 @@ func asOperandType(e Expr, from, to string) Expr {
 	}
 	// An integer or numeric is cast by oper(): no operator takes it with a float8.
 	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from,
-		Compared: to != "float8" && to != "bpchar" && to != "varchar" || from == "float4"}
+		Compared: to != "float8" && to != "bpchar" && to != "varchar" && to != "timetz" || from == "float4"}
 }
 
 // coerceMixedOperands casts the operands of a comparison, or of a calculation
@@ -163,6 +165,19 @@ func coerceArithmeticOperands(op parser.OpCode, l, r Expr) (Expr, Expr) {
 		}
 	}
 	return l, r
+}
+
+// FloatOperands returns the operands of a calculation of a floating-point number and
+// another type of number with the casts of coerceArithmeticOperands. ok is false for others.
+func FloatOperands(op parser.OpCode, l, r Expr) (_, _ Expr, ok bool) {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
+		if mixedOperandType(scalarTypeName(l), scalarTypeName(r)) == "float8" {
+			l, r = coerceArithmeticOperands(op, l, r)
+			return l, r, true
+		}
+	}
+	return l, r, false
 }
 
 // subtractedAs is the type of timestamp_mi or timestamptz_mi for operands of two of

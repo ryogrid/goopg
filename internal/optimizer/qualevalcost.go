@@ -286,10 +286,13 @@ func allConstExprs(es []Expr) bool {
 func indexClausesEvalOps(clauses []indexPathClause) float64 {
 	var ops float64
 	for _, c := range clauses {
-		if isPatternQual(c.local) {
-			continue // the match is tested too
+		tested := c.local
+		if tested != nil {
+			if tested = testedByIndex(tested); tested == nil {
+				continue // the match is tested too
+			}
 		}
-		_, p := qualEvalOps(c.local)
+		_, p := qualEvalOps(tested)
 		ops += p
 		// M0148-0001c3a4 (i): the column quals merged into an array are
 		// index quals too, not qpquals.

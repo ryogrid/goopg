@@ -1365,10 +1365,10 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 // statExtRegistryRecovery is the catalog-side surface the pg_statistic_ext
 // reload needs. *catalog.InMemory satisfies it.
 type statExtRegistryRecovery interface {
-	RegisterStatisticsDuringRecovery(schema, name string, oid, tableOID, ownerOID uint32, kinds, columns, exprs []string, hasExpr bool)
-	SetStatisticsTarget(name string, target *int) bool
-	LookupTableByOIDAllDBs(oid uint32) (*catalog.Table, uint32, bool)
-	SchemaNameForOID(oid uint32) string
+	RegisterStatisticsDuringRecovery(schema, name string, oid, tableOID, ownerOID uint32, kinds, columns, exprs []string, hasExpr bool, dbOid ...uint32)
+	SetStatisticsTarget(name string, target *int, dbOid ...uint32) bool
+	LookupTableByOID(oid uint32, dbOid ...uint32) (*catalog.Table, bool)
+	SchemaNameForOID(oid uint32, dbOid ...uint32) string
 }
 
 // statCharToKind is the reload inverse of executor.statKindToChar: PG's
@@ -1462,13 +1462,13 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 		if r.oid == 0 || r.name == "" {
 			continue
 		}
-		schema := reg.SchemaNameForOID(r.nsOID)
+		schema := reg.SchemaNameForOID(r.nsOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
 		// stxkeys attnums → simple-column names, via the owning table.
 		var columns []string
-		if tbl, _, ok := reg.LookupTableByOIDAllDBs(r.relid); ok && tbl != nil {
+		if tbl, ok := reg.LookupTableByOID(r.relid, heapDBOid); ok && tbl != nil {
 			for _, an := range r.attnums {
 				for i := range tbl.Columns {
 					if tbl.Columns[i].Ordinal+1 == int(an) {
@@ -1492,9 +1492,9 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 			}
 		}
 		hasExpr := len(r.exprs) > 0 || r.stored != ""
-		reg.RegisterStatisticsDuringRecovery(schema, r.name, r.oid, r.relid, r.owner, kinds, columns, r.exprs, hasExpr)
+		reg.RegisterStatisticsDuringRecovery(schema, r.name, r.oid, r.relid, r.owner, kinds, columns, r.exprs, hasExpr, heapDBOid)
 		if r.stored != "" {
-			for _, st := range cat.StatisticsObjectsForTable(r.relid) {
+			for _, st := range cat.StatisticsObjectsForTable(r.relid, heapDBOid) {
 				if st.OID == r.oid {
 					st.StoredExprs = r.stored
 				}
@@ -1502,7 +1502,7 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 		}
 		if r.target != nil {
 			qName := schema + "." + r.name
-			reg.SetStatisticsTarget(qName, r.target)
+			reg.SetStatisticsTarget(qName, r.target, heapDBOid)
 		}
 	}
 	return nil
@@ -2127,7 +2127,7 @@ func reloadUserRoutinesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 			}
 			// The JSON has the name the schema had when it was written, which
 			// for a row of noteTempLeftover is a wrong one.
-			if name := cat.SchemaNameForOID(uint32(decoded[2].Int)); name != "" && !catalog.IsTempSchemaName(r.Schema) {
+			if name := cat.SchemaNameForOID(uint32(decoded[2].Int), heapDBOid); name != "" && !catalog.IsTempSchemaName(r.Schema) {
 				r.Schema = name
 			}
 			r.Probin = decoded[26].StringValue()
@@ -3044,7 +3044,7 @@ func scanRowTypes(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, d
 	types := map[uint32]catalog.StoredRowType{}
 	for _, row := range rows {
 		d := row.(executor.Row)
-		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int)),
+		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int), dbOid),
 			Type: catalog.Type{Name: d[1].StringValue(), RowTypeOID: uint32(d[0].Int)}}
 		types[t.Type.RowTypeOID] = t
 		t.Type.IsArray = true
@@ -3440,7 +3440,7 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	}
 	for _, raw := range rows {
 		or := raw.(opRow)
-		schema := cat.SchemaNameForOID(or.op.NamespaceOID)
+		schema := cat.SchemaNameForOID(or.op.NamespaceOID, heapDBOid)
 		if schema == "" && or.op.NamespaceOID >= catalog.FirstUserOID {
 			cat.NoteTempLeftover(catalog.TempLeftover{Class: 2617, OID: or.op.OID, Kind: "operator", Name: or.op.Name + "(" +
 				cmp.Or(or.op.LeftType, "NONE") + "," + cmp.Or(or.op.RightType, "NONE") + ")", Owner: or.op.OwnerOrDefault(), DBOid: catalog.NamespaceDBOid(heapDBOid)})
@@ -3548,7 +3548,7 @@ func reloadUserCollationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 	}
 	for _, raw := range rows {
 		cr := raw.(collRow)
-		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID)
+		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -3614,7 +3614,7 @@ func reloadUserConversionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, 
 				}
 			}
 		}
-		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID)
+		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -3685,7 +3685,7 @@ func reloadOpFamiliesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog 
 	}
 	for _, raw := range rows {
 		fam := raw.(catalog.UserOperatorFamily)
-		schema := cat.SchemaNameForOID(fam.NamespaceOID)
+		schema := cat.SchemaNameForOID(fam.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -3725,7 +3725,7 @@ func reloadOpClassesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	}
 	for _, raw := range rows {
 		oc := raw.(catalog.UserOperatorClass)
-		schema := cat.SchemaNameForOID(oc.NamespaceOID)
+		schema := cat.SchemaNameForOID(oc.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -4207,7 +4207,7 @@ func reloadUserPublicationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory,
 	}
 	for _, raw := range pnRows {
 		pn := raw.(pnMember)
-		if name := cat.SchemaNameForOID(pn.nsp); name != "" {
+		if name := cat.SchemaNameForOID(pn.nsp, heapDBOid); name != "" {
 			schemasByPub[pn.pub] = append(schemasByPub[pn.pub], name)
 			note(schemaOIDs, pn.pub, name, pn.oid)
 		}

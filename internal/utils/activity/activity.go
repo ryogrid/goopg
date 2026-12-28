@@ -158,6 +158,8 @@ type Backend struct {
 	ApplicationName string
 	ClientAddr      string
 	ClientPort      string
+	ServerAddr      string // "" for a Unix socket
+	ServerPort      string
 	BackendStart    string
 	XactStart       string
 	QueryStart      string

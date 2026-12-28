@@ -404,11 +404,6 @@ type Context struct {
 	// the several NewContext() sites that never populate these (COPY, DDL)
 	// then simply behave serially rather than reading a sentinel.
 
-	// MaxParallelWorkersPerGather is the effective
-	// `max_parallel_workers_per_gather`. Zero — whether set by the user or
-	// left unpopulated — means no Gather fan-out.
-	MaxParallelWorkersPerGather int
-
 	// MaxParallelWorkers is the effective cluster-wide `max_parallel_workers`
 	// cap. It bounds workers launched across all concurrent Gathers, which is
 	// what makes EXPLAIN's `Workers Launched:` differ from `Workers Planned:`.
@@ -432,11 +427,6 @@ type Context struct {
 	// Gather exists, and a Gather is only built by the wire path, which
 	// populates this.
 	ParallelLeaderParticipation bool
-
-	// DebugParallelQuery is the effective `debug_parallel_query`
-	// ("off" / "on" / "regress") — upstream's lever for forcing parallel
-	// plans in testing. Empty is equivalent to "off".
-	DebugParallelQuery string
 
 	// SharedHashBuilds carries hash-join build tables that a Gather built ONCE
 	// in the leader and published before fanning out (P8, chapter 07). A
@@ -599,6 +589,15 @@ type Context struct {
 	// spill-to-disk. Zero means unlimited (no spill). Defaults to
 	// 512 MiB when the GUC is active. See milestone 0037.
 	WorkMem int64
+
+	// SessionLimits returns the settings of ExecLimits as they are now, also if this
+	// message, a function or its SET clause has changed them. If it is nil, the
+	// fields of the same names count.
+	SessionLimits func() ExecLimits
+
+	// NoWorkers: a plan that is opened now may not be run to its end, so it
+	// starts no parallel workers.
+	NoWorkers bool
 
 	// tempFiles owns every spill file WorkMem's budget forces to disk, so
 	// the statement's end unlinks them whether or not the operator that
@@ -2429,6 +2428,13 @@ func (c *Context) StatementFailed() bool {
 	return c.afterTrigQuery != nil && c.afterTrigQuery.failed
 }
 
+// noteEndError keeps an error of EndForeignScan for the end of the statement.
+func (c *Context) noteEndError(err error) {
+	if q := c.afterTrigQuery; err != nil && q != nil && q.endErr == nil {
+		q.endErr = err
+	}
+}
+
 // checkInterrupts is CHECK_FOR_INTERRUPTS.
 func checkInterrupts(ctx *Context) error {
 	if ctx != nil && ctx.Ctx != nil {
@@ -2683,4 +2689,24 @@ func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
 		// XACT_XINFO_HAS_AE_LOCKS, or a standby never releases the lock.
 		c.TxnMgr.MarkAccessExclusiveLocked(c.TxnMgr.TopLevelXid(storage.TransactionID(xid)))
 	}
+}
+
+// ExecLimits are the settings that operators read when they start.
+type ExecLimits struct {
+	WorkMem                     int64
+	StatsTarget                 int
+	MaxParallelWorkers          int
+	MinParallelTableScanBlocks  int64
+	ParallelLeaderParticipation bool
+}
+
+func (c *Context) limits() ExecLimits {
+	l := ExecLimits{c.WorkMem, c.StatsTarget, c.MaxParallelWorkers, c.MinParallelTableScanBlocks, c.ParallelLeaderParticipation}
+	if c.SessionLimits != nil {
+		l = c.SessionLimits()
+	}
+	if c.NoWorkers {
+		l.MaxParallelWorkers = 0
+	}
+	return l
 }

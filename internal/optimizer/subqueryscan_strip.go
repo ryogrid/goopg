@@ -111,7 +111,8 @@ func stripTrivialSubqueryScans(root Node, derived []Node, force bool) Node {
 			inner = n
 			innerPhysical = false
 		} else if sq, ok := n.(*SubqueryScan); ok {
-			leaves = append(leaves, leaf{region: region, parent: parent, scan: sq, physical: physical,
+			leaves = append(leaves, leaf{region: region, parent: parent, scan: sq, physical: physical && !sq.loneMember, // use_physical_tlist refuses RELOPT_OTHER_MEMBER_REL
+				
 				path: append([]Node(nil), path...)})
 			inner = n
 			innerPhysical = false

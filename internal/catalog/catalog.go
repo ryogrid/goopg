@@ -2908,7 +2908,7 @@ type Catalog interface {
 	// is needed by the regtype/regcollation renderers to resolve a user type's /
 	// collation's ACTUAL schema from its NamespaceOID (deferral row 1355,
 	// M0119-0006 slice B). *InMemory is the sole implementer.
-	SchemaNameForOID(oid uint32) string
+	SchemaNameForOID(oid uint32, dbOid ...uint32) string
 	// RegisterSchema records a user-created schema. M0097-drop_if_exists.
 	RegisterSchema(name string, dbOid ...uint32)
 	// UnregisterSchema removes a schema from the registry. M0097-drop_if_exists.
@@ -3180,6 +3180,8 @@ type catalogCommon struct {
 
 	storedRowTypes   map[uint32]StoredRowType // see SetStoredRowTypes
 	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
+	databaseLocales  atomic.Pointer[func(uint32) (DatabaseLocale, bool)]
+	localeOfDatabase sync.Map // of the OID in pg_database to DatabaseLocale
 	tempLeftovers    []TempLeftover // see TakeTempLeftovers
 	indexHold        indexHold
 
@@ -3812,6 +3814,7 @@ func statisticsObjKindArray(obj *StatisticsObject) string {
 type StatisticsObject struct {
 	Name     string // unqualified name
 	Schema   string // schema name (empty = public)
+	DBOid    uint32 // the database, as NamespaceDBOid gives it
 	OID      uint32
 	TableOID uint32 // stxrelid — the table the statistics are defined on
 	// Kinds holds the explicitly-requested statistics kinds (lowercased:
@@ -3864,13 +3867,24 @@ func (s *StatisticsObject) OwnerOrDefault() uint32 {
 	return s.Owner
 }
 
-// qualifiedKey returns the schema.name key used in statisticsObjs.
+// qualifiedKey returns the object's key in statisticsObjs.
 func (s *StatisticsObject) qualifiedKey() string {
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
+	return statisticsKey(s.DBOid, cmp.Or(s.Schema, "public")+"."+s.Name)
+}
+
+// statisticsKey is the key of the object name, which is in the schema public if
+// it names none: pg_statistic_ext is a catalog of each database.
+func statisticsKey(db uint32, name string) string {
+	if !strings.Contains(name, ".") {
+		name = "public." + name
 	}
-	return schema + "." + s.Name
+	return strconv.FormatUint(uint64(db), 10) + "\x00" + name
+}
+
+// statisticsDB is the database a caller means: the named one, else that of the
+// handle.
+func (c *InMemory) statisticsDB(dbOid []uint32) uint32 {
+	return NamespaceDBOid(resolveDBOid(c.databaseOr(dbOid)))
 }
 
 // CommentRow is one row for pg_description.
@@ -4241,6 +4255,7 @@ func (rt *RangeType) OwnerOrDefault() uint32 {
 // UserAggregate holds metadata for a CREATE AGGREGATE user-defined aggregate.
 // Aggregates of one name differ in the database, the schema or the argument types.
 type UserAggregate struct {
+	InputCollation string // as in Routine
 	OID             uint32   // pg_proc.oid / pg_aggregate.aggfnoid (assigned on first RegisterUserAggregate)
 	Name            string
 	ArgTypes        []string // base argument type names (may be empty for zero-arg like count(*))
@@ -4886,18 +4901,18 @@ func NewInMemory() *InMemory {
 // RegisterStatistics adds a new statistics object to the catalog and returns it.
 // If a statistics object with the same schema-qualified name already exists it
 // is overwritten. M0097-0023.
-func (c *InMemory) RegisterStatistics(schema, name string, tableOID uint32) *StatisticsObject {
-	return c.RegisterStatisticsFull(schema, name, tableOID, nil, nil, nil, false)
+func (c *InMemory) RegisterStatistics(schema, name string, tableOID uint32, dbOid ...uint32) *StatisticsObject {
+	return c.RegisterStatisticsFull(schema, name, tableOID, nil, nil, nil, false, dbOid...)
 }
 
 // RegisterStatisticsFull registers a statistics object carrying its kinds, simple
 // column list, and deparsed expression targets so pg_get_statisticsobjdef can
 // reconstruct the DDL. DU-002 slices 314/316.
-func (c *InMemory) RegisterStatisticsFull(schema, name string, tableOID uint32, kinds, columns, exprs []string, hasExpr bool) *StatisticsObject {
+func (c *InMemory) RegisterStatisticsFull(schema, name string, tableOID uint32, kinds, columns, exprs []string, hasExpr bool, dbOid ...uint32) *StatisticsObject {
 	if schema == "" {
 		schema = "public"
 	}
-	obj := &StatisticsObject{Name: name, Schema: schema, OID: c.AllocOID(), TableOID: tableOID, Kinds: kinds, Columns: columns, Exprs: exprs, HasExpr: hasExpr}
+	obj := &StatisticsObject{Name: name, Schema: schema, DBOid: c.statisticsDB(dbOid), OID: c.AllocOID(), TableOID: tableOID, Kinds: kinds, Columns: columns, Exprs: exprs, HasExpr: hasExpr}
 	key := obj.qualifiedKey()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -4913,11 +4928,11 @@ func (c *InMemory) RegisterStatisticsFull(schema, name string, tableOID uint32, 
 // (mirrors RegisterAccessMethodDuringRecovery/CreateCollationDuringRecovery)
 // so replaying the same record twice is idempotent. DU-002 restart-persistence
 // follow-up to slice 441.
-func (c *InMemory) RegisterStatisticsDuringRecovery(schema, name string, oid, tableOID, ownerOID uint32, kinds, columns, exprs []string, hasExpr bool) {
+func (c *InMemory) RegisterStatisticsDuringRecovery(schema, name string, oid, tableOID, ownerOID uint32, kinds, columns, exprs []string, hasExpr bool, dbOid ...uint32) {
 	if schema == "" {
 		schema = "public"
 	}
-	obj := &StatisticsObject{Name: name, Schema: schema, OID: oid, TableOID: tableOID, Owner: ownerOID, Kinds: kinds, Columns: columns, Exprs: exprs, HasExpr: hasExpr}
+	obj := &StatisticsObject{Name: name, Schema: schema, DBOid: c.statisticsDB(dbOid), OID: oid, TableOID: tableOID, Owner: ownerOID, Kinds: kinds, Columns: columns, Exprs: exprs, HasExpr: hasExpr}
 	key := obj.qualifiedKey()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -4933,11 +4948,11 @@ func (c *InMemory) RegisterStatisticsDuringRecovery(schema, name string, oid, ta
 // DropStatistics removes a statistics object by unqualified name and schema
 // (defaulting to "public"), mirroring DropCollation. Returns false if no such
 // object is registered.
-func (c *InMemory) DropStatistics(name, schema string) bool {
+func (c *InMemory) DropStatistics(name, schema string, dbOid ...uint32) bool {
 	if schema == "" {
 		schema = "public"
 	}
-	key := schema + "." + name
+	key := statisticsKey(c.statisticsDB(dbOid), schema+"."+name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.statisticsObjs == nil {
@@ -4960,17 +4975,14 @@ func (c *InMemory) RestoreStatistics(obj *StatisticsObject) {
 // DropStatisticsDuringRecovery is the recovery-replay counterpart to
 // DropStatistics; a missing object is a silent no-op (the record it created
 // may predate the last checkpoint this recovery pass starts from).
-func (c *InMemory) DropStatisticsDuringRecovery(name, schema string) {
-	c.DropStatistics(name, schema)
+func (c *InMemory) DropStatisticsDuringRecovery(name, schema string, dbOid ...uint32) {
+	c.DropStatistics(name, schema, dbOid...)
 }
 
 // LookupStatistics finds a statistics object by name. The name may be
 // schema-qualified; if not, the public schema is tried. M0097-0023.
-func (c *InMemory) LookupStatistics(name string) (*StatisticsObject, bool) {
-	key := name
-	if !strings.Contains(key, ".") {
-		key = "public." + key
-	}
+func (c *InMemory) LookupStatistics(name string, dbOid ...uint32) (*StatisticsObject, bool) {
+	key := statisticsKey(c.statisticsDB(dbOid), name)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.statisticsObjs == nil {
@@ -4984,11 +4996,8 @@ func (c *InMemory) LookupStatistics(name string) (*StatisticsObject, bool) {
 // statistics object (ALTER STATISTICS ... SET STATISTICS n). A nil target
 // resets it to the default (PG stores stxstattarget=NULL). Returns false if no
 // such object exists. DU-002 slice 317.
-func (c *InMemory) SetStatisticsTarget(name string, target *int) bool {
-	key := name
-	if !strings.Contains(key, ".") {
-		key = "public." + key
-	}
+func (c *InMemory) SetStatisticsTarget(name string, target *int, dbOid ...uint32) bool {
+	key := statisticsKey(c.statisticsDB(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.statisticsObjs == nil {
@@ -5005,11 +5014,8 @@ func (c *InMemory) SetStatisticsTarget(name string, target *int) bool {
 // RenameStatisticsObject renames a statistics object (ALTER STATISTICS ...
 // RENAME TO), re-keying the schema-qualified map entry. Returns false if no
 // such object exists. DU-002 slice 441.
-func (c *InMemory) RenameStatisticsObject(name, newName string) bool {
-	key := name
-	if !strings.Contains(key, ".") {
-		key = "public." + key
-	}
+func (c *InMemory) RenameStatisticsObject(name, newName string, dbOid ...uint32) bool {
+	key := statisticsKey(c.statisticsDB(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.statisticsObjs == nil {
@@ -5028,11 +5034,8 @@ func (c *InMemory) RenameStatisticsObject(name, newName string) bool {
 // SetStatisticsOwner sets the owning role OID of a statistics object (ALTER
 // STATISTICS ... OWNER TO). Returns false if no such object exists. DU-002
 // slice 441.
-func (c *InMemory) SetStatisticsOwner(name string, ownerOID uint32) bool {
-	key := name
-	if !strings.Contains(key, ".") {
-		key = "public." + key
-	}
+func (c *InMemory) SetStatisticsOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
+	key := statisticsKey(c.statisticsDB(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.statisticsObjs == nil {
@@ -5049,11 +5052,8 @@ func (c *InMemory) SetStatisticsOwner(name string, ownerOID uint32) bool {
 // SetStatisticsSchema moves a statistics object to a new schema (ALTER
 // STATISTICS ... SET SCHEMA), re-keying the map entry. Returns false if no
 // such object exists. DU-002 slice 441.
-func (c *InMemory) SetStatisticsSchema(name, newSchema string) bool {
-	key := name
-	if !strings.Contains(key, ".") {
-		key = "public." + key
-	}
+func (c *InMemory) SetStatisticsSchema(name, newSchema string, dbOid ...uint32) bool {
+	key := statisticsKey(c.statisticsDB(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.statisticsObjs == nil {
@@ -5070,10 +5070,10 @@ func (c *InMemory) SetStatisticsSchema(name, newSchema string) bool {
 }
 
 // StatisticsExists reports whether schema has a statistics object of the name.
-func (c *InMemory) StatisticsExists(schema, name string) bool {
+func (c *InMemory) StatisticsExists(schema, name string, dbOid ...uint32) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	_, ok := c.statisticsObjs[cmp.Or(schema, "public")+"."+name]
+	_, ok := c.statisticsObjs[statisticsKey(c.statisticsDB(dbOid), cmp.Or(schema, "public")+"."+name)]
 	return ok
 }
 
@@ -5081,29 +5081,32 @@ func (c *InMemory) StatisticsExists(schema, name string) bool {
 // counterpart to RenameStatisticsObject, mirroring
 // RenameCollationDuringRecovery. DU-002 restart-persistence follow-up
 // (resume point (1) of the slice-441/445 ledger rows).
-func (c *InMemory) RenameStatisticsObjectDuringRecovery(name, newName string) {
-	c.RenameStatisticsObject(name, newName)
+func (c *InMemory) RenameStatisticsObjectDuringRecovery(name, newName string, dbOid ...uint32) {
+	c.RenameStatisticsObject(name, newName, dbOid...)
 }
 
 // SetStatisticsOwnerDuringRecovery is the discard-result recovery
 // counterpart to SetStatisticsOwner, mirroring SetCollationOwnerDuringRecovery.
-func (c *InMemory) SetStatisticsOwnerDuringRecovery(name string, ownerOID uint32) {
-	c.SetStatisticsOwner(name, ownerOID)
+func (c *InMemory) SetStatisticsOwnerDuringRecovery(name string, ownerOID uint32, dbOid ...uint32) {
+	c.SetStatisticsOwner(name, ownerOID, dbOid...)
 }
 
 // SetStatisticsSchemaDuringRecovery is the discard-result recovery
 // counterpart to SetStatisticsSchema, mirroring SetCollationSchemaDuringRecovery.
-func (c *InMemory) SetStatisticsSchemaDuringRecovery(name, newSchema string) {
-	c.SetStatisticsSchema(name, newSchema)
+func (c *InMemory) SetStatisticsSchemaDuringRecovery(name, newSchema string, dbOid ...uint32) {
+	c.SetStatisticsSchema(name, newSchema, dbOid...)
 }
 
-// AllStatistics returns a snapshot of all registered statistics objects. M0097-0023.
-func (c *InMemory) AllStatistics() []*StatisticsObject {
+// AllStatistics returns a snapshot of the statistics objects of a database. M0097-0023.
+func (c *InMemory) AllStatistics(dbOid ...uint32) []*StatisticsObject {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	out := make([]*StatisticsObject, 0, len(c.statisticsObjs))
+	db := c.statisticsDB(dbOid)
+	var out []*StatisticsObject
 	for _, obj := range c.statisticsObjs {
-		out = append(out, obj)
+		if obj.DBOid == db {
+			out = append(out, obj)
+		}
 	}
 	return out
 }
@@ -5115,12 +5118,13 @@ func (c *InMemory) AllStatistics() []*StatisticsObject {
 // postgres/src/backend/statistics/extended_stats.c:128) needs exactly this
 // per-relation lookup; the pre-existing AllStatistics snapshot would force
 // every ANALYZE to filter the whole registry itself.
-func (c *InMemory) StatisticsObjectsForTable(tableOID uint32) []*StatisticsObject {
+func (c *InMemory) StatisticsObjectsForTable(tableOID uint32, dbOid ...uint32) []*StatisticsObject {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	db := c.statisticsDB(dbOid)
 	var out []*StatisticsObject
 	for _, obj := range c.statisticsObjs {
-		if obj.TableOID == tableOID {
+		if obj.DBOid == db && obj.TableOID == tableOID {
 			out = append(out, obj)
 		}
 	}
@@ -5134,15 +5138,60 @@ func (c *InMemory) StatisticsObjectsForTable(tableOID uint32) []*StatisticsObjec
 }
 
 // StatisticsByOID finds a statistics object by its pg_statistic_ext OID. DU-002 slice 314.
-func (c *InMemory) StatisticsByOID(oid uint32) (*StatisticsObject, bool) {
+func (c *InMemory) StatisticsByOID(oid uint32, dbOid ...uint32) (*StatisticsObject, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	db := c.statisticsDB(dbOid)
 	for _, obj := range c.statisticsObjs {
-		if obj.OID == oid {
+		if obj.DBOid == db && obj.OID == oid {
 			return obj, true
 		}
 	}
 	return nil, false
+}
+
+// PGStatisticExtRowsForDBOid builds the rows of pg_statistic_ext in database dbOid.
+func (c *InMemory) PGStatisticExtRowsForDBOid(dbOid uint32) [][]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out [][]string
+	for _, obj := range c.statisticsObjs {
+		if obj.DBOid != dbOid {
+			continue
+		}
+		schema := obj.Schema
+		if schema == "" {
+			schema = "public"
+		}
+		nsOID := c.schemaOIDInLocked(schema, []uint32{dbOid})
+		if nsOID == 0 {
+			nsOID = c.schemas["public"]
+		}
+		row := make([]string, 9)
+		row[0] = fmt.Sprintf("%d", obj.OID)              // oid
+		row[1] = fmt.Sprintf("%d", obj.TableOID)         // stxrelid
+		row[2] = obj.Name                                // stxname
+		row[3] = fmt.Sprintf("%d", nsOID)                // stxnamespace
+		row[4] = fmt.Sprintf("%d", obj.OwnerOrDefault()) // stxowner
+		// stxstattarget: PG18 stores NULL for the default (BKI_FORCE_NULL),
+		// which pg_dump's getExtendedStatistics maps to -1 → no ALTER. The
+		// string-based virtual-row machinery has no int NULL sentinel (an
+		// empty int4 cell parses as 0, which would spuriously dump
+		// `SET STATISTICS 0`), so the unset default is projected as the
+		// pg_dump-equivalent -1. A non-nil StatTarget (from ALTER STATISTICS
+		// ... SET STATISTICS n) projects its value so pg_dump re-emits the
+		// `ALTER STATISTICS ... SET STATISTICS <n>`. DU-002 slice 317.
+		if obj.StatTarget != nil {
+			row[5] = fmt.Sprintf("%d", *obj.StatTarget) // stxstattarget
+		} else {
+			row[5] = "-1" // default (pg_dump-equivalent of NULL → no ALTER)
+		}
+		row[6] = "" // stxkeys
+		row[7] = "" // stxexprs
+		row[8] = statisticsObjKindArray(obj) // stxkind
+		out = append(out, row)
+	}
+	return out
 }
 
 // BuildStatisticsObjDef reconstructs the CREATE STATISTICS DDL for an extended
@@ -5601,7 +5650,7 @@ func (c *InMemory) RegisterUserAggregateDuringRecovery(agg *UserAggregate, schem
 	if c.userAggregates == nil {
 		c.userAggregates = make(map[uint32]*UserAggregate)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{agg.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -6476,6 +6525,7 @@ func (c *InMemory) DropDatabase(name string) error {
 		maps.DeleteFunc(c.userAggregates, func(_ uint32, a *UserAggregate) bool { return a.DBOid == db })
 		c.amOpMembers = slices.DeleteFunc(c.amOpMembers, func(m *AmOpMember) bool { return m.DBOid == db })
 		c.amProcMembers = slices.DeleteFunc(c.amProcMembers, func(m *AmProcMember) bool { return m.DBOid == db })
+		maps.DeleteFunc(c.statisticsObjs, func(_ string, o *StatisticsObject) bool { return o.DBOid == db })
 		c.dropDatabaseForeignLocked(db)
 		c.dropDatabaseACLsLocked(db)
 	}
@@ -10242,6 +10292,12 @@ func (c *InMemory) registerSystemTables() {
 					frozenXID, minMXID = (*read)(uint32(db))
 				}
 			}
+			locale, datlocale := DefaultLocale, VirtualNull
+			if db, err := strconv.ParseUint(oid, 10, 32); err == nil {
+				if locale, _ = c.DatabaseLocale(uint32(db)); locale.Locale != "" {
+					datlocale = locale.Locale
+				}
+			}
 			out = append(out, []string{
 				oid, // oid: conventional database OID (M0097-0021)
 				n,
@@ -10257,10 +10313,10 @@ func (c *InMemory) registerSystemTables() {
 				strconv.FormatUint(uint64(frozenXID), 10), // datfrozenxid
 				strconv.FormatUint(uint64(minMXID), 10),   // datminmxid
 				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
-				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
-				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
-				"c",            // datlocprovider: 'c' = libc (bootstrap default provider)
-				VirtualNull,    // datlocale: NULL under the libc provider
+				locale.Collate, // datcollate
+				locale.Ctype,   // datctype
+				string(locale.Provider), // datlocprovider
+				datlocale,      // datlocale: NULL under the libc provider
 				VirtualNull,    // daticurules: NULL (no ICU rules)
 				VirtualNull,    // datcollversion: NULL (recomputed on restore, mirrors pg_collation)
 				datacl,         // datacl: GRANT/REVOKE … ON DATABASE … projection (M0119-0004-ACLHEAP)
@@ -11749,48 +11805,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3381,
 	}
-	pgStatisticExt.rowsFor = func(c *InMemory) [][]string {
-		c.mu.RLock()
-		defer c.mu.RUnlock()
-		if len(c.statisticsObjs) == 0 {
-			return nil
-		}
-		out := make([][]string, 0, len(c.statisticsObjs))
-		for _, obj := range c.statisticsObjs {
-			schema := obj.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			nsOID := c.schemaOIDAnyLocked(schema)
-			if nsOID == 0 {
-				nsOID = c.schemas["public"]
-			}
-			row := make([]string, 9)
-			row[0] = fmt.Sprintf("%d", obj.OID)              // oid
-			row[1] = fmt.Sprintf("%d", obj.TableOID)         // stxrelid
-			row[2] = obj.Name                                // stxname
-			row[3] = fmt.Sprintf("%d", nsOID)                // stxnamespace
-			row[4] = fmt.Sprintf("%d", obj.OwnerOrDefault()) // stxowner
-			// stxstattarget: PG18 stores NULL for the default (BKI_FORCE_NULL),
-			// which pg_dump's getExtendedStatistics maps to -1 → no ALTER. The
-			// string-based virtual-row machinery has no int NULL sentinel (an
-			// empty int4 cell parses as 0, which would spuriously dump
-			// `SET STATISTICS 0`), so the unset default is projected as the
-			// pg_dump-equivalent -1. A non-nil StatTarget (from ALTER STATISTICS
-			// ... SET STATISTICS n) projects its value so pg_dump re-emits the
-			// `ALTER STATISTICS ... SET STATISTICS <n>`. DU-002 slice 317.
-			if obj.StatTarget != nil {
-				row[5] = fmt.Sprintf("%d", *obj.StatTarget) // stxstattarget
-			} else {
-				row[5] = "-1" // default (pg_dump-equivalent of NULL → no ALTER)
-			}
-			row[6] = "" // stxkeys
-			row[7] = "" // stxexprs
-			row[8] = statisticsObjKindArray(obj) // stxkind
-			out = append(out, row)
-		}
-		return out
-	}
+	pgStatisticExt.rowsFor = func(c *InMemory) [][]string { return c.PGStatisticExtRowsForDBOid(c.statisticsDB(nil)) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_statistic_ext"] = pgStatisticExt
 
 	// pg_collation — stores collation definitions (OID 3456).
@@ -14699,12 +14714,23 @@ func schemaDBOid(dbOid []uint32) uint32 {
 // one cluster-wide counter, so an OID names one schema whichever database
 // holds it (CREATE DATABASE copies a template's schemas with their OIDs and
 // names alike). M0110-0003, M0119-0006.
-func (c *InMemory) SchemaNameForOID(oid uint32) string {
+//
+// Two databases can still have different names for one OID, if one renamed public
+// or a schema of its template: those of dbOid, or of the database of the
+// handle, come first.
+func (c *InMemory) SchemaNameForOID(oid uint32, dbOid ...uint32) string {
 	if oid == 0 {
 		return ""
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if db := c.databaseOr(dbOid); len(db) > 0 {
+		for name, o := range c.ns(NamespaceDBOid(db[0])).schemas {
+			if o == oid {
+				return name
+			}
+		}
+	}
 	return c.schemaNameForOIDLocked(oid)
 }
 
@@ -15269,6 +15295,9 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		}
 	}
 	for k, obj := range c.statisticsObjs {
+		if obj.DBOid != db {
+			continue
+		}
 		objSchema := obj.Schema
 		if objSchema == "" {
 			objSchema = "public"
@@ -16200,6 +16229,57 @@ func (c *InMemory) CollationOIDByName(name string) uint32 {
 	}
 	return c.UserCollationOIDByName(name)
 }
+
+// LookupCollation is get_collation_oid with missing_ok = false for database dbOid. A
+// name without a schema is found in every schema, since columns keep only the name.
+func (c *InMemory) LookupCollation(schema, name string, dbOid uint32) (uint32, *CollationError) {
+	shown := name
+	if oid, stored := StoredOID(schema); stored {
+		if c.CollationByOID(oid) != nil {
+			return oid, nil
+		}
+		return 0, noCollation(name)
+	}
+	switch schema {
+	case "":
+		if uc, ok := c.CollationAttrsByName(name, dbOid); ok {
+			return cmp.Or(uc.OID, c.CollationOIDByName(name)), nil
+		}
+	case "pg_catalog":
+		if oid, ok := builtinCollationOIDByName(name); ok {
+			return oid, nil
+		}
+		shown = schema + "." + name
+	default:
+		if !c.SchemaExists(schema, dbOid) {
+			return 0, &CollationError{Code: "3F000", Message: `schema "` + schema + `" does not exist`}
+		}
+		if uc := c.FindCollation(name, schema, dbOid); uc != nil {
+			return uc.OID, nil
+		}
+		shown = schema + "." + name
+	}
+	return 0, noCollation(shown)
+}
+
+func noCollation(name string) *CollationError {
+	return &CollationError{Code: "42704", Message: `collation "` + name + `" for encoding "UTF8" does not exist`}
+}
+
+// CollationByOID returns a collation of a user, or nil.
+func (c *InMemory) CollationByOID(oid uint32) *UserCollation {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, uc := range c.userCollations {
+		if uc.OID == oid {
+			return uc
+		}
+	}
+	return nil
+}
+
+// CollationError is the error of LookupCollation.
+type CollationError struct{ Code, Message string }
 
 // ListUserCollations returns the user-created collations in creation order.
 // Mirrors ListUserConversions. M0119-0004.
@@ -19149,7 +19229,7 @@ func (c *InMemory) RegisterUserOperatorDuringRecovery(op *UserOperator, schema s
 	if c.userOperators == nil {
 		c.userOperators = make(map[string]*UserOperator)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{op.DBOid})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -23217,11 +23297,6 @@ func (c *InMemory) RegisterRangeTypeIn(name, subtypeName, explicitMultirangeName
 		CollationOID: collationOID, MultirangeName: explicitMultirangeName, NamespaceOID: nsOID}, dbOid...), nil
 }
 
-// RangeCollationOID is the collation that a range type names.
-func (c *InMemory) RangeCollationOID(name string) (uint32, *RangeTypeOptionError) {
-	return c.resolveRangeCollation(OIDText, name)
-}
-
 // RegisterRange adds a range type whose subtype, operator class and collation are known.
 func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 	oid, nsOID := resolveDBOid(dbOid), def.NamespaceOID
@@ -24311,6 +24386,9 @@ func formatExprForAttrdef(e parser.Expr) string {
 		for i, p := range parts {
 			parts[i] = pgQuoteIdentForTSDict(p)
 		}
+		if v.CollationSchema != "" && v.CollationSchema != "pg_catalog" {
+			parts = slices.Insert(parts, 0, pgQuoteIdentForTSDict(v.CollationSchema))
+		}
 		return "(" + formatExprForAttrdef(v.Operand) + " COLLATE " + strings.Join(parts, ".") + ")"
 	}
 	if s, ok := OtherExprSQL(e, formatExprForAttrdef); ok {
@@ -24667,6 +24745,9 @@ type SearchPathCatalog struct {
 	// ParamDeclaredType). An entry without a name is an undeclared parameter;
 	// nil when the statement has no declared types.
 	ParamTypes []Type
+	// ParamCollation is the collation of the parameters with a type that has one:
+	// the input collation of the call of a function. "" is the default one.
+	ParamCollation string
 	// ParamValueOf gives the value of $n for a custom plan (boundParams of the
 	// planner), nil for a parameter that stays in the plan.
 	ParamValueOf func(n int) *ParamValue
@@ -24851,6 +24932,11 @@ func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 	}
 	t := c.ParamTypes[n-1]
 	return t, t.Name != ""
+}
+
+// ParameterCollation is ParamCollation, if there are parameters.
+func (c *SearchPathCatalog) ParameterCollation() (string, bool) {
+	return c.ParamCollation, c.ParamTypes != nil
 }
 
 // ParamValue is the value that a custom plan has for parameter $n.
