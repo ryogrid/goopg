@@ -4228,6 +4228,9 @@ type SetOp struct {
 	subpartRTIDs map[uint32]int32
 	// partitioned is what this chain scans if that is a partitioned table.
 	partitioned *partitionedRel
+	// memberOf is set on the top link of an Append that has the partitions of
+	// several tables as its members: for each of AppendMembers its table, or nil.
+	memberOf []*partitionedRel
 	// Prune is set on the top link if members can be left out at run time.
 	Prune *PartitionPrune
 	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members

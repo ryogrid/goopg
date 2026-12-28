@@ -703,7 +703,7 @@ func unionLeafInOrder(leaf Node, keys []SortKey, cp costParams, cat catalog.Cata
 	members := []Node{beforeForeignPlan(leaf)}
 	parent, over := memberAppendRel(leaf)
 	if parent != nil {
-		members, _, _ = appendMemberList(parent, beforeForeignPlan)
+		members, _, _, _ = appendMemberList(parent, beforeForeignPlan)
 		for i, m := range members {
 			members[i] = over(m)
 		}

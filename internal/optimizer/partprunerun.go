@@ -178,7 +178,9 @@ func attachPartitionPruning(root Node, cat catalog.Catalog) {
 			}
 		case *SetOp:
 			if x.partitioned != nil {
-				x.Prune = partitionPruneFor(x, above, cat)
+				x.Prune = partitionPruneFor(x.partitioned, AppendMembers(x)[0], above, x, cat)
+			} else if x.memberOf != nil {
+				x.Prune = memberPruning(x, above, cat)
 			}
 		}
 		for _, sp := range NodeSubplans(n) {
@@ -190,8 +192,34 @@ func attachPartitionPruning(root Node, cat catalog.Catalog) {
 	walk(root, nil)
 }
 
-func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPrune {
-	tbl, im := top.partitioned.root, inMemoryCat(cat)
+// memberPruning is the pruning of an Append with the partitions of several tables.
+func memberPruning(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPrune {
+	members := AppendMembers(top)
+	if len(members) != len(top.memberOf) {
+		return nil
+	}
+	own := make([]*PartitionPrune, len(members))
+	found := false
+	for i, rel := range top.memberOf {
+		switch {
+		case rel == nil:
+		case i > 0 && rel == top.memberOf[i-1]:
+			own[i] = own[i-1]
+		default:
+			own[i] = partitionPruneFor(rel, members[i], above, members[i], cat)
+			found = found || own[i] != nil
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &PartitionPrune{Members: own}
+}
+
+// partitionPruneFor is the pruning of the partitions of rel, of which first is the
+// first one in the Append. above is a condition on the columns of below.
+func partitionPruneFor(rel *partitionedRel, first Node, above Expr, below Node, cat catalog.Catalog) *PartitionPrune {
+	tbl, im := rel.root, inMemoryCat(cat)
 	st := planStateOf(cat)
 	if im == nil || st == nil || !st.settings.EnablePartitionPruning || EvalPruneArg == nil {
 		return nil
@@ -208,8 +236,8 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 			}
 		}
 	}
-	add(above, top)
-	for n := AppendMembers(top)[0]; n != nil; {
+	add(above, below)
+	for n := first; n != nil; {
 		switch x := n.(type) {
 		case *Project:
 			n = x.Child

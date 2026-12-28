@@ -2,7 +2,9 @@ package optimizer
 
 import (
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -246,7 +248,7 @@ func castOps(c *CastExpr) float64 {
 }
 
 // argCastTypes keeps what ImplicitArgTypes returns for a built-in function by its
-// name and the types of the arguments.
+// name and the OIDs of the types of the arguments.
 var argCastTypes sync.Map
 
 // argCastOps prices the casts that parse analysis puts around the arguments of a
@@ -255,24 +257,17 @@ func argCastOps(f *FuncCall) (ops float64) {
 	if f.RoutineOID != 0 || f.Op != nil || f.Cast != nil || f.Variadic || f.Math != nil && f.Math.Coercion {
 		return 0
 	}
-	key := strings.ToLower(f.Name)
-	name, evaluated := key, false
+	if !slices.ContainsFunc(f.Args, func(a Expr) bool { return !isPlanTimeConst(a) }) {
+		return 0
+	}
+	name := strings.ToLower(f.Name)
+	key := name
 	for _, a := range f.Args {
-		t, ok := ExprResultType(a)
-		if !ok {
+		t := typeOrZero(builtinTypes(), a)
+		if t == 0 || t >= parsefunc.FirstGenbkiObjectID {
 			return 0
 		}
-		if openLiteral(a) != nil {
-			t = catalog.Type{Name: UnknownTypeName}
-		}
-		evaluated = evaluated || !isPlanTimeConst(a)
-		key += "," + t.Name
-		if t.IsArray {
-			key += "[]"
-		}
-	}
-	if !evaluated {
-		return 0
+		key += "," + strconv.FormatUint(uint64(t), 10)
 	}
 	types, ok := argCastTypes.Load(key)
 	if !ok {
