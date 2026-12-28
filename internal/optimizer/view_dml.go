@@ -66,6 +66,9 @@ type viewLevel struct {
 func resolveViewTarget(v *catalog.Table, cat catalog.Catalog, cmds viewCmds, pos int) (*viewTarget, error) {
 	t := &viewTarget{cmds: cmds, cat: cat}
 	for depth := 0; ; depth++ {
+		if err := refuseRules(v, cat, cmds); err != nil {
+			return nil, err
+		}
 		if v.View == nil || v.IsMatView || hasInsteadOf(v, cmds) {
 			t.base = v
 			break
@@ -536,7 +539,7 @@ func planDMLTarget(tbl *catalog.Table, rv parser.RangeVar, cat catalog.Catalog, 
 		return d, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot change materialized view \"%s\"", tbl.Name)}
 	}
 	if tbl.View == nil {
-		return d, nil
+		return d, refuseRules(tbl, cat, cmds)
 	}
 	if d.alias == "" {
 		// The table's name is that of base.
