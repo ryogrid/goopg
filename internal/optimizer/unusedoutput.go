@@ -89,6 +89,21 @@ type subqueryUse struct {
 	stmt parser.Stmt
 	up   *subqueryUse // that of stmt
 	read *outputUses
+	// loneMember is set for a UNION ALL (loneAppendMember).
+	loneMember int
+}
+
+// ofMembers is u for the members of a UNION ALL, whose columns are named by targets, the
+// select list of the first one; nil if the names are not known.
+func (u *subqueryUse) ofMembers(targets []parser.ResTarget) *subqueryUse {
+	names, ok := namesOfTargets(targets)
+	if !ok || len(u.rv.Columns) > len(names) {
+		return nil
+	}
+	copy(names, u.rv.Columns)
+	rv := *u.rv
+	rv.Columns = names
+	return &subqueryUse{rv: &rv, stmt: u.stmt, up: u.up}
 }
 
 // names are those that stmt has for the outputs of the subquery.

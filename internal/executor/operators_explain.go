@@ -1607,7 +1607,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				if reg.boundaryKeyName == nil {
 					reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
 				}
-				reg.boundaryKeyName[at] = sq.Alias + "." + at.Name
+				reg.boundaryKeyName[at] = explainIdent(sq.Alias) + "." + explainIdent(at.Name)
 				return at, true
 			}
 			// A sublink-bearing Filter on the path (Q44's HAVING-shaped
@@ -3150,7 +3150,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 					if c.Index < 0 || c.Index >= len(out) || out[c.Index].Name != c.Name {
 						return c
 					}
-					return displayColumn(c, p.Alias+"."+c.Name, reg)
+					return displayColumn(c, explainIdent(p.Alias)+"."+explainIdent(c.Name), reg)
 				}); ok {
 					f = r
 				}

@@ -282,7 +282,7 @@ func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string)
 // explainIdent is quote_identifier. A name that is the text of an expression,
 // as goopg gives to some computed columns, is left alone.
 func explainIdent(name string) string {
-	if name == "" || strings.ContainsAny(name, "(?*") {
+	if name == "" || strings.ContainsAny(name, "(?*") && !strings.HasPrefix(name, "*SELECT* ") {
 		return name
 	}
 	return pgQuoteIdent(name)
