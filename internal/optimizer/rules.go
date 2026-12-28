@@ -28,6 +28,9 @@ func refuseRules(tbl *catalog.Table, cat catalog.Catalog, cmds viewCmds) error {
 			return &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot execute MERGE on relation \"%s\"", tbl.Name),
 				Detail: "MERGE is not supported for relations with rules."}
 		}
+		if r.Action == "" && !r.Instead {
+			continue // DO ALSO NOTHING
+		}
 		for _, a := range viewActions {
 			if cmds&a.cmd != 0 && a.trig == r.Event {
 				return &PlanError{Code: "0A000", Message: "rules for " + r.Event + " are not supported yet",
@@ -37,6 +40,16 @@ func refuseRules(tbl *catalog.Table, cat catalog.Catalog, cmds viewCmds) error {
 		}
 	}
 	return nil
+}
+
+// RefuseActionRules is refuseRules for the query of a foreign key action, which changes
+// tbl; event is "update" or "delete".
+func RefuseActionRules(tbl *catalog.Table, cat catalog.Catalog, event string) error {
+	cmd := viewCmdDelete
+	if event == "update" {
+		cmd = viewCmdUpdate
+	}
+	return refuseRules(tbl, cat, cmd)
 }
 
 func errOnConflictRules() error {
