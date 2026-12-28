@@ -2442,6 +2442,14 @@ func (s *state) walWriteStage(rq writeRqst) error {
 			writtenLSN = m
 		}
 	}
+	// A record is published before its writer moves the mirror. Its bytes are
+	// there, and the frontier of a flush can include it.
+	if p := uint64(s.core.PublishedTail()); rq.write > writtenLSN && rq.write <= p {
+		writtenLSN = p
+		if s.writeLSNMirror != nil {
+			storeMaxLSN(s.writeLSNMirror, rq.write)
+		}
+	}
 	if rq.write > writtenLSN {
 		return fmt.Errorf("%w: have %d, need %d", ErrLSNNotWritten, writtenLSN, rq.write)
 	}
