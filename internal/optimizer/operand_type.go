@@ -29,6 +29,8 @@ func mixedOperandType(l, r string) string {
 	switch {
 	case l == "timestamptz" && (r == "timestamp" || r == "date"), r == "timestamptz" && (l == "timestamp" || l == "date"):
 		return "timestamptz"
+	case l == "time" && r == "timetz", l == "timetz" && r == "time": // no operator takes both
+		return "timetz"
 	case (l == "float4" || r == "float4") && number(l) && number(r):
 		return "float8"
 	case l == "float8" && number(r), r == "float8" && number(l):
@@ -122,7 +124,7 @@ func asOperandType(e Expr, from, to string) Expr {
 	}
 	// An integer or numeric is cast by oper(): no operator takes it with a float8.
 	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from,
-		Compared: to != "float8" && to != "bpchar" && to != "varchar" || from == "float4"}
+		Compared: to != "float8" && to != "bpchar" && to != "varchar" && to != "timetz" || from == "float4"}
 }
 
 // coerceMixedOperands casts the operands of a comparison, or of a calculation
