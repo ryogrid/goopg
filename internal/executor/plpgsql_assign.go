@@ -15,10 +15,13 @@ import (
 
 // setVariable stores v in the variable name, which has the slot idx.
 func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Datum) error {
-	if strings.HasPrefix(name, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
-		frame.trig.changed = true
+	if frame.isTriggerField(name) {
+		if strings.HasPrefix(name, "_new_") {
+			frame.trig.changed = true
+		}
+		// The slot of the field has the type below the domain.
 		for i, c := range frame.trig.Cols {
-			if c.DeclaredTypeName != "" && c.Name == name[len("_new_"):] {
+			if c.Name == name[len("_new_"):] {
 				if err := frame.trig.checkDomain(ctx, i, v); err != nil {
 					return err
 				}
@@ -29,8 +32,45 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 		return err
 	}
 	frame.values[idx] = v
+	if v.IsNull() && frame.isTriggerRow(name) {
+		frame.forgetTriggerRow(name)
+	}
 	frame.syncTriggerRow(ctx, name)
 	return nil
+}
+
+// keepTriggerRow puts the fields of OLD or NEW, which was assigned as a whole, into the row.
+func (f *plpgsqlFrame) keepTriggerRow(name string) {
+	old := f.trig.NewRow
+	if name == "old" {
+		old = f.trig.OldRow
+	}
+	row := make(Row, max(len(old), len(f.trig.Cols)))
+	copy(row, old)
+	for i, c := range f.trig.Cols {
+		if idx, ok := f.lookup("_" + name + "_" + c.Name); ok {
+			row[i] = f.values[idx]
+		}
+	}
+	if name == "old" {
+		f.trig.OldRow = row
+	} else {
+		f.trig.NewRow, f.trig.changed = row, true
+	}
+}
+
+// forgetTriggerRow makes OLD or NEW a row that there is none of, as `new := NULL` does.
+func (f *plpgsqlFrame) forgetTriggerRow(name string) {
+	if name == "old" {
+		f.trig.OldRow = nil
+	} else {
+		f.trig.NewRow, f.trig.changed = nil, true
+	}
+	for _, c := range f.trig.Cols {
+		if idx, ok := f.lookup("_" + name + "_" + c.Name); ok {
+			f.values[idx] = NullDatum
+		}
+	}
 }
 
 // syncTriggerRow puts the value of the variable name, if it is a field of OLD or NEW,
@@ -113,6 +153,24 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 	return nil
 }
 
+// recordToMove returns the value and the fields of the record variable that s assigns to
+// the variable idx of a composite type, whose fields take them one by one.
+func (f *plpgsqlFrame) recordToMove(ctx *Context, idx int, s *plpgsql.AssignStmt) (Datum, []catalog.Column) {
+	ref, ok := s.Value.(*parser.ColumnRef)
+	if !ok || f.isTriggerRow(s.Target) || f.types[idx].Name == "record" || !f.isRecordVar(s.Target) {
+		return NullDatum, nil
+	}
+	name, field, ok := f.resolveColumn(ref)
+	if !ok || field != "" {
+		return NullDatum, nil
+	}
+	from, ok := f.lookup(name)
+	if !ok || f.types[from].Name != "record" || f.types[from].IsArray || f.values[from].IsNull() {
+		return NullDatum, nil
+	}
+	return f.values[from], f.recordTypes(ctx, ref)
+}
+
 // noField is the error for a field that the record variable name does not have.
 func (f *plpgsqlFrame) noField(variable, field string) error {
 	if err := f.checkAssigned(variable); err != nil {
@@ -138,7 +196,7 @@ func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, ty
 	if err != nil {
 		return err
 	}
-	if whole, _, err = coerceDomains(ctx, whole, f.types[idx], false, 0); err != nil {
+	if err := checkOwnDomain(ctx, whole, f.types[idx]); err != nil {
 		return err
 	}
 	f.values[idx] = whole
@@ -147,6 +205,21 @@ func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, ty
 		f.values[sub] = v
 	}
 	return nil
+}
+
+// checkOwnDomain checks v, of which a part has changed, if typ is a domain itself. The
+// other parts are not checked again (expanded_record_set_field).
+func checkOwnDomain(ctx *Context, v Datum, typ catalog.Type) error {
+	if typ.IsArray {
+		return nil
+	}
+	c, err := domainOfType(ctx, typ.Name)
+	if c == nil || err != nil {
+		return err
+	}
+	own := *c
+	own.parts = false
+	return own.check(ctx, v)
 }
 
 // assignPart runs an assignment to a part of a variable.
@@ -270,6 +343,11 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 	if err != nil {
 		return NullDatum, err
 	}
-	out, _, err = coerceDomains(ctx, out, typ, false, 0)
-	return out, err
+	if c, err := domainOfType(ctx, typ.Name); err != nil || c != nil && c.base.IsArray {
+		if err == nil { // the domain has the length of the elements
+			out, _, err = coerceDomains(ctx, out, typ, false, 0)
+		}
+		return out, err
+	}
+	return out, checkOwnDomain(ctx, out, typ)
 }

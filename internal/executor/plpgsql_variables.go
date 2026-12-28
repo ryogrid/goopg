@@ -397,4 +397,7 @@ func bindRecordRowComposite(name string, row Row, schema optimizer.Schema, frame
 		}
 	}
 	frame.values[v.slot] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
+	if frame.isTriggerRow(name) {
+		frame.keepTriggerRow(name)
+	}
 }

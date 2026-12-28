@@ -890,6 +890,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-111 WHEN and `tgenabled` of AFTER triggers are looked at when the trigger fires, in PostgreSQL when the row is queued (TriggerEnabled in AfterTriggerSaveEvent): functions in WHEN run later, between the triggers
 - [ ] P14-112 `information_schema.triggers` is missing
 - [ ] P14-113 `suppress_redundant_updates_trigger` is missing; firing it raises an error
+- [ ] P14-116 NEW and OLD are variables of the table's type; PostgreSQL's are of type record. So `new := row(...)` and `SELECT ... INTO new` convert the values to the types of the columns, where PostgreSQL takes the row as it is and refuses another structure at RETURN (42804), and a field of NEW after `new := NULL` is NULL instead of the error "record \"new\" is not assigned yet"
 - [ ] P16-88 CREATE TRIGGER: `UPDATE OR UPDATE OF a` is accepted (PostgreSQL: "duplicate trigger events specified"); `CREATE CONSTRAINT TRIGGER ... FROM table` is a syntax error
 - [ ] P16-89 PL/pgSQL: a whole row of a table whose name is a variable too (`SELECT n::text FROM n` with a variable n) reads the variable; PostgreSQL raises 42702 "column reference is ambiguous"
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
