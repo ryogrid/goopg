@@ -294,7 +294,8 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 				lines = slices.Replace(lines, i+1, i+n, fmt.Sprintf("(%d times)", n))
 			}
 		}
-		text := regexp.MustCompile(`\b`+strconv.Itoa(remote.Port())+`\b`).ReplaceAllString(strings.Join(lines, "\n"), "PORT")
+		// Only behind the word: a sum can have the digits of the port.
+		text := regexp.MustCompile(`(\bport\W{1,3})`+strconv.Itoa(remote.Port())+`\b`).ReplaceAllString(strings.Join(lines, "\n"), "${1}PORT")
 		out = append(out, fdwStep{section, step, text})
 	}
 	return out

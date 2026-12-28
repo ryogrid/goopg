@@ -54,7 +54,7 @@ func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 	if s.preparedXacts.has(gid) {
 		return &executor.ExecError{Code: "42710", Message: "transaction identifier \"" + gid + "\" is already in use"}
 	}
-	xid, end, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */, lockID)
+	xid, end, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */, executor.HeldRelationLocks(lockID))
 	if err != nil {
 		return err
 	}
@@ -98,6 +98,7 @@ func (h applyPreparedHooks) FinishPreparedApply(gid string, commit bool, origin 
 		return true, err
 	}
 	executor.ReleaseTableLocks(rp.LockID)
+	executor.ReleasePreparedAdvisoryLocks(rp.LockID)
 	return true, nil
 }
 

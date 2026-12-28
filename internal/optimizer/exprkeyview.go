@@ -108,6 +108,7 @@ func boundExprKey(ix *IndexScan) bool {
 	if len(ix.SAOPKeys) > 0 || ix.LeadingNullTest != IndexNullTestNone {
 		n++
 	}
+	n += len(ix.SAOPTail)
 	if ix.LowKey != nil || ix.HighKey != nil {
 		n++
 	}

@@ -172,7 +172,6 @@ func TestSearchedJoinInputRelOfDescendsOnlyThroughPassThroughs(t *testing.T) {
 		}
 	}
 
-	cappedLimit, cappedOffset := &ColumnRef{}, &ColumnRef{}
 	deep := marked()
 	for i := 0; i < 40; i++ {
 		deep = &Project{Child: deep}
@@ -189,8 +188,6 @@ func TestSearchedJoinInputRelOfDescendsOnlyThroughPassThroughs(t *testing.T) {
 		"Limit":             &Limit{Child: marked()},
 		"SetOp":             &SetOp{Left: marked(), Right: marked()},
 		"Join":              &Join{Left: marked(), Right: marked()},
-		"LockRows-capped":   &LockRows{Child: marked(), LimitCount: cappedLimit},
-		"LockRows-offset":   &LockRows{Child: marked(), OffsetCount: cappedOffset},
 		"Memoize-nil-child": &Memoize{},
 		"40-deep":           deep,
 	}

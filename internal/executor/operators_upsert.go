@@ -404,6 +404,14 @@ func (o *upsertOp) insertRows() error {
 			}
 		}
 
+		// A row that violates a constraint is an error even if it conflicts (ExecInsert).
+		if err := checkRoutedRow(o.ctx, o.plan.Table, writeTbl, insertedForLeaf); err != nil {
+			return err
+		}
+		if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, writeTbl, cols, insertedForLeaf, o.uncheckedInserted); err != nil {
+			return err
+		}
+
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
 		// columns and reads inserted[parent_col_ord]. Always pass parent-order
 		// inserted for key encoding; conflictRow is decoded in leaf order (cols).
@@ -947,7 +955,8 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 	return o.probeSpeculativeConflict(rel, cols, key, storage.InvalidTransactionID)
 }
 
-// probeArbiterNND handles the NULLS NOT DISTINCT arbiter case.  When a
+// probeArbiterNND handles the NULLS NOT DISTINCT arbiter case for an index
+// without entries for NULLs (probeKeepsNulls).  When a
 // conflict-key column of the proposed row is NULL, encodeArbiterKey returns a
 // nil key because the default (NULLS DISTINCT) semantics treat NULLs as never
 // colliding — so a plain INSERT … ON CONFLICT would wrongly insert a duplicate
@@ -964,7 +973,7 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 // the arbiter index is not NND, no key column is NULL, or no live duplicate exists.
 func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, inserted Row) (storage.ItemPointer, Row, bool, error) {
 	idx := o.plan.OnConflict.ArbiterIndex
-	if idx == nil || !idx.NullsNotDistinct {
+	if idx == nil || !idx.NullsNotDistinct || o.ctx.probeKeepsNulls(idx) {
 		return storage.ItemPointer{}, nil, false, nil
 	}
 	if !rowHasNullKeyColumn(idx, cols, inserted) {
@@ -1164,20 +1173,11 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	var phaseBValues []Datum // of the arbiter's expressions
 	raced := false
 	if o.plan.OnConflict != nil && o.plan.OnConflict.ArbiterIndex != nil {
-		key, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, none, o.plan.Pos(), false, &phaseBValues)
+		key, err := o.ctx.arbiterKey(o.plan.OnConflict, o.plan.Table, insertedParent, none, o.plan.Pos(), o.ctx.arbiterKeepsNulls(o.plan.OnConflict), &phaseBValues)
 		if err != nil {
 			return none, nil, err
 		}
 		phaseBKey = key
-	}
-	// NOT NULL / CHECK / domain constraint enforcement on the finalized
-	// inserted row, mirroring insertOp.Next (M0122-0005 follow-up — the
-	// INSERT arm of ON CONFLICT previously enforced none of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf, o.uncheckedInserted); cerr != nil {
-		return none, nil, cerr
-	}
-	if err := checkRoutedRow(o.ctx, o.plan.Table, tbl, insertedLeaf); err != nil {
-		return none, nil, err
 	}
 	// The other unique indexes: a duplicate there is an error, or skips the row
 	// when the statement names no conflict target (ExecCheckIndexConstraints).
@@ -1433,7 +1433,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// updated row, mirroring the plain-UPDATE write paths (M0122-0005
 	// follow-up — the DO UPDATE arm of ON CONFLICT previously enforced none
 	// of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, o.plan.Table, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
 		return cerr
 	}
 	// Unique indexes whose key changed (the arbiter included) are probed

@@ -876,23 +876,14 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		if sa := restrictionSAOPOnColumn(cat, tbl, idx, n, conjuncts); len(sa) > 0 {
 			clauses = append(clauses, sa...)
 			isSAOP, saopAt = true, n
-			// An inequality array is a range on its column; the next
-			// column's quals stay in the Filter (M0148-0001c3a4 (a)).
-			if n+1 < len(idx.Columns) && sa[0].saopOp == parser.OpUnknown {
-				clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, n+1, conjuncts)...)
-			}
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, sa[0], conjuncts)...)
 		}
 	}
 	if len(clauses) == 0 {
 		clauses = restrictionLeadingSAOP(cat, tbl, idx, conjuncts)
 		isSAOP = len(clauses) > 0
-		// A SAOP on the leading column may be followed by bounds on the
-		// second (PG `Index Cond: ((a = ANY (...)) AND (b > 1))`).
-		// M0148-0001c3a4 (c): exact index quals, as behind an equality
-		// prefix — the executor bounds each element's descent with
-		// indexRangeBounds (NULL stop, DESC swap), so no Filter recheck.
-		if isSAOP && len(idx.Columns) > 1 && clauses[0].saopOp == parser.OpUnknown {
-			clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, 1, conjuncts)...)
+		if isSAOP {
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, clauses[0], conjuncts)...)
 		}
 	}
 	if len(clauses) == 0 {
@@ -961,23 +952,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	case trailing:
 		sel, boundSel, numSAScans = trailingSAOPSelectivity(cat, rel, tbl, idx, clauses, trailingAt, relTuples, conjuncts)
 	case isSAOP:
-		// scalararraysel over the IN (clauseSelectivity's InExpr arm), and
-		// one descent per element (btcostestimate's num_sa_scans).
-		sel = clampSelectivity(clauseSelectivity(saopPricedClause(cat, tbl, idx, clauses[saopAt]), rel.baseLeaf))
-		if saopAt > 0 {
-			// The equality prefix's own selectivity (clauselist_selectivity
-			// multiplies the independent quals).
-			eqSel, _ := restrictionIndexSelectivity(tbl, idx, clauses[:saopAt], relTuples)
-			sel = clampSelectivity(sel * eqSel)
-		}
-		if len(clauses) > saopAt+1 {
-			sel = clampSelectivity(sel * rangeIndexSelectivity(rel.baseLeaf, conjuncts, clauses[saopAt+1:]))
-		}
-		numSAScans = saopDescents(clauses[saopAt])
-		// M0148-0001c3a4 (i): the column quals merged into the array.
-		for _, q := range clauses[saopAt].saopColQuals {
-			sel = clampSelectivity(sel * clauseSelectivity(q.local, rel.baseLeaf))
-		}
+		sel, numSAScans = saopClausesSelectivity(cat, rel.baseLeaf, tbl, idx, clauses, saopAt, relTuples, conjuncts)
 	case isRange:
 		sel = rangeIndexSelectivity(rel.baseLeaf, conjuncts, clauses)
 	case prefixRange:
@@ -1312,6 +1287,11 @@ func runtimeKeyType(e Expr) (catalog.Type, bool) {
 		return p.Type, true
 	}
 	return initPlanKeyType(e)
+}
+
+func isRuntimeKey(e Expr) bool {
+	_, ok := runtimeKeyType(e)
+	return ok
 }
 
 // initPlanKeyType is runtimeKeyType for the output of an InitPlan alone.

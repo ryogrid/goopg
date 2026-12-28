@@ -1,0 +1,415 @@
+-- the columns of an index behind an = ANY array: equalities, further arrays, a range
+set max_parallel_workers_per_gather = 0;
+SET
+create table ac(a int, k int, b int, t text);
+CREATE TABLE
+insert into ac select i % 50, i / 50, i, 'x' || i from generate_series(1, 100000) i;
+INSERT 0 100000
+create index ac_akb on ac(a, k, b);
+CREATE INDEX
+vacuum analyze ac;
+VACUUM
+explain (costs off) select * from ac where k = 7 and a in (3, 4);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Bitmap Heap Scan on ac
+   Recheck Cond: ((a = ANY ('{3,4}'::integer[])) AND (k = 7))
+   ->  Bitmap Index Scan on ac_akb
+         Index Cond: ((a = ANY ('{3,4}'::integer[])) AND (k = 7))
+(4 rows)
+
+select * from ac where k = 7 and a in (3, 4) order by b;
+ a | k |  b  |  t   
+---+---+-----+------
+ 3 | 7 | 353 | x353
+ 4 | 7 | 354 | x354
+(2 rows)
+
+explain (costs off) select * from ac where a = 7 and k in (3, 4) and b > 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Bitmap Heap Scan on ac
+   Recheck Cond: ((a = 7) AND (k = ANY ('{3,4}'::integer[])) AND (b > 5))
+   ->  Bitmap Index Scan on ac_akb
+         Index Cond: ((a = 7) AND (k = ANY ('{3,4}'::integer[])) AND (b > 5))
+(4 rows)
+
+select * from ac where a = 7 and k in (3, 4) and b > 160 order by b;
+ a | k |  b  |  t   
+---+---+-----+------
+ 7 | 4 | 207 | x207
+(1 row)
+
+explain (costs off) select * from ac where a = 7 and k in (3, 4) and b = 157;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Index Scan using ac_akb on ac
+   Index Cond: ((a = 7) AND (k = ANY ('{3,4}'::integer[])) AND (b = 157))
+(2 rows)
+
+select * from ac where a = 7 and k in (3, 4) and b = 157;
+ a | k |  b  |  t   
+---+---+-----+------
+ 7 | 3 | 157 | x157
+(1 row)
+
+explain (costs off) select * from ac where a in (7, 8) and k in (3, 4);
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Bitmap Heap Scan on ac
+   Recheck Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{3,4}'::integer[])))
+   ->  Bitmap Index Scan on ac_akb
+         Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{3,4}'::integer[])))
+(4 rows)
+
+select * from ac where a in (8, 7, 7, null) and k in (4, 3, 4) order by b;
+ a | k |  b  |  t   
+---+---+-----+------
+ 7 | 3 | 157 | x157
+ 8 | 3 | 158 | x158
+ 7 | 4 | 207 | x207
+ 8 | 4 | 208 | x208
+(4 rows)
+
+explain (costs off) select * from ac where a in (7, 8) and k in (3, 4) and b = 157;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Index Scan using ac_akb on ac
+   Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{3,4}'::integer[])) AND (b = 157))
+(2 rows)
+
+select * from ac where a in (7, 8) and k in (3, 4) and b = 157;
+ a | k |  b  |  t   
+---+---+-----+------
+ 7 | 3 | 157 | x157
+(1 row)
+
+explain (costs off) select * from ac where a in (7, 8) and k in (3, 4) and b between 158 and 207;
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Index Scan using ac_akb on ac
+   Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{3,4}'::integer[])) AND (b >= 158) AND (b <= 207))
+(2 rows)
+
+select * from ac where a in (7, 8) and k in (3, 4) and b between 158 and 207 order by b;
+ a | k |  b  |  t   
+---+---+-----+------
+ 8 | 3 | 158 | x158
+ 7 | 4 | 207 | x207
+(2 rows)
+
+explain (costs off) select a, k from ac where a in (7, 8) and k = 3;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Index Only Scan using ac_akb on ac
+   Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = 3))
+(2 rows)
+
+select a, k from ac where a in (7, 8) and k = 3;
+ a | k 
+---+---
+ 7 | 3
+ 8 | 3
+(2 rows)
+
+explain (costs off) select a, k, b from ac where a in (8, 7) and k in (4, 3) order by a, k, b;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Index Only Scan using ac_akb on ac
+   Index Cond: ((a = ANY ('{8,7}'::integer[])) AND (k = ANY ('{4,3}'::integer[])))
+(2 rows)
+
+select a, k, b from ac where a in (8, 7) and k in (4, 3) order by a, k, b;
+ a | k |  b  
+---+---+-----
+ 7 | 3 | 157
+ 7 | 4 | 207
+ 8 | 3 | 158
+ 8 | 4 | 208
+(4 rows)
+
+explain (costs off) select a, k from ac where a in (7, 8) and k in (3, 4, 5) and k > 3;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Index Only Scan using ac_akb on ac
+   Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{3,4,5}'::integer[])) AND (k > 3))
+(2 rows)
+
+select a, k from ac where a in (7, 8) and k in (3, 4, 5) and k > 3;
+ a | k 
+---+---
+ 7 | 4
+ 7 | 5
+ 8 | 4
+ 8 | 5
+(4 rows)
+
+explain (costs off) select a, k from ac where a in (7, 8) and k in (3, 4, 5) and k > 9;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Index Only Scan using ac_akb on ac
+   Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{3,4,5}'::integer[])) AND (k > 9))
+(2 rows)
+
+select a, k from ac where a in (7, 8) and k in (3, 4, 5) and k > 9;
+ a | k 
+---+---
+(0 rows)
+
+select a, k from ac where a in (7, 8) and k = null;
+ a | k 
+---+---
+(0 rows)
+
+-- the estimates and costs
+create table ae as select a, k, b from ac where b <= 20000;
+SELECT 20000
+create index ae_i on ae(a, k, b);
+CREATE INDEX
+vacuum analyze ae;
+VACUUM
+explain select a, k, b from ae where a in (1, 2) and k in (1, 2) and b = 51;
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Index Only Scan using ae_i on ae  (cost=0.29..17.21 rows=1 width=12)
+   Index Cond: ((a = ANY ('{1,2}'::integer[])) AND (k = ANY ('{1,2}'::integer[])) AND (b = 51))
+(2 rows)
+
+explain select a, k, b from ae where a in (1, 2) and k = 7;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Index Only Scan using ae_i on ae  (cost=0.29..8.61 rows=2 width=12)
+   Index Cond: ((a = ANY ('{1,2}'::integer[])) AND (k = 7))
+(2 rows)
+
+explain select a, k, b from ae where a in (1, 2, 3) and k in (1, 2, 3, 4) and b between 20 and 160;
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ Index Only Scan using ae_i on ae  (cost=0.29..51.64 rows=1 width=12)
+   Index Cond: ((a = ANY ('{1,2,3}'::integer[])) AND (k = ANY ('{1,2,3,4}'::integer[])) AND (b >= 20) AND (b <= 160))
+(2 rows)
+
+explain select a, k, b from ae where a = 3 and k in (1, 2) and b > 60;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using ae_i on ae  (cost=0.29..8.62 rows=2 width=12)
+   Index Cond: ((a = 3) AND (k = ANY ('{1,2}'::integer[])) AND (b > 60))
+(2 rows)
+
+-- more combinations than are made
+select format('select count(*), sum(b) from ae where a in (%1$s) and k in (%1$s)', string_agg(i::text, ',')) from generate_series(1, 200) i \gexec
+select count(*), sum(b) from ae where a in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200) and k in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200)
+ count |   sum    
+-------+----------
+  9800 | 49490000
+(1 row)
+
+-- parameters
+prepare p1(int[], int) as select a, k, b from ac where a = any ($1) and k = $2;
+PREPARE
+set plan_cache_mode = force_generic_plan;
+SET
+explain (costs off) execute p1('{7,8}', 3);
+                 QUERY PLAN                  
+---------------------------------------------
+ Index Only Scan using ac_akb on ac
+   Index Cond: ((a = ANY ($1)) AND (k = $2))
+(2 rows)
+
+execute p1('{8,7,8}', 3);
+ a | k |  b  
+---+---+-----
+ 7 | 3 | 157
+ 8 | 3 | 158
+(2 rows)
+
+execute p1('{}', 3);
+ a | k | b 
+---+---+---
+(0 rows)
+
+execute p1('{8,7}', null);
+ a | k | b 
+---+---+---
+(0 rows)
+
+execute p1(null, 3);
+ a | k | b 
+---+---+---
+(0 rows)
+
+prepare p2(int[], int[]) as select a, k, b from ac where a = any ($1) and k = any ($2);
+PREPARE
+execute p2('{8,7,8}', '{4,3}');
+ a | k |  b  
+---+---+-----
+ 7 | 3 | 157
+ 7 | 4 | 207
+ 8 | 3 | 158
+ 8 | 4 | 208
+(4 rows)
+
+prepare p3(int, int, int) as select a, k, b from ac where a in ($1, $2) and k in ($2, $3);
+PREPARE
+explain (costs off) execute p3(3, 4, 5);
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using ac_akb on ac
+   Index Cond: ((a = ANY (ARRAY[$1, $2])) AND (k = ANY (ARRAY[$2, $3])))
+(2 rows)
+
+execute p3(3, 4, 5);
+ a | k |  b  
+---+---+-----
+ 3 | 4 | 203
+ 3 | 5 | 253
+ 4 | 4 | 204
+ 4 | 5 | 254
+(4 rows)
+
+deallocate all;
+DEALLOCATE ALL
+reset plan_cache_mode;
+RESET
+-- data changes
+begin;
+BEGIN
+explain (costs off) update ac set t = 'new' where a in (7, 8) and k = 3;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Update on ac
+   ->  Bitmap Heap Scan on ac
+         Recheck Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = 3))
+         ->  Bitmap Index Scan on ac_akb
+               Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = 3))
+(5 rows)
+
+update ac set t = 'new' where a in (7, 8) and k = 3 returning *;
+ a | k |  b  |  t  
+---+---+-----+-----
+ 7 | 3 | 157 | new
+ 8 | 3 | 158 | new
+(2 rows)
+
+UPDATE 2
+delete from ac where a in (7, 8) and k in (3, 4) and b > 157 returning *;
+ a | k |  b  |  t   
+---+---+-----+------
+ 7 | 4 | 207 | x207
+ 8 | 4 | 208 | x208
+ 8 | 3 | 158 | new
+(3 rows)
+
+DELETE 3
+select * from ac where a in (7, 8) and k in (3, 4) for update;
+ a | k |  b  |  t  
+---+---+-----+-----
+ 7 | 3 | 157 | new
+(1 row)
+
+rollback;
+ROLLBACK
+-- descending columns and NULLs
+create table ad(a int, k text, b int);
+CREATE TABLE
+insert into ad select i % 40, 'k' || i % 25, nullif(i % 100, 0) from generate_series(1, 20000) i;
+INSERT 0 20000
+insert into ad select null, 'k1', i from generate_series(1, 100) i;
+INSERT 0 100
+create index ad_i on ad(a desc, k desc nulls last, b);
+CREATE INDEX
+vacuum analyze ad;
+VACUUM
+explain (costs off) select a, k, b from ad where a in (1, 2) and k in ('k1', 'k2', 'k22') and b < 45;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Index Only Scan using ad_i on ad
+   Index Cond: ((a = ANY ('{1,2}'::integer[])) AND (k = ANY ('{k1,k2,k22}'::text[])) AND (b < 45))
+(2 rows)
+
+select a, k, b, count(*) from ad where a in (1, 2) and k in ('k1', 'k2', 'k22') and b < 45 group by 1, 2, 3 order by 1, 2, 3;
+ a |  k  | b  | count 
+---+-----+----+-------
+ 1 | k1  |  1 |   100
+ 2 | k2  |  2 |   100
+ 2 | k22 | 22 |   100
+(3 rows)
+
+select count(*) from ad where a in (0, 20) and k in ('k0', 'k2', 'k22') and b is null;
+ count 
+-------
+   200
+(1 row)
+
+explain (costs off) select distinct a, k from ad where a in (1, 2) and k in ('k1', 'k2', 'k22') order by a desc, k desc nulls last;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Unique
+   ->  Index Only Scan using ad_i on ad
+         Index Cond: ((a = ANY ('{1,2}'::integer[])) AND (k = ANY ('{k1,k2,k22}'::text[])))
+(3 rows)
+
+select distinct a, k from ad where a in (1, 2) and k in ('k1', 'k2', 'k22') order by a desc, k desc nulls last;
+ a |  k  
+---+-----
+ 2 | k22
+ 2 | k2
+ 1 | k1
+(3 rows)
+
+-- an expression behind the array
+create index ad_e on ad(b, (a + 1));
+CREATE INDEX
+analyze ad;
+ANALYZE
+explain (costs off) select * from ad where b in (3, 4) and a + 1 = 4;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Bitmap Heap Scan on ad
+   Recheck Cond: ((b = ANY ('{3,4}'::integer[])) AND ((a + 1) = 4))
+   ->  Bitmap Index Scan on ad_e
+         Index Cond: ((b = ANY ('{3,4}'::integer[])) AND ((a + 1) = 4))
+(4 rows)
+
+select a, k, b, count(*) from ad where b in (3, 4) and a + 1 = 4 group by 1, 2, 3 order by 1, 2, 3;
+ a | k  | b | count 
+---+----+---+-------
+ 3 | k3 | 3 |   100
+(1 row)
+
+-- partitions
+create table ap(a int, k int, b int) partition by range (k);
+CREATE TABLE
+create table ap1 partition of ap for values from (0) to (500);
+CREATE TABLE
+create table ap2 partition of ap for values from (500) to (1001);
+CREATE TABLE
+insert into ap select i % 100, i % 1000, i from generate_series(1, 40000) i;
+INSERT 0 40000
+create index on ap(a, k);
+CREATE INDEX
+vacuum analyze ap;
+VACUUM
+explain (costs off) select * from ap where a in (7, 8) and k in (307, 508);
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Append
+   ->  Bitmap Heap Scan on ap1 ap_1
+         Recheck Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{307,508}'::integer[])))
+         ->  Bitmap Index Scan on ap1_a_k_idx
+               Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{307,508}'::integer[])))
+   ->  Bitmap Heap Scan on ap2 ap_2
+         Recheck Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{307,508}'::integer[])))
+         ->  Bitmap Index Scan on ap2_a_k_idx
+               Index Cond: ((a = ANY ('{7,8}'::integer[])) AND (k = ANY ('{307,508}'::integer[])))
+(9 rows)
+
+select a, k, count(*) from ap where a in (7, 8) and k in (307, 508) group by 1, 2 order by 1, 2;
+ a |  k  | count 
+---+-----+-------
+ 7 | 307 |    40
+ 8 | 508 |    40
+(2 rows)
+
+drop table ac, ad, ae, ap;
+DROP TABLE

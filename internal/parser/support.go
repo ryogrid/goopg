@@ -2687,17 +2687,17 @@ func tableArgs(base []FunctionArg, cols []FunctionArg) []FunctionArg {
 	return base
 }
 
-// fnConfigUnset is the sentinel a SET clause returns for the two forms legacy
-// records NO config op for: `SET x FROM CURRENT` and `SET x TO DEFAULT`
-// (function.go parseFunctionConfigSetClause returns ok=false for both).
+// fnConfigUnset is what ALTER FUNCTION ... SET SCHEMA gets for a value that is
+// none: FROM CURRENT and TO DEFAULT.
 const fnConfigUnset = "\x00\x00unset"
 
 // fnConfigVal is a function SET clause's value: the comma-joined atom text
 // legacy records plus the typed list the executor flattens with the
-// variable's flags. A nil *fnConfigVal is FROM CURRENT / TO DEFAULT.
+// variable's flags. A nil *fnConfigVal is TO DEFAULT.
 type fnConfigVal struct {
-	text string
-	args []misc.SetArg
+	text    string
+	args    []misc.SetArg
+	current bool // FROM CURRENT
 }
 
 func fnConfigOf(n any) *fnConfigVal {
@@ -2708,20 +2708,20 @@ func fnConfigOf(n any) *fnConfigVal {
 // textOrUnset is the clause text, or fnConfigUnset for FROM CURRENT / TO
 // DEFAULT (what ALTER FUNCTION ... SET SCHEMA receives for those).
 func (cv *fnConfigVal) textOrUnset() string {
-	if cv == nil {
+	if cv == nil || cv.current {
 		return fnConfigUnset
 	}
 	return cv.text
 }
 
-// op builds the SET config op for name. A nil receiver yields an op with an
-// empty value, which callers drop.
+// op builds the config op for name. SET x TO DEFAULT is RESET x
+// (update_proconfig_value).
 func (cv *fnConfigVal) op(name string) FunctionConfigOp {
 	if cv == nil {
-		return NewFunctionConfigOp(false, false, name, fnConfigUnset)
+		return NewFunctionConfigOp(true, false, name, "")
 	}
 	op := NewFunctionConfigOp(false, false, name, cv.text)
-	op.Args = cv.args
+	op.Args, op.FromCurrent = cv.args, cv.current
 	return op
 }
 
@@ -3699,12 +3699,8 @@ func alterFnSchema(name string) alterFnOp {
 
 // alterFnConfig records a SET/RESET clause. keep is false for the two forms
 // legacy drops (`FROM CURRENT`, `TO DEFAULT`).
-func alterFnConfig(op FunctionConfigOp, keep bool) alterFnOp {
-	if !keep {
-		return alterFnNoop()
-	}
-	o := op
-	return func(a *AlterFunctionStmt) { a.ConfigOps = append(a.ConfigOps, o) }
+func alterFnConfig(op FunctionConfigOp) alterFnOp {
+	return func(a *AlterFunctionStmt) { a.ConfigOps = append(a.ConfigOps, op) }
 }
 
 func applyAlterFnActions(st *AlterFunctionStmt, v any) {

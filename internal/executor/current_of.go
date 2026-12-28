@@ -249,10 +249,7 @@ func memberTID(member Operator) (storage.RelFileNode, storage.ItemPointer, bool)
 
 // currentRows are the locked rows of the row that Next returned last.
 func (o *lockRowsOp) currentRows() []CursorRow {
-	if o.pos == 0 || o.pos > len(o.pending) {
-		return nil
-	}
-	return o.pending[o.pos-1].rows
+	return o.current.rows
 }
 
 // noteRow remembers for a cursor that tid of tbl is locked for the entry.

@@ -15,7 +15,6 @@ import (
 	"github.com/goopg/goopg/internal/utils/mb"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/storage"
 )
 
 // IsBinaryFormat reports whether the COPY options select binary format.
@@ -300,24 +299,18 @@ type CopyFromExecutor struct {
 	// per-row cost for work that can never fire. M0134-0005l.
 	needsConstraints bool
 
-	// PG's CopyMultiInsertBuffer and BulkInsertState (copyfrom.c,
-	// M0146-0009h). multiInsert is CopyFrom's CIM_MULTI: rows are buffered
-	// and flushed in batches of MAX_BUFFERED_TUPLES rows or MAX_BUFFERED_BYTES
-	// of input lines, each batch prepared before any of it is placed. bulk
-	// lives for the whole COPY and drives page choice and relation extension
-	// for every heap write it makes, batched or not.
+	// multiInsert is CopyFrom's CIM_MULTI or CIM_MULTI_CONDITIONAL: rows wait in
+	// buffers. bulk is for those that are stored at once.
 	multiInsert bool
-	batch       []Row
-	batchBytes  int
+	buffers     copyBuffers
+	bulk        *bulkInsertState
 	// lineLen is the current input record's length without its line end —
 	// the size CopyMultiInsertInfoStore counts (cstate->line_buf.len); 0 for
 	// binary input.
 	lineLen int
-	batchLines []int64 // the line of each row of batch
-	bulk    *bulkInsertState
 
 	foreign *foreignCopy // the target is a foreign table
-	route   *foreignCopyRoute
+	route   *foreignRouter
 }
 
 // copyMaxBufferedTuples and copyMaxBufferedBytes are copyfrom.c's
@@ -688,13 +681,8 @@ func (c *CopyFromExecutor) atEnd() error {
 			return err
 		}
 	}
-	if err := c.flushBatch(); err != nil {
-		return err
-	}
-	if c.route != nil {
-		return c.route.queued(c.route.flush)
-	}
-	return nil
+	c.at.lineNo++ // the line that was not there
+	return c.flushBuffers(nil)
 }
 
 // beginStatement fires the BEFORE STATEMENT INSERT triggers once, ahead of
@@ -847,7 +835,7 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	}
 
 	if c.route != nil {
-		if routed, err := c.route.store(row, c.lineLen); routed || err != nil {
+		if routed, err := c.storeInShard(row); routed || err != nil {
 			return err
 		}
 	}
@@ -919,72 +907,18 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		}
 	}
 
-	if c.multiInsert {
-		// CopyMultiInsertInfoStore + CopyMultiInsertInfoIsFull.
-		c.batch = append(c.batch, row)
-		c.batchLines = append(c.batchLines, c.at.lineNo)
-		c.batchBytes += c.lineLen
-		c.rowsIn++ // accepted; written by the flush
-		if len(c.batch) >= copyMaxBufferedTuples || c.batchBytes >= copyMaxBufferedBytes {
-			return c.flushBatch()
-		}
-		return nil
-	}
 	if c.plan.Table.PartitionMethod != "" {
 		return c.storeRoutedRow(row)
 	}
-	// Unique / primary-key check: CopyFrom's ExecInsertIndexTuples runs
-	// every row's index inserts with UNIQUE_CHECK_YES, so a COPY row whose
-	// key already exists fails with 23505 like an INSERT. Only the
-	// partition-routing path checked; the plain table took duplicate keys
-	// (a subscription's table sync copied over existing rows). M0149-0071a.
-	if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
-		return err
+	if c.multiInsert {
+		return c.buffer(c.plan.Table, row, nil)
 	}
-	// CIM_SINGLE: table_tuple_insert through the statement's bistate.
-	rel, bs := c.bulkState()
-	c.ctx.bulkInsert = bs
-	ptr, err := writeHeapRowReturning(c.ctx, rel, c.cols, row)
-	c.ctx.bulkInsert = nil
-	if err != nil {
-		return err
-	}
-	// M0097-0058: maintain btree indexes for COPY-loaded rows.
-	// writeHeapRow only inserts the heap tuple; unique/primary-key
-	// indexes must be updated separately, otherwise index scans
-	// return zero rows for COPY-loaded data.
-	if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptr); err != nil {
-		return err
-	}
-	// CIM_SINGLE twin of the flushBatch emit: heap_insert ends with
-	// pgstat_count_heap_insert(relation, 1) (heapam.c:2251), so each single-row
-	// COPY insert counts one tuple (M-NIGHTLY, 2026-10-31).
-	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), 1)
-	c.rowsIn++
-	return c.queueStored(c.plan.Table, row, row, ptr)
+	return c.storeRow(c.plan.Table, row)
 }
 
-// queueStored queues the AFTER ROW events of a row that was stored in tbl, the
-// target or a partition of it. row has the columns of the target, and stored
-// those of tbl. They fire when all rows are there (endStatement).
-func (c *CopyFromExecutor) queueStored(tbl *catalog.Table, row, stored Row, ptr storage.ItemPointer) error {
-	target := c.plan.Table
-	saved := c.ctx.afterTrigQuery
-	c.ctx.afterTrigQuery = &c.after
-	defer func() { c.ctx.afterTrigQuery = saved }()
-	return queueAfterRowEvent(c.ctx, tbl, "insert", nil, stored, nil, fkCheckOf(c.ctx, target, tbl, ptr, nil, row, target.ForeignKeys))
-}
-
-// storeRoutedRow is CopyFrom's tuple routing (copyfrom.c, proute =
-// ExecSetupPartitionTupleRouting; ExecFindPartition per row): a COPY into a
-// partitioned table stores each row in the leaf partition its key selects,
-// with the leaf's NOT NULL, default-partition and unique checks naming the
-// leaf, as INSERT's routed arm does. A partitioned table has no storage of
-// its own, so writing the row to the parent's relfilenode — what this path
-// did before — reported "COPY n" and stored nothing a scan could see
-// (M0149-0059b). goopg routes row by row; PG's CIM_MULTI_CONDITIONAL keeps
-// one multi-insert buffer per leaf (copyUsesMultiInsert declines the
-// buffer for a partitioned target), which changes only page placement.
+// storeRoutedRow is CopyFrom's tuple routing: a row of a partitioned table goes
+// to the leaf that its key selects, and is checked against the constraints of
+// that one, which has the parent's and its own (ExecFindPartition).
 func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	im, ok := c.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
@@ -998,11 +932,9 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := c.leaves.lock(c.ctx, c.plan.Table, leaf); err != nil {
 		return err
 	}
+	trigger := tableHasTrigger(leaf, "before", "insert", true)
 	leafRow, ok, err := beforeInsertInPartition(c.ctx, leaf, remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row), func() error {
-		if c.route == nil {
-			return nil
-		}
-		return c.route.queued(c.route.flush)
+		return c.flushBuffers(leaf)
 	})
 	if err != nil || !ok {
 		return err
@@ -1013,125 +945,13 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := checkRoutedRow(c.ctx, c.plan.Table, leaf, leafRow); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow, func(*catalog.Column) bool { return true }); err != nil {
+	if err := checkRowConstraintsForWrite(c.ctx, c.plan.Table, leaf, leaf.Columns, leafRow, func(*catalog.Column) bool { return true }); err != nil {
 		return err
 	}
-	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
-		return err
+	if c.multiInsert && !trigger {
+		return c.buffer(leaf, leafRow, nil)
 	}
-	rel := c.ctx.Catalog.RelFileNode(leaf)
-	if c.bulk == nil || c.bulk.rel != rel {
-		c.bulk = newBulkInsertState(rel)
-	}
-	c.ctx.bulkInsert = c.bulk
-	row = remapRowForPartition(leaf.Columns, c.plan.Table.Columns, leafRow)
-	ptr, err := writeHeapRowReturning(c.ctx, rel, leaf.Columns, leafRow)
-	c.ctx.bulkInsert = nil
-	if err != nil {
-		return err
-	}
-	if err := maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr); err != nil {
-		return err
-	}
-	recordRelInsert(c.ctx, tableOIDFromCatalog(leaf), 1)
-	c.rowsIn++
-	return c.queueStored(leaf, row, leafRow, ptr)
-}
-
-// bulkState returns the target relation and the COPY's bulk insert state,
-// created on first use.
-func (c *CopyFromExecutor) bulkState() (storage.RelFileNode, *bulkInsertState) {
-	rel := c.ctx.Catalog.RelFileNode(c.plan.Table)
-	if c.bulk == nil || c.bulk.rel != rel {
-		c.bulk = newBulkInsertState(rel)
-	}
-	return rel, c.bulk
-}
-
-// followsRows reports whether a stored row has index entries, triggers or foreign keys.
-func (c *CopyFromExecutor) followsRows() bool {
-	tbl := c.plan.Table
-	return len(tbl.Triggers) > 0 || len(tbl.ForeignKeys) > 0 || tbl.PartitionParentOID != 0 ||
-		len(c.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(c.ctx.CurrentDatabaseOid))) > 0
-}
-
-// flushBatch is CopyMultiInsertBufferFlush (copyfrom.c): heap_multi_insert
-// the buffered rows — prepare every tuple, then place them in order through
-// the bulk insert state, whose extensions are sized by what the rest of the
-// batch needs — and then insert their index entries.
-func (c *CopyFromExecutor) flushBatch() error {
-	if len(c.batch) == 0 {
-		return nil
-	}
-	if c.foreign != nil {
-		return c.flushForeign()
-	}
-	batch, lines := c.batch, c.batchLines
-	c.batch, c.batchLines, c.batchBytes = nil, nil, 0
-	saved := c.at
-	c.at.line = nil
-	defer func() { c.at = saved }()
-	at := func(i int, err error) error {
-		c.at.lineNo = lines[i]
-		return c.ctx.withErrContext(err)
-	}
-	rel, bs := c.bulkState()
-	prepared := make([]preparedHeapTuple, len(batch))
-	lens := make([]int, len(batch))
-	for i, row := range batch {
-		pt, err := prepareHeapTuple(c.ctx, rel, c.cols, row)
-		if err != nil {
-			return at(i, err)
-		}
-		prepared[i], lens[i] = pt, len(pt.bytes)
-	}
-	ff := c.ctx.heapFillfactor(rel)
-	if ff <= 0 {
-		ff = storage.HeapDefaultFillfactor
-	}
-	bs.beginBatch(lens, storage.BlockSize*(100-ff)/100)
-	c.ctx.bulkInsert = bs
-	ptrs := make([]storage.ItemPointer, len(batch))
-	var err error
-	for i := range prepared {
-		if ptrs[i], err = placeHeapTuple(c.ctx, rel, prepared[i]); err != nil {
-			break
-		}
-	}
-	c.ctx.bulkInsert = nil
-	bs.endBatch()
-	if err != nil {
-		return err
-	}
-	// pgstat row counters: heap_multi_insert ends with
-	// pgstat_count_heap_insert(rel, ntuples) (heapam.c:2702), so a COPY FROM
-	// batch counts as one multi-insert of len(batch) rows. goopg's COPY never
-	// called recordRelInsert, so COPY-loaded tables carried ins=0/mod=0 and
-	// the autovacuum insert-growth triggers (AutovacuumNeeds) never fired for pgbench -i style loads
-	// (M-NIGHTLY, 2026-10-31). recordRelInsert keeps INSERT's staged
-	// semantics: folded into pending immediately in autocommit, staged until
-	// COMMIT in an explicit block.
-	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), int64(len(batch)))
-	if !c.followsRows() {
-		return nil
-	}
-	for i, row := range batch {
-		// CopyMultiInsertBufferFlush: ExecInsertIndexTuples per buffered
-		// tuple, in order, after heap_multi_insert — each row's unique check
-		// sees the index entries of the rows before it (a duplicate inside
-		// one batch is caught too). The heap tuples already placed die with
-		// the aborted transaction. M0149-0071a.
-		if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
-			return at(i, err)
-		}
-		if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i]); err != nil {
-			return at(i, err)
-		}
-		if err := c.queueStored(c.plan.Table, row, row, ptrs[i]); err != nil {
-			return at(i, err)
-		}
-	}
-	return nil
+	return c.storeRow(leaf, leafRow)
 }
 
 // PushBinaryData accepts a chunk of binary COPY data, accumulates it,

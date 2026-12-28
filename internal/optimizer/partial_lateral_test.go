@@ -63,11 +63,21 @@ func TestLateralProbeIsPartialProbe(t *testing.T) {
 	if !lateralProbeIsPartialProbe(skip) {
 		t.Fatal("skip-scan probe must be admitted")
 	}
+	param := []Expr{&OuterColumnRef{Level: 1, Index: 1}}
+	for name, n := range map[string]Node{
+		"key and bounds":     latProbeNode(func(n *IndexScan) { n.Key, n.RangePrefix, n.LowKey = nil, param, &IntegerConst{Value: 1} }),
+		"array before a key": latProbeNode(func(n *IndexScan) { n.Key, n.SAOPKeys, n.SAOPTail = nil, []Expr{&IntegerConst{Value: 1}}, []SAOPTailKey{{Keys: param}} }),
+		"key before an array, index-only": &IndexOnlyScan{Index: &catalog.Index{}, Keys: param, SAOPKeys: []Expr{&IntegerConst{Value: 1}}},
+	} {
+		if !lateralProbeIsPartialProbe(n) {
+			t.Errorf("%s: must be admitted", name)
+		}
+	}
 	refusals := map[string]Node{
 		"nil":          nil,
 		"seq":          &SeqScan{},
 		"no-index":     &IndexScan{Key: &OuterColumnRef{Level: 1}},
-		"saop":         latProbeNode(func(n *IndexScan) { n.SAOPKeys = []Expr{&OuterColumnRef{Level: 1}} }),
+		"saop":         latProbeNode(func(n *IndexScan) { n.Key = nil; n.SAOPKeys = []Expr{&OuterColumnRef{Level: 1}} }),
 		"range-low":    latProbeNode(func(n *IndexScan) { n.Key = nil; n.LowKey = &OuterColumnRef{Level: 1} }),
 		"range-high":   latProbeNode(func(n *IndexScan) { n.Key = nil; n.HighKey = &OuterColumnRef{Level: 1} }),
 		"keyless":      latProbeNode(func(n *IndexScan) { n.Key = nil }),
@@ -109,7 +119,7 @@ func TestLateralProbeJoinIsPartialCapable(t *testing.T) {
 		"seq-inner":  latTestJoin(JoinTypeInner, true, &SeqScan{}),
 		"wrapped-inner": latTestJoin(JoinTypeInner, true, &Filter{Child: latProbeNode(nil)}),
 		"saop-inner": latTestJoin(JoinTypeInner, true, latProbeNode(func(n *IndexScan) {
-			n.SAOPKeys = []Expr{&OuterColumnRef{Level: 1}}
+			n.Key, n.SAOPKeys = nil, []Expr{&OuterColumnRef{Level: 1}}
 		})),
 		"nil-left":  {Algo: JoinAlgoNestedLoop, Type: JoinTypeInner, Lateral: true, Right: latProbeNode(nil)},
 		"nil-right": {Algo: JoinAlgoNestedLoop, Type: JoinTypeInner, Lateral: true, Left: &SeqScan{}},

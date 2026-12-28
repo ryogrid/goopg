@@ -88,25 +88,10 @@ type lockRowsOp struct {
 	// correctly conflicts with it. Mirrors heap_lock_tuple's new_infomask2.
 	lockKeysUpdated bool
 
-	// Two-pass buffer. seqScanOp holds the page's RLock
-	// across multiple Next() calls (RUnlock fires only at
-	// page exhaustion / Close), so we can't grab the slot's
-	// write Lock for xmax-stamping while the scan is mid-page.
-	// First Next call drains the entire child chain, recording
-	// (rel, ptr, row) per row, then runs the stamp pass, then
-	// yields rows from the buffer. Memory cost is the result
-	// set; SELECT FOR UPDATE typically targets a small range
-	// so the buffering is acceptable for Stage A. Streaming
-	// per-tuple stamping requires a deeper seqScan refactor
-	// (one Pin/RLock per Next) and is deferred.
-	pending []pendingLockedRow
-	pos     int
-	drained bool
-
-	// maxDrain, when > 0, limits drainAndStamp to at most maxDrain rows.
-	// Used by EXISTS (SELECT ... FOR UPDATE) to stop after the first match
-	// instead of scanning the full inner table. M0100-0005.
-	maxDrain int
+	// current is the row that Next has returned last, for WHERE CURRENT OF.
+	current pendingLockedRow
+	// lockedAny is set once a row was locked.
+	lockedAny bool
 
 	// junkPos is the set of resjunk (rowmark ctid) column positions in the
 	// child row — stripped before a row leaves the operator. Positions are
@@ -149,8 +134,8 @@ type lockRowsOp struct {
 	// a committed drop — the pg_class tuple this rowmark locked is gone. PG
 	// resolves 'rel'::regclass once into the scan key before the LockTuple
 	// wait, so its scan just finds the tuple deleted and yields 0 rows; the
-	// child scan's lazy re-evaluation would instead raise 42P01. drainAndStamp
-	// skips the drain; the empty-pending arm retracts the mark. Sticky on
+	// child scan's lazy re-evaluation would instead raise 42P01. nextLocked
+	// reads nothing then and retracts the mark. Sticky on
 	// purpose: the OID cannot come back, matching PG's bound scan key across
 	// rescans. Design 0118-0117 (intra-grant-inplace perm 10).
 	pgClassRelDropped bool
@@ -437,7 +422,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return nil, nil // the cache of an index-only scan
 		// Known non-TID terminals — legitimate, no error.
 		// A LockRows above one of these gets only the relation-level lock
-		// and the slot side-channel (drainAndStamp fallback).
+		// and the slot side-channel (nextLocked fallback).
 		case *valuesOp,
 			*cteScanOp,
 			*workTableScanOp,
@@ -467,7 +452,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 		// operator between the scan and LockRows, so these are harmless
 		// fallthroughs rather than errors. The walker path is a fallback
 		// for pre-resjunk plans; the preferred path reads CtidResno from
-		// the row (drainAndStamp).
+		// the row (nextLocked).
 		case *gatherOp, *gatherMergeOp, *spillOp, *rowsOp,
 			*batchReplayOp, *cteDMLPrefixOp,
 			*insertOp, *updateOp, *deleteOp, *upsertOp, *mergeOp,
@@ -625,12 +610,12 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 // scan cursor is meaningless once the sort has drained and reordered its input,
 // so `o.scan` is nil for every `ORDER BY ... FOR UPDATE` plan and the TID can
 // only arrive through the slot side-channel (sortOp.ctids, re-attached in
-// sortOp.Next; drainAndStamp's ms.hasCTID fallback consumes it). For a
+// sortOp.Next; nextLocked's ms.hasCTID fallback consumes it). For a
 // single-relation sort that already works, because seqScanOp stamps
 // slot.hasCTID itself. Under a JOIN it did not: a joinOp only carries the heap
 // ctid through when preserveCTIDRel is set, this walker stopped at the sortOp
 // before ever reaching the join, so the sort recorded has=false for every row,
-// drainAndStamp found neither a scan nor a slot TID, and lockRowsOp fell
+// nextLocked found neither a scan nor a slot TID, and lockRowsOp fell
 // through to its unlocked pass-through path. The visible effect was a silent
 // violation of FOR UPDATE: `SELECT ... FROM a, b WHERE ... ORDER BY ...
 // FOR UPDATE OF a` neither blocked on a concurrently-updated row nor ran the
@@ -772,20 +757,9 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 			return err
 		}
 	}
-	// Per-execution state reset — Open doubles as this operator's ExecReScan
-	// entry point. A correlated sublink that carries FOR UPDATE is re-run per
-	// outer row, and again during an EvalPlanQual recheck (classifySubPlan maps
-	// LockRows to rescanCloseOpen, so the retained tree is Close()d and Open()ed
-	// rather than rebuilt). Close clears `pending` but left `drained`/`pos`
-	// behind, so the second Open served EOF straight from the emptied buffer and
-	// the inner plan never re-scanned: `EXISTS (... FOR UPDATE)` in an UPDATE's
-	// WHERE silently evaluated to FALSE on the EPQ recheck and the outer row was
-	// dropped instead of updated (eval-plan-qual `wnested2`; root-0030).
-	// Upstream keeps no such buffer — ExecLockRows pulls one row at a time from
-	// its subplan and ExecReScan resets the whole subtree (nodeLockRows.c).
-	o.pending = nil
-	o.pos = 0
-	o.drained = false
+	// Open is also ExecReScan.
+	o.current = pendingLockedRow{}
+	o.lockedAny = false
 	// The lock of the first relation. lockAndRecheck sets that of each one.
 	if len(o.plan.Locks) > 0 {
 		o.useLock(&o.plan.Locks[0])
@@ -812,10 +786,10 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	}
 	// M0118-0009 (eval-plan-qual): if the first locked relation can land on the
 	// BUILD side of a lazy hash join below, that scan is drained + closed at the
-	// join's Open and its currentTID is lost before drainAndStamp runs. Tell the
+	// join's Open and its currentTID is lost before nextLocked runs. Tell the
 	// join(s) to preserve that relation's heap ctid through the build so the
 	// emitted slot carries it (recovered via the ms.hasCTID fallback in
-	// drainAndStamp). Must run BEFORE o.child.Open builds the hash table.
+	// nextLocked). Must run BEFORE o.child.Open builds the hash table.
 	if err := o.findMarks(); err != nil {
 		return err
 	}
@@ -828,7 +802,7 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 		}
 	}
 	// EX3-05 Cut A: this LockRows is the TID side-channel's consumer
-	// (drainAndStamp's ms.hasCTID fallback). Enable sortOp.wantCTIDs on the
+	// (nextLocked's ms.hasCTID fallback). Enable sortOp.wantCTIDs on the
 	// spine below BEFORE the child drains — the sort records TIDs only when
 	// asked. Must precede child.Open: sortOp.Open pulls every row up front.
 	if !o.plan.Recheck {
@@ -842,31 +816,6 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	if !o.plan.Recheck {
 		if err := o.findLockedScan(ctx); err != nil {
 			return err
-		}
-	}
-	// When the planner lifted a LIMIT above this LockRows (SKIP LOCKED), cap the
-	// drain at LIMIT (+OFFSET) successfully-locked rows so the row lock claims
-	// only as many rows as the LIMIT demands — skipped (contended) rows do not
-	// count toward the cap (see drainAndStamp). Evaluated here exactly like
-	// limitOp.Open. nil LimitCount → unbounded drain (existing behaviour, and
-	// the EXISTS maxDrain=1 set by existsImpl is preserved). M0118-0003.
-	if o.plan.LimitCount != nil {
-		v, err := evalExpr(o.plan.LimitCount, nil, ctx)
-		if err != nil {
-			return err
-		}
-		if !v.IsNull() && v.Kind == KindInt && v.Int >= 0 {
-			drain := v.Int
-			if o.plan.OffsetCount != nil {
-				ov, oerr := evalExpr(o.plan.OffsetCount, nil, ctx)
-				if oerr != nil {
-					return oerr
-				}
-				if !ov.IsNull() && ov.Kind == KindInt && ov.Int > 0 {
-					drain += ov.Int
-				}
-			}
-			o.maxDrain = int(drain)
 		}
 	}
 	// intra-grant-inplace: a `SELECT … FROM pg_class WHERE oid = <rel> FOR …`
@@ -915,7 +864,7 @@ func (o *lockRowsOp) lockTable(lk *optimizer.LockedRel, tbl *catalog.Table) erro
 // again.
 func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 	// Prefer the scan for the first physical locked relation so that
-	// the TID tracked by drainAndStamp comes from the right table.
+	// the TID tracked by nextLocked comes from the right table.
 	// This matters when the locked table is not the leftmost scan leaf
 	// in a complex join (e.g. FOR UPDATE OF jt where jt is not outer).
 	scan, err := findScanLeaf(o.child) // default fallback
@@ -986,7 +935,7 @@ func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 			probeRowLocal = !exprRefsColumnOrOuter(ix.plan.Key)
 		case len(ix.plan.SAOPKeys) > 0:
 			probeRowLocal = true
-			for _, k := range ix.plan.SAOPKeys {
+			for _, k := range optimizer.SAOPProbeExprs(ix.plan.SAOPKeys, ix.plan.SAOPTail) {
 				if exprRefsColumnOrOuter(k) {
 					probeRowLocal = false
 					break
@@ -1110,22 +1059,17 @@ func (o *lockRowsOp) pgClassFilterOID() (uint32, bool) {
 	return uint32(d.Int), true
 }
 
-// Next implements the two-pass lock-then-yield protocol. First
-// call: drain the child chain (capturing TID per row), then run
-// the stamp pass (per-row PageSetHeapTupleLockOnly + WAL emit),
-// then yield the buffered rows. Subsequent calls return rows
-// from the buffer. EOF when the buffer is exhausted.
+// Next is ExecLockRows: it locks one row of the child after another as they are
+// asked for, so a cursor or a LIMIT locks no more rows than it returns. The scans
+// below hold no page lock between two calls.
 func (o *lockRowsOp) Next() (TupleSlot, error) {
-	if !o.drained {
-		if err := o.drainAndStamp(); err != nil {
-			return nil, err
-		}
+	o.current = pendingLockedRow{}
+	entry, err := o.nextLocked()
+	if err != nil {
+		return nil, err
 	}
-	if o.pos >= len(o.pending) {
-		return nil, EOF
-	}
-	entry := o.pending[o.pos]
-	o.pos++
+	o.current = entry
+	o.lockedAny = true
 	// When stampLock followed a committed-update chain, refetch the row
 	// from the live successor slot so callers see updated values.
 	if entry.newPtrValid {
@@ -1193,47 +1137,29 @@ func (o *lockRowsOp) Next() (TupleSlot, error) {
 	return ms, nil
 }
 
-// drainAndStamp runs phases 1 and 2 of the two-pass protocol:
-// pull every row from the child chain (capturing each row's
-// scan TID inline so the seqScan's curBlock/curSlot is
-// authoritative), then — once the child has hit EOF and
-// released all page RLocks — run the stamp pass that pins each
-// affected page exclusively, calls PageSetHeapTupleLockOnly,
-// and emits the row-lock WAL record.
-func (o *lockRowsOp) drainAndStamp() error {
-	o.drained = true
-	successCount := 0
-	// pgClassRelDropped (set in Open when the pending DROP this rowmark waited
-	// on committed): the child scan's 'rel'::regclass constant would re-resolve
-	// to a catalog miss — 42P01 — where PG's already-bound scan key just finds
-	// the pg_class tuple deleted and yields 0 rows. Skip the drain; the
-	// empty-pending rowmark retract below still runs. Design 0118-0117.
+// nextLocked reads the child up to the next row that it can lock.
+func (o *lockRowsOp) nextLocked() (pendingLockedRow, error) {
+	none := pendingLockedRow{}
+	// The relation of a pg_class row that is gone: 'rel'::regclass in the child
+	// would be an error now, where PostgreSQL finds no row. Design 0118-0117.
 	for !o.pgClassRelDropped {
-		// Stop once we have acquired enough successfully locked rows.
-		if o.maxDrain > 0 && successCount >= o.maxDrain {
-			_ = o.child.Close()
-			break
-		}
 		slot, err := o.child.Next()
 		if err == EOF {
 			break
 		}
 		if err != nil {
-			return err
+			return none, err
 		}
-		// Materialize at retention boundary: rows may be held until
-		// stampLock completes (potentially blocking on a concurrent xmax).
 		ms := slot.Materialize()
 		row := ms.Row()
 		entry := pendingLockedRow{row: row}
 		if o.plan.Recheck {
 			keep, err := o.lockAndRecheck(&entry)
 			if err != nil {
-				return err
+				return none, err
 			}
 			if keep {
-				o.pending = append(o.pending, entry)
-				successCount++
+				return entry, nil
 			}
 			continue
 		}
@@ -1269,7 +1195,7 @@ func (o *lockRowsOp) drainAndStamp() error {
 		if entry.haveTID {
 			successor, followed, epqSkipped, err := o.stampLock(entry.rel, entry.ptr)
 			if err != nil {
-				return err
+				return none, err
 			}
 			if epqSkipped {
 				// EPQ recheck rejected the updated row — the row no longer
@@ -1285,21 +1211,17 @@ func (o *lockRowsOp) drainAndStamp() error {
 			}
 		}
 		o.noteRows(&entry)
-		o.pending = append(o.pending, entry)
-		successCount++
+		return entry, nil
 	}
-	// intra-grant-inplace perm 10: a pg_class rowmark recorded up front that ends
-	// up locking no tuple (the relation was concurrently DELETEd and committed
-	// during our wait, so the scan now yields 0 rows) holds no lock in PG —
-	// retract the mark so a peer GRANT/REVOKE blocked behind it proceeds at once.
-	// Design 0118-0117.
-	if len(o.pending) == 0 && o.pgClassRowMarkOID != 0 {
+	// The mark of a pg_class row that turned out to be gone holds no lock, so a
+	// GRANT that waits for it goes on. Design 0118-0117.
+	if !o.lockedAny && o.pgClassRowMarkOID != 0 {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			im.ClearPgClassRowMark(o.pgClassRowMarkOID, o.pgClassRowMarkXID)
 		}
 		o.pgClassRowMarkOID = 0
 	}
-	return nil
+	return none, EOF
 }
 
 // lockMark is the junk column with the ctid of a locked relation's row.
@@ -2429,6 +2351,6 @@ func markHeapLockDirty(
 }
 
 func (o *lockRowsOp) Close() error {
-	o.pending = nil
+	o.current = pendingLockedRow{}
 	return o.child.Close()
 }

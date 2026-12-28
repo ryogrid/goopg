@@ -117,6 +117,8 @@ type extendedQueryResult struct {
 	store     *executor.RowStore
 	sent      int
 	suspended bool
+	// ended is set if the statement has ended its transaction, or began a block.
+	ended bool
 }
 
 type extendedQueryError struct {
@@ -620,13 +622,13 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 		defer func() {
 			if em == nil && werr == nil && portal.Statement != nil {
 				s.logExtendedDuration(start, "execute", portal.Statement.Name, portalName, portal.Statement.Query, portal.Params, true, sess)
-				// exec_execute_message: a completed statement that is not
-				// transaction control leaves XACT_FLAGS_PIPELINING set, so
-				// what follows before Sync runs in the pipeline's implicit
-				// transaction block. M0095-0004i5a.
-				if !isTransactionControlKeyword(leadingKeyword(portal.Statement.Query)) {
-					sess.SetPipelining(true)
-				} else {
+				// exec_execute_message: a completed statement whose transaction
+				// goes on leaves XACT_FLAGS_PIPELINING set, so what follows
+				// before Sync runs in the pipeline's implicit transaction
+				// block. M0095-0004i5a.
+				goesOn := connTx.pipeline != nil || portal.Result == nil || !portal.Result.ended
+				sess.SetPipelining(goesOn)
+				if !goesOn {
 					state.endPortals()
 				}
 			}
@@ -679,6 +681,9 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	// exec_execute_message. An empty query returns before ResetUsage there,
 	// so it logs nothing.
 	usage := startStatementUsage(sess)
+	if !connTx.InExplicit() {
+		sess.BeginImplicitTransaction(false) // lasts until Sync
+	}
 	defer func() {
 		if em == nil && werr == nil && !portal.Result.Empty {
 			s.showUsage(usage, "EXECUTE MESSAGE STATISTICS", sess, connTx)
@@ -806,6 +811,8 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	}
 
 	switch {
+	case isTransactionReadOnlyGUCStmt(upper) && s.cfg.hasStorage():
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 	case upper == "SHOW ALL":
 		rows := sess.AllDisplay()
 		descs := s.gucShortDescriptions()
@@ -843,6 +850,15 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			Rows:       [][][]byte{{[]byte(eff)}},
 			CommandTag: "SHOW",
 		}, nil
+	case strings.HasPrefix(upper, "SET CONSTRAINTS "), isSetTransaction(upper):
+		if s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
+		}
+		tag := "SET"
+		if strings.HasPrefix(upper, "SET CONSTRAINTS ") {
+			tag = "SET CONSTRAINTS"
+		}
+		return &extendedQueryResult{CommandTag: tag}, nil
 	// SET LOCAL SESSION AUTHORIZATION name — must be checked before the
 	// generic "SET LOCAL " case below, mirroring server/query.go's
 	// simple-query handling (M0119-0004: the extended-protocol fast path
@@ -885,22 +901,20 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	case strings.HasPrefix(upper, "SET LOCAL "):
 		body := matchable[len("SET LOCAL "):]
 		name, value, ok, err := splitSetFlattened(body)
+		if !ok && s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx) // the syntax error
+		}
 		if !ok {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: fmt.Sprintf("could not parse SET statement: %q", body)}
 		}
 		if err != nil {
 			return nil, &extendedQueryError{Code: errcodes.InvalidParameterValue, Message: err.Error()}
 		}
-		if !sess.InTransactionBlock() {
-			// An Execute outside a block is its own transaction: warn and
-			// validate only (see the simple-query handleSet).
-			if err := sess.CheckSet(name, value); err != nil {
-				return nil, gucSetError(err)
-			}
-			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
-		}
 		if err := sess.Set(name, value, true); err != nil {
 			return nil, gucSetError(err)
+		}
+		if !sess.InTransactionBlock() { // it lasts until Sync
+			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
 		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	// SET SESSION AUTHORIZATION name — track non-superuser role for privilege
@@ -924,14 +938,12 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			return nil, setRoleExtendedError(err)
 		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
-	case strings.HasPrefix(upper, "SET CONSTRAINTS "):
-		if s.cfg.hasStorage() {
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
-		}
-		return &extendedQueryResult{CommandTag: "SET CONSTRAINTS"}, nil
 	case strings.HasPrefix(upper, "SET "):
 		body := matchable[len("SET "):]
 		name, value, ok, err := splitSetFlattened(body)
+		if !ok && s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx) // the syntax error
+		}
 		if !ok {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: fmt.Sprintf("could not parse SET statement: %q", body)}
 		}
@@ -1166,7 +1178,7 @@ func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper
 	if trimmed == "" {
 		return "", "", "", true
 	}
-	matchable = strings.TrimSpace(strings.TrimRight(trimmed, ";"))
+	matchable = dropSessionScope(strings.TrimSpace(strings.TrimRight(trimmed, ";")))
 	// Only the first words are looked at, or all of a short text.
 	upper = strings.ToUpper(matchable[:min(len(matchable), 100)])
 	return trimmed, matchable, upper, false
@@ -1357,14 +1369,3 @@ func (pr *payloadReader) readCString() (string, error) {
 }
 
 func (pr *payloadReader) done() bool { return pr.off == len(pr.buf) }
-
-// isTransactionControlKeyword reports whether a statement's leading keyword
-// makes it transaction control (exec_execute_message's is_xact_command
-// check), which finishes the transaction instead of pipelining.
-func isTransactionControlKeyword(kw string) bool {
-	switch kw {
-	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE":
-		return true
-	}
-	return false
-}

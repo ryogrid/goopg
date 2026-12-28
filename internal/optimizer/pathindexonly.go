@@ -310,9 +310,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		// Only Scan with `((hundred = 42) AND (unique1 = ANY (…)))`.
 		if sa := restrictionSAOPOnColumn(cat, tbl, idx, n, conjuncts); len(sa) > 0 {
 			clauses = append(clauses, sa...)
-			if n+1 < len(idx.Columns) && sa[0].saopOp == parser.OpUnknown {
-				clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, n+1, conjuncts)...)
-			}
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, sa[0], conjuncts)...)
 			bound = boundIndexColumns(clauses)
 		}
 	}
@@ -325,9 +323,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		// leading range) — PG's Index Only Scan with
 		// `((thousand = ANY (…)) AND (tenthous > 7550))`.
 		clauses = saop
-		if len(idx.Columns) > 1 && saop[0].saopOp == parser.OpUnknown {
-			clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, 1, conjuncts)...)
-		}
+		clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, saop[0], conjuncts)...)
 		bound = boundIndexColumns(clauses)
 	case !plainRestrictionBindsOnlyPrefix(cat, tbl, idx, conjuncts, len(clauses)):
 		// M0146-0061: with no equality on the leading column, the plain
@@ -583,22 +579,7 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	case trailing:
 		sel, boundSel, numSAScans = trailingSAOPSelectivity(cat, rel, tbl, idx, clauses, trailingAt, relTuples, extractFilterConjuncts(rel.baseLeaf))
 	case isSAOP:
-		// M0148-0001c3a4 (h): scalararraysel over the array, times the
-		// equality prefix ahead of it ((i)) and the bounds on the column
-		// after it, one descent per element — the plain producer's SAOP
-		// pricing.
-		sel = clampSelectivity(clauseSelectivity(saopPricedClause(cat, tbl, idx, clauses[saopAt]), rel.baseLeaf))
-		if saopAt > 0 {
-			eqSel, _ := restrictionIndexSelectivity(tbl, idx, clauses[:saopAt], relTuples)
-			sel = clampSelectivity(sel * eqSel)
-		}
-		if len(clauses) > saopAt+1 {
-			sel = clampSelectivity(sel * rangeIndexSelectivity(rel.baseLeaf, extractFilterConjuncts(rel.baseLeaf), clauses[saopAt+1:]))
-		}
-		numSAScans = saopDescents(clauses[saopAt])
-		for _, q := range clauses[saopAt].saopColQuals {
-			sel = clampSelectivity(sel * clauseSelectivity(q.local, rel.baseLeaf))
-		}
+		sel, numSAScans = saopClausesSelectivity(cat, rel.baseLeaf, tbl, idx, clauses, saopAt, relTuples, extractFilterConjuncts(rel.baseLeaf))
 	case clausesSkipRange(clauses) > 0:
 		// M0148-0001c3a4 (j): a skip scan's range on a later column —
 		// btcostestimate's skip arrays over the skipped prefix (one descent

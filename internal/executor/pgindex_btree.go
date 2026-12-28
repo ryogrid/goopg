@@ -281,10 +281,18 @@ func (ctx *Context) indexEntryKey(idx *catalog.Index, cols []catalog.Column, row
 	return ctx.indexRowKey(idx, cols, row, tid, catalog.NullKeyedIndexEntries(), nil)
 }
 
-// indexRowProbeKey — see indexEntryKey. A probe never keeps NULLs: a NULL
-// key value matches nothing, so there is no probe.
+// probeKeepsNulls says that NULL is equal to NULL in idx, which has entries for
+// them: a probe looks for them as for other values (_bt_check_unique without
+// anynullkeys).
+func (ctx *Context) probeKeepsNulls(idx *catalog.Index) bool {
+	return idx.NullsNotDistinct && catalog.NullKeyedIndexEntries() && ctx.pgIndexKeyDesc(idx) != nil
+}
+
+// indexRowProbeKey — see indexEntryKey. A probe keeps NULLs for an index with
+// NULLS NOT DISTINCT only: elsewhere a NULL key value matches nothing, so there is
+// no probe.
 func (ctx *Context) indexRowProbeKey(idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
-	return ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, false, nil)
+	return ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, ctx.probeKeepsNulls(idx), nil)
 }
 
 // indexRowKey is both; known is that of indexRowKeyValuesWithExprs.
@@ -498,12 +506,17 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 // misses, it is a key that hits something else.
 //
 // A nil key with a nil error keeps `encodeArbiterKey`'s meaning: a NULL
-// conflict-key column never conflicts, so there is no probe and no entry.
+// conflict-key column never conflicts, so there is no probe and no entry
+// (but see probeKeepsNulls).
 // Expression arbiter columns (`ArbiterColumns[i] == -1`) only ever appear on
 // indexes `buildPGIndexKeyDesc` refuses, which resolve to a nil descriptor and
 // keep the blob path whole.
 func (ctx *Context) arbiterProbeKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, pos int) ([]byte, error) {
-	return ctx.arbiterKey(oc, tbl, row, storage.ItemPointer{}, pos, false, nil)
+	return ctx.arbiterKey(oc, tbl, row, storage.ItemPointer{}, pos, ctx.arbiterKeepsNulls(oc), nil)
+}
+
+func (ctx *Context) arbiterKeepsNulls(oc *optimizer.OnConflictPlan) bool {
+	return oc != nil && oc.ArbiterIndex != nil && ctx.probeKeepsNulls(oc.ArbiterIndex)
 }
 
 // arbiterEntryKey — see arbiterProbeKey.

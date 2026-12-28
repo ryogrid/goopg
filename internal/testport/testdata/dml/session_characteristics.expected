@@ -1,0 +1,283 @@
+-- SET SESSION CHARACTERISTICS sets the defaults of the transactions to come (JDBC: setReadOnly, setTransactionIsolation)
+create table sc (a int);
+CREATE TABLE
+set session characteristics as transaction isolation level repeatable read, read only, deferrable;
+SET
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ repeatable read
+(1 row)
+
+show default_transaction_read_only;
+ default_transaction_read_only 
+-------------------------------
+ on
+(1 row)
+
+show default_transaction_deferrable;
+ default_transaction_deferrable 
+--------------------------------
+ on
+(1 row)
+
+show transaction_isolation;
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+show transaction_read_only;
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+insert into sc values (1);
+ERROR:  cannot execute INSERT in a read-only transaction
+begin;
+BEGIN
+show transaction_isolation;
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+show transaction_deferrable;
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+insert into sc values (1);
+ERROR:  cannot execute INSERT in a read-only transaction
+rollback;
+ROLLBACK
+begin isolation level read committed read write;
+BEGIN
+show transaction_isolation;
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+insert into sc values (1);
+INSERT 0 1
+commit;
+COMMIT
+set session characteristics as transaction read write not deferrable isolation level read committed;
+SET
+insert into sc values (2);
+INSERT 0 1
+-- not the transaction that is open
+begin;
+BEGIN
+set session characteristics as transaction isolation level serializable read only;
+SET
+show transaction_isolation;
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+show transaction_read_only;
+ transaction_read_only 
+-----------------------
+ off
+(1 row)
+
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ serializable
+(1 row)
+
+insert into sc values (3);
+INSERT 0 1
+rollback;
+ROLLBACK
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ read committed
+(1 row)
+
+show default_transaction_read_only;
+ default_transaction_read_only 
+-------------------------------
+ off
+(1 row)
+
+-- LOCAL
+begin;
+BEGIN
+set local session characteristics as transaction isolation level serializable;
+SET
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ serializable
+(1 row)
+
+commit;
+COMMIT
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ read committed
+(1 row)
+
+set local session characteristics as transaction read only;
+SET
+show default_transaction_read_only;
+ default_transaction_read_only 
+-------------------------------
+ off
+(1 row)
+
+-- the last mode counts
+set session characteristics as transaction read only, read write;
+SET
+show default_transaction_read_only;
+ default_transaction_read_only 
+-------------------------------
+ off
+(1 row)
+
+set session session characteristics as transaction isolation level read uncommitted;
+SET
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ read uncommitted
+(1 row)
+
+reset default_transaction_isolation;
+RESET
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ read committed
+(1 row)
+
+-- in one message, and in a function
+set session characteristics as transaction read only\; show transaction_read_only;
+SET
+ transaction_read_only 
+-----------------------
+ off
+(1 row)
+
+set session characteristics as transaction read write;
+SET
+do $$ begin set session characteristics as transaction isolation level serializable; end $$;
+DO
+show default_transaction_isolation;
+ default_transaction_isolation 
+-------------------------------
+ serializable
+(1 row)
+
+reset all;
+RESET
+set characteristics as transaction read only;
+ERROR:  syntax error at or near "as"
+LINE 1: set characteristics as transaction read only;
+                            ^
+set local characteristics as transaction read only;
+ERROR:  syntax error at or near "as"
+LINE 1: set local characteristics as transaction read only;
+                                  ^
+set session characteristics as transaction;
+ERROR:  syntax error at or near ";"
+LINE 1: set session characteristics as transaction;
+                                                  ^
+set session characteristics as transaction isolation level snapshot;
+ERROR:  syntax error at or near "snapshot"
+LINE 1: ...ion characteristics as transaction isolation level snapshot;
+                                                              ^
+set session characteristics transaction read only;
+ERROR:  syntax error at or near "transaction"
+LINE 1: set session characteristics transaction read only;
+                                    ^
+set session characteristics = 1;
+ERROR:  unrecognized configuration parameter "characteristics"
+set characteristics = 1;
+ERROR:  unrecognized configuration parameter "characteristics"
+set session characteristics.a = 1;
+SET
+show characteristics.a;
+ characteristics.a 
+-------------------
+ 1
+(1 row)
+
+set default_transaction_read_only = on\; insert into sc values (4)\; show transaction_read_only;
+SET
+INSERT 0 1
+ transaction_read_only 
+-----------------------
+ off
+(1 row)
+
+insert into sc values (5);
+ERROR:  cannot execute INSERT in a read-only transaction
+set default_transaction_read_only = off;
+SET
+-- SET SESSION name is SET name
+set session work_mem = '1MB';
+SET
+show work_mem;
+ work_mem 
+----------
+ 1MB
+(1 row)
+
+set session work_mem to default;
+SET
+set session foo.a = 1;
+SET
+show foo.a;
+ foo.a 
+-------
+ 1
+(1 row)
+
+set session time zone 'UTC';
+SET
+show timezone;
+ TimeZone 
+----------
+ UTC
+(1 row)
+
+set session = 1;
+ERROR:  unrecognized configuration parameter "session"
+set session session = 1;
+ERROR:  unrecognized configuration parameter "session"
+set session search_path to public, pg_catalog;
+SET
+show search_path;
+    search_path     
+--------------------
+ public, pg_catalog
+(1 row)
+
+set session role none;
+SET
+set session nothing = 1;
+ERROR:  unrecognized configuration parameter "nothing"
+set session nothing;
+ERROR:  syntax error at or near ";"
+LINE 1: set session nothing;
+                           ^
+select * from sc order by a;
+ a 
+---
+ 1
+ 2
+ 4
+(3 rows)
+
+drop table sc;
+DROP TABLE

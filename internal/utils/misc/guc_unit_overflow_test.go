@@ -2,32 +2,26 @@ package misc
 
 import "testing"
 
-// TestParseIntWithUnitRejectsOverflow is the review/260831-2 UT-3 guard.
-// convertUnit computed `n * mul / div` unchecked, so a huge unit-suffixed GUC
-// value wrapped silently instead of being rejected. PG 18.3 answers both of
-// these with `invalid value for parameter … HINT: Value exceeds integer range.`
-// (verified against the oracle on port 65438).
-func TestParseIntWithUnitRejectsOverflow(t *testing.T) {
-	cases := []struct {
+// TestParseIntRejectsOverflow: a value that does not fit has to be an error with
+// a hint, whatever its unit.
+func TestParseIntRejectsOverflow(t *testing.T) {
+	for _, c := range []struct {
 		in     string
 		native Unit
 	}{
-		{"9000000TB", UnitKB},             // work_mem
-		{"9223372036854775d", UnitMs},     // statement_timeout
-		{"9223372036854775807TB", UnitKB}, //
-	}
-	for _, c := range cases {
-		got, err := parseIntWithUnit(c.in, c.native)
-		if err == nil {
-			t.Errorf("parseIntWithUnit(%q) = %d, want an out-of-range error", c.in, got)
+		{"9000000TB", UnitKB},
+		{"9223372036854775d", UnitMs},
+		{"9223372036854775807TB", UnitKB},
+		{"2TB", UnitKB},
+		{"99999999999999999999", UnitNone},
+	} {
+		if got, hint, ok := parseInt(c.in, c.native); ok || hint != intRangeHint {
+			t.Errorf("parseInt(%q) = %d, %q, %v", c.in, got, hint, ok)
 		}
 	}
-
-	// Values that do fit must still convert exactly.
-	if got, err := parseIntWithUnit("8MB", UnitKB); err != nil || got != 8*1024 {
-		t.Errorf("parseIntWithUnit(\"8MB\", UnitKB) = %d, %v; want 8192, nil", got, err)
-	}
-	if got, err := parseIntWithUnit("1500ms", UnitMs); err != nil || got != 1500 {
-		t.Errorf("parseIntWithUnit(\"1500ms\", UnitMs) = %d, %v; want 1500, nil", got, err)
+	for in, want := range map[string]int64{"8MB": 8 * 1024, "1.5MB": 1536, "0x10kB": 16, "010": 8, "1e3": 1000, " 1 MB ": 1024, "100000B": 98} {
+		if got, _, ok := parseInt(in, UnitKB); !ok || got != want {
+			t.Errorf("parseInt(%q) = %d, %v; want %d", in, got, ok, want)
+		}
 	}
 }

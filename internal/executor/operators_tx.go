@@ -374,7 +374,7 @@ func (o *transactionOp) clearCtxTransaction() {
 // sub-XID so they can be selectively aborted by execRollbackTo.
 func (o *transactionOp) execSavepoint() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -419,7 +419,7 @@ func (o *transactionOp) startSavepoint(sess *BasicSession) error {
 // committed and restores the effective writer XID to the parent level.
 func (o *transactionOp) execRelease() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "RELEASE SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -446,7 +446,7 @@ func (o *transactionOp) execRelease() error {
 // entry with a new sub-XID for continued use.
 func (o *transactionOp) execRollbackTo() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -486,6 +486,12 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Session == nil {
 		return nil, EOF
 	}
+	if o.stmt.Session {
+		if err := o.setDefaults(); err != nil {
+			return nil, err
+		}
+		return nil, EOF
+	}
 	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 		o.ctx.AddWarningWithHint("25P01", "SET TRANSACTION can only be used in transaction blocks", "")
 	}
@@ -509,6 +515,45 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 		return nil, &ExecError{Code: "0A000", Message: err.Error()}
 	}
 	return nil, o.ctx.SetIsolation(level)
+}
+
+// setDefaults is SET SESSION CHARACTERISTICS AS TRANSACTION: it changes the
+// default_transaction_* settings, not the current transaction.
+func (o *setTransactionOp) setDefaults() error {
+	set := func(name, value string) error {
+		if o.ctx.SetSetting == nil {
+			return &ExecError{Code: "0A000", Message: "SET is not supported in this executor context"}
+		}
+		if err := o.ctx.SetSetting(name, value, o.stmt.Local); err != nil {
+			return execErrorFromGUCError(0, err)
+		}
+		return nil
+	}
+	s := o.stmt
+	o.ctx.keepXactReadOnly()
+	if s.IsolationLevel != "" {
+		if err := set("default_transaction_isolation", s.IsolationLevel); err != nil {
+			return err
+		}
+	}
+	for _, m := range []struct {
+		name    string
+		on, off bool
+	}{
+		{"default_transaction_read_only", s.ReadOnly, s.ReadWrite},
+		{"default_transaction_deferrable", s.Deferrable, s.NotDeferrable},
+	} {
+		value := "off"
+		if m.on {
+			value = "on"
+		}
+		if m.on || m.off {
+			if err := set(m.name, value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // setConstraintsOp applies a SET CONSTRAINTS { ALL | name [, ...] }

@@ -1517,7 +1517,7 @@ func DecodeRowInto(dst Row, cols []catalog.Column, data []byte) error {
 //     through slot.Materialize(), which calls cloneRowOwned to
 //     deep-copy arena bytes into owned []byte. The 4 retention
 //     sites (executor.Run, sortOp.Open, windowOp.Open,
-//     lockRowsOp.drainAndStamp) already do this.
+//     lockRowsOp.nextLocked) already do this.
 //
 // arena == nil falls back to the legacy `make([]byte)` path —
 // behaviour byte-for-byte identical to DecodeRowInto.

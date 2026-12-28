@@ -55,7 +55,7 @@ func (o *reindexOp) Open(ctx *Context) error {
 		stmtType = "REINDEX CONCURRENTLY"
 	}
 	if stmtType != "" {
-		if err := preventInTransactionBlock(ctx, stmtType); err != nil {
+		if err := runsOwnTransactions(ctx, stmtType); err != nil {
 			return err
 		}
 	}
@@ -1079,7 +1079,7 @@ func (o *reindexOp) reindexPartitions(tbl *catalog.Table, root *catalog.Index) e
 	if root != nil {
 		stmtType, kind, rel = "REINDEX INDEX", "index", root.Name
 	}
-	if err := preventInTransactionBlock(o.ctx, stmtType); err != nil {
+	if err := runsOwnTransactions(o.ctx, stmtType); err != nil {
 		if ee, ok := err.(*ExecError); ok {
 			ee.Context = fmt.Sprintf("while reindexing partitioned %s \"%s.%s\"", kind, cmp.Or(tbl.Schema, "public"), rel)
 		}

@@ -767,15 +767,14 @@ func TestPort_PgBasebackup011InPlaceTablespace(t *testing.T) {
 	}
 
 	// Create an in-place tablespace. allow_in_place_tablespaces is PGC_SUSET
-	// and the SET + CREATE must share a single session, so run both through one
-	// `psql -c` simple-query (mirrors upstream's safe_psql heredoc). c.Query
-	// uses the extended protocol (one statement per call) and would not carry
-	// the SET into the CREATE.
+	// and the SET + CREATE must share a single session, but not a message:
+	// CREATE TABLESPACE cannot run in the implicit block of several statements.
+	// (safe_psql reads a script, too.)
 	libDir := filepath.Join(repoRoot(t), "postgres", "local_install", "lib")
 	psqlCmd := exec.Command(psqlBin,
 		"-h", host, "-p", port, "-U", "postgres",
 		"-v", "ON_ERROR_STOP=1",
-		"-c", "SET allow_in_place_tablespaces = on; CREATE TABLESPACE inplace LOCATION ''")
+		"-c", "SET allow_in_place_tablespaces = on", "-c", "CREATE TABLESPACE inplace LOCATION ''")
 	psqlCmd.Env = append(os.Environ(), "PGPASSWORD=", "LD_LIBRARY_PATH="+libDir)
 	if out, err := psqlCmd.CombinedOutput(); err != nil {
 		t.Fatalf("create in-place tablespace failed: %v\noutput:\n%s", err, string(out))

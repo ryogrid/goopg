@@ -1,0 +1,80 @@
+-- An index scan with a parameter of a nested loop takes arrays of its own table before,
+-- between and behind the join conditions.
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE pi (a int, k int, b int, t text);
+INSERT INTO pi SELECT i % 50, i / 50, i % 4, 'x' || i FROM generate_series(1, 100000) i;
+CREATE INDEX pi_akb ON pi (a, k, b);
+VACUUM ANALYZE pi;
+CREATE TABLE po (v int, u text, k int, b int);
+INSERT INTO po SELECT i, 'u' || i, i * 7 % 71, i % 4 FROM generate_series(1, 20) i;
+INSERT INTO po VALUES (21, 'null', NULL, 1), (22, 'none', -1, 2);
+ANALYZE po;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.* FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4);
+SELECT o.v, pi.* FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4) ORDER BY 1, 2, 4 LIMIT 6;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM po o LEFT JOIN pi ON pi.k = o.k AND pi.a IN (4, 3, 4, NULL) AND pi.b = o.b;
+SELECT o.v, pi.t FROM po o LEFT JOIN pi ON pi.k = o.k AND pi.a IN (4, 3, 4, NULL) AND pi.b = o.b ORDER BY 1, 2;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.b IN (1, 2);
+SELECT count(*), sum(o.v), max(pi.t) FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.b IN (1, 2);
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.b > 1;
+SELECT count(*), sum(o.v), max(pi.t) FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.b > 1;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.a > 3 AND pi.t > 'x2';
+SELECT count(*), sum(o.v), max(pi.t) FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.a > 3 AND pi.t > 'x2';
+-- index-only
+EXPLAIN (COSTS OFF) SELECT v FROM po o WHERE EXISTS (SELECT FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4));
+SELECT count(*), sum(v) FROM po o WHERE EXISTS (SELECT FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4));
+EXPLAIN (COSTS OFF) SELECT v FROM po o WHERE NOT EXISTS (SELECT FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4));
+SELECT v FROM po o WHERE NOT EXISTS (SELECT FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4)) ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT o.v, (SELECT max(b) FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4)) FROM po o;
+SELECT o.v, (SELECT max(b) FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4)) FROM po o ORDER BY 1 DESC LIMIT 5;
+-- a bitmap
+SET enable_indexscan = off;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.a > 3 AND pi.t > 'x2';
+SELECT count(*), sum(o.v), max(pi.t) FROM po o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4, 5) AND pi.a > 3 AND pi.t > 'x2';
+RESET enable_indexscan;
+-- a cache of the inner rows
+CREATE TABLE pm AS SELECT i AS v, repeat('p', 50) AS p, i % 5 * 7 AS k, i % 2 AS b FROM generate_series(1, 400) i;
+ANALYZE pm;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM po o JOIN pi ON pi.k = o.k AND pi.a = 3 AND pi.b IN (1, 2);
+SELECT count(*), sum(o.v), max(pi.t) FROM po o JOIN pi ON pi.k = o.k AND pi.a = 3 AND pi.b IN (1, 2);
+EXPLAIN (COSTS OFF) SELECT o.v, pi.t FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4) AND pi.b = o.b;
+SELECT count(*), sum(o.v), min(pi.t), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4) AND pi.b = o.b;
+EXPLAIN (COSTS OFF) SELECT o.v, pi.b FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4);
+SELECT count(*), sum(o.v), sum(pi.b) FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4);
+SET enable_memoize = off;
+SELECT count(*), sum(o.v), sum(pi.b) FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4);
+SELECT count(*), sum(o.v), min(pi.t), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4) AND pi.b = o.b;
+RESET enable_memoize;
+-- parallel
+SET max_parallel_workers_per_gather = 2;
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4);
+SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k AND pi.a IN (3, 4);
+EXPLAIN (COSTS OFF) SELECT count(*), sum(o.v) FROM pm o WHERE EXISTS (SELECT FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4) AND pi.b > 1);
+SELECT count(*), sum(o.v) FROM pm o WHERE EXISTS (SELECT FROM pi WHERE pi.k = o.k AND pi.a IN (3, 4) AND pi.b > 1);
+EXPLAIN (COSTS OFF) SELECT count(*), sum(o.v) FROM pm o LEFT JOIN pi ON pi.k = o.k AND pi.a IN (3, 4) AND pi.b = o.b;
+SELECT count(*), sum(o.v) FROM pm o LEFT JOIN pi ON pi.k = o.k AND pi.a IN (3, 4) AND pi.b = o.b;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k + o.b AND pi.a IN (3, 4);
+SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k + o.b AND pi.a IN (3, 4);
+SET enable_memoize = off;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k + o.b AND pi.a IN (3, 4);
+SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k + o.b AND pi.a IN (3, 4);
+EXPLAIN (COSTS OFF) SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k AND pi.a = 3 AND pi.b > 1;
+SELECT count(*), sum(o.v), max(pi.t) FROM pm o JOIN pi ON pi.k = o.k AND pi.a = 3 AND pi.b > 1;
+RESET ALL;
+SET max_parallel_workers_per_gather = 0;
+-- writes, and partitions
+EXPLAIN (COSTS OFF) UPDATE pi SET t = o.u FROM po o WHERE pi.k = o.k AND pi.a IN (3, 4) AND o.v < 3;
+UPDATE pi SET t = o.u FROM po o WHERE pi.k = o.k AND pi.a IN (3, 4) AND o.v < 3 RETURNING pi.*;
+CREATE TABLE pp (a int, k int, t text) PARTITION BY LIST (a);
+CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (0, 1, 2, 3);
+CREATE TABLE pp2 PARTITION OF pp DEFAULT;
+INSERT INTO pp SELECT a, k, t FROM pi;
+CREATE INDEX ON pp (a, k);
+VACUUM ANALYZE pp;
+EXPLAIN (COSTS OFF) SELECT o.v, pp.t FROM po o JOIN pp ON pp.k = o.k AND pp.a IN (3, 4);
+SELECT o.v, pp.a, pp.t FROM po o JOIN pp ON pp.k = o.k AND pp.a IN (3, 4) ORDER BY 1, 2 LIMIT 4;
+DROP TABLE pi, po, pm, pp;

@@ -110,7 +110,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (
 	default:
 		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 	}
-	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 	scoped := !lowered
 	if cacheable {
 		if cached, ok := ctx.subqCacheGet(cacheKey, scoped); ok {
@@ -136,7 +136,7 @@ func rowSublinkReadRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context, l
 		defer ctx.pushOuterRow(slot, x.OuterRowPad)()
 	}
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return nil, err
 	}
