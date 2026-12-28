@@ -15291,8 +15291,9 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 	}
 	// Only this database's relations live in the renamed schema.
 	var movedSequences []*Table
+	in := func(schema string) bool { return schema == old || schema == "" && old == "public" }
 	for k, tbl := range n.tables {
-		if tbl.Schema != old {
+		if !in(tbl.Schema) {
 			continue
 		}
 		newK := key(parser.ObjectName{Schema: new, Name: tbl.Name})
@@ -15308,7 +15309,7 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		}
 	}
 	for k, idx := range n.indexes {
-		if idx.Schema != old {
+		if !in(idx.Schema) {
 			continue
 		}
 		newK := key(parser.ObjectName{Schema: new, Name: idx.Name})

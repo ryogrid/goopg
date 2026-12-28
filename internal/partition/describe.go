@@ -28,7 +28,11 @@ type cached struct {
 }
 
 func (c *cached) current(parent *catalog.Table) bool {
-	return c != nil && c.desc.Parent == parent && slices.Equal(c.key, parent.PartitionKey) && slices.Equal(c.exprs, parent.PartitionKeyExprs)
+	return c != nil && c.desc.Parent == parent && slices.Equal(c.key, parent.PartitionKey) && slices.Equal(c.exprs, parent.PartitionKeyExprs) &&
+		// goopg has types by name, and a type can get another one.
+		!slices.ContainsFunc(c.desc.Key.Cols, func(k KeyCol) bool {
+			return k.AttNum >= 0 && parent.Columns[k.AttNum].Type.Name != k.Type.Name
+		})
 }
 
 // source is what a descriptor was built from. Another change of the catalog

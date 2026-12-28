@@ -1,0 +1,232 @@
+-- DDL of postgres_fdw partitions that is rolled back, and what follows it.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server l foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server l options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create schema r;
+CREATE SCHEMA
+create table r.p1 (a int, b text, c int, "R d" numeric);
+CREATE TABLE
+create table r.p2 (c int, b text, a int, d numeric);
+CREATE TABLE
+create table r.p3 (a int, bb text, c int, d numeric);
+CREATE TABLE
+create table r.p4 (a int, b text, c int, d numeric);
+CREATE TABLE
+create table m (a int, b text, c int default 7, d numeric) partition by range (a);
+CREATE TABLE
+create foreign table m1 partition of m for values from (0) to (10) server l options (schema_name 'r', table_name 'p1');
+CREATE FOREIGN TABLE
+alter foreign table m1 alter d options (add column_name 'R d');
+ALTER FOREIGN TABLE
+create foreign table m2 (c int, b text, a int, d numeric) server l options (schema_name 'r', table_name 'p2');
+CREATE FOREIGN TABLE
+alter table m attach partition m2 for values from (10) to (20);
+ALTER TABLE
+create foreign table m3 partition of m for values from (20) to (30) server l options (schema_name 'r', table_name 'p3');
+CREATE FOREIGN TABLE
+alter foreign table m3 alter b options (add column_name 'bb');
+ALTER FOREIGN TABLE
+create table m4 partition of m for values from (30) to (40);
+CREATE TABLE
+create table lp partition of m for values from (40) to (60) partition by list (c);
+CREATE TABLE
+create foreign table lp1 partition of lp for values in (7) server l options (schema_name 'r', table_name 'p4');
+CREATE FOREIGN TABLE
+create table lp2 partition of lp default;
+CREATE TABLE
+insert into m values (1, 'one', 1, 1.5), (11, 'el', 2, 2.5), (21, 'tw', 3, 3.5), (31, 'th', 4, 4.5), (41, 'fo', 7, 5.5), (42, 'fz', 8, 6.5);
+INSERT 0 6
+begin;
+BEGIN
+alter table m rename b to bee;
+ALTER TABLE
+alter foreign table m1 alter bee options (add column_name 'b');
+ALTER FOREIGN TABLE
+alter table m drop column d;
+ALTER TABLE
+alter table m add column f int;
+ALTER TABLE
+alter table m detach partition m2;
+ALTER TABLE
+drop foreign table m3;
+DROP FOREIGN TABLE
+rollback;
+ROLLBACK
+select tableoid::regclass, * from m order by a;
+ tableoid | a  |  b  | c |  d  
+----------+----+-----+---+-----
+ m1       |  1 | one | 1 | 1.5
+ m2       | 11 | el  | 2 | 2.5
+ m3       | 21 | tw  | 3 | 3.5
+ m4       | 31 | th  | 4 | 4.5
+ lp1      | 41 | fo  | 7 | 5.5
+ lp2      | 42 | fz  | 8 | 6.5
+(6 rows)
+
+begin;
+BEGIN
+savepoint s;
+SAVEPOINT
+alter foreign table m1 options (set table_name 'p2');
+ALTER FOREIGN TABLE
+alter server l options (add fetch_size '1');
+ALTER SERVER
+alter table m rename to mz;
+ALTER TABLE
+alter table m2 rename to m2z;
+ALTER TABLE
+rollback to s;
+ROLLBACK
+alter table m alter c drop default;
+ALTER TABLE
+alter table m2 rename a to aa;
+ERROR:  cannot rename inherited column "a"
+commit;
+ROLLBACK
+begin;
+BEGIN
+alter table m detach partition m2;
+ALTER TABLE
+alter table m2 rename a to aa;
+ALTER TABLE
+alter table m2 rename aa to a;
+ALTER TABLE
+alter table m attach partition m2 for values from (10) to (15);
+ALTER TABLE
+commit;
+COMMIT
+insert into m values (16, 'none', 1, 1);
+ERROR:  no partition of relation "m" found for row
+DETAIL:  Partition key of the failing row contains (a) = (16).
+insert into m values (13, 'yes', 1, 1);
+INSERT 0 1
+select tableoid::regclass, * from m order by a;
+ tableoid | a  |  b  | c |  d  
+----------+----+-----+---+-----
+ m1       |  1 | one | 1 | 1.5
+ m2       | 11 | el  | 2 | 2.5
+ m2       | 13 | yes | 1 |   1
+ m3       | 21 | tw  | 3 | 3.5
+ m4       | 31 | th  | 4 | 4.5
+ lp1      | 41 | fo  | 7 | 5.5
+ lp2      | 42 | fz  | 8 | 6.5
+(7 rows)
+
+insert into m (a) values (5), (14) returning *;
+ a  | b | c | d 
+----+---+---+---
+  5 |   | 7 |  
+ 14 |   | 7 |  
+(2 rows)
+
+INSERT 0 2
+begin;
+BEGIN
+alter table m drop column d cascade;
+ALTER TABLE
+savepoint a;
+SAVEPOINT
+alter table m add column d text;
+ALTER TABLE
+select * from m1;
+ERROR:  column "d" does not exist
+CONTEXT:  remote SQL command: SELECT a, b, c, d FROM r.p1
+rollback to a;
+ROLLBACK
+commit;
+COMMIT
+select tableoid::regclass, * from m order by a;
+ tableoid | a  |  b  | c 
+----------+----+-----+---
+ m1       |  1 | one | 1
+ m1       |  5 |     | 7
+ m2       | 11 | el  | 2
+ m2       | 13 | yes | 1
+ m2       | 14 |     | 7
+ m3       | 21 | tw  | 3
+ m4       | 31 | th  | 4
+ lp1      | 41 | fo  | 7
+ lp2      | 42 | fz  | 8
+(9 rows)
+
+update m set a = 3 where a = 13 returning tableoid::regclass, *;
+ tableoid | a |  b  | c 
+----------+---+-----+---
+ m2       | 3 | yes | 1
+(1 row)
+
+UPDATE 1
+update m set a = 35 where a = 14 returning tableoid::regclass, *;
+ tableoid | a  | b | c 
+----------+----+---+---
+ m2       | 35 |   | 7
+(1 row)
+
+UPDATE 1
+update m set a = 14 where a = 35 returning tableoid::regclass, *;
+ tableoid | a | b | c 
+----------+---+---+---
+(0 rows)
+
+UPDATE 0
+create table lx (like m including all);
+CREATE TABLE
+alter table m attach partition lx for values from (15) to (20);
+ALTER TABLE
+create index on m (a);
+CREATE INDEX
+alter table m add primary key (a);
+ERROR:  cannot create unique index on partitioned table "m"
+DETAIL:  Table "m" contains partitions that are foreign tables.
+insert into m (a) values (16);
+INSERT 0 1
+select tableoid::regclass, * from m order by a;
+ tableoid | a  |  b  | c 
+----------+----+-----+---
+ m1       |  1 | one | 1
+ m1       |  5 |     | 7
+ m2       |  3 | yes | 1
+ m2       | 11 | el  | 2
+ m2       | 35 |     | 7
+ lx       | 16 |     | 7
+ m3       | 21 | tw  | 3
+ m4       | 31 | th  | 4
+ lp1      | 41 | fo  | 7
+ lp2      | 42 | fz  | 8
+(10 rows)
+
+alter table m1 no inherit m;
+ERROR:  cannot change inheritance of a partition
+alter foreign table m1 alter a drop not null;
+ALTER FOREIGN TABLE
+alter table m alter a set not null;
+ALTER TABLE
+alter table lp detach partition lp1;
+ALTER TABLE
+drop server l;
+ERROR:  cannot drop server l because other objects depend on it
+DETAIL:  user mapping for postgres on server l depends on server l
+foreign table m1 depends on server l
+foreign table m2 depends on server l
+foreign table m3 depends on server l
+foreign table lp1 depends on server l
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop server l cascade;
+NOTICE:  drop cascades to 5 other objects
+DETAIL:  drop cascades to user mapping for postgres on server l
+drop cascades to foreign table m1
+drop cascades to foreign table m2
+drop cascades to foreign table m3
+drop cascades to foreign table lp1
+DROP SERVER
+select tableoid::regclass, * from m order by a;
+ tableoid | a  | b  | c 
+----------+----+----+---
+ lx       | 16 |    | 7
+ m4       | 31 | th | 4
+ lp2      | 42 | fz | 8
+(3 rows)
+

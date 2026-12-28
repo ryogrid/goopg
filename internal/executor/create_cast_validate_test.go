@@ -126,7 +126,7 @@ func TestValidateCreateCast(t *testing.T) {
 				im = catalog.NewInMemory()
 				im.RegisterCast(tc.priorCastSource, tc.priorCastTarget, "", "b", 0)
 			}
-			err := validateCreateCast(s, tc.routine, im)
+			err := validateCreateCast(s, tc.routine, im, 0, 0)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("expected success, got error: %v", err)

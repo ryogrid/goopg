@@ -35,6 +35,16 @@ func TestPort_TableScripts(t *testing.T) { runOracleScripts(t, "tables") }
 // functions, domains and the output of values.
 func TestPort_TypeScripts(t *testing.T) { runOracleScripts(t, "types") }
 
+// TestPort_ForeignPartitionScripts does the same for testdata/foreign_partitions:
+// DDL of partitioned tables with postgres_fdw partitions. The server restarts after
+// each group of DDL.
+func TestPort_ForeignPartitionScripts(t *testing.T) {
+	if restartMode(t) == "" {
+		t.Setenv("GOOPG_SCRIPT_RESTART", "fast")
+	}
+	runOracleScripts(t, "foreign_partitions")
+}
+
 func runOracleScripts(t *testing.T, dir string) {
 	if testing.Short() {
 		t.Skip("skipping cluster test in short mode")
