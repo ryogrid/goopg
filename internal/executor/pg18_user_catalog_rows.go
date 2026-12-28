@@ -1225,7 +1225,12 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		NewBoolDatum(false),                  // attisdropped
 		NewBoolDatum(!col.Inherited),         // attislocal
 		func() Datum {
-			if col.Inherited {
+			if im, ok := underlyingInMemory(cat); ok {
+				if n := columnParents(im, tbl, col.Name); n > 0 {
+					return NewIntDatum(int64(n))
+				}
+			}
+			if col.Inherited { // not yet linked
 				return NewIntDatum(1)
 			}
 			return NewIntDatum(0)

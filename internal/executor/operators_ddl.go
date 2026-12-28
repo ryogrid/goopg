@@ -11377,6 +11377,20 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42703", Pos: act.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
 			}
+			if at := columnNumber(tbl, act.ColumnName); !tbl.Columns[at].IdentityColumn {
+				if im, ok := underlyingInMemory(o.ctx.Catalog); ok && tbl.PartitionParentOID != 0 {
+					if parent, ok := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(tbl.DBOid)); ok {
+						if p := columnNumber(parent, act.ColumnName); p >= 0 && parent.Columns[p].NotNull && tbl.Columns[at].NotNull {
+							return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" is marked NOT NULL in parent table", act.ColumnName)}
+						}
+					}
+				}
+				for _, nn := range tbl.NotNullConstraints {
+					if nn.ColName == act.ColumnName && nn.InhCount > 0 {
+						return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot drop inherited constraint \"%s\" of relation \"%s\"", nn.Name, tbl.Name)}
+					}
+				}
+			}
 			// PK guard — mirrors dropconstraint_internal's CONSTRAINT_NOTNULL
 			// branch (tablecmds.c:14128-14159): a column that participates in
 			// the table's primary key can never lose its NOT NULL, and this
@@ -25248,8 +25262,8 @@ func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAct
 	if err := o.dropColumn(tbl, act, only, false); err != nil {
 		return err
 	}
-	if had && !only {
-		return o.dropColumnFromChildren(tbl, act)
+	if had {
+		return o.dropColumnFromChildren(tbl, act, only)
 	}
 	return nil
 }
@@ -25257,11 +25271,12 @@ func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAct
 // dropColumnFromChildren is ATExecDropColumn's recursion (tablecmds.c): the
 // column goes from every child that inherits it — always from a partition
 // (a partition's columns are all inherited, attislocal = false), and from an
-// inheritance child whose column came from the parent — and so on down.
+// inheritance child whose column came from no other parent — and so on down.
+// With only the children keep it as a column of their own.
 // It used to stop at the named table, so a partitioned table and its
 // partitions disagreed on their columns after `ALTER TABLE parent DROP b`.
 // M0149-0061g.
-func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTableAction) error {
+func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTableAction, only bool) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -25274,16 +25289,18 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 			continue
 		}
 		seen[child.OID] = true
-		inherits := false
-		has := false
-		for _, c := range child.Columns {
-			if c.Name == act.ColumnName {
-				has = true
-				inherits = child.PartitionParentOID != 0 || c.Inherited
-				break
-			}
+		at := columnNumber(child, act.ColumnName)
+		if at < 0 {
+			continue
 		}
-		if !has || !inherits {
+		inherits := child.PartitionParentOID != 0 || child.Columns[at].Inherited
+		if only || !inherits || columnParents(im, child, act.ColumnName) > 0 {
+			// It has the column from elsewhere too, or keeps it as its own.
+			undoColumnsAndConstraints(o.ctx, child)
+			child.Columns[at].Inherited = child.Columns[at].Inherited && !only
+			if err := o.resyncNotNullCatalogHeap(child); err != nil {
+				return err
+			}
 			continue
 		}
 		childAct := act
@@ -25291,7 +25308,7 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 		if err := o.dropColumn(child, childAct, false, true); err != nil {
 			return err
 		}
-		if err := o.dropColumnFromChildren(child, act); err != nil {
+		if err := o.dropColumnFromChildren(child, act, false); err != nil {
 			return err
 		}
 	}
