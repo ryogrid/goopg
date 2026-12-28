@@ -1,3 +1,5 @@
+create database utf template template0 lc_collate 'C.UTF-8' lc_ctype 'C.UTF-8';
+\c utf
 create table ct(d text, c text collate "C", u text collate "pg_c_utf8", f text collate "pg_unicode_fast", n name, v varchar(20) collate "C", k int);
 insert into ct values ('Éa ß Σς','Éa ß Σς','Éa ß Σς','Éa ß Σς','Éa ß Σς','Éa ß Σς',1), ('ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1',2);
 select upper(d), upper(c), upper(u), upper(f), upper(n), upper(v) from ct order by k;

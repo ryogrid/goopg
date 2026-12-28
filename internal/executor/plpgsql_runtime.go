@@ -3138,6 +3138,14 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 			return out, err
 		}
 	}
+	if _, literal := pe.(*optimizer.StringConst); !literal {
+		if from.Name == "" && pe != nil && !(v.Kind == KindInt && isIntegerTypeName(typ.Name) || v.Kind == KindBool && isBoolTypeName(typ.Name)) {
+			from = optimizer.ExprType(pe)
+		}
+		if out, done, err := castVariable(ctx, v, from, typ); done || err != nil {
+			return out, err
+		}
+	}
 	v, done, err := assignTyped(ctx, v, from, typ)
 	if done || err != nil {
 		return v, err
@@ -3354,12 +3362,7 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		digits, err := coerceTextLikeDatum(catalog.Type{Name: name}, v) // reads x'1f' too
 		return NewStringDatum(digits), err
 	}
-	v, err := typedFieldInput(ctx, typ, v.StringValue(), 0)
-	if err == nil && v.Kind == KindTime {
-		// The Datum of a time of day prints with a date where its type is not known.
-		v = NewStringDatum(OutputText(ctx, typ, v))
-	}
-	return v, err
+	return typedFieldInput(ctx, typ, v.StringValue(), 0)
 }
 
 func (f *plpgsqlFrame) bindCatalog(ctx *Context) {
@@ -3391,6 +3394,16 @@ func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 		v = NewStringDatum(castText(ctx, catalog.Type{}, v))
 	}
 	return plpgsqlAssignCoerce(v, boolean, 0, "condition", ctx)
+}
+
+// positionedAtStart gives an error of planning without a position the first one.
+func positionedAtStart(err error) error {
+	var ee *ExecError
+	if errors.As(planErrorAsExec(err), &ee) && ee.Pos == 0 && strings.HasPrefix(ee.Code, "42") {
+		ee.AtStart = true
+		return ee
+	}
+	return err
 }
 
 // evalPLpgSQLTyped is evalPLpgSQLExpr with the expression that was evaluated or,
@@ -3461,11 +3474,16 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 					d, t, err = evalScalarSubquery(&parser.SubqueryExpr{Inner: bound}, ctx)
 					return err
 				}
+				planned := false
 				d, t, err = evalExprWithCatalog(bound.Targets[0].Expr, ctx, ctxPlanCatalog(ctx), func() {
+					planned = true
 					if !parser.HasSubquery(stmt) { // exec_eval_simple_expr does without SPI
 						ctx.errContexts = outer
 					}
 				})
+				if !planned {
+					err = positionedAtStart(err)
+				}
 				return err
 			})
 			if manyRows {
@@ -3648,6 +3666,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.NumericConst:
 		return &optimizer.NumericConst{Value: x.Value}, nil
 	case *parser.StringConst:
+		if x.BitString {
+			return &optimizer.StringConst{Value: x.Value, BitString: true, Type: catalog.Type{Name: "bit"}}, nil
+		}
 		return &optimizer.StringConst{Value: x.Value}, nil
 	case *parser.TypedStringLit:
 		return &optimizer.TypedStringLit{Type: x.Type, Value: x.Value}, nil
@@ -3881,6 +3902,13 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if _, ok := elemInput(nil, typ.Name, fieldVal); ok || floatDecimalDigits(typ.Name) != 0 {
 								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
 							}
+							if bit, varbit := isBitSourceType(typ.Name); bit || varbit {
+								c := optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false)
+								if c.Typmod = int64(len(fieldVal)); varbit { // bit alone is bit(1)
+									c.Typmod = 0
+								}
+								return c, nil
+							}
 							if t := typ.Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
 								if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
 									return &optimizer.IntegerConst{Value: n}, nil
@@ -3935,7 +3963,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
-		if heldAsText(op) {
+		if t := optimizer.ExprType(op).Name; heldAsText(op) || t == "inet" || t == "cidr" {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner knows the operators of this type"})
 		}
 		return &optimizer.UnaryOp{Op: x.Op, Operand: op}, nil
@@ -3958,13 +3986,18 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if x.Op == parser.OpConcat && (isArrayAndLiteral(left, right) || isArrayAndLiteral(right, left)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner reads the literal as an array"})
 		}
-		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
+		left, right, float := optimizer.FloatOperands(x.Op, left, right)
+		if !float && (mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right)) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
 			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
 			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) ||
 			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
 		}
-		return optimizer.NewArithmetic(x.Op, left, right), nil
+		e := optimizer.NewArithmetic(x.Op, left, right)
+		if t := optimizer.ExprType(left); isJSONArrow(x.Op) && t.Name != "json" && t.Name != "jsonb" {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a jsonb scalar has an element, a json one does not"})
+		}
+		return e, planErrorAsExec(optimizer.SetInputCollation(e, x, frame.cat))
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
 		// every cast inside a PL/pgSQL expression was a no-op and the
@@ -4046,7 +4079,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: err.Error()}) // which reports it
 			}
 		}
-		return call, nil
+		return call, planErrorAsExec(optimizer.SetInputCollation(call, x, frame.cat))
 	case *parser.ArrayConstructorExpr:
 		largs := make([]optimizer.Expr, len(x.Elements))
 		for i, el := range x.Elements {
@@ -4164,7 +4197,9 @@ func (f *plpgsqlFrame) lowerArgument(e parser.Expr) (optimizer.Expr, error) {
 	case *parser.StringConst, *parser.NullConst:
 		switch c := le.(type) {
 		case *optimizer.StringConst:
-			c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
+			if !c.BitString {
+				c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
+			}
 		case *optimizer.NullConst:
 			c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
 		}
@@ -4279,16 +4314,8 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 		if tn == "char" || tn == "oid" {
 			return evalCast(v, tn, 0, ctx)
 		}
-		// time / timetz keep the string: their cast (and coerceDatumToType's
-		// time arm) yields a timestamp-shaped Datum that prints with a
-		// 1970-01-01 date wherever the type is not carried, as in RAISE
-		// (deferral ledger 2026-10-07).
-		timeOfDay := strings.HasPrefix(tn, "time") && !strings.HasPrefix(tn, "timestamp")
-		if timeOfDay {
-			return v, nil
-		}
 		if isIntegerTypeName(tn) || isNumericType(tn) || isBoolTypeName(tn) ||
-			(isTimeTypeName(tn) && !timeOfDay) || isIntervalTypeName(tn) {
+			isTimeTypeName(tn) || strings.HasPrefix(tn, "time") || isIntervalTypeName(tn) {
 			return evalCast(v, typ.Name, 0, ctx)
 		}
 		if _, isRange := lookupRangeTypeForIO(tn, ctx); isRange || isMultirangeTypeName(ctx, tn) {

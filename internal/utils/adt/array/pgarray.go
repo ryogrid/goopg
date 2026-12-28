@@ -108,6 +108,33 @@ func timestampMicrosToTime(micros int64) time.Time {
 	return time.Unix(pgEpochUnixSec+sec, rem*1000).UTC()
 }
 
+// CharElem is the name of the type "char" of one byte for the functions here: char alone
+// is also the name of char(n).
+const CharElem = `"char"`
+
+// CharOut is charout.
+func CharOut(b byte) string {
+	switch {
+	case b == 0:
+		return ""
+	case b < 0x80:
+		return string([]byte{b})
+	}
+	return fmt.Sprintf("\\%03o", b)
+}
+
+// CharIn is charin.
+func CharIn(s string) byte {
+	octal := func(c byte) bool { return c >= '0' && c <= '7' }
+	if len(s) == 4 && s[0] == '\\' && octal(s[1]) && octal(s[2]) && octal(s[3]) {
+		return (s[1]-'0')<<6 + (s[2]-'0')<<3 + s[3] - '0'
+	}
+	if s == "" {
+		return 0
+	}
+	return s[0]
+}
+
 // ElemTypeInfo returns the element pg_type OID, fixed byte width (-1 for
 // varlena), and storage alignment for an array element type name. ok is false
 // for an unsupported element type (the caller then falls back to text
@@ -136,6 +163,8 @@ func ElemTypeInfo(elemName string) (oid uint32, size, align int, varlena, ok boo
 		return 1043, -1, 4, true, true
 	case "bpchar", "char", "character":
 		return 1042, -1, 4, true, true
+	case CharElem:
+		return 18, 1, 1, false, true
 	// M0119-0006 array-element slice. The three types whose SCALAR storage was
 	// flipped to their PG physical image (interval → uuid → numeric) had left
 	// their array elements behind on the text path: this function had no arm
@@ -281,6 +310,9 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	}
 	if n == 0 {
 		return "{}", nil
+	}
+	if elemName == "char" && binary.LittleEndian.Uint32(payload[8:12]) == 18 {
+		elemName = CharElem
 	}
 	wantOID, size, align, varlena, ok := ElemTypeInfo(elemName)
 	if !ok {
@@ -435,6 +467,8 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 			return "t", 1, nil
 		}
 		return "f", 1, nil
+	case CharElem:
+		return QuoteTextElem(CharOut(data[0])), 1, nil
 	case "name":
 		// Sibling of encodeArrayElem's "name" arm: NameData up to its NUL.
 		nd := data[:64]

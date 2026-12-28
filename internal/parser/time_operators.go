@@ -70,6 +70,19 @@ func ResolveTimeOperator(op OpCode, left, right string) (string, TimeOperatorSta
 	return "", TimeOperatorMissing
 }
 
+// TimeAsInterval says that * or / takes an operand of type time as an interval: the other
+// one is a number or a literal without a type.
+func TimeAsInterval(op OpCode, operand, other string) bool {
+	if op != OpMul && op != OpDiv || operand != "time" {
+		return false
+	}
+	switch other {
+	case "int2", "int4", "int8", "numeric", "float4", "float8", "unknown":
+		return true
+	}
+	return false
+}
+
 // TimeOperatorError returns the SQLSTATE, message and hint PG reports for a
 // status of TimeOperatorMissing or TimeOperatorAmbiguous.
 func TimeOperatorError(status TimeOperatorStatus, op OpCode, left, right string) (code, message, hint string) {

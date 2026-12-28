@@ -1536,6 +1536,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		ids := executor.DatabaseFrozenIDs(pool, txnMgr, dbOid)
 		return ids.XID, ids.Multi
 	})
+	cat.SetDatabaseLocales(func(rowOid uint32) (catalog.DatabaseLocale, bool) {
+		return executor.ReadDatabaseLocale(pool, txnMgr, rowOid)
+	})
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
 	// COMMITTED — an aborted DELETE's xmax stamp survives physically and

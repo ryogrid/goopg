@@ -69,7 +69,7 @@ func TestPgCtlDrivesGoopgAsPostgres(t *testing.T) {
 		t.Fatalf("postgres -V = %q", out)
 	}
 	data := filepath.Join(t.TempDir(), "data")
-	if out, code := run("goopg", "init", "-D", data); code != 0 {
+	if out, code := run("goopg", "init", "--locale=C", "-D", data); code != 0 {
 		t.Fatalf("goopg init: %d\n%s", code, out)
 	}
 	_, port, _ := net.SplitHostPort(reserveLoopbackPort(t))

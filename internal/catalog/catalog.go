@@ -3180,6 +3180,8 @@ type catalogCommon struct {
 
 	storedRowTypes   map[uint32]StoredRowType // see SetStoredRowTypes
 	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
+	databaseLocales  atomic.Pointer[func(uint32) (DatabaseLocale, bool)]
+	localeOfDatabase sync.Map // of the OID in pg_database to DatabaseLocale
 	tempLeftovers    []TempLeftover // see TakeTempLeftovers
 	indexHold        indexHold
 
@@ -10243,6 +10245,12 @@ func (c *InMemory) registerSystemTables() {
 					frozenXID, minMXID = (*read)(uint32(db))
 				}
 			}
+			locale, datlocale := DefaultLocale, VirtualNull
+			if db, err := strconv.ParseUint(oid, 10, 32); err == nil {
+				if locale, _ = c.DatabaseLocale(uint32(db)); locale.Locale != "" {
+					datlocale = locale.Locale
+				}
+			}
 			out = append(out, []string{
 				oid, // oid: conventional database OID (M0097-0021)
 				n,
@@ -10258,10 +10266,10 @@ func (c *InMemory) registerSystemTables() {
 				strconv.FormatUint(uint64(frozenXID), 10), // datfrozenxid
 				strconv.FormatUint(uint64(minMXID), 10),   // datminmxid
 				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
-				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
-				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
-				"c",            // datlocprovider: 'c' = libc (bootstrap default provider)
-				VirtualNull,    // datlocale: NULL under the libc provider
+				locale.Collate, // datcollate
+				locale.Ctype,   // datctype
+				string(locale.Provider), // datlocprovider
+				datlocale,      // datlocale: NULL under the libc provider
 				VirtualNull,    // daticurules: NULL (no ICU rules)
 				VirtualNull,    // datcollversion: NULL (recomputed on restore, mirrors pg_collation)
 				datacl,         // datacl: GRANT/REVOKE … ON DATABASE … projection (M0119-0004-ACLHEAP)

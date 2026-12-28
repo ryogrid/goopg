@@ -65,7 +65,7 @@ func patternOp(op parser.OpCode) bool {
 // character type of its input collation.
 func collatedFunction(name string) bool {
 	switch strings.TrimPrefix(name, "pg_catalog.") {
-	case "lower", "upper", "initcap", "substring", "regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_matches",
+	case "lower", "upper", "initcap", "casefold", "substring", "regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_matches",
 		"regexp_replace", "regexp_split_to_array", "regexp_split_to_table", "regexp_substr":
 		return true
 	}
@@ -76,19 +76,28 @@ func collatedFunction(name string) bool {
 // over the FROM items of ctx: "" for that of the database, or
 // IndeterminateCollation.
 func (ctx *resolveContext) inputCollation(args ...parser.Expr) (string, error) {
-	var state collState
-	for _, a := range args {
-		if err := ctx.collationOfTree(a, &state); err != nil {
-			return "", err
-		}
-	}
+	state, err := ctx.collationOfArgs(args)
 	switch {
+	case err != nil:
+		return "", err
 	case state.strength == collConflict:
 		return IndeterminateCollation, nil
 	case ctx == nil:
 		return effectiveCollation(nil, state.name), nil
 	}
 	return effectiveCollation(ctx.cat, state.name), nil
+}
+
+func (ctx *resolveContext) collationOfArgs(args []parser.Expr) (state collState, err error) {
+	if ctx.simpleTexts(args) {
+		return state, nil
+	}
+	for _, a := range args {
+		if err := ctx.collationOfTree(a, &state); err != nil {
+			return state, err
+		}
+	}
+	return state, nil
 }
 
 // collationOfTree merges the collations in the tree of an argument. An operator or a
@@ -351,7 +360,7 @@ func treeCollation(e Expr, cat catalog.Catalog, column func(*ColumnRef) collStat
 func effectiveCollation(cat catalog.Catalog, name string) string {
 	switch name {
 	case "", defaultCollationName:
-		return ""
+		return databaseCharacterTypes(cat)
 	case "POSIX", "ucs_basic":
 		return "C"
 	case "C", "unicode", "pg_c_utf8", "pg_unicode_fast":
@@ -379,6 +388,31 @@ func effectiveCollation(cat catalog.Catalog, name string) string {
 	return ""
 }
 
+// databaseCharacterTypes is the collation of a value that has no other.
+func databaseCharacterTypes(cat catalog.Catalog) string {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return ""
+	}
+	type session interface{ CurrentDBOid() uint32 }
+	type unwrapper interface{ Unwrap() catalog.Catalog }
+	var db uint32
+	for c := cat; db == 0; {
+		if s, ok := c.(session); ok {
+			db = s.CurrentDBOid()
+		}
+		u, ok := c.(unwrapper)
+		if !ok {
+			break
+		}
+		c = u.Unwrap()
+	}
+	if l, ok := im.DatabaseLocale(db); ok {
+		return l.CharacterTypes()
+	}
+	return ""
+}
+
 // collateCall sets the input collation of a call.
 func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
 	if ctx != nil && !isRowCall(fc) {
@@ -391,12 +425,29 @@ func (ctx *resolveContext) collateCall(fc *FuncCall, x *parser.FuncCall) error {
 		fc.Collation, err = ctx.callCollation(x.Args)
 		return err
 	}
-	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 || ctx.simpleTexts(x.Args) {
+	if !collatedFunction(fc.Name) || fc.RoutineOID != 0 {
 		return nil
 	}
 	coll, err := ctx.inputCollation(x.Args...)
 	fc.Collation = coll
 	return err
+}
+
+// SetInputCollation sets the input collation of e, which PL/pgSQL made of x without a
+// plan. Its variables have the collation of the database.
+func SetInputCollation(e Expr, x parser.Expr, cat catalog.Catalog) error {
+	ctx := &resolveContext{cat: cat}
+	if fc, ok := e.(*FuncCall); ok {
+		if call, ok := x.(*parser.FuncCall); ok {
+			return ctx.collateCall(fc, call)
+		}
+	}
+	if op, ok := e.(*BinaryOp); ok {
+		if b, ok := x.(*parser.BinaryOp); ok {
+			return ctx.collateOperator(op, b.Left, b.Right)
+		}
+	}
+	return nil
 }
 
 // collateOperator sets the input collation of an operator.
@@ -407,7 +458,7 @@ func (ctx *resolveContext) collateOperator(op *BinaryOp, args ...parser.Expr) er
 			return err
 		}
 	}
-	if !patternOp(op.Op) || ctx.simpleTexts(args) {
+	if !patternOp(op.Op) {
 		return nil
 	}
 	coll, err := ctx.inputCollation(args...)
@@ -452,18 +503,15 @@ func (o operands) collation() (string, error) {
 	return o.ctx.callCollation(o.args)
 }
 
-// callCollation is the input collation for a function of a user. One that is
+// callCollation is the input collation for a function of a user, "" for the default one. One that is
 // indeterminate leaves the parameters the collation of their types
 // (sql_fn_make_param, plpgsql_build_datatype).
 func (ctx *resolveContext) callCollation(args []parser.Expr) (string, error) {
-	if ctx.simpleTexts(args) {
-		return "", nil
+	state, err := ctx.collationOfArgs(args)
+	if err != nil || state.strength == collConflict || state.name == "" || state.name == defaultCollationName {
+		return "", err
 	}
-	coll, err := ctx.inputCollation(args...)
-	if coll == IndeterminateCollation {
-		coll = ""
-	}
-	return coll, err
+	return effectiveCollation(ctx.cat, state.name), nil
 }
 
 // collate sets the input collation of a call with args.

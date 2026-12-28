@@ -1,0 +1,40 @@
+-- P18-167: the type of date - timestamp where one is a literal with a cast
+set timezone = 'UTC';
+SET
+create table t(d date, s timestamp, z timestamptz); insert into t values ('2020-01-31', '2020-02-29 12:30', '2020-02-01 00:00+00');
+CREATE TABLE
+INSERT 0 1
+select (d - s) / 2, (d - s) <= '1 day'::interval, (s - d) * 2, ('2020-01-31'::date - s) / 2, (d - '2020-02-29 12:30'::timestamp) / 2, (z - d) / 2, (d - z) / 2 , (z - s) / 2 from t;
+      ?column?      | ?column? |     ?column?     |      ?column?      |      ?column?      | ?column? | ?column?  |      ?column?      
+--------------------+----------+------------------+--------------------+--------------------+----------+-----------+--------------------
+ -14 days -18:15:00 | t        | 58 days 25:00:00 | -14 days -18:15:00 | -14 days -18:15:00 | 12:00:00 | -12:00:00 | -14 days -06:15:00
+(1 row)
+
+select ('2020-01-31'::date - '2020-02-29 12:30'::timestamp) / 2;
+      ?column?      
+--------------------
+ -14 days -18:15:00
+(1 row)
+
+select ('2020-02-29 12:30'::timestamp - '2020-01-31'::date) / 2; select ('2020-02-29 12:30'::timestamptz - '2020-01-31'::date) / 2; select ('2020-02-29 12:30'::date - '2020-01-31'::date) / 2;
+     ?column?     
+------------------
+ 14 days 18:15:00
+(1 row)
+
+     ?column?     
+------------------
+ 14 days 18:15:00
+(1 row)
+
+ ?column? 
+----------
+       14
+(1 row)
+
+select ('2020-01-31'::date - '2020-02-29 12:30'::timestamp) <= '1 day'::interval, pg_typeof('2020-01-31'::date - '2020-02-29 12:30'::timestamp);
+ ?column? | pg_typeof 
+----------+-----------
+ t        | interval
+(1 row)
+
