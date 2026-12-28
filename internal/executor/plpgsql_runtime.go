@@ -3939,7 +3939,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if x.Op == parser.OpConcat && (isArrayAndLiteral(left, right) || isArrayAndLiteral(right, left)) {
 			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner reads the literal as an array"})
 		}
-		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
+		left, right, float := optimizer.FloatOperands(x.Op, left, right)
+		if !float && (mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right)) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
 			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
 			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) ||
 			!isComparisonOpCode(x.Op) && (heldAsText(left) || heldAsText(right)) {
