@@ -78,9 +78,9 @@ func (p *prover) contradictory(clauses []Expr) bool {
 	return all != nil && p.refutes(all, all, true)
 }
 
-// excludes reports whether clauses, over the columns of tbl, refute its
-// constraints. children: its children are scanned too.
-func (p *prover) excludes(tbl *catalog.Table, clauses []Expr, children bool) bool {
+// constraints returns what the valid constraints of tbl say, prepared. children: also
+// of the rows of its children.
+func (p *prover) constraints(tbl *catalog.Table, children bool) []Expr {
 	var constraints []Expr
 	for i, text := range tbl.CheckConstraints {
 		if i < len(tbl.NamedChecks) {
@@ -110,7 +110,32 @@ func (p *prover) excludes(tbl *catalog.Table, clauses []Expr, children bool) boo
 			}
 		}
 	}
-	predicate := combineAnd(constraints)
+	return constraints
+}
+
+// ImpliedByConstraints is PartConstraintImpliedByRelConstraint: do the constraints of
+// tbl, as they stand, leave only rows for which cond, over its columns, is not false?
+func ImpliedByConstraints(cat catalog.Catalog, tbl *catalog.Table, cond string) bool {
+	p := newProver(cat, collatedColumn(tbl))
+	if p == nil {
+		return false
+	}
+	parsed, err := parser.ParseExpr(cond)
+	if err != nil || parsed == nil {
+		return false
+	}
+	e, err := ResolveExprOver(parsed, p.im, "", []*catalog.Table{tbl}, []string{""})
+	if err != nil || e == nil {
+		return false
+	}
+	clause := combineAnd(p.constraints(tbl, false))
+	return clause != nil && p.implies(clause, p.prepare(FoldConstants(e)), true)
+}
+
+// excludes reports whether clauses, over the columns of tbl, refute its
+// constraints. children: its children are scanned too.
+func (p *prover) excludes(tbl *catalog.Table, clauses []Expr, children bool) bool {
+	predicate := combineAnd(p.constraints(tbl, children))
 	if predicate == nil {
 		return false
 	}

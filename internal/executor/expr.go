@@ -13421,7 +13421,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found {
 			return NullDatum, nil
 		}
-		def, err := partitionConstraint(ctx, tbl)
+		def, err := partitionConstraint(ctx, tbl, false)
 		if err != nil || def == "" {
 			return NullDatum, err
 		}

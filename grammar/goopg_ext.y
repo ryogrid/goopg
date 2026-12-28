@@ -1544,6 +1544,12 @@ alter_table_action:
 				a.DetachConcurrently = $4
 				$$ = a
 			}
+	| DETACH PARTITION qualified_name FINALIZE
+			{
+				a := NewATDetachPartition(0, objectNameFromQn($3))
+				a.DetachFinalize = true
+				$$ = a
+			}
 
 /* One table constraint as ALTER TABLE ADD takes it. Every alternative ends in
    at_constr_tail, the FLAT trailing-word list (see atConstrTail). */
@@ -1609,8 +1615,6 @@ at_constraint:
 			}
 
 /* `USING expr` on a column type change. */
-/* DETACH PARTITION's tail — CONCURRENTLY is recorded, FINALIZE is not (legacy
-   accepts and drops it). */
 /* `ALTER TABLE e_star* ...` — the inheritance star, consumed and recorded
    nowhere, exactly as in a FROM clause. */
 opt_inh_star:
@@ -1655,7 +1659,6 @@ identity_change:
 opt_detach_tail:
 		/* empty */     { $$ = false }
 	| CONCURRENTLY      { $$ = true }
-	| FINALIZE          { $$ = false }
 
 opt_at_using:
 		/* empty */    { $$ = (Expr)(nil) }
