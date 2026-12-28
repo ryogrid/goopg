@@ -4595,7 +4595,9 @@ func ReadsWorkTable(n Node) bool {
 	forEachPlanNodeDeep(n, func(x Node) {
 		switch x := x.(type) {
 		case *WorkTableScan:
-			reads[x.Table] = true
+			if x.Store == nil {
+				reads[x.Table] = true
+			}
 		case *RecursiveUnion:
 			own[x.Table] = true
 		}
@@ -4623,6 +4625,9 @@ type WorkTableScan struct {
 	schema Schema
 	Table  *WorkTable
 	rows   int64 // set_cte_size_estimates
+	// Store has the rows of a transition table: this is a NamedTuplestoreScan, whose
+	// costs and place in a plan are the same.
+	Store any
 }
 
 // recursiveWorktableFactor is recursive_worktable_factor, and the rounds that

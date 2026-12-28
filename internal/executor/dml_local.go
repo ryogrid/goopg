@@ -757,6 +757,14 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 		action = action.withAction(m.tbl, oldRow, nil)
 		action.direct = true
 	}
+	// The rows that MERGE moves are deleted and inserted, those of UPDATE updated.
+	gone, come := "update", "update"
+	if o.merge != nil {
+		gone, come = "delete", "insert"
+	}
+	if err := o.capture.add(ctx, gone, m.tbl, oldRow, nil); err != nil {
+		return err
+	}
 	if err := queueAfterRowEvent(ctx, m.tbl, "delete", oldRow, nil, nil, action); err != nil {
 		return err
 	}
@@ -799,6 +807,9 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err != nil {
 		return err
 	}
+	if err := o.capture.add(ctx, come, dst, nil, row); err != nil {
+		return err
+	}
 	if err := queueAfterRowEvent(ctx, dst, "insert", nil, row, nil, fkCheckOf(ctx, o.plan.Table, dst, ptr, nil, parentRow, o.plan.Table.ForeignKeys)); err != nil {
 		return err
 	}
@@ -825,6 +836,9 @@ func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow
 	}
 	if o.keyMayChange(m) && m.referenced(o.ctx) {
 		check = check.withAction(m.tbl, oldRow, newRow)
+	}
+	if err := o.capture.add(o.ctx, "update", m.tbl, oldRow, newRow); err != nil {
+		return err
 	}
 	if err := queueAfterRowEvent(o.ctx, m.tbl, "update", oldRow, newRow, o.updateColumns(), check); err != nil {
 		return err
@@ -973,6 +987,9 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			if m.referenced(ctx) {
 				action = action.withAction(m.tbl, row, nil)
 			}
+			if err := o.capture.add(ctx, "delete", m.tbl, row, nil); err != nil {
+				return false, err
+			}
 			if err := queueAfterRowEvent(ctx, m.tbl, "delete", row, nil, nil, action); err != nil {
 				return false, err
 			}
@@ -1028,7 +1045,7 @@ func (o *deleteOp) deleteLocal() error {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
 	if o.tree != nil {
-		o.tree.byPlace = len(o.plan.Returning) == 0
+		o.tree.byPlace = len(o.plan.Returning) == 0 && o.capture.of("delete") == nil
 		return o.tree.change(ctx, o.plan.Table, o.deleteRow, func(tbl *catalog.Table, _, at storage.ItemPointer, _, row, from Row) error {
 			return o.deleted(tbl, at, row, from)
 		})

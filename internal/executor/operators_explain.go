@@ -9861,6 +9861,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			if name := nm.disambiguatedName(n); name != "" {
 				alias = name
 			}
+			if p.Child.(*optimizer.WorkTableScan).Store != nil {
+				return "Named Tuplestore Scan"
+			}
 			if alias != "" && alias != p.Name {
 				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(alias))
 			}

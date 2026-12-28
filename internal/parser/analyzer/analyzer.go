@@ -167,6 +167,26 @@ func outerScopeSlot(cat catalog.Catalog) *any {
 	return nil
 }
 
+// NamedStores is implemented by the planner's per-statement catalog: the transition
+// tables that a statement of a trigger function sees, which its WITH queries hide.
+type NamedStores interface {
+	NamedStore(name string) *catalog.Table
+}
+
+func namedStore(cat catalog.Catalog, name string) *catalog.Table {
+	for i := 0; cat != nil && i < 16; i++ {
+		if c, ok := cat.(NamedStores); ok {
+			return c.NamedStore(name)
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil
+		}
+		cat = u.Unwrap()
+	}
+	return nil
+}
+
 // outerScopeOf is the lexical-scope parent cat's statement set for the next
 // Analyze call, or nil.
 func outerScopeOf(cat catalog.Catalog) *scope {
@@ -2775,7 +2795,11 @@ func compositeFuncColumns(funcName string) []catalog.Column {
 // CTE — Stage A scope explicitly forbids data-modifying CTE chains.
 func resolveTable(ctx *scope, rv parser.RangeVar) (*catalog.Table, error) {
 	if rv.Subquery == nil && rv.Schema == "" && rv.Name != "" {
-		if tbl := ctx.cte(rv.Name); tbl != nil {
+		tbl := ctx.cte(rv.Name)
+		if tbl == nil {
+			tbl = namedStore(ctx.cat, rv.Name)
+		}
+		if tbl != nil {
 			// The scopeRel carries the alias of the FROM reference.
 			cp := *tbl
 			return &cp, nil

@@ -3541,22 +3541,10 @@ func trigTiming(word string) int {
 	return 0
 }
 
-// trigTransition is one REFERENCING entry; which side it names is decided by
-// its first word, and an unrecognised word is legacy's "expected OLD or NEW".
-type trigTransition2 struct {
-	old  bool
-	new_ bool
-	name string
-}
-
+// trigTransition is one REFERENCING entry: "old" or "new" for OLD TABLE and NEW
+// TABLE, "row" for OLD ROW and NEW ROW.
 func trigTransition(side, name string) any {
-	switch strings.ToLower(side) {
-	case "old":
-		return &trigTransition2{old: true, name: name}
-	case "new":
-		return &trigTransition2{new_: true, name: name}
-	}
-	return &trigTransition2{name: name}
+	return &TriggerTransition{Side: side, Name: name}
 }
 
 // buildTrigger assembles CREATE [CONSTRAINT] TRIGGER from the pieces the
@@ -3581,14 +3569,15 @@ func buildTrigger(pos int, name string, table ObjectName, isConstraint bool,
 		st.Deferrable, st.InitDeferred = defer_.deferrable, defer_.initDeferred
 	}
 	for _, raw := range asAnySlice(refs) {
-		r, ok := raw.(*trigTransition2)
+		r, ok := raw.(*TriggerTransition)
 		if !ok {
 			continue
 		}
-		if r.old {
-			st.OldTransitionTable = r.name
-		} else if r.new_ {
-			st.NewTransitionTable = r.name
+		st.Transitions = append(st.Transitions, *r)
+		if r.Side == "old" {
+			st.OldTransitionTable = r.Name
+		} else if r.Side == "new" {
+			st.NewTransitionTable = r.Name
 		}
 	}
 	if each != nil {
