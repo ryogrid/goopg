@@ -348,6 +348,7 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 	if err != nil {
 		return 0, 0, err
 	}
+	defer s.cfg.TxnMgr.DelayCheckpoint()()
 	_, end, err := s.cfg.WAL.Append(payload)
 	if err != nil {
 		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: write prepare record: %w", err)
@@ -358,6 +359,11 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 	s.cfg.TxnMgr.RegisterPrepared(transam.PreparedXact{
 		XID: xid, Subxacts: subxacts, GID: gid, State: state, PrepareEndLSN: end,
 	})
+	// EndPrepare: replorigin_session_advance(replorigin_session_origin_lsn,
+	// gxact->prepare_end_lsn). M0149-0081b.
+	if origin.ID != 0 {
+		s.cfg.TxnMgr.AdvanceReplOrigin(origin.ID, origin.LSN, end)
+	}
 	return xid, end, nil
 }
 

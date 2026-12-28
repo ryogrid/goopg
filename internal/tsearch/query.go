@@ -60,6 +60,10 @@ const (
 
 // queryParser is TSQueryParserStateData. nodes holds the finished operands in postfix
 // order.
+// maxQueryDepth is a little more than the parentheses that makepol of PostgreSQL 18.3
+// can open with max_stack_depth = 2MB. Without a limit the Go runtime ends the process.
+const maxQueryDepth = 7800
+
 type queryParser struct {
 	whole, rest string
 	style       queryStyle
@@ -181,7 +185,9 @@ func (p *queryParser) next() (kind queryToken, op QueryOp, distance int, word st
 				return
 			case c == '(':
 				p.rest, p.first = p.rest[1:], false
-				p.depth++
+				if p.depth++; p.depth > maxQueryDepth {
+					err = &Error{Code: "54001", Message: "stack depth limit exceeded"}
+				}
 				kind = tokenOpen
 				return
 			case c == ':':

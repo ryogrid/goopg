@@ -162,7 +162,7 @@ func nameExprs(list []parser.Expr, ctx *scope) {
 // nameRefs looks at the references in v one by one, or only at those in FILTER and in the
 // ORDER BY of aggregates.
 func nameRefs(v reflect.Value, ctx *scope, all bool, depth int) {
-	if depth > 400 {
+	if depth > parser.MaxWalkDepth {
 		return
 	}
 	switch v.Kind() {

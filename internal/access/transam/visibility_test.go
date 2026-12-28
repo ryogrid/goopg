@@ -302,7 +302,7 @@ func TestTupleVisibleXmaxCommittedHintRespectsSnapshot(t *testing.T) {
 	if !TupleVisible(h, snap, current, storage.InvalidCommandId, nil, nil) {
 		t.Error("row deleted by an xid in-progress at snapshot time must stay visible despite the HEAP_XMAX_COMMITTED hint")
 	}
-	if !TupleVisibleSubxact(h, snap, current, nil, storage.InvalidCommandId, nil, nil) {
+	if !TupleVisibleSubxact(h, snap, current, NoSubxacts{}, storage.InvalidCommandId, nil, nil) {
 		t.Error("sibling path disagrees: TupleVisibleSubxact hid the row")
 	}
 

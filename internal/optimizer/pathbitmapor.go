@@ -43,6 +43,9 @@ func combineOr(arms []Expr) Expr {
 	if len(arms) == 0 {
 		return nil
 	}
+	if len(arms) > parser.LongChain {
+		return balancedChain(parser.OpOr, arms)
+	}
 	out := arms[0]
 	for _, a := range arms[1:] {
 		out = &BinaryOp{pos: out.Pos(), Op: parser.OpOr, Left: out, Right: a}

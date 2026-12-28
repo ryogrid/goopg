@@ -98,6 +98,7 @@
 #maintenance_work_mem = 64MB            # min 64kB; accepted, VACUUM/CREATE
                                         # INDEX do not yet size off this GUC
 #logical_decoding_work_mem = 64MB       # min 64kB
+#max_stack_depth = 2MB                  # min 100kB
 
 # - Background Writer -
 

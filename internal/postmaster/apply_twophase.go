@@ -54,14 +54,9 @@ func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 	if s.preparedXacts.has(gid) {
 		return &executor.ExecError{Code: "42710", Message: "transaction identifier \"" + gid + "\" is already in use"}
 	}
-	xid, end, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */, executor.HeldRelationLocks(lockID))
+	xid, _, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */, executor.HeldRelationLocks(lockID))
 	if err != nil {
 		return err
-	}
-	// EndPrepare: replorigin_session_advance(replorigin_session_origin_lsn,
-	// gxact->prepare_end_lsn). M0149-0081b.
-	if origin, ok := s.cfg.TxnMgr.TxnOriginOfXID(xid); ok {
-		s.cfg.TxnMgr.AdvanceReplOrigin(origin.ID, origin.LSN, end)
 	}
 	newTx, err := s.cfg.TxnMgr.DetachToDedicatedSlot(tx)
 	if err != nil {

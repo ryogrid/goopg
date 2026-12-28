@@ -863,7 +863,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.CmdID = ectx.GetCurrentCommandId(true)
 		ectx.CloseSubPlans()
 		ectx.CTERowCache = nil
-		ectx.DeadlockVictim = false
 
 		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009
 		switch stmt.(type) {
@@ -962,14 +961,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// Do NOT send another ReadyForQuery — that would produce a double
 				// RFQ that causes psql to print "message type 0x5a arrived from
 				// server while idle". Just return nil so the connection stays alive.
-				// Writing the error has aborted the transaction. A deadlock
-				// victim releases its XID at the abort, not at the eventual
-				// explicit ROLLBACK, so a peer blocked on its catalog tuple
-				// xmax unblocks immediately. M0118-0009 (design 0118-0115,
-				// intra-grant-inplace perm 8).
-				if ectx.DeadlockVictim && connTx != nil && connTx.InExplicit() {
-					connTx.AbortInPlaceOnFail(ectx.TxnMgr)
-				}
+				// Writing the error has aborted the transaction.
 				return nil
 			}
 			return err

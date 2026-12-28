@@ -187,6 +187,7 @@ func parseTokens(src string, toks []Token) ([]Stmt, error) {
 		}
 		return nil, &SyntaxError{Message: "syntax error", Raw: true}
 	}
+	checkTreeDepth(l)
 	return l.out, l.errAsError()
 }
 
@@ -201,6 +202,7 @@ func ParseOne(toks []Token, baseOffset int) ([]Stmt, error) {
 		}
 		return nil, &SyntaxError{Message: "syntax error", Raw: true}
 	}
+	checkTreeDepth(l)
 	return l.out, l.errAsError()
 }
 
@@ -838,6 +840,11 @@ func (l *lexerState) mapToken(i int) lexResult {
 func (l *lexerState) Error(msg string) {
 	if l.err != nil {
 		return
+	}
+	if msg == memoryExhausted {
+		defer func() {
+			l.err.Message, l.err.Raw = memoryExhausted+strings.TrimPrefix(l.err.message(), "syntax error"), true
+		}()
 	}
 	if l.lastText == "" {
 		end := len(l.src)

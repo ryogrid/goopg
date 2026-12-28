@@ -52,6 +52,14 @@ func (e *SyntaxError) Error() string {
 	return fmt.Sprintf("syntax error at or near %q (byte %d)", e.Message, e.Pos)
 }
 
+// message is Error without the position.
+func (e *SyntaxError) message() string {
+	if e.Raw {
+		return e.Message
+	}
+	return "syntax error at or near \"" + e.Message + "\""
+}
+
 // Parse splits input on statement boundaries and returns one Stmt per
 // non-empty statement. A trailing semicolon is allowed; an empty input
 // returns an empty slice and no error.

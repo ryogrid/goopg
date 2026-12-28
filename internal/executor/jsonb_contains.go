@@ -27,8 +27,8 @@ func evalJSONBContains(l, r Datum) (Datum, error) {
 		dec := json.NewDecoder(strings.NewReader(s))
 		dec.UseNumber()
 		var err error
-		if v[i], err = parseJSONBValue(dec); err != nil {
-			return Datum{}, jsonInputError(s, true)
+		if v[i], err = parseJSONBValue(nil, dec, 0); err != nil {
+			return Datum{}, jsonInputError(nil, s, true)
 		}
 	}
 	// A scalar is an array of one to JsonbDeepContains, and an array contains a

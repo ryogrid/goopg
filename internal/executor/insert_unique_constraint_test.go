@@ -139,7 +139,7 @@ func TestInsertRuntimeUniqueViolationAllowsAfterRolledBackInsert(t *testing.T) {
 	// Sanity: the index check helper independently classifies the
 	// rolled-back tuple as not live.
 	col := []catalog.Column{tbl.Columns[0], tbl.Columns[1]}
-	if err := checkUniqueIndexesForInsert(ctx, tbl, col, Row{NewIntDatum(99), NewStringDatum("z")}, 0); err != nil {
+	if err := checkUniqueIndexesForInsertExcept(ctx, tbl, col, Row{NewIntDatum(99), NewStringDatum("z")}, 0, 0, true); err != nil {
 		t.Fatalf("unrelated key check should not error: %v", err)
 	}
 }
@@ -285,7 +285,7 @@ func TestUniqueCheckWait_SubXidSelfNoDeadlock(t *testing.T) {
 	ctx.Ctx = guard
 
 	start := time.Now()
-	err = checkUniqueIndexesForInsert(ctx, tbl, cols, Row{NewIntDatum(7), NewStringDatum("dup")}, 0)
+	err = checkUniqueIndexesForInsertExcept(ctx, tbl, cols, Row{NewIntDatum(7), NewStringDatum("dup")}, 0, 0, true)
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("unique check took %v; wait branch blocked on our own sub-XID (M0134-0077 regression)", elapsed)
 	}
@@ -358,13 +358,13 @@ func TestCheckUniqueIndexesForUpdate_NoKeyChangeSkips(t *testing.T) {
 	// not change.
 	oldRow := Row{NewIntDatum(42), NewStringDatum("a")}
 	newRow := Row{NewIntDatum(42), NewStringDatum("b")}
-	if err := checkUniqueIndexesForUpdate(ctx, tbl, cols, oldRow, newRow, false, 0); err != nil {
+	if err := checkUniqueIndexesForUpdate(ctx, tbl, cols, oldRow, newRow, false, 0, true); err != nil {
 		t.Fatalf("no-key-change UPDATE raised %v; want nil (unique check must be skipped)", err)
 	}
 
 	// Sanity: the INSERT-time check (no key-change awareness) WOULD flag the
 	// live id=42 tuple — proving the skip is what prevents the false positive.
-	if err := checkUniqueIndexesForInsert(ctx, tbl, cols, newRow, 0); err == nil {
+	if err := checkUniqueIndexesForInsertExcept(ctx, tbl, cols, newRow, 0, 0, true); err == nil {
 		t.Fatal("checkUniqueIndexesForInsert(id=42) returned nil; expected it to see the live duplicate (test premise invalid)")
 	}
 }
@@ -380,7 +380,7 @@ func TestCheckUniqueIndexesForUpdate_KeyChangeStillEnforced(t *testing.T) {
 	// id changed 42 -> 99, and id=99 already exists live -> must conflict.
 	oldRow := Row{NewIntDatum(42), NewStringDatum("a")}
 	newRow := Row{NewIntDatum(99), NewStringDatum("b")}
-	err := checkUniqueIndexesForUpdate(ctx, tbl, cols, oldRow, newRow, false, 0)
+	err := checkUniqueIndexesForUpdate(ctx, tbl, cols, oldRow, newRow, false, 0, true)
 	if err == nil {
 		t.Fatal("key-changing UPDATE to existing id=99 returned nil; want 23505")
 	}
@@ -445,7 +445,7 @@ func TestCheckUniqueIndexesForUpdate_ForceAllProbesUnchangedKey(t *testing.T) {
 	newRow := Row{NewIntDatum(42), NewStringDatum("b")}
 	// Key unchanged, but forceAll bypasses the skip -> the live id=42 tuple is
 	// a conflict.
-	err := checkUniqueIndexesForUpdate(ctx, tbl, cols, oldRow, newRow, true, 0)
+	err := checkUniqueIndexesForUpdate(ctx, tbl, cols, oldRow, newRow, true, 0, true)
 	if err == nil {
 		t.Fatal("forceAll probe of live id=42 returned nil; want 23505")
 	}

@@ -364,8 +364,9 @@ func partitionKeyTypeOf(im *catalog.InMemory, parent *catalog.Table, key *partit
 		col = parent.Columns[k.AttNum]
 	}
 	row := buildUserPGAttributeRow(im, parent, col)
+	columns := PGAttributeColumnsPG18()
 	at := func(name string) Datum {
-		return row[slices.IndexFunc(PGAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == name })]
+		return row[slices.IndexFunc(columns, func(c catalog.Column) bool { return c.Name == name })]
 	}
 	t := partitionKeyType{oid: uint32(at("atttypid").Int), typmod: at("atttypmod").Int,
 		columnCollation: uint32(at("attcollation").Int), typlen: int(at("attlen").Int), byval: at("attbyval").BoolValue()}

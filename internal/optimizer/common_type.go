@@ -245,6 +245,14 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	case "array_cat":
 		if len(fc.Args) == 2 {
 			fc.Args[0], fc.Args[1] = coerceArrayLiterals(fc.Args[0], fc.Args[1])
+			if blankPaddedAfterString(fc.Args[0], fc.Args[1]) {
+				fc.Args[1] = stringOfFirst(fc.Args[0], fc.Args[1])
+			}
+		}
+		return nil
+	case "array_append", "array_prepend":
+		if len(fc.Args) == 2 && blankPaddedAfterString(fc.Args[0], fc.Args[1]) {
+			fc.Args[1] = stringOfFirst(fc.Args[0], fc.Args[1])
 		}
 		return nil
 	case "coalesce":
@@ -531,12 +539,48 @@ func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	return cast(l, r), cast(r, l)
 }
 
+// blankPaddedAfterString tells whether r is a char(n), or an array of them, that
+// joins the text or varchar array or element l: the common type is that of l
+// (select_common_type keeps the first of two types that convert to each other).
+func blankPaddedAfterString(l, r Expr) bool {
+	lt, lok := ExprResultType(l)
+	rt, rok := ExprResultType(r)
+	untyped := func(e Expr) bool { s, ok := e.(*StringConst); return ok && s.IsUntyped() }
+	if !lok || !rok || untyped(l) || untyped(r) { // an untyped literal has the type of the other one
+		return false
+	}
+	switch commonTypeCanonical(strings.TrimSuffix(lt.Name, "[]")) {
+	case "text", "varchar":
+	default:
+		return false
+	}
+	name := strings.TrimSuffix(rt.Name, "[]")
+	c, cast := r.(*CastExpr)
+	return commonTypeCanonical(name) == "bpchar" && (name != "char" || len(rt.Args) > 0 || cast && c.Typmod > 0) // not "char"
+}
+
+// stringOfFirst is the cast of r that blankPaddedAfterString asks for. It takes
+// the padding away.
+func stringOfFirst(l, r Expr) Expr {
+	lt, _ := ExprResultType(l)
+	rt, _ := ExprResultType(r)
+	array := ""
+	if isArrayType(rt) {
+		array = "[]"
+	}
+	to := commonTypeCanonical(strings.TrimSuffix(lt.Name, "[]"))
+	return &CastExpr{pos: r.Pos(), Operand: r, TargetType: to + array, SourceType: "bpchar" + array}
+}
+
 // coerceConcatOperands types the operands of `||`. array_cat and its kin take numbers of
 // two types in the common one (anycompatible).
 func coerceConcatOperands(l, r Expr) (Expr, Expr) {
 	l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 	if !isArrayType(exprType(l)) && !isArrayType(exprType(r)) {
 		return l, r
+	}
+	if blankPaddedAfterString(l, r) {
+		return l, stringOfFirst(l, r)
 	}
 	elem := func(e Expr) (string, string) {
 		if t, ok := ExprResultType(e); ok && isArrayType(t) { // array_append(int[], numeric) is numeric[]

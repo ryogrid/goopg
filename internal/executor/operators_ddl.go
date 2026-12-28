@@ -8511,7 +8511,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// ATTACH PARTITION validates it once every partition has a valid
 	// attached index (validatePartitionedIndex). M0148-0001c3a8a.
 	if tbl.PartitionMethod != "" && s.OnOnly {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 {
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 {
 			if pidx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
 				pidx.Invalid = true
 				if catalogHeapSyncAvailable(o.ctx) {
@@ -9046,7 +9046,7 @@ func (o *ddlOp) lockPartitionSubtreeAccessExcl(im *catalog.InMemory, tbl *catalo
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		return err
 	}
-	for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
+	for _, child := range im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		if err := o.lockPartitionSubtreeAccessExcl(im, child, visited); err != nil {
 			return err
 		}
@@ -9059,7 +9059,7 @@ func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
 	if !ok {
 		return nil
 	}
-	for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
+	for _, child := range im.PartitionChildrenToRead(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 		for _, pb := range child.PartitionBounds {
 			if pb.IsDefault {
 				return o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(child), lmgr.AccessExclusiveLock)
@@ -10334,7 +10334,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// detach), reject naming that child. M0118-0008
 				// (detach-partition-concurrently-3, permutation s2detach2 after a
 				// cancelled s2detach).
-				for _, sib := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
+				for _, sib := range im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 					if sib.DetachPendingEpoch != 0 {
 						parentSchema := tbl.Schema
 						if parentSchema == "" {
@@ -12596,7 +12596,6 @@ func waitPgClassRowMarkReleased(ctx *Context, holderXID storage.TransactionID, r
 	if ctx.Tx.XID != storage.InvalidTransactionID {
 		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, holderXID) {
-			ctx.DeadlockVictim = true
 			return true, nil
 		}
 		defer deregisterWFG(ctx.Tx.XID)
@@ -15793,7 +15792,7 @@ func (o *ddlOp) hasInheritanceChildren(tbl *catalog.Table) bool {
 	if !ok {
 		return false
 	}
-	return len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 || len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
+	return len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 || len(im.PartitionChildrenToRead(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
 }
 
 // markAttachedColumnsInherited marks every non-dropped CHILD column that has a
@@ -15999,7 +15998,7 @@ func (o *ddlOp) parentStillHasColumn(im *catalog.InMemory, parentOID, childOID u
 		}
 	}
 	if !live {
-		for _, child := range im.PartitionChildren(parentOID, ctxSeqDBOid(o.ctx)) {
+		for _, child := range im.PartitionChildrenToRead(parentOID, ctxSeqDBOid(o.ctx)) {
 			if child.OID == childOID {
 				live = true
 				break

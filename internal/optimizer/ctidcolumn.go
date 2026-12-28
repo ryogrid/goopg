@@ -76,7 +76,7 @@ func statementCtidNeed(s *parser.SelectStmt, pulled bool) *ctidNeed {
 // names this level's t) and its FROM subqueries. A subquery's own reference
 // over-states the need, which costs only a wrapped scan.
 func collectCtidRefs(v reflect.Value, col string, header bool, n *ctidNeed, depth int) {
-	if depth > 128 || !v.IsValid() {
+	if depth > parser.MaxWalkDepth || !v.IsValid() {
 		return
 	}
 	switch v.Kind() {

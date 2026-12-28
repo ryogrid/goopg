@@ -281,6 +281,9 @@ func pgSettingsRows(all []*Variable, eff func(*Variable) (value, source, reset s
 		if canon, err := v.canonicalize(v.BootVal); err == nil {
 			boot = canon
 		}
+		if v.Name == "max_stack_depth" { // the postmaster raises it
+			boot = "100kB"
+		}
 		row := []string{
 			meta.Name,
 			pgSettingValue(v, &meta, value),

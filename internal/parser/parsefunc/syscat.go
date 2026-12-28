@@ -343,12 +343,12 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
 		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
-			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
 		}
-		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}
 	if r, ok := c.mem.LookupCompositeTypeByArrayOID(oid); ok {
-		return arrayOf(r.OID, r.Name, c.schemaName(r.NamespaceOID), 0)
+		return arrayOf(r.OID, r.Name, c.compositeSchema(r, ""), 0)
 	}
 	if r, ok := c.mem.LookupRangeTypeByOID(oid); ok {
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'R', TypType: 'r', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
@@ -513,6 +513,29 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 	return oid
 }
 
+// compositeSchema is the schema of a composite type. One that stands for the
+// types of several schemas is in asked, or else in the first of them on the path.
+func (c *Catalog) compositeSchema(r *catalog.CompositeType, asked string) string {
+	if len(r.SameIn) == 0 {
+		return c.schemaName(r.NamespaceOID)
+	}
+	best, at := "", 0
+	for _, ns := range r.Schemas() {
+		name := cmp.Or(c.schemaName(ns), "public")
+		if name == asked {
+			return name
+		}
+		p := c.schemaPosition(name)
+		if p < 0 {
+			p = len(c.path) + 1
+		}
+		if best == "" || p < at {
+			best, at = name, p
+		}
+	}
+	return best
+}
+
 // userType finds a user-defined type by goopg's name for it. goopg's registries
 // answer by name alone: of several the one that search_path finds first counts.
 func (c *Catalog) userType(name string, isArray bool) uint32 {
@@ -574,7 +597,7 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 		}
 	}
 	if r := mem.LookupCompositeType(name, c.db); r != nil {
-		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
+		add(r.OID, r.ArrayOID, c.compositeSchema(r, schema))
 	}
 	if r, ok := mem.LookupRangeType(name, c.db); ok && r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))

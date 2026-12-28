@@ -39,6 +39,9 @@ func (n *TidScan) Output() Schema { return n.schema }
 
 // TidQual is the condition of the scan as one expression.
 func (n *TidScan) TidQual() Expr {
+	if len(n.TidQuals) > parser.LongChain {
+		return balancedChain(parser.OpOr, n.TidQuals)
+	}
 	qual := n.TidQuals[0]
 	for _, q := range n.TidQuals[1:] {
 		qual = &BinaryOp{pos: q.Pos(), Op: parser.OpOr, Left: qual, Right: q}

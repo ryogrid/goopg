@@ -32,7 +32,7 @@ func TestTupleVisibleXminFrozenHint(t *testing.T) {
 		if got := TupleVisible(h, snap, current, 0, nil, nil); got != c.want {
 			t.Errorf("TupleVisible %s = %v, want %v", c.name, got, c.want)
 		}
-		if got := TupleVisibleSubxact(h, snap, current, nil, 0, nil, nil); got != c.want {
+		if got := TupleVisibleSubxact(h, snap, current, NoSubxacts{}, 0, nil, nil); got != c.want {
 			t.Errorf("TupleVisibleSubxact %s = %v, want %v", c.name, got, c.want)
 		}
 	}

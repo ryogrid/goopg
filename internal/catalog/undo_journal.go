@@ -164,7 +164,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.databases), captureValues(&s.databaseConnLimit), captureValues(&s.databaseEncoding),
 		captureValues(&s.databaseOwner), captureValues(&s.databaseOid),
 		captureValues(&s.dbRoleSettings), captureValues(&s.roleSettings), captureObjects(&s.roleMembers),
-		captureValues(&s.partitionChildren), captureValues(&s.inheritanceChildren),
+		captureChildren(&s.partitionChildren), captureChildren(&s.inheritanceChildren),
 		captureValues(&s.toastRenames),
 		captureObjects(&s.enumTypes), captureObjects(&s.domains), captureObjects(&s.rangeTypes),
 		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
@@ -245,6 +245,66 @@ func runAll(fns []func()) func() {
 			f()
 		}
 	}
+}
+
+// captureChildren captures the lists of the children of tables. A list is undone
+// child by child: the undo of CREATE TABLE has its own way and may have taken its
+// table from the list before the undo of a DETACH or DROP puts another one back.
+func captureChildren(m *map[uint32][]uint32) undoCapture {
+	before := make(map[uint32][]uint32, len(*m))
+	for k, v := range *m {
+		before[k] = slices.Clone(v)
+	}
+	return func() (changes []catalogChange) {
+		note := func(k uint32, old, now []uint32, had, has bool) {
+			ch := entryChange(m, k, old, slices.Clone(now), had, has, slices.Equal[[]uint32])
+			ch.undo = func() {
+				cur := (*m)[k]
+				if back := undoChildren(old, now, cur); len(back) > 0 || had {
+					(*m)[k] = back
+				} else {
+					delete(*m, k)
+				}
+			}
+			changes = append(changes, ch)
+		}
+		for k, v := range *m {
+			if old, had := before[k]; !had || !slices.Equal(old, v) {
+				note(k, old, slices.Clone(v), had, true)
+			}
+		}
+		for k, old := range before {
+			if _, has := (*m)[k]; !has {
+				note(k, old, nil, true, false)
+			}
+		}
+		return changes
+	}
+}
+
+// undoChildren reverses the change from old to now in cur: what it removed is
+// back in its place, what it added is gone, other changes stay.
+func undoChildren(old, now, cur []uint32) []uint32 {
+	set := func(l []uint32) map[uint32]bool {
+		m := make(map[uint32]bool, len(l))
+		for _, oid := range l {
+			m[oid] = true
+		}
+		return m
+	}
+	inOld, inNow, inCur := set(old), set(now), set(cur)
+	var out []uint32
+	for _, oid := range old {
+		if inCur[oid] || !inNow[oid] {
+			out = append(out, oid)
+		}
+	}
+	for _, oid := range cur {
+		if !inOld[oid] && !inNow[oid] {
+			out = append(out, oid)
+		}
+	}
+	return out
 }
 
 // captureValues captures a map whose values are plain data.

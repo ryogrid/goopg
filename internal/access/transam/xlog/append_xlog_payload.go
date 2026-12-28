@@ -1,6 +1,11 @@
 package xlog
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+)
 
 // appendXLogPayload is the top-level PG-compat WAL append composer
 // for slice B. Closes the foundation chain by combining
@@ -104,11 +109,33 @@ func appendXLogPayload(c *stripeWriterCore, procNum int32, payload []byte, segSi
 	}
 	_, paddedLen := predictXLogRecordLen(payload)
 	return c.AppendBuiltEmitted(procNum, paddedLen, func(start, prev uint64, total, leading int) ([]byte, error) {
-		record, realRecLen, eerr := encodeRecordXLog(payload, prev)
+		record, realRecLen, eerr := encodeReserved(payload, prev)
 		if eerr != nil {
-			return nil, eerr
+			// The range is reserved and other backends write behind it, so it
+			// gets a record. With zeros in it recovery would end here and lose
+			// their commits.
+			var perr error
+			if record, perr = buildSegmentPadRecord(paddedLen, prev); perr != nil {
+				walPanic(fmt.Errorf("wal: record at %d: %w", start, errors.Join(eerr, perr)))
+				return nil, eerr
+			}
+			realRecLen = paddedLen
 		}
 		out, _ := emitWithPageHeaders(record, realRecLen, int64(start), segSize, sysID, tli)
-		return out, nil
+		if len(out) != total {
+			walPanic(fmt.Errorf("wal: record at %d has %d bytes, %d are reserved", start, len(out), total))
+		}
+		return out, eerr
 	})
+}
+
+// encodeReserved is a variable for the tests.
+var encodeReserved = encodeRecordXLog
+
+// walPanic ends the process, as PostgreSQL's PANIC in a critical section does:
+// WAL that is reserved but cannot be written would be a hole in front of the
+// commits of other backends. A variable for the tests.
+var walPanic = func(err error) {
+	slog.Error("PANIC: " + err.Error())
+	os.Exit(2)
 }

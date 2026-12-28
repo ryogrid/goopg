@@ -217,6 +217,9 @@ func andConjuncts(parts []Expr) Expr {
 	if len(parts) == 0 {
 		return nil
 	}
+	if len(parts) > parser.LongChain {
+		return balancedChain(parser.OpAnd, parts)
+	}
 	out := parts[0]
 	for _, p := range parts[1:] {
 		out = &BinaryOp{Op: parser.OpAnd, Left: out, Right: p}

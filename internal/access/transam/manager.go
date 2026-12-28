@@ -101,18 +101,10 @@ type Manager struct {
 	xactEndFinished atomic.Uint64
 	fencePending    atomic.Int32
 
-	// releasedWaiterXIDs holds top-level XIDs whose transaction block is still
-	// open in its proc-array slot but whose statement-level abort (a deadlock
-	// victim, mirroring PostgreSQL's AbortTransaction) has already released the
-	// XID for the purpose of WaitForXID / IsXIDActive. A peer blocked on this
-	// XID's catalog-tuple xmax (the intra-grant-inplace pg_class in-place wait)
-	// then unblocks at the abort rather than at the victim's later explicit
-	// ROLLBACK/COMMIT, while the slot itself stays active so that explicit
-	// COMMIT/ROLLBACK still finalises the (write-less) transaction normally —
-	// the victim never recorded any heap write to make visible. Snapshot
-	// visibility is intentionally NOT consulted against this set (it reads the
-	// slot/CLOG as before). Cleared when the slot is finished. Design 0118-0115
-	// (intra-grant-inplace perm 8).
+	// releasedWaiterXIDs holds the top-level XIDs of transactions that an error has
+	// aborted, whose blocks the client has not ended yet: the slot stays, but the
+	// XID counts as aborted (AbortTransaction). releasedCount is its size.
+	releasedCount      atomic.Int32
 	releasedWaiterMu   sync.RWMutex
 	releasedWaiterXIDs map[storage.TransactionID]struct{}
 
@@ -1067,13 +1059,10 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool, w
 		m.abortedMu.Unlock()
 	}
 
-	// Drop any deadlock-victim waiter-release marker now that the slot is
-	// genuinely finished. Design 0118-0115 (intra-grant-inplace perm 8).
 	if xid != storage.InvalidTransactionID {
 		m.releasedWaiterMu.Lock()
-		if m.releasedWaiterXIDs != nil {
-			delete(m.releasedWaiterXIDs, xid)
-		}
+		delete(m.releasedWaiterXIDs, xid)
+		m.releasedCount.Store(int32(len(m.releasedWaiterXIDs)))
 		m.releasedWaiterMu.Unlock()
 	}
 
@@ -1487,33 +1476,19 @@ func (m *Manager) xidActiveWithSubxact(xid storage.TransactionID) bool {
 	return m.xidInProgress(top) && !m.IsAborted(xid)
 }
 
-// xidWaitersReleased reports whether xid was released for WaitForXID/IsXIDActive
-// purposes by a deadlock-victim statement abort while its slot stays open
-// (ReleaseXIDWaiters). Design 0118-0115 (intra-grant-inplace perm 8).
+// xidWaitersReleased reports whether xid is one of releasedWaiterXIDs.
 func (m *Manager) xidWaitersReleased(xid storage.TransactionID) bool {
-	if xid == storage.InvalidTransactionID {
+	if m.releasedCount.Load() == 0 {
 		return false
 	}
 	m.releasedWaiterMu.RLock()
 	defer m.releasedWaiterMu.RUnlock()
-	if m.releasedWaiterXIDs == nil {
-		return false
-	}
 	_, ok := m.releasedWaiterXIDs[xid]
 	return ok
 }
 
-// ReleaseXIDWaiters marks xid as no longer active for the purpose of WaitForXID /
-// IsXIDActive and wakes every blocked waiter, WITHOUT clearing xid's proc-array
-// slot. It is the in-place half of PostgreSQL's AbortTransaction for a deadlock
-// victim: the victim's transaction block stays open (so its eventual explicit
-// COMMIT/ROLLBACK still finalises the slot through the canonical path) but a peer
-// blocked on the victim's catalog-tuple xmax — the intra-grant-inplace pg_class
-// in-place wait — unblocks at the abort rather than at the victim's later
-// ROLLBACK. The victim is write-less in every spec that uses this (its statement
-// errored before writing), so leaving snapshot visibility to read the still-open
-// slot/CLOG unchanged is correct. The marker is cleared when the slot is finished.
-// Design 0118-0115 (intra-grant-inplace perm 8).
+// ReleaseXIDWaiters makes xid, that of a transaction which an error has aborted, count as
+// aborted and wakes those who wait for it. Its slot stays until the client ends the block.
 func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 	if xid == storage.InvalidTransactionID {
 		return
@@ -1523,6 +1498,7 @@ func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 		m.releasedWaiterXIDs = make(map[storage.TransactionID]struct{})
 	}
 	m.releasedWaiterXIDs[xid] = struct{}{}
+	m.releasedCount.Store(int32(len(m.releasedWaiterXIDs)))
 	m.releasedWaiterMu.Unlock()
 
 	m.wakeWaiters()
@@ -1539,6 +1515,9 @@ func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 func (m *Manager) HasAbortedXID(xid storage.TransactionID) bool {
 	if xid == storage.InvalidTransactionID {
 		return false
+	}
+	if m.IsAborted(xid) {
+		return true // a subtransaction, or in pg_xact
 	}
 	m.abortedMu.RLock()
 	defer m.abortedMu.RUnlock()
@@ -1593,7 +1572,10 @@ func (m *Manager) ClassifyXID(xid storage.TransactionID) XidVisibilityStatus {
 	if xid >= m.NextXID() {
 		return XidVisUnknown
 	}
-	if m.xidInProgress(xid) {
+	if m.xidInProgress(xid) && !m.xidWaitersReleased(xid) {
+		return XidVisInProgress
+	}
+	if top := m.TopLevelXid(xid); top != xid && !m.IsAborted(xid) && m.xidInProgress(top) {
 		return XidVisInProgress
 	}
 	// A rolled-back xact may have no durable CLOG entry yet; the in-memory
