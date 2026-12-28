@@ -3441,11 +3441,17 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 					d, t, err = evalScalarSubquery(&parser.SubqueryExpr{Inner: bound}, ctx)
 					return err
 				}
+				planned := false
 				d, t, err = evalExprWithCatalog(bound.Targets[0].Expr, ctx, ctxPlanCatalog(ctx), func() {
+					planned = true
 					if !parser.HasSubquery(stmt) { // exec_eval_simple_expr does without SPI
 						ctx.errContexts = outer
 					}
 				})
+				if ee := (*ExecError)(nil); !planned && errors.As(planErrorAsExec(err), &ee) && ee.Pos == 0 && strings.HasPrefix(ee.Code, "42") {
+					ee.AtStart = true // no position is the first one
+					return ee
+				}
 				return err
 			})
 			if manyRows {
