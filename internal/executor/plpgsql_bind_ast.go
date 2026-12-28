@@ -41,31 +41,31 @@ func (f *plpgsqlFrame) bindStatement(ctx *Context, stmt parser.Stmt) (parser.Stm
 			}, 0)
 			stmt = v.Interface().(parser.Stmt)
 		}
-		out, both := bindParamNames(ctxPlanCatalog(ctx), stmt, names)
+		wins := noneWins
+		switch f.conflict {
+		case "use_column":
+			wins = columnWins
+		case "use_variable":
+			wins = parameterWins
+		}
+		out, both, several := bindParamNames(ctxPlanCatalog(ctx), stmt, names, wins)
 		if names.err != nil {
 			return nil, names.err
 		}
-		if ins, ok := stmt.(*parser.InsertStmt); ok && ins.OnConflict != nil && ins.OnConflict.Target != nil && both == nil {
+		if ins, ok := stmt.(*parser.InsertStmt); ok && wins != columnWins && ins.OnConflict != nil && ins.OnConflict.Target != nil && both == nil {
 			for _, c := range ins.OnConflict.Target.Columns { // expressions in the grammar of PostgreSQL
-				if x := parser.NewColumnRef(0, []string{c}); c != "" && names.param(x) != nil {
-					both = x
+				x := parser.NewColumnRef(0, []string{c})
+				if c == "" || names.param(x) == nil {
+					continue
 				}
+				if wins == parameterWins {
+					return nil, &ExecError{Code: "42P10", Message: "there is no unique or exclusion constraint matching the ON CONFLICT specification"}
+				}
+				both = x
 			}
 		}
-		switch f.conflict {
-		case "use_column":
-			return out, nil
-		case "use_variable":
-			if both != nil {
-				nv, _ := rewriteExprValue(reflect.ValueOf(out), func(e parser.Expr) (parser.Expr, bool) {
-					if x, ok := e.(*parser.ColumnRef); ok {
-						to := names.param(x)
-						return to, to != nil
-					}
-					return nil, false
-				}, 0)
-				return nv.Interface().(parser.Stmt), nil
-			}
+		if several { // colNameToVar, before the variable is looked up
+			return nil, &ExecError{Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", both.Column)}
 		}
 		if both != nil {
 			name := both.Column
@@ -116,6 +116,9 @@ type frameNames struct {
 	f   *plpgsqlFrame
 	err error
 }
+
+// forget drops the error of a name that was only looked up.
+func (n *frameNames) forget() { n.err = nil }
 
 // param is plpgsql_post_column_ref: a variable, a field of a record or row variable, or
 // one of these with the name of the function.
