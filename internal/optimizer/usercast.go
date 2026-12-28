@@ -67,6 +67,9 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 	if row, err := castRecord(cat, x); err != nil || row != Expr(x) {
 		return row, err
 	}
+	if sameTypeCast(cat, x) {
+		return operand, nil
+	}
 	c := userCasts(cat)
 	if c == nil {
 		if cat == nil {
@@ -78,6 +81,23 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 		c = parsefunc.NewCatalog(cat)
 	}
 	return ApplyCast(cat, c, x, parsefunc.CoerceExplicit)
+}
+
+// sameTypeCast reports a cast to the type that the operand has: coerce_type returns
+// the operand, so that an index on it can be used. A cast that takes a type
+// modifier away is a RelabelType.
+func sameTypeCast(cat catalog.Catalog, x *CastExpr) bool {
+	if cat == nil || x.Typmod != encodeTypmod(x.TargetType, exprType(x.Operand).Args) {
+		return false
+	}
+	switch x.Operand.(type) {
+	case *ColumnRef, *OuterColumnRef, *FuncCall, *BinaryOp:
+	default:
+		return false
+	}
+	c := parsefunc.NewCatalog(cat)
+	from := certainType(c, x.Operand)
+	return from != 0 && from != parsefunc.UnknownOID && from == c.TypeOID(catalog.Type{Name: x.TargetType})
 }
 
 // builtinCastError is the error of transformTypeCast if no cast between the two built-in
@@ -576,11 +596,15 @@ func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, arg
 }
 
 // castToCommon is select_common_type and coerce_to_common_type. It returns nil if no
-// user cast is concerned.
+// user cast is concerned and selectCommonType knows the types.
 func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error) {
 	c := implicitUserCasts(cat, es...)
-	if c == nil {
-		return nil, nil
+	builtin := c == nil
+	if builtin {
+		if cat == nil || allModelled(es) {
+			return nil, nil
+		}
+		c = parsefunc.NewCatalog(cat)
 	}
 	types := make([]uint32, len(es))
 	same := true
@@ -607,6 +631,12 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 	user := false
 	for i, e := range es {
 		if !c.CanCoerceType(types[i:i+1], []uint32{common}, parsefunc.CoerceImplicit) {
+			if context == "CASE" {
+				context = "CASE/WHEN"
+				if i == 0 {
+					context = "CASE/ELSE"
+				}
+			}
 			return nil, &PlanError{Pos: exprStartPos(e), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
 				context, c.FormatTypeBE(types[i]), c.FormatTypeBE(common))}
 		}
@@ -615,8 +645,11 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 			return nil, err
 		}
 		user = user || castsByUser(cat, out[i], e)
+		if builtin && out[i] == e && types[i] != common && c.GetElementType(common) == 0 && !isOpenParam(e) {
+			out[i] = &CastExpr{pos: e.Pos(), Operand: e, TargetType: c.GoopgTypeName(common), SourceType: exprType(e).Name}
+		}
 	}
-	if !user {
+	if !user && !builtin {
 		return nil, nil
 	}
 	return out, nil
@@ -634,6 +667,8 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	results := make([]Expr, 0, len(x.Whens)+1) // ELSE comes first in transformCaseExpr
 	if x.Else != nil {
 		results = append(results, x.Else)
+	} else {
+		results = append(results, &NullConst{pos: x.pos, Type: unknownType()})
 	}
 	for _, w := range x.Whens {
 		results = append(results, w.Then)
@@ -647,10 +682,10 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	changed := common != nil
 	if changed {
 		if x.Else != nil {
-			c.Else, common = common[0], common[1:]
+			c.Else = common[0]
 		}
 		for i := range c.Whens {
-			c.Whens[i].Then = common[i]
+			c.Whens[i].Then = common[i+1]
 		}
 	}
 	if x.Operand != nil && !x.Tests {
@@ -877,12 +912,12 @@ func columnRefs(s Schema) []Expr {
 
 // castValuesColumn is coerceValuesColumn for a column that a user's cast concerns.
 func castValuesColumn(cat catalog.Catalog, rows [][]Expr, col int) error {
-	if userCasts(cat) == nil {
-		return nil
-	}
 	cells := make([]Expr, len(rows))
 	for r := range rows {
 		cells[r] = rows[r][col]
+	}
+	if userCasts(cat) == nil && allModelled(cells) {
+		return nil
 	}
 	in, err := castToCommon(cat, "VALUES", cells)
 	for r := range in {
@@ -957,7 +992,7 @@ func ApplyUserCasts(cat catalog.Catalog, e Expr) (Expr, error) {
 func castOperator(cat catalog.Catalog, pos int, code parser.OpCode, args []Expr, e Expr) (Expr, error) {
 	switch code {
 	case parser.OpAnd, parser.OpOr, parser.OpNot:
-		out, changed, err := resolveOverloadedOperator(cat, pos, code, args...)
+		out, changed, err := resolveOverloadedOperator(cat, operands{}, pos, code, args...)
 		if changed || err != nil {
 			return out, err
 		}

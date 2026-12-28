@@ -324,6 +324,14 @@ func (reg *subPlanReg) columnText(c optimizer.RelOutput, qualify bool) string {
 	if c.Column == "*" && c.Row != "" {
 		return explainIdent(c.Row) + ".*"
 	}
+	if sq, ok := c.Rel.(*optimizer.SubqueryScan); ok && c.Column == "*" && sq.IsAppendRelMember() {
+		// adjust_appendrel_attrs makes a RowExpr of the row.
+		cols := make([]string, len(sq.Output()))
+		for i, col := range sq.Output() {
+			cols[i] = pgQuoteIdent(sq.Alias) + "." + pgQuoteIdent(col.Name)
+		}
+		return "ROW(" + strings.Join(cols, ", ") + ")"
+	}
 	if c.Column == "*" {
 		return relOutputNames([]optimizer.RelOutput{c}, nm)[0]
 	}
@@ -422,6 +430,9 @@ func (reg *subPlanReg) wholeRowText(r *optimizer.RowExpr) (string, bool) {
 			return "", false
 		}
 		rel = at
+	}
+	if strings.HasPrefix(rel, `"*SELECT* `) {
+		return "", false // adjust_appendrel_attrs makes a RowExpr of it
 	}
 	if id, _ := reg.rowParent(rel); ownsRow(reg.currentNode(), id) {
 		return rel + ".*", true

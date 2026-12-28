@@ -927,7 +927,7 @@ func (agg *aggregateSurface) rowIsDependent(row Expr, name string, level int) bo
 
 func (agg *aggregateSurface) slotRef(slot, pos int) *ColumnRef {
 	sc := agg.output.schema[slot]
-	return &ColumnRef{pos: pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
+	return withDomain(&ColumnRef{pos: pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}, sc.Domain)
 }
 
 // groupedOuterRef makes e, which a subquery reads from the level cur, read the

@@ -268,3 +268,9 @@ select x.id, y.id from a x left join a y on x.w = y.w and y.w = '(3,3)'::ver whe
   2 |  3
 (3 rows)
 
+select x.id from a x where x.w = '(1,1)'::ver and x.w in (select w from a y where y.id = 3) order by 1;
+ id 
+----
+  2
+(1 row)
+

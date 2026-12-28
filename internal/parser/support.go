@@ -78,10 +78,10 @@ func rangeVarFromName(q qname, alias string) RangeVar {
 func foldNegate(pos int, e Expr) Expr {
 	switch v := e.(type) {
 	case *IntegerConst:
-		v.Value = -v.Value
+		v.Value, v.pos = -v.Value, pos
 		return v
 	case *NumericConst:
-		v.Value = "-" + v.Value
+		v.Value, v.pos = "-"+v.Value, pos
 		return v
 	default:
 		return NewUnaryOp(pos, OpUnaryNeg, e)
@@ -3303,8 +3303,26 @@ type domainNullClause struct {
 	pos     int
 }
 
-func domainNull(notNull bool, name string, pos int) domainNullClause {
-	return domainNullClause{notNull: notNull, name: name, pos: pos}
+// domainConstraint is `[CONSTRAINT name] elem` of CREATE DOMAIN.
+func domainConstraint(elem any, name string, pos int) any {
+	switch x := elem.(type) {
+	case domainNullClause:
+		if x.pos = pos; x.notNull {
+			x.name = name
+		}
+		return x
+	case DomainCheckClause:
+		x.Name = name
+		return domainOp(func(d *CreateDomainStmt) { d.Checks = append(d.Checks, x) })
+	case string:
+		return domainOp(func(d *CreateDomainStmt) {
+			if d.ClauseErr == nil {
+				d.ClauseErr = &DomainClauseError{Code: "42601", Message: x + " constraints not possible for domains", Pos: pos}
+			}
+		})
+	}
+	e, _ := elem.(Expr)
+	return domainDefault(e, pos)
 }
 
 // domainCollate is CREATE DOMAIN's COLLATE clause (M0110-0001e1).
@@ -3323,18 +3341,12 @@ func domainDefault(e Expr, pos int) domainOp {
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
 
-// domainCheck keeps the raw token join of a domain's CHECK, with VALUE
+// domainCheckText keeps the raw token join of a domain's CHECK, with VALUE
 // upper-cased and string literals re-quoted (ddl.go parseDomainCheckExpr).
 // The adapter has already folded `CHECK ( ... )` into one terminal whose pos is
 // the '(', so the body is read back out of the token stream here.
-func domainCheck(l yyLexer, name string, openParen int) domainOp {
-	expr := domainCheckText(l, openParen)
-	return func(d *CreateDomainStmt) {
-		d.Checks = append(d.Checks, DomainCheckClause{Name: name, Expr: expr})
-	}
-}
-
-// domainCheckText is the shared reader behind CREATE DOMAIN's check list and
+//
+// It is the shared reader behind CREATE DOMAIN's check list and
 // ALTER DOMAIN ADD CONSTRAINT.
 func domainCheckText(l yyLexer, openParen int) string {
 	st, ok := l.(*lexerState)

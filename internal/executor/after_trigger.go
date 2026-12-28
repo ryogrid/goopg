@@ -31,6 +31,7 @@ package executor
 // existed.
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -67,6 +68,9 @@ type afterTriggerQuery struct {
 	bsFired map[stmtTriggerKey]bool
 	// failed is for Context.StatementFailed.
 	failed bool
+	// endErr is the first error of EndForeignScan. Not every operator above the scan
+	// passes the error of a Close on.
+	endErr error
 	// firing is set while the events fire. riSnap is the snapshot that the
 	// foreign key queries share as long as nothing else runs between them.
 	// waited is set if the present one had to wait for another transaction.
@@ -303,6 +307,19 @@ func (s *stmtAfterTriggers) finish(ctx *Context, closeErr error) error {
 	return fireAfterTriggerQuery(ctx, s.level)
 }
 
+// ended is the error of a statement: err, or what the ends of its foreign scans have
+// left, subErr that of its subplans.
+func (s *stmtAfterTriggers) ended(err, subErr error) error {
+	if err != nil || s.failed {
+		return err
+	}
+	if s.level != nil {
+		subErr = cmp.Or(subErr, s.level.endErr)
+	}
+	s.failed = subErr != nil
+	return subErr
+}
+
 // BeginAfterTriggerQuery opens a query level on ctx for a statement root
 // that is not wrapped in an executor-owned operator (the extended-protocol
 // Execute). The returned function closes it: with fire=true it fires the
@@ -320,7 +337,7 @@ func BeginAfterTriggerQuery(ctx *Context) func(fire bool) error {
 		done = true
 		var err error
 		if fire {
-			err = fireAfterTriggerQuery(ctx, q)
+			err = cmp.Or(fireAfterTriggerQuery(ctx, q), q.endErr)
 		}
 		ctx.afterTrigQuery = saved
 		return err

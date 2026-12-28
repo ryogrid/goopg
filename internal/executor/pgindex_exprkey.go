@@ -36,7 +36,8 @@ type indexExprs struct {
 type indexExprKey struct {
 	expr optimizer.Expr
 	err  error
-	typ  catalog.Type // no name if it is not known
+	typ  catalog.Type    // no name if it is not known
+	col  *catalog.Column // see indexKeyColumn, nil without typ
 }
 
 // indexExprsOf resolves the expressions of idx over idx.Table, once for each version
@@ -53,7 +54,7 @@ func indexExprsOf(im *catalog.InMemory, idx *catalog.Index) *indexExprs {
 	}
 	session := im != nil
 	if !session {
-		im = rc.Owner
+		im = idx.Owner()
 	}
 	// Read before the catalog, see InMemory.Version.
 	version := uint64(0)
@@ -90,16 +91,8 @@ func (x *indexExprs) holds(idx *catalog.Index) bool {
 	return true
 }
 
-// storedCatalog is storedPlanCatalog without a session, for expressions over tbl.
-func storedCatalog(im *catalog.InMemory, tbl *catalog.Table) catalog.Catalog {
-	if im == nil {
-		return nil
-	}
-	return &catalog.SearchPathCatalog{Catalog: im, DBOid: catalog.NamespaceDBOid(tbl.DBOid), Resolved: true}
-}
-
 func resolveIndexExprs(im *catalog.InMemory, idx *catalog.Index) *indexExprs {
-	cat := storedCatalog(im, idx.Table)
+	cat := storedExprCatalog(im, idx.Table)
 	x := &indexExprs{table: idx.Table, keys: map[*parser.Expr]indexExprKey{}, predicate: optimizer.IndexPredicateExpr(idx)}
 	for _, e := range idx.ColExprs {
 		if e == nil {
@@ -110,10 +103,13 @@ func resolveIndexExprs(im *catalog.InMemory, idx *catalog.Index) *indexExprs {
 			k.expr = nil
 		} else if k.expr != nil {
 			if t, ok := optimizer.ExprResultType(k.expr); ok {
+				col := indexKeyColumn(im, t, idx.Table.DBOid)
 				if im != nil {
 					t.Class = im.TypeClass(t, idx.Table.DBOid)
 				}
-				k.typ = t
+				if k.typ = t; t.Name != "" {
+					k.col = &col
+				}
 			}
 		}
 		x.keys[e] = k
@@ -142,11 +138,37 @@ func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.C
 	if !catalog.ExpressionIndexTupleKeys() || idx == nil || i >= len(idx.Columns) || idx.Columns[i] != "" {
 		return nil, nil, false
 	}
-	e, t := indexKeyExpr(im, idx, i)
-	if e == nil || t.Name == "" {
+	if idx.Table == nil || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 		return nil, nil, false
 	}
-	return &catalog.Column{Type: t, Ordinal: -1}, e, true
+	k := indexExprsOf(im, idx).keys[idx.ColExprs[i]]
+	return k.col, k.expr, k.col != nil
+}
+
+// indexKeyColumn is a column of an index for an expression of type t. It has the type
+// in the form of a table's column: a domain is its base type and DeclaredTypeName.
+func indexKeyColumn(im *catalog.InMemory, t catalog.Type, dbOid uint32) catalog.Column {
+	c := catalog.Column{Type: t.SplitArray(), Ordinal: -1}
+	if im == nil {
+		return c
+	}
+	if d, ok := im.LookupDomain(c.Type.Name, catalog.NamespaceDBOid(dbOid)); ok && !isBuiltinTypeName(c.Type.Name) {
+		if base, ok := im.DomainBaseType(c.Type.Name, catalog.NamespaceDBOid(dbOid)); ok {
+			c.Type, c.DeclaredTypeName = domainColumnType(c.Type, base), im.DomainReference(d)
+		}
+	}
+	c.Type.Class = im.TypeClass(c.Type, dbOid)
+	return c
+}
+
+// storedExprCatalog is the catalog for an expression that belongs to tbl, whose names
+// were resolved when it was stored: nobody's rights are checked. nil without im.
+func storedExprCatalog(im *catalog.InMemory, tbl *catalog.Table) catalog.Catalog {
+	if im == nil {
+		return nil
+	}
+	return &catalog.SearchPathCatalog{Catalog: im, DBOid: catalog.NamespaceDBOid(tbl.DBOid), Resolved: true,
+		GetSchemas: func() []string { return []string{"public"} }}
 }
 
 // indexBuildExprs is what a build of idx over tbl evaluates: the expressions among the

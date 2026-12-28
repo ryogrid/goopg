@@ -72,6 +72,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	defer catalogGeneration.Add(1)
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.TxnMgr == nil {
 		return nil, EOF
 	}

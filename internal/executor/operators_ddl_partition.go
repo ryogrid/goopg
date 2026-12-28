@@ -68,7 +68,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		}
 	case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
 		// All three carry a nested SELECT in expression position.
-		return &ExecError{Code: "42P17", Pos: v.Pos(),
+		return &ExecError{Code: "0A000", Pos: v.Pos(),
 			Message: "cannot use subquery in DEFAULT expression"}
 	case *parser.BinaryOp:
 		if err := validateDefaultExpr(v.Left, pos, ctx); err != nil {
@@ -113,7 +113,7 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		// `x IN (subquery)` is a subquery; `x IN (val_list)` recurses into
 		// the operand and each list element.
 		if v.Subquery != nil {
-			return &ExecError{Code: "42P17", Pos: pos,
+			return &ExecError{Code: "0A000", Pos: pos,
 				Message: "cannot use subquery in DEFAULT expression"}
 		}
 		if err := validateDefaultExpr(v.Operand, pos, ctx); err != nil {
@@ -377,7 +377,7 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		// Check catalog for SRF or non-immutable.
 		var routines []*catalog.Routine
 		if rs := routineRegistry(ctx); rs != nil {
-			routines = rs.LookupByName(v.Name)
+			routines = calledRoutines(ctx, v)
 			// bindPartitionKey refuses the others.
 			if len(routines) > 0 && !slices.ContainsFunc(routines, func(r *catalog.Routine) bool { return !r.ReturnsSet }) {
 				return &ExecError{Code: "0A000", Pos: pos,
@@ -392,7 +392,8 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		// BUILT-IN (`PARTITION BY RANGE ((a + (random()*10)::int))`) was accepted;
 		// funcCallIsNonImmutable falls through to the pg_proc.dat-derived
 		// built-in set when the name is not a user routine. M0134-0170.
-		if funcCallIsNonImmutable(v, ctx.Catalog) {
+		// bindPartitionKey decides between overloaded functions.
+		if len(routines) < 2 && funcCallIsNonImmutable(v, ctx) {
 			return &ExecError{Code: "42P17", Pos: pos,
 				Message: "functions in partition key expression must be marked IMMUTABLE"}
 		}

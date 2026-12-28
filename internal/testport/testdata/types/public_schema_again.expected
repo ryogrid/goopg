@@ -1,0 +1,182 @@
+CREATE FUNCTION old() RETURNS int LANGUAGE sql AS 'SELECT 0'; CREATE AGGREGATE olda(int) (sfunc = int4pl, stype = int);
+CREATE FUNCTION
+CREATE AGGREGATE
+DROP SCHEMA public CASCADE; SELECT old(); SELECT olda(1);
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to function old()
+drop cascades to function olda(integer)
+DROP SCHEMA
+ERROR:  function old() does not exist
+LINE 1: SELECT old();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function olda(integer) does not exist
+LINE 1: SELECT olda(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+CREATE SCHEMA public; SELECT oid > 16000 AS new FROM pg_namespace WHERE nspname = 'public'; SELECT old(); SELECT olda(1);
+CREATE SCHEMA
+ new 
+-----
+ t
+(1 row)
+
+ERROR:  function old() does not exist
+LINE 1: SELECT old();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function olda(integer) does not exist
+LINE 1: SELECT olda(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+CREATE TABLE z (i int PRIMARY KEY CONSTRAINT zc CHECK (i > 0)); CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TYPE zt AS (a int); CREATE DOMAIN zd AS int CHECK (value > 0); CREATE TYPE ze AS ENUM ('a'); CREATE TYPE zr AS RANGE (subtype = int); CREATE SEQUENCE zs; CREATE VIEW zv AS SELECT 1 AS a; CREATE MATERIALIZED VIEW zm AS SELECT 1 AS a; CREATE INDEX zi ON z (i);
+CREATE TABLE
+CREATE FUNCTION
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+CREATE TYPE
+CREATE SEQUENCE
+CREATE VIEW
+SELECT 1
+CREATE INDEX
+CREATE AGGREGATE za(int) (sfunc = int4pl, stype = int); CREATE OPERATOR ==> (leftarg = int, rightarg = int, function = int4pl); CREATE COLLATION zl FROM "C"; CREATE PROCEDURE zp() LANGUAGE sql AS 'SELECT 1'; CREATE TABLE zq (a int) PARTITION BY RANGE (a); CREATE TABLE zq1 PARTITION OF zq FOR VALUES FROM (1) TO (2); CREATE TABLE zg (i int GENERATED ALWAYS AS IDENTITY, r int REFERENCES z);
+CREATE AGGREGATE
+CREATE OPERATOR
+CREATE COLLATION
+CREATE PROCEDURE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+SELECT relname, relnamespace::regnamespace, relnamespace = 'public'::regnamespace FROM pg_class WHERE relname ~ '^z' ORDER BY 1;
+ relname  | relnamespace | ?column? 
+----------+--------------+----------
+ z        | public       | t
+ z_pkey   | public       | t
+ zg       | public       | t
+ zg_i_seq | public       | t
+ zi       | public       | t
+ zm       | public       | t
+ zq       | public       | t
+ zq1      | public       | t
+ zs       | public       | t
+ zt       | public       | t
+ zv       | public       | t
+(11 rows)
+
+SELECT proname, pronamespace = 'public'::regnamespace FROM pg_proc WHERE proname ~ '^z[a-z]$' ORDER BY 1;
+ proname | ?column? 
+---------+----------
+ za      | t
+ zf      | t
+ zp      | t
+ zr      | t
+ zr      | t
+(5 rows)
+
+SELECT typname, typnamespace = 'public'::regnamespace FROM pg_type WHERE typname ~ '^_?z' ORDER BY 1;
+    typname     | ?column? 
+----------------+----------
+ _z             | t
+ _zd            | t
+ _ze            | t
+ _zg            | t
+ _zm            | t
+ _zq            | t
+ _zq1           | t
+ _zr            | t
+ _zr_multirange | t
+ _zt            | t
+ _zv            | t
+ z              | t
+ zd             | t
+ ze             | t
+ zg             | t
+ zm             | t
+ zq             | t
+ zq1            | t
+ zr             | t
+ zr_multirange  | t
+ zt             | t
+ zv             | t
+(22 rows)
+
+SELECT conname, connamespace = 'public'::regnamespace FROM pg_constraint WHERE conname ~ '^z' ORDER BY 1;
+    conname    | ?column? 
+---------------+----------
+ z_i_not_null  | t
+ z_pkey        | t
+ zc            | t
+ zd_check      | t
+ zg_i_not_null | t
+ zg_r_fkey     | t
+(6 rows)
+
+SELECT oprname, oprnamespace = 'public'::regnamespace FROM pg_operator WHERE oprname = '==>'; SELECT collname, collnamespace = 'public'::regnamespace FROM pg_collation WHERE collname = 'zl';
+ oprname | ?column? 
+---------+----------
+ ==>     | t
+(1 row)
+
+ collname | ?column? 
+----------+----------
+ zl       | t
+(1 row)
+
+INSERT INTO z VALUES (1), (2); SELECT za(i), public.za(i) FROM z; SELECT 1 ==> 2; SELECT zf(), public.zf();
+INSERT 0 2
+ za | za 
+----+----
+  3 |  3
+(1 row)
+
+ ?column? 
+----------
+        3
+(1 row)
+
+ zf | zf 
+----+----
+  1 |  1
+(1 row)
+
+DROP SCHEMA public CASCADE; CREATE SCHEMA public; SELECT za(1); SELECT 1 ==> 2; SELECT zf(); SELECT * FROM z; CREATE AGGREGATE za(int) (sfunc = int4pl, stype = int); SELECT za(1);
+NOTICE:  drop cascades to 15 other objects
+DETAIL:  drop cascades to table z
+drop cascades to function zf()
+drop cascades to type zt
+drop cascades to type zd
+drop cascades to type ze
+drop cascades to type zr
+drop cascades to sequence zs
+drop cascades to view zv
+drop cascades to materialized view zm
+drop cascades to function za(integer)
+drop cascades to operator ==>(integer,integer)
+drop cascades to collation zl
+drop cascades to function zp()
+drop cascades to table zq
+drop cascades to table zg
+DROP SCHEMA
+CREATE SCHEMA
+ERROR:  function za(integer) does not exist
+LINE 1: SELECT za(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer ==> integer
+LINE 1: SELECT 1 ==> 2;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function zf() does not exist
+LINE 1: SELECT zf();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  relation "z" does not exist
+LINE 1: SELECT * FROM z;
+                      ^
+CREATE AGGREGATE
+ za 
+----
+  1
+(1 row)
+

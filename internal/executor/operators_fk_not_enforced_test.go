@@ -19,7 +19,7 @@ func TestFKNotEnforcedAlterTable(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
 
-	if err := runDDL(t, ctx, `CREATE TABLE nenf_parent (id integer)`); err != nil {
+	if err := runDDL(t, ctx, `CREATE TABLE nenf_parent (id integer PRIMARY KEY)`); err != nil {
 		t.Fatalf("CREATE TABLE nenf_parent: %v", err)
 	}
 	if err := runDDL(t, ctx, `CREATE TABLE nenf_child (id integer, pid integer)`); err != nil {
@@ -81,7 +81,7 @@ func TestFKNotEnforcedPlainNotValidStillRendersNotValid(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
 
-	if err := runDDL(t, ctx, `CREATE TABLE nv_parent (id integer)`); err != nil {
+	if err := runDDL(t, ctx, `CREATE TABLE nv_parent (id integer PRIMARY KEY)`); err != nil {
 		t.Fatalf("CREATE TABLE nv_parent: %v", err)
 	}
 	if err := runDDL(t, ctx, `CREATE TABLE nv_child (id integer, pid integer)`); err != nil {
@@ -133,7 +133,7 @@ func TestFKNotEnforcedSkipsRuntimeCheck(t *testing.T) {
 		ctx, _, cleanup := newDDLFixture(t)
 		defer cleanup()
 
-		if err := runDDL(t, ctx, `CREATE TABLE rt_parent (id integer)`); err != nil {
+		if err := runDDL(t, ctx, `CREATE TABLE rt_parent (id integer PRIMARY KEY)`); err != nil {
 			t.Fatalf("CREATE TABLE rt_parent: %v", err)
 		}
 		if err := runDDL(t, ctx, `CREATE TABLE rt_child (id integer, pid integer)`); err != nil {
@@ -150,7 +150,7 @@ func TestFKNotEnforcedSkipsRuntimeCheck(t *testing.T) {
 		ctx, _, cleanup := newDDLFixture(t)
 		defer cleanup()
 
-		if err := runDDL(t, ctx, `CREATE TABLE rt2_parent (id integer)`); err != nil {
+		if err := runDDL(t, ctx, `CREATE TABLE rt2_parent (id integer PRIMARY KEY)`); err != nil {
 			t.Fatalf("CREATE TABLE rt2_parent: %v", err)
 		}
 		if err := runDDL(t, ctx, `CREATE TABLE rt2_child (id integer, pid integer)`); err != nil {
@@ -176,7 +176,7 @@ func TestFKNotEnforcedValidateConstraintErrors(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
 
-	if err := runDDL(t, ctx, `CREATE TABLE vc_parent (id integer)`); err != nil {
+	if err := runDDL(t, ctx, `CREATE TABLE vc_parent (id integer PRIMARY KEY)`); err != nil {
 		t.Fatalf("CREATE TABLE vc_parent: %v", err)
 	}
 	if err := runDDL(t, ctx, `CREATE TABLE vc_child (id integer, pid integer)`); err != nil {

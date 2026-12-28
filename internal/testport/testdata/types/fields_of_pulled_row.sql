@@ -1,0 +1,4 @@
+-- (y).* where y is the row of a table that a subquery returns.
+\set VERBOSITY terse
+create table t (a int, b text); insert into t values (1, 'x'), (2, null); create type ct as (p int, q text);
+select (y).* from (select t y from t) s; select (y).a from (select t y from t) s; select (s.y).* from (select t y from t) s; select (y).* from (select t y, 1 from t) s; select (y).* from (select t y from t offset 0) s; select (y).*, 3 from (select row(1,'a')::ct y) s; with s as (select t y from t) select (y).* from s; select (y).* from (values (row(1,'a')::ct)) s(y); select (y).* from (select max(a), t y from t group by t) s order by 1; select count(*), (y).* from (select t y from t) s group by y order by 2; create view vy as select t y from t; select (y).* from vy; select y.* from vy; select (y).a, vy.y from vy order by (y).a; insert into t select (y).* from vy; select (vy.y).b from vy; select (s).y from (select t y from t) s; select ((s).y).* from (select t y from t) s;

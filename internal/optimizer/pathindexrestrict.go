@@ -340,7 +340,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 		if colOnRight {
 			op = swapInequalityOp(op)
 		}
-		c := &indexPathClause{indexCol: pos, key: val, op: op}
+		c := &indexPathClause{indexCol: pos, key: val, op: op, counted: bin.of != nil && !indexInStatisticsOrder(cat, tbl, idx, pos)}
 		if withLocal && exact {
 			c.local = conj
 		}
@@ -524,6 +524,12 @@ func rangeIndexSelectivity(leaf Node, conjuncts []Expr, clauses []indexPathClaus
 		if c.rowCompare && c.local != nil || isPatternQual(c.local) {
 			// rowcomparesel over the comparison (M0148-0001c3a12). The
 			// conditions of a pattern are not the same expressions each time.
+			if bin, ok := c.local.(*BinaryOp); ok && c.counted {
+				cp := *bin
+				cp.counted = true
+				quals = append(quals, &cp)
+				continue
+			}
 			quals = append(quals, c.local)
 			continue
 		}

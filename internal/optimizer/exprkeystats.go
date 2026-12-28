@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // Expressions that are keys of an index are variables with statistics to
@@ -65,14 +66,26 @@ func exprKeysOf(cat catalog.Catalog, tbl *catalog.Table) []exprKey {
 }
 
 // resolveIndexExpr is the expression in key column i of idx over the columns of
-// tbl, or nil. The functions in it are not the query's (noteRoutine).
+// tbl, or nil.
 func resolveIndexExpr(cat catalog.Catalog, idx *catalog.Index, i int, tbl *catalog.Table) Expr {
+	return resolveStoredExpr(cat, *idx.ColExprs[i], tbl)
+}
+
+// InlinedIndexExpr is resolveIndexExpr outside of a statement, for EXPLAIN.
+func InlinedIndexExpr(cat catalog.Catalog, idx *catalog.Index, i int) Expr {
+	return resolveIndexExpr(&stmtCatalog{Catalog: cat, st: &planState{statement: true}}, idx, i, idx.Table)
+}
+
+// resolveStoredExpr is an expression that belongs to tbl over its columns, simplified
+// as those of the query are, or nil. The functions in it are not the query's
+// (noteRoutine).
+func resolveStoredExpr(cat catalog.Catalog, expr parser.Expr, tbl *catalog.Table) Expr {
 	if st := planStateOf(cat); st != nil {
 		uses, unsafe := st.uses, st.parallelUnsafe
 		st.uses = nil
 		defer func() { st.uses, st.parallelUnsafe = uses, unsafe }()
 	}
-	e, err := ResolveIndexPredicate(cat, *idx.ColExprs[i], tbl)
+	e, err := ResolveIndexPredicate(cat, expr, tbl)
 	if err != nil {
 		return nil
 	}

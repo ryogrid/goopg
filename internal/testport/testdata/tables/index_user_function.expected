@@ -1,0 +1,430 @@
+-- Indexes on a user's functions: NULLs, uniqueness, changes, types, search path
+create schema s1; create type mood as enum ('sad', 'ok', 'happy'); create domain posint as int check (value > 0); create type pt as (x int, y text);
+CREATE SCHEMA
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+create function nn(int) returns int immutable language plpgsql as 'begin if $1 % 3 = 0 then return null; end if; return 100 - $1; end';
+CREATE FUNCTION
+create function fm(int) returns public.mood immutable language sql as 'select case $1 % 3 when 0 then ''sad'' when 1 then ''ok'' else ''happy'' end::public.mood'; create function fd(int) returns posint immutable language plpgsql as 'begin return $1 + 1; end'; create function fp(int) returns pt immutable language plpgsql as 'begin return row($1 % 4, ''a'' || $1); end'; create function fa(int) returns int[] immutable language plpgsql as 'begin return array[$1 % 5, $1]; end'; create function fnu(int) returns numeric immutable language plpgsql as 'begin return $1 / 8.0; end'; create function ft(text) returns text immutable language plpgsql as 'begin return reverse($1); end'; create function s1.fs(int) returns int immutable language sql as 'select -$1'; create function fdt(int) returns date immutable language sql as 'select date ''2020-01-01'' + $1';
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+create table t(id int, c text); insert into t select g, case when g % 7 = 0 then null else 'k' || g % 40 end from generate_series(1, 200) g;
+CREATE TABLE
+INSERT 0 200
+create index on t (nn(id)); create index on t (fm(id), id); create index on t (fd(id)); create index on t (fp(id)); create index on t (fa(id)); create index on t (fnu(id) desc); create index on t (ft(c)); create index on t (s1.fs(id)); create index on t (fdt(id)); create index on t (ft(c) collate "C"); create unique index u1 on t (nn(id), id); create index p1 on t (nn(id)) where nn(id) > 50; analyze t;
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ANALYZE
+set enable_seqscan = off; set enable_bitmapscan = off;
+SET
+SET
+select id, nn(id) from t where nn(id) is null order by id limit 5; select id from t where nn(id) between 0 and 10 order by nn(id); select id, nn(id) from t order by nn(id), id limit 5; select id, nn(id) from t order by nn(id) desc, id limit 3; select count(*) from t where nn(id) is not null; select id from t where fm(id) = 'ok' order by id limit 4; select fm(id), count(*) from t group by 1 order by 1; select id from t where fm(id) > 'sad' and id < 9 order by fm(id), id; select id from t where fd(id) = 5; select id from t where fd(id) < 5 order by fd(id) desc; select id from t where fp(id) = row(1, 'a5')::pt; select id from t order by fp(id) limit 4; select id from t where fa(id) = array[3, 8]; select id from t where fa(id) < array[1, 6] order by fa(id) limit 4; select id from t where fnu(id) = 0.5; select id, fnu(id) from t order by fnu(id) desc limit 3; select id from t where ft(c) = '11k' order by id; select distinct c from t where ft(c) < '1' order by c; select id from t where s1.fs(id) = -7; select id from t where s1.fs(id) in (-7, -9, 3) order by 1; select id from t where fdt(id) = '2020-01-08'; select c, ft(c) from t where ft(c) is not null order by ft(c) collate "C", id limit 3; select id from t where nn(id) > 60 order by nn(id) limit 3;
+ id | nn 
+----+----
+  3 |   
+  6 |   
+  9 |   
+ 12 |   
+ 15 |   
+(5 rows)
+
+ id  
+-----
+ 100
+  98
+  97
+  95
+  94
+  92
+  91
+(7 rows)
+
+ id  |  nn  
+-----+------
+ 200 | -100
+ 199 |  -99
+ 197 |  -97
+ 196 |  -96
+ 194 |  -94
+(5 rows)
+
+ id | nn 
+----+----
+  3 |   
+  6 |   
+  9 |   
+(3 rows)
+
+ count 
+-------
+   134
+(1 row)
+
+ id 
+----
+  1
+  4
+  7
+ 10
+(4 rows)
+
+  fm   | count 
+-------+-------
+ sad   |    66
+ ok    |    67
+ happy |    67
+(3 rows)
+
+ id 
+----
+  1
+  4
+  7
+  2
+  5
+  8
+(6 rows)
+
+ id 
+----
+  4
+(1 row)
+
+ id 
+----
+  3
+  2
+  1
+(3 rows)
+
+ id 
+----
+  5
+(1 row)
+
+ id  
+-----
+ 100
+ 104
+ 108
+ 112
+(4 rows)
+
+ id 
+----
+  8
+(1 row)
+
+ id 
+----
+  5
+ 10
+ 15
+ 20
+(4 rows)
+
+ id 
+----
+  4
+(1 row)
+
+ id  |         fnu         
+-----+---------------------
+ 200 | 25.0000000000000000
+ 199 | 24.8750000000000000
+ 198 | 24.7500000000000000
+(3 rows)
+
+ id  
+-----
+  11
+  51
+ 131
+ 171
+(4 rows)
+
+  c  
+-----
+ k0
+ k10
+ k20
+ k30
+(4 rows)
+
+ id 
+----
+  7
+(1 row)
+
+ id 
+----
+  7
+  9
+(2 rows)
+
+ id 
+----
+  7
+(1 row)
+
+  c  | ft  
+-----+-----
+ k10 | 01k
+ k10 | 01k
+ k10 | 01k
+(3 rows)
+
+ id 
+----
+ 38
+ 37
+ 35
+(3 rows)
+
+insert into t values (300, 'k1'), (3, 'zz'); insert into t values (3, 'zz'); create unique index u2 on t (ft(c)) where id > 299; insert into t values (301, 'k1'); create unique index u3 on t (fd(id)) where id < 200; delete from t where c = 'zz' and id = 3; insert into t values (3, 'k3'); create unique index u4 on t (fd(id)); create unique index u4 on t (fd(id)) where id > 250; insert into t values (300, 'x9'); insert into t values (300, 'x9') on conflict (fd(id)) where id > 250 do update set c = 'up' returning *; insert into t values (302, null), (303, null);
+INSERT 0 2
+INSERT 0 1
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "u2"
+DETAIL:  Key (ft(c))=(1k) already exists.
+ERROR:  could not create unique index "u3"
+DETAIL:  Key (public.fd(id))=(4) is duplicated.
+DELETE 2
+INSERT 0 1
+ERROR:  could not create unique index "u4"
+DETAIL:  Key (public.fd(id))=(4) is duplicated.
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "u4"
+DETAIL:  Key (fd(id))=(301) already exists.
+ id  | c  
+-----+----
+ 300 | up
+(1 row)
+
+INSERT 0 1
+INSERT 0 2
+update t set id = id + 1000 where nn(id) between 0 and 10; select id, nn(id) from t where nn(id) < 0 order by nn(id) limit 5; select count(*) from t where nn(id) between 0 and 10; update t set c = 'q' where nn(id) = 60; select * from t where ft(c) = 'q'; delete from t where fm(id) = 'sad'; select count(*) from t where fm(id) = 'sad'; vacuum t; reindex table t; select count(*) from t where fm(id) = 'happy'; select id, c from t where fd(id) > 1 order by fd(id) limit 3; select id from t where fa(id) > array[4] order by fa(id) limit 3;
+UPDATE 7
+  id  |  nn   
+------+-------
+ 1100 | -1000
+ 1097 |  -997
+ 1094 |  -994
+ 1091 |  -991
+  302 |  -202
+(5 rows)
+
+ count 
+-------
+     0
+(1 row)
+
+UPDATE 1
+ id | c 
+----+---
+ 40 | q
+(1 row)
+
+DELETE 72
+ count 
+-------
+     0
+(1 row)
+
+VACUUM
+REINDEX
+ count 
+-------
+    69
+(1 row)
+
+ id | c  
+----+----
+  1 | k1
+  2 | k2
+  4 | k4
+(3 rows)
+
+ id 
+----
+  4
+ 14
+ 19
+(3 rows)
+
+select x.id, y.id from t x join t y on nn(x.id) = fd(y.id) where x.id < 40 order by 1, 2; set enable_hashjoin = off; set enable_nestloop = off; select x.id, y.id from t x join t y on nn(x.id) = nn(y.id) where x.id < 10 order by 1, 2; reset enable_hashjoin; reset enable_nestloop;
+ id | id 
+----+----
+ 10 | 89
+ 11 | 88
+ 13 | 86
+ 14 | 85
+ 16 | 83
+ 17 | 82
+ 19 | 80
+ 20 | 79
+ 22 | 77
+ 23 | 76
+ 25 | 74
+ 26 | 73
+ 28 | 71
+ 29 | 70
+ 31 | 68
+ 32 | 67
+ 34 | 65
+ 35 | 64
+ 37 | 62
+ 38 | 61
+(20 rows)
+
+SET
+SET
+ id | id 
+----+----
+  1 |  1
+  2 |  2
+  4 |  4
+  5 |  5
+  7 |  7
+  8 |  8
+(6 rows)
+
+RESET
+RESET
+begin; update t set id = 5000 where id = 1; select id from t where fd(id) = 5001; rollback; select id from t where fd(id) = 5001; select id from t where fd(id) = 2;
+BEGIN
+UPDATE 1
+  id  
+------
+ 5000
+(1 row)
+
+ROLLBACK
+ id 
+----
+(0 rows)
+
+ id 
+----
+  1
+(1 row)
+
+select attrelid::regclass::text collate "C", attname, format_type(atttypid, atttypmod) from pg_attribute join pg_index on attrelid = indexrelid where indrelid = 't'::regclass order by 1, 2;
+  attrelid   | attname | format_type 
+-------------+---------+-------------
+ p1          | nn      | integer
+ t_fa_idx    | fa      | integer[]
+ t_fd_idx    | fd      | posint
+ t_fdt_idx   | fdt     | date
+ t_fm_id_idx | fm      | mood
+ t_fm_id_idx | id      | integer
+ t_fnu_idx   | fnu     | numeric
+ t_fp_idx    | fp      | pt
+ t_fs_idx    | fs      | integer
+ t_ft_idx    | ft      | text
+ t_ft_idx1   | ft      | text
+ t_nn_idx    | nn      | integer
+ u1          | id      | integer
+ u1          | nn      | integer
+ u2          | ft      | text
+ u4          | fd      | posint
+(16 rows)
+
+alter table t rename id to ident; select ident from t where nn(ident) = 60; alter table t alter ident type bigint; alter table t add d int; select ident from t where ft(c) = '01k' order by 1; select indexrelid::regclass, pg_get_indexdef(indexrelid) from pg_index where indrelid = 't'::regclass order by 1::text collate "C";
+ALTER TABLE
+ ident 
+-------
+    40
+(1 row)
+
+ERROR:  function nn(bigint) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ALTER TABLE
+ ident 
+-------
+    10
+    50
+   130
+   170
+(4 rows)
+
+ indexrelid  |                                pg_get_indexdef                                 
+-------------+--------------------------------------------------------------------------------
+ t_nn_idx    | CREATE INDEX t_nn_idx ON public.t USING btree (nn(ident))
+ t_fm_id_idx | CREATE INDEX t_fm_id_idx ON public.t USING btree (fm(ident), ident)
+ t_fd_idx    | CREATE INDEX t_fd_idx ON public.t USING btree (fd(ident))
+ t_fp_idx    | CREATE INDEX t_fp_idx ON public.t USING btree (fp(ident))
+ t_fa_idx    | CREATE INDEX t_fa_idx ON public.t USING btree (fa(ident))
+ t_fnu_idx   | CREATE INDEX t_fnu_idx ON public.t USING btree (fnu(ident) DESC)
+ t_ft_idx    | CREATE INDEX t_ft_idx ON public.t USING btree (ft(c))
+ t_fs_idx    | CREATE INDEX t_fs_idx ON public.t USING btree (s1.fs(ident))
+ t_fdt_idx   | CREATE INDEX t_fdt_idx ON public.t USING btree (fdt(ident))
+ t_ft_idx1   | CREATE INDEX t_ft_idx1 ON public.t USING btree (ft(c) COLLATE "C")
+ u1          | CREATE UNIQUE INDEX u1 ON public.t USING btree (nn(ident), ident)
+ p1          | CREATE INDEX p1 ON public.t USING btree (nn(ident)) WHERE (nn(ident) > 50)
+ u2          | CREATE UNIQUE INDEX u2 ON public.t USING btree (ft(c)) WHERE (ident > 299)
+ u4          | CREATE UNIQUE INDEX u4 ON public.t USING btree (fd(ident)) WHERE (ident > 250)
+(14 rows)
+
+set search_path = s1, public; select ident from public.t where fs(ident::int) = -8;
+SET
+ ident 
+-------
+     8
+(1 row)
+
+create table part (a int, b int) partition by range (a); create table part1 partition of part for values from (0) to (100); create table part2 partition of part for values from (100) to (200); create index on part (nn(a)); create index on part (fs(b)); insert into part select g, g * 2 from generate_series(0, 199) g; analyze part; explain (costs off) select * from part where fs(b) = -20; select * from part where fs(b) = -20; select a, nn(a) from part order by nn(a) limit 3; explain (costs off) select a, nn(a) from part order by nn(a) limit 3;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+INSERT 0 200
+ANALYZE
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Append
+   ->  Index Scan using part1_fs_idx on part1 part_1
+         Index Cond: ((- b) = '-20'::integer)
+   ->  Index Scan using part2_fs_idx on part2 part_2
+         Index Cond: ((- b) = '-20'::integer)
+(5 rows)
+
+ a  | b  
+----+----
+ 10 | 20
+(1 row)
+
+  a  | nn  
+-----+-----
+ 199 | -99
+ 197 | -97
+ 196 | -96
+(3 rows)
+
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: (nn(part.a))
+         ->  Index Scan using part1_nn_idx on part1 part_1
+         ->  Index Scan using part2_nn_idx on part2 part_2
+(5 rows)
+

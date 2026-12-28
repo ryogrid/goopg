@@ -1,0 +1,119 @@
+-- The arms of a parallel aggregation compare their disabled nodes first.
+CREATE TABLE big (k int, g int, v text); INSERT INTO big SELECT i, i % 40000, md5(i::text) FROM generate_series(1, 400000) i; ANALYZE big;
+CREATE TABLE
+INSERT 0 400000
+ANALYZE
+SET min_parallel_table_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET max_parallel_workers_per_gather = 2; SET work_mem = '64kB';
+SET
+SET
+SET
+SET
+SET
+SET enable_sort = off;
+SET
+EXPLAIN (COSTS OFF) SELECT g, count(*) FROM big GROUP BY g;
+                 QUERY PLAN                 
+--------------------------------------------
+ Finalize HashAggregate
+   Group Key: g
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial HashAggregate
+               Group Key: g
+               ->  Parallel Seq Scan on big
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT g % 10, count(*) FROM big GROUP BY g % 10;
+                 QUERY PLAN                 
+--------------------------------------------
+ Finalize HashAggregate
+   Group Key: ((g % 10))
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial HashAggregate
+               Group Key: (g % 10)
+               ->  Parallel Seq Scan on big
+(7 rows)
+
+SELECT count(*), sum(c), sum(g) FROM (SELECT g, count(*) AS c FROM big GROUP BY g) s;
+ count |  sum   |    sum    
+-------+--------+-----------
+ 40000 | 400000 | 799980000
+(1 row)
+
+SET enable_gathermerge = off;
+SET
+EXPLAIN (COSTS OFF) SELECT g, count(*) FROM big GROUP BY g;
+                 QUERY PLAN                 
+--------------------------------------------
+ Finalize HashAggregate
+   Group Key: g
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial HashAggregate
+               Group Key: g
+               ->  Parallel Seq Scan on big
+(7 rows)
+
+SET enable_hashagg = off;
+SET
+EXPLAIN (COSTS OFF) SELECT g, count(*) FROM big GROUP BY g;
+                 QUERY PLAN                 
+--------------------------------------------
+ GroupAggregate
+   Group Key: g
+   ->  Sort
+         Disabled: true
+         Sort Key: g
+         ->  Gather
+               Workers Planned: 2
+               ->  Parallel Seq Scan on big
+(8 rows)
+
+SET enable_sort = on; SET enable_gathermerge = on;
+SET
+SET
+EXPLAIN (COSTS OFF) SELECT g, count(*) FROM big GROUP BY g;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: g
+   ->  Gather Merge
+         Workers Planned: 2
+         ->  Partial GroupAggregate
+               Group Key: g
+               ->  Sort
+                     Sort Key: g
+                     ->  Parallel Seq Scan on big
+(9 rows)
+
+EXPLAIN (COSTS OFF) SELECT g, array_agg(DISTINCT k) FROM big GROUP BY g;
+                 QUERY PLAN                 
+--------------------------------------------
+ GroupAggregate
+   Group Key: g
+   ->  Gather Merge
+         Workers Planned: 2
+         ->  Sort
+               Sort Key: g, k
+               ->  Parallel Seq Scan on big
+(7 rows)
+
+SELECT count(*), sum(c), sum(g) FROM (SELECT g, count(*) AS c FROM big GROUP BY g) s;
+ count |  sum   |    sum    
+-------+--------+-----------
+ 40000 | 400000 | 799980000
+(1 row)
+
+SET enable_hashagg = off;
+SET
+EXPLAIN (COSTS OFF) SELECT count(*) FROM big;
+                 QUERY PLAN                 
+--------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Parallel Seq Scan on big
+(5 rows)
+

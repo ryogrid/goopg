@@ -388,18 +388,24 @@ func generic(ctx *Context) bool {
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
+	node, _, err := planWithRelations(ctx, stmt, cat)
+	return node, err
+}
+
+// planWithRelations is planInStatement. relations is the size of the range table.
+func planWithRelations(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (node optimizer.Node, relations int, err error) {
 	ps := optimizer.DefaultPlannerSettings()
 	if ctx.PlannerSettings != nil {
 		ps = ctx.PlannerSettings()
 		cat = withScanToggles(ctx, cat, ps)
 	}
-	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.NestedPlannerSettings(cat, ps).WithContext(ctx.Ctx))
+	node, relations, err = optimizer.PlanWithCost(stmt, cat, optimizer.NestedPlannerSettings(cat, ps).WithContext(ctx.Ctx))
 	if err != nil {
 		if canceled := checkInterrupts(ctx); canceled != nil {
-			return nil, canceled
+			return nil, 0, canceled
 		}
 	}
-	return node, err
+	return node, relations, err
 }
 
 // withScanToggles gives cat the scan settings of now: a function can have changed them
@@ -430,7 +436,12 @@ func planLocked(ctx *Context, plan func() (optimizer.Node, error)) (optimizer.No
 	if err != nil {
 		return nil, err
 	}
-	return LockPlan(ctx, node, nil, func() error {
+	return LockPlan(ctx, node, nil, snapshotRefresh(ctx), plan)
+}
+
+// snapshotRefresh takes a new snapshot where the isolation level allows one.
+func snapshotRefresh(ctx *Context) func() error {
+	return func() error {
 		if ctx.TxnMgr == nil {
 			return nil
 		}
@@ -440,5 +451,5 @@ func planLocked(ctx *Context, plan func() (optimizer.Node, error)) (optimizer.No
 		}
 		ctx.Snap = snap
 		return nil
-	}, plan)
+	}
 }

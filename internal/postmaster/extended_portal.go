@@ -120,7 +120,7 @@ func openPortal(ectx *executor.Context, connTx *connTxState, portal *portalState
 	err := startPortal(ectx, cur, node, nil, connTx.SessCtx)
 	ectx.MaxParallelWorkers = workers
 	if err != nil {
-		connTx.cursorClose(name)
+		_ = connTx.cursorClose(name)
 		return err
 	}
 	portal.cur = cur
@@ -246,24 +246,35 @@ func (res *extendedQueryResult) row(i int, cells [][]byte) ([][]byte, error) {
 	return cells, nil
 }
 
-// dropPortal is PortalDrop.
-func (state *extendedState) dropPortal(name string) {
+// dropPortal is PortalDrop. The end of the plan can fail: that of a foreign scan
+// closes a remote cursor.
+func (state *extendedState) dropPortal(name string) error {
 	p := state.portals[name]
 	if p == nil {
-		return
+		return nil
 	}
 	delete(state.portals, name)
 	if p.Result != nil {
 		p.Result.store.Close()
 	}
 	if p.cur != nil && !p.cur.closed {
-		state.connTx.cursorClose(portalCursorName(name))
+		return state.connTx.cursorClose(portalCursorName(name))
 	}
+	return nil
+}
+
+// portalError is the error of a message that dropped a portal, nil if err is.
+func portalError(err error, routine string) *extendedMessageError {
+	if err == nil {
+		return nil
+	}
+	e := newExtendedQueryError(err)
+	return &extendedMessageError{Code: e.Code, Message: e.Message, Detail: e.Detail, Hint: e.Hint, Context: e.Context, Object: e.Object, Routine: routine}
 }
 
 func (state *extendedState) dropPortals() {
 	for name := range state.portals {
-		state.dropPortal(name)
+		_ = state.dropPortal(name) // the transaction has closed it
 	}
 }
 

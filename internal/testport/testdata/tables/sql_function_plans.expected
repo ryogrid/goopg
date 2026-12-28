@@ -1,0 +1,656 @@
+-- The plans of the statements in SQL functions are kept: calls after the fifth use one plan for all values.
+\set SHOW_CONTEXT never
+create table t (id int primary key, a int, b text); insert into t select g, g % 7, 'v' || g % 5 from generate_series(1, 200) g; create table u (id int, x int); insert into u select g % 20, g from generate_series(1, 60) g; analyze t; analyze u;
+CREATE TABLE
+INSERT 0 200
+CREATE TABLE
+INSERT 0 60
+ANALYZE
+ANALYZE
+create function f1(int) returns bigint volatile language sql as 'select count(*) from t where a = $1'; select g, f1(g) from generate_series(0, 9) g;
+CREATE FUNCTION
+ g | f1 
+---+----
+ 0 | 28
+ 1 | 29
+ 2 | 29
+ 3 | 29
+ 4 | 29
+ 5 | 28
+ 6 | 28
+ 7 |  0
+ 8 |  0
+ 9 |  0
+(10 rows)
+
+create function f2(int) returns text volatile language sql as 'select b || (select max(x) from u where u.id = $1) || (select count(*) from u where u.x < $1) from t where id = $1'; select g, f2(g) from generate_series(1, 9) g;
+CREATE FUNCTION
+ g |  f2   
+---+-------
+ 1 | v1410
+ 2 | v2421
+ 3 | v3432
+ 4 | v4443
+ 5 | v0454
+ 6 | v1465
+ 7 | v2476
+ 8 | v3487
+ 9 | v4498
+(9 rows)
+
+create function f3(int) returns bigint volatile language sql as 'with recursive r as (select $1 n union all select n - 1 from r where n > 0), c as materialized (select n from r) select sum(n) + (select count(*) from c) from c'; select g, f3(g) from generate_series(1, 9) g;
+CREATE FUNCTION
+ g | f3 
+---+----
+ 1 |  3
+ 2 |  6
+ 3 | 10
+ 4 | 15
+ 5 | 21
+ 6 | 28
+ 7 | 36
+ 8 | 45
+ 9 | 55
+(9 rows)
+
+create function f4(int, int[]) returns text volatile language sql as 'select string_agg(id::text, '','' order by id) from t where id in ($1, $1 + 1, 3) or id = any($2)'; select g, f4(g, array[g * 10]) from generate_series(1, 9) g; select f4(null, '{5}'), f4(5, null);
+CREATE FUNCTION
+ g |    f4     
+---+-----------
+ 1 | 1,2,3,10
+ 2 | 2,3,20
+ 3 | 3,4,30
+ 4 | 3,4,5,40
+ 5 | 3,5,6,50
+ 6 | 3,6,7,60
+ 7 | 3,7,8,70
+ 8 | 3,8,9,80
+ 9 | 3,9,10,90
+(9 rows)
+
+ f4  |  f4   
+-----+-------
+ 3,5 | 3,5,6
+(1 row)
+
+create function f5(int) returns bigint volatile language sql as 'select count(*) from t where a in (select x from u where id = $1) or exists (select 1 from u where u.x = t.id and u.id = $1)'; select g, f5(g) from generate_series(0, 9) g;
+CREATE FUNCTION
+ g | f5 
+---+----
+ 0 |  3
+ 1 | 31
+ 2 | 31
+ 3 | 31
+ 4 | 31
+ 5 | 30
+ 6 | 30
+ 7 |  3
+ 8 |  3
+ 9 |  3
+(10 rows)
+
+create function fac(int) returns numeric volatile language sql as 'select case when $1 <= 1 then 1 else $1 * fac($1 - 1) end'; select g, fac(g) from generate_series(1, 12) g; select fac(g) from generate_series(10, 12) g;
+CREATE FUNCTION
+ g  |    fac    
+----+-----------
+  1 |         1
+  2 |         2
+  3 |         6
+  4 |        24
+  5 |       120
+  6 |       720
+  7 |      5040
+  8 |     40320
+  9 |    362880
+ 10 |   3628800
+ 11 |  39916800
+ 12 | 479001600
+(12 rows)
+
+    fac    
+-----------
+   3628800
+  39916800
+ 479001600
+(3 rows)
+
+create function poly(anyelement) returns anyelement volatile language sql as 'select $1 where $1 is not null'; select poly(g), poly('x' || g), poly(g / 2.0), poly(array[g]), pg_typeof(poly(g::int8)) from generate_series(1, 8) g;
+CREATE FUNCTION
+ poly | poly |          poly          | poly | pg_typeof 
+------+------+------------------------+------+-----------
+    1 | x1   | 0.50000000000000000000 | {1}  | bigint
+    2 | x2   | 1.00000000000000000000 | {2}  | bigint
+    3 | x3   |     1.5000000000000000 | {3}  | bigint
+    4 | x4   |     2.0000000000000000 | {4}  | bigint
+    5 | x5   |     2.5000000000000000 | {5}  | bigint
+    6 | x6   |     3.0000000000000000 | {6}  | bigint
+    7 | x7   |     3.5000000000000000 | {7}  | bigint
+    8 | x8   |     4.0000000000000000 | {8}  | bigint
+(8 rows)
+
+create function wr(int, text) returns int volatile language sql as 'insert into t values ($1, 0, $2) on conflict (id) do update set b = excluded.b || t.b; update t set (a, b) = (select max(x), t.b || $2 from u where u.id < $1 - 995) where id = $1; select length(b) from t where id = $1'; select g, wr(1000 + g % 4, 'w' || g) from generate_series(1, 14) g; select * from t where id > 999 order by 1;
+CREATE FUNCTION
+ g  | wr 
+----+----
+  1 |  4
+  2 |  4
+  3 |  4
+  4 |  4
+  5 |  8
+  6 |  8
+  7 |  8
+  8 |  8
+  9 | 12
+ 10 | 14
+ 11 | 14
+ 12 | 14
+ 13 | 18
+ 14 | 20
+(14 rows)
+
+  id  | a  |          b           
+------+----+----------------------
+ 1000 | 60 | w12w8w4w4w8w12
+ 1001 | 60 | w13w9w5w1w1w5w9w13
+ 1002 | 60 | w14w10w6w2w2w6w10w14
+ 1003 | 60 | w11w7w3w3w7w11
+(4 rows)
+
+create function so(int) returns setof t volatile language sql as 'select * from t where a = $1 order by id limit 2'; select g, so(g) from generate_series(0, 7) g; select g, s.id, s.b from generate_series(0, 7) g, lateral so(g) s;
+CREATE FUNCTION
+ g |    so     
+---+-----------
+ 0 | (7,0,v2)
+ 0 | (14,0,v4)
+ 1 | (1,1,v1)
+ 1 | (8,1,v3)
+ 2 | (2,2,v2)
+ 2 | (9,2,v4)
+ 3 | (3,3,v3)
+ 3 | (10,3,v0)
+ 4 | (4,4,v4)
+ 4 | (11,4,v1)
+ 5 | (5,5,v0)
+ 5 | (12,5,v2)
+ 6 | (6,6,v1)
+ 6 | (13,6,v3)
+(14 rows)
+
+ g | id | b  
+---+----+----
+ 0 |  7 | v2
+ 0 | 14 | v4
+ 1 |  1 | v1
+ 1 |  8 | v3
+ 2 |  2 | v2
+ 2 |  9 | v4
+ 3 |  3 | v3
+ 3 | 10 | v0
+ 4 |  4 | v4
+ 4 | 11 | v1
+ 5 |  5 | v0
+ 5 | 12 | v2
+ 6 |  6 | v1
+ 6 | 13 | v3
+(14 rows)
+
+create function ct(int) returns table (k int, n bigint) volatile language sql as 'select a, count(*) from t where a < $1 group by a order by a'; select g, c.* from generate_series(1, 7) g, lateral ct(g) c where c.k = g - 1; select (ct(g)).n from generate_series(3, 4) g;
+CREATE FUNCTION
+ g | k | n  
+---+---+----
+ 1 | 0 | 28
+ 2 | 1 | 29
+ 3 | 2 | 29
+ 4 | 3 | 29
+ 5 | 4 | 29
+ 6 | 5 | 28
+ 7 | 6 | 28
+(7 rows)
+
+ n  
+----
+ 28
+ 29
+ 29
+ 28
+ 29
+ 29
+ 29
+(7 rows)
+
+create function vo(int) returns void volatile language sql as 'delete from u where id = $1'; select vo(g) from generate_series(1, 7) g; select count(*) from u; create procedure pr(int, inout int) language sql as 'insert into u values ($1, $2); select count(*)::int from u where id = $1'; call pr(99, 1); call pr(99, 2); call pr(98, 3); call pr(99, 4); call pr(99, 5); call pr(99, 6); call pr(99, 7);
+CREATE FUNCTION
+ vo 
+----
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+(7 rows)
+
+ count 
+-------
+    39
+(1 row)
+
+CREATE PROCEDURE
+ column1 
+---------
+       1
+(1 row)
+
+ column1 
+---------
+       2
+(1 row)
+
+ column1 
+---------
+       1
+(1 row)
+
+ column1 
+---------
+       3
+(1 row)
+
+ column1 
+---------
+       4
+(1 row)
+
+ column1 
+---------
+       5
+(1 row)
+
+ column1 
+---------
+       6
+(1 row)
+
+-- what changes between the calls
+alter table t add c int default 5; create or replace function f6() returns text volatile language sql as 'select t::text from t where id = 1'; select f6(); select f6(); alter table t drop c; select f6(); alter table t add d text default 'd'; select f6();
+ALTER TABLE
+CREATE FUNCTION
+     f6     
+------------
+ (1,1,v1,5)
+(1 row)
+
+     f6     
+------------
+ (1,1,v1,5)
+(1 row)
+
+ALTER TABLE
+    f6    
+----------
+ (1,1,v1)
+(1 row)
+
+ALTER TABLE
+     f6     
+------------
+ (1,1,v1,d)
+(1 row)
+
+begin; select f6(); alter table t add e int default 7; select f6(); savepoint s; alter table t add f int default 8; select f6(); rollback to s; select f6(); rollback; select f6();
+BEGIN
+     f6     
+------------
+ (1,1,v1,d)
+(1 row)
+
+ALTER TABLE
+      f6      
+--------------
+ (1,1,v1,d,7)
+(1 row)
+
+SAVEPOINT
+ALTER TABLE
+       f6       
+----------------
+ (1,1,v1,d,7,8)
+(1 row)
+
+ROLLBACK
+      f6      
+--------------
+ (1,1,v1,d,7)
+(1 row)
+
+ROLLBACK
+     f6     
+------------
+ (1,1,v1,d)
+(1 row)
+
+create function f7(int) returns text volatile language sql as 'select ''one '' || $1'; select f7(g) from generate_series(1, 7) g; create or replace function f7(int) returns text volatile language sql as 'select ''two '' || $1'; select f7(1); alter function f7(int) rename to f8; select f8(2); begin; create or replace function f8(int) returns text volatile language sql as 'select ''three '' || $1'; select f8(3); rollback; select f8(4);
+CREATE FUNCTION
+  f7   
+-------
+ one 1
+ one 2
+ one 3
+ one 4
+ one 5
+ one 6
+ one 7
+(7 rows)
+
+CREATE FUNCTION
+  f7   
+-------
+ two 1
+(1 row)
+
+ALTER FUNCTION
+  f8   
+-------
+ two 2
+(1 row)
+
+BEGIN
+CREATE FUNCTION
+   f8    
+---------
+ three 3
+(1 row)
+
+ROLLBACK
+  f8   
+-------
+ two 4
+(1 row)
+
+create schema s1; create schema s2; create table s1.w (n int); insert into s1.w values (1); create table s2.w (n int); insert into s2.w values (2); set search_path = s1, public; create function public.f9() returns int volatile language sql as 'select n from w'; select f9(); set search_path = s2, public; select f9(); set search_path = s1, public; select f9(); create temp table w (n int); insert into w values (3); select f9(); drop table w; select f9(); create view s1.vw as select 1 k; create function public.f10() returns int volatile language sql as 'select k from s1.vw'; select f10(); create or replace view s1.vw as select 2 k; select f10(); reset search_path;
+CREATE SCHEMA
+CREATE SCHEMA
+CREATE TABLE
+INSERT 0 1
+CREATE TABLE
+INSERT 0 1
+SET
+CREATE FUNCTION
+ f9 
+----
+  1
+(1 row)
+
+SET
+ f9 
+----
+  2
+(1 row)
+
+SET
+ f9 
+----
+  1
+(1 row)
+
+CREATE TABLE
+INSERT 0 1
+ f9 
+----
+  3
+(1 row)
+
+DROP TABLE
+ f9 
+----
+  1
+(1 row)
+
+CREATE VIEW
+CREATE FUNCTION
+ f10 
+-----
+   1
+(1 row)
+
+CREATE VIEW
+ f10 
+-----
+   2
+(1 row)
+
+RESET
+create function f11(int) returns int volatile language sql as 'create temp table if not exists tt (n int); insert into tt values ($1); select sum(n)::int from tt'; select f11(1); select f11(2); drop table tt; select f11(3);
+ERROR:  relation "tt" does not exist
+LINE 1: ... temp table if not exists tt (n int); insert into tt values ...
+                                                             ^
+ERROR:  function f11(integer) does not exist
+LINE 1: select f11(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function f11(integer) does not exist
+LINE 1: select f11(2);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  table "tt" does not exist
+ERROR:  function f11(integer) does not exist
+LINE 1: select f11(3);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create function f12(int) returns text volatile language sql as 'select b from t where id = $1 and 10 / ($1 - 8) <> 0'; select f12(g) from generate_series(1, 7) g; select f12(8); select f12(9);
+CREATE FUNCTION
+ f12 
+-----
+ v1
+ v2
+ v3
+ v4
+ v0
+ v1
+ v2
+(7 rows)
+
+ERROR:  division by zero
+ f12 
+-----
+ v4
+(1 row)
+
+create domain dm as int check (value < 5); create function f13(int) returns dm volatile language sql as 'select $1'; select f13(g) from generate_series(1, 4) g; select f13(g) from generate_series(3, 5) g; alter domain dm drop constraint dm_check; select f13(6);
+CREATE DOMAIN
+CREATE FUNCTION
+ f13 
+-----
+   1
+   2
+   3
+   4
+(4 rows)
+
+ERROR:  value for domain dm violates check constraint "dm_check"
+ALTER DOMAIN
+ f13 
+-----
+   6
+(1 row)
+
+create type cp as (a int, b text); create function f14(cp) returns text volatile language sql as 'select $1.b || $1.a'; select f14(row(g, 'x')::cp) from generate_series(1, 7) g; alter type cp add attribute c int; select f14(row(1, 'y', 2)::cp); create function f15(int) returns cp volatile language sql as 'select $1, ''r''::text, $1 + 1'; select f15(g), (f15(g)).c from generate_series(1, 7) g;
+CREATE TYPE
+CREATE FUNCTION
+ f14 
+-----
+ x1
+ x2
+ x3
+ x4
+ x5
+ x6
+ x7
+(7 rows)
+
+ALTER TYPE
+ f14 
+-----
+ y1
+(1 row)
+
+CREATE FUNCTION
+   f15   | c 
+---------+---
+ (1,r,2) | 2
+ (2,r,3) | 3
+ (3,r,4) | 4
+ (4,r,5) | 5
+ (5,r,6) | 6
+ (6,r,7) | 7
+ (7,r,8) | 8
+(7 rows)
+
+create function f16(x t) returns bigint volatile language sql as 'select count(*) from t where t.a = x.a and t.id <= x.id'; select t.id, f16(t) from t where id < 9 order by 1; create function f17(record) returns text volatile language sql as 'select $1::text'; select f17(row(g, 'a')) from generate_series(1, 6) g; select f17(row('b', g)) from generate_series(1, 2) g;
+CREATE FUNCTION
+ id | f16 
+----+-----
+  1 |   1
+  2 |   1
+  3 |   1
+  4 |   1
+  5 |   1
+  6 |   1
+  7 |   1
+  8 |   2
+(8 rows)
+
+ERROR:  SQL functions cannot have arguments of type record
+ERROR:  function f17(record) does not exist
+LINE 1: select f17(row(g, 'a')) from generate_series(1, 6) g;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function f17(record) does not exist
+LINE 1: select f17(row('b', g)) from generate_series(1, 2) g;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+set plan_cache_mode = force_generic_plan; select g, f1(g), f2(g), f5(g) from generate_series(1, 3) g; set plan_cache_mode = force_custom_plan; select g, f1(g), f2(g), f5(g) from generate_series(1, 3) g; reset plan_cache_mode;
+SET
+ g | f1 | f2 | f5 
+---+----+----+----
+ 1 | 29 |    |  0
+ 2 | 29 |    |  0
+ 3 | 29 |    |  0
+(3 rows)
+
+SET
+ g | f1 | f2 | f5 
+---+----+----+----
+ 1 | 29 |    |  0
+ 2 | 29 |    |  0
+ 3 | 29 |    |  0
+(3 rows)
+
+RESET
+create index on t (a); select f1(3); drop index t_a_idx; select f1(3); truncate u; select f5(3); insert into u values (3, 3); select f5(3); alter table t alter a type text using a::text || 'z'; select f1(3); alter table t alter a type int using rtrim(a, 'z')::int; select f1(3);
+CREATE INDEX
+ f1 
+----
+ 29
+(1 row)
+
+DROP INDEX
+ f1 
+----
+ 29
+(1 row)
+
+TRUNCATE TABLE
+ f5 
+----
+  0
+(1 row)
+
+INSERT 0 1
+ f5 
+----
+ 29
+(1 row)
+
+ALTER TABLE
+ERROR:  operator does not exist: text = integer
+LINE 1: select count(*) from t where a = $1
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  select count(*) from t where a = $1
+ALTER TABLE
+ f1 
+----
+ 29
+(1 row)
+
+create role sf_r; create function f18() returns bigint volatile language sql as 'select count(*) from t'; select f18(); set role sf_r; select f18(); reset role; select f18(); grant select on t to sf_r; set role sf_r; select f18(); reset role; revoke select on t from sf_r; drop role sf_r;
+CREATE ROLE
+CREATE FUNCTION
+ f18 
+-----
+ 204
+(1 row)
+
+SET
+ERROR:  permission denied for table t
+RESET
+ f18 
+-----
+ 204
+(1 row)
+
+GRANT
+SET
+ f18 
+-----
+ 204
+(1 row)
+
+RESET
+REVOKE
+DROP ROLE
+create function f19(d text) returns date volatile language sql as 'select d::date'; set datestyle = 'iso, dmy'; select f19('01/02/2020') from generate_series(1, 6); set datestyle = 'iso, mdy'; select f19('01/02/2020'); create function f20() returns date volatile language sql as 'select date ''01/02/2020'''; select f20(); reset datestyle;
+CREATE FUNCTION
+SET
+    f19     
+------------
+ 2020-02-01
+ 2020-02-01
+ 2020-02-01
+ 2020-02-01
+ 2020-02-01
+ 2020-02-01
+(6 rows)
+
+SET
+    f19     
+------------
+ 2020-01-02
+(1 row)
+
+CREATE FUNCTION
+    f20     
+------------
+ 2020-01-02
+(1 row)
+
+RESET
+create function trg() returns trigger language plpgsql as 'begin perform f1(new.a); return new; end'; create trigger tr before insert on t for each row execute function trg(); insert into t (id, a) select g, 3 from generate_series(2000, 2010) g; select f1(3);
+CREATE FUNCTION
+CREATE TRIGGER
+INSERT 0 11
+ f1 
+----
+ 40
+(1 row)
+
+create function f21(int) returns int stable language sql as 'select count(*)::int from t where a = $1'; create function f22() returns text volatile language plpgsql as 'declare r text := ''''; i int; begin for i in 1..8 loop insert into t (id, a) values (3000 + i, 6); r := r || f21(6) || '' ''; end loop; return r; end'; select f22();
+CREATE FUNCTION
+CREATE FUNCTION
+           f22            
+--------------------------
+ 29 30 31 32 33 34 35 36 
+(1 row)
+

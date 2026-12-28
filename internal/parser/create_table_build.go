@@ -171,6 +171,20 @@ func columnOptions(yylex yyLexer, name string, pos int, c *colConstraints) *tabl
 	return e
 }
 
+// refuseNamed reports a clause that no `CONSTRAINT name` can precede (gram.y
+// ColConstraint). pos is its first word.
+func refuseNamed(yylex yyLexer, c *colConstraint, pos int) {
+	word, ok := map[string]string{"collate": "COLLATE", "storage": "STORAGE", "compression": "COMPRESSION", "fdwoptions": "OPTIONS",
+		"attr_deferrable": "DEFERRABLE", "attr_initially_deferred": "INITIALLY", "attr_initially_immediate": "INITIALLY",
+		"attr_enforced": "ENFORCED"}[c.kind]
+	if ok || c.name != "" {
+		if c.name != "" {
+			word = "CONSTRAINT"
+		}
+		raiseErr(yylex, &SyntaxError{Pos: pos, Raw: true, Message: "syntax error at or near \"" + sourceWord(yylex, pos, word) + "\""})
+	}
+}
+
 // sourceWord is the word at pos as it was written.
 func sourceWord(yylex yyLexer, pos int, word string) string {
 	if ls, ok := yylex.(*lexerState); ok && pos >= 0 && pos+len(word) <= len(ls.src) {

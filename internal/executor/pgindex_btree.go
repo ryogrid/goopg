@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -382,7 +383,18 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	}
 	keyCols := cols
 	if indexHasExprKey(idx) {
-		keyCols = pgIndexKeyColumns(ctx.inMemory(), idx)
+		keyCols = slices.Clone(cols)
+		for i, name := range idx.Columns {
+			if name != "" || i >= len(keyCols) {
+				continue
+			}
+			col, _, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
+			if !ok {
+				keyCols = nil
+				break
+			}
+			keyCols[i] = col
+		}
 	}
 	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) || len(cols) != len(idx.Columns) {
 		return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(

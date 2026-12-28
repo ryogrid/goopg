@@ -1,0 +1,88 @@
+\set VERBOSITY verbose
+CREATE TABLE t (i int primary key); CREATE TABLE q (i int DEFAULT (SELECT 1)); ALTER TABLE t ALTER i SET DEFAULT (SELECT 1); ALTER TABLE t ALTER i SET DEFAULT max(1); ALTER TABLE t ALTER i SET DEFAULT i; ALTER TABLE t ADD j int DEFAULT (SELECT 1); CREATE TABLE q (i int DEFAULT ARRAY(SELECT 1));
+CREATE TABLE
+ERROR:  0A000: cannot use subquery in DEFAULT expression
+LINE 1: CREATE TABLE q (i int DEFAULT (SELECT 1));
+                                      ^
+ERROR:  0A000: cannot use subquery in DEFAULT expression
+ERROR:  42803: aggregate functions are not allowed in DEFAULT expressions
+ERROR:  0A000: cannot use column reference in DEFAULT expression
+ERROR:  0A000: cannot use subquery in DEFAULT expression
+ERROR:  0A000: cannot use subquery in DEFAULT expression
+LINE 1: CREATE TABLE q (i int DEFAULT ARRAY(SELECT 1));
+                                      ^
+CREATE DOMAIN d1 AS int DEFAULT (SELECT 1); ALTER TABLE t ALTER i SET DEFAULT i + max(1);
+ERROR:  0A000: cannot use subquery in DEFAULT expression
+LINE 1: CREATE DOMAIN d1 AS int DEFAULT (SELECT 1);
+                                        ^
+ERROR:  0A000: cannot use column reference in DEFAULT expression
+CREATE DOMAIN d1 AS int CONSTRAINT nn NOT NULL CONSTRAINT df DEFAULT 3 CONSTRAINT ck CHECK (value > 0) CHECK (value < 9); SELECT conname, contype FROM pg_constraint WHERE contypid = 'd1'::regtype ORDER BY 1; CREATE TABLE t3 (d d1); INSERT INTO t3 DEFAULT VALUES; SELECT * FROM t3; INSERT INTO t3 VALUES (10);
+CREATE DOMAIN
+ conname  | contype 
+----------+---------
+ ck       | c
+ d1_check | c
+ nn       | n
+(3 rows)
+
+CREATE TABLE
+INSERT 0 1
+ d 
+---
+ 3
+(1 row)
+
+ERROR:  23514: value for domain d1 violates check constraint "d1_check"
+SCHEMA NAME:  public
+DATATYPE NAME:  d1
+CONSTRAINT NAME:  d1_check
+CREATE DOMAIN d2 AS int CONSTRAINT n NULL; CREATE DOMAIN d2b AS int CONSTRAINT n NULL NOT NULL; CREATE DOMAIN d2b AS int NOT NULL CONSTRAINT n NOT NULL; CREATE DOMAIN d2b AS int DEFAULT 1 CONSTRAINT n DEFAULT 2;
+CREATE DOMAIN
+ERROR:  42601: conflicting NULL/NOT NULL constraints
+LINE 1: CREATE DOMAIN d2b AS int CONSTRAINT n NULL NOT NULL;
+                                                   ^
+ERROR:  42P17: redundant NOT NULL constraint definition
+LINE 1: CREATE DOMAIN d2b AS int NOT NULL CONSTRAINT n NOT NULL;
+                                          ^
+ERROR:  42601: multiple default expressions
+LINE 1: CREATE DOMAIN d2b AS int DEFAULT 1 CONSTRAINT n DEFAULT 2;
+                                           ^
+CREATE DOMAIN d3 AS text CONSTRAINT c COLLATE "C"; CREATE DOMAIN d3 AS text CONSTRAINT c DEFAULT 'a' COLLATE "C" NOT NULL; CREATE DOMAIN d4 AS int CONSTRAINT p PRIMARY KEY; CREATE DOMAIN d4 AS int PRIMARY KEY; CREATE DOMAIN d5 AS int CONSTRAINT p UNIQUE; CREATE DOMAIN d5 AS int UNIQUE NULLS NOT DISTINCT; CREATE DOMAIN d6 AS int CONSTRAINT p REFERENCES t(i); CREATE DOMAIN d6 AS int REFERENCES t(i) MATCH FULL ON DELETE CASCADE;
+ERROR:  42601: syntax error at or near "COLLATE"
+LINE 1: CREATE DOMAIN d3 AS text CONSTRAINT c COLLATE "C";
+                                              ^
+CREATE DOMAIN
+ERROR:  42601: primary key constraints not possible for domains
+LINE 1: CREATE DOMAIN d4 AS int CONSTRAINT p PRIMARY KEY;
+                                ^
+ERROR:  42601: primary key constraints not possible for domains
+LINE 1: CREATE DOMAIN d4 AS int PRIMARY KEY;
+                                ^
+ERROR:  42601: unique constraints not possible for domains
+LINE 1: CREATE DOMAIN d5 AS int CONSTRAINT p UNIQUE;
+                                ^
+ERROR:  42601: unique constraints not possible for domains
+LINE 1: CREATE DOMAIN d5 AS int UNIQUE NULLS NOT DISTINCT;
+                                ^
+ERROR:  42601: foreign key constraints not possible for domains
+LINE 1: CREATE DOMAIN d6 AS int CONSTRAINT p REFERENCES t(i);
+                                ^
+ERROR:  42601: foreign key constraints not possible for domains
+LINE 1: CREATE DOMAIN d6 AS int REFERENCES t(i) MATCH FULL ON DELETE...
+                                ^
+CREATE TABLE t5 (i int CONSTRAINT a DEFAULT 5, j int CONSTRAINT b NOT NULL DEFAULT 7); CREATE TABLE t6 (k text CONSTRAINT c COLLATE "C"); CREATE TABLE t6 (k text CONSTRAINT c collate "C"); CREATE TABLE t6 (i int CONSTRAINT a CONSTRAINT b NOT NULL); CREATE TABLE t6 (i int UNIQUE CONSTRAINT a DEFERRABLE); CREATE TABLE t6 (i int CONSTRAINT a UNIQUE DEFERRABLE INITIALLY DEFERRED); CREATE TABLE t7 (i int CONSTRAINT x REFERENCES t(i) CONSTRAINT y CHECK (i > 1) CONSTRAINT z GENERATED ALWAYS AS IDENTITY);
+CREATE TABLE
+ERROR:  42601: syntax error at or near "COLLATE"
+LINE 1: CREATE TABLE t6 (k text CONSTRAINT c COLLATE "C");
+                                             ^
+ERROR:  42601: syntax error at or near "collate"
+LINE 1: CREATE TABLE t6 (k text CONSTRAINT c collate "C");
+                                             ^
+ERROR:  42601: syntax error at or near "CONSTRAINT"
+LINE 1: CREATE TABLE t6 (i int CONSTRAINT a CONSTRAINT b NOT NULL);
+                                            ^
+ERROR:  42601: syntax error at or near "DEFERRABLE"
+LINE 1: CREATE TABLE t6 (i int UNIQUE CONSTRAINT a DEFERRABLE);
+                                                   ^
+CREATE TABLE
+CREATE TABLE

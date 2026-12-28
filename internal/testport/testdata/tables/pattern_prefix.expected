@@ -1,0 +1,304 @@
+-- starts_with, ^@ and the operators of the *_pattern_ops classes: index conditions, and
+-- estimates by the plans that they give; regular expressions that are not valid.
+CREATE TABLE acc (k int, name text, v varchar(20), n name, d text COLLATE "C");
+CREATE TABLE
+INSERT INTO acc SELECT g, 'name'||g, 'name'||g, 'name'||g, 'name'||g FROM generate_series(1,20000) g;
+INSERT 0 20000
+CREATE INDEX acc_name ON acc (name text_pattern_ops); CREATE INDEX acc_d ON acc (d);
+CREATE INDEX
+CREATE INDEX
+VACUUM ANALYZE acc;
+VACUUM
+SELECT count(*) FROM acc WHERE starts_with(name, 'name123');
+ count 
+-------
+   111
+(1 row)
+
+SELECT count(*) FROM acc WHERE name ^@ 'name123';
+ count 
+-------
+   111
+(1 row)
+
+SELECT count(*) FROM acc WHERE v ^@ 'name123';
+ count 
+-------
+   111
+(1 row)
+
+SELECT count(*) FROM acc WHERE n ^@ 'name123';
+ count 
+-------
+   111
+(1 row)
+
+SELECT 'abc' ^@ 'ab', 'abc' ^@ 'b', 'abc' ^@ '', 'abc'::text ^@ NULL, NOT 'abc' ^@ 'ab', 'a'||'bc' ^@ 'ab';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ t        | f        | t        |          | f        | t
+(1 row)
+
+SELECT 5 ^@ 'a';
+ERROR:  operator does not exist: integer ^@ unknown
+LINE 1: SELECT 5 ^@ 'a';
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ^@ 'name123';
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on acc
+   Filter: (name ^@ 'name123'::text)
+   ->  Bitmap Index Scan on acc_name
+         Index Cond: ((name ~>=~ 'name123'::text) AND (name ~<~ 'name124'::text))
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE starts_with(name, 'name123');
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on acc
+   Filter: starts_with(name, 'name123'::text)
+   ->  Bitmap Index Scan on acc_name
+         Index Cond: ((name ~>=~ 'name123'::text) AND (name ~<~ 'name124'::text))
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ^@ 'name1234';
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Index Scan using acc_name on acc
+   Index Cond: ((name ~>=~ 'name1234'::text) AND (name ~<~ 'name1235'::text))
+   Filter: (name ^@ 'name1234'::text)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE d ^@ 'name1234';
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using acc_d on acc
+   Index Cond: ((d >= 'name1234'::text) AND (d < 'name1235'::text))
+   Filter: (d ^@ 'name1234'::text)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE d ^@ 'na%me';
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Index Scan using acc_d on acc
+   Index Cond: ((d >= 'na%me'::text) AND (d < 'na%mf'::text))
+   Filter: (d ^@ 'na%me'::text)
+(3 rows)
+
+SELECT count(*) FROM acc WHERE name ~>=~ 'name5' AND name ~<~ 'name6';
+ count 
+-------
+  1111
+(1 row)
+
+SELECT count(*) FROM acc WHERE name ~<=~ 'name5', count(*) FROM acc WHERE name ~>~ 'name5';
+ERROR:  syntax error at or near ","
+LINE 1: SELECT count(*) FROM acc WHERE name ~<=~ 'name5', count(*) F...
+                                                        ^
+SELECT 'a'::text ~<~ 'b', 'a'::text ~<=~ 'a', 'b'::text ~>~ 'a', 'b'::text ~>=~ 'c', 'a'::bpchar ~<~ 'a  '::bpchar, 'a'::bpchar ~>=~ 'a '::bpchar, 'a' ~<~ 'B', 'a'::text ~<~ null;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------
+ t        | t        | t        | f        | f        | t        | f        | 
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ~>=~ 'name5' AND name ~<~ 'name6';
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Bitmap Heap Scan on acc
+   Recheck Cond: ((name ~>=~ 'name5'::text) AND (name ~<~ 'name6'::text))
+   ->  Bitmap Index Scan on acc_name
+         Index Cond: ((name ~>=~ 'name5'::text) AND (name ~<~ 'name6'::text))
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ~<~ 'name12';
+                  QUERY PLAN                   
+-----------------------------------------------
+ Bitmap Heap Scan on acc
+   Recheck Cond: (name ~<~ 'name12'::text)
+   ->  Bitmap Index Scan on acc_name
+         Index Cond: (name ~<~ 'name12'::text)
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE d ~<~ 'name12';
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on acc
+   Filter: (d ~<~ 'name12'::text)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ~>=~ 'name1234' AND name ~<~ 'name1235';
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Index Scan using acc_name on acc
+   Index Cond: ((name ~>=~ 'name1234'::text) AND (name ~<~ 'name1235'::text))
+(2 rows)
+
+SELECT count(*) FROM acc WHERE false AND name ~ '(';
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM acc WHERE k < 0 AND name ~ '(';
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT count(*) FROM (SELECT 1 FROM acc WHERE name ~ '(' LIMIT 0) s;
+ERROR:  invalid regular expression: parentheses () not balanced
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ~ '(';
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT text_pattern_lt('a','b'), bpchar_pattern_ge('a','b');
+ text_pattern_lt | bpchar_pattern_ge 
+-----------------+-------------------
+ t               | f
+(1 row)
+
+SELECT a.name FROM acc a JOIN acc b ON a.name ~<~ b.name WHERE b.k = 1 AND a.k < 5;
+ name 
+------
+(0 rows)
+
+SELECT count(*) FROM acc WHERE name ~ ANY ('{abc,(}'); SELECT count(*) FROM acc WHERE k < 0 AND (k > 3 OR NOT name ~* '[');
+ERROR:  invalid regular expression: parentheses () not balanced
+ERROR:  invalid regular expression: brackets [] not balanced
+SELECT CASE WHEN k < 0 THEN name ~ '(' END FROM acc LIMIT 1;
+ case 
+------
+ 
+(1 row)
+
+UPDATE acc SET k = k WHERE k < 0 AND name ~ '(';
+ERROR:  invalid regular expression: parentheses () not balanced
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ~ ANY ('{^name123,^name55}');
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Seq Scan on acc
+   Filter: (name ~ ANY ('{^name123,^name55}'::text[]))
+(2 rows)
+
+SET enable_seqscan = off; SET enable_bitmapscan = off;
+SET
+SET
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ~>~ 'name5' AND name ~<=~ 'name6' ORDER BY k;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using acc_name on acc
+         Index Cond: ((name ~>~ 'name5'::text) AND (name ~<=~ 'name6'::text))
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT name FROM acc WHERE name ~>=~ 'name5' AND name ~<~ 'name51';
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using acc_name on acc
+   Index Cond: ((name ~>=~ 'name5'::text) AND (name ~<~ 'name51'::text))
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT name FROM acc WHERE name ^@ 'name5';
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Index Only Scan using acc_name on acc
+   Index Cond: ((name ~>=~ 'name5'::text) AND (name ~<~ 'name6'::text))
+   Filter: (name ^@ 'name5'::text)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT k FROM acc WHERE name ^@ 'name51' OR name ~<~ 'name2';
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Seq Scan on acc
+   Disabled: true
+   Filter: ((name ^@ 'name51'::text) OR (name ~<~ 'name2'::text))
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT d FROM acc WHERE starts_with(d, 'name51') AND k > 4;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Index Scan using acc_d on acc
+   Index Cond: ((d >= 'name51'::text) AND (d < 'name52'::text))
+   Filter: (starts_with(d, 'name51'::text) AND (k > 4))
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT a.k FROM acc a, acc b WHERE a.name ^@ b.name AND b.name ^@ 'name51';
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Nested Loop
+   Join Filter: (a.name ^@ b.name)
+   ->  Seq Scan on acc a
+         Disabled: true
+   ->  Materialize
+         ->  Index Only Scan using acc_name on acc b
+               Index Cond: ((name ~>=~ 'name51'::text) AND (name ~<~ 'name52'::text))
+               Filter: (name ^@ 'name51'::text)
+(8 rows)
+
+SELECT count(*) FROM acc WHERE name ~>~ 'name5' AND name ~<=~ 'name6'; SELECT count(name) FROM acc WHERE name ~>=~ 'name5' AND name ~<~ 'name51';
+ count 
+-------
+  1111
+(1 row)
+
+ count 
+-------
+   112
+(1 row)
+
+SELECT count(name) FROM acc WHERE name ^@ 'name5'; SELECT count(*) FROM acc WHERE name ^@ 'name51' OR name ~<~ 'name2'; SELECT count(d) FROM acc WHERE starts_with(d, 'name51') AND k > 4;
+ count 
+-------
+  1111
+(1 row)
+
+ count 
+-------
+ 11222
+(1 row)
+
+ count 
+-------
+   111
+(1 row)
+
+SELECT count(*) FROM acc WHERE name ^@ ''; SELECT count(*) FROM acc WHERE d ~<~ 'name12'; SELECT count(*) FROM acc WHERE d ^@ 'é';
+ count 
+-------
+ 20000
+(1 row)
+
+ count 
+-------
+  2223
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+PREPARE s(text) AS SELECT count(*) FROM acc WHERE name ^@ $1; EXECUTE s('name12'); EXECUTE s('name13'); EXPLAIN (COSTS OFF) EXECUTE s('name12');
+PREPARE
+ count 
+-------
+  1111
+(1 row)
+
+ count 
+-------
+  1111
+(1 row)
+
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using acc_name on acc
+         Index Cond: ((name ~>=~ 'name12'::text) AND (name ~<~ 'name13'::text))
+         Filter: (name ^@ 'name12'::text)
+(4 rows)
+
+PREPARE r(text) AS SELECT count(*) FROM acc WHERE k < 0 AND name ~ $1; EXECUTE r('('); EXECUTE r('a');
+PREPARE
+ERROR:  invalid regular expression: parentheses () not balanced
+ count 
+-------
+     0
+(1 row)
+

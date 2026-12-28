@@ -1,0 +1,6 @@
+-- min and max of a type without own ones have the type of the function that is called.
+create temp table a(v varchar, c char(3)); insert into a values ('a','b'); select pg_typeof(max(v)), pg_typeof(max(c)), pg_typeof(max(v) over ()) from a group by v; create temp table b as select max(v) m from a; select pg_typeof(m) from b;
+create temp table d(v varchar(9), n name, c cidr, ca varchar(3)[], g regclass); insert into d values ('a','b','10.0.0.0/8','{a}','pg_class'),('B','A','10.1.0.0/16',null,null);
+select max(v), min(n), max(c), max(ca), max(g), pg_typeof(max(v)), pg_typeof(min(n)), pg_typeof(max(c)), pg_typeof(max(ca)), pg_typeof(max(g)) from d; select max(v) over (), min(n) over (), max(c) over () from d;
+create temp table e as select max(v) v, min(n) n, max(c) c, max(ca) ca, max(g) g from d; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'e'::regclass and attnum > 0 order by attnum;
+create index on d (v); create index on d (n); set enable_seqscan = off; explain (costs off) select max(v) from d; explain (costs off) select max(v), min(n) from d; select max(v), min(n) from d; select max(v)||'x', max(n)='b' , max(v) = 'a' from d; select * from (select max(v) m from d) x join d on x.m = d.v;

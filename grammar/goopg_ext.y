@@ -2671,17 +2671,20 @@ domain_constraints:
 	| domain_constraints domain_constraint    { $$ = box(append(val($1), $2)) }
 
 domain_constraint:
-		NOT NULL_P                { $$ = domainNull(true, "", $<p>1) }
-	| NULL_P                      { $$ = domainNull(false, "", $<p>1) }
-	| DEFAULT a_expr              { $$ = domainDefault($2, $<p>1) }
-	| check_body                  { $$ = domainCheck(yylex, "", $<p>1) }
-	| CONSTRAINT ColId check_body { $$ = domainCheck(yylex, $2, $<p>3) }
-	/* gram.y DomainConstraint: CONSTRAINT name DomainConstraintElem, whose
-	   elements include NOT NULL / NULL (M0110-0001e). */
-	| CONSTRAINT ColId NOT NULL_P { $$ = domainNull(true, $2, $<p>1) }
-	| CONSTRAINT ColId NULL_P     { $$ = domainNull(false, "", $<p>1) }
+		domain_constraint_elem    { $$ = domainConstraint($1, "", $<p>1) }
+	| CONSTRAINT ColId domain_constraint_elem { $$ = domainConstraint($3, $2, $<p>1) }
 	/* COLLATE: DefineDomain's collClause (M0110-0001e1). */
 	| COLLATE qualified_name      { $$ = domainCollate(objectNameFromQn($2)) }
+
+/* ColConstraintElem; DefineDomain refuses the last three. */
+domain_constraint_elem:
+		NOT NULL_P                { $$ = domainNullClause{notNull: true} }
+	| NULL_P                      { $$ = domainNullClause{} }
+	| DEFAULT a_expr              { $$ = $2 }
+	| check_body                  { $$ = DomainCheckClause{Expr: domainCheckText(yylex, $<p>1)} }
+	| UNIQUE opt_unique_nnd { $$ = "unique" }
+	| PRIMARY KEY                 { $$ = "primary key" }
+	| REFERENCES qualified_name opt_ref_cols opt_fk_match opt_fk_actions { $$ = "foreign key" }
 
 create_sequence_stmt:
 		CREATE opt_create_modifier SEQUENCE opt_if_not_exists qualified_name seq_opts

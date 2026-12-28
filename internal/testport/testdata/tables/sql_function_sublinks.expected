@@ -1,0 +1,232 @@
+-- P17-196: what the caller has kept for its sublinks is not used for those of a kept plan
+create table t(a int, b int); insert into t select g, g % 5 from generate_series(1, 50) g; analyze t;
+CREATE TABLE
+INSERT 0 50
+ANALYZE
+create function f1(v int) returns int volatile language sql as 'select (select max(a) from t where b = $1)';
+CREATE FUNCTION
+create function f2(v int) returns int volatile language sql as 'select 1; select (select max(a) from t where b = $1)';
+CREATE FUNCTION
+create function f3(v int) returns bigint volatile language sql as 'select count(*) from t where a in ($1, $1 + 10, $1 + 20)';
+CREATE FUNCTION
+create function f4(v int) returns bigint volatile language sql as 'select count(*) from t where a in (select a from t x where x.b = $1 and x.a > $1)';
+CREATE FUNCTION
+create function f5(v int) returns bool volatile language sql as 'select exists (select from t where a = $1 * 20)';
+CREATE FUNCTION
+create function f6(v int) returns int[] volatile language sql as 'select array(select a from t where b = $1 and a < 12 order by a)';
+CREATE FUNCTION
+create function f7(v int) returns bigint volatile language sql as 'select sum((select max(x.a) from t x where x.b = t.b and x.a < $1 * 10)) from t';
+CREATE FUNCTION
+create function f8(v text) returns bigint volatile language sql as 'select count(*) from t where a::text in ($1, $1 || ''1'')';
+CREATE FUNCTION
+create function f9(v int) returns bigint volatile language sql as 'select count(*) from t where a <> all (select a from t x where x.b <> $1)';
+CREATE FUNCTION
+create function g1(v int) returns setof int volatile language sql as 'select (select min(a) from t where b = $1) union all select v';
+CREATE FUNCTION
+create function h1(v int) returns int volatile language sql as 'select f1($1) + (select min(a) from t where b = $1)';
+CREATE FUNCTION
+select g, f1(g), f2(g), f3(g), f4(g), f5(g), f6(g), f7(g), f8(g::text), f9(g), h1(g), (select count(*) from t) from generate_series(0, 12) g;
+ g  | f1 | f2 | f3 | f4 | f5 |    f6    |  f7  | f8 | f9 | h1 | count 
+----+----+----+----+----+----+----------+------+----+----+----+-------
+  0 | 50 | 50 |  2 | 10 | f  | {5,10}   |      |  0 | 10 | 55 |    50
+  1 | 46 | 46 |  3 |  9 | t  | {1,6,11} |  350 |  2 | 10 | 47 |    50
+  2 | 47 | 47 |  3 |  9 | t  | {2,7}    |  850 |  2 | 10 | 49 |    50
+  3 | 48 | 48 |  3 |  9 | f  | {3,8}    | 1350 |  2 | 10 | 51 |    50
+  4 | 49 | 49 |  3 |  9 | f  | {4,9}    | 1850 |  2 | 10 | 53 |    50
+  5 |    |    |  3 |  0 | f  | {}       | 2350 |  1 |  0 |    |    50
+  6 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+  7 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+  8 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+  9 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+ 10 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+ 11 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+ 12 |    |    |  3 |  0 | f  | {}       | 2400 |  1 |  0 |    |    50
+(13 rows)
+
+select g, f1(g % 5), f3(g), g in (select a from t) as i, g in (1, 2, 3) as l, (select max(a) from t where b = g) as m, f7(g) from generate_series(0, 12) g;
+ g  | f1 | f3 | i | l | m  |  f7  
+----+----+----+---+---+----+------
+  0 | 50 |  2 | f | f | 50 |     
+  1 | 46 |  3 | t | t | 46 |  350
+  2 | 47 |  3 | t | t | 47 |  850
+  3 | 48 |  3 | t | t | 48 | 1350
+  4 | 49 |  3 | t | f | 49 | 1850
+  5 | 50 |  3 | t | f |    | 2350
+  6 | 46 |  3 | t | f |    | 2400
+  7 | 47 |  3 | t | f |    | 2400
+  8 | 48 |  3 | t | f |    | 2400
+  9 | 49 |  3 | t | f |    | 2400
+ 10 | 50 |  3 | t | f |    | 2400
+ 11 | 46 |  3 | t | f |    | 2400
+ 12 | 47 |  3 | t | f |    | 2400
+(13 rows)
+
+select g, x from generate_series(0, 8) g, g1(g) x where g in (select a from t) order by 1, 2;
+ g | x 
+---+---
+ 1 | 1
+ 1 | 1
+ 2 | 2
+ 2 | 2
+ 3 | 3
+ 3 | 3
+ 4 | 4
+ 4 | 4
+ 5 | 5
+ 5 |  
+ 6 | 6
+ 6 |  
+ 7 | 7
+ 7 |  
+ 8 | 8
+ 8 |  
+(16 rows)
+
+select a, f1(b), f4(b) from t where a in (select f1(b) from t) order by 1;
+ a  | f1 | f4 
+----+----+----
+ 46 | 46 |  9
+ 47 | 47 |  9
+ 48 | 48 |  9
+ 49 | 49 |  9
+ 50 | 50 | 10
+(5 rows)
+
+select g, f1(g) from generate_series(0, 4) g; select g, f1(g) from generate_series(4, 0, -1) g;
+ g | f1 
+---+----
+ 0 | 50
+ 1 | 46
+ 2 | 47
+ 3 | 48
+ 4 | 49
+(5 rows)
+
+ g | f1 
+---+----
+ 4 | 49
+ 3 | 48
+ 2 | 47
+ 1 | 46
+ 0 | 50
+(5 rows)
+
+begin; declare c cursor for select g, f1(g % 5), f5(g), (select max(b) from t) from generate_series(0, 12) g; fetch 3 c; select f1(4), f5(1), (select max(a) from t); fetch 4 c; update t set a = a + 100 where b = 2; select f1(2), f5(6), (select max(a) from t); fetch all c; rollback;
+BEGIN
+DECLARE CURSOR
+ g | f1 | f5 | max 
+---+----+----+-----
+ 0 | 50 | f  |   4
+ 1 | 46 | t  |   4
+ 2 | 47 | t  |   4
+(3 rows)
+
+ f1 | f5 | max 
+----+----+-----
+ 49 | t  |  50
+(1 row)
+
+ g | f1 | f5 | max 
+---+----+----+-----
+ 3 | 48 | f  |   4
+ 4 | 49 | f  |   4
+ 5 | 50 | f  |   4
+ 6 | 46 | f  |   4
+(4 rows)
+
+UPDATE 10
+ f1  | f5 | max 
+-----+----+-----
+ 147 | f  | 147
+(1 row)
+
+ g  | f1  | f5 | max 
+----+-----+----+-----
+  7 | 147 | f  |   4
+  8 |  48 | f  |   4
+  9 |  49 | f  |   4
+ 10 |  50 | f  |   4
+ 11 |  46 | f  |   4
+ 12 | 147 | f  |   4
+(6 rows)
+
+ROLLBACK
+create function w1(v int) returns int volatile language sql as 'update t set a = a + 1 where a = $1; select (select max(a) from t where b = $1 % 5)';
+CREATE FUNCTION
+select g, w1(g) from generate_series(46, 50) g; select g, w1(50), (select 1) from generate_series(46, 50) g;
+ g  | w1 
+----+----
+ 46 | 47
+ 47 | 48
+ 48 | 49
+ 49 | 50
+ 50 | 51
+(5 rows)
+
+ g  | w1 | ?column? 
+----+----+----------
+ 46 | 51 |        1
+ 47 | 51 |        1
+ 48 | 51 |        1
+ 49 | 51 |        1
+ 50 | 51 |        1
+(5 rows)
+
+create function p1(v int) returns int language plpgsql as $$ declare r int; begin select f1(v) + (select min(a) from t where b = v) into r; return r; end $$; select g, p1(g), f1(g) from generate_series(0, 9) g;
+CREATE FUNCTION
+ g | p1 | f1 
+---+----+----
+ 0 | 56 | 51
+ 1 | 52 | 51
+ 2 | 53 | 51
+ 3 | 54 | 51
+ 4 | 55 | 51
+ 5 |    |   
+ 6 |    |   
+ 7 |    |   
+ 8 |    |   
+ 9 |    |   
+(10 rows)
+
+create function k1(v int) returns int volatile language sql as 'select (select sum((select max(x.a) from t x where x.b = y.b)) from t y where y.b = $1)::int';
+CREATE FUNCTION
+select o.a, (select count(*) from t i where i.b = o.b and k1(i.b) is not null and i.a >= o.a) as n from t o where o.a < 8 order by 1;
+ a | n  
+---+----
+ 1 | 10
+ 2 | 10
+ 3 | 10
+ 4 | 10
+ 5 | 10
+ 6 |  9
+ 7 |  9
+(7 rows)
+
+select o.a, (select count(*) from t i where k1(3) is not null and i.b = o.b and i.a > o.a + k1(i.b) * 0) as n, exists (select from t i where k1(i.b) > 0 and i.a = o.a and i.b = o.b) as e from t o where o.a < 8 order by 1;
+ a | n | e 
+---+---+---
+ 1 | 9 | t
+ 2 | 9 | t
+ 3 | 9 | t
+ 4 | 9 | t
+ 5 | 9 | t
+ 6 | 8 | t
+ 7 | 8 | t
+(7 rows)
+
+-- the collation of the call is one of the kept plan
+create function low(text) returns text volatile language sql as 'select 1; select lower($1)'; create table w(x text collate "C", y text collate pg_c_utf8); insert into w values ('ÉB', 'ÉB');
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 1
+select low('ÉB' collate "C"), low('ÉB' collate pg_c_utf8), low('ÉB' collate "C"); select distinct low(x), low(y), low(x) from w, generate_series(1, 9);
+ low | low | low 
+-----+-----+-----
+ Éb  | éb  | Éb
+(1 row)
+
+ low | low | low 
+-----+-----+-----
+ Éb  | éb  | Éb
+(1 row)
+

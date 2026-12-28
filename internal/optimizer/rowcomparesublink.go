@@ -37,7 +37,7 @@ func markRowCompareSublink(cat catalog.Catalog, pos int, op parser.OpCode, l, r 
 		return false, &PlanError{Pos: pos, Code: "42601", Message: "subquery has too few columns"}
 	}
 	for i, c := range visibleColumns(sq.Plan) {
-		if err := checkComparisonExists(cat, pos, op.String(), elems[i], &OuterColumnRef{Level: 1, Name: "col", Type: c.Type}); err != nil {
+		if err := checkComparisonExists(cat, pos, op.String(), elems[i], &OuterColumnRef{Level: 1, Name: "col", Type: c.Type, DomainTypeOID: c.Domain.Type, DomainElemOID: c.Domain.Elem}); err != nil {
 			return false, err
 		}
 	}
@@ -88,7 +88,7 @@ func checkAnySublink(x *parser.InExpr, cat catalog.Catalog, op Expr, inner Node)
 		left = row.Elems
 	}
 	for i, c := range visibleColumns(inner) {
-		if err := checkAnyOperator(x, cat, left[i], c.Type); err != nil {
+		if err := checkAnyOperator(x, cat, left[i], c); err != nil {
 			return nil, err
 		}
 	}
@@ -122,7 +122,8 @@ func visibleColumns(n Node) []SchemaColumn {
 
 // checkAnyOperator is the operator lookup of make_op for one column of an ANY,
 // ALL or IN subquery. What the resolver cannot type stays with the executor.
-func checkAnyOperator(x *parser.InExpr, cat catalog.Catalog, l Expr, rt catalog.Type) error {
+func checkAnyOperator(x *parser.InExpr, cat catalog.Catalog, l Expr, c SchemaColumn) error {
+	rt := c.Type
 	lt := exprType(l)
 	if cat == nil || rt.Name == "" || rt.Name == UnknownTypeName {
 		return nil
@@ -137,7 +138,7 @@ func checkAnyOperator(x *parser.InExpr, cat catalog.Catalog, l Expr, rt catalog.
 		}
 	}
 	// The right side is a value of the subquery's column type, not a column here.
-	r, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: name}, []Expr{l, &OuterColumnRef{Level: 1, Name: "col", Type: rt}})
+	r, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: name}, []Expr{l, &OuterColumnRef{Level: 1, Name: "col", Type: rt, DomainTypeOID: c.Domain.Type, DomainElemOID: c.Domain.Elem}})
 	if err == nil || r == nil || !r.Builtin {
 		return nil
 	}

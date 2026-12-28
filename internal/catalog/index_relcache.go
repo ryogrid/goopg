@@ -9,10 +9,7 @@ import (
 // IndexRelcache keeps what the executor made of the expressions of an index, as
 // rd_indexprs and rd_indpred do in the relation cache.
 type IndexRelcache struct {
-	// Owner is the catalog that made the index, for callers without one.
-	Owner *InMemory
-	// Exprs belongs to the executor.
-	Exprs atomic.Value
+	Exprs atomic.Value // the executor's
 }
 
 // IndexKeyClasses is pg_index.indclass and indcollation. The executor sets it.

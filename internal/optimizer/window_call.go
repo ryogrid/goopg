@@ -43,6 +43,7 @@ func valueWindowFunc(cat catalog.Catalog, pos int, name string, args []Expr) (w 
 			return w, err
 		}
 	}
+	w.domain = domainOIDs(c, fn.Result)
 	if t := c.GetBaseType(fn.Result); c.TypeOID(w.Type) != t {
 		w.Type = catalog.Type{Name: c.GoopgTypeName(t)}
 	}
@@ -97,6 +98,9 @@ func userWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggregat
 	}
 	args, collected, err := collectVariadic(ua, args, fc.ExplicitArray(), fc.Pos())
 	if err != nil {
+		return w, err
+	}
+	if ua, err = inputCtx.collateAggregate(ua, fc); err != nil {
 		return w, err
 	}
 	name := strings.ToLower(fc.Name.Name)

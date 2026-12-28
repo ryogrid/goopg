@@ -1150,11 +1150,11 @@ func pulledDerivedRef(e Expr, pos, level int) Expr {
 			c.pos = pos
 			return &c
 		}
-		return &OuterColumnRef{pos: pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
+		return &OuterColumnRef{pos: pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx, DomainTypeOID: cr.DomainTypeOID, DomainElemOID: cr.DomainElemOID}
 	}
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
 		if cr, isCol := x.(*ColumnRef); isCol && level > 0 {
-			return &OuterColumnRef{pos: cr.pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
+			return &OuterColumnRef{pos: cr.pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx, DomainTypeOID: cr.DomainTypeOID, DomainElemOID: cr.DomainElemOID}
 		}
 		if o, isOuter := x.(*OuterColumnRef); isOuter && level > 0 {
 			// IncrementVarSublevelsUp: the body is itself in a sublink or LATERAL.
@@ -1177,6 +1177,7 @@ func pulledDerivedSchemaColumn(name string, e Expr) SchemaColumn {
 	sc := SchemaColumn{Name: name, Type: exprType(e)}
 	if cr, ok := e.(*ColumnRef); ok {
 		sc.SourceTableIdx = cr.SourceTableIdx
+		sc.Domain = catalog.DomainOIDs{Type: cr.DomainTypeOID, Elem: cr.DomainElemOID}
 	}
 	return sc
 }
@@ -1429,7 +1430,7 @@ func lowerLateralRefs(e Expr) (Expr, bool) {
 			return n
 		}
 		if o.Level == 1 {
-			return &ColumnRef{pos: o.pos, Index: o.Index, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx}
+			return &ColumnRef{pos: o.pos, Index: o.Index, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx, DomainTypeOID: o.DomainTypeOID, DomainElemOID: o.DomainElemOID}
 		}
 		c := *o
 		c.Level--

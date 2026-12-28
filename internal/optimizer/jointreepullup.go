@@ -1892,7 +1892,7 @@ func rebasePulledQual(q Expr, pb *jtPulledBody, pullSpans []leafSpan, emittingTo
 					failed = true
 					return x
 				}
-				return &ColumnRef{pos: r.pos, Index: r.Index, Name: r.Name, Type: r.Type, SourceTableIdx: r.SourceTableIdx}
+				return &ColumnRef{pos: r.pos, Index: r.Index, Name: r.Name, Type: r.Type, SourceTableIdx: r.SourceTableIdx, DomainTypeOID: r.DomainTypeOID, DomainElemOID: r.DomainElemOID}
 			}
 			return x
 		},

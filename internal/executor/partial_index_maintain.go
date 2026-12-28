@@ -50,7 +50,7 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 // index or its catalog entry in another version.
 func indexPredicate(im *catalog.InMemory, idx *catalog.Index, tbl *catalog.Table) (optimizer.Expr, error) {
 	if idx.Table != tbl {
-		return optimizer.ResolveIndexPredicateOf(storedCatalog(im, tbl), idx, tbl)
+		return optimizer.ResolveIndexPredicateOf(storedExprCatalog(im, tbl), idx, tbl)
 	}
 	x := indexExprsOf(im, idx)
 	return x.admits, x.predicateErr

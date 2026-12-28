@@ -33,6 +33,9 @@ func (o *callOp) Schema() optimizer.Schema {
 			if i < len(o.routine.ArgNames) {
 				colName = o.routine.ArgNames[i]
 			}
+			if colName == "" { // build_function_result_tupdesc_d
+				colName = fmt.Sprintf("column%d", len(schema)+1)
+			}
 			colType := catalog.Type{Name: "text"}
 			if i < len(o.routine.ArgTypes) {
 				colType = o.routine.ArgTypes[i]
@@ -151,6 +154,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 	child.Params = make([]Datum, len(r.ArgTypes))
 	bindRoutineScope(child, r, r.ArgTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.paramTypes = r.ArgTypes
 
 	// o.args is POSITION-aligned (resolve() scatters, reorders and pads it to

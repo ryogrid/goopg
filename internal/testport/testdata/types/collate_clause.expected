@@ -1,0 +1,169 @@
+CREATE TABLE t (i int, a text, b text COLLATE "C"); INSERT INTO t VALUES (1, 'x', 'y'), (2, 'a', 'b');
+CREATE TABLE
+INSERT 0 2
+SELECT i, a FROM t ORDER BY 1 COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT i, a FROM t ORDER BY 1 COLLATE "C";
+                                      ^
+SELECT i, a FROM t ORDER BY 2 COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT i, a FROM t ORDER BY 2 COLLATE "C";
+                                      ^
+SELECT i, a FROM t ORDER BY i COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT i, a FROM t ORDER BY i COLLATE "C";
+                                      ^
+SELECT i, a FROM t ORDER BY a COLLATE "C";
+ i | a 
+---+---
+ 2 | a
+ 1 | x
+(2 rows)
+
+SELECT a AS q FROM t ORDER BY q COLLATE "C";
+ERROR:  column "q" does not exist
+LINE 1: SELECT a AS q FROM t ORDER BY q COLLATE "C";
+                                      ^
+SELECT i FROM t GROUP BY 1 COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT i FROM t GROUP BY 1 COLLATE "C";
+                                   ^
+SELECT DISTINCT ON (1 COLLATE "C") i FROM t;
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT DISTINCT ON (1 COLLATE "C") i FROM t;
+                              ^
+SELECT a FROM t UNION SELECT b FROM t ORDER BY 1 COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT a FROM t UNION SELECT b FROM t ORDER BY 1 COLLATE "C"...
+                                                         ^
+SELECT 'x' COLLATE "nosuch"; SELECT a COLLATE nosuch FROM t; SELECT a FROM t ORDER BY a COLLATE nosuch; SELECT a COLLATE pg_catalog."C" FROM t;
+ERROR:  collation "nosuch" for encoding "UTF8" does not exist
+LINE 1: SELECT 'x' COLLATE "nosuch";
+                   ^
+ERROR:  collation "nosuch" for encoding "UTF8" does not exist
+LINE 1: SELECT a COLLATE nosuch FROM t;
+                 ^
+ERROR:  collation "nosuch" for encoding "UTF8" does not exist
+LINE 1: SELECT a FROM t ORDER BY a COLLATE nosuch;
+                                   ^
+ a 
+---
+ x
+ a
+(2 rows)
+
+SELECT a COLLATE "C" || b COLLATE "pg_c_utf8" FROM t; SELECT a COLLATE "C" < b COLLATE "pg_c_utf8" FROM t; SELECT concat(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t; SELECT coalesce(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t;
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT a COLLATE "C" || b COLLATE "pg_c_utf8" FROM t;
+                                  ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT a COLLATE "C" < b COLLATE "pg_c_utf8" FROM t;
+                                 ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT concat(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t;
+                                       ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT coalesce(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t...
+                                         ^
+SELECT CASE WHEN i = 1 THEN a COLLATE "C" ELSE b COLLATE "pg_c_utf8" END FROM t; SELECT ARRAY[a COLLATE "C", b COLLATE "pg_c_utf8"] FROM t; SELECT a COLLATE "C" IN (b COLLATE "pg_c_utf8") FROM t; SELECT ROW(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t;
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT CASE WHEN i = 1 THEN a COLLATE "C" ELSE b COLLATE "pg...
+                                                         ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT ARRAY[a COLLATE "C", b COLLATE "pg_c_utf8"] FROM t;
+                                      ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT a COLLATE "C" IN (b COLLATE "pg_c_utf8") FROM t;
+                                   ^
+  row  
+-------
+ (x,y)
+ (a,b)
+(2 rows)
+
+SELECT length(a COLLATE "C" || b COLLATE "pg_c_utf8") FROM t; SELECT length(a COLLATE "C") + length(b COLLATE "pg_c_utf8") FROM t; SELECT (a COLLATE "C") COLLATE "pg_c_utf8" FROM t; SELECT max(a COLLATE "C"), string_agg(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t;
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT length(a COLLATE "C" || b COLLATE "pg_c_utf8") FROM t...
+                                         ^
+ ?column? 
+----------
+        2
+        2
+(2 rows)
+
+ a 
+---
+ x
+ a
+(2 rows)
+
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: ...T max(a COLLATE "C"), string_agg(a COLLATE "C", b COLLATE "p...
+                                                             ^
+SELECT greatest(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t; SELECT nullif(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t; SELECT a COLLATE "C" IS DISTINCT FROM b COLLATE "pg_c_utf8" FROM t; SELECT a COLLATE "C" BETWEEN 'a' AND b COLLATE "pg_c_utf8" FROM t;
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT greatest(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t...
+                                         ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT nullif(a COLLATE "C", b COLLATE "pg_c_utf8") FROM t;
+                                       ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT a COLLATE "C" IS DISTINCT FROM b COLLATE "pg_c_utf8" ...
+                                                ^
+ERROR:  collation mismatch between explicit collations "C" and "pg_c_utf8"
+LINE 1: SELECT a COLLATE "C" BETWEEN 'a' AND b COLLATE "pg_c_utf8" F...
+                                               ^
+SELECT i COLLATE "C" FROM t; SELECT (i + 1) COLLATE "C" FROM t; SELECT 1 COLLATE "C"; SELECT NULL COLLATE "C"; SELECT now() COLLATE "C"; SELECT ARRAY['a'] COLLATE "C"; SELECT ARRAY[1] COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT i COLLATE "C" FROM t;
+                 ^
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT (i + 1) COLLATE "C" FROM t;
+                       ^
+ERROR:  collations are not supported by type integer
+LINE 1: SELECT 1 COLLATE "C";
+                 ^
+ ?column? 
+----------
+ 
+(1 row)
+
+ERROR:  collations are not supported by type timestamp with time zone
+LINE 1: SELECT now() COLLATE "C";
+                     ^
+ array 
+-------
+ {a}
+(1 row)
+
+ERROR:  collations are not supported by type integer[]
+LINE 1: SELECT ARRAY[1] COLLATE "C";
+                        ^
+SELECT a FROM t WHERE a = b ORDER BY a; SELECT max(c) FROM (SELECT a || b AS c FROM t) q; SELECT a < b FROM t; SELECT a COLLATE "pg_c_utf8" < b FROM t; SELECT lower(a || b COLLATE "C") FROM t;
+ a 
+---
+(0 rows)
+
+ max 
+-----
+ xy
+(1 row)
+
+ ?column? 
+----------
+ t
+ t
+(2 rows)
+
+ ?column? 
+----------
+ t
+ t
+(2 rows)
+
+ lower 
+-------
+ xy
+ ab
+(2 rows)
+
