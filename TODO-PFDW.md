@@ -789,7 +789,6 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-49 (done) An index on a user's function was used neither for WHERE nor for ORDER BY and had no statistics: its key type was looked up without a catalog, so the index had the old key format without order. EXPLAIN shows an inlined function as PostgreSQL does. Along with it: keys that are domains and arrays; `CREATE INDEX` looked for the function's volatility in the database postgres; ALTER COLUMN TYPE did not refuse a type that the function of an index does not take, which lost the entries; the expression is resolved once for a statement instead of for each row (CREATE INDEX on 100,000 rows 0.9 s -> 0.13 s). `id::int` on an integer column kept its cast, so that no index was used. Tests: tables/index_user_function, tables/cast_to_own_type
 - [ ] P17-201 CREATE INDEX, REINDEX, ANALYZE, VACUUM and CLUSTER run functions with the search path of the session; PostgreSQL restricts it (RestrictSearchPath), so that a function that names a type of `public` without the schema fails
 - [ ] P17-202 An index-only scan is not planned for an index with an expression key (`(abs(id), id)` for `select id ... where abs(id) = 60`): PostgreSQL reads the value from the index
-- [ ] P17-204 Wrong rows are accepted: a unique index `on t (f(a)) nulls not distinct` over an expression does not refuse a second row for which f returns NULL (resolveNNDKeyColsFromRow knows columns only)
 - [ ] P17-205 `exclude using btree (f(a) with =)`, an expression in an exclusion constraint, is a syntax error
 - [ ] P17-206 Catalogs: pg_index.indcollation is 0 for a column without a COLLATE clause, and indclass for an expression key; pg_statistic_ext.stxkeys is empty; `to_json(indkey)` gives a string instead of an array
 - [x] P16-50 (done before) PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables did not check their length
@@ -839,6 +838,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [x] P17-12 Partitionwise aggregation, full and partial (§9)
 - [x] P17-200 (done) Wrong rows: a correlated sublink that calls a function (SQL that is not inlined, or PL/pgSQL) went on with the outer value that a sublink of the function had set. Test: tables/function_sublink_params
+- [x] P17-204 (done) Wrong rows were accepted: a unique index with NULLS NOT DISTINCT over an expression did not refuse a second NULL; one with a predicate refused rows because of rows that are not in it. The check asks the index now. Tests: tables/nulls_not_distinct_keys, TestPort_UniqueUnderConcurrency
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)
