@@ -16,12 +16,11 @@ func paramIndexClauses(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Ind
 		return nil
 	}
 	conjuncts := extractFilterConjuncts(leaf)
-	var arrays saopLimit
 	out := indexPathClauses(idx, bound, func(pos int) *indexPathClause {
 		if eq := restrictionEqualityOn(cat, tbl, idx, pos, conjuncts); eq != nil {
 			return eq
 		}
-		return arrays.arrayOn(cat, tbl, idx, pos, conjuncts)
+		return arrayOn(cat, tbl, idx, pos, conjuncts)
 	})
 	if out == nil {
 		return nil

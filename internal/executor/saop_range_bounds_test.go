@@ -160,7 +160,7 @@ func TestSAOPBehindEqualityPrefix(t *testing.T) {
 // TestIndexOnlySAOP pins M0148-0001c3a4 (h) against PG 18.3: a leading
 // ScalarArrayOp (optionally bounded on the second column) drives an Index
 // Only Scan — IndexOnlyScan.SAOPKeys over the same sorted, de-duplicated
-// element windows as the plain scan (saopWindows) — forward and backward
+// element windows as the plain scan (saopScan) — forward and backward
 // (the IOS reverses its materialised rows). Rows match a `+ 0` twin.
 func TestIndexOnlySAOP(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
@@ -214,7 +214,7 @@ func TestIndexOnlySAOP(t *testing.T) {
 // (match_orclause_to_indexcol / group_similar_or_args), as is an explicit
 // `col >= ANY (array[…])`, and nbtree runs it as the one range of the extreme
 // element (_bt_find_extreme_element) — on every probe (bitmap, plain, index
-// only) through saopWindows. Counts match a `+ 0` twin on ASC and DESC
+// only) through saopScan. Counts match a `+ 0` twin on ASC and DESC
 // indexes, with NULL elements ignored.
 func TestInequalitySAOP(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
