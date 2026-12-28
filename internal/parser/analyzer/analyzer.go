@@ -311,7 +311,7 @@ func analyzeSelectWithParent(s *parser.SelectStmt, cat catalog.Catalog, parent *
 // analyzeSelectStmt is analyzeSelectWithParent plus the statement-root
 // flag, which only analyzeSelect (the top-level entry) can set. See
 // M0125-0051 / docs/design/0125-0051-data-modifying-cte-top-level-only.md.
-func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope, stmtRoot bool) error {
+func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope, stmtRoot bool) (err error) {
 	// A grouping node has no target list, FROM or WHERE of its own — it stands
 	// for the parenthesised operand `( SetOpOperand )` and holds only what was
 	// written after the ')'. Analyze the operand; the trailing sort/limit is
@@ -424,6 +424,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		ctx.rels = []scopeRel{{table: tbl, alias: "*VALUES*"}}
 	}
 
+	if columnParams(cat) != nil {
+		defer func() { nameSelect(s, ctx, err != nil) }()
+	}
 	if err := ResolveNamedWindows(s); err != nil {
 		return err
 	}
@@ -2326,6 +2329,11 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 			err = errorMissingColumn(x, ctx)
 		}
 		if err != nil {
+			if ae, is := err.(*AnalyzeError); is && ae.Code == "42702" {
+				if p := columnParams(ctx.cat); p != nil {
+					p.Ambiguous(x)
+				}
+			}
 			return catalog.Type{}, err
 		}
 		if ok {
@@ -2868,6 +2876,14 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 			// the outer query knows the name exists. IsDMLCTE lets
 			// resolveColumnRefTypeAt accept any column ref on this
 			// table without strict validation.
+			if columnParams(ctx.cat) != nil { // it has to know which names are columns
+				cols := nameChange(cte.DMLBody, ctx, false)
+				for i, alias := range cte.Columns[:min(len(cte.Columns), len(cols))] {
+					cols[i].Name = alias
+				}
+				ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, Columns: cols}
+				continue
+			}
 			if err := analyzeChangeSources(cte.DMLBody, ctx); err != nil {
 				return err
 			}
