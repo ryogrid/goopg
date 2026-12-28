@@ -1,5 +1,7 @@
 package xlog
 
+import "fmt"
+
 // appendXLogPayload is the top-level PG-compat WAL append composer
 // for slice B. Closes the foundation chain by combining
 // [[0107-0007ad]] predictXLogRecordLen (pre-reservation size
@@ -94,6 +96,11 @@ package xlog
 func appendXLogPayload(c *stripeWriterCore, procNum int32, payload []byte, segSize int64, sysID uint64, tli uint32) (start, prev uint64, total, leading int, err error) {
 	if c == nil {
 		return 0, 0, 0, 0, errStripeWriterCoreNil
+	}
+	// What the encoder refuses is refused here: behind the reservation it leaves a
+	// range of zeros, where recovery ends, below records of other backends.
+	if _, info, _, _, ok := unframePGAssembled(payload); ok && info&XLRInfoMask&^(XLRSpecialRelUpdate|XLRCheckConsistency) != 0 {
+		return 0, 0, 0, 0, fmt.Errorf("wal: undefined xl_info framework bits 0x%x", info&XLRInfoMask)
 	}
 	_, paddedLen := predictXLogRecordLen(payload)
 	return c.AppendBuiltEmitted(procNum, paddedLen, func(start, prev uint64, total, leading int) ([]byte, error) {

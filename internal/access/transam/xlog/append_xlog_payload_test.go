@@ -255,3 +255,15 @@ func TestAppendXLogPayloadEncodeAndEmitSizesAgree(t *testing.T) {
 		}
 	}
 }
+
+// A payload that the encoder refuses must not reserve WAL: the records behind the
+// zeros of its range would be lost to recovery.
+func TestAppendXLogPayloadRefusedReservesNothing(t *testing.T) {
+	c := makeAppendXLogPayloadFixture(t, 1<<20)
+	if _, _, _, _, err := c.AppendXLogPayload(0, framePGAssembled(RmgrHeap, 0x04, 0, []byte("x")), 1<<20, 1, 1); err == nil {
+		t.Fatal("undefined framework bits were accepted")
+	}
+	if curr, _ := c.Load(); curr != 0 {
+		t.Fatalf("curr = %d after a refused append, want 0", curr)
+	}
+}
