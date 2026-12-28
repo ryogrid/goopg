@@ -79,6 +79,9 @@ collation everywhere.
   pg_user_mapping are missing as relations; pg_database can only be updated in datconnlimit; the error of lock_timeout has no LINE;
   PREPARE does not wait for the lock of a partition that is being attached or detached; the rest of P16-29: row locks on joined system
   views and MERGE into pg_settings are accepted, PostgreSQL refuses them (0A000) [PFDW-R12]
+- [ ] P18-234 Speed of local plans, found with S-9 (user instructions, 300000 orders; PostgreSQL with assertions): the scan below
+  `ORDER BY ... LIMIT 5` of `SELECT *` decodes all columns of each row, PostgreSQL only up to the sort key (1555 against 600 million);
+  `count(DISTINCT)` over a sort 4291 against 1134 million, most of it in the comparisons of the sort [PFDW-R16]
 - [ ] P14-102 A race of RENAME COLUMN: repaired in 05f7ed853 (branch pfdw22-misc), which goes in later [PFDW-R2]
 - P18-204 and P18-206 are older, too, but done on branch pfdw26-enumarray (da254e09a, 5b7a2197a)
 
