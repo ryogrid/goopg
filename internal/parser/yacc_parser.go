@@ -19495,13 +19495,13 @@ yydefault:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:5875
 		{
-			yyVAL.node = &partBound{inVals: yyDollar[5].exprs}
+			yyVAL.node = &partBound{inVals: yyDollar[5].exprs, boundPos: yyDollar[3].p}
 		}
 	case 1941:
 		yyDollar = yyS[yypt-10 : yypt+1]
 //line ../../tmp/goopg_grammar.y:5882
 		{
-			yyVAL.node = &partBound{from: partBoundValues(yylex, yyDollar[5].exprs), to: partBoundValues(yylex, yyDollar[9].exprs)}
+			yyVAL.node = &partBound{from: partBoundValues(yylex, yyDollar[5].exprs), to: partBoundValues(yylex, yyDollar[9].exprs), boundPos: yyDollar[3].p}
 		}
 	case 1942:
 		yyDollar = yyS[yypt-11 : yypt+1]
@@ -19511,7 +19511,7 @@ yydefault:
 			if !eqFold(yyDollar[6].str, "modulus") || !eqFold(yyDollar[9].str, "remainder") {
 				lerr(yylex, "expected MODULUS m, REMAINDER r", yylex.(*lexerState).lastConsumedPos())
 			}
-			yyVAL.node = &partBound{modulus: m, remainder: r, isHash: true, hashPos: yyDollar[5].p}
+			yyVAL.node = &partBound{modulus: m, remainder: r, isHash: true, boundPos: yyDollar[5].p}
 		}
 	case 1943:
 		yyDollar = yyS[yypt-1 : yypt+1]
@@ -20372,7 +20372,7 @@ yydefault:
 			i.partOf = par
 			b := yyDollar[4].node.(*partBound)
 			i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-			i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+			i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 			yyVAL.ctt = i
 		}
 	case 2068:
@@ -20383,7 +20383,7 @@ yydefault:
 			i.partOf = objectNameFromQn(yyDollar[3].qn)
 			b := yyDollar[7].node.(*partBound)
 			i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-			i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+			i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 			i.partOfElems = val(yyDollar[5].telems)
 			yyVAL.ctt = i
 		}
@@ -21806,7 +21806,7 @@ yydefault:
 		{
 			b := yyDollar[4].node.(*partBound)
 			a := NewATAttachPartition(yyDollar[3].p, objectNameFromQn(yyDollar[3].qn), b.from, b.to, b.inVals, b.isDefault)
-			SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.hashPos)
+			SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.boundPos)
 			yyVAL.node = a
 		}
 	case 2265:
