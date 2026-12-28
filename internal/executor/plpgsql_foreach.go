@@ -93,12 +93,7 @@ func executeForeach(s *plpgsql.ForeachStmt, r *catalog.Routine, frame *plpgsqlFr
 // record or to a list of variables column by column.
 func (f *plpgsqlFrame) assignItem(ctx *Context, targets []string, v Datum, typ catalog.Type, anonymous []catalog.Column) error {
 	if len(targets) == 1 && !f.isRecordVar(targets[0]) {
-		idx, _ := f.lookup(targets[0])
-		v, err := assignQueryValue(ctx, v, typ, f.types[idx], targets[0])
-		if err != nil {
-			return err
-		}
-		return f.setVariable(ctx, idx, targets[0], v)
+		return f.assignTargets(ctx, f.triggerRowTargets(targets), Row{v}, optimizer.Schema{{Type: typ}})
 	}
 	fields := catalog.RowTypeColumns(ctxPlanCatalog(ctx), typ)
 	if typ.Name == "record" {
@@ -125,25 +120,20 @@ func (f *plpgsqlFrame) assignItem(ctx *Context, targets []string, v Datum, typ c
 			}
 		}
 	}
+	if len(targets) > 1 {
+		return f.assignTargets(ctx, f.triggerRowTargets(targets), row, schema)
+	}
 	row, schema, err := f.assignQueryRow(ctx, targets, row, schema)
 	if err != nil {
 		return err
 	}
-	if len(targets) == 1 {
-		bindRecordRowComposite(targets[0], row, schema, f, ctx)
-		if v.IsNull() {
-			idx, _ := f.lookup(targets[0])
-			f.values[idx] = NullDatum
-		}
-		return nil
+	old := f.valuesToRestore(ctx, targets)
+	bindRecordRowComposite(targets[0], row, schema, f, ctx)
+	if v.IsNull() {
+		idx, _ := f.lookup(targets[0])
+		f.values[idx] = NullDatum
 	}
-	for i, name := range targets {
-		idx, _ := f.lookup(name)
-		if err := f.setVariable(ctx, idx, name, row[i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return f.checkVariables(ctx, targets, old)
 }
 
 func typeBE(ctx *Context, t catalog.Type) string {

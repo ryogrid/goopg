@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -489,7 +489,7 @@ func fieldsOfType(ctx *Context, typ catalog.Type) []catalog.CompositeField {
 	}
 	var out []catalog.CompositeField
 	for _, c := range catalog.RowTypeColumns(ctxPlanCatalogBase(ctx), typ) {
-		out = append(out, catalog.CompositeField{Name: c.Name, ColType: fieldTypeText(c.Type)})
+		out = append(out, catalog.CompositeField{Name: c.Name, ColType: fieldTypeText(columnDeclaredType(ctx, c))})
 	}
 	if out == nil {
 		if base, err := domainInputType(ctx, typ.Name); err == nil && base != typ.Name {
@@ -625,11 +625,6 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		return
 	}
 	targets = frame.triggerRowTargets(targets)
-	defer func() {
-		for _, t := range targets {
-			frame.syncTriggerRow(ctx, t)
-		}
-	}()
 	// The casts of char(n) and inet to text are not their output.
 	intoVariable := func(i, idx int) Datum {
 		v := row[i]
@@ -2092,6 +2087,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.Target)}
 		}
+		if from, cols := frame.recordToMove(ctx, idx, s); cols != nil {
+			return Datum{}, flowNone, frame.assignItem(ctx, []string{s.Target}, from, catalog.Type{Name: "record"}, cols)
+		}
 		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx, true)
 		if err != nil {
 			return Datum{}, flowNone, frame.assignError(ctx, s.Value, frame.types[idx], err)
@@ -2803,19 +2801,19 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, &ExecError{Code: "0Z002", Message: "GET STACKED DIAGNOSTICS cannot be used outside an exception handler"}
 		}
 		for _, it := range s.Items {
-			idx, ok := frame.lookup(it.Target)
-			if !ok {
+			target := frame.triggerRowTargets([]string{it.Target})
+			if name, _, _ := strings.Cut(target[0], "."); frame.variable(name) == nil {
 				return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("%q is not a scalar variable", it.Target)}
 			}
-			var v Datum
+			v, typ := NullDatum, catalog.Type{Name: "text"}
 			switch it.Item {
 			case "ROW_COUNT":
-				v = NewIntDatum(frame.rowCount)
+				v, typ.Name = NewIntDatum(frame.rowCount), "int8"
 			case "PG_ROUTINE_OID":
 				if r == nil {
-					v = NewIntDatum(0)
+					v, typ.Name = NewIntDatum(0), "oid"
 				} else {
-					v = NewIntDatum(int64(r.OID))
+					v, typ.Name = NewIntDatum(int64(r.OID)), "oid"
 				}
 			case "RETURNED_SQLSTATE":
 				v = NewStringDatum(frame.caughtErr.Code)
@@ -2842,11 +2840,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			default:
 				return Datum{}, flowNone, &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("GET DIAGNOSTICS %s is not supported", it.Item)}
 			}
-			cv, err := plpgsqlAssignCoerce(v, frame.types[idx], s.Pos(), fmt.Sprintf("variable %q", it.Target), ctx)
-			if err != nil {
+			if err := frame.assignTargets(ctx, target, Row{v}, optimizer.Schema{{Type: typ}}); err != nil {
 				return Datum{}, flowNone, err
 			}
-			frame.values[idx] = cv
 		}
 		return Datum{}, flowNone, nil
 
@@ -3258,6 +3254,11 @@ func mayNeedSourceType(v Datum, typ catalog.Type) bool {
 // assignTyped is the part of the assignment cast from the type from to the type
 // typ that the value alone does not decide. done is false if there is none.
 func assignTyped(ctx *Context, v Datum, from, typ catalog.Type) (_ Datum, done bool, err error) {
+	if c, err := domainOfType(ctx, typ.Name); err != nil {
+		return v, false, err
+	} else if c != nil && !typ.IsArray {
+		typ = c.base
+	}
 	if v.IsNull() || !mayNeedSourceType(v, typ) {
 		return v, false, nil
 	}
@@ -3932,6 +3933,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								}
 								return c, nil
 							}
+							if bpcharCatalogType(typ) {
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, "bpchar", false), nil
+							}
 							if t := typ.Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
 								if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
 									return &optimizer.IntegerConst{Value: n}, nil
@@ -4590,19 +4594,11 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 	_ = frame.add("tg_table_schema", strType, NewStringDatum(schema))
 	_ = frame.add("tg_nargs", catalog.Type{Name: "int4"}, NewIntDatum(int64(len(trig.TGArgs))))
 	// Inject tg_argv as a text[] array (0-based indexing per PG convention).
-	// Build as "{arg0,arg1,...}" text array. Individual elements are quoted if
-	// they contain commas, braces, or backslashes.
 	{
 		arrType := catalog.Type{Name: "text[]"}
 		var elems []string
 		for _, a := range trig.TGArgs {
-			// Escape backslash and double-quote for text array format.
-			a = strings.ReplaceAll(a, "\\", "\\\\")
-			a = strings.ReplaceAll(a, `"`, `\"`)
-			if strings.ContainsAny(a, ",{}\" ") {
-				a = `"` + a + `"`
-			}
-			elems = append(elems, a)
+			elems = append(elems, array.QuoteTextElem(a))
 		}
 		arrStr := "{" + strings.Join(elems, ",") + "}"
 		if len(elems) > 0 {
@@ -4715,7 +4711,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	case flowReturnTriggerOld:
 		return trig.OldRow, true, nil
 	case flowReturnTriggerNew:
-		return rebuildNewRowFromFrame(ctx, frame, trig)
+		return slices.Clone(trig.NewRow), true, nil
 	case flowReturnTriggerNull:
 		return nil, true, nil // NULL = skip the row
 	case flowReturn:
@@ -4760,38 +4756,6 @@ func (t *plpgsqlTrigCtx) checkDomain(ctx *Context, i int, v Datum) error {
 	row := make(Row, len(t.Cols))
 	row[i] = v
 	return checkDomainsOf(ctx, t.Cols, row, func(c *catalog.Column) bool { return c == &t.Cols[i] })
-}
-
-// rebuildNewRowFromFrame reconstructs the trigger's NEW row from the
-// frame's `_new_<colname>` slots after the trigger body has run.
-// BEFORE triggers in PG can rewrite NEW.* (e.g. partition-key-update-1's
-// `func_footrg_mod_a` does `NEW.a := 2`); without rebuilding the row
-// from the frame, those rewrites would never reach the downstream
-// partition routing / heap-write code. M0100-0005p.
-func rebuildNewRowFromFrame(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) (Row, bool, error) {
-	if trig == nil || trig.NewRow == nil {
-		return nil, true, nil
-	}
-	out := make(Row, len(trig.NewRow))
-	copy(out, trig.NewRow)
-	for i, col := range trig.Cols {
-		idx, ok := frame.lookup("_new_" + col.Name)
-		if !ok {
-			continue
-		}
-		if i >= len(out) {
-			continue
-		}
-		v := frame.values[idx]
-		// An assignment statement checked its value; this is for INTO.
-		if col.DeclaredTypeName != "" && !reflect.DeepEqual(v, out[i]) {
-			if err := trig.checkDomain(ctx, i, v); err != nil {
-				return nil, false, err
-			}
-		}
-		out[i] = v
-	}
-	return out, true, nil
 }
 
 // dynamicSQL is the text that EXECUTE runs, with the values of USING in place of
