@@ -10,7 +10,7 @@ import (
 //
 // PostgreSQL defines a library's variables when a backend loads it: _PG_init
 // calls DefineCustom*Variable and MarkGUCPrefixReserved. A Registry is shared
-// by all sessions without a lock, so here every built-in library's variables
+// by all sessions, so here every built-in library's variables
 // exist in it from the start, set aside; a session sees them only after
 // LoadModule. Before that the name is what it is in PostgreSQL: a placeholder
 // if it has been given a value, unrecognised otherwise.
@@ -34,16 +34,17 @@ type moduleVar struct {
 	v      *Variable
 }
 
-func (r *Registry) defineModules() {
-	r.moduleVars = map[string]moduleVar{}
+func definedModuleVars() map[string]moduleVar {
+	vars := map[string]moduleVar{}
 	for _, d := range moduleDefs {
 		if d.vars == nil {
 			continue
 		}
 		for _, v := range d.vars() {
-			r.moduleVars[strings.ToLower(v.Name)] = moduleVar{d.name, v}
+			vars[strings.ToLower(v.Name)] = moduleVar{d.name, v}
 		}
 	}
+	return vars
 }
 
 // SetSharedModules records the libraries of shared_preload_libraries, which
@@ -72,68 +73,58 @@ func newPlaceholder(name string) *Variable {
 
 // placeholder returns the server-wide placeholder for a lower-case name: one
 // that a configuration file or the command line has given a value.
-func (r *Registry) placeholder(lname string) (*Variable, bool) {
-	m := r.placeholders.Load()
-	if m == nil {
-		return nil, false
-	}
-	v, ok := (*m)[lname]
+func (t *gucTables) placeholder(lname string) (*Variable, bool) {
+	v, ok := t.placeholders[lname]
 	return v, ok
 }
 
-// setCustomGlobal gives a custom name a server-wide value. The map is replaced,
-// not changed, because sessions read it. It reports whether the value changed.
+// setCustomGlobal gives a custom name a server-wide value. It reports whether the value changed.
 func (r *Registry) setCustomGlobal(name, value string, source Source) (bool, error) {
 	if !isCustomGUCName(name) {
 		return false, customNameError(name, nil)
 	}
 	key := strings.ToLower(name)
-	old, had := r.placeholder(key)
+	tables := r.tables.Load()
+	old, had := tables.placeholder(key)
 	if had && old.Source > source {
 		return false, nil
 	}
-	if mv, ok := r.moduleVars[key]; ok {
+	mv, defined := tables.moduleVars[key]
+	if defined {
 		canon, err := mv.v.canonicalize(value)
 		if err != nil {
 			return false, err
 		}
-		mv.v.Value, mv.v.Source = canon, source
-		noteChange()
+		mv.v = mv.v.with(canon, source)
 	}
-	v := newPlaceholder(name)
-	v.Value, v.Source = value, source
-	next := map[string]*Variable{}
-	if m := r.placeholders.Load(); m != nil {
-		for k, p := range *m {
-			next[k] = p
+	r.change(func(t *gucTables) {
+		if defined {
+			t.moduleVars[key] = mv
 		}
-	}
-	next[key] = v
-	r.placeholders.Store(&next)
+		t.placeholders[key] = newPlaceholder(name).with(value, source)
+	})
 	return !had || old.Value != value, nil
 }
 
 // reloadPlaceholders resets the custom names that the configuration files no
 // longer mention and returns those that changed.
 func (r *Registry) reloadPlaceholders(present map[string]bool) []string {
-	m := r.placeholders.Load()
-	if m == nil {
-		return nil
-	}
 	var changed []string
-	for key, v := range *m {
+	for key, v := range r.tables.Load().placeholders {
 		if v.Source != SourceConfigFile || present[key] {
 			continue
-		}
-		if mv, ok := r.moduleVars[key]; ok {
-			mv.v.Value, mv.v.Source = mv.v.BootVal, SourceDefault
-			noteChange()
 		}
 		if v.Value != "" {
 			changed = append(changed, v.Name)
 		}
-		// PostgreSQL's placeholder stays, at its default.
-		_, _ = r.setCustomGlobal(v.Name, "", SourceConfigFile)
+		r.change(func(t *gucTables) {
+			if mv, ok := t.moduleVars[key]; ok {
+				mv.v = mv.v.reset()
+				t.moduleVars[key] = mv
+			}
+			// PostgreSQL's placeholder stays, at its default.
+			t.placeholders[key] = v.with("", SourceConfigFile)
+		})
 	}
 	slices.Sort(changed)
 	return changed
@@ -189,7 +180,7 @@ func (s *SessionRegistry) LoadModule(module string) []*ValidationError {
 	}
 	s.modules = append(s.modules, module)
 	var warnings []*ValidationError
-	for key, mv := range s.global.moduleVars {
+	for key, mv := range s.tables.moduleVars {
 		if mv.module == module {
 			warnings = append(warnings, s.replacePlaceholder(key, mv.v)...)
 		}
@@ -244,9 +235,7 @@ func (s *SessionRegistry) reservePrefix(prefix string) []*ValidationError {
 		}
 	}
 	collect(s.custom)
-	if m := s.global.placeholders.Load(); m != nil {
-		collect(*m)
-	}
+	collect(s.tables.placeholders)
 	s.reserved = append(s.reserved, prefix)
 	var warnings []*ValidationError
 	for key, name := range found {
@@ -266,7 +255,7 @@ func (s *SessionRegistry) reservePrefix(prefix string) []*ValidationError {
 
 // lookupModuleVar finds a variable of a library the session has loaded.
 func (s *SessionRegistry) lookupModuleVar(lname string) (*Variable, bool) {
-	mv, ok := s.global.moduleVars[lname]
+	mv, ok := s.tables.moduleVars[lname]
 	if !ok || !s.ModuleLoaded(mv.module) {
 		return nil, false
 	}
@@ -282,7 +271,7 @@ func (s *SessionRegistry) lookupCustom(lname string) (*Variable, bool) {
 	if v, ok := s.custom[lname]; ok {
 		return v, true
 	}
-	v, ok := s.global.placeholder(lname)
+	v, ok := s.tables.placeholder(lname)
 	if !ok {
 		return nil, false
 	}
@@ -295,8 +284,8 @@ func (s *SessionRegistry) lookupCustom(lname string) (*Variable, bool) {
 // allVariables is the global table plus the loaded libraries' variables, in
 // the order of Registry.All.
 func (s *SessionRegistry) allVariables() []*Variable {
-	all := s.global.All()
-	for _, mv := range s.global.moduleVars {
+	all := s.tables.all()
+	for _, mv := range s.tables.moduleVars {
 		if s.ModuleLoaded(mv.module) {
 			all = append(all, mv.v)
 		}

@@ -158,7 +158,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmMode); err != nil {
+		} else if err := o.ctx.lockForMaintenance(rel, lmMode); err != nil {
 			// Without SKIP_LOCKED the per-relation lock is acquired blocking
 			// (vacuum.c vacuum_open_relation → LockRelationOid), so VACUUM waits
 			// behind a conflicting holder such as LOCK ... IN SHARE MODE.
@@ -209,9 +209,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			continue
 		}
 		// One VACUUM per relation from the first heap pass through the second
-		// (PG holds ShareUpdateExclusiveLock for the whole run; goopg's lock
-		// above is only waited for). SKIP_LOCKED skips a relation another
-		// VACUUM or autovacuum is processing.
+		// SKIP_LOCKED skips a relation another VACUUM or autovacuum is processing.
+		// The gate is for system catalogs, which nobody locks.
 		var releaseVacuum func()
 		if vt.heapRel != nil {
 			releaseVacuum = vacuum.LockRelationForVacuum(rel)

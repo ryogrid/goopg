@@ -3,8 +3,10 @@ package misc
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -325,11 +327,13 @@ func (v *Variable) Set(value string, source Source) error {
 	return nil
 }
 
-// Reset returns the variable to its boot value and SourceDefault.
-func (v *Variable) Reset() {
-	v.Value = v.BootVal
-	noteChange()
-	v.Source = SourceDefault
+// reset is a copy of the variable that has its boot value, in the form of Value.
+func (v *Variable) reset() *Variable {
+	boot, err := v.canonicalizeFrom(v.BootVal, v.BootVal)
+	if err != nil { // NewVariable has accepted it
+		boot = v.BootVal
+	}
+	return v.with(boot, SourceDefault)
 }
 
 // Display returns the canonical wire-form value for SHOW /
@@ -363,23 +367,49 @@ func NewVariable(spec Variable) *Variable {
 // either set it up before launching the listener (the common case) or
 // guard external access through a SessionRegistry.
 type Registry struct {
-	vars     map[string]*Variable
+	tables atomic.Pointer[gucTables]
+	// writing is held from the load of tables to the store of their successor.
+	writing  sync.Mutex
 	onChange map[string]func(value string) // M0054-0006e-followup
 
 	// See modules.go.
-	moduleVars    map[string]moduleVar
 	sharedModules []string
-	placeholders  atomic.Pointer[map[string]*Variable]
+}
+
+// gucTables are the variables and their values. Tables that the registry has
+// published are never written, nor are the variables in them: a change makes
+// new ones, so that any goroutine reads them without a lock and a session can
+// keep the values it has (SessionRegistry.AcceptReload).
+type gucTables struct {
+	vars         map[string]*Variable
+	moduleVars   map[string]moduleVar
+	placeholders map[string]*Variable
+}
+
+// change publishes the tables that f has made of copies of the present ones. f
+// replaces variables, see with, and does not write to them.
+func (r *Registry) change(f func(t *gucTables)) {
+	r.writing.Lock()
+	defer r.writing.Unlock()
+	old := r.tables.Load()
+	next := &gucTables{maps.Clone(old.vars), maps.Clone(old.moduleVars), maps.Clone(old.placeholders)}
+	f(next)
+	r.tables.Store(next)
+	noteChange()
+}
+
+// with is a copy of the variable that has the value.
+func (v *Variable) with(value string, source Source) *Variable {
+	c := *v
+	c.Value, c.Source = value, source
+	return &c
 }
 
 // NewRegistry returns an empty registry. Most callers want
 // BuildDefaultRegistry instead.
 func NewRegistry() *Registry {
-	r := &Registry{
-		vars:     map[string]*Variable{},
-		onChange: map[string]func(value string){},
-	}
-	r.defineModules()
+	r := &Registry{onChange: map[string]func(value string){}}
+	r.tables.Store(&gucTables{vars: map[string]*Variable{}, moduleVars: definedModuleVars(), placeholders: map[string]*Variable{}})
 	return r
 }
 
@@ -416,12 +446,16 @@ func (r *Registry) invokeOnChange(name, value string) {
 // supplied so display paths (SHOW, ParameterStatus) emit the original
 // spelling — `DateStyle` and `TimeZone` rather than the lowercased
 // forms. Upstream uses the same convention.
+//
+// It writes to the published table, and belongs to the time before any other
+// goroutine reads the registry.
 func (r *Registry) Register(v *Variable) error {
 	key := strings.ToLower(v.Name)
-	if existing, ok := r.vars[key]; ok && existing.Type != v.Type {
+	vars := r.tables.Load().vars
+	if existing, ok := vars[key]; ok && existing.Type != v.Type {
 		return fmt.Errorf("re-registering %q with different type", v.Name)
 	}
-	r.vars[key] = v
+	vars[key] = v
 	noteChange()
 	return nil
 }
@@ -444,19 +478,16 @@ func (r *Registry) MustRegister(v *Variable) {
 // turns a full-string scan plus a lookup into just the lookup. ToLower does not
 // allocate for an already-lowercase string, but it still scans every byte on
 // every call, and it does not stop early.
-func (r *Registry) Get(name string) (*Variable, bool) {
-	if v, ok := r.vars[name]; ok {
+//
+// The variable keeps its value: a later change of the setting is in the one that
+// the next Get returns.
+func (r *Registry) Get(name string) (*Variable, bool) { return r.tables.Load().get(name) }
+
+func (t *gucTables) get(name string) (*Variable, bool) {
+	if v, ok := t.vars[name]; ok {
 		return v, true
 	}
-	v, ok := r.vars[strings.ToLower(name)]
-	return v, ok
-}
-
-// getLower is Get for a name the caller has ALREADY lowercased. It exists so a
-// caller needing the canonical key for its own maps (SessionRegistry.Get)
-// lowercases once instead of once per lookup layer.
-func (r *Registry) getLower(lname string) (*Variable, bool) {
-	v, ok := r.vars[lname]
+	v, ok := t.vars[strings.ToLower(name)]
 	return v, ok
 }
 
@@ -467,13 +498,20 @@ func (r *Registry) Set(name, value string, source Source) error {
 		_, err := r.setCustomGlobal(name, value, source)
 		return err
 	}
-	return v.Set(value, source)
+	c := *v
+	if err := c.Set(value, source); err != nil {
+		return err
+	}
+	r.change(func(t *gucTables) { t.vars[strings.ToLower(name)] = &c })
+	return nil
 }
 
 // All returns every variable, sorted by name.
-func (r *Registry) All() []*Variable {
-	out := make([]*Variable, 0, len(r.vars))
-	for _, v := range r.vars {
+func (r *Registry) All() []*Variable { return r.tables.Load().all() }
+
+func (t *gucTables) all() []*Variable {
+	out := make([]*Variable, 0, len(t.vars))
+	for _, v := range t.vars {
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -500,9 +538,13 @@ func (r *Registry) ApplyConfigEntries(entries []ConfigEntry) error {
 			errs = append(errs, fmt.Sprintf("%s:%d: unknown parameter %q", e.SourceFile, e.SourceLine, e.Name))
 			continue
 		}
-		if err := setFromFile(v, e.Value); err != nil {
+		// The configuration file sets variables that SET cannot (PGC_POSTMASTER).
+		canon, err := v.canonicalize(e.Value)
+		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s:%d: %v", e.SourceFile, e.SourceLine, err))
+			continue
 		}
+		r.change(func(t *gucTables) { t.vars[strings.ToLower(e.Name)] = v.with(canon, SourceConfigFile) })
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
@@ -536,8 +578,12 @@ type ReloadResult struct {
 // is already live, unlike at boot — each successful change also fires
 // the registry's OnChange bridge so process-global toggles observe the new
 // value immediately.
+//
+// Sessions see the new values from their next message on (AcceptReload).
 func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 	var res ReloadResult
+	// set has the new variables, all published at once below.
+	set := map[string]*Variable{}
 	present := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		present[strings.ToLower(e.Name)] = true
@@ -546,7 +592,7 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 	// (ProcessConfigFileInternal): a variable whose value came from the
 	// configuration files but no longer appears in them reverts to its boot
 	// value — how ALTER SYSTEM RESET takes effect on pg_reload_conf().
-	for _, v := range r.vars {
+	for key, v := range r.tables.Load().vars {
 		if v.Source != SourceConfigFile || present[strings.ToLower(v.Name)] {
 			continue
 		}
@@ -557,18 +603,18 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 		if v.Context == ContextInternal {
 			continue
 		}
-		changed := v.Value != v.BootVal
-		v.Value = v.BootVal
-		noteChange()
-		v.Source = SourceDefault
-		if changed {
-			r.invokeOnChange(v.Name, v.Value)
+		set[key] = v.reset()
+		if v.Value != set[key].Value {
 			res.Changed = append(res.Changed, v.Name)
 		}
 	}
 	res.Changed = append(res.Changed, r.reloadPlaceholders(present)...)
 	for _, e := range entries {
-		v, ok := r.Get(e.Name)
+		key := strings.ToLower(e.Name)
+		v, ok := set[key] // the file can name a variable twice
+		if !ok {
+			v, ok = r.Get(key)
+		}
 		if !ok {
 			if isCustomGUCName(e.Name) {
 				changed, err := r.setCustomGlobal(e.Name, e.Value, SourceConfigFile)
@@ -596,28 +642,19 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 			continue
 		}
 		if canon != v.Value {
-			v.Value = canon
-			noteChange()
-			v.Source = SourceConfigFile
-			r.invokeOnChange(v.Name, canon)
+			set[key] = v.with(canon, SourceConfigFile)
 			res.Changed = append(res.Changed, v.Name)
 		}
 	}
-	return res
-}
-
-// setFromFile bypasses Variable.Set's context gating — the config
-// file is allowed to set Postmaster-context variables at startup, even
-// though SET would not be.
-func setFromFile(v *Variable, value string) error {
-	canon, err := v.canonicalize(value)
-	if err != nil {
-		return err
+	if len(set) > 0 {
+		r.change(func(t *gucTables) { maps.Copy(t.vars, set) })
 	}
-	v.Value = canon
-	noteChange()
-	v.Source = SourceConfigFile
-	return nil
+	for _, name := range res.Changed {
+		if v, ok := set[strings.ToLower(name)]; ok {
+			r.invokeOnChange(v.Name, v.Value)
+		}
+	}
+	return res
 }
 
 // enumHasBoolPair reports whether opts contains both "on" and "off", which is

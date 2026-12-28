@@ -724,12 +724,13 @@ func (lm *LockManager) Holders(t LockTag) map[BackendID]Mask {
 
 // Blockers returns the backends that keep b from getting mode m on t: those that
 // hold a conflicting mode, and those that wait for one before b, or before a
-// request that b has yet to make.
+// request that b has yet to make. Nobody does if b got it, though it may not have
+// woken up yet.
 func (lm *LockManager) Blockers(b BackendID, t LockTag, m Mode) []BackendID {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	st := lm.states[t]
-	if st == nil {
+	if st == nil || st.holders[b]&bit(m) != 0 {
 		return nil
 	}
 	var out []BackendID

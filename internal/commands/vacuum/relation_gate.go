@@ -11,10 +11,9 @@ import (
 // relationVacuumGates serialises VACUUMs of one relation, first heap pass
 // through second heap pass (M0145-0008v). PG gets this from the
 // ShareUpdateExclusiveLock every VACUUM holds for its whole run
-// (vacuum_rel, vacuum.c; autovacuum takes it with ConditionalLockRelationOid
-// and skips a busy table). goopg's VACUUM only waits for that lock and
-// releases it at once, and autovacuum takes none, so without this gate two
-// VACUUMs could interleave: A collects dead TIDs, B's second pass frees and
+// (vacuum_rel, vacuum.c), and so does goopg for the relations that it locks. The
+// gate is for the others, the system catalogs, and for contexts without a lock
+// identity. Without it two VACUUMs could interleave: A collects dead TIDs, B's second pass frees and
 // truncates the same items, an insert reuses one of the offsets, and A's index
 // pass then deletes the NEW tuple's index entries.
 var relationVacuumGates sync.Map // storage.RelFileNode -> *relationGate

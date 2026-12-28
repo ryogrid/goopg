@@ -24,6 +24,7 @@ func (s *Server) openApplyProc(sub catalog.Subscription, typ xlog.SubscriberWork
 	if s.cfg.Registry != nil {
 		sess := s.workerSession(sub)
 		p.Settings = func(ectx *executor.Context) {
+			sess.AcceptReload()
 			ectx.GetSetting = func(name string) (string, bool) {
 				_, v, ok := sess.Get(name)
 				return v, ok

@@ -21131,6 +21131,14 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	return nil
 }
 
+// SetTempOwner makes the relation a temporary one of the session, under the lock
+// of those who look for a session's relations.
+func (c *InMemory) SetTempOwner(t *Table, owner string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.Temp, t.TempOwner = true, owner
+}
+
 // DropSessionTempObjects removes the temporary relations and enums of a
 // session from memory, and only there. executor.DropSessionTempRelations drops
 // the relations; this is for the enums and for relations it could not drop. It
