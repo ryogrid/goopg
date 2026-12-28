@@ -936,6 +936,9 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-228 (done) Data race: a reload wrote checkpoint_timeout, max_wal_size and checkpoint_completion_target while the checkpointer read them
 - [x] P17-230 (done) Data race: CREATE TEMP TABLE, VIEW and SEQUENCE wrote the owner, a string, into a relation that is registered already, while the end of another session compared it: a length without its address stops the server
 - [x] P17-204 (done) Wrong rows were accepted: a unique index with NULLS NOT DISTINCT over an expression did not refuse a second NULL; one with a predicate refused rows because of rows that are not in it. The check asks the index now. Tests: tables/nulls_not_distinct_keys, TestPort_UniqueUnderConcurrency
+- [x] P17-270 (done; older than this work) Sessions that ran DDL at the same time damaged the indexes of the system catalogs: a split read pages, built them anew and wrote them back without a lock. Statements failed with "parent blk has no downlink" or "lazy root sys btree", and the index stayed damaged: PostgreSQL on the directory reports "failed to re-find parent key". One session at a time writes to such an index now. Test TestPort_CatalogIndexesUnderParallelDDL
+- [ ] P17-271 (older than this work, recorded only) bt_index_check() of a system index without an entry in goopg's catalog (those of pg_attribute, pg_type, pg_attrdef, pg_proc, pg_rewrite) returns without an error and has checked nothing; without `::regclass` the same call fails with "could not open relation"
+- [ ] P17-272 (older than this work, found by reading, recorded only) REINDEX SYSTEM takes no lock on the catalogs: rows that another session inserts meanwhile can be missing from the new index
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)
 - [ ] P18-11 Names by origin, typed constants, collations (§9)

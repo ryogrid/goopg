@@ -38,9 +38,8 @@ package executor
 // that points to it: the new right page, then the left page, then the old
 // right sibling, then the parent level, and the metapage last.
 //
-// Catalog index writes are single-writer at this layer (the same assumption
-// insertIntoExistingLeaf and the rebuild make), so no lock coupling or
-// incomplete-split flag (BTP_INCOMPLETE_SPLIT) is modelled.
+// One session at a time writes to a catalog index (lockSysBtreeForWrite), so no lock
+// coupling or incomplete-split flag (BTP_INCOMPLETE_SPLIT) is modelled.
 
 import (
 	"encoding/binary"
