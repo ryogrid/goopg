@@ -106,6 +106,10 @@ func TestPgCtlDrivesGoopgAsPostgres(t *testing.T) {
 	if got := psql(); got != "42" {
 		t.Fatalf("query after pg_ctl start = %q", got)
 	}
+	addresses := "SELECT inet_client_addr(), inet_server_addr(), inet_server_port(), inet_client_port() > 0"
+	if out, code := run("psql", "-h", "127.0.0.1", "-p", port, "-U", "postgres", "-d", "postgres", "-XAtc", addresses); code != 0 || strings.TrimSpace(out) != "127.0.0.1|127.0.0.1|"+port+"|t" {
+		t.Fatalf("addresses of a connection: %d %q", code, out)
+	}
 	if out, code := run("pg_ctl", "-D", data, "status"); code != 0 || !strings.Contains(out, "server is running") || !strings.Contains(out, filepath.Join(bin, "postgres")) {
 		t.Fatalf("pg_ctl status: %d\n%s", code, out)
 	}
@@ -151,6 +155,10 @@ func TestPgCtlDrivesGoopgAsPostgres(t *testing.T) {
 	}
 	if out, code := run("psql", "-h", sockDir, "-p", port, "-U", "postgres", "-d", "postgres", "-XAtc", "SELECT 41 + 1"); code != 0 || strings.TrimSpace(out) != "42" {
 		t.Fatalf("psql over the Unix socket: %d %q", code, out)
+	}
+	addresses = "SELECT inet_client_addr() IS NULL, inet_client_port() IS NULL, inet_server_addr() IS NULL, inet_server_port() IS NULL"
+	if out, code := run("psql", "-h", sockDir, "-p", port, "-U", "postgres", "-d", "postgres", "-XAtc", addresses); code != 0 || strings.TrimSpace(out) != "t|t|t|t" {
+		t.Fatalf("addresses of a Unix socket: %d %q", code, out)
 	}
 	if _, code := run("psql", "-h", "127.0.0.1", "-p", port, "-U", "postgres", "-d", "postgres", "-XAtc", "SELECT 1"); code == 0 {
 		t.Fatal("TCP connection accepted with listen_addresses = ''")

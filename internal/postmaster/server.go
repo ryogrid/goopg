@@ -1639,6 +1639,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			clientAddr = taddr.IP.String()
 			clientPort = fmt.Sprintf("%d", taddr.Port)
 		}
+		serverAddr, serverPort := "", ""
+		if taddr, ok := raw.LocalAddr().(*net.TCPAddr); ok {
+			serverAddr, serverPort = taddr.IP.String(), strconv.Itoa(taddr.Port)
+		}
 		// RegisterAt (not Register): procNum here is the SAME TxnMgr conn-slot
 		// value used below for WaitEventStart/UpdateState/PIDForProcNum on this
 		// connection's hot path. Register's own PID-hash slot is an independent
@@ -1665,6 +1669,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			ApplicationName: app,
 			ClientAddr:      clientAddr,
 			ClientPort:      clientPort,
+			ServerAddr:      serverAddr,
+			ServerPort:      serverPort,
 			BackendStart:    time.Now().UTC().Format(time.RFC3339Nano),
 			State:           "active",
 			BackendType:     backendType,

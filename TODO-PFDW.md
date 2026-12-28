@@ -509,7 +509,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P18-102 `enum = domain over the enum` is accepted, PostgreSQL has no operator for the two types (anyenum = anyenum wants one type)
 - [x] P18-103 (done) PL/pgSQL `EXECUTE` of a string with several statements ran only the first one and reported nothing: `EXECUTE 'create table a(i int); insert into a values (1)'` left the table empty. Test: script types/execute_several_statements. `RETURN QUERY EXECUTE` of several is refused (0A000), PostgreSQL returns the rows of all
 - [x] P18-104 (done) PL/pgSQL kept a text assigned to a variable of an array, json[b], uuid, inet, bytea, bit, time, geometric or text search type as it was written, instead of reading it with the input function. Test: script types/plpgsql_assign_input
-- [x] P17-182 (done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
+- [x] P17-213 (was a second P17-182, done) `~` and its variants had a fixed estimate and used no index; LIKE used one by a rule without costs, in a query over one table only.
   Now as in PostgreSQL (`patternsel_common`, `match_pattern_prefix`): estimates of the prefix and the rest, also without statistics,
   and conditions for plain, bitmap (also for the arms of an OR), index-only and expression index scans. `a LIKE 'a\bc%'` lost
   rows with an index, because the backslash quotes any character. An index with `text_pattern_ops` serves `=` and patterns only.
@@ -520,7 +520,7 @@ data directories of older versions (P14-22 and the like come last).
   they are, and EXPLAIN shows no cast of a varchar column to text with operators like `^@`.
   Done: the index scan with a `*_pattern_ops` class or another collation than the statistics counts the bounds of the histogram
   (198 rows, goopg had 101), and those of bytea are interpolated as bytes. Test: script tables/pattern_ops_estimate
-- [x] P17-184 (done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
+- [x] P17-214 (was a second P17-184, also in the message of commit 53d5d590a; done) An index-only scan of a partial index was not planned if the query names a column of the predicate only in a condition
   that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
   Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
 - [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan counts all columns; a Result
@@ -536,6 +536,8 @@ data directories of older versions (P14-22 and the like come last).
   at once, for the memory limits of the executor only from the next message on; so did `default_statistics_target`, `max_parallel_workers`,
   `min_parallel_table_scan_size` and `parallel_leader_participation`. `COPY (query) TO` on its own had no memory limit and no workers. Test:
   script tables/settings_within_message
+- [x] P17-215 (done, test: TestPgCtlDrivesGoopgAsPostgres) `inet_client_addr()`, `inet_client_port()`, `inet_server_addr()` and
+  `inet_server_port()` did not exist
 - [ ] P17-219 Advisory locks, found with P17-210: `lock_timeout` does not end the wait for one; if `statement_timeout` or a cancel ends it, the
   function returns NULL; two sessions cannot have the same lock in shared mode; databases do not have their own keys. They should be locks of
   the lock manager, as in PostgreSQL
@@ -613,10 +615,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-107 (done) Rows were lost without an error by a condition on the merged column of USING or NATURAL JOIN, written without a qualifier, when one side of the outer join is a subquery, VALUES, a WITH query or a function: `select k, id, w from a full join (select * from b) b using (k) where k > 1`. The reduction of outer joins knows the columns of tables only, so it took the column for that of the one table that has it and made FULL a LEFT join. A merged column belongs to neither side now. Test: scripts merged_columns (tables and foreign tables).
 - [x] P17-108 (done) Joins with semijoins that the search could not plan. The value that an IN body gives (`min`, `?column?`) was narrowed away when a join above the semijoin compares it ("join clause references binding column N"). A semijoin is made unique by one member of each equivalence class, and one clause of a class is checked also beside outer joins, as in PostgreSQL. A condition that reads no relation, in an inner join below an outer join, no longer ends the search. Tests: scripts sublink_value_above_joins, semijoin_unique_keys, gate_below_outer_join.
 - [x] P17-111 (done) Partitions and members of a UNION ALL on the inner side of a nested loop are read by index-only scans, and Memoize counts the distinct values over the whole parent. A correlated EXISTS is planned for its first row (`make_subplan`: just like a LIMIT 1), its conditions reach the relations of the body, and EXPLAIN names the outer side of a loop also when it is a partitioned table. Test: script partition_probes.
-- [x] P17-180 (done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
+- [x] P17-211 (was a second P17-180, done) `x NOT IN (subquery)` whose rows are more than `hash_mem`, `x op ALL (subquery)` and `(a, b) IN (subquery)` ran the
   subquery again for each outer row. The rows are kept in a Materialize or a hash table, and the plan has its cost (`build_subplan`,
   `cost_subplan`). Left: `EXPLAIN ANALYZE` counts one loop of the Materialize, since the values are read from it once if they fit
-- [x] P17-181 (done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
+- [x] P17-212 (was a second P17-181, done) CREATE DOMAIN accepted two defaults and two constraints of one name, CREATE TYPE an attribute twice; the default of a domain
   could name a column. Repeated labels of an enum are left to the change of the enum code (branch pfdw13-types)
 - [x] P17-118 (done) A partitioned table was only read in parallel by one worker with an approximate cost, and never joined in parallel. Its scan has partial paths now (Parallel Append, or Append with `enable_parallel_append` off, a setting that was ignored), with the costs of `cost_append`; a member with a cheaper serial path is run whole by one participant. Members with dropped, reordered or additional columns as well. Test: scripts parallel_append, parallel_append_layouts (tables), schema q of the random queries.
 - [x] P17-117 (done) ANALYZE put values wider than 1024 bytes into the most common values and the histogram, and chose the most common values with the number of distinct values of the sample instead of the estimate for the table. Test: script analyze_wide_values (tables).
