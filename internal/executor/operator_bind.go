@@ -439,7 +439,7 @@ func checkOperatorsImmutable(ctx *Context, e parser.Expr, name string, cols []ca
 	}
 	for _, op := range calls {
 		volatile := op.Volatile != 'i'
-		if rs := ctx.Catalog.Routines(); rs != nil {
+		if rs := routineRegistry(ctx); rs != nil {
 			if r := rs.LookupByOID(op.Proc); r != nil && r.Language == "sql" {
 				volatile = sqlRoutineBodyIsVolatile(r.Body, rs) // it is inlined
 			}
@@ -607,7 +607,7 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	if err != nil {
 		return withoutPosition(err)
 	}
-	if exprHasNonImmutableFunction(e, ctx.Catalog) {
+	if exprHasNonImmutableFunction(e, ctxPlanCatalogBase(ctx)) {
 		return &ExecError{Code: "42P17", Message: "generation expression is not immutable"}
 	}
 	return nil

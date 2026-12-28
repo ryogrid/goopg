@@ -1,6 +1,7 @@
 package parsefunc
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -176,10 +177,27 @@ func (f *FuncName) String() string {
 	return f.Name
 }
 
+// shownName is f as the user knows it: the schema of a function that was looked up when
+// an expression was stored is shown if the search path does not lead to it.
+func (c *Catalog) shownName(f FuncName) string {
+	oid, stored := catalog.StoredOID(f.Schema)
+	if !stored || c.cat == nil || c.cat.Routines() == nil {
+		return f.String()
+	}
+	r := c.cat.Routines().LookupByOID(oid)
+	if r == nil {
+		return f.Name
+	}
+	if schema := cmp.Or(r.Schema, "public"); c.schemaPosition(schema) < 0 {
+		return schema + "." + r.Name
+	}
+	return r.Name
+}
+
 // signature is func_signature_string.
 func (c *Catalog) signature(f FuncName, types []uint32) string {
 	var b strings.Builder
-	b.WriteString(f.String() + "(")
+	b.WriteString(c.shownName(f) + "(")
 	for i, t := range types {
 		if i > 0 {
 			b.WriteString(", ")

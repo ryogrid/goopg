@@ -252,6 +252,10 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
 	if _, e, ok := pgIndexExprKey(nil, idx, i); ok {
+		// A function of it that the query inlines is inlined here too.
+		if own := optimizer.InlinedIndexExpr(reg.stored, idx, i); own != nil {
+			e = own
+		}
 		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
 		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
 			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}

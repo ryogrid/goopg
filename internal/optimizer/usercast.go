@@ -67,6 +67,9 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 	if row, err := castRecord(cat, x); err != nil || row != Expr(x) {
 		return row, err
 	}
+	if sameTypeCast(cat, x) {
+		return operand, nil
+	}
 	c := userCasts(cat)
 	if c == nil {
 		if cat == nil {
@@ -78,6 +81,23 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 		c = parsefunc.NewCatalog(cat)
 	}
 	return ApplyCast(cat, c, x, parsefunc.CoerceExplicit)
+}
+
+// sameTypeCast reports a cast to the type that the operand has: coerce_type returns
+// the operand, so that an index on it can be used. A cast that takes a type
+// modifier away is a RelabelType.
+func sameTypeCast(cat catalog.Catalog, x *CastExpr) bool {
+	if cat == nil || x.Typmod != encodeTypmod(x.TargetType, exprType(x.Operand).Args) {
+		return false
+	}
+	switch x.Operand.(type) {
+	case *ColumnRef, *OuterColumnRef, *FuncCall, *BinaryOp:
+	default:
+		return false
+	}
+	c := parsefunc.NewCatalog(cat)
+	from := certainType(c, x.Operand)
+	return from != 0 && from != parsefunc.UnknownOID && from == c.TypeOID(catalog.Type{Name: x.TargetType})
 }
 
 // builtinCastError is the error of transformTypeCast if no cast between the two built-in

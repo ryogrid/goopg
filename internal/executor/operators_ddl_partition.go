@@ -392,7 +392,7 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		// BUILT-IN (`PARTITION BY RANGE ((a + (random()*10)::int))`) was accepted;
 		// funcCallIsNonImmutable falls through to the pg_proc.dat-derived
 		// built-in set when the name is not a user routine. M0134-0170.
-		if funcCallIsNonImmutable(v, ctx.Catalog) {
+		if funcCallIsNonImmutable(v, ctxPlanCatalogBase(ctx)) {
 			return &ExecError{Code: "42P17", Pos: pos,
 				Message: "functions in partition key expression must be marked IMMUTABLE"}
 		}

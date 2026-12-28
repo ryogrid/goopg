@@ -80,15 +80,16 @@ func funcCallIsNonImmutable(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		if rs := cat.Routines(); rs != nil {
 			if routines := rs.LookupByName(fc.Name); len(routines) > 0 {
 				for _, r := range routines {
+					if r.Volatile == "i" { // it is not inlined if its body is not immutable
+						continue
+					}
 					if r.Language == "sql" {
 						if sqlRoutineBodyIsVolatile(r.Body, rs) {
 							return true
 						}
 						continue
 					}
-					if r.Volatile != "i" {
-						return true
-					}
+					return true
 				}
 				return false
 			}
@@ -131,6 +132,9 @@ func sqlRoutineBodyIsVolatile(body string, rs *catalog.Routines) bool {
 				if rs != nil {
 					if inner := rs.LookupByName(fc.Name); len(inner) > 0 {
 						for _, r := range inner {
+							if r.Volatile == "i" {
+								continue
+							}
 							if r.Language == "sql" {
 								// Recursive inline. Guard against a self- or
 								// mutually-recursive SQL body by refusing to
@@ -138,7 +142,7 @@ func sqlRoutineBodyIsVolatile(body string, rs *catalog.Routines) bool {
 								if r.Body != body && sqlRoutineBodyIsVolatile(r.Body, rs) {
 									found = true
 								}
-							} else if r.Volatile != "i" {
+							} else {
 								found = true
 							}
 						}

@@ -1041,6 +1041,8 @@ type FuncCall struct {
 	// Types its types in this call if it is polymorphic.
 	RoutineOID uint32
 	ResultOID  uint32
+	// Volatile is the provolatile of that function, 0 if it returns a set.
+	Volatile byte
 	Types      *RoutineTypes
 	// Record are the fields of the record that a function with OUT parameters returns.
 	Record *catalog.RecordFields

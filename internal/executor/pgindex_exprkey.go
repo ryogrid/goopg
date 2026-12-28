@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -31,7 +32,10 @@ func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.C
 		i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 		return nil, nil, false
 	}
-	e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
+	if im == nil {
+		im = idx.Owner()
+	}
+	e, err := optimizer.ResolveIndexPredicate(storedExprCatalog(im, idx.Table), *idx.ColExprs[i], idx.Table)
 	if err != nil || e == nil {
 		return nil, nil, false
 	}
@@ -39,10 +43,68 @@ func pgIndexExprKey(im *catalog.InMemory, idx *catalog.Index, i int) (*catalog.C
 	if !ok || t.Name == "" {
 		return nil, nil, false
 	}
-	if im != nil {
-		t.Class = im.TypeClass(t, idx.Table.DBOid)
+	col := indexKeyColumn(im, t, idx.Table.DBOid)
+	return &col, e, true
+}
+
+// indexKeyColumn is a column of an index for an expression of type t. It has the type
+// in the form of a table's column: a domain is its base type and DeclaredTypeName.
+func indexKeyColumn(im *catalog.InMemory, t catalog.Type, dbOid uint32) catalog.Column {
+	c := catalog.Column{Type: t.SplitArray(), Ordinal: -1}
+	if im == nil {
+		return c
 	}
-	return &catalog.Column{Type: t, Ordinal: -1}, e, true
+	if d, ok := im.LookupDomain(c.Type.Name, catalog.NamespaceDBOid(dbOid)); ok && !isBuiltinTypeName(c.Type.Name) {
+		if base, ok := im.DomainBaseType(c.Type.Name, catalog.NamespaceDBOid(dbOid)); ok {
+			c.Type, c.DeclaredTypeName = domainColumnType(c.Type, base), im.DomainReference(d)
+		}
+	}
+	c.Type.Class = im.TypeClass(c.Type, dbOid)
+	return c
+}
+
+// resolvedIndexKeys are the expression keys that a statement resolved, as ii_Expressions
+// of the IndexInfo that it keeps.
+type resolvedIndexKeys struct {
+	mu   sync.Mutex
+	keys map[*parser.Expr]resolvedIndexKey
+}
+
+type resolvedIndexKey struct {
+	over *catalog.Column // of the table's columns: ALTER TABLE makes others
+	col  *catalog.Column
+	expr optimizer.Expr
+}
+
+// indexExprKey is pgIndexExprKey for one of many rows.
+func (ctx *Context) indexExprKey(idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr, bool) {
+	if ctx == nil || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil || idx.Table == nil || len(idx.Table.Columns) == 0 {
+		return pgIndexExprKey(ctx.inMemory(), idx, i)
+	}
+	if ctx.indexKeys == nil {
+		ctx.indexKeys = &resolvedIndexKeys{keys: map[*parser.Expr]resolvedIndexKey{}}
+	}
+	c, at, over := ctx.indexKeys, idx.ColExprs[i], &idx.Table.Columns[0]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if k, ok := c.keys[at]; ok && k.over == over {
+		return k.col, k.expr, true
+	}
+	col, e, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
+	if ok {
+		c.keys[at] = resolvedIndexKey{over: over, col: col, expr: e}
+	}
+	return col, e, ok
+}
+
+// storedExprCatalog is the catalog for an expression that belongs to tbl, whose names
+// were resolved when it was stored: nobody's rights are checked. nil without im.
+func storedExprCatalog(im *catalog.InMemory, tbl *catalog.Table) catalog.Catalog {
+	if im == nil {
+		return nil
+	}
+	return &catalog.SearchPathCatalog{Catalog: im, DBOid: tbl.DBOid, Resolved: true,
+		GetSchemas: func() []string { return []string{"public"} }}
 }
 
 // indexHasExprKey reports whether any key attribute of idx is an expression.
@@ -79,7 +141,7 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 			vals = append(vals, kv[0])
 			continue
 		}
-		col, e, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
+		col, e, ok := ctx.indexExprKey(idx, i)
 		if !ok {
 			return nil, nil, false, nil
 		}

@@ -2592,6 +2592,7 @@ type MCVEntry struct {
 
 // Index is one index relation in the catalog.
 type Index struct {
+	owner   *InMemory // the catalog that has it, see Owner
 	Schema  string
 	Name    string
 	Table   *Table
@@ -7792,6 +7793,7 @@ func (c *InMemory) RegisterIndexDuringRecoveryForDB(
 		// insert, which the metadata assertions alone all passed.
 		DBOid: dbOid,
 	}
+	idx.owner = c
 	c.ns(dbOid).indexes[k] = idx
 	if c.ns(dbOid).byTable[tbl.OID] == nil {
 		c.ns(dbOid).byTable[tbl.OID] = map[string]*Index{}
@@ -14138,6 +14140,15 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 	return t, nil
 }
 
+// Owner is the catalog in which idx is registered. The functions and types in the
+// expressions of the index are found there. nil for one that is not registered.
+func (idx *Index) Owner() *InMemory {
+	if idx == nil {
+		return nil
+	}
+	return idx.owner
+}
+
 // CreateIndex installs a new index in the catalog. Returns an error
 // when an index with the same name already exists.
 func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []string, unique bool, method string, primary bool, dbOid ...uint32) (*Index, error) {
@@ -14164,6 +14175,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 	}
 	c.nextOID++
 	c.noteIndex(ns, k, table.OID)
+	idx.owner = c
 	ns.indexes[k] = idx
 	if ns.byTable[table.OID] == nil {
 		ns.byTable[table.OID] = map[string]*Index{}
@@ -14341,6 +14353,7 @@ func (c *InMemory) RestoreIndex(idx *Index, dbOid ...uint32) {
 	k := key(parser.ObjectName{Schema: idx.Schema, Name: idx.Name})
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	c.noteIndex(ns, k, idx.Table.OID)
+	idx.owner = c
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}
@@ -25121,6 +25134,7 @@ func (c *InMemory) RegisterClonedIndex(idx *Index, dbOid uint32) error {
 	}
 	idx.DBOid = dbOid
 	c.noteIndex(ns, k, idx.Table.OID)
+	idx.owner = c
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}

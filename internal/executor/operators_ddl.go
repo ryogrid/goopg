@@ -8181,7 +8181,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Name, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
 		}
-		if merr := checkIndexPredicateMutability(s.Predicate, o.ctx.Catalog, s.Pos()); merr != nil {
+		if merr := checkIndexPredicateMutability(s.Predicate, ctxPlanCatalogBase(o.ctx), s.Pos()); merr != nil {
 			return merr
 		}
 	}
@@ -8218,7 +8218,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 			return planErrorAsExec(err)
 		}
 	}
-	if merr := checkIndexExprMutability(s.ColExprs, o.ctx.Catalog, s.Pos()); merr != nil {
+	if merr := checkIndexExprMutability(s.ColExprs, ctxPlanCatalogBase(o.ctx), s.Pos()); merr != nil {
 		return merr
 	}
 	if err := rejectSystemColumnsInIndex(s); err != nil {
@@ -14205,6 +14205,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl)
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
+						typ = indexKeyColumn(o.ctx.inMemory(), typ, tbl.DBOid).Type
 						if !isSupportedBTreeKeyType(typ.Name) {
 							// Also accept user-defined enum types (M0097-0022)
 							// and composite types (record_ops, M0149-0046b).
