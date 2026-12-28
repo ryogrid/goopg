@@ -9186,6 +9186,13 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 }
 
 func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
+	for i := range s.Actions {
+		if s.Actions[i].DetachConcurrently {
+			if err := preventInTransactionBlock(o.ctx, "ALTER TABLE ... DETACH CONCURRENTLY"); err != nil {
+				return err
+			}
+		}
+	}
 	if tbl, ok := o.lookupTableWithSearch(s.Name); ok {
 		if err := checkForeignDroppedColumn(tbl); err != nil {
 			return err
@@ -10205,14 +10212,35 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !ok {
 				break
 			}
+			action := alterActionName(act.Kind)
+			if act.DetachFinalize {
+				action += " ... FINALIZE"
+			}
 			if tbl.PartitionMethod == "" {
 				return &ExecError{Code: "42809",
-					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", action, tbl.Name),
 					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+			if act.DetachConcurrently {
+				d, err := describePartitions(o.ctx, tbl)
+				if err != nil {
+					return err
+				}
+				if d.DefaultIndex() >= 0 {
+					return &ExecError{Code: "55000", Message: "cannot detach partitions concurrently when a default partition exists"}
+				}
 			}
 			childTbl, err := o.partitionByName(act.DetachPartitionChild)
 			if err != nil {
 				return err
+			}
+			if pending := childTbl.PartitionParentOID == tbl.OID && childTbl.DetachPendingEpoch != 0; pending && !act.DetachConcurrently && !act.DetachFinalize {
+				return &ExecError{Code: "55000", Message: fmt.Sprintf("cannot detach partition \"%s\"", childTbl.Name),
+					Detail: "The partition is being detached concurrently or has an unfinished detach.",
+					Hint:   "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation."}
+			} else if childTbl.PartitionParentOID == tbl.OID && !pending && act.DetachFinalize {
+				return &ExecError{Code: "55000", Message: fmt.Sprintf("cannot complete detaching partition \"%s\"", childTbl.Name),
+					Detail: "There's no pending concurrent detach."}
 			}
 			if childTbl.PartitionParentOID != tbl.OID {
 				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
@@ -10272,7 +10300,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						}
 						return &ExecError{Code: "55000", Pos: act.Pos(),
 							Message: fmt.Sprintf("partition %q already pending detach in partitioned table %q",
-								sib.Name, parentSchema+"."+tbl.Name)}
+								sib.Name, parentSchema+"."+tbl.Name),
+							Hint: "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation."}
 					}
 				}
 				if ferr := detachPartitionFKRefCheck(o.ctx, tbl, childTbl); ferr != nil {
@@ -10280,6 +10309,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						ee.Pos = act.Pos()
 					}
 					return ferr
+				}
+				if !strings.EqualFold(tbl.PartitionMethod, "hash") {
+					if err := o.constrainDetached(childTbl); err != nil {
+						return err
+					}
 				}
 				epoch := transam.NextPartitionDetachEpoch()
 				im.MarkPartitionDetachPending(childTbl.OID, epoch)
@@ -10304,20 +10338,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					werr = o.ctx.waitForRelationLockers(o.ctx.Catalog.RelFileNode(wr))
 				}
-				if werr == nil && o.ctx.TxnMgr != nil {
-					werr = o.ctx.TxnMgr.WaitForPinnedSnapshotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle)
-					// WaitForPinnedSnapshotsToCommit returns the raw context error
-					// (context.Canceled / DeadlineExceeded) on interruption, not an
-					// ExecError; map it to the matching SQLSTATE-57014 cancel/timeout
-					// message exactly as the lock-wait helpers do, so a cancel during
-					// the pinned-snapshot wait reports "canceling statement due to user
-					// request" rather than the bare "context canceled". M0118-0008
-					// (detach-partition-concurrently-4). Design 0118-0063.
-					if werr != nil {
-						if ee := lockWaitCancelError(werr); ee != nil {
-							werr = ee
-						}
-					}
+				if werr == nil {
+					werr = o.waitForPinnedSnapshots()
 				}
 				if werr != nil {
 					// Interrupted before finalize (lock/statement timeout, cancel):
@@ -10438,6 +10460,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						ee.Pos = act.Pos()
 					}
 					return werr
+				}
+				if act.DetachFinalize {
+					// The session that was interrupted may not have waited for them.
+					if err := o.waitForPinnedSnapshots(); err != nil {
+						return err
+					}
 				}
 				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
@@ -26435,6 +26463,35 @@ func isBuiltinTypeName(name string) bool {
 		return true
 	}
 	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
+}
+
+// waitForPinnedSnapshots waits for the transactions with a snapshot of their own, which
+// can still see a partition that is being detached.
+func (o *ddlOp) waitForPinnedSnapshots() error {
+	if o.ctx.TxnMgr == nil {
+		return nil
+	}
+	err := o.ctx.TxnMgr.WaitForPinnedSnapshotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle)
+	if ee := lockWaitCancelError(err); err != nil && ee != nil {
+		return ee
+	}
+	return err
+}
+
+// constrainDetached is DetachAddConstraintIfNeeded: a partition that is detached
+// concurrently gets its partition constraint as a CHECK constraint.
+func (o *ddlOp) constrainDetached(part *catalog.Table) error {
+	cond, err := partitionConstraint(o.ctx, part, true)
+	if err != nil || cond == "" || optimizer.ImpliedByConstraints(o.ctx.Catalog, part, cond) {
+		return err
+	}
+	expr, err := bindCheck(o.ctx, cond, part.Name, part.Columns)
+	if err != nil {
+		return err
+	}
+	name := o.autoCheckName(part, expr)
+	part.AddCheckFull(name, expr, o.allocConstraintOID(name), false, false, false)
+	return o.cascadeCheckToChildren(part, name, expr, false, false, false)
 }
 
 // partitionByName finds the table of ATTACH or DETACH PARTITION.

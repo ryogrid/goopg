@@ -159,6 +159,10 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
+  - [x] Compared with PostgreSQL as coordinator, 335 statements more (`fdwsharding/routing.sql`, design 16 §12): what is sent, batches, errors, moves, levels, defaults and prepared
+    statements are the same; the hash is the same for 48 combinations of types
+  - [x] `DETACH PARTITION ... CONCURRENTLY` ran inside a transaction block and beside a default partition and left no CHECK constraint; `FINALIZE` was ignored, and a plain DETACH completed
+    an interrupted one. ATTACH and CREATE TABLE ... PARTITION OF scan nothing if the constraints of the table imply the bound, as `PartConstraintImpliedByRelConstraint`
 - [x] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
@@ -715,7 +719,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-89 `now()` and `current_timestamp` change inside a transaction block (repaired in the later version)
 - [ ] P15-90 `SET TRANSACTION ISOLATION LEVEL` after `BEGIN` is ignored without an error; `BEGIN ISOLATION LEVEL …` works (repaired in the later version)
 - [ ] P15-91 A function that returns void gives NULL; in PostgreSQL the value is empty, not NULL
-- [ ] S-19 `DISTINCT`, set operations, window functions and recursive CTEs keep all rows in memory, `work_mem` does not limit them (hash aggregation: S-18)
+- [x] S-26 (done; the commits of 2026-12-26 call it S-19) `DISTINCT`, set operations, window functions and recursive CTEs kept all rows in memory, `work_mem` did not limit them (hash aggregation: S-18).
+  400000 rows at `work_mem` 1 MB: the plans of PostgreSQL, and files where it has them. The hash tables of INTERSECT, EXCEPT and of a recursive UNION stay in memory, as in PostgreSQL
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -880,6 +885,19 @@ data directories of older versions (P14-22 and the like come last).
 
 See the deviation table in the design README. Additional items found during implementation are listed here.
 
+- Small differences found with UNION ALL, WITH and outputs that nobody reads (P18-148), results the same unless said:
+  - A WITH query read by another one through `*`: outputs that are not read are still computed when it runs, so `x/0` in one is reported; a window function there stays.
+  - `DELETE ... WHERE false RETURNING 1/0` does not report the division.
+  - A condition above a UNION ALL is tested here, not sent, if a member reads a subquery (`memberTargetTypeSig`).
+  - One member of a UNION ALL left, with GROUP BY above: PostgreSQL keeps the Append.
+  - The whole row of a member of a UNION ALL is shown as `orders_1.*`, in PostgreSQL as `ROW(...)`.
+  - EXPLAIN leaves out the hidden sort column of a window function that was dropped.
+  - `ctid` without a table in a WHEN of MERGE, if both sides have one: "ambiguous" for "cannot use system column".
+  - `SELECT ... FROM (t)` is accepted.
+  - GROUPING of an outer query is refused below more than one level.
+  - GROUP BY ctid over a foreign table sorts here.
+- The CHECK constraint of a concurrent DETACH prints the constants of varchar columns and of columns with a collation of their own with a cast or parentheses more than PostgreSQL.
+- A table cannot store values of type int2vector and oidvector (XX000).
 - Server certificates that Go's `crypto/x509` rejects (for example SHA-1 signatures) fail verification although OpenSSL may accept them.
 - P6: some expressions that PostgreSQL ships are evaluated locally (same results, slower): non-decimal integer strings, multidimensional array literals, money, interval literals with fields, calls relying on default arguments, constant calls of functions not in `rexpr/foldable.tsv`. Listed in `quals_test.go`.
 - P4 (existing defect, not part of this work): PL/pgSQL statements get no fresh snapshot under READ COMMITTED, so the documented upsert retry loop never ends when another session inserts the key first. Needs its own task.

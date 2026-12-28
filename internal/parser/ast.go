@@ -4153,6 +4153,7 @@ type AlterTableAction struct {
 	// detach semantics can branch on it. The executor currently performs a
 	// synchronous detach regardless. M0118-0008.
 	DetachConcurrently bool
+	DetachFinalize     bool // DETACH PARTITION child FINALIZE
 
 	// RuleName is the target rule name for AlterTableEnableDisableRule
 	// (`{ENABLE|DISABLE} [REPLICA|ALWAYS] RULE name`). DU-002 slice 325.
