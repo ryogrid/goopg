@@ -185,7 +185,7 @@ func (o *bitmapHeapScanOp) collectLossy() error {
 		if err != nil {
 			continue
 		}
-		if !heapTupleVisible(&tuple.Header, &o.snap, ctx.Tx.XID, ctx.subxactResolver(), o.cmdID, ctx.comboStore(), ctx.MultiXact) {
+		if !transam.TupleVisibleSubxactPtr(&tuple.Header, &o.snap, ctx.Tx.XID, ctx.subxactResolver(), o.cmdID, ctx.comboStore(), ctx.MultiXact) {
 			if err := ssiRecordInvisibleTupleRead(ctx, o.rel, tuple.Header.Xmin); err != nil {
 				return err
 			}

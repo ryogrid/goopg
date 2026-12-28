@@ -1075,18 +1075,6 @@ type Context struct {
 	// needed. M0125-0054.
 	pendingDMLCTEs *cteDMLPrefixOp
 
-	// DeadlockVictim is set by the pg_class in-place lock waits
-	// (waitPgClassInplaceXID) when this statement is chosen as a deadlock
-	// victim and raises SQLSTATE 40P01. The wire dispatch layer reads it on the
-	// failure path to abort this transaction's MVCC state in place — clearing
-	// its proc-array slot and waking any WaitForXID waiter — while keeping the
-	// transaction block open, mirroring PostgreSQL's AbortTransaction releasing
-	// the XID the moment the deadlock is reported (the winner blocked on the
-	// victim's catalog-tuple xmax must unblock at the abort, not at the victim's
-	// later explicit ROLLBACK). Reset per statement. Design 0118-0115
-	// (intra-grant-inplace perm 8).
-	DeadlockVictim bool
-
 	// heldTupleLocks are the tuple locks of the statement (acquireTupleLock).
 	heldTupleLocks []heldTupleLock
 

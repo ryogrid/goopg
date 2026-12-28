@@ -804,19 +804,21 @@ A live row with the key gives 23505 at once. Under SERIALIZABLE the check for a 
 
 **Order of latches.** Index page before heap page: `Conflicts` takes the shared latch of one heap page while the leaf is latched, as `table_index_fetch_tuple_check` does. This is safe if nothing latches an index page while it holds a heap page. That was already required, since the removal of dead entries before a split reads the heap under the leaf's latch. Within the index the order is left to right and child before parent. A shared latch in step 2 is taken only to the right of a held page. Vacuum latches in the same directions.
 
-**When the check is made.** `insertCheckedEntry` checks each entry of a unique index, unless the constraint is deferrable or the check of an UPDATE has left the note that the key is as it was (`uniqueProbe.unchanged`). A note that gets lost costs a check and not a duplicate. The body of a function has its own notes, since it can store rows while the caller is between the check and the entry. The cases:
+**When the check is made.** `insertCheckedEntry` checks each entry of a unique index, unless the check of an UPDATE has left the note that the key is as it was (`uniqueProbe.unchanged`). A note that gets lost costs a check and not a duplicate. The body of a function has its own notes, since it can store rows while the caller is between the check and the entry. The cases:
 
 | Case | Entry | Check |
 |---|---|---|
-| unique, not deferrable, or deferrable and now immediate | `UniqueYes` | in the insertion |
+| unique, not deferrable | `UniqueYes` | in the insertion |
 | UPDATE that does not change the key | plain insertion, or none for a HOT update | none (`UNIQUE_CHECK_NO` with `indexUnchanged`) |
-| deferred to the end of the statement or transaction | plain insertion | queued with the key; at the end the index is searched and open transactions are waited for (`unique_key_recheck`). Both rows have their entries by then, so one of two transactions finds the other |
+| deferrable: at the end of the statement or transaction | `UniquePartial` | in the insertion; only a key that is there already, or in an open transaction, is queued. At the end the index is searched and open transactions are waited for (`unique_key_recheck`). Of two transactions the one that inserts later finds the other; if both were queued, they would wait for each other |
 | key with a NULL | plain insertion | none; NULLs are distinct |
 | NULLS NOT DISTINCT | `UniqueYes` | in the insertion: the index has entries for NULLs, and NULL is equal to NULL in the comparison (P17-204) |
 | NULLS NOT DISTINCT, index without entries for NULLs (blob format) | plain insertion under the lock of the key's counter | before, by a scan of the heap, as until now |
 | exclusion constraint | plain insertion under the lock of the key's counter | before, as until now |
 | arbiter of ON CONFLICT | `UniquePartial` | see below |
 | other unique indexes with ON CONFLICT | `UniqueYes` | before the row is written, as until now, and again in the insertion |
+
+**Rows of failed statements.** The heap row is written before the check, so the row of a failed INSERT stays until its transaction ends. PostgreSQL ends it at the error (`AbortCurrentTransaction`): the transaction, or the innermost savepoint, is marked as aborted, and nobody waits for it although the client has not sent ROLLBACK yet. goopg did that at ROLLBACK or ROLLBACK TO only. Now `abortCurrentLevel` marks the XIDs of the level at the error: those of the savepoint with `MarkSubxactAborted`, that of the transaction with `ReleaseXIDWaiters`, which keeps its slot in the proc array until the block ends but makes `IsXIDActive` false and `IsAborted` true.
 
 **ON CONFLICT.** `ExecInsert` first asks for a conflict without inserting (`ExecCheckIndexConstraints`), which can wait. Then it writes the heap row speculatively and inserts the arbiter's entry with `UniquePartial`: the entry is inserted in any case, and a conflict is only reported. With a conflict the heap row is killed (`heap_abort_speculative`) and everything starts again with the first question. The answer "conflict" of `UniquePartial` includes rows of transactions that are open, and the wait for them happens in the first question, after the own row has been killed; so two sessions with the same key do not wait for each other. With DO NOTHING without a target every index is an arbiter in PostgreSQL; goopg inserts into the others with `UniqueYes` and turns 23505 into a skipped row. The result is the same, but under SERIALIZABLE a conflict with a reader can be 40001 there.
 
@@ -838,6 +840,8 @@ Two differences from PostgreSQL stay as they were (P14-114). The killed row keep
 What remains is the allocation per row for the entry and the WAL record, and the split with its copies of all items of the page.
 
 ## 27. Rewrite rules (P16-26)
+
+Not merged: the work was stopped, and statements with rules are refused (0A000). The unfinished code is on the branch pfdw11-rw.
 
 **PostgreSQL.** `QueryRewrite` turns a statement into a list of queries. `RewriteQuery` takes the enabled rules for the event (`matchLocks`, in the order of their names), makes one query for each action (`rewriteRuleAction`) and treats each of them the same way again. An action is planned with the FROM items and conditions of the original statement added to its own: OLD is the target relation of the original, NEW.x is the expression that the original assigns to x. An unconditional INSTEAD rule replaces the original; a conditional one adds `(condition) IS NOT TRUE` to it. The original comes first for INSERT and last for UPDATE and DELETE, and each query sees what the queries before it did.
 

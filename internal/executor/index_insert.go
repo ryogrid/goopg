@@ -153,7 +153,10 @@ func insertCheckedEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	switch {
 	case idx.IsExclusion:
 		return indexInsertError(insertUniqueEntry(ctx, idx, cols, p, o.tree, key, ptr), idx, ptr)
-	case (idx.Unique || idx.Primary) && (p == nil || !p.unchanged) && !uniqueCheckDeferred(ctx, idx):
+	case (idx.Unique || idx.Primary) && (p == nil || !p.unchanged):
+		if uniqueCheckDeferred(ctx, idx) {
+			return insertPossibleDuplicate(ctx, idx, tbl, cols, row, o, key, ptr)
+		}
 		return insertUniqueKey(ctx, idx, tbl, cols, row, o, key, ptr)
 	}
 	return indexInsertError(o.tree.Insert(key, ptr), idx, ptr)
@@ -182,6 +185,28 @@ func insertUniqueKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols 
 			return err
 		}
 	}
+}
+
+// insertPossibleDuplicate is btinsert with UNIQUE_CHECK_PARTIAL, for a deferrable
+// constraint: only a key that is there already is checked again later.
+func insertPossibleDuplicate(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, o *openIndex, key []byte, ptr storage.ItemPointer) error {
+	o.check = uniqueKeyCheck{ctx: ctx, rel: ctx.Catalog.RelFileNode(tbl)}
+	conflict, err := o.tree.InsertUnique(key, ptr, &o.check, nbtree.UniquePartial)
+	if err != nil {
+		return indexInsertError(err, idx, ptr)
+	}
+	if !conflict {
+		return nil
+	}
+	if o.exprs != nil {
+		keepExprValues(ctx, row, idx, o.exprs) // the DETAIL shows them
+	}
+	probe := append([]byte(nil), key...)
+	if ctx.pgIndexKeyDesc(idx) != nil {
+		nbtree.PutPGItemPointer(probe, storage.ItemPointer{})
+	}
+	queueDeferredUniqueCheck(ctx, tbl, idx, cols, row, probe)
+	return nil
 }
 
 // uniqueKeyCheck looks at the heap rows that have a key (_bt_check_unique). After a

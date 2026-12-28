@@ -322,12 +322,6 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 	if ctx.Tx.XID != storage.InvalidTransactionID {
 		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, blockingXID) {
-			// We are the deadlock victim. Flag the statement so the wire
-			// dispatch layer aborts this transaction's XID in place on the
-			// failure path, unblocking the peer that is waiting on our
-			// catalog-tuple xmax immediately rather than at our explicit
-			// ROLLBACK. Design 0118-0115 (intra-grant-inplace perm 8).
-			ctx.DeadlockVictim = true
 			return true, nil
 		}
 		defer deregisterWFG(ctx.Tx.XID)
@@ -6075,7 +6069,7 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	if idx.IsExclusion {
 		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
 	}
-	if !now && (!idx.NullsNotDistinct || ctx.probeKeepsNulls(idx)) && !uniqueCheckDeferred(ctx, idx) {
+	if !now && (!idx.NullsNotDistinct || ctx.probeKeepsNulls(idx)) {
 		return nil // insertCheckedEntry checks
 	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))

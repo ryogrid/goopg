@@ -122,6 +122,13 @@ func (m *Manager) checkForSerializableConflictOutLocked(readerHandle TxnHandle, 
 	if !ok || reader == nil {
 		return false
 	}
+	// SubTransGetTopmostTransaction; what was rolled back is no conflict.
+	if m.IsSubxact(writerXID) {
+		if m.IsAborted(writerXID) {
+			return false
+		}
+		writerXID = m.TopLevelXid(writerXID)
+	}
 	if reader.XID == writerXID {
 		// Self-modify: the reader is observing a tuple it wrote
 		// itself. No conflict — same xact.

@@ -12575,7 +12575,6 @@ func waitPgClassRowMarkReleased(ctx *Context, holderXID storage.TransactionID, r
 	if ctx.Tx.XID != storage.InvalidTransactionID {
 		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, holderXID) {
-			ctx.DeadlockVictim = true
 			return true, nil
 		}
 		defer deregisterWFG(ctx.Tx.XID)
