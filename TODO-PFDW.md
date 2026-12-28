@@ -65,9 +65,6 @@ collation everywhere.
   ledger M0095-0004n2e2)
 - P18-257 SERIALIZABLE, a 40001 that PostgreSQL gives and goopg does not: no defect. PostgreSQL locks the whole index page for reading, so that it
   also ends transactions that do not touch each other's rows; the result of goopg is serializable [PFDW-R6, corrected by PFDW-R13]
-- [ ] P17-275 After a crash, what a subtransaction of a prepared transaction wrote is visible before COMMIT PREPARED, and is not locked; P17-276 after
-  a crash an UPDATE that waits for a prepared UPDATE that is not HOT changes nothing, without an error (the link in t_ctid is not logged);
-  P17-277 fewer transactions can be prepared than max_prepared_transactions says. postgres_fdw does not use PREPARE TRANSACTION [PFDW-R10]
 - [ ] P17-278 No record CLOG_ZEROPAGE is written when the transaction ids begin a new page of pg_xact (each 32768): PostgreSQL started on the
   directory after a crash, and probably a standby of PostgreSQL, stop with "could not access status of transaction 32768"; goopg recovers
   (reported, not run again here) [PFDW-R11]
@@ -610,11 +607,11 @@ data directories of older versions (P14-22 and the like come last).
   that the predicate implies. Now also in joins, views, pulled-up subqueries and EXISTS. The Recheck Cond named the first table of the query.
   Left: inlined CTEs (the body counts as read above the joins), a whole-row reference to a subquery. Test: script tables/partial_index_only
 - [ ] P17-185 [recorded: ledger M0149-0001h1a80] EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan counts all columns; a Result
-- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan below another node counts all columns (that of the first line: P18-207); a Result
+- [ ] P17-185 EXPLAIN differs, found with NOT IN and patterns (the plans are the same): the width of a scan below another node counts all columns (that of the first line: P18-260); a Result
   that returns nothing has rows=1 (0 in PostgreSQL); no Batches of a HashAggregate with grouping sets; `::text[]` of an InitPlan's
   varchar[] value; a CTE that only a subquery reads is missing if the condition is false; the outer condition of a lateral left join
   is a Filter of the Subquery Scan and no Join Filter; EXPLAIN ANALYZE counts one loop of the Materialize below ANY and ALL
-- [x] P18-207 (done) EXPLAIN showed the width of the column types of the whole table, not that of the target list from the statistics. A postgres_fdw
+- [x] P18-260 (done) EXPLAIN showed the width of the column types of the whole table, not that of the target list from the statistics. A postgres_fdw
   with use_remote_estimate reads it, so a goopg shard changed the plans of a PostgreSQL coordinator (TPC-H Q13 and Q14; Q14 needed six times
   the instructions). Test: script tables/explain_width. Left: UNION ALL and DML with RETURNING have the widths of the types
 - [x] P17-186 (done) Parallel grouping with `enable_sort = off` took a disabled Sort, not a Partial HashAggregate: the arms of the split did not
@@ -1059,9 +1056,9 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-273 (done; came with P14-26, 30e6c4187) A foreign key was violated without an error when another session moved the referenced row to another partition at the same time: the old row had no HEAP_KEYS_UPDATED, so that FOR KEY SHARE and the check of the key did not wait. PostgreSQL's heap_delete sets it. Test TestPort_LocksOfMovedRows (91 cases against PostgreSQL); the isolation spec partition-key-update-1, which showed it as SKIP, must pass now
 - [x] P17-281 (done; came with P17-226, de78f1f76) The loops of the logical replication apply, parallel apply and tablesync workers did not see a reload of the configuration (`debug_logical_replication_streaming`, `max_parallel_apply_workers_per_subscription`, `wal_receiver_status_interval`, `wal_writer_delay`): the settings of a session stay until AcceptReload, which only the statements of the workers called. All other processes read the server's settings directly. Tests TestWorkerSettingSeesReload, TestPort_Subscription023TwoPhaseStream
 - [x] P17-274 (done; as old as the base) The WAL record of a row that an UPDATE moved to another partition did not say so (XLH_DELETE_IS_PARTITION_MOVE): after a crash, or on a promoted standby, a statement that had waited for the prepared transaction with the move took the row for deleted instead of failing with "tuple to be locked was already moved to another partition". The bits of xmax in the records of delete, update and lock are those of PostgreSQL. Test TestPort_RowLocksOfPreparedTransactions
-- [ ] P17-275 (older, base the same; recorded only) After a crash, what a subtransaction of a PREPAREd transaction wrote counts as committed before COMMIT PREPARED: `begin; savepoint s; update t set b = 'new'; prepare transaction 'x'`, crash, and every session reads 'new' and does not wait for the row. postgres_fdw prepares no transactions on its servers
-- [ ] P17-276 (older, base the same; recorded only) After a crash, an UPDATE that waits for a PREPAREd transaction whose UPDATE of the row is not HOT leaves the row as that transaction made it, without an error (UPDATE 0): the update is logged as a delete and an insert, and the link t_ctid between them is not logged
-- [ ] P17-277 (older; recorded only) `mvcc: no free process slots to detach prepared transaction` with 77 prepared transactions, although max_prepared_transactions is 100
+- [ ] P17-275 (older, base the same; recorded only, ledger PFDW-R10) After a crash, what a subtransaction of a PREPAREd transaction wrote counts as committed before COMMIT PREPARED: `begin; savepoint s; update t set b = 'new'; prepare transaction 'x'`, crash, and every session reads 'new' and does not wait for the row. postgres_fdw prepares no transactions on its servers
+- [ ] P17-276 (older, base the same; recorded only, ledger PFDW-R10) After a crash, an UPDATE that waits for a PREPAREd transaction whose UPDATE of the row is not HOT leaves the row as that transaction made it, without an error (UPDATE 0): the update is logged as a delete and an insert, and the link t_ctid between them is not logged
+- [ ] P17-277 (older; recorded only, ledger PFDW-R10) `mvcc: no free process slots to detach prepared transaction` with 77 prepared transactions, although max_prepared_transactions is 100
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 [recorded: ledger PFDW-R3] Whole row fetched as a row (§6)
 - [ ] P18-11 [recorded: ledger PFDW-R3] Names by origin, typed constants, collations (§9)

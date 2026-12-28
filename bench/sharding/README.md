@@ -882,16 +882,16 @@ a savepoint and at `COMMIT`, with `parallel_commit` off and on.
 
 ## Results of 2026-12-28
 
-goopg 803017296 with P18-207, PostgreSQL 18.3 (built with assertions), all servers on one
+goopg 803017296 with P18-260, PostgreSQL 18.3 (built with assertions), all servers on one
 machine, `work_mem` 4MB on all of them.
 
 - `sql`: all outputs equal: 13 comparisons of queries, plans, types, writes, transactions
   and two sessions. `failures`: all 9 comparisons equal. One plan is not in the script,
   because goopg shows the sort key of a column with its own collation without `COLLATE "C"`.
 - `tpch`: the 22 queries give the rows of the single server at SF 0.1 and at SF 1, behind
-  both coordinators. This was compared before P18-207 and with goopg's default `work_mem`
+  both coordinators. This was compared before P18-260 and with goopg's default `work_mem`
   of 512MB on the goopg servers.
-- P18-207 was found here: the width in the estimates of a goopg shard was too large, and a
+- P18-260 was found here: the width in the estimates of a goopg shard was too large, and a
   PostgreSQL coordinator planned Q13 and Q14 differently because of it. Q14 needed 90 G
   instructions on all servers together, and 14.7 G since.
 
