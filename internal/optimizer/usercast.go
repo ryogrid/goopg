@@ -257,6 +257,7 @@ func castCall(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, p *parsefu
 		call.Name = p.Schema + "." + p.Name
 	}
 	call.RoutineOID, call.Cost = r.OID, routineProCost(r)
+	call.Types = ActualTypes(c, r.OID, []uint32{typeOrZero(c, x.Operand), parsefunc.Int4OID, parsefunc.BoolOID}[:len(args)])
 	noteRoutine(cat, r)
 	return inlineResolved(cat, call)
 }

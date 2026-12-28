@@ -1,0 +1,18 @@
+create type comp as (a int, b text);
+create function app(a anyarray, e anyelement) returns anyarray language plpgsql immutable as $$ begin return a || e; end $$;
+create function same(a anyelement, b anyelement) returns bool language plpgsql immutable as $$ begin raise notice '% %', pg_typeof(a), pg_typeof(array[a] || b); return (array[a] || b)[2] = a; end $$;
+create function sames(a anyelement, b anyelement) returns text language sql as $$ select pg_typeof(array[a] || b)::text || (array[a] || b)::text $$;
+create function inn(a anyarray, b anyelement) returns bool language plpgsql immutable as $$ begin return cardinality(a || b) = 2; end $$;
+create operator === (leftarg = anyelement, rightarg = anyelement, function = same, commutator = ===); create operator =+= (leftarg = anyelement, rightarg = anyelement, function = sames); create operator ||+ (leftarg = anyarray, rightarg = anyelement, function = app); create operator @@@ (leftarg = anyarray, rightarg = anyelement, function = inn);
+select 1 === 1, 'a'::text === 'b', '{"a": 1}'::jsonb === '{"a":1}', row(1,'x')::comp === row(1,'x')::comp, 1.0 === null;
+select 1 === any (array[2, 1]), '{"a": 1}'::jsonb === all (array['{"a":1}']::jsonb[]), 'a'::varchar === any (array['b', 'a']::varchar[]), 'a'::text === any ('{a,b}');
+select 1 =+= 2, '{"a": 1}'::jsonb =+= '2', row(1,'x')::comp =+= row(2,'y')::comp, 'a'::varchar =+= 'b', b'1' =+= b'0';
+create type cx as (n text, m text); create function anycast(anyarray) returns cx language plpgsql as $$ begin return row(pg_typeof($1), $1 || $1[1])::cx; end $$; create function anycast1(anyelement) returns cx language sql as $$ select row(pg_typeof(array[$1] || $1), array[$1] || $1)::cx $$;
+create cast (int[] as cx) with function anycast(anyarray); create cast (jsonb[] as cx) with function anycast(anyarray) as implicit; create cast (jsonb as cx) with function anycast1(anyelement); create cast (comp as cx) with function anycast1(anyelement); create cast (text[] as cx) with function anycast(anyarray) as assignment;
+select array[1,2]::cx, array['{"a": 1}']::jsonb[]::cx, '{"a": 1}'::jsonb::cx, cast(row(1,'x')::comp as cx), array['x']::cx;
+create table t (id int, a jsonb[] default array['1']::jsonb[] ||+ '{"a": 1}'::jsonb, c cx, n int[], check (a @@@ '{"b": 1}'::jsonb or cardinality(n ||+ 1) = 3)); insert into t (id, n, c) values (1, '{1,2}', array['x']); insert into t values (2, array['2']::jsonb[], array['3']::jsonb[], '{}'); insert into t (id, n) values (3, '{1}'); select * from t;
+create index ti on t ((n ||+ id)); set enable_seqscan = off; select id from t where n ||+ id = '{1,2,1}'; reset enable_seqscan;
+create view v as select id, a ||+ '{"c": 3}'::jsonb as a, n ||+ id as n, c from t; select * from v; prepare p (jsonb[], jsonb) as select $1 ||+ $2, $2 === $2; execute p (array['1']::jsonb[], '{"a": 1}'); prepare q as select n ||+ $1, a ||+ $2 from t; execute q (1, '{"z": 1}');
+create function dyn(anyelement) returns text language plpgsql as $$ declare a $1%type[]; r record; begin execute 'select array[$1] ||+ $1, $1 === $1' using $1 into r; for r in select array[$1] ||+ $1 as x, $1 === $1 as y loop return r; end loop; end $$;
+create function dyn2(anyelement) returns text language plpgsql as $$ declare r record; c cursor (x anyelement) for select 1; begin return 'x'; end $$;
+create function dyn3(anyelement) returns text language plpgsql as $$ declare r record; b alias for $1; begin execute 'select array[$1] ||+ $1 a, $1 === $1 b' using $1 into r; for r in select array[b] ||+ b as x, b === b as y, r.a z loop return r::text; end loop; end $$; select dyn3(1), dyn3('a'::text), dyn3('{"a": 1}'::jsonb), dyn3(row(1,'x')::comp);

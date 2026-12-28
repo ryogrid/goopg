@@ -91,5 +91,55 @@ func resolveUserAggregate(cat catalog.Catalog, fc *parser.FuncCall, args, sorted
 			return nil, result, err
 		}
 	}
-	return ua, catalog.Type{Name: c.GoopgTypeName(fn.Result)}, nil
+	return withActualTypes(c, ua, fn, types), catalog.Type{Name: c.GoopgTypeName(fn.Result)}, nil
+}
+
+// withActualTypes notes the types of a polymorphic aggregate in a call
+// (resolve_aggregate_transtype, get_aggregate_argtypes). fn and given are what Enforce
+// has left. An argument may itself be of type anyarray, as in pg_stats; then it returns ua.
+func withActualTypes(c *parsefunc.Catalog, ua *catalog.UserAggregate, fn *parsefunc.Function, given []uint32) (out *catalog.UserAggregate) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			out = ua
+		}
+	}()
+	declared := make([]uint32, len(ua.ArgTypes))
+	for i, t := range ua.ArgTypes {
+		declared[i] = c.TypeOID(catalog.Type{Name: t})
+	}
+	state, moving := c.TypeOID(catalog.Type{Name: ua.SType}), uint32(0)
+	if ua.MSType != "" {
+		moving = c.TypeOID(catalog.Type{Name: ua.MSType})
+	}
+	if !slices.ContainsFunc(append(declared, state, moving), parsefunc.IsPolymorphic) {
+		return ua
+	}
+	args := slices.Clone(fn.Declared)
+	for i, t := range args {
+		if t == parsefunc.AnyOID || parsefunc.IsPolymorphic(t) {
+			args[i] = given[i]
+		}
+	}
+	if n := len(args) - fn.NVArgs; fn.NVArgs > 0 && fn.Variadic != parsefunc.AnyOID { // they become an array
+		e := c.Type(args[n])
+		if e == nil || e.Array == 0 {
+			return ua
+		}
+		args = append(args[:n], e.Array)
+	}
+	if len(args) != len(declared) {
+		return ua
+	}
+	resolve := func(t uint32) uint32 {
+		if !parsefunc.IsPolymorphic(t) {
+			return t
+		}
+		return c.EnforceGenericTypeConsistency(slices.Clone(args), slices.Clone(declared), t)
+	}
+	cp := *ua
+	cp.Actual = &catalog.AggregateTypes{State: resolve(state), MovingState: resolve(moving), Args: args}
+	return &cp
 }

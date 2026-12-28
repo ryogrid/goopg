@@ -22409,7 +22409,24 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.
 			source, target := operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
-			if err := validateCreateCast(s, routine, im, source, target, o.ctx.CurrentDatabaseOid); err != nil {
+			checked := routine
+			// IsBinaryCoercible is true for a polymorphic parameter that takes the source.
+			if p := functionCatalog(o.ctx).Proc(funcOID); p != nil && len(p.ArgTypes) > 0 && parsefunc.IsPolymorphic(p.ArgTypes[0]) &&
+				functionCatalog(o.ctx).IsBinaryCoercible(source, p.ArgTypes[0]) {
+				taken := *routine
+				taken.ArgTypes, taken.ArgTypeOIDs = slices.Clone(routine.ArgTypes), slices.Clone(routine.ArgTypeOIDs)
+				for i := range taken.ArgTypes {
+					if i >= len(taken.ArgModes) || taken.ArgModes[i] != "o" {
+						taken.ArgTypes[i] = catalog.Type{Name: s.ArgTypes[0]}
+						if i < len(taken.ArgTypeOIDs) {
+							taken.ArgTypeOIDs[i] = source
+						}
+						break
+					}
+				}
+				checked = &taken
+			}
+			if err := validateCreateCast(s, checked, im, source, target, o.ctx.CurrentDatabaseOid); err != nil {
 				return err
 			}
 			if s.CastMethod == "b" {

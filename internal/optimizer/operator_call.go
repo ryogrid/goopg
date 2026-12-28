@@ -44,6 +44,8 @@ type OperatorCall struct {
 	Equality [2]string
 	// Coerced marks the operands that got an implicit cast.
 	Coerced [2]bool
+	// Types are those of a polymorphic function in this call.
+	Types *RoutineTypes
 }
 
 // OperatorResolution is the answer of ResolveOperator.
@@ -119,7 +121,8 @@ func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 			res, err = &OperatorResolution{Builtin: true}, &PlanError{Pos: pos, Code: "0A000", Message: "cannot resolve operator " + op.String() + ": " + u.Reason}
 		}
 	}()
-	o, err := c.ResolveOperator(op, argTyper{c}.args(args))
+	given := argTyper{c}.args(args)
+	o, err := c.ResolveOperator(op, given)
 	if err != nil || o.Builtin {
 		return &OperatorResolution{Builtin: o.Builtin}, analysisError(pos, err)
 	}
@@ -135,6 +138,14 @@ func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 	if o.Elem != 0 {
 		call.Elem = c.GoopgTypeName(o.Elem)
 	}
+	actual := make([]uint32, len(given))
+	for i, g := range given {
+		actual[i] = g.Type
+	}
+	if op.Quantifier != "" {
+		actual[1] = o.Elem
+	}
+	call.Types = ActualTypes(c, p.OID, actual)
 	res = &OperatorResolution{Call: call, Result: c.GoopgTypeName(o.RetType), Display: o.Display, BuiltinOperator: o.BuiltinName}
 	for i, t := range o.Coerce {
 		if t != 0 {
