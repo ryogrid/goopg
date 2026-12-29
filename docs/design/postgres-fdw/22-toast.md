@@ -23,6 +23,7 @@ started on the directory, or replicated from it, could not read a value out of l
 - **Deletion.** The values of a version are deleted by the command that replaces or deletes it, unless the new version has the same pointer
   (`executor/toast_delete.go`). Values that were stored for a version that is not placed (a concurrent change came first, or ON CONFLICT took the
   row back) are deleted at once by the same command.
+- **Unchanged values.** An UPDATE writes the pointer that the old version has. It is never computed from the value: the type may have changed.
 - **VACUUM.** A TOAST relation is vacuumed after its table (`PROCESS_TOAST`, `PROCESS_MAIN`) or by its name, with horizons, statistics, a free
   space map and a visibility map of its own. Autovacuum takes it as a target of its own, with the `toast.` options, else those of the table.
 - **Logical decoding** puts the chunks of a transaction together. A HOT update logs the old row only if an identity column is out of line.
@@ -39,6 +40,7 @@ started on the directory, or replicated from it, could not read a value out of l
 - `jsonb` is stored as text (P18-213), so PostgreSQL cannot read it, and its size differs.
 - TOAST relations of temporary tables are in `pg_toast`, not in `pg_toast_temp_N`.
 - `verify_heapam` does not check the values of rows whose inserter is still running.
+- The lock on the TOAST index lasts to the end of the transaction, so a reader in an open transaction holds up `REINDEX` of that index.
 
 ## 4. Tests
 

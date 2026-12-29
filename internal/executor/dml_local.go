@@ -1164,7 +1164,7 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 // so that they do not take it for a duplicate.
 func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (stored storage.ItemPointer, ok bool, err error) {
 	ctx := t.ctx
-	kept, err := keepToasted(ctx, tbl, t.cols, oldRow, newRow)
+	kept, err := keepToasted(ctx, t.rel, t.ptr, t.cols, oldRow, newRow)
 	if err != nil {
 		return stored, false, err
 	}
@@ -1209,29 +1209,49 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 	return stored, true, stampOldCtid(ctx, t.rel, t.ptr.Block, t.ptr.Offset, stored)
 }
 
-// keepToasted returns newRow with the pointers of oldRow, the version before it, for
-// the values that have not changed, so that they are not stored again.
-func keepToasted(ctx *Context, tbl *catalog.Table, cols []catalog.Column, oldRow, newRow Row) (Row, error) {
+// keepToasted returns newRow with the pointers of oldRow, the version before it at
+// tid, for the values that have not changed, so that they are not stored again. The
+// pointers are those of the stored tuple: a value of a type that has changed since
+// has another size now.
+func keepToasted(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer, cols []catalog.Column, oldRow, newRow Row) (Row, error) {
 	out := newRow
+	var ptrs []varatt.Pointer
 	for i := range min(len(oldRow), len(newRow)) {
 		old, d := &oldRow[i], &newRow[i]
 		if old.Kind == KindToastPointer || old.Kind != KindString && old.Kind != KindBytes || old.Hi>>32 == 0 ||
 			d.Kind != old.Kind || !bytes.Equal(d.BytesValue(), old.BytesValue()) {
 			continue
 		}
-		enc, err := encodeValuePGCtx(cols[i].Type, *old, ctx, 0)
-		if err != nil {
-			return nil, err
+		if ptrs == nil {
+			var err error
+			if ptrs, err = storedPointers(ctx, rel, tid, cols); err != nil {
+				return nil, err
+			}
 		}
-		size, err := storedRawSize(enc)
-		if err != nil {
-			return nil, err
+		at := slices.IndexFunc(ptrs, func(p varatt.Pointer) bool { return p.ValueID == uint32(old.Hi>>32) })
+		if at < 0 {
+			continue
 		}
 		if &out[0] == &newRow[0] {
 			out = slices.Clone(newRow)
 		}
-		ptr := varatt.NewPointer(int(size), int(old.Hi&(noteCompressed-1)), old.Hi&noteCompressed != 0, uint32(old.Hi>>32), tbl.ToastOID())
-		out[i] = NewToastPointerDatum(ptr.Append(nil))
+		out[i] = NewToastPointerDatum(ptrs[at].Append(nil))
 	}
 	return out, nil
+}
+
+// storedPointers is externalValues of the tuple at tid.
+func storedPointers(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer, cols []catalog.Column) ([]varatt.Pointer, error) {
+	buf, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: tid.Block})
+	if err != nil {
+		return nil, err
+	}
+	defer ctx.Pool.Unpin(buf)
+	buf.RLock()
+	defer buf.RUnlock()
+	tup, err := storage.PageGetHeapTupleNoCopy(buf.Page(), tid.Offset)
+	if err != nil {
+		return nil, err
+	}
+	return externalValues(ctx, cols, &tup)
 }

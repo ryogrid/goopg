@@ -226,15 +226,25 @@ func (o *ddlOp) rewriteRowValues(tbl *catalog.Table, columns []int, reader *Cont
 			return err
 		}
 		return scanForRewrite(reader, w.oldRel, oldCols, func(row Row) error {
+			var old Row
 			for _, i := range columns {
 				d, err := DetoastAttr(reader, w.oldRel, oldCols[i], row[i])
 				if err != nil {
 					return err
 				}
+				old = append(old, row[i])
 				row[i] = d
 			}
 			rows++
-			return writeHeapRow(ctx, w.newRel, newCols, row)
+			if err := writeHeapRow(ctx, w.newRel, newCols, row); err != nil {
+				return err
+			}
+			for _, d := range old {
+				if err := w.forgetToasted(d); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 	}()
 	if err != nil {

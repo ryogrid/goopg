@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -352,6 +353,19 @@ func (w *tableRewrite) copyToast() error {
 	return w.indexToast()
 }
 
+// forgetToasted deletes the value that d, a column of an old row, points to from the
+// new TOAST relation: the new row has another one.
+func (w *tableRewrite) forgetToasted(d Datum) error {
+	if d.Kind != KindToastPointer {
+		return nil
+	}
+	ptr, err := varatt.ParsePointer(d.Buf)
+	if err != nil {
+		return &ExecError{Code: "XX001", Message: err.Error()}
+	}
+	return toastDelete(w.ctx, w.newRel, ptr)
+}
+
 // indexToast builds the index of the new TOAST relation after the chunks have
 // been copied to it.
 func (w *tableRewrite) indexToast() error {
@@ -647,9 +661,13 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 				return (&ExecError{Code: "23502",
 					Message: fmt.Sprintf("column %q of relation %q contains null values", newCols[col].Name, tbl.Name)}).aboutColumn(tbl, newCols[col].Name)
 			}
+			old := row[col]
 			row[col] = val
 			rows++
-			return writeHeapRow(ctx, w.newRel, newCols, row)
+			if err := writeHeapRow(ctx, w.newRel, newCols, row); err != nil {
+				return err
+			}
+			return w.forgetToasted(old)
 		})
 	}()
 	if err != nil {
@@ -900,7 +918,7 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 			o.processed++
 			return nil
 		}
-		return deleteHeapTuple(ctx, rel, tid)
+		return deleteHeapTuple(ctx, rel, tbl.Columns, tid)
 	})
 	if err != nil {
 		return err
@@ -932,21 +950,32 @@ func rowHasNull(row Row) bool {
 	return false
 }
 
-// deleteHeapTuple deletes one live tuple of a table no one else writes to.
-func deleteHeapTuple(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer) error {
+// deleteHeapTuple deletes one live tuple of a table no one else writes to, with its
+// values out of line.
+func deleteHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tid storage.ItemPointer) error {
 	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: tid.Block})
 	if err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	defer ctx.Pool.Unpin(s)
 	s.Lock()
-	defer s.Unlock()
 	old, err := storage.PageGetHeapTuple(s.Page(), tid.Offset)
+	var external []varatt.Pointer
+	if err == nil {
+		external, err = externalValues(ctx, cols, &old)
+	}
+	if err == nil {
+		err = setTupleDeleted(ctx, s.Page(), tid.Offset, old.Header, effectiveWriterXID(ctx))
+	}
+	if err == nil {
+		err = markHeapDeleteDirtyAndClearVM(ctx, s, rel, tid.Block, tid.Offset, effectiveWriterXID(ctx), nil)
+	}
+	s.Unlock()
+	ctx.Pool.Unpin(s)
 	if err != nil {
+		if _, ok := err.(*ExecError); ok {
+			return err
+		}
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	if err := setTupleDeleted(ctx, s.Page(), tid.Offset, old.Header, effectiveWriterXID(ctx)); err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
-	}
-	return markHeapDeleteDirtyAndClearVM(ctx, s, rel, tid.Block, tid.Offset, effectiveWriterXID(ctx), nil)
+	return toastDeleteReplaced(ctx, rel, cols, external, nil)
 }

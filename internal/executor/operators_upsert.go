@@ -1445,7 +1445,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if uerr := checkUniqueIndexesForUpdate(o.ctx, tbl, cols, oldRow, updatedLeaf, false, o.plan.Pos(), false); uerr != nil {
 		return uerr
 	}
-	kept, err := keepToasted(o.ctx, tbl, cols, oldRow, updatedLeaf)
+	kept, err := keepToasted(o.ctx, rel, oldPtr, cols, oldRow, updatedLeaf)
 	if err != nil {
 		return err
 	}
