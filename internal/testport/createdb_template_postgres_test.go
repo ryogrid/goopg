@@ -38,6 +38,7 @@ func TestPort_CreateDatabaseTemplatePostgres(t *testing.T) {
 	for _, db := range []string{"postgres", "c"} {
 		must(db, "select count(*), sum(length(t)), min(left(t, 3)) from s1.a", "20|128000|0aa")
 		must(db, "select count(*), sum(length(t)) from mv", "20|128000")
+		must(db, "select md5(string_agg(substr(t, 3000, 50), '' order by x)) = (select md5(string_agg(substr(t, 3000, 50), '' order by x)) from s1.a) from mv", "t")
 		must(db, "select * from v order by id", "1|3\n2|4")
 		must(db, "select f(1), (select count(*) from p)", "2|1")
 	}

@@ -1033,8 +1033,8 @@ func TestTryHandleDatabaseDDLCreateTemplateWithMatViewCopies(t *testing.T) {
 	if !ok {
 		t.Fatal("copied database is missing materialized view \"mv\"")
 	}
-	if clone.OID == mv.OID {
-		t.Error("copied materialized view kept the template's own OID instead of getting a fresh one")
+	if clone.OID != mv.OID {
+		t.Error("the copied materialized view has another OID than the template's")
 	}
 	if !clone.IsMatView {
 		t.Error("copied relation lost IsMatView")

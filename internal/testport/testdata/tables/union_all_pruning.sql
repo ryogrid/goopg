@@ -29,5 +29,5 @@ select sum(c), count(*) from (select n.a,(select count(*) from (select a,b from 
 select sum(c) from (select n.a,(select sum(x.b) from (select a,b from h union all select a,b from r union all select a,b from r) x where x.a>n.a*15 and x.a<n.a*20) c from n) y;
 prepare d(int) as select * from (select a,b from r union all select a,b from h) x where a=$1 or a=$1+1000 order by a;
 explain (costs off) execute d(3); execute d(3);
-explain (costs off) select * from (select a,b from r union all select a,b from h) x where a=extract(day from now())::int;
+explain (costs off) select * from (select a,b from r union all select a,b from h) x where a=extract(century from now())::int;
 set client_min_messages = warning; drop schema ua cascade;

@@ -1696,6 +1696,9 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 		}
 		if info != nil && info[i].stored {
 			if d, n, ok := storedDatum(data[off:]); ok {
+				if d.Buf[0]&3 == 0 && effectiveAttStorage(c) != 'p' { // PostgreSQL stores a short length word
+					d.Buf, _ = shortVarlena(d.Buf, nil)
+				}
 				dst[i] = d
 				off += n
 				continue

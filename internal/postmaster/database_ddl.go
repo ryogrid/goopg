@@ -1510,26 +1510,12 @@ func (s *Server) copyTemplateMatViews(newOid uint32, matViews []*catalog.Table) 
 		return nil
 	}
 	for _, srcMV := range matViews {
-		cols := append([]catalog.Column(nil), srcMV.Columns...)
-		name := parser.ObjectName{Schema: srcMV.Schema, Name: srcMV.Name}
-		newTbl, err := im.CreateTable(name, cols, newOid)
-		if err != nil {
+		// As a table, it keeps its OID: the pointers to its long values have the OID
+		// of its TOAST relation.
+		if err := im.TryRegisterUserTable(cloneTemplateTable(srcMV, newOid, nil), newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning materialized view %q: %w", srcMV.Name, err)
 		}
-		// CreateTable only registers an ordinary heap table — the
-		// matview-specific state execCreateMatView stamps post-creation
-		// (mirrors its own ordering, operators_ddl.go's execCreateMatView)
-		// must be copied across explicitly, same as copyTemplateViews does
-		// for a plain view's fields. The AST is safe to share by reference:
-		// a matview's Query is only ever replaced wholesale by a later
-		// CREATE OR REPLACE, never mutated in place (same reasoning as
-		// copyTemplateViews).
-		newTbl.IsMatView = true
-		newTbl.IsPopulated = srcMV.IsPopulated
-		newTbl.View = srcMV.View
-		newTbl.ViewDef = srcMV.ViewDef
-		copyRelationOwner(im, srcMV, newTbl)
 	}
 	return nil
 }
@@ -1551,8 +1537,8 @@ func (s *Server) storeTemplateMatViews(srcOid, newOid uint32, matViews []*catalo
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning materialized view %q: %w", srcMV.Name, err)
 		}
-		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
-		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
+		oldRel := storage.RelFileNode{TblOid: srcMV.Tablespace, DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for materialized view %q: %w", srcMV.Name, err)

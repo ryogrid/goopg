@@ -30,10 +30,9 @@ import (
 // isolationSpecsThatDiffer are the upstream specs whose output differs from
 // PostgreSQL's, and why. All others must pass in TestPort_IsolationSuite.
 var isolationSpecsThatDiffer = map[string]string{
-	"delete-using-epq":           "PostgreSQL has no expected output for it",
-	"deadlock-parallel":          "pg_advisory_xact_lock_shared_int8 cannot be called as SQL's alias of the C function (P17-278)",
-	"eval-plan-qual":             "an UPDATE of a row of pg_class does not wait outside of the database postgres (P17-279); passes in TestPort_IsolationEvalPlanQual",
-	"reindex-concurrently-toast": "names of TOAST tables are not found outside of the database postgres (P17-280); passes in its own test",
+	"delete-using-epq": "PostgreSQL has no expected output for it",
+	"deadlock-parallel":"pg_advisory_xact_lock_shared_int8 cannot be called as SQL's alias of the C function (P17-278)",
+	"eval-plan-qual":   "an UPDATE of a row of pg_class does not wait outside of the database postgres (P17-279); passes in TestPort_IsolationEvalPlanQual",
 }
 
 // isolationSpecRunsAlone says that the spec waits for, or shows, the transactions of

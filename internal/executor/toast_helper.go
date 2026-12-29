@@ -24,13 +24,9 @@ const (
 type toastAttr struct {
 	stored         []byte // the value as in the row, nil for NULL
 	align          int
+	typeAlign      int // of the type, for a value with a length of 4 bytes
 	storage        byte // 0 if the value stays as it is
 	incompressible bool
-}
-
-// packable: a short length takes no padding before it.
-func (a *toastAttr) packed() bool {
-	return a.storage != 0 && a.stored[0]&1 == 1
 }
 
 // toastTuple is heap_toast_insert_or_update for a row whose tuple is longer than
@@ -44,7 +40,8 @@ func toastTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, ro
 		if d.IsNull() {
 			continue
 		}
-		a.align = physicalPGTypeAlign(c.Type)
+		a.typeAlign = physicalPGTypeAlign(c.Type)
+		a.align = a.typeAlign
 		if d.Kind == KindToastPointer {
 			a.stored, a.align, external = d.BytesValue(), 1, true
 			continue
@@ -87,7 +84,7 @@ func toastTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, ro
 	}
 	compress := func(a *toastAttr) {
 		if c := compressStored(a.stored); c != nil {
-			a.stored, a.align = c, 4
+			a.stored, a.align = c, a.typeAlign
 		} else {
 			a.incompressible = true
 		}

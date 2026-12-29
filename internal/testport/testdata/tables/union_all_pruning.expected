@@ -303,15 +303,15 @@ explain (costs off) execute d(3); execute d(3);
  1003 | 2
 (4 rows)
 
-explain (costs off) select * from (select a,b from r union all select a,b from h) x where a=extract(day from now())::int;
-                        QUERY PLAN                        
-----------------------------------------------------------
+explain (costs off) select * from (select a,b from r union all select a,b from h) x where a=extract(century from now())::int;
+                          QUERY PLAN                          
+--------------------------------------------------------------
  Append
    Subplans Removed: 2
    ->  Seq Scan on r1 r
-         Filter: (a = (EXTRACT(day FROM now()))::integer)
-   ->  Seq Scan on h0 h
-         Filter: (a = (EXTRACT(day FROM now()))::integer)
+         Filter: (a = (EXTRACT(century FROM now()))::integer)
+   ->  Seq Scan on h1 h
+         Filter: (a = (EXTRACT(century FROM now()))::integer)
 (6 rows)
 
 set client_min_messages = warning; drop schema ua cascade;

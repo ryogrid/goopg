@@ -1084,7 +1084,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P18-262 (older, base the same; recorded only; ledger PFDW-R24) After `kill -9` while a file grows, a last block that is written in part keeps the server from starting: `smgr-create replay NBlocks: ... not multiple of 8192` (internal/storage/smgr.go). PostgreSQL's mdnblocks rounds down
 - [ ] P18-263 (older, base the same; recorded only; ledger PFDW-R24) After `kill -9` during VACUUM FULL, CREATE TABLE can take the file of the unfinished rewrite with its old pages (`VACUUM n`: invalid tuple slot): the OID counter does not go past the numbers in replayed Storage CREATE records, and CREATE TABLE does not look whether the file exists
 - [ ] P18-264 (older; recorded only; ledger PFDW-R24) CREATE TABLE after a savepoint, ROLLBACK TO and COMMIT leaves the files of the table on disk
-- [ ] P17-280 (older, base the same; recorded only) In a database other than `postgres`, `pg_toast.pg_toast_N` is not found by name: REINDEX TABLE CONCURRENTLY pg_toast.x (isolation spec reindex-concurrently-toast)
+- [x] P17-280 (done with the TOAST work, design 22) In a database other than `postgres`, `pg_toast.pg_toast_N` is not found by name: REINDEX TABLE CONCURRENTLY pg_toast.x (isolation spec reindex-concurrently-toast)
 - [x] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 [recorded: ledger PFDW-R3] Whole row fetched as a row (§6)
 - [ ] P18-11 [recorded: ledger PFDW-R3] Names by origin, typed constants, collations (§9)

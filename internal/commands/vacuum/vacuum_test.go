@@ -539,16 +539,16 @@ func TestVacuumTailTruncationKeepsVMSkippedBlocks(t *testing.T) {
 	tx1.XID = xid1
 	mvccMgr.Commit(tx1)
 
-	const nBlocks = 40
+	const live, nBlocks = 39, 42 // the tail is at least 1/16 of the table (should_attempt_truncation)
 	if _, err := pool.ExtendRelationBatch(rel, nBlocks); err != nil {
 		t.Fatalf("ExtendRelationBatch: %v", err)
 	}
-	// Blocks 0..2 hold live tuples and are ALL_VISIBLE (so a non-aggressive
-	// pass skips them); the final block is left untouched — a freshly
-	// extended, never-written page, which the scan skips as `IsNew`.
-	for b := storage.BlockNumber(0); b < nBlocks-1; b++ {
-		live := storage.NewHeapTuple(xid1, storage.InvalidTransactionID, []byte("v"))
-		addTuple(t, pool, rel, b, live)
+	// Blocks 0..38 hold live tuples and are ALL_VISIBLE (so a non-aggressive
+	// pass skips them); the final blocks are left untouched — freshly
+	// extended, never-written pages, which the scan skips as `IsNew`.
+	for b := storage.BlockNumber(0); b < live; b++ {
+		tup := storage.NewHeapTuple(xid1, storage.InvalidTransactionID, []byte("v"))
+		addTuple(t, pool, rel, b, tup)
 		vm.SetAllVisible(rel, b)
 	}
 
@@ -558,12 +558,12 @@ func TestVacuumTailTruncationKeepsVMSkippedBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vacuum: %v", err)
 	}
-	if st.SkippedAllVisible != nBlocks-1 {
-		t.Fatalf("skip stats = %+v, want SkippedAllVisible=%d", st, nBlocks-1)
+	if st.SkippedAllVisible != live {
+		t.Fatalf("skip stats = %+v, want SkippedAllVisible=%d", st, live)
 	}
-	// Only the trailing empty block may go.
-	if n, _ := pool.NBlocks(rel); n != nBlocks-1 {
-		t.Fatalf("post-truncate nblocks=%d want %d — live all-visible blocks were truncated away", n, nBlocks-1)
+	// Only the trailing empty blocks may go.
+	if n, _ := pool.NBlocks(rel); n != live {
+		t.Fatalf("post-truncate nblocks=%d want %d — live all-visible blocks were truncated away", n, live)
 	}
 }
 
