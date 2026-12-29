@@ -35,7 +35,23 @@ func TestPort_TableScripts(t *testing.T) { runOracleScripts(t, "tables") }
 // functions, domains and the output of values.
 func TestPort_TypeScripts(t *testing.T) { runOracleScripts(t, "types") }
 
-func runOracleScripts(t *testing.T, dir string) {
+// TestPort_ForeignPartitionScripts does the same for testdata/foreign_partitions:
+// DDL of partitioned tables with postgres_fdw partitions. The server restarts after
+// each group of DDL.
+func TestPort_ForeignPartitionScripts(t *testing.T) {
+	if restartMode(t) == "" {
+		t.Setenv("GOOPG_SCRIPT_RESTART", "fast")
+	}
+	runOracleScripts(t, "foreign_partitions")
+}
+
+// TestPort_DecodingScripts does the same for testdata/decoding: test_decoding with
+// values out of line.
+func TestPort_DecodingScripts(t *testing.T) {
+	runOracleScripts(t, "decoding", "wal_level = logical")
+}
+
+func runOracleScripts(t *testing.T, dir string, conf ...string) {
 	if testing.Short() {
 		t.Skip("skipping cluster test in short mode")
 	}
@@ -53,11 +69,25 @@ func runOracleScripts(t *testing.T, dir string) {
 				t.Fatal(err)
 			}
 			n := tapnode.NewGoopg(t, repo, "main")
+			for _, c := range conf {
+				n.AppendConf(c)
+			}
 			n.Start()
 			cmd := n.PSQLCommandsCmd(n.ConnStr())
-			cmd.Args = append(cmd.Args, "-a", "-f", script)
-			out, _ := cmd.CombinedOutput()
-			got := psqlNoise.ReplaceAllString(string(out), "")
+			cmd.Args = append(cmd.Args, "-a")
+			var out string
+			if restartMode(t) != "" {
+				text, err := os.ReadFile(script)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = withRestarts(t, n, cmd, string(text), true)
+			} else {
+				cmd.Args = append(cmd.Args, "-f", script)
+				printed, _ := cmd.CombinedOutput()
+				out = string(printed)
+			}
+			got := psqlNoise.ReplaceAllString(out, "")
 			if got != string(want) {
 				t.Errorf("output differs from PostgreSQL's:\n%s", scriptDiff(t, string(want), got))
 			}

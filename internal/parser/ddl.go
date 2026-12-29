@@ -4978,8 +4978,7 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 		if err != nil {
 			return ColumnType{}, err
 		}
-		ct.Schema = ct.Name
-		ct.Name = identText(second)
+		ct.Schema, ct.Name = sqlkeywords.QualifyTypeName(ct.Name, identText(second))
 	} else {
 		ct.Name = p.parseMultiWordTypeName(ct.Name)
 	}
@@ -9095,11 +9094,10 @@ func (p *parser) parseAlterTableAction() (AlterTableAction, error) {
 		}
 		// The optional CONCURRENTLY / FINALIZE trailer (PG14+) follows the
 		// child name, not precedes it. CONCURRENTLY is recorded for the
-		// (deferred) two-phase detach; FINALIZE is accepted and ignored. The
-		// executor performs a synchronous detach in either case for now.
+		// two-phase detach, FINALIZE for the completion of one that was interrupted.
 		concurrently := p.acceptIdentKeyword("concurrently")
-		p.acceptIdentKeyword("finalize")
-		return AlterTableAction{pos: p.cur().Pos, Kind: AlterTableDetachPartition, DetachPartitionChild: childName, DetachConcurrently: concurrently}, nil
+		finalize := !concurrently && p.acceptIdentKeyword("finalize")
+		return AlterTableAction{pos: p.cur().Pos, Kind: AlterTableDetachPartition, DetachPartitionChild: childName, DetachConcurrently: concurrently, DetachFinalize: finalize}, nil
 	}
 	// INHERIT parent_table (M0097-0048)
 	if p.acceptIdentKeyword("inherit") {
@@ -9797,7 +9795,7 @@ func (p *parser) parseCreateType(pos int) (Stmt, error) {
 					if err != nil {
 						return nil, err
 					}
-					stmt.RangeMultirangeName = mrName.Name
+					stmt.RangeMultirangeSchema, stmt.RangeMultirangeName = mrName.Schema, mrName.Name
 				case "subtype_opclass":
 					ocName, err := p.parseObjectName()
 					if err != nil {
@@ -10023,7 +10021,7 @@ func (p *parser) parseAlterType(pos int) (Stmt, error) {
 		if p.cur().Kind != TokenStringLit {
 			return nil, p.errAtCur("expected string literal for new enum value")
 		}
-		stmt.AddValue = p.cur().Value
+		stmt.AddsValue, stmt.AddValue = true, p.cur().Value
 		p.advance()
 		// Optional BEFORE 'ref' or AFTER 'ref'.
 		switch {
@@ -10071,7 +10069,7 @@ func (p *parser) parseAlterType(pos int) (Stmt, error) {
 			if p.cur().Kind != TokenStringLit {
 				return nil, p.errAtCur("expected string literal for old enum value")
 			}
-			stmt.RenameOldValue = p.cur().Value
+			stmt.RenamesValue, stmt.RenameOldValue = true, p.cur().Value
 			p.advance()
 			if _, err := p.expectKeyword(KwTo); err != nil {
 				return nil, err

@@ -55,7 +55,9 @@ type BeginStmt struct {
 	// transaction it requests the GetSafeSnapshot deferral (predicate.c): the
 	// transaction waits for a safe snapshot instead of risking a 40001 abort.
 	// M0118-0001 (read-only-anomaly-3).
-	Deferrable bool
+	Deferrable    bool
+	NotDeferrable bool // NOT DEFERRABLE, against default_transaction_deferrable
+	Start         bool // START TRANSACTION, which has a command tag of its own
 }
 
 func (s *BeginStmt) Pos() int  { return s.pos }
@@ -66,6 +68,9 @@ type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
 	Local          bool
+	// Session is SET SESSION CHARACTERISTICS AS TRANSACTION, which sets the
+	// defaults of the transactions to come.
+	Session bool
 	// ReadOnly / ReadWrite: READ ONLY or READ WRITE was given (the later one
 	// wins); neither when the statement names no access mode. M0149-0009a.
 	ReadOnly  bool
@@ -395,6 +400,10 @@ const (
 	TriggerInsteadOf
 )
 
+// TriggerTransition is an entry of REFERENCING; Side is "old" or "new", or "row" for
+// the OLD ROW and NEW ROW that are refused.
+type TriggerTransition struct{ Side, Name string }
+
 // CreateTriggerStmt — `CREATE [CONSTRAINT] TRIGGER name
 //
 //	BEFORE|AFTER|INSTEAD OF {INSERT|UPDATE|DELETE[, ...]}
@@ -425,11 +434,12 @@ type CreateTriggerStmt struct {
 	// (an AFTER trigger's statement-level row sets). Empty when absent. PG stores
 	// these in pg_trigger.tgoldtable / tgnewtable and pg_get_triggerdef emits
 	// `REFERENCING OLD TABLE AS … NEW TABLE AS …` between the ON-table name and
-	// FOR EACH ROW. goopg records them for dump fidelity only (the transition
-	// tables are not materialised for trigger execution). DU-002 slice 328.
+	// FOR EACH ROW. DU-002 slice 328.
 	OldTransitionTable string
 	NewTransitionTable string
-	ForEachRow         bool // true = ROW, false = STATEMENT
+	// Transitions is the whole REFERENCING clause, for the checks of the executor.
+	Transitions []TriggerTransition
+	ForEachRow  bool // true = ROW, false = STATEMENT
 	// WhenExpr is the parsed `WHEN (condition)` qualification — a boolean
 	// expression evaluated before the trigger fires, typically comparing
 	// OLD.<col>/NEW.<col> values. nil when absent. PG stores it as a serialized
@@ -701,7 +711,7 @@ func (s *AlterSystemStmt) stmtNode() {}
 type SetConstraintsStmt struct {
 	pos      int
 	All      bool
-	Names    []string
+	Names    []ObjectName
 	Deferred bool
 }
 
@@ -807,6 +817,10 @@ type RangeVar struct {
 	// query in it. The planner sets it.
 	ViewBody *SelectStmt `dump:"omitempty"`
 
+	// BelowJoin says that the statement has the item below a JOIN that the planner took
+	// away (see JoinExpr.Written).
+	BelowJoin bool `dump:"omitempty"`
+
 	groupedJoin bool `dump:"omitempty"`
 }
 
@@ -893,6 +907,19 @@ type ColumnDefinition struct {
 }
 
 func (d ColumnDefinition) Pos() int          { return d.pos }
+// CollationPos is the position of COLLATE.
+func (d ColumnDef) CollationPos() int { return d.collatePos }
+
+// CollationRef is the name after COLLATE as it was written, at the position of COLLATE.
+func (d ColumnDef) CollationRef() ObjectName {
+	return ObjectName{pos: d.collatePos, Schema: d.CollationSchema, Name: d.Collation}
+}
+
+func (d *ColumnDef) setCollation(q qname) {
+	n := objectNameFromQn(q)
+	d.Collation, d.CollationSchema, d.collatePos = n.Name, n.Schema, n.pos
+}
+
 func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
@@ -935,6 +962,11 @@ type JoinExpr struct {
 }
 
 func (j JoinExpr) Pos() int { return j.pos }
+
+// Written says that the statement has the JOIN: the planner makes some out of commas.
+// An unqualified name does not mean a system column of a relation below a JOIN, whose
+// namespace entry has none (transformFromClauseItem).
+func (j JoinExpr) Written() bool { return j.pos > 0 }
 
 // Reduce gives the join another type because conditions above it make the two
 // equal. The columns that USING merges stay those of WrittenType.
@@ -1139,7 +1171,7 @@ type SelectStmt struct {
 	With     *WithClause
 	Distinct bool
 	// DistinctOn holds the expression list from DISTINCT ON (expr [, ...]).
-	// When non-nil, s.Distinct is also true. The planner resolves these
+	// When non-nil, s.Distinct is false. The planner resolves these
 	// expressions to surface unknown-column errors. M0097-regress.
 	DistinctOn []Expr
 	Targets    []ResTarget
@@ -1513,6 +1545,7 @@ const (
 
 type ColumnDef struct {
 	pos     int
+	collatePos int `dump:"-"`
 	Name    string
 	Type    ColumnType
 	NotNull bool
@@ -1677,9 +1710,9 @@ type ColumnDef struct {
 	// (last-component, unquoted) collation name — e.g. "C", "POSIX", "ucs_basic".
 	// Threaded onto catalog.Column.Collation so the synthesized pg_attribute
 	// row reports the chosen attcollation and pg_dump re-emits the COLLATE
-	// clause. goopg does not actually collate; this is recorded purely for
-	// pg_dump round-trip fidelity. DU-002 slice 188.
-	Collation string
+	// clause. DU-002 slice 188.
+	Collation       string
+	CollationSchema string `dump:"omitempty"`
 	// FDWOptions holds the raw `name value` pairs from a per-column
 	// `OPTIONS ( name 'value', … )` clause on a CREATE FOREIGN TABLE column
 	// (`c1 int OPTIONS (column_name 'col1')`). Threaded onto
@@ -1972,13 +2005,15 @@ type PartitionByClause struct {
 	KeyExprs   []Expr   // expression-based partition keys; nil for plain column keys (M0097-0023)
 	OpClasses  []string // operator class per key col (empty string = default); M0097-0027
 	Collations []string // per-key collation name ("" = default, i.e. not shown); M0097-0023
+	// CollationSchemas has the schemas of the names that were written with one.
+	CollationSchemas []string `dump:"omitempty"`
 }
 
 // PartitionOfClause describes a PARTITION OF parent FOR VALUES … clause.
 // Only one of InValues, FromValues+ToValues, or Modulus+Remainder is populated.
 // M0096-0007; HASH bounds added M0097-0015.
 type PartitionOfClause struct {
-	pos    int // of a HASH bound
+	pos    int // of IN, FROM or WITH
 	Parent ObjectName
 	// LIST partitioning: FOR VALUES IN (v1, v2, …)
 	InValues []Expr
@@ -1996,7 +2031,7 @@ type PartitionOfClause struct {
 	ColumnOptions []ColumnDef
 }
 
-// Pos is the position of a HASH bound.
+// Pos is the position of the bound after FOR VALUES.
 func (c *PartitionOfClause) Pos() int { return c.pos }
 
 // PartitionCheckConstraint is one CHECK constraint. M0097-0023.
@@ -2123,7 +2158,8 @@ type IndexColOrder struct {
 	// the column uses its type's default collation. Mirrors pg_index.indcollation
 	// so pg_get_indexdef can re-emit a non-default COLLATE clause after the
 	// column and before the opclass (ruleutils.c, generate_collation_name).
-	Collation string
+	Collation       string
+	CollationSchema string `dump:"omitempty"`
 }
 
 func (s *CreateIndexStmt) Pos() int  { return s.pos }
@@ -4140,6 +4176,7 @@ type AlterTableAction struct {
 	// detach semantics can branch on it. The executor currently performs a
 	// synchronous detach regardless. M0118-0008.
 	DetachConcurrently bool
+	DetachFinalize     bool // DETACH PARTITION child FINALIZE
 
 	// RuleName is the target rule name for AlterTableEnableDisableRule
 	// (`{ENABLE|DISABLE} [REPLICA|ALWAYS] RULE name`). DU-002 slice 325.
@@ -4431,7 +4468,8 @@ type FunctionConfigOp struct {
 	Value    string // comma-joined flattened value(s), SET only
 	// Args is the typed SET value list; the executor flattens it with the
 	// variable's flags (ExtractSetVariableArgs) before storing proconfig.
-	Args []misc.SetArg
+	Args        []misc.SetArg
+	FromCurrent bool // SET name FROM CURRENT: the executor puts in the value
 }
 
 // AlterFunctionStmt — `ALTER FUNCTION name([argtypes]) attribute ...`
@@ -4544,9 +4582,10 @@ func (s *DropProcedureStmt) stmtNode() {}
 // TypeField describes one field in a composite type definition.
 // M0097-composite.
 type TypeField struct {
-	Name      string // lower-case field name
-	ColType   string // column type string (e.g. "bigint", "text")
-	Collation string // per-field COLLATE name (e.g. "C"); empty = type default
+	Name            string // lower-case field name
+	ColType         string // column type string (e.g. "bigint", "text")
+	Collation       string // per-field COLLATE name (e.g. "C"); empty = type default
+	CollationSchema string `dump:"omitempty"`
 }
 
 // CreateTypeStmt — CREATE TYPE name AS ENUM (val1, val2, …) or
@@ -4567,20 +4606,20 @@ type CreateTypeStmt struct {
 	// RangeSubtype is the space-joined subtype type-name tokens as written
 	// (e.g. "int4", "timestamp with time zone").
 	RangeSubtype string
-	// RangeMultirangeName is the explicit `multirange_type_name` value's bare
-	// name (schema qualification is dropped; goopg assumes public like its
-	// other user-type registries). Empty means auto-derive from Name, mirroring
+	// RangeMultirangeSchema and RangeMultirangeName are the explicit
+	// `multirange_type_name`. Empty means auto-derive from Name, mirroring
 	// PostgreSQL's makeMultirangeTypeName ("range"->"multirange", else append
 	// "_multirange").
-	RangeMultirangeName string
+	RangeMultirangeSchema, RangeMultirangeName string
 	// RangeOpclassName is the explicit `subtype_opclass` value's bare name
-	// (schema qualification dropped, same rationale as RangeMultirangeName).
+	// (schema qualification dropped).
 	// Empty means "resolve the subtype's default btree opclass".
 	RangeOpclassName string
 	// RangeCollationName is the explicit `collation` value's bare name (schema
 	// qualification dropped). Empty means "use the subtype's own default
 	// collation" (or InvalidOid for a non-collatable subtype).
-	RangeCollationName string
+	RangeCollationName   string
+	RangeCollationSchema string `dump:"omitempty"`
 	RangeSubtypeDiff   ObjectName
 	RangeCanonical     ObjectName
 	RangeUnknownOption string // the first that CREATE TYPE does not have
@@ -4616,11 +4655,13 @@ type AlterTypeStmt struct {
 	pos            int
 	Name           string
 	Schema         string
+	AddsValue      bool   // ADD VALUE; the label can be empty
 	AddValue       string
 	IfNotExists    bool
 	Before         string // reference value for BEFORE positioning
 	After          string // reference value for AFTER positioning
-	RenameOldValue string // RENAME VALUE: existing label (empty when ADD VALUE)
+	RenamesValue   bool
+	RenameOldValue string // RENAME VALUE: existing label
 	RenameNewValue string // RENAME VALUE: replacement label
 	RenameTo       string // RENAME TO: new type name (M0097-enum-rename)
 	// NewOwner holds the target role name for ALTER TYPE ... OWNER TO role
@@ -4637,6 +4678,7 @@ type AlterTypeStmt struct {
 	// RENAME ATTRIBUTE old TO new — renames a composite type field. DU-002 slice 254.
 	RenameAttrOld string // existing attribute name (empty when not RENAME ATTRIBUTE)
 	RenameAttrNew string // replacement attribute name
+	RenameAttrCascade bool `dump:"omitempty"` // rename the columns of typed tables, too
 	// DROP ATTRIBUTE [IF EXISTS] attname — removes a composite type field. DU-002 slice 255.
 	DropAttrName     string // attribute to drop (empty when not DROP ATTRIBUTE)
 	DropAttrIfExists bool   // DROP ATTRIBUTE IF EXISTS — missing attr → NOTICE, not error
@@ -4667,16 +4709,24 @@ type AlterTypeStmt struct {
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.
 // DU-002 slice 260 (multi-subcommand ALTER TYPE).
 type AlterTypeAttrCmd struct {
-	typePos   int
-	Kind      string // "add" | "drop" | "alter"
-	Name      string // target attribute name (lowercased)
-	Type      string // ADD/ALTER: the (space-joined) new type string
-	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
-	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
+	typePos         int
+	Kind            string // "add" | "drop" | "alter"
+	Name            string // target attribute name (lowercased)
+	Type            string // ADD/ALTER: the (space-joined) new type string
+	Collation       string // ADD/ALTER: optional COLLATE name (empty when none)
+	CollationSchema string `dump:"omitempty"`
+	collatePos      int
+	IfExists        bool // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
+	Cascade         bool `dump:"omitempty"` // to the typed tables
 }
 
 // TypePos is the position of the type.
 func (c AlterTypeAttrCmd) TypePos() int { return c.typePos }
+
+// CollationRef is the name after COLLATE as it was written, at the position of COLLATE.
+func (c AlterTypeAttrCmd) CollationRef() ObjectName {
+	return ObjectName{pos: c.collatePos, Schema: c.CollationSchema, Name: c.Collation}
+}
 
 func (s *AlterTypeStmt) Pos() int  { return s.pos }
 func (s *AlterTypeStmt) stmtNode() {}
@@ -4711,22 +4761,26 @@ type CreateDomainStmt struct {
 	// NotNullName is the explicit `CONSTRAINT name NOT NULL` name ("" for a
 	// bare NOT NULL: the executor generates `<domain>_not_null`). M0110-0001e.
 	NotNullName string
-	// NullClauseError is DefineDomain's conflicting / redundant NULL-ness
+	// ClauseErr is DefineDomain's second DEFAULT or conflicting / redundant NULL-ness
 	// clause error, raised by the executor (nil when the clauses agree).
-	NullClauseError *DomainNullError
+	ClauseErr *DomainClauseError
 	// Collation is the COLLATE clause (nil when absent: the domain takes the
 	// base type's collation). M0110-0001e1.
 	Collation *ObjectName
 
-	typePos int // byte offset of the base type name (DefineDomain's errposition)
+	typePos   int // byte offset of the base type name (DefineDomain's errposition)
+	notNullAt int
 }
+
+// NotNullAt is the number of Checks written before NOT NULL.
+func (s *CreateDomainStmt) NotNullAt() int { return s.notNullAt }
 
 // TypePos is the base type name's byte offset. M0110-0001e1.
 func (s *CreateDomainStmt) TypePos() int { return s.typePos }
 
-// DomainNullError is a CREATE DOMAIN NULL / NOT NULL clause conflict:
+// DomainClauseError is a CREATE DOMAIN DEFAULT / NULL / NOT NULL clause conflict:
 // SQLSTATE, message and the offending clause's byte offset. M0110-0001e.
-type DomainNullError struct {
+type DomainClauseError struct {
 	Code    string
 	Message string
 	Pos     int

@@ -234,7 +234,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	// shape of local_filters.go:conjunctIsLocalEligible. Fail-closed by
 	// construction: an unenumerated type aborts the walk (OnUnknown) and the
 	// rel is read as parallel-unsafe.
-	"considerparallel.go:isParallelSafeExpr": nonRecursiveClassifier,
+	"considerparallel.go:parallelSafeExpr": nonRecursiveClassifier,
 	"createplanjoin.go:translateToLayout": nonRecursiveClassifier,
 	// Added by the M0125-0035 CTE-body arm. Both are built on the
 	// exprwalk primitives — walkExprRefs carries the recursion and
@@ -354,6 +354,9 @@ var exprSwitchInventory = map[string]walkerRole{
 	// Added by M0119-0006. See failClosedTypeResolver's comment: an
 	// unenumerated Expr type makes ExprResultType decline, never guess.
 	"expr_result_type.go:ExprResultType": failClosedTypeResolver,
+	// The other types descend by exprChildSlots, and an unknown one has no known collation.
+	"outercollation.go:defaultCollationExpr": failClosedTypeResolver,
+	"inputcollation.go:treeCollation":        failClosedTypeResolver,
 
 	"planner.go:exprSideUnder":                   nonRecursiveClassifier,
 	"planner.go:exprType":                        walkerPending, // 22 of 32 arms
@@ -392,7 +395,10 @@ var exprSwitchInventory = map[string]walkerRole{
 	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
 	"agglevel.go:(aggregateSurface).rowIsDependent": nonRecursiveClassifier, // the walk is walkExprRefs
 	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,
-	"patternsel.go:patternConstString":          nonRecursiveClassifier,
+	"likeprefix.go:patternQuals":                nonRecursiveClassifier,
+	"patternsel.go:PatternConst":                nonRecursiveClassifier,
+	// AND, OR and NOT are what clause_selectivity descends into.
+	"patternsel.go:checkRegexes": boundedQualSpine,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms
 	"selectivity.go:clauseSelectivity":           walkerPending, // 4 of 32 arms
 	"selectivity.go:clauseSelectivityWithSource": walkerPending, // 4 of 32 arms

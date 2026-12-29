@@ -67,6 +67,9 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 	if row, err := castRecord(cat, x); err != nil || row != Expr(x) {
 		return row, err
 	}
+	if sameTypeCast(cat, x) {
+		return operand, nil
+	}
 	c := userCasts(cat)
 	if c == nil {
 		if cat == nil {
@@ -78,6 +81,24 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 		c = parsefunc.NewCatalog(cat)
 	}
 	return ApplyCast(cat, c, x, parsefunc.CoerceExplicit)
+}
+
+// sameTypeCast reports a cast to the type that the operand has: coerce_type returns
+// the operand, so that an index on it can be used. A cast that takes a type
+// modifier away is a RelabelType.
+func sameTypeCast(cat catalog.Catalog, x *CastExpr) bool {
+	if cat == nil || x.Typmod != encodeTypmod(x.TargetType, exprType(x.Operand).Args) {
+		return false
+	}
+	_, column := x.Operand.(*ColumnRef)
+	_, outer := x.Operand.(*OuterColumnRef)
+	_, call := x.Operand.(*FuncCall)
+	if _, op := x.Operand.(*BinaryOp); !column && !outer && !call && !op {
+		return false
+	}
+	c := parsefunc.NewCatalog(cat)
+	from := certainType(c, x.Operand)
+	return from != 0 && from != parsefunc.UnknownOID && from == c.TypeOID(catalog.Type{Name: x.TargetType})
 }
 
 // builtinCastError is the error of transformTypeCast if no cast between the two built-in
@@ -236,6 +257,7 @@ func castCall(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, p *parsefu
 		call.Name = p.Schema + "." + p.Name
 	}
 	call.RoutineOID, call.Cost = r.OID, routineProCost(r)
+	call.Types = ActualTypes(c, r.OID, []uint32{typeOrZero(c, x.Operand), parsefunc.Int4OID, parsefunc.BoolOID}[:len(args)])
 	noteRoutine(cat, r)
 	return inlineResolved(cat, call)
 }
@@ -460,6 +482,9 @@ func castNode(cat catalog.Catalog, e Expr) (Expr, error) {
 		case "array_construct":
 			what = "ARRAY"
 		case "nullif":
+			if e, err := userNullIf(cat, x); e != nil || err != nil {
+				return e, err
+			}
 			in, ok, err := castOperands(cat, x.pos, "=", x.Args...)
 			if !ok || err != nil {
 				return e, err
@@ -476,6 +501,9 @@ func castNode(cat catalog.Catalog, e Expr) (Expr, error) {
 	case *CaseExpr:
 		return castCase(cat, x)
 	case *IsDistinctFromExpr:
+		if e, err := userDistinct(cat, x); e != nil || err != nil {
+			return e, err
+		}
 		in, ok, err := castOperands(cat, x.pos, "=", x.Left, x.Right)
 		if !ok || err != nil {
 			return e, err
@@ -570,11 +598,15 @@ func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, arg
 }
 
 // castToCommon is select_common_type and coerce_to_common_type. It returns nil if no
-// user cast is concerned.
+// user cast is concerned and selectCommonType knows the types.
 func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error) {
 	c := implicitUserCasts(cat, es...)
-	if c == nil {
-		return nil, nil
+	builtin := c == nil
+	if builtin {
+		if cat == nil || allModelled(es) {
+			return nil, nil
+		}
+		c = parsefunc.NewCatalog(cat)
 	}
 	types := make([]uint32, len(es))
 	same := true
@@ -601,6 +633,12 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 	user := false
 	for i, e := range es {
 		if !c.CanCoerceType(types[i:i+1], []uint32{common}, parsefunc.CoerceImplicit) {
+			if context == "CASE" {
+				context = "CASE/WHEN"
+				if i == 0 {
+					context = "CASE/ELSE"
+				}
+			}
 			return nil, &PlanError{Pos: exprStartPos(e), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
 				context, c.FormatTypeBE(types[i]), c.FormatTypeBE(common))}
 		}
@@ -609,8 +647,11 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 			return nil, err
 		}
 		user = user || castsByUser(cat, out[i], e)
+		if builtin && out[i] == e && types[i] != common && c.GetElementType(common) == 0 && !isOpenParam(e) {
+			out[i] = &CastExpr{pos: e.Pos(), Operand: e, TargetType: c.GoopgTypeName(common), SourceType: exprType(e).Name}
+		}
 	}
-	if !user {
+	if !user && !builtin {
 		return nil, nil
 	}
 	return out, nil
@@ -620,9 +661,16 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	if x.PlaceHolder {
 		return x, nil
 	}
+	if c, err := userCase(cat, x); err != nil {
+		return nil, err
+	} else if c != nil {
+		x = c
+	}
 	results := make([]Expr, 0, len(x.Whens)+1) // ELSE comes first in transformCaseExpr
 	if x.Else != nil {
 		results = append(results, x.Else)
+	} else {
+		results = append(results, &NullConst{pos: x.pos, Type: unknownType()})
 	}
 	for _, w := range x.Whens {
 		results = append(results, w.Then)
@@ -636,13 +684,13 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 	changed := common != nil
 	if changed {
 		if x.Else != nil {
-			c.Else, common = common[0], common[1:]
+			c.Else = common[0]
 		}
 		for i := range c.Whens {
-			c.Whens[i].Then = common[i]
+			c.Whens[i].Then = common[i+1]
 		}
 	}
-	if x.Operand != nil {
+	if x.Operand != nil && !x.Tests {
 		// Every WHEN has its own operator, so the operand can have to be converted to
 		// several types.
 		operands, whens := make([]Expr, len(x.Whens)), make([]Expr, len(x.Whens))
@@ -664,10 +712,21 @@ func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
 				c.Whens[i].When = whens[i]
 			}
 		case cast:
-			if exprListHasVolatileBuiltin([]Expr{x.Operand}, cat) {
-				return nil, &PlanError{Pos: x.pos, Code: "0A000", Message: "CASE with a volatile operand that needs a user-defined cast is not supported"}
+			// The operand is evaluated once, and each WHEN converts its value.
+			value := caseOperand(cat, x.Operand, false)
+			if _, constant := isConstForm(x.Operand); constant || value == nil {
+				c.Operand = nil
+			} else {
+				c.Tests = true
+				for i, w := range x.Whens {
+					in, _, err := castOperands(cat, w.When.Pos(), "=", value, w.When)
+					if err != nil {
+						return nil, err
+					}
+					operands[i], whens[i] = in[0], in[1]
+				}
 			}
-			c.Operand, changed = nil, true
+			changed = true
 			for i := range c.Whens {
 				c.Whens[i].When = &BinaryOp{pos: whens[i].Pos(), Op: parser.OpEq, Left: operands[i], Right: whens[i]}
 			}
@@ -763,10 +822,8 @@ func castIn(cat catalog.Catalog, x *InExpr) (Expr, error) {
 		y.Operand, y.List = in[0], in[1:]
 		return &y, nil
 	}
-	// Each item is compared by an operator of its own.
-	if exprListHasVolatileBuiltin(all[:1], cat) {
-		return nil, &PlanError{Pos: x.pos, Code: "0A000", Message: "IN with a volatile operand that needs a user-defined cast is not supported"}
-	}
+	// Each item is compared by an operator of its own, and has the operand for itself,
+	// like in transformAExprIn.
 	join := parser.OpOr
 	if x.Negated != x.AllOp {
 		join = parser.OpAnd
@@ -857,12 +914,12 @@ func columnRefs(s Schema) []Expr {
 
 // castValuesColumn is coerceValuesColumn for a column that a user's cast concerns.
 func castValuesColumn(cat catalog.Catalog, rows [][]Expr, col int) error {
-	if userCasts(cat) == nil {
-		return nil
-	}
 	cells := make([]Expr, len(rows))
 	for r := range rows {
 		cells[r] = rows[r][col]
+	}
+	if userCasts(cat) == nil && allModelled(cells) {
+		return nil
 	}
 	in, err := castToCommon(cat, "VALUES", cells)
 	for r := range in {
@@ -937,7 +994,7 @@ func ApplyUserCasts(cat catalog.Catalog, e Expr) (Expr, error) {
 func castOperator(cat catalog.Catalog, pos int, code parser.OpCode, args []Expr, e Expr) (Expr, error) {
 	switch code {
 	case parser.OpAnd, parser.OpOr, parser.OpNot:
-		out, changed, err := resolveOverloadedOperator(cat, pos, code, args...)
+		out, changed, err := resolveOverloadedOperator(cat, operands{}, pos, code, args...)
 		if changed || err != nil {
 			return out, err
 		}

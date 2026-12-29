@@ -155,7 +155,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 				drop: func() error { return dropTableCheck(d.ctx, tbl, c.OID) }})
 		}
 	}
-	for _, idx := range d.im.IndexesOnTable(tbl, d.dbOid) {
+	for _, idx := range d.im.IndexesToRead(tbl, d.dbOid) {
 		used := uses(&idx.Predicate) || uses(idx.PredicateString) || uses(idx.StoredExprs) || uses(idx.StoredPredicate)
 		for _, e := range idx.ColExprs {
 			used = used || e != nil && uses(e)
@@ -190,7 +190,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 	if slices.ContainsFunc(tbl.PartitionKeyExprs, func(e parser.Expr) bool { return uses(&e) }) {
 		out = append(out, d.dropTableObject(o, tbl))
 	}
-	for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
+	for _, st := range d.im.StatisticsObjectsForTable(tbl.OID, d.dbOid) {
 		if uses(st.StoredExprs) || slices.ContainsFunc(st.Exprs, func(e string) bool { return uses(e) }) {
 			out = append(out, &dropObject{class: pgStatisticExtRelOID, oid: st.OID, table: tbl,
 				desc: "statistics object " + dropCascadeObjectName(parser.ObjectName{Schema: st.Schema, Name: st.Name}, d.ctx),
@@ -224,7 +224,7 @@ func policyUsesColumn(ctx *Context, tbl *catalog.Table, p catalog.PolicyInfo, at
 		if e == nil {
 			continue
 		}
-		_, err := optimizer.ResolveExprOver(e, storedPlanCatalog(ctx), "", []*catalog.Table{&hidden}, []string{""})
+		_, err := optimizer.ResolveExprOver(e, optimizer.WithoutWrappers(storedPlanCatalog(ctx)), "", []*catalog.Table{&hidden}, []string{""})
 		var pe *optimizer.PlanError
 		if errors.As(err, &pe) && pe.Code == "42703" {
 			return true

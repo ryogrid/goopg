@@ -19,7 +19,7 @@ func TestFKNotEnforcedCreateTableTime(t *testing.T) {
 		ctx, cat, cleanup := newDDLFixture(t)
 		defer cleanup()
 
-		if err := runDDL(t, ctx, `CREATE TABLE ctnenf_parent (id integer)`); err != nil {
+		if err := runDDL(t, ctx, `CREATE TABLE ctnenf_parent (id integer PRIMARY KEY)`); err != nil {
 			t.Fatalf("CREATE TABLE ctnenf_parent: %v", err)
 		}
 		if err := runDDL(t, ctx, `CREATE TABLE ctnenf_child (id integer, pid integer REFERENCES ctnenf_parent(id) NOT ENFORCED)`); err != nil {
@@ -76,7 +76,7 @@ func TestFKNotEnforcedCreateTableTime(t *testing.T) {
 		ctx, cat, cleanup := newDDLFixture(t)
 		defer cleanup()
 
-		if err := runDDL(t, ctx, `CREATE TABLE cttlnenf_parent (id integer)`); err != nil {
+		if err := runDDL(t, ctx, `CREATE TABLE cttlnenf_parent (id integer PRIMARY KEY)`); err != nil {
 			t.Fatalf("CREATE TABLE cttlnenf_parent: %v", err)
 		}
 		if err := runDDL(t, ctx, `CREATE TABLE cttlnenf_child (id integer, pid integer, FOREIGN KEY (pid) REFERENCES cttlnenf_parent(id) NOT ENFORCED)`); err != nil {
@@ -101,7 +101,7 @@ func TestFKNotEnforcedCreateTableTime(t *testing.T) {
 		ctx, _, cleanup := newDDLFixture(t)
 		defer cleanup()
 
-		if err := runDDL(t, ctx, `CREATE TABLE cttlenfc_parent (id integer)`); err != nil {
+		if err := runDDL(t, ctx, `CREATE TABLE cttlenfc_parent (id integer PRIMARY KEY)`); err != nil {
 			t.Fatalf("CREATE TABLE cttlenfc_parent: %v", err)
 		}
 		if err := runDDL(t, ctx, `CREATE TABLE cttlenfc_child (id integer, pid integer, FOREIGN KEY (pid) REFERENCES cttlenfc_parent(id))`); err != nil {

@@ -52,6 +52,8 @@ type SchemaColumn struct {
 	// its output and whole-row dedup (distinctOp) excludes them from the
 	// dedup key. M0143-0009.
 	Resjunk bool
+	// Domain is set if the column is of a domain or an array of one; Type is the base type.
+	Domain catalog.DomainOIDs
 	// OrigTable / OrigCol are the target's origin when it is a plain
 	// reference to a column of a table, view or other relation: PG's
 	// resorigtbl / resorigcol (markTargetListOrigins, parse_target.c), sent in
@@ -116,8 +118,14 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
-	// Old says that it is old.tableoid, that of a row's partition before it moved.
-	Old bool
+	// OldNew is 1 for old.tableoid of RETURNING, that of a row's partition before it
+	// moved, and 2 for new.tableoid. They are NULL if there is no such row.
+	OldNew int
+	// Level is that of an OuterColumnRef, and 0 for a relation of this query.
+	Level int
+	// Returned says that it is the changed row's in RETURNING, also in a sublink. Its
+	// table is a partition or child of the target, which only the executor knows.
+	Returned bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -337,6 +345,8 @@ type InExpr struct {
 	// given operator. Used for non-equality ANY/ALL predicates such as
 	// `col ~ ANY(ARRAY[...])` or `col < ALL(SELECT ...)`.
 	AnyOp parser.OpCode
+	// Collation is that of a pattern match, as in BinaryOp.
+	Collation string
 	// AllOp selects ALL (AND) instead of ANY/SOME (OR) semantics when AnyOp
 	// is set. M0122-0004.
 	AllOp           bool
@@ -370,6 +380,9 @@ type InExpr struct {
 	// non-correlated, or an unlowered shape still on the stack path.
 	ParParam []int
 	Args     []Expr
+	// cp has the settings of the statement that decide whether the subquery is
+	// hashed and, if it is not, whether its rows are kept. nil: the defaults.
+	cp *costParams
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -499,6 +512,7 @@ type SubqueryExpr struct {
 	// row is compared column by column with the row constructor on the
 	// left, so it yields a row, never a scalar value (P0-E16).
 	RowCompare bool
+	valueLevel
 }
 
 // ArraySubqueryExpr represents ARRAY(SELECT ...) — collects all rows of the
@@ -510,6 +524,7 @@ type ArraySubqueryExpr struct {
 	// ParParam/Args: see InExpr — PARAM_EXEC lowering (D4.1).
 	ParParam []int
 	Args     []Expr
+	valueLevel
 }
 
 // CollateExpr wraps an expression with an explicit collation name for
@@ -518,6 +533,7 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	Implicit      bool // as in the parse tree
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }
@@ -603,6 +619,13 @@ type CaseExpr struct {
 	// outer join that can replace it by NULL, a PlaceHolderVar. The one WHEN tells
 	// whether the row of the subquery is there; THEN is E.
 	PlaceHolder bool
+	// Tests marks a CASE x WHEN whose operator = a user made for one of the values.
+	// Each When is the whole condition then. In it and in the results a CaseTestExpr
+	// is the value of Operand, which is evaluated once.
+	Tests bool
+	// Second stores that value for the CaseTestExpr that are Second. A CASE within
+	// the results of another one can so read the operands of both.
+	Second bool
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
@@ -809,6 +832,13 @@ type BinaryOp struct {
 	// NoMerge and NoHash are set for a user-defined "=" that is not
 	// mergejoinable or not hashjoinable (joinableEqualities).
 	NoMerge, NoHash bool
+	// Collation is the input collation of a pattern match (inputCollation), "" for
+	// the default one.
+	Collation string
+	Concat    ConcatFunction // of a `||`
+	of        *patternQual // the match with a pattern that this follows from
+	// counted: the histogram of the column is not in the order of the operator.
+	counted bool
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.
@@ -856,10 +886,18 @@ type CastExpr struct {
 	// A date or timestamp beyond the range of that type is no error then, but
 	// infinitely late or early (timestamp2timestamptz_opt_overflow).
 	Compared bool
+	// Subtracted marks a date or timestamp cast for `-` (subtractedAs), which EXPLAIN shows.
+	Subtracted bool
 }
 
-// CaseTestExpr stands for the element that CastExpr.Elem converts.
-type CaseTestExpr struct{ Type catalog.Type }
+// CaseTestExpr stands for the element that CastExpr.Elem converts, or for the operand of
+// a CaseExpr with Tests.
+type CaseTestExpr struct {
+	Type catalog.Type
+	// TypeOID is the type where Type does not tell it, a domain, else 0.
+	TypeOID uint32
+	Second  bool
+}
 
 func (*CaseTestExpr) Pos() int  { return 0 }
 func (*CaseTestExpr) exprNode() {}
@@ -938,7 +976,6 @@ type RowExpr struct {
 	// whose columns the query named.
 	Aliases []string
 	// FieldNames are the names of the fields of a whole-row reference, for jsonRow.
-	// Expressions that are made of this one do not keep them.
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
@@ -984,6 +1021,8 @@ type FuncCall struct {
 	Distinct   bool
 	Variadic   bool   // true when args were expanded from VARIADIC array syntax
 	ReturnType string // return type for user-defined functions; empty for unknown
+	// ReturnArgs is the type modifier of a field (FieldSelectFuncName).
+	ReturnArgs []int64
 	// Operator is the SQL operator symbol when the call implements one
 	// (moneyArithCall rewrites `m * 2` to cash_mul_int4): the target-list
 	// column is then "?column?" and EXPLAIN renders the infix form, as PG's
@@ -1008,7 +1047,11 @@ type FuncCall struct {
 	// Types its types in this call if it is polymorphic.
 	RoutineOID uint32
 	ResultOID  uint32
+	// Volatile is the provolatile of that function, 0 if it returns a set.
+	Volatile byte
 	Types      *RoutineTypes
+	// Record are the fields of the record that a function with OUT parameters returns.
+	Record *catalog.RecordFields
 	// Cost is the procost of the function of the user.
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
@@ -1017,6 +1060,9 @@ type FuncCall struct {
 	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
+	// Collation is the input collation of a function that maps case or matches a
+	// regular expression, "" for the default one.
+	Collation string
 }
 
 // CastForm is how a cast that calls a function is written.
@@ -1056,6 +1102,25 @@ type TableSampleSpec struct {
 // Pos returns the method name's byte offset — the position upstream stamps
 // (gram.y:14001 `n->location = @2`) and the one the oracle's caret points at.
 func (t *TableSampleSpec) Pos() int { return t.pos }
+
+// rewrite returns t with f applied to its expressions.
+func (t *TableSampleSpec) rewrite(f func(Expr) (Expr, error)) (*TableSampleSpec, error) {
+	if t == nil {
+		return nil, nil
+	}
+	out := *t
+	out.Args = make([]Expr, len(t.Args))
+	var err error
+	for i, e := range t.Args {
+		if out.Args[i], err = f(e); err != nil {
+			return nil, err
+		}
+	}
+	if t.Repeatable != nil {
+		out.Repeatable, err = f(t.Repeatable)
+	}
+	return &out, err
+}
 
 type SeqScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
@@ -1274,6 +1339,9 @@ type IndexScan struct {
 	// another `= ANY` keeps the intersection, a bound keeps the elements it
 	// admits.
 	SAOPColQuals []SAOPColQual
+	// SAOPTail are the conditions on the columns behind the array's, one for each
+	// column, up to the one of LowKey and HighKey.
+	SAOPTail []SAOPTailKey
 	// TrailingSAOP mirrors IndexOnlyScan.TrailingSAOP (M0148-0001c3a4 (i)):
 	// an `= ANY` array on the second index column behind a leading-column
 	// range (LowKey/HighKey), checked against each entry's key before its
@@ -1449,6 +1517,7 @@ type NestedLoopIndexJoin struct {
 	InnerUnique bool
 	NoMatch     bool  // that of a Join
 	marks       []int // as those of a Join
+	constJoins  []constJoin
 }
 
 // nliInnerProbe reads the probe fields shared by every legal
@@ -1611,6 +1680,8 @@ type IndexOnlyScan struct {
 	// (one Expr per Index.Columns entry, in declared order). When set,
 	// takes priority over Key. Carries the M0054-0006 composite probe
 	// across IOS promotion so multi-column equality stays index-only.
+	// LowKey, HighKey and LeadingNullTest are on the column behind Keys, as
+	// IndexScan has them behind RangePrefix.
 	Keys []Expr
 	// SAOPKeys mirrors IndexScan.SAOPKeys: a ScalarArrayOp probe on the
 	// LEADING column, one element per descent, with LowKey/HighKey (if set)
@@ -1621,6 +1692,8 @@ type IndexOnlyScan struct {
 	// SAOPOp / SAOPColQuals mirror IndexScan's fields of the same names.
 	SAOPOp       parser.OpCode
 	SAOPColQuals []SAOPColQual
+	// SAOPTail is as in IndexScan.
+	SAOPTail []SAOPTailKey
 	// TrailingSAOP is an `= ANY` array on the index's second column behind
 	// a leading-column range (LowKey/HighKey), M0148-0001c3a4 (i): PG's
 	// `((thousand < 2) AND (tenthous = ANY (…)))`. The range scan checks
@@ -1647,6 +1720,9 @@ type IndexOnlyScan struct {
 	// first SkipPrefix key columns are enumerated by the executor.
 	SkipPrefix int
 	Covered []catalog.Column
+	// Unread says that nothing reads the column of Covered, as with count(*): the scan
+	// returns NULL for it.
+	Unread bool
 	// LeadingNullTest / NullTestAfterBounds mirror IndexScan's fields of
 	// the same name (M0148-0001c3a): a `col IS [NOT] NULL` index qual on the
 	// leading key column, executed as SK_SEARCHNULL / SK_SEARCHNOTNULL bounds.
@@ -1892,6 +1968,8 @@ type Join struct {
 	// behind the outer row, by their position there (EvalPlanQual).
 	marks  []int
 	schema Schema
+	// constJoins are for EXPLAIN.
+	constJoins []constJoin
 }
 
 func (n *Join) Pos() int { return n.pos }
@@ -2338,6 +2416,11 @@ type WindowFunc struct {
 	// the ordinary-aggregate accumulator (precision-sensitive sum/avg
 	// formatting for float4/float8 inputs).
 	InputType catalog.Type
+	// UserAgg is the aggregate that a user created, or nil; ExplicitArray as in
+	// AggregateCall.
+	UserAgg       *catalog.UserAggregate
+	ExplicitArray bool
+	domain        catalog.DomainOIDs // of the result
 }
 
 func (w WindowFunc) Pos() int { return w.pos }
@@ -2577,6 +2660,9 @@ type Project struct {
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
+	// ownNames is set on a leaf that is a search root as it stands: its names are
+	// those of a derived table, not of the search's coordinate map.
+	ownNames bool
 	// rowCopy: the junk columns are a copy of the row (copyRows).
 	rowCopy bool
 	// OwnNulls marks the select list of a derived table that shows NULLs of an
@@ -2693,7 +2779,7 @@ func (n *SubqueryScan) Pos() int       { return n.pos }
 // subquery RTE (`Subquery Scan on "*SELECT* n"`, M0146-0093). A Var above the
 // Append deparses at this scan with its alias (ruleutils.c get_variable), not
 // through it into the member's own relations.
-func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil }
+func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil || n.loneMember }
 func (n *SubqueryScan) Output() Schema { return n.schema }
 
 // CTEDMLPrefix runs Body, the plan of a statement, and the data-modifying CTEs
@@ -3141,8 +3227,8 @@ type UnnestCol struct {
 	CastType string // cast each element to this type (e.g. "int4"), empty=no cast. M0097-0035.
 	// Wrapped: see SrfCol.Wrapped. M0118-0008.
 	Wrapped bool
-	// FuncName is the SQL function the unnest stands in for: string_to_table
-	// is unnest(string_to_array(...)), and EXPLAIN prints it under its own
+	// FuncName is the SQL function the unnest stands in for (splitTableFunc):
+	// string_to_table is unnest(string_to_array(...)), and EXPLAIN prints it under its own
 	// name with ArrExpr's arguments. "" for a plain unnest. M0149-0001h1a78f.
 	FuncName string
 	// ExplicitCast marks a CastType the SQL wrote over the unnest that
@@ -3164,6 +3250,7 @@ type RegexpMatchesCol struct {
 	StringExpr  Expr // the subject string argument
 	PatternExpr Expr // the regex pattern argument
 	FlagsExpr   Expr // optional flags argument; nil when not given
+	Collation   string // as in FuncCall
 	// Wrapped: see SrfCol.Wrapped. M0149-0001h1a78.
 	Wrapped bool
 }
@@ -3266,23 +3353,6 @@ type PgGetSequenceData struct {
 
 func (n *PgGetSequenceData) Pos() int       { return n.pos }
 func (n *PgGetSequenceData) Output() Schema { return n.schema }
-
-// PgSequenceParameters implements pg_sequence_parameters(regclass) as a
-// FROM-clause SRF. Returns the persisted DDL parameters of a sequence
-// (start_value, minimum_value, maximum_value, increment, cycle_option,
-// cache_size, data_type) — unlike PgGetSequenceData, this reads catalog
-// state, not the live current value. Takes a plain constant regclass arg
-// (no lateral correlation observed in PG's grammar/pg_proc.dat for this
-// function). PG oracle: postgres/src/backend/commands/sequence.c:1740
-// pg_sequence_parameters; pg_proc.dat:3426-3431. M0134-0069.
-type PgSequenceParameters struct {
-	pos    int
-	Arg    Expr
-	schema Schema
-}
-
-func (n *PgSequenceParameters) Pos() int       { return n.pos }
-func (n *PgSequenceParameters) Output() Schema { return n.schema }
 
 // TSTokenType implements ts_token_type(parser_oid) as a FROM-clause SRF:
 // (tokid int4, alias text, description text). pg_dump's dumpTSConfig issues
@@ -3391,6 +3461,7 @@ type FromRegexpMatches struct {
 	StringExpr  Expr
 	PatternExpr Expr
 	FlagsExpr   Expr // nil when not given
+	Collation   string // as in FuncCall
 	schema      Schema
 }
 
@@ -3410,6 +3481,7 @@ type FromRegexpSplitToTable struct {
 	StringExpr  Expr
 	PatternExpr Expr
 	FlagsExpr   Expr // nil when not given
+	Collation   string // as in FuncCall
 	schema      Schema
 }
 
@@ -3422,12 +3494,12 @@ func (n *FromRegexpSplitToTable) Output() Schema { return n.schema }
 // arguments; the executor op resolves the relation, walks its heap blocks
 // through the committed internal/amcheck engine (VerifyHeapRelation), and emits
 // one (blkno, offnum, attnum, msg) row per structural-corruption finding. The
-// remaining SRF arguments (on_error_stop, check_toast, skip) are accepted by the
-// parser but have no effect — check_toast is goopg-divergent (see 0110-0005) and
-// the others do not change which structural checks run. M0110-0003.
+// SRF arguments on_error_stop and skip are accepted by the parser but have no
+// effect. M0110-0003.
 type VerifyHeapam struct {
 	pos        int
 	Arg        Expr // the regclass relation argument (required)
+	CheckToast Expr // check_toast bool (optional, nil = false)
 	StartBlock Expr // startblock int8 (optional, nil = whole relation)
 	EndBlock   Expr // endblock int8 (optional, nil = whole relation)
 	schema     Schema
@@ -3585,15 +3657,6 @@ type LockRows struct {
 	pos   int
 	Child Node
 	Locks []LockedRel
-
-	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions of the
-	// Limit directly above (liftLimitAboveLockRows). PG plans
-	// `Limit → LockRows → Sort` so the row lock claims rows in the LIMIT's
-	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows. The executor evaluates these
-	// at Open to cap drainAndStamp at LIMIT+OFFSET locked rows. nil when no
-	// Limit was lifted (unbounded drain). M0118-0003.
-	LimitCount  Expr
-	OffsetCount Expr
 
 	// NumCtidCols is the number of resjunk ctid columns appended to the
 	// child's output (one per locked relation with a wired CtidResno).
@@ -3835,7 +3898,8 @@ type MergeWhenClause struct {
 	// UPDATE: parallel to target columns (nil = keep existing).
 	UpdateSet []Expr
 
-	// INSERT: InsertExprs are evaluated against the source row at runtime.
+	// INSERT: InsertExprs are evaluated at runtime, as Condition, against the row of
+	// target and source; that of the target is NULL.
 	// InsertColIdx maps them to target column ordinals (same length). The
 	// planner appends resolved DEFAULT expressions for DEFAULT markers and
 	// omitted columns; a column missing from InsertColIdx is filled by the
@@ -3854,7 +3918,11 @@ type Merge struct {
 	pos             int
 	Target          *catalog.Table
 	Only            bool // MERGE INTO ONLY
-	Source          Node // USING clause scan
+	Source          Node // USING clause scan, or with Tree the join of target and source
+	Tree            *ModifyTree
+	// SourceMarks are the columns of the join of which one is not NULL if it has a row of
+	// the source. nil if each row has one.
+	SourceMarks []int
 	// A target that a view names: what its row has to meet to be one, and the
 	// view's check of a new row. TargetRows is set if Target is a view with
 	// INSTEAD OF triggers.
@@ -3866,6 +3934,27 @@ type Merge struct {
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
 	OldNewAt        int    // as Insert.OldNewAt
+	// CheckRole is Insert.CheckRole.
+	CheckRole    uint32
+	CheckRoleSet bool
+}
+
+// TargetCondition is what a row of a partitioned target has to meet to be changed:
+// the condition of a view, and ON unless rows that do not match are changed too.
+func (n *Merge) TargetCondition() Expr {
+	if n.Target.PartitionMethod == "" {
+		return nil
+	}
+	if slices.ContainsFunc(n.Clauses, func(c *MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return n.TargetQual
+	}
+	var conds []Expr
+	for _, e := range []Expr{n.TargetQual, n.On} {
+		if e != nil {
+			conds = append(conds, e)
+		}
+	}
+	return combineAnd(conds)
 }
 
 // UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,
@@ -3913,6 +4002,8 @@ type Transaction struct {
 	ReadOnly       bool   // for TxBegin: true when BEGIN/START TRANSACTION READ ONLY
 	ReadWrite      bool   // for TxBegin: true when BEGIN/START TRANSACTION READ WRITE (M0149-0009a)
 	Deferrable     bool   // for TxBegin: true when BEGIN/START TRANSACTION DEFERRABLE
+	NotDeferrable  bool   // for TxBegin: NOT DEFERRABLE was given
+	Start          bool   // for TxBegin: START TRANSACTION
 	Chain          bool   // for TxCommit, TxRollback: AND CHAIN
 }
 
@@ -4140,6 +4231,9 @@ type SetOp struct {
 	subpartRTIDs map[uint32]int32
 	// partitioned is what this chain scans if that is a partitioned table.
 	partitioned *partitionedRel
+	// memberOf is set on the top link of an Append that has the partitions of
+	// several tables as its members: for each of AppendMembers its table, or nil.
+	memberOf []*partitionedRel
 	// Prune is set on the top link if members can be left out at run time.
 	Prune *PartitionPrune
 	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members
@@ -4158,6 +4252,9 @@ type SetOp struct {
 	// Append apprelids, the parent RTEs EXPLAIN names before the children
 	// and deparses the Append's columns with (M0148-0001c3a9).
 	PartitionwiseParents []*SetOp
+	// KeysOf is the branch of a UNION that this Merge Append reads in order, as it
+	// was planned without an order: EXPLAIN shows the keys as its columns.
+	KeysOf Node
 	// Op is the set-operation kind (UNION / INTERSECT / EXCEPT).
 	// The zero value (parser.SetOpUnion) keeps the implicit
 	// partition/inheritance UNION ALL construction sites working
@@ -4222,11 +4319,18 @@ func (n *SetOp) Output() Schema {
 func withCommonTypmods(l, r Schema) Schema {
 	out := l
 	for i := range min(len(l), len(r)) {
-		if len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args) {
+		sameArgs := len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args)
+		if sameArgs && (l[i].Domain.Type == 0 || l[i].Domain == r[i].Domain) {
 			continue
 		}
 		if &out[0] == &l[0] {
 			out = slices.Clone(l)
+		}
+		if l[i].Domain != r[i].Domain {
+			out[i].Domain = catalog.DomainOIDs{} // select_common_type: the base type
+		}
+		if sameArgs {
+			continue
 		}
 		out[i].Type.Args = nil
 		if n := out[i].Type.Name; n == "char" || n == "character" {
@@ -4500,7 +4604,9 @@ func ReadsWorkTable(n Node) bool {
 	forEachPlanNodeDeep(n, func(x Node) {
 		switch x := x.(type) {
 		case *WorkTableScan:
-			reads[x.Table] = true
+			if x.Store == nil {
+				reads[x.Table] = true
+			}
 		case *RecursiveUnion:
 			own[x.Table] = true
 		}
@@ -4528,6 +4634,9 @@ type WorkTableScan struct {
 	schema Schema
 	Table  *WorkTable
 	rows   int64 // set_cte_size_estimates
+	// Store has the rows of a transition table: this is a NamedTuplestoreScan, whose
+	// costs and place in a plan are the same.
+	Store any
 }
 
 // recursiveWorktableFactor is recursive_worktable_factor, and the rounds that
@@ -4571,8 +4680,9 @@ type BitmapIndexScan struct {
 	// SAOPKeys is a ScalarArrayOp equality index qual (`col = ANY (…)`,
 	// match_saopclause_to_indexcol / match_orclause_to_indexcol) on
 	// Columns[len(Keys)], behind the equality Keys: one probe per element,
-	// all into the one TID bitmap (M0148-0001c3a2). Never set together with
-	// Key, LowKey/HighKey or LeadingNullTest.
+	// all into the one TID bitmap (M0148-0001c3a2). LowKey/HighKey are then on
+	// the column behind the array and SAOPTail. Never set together with
+	// Key or LeadingNullTest.
 	// SkipPrefix, when non-zero, moves LowKey/HighKey onto
 	// Index.Columns[SkipPrefix]: PG 18's skip scan with a range on a later
 	// column and nothing bound before it (M0148-0001c3a4 (j)). The executor
@@ -4585,6 +4695,8 @@ type BitmapIndexScan struct {
 	SAOPOp parser.OpCode
 	// SAOPColQuals mirrors IndexScan.SAOPColQuals (M0148-0001c3a4 (i)).
 	SAOPColQuals []SAOPColQual
+	// SAOPTail is as in IndexScan.
+	SAOPTail []SAOPTailKey
 	// Pred is the full index condition (for recheck). When Key/Keys
 	// cover only a prefix, Pred holds the remaining index quals.
 	Pred   []Expr
@@ -4694,20 +4806,3 @@ type BitmapOr struct {
 
 func (n *BitmapOr) Pos() int       { return n.pos }
 func (n *BitmapOr) Output() Schema { return n.schema }
-
-// BuiltinSRFScan is the FROM-clause plan node for a built-in table function
-// evaluated by a per-function callback in the executor: the arguments are
-// evaluated once per scan (against the lateral outer row when correlated)
-// and the callback returns every row. Func is the function's lower-case
-// name, which also labels EXPLAIN's "Function Scan on <func>". Used for
-// genfile.c's pg_ls_dir and pg_stat_file (M0149-0016c).
-type BuiltinSRFScan struct {
-	PlanCost
-	pos    int
-	Func   string
-	Args   []Expr
-	schema Schema
-}
-
-func (n *BuiltinSRFScan) Pos() int       { return n.pos }
-func (n *BuiltinSRFScan) Output() Schema { return n.schema }

@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 
+	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
@@ -79,8 +80,6 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return maybeInstrument(p, newPgGetSequenceDataOp(p), scope), nil
 	case *optimizer.PgWalSummaryContents:
 		return maybeInstrument(p, newPgWalSummaryContentsOp(p), scope), nil
-	case *optimizer.PgSequenceParameters:
-		return maybeInstrument(p, newPgSequenceParametersOp(p), scope), nil
 	case *optimizer.TSTokenType:
 		return maybeInstrument(p, newTSTokenTypeOp(p), scope), nil
 	case *optimizer.VerifyHeapam:
@@ -101,8 +100,6 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		return maybeInstrument(p, newFromRegexpMatchesOp(p), scope), nil
 	case *optimizer.FromRegexpSplitToTable:
 		return maybeInstrument(p, newFromRegexpSplitToTableOp(p), scope), nil
-	case *optimizer.BuiltinSRFScan:
-		return maybeInstrument(p, newBuiltinSRFScanOp(p), scope), nil
 	case *optimizer.SubqueryScan:
 		// M0146-0005w: a labelling wrapper, not an operator — PG's
 		// SubqueryScan node forwards tuples unchanged, which the child
@@ -392,7 +389,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		op := newSetOp(p, left, right)
 		if p.Prune != nil {
-			op.setPruning(&appendPruning{info: p.Prune})
+			op.setPruning()
 		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.RecursiveUnion:
@@ -433,7 +430,12 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.Merge:
-		return maybeInstrument(p, newMergeOp(p), scope), nil
+		op := newMergeOp(p)
+		var err error
+		if op.tree, err = newChangeTree(p.Tree, p.Source, nestedBuild(scope)); err != nil {
+			return nil, err
+		}
+		return maybeInstrument(p, op, scope), nil
 	case *optimizer.DDL:
 		return newDDLOp(p), nil
 	case *optimizer.Transaction:
@@ -668,7 +670,7 @@ func buildCompleteChild(n optimizer.Node, bound int, consumers []optimizer.Expr,
 		}
 		return finishJoinNode(p, left, right, leftBound, rightBound, scope), nil
 	case *optimizer.NestedLoopIndexJoin:
-		if outer, _ := nliReadSets(p, consumerLiveColumns(consumers)); outer != nil {
+		if outer, _ := nliReadSets(p, consumerLiveColumns(consumers), exprReadSet); outer != nil {
 			return buildNLINode(p, bound, func(b int) (Operator, error) {
 				return buildCompleteChild(p.Outer, b, columnRefs(outer), scope)
 			}, scope)
@@ -1298,6 +1300,7 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 // enclosing statement that is still replaying its own CTE scans keeps its
 // caches, and a statement whose operator outlives its caller (a cursor
 // fetched by later statements) never leaks its entries into them.
+// All that is kept by the nodes of the plan goes the same way (planState).
 //
 // It also owns the statement's AFTER trigger query level (M0146-0076),
 // swapped in the same way and fired once the root has closed cleanly (end), and its
@@ -1307,11 +1310,9 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 // every checkpoint failed on it.
 type stmtCTEScopeOp struct {
 	Operator
-	ctx    *Context
-	rows   cteCache
-	ctes   cteCache
-	subs   map[optimizer.Expr]*subPlanHandle
-	trig   stmtAfterTriggers
+	ctx   *Context
+	state planState // the statement's, or while it runs the caller's
+	trig  stmtAfterTriggers
 	// held are the statement's tables.
 	held HeldTables
 	// ended is set when end has run. kept are the rows that came before that, and
@@ -1319,6 +1320,65 @@ type stmtCTEScopeOp struct {
 	ended      bool
 	kept       *keptRows
 	uniqueFrom int
+}
+
+// planState is what one execution of a statement keeps in the Context by the nodes of its
+// plan or by numbers that begin anew in each plan. The statement of a function must not
+// see that of its caller, nor that of an earlier execution of the same plan with other
+// parameters.
+type planState struct {
+	rows   cteCache
+	ctes   cteCache
+	subs   map[optimizer.Expr]*subPlanHandle
+	params struct {
+		values     []Datum
+		set, dirty []bool
+	}
+	initPlans   map[*optimizer.SubqueryExpr]Datum
+	corrHashes  map[*optimizer.SubqueryExpr]map[string]corrSubqValue
+	multiAssign map[uintptr][]Datum
+	results     struct {
+		budget       *kvcache.Budget
+		safe, scoped *kvcache.Cache
+		scope        int
+	}
+	inLists struct {
+		consts    map[*optimizer.InExpr]*inListConst
+		last      *optimizer.InExpr
+		lastItems *inListText
+		meta      map[*optimizer.InExpr]*inListMeta
+	}
+	direct        map[*optimizer.ForeignScan]*foreignChangeOp
+	workTables    map[*optimizer.WorkTable]*workTable
+	hashes        map[*optimizer.Join]*sharedHashBuild
+	parallel      map[*optimizer.Join]*parallelHashBuild
+	partialStates map[*optimizer.Aggregate]*aggPartialAccum
+}
+
+// swapPlanState exchanges the plan state of c with p.
+func (c *Context) swapPlanState(p *planState) {
+	c.CTERowCache, p.rows = p.rows, c.CTERowCache
+	c.startedCTEs, p.ctes = p.ctes, c.startedCTEs
+	c.SubPlanHandles, p.subs = p.subs, c.SubPlanHandles
+	c.ParamExec, p.params.values = p.params.values, c.ParamExec
+	c.ParamSet, p.params.set = p.params.set, c.ParamSet
+	c.ParamDirty, p.params.dirty = p.params.dirty, c.ParamDirty
+	c.InitPlanValues, p.initPlans = p.initPlans, c.InitPlanValues
+	c.CorrSubqHashMaps, p.corrHashes = p.corrHashes, c.CorrSubqHashMaps
+	c.MultiAssignSubqCache, p.multiAssign = p.multiAssign, c.MultiAssignSubqCache
+	c.subqBudget, p.results.budget = p.results.budget, c.subqBudget
+	c.subqCacheSafe, p.results.safe = p.results.safe, c.subqCacheSafe
+	c.subqCacheScoped, p.results.scoped = p.results.scoped, c.subqCacheScoped
+	c.subqCacheScope, p.results.scope = p.results.scope, c.subqCacheScope
+	c.inListConsts, p.inLists.consts = p.inLists.consts, c.inListConsts
+	c.lastInText, p.inLists.last = p.inLists.last, c.lastInText
+	c.lastInTextItems, p.inLists.lastItems = p.inLists.lastItems, c.lastInTextItems
+	c.inListPlanMeta, p.inLists.meta = p.inLists.meta, c.inListPlanMeta
+	c.directTargets, p.direct = p.direct, c.directTargets
+	c.workTables, p.workTables = p.workTables, c.workTables
+	c.SharedHashBuilds, p.hashes = p.hashes, c.SharedHashBuilds
+	c.ParallelHashBuilds, p.parallel = p.parallel, c.ParallelHashBuilds
+	c.PartialAggStates, p.partialStates = p.partialStates, c.PartialAggStates
 }
 
 // scopeStatementCTEs wraps op, the root of one statement's operator tree.
@@ -1346,19 +1406,16 @@ func (o *stmtCTEScopeOp) enter() func() {
 	if ctx == nil {
 		return func() {}
 	}
-	savedRows, savedCTEs := ctx.CTERowCache, ctx.startedCTEs
-	savedSubs := ctx.SubPlanHandles
-	ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = o.rows, o.ctes, o.subs
+	ctx.swapPlanState(&o.state)
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
-		o.rows, o.ctes, o.subs = ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles
-		ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = savedRows, savedCTEs, savedSubs
+		ctx.swapPlanState(&o.state)
 	}
 }
 
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
-	o.ctx, o.rows, o.ctes = ctx, nil, nil
+	o.ctx, o.state = ctx, planState{}
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()
 	}
@@ -1458,11 +1515,11 @@ func (o *stmtCTEScopeOp) end() error {
 	o.ended = true
 	defer o.held.Release()
 	defer o.enter()()
-	defer o.ctx.CloseSubPlans()
-	if err := o.trig.finish(o.ctx, o.Operator.Close()); err != nil || o.trig.failed {
-		return err
+	err := o.trig.finish(o.ctx, o.Operator.Close())
+	if err == nil && !o.trig.failed {
+		err = o.ctx.CheckQueuedUnique(o.uniqueFrom)
 	}
-	return o.ctx.CheckQueuedUnique(o.uniqueFrom)
+	return o.trig.ended(err, o.ctx.CloseSubPlans())
 }
 
 func (o *stmtCTEScopeOp) Close() error {

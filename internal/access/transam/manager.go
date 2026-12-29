@@ -24,10 +24,6 @@ const (
 var (
 	ErrUnknownTransaction = errors.New("mvcc: unknown transaction")
 	ErrXIDWraparound      = errors.New("mvcc: xid wraparound is not implemented")
-	// ErrUnsupportedDetach is returned by DetachToDedicatedSlot for a
-	// SERIALIZABLE transaction, whose SSI bookkeeping is keyed by the
-	// transaction Handle and cannot be relocated without re-keying. M0118-0009.
-	ErrUnsupportedDetach = errors.New("mvcc: cannot detach a SERIALIZABLE transaction to a dedicated slot")
 )
 
 // TxnHandle is an opaque, monotonically-allocated identifier for an
@@ -65,6 +61,10 @@ type Transaction struct {
 // Manager tracks active transactions and creates statement snapshots.
 // It is safe for concurrent use.
 type Manager struct {
+	// commitWaits: the CommitWait of transactions whose end record is being
+	// written, for the xact-marker hook.
+	commitWaits commitWaits
+
 	// aeLocked: top-level xids that logged an AccessExclusiveLock
 	// (MarkAccessExclusiveLocked). M0149-0031a.
 	aeLocked sync.Map
@@ -101,18 +101,10 @@ type Manager struct {
 	xactEndFinished atomic.Uint64
 	fencePending    atomic.Int32
 
-	// releasedWaiterXIDs holds top-level XIDs whose transaction block is still
-	// open in its proc-array slot but whose statement-level abort (a deadlock
-	// victim, mirroring PostgreSQL's AbortTransaction) has already released the
-	// XID for the purpose of WaitForXID / IsXIDActive. A peer blocked on this
-	// XID's catalog-tuple xmax (the intra-grant-inplace pg_class in-place wait)
-	// then unblocks at the abort rather than at the victim's later explicit
-	// ROLLBACK/COMMIT, while the slot itself stays active so that explicit
-	// COMMIT/ROLLBACK still finalises the (write-less) transaction normally —
-	// the victim never recorded any heap write to make visible. Snapshot
-	// visibility is intentionally NOT consulted against this set (it reads the
-	// slot/CLOG as before). Cleared when the slot is finished. Design 0118-0115
-	// (intra-grant-inplace perm 8).
+	// releasedWaiterXIDs holds the top-level XIDs of transactions that an error has
+	// aborted, whose blocks the client has not ended yet: the slot stays, but the
+	// XID counts as aborted (AbortTransaction). releasedCount is its size.
+	releasedCount      atomic.Int32
 	releasedWaiterMu   sync.RWMutex
 	releasedWaiterXIDs map[storage.TransactionID]struct{}
 
@@ -290,6 +282,17 @@ func (m *Manager) SetInRecovery(on bool) { m.inRecovery.Store(on) }
 
 // InRecovery says whether the manager serves a hot standby.
 func (m *Manager) InRecovery() bool { return m.inRecovery.Load() }
+
+// EndRecovery makes the transactions that were running at the end of the
+// replayed WAL aborted: their commit is not part of it. PostgreSQL takes any
+// transaction without a status for that; here a status is needed.
+func (m *Manager) EndRecovery() error {
+	c := m.CLog()
+	if c == nil {
+		return nil
+	}
+	return c.MarkUnknownAsAbortedExcept(m.NextXID(), m.IsPreparedXID)
+}
 
 // CLog returns the manager's commit log, or nil when none is wired. The
 // standby's live catalog refresh reads catalog rows through it (M0149-0010a).
@@ -726,7 +729,7 @@ func (m *Manager) ReleaseConnSlot(procNum int32) {
 // XactCommit record, no fsync, no clog write) — mirroring PG's
 // RecordTransactionCommit fast-path for txns with no XID.
 func (m *Manager) Commit(tx Transaction) error {
-	return m.finish(tx, XactCommit, true)
+	return m.finish(tx, XactCommit, true, nil)
 }
 
 // CommitAsync commits tx without waiting for the local WAL flush to
@@ -738,7 +741,7 @@ func (m *Manager) Commit(tx Transaction) error {
 // reach disk without its WAL backing it — the transaction is simply not
 // held up waiting for that flush to happen now. M0117-0007 Part B.
 func (m *Manager) CommitAsync(tx Transaction) error {
-	return m.finish(tx, XactCommit, false)
+	return m.finish(tx, XactCommit, false, nil)
 }
 
 // Rollback marks tx aborted and removes it from the active set.
@@ -747,7 +750,7 @@ func (m *Manager) CommitAsync(tx Transaction) error {
 // the transaction in-progress; the caller is expected to retry
 // or escalate.
 func (m *Manager) Rollback(tx Transaction) error {
-	return m.finish(tx, XactAbort, true)
+	return m.finish(tx, XactAbort, true, nil)
 }
 
 // DetachToDedicatedSlot relocates tx off its originating backend's proc slot
@@ -760,15 +763,9 @@ func (m *Manager) Rollback(tx Transaction) error {
 // abortable later from ANY backend via Commit/Rollback on the returned
 // Transaction.
 //
-// Restricted to READ COMMITTED / REPEATABLE READ (ErrUnsupportedDetach for
-// SERIALIZABLE): SSI predicate locks and rw-conflict records are keyed by the
-// transaction Handle and would need re-keying. The SERIALIZABLE 2PC paths keep
-// the transaction on its original slot (same-backend finalisation) instead.
+// The predicate locks and conflicts of a SERIALIZABLE one go with it.
 // M0118-0009 (stats — cross-backend two-phase commit).
 func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
-	if tx.Isolation == IsolationSerializable {
-		return Transaction{}, ErrUnsupportedDetach
-	}
 	oldProc := int32(tx.Handle) - 1
 	if oldProc < 0 || int(oldProc) >= len(m.procArray.slots) {
 		return Transaction{}, ErrUnknownTransaction
@@ -802,6 +799,10 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	ns.isolation = old.isolation
 	ns.pinnedSnap.Store(old.pinnedSnap.Load())
 	// ns.inTxn already 1 from the CAS above.
+	h := TxnHandle(newProc + 1)
+	if tx.Isolation == IsolationSerializable {
+		m.moveSerializable(tx.Handle, h)
+	}
 	// A prepared transaction has no origin of its own: the session that
 	// finishes it supplies one. Left on the released slot, it would go to
 	// whichever transaction uses the slot next, even a local one.
@@ -814,7 +815,6 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	old.xmin.Store(^uint64(0))
 	old.snapshotXmin = ^uint32(0)
 	old.release()
-	h := TxnHandle(newProc + 1)
 	m.onTxnEndMu.Lock()
 	if fns := m.atEnd[tx.Handle]; fns != nil {
 		delete(m.atEnd, tx.Handle)
@@ -966,7 +966,7 @@ func (m *Manager) TransactionXmin(tx Transaction) storage.TransactionID {
 	return m.OldestXmin()
 }
 
-func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) error {
+func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool, wait *CommitWait) error {
 	procNum := int32(tx.Handle) - 1
 	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
 		return ErrUnknownTransaction
@@ -992,6 +992,9 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	if tx.Isolation == IsolationSerializable && kind == XactCommit {
 		m.ssiMu.Lock()
 		err := m.preCommitCheckForSerializationFailureLocked(tx.Handle)
+		if err == nil {
+			m.markPreparedLocked(tx.Handle)
+		}
 		m.ssiMu.Unlock()
 		if err != nil {
 			return err
@@ -1009,14 +1012,30 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 		hook := m.xactMarker
 		m.xactMarkerMu.RUnlock()
 		if hook != nil {
-			if err := hook(xid, kind, waitLocalFlush); err != nil {
+			if wait != nil {
+				m.commitWaits.put(xid, wait)
+			}
+			err := hook(xid, kind, waitLocalFlush)
+			if wait != nil {
+				m.commitWaits.remove(xid)
+			}
+			if err != nil {
 				m.xactEndFinished.Add(1)
+				if tx.Isolation == IsolationSerializable {
+					m.unmarkPrepared(tx.Handle)
+				}
 				return fmt.Errorf("mvcc: xact-marker hook (xid=%d, kind=%v): %w", xid, kind, err)
 			}
 		}
 	}
 
 	m.recordCommitTs(tx, xid, kind)
+
+	// RecordTransactionCommit → SyncRepWaitForLSN: before the transaction
+	// leaves the proc array, so nobody sees what a failover could still lose.
+	if wait != nil && wait.Wait != nil && wait.EndLSN != 0 {
+		wait.Wait(wait.EndLSN)
+	}
 
 	// The subtransactions abort with their top level
 	// (TransactionIdAbortTree). Collected before the slot clears.
@@ -1051,13 +1070,10 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 		m.abortedMu.Unlock()
 	}
 
-	// Drop any deadlock-victim waiter-release marker now that the slot is
-	// genuinely finished. Design 0118-0115 (intra-grant-inplace perm 8).
 	if xid != storage.InvalidTransactionID {
 		m.releasedWaiterMu.Lock()
-		if m.releasedWaiterXIDs != nil {
-			delete(m.releasedWaiterXIDs, xid)
-		}
+		delete(m.releasedWaiterXIDs, xid)
+		m.releasedCount.Store(int32(len(m.releasedWaiterXIDs)))
 		m.releasedWaiterMu.Unlock()
 	}
 
@@ -1471,33 +1487,19 @@ func (m *Manager) xidActiveWithSubxact(xid storage.TransactionID) bool {
 	return m.xidInProgress(top) && !m.IsAborted(xid)
 }
 
-// xidWaitersReleased reports whether xid was released for WaitForXID/IsXIDActive
-// purposes by a deadlock-victim statement abort while its slot stays open
-// (ReleaseXIDWaiters). Design 0118-0115 (intra-grant-inplace perm 8).
+// xidWaitersReleased reports whether xid is one of releasedWaiterXIDs.
 func (m *Manager) xidWaitersReleased(xid storage.TransactionID) bool {
-	if xid == storage.InvalidTransactionID {
+	if m.releasedCount.Load() == 0 {
 		return false
 	}
 	m.releasedWaiterMu.RLock()
 	defer m.releasedWaiterMu.RUnlock()
-	if m.releasedWaiterXIDs == nil {
-		return false
-	}
 	_, ok := m.releasedWaiterXIDs[xid]
 	return ok
 }
 
-// ReleaseXIDWaiters marks xid as no longer active for the purpose of WaitForXID /
-// IsXIDActive and wakes every blocked waiter, WITHOUT clearing xid's proc-array
-// slot. It is the in-place half of PostgreSQL's AbortTransaction for a deadlock
-// victim: the victim's transaction block stays open (so its eventual explicit
-// COMMIT/ROLLBACK still finalises the slot through the canonical path) but a peer
-// blocked on the victim's catalog-tuple xmax — the intra-grant-inplace pg_class
-// in-place wait — unblocks at the abort rather than at the victim's later
-// ROLLBACK. The victim is write-less in every spec that uses this (its statement
-// errored before writing), so leaving snapshot visibility to read the still-open
-// slot/CLOG unchanged is correct. The marker is cleared when the slot is finished.
-// Design 0118-0115 (intra-grant-inplace perm 8).
+// ReleaseXIDWaiters makes xid, that of a transaction which an error has aborted, count as
+// aborted and wakes those who wait for it. Its slot stays until the client ends the block.
 func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 	if xid == storage.InvalidTransactionID {
 		return
@@ -1507,6 +1509,7 @@ func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 		m.releasedWaiterXIDs = make(map[storage.TransactionID]struct{})
 	}
 	m.releasedWaiterXIDs[xid] = struct{}{}
+	m.releasedCount.Store(int32(len(m.releasedWaiterXIDs)))
 	m.releasedWaiterMu.Unlock()
 
 	m.wakeWaiters()
@@ -1523,6 +1526,9 @@ func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 func (m *Manager) HasAbortedXID(xid storage.TransactionID) bool {
 	if xid == storage.InvalidTransactionID {
 		return false
+	}
+	if m.IsAborted(xid) {
+		return true // a subtransaction, or in pg_xact
 	}
 	m.abortedMu.RLock()
 	defer m.abortedMu.RUnlock()
@@ -1577,7 +1583,10 @@ func (m *Manager) ClassifyXID(xid storage.TransactionID) XidVisibilityStatus {
 	if xid >= m.NextXID() {
 		return XidVisUnknown
 	}
-	if m.xidInProgress(xid) {
+	if m.xidInProgress(xid) && !m.xidWaitersReleased(xid) {
+		return XidVisInProgress
+	}
+	if top := m.TopLevelXid(xid); top != xid && !m.IsAborted(xid) && m.xidInProgress(top) {
 		return XidVisInProgress
 	}
 	// A rolled-back xact may have no durable CLOG entry yet; the in-memory
@@ -1725,7 +1734,7 @@ func (m *Manager) captureSnapshot() Snapshot {
 // PG's initial snapshot build, which waits for the transactions running at
 // slot creation, it waits for the commits in flight (including a
 // synchronous-replication wait inside one). M0149-0069a1.
-func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint64) (uint64, error) {
+func (m *Manager) PinSnapshotAtCommitFence(ctx context.Context, tx Transaction, insertLSN func() uint64) (uint64, error) {
 	procNum := int32(tx.Handle) - 1
 	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
 		return 0, ErrUnknownTransaction
@@ -1740,7 +1749,7 @@ func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint
 	if s.firstSnap != nil {
 		return 0, fmt.Errorf("mvcc: transaction already has a snapshot (handle=%d)", tx.Handle)
 	}
-	for {
+	for pause := commitFenceDrain / 10; ; pause = min(2*pause, time.Second) {
 		m.fencePending.Add(1)
 		deadline := time.Now().Add(commitFenceDrain)
 		for backoff := time.Microsecond; ; {
@@ -1769,7 +1778,13 @@ func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint
 		// paused commit to proceed): let the paused commits through, then
 		// try again.
 		m.fencePending.Add(-1)
-		time.Sleep(commitFenceDrain / 10)
+		// The pause grows: a wait for an absent standby has no end, and the
+		// other commits should not be held up for all of it.
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(pause):
+		}
 	}
 }
 

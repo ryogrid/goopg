@@ -1,0 +1,198 @@
+-- Parallel scans of partitions and children whose columns are not those of the parent.
+create table z (id int, dropme int, a int, s text) partition by range (id);
+CREATE TABLE
+create table z1 partition of z for values from (0) to (3000);
+CREATE TABLE
+alter table z drop column dropme;
+ALTER TABLE
+create table z2 (s text, a int, id int not null);
+CREATE TABLE
+alter table z attach partition z2 for values from (3000) to (6000);
+ALTER TABLE
+create table z3 partition of z for values from (6000) to (9000) partition by list (a);
+CREATE TABLE
+create table z3a partition of z3 for values in (0,1); create table z3b partition of z3 default;
+CREATE TABLE
+CREATE TABLE
+insert into z select i, i%4, 'v'||i%10 from generate_series(0,8999) i;
+INSERT 0 9000
+create table inh (id int, a int); create table inh1 (x int) inherits (inh); create table inh2 (y text) inherits (inh);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into inh select i,i%3 from generate_series(1,2000) i; insert into inh1 select i,i%3,i from generate_series(2001,5000) i; insert into inh2 select i,i%3,'q' from generate_series(5001,7000) i;
+INSERT 0 2000
+INSERT 0 3000
+INSERT 0 2000
+create index on z(id); create index on inh1(id);
+CREATE INDEX
+CREATE INDEX
+vacuum analyze z; vacuum analyze inh; vacuum analyze inh1; vacuum analyze inh2;
+VACUUM
+VACUUM
+VACUUM
+VACUUM
+set max_parallel_workers_per_gather=3; set parallel_setup_cost=0; set parallel_tuple_cost=0; set min_parallel_table_scan_size=0; set min_parallel_index_scan_size=0;
+SET
+SET
+SET
+SET
+SET
+select count(*), sum(id), sum(a), min(s), max(s) from z;
+ count |   sum    |  sum  | min | max 
+-------+----------+-------+-----+-----
+  9000 | 40495500 | 13500 | v0  | v9
+(1 row)
+
+select a, s, count(*), sum(id) from z where id%3=1 group by a,s order by 1,2;
+ a | s  | count |  sum   
+---+----+-------+--------
+ 0 | v0 |   150 | 676500
+ 0 | v2 |   150 | 678300
+ 0 | v4 |   150 | 671100
+ 0 | v6 |   150 | 672900
+ 0 | v8 |   150 | 674700
+ 1 | v1 |   150 | 670650
+ 1 | v3 |   150 | 672450
+ 1 | v5 |   150 | 674250
+ 1 | v7 |   150 | 676050
+ 1 | v9 |   150 | 677850
+ 2 | v0 |   150 | 672000
+ 2 | v2 |   150 | 673800
+ 2 | v4 |   150 | 675600
+ 2 | v6 |   150 | 677400
+ 2 | v8 |   150 | 679200
+ 3 | v1 |   150 | 675150
+ 3 | v3 |   150 | 676950
+ 3 | v5 |   150 | 678750
+ 3 | v7 |   150 | 671550
+ 3 | v9 |   150 | 673350
+(20 rows)
+
+select count(*), sum(z.a), sum(i.a) from z join inh i on z.id=i.id where z.s>'v3';
+ count | sum  | sum  
+-------+------+------
+  4200 | 6300 | 4200
+(1 row)
+
+select count(*), count(i.id), sum(i.a) from z left join inh i on z.id=i.id;
+ count | count | sum  
+-------+-------+------
+  9000 |  7000 | 7000
+(1 row)
+
+select count(*), count(z.id), count(i.id) from z full join inh i on z.id=i.id+100;
+ count | count | count 
+-------+-------+-------
+  9000 |  9000 |  7000
+(1 row)
+
+select tableoid::regclass, count(*) from z group by 1 order by 1;
+ tableoid | count 
+----------+-------
+ z1       |  3000
+ z2       |  3000
+ z3a      |  1500
+ z3b      |  1500
+(4 rows)
+
+select tableoid::regclass, count(*), sum(id) from inh group by 1 order by 1;
+ tableoid | count |   sum    
+----------+-------+----------
+ inh      |  2000 |  2001000
+ inh1     |  3000 | 10501500
+ inh2     |  2000 | 12001000
+(3 rows)
+
+select count(*) from z where a in (select a from inh where id<5);
+ count 
+-------
+  6750
+(1 row)
+
+select count(*) from z x join z y on x.id=y.id and x.s=y.s where y.a=2;
+ count 
+-------
+  2250
+(1 row)
+
+select x.id, x.s, (select max(i.a) from inh i where i.id=x.id) from z x where x.id%997=0 order by 1;
+  id  | s  | max 
+------+----+-----
+    0 | v0 |    
+  997 | v7 |   1
+ 1994 | v4 |   2
+ 2991 | v1 |   0
+ 3988 | v8 |   1
+ 4985 | v5 |   2
+ 5982 | v2 |   0
+ 6979 | v9 |   1
+ 7976 | v6 |    
+ 8973 | v3 |    
+(10 rows)
+
+select count(*) from (select id from z union all select id from inh) q;
+ count 
+-------
+ 16000
+(1 row)
+
+select sum(z.a) from z, generate_series(1,3) g where z.id=g*1000;
+ sum 
+-----
+   0
+(1 row)
+
+set enable_hashjoin=off; select count(*), sum(z.a), sum(i.a) from z join inh i on z.id=i.id;
+SET
+ count |  sum  | sum  
+-------+-------+------
+  7000 | 10500 | 7000
+(1 row)
+
+set enable_mergejoin=off; select count(*), sum(z.a), sum(i.a) from z join inh i on z.id=i.id where z.id<200;
+SET
+ count | sum | sum 
+-------+-----+-----
+   199 | 300 | 199
+(1 row)
+
+reset enable_hashjoin; reset enable_mergejoin; set enable_seqscan=off;
+RESET
+RESET
+SET
+select count(*), sum(id) from z where id between 100 and 7000;
+ count |   sum    
+-------+----------
+  6901 | 24498550
+(1 row)
+
+select id from z order by id desc limit 3;
+  id  
+------
+ 8999
+ 8998
+ 8997
+(3 rows)
+
+begin; delete from z where id<100; select count(*) from z; update z set a=a+1 where id between 2990 and 3010; select sum(a) from z; rollback;
+BEGIN
+DELETE 100
+ count 
+-------
+  8900
+(1 row)
+
+UPDATE 21
+  sum  
+-------
+ 13371
+(1 row)
+
+ROLLBACK
+drop table z; drop table inh cascade;
+DROP TABLE
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table inh1
+drop cascades to table inh2
+DROP TABLE

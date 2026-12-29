@@ -53,8 +53,8 @@ type backendActivity struct {
 }
 
 // backendActivityRows is pg_stat_get_activity (pgstatfuncs.c). role is the
-// role that asks, 0 for one that may see everything.
-func backendActivityRows(reg *activity.Registry, im *catalog.InMemory, role uint32) []backendActivity {
+// role that asks, 0 for one that may see everything. ctx is nil without a session.
+func backendActivityRows(ctx *Context, reg *activity.Registry, im *catalog.InMemory, role uint32) []backendActivity {
 	if reg == nil {
 		return nil
 	}
@@ -94,6 +94,13 @@ func backendActivityRows(reg *activity.Registry, im *catalog.InMemory, role uint
 			c[actXactStart] = activityTimestamp(b.XactStart)
 		}
 		c[actQueryStart] = activityTimestamp(b.QueryStart)
+		if ctx != nil && !ctx.Now.IsZero() && b.PID == ctx.backendPID() {
+			// They are now() and statement_timestamp() of the session.
+			c[actXactStart] = timestampCell(ctx.Now)
+			if !ctx.StatementNow.IsZero() {
+				c[actQueryStart] = timestampCell(ctx.StatementNow)
+			}
+		}
 		c[actBackendStart] = activityTimestamp(b.BackendStart)
 		c[actStateChange] = activityTimestamp(b.StateChange)
 		c[actClientAddr], c[actClientPort] = orNull(b.ClientAddr), orNull(b.ClientPort)
@@ -113,14 +120,16 @@ func activityTimestamp(v string) string {
 	if err != nil {
 		return catalog.VirtualNull
 	}
-	return t.UTC().Format("2006-01-02 15:04:05.999999-07")
+	return timestampCell(t)
 }
+
+func timestampCell(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05.999999-07") }
 
 // ActivityViewRows makes the rows of pg_stat_activity, pg_stat_ssl or
 // pg_stat_gssapi, which all select from pg_stat_get_activity(NULL).
-func ActivityViewRows(view string, reg *activity.Registry, im *catalog.InMemory, role uint32) [][]string {
+func ActivityViewRows(ctx *Context, view string, reg *activity.Registry, im *catalog.InMemory, role uint32) [][]string {
 	var out [][]string
-	for _, r := range backendActivityRows(reg, im, role) {
+	for _, r := range backendActivityRows(ctx, reg, im, role) {
 		c := &r.cells
 		var row []string
 		switch view {
@@ -157,7 +166,7 @@ func activityViewRowsFor(ctx *Context, tbl *catalog.Table) (rows [][]string, ok 
 	if !ok {
 		return nil, false
 	}
-	return ActivityViewRows(tbl.Name, ctx.Activity, im, currentRoleOID(im, ctx)), true
+	return ActivityViewRows(ctx, tbl.Name, ctx.Activity, im, currentRoleOID(im, ctx)), true
 }
 
 func pgStatGetActivity(ctx *Context, args []Datum) ([]Row, error) {
@@ -167,7 +176,7 @@ func pgStatGetActivity(ctx *Context, args []Datum) ([]Row, error) {
 	}
 	cols, _ := catalog.LookupBuiltinSRFColumns("pg_stat_get_activity")
 	var rows []Row
-	for _, r := range backendActivityRows(ctx.Activity, im, currentRoleOID(im, ctx)) {
+	for _, r := range backendActivityRows(ctx, ctx.Activity, im, currentRoleOID(im, ctx)) {
 		if !args[0].IsNull() && r.cells[actPid] != strconv.FormatInt(args[0].Int, 10) {
 			continue
 		}

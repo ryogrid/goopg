@@ -60,7 +60,11 @@ func (d *foreignDDL) dropSchemaObject(o *ddlOp, name string, behavior parser.Dro
 					}
 				}
 			}
+			follow := publicationMembers(d.ctx)
 			d.im.UnregisterSchema(name, d.dbOid)
+			if err := follow(); err != nil {
+				return err
+			}
 			d.forget(describeClassNamespace, oid)
 			return nil
 		}}
@@ -136,14 +140,10 @@ func (d *foreignDDL) schemaMembers(o *ddlOp, schema string, oid uint32, behavior
 			out = append(out, d.dropOperatorObject(o, op))
 		}
 	}
-	for _, st := range d.im.AllStatistics() {
-		if cmpSchema(st.Schema) != schema {
-			continue
+	for _, st := range d.im.AllStatistics(d.dbOid) {
+		if cmpSchema(st.Schema) == schema {
+			out = append(out, d.dropStatisticsObject(st))
 		}
-		if _, ok := d.im.LookupTableByOID(st.TableOID, d.dbOid); !ok {
-			continue // of another database
-		}
-		out = append(out, d.dropStatisticsObject(st))
 	}
 	for _, f := range d.im.ListUserOperatorFamilies() {
 		if in(f.NamespaceOID) && f.DBOid == d.dbOid {
@@ -200,7 +200,6 @@ func (d *foreignDDL) dropStatisticsObject(st *catalog.StatisticsObject) *dropObj
 }
 
 func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dropObject {
-	schema := userOperatorSchema(d.im, op)
 	operand := func(t string) string {
 		if t == "" || strings.EqualFold(t, "none") {
 			return "none"
@@ -228,7 +227,7 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 			return append(out, d.storedUses(o, op.OID)...)
 		},
 		drop: func() error {
-			if !d.im.DropUserOperator(schema, op.Name, op.LeftType, op.RightType, d.dbOid) {
+			if !d.im.DropUserOperator(op.OID) {
 				return concurrentUpdate()
 			}
 			d.im.DropCompatObject("operator", op.Name+"("+operand(op.LeftType)+","+operand(op.RightType)+")")
@@ -241,7 +240,7 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 func (d *foreignDDL) dropOpFamilyObject(schema string, f *catalog.UserOperatorFamily) *dropObject {
 	fam := d.registered(pgOpfamilyRelOID, f.OID, "operator family", schema, f.Name,
 		func() bool { return d.im.DropUserOperatorFamily(schema, f.Name, f.Method, d.dbOid) },
-		func() { deleteOpclassFamilyRowByOID(d.ctx, pgOpfamilyRelOID, f.OID) })
+		func() { deleteOpclassOrFamily(d.ctx, pgOpfamilyRelOID, f.OID) })
 	fam.desc += d.accessMethod(f.Method)
 	fam.deps = func() (out []*dropObject) {
 		for _, c := range d.im.ListUserOperatorClasses() {
@@ -261,7 +260,7 @@ func (d *foreignDDL) dropOpClassObject(schema string, c *catalog.UserOperatorCla
 		func() bool { return d.im.DropUserOperatorClass(schema, c.Name, c.Method, d.dbOid) },
 		func() {
 			d.im.RemoveOpClass(c.Name)
-			deleteOpclassFamilyRowByOID(d.ctx, pgOpclassRelOID, c.OID)
+			deleteOpclassOrFamily(d.ctx, pgOpclassRelOID, c.OID)
 		})
 	class.desc += d.accessMethod(c.Method)
 	class.auto = true
@@ -319,7 +318,7 @@ type userType struct {
 
 func rangeUserType(r *catalog.RangeType) userType {
 	return userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name,
-		multirange: &userType{oid: r.MultirangeOID, arrayOID: r.MultirangeArrayOID, namespace: r.NamespaceOID, name: r.MultirangeName}}
+		multirange: &userType{oid: r.MultirangeOID, arrayOID: r.MultirangeArrayOID, namespace: r.MultirangeNamespaceOID, name: r.MultirangeName}}
 }
 
 func (d *foreignDDL) userTypes() (out []userType) {
@@ -329,12 +328,12 @@ func (d *foreignDDL) userTypes() (out []userType) {
 		}
 	}
 	for _, c := range d.im.AllCompositeTypes() {
-		if d.im.LookupCompositeType(c.Name, d.dbOid) == c {
+		if d.im.ByBareTypeName().LookupCompositeType(c.Name, d.dbOid) == c {
 			out = append(out, userType{oid: c.OID, arrayOID: c.ArrayOID, namespace: c.NamespaceOID, name: c.Name, base: c.Base})
 		}
 	}
 	for _, r := range d.im.ListRangeTypes() {
-		if have, ok := d.im.LookupRangeType(r.Name, d.dbOid); ok && have == r {
+		if have, ok := d.im.ByBareTypeName().LookupRangeType(r.Name, d.dbOid); ok && have == r {
 			out = append(out, rangeUserType(r))
 		}
 	}
@@ -374,7 +373,7 @@ func (d *foreignDDL) dropTypeObject(o *ddlOp, t userType) *dropObject {
 func (d *foreignDDL) typeDependents(o *ddlOp, t userType, desc string) (out []*dropObject) {
 	array := &dropObject{class: depClassType, oid: t.arrayOID, desc: desc + "[]", auto: true}
 	var ofArray []*dropObject
-	for _, target := range typeDependentObjects(d.ctx, t.name, t.oid, t.arrayOID) {
+	for _, target := range typeDependentObjects(d.ctx, spelledUserType(d.im, t.namespace, t.name), t.oid, t.arrayOID) {
 		if target.dependee.oid != t.oid && target.dependee.oid != t.arrayOID {
 			continue
 		}
@@ -423,7 +422,7 @@ func (d *foreignDDL) typeDependent(o *ddlOp, n *typeDepNode) *dropObject {
 		return &dropObject{class: depClassClass, oid: n.oid, sub: n.subID, ofType: n.comp.OID,
 			desc: "column " + n.column + " of composite type " + d.qualified(cmpSchema(d.im.SchemaNameForOID(n.comp.NamespaceOID)), n.comp.Name),
 			drop: func() error {
-				if d.im.LookupCompositeType(n.comp.Name, d.dbOid) != n.comp {
+				if d.im.ByBareTypeName().LookupCompositeType(n.comp.Name, d.dbOid) != n.comp {
 					return nil // went with its type
 				}
 				return o.dropCompositeAttribute(d.im, n.comp, n.column)

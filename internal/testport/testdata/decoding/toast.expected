@@ -1,0 +1,192 @@
+-- What logical decoding makes of values out of line
+create function val(i int, n int) returns text language sql immutable as $$ select string_agg(md5((i * 1000 + g)::text), '') from generate_series(1, n / 32) g $$;
+CREATE FUNCTION
+create table t (id int primary key, a text, b text, n int);
+CREATE TABLE
+alter table t alter a set storage external;
+ALTER TABLE
+create table f (id int primary key, a text, n int); alter table f replica identity full; alter table f alter a set storage external;
+CREATE TABLE
+ALTER TABLE
+ALTER TABLE
+create table s (id int primary key, a text, n int); alter table s alter a set storage external;
+CREATE TABLE
+ALTER TABLE
+select 1 from pg_create_logical_replication_slot('x', 'test_decoding');
+ ?column? 
+----------
+        1
+(1 row)
+
+\set ch 'select regexp_replace(data, ''([0-9a-f]{20})[0-9a-f]+'', ''\\1..'', ''g'') as d, length(data) from pg_logical_slot_get_changes(''x'', null, null, ''include-xids'', ''0'')'
+insert into t values (1, val(1, 6400), repeat(val(2, 1600), 20), 0), (2, 'short', 'x', 0);
+INSERT 0 2
+:ch;
+                                                          d                                                           | length 
+----------------------------------------------------------------------------------------------------------------------+--------
+ BEGIN                                                                                                                |      5
+ table public.t: INSERT: id[integer]:1 a[text]:'b8c37e33defde51cf91e..' b[text]:'d0fb963ff976f9c37fc8..' n[integer]:0 |  38472
+ table public.t: INSERT: id[integer]:2 a[text]:'short' b[text]:'x' n[integer]:0                                       |     78
+ COMMIT                                                                                                               |      6
+(4 rows)
+
+update t set n = 1;
+UPDATE 2
+:ch;
+                                                       d                                                        | length 
+----------------------------------------------------------------------------------------------------------------+--------
+ BEGIN                                                                                                          |      5
+ table public.t: UPDATE: id[integer]:1 a[text]:unchanged-toast-datum b[text]:unchanged-toast-datum n[integer]:1 |    110
+ table public.t: UPDATE: id[integer]:2 a[text]:'short' b[text]:'x' n[integer]:1                                 |     78
+ COMMIT                                                                                                         |      6
+(4 rows)
+
+update t set b = 'y' where id = 1;
+UPDATE 1
+:ch;
+                                              d                                               | length 
+----------------------------------------------------------------------------------------------+--------
+ BEGIN                                                                                        |      5
+ table public.t: UPDATE: id[integer]:1 a[text]:unchanged-toast-datum b[text]:'y' n[integer]:1 |     92
+ COMMIT                                                                                       |      6
+(3 rows)
+
+update t set a = val(3, 6400) where id = 1;
+UPDATE 1
+:ch;
+                                                d                                                | length 
+-------------------------------------------------------------------------------------------------+--------
+ BEGIN                                                                                           |      5
+ table public.t: UPDATE: id[integer]:1 a[text]:'908c9a564a86426585b2..' b[text]:'y' n[integer]:1 |   6473
+ COMMIT                                                                                          |      6
+(3 rows)
+
+update t set id = 5 where id = 1;
+UPDATE 1
+:ch;
+                                                               d                                                                | length 
+--------------------------------------------------------------------------------------------------------------------------------+--------
+ BEGIN                                                                                                                          |      5
+ table public.t: UPDATE: old-key: id[integer]:1 new-tuple: id[integer]:5 a[text]:unchanged-toast-datum b[text]:'y' n[integer]:1 |    126
+ COMMIT                                                                                                                         |      6
+(3 rows)
+
+delete from t where id = 5;
+DELETE 1
+:ch;
+                   d                   | length 
+---------------------------------------+--------
+ BEGIN                                 |      5
+ table public.t: DELETE: id[integer]:5 |     37
+ COMMIT                                |      6
+(3 rows)
+
+insert into f values (1, val(1, 6400), 0);
+INSERT 0 1
+update f set n = 1;
+UPDATE 1
+update f set a = 'z' where id = 1;
+UPDATE 1
+delete from f;
+DELETE 1
+:ch;
+                                                                                d                                                                                 | length 
+------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------
+ BEGIN                                                                                                                                                            |      5
+ table public.f: INSERT: id[integer]:1 a[text]:'b8c37e33defde51cf91e..' n[integer]:0                                                                              |   6461
+ COMMIT                                                                                                                                                           |      6
+ BEGIN                                                                                                                                                            |      5
+ table public.f: UPDATE: old-key: id[integer]:1 a[text]:'b8c37e33defde51cf91e..' n[integer]:0 new-tuple: id[integer]:1 a[text]:unchanged-toast-datum n[integer]:1 |   6538
+ COMMIT                                                                                                                                                           |      6
+ BEGIN                                                                                                                                                            |      5
+ table public.f: UPDATE: old-key: id[integer]:1 a[text]:'b8c37e33defde51cf91e..' n[integer]:1 new-tuple: id[integer]:1 a[text]:'z' n[integer]:1                   |   6520
+ COMMIT                                                                                                                                                           |      6
+ BEGIN                                                                                                                                                            |      5
+ table public.f: DELETE: id[integer]:1 a[text]:'z' n[integer]:1                                                                                                   |     62
+ COMMIT                                                                                                                                                           |      6
+(12 rows)
+
+begin; insert into s values (1, val(1, 6400), 0); update s set n = 1; update s set n = 2; delete from s; commit;
+BEGIN
+INSERT 0 1
+UPDATE 1
+UPDATE 1
+DELETE 1
+COMMIT
+:ch;
+                                          d                                          | length 
+-------------------------------------------------------------------------------------+--------
+ BEGIN                                                                               |      5
+ table public.s: INSERT: id[integer]:1 a[text]:'b8c37e33defde51cf91e..' n[integer]:0 |   6461
+ table public.s: UPDATE: id[integer]:1 a[text]:unchanged-toast-datum n[integer]:1    |     80
+ table public.s: UPDATE: id[integer]:1 a[text]:unchanged-toast-datum n[integer]:2    |     80
+ table public.s: DELETE: id[integer]:1                                               |     37
+ COMMIT                                                                              |      6
+(6 rows)
+
+begin; insert into s values (1, val(1, 6400), 0); savepoint a; update s set a = val(2, 6400); rollback to a; update s set n = 3; commit;
+BEGIN
+INSERT 0 1
+SAVEPOINT
+UPDATE 1
+ROLLBACK
+UPDATE 1
+COMMIT
+:ch;
+                                          d                                          | length 
+-------------------------------------------------------------------------------------+--------
+ BEGIN                                                                               |      5
+ table public.s: INSERT: id[integer]:1 a[text]:'b8c37e33defde51cf91e..' n[integer]:0 |   6461
+ table public.s: UPDATE: id[integer]:1 a[text]:unchanged-toast-datum n[integer]:3    |     80
+ COMMIT                                                                              |      6
+(4 rows)
+
+:ch;
+ d | length 
+---+--------
+(0 rows)
+
+vacuum full s;
+VACUUM
+:ch;
+   d    | length 
+--------+--------
+ BEGIN  |      5
+ COMMIT |      6
+(2 rows)
+
+update s set n = 4;
+UPDATE 1
+:ch;
+                                        d                                         | length 
+----------------------------------------------------------------------------------+--------
+ BEGIN                                                                            |      5
+ table public.s: UPDATE: id[integer]:1 a[text]:unchanged-toast-datum n[integer]:4 |     80
+ COMMIT                                                                           |      6
+(3 rows)
+
+alter table s add column d int default 7;
+ALTER TABLE
+:ch;
+   d    | length 
+--------+--------
+ BEGIN  |      5
+ COMMIT |      6
+(2 rows)
+
+truncate s;
+TRUNCATE TABLE
+:ch;
+                  d                   | length 
+--------------------------------------+--------
+ BEGIN                                |      5
+ table public.s: TRUNCATE: (no-flags) |     36
+ COMMIT                               |      6
+(3 rows)
+
+select pg_drop_replication_slot('x');
+ pg_drop_replication_slot 
+--------------------------
+ 
+(1 row)
+

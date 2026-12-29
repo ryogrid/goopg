@@ -1,0 +1,216 @@
+-- the attributes of a composite type: their numbers, what ALTER TYPE and ALTER TABLE refuse
+-- because values are stored somewhere, typed tables
+create type ct as (a int, b text, c int);
+CREATE TYPE
+create table t (id int, v ct);
+CREATE TABLE
+alter type ct drop attribute b;
+ALTER TYPE
+select attname, attnum, atttypid, attisdropped, attlen, attalign from pg_attribute where attrelid = 'ct'::regclass order by attnum;
+           attname            | attnum | atttypid | attisdropped | attlen | attalign 
+------------------------------+--------+----------+--------------+--------+----------
+ a                            |      1 |       23 | f            |      4 | i
+ ........pg.dropped.2........ |      2 |        0 | t            |     -1 | i
+ c                            |      3 |       23 | f            |      4 | i
+(3 rows)
+
+select relnatts from pg_class where oid='ct'::regclass;
+ relnatts 
+----------
+        3
+(1 row)
+
+alter type ct add attribute d text;
+ALTER TYPE
+select attname, attnum from pg_attribute where attrelid = 'ct'::regclass order by attnum;
+           attname            | attnum 
+------------------------------+--------
+ a                            |      1
+ ........pg.dropped.2........ |      2
+ c                            |      3
+ d                            |      4
+(4 rows)
+
+alter type ct alter attribute a type bigint;
+ERROR:  cannot alter type "ct" because column "t.v" uses it
+alter type ct add attribute a int;
+ERROR:  column "a" of relation "ct" already exists
+alter type ct add attribute b int, drop attribute c;
+ALTER TYPE
+alter type ct rename attribute a to aa;
+ALTER TYPE
+alter type ct rename attribute aa to b;
+ERROR:  column "b" of relation "ct" already exists
+alter type ct rename attribute nope to b;
+ERROR:  column "nope" does not exist
+alter type ct rename attribute aa to aa;
+ERROR:  column "aa" of relation "ct" already exists
+alter type ct drop attribute nope;
+ERROR:  column "nope" of relation "ct" does not exist
+alter type ct drop attribute if exists nope;
+NOTICE:  column "nope" of relation "ct" does not exist, skipping
+ALTER TYPE
+alter type ct alter attribute nope type int;
+ERROR:  column "nope" of relation "ct" does not exist
+alter type ct alter attribute aa type nope;
+ERROR:  type "nope" does not exist
+LINE 1: alter type ct alter attribute aa type nope;
+                                              ^
+create type c2 as (a int, b text);
+CREATE TYPE
+create table t2 (v c2[]);
+CREATE TABLE
+alter type c2 alter attribute a type bigint;
+ERROR:  cannot alter type "c2" because column "t2.v" uses it
+drop table t2;
+DROP TABLE
+create type c3 as (x c2);
+CREATE TYPE
+create table t3 (y c3);
+CREATE TABLE
+alter type c2 alter attribute a type bigint;
+ERROR:  cannot alter type "c2" because column "t3.y" uses it
+drop table t3;
+DROP TABLE
+alter type c2 alter attribute a type bigint;
+ALTER TYPE
+create domain d2 as c2;
+CREATE DOMAIN
+create table t4 (z d2);
+CREATE TABLE
+alter type c2 alter attribute a type int;
+ERROR:  cannot alter type "c2" because column "t4.z" uses it
+drop table t4;
+DROP TABLE
+alter type c2 alter attribute a type int;
+ALTER TYPE
+create view vv as select row(1,'a')::c2 as q;
+CREATE VIEW
+alter type c2 alter attribute a type bigint;
+ALTER TYPE
+create function fc(c2) returns int language sql as 'select 1';
+CREATE FUNCTION
+alter type c2 alter attribute b type varchar(5);
+ALTER TYPE
+drop function fc(c2);
+DROP FUNCTION
+create table tt of c3;
+CREATE TABLE
+alter type c3 add attribute n int;
+ERROR:  cannot alter type "c3" because it is the type of a typed table
+HINT:  Use ALTER ... CASCADE to alter the typed tables too.
+alter type c3 add attribute n int cascade;
+ALTER TYPE
+\d tt
+                 Table "public.tt"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ x      | c2      |           |          | 
+ n      | integer |           |          | 
+Typed table of type: c3
+
+alter type c3 rename attribute n to m;
+ERROR:  cannot alter type "c3" because it is the type of a typed table
+HINT:  Use ALTER ... CASCADE to alter the typed tables too.
+alter type c3 rename attribute n to m cascade;
+ALTER TYPE
+alter type c3 alter attribute m type text;
+ERROR:  cannot alter type "c3" because it is the type of a typed table
+HINT:  Use ALTER ... CASCADE to alter the typed tables too.
+alter type c3 alter attribute m type text cascade;
+ALTER TYPE
+alter type c3 drop attribute m;
+ERROR:  cannot alter type "c3" because it is the type of a typed table
+HINT:  Use ALTER ... CASCADE to alter the typed tables too.
+alter type c3 drop attribute m cascade;
+ALTER TYPE
+\d tt
+               Table "public.tt"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ x      | c2   |           |          | 
+Typed table of type: c3
+
+alter table tt add column u int;
+ERROR:  cannot add column to typed table
+alter table tt drop column x;
+ERROR:  cannot drop column from typed table
+alter table tt rename column x to u;
+ERROR:  cannot rename column of typed table
+alter table tt alter column x type int;
+ERROR:  cannot alter column type of typed table
+LINE 1: alter table tt alter column x type int;
+                                    ^
+drop table tt;
+DROP TABLE
+create table r1 (a int, b text, c int);
+CREATE TABLE
+create table r2 (id int, r r1);
+CREATE TABLE
+alter table r1 drop column b;
+ALTER TABLE
+alter table r1 add column d int;
+ALTER TABLE
+alter table r1 add column e int default 5;
+ERROR:  cannot alter table "r1" because column "r2.r" uses its row type
+alter table r1 alter column a type bigint;
+ERROR:  cannot alter table "r1" because column "r2.r" uses its row type
+alter table r1 alter column d set default 4;
+ALTER TABLE
+alter table r1 add column f int not null;
+ALTER TABLE
+alter table r1 add column g serial;
+ERROR:  cannot alter table "r1" because column "r2.r" uses its row type
+alter table r1 add column h int generated always as (a+1) stored;
+ERROR:  cannot alter table "r1" because column "r2.r" uses its row type
+alter table r1 rename column a to aa;
+ALTER TABLE
+drop table r2;
+DROP TABLE
+alter table r1 alter column aa type bigint;
+ALTER TABLE
+create type e0 as ();
+CREATE TYPE
+alter type e0 add attribute z int;
+ALTER TYPE
+create table t5 (v e0);
+CREATE TABLE
+alter type e0 drop attribute z;
+ALTER TYPE
+alter type e0 add attribute z2 text;
+ALTER TYPE
+create type rec as (a int);
+CREATE TYPE
+alter type rec add attribute r rec;
+ERROR:  composite type rec cannot be made a member of itself
+alter type rec add attribute r rec[];
+ERROR:  composite type rec cannot be made a member of itself
+alter type rec alter attribute a type rec;
+ERROR:  composite type rec cannot be made a member of itself
+alter type ct alter attribute a set data type bigint cascade;
+ERROR:  column "a" of relation "ct" does not exist
+alter table ct add column q int;
+ERROR:  "ct" is a composite type
+HINT:  Use ALTER TYPE instead.
+alter table t rename to ct;
+ERROR:  relation "ct" already exists
+alter type t add attribute q int;
+ERROR:  "t" is not a composite type
+alter type t rename attribute id to q;
+ALTER TYPE
+comment on column ct.d is 'dd';
+COMMENT
+alter type ct drop attribute aa;
+ALTER TYPE
+select col_description('ct'::regclass, 5), col_description('ct'::regclass, 4);
+ col_description | col_description 
+-----------------+-----------------
+                 | dd
+(1 row)
+
+select pg_describe_object('pg_class'::regclass, 'ct'::regclass, 4), pg_describe_object('pg_class'::regclass, 'ct'::regclass, 1);
+      pg_describe_object       |                    pg_describe_object                    
+-------------------------------+----------------------------------------------------------
+ column d of composite type ct | column ........pg.dropped.1........ of composite type ct
+(1 row)
+

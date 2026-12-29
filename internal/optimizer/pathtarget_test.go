@@ -288,7 +288,7 @@ func TestIndexOnlyPathTargetMatchesWidth(t *testing.T) {
 	if len(needed) != 2 {
 		t.Fatalf("neededColumnsOf = %v, want [k v]", needed)
 	}
-	if !s.addOneIndexOnlyPath(c, rel, tbl, idxs[0], needed, nil, nil, 10000, 100000, 10000) {
+	if !s.addOneIndexOnlyPath(c, rel, tbl, idxs[0], nil, needed, nil, nil, 10000, 100000, 10000) {
 		t.Fatal("addOneIndexOnlyPath declined a covered index; the fixture is wrong")
 	}
 	p := rel.Pathlist[len(rel.Pathlist)-1]
@@ -1217,6 +1217,9 @@ func slice3Q9Catalog(t *testing.T) catalog.Catalog {
 		for i, cn := range cols {
 			if nd, ok := slice3Q9KeyNDistinct[cn]; ok {
 				colStats[i] = catalog.ColumnStats{NDistinct: nd}
+			}
+			if cn == "p_name" { // as many parts are green
+				colStats[i].MCV = []catalog.MCVEntry{{Value: "green", Frequency: 0.05}}
 			}
 		}
 		c.SetTableStats(tbl, &catalog.TableStats{RowCount: rows[name], Pages: int(rows[name] / 100), Analyzed: true, Columns: colStats})

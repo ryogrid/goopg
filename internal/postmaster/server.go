@@ -28,6 +28,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -136,6 +137,9 @@ type Config struct {
 	// mirroring upstream's immediate (SIGQUIT) shutdown.
 	// See docs/design/root-0037-nightly-server-shutdown-ladder.md.
 	ShutdownDeadline time.Duration
+	// LockFileRecheck is how often postmaster.pid is checked to still name
+	// this server; zero is the postmaster's minute.
+	LockFileRecheck time.Duration
 
 	// Policy decides whether to admit a connection based on the
 	// (conn-type, remote, database, user) tuple from the StartupMessage.
@@ -273,6 +277,10 @@ type Config struct {
 	// have exited and before the walsenders finish, so standbys receive
 	// the checkpoint record (M0149-0015).
 	ShutdownCheckpoint func()
+	// BeforeShutdownCheckpoint, when set, writes the WAL that a stop adds
+	// before its checkpoint. Run calls it before the logical walsenders
+	// finish, so that they send it and end where the checkpoint begins.
+	BeforeShutdownCheckpoint func()
 	// RecoveredPrepared are the prepared transactions the runtime restored
 	// at startup; COMMIT/ROLLBACK PREPARED can finish them (M0149-0015a).
 	RecoveredPrepared []initdb.RecoveredPrepared
@@ -382,6 +390,9 @@ func (c *Config) defaults() {
 	if c.HandshakeTimeout == 0 {
 		c.HandshakeTimeout = 30 * time.Second
 	}
+	if c.LockFileRecheck == 0 {
+		c.LockFileRecheck = time.Minute
+	}
 	if c.ShutdownDeadline == 0 {
 		c.ShutdownDeadline = 120 * time.Second
 	}
@@ -404,6 +415,10 @@ func (c *Config) defaults() {
 //
 // Once Run returns, the Server cannot be restarted.
 type Server struct {
+	// databaseDDLEnd is the end of the last commit of commitDatabaseDDL that
+	// the standbys must have.
+	databaseDDLEnd atomic.Uint64
+
 	// unixSocketDirs lists the directories whose client socket was
 	// created; the first is postmaster.pid's socket-directory line.
 	unixSocketDirs []string
@@ -433,6 +448,9 @@ type Server struct {
 	// (or at once on an immediate stop) and closes their connections.
 	walsndConnWG     sync.WaitGroup
 	walsndStopping   chan struct{}
+	// logicalStopping is closed before the shutdown checkpoint: logical
+	// walsenders end first (ShutdownXLOG).
+	logicalStopping  chan struct{}
 	walsndStopOnce   sync.Once
 	walsndHardCtx    context.Context
 	walsndHardCancel context.CancelFunc
@@ -462,6 +480,10 @@ type Server struct {
 	// controlListener is the operator-facing command socket; nil
 	// when DataDir is unset (in-process tests).
 	controlListener *control.Listener
+	// lockFileDone is closed when nothing changes postmaster.pid's status
+	// line any more; ownLockFile is set when Run created that file itself.
+	lockFileDone chan struct{}
+	ownLockFile  bool
 	controlPath     string
 
 	// pc is the cross-session normalized-query plan cache. M0098-0005.
@@ -510,6 +532,7 @@ func New(cfg Config) *Server {
 		notify:        newNotifyHub(),
 		preparedXacts: newPreparedXactStore(),
 		walsndStopping: make(chan struct{}),
+		logicalStopping: make(chan struct{}),
 		logStmtLevel:  lvl,
 	}
 	if !ok {
@@ -636,6 +659,7 @@ func New(cfg Config) *Server {
 			SystemID:       cfg.SystemID,
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
+			LogicalStopping: s.logicalStopping,
 			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
 			LogStandbySnapshot: func() error {
 				return executor.LogStandbySnapshot(cfg.WAL, cfg.TxnMgr)
@@ -674,6 +698,13 @@ func New(cfg Config) *Server {
 			WALSegmentSize: cfg.WALSegmentSize,
 			Checkpointer:   cfg.Checkpointer,
 			IsStandby:      func() bool { return s.cfg.IsStandby != nil && s.cfg.IsStandby() },
+			ReplayLSN: func() uint64 {
+				if s.cfg.RecoveryLSNs == nil {
+					return 0
+				}
+				_, replay := s.cfg.RecoveryLSNs()
+				return replay
+			},
 		}, s.writeQueryError),
 	)
 	s.AddRecoveredPrepared(cfg.RecoveredPrepared)
@@ -759,8 +790,21 @@ func (s *Server) Run(ctx context.Context) error {
 	// Start the apply-worker auto-launcher if logical replication
 	// is wired. M0103-0002. Lifetime is bound to runCtx so a STOP
 	// from the control plane drains every in-flight apply worker.
+	var launcherDone chan struct{}
 	if s.applyLauncher != nil && s.maxLogicalReplicationWorkers() > 0 {
-		go s.applyLauncher.Run(runCtx)
+		launcherDone = make(chan struct{})
+		go func() {
+			defer close(launcherDone)
+			s.applyLauncher.Run(runCtx)
+		}()
+	}
+	// The apply workers write WAL, so they end before the walsenders do
+	// (PM_STOP_BACKENDS, PM_WAIT_BACKENDS).
+	waitBackends := func() {
+		s.connWG.Wait()
+		if launcherDone != nil {
+			<-launcherDone
+		}
 	}
 
 	// Start the autovacuum launcher if configured.
@@ -787,7 +831,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.shutdownDeadline > 0 {
 		done := make(chan struct{})
 		go func() {
-			s.connWG.Wait()
+			waitBackends()
 			close(done)
 		}()
 		select {
@@ -821,7 +865,7 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		}
 	} else {
-		s.connWG.Wait()
+		waitBackends()
 	}
 
 	s.finishWalsenders()
@@ -856,12 +900,26 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 	if len(s.unixSocketDirs) > 0 {
 		clog.SocketDir = s.unixSocketDirs[0]
 	}
-	if err := control.WritePIDFile(dir, clog); err != nil {
-		return fmt.Errorf("write pidfile: %w", err)
+	// goopg start took the lock file before it touched the directory and
+	// removes it as its last act (UnlinkLockFiles), after the shutdown
+	// checkpoint: a server that is still writing must keep a successor out.
+	// Only a server run without goopg start takes and removes the file here.
+	if prev, err := control.ParsePIDFile(dir); err == nil && control.OwnsDataDirLockFile(dir) {
+		clog.StartedAt = prev.StartedAt
+		if err := control.UpdateDataDirLockFile(dir, clog); err != nil {
+			return fmt.Errorf("write pidfile: %w", err)
+		}
+	} else {
+		if err := control.CreateDataDirLockFile(dir, clog); err != nil {
+			return fmt.Errorf("write pidfile: %w", err)
+		}
+		s.ownLockFile = true
 	}
 	cl, err := control.NewListener(socketPath)
 	if err != nil {
-		_ = control.RemovePIDFile(dir)
+		if s.ownLockFile {
+			_ = control.RemoveDataDirLockFile(dir)
+		}
 		return fmt.Errorf("control listener: %w", err)
 	}
 	cl.OnStop = func() error {
@@ -905,23 +963,39 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 	// AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, …) does on every PM
 	// state change: pg_ctl start -w waits for "ready" (or "standby") in the
 	// file, not on the control socket. M0095-0004b1.
+	s.lockFileDone = make(chan struct{})
 	go func(pf control.PIDFile, status func() string) {
-		last := ""
+		defer close(s.lockFileDone)
+		write := func(st string) error {
+			pf.Status = st
+			return control.UpdateDataDirLockFile(dir, pf)
+		}
+		last, checked := "", time.Now()
 		tick := time.NewTicker(100 * time.Millisecond)
 		defer tick.Stop()
 		for {
 			if st := status(); st != last {
-				// Never recreate a pidfile shutdown already removed.
-				if _, err := os.Stat(filepath.Join(dir, control.PIDFileName)); err != nil {
-					return
-				}
-				pf.Status = st
-				if err := control.WritePIDFile(dir, pf); err == nil {
+				if write(st) == nil {
 					last = st
+				}
+			}
+			// ServerLoop: once a minute, see that the lock file still names
+			// this server. One whose directory another server took over must
+			// stop, and write nothing more into it.
+			if time.Since(checked) >= s.cfg.LockFileRecheck {
+				checked = time.Now()
+				ok, err := control.RecheckDataDirLockFile(dir)
+				if err != nil {
+					s.cfg.Logger.Error(err.Error())
+				}
+				if !ok {
+					s.StopImmediate("performing immediate shutdown because data directory lock file is invalid")
+					return
 				}
 			}
 			select {
 			case <-runCtx.Done():
+				_ = write("stopping") // PM_STATUS_STOPPING
 				return
 			case <-tick.C:
 			}
@@ -1131,8 +1205,14 @@ func (s *Server) stopControlPlane() {
 		_ = s.controlListener.Close()
 		s.controlListener = nil
 	}
-	if s.cfg.DataDir != "" {
-		_ = control.RemovePIDFile(s.cfg.DataDir)
+	if s.lockFileDone != nil {
+		// The goroutine that writes the status line must be gone before the
+		// file is removed.
+		(*s.runCancel.Load())()
+		<-s.lockFileDone
+	}
+	if s.ownLockFile {
+		_ = control.RemoveDataDirLockFile(s.cfg.DataDir)
 	}
 }
 
@@ -1270,10 +1350,19 @@ func (t *connTrack) done() {
 }
 
 // finishWalsenders is the walsender half of a shutdown: after the regular
-// backends have gone, write the shutdown checkpoint (unless this is an
-// immediate stop), let the walsenders send it and confirm (WalSndDone),
-// then close their connections.
+// backends have gone, let the logical walsenders finish, write the shutdown
+// checkpoint (unless this is an immediate stop), let the physical walsenders
+// send it and confirm (WalSndDone), then close their connections.
 func (s *Server) finishWalsenders() {
+	if !s.immediateStopping.Load() {
+		if s.cfg.BeforeShutdownCheckpoint != nil {
+			s.cfg.BeforeShutdownCheckpoint()
+		}
+		close(s.logicalStopping)
+		if s.replHandler != nil {
+			s.replHandler.WaitLogicalStreams(s.walsndHardCtx.Done())
+		}
+	}
 	if !s.immediateStopping.Load() && s.cfg.ShutdownCheckpoint != nil {
 		s.cfg.ShutdownCheckpoint()
 	}
@@ -1557,6 +1646,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			clientAddr = taddr.IP.String()
 			clientPort = fmt.Sprintf("%d", taddr.Port)
 		}
+		serverAddr, serverPort := "", ""
+		if taddr, ok := raw.LocalAddr().(*net.TCPAddr); ok {
+			serverAddr, serverPort = taddr.IP.String(), strconv.Itoa(taddr.Port)
+		}
 		// RegisterAt (not Register): procNum here is the SAME TxnMgr conn-slot
 		// value used below for WaitEventStart/UpdateState/PIDForProcNum on this
 		// connection's hot path. Register's own PID-hash slot is an independent
@@ -1583,6 +1676,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			ApplicationName: app,
 			ClientAddr:      clientAddr,
 			ClientPort:      clientPort,
+			ServerAddr:      serverAddr,
+			ServerPort:      serverPort,
 			BackendStart:    time.Now().UTC().Format(time.RFC3339Nano),
 			State:           "active",
 			BackendType:     backendType,
@@ -2186,6 +2281,7 @@ func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxSta
 
 func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string, scramKeys *auth.SCRAMKeys) {
 	extended := newExtendedState()
+	defer extended.dropPortals()
 	// do_pg_abort_backup at backend exit: a session that called
 	// pg_backup_start and disconnects without pg_backup_stop ends its backup
 	// (the ProcArray slot is reused by the next connection). M0149-0077k.
@@ -2202,6 +2298,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	extended.ProcNum = procNum                                                                   // thread through to executeExtendedQueryViaExecutor
 	extended.DBName = dbName                                                                     // scopes pg_extension per database (M0110-0003 gap #7c)
 	connTx := &connTxState{SessCtx: sessCtx, ProcNum: procNum, DBName: dbName, AdvisoryID: sess} // per-connection explicit transaction state (M0096-0005); DBName scopes pg_extension (M0110-0003 gap #7c); AdvisoryID = stable advisory-lock owner identity (M0118-0003)
+	extended.connTx = connTx
 	// LoginUser/SessionUser seed the session_user()/current_user() identity
 	// from the same StartupMessage "user" value already written into the
 	// session_authorization GUC (server.go, checkAuth caller) so the two
@@ -2222,9 +2319,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		return func(schema string) bool { return executor.SchemaUsable(s.sessionCatalog(sess), role, dbOid, schema) }
 	}
 	// PostgresMain reports STATE_IDLE before it reads the first command
-	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
-	// run a replication command yet shows state idle. M0149-0078c.
-	if reg := s.cfg.Activity; reg != nil && isReplication {
+	// (pgstat_report_activity(STATE_IDLE, NULL)), so a session or walsender that
+	// has not run a command yet shows state idle. M0149-0078c.
+	if reg := s.cfg.Activity; reg != nil {
 		reg.UpdateState(procNum, "idle", "")
 	}
 	// set_config_option's PGC_SUSET check: a non-superuser role may SET /
@@ -2259,7 +2356,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		}
 	}
 	connTx.Modules = executor.NewSessionModules(info)
-	s.installXactHooks(w, connTx)
+	s.installXactHooks(w, sess, connTx)
 	// Runs after the deferred rollback of an open transaction below, which the
 	// modules take part in.
 	defer connTx.Modules.Close()
@@ -2357,6 +2454,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.writeTerminationFatal(w, logger, entry, dbName)
 		}
 	}
+	w.Ending = func() bool { return ctx.Err() != nil }
+	w.QueryContext = func() context.Context {
+		queryCtx, cancel := context.WithCancel(ctx)
+		entry.setQueryCancel(cancel)
+		return queryCtx
+	}
 	w.Terminated = func() bool {
 		if ctx.Err() == nil {
 			return false
@@ -2438,6 +2541,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		if extended.syncRequired && f.Type != libpq.MsgSync && f.Type != libpq.MsgTerminate {
 			continue
 		}
+		sess.AcceptReload()
 		s.refreshSessionRole(connTx)
 		connTx.Modules.MessageStart()
 		switch f.Type {
@@ -2446,7 +2550,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgQuery:
 			// Create a per-query cancellable context and register its
 			// cancel function so an incoming CancelRequest can fire it.
-			queryCtx, queryCancel := context.WithCancel(ctx)
+			queryCtx, cancelCause := context.WithCancelCause(ctx)
+			queryCancel := func() { cancelCause(nil) }
 			entry.setQueryCancel(queryCancel)
 
 			// Replication-mode connections route MsgQuery through the
@@ -2528,10 +2633,23 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// handler returns, before the loop reads the next frame.
 			var eofWatch *clientEOFWatch
 			if !isReplication {
-				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
+				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			usage := startStatementUsage(sess)
-			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
+			var nextCopyIn *copyInState
+			var err error
+			if em := portalError(extended.dropPortal(""), ""); em != nil {
+				failExplicitBlock(connTx)
+				sess.SetPipelining(false)
+				if err = s.writeExtendedMessageError(w, em); err == nil {
+					err = cmp.Or(w.ReadyForQueryAfterError(), errQueryErrorSent)
+				}
+			} else if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				err = errQueryErrorSent
+			} else {
+				nextCopyIn, err = s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
+			}
+			extended.endPortals()
 			eofWatch.Stop()
 			endQuery := func() {
 				entry.clearQueryCancel()
@@ -2586,6 +2704,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// libpq PQfn, used by the lo_* client API). See fastpath.go.
 			queryCtx, queryCancel := context.WithCancel(ctx)
 			entry.setQueryCancel(queryCancel)
+			if s.queryEndsPipeline(queryCtx, w, sess, connTx) {
+				entry.clearQueryCancel()
+				queryCancel()
+				break
+			}
 			ferr := s.handleFunctionCall(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			entry.clearQueryCancel()
 			queryCancel()
@@ -2643,7 +2766,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				extended.syncRequired = true
 			}
 		case libpq.MsgExecute:
-			queryCtx, queryCancel := context.WithCancel(ctx)
+			queryCtx, cancelCause := context.WithCancelCause(ctx)
+			queryCancel := func() { cancelCause(nil) }
 			entry.setQueryCancel(queryCancel)
 			// Same client-EOF watcher as the MsgQuery path: an extended-
 			// protocol Execute is where the long-running work happens.
@@ -2651,7 +2775,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// behind Execute (Sync etc.) are untouched.
 			var eofWatch *clientEOFWatch
 			if !isReplication {
-				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
+				eofWatch = startClientEOFWatch(raw, func() { cancelCause(libpq.ErrClientGone) }, logger)
 			}
 			em, err := s.handleExecuteFrame(queryCtx, extended, f.Payload, w, sess, connTx)
 			eofWatch.Stop()
@@ -2679,6 +2803,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgClose:
 			em := s.handleCloseFrame(extended, f.Payload)
 			if em != nil {
+				failExplicitBlock(connTx)
 				if err := s.writeExtendedMessageError(w, em); err != nil {
 					return
 				}
@@ -2692,7 +2817,18 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			extended.syncRequired = false
 			// finish_xact_command at Sync ends the pipeline's implicit block.
 			// M0095-0004i5a.
+			syncCtx, syncCancel := context.WithCancel(ctx)
+			entry.setQueryCancel(syncCancel)
+			em := s.endPipeline(syncCtx, w, sess, connTx)
+			entry.clearQueryCancel()
+			syncCancel()
 			sess.SetPipelining(false)
+			extended.endPortals()
+			if em != nil {
+				if err := s.writeExtendedMessageError(w, em); err != nil {
+					return
+				}
+			}
 			// Deliver queued LISTEN/NOTIFY notifications at this command
 			// boundary, before ReadyForQuery — mirroring the simple path's
 			// deliverNotifications before its ReadyForQuery (dispatch.go:1113).

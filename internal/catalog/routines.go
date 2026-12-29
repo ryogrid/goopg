@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Routine is one user-defined routine (function in Stage A;
@@ -32,6 +33,9 @@ import (
 // PL/pgSQL interpreter consumes ArgTypes / ReturnType / Language /
 // Body once those slices land.
 type Routine struct {
+	// InputCollation is the collation of a call (fncollation) in the copy that the
+	// call runs, "" for the default one.
+	InputCollation string
 	OID             uint32
 	Schema          string
 	Name            string
@@ -138,6 +142,9 @@ type Routine struct {
 	// (M0122-0007 4e-shaped fix, mirrors follow-up 36/37's ForeignServer/
 	// UserMapping DBOid fields).
 	DBOid uint32
+
+	// PolymorphicResult is set in a copy whose ReturnType is that of one call.
+	PolymorphicResult bool
 }
 
 // OwnerOrDefault returns r.Owner, falling back to the bootstrap superuser OID
@@ -1103,6 +1110,13 @@ func (rs *Routines) Retype(r *Routine, args []Type, schemas, defaults []string, 
 	}
 }
 
+// SetTexts changes the defaults of the parameters and the body of a routine.
+func (rs *Routines) SetTexts(r *Routine, defaults []string, body string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r.ArgDefaults, r.Body = defaults, body
+}
+
 // SetSchema changes the Schema of a routine (ALTER FUNCTION/PROCEDURE/
 // ROUTINE ... SET SCHEMA). Schema is part of both indices' keys, so this
 // re-keys byKey/byName exactly like RenameRoutine, just on Schema instead of
@@ -1410,8 +1424,8 @@ func OwnCompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	return nil, false
 }
 
-// compositeColumnType is CompositeFieldType with the schema of a domain, since two
-// schemas can have one of the same name.
+// compositeColumnType is CompositeFieldType with the schema of a domain and the row
+// type of a table, since two schemas can have one of the same name.
 func compositeColumnType(cat Catalog, colType string) Type {
 	t := CompositeFieldType(colType)
 	name, _, _ := strings.Cut(colType, "[")
@@ -1421,16 +1435,32 @@ func compositeColumnType(cat Catalog, colType string) Type {
 	}
 	name = strings.ReplaceAll(strings.TrimSpace(name), " . ", ".")
 	if im := BaseInMemory(cat); im != nil {
-		if d, ok := im.LookupDomain(name, databaseOf(cat)); ok {
+		if d, ok := im.LookupDomain(name, DatabaseOf(cat)); ok {
 			t.Name = im.DomainReference(d)
+			return t
+		}
+		schema, rel, _ := strings.Cut(name, ".")
+		if im.UserTypeOID(t.Name, DatabaseOf(cat)) != 0 {
+			return t
+		}
+		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}, DatabaseOf(cat)); ok {
+			t.RowTypeOID = tbl.RowTypeOID
 		}
 	}
 	return t
 }
 
-func databaseOf(cat Catalog) uint32 {
-	if sp, ok := cat.(*SearchPathCatalog); ok {
-		return NamespaceDBOid(sp.DBOid)
+// DatabaseOf is the database of the session of cat.
+func DatabaseOf(cat Catalog) uint32 {
+	for cat != nil {
+		if sp, ok := cat.(*SearchPathCatalog); ok {
+			return NamespaceDBOid(sp.DBOid)
+		}
+		u, ok := cat.(interface{ Unwrap() Catalog })
+		if !ok {
+			break
+		}
+		cat = u.Unwrap()
 	}
 	return DefaultDBOid
 }
@@ -1438,7 +1468,7 @@ func databaseOf(cat Catalog) uint32 {
 // DomainBase is the type under t if t is a domain, else t.
 func DomainBase(cat Catalog, t Type) Type {
 	if im := BaseInMemory(cat); im != nil && !t.IsArray {
-		if base, ok := im.DomainBaseType(t.Name, databaseOf(cat)); ok {
+		if base, ok := im.DomainBaseType(t.Name, DatabaseOf(cat)); ok {
 			return base
 		}
 	}
@@ -1472,7 +1502,7 @@ func CompositeFieldType(colType string) Type {
 	// composite field was 42809 "… which is not a composite type"
 	// (subscription/t/002_types.pl, M0149-0046j).
 	if i := strings.LastIndexByte(s, '.'); i >= 0 {
-		s = s[i+1:]
+		_, s = sqlkeywords.QualifyTypeName(strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+1:]))
 	}
 	return Type{Name: strings.Join(strings.Fields(s), " "), Args: args, IsArray: isArray}
 }
@@ -1567,4 +1597,14 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 		colName = colAliases[0]
 	}
 	return []Column{{Name: colName, Type: Type{Name: retTypeName}, Ordinal: 0}}
+}
+
+// WithInputCollation is r for a call with an input collation.
+func (r *Routine) WithInputCollation(name string) *Routine {
+	if r == nil || r.InputCollation == name {
+		return r
+	}
+	cp := *r
+	cp.InputCollation = name
+	return &cp
 }

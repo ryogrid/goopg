@@ -486,6 +486,12 @@ jb #>> '{a,b}' = 'x'	-	local
 jb #> '{a,b}' IS NOT NULL	-	local
 jsonb_typeof(jb) = 'object'	-	local
 jsonb_array_length(jb) = 1	((jsonb_array_length(jb) = 1))	
+jb['a'] = '1'	(((jb['a'::text]) = '1'::jsonb))	
+jb['a'][1] = '1'	(((jb['a'::text][1]) = '1'::jsonb))	
+jb[t][c1] IS NULL	(((jb[t][c1]) IS NULL))	
+jb[t || 'x'] = '1'	(((jb[(t || 'x')]) = '1'::jsonb))	
+jb['a'::varchar] = '1'	(((jb['a'::text]) = '1'::jsonb))	
+(jb->'a')['b'] = '1'	-	local
 e = 'foo'	-	local
 e = 'it''s'	-	local
 e = 'foo'::user_enum	-	local

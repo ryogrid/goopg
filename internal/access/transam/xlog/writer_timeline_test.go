@@ -104,7 +104,7 @@ func TestSwitchTimelineResumesAtEndOfLog(t *testing.T) {
 		t.Errorf("first new record xl_prev = %X, want %X (the last replayed record)", hdr.Prev, lastStart-1)
 	}
 
-	recs, err := readAllUncached(dir, 0)
+	recs, err := ReadAll(dir, 0)
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}

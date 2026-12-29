@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -85,6 +86,9 @@ func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having E
 	return best, filtered, nil
 }
 
+// errNoGroupPaths ends groupPartitions without paths.
+var errNoGroupPaths = errors.New("no paths for the groups of a partition")
+
 // groupPartitions is create_partitionwise_grouping_paths: the appends of the
 // grouped partitions of the input of agg, in the columns of agg. The groups are
 // partial ones if full is false. The relation is nil if there are none.
@@ -93,15 +97,15 @@ func groupPartitions(agg *Aggregate, having Expr, grouped *RelOptInfo, cat catal
 	if input == nil {
 		return nil, false, nil
 	}
-	live, below := 0, false
+	live, below := 0, false // below: of a member with paths of its own
 	for _, m := range input.part.members {
 		if m != nil {
 			live++
-			below = m.rel.part != nil
+			below = m.rel.part != nil || m.foreign != nil
 		}
 	}
 	if live < 2 && !below {
-		return nil, false, nil // the Append would not be there
+		return nil, false, nil // nothing is gained: the Append would not be there
 	}
 	partial := agg.Mode == AggModePartial
 	full = !partial && groupedByPartition(agg, input.part)
@@ -113,25 +117,45 @@ func groupPartitions(agg *Aggregate, having Expr, grouped *RelOptInfo, cat catal
 	parent.NCols, parent.AvgVarBytes = grouped.NCols, grouped.AvgVarBytes
 	parent.ConsiderStartup = tupleFraction > 0
 	parent.baseLeaf = agg // the columns of the paths
-	var rels []*RelOptInfo
+	var members []*relMember
+	var keys []any
+	nested := false
 	for _, m := range input.part.members {
-		if m == nil {
-			continue
+		if m != nil {
+			members, keys = append(members, m), append(keys, nil)
+			nested = nested || m.rel.part != nil
+			if !split && m.foreign != nil {
+				keys[len(keys)-1] = m.foreign.rel.foreign.waitsFor()
+			}
 		}
-		g := newPartGrouping(agg, input, m, split)
+	}
+	if nested {
+		clear(keys) // the partitions below have their own loops
+	}
+	rels := make([]*RelOptInfo, len(members))
+	err = planStateOf(cat).overlappedErr(keys, func(i int) error {
+		g := newPartGrouping(agg, input, members[i], split)
 		if g == nil {
-			return nil, false, nil
+			return errNoGroupPaths
 		}
 		g.rel.ConsiderStartup = parent.ConsiderStartup
-		if err := g.addPaths(m, having, cat, cp, ps, tupleFraction); err != nil {
-			return nil, false, err
+		if err := g.addPaths(members[i], having, cat, cp, ps, tupleFraction); err != nil {
+			return err
 		}
 		if len(g.rel.Pathlist) == 0 {
-			return nil, false, nil
+			return errNoGroupPaths
 		}
 		setCheapest(g.rel)
-		parent.Rows += g.rel.CheapestTotal.Rows
-		rels = append(rels, g.rel)
+		rels[i] = g.rel
+		return nil
+	})
+	if err == errNoGroupPaths {
+		return nil, false, nil
+	} else if err != nil {
+		return nil, false, err
+	}
+	for _, r := range rels {
+		parent.Rows += r.CheapestTotal.Rows
 	}
 	s := &searchCtx{nrels: 2, cp: cp, cat: cat, tupleFraction: tupleFraction}
 	s.addMemberAppends(parent, nil, rels, nil)
@@ -377,7 +401,7 @@ func addFinalGroupingPaths(grouped, partial *RelOptInfo, agg *Aggregate, cp cost
 		serial, final := *agg, *agg
 		final.Mode, final.PartialEmit, final.PartialSource = AggModeFinal, true, &serial
 		final.InputTarget, final.InputTargetKnown = nil, false
-		width := aggInputPGWidth(agg.Child, agg)
+		width := partialGroupPGWidth(agg.Child, agg)
 		addPath(grouped, &Path{Kind: PathAgg, AggStrategy: strategy, Agg: &final, Rel: grouped, Rows: grouped.Rows,
 			Cost: costAggClause(cp, strategy, in.Rows, in.Cost.Startup, in.Cost.Total, len(agg.GroupExprs), grouped.Rows,
 				len(agg.Aggs), width, aggClauseCosts(cp, agg, aggSplitFinalDeserial)),

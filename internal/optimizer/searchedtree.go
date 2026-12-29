@@ -271,11 +271,6 @@ func (u *pathkeyUsefulness) confirmedIn(out Schema) *pathkeyUsefulness {
 //     row-preserving *Result is still excluded — conservative, and the
 //     fail-closed direction (legacy seed) for a shape outside the measured
 //     Sort(Project(Join)) family.
-//
-// *LockRows* passes only UNCAPPED (`LimitCount`/`OffsetCount` nil): a Limit
-// lifted above it (plan.go:2320-2345) caps the locked rows at LIMIT+OFFSET,
-// so the aggregate's input is not the search rel's rows. The capped ×2 stop
-// cases in the unit test pin this gate.
 func searchedJoinInputRelOf(n Node) *RelOptInfo {
 	// Bounded like searchedRelOf: the wrapper chain is a handful of unary
 	// nodes, and the depth cap makes a cycle impossible to hang on.
@@ -305,9 +300,6 @@ func searchedJoinInputRelOf(n Node) *RelOptInfo {
 		case *OrdinalityWrap:
 			n = x.Child
 		case *LockRows:
-			if x.LimitCount != nil || x.OffsetCount != nil {
-				return nil
-			}
 			n = x.Child
 		default:
 			return nil
@@ -582,6 +574,7 @@ func searchedBoundaryRebuild(p *Path, exemplar Schema) (r Node) {
 		// signal is not lost because the same path stays priced and the
 		// producer bug it names is still reachable through the search.
 		if rec := recover(); rec != nil {
+			raiseAgain(rec)
 			if dpTraceEnabled() {
 				fmt.Fprintf(os.Stderr, "DPPATH boundaryrebuild declined: %v\n", rec)
 			}
@@ -632,7 +625,7 @@ func searchedBoundaryRebuild(p *Path, exemplar Schema) (r Node) {
 	// clause, a parameterised scan's rebased Filter) are made here, after
 	// the seam oriented the committed tree; give them the same order.
 	if p.Rel != nil {
-		applyECOrientation(r, p.Rel.ecWant)
+		finishSearched(r, p.Rel)
 	}
 	return r
 }

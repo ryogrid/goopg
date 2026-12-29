@@ -1,10 +1,12 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // ExprResultType resolves the STATIC result type of a resolved planner Expr —
@@ -46,7 +48,11 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		return x.Type, true
 	case *CTIDExpr:
 		return catalog.Type{Name: "tid"}, true
+	case *ExecParamRef: // an outer column, as subplan_lower.go leaves it
+		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *ParamRef:
+		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
+	case *NullConst:
 		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *CastExpr:
 		if x.TargetType == "" {
@@ -74,6 +80,9 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 	case *StringConst:
 		// PG types a bare string literal UNKNOWN and lets coercion settle it;
 		// once it reaches an index expression it has been resolved to text.
+		if !x.IsUntyped() {
+			return x.Type, true // the value of a folded call
+		}
 		return catalog.Type{Name: "text"}, true
 	case *BooleanConst:
 		return catalog.Type{Name: "bool"}, true
@@ -108,9 +117,63 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 	case *BinaryOp:
 		return binaryOpResultType(x)
 	case *FuncCall:
+		if t, ok := arrayCallResultType(x); ok {
+			return t, true
+		}
 		return funcCallResultType(x)
+	case *ArraySubqueryExpr:
+		if x.Plan == nil {
+			return catalog.Type{}, false
+		}
+		out := x.Plan.Output()
+		if len(out) == 0 || out[0].Type.Name == "" || out[0].Type.Name == UnknownTypeName {
+			return catalog.Type{}, false
+		}
+		return arrayOf(out[0].Type), true
 	}
 	return catalog.Type{}, false
+}
+
+// arrayOf is the type of an array of t; one of arrays is of the same type.
+func arrayOf(t catalog.Type) catalog.Type {
+	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), IsArray: true}
+}
+
+// arrayCallResultType is enforce_generic_type_consistency for a call of a built-in
+// function that returns an array, if all functions of the name and the number of
+// arguments return the same type. `||` needs it: beside an array, a value is an element.
+func arrayCallResultType(x *FuncCall) (catalog.Type, bool) {
+	if x.ReturnType != "" || x.Star || x.Variadic {
+		return catalog.Type{}, false
+	}
+	elem, poly, decides := parsefunc.BuiltinArrayResult(x.Name, len(x.Args))
+	if name := builtinTypeName(elem); name != "" {
+		return catalog.Type{Name: name, IsArray: true}, true
+	}
+	if !poly {
+		return catalog.Type{}, false
+	}
+	common := ""
+	for i, a := range decides {
+		if !a || isUntypedLiteral(x.Args[i]) {
+			continue
+		}
+		t, ok := ExprResultType(x.Args[i])
+		if !ok {
+			return catalog.Type{}, false
+		}
+		name := commonTypeCanonical(strings.TrimSuffix(t.Name, "[]"))
+		if common != "" && name != common {
+			if name, ok = setOpCommonTypeName(common, name); !ok {
+				return catalog.Type{}, false
+			}
+		}
+		common = name
+	}
+	if common == "" {
+		return catalog.Type{}, false
+	}
+	return catalog.Type{Name: common, IsArray: true}, true
 }
 
 // caseExprResultType takes the type of the first branch that resolves. PG
@@ -124,7 +187,17 @@ func caseExprResultType(x *CaseExpr) (catalog.Type, bool) {
 			continue
 		}
 		if t, ok := ExprResultType(w.Then); ok {
-			return t, true
+			if len(t.Args) == 0 {
+				return t, true
+			}
+			vals := []Expr{x.Else} // without ELSE it is NULL, which has no length
+			if x.Else == nil {
+				vals[0] = &NullConst{}
+			}
+			for _, w := range x.Whens {
+				vals = append(vals, w.Then)
+			}
+			return withoutUncommonTypmod(t, vals), true
 		}
 	}
 	if x.Else != nil {
@@ -139,8 +212,8 @@ func unaryOpResultType(x *UnaryOp) (catalog.Type, bool) {
 	switch x.Op {
 	case parser.OpNot:
 		return catalog.Type{Name: "bool"}, true
-	case parser.OpUnaryNeg, parser.OpUnaryPos:
-		// Unary +/- preserve the operand's type (PG resolves them through
+	case parser.OpUnaryNeg, parser.OpUnaryPos, parser.OpBitNot:
+		// Unary +, - and ~ preserve the operand's type (PG resolves them through
 		// pg_operator's prefix rows, whose result type equals the operand's
 		// for every numeric type).
 		return ExprResultType(x.Operand)
@@ -155,8 +228,20 @@ func unaryOpResultType(x *UnaryOp) (catalog.Type, bool) {
 // (`int4 + int4` is annotated int8) rather than the width PG's parse analysis
 // assigns; the annotation is the fallback when no seeded operator matches.
 func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
+	if t, ok := x.concatType(); ok {
+		return t, true
+	}
 	lt, lok := ExprResultType(x.Left)
 	rt, rok := ExprResultType(x.Right)
+	if x.Op == parser.OpConcat && lok && rok {
+		// array_cat and its kin are polymorphic; text[] || text is not text || any.
+		switch {
+		case isArrayType(lt):
+			return withoutTypmod(lt), true
+		case isArrayType(rt):
+			return withoutTypmod(rt), true
+		}
+	}
 	if lok && rok {
 		lOID, lresolved := exactTypeOID(lt)
 		rOID, rresolved := exactTypeOID(rt)
@@ -166,21 +251,14 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 				entry, ok = catalog.LookupOperatorForNode(x.Op.String(), textForVarchar(lOID), textForVarchar(rOID))
 			}
 			if ok {
-				if name := catalog.OIDToTypeName(entry.ResultType); name != "" {
+				if name := builtinTypeName(entry.ResultType); name != "" {
 					return catalog.Type{Name: name}, true
 				}
 			}
 		}
 	}
-	if x.Op == parser.OpConcat && lok && rok {
-		switch { // the polymorphic ones: array_cat and its kin, textanycat, anytextcat
-		case lt.IsArray:
-			return lt, true
-		case rt.IsArray:
-			return rt, true
-		case typedText(x.Left), typedText(x.Right):
-			return catalog.Type{Name: "text"}, true
-		}
+	if x.Op == parser.OpConcat && lok && rok && (typedText(x.Left) || typedText(x.Right)) {
+		return catalog.Type{Name: "text"}, true // textanycat, anytextcat
 	}
 	if x.ResultType != "" {
 		return catalog.Type{Name: x.ResultType}, true
@@ -197,7 +275,13 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		return catalog.Type{Name: "regtype"}, true
 	}
 	if x.ReturnType != "" {
-		return catalog.Type{Name: x.ReturnType}, true
+		return catalog.Type{Name: x.ReturnType, Args: x.ReturnArgs}, true
+	}
+	if x.ResultType != "" {
+		return typeOfName(x.ResultType), true
+	}
+	if x.Math != nil && x.Math.Result != "" && !strings.HasSuffix(x.Math.Result, "]") {
+		return catalog.Type{Name: x.Math.Result}, true
 	}
 	// Functions whose result type pg_proc cannot key from the argument
 	// list (M0146-0074, for `||` resolution):
@@ -218,7 +302,8 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 				literal = true
 				continue
 			}
-			return ExprResultType(a)
+			t, ok := ExprResultType(a)
+			return withoutUncommonTypmod(t, x.Args), ok
 		}
 		if literal {
 			return catalog.Type{Name: "text"}, true
@@ -270,6 +355,16 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		// list to key the pg_proc lookup on.
 		return catalog.Type{}, false
 	}
+	if t, ok := exactOverloadType(x); ok {
+		return t, true
+	}
+	name := builtinTypeName(parsefunc.BuiltinResult(strings.ToLower(x.Name), len(x.Args)))
+	return catalog.Type{Name: name}, name != ""
+}
+
+// exactOverloadType is the result of the built-in function that takes the types of the
+// arguments without a cast.
+func exactOverloadType(x *FuncCall) (catalog.Type, bool) {
 	argOIDs := make([]uint32, 0, len(x.Args))
 	for _, a := range x.Args {
 		at, ok := ExprResultType(a)
@@ -295,11 +390,50 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	if !ok {
 		return catalog.Type{}, false
 	}
-	name := catalog.OIDToTypeName(retOID)
+	name := builtinTypeName(retOID)
 	if name == "" {
 		return catalog.Type{}, false
 	}
 	return catalog.Type{Name: name}, true
+}
+
+// withoutUncommonTypmod is select_common_typmod: t keeps its length or precision only
+// if all of args have it. A literal and a NULL have none.
+func withoutUncommonTypmod(t catalog.Type, args []Expr) catalog.Type {
+	if len(t.Args) == 0 {
+		return t
+	}
+	for _, a := range args {
+		if at, ok := ExprResultType(a); !ok || !slices.Equal(at.Args, t.Args) {
+			return withoutTypmod(t)
+		}
+	}
+	return t
+}
+
+// withoutTypmod is t without a length or precision.
+func withoutTypmod(t catalog.Type) catalog.Type {
+	if len(t.Args) == 0 {
+		return t
+	}
+	t.Args = nil
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	if name == "char" || name == "character" {
+		t.Name = "bpchar" // "char" alone is the type of one byte
+		if isArray {
+			t.Name += "[]"
+		}
+	}
+	return t
+}
+
+// builtinTypeName is catalog.OIDToTypeName, but "" for a type that it does not know:
+// that gives text, also for an array of text.
+func builtinTypeName(oid uint32) string {
+	if name := catalog.OIDToTypeName(oid); name != "text" || oid == catalog.OIDText {
+		return name
+	}
+	return ""
 }
 
 // textForVarchar is the type that a function or operator without a variant for

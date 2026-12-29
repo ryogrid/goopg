@@ -297,7 +297,7 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 	// The operand of a join may be a simple subquery too (pullUpChain).
 	operand := func(rv parser.RangeVar) bool {
 		_, ok := simpleDerivedPullupBody(parser.FromExpr{Base: rv}, cat)
-		return ok || pullupPlainRelation(rv)
+		return ok || pullupPlainRelation(rv) || pullupSubqueryLeaf(rv)
 	}
 	for _, f := range sub.FromExprs {
 		// M0146-0007i: a join-free derived item that is itself simple is
@@ -310,8 +310,9 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 			// M0146-0065: a simple UNION ALL item is flattened into an
 			// appendrel by that same recursion (pull_up_simple_union_all),
 			// so it does not make the body unsimple. It stays a derived
-			// leaf of the parent, planned as the appendrel it is.
-			if pullupUnionAllLeaf(f.Base) {
+			// leaf of the parent, planned as the appendrel it is, and
+			// so does any other subquery.
+			if pullupSubqueryLeaf(f.Base) {
 				continue
 			}
 		}
@@ -450,8 +451,14 @@ func expandPullupBodyStars(sub *parser.SelectStmt, cat catalog.Catalog) ([]parse
 		qual := b.Alias
 		if b.Subquery != nil {
 			body, ok := simpleDerivedPullupBody(item, cat)
-			if !ok || qual == "" {
+			if qual == "" {
 				return false
+			}
+			if !ok {
+				// Its arms give the names.
+				cols, known := pullupLeafColumns(b, cat)
+				items = append(items, fromItem{qual: qual, cols: cols})
+				return known
 			}
 			var cols []string
 			for i, t := range body.Targets {
@@ -606,6 +613,39 @@ func pullupPlainRelation(b parser.RangeVar) bool {
 func pullupUnionAllLeaf(b parser.RangeVar) bool {
 	return b.Subquery != nil && b.TableFunc == nil && b.TableSample == nil && !b.Lateral &&
 		len(b.Columns) == 0 && !b.GroupedJoinUnaliased && subqueryChainIsSimpleUnionAll(b.Subquery)
+}
+
+// pullupSubqueryLeaf reports whether a body's FROM item is a subquery that may stay
+// one: a leaf of the join search that has the body. Upstream does not look at such
+// items at all (is_simple_subquery). A LATERAL one reads the body's other items.
+func pullupSubqueryLeaf(b parser.RangeVar) bool {
+	return pullupUnionAllLeaf(b) || b.Subquery != nil && b.Subquery.With == nil && len(b.Subquery.Locking) == 0 &&
+		len(b.Subquery.ValuesRows) == 0 && b.TableFunc == nil && b.TableSample == nil && !b.Lateral &&
+		len(b.Columns) == 0 && !b.GroupedJoinUnaliased && b.Alias != ""
+}
+
+// pullupLeafColumns are the names of the columns of such an item.
+func pullupLeafColumns(b parser.RangeVar, cat catalog.Catalog) ([]string, bool) {
+	if !pullupSubqueryLeaf(b) {
+		return nil, false
+	}
+	first := b.Subquery
+	for first.SetOpOperand != nil {
+		first = first.SetOpOperand
+	}
+	targets, ok := expandMemberStarTargets(first, cat)
+	if !ok {
+		return nil, false
+	}
+	names, ok := namesOfTargets(targets)
+	seen := map[string]bool{}
+	for _, name := range names {
+		if ok = ok && name != "" && !seen[name]; !ok {
+			return nil, false
+		}
+		seen[name] = true
+	}
+	return names, ok
 }
 
 // pullupSafeTargetCall is is_simple_subquery's target-list test for one
@@ -836,6 +876,7 @@ func splitInnerJoinChainForPullup(it parser.FromExpr, cat catalog.Catalog) ([]pa
 	}
 	pieces := make([]parser.FromExpr, 0, len(operands))
 	for _, rv := range operands {
+		rv.BelowJoin = true
 		pieces = append(pieces, parser.FromExpr{Base: rv})
 	}
 	return pieces, ons, true
@@ -948,6 +989,9 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 		seen := map[string]bool{}
 		for ti, t := range c.body.Targets {
 			e, err := resolveExpr(t.Expr, bodyCtx)
+			if err == nil && untypedLiteral(e) {
+				e, err = resolveExpr(asText(t.Expr), bodyCtx)
+			}
 			if err != nil {
 				return nil, nil, nil, false
 			}
@@ -996,7 +1040,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if q, err = expandVirtualBody(q, c.body, bodyCtx.bindings, cat); err != nil {
 				return nil, nil, nil, false
 			}
-			if q, err = foldQualConstants(q, cat); err != nil {
+			if q, err = foldWhere(q, cat); err != nil {
 				return nil, nil, nil, false
 			}
 			lowered, lok := lower(q)
@@ -1106,11 +1150,17 @@ func pulledDerivedRef(e Expr, pos, level int) Expr {
 			c.pos = pos
 			return &c
 		}
-		return &OuterColumnRef{pos: pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
+		return &OuterColumnRef{pos: pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx, DomainTypeOID: cr.DomainTypeOID, DomainElemOID: cr.DomainElemOID}
 	}
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
 		if cr, isCol := x.(*ColumnRef); isCol && level > 0 {
-			return &OuterColumnRef{pos: cr.pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
+			return &OuterColumnRef{pos: cr.pos, Level: level, Index: cr.Index, Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx, DomainTypeOID: cr.DomainTypeOID, DomainElemOID: cr.DomainElemOID}
+		}
+		if o, isOuter := x.(*OuterColumnRef); isOuter && level > 0 {
+			// IncrementVarSublevelsUp: the body is itself in a sublink or LATERAL.
+			c := *o
+			c.Level += level
+			return &c
 		}
 		return x
 	}})
@@ -1127,6 +1177,7 @@ func pulledDerivedSchemaColumn(name string, e Expr) SchemaColumn {
 	sc := SchemaColumn{Name: name, Type: exprType(e)}
 	if cr, ok := e.(*ColumnRef); ok {
 		sc.SourceTableIdx = cr.SourceTableIdx
+		sc.Domain = catalog.DomainOIDs{Type: cr.DomainTypeOID, Elem: cr.DomainElemOID}
 	}
 	return sc
 }
@@ -1177,7 +1228,8 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 	}
 	// The expressions with a placeholder are computed by the scans, read or not.
 	unread := !ctx.rtScope.hasPlaceHolders()
-	for _, r := range ctx.pulledDerived {
+	// A LATERAL body reads outputs of those before it: they come later here.
+	for _, r := range slices.Backward(ctx.pulledDerived) {
 		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols, unread) {
 			ctx.neededColsKnown = false
 		}
@@ -1321,7 +1373,7 @@ func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool, dropUnre
 			dst[neededQualKey(ref, col)] = true
 		}
 	}
-	for _, in := range r.inner {
+	for _, in := range slices.Backward(r.inner) {
 		if !collectPulledColumnNames(in, dst, dropUnread) {
 			return false
 		}
@@ -1378,7 +1430,7 @@ func lowerLateralRefs(e Expr) (Expr, bool) {
 			return n
 		}
 		if o.Level == 1 {
-			return &ColumnRef{pos: o.pos, Index: o.Index, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx}
+			return &ColumnRef{pos: o.pos, Index: o.Index, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx, DomainTypeOID: o.DomainTypeOID, DomainElemOID: o.DomainElemOID}
 		}
 		c := *o
 		c.Level--

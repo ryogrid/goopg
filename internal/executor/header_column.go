@@ -21,7 +21,7 @@ func headerColumn(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, &ExecError{Code: "XX000", Pos: x.Pos(), Message: "no catalog for a system column"}
 	}
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	tbl, ok := im.LookupTableByOID(uint32(oid.Int), dbOid)
+	tbl, ok := tableOrToast(im, uint32(oid.Int), dbOid)
 	if !ok {
 		return NullDatum, &ExecError{Code: "XX000", Pos: x.Pos(), Message: "could not open relation with OID " + strconv.FormatInt(oid.Int, 10)}
 	}
@@ -51,6 +51,14 @@ func headerColumn(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return value(uint32(h.Xmax)), nil
 	}
 	return value(uint32(h.GetRawCommandId())), nil
+}
+
+// tableOrToast is LookupTableByOID that finds TOAST relations too.
+func tableOrToast(im *catalog.InMemory, oid, dbOid uint32) (*catalog.Table, bool) {
+	if t, ok := im.ToastParentTable(oid, dbOid); ok && oid == t.ToastOID() && t.HasToast {
+		return im.ToastTable(t), true
+	}
+	return im.LookupTableByOID(oid, dbOid)
 }
 
 func readTupleHeader(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer) (h storage.HeapTupleHeader, err error) {

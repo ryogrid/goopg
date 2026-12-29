@@ -53,30 +53,40 @@ func extendedReply(t *testing.T, conn net.Conn, sql string, params []string, bin
 				}
 				out = append(out, s)
 			}
-		case libpq.MsgDataRow:
-			var cells []string
-			b := f.Payload[2:]
-			for range binary.BigEndian.Uint16(f.Payload) {
-				n := int32(binary.BigEndian.Uint32(b))
-				if b = b[4:]; n < 0 {
-					cells = append(cells, "NULL")
-					continue
-				}
-				cells = append(cells, string(b[:n]))
-				b = b[n:]
-			}
-			out = append(out, "= "+strings.Join(cells, "|"))
-		case libpq.MsgCommandComplete:
-			out = append(out, strings.TrimRight(string(f.Payload), "\x00"))
-		case libpq.MsgErrorResponse:
-			e := parseErrorFields(t, f.Payload)
-			out = append(out, e[libpq.FieldSeverity]+" "+e[libpq.FieldSQLState]+" "+e[libpq.FieldMessage])
-			if e[libpq.FieldDetail] != "" {
-				out = append(out, "DETAIL "+e[libpq.FieldDetail])
-			}
+		default:
+			out = append(out, extendedFrame(t, f)...)
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// extendedFrame shows a DataRow, a CommandComplete or an ErrorResponse.
+func extendedFrame(t *testing.T, f libpq.Frame) (out []string) {
+	t.Helper()
+	switch f.Type {
+	case libpq.MsgDataRow:
+		var cells []string
+		b := f.Payload[2:]
+		for range binary.BigEndian.Uint16(f.Payload) {
+			n := int32(binary.BigEndian.Uint32(b))
+			if b = b[4:]; n < 0 {
+				cells = append(cells, "NULL")
+				continue
+			}
+			cells = append(cells, string(b[:n]))
+			b = b[n:]
+		}
+		out = append(out, "= "+strings.Join(cells, "|"))
+	case libpq.MsgCommandComplete:
+		out = append(out, strings.TrimRight(string(f.Payload), "\x00"))
+	case libpq.MsgErrorResponse:
+		e := parseErrorFields(t, f.Payload)
+		out = append(out, e[libpq.FieldSeverity]+" "+e[libpq.FieldSQLState]+" "+e[libpq.FieldMessage])
+		if e[libpq.FieldDetail] != "" {
+			out = append(out, "DETAIL "+e[libpq.FieldDetail])
+		}
+	}
+	return out
 }
 
 // runExtendedScript runs testdata/<name>.sql, "statement | parameter | ..." per
@@ -104,8 +114,13 @@ func runExtendedScript(t *testing.T, name string, differs map[string]string) {
 			section = step
 			continue
 		}
+		if msgs, ok := strings.CutPrefix(step, `\msg `); ok {
+			steps = append(steps, fdwStep{section, step, portalReply(t, conn, msgs)})
+			continue
+		}
 		text, bin := strings.CutPrefix(step, `\bin `)
-		parts := strings.Split(text, " | ")
+		_, port, _ := strings.Cut(addr, ":")
+		parts := strings.Split(strings.ReplaceAll(text, ":port", port), " | ")
 		steps = append(steps, fdwStep{section, step, extendedReply(t, conn, parts[0], parts[1:], bin)})
 	}
 	file := "testdata/" + name + ".txt"

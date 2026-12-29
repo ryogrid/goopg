@@ -13,6 +13,7 @@ package optimizer
 
 import (
 	"math"
+	"slices"
 	"fmt"
 	"strconv"
 	"strings"
@@ -41,6 +42,9 @@ func flattenExprOr(expr Expr) []Expr {
 func combineOr(arms []Expr) Expr {
 	if len(arms) == 0 {
 		return nil
+	}
+	if len(arms) > parser.LongChain {
+		return balancedChain(parser.OpOr, arms)
 	}
 	out := arms[0]
 	for _, a := range arms[1:] {
@@ -148,8 +152,17 @@ func groupSimilarOrArgs(cat catalog.Catalog, tbl *catalog.Table, indexes []*cata
 // keys differ here (`tenthous = 1::int2` and `tenthous = 3::int8`) use
 // different operators in PG and do not group.
 func keyTypeTag(e Expr) string {
+	t, _ := runtimeKeyType(e)
+	name := t.Name
 	if c, ok := e.(*CastExpr); ok {
-		return "cast:" + c.TargetType
+		name = c.TargetType
+	} else if _, ok := e.(*IntegerConst); ok {
+		name = exprType(e).Name
+	}
+	if oid, ok := catalog.BuiltinTypeOID(name); ok {
+		return fmt.Sprint(oid)
+	} else if name != "" {
+		return name
 	}
 	return fmt.Sprintf("%T", e)
 }
@@ -177,7 +190,7 @@ func orEqualitySAOP(cat catalog.Catalog, tbl *catalog.Table, colName string, con
 		// M0148-0001c3a6 (i): a cross-type integer Const (`3::int8`) is a
 		// key too; group_similar_or_args has already kept one type per OR.
 		if !ok || c.Index < 0 || c.Index >= len(tbl.Columns) || tbl.Columns[c.Index].Name != colName ||
-			!bitmapConstKey(val) || !restrictionKeyUsable(cat, tbl.Columns[c.Index], val) {
+			!bitmapConstKey(val) && !isRuntimeKey(val) || !restrictionKeyUsable(cat, tbl.Columns[c.Index], val) {
 			return nil, false
 		}
 		// match_orclause_to_indexcol: every constant of one type (one
@@ -314,8 +327,9 @@ func saopArrayKey(col catalog.Column, e Expr) ([]Expr, bool) {
 		e = &typed
 	}
 	text := func(oid uint32) bool { return oid == catalog.OIDText || oid == catalog.OIDVarChar }
-	eo, co := catalog.TypeNameToOID(elem), catalog.TypeNameToOID(col.Type.Name)
-	if eo != co && !(text(eo) && text(co)) {
+	eo, _ := catalog.BuiltinTypeOID(elem)
+	co, _ := catalog.BuiltinTypeOID(col.Type.Name)
+	if !strings.EqualFold(elem, col.Type.Name) && (eo == 0 || eo != co) && !(text(eo) && text(co)) {
 		return nil, false
 	}
 	return []Expr{e}, true
@@ -347,7 +361,7 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 		if !isStr || !isArrayLiteralString(sc.Value) {
 			return list, true
 		}
-		if !castIsColumnArrayType(c.TargetType, typ) {
+		if !castIsColumnArrayType(c.TargetType, typ) && !(isUserScalar(typ) && c.TargetType == typ.Name+"[]") {
 			return nil, false
 		}
 		e = sc
@@ -393,10 +407,20 @@ func splitArrayLiteral(sc *StringConst, typ catalog.Type) ([]Expr, bool) {
 		case "timestamp", "timestamptz", "time":
 			out = append(out, NewTypedConst(sc.pos, name, el.Text, false))
 		default:
+			if isUserScalar(typ) {
+				out = append(out, NewTypedConst(sc.pos, typ.Name, el.Text, false))
+				continue
+			}
 			out = append(out, &StringConst{pos: sc.pos, Value: el.Text})
 		}
 	}
 	return out, true
+}
+
+// isUserScalar reports a type of a user that is no array.
+func isUserScalar(t catalog.Type) bool {
+	_, builtin := catalog.BuiltinTypeOID(t.Name)
+	return !builtin && !t.IsArray && t.Name != "" && t.Name != UnknownTypeName && !strings.HasSuffix(t.Name, "[]")
 }
 
 // estimatedElements is the list of in for estimates: the elements of a constant
@@ -597,7 +621,7 @@ func bitmapSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 					continue
 				}
 				_, isParam := e.(*ParamRef)
-				if !isConstExpr(e) && !isParam || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
+				if !isConstantPlanExpr(e) && !isParam && !isRuntimeKey(e) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
 					usable = false
 					break
 				}
@@ -634,7 +658,7 @@ func (s *searchCtx) bitmapOrHeapPaths(
 	leaf Node,
 ) []*Path {
 	var out []*Path
-	for _, orPath := range s.bitmapOrPathsFor(rel, tbl, indexes, relPages, relTuples, T, totalPages, maxEntries, leaf, extractFilterConjuncts(leaf), nil) {
+	for _, orPath := range s.bitmapOrPathsFor(rel, tbl, indexes, relPages, relTuples, T, totalPages, maxEntries, leaf, withPatternQuals(extractFilterConjuncts(leaf)), nil) {
 		out = append(out, s.bitmapHeapPathOver(rel, tbl, orPath, relTuples, T, totalPages, maxEntries, leaf))
 	}
 	return out
@@ -794,7 +818,13 @@ func (s *searchCtx) bitmapOrArmPath(
 	// column over a restriction clause on the same column. conjuncts holds
 	// the relation's other restriction clauses (not the OR itself).
 	ctx := make([]Expr, 0, len(armClauses)+len(conjuncts))
-	ctx = append(ctx, armClauses...)
+	for _, c := range armClauses {
+		quals := patternQuals(c)
+		for _, q := range quals {
+			inArm[q] = true
+		}
+		ctx = append(append(ctx, c), quals...)
+	}
 	ctx = append(ctx, conjuncts...)
 	var indlist []*Path
 	for _, idx := range indexes {
@@ -856,7 +886,10 @@ func (s *searchCtx) bitmapOrArmPath(
 // concatenated without duplicates; a BitmapOr's arms ORed into one clause.
 // ok is false when a clause is not exact (no `local` conjunct), which the
 // BitmapOr producer never admits.
-func bitmapArmSubqual(p *Path) ([]Expr, bool) {
+//
+// written asks for the conditions of the query rather than those that the indexes
+// test, which can be weaker (patternQuals).
+func bitmapArmSubqual(p *Path, written bool) ([]Expr, bool) {
 	switch p.Kind {
 	case PathBitmapIndexScan:
 		var qual []Expr
@@ -864,7 +897,13 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 			if c.ri != nil || c.local == nil {
 				return nil, false
 			}
-			qual = append(qual, c.local)
+			q := c.local
+			if written {
+				q = matchedPattern(q)
+			}
+			if !slices.Contains(qual, q) {
+				qual = append(qual, q)
+			}
 		}
 		if p.PartialPredicate != nil {
 			implied := false
@@ -882,7 +921,7 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 	case PathBitmapAnd:
 		var qual []Expr
 		for _, ch := range p.Children {
-			sub, ok := bitmapArmSubqual(ch)
+			sub, ok := bitmapArmSubqual(ch, written)
 			if !ok {
 				return nil, false
 			}
@@ -903,7 +942,7 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 	case PathBitmapOr:
 		arms := make([]Expr, 0, len(p.Children))
 		for _, ch := range p.Children {
-			sub, ok := bitmapArmSubqual(ch)
+			sub, ok := bitmapArmSubqual(ch, written)
 			if !ok || len(sub) == 0 {
 				// A qual-free arm makes the OR constant TRUE; the producer
 				// never builds one.
@@ -926,15 +965,18 @@ func bitmapArmSubqual(p *Path) ([]Expr, bool) {
 // (one item each, as PG's bitmapqualorig list): the implication test reads
 // the list as their AND, as predicate_implied_by reads indexquals.
 func bitmapOrRecheck(treePath *Path, leaf Node) ([]Expr, map[Expr]bool) {
-	qual, ok := bitmapArmSubqual(treePath)
-	if !ok || len(qual) == 0 || (treePath.Kind == PathBitmapOr && len(qual) != 1) {
+	indexed, ok := bitmapArmSubqual(treePath, false)
+	if !ok || len(indexed) == 0 || (treePath.Kind == PathBitmapOr && len(indexed) != 1) {
 		panic("createPlan: bitmap tree path with an inexact qual")
 	}
-	all := combineAnd(qual)
+	qual, _ := bitmapArmSubqual(treePath, true)
+	all := combineAnd(indexed)
 	drop := map[Expr]bool{}
 	for _, c := range extractFilterConjuncts(leaf) {
 		if predicateImpliedBy(all, c) {
 			drop[c] = true
+		} else {
+			qual = slices.DeleteFunc(qual, func(q Expr) bool { return q == c })
 		}
 	}
 	return qual, drop
@@ -943,7 +985,7 @@ func bitmapOrRecheck(treePath *Path, leaf Node) ([]Expr, map[Expr]bool) {
 // bitmapTreeExact reports whether every index clause in a bitmap tree is
 // exact (bitmapArmSubqual can build its recheck qual).
 func bitmapTreeExact(p *Path) bool {
-	_, ok := bitmapArmSubqual(p)
+	_, ok := bitmapArmSubqual(p, true)
 	return ok
 }
 
@@ -962,6 +1004,19 @@ const (
 // is one argument of its OR in PG, and its ScalarArrayOp index qual an OR of
 // its elements).
 func predicateClassify(e Expr) (predClass, []Expr) {
+	// A list of constants is an OR of equalities, or an AND of inequalities, up
+	// to MAX_SAOP_ARRAY_SIZE elements.
+	if in, ok := e.(*InExpr); ok && in.Plan == nil && in.AnyOp == 0 && !in.NotEqualAny && !in.Quantified && len(in.List) > 0 && len(in.List) <= 100 {
+		class, op := predOr, parser.OpEq
+		if in.Negated {
+			class, op = predAnd, parser.OpNe
+		}
+		items := make([]Expr, len(in.List))
+		for i, v := range in.List {
+			items[i] = &BinaryOp{Op: op, Left: in.Operand, Right: v}
+		}
+		return class, items
+	}
 	b, ok := e.(*BinaryOp)
 	if !ok || (b.Op != parser.OpAnd && b.Op != parser.OpOr) {
 		return predAtom, nil

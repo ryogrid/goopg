@@ -600,8 +600,8 @@ func TestReplayFromDirEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Records != 3 || stats.Applied != 1 || stats.CheckpointLSN != end2 {
-		t.Fatalf("unexpected stats: %+v (want records=3 applied=1 checkpoint=%d)", stats, end2)
+	if stats.Records != 2 || stats.Applied != 1 || stats.CheckpointLSN != end2 {
+		t.Fatalf("unexpected stats: %+v (want records=2 applied=1 checkpoint=%d)", stats, end2)
 	}
 
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dataDir})
@@ -676,8 +676,8 @@ func TestReplayFromDirEndToEndPageHeaders(t *testing.T) {
 	// the next segment's first page, as in PG (M0149-0017d). From M0131-S30.6
 	// until then the crossing record was re-landed after an XLOG_NOOP pad, a
 	// fourth record.
-	if stats.Records != 3 || stats.Applied != 1 || stats.CheckpointLSN != end2 {
-		t.Fatalf("unexpected stats: %+v (want records=3 applied=1 checkpoint=%d)", stats, end2)
+	if stats.Records != 2 || stats.Applied != 1 || stats.CheckpointLSN != end2 {
+		t.Fatalf("unexpected stats: %+v (want records=2 applied=1 checkpoint=%d)", stats, end2)
 	}
 
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dataDir})

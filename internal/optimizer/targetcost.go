@@ -235,13 +235,18 @@ func (s *searchCtx) applyScanJoinTarget(rel *RelOptInfo) {
 	if s.target == (targetCost{}) {
 		return
 	}
-	done := map[*Path]bool{}
+	s.applyTargetTo(rel)
+}
+
+// applyTargetTo charges the target to the paths of rel and of its partitions, which
+// can be grouped one by one.
+func (s *searchCtx) applyTargetTo(rel *RelOptInfo) {
 	var apply func(p *Path)
 	apply = func(p *Path) {
-		if p == nil || done[p] {
+		if p == nil || p.hasTarget {
 			return
 		}
-		done[p] = true
+		p.hasTarget = true
 		p.Cost = s.target.over(s.cp, p.Cost, p.Rows)
 		leaf := p.node
 		if p.Kind == PathPartitionwiseAppend && p.Rel != nil {
@@ -255,7 +260,7 @@ func (s *searchCtx) applyScanJoinTarget(rel *RelOptInfo) {
 		if p.Kind == PathPrebuilt {
 			s.applyMemberTargets(p.node)
 		}
-		if p.Kind == PathPartitionwiseAppend {
+		if p.Kind == PathPartitionwiseAppend || p.Kind == PathAppendMember {
 			for _, c := range p.Children {
 				apply(c)
 			}
@@ -266,6 +271,13 @@ func (s *searchCtx) applyScanJoinTarget(rel *RelOptInfo) {
 	}
 	for _, p := range rel.PartialPathlist {
 		apply(p)
+	}
+	if rel.part != nil {
+		for _, m := range rel.part.members {
+			if m != nil {
+				s.applyTargetTo(m.rel)
+			}
+		}
 	}
 }
 

@@ -175,7 +175,9 @@ func negatedClause(e Expr) Expr {
 	case *BooleanConst:
 		return &BooleanConst{pos: x.pos, Value: !x.Value}
 	case *IsNullExpr:
-		return &IsNullExpr{pos: x.pos, Operand: x.Operand, Negated: !x.Negated}
+		if plainNullTest(x) {
+			return &IsNullExpr{pos: x.pos, Operand: x.Operand, Negated: !x.Negated}
+		}
 	case *IsBoolExpr:
 		c := *x
 		c.Negated = !x.Negated
@@ -452,7 +454,11 @@ func (g *pruneGen) strategyOf(i int, op partition.Cmp, oid uint32, right string)
 	}
 	if oid == 0 {
 		symbol := map[partition.Cmp]string{partition.CmpLT: "<", partition.CmpLE: "<=", partition.CmpEq: "=", partition.CmpGE: ">=", partition.CmpGT: ">"}[op]
-		l, r := catalog.TypeNameToOID(g.key.Cols[i].Type.Name), catalog.TypeNameToOID(right)
+		l, known := catalog.BuiltinTypeOID(g.key.Cols[i].Type.Name)
+		r, same := catalog.BuiltinTypeOID(right)
+		if !known || !same {
+			return 0, false
+		}
 		for _, o := range catalog.BuiltinOperatorsByName(symbol) {
 			if o.LeftType == l && o.RightType == r {
 				oid = o.OID
@@ -599,7 +605,7 @@ func (g *pruneGen) matchArray(x *InExpr, i int) pruneMatchResult {
 			return pruneMatchResult{kind: pruneContradiction}
 		}
 	}
-	var clause Expr
+	var clauses []Expr
 	for _, e := range elems {
 		if isNull, isConst := constantNullness(e); isConst && isNull {
 			if any {
@@ -617,20 +623,15 @@ func (g *pruneGen) matchArray(x *InExpr, i int) pruneMatchResult {
 				e = &CastExpr{pos: e.Pos(), Operand: e, TargetType: t, SourceType: from}
 			}
 		}
-		var c Expr = &BinaryOp{pos: x.pos, Op: op, Left: x.Operand, Right: e}
-		switch {
-		case clause == nil:
-			clause = c
-		case any:
-			clause = &BinaryOp{pos: x.pos, Op: parser.OpOr, Left: clause, Right: c}
-		default:
-			clause = &BinaryOp{pos: x.pos, Op: parser.OpAnd, Left: clause, Right: c}
-		}
+		clauses = append(clauses, &BinaryOp{pos: x.pos, Op: op, Left: x.Operand, Right: e})
 	}
-	if clause == nil {
+	if len(clauses) == 0 {
 		return unsupported
 	}
-	return g.nested(splitAnd(clause)...)
+	if any {
+		return g.nested(combineOr(clauses))
+	}
+	return g.nested(clauses...)
 }
 
 // arrayElementType is the element type of a constant array compared with key.

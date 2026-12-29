@@ -67,6 +67,9 @@ const (
 	// dangerous structure in which the writer is the pivot with an out-conflict
 	// to an already-committed transaction, so the writer must die mid-statement.
 	reasonPivotDuringWrite = "Canceled on identification as a pivot, during write"
+	// reasonPivotDuringConflictIn is the abort of a writer that another transaction has
+	// doomed (predicate.c:4348).
+	reasonPivotDuringConflictIn = "Canceled on identification as a pivot, during conflict in checking"
 )
 
 // CheckForSerializableConflictOutReportingFailure performs the same read-path
@@ -118,6 +121,13 @@ func (m *Manager) checkForSerializableConflictOutLocked(readerHandle TxnHandle, 
 	reader, ok := m.ssiState.xacts[readerHandle]
 	if !ok || reader == nil {
 		return false
+	}
+	// SubTransGetTopmostTransaction; what was rolled back is no conflict.
+	if m.IsSubxact(writerXID) {
+		if m.IsAborted(writerXID) {
+			return false
+		}
+		writerXID = m.TopLevelXid(writerXID)
 	}
 	if reader.XID == writerXID {
 		// Self-modify: the reader is observing a tuple it wrote
@@ -544,10 +554,11 @@ func (m *Manager) CheckForSerializableConflictIn(writerHandle TxnHandle, tag Pre
 // call: on the write path onConflictCheckLocked dooms the writer (current ==
 // writer) only via its Case 2 — the writer is a pivot with an out-conflict to an
 // already-committed transaction that committed first. That is exactly the
-// upstream mid-statement-abort writer. A writer that was already doomed on entry
-// would have failed at the earlier statement that doomed it, and a deferred pivot
-// doom (partner still in flight) never sets the flag here and still surfaces at
-// the writer's own PreCommit — so this stays nil for the common write-skew shape.
+// upstream mid-statement-abort writer. A writer can also be doomed on entry: another
+// transaction's commit did it, perhaps while this one waited for it (predicate.c:4344).
+// A deferred pivot doom (partner still in flight) never sets the flag here and still
+// surfaces at the writer's own PreCommit — so this stays nil for the common write-skew
+// shape.
 //
 // Used by the executor write-path hook (ssiRecordTupleWrite) to surface SQLSTATE
 // 40001 on the offending INSERT/UPDATE/DELETE/MERGE step rather than deferring it
@@ -558,9 +569,11 @@ func (m *Manager) CheckForSerializableConflictInReportingFailure(writerHandle Tx
 	m.ssiMu.Lock()
 	defer m.ssiMu.Unlock()
 	writer := m.ssiState.xacts[writerHandle]
-	wasDoomed := writer != nil && writer.Doomed
+	if writer != nil && writer.Doomed {
+		return &SerializationFailureError{Reason: reasonPivotDuringConflictIn}
+	}
 	m.checkForSerializableConflictInLocked(writerHandle, tag)
-	if writer != nil && writer.Doomed && !wasDoomed {
+	if writer != nil && writer.Doomed {
 		return &SerializationFailureError{Reason: reasonPivotDuringWrite}
 	}
 	return nil

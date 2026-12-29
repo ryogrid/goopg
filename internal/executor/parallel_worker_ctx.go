@@ -68,7 +68,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	// aliases the manager's arrays — which is sound ONLY because those arrays
 	// are never mutated after capture. That is an invariant to preserve, not
 	// a property of the copy.
-	w.Pool = leader.Pool
+	w.Pool = leader.Pool.ForWorker()
 	w.Catalog = leader.Catalog
 	w.PlanCatalog = leader.PlanCatalog
 	w.TxnMgr = leader.TxnMgr
@@ -85,10 +85,12 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.ProcNum = leader.ProcNum
 	w.Params = leader.Params
 	w.indexReadSets = leader.indexReadSets
+	w.storedReads = leader.storedReads
 	w.Now, w.StatementNow = leader.Now, leader.StatementNow
 	w.MaxRows = leader.MaxRows
-	w.WorkMem = leader.WorkMem
-	w.StatsTarget = leader.StatsTarget
+	limits := leader.limits()
+	w.WorkMem = limits.WorkMem
+	w.StatsTarget = limits.StatsTarget
 	w.DataDir = leader.DataDir
 	w.CurrentDatabase = leader.CurrentDatabase
 	w.CurrentDatabaseOid = leader.CurrentDatabaseOid
@@ -113,11 +115,9 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 
 	// Parallel settings ride along so a worker can reason about its own
 	// fan-out (and so nested planning inside a worker sees the same limits).
-	w.MaxParallelWorkersPerGather = leader.MaxParallelWorkersPerGather
-	w.MaxParallelWorkers = leader.MaxParallelWorkers
-	w.MinParallelTableScanBlocks = leader.MinParallelTableScanBlocks
-	w.ParallelLeaderParticipation = leader.ParallelLeaderParticipation
-	w.DebugParallelQuery = leader.DebugParallelQuery
+	w.MaxParallelWorkers = limits.MaxParallelWorkers
+	w.MinParallelTableScanBlocks = limits.MinParallelTableScanBlocks
+	w.ParallelLeaderParticipation = limits.ParallelLeaderParticipation
 
 	// P8: shared hash tables, by reference. This is deliberately in the
 	// SHARED category rather than copied: the map and every table in it are
@@ -195,6 +195,7 @@ func MergeWorkerContext(leader, worker *Context) {
 		return
 	}
 	worker.CloseSubPlans()
+	leader.Pool.AddWorker(worker.Pool)
 	leader.Notices = append(leader.Notices, worker.Notices...)
 	leader.NoticesWithDetail = append(leader.NoticesWithDetail, worker.NoticesWithDetail...)
 	leader.Warnings = append(leader.Warnings, worker.Warnings...)

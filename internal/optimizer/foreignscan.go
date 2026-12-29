@@ -75,8 +75,11 @@ type ForeignScan struct {
 
 	// Set by the wrapper's plan. Needed says which output columns are used;
 	// the wrapper returns NULL for the others if it does not fetch them.
-	Planned    bool
-	Needed     []bool
+	Planned bool
+	Needed  []bool
+	// InRow are the columns that the wrapper takes from a whole row it fetches
+	// for a reference to it. Needed does not have them.
+	InRow      []bool
 	Above      []bool          // the columns used above the scan and its filter
 	Virtual    []VirtualColumn // to compute, of the needed ones
 	FdwExprs   []Expr
@@ -129,6 +132,10 @@ type ForeignScan struct {
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// alone marks the only member that is left of a UNION ALL (isMember).
+	alone bool
+	// onlyMember says so of a simple member, which is_safe_append_member accepts.
+	onlyMember bool
 	// parentName is the name of that parent in the query.
 	parentName string
 	// ownColumns are the columns that the parent does not have: its star does not
@@ -155,7 +162,7 @@ func newForeignLeaf(cat catalog.Catalog, tbl *catalog.Table, pos int, alias stri
 		}
 		n.RowMark = st.lock.on(alias)
 	}
-	if st.schemaOnlyPlan() {
+	if st.withoutWrappers() {
 		return n, nil
 	}
 	srv, routine, err := foreignRoutine(cat, tbl)
@@ -277,13 +284,13 @@ func hideStatementScope(cat catalog.Catalog) func() {
 	if st == nil {
 		return func() {}
 	}
-	ctes, parent, analyzerScope := st.ctes, st.parent, st.analyzerOuterScope
-	st.ctes, st.parent, st.analyzerOuterScope = nil, nil, nil
+	ctes, parent, analyzerScope, named := st.ctes, st.parent, st.analyzerOuterScope, st.named
+	st.ctes, st.parent, st.analyzerOuterScope, st.named = nil, nil, nil, nil
 	// Each reference to a view has WITH queries of its own; the parsed query is shared.
 	declarations := st.declarations
 	st.declarations = nil
 	return func() {
-		st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope
+		st.ctes, st.parent, st.analyzerOuterScope, st.named = ctes, parent, analyzerScope, named
 		st.declarations = declarations
 	}
 }

@@ -269,6 +269,7 @@ type searchCtx struct {
 	// planner assumed unconditionally. Consumed by `addIndexOnlyPaths`.
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool
 
 	// volatileScans caches scanIsVolatile.
 	volatileScans map[*RelOptInfo]bool
@@ -589,6 +590,10 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// relation and must not be priced as a scan of one — see
 			// costSubplanLeaf.
 			p.Cost = costSubplanLeaf(cp, leaf, rows)
+			if only, _, _ := onlyMember(leaf); only != nil {
+				// An Append over one child costs what the child does.
+				p.Cost = costSubproblemLeaf(leaf)
+			}
 		} else {
 			// The scan-cost currency of 04 §1, on `cost_seqscan`'s OWN inputs:
 			// `baserel->pages` and `baserel->tuples`, not the post-restriction
@@ -601,6 +606,9 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// (costsize.c:295, 560, 1023). It was never counted, so a disabled
 			// method still won on cost (M0145-0029 follow-up).
 			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
+		}
+		if so, _ := appendRelLeafNode(leaf); so != nil {
+			p.DisabledNodes, p.disabledBelow = prebuiltLeafDisabledNodes(cp, leaf), true
 		}
 		if ri.lateral != 0 {
 			// PG's subquery scan path with required_outer = lateral_relids.
@@ -649,7 +657,8 @@ func appendRelSeqScanCost(cp costParams, leaf Node, rel *RelOptInfo) (Cost, bool
 			c.Startup = mc.Startup
 		}
 		c.Total += mc.Total
-		scan.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: tuples, PlanWidth: TupleWidth(scan.Output())})
+		scan.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: tuples, PlanWidth: TupleWidth(scan.Output()),
+			Disabled: !cp.enableSeqScan})
 	}
 	// The Append's rows are the members' rows summed — the rel's own size
 	// (set_append_rel_size).
@@ -1138,6 +1147,12 @@ func prebuiltLeafDisabledNodes(cp costParams, leaf Node) int {
 		return disabledNodesFor(!cp.enableIndexScan)
 	case *BitmapHeapScan:
 		return disabledNodesFor(!cp.enableBitmapScan)
+	case *SetOp: // cost_append adds up those of the members
+		disabled := 0
+		for _, m := range unionAllMembers(n) {
+			disabled += prebuiltLeafDisabledNodes(cp, memberScanRoot(m))
+		}
+		return disabled
 	}
 	return 0
 }

@@ -30,7 +30,7 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	if idx == nil || !idx.HasPredicate || tbl == nil {
 		return true, nil
 	}
-	pred, err := optimizer.ResolveIndexPredicateOf(storedPlanCatalog(ctx), idx, tbl)
+	pred, err := indexPredicate(ctx.inMemory(), idx, tbl)
 	if err != nil || pred == nil {
 		return true, nil
 	}
@@ -44,6 +44,16 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 		return false, err
 	}
 	return !pv.IsNull() && pv.Kind == KindBool && pv.BoolValue(), nil
+}
+
+// indexPredicate is the predicate of idx over the columns of tbl, the table of the
+// index or its catalog entry in another version.
+func indexPredicate(im *catalog.InMemory, idx *catalog.Index, tbl *catalog.Table) (optimizer.Expr, error) {
+	if idx.Table != tbl {
+		return optimizer.ResolveIndexPredicateOf(storedExprCatalog(im, tbl), idx, tbl)
+	}
+	x := indexExprsOf(im, idx)
+	return x.admits, x.predicateErr
 }
 
 // tableLayoutRow re-lays row (one value per cols entry) out in tbl.Columns
@@ -74,11 +84,11 @@ func tableLayoutRow(tbl *catalog.Table, cols []catalog.Column, row Row) Row {
 // the index's attributes for HOT purposes (RelationGetIndexAttrBitmap adds
 // the predicate's Vars), since changing one can move the row into or out of
 // the index.
-func indexPredicateColumns(idx *catalog.Index, tbl *catalog.Table) []string {
+func indexPredicateColumns(im *catalog.InMemory, idx *catalog.Index, tbl *catalog.Table) []string {
 	if idx == nil || !idx.HasPredicate || tbl == nil {
 		return nil
 	}
-	pred, err := optimizer.ResolveIndexPredicateOf(nil, idx, tbl)
+	pred, err := indexPredicate(im, idx, tbl)
 	if err != nil || pred == nil {
 		return nil
 	}
@@ -95,7 +105,7 @@ func indexPredicateColumns(idx *catalog.Index, tbl *catalog.Table) []string {
 // (RelationGetIndexAttrBitmap's pull_varattnos over indexprs): changing one
 // changes the stored key, so it blocks a HOT update. An expression that
 // cannot be resolved answers every column, the safe side. M0148-0001c3a8b.
-func indexExpressionColumns(idx *catalog.Index, tbl *catalog.Table) []string {
+func indexExpressionColumns(im *catalog.InMemory, idx *catalog.Index, tbl *catalog.Table) []string {
 	if idx == nil || tbl == nil {
 		return nil
 	}
@@ -104,8 +114,8 @@ func indexExpressionColumns(idx *catalog.Index, tbl *catalog.Table) []string {
 		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 			continue
 		}
-		e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], tbl)
-		if err != nil || e == nil {
+		e, _ := indexKeyExpr(im, idx, i)
+		if e == nil {
 			all := make([]string, 0, len(tbl.Columns))
 			for _, c := range tbl.Columns {
 				all = append(all, c.Name)

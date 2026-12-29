@@ -343,7 +343,8 @@ func (s *searchCtx) joinSearch(clauses *restrictInfoList, b joinRelBuilder) (*Re
 			if len(rel.Pathlist) == 0 {
 				err := fmt.Errorf("join search: joinrel %#08x has no paths", uint32(rel.Relids))
 				if s.isFullJoin(rel) {
-					err = noteFdwError(s.cat, errFullJoinConditions)
+					err = errFullJoinConditions
+					keepPlanError(s.cat, err)
 				}
 				s.traceFailed(err)
 				return nil, err
@@ -821,8 +822,12 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	}
 	// The end of add_paths_to_joinrel: a wrapper sees only the local paths of the
 	// first direction, and takes the first of them for EvalPlanQual.
-	if err := s.addForeignJoinPaths(joinrel, rel1, rel2, clauses, sjinfo); err != nil {
-		return nil, err
+	// The one partition that is left stands for its table, which no wrapper has: only
+	// tryPartitionwiseJoin can send its join.
+	if !rel1.foreign.isMember() && !rel2.foreign.isMember() {
+		if err := s.addForeignJoinPaths(joinrel, rel1, rel2, clauses, sjinfo); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.builder.addPaths(joinrel, rel2, rel1, clauses, sjinfo); err != nil {
 		return nil, err

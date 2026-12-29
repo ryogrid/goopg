@@ -112,15 +112,17 @@ func TestPort_TwoPhaseCommitSameBackend(t *testing.T) {
 		}
 	})
 
-	// PREPARE TRANSACTION outside a transaction block is an error (25P01).
+	// PREPARE TRANSACTION outside a transaction block only warns, and prepares
+	// nothing (EndTransactionBlock).
 	t.Run("prepare outside txn block", func(t *testing.T) {
 		db, conn := twoPhaseConn(t, c)
 		defer db.Close()
 		defer conn.Close()
-		if err := exec(conn, "PREPARE TRANSACTION 'g3'"); err == nil {
-			t.Fatalf("PREPARE TRANSACTION outside txn block should error")
-		} else if !strings.Contains(err.Error(), "transaction blocks") {
-			t.Fatalf("unexpected error: %v", err)
+		if err := exec(conn, "PREPARE TRANSACTION 'g3'"); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec(conn, "COMMIT PREPARED 'g3'"); err == nil || !strings.Contains(err.Error(), "does not exist") {
+			t.Fatalf("COMMIT PREPARED: %v", err)
 		}
 	})
 
@@ -135,4 +137,40 @@ func TestPort_TwoPhaseCommitSameBackend(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+}
+
+// TestPort_MaxPreparedTransactions: PREPARE TRANSACTION fails if there is no room for
+// another prepared transaction, and by default there is none (MarkAsPreparing).
+func TestPort_MaxPreparedTransactions(t *testing.T) {
+	for _, tc := range []struct{ limit, want string }{
+		{"0", "prepared transactions are disabled"},
+		{"1", "maximum number of prepared transactions reached"},
+	} {
+		c := newCluster(t, "max_prepared_"+tc.limit)
+		if err := c.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.AppendPostgresqlConf("max_prepared_transactions = " + tc.limit); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		db, conn := twoPhaseConn(t, c)
+		var err error
+		for _, gid := range []string{"a", "b"} {
+			if _, err = conn.ExecContext(context.Background(), "begin; create table t"+gid+" (); prepare transaction '"+gid+"'"); err != nil {
+				break
+			}
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("limit %s: %v, want %q", tc.limit, err, tc.want)
+		}
+		if got := queryScalar(t, c, "select count(*) from pg_prepared_xacts"); got != tc.limit {
+			t.Errorf("limit %s: %s prepared transactions", tc.limit, got)
+		}
+		conn.Close()
+		db.Close()
+		_ = c.Stop(cluster.ShutdownImmediate)
+	}
 }

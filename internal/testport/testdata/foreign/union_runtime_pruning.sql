@@ -1,0 +1,17 @@
+create extension postgres_fdw;
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host ''127.0.0.1'', dbname %L, port %L)', current_database(), current_setting('port')); execute format('create user mapping for current_user server s options (user %L)', current_user); end $$;
+create table r1 (a int, b int); create table r2 (a int, b int); create table r3 (b int, a int); create table r4 (b int, a int);
+create table p (a int, b int) partition by range (a); create foreign table p1 partition of p for values from (1000) to (2000) server s options (table_name 'r1'); create foreign table p2 partition of p for values from (2000) to (3000) server s options (table_name 'r2');
+create table q (b int, a int) partition by range (b); create foreign table q1 partition of q for values from (0) to (1000) server s options (table_name 'r3'); create foreign table q2 partition of q for values from (1000) to (3000) server s options (table_name 'r4');
+insert into p select 1000 + i, i from generate_series(0, 1999, 5) i; insert into q select i, 4000 - i from generate_series(0, 1999, 5) i; analyze r1; analyze r2; analyze r3; analyze r4; analyze p; analyze q;
+explain (costs off, analyze, timing off, summary off, buffers off) select l.a, (select sum(b) from (select a, b from p union all select b, a from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+select l.a, (select sum(b) from (select a, b from p union all select b, a from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+explain (costs off, analyze, timing off, summary off, buffers off) select l.a, (select sum(b) from (select a, b from p union all select a, b from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+select l.a, (select sum(b) from (select a, b from p union all select a, b from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+explain (costs off, analyze, timing off, summary off, buffers off) select l.a, (select b from (select a, b from p union all select b, a from q) x where x.a > l.a order by a, b limit 1) from (values (900), (1800), (2700), (5000)) l(a);
+select l.a, (select b from (select a, b from p union all select b, a from q) x where x.a > l.a order by a, b limit 1) from (values (900), (1800), (2700), (5000)) l(a);
+set plan_cache_mode = force_generic_plan;
+prepare u(int) as select * from (select a, b from p union all select b, a from q) x where a = $1;
+explain (costs off, analyze, timing off, summary off, buffers off) execute u(1100);
+execute u(1100);
+execute u(50);

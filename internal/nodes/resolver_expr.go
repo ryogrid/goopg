@@ -688,7 +688,10 @@ func resolveCastExpr(v *parser.CastExpr) (Node, uint32, error) {
 	if v.Type.Schema != "" && v.Type.Schema != "pg_catalog" {
 		return nil, 0, ErrUnsupported
 	}
-	targetOID := catalog.TypeNameToOID(v.Type.Name)
+	targetOID, known := catalog.BuiltinTypeOID(v.Type.Name)
+	if !known {
+		return nil, 0, ErrUnsupported
+	}
 	// An explicit `::type` cast of a BARE string literal is a parse-time coercion of
 	// an unknown-type literal: PG's coerce_type folds it via stringTypeToConst → the
 	// type's input function to a by-value Const, with NO cast node in the tree

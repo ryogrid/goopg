@@ -124,17 +124,19 @@ func pgUnitBase(name string) (base float64, time, ok bool) {
 // formatPGReal is C's printf("%g") — GetConfigOptionValues and
 // ShowGUCOption print real values with it.
 func formatPGReal(f float64) string {
-	if math.IsInf(f, 0) || math.IsNaN(f) {
-		return strconv.FormatFloat(f, 'g', -1, 64)
+	switch {
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
 	}
 	return strconv.FormatFloat(f, 'g', 6, 64)
 }
 
 // pgSettingValue renders a canonical goopg value of v the way
 // ShowGUCOption(conf, false) shows it in pg_settings.setting: integers and
-// reals as bare numbers in PostgreSQL's unit for the variable (goopg keeps
-// some variables in a different unit, e.g. shared_buffers in kB where
-// PostgreSQL counts 8 kB blocks), everything else as is.
+// reals as bare numbers in PostgreSQL's unit for the variable, everything else
+// as is.
 func pgSettingValue(v *Variable, meta *pgSettingMeta, raw string) string {
 	// PostgreSQL's type decides: goopg keeps a few numeric variables
 	// (wal_segment_size) as strings.
@@ -193,23 +195,15 @@ func parseGUCNumber(v *Variable, raw string) (f, base float64, time, ok bool) {
 	if n, err := strconv.ParseFloat(raw, 64); err == nil {
 		return n, gb, gt, true
 	}
-	i := realNumericPrefixLen(raw)
-	if i == 0 {
-		return 0, 0, false, false
+	n, end, _ := strtod(raw)
+	unit := strings.TrimSpace(raw[end:])
+	if n, ok := convertToBaseUnit(n, unit, UnitBytes); ok && !(hasUnit && gt) {
+		return n, 1, false, true
 	}
-	n, err := strconv.ParseFloat(strings.TrimSpace(raw[:i]), 64)
-	if err != nil {
-		return 0, 0, false, false
+	if n, ok := convertToBaseUnit(n, unit, UnitMs); ok && !(hasUnit && !gt) {
+		return n, 1, true, true
 	}
-	u, known := unitFromSuffix(strings.ToLower(strings.TrimSpace(raw[i:])))
-	if !known {
-		return 0, 0, false, false
-	}
-	sb, st, ok := unitBase(u)
-	if !ok || (hasUnit && st != gt) {
-		return 0, 0, false, false
-	}
-	return n, sb, st, true
+	return 0, 0, false, false
 }
 
 // PGSettingsRows returns the session's pg_settings rows, as show_all_settings
@@ -254,7 +248,7 @@ func PGSettingShortDesc(name string) string {
 	if m, ok := pgSettingsMeta[lname]; ok {
 		return m.ShortDesc
 	}
-	if mv, ok := builtinRegistry().moduleVars[lname]; ok {
+	if mv, ok := builtinRegistry().tables.Load().moduleVars[lname]; ok {
 		return mv.v.ShortDesc
 	}
 	return customSettingShortDescs[lname]
@@ -286,6 +280,9 @@ func pgSettingsRows(all []*Variable, eff func(*Variable) (value, source, reset s
 		boot := v.BootVal
 		if canon, err := v.canonicalize(v.BootVal); err == nil {
 			boot = canon
+		}
+		if v.Name == "max_stack_depth" { // the postmaster raises it
+			boot = "100kB"
 		}
 		row := []string{
 			meta.Name,

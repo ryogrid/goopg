@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -190,10 +191,11 @@ func TestE2E_PGColdStartOnGoopgDataDir(t *testing.T) {
 		}
 	}
 
-	// Guard 5 — PG boots with NO edit to goopg's postgresql.conf. A plain
-	// `goopg init` writes config.SampleConfig() with every setting commented out
-	// but default_text_search_config, and the harness appends `fsync = off`
-	// (cluster.Init): both are real PG GUCs. An active goopg-private
+	// Guard 5 — PG boots with NO edit to goopg's postgresql.conf. `goopg init`
+	// with the harness's --locale=C writes config.SampleConfig() with every
+	// setting commented out but the lc_* and default_text_search_config, which
+	// initdb sets too, and the harness appends `fsync = off` (cluster.Init): all
+	// are real PG GUCs. An active goopg-private
 	// setting would FATAL PG at startup, so this test is also the guard against
 	// one ever being seeded uncommented.
 	confPath := filepath.Join(goopgDir, "postgresql.conf")
@@ -352,7 +354,7 @@ func pgLogPathFor(dataDir string) string {
 
 // assertOnlyPGSettingsAreActive enforces guard 5's precondition: the only
 // uncommented assignments in the goopg-generated postgresql.conf are
-// default_text_search_config, which PostgreSQL's initdb writes too, and the
+// the lc_* and default_text_search_config, which initdb writes too, and the
 // harness's `fsync = off`. Any other active line is a goopg-private GUC that
 // would FATAL the hosted postmaster, and the failure should name the line
 // rather than surface as an opaque startup error.
@@ -366,10 +368,11 @@ func assertOnlyPGSettingsAreActive(t *testing.T, conf string) {
 		}
 		active = append(active, trimmed)
 	}
-	if len(active) != 2 || !strings.HasPrefix(active[0], "default_text_search_config =") || !strings.HasPrefix(active[1], "fsync =") {
+	want := []string{"lc_messages =", "lc_monetary =", "lc_numeric =", "lc_time =", "default_text_search_config =", "fsync =", "max_prepared_transactions ="}
+	if !slices.EqualFunc(active, want, strings.HasPrefix) {
 		t.Fatalf("goopg's postgresql.conf carries %d active line(s) %q; the forward cold start "+
-			"requires all of them to be real PG GUCs, and a plain `goopg init` should leave only "+
-			"default_text_search_config and the harness's `fsync = off`", len(active), active)
+			"requires all of them to be real PG GUCs, and `goopg init --locale` should leave only "+
+			"the lc_* of initdb, default_text_search_config and the harness's fsync and max_prepared_transactions", len(active), active)
 	}
 }
 
@@ -1352,36 +1355,25 @@ func assertHostedPGSeesPgRewriteToastRelation(t *testing.T, pg *pgcluster.Cluste
 	// against upstream's own — a goopg pg_toast_2618 that is merely
 	// well-formed would still fail here.
 	//
-	// The byte counts are goopg's, re-pinned 2026-09-19 after c11ff797a
-	// (review/260831 NB-17) replaced the compressor's brute-force match
-	// search with upstream's hash chain plus its good_match/good_drop
-	// bounds — exactly the "reproduce the match-search heuristics" step the
-	// previous pin's comment said byte parity would require, so this list
-	// is that comment's FAIL-WHEN-FIXED flip (ledger row M0131-S20.2b F24
-	// resolved). Every chunk count now equals upstream's own — including
-	// pg_stats_ext, check_constraints, columns and routines, the four
-	// values that used to come up one chunk short. Stored bytes sit within
-	// 18 B of upstream's for every value, 8 of 17 byte-exact; the residual
-	// delta is content-level (the detoasted trees are semantically but not
-	// byte-identical to upstream's), not the compressor's split.
+	// The counts and the compressed sizes are upstream's.
 	wantChunks := []string{
-		"12047/5/9003",   // pg_indexes           (upstream: 5 chunks / 9002 B)
+		"12047/5/9002",   // pg_indexes           (upstream: 5 chunks / 9002 B)
 		"12057/5/9316",   // pg_stats             (upstream: 5 / 9316)
-		"12062/7/12197",  // pg_stats_ext         (upstream: 7 / 12196)
+		"12062/7/12196",  // pg_stats_ext         (upstream: 7 / 12196)
 		"12067/6/11481",  // pg_stats_ext_exprs   (upstream: 6 / 11481) — M0131-S9.3g
 		"12103/18/35379", // pg_seclabels         (upstream: 18 / 35379) — M0131-S9.3f
-		"12178/6/10477",  // pg_statio_all_tables (upstream: 6 / 10475)
+		"12178/6/10475",  // pg_statio_all_tables (upstream: 6 / 10475)
 		// M0133-S4 tranche 2 — the ten information_schema TOAST views.
-		"13315/7/13611",  // attributes           (upstream: 7 / 13608)
-		"13330/9/16061",  // check_constraints    (upstream: 9 / 16059)
+		"13315/7/13608",  // attributes           (upstream: 7 / 13608)
+		"13330/9/16059",  // check_constraints    (upstream: 9 / 16059)
 		"13355/6/10776",  // column_privileges    (upstream: 6 / 10776)
-		"13365/13/24219", // columns              (upstream: 13 / 24201)
+		"13365/13/24201", // columns              (upstream: 13 / 24201)
 		"13370/5/8878",   // constraint_column_usage (upstream: 5 / 8878)
-		"13389/5/8355",   // domains              (upstream: 5 / 8356)
+		"13389/5/8356",   // domains              (upstream: 5 / 8356)
 		"13408/7/13463",  // referential_constraints (upstream: 7 / 13463)
-		"13446/6/10093",  // routines             (upstream: 6 / 10091)
+		"13446/6/10091",  // routines             (upstream: 6 / 10091)
 		"13499/10/19659", // transforms           (upstream: 10 / 19659)
-		"13523/10/19217", // usage_privileges     (upstream: 10 / 19211)
+		"13523/10/19211", // usage_privileges     (upstream: 10 / 19211)
 		// M0133-S4 tranche 4 — the view-on-view element_types (eleventh F33).
 		"13562/6/10956", // element_types         (upstream: 6 / 10956)
 	}

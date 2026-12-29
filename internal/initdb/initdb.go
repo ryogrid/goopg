@@ -34,6 +34,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -244,7 +245,8 @@ func defaultGoopgFeatures() []byte {
 		PostgresCatalogsAtBase5Feature + "\n" + Template1AtBase1Feature + "\n" +
 		catalog.FixedLengthGeoTidFeature + "\n" + catalog.FixedLengthMoneyFeature + "\n" +
 		catalog.FixedLengthAclItemFeature + "\n" + catalog.ExpressionIndexTupleKeysFeature + "\n" +
-		multiXactWALFeature + "\n" + ctidHalvesFeature + "\n" + frozenIDsFeature + "\n")
+		multiXactWALFeature + "\n" + ctidHalvesFeature + "\n" + frozenIDsFeature + "\n" +
+		enumOIDsFeature + "\n" + compositeTuplesFeature + "\n" + rangeBoundsFeature + "\n")
 }
 
 // clogCompleteHistoryFeature says this binary's initdb created the cluster:
@@ -303,7 +305,7 @@ func addGoopgFeature(dataDir string, names ...string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := file.Sync(tmp); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -438,7 +440,7 @@ type Options struct {
 	// (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) is rejected
 	// before any filesystem work, with initdb's exact "is not a valid server
 	// encoding name" wording. When empty, the default is UTF8 (goopg's locale
-	// is fixed at C/UTF8 pending the --locale option family). The chosen
+	// does not decide it). The chosen
 	// encoding ID is written into pg_database.encoding.
 	Encoding string
 
@@ -455,9 +457,8 @@ type Options struct {
 	// Locale and the LC* fields mirror initdb's --locale and the per-category
 	// --lc-collate/--lc-ctype/--lc-messages/--lc-monetary/--lc-numeric/--lc-time
 	// (initdb.c setlocales). Locale supplies the default for any unset
-	// category; each unset category ultimately falls back to "C" (goopg's
-	// fixed locale — the running engine does not vary collation, so these are
-	// recorded on disk for PG-compat only). For a non-libc provider, --locale
+	// category; each unset category ultimately falls back to "C". SetLocales
+	// fills in those of the environment. For a non-libc provider, --locale
 	// also supplies the per-database collation (datlocale) when no
 	// provider-specific locale is given.
 	Locale     string
@@ -570,7 +571,7 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 			_ = f.Close()
 			return err
 		}
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			_ = f.Close()
 			return err
 		}
@@ -582,7 +583,7 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 		}
 	}
 	if d, err := os.Open(dstDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	// The relation-size sidecar is part of the database's files but lives
@@ -635,7 +636,7 @@ func copyBootstrapCatalogImage(dataDir string, dbOID uint32) error {
 			_ = f.Close()
 			return fmt.Errorf("write %s: %w", tmp, err)
 		}
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("fsync %s: %w", tmp, err)
 		}
@@ -647,7 +648,7 @@ func copyBootstrapCatalogImage(dataDir string, dbOID uint32) error {
 		}
 	}
 	if d, err := os.Open(dstDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return nil
@@ -905,7 +906,7 @@ func fsyncPath(path string, isDir bool) error {
 		return fmt.Errorf("open %q for fsync: %w", path, err)
 	}
 	defer f.Close()
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		if isDir && (errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL)) {
 			return nil
 		}

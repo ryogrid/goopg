@@ -75,9 +75,23 @@ func TestPort_SlotWALAvailability(t *testing.T) {
 				t.Fatal("safe_wal_size stayed NULL after the reload")
 			}
 			check("limit 6MB", "reserved|positive")
+			// A WAL switch requests a checkpoint, also in PostgreSQL, if it is far
+			// enough from the last one for max_wal_size. That would run at the
+			// same time as the queries below and invalidate the slot.
+			maxWALSize := func(v string) {
+				t.Helper()
+				reload("ALTER SYSTEM SET max_wal_size = '" + v + "'")
+				if !node.PollQueryUntil("postgres", "SHOW max_wal_size", v) {
+					t.Fatalf("max_wal_size did not become %s", v)
+				}
+			}
+			maxWALSize("1GB")
 			node.AdvanceWAL(6)
+			maxWALSize("4MB")
 			check("6 segments behind", "extended|positive")
+			maxWALSize("1GB")
 			node.AdvanceWAL(1)
+			maxWALSize("4MB")
 			check("7 segments behind", "unreserved|not-positive")
 			// safe_wal_size is a bigint: 019 compares it with an integer.
 			if got := P("SELECT pg_typeof(safe_wal_size), safe_wal_size <= 0 FROM pg_replication_slots WHERE slot_name = 'rep1'"); got != "bigint|t" {

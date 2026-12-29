@@ -208,7 +208,7 @@ func makeString(n int) string {
 // big-numeric-body arms. Fast-path numeric stays 0, empty string stays 0.
 func TestEstimatedRowBytesCountsEnumAndBigNumeric(t *testing.T) {
 	// Enum label bytes (Buf-backed, the NewEnumDatum shape).
-	enumDatum := NewEnumDatum(1.0, "hello")
+	enumDatum := testEnumDatum(1.0, "hello")
 	if got := estimatedRowBytes(Row{enumDatum}); got != 48+5 {
 		t.Errorf("enum Buf-backed: estimatedRowBytes = %d, want %d", got, 48+5)
 	}

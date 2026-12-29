@@ -1,0 +1,364 @@
+-- The TOAST relation of a table and its index in the catalogs, and their files.
+\set toast 'select c.relname::text as t, x.relkind, x.relnamespace::regnamespace::text ~ ''^pg_toast'' as nsp, x.relname = ''pg_toast_'' || c.oid as named, x.relam, x.relnatts, x.relhasindex, x.relpersistence, x.relreplident, x.reltype, x.relowner = c.relowner as owner, x.reltablespace = c.reltablespace as spc, x.reltoastrelid from pg_class c join pg_class x on x.oid = c.reltoastrelid where c.relname ~ ''^tr_'' order by 1'
+\set files 'select c.relname::text as t, pg_relation_size(c.reltoastrelid) as toast, pg_relation_size(i.indexrelid) > 0 as index, pg_table_size(c.oid) >= pg_relation_size(c.oid) + pg_relation_size(c.reltoastrelid) + pg_relation_size(i.indexrelid) as in_table from pg_class c join pg_index i on i.indrelid = c.reltoastrelid where c.relname ~ ''^tr_'' order by 1'
+create table tr_a (id int primary key, v text);
+CREATE TABLE
+create table tr_int (id int, n int8);
+CREATE TABLE
+create table tr_short (id int, v varchar(10));
+CREATE TABLE
+create table tr_vc (id int, v varchar(600));
+CREATE TABLE
+create table tr_num (n numeric);
+CREATE TABLE
+create table tr_arr (n int[]);
+CREATE TABLE
+create table tr_part (id int, v text) partition by range (id);
+CREATE TABLE
+create table tr_part1 partition of tr_part for values from (1) to (10);
+CREATE TABLE
+create unlogged table tr_unl (id int, v text);
+CREATE TABLE
+create temp table tr_tmp (id int, v text);
+CREATE TABLE
+create materialized view tr_mv as select 1 as id, 'x'::text as v;
+SELECT 1
+create view tr_view as select * from tr_a;
+CREATE VIEW
+:toast;
+    t     | relkind | nsp | named | relam | relnatts | relhasindex | relpersistence | relreplident | reltype | owner | spc | reltoastrelid 
+----------+---------+-----+-------+-------+----------+-------------+----------------+--------------+---------+-------+-----+---------------
+ tr_a     | t       | t   | t     |     2 |        3 | t           | p              | n            |       0 | t     | t   |             0
+ tr_arr   | t       | t   | t     |     2 |        3 | t           | p              | n            |       0 | t     | t   |             0
+ tr_mv    | t       | t   | t     |     2 |        3 | t           | p              | n            |       0 | t     | t   |             0
+ tr_num   | t       | t   | t     |     2 |        3 | t           | p              | n            |       0 | t     | t   |             0
+ tr_part1 | t       | t   | t     |     2 |        3 | t           | p              | n            |       0 | t     | t   |             0
+ tr_tmp   | t       | t   | t     |     2 |        3 | t           | t              | n            |       0 | t     | t   |             0
+ tr_unl   | t       | t   | t     |     2 |        3 | t           | u              | n            |       0 | t     | t   |             0
+ tr_vc    | t       | t   | t     |     2 |        3 | t           | p              | n            |       0 | t     | t   |             0
+(8 rows)
+
+select relname, reltoastrelid from pg_class where relname ~ '^tr_' and reltoastrelid = 0 order by 1;
+  relname  | reltoastrelid 
+-----------+---------------
+ tr_a_pkey |             0
+ tr_int    |             0
+ tr_part   |             0
+ tr_short  |             0
+ tr_view   |             0
+(5 rows)
+
+select c.relname::text as t, i.relkind, i.relname = 'pg_toast_' || c.oid || '_index' as named, i.relam, i.relnatts, i.relpersistence, i.relnamespace::regnamespace::text ~ '^pg_toast' as nsp, x.indnatts, x.indnkeyatts, x.indisunique, x.indisprimary, x.indisvalid, x.indisready, x.indkey, x.indcollation, x.indclass, x.indoption
+  from pg_class c join pg_index x on x.indrelid = c.reltoastrelid join pg_class i on i.oid = x.indexrelid where c.relname ~ '^tr_' order by 1;
+    t     | relkind | named | relam | relnatts | relpersistence | nsp | indnatts | indnkeyatts | indisunique | indisprimary | indisvalid | indisready | indkey | indcollation | indclass  | indoption 
+----------+---------+-------+-------+----------+----------------+-----+----------+-------------+-------------+--------------+------------+------------+--------+--------------+-----------+-----------
+ tr_a     | i       | t     |   403 |        2 | p              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_arr   | i       | t     |   403 |        2 | p              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_mv    | i       | t     |   403 |        2 | p              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_num   | i       | t     |   403 |        2 | p              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_part1 | i       | t     |   403 |        2 | p              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_tmp   | i       | t     |   403 |        2 | t              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_unl   | i       | t     |   403 |        2 | u              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+ tr_vc    | i       | t     |   403 |        2 | p              | t   |        2 |           2 | t           | t            | t          | t          | 1 2    | 0 0          | 1981 1978 | 0 0
+(8 rows)
+
+select a.attname, a.atttypid::regtype, a.attnum, a.attlen, a.attstorage, a.attnotnull, a.attalign, a.attcompression, a.attstattarget
+  from pg_class c join pg_attribute a on a.attrelid = c.reltoastrelid where c.relname = 'tr_a' order by attnum;
+  attname   | atttypid | attnum | attlen | attstorage | attnotnull | attalign | attcompression | attstattarget 
+------------+----------+--------+--------+------------+------------+----------+----------------+---------------
+ tableoid   | oid      |     -6 |      4 | p          | t          | i        |                |              
+ cmax       | cid      |     -5 |      4 | p          | t          | i        |                |              
+ xmax       | xid      |     -4 |      4 | p          | t          | i        |                |              
+ cmin       | cid      |     -3 |      4 | p          | t          | i        |                |              
+ xmin       | xid      |     -2 |      4 | p          | t          | i        |                |              
+ ctid       | tid      |     -1 |      6 | p          | t          | s        |                |              
+ chunk_id   | oid      |      1 |      4 | p          | f          | i        |                |              
+ chunk_seq  | integer  |      2 |      4 | p          | f          | i        |                |              
+ chunk_data | bytea    |      3 |     -1 | p          | f          | i        |                |              
+(9 rows)
+
+select a.attname, a.atttypid::regtype, a.attnum, a.attlen, a.attstorage, a.attnotnull
+  from pg_class c join pg_index x on x.indrelid = c.reltoastrelid join pg_attribute a on a.attrelid = x.indexrelid where c.relname = 'tr_a' order by attnum;
+  attname  | atttypid | attnum | attlen | attstorage | attnotnull 
+-----------+----------+--------+--------+------------+------------
+ chunk_id  | oid      |      1 |      4 | p          | f
+ chunk_seq | integer  |      2 |      4 | p          | f
+(2 rows)
+
+:files;
+    t     | toast | index | in_table 
+----------+-------+-------+----------
+ tr_a     |     0 | t     | t
+ tr_arr   |     0 | t     | t
+ tr_mv    |     0 | t     | t
+ tr_num   |     0 | t     | t
+ tr_part1 |     0 | t     | t
+ tr_tmp   |     0 | t     | t
+ tr_unl   |     0 | t     | t
+ tr_vc    |     0 | t     | t
+(8 rows)
+
+select pg_indexes_size(reltoastrelid) > 0 as index, pg_total_relation_size(reltoastrelid) = pg_indexes_size(reltoastrelid) as total from pg_class where relname = 'tr_vc';
+ index | total 
+-------+-------
+ t     | t
+(1 row)
+
+-- a column that needs it makes it
+begin;
+BEGIN
+alter table tr_int add column v text;
+ALTER TABLE
+select reltoastrelid <> 0 from pg_class where relname = 'tr_int';
+ ?column? 
+----------
+ t
+(1 row)
+
+rollback;
+ROLLBACK
+select reltoastrelid <> 0 from pg_class where relname = 'tr_int';
+ ?column? 
+----------
+ f
+(1 row)
+
+alter table tr_int add column v text;
+ALTER TABLE
+alter table tr_short alter column v type text;
+ALTER TABLE
+insert into tr_int select 1, 1, string_agg(md5(i::text), '') from generate_series(1, 1000) i;
+INSERT 0 1
+select length(v), md5(v) from tr_int;
+ length |               md5                
+--------+----------------------------------
+  32000 | e24622c2d3a400e67ce018e70cffefb5
+(1 row)
+
+select reltoastrelid <> 0 from pg_class where relname = 'tr_short';
+ ?column? 
+----------
+ t
+(1 row)
+
+alter table tr_int drop column v;
+ALTER TABLE
+select reltoastrelid <> 0 from pg_class where relname = 'tr_int';
+ ?column? 
+----------
+ t
+(1 row)
+
+-- the relation keeps its number when the files change
+alter table tr_a alter column v set storage external;
+ALTER TABLE
+insert into tr_a select g, repeat(chr(64 + g), 5000 * g) from generate_series(1, 20) g;
+INSERT 0 20
+:files;
+    t     |  toast  | index | in_table 
+----------+---------+-------+----------
+ tr_a     | 1105920 | t     | t
+ tr_arr   |       0 | t     | t
+ tr_int   |   40960 | t     | t
+ tr_mv    |       0 | t     | t
+ tr_num   |       0 | t     | t
+ tr_part1 |       0 | t     | t
+ tr_short |       0 | t     | t
+ tr_tmp   |       0 | t     | t
+ tr_unl   |       0 | t     | t
+ tr_vc    |       0 | t     | t
+(10 rows)
+
+create temp table tr_was as select c.relname, c.reltoastrelid as rel, i.indexrelid as index, x.relfilenode as relfile, y.relfilenode as indexfile
+  from pg_class c join pg_index i on i.indrelid = c.reltoastrelid join pg_class x on x.oid = c.reltoastrelid join pg_class y on y.oid = i.indexrelid where c.relname ~ '^tr_';
+SELECT 10
+\set changed 'select c.relname::text as t, c.reltoastrelid = w.rel as rel, i.indexrelid = w.index as index, x.relfilenode = w.relfile as relfile, y.relfilenode = w.indexfile as indexfile from tr_was w join pg_class c on c.relname = w.relname join pg_index i on i.indrelid = c.reltoastrelid join pg_class x on x.oid = c.reltoastrelid join pg_class y on y.oid = i.indexrelid where c.relname = ''tr_a'''
+:changed;
+  t   | rel | index | relfile | indexfile 
+------+-----+-------+---------+-----------
+ tr_a | t   | t     | t       | t
+(1 row)
+
+begin;
+BEGIN
+truncate tr_a;
+TRUNCATE TABLE
+:changed;
+  t   | rel | index | relfile | indexfile 
+------+-----+-------+---------+-----------
+ tr_a | t   | t     | f       | f
+(1 row)
+
+select count(*) from tr_a;
+ count 
+-------
+     0
+(1 row)
+
+rollback;
+ROLLBACK
+:changed;
+  t   | rel | index | relfile | indexfile 
+------+-----+-------+---------+-----------
+ tr_a | t   | t     | t       | t
+(1 row)
+
+select count(*), sum(length(v)) from tr_a;
+ count |   sum   
+-------+---------
+    20 | 1050000
+(1 row)
+
+reindex table tr_a;
+REINDEX
+:changed;
+  t   | rel | index | relfile | indexfile 
+------+-----+-------+---------+-----------
+ tr_a | t   | t     | t       | f
+(1 row)
+
+select count(*), sum(length(v)) from tr_a where v ~ '^[A-T]*$';
+ count |   sum   
+-------+---------
+    20 | 1050000
+(1 row)
+
+vacuum full tr_a;
+VACUUM
+:changed;
+  t   | rel | index | relfile | indexfile 
+------+-----+-------+---------+-----------
+ tr_a | t   | t     | f       | f
+(1 row)
+
+select id, length(v), left(v, 1) as f, right(v, 1) as l from tr_a order by id desc limit 3;
+ id | length | f | l 
+----+--------+---+---
+ 20 | 100000 | T | T
+ 19 |  95000 | S | S
+ 18 |  90000 | R | R
+(3 rows)
+
+delete from tr_a where id > 2;
+DELETE 18
+cluster tr_a using tr_a_pkey;
+CLUSTER
+:changed;
+  t   | rel | index | relfile | indexfile 
+------+-----+-------+---------+-----------
+ tr_a | t   | t     | f       | f
+(1 row)
+
+drop view tr_view;
+DROP VIEW
+alter table tr_a alter column id type int8;
+ALTER TABLE
+select id, length(v), v = repeat(chr(64 + id::int), 5000 * id::int) as eq from tr_a order by id;
+ id | length | eq 
+----+--------+----
+  1 |   5000 | t
+  2 |  10000 | t
+(2 rows)
+
+truncate tr_a;
+TRUNCATE TABLE
+:files;
+    t     | toast | index | in_table 
+----------+-------+-------+----------
+ tr_a     |     0 | t     | t
+ tr_arr   |     0 | t     | t
+ tr_int   | 40960 | t     | t
+ tr_mv    |     0 | t     | t
+ tr_num   |     0 | t     | t
+ tr_part1 |     0 | t     | t
+ tr_short |     0 | t     | t
+ tr_tmp   |     0 | t     | t
+ tr_unl   |     0 | t     | t
+ tr_vc    |     0 | t     | t
+(10 rows)
+
+insert into tr_a values (1, repeat('z', 9000));
+INSERT 0 1
+select id, length(v), v = repeat('z', 9000) from tr_a;
+ id | length | ?column? 
+----+--------+----------
+  1 |   9000 | t
+(1 row)
+
+-- unlogged tables
+insert into tr_unl select 1, string_agg(md5(i::text), '') from generate_series(1, 1000) i;
+INSERT 0 1
+select length(v), md5(v) from tr_unl;
+ length |               md5                
+--------+----------------------------------
+  32000 | e24622c2d3a400e67ce018e70cffefb5
+(1 row)
+
+-- temporary tables
+insert into tr_tmp select 1, string_agg(md5(i::text), '') from generate_series(1, 1000) i;
+INSERT 0 1
+select length(v), md5(v) from tr_tmp;
+ length |               md5                
+--------+----------------------------------
+  32000 | e24622c2d3a400e67ce018e70cffefb5
+(1 row)
+
+truncate tr_tmp;
+TRUNCATE TABLE
+insert into tr_tmp select 2, string_agg(md5(i::text), '') from generate_series(1, 2000) i;
+INSERT 0 1
+select length(v), md5(v) from tr_tmp;
+ length |               md5                
+--------+----------------------------------
+  64000 | d75cbef011067d060dabd80f63878c5f
+(1 row)
+
+-- nothing is left behind
+select c.reltoastrelid as rel, i.indexrelid as index from pg_class c join pg_index i on i.indrelid = c.reltoastrelid where c.relname = 'tr_a' \gset
+drop table tr_a;
+DROP TABLE
+select count(*) from pg_class where oid in (:rel, :index);
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_attribute where attrelid in (:rel, :index);
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_index where indexrelid = :index;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_depend where objid in (:rel, :index) or refobjid in (:rel, :index);
+ count 
+-------
+     0
+(1 row)
+
+begin;
+BEGIN
+create table tr_back (v text);
+CREATE TABLE
+insert into tr_back select string_agg(md5(i::text), '') from generate_series(1, 1000) i;
+INSERT 0 1
+select length(v), md5(v) from tr_back;
+ length |               md5                
+--------+----------------------------------
+  32000 | e24622c2d3a400e67ce018e70cffefb5
+(1 row)
+
+select c.reltoastrelid as rel, i.indexrelid as index from pg_class c join pg_index i on i.indrelid = c.reltoastrelid where c.relname = 'tr_back' \gset
+rollback;
+ROLLBACK
+select count(*) from pg_class where oid in (:rel, :index);
+ count 
+-------
+     0
+(1 row)
+

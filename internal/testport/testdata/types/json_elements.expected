@@ -1,0 +1,109 @@
+create table t(id int, j jsonb, js json); insert into t values (1, '{"x": {"y": [1,2], "b": null}, "a": [5,6], "aa": 1.50}', '{"x": {"y": [1,2],  "b": null}, "a": [5,6], "x": 3}');
+CREATE TABLE
+INSERT 0 1
+select j->'x', j->>'x', j#>'{x}', j#>>'{x}', js->'x', js->>'x', js#>'{x}', js#>>'{x,y}', jsonb_extract_path(j, 'x'), jsonb_extract_path_text(j, 'x'), json_extract_path(js, 'x'), json_extract_path_text(js, 'x'), j['x'], (j['x'])::text, j['aa'], js->'a', js->0 from t;
+         ?column?         |         ?column?         |         ?column?         |         ?column?         | ?column? | ?column? | ?column? | ?column? |    jsonb_extract_path    | jsonb_extract_path_text  | json_extract_path | json_extract_path_text |            j             |            j             |  j   | ?column? | ?column? 
+--------------------------+--------------------------+--------------------------+--------------------------+----------+----------+----------+----------+--------------------------+--------------------------+-------------------+------------------------+--------------------------+--------------------------+------+----------+----------
+ {"b": null, "y": [1, 2]} | {"b": null, "y": [1, 2]} | {"b": null, "y": [1, 2]} | {"b": null, "y": [1, 2]} | 3        | 3        | 3        | [1,2]    | {"b": null, "y": [1, 2]} | {"b": null, "y": [1, 2]} | 3                 | 3                      | {"b": null, "y": [1, 2]} | {"b": null, "y": [1, 2]} | 1.50 | [5,6]    | 
+(1 row)
+
+select (j->'x')::text, j['x'] = j->'x', j['x']::text = (j->'x')::text, jsonb_build_object('a', j['x']), j['x'] || '{"z": 1}', md5(j['x']::text) from t;
+           text           | ?column? | ?column? |       jsonb_build_object        |             ?column?             |               md5                
+--------------------------+----------+----------+---------------------------------+----------------------------------+----------------------------------
+ {"b": null, "y": [1, 2]} | t        | t        | {"a": {"b": null, "y": [1, 2]}} | {"b": null, "y": [1, 2], "z": 1} | 992c5e5201572f44cae69eb66f4d4e4e
+(1 row)
+
+select '5'::jsonb->1, '5'::json->0, '5'::jsonb#>'{0}', '5'::json#>'{0}', '5'::jsonb#>'{}', '"a"'::jsonb#>>'{}', '"a"'::json#>>'{}', '"a"'::json#>'{}', ' [1, 2] '::json#>'{}', ' "a" '::json#>'{}', 'null'::json#>>'{}', 'null'::jsonb#>>'{}';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+          |          |          |          | 5        | a        | a        | "a"      | [1, 2]   |  "a"     |          | 
+(1 row)
+
+select '[1,[2,3]]'::jsonb#>'{ 1}', '[1,[2,3]]'::jsonb#>'{+1}', '[1,[2,3]]'::jsonb#>'{1,-1}', '[1,[2,3]]'::json#>'{ 1}', '[1,[2,3]]'::json#>'{+1}', '[1,[2,3]]'::json#>'{1,-1}', '[1,[2,3]]'::json#>'{1,-3}', '[1,[2,3]]'::jsonb#>'{1x}', '[1,[2,3]]'::json#>'{1 }', '[1,2]'::json#>'{""}', '[1,2]'::json#>'{99999999999}', '[1,2]'::json#>'{-2147483648}';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ [2, 3]   | [2, 3]   | 3        | [2,3]    | [2,3]    | 3        |          |          | [2,3]    |          |          | 
+(1 row)
+
+select '{"a": 1, "a": {"b" : [ 1 , 2 ]}, "a": 3}'::json->'a', '{"a": 1, "a": {"b" : [ 1 , 2 ]}, "a": 3}'::json#>'{a,b}', '{"a": 1, "a": {"b" : [ 1 , 2 ]}}'::json->>'a', '{"a": 1, "a": null}'::json->>'a', '{"a": null, "a": 1}'::json->>'a','{"a": 1, "a": null}'::json->'a', '{"a":{"b":1},"a":{"b":null}}'::json#>>'{a,b}', '{"a":{"b":1},"a":{"b":null}}'::json#>'{a,b}';
+ ?column? | ?column?  |     ?column?      | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+-----------+-------------------+----------+----------+----------+----------+----------
+ 3        | [ 1 , 2 ] | {"b" : [ 1 , 2 ]} |          | 1        | null     |          | null
+(1 row)
+
+select '{"\u0061": "x\ny\u00e9\ud83d\ude00\"\\\/"}'::json->'a', '{"\u0061": "x\ny\u00e9\ud83d\ude00\"\\\/"}'::json->>'a', '{"\u0061": "x\ny\u00e9\ud83d\ude00\"\\\/"}'::jsonb->'a', '{"\u0061": "x\ny\u00e9\"\\\/"}'::jsonb->>'a';
+            ?column?            | ?column? |    ?column?    | ?column? 
+--------------------------------+----------+----------------+----------
+ "x\ny\u00e9\ud83d\ude00\"\\\/" | x       +| "x\nyé😀\"\\/" | x       +
+                                | yé😀"\/  |                | yé"\/
+(1 row)
+
+select '{"a": 1.500, "b": 1e5, "c": true, "d": false, "": 7}'::jsonb->'a', '{"b": 1e5}'::jsonb->'b', '{"b": 1e5}'::json->'b', '{"c": true}'::json->>'c', '{"": 7}'::json->'', '{"": 7}'::jsonb->'', '{"a": 1}'::json->0, '[1]'::json->'0', '[1]'::jsonb->>'0', '{"0": 5}'::jsonb#>'{0}';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ 1.500    | 100000   | 1e5      | true     | 7        | 7        |          |          |          | 5
+(1 row)
+
+select '[ 1 , {"a" : 2 } , "x" ]'::json->1, '[ 1 , {"a" : 2 } , "x" ]'::json->>1, '[ 1 , {"a" : 2 } , "x" ]'::json->-1, '[ 1 , {"a" : 2 } , "x" ]'::json->>-1, '[]'::json->0, '[]'::jsonb->-1, '{}'::json->'a', '[null]'::json->0, '[null]'::json->>0, '[null]'::jsonb->0, '[null]'::jsonb->>0;
+  ?column?  |  ?column?  | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+------------+------------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ {"a" : 2 } | {"a" : 2 } | "x"      | x        |          |          |          | null     |          | null     | 
+(1 row)
+
+select jsonb_extract_path('{"a": {"b": [1, 2]}}', 'a'), jsonb_extract_path('{"a": {"b": [1, 2]}}'), jsonb_extract_path_text('{"a": {"b": [1, 2]}}', 'a', 'b'), jsonb_extract_path('{"a": 1}', null), json_extract_path('{"a": {"b": [1,   2]}}', variadic array['a','b']), jsonb_extract_path('5', '0');
+ERROR:  function jsonb_extract_path(unknown) does not exist
+LINE 1: ... jsonb_extract_path('{"a": {"b": [1, 2]}}', 'a'), jsonb_extr...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select ('{"z": 1, "bb": {"y": 1, "cc": [1,2]}}'::jsonb->'bb')::text, ('[1, {"y": 1, "cc": [1,2]}]'::jsonb->1)::text, ('5'::jsonb)[0], ('5'::jsonb)['a'], ('[5]'::jsonb)['0'];
+          text          |          text          | jsonb | jsonb | jsonb 
+------------------------+------------------------+-------+-------+-------
+ {"y": 1, "cc": [1, 2]} | {"y": 1, "cc": [1, 2]} |       |       | 5
+(1 row)
+
+select '{"a": 1}'::jsonb #> array['a', null], '{"a": "\u0000"}'::json->'a';
+ERROR:  unsupported Unicode escape sequence
+DETAIL:  \u0000 cannot be converted to text.
+CONTEXT:  JSON data, line 1: {"a": "\u0000...
+select '{"a": "\u0000"}'::json->>'a';
+ERROR:  unsupported Unicode escape sequence
+DETAIL:  \u0000 cannot be converted to text.
+CONTEXT:  JSON data, line 1: {"a": "\u0000...
+select '{"a": "\ud83d"}'::json->>'a';
+ERROR:  invalid input syntax for type json
+DETAIL:  Unicode low surrogate must follow a high surrogate.
+CONTEXT:  JSON data, line 1: {"a": "\ud83d"...
+select '{"\ud83d": 1, "a": 2}'::json->>'a';
+ERROR:  invalid input syntax for type json
+DETAIL:  Unicode low surrogate must follow a high surrogate.
+CONTEXT:  JSON data, line 1: {"\ud83d"...
+select '{"a": {"b": 1}}'::jsonb #> array['a', null], '{"NULL": 1}'::json #> array[null]::text[], '{"a": {"b": 1}}'::jsonb #> array[array['a','b']], '{"a": {"b": 1}}'::jsonb #>> '{}'::text[];
+ ?column? | ?column? | ?column? |    ?column?     
+----------+----------+----------+-----------------
+          |          | 1        | {"a": {"b": 1}}
+(1 row)
+
+select '5'::jsonb->0, '5'::jsonb->-1, '5'::jsonb->1, '"a"'::jsonb->>0, 'null'::jsonb->0, 'null'::jsonb->>0, '5'::jsonb->'0', '{}'::jsonb->0, ('{"a": 7}'::jsonb->'a')->0, ('{"a": 7}'::json->'a')->0;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ 5        | 5        |          | a        | null     |          |          |          | 7        | 
+(1 row)
+
+create table s(j jsonb, i int); insert into s values ('5', 0), ('"b"', -1), ('{"a": 7}', 0), (null, 0), ('null', 0);
+CREATE TABLE
+INSERT 0 5
+select j->0, j->i, j->>i, (j->'a')->0 from s; select count(*) from s where j->0 = '5';
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ 5        | 5        | 5        | 
+ "b"      | "b"      | b        | 
+          |          |          | 7
+          |          |          | 
+ null     | null     |          | 
+(5 rows)
+
+ count 
+-------
+     1
+(1 row)
+

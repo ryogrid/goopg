@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -27,6 +29,7 @@ type dmlMember struct {
 	colMap    []int
 	inView    []optimizer.Expr // for a MERGE into a view: what makes a row one of its
 	partition bool
+	triggers  bool // the target has some
 	// virtual are the target's virtual columns that the table computes in
 	// another way.
 	target  *catalog.Table
@@ -46,6 +49,8 @@ type dmlMember struct {
 	at *storage.ItemPointer // the only row that is changed, for WHERE CURRENT OF
 
 	refs *bool // the answer of referenced
+	// passed are the columns whose out-of-line values nothing but the statement reads.
+	passed []bool
 
 	attrs *indexAttrs
 }
@@ -64,8 +69,7 @@ func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
 			for i, col := range m.cols {
 				if slices.Contains(idx.Columns, col.Name) && isKeyIndex(idx) {
 					m.attrs.key = append(m.attrs.key, i)
-				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
-					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
+				} else if indexReadsColumn(ctx.inMemory(), idx, m.tbl, col.Name) {
 					m.attrs.other = append(m.attrs.other, i)
 				}
 			}
@@ -120,6 +124,48 @@ func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
 	return DetoastRow(ctx, m.rel, m.cols, row)
 }
 
+// fetch reads the row at tid that is changed. Values out of line stay so if only
+// the statement can read them; it does that by detoasted.
+func (m *dmlMember) fetch(ctx *Context, tid storage.ItemPointer) (Row, error) {
+	row, err := fetchStoredRow(ctx, m.tbl, tid)
+	if err != nil || !needsDetoast(row) {
+		return row, err
+	}
+	if m.passed == nil {
+		m.passed = make([]bool, len(m.cols))
+		im, _ := underlyingInMemory(ctx.Catalog)
+		plain := !m.partition && partitionParentTable(im, m.tbl) == nil && m.likeTarget() && !m.triggers && len(m.tbl.Triggers) == 0 && len(m.tbl.CheckConstraints) == 0 &&
+			len(m.tbl.ForeignKeys) == 0 && !m.referenced(ctx)
+		for i, c := range m.cols {
+			plain = plain && c.GeneratedExpr == ""
+			m.passed[i] = c.DeclaredTypeName == ""
+		}
+		for _, idx := range ctx.Catalog.IndexesOnTable(m.tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			for i, c := range m.cols {
+				if indexReadsColumn(ctx.inMemory(), idx, m.tbl, c.Name) {
+					m.passed[i] = false
+				}
+			}
+		}
+		if !plain {
+			clear(m.passed)
+		}
+	}
+	for i := range row {
+		if !m.passed[i] {
+			if row[i], err = DetoastAttr(ctx, m.rel, m.cols[i], row[i]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return row, nil
+}
+
+func indexReadsColumn(im *catalog.InMemory, idx *catalog.Index, tbl *catalog.Table, name string) bool {
+	return slices.Contains(idx.Columns, name) || slices.Contains(idx.IncludeColumns, name) ||
+		slices.Contains(indexPredicateColumns(im, idx, tbl), name) || slices.Contains(indexExpressionColumns(im, idx, tbl), name)
+}
+
 // dmlTables returns target and its members, without the partitions for which
 // cond, which may be nil, is never true (expand_partitioned_rtentry). partition
 // says which are partitions.
@@ -164,7 +210,7 @@ func lockTargetMembers(ctx *Context, n optimizer.Node, pruned map[uint32]bool) e
 			_, cond, _, _ = extractScan(x.Child)
 		}
 	case *optimizer.Merge:
-		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
+		target, only, cond = x.Target, x.Only, x.TargetCondition()
 	}
 	if t := treeOf(n); t != nil {
 		for _, tbl := range localMembers(t, pruned) {
@@ -191,6 +237,8 @@ func treeOf(n optimizer.Node) *optimizer.ModifyTree {
 	case *optimizer.Update:
 		return x.Tree
 	case *optimizer.Delete:
+		return x.Tree
+	case *optimizer.Merge:
 		return x.Tree
 	}
 	return nil
@@ -238,7 +286,7 @@ func dmlMembersOf(ctx *Context, target *catalog.Table, tables []*catalog.Table, 
 		} else if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
 			return nil, err
 		}
-		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID] || partition == nil && target.PartitionMethod != ""}
+		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID] || partition == nil && target.PartitionMethod != "", triggers: len(target.Triggers) > 0}
 		if tbl != target {
 			if !partitionColOrderMatches(target.Columns, tbl.Columns) {
 				m.colMap = buildInheritColMap(target.Columns, tbl.Columns)
@@ -294,7 +342,7 @@ func joinSets(ctx *Context, target *catalog.Table, members []*dmlMember, nodes [
 		m.quals, m.own, m.joint = quals, own, joint
 		if m.tbl != target {
 			for _, q := range []*[]optimizer.Expr{&m.quals, &m.own, &m.joint} {
-				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID, m.tbl.OID)
+				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID)
 			}
 		}
 	}
@@ -366,7 +414,7 @@ func (e *memberExprs) of(exprs []optimizer.Expr, target, tbl *catalog.Table) []o
 	}
 	own, ok := (*e)[tbl.OID]
 	if !ok {
-		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID, tbl.OID)
+		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID)
 		if *e == nil {
 			*e = memberExprs{}
 		}
@@ -455,6 +503,9 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 // found.
 func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
+	if err := refuseCatalogChange(m.tbl); err != nil {
+		return false, err
+	}
 	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
@@ -553,7 +604,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 				return true, o.moveRow(m, dst, t.ptr, row, dstRow, from)
 			}
 		} else {
-			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow, o.unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(ctx, o.plan.Table, m.tbl, m.cols, newRow, o.unchecked); err != nil {
 				return false, err
 			}
 			hot := o.hot && m.tbl == o.plan.Table
@@ -704,9 +755,6 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 	}
 	row := inParentOrder(full, m.colMap)
 	if dst.ForeignServerName != "" {
-		if err := o.tree.checkRoute(dst); err != nil {
-			return nil, nil, err
-		}
 		return dst, row, nil
 	}
 	return dst, remapRowForPartition(o.plan.Table.Columns, dst.Columns, row), nil
@@ -758,13 +806,24 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 		action = action.withAction(m.tbl, oldRow, nil)
 		action.direct = true
 	}
+	// The rows that MERGE moves are deleted and inserted, those of UPDATE updated.
+	gone, come := "update", "update"
+	if o.merge != nil {
+		gone, come = "delete", "insert"
+	}
+	if err := o.capture.add(ctx, gone, m.tbl, oldRow, nil); err != nil {
+		return err
+	}
 	if err := queueAfterRowEvent(ctx, m.tbl, "delete", oldRow, nil, nil, action); err != nil {
 		return err
 	}
 	if dst.ForeignServerName != "" {
+		if err := o.tree.checkRoute(dst); err != nil {
+			return err
+		}
 		// The router counts the row, if a trigger did not drop it, and has it for
 		// RETURNING.
-		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, oldParent, o.tree.in(dst, joined)))
+		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, from, oldParent, o.tree.in(dst, joined)))
 	}
 	row, ok, err := beforeInsertInPartition(ctx, dst, row, o.route.flush)
 	if err != nil || !ok {
@@ -776,10 +835,10 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err := checkRoutedRow(ctx, o.plan.Table, dst, row); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row, o.unchecked); err != nil {
+	if err := checkRowConstraintsForWrite(ctx, o.plan.Table, dst, dst.Columns, row, o.unchecked); err != nil {
 		return err
 	}
-	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos()); err != nil {
+	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos(), false); err != nil {
 		return err
 	}
 	rel := ctx.Catalog.RelFileNode(dst)
@@ -795,6 +854,9 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	}
 	parentRow, err := rowOfParent(ctx, o.plan.Table, dst.Columns, row)
 	if err != nil {
+		return err
+	}
+	if err := o.capture.add(ctx, come, dst, nil, row); err != nil {
 		return err
 	}
 	if err := queueAfterRowEvent(ctx, dst, "insert", nil, row, nil, fkCheckOf(ctx, o.plan.Table, dst, ptr, nil, parentRow, o.plan.Table.ForeignKeys)); err != nil {
@@ -823,6 +885,9 @@ func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow
 	}
 	if o.keyMayChange(m) && m.referenced(o.ctx) {
 		check = check.withAction(m.tbl, oldRow, newRow)
+	}
+	if err := o.capture.add(o.ctx, "update", m.tbl, oldRow, newRow); err != nil {
+		return err
 	}
 	if err := queueAfterRowEvent(o.ctx, m.tbl, "update", oldRow, newRow, o.updateColumns(), check); err != nil {
 		return err
@@ -861,7 +926,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 	o.rowsAffected++
 	from = o.tree.in(tbl, from)
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored)
+		return o.merge.moved(o.retOldFrom).collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored, true)
 	}
 	o.retFrom, o.retOldTID = tbl, old
 	o.retTID, o.hasRetTID = stored, true
@@ -926,6 +991,9 @@ func (o *updateOp) updateLocal() error {
 // deleteRow deletes the row at ptr, whose version row the scan found.
 func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
 	ctx := o.ctx
+	if err := refuseCatalogChange(m.tbl); err != nil {
+		return false, err
+	}
 	if err := o.reach(m.tbl); err != nil {
 		return false, err
 	}
@@ -971,6 +1039,9 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			if m.referenced(ctx) {
 				action = action.withAction(m.tbl, row, nil)
 			}
+			if err := o.capture.add(ctx, "delete", m.tbl, row, nil); err != nil {
+				return false, err
+			}
 			if err := queueAfterRowEvent(ctx, m.tbl, "delete", row, nil, nil, action); err != nil {
 				return false, err
 			}
@@ -1005,7 +1076,7 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 func (o *deleteOp) deleted(tbl *catalog.Table, at storage.ItemPointer, row, from Row) error {
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, tbl, row, nil, from, at, at)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, tbl, row, nil, from, at, at, true)
 	}
 	o.retTID, o.hasRetTID, o.retFrom = at, true, tbl
 	return o.appendDeleteRetRowWithUsing(row, from)
@@ -1026,7 +1097,7 @@ func (o *deleteOp) deleteLocal() error {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
 	if o.tree != nil {
-		o.tree.byPlace = len(o.plan.Returning) == 0
+		o.tree.byPlace = len(o.plan.Returning) == 0 && o.capture.of("delete") == nil
 		return o.tree.change(ctx, o.plan.Table, o.deleteRow, func(tbl *catalog.Table, _, at storage.ItemPointer, _, row, from Row) error {
 			return o.deleted(tbl, at, row, from)
 		})
@@ -1065,6 +1136,9 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 	}
 	old, err := loggedOldTuple(t.ctx, t.rel, t.cols, tup)
 	if err == nil {
+		t.external, err = externalValues(t.ctx, t.cols, &tup)
+	}
+	if err == nil {
 		if moved {
 			err = stampMovedPartitionOldTuple(t.ctx, s.Page(), t.ptr.Offset)
 		} else {
@@ -1076,6 +1150,9 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 	}
 	s.Unlock()
 	t.ctx.Pool.Unpin(s)
+	if err == nil && (t.deletes || moved) {
+		err = toastDeleteReplaced(t.ctx, t.rel, t.cols, t.external, nil)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1087,9 +1164,17 @@ func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
 // so that they do not take it for a duplicate.
 func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (stored storage.ItemPointer, ok bool, err error) {
 	ctx := t.ctx
+	kept, err := keepToasted(ctx, t.rel, t.ptr, t.cols, oldRow, newRow)
+	if err != nil {
+		return stored, false, err
+	}
+	var tup preparedHeapTuple
 	if hot {
+		if tup, err = prepareHeapTuple(ctx, t.rel, t.cols, kept); err != nil {
+			return stored, false, err
+		}
 		var slot uint16
-		used, err := tryApplyHOTUpdateOut(ctx, t.rel, t.cols, t.ptr.Block, t.ptr.Offset, newRow, &slot)
+		used, err := tryApplyHOTUpdate(ctx, t.rel, t.cols, t.ptr.Block, t.ptr.Offset, tup, &slot)
 		if err != nil {
 			return stored, false, err
 		}
@@ -1097,17 +1182,76 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 			return storage.ItemPointer{Block: t.ptr.Block, Offset: slot}, true, ssiRecordTupleWrite(ctx, t.rel, t.ptr.Block, t.ptr.Offset)
 		}
 	}
-	if ok, err = t.stamp(false); err != nil || !ok {
-		return stored, ok, err
-	}
-	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0); err != nil {
+	if ok, err = t.stamp(false); err != nil {
 		return stored, false, err
 	}
-	if stored, err = writeHeapRowReturning(ctx, t.rel, t.cols, newRow); err != nil {
+	if !ok {
+		// The caller comes again with another row, whose values are stored anew.
+		return stored, false, toastDeleteNew(ctx, t.rel, t.cols, &tup, kept)
+	}
+	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0, false); err != nil {
+		return stored, false, err
+	}
+	if tup.bytes == nil {
+		if tup, err = prepareHeapTuple(ctx, t.rel, t.cols, kept); err != nil {
+			return stored, false, err
+		}
+	}
+	if stored, err = placeHeapTuple(ctx, t.rel, tup); err != nil {
+		return stored, false, err
+	}
+	if err = toastDeleteReplaced(ctx, t.rel, t.cols, t.external, &tup); err != nil {
 		return stored, false, err
 	}
 	if err = maintainUniqueIndexesForInsert(ctx, tbl, t.cols, newRow, stored); err != nil {
 		return stored, false, err
 	}
 	return stored, true, stampOldCtid(ctx, t.rel, t.ptr.Block, t.ptr.Offset, stored)
+}
+
+// keepToasted returns newRow with the pointers of oldRow, the version before it at
+// tid, for the values that have not changed, so that they are not stored again. The
+// pointers are those of the stored tuple: a value of a type that has changed since
+// has another size now.
+func keepToasted(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer, cols []catalog.Column, oldRow, newRow Row) (Row, error) {
+	out := newRow
+	var ptrs []varatt.Pointer
+	for i := range min(len(oldRow), len(newRow)) {
+		old, d := &oldRow[i], &newRow[i]
+		if old.Kind == KindToastPointer || old.Kind != KindString && old.Kind != KindBytes || old.Hi>>32 == 0 ||
+			d.Kind != old.Kind || !bytes.Equal(d.BytesValue(), old.BytesValue()) {
+			continue
+		}
+		if ptrs == nil {
+			var err error
+			if ptrs, err = storedPointers(ctx, rel, tid, cols); err != nil {
+				return nil, err
+			}
+		}
+		at := slices.IndexFunc(ptrs, func(p varatt.Pointer) bool { return p.ValueID == uint32(old.Hi>>32) })
+		if at < 0 {
+			continue
+		}
+		if &out[0] == &newRow[0] {
+			out = slices.Clone(newRow)
+		}
+		out[i] = NewToastPointerDatum(ptrs[at].Append(nil))
+	}
+	return out, nil
+}
+
+// storedPointers is externalValues of the tuple at tid.
+func storedPointers(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer, cols []catalog.Column) ([]varatt.Pointer, error) {
+	buf, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: tid.Block})
+	if err != nil {
+		return nil, err
+	}
+	defer ctx.Pool.Unpin(buf)
+	buf.RLock()
+	defer buf.RUnlock()
+	tup, err := storage.PageGetHeapTupleNoCopy(buf.Page(), tid.Offset)
+	if err != nil {
+		return nil, err
+	}
+	return externalValues(ctx, cols, &tup)
 }

@@ -176,6 +176,9 @@ func (w *aggWalker) function(x *parser.FuncCall) error {
 		return err
 	}
 	if x.Over != nil {
+		if len(w.scopes) > 0 && w.scopes[len(w.scopes)-1].clause == "MERGE WHEN conditions" {
+			return &PlanError{Pos: x.Pos(), Code: "42P20", Message: "window functions are not allowed in MERGE WHEN conditions"}
+		}
 		if err := w.setInCall(last, "window"); err != nil {
 			return err
 		}
@@ -924,7 +927,7 @@ func (agg *aggregateSurface) rowIsDependent(row Expr, name string, level int) bo
 
 func (agg *aggregateSurface) slotRef(slot, pos int) *ColumnRef {
 	sc := agg.output.schema[slot]
-	return &ColumnRef{pos: pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
+	return withDomain(&ColumnRef{pos: pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}, sc.Domain)
 }
 
 // groupedOuterRef makes e, which a subquery reads from the level cur, read the

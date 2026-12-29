@@ -193,7 +193,7 @@ func (o *ddlOp) uniqueOnForeignPartition(tbl *catalog.Table) error {
 	if !ok || tbl.PartitionMethod == "" {
 		return nil
 	}
-	for _, part := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+	for _, part := range optimizer.PartitionsInOrder(im, tbl, im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
 		if part.ForeignServerName != "" {
 			return uniqueWithForeignPartitions(tbl)
 		}
@@ -382,30 +382,6 @@ func checkReferencedPersistence(temp, unlogged bool, ref *catalog.Table) error {
 		return nil
 	}
 	return &ExecError{Code: "42P16", Message: msg}
-}
-
-// checkCreateReferences is checkReferencedPersistence for a table to be made.
-func (o *ddlOp) checkCreateReferences(s *parser.CreateTableStmt) error {
-	refs := []parser.ObjectName{}
-	for _, c := range s.Columns {
-		if c.RefTable.Name != "" {
-			refs = append(refs, c.RefTable)
-		}
-	}
-	for _, fk := range s.TableForeignKeys {
-		refs = append(refs, fk.RefTable)
-	}
-	for _, ref := range refs {
-		if s.Temporary && ref.Name == s.Name.Name && (ref.Schema == "" || o.isOwnTempSchema(ref.Schema)) {
-			continue // the table itself
-		}
-		if tbl, ok := lookupTableOnSearchPath(o.ctx, ref, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			if err := checkReferencedPersistence(s.Temporary, s.Unlogged, tbl); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // checkForeignTableConstraints refuses in CREATE FOREIGN TABLE the constraints

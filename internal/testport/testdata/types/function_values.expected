@@ -1,0 +1,68 @@
+-- P18-158: values of built-in functions that were wrong
+select 1 << -3, 1 << 33, 1::int2 << 17, 1::int2 << -1, 1::int8 << 65, 1::int8 << -1, 256 >> 33, 256 >> -30, (-256)::int8 >> 66, (-7)::int2 >> 18, 1 << 31, 3 << 30;
+ ?column?  | ?column? | ?column? | ?column? | ?column? |       ?column?       | ?column? | ?column? | ?column? | ?column? |  ?column?   |  ?column?   
+-----------+----------+----------+----------+----------+----------------------+----------+----------+----------+----------+-------------+-------------
+ 536870912 |        2 |        0 |        0 |        2 | -9223372036854775808 |      128 |       64 |      -64 |       -1 | -2147483648 | -1073741824
+(1 row)
+
+create table t(a int, b int2, c int8, n int); insert into t values (1, 1, 1, -3), (5, -5, -5, 33), (null, 1, 1, null), (7, 7, 7, 15);
+CREATE TABLE
+INSERT 0 4
+select a << n, b << n, c << n, a >> n, b >> n, c >> n, int4shl(a, n), int2shr(b, n) from t; select * from t where a << n = -536870912;
+ ?column?  | ?column? |      ?column?       | ?column? | ?column? | ?column? |  int4shl  | int2shr 
+-----------+----------+---------------------+----------+----------+----------+-----------+---------
+ 536870912 |        0 | 2305843009213693952 |        0 |        0 |        0 | 536870912 |       0
+        10 |      -10 |        -42949672960 |        2 |       -3 |       -1 |        10 |      -3
+           |          |                     |          |          |          |           |        
+    229376 |   -32768 |              229376 |        0 |        0 |        0 |    229376 |       0
+(4 rows)
+
+ a | b | c | n 
+---+---+---+---
+(0 rows)
+
+set timezone = 'America/New_York';
+SET
+select uuid_extract_timestamp('00000000-0000-1000-8000-0000000000ff'::uuid), uuid_extract_timestamp('ffffffff-ffff-1fff-8000-0000000000ff'::uuid), uuid_extract_timestamp('C232AB00-9414-11EC-B3C8-9F6BDECED846'), uuid_extract_timestamp('017F22E2-79B0-7CC3-98C4-DC0C0C07398F'), uuid_extract_timestamp('ffffffff-ffff-7CC3-98C4-DC0C0C07398F'), uuid_extract_timestamp('017F22E2-79B0-4CC3-98C4-DC0C0C07398F');
+    uuid_extract_timestamp    |    uuid_extract_timestamp     | uuid_extract_timestamp | uuid_extract_timestamp |   uuid_extract_timestamp    | uuid_extract_timestamp 
+------------------------------+-------------------------------+------------------------+------------------------+-----------------------------+------------------------
+ 1582-10-14 19:03:58-04:56:02 | 5236-03-31 17:21:00.684697-04 | 2022-02-22 14:22:22-05 | 2022-02-22 14:22:22-05 | 10889-08-02 01:31:50.655-04 | 
+(1 row)
+
+select pg_size_pretty(2.50), pg_size_pretty(10240.00), pg_size_pretty(12345678.9), pg_size_pretty(-2.50), pg_size_pretty(10239.990);
+ pg_size_pretty | pg_size_pretty | pg_size_pretty | pg_size_pretty | pg_size_pretty  
+----------------+----------------+----------------+----------------+-----------------
+ 2.50 bytes     | 10 kB          | 12 MB          | -2.50 bytes    | 10239.990 bytes
+(1 row)
+
+select btint2cmp(5::int2, -2::int2), btcharcmp('a', 'd'), btoidcmp(4, 2), btint24cmp(5::int2, 1), btboolcmp(true, false), sign(byteacmp('ab', 'abcd')), sign(uuid_cmp('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a00'));
+ btint2cmp | btcharcmp | btoidcmp | btint24cmp | btboolcmp | sign | sign 
+-----------+-----------+----------+------------+-----------+------+------
+         7 |        -3 |        1 |          1 |         1 |   -1 |    1
+(1 row)
+
+select float8_accum('{0,1,2}', 0.5), float8_combine('{1,2,0}', '{2,5,4}'), float8_combine('{0,2,0}', '{2,5,4}'), float8_regr_accum('{1,2,0,3,0,0}', 1, 2.5), float8_regr_combine('{1,2,0,3,0,0}', '{2,2,1,3,1,7}');
+ float8_accum |     float8_combine      | float8_combine |   float8_regr_accum    |       float8_regr_combine        
+--------------+-------------------------+----------------+------------------------+----------------------------------
+ {1,1.5,2}    | {3,7,4.166666666666667} | {2,5,4}        | {2,4.5,0.125,4,2,-0.5} | {3,4,1.6666666666666665,6,2.5,8}
+(1 row)
+
+select float8_accum('{3,4,5}', 'inf'), float8_accum('{0,0,0}', 'inf'), float8_accum(null, 1);
+   float8_accum   |   float8_accum   | float8_accum 
+------------------+------------------+--------------
+ {4,Infinity,NaN} | {1,Infinity,NaN} | 
+(1 row)
+
+select float8_accum('{3,1e308,5}', 1.7e308); select float8_accum('{1,2}', 1); select float8_combine('{1,2}', '{1,2,3}'); select float8_regr_accum('{1,2}', 1, 2); select float8_accum('{1,2,null}', 1);
+ERROR:  value out of range: overflow
+ERROR:  float8_accum: expected 3-element float8 array
+ERROR:  float8_combine: expected 3-element float8 array
+ERROR:  float8_regr_accum: expected 6-element float8 array
+ERROR:  float8_accum: expected 3-element float8 array
+create aggregate my_dev(float8) (sfunc = float8_accum, stype = float8[], combinefunc = float8_combine, initcond = '{0,0,0}'); select my_dev(a) from t;
+CREATE AGGREGATE
+          my_dev           
+---------------------------
+ {3,13,18.666666666666664}
+(1 row)
+

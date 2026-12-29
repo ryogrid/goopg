@@ -1,0 +1,361 @@
+create database utf template template0 lc_collate 'C.UTF-8' lc_ctype 'C.UTF-8';
+CREATE DATABASE
+\c utf
+You are now connected to database "utf" as user "postgres".
+-- The longest match wins, not the first alternative, and a part takes over the
+-- greediness of the whole.
+SELECT regexp_match('foobarbequebaz', 'foo|foobar'), substring('xabcabcy' from 'ab|abc|abcabc');
+ regexp_match | substring 
+--------------+-----------
+ {foobar}     | abcabc
+(1 row)
+
+SELECT substring('XY1234Z', 'Y*([0-9]{1,3})'), substring('XY1234Z', 'Y*?([0-9]{1,3})');
+ substring | substring 
+-----------+-----------
+ 123       | 1
+(1 row)
+
+SELECT regexp_match('abc01234xyz', '(.*)(\d+)(.*)'), regexp_match('abc01234xyz', '(.*?)(\d+)(.*)'),
+  regexp_match('abc01234xyz', '(?:(.*?)(\d+)(.*)){1,1}');
+  regexp_match   | regexp_match |  regexp_match   
+-----------------+--------------+-----------------
+ {abc0123,4,xyz} | {abc,0,""}   | {abc,01234,xyz}
+(1 row)
+
+SELECT 'abcabc' ~ '^(abc)\1$', 'abcabd' ~ '^(abc)\1$', regexp_match('aXbbYb', '(?<=X)b+(?=Y)'), regexp_match('ab ac ad', 'a(?!b).');
+ ?column? | ?column? | regexp_match | regexp_match 
+----------+----------+--------------+--------------
+ t        | f        | {bb}         | {ac}
+(1 row)
+
+SELECT regexp_replace('the cat sat', '\m(.)', '<\1>', 'g'), regexp_replace('the cat sat', '\M', '|', 'g'), regexp_count('the cat', '\y');
+  regexp_replace   | regexp_replace | regexp_count 
+-------------------+----------------+--------------
+ <t>he <c>at <s>at | the| cat| sat| |            4
+(1 row)
+
+SELECT 'a.b' ~ '***=a.b', 'axb' ~ '***=a.b', 'AB' ~ '(?i)ab', E'a\nb' ~ '(?n)^b', E'a\nb' ~ '^b', 'ab' ~ '(?x) a b # comment';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ t        | f        | t        | t        | f        | t
+(1 row)
+
+SELECT 'été' ~ '^\w+$', 'ÉTÉ' ~* '^été$', regexp_match('日本語', '本(.)'), regexp_instr('日本語x', 'x'), length(regexp_substr('日本語', '..'));
+ ?column? | ?column? | regexp_match | regexp_instr | length 
+----------+----------+--------------+--------------+--------
+ t        | t        | {語}         |            4 |      2
+(1 row)
+
+SELECT E'a\nb' ~ 'a.b', E'a\nb' ~ 'a[^x]b', regexp_match(E'a\nb', 'a.b', 'n'), regexp_match(E'a\nb', 'b$', 'w');
+ ?column? | ?column? | regexp_match | regexp_match 
+----------+----------+--------------+--------------
+ t        | t        |              | {b}
+(1 row)
+
+-- options
+SELECT regexp_match('a+', 'a+', 'q'), regexp_match('aa+', 'a+', 'b'), regexp_match('a b', 'a b', 'x'), regexp_match('ABC', 'b', 'i'), regexp_match('ABC', 'b', 'ic');
+ regexp_match | regexp_match | regexp_match | regexp_match | regexp_match 
+--------------+--------------+--------------+--------------+--------------
+ {a+}         | {a+}         |              | {B}          | 
+(1 row)
+
+SELECT regexp_match('abc', 'b', 'z');
+ERROR:  invalid regular expression option: "z"
+SELECT regexp_match('abc', 'b', 'é');
+ERROR:  invalid regular expression option: "é"
+SELECT regexp_match('abc', 'b', 'g');
+ERROR:  regexp_match() does not support the "global" option
+HINT:  Use the regexp_matches function instead.
+SELECT regexp_like('abc', 'b', 'g');
+ERROR:  regexp_like() does not support the "global" option
+SELECT regexp_count('abc', 'b', 1, 'g');
+ERROR:  regexp_count() does not support the "global" option
+SELECT regexp_instr('abc', 'b', 1, 1, 0, 'g');
+ERROR:  regexp_instr() does not support the "global" option
+SELECT regexp_substr('abc', 'b', 1, 1, 'g');
+ERROR:  regexp_substr() does not support the "global" option
+SELECT regexp_split_to_array('abc', 'b', 'g');
+ERROR:  regexp_split_to_array() does not support the "global" option
+SELECT * FROM regexp_split_to_table('abc', 'b', 'g');
+ERROR:  regexp_split_to_table() does not support the "global" option
+SELECT regexp_replace('abc', 'b', 'x', '1z');
+ERROR:  invalid regular expression option: "1"
+HINT:  If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.
+SELECT regexp_replace('abc', 'b', 'x', 'z1');
+ERROR:  invalid regular expression option: "z"
+SELECT regexp_replace('abc', 'b', 'x', 0);
+ERROR:  invalid value for parameter "start": 0
+SELECT regexp_replace('abc', 'b', 'x', 1, -1);
+ERROR:  invalid value for parameter "n": -1
+SELECT regexp_instr('abc', 'b', 1, 0);
+ERROR:  invalid value for parameter "n": 0
+SELECT regexp_instr('abc', 'b', 1, 1, 2);
+ERROR:  invalid value for parameter "endoption": 2
+SELECT regexp_instr('abc', 'b', 1, 1, 0, 'i', -1);
+ERROR:  invalid value for parameter "subexpr": -1
+-- invalid patterns
+SELECT 'a' ~ '(';
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT 'a' ~ 'a)';
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT 'a' ~ '[a';
+ERROR:  invalid regular expression: brackets [] not balanced
+SELECT 'a' ~ 'a**';
+ERROR:  invalid regular expression: quantifier operand invalid
+SELECT 'a' ~ 'a{2,1}';
+ERROR:  invalid regular expression: invalid repetition count(s)
+SELECT 'a' ~ '\2(a)';
+ERROR:  invalid regular expression: invalid backreference number
+SELECT 'a' ~ '[b-a]';
+ERROR:  invalid regular expression: invalid character range
+SELECT 'a' ~ '[[:foo:]]';
+ERROR:  invalid regular expression: invalid character class
+SELECT 'a' ~ E'a\\';
+ERROR:  invalid regular expression: invalid escape \ sequence
+SELECT 'a' ~ '(?k)a';
+ERROR:  invalid regular expression: invalid embedded option
+SELECT regexp_match('a', '(');
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT * FROM regexp_matches('a', '(');
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT regexp_matches('a', '(');
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT regexp_replace('a', '(', 'b');
+ERROR:  invalid regular expression: parentheses () not balanced
+SELECT 'x' ~ repeat('x*y*z*', 1000);
+ERROR:  invalid regular expression: regular expression is too complex
+-- NULL, no match, and empty matches
+SELECT regexp_match(NULL, 'a'), regexp_match('b', 'a'), regexp_match('a', 'a', NULL), regexp_replace('a', 'a', NULL), regexp_replace('a', 'a', 'b', NULL::text);
+ regexp_match | regexp_match | regexp_match | regexp_replace | regexp_replace 
+--------------+--------------+--------------+----------------+----------------
+              |              |              |                | 
+(1 row)
+
+SELECT regexp_matches('b', 'a'), 1;
+ regexp_matches | ?column? 
+----------------+----------
+(0 rows)
+
+SELECT count(*) FROM regexp_matches('abc', 'b', NULL);
+ count 
+-------
+     0
+(1 row)
+
+SELECT regexp_matches('abc', '', 'g');
+ regexp_matches 
+----------------
+ {""}
+ {""}
+ {""}
+ {""}
+(4 rows)
+
+SELECT regexp_match('foobar', 'foo(baz)?bar'), regexp_match('x', '()x'), regexp_match('foo', 'foo(bar)?') IS NULL, substring('foo', 'foo(bar)?') IS NULL;
+ regexp_match | regexp_match | ?column? | ?column? 
+--------------+--------------+----------+----------
+ {NULL}       | {""}         | f        | t
+(1 row)
+
+SELECT regexp_split_to_array('hello', ''), regexp_split_to_array(' a  b ', '\s+'), regexp_split_to_array('', 'x'), regexp_split_to_array('abc', 'abc');
+ regexp_split_to_array | regexp_split_to_array | regexp_split_to_array | regexp_split_to_array 
+-----------------------+-----------------------+-----------------------+-----------------------
+ {h,e,l,l,o}           | {"",a,b,""}           | {""}                  | {"",""}
+(1 row)
+
+SELECT i, x FROM regexp_split_to_table('the quick  fox', '\s') WITH ORDINALITY t(x, i);
+ i |   x   
+---+-------
+ 1 | the
+ 2 | quick
+ 3 | 
+ 4 | fox
+(4 rows)
+
+SELECT regexp_split_to_table('a,b,c', ',') AS s, 1 AS n;
+ s | n 
+---+---
+ a | 1
+ b | 1
+ c | 1
+(3 rows)
+
+SELECT regexp_match(E'a "b" {c}\n,d\\', '(a) ("b") ({c}\s)(,d\\)');
+  regexp_match   
+-----------------
+ {a,"\"b\"","{c}+
+ ",",d\\"}
+(1 row)
+
+-- replacement and positions
+SELECT regexp_replace('abcabc', 'b(.)', '[\1\&\\\2\x\0]'), regexp_replace('abc', 'b', 'x\'), regexp_replace('foo', '(x)?', '-\1-', 'g');
+ regexp_replace | regexp_replace | regexp_replace 
+----------------+----------------+----------------
+ a[cbc\\x\0]abc | ax\c           | --f--o--o--
+(1 row)
+
+SELECT regexp_replace('A PostgreSQL function', 'a|e|i|o|u', 'X', 1, 3, 'i'), regexp_replace('A PostgreSQL function', 'a|e|i|o|u', 'X', 6), regexp_replace('abc', '^.', 'X', 2, 0);
+    regexp_replace     |    regexp_replace     | regexp_replace 
+-----------------------+-----------------------+----------------
+ A PostgrXSQL function | A PostgrXSQL function | abc
+(1 row)
+
+SELECT regexp_replace('abc', 'x*', '-', 'g'), regexp_replace('abc', '', '-', 4, 1), regexp_replace('abc', '', '-', 5, 1), regexp_replace('$1 abc', 'b', '$1${2}');
+ regexp_replace | regexp_replace | regexp_replace | regexp_replace 
+----------------+----------------+----------------+----------------
+ -a-b-c-        | abc-           | abc            | $1 a$1${2}c
+(1 row)
+
+SELECT regexp_count('123123123123123', '123', 3), regexp_count('ABCABCABCABC', 'abc', 1, 'i'), regexp_count('abc', '', 9);
+ regexp_count | regexp_count | regexp_count 
+--------------+--------------+--------------
+            4 |            4 |            0
+(1 row)
+
+SELECT regexp_instr('abcabcabc', 'a(b)(c)', 2, 2, 1, '', 2), regexp_instr('abc', 'a(b)', 1, 1, 0, '', 2), regexp_instr('abc', 'z'), regexp_instr('abc', '(z)?a', 1, 1, 0, '', 1);
+ regexp_instr | regexp_instr | regexp_instr | regexp_instr 
+--------------+--------------+--------------+--------------
+           10 |            0 |            0 |            0
+(1 row)
+
+SELECT regexp_substr('abcabcabc', 'a.', 2, 2), regexp_substr('abc', 'a(b)(c)', 1, 1, '', 2), regexp_substr('abc', 'a', 1, 2) IS NULL, regexp_substr('abc', 'a(z)?', 1, 1, '', 1) IS NULL;
+ regexp_substr | regexp_substr | ?column? | ?column? 
+---------------+---------------+----------+----------
+ ab            | c             | t        | t
+(1 row)
+
+SELECT regexp_match('xay', '^a|(?<=x)a'), regexp_substr('xay', '(?<=x)a', 2), regexp_substr('xay', '^a', 2) IS NULL;
+ regexp_match | regexp_substr | ?column? 
+--------------+---------------+----------
+ {a}          | a             | t
+(1 row)
+
+-- SIMILAR TO and SUBSTRING
+CREATE TABLE sim(a text, p text, e text);
+CREATE TABLE
+INSERT INTO sim VALUES ('abc', 'a%', NULL), ('abc', 'a#%', '#'), ('a%', 'a#%', '#'), (NULL, 'a', NULL), ('a"c', 'a#"#"#"c', '#');
+INSERT 0 5
+SELECT a, p, a SIMILAR TO p AS s, a SIMILAR TO p ESCAPE '#' AS es, a NOT SIMILAR TO p ESCAPE e AS n FROM sim WHERE p NOT LIKE '%"%' ORDER BY p, a;
+  a  |  p  | s | es | n 
+-----+-----+---+----+---
+     | a   |   |    | 
+ a%  | a#% | f | t  | f
+ abc | a#% | f | f  | t
+ abc | a%  | t | t  | 
+(4 rows)
+
+SELECT substring(a SIMILAR p ESCAPE '#') FROM sim ORDER BY p, a;
+ERROR:  SQL regular expression may not contain more than two escape-double-quote separators
+SELECT substring('abcdefg' SIMILAR 'a#"%#"g' ESCAPE '#'), substring('abcdefg', 'a#"%#"g', '#'), substring('abcdefg' FROM 'a#"%#"g' FOR '#');
+ substring | substring | substring 
+-----------+-----------+-----------
+ bcdef     | bcdef     | bcdef
+(1 row)
+
+SELECT substring('abcdefg' SIMILAR 'a*#"%#"g*' ESCAPE '#'), substring('abcdefg' SIMILAR '%#"[b-d]+#"%' ESCAPE '#');
+ substring | substring 
+-----------+-----------
+ abcdefg   | bcd
+(1 row)
+
+SELECT 'abcdefg' SIMILAR TO 'a#"%#"g' ESCAPE '#', 'a[b' SIMILAR TO 'a\[b', 'ab' SIMILAR TO '(a|x)(b|y)', 'a.b' SIMILAR TO 'a.b', 'axb' SIMILAR TO 'a.b';
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | f
+(1 row)
+
+SELECT similar_to_escape('a%_(b)[^%]'), similar_to_escape('a#%', '#'), similar_escape('a%', NULL), similar_to_escape('[]a]b.', ''), similar_to_escape('é%é', 'é');
+  similar_to_escape  | similar_to_escape | similar_escape | similar_to_escape | similar_to_escape 
+---------------------+-------------------+----------------+-------------------+-------------------
+ ^(?:a.*.(?:b)[^%])$ | ^(?:a\%)$         | ^(?:a.*)$      | ^(?:[]a]b\.)$     | ^(?:\%)$
+(1 row)
+
+CREATE VIEW simv AS SELECT a SIMILAR TO 'a%' AS x, a SIMILAR TO p AS y, substring(a SIMILAR 'a#"%#"c' ESCAPE '#') AS z, substring(a SIMILAR p ESCAPE e) AS w FROM sim;
+CREATE VIEW
+SELECT pg_get_viewdef('simv');
+                         pg_get_viewdef                          
+-----------------------------------------------------------------
+  SELECT (a ~ similar_to_escape('a%'::text)) AS x,              +
+     (a ~ similar_to_escape(p)) AS y,                           +
+     SUBSTRING(a SIMILAR 'a#"%#"c'::text ESCAPE '#'::text) AS z,+
+     SUBSTRING(a SIMILAR p ESCAPE e) AS w                       +
+    FROM sim;
+(1 row)
+
+SELECT * FROM simv ORDER BY 1, 2, 3, 4;
+ERROR:  SQL regular expression may not contain more than two escape-double-quote separators
+EXPLAIN (COSTS OFF) SELECT * FROM sim WHERE a SIMILAR TO 'ab_%';
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on sim
+   Filter: (a ~ '^(?:ab..*)$'::text)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM sim WHERE a SIMILAR TO p ESCAPE '#';
+                   QUERY PLAN                    
+-------------------------------------------------
+ Seq Scan on sim
+   Filter: (a ~ similar_to_escape(p, '#'::text))
+(2 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT substring(a SIMILAR '#"%#"c' ESCAPE '#'), substring(a SIMILAR p ESCAPE e) FROM sim;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Seq Scan on public.sim
+   Output: "substring"(a, '^(?:){1,1}?(.*){1,1}(?:c)$'::text), "substring"(a, similar_to_escape(p, e))
+(2 rows)
+
+SELECT 'abc' SIMILAR TO 'ab' ESCAPE '##';
+ERROR:  invalid escape string
+HINT:  Escape string must be empty or one character.
+SELECT a SIMILAR TO 'ab' ESCAPE '##' FROM sim WHERE false;
+ERROR:  invalid escape string
+HINT:  Escape string must be empty or one character.
+SELECT substring('abc' SIMILAR 'a#"b#"c#"' ESCAPE '#');
+ERROR:  SQL regular expression may not contain more than two escape-double-quote separators
+CONTEXT:  SQL function "substring" statement 1
+SELECT 'abc' SIMILAR TO NULL, 'abc' SIMILAR TO 'abc' ESCAPE NULL;
+ ?column? | ?column? 
+----------+----------
+          | 
+(1 row)
+
+-- other string types
+CREATE TABLE rt(c char(5), v varchar(5), n name);
+CREATE TABLE
+INSERT INTO rt VALUES ('ab', 'ab', 'ab');
+INSERT 0 1
+SELECT c ~ 'b$', c ~ 'b  ', v ~ 'b$', n ~ '^(ab)$', n !~* 'AB', regexp_replace(c, ' ', '-', 'g') || '|', regexp_match(c, '.*') FROM rt;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | regexp_match 
+----------+----------+----------+----------+----------+----------+--------------
+ f        | t        | t        | t        | f        | ab|      | {ab}
+(1 row)
+
+SELECT v FROM rt WHERE v ~ c;
+ v  
+----
+ ab
+(1 row)
+
+-- a pattern of every row, and a function of an index
+CREATE TABLE rows_p AS SELECT i, 'x' || i AS s, 'x(' || i || '|' || i % 7 || ')$' AS p FROM generate_series(1, 2000) i;
+SELECT 2000
+SELECT count(*), count(*) FILTER (WHERE s ~ p), count(*) FILTER (WHERE s ~ 'x1[0-3]*$') FROM rows_p;
+ count | count | count 
+-------+-------+-------
+  2000 |  2000 |    85
+(1 row)
+
+CREATE INDEX ON rows_p (regexp_replace(s, '\D', '', 'g'));
+CREATE INDEX
+SELECT i FROM rows_p WHERE regexp_replace(s, '\D', '', 'g') = '77';
+ i  
+----
+ 77
+(1 row)
+
+DROP VIEW simv;
+DROP VIEW
+DROP TABLE sim, rt, rows_p;
+DROP TABLE

@@ -422,41 +422,21 @@ func createNestLoopIndexJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 	// with the schema that was actually concatenated).
 	outerLay := in.lay[:len(in.outer.Output())]
 	outerIndex := outerLay.bindingIndex()
-	keys := make([]Expr, 0, len(innerPath.IndexClauses))
-	for i, c := range innerPath.IndexClauses {
-		// The same order assertion `createIndexScanPlan` makes, restated because
-		// this arm REPLACES the key list that function built: a silently
-		// reordered list binds the right values to the wrong index columns and
-		// returns wrong rows rather than failing. `IndexSkipPrefix` shifts the
-		// run — slot i binds `Columns[IndexSkipPrefix+i]`.
-		if c.indexCol != innerPath.IndexSkipPrefix+i {
-			panic(fmt.Sprintf("createPlan: NLI index clause %d of %s claims index column %d; the index-column order was lost",
-				i, innerPath.IndexInfo.Name, c.indexCol))
-		}
-		if c.key == nil {
-			panic(fmt.Sprintf("createPlan: NLI index clause %d of %s has no probe expression", i, innerPath.IndexInfo.Name))
-		}
 	// R25 (plan-parity-fix-take2): the probe keys become PG nestloop
 	// params — OuterColumnRef at level 1 over the outer row — instead of
 	// positional outer-layout refs. The lateral driver resolves them from
 	// its per-tuple pushed row (`ctx.OuterRows`); no slot is bound, so the
 	// whole `translateToLayout` coordinate space (and the outerLay map
 	// above) is deleted with the fused node rather than moved.
-	keys = append(keys, outerParamKey("index probe key", c.key, outerLay, outerIndex))
-	}
-	if len(keys) == 0 {
-		// `createIndexScanPlan` already refuses a parameterised path with no
-		// index clauses (it would mean a full index scan). Restated because the
-		// consequence HERE is different and worse: a probe with no key is
-		// rescanned in full per outer row.
-		panic(fmt.Sprintf("createPlan: NLI inner %s binds no probe key; the parameter would never be applied", innerPath.IndexInfo.Name))
-	}
+	keys, tail, _ := boundProbeKeys(innerPath, "NLI probe", func(e Expr) Expr {
+		return outerParamKey("index probe key", e, outerLay, outerIndex)
+	})
 	// Overwrite the key list `createIndexScanPlan` built. That function emits the
 	// clauses' expressions in BINDING coordinates, because a base index scan has
 	// no outer to re-base onto and only its consumer knows what the bound slot
 	// will hold. `translateToLayout` clones, so the path's own clause
 	// expressions — which the search still owns — are untouched.
-	setNLIProbeKeys(is, keys)
+	setNLIProbeKeys(is, keys, tail)
 	// M0142-0005e: re-stamp the probe's own path cost onto the unwrapped
 	// *IndexScan. `createPlanNode(innerPath)` did stamp, but onto the
 	// OUTERMOST emitted node — the leaf-local *Filter the absorbableLeafCond
@@ -508,21 +488,11 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 	is := nliProbeWithCond(innerBase, leafCond)
 	outerLay := in.lay[:len(in.outer.Output())]
 	outerIndex := outerLay.bindingIndex()
-	keys := make([]Expr, 0, len(innerPath.IndexClauses))
-	for i, c := range innerPath.IndexClauses {
-		if c.indexCol != innerPath.IndexSkipPrefix+i {
-			panic(fmt.Sprintf("createPlan: NLI index clause %d of %s claims index column %d; the index-column order was lost",
-				i, innerPath.IndexInfo.Name, c.indexCol))
-		}
-		if c.key == nil {
-			panic(fmt.Sprintf("createPlan: NLI index clause %d of %s has no probe expression", i, innerPath.IndexInfo.Name))
-		}
-		keys = append(keys, translateToLayout("index probe key", c.key, outerLay, outerIndex))
-	}
-	if len(keys) == 0 {
-		panic(fmt.Sprintf("createPlan: NLI inner %s binds no probe key; the parameter would never be applied", innerPath.IndexInfo.Name))
-	}
-	setNLIProbeKeys(is, keys)
+	// params are what the cache is keyed on.
+	keys, tail, params := boundProbeKeys(innerPath, "NLI probe", func(e Expr) Expr {
+		return translateToLayout("index probe key", e, outerLay, outerIndex)
+	})
+	setNLIProbeKeys(is, keys, tail)
 	// M0142-0005e: stamp the probe's own path cost onto the unwrapped
 	// *IndexScan (the funnel's stamp landed on the absorbed leaf-local
 	// *Filter, not on `is`), and the memoized path's cost onto the Memoize —
@@ -540,7 +510,7 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jtNLI),
 	}
-	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys, p.InnerUnique)
+	nli.InnerMemo = memoizeNodeFor(memoPath, is, params, p.InnerUnique)
 	stampPlanCost(nli.InnerMemo, memoPath)
 	return nli, in.publishedLayout(jtNLI)
 }
@@ -598,15 +568,10 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 	bis := bhs.Outer.(*BitmapIndexScan)
 	outerLay := in.lay[:len(in.outer.Output())]
 	outerIndex := outerLay.bindingIndex()
-	keys := make([]Expr, 0, len(idxPath.IndexClauses))
-	for _, c := range idxPath.IndexClauses {
-		keys = append(keys, translateToLayout("bitmap probe key", c.key, outerLay, outerIndex))
-	}
-	if len(keys) == 1 {
-		bis.Key, bis.Keys = keys[0], nil
-	} else {
-		bis.Key, bis.Keys = nil, keys
-	}
+	keys, tail, _ := boundProbeKeys(idxPath, "bitmap probe", func(e Expr) Expr {
+		return translateToLayout("bitmap probe key", e, outerLay, outerIndex)
+	})
+	setNLIProbeKeys(bis, keys, tail)
 	// R49 Slice B: the recheck qual survives as `BitmapQual` in merged
 	// outer++inner coordinates instead of being folded into the join Predicate.
 	// Dropping it the way the index arm drops its keys is not an option: an
@@ -639,14 +604,44 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 		panic("createPlan: PathNestLoop(NLI-bitmap) with jointype RIGHT over a parameterized inner; the preserved side is the probe (R64)")
 	}
 	pairs := in.keyPairs("PathNestLoop(NLI-bitmap)", probeClauses)
-	bhs.BitmapQual = make([]Expr, 0, len(pairs))
-	for i, kp := range pairs {
+	bhs.BitmapQual = make([]Expr, 0, len(idxPath.IndexClauses))
+	i := 0
+	for _, c := range idxPath.IndexClauses {
+		if c.ri == nil {
+			// A bound that is only near has no conditions: its own is in the Filter.
+			for _, q := range localIndexQuals(c) {
+				local, ok := shiftConjunctForInput(q, len(in.outer.Output()))
+				if !ok {
+					panic(fmt.Sprintf("createPlan: bitmap recheck condition %T of %s cannot be moved", q, idxPath.IndexInfo.Name))
+				}
+				bhs.BitmapQual = append(bhs.BitmapQual, local)
+			}
+			continue
+		}
+		kp := pairs[i]
 		first, second := kp.Right, kp.Left
-		if clauseOuterFirst(probeClauses[i], in.outerRelids) {
+		if clauseOuterFirst(c.ri, in.outerRelids) {
 			first, second = kp.Left, kp.Right
 		}
+		i++
 		bhs.BitmapQual = append(bhs.BitmapQual,
 			&BinaryOp{pos: first.Pos(), Op: parser.OpEq, Left: first, Right: second})
+	}
+	var tested []Expr
+	for _, c := range idxPath.IndexClauses {
+		if c.ri == nil {
+			tested = append(tested, localIndexQuals(c)...)
+		}
+	}
+	for _, pred := range collectBitmapPartialPredicates(idxPath) { // see create_bitmap_subplan
+		if partialPredicateProvenBy(pred, tested) {
+			continue
+		}
+		local, ok := shiftConjunctForInput(pred, len(in.outer.Output()))
+		if !ok {
+			panic(fmt.Sprintf("createPlan: the predicate of %s cannot be moved", idxPath.IndexInfo.Name))
+		}
+		bhs.BitmapQual = append(bhs.BitmapQual, local)
 	}
 	// M0142-0005e: same stamp-loss as the index arm — the funnel stamped the
 	// outermost emitted node (a leaf-local *Filter when the leaf carried
@@ -695,10 +690,14 @@ func nliProbeWithCond(n Node, leafCond Expr) Node {
 
 // setNLIProbeKeys replaces the probe's keys with the outer-rebased ones: Key
 // for a single-column probe, Keys otherwise (and always Keys under a skip
-// prefix, which binds Columns[SkipPrefix+i]).
-func setNLIProbeKeys(n Node, keys []Expr) {
+// prefix, which binds Columns[SkipPrefix+i]). tail are those behind an array.
+func setNLIProbeKeys(n Node, keys []Expr, tail []SAOPTailKey) {
 	switch x := n.(type) {
 	case *IndexScan:
+		if len(x.RangePrefix) > 0 || len(x.SAOPKeys) > 0 {
+			x.RangePrefix, x.SAOPTail = keys, tail
+			return
+		}
 		x.Key, x.Keys = nil, nil
 		if len(keys) == 1 && x.SkipPrefix == 0 {
 			x.Key = keys[0]
@@ -706,11 +705,32 @@ func setNLIProbeKeys(n Node, keys []Expr) {
 			x.Keys = keys
 		}
 	case *IndexOnlyScan:
-		x.Key, x.Keys = nil, nil
-		if len(keys) == 1 && x.SkipPrefix == 0 {
+		x.Key, x.Keys, x.SAOPTail = nil, nil, tail
+		if len(keys) == 1 && x.SkipPrefix == 0 && x.LowKey == nil && x.HighKey == nil && x.LeadingNullTest == IndexNullTestNone && len(x.SAOPKeys) == 0 {
+			x.Key = keys[0]
+		} else {
+			x.Keys = keys
+		}
+	case *BitmapIndexScan:
+		x.Key, x.Keys, x.SAOPTail = nil, nil, tail
+		if len(keys) == 1 && x.LowKey == nil && x.HighKey == nil && x.LeadingNullTest == IndexNullTestNone && len(x.SAOPKeys) == 0 {
 			x.Key = keys[0]
 		} else {
 			x.Keys = keys
 		}
 	}
+}
+
+// localIndexQuals are the conditions of the scanned relation itself that c applies.
+func localIndexQuals(c indexPathClause) []Expr {
+	var out []Expr
+	if c.local != nil {
+		out = append(out, c.local)
+	}
+	for _, q := range c.saopColQuals {
+		if q.local != nil {
+			out = append(out, q.local)
+		}
+	}
+	return out
 }

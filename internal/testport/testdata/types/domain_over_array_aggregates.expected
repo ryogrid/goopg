@@ -1,0 +1,95 @@
+create domain domi as int[]; create domain domi2 as domi; create domain dom as int; create domain doma as dom[];
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+create table t (k int, i domi, j domi2, a dom[], da doma, x int[]); insert into t values (1, '{1,2}', '{3}', '{4}', '{5}', '{6}'), (2, '{7,8,9}', null, null, '{1,2}', '{7}'), (3, null, '{}', '{4}', null, '{8}');
+CREATE TABLE
+INSERT 0 3
+select array_agg(i order by k), array_agg(j order by k), array_agg(da order by k), pg_typeof(array_agg(i)), pg_typeof(array_agg(da)) from t;
+ERROR:  cannot accumulate arrays of different dimensionality
+select array_agg(x order by k), pg_typeof(array_agg(x)) from t;
+   array_agg   | pg_typeof 
+---------------+-----------
+ {{6},{7},{8}} | integer[]
+(1 row)
+
+select array_agg(i order by k) over (order by k) from t;
+ERROR:  aggregate ORDER BY is not implemented for window functions
+LINE 1: select array_agg(i order by k) over (order by k) from t;
+               ^
+select array(select i from t order by k), array(select da from t order by k), pg_typeof(array(select i from t));
+          array           |        array         | pg_typeof 
+--------------------------+----------------------+-----------
+ {"{1,2}","{7,8,9}",NULL} | {"{5}","{1,2}",NULL} | domi[]
+(1 row)
+
+select (array(select i from t order by k))[2], (array(select i from t order by k))[2][1];
+  array  | array 
+---------+-------
+ {7,8,9} | 
+(1 row)
+
+select array_length(array_agg(i), 1), array_ndims(array_agg(i)) from t;
+ERROR:  cannot accumulate arrays of different dimensionality
+select unnest(array_agg(i order by k)) from t;
+ERROR:  cannot accumulate arrays of different dimensionality
+select k, unnest(i), unnest(a), unnest(da) from t where k = 1;
+ k | unnest | unnest | unnest 
+---+--------+--------+--------
+ 1 |      1 |      4 |      5
+ 1 |      2 |        |       
+(2 rows)
+
+select pg_typeof(unnest(i)), pg_typeof(unnest(a)), pg_typeof(unnest(da)), pg_typeof(unnest(j)) from t where k = 1;
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------
+ integer   | dom       | dom       | integer
+ integer   | dom       | dom       | integer
+(2 rows)
+
+create table us as select unnest(i) c1, unnest(a) c2, unnest(da) c3, unnest(j) c5 from t; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'us'::regclass and attnum > 0 order by attnum;
+SELECT 6
+ attname | format_type 
+---------+-------------
+ c1      | integer
+ c2      | dom
+ c3      | dom
+ c5      | integer
+(4 rows)
+
+create table us4 as select u.p, u.q from t, unnest(a, da) u(p, q); select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'us4'::regclass and attnum > 0 order by attnum;
+SELECT 4
+ attname | format_type 
+---------+-------------
+ p       | dom
+ q       | dom
+(2 rows)
+
+create table us5 as select unnest(a) p from t; select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'us5'::regclass and attnum > 0 order by attnum;
+SELECT 2
+ attname | format_type 
+---------+-------------
+ p       | dom
+(1 row)
+
+select min(i), max(i), min(j), min(a), max(da) from t; select i from t order by i; select da, count(*) from t group by da order by da;
+  min  |   max   | min | min | max 
+-------+---------+-----+-----+-----
+ {1,2} | {7,8,9} | {}  | {4} | {5}
+(1 row)
+
+    i    
+---------
+ {1,2}
+ {7,8,9}
+ 
+(3 rows)
+
+  da   | count 
+-------+-------
+ {1,2} |     1
+ {5}   |     1
+       |     1
+(3 rows)
+

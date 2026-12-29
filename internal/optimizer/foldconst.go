@@ -29,6 +29,10 @@ func (f *folder) fold(e Expr) Expr {
 	if e == nil {
 		return nil
 	}
+	if f.literals {
+		f.readLiterals(e)
+		return e
+	}
 	switch x := e.(type) {
 	// ── Literals: return unchanged ─────────────────────────────────────
 	case *IntegerConst, *StringConst, *NumericConst, *BooleanConst, *NullConst,
@@ -41,11 +45,12 @@ func (f *folder) fold(e Expr) Expr {
 		// simplify_and_arguments / simplify_or_arguments stop at the arm that
 		// decides the result, so `false AND 1/0 = 1` does not fail.
 		if b, ok := l.(*BooleanConst); ok && (x.Op == parser.OpAnd && !b.Value || x.Op == parser.OpOr && b.Value) {
+			f.readLiterals(x.Right)
 			return l
 		}
 		r := f.fold(x.Right)
-		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash}
-		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil {
+		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash, Collation: x.Collation, Concat: x.Concat}
+		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil && x.Concat <= ConcatText {
 			n, ok := folded.(*NullConst)
 			if ok && (x.Op == parser.OpAnd || x.Op == parser.OpOr) {
 				return &NullConst{pos: n.pos, Type: catalog.Type{Name: "bool"}}
@@ -93,6 +98,11 @@ func (f *folder) fold(e Expr) Expr {
 			// PostgreSQL has NOT above a DistinctExpr in both cases.
 			return &IsDistinctFromExpr{pos: x.pos, Left: d.Left, Right: d.Right, Negated: !d.Negated}
 		}
+		if x.Op == parser.OpNot {
+			if n, isNot := negated(operand).(*UnaryOp); !isNot || n.Op != parser.OpNot || n.Operand != operand {
+				return negated(operand)
+			}
+		}
 		out := &UnaryOp{pos: x.pos, Op: x.Op, Operand: operand}
 		if v := f.simplify(out); v != nil {
 			return v
@@ -106,7 +116,11 @@ func (f *folder) fold(e Expr) Expr {
 	// ── NullTest / BooleanTest over a constant (M0146-0124) ───────────
 	case *IsNullExpr:
 		operand := f.fold(x.Operand)
-		if isNull, ok := constantNullness(operand); ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
+		isNull, ok := constantNullness(operand)
+		if !ok { // '{a}'::text[] has no node of a literal
+			isNull, ok = isConstForm(operand)
+		}
+		if ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
 			return &BooleanConst{pos: x.pos, Value: isNull != x.Negated}
 		}
 		return &IsNullExpr{pos: x.pos, Operand: operand, Negated: x.Negated}
@@ -143,7 +157,7 @@ func (f *folder) fold(e Expr) Expr {
 		// Subquery rides alongside Plan: this arm REBUILDS the node, so a
 		// field it forgets is a field the rest of the planner never sees
 		// (M0142-0008a-3i-route-a — the retention test caught exactly this).
-		in := &InExpr{pos: x.pos, Operand: f.fold(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse}
+		in := &InExpr{pos: x.pos, Operand: f.fold(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, Collation: x.Collation, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse, cp: x.cp}
 		if v := f.simplify(in); v != nil {
 			return v
 		}
@@ -159,6 +173,9 @@ func (f *folder) fold(e Expr) Expr {
 				// folding them could raise an error that PostgreSQL does not.
 				if isNull, ok := constantNullness(foldedArgs[i]); ok && !isNull {
 					copy(foldedArgs[i+1:], x.Args[i+1:])
+					for _, rest := range x.Args[i+1:] {
+						f.readLiterals(rest)
+					}
 					break
 				}
 			}
@@ -258,7 +275,7 @@ func foldPlanConstants(node Node, cat catalog.Catalog) (retErr error) {
 		}
 		return nil
 	}
-	(&folder{cat: cat}).foldPlan(node)
+	newFolder(cat).foldPlan(node)
 	return nil
 }
 
@@ -302,6 +319,25 @@ func IsConst(e Expr) bool {
 	return ok
 }
 
+// checkLiterals reads the literals of an expression that is not planned: an invalid one is
+// an error of the statement all the same.
+func checkLiterals(e Expr, cat catalog.Catalog) (retErr error) {
+	if e == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fe, ok := r.(foldEvalPanic)
+			if !ok {
+				panic(r)
+			}
+			retErr = fe.err
+		}
+	}()
+	(&folder{cat: cat}).readLiterals(e)
+	return nil
+}
+
 // foldValue is foldQualConstants for an expression that is no condition.
 func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 	defer func() {
@@ -317,7 +353,7 @@ func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 		(&folder{cat: cat}).readLiterals(e)
 		return e, nil
 	}
-	return (&folder{cat: cat}).fold(e), nil
+	return newFolder(cat).fold(e), nil
 }
 
 // reduceQualConstArms is the constant-input handling of PG's
@@ -423,6 +459,12 @@ func (f *folder) foldPlan(node Node) {
 			n.Written[i].Expr = f.fold(n.Written[i].Expr)
 		}
 		for i, a := range n.Aggs {
+			if f.literals {
+				for _, e := range append(aggregateArgExprs(&a), a.Filter) {
+					f.readLiterals(e)
+				}
+				continue
+			}
 			if a.Arg != nil {
 				n.Aggs[i].Arg = f.fold(a.Arg)
 			}
@@ -508,6 +550,9 @@ func (f *folder) foldPlan(node Node) {
 	case *VerifyHeapam:
 		if n.Arg != nil {
 			n.Arg = f.fold(n.Arg)
+		}
+		if n.CheckToast != nil {
+			n.CheckToast = f.fold(n.CheckToast)
 		}
 		if n.StartBlock != nil {
 			n.StartBlock = f.fold(n.StartBlock)
@@ -777,10 +822,12 @@ func tryFoldBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 	// used to catch these too — `WHERE hundred = 3 OR NULL` folded to
 	// `One-Time Filter: false` and returned no rows (M0148-0001c3a2).
 	if op == parser.OpAnd || op == parser.OpOr {
-		_, lNull := l.(*NullConst)
-		_, rNull := r.(*NullConst)
+		lNull, rNull := isNullConstExpr(l), isNullConstExpr(r)
 		if lNull != rNull {
 			return nil
+		}
+		if lNull {
+			return &NullConst{pos: pos, Type: catalog.Type{Name: "bool"}}
 		}
 	}
 
@@ -918,6 +965,11 @@ func isTextOrUnknownConst(e Expr) bool {
 // not throw, but a THEN under a non-constant WHEN (potentially reachable) IS
 // folded and may throw if it contains a constant evaluation error. M0097-0047.
 func (f *folder) foldCase(x *CaseExpr) Expr {
+	for _, w := range x.Whens { // also those of the arms that go
+		f.readLiterals(w.When)
+		f.readLiterals(w.Then)
+	}
+	f.readLiterals(x.Else)
 	e := f.reduceCase(x)
 	if s, ok := e.(*StringConst); ok && s.IsUntyped() && !s.BitString {
 		if t := foldedNullType(x); t.Name == "text" && !t.IsArray {
@@ -930,6 +982,9 @@ func (f *folder) foldCase(x *CaseExpr) Expr {
 }
 
 func (f *folder) reduceCase(x *CaseExpr) Expr {
+	if x.Tests {
+		return f.reduceTestedCase(x)
+	}
 	operand := f.fold(x.Operand)
 	var newWhens []CaseWhen
 	for _, w := range x.Whens {
@@ -1354,7 +1409,7 @@ func tryFoldFuncCall(x *FuncCall) Expr {
 	if !ok {
 		return nil
 	}
-	ret := catalog.OIDToTypeName(retOID)
+	ret := builtinTypeName(retOID)
 	switch ret {
 	case "int2", "int4", "int8", "numeric", "bool", "text", "varchar":
 	default:
@@ -1510,7 +1565,7 @@ func simplifyConditionalCall(x *FuncCall) Expr {
 		if !ok || t.IsArray {
 			return nil
 		}
-		return &CastExpr{pos: x.pos, Operand: &NullConst{pos: x.pos}, TargetType: t.Name}
+		return &CastExpr{pos: x.pos, Operand: &NullConst{pos: x.pos, Type: unknownType()}, TargetType: t.Name}
 	}
 	op := parser.OpGt
 	if name == "least" {

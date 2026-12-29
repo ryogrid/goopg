@@ -35,6 +35,9 @@ func planCall(s *parser.CallStmt, cat catalog.Catalog) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := bc.collate(ctx, s.Args); err != nil {
+		return nil, err
+	}
 	return &Call{pos: s.Pos(), Stmt: s, Func: bc.call(s.NamePos, s.Name.String())}, nil
 }
 
@@ -51,7 +54,27 @@ func bindTableFunc(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, 
 			ctx = &cp
 		}
 	}
-	return bindRoutineCall(cat, rc, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) })
+	bound, err := bindRoutineCall(cat, rc, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) })
+	if bound == nil && err == nil && len(args) == 1 && !variadic && (schema == "" || schema == "pg_catalog") && strings.EqualFold(name, "unnest") {
+		if arg, err := resolveExpr(args[0], ctx); err == nil && isTSVector(arg) { // an error is reported by the planning of the call
+			return &boundCall{routine: catalog.BuiltinSRFRoutine("tsvector_unnest"), args: []Expr{arg}}, nil
+		}
+	}
+	if err == nil && bound != nil {
+		err = bound.collate(ctx, args)
+	}
+	if err != nil || !IsPopulateRecordFunc(name) || bound != nil && bound.builtinArgs == nil || schema != "" && schema != "pg_catalog" {
+		return bound, err
+	}
+	if bound != nil {
+		args = bound.builtinArgs
+	}
+	return bindPopulateRecord(cat, tf, name, args, ctx)
+}
+
+func isTSVector(e Expr) bool {
+	t := exprType(e)
+	return t.Name == "tsvector" && !t.IsArray
 }
 
 // planUserTableFunc plans a call of a user's function in FROM.
@@ -84,8 +107,11 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 		schema = append(schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: sourceIdx})
 	}
 	var node Node
-	if r.ReturnsSet {
+	if r.ReturnsSet || r.OID == 0 && r.Language == "internal" {
 		node = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: bound.args, Alias: alias, schema: schema, Row: catalog.RoutineReturnsRow(cat, r)}
+		if r.OID == 0 && IsPopulateRecordFunc(r.Name) {
+			node.(*UserSrfScan).RecordColumns = catalog.RoutineResultColumns(cat, r, "", nil) // not renamed
+		}
 	} else {
 		// One call and one row, a row of NULLs for a NULL result
 		// (ExecMakeTableFunctionResult, execSRF.c).
@@ -104,11 +130,23 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 
 func init() { analyzer.RangeFunction = rangeFunction }
 
-// rangeFunction finds the function behind a call in FROM for the analyzer. The
-// columns that its arguments may name are not known there; without them the
-// number of arguments decides.
+// rangeFunction finds the function behind a call in FROM for the analyzer. If the
+// arguments name what is not known there, their number decides.
 func rangeFunction(cat catalog.Catalog, schema string, tf *parser.TableFuncRef) *catalog.Routine {
+	var beside *resolveContext
+	if c, ok := cat.(*analyzer.LateralCatalog); ok {
+		cat, beside = c.Catalog, &resolveContext{cat: c.Catalog, settings: DefaultPlannerSettings()}
+		for i, t := range c.Tables {
+			beside.bindings = append(beside.bindings, rangeBinding{table: t, alias: c.Aliases[i], offset: len(beside.schema), sourceIdx: int16(i + 1)})
+			for _, col := range t.Columns {
+				beside.schema = append(beside.schema, SchemaColumn{Name: col.Name, Type: col.Type, SourceTableIdx: int16(i + 1)})
+			}
+		}
+	}
 	bound, err := bindTableFunc(cat, schema, tf, tf.Name, tf.Args, tf.ArgNames, tf.Variadic, nil)
+	if (err != nil || bound == nil) && beside != nil {
+		bound, err = bindTableFunc(cat, schema, tf, tf.Name, tf.Args, tf.ArgNames, tf.Variadic, beside)
+	}
 	if err == nil {
 		if bound == nil {
 			return nil

@@ -1,0 +1,428 @@
+create database utf template template0 lc_collate 'C.UTF-8' lc_ctype 'C.UTF-8';
+CREATE DATABASE
+\c utf
+You are now connected to database "utf" as user "postgres".
+create table ct(d text, c text collate "C", u text collate "pg_c_utf8", f text collate "pg_unicode_fast", n name, v varchar(20) collate "C", k int);
+CREATE TABLE
+insert into ct values ('Éa ß Σς','Éa ß Σς','Éa ß Σς','Éa ß Σς','Éa ß Σς','Éa ß Σς',1), ('ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1','ΑΣ ǆ ൧=1',2);
+INSERT 0 2
+select upper(d), upper(c), upper(u), upper(f), upper(n), upper(v) from ct order by k;
+  upper   |  upper   |  upper   |  upper   |  upper   |  upper   
+----------+----------+----------+----------+----------+----------
+ ÉA ß ΣΣ  | ÉA ß Σς  | ÉA ß ΣΣ  | ÉA SS ΣΣ | ÉA ß Σς  | ÉA ß Σς
+ ΑΣ Ǆ ൧=1 | ΑΣ ǆ ൧=1 | ΑΣ Ǆ ൧=1 | ΑΣ Ǆ ൧=1 | ΑΣ ǆ ൧=1 | ΑΣ ǆ ൧=1
+(2 rows)
+
+select initcap(d), initcap(c), initcap(u), initcap(f), initcap(n), initcap(v) from ct order by k;
+ initcap  | initcap  | initcap  | initcap  | initcap  | initcap  
+----------+----------+----------+----------+----------+----------
+ Éa ß Σς  | ÉA ß Σς  | Éa ß Σς  | Éa Ss Σς | ÉA ß Σς  | ÉA ß Σς
+ Ασ Ǆ ൧=1 | ΑΣ ǆ ൧=1 | Ασ Ǆ ൧=1 | Ας ǅ ൧=1 | ΑΣ ǆ ൧=1 | ΑΣ ǆ ൧=1
+(2 rows)
+
+select initcap('hi-THERE  my	friend o''neil x_y 1st'), initcap('  a '), initcap('hi THERE' collate "C");
+                initcap                | initcap | initcap  
+---------------------------------------+---------+----------
+ Hi-There  My    Friend O'Neil X_Y 1st |   A     | Hi There
+(1 row)
+
+select d ~ '^\w+', c ~ '^\w\w', n ~ '^\w\w', u ~ '^\w\w', d ~* 'éA', c ~* 'éA', u ~* 'éA', n ~* 'Éa' from ct order by k;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------
+ t        | f        | f        | t        | t        | f        | t        | t
+ t        | f        | f        | t        | f        | f        | f        | f
+(2 rows)
+
+select d ~ '\d=', c ~ '\d=', u ~ '\d=', f ~ '\d=', u ~ '\d[[:punct:]]', f ~ '\d[[:punct:]]' from ct order by k;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ f        | f        | f        | f        | f        | f
+ f        | f        | f        | t        | f        | f
+(2 rows)
+
+select d ilike 'é%', c ilike 'é%', u ilike 'é%', n ilike 'é%', c ilike 'É%', n not ilike 'é%' from ct order by k;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ t        | f        | t        | f        | t        | t
+ f        | f        | f        | f        | f        | t
+(2 rows)
+
+select 'é' ~ '\w', 'é' ~ '\w' collate "C", 'é' collate "C" ~ '\w', 'é' !~ '\w' collate "C", 'é' ~* 'É' collate "C", 'é' ~ any (array['\w','x']), 'é' collate "C" ~ any (array['\w','x']);
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------
+ t        | f        | f        | t        | f        | t        | f
+(1 row)
+
+select regexp_replace(c, '\w', 'x', 'g'), regexp_replace(d, '\w', 'x', 'g') from ct order by k;
+ regexp_replace | regexp_replace 
+----------------+----------------
+ Éx ß Σς        | xx x xx
+ ΑΣ ǆ ൧=x       | xx x x=x
+(2 rows)
+
+select regexp_match(c, '\w+'), regexp_match(d, '\w+'), substring(c from '\w+'), substring(d from '\w+') from ct order by k;
+ regexp_match | regexp_match | substring | substring 
+--------------+--------------+-----------+-----------
+ {a}          | {Éa}         | a         | Éa
+ {1}          | {ΑΣ}         | 1         | ΑΣ
+(2 rows)
+
+select regexp_count(c, '\w'), regexp_count(d, '\w'), regexp_instr(c, '\w'), regexp_like(c, 'é', 'i'), regexp_like(d, 'é', 'i'), regexp_substr(c, '\w+') from ct order by k;
+ regexp_count | regexp_count | regexp_instr | regexp_like | regexp_like | regexp_substr 
+--------------+--------------+--------------+-------------+-------------+---------------
+            1 |            5 |            2 | f           | t           | a
+            1 |            5 |            8 | f           | f           | 1
+(2 rows)
+
+select regexp_split_to_array(c, '\W+'), regexp_split_to_array(d, '\W+') from ct order by k;
+ regexp_split_to_array | regexp_split_to_array 
+-----------------------+-----------------------
+ {"",a,""}             | {Éa,ß,Σς}
+ {"",1}                | {ΑΣ,ǆ,൧,1}
+(2 rows)
+
+select m from ct, regexp_matches(c, '\w+', 'g') m where k = 1;
+  m  
+-----
+ {a}
+(1 row)
+
+select m from ct, regexp_split_to_table(c, '\W+') m where k = 1;
+ m 
+---
+ 
+ a
+ 
+(3 rows)
+
+select regexp_matches(c, '\w+', 'g') from ct where k = 1;
+ regexp_matches 
+----------------
+ {a}
+(1 row)
+
+with q as (select c as x, d as y from ct) select lower(x), lower(y) from q order by 1;
+  lower   |  lower   
+----------+----------
+ Éa ß Σς  | éa ß σς
+ ΑΣ ǆ ൧=1 | ασ ǆ ൧=1
+(2 rows)
+
+with q as materialized (select c as x, d as y from ct) select lower(x), lower(y) from q order by 1;
+  lower   |  lower   
+----------+----------
+ Éa ß Σς  | éa ß σς
+ ΑΣ ǆ ൧=1 | ασ ǆ ൧=1
+(2 rows)
+
+select (select lower(ct.c)), (select lower(ct.d)) from ct order by k;
+  lower   |  lower   
+----------+----------
+ Éa ß Σς  | éa ß σς
+ ΑΣ ǆ ൧=1 | ασ ǆ ൧=1
+(2 rows)
+
+create view cw as select lower(c) as l, c ~ '\w\w' as r, c from ct;
+CREATE VIEW
+select * from cw order by 1; select lower(c) from cw order by 1;
+    l     | r |    c     
+----------+---+----------
+ Éa ß Σς  | f | Éa ß Σς
+ ΑΣ ǆ ൧=1 | f | ΑΣ ǆ ൧=1
+(2 rows)
+
+  lower   
+----------
+ Éa ß Σς
+ ΑΣ ǆ ൧=1
+(2 rows)
+
+create index ctl on ct (lower(c)); create index ctd on ct (lower(d));
+CREATE INDEX
+CREATE INDEX
+set enable_seqscan = off;
+SET
+select k from ct where lower(c) = 'Éa ß Σς'; select k from ct where lower(d) = 'éa ß σς';
+ k 
+---
+ 1
+(1 row)
+
+ k 
+---
+ 1
+(1 row)
+
+reset enable_seqscan;
+RESET
+alter table ct add g text generated always as (lower(c)) stored;
+ALTER TABLE
+select g from ct order by k;
+    g     
+----------
+ Éa ß Σς
+ ΑΣ ǆ ൧=1
+(2 rows)
+
+create domain dc as text collate "C"; create table cd(a dc); insert into cd values ('ÉA'); select lower(a), a ~ '\w\w' from cd;
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 1
+ lower | ?column? 
+-------+----------
+ Éa    | f
+(1 row)
+
+create collation mine (provider = builtin, locale = 'C'); select lower('É' collate mine), 'é' ~ '\w' collate mine;
+CREATE COLLATION
+ lower | ?column? 
+-------+----------
+ É     | f
+(1 row)
+
+create collation mine2 (locale = 'POSIX'); select lower('É' collate mine2);
+CREATE COLLATION
+ lower 
+-------
+ É
+(1 row)
+
+select 'a' collate "C" ~ 'b' collate "POSIX";
+ERROR:  collation mismatch between explicit collations "C" and "POSIX"
+LINE 1: select 'a' collate "C" ~ 'b' collate "POSIX";
+                                     ^
+select c ~ u from ct;
+ERROR:  could not determine which collation to use for regular expression
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select c ilike u from ct;
+ERROR:  could not determine which collation to use for ILIKE
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select 'é' ~ '\w' as a, 'é' ~ '[[:alpha:]]' as b, 'É' ~* 'é' as c;
+ a | b | c 
+---+---+---
+ t | t | t
+(1 row)
+
+create table cx(a text collate "C", b text collate "POSIX", d text);
+CREATE TABLE
+insert into cx values ('ÉCOLE é','école','École'),('straße x-y','STRASSE','ok');
+INSERT 0 2
+select lower(a), upper(a), initcap(a), lower(d) from cx;
+   lower    |   upper    |  initcap   | lower 
+------------+------------+------------+-------
+ École é    | ÉCOLE é    | ÉCole é    | école
+ straße x-y | STRAßE X-Y | StraßE X-Y | ok
+(2 rows)
+
+select lower(a||d) from cx;
+    lower     
+--------------
+ École éÉcole
+ straße x-yok
+(2 rows)
+
+select lower(a||b) from cx;
+ERROR:  could not determine which collation to use for lower() function
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select a ~ b from cx;
+ERROR:  could not determine which collation to use for regular expression
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select a ilike b from cx;
+ERROR:  could not determine which collation to use for ILIKE
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select upper(coalesce(a,b)) from cx;
+ERROR:  could not determine which collation to use for upper() function
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select a ilike d from cx;
+ ?column? 
+----------
+ f
+ f
+(2 rows)
+
+select lower(a collate "C" || b collate "POSIX") from cx;
+ERROR:  collation mismatch between explicit collations "C" and "POSIX"
+LINE 1: select lower(a collate "C" || b collate "POSIX") from cx;
+                                        ^
+select lower(max(a)), count(*) from cx;
+  lower  | count 
+---------+-------
+ École é |     2
+(1 row)
+
+select upper(first_value(a) over (order by a)) from cx;
+   upper    
+------------
+ STRAßE X-Y
+ STRAßE X-Y
+(2 rows)
+
+select lower(x) from (select a as x from cx) s;
+   lower    
+------------
+ École é
+ straße x-y
+(2 rows)
+
+select lower(x) from (select a||'É' as x from cx) s;
+    lower    
+-------------
+ École éÉ
+ straße x-yÉ
+(2 rows)
+
+with w as (select a as x from cx) select lower(x), x ~* 'É' from w;
+   lower    | ?column? 
+------------+----------
+ École é    | t
+ straße x-y | f
+(2 rows)
+
+with w as materialized (select a as x from cx) select lower(x), x ~* 'é' from w;
+   lower    | ?column? 
+------------+----------
+ École é    | t
+ straße x-y | f
+(2 rows)
+
+select lower(x) from (select a as x from cx union all select b from cx) s;
+ERROR:  could not determine which collation to use for lower() function
+HINT:  Use the COLLATE clause to set the collation explicitly.
+select (select lower(cx.a)) from cx;
+   lower    
+------------
+ École é
+ straße x-y
+(2 rows)
+
+select * from cx where a ~* 'é' order by a;
+    a    |   b   |   d   
+---------+-------+-------
+ ÉCOLE é | école | École
+(1 row)
+
+select * from cx where d ~* 'É' order by a;
+    a    |   b   |   d   
+---------+-------+-------
+ ÉCOLE é | école | École
+(1 row)
+
+select a ~* any (array['É','q']) from cx;
+ ?column? 
+----------
+ t
+ f
+(2 rows)
+
+select regexp_matches(a, '\w+') from cx;
+ regexp_matches 
+----------------
+ {COLE}
+ {stra}
+(2 rows)
+
+select regexp_split_to_table(a, '\W+') from cx;
+ regexp_split_to_table 
+-----------------------
+ 
+ COLE
+ 
+ stra
+ e
+ x
+ y
+(7 rows)
+
+select * from regexp_split_to_table('aéb' collate "C", '\W+');
+ regexp_split_to_table 
+-----------------------
+ a
+ b
+(2 rows)
+
+select * from regexp_matches('aéb' collate "C", '\W');
+ regexp_matches 
+----------------
+ {é}
+(1 row)
+
+select regexp_replace(a, '\w', '.', 'g'), regexp_count(a,'[[:upper:]]'), substring(a from '[[:alpha:]]+') from cx;
+ regexp_replace | regexp_count | substring 
+----------------+--------------+-----------
+ É.... é        |            4 | COLE
+ ....ß. .-.     |            0 | stra
+(2 rows)
+
+create view cv as select lower(a) l, a ~* 'É' m from cx; select * from cv;
+CREATE VIEW
+     l      | m 
+------------+---
+ École é    | t
+ straße x-y | f
+(2 rows)
+
+select pg_get_viewdef('cv');
+      pg_get_viewdef       
+---------------------------
+  SELECT lower(a) AS l,   +
+     (a ~* 'É'::text) AS m+
+    FROM cx;
+(1 row)
+
+create domain dc as text collate "C"; create table dt(v dc); insert into dt values('É'); select lower(v), upper(lower('É')) from dt;
+ERROR:  type "dc" already exists
+CREATE TABLE
+INSERT 0 1
+ lower | upper 
+-------+-------
+ É     | É
+(1 row)
+
+select case when lower(a) = 'École' then 1 end, nullif(lower(a), 'x') from cx;
+ case |   nullif   
+------+------------
+      | École é
+      | straße x-y
+(2 rows)
+
+select lower('É' collate "pg_c_utf8"), upper('ß' collate "pg_unicode_fast"), initcap('ǆ ßa' collate "pg_unicode_fast");
+ lower | upper | initcap 
+-------+-------+---------
+ é     | SS    | ǅ Ssa
+(1 row)
+
+select initcap('hello  WORLD-foo_bar 2nd o''neil'), initcap(null);
+             initcap             | initcap 
+---------------------------------+---------
+ Hello  World-Foo_Bar 2nd O'Neil | 
+(1 row)
+
+prepare q as select lower($1 collate "C"); execute q('É');
+PREPARE
+ lower 
+-------
+ É
+(1 row)
+
+update cx set d = upper(a) where a ~* 'x' returning d;
+     d      
+------------
+ STRAßE X-Y
+(1 row)
+
+UPDATE 1
+create index on cx (lower(a)); set enable_seqscan=off; select a from cx where lower(a) = 'straße x-y';
+CREATE INDEX
+SET
+     a      
+------------
+ straße x-y
+(1 row)
+
+select a similar to '\w+ é' , a like any (array['%é']) from cx;
+ ?column? | ?column? 
+----------+----------
+ f        | t
+ f        | f
+(2 rows)
+

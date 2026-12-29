@@ -12,15 +12,12 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// Unique checks and index inserts as one step.
+// Exclusion constraints, and NULLs that are not distinct in an index without entries for
+// them, are checked before the heap row is written, or search the heap, and the entry is
+// inserted after that (all else is checked by insertUniqueKey). Two sessions could both
+// pass the check and then both insert. M0149-0124.
 //
-// PG's _bt_doinsert checks a unique key and inserts its entry under one lock
-// on the leaf page, so of two transactions inserting the same key the second
-// always sees the first. goopg checks before it writes the heap row and
-// inserts the entry after that. Two sessions could both pass the check and then
-// both insert. M0149-0124.
-//
-// Every entry of a unique index is therefore inserted under the lock of its
+// Every entry of such an index is therefore inserted under the lock of its
 // key's stripe, and each insert advances the stripe's counter. A check notes
 // the counter before it looks at the index. If the counter is the same when the
 // entry is inserted, nobody has inserted that key since, and the check still
@@ -37,11 +34,15 @@ var (
 	uniqueHashSeed = maphash.MakeSeed()
 )
 
-// uniqueProbe is one index's passed check, waiting for the row's entry.
+// uniqueProbe is what the check of a row says to the insertion of its entry in one index.
 type uniqueProbe struct {
 	idxOID uint32
-	stripe *uniqueStripe
-	gen    uint64
+	// unchanged: an UPDATE left the key as it was, so the entry needs no check. The
+	// rest is not used then.
+	unchanged bool
+	taken     bool
+	stripe    *uniqueStripe
+	gen       uint64
 	// check repeats the check: it waits for a transaction that holds the key
 	// and returns the violation.
 	check func() error
@@ -132,15 +133,14 @@ func keepUniqueProbe(ctx *Context, row Row, p uniqueProbe) {
 	ctx.uniqueProbes = append(ctx.uniqueProbes, p)
 }
 
-// takeUniqueProbe returns and forgets idx's passed check of row, or nil: the
-// index is not unique, its check is deferred, or the row's key did not change.
+// takeUniqueProbe returns and forgets idx's check of row, or nil.
 func takeUniqueProbe(ctx *Context, row Row, idx *catalog.Index) *uniqueProbe {
 	if len(row) == 0 || ctx.uniqueProbeRow != &row[0] {
 		return nil
 	}
 	for i := range ctx.uniqueProbes {
-		if p := ctx.uniqueProbes[i]; p.idxOID == idx.OID && p.stripe != nil {
-			ctx.uniqueProbes[i].stripe = nil
+		if p := ctx.uniqueProbes[i]; p.idxOID == idx.OID && !p.taken {
+			ctx.uniqueProbes[i].taken = true
 			return &p
 		}
 	}
@@ -161,23 +161,45 @@ type exprKey struct {
 	idxOID uint32
 	row    *Datum
 	key    []byte
+	vals   []Datum // in the tuple format: those of the expressions
 }
 
 func keepExprKey(ctx *Context, row Row, idx *catalog.Index, key []byte) {
 	if len(row) > 0 {
-		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], key})
+		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], key, nil})
+	}
+}
+
+func keepExprValues(ctx *Context, row Row, idx *catalog.Index, vals []Datum) {
+	if len(row) > 0 {
+		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], nil, vals})
 	}
 }
 
 // takeExprKey returns and forgets the key of row in idx.
 func takeExprKey(ctx *Context, row Row, idx *catalog.Index) ([]byte, bool) {
+	k, ok := takeExpr(ctx, row, idx)
+	return k.key, ok
+}
+
+func takeExpr(ctx *Context, row Row, idx *catalog.Index) (exprKey, bool) {
 	for i, k := range ctx.exprKeys {
 		if k.idxOID == idx.OID && len(row) > 0 && k.row == &row[0] {
 			ctx.exprKeys = append(ctx.exprKeys[:i], ctx.exprKeys[i+1:]...)
-			return k.key, true
+			return k, true
 		}
 	}
-	return nil, false
+	return exprKey{}, false
+}
+
+// checkedExprValue is the value of expression key i of row that its check had.
+func checkedExprValue(ctx *Context, row Row, idx *catalog.Index, i int) (Datum, bool) {
+	for _, k := range ctx.exprKeys {
+		if k.idxOID == idx.OID && len(row) > 0 && k.row == &row[0] && i < len(k.vals) {
+			return k.vals[i], true
+		}
+	}
+	return Datum{}, false
 }
 
 // insertUnique runs insert, which files an entry in a unique index, in one step

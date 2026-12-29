@@ -41,18 +41,13 @@ create policy pp on a using (id = 'zz');
 create rule rr as on insert to a where new.id > 'zz' do nothing;
 create function f(a int default 'zz') returns int language sql as 'select 1';
 create trigger tt before insert on a for each row when (new.id > 'zz') execute function suppress_redundant_updates_trigger();
-
--- the fields of an interval type say how its default is read
+-- the fields of an interval decide how it is read
 create domain dv1 as interval day to hour default '3 4';
-create table ivd(a interval day to hour default '3 4', b interval default interval '3 4' day to hour, c interval default '3 4:5', d interval(2) default '1.236', e interval hour default interval '1:2:3' hour to minute, f interval minute to second default '1:2');
-insert into ivd default values; select * from ivd;
-alter table ivd alter a set default '5 6';
-insert into ivd default values; select a from ivd;
-select '3 4'::interval day to hour;
-create table ivx(a interval day to hour default 'x');
-create table ivx(a interval hour default '3 4 5');
-create table ivx(a interval[] default '{1 day}', b interval day to hour[] default '{3 4}', c interval(1) default 'now');
-create domain dvx as interval minute default 'y';
-create function fi(a interval day to hour default '3 4') returns interval language sql as 'select a'; select fi();
-alter table ivd alter a set default 'z';
-create table icp(a interval day to hour, b interval(1)); select '("3 4","1.26")'::icp;
+create table ivd(a interval day to hour default '3 4');
+create table ive(a interval day to hour default '3 x');
+create table ive(a interval hour default 'zz');
+create domain dve as interval(2) default 'zz';
+create table iv2(a interval(1) default '1.26', b interval year default '3', c interval minute default null); insert into iv2 default values; select * from iv2;
+alter table iv2 alter c set default '1:x', alter b set default '4'; alter table iv2 alter b set default '4'; insert into iv2 default values; table iv2; \d iv2
+insert into ivd default values; table ivd;
+drop table ivd, iv2; drop domain dv1;

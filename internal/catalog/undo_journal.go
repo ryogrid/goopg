@@ -58,7 +58,8 @@ type stateReader interface {
 
 // changeWriter is a changeHider.
 type changeWriter interface {
-	hide(catalogChange)
+	hide(catalogChange) (undone func())
+	undone(p any)
 	track(p, was any) bool
 	settle(p any, changed, imaged bool)
 }
@@ -111,12 +112,14 @@ func (l *catalogLock) Unlock() {
 		l.rw.Unlock()
 		return
 	}
-	var undos []func()
+	var undos, undone []func()
 	for _, capture := range l.pending {
 		for _, ch := range capture() {
 			undos = append(undos, ch.undo)
 			if l.writer != nil {
-				l.writer.hide(ch)
+				if f := l.writer.hide(ch); f != nil {
+					undone = append(undone, f)
+				}
 			}
 		}
 	}
@@ -132,6 +135,9 @@ func (l *catalogLock) Unlock() {
 		defer l.changed()
 		for _, u := range slices.Backward(undos) {
 			u()
+		}
+		for _, f := range undone {
+			f()
 		}
 	})
 }
@@ -152,7 +158,7 @@ func (l *catalogLock) note(c undoCapture) {
 // WithUndo returns a handle on the same catalog whose changes are handed to
 // record as undo functions.
 func (c *InMemory) WithUndo(record func(undo func())) *InMemory {
-	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: &objectTracker{seen: map[any]bool{}, imaged: map[any]bool{}}, tempOwner: c.tempOwner, viewer: c.viewer}
+	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: &objectTracker{seen: map[any]bool{}, imaged: map[any]bool{}}, tempOwner: c.tempOwner, viewer: c.viewer, database: c.database}
 	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.version}
 	v.mu.reader = c.reads(&v.inMemoryState, c.viewer)
 	return v
@@ -164,10 +170,10 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.databases), captureValues(&s.databaseConnLimit), captureValues(&s.databaseEncoding),
 		captureValues(&s.databaseOwner), captureValues(&s.databaseOid),
 		captureValues(&s.dbRoleSettings), captureValues(&s.roleSettings), captureObjects(&s.roleMembers),
-		captureValues(&s.partitionChildren), captureValues(&s.inheritanceChildren),
+		captureChildren(&s.partitionChildren), captureChildren(&s.inheritanceChildren),
 		captureValues(&s.toastRenames),
 		captureObjects(&s.enumTypes), captureObjects(&s.domains), captureObjects(&s.rangeTypes),
-		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
+		captureValues(&s.compositeTypeNames), captureObjects(&s.compositeTypes),
 		captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
 		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),
@@ -245,6 +251,66 @@ func runAll(fns []func()) func() {
 			f()
 		}
 	}
+}
+
+// captureChildren captures the lists of the children of tables. A list is undone
+// child by child: the undo of CREATE TABLE has its own way and may have taken its
+// table from the list before the undo of a DETACH or DROP puts another one back.
+func captureChildren(m *map[uint32][]uint32) undoCapture {
+	before := make(map[uint32][]uint32, len(*m))
+	for k, v := range *m {
+		before[k] = slices.Clone(v)
+	}
+	return func() (changes []catalogChange) {
+		note := func(k uint32, old, now []uint32, had, has bool) {
+			ch := entryChange(m, k, old, slices.Clone(now), had, has, slices.Equal[[]uint32])
+			ch.undo = func() {
+				cur := (*m)[k]
+				if back := undoChildren(old, now, cur); len(back) > 0 || had {
+					(*m)[k] = back
+				} else {
+					delete(*m, k)
+				}
+			}
+			changes = append(changes, ch)
+		}
+		for k, v := range *m {
+			if old, had := before[k]; !had || !slices.Equal(old, v) {
+				note(k, old, slices.Clone(v), had, true)
+			}
+		}
+		for k, old := range before {
+			if _, has := (*m)[k]; !has {
+				note(k, old, nil, true, false)
+			}
+		}
+		return changes
+	}
+}
+
+// undoChildren reverses the change from old to now in cur: what it removed is
+// back in its place, what it added is gone, other changes stay.
+func undoChildren(old, now, cur []uint32) []uint32 {
+	set := func(l []uint32) map[uint32]bool {
+		m := make(map[uint32]bool, len(l))
+		for _, oid := range l {
+			m[oid] = true
+		}
+		return m
+	}
+	inOld, inNow, inCur := set(old), set(now), set(cur)
+	var out []uint32
+	for _, oid := range old {
+		if inCur[oid] || !inNow[oid] {
+			out = append(out, oid)
+		}
+	}
+	for _, oid := range cur {
+		if !inOld[oid] && !inNow[oid] {
+			out = append(out, oid)
+		}
+	}
+	return out
 }
 
 // captureValues captures a map whose values are plain data.
@@ -482,6 +548,15 @@ func (c *InMemory) TrackRelations() {
 	}
 }
 
+// Assign runs assignments to the fields of objects of the registries. Made outside
+// the lock, another session that changes the catalog at that moment would take them
+// for its own (captureObjects). change must not use the catalog.
+func (c *InMemory) Assign(change func()) {
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	change()
+}
+
 // Track captures objects the caller is about to change in place, for
 // TrackedUndo. It does nothing on a handle that records no undo.
 func Track[T any](c *InMemory, objects ...*T) {
@@ -515,7 +590,22 @@ func (c *InMemory) TrackedUndo() func() {
 	if c.mu.writer != nil {
 		c.showUntouched()
 	}
-	return undo
+	return c.touched.andUndone(&c.rw, c.mu.writer, undo)
+}
+
+// andUndone adds to undo that the objects first changed here are as before.
+func (t *objectTracker) andUndone(rw *sync.RWMutex, writer changeWriter, undo func()) func() {
+	if undo == nil || writer == nil {
+		return undo
+	}
+	return func() {
+		undo()
+		rw.Lock()
+		defer rw.Unlock()
+		for p := range t.imaged {
+			writer.undone(p)
+		}
+	}
 }
 
 // showUntouched forgets the images of tracked objects that have not changed.
@@ -733,6 +823,13 @@ func (s *RoutineSnapshot) Undo() func() {
 			p, _ := o.object()
 			w.settle(p, o.undo() != nil, s.imaged[i])
 		}
+		t := &objectTracker{imaged: map[any]bool{}}
+		for i, o := range s.routines {
+			if p, _ := o.object(); s.imaged[i] {
+				t.imaged[p] = true
+			}
+		}
+		undo = t.andUndone(&s.rs.rw, w, undo)
 	}
 	return undo
 }

@@ -49,11 +49,11 @@ func TestFSMLoadMissingFileIsNoOp(t *testing.T) {
 	}
 }
 
-// TestFSMLoadRejectsCorruptFork pins format guards. A fork file
-// that is not a multiple of BlockSize must be rejected. (M0130-S1.)
-func TestFSMLoadRejectsCorruptFork(t *testing.T) {
+// TestFSMLoadIgnoresPartialPage: a fork that ends in a partial page, as after a
+// crash, is read without that page (_mdnblocks).
+func TestFSMLoadIgnoresPartialPage(t *testing.T) {
 	dir := t.TempDir()
-	// Write a corrupt _fsm file that is not a multiple of BlockSize.
+	// Write a _fsm file that is not a multiple of BlockSize.
 	dbDir := filepath.Join(dir, "base", "16384")
 	if err := os.MkdirAll(dbDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -63,8 +63,8 @@ func TestFSMLoadRejectsCorruptFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := NewFSM()
-	if err := f.FSMLoadForks(dir); err == nil {
-		t.Error("FSMLoadForks must reject corrupt fork file")
+	if err := f.FSMLoadForks(dir); err != nil {
+		t.Error(err)
 	}
 }
 

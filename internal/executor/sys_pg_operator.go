@@ -47,22 +47,6 @@ func PGOperatorColumnsPG18() []catalog.Column {
 	}
 }
 
-// operatorResultTypeOID resolves oprresult from the operator's function:
-// the user routine registry by OID, else pg_proc's initial contents.
-// 0 for a shell (FuncOID=0) — PG shell rows carry InvalidOid there too.
-func operatorResultTypeOID(cat catalog.Catalog, funcOID uint32) uint32 {
-	if funcOID == 0 {
-		return 0
-	}
-	if rs := cat.Routines(); rs != nil {
-		if r := rs.LookupByOID(funcOID); r != nil {
-			return catalog.TypeNameToOID(r.ReturnType.Name)
-		}
-	}
-	oid, _ := catalog.ProcResultType(funcOID)
-	return oid
-}
-
 // buildPGOperatorRow builds the pg_operator row for a user (or shell)
 // operator. oprkind derives from which arg types are present ('b' binary,
 // 'l' prefix; PG18 dropped postfix operators so a missing right arg cannot
@@ -73,6 +57,10 @@ func buildPGOperatorRow(cat catalog.Catalog, op *catalog.UserOperator) Row {
 		kind = "l"
 	}
 	leftOID, rightOID := op.OperandOIDs()
+	result := uint32(0)
+	if im := catalog.BaseInMemory(cat); im != nil {
+		result = im.OperatorResultTypeOID(op.FuncOID)
+	}
 	return Row{
 		NewIntDatum(int64(op.OID)),
 		NewStringDatum(op.Name),
@@ -83,7 +71,7 @@ func buildPGOperatorRow(cat catalog.Catalog, op *catalog.UserOperator) Row {
 		NewBoolDatum(op.CanHash),
 		NewIntDatum(int64(leftOID)),
 		NewIntDatum(int64(rightOID)),
-		NewIntDatum(int64(operatorResultTypeOID(cat, op.FuncOID))),
+		NewIntDatum(int64(result)),
 		NewIntDatum(int64(op.CommutatorOID)),
 		NewIntDatum(int64(op.NegatorOID)),
 		NewIntDatum(int64(op.FuncOID)),

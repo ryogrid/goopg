@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/storage"
@@ -159,6 +160,7 @@ func (t *TestDecoding) Change(c Change) error {
 	if err := t.wroteChange(); err != nil {
 		return err
 	}
+	defer dropToast(rel, c)
 	var b strings.Builder
 	b.WriteString("table ")
 	b.WriteString(qualifiedName(rel))
@@ -247,12 +249,13 @@ func (t *TestDecoding) LogicalMessage(_ storage.TransactionID, _ uint64, transac
 // skipped in an old tuple. The values are the columns' text output, as
 // pgoutput's text-mode tuple carries them.
 func (t *TestDecoding) tuple(b *strings.Builder, rel *RelationDef, raw []byte, skipNulls bool, c Change) error {
-	ext := func(col ColumnDef, ptr []byte) (byte, []byte, error) {
+	ext := func(col ColumnDef, ptr varatt.Pointer) (byte, []byte, error) {
 		if c.toast != nil {
 			if val, ok, err := c.toast.value(catalog.ToastRelOID(c.Rel.RelOid), ptr); err != nil {
 				return 0, nil, err
 			} else if ok {
-				return pgoColText, toastValueText(col.Type, val), nil
+				text, _, err := columnText(&col, val, t.snap.RegOut)
+				return pgoColText, text, err
 			}
 		}
 		return pgoColUnchanged, nil, nil
@@ -338,7 +341,8 @@ func printLiteral(b *strings.Builder, t catalog.Type, s string) {
 // of a built-in type ("integer", "character varying", "text[]"), the
 // type name otherwise.
 func formatTypeBe(t catalog.Type) string {
-	if oid := pgoColumnTypeOID(t); oid != 0 {
+	// A type of the user has no OID by name, which reads as text.
+	if oid := pgoColumnTypeOID(t); oid != 0 && t.Class == 0 {
 		if n, ok := catalog.BuiltinFormatTypeName(oid); ok {
 			return n
 		}

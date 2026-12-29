@@ -2,12 +2,13 @@ package optimizer
 
 import (
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
@@ -76,11 +77,19 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				cost = 100
 			} else {
 				switch strings.ToLower(n.Name) {
-				case "coalesce", "row", "array_construct", "array_subscript", "array_slice", HstoreFetchFunc, FieldSelectFuncName:
+				case "coalesce", "row", "array_construct", "array_subscript", "array_slice", HstoreFetchFunc, JSONBFetchFunc, FieldSelectFuncName:
 					cost = 0 // no functions in PostgreSQL, so cost_qual_eval_walker has no charge
 				}
 			}
-			perTuple += cost
+			perTuple += cost + argCastOps(n)
+		case *ExtractExpr:
+			perTuple++
+		case *CaseExpr:
+			if n.Operand != nil && !n.Tests {
+				for _, w := range n.Whens { // CASE x WHEN v is x = v
+					perTuple += 1 + implicitNumericCoercionOps(n.Operand, w.When)
+				}
+			}
 		case *IsDistinctFromExpr:
 			perTuple++
 		case *InExpr:
@@ -100,7 +109,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 					startup += (pc.TotalCost + pgBootCPUOperatorCost*pc.PlanRows) / pgBootCPUOperatorCost
 					return true
 				}
-				s, p := subPlanCostOps(n.Plan, sublinkAnyAll, len(n.ParParam) > 0)
+				s, p := anySubPlanCostOps(n)
 				startup += s
 				perTuple += p
 				return true
@@ -238,6 +247,40 @@ func castOps(c *CastExpr) float64 {
 	return 0
 }
 
+// argCastTypes keeps what ImplicitArgTypes returns for a built-in function by its
+// name and the OIDs of the types of the arguments.
+var argCastTypes sync.Map
+
+// argCastOps prices the casts that parse analysis puts around the arguments of a
+// built-in function, which goopg's expressions do not have.
+func argCastOps(f *FuncCall) (ops float64) {
+	if f.RoutineOID != 0 || f.Op != nil || f.Cast != nil || f.Variadic || f.Math != nil && f.Math.Coercion {
+		return 0
+	}
+	if !slices.ContainsFunc(f.Args, func(a Expr) bool { return !isPlanTimeConst(a) }) {
+		return 0
+	}
+	name := strings.ToLower(f.Name)
+	key := name
+	for _, a := range f.Args {
+		t := typeOrZero(builtinTypes(), a)
+		if t == 0 || t >= parsefunc.FirstGenbkiObjectID {
+			return 0
+		}
+		key += "," + strconv.FormatUint(uint64(t), 10)
+	}
+	types, ok := argCastTypes.Load(key)
+	if !ok {
+		types, _ = argCastTypes.LoadOrStore(key, ImplicitArgTypes(nil, name, f.Args, nil))
+	}
+	for i, typ := range types.([]string) {
+		if typ != "" && !strings.HasSuffix(typ, "[]") {
+			ops += castOps(&CastExpr{Operand: f.Args[i], TargetType: typ})
+		}
+	}
+	return ops
+}
+
 var builtinTypes = sync.OnceValue(func() *parsefunc.Catalog { return parsefunc.NewCatalog(nil) })
 
 // isPlanTimeConst reports whether eval_const_expressions folds e to a
@@ -287,7 +330,13 @@ func allConstExprs(es []Expr) bool {
 func indexClausesEvalOps(clauses []indexPathClause) float64 {
 	var ops float64
 	for _, c := range clauses {
-		_, p := qualEvalOps(c.local)
+		tested := c.local
+		if tested != nil {
+			if tested = testedByIndex(tested); tested == nil {
+				continue // the match is tested too
+			}
+		}
+		_, p := qualEvalOps(tested)
 		ops += p
 		// M0148-0001c3a4 (i): the column quals merged into an array are
 		// index quals too, not qpquals.
@@ -411,25 +460,90 @@ func orderQualRestrictInfos(ris []*restrictInfo) []*restrictInfo {
 	return out
 }
 
+// anySubPlanCostOps is subPlanCostOps for an ANY or ALL sublink that is not hashed.
+func anySubPlanCostOps(x *InExpr) (startup, perTuple float64) {
+	lowered := len(x.ParParam) > 0
+	if m := x.keptRows(); m != nil {
+		return subPlanCostOps(m, sublinkAnyAll, lowered)
+	}
+	return subPlanCostOps(x.Plan, sublinkAnyAll, lowered)
+}
+
 // inSubPlanHashed is subplan_is_hashable (subselect.c) plus build_subplan's
-// other conditions for an ANY sublink goopg's executor hashes
-// (evalInHashProbe; the EXPLAIN twin is executor subPlanUsesHashTable): no
-// correlation, a single-operand plain equality (never ALL, never <>), and an
-// estimated result — rows × (MAXALIGN(width) + MAXALIGN(SizeofHeapTupleHeader))
-// — within hash_mem. hash_mem is the boot value (work_mem 4MB × 2); a session
-// that changes either GUC is not seen here (ledgered).
+// other conditions for an ANY sublink: no correlation, equality (never ALL,
+// never <>), and an estimated result — rows × (MAXALIGN(width) +
+// MAXALIGN(SizeofHeapTupleHeader)) — within hash_mem.
 func inSubPlanHashed(x *InExpr) bool {
 	if x == nil || x.Plan == nil || x.AllOp || x.NotEqualAny || (x.AnyOp != 0 && x.AnyOp != parser.OpEq) ||
 		len(x.ParParam) > 0 || planHasOuterRef(x.Plan) {
 		return false
 	}
-	if row, isRow := x.Operand.(*RowExpr); isRow && len(row.Elems) > 1 && !x.UnknownEqFalse {
-		return false
-	}
 	pc := legacyDisplayCostOf(x.Plan)
 	maxAlign := func(n int) int { return (n + 7) &^ 7 }
 	size := pc.PlanRows * float64(maxAlign(pc.PlanWidth)+maxAlign(23))
-	return size <= float64(hashsize.HashMemLimit(0, 0))
+	return size <= float64(x.costs().workMem)
+}
+
+// SubPlanIsHashed reports that the executor keeps the rows of the subquery in a hash
+// table, whatever their size turns out to be (SubPlan.useHashTable).
+func SubPlanIsHashed(x *InExpr) bool { return x.IsNonCorrelated && inSubPlanHashed(x) }
+
+func (x *InExpr) costs() costParams {
+	if x.cp != nil {
+		return *x.cp
+	}
+	return DefaultPlannerSettings().costParams()
+}
+
+func (ps PlannerSettings) subPlanCosts() *costParams {
+	cp := ps.costParams()
+	return &cp
+}
+
+// keptRows is the Materialize that build_subplan puts on a subquery without parameters
+// that is not hashed, so that it runs once. nil: it gets none.
+func (x *InExpr) keptRows() *Materialize {
+	cp := x.costs()
+	if x.Plan == nil || !cp.enableMaterial || nodeMaterializesOutput(PrintedNode(x.Plan)) ||
+		len(x.ParParam) > 0 || planHasOuterRef(x.Plan) || inSubPlanHashed(x) {
+		return nil
+	}
+	pc := legacyDisplayCostOf(x.Plan)
+	cost := costMaterial(cp, Cost{Startup: pc.StartupCost, Total: pc.TotalCost}, pc.PlanRows, pc.PlanWidth)
+	m := &Materialize{pos: x.Plan.Pos(), Child: x.Plan}
+	m.PlanCost = PlanCost{StartupCost: cost.Startup, TotalCost: cost.Total, PlanRows: pc.PlanRows, PlanWidth: pc.PlanWidth, CostSet: true}
+	return m
+}
+
+// keepSubPlanRows gives the ANY and ALL sublinks of the finished plan their Materialize.
+func keepSubPlanRows(root Node, cp *costParams) {
+	kept := map[Node]Node{} // by the subquery: copies of a sublink share it
+	forEachPlanNodeDeep(root, func(n Node) {
+		for _, e := range nodeOwnExprs(n) {
+			if e == nil {
+				continue
+			}
+			visitSublinks(e, func(sub Expr, plan Node) {
+				in, ok := sub.(*InExpr)
+				if !ok || !in.IsNonCorrelated {
+					return
+				}
+				if in.cp == nil {
+					in.cp = cp
+				}
+				m, seen := kept[plan]
+				if !seen {
+					if k := in.keptRows(); k != nil {
+						m = k
+					}
+					kept[plan] = m
+				}
+				if m != nil {
+					in.Plan = m
+				}
+			})
+		}
+	})
 }
 
 // saopDescents is btcostestimate's num_sa_scans for one ScalarArrayOp

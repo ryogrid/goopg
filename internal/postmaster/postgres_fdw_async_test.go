@@ -38,7 +38,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a subquery runs again with other cursors": {
 		`SELECT a, (SELECT max(a) FROM async_p1 WHERE b < x.b) FROM async_pt x WHERE b < 20 AND a < 3000 ORDER BY a`,
 		`SELECT a, (SELECT count(*) FROM nap WHERE nap.b < x.b) FROM (SELECT a, b FROM async_p1 WHERE b < 5 UNION ALL SELECT a, b FROM nap) x ORDER BY a DESC`,
-		`SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
 	"a nested append is opened after the first requests, which completes those on its connections": {
 		`INSERT INTO insert_tbl (SELECT * FROM async_pt WHERE b < 10 UNION ALL SELECT * FROM async_p1 WHERE a < 1010)`,
@@ -65,7 +64,36 @@ func startFdwAsync(t *testing.T, oracle string) (*fdwLocal, func(script string) 
 	for _, name := range []string{"s1", "s2"} {
 		createServer(l, remote.Port(), name, ", async_capable 'true'", false)
 	}
-	return l, func(script string) []fdwStep { return runFdwScript(t, l, remote, script) }
+	var arrived func(i int, reply string) bool
+	if oracle == "" {
+		arrived = fdwArrived(t, fdwAsyncFile, fdwAsyncDiffers, asRecorded)
+	}
+	return l, func(script string) []fdwStep { return runFdwScriptUntil(t, l, remote, script, arrived) }
+}
+
+// fdwArrived tells runFdwScriptUntil that the remote servers have what is recorded
+// for the step, or, where another reply is expected, that nothing came for a while.
+func fdwArrived(t *testing.T, file string, differs map[string]string, same func(string) string) func(i int, reply string) bool {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := parseFdwSteps(string(b))
+	last, before, since := -1, "", time.Time{}
+	return func(i int, reply string) bool {
+		if i >= len(want) {
+			return true
+		}
+		// As it is written and read again.
+		got := parseFdwSteps(formatFdwSteps([]fdwStep{{step: want[i].step, reply: reply}}))[0].reply
+		if same(got) == same(want[i].reply) {
+			return true
+		}
+		if i != last || reply != before {
+			last, before, since = i, reply, time.Now()
+		}
+		return differs[want[i].step] != "" && time.Since(since) > 200*time.Millisecond
+	}
 }
 
 // TestPostgresFdwAsync runs the part "test asynchronous execution" of the test
@@ -90,11 +118,14 @@ var (
 
 // asRecorded leaves out the parentheses that goopg has around a function call as
 // a filter, for local tables too, the line about the storage of a Materialize
-// node, which goopg does not have, and the numbers of prepared statements, which
-// depend on the connection that answers first.
+// node, which goopg does not have, when a server gets a CLOSE, which goopg does
+// not wait for (TestPort_PostgresFdwRoundTrips counts them), and the numbers of
+// prepared statements, which depend on the connection that answers first.
 func asRecorded(reply string) string {
 	reply = regexp.MustCompile(`(?m)^.*  Storage: Memory  Maximum Storage: .*\n`).ReplaceAllString(reply, "")
 	reply = regexp.MustCompile(`pgsql_fdw_prep_\d+`).ReplaceAllString(reply, "pgsql_fdw_prep")
+	reply = regexp.MustCompile(`(?m)^s\d: CLOSE c\d+(\n\(\d+ times\))?\n?`).ReplaceAllString(reply, "")
+	reply = strings.TrimSuffix(reply, "\n")
 	return byServer(regexp.MustCompile(`(?m)(Filter: )\((leq\([^()]*\))\)$`).ReplaceAllString(reply, "$1$2"))
 }
 
@@ -128,6 +159,11 @@ func byServer(reply string) string {
 		}
 	}
 	if strings.HasPrefix(reply, "ERROR") {
+		// goopg sends the first FETCH before it knows that the DECLARE has failed.
+		lines = slices.DeleteFunc(lines, func(s string) bool {
+			srv, cur, ok := strings.Cut(s, ": FETCH 100 FROM ")
+			return ok && strings.Contains(reply, "DECLARE") && !strings.Contains(reply, srv+": DECLARE "+cur+" ")
+		})
 		lines = slices.CompactFunc(lines, func(a, b string) bool { return a == b && strings.Contains(a, ": FETCH ") })
 	}
 	return strings.Join(lines, "\n")

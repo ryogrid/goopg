@@ -180,7 +180,7 @@ func foreignAcquireFunc(ctx *Context, tbl *catalog.Table) (AcquireSampleRowsFunc
 // foreignSampleSettings is the statistics target and the source of random
 // numbers of one table.
 func foreignSampleSettings(ctx *Context, tbl *catalog.Table) (target int, rng *rand.Rand) {
-	target = ctx.StatsTarget
+	target = ctx.limits().StatsTarget
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
 		if v, ok := ctx.FdwSetting("default_statistics_target"); ok {

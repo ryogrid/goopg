@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/array"
+	"github.com/goopg/goopg/internal/utils/adt/ranges"
 )
 
 // Arrays, records of a named type and ranges are text inside the server too.
@@ -80,10 +81,14 @@ func domainInputType(ctx *Context, typeName string) (string, error) {
 	if c == nil || err != nil {
 		return typeName, err
 	}
-	if c.base.IsArray {
-		return c.base.Name + "[]", nil
+	name := c.base.Name
+	if len(c.base.Args) > 0 && bpcharCatalogType(c.base) {
+		name = "bpchar" // "char" alone is the type of one byte
 	}
-	return c.base.Name, nil
+	if c.base.IsArray {
+		name += "[]"
+	}
+	return name, nil
 }
 
 // elemInput is the value of an element of an array, whose text is canonical, for the
@@ -162,7 +167,7 @@ func (f *outputFunc) appendNested(dst []byte, text string, st *OutputStyle, ctx 
 		if rangeHasUbound(flags) {
 			upper = f.parts[0].restyle(upper, st, ctx)
 		}
-		return append(dst, rangeDeparse(flags, lower, upper)...)
+		return ranges.AppendText(dst, flags, lower, upper)
 	}
 	return append(dst, text...)
 }

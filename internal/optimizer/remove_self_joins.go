@@ -170,7 +170,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 		}
 		lq, rq := l.Table, r.Table
 		if (lq == x.qual && rq == y.qual) || (lq == y.qual && rq == x.qual) {
-			if col, ok := cat.LookupColumn(x.tbl, l.Column); ok {
+			if col, ok := cat.LookupColumn(x.tbl, l.Column); ok && !ownEquality(cat, col.Type.Name, col.Type.Name) {
 				cols = append(cols, col.Name)
 			}
 		}
@@ -257,6 +257,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 		item := out.FromExprs[x.ci]
 		on := item.Joins[0].On
 		item.Base = item.Joins[0].Right
+		item.Base.BelowJoin = true
 		item.Joins = append([]parser.JoinExpr(nil), item.Joins[1:]...)
 		out.FromExprs[x.ci] = item
 		moved = splitParserConjuncts(on, nil)

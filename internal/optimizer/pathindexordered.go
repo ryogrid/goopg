@@ -216,7 +216,7 @@ func (s *searchCtx) addOneOrderedIndexPath(rel *RelOptInfo, tbl *catalog.Table, 
 	// file that path (with these pathkeys) — `Index Only Scan … Index Cond:
 	// (a IS NOT NULL)` — and an extra Filter-only full scan here could
 	// out-cost it (M0148-0001c3a5 (a), the parted_minmax witness).
-	local := extractFilterConjuncts(rel.baseLeaf)
+	local := withPatternQuals(extractFilterConjuncts(rel.baseLeaf))
 	if indexBindsLocalRestriction(s.cat, tbl, idx, local) {
 		return false
 	}
@@ -299,12 +299,12 @@ func (s *searchCtx) addOneOrderedIndexPath(rel *RelOptInfo, tbl *catalog.Table, 
 	// M0148-0001c3a3: build_index_paths step 5 — the backward scan of the
 	// same index, when its reversed pathkeys are useful (ORDER BY … DESC, a
 	// merge key in the other direction). Same cost: cost_index prices both
-	// directions alike. No partial twin: the executor has no parallel
-	// backward scan yet.
+	// directions alike.
 	if bkeys := s.usefulBackwardIndexPathkeys(rel, idx, colExprs); len(bkeys) > 0 {
 		back := *serial
 		back.Pathkeys, back.IndexScanDir = bkeys, BackwardScanDirection
 		addPath(rel, &back, "index.ordered.backward")
+		s.addPartialIndexPath(rel, tbl, &back, in, "index.ordered.backward.partial")
 	}
 
 	// C-19c: the PARTIAL twin — build_index_paths' "if (index->amcanparallel

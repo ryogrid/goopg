@@ -82,7 +82,7 @@ import (
 // handling), not a format change, so this reports the fact and leaves today's
 // "a NULL key column means the row is not indexed" policy to the callers. See
 // the deferral ledger row for M0130-S11.4 B2-a.
-func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals []Datum, tid storage.ItemPointer) (key []byte, hasNull bool, err error) {
+func pgIndexTupleKey(ctx *Context, desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals []Datum, tid storage.ItemPointer) (key []byte, hasNull bool, err error) {
 	nkey := desc.NKeyAtts()
 	if nkey == 0 {
 		return nil, false, fmt.Errorf("pgIndexTupleKey: nil or empty key descriptor")
@@ -112,7 +112,10 @@ func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals [
 			// pointer would index the reference rather than the value.
 			return nil, false, fmt.Errorf("pgIndexTupleKey: key attribute %d is an unresolved TOAST pointer", i+1)
 		}
-		img, encErr := encodeValuePG(cols[i].Type, d)
+		if err := ctx.recordOrderError(cols[i].Type); err != nil {
+			return nil, false, err
+		}
+		img, encErr := encodeValuePGCtx(cols[i].Type, d, ctx, 0)
 		if encErr != nil {
 			return nil, false, fmt.Errorf("pgIndexTupleKey: key attribute %d (%s): %w", i+1, cols[i].Type.Name, encErr)
 		}
@@ -183,7 +186,7 @@ func shortenProbeValues(cols []*catalog.Column, values [][]byte, isnull []bool) 
 // bytewiseVarlenaType reports the types whose btree order is the byte order
 // of their content.
 func bytewiseVarlenaType(name string) bool {
-	switch catalog.TypeNameToOID(name) {
+	switch oid, _ := catalog.BuiltinTypeOID(name); oid {
 	case 17, 25, 1042, 1043: // bytea, text, bpchar, varchar
 		return true
 	}
@@ -261,7 +264,7 @@ func indexRowError(err error, idx *catalog.Index, tid storage.ItemPointer, pos i
 //
 // cols is parallel to desc.Attrs — one entry per KEY column, INCLUDE columns
 // excluded, exactly as buildPGIndexKeyDesc produced them.
-func pgIndexTupleKeyFromRow(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, row Row, tid storage.ItemPointer) (key []byte, hasNull bool, err error) {
+func pgIndexTupleKeyFromRow(ctx *Context, desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, row Row, tid storage.ItemPointer) (key []byte, hasNull bool, err error) {
 	vals := make([]Datum, len(cols))
 	for i, col := range cols {
 		if col == nil {
@@ -273,7 +276,7 @@ func pgIndexTupleKeyFromRow(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column,
 		}
 		vals[i] = row[col.Ordinal]
 	}
-	return pgIndexTupleKey(desc, cols, vals, tid)
+	return pgIndexTupleKey(ctx, desc, cols, vals, tid)
 }
 
 // pgIndexKeyColumns resolves the table columns backing idx's KEY columns, in
@@ -285,7 +288,7 @@ func pgIndexTupleKeyFromRow(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column,
 // buildPGIndexKeyDesc refuses, so "descriptor is non-nil" and "columns
 // resolved" cannot disagree; returning nil rather than erroring keeps the two
 // failure modes shaped the same for the caller (fall back to the blob path).
-func pgIndexKeyColumns(idx *catalog.Index) []*catalog.Column {
+func pgIndexKeyColumns(im *catalog.InMemory, idx *catalog.Index) []*catalog.Column {
 	if idx == nil || idx.Table == nil || len(idx.Columns) == 0 {
 		return nil
 	}
@@ -294,7 +297,7 @@ func pgIndexKeyColumns(idx *catalog.Index) []*catalog.Column {
 		if name == "" {
 			// An expression key: its synthetic, expression-typed column in a
 			// cluster with expression_index_tuple_keys (M0148-0001c3a8).
-			col, _, ok := pgIndexExprKey(idx, i)
+			col, _, ok := pgIndexExprKey(im, idx, i)
 			if !ok {
 				return nil
 			}
@@ -334,9 +337,9 @@ func pgIndexKeyColumns(idx *catalog.Index) []*catalog.Column {
 // A PIVOT key is refused rather than decoded: it names fewer attributes than
 // the descriptor and stores no heap TID, so it is a separator inside the tree,
 // never an entry an index-only scan may answer a row from.
-func pgIndexTupleKeyDatums(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, key []byte) ([]Datum, error) {
+func pgIndexTupleKeyDatums(ctx *Context, desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, key []byte) ([]Datum, error) {
 	n := desc.NKeyAtts()
-	return pgIndexTupleKeyDatumsInto(desc, cols, key, make([][]byte, n), make([]bool, n), make([]Datum, n))
+	return pgIndexTupleKeyDatumsInto(ctx, desc, cols, key, make([][]byte, n), make([]bool, n), make([]Datum, n))
 }
 
 // pgIndexTupleKeyDatumsInto is pgIndexTupleKeyDatums into caller-owned
@@ -345,7 +348,7 @@ func pgIndexTupleKeyDatums(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, 
 // and the allocating form cost it a Physical() copy and three slices per entry
 // (M0122-0012 slice 82). The checks, the deform and the per-attribute decode
 // are pgIndexTupleKeyDatums' own, which is this function over fresh slices.
-func pgIndexTupleKeyDatumsInto(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, key []byte, images [][]byte, isnull []bool, out []Datum) ([]Datum, error) {
+func pgIndexTupleKeyDatumsInto(ctx *Context, desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, key []byte, images [][]byte, isnull []bool, out []Datum) ([]Datum, error) {
 	nkey := desc.NKeyAtts()
 	if nkey == 0 {
 		return nil, fmt.Errorf("pgIndexTupleKeyDatums: nil or empty key descriptor")
@@ -371,7 +374,13 @@ func pgIndexTupleKeyDatumsInto(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Colu
 		if cols[i] == nil {
 			return nil, fmt.Errorf("pgIndexTupleKeyDatums: key attribute %d has no column", i+1)
 		}
-		d, _, decErr := decodePhysicalPGValueMctx(cols[i].Type, images[i], nil)
+		var d Datum
+		var decErr error
+		if cols[i].Type.Class != 0 || cols[i].Type.IsArray {
+			d, decErr = ctx.decodeValue(cols[i].Type, images[i], arrayOutputStyle(ctx))
+		} else {
+			d, _, decErr = decodePhysicalPGValueMctx(cols[i].Type, images[i], nil)
+		}
 		if decErr != nil {
 			return nil, fmt.Errorf("pgIndexTupleKeyDatums: key attribute %d (%s): %w", i+1, cols[i].Type.Name, decErr)
 		}

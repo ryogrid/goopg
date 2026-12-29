@@ -1,6 +1,8 @@
 package postmaster
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -26,8 +28,10 @@ import (
 // pending deliveries survive across the per-statement executor contexts.
 type notifyHub struct {
 	mu sync.Mutex
-	// listeners[channel] is the set of sessions LISTENing on that channel.
-	listeners map[string]map[*misc.SessionRegistry]struct{}
+	// listeners[channel] is the set of sessions LISTENing on that channel, each with
+	// the number of its LISTEN.
+	listeners map[string]map[*misc.SessionRegistry]int
+	listens   int
 	// pending[session] is the FIFO of notifications delivered to but not yet
 	// drained by that session.
 	pending map[*misc.SessionRegistry][]Notification
@@ -44,7 +48,7 @@ type Notification struct {
 
 func newNotifyHub() *notifyHub {
 	return &notifyHub{
-		listeners: make(map[string]map[*misc.SessionRegistry]struct{}),
+		listeners: make(map[string]map[*misc.SessionRegistry]int),
 		pending:   make(map[*misc.SessionRegistry][]Notification),
 	}
 }
@@ -59,10 +63,26 @@ func (h *notifyHub) Listen(sess *misc.SessionRegistry, channel string) {
 	defer h.mu.Unlock()
 	set := h.listeners[channel]
 	if set == nil {
-		set = make(map[*misc.SessionRegistry]struct{})
+		set = make(map[*misc.SessionRegistry]int)
 		h.listeners[channel] = set
 	}
-	set[sess] = struct{}{}
+	if _, ok := set[sess]; !ok {
+		h.listens++
+		set[sess] = h.listens
+	}
+}
+
+// Channels are the channels of sess, in the order of its LISTENs.
+func (h *notifyHub) Channels(sess *misc.SessionRegistry) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at := map[string]int{}
+	for ch, set := range h.listeners {
+		if n, ok := set[sess]; ok {
+			at[ch] = n
+		}
+	}
+	return slices.SortedFunc(maps.Keys(at), func(a, b string) int { return at[a] - at[b] })
 }
 
 // Unlisten removes sess's registration for channel (no-op if absent).
@@ -197,11 +217,8 @@ func stmtTakesSnapshot(stmt parser.Stmt) bool {
 }
 
 // execNotifyStmt handles LISTEN/NOTIFY/UNLISTEN at the server layer. Returns
-// handled=false for any other statement so the normal planner path runs. LISTEN
-// and UNLISTEN take effect immediately (PostgreSQL applies them at commit, but
-// in goopg's common autocommit case that is equivalent — transaction-scoped
-// LISTEN registration is a deferred refinement). NOTIFY buffers into connTx for
-// publication at commit. M0118-0009 (async-notify).
+// handled=false for any other statement so the normal planner path runs. All
+// three are buffered in connTx until the commit. M0118-0009 (async-notify).
 func (s *Server) execNotifyStmt(w *libpq.FrameWriter, stmt parser.Stmt, connTx *connTxState) (bool, error) {
 	// LISTEN and NOTIFY are allowed in a read-only transaction but not during
 	// recovery (ClassifyUtilityCommandAsReadOnly); UNLISTEN is. M0149-0009a.
@@ -229,7 +246,7 @@ func (s *Server) notifyStmtTag(stmt parser.Stmt, connTx *connTxState) (string, b
 	switch n := stmt.(type) {
 	case *parser.ListenStmt:
 		if connTx != nil {
-			s.notify.Listen(connTx.NotifySession, n.Channel)
+			connTx.bufferListen(listenAction{channel: n.Channel})
 		}
 		return "LISTEN", true
 	case *parser.NotifyStmt:
@@ -239,11 +256,11 @@ func (s *Server) notifyStmtTag(stmt parser.Stmt, connTx *connTxState) (string, b
 		return "NOTIFY", true
 	case *parser.UnlistenStmt:
 		if connTx != nil {
-			if n.All {
-				s.notify.UnlistenAll(connTx.NotifySession)
-			} else {
-				s.notify.Unlisten(connTx.NotifySession, n.Channel)
+			a := listenAction{unlisten: true}
+			if !n.All {
+				a.channel = n.Channel
 			}
+			connTx.bufferListen(a)
 		}
 		return "UNLISTEN", true
 	}
@@ -257,7 +274,17 @@ func (s *Server) publishPendingNotify(connTx *connTxState) {
 	if connTx == nil {
 		return
 	}
-	pending := connTx.takePendingNotify()
+	pending, listens := connTx.takePendingNotify()
+	for _, a := range listens { // before the notifications: the session gets its own
+		switch {
+		case !a.unlisten:
+			s.notify.Listen(connTx.NotifySession, a.channel)
+		case a.channel == "":
+			s.notify.UnlistenAll(connTx.NotifySession)
+		default:
+			s.notify.Unlisten(connTx.NotifySession, a.channel)
+		}
+	}
 	// Model the async-queue SLRU page traffic: when a committing transaction
 	// writes notification entries with at least one listener present, upstream
 	// asyncQueueAddEntries() zeroes one or more pg_notify SLRU pages (counted by
@@ -357,6 +384,6 @@ func (s *Server) discardAllSessionState(connTx *connTxState, prepStmts *prepared
 	if prepStmts != nil {
 		prepStmts.DeleteAll()
 	}
-	connTx.cursorClose("")
+	_ = connTx.cursorClose("") // held ones, which have no plan
 	s.notify.UnlistenAll(connTx.NotifySession)
 }

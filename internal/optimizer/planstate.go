@@ -36,6 +36,9 @@ type planState struct {
 	// ctes is the WITH list in scope (formerly the package-level planCTEs):
 	// nil when no WITH clause is in scope.
 	ctes map[string]*plannedCTE
+	// named are the transition tables of a trigger function, which ctes has too; the
+	// analyzer and the check of privileges ask for them.
+	named []catalog.NamedStore
 	// declarations are the numbers that declaration has given in the text being
 	// planned, lastDeclaration is the last one in the statement.
 	declarations    map[*parser.CommonTableExpr]int
@@ -53,6 +56,8 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// reducedFrom has the FROM list that reduceBodyJoins made another one of.
+	reducedFrom map[*parser.FromExpr]*parser.FromExpr
 	// depth is the number of planWithRtableSize calls in progress: the body of
 	// a view is planned inside another statement.
 	depth int
@@ -63,6 +68,8 @@ type planState struct {
 	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
 	schemaOnly bool
+	// analysisOnly says that only the errors of the analysis count (WithoutWrappers).
+	analysisOnly bool
 
 	// settings are the planner settings of the statement, for foreign-data
 	// wrappers (FdwEnv).
@@ -92,6 +99,13 @@ type planState struct {
 	// virtualMembers says that a projection has virtualMember.
 	virtualMembers bool
 	fdwErr        error
+	// catching says that planSelectWithSettings or planWithRtableSize, further up, makes
+	// a wrapperFailed the error of its caller. Without it nobody may raise one.
+	catching bool
+	// hashedExists is set in planHashedExists, which drops errFullJoinConditions.
+	hashedExists bool
+	// overlap is the loop over relations of several servers that is running.
+	overlap       *overlapping
 	fdwMemo       map[any]any
 	// draft is FdwEnv.Draft.
 	draft *bool
@@ -110,6 +124,11 @@ type planState struct {
 	passGroup []*parser.LockingClause
 
 	prune pruneState
+
+	// regexes says that the statement has a regular expression (checkRegexes).
+	regexes bool
+	// collateClauses counts the COLLATE clauses that were resolved (checkCollations).
+	collateClauses int
 
 	// unshared says that the plan has the result or the body of a function of a user.
 	unshared bool
@@ -187,6 +206,9 @@ func (st *planState) hasForeignLeaves() bool { return st != nil && st.foreignLea
 
 func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }
 
+// withoutWrappers says that foreign tables are planned without their wrappers.
+func (st *planState) withoutWrappers() bool { return st != nil && (st.schemaOnly || st.analysisOnly) }
+
 // groupedRelRecord is one scope's GROUP_AGG rel and the path that won it.
 type groupedRelRecord struct {
 	rel  *RelOptInfo
@@ -229,6 +251,16 @@ func (c *stmtCatalog) Unwrap() catalog.Catalog { return c.Catalog }
 // AnalyzerOuterScopeSlot implements analyzer.OuterScopeCarrier.
 func (c *stmtCatalog) AnalyzerOuterScopeSlot() *any { return &c.st.analyzerOuterScope }
 
+// NamedStore implements analyzer.NamedStores.
+func (c *stmtCatalog) NamedStore(name string) *catalog.Table {
+	for _, s := range c.st.named {
+		if s.Name == name {
+			return &catalog.Table{Name: name, Columns: s.Columns, Virtual: true}
+		}
+	}
+	return nil
+}
+
 // withPlanState returns cat carrying a planState: cat itself when it (or a
 // wrapper it sits under) already carries one — a re-entrant plan shares its
 // statement's scope — else a fresh per-statement wrapper.
@@ -236,7 +268,11 @@ func withPlanState(cat catalog.Catalog) catalog.Catalog {
 	if cat == nil || planStateOf(cat) != nil {
 		return cat
 	}
-	return &stmtCatalog{Catalog: cat, st: &planState{}}
+	st := &planState{}
+	if sp := searchPathOf(cat); sp != nil && len(sp.Named) > 0 {
+		st.named, st.ctes = sp.Named, namedStoreScope(sp.Named)
+	}
+	return &stmtCatalog{Catalog: cat, st: st}
 }
 
 // planStateOf finds the planState cat carries, peeling wrapper catalogs;

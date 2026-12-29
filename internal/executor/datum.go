@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -51,13 +52,16 @@ const (
 	// M0107-0002: Big *big.Int removed; big mantissa stored in mctx.
 	KindNumeric
 	// KindToastPointer is an unresolved TOAST reference (M0046-0006).
-	// Datum.Buf carries the 12-byte on-disk TOAST pointer:
-	// [toast_oid(4)|total_len(4)|num_chunks(4)]. The value must be
+	// Datum.Buf carries the pointer as in the row (varatt.Pointer). The value must be
 	// detoasted (via DetoastRow) before it is used in expressions.
 	// Scan operators detoast automatically; callers that operate on
 	// raw decoded rows (e.g. UPDATE predicates) receive already-detoasted
 	// datums from the underlying scan.
 	KindToastPointer
+	// KindStored is a value as it is in the row, whatever its form: Datum.Buf is
+	// the varlena or the pointer. A scan makes it only for a reader that asks for
+	// it (storedReads).
+	KindStored
 	// KindEnum stores an enum value for correct ORDER BY semantics.
 	// Datum.Int = math.Float64bits(sortOrder) for comparison.
 	// Datum.Buf = []byte(label) for display.
@@ -182,6 +186,7 @@ const (
 //	KindInt          — Int = the integer value (signed int64 semantics).
 //	KindString       — ArenaID=0: Buf = UTF-8 bytes (Buf-backed, cold path).
 //	                   ArenaID≠0: Int=(offset<<32|length) into mctx (hot path).
+//	                   ArenaID=mmgr.NoContextID: Buf is a storedValue.
 //	KindBytes        — same encoding as KindString.
 //	KindTime         — Int = Unix nanoseconds (UTC).
 //	KindInterval     — Int = (int64(months)<<32)|(int64(days)&0xFFFFFFFF);
@@ -189,7 +194,7 @@ const (
 //	KindNumeric      — Flags&flagBigNumeric=0: Int = int64 fast-path mantissa.
 //	                   Flags&flagBigNumeric≠0: ArenaID+Int=(off<<32|len) encode
 //	                   sign+BE-magnitude bytes in mctx. Scale = digits after '.'.
-//	KindToastPointer — Buf = 12-byte on-disk TOAST pointer.
+//	KindToastPointer — Buf = the TOAST pointer as in the row (varatt.PointerSize bytes).
 //
 // Concurrency: Datum is a value type; copying it is a 48-byte memmove.
 // Buf (when non-nil) is aliased on copy — treat as read-only.
@@ -234,6 +239,9 @@ func (d Datum) StringValue() string {
 		// mctx-backed (hot path from seqScan/indexScan decode).
 		ctx := mmgr.Lookup(d.ArenaID)
 		if ctx == nil {
+			if v := storedValueOf(&d); v != nil {
+				return v.String()
+			}
 			return ""
 		}
 		buf := ctx.Bytes(uint32(d.Int>>32), uint32(d.Int&0xFFFFFFFF))
@@ -268,6 +276,9 @@ func (d Datum) BytesValue() []byte {
 	if d.ArenaID != 0 {
 		ctx := mmgr.Lookup(d.ArenaID)
 		if ctx == nil {
+			if v := storedValueOf(&d); v != nil {
+				return []byte(v.String())
+			}
 			return nil
 		}
 		return ctx.Bytes(uint32(d.Int>>32), uint32(d.Int&0xFFFFFFFF))
@@ -632,6 +643,11 @@ func (d Datum) MaterializeArena() Datum {
 	if d.ArenaID == 0 {
 		return d
 	}
+	if v := storedValueOf(&d); v != nil {
+		text := NewStringDatum(v.String())
+		text.Hi = d.Hi // the storedNote
+		return text
+	}
 	// Big-numeric (flagBigNumeric) is mctx-backed just like an arena
 	// string, but on a different Kind. It must be detached at the same
 	// retention boundary or a producer arena reset corrupts its
@@ -643,7 +659,7 @@ func (d Datum) MaterializeArena() Datum {
 		src := d.bigNumericPayload()
 		buf := make([]byte, len(src))
 		copy(buf, src)
-		return Datum{Kind: KindNumeric, Flags: flagBigNumeric, Scale: d.Scale, Int: int64(len(buf)), Buf: buf}
+		return Datum{Kind: KindNumeric, Flags: flagBigNumeric, Scale: d.Scale, Int: int64(len(buf)), Buf: buf, Hi: d.Hi}
 	}
 	if d.Kind != KindString && d.Kind != KindBytes {
 		return d
@@ -660,7 +676,7 @@ func (d Datum) MaterializeArena() Datum {
 	src := ctx.Bytes(offset, length)
 	buf := make([]byte, length)
 	copy(buf, src)
-	return Datum{Kind: d.Kind, Buf: buf}
+	return Datum{Kind: d.Kind, Buf: buf, Hi: d.Hi} // with the storedNote
 }
 
 // rowHasArena reports whether any Datum in r is arena-backed.
@@ -968,7 +984,7 @@ func (d Datum) AppendValueText(dst []byte) []byte {
 			if ctx != nil {
 				return append(dst, ctx.Bytes(uint32(d.Int>>32), uint32(d.Int&0xFFFFFFFF))...)
 			}
-			return dst
+			return append(dst, d.StringValue()...)
 		}
 		return append(dst, d.Buf...)
 	case KindBytes:
@@ -1052,17 +1068,21 @@ func appendTimeOnlyValueText(dst []byte, t time.Time) []byte {
 	return append(dst, frac[:end]...)
 }
 
-// NewEnumDatum creates an enum datum with the given sort order and label.
-// KindEnum stores sort order in Int (as float64 bits) and label in Buf.
-// compareDatum uses sort order; Format/StringValue return the label.
-func NewEnumDatum(sortOrder float64, label string) Datum {
-	return Datum{Kind: KindEnum, Int: int64(math.Float64bits(sortOrder)), Buf: []byte(label)}
+// NewEnumDatum is a value of an enum: Int has the OID of its label and, in the
+// lower half, enumsortorder, which is a float4; Buf is the label, shared with the
+// type and never changed.
+func NewEnumDatum(v *catalog.EnumValue) Datum {
+	return Datum{Kind: KindEnum, Int: int64(uint64(v.OID)<<32 | uint64(math.Float32bits(float32(v.SortOrder)))),
+		Buf: unsafe.Slice(unsafe.StringData(v.Label), len(v.Label))}
 }
 
-// EnumSortOrder extracts the sort order from a KindEnum datum.
+// EnumSortOrder is what compareDatum compares.
 func (d Datum) EnumSortOrder() float64 {
-	return math.Float64frombits(uint64(d.Int))
+	return float64(math.Float32frombits(uint32(d.Int)))
 }
+
+// EnumOID is the OID of the label.
+func (d Datum) EnumOID() uint32 { return uint32(uint64(d.Int) >> 32) }
 
 func (d Datum) Format() string {
 	switch d.Kind {

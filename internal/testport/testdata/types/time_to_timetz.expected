@@ -1,0 +1,140 @@
+-- P18-178: time becomes timetz with the offset of the session's time zone
+set timezone = 'America/New_York';
+SET
+select '05:00'::time::timetz, '05:00'::timetz, cast('05:00'::text as timetz), ('05:00'::text)::time::timetz, timetz('05:00'::time), '05:00-08'::timetz::time, now()::timetz = now()::timetz, '2020-07-01 05:00+00'::timestamptz::timetz, '2020-07-01 05:00+00'::timestamptz::time, timetz('2020-01-01 05:00+00'::timestamptz);
+   timetz    |   timetz    |   timetz    |   timetz    |   timetz    |   time   | ?column? |   timetz    |   time   |   timetz    
+-------------+-------------+-------------+-------------+-------------+----------+----------+-------------+----------+-------------
+ 05:00:00-05 | 05:00:00-05 | 05:00:00-05 | 05:00:00-05 | 05:00:00-05 | 05:00:00 | t        | 01:00:00-04 | 01:00:00 | 00:00:00-05
+(1 row)
+
+create table z(t time, z timetz default '01:02'::time); insert into z(t) values ('05:00'); update z set z = t; select * from z; insert into z values ('1:00', '2:00'::time); select * from z;
+CREATE TABLE
+INSERT 0 1
+UPDATE 1
+    t     |      z      
+----------+-------------
+ 05:00:00 | 05:00:00-05
+(1 row)
+
+INSERT 0 1
+    t     |      z      
+----------+-------------
+ 05:00:00 | 05:00:00-05
+ 01:00:00 | 02:00:00-05
+(2 rows)
+
+alter table z alter t type timetz; select * from z; select coalesce(null::timetz, '05:00'::time), greatest('05:00'::time, '05:00+00'::timetz); select '05:00'::time in ('10:00+00'::timetz), array['05:00'::time, '05:00+00'::timetz], '05:00'::time = any(array['05:00-05'::timetz]);
+ALTER TABLE
+      t      |      z      
+-------------+-------------
+ 05:00:00-05 | 05:00:00-05
+ 01:00:00-05 | 02:00:00-05
+(2 rows)
+
+  coalesce   |  greatest   
+-------------+-------------
+ 05:00:00-05 | 05:00:00-05
+(1 row)
+
+ ?column? |           array           | ?column? 
+----------+---------------------------+----------
+ f        | {05:00:00-05,05:00:00+00} | t
+(1 row)
+
+set timezone = 'Asia/Kolkata'; select '05:00'::time::timetz, '05:00'::timetz; prepare q as select t::time::timetz from z; execute q; set timezone = 'UTC'; execute q;
+SET
+     timetz     |     timetz     
+----------------+----------------
+ 05:00:00+05:30 | 05:00:00+05:30
+(1 row)
+
+PREPARE
+       t        
+----------------
+ 05:00:00+05:30
+ 01:00:00+05:30
+(2 rows)
+
+SET
+      t      
+-------------
+ 05:00:00+00
+ 01:00:00+00
+(2 rows)
+
+do $$ declare z timetz; begin z := '05:00'::time; raise notice '%', z; end $$;
+NOTICE:  05:00:00+00
+DO
+select '05:00'::time + '10:00-03'::timetz, '1 hour'::interval::time::timetz; select date '2020-01-01' + '05:00'::time::timetz;
+  ?column?   |   timetz    
+-------------+-------------
+ 15:00:00-03 | 01:00:00+00
+(1 row)
+
+        ?column?        
+------------------------
+ 2020-01-01 05:00:00+00
+(1 row)
+
+set timezone = 'America/New_York'; reset enable_seqscan;
+SET
+RESET
+select '05:00'::time < '10:00+00'::timetz, '05:00-05'::timetz < '10:00+00'::timetz, '05:00-05'::timetz > '10:00+00'::timetz, '10:00+00'::timetz > '05:00'::time, '05:00'::time::timetz;
+ ?column? | ?column? | ?column? | ?column? |   timetz    
+----------+----------+----------+----------+-------------
+ f        | f        | t        | f        | 05:00:00-05
+(1 row)
+
+create table zz(t time, z timetz); insert into zz values ('05:00', '10:00+00'), ('05:00', '05:00-05'); select t < z, t > z, t = z, z < t, t::timetz < z from zz; select * from zz order by z;
+CREATE TABLE
+INSERT 0 2
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ f        | t        | f        | t        | f
+ f        | f        | t        | f        | f
+(2 rows)
+
+    t     |      z      
+----------+-------------
+ 05:00:00 | 10:00:00+00
+ 05:00:00 | 05:00:00-05
+(2 rows)
+
+explain (costs off, verbose) select t < z from zz where t = z; create index on zz(t); create index on zz(z); set enable_seqscan = off; explain (costs off) select * from zz where t = '05:00-05'::timetz; explain (costs off) select * from zz where z = '05:00'::time; select * from zz where z = '05:00'::time; select a.t, b.z from zzz a join zz b on a.t = b.z; select * from zz where t in (select z from zz);
+                   QUERY PLAN                   
+------------------------------------------------
+ Seq Scan on public.zz
+   Output: ((t)::time with time zone < z)
+   Filter: ((zz.t)::time with time zone = zz.z)
+(3 rows)
+
+CREATE INDEX
+CREATE INDEX
+SET
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Seq Scan on zz
+   Disabled: true
+   Filter: ((t)::time with time zone = '05:00:00-05'::time with time zone)
+(3 rows)
+
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Index Scan using zz_z_idx on zz
+   Index Cond: (z = ('05:00:00'::time without time zone)::time with time zone)
+(2 rows)
+
+    t     |      z      
+----------+-------------
+ 05:00:00 | 05:00:00-05
+(1 row)
+
+ERROR:  relation "zzz" does not exist
+LINE 1: select a.t, b.z from zzz a join zz b on a.t = b.z;
+                             ^
+    t     |      z      
+----------+-------------
+ 05:00:00 | 10:00:00+00
+ 05:00:00 | 05:00:00-05
+(2 rows)
+

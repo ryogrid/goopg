@@ -216,6 +216,7 @@ func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
 // Invalidate drops all cached entries. Called after DDL statements to
 // prevent stale schema references. M0098-0005.
 func (pc *planCache) Invalidate() {
+	executor.CatalogChanged()
 	pc.params.clear()
 	pc.results.clear()
 	for i := range pc.shards {
@@ -247,4 +248,14 @@ func planCacheIsCacheable(node optimizer.Node) bool {
 		return false
 	}
 	return !optimizer.HasForeignScan(node) && !optimizer.PlanIsPrivate(node)
+}
+
+// isTransactionControlKeyword reports whether a statement's leading keyword makes it
+// transaction control.
+func isTransactionControlKeyword(kw string) bool {
+	switch kw {
+	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE":
+		return true
+	}
+	return false
 }

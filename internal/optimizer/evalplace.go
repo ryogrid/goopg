@@ -274,13 +274,18 @@ func mergeCharge(a, b InitPlanCharge) InitPlanCharge {
 		return a
 	}
 	a.initPlanCharge += b.initPlanCharge
+	a.mergedLevels += b.mergedLevels
 	a.levelTop = a.levelTop || b.levelTop
 	a.queryLevelTop = a.queryLevelTop || b.queryLevelTop
 	a.partialWall = a.partialWall || b.partialWall
-	a.elided = a.elided || b.elided
+	a.loneMember = a.loneMember || b.loneMember
+	if b.elided && !a.elided {
+		a.setElided(b.elidedAs)
+	}
 	if a.perms == nil {
 		a.perms = b.perms
 	}
+	a.dropped = mergeDroppedCTEs(a.dropped, b.dropped)
 	return a
 }
 

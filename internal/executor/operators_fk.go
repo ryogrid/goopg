@@ -72,12 +72,12 @@ func multixactUpdaterIsKeyChanging(mxs *multixact.Store, xmax storage.Transactio
 // instead of run immediately. It honours both the constraint's declared
 // DEFERRABLE INITIALLY {DEFERRED|IMMEDIATE} mode and any in-effect
 // SET CONSTRAINTS override on the session (0119-0004).
-func fkCheckDeferred(ctx *Context, fk catalog.ForeignKey) bool {
+func fkCheckDeferred(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKey) bool {
 	if !fk.Deferrable || !ctx.defersChecks() {
 		return false
 	}
 	if sess, ok := ctx.Session.(*BasicSession); ok {
-		return sess.FKConstraintDeferred(fk.Name, fk.InitiallyDeferred)
+		return sess.constraintDeferred(tbl.OID, fk.Name, fk.InitiallyDeferred)
 	}
 	return fk.InitiallyDeferred
 }
@@ -479,108 +479,6 @@ func checkFkeyPermissions(ctx *Context, fk catalog.ForeignKey) error {
 	return permissionDeniedFor("table", ref.Name)
 }
 
-// checkReferencedIndex refuses a foreign key whose referenced columns have no
-// other unique index than an invalid one (transformFkeyGetPrimaryKey,
-// transformFkeyCheckAttrs): a key could be there twice.
-func checkReferencedIndex(ctx *Context, fk catalog.ForeignKey) error {
-	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok {
-		return nil
-	}
-	ref := im.ReferencedTable(&fk, dbOid)
-	if ref == nil {
-		return nil
-	}
-	invalid := false
-	for _, idx := range im.IndexesOnTable(ref, dbOid) {
-		match := idx.Primary
-		if len(fk.RefColumns) > 0 {
-			match = idx.Unique && !idx.HasPredicate && len(idx.Columns) == len(fk.RefColumns)
-			for _, c := range fk.RefColumns {
-				match = match && slices.Contains(idx.Columns, c)
-			}
-		}
-		if match && !idx.Invalid {
-			return nil
-		}
-		invalid = invalid || match
-	}
-	if !invalid {
-		return nil
-	}
-	if len(fk.RefColumns) == 0 {
-		return &ExecError{Code: "42704", Message: fmt.Sprintf("there is no primary key for referenced table \"%s\"", ref.Name)}
-	}
-	return &ExecError{Code: "42830",
-		Message: fmt.Sprintf("there is no unique constraint matching given keys for referenced table \"%s\"", ref.Name)}
-}
-
-// checkFKColumnTypeCompatibility verifies that the referencing column type is
-// compatible with the referenced column type.  For user-defined enum types the
-// types must be identical; for other types no check is performed (implicit
-// casts handled at query time).  Called at CREATE TABLE time.
-func checkFKColumnTypeCompatibility(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKey, refColTypeName string, pos int) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	// Only check if the referencing column is a known enum type.
-	if _, isEnum := im.LookupEnum(refColTypeName); !isEnum {
-		return nil
-	}
-	// Look up the referenced table.
-	refTbl := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	if refTbl == nil {
-		return nil
-	}
-	// Determine referenced column name.
-	refColName := ""
-	if len(fk.RefColumns) > 0 {
-		refColName = fk.RefColumns[0]
-	} else {
-		for _, idx := range ctx.Catalog.IndexesOnTable(refTbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-			if idx.Primary && len(idx.Columns) > 0 {
-				refColName = idx.Columns[0]
-				break
-			}
-		}
-	}
-	if refColName == "" {
-		return nil
-	}
-	// Find the referenced column type.
-	referencedTypeName := ""
-	for _, col := range refTbl.Columns {
-		if col.Name == refColName {
-			referencedTypeName = col.Type.Name
-			break
-		}
-	}
-	if referencedTypeName == "" {
-		return nil
-	}
-	// Both sides must be the same enum type.
-	if refColTypeName == referencedTypeName {
-		return nil
-	}
-	constraintName := fkConstraintName(childTbl, fk)
-	childColName := ""
-	if len(fk.Columns) > 0 {
-		childColName = fk.Columns[0]
-	}
-	return &ExecError{
-		Code: "42804",
-		Pos:  pos,
-		Message: fmt.Sprintf(
-			"foreign key constraint %q cannot be implemented",
-			constraintName),
-		Detail: fmt.Sprintf(
-			"Key columns %q of the referencing table and %q of the referenced table are of incompatible types: %s and %s.",
-			childColName, refColName, refColTypeName, referencedTypeName),
-	}
-}
-
 // fkValsForDetail renders FK column values for the PostgreSQL-style DETAIL
 // line `Key (col)=(val) is not present in table "<parent>".`
 func fkValsForDetail(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) string {
@@ -810,7 +708,7 @@ func (c *Context) crosscheckSees(rel storage.RelFileNode, ptr storage.ItemPointe
 	if err != nil {
 		return false, unreadableTuple(rel, ptr, err)
 	}
-	return heapTupleVisible(&tup.Header, c.riCrosscheck, c.Tx.XID, c.TxnMgr, c.CmdID, c.comboStore(), c.MultiXact), nil
+	return transam.TupleVisibleSubxactPtr(&tup.Header, c.riCrosscheck, c.Tx.XID, c.TxnMgr, c.CmdID, c.comboStore(), c.MultiXact), nil
 }
 
 // detachPartitionFKRefCheck implements RI_PartitionRemove_Check
@@ -1272,7 +1170,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// Walk the UPDATE chain (not just the recorded slot) because a row
 		// updated multiple times in the same xact only carries the sentinel
 		// on the final in-xact version's t_ctid.  M0100-0005n / M0100-0005q.
-		if !ctx.Snap.HasAborted(pending.xid) &&
+		if ctx.xidStatus(pending.xid) != transam.XidVisAborted &&
 			epqChainCheckMovedPartition(ctx, pending.rel, pending.blk, pending.slot) {
 			return false, errMovedToAnotherPartition(pos)
 		}
@@ -1407,19 +1305,6 @@ func datumEquals(a, b Datum) bool {
 	a.Flags &^= flagNegativeZero | flagFloatExp
 	b.Flags &^= flagNegativeZero | flagFloatExp
 	return a.Format() == b.Format()
-}
-
-// rowValueTypeName is the type to give a value of a column in SQL text made for
-// its row. A char(n) is bpchar there: char alone is char(1), which cuts it.
-func rowValueTypeName(t catalog.Type) string {
-	name := t.Name
-	if len(t.Args) > 0 && (name == "char" || name == "character") {
-		name = "bpchar"
-	}
-	if t.IsArray {
-		name += "[]"
-	}
-	return name
 }
 
 // checksByName lists the CHECK constraints of tbl in the order they are tested
@@ -1584,9 +1469,36 @@ func checkDomainsOf(ctx *Context, cols []catalog.Column, row Row, include func(*
 // cols/tbl must describe the row's own ordinal layout (the destination
 // partition's columns for a partition-routed write). unchecked selects the
 // columns whose domains are to be checked (uncheckedColumns).
-func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
+//
+// root is the table that the statement names, tbl or a parent of it: the DETAIL
+// shows the row as one of root (ExecConstraints).
+func checkRowConstraintsForWrite(ctx *Context, root, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
+	return showInRoot(ctx, root, tbl, row, checkRowConstraints(ctx, tbl, cols, row, unchecked))
+}
+
+// showInRoot changes the DETAIL of a constraint that row of tbl violates.
+func showInRoot(ctx *Context, root, tbl *catalog.Table, row Row, err error) error {
+	e, ok := err.(*ExecError)
+	if !ok || root.OID == tbl.OID || !strings.HasPrefix(e.Detail, "Failing row contains") {
+		return err
+	}
+	inRoot, rowErr := rowOfParent(ctx, root, tbl.Columns, row)
+	if rowErr != nil {
+		return rowErr
+	}
+	e.Detail = formatRowForDetail(ctx, root.Columns, inRoot)
+	return err
+}
+
+func checkRowConstraints(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
 	for i, col := range cols {
 		if col.NotNull && i < len(row) && row[i].IsNull() {
+			if needsDetoast(row) {
+				var err error
+				if row, err = DetoastRow(ctx, ctx.Catalog.RelFileNode(tbl), cols, row); err != nil {
+					return err
+				}
+			}
 			return (&ExecError{
 				Code:    "23502",
 				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, tbl.Name),

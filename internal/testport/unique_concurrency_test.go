@@ -46,6 +46,8 @@ func TestPort_UniqueUnderConcurrency(t *testing.T) {
 				// of its statements update no row at all (M0150-0049).
 				{"deferred", "ALTER TABLE t ADD UNIQUE (a) DEFERRABLE INITIALLY DEFERRED", "INSERT INTO t VALUES (1, %[1]d);"},
 				{"nulls not distinct", "CREATE UNIQUE INDEX ON t (id, a) NULLS NOT DISTINCT", "INSERT INTO t VALUES (NULL, %[1]d);"},
+				{"nulls not distinct, expressions", "CREATE UNIQUE INDEX ON t (abs(id), (a + 0)) NULLS NOT DISTINCT", "INSERT INTO t VALUES (NULL, %[1]d);"},
+				{"nulls not distinct, do nothing", "CREATE UNIQUE INDEX ON t (abs(id), (a + 0)) NULLS NOT DISTINCT", "INSERT INTO t VALUES (NULL, %[1]d) ON CONFLICT (abs(id), (a + 0)) DO NOTHING;"},
 				{"exclusion", "ALTER TABLE t ADD EXCLUDE (a WITH =)", "INSERT INTO t VALUES (1, %[1]d);"},
 			} {
 				n.SafePSQL("postgres", "DROP TABLE IF EXISTS t")
@@ -123,6 +125,22 @@ func TestPort_UniqueOneSession(t *testing.T) {
 				if want := `duplicate key value violates unique constraint "` + tc.constraint + `"`; err == nil || !strings.Contains(out+err.Error(), want) {
 					t.Errorf("%s: %s, %v; want %s", tc.sql, out, err, want)
 				}
+			}
+			// A function that writes to another table, or to the same, between the check
+			// of the row and its entry.
+			n.SafePSQL("postgres", `CREATE TABLE log (a serial PRIMARY KEY);
+				CREATE TABLE base (id int PRIMARY KEY);
+				CREATE FUNCTION noted(int) RETURNS boolean LANGUAGE plpgsql AS 'BEGIN INSERT INTO log DEFAULT VALUES; UPDATE log SET a = a; RETURN true; END';
+				CREATE VIEW checked AS SELECT id FROM base WHERE noted(id) WITH CHECK OPTION;
+				INSERT INTO checked VALUES (1)`)
+			if out, err := n.PSQL("postgres", "INSERT INTO checked VALUES (1)"); err == nil || !strings.Contains(out+err.Error(), "base_pkey") {
+				t.Errorf("duplicate through a view with a function: %s, %v", out, err)
+			}
+			// The indexes a statement has open are those of a REINDEX that was undone.
+			n.SafePSQL("postgres", `CREATE TABLE re (a int PRIMARY KEY); INSERT INTO re VALUES (1);
+				DO 'BEGIN BEGIN REINDEX INDEX re_pkey; INSERT INTO re VALUES (2); RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN NULL; END; INSERT INTO re VALUES (3); END'`)
+			if got := n.SafePSQL("postgres", "SET enable_seqscan = off; SELECT string_agg(a::text, ',') FROM re WHERE a = 3"); got != "3" {
+				t.Errorf("the index has %q for the row after an undone REINDEX, want 3", got)
 			}
 			n.SafePSQL("postgres", "INSERT INTO t VALUES (2, 1) ON CONFLICT DO NOTHING")
 			// A duplicate that is gone before COMMIT is none.

@@ -613,7 +613,7 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 		tbl.Stats != nil && tbl.Stats.Analyzed && len(tbl.Stats.Columns) > 0 {
 		if rp, err := ResolveIndexPredicateOf(cat, idx, tbl); err == nil && rp != nil {
 			if sel := clauseSelectivity(rp, &SeqScan{Table: tbl}); sel > 0 && sel <= 1 {
-				indexTuples = relTuples * sel
+				indexTuples = math.RoundToEven(relTuples * sel) // reltuples is a count
 				if indexTuples < 1 {
 					indexTuples = 1
 				}

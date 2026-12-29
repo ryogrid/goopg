@@ -35,12 +35,15 @@ func canonDump(v reflect.Value) string {
 		first := true
 		for i := 0; i < t.NumField(); i++ {
 			name := t.Field(i).Name
-			if name == "pos" || name == "Pos" || name == "typePos" || name == "usingPos" || name == "targetPos" || name == "KeyConstraintPos" || name == "NamePos" {
+			if name == "pos" || name == "Pos" || name == "typePos" || name == "notNullAt" || name == "usingPos" || name == "targetPos" || name == "KeyConstraintPos" || name == "NamePos" {
 				continue // position-stripped canonical form
 			}
 			// A field tagged dump:"omitempty" prints only when set, so adding
 			// one (StringConst.BitString, M0149-0001h1a1) leaves every
 			// existing golden byte-identical.
+			if t.Field(i).Tag.Get("dump") == "-" { // PgCatalog: how the operator was written
+				continue
+			}
 			if t.Field(i).Tag.Get("dump") == "omitempty" && v.Field(i).IsZero() {
 				continue
 			}

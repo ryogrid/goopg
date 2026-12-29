@@ -86,18 +86,20 @@ func evalBtIndexCheck(x *optimizer.FuncCall, slot SlotView, ctx *Context, parent
 		return NullDatum, nil
 	}
 	idx, ok := btIndexResolve(argVal, im, ctx.CurrentDatabaseOid)
+	if !ok && argVal.Kind == KindString {
+		if argVal, err = regIdentifierInput(argVal, "regclass", ctx, x.Args[0].Pos()); err != nil {
+			return NullDatum, err
+		}
+		idx, ok = btIndexResolve(argVal, im, ctx.CurrentDatabaseOid)
+	}
+	if db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid); !ok && argVal.Kind == KindInt {
+		if t, is := im.ToastParentTable(uint32(argVal.Int), db); is && t.HasToast && uint32(argVal.Int) == t.ToastIndexOID() {
+			_, idx = toastTableOf(ctx, t)
+			ok = true
+		}
+	}
 	if !ok {
 		if argVal.Kind == KindInt {
-			if _, isToast := im.ToastParentTable(uint32(argVal.Int)); isToast {
-				// Synthetic pg_toast_<oid>_index OID (catalog.go's
-				// toastIndexOidOffset scheme): goopg exposes it only as a
-				// pg_class/pg_index join target with no real backing index
-				// (mirrors the verify_heapam TOAST-heap case above) — no
-				// entry is ever actually stored there, so it is vacuously
-				// always a healthy, empty index. Report no findings instead
-				// of erroring.
-				return NullDatum, nil
-			}
 			if catalog.IsCapturedSystemRelation(uint32(argVal.Int)) {
 				// A captured system index pg_class lists (M0149-0001h1a35)
 				// with no goopg index behind it — sibling of the
@@ -466,10 +468,9 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 		}
 		cols[i] = col
 	}
-	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(ctx), tbl, idx)
-	var predExpr optimizer.Expr
-	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(ctx), idx, tbl)
+	keyExprs, predExpr, err := indexBuildExprs(ctx.inMemory(), idx, tbl)
+	if err != nil {
+		return nil, err
 	}
 
 	sctx := mmgr.Acquire(ctx.Mctx, mmgr.KindExpr)
@@ -489,29 +490,9 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 			return nbtree.LeafEntry{}, false, nil
 		}
 		sctx.Reset()
-		if derr := DecodeHeapTupleRowInto(row, tbl.Columns, t, sctx); derr != nil {
+		if derr := ctx.decodeHeapTupleInto(row, tbl.Columns, t, sctx); derr != nil {
 			// A truncated probe set manufactures spurious findings — surface.
 			return nbtree.LeafEntry{}, false, fmt.Errorf("decoding heap tuple: %w", derr)
-		}
-		// Enum labels decode as KindString; convert to KindEnum (sort order) so
-		// the key encoder produces the bytes the build wrote. M0097-0022.
-		for _, c := range cols {
-			if c == nil {
-				continue
-			}
-			et, isEnum := im.LookupEnum(c.Type.Name)
-			if !isEnum || c.Ordinal < 0 || c.Ordinal >= len(row) {
-				continue
-			}
-			if row[c.Ordinal].Kind == KindString {
-				label := row[c.Ordinal].StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						row[c.Ordinal] = NewEnumDatum(ev.SortOrder, label)
-						break
-					}
-				}
-			}
 		}
 		// Partial index: rows outside the predicate legitimately have no entry.
 		if predExpr != nil {
@@ -662,14 +643,14 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 			// (planner.ExprResultType) and map it onto the surrogate type whose
 			// decoder consumes exactly the bytes the expression-key ENCODER
 			// wrote (exprKeyDecodeType). M0119-0006.
-			surrogate, allowRoutine, ok := exprKeyColumnType(idx, i)
+			surrogate, allowRoutine, ok := exprKeyColumnType(ctx, idx, i)
 			if !ok {
 				return nil
 			}
 			kc := keyCol{col: catalog.Column{Name: "", Type: surrogate}}
 			if allowRoutine && i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" {
 				if procOID, found := im.LookupOpClassSupportProcOID(idx.ColOpClasses[i],
-					catalog.AccessMethodOIDByName(method), 1); found {
+					catalog.AccessMethodOIDByName(method), 1, idx.Table.DBOid); found {
 					if r := routineRegistry(ctx).LookupByOID(procOID); r != nil && len(r.ArgTypes) == 2 {
 						kc.routine = r
 						anyRoutine = true
@@ -692,7 +673,7 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 		kc := keyCol{col: *col}
 		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" {
 			if procOID, ok := im.LookupOpClassSupportProcOID(idx.ColOpClasses[i],
-				catalog.AccessMethodOIDByName(method), 1); ok {
+				catalog.AccessMethodOIDByName(method), 1, idx.Table.DBOid); ok {
 				if r := routineRegistry(ctx).LookupByOID(procOID); r != nil && len(r.ArgTypes) == 2 {
 					kc.routine = r
 					anyRoutine = true
@@ -747,16 +728,12 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 // see its comment for why the two differ. Either failing returns ok=false and
 // the caller falls back to whole-key byte order, which is what this arm did
 // unconditionally before M0119-0006.
-func exprKeyColumnType(idx *catalog.Index, i int) (surrogate catalog.Type, allowRoutine bool, ok bool) {
+func exprKeyColumnType(ctx *Context, idx *catalog.Index, i int) (surrogate catalog.Type, allowRoutine bool, ok bool) {
 	if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil || idx.Table == nil {
 		return catalog.Type{}, false, false
 	}
-	planExpr, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
-	if err != nil || planExpr == nil {
-		return catalog.Type{}, false, false
-	}
-	sqlType, resolved := optimizer.ExprResultType(planExpr)
-	if !resolved {
+	_, sqlType := indexKeyExpr(ctx.inMemory(), idx, i)
+	if sqlType.Name == "" {
 		return catalog.Type{}, false, false
 	}
 	return exprKeyDecodeType(sqlType)

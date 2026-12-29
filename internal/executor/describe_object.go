@@ -40,10 +40,10 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 		}
 		if objSubID != 0 {
 			if ct, found := im.LookupCompositeTypeByRelOID(objID); found {
-				if int(objSubID) > len(ct.Fields) {
+				if int(objSubID) > len(ct.Attrs) {
 					return "", false
 				}
-				return fmt.Sprintf("column %s of %s", ct.Fields[objSubID-1].Name, rel), true
+				return fmt.Sprintf("column %s of %s", ct.Attrs[objSubID-1].Name, rel), true
 			}
 			t, found := im.LookupTableByOID(objID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 			if !found {
@@ -99,6 +99,9 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 		visible := func(schema string) bool { return RegObjectSchemaVisible(ctx, schema) }
 		return "function " + regOutQualified(schema, name, !visible(schema)) + "(" + regprocedureArglist(args, visible) + ")", true
 	case pgTypeRelOID:
+		if objID == 0 {
+			break
+		}
 		name := RegtypeName(ctx.Catalog, objID, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
 		return "type " + name, name != strconv.FormatUint(uint64(objID), 10)
 	case pgCastRelOID:

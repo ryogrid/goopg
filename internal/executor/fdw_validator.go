@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // postgresqlFDWValidatorOID is pg_proc's postgresql_fdw_validator(text[],
@@ -147,33 +148,10 @@ func closestMatch(source string, candidates []string, maxD int) string {
 		if c == "" {
 			continue
 		}
-		d := levenshtein(source, c)
+		d := analyzer.Levenshtein(source, c)
 		if d <= maxD && d <= half && (bestD == -1 || d < bestD) {
 			best, bestD = c, d
 		}
 	}
 	return best
-}
-
-// levenshtein is the unit-cost edit distance by character, as
-// varstr_levenshtein computes it.
-func levenshtein(a, b string) int {
-	ra, rb := []rune(a), []rune(b)
-	prev := make([]int, len(rb)+1)
-	cur := make([]int, len(rb)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(ra); i++ {
-		cur[0] = i
-		for j := 1; j <= len(rb); j++ {
-			sub := prev[j-1]
-			if ra[i-1] != rb[j-1] {
-				sub++
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, sub)
-		}
-		prev, cur = cur, prev
-	}
-	return prev[len(rb)]
 }

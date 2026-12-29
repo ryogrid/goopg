@@ -213,15 +213,7 @@ func checkRoutedRow(ctx *Context, root, part *catalog.Table, row Row) error {
 	if tableHasTrigger(part, "before", "insert", true) {
 		from = nil
 	}
-	err := checkPartitionConstraint(ctx, part, part.Columns, row, from)
-	if e, ok := err.(*ExecError); ok && e.Code == "23514" && root.OID != part.OID {
-		inRoot, err := rowOfParent(ctx, root, part.Columns, row)
-		if err != nil {
-			return err
-		}
-		e.Detail = formatRowForDetail(ctx, root.Columns, inRoot)
-	}
-	return err
+	return showInRoot(ctx, root, part, row, checkPartitionConstraint(ctx, part, part.Columns, row, from))
 }
 
 // stillInPartition is the check of ExecBRInsertTriggers after a copy of a trigger

@@ -60,3 +60,13 @@ func (ctx *Context) invalidateHeapFillfactor() {
 		clear(ctx.heapFillfactorCache)
 	}
 }
+
+// tableOfFile is the table with the file rel, nil if the catalog does not know it.
+func (ctx *Context) tableOfFile(rel storage.RelFileNode) *catalog.Table {
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		if tbl, ok := im.LookupTableByOID(im.RelidByRelfilenumber(rel), catalog.NamespaceDBOid(rel.DBOid)); ok {
+			return tbl
+		}
+	}
+	return nil
+}

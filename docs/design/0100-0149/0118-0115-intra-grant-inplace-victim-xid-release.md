@@ -114,3 +114,11 @@ empty/nil set and is otherwise byte-for-byte unchanged.
 - Perm 10: `DELETE FROM pg_class WHERE relname = …` — virtual-catalog pg_class
   tuple delete (deferred drop at commit) + `SearchSysCacheLocked1` find-then-none
   ("cache lookup failed" path).
+
+## Later change (P18-230)
+
+Every error in a transaction block now marks the transaction, or its innermost
+savepoint, as aborted at once (`connTxState.releaseAbortedXIDs`), as PostgreSQL's
+`AbortCurrentTransaction` does. `Context.DeadlockVictim` and `AbortInPlaceOnFail` are
+gone, and a released XID counts as aborted (`Manager.IsAborted`), since the
+transaction can have written rows before the error.

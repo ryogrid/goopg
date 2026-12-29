@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestReadTwoPhaseFilePG18CRC: the CRC-32C goopg checks is PG's — a
@@ -47,5 +48,32 @@ func TestCheckPointTwoPhaseWritesOnlyBeforeRedo(t *testing.T) {
 	m.RemoveTwoPhaseFile(800)
 	if _, err := os.Stat(filepath.Join(dir, TwoPhaseFileName(800))); err == nil {
 		t.Fatal("file survived RemoveTwoPhaseFile")
+	}
+}
+
+// TestDelayCheckpointWaitsForPrepare: the state of a transaction whose record
+// is written is registered before a checkpoint saves the states.
+func TestDelayCheckpointWaitsForPrepare(t *testing.T) {
+	m := NewManager()
+	dir := t.TempDir()
+	m.SetTwoPhaseDir(dir)
+	done := m.DelayCheckpoint()
+	saved := make(chan error)
+	go func() {
+		m.WaitDelayedCheckpoint()
+		saved <- m.CheckPointTwoPhase(200)
+	}()
+	select {
+	case <-saved:
+		t.Fatal("the checkpoint did not wait")
+	case <-time.After(20 * time.Millisecond):
+	}
+	m.RegisterPrepared(PreparedXact{XID: 7, GID: "g", State: []byte("state"), PrepareEndLSN: 100})
+	done()
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, TwoPhaseFileName(7))); err != nil {
+		t.Fatal(err)
 	}
 }

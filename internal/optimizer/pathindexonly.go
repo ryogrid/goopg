@@ -27,6 +27,7 @@ package optimizer
 //     scan that drops a column the query reads returns wrong rows.
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"math"
@@ -58,16 +59,13 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 			if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 				continue
 			}
-			conjuncts = extractFilterConjuncts(rel.baseLeaf)
+			conjuncts = withPatternQuals(extractFilterConjuncts(rel.baseLeaf))
 			if len(conjuncts) == 0 {
 				continue
 			}
 		}
 		needed := s.neededColumnsOfRel(rel, tbl)
-		if len(needed) == 0 {
-			// Nothing read from this relation at all — the walker and the
-			// plan disagree about what this rel is for; a scan emitting no
-			// columns is not a shape to invent from an approximation.
+		if needed == nil {
 			continue
 		}
 		relTuples := float64(s.relInfos[i].baseRows)
@@ -90,20 +88,24 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 			if !idx.HasStorage() {
 				continue
 			}
-			var clauses []indexPathClause
+			ordering := colExprs
+			if colExprs != nil {
+				ordering = maps.Clone(colExprs)
+				addQueryPathkeyIndexExprs(ordering, cat, tbl, idx, s.queryPathkeys, s.relInfos[i].sourceIdx)
+			}
 			if !bare {
-				var ok bool
-				clauses, ok = s.indexOnlyLeafClauses(cat, rel, tbl, idx, needed, conjuncts)
-				if !ok {
-					continue
+				needed := s.neededColumnsForIndex(cat, rel, tbl, idx, conjuncts)
+				if s.addRestrictedIndexOnlyPath(cat, rel, tbl, idx, needed, conjuncts, ordering, relPages, relTuples, totalPages) {
+					added = true
 				}
+				continue
 			} else if idx.HasPredicate || !indexUnboundKeysNotNull(tbl, idx, 0) {
 				// A full scan leaves every key column unbound, so it needs the
 				// same NULL-key rule as indexOnlyLeafClauses: an index without
 				// NULL-keyed entries would drop those rows.
 				continue
 			}
-			if s.addOneIndexOnlyPath(cat, rel, tbl, idx, needed, clauses, colExprs, relPages, relTuples, totalPages) {
+			if s.addOneIndexOnlyPath(cat, rel, tbl, idx, nil, needed, nil, ordering, relPages, relTuples, totalPages) {
 				added = true
 			}
 		}
@@ -113,6 +115,20 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 			setCheapest(rel)
 		}
 	}
+}
+
+// addRestrictedIndexOnlyPath adds the index-only path for one index and a leaf with
+// conditions, with the expression keys that these have.
+func (s *searchCtx) addRestrictedIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+	needed []catalog.Column, conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
+	if v := newExprKeyView(cat, tbl, idx, rel.baseLeaf, conjuncts); v != nil {
+		if clauses, ok := s.indexOnlyLeafClauses(cat, rel, v.table, v.index, v, needed, v.conjuncts); ok {
+			ordering := s.exprViewOrdering(cat, rel, tbl, idx, v, colExprs)
+			return s.addOneIndexOnlyPath(cat, rel, v.table, v.index, v, needed, clauses, ordering, relPages, relTuples, totalPages)
+		}
+	}
+	clauses, ok := s.indexOnlyLeafClauses(cat, rel, tbl, idx, nil, needed, conjuncts)
+	return ok && s.addOneIndexOnlyPath(cat, rel, tbl, idx, nil, needed, clauses, colExprs, relPages, relTuples, totalPages)
 }
 
 // orderedFullIndexOnlyCovers reports whether addIndexOnlyPaths will file the
@@ -128,10 +144,10 @@ func (s *searchCtx) orderedFullIndexOnlyCovers(cat catalog.Catalog, rel *RelOptI
 		return false
 	}
 	needed := s.neededColumnsOfRel(rel, tbl)
-	if len(needed) == 0 {
+	if needed == nil {
 		return false
 	}
-	_, ok := indexCoversColumns(cat, idx, needed)
+	_, ok := indexCoversColumns(idx, needed)
 	return ok
 }
 
@@ -142,7 +158,67 @@ func (s *searchCtx) orderedFullIndexOnlyCovers(cat catalog.Catalog, rel *RelOptI
 // neededColumnsOfRel is neededColumnsOf for the relation `rel` reads
 // `tbl` as: a column only another alias of the same table reads by
 // qualified name is not needed here (M0146-0005bq-b, pathindexonlyneed.go).
+// It is nil if the columns are not known, and empty for `SELECT count(*)`.
 func (s *searchCtx) neededColumnsOfRel(rel *RelOptInfo, tbl *catalog.Table) []catalog.Column {
+	if s.neededCols == nil {
+		return nil
+	}
+	return neededColumnsIn(s.neededCols, rel, tbl)
+}
+
+// neededColumnsForIndex is neededColumnsOfRel without the columns that only conditions
+// read which the predicate of idx implies: check_index_only looks at indrestrictinfo.
+func (s *searchCtx) neededColumnsForIndex(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) []catalog.Column {
+	if !idx.HasPredicate || s.neededWithout == nil {
+		return s.neededColumnsOfRel(rel, tbl)
+	}
+	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
+	if len(rest) == len(conjuncts) {
+		return s.neededColumnsOfRel(rel, tbl)
+	}
+	key := func(c Expr) string {
+		var names []string
+		visitColumnRefsByName(c, func(name string) { names = append(names, name) })
+		return conditionKey(c.Pos(), names)
+	}
+	implied := map[string]bool{}
+	for _, c := range conjuncts {
+		implied[key(c)] = true
+	}
+	for _, c := range rest {
+		delete(implied, key(c))
+	}
+	names := s.neededWithout(implied)
+	if names == nil {
+		return s.neededColumnsOfRel(rel, tbl)
+	}
+	needed := neededColumnsIn(names, rel, tbl)
+	if !s.leafIsSemiAntiRHS(rel) {
+		// The rows above the search must not have a column that is left out.
+		if !s.outputColsKnown {
+			return s.neededColumnsOfRel(rel, tbl)
+		}
+		output := neededColumnsIn(s.outputCols, rel, tbl)
+		for _, c := range s.neededColumnsOfRel(rel, tbl) {
+			same := func(o catalog.Column) bool { return o.Name == c.Name }
+			if slices.ContainsFunc(output, same) && !slices.ContainsFunc(needed, same) {
+				return s.neededColumnsOfRel(rel, tbl)
+			}
+		}
+	}
+	return needed
+}
+
+func (s *searchCtx) leafIsSemiAntiRHS(rel *RelOptInfo) bool {
+	for i, r := range s.levelRels(1) {
+		if r == rel {
+			return i < len(s.relInfos) && s.relInfos[i].isSemiAntiSyntheticLeaf
+		}
+	}
+	return false
+}
+
+func neededColumnsIn(names map[string]bool, rel *RelOptInfo, tbl *catalog.Table) []catalog.Column {
 	qual := ""
 	if rel != nil {
 		if id, _, ok := scanLeafFor(rel.baseLeaf); ok && id != nil {
@@ -154,7 +230,7 @@ func (s *searchCtx) neededColumnsOfRel(rel *RelOptInfo, tbl *catalog.Table) []ca
 	}
 	out := make([]catalog.Column, 0, len(tbl.Columns))
 	for _, c := range tbl.Columns {
-		if neededColumnNamedFor(s.neededCols, qual, c.Name) {
+		if neededColumnNamedFor(names, qual, c.Name) {
 			out = append(out, c)
 		}
 	}
@@ -164,7 +240,7 @@ func (s *searchCtx) neededColumnsOfRel(rel *RelOptInfo, tbl *catalog.Table) []ca
 	// The synthetic entry is never covered, so every index-only producer
 	// declines; a column of the table cannot carry a system column's name.
 	for _, sys := range heapSystemColumnNames {
-		if neededColumnNamedFor(s.neededCols, qual, sys) {
+		if neededColumnNamedFor(names, qual, sys) {
 			out = append(out, catalog.Column{Name: sys})
 		}
 	}
@@ -191,15 +267,19 @@ func (s *searchCtx) neededColumnsOf(tbl *catalog.Table) []catalog.Column {
 // a covering index, every local qual consumed). The plain restriction
 // producer asks it so that exactly one of the two builds the path, as
 // build_index_paths' single `index_only_scan` flag does.
-func (s *searchCtx) restrictionPathIsIndexOnly(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) bool {
+func (s *searchCtx) restrictionPathIsIndexOnly(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, view *exprKeyView, conjuncts []Expr) bool {
 	if !s.neededColsKnown || indexOnlyHardDisabled(cat) {
 		return false
 	}
-	needed := s.neededColumnsOfRel(rel, tbl)
-	if len(needed) == 0 {
+	of, written := idx, conjuncts
+	if view != nil {
+		of, written = view.of, view.written()
+	}
+	needed := s.neededColumnsForIndex(cat, rel, tbl, of, written)
+	if needed == nil {
 		return false
 	}
-	_, ok := s.indexOnlyLeafClauses(cat, rel, tbl, idx, needed, conjuncts)
+	_, ok := s.indexOnlyLeafClauses(cat, rel, tbl, idx, view, needed, conjuncts)
 	return ok
 }
 
@@ -210,16 +290,17 @@ func (s *searchCtx) restrictionPathIsIndexOnly(cat catalog.Catalog, rel *RelOptI
 // declines when the index does not cover what the statement reads, when an
 // unbound key column may hold NULLs (those entries are absent), or when a
 // residual qual cannot be evaluated over the narrowed row
-// (indexOnlyResidualAdmissible).
-func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+// (indexOnlyResidualAdmissible). With a view, tbl, idx and conjuncts are the
+// view's, and it declines too when no clause binds a key.
+func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, view *exprKeyView,
 	needed []catalog.Column, conjuncts []Expr) ([]indexPathClause, bool) {
 	// PG's hash AM cannot return index tuples (amcanreturn is NULL,
 	// hashhandler in hash.c), so a `USING hash` index never drives an Index
 	// Only Scan (M0146-0060).
-	if idx == nil || idx.DeclaredHash || hasExprKeyColumn(idx) || !partialIndexUsable(cat, tbl, idx, conjuncts) {
+	if idx == nil || idx.DeclaredHash || view == nil && !partialIndexUsable(cat, tbl, idx, conjuncts) {
 		return nil, false
 	}
-	covered, ok := indexCoversColumns(cat, idx, needed)
+	covered, ok := indexCoversColumns(idx, needed)
 	if !ok {
 		return nil, false
 	}
@@ -230,50 +311,41 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		clauses = nil
 	}
 	bound := len(clauses)
-	// M0148-0001c3a10 slice 4: a NullTest on the column behind the equality
-	// prefix — build_minmax_path's `a IS NOT NULL` under `WHERE c = 3` over
-	// (c, a), PG's `Index Cond: ((c = 3) AND (a IS NOT NULL))`. The prefix
-	// lowers onto Keys and the NullTest onto IndexOnlyScan.Cond, checked per
-	// entry (createplanindex.go). IS NOT NULL also excludes the column's
-	// NULL-keyed entries, so the column counts as bound for the NULL-key rule.
-	if n := len(clauses); n > 0 && n < len(idx.Columns) && columnCovered(covered, idx.Columns[n]) &&
-		len(restrictionRangeOnColumn(cat, tbl, idx, n, conjuncts)) == 0 &&
-		(idx.DeclaredHash || len(restrictionSAOPOnColumn(cat, tbl, idx, n, conjuncts)) == 0) {
-		if nt := restrictionNullTestOnColumn(idx, n, conjuncts); nt != nil {
-			clauses = append(clauses, *nt)
-			if nt.nullTest == IndexNullTestIsNotNull {
-				bound = n + 1
-			}
+	// The bounds and NullTests on the column behind the equality prefix, as the
+	// plain producer takes them. Each excludes the NULLs of its column or finds them
+	// in the index, so the column counts as bound.
+	if n := len(clauses); n > 0 && n < len(idx.Columns) && !prefixEqualitySAOP(cat, tbl, idx, n, conjuncts) {
+		rng := restrictionRangeBehindPrefix(cat, tbl, idx, n, conjuncts)
+		if nts := restrictionNullTestsOnColumn(idx, n, conjuncts); len(nts) > 0 {
+			rng = withNullTestsInConjunctOrder(rng, nts, conjuncts)
+		}
+		if len(rng) > 0 {
+			clauses, bound = append(clauses, rng...), n+1
 		}
 	}
 	var saop []indexPathClause
 	if len(clauses) == 0 {
 		saop = restrictionLeadingSAOP(cat, tbl, idx, conjuncts)
-	} else if n := len(clauses); n < len(idx.Columns) && !idx.DeclaredHash && (prefixEqualitySAOP(cat, tbl, idx, n, conjuncts) ||
-		(len(restrictionRangeOnColumn(cat, tbl, idx, n, conjuncts)) == 0 && restrictionNullTestOnColumn(idx, n, conjuncts) == nil)) {
+	} else if n := len(clauses); n < len(idx.Columns) && !idx.DeclaredHash && !hasRangeClause(clauses) {
 		// M0148-0001c3a4 (i): an array behind the equality prefix, as the
 		// plain producer files it (addOneRestrictionIndexPath) — PG's Index
 		// Only Scan with `((hundred = 42) AND (unique1 = ANY (…)))`.
 		if sa := restrictionSAOPOnColumn(cat, tbl, idx, n, conjuncts); len(sa) > 0 {
 			clauses = append(clauses, sa...)
-			if n+1 < len(idx.Columns) && sa[0].saopOp == parser.OpUnknown {
-				clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, n+1, conjuncts)...)
-			}
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, sa[0], conjuncts)...)
 			bound = boundIndexColumns(clauses)
 		}
 	}
 	switch {
-	case indexClausesSAOPAt(clauses) > 0:
-		// The prefix-SAOP clauses above.
+	case indexClausesSAOPAt(clauses) > 0, len(clauses) > 0 && hasRangeClause(clauses):
+		// The clauses behind the prefix above.
 	case len(saop) > 0:
 		// M0148-0001c3a4 (h): a leading-column ScalarArrayOp, bounded on the
 		// second column, in the plain producer's precedence (ahead of a
 		// leading range) — PG's Index Only Scan with
 		// `((thousand = ANY (…)) AND (tenthous > 7550))`.
 		clauses = saop
-		if len(idx.Columns) > 1 && saop[0].saopOp == parser.OpUnknown {
-			clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, 1, conjuncts)...)
-		}
+		clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, saop[0], conjuncts)...)
 		bound = boundIndexColumns(clauses)
 	case !plainRestrictionBindsOnlyPrefix(cat, tbl, idx, conjuncts, len(clauses)):
 		// M0146-0061: with no equality on the leading column, the plain
@@ -318,6 +390,9 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 			clauses, bound = rng, skip+1
 		}
 	}
+	if view != nil && len(clauses) == 0 {
+		return nil, false
+	}
 	if !indexUnboundKeysNotNull(tbl, idx, bound) && !predicateExcludesNulls(cat, tbl, idx, bound) {
 		return nil, false
 	}
@@ -325,11 +400,26 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	for _, c := range clauses {
 		if c.local != nil {
 			used[c.local] = true
+			if t := testedByIndex(c.local); t != nil {
+				used[t] = true
+			}
 		}
 	}
 	var residual []Expr
-	for _, conj := range all { // dropPartialIndexImpliedQuals removes the implied ones
-		if !used[conj] {
+	implied := map[Expr]bool{}
+	if view == nil {
+		implied = impliedUncovered(cat, tbl, idx, covered, all)
+	} else {
+		written := impliedUncovered(cat, tbl, view.of, covered, view.written())
+		for _, c := range all {
+			implied[c] = written[view.source[c]]
+		}
+	}
+	for _, conj := range all { // dropPartialIndexImpliedQuals removes the other implied ones
+		if !used[conj] && !isPatternQual(conj) && !implied[conj] {
+			if view != nil {
+				conj = view.source[conj]
+			}
 			residual = append(residual, conj)
 		}
 	}
@@ -361,6 +451,27 @@ func conjunctsNotImplied(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.I
 	return out
 }
 
+// impliedUncovered are the conditions that an index-only scan of a partial index leaves
+// out, since they are implied and read a column that it does not have.
+func impliedUncovered(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, covered []catalog.Column, conjuncts []Expr) map[Expr]bool {
+	out := map[Expr]bool{}
+	if !idx.HasPredicate {
+		return out
+	}
+	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
+	for _, c := range conjuncts {
+		if slices.Contains(rest, c) {
+			continue
+		}
+		visitColumnRefsByName(c, func(name string) {
+			if !columnCovered(covered, name) {
+				out[c] = true
+			}
+		})
+	}
+	return out
+}
+
 // predicateExcludesNulls reports whether the predicate of a partial index implies
 // that its columns from bound on are not NULL: then it lacks no entry of a row
 // that the predicate admits.
@@ -388,12 +499,12 @@ func predicateExcludesNulls(cat catalog.Catalog, tbl *catalog.Table, idx *catalo
 // partialIndexOnlyInputs corrects the selectivity and the number of filter
 // operators of a scan of a partial index: the predicate is an index condition for
 // the estimate (add_predicate_to_index_quals), and implied conditions are not
-// tested.
+// tested. It reports whether the selectivity counts the predicate.
 func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
-	clauses []indexPathClause, sel, qpquals float64) (float64, float64) {
+	clauses []indexPathClause, sel, qpquals float64) (float64, float64, bool) {
 	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
 	if err != nil || pred == nil {
-		return sel, qpquals
+		return sel, qpquals, false
 	}
 	var bound []Expr
 	for _, c := range clauses {
@@ -412,7 +523,7 @@ func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.T
 			qpquals -= ops
 		}
 	}
-	return sel, qpquals
+	return sel, qpquals, true
 }
 
 // plainRestrictionBindsOnlyPrefix reports whether the plain restriction
@@ -420,9 +531,7 @@ func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.T
 // equality prefix of length n on idx — none when n is 0. PG builds ONE path
 // per index with one clause set and makes it index-only when it can
 // (build_index_paths), so the index-only path may stand in for the plain one
-// only when their clauses agree. A prefix followed by a range on the next
-// column, a leading SAOP or range, or a skip run are clauses the index-only
-// lowering does not carry yet (ledgered); the plain path keeps those.
+// only when their clauses agree.
 func plainRestrictionBindsOnlyPrefix(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr, n int) bool {
 	if n > 0 {
 		// M0148-0001c3a4 (b): an array on column n is a clause the plain
@@ -484,12 +593,17 @@ func indexOnlyResidualAdmissible(residual []Expr, leafSchema Schema, covered []c
 
 // addOneIndexOnlyPath builds the index-only path for one index, or declines.
 // `clauses` is empty for the full-index-scan shape over a bare leaf, or the
-// index quals that consume all of the leaf's local quals.
-func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+// index quals that consume all of the leaf's local quals. view is as in
+// indexOnlyLeafClauses.
+func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, view *exprKeyView,
 	needed []catalog.Column, clauses []indexPathClause, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
-	covered, ok := indexCoversColumns(cat, idx, needed)
+	covered, ok := indexCoversColumns(idx, needed)
 	if !ok {
 		return false
+	}
+	conjuncts := extractFilterConjuncts(rel.baseLeaf)
+	if view != nil {
+		conjuncts = view.conjuncts
 	}
 	// A full index scan: no bound quals, so every entry is read. PG's
 	// selectivity for an index path with no indexclauses is 1.0 ("An empty
@@ -504,30 +618,15 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	trailingAt, trailing := clausesTrailingSAOP(clauses)
 	switch {
 	case trailing:
-		sel, boundSel, numSAScans = trailingSAOPSelectivity(cat, rel, tbl, idx, clauses, trailingAt, relTuples, extractFilterConjuncts(rel.baseLeaf))
+		sel, boundSel, numSAScans = trailingSAOPSelectivity(cat, rel, tbl, idx, clauses, trailingAt, relTuples, conjuncts)
 	case isSAOP:
-		// M0148-0001c3a4 (h): scalararraysel over the array, times the
-		// equality prefix ahead of it ((i)) and the bounds on the column
-		// after it, one descent per element — the plain producer's SAOP
-		// pricing.
-		sel = clampSelectivity(clauseSelectivity(saopPricedClause(cat, tbl, idx, clauses[saopAt]), rel.baseLeaf))
-		if saopAt > 0 {
-			eqSel, _ := restrictionIndexSelectivity(tbl, idx, clauses[:saopAt], relTuples)
-			sel = clampSelectivity(sel * eqSel)
-		}
-		if len(clauses) > saopAt+1 {
-			sel = clampSelectivity(sel * rangeIndexSelectivity(rel.baseLeaf, extractFilterConjuncts(rel.baseLeaf), clauses[saopAt+1:]))
-		}
-		numSAScans = saopDescents(clauses[saopAt])
-		for _, q := range clauses[saopAt].saopColQuals {
-			sel = clampSelectivity(sel * clauseSelectivity(q.local, rel.baseLeaf))
-		}
+		sel, numSAScans = saopClausesSelectivity(cat, rel.baseLeaf, tbl, idx, clauses, saopAt, relTuples, conjuncts)
 	case clausesSkipRange(clauses) > 0:
 		// M0148-0001c3a4 (j): a skip scan's range on a later column —
 		// btcostestimate's skip arrays over the skipped prefix (one descent
 		// per distinct value plus one); a reverted estimate prices the index
 		// side over the whole index (boundSelectivity 1).
-		sel = rangeIndexSelectivity(rel.baseLeaf, extractFilterConjuncts(rel.baseLeaf), clauses)
+		sel = rangeIndexSelectivity(rel.baseLeaf, conjuncts, clauses)
 		pages, _, _ := estimateIndexGeometry(cat, idx, tbl, relTuples)
 		var boundCounted bool
 		numSAScans, boundCounted = skipScanDescents(tbl, idx, clausesSkipRange(clauses), relTuples, pages)
@@ -537,13 +636,23 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	case hasRangeClause(clauses):
 		// M0146-0061: leading-column bounds (and M0148-0001c3a's NullTest),
 		// priced as the plain range path prices them.
-		sel = rangeIndexSelectivity(rel.baseLeaf, extractFilterConjuncts(rel.baseLeaf), clauses)
+		eq := equalityClauses(clauses)
+		sel = rangeIndexSelectivity(rel.baseLeaf, conjuncts, clauses[len(eq):])
+		if len(eq) > 0 {
+			eqSel, _ := restrictionIndexSelectivity(tbl, idx, eq, relTuples)
+			sel = clampSelectivity(sel * eqSel)
+		}
 	case len(clauses) > 0:
 		sel, unique = restrictionIndexSelectivity(tbl, idx, clauses, relTuples)
 	}
+	named := idx
+	if view != nil {
+		clauses, named = view.leave(clauses), view.of
+	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
-	if idx.HasPredicate {
-		sel, qpquals = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qpquals)
+	withPredicate := false
+	if named.HasPredicate {
+		sel, qpquals, withPredicate = partialIndexOnlyInputs(cat, rel, tbl, named, clauses, sel, qpquals)
 	}
 	if qpquals < 0 {
 		qpquals = 0
@@ -569,6 +678,8 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		numIndexQuals:    indexQualCount(clauses),
 		numSAScans:       numSAScans,
 		boundSelectivity: boundSel,
+		// boundSel is a share of the index.
+		predicateInSelectivity: withPredicate && boundSel == 0,
 	}
 	cost := costIndexScan(s.cp, in)
 	// take2 P4-01 Slice 1: the scan Target, computed from NeededCols at
@@ -586,10 +697,12 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		// indexOnlyScanRejected documents the OR). enable_indexonlyscan =
 		// off stays a generation gate at the caller (check_index_only).
 		DisabledNodes:    disabledNodesFor(!s.cp.enableIndexScan),
-		IndexInfo:        idx,
+		IndexInfo:        named,
 		IndexScanDir:     ForwardScanDirection,
 		IndexOnly:        true,
 		IndexOnlyCovered: covered,
+		IndexOnlyImplied: impliedUncovered(cat, tbl, named, covered, extractFilterConjuncts(rel.baseLeaf)),
+		IndexOnlyUnread:  len(needed) == 0,
 		// take2 P4-01: this path emits only the covered columns, so it must
 		// carry its own width. Without it the hash geometry was solved for the
 		// relation's FULL column count while the executor measured this
@@ -642,13 +755,13 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	// M0148-0001c3a3 slice 4: build_index_paths step 5 for the index-only
 	// path — its backward twin when the reversed pathkeys are useful, at the
 	// same cost (cost_index is direction-blind). Only an ordered shape (a
-	// range probe or the full scan) carries pathkeys to reverse; no partial
-	// twin, as for the plain scan's.
+	// range probe or the full scan) carries pathkeys to reverse.
 	if len(serial.Pathkeys) > 0 {
 		if bkeys := s.usefulBackwardIndexPathkeys(rel, idx, colExprs); len(bkeys) > 0 {
 			back := *serial
 			back.Pathkeys, back.IndexScanDir = bkeys, BackwardScanDirection
 			addPath(rel, &back, "indexonly.backward")
+			s.addPartialIndexPath(rel, tbl, &back, in, "indexonly.backward.partial")
 		}
 	}
 	// C-19c: the partial twin, `create_index_path(..., index_only_scan,
@@ -678,37 +791,25 @@ func indexOnlyOutputWidth(covered []catalog.Column) int {
 // `IndexOnlyScan.Covered` names what the index tuple supplies position by
 // position.
 //
-// A composite (row) key column is never covered: goopg's record_ops key is
-// keyed field by field and the executor's key decoders cannot rebuild the
-// record without the type's field list, so the heap must supply it
-// (M0149-0046b; PG's record_ops can return the value — deferral ledger).
-func indexCoversColumns(cat catalog.Catalog, idx *catalog.Index, needed []catalog.Column) ([]catalog.Column, bool) {
+// If the statement needs no column, the scan has the first one of the index: a scan
+// has at least one here.
+func indexCoversColumns(idx *catalog.Index, needed []catalog.Column) ([]catalog.Column, bool) {
 	if idx == nil || len(idx.Columns) == 0 || !isBTreeIndex(idx) {
 		return nil, false
 	}
-	if cf, ok := cat.(interface {
-		LookupCompositeTypeFields(name string, dbOid ...uint32) []catalog.CompositeField
-	}); ok {
-		// Every KEY column, not just the needed ones: a decoder reaching a
-		// later column walks past the earlier ones.
-		keyCols := needed
-		if idx.Table != nil {
-			inKey := make(map[string]bool, len(idx.Columns))
-			for _, c := range idx.Columns {
-				inKey[c] = true
-			}
-			keyCols = make([]catalog.Column, 0, len(idx.Columns))
-			for _, c := range idx.Table.Columns {
-				if inKey[c.Name] {
-					keyCols = append(keyCols, c)
-				}
+	if len(needed) == 0 && idx.Table != nil {
+		for _, name := range idx.Columns {
+			if at := columnNamed(idx.Table, name); at >= 0 {
+				needed = idx.Table.Columns[at : at+1]
+				break
 			}
 		}
-		for _, c := range keyCols {
-			if !c.Type.IsArray && !isBuiltinKeyTypeName(c.Type.Name) && len(cf.LookupCompositeTypeFields(c.Type.Name)) > 0 {
-				return nil, false
-			}
+		if len(needed) == 0 && len(idx.Table.Columns) > 0 { // only expressions: a column that is not read
+			return idx.Table.Columns[:1], true
 		}
+	}
+	if len(needed) == 0 {
+		return nil, false
 	}
 	inIndex := make(map[string]bool, len(idx.Columns))
 	for _, c := range idx.Columns {
@@ -730,18 +831,6 @@ func indexCoversColumns(cat catalog.Catalog, idx *catalog.Index, needed []catalo
 		}
 	}
 	return covered, len(covered) == len(needed)
-}
-
-// isBuiltinKeyTypeName short-cuts the composite lookup for the common
-// built-in key types.
-func isBuiltinKeyTypeName(name string) bool {
-	switch name {
-	case "int4", "integer", "int", "int8", "bigint", "int2", "smallint", "text", "varchar",
-		"character varying", "numeric", "decimal", "date", "timestamp", "timestamptz",
-		"float8", "float4", "bool", "boolean", "oid", "uuid", "bpchar", "char", "name":
-		return true
-	}
-	return false
 }
 
 // relAllVisibleFraction is PG's `baserel->allvisfrac` (`estimate_rel_size`,

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -94,7 +93,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 		if !hotChainContinues(prev, t.Header) {
 			return storage.HeapTuple{}, 0, false
 		}
-		if heapTupleVisible(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
+		if transam.TupleVisibleSubxactPtr(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {
@@ -144,7 +143,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 		if !hotChainContinues(prev, t.Header) {
 			return storage.HeapTuple{}, 0, false
 		}
-		if heapTupleVisible(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
+		if transam.TupleVisibleSubxactPtr(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {
@@ -317,13 +316,6 @@ type indexScanOp struct {
 	ctx  *Context
 	// early is the condition of the Filter above, nil if that evaluates it alone.
 	early *indexEarlyQual
-	// enumTypes[i] is non-nil when Table.Columns[i] is a user-defined enum,
-	// resolved ONCE in openPrep. Before this existed, Next() asked the
-	// catalog per column PER ROW — 17.94% of TPC-H CPU on a schema with no
-	// enums at all, two thirds of it RWMutex traffic. nil when the scan has
-	// no enum column, which is every TPC-H and TPC-DS table.
-	// See resolveEnumColumns (enumcols.go).
-	enumTypes []*catalog.EnumType
 	// colInfo is the per-column decode memo (resolveColTypeInfo), resolved
 	// once in openPrep from o.plan.Table.Columns -- the SAME slice Next()
 	// decodes with, which is the positional-indexing precondition
@@ -387,18 +379,17 @@ type indexScanOp struct {
 	isFullKeyProbe bool
 	ssiDone        bool
 
-	// saopBounds/saopIdx/saopSeen implement the SAOP multi-descent as a
-	// lazy chain of per-element cursors: bounds are encoded eagerly at
-	// Rescan (same eval timing as the pre-cursor loop, same eager
-	// per-element hash-bucket SIREADs), while each element's descent and
+	// saop/saopSeen implement the SAOP multi-descent as a
+	// lazy chain of per-element cursors: elements are evaluated eagerly at
+	// Rescan (same eager per-element hash-bucket SIREADs), while each
+	// combination's key, descent and
 	// leaf reads happen only when the chain reaches it — mirroring PG's
 	// own lazy array-element advance in index_getnext_tid. saopSeen
 	// dedups TIDs across equal array elements (IN (1,1,2)).
-	saopBounds [][2][]byte
-	// saopExcl is each element's bound exclusivity (lo, hi), aligned with
-	// saopBounds (M0148-0001c3a4 (c)).
-	saopExcl [][2]bool
-	saopIdx  int
+	saop       *saopScan
+	saopNext   saopWindow // the first one, if saopIsNext
+	saopIsNext bool
+	saopFound  bool // the current window has an entry
 	saopSeen   map[storage.ItemPointer]struct{}
 	// trailCheck applies IndexScan.TrailingSAOP to each entry's key before
 	// it is queued for a heap fetch (M0148-0001c3a4 (i)); built on the first
@@ -533,25 +524,23 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		return err
 	}
 	o.ctx = ctx
-	// Resolve enum columns ONCE here, not per row in Next(). See
-	// resolveEnumColumns (enumcols.go) for the measurement that motivated it.
-	// openPrep runs per execution, which is the lifetime that keeps this
+	// The types are resolved ONCE here, not per row in Next(): the lookup of enums
+	// alone was 17.94 % of the CPU of TPC-H. openPrep runs per execution, which is the lifetime that keeps this
 	// memo DDL-safe -- the same rule the sequential scan and colTypeInfo use.
 	if o.plan.Table != nil {
-		o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.plan.Table.Columns)
-		o.colInfo = resolveColTypeInfo(o.plan.Table.Columns)
+		o.colInfo = ctx.resolveColTypes(o.plan.Table.Columns)
 		o.arrayStyle = array.DefaultOutputStyle()
 		if colsHaveArray(o.plan.Table.Columns) {
 			o.arrayStyle = arrayOutputStyle(ctx)
 		}
 		// C34: walk past the columns no consumer reads.
 		applyIndexReadSet(ctx, o.plan, o.colInfo)
+		applyStoredReads(ctx, o.plan, o.colInfo)
 	} else {
-		o.enumTypes = nil
 		o.colInfo = nil
 	}
 	if o.early != nil {
-		o.early.open(ctx, o.colInfo, o.enumTypes != nil)
+		o.early.open(ctx, o.colInfo)
 	}
 	// The TID batch keeps its capacity across Open/Close (M0122-0012 slice
 	// 81): a parameterised inner scan under a lateral join is closed and
@@ -572,9 +561,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 	// the top of the first Rescan must be a no-op. Rescan clears it once
 	// a scan verdict is owed.
 	o.ssiDone = true
-	o.saopBounds = nil
-	o.saopExcl = nil
-	o.saopIdx = 0
+	o.saop, o.saopIsNext = nil, false
 	o.saopSeen = nil
 	o.skip.reset(true)
 	o.outerSlot = nil
@@ -676,9 +663,7 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	o.scanDone = true
 	o.sawTID = false
 	o.ssiDone = false
-	o.saopBounds = nil
-	o.saopExcl = nil
-	o.saopIdx = 0
+	o.saop, o.saopIsNext = nil, false
 	o.saopSeen = nil
 	o.skip.reset(false)
 	o.outerSlot = outerSlot
@@ -904,22 +889,21 @@ func (o *indexScanOp) rescanSAOP() error {
 	// holds only TIDs actually pulled.
 	o.saopSeen = make(map[storage.ItemPointer]struct{}, len(o.plan.SAOPKeys))
 	hashRecorded := false
-	windows, err := o.ctx.saopWindows(saopProbeSpec{
+	scan, err := o.ctx.newSAOPScan(saopProbeSpec{
 		table: o.plan.Table, index: o.plan.Index, prefix: o.plan.RangePrefix, elems: o.plan.SAOPKeys,
 		low: o.plan.LowKey, high: o.plan.HighKey, lowOp: o.plan.LowOp, highOp: o.plan.HighOp, pos: o.plan.Pos(),
-		op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals,
+		op: o.plan.SAOPOp, colQuals: o.plan.SAOPColQuals, tail: o.plan.SAOPTail,
 	}, o.tree, o.outerSlot)
 	if err != nil {
 		return err
 	}
-	for _, w := range windows {
-		o.hashProbeFingerprint = ssiHashProbeFingerprint(o.plan.Index, w.parts)
-		if o.hashBucketScan && len(o.hashProbeFingerprint) > 0 {
-			ssiRecordHashBucketRead(o.ctx, o.heapRel.DBOid, o.plan.Index.OID, o.hashProbeFingerprint)
-			hashRecorded = true
+	if o.hashBucketScan && scan != nil {
+		for _, el := range scan.cols[0] { // a hash index has one column
+			if o.hashProbeFingerprint = ssiHashProbeFingerprint(o.plan.Index, el.parts); len(o.hashProbeFingerprint) > 0 {
+				ssiRecordHashBucketRead(o.ctx, o.heapRel.DBOid, o.plan.Index.OID, o.hashProbeFingerprint)
+				hashRecorded = true
+			}
 		}
-		o.saopBounds = append(o.saopBounds, [2][]byte{w.lo, w.hi})
-		o.saopExcl = append(o.saopExcl, [2]bool{w.loExcl, w.hiExcl})
 	}
 	if o.hashBucketScan && !hashRecorded {
 		// No fingerprint (a key part this encoder cannot render, or every
@@ -930,10 +914,14 @@ func (o *indexScanOp) rescanSAOP() error {
 	}
 	// Cursor chain opens lazily in nextLeafBatch. If every element was
 	// NULL there is nothing to scan — finalise the gap lock now.
-	if len(o.saopBounds) == 0 {
+	if o.saopNext, o.saopIsNext, err = scan.next(true); err != nil {
+		return err
+	}
+	if !o.saopIsNext {
 		o.finalizeIndexScanSSI()
 		return nil
 	}
+	o.saop = scan
 	o.scanDone = false
 	return nil
 }
@@ -957,248 +945,9 @@ type saopProbeSpec struct {
 	// colQuals are further quals on the array's column, merged into the
 	// array as _bt_preprocess_keys does (M0148-0001c3a4 (i)).
 	colQuals []optimizer.SAOPColQual
-}
-
-// saopWindow is one array element's index-order window and the key parts
-// it was probed with (for the hash-bucket SIREAD fingerprint).
-type saopWindow struct {
-	lo, hi         []byte
-	loExcl, hiExcl bool
-	parts          []indexProbeKeyPart
-}
-
-// saopWindows is the ScalarArrayOp probe's per-element windows, shared by
-// indexScanOp and indexOnlyScanOp so the two siblings cannot disagree
-// (M0148-0001c3a4 (h)). Empty when a prefix value or a bound is NULL, or
-// every element is.
-//
-//   - Each element's probe key is the prefix's parts plus the element
-//     (M0148-0001c3a4 (b)), as _bt_first's scan keys are.
-//   - The elements descend in INDEX order, each once:
-//     _bt_preprocess_array_keys sorts the array with the column's ordering
-//     proc and drops duplicates (_bt_sort_array_elements). The path claims
-//     the index's pathkeys, so list order would deliver `IN (182, 183, 5)`'s
-//     rows out of order under an elided Sort.
-//   - A bound on the next column (PG `((a = ANY (...)) AND (b > 1))`) makes
-//     each window indexRangeBounds with prefix + element as the equality
-//     prefix, so the DESC swap and the NULL-group stop apply and the bounds
-//     are exact index quals (M0148-0001c3a4 (c)).
-func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot SlotView) ([]saopWindow, error) {
-	np := len(sp.prefix)
-	if np >= len(sp.index.Columns) {
-		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q: an equality prefix of %d keys leaves no array column", sp.index.Name, np)}
-	}
-	col, ok := indexKeyColumnAt(ctx, sp.table, sp.index, np)
-	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[np], sp.table.Name)}
-	}
-	bounded := sp.low != nil || sp.high != nil
-	if bounded && len(sp.index.Columns) < np+2 {
-		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q carries a bound but the index has no column after the array", sp.index.Name)}
-	}
-	prefixParts := make([]indexProbeKeyPart, 0, np)
-	for i, pe := range sp.prefix {
-		pcol, pfound := indexKeyColumnAt(ctx, sp.table, sp.index, i)
-		if !pfound {
-			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[i], sp.table.Name)}
-		}
-		pv, _, perr := ctx.evalProbeBound(pcol, parser.OpEq, pe, outerSlot)
-		if perr != nil {
-			return nil, perr
-		}
-		if pv.IsNull() {
-			// `col = NULL` matches nothing.
-			return nil, nil
-		}
-		prefixParts = append(prefixParts, indexProbeKeyPart{col: pcol, val: pv, pos: pe.Pos()})
-	}
-	type saopElem struct {
-		ke    optimizer.Expr
-		parts []indexProbeKeyPart
-		key   []byte
-		// clamped: the element lies beyond the column's range, on the side
-		// where an inequality with it holds for every value.
-		clamped bool
-	}
-	elemOp := sp.op
-	switch elemOp {
-	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-	default:
-		elemOp = parser.OpEq
-	}
-	elemExprs, err := ctx.saopArrayElems(*col, sp.elems, outerSlot)
-	if err != nil {
-		return nil, err
-	}
-	elems := make([]saopElem, 0, len(elemExprs))
-	for _, ke := range elemExprs {
-		raw, err := evalExprSlot(ke, outerSlot, ctx)
-		if err != nil {
-			return nil, err
-		}
-		v, _, err := ctx.probeBound(col, elemOp, raw, ke)
-		if err != nil {
-			return nil, err
-		}
-		if v.IsNull() {
-			continue
-		}
-		parts := append(append(make([]indexProbeKeyPart, 0, np+1), prefixParts...), indexProbeKeyPart{col: col, val: v, pos: ke.Pos()})
-		key, encErr := ctx.indexProbeKey(sp.index, parts)
-		if encErr != nil {
-			return nil, encErr
-		}
-		elems = append(elems, saopElem{ke: ke, parts: parts, key: key, clamped: v.Kind == KindInt && v.Int != raw.Int})
-	}
-	if tree != nil && len(elems) > 1 {
-		sort.SliceStable(elems, func(i, j int) bool { return tree.CompareLowBound(elems[i].key, elems[j].key) < 0 })
-		uniq := elems[:1]
-		for _, e := range elems[1:] {
-			if tree.CompareLowBound(e.key, uniq[len(uniq)-1].key) != 0 {
-				uniq = append(uniq, e)
-			} else if e.clamped {
-				uniq[len(uniq)-1] = e
-			}
-		}
-		elems = uniq
-	}
-	if len(sp.colQuals) > 0 && len(elems) > 0 {
-		// _bt_preprocess_keys merges the column's other quals into the
-		// array: another array keeps the intersection, a bound keeps the
-		// elements it admits (_bt_merge_arrays, _bt_compare_array_scankey_args).
-		if tree == nil {
-			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: "ScalarArrayOp column quals without an index tree to compare them"}
-		}
-		reversed := rangeColumnReversed(ctx, sp.index, np)
-		qualKey := func(op parser.OpCode, e optimizer.Expr) ([]byte, parser.OpCode, bool, error) {
-			v, op, err := ctx.evalProbeBound(col, op, e, outerSlot)
-			if err != nil || v.IsNull() {
-				return nil, op, false, err
-			}
-			k, encErr := ctx.indexProbeKey(sp.index, append(append(make([]indexProbeKeyPart, 0, np+1), prefixParts...), indexProbeKeyPart{col: col, val: v, pos: e.Pos()}))
-			if encErr != nil {
-				return nil, op, false, encErr
-			}
-			return k, op, true, nil
-		}
-		for _, q := range sp.colQuals {
-			var keep []saopElem
-			if q.Array != nil {
-				var keys [][]byte
-				for _, ae := range q.Array {
-					k, _, ok, err := qualKey(parser.OpEq, ae)
-					if err != nil {
-						return nil, err
-					}
-					if ok {
-						keys = append(keys, k)
-					}
-				}
-				for _, el := range elems {
-					for _, k := range keys {
-						if tree.CompareLowBound(el.key, k) == 0 {
-							keep = append(keep, el)
-							break
-						}
-					}
-				}
-			} else {
-				k, op, ok, err := qualKey(q.Op, q.Key)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					// `col op NULL` admits nothing.
-					return nil, nil
-				}
-				for _, el := range elems {
-					c := tree.CompareLowBound(el.key, k)
-					if reversed {
-						c = -c
-					}
-					var admit bool
-					switch op {
-					case parser.OpLt:
-						admit = c < 0
-					case parser.OpLe:
-						admit = c <= 0
-					case parser.OpGt:
-						admit = c > 0
-					case parser.OpGe:
-						admit = c >= 0
-					case parser.OpEq:
-						admit = c == 0
-					default:
-						return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("ScalarArrayOp column qual with operator %v", q.Op)}
-					}
-					if admit {
-						keep = append(keep, el)
-					}
-				}
-			}
-			elems = keep
-		}
-		if len(elems) == 0 {
-			return nil, nil
-		}
-	}
-	switch sp.op {
-	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-		// `col < ANY (a, b)` is `col < max(a, b)`: the extreme element in
-		// VALUE order — the last in index order, or the first on a DESC
-		// column, whose index order is reversed.
-		if bounded {
-			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("inequality ScalarArrayOp probe on %q carries a bound on the next column", sp.index.Name)}
-		}
-		if len(elems) == 0 {
-			return nil, nil
-		}
-		if tree == nil {
-			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: "inequality ScalarArrayOp probe without an index tree to order its elements"}
-		}
-		wantMax := sp.op == parser.OpLt || sp.op == parser.OpLe
-		ext := elems[0]
-		if wantMax != rangeColumnReversed(ctx, sp.index, np) {
-			ext = elems[len(elems)-1]
-		}
-		spec := indexRangeSpec{table: sp.table, index: sp.index, prefix: sp.prefix, pos: sp.pos}
-		if wantMax {
-			spec.high, spec.highOp = ext.ke, sp.op
-		} else {
-			spec.low, spec.lowOp = ext.ke, sp.op
-		}
-		lo, hi, lx, hx, ok, berr := ctx.indexRangeBounds(spec, outerSlot)
-		if berr != nil {
-			return nil, berr
-		}
-		if !ok {
-			return nil, nil
-		}
-		return []saopWindow{{lo: lo, hi: hi, loExcl: lx, hiExcl: hx, parts: ext.parts}}, nil
-	}
-	out := make([]saopWindow, 0, len(elems))
-	for _, el := range elems {
-		w := saopWindow{lo: el.key, hi: el.key, parts: el.parts}
-		if len(sp.index.Columns) > np+1 {
-			w.hi = ctx.compositeUpperBound(sp.index, el.key)
-		}
-		if bounded {
-			lo, hi, lx, hx, ok, berr := ctx.indexRangeBounds(indexRangeSpec{
-				table: sp.table, index: sp.index, prefix: append(append(make([]optimizer.Expr, 0, np+1), sp.prefix...), el.ke),
-				low: sp.low, high: sp.high, lowOp: sp.lowOp, highOp: sp.highOp, pos: sp.pos,
-			}, outerSlot)
-			if berr != nil {
-				return nil, berr
-			}
-			if !ok {
-				// A NULL bound matches nothing for any element.
-				return nil, nil
-			}
-			w.lo, w.hi, w.loExcl, w.hiExcl = lo, hi, lx, hx
-		}
-		out = append(out, w)
-	}
-	return out, nil
+	// tail are the conditions on the columns behind the array's; low and high are
+	// then on the column behind these.
+	tail []optimizer.SAOPTailKey
 }
 
 // rescanSkip initialises a btree skip-scan (M0146-0005v, PG18's
@@ -1355,7 +1104,7 @@ func (o *indexScanOp) ssiRecordIndexScanGapLock(isFullKeyProbe bool) {
 // The key argument aliases the pinned leaf; only the trailing-array check
 // reads it, synchronously.
 func (o *indexScanOp) scanAppendEntry(key []byte, ptr storage.ItemPointer, pos nbtree.ScanPos) (bool, error) {
-	o.sawTID = true
+	o.sawTID, o.saopFound = true, true
 	if o.trailCheck != nil {
 		// M0148-0001c3a4 (i): the trailing array is an index qual — an
 		// entry it rejects is never fetched.
@@ -1446,17 +1195,25 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			// The active cursor is exhausted (or never opened): open the
 			// next SAOP element's descent, if any. A non-SAOP scan has
 			// no bounds queued, so this also terminates it.
-			if o.saopIdx >= len(o.saopBounds) {
+			if o.saop == nil {
 				return false, nil
 			}
-			b, x := o.saopBounds[o.saopIdx], o.saopExcl[o.saopIdx]
-			o.saopIdx++
-			// Each element's own exclusivity (indexRangeBounds); an
-			// unbounded element's prefix window is inclusive.
+			w, more := o.saopNext, o.saopIsNext
+			if !more {
+				var werr error
+				if w, more, werr = o.saop.next(o.saopFound); werr != nil {
+					return false, werr
+				}
+				if !more {
+					o.saop = nil
+					return false, nil
+				}
+			}
+			o.saopNext, o.saopIsNext, o.saopFound = saopWindow{}, false, false
 			if o.curSpare == nil {
 				o.curSpare = new(nbtree.ScanCursor)
 			}
-			if cerr := o.tree.NextWindow(o.curSpare, b[0], b[1], x[0], x[1], o.pidx.scan(b[0], b[1], x[0], x[1])); cerr != nil {
+			if cerr := o.tree.NextWindow(o.curSpare, w.lo, w.hi, w.loExcl, w.hiExcl, o.pidx.scan(w.lo, w.hi, w.loExcl, w.hiExcl)); cerr != nil {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 			}
 			o.cur = o.curSpare
@@ -1634,11 +1391,6 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 			continue
 		}
 		row := o.scanRow
-		// Convert KindString enum column values to KindEnum (sort order) so
-		// Filter predicates can compare by declaration order. M0097-0022.
-		// Resolved once in openPrep; a no-op (single nil check) when the
-		// scan has no enum column.
-		applyEnumColumns(row, o.enumTypes)
 	// EX1-03a: bound-narrowed detoast over the same survivor window
 	// the EX1-02b deform above narrowed to — only i < survivorBound is
 	// resolved. Prefix-scoped needsDetoastPrefix pairing is load-bearing:
@@ -1758,8 +1510,7 @@ func (o *indexScanOp) Close() error {
 	o.killList = nil
 	o.cur = nil
 	o.rcur = nil
-	o.saopBounds = nil
-	o.saopExcl = nil
+	o.saop, o.saopIsNext = nil, false
 	o.saopSeen = nil
 	o.skip.reset(true)
 	o.hasLast = false

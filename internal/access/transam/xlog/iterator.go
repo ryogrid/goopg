@@ -97,6 +97,7 @@ type RecordIterator struct {
 	// waits for new WAL instead of failing (M0149-0028). Standby replay sets
 	// it; lastInvalidPos is where the reason was last logged.
 	endOfWALAtInvalid bool
+	noWait            bool // set by TryNext
 	lastInvalidPos    int64
 }
 
@@ -400,6 +401,20 @@ func (it *RecordIterator) Next(ctx context.Context) (Record, error) {
 	}
 }
 
+var errNoRecordYet = errors.New("wal: no record yet")
+
+// TryNext is Next without waiting: ok is false if no record can be read now. An
+// error is found again by Next.
+func (it *RecordIterator) TryNext() (rec Record, ok bool, err error) {
+	it.noWait = true
+	rec, err = it.Next(context.Background())
+	it.noWait = false
+	if errors.Is(err, errNoRecordYet) {
+		return Record{}, false, nil
+	}
+	return rec, err == nil, err
+}
+
 // parkUntilWake blocks until the writer signals fresh bytes, the
 // context is cancelled, or the writer closes. Returns nil on a
 // wake-up (the caller re-evaluates its cursor), ctx.Err() on
@@ -411,6 +426,9 @@ func (it *RecordIterator) Next(ctx context.Context) (Record, error) {
 // window so AtEndOfWAL can tell those apart, and from "the consumer
 // is still chewing through available records".
 func (it *RecordIterator) parkUntilWake(ctx context.Context, atEndOfWAL bool) error {
+	if it.noWait {
+		return errNoRecordYet
+	}
 	it.parkedAtEnd.Store(atEndOfWAL)
 	defer it.parkedAtEnd.Store(false)
 	select {
@@ -466,6 +484,9 @@ func (it *RecordIterator) AtEndOfWAL() bool {
 // iterator's current byte position. Unlike Next, it preserves page headers and
 // zero padding so PostgreSQL-compatible peers can persist the bytes verbatim.
 // It stops at the read limit (SetReadLimit, SetFlushedReads), if one is set.
+//
+// A chunk ends there or at a page end, never elsewhere: a walreceiver relies on
+// a message not splitting a record within a page (XLogSendPhysical).
 func (it *RecordIterator) NextRaw(ctx context.Context, maxBytes int) (RawChunk, error) {
 	if it.closed.Load() {
 		return RawChunk{}, io.EOF
@@ -482,6 +503,9 @@ func (it *RecordIterator) NextRaw(ctx context.Context, maxBytes int) (RawChunk, 
 			want := int64(end) - it.pos
 			if want > int64(maxBytes) {
 				want = int64(maxBytes)
+				if over := (it.pos + want) % XLOGBlockSize; over < want {
+					want -= over
+				}
 			}
 			buf, err := it.readBytesAt(it.pos, int(want))
 			if err != nil {
@@ -846,6 +870,11 @@ func (it *RecordIterator) readSegmentSliceCached(segNo uint64, off int64, n int,
 		// whatever state made this one fail.
 		it.closeSegFile()
 		return nil, fmt.Errorf("wal: iterator read segment %d @ %d: %w", segNo, off, err)
+	}
+	// CheckXLogRemoved: the open file may have become another segment.
+	if last := it.writer.LastRemovedSegNo(); last != 0 && segNo <= last {
+		it.closeSegFile()
+		return nil, fmt.Errorf("requested WAL segment %s has already been removed", FormatSegmentNameTLI(segNo, tli))
 	}
 	return buf[:got], nil
 }

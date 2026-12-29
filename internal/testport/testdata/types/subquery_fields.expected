@@ -1,0 +1,51 @@
+-- a field, a star or an element of a scalar subquery
+create type pt as (x int, t text); create type nest as (p pt, a int[]);
+CREATE TYPE
+CREATE TYPE
+create table a(id int, p pt); insert into a values (1, '(1,a)'), (2, '(2,)'), (3, null);
+CREATE TABLE
+INSERT 0 3
+select (select p from a where id = 1).t || 'x', ((select row(p, '{1,2}')::nest from a where id = 1)).p.t, ((select p from a where id = 1)).x + 1;
+ ?column? | t | ?column? 
+----------+---+----------
+ ax       | a |        2
+(1 row)
+
+select (select p from a where id = 1).*, ((select p from a where id = 2)).*;
+ x | t | x | t 
+---+---+---+---
+ 1 | a | 2 | 
+(1 row)
+
+select (((select p from a where id = 1))).x, (select '{1,2}'::int[])[1], ((select '{1,2}'::int[]))[2];
+ x | int4 | int4 
+---+------+------
+ 1 |    1 |    2
+(1 row)
+
+select a.id from a where (select a.p).t = 'a' order by (select a.p).t;
+ id 
+----
+  1
+(1 row)
+
+select (select 1).x;
+ERROR:  column notation .x applied to type integer, which is not a composite type
+LINE 1: select (select 1).x;
+               ^
+select ((select 1)), ((select 1) union (select 2) limit 1), (((select 1))) + 1;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+        1 |        1 |        2
+(1 row)
+
+create view v as select (select a.p).x as x, ((select a.p)).t from a;
+CREATE VIEW
+select * from v order by 1;
+ x | t 
+---+---
+ 1 | a
+ 2 | 
+   | 
+(3 rows)
+

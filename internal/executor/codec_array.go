@@ -62,7 +62,21 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 	if d.Kind == KindBytes {
 		return d.BytesValue(), nil
 	}
-	oid, _, align, varlena, ok := arrayElemTypeInfo(t.Name)
+	name := t.Name
+	if name == "char" && len(t.Args) == 0 {
+		name = array.CharElem
+	}
+	oid, _, align, varlena, ok := arrayElemTypeInfo(name)
+	var user storedType
+	if t.Class != 0 {
+		if ctx == nil {
+			ctx = &Context{}
+		}
+		if user = ctx.storedType(&t); user == nil {
+			return nil, unresolvedType(t.Name)
+		}
+		oid, align, varlena, ok = user.elemOID(), catalog.PhysicalTypeAlignName(catalog.Type{Class: t.Class}), false, true
+	}
 	if !ok {
 		// Unknown element type: fall back to a text-element array so the value
 		// still round-trips (the executor never type-checks element contents).
@@ -132,7 +146,13 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 		if pad := alignPad(len(body), align); pad > 0 {
 			body = append(body, make([]byte, pad)...)
 		}
-		eb, err := encodeArrayElem(t.Name, e, varlena, ctx, pos)
+		var eb []byte
+		var err error
+		if user != nil {
+			eb, err = user.encodeElem(e, pos)
+		} else {
+			eb, err = encodeArrayElem(name, e, varlena, ctx, pos)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -424,6 +444,8 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		default:
 			return []byte{0}, nil
 		}
+	case array.CharElem:
+		return []byte{array.CharIn(e)}, nil
 	case "name":
 		// Sibling of encodeValuePG's scalar "name" arm (and pgarray's decode
 		// arm): NameData, 64 bytes NUL-padded, the input truncated to

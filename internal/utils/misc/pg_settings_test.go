@@ -60,6 +60,9 @@ func TestPGSettingsBootValuesMatchPostgres(t *testing.T) {
 		if strings.HasSuffix(r[0], "_mode") || r[0] == "unix_socket_permissions" {
 			continue // setting is the octal show-hook text
 		}
+		if r[0] == "max_stack_depth" {
+			want = "2048" // set when the postmaster starts
+		}
 		if want != testNull && (r[1] != want || r[13] != want) {
 			t.Errorf("%s: setting %q reset_val %q, PostgreSQL boot %q", r[0], r[1], r[13], want)
 		}

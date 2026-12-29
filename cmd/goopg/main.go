@@ -43,6 +43,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 const usage = `goopg — a Go reimplementation of PostgreSQL.
@@ -217,11 +218,12 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	pwFile := fs.String("pwfile", "", "read password for the new superuser from file")
 	// Locale provider + locale settings (upstream initdb --locale-provider,
 	// --locale, --lc-*, --builtin-locale, --icu-locale, --icu-rules). All are
-	// long-form only, matching upstream (no short forms). goopg runs with a
-	// fixed C/UTF8 locale, so these affect the on-disk pg_database catalog
-	// (datlocprovider/datcollate/datctype/datlocale) and the seeded lc_* GUCs.
+	// long-form only, matching upstream (no short forms). LC_CTYPE
+	// decides about upper, ILIKE and the classes of regular expressions; text
+	// is ordered by its bytes whatever LC_COLLATE says.
 	localeProvider := fs.String("locale-provider", "", "set default locale provider for new databases (libc or builtin)")
 	locale := fs.String("locale", "", "set default locale for new databases")
+	noLocale := fs.Bool("no-locale", false, "equivalent to --locale=C")
 	lcCollate := fs.String("lc-collate", "", "set default locale for string sorting")
 	lcCtype := fs.String("lc-ctype", "", "set default locale for character classification")
 	lcMessages := fs.String("lc-messages", "", "set default locale for message display")
@@ -259,7 +261,21 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	// -k/--data-checksums enables; --no-data-checksums overrides it back off
 	// (and is the current goopg default).
 	useDataChecksums := *dataChecksums && !*noDataChecksums
-	if err := initdb.Init(initdb.Options{DataDir: *dataDir, WALSegSizeMB: *walSegSize, SuperuserName: *username, WALDir: *walDir, NoSync: *noSync, SyncOnly: *syncOnly, SyncMethod: *syncMethod, NoSyncDataFiles: *noSyncDataFiles, TextSearchConfig: *tsConfig, Encoding: *encoding, AllowGroupAccess: *allowGroupAccess, DataChecksums: useDataChecksums, AuthMethodHost: resolvedAuthHost, AuthMethodLocal: resolvedAuthLocal, PwFile: *pwFile, ExtraGUC: extraGUC.settings, LocaleProvider: *localeProvider, Locale: *locale, LCCollate: *lcCollate, LCCtype: *lcCtype, LCMessages: *lcMessages, LCMonetary: *lcMonetary, LCNumeric: *lcNumeric, LCTime: *lcTime, BuiltinLocale: *builtinLocale, ICULocale: *icuLocale, ICURules: *icuRules}); err != nil {
+	if *noLocale {
+		*locale = "C"
+	}
+	opts := initdb.Options{DataDir: *dataDir, WALSegSizeMB: *walSegSize, SuperuserName: *username, WALDir: *walDir, NoSync: *noSync, SyncOnly: *syncOnly, SyncMethod: *syncMethod, NoSyncDataFiles: *noSyncDataFiles, TextSearchConfig: *tsConfig, Encoding: *encoding, AllowGroupAccess: *allowGroupAccess, DataChecksums: useDataChecksums, AuthMethodHost: resolvedAuthHost, AuthMethodLocal: resolvedAuthLocal, PwFile: *pwFile, ExtraGUC: extraGUC.settings, LocaleProvider: *localeProvider, Locale: *locale, LCCollate: *lcCollate, LCCtype: *lcCtype, LCMessages: *lcMessages, LCMonetary: *lcMonetary, LCNumeric: *lcNumeric, LCTime: *lcTime, BuiltinLocale: *builtinLocale, ICULocale: *icuLocale, ICURules: *icuRules}
+	if !*syncOnly {
+		messages, err := opts.SetLocales(os.Getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+		for _, m := range messages {
+			fmt.Fprintln(stdout, m)
+		}
+	}
+	if err := initdb.Init(opts); err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
@@ -550,6 +566,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			cfg.NoTCP = strings.Trim(strings.TrimSpace(v.Display()), "'") == ""
 		}
 	}
+	file.SetFsync(boolGUC(registry, "fsync", true))
 	// CreateDataDirLockFile (PostmasterMain): postmaster.pid is created
 	// before the data directory is touched — before crash or archive
 	// recovery — so a second server on a directory a live one owns stops
@@ -579,9 +596,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				}
 				return 1
 			}
-			// The lock file's on_proc_exit unlink; the server's own teardown
-			// removes it first on a normal run.
-			defer func() { _ = control.RemoveDataDirLockFile(*dataDir) }()
+			// UnlinkLockFiles: the last act of the server, after the
+			// shutdown checkpoint, so no successor starts before.
+			defer func() {
+				_ = control.RemoveDataDirLockFile(*dataDir)
+				logger.Info("database system is shut down")
+			}()
 		}
 	}
 	// PostmasterMain: remove a stale current_logfiles, then SysLogger_Start.
@@ -625,9 +645,6 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		walSenderMemBuf := int64(intGUC(registry, misc.GoopgWalSenderMemoryBuffer, 16<<20))
 		walBuffers := resolveWALBuffers(registry, poolSlots) * xlogBlockSize
 		walSyncMethod := stringGUC(registry, "wal_sync_method", "fdatasync")
-		// fsync=off (test harnesses only) turns every runtime durability
-		// sync into a no-op; write ordering/content are unchanged.
-		fsyncEnabled := boolGUC(registry, "fsync", true)
 		// min_wal_size/max_wal_size are stored in MB (matching upstream);
 		// wal.Config.MinWALSize/MaxWALSize want bytes.
 		walMinSizeBytes := int64(intGUC(registry, "min_wal_size", 80)) * 1024 * 1024
@@ -656,7 +673,22 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// included — subject to archive recovery's checks (M0149-0020).
 		xlog.SetArchiveRecoveryRequested(fileExists(filepath.Join(*dataDir, "standby.signal")) ||
 			fileExists(filepath.Join(*dataDir, "recovery.signal")))
+		// The recovery-target settings are checked when the configuration loads
+		// (their assign hooks; validateRecoveryParameters' timestamptz_in), so a
+		// bad combination stops any server (M0149-0023a).
+		err = checkSingleRecoveryTarget(registry)
+		if err == nil {
+			err = recoveryTargetTimeError(registry)
+		}
+		if err != nil {
+			reportStartupFatal(err, logger, stderr)
+			return 1
+		}
 		rt, err = initdb.Open(initdb.OpenOptions{
+			RecoveryTarget:   recoveryStop(registry),
+			RecoveryTimeline: recoveryTargetTimeline(registry),
+			RestoreCommand:   func() string { return stringGUC(registry, "restore_command", "") },
+			RecoveryContext:  ctx,
 			DataDir:  *dataDir,
 			TimeZone: stringGUC(registry, "TimeZone", ""),
 			// A shutdown request (SIGTERM/SIGINT/SIGQUIT cancel ctx) stops
@@ -667,7 +699,6 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			WALSenderMemoryBuffer: walSenderMemBuf,
 			WALBuffers:            walBuffers,
 			WALSyncMethod:         walSyncMethod,
-			FsyncDisabled:         !fsyncEnabled,
 			WALMinSize:            walMinSizeBytes,
 			WALMaxSize:            walMaxSizeBytes,
 			CommitDelayUs:         int64(intGUC(registry, "commit_delay", 0)),
@@ -687,6 +718,10 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		})
 		if err != nil && errors.Is(err, xlog.ErrRecoveryShutdown) {
 			return endInterruptedCrashRecovery(*dataDir, quit.Requested(), logger, stderr)
+		}
+		if fatal, restore := (*xlog.RecoveryFatalError)(nil), (*xlog.RestoreFatalError)(nil); errors.As(err, &fatal) || errors.As(err, &restore) {
+			reportStartupFatal(err, logger, stderr)
+			return 1
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "goopg start: %v\n", err)
@@ -1011,7 +1046,14 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		// The walwriter and bgwriter re-read their PGC_SIGHUP settings on a
 		// reload (M0122-0008); before this they were boot-time only.
+		lruMult := 2.0
+		if v, ok := registry.Get("bgwriter_lru_multiplier"); ok {
+			if f, err := strconv.ParseFloat(v.Display(), 64); err == nil {
+				lruMult = f
+			}
+		}
 		rt.ApplyWriterSettings(initdb.WriterSettings{
+			BgwriterLRUMult:      lruMult,
 			WalWriterDelay:       time.Duration(intGUC(registry, "wal_writer_delay", 200)) * time.Millisecond,
 			WalWriterFlushAfter:  walWriterFlushAfterBytes(registry),
 			CommitDelayUs:        int64(intGUC(registry, "commit_delay", 0)),
@@ -1026,6 +1068,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	cfg.ApplyCheckpointGUCs = func() {
 		applyCheckpointGUCs()
 		applyLogMinMessages(cfg.Registry)
+		file.SetFsync(boolGUC(cfg.Registry, "fsync", true))
 		// pgarch's SIGHUP sets its latch: a reload (a fixed archive_command)
 		// retries the ready files at once, not at the next minute's wakeup.
 		walArchiver.Wakeup()
@@ -1168,40 +1211,23 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
 		return 1
 	}
-	// The recovery-target settings are checked when the configuration loads
-	// (their assign hooks; validateRecoveryParameters' timestamptz_in), so a
-	// bad combination stops any server — a standby as much as archive
-	// recovery (M0149-0023a).
-	targetErr := checkSingleRecoveryTarget(registry)
-	if targetErr == nil {
-		targetErr = recoveryTargetTimeError(registry)
-	}
-	if targetErr != nil {
-		if rt != nil && rt.Recovery && !rt.Standby {
-			return endInterruptedArchiveRecovery(rt, targetErr, quit.Requested(), logger, stderr)
-		}
-		reportStartupFatal(targetErr, logger, stderr)
-		return 1
-	}
+	var sc *standbyController
+	wired := make(chan struct{})
 	if rt != nil && rt.Recovery && !rt.Standby {
 		logger.Info("archive recovery starting", "restore_command", stringGUC(registry, "restore_command", ""))
 		// restore_command is PGC_SIGHUP: each fetch first processes a
 		// pending reload (ProcessStartupProcInterrupts), then reads it.
 		// ctx is the shutdown request (SIGTERM/SIGINT): it stops recovery
 		// at the next fetch or segment and cancels a running restore_command.
-		stop := recoveryStop(registry)
-		// Crash replay in initdb.Open has already applied the local WAL; a
-		// stop point inside it cannot be honoured.
-		localEnd := uint64(0)
-		if rt.WAL != nil {
-			localEnd = rt.WAL.WrittenLSN()
-		}
 		recovered, err := xlog.RunArchiveRecoveryWith(ctx, rt.StorageMgr, rt.DataDir, func() string {
 			startupHup.process(registry, cfg.ConfigPath, *dataDir)
 			return stringGUC(registry, "restore_command", "")
-		}, 0, recoveryTargetTimeline(registry), stop, archiveReplayHooks(rt, logger))
-		if err == nil {
-			err = checkRecoveryTargetReached(stop, recovered, localEnd)
+		}, 0, recoveryTargetTimeline(registry), recoveryStop(registry), xlog.ArchiveReplayHooks{
+			LocalEnd: rt.RedoEnd, LocalLastRec: rt.RedoLastRec, Reached: rt.ReachedTarget, Consistent: rt.RedoConsistent,
+			LocalEndTLI: rt.RedoTLI, Timelines: rt.RedoTimelines,
+		}, archiveReplayHooks(rt, logger))
+		if recovered.ReachedTarget {
+			logger.Info(recovered.StopMessage())
 		}
 		if err != nil {
 			return endInterruptedArchiveRecovery(rt, err, quit.Requested(), logger, stderr)
@@ -1211,39 +1237,43 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		if rerr := rt.RefreshCatalogAfterReplay(); rerr != nil {
 			logger.Warn("archive recovery: catalog refresh failed", "err", rerr)
 		}
-		// backup_label has done its job: it is renamed so a later start
-		// recovers from pg_control (StartupXLOG, BACKUP_LABEL_OLD).
-		if _, serr := os.Stat(filepath.Join(rt.DataDir, xlog.BackupLabelFile)); serr == nil {
-			if rerr := os.Rename(filepath.Join(rt.DataDir, xlog.BackupLabelFile), filepath.Join(rt.DataDir, xlog.BackupLabelOld)); rerr != nil {
-				fmt.Fprintf(stderr, "goopg start: FATAL:  could not rename file \"%s\" to \"%s\": %v\n", xlog.BackupLabelFile, xlog.BackupLabelOld, rerr)
+		action := "promote"
+		if recovered.ReachedTarget {
+			action = recoveryTargetAction(registry)
+		}
+		end := archiveRecoveryEnd{
+			Recovery:           recovered,
+			RecoveryEndCommand: func() string { return stringGUC(registry, "recovery_end_command", "") },
+			WalLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
+		}
+		switch action {
+		case "shutdown":
+			return shutdownAtRecoveryTarget(rt, recovered.EndOfLog, recovered.EndTLI, logger, stderr)
+		case "pause":
+			// The server takes connections as a hot standby until recovery is
+			// resumed, which ends it.
+			attachWALArchiver(rt, registry, logger)
+			end.ReportParameters = func() error { return reportParameters(rt, registry, logger) }
+			sc = pauseAtRecoveryTarget(ctx, rt, end, logger, wired)
+		default:
+			// RecoverPreparedTransactions: prepared transactions archive replay
+			// left open survive into the promoted server (M0149-0024).
+			cfg.RecoveredPrepared = append(cfg.RecoveredPrepared, restoreReplayedPrepared(rt, logger, cfg.RecoveredPrepared)...)
+			if err := rt.TxnMgr.EndRecovery(); err != nil {
+				fmt.Fprintf(stderr, "goopg start: promote after recovery: %v\n", err)
 				return 1
 			}
-		}
-		if recovered.ReachedTarget {
-			logger.Info(recovered.StopMessage())
-			// recovery_target_action: shutdown ends here, leaving recovery
-			// unfinished; pause becomes shutdown without hot_standby.
-			if action := recoveryTargetAction(registry); action != "promote" {
-				return shutdownAtRecoveryTarget(rt, action, logger, stderr)
+			logger.Info("archive recovery complete; promoting to primary")
+			// The promotion's history file and the new timeline's segments are
+			// archived (M0149-0027).
+			attachWALArchiver(rt, registry, logger)
+			// Promote: bump TLI, write history, update pg_control,
+			// and remove recovery.signal. Mirrors finalizePromotion
+			// in standby.go but without the standby controller.
+			if err := promoteAfterRecovery(rt, end, logger); err != nil {
+				fmt.Fprintf(stderr, "goopg start: promote after recovery: %v\n", err)
+				return 1
 			}
-		}
-		// RecoverPreparedTransactions: prepared transactions archive replay
-		// left open survive into the promoted server (M0149-0024).
-		cfg.RecoveredPrepared = append(cfg.RecoveredPrepared, restoreReplayedPrepared(rt, logger, cfg.RecoveredPrepared)...)
-		logger.Info("archive recovery complete; promoting to primary")
-		// The promotion's history file and the new timeline's segments are
-		// archived (M0149-0027).
-		attachWALArchiver(rt, registry, logger)
-		// Promote: bump TLI, write history, update pg_control,
-		// and remove recovery.signal. Mirrors finalizePromotion
-		// in standby.go but without the standby controller.
-		if err := promoteAfterRecovery(rt, archiveRecoveryEnd{
-			Recovery:           recovered,
-			RecoveryEndCommand: stringGUC(registry, "recovery_end_command", ""),
-			WalLevel:           walLevelEnum(stringGUC(registry, "wal_level", "replica")),
-		}, logger); err != nil {
-			fmt.Fprintf(stderr, "goopg start: promote after recovery: %v\n", err)
-			return 1
 		}
 	}
 	// XLogReportParameters (end of StartupXLOG): a primary whose settings
@@ -1287,9 +1317,14 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	var sc *standbyController
-	if rt != nil && rt.Standby {
-		sc = startStandby(ctx, rt, registry, logger)
+	if rt != nil && rt.Standby && sc == nil {
+		if rt.ReachedTarget != nil && recoveryTargetAction(registry) == "shutdown" {
+			logger.Info(rt.ReachedTarget.Result().StopMessage())
+			return shutdownAtRecoveryTarget(rt, rt.RedoEnd, rt.RedoTLI, logger, stderr)
+		}
+		sc = startWiredStandby(ctx, rt, registry, logger, wired)
+	}
+	if sc != nil {
 		cfg.Promote = boundPromoteToServer(sc)
 		cfg.IsStandby = func() bool { return sc.rt.Standby }
 		cfg.HotStandbyConsistent = sc.Consistent
@@ -1327,6 +1362,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// A primary writes its shutdown checkpoint before its walsenders
 		// finish, so standbys receive it (M0149-0015). A standby keeps the
 		// restartpoint in Close, after its replay has stopped.
+		cfg.BeforeShutdownCheckpoint = rt.WriteSequenceCounters
 		cfg.ShutdownCheckpoint = func() {
 			if !rt.Standby {
 				rt.WriteSequenceCounters() // before the last segment is rotated
@@ -1359,6 +1395,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		sc.onBufferPinConflict.Store(&resolvePin)
 		resolveTblspc := srv.ResolveRecoveryConflictWithTablespace
 		sc.onTablespaceConflict.Store(&resolveTblspc)
+		close(wired)
 	}
 	quit.setServer(srv)
 	if quit.Requested() {
@@ -1414,6 +1451,10 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// snapshot's Xmax equals the committed XID, making every replayed
 	// tuple invisible ("xid >= Xmax → future").
 	txnMgr := rt.TxnMgr
+	if rt.DataDir != "" {
+		sr.SetMinRecoveryPointDir(rt.DataDir)
+	}
+	sr.SetXidReplayHook(func(xid storage.TransactionID) { txnMgr.SetNextXID(xid + 1) })
 	sr.SetXactReplayHook(func(xid storage.TransactionID, committed bool) {
 		if committed {
 			txnMgr.ReplayXactCommit(xid)
@@ -1449,6 +1490,9 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// M0149-0032c: a replayed commit/abort's dropped-stats items drop the
 	// standby's stats entries (pgstat_execute_transactional_drops).
 	sr.SetStatsDropReplayHook(executor.ExecuteTransactionalStatsDrops)
+	if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
+		sr.SetNextOIDReplayHook(func(next uint32) { im.AdvanceNextOIDPast(next - 1) })
+	}
 	// M0149-0032c: a replayed DROP discards the relation's buffers before
 	// its files go (DropRelationFiles → DropRelationsAllBuffers).
 	if rt.Pool != nil {
@@ -1466,6 +1510,10 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	}
 	go func() {
 		defer close(done)
+		if rt.ReachedTarget != nil {
+			sr.HoldAtTarget(ctx, *rt.ReachedTarget)
+			return
+		}
 		iter, err := xlog.NewRecordIterator(rt.WAL, walDir, 0, iterStartLSN)
 		if err != nil {
 			logger.Error("standby replay: iterator init failed", "err", err)
@@ -1725,9 +1773,8 @@ func intGUC(registry *misc.Registry, name string, fallback int) int {
 	return n
 }
 
-// poolSlotsFromGUC reads the shared_buffers GUC (canonical KB) and
-// converts it to a buffer-pool slot count. shared_buffers/8 because
-// each slot is BlockSize=8 KB. Returns 0 (which Open treats as "use
+// poolSlotsFromGUC reads the shared_buffers GUC, whose unit is a block: a slot
+// of the buffer pool. Returns 0 (which Open treats as "use
 // default") if the GUC isn't present, isn't parseable, or yields a
 // non-positive count — the registry guarantees a value at boot, so
 // the fallback is purely defensive.
@@ -1739,15 +1786,49 @@ func poolSlotsFromGUC(registry *misc.Registry) int {
 	if !ok {
 		return 0
 	}
-	kb, err := strconv.Atoi(v.Display())
-	if err != nil || kb <= 0 {
-		return 0
-	}
-	slots := kb / 8
-	if slots <= 0 {
+	slots, err := strconv.Atoi(v.Display())
+	if err != nil || slots <= 0 {
 		return 0
 	}
 	return slots
+}
+
+// stopTimeout is pg_ctl's DEFAULT_WAIT. One fsync of the shutdown checkpoint
+// can take tens of seconds on a busy disk.
+const stopTimeout = 60
+
+// requestStop asks the server of pf to shut down. smart/fast both run a
+// graceful shutdown (final checkpoint → pg_control State = DB_SHUTDOWNED);
+// immediate skips the shutdown checkpoint, so the cluster is left at
+// DB_IN_PRODUCTION and recovers on the next start, as after PostgreSQL's
+// SIGQUIT (M0110-0004 / RW-002 b). Without a control socket — the server is in
+// its startup phase, or already past the socket's end in its shutdown — the
+// request is pg_ctl's signal: SIGTERM, SIGINT or SIGQUIT.
+func requestStop(pf control.PIDFile, mode string) error {
+	cmd, sig := "STOP", syscall.SIGINT
+	switch {
+	case strings.EqualFold(mode, "smart"):
+		sig = syscall.SIGTERM
+	case strings.EqualFold(mode, "immediate"):
+		cmd, sig = "STOPIMMEDIATE", syscall.SIGQUIT
+	}
+	if pf.SocketPath != "" {
+		reply, err := control.Send(pf.SocketPath, cmd, stopTimeout*time.Second)
+		if err == nil && reply != "OK" {
+			return fmt.Errorf("unexpected reply %q", reply)
+		}
+		if err == nil {
+			return nil
+		}
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" || !control.ProcessAlive(pf.PID) {
+			return err
+		}
+	}
+	if err := syscall.Kill(pf.PID, sig); err != nil {
+		return fmt.Errorf("could not send stop signal (PID: %d): %w", pf.PID, err)
+	}
+	return nil
 }
 
 func runStop(args []string, stdout, stderr io.Writer) int {
@@ -1755,7 +1836,7 @@ func runStop(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dataDir := fs.String("D", "", "data directory of the server to stop (required)")
 	mode := fs.String("mode", "fast", "shutdown mode: smart|fast (graceful, DB_SHUTDOWNED) | immediate (no checkpoint, DB_IN_PRODUCTION)")
-	timeoutSec := fs.Int("t", 30, "seconds to wait for shutdown to complete")
+	timeoutSec := fs.Int("t", stopTimeout, "seconds to wait for shutdown to complete")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1772,42 +1853,9 @@ func runStop(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "goopg stop: %v\n", err)
 		return 1
 	}
-	// smart/fast both run a graceful shutdown (final checkpoint →
-	// pg_control State = DB_SHUTDOWNED). immediate skips the shutdown
-	// checkpoint so the cluster is left at DB_IN_PRODUCTION (recovered via
-	// WAL replay on the next start), mirroring upstream's immediate
-	// (SIGQUIT) shutdown — see runStart's cfg.OnStopImmediate wiring and
-	// the control-plane STOPIMMEDIATE handler. (M0110-0004 / RW-002 b.)
-	stopCmd := "STOP"
-	if strings.EqualFold(*mode, "immediate") {
-		stopCmd = "STOPIMMEDIATE"
-	}
-	if pf.SocketPath == "" {
-		// The server is still in its startup phase (crash or archive
-		// recovery): the lock file exists but the control socket is not
-		// bound yet. Signal it, as pg_ctl stop always does — SIGTERM for
-		// smart, SIGINT for fast, SIGQUIT for immediate.
-		sig := syscall.SIGINT
-		switch {
-		case strings.EqualFold(*mode, "smart"):
-			sig = syscall.SIGTERM
-		case stopCmd == "STOPIMMEDIATE":
-			sig = syscall.SIGQUIT
-		}
-		if err := syscall.Kill(pf.PID, sig); err != nil {
-			fmt.Fprintf(stderr, "goopg stop: could not send stop signal (PID: %d): %v\n", pf.PID, err)
-			return 1
-		}
-	} else {
-		reply, err := control.Send(pf.SocketPath, stopCmd, time.Duration(*timeoutSec)*time.Second)
-		if err != nil {
-			fmt.Fprintf(stderr, "goopg stop: %v\n", err)
-			return 1
-		}
-		if reply != "OK" {
-			fmt.Fprintf(stderr, "goopg stop: unexpected reply %q\n", reply)
-			return 1
-		}
+	if err := requestStop(pf, *mode); err != nil {
+		fmt.Fprintf(stderr, "goopg stop: %v\n", err)
+		return 1
 	}
 	// Wait for the process to actually exit so a follow-up
 	// `goopg start` doesn't race with the previous incarnation.
@@ -1845,7 +1893,7 @@ func runRestartWithStarter(args []string, stdout, stderr io.Writer, start func([
 	addr := fs.String("listen", "", "TCP listen address (host:port); default: the stopped instance's own address, else 127.0.0.1:5432")
 	hbaPath := fs.String("hba", "", "path to pg_hba.conf (default: <datadir>/pg_hba.conf, then built-in loopback-trust policy)")
 	mode := fs.String("mode", "fast", "shutdown mode for the running instance, if any: smart|fast (graceful) | immediate")
-	timeoutSec := fs.Int("t", 30, "seconds to wait for the running instance to stop")
+	timeoutSec := fs.Int("t", stopTimeout, "seconds to wait for the running instance to stop")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1857,17 +1905,8 @@ func runRestartWithStarter(args []string, stdout, stderr io.Writer, start func([
 	pf, err := control.ParsePIDFile(*dataDir)
 	switch {
 	case err == nil && control.ProcessAlive(pf.PID):
-		stopCmd := "STOP"
-		if strings.EqualFold(*mode, "immediate") {
-			stopCmd = "STOPIMMEDIATE"
-		}
-		reply, sendErr := control.Send(pf.SocketPath, stopCmd, time.Duration(*timeoutSec)*time.Second)
-		if sendErr != nil {
-			fmt.Fprintf(stderr, "goopg restart: stop failed: %v\n", sendErr)
-			return 1
-		}
-		if reply != "OK" {
-			fmt.Fprintf(stderr, "goopg restart: stop failed: unexpected reply %q\n", reply)
+		if err := requestStop(pf, *mode); err != nil {
+			fmt.Fprintf(stderr, "goopg restart: stop failed: %v\n", err)
 			return 1
 		}
 		deadline := time.Now().Add(time.Duration(*timeoutSec) * time.Second)
@@ -2198,6 +2237,7 @@ func archiveReplayHooks(rt *initdb.Runtime, logger *slog.Logger) xlog.ArchiveRep
 		return h
 	}
 	txnMgr := rt.TxnMgr
+	h.Xid = func(xid storage.TransactionID) { txnMgr.SetNextXID(xid + 1) }
 	h.Prepare = func(endLSN uint64, state []byte) {
 		st, err := xlog.ParseTwoPhaseState(state)
 		if err != nil {
@@ -2242,6 +2282,15 @@ func reportStartupFatal(err error, logger *slog.Logger, stderr io.Writer) {
 	var fatal *xlog.RestoreFatalError
 	if errors.As(err, &fatal) {
 		msg, detail = fatal.Msg, fatal.Detail
+	}
+	var recovery *xlog.RecoveryFatalError
+	if errors.As(err, &recovery) {
+		msg, detail = recovery.Msg, recovery.Detail
+		if recovery.Hint != "" {
+			logger.Log(context.Background(), xlog.LogLevelFatal, msg, "hint", recovery.Hint)
+			fmt.Fprintf(stderr, "goopg start: FATAL:  %s\nHINT:  %s\n", msg, recovery.Hint)
+			return
+		}
 	}
 	if detail != "" {
 		logger.Log(context.Background(), xlog.LogLevelFatal, msg, "detail", detail)

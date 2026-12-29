@@ -118,6 +118,15 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		n.Above = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, c.Restrict, nil)
 	}
 	AddColumns(fp.LocalQuals, n.Needed)
+	n.InRow = nil
+	for _, r := range c.RowValues() {
+		if n.InRow == nil {
+			n.InRow = make([]bool, len(n.Needed))
+		}
+		for _, i := range r.Columns {
+			n.InRow[i] = true
+		}
+	}
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
@@ -150,13 +159,43 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	return &n, local, nil
 }
 
-// noteFdwError keeps the first error of a wrapper for the end of planning: the
-// callers of the join search take an error for "plan this another way".
+// noteFdwError ends planning with an error of a wrapper, as ereport does in upstream. The
+// callers of the join search take an error for "plan this another way", which would ask
+// the server again, in a transaction that has failed.
 func noteFdwError(cat catalog.Catalog, err error) error {
-	if st := planStateOf(cat); st != nil && err != nil && st.fdwErr == nil {
+	if err == nil {
+		return nil
+	}
+	st := planStateOf(cat)
+	if st != nil && st.hashedExists && st.fdwErr == error(errFullJoinConditions) {
+		st.fdwErr = nil
+	}
+	keepPlanError(cat, err)
+	if st != nil && st.catching {
+		panic(wrapperFailed{st.fdwErr})
+	}
+	if st == nil {
+		return err
+	}
+	return st.fdwErr // another way can fail only because of the first one
+}
+
+// keepPlanError keeps an error for the end of planning, if it is the first one.
+func keepPlanError(cat catalog.Catalog, err error) {
+	if st := planStateOf(cat); st != nil && st.fdwErr == nil {
 		st.fdwErr = err
 	}
-	return err
+}
+
+// wrapperFailed is the panic of noteFdwError.
+type wrapperFailed struct{ err error }
+
+// raiseAgain is for a recover that takes a panic for a plan that cannot be built.
+func raiseAgain(r any) {
+	switch r.(type) {
+	case wrapperFailed, interrupted:
+		panic(r)
+	}
 }
 
 // joinedColumns are those of the n columns from offset that conditions on several
@@ -191,28 +230,34 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return false, nil
 	}
+	var at []int
+	var keys []any
 	for i := range s.relInfos {
 		rel := s.findRel(RelSet(1) << uint(i))
 		if rel == nil || rel.foreign != nil {
 			continue
 		}
-		scan, quals := foreignLeafOf(rel.baseLeaf)
-		if scan == nil {
-			continue
+		if scan, _ := foreignLeafOf(rel.baseLeaf); scan != nil {
+			at, keys, found = append(at, i), append(keys, waitsFor(scan)), true
 		}
-		found = true
+	}
+	err := planStateOf(cat).overlappedErr(keys, func(j int) error {
+		i := at[j]
+		rel := s.findRel(RelSet(1) << uint(i))
+		scan, quals := foreignLeafOf(rel.baseLeaf)
 		c := newFdwRelContext(cat, rel, scan, quals)
 		c.search, c.Offset = s, rel.baseOffset
 		c.joined = joinedColumns(s.conjuncts, c.Offset, len(c.Needed))
 		c.setNeeded(quals)
 		if err := c.setForeignSize(); err != nil {
-			return false, noteFdwError(cat, err)
+			return noteFdwError(cat, err)
 		}
 		rel.foreign = c
 		s.relInfos[i].baseRows = int64(c.Tuples)
 		s.relInfos[i].filteredRows = int64(rel.Rows)
-	}
-	return found, nil
+		return nil
+	})
+	return found && err == nil, err
 }
 
 // queryPathkeysIn is query_pathkeys in the columns of rel: a key of another relation
@@ -278,15 +323,45 @@ func (s *searchCtx) nulledAbove(keys, rels RelSet) bool {
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
+	var rels []*RelOptInfo
+	var keys []any
 	for i := range s.relInfos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
-			rel.foreign.QueryPathkeys = s.queryPathkeysIn(rel)
-			if err := rel.foreign.setForeignPathlist(); err != nil {
-				return noteFdwError(cat, err)
-			}
+			rels, keys = append(rels, rel), append(keys, rel.foreign.waitsFor())
 		}
 	}
-	return nil
+	if s.deriveTogether(rels, keys) {
+		clear(keys)
+	}
+	return planStateOf(cat).overlappedErr(keys, func(i int) error {
+		rels[i].foreign.QueryPathkeys = s.queryPathkeysIn(rels[i])
+		return noteFdwError(cat, rels[i].foreign.setForeignPathlist())
+	})
+}
+
+// deriveTogether reports that an equality of a class compares two of rels which
+// wait for different servers: the first of them to ask for its clauses decides how
+// the statements for both have it (derive).
+func (s *searchCtx) deriveTogether(rels []*RelOptInfo, keys []any) bool {
+	if s.clauses == nil {
+		return false
+	}
+	return slices.ContainsFunc(s.clauses.all, func(ri *restrictInfo) bool {
+		if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
+			return false
+		}
+		first := -1
+		for i, rel := range rels {
+			if !relsOverlap(ri.relids, rel.Relids) {
+				continue
+			}
+			if first >= 0 && keys[i] != keys[first] {
+				return true
+			}
+			first = i
+		}
+		return false
+	})
 }
 
 // createForeignScanPlan builds the scan of a PathForeign. A failing wrapper
@@ -319,14 +394,21 @@ func createForeignScanPlan(p *Path) Node {
 func planForeignLeaves(root Node, cat catalog.Catalog) error {
 	st := planStateOf(cat)
 	above := conditionsAboveLeaves(root)
+	var leaves []Node
+	var keys []any
+	seen := map[*ForeignScan]bool{}
 	forEachPlanNodeDeep(root, func(n Node) {
-		if st.fdwErr != nil {
-			return
+		if scan, _ := foreignLeafOf(n); scan != nil && !seen[scan] {
+			seen[scan] = true
+			leaves, keys = append(leaves, n), append(keys, waitsFor(scan))
 		}
+	})
+	if st.fdwErr != nil {
+		return st.fdwErr
+	}
+	err := st.overlappedErr(keys, func(i int) error {
+		n := leaves[i]
 		scan, quals := foreignLeafOf(n)
-		if scan == nil {
-			return
-		}
 		rel := newRelOptInfo(1, float64(scan.EstRelRows), tupleWidth(scan.schema))
 		rel.NCols = len(scan.schema)
 		rel.baseLeaf = n
@@ -349,8 +431,7 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 			return planned, local, err
 		}()
 		if err != nil {
-			_ = noteFdwError(cat, err)
-			return
+			return noteFdwError(cat, err)
 		}
 		*scan = *planned
 		if f, ok := n.(*Filter); ok {
@@ -361,8 +442,9 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 			}
 			stampPlanCost(f, rel.CheapestTotal)
 		}
+		return nil
 	})
-	if st.fdwErr != nil {
+	if err != nil || st.fdwErr != nil {
 		return st.fdwErr
 	}
 	return planForeignTargets(root, cat)
@@ -777,11 +859,13 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	}
 	restricts, number := make(map[int]int, len(quals)), make(map[int]int, len(quals))
 	sublinks := make(map[int]bool)
+	checked := make(map[foreignRefPos]bool)
 	for _, q := range slices.Concat(quals, n.impliedIn(scan)) {
 		refs := 0
 		WalkExprHostScope(q, func(e Expr) {
-			if _, ok := e.(*ColumnRef); ok {
+			if cr, ok := e.(*ColumnRef); ok {
 				refs++
+				checked[foreignRefPos{cr.Name, cr.pos}] = true
 			} else if _, ok := e.(*OuterColumnRef); ok {
 				refs++
 			}
@@ -790,6 +874,25 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		sublinks[q.Pos()] = exprHasSublinkPlan(q)
 		restricts[q.Pos()] = refs
 		number[q.Pos()]++
+	}
+	// The planner also changes conditions: it takes a common part out of an OR,
+	// makes an ANY of it, or compares rows column by column. Such a condition is
+	// checked here if it is on this relation alone and a part of it is.
+	restricted := func(c *foreignConjunct) bool {
+		if c.ambiguous || c.sublink || len(c.refs.whole) > 0 || !slices.ContainsFunc(c.refs.at, func(r foreignRefPos) bool { return r.pos > 0 && checked[r] }) {
+			return false
+		}
+		for name, quals := range c.refs.cols {
+			if !schemaHasColumn(scan.schema, name) {
+				return false
+			}
+			for q := range quals {
+				if !mine(q) {
+					return false
+				}
+			}
+		}
+		return true
 	}
 	for i := range scan.schema {
 		out[i] = reads(&n.refs, i)
@@ -800,6 +903,9 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 			}
 			refs, isRestriction := restricts[c.pos]
 			if !c.opaque && isRestriction && number[c.pos] > c.twins && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
+				continue
+			}
+			if restricted(c) {
 				continue
 			}
 			out[i] = reads(&c.refs, i)

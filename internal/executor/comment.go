@@ -126,6 +126,7 @@ func (o *ddlOp) deleteCommentsOfDropped() error {
 			if err != nil {
 				return err
 			}
+			d.im = d.im.ToRead()
 			exists = &commentTargets{d: d, pubSub: o.ctx.PubSub}
 		}
 		if exists.has(r) {
@@ -163,7 +164,7 @@ func (c *commentTargets) has(r catalog.CommentRow) bool {
 		}
 		return c.subs[catalog.ObjectAddress{Class: r.ClassOID, OID: r.ObjOID}]
 	case pgStatisticExtClassOID:
-		_, ok := im.StatisticsByOID(r.ObjOID)
+		_, ok := im.StatisticsByOID(r.ObjOID, db)
 		return ok
 	case 3456: // pg_collation
 		return slices.ContainsFunc(im.ListUserCollationsForDBOid(db), func(u *catalog.UserCollation) bool { return u.OID == r.ObjOID })

@@ -59,7 +59,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -76,7 +76,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess), syncRep: s.ddlSyncRep(ctx, sess, connTx, w)}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
@@ -241,8 +241,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 			bs.SetOnCommitActions(connTx.OnCommitActions)
 		}
-		ectx.PendingEnumValues = connTx.PendingEnumValues
-		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
+		ectx.UncommittedEnums = connTx.UncommittedEnums
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
@@ -257,13 +256,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
 	}
-	ectx.StatsTarget = sessionStatsTarget(sess)
-	ectx.WorkMem = sessionWorkMem(sess)
-	ectx.MaxParallelWorkersPerGather = sessionMaxParallelWorkersPerGather(sess)
-	ectx.MaxParallelWorkers = sessionMaxParallelWorkers(sess)
-	ectx.MinParallelTableScanBlocks = sessionMinParallelTableScanSize(sess)
-	ectx.ParallelLeaderParticipation = sessionParallelLeaderParticipation(sess)
-	ectx.DebugParallelQuery = sessionDebugParallelQuery(sess)
+	ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
 		ectx.GetSetting = func(name string) (string, bool) {
@@ -401,14 +394,15 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.notify != nil {
 		ectx.NotifyQueueUsage = s.notify.QueueUsage
 	}
+	if s.notify != nil && connTx != nil {
+		ectx.ListeningChannels = func() []string { return s.notify.Channels(connTx.NotifySession) }
+	}
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
 		ectx.XactCallbacks = connTx.XactCallbacks
 		ectx.SessionModules = connTx.Modules
 	}
-	ectx.SyncRep = s.cfg.SyncRep
-	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
-	ectx.AsyncCommit = sessionAsyncCommit(sess)
+	s.wireSyncRep(ectx, sess, w)
 	if s.applyLauncher != nil {
 		ectx.OnSubscriptionChange = s.applyLauncher.Wake
 		if s.replHandler != nil && connTx != nil {
@@ -644,7 +638,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							}
 							prepStmts.SetResultSchema(ps.Name, resultNames, resultTypes)
 						}
-					} else if code, msg := planErrorFields(planErr); (analysisErrorCode(string(code)) || optimizer.IsSetPlacementError(planErr)) && analyzableStmt(ps.Query) != nil {
+					} else if code, msg := planErrorFields(planErr); (analysisErrorCode(string(code)) || optimizer.IsAnalysisError(planErr)) && analyzableStmt(ps.Query) != nil {
 						prepStmts.Delete(ps.Name)
 						return s.writeQueryError(w, code, msg, planErrorHintFields(planErr)...)
 					}
@@ -795,7 +789,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if connTx != nil {
 				var err error
 				if tag, err = closeCursor(connTx, cs.Name); err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 				}
 			}
 			if err := w.WriteCommandComplete(tag); err != nil {
@@ -869,10 +863,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.CmdID = ectx.GetCurrentCommandId(true)
 		ectx.CloseSubPlans()
 		ectx.CTERowCache = nil
-		ectx.DeadlockVictim = false
 
 		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009
-		if _, ok := stmt.(*parser.CommitStmt); ok {
+		switch stmt.(type) {
+		case *parser.CommitStmt, *parser.PrepareTransactionStmt:
 			stmtCtx = commitCtx
 		}
 		ectx.Ctx = stmtCtx
@@ -955,7 +949,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				return s.writePlanError(w, perr)
 			}
 		}
-		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &own.open, precached)
+		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, own, precached)
 		stmtCancel()
 		ectx.Ctx = commitCtx
 		ectx.Params = restoreParams
@@ -967,14 +961,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// Do NOT send another ReadyForQuery — that would produce a double
 				// RFQ that causes psql to print "message type 0x5a arrived from
 				// server while idle". Just return nil so the connection stays alive.
-				// Writing the error has aborted the transaction. A deadlock
-				// victim releases its XID at the abort, not at the eventual
-				// explicit ROLLBACK, so a peer blocked on its catalog tuple
-				// xmax unblocks immediately. M0118-0009 (design 0118-0115,
-				// intra-grant-inplace perm 8).
-				if ectx.DeadlockVictim && connTx != nil && connTx.InExplicit() {
-					connTx.AbortInPlaceOnFail(ectx.TxnMgr)
-				}
+				// Writing the error has aborted the transaction.
 				return nil
 			}
 			return err
@@ -1011,6 +998,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.Session = next
 			ectx.UseCommandIDs(next)
 			ectx.Now = ectx.StatementNow
+			ectx.UncommittedEnums = nil
+			sess.BeginImplicitTransaction(true)
 			if err := own.beginNext(ectx, sessionDefaultIsolation(sess)); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
@@ -1029,7 +1018,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// COMMIT/ROLLBACK) — but ONLY while an explicit transaction is open.
 		// Since TracksDDLUndo() now also lets a message-scoped autocommit
 		// throwaway session (NewAutocommitUndoSession) populate
-		// ectx.PendingCreatedEnums/etc., writing those back unconditionally
+		// ectx.UncommittedEnums/etc., writing those back unconditionally
 		// would leak them into connTx past the end of THIS Query message —
 		// the next, wholly unrelated autocommit message would then inherit a
 		// stale "pending" entry for an already-committed type and could have
@@ -1041,19 +1030,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// (autocommit-then-BEGIN, same message) combination is a separate,
 		// still-open follow-up (see the design doc).
 		if connTx != nil && connTx.InExplicit() {
-			connTx.PendingEnumValues = ectx.PendingEnumValues
-			connTx.PendingCreatedEnums = ectx.PendingCreatedEnums
+			connTx.UncommittedEnums = ectx.UncommittedEnums
 		}
-	}
-	// Update pg_stat_activity after successful execution: upstream parks as
-	// STATE_IDLE when no transaction block is open and
-	// STATE_IDLEINTRANSACTION otherwise (postgres.c main loop).
-	if reg := s.cfg.Activity; reg != nil && connTx != nil {
-		state := "idle"
-		if connTx.InExplicit() {
-			state = "idle in transaction"
-		}
-		reg.UpdateState(connTx.ProcNum, state, "")
 	}
 	if own.open {
 		if err := own.commit(); err != nil {
@@ -1667,8 +1645,14 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 			ps.MinParallelTableScanSize = n
 		}
 	}
+	if eff, ok := get("min_parallel_index_scan_size"); ok {
+		if n, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && n >= 0 {
+			ps.MinParallelIndexScanSize = n
+		}
+	}
 	readBool("parallel_leader_participation", &ps.ParallelLeaderParticipation)
 	readBool("enable_gathermerge", &ps.EnableGatherMerge)
+	readBool("enable_parallel_append", &ps.EnableParallelAppend)
 
 	// M0145-0029 follow-up: the scan and sort toggles B-17a/B-17d count as
 	// Path.DisabledNodes (costsize.c:295, 560, 1023; enable_sort in
@@ -1710,6 +1694,8 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 		}
 	}
 	readIntMin("geqo_effort", &ps.GeqoEffort, 1)
+	readIntMin("from_collapse_limit", &ps.FromCollapseLimit, 1)
+	readIntMin("join_collapse_limit", &ps.JoinCollapseLimit, 1)
 	readIntMin("geqo_pool_size", &ps.GeqoPoolSize, 0)
 	readIntMin("geqo_generations", &ps.GeqoGenerations, 0)
 	readFloat("geqo_selection_bias", &ps.GeqoSelectionBias)
@@ -1730,21 +1716,14 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 		}
 	}
 
-	// effective_cache_size: KB -> BLOCKS.
+	// effective_cache_size is in blocks, like the planner's.
 	if eff, ok := get("effective_cache_size"); ok {
-		if kb, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && kb > 0 {
-			ps.EffectiveCacheSize = float64(kb) * 1024 / blockSizeBytesForPlanner
+		if n, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64); err == nil && n > 0 {
+			ps.EffectiveCacheSize = float64(n)
 		}
 	}
 	return ps
 }
-
-// blockSizeBytesForPlanner mirrors optimizer's blockSizeBytes (relsize.go). It
-// is restated here rather than exported because the optimizer's copy is the
-// authority and a second EXPORTED constant would invite the two to drift; the
-// unit test asserts the conversion against the planner's own default instead of
-// against this number.
-const blockSizeBytesForPlanner = 8192
 
 // sessionPlannerFingerprint returns the plan-cache fingerprint for sess: its
 // full PlannerSettings value plus its four scan-method toggles.
@@ -1827,6 +1806,8 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableGroupByReordering),
 		bit(ps.Geqo),
 		strconv.Itoa(ps.GeqoThreshold),
+		strconv.Itoa(ps.FromCollapseLimit),
+		strconv.Itoa(ps.JoinCollapseLimit),
 		strconv.Itoa(ps.GeqoEffort),
 		strconv.Itoa(ps.GeqoPoolSize),
 		strconv.Itoa(ps.GeqoGenerations),
@@ -1851,6 +1832,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		strconv.FormatInt(ps.MinParallelIndexScanSize, 10),
 		bit(ps.ParallelLeaderParticipation),
 		bit(ps.EnableGatherMerge),
+		bit(ps.EnableParallelAppend),
 		ps.TimeZone,
 		ps.DateStyle,
 		ps.TimezoneAbbreviations,
@@ -1955,7 +1937,11 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	if sess == nil {
 		return base
 	}
-	wrapped := catalog.WithSearchPath(catalogOf(base, sess), func() []string {
+	base = catalogOf(base, sess)
+	if im, ok := base.(*catalog.InMemory); ok {
+		base = im.InDatabase(dbOid)
+	}
+	wrapped := catalog.WithSearchPath(base, func() []string {
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
@@ -2043,6 +2029,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	getSetting := ctx.GetSetting // capture
 	if id, ok := ctx.AdvisorySessionIdentity.(interface{ UniqueID() uint64 }); ok {
 		base = catalogOf(base, id)
+	}
+	if im, ok := base.(*catalog.InMemory); ok {
+		base = im.InDatabase(ctx.CurrentDatabaseOid)
 	}
 	wrapped := catalog.WithSearchPath(base, func() []string {
 		sp, ok := getSetting("search_path")
@@ -2753,7 +2742,11 @@ func formatTypeName(t catalog.Type) string {
 		return c.FormatTypeBE(oid)
 	}
 	name, isArray := strings.CutSuffix(t.Name, "[]")
-	if name = sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
+	schema := ""
+	if s, n, ok := strings.Cut(name, "."); ok && sqlkeywords.IsBuiltinTypeName(n) {
+		schema, name = sqlkeywords.QuoteIdentifier(s)+".", n
+	}
+	if name = schema + sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
 		return name + "[]"
 	}
 	return name
@@ -2934,6 +2927,9 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	if dr, ok := cat.(databaseOidResolver); ok {
 		if oid, ok := dr.ResolveDatabaseOid(dbName); ok {
 			ectx.CurrentDatabaseOid = oid
+			if im, ok := ectx.Catalog.(*catalog.InMemory); ok {
+				ectx.Catalog = im.InDatabase(oid)
+			}
 		}
 	}
 	ectx.DatabaseRows = func(table string) ([][]string, bool) {
@@ -2949,11 +2945,6 @@ func databaseRows(cat catalog.Catalog, pubSub *catalog.PubSub, dbName string, db
 			return nil, false
 		}
 		return publicationRowsForDBOid(pubSub, dbOid), true
-	case "pg_subscription":
-		if pubSub == nil {
-			return nil, false
-		}
-		return subscriptionRowsForDBOid(pubSub, dbOid), true
 	}
 	im, ok := cat.(*catalog.InMemory)
 	if !ok {
@@ -2991,6 +2982,8 @@ func databaseRows(cat catalog.Catalog, pubSub *catalog.PubSub, dbName string, db
 		return im.PGSequenceRowsForDBOid(dbOid), true
 	case "pg_foreign_server":
 		return im.PGForeignServerRowsForDBOid(dbOid), true
+	case "pg_statistic_ext":
+		return im.PGStatisticExtRowsForDBOid(dbOid), true
 	case "pg_collation":
 		return im.PGCollationRowsForDBOid(dbOid), true
 	case "pg_conversion":
@@ -3032,43 +3025,6 @@ func publicationRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 	return out
 }
 
-// subscriptionRowsForDBOid builds the pg_subscription VirtualRows for dbOid
-// from the PubSub registry, matching the publicationRowsForDBOid convention.
-// M0119-0004 (DU-002 per-DB subscription scoping).
-func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
-	subs := ps.SubscriptionsForDBOid(dbOid)
-	if len(subs) == 0 {
-		return nil
-	}
-	out := make([][]string, 0, len(subs))
-	for _, sub := range subs {
-		ro := boolToText(sub.RunAsOwner)
-		out = append(out, []string{
-			fmt.Sprintf("%d", sub.OID),
-			// subdbid is the database the subscription was created in
-			// (MyDatabaseId), as pg_database.oid shows it. M0095-0004b5.
-			fmt.Sprintf("%d", sub.DatabaseOID()),
-			catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
-			sub.Name,
-			fmt.Sprintf("%d", sub.Owner), // subowner
-			boolToText(sub.Enabled),
-			boolToText(sub.Binary), // subbinary
-			subStreamText(sub.Streaming), // substream (M0149-0063b)
-			sub.TwoPhase(), // subtwophasestate (M0149-0068b)
-			boolToText(sub.DisableOnErr), // subdisableonerr (M0149-0071a)
-			boolToText(!sub.PasswordNotRequired), // subpasswordrequired (M0149-0116)
-			ro,    // subrunasowner
-			subOriginText(sub.Origin),    // suborigin (M0149-0062a)
-			"f",   // subfailover (upstream default)
-			sub.Conninfo,
-			sub.SlotName,
-			sub.SubSyncCommit(), // subsynccommit
-			formatStringList(sub.Publications),
-		})
-	}
-	return out
-}
-
 // boolToText converts a bool to "t"/"f" for pg_catalog VirtualRows
 // (mirrors replicate_views.go:boolText). M0119-0004.
 func boolToText(b bool) string {
@@ -3094,19 +3050,17 @@ func formatStringList(xs []string) string {
 	return out + "}"
 }
 
-// autoCommitPtr, if non-nil, is set to false when a BEGIN starts an
-// explicit transaction (telling the caller not to auto-commit).
+// own.open is set to false when a BEGIN takes the transaction, or a COMMIT or
+// ROLLBACK ends it.
 // cachedNode, when non-nil, is a pre-validated plan from the cross-session
 // plan cache — planner.Plan is skipped. M0098-0005.
-func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, autoCommitPtr *bool, cachedNode ...optimizer.Node) error {
+func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, own *ownXact, cachedNode ...optimizer.Node) error {
 	// M0127-P3.3: unlink whatever spill files this statement still owns,
 	// success or failure. Operators unlink eagerly when they can, but an
 	// Open that errors after a build spilled — or a cancelled query — never
 	// reaches the Close that would do it. Per STATEMENT rather than per
 	// dispatch: a batch of 100 statements must not accumulate 100
-	// statements' worth of temp files. Cursors are safe because they
-	// materialise their rows (cursorEntry.Rows) instead of holding an open
-	// operator across statements.
+	// statements' worth of temp files. Cursors have contexts of their own.
 	defer ctx.ReleaseSpillFiles()
 	// LISTEN / NOTIFY / UNLISTEN are handled at the server layer: the
 	// notification hub is cross-session server state, not an executor operator,
@@ -3119,7 +3073,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// commit. Handled at the server layer (the planner has no node for them);
 	// COMMIT/ROLLBACK PREPARED re-enter this function with a synthetic
 	// COMMIT/ROLLBACK so the canonical finalisation path runs. M0118-0009.
-	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, autoCommitPtr); handled {
+	if handled, err := s.execTwoPhaseStmt(w, ctx, stmt, connTx, own); handled {
 		return err
 	}
 	planNow := func() (optimizer.Node, error) {
@@ -3183,15 +3137,18 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// protocol drives the SAME one rather than a re-derived copy (M0132-S2);
 	// this arm only renders the outcome as simple-query wire frames.
 	if txNode, ok := node.(*optimizer.Transaction); ok {
-		if out := s.applyTransactionVerb(ctx, connTx, txNode, autoCommitPtr); out.Handled {
-			if out.Err != nil {
-				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
-			}
+		if out := s.applyTransactionVerb(ctx, connTx, txNode, &own.open); out.Handled {
 			for _, fields := range executorNoticeFrames(ctx) {
 				_ = w.WriteNoticeResponse(fields)
 			}
+			if out.Err != nil {
+				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
+			}
 			if out.Warn {
 				_ = w.WriteNoticeResponse(noTransactionInProgressNotice())
+			}
+			if err := own.endOutsideBlock(txNode.Verb); err != nil {
+				return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 			}
 			return w.WriteCommandComplete(out.Tag)
 		}
@@ -3228,7 +3185,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		for i, sc := range schema {
 			fields[i] = wireFieldDescription(ctx.Catalog, ctx.CurrentDatabaseOid, sc.Name, sc.Type)
 			fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-			setWireTypeOverride(&fields[i], sc.WireTypeOID)
+			setWireTypeOverride(&fields[i], sc.WireOverride())
 		}
 		if err := w.WriteRowDescription(fields); err != nil {
 			_ = op.Close()
@@ -3261,26 +3218,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 			// wire frame so the simple-query result loop is O(1)
 			// allocation across rows AND statements.
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for i, d := range row {
-				if d.IsNull() {
-					cells = append(cells, nil)
-					continue
-				}
-				start := len(valueBuf)
-				valueBuf = out.Append(valueBuf, i, d)
-				cell := valueBuf[start:len(valueBuf)]
-				if cell == nil {
-					// Non-null Datum rendered to zero bytes (empty
-					// string/bytea) on a still-nil scratch buffer: slicing
-					// a nil []byte with [0:0] yields nil, indistinguishable
-					// from the d.IsNull() sentinel above. Coerce to a
-					// non-nil zero-length slice so the DataRow encoder
-					// emits length 0, not the NULL length -1
-					// (M0134-datarow-empty-string).
-					cell = []byte{}
-				}
-				cells = append(cells, cell)
-			}
+			cells, valueBuf = encodeCells(out, row, cells, valueBuf)
 			cells = s.maybeConvertCellsForClientEncoding(cells, ctx.GetSetting)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				_ = op.Close()
@@ -3294,7 +3232,9 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	}
 	// Before the commit and before the client hears of the end: a subquery can
 	// have a remote cursor open.
-	ctx.CloseSubPlans()
+	if err := ctx.CloseSubPlans(); err != nil {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
 
 	// Emit the statement's queued NOTICE / WARNING messages before
 	// CommandComplete (M0097-0008/0020/0021); executorNoticeFrames is shared
@@ -3388,7 +3328,7 @@ func commandTagFor(node optimizer.Node, op executor.Operator, rowCount int64) st
 		// RowsAffected to the body. M0146-0081.
 		return commandTagFor(n.Body, op, rowCount)
 	case *optimizer.Transaction:
-		return transactionTag(n.Verb)
+		return beginTag(n)
 	case *optimizer.Utility:
 		return utilityTag(n.Stmt)
 	case *optimizer.Checkpoint:
@@ -3404,6 +3344,13 @@ func commandTagFor(node optimizer.Node, op executor.Operator, rowCount int64) st
 	// Read-shaped: SELECT N. Catches Project/Sort/Limit/Filter/Aggregate/
 	// Join/SeqScan/IndexScan/Values root nodes.
 	return fmt.Sprintf("SELECT %d", rowCount)
+}
+
+func beginTag(n *optimizer.Transaction) string {
+	if n.Start {
+		return "START TRANSACTION"
+	}
+	return transactionTag(n.Verb)
 }
 
 func transactionTag(v optimizer.TransactionVerb) string {
@@ -3569,29 +3516,14 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 
 	out := schemaOutput(ectx, schema)
 	clientEnc := resultEncoding(ectx.GetSetting) // the rows are all made
-	for _, row := range rows {
+	for i := range rows.n {
+		row, err := rows.row(i)
+		if err != nil {
+			return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+		}
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for i, d := range row {
-				if d.IsNull() {
-					cells = append(cells, nil)
-					continue
-				}
-				start := len(valueBuf)
-				valueBuf = out.Append(valueBuf, i, d)
-				cell := valueBuf[start:len(valueBuf)]
-				if cell == nil {
-					// Non-null Datum rendered to zero bytes (empty
-					// string/bytea) on a still-nil scratch buffer: slicing
-					// a nil []byte with [0:0] yields nil, indistinguishable
-					// from the d.IsNull() sentinel above. Coerce to a
-					// non-nil zero-length slice so the DataRow encoder
-					// emits length 0, not the NULL length -1
-					// (M0134-datarow-empty-string).
-					cell = []byte{}
-				}
-				cells = append(cells, cell)
-			}
+			cells, valueBuf = encodeCells(out, row, cells, valueBuf)
 			cells = convertCells(cells, clientEnc)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				return err
@@ -3622,6 +3554,10 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		if errors.As(planErr, &pe) {
 			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 		}
+		var ee *executor.ExecError // of a foreign-data wrapper
+		if errors.As(planErr, &ee) {
+			return ee
+		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}
@@ -3644,9 +3580,10 @@ func startPortal(ectx *executor.Context, cur *cursorEntry, node optimizer.Node, 
 	cur.Schema = op.Schema()
 	cur.uses = ectx.TakeLockedTables()
 	declared := newCursorContext(ectx, nil)
+	cur.Rows = executor.NewRowStore(declared, len(cur.Schema))
 	start := func(op executor.Operator) {
 		cur.tables = executor.FindCursorTables(declared, op)
-		executor.BorrowRows(op) // appendCursorRow copies them
+		executor.BorrowRows(op) // RowStore copies them
 		mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 		cur.portal = &cursorPortal{op: op, ectx: newCursorContext(declared, mctx), mctx: mctx}
 	}
@@ -3727,24 +3664,6 @@ func executorNoticeFrames(ctx *executor.Context) [][]libpq.ErrorField {
 		out = append(out, fields)
 	}
 	return out
-}
-
-// subStreamText is pg_subscription.substream for a registry subscription:
-// "f" when unset. M0149-0063b.
-func subStreamText(mode string) string {
-	if mode == "" {
-		return "f"
-	}
-	return mode
-}
-
-// subOriginText is pg_subscription.suborigin: "any" (LOGICALREP_ORIGIN_ANY)
-// when unset. M0149-0062a.
-func subOriginText(origin string) string {
-	if origin == "" {
-		return "any"
-	}
-	return origin
 }
 
 // sessionSetSetting sets a parameter of the session. A check that needs the catalog, which

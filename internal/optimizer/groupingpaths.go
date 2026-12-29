@@ -19,6 +19,7 @@ package optimizer
 // (`createAggPlan`, createplansimple.go).
 
 import (
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -103,6 +104,9 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	// when the rel carries rows.
 	if sr := searchedJoinInputRelOf(child); sr != nil && sr.Rows > 0 {
 		seed.Rows = sr.Rows
+		if sr.CheapestTotal != nil {
+			seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+		}
 		// The rows of the path: an Append of joins of partitions has those of
 		// its members, which are not the estimate of the rel.
 		if pc := upperInputPathCost(child); pc.CostSet && pc.PlanRows > 0 {
@@ -128,6 +132,7 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 		ct.ParallelSafe = grouped.ParallelSafeForPath() && p.ParallelSafe
 		ct.Rows = p.Rows
 		ct.Cost = p.Cost
+		ct.DisabledNodes, ct.disabledBelow = p.DisabledNodes, true
 		seed = ct
 		child = c2
 	}
@@ -623,24 +628,60 @@ func aggInputPGWidth(child Node, agg *Aggregate) int {
 	if len(cols) == 0 {
 		return 0
 	}
-	var stawidths map[string]float64
-	if sr := searchedJoinInputRelOf(child); sr != nil {
-		stawidths = sr.colVarBytes()
-	}
+	width := columnPGWidth(child)
 	w := 0
 	for _, c := range cols {
-		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
-		// average the same way.
-		if sw := int(stawidths[c.Name]); sw > 0 {
-			w += sw
-			continue
-		}
-		w += typeWidth(c.Type)
+		w += width(c)
 	}
 	if w < 1 {
 		w = 1
 	}
 	return w
+}
+
+// columnPGWidth returns the width of a column of child as get_typavgwidth or
+// pg_statistic gives it.
+func columnPGWidth(child Node) func(c SchemaColumn) int {
+	var stawidths map[string]float64
+	if sr := searchedJoinInputRelOf(child); sr != nil {
+		stawidths = sr.colVarBytes()
+	}
+	return func(c SchemaColumn) int {
+		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
+		// average the same way.
+		if sw := int(stawidths[c.Name]); sw > 0 {
+			return sw
+		}
+		return typeWidth(c.Type)
+	}
+}
+
+// partialGroupPGWidth is the width of the target of partially_grouped_rel
+// (make_partial_grouping_target), the rows that a Finalize Aggregate reads: the
+// group columns and the transition states, those of type internal as bytea.
+func partialGroupPGWidth(child Node, agg *Aggregate) int {
+	cols, width := child.Output(), columnPGWidth(child)
+	w := 0
+	for _, g := range agg.GroupExprs {
+		if c, ok := g.(*ColumnRef); ok && c.Index >= 0 && c.Index < len(cols) {
+			w += width(cols[c.Index])
+		} else if t, ok := ExprResultType(g); ok {
+			w += typeWidth(t)
+		}
+	}
+	for i, c := range agg.Aggs {
+		if slices.ContainsFunc(agg.Aggs[:i], func(prev AggregateCall) bool { return sameAggArgs(prev, c) && prev.Name == c.Name }) {
+			continue
+		}
+		state := "int8"
+		if cost, ok := aggCallCost(c); ok {
+			state = cost.TransType
+		} else if c.UserAgg != nil {
+			state = c.UserAgg.SType
+		}
+		w += typeWidth(transStateType(c, state))
+	}
+	return max(w, 1)
 }
 
 // addGroupingPaths is the per-input body of `add_paths_to_grouping_rel`
@@ -961,6 +1002,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						cs.ParallelSafe = grouped.ParallelSafeForPath() && cand.ParallelSafe
 						cs.Rows = cand.Rows
 						cs.Cost = cand.Cost
+						cs.DisabledNodes, cs.disabledBelow = cand.DisabledNodes, true
 						cs.Pathkeys = candKeys[i]
 						in := cs
 						if !contained {
@@ -1012,8 +1054,9 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 				// input_rel->pathlist (add_paths_to_grouping_rel,
 				// planner.c:7128). The legacy display cost above is a
 				// rule-era estimate that undercut the rel's own seq path.
-				if c, ok := searchRelIndexPathCost(child, idxChild); ok {
-					idxSeed.Cost = c
+				if p := searchRelIndexPath(child, idxChild); p != nil {
+					idxSeed.Cost = p.Cost
+					idxSeed.DisabledNodes, idxSeed.disabledBelow = p.DisabledNodes, true
 				}
 				idxWidth := aggInputPGWidth(idxChild, idxSpec)
 				addAggPath(grouped, &Path{
@@ -1271,15 +1314,14 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 // rather than replicating that); no usable index ⇒ absent. The deleted proxy
 // gate (`enable_hashagg = off`) is deliberately NOT re-checked: price
 // competition replaces it, and the GUC-on PK-FD pin (§5 gate) adjudicates.
-// searchRelIndexPathCost returns the cost of the cheapest unparameterised
-// index path on idxChild's index in the pathlist of the search rel child
-// came from. ok is false when child is not a join-search product (the
-// legacy arm) or the rel holds no such path — the caller keeps its own
-// estimate then.
-func searchRelIndexPathCost(child, idxChild Node) (Cost, bool) {
+// searchRelIndexPath returns the cheapest unparameterised index path on idxChild's index
+// in the pathlist of the search rel child came from. It is nil when child is not a
+// join-search product (the legacy arm) or the rel holds no such path — the caller keeps
+// its own estimate then.
+func searchRelIndexPath(child, idxChild Node) *Path {
 	rel := searchedJoinInputRelOf(child)
 	if rel == nil {
-		return Cost{}, false
+		return nil
 	}
 	n := idxChild
 	if f, ok := n.(*Filter); ok {
@@ -1293,7 +1335,7 @@ func searchRelIndexPathCost(child, idxChild Node) (Cost, bool) {
 		idx = x.Index
 	}
 	if idx == nil {
-		return Cost{}, false
+		return nil
 	}
 	var best *Path
 	for _, p := range rel.Pathlist {
@@ -1304,10 +1346,7 @@ func searchRelIndexPathCost(child, idxChild Node) (Cost, bool) {
 			best = p
 		}
 	}
-	if best == nil {
-		return Cost{}, false
-	}
-	return best.Cost, true
+	return best
 }
 
 func indexOrderedAggInput(aggNode *Aggregate, child Node, cat catalog.Catalog) (newChild Node, spec *Aggregate, ok bool) {

@@ -193,7 +193,7 @@ func TestFormatInExprSubPlanForms(t *testing.T) {
 				&optimizer.IntegerConst{Value: 3},
 				&optimizer.IntegerConst{Value: 5},
 			}},
-			want: "(b = ANY (3, 5))",
+			want: "(b = ANY (ARRAY[3, 5]))",
 		},
 	}
 	for _, tc := range cases {

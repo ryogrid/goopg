@@ -45,7 +45,49 @@ type FSM struct {
 	// remove if they are no longer in pages.
 	dirty map[fsmKey]bool
 	// noSync mirrors fsync = off.
-	noSync atomic.Bool
+	noSync  atomic.Bool
+	targets sync.Map // fsmKey -> *fsmTargets
+}
+
+// fsmTargets holds for each backend the block that took its last tuple, plus 1
+// (smgr_targblock). Backends with the same slot share it: it is a hint only.
+type fsmTargets [64]atomic.Uint32
+
+// TargetBlock is RelationGetTargetBlock for the backend procNum: each session
+// fills a page of its own, and needs no search for each row. The caller checks
+// that the block exists.
+func (f *FSM) TargetBlock(rel RelFileNode, procNum int32) (BlockNumber, bool) {
+	if f == nil {
+		return 0, false
+	}
+	t, ok := f.targets.Load(fsmKeyFor(rel))
+	if !ok {
+		return 0, false
+	}
+	blk := t.(*fsmTargets)[uint32(procNum)%64].Load()
+	return BlockNumber(blk - 1), blk != 0
+}
+
+// SetTargetBlock is RelationSetTargetBlock.
+func (f *FSM) SetTargetBlock(rel RelFileNode, procNum int32, blk BlockNumber) {
+	if f == nil {
+		return
+	}
+	key := fsmKeyFor(rel)
+	t, ok := f.targets.Load(key)
+	if !ok {
+		t, _ = f.targets.LoadOrStore(key, new(fsmTargets))
+	}
+	if slot := &t.(*fsmTargets)[uint32(procNum)%64]; slot.Load() != uint32(blk)+1 {
+		slot.Store(uint32(blk) + 1)
+	}
+}
+
+// ForgetTargetBlocks lets the sessions search again: VACUUM has found space.
+func (f *FSM) ForgetTargetBlocks(rel RelFileNode) {
+	if f != nil {
+		f.targets.Delete(fsmKeyFor(rel))
+	}
 }
 
 func (f *FSM) touchLocked(key fsmKey) {
@@ -299,12 +341,10 @@ func (f *FSM) recordFreeSpace(rel RelFileNode, blk BlockNumber, freeBytes uint16
 	f.treeLocked(key).record(blk, heapFree)
 	pages := f.pages[key]
 	if need := int(blk) + 1; need > len(pages) {
-		// review/260831 ST-5: one growth step, not one append per block. A
-		// VACUUM or an extension that jumps to a high block number used to
-		// walk every intervening index.
-		grown := make([]uint16, need)
-		copy(grown, pages)
-		pages = grown
+		// One growth step, also for a jump to a high block number, with room
+		// for more: a load adds page after page, and a copy of the array for
+		// each of them took a fifth of the CPU time of the load.
+		pages = append(pages, make([]uint16, need-len(pages))...)
 		f.pages[key] = pages
 	}
 	old := pages[blk]
@@ -403,6 +443,7 @@ func (f *FSM) DropRelation(rel RelFileNode) {
 }
 
 func (f *FSM) forgetLocked(key fsmKey) {
+	f.targets.Delete(key)
 	delete(f.pages, key)
 	delete(f.chunkMax, key)
 	delete(f.trees, key)

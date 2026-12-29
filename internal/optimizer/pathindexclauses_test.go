@@ -79,7 +79,7 @@ func picKeyNames(t *testing.T, cls []indexPathClause) []string {
 func TestIndexPathClausesReordersCandidateOrderToIndexOrder(t *testing.T) {
 	_, _, idx := picComposite(t)
 
-	got := indexPathClauses(idx, picReversedBound())
+	got := indexPathClauses(idx, picReversedBound(), nil)
 
 	if len(got) != len(idx.Columns) {
 		t.Fatalf("carried %d clauses for a %d-column index; want one per column",
@@ -114,7 +114,7 @@ func TestIndexPathClausesTruncatesAtTheFirstUnboundColumn(t *testing.T) {
 	// shape PG picks for TPC-H Q8's `lineitem_part_supp_fkidx`.
 	leadingOnly := bound[1:]
 
-	got := indexPathClauses(idx, leadingOnly)
+	got := indexPathClauses(idx, leadingOnly, nil)
 	if len(got) != 1 {
 		t.Fatalf("a leading-column-only bound carried %d clauses; want 1 (prefix probe)", len(got))
 	}
@@ -130,7 +130,7 @@ func TestIndexPathClausesTruncatesAtTheFirstUnboundColumn(t *testing.T) {
 	// POSITIONALLY to column 0 and probe the wrong column. A btree cannot start
 	// a scan below its leading column, so this still declines outright — the
 	// prefix arm widened what is representable, not what is safe.
-	if got := indexPathClauses(idx, bound[:1]); got != nil {
+	if got := indexPathClauses(idx, bound[:1], nil); got != nil {
 		t.Fatalf("a trailing-only bound carried %d clauses; want nil (decline)", len(got))
 	}
 }
@@ -145,7 +145,7 @@ func TestIndexPathClausesCarriesRestrictInfoIdentity(t *testing.T) {
 	_, _, idx := picComposite(t)
 	bound := picReversedBound()
 
-	got := indexPathClauses(idx, bound)
+	got := indexPathClauses(idx, bound, nil)
 	if len(got) != 2 {
 		t.Fatalf("carried %d clauses; want 2", len(got))
 	}
@@ -161,10 +161,10 @@ func TestIndexPathClausesCarriesRestrictInfoIdentity(t *testing.T) {
 // implies a full index scan" and not a missing value.
 func TestIndexPathClausesEmptyInputs(t *testing.T) {
 	_, _, idx := picComposite(t)
-	if got := indexPathClauses(idx, nil); got != nil {
+	if got := indexPathClauses(idx, nil, nil); got != nil {
 		t.Fatalf("no bound clauses carried %d entries; want nil", len(got))
 	}
-	if got := indexPathClauses(nil, picReversedBound()); got != nil {
+	if got := indexPathClauses(nil, picReversedBound(), nil); got != nil {
 		t.Fatalf("a nil index carried %d entries; want nil", len(got))
 	}
 }

@@ -54,15 +54,16 @@ func toastNarrowFixtureTable(t *testing.T, ctx *Context, name, narrowVal string,
 }
 
 // TestNarrowDetoastRoundTripPerType pins the per-type contract: a >2000 B
-// value in every isToastableType column type round-trips with value AND
+// value in every varlena column type round-trips with value AND
 // kind restored. json/jsonb need syntactically valid content (the SQL read
 // path serves them as text); xml needs a well-formed fragment. unknown has
 // no DDL spelling (pseudo-type) and is covered unit-level in
 // TestNarrowUnknownTypeUnitLevel.
 func TestNarrowDetoastRoundTripPerType(t *testing.T) {
 	big := toastNarrowBigValue(3000)
-	jsonBig := `{"k": "` + strings.Repeat("x", 3000) + `"}`
-	xmlBig := `<a>` + strings.Repeat("y", 3000) + `</a>`
+	plain := strings.NewReplacer(`"`, "x", `\`, "x", "<", "x", "&", "x").Replace(big) // does not get shorter
+	jsonBig := `{"k": "` + plain + `"}`
+	xmlBig := `<a>` + plain + `</a>`
 	bigBytes := []byte(toastNarrowBigValue(3000))
 	cases := []struct {
 		name    string
@@ -127,15 +128,14 @@ func TestNarrowDetoastRoundTripPerType(t *testing.T) {
 	}
 }
 
-// TestNarrowUnknownTypeUnitLevel covers the isToastableType "unknown"
-// entry, which has no DDL spelling (CREATE TABLE rejects the pseudo-type):
+// TestNarrowUnknownTypeUnitLevel covers the type unknown, which has no DDL spelling (CREATE TABLE rejects the pseudo-type):
 // at the storage layer an unknown-typed column still toasts oversized
 // string payloads and DetoastAttr restores them as KindString.
 func TestNarrowUnknownTypeUnitLevel(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
 	defer cleanup()
 	// The SQL write path materialises the writer XID for us; the
-	// low-level ToastLargeColumnsIfNeeded call below does not, so do it
+	// low-level toastRow call below does not, so do it
 	// explicitly or the chunks are invisible to our own snapshot.
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		t.Fatalf("MaterializeWriterXID: %v", err)
@@ -147,9 +147,9 @@ func TestNarrowUnknownTypeUnitLevel(t *testing.T) {
 	rel := storage.RelFileNode{DBOid: 1, RelOid: 910001, Fork: storage.MainFork}
 	big := toastNarrowBigValue(3000)
 	row := Row{{Kind: KindInt, Int: 1}, NewStringDatum(big)}
-	toasted, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	toasted, err := toastRow(ctx, rel, cols, row)
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatalf("toastRow: %v", err)
 	}
 	if toasted[1].Kind != KindToastPointer {
 		t.Fatalf("expected unknown column toasted, got kind %d", toasted[1].Kind)
@@ -170,7 +170,7 @@ func TestDetoastAttrLeavesSiblingsUntouched(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
 	defer cleanup()
 	// The SQL write path materialises the writer XID for us; the
-	// low-level ToastLargeColumnsIfNeeded call below does not, so do it
+	// low-level toastRow call below does not, so do it
 	// explicitly or the chunks are invisible to our own snapshot.
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		t.Fatalf("MaterializeWriterXID: %v", err)
@@ -184,9 +184,9 @@ func TestDetoastAttrLeavesSiblingsUntouched(t *testing.T) {
 	valA := toastNarrowBigValue(3000)
 	valB := toastNarrowBigValue(4000)
 	row := Row{{Kind: KindInt, Int: 1}, NewStringDatum(valA), NewStringDatum(valB)}
-	toasted, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	toasted, err := toastRow(ctx, rel, cols, row)
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatalf("toastRow: %v", err)
 	}
 	if toasted[1].Kind != KindToastPointer || toasted[2].Kind != KindToastPointer {
 		t.Fatalf("expected both columns toasted, got kinds %d/%d", toasted[1].Kind, toasted[2].Kind)
@@ -225,7 +225,7 @@ func TestDetoastRowBoundResolvesPrefixOnly(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
 	defer cleanup()
 	// The SQL write path materialises the writer XID for us; the
-	// low-level ToastLargeColumnsIfNeeded call below does not, so do it
+	// low-level toastRow call below does not, so do it
 	// explicitly or the chunks are invisible to our own snapshot.
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		t.Fatalf("MaterializeWriterXID: %v", err)
@@ -239,9 +239,9 @@ func TestDetoastRowBoundResolvesPrefixOnly(t *testing.T) {
 	valA := toastNarrowBigValue(3000)
 	valC := toastNarrowBigValue(3000)
 	row := Row{NewStringDatum(valA), NewStringDatum("inline"), NewStringDatum(valC)}
-	toasted, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	toasted, err := toastRow(ctx, rel, cols, row)
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatalf("toastRow: %v", err)
 	}
 	if toasted[0].Kind != KindToastPointer || toasted[2].Kind != KindToastPointer {
 		t.Fatalf("fixture: want pointers at 0 and 2, got %d/%d", toasted[0].Kind, toasted[2].Kind)
@@ -365,11 +365,11 @@ func TestUpdateSetAttrLazyLeavesSiblingPointer(t *testing.T) {
 	}
 	narrow := toastNarrowBigValue(3000)
 	wide := toastNarrowBigValue(4000)
-	toasted, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, Row{
+	toasted, err := toastRow(ctx, rel, cols, Row{
 		{Kind: KindInt, Int: 1}, NewStringDatum(narrow), NewStringDatum(wide),
 	})
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatalf("toastRow: %v", err)
 	}
 
 	// Attributed refs (narrow only): exactly one resolution, sibling intact.
@@ -577,7 +577,7 @@ func TestSilentSinksNeverObservePointers(t *testing.T) {
 // pointer reaching COPY TO, pgIndexTupleKey, or a same-kind compareDatum
 // must ERROR, never silently render or compare.
 func TestLoudSinksKeepErroring(t *testing.T) {
-	ptr := NewToastPointerDatum(make([]byte, 12))
+	ptr := testToastPointer()
 
 	// COPY TO renders through datumToCopyText: a pointer has no text form.
 	if _, err := datumToCopyText(catalog.Type{Name: "text"}, ptr, "ISO", "MDY", "UTC", "hex", nil, false); err == nil {
@@ -587,12 +587,12 @@ func TestLoudSinksKeepErroring(t *testing.T) {
 	// Index build keys refuse pointers (PG detoasts before index_form_tuple).
 	tbl := keyDescTable(col("a", "text"))
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "a")
-	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{ptr}, tupleKeyHeapTID); err == nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{ptr}, tupleKeyHeapTID); err == nil {
 		t.Errorf("pgIndexTupleKey accepted an unresolved TOAST pointer; must error")
 	}
 
 	// Same-kind pointer-vs-pointer comparison has no ordering (42883).
-	if _, err := compareDatum(ptr, NewToastPointerDatum(make([]byte, 12)), 0); err == nil {
+	if _, err := compareDatum(ptr, testToastPointer(), 0); err == nil {
 		t.Errorf("compareDatum(pointer, pointer) succeeded; want 42883")
 	} else if !strings.Contains(err.Error(), "42883") {
 		t.Errorf("compareDatum(pointer, pointer) error = %v, want 42883", err)
@@ -605,7 +605,7 @@ func TestShortNumericStaysInline(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
 	defer cleanup()
 	// The SQL write path materialises the writer XID for us; the
-	// low-level ToastLargeColumnsIfNeeded call below does not, so do it
+	// low-level toastRow call below does not, so do it
 	// explicitly or the chunks are invisible to our own snapshot.
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		t.Fatalf("MaterializeWriterXID: %v", err)
@@ -616,9 +616,9 @@ func TestShortNumericStaysInline(t *testing.T) {
 	}
 	rel := storage.RelFileNode{DBOid: 1, RelOid: 910004, Fork: storage.MainFork}
 	row := Row{{Kind: KindInt, Int: 1}, numericFromInt(12345)}
-	out, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	out, err := toastRow(ctx, rel, cols, row)
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatalf("toastRow: %v", err)
 	}
 	if out[1].Kind == KindToastPointer {
 		t.Fatalf("a short numeric was toasted")

@@ -150,6 +150,9 @@ func LoadPartitionBounds(im *catalog.InMemory, timeZone string) {
 		if parent.PartitionMethod == "" {
 			continue
 		}
+		// Another database may have a type of the same name.
+		im := im.InDatabase(catalog.NamespaceDBOid(parent.DBOid))
+		ctx.Catalog, ctx.CurrentDatabaseOid = im, parent.DBOid
 		key, err := partition.ResolveKey(im, parent, false)
 		if err != nil {
 			slog.Warn(fmt.Sprintf("%v: rows cannot be added to it", err))

@@ -1,6 +1,7 @@
 package xlog
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -276,29 +277,14 @@ func TestReserveEmittedAndPublishConcurrentNoRaceMatchesPredictAtStart(t *testin
 
 func TestReserveEmittedAndPublishConcurrentChainAndStripePublishConsistent(t *testing.T) {
 	t.Parallel()
-	// Race-closure assertion: a reader that takes posMu (via direct
-	// Lock) while writers interleave reserveEmittedAndPublish calls
-	// must see, for every non-idle stripe slot v, v < curr. The old
-	// two-step (reserve then setInsertingAt) admitted a window where
-	// curr was advanced but the stripe slot still read lsnIdle — the
-	// new joint-atomic primitive forbids that window.
+	// A reader with posMu sees every reservation below curr either in a stripe or
+	// finished: publishUpTo(curr) would publish the bytes of one that it does not
+	// see before they are written. Two separate steps, reserve then
+	// setInsertingAt, leave such a window.
 	//
-	// Non-vacuity (AI-20260810-011258-001). The assertion only does real
-	// work on a snapshot that catches a stripe mid-flight (v != lsnIdle),
-	// so that — not "the reader ran at all" — is what has to be proven to
-	// have happened. Two scheduling hazards left it vacuous, and the old
-	// `observed > 0` guard covered only the first:
-	//  1. the reader goroutine could stay unscheduled until after
-	//     close(stop) and take zero snapshots. This is what reddened the
-	//     nightly race-gate; it reproduces on 100% of runs under
-	//     GOMAXPROCS=1 -race, and intermittently at full package load.
-	//  2. even once scheduled, the reader could be starved across the
-	//     entire (sub-millisecond) write burst and take only snapshots of
-	//     idle stripes — `observed > 0` holds, yet nothing was asserted.
-	// Both are now closed by construction rather than left to chance: the
-	// writers do not start until the reader is confirmed live, and the
-	// burst repeats until the reader has actually witnessed a stripe in
-	// flight.
+	// A snapshot without an insertion in progress proves little, and the scheduler
+	// need not give the reader one with it: writer 0 keeps some of its reservations
+	// until there was a snapshot.
 	const (
 		segSize    uint64 = 1 << 24
 		workers           = 8
@@ -309,15 +295,12 @@ func TestReserveEmittedAndPublishConcurrentChainAndStripePublishConsistent(t *te
 	tr := newInsertionTracker()
 
 	stop := make(chan struct{})
-	// witnessed counts only snapshots that caught at least one stripe
-	// mid-flight, i.e. snapshots on which the assertion below was
-	// evaluated non-trivially.
-	var witnessed int64
-	readerLive := make(chan struct{})
+	var snapshots atomic.Int64
+	var witnessed int64              // snapshots with a stripe in flight
+	var ended [workers]atomic.Uint64 // the end of each writer's last finished reservation
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		live := readerLive
 		for {
 			select {
 			case <-stop:
@@ -327,60 +310,64 @@ func TestReserveEmittedAndPublishConcurrentChainAndStripePublishConsistent(t *te
 			pos.posMu.Lock()
 			curr := pos.curr
 			inFlight := false
+			last := int64(-1)
 			for s := 0; s < appendLockStripes; s++ {
 				v := tr.insertingAt(s)
 				if v != lsnIdle {
 					inFlight = true
+					last = max(last, v)
 					if uint64(v) >= curr {
 						t.Errorf("snapshot violation: stripe %d insertingAt=%d, curr=%d",
 							s, v, curr)
 					}
 				}
 			}
+			// The newest reservation ends at curr. A stripe is idle only after
+			// ended has the end, so it is read behind the stripes.
+			seen := curr == 1
+			if last >= 0 {
+				total, _ := predictEmittedSize(recordLen, last, int64(segSize))
+				seen = seen || uint64(last)+uint64(total) == curr
+			}
+			for w := range ended {
+				seen = seen || ended[w].Load() == curr
+			}
+			if !seen {
+				t.Errorf("the reservation that ends at %d is neither in a stripe nor finished", curr)
+			}
 			pos.posMu.Unlock()
 			if inFlight {
 				atomic.AddInt64(&witnessed, 1)
 			}
-			if live != nil {
-				close(live)
-				live = nil
-			}
+			snapshots.Add(1)
 		}
 	}()
 
-	// Hazard 1: block until the reader has completed a snapshot, so it is
-	// known to be running rather than merely spawned.
-	<-readerLive
-
-	// Hazard 2: repeat the burst until the reader has caught a writer in
-	// flight. Each round is the original workers x perWorker workload; the
-	// round bound exists only so a wedged reader fails the test rather
-	// than hanging it.
-	const maxRounds = 200
-	rounds := 0
-	for ; rounds < maxRounds && atomic.LoadInt64(&witnessed) == 0; rounds++ {
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			w := w
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for i := 0; i < perWorker; i++ {
-					_, _, _, _, _ = pos.reserveEmittedAndPublish(recordLen, w, tr)
-					tr.setInsertingAt(w, lsnIdle)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				start, _, total, _, _ := pos.reserveEmittedAndPublish(recordLen, w, tr)
+				if w == 0 && i%50 == 0 {
+					for n := snapshots.Load(); snapshots.Load() < n+2; {
+						runtime.Gosched()
+					}
 				}
-			}()
-		}
-		wg.Wait()
+				ended[w].Store(start + uint64(total))
+				tr.setInsertingAt(w, lsnIdle)
+			}
+		}()
 	}
+	wg.Wait()
 
 	close(stop)
 	<-readerDone
 
 	if atomic.LoadInt64(&witnessed) == 0 {
-		t.Fatalf("reader never caught a stripe in flight across %d rounds of %dx%d "+
-			"reservations — race-closure assertion vacuously true",
-			rounds, workers, perWorker)
+		t.Fatal("no snapshot had a stripe in flight")
 	}
 }
 

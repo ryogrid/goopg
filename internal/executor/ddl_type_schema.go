@@ -10,6 +10,7 @@ import (
 // setTypeSchema is AlterTypeNamespace (typecmds.c), for ALTER DOMAIN too.
 func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, schema string) error {
 	db := o.ctx.CurrentDatabaseOid
+	im = im.ByBareTypeName()
 	if isTempSchemaName(schema) || isTempSchemaName(name.Schema) {
 		return &ExecError{Code: "0A000", Message: "cannot move objects into or out of temporary schemas"}
 	}
@@ -24,7 +25,7 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		if _, taken := pgTypeByName(o.ctx, typeName, ns); taken {
 			return &ExecError{Code: "42710", Message: fmt.Sprintf("type \"%s\" already exists in schema \"%s\"", typeName, schema)}
 		}
-		*at = ns
+		im.Assign(func() { *at = ns })
 		return nil
 	}
 	domain := name.Name
@@ -42,8 +43,10 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		return nil
 	}
 	if et, ok := im.LookupEnum(name.Name, db); ok {
-		catalog.Track(im, et)
-		if err := move(&et.NamespaceOID, et.Name); err != nil {
+		_, err := im.ChangeEnum(name.Name, func(et *catalog.EnumType) error {
+			return move(&et.NamespaceOID, et.Name)
+		}, db)
+		if err != nil {
 			return err
 		}
 		o.resyncEnumHeapAfterAlter(im, et.Name)
@@ -65,6 +68,14 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		o.resyncRangeHeapAfterAlter(im, rt.Name)
 		return nil
 	}
+	if rt, ok := im.LookupRangeTypeByMultirangeName(name.Name, db); ok {
+		catalog.Track(im, rt)
+		if err := move(&rt.MultirangeNamespaceOID, rt.MultirangeName); err != nil {
+			return err
+		}
+		o.resyncRangeHeapAfterAlter(im, rt.Name)
+		return nil
+	}
 	if t, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(db)); ok {
 		return &ExecError{Code: "42809", Message: fmt.Sprintf("%s is a table's row type", t.Name), Hint: "Use ALTER TABLE instead."}
 	}
@@ -73,6 +84,7 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 
 // userTypeNamespace is typnamespace of an enum, composite or range type.
 func userTypeNamespace(im *catalog.InMemory, name string, db uint32) uint32 {
+	im = im.ByBareTypeName()
 	if et, ok := im.LookupEnum(name, db); ok {
 		return et.NamespaceOID
 	}
@@ -81,6 +93,9 @@ func userTypeNamespace(im *catalog.InMemory, name string, db uint32) uint32 {
 	}
 	if rt, ok := im.LookupRangeType(name, db); ok {
 		return rt.NamespaceOID
+	}
+	if rt, ok := im.LookupRangeTypeByMultirangeName(name, db); ok {
+		return rt.MultirangeNamespaceOID
 	}
 	return 0
 }

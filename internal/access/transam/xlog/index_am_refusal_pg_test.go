@@ -3,8 +3,6 @@ package xlog
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,8 +19,7 @@ import (
 //
 //   - it names the access method, opcode, LSN and relation, instead of
 //     "unsupported xlog record rmid=13"; and
-//   - the pre-flight scan reports EVERY distinct AM in the stream in one error,
-//     before a single page is written.
+//   - redo ends with it, however often the start is repeated.
 //
 // Design: docs/design/0131-0015-*.md §S25. Rationale for refusing rather than
 // attempting an FPI-only replay is in index_am_refusal.go's header comment
@@ -112,125 +109,29 @@ func TestIndexAMRefusalMasksBrinInitPageFlag(t *testing.T) {
 	}
 }
 
-// TestPreflightIndexAMReportsEveryAMAtOnce: one failed start must teach the
-// whole boundary. A stream carrying two GIN records and one BRIN record names
-// both AMs, counts them, and gives the first LSN of each — rather than stopping
-// at the first GIN record and saying nothing about BRIN.
-func TestPreflightIndexAMReportsEveryAMAtOnce(t *testing.T) {
-	records := []Record{
-		decodeTestIndexAMRecord(t, RmgrGin, 0x20, 100, 200),
-		decodeTestIndexAMRecord(t, RmgrBrin, 0x20, 300, 400),
-		decodeTestIndexAMRecord(t, RmgrGin, 0x30, 500, 600),
-	}
-	err := preflightIndexAMRecords(records)
-	if err == nil {
-		t.Fatal("preflight err = nil, want a refusal naming gin and brin")
-	}
-	if !errors.Is(err, ErrUnsupportedRecord) {
-		t.Fatalf("err = %v, want ErrUnsupportedRecord", err)
-	}
-	msg := err.Error()
-	for _, want := range []string{
-		"gin (rmid=13, 2 record(s), first at lsn[100,200]",
-		"brin (rmid=17, 1 record(s), first at lsn[300,400]",
-		"nothing has been replayed",
-	} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("err = %q, want it to contain %q", msg, want)
-		}
-	}
-	// rmid order, so the message reads the same way every run.
-	if strings.Index(msg, "gin (rmid=13") > strings.Index(msg, "brin (rmid=17") {
-		t.Fatalf("err = %q, want AMs reported in rmid order", msg)
-	}
-}
-
-// TestPreflightIndexAMPassesCleanStream is the counterweight: the scan must not
-// refuse a stream that merely contains PG rmgrs goopg DOES handle. A false
-// positive here would refuse every real-PG crash tail.
-func TestPreflightIndexAMPassesCleanStream(t *testing.T) {
+// TestIndexAMRefusalStopsRedo: redo ends with the error at the record. What
+// was applied before it stays, as after a crash in recovery: the redo point is
+// the same for the next start, of goopg or of PostgreSQL, and pages that are
+// newer than a record are not changed again.
+func TestIndexAMRefusalStopsRedo(t *testing.T) {
 	heapRaw, _, _ := encodeTestPGHeapInsertRecord(t)
 	heapDecoded, err := decodeRecordXLogDetailed(heapRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr := storage.NewManager(storage.ManagerConfig{DataDir: t.TempDir()})
+	defer mgr.Close()
 	records := []Record{
 		{StartLSN: 1, EndLSN: 2, XLog: heapDecoded.XLog},
-		decodeTestIndexAMRecord(t, RmgrLogicalMessage, xlogLogicalMessage, 3, 4),
-		decodeTestIndexAMRecord(t, RmgrBtree, xlogBtreeInsertLeaf, 5, 6),
-		{StartLSN: 7, EndLSN: 8, Payload: []byte{RecordKindPageImage}}, // XLog == nil
-	}
-	if err := preflightIndexAMRecords(records); err != nil {
-		t.Fatalf("preflight err = %v, want nil for a stream with no index-AM record", err)
-	}
-	if err := preflightIndexAMRecords(nil); err != nil {
-		t.Fatalf("preflight(nil) err = %v, want nil", err)
-	}
-}
-
-// TestPreflightIndexAMRefusesBeforeApplyingAnything is the reason the scan
-// exists rather than relying on the per-record arm. The per-record refusal also
-// stops the start, but only AFTER applying every record before the offending
-// one — leaving a data directory a real PG would then have to reconcile with a
-// pg_control that was never advanced.
-//
-// The test proves both halves in the same run: the prefix record alone DOES
-// create a relation file (so the assertion below is not vacuous), and the same
-// prefix followed by a GIN record creates nothing.
-func TestPreflightIndexAMRefusesBeforeApplyingAnything(t *testing.T) {
-	heapRaw, _, _ := encodeTestPGHeapInsertRecord(t)
-	heapDecoded, err := decodeRecordXLogDetailed(heapRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	heapRec := Record{StartLSN: 1, EndLSN: 2, XLog: heapDecoded.XLog}
-
-	// Half 1: the prefix on its own reaches storage.
-	aloneDir := t.TempDir()
-	aloneMgr := storage.NewManager(storage.ManagerConfig{DataDir: aloneDir})
-	defer aloneMgr.Close()
-	if _, err := ReplayRecords(aloneMgr, []Record{heapRec}); err != nil {
-		t.Fatalf("prefix-only replay err = %v, want nil", err)
-	}
-	if n := countRegularFilesTest(t, aloneDir); n == 0 {
-		t.Fatal("prefix-only replay wrote no file — the guard below would be vacuous")
-	}
-
-	// Half 2: the same prefix behind an index-AM record writes nothing.
-	guardDir := t.TempDir()
-	guardMgr := storage.NewManager(storage.ManagerConfig{DataDir: guardDir})
-	defer guardMgr.Close()
-	stats, err := ReplayRecords(guardMgr, []Record{
-		heapRec,
 		decodeTestIndexAMRecord(t, RmgrGin, 0x20, 3, 4),
-	})
-	if err == nil {
-		t.Fatal("replay err = nil, want the pre-flight refusal")
 	}
-	if !strings.Contains(err.Error(), "gin") {
-		t.Fatalf("err = %v, want the gin pre-flight refusal", err)
-	}
-	if stats.Applied != 0 {
-		t.Fatalf("stats.Applied = %d, want 0 (pre-flight must run before the apply loop)", stats.Applied)
-	}
-	if n := countRegularFilesTest(t, guardDir); n != 0 {
-		t.Fatalf("%d file(s) written under the data dir; the pre-flight refusal must mutate nothing", n)
-	}
-}
-
-func countRegularFilesTest(t *testing.T, dir string) int {
-	t.Helper()
-	n := 0
-	if err := filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for range 2 {
+		stats, err := ReplayRecords(mgr, records)
+		if !errors.Is(err, ErrUnsupportedRecord) || !strings.Contains(err.Error(), "gin") {
+			t.Fatalf("err = %v, want the refusal of gin", err)
 		}
-		if d.Type().IsRegular() {
-			n++
+		if stats.Applied != 1 {
+			t.Fatalf("stats.Applied = %d, want the record before the refused one", stats.Applied)
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
-	return n
 }

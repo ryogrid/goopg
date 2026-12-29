@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // The prepared-transaction registry: twophase.c's TwoPhaseState, as far as
@@ -42,6 +43,8 @@ type twoPhaseRegistry struct {
 	byXID   map[storage.TransactionID]*PreparedXact
 	subToXx map[storage.TransactionID]storage.TransactionID
 	dir     string // <datadir>/pg_twophase, "" = no files
+	// preparing is held from the PREPARE record until it is in byXID.
+	preparing sync.RWMutex
 }
 
 // TwoPhaseDirName is the data-directory subdirectory holding the state files.
@@ -163,6 +166,22 @@ func (m *Manager) RemoveTwoPhaseFile(xid storage.TransactionID) {
 	}
 }
 
+// DelayCheckpoint holds back the part of a checkpoint that saves prepared
+// transactions and replication origins until done is called. PREPARE calls it
+// before it writes its record (DELAY_CHKPT_START in EndPrepare): a redo point
+// behind the record with a state that is not registered yet would lose it.
+func (m *Manager) DelayCheckpoint() (done func()) {
+	m.twoPhase.preparing.RLock()
+	return m.twoPhase.preparing.RUnlock
+}
+
+// WaitDelayedCheckpoint waits for the callers of DelayCheckpoint.
+func (m *Manager) WaitDelayedCheckpoint() {
+	m.twoPhase.preparing.Lock()
+	//lint:ignore SA2001 empty critical section is the barrier
+	m.twoPhase.preparing.Unlock()
+}
+
 // CheckPointTwoPhase is CheckPointTwoPhase(redo_horizon): every prepared
 // transaction whose PREPARE record ended at or before the checkpoint's redo
 // point, and whose state is not yet on disk, is written to pg_twophase/ and
@@ -188,7 +207,7 @@ func (m *Manager) CheckPointTwoPhase(redo uint64) error {
 	}
 	if wrote {
 		if d, err := os.Open(r.dir); err == nil {
-			_ = d.Sync()
+			_ = file.Sync(d)
 			_ = d.Close()
 		}
 	}
@@ -213,7 +232,7 @@ func writeTwoPhaseFile(dir string, xid storage.TransactionID, state []byte) erro
 		f.Close()
 		return fmt.Errorf("could not write file %q: %w", path, err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		return fmt.Errorf("could not fsync file %q: %w", path, err)
 	}

@@ -62,7 +62,9 @@ func prepareGroupingSets(s *parser.SelectStmt) {
 	union := make([]parser.Expr, 0, len(s.GroupBy))
 	for _, set := range spec.Sets {
 		for _, e := range set {
-			k := qualifiedGroupKey(resolveOrderBySubstitution(e, s.Targets))
+			// Whether a name means a column of FROM or of the select list is not known
+			// here: buildAggregateStage finds the names of one column.
+			k := qualifiedGroupKey(e)
 			if seen[k] {
 				continue
 			}
@@ -73,31 +75,17 @@ func prepareGroupingSets(s *parser.SelectStmt) {
 	s.GroupBy = union
 }
 
-// groupExprSlot finds the aggregate output slot a grouping-set member (or a
-// GROUPING argument) occupies. It consults the qualifier-aware key first for
-// the M0125-0044 reason — every alias of a self-joined table shares the blind
-// key — and falls back to the blind one, which is what an unqualified SELECT
-// reference matches on.
-func groupExprSlot(e parser.Expr, targets []parser.ResTarget, byExpr, byQual map[string]int) (int, bool) {
-	g := resolveOrderBySubstitution(e, targets)
-	if idx, ok := byQual[qualifiedGroupKey(g)]; ok {
-		return idx, true
-	}
-	idx, ok := byExpr[parserExprKey(g)]
-	return idx, ok
-}
-
 // groupingSetIndices maps each expanded grouping set onto the ascending list
 // of GroupExprs slots active in it. The empty set (the grand total) maps to an
 // empty — not nil — slice, so the executor can tell "no active columns" from
 // "not a grouping-sets aggregate".
-func groupingSetIndices(spec *parser.GroupingSetsSpec, targets []parser.ResTarget, byExpr, byQual map[string]int) ([][]int, error) {
+func groupingSetIndices(spec *parser.GroupingSetsSpec, written map[string]int) ([][]int, error) {
 	out := make([][]int, 0, len(spec.Sets))
 	for _, set := range spec.Sets {
 		idxs := make([]int, 0, len(set))
 		seen := map[int]bool{}
 		for _, e := range set {
-			idx, ok := groupExprSlot(e, targets, byExpr, byQual)
+			idx, ok := written[qualifiedGroupKey(e)]
 			if !ok {
 				// Unreachable via the parser — prepareGroupingSets built
 				// s.GroupBy from these very expressions — but a silent
@@ -160,7 +148,7 @@ func sortIntsAscending(a []int) {
 	}
 }
 
-// groupingCallMasks computes GROUPING(args...)'s value for every grouping set:
+// groupingCallMasksSlots computes GROUPING(args...)'s value for every grouping set:
 // bit i counting from the RIGHTMOST argument is 1 iff that argument is not
 // part of the set that produced the row (PostgreSQL's GroupingFunc, see
 // src/backend/executor/execExprInterp.c ExecEvalGroupingFunc and the
@@ -168,18 +156,21 @@ func sortIntsAscending(a []int) {
 //
 // PostgreSQL rejects an argument that is not a grouping expression of this
 // query level with 42803; so does this.
-func groupingCallMasks(gc *parser.GroupingCall, sets [][]int, targets []parser.ResTarget, byExpr, byQual map[string]int) ([]int64, error) {
-	masks, _, err := groupingCallMasksSlots(gc, sets, targets, byExpr, byQual)
-	return masks, err
-}
-
-// groupingCallMasksSlots is groupingCallMasks that also returns each
-// argument's GroupExprs index (Aggregate.GroupingMaskSlots, M0146-0005cf).
-func groupingCallMasksSlots(gc *parser.GroupingCall, sets [][]int, targets []parser.ResTarget, byExpr, byQual map[string]int) ([]int64, []int, error) {
+//
+// It also returns each argument's GroupExprs index (Aggregate.GroupingMaskSlots,
+// M0146-0005cf). An argument is an expression over FROM: no name in it means a column of
+// the select list. bound has the slots by boundGroupKey.
+func groupingCallMasksSlots(gc *parser.GroupingCall, sets [][]int, ctx *resolveContext, bound map[string]int) ([]int64, []int, error) {
 	slots := make([]int, len(gc.Args))
 	for i, a := range gc.Args {
-		idx, ok := groupExprSlot(a, targets, byExpr, byQual)
+		idx, ok := bound[boundGroupKey(a, ctx)]
+		if hasParserSublink(a) {
+			idx, ok = bound[boundSublinkKey(a, ctx)]
+		}
 		if !ok {
+			if _, err := resolveExpr(a, ctx); err != nil {
+				return nil, nil, err
+			}
 			return nil, nil, &PlanError{
 				Pos:     a.Pos(),
 				Code:    "42803",

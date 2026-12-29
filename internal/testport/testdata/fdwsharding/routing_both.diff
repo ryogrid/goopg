@@ -1,0 +1,4 @@
+#### 62 vector
+# SELECT * FROM places('{oidvector}', '(g||'' ''||g+1)::oidvector');
+-43 47 36 49 39 49 37|aacb613e39d74ca17b1d84a5ed8b0551
++XX000|expected bytes for oidvector, got kind 3

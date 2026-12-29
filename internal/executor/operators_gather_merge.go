@@ -101,10 +101,10 @@ type gatherMergeOp struct {
 	selfCancelled bool
 
 	// ownsSharedBuilds — see gatherOp; P8 hash tables published on ctx.
-	ownsSharedBuilds bool
-	// ownsParallelHash records that this Gather published Parallel Hash
-	// build states on ctx (M0146-0002) and must retract them at Close.
-	ownsParallelHash bool
+	ownsSharedBuilds map[*optimizer.Join]*sharedHashBuild
+	// ownsParallelHash is what this Gather published: Parallel Hash
+	// build states on ctx (M0146-0002), which it retracts at Close.
+	ownsParallelHash map[*optimizer.Join]*parallelHashBuild
 
 	// EX0-03b (new): scope is the instrumenter active on this op's own
 	// Build() call, handed over by maybeInstrument (instrumentScopeCarrier).
@@ -219,8 +219,8 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 	if n < 0 {
 		n = 0
 	}
-	if n > ctx.MaxParallelWorkers {
-		n = ctx.MaxParallelWorkers
+	if n > ctx.limits().MaxParallelWorkers {
+		n = ctx.limits().MaxParallelWorkers
 	}
 	if n < 0 {
 		n = 0
@@ -241,8 +241,8 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 		return err
 	}
 	if prebuilt != nil {
-		ctx.SharedHashBuilds = prebuilt
-		o.ownsSharedBuilds = true
+		ctx.SharedHashBuilds = withShared(ctx.SharedHashBuilds, prebuilt)
+		o.ownsSharedBuilds = prebuilt
 	}
 
 	// S5.6, via the shared claim set: pre-build the bitmap once so every
@@ -294,7 +294,7 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 
 	// Leader participation: with zero workers it is not optional, or the node
 	// returns nothing.
-	if n == 0 || ctx.ParallelLeaderParticipation {
+	if n == 0 || ctx.limits().ParallelLeaderParticipation {
 		// EX0-03b: leader Open-time instrumented site — fresh table into
 		// slot n.
 		child, err := o.buildChildForSlot(n, nil)
@@ -665,6 +665,7 @@ func (o *gatherMergeOp) Close() error {
 	// carrier, copying only rows/loops/time per node.
 	foldGatherWorkerStats(o.ctx, o.workerTables)
 	foldPrebuildStats(o.ctx, o.prebuildTable)
+	foldPrebuildUsage(o.ctx, o.plan.Child, o.prebuildTable)
 	o.prebuildTable = nil
 
 	for _, w := range o.workers {
@@ -674,16 +675,16 @@ func (o *gatherMergeOp) Close() error {
 		a.Release()
 	}
 	o.workers, o.arenas = nil, nil
-	if o.ownsParallelHash && o.ctx != nil {
+	if o.ownsParallelHash != nil && o.ctx != nil {
 		// Retract after the join: no participant can still be reading.
 		// A spilled build's batch files go with it (M0146-0090).
-		releaseParallelHashBuilds(o.ctx)
-		o.ownsParallelHash = false
+		releaseParallelHashBuilds(o.ctx, o.ownsParallelHash)
+		o.ownsParallelHash = nil
 	}
-	if o.ownsSharedBuilds && o.ctx != nil {
+	if o.ownsSharedBuilds != nil && o.ctx != nil {
 		// E-09a: retract and unlink the batch files after the join.
-		releaseSharedHashBuilds(o.ctx)
-		o.ownsSharedBuilds = false
+		releaseSharedHashBuilds(o.ctx, o.ownsSharedBuilds)
+		o.ownsSharedBuilds = nil
 	}
 
 	if o.sortErr != nil {

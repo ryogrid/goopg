@@ -1,0 +1,37 @@
+-- The schema public with another name, before and after a restart.
+create table x (a int primary key, b int);
+create view xv as select a from x;
+insert into x values (1, 1);
+create table t (m int, i int) partition by list (m);
+create table t1 partition of t for values in (1);
+insert into t values (1, 1);
+create sequence sq;
+alter schema public rename to pub2;
+select * from pub2.x;
+select * from x;
+set search_path = pub2;
+select * from x;
+select * from xv;
+insert into x values (1, 2);
+set enable_seqscan = off;
+explain (costs off) select * from x where a = 1;
+select tableoid::regclass, * from t;
+create table x (a int);
+create schema public;
+create table public.x (z int);
+select * from x;
+select * from public.x;
+select nextval('sq');
+\restart
+set search_path = pub2;
+select * from x;
+select * from public.x;
+select * from xv;
+insert into x values (1, 2);
+select tableoid::regclass, * from t order by i;
+alter schema public rename to p3;
+alter schema pub2 rename to public;
+reset search_path;
+select * from x;
+select * from p3.x;
+select n.nspname, c.relname from pg_class c join pg_namespace n on n.oid = relnamespace where nspname in ('p3', 'public') order by 1, 2;

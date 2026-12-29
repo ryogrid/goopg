@@ -446,7 +446,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	// and anti-joined catalog_sales before web_sales. Nested pull-ups (a body's
 	// own sublinks) keep the flat append: their JoinExprs sit inside the parent
 	// body's rarg, which this fold does not model.
-	ctx.joinlist, pos = foldPulledBodyLeaves(ctx.joinlist, pos, pu.bodies, defaultCollapseLimits().joinCollapseLimit)
+	ctx.joinlist, pos = foldPulledBodyLeaves(ctx.joinlist, pos, pu.bodies, collapseLimitsOf(ctx.settings).joinCollapseLimit)
 	pu.nLeaves = pos - pu.base
 	if _, _, ok := ctx.joinlist.leafRange(); !ok && len(pu.onPulled) > 0 {
 		// The leaves of a part of the list have to follow each other. Those of
@@ -631,7 +631,7 @@ func existsPullupConjunct(c Expr) (*ExistsExpr, bool, bool) {
 // at, so a corpus run says which arm to build next instead of which arm looks
 // biggest. It is "" on success.
 func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	mode := parent.pullupModes[pullupKeyOf(ex.Subquery)]
+	mode := parent.pullupModes[pullupKeyOf(ex.Subquery, cat)]
 	if mode == pullupKeep {
 		return nil, "exists-kept", false
 	}
@@ -745,7 +745,7 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
-		if where, err = foldQualConstants(where, cat); err != nil {
+		if where, err = foldWhere(where, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
 	}
@@ -791,6 +791,12 @@ func reduceBodyJoins(sub *parser.SelectStmt, equals bool, cat catalog.Catalog) *
 	from, changed := reduceFromJoins(sub.FromExprs, conds, cat)
 	if !changed {
 		return sub
+	}
+	if st := planStateOf(cat); st != nil && len(from) > 0 {
+		if st.reducedFrom == nil {
+			st.reducedFrom = map[*parser.FromExpr]*parser.FromExpr{}
+		}
+		st.reducedFrom[&from[0]] = &sub.FromExprs[0]
 	}
 	out := *sub
 	out.FromExprs = from
@@ -1149,14 +1155,20 @@ func exprReadsLevel(e Expr, level int) bool {
 
 // pullupKey identifies the body of a sublink. planExistsExpr hands out a new copy
 // of the statement at each planning, which has the FROM list of the original.
+// reduceBodyJoins makes a new list, planState.reducedFrom has the original.
 type pullupKey struct {
 	exprs *parser.FromExpr
 	vars  *parser.RangeVar
 }
 
-func pullupKeyOf(s *parser.SelectStmt) (k pullupKey) {
+func pullupKeyOf(s *parser.SelectStmt, cat catalog.Catalog) (k pullupKey) {
 	if s != nil && len(s.FromExprs) > 0 {
 		k.exprs = &s.FromExprs[0]
+		if st := planStateOf(cat); st != nil {
+			for from := st.reducedFrom[k.exprs]; from != nil; from = st.reducedFrom[from] {
+				k.exprs = from
+			}
+		}
 	} else if s != nil && len(s.From) > 0 {
 		k.vars = &s.From[0]
 	}
@@ -1169,7 +1181,7 @@ func (ctx *resolveContext) demotePullup(pb *jtPulledBody) bool {
 	if pb == nil {
 		return false
 	}
-	key := pullupKeyOf(pb.subquery)
+	key := pullupKeyOf(pb.subquery, ctx.cat)
 	if key == (pullupKey{}) || ctx.pullupModes[key] == pullupKeep {
 		return false
 	}
@@ -1277,7 +1289,7 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 		return nil, nil, "body-leaf-count-mismatch", false
 	}
 	for _, l := range leaves {
-		if _, isScan := l.(*SeqScan); isScan {
+		if scan, isScan := l.(*SeqScan); isScan && scan.TableSample == nil {
 			continue
 		}
 		if _, isForeign := l.(*ForeignScan); isForeign {
@@ -1880,7 +1892,7 @@ func rebasePulledQual(q Expr, pb *jtPulledBody, pullSpans []leafSpan, emittingTo
 					failed = true
 					return x
 				}
-				return &ColumnRef{pos: r.pos, Index: r.Index, Name: r.Name, Type: r.Type, SourceTableIdx: r.SourceTableIdx}
+				return &ColumnRef{pos: r.pos, Index: r.Index, Name: r.Name, Type: r.Type, SourceTableIdx: r.SourceTableIdx, DomainTypeOID: r.DomainTypeOID, DomainElemOID: r.DomainElemOID}
 			}
 			return x
 		},
@@ -2263,7 +2275,7 @@ func readsOwnLevel(operand Expr) bool {
 // must be a single non-star expression, because the synthesised equality
 // needs exactly one body column to bind to.
 func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	mode := parent.pullupModes[pullupKeyOf(in.Subquery)]
+	mode := parent.pullupModes[pullupKeyOf(in.Subquery, cat)]
 	if mode == pullupKeep {
 		return nil, "any-kept", false
 	}
@@ -2322,7 +2334,7 @@ func pullUpFlatAnyBody(in *InExpr, sub *parser.SelectStmt, parent *resolveContex
 		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
-		if where, err = foldQualConstants(where, cat); err != nil {
+		if where, err = foldWhere(where, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
 	}

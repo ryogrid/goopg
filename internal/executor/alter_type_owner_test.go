@@ -50,6 +50,7 @@ func TestAlterTypeOwnerTo(t *testing.T) {
 	if err := runDDL(t, ctx, `ALTER TYPE ownertest_enum OWNER TO typeowner`); err != nil {
 		t.Fatalf("ALTER TYPE ... OWNER TO (enum): %v", err)
 	}
+	et, _ = im.LookupEnum("ownertest_enum") // another one after each change
 	if et.OwnerOrDefault() != wantOID {
 		t.Errorf("enum OwnerOrDefault() after OWNER TO = %d, want %d", et.OwnerOrDefault(), wantOID)
 	}
@@ -106,8 +107,8 @@ func TestAlterTypeRenameToComposite(t *testing.T) {
 	if ct == nil {
 		t.Fatal("renamed composite type not found via LookupCompositeType")
 	}
-	if len(ct.Fields) != 1 || ct.Fields[0].Name != "x" {
-		t.Errorf("Fields after rename = %+v, want [{x ...}] (rename must preserve fields)", ct.Fields)
+	if len(ct.Attrs) != 1 || ct.Attrs[0].Name != "x" {
+		t.Errorf("Fields after rename = %+v, want [{x ...}] (rename must preserve fields)", ct.Attrs)
 	}
 }
 

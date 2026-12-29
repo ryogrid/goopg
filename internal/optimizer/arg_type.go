@@ -70,6 +70,8 @@ func (a argTyper) expr(e Expr) uint32 {
 		return x.DomainTypeOID
 	case *OuterColumnRef:
 		return x.DomainTypeOID
+	case *CaseTestExpr:
+		return x.TypeOID
 	case *ParamRef:
 		return a.named(x.Type)
 	case *CollateExpr:
@@ -87,11 +89,24 @@ func (a argTyper) expr(e Expr) uint32 {
 		return x.RowTypeOID
 	case *SubqueryExpr:
 		if !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
-			return a.named(x.Plan.Output()[0].Type)
+			out := x.Plan.Output()[0]
+			if out.Domain.Type != 0 {
+				return out.Domain.Type
+			}
+			return a.named(out.Type)
 		}
 		if x.Plan != nil && len(x.Plan.Output()) > 1 {
 			return parsefunc.RecordOID // compared with a row, column by column
 		}
+	case *ArraySubqueryExpr:
+		d := x.Plan.Output()[0].Domain
+		if d.Type != 0 && d.Elem == 0 {
+			if t := a.c.Type(d.Type); t != nil {
+				return t.Array
+			}
+			return 0
+		}
+		return d.Type
 	case *UnaryOp:
 		switch x.Op {
 		case parser.OpUnaryNeg:
@@ -115,6 +130,9 @@ func (a argTyper) expr(e Expr) uint32 {
 	case *CaseExpr:
 		if x.PlaceHolder {
 			return a.typeOf(x.Whens[0].Then)
+		}
+		if l, _, ok := UserNullIf(x); ok {
+			return a.typeOf(l)
 		}
 		rest := make([]Expr, 0, len(x.Whens)+1)
 		if x.Else != nil {
@@ -152,6 +170,9 @@ func (a argTyper) call(x *FuncCall) uint32 {
 	if x.ResultOID != 0 {
 		return x.ResultOID
 	}
+	if x.Variadic && x.Op == nil && x.ReturnType == "" {
+		return parsefunc.BuiltinNameResult(x.Name)
+	}
 	if x.Star || x.Variadic || x.Op != nil {
 		return 0
 	}
@@ -183,18 +204,38 @@ func (a argTyper) call(x *FuncCall) uint32 {
 			return t.Array
 		}
 		return 0
-	case "array_slice":
-		return a.typeOf(x.Args[0])
+	case "array_slice": // transformContainerType
+		switch t := a.c.GetBaseType(a.typeOf(x.Args[0])); t {
+		case parsefunc.Int2VectorOID:
+			return a.c.Type(catalog.OIDInt2).Array
+		case parsefunc.OIDVectorOID:
+			return a.c.Type(catalog.OIDOID).Array
+		default:
+			return t
+		}
 	case "array_subscript":
 		return a.c.GetElementType(a.c.GetBaseType(a.typeOf(x.Args[0])))
 	case "coalesce", "greatest", "least":
 		return a.common(x.Args)
 	case "nullif":
-		if len(x.Args) == 2 {
-			return a.typeOf(x.Args[0])
+		if len(x.Args) == 2 { // the operator takes the base type of a domain
+			return a.c.GetBaseType(a.typeOf(x.Args[0]))
 		}
-	case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
-		"current_user", "session_user", "current_role", "user", "current_catalog", "current_schema", "system_user", "row", "grouping":
+	case "current_date": // SQLValueFunction
+		return catalog.OIDDate
+	case "current_time":
+		return catalog.OIDTimeTZ
+	case "current_timestamp":
+		return catalog.OIDTimestampTZ
+	case "localtime":
+		return catalog.OIDTime
+	case "localtimestamp":
+		return catalog.OIDTimestamp
+	case "current_user", "session_user", "current_role", "user", "current_catalog", "current_schema":
+		return catalog.OIDName
+	case "grouping":
+		return parsefunc.Int4OID
+	case "system_user", "row":
 		return 0
 	}
 	schema := ""

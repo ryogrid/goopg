@@ -9,15 +9,19 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 )
 
 // setVariable stores v in the variable name, which has the slot idx.
 func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Datum) error {
-	if strings.HasPrefix(name, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
-		frame.trig.changed = true
+	if frame.isTriggerField(name) {
+		if strings.HasPrefix(name, "_new_") {
+			frame.trig.changed = true
+		}
+		// The slot of the field has the type below the domain.
 		for i, c := range frame.trig.Cols {
-			if c.DeclaredTypeName != "" && c.Name == name[len("_new_"):] {
+			if c.Name == name[len("_new_"):] {
 				if err := frame.trig.checkDomain(ctx, i, v); err != nil {
 					return err
 				}
@@ -28,33 +32,73 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 		return err
 	}
 	frame.values[idx] = v
-	// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
-	// embedded SQL (substituteTriggerRefs in execPLpgSQLEmbeddedSQL)
-	// observes the mutation within the trigger body. M0100-0005aa.
-	// The row of the caller stays as it is: RETURNING and later triggers
-	// read it.
-	if frame.trig != nil {
-		if strings.HasPrefix(name, "_old_") && frame.trig.OldRow != nil {
-			col := name[len("_old_"):]
-			for i, c := range frame.trig.Cols {
-				if c.Name == col && i < len(frame.trig.OldRow) {
-					frame.trig.OldRow = slices.Clone(frame.trig.OldRow)
-					frame.trig.OldRow[i] = v
-					break
-				}
-			}
-		} else if strings.HasPrefix(name, "_new_") && frame.trig.NewRow != nil {
-			col := name[len("_new_"):]
-			for i, c := range frame.trig.Cols {
-				if c.Name == col && i < len(frame.trig.NewRow) {
-					frame.trig.NewRow = slices.Clone(frame.trig.NewRow)
-					frame.trig.NewRow[i] = v
-					break
-				}
-			}
+	if v.IsNull() && frame.isTriggerRow(name) {
+		frame.forgetTriggerRow(name)
+	}
+	frame.syncTriggerRow(ctx, name)
+	return nil
+}
+
+// keepTriggerRow puts the fields of OLD or NEW, which was assigned as a whole, into the row.
+func (f *plpgsqlFrame) keepTriggerRow(name string) {
+	old := f.trig.NewRow
+	if name == "old" {
+		old = f.trig.OldRow
+	}
+	row := make(Row, max(len(old), len(f.trig.Cols)))
+	copy(row, old)
+	for i, c := range f.trig.Cols {
+		if idx, ok := f.lookup("_" + name + "_" + c.Name); ok {
+			row[i] = f.values[idx]
 		}
 	}
-	return nil
+	if name == "old" {
+		f.trig.OldRow = row
+	} else {
+		f.trig.NewRow, f.trig.changed = row, true
+	}
+}
+
+// forgetTriggerRow makes OLD or NEW a row that there is none of, as `new := NULL` does.
+func (f *plpgsqlFrame) forgetTriggerRow(name string) {
+	if name == "old" {
+		f.trig.OldRow = nil
+	} else {
+		f.trig.NewRow, f.trig.changed = nil, true
+	}
+	for _, c := range f.trig.Cols {
+		if idx, ok := f.lookup("_" + name + "_" + c.Name); ok {
+			f.values[idx] = NullDatum
+		}
+	}
+}
+
+// syncTriggerRow puts the value of the variable name, if it is a field of OLD or NEW,
+// into the row, for the statements that read it whole. A row that the event does not
+// have is one from then on. The caller's row stays as it is: RETURNING and later
+// triggers read it.
+func (f *plpgsqlFrame) syncTriggerRow(ctx *Context, name string) {
+	if !f.isTriggerField(name) {
+		return
+	}
+	row, prefix := &f.trig.OldRow, "_old_"
+	if strings.HasPrefix(name, "_new_") {
+		row, prefix = &f.trig.NewRow, "_new_"
+	}
+	if *row = slices.Clone(*row); *row == nil {
+		*row = make(Row, len(f.trig.Cols))
+		for i := range *row {
+			(*row)[i] = NullDatum
+		}
+	}
+	for i, c := range f.trig.Cols {
+		if idx, ok := f.lookup(name); ok && c.Name == name[len(prefix):] && i < len(*row) {
+			(*row)[i] = f.values[idx]
+		}
+	}
+	if whole, ok := f.lookup(prefix[1:4]); ok {
+		f.values[whole] = NewStringDatum(rowToCompositeText(ctx, f.trig.Cols, *row))
+	}
 }
 
 // fieldOf finds a field of the composite variable name: the slot of the variable, the
@@ -109,6 +153,24 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 	return nil
 }
 
+// recordToMove returns the value and the fields of the record variable that s assigns to
+// the variable idx of a composite type, whose fields take them one by one.
+func (f *plpgsqlFrame) recordToMove(ctx *Context, idx int, s *plpgsql.AssignStmt) (Datum, []catalog.Column) {
+	ref, ok := s.Value.(*parser.ColumnRef)
+	if !ok || f.isTriggerRow(s.Target) || f.types[idx].Name == "record" || !f.isRecordVar(s.Target) {
+		return NullDatum, nil
+	}
+	name, field, ok := f.resolveColumn(ref)
+	if !ok || field != "" {
+		return NullDatum, nil
+	}
+	from, ok := f.lookup(name)
+	if !ok || f.types[from].Name != "record" || f.types[from].IsArray || f.values[from].IsNull() {
+		return NullDatum, nil
+	}
+	return f.values[from], f.recordTypes(ctx, ref)
+}
+
 // noField is the error for a field that the record variable name does not have.
 func (f *plpgsqlFrame) noField(variable, field string) error {
 	if err := f.checkAssigned(variable); err != nil {
@@ -134,7 +196,7 @@ func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, ty
 	if err != nil {
 		return err
 	}
-	if whole, _, err = coerceDomains(ctx, whole, f.types[idx], false, 0); err != nil {
+	if err := checkOwnDomain(ctx, whole, f.types[idx]); err != nil {
 		return err
 	}
 	f.values[idx] = whole
@@ -143,6 +205,21 @@ func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, ty
 		f.values[sub] = v
 	}
 	return nil
+}
+
+// checkOwnDomain checks v, of which a part has changed, if typ is a domain itself. The
+// other parts are not checked again (expanded_record_set_field).
+func checkOwnDomain(ctx *Context, v Datum, typ catalog.Type) error {
+	if typ.IsArray {
+		return nil
+	}
+	c, err := domainOfType(ctx, typ.Name)
+	if c == nil || err != nil {
+		return err
+	}
+	own := *c
+	own.parts = false
+	return own.check(ctx, v)
 }
 
 // assignPart runs an assignment to a part of a variable.
@@ -194,7 +271,8 @@ func jsonbSubscript(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, er
 	if pe != nil {
 		t = optimizer.ExprType(pe)
 	}
-	to, err := optimizer.JSONBSubscriptType(ctxPlanCatalog(ctx), t)
+	c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+	to, err := optimizer.JSONBSubscriptType(c, c.TypeOID(t))
 	if err != nil {
 		return NullDatum, planErrorAsExec(err)
 	}
@@ -239,7 +317,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 				return NullDatum, ctx.inErrContext(src, func() error { return ee })
 			}
 			if err != nil {
-				return NullDatum, frame.assignError(ctx, e, err)
+				return NullDatum, frame.assignError(ctx, e, typ, err)
 			}
 			row = append(row, v)
 			continue
@@ -249,7 +327,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 			v, err = plpgsqlAssignCoerce(v, typ, 0, "array subscript", ctx)
 		}
 		if err != nil {
-			return NullDatum, frame.assignError(ctx, e, err)
+			return NullDatum, frame.assignError(ctx, e, typ, err)
 		}
 		row = append(row, v)
 	}
@@ -258,13 +336,18 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 		v, err = plpgsqlAssignCoerce(v, part.Type, 0, "field "+name, ctx)
 	}
 	if err != nil {
-		return NullDatum, frame.assignError(ctx, s.Value, err)
+		return NullDatum, frame.assignError(ctx, s.Value, part.Type, err)
 	}
 	row[1] = v
 	out, err := evalExpr(part.Store, row, ctx)
 	if err != nil {
 		return NullDatum, err
 	}
-	out, _, err = coerceDomains(ctx, out, typ, false, 0)
-	return out, err
+	if c, err := domainOfType(ctx, typ.Name); err != nil || c != nil && c.base.IsArray {
+		if err == nil { // the domain has the length of the elements
+			out, _, err = coerceDomains(ctx, out, typ, false, 0)
+		}
+		return out, err
+	}
+	return out, checkOwnDomain(ctx, out, typ)
 }

@@ -240,18 +240,16 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 			return c.hashRange(text, seed, true)
 		}
 	}
-	if fields, ok := compositeKeyFields(ctx, typ.Name); ok {
+	if fields, ok := compositeKeyFields(ctx, typ); ok {
 		return hashRecordExtended(ctx, fields, d, seed)
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
-		for _, v := range et.Values {
-			if v.Label == d.StringValue() {
-				return hashUint32Extended(v.OID, seed), nil
-			}
+		if v := labelOfValue(ctx.inMemory(), et, d.StringValue()); v != nil {
+			return hashUint32Extended(v.OID, seed), nil
 		}
 		return 0, fmt.Errorf("enum %s has no value %s", typ.Name, d.StringValue())
 	}
-	raw, err := encodeValuePG(typ, d)
+	raw, err := encodeValuePGCtx(typ, d, ctx, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -303,7 +301,7 @@ func hashTID(tid storage.ItemPointer, seed uint64) uint64 {
 
 // rangeHashes has the flags of a range and the hashes of its bounds.
 func rangeHashes(ctx *Context, typeName, text string, seed uint64) (flags uint32, hashes [2]uint64, err error) {
-	r, err := rangeDeserialize(typeName, text, 0, ctx)
+	r, err := rangeDeserialize(typeName, NewStringDatum(text), 0, ctx)
 	if err != nil {
 		return 0, hashes, err
 	}
@@ -358,7 +356,7 @@ func hashRecordExtended(ctx *Context, fields []catalog.Column, d Datum, seed uin
 // setPartitionHash chooses the extended hash function of a key column.
 func setPartitionHash(im *catalog.InMemory, parent *catalog.Table, col *partition.KeyCol, opclass string) {
 	if opclass != "" {
-		if oid, ok := im.LookupOpClassSupportProcOID(opclass, 405, 2); ok {
+		if oid, ok := im.LookupOpClassSupportProcOID(opclass, 405, 2, parent.DBOid); ok {
 			col.Hash = func(env partition.Env, v partition.Value, seed uint64) (uint64, error) {
 				n, err := callPartitionSupport(partitionEnv(env, im), parent, oid, v.V.(Datum), NewIntDatum(int64(seed)))
 				return uint64(n), err

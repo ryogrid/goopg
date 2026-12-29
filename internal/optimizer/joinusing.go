@@ -32,6 +32,7 @@ func mergeColumn(pos int, typ parser.JoinType, col string, bindings []rangeBindi
 		return err
 	}
 	pair := []Expr{l, r}
+	lt, rt := exprType(l), exprType(r)
 	if err := coerceCommonType("JOIN/USING", pair); err != nil {
 		// transformJoinUsingClause has looked for the operator before.
 		return &PlanError{Code: "42883", Message: fmt.Sprintf("operator does not exist: %s = %s",
@@ -40,6 +41,14 @@ func mergeColumn(pos int, typ parser.JoinType, col string, bindings []rangeBindi
 	}
 	if err, ok := checkComparisonExists(leftCtx.cat, 0, "=", l, r).(*PlanError); ok {
 		return err
+	}
+	if typeNameWithArray(lt) != typeNameWithArray(rt) || !slices.Equal(lt.Args, rt.Args) { // select_common_typmod
+		for i, t := range []catalog.Type{lt, rt} {
+			if pair[i] == []Expr{l, r}[i] && len(t.Args) > 0 {
+				name := typeNameWithArray(withoutTypmod(t))
+				pair[i] = &CastExpr{pos: pos, Operand: pair[i], TargetType: name, SourceType: name}
+			}
+		}
 	}
 	var e Expr
 	carriers := bindings[:len(leftCtx.bindings)]
@@ -150,7 +159,7 @@ func addUsingAlias(j parser.JoinExpr, using []string, ctx *resolveContext) error
 		if err != nil {
 			return err
 		}
-		u.table.Columns = append(u.table.Columns, catalog.Column{Name: name, Type: exprType(e)})
+		u.table.Columns = append(u.table.Columns, catalog.Column{Name: name, Type: exprType(e), Domain: domainOf(ctx.cat, e)})
 		u.cols = append(u.cols, shiftMergedColumn(e, -first.offset, 0))
 	}
 	first.usingAs = append(slices.Clip(first.usingAs), u)

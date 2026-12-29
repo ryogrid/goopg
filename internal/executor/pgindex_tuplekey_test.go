@@ -33,11 +33,11 @@ import (
 func tupleKeyIndex(t *testing.T, tbl *catalog.Table, cols ...string) (*nbtree.PGIndexKeyDesc, []*catalog.Column, *catalog.Index) {
 	t.Helper()
 	idx := &catalog.Index{Name: "i", Table: tbl, Method: "btree", Columns: cols}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(nil, idx)
 	if err != nil {
 		t.Fatalf("buildPGIndexKeyDesc(%v): %v", cols, err)
 	}
-	keyCols := pgIndexKeyColumns(idx)
+	keyCols := pgIndexKeyColumns(nil, idx)
 	if len(keyCols) != len(cols) {
 		t.Fatalf("pgIndexKeyColumns resolved %d of %d key columns — it must agree with the descriptor", len(keyCols), len(cols))
 	}
@@ -116,7 +116,7 @@ func TestPGIndexTupleKeyOrdersEveryDescribableType(t *testing.T) {
 
 			keys := make([][]byte, len(tc.vals))
 			for i, v := range tc.vals {
-				k, hasNull, err := pgIndexTupleKey(desc, keyCols, []Datum{v}, tupleKeyHeapTID)
+				k, hasNull, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{v}, tupleKeyHeapTID)
 				if err != nil {
 					t.Fatalf("value %d: pgIndexTupleKey: %v", i, err)
 				}
@@ -253,7 +253,7 @@ func TestPGIndexKeyImagesStayPGFaithful(t *testing.T) {
 	}
 	// And the mapper must now DESCRIBE a numeric index (it refused before).
 	numIdx := &catalog.Index{Name: "i", Table: keyDescTable(col("k", "numeric")), Method: "btree", Columns: []string{"k"}}
-	if _, err := buildPGIndexKeyDesc(numIdx); err != nil {
+	if _, err := buildPGIndexKeyDesc(nil, numIdx); err != nil {
 		t.Errorf("numeric index refused: %v", err)
 	}
 
@@ -282,13 +282,13 @@ func TestPGIndexTupleKeyPrefixIsMinusInfinityBeyondItsAttributes(t *testing.T) {
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "a", "b")
 
 	full := func(a int64, b string) []byte {
-		k, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewIntDatum(a), NewStringDatum(b)}, tupleKeyHeapTID)
+		k, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewIntDatum(a), NewStringDatum(b)}, tupleKeyHeapTID)
 		if err != nil {
 			t.Fatalf("full key (%d,%q): %v", a, b, err)
 		}
 		return k
 	}
-	prefix, _, err := pgIndexTupleKey(desc, keyCols[:1], []Datum{NewIntDatum(5)}, storage.ItemPointer{})
+	prefix, _, err := pgIndexTupleKey(&Context{}, desc, keyCols[:1], []Datum{NewIntDatum(5)}, storage.ItemPointer{})
 	if err != nil {
 		t.Fatalf("prefix key: %v", err)
 	}
@@ -325,7 +325,7 @@ func TestPGIndexTupleKeyZeroTIDSortsBeforeEveryDuplicate(t *testing.T) {
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "a")
 
 	at := func(tid storage.ItemPointer) []byte {
-		k, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewIntDatum(42)}, tid)
+		k, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewIntDatum(42)}, tid)
 		if err != nil {
 			t.Fatalf("key: %v", err)
 		}
@@ -351,19 +351,19 @@ func TestPGIndexTupleKeyZeroTIDSortsBeforeEveryDuplicate(t *testing.T) {
 func TestPGIndexTupleKeyNullAndDirectionFlags(t *testing.T) {
 	tbl := keyDescTable(col("a", "int4"))
 	idx := &catalog.Index{Name: "i", Table: tbl, Method: "btree", Columns: []string{"a"}}
-	keyCols := pgIndexKeyColumns(idx)
+	keyCols := pgIndexKeyColumns(nil, idx)
 
 	build := func(descending, nullsFirst bool) *nbtree.PGIndexKeyDesc {
 		idx.ColDescending = []bool{descending}
 		idx.ColNullsFirst = []bool{nullsFirst}
-		d, err := buildPGIndexKeyDesc(idx)
+		d, err := buildPGIndexKeyDesc(nil, idx)
 		if err != nil {
 			t.Fatalf("buildPGIndexKeyDesc: %v", err)
 		}
 		return d
 	}
 	keyFor := func(d *nbtree.PGIndexKeyDesc, v Datum) ([]byte, bool) {
-		k, hasNull, err := pgIndexTupleKey(d, keyCols, []Datum{v}, tupleKeyHeapTID)
+		k, hasNull, err := pgIndexTupleKey(&Context{}, d, keyCols, []Datum{v}, tupleKeyHeapTID)
 		if err != nil {
 			t.Fatalf("pgIndexTupleKey: %v", err)
 		}
@@ -405,11 +405,11 @@ func TestPGIndexTupleKeyFromRowProjectsByOrdinal(t *testing.T) {
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "b", "a") // key order != table order
 
 	row := Row{NewStringDatum("ignored"), NewIntDatum(9), NewStringDatum("bee")}
-	got, hasNull, err := pgIndexTupleKeyFromRow(desc, keyCols, row, tupleKeyHeapTID)
+	got, hasNull, err := pgIndexTupleKeyFromRow(&Context{}, desc, keyCols, row, tupleKeyHeapTID)
 	if err != nil || hasNull {
 		t.Fatalf("pgIndexTupleKeyFromRow: %v (hasNull=%v)", err, hasNull)
 	}
-	wantKey, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum("bee"), NewIntDatum(9)}, tupleKeyHeapTID)
+	wantKey, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewStringDatum("bee"), NewIntDatum(9)}, tupleKeyHeapTID)
 	if err != nil {
 		t.Fatalf("pgIndexTupleKey: %v", err)
 	}
@@ -422,7 +422,7 @@ func TestPGIndexTupleKeyRejectsWhatItCannotIndex(t *testing.T) {
 	tbl := keyDescTable(col("a", "text"))
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "a")
 
-	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewToastPointerDatum(make([]byte, 12))}, tupleKeyHeapTID); err == nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{testToastPointer()}, tupleKeyHeapTID); err == nil {
 		t.Errorf("an unresolved TOAST pointer was accepted as a key datum; PostgreSQL detoasts before index_form_tuple")
 	}
 	// Only what does not compress below BTMaxItemSize is refused, and only as
@@ -436,19 +436,19 @@ func TestPGIndexTupleKeyRejectsWhatItCannotIndex(t *testing.T) {
 		return string(b)
 	}
 	var size *nbtree.IndexRowSizeError
-	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(noise(4000))}, tupleKeyHeapTID); !errors.As(err, &size) {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewStringDatum(noise(4000))}, tupleKeyHeapTID); !errors.As(err, &size) {
 		t.Errorf("an incompressible 4000-byte entry: %v, want an IndexRowSizeError", err)
 	}
-	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(strings.Repeat("x", 4000))}, tupleKeyHeapTID); err != nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewStringDatum(strings.Repeat("x", 4000))}, tupleKeyHeapTID); err != nil {
 		t.Errorf("a compressible 4000-byte entry: %v", err)
 	}
 	long := noise(20000)
-	probe, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(long)}, storage.ItemPointer{})
+	probe, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewStringDatum(long)}, storage.ItemPointer{})
 	if err != nil {
 		t.Fatalf("a 20000-byte search value: %v", err)
 	}
 	for _, v := range []string{"", long[:10], long[:2000], long[:10] + "~", "~", strings.Repeat("x", 4000)} {
-		entry, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(v)}, tupleKeyHeapTID)
+		entry, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewStringDatum(v)}, tupleKeyHeapTID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -457,10 +457,10 @@ func TestPGIndexTupleKeyRejectsWhatItCannotIndex(t *testing.T) {
 			t.Errorf("%.12q against the long search value: %d, want %d (%v)", v, got, want, err)
 		}
 	}
-	if _, _, err := pgIndexTupleKey(desc, keyCols, nil, tupleKeyHeapTID); err == nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, nil, tupleKeyHeapTID); err == nil {
 		t.Errorf("a zero-attribute key was accepted")
 	}
-	if _, _, err := pgIndexTupleKey(nil, keyCols, []Datum{NewStringDatum("x")}, tupleKeyHeapTID); err == nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, nil, keyCols, []Datum{NewStringDatum("x")}, tupleKeyHeapTID); err == nil {
 		t.Errorf("a nil descriptor was accepted")
 	}
 }
@@ -481,8 +481,8 @@ func TestPGIndexKeyColumnsAgreesWithTheDescriptor(t *testing.T) {
 		{"no table", &catalog.Index{Name: "i", Columns: []string{"a"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cols := pgIndexKeyColumns(tc.idx)
-			_, err := buildPGIndexKeyDesc(tc.idx)
+			cols := pgIndexKeyColumns(nil, tc.idx)
+			_, err := buildPGIndexKeyDesc(nil, tc.idx)
 			if err == nil {
 				t.Fatalf("buildPGIndexKeyDesc accepted %s", tc.name)
 			}

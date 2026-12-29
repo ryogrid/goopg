@@ -1,0 +1,7 @@
+-- P18-170, P18-171: array || value has no length; "char"[] is stored with elements of one byte
+create table k(a char(3)[], b bpchar[], c "char"[], e "char", f varchar(3)[], n numeric(5,2)[]); insert into k values ('{ab,abc}', '{ab,abcde}', '{a,b,"",NULL}', 'x', '{a,ab}', '{1,2.5}'), ('{NULL}', '{}', '{{a,b},{c,d}}', '', '{}', null), (null, null, '{}', null, null, null);
+insert into k(c, e) values ('{"\\351",a}', '\351'); select c, e, ascii(e), c[1], c::text[] from k; select pg_column_size(c), pg_column_size(e) from k;
+create table k2 as select a || b as x, a || 'zz'::char(5) as y, f || 'abcde'::varchar as z, n || 3.14159 as n, f || f as ff, c || c as cc, a || a as aa from k; select attname, atttypid::regtype, atttypmod from pg_attribute where attrelid = 'k2'::regclass and attnum > 0 order by attnum; select * from k2;
+create view kv as select a || b as x, f || 'abcde'::varchar as z from k; select attname, atttypid::regtype, atttypmod from pg_attribute where attrelid = 'kv'::regclass and attnum > 0 order by attnum; select * from kv;
+create index on k (c); analyze k; select attname, n_distinct from pg_stats where tablename = 'k' order by attname; select c from k where c = '{a,b,"",NULL}'; select c from k where c is null or c[1] <> '\351' order by c;
+create type cc as (c "char"[], d char(2)[]); create table kc(r cc); insert into kc values (row('{ab,c}', '{ab,c}')); select r, (r).c from kc; update k set c[2] = 'zq' where a is not null returning c;

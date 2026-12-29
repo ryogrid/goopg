@@ -23,7 +23,7 @@ import (
 
 // joinRowCTID carries the heap tuple identifier captured for one left-side row
 // during the eager nested-loop drain. Used by lockRowsOp when the scan has
-// been closed before drainAndStamp runs (M0100-0010).
+// been closed before nextLocked runs (M0100-0010).
 type joinRowCTID struct {
 	rel     storage.RelFileNode
 	ptr     storage.ItemPointer
@@ -353,7 +353,7 @@ type joinOp struct {
 	// M0118-0009 (eval-plan-qual): when a downstream LockRows (FOR UPDATE OF
 	// <rel>) needs to lock a relation that ends up on the BUILD side of a lazy
 	// hash join, the build scan is drained + closed at Open so its currentTID
-	// is gone by the time lockRowsOp.drainAndStamp runs. preserveCTIDRel is set
+	// is gone by the time lockRowsOp.nextLocked runs. preserveCTIDRel is set
 	// by lockRowsOp.Open (before child Open) to that relation; when the build
 	// side contains it, the build loop captures each build row's heap ctid into
 	// lazyHashCTID (parallel to lazyHash) and nextLazy stamps it onto the
@@ -975,7 +975,7 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		return o.parallelBuildLazyHashTable(ctx, buildLeft)
 	}
 
-	buildStart := startHashBuild()
+	buildStart := startHashBuild(ctx)
 	if buildLeft {
 		if err := o.left.Open(ctx); err != nil {
 			return false, err
@@ -1033,7 +1033,7 @@ func (o *joinOp) recordBuildTime(ctx *Context, start hashBuildStart) {
 	if ns := time.Since(start.at).Nanoseconds(); ns > st.BuildTimeNs {
 		st.BuildTimeNs = ns
 	}
-	st.BuildTempWritten += tempBlocks.written.Load() - start.tempWritten
+	st.BuildTempWritten += ctx.tempWritten() - start.tempWritten
 }
 
 // releaseBatches drops the batch files a failed or finished join still owns.
@@ -1090,7 +1090,7 @@ const maxPresizeBuckets = 1 << 20
 func (o *joinOp) buildGeometry(ctx *Context, buildNode optimizer.Node, buildWidth int, buildIsLeft bool) hashsize.Sizing {
 	var workMem int64
 	if ctx != nil {
-		workMem = ctx.WorkMem
+		workMem = ctx.limits().WorkMem
 	}
 	// M0128-P3.2: read the post-qual row estimate from the plan — the join
 	// search's RelOptInfo.Rows already has baserestrictinfo selectivity applied,
@@ -2763,11 +2763,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	var accum *aggPartialAccum
 	if o.plan.Mode == optimizer.AggModeFinal && o.plan.PartialSource != nil {
 		accum = newAggPartialAccum()
-		if ctx.PartialAggStates == nil {
-			ctx.PartialAggStates = map[*optimizer.Aggregate]*aggPartialAccum{}
-		}
-		ctx.PartialAggStates[o.plan.PartialSource] = accum
-		defer delete(ctx.PartialAggStates, o.plan.PartialSource)
+		own := map[*optimizer.Aggregate]*aggPartialAccum{o.plan.PartialSource: accum}
+		ctx.PartialAggStates = withShared(ctx.PartialAggStates, own)
+		defer func() { ctx.PartialAggStates = withoutShared(ctx.PartialAggStates, own) }()
 	}
 
 	// EX3-05 Cut A: aggregate args/group keys/passthrough are evaluated
@@ -5321,6 +5319,12 @@ func (a *int128) addUint64(v uint64) {
 	a.hi += int64(c)
 }
 
+func (a *int128) subUint64(v uint64) {
+	var b uint64
+	a.lo, b = bits.Sub64(a.lo, v, 0)
+	a.hi -= int64(b)
+}
+
 func (a int128) big() *big.Int {
 	b := new(big.Int).SetInt64(a.hi)
 	b.Lsh(b, 64)
@@ -6411,12 +6415,15 @@ func userAggInitState(ua *catalog.UserAggregate, ctx *Context) (Datum, error) {
 	if ua.InitCond == nil {
 		return NullDatum, nil
 	}
-	ic := NewStringDatum(*ua.InitCond)
-	switch t := ua.SType; {
+	ic, t := NewStringDatum(*ua.InitCond), ua.SType
+	if ua.Actual != nil {
+		t = parsefunc.NewCatalog(ctxPlanCatalogBase(ctx)).GoopgTypeName(ua.Actual.State)
+	}
+	switch {
 	case strings.HasSuffix(t, "[]"), strings.HasPrefix(t, "any"), t == "internal":
 		return ic, nil // arrays are kept as text
 	default:
-		return evalCast(ic, ua.SType, 0, ctx)
+		return evalCast(ic, t, 0, ctx)
 	}
 }
 
@@ -6458,22 +6465,34 @@ func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, ctx *Context) ag
 	if f, ok := ctx.aggRoutines[key]; ok {
 		return f
 	}
-	types := []string{ua.SType}
+	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
+	state, args := ua.SType, ua.ArgTypes
+	if a := ua.Actual; a != nil {
+		state, args = c.GoopgTypeName(a.State), make([]string, len(a.Args))
+		for i, t := range a.Args {
+			args[i] = c.GoopgTypeName(t)
+		}
+	}
+	types := []string{state}
 	switch {
-	case kind == aggTransition, kind == aggFinal && ua.FinalFuncExtra:
-		types = append(types, ua.ArgTypes...)
+	case kind == aggTransition && ua.NumDirectArgs <= len(args): // the direct ones are for the final function
+		types = append(types, args[ua.NumDirectArgs:]...)
+	case kind == aggFinal && ua.FinalFuncExtra:
+		types = append(types, args...)
 	case kind == aggCombine:
-		types = append(types, ua.SType)
+		types = append(types, state)
 	}
 	columns := make([]catalog.Type, len(types))
+	oids := make([]uint32, len(types))
 	for i, t := range types {
 		columns[i] = catalog.Type{Name: strings.TrimSuffix(t, "[]"), IsArray: strings.HasSuffix(t, "[]")}
+		oids[i] = c.TypeOID(catalog.Type{Name: t})
 	}
 	var found aggFunc
-	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
 	if p := c.Proc(kind.of(ua)); p != nil {
 		found.name, found.strict = p.Name, p.Strict
-		if found.routine = c.Routine(p.OID); found.routine == nil {
+		found.routine = optimizer.ActualTypes(c, p.OID, oids).Apply(c.Routine(p.OID))
+		if found.routine == nil {
 			found.builtin = optimizer.BuiltinFunctionCall(c, p, columns)
 		}
 	}
@@ -6564,7 +6583,7 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 		if f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }) {
 			return NullDatum, nil
 		}
-		return executeStoredRoutine(f.routine, args, ctx, 0)
+		return executeStoredRoutine(f.routine.WithInputCollation(ua.InputCollation), args, ctx, 0)
 	}
 	switch f.name {
 	case "int8inc":

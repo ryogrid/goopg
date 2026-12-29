@@ -48,6 +48,10 @@ type Retainer interface {
 	// Implementations must not block the checkpointer for long;
 	// the canonical implementation does cheap unlinks only.
 	Retain(checkpointLSN uint64) error
+	// RetainAt is Retain after a checkpoint whose record ends at recPtr: a
+	// slot's lag is measured up to there (CreateCheckPoint: KeepLogSeg(recptr)),
+	// not up to WAL written since.
+	RetainAt(checkpointLSN, recPtr uint64) error
 }
 
 // SlotAwareRetainer is the production retention policy: honour
@@ -117,6 +121,14 @@ type SlotAwareRetainer struct {
 // Retain implements Retainer. Steps mirror the order documented in
 // the file header.
 func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
+	if r == nil || r.Writer == nil {
+		return nil
+	}
+	return r.RetainAt(checkpointLSN, r.Writer.WrittenLSN())
+}
+
+// RetainAt implements Retainer.
+func (r *SlotAwareRetainer) RetainAt(checkpointLSN, currentLSN uint64) error {
 	if r == nil || r.Writer == nil || checkpointLSN == 0 {
 		return nil
 	}
@@ -155,11 +167,8 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 	// Step 1 + 3: invalidate slots whose lag exceeds the cap.
 	// Done BEFORE computing the keep horizon so the freshly-
 	// invalidated slots stop pinning WAL on this very checkpoint.
-	// We use the writer's WrittenLSN (not the checkpoint LSN) as
-	// the lag yardstick because lag is measured against the live
-	// write head, which is what upstream does — KeepLogSeg uses
-	// the current write position, not the checkpoint redo.
-	currentLSN := r.Writer.WrittenLSN()
+	// The lag is measured up to currentLSN, not the redo pointer, as
+	// KeepLogSeg does.
 	var invalidated []InvalidatedSlot
 	if r.Slots != nil && slotKeepSegs >= 0 {
 		// Pre-eviction warning sweep: any slot whose lag has

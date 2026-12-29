@@ -1365,10 +1365,10 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 // statExtRegistryRecovery is the catalog-side surface the pg_statistic_ext
 // reload needs. *catalog.InMemory satisfies it.
 type statExtRegistryRecovery interface {
-	RegisterStatisticsDuringRecovery(schema, name string, oid, tableOID, ownerOID uint32, kinds, columns, exprs []string, hasExpr bool)
-	SetStatisticsTarget(name string, target *int) bool
-	LookupTableByOIDAllDBs(oid uint32) (*catalog.Table, uint32, bool)
-	SchemaNameForOID(oid uint32) string
+	RegisterStatisticsDuringRecovery(schema, name string, oid, tableOID, ownerOID uint32, kinds, columns, exprs []string, hasExpr bool, dbOid ...uint32)
+	SetStatisticsTarget(name string, target *int, dbOid ...uint32) bool
+	LookupTableByOID(oid uint32, dbOid ...uint32) (*catalog.Table, bool)
+	SchemaNameForOID(oid uint32, dbOid ...uint32) string
 }
 
 // statCharToKind is the reload inverse of executor.statKindToChar: PG's
@@ -1462,13 +1462,13 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 		if r.oid == 0 || r.name == "" {
 			continue
 		}
-		schema := reg.SchemaNameForOID(r.nsOID)
+		schema := reg.SchemaNameForOID(r.nsOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
 		// stxkeys attnums → simple-column names, via the owning table.
 		var columns []string
-		if tbl, _, ok := reg.LookupTableByOIDAllDBs(r.relid); ok && tbl != nil {
+		if tbl, ok := reg.LookupTableByOID(r.relid, heapDBOid); ok && tbl != nil {
 			for _, an := range r.attnums {
 				for i := range tbl.Columns {
 					if tbl.Columns[i].Ordinal+1 == int(an) {
@@ -1492,9 +1492,9 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 			}
 		}
 		hasExpr := len(r.exprs) > 0 || r.stored != ""
-		reg.RegisterStatisticsDuringRecovery(schema, r.name, r.oid, r.relid, r.owner, kinds, columns, r.exprs, hasExpr)
+		reg.RegisterStatisticsDuringRecovery(schema, r.name, r.oid, r.relid, r.owner, kinds, columns, r.exprs, hasExpr, heapDBOid)
 		if r.stored != "" {
-			for _, st := range cat.StatisticsObjectsForTable(r.relid) {
+			for _, st := range cat.StatisticsObjectsForTable(r.relid, heapDBOid) {
 				if st.OID == r.oid {
 					st.StoredExprs = r.stored
 				}
@@ -1502,7 +1502,7 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 		}
 		if r.target != nil {
 			qName := schema + "." + r.name
-			reg.SetStatisticsTarget(qName, r.target)
+			reg.SetStatisticsTarget(qName, r.target, heapDBOid)
 		}
 	}
 	return nil
@@ -2127,7 +2127,7 @@ func reloadUserRoutinesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 			}
 			// The JSON has the name the schema had when it was written, which
 			// for a row of noteTempLeftover is a wrong one.
-			if name := cat.SchemaNameForOID(uint32(decoded[2].Int)); name != "" && !catalog.IsTempSchemaName(r.Schema) {
+			if name := cat.SchemaNameForOID(uint32(decoded[2].Int), heapDBOid); name != "" && !catalog.IsTempSchemaName(r.Schema) {
 				r.Schema = name
 			}
 			r.Probin = decoded[26].StringValue()
@@ -2838,7 +2838,8 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 			// typnamespace (pg_type col 2), captured so a reloaded range keeps
 			// the schema it was created in. M0119-0006 (deferral ledger row
 			// 1355).
-			NamespaceOID: rangeT.namespace,
+			NamespaceOID:           rangeT.namespace,
+			MultirangeNamespaceOID: multiT.namespace,
 		})
 	}
 	return nil
@@ -2869,7 +2870,8 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 			if uint32(decoded[0].Int) < catalog.FirstUserOID {
 				return nil, false, errSkipBuiltinRow
 			}
-			sort, _ := strconv.ParseFloat(decoded[2].Format(), 64)
+			// The values of the type have it as a float4.
+			sort, _ := strconv.ParseFloat(decoded[2].Format(), 32)
 			return labelRow{
 				oid:   uint32(decoded[0].Int),
 				typid: uint32(decoded[1].Int),
@@ -2877,7 +2879,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 				label: decoded[3].StringValue(),
 			}, false, nil
 		})
-	if err != nil || len(labels) == 0 {
+	if err != nil {
 		return err
 	}
 	byType := make(map[uint32][]labelRow)
@@ -2907,10 +2909,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	for _, raw := range typeRows {
 		tr := raw.([5]any)
 		oid := tr[0].(uint32)
-		lrs := byType[oid]
-		if len(lrs) == 0 {
-			continue
-		}
+		lrs := byType[oid] // none for CREATE TYPE ... AS ENUM ()
 		sort.Slice(lrs, func(i, j int) bool { return lrs[i].sort < lrs[j].sort })
 		values := make([]catalog.EnumValue, len(lrs))
 		for i, lr := range lrs {
@@ -2988,7 +2987,7 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	}
 	for _, ct := range composites {
 		if old, ok := cat.LookupCompositeTypeByOID(ct.OID); ok {
-			ct.Fields = old.Fields // until the new ones are known
+			ct.Attrs = old.Attrs // until the new ones are known
 		}
 	}
 	cat.ReplaceCompositeTypes(dbOid, composites)
@@ -3009,7 +3008,7 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	for i, ct := range composites {
 		withFields := *ct
 		if ct.Base == nil {
-			withFields.Fields = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
+			withFields.Attrs = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
 		}
 		complete[i] = &withFields
 	}
@@ -3046,7 +3045,7 @@ func scanRowTypes(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, d
 	types := map[uint32]catalog.StoredRowType{}
 	for _, row := range rows {
 		d := row.(executor.Row)
-		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int)),
+		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int), dbOid),
 			Type: catalog.Type{Name: d[1].StringValue(), RowTypeOID: uint32(d[0].Int)}}
 		types[t.Type.RowTypeOID] = t
 		t.Type.IsArray = true
@@ -3063,6 +3062,9 @@ type compositeAttr struct {
 	typOID    uint32
 	typmod    int64
 	collation uint32
+	dropped   bool
+	len       int16
+	align     byte
 }
 
 // scanUserCompositeTypes reads the shell, base and composite types of one database: pg_class
@@ -3131,11 +3133,13 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 	}
 	attrCols := executor.PGAttributeColumnsPG18()
 	collation := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attcollation" })
+	attlen := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attlen" })
+	align := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attalign" })
 	rel.RelOid = catalog.AttributeRelationId
 	attrRows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_attribute",
 		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
 			fixed, err := catalog.DecodePGAttributePhysicalRow(ht.Data)
-			if err != nil || fixed.AttIsDropped {
+			if err != nil {
 				return nil, false, errSkipBuiltinRow
 			}
 			if _, ok := attrs[fixed.AttRelID]; !ok {
@@ -3146,7 +3150,8 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 				return nil, false, err
 			}
 			return [2]any{fixed.AttRelID, compositeAttr{num: int64(fixed.AttNum), name: fixed.AttName,
-				typOID: fixed.AttTypID, typmod: int64(fixed.AttTypMod), collation: uint32(d[collation].Int)}}, false, nil
+				typOID: fixed.AttTypID, typmod: int64(fixed.AttTypMod), collation: uint32(d[collation].Int),
+				dropped: fixed.AttIsDropped, len: int16(d[attlen].Int), align: d[align].StringValue()[0]}}, false, nil
 		})
 	if err != nil {
 		return nil, nil, err
@@ -3156,8 +3161,10 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 		relOID := pair[0].(uint32)
 		attrs[relOID] = append(attrs[relOID], pair[1].(compositeAttr))
 	}
-	for _, as := range attrs {
+	for relOID, as := range attrs {
 		slices.SortFunc(as, func(a, b compositeAttr) int { return cmp.Compare(a.num, b.num) })
+		// Types of one name in several schemas share one entry (CompositeType.SameIn).
+		attrs[relOID] = slices.CompactFunc(as, func(a, b compositeAttr) bool { return a == b })
 	}
 	return composites, attrs, nil
 }
@@ -3167,6 +3174,10 @@ func scanUserCompositeTypes(mgr *storage.Manager, clog xidStatus, dbOid uint32) 
 func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []catalog.CompositeField {
 	fields := make([]catalog.CompositeField, len(attrs))
 	for i, a := range attrs {
+		if a.dropped {
+			fields[i] = catalog.CompositeField{Name: a.name, Dropped: true, Len: a.len, Align: a.align}
+			continue
+		}
 		fields[i] = catalog.CompositeField{Name: a.name, ColType: spelledType(cat, a.typOID, a.typmod)}
 		if a.collation != 0 && a.collation != defaultCollationOID {
 			fields[i].Collation = cat.ResolveIndexColumnCollationName(a.collation)
@@ -3213,6 +3224,7 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		}
 		t := executor.DomainColumnType(cat, dom, isArray)
 		if dom != nil {
+			t.Class = cat.TypeClass(t, dom.DBOid)
 			// `schema.name` when a same-named domain elsewhere would take
 			// the bare name (M0110-0001e2b).
 			name = cat.DomainReference(dom)
@@ -3220,9 +3232,21 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		return t, name
 	}
 	if kind != 0 {
-		return catalog.Type{Name: name, IsArray: isArray}, ""
+		t := catalog.Type{Name: name, IsArray: isArray, Class: kind}
+		switch kind {
+		case catalog.ClassEnum:
+		case catalog.ClassComposite:
+			if _, ok := cat.RowTypeName(typOID); !ok {
+				t.Class = 0 // a base type
+			}
+		default:
+			rt, _ := cat.RangeTypeName(typOID)
+			t.Class = rt.Class
+		}
+		return t, ""
 	}
 	if row, ok := cat.StoredRowType(typOID); ok {
+		row.Type.Class = catalog.ClassComposite
 		return row.Type, ""
 	}
 	// An array column persists its array (_typename) OID in atttypid;
@@ -3231,7 +3255,11 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 	if base, ok := catalog.BaseOIDForArray(typOID); ok {
 		typOID, isArray = base, true
 	}
-	return catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}, ""
+	t := catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}
+	if catalog.IsBuiltinRangeType(t.Name) {
+		t.Class = cat.TypeClass(t, 0)
+	}
+	return t, ""
 }
 
 // reloadUserCastsFromHeap is B2.2a's cast reload — the generic heap-scan
@@ -3268,32 +3296,9 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	if err != nil || len(rows) == 0 {
 		return err
 	}
-	types := parsefunc.NewCatalog(cat)
-	// User-type OID → name (domains/enums/etc. as cast endpoints).
-	typeName := func(oid uint32) string {
-		if e, ok := pgTypeCanonical(oid); ok && !strings.HasPrefix(e.Name, "_") {
-			return e.Name
-		}
-		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
-			return tbl.Name
-		}
-		if d, ok := cat.LookupDomainByOID(oid); ok && d != nil {
-			return d.Name
-		}
-		if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
-			return et.Name
-		}
-		if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
-			return ct.Name
-		}
-		if types.Type(oid) != nil { // the other built-in types, and arrays
-			return types.FormatType(oid, -1)
-		}
-		return ""
-	}
 	for _, raw := range rows {
 		cr := raw.(castRow)
-		src, tgt := typeName(cr.source), typeName(cr.target)
+		src, tgt := reloadTypeNameForOID(cat, cr.source), reloadTypeNameForOID(cat, cr.target)
 		if src == "" || tgt == "" {
 			continue // endpoint type gone (dropped) — dead cast
 		}
@@ -3366,6 +3371,10 @@ func reloadUserAggregatesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 			if r.KindChar != "a" || r.Aggregate == nil {
 				return nil, false, errSkipBuiltinRow
 			}
+			// The stored name is that at the time the row was written; pg_temp is for noteTempLeftover.
+			if schema := cat.SchemaNameForOID(uint32(decoded[2].Int), heapDBOid); schema != "" && !catalog.IsTempSchemaName(r.Schema) {
+				r.Schema = schema
+			}
 			return aggRow{r: r, tid: tid}, false, nil
 		})
 	if err != nil {
@@ -3437,7 +3446,7 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	}
 	for _, raw := range rows {
 		or := raw.(opRow)
-		schema := cat.SchemaNameForOID(or.op.NamespaceOID)
+		schema := cat.SchemaNameForOID(or.op.NamespaceOID, heapDBOid)
 		if schema == "" && or.op.NamespaceOID >= catalog.FirstUserOID {
 			cat.NoteTempLeftover(catalog.TempLeftover{Class: 2617, OID: or.op.OID, Kind: "operator", Name: or.op.Name + "(" +
 				cmp.Or(or.op.LeftType, "NONE") + "," + cmp.Or(or.op.RightType, "NONE") + ")", Owner: or.op.OwnerOrDefault(), DBOid: catalog.NamespaceDBOid(heapDBOid)})
@@ -3470,24 +3479,30 @@ func builtinTypeName(oid uint32) string {
 	return name
 }
 
-// reloadTypeNameForOID reverses a pg_type OID to the name the string-keyed
-// registries store — the cast-reload pattern (builtin → table/composite →
-// domain → enum). "" for InvalidOid (a unary operator's absent side).
+// reloadTypeNameForOID is the name by which the registries of operators, casts and
+// transforms have a type; "" for InvalidOid and for a type that is gone.
 func reloadTypeNameForOID(cat *catalog.InMemory, oid uint32) string {
 	if oid == 0 {
 		return ""
 	}
-	if name := builtinTypeName(oid); name != "" {
+	if name := builtinTypeName(oid); name != "" && name[0] != '_' {
 		return name
 	}
 	if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok && tbl != nil {
 		return tbl.Name
 	}
 	if d, ok := cat.LookupDomainByOID(oid); ok && d != nil {
-		return d.Name
+		return cat.TypeReference(d.EffectiveTypeNamespace(), d.Name)
 	}
 	if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
-		return et.Name
+		return cat.TypeReference(et.NamespaceOID, et.Name)
+	}
+	if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
+		return cat.TypeReference(ct.NamespaceOID, ct.Name)
+	}
+	// Ranges, arrays and the row types of tables.
+	if types := parsefunc.NewCatalog(cat); types.Type(oid) != nil {
+		return types.GoopgTypeName(oid)
 	}
 	return ""
 }
@@ -3545,7 +3560,7 @@ func reloadUserCollationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 	}
 	for _, raw := range rows {
 		cr := raw.(collRow)
-		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID)
+		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -3611,7 +3626,7 @@ func reloadUserConversionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, 
 				}
 			}
 		}
-		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID)
+		schema := cat.SchemaNameForOID(cr.uc.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -3682,7 +3697,7 @@ func reloadOpFamiliesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog 
 	}
 	for _, raw := range rows {
 		fam := raw.(catalog.UserOperatorFamily)
-		schema := cat.SchemaNameForOID(fam.NamespaceOID)
+		schema := cat.SchemaNameForOID(fam.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -3722,7 +3737,7 @@ func reloadOpClassesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	}
 	for _, raw := range rows {
 		oc := raw.(catalog.UserOperatorClass)
-		schema := cat.SchemaNameForOID(oc.NamespaceOID)
+		schema := cat.SchemaNameForOID(oc.NamespaceOID, heapDBOid)
 		if schema == "" {
 			schema = "public"
 		}
@@ -4204,7 +4219,7 @@ func reloadUserPublicationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory,
 	}
 	for _, raw := range pnRows {
 		pn := raw.(pnMember)
-		if name := cat.SchemaNameForOID(pn.nsp); name != "" {
+		if name := cat.SchemaNameForOID(pn.nsp, heapDBOid); name != "" {
 			schemasByPub[pn.pub] = append(schemasByPub[pn.pub], name)
 			note(schemaOIDs, pn.pub, name, pn.oid)
 		}
@@ -4859,9 +4874,7 @@ func (r *Runtime) RefreshFrozenIDsAfterReplay(tag storage.BufferTag, line uint16
 		return // changed since by a later record of the same page
 	}
 	if oid, ids, ok := executor.ClassFrozenIDs(row.Data); ok {
-		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok {
-			tbl.RelFrozenXID, tbl.RelMinMXID = ids.XID, ids.Multi
-		}
+		executor.NoteFrozenIDs(cat, oid, tag.Rel.DBOid, ids)
 	}
 }
 

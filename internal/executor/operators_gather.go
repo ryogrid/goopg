@@ -138,12 +138,12 @@ type gatherOp struct {
 	// comment in parallel_scan.go).
 	*parallelClaimSet
 
-	// ownsSharedBuilds records that this Gather published hash tables on the
-	// session context (P8) and must retract them at Close.
-	ownsSharedBuilds bool
-	// ownsParallelHash records that this Gather published Parallel Hash
-	// build states on ctx (M0146-0002) and must retract them at Close.
-	ownsParallelHash bool
+	// ownsSharedBuilds is what this Gather published: hash tables on the
+	// session context (P8), which it retracts at Close.
+	ownsSharedBuilds map[*optimizer.Join]*sharedHashBuild
+	// ownsParallelHash is what this Gather published: Parallel Hash
+	// build states on ctx (M0146-0002), which it retracts at Close.
+	ownsParallelHash map[*optimizer.Join]*parallelHashBuild
 
 	// EX0-03b (new): scope is the instrumenter active on this op's own
 	// Build() call, handed over by maybeInstrument (instrumentScopeCarrier).
@@ -223,8 +223,8 @@ func (o *gatherOp) prebuildHashJoins(ctx *Context) error {
 	if prebuilt == nil {
 		return nil
 	}
-	ctx.SharedHashBuilds = prebuilt
-	o.ownsSharedBuilds = true
+	ctx.SharedHashBuilds = withShared(ctx.SharedHashBuilds, prebuilt)
+	o.ownsSharedBuilds = prebuilt
 	return nil
 }
 
@@ -257,8 +257,8 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// version read it and which would have made `SET max_parallel_workers = 0`
 	// silently ineffective. This matches the P1 readers, whose fallback for an
 	// unreadable GUC is 0 precisely because that is the safe direction.
-	if n > ctx.MaxParallelWorkers {
-		n = ctx.MaxParallelWorkers
+	if n > ctx.limits().MaxParallelWorkers {
+		n = ctx.limits().MaxParallelWorkers
 	}
 	if n < 0 {
 		n = 0
@@ -324,7 +324,7 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// workers were all refused would otherwise return no rows at all. A
 	// silently empty result is a wrong-results bug, not a degraded plan, so
 	// the leader always runs the child when nothing else will.
-	o.leaderRuns = n == 0 || ctx.ParallelLeaderParticipation
+	o.leaderRuns = n == 0 || ctx.limits().ParallelLeaderParticipation
 
 	for i := 0; i < n; i++ {
 		wctx := o.workers[i]
@@ -544,6 +544,7 @@ func (o *gatherOp) Close() error {
 	// carrier, copying only rows/loops/time per node.
 	foldGatherWorkerStats(o.ctx, o.workerTables)
 	foldPrebuildStats(o.ctx, o.prebuildTable)
+	foldPrebuildUsage(o.ctx, o.plan.Child, o.prebuildTable)
 	o.prebuildTable = nil
 
 	// Fold per-worker notices back, then release the arenas the leader
@@ -556,19 +557,19 @@ func (o *gatherOp) Close() error {
 		a.Release()
 	}
 	o.workers, o.arenas = nil, nil
-	if o.ownsParallelHash && o.ctx != nil {
+	if o.ownsParallelHash != nil && o.ctx != nil {
 		// Retract after the join: no participant can still be reading.
 		// A spilled build's batch files go with it (M0146-0090).
-		releaseParallelHashBuilds(o.ctx)
-		o.ownsParallelHash = false
+		releaseParallelHashBuilds(o.ctx, o.ownsParallelHash)
+		o.ownsParallelHash = nil
 	}
-	if o.ownsSharedBuilds && o.ctx != nil {
+	if o.ownsSharedBuilds != nil && o.ctx != nil {
 		// Retract the published tables so a later serial statement on this
 		// session does not adopt a stale build for the same plan node, and
 		// unlink the batch files of a spilling build (E-09a) now that no
 		// participant can still be reading them.
-		releaseSharedHashBuilds(o.ctx)
-		o.ownsSharedBuilds = false
+		releaseSharedHashBuilds(o.ctx, o.ownsSharedBuilds)
+		o.ownsSharedBuilds = nil
 	}
 
 	if o.drainErr != nil {

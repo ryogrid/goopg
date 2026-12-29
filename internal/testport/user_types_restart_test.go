@@ -133,7 +133,7 @@ func TestPort_TypeSchemaRestart(t *testing.T) {
 	wants := [][2]string{
 		{`select typname, typnamespace::regnamespace from pg_type
 			where typname in ('en', '_en', 'co', '_co', 'no', '_no', 'ra', '_ra', 'ra_multirange', '_ra_multirange', 'multirange_of_ra') order by typname collate "C"`,
-			"_co|ts\n_en|ts\n_no|ts\n_ra|ts\n_ra_multirange|ts\nco|ts\nen|ts\nno|ts\nra|ts\nra_multirange|ts"},
+			"_co|ts\n_en|ts\n_no|ts\n_ra|ts\n_ra_multirange|public\nco|ts\nen|ts\nno|ts\nra|ts\nra_multirange|public"},
 		{`select typname, typnamespace::regnamespace from pg_type where typname in ('dm', 'dn', '_dn', 'b2', '_b2', 'en2') order by typname collate "C"`,
 			"_b2|public\n_dn|public\nb2|public\ndm|ts\ndn|public\nen2|public"},
 		{`select a, b, format_type('b2'::regtype, null), format_type('dn'::regtype, null) from tt`, "x|1|b2|dn"},
@@ -153,7 +153,7 @@ func TestPort_RangeTypeRestart(t *testing.T) {
 	c := userTypeCluster(t, "range_type")
 	userTypeSteps(t, c, [][2]string{
 		{`create schema rs; create function rs.di(text, text) returns float8 immutable language sql as 'select 1.0::float8'`, ""},
-		{`create type rs.tr as range (subtype = text, multirange_type_name = mtr, subtype_diff = rs.di, collation = "C")`, ""},
+		{`create type rs.tr as range (subtype = text, multirange_type_name = rs.mtr, subtype_diff = rs.di, collation = "C")`, ""},
 		{`create type rs.gone as range (subtype = int4); drop type rs.gone`, ""},
 		{`create domain rs.dr as rs.tr`, ""},
 		{`create table rs.t (a rs.tr, b rs.mtr, c rs.tr[], d rs.dr default rs.tr('d', 'e'))`, ""},
@@ -258,4 +258,19 @@ func TestPort_RowTypeColumns(t *testing.T) {
 		{`drop table t`, "column c of table x depends on type t"},
 	})
 	userTypeRestarts(t, c, func(when string) { userTypeWant(t, c, when, append(fields, [2]string{attributes, types("t2")})) })
+}
+
+// The same composite type in several schemas is found in each of them, also
+// after a restart.
+func TestPort_CompositeTypeInTwoSchemas(t *testing.T) {
+	c := userTypeCluster(t, "composite_two_schemas")
+	userTypeSteps(t, c, [][2]string{
+		{`create schema s; create type c as (a int, b text); create type s.c as (a int, b text); create table t (v c, w s.c); insert into t values (row(1, 'x'), row(2, 'y'))`, ""},
+	})
+	userTypeRestarts(t, c, func(when string) {
+		userTypeWant(t, c, when, [][2]string{
+			{`select row(1, 'x')::c, row(2, 'y')::s.c, '(3,z)'::public.c`, "(1,x)|(2,y)|(3,z)"},
+			{`select (v).a, (w).b from t`, "1|y"},
+		})
+	})
 }

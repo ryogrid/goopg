@@ -1,0 +1,111 @@
+-- P18-178: time and timetz of a foreign table
+create extension postgres_fdw; do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); execute format('create user mapping for current_user server s options (user %L)', current_user); end $$;
+CREATE EXTENSION
+DO
+set timezone = 'America/New_York';
+SET
+create table a(t time, z timetz); insert into a values ('05:00', '10:00+00'), ('05:00', '05:00-05'), ('10:00', '10:00+00'), (null, null);
+CREATE TABLE
+INSERT 0 4
+create foreign table fa(t time, z timetz) server s options (table_name 'a');
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select * from fa where t = z; select * from fa where t = z;
+                   QUERY PLAN                   
+------------------------------------------------
+ Foreign Scan on public.fa
+   Output: t, z
+   Filter: ((fa.t)::time with time zone = fa.z)
+   Remote SQL: SELECT t, z FROM public.a
+(4 rows)
+
+    t     |      z      
+----------+-------------
+ 05:00:00 | 05:00:00-05
+(1 row)
+
+explain (verbose, costs off) select * from fa where z = '05:00'::time; select * from fa where z = '05:00'::time;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Foreign Scan on public.fa
+   Output: t, z
+   Filter: (fa.z = ('05:00:00'::time without time zone)::time with time zone)
+   Remote SQL: SELECT t, z FROM public.a
+(4 rows)
+
+    t     |      z      
+----------+-------------
+ 05:00:00 | 05:00:00-05
+(1 row)
+
+explain (verbose, costs off) select t::timetz from fa where t::timetz = z; select t::timetz, z::time from fa where t::timetz = z;
+                   QUERY PLAN                   
+------------------------------------------------
+ Foreign Scan on public.fa
+   Output: (t)::time with time zone
+   Filter: ((fa.t)::time with time zone = fa.z)
+   Remote SQL: SELECT t, z FROM public.a
+(4 rows)
+
+      t      |    z     
+-------------+----------
+ 05:00:00-05 | 05:00:00
+(1 row)
+
+explain (verbose, costs off) select * from fa where z::time = '05:00'; explain (verbose, costs off) update fa set z = t where t = '10:00'; update fa set z = t where t = '10:00'; select * from a;
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
+ Foreign Scan on public.fa
+   Output: t, z
+   Remote SQL: SELECT t, z FROM public.a WHERE ((z::time without time zone = '05:00:00'::time without time zone))
+(3 rows)
+
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Update on public.fa
+   Remote SQL: UPDATE public.a SET z = $2 WHERE ctid = $1
+   ->  Foreign Scan on public.fa
+         Output: t, ctid, fa.*
+         Remote SQL: SELECT t, z, ctid FROM public.a WHERE ((t = '10:00:00')) FOR UPDATE
+(5 rows)
+
+UPDATE 1
+    t     |      z      
+----------+-------------
+ 05:00:00 | 10:00:00+00
+ 05:00:00 | 05:00:00-05
+          | 
+ 10:00:00 | 10:00:00-05
+(4 rows)
+
+insert into fa(z) values ('07:00'::time); select * from fa order by z; explain (verbose, costs off) select max(t::timetz) from fa; select max(t::timetz) from fa; select x.t, y.z from fa x join fa y on x.t = y.z;
+INSERT 0 1
+    t     |      z      
+----------+-------------
+ 05:00:00 | 10:00:00+00
+ 05:00:00 | 05:00:00-05
+          | 07:00:00-05
+ 10:00:00 | 10:00:00-05
+          | 
+(5 rows)
+
+                 QUERY PLAN                 
+--------------------------------------------
+ Aggregate
+   Output: max((t)::time with time zone)
+   ->  Foreign Scan on public.fa
+         Output: t, z
+         Remote SQL: SELECT t FROM public.a
+(5 rows)
+
+     max     
+-------------
+ 10:00:00-05
+(1 row)
+
+    t     |      z      
+----------+-------------
+ 05:00:00 | 05:00:00-05
+ 05:00:00 | 05:00:00-05
+ 10:00:00 | 10:00:00-05
+(3 rows)
+

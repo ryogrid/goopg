@@ -9,7 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// ModifyTree describes the target of an UPDATE or DELETE: a table, with its
+// ModifyTree describes the target of an UPDATE, DELETE or MERGE: a table, with its
 // partitions or inheritance children. The child of the statement's node
 // is one plan, with an Append of the members where a plain table has its scan. A
 // row of it has the new values of SetColumns, then what RETURNING reads of other
@@ -62,6 +62,8 @@ func modifyTreeAt(n Node) *ModifyTree {
 	case *Update:
 		return x.Tree
 	case *Delete:
+		return x.Tree
+	case *Merge:
 		return x.Tree
 	}
 	return nil
@@ -127,6 +129,9 @@ func capturesRows(tbl *catalog.Table, event string, old bool) bool {
 // transition table.
 func CapturesNewRows(tbl *catalog.Table, event string) bool { return capturesRows(tbl, event, false) }
 
+// CapturesRows reports a trigger of tbl that has rows of event as a transition table.
+func CapturesRows(tbl *catalog.Table, event string) bool { return capturesRows(tbl, event, true) }
+
 // modifyTreeOf is expand_inherited_rtentry for a target: tbl and its children, or
 // its partitions. It is nil for a target whose rows no scan identifies: a view with
 // triggers, a system catalog, or a foreign table alone.
@@ -143,7 +148,7 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	} else {
 		members = append([]*catalog.Table{tbl}, im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
 	}
-	if len(members) == 1 && tbl.ForeignServerName != "" && !planStateOf(cat).schemaOnlyPlan() {
+	if len(members) == 1 && tbl.ForeignServerName != "" && !planStateOf(cat).withoutWrappers() {
 		return nil
 	}
 	return members
@@ -185,6 +190,9 @@ func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps
 	for _, leaf := range treeLeaves(child, tree.Ctid) {
 		m := ModifyMember{Table: ScanTable(leaf), Scan: leaf}
 		if fs, ok := leaf.(*ForeignScan); ok {
+			if op == foreignMerge {
+				return nil, nil, nil, mergeUnsupported(fs.Table)
+			}
 			tbl := members[fs.Table.OID]
 			if tbl == nil {
 				return nil, nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: fmt.Sprintf("foreign table \"%s\" is not a target", fs.Table.Name)}
@@ -486,8 +494,8 @@ func identity(n int) []int {
 
 // RetargetTableOid returns exprs with to as the tableoid of a row from
 // partition or child to of from, the target of the statement. Other relations
-// of the statement keep theirs.
-func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
+// of the statement keep theirs. RETURNING has TableOidExpr.Returned instead.
+func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 	out := make([]Expr, len(exprs))
 	for i, e := range exprs {
 		out[i] = e
@@ -503,9 +511,7 @@ func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
 		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from && t.SourceTableIdx <= 1 {
 				c := *t
-				if c.TableOID = to; t.Old {
-					c.TableOID = oldTo
-				}
+				c.TableOID = to
 				return &c
 			}
 			return n

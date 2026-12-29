@@ -1,0 +1,127 @@
+-- The planner decides what is mutable: the bodies of SQL functions, casts and constants.
+SET client_min_messages = warning;
+SET
+create function ov(int) returns int language sql immutable as 'select 1'; create function ov(text) returns int language plpgsql volatile as 'begin return 2; end';
+CREATE FUNCTION
+CREATE FUNCTION
+create function k0() returns int language plpgsql immutable as 'begin return 2; end';
+CREATE FUNCTION
+create function k1(int, int) returns int language sql as 'select $1 * $2';
+CREATE FUNCTION
+create table p1 (a int, b text) partition by range ((random()));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table p1 (a int, b text) partition by range ((1));
+ERROR:  cannot use constant expression as partition key
+create table p1 (a int, b text) partition by range ((null));
+ERROR:  partition key column 1 has pseudo-type unknown
+create table p1 (a int, b text) partition by range (('a'));
+ERROR:  partition key column 1 has pseudo-type unknown
+create table p1 (a int, b text) partition by range (('a'::text));
+ERROR:  cannot use constant expression as partition key
+create table p2 (a int, b text) partition by range ((a*0));
+CREATE TABLE
+create table p3 (a int, b text) partition by range (current_user);
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table p4 (a int, b text) partition by range ((row(a,1)));
+ERROR:  partition key column 1 has pseudo-type record
+create table p5 (a int, b text) partition by range (generate_series(1,2));
+ERROR:  set-returning functions are not allowed in partition key expressions
+create table p6 (a int, b text) partition by range (generate_series(1,a));
+ERROR:  set-returning functions are not allowed in partition key expressions
+create table p7 (a int, b text) partition by range ((a + (random()*10)::int));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table p8 (a int, b text) partition by range (lower('a'));
+ERROR:  cannot use constant expression as partition key
+create table p9 (a int, b text) partition by range ((a is null and false));
+ERROR:  cannot use constant expression as partition key
+create table pa (a int, b text) partition by range (ov(a));
+ERROR:  cannot use constant expression as partition key
+create table pb (a int, b text) partition by range (ov(b));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table pc (a int, b text) partition by range (k0());
+ERROR:  cannot use constant expression as partition key
+create table pd (a int, b text) partition by range (k1(a, 2));
+CREATE TABLE
+create table pe (a int, b text) partition by range (k1(3, 2));
+ERROR:  cannot use constant expression as partition key
+create table pf (a int, b text) partition by range ((b::timestamptz));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table pg (a int, b text) partition by range (upper(b), (random()));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table ph (a int, b text) partition by range ((a || b));
+CREATE TABLE
+create table pi (a int, b text, c timestamptz) partition by range (date_trunc('day', c));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+create table pj (a int, b text, c timestamptz) partition by range (date_trunc('day', c at time zone 'UTC'));
+CREATE TABLE
+create table pk (a int, b text, c timestamptz) partition by range (extract(year from c));
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+DROP TABLE p1, p2, p3, p4, p5, p6, p7, p8, p9, pa, pb, pc, pd, pe, pf, pg, ph, pi, pj, pk;
+ERROR:  table "p1" does not exist
+CREATE TABLE t (a text, b int, c timestamptz, d date, e int[], n numeric);
+CREATE TABLE
+CREATE FUNCTION o1(int) RETURNS int LANGUAGE sql AS 'select public.ov($1)'; CREATE INDEX i1 ON t (o1(b)); CREATE INDEX x ON t (o1(length(a)));
+CREATE FUNCTION
+CREATE INDEX
+CREATE INDEX
+CREATE FUNCTION o2(x text) RETURNS int LANGUAGE sql AS 'select public.ov(x) + 1'; CREATE INDEX x ON t (o2(a));
+CREATE FUNCTION
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE FUNCTION o3(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT ov(x); END; CREATE INDEX i3 ON t (o3(b));
+CREATE FUNCTION
+CREATE INDEX
+CREATE FUNCTION o4(x int) RETURNS int LANGUAGE sql AS 'select public.ov(x::text)'; CREATE INDEX x ON t (o4(b));
+CREATE FUNCTION
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE FUNCTION o5(x int) RETURNS int LANGUAGE sql AS 'select public.o1(x)'; CREATE INDEX i5 ON t (o5(b));
+CREATE FUNCTION
+CREATE INDEX
+CREATE FUNCTION o6(x int) RETURNS int LANGUAGE sql RETURN ov(x); CREATE INDEX i6 ON t (o6(b));
+CREATE FUNCTION
+CREATE INDEX
+CREATE FUNCTION o7(x int) RETURNS int LANGUAGE sql AS 'select public.ov(case when x > 1 then x end)'; CREATE INDEX i7 ON t (o7(b));
+CREATE FUNCTION
+CREATE INDEX
+CREATE INDEX i8 ON t (ov(b)); CREATE INDEX x ON t (ov(a)); CREATE INDEX i9 ON t (b) WHERE ov(b) > 0; CREATE INDEX x ON t (b) WHERE ov(a) > 0;
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+ERROR:  functions in index predicate must be marked IMMUTABLE
+CREATE INDEX j1 ON t ((a || b)); CREATE INDEX x ON t ((a || c)); CREATE INDEX x ON t ((c::text)); CREATE INDEX x ON t ((d::text)); CREATE INDEX x ON t ((e::text)); CREATE INDEX j2 ON t ((n::text));
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+CREATE INDEX x ON t ((a::date)); CREATE INDEX j3 ON t ((a::int)); CREATE INDEX x ON t (concat(a, b)); CREATE INDEX x ON t ((c::date)); CREATE INDEX x ON t ((d > now()));
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX j4 ON t ((c > '2020-01-01')); CREATE INDEX x ON t ((c > 'now')); CREATE INDEX j5 ON t ((b IN (1, 2, NULL))); CREATE INDEX x ON t ((d + interval '1 day' < c));
+CREATE INDEX
+ERROR:  relation "x" already exists
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX j6 ON t (b) WHERE e = '{1,2}' OR n > 5 AND a LIKE 'x%'; CREATE INDEX j7 ON t (extract(year FROM d)); CREATE INDEX x ON t (extract(hour FROM c)); CREATE INDEX j8 ON t (coalesce(a, 'x'), greatest(b, 2), nullif(n, 0));
+CREATE INDEX
+CREATE INDEX
+ERROR:  functions in index expression must be marked IMMUTABLE
+CREATE INDEX
+CREATE TABLE g1 (a int, b text, c int GENERATED ALWAYS AS (ov(a)) STORED, d int GENERATED ALWAYS AS (o1(a)) STORED);
+CREATE TABLE
+CREATE TABLE g2 (a int, b text, c int GENERATED ALWAYS AS (ov(b)) STORED);
+ERROR:  generation expression is not immutable
+CREATE TABLE g3 (a int, b text, c text GENERATED ALWAYS AS (a || b) STORED);
+CREATE TABLE
+CREATE TABLE g4 (a int, b date, c text GENERATED ALWAYS AS (b || 'x') STORED);
+ERROR:  generation expression is not immutable
+INSERT INTO t VALUES ('5', 7, '2024-01-01 00:00+00', '2024-01-01', '{1}', 2); SELECT o1(b), o5(b), o7(b) FROM t;
+INSERT 0 1
+ o1 | o5 | o7 
+----+----+----
+  1 |  1 |  1
+(1 row)
+

@@ -47,6 +47,12 @@ func partitionDescOrder(d *partition.Desc, children []*catalog.Table) []*catalog
 	return out
 }
 
+// PartitionsInOrder returns children, partitions of parent, in the order of their
+// bounds, as PostgreSQL goes through them.
+func PartitionsInOrder(cat catalog.Catalog, parent *catalog.Table, children []*catalog.Table) []*catalog.Table {
+	return partitionDescOrder(describePartitions(cat, parent), children)
+}
+
 // lowerBound is the lower bound of a RANGE partition, nil for the default one
 // and any other table.
 func lowerBound(d *partition.Desc, part *catalog.Table) []partition.Value {

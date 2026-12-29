@@ -424,14 +424,11 @@ func BuildDefaultRegistry() *Registry {
 
 	// shared_buffers sizes the buffer pool. Upstream's default is 128
 	// MB; goopg matches that so cmd/goopg start with no postgresql.conf
-	// behaves like upstream initdb does. The native unit is KB (matches
-	// postgres/src/backend/utils/misc/guc_tables.c GUC_UNIT_KB), so the
-	// canonical value is the KB count and Display() returns it as a
-	// bare integer. cmd/goopg derives PoolSlots from this at server
-	// start: slots = sharedBuffersKB / (BlockSize/1024) = KB / 8.
+	// behaves like upstream initdb does. The unit is a block, so the value is
+	// the number of slots of the pool.
 	r.MustRegister(NewVariable(Variable{
-		Name: "shared_buffers", Type: TypeInt, Unit: UnitKB, BootVal: "128MB",
-		MinVal: 128, MaxVal: 1 << 40,
+		Name: "shared_buffers", Type: TypeInt, Unit: UnitBlocks, BootVal: "128MB",
+		MinVal: 16, MaxVal: math.MaxInt32 / 2,
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
 	}))
@@ -814,6 +811,12 @@ func BuildDefaultRegistry() *Registry {
 	// writer flushes per tick. 0 stops the writes. Default 100
 	// mirrors upstream's bgwriter_lru_maxpages GUC (M0048-0003).
 	r.MustRegister(NewVariable(Variable{
+		Name: "bgwriter_lru_multiplier", Type: TypeReal, BootVal: "2",
+		MinVal: 0.0, MaxVal: 10.0,
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
+	r.MustRegister(NewVariable(Variable{
 		Name: "bgwriter_lru_maxpages", Type: TypeInt, BootVal: "100",
 		MinVal: 0, MaxVal: math.MaxInt32 / 2, // guc_tables.c: same limit as shared_buffers
 		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c); reloaded via Runtime.ApplyWriterSettings
@@ -970,7 +973,7 @@ func BuildDefaultRegistry() *Registry {
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "512MB",
-		MinVal: 64, MaxVal: 1 << 40,
+		MinVal: 64, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
@@ -985,7 +988,7 @@ func BuildDefaultRegistry() *Registry {
 	// (vacuum_truncate, PGC_USERSET, VACUUM_DEFAULT, default on).
 	r.MustRegister(NewVariable(Variable{
 		Name: "maintenance_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "64MB",
-		MinVal: 64, MaxVal: 1 << 40,
+		MinVal: 64, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
@@ -1019,8 +1022,8 @@ func BuildDefaultRegistry() *Registry {
 		Flags:   FlagExplain,
 	}))
 	r.MustRegister(NewVariable(Variable{
-		Name: "effective_cache_size", Type: TypeInt, Unit: UnitKB, BootVal: "4GB",
-		MinVal: 1, MaxVal: 1 << 40,
+		Name: "effective_cache_size", Type: TypeInt, Unit: UnitBlocks, BootVal: "4GB",
+		MinVal: 1, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
@@ -1065,6 +1068,15 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
 	}))
+	// 2 MB is what InitializeGUCOptionsFromEnvironment sets with the usual limit of 8 MB
+	// of the platform. It limits the depth of json and jsonb.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_stack_depth", Type: TypeInt, Unit: UnitKB, BootVal: "2MB",
+		MinVal: 100, MaxVal: math.MaxInt32,
+		Context: ContextSuset,
+		Scope:   ScopeSession | ScopeTransaction,
+		CheckFn: checkMaxStackDepth,
+	}))
 	// logical_decoding_work_mem (RESOURCES_MEM, PGC_USERSET, kB, default
 	// 64MB, min 64kB): the reorder buffer's memory limit, past which a
 	// walsender streams the largest in-progress transaction to a
@@ -1072,7 +1084,7 @@ func BuildDefaultRegistry() *Registry {
 	// M0149-0063a.
 	r.MustRegister(NewVariable(Variable{
 		Name: "logical_decoding_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "64MB",
-		MinVal: 64, MaxVal: 1 << 31,
+		MinVal: 64, MaxVal: math.MaxInt32,
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))

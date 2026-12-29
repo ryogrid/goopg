@@ -27,8 +27,28 @@ import (
 	"github.com/goopg/goopg/internal/testutil/cluster"
 )
 
+// isolationSpecsThatDiffer are the upstream specs whose output differs from
+// PostgreSQL's, and why. All others must pass in TestPort_IsolationSuite.
+var isolationSpecsThatDiffer = map[string]string{
+	"delete-using-epq": "PostgreSQL has no expected output for it",
+	"deadlock-parallel":"pg_advisory_xact_lock_shared_int8 cannot be called as SQL's alias of the C function (P17-278)",
+	"eval-plan-qual":   "an UPDATE of a row of pg_class does not wait outside of the database postgres (P17-279); passes in TestPort_IsolationEvalPlanQual",
+}
+
+// isolationSpecRunsAlone says that the spec waits for, or shows, the transactions of
+// the whole cluster, so that the specs beside it would change its output.
+func isolationSpecRunsAlone(name string) bool {
+	for _, part := range []string{"concurrently", "cic", "horizons", "vacuum", "freeze", "alter-table-4", "prepared-transactions"} {
+		if strings.Contains(name, part) {
+			return true
+		}
+	}
+	return false
+}
+
 // TestPort_IsolationSuite runs all upstream isolation specs against a single
-// goopg cluster and reports pass/defer per spec.
+// goopg cluster, each in a database of its own: many of them use the same names
+// for their tables.
 func TestPort_IsolationSuite(t *testing.T) {
 	root := repoRoot(t)
 
@@ -44,8 +64,11 @@ func TestPort_IsolationSuite(t *testing.T) {
 		t.Skip("no isolation specs found (postgres submodule not initialised)")
 	}
 
-	dsn := buildDSN(t, c)
-	runner := &framework.IsolationRunner{DSN: dsn}
+	admin, err := sql.Open("postgres", buildDSN(t, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
 
 	// The specs run as parallel subtests, but every one of them MUST complete
 	// before the deferred c.Stop() above tears the shared cluster down. A
@@ -66,25 +89,37 @@ func TestPort_IsolationSuite(t *testing.T) {
 			name = name[:len(name)-len(filepath.Ext(name))] // strip .spec
 
 			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				if !isolationSpecRunsAlone(name) {
+					t.Parallel() // that is, after all that run alone
+				}
+				dbname := "iso_" + strings.ReplaceAll(name, "-", "_")
+				if name == "intra-grant-inplace-db" {
+					dbname = "isolation_regression" // it names its database
+				}
+				if _, err := admin.Exec("CREATE DATABASE " + dbname); err != nil {
+					t.Fatalf("CREATE DATABASE: %v", err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 				defer cancel()
 
+				runner := &framework.IsolationRunner{DSN: buildDSNForDB(t, c, dbname)}
 				result := runner.RunAndCompare(ctx, root, specPath)
 				switch result.Status {
 				case "pass":
-					// nothing to report
+					if reason, known := isolationSpecsThatDiffer[name]; known {
+						t.Errorf("passes, but isolationSpecsThatDiffer says: %s", reason)
+					}
 				case "defer":
-					// A cluster-connectivity failure must NOT masquerade as a
-					// deferred spec (deferred = skip = PASS) — that is exactly how
-					// a torn-down/dead cluster hid zero real coverage. Fail hard so
-					// an unreachable cluster can never turn the suite green again.
+					// A server that is gone is no mismatch.
 					if isClusterUnreachable(result.Diff) {
 						t.Fatalf("cluster unreachable while running %s (not a spec mismatch): %s", name, result.Diff)
 					}
-					// Expected for most specs — goopg not yet fully compatible.
-					t.Logf("defer: %s", result.Diff)
-					t.Skip("deferred: output did not match expected")
+					reason, known := isolationSpecsThatDiffer[name]
+					if !known {
+						t.Fatalf("the output differs from PostgreSQL's: %s", result.Diff)
+					}
+					t.Logf("%s", result.Diff)
+					t.Skipf("differs from PostgreSQL: %s", reason)
 				case "excluded":
 					t.Skip("excluded by policy")
 				default:
@@ -218,38 +253,8 @@ func TestPort_IsolationLockCommittedUpdate(t *testing.T) {
 	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/lock-committed-update.spec")
 }
 
-// runIsoSpec is a helper that runs one spec and logs the diff when output
-// does not match.  It does not call t.Fatal so other subtests can continue.
-func runIsoSpec(t *testing.T, root string, c *cluster.Cluster, specRelPath string) {
-	t.Helper()
-	dsn := buildDSN(t, c)
-	runner := &framework.IsolationRunner{DSN: dsn}
-
-	// 10-minute timeout: specs with 24+ permutations each requiring per-
-	// permutation DDL setup/teardown can exceed 2 minutes on goopg.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	result := runner.RunAndCompare(ctx, root, specRelPath)
-	switch result.Status {
-	case "pass":
-		t.Logf("PASS: %s", specRelPath)
-	case "defer":
-		t.Logf("defer (%s):\n%s", specRelPath, result.Diff)
-		t.Skip("deferred: output did not match expected")
-	case "excluded":
-		t.Skip("excluded by policy")
-	default:
-		t.Errorf("unexpected status %q", result.Status)
-	}
-}
-
-// runIsoSpecStrict is the pass-required variant of runIsoSpec: the spec MUST
-// match PG 18.3 byte-for-byte. Unlike runIsoSpec (which t.Skip()s a `defer`
-// result so an unported spec does not turn the suite red), a non-`pass` status
-// here is a hard test failure. Use it only for specs that have been promoted to
-// pass_required in docs/test-port (D-002) — a regression must surface as a red
-// test, not a silent skip.
+// runIsoSpecStrict runs a spec in the database postgres of c. Its output must be
+// PostgreSQL 18.3's.
 func runIsoSpecStrict(t *testing.T, root string, c *cluster.Cluster, specRelPath string) {
 	t.Helper()
 	dsn := buildDSN(t, c)
@@ -298,12 +303,7 @@ func runIsoSpecStrictInDB(t *testing.T, root string, c *cluster.Cluster, dbname,
 // ── M0096-0001 dedicated sequential isolation tests ──────────────────────────
 //
 // One function per spec from the 21-spec RC isolation target list.
-// All start as defer/skip — they anchor observability so that as features
-// land (M0096-0002 through M0096-0013) test promotion from t.Skip → PASS is
-// immediately visible without having to run the full IsolationSuite.
-//
-// Pattern: each function creates a fresh cluster, runs RunAndCompare via
-// runIsoSpec, and t.Skip("deferred: ...") until the spec fully matches.
+// Each function runs its spec in a cluster of its own, and a mismatch fails.
 // No t.Parallel() — these are explicitly sequential.
 
 // TestPort_IsolationEvalPlanQual exercises the eval-plan-qual spec.
@@ -417,7 +417,7 @@ func TestPort_IsolationInsertConflictDoUpdate(t *testing.T) {
 	c := newCluster(t, "iso_icd_update")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/insert-conflict-do-update.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/insert-conflict-do-update.spec")
 }
 
 // TestPort_IsolationInsertConflictDoUpdate2 exercises the insert-conflict-do-update-2 spec.
@@ -457,7 +457,7 @@ func TestPort_IsolationInsertConflictDoNothing(t *testing.T) {
 	c := newCluster(t, "iso_icd_nothing")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/insert-conflict-do-nothing.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/insert-conflict-do-nothing.spec")
 }
 
 // TestPort_IsolationInsertConflictDoNothing2 exercises the
@@ -607,7 +607,7 @@ func TestPort_IsolationPreparedTransactions(t *testing.T) {
 	c := newCluster(t, "iso_prepared_transactions")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/prepared-transactions.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/prepared-transactions.spec")
 }
 
 // TestPort_IsolationInheritTemp exercises the inherit-temp spec (M0118-0008):
@@ -1115,7 +1115,7 @@ func TestPort_IsolationPartitionKeyUpdate1(t *testing.T) {
 	c := newCluster(t, "iso_part_ku1")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-1.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-1.spec")
 }
 
 // TestPort_IsolationPartitionKeyUpdate2 exercises the partition-key-update-2 spec.
@@ -1125,7 +1125,7 @@ func TestPort_IsolationPartitionKeyUpdate2(t *testing.T) {
 	c := newCluster(t, "iso_part_ku2")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-2.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-2.spec")
 }
 
 // TestPort_IsolationPartitionKeyUpdate3 exercises the partition-key-update-3 spec.
@@ -1135,7 +1135,7 @@ func TestPort_IsolationPartitionKeyUpdate3(t *testing.T) {
 	c := newCluster(t, "iso_part_ku3")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-3.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-3.spec")
 }
 
 // TestPort_IsolationPartitionKeyUpdate4 exercises the partition-key-update-4 spec.
@@ -1145,7 +1145,7 @@ func TestPort_IsolationPartitionKeyUpdate4(t *testing.T) {
 	c := newCluster(t, "iso_part_ku4")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-4.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/partition-key-update-4.spec")
 }
 
 // TestPort_IsolationMergeUpdate exercises the merge-update spec.
@@ -1559,7 +1559,6 @@ func TestPort_IsolationFkDeadlock(t *testing.T) {
 	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/fk-deadlock.spec")
 }
 
-
 // TestPort_IsolationFkPartitioned1 exercises fk-partitioned-1: cloning a foreign
 // key onto a partition (ALTER TABLE pfk ATTACH PARTITION pfk1) must ensure the
 // referenced values still exist, even while a referenced row is being
@@ -1949,7 +1948,7 @@ func TestPort_IsolationMultixactNoForget(t *testing.T) {
 	c := newCluster(t, "iso_multixact_no_forget")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/multixact-no-forget.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/multixact-no-forget.spec")
 }
 
 // TestPort_IsolationInplaceInval exercises the inplace-inval spec: an inplace
@@ -1965,7 +1964,7 @@ func TestPort_IsolationInplaceInval(t *testing.T) {
 	c := newCluster(t, "iso_inplace_inval")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/inplace-inval.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/inplace-inval.spec")
 }
 
 // TestPort_IsolationFreezeTheDead exercises the freeze-the-dead spec: tuple
@@ -1976,7 +1975,7 @@ func TestPort_IsolationFreezeTheDead(t *testing.T) {
 	c := newCluster(t, "iso_freeze_the_dead")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/freeze-the-dead.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/freeze-the-dead.spec")
 }
 
 // TestPort_IsolationSubxidOverflow exercises the subxid-overflow spec: a
@@ -1994,7 +1993,7 @@ func TestPort_IsolationSubxidOverflow(t *testing.T) {
 	c := newCluster(t, "iso_subxid_overflow")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/subxid-overflow.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/subxid-overflow.spec")
 }
 
 // TestPort_IsolationTempSchemaCleanup exercises the temp-schema-cleanup spec
@@ -2005,8 +2004,7 @@ func TestPort_IsolationSubxidOverflow(t *testing.T) {
 // self-termination via pg_terminate_backend, session-exit temp+namespace
 // cleanup with advisory-lock release ordering, the isolationtester
 // connection-death "FATAL / server closed the connection unexpectedly"
-// rendering, and temp-type dependency cascade of uses_a_temp_type) is deferred
-// — this anchor runIsoSpec()-skips until the whole spec matches byte-for-byte.
+// rendering, and temp-type dependency cascade of uses_a_temp_type) came later.
 func TestPort_IsolationTempSchemaCleanup(t *testing.T) {
 	root := repoRoot(t)
 	c := newCluster(t, "iso_temp_schema_cleanup")
@@ -2026,12 +2024,7 @@ func TestPort_IsolationTempSchemaCleanup(t *testing.T) {
 // relations vacuum and prune at the session-local horizon
 // (mvcc.OldestXminForProc), the index-only scan prunes the temp heap pages it
 // touched after the scan, and a reclaimed index entry (LP_UNUSED/LP_DEAD root)
-// is skipped without a heap-fetch tally. runIsoSpec (soft) until the final
-// permanent-table VACUUM-respects-snapshot permutation lands: it needs an
-// explicit RR transaction's snapshot xmin registered in the proc array, which
-// requires capturing the RR snapshot at the batched BEGIN+first-statement step,
-// and doing so exposes a latent RR concurrent-update (40001) detection gap that
-// regresses eval-plan-qual-trigger (deferred; see the design doc).
+// is skipped without a heap-fetch tally.
 func TestPort_IsolationHorizons(t *testing.T) {
 	root := repoRoot(t)
 	c := newCluster(t, "iso_horizons")
@@ -2050,7 +2043,7 @@ func TestPort_IsolationDeadlockSimple(t *testing.T) {
 	c := newCluster(t, "iso_deadlock_simple")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/deadlock-simple.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/deadlock-simple.spec")
 }
 
 // TestPort_IsolationDeadlockHard exercises the deadlock-hard spec: eight
@@ -2067,7 +2060,7 @@ func TestPort_IsolationDeadlockHard(t *testing.T) {
 	c := newCluster(t, "iso_deadlock_hard")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/deadlock-hard.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/deadlock-hard.spec")
 }
 
 // TestPort_IsolationDeadlockSoft exercises the deadlock-soft spec: four
@@ -2084,7 +2077,7 @@ func TestPort_IsolationDeadlockSoft(t *testing.T) {
 	c := newCluster(t, "iso_deadlock_soft")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/deadlock-soft.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/deadlock-soft.spec")
 }
 
 // TestPort_IsolationDeadlockSoft2 exercises the deadlock-soft-2 spec: the
@@ -2099,7 +2092,7 @@ func TestPort_IsolationDeadlockSoft2(t *testing.T) {
 	c := newCluster(t, "iso_deadlock_soft2")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/deadlock-soft-2.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/deadlock-soft-2.spec")
 }
 
 // TestPort_IsolationMultixactNoDeadlock exercises the multixact-no-deadlock
@@ -2115,7 +2108,7 @@ func TestPort_IsolationMultixactNoDeadlock(t *testing.T) {
 	c := newCluster(t, "iso_multixact_no_deadlock")
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	runIsoSpec(t, root, c, "postgres/src/test/isolation/specs/multixact-no-deadlock.spec")
+	runIsoSpecStrict(t, root, c, "postgres/src/test/isolation/specs/multixact-no-deadlock.spec")
 }
 
 // TestPort_IsolationTuplelockUpgradeNoDeadlock exercises the

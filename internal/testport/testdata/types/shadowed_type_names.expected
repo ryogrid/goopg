@@ -1,0 +1,218 @@
+-- a type or table of the user with the name of a built-in type
+create type public.int4 as (a int, b text);
+CREATE TYPE
+create table public.point(p int, q int);
+CREATE TABLE
+create domain public.date as int check (value > 0);
+CREATE DOMAIN
+create type public.time as enum ('x', 'y');
+CREATE TYPE
+insert into public.point values (1, 2);
+INSERT 0 1
+create table t(a public.int4, b public.point, c public.date, d public.time, a0 int4, b0 point, c0 date, d0 time);
+CREATE TABLE
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum;
+ attname |      format_type       
+---------+------------------------
+ a       | public.int4
+ b       | public.point
+ c       | public.date
+ d       | public."time"
+ a0      | integer
+ b0      | point
+ c0      | date
+ d0      | time without time zone
+(8 rows)
+
+insert into t values (row(1, 'x'), row(5, 6), 7, 'x', 3, '(1,2)', '2020-01-01', '10:00');
+INSERT 0 1
+insert into t(c) values (-1);
+ERROR:  value for domain public.date violates check constraint "date_check"
+insert into t(d) values ('z');
+ERROR:  invalid input value for enum public."time": "z"
+LINE 1: insert into t(d) values ('z');
+                                 ^
+insert into t(d0) values ('x');
+ERROR:  invalid input syntax for type time: "x"
+LINE 1: insert into t(d0) values ('x');
+                                  ^
+select * from t;
+   a   |   b   | c | d | a0 |  b0   |     c0     |    d0    
+-------+-------+---+---+----+-------+------------+----------
+ (1,x) | (5,6) | 7 | x |  3 | (1,2) | 2020-01-01 | 10:00:00
+(1 row)
+
+select (a).b, (b).q, c + 1, d, a0, b0, c0, d0 from t;
+ b | q | ?column? | d | a0 |  b0   |     c0     |    d0    
+---+---+----------+---+----+-------+------------+----------
+ x | 6 |        8 | x |  3 | (1,2) | 2020-01-01 | 10:00:00
+(1 row)
+
+select pg_typeof(a), pg_typeof(b), pg_typeof(c), pg_typeof(d), pg_typeof(a0), pg_typeof(b0), pg_typeof(c0), pg_typeof(d0) from t;
+  pg_typeof  |  pg_typeof   |  pg_typeof  |   pg_typeof   | pg_typeof | pg_typeof | pg_typeof |       pg_typeof        
+-------------+--------------+-------------+---------------+-----------+-----------+-----------+------------------------
+ public.int4 | public.point | public.date | public."time" | integer   | point     | date      | time without time zone
+(1 row)
+
+select '(1,x)'::public.int4, '(3,4)'::public.point, '5'::public.date, 'y'::public.time, '5'::int4, '(3,4)'::point;
+ int4  | point | date | time | int4 | point 
+-------+-------+------+------+------+-------
+ (1,x) | (3,4) |    5 | y    |    5 | (3,4)
+(1 row)
+
+select '0'::public.date;
+ERROR:  value for domain public.date violates check constraint "date_check"
+select (row(1, 'x')::public.int4).b, (row(3, 4)::public.point).q;
+ b | q 
+---+---
+ x | 4
+(1 row)
+
+do $$ declare a public.int4; b public.point; c public.date; d public.time; e int4; f point; g date; begin a.a := 1; a.b := 'z'; b.q := 7; c := 5; d := 'y'; e := 9; f := '(1,2)'; g := '2020-02-02'; raise notice '% % % % % % %', a, b, c, d, e, f, g; end $$;
+NOTICE:  (1,z) (,7) 5 y 9 (1,2) 2020-02-02
+DO
+do $$ declare c public.date; begin c := 0; end $$;
+ERROR:  value for domain public.date violates check constraint "date_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c public.date := 0; begin end $$;
+ERROR:  value for domain public.date violates check constraint "date_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+do $$ declare d public.time; begin d := 'q'; end $$;
+ERROR:  invalid input value for enum public."time": "q"
+LINE 1: d := 'q'
+             ^
+QUERY:  d := 'q'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare p public.point%rowtype; q point%rowtype; begin select * into p from public.point; raise notice '% %', p, p.q; end $$;
+NOTICE:  (1,2) 2
+DO
+do $$ declare p public.point%rowtype; begin select * into p from public.point; raise notice '% %', p, p.q; end $$;
+NOTICE:  (1,2) 2
+DO
+do $$ declare p public.point.q%type := 3; x t.b%type; y t.c%type; z t.b0%type; begin x.p := 4; raise notice '% %', p, x; z := '(1,2)'; y := 0; end $$;
+NOTICE:  3 (4,)
+ERROR:  value for domain public.date violates check constraint "date_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare b public.point[]; c public.date[]; begin b[1] := row(1,2); c[2] := 4; raise notice '% % %', b, c, b[1].q; c[1] := 0; end $$;
+NOTICE:  {"(1,2)"} [2:2]={4} 2
+ERROR:  value for domain public.date violates check constraint "date_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+create function fa(public.int4) returns text language plpgsql as $$ begin return $1.b; end $$;
+CREATE FUNCTION
+create function fb(x public.point) returns int language plpgsql as $$ begin return x.q; end $$;
+CREATE FUNCTION
+create function fc(x public.date) returns public.date language plpgsql as $$ begin return x - 1; end $$;
+CREATE FUNCTION
+create function fd(x public.time) returns public.time language plpgsql as $$ begin return 'y'; end $$;
+CREATE FUNCTION
+create function ra() returns public.int4 language plpgsql as $$ declare r public.int4; begin r.a := 1; return r; end $$;
+CREATE FUNCTION
+create function rb() returns public.point language plpgsql as $$ declare r public.point; begin r.p := 1; return r; end $$;
+CREATE FUNCTION
+create function rc() returns public.point language plpgsql as $$ begin return row(5,6); end $$;
+CREATE FUNCTION
+create function rd() returns public.int4 language plpgsql as $$ begin return 5; end $$;
+CREATE FUNCTION
+create function re() returns setof public.point language plpgsql as $$ begin return query select 1, 2; return next row(3, 4)::public.point; return query select * from public.point; end $$;
+CREATE FUNCTION
+create function rs() returns setof public.point language sql as $$ select 1, 2 $$;
+CREATE FUNCTION
+create function rt() returns public.point language sql as $$ select 1, 2 $$;
+CREATE FUNCTION
+create function ro(out a public.point, out b public.date) language plpgsql as $$ begin a.p := 3; b := 4; end $$;
+CREATE FUNCTION
+select fa(row(1, 'x')), fb(row(1, 2)), fc(2), fd('x');
+ fa | fb | fc | fd 
+----+----+----+----
+ x  |  2 |  1 | y
+(1 row)
+
+select fa(a), fb(b), fc(c), fd(d) from t;
+ fa | fb | fc | fd 
+----+----+----+----
+ x  |  6 |  6 | y
+(1 row)
+
+select fc(1);
+ERROR:  value for domain public.date violates check constraint "date_check"
+CONTEXT:  PL/pgSQL function fc(public.date) while casting return value to function's return type
+select fc(0);
+ERROR:  value for domain public.date violates check constraint "date_check"
+select * from ra(); select ra(); select * from rb(); select rb(); select * from rc(); select * from rd(); select * from re(); select * from rs(); select * from rt(); select rt(); select * from ro();
+ a | b 
+---+---
+ 1 | 
+(1 row)
+
+  ra  
+------
+ (1,)
+(1 row)
+
+ p | q 
+---+---
+ 1 |  
+(1 row)
+
+  rb  
+------
+ (1,)
+(1 row)
+
+ p | q 
+---+---
+ 5 | 6
+(1 row)
+
+ERROR:  cannot return non-composite value from function returning composite type
+CONTEXT:  PL/pgSQL function rd() line 1 at RETURN
+ p | q 
+---+---
+ 1 | 2
+ 3 | 4
+ 1 | 2
+(3 rows)
+
+ p | q 
+---+---
+ 1 | 2
+(1 row)
+
+ p | q 
+---+---
+ 1 | 2
+(1 row)
+
+  rt   
+-------
+ (1,2)
+(1 row)
+
+  a   | b 
+------+---
+ (3,) | 4
+(1 row)
+
+select (rb()).p, (rt()).q;
+ p | q 
+---+---
+ 1 | 2
+(1 row)
+
+select proname, pg_get_function_arguments(oid), pg_get_function_result(oid) from pg_proc where pronamespace = 'public'::regnamespace order by 1;
+ proname |       pg_get_function_arguments       | pg_get_function_result 
+---------+---------------------------------------+------------------------
+ fa      | public.int4                           | text
+ fb      | x public.point                        | integer
+ fc      | x public.date                         | public.date
+ fd      | x public."time"                       | public."time"
+ ra      |                                       | public.int4
+ rb      |                                       | public.point
+ rc      |                                       | public.point
+ rd      |                                       | public.int4
+ re      |                                       | SETOF public.point
+ ro      | OUT a public.point, OUT b public.date | record
+ rs      |                                       | SETOF public.point
+ rt      |                                       | public.point
+(12 rows)
+

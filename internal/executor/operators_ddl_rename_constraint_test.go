@@ -71,7 +71,7 @@ func TestAlterTableRenameConstraint(t *testing.T) {
 			name:  "fk rename keeps OID",
 			table: "rc_fk",
 			setup: []string{
-				"CREATE TABLE rc_fk_ref (id int)",
+				"CREATE TABLE rc_fk_ref (id int PRIMARY KEY)",
 				"ALTER TABLE rc_fk ADD CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES rc_fk_ref(id)",
 			},
 			renameSQL: "ALTER TABLE rc_fk RENAME CONSTRAINT fk_a TO fk_a_new",
@@ -189,7 +189,7 @@ func TestAlterTableRenameConstraint(t *testing.T) {
 			name:  "duplicate fk 42710",
 			table: "rc_dupfk",
 			setup: []string{
-				"CREATE TABLE rc_dupfk_ref (id int)",
+				"CREATE TABLE rc_dupfk_ref (id int PRIMARY KEY)",
 				"ALTER TABLE rc_dupfk ADD CONSTRAINT fk_1 FOREIGN KEY (a) REFERENCES rc_dupfk_ref(id)",
 				"ALTER TABLE rc_dupfk ADD CONSTRAINT fk_2 FOREIGN KEY (b) REFERENCES rc_dupfk_ref(id)",
 			},

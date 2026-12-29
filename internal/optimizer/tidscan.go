@@ -39,6 +39,9 @@ func (n *TidScan) Output() Schema { return n.schema }
 
 // TidQual is the condition of the scan as one expression.
 func (n *TidScan) TidQual() Expr {
+	if len(n.TidQuals) > parser.LongChain {
+		return balancedChain(parser.OpOr, n.TidQuals)
+	}
 	qual := n.TidQuals[0]
 	for _, q := range n.TidQuals[1:] {
 		qual = &BinaryOp{pos: q.Pos(), Op: parser.OpOr, Left: qual, Right: q}
@@ -215,7 +218,9 @@ func createTidScanPlan(p *Path) Node {
 	// all of them.
 	drop := map[Expr]bool{}
 	for _, c := range extractFilterConjuncts(p.Rel.baseLeaf) {
-		drop[c] = slices.Equal(flattenExprOr(c), p.tidQuals)
+		if slices.Equal(flattenExprOr(c), p.tidQuals) {
+			drop[c] = true
+		}
 	}
 	return rewrapLeafDropping(p.Rel.baseLeaf, &TidScan{
 		pos: id.pos, Table: id.table, Alias: id.alias, RTID: id.rtid, LockParentOID: id.lockParentOID,

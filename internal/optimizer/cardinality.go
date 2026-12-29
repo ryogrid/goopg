@@ -325,11 +325,18 @@ func EstimateRows(n Node) int64 {
 			return int64(routineProRows(x.Routine))
 		}
 		return 1
+	case *FromRegexpSplitToTable:
+		return 1000 // its prorows
+	case *FromRegexpMatches:
+		if x.FlagsExpr != nil {
+			return 10
+		}
+		return 1
 	case *FromUnnest:
 		// string_to_table has no support function: set_function_size_estimates
 		// takes its prorows, 1000 (M0149-0001h1a78f). A plain unnest keeps
 		// its existing estimate.
-		if x.FuncName == "string_to_table" {
+		if x.FuncName != "" {
 			return 1000
 		}
 		// array_unnest_support: estimate_array_length of the argument; the
@@ -771,11 +778,14 @@ func nliSemiMatchFraction(j *NestedLoopIndexJoin) float64 {
 func isLateralIndexProbe(n Node) bool {
 	switch x := n.(type) {
 	case *IndexScan:
-		return x.Key != nil || len(x.Keys) > 0
+		return x.Key != nil || len(x.Keys) > 0 || exprHasOuterRefList(x.RangePrefix) || exprHasOuterRefList(SAOPProbeExprs(nil, x.SAOPTail))
 	case *IndexOnlyScan:
-		// Keys ahead of SAOPKeys are a constant prefix, not a lateral probe
+		// Keys ahead of SAOPKeys can be a constant prefix, not a lateral probe
 		// (M0148-0001c3a4 (i)).
-		return len(x.SAOPKeys) == 0 && (x.Key != nil || len(x.Keys) > 0)
+		if len(x.SAOPKeys) > 0 {
+			return exprHasOuterRefList(x.Keys) || exprHasOuterRefList(SAOPProbeExprs(nil, x.SAOPTail))
+		}
+		return x.Key != nil || len(x.Keys) > 0
 	}
 	return false
 }
@@ -2715,7 +2725,8 @@ func indexProbeHasOuterRef(is *IndexScan) bool {
 	// Sibling `exprHasOuterRef` (narrowoutput.go) — same-scope outer-level
 	// detection, subplans stepped over; unenumerated shapes decline (true),
 	// which here means declining per-probe evidence, the PG-faithful side.
-	return exprHasOuterRef(is.Key) || exprHasOuterRefList(is.Keys) || exprHasOuterRefList(is.RangePrefix)
+	return exprHasOuterRef(is.Key) || exprHasOuterRefList(is.Keys) || exprHasOuterRefList(is.RangePrefix) ||
+		exprHasOuterRefList(SAOPProbeExprs(is.SAOPKeys, is.SAOPTail))
 }
 
 // bitmapProbeHasOuterRef is indexProbeHasOuterRef for the indexes of a bitmap.
@@ -2724,7 +2735,7 @@ func bitmapProbeHasOuterRef(n Node) bool {
 	switch x := n.(type) {
 	case *BitmapIndexScan:
 		return exprHasOuterRef(x.Key) || exprHasOuterRef(x.LowKey) || exprHasOuterRef(x.HighKey) ||
-			exprHasOuterRefList(x.Keys) || exprHasOuterRefList(x.SAOPKeys)
+			exprHasOuterRefList(x.Keys) || exprHasOuterRefList(SAOPProbeExprs(x.SAOPKeys, x.SAOPTail))
 	case *BitmapAnd:
 		inputs = x.Inputs
 	case *BitmapOr:
@@ -2753,7 +2764,7 @@ func relFilteredRowsWalk(n, rel Node) (rows float64, found, sealed bool) {
 		// (TPC-DS Q39's `item` probe otherwise read as filtered to 1 row and
 		// collapsed the grouping estimate 3911 -> 60).
 		if ios, ok := n.(*IndexOnlyScan); ok && ios != nil &&
-			(exprHasOuterRef(ios.Key) || exprHasOuterRefList(ios.Keys)) {
+			(exprHasOuterRef(ios.Key) || exprHasOuterRefList(ios.Keys) || exprHasOuterRefList(SAOPProbeExprs(ios.SAOPKeys, ios.SAOPTail))) {
 			return 0, false, false
 		}
 		if bhs, ok := n.(*BitmapHeapScan); ok && bitmapProbeHasOuterRef(bhs.Outer) {

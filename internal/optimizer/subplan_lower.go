@@ -182,6 +182,11 @@ func walkPlanExprsIncludingDML(n Node, fn func(Expr)) {
 	case *Insert:
 		walkPlanExprsIncludingDML(x.Source, fn)
 		return
+	case *Merge:
+		if x.Tree != nil {
+			walkPlanExprsIncludingDML(x.Source, fn)
+			return
+		}
 	case *CTEDMLPrefix:
 		for _, dml := range x.DMls {
 			walkPlanExprsIncludingDML(dml, fn)

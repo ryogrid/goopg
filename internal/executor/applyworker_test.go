@@ -1288,7 +1288,7 @@ func TestApplyWorkerLogsCommitAndPromotion(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
 	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub_log"))

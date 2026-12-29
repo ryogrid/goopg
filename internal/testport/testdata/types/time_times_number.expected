@@ -1,0 +1,117 @@
+-- P18-176: a time of day times or divided by a number
+create table tt(t time, z timetz, n int, f float8, s text); insert into tt values ('10:00', '10:00+00', 2, 1.5, 'x');
+CREATE TABLE
+INSERT 0 1
+select t * n, n * t, t / n, t * f, f * t, t * 2.5, t * '2', '2' * t, t / '2', t * n::int8, t * (n + 1), (t * n) + t, pg_typeof(t * n) from tt;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | pg_typeof 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+-----------
+ 20:00:00 | 20:00:00 | 05:00:00 | 15:00:00 | 15:00:00 | 25:00:00 | 20:00:00 | 20:00:00 | 05:00:00 | 20:00:00 | 30:00:00 | 06:00:00 | interval
+(1 row)
+
+select '10:00'::time * '2'::int, '3'::float8 * '1:00'::time, ('1:00'::text)::time * 2;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ 20:00:00 | 03:00:00 | 02:00:00
+(1 row)
+
+select sum(t * n), max(t) * 2, t * count(*) from tt group by t;
+   sum    | ?column? | ?column? 
+----------+----------+----------
+ 20:00:00 | 20:00:00 | 10:00:00
+(1 row)
+
+select t * t from tt;
+ERROR:  operator does not exist: time without time zone * time without time zone
+LINE 1: select t * t from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select z * 2 from tt;
+ERROR:  operator does not exist: time with time zone * integer
+LINE 1: select z * 2 from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 2 / t from tt;
+ERROR:  operator does not exist: integer / time without time zone
+LINE 1: select 2 / t from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t % 2 from tt;
+ERROR:  operator does not exist: time without time zone % integer
+LINE 1: select t % 2 from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t * s from tt;
+ERROR:  operator does not exist: time without time zone * text
+LINE 1: select t * s from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t * null, null * t, t / null from tt;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+          |          | 
+(1 row)
+
+create view vt as select t * n as a, 2 * t as b from tt; select * from vt; select pg_get_viewdef('vt'); explain (costs off, verbose) select t * n, 2 * t, t / 2 from tt where t * n > '1 hour';
+CREATE VIEW
+    a     |    b     
+----------+----------
+ 20:00:00 | 20:00:00
+(1 row)
+
+                    pg_get_viewdef                     
+-------------------------------------------------------
+  SELECT ((t)::interval * (n)::double precision) AS a,+
+     ((2)::double precision * (t)::interval) AS b     +
+    FROM tt;
+(1 row)
+
+                                                             QUERY PLAN                                                              
+-------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.tt
+   Output: ((t)::interval * (n)::double precision), ('2'::double precision * (t)::interval), ((t)::interval / '2'::double precision)
+   Filter: (((tt.t)::interval * (tt.n)::double precision) > '01:00:00'::interval)
+(3 rows)
+
+do $$ declare t time := '1:00'; begin raise notice '% % %', t * 2, 1.5 * t, t / 2; end $$;
+NOTICE:  02:00:00 01:30:00 00:30:00
+DO
+create table a(id int); insert into a values (1), (2);
+CREATE TABLE
+INSERT 0 2
+select id, extract(epoch from '1 day'::interval)::int * '1 s'::interval::time as c2 from a;
+ id |    c2    
+----+----------
+  1 | 24:00:00
+  2 | 24:00:00
+(2 rows)
+
+select id, 2 * '1 s'::interval::time as c2, unnest('{1}'::int[]) from a;
+ id |    c2    | unnest 
+----+----------+--------
+  1 | 00:00:02 |      1
+  2 | 00:00:02 |      1
+(2 rows)
+
+select id, '10:00'::time * 2, '10:00'::time * 1.5, '10:00'::time / 2, id * '1 s'::interval::time from a;
+ id | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------
+  1 | 20:00:00 | 15:00:00 | 05:00:00 | 00:00:01
+  2 | 20:00:00 | 15:00:00 | 05:00:00 | 00:00:02
+(2 rows)
+
+select distinct 2 * '10:00'::time from a; select max(id) * '10:00'::time from a; select id * '10:00'::time from a group by id order by 1 desc limit 1;
+ ?column? 
+----------
+ 20:00:00
+(1 row)
+
+ ?column? 
+----------
+ 20:00:00
+(1 row)
+
+ ?column? 
+----------
+ 20:00:00
+(1 row)
+

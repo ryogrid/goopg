@@ -407,6 +407,7 @@ func TestInstrumentedOpAccountsIOTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = pool.Close(); _ = mgr.Close() }()
+	defer pool.CountUsage()()
 
 	stats := &nodeStats{}
 	op := &instrumentedOp{inner: fakeIOTimingOp{next: func() {

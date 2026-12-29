@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -204,5 +205,5 @@ func fsyncPath(path string) error {
 		return err
 	}
 	defer f.Close()
-	return f.Sync()
+	return file.Sync(f)
 }

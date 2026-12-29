@@ -942,6 +942,12 @@ func TestAlterSubscriptionPublications(t *testing.T) {
 			t.Fatalf("%s left notices %v", label, n)
 		}
 	}
+	// CREATE SUBSCRIPTION without connect has left its own.
+	for _, w := range ctx.TakeWarningsWithHint() {
+		if w.Message != "subscription was created, but is not connected" || w.Hint == "" {
+			t.Fatalf("unexpected warning %+v", w)
+		}
+	}
 	hookMissing = []string{"p9"}
 	create("ALTER SUBSCRIPTION s ADD PUBLICATION p9")
 	wantWarning("singular missing", `publication "p9" does not exist on the publisher`)

@@ -16,6 +16,12 @@ package catalog
 // wire. Both callers now share this function so the two paths cannot drift
 // again (review/260831-2, new finding XL-5).
 func PhysicalTypeAlign(t Type, tname string) int {
+	switch t.Class {
+	case ClassComposite, ClassRange8, ClassMultirange8:
+		return 8
+	case ClassRange, ClassMultirange:
+		return 4
+	}
 	// An array column stores a varlena ArrayType blob whose typalign is its
 	// element's: 'd' (8) for an 8-aligned element type, else 'i' (4) — e.g.
 	// _int8, _float8, _timestamptz, _interval are typalign 'd' in pg_type.dat.
@@ -126,6 +132,9 @@ func PhysicalTypeIsVarlena(t Type) bool {
 	// already treats it that way for alignment).
 	if t.IsArray {
 		return true
+	}
+	if t.Class != 0 {
+		return t.Class != ClassEnum
 	}
 	switch t.Name {
 	case "char":

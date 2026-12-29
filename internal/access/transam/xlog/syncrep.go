@@ -2,7 +2,7 @@
 //
 // Mirrors upstream `postgres/src/backend/replication/syncrep.c`. The COMMIT
 // path on the primary calls WaitForLSN(commitLSN, mode) after its local WAL
-// flush; the walsender goroutine calls UpdateStandbyProgress(appName, write,
+// flush and before the transaction becomes visible (transam.CommitWait); the walsender goroutine calls UpdateStandbyProgress(appName, write,
 // flush, apply) whenever a Standby Status Update arrives. UpdateStandbyProgress
 // recomputes the "enough standbys" LSN per the parsed
 // synchronous_standby_names rule and releases every waiter at or below it.
@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // SyncRepMode mirrors upstream's synchronous_commit enum subset relevant to
@@ -103,6 +104,9 @@ type SyncRep struct {
 	slots   []syncRepSlot
 	waiters []*syncRepWaiter
 	rule    syncRepRule
+	// defined is !rule.empty() (SYNC_STANDBY_DEFINED), read without mu by
+	// every commit.
+	defined atomic.Bool
 }
 
 // syncRepSlot is the part of a WalSnd that syncrep.c reads: the standby's
@@ -141,6 +145,7 @@ func (s *SyncRep) SetStandbyNames(value string) error {
 	} else {
 		s.rule = rule
 	}
+	s.defined.Store(!s.rule.empty())
 	// Re-evaluate waiters under the new rule — a relaxation (e.g. fewer
 	// quorum members) may unblock some.
 	s.releaseWaitersLocked()
@@ -152,9 +157,7 @@ func (s *SyncRep) SetStandbyNames(value string) error {
 // path uses this as a cheap pre-check so an empty `synchronous_standby_names`
 // adds zero overhead per commit.
 func (s *SyncRep) NeedsWait() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return !s.rule.empty()
+	return s.defined.Load()
 }
 
 // WaitForLSN blocks until enough configured standbys have acknowledged the

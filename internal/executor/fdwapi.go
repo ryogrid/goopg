@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -201,8 +202,11 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		props = foreignModifyProperties(t, verbose)
 	} else if t := treeOf(n); t != nil && t.Expanded {
 		op := "Update"
-		if _, ok := n.(*optimizer.Delete); ok {
+		switch n.(type) {
+		case *optimizer.Delete:
 			op = "Delete"
+		case *optimizer.Merge:
+			op = "Merge"
 		}
 		for _, m := range t.List {
 			line := indent
@@ -336,6 +340,15 @@ func BeginForeignScans(ctx *Context, node optimizer.Node) error {
 	if len(scans) == 0 {
 		return nil
 	}
+	// An error of an earlier scan comes before one of a later scan.
+	begun := func() error {
+		for _, scan := range scans {
+			if err := foreignScanBegun(ctx.begunScans[scan]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	pruned := prunedPartitions(ctx, node)
 	for _, scan := range scans {
 		routine, ok := scan.Routine.(FdwExecRoutine)
@@ -344,16 +357,23 @@ func BeginForeignScans(ctx *Context, node optimizer.Node) error {
 			continue
 		}
 		if err := openForeignRels(ctx, scan); err != nil {
-			return err
+			return cmp.Or(begun(), err)
 		}
 		state, err := routine.BeginForeignScan(ctx, scan)
 		if err != nil {
-			return err
+			return cmp.Or(begun(), err)
 		}
 		if ctx.begunScans == nil {
 			ctx.begunScans = map[*optimizer.ForeignScan]ForeignScanState{}
 		}
 		ctx.begunScans[scan] = state
+	}
+	return begun()
+}
+
+func foreignScanBegun(state ForeignScanState) error {
+	if s, ok := state.(ForeignAsyncScanState); ok {
+		return s.Begun()
 	}
 	return nil
 }
@@ -422,9 +442,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 			r.ReuseRow()
 		}
 		if o.areq != nil {
-			return o.areq.setState(state)
+			return o.areq.setState(state) // the Append calls Begun
 		}
-		return nil
+		return foreignScanBegun(state)
 	}
 	if o.member = ctx.directTargets[o.plan]; o.member != nil {
 		o.target = o.member.target
@@ -544,6 +564,7 @@ func (o *foreignScanOp) end() error {
 		return nil
 	}
 	err := o.state.End()
+	o.ctx.noteEndError(err)
 	o.ended, o.endedIn, o.state = o.state, o.ctx, nil
 	if o.areq != nil {
 		o.areq.state = nil

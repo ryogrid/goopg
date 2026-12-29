@@ -42,15 +42,16 @@ func TestCopyFromRoutesIntoPartitions(t *testing.T) {
 		if err != nil {
 			return 0, err
 		}
-		if cf.multiInsert {
-			t.Fatal("a partitioned target took the multi-insert buffer")
+		if !cf.multiInsert {
+			t.Fatal("a partitioned target does not buffer its rows")
 		}
 		for _, l := range lines {
 			if err := cf.PushLine([]byte(l)); err != nil {
 				return cf.RowsInserted(), err
 			}
 		}
-		return cf.RowsInserted(), cf.Finish()
+		err = cf.Finish()
+		return cf.RowsInserted(), err
 	}
 	n, err := copyLines("1\t100", "2\t200", "15\t150")
 	if err != nil || n != 3 {

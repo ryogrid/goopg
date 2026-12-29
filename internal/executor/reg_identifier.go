@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Fixed-width 4-byte "object identifier" storage family.
@@ -319,6 +320,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 		}
+		if ct := compositeRelation(ctx, objName); ct != nil {
+			return NewIntDatum(int64(ct.RelOID)), nil
+		}
 		// A system catalog's index or TOAST relation, or an
 		// information_schema relation, from the seeded pg_class rows; an
 		// unqualified name is looked up in pg_catalog, which is always
@@ -440,11 +444,12 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 					return NewIntDatum(int64(d.OID)), nil
 				}
 			}
-			if oid, ok := userTypeOIDForName(ctx.Catalog, typeName); ok &&
+			spelled := typeLookupName(parser.ObjectName{Schema: schema, Name: typeName})
+			if oid, ok := userTypeOIDForName(ctx.Catalog, spelled); ok &&
 				userTypeOnPath(ctx, oid, schema) {
 				return NewIntDatum(int64(oid)), nil
 			}
-			if elem, isArray := strings.CutSuffix(typeName, "[]"); isArray {
+			if elem, isArray := strings.CutSuffix(spelled, "[]"); isArray {
 				elem = strings.TrimSpace(elem)
 				if oid, ok := userTypeOIDForName(ctx.Catalog, elem); ok && userTypeOnPath(ctx, oid, schema) {
 					if oid = parsefunc.NewCatalog(ctx.Catalog).TypeOID(catalog.Type{Name: elem, IsArray: true}); oid != 0 {
@@ -593,25 +598,13 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
 			return NullDatum, err
 		}
-		var oid uint32
-		if schema != "" {
-			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-				if uc := im.FindCollation(coll, schema, ctx.CurrentDatabaseOid); uc != nil {
-					oid = uc.OID
-				}
-			}
-			// The seeded collations live in pg_catalog.
-			if oid == 0 && schema == "pg_catalog" {
-				oid, _ = catalog.BuiltinCollationOIDByName(coll)
-			}
-		} else if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			oid = im.CollationOIDByName(coll)
+		oid, err := collationOID(ctx, pos, parser.ObjectName{Schema: schema, Name: coll})
+		if err != nil {
+			missing := noSuchCollation(parser.ObjectName{Schema: schema, Name: coll}) // also if the schema does not exist
+			missing.Pos = pos
+			return NullDatum, missing
 		}
-		if oid != 0 {
-			return NewIntDatum(int64(oid)), nil
-		}
-		return NullDatum, &ExecError{Code: "42704", Pos: pos,
-			Message: fmt.Sprintf("collation %q for encoding %q does not exist", regDisplayName(schema, coll), "UTF8")}
+		return NewIntDatum(int64(oid)), nil
 	}
 	return v, nil
 }
@@ -834,6 +827,10 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 				own, hidden := im.TempVisibility(idx.Schema, idx.Name, dbOid...)
 				return regOutQualified(cmp.Or(idx.Schema, "public"), idx.Name, !own && (hidden || qualify(idx.Schema)))
 			}
+			if ct, ok := im.LookupCompositeTypeByRelOID(oid); ok {
+				schema := im.SchemaNameForOID(ct.EffectiveNamespace())
+				return regOutQualified(schema, ct.Name, qualify(schema))
+			}
 			// A synthetic TOAST relation OID (parent OID + 100M) or TOAST index
 			// OID (+200M) lives only in the virtual pg_class builder, not
 			// c.tables/c.indexes, so resolve it like the `oid::regclass` CastExpr
@@ -1008,6 +1005,13 @@ func regprocedureArglist(argTypes []catalog.RegprocArg, visible func(schema stri
 	args := make([]string, len(argTypes))
 	for i, a := range argTypes {
 		base, isArray := splitArraySuffix(a.Name)
+		visible := visible
+		if a.Schema != "" && a.Schema != "pg_catalog" {
+			base = strings.TrimPrefix(base, a.Schema+".")
+			if visible != nil && sqlkeywords.IsCatalogTypeName(base) {
+				visible = func(string) bool { return false }
+			}
+		}
 		// Deferral row 1351: a BARE `char` arg (stored OIDBpChar 1042 at CREATE)
 		// renders `character` (format_type_be's BPCHAROID switch case); OIDChar 18
 		// (quoted `"char"`) or 0 (builtin / pre-change routine) falls through to

@@ -35,9 +35,16 @@ func multirangeOf(cat catalog.Catalog, t catalog.Type) catalog.Type {
 			t.Name = name + "multirange"
 		}
 	} else if r, ok := cat.LookupRangeType(t.Name); ok {
-		t.Name = r.MultirangeName
+		t.Name = typeReference(cat, r.MultirangeNamespaceOID, r.MultirangeName)
 	}
 	return t
+}
+
+func typeReference(cat catalog.Catalog, ns uint32, name string) string {
+	if im := catalog.BaseInMemory(cat); im != nil {
+		return im.TypeReference(ns, name)
+	}
+	return name
 }
 
 // multirangeElement is the range type of a multirange type, "" for another type.
@@ -51,7 +58,7 @@ func multirangeElement(cat catalog.Catalog, t catalog.Type) (out catalog.Type) {
 		}
 	} else if cat != nil {
 		if r, ok := cat.LookupRangeTypeByMultirangeName(t.Name); ok {
-			out.Name = r.Name
+			out.Name = typeReference(cat, r.NamespaceOID, r.Name)
 		}
 	}
 	return out

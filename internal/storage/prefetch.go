@@ -149,7 +149,7 @@ func (p *Pool) StartRead(tag BufferTag) (*ReadOp, error) {
 	// Fast path: already resident and valid. Pin it and report a hit; the
 	// window still owns the pin, so the accounting is identical either way.
 	if s, ok := p.TryPin(tag); ok {
-		p.sharedHitCount.Add(1)
+		p.countHit()
 		return &ReadOp{pool: p, slot: s, tag: tag, idx: s.idx, hit: true}, nil
 	}
 
@@ -201,7 +201,7 @@ func (p *Pool) startReadPrologue(tag BufferTag) (*ReadOp, error) {
 		if stateValid(st) && stateGen(st) == gen {
 			if s2 := p.tryPinSlot(slotIdx, gen); s2 != nil {
 				p.pinMu.Unlock()
-				p.sharedHitCount.Add(1)
+				p.countHit()
 				return &ReadOp{pool: p, slot: s2, tag: tag, idx: s2.idx, hit: true}, nil
 			}
 		}
@@ -226,7 +226,7 @@ func (p *Pool) startReadPrologue(tag BufferTag) (*ReadOp, error) {
 		if existing := p.tryPinSlot(existingIdx, existingGen); existing != nil {
 			p.releaseVictimSlot(victimIdx)
 			p.pinMu.Unlock()
-			p.sharedHitCount.Add(1)
+			p.countHit()
 			return &ReadOp{pool: p, slot: existing, tag: tag, idx: existing.idx, hit: true}, nil
 		}
 	}
@@ -318,7 +318,7 @@ func (op *ReadOp) Finish() error {
 	for i := int32(0); i < waiters; i++ {
 		runtimeshim.SemaRelease(&p.slotSema[op.idx])
 	}
-	p.sharedReadCount.Add(1)
+	p.countRead()
 	p.pinMu.Unlock()
 
 	op.settled = true

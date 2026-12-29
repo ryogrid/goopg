@@ -145,6 +145,9 @@ func VacuumWithFSMAndVM(pool *storage.Pool, mgr *transam.Manager, rel storage.Re
 	return vacuumCore(pool, mgr, rel, VacuumOptions{FSM: fsm, VM: vm})
 }
 
+// skipPagesThreshold is SKIP_PAGES_THRESHOLD (vacuumlazy.c).
+const skipPagesThreshold = 32
+
 func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode,
 	opts VacuumOptions) (Stats, error) {
 	horizon := opts.Horizon
@@ -185,6 +188,9 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	}
 	nonempty := storage.BlockNumber(0) // nonempty_pages
 	skipping := !opts.Aggressive && !opts.IgnoreVisibilityMap
+	// looked is the end of the last run of all-visible blocks, and skipTo as far as
+	// they are skipped: short runs are read (SKIP_PAGES_THRESHOLD).
+	var looked, skipTo storage.BlockNumber
 	if p := opts.Progress; p != nil {
 		p.HeapBlksTotal.Store(int64(nBlocks))
 		p.MaxDeadTupleBytes.Store(opts.MaxDeadItemBytes)
@@ -218,8 +224,15 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// (access/heap/vacuumlazy.c:1726–1729). All-frozen skips are counted
 		// separately so they do not stall relfrozenxid advancement.
 		isLastBlock := blk == nBlocks-1
-		if skipping && opts.VM != nil && !isLastBlock &&
-			opts.VM.AllVisible(rel, blk) {
+		if skipping && opts.VM != nil && blk >= looked {
+			for looked = blk; looked < nBlocks-1 && opts.VM.AllVisible(rel, looked); looked++ {
+			}
+			if looked-blk >= skipPagesThreshold {
+				skipTo = looked
+			}
+			looked = max(looked, blk+1)
+		}
+		if blk < skipTo && !isLastBlock && opts.VM.AllVisible(rel, blk) {
 			if opts.VM.AllFrozen(rel, blk) {
 				stats.SkippedAllFrozen++
 			} else {
@@ -241,7 +254,10 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		page := slot.Page()
 		// Skip uninitialised pages; an extension may have allocated
 		// the block without writing tuples yet.
-		if storage.IsNew(page) {
+		slot.RLock()
+		isNew := storage.IsNew(page)
+		slot.RUnlock()
+		if isNew {
 			pool.Unpin(slot)
 			stats.Pages++
 			continue
@@ -416,6 +432,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	// which RecordPageWithFreeSpace alone does not do (M0146-0216).
 	if opts.FSM != nil && nBlocks > 0 {
 		opts.FSM.PGVacuumRange(rel, 0, nBlocks)
+		opts.FSM.ForgetTargetBlocks(rel)
 	}
 
 	// Tail truncation (vacuum_truncate): drop trailing never-populated /
@@ -609,7 +626,7 @@ func Analyze(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode, 
 			// Resolves an updater-bearing multi xmax to its updater before
 			// judging visibility so the live-row count does not undercount a
 			// live, only-row-locked tuple as invisible. M0118-0003.
-			if !transam.TupleVisible(t.Header, snap, tx.XID, storage.InvalidCommandId, nil, mxs) {
+			if !transam.TupleVisibleSubxact(t.Header, snap, tx.XID, mgr, storage.InvalidCommandId, nil, mxs) {
 				continue
 			}
 			out.Rows++

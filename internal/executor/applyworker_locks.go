@@ -37,6 +37,9 @@ type ApplyProc struct {
 	ProcNum  int32
 	// WAL logs the AccessExclusiveLocks for the standbys.
 	WAL *xlog.Writer
+	// SyncRep: the worker's commits wait for the synchronous standbys as
+	// subsynccommit says.
+	SyncRep *xlog.SyncRep
 	// Without VM a change would leave its page marked all-visible: index-only
 	// scans then return deleted rows, and VACUUM skips the page.
 	VM        *storage.VisibilityMap
@@ -305,10 +308,14 @@ func HeldRelationLocks(b lmgr.BackendID) []xlog.TwoPhaseLock {
 	return out
 }
 
-// RecoverRelationLocks gives b the locks that a prepared transaction had before
+// RecoverLocks gives b the locks that a prepared transaction had before
 // the restart (lock_twophase_recover).
-func RecoverRelationLocks(b lmgr.BackendID, locks []xlog.TwoPhaseLock) {
+func RecoverLocks(b lmgr.BackendID, locks []xlog.TwoPhaseLock) {
 	for _, l := range locks {
+		if l.Advisory {
+			recoverAdvisoryLock(b, l)
+			continue
+		}
 		tableLockMgr.GrantRecovered(b, lmgr.LockTag{DB: l.DB, Rel: l.Rel}, lmgr.Mode(l.Mode))
 	}
 }

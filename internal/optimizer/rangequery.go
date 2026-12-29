@@ -210,6 +210,7 @@ func conjunctionSelectivity(conjuncts []Expr, child Node) float64 {
 			// bms_is_member(estimatedclauses) skip).
 			continue
 		}
+		c = byteComparison(c)
 		key, isLo, boundCR, ok := rangeBoundOf(c)
 		if ok && columnIsAggregateResult(boundCR, child) {
 			// M0146-0005bl: clausesel.c pairs bounds only on a clause over

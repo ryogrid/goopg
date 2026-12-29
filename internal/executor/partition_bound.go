@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/partition"
 )
 
@@ -53,7 +54,7 @@ func transformPartitionBound(ctx *Context, parent *catalog.Table, key *partition
 		strategy = partition.List
 	}
 	if strategy != key.Strategy {
-		return nil, invalid("invalid bound specification for a %s partition", key.Strategy)
+		return nil, &ExecError{Code: "42P16", Pos: poc.Pos(), Message: fmt.Sprintf("invalid bound specification for a %s partition", key.Strategy)}
 	}
 	b := &partition.Bound{}
 	switch strategy {
@@ -144,10 +145,10 @@ func evalPartitionBoundValue(ctx *Context, parent *catalog.Table, key *partition
 	if sc, ok := e.(*parser.StringConst); ok && sc.BitString {
 		untyped = false
 		if n := typ.Name; typ.IsArray || n != "bit" && n != "varbit" && n != "bit varying" {
-			return fail(partitionBoundCastError(key, i, e.Pos()))
+			return fail(partitionBoundCastError(key, i, optimizer.ExprLocation(e)))
 		}
 	} else if src, ok := optimizer.ExprResultType(r); ok && !untyped && !partitionBoundCoercible(ctx, src, typ) {
-		return fail(partitionBoundCastError(key, i, e.Pos()))
+		return fail(partitionBoundCastError(key, i, optimizer.ExprLocation(e)))
 	}
 	d, err := evalExpr(r, nil, ctx)
 	if err != nil {
@@ -173,9 +174,19 @@ func partitionTypeName(t catalog.Type) string {
 }
 
 // partitionBoundCoercible reports whether src has an assignment cast to dst
-// (find_coercion_pathway, parse_coerce.c). A type it does not know passes; the
+// (can_coerce_type, parse_coerce.c). A type it does not know passes; the
 // conversion of the value then decides.
 func partitionBoundCoercible(ctx *Context, src, dst catalog.Type) bool {
+	c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+	s, d := c.TypeOID(src), c.TypeOID(dst)
+	if s >= catalog.FirstUserOID && d != 0 || d >= catalog.FirstUserOID && s != 0 {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if cast := im.CastByTypes(src.Name, dst.Name, ctx.CurrentDatabaseOid); cast != nil {
+				return cast.Context != "e"
+			}
+		}
+		return c.CanCoerceType([]uint32{s}, []uint32{d}, parsefunc.CoerceAssignment)
+	}
 	if n, ok := strings.CutSuffix(src.Name, "[]"); ok {
 		src.Name, src.IsArray = n, true
 	}

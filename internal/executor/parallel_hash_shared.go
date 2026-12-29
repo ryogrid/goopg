@@ -23,6 +23,7 @@ package executor
 
 import (
 	"errors"
+	"maps"
 	"io"
 	"sync"
 
@@ -341,7 +342,7 @@ func (m *hashBatchState) refileParallelHashBatch(f *joinBatchFile, local *shared
 		}
 		f.w = nil
 	}
-	r, err := newSpillReader(f.path)
+	r, err := m.ctx.openSpillFile(f.path)
 	if err != nil {
 		return err
 	}
@@ -592,36 +593,60 @@ func lookupParallelHashBuild(ctx *Context, p *optimizer.Join) *parallelHashBuild
 	return ctx.ParallelHashBuilds[p]
 }
 
-// releaseParallelHashBuilds retracts a Gather's Parallel Hash states and
+// releaseParallelHashBuilds retracts a Gather's own Parallel Hash states and
 // unlinks the batch files a spilled build published. Called from Gather /
 // GatherMerge Close after the fan-out has joined — no participant can still
 // be reading.
-func releaseParallelHashBuilds(ctx *Context) {
+func releaseParallelHashBuilds(ctx *Context, own map[*optimizer.Join]*parallelHashBuild) {
 	if ctx == nil {
 		return
 	}
-	for _, ph := range ctx.ParallelHashBuilds {
+	for _, ph := range own {
 		ph.table.release(ctx)
 	}
-	ctx.ParallelHashBuilds = nil
+	ctx.ParallelHashBuilds = withoutShared(ctx.ParallelHashBuilds, own)
+}
+
+// withShared is m with the entries of own. Several Gathers can be open at a time,
+// one in an InitPlan of another or two below a join, and their workers read m
+// without a lock: each one adds and removes its own entries, in a copy.
+func withShared[K comparable, V any](m, own map[K]V) map[K]V {
+	out := make(map[K]V, len(m)+len(own))
+	maps.Copy(out, m)
+	maps.Copy(out, own)
+	return out
+}
+
+// withoutShared is m without the entries of own, nil if nothing is left.
+func withoutShared[K comparable, V any](m, own map[K]V) map[K]V {
+	var out map[K]V
+	for k, v := range m {
+		if _, ok := own[k]; ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[K]V, len(m))
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // registerParallelHashBuilds creates one shared state per Parallel Hash join
 // on the partial plan's probe path and publishes them on ctx. Called by the
 // Gather before any worker context exists (NewWorkerContext copies the
-// reference). Returns whether anything was registered, so Close knows to
-// retract it.
-func registerParallelHashBuilds(ctx *Context, plan optimizer.Node, groupDone <-chan struct{}) bool {
+// reference). Returns what was registered, for Close to retract it.
+func registerParallelHashBuilds(ctx *Context, plan optimizer.Node, groupDone <-chan struct{}) map[*optimizer.Join]*parallelHashBuild {
 	joins := optimizer.ParallelHashJoinsIn(plan)
 	if len(joins) == 0 {
-		return false
+		return nil
 	}
 	m := make(map[*optimizer.Join]*parallelHashBuild, len(joins))
 	for _, j := range joins {
 		m[j] = newParallelHashBuild(groupDone)
 	}
-	ctx.ParallelHashBuilds = m
-	return true
+	ctx.ParallelHashBuilds = withShared(ctx.ParallelHashBuilds, m)
+	return m
 }
 
 // openParallelHashJoin is openLazyHashJoin for a Parallel Hash join: build

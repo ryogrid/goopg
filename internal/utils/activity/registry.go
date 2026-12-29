@@ -90,6 +90,8 @@ type coldActivity struct {
 	// UpdateApplicationName. Use atomic.Pointer so Snapshot readers never block.
 	ApplicationName atomic.Pointer[string]
 	ClientPort      string
+	ServerAddr      string
+	ServerPort      string
 	BackendStart    int64 // unix nanos; 0 = not set
 	BackendType     string
 
@@ -372,7 +374,14 @@ func (r *ActivityRegistry) UpdateState(procNum int32, state, query string) {
 	now := runtimeshim.Nanotime()
 	r.slots[procNum].stateChange.Store(now)
 	if state != "" {
-		c.State.Store(uint32(parseBackendState(state)))
+		bs := parseBackendState(state)
+		c.State.Store(uint32(bs))
+		// A statement outside of a block has its own transaction.
+		if bs == bsIdle {
+			c.XactStart.Store(0)
+		} else if bs == bsActive && query != "" && c.BackendType != "walsender" {
+			c.XactStart.CompareAndSwap(0, now)
+		}
 	}
 	if query != "" {
 		c.Query.Store(&query)
@@ -609,6 +618,8 @@ func coldFromBackend(b *Backend) *coldActivity {
 		UserName:    b.UserName,
 		ClientAddr:  b.ClientAddr,
 		ClientPort:  b.ClientPort,
+		ServerAddr:  b.ServerAddr,
+		ServerPort:  b.ServerPort,
 		BackendType: b.BackendType,
 	}
 	// review/260831-2 UT-1: BackendStart arrives as an RFC3339Nano string
@@ -1082,6 +1093,18 @@ type LogContext struct {
 	// csvlog/jsonlog session_start and session_id.
 	BackendStart int64
 	BackendType  string
+}
+
+// Addresses returns both ends of the connection of procNum. An address is "" and the
+// client's port "-1" for a Unix socket.
+func (r *ActivityRegistry) Addresses(procNum int32) (clientAddr, clientPort, serverAddr, serverPort string) {
+	if r == nil || procNum < 0 || int(procNum) >= len(r.slots) {
+		return
+	}
+	if c := r.slots[procNum].cold.Load(); c != nil {
+		return c.ClientAddr, c.ClientPort, c.ServerAddr, c.ServerPort
+	}
+	return
 }
 
 // LogContext returns procNum's LogContext. ok is false for a free slot.

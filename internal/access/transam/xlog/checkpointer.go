@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,7 +152,7 @@ type CheckpointerConfig struct {
 	// 16384) and a crashed cluster that had allocated OIDs above 16384
 	// cannot recover the OID counter from pg_control alone, requiring
 	// pg_catalog.json. M0106-0013.
-	NextOIDFn func() uint32
+	NextOIDFn func(shutdown bool) uint32
 
 	// TimelineIDFn, when non-nil, is invoked at each checkpoint to read
 	// the LIVE timeline the WAL writer is emitting on (M0131-S18.3).
@@ -301,7 +302,7 @@ func (c *CheckpointerConfig) withDefaults() {
 	if c.Interval <= 0 {
 		c.Interval = 10 * time.Second
 	}
-	if c.MaxWALBytes > 0 && c.VolumeCheckInterval <= 0 {
+	if c.VolumeCheckInterval <= 0 {
 		c.VolumeCheckInterval = time.Second
 	}
 	if c.Logger == nil {
@@ -352,11 +353,12 @@ type Checkpointer struct {
 	// (PGC_SIGHUP, read at each restartpoint); nil: none (M0122-0013).
 	archiveCleanupSrc atomic.Pointer[func() string]
 
-	// intervalOverrideNS carries SIGHUP/reload-driven interval changes to
-	// the Run loop (parity bundle D-2): the armed ticker is rebuilt from
-	// this value at every fire, so a live SET/postgresql.conf reload takes
-	// effect on the NEXT timeout checkpoint without restart.
-	intervalOverrideNS     atomic.Int64
+	// The settings that a reload changes while the loop runs: checkpoint_timeout
+	// (ns), max_wal_size (bytes) and checkpoint_completion_target (the bits of
+	// the float64). cfg has only their first values.
+	intervalNS             atomic.Int64
+	maxWALBytes            atomic.Uint64
+	completionTargetBits   atomic.Uint64
 	lastCheckpointLSN      atomic.Uint64
 	lastCheckpointRedoLSN  atomic.Uint64
 	lastCheckpointStartLSN atomic.Uint64
@@ -481,6 +483,9 @@ func NewCheckpointer(flusher DirtyPageFlusher, wal checkpointWAL, cfg Checkpoint
 		immediateWake: make(chan struct{}, 1),
 		requestC:      make(chan struct{}, 1),
 	}
+	c.intervalNS.Store(int64(cfg.Interval))
+	c.maxWALBytes.Store(cfg.MaxWALBytes)
+	c.completionTargetBits.Store(math.Float64bits(cfg.CompletionTarget))
 	c.statsResetAt.Store(time.Now().UnixNano())
 	c.logCheckpoints.Store(true) // log_checkpoints defaults to on (PG 15+)
 	return c
@@ -600,18 +605,20 @@ func (c *Checkpointer) SetInterval(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	c.intervalOverrideNS.Store(int64(d))
-	c.cfg.Interval = d
+	c.intervalNS.Store(int64(d))
+}
+
+func (c *Checkpointer) interval() time.Duration { return time.Duration(c.intervalNS.Load()) }
+
+func (c *Checkpointer) completionTarget() float64 {
+	return math.Float64frombits(c.completionTargetBits.Load())
 }
 
 // SetMaxWALBytes updates the volume-driven trigger threshold,
 // mirroring upstream's max_wal_size. Call before Run starts.
 // Zero disables the trigger.
 func (c *Checkpointer) SetMaxWALBytes(b uint64) {
-	c.cfg.MaxWALBytes = b
-	if b > 0 && c.cfg.VolumeCheckInterval <= 0 {
-		c.cfg.VolumeCheckInterval = time.Second
-	}
+	c.maxWALBytes.Store(b)
 }
 
 // SetRetainer installs the post-marker WAL pruning hook. nil
@@ -646,20 +653,14 @@ func (c *Checkpointer) SetCompletionTarget(t float64) {
 	if t > 1 {
 		t = 1
 	}
-	c.cfg.CompletionTarget = t
+	c.completionTargetBits.Store(math.Float64bits(t))
 }
 
 // Run starts the periodic checkpoint loop and returns when ctx is canceled.
 func (c *Checkpointer) Run(ctx context.Context) error {
 	// Parity D-2: timer (not ticker) so a reloaded checkpoint_timeout is
-	// picked up at the next fire via effectiveInterval().
-	effectiveInterval := func() time.Duration {
-		if ns := c.intervalOverrideNS.Load(); ns > 0 {
-			return time.Duration(ns)
-		}
-		return c.cfg.Interval
-	}
-	timer := time.NewTimer(effectiveInterval())
+	// picked up at the next fire.
+	timer := time.NewTimer(c.interval())
 	defer timer.Stop()
 
 	// volumeTicker is non-nil only when MaxWALBytes is set AND
@@ -668,7 +669,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 	// far longer than that.
 	var volumeC <-chan time.Time
 	vr, _ := c.wal.(volumeReporter)
-	if c.cfg.MaxWALBytes > 0 && vr != nil {
+	if c.maxWALBytes.Load() > 0 && vr != nil {
 		// Seed the pre-first-checkpoint RedoRecPtr stand-in — see
 		// volumeAnchor's doc comment.
 		c.volumeAnchor.Store(vr.WrittenLSN())
@@ -727,7 +728,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 				default:
 				}
 			}
-			timer.Reset(effectiveInterval())
+			timer.Reset(c.interval())
 		case <-volumeC:
 			if !c.volumeTriggerFires(vr) {
 				continue
@@ -764,7 +765,7 @@ func (c *Checkpointer) segmentSize() uint64 {
 // 32 segments = 512 MiB — half as often as the oracle under identical
 // settings.
 func (c *Checkpointer) checkpointSegments() uint64 {
-	segs := uint64(float64(c.cfg.MaxWALBytes/c.segmentSize()) / (1.0 + c.completionTargetForSegments()))
+	segs := uint64(float64(c.maxWALBytes.Load()/c.segmentSize()) / (1.0 + c.completionTargetForSegments()))
 	if segs < 1 {
 		segs = 1
 	}
@@ -775,7 +776,7 @@ func (c *Checkpointer) checkpointSegments() uint64 {
 // segment math. SetCompletionTarget already clamps, but the field is also
 // settable directly through a CheckpointerConfig literal.
 func (c *Checkpointer) completionTargetForSegments() float64 {
-	t := c.cfg.CompletionTarget
+	t := c.completionTarget()
 	if t < 0 {
 		return 0
 	}
@@ -798,7 +799,7 @@ func (c *Checkpointer) completionTargetForSegments() float64 {
 // flush phase plus the running-xacts record, so anchoring on it silently
 // shortened every window after the first by that gap.
 func (c *Checkpointer) volumeTriggerFires(vr volumeReporter) bool {
-	if c.cfg.MaxWALBytes == 0 {
+	if c.maxWALBytes.Load() == 0 {
 		return false
 	}
 	written := vr.WrittenLSN()
@@ -1240,7 +1241,7 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 	// the need for pg_catalog.json to survive a crash.
 	var nextOid uint32
 	if c.cfg.NextOIDFn != nil {
-		nextOid = c.cfg.NextOIDFn()
+		nextOid = c.cfg.NextOIDFn(recordShutdown)
 	}
 	// M0131-S18.3/.4: sample the live timeline, full_page_writes and
 	// multixact counters ONCE, before the record is encoded, so the
@@ -1368,9 +1369,9 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 			}
 			// M0106-0013: refresh checkPointCopy.nextOid so a crashed cluster
 			// can recover the OID counter from pg_control rather than from
-			// pg_catalog.json. Only update when the hook is wired and the
-			// value advances — nextOid must be monotonic.
-			if nextOid > cd.CheckPointCopyNextOid {
+			// pg_catalog.json. A shutdown checkpoint can have a lower value than
+			// the online one before it (InMemory.CheckpointOID).
+			if nextOid != 0 {
 				cd.CheckPointCopyNextOid = nextOid
 			}
 			cd.MinRecoveryPoint = 0
@@ -1415,7 +1416,7 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 		// destroy commit records whose CLOG lanes exist only in memory,
 		// making the redo-anchored replay (wal.replayStart) unable to
 		// reconstruct an acked commit after a crash.
-		if err := c.retainer.Retain(redoLSN0 + 1); err != nil {
+		if err := c.retainer.RetainAt(redoLSN0+1, endLSN); err != nil {
 			c.cfg.Logger.Warn("wal retention failed", "err", err)
 		}
 	}
@@ -1695,9 +1696,7 @@ func (c *Checkpointer) runArchiveCleanupCommand(rp ReplayedCheckpoint) {
 // minRecoveryPoint unset nothing moves (updateMinRecoveryPoint goes false);
 // otherwise minRecoveryPoint is raised to the replay position —
 // GetCurrentReplayRecPtr, PG's lastReplayedEndRecPtr, which is replayEnd
-// (StreamReplayer.ApplyLSN) — when that is later. The timeline stays
-// pg_control's: goopg's replayer follows one timeline and tracks none, so
-// minRecoveryPointTLI (or, unset, checkPointCopy's) is the replay timeline.
+// (StreamReplayer.ApplyLSN) — when that is later.
 func raiseMinRecoveryPointToReplay(dataDir string, replayEnd uint64) error {
 	raise := func(cd *control.ControlFileData) bool {
 		return cd.MinRecoveryPoint != 0 && cd.MinRecoveryPoint < replayEnd
@@ -1710,6 +1709,8 @@ func raiseMinRecoveryPointToReplay(dataDir string, replayEnd uint64) error {
 		if !raise(cd) {
 			return
 		}
+		// The replayer moves the point before a record that changes the timeline
+		// is replayed, so what follows the point is on the same one.
 		cd.MinRecoveryPoint = replayEnd
 		if cd.MinRecoveryPointTLI == 0 {
 			cd.MinRecoveryPointTLI = cd.CheckPointCopyThisTLI
@@ -1765,24 +1766,7 @@ func adoptRestartPointPrior(dataDir string, rp ReplayedCheckpoint, haveRP, shutd
 		if !(cd.CheckPointCopyRedo < f.RedoLSN0) {
 			return
 		}
-		cd.CheckPoint = rp.StartLSN - 1
-		cd.CheckPointCopyRedo = f.RedoLSN0
-		cd.CheckPointCopyThisTLI = f.ThisTLI
-		cd.CheckPointCopyPrevTLI = f.PrevTLI
-		cd.CheckPointCopyFullPageWrites = f.FullPageWrites
-		cd.CheckPointCopyWalLevel = f.WalLevel
-		cd.CheckPointCopyNextXid = f.NextXid
-		cd.CheckPointCopyNextOid = f.NextOid
-		cd.CheckPointCopyNextMulti = f.NextMulti
-		cd.CheckPointCopyNextMultiOffset = f.NextMultiOffset
-		cd.CheckPointCopyOldestXid = f.OldestXid
-		cd.CheckPointCopyOldestXidDB = f.OldestXidDB
-		cd.CheckPointCopyOldestMulti = f.OldestMulti
-		cd.CheckPointCopyOldestMultiDB = f.OldestMultiDB
-		cd.CheckPointCopyTime = rp.Time
-		cd.CheckPointCopyOldestCommitTsXid = f.OldestCommitTsXid
-		cd.CheckPointCopyNewestCommitTsXid = f.NewestCommitTsXid
-		cd.CheckPointCopyOldestActiveXid = f.OldestActiveXid
+		rp.setCheckPoint(cd)
 		if cd.State == control.DBStateInArchiveRecovery {
 			if cd.MinRecoveryPoint < rp.EndLSN {
 				cd.MinRecoveryPoint = rp.EndLSN
@@ -1794,6 +1778,30 @@ func adoptRestartPointPrior(dataDir string, rp ReplayedCheckpoint, haveRP, shutd
 		}
 	})
 	return err == nil, priorRedo, err
+}
+
+// setCheckPoint makes the checkpoint pg_control's checkPoint and
+// checkPointCopy.
+func (rp ReplayedCheckpoint) setCheckPoint(cd *control.ControlFileData) {
+	f := rp.Fields
+	cd.CheckPoint = rp.StartLSN - 1
+	cd.CheckPointCopyRedo = f.RedoLSN0
+	cd.CheckPointCopyThisTLI = f.ThisTLI
+	cd.CheckPointCopyPrevTLI = f.PrevTLI
+	cd.CheckPointCopyFullPageWrites = f.FullPageWrites
+	cd.CheckPointCopyWalLevel = f.WalLevel
+	cd.CheckPointCopyNextXid = f.NextXid
+	cd.CheckPointCopyNextOid = f.NextOid
+	cd.CheckPointCopyNextMulti = f.NextMulti
+	cd.CheckPointCopyNextMultiOffset = f.NextMultiOffset
+	cd.CheckPointCopyOldestXid = f.OldestXid
+	cd.CheckPointCopyOldestXidDB = f.OldestXidDB
+	cd.CheckPointCopyOldestMulti = f.OldestMulti
+	cd.CheckPointCopyOldestMultiDB = f.OldestMultiDB
+	cd.CheckPointCopyTime = rp.Time
+	cd.CheckPointCopyOldestCommitTsXid = f.OldestCommitTsXid
+	cd.CheckPointCopyNewestCommitTsXid = f.NewestCommitTsXid
+	cd.CheckPointCopyOldestActiveXid = f.OldestActiveXid
 }
 
 // flushDirty drains the buffer pool's dirty set, using the paced
@@ -1810,10 +1818,10 @@ func (c *Checkpointer) flushDirty(pacer func(progress float64) error) error {
 // nil when spreading is disabled or the inputs are degenerate;
 // flushDirty then takes the IMMEDIATE-speed FlushAll path.
 func (c *Checkpointer) buildPacer(ctx context.Context, spread bool, start time.Time) func(float64) error {
-	if !spread || c.cfg.CompletionTarget <= 0 || c.cfg.Interval <= 0 {
+	if !spread || c.completionTarget() <= 0 || c.interval() <= 0 {
 		return nil
 	}
-	target := time.Duration(float64(c.cfg.Interval) * c.cfg.CompletionTarget)
+	target := time.Duration(float64(c.interval()) * c.completionTarget())
 	if target <= 0 {
 		return nil
 	}

@@ -42,7 +42,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	if o.stmt.Target == nil {
-		if err := preventInTransactionBlock(o.ctx, "CLUSTER"); err != nil {
+		if err := runsOwnTransactions(o.ctx, "CLUSTER"); err != nil {
 			return nil, err
 		}
 		return nil, o.many(o.clusteredTables(), true)
@@ -79,7 +79,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 		}
 	}
 	if tbl.PartitionMethod != "" {
-		if err := preventInTransactionBlock(o.ctx, "CLUSTER"); err != nil {
+		if err := runsOwnTransactions(o.ctx, "CLUSTER"); err != nil {
 			return nil, err
 		}
 		idx, err := clusterableIndex(o.ctx, tbl, o.stmt.IndexName)

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -48,12 +49,23 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		args[i] = d
 	}
 	o.rows.refill(ctx)
-	o.records, o.n, o.idx = o.plan.RecordColumns != nil || r.Language == "c", 0, 0
+	o.records, o.n, o.idx = o.plan.RecordColumns != nil || r.Language == "c" || r.Language == "internal", 0, 0
 	var err error
 	switch {
 	case o.plan.RecordColumns != nil:
 		o.n, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos(), &o.rows.tupleStore)
 		return err
+	case r.Language == "internal":
+		var rows []Row
+		rows, err = builtinSRFRows(ctx, cmp.Or(r.Body, r.Name), args)
+		if len(rows) == 0 && !r.ReturnsSet {
+			rows = []Row{make(Row, len(o.plan.Output()))}
+		}
+		for _, row := range rows {
+			if err == nil {
+				err = o.rows.append(row)
+			}
+		}
 	case r.Language == "c":
 		var rows []Row
 		rows, err = evalCFunctionSetof(r, args, ctx)
@@ -112,7 +124,7 @@ func functionResultRow(ctx *Context, text string, sch optimizer.Schema) (Row, er
 	for i := range row {
 		if t := sch[i].Type; t.Name != "" && t.Name != "record" && t.Name != "unknown" {
 			var err error
-			if row[i], err = CoerceParamToDeclaredType(row[i], typeSpelling(t), ctx); err != nil {
+			if row[i], err = CoerceParamToDeclaredType(row[i], valueTypeName(t), ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -120,12 +132,13 @@ func functionResultRow(ctx *Context, text string, sch optimizer.Schema) (Row, er
 	return row, nil
 }
 
-func typeSpelling(t catalog.Type) string {
-	name := t.Name
-	if name == "char" && len(t.Args) > 0 {
+// valueTypeName is the name of t without its length, for a cast to it.
+func valueTypeName(t catalog.Type) string {
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	if len(t.Args) > 0 && (name == "char" || name == "character") {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
 	}
-	if t.IsArray && !strings.HasSuffix(name, "[]") {
+	if t.IsArray || isArray {
 		name += "[]"
 	}
 	return name

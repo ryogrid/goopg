@@ -258,16 +258,15 @@ func TestExplainSerialPlanHasNoWorkersLaunched(t *testing.T) {
 	}
 }
 
-// TestFoldGatherWorkerStatsCopiesFourFields is the deterministic unit half
+// TestFoldGatherWorkerStatsCopiesSiteCounts is the deterministic unit half
 // of EX0-03b (design §4): synthetic per-site tables fold post-join into the
 // Context-keyed carrier with exact Worker/rows/loops/time contents.
 //
-// The fold copies ONLY rowsOut/loops/startupNs/totalNs (B4 collection
-// invariant) — the source stats carry buffer/WAL/memory noise to prove it
-// travels nowhere (workerNodeStat has no such fields by construction).
+// The blocks travel, too, as each site counts its own. WAL is counted for the whole
+// server and memory for the statement, so theirs do not.
 // Nil slots (a site that never built) and nil entries contribute nothing,
 // and a nil Context is a no-op.
-func TestFoldGatherWorkerStatsCopiesFourFields(t *testing.T) {
+func TestFoldGatherWorkerStatsCopiesSiteCounts(t *testing.T) {
 	n1 := &optimizer.SeqScan{}
 	n2 := &optimizer.SeqScan{}
 	mk := func(rows, loops, startup, total int64) *nodeStats {
@@ -285,16 +284,17 @@ func TestFoldGatherWorkerStatsCopiesFourFields(t *testing.T) {
 	ctx := NewContext()
 	foldGatherWorkerStats(ctx, []nodeStatsTable{w0, w1, nilSlot, leader})
 
+	blocks := nodeStats{bufHit: 7, bufRead: 8}
 	wantN1 := []workerNodeStat{
-		{Worker: 0, RowsOut: 10, Loops: 1, StartupNs: 100, TotalNs: 200},
-		{Worker: 1, RowsOut: 30, Loops: 1, StartupNs: 300, TotalNs: 400},
-		{Worker: 3, RowsOut: 4, Loops: 1, StartupNs: 40, TotalNs: 50, Leader: true},
+		{Worker: 0, RowsOut: 10, Loops: 1, StartupNs: 100, TotalNs: 200, Blocks: blocks},
+		{Worker: 1, RowsOut: 30, Loops: 1, StartupNs: 300, TotalNs: 400, Blocks: blocks},
+		{Worker: 3, RowsOut: 4, Loops: 1, StartupNs: 40, TotalNs: 50, Leader: true, Blocks: blocks},
 	}
 	if got := ctx.GatherWorkerStats[n1]; !reflect.DeepEqual(got, wantN1) {
 		t.Errorf("carrier[n1] = %+v, want %+v", got, wantN1)
 	}
 	wantN2 := []workerNodeStat{
-		{Worker: 0, RowsOut: 5, Loops: 2, StartupNs: 11, TotalNs: 22},
+		{Worker: 0, RowsOut: 5, Loops: 2, StartupNs: 11, TotalNs: 22, Blocks: blocks},
 	}
 	if got := ctx.GatherWorkerStats[n2]; !reflect.DeepEqual(got, wantN2) {
 		t.Errorf("carrier[n2] = %+v, want %+v", got, wantN2)
@@ -378,7 +378,8 @@ func TestExplainAnalyzeParallelWorkerLinesShape(t *testing.T) {
 		// appends — same precedent as ctx.HashJoinStats = nil in the
 		// spill-identity test).
 		ctx.GatherWorkerStats = nil
-		return runExplainOverChild(t, ctx, "EXPLAIN (ANALYZE, VERBOSE, TIMING OFF) "+scanSQL, gathered)
+		// A worker that finds no page left has no Buffers line.
+		return runExplainOverChild(t, ctx, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS OFF, TIMING OFF) "+scanSQL, gathered)
 	}
 
 	for runIdx := 0; runIdx < 2; runIdx++ {

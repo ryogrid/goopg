@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // TimelineHistoryEntry is one line of a `.history` file.
@@ -174,7 +175,7 @@ func WriteHistoryContent(walDir string, tli uint32, content []byte) error {
 	// fsync the directory so the rename is durable. Best-effort: if
 	// the platform doesn't allow opening a directory we skip.
 	if dir, err := os.Open(walDir); err == nil {
-		_ = dir.Sync()
+		_ = file.Sync(dir)
 		_ = dir.Close()
 	}
 	return nil

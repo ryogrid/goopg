@@ -597,6 +597,7 @@ var fdwUpstreamReasons = map[string]string{
 	"limit":         "goopg does not push LIMIT over this semijoin",
 	"lock":          "goopg locks the rows of a local table below the join",
 	"epq":           "goopg has no local join plan below a foreign join for rechecks in UPDATE and DELETE, nor where the foreign join answers the whole locking query (design 06 §7)",
+	"unique":        "goopg does not see that the rows of a UNION are distinct, so there is no Inner Unique",
 	"subquery":      "goopg shows no Subquery Scan here, or does not pull up a subquery below an outer join",
 	"dmljoin":       "goopg does not send a DELETE whose USING has an outer join as one statement",
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
@@ -605,14 +606,12 @@ var fdwUpstreamReasons = map[string]string{
 	"decided": "left as it is: another member of an equivalence class is named, paths of equal cost are taken in another order, or the join for rechecks has another shape; the rows and the traffic are the same",
 
 	// Partitioned tables (TestPort_PostgresFdwSharding).
-	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",
 	"prune":     "goopg prunes with a function of constants when the execution starts, and does not prune a generic UPDATE",
 	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
 	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
 	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
 	"traffic":   "the same statements arrive at the shard in another order, or a scan that starts again has a new cursor number",
-	"route":      "goopg refuses to move a row to a foreign partition that the UPDATE changes too before it runs the BEFORE DELETE trigger, whose message is missing",
 	"multirange": "goopg has no multirange functions",
-	"transition": "goopg refuses a statement trigger with REFERENCING, so its rows are missing here and later",
+	"vector":     "goopg cannot store an oidvector in a table",
 	"context":    "goopg does not name the PL/pgSQL statement in the CONTEXT of this error",
 }

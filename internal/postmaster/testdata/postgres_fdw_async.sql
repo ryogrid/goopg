@@ -350,3 +350,15 @@ CREATE FOREIGN TABLE foreign_tbl2 () INHERITS (foreign_tbl) SERVER s1 OPTIONS (t
 \plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)
 SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)
 DROP FOREIGN TABLE foreign_tbl CASCADE
+# pruning at run time of the members of UNION ALL
+INSERT INTO async_p1 SELECT 1000 + i, i, 'x' FROM generate_series(0, 999, 5) i
+INSERT INTO async_p2 SELECT 2000 + i, i, 'x' FROM generate_series(0, 999, 5) i
+DROP TABLE async_p3
+ANALYZE async_pt
+\plan SELECT l.a, (SELECT sum(b) FROM (SELECT a, b FROM async_pt UNION ALL SELECT b, a FROM async_pt) x WHERE x.a > l.a) FROM (VALUES (900), (1800), (2700), (5000)) l(a)
+CREATE TABLE local_pt (a int, b int) PARTITION BY LIST ((a / 1000))
+CREATE TABLE local_p1 PARTITION OF local_pt FOR VALUES IN (0, 1)
+CREATE TABLE local_p2 PARTITION OF local_pt FOR VALUES IN (2, 3)
+INSERT INTO local_pt SELECT i, i FROM generate_series(1, 3000) i
+SELECT l.a, (SELECT sum(b) FROM (SELECT a, b FROM async_pt UNION ALL SELECT a, b FROM local_pt) x WHERE x.a > l.a) FROM (VALUES (900), (1800), (2700), (5000)) l(a)
+DROP TABLE local_pt

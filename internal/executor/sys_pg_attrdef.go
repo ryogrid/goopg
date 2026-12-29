@@ -169,7 +169,7 @@ func storedGenerationText(ctx *Context, tbl *catalog.Table, col catalog.Column) 
 		return col.GeneratedExpr
 	}
 	typ := partitionExprType(im, tbl, e, r)
-	if typ.IsArray != col.Type.IsArray || catalog.TypeNameToOID(typ.Name) != catalog.TypeNameToOID(col.Type.Name) ||
+	if typ.IsArray != col.Type.IsArray || typ.Name != col.Type.Name && !catalog.SameBuiltinType(typ.Name, col.Type.Name) ||
 		nodes.ColumnTypmod(col.Type.Name, col.Type.Args) != -1 {
 		return col.GeneratedExpr // it needs a coercion
 	}

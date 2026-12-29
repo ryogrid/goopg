@@ -76,6 +76,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -107,6 +108,8 @@ type Config struct {
 	// there writes no XLOG_BACKUP_END record (do_pg_backup_stop's
 	// backup_stopped_in_recovery arm). nil means a primary.
 	IsStandby func() bool
+	// ReplayLSN is the end of the last record a standby has replayed.
+	ReplayLSN func() uint64
 }
 
 // WriteQueryErrorFunc writes an ErrorResponse plus a trailing ReadyForQuery on
@@ -383,11 +386,21 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 	// the control file could not be read — the pre-S29 code ignored that
 	// error too, and a backup with an unpatched control file is still better
 	// than a failed one).
-	var pgControlImage []byte
+	// On a standby it is made when the other files are sent: its minimum
+	// recovery point is the end of the backup (do_pg_backup_stop).
+	standby := s.cfg.IsStandby != nil && s.cfg.IsStandby()
+	pgControlImage := func() []byte { return nil }
 	if redoLSN > 0 {
 		baseLSN0 = redoLSN - 1
 		ckptLSN0 = ckptRecLSN - 1
-		pgControlImage, _ = initdb.BackupControlImage(s.cfg.DataDir, redoLSN, ckptRecLSN, startTLI)
+		pgControlImage = func() []byte {
+			replayed := uint64(0)
+			if standby && s.cfg.ReplayLSN != nil {
+				replayed = max(s.cfg.ReplayLSN(), 1)
+			}
+			image, _ := initdb.BackupControlImage(s.cfg.DataDir, redoLSN, ckptRecLSN, startTLI, replayed)
+			return image
+		}
 	}
 
 	// --- result-set 1: start LSN + TLI ---
@@ -493,7 +506,7 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		return max(walEndSeg, walStartSeg), nil
 	}
 
-	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage, tblspcs, opts.TablespaceMap)
+	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, standby, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage, tblspcs, opts.TablespaceMap)
 	if err != nil {
 		if ctx.Err() != nil {
 			return s.writeStreamingError(w, errcodes.QueryCanceled, "canceling statement due to user request")
@@ -755,7 +768,7 @@ func (s *baseBackupStreamer) endArchive() error {
 	if s.file != nil {
 		f := s.file
 		s.file = nil
-		if err := f.Sync(); err != nil {
+		if err := file.Sync(f); err != nil {
 			f.Close()
 			return fmt.Errorf("could not fsync file \"%s\": %w", f.Name(), err)
 		}
@@ -992,7 +1005,7 @@ type manifestEntry struct {
 // the bytes on disk: BASE_BACKUP patches the checkpoint fields for the backup's
 // consumer only, and must leave the live cluster's control file alone
 // (M0131-S29).
-func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage []byte, tblspcs []inPlaceTablespace, sendTblspcMap bool) ([]manifestEntry, error) {
+func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, standby bool, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage func() []byte, tblspcs []inPlaceTablespace, sendTblspcMap bool) ([]manifestEntry, error) {
 	tw := tar.NewWriter(out)
 
 	var manifest []manifestEntry
@@ -1017,7 +1030,7 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 
 	// 1. backup_label (synthetic).
 	labelMTime := time.Now()
-	labelBytes := buildBackupLabel(label, startLSN, ckptLSN, tli, segSize)
+	labelBytes := buildBackupLabel(label, startLSN, ckptLSN, tli, segSize, standby)
 	if err := writeTarFile(tw, "backup_label", labelBytes, labelMTime); err != nil {
 		return nil, err
 	}
@@ -1157,7 +1170,7 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 
 	// 3. pg_control last (upstream invariant for atomic recovery).
 	if pgControlPath != "" {
-		data := pgControlImage
+		data := pgControlImage()
 		if data == nil {
 			var err error
 			data, err = os.ReadFile(pgControlPath)
@@ -1508,12 +1521,12 @@ func writeTarDir(tw *tar.Writer, name string, mtime time.Time, mode os.FileMode)
 // so the record at redo is no longer the checkpoint; a PG standby
 // reads the record AT this LSN and fails with "invalid resource
 // manager ID in checkpoint record" if it finds anything else).
-func buildBackupLabel(label string, startLSN, ckptLSN uint64, tli uint32, segSize int64) []byte {
+func buildBackupLabel(label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, standby bool) []byte {
 	if label == "" {
 		label = "goopg base backup"
 	}
 	// Shared with pg_backup_stop's labelfile (M0149-0077k).
-	return executor.BuildBackupLabel(label, startLSN, ckptLSN, tli, segSize, time.Now())
+	return executor.BuildBackupLabel(label, startLSN, ckptLSN, tli, segSize, time.Now(), standby)
 }
 
 // buildBackupManifest renders a PG-version-2 backup manifest (the JSON

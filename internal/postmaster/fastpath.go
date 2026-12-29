@@ -356,6 +356,12 @@ func (s *Server) handleFunctionCall(ctx context.Context, r *libpq.FrameReader, w
 	cw := libpq.NewFrameWriter(&buf)
 	cw.TxStatusFn, cw.OnErrorSent = w.TxStatusFn, w.OnErrorSent
 	cw.ClientMinMessagesFn = w.ClientMinMessagesFn
+	cw.Ending, cw.QueryContext = w.Ending, w.QueryContext
+	cw.OnMute = func() {
+		// The notices; the result is not acknowledged.
+		_ = s.rewriteFastpathStream(w, buf.Bytes(), 0, 0)
+		w.Mute()
+	}
 	q := append([]byte(sql), 0)
 	if _, err := s.handleQueryOrCopy(ctx, r, cw, sess, q, connTx, prepStmts); err != nil && !errors.Is(err, errQueryErrorSent) {
 		// Forward whatever reached the capture before the failure.

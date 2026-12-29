@@ -29,9 +29,11 @@ import (
 	"golang.org/x/text/collate"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // applyLocalIndex is FindLogicalRepLocalIndex for local table tbl. claimed
@@ -113,48 +115,120 @@ type applyFoundTuple struct {
 // (rowMatchesKeyCollated), through idx when one is given and a probe can be
 // built, by heap scan otherwise. A nil result means no row matched.
 func applyFindTuple(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index) (*applyFoundTuple, error) {
-	return applyFindTupleSkip(ctx, rel, tbl, cols, keyRow, idx, nil)
+	return applyFindTupleOpts(ctx, rel, tbl, cols, keyRow, idx, nil, true, ctx.tupleVisible)
 }
 
-// applyFindTupleSkip is applyFindTuple ignoring the tuple at skip (the row
+// applyLockTuple finds the row that a change is for and locks it
+// (RelationFindReplTupleByIndex, RelationFindReplTupleSeq). A row that another
+// transaction is changing or inserting is waited for; after each wait the search
+// starts again, as the row may have another key then, or be gone.
+func applyLockTuple(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index) (*applyFoundTuple, error) {
+	for {
+		if err := checkInterrupts(ctx); err != nil {
+			return nil, err
+		}
+		xwait := storage.InvalidTransactionID
+		found, err := applyFindTupleOpts(ctx, rel, tbl, cols, keyRow, idx, nil, true, func(h *storage.HeapTupleHeader) (visible bool) {
+			visible, xwait = ctx.tupleVisibleDirty(h)
+			return visible
+		})
+		if err != nil || found == nil {
+			return nil, err
+		}
+		if xwait != storage.InvalidTransactionID {
+			if err := waitForXact(ctx, xwait, nil); err != nil {
+				return nil, err
+			}
+			applyFreshSnapshot(ctx)
+			continue
+		}
+		t := &rowTarget{ctx: ctx, rel: rel, cols: cols, ptr: found.ptr, req: multixact.StatusUpdate}
+		s, tup, err := t.pin()
+		if err != nil {
+			return nil, err
+		}
+		if s == nil {
+			// Locked by others, or changed since the search.
+			err := waitForConflictingRowLock(ctx, rel, t.ptr.Block, t.ptr.Offset, t.req)
+			ctx.releaseTupleLock(rel, t.ptr)
+			if err != nil {
+				return nil, err
+			}
+			applyFreshSnapshot(ctx)
+			continue
+		}
+		o := &lockRowsOp{ctx: ctx, lockStrength: storage.HeapXmaxExclLock, lockKeysUpdated: true}
+		err = o.stampOwnLock(s, rel, t.ptr, tup.Header)
+		s.Unlock()
+		ctx.Pool.Unpin(s)
+		return found, err
+	}
+}
+
+// tupleVisibleDirty is HeapTupleSatisfiesDirty: changes of open transactions
+// count. xwait is the one that inserted the version or is deleting it.
+func (c *Context) tupleVisibleDirty(h *storage.HeapTupleHeader) (visible bool, xwait storage.TransactionID) {
+	if h.Xmin != storage.FrozenTransactionID && !storage.HeapXminIsFrozen(h.Infomask) {
+		if storage.HeapXminIsInvalid(h.Infomask) || c.TxnMgr.HasAbortedXID(h.Xmin) {
+			return false, 0
+		}
+		if !c.isOwnXID(h.Xmin) {
+			switch c.xidStatus(h.Xmin) {
+			case transam.XidVisInProgress:
+				return true, h.Xmin
+			case transam.XidVisAborted:
+				return false, 0
+			}
+		}
+	}
+	switch st, f := c.heapTupleUpdateStatus(h, storage.ItemPointer{}); st {
+	case tmOK:
+		return true, 0
+	case tmBeingModified:
+		return true, f.xmax
+	}
+	return false, 0
+}
+
+// applyFindTupleOpts is applyFindTuple for the versions that see accepts, ignoring
+// the tuple at skip (the row
 // an UPDATE is replacing, when looking for another row with its new key).
-func applyFindTupleSkip(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, skip *storage.ItemPointer) (*applyFoundTuple, error) {
-	return applyFindTupleOpts(ctx, rel, tbl, cols, keyRow, idx, skip, true)
-}
-
-// applyFindTupleOpts is applyFindTupleSkip; countScan says whether an index
+// countScan says whether an index
 // lookup counts as an index scan (pg_stat_all_indexes.idx_scan). The
 // row-locating lookup does (RelationFindReplTupleByIndex); the unique-
 // conflict search does not — PG detects a conflict while inserting the
 // index entry (_bt_check_unique), which counts no scan.
-func applyFindTupleOpts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, skip *storage.ItemPointer, countScan bool) (*applyFoundTuple, error) {
+func applyFindTupleOpts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, skip *storage.ItemPointer, countScan bool, see func(*storage.HeapTupleHeader) bool) (*applyFoundTuple, error) {
 	colls := nondeterministicCollators(ctx, cols)
-	keyRow = applyStoredForm(ctx, cols, keyRow)
+	keyRow, err := applyStoredForm(ctx, cols, keyRow)
+	if err != nil {
+		return nil, err
+	}
 	if idx != nil && tbl != nil {
-		if found, used, err := applyFindTupleByIndex(ctx, rel, tbl, cols, keyRow, idx, colls, skip, countScan); used || err != nil {
+		if found, used, err := applyFindTupleByIndex(ctx, rel, tbl, cols, keyRow, idx, colls, skip, countScan, see); used || err != nil {
 			return found, err
 		}
 	}
-	return applyFindTupleSeq(ctx, rel, cols, keyRow, colls, skip)
+	return applyFindTupleSeq(ctx, rel, cols, keyRow, colls, skip, see)
 }
 
 // applyStoredForm returns keyRow with its values as a scan gives them: what
 // arrives is the text of most types.
-func applyStoredForm(ctx *Context, cols []catalog.Column, keyRow Row) Row {
+func applyStoredForm(ctx *Context, cols []catalog.Column, keyRow Row) (Row, error) {
 	out := slices.Clone(keyRow)
 	for i, d := range out {
 		if i >= len(cols) || d.Kind != KindString {
 			continue
 		}
 		enc, err := encodeValuePGCtx(cols[i].Type, d, ctx, 0)
-		if err != nil {
-			continue
+		if err == nil {
+			out[i], err = ctx.decodeValue(cols[i].Type, enc, array.DefaultOutputStyle())
 		}
-		if v, _, err := decodePhysicalPGValueMctx(cols[i].Type, enc, nil); err == nil {
-			out[i] = v
+		if err != nil {
+			return nil, err
 		}
 	}
-	return out
+	return out, nil
 }
 
 // applyRowMatches is rowMatchesKeyCollated for a stored row, whose out-of-line
@@ -183,7 +257,7 @@ func applyRowMatches(ctx *Context, rel storage.RelFileNode, cols []catalog.Colum
 // the index cannot serve this key (no plain leading column with a value, or
 // an index whose entries may omit NULL-keyed rows), and the caller scans the
 // heap instead.
-func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, colls []*collate.Collator, skip *storage.ItemPointer, countScan bool) (*applyFoundTuple, bool, error) {
+func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, keyRow Row, idx *catalog.Index, colls []*collate.Collator, skip *storage.ItemPointer, countScan bool, see func(*storage.HeapTupleHeader) bool) (*applyFoundTuple, bool, error) {
 	// An index that does not store NULL-keyed entries (the blob format, or a
 	// cluster without the capability — goopg's interim guard) omits a row
 	// with a NULL key, so it can serve the lookup only when the row being
@@ -243,14 +317,14 @@ func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.T
 		var bad error
 		s.RLock()
 		eachHeapChainMember(s.Page(), ptr.Offset, func(t storage.HeapTuple, mslot uint16) bool {
-			if !transam.TupleVisibleSubxact(t.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
+			if !see(&t.Header) {
 				return true
 			}
 			here := storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 			if skip != nil && here == *skip {
 				return false
 			}
-			if err := DecodeHeapTupleRowInto(scanRow, cols, t, nil); err != nil {
+			if err := ctx.decodeHeapTupleInto(scanRow, cols, t, nil); err != nil {
 				bad = unreadableTuple(rel, here, err)
 			} else if row, ok, err := applyRowMatches(ctx, rel, cols, scanRow, keyRow, colls); err != nil {
 				bad = err
@@ -296,9 +370,9 @@ func applyIndexHasEntryFor(ctx *Context, idx *catalog.Index, tbl *catalog.Table,
 
 // applyFindTupleSeq is RelationFindReplTupleSeq: the first visible heap
 // row matching keyRow.
-func applyFindTupleSeq(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, keyRow Row, colls []*collate.Collator, skip *storage.ItemPointer) (*applyFoundTuple, error) {
+func applyFindTupleSeq(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, keyRow Row, colls []*collate.Collator, skip *storage.ItemPointer, see func(*storage.HeapTupleHeader) bool) (*applyFoundTuple, error) {
 	var found *applyFoundTuple
-	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+	err := scanHeap(ctx, rel, cols, see, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
 		if skip != nil && ptr == *skip {
 			return false, nil
 		}
@@ -311,19 +385,57 @@ func applyFindTupleSeq(ctx *Context, rel storage.RelFileNode, cols []catalog.Col
 	return found, err
 }
 
-// applyDeleteTuple stamps xmax on the located tuple (simple_table_tuple_delete).
-func applyDeleteTuple(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer) error {
-	sw, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-	if err != nil {
-		return err
+// applyDeleteTuple is simple_table_tuple_delete for the row that applyLockTuple
+// found.
+func applyDeleteTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, ptr storage.ItemPointer) error {
+	return applyStampTuple(&rowTarget{ctx: ctx, rel: rel, cols: cols, ptr: ptr, req: multixact.StatusUpdate, deletes: true}, "delete")
+}
+
+// applyStampTuple marks the version as deleted. It is locked, so that only a
+// trigger can have changed it since.
+func applyStampTuple(t *rowTarget, what string) error {
+	ok, err := t.stamp(false)
+	if err == nil && !ok {
+		err = t.invisible(what)
 	}
-	sw.Lock()
-	oldTup, _ := storage.PageGetHeapTuple(sw.Page(), ptr.Offset)
-	oldBytes, _ := oldTup.MarshalBinary()
-	if err := setTupleDeleted(ctx, sw.Page(), ptr.Offset, oldTup.Header, ctx.Tx.XID); err == nil {
-		_ = markHeapDeleteDirtyAndClearVM(ctx, sw, rel, ptr.Block, ptr.Offset, ctx.Tx.XID, oldBytes)
+	return err
+}
+
+// applyColumnsUnchanged says whether an update leaves the columns of all indexes
+// as they are (hot), and those that a foreign key can refer to (keys), as
+// HeapDetermineColumnsInfo does: by the bytes of the values.
+func applyColumnsUnchanged(ctx *Context, tbl *catalog.Table, oldRow, newRow Row) (hot, keys bool) {
+	same := func(name string) bool {
+		if name == "" {
+			return true // an expression: indexExpressionColumns
+		}
+		i := columnPosition(tbl.Columns, name)
+		if i < 0 || i >= len(oldRow) || i >= len(newRow) {
+			return false
+		}
+		a, b := oldRow[i], newRow[i]
+		if a.IsNull() || b.IsNull() {
+			return a.IsNull() && b.IsNull()
+		}
+		if a.Kind != b.Kind {
+			stored, err := applyStoredForm(ctx, tbl.Columns[i:i+1], Row{b})
+			if err != nil {
+				return false // the change itself reports it
+			}
+			b = stored[0]
+		}
+		return a.Kind == b.Kind && a.Kind != KindToastPointer && a.Flags == b.Flags && a.Format() == b.Format()
 	}
-	sw.Unlock()
-	ctx.Pool.Unpin(sw)
-	return nil
+	hot, keys = true, true
+	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		for _, name := range idx.Columns {
+			if !same(name) {
+				hot, keys = false, keys && !isKeyIndex(idx)
+			}
+		}
+		for _, names := range [][]string{idx.IncludeColumns, indexPredicateColumns(ctx.inMemory(), idx, tbl), indexExpressionColumns(ctx.inMemory(), idx, tbl)} {
+			hot = hot && !slices.ContainsFunc(names, func(name string) bool { return !same(name) })
+		}
+	}
+	return hot, keys
 }

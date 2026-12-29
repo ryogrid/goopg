@@ -18,6 +18,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Unresolved is the panic of Fail.
@@ -341,13 +342,13 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(e.OID, e.Name, c.schemaName(e.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
-			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: r.Base != nil && !r.Base.Defined}
+		if r.Base != nil { // CREATE TYPE (input = ...)
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: c.subscriptHandler(r.Base), Shell: !r.Base.Defined}
 		}
-		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.compositeSchema(r, ""), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}
 	if r, ok := c.mem.LookupCompositeTypeByArrayOID(oid); ok {
-		return arrayOf(r.OID, r.Name, c.schemaName(r.NamespaceOID), 0)
+		return arrayOf(r.OID, r.Name, c.compositeSchema(r, ""), 0)
 	}
 	if r, ok := c.mem.LookupRangeTypeByOID(oid); ok {
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'R', TypType: 'r', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
@@ -356,7 +357,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(r.OID, r.Name, c.schemaName(r.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupRangeTypeByMultirangeOID(oid); ok {
-		return &TypeInfo{OID: oid, Name: r.MultirangeName, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'R', TypType: 'm', Array: r.MultirangeArrayOID, Typmod: -1, Subscript: '-'}
+		return &TypeInfo{OID: oid, Name: r.MultirangeName, Schema: c.schemaName(r.MultirangeNamespaceOID), Len: -1, Category: 'R', TypType: 'm', Array: r.MultirangeArrayOID, Typmod: -1, Subscript: '-'}
 	}
 	if d, ok := c.mem.LookupDomainByOID(oid); ok {
 		base := d.BaseOID
@@ -414,7 +415,7 @@ func (c *Catalog) HasField(oid uint32, name string) bool {
 		return slices.ContainsFunc(t.Columns, func(col catalog.Column) bool { return col.Name == name })
 	}
 	if t, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
-		return slices.ContainsFunc(t.Fields, func(f catalog.CompositeField) bool { return f.Name == name })
+		return slices.ContainsFunc(t.Visible(), func(f catalog.CompositeField) bool { return f.Name == name })
 	}
 	return true
 }
@@ -512,6 +513,29 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 	return oid
 }
 
+// compositeSchema is the schema of a composite type. One that stands for the
+// types of several schemas is in asked, or else in the first of them on the path.
+func (c *Catalog) compositeSchema(r *catalog.CompositeType, asked string) string {
+	if len(r.SameIn) == 0 {
+		return c.schemaName(r.NamespaceOID)
+	}
+	best, at := "", 0
+	for _, ns := range r.Schemas() {
+		name := cmp.Or(c.schemaName(ns), "public")
+		if name == asked {
+			return name
+		}
+		p := c.schemaPosition(name)
+		if p < 0 {
+			p = len(c.path) + 1
+		}
+		if best == "" || p < at {
+			best, at = name, p
+		}
+	}
+	return best
+}
+
 // userType finds a user-defined type by goopg's name for it. goopg's registries
 // answer by name alone: of several the one that search_path finds first counts.
 func (c *Catalog) userType(name string, isArray bool) uint32 {
@@ -525,6 +549,9 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	mem := c.mem
 	if schema != "" && !catalog.IsTempSchemaName(schema) {
 		mem = mem.ForSession("") // a temporary type of the name hides the one asked for
+	}
+	if schema != "" && sqlkeywords.IsBuiltinTypeName(name) {
+		mem = mem.ByBareTypeName()
 	}
 	found, pos, ambiguous := uint32(0), 0, false
 	add := func(oid, array uint32, in string) {
@@ -570,13 +597,13 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 		}
 	}
 	if r := mem.LookupCompositeType(name, c.db); r != nil {
-		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
+		add(r.OID, r.ArrayOID, c.compositeSchema(r, schema))
 	}
 	if r, ok := mem.LookupRangeType(name, c.db); ok && r != nil {
 		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
 	if r, ok := mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
-		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.NamespaceOID))
+		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.MultirangeNamespaceOID))
 	}
 	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && (!t.Virtual || t.OID >= catalog.FirstUserOID) {
 		oid, array := c.rowType(t)
@@ -1031,6 +1058,62 @@ func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
 	return out
 }
 
+// commonOverload is one of the built-in functions of a name that take nargs arguments, if
+// all return the same type.
+func commonOverload(name string, nargs int) (found *ProcInfo) {
+	for _, p := range builtins().procByName[name] {
+		if p.Kind == 'p' || p.RetSet || p.Variadic != 0 || nargs > len(p.ArgTypes) || nargs < len(p.ArgTypes)-p.Defaults {
+			continue
+		}
+		if found != nil && p.RetType != found.RetType {
+			return nil
+		}
+		found = p
+	}
+	return found
+}
+
+// BuiltinResult is the type that all built-in functions of a name with nargs arguments
+// return, or 0.
+func BuiltinResult(name string, nargs int) uint32 {
+	if p := commonOverload(name, nargs); p != nil && !IsPolymorphic(p.RetType) {
+		return p.RetType
+	}
+	return 0
+}
+
+// BuiltinArrayResult is for the built-in functions of a name with nargs arguments, if
+// all return the same array type: its element type, or poly if that is polymorphic.
+// args tells which arguments then decide it.
+func BuiltinArrayResult(name string, nargs int) (elem uint32, poly bool, args []bool) {
+	found := commonOverload(name, nargs)
+	if found == nil {
+		return 0, false, nil
+	}
+	if found.RetType == AnyArrayOID || found.RetType == AnyCompatibleArrayOID {
+		for _, t := range found.ArgTypes[:nargs] {
+			args = append(args, IsPolymorphic(t))
+		}
+		return 0, true, args
+	}
+	if t := builtins().types[found.RetType]; t != nil && t.Name[0] == '_' {
+		return t.Elem, false, nil
+	}
+	return 0, false, nil
+}
+
+// BuiltinNameResult is the type that all built-in functions of the name return, 0 if they
+// differ or it is polymorphic.
+func BuiltinNameResult(name string) (typ uint32) {
+	for _, p := range builtins().procByName[strings.TrimPrefix(name, "pg_catalog.")] {
+		if typ != 0 && p.RetType != typ || IsPolymorphic(p.RetType) {
+			return 0
+		}
+		typ = p.RetType
+	}
+	return typ
+}
+
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {
@@ -1212,4 +1295,22 @@ func (c *Catalog) BtreeOpclass(name string, typeOID uint32) (uint32, error) {
 		return 0, &Error{Code: "42804", Message: `operator class "` + name + `" does not accept data type ` + c.FormatTypeBE(typeOID)}
 	}
 	return oid, nil
+}
+
+// TypeFunction is the typoutput ("out") or typsend ("send") of a built-in type that has
+// functions of its own, or 0.
+func TypeFunction(oid uint32, kind string) uint32 {
+	b := builtins()
+	t := b.types[oid]
+	if t == nil {
+		return 0
+	}
+	for _, name := range []string{t.Name + kind, t.Name + "_" + kind} {
+		for _, p := range b.procByName[name] {
+			if len(p.ArgTypes) == 1 && p.ArgTypes[0] == oid {
+				return p.OID
+			}
+		}
+	}
+	return 0
 }

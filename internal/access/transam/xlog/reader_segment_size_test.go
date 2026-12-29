@@ -10,7 +10,7 @@ import (
 // cluster's real wal_segment_size from the stream, not assume
 // DefaultSegmentSize.
 //
-// Why this matters is not cosmetic. readAllUncached anchors the stream at
+// Why this matters is not cosmetic. ReadAll anchors the stream at
 // baseOffset = firstSegNo*segmentSize and reports every record's StartLSN /
 // EndLSN relative to it. Assume 16 MiB for a 1 MiB cluster and the LSNs come
 // out 16× too large — larger than any pd_lsn on the heap pages. Replay's
@@ -82,13 +82,13 @@ func TestReadAllDerivesSegmentSizeFromStream(t *testing.T) {
 
 	// The whole point: segmentSize 0 must behave exactly like the explicit,
 	// correct size.
-	derived, err := readAllUncached(dir, 0)
+	derived, err := ReadAll(dir, 0)
 	if err != nil {
-		t.Fatalf("readAllUncached(dir, 0): %v", err)
+		t.Fatalf("ReadAll(dir, 0): %v", err)
 	}
-	explicit, err := readAllUncached(dir, segSize)
+	explicit, err := ReadAll(dir, segSize)
 	if err != nil {
-		t.Fatalf("readAllUncached(dir, %d): %v", segSize, err)
+		t.Fatalf("ReadAll(dir, %d): %v", segSize, err)
 	}
 	if len(derived) == 0 {
 		t.Fatal("no records decoded from the retained segments")

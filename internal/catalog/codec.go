@@ -24,6 +24,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/access/common/varatt"
 )
 
 const (
@@ -50,12 +52,15 @@ const (
 	pgAttributeOffTypID      = 68
 	pgAttributeOffNum        = 74
 	pgAttributeOffTypMod     = 76
+	pgAttributeOffStorage    = 84
+	pgAttributeOffCompress   = 85
 	pgAttributeOffNotNull    = 86
 	pgAttributeOffHasDef     = 87
 	pgAttributeOffHasMissing = 88
 	pgAttributeOffIdentity   = 89
 	pgAttributeOffGenerated  = 90
 	pgAttributeOffIsDropped  = 91
+	pgAttributeOffIsLocal    = 92
 	pgAttributeOffCollation  = 96
 )
 
@@ -685,9 +690,13 @@ type PGAttributeRow struct {
 	// PG-physical decoder; the legacy encoder/decoder does not carry it.
 	// M0119-0010.
 	AttTypMod int32
+	AttNDims  int16 // attndims, likewise
 	// AttHasMissing is atthasmissing, decoded by the PG-physical decoder only.
 	AttHasMissing bool
 	AttHasDef     bool // atthasdef, likewise
+	AttStorage    byte // attstorage, likewise
+	AttCompress   byte // attcompression, likewise
+	AttInherited  bool // not attislocal, likewise
 	// MissingVal is the attmissingval array's bytes, "" for none; filled by
 	// loadUserTablesFromHeap's full decode. P0-E32.
 	MissingVal string
@@ -1065,6 +1074,9 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 	r = PGAttributeRow{
 		AttHasMissing: attHasMissing,
 		AttHasDef:     data[pgAttributeOffHasDef] != 0,
+		AttStorage:    data[pgAttributeOffStorage],
+		AttCompress:   data[pgAttributeOffCompress],
+		AttInherited:  data[pgAttributeOffIsLocal] == 0,
 
 		AttRelID:     binary.LittleEndian.Uint32(data[pgAttributeOffRelID : pgAttributeOffRelID+4]),
 		AttName:      attName,
@@ -1075,6 +1087,7 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 		AttIdentity:  data[pgAttributeOffIdentity],
 		AttGenerated: data[pgAttributeOffGenerated],
 		AttTypMod:    int32(binary.LittleEndian.Uint32(data[pgAttributeOffTypMod : pgAttributeOffTypMod+4])),
+		AttNDims:     int16(binary.LittleEndian.Uint16(data[pgAttributeOffTypMod+4:])),
 		AttCollation: binary.LittleEndian.Uint32(data[pgAttributeOffCollation : pgAttributeOffCollation+4]),
 	}
 	if !r.AttIsDropped && r.AttTypID == 0 {
@@ -1562,6 +1575,10 @@ type PGStatisticRow struct {
 	StaKind1    int16     // stakind1 (1=MCV, 2=histogram, 3=correlation, 0=empty)
 	StaKind2    int16     // stakind2
 	StaKind3    int16     // stakind3
+	// ElemOID is the type of the values if that is not built in, and Values has the arrays.
+	// Those of an enum or arrays of one are the OIDs of its labels in the texts.
+	ElemOID uint32
+	Values  [5][]byte
 	MCVFreqs    []float32 // stanumbers1 when stakind1==STATISTIC_KIND_MCV
 	MCVValues   []string  // stavalues1 decoded as text
 	HistBounds  []string  // stavalues2 decoded as text when stakind2==STATISTIC_KIND_HISTOGRAM
@@ -1667,15 +1684,13 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 		if off >= len(data) {
 			return nil, fmt.Errorf("pg_statistic col %d: varlena header truncated", col)
 		}
-		// VARATT_IS_1B_E: an external (TOAST pointer) datum. goopg writes a
-		// 13-byte pointer (executor's decodePhysicalPGVarlena sibling); it
-		// carries no inline array to decode.
-		if data[off] == 0x01 {
-			const toastPointerLen = 13
-			if off+toastPointerLen > len(data) {
+		// VARATT_IS_1B_E: an external (TOAST pointer) datum. It carries no
+		// inline array to decode.
+		if varatt.IsExternal(data[off:]) {
+			if off+varatt.PointerSize > len(data) {
 				return nil, fmt.Errorf("pg_statistic col %d: toast pointer truncated", col)
 			}
-			off += toastPointerLen
+			off += varatt.PointerSize
 			return nil, nil
 		}
 		// VARATT_IS_1B: the one-byte short header. Length INCLUDES the header
@@ -1735,6 +1750,9 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 		if blob == nil {
 			continue
 		}
+		if elem := binary.LittleEndian.Uint32(blob[min(12, len(blob)-4):]); elem >= FirstNormalObjectId {
+			r.ElemOID, r.Values[col-27] = elem, blob
+		}
 		switch col {
 		case 27:
 			r.MCVValues = decodeStatValues(blob)
@@ -1756,7 +1774,18 @@ var StatValuesDecoder func(blob []byte) ([]string, bool)
 // decodeStatValues decodes a stavalues slot: text-element blobs (the legacy
 // goopg form, and PG's own for text columns) through decodeTextArray, any
 // other element type through StatValuesDecoder.
+//
+// The values of an enum or an array of it are the OIDs of labels, for which the caller
+// has the names.
 func decodeStatValues(blob []byte) []string {
+	if len(blob) >= 24 && binary.LittleEndian.Uint32(blob[12:16]) >= FirstNormalObjectId &&
+		len(blob)-24 == 4*int(binary.LittleEndian.Uint32(blob[16:20])) {
+		var vals []string
+		for b := blob[24:]; len(b) >= 4; b = b[4:] {
+			vals = append(vals, strconv.FormatUint(uint64(binary.LittleEndian.Uint32(b)), 10))
+		}
+		return vals
+	}
 	if len(blob) >= 24 && binary.LittleEndian.Uint32(blob[12:16]) != OIDText && StatValuesDecoder != nil {
 		if vals, ok := StatValuesDecoder(blob); ok {
 			return vals
@@ -1838,9 +1867,32 @@ func decodeTextArray(blob []byte) []string {
 // TypeNameToOID maps a goopg type name string to its canonical pg_type OID.
 // Used by DDL-sync (operators_ddl.go) when writing pg_attribute rows, by
 // initdb seeding (catalog_seed.go), and by pgoutput.go for column OID
-// resolution (M0030-0005). Returns OIDText as a safe fallback for unknown
-// types.
+// resolution (M0030-0005).
+//
+// It returns OIDText for every name it does not know, so all types of users look
+// alike, and like text. Whoever compares types or decides by one needs
+// BuiltinTypeOID, or parsefunc.Catalog.TypeOID, which knows the types of users.
 func TypeNameToOID(typName string) uint32 {
+	if oid, ok := BuiltinTypeOID(typName); ok {
+		return oid
+	}
+	return OIDText
+}
+
+// BuiltinTypeOID is the OID of a built-in type; ok is false for any other name.
+func BuiltinTypeOID(typName string) (oid uint32, ok bool) {
+	oid = builtinTypeOID(typName)
+	return oid, oid != 0
+}
+
+// SameBuiltinType says that both names mean one built-in type.
+func SameBuiltinType(a, b string) bool {
+	x, ok := BuiltinTypeOID(a)
+	y, _ := BuiltinTypeOID(b)
+	return ok && x == y
+}
+
+func builtinTypeOID(typName string) uint32 {
 	switch typName {
 	case "int4", "int", "integer":
 		return OIDInt4
@@ -2024,7 +2076,7 @@ func TypeNameToOID(typName string) uint32 {
 		if o, ok := rangeTypeOID(typName); ok {
 			return o // M0149-0099
 		}
-		return OIDText // safe fallback
+		return 0
 	}
 }
 

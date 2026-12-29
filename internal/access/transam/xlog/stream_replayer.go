@@ -43,6 +43,9 @@ import (
 // constructor-supplied baseline when no records have been applied
 // yet).
 type StreamReplayer struct {
+	atTarget atomic.Bool
+	minDir   string // SetMinRecoveryPointDir
+	onXid    func(xid storage.TransactionID)
 	mgr *storage.Manager
 
 	// onXactReplay is an optional hook called for every commit/abort
@@ -62,6 +65,7 @@ type StreamReplayer struct {
 	onApplied func()
 	// onStatsDropReplay: pgstat_execute_transactional_drops (M0149-0032c).
 	onStatsDropReplay func(items []transam.XactStatsItem)
+	onNextOIDReplay func(next uint32)
 	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
 	onRelDropReplay  func(rel storage.RelFileNode)
 	onSeqReplay      func(rel storage.RelFileNode) // M0149-0077a
@@ -77,6 +81,8 @@ type StreamReplayer struct {
 	// control file is updated; walLevel is the primary's new wal_level
 	// (RS_INVAL_WAL_LEVEL invalidation, M0149-0039).
 	onParameterChange func(ctx context.Context, walLevel uint32)
+	backupStart       uint64
+	onBackupEnd       func(end uint64) error
 	// onCleanupLock: LockBufferForCleanup's wait in hot standby
 	// (ResolveRecoveryConflictWithBufferPin, M0149-0031c).
 	onCleanupLock func(ctx context.Context, tag storage.BufferTag)
@@ -90,6 +96,8 @@ type StreamReplayer struct {
 
 	mu       sync.Mutex
 	applyLSN uint64
+	// applyFeedback: see ApplyFeedback.
+	applyFeedback chan struct{}
 	// lastStart is the StartLSN of the record that set applyLSN (0 before
 	// any): promotion resumes WAL after it with xl_prev naming it.
 	lastStart uint64
@@ -138,7 +146,7 @@ func NewStreamReplayer(mgr *storage.Manager, baselineLSN uint64) *StreamReplayer
 	if mgr == nil {
 		panic("wal: NewStreamReplayer: nil storage manager")
 	}
-	return &StreamReplayer{mgr: mgr, applyLSN: baselineLSN}
+	return &StreamReplayer{mgr: mgr, applyLSN: baselineLSN, applyFeedback: make(chan struct{}, 1)}
 }
 
 // SetXactReplayHook installs a callback that is invoked for every
@@ -151,6 +159,10 @@ func NewStreamReplayer(mgr *storage.Manager, baselineLSN uint64) *StreamReplayer
 func (sr *StreamReplayer) SetXactReplayHook(fn func(xid storage.TransactionID, committed bool)) {
 	sr.onXactReplay = fn
 }
+
+// SetXidReplayHook installs fn to get the transaction of each record that has
+// one, before the record is applied (AdvanceNextFullTransactionIdPastXid).
+func (sr *StreamReplayer) SetXidReplayHook(fn func(xid storage.TransactionID)) { sr.onXid = fn }
 
 // SetTwoPhaseReplayHooks installs the two-phase replay callbacks: prepare
 // is called with each XLOG_XACT_PREPARE record's end LSN and state buffer
@@ -201,6 +213,10 @@ func (sr *StreamReplayer) SetStatsDropReplayHook(fn func(items []transam.XactSta
 	sr.onStatsDropReplay = fn
 }
 
+// SetNextOIDReplayHook installs fn, called with the value of each replayed
+// XLOG_NEXTOID record. Must be called before Run.
+func (sr *StreamReplayer) SetNextOIDReplayHook(fn func(next uint32)) { sr.onNextOIDReplay = fn }
+
 // SetRelDropReplayHook installs fn, called for every fork of each relation
 // a replayed commit or abort record drops (XACT_XINFO_HAS_RELFILELOCATORS)
 // before its files are removed: DropRelationFiles → smgrdounlinkall drops
@@ -233,6 +249,12 @@ func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
 // no standby backend's snapshot conflicts with the horizon any longer.
 func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)) {
 	sr.onSnapshotConflict = fn
+}
+
+// SetBackupEndHook installs fn, called with the end of the XLOG_BACKUP_END
+// record of the backup that began at start.
+func (sr *StreamReplayer) SetBackupEndHook(start uint64, fn func(end uint64) error) {
+	sr.backupStart, sr.onBackupEnd = start, fn
 }
 
 // SetParameterChangeHook installs fn, called with the replayed wal_level
@@ -424,8 +446,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 	sr.mu.Lock()
 	sr.iter = iter
 	sr.mu.Unlock()
+	groups, err := sr.groups(iter)
+	if err != nil {
+		return err
+	}
 	for {
-		rec, err := iter.Next(ctx)
+		rec, target, err := groups.next(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
@@ -435,19 +461,15 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			}
 			return fmt.Errorf("wal: stream replay read: %w", err)
 		}
-		// The recovery loop checks for a requested pause before each record,
-		// and holds commit records for recovery_min_apply_delay
-		// (xlogrecovery.c PerformWalRecovery). M0149-0013.
-		sr.recoveryPausesHere(ctx)
-		sr.recoveryApplyDelay(ctx, rec)
-		sr.recoveryPausesHere(ctx)
-		// recoveryStopsBefore: the target ends replay before this record.
-		if ev, stop := sr.targetBefore(rec); stop {
-			sr.reachTarget(ctx, ev)
+		if target != nil {
+			sr.reachTarget(ctx, *target)
 			return nil
 		}
 		if err := verifyOverwriteContrecord(rec); err != nil {
 			return err
+		}
+		if sr.onXid != nil && rec.XLog != nil && rec.XLog.Header.XID != 0 {
+			sr.onXid(storage.TransactionID(rec.XLog.Header.XID))
 		}
 		sr.dropReplayedRelBuffers(rec)
 		sr.acquireStandbyLocks(ctx, rec)
@@ -462,6 +484,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			if tag, ok := CleanupLockOf(rec); ok {
 				sr.onCleanupLock(ctx, tag)
 			}
+		}
+		if sr.onBackupEnd != nil && IsBackupEnd(rec, sr.backupStart) {
+			if err := sr.onBackupEnd(rec.EndLSN); err != nil {
+				return err
+			}
+			sr.onBackupEnd = nil
 		}
 		if sr.onParameterChange != nil {
 			if lvl, ok := ParameterChangeWalLevelOf(rec); ok {
@@ -491,6 +519,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 				sr.onSeqReplay(b.Rel)
 			}
 		}
+		if sr.onNextOIDReplay != nil && rec.XLog != nil && rec.XLog.Header.Rmid == RmgrXLog &&
+			rec.XLog.Header.Info&XLRRmgrInfoMask == xlogXLogNextOid {
+			if next, err := DecodeXLogNextOid(rec.XLog.MainData); err == nil {
+				sr.onNextOIDReplay(next)
+			}
+		}
 		finishesPrepared := false
 		if rec.XLog != nil && rec.XLog.Header.Rmid == RmgrXact {
 			switch rec.XLog.Header.Info & xlogXactOpMask {
@@ -502,7 +536,9 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 				finishesPrepared = true
 			}
 		}
+		applyFeedback := false
 		if xid, committed, ok := replayedXactInfo(rec); ok {
+			applyFeedback = committed && wantsApplyFeedback(rec)
 			if sr.onXactReplay != nil {
 				// xact_redo_commit / xact_redo_abort mark the whole
 				// transaction tree: the record's subtransactions first, then
@@ -548,29 +584,41 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		if applied {
 			sr.applied++
 		}
-		end := rec.EndLSN
-		// XLogReadRecord: "Pretend it extends to end of segment" — after an
-		// XLOG_SWITCH record the replay position is the next segment
-		// boundary (lastReplayedEndRecPtr), so pg_last_wal_replay_lsn()
-		// reaches what pg_switch_wal() returned on the primary without
-		// waiting for the next segment (M0149-0019a).
-		if rec.XLog != nil && isXLogSwitchHeader(rec.XLog.Header) && iter.segSize > 0 {
-			seg := uint64(iter.segSize)
-			if off := end % seg; off != 0 {
-				end += seg - off
-			}
-		}
+		// lastReplayedEndRecPtr, so pg_last_wal_replay_lsn() reaches what
+		// pg_switch_wal() returned on the primary without waiting for the
+		// next segment (M0149-0019a).
+		end := endOfRecord(rec, iter.segSize)
 		if end > sr.applyLSN {
 			sr.applyLSN = end
 			sr.lastStart = rec.StartLSN
 		}
 		sr.mu.Unlock()
+		// WalRcvForceReply, after lastReplayedEndRecPtr has moved.
+		if applyFeedback {
+			select {
+			case sr.applyFeedback <- struct{}{}:
+			default:
+			}
+		}
 		// recoveryStopsAfter: the target ends replay after this record.
 		if ev, stop := sr.targetAfter(rec); stop {
 			sr.reachTarget(ctx, ev)
 			return nil
 		}
 	}
+}
+
+// ApplyFeedback receives a value once a commit whose committer waits for its
+// replay (XACT_COMPLETION_APPLY_FEEDBACK) is in ApplyLSN: walrcv->force_reply.
+func (sr *StreamReplayer) ApplyFeedback() <-chan struct{} { return sr.applyFeedback }
+
+// wantsApplyFeedback is XactCompletionApplyFeedback(xinfo).
+func wantsApplyFeedback(rec Record) bool {
+	if rec.XLog == nil || rec.XLog.Header.Info&xlogXactHasInfo == 0 || len(rec.XLog.MainData) < 12 {
+		return false
+	}
+	// xl_xact_xinfo follows xact_time.
+	return binary.LittleEndian.Uint32(rec.XLog.MainData[8:])&xactCompletionApplyFeedback != 0
 }
 
 func replayedXactInfo(rec Record) (storage.TransactionID, bool, bool) {

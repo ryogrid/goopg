@@ -146,8 +146,8 @@ func wfgReaches(from, to storage.TransactionID) bool {
 		seen[cur] = true
 		if next, ok := waitForGraph[cur]; ok {
 			todo = append(todo, next)
-		} else if blockers, ok := relLockWaits[cur]; ok {
-			todo = append(todo, blockers()...)
+		} else if w, ok := relLockWaits[cur]; ok {
+			todo = append(todo, w.blockers()...)
 		} else if resolve, ok := tupleLockWaits[cur]; ok {
 			todo = append(todo, resolve()...)
 		} else if resolve, ok := wfgPseudo[cur]; ok {
@@ -186,22 +186,24 @@ func deregisterTupleLockWait(myXID storage.TransactionID) {
 // forwarding a stream commit to its parallel worker): the blocker's own edge
 // back to myXID is not a wait that will persist, so it does not count as a
 // cycle. M0149-0063c.
+//
+// The edge is read once, in one step with the entry of ours: the leader begins to
+// finish its worker at any time, and what was no wait before then looked like a
+// cycle.
 func registerWFGFeedingCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	wfgMu.Lock()
-	back, ok := waitForGraph[blockingXID]
-	if !ok {
-		if resolve, pok := wfgPseudo[blockingXID]; pok {
-			back, ok = resolve(), true
-		}
+	defer wfgMu.Unlock()
+	from := blockingXID
+	if back, ok := waitForGraph[blockingXID]; ok {
+		from = back
+	} else if resolve, ok := wfgPseudo[blockingXID]; ok {
+		from = resolve()
 	}
-	wfgMu.Unlock()
-	if ok && back == myXID {
-		wfgMu.Lock()
-		waitForGraph[myXID] = blockingXID
-		wfgMu.Unlock()
-		return false
+	if from != myXID && wfgReaches(from, myXID) {
+		return true
 	}
-	return registerWFGAndCheckCycle(myXID, blockingXID)
+	waitForGraph[myXID] = blockingXID
+	return false
 }
 
 // wfgPseudo maps a pseudo wait-for-graph node to its edge resolver (called
@@ -320,12 +322,6 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 	if ctx.Tx.XID != storage.InvalidTransactionID {
 		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, blockingXID) {
-			// We are the deadlock victim. Flag the statement so the wire
-			// dispatch layer aborts this transaction's XID in place on the
-			// failure path, unblocking the peer that is waiting on our
-			// catalog-tuple xmax immediately rather than at our explicit
-			// ROLLBACK. Design 0118-0115 (intra-grant-inplace perm 8).
-			ctx.DeadlockVictim = true
 			return true, nil
 		}
 		defer deregisterWFG(ctx.Tx.XID)
@@ -635,6 +631,7 @@ type seqScanOp struct {
 	// time (Phase C.3 migration: seqScanOp no longer holds a GC-traced
 	// *planner.SeqScan pointer; the planner struct can be freed after Open).
 	schema optimizer.Schema
+	plan   *optimizer.SeqScan // the key of Context.storedReads
 	tbl    *catalog.Table
 	pos    int
 	rel    storage.RelFileNode // cached once in Open; avoids catalog lock per Next call
@@ -836,6 +833,7 @@ type seqScanOp struct {
 	// block cursor is passed in), so rewind() needs no reset for a rescan.
 	sampleSpec *optimizer.TableSampleSpec
 	sampler    tableSampler
+	sampleSeed uint32
 
 	// pscan, when non-nil, makes this a PARALLEL scan: curBlock is then
 	// claimed from a shared atomic allocator instead of being incremented
@@ -873,7 +871,6 @@ type seqScanOp struct {
 	// evicting pool pages.  Activated when nBlocks > pool.Capacity()/4.
 	ring *storage.ScanRing
 
-
 	// scanRow is the per-Next() decode buffer (M0054-0005a). The
 	// pre-fix path called `DecodeRow` on every visible tuple,
 	// allocating a fresh `Row` slice each time. We now allocate
@@ -903,10 +900,6 @@ type seqScanOp struct {
 	// cumulative relation stats (numscans + tuples_returned) at Close.
 	// M0118-0009 (`stats`, rung 6; design 0118-0128).
 	statReturned int64
-
-	// enumTypes[i] is non-nil when cols[i] is a user-defined enum type.
-	// Used to convert KindString heap datums to KindEnum for correct ORDER BY. M0097-enum.
-	enumTypes []*catalog.EnumType
 
 	// typeACLCat / typeACLColIdx / typeACLOidIdx drive the pg_type.typacl
 	// heap-decode override (M0119-0004-ACLHEAP). pg_type is heap-backed for
@@ -1068,6 +1061,7 @@ func canonicalTypeClass(im *catalog.InMemory, t catalog.Type) string {
 func newSeqScanOp(p *optimizer.SeqScan) *seqScanOp {
 	return &seqScanOp{
 		schema:                p.Output(),
+		plan:                  p,
 		tbl:                   p.Table,
 		pos:                   p.Pos(),
 		cols:                  p.Table.Columns,
@@ -1160,7 +1154,7 @@ func (o *seqScanOp) gistTupleMatches(tuple storage.HeapTuple) bool {
 		o.gistScratch = make(Row, len(o.cols))
 	}
 	storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-	if err := DecodeRowIntoMctxPGTuple(o.gistScratch, o.cols, tuple.Data, tuple.Bitmap, storedNatts, o.sctx); err != nil {
+	if err := decodeRowIntoInfo(o.gistScratch, o.cols, o.colInfo, tuple.Data, tuple.Bitmap, storedNatts, o.sctx, array.DefaultOutputStyle()); err != nil {
 		return false
 	}
 	return o.gistRowMatches(o.gistScratch)
@@ -1228,19 +1222,13 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// after the reopen/rewind branch above so a re-Open under a different
 	// Context — the only way the GUCs can differ mid-operator — re-reads them.
 	o.arrayStyleLive = colsHaveArray(o.cols)
-	o.colInfo = resolveColTypeInfo(o.cols)
+	o.colInfo = ctx.resolveColTypes(o.cols)
+	if o.plan != nil {
+		applyStoredReads(ctx, o.plan, o.colInfo)
+	}
 	if o.arrayStyleLive {
 		o.arrayStyle = arrayOutputStyle(ctx)
 	}
-	// Pre-compute which columns are enum types so Next() can inject KindEnum datums
-	// for correct ORDER BY semantics (M0097-enum). Shared with the index scan
-	// via resolveEnumColumns (enumcols.go) so the two paths cannot drift apart
-	// again -- the index scan was doing this per ROW, at 17.94% of TPC-H CPU.
-	//
-	// Behaviour change, deliberate: enumTypes is now nil (rather than a slice
-	// of nils) when no column is an enum, so the hasEnum scans below disarm on
-	// a nil check instead of walking every column per scan.
-	o.enumTypes, _ = resolveEnumColumns(ctx.Catalog, o.cols)
 	// M0119-0004-ACLHEAP: arm the pg_type.typacl heap-decode override only when
 	// scanning the heap-backed pg_type catalog. Resolved once here (column
 	// positions are stable) so Next() does a single bool/index check per row.
@@ -1360,17 +1348,6 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// taken on every tuple scanned regardless of whether it survives — which
 	// is also what PostgreSQL does.)
 	if o.prefilterSet {
-		// NB: o.enumTypes is nil unless the scan HAS an enum column
-		// (resolveEnumColumns returns nil rather than a slice of nils), so
-		// this range is zero iterations on every TPC-H and TPC-DS table.
-		// It was previously allocated one-slot-per-column for every scan.
-		hasEnum := false
-		for _, et := range o.enumTypes {
-			if et != nil {
-				hasEnum = true
-				break
-			}
-		}
 		// All THREE aclitem columns must be listed. pg_database.datacl gets the
 		// identical post-clone KindBytes -> aclitemout rewrite that typacl and
 		// attacl do, and omitting it would let a predicate on datacl be judged
@@ -1378,7 +1355,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		// the rendered text — a wrong answer now that this scan is the only
 		// evaluator. Found by adversarial review of design-take6.md; exactly
 		// the sibling-path failure mode.
-		if o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 || hasEnum ||
+		if o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 ||
 			o.typeACLColIdx >= 0 || o.attrACLColIdx >= 0 || o.dbACLColIdx >= 0 {
 			o.prefilterSet = false
 		}
@@ -1511,11 +1488,12 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// rather than plan time. Without REPEATABLE upstream draws one random seed
 	// per scan and reuses it across rescans; randSeedForSample does the same.
 	if o.sampleSpec != nil {
-		sampler, err := buildSamplerFromSpec(o.sampleSpec, ctx, randSeedForSample())
-		if err != nil {
+		if o.sampleSeed == 0 {
+			o.sampleSeed = randSeedForSample()
+		}
+		if err := o.initSampler(); err != nil {
 			return err
 		}
-		o.sampler = sampler
 	}
 	// M0073-0004 / M0107-0001: per-operator mctx for varchar / char /
 	// text / bytea payload. Reset on block-advance; Release on Close.
@@ -1565,6 +1543,13 @@ func (o *seqScanOp) releaseScanState() {
 	}
 }
 
+// initSampler evaluates the parameters of TABLESAMPLE, which PostgreSQL does for each
+// rescan (ExecReScanSampleScan): they can read the outer row. The seed stays.
+func (o *seqScanOp) initSampler() (err error) {
+	o.sampler, err = buildSamplerFromSpec(o.sampleSpec, o.ctx, o.sampleSeed)
+	return err
+}
+
 // rewind re-positions an already-open scan at block 0 for a rescan
 // (S2a, design bundle ch.04 §4.2). It reuses the held mctx arena —
 // after a Reset, exactly the lifetime contract the scan's own
@@ -1597,6 +1582,11 @@ func (o *seqScanOp) rewind() error {
 	o.curBlock = 0
 	o.curSlot = 0
 	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
+	if o.sampleSpec != nil {
+		if err := o.initSampler(); err != nil {
+			return err
+		}
+	}
 	o.sctx.Reset()
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)
@@ -1935,25 +1925,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			if !o.borrowRows {
 				row = cloneRowOwnedPrefixRoom(row, survivorBound, max(0, len(o.schema)-len(o.cols)))
 			}
-			// Inject KindEnum datums for enum-typed columns (M0097-enum).
-			if len(o.enumTypes) > 0 {
-				for i, et := range o.enumTypes {
-					if et == nil || i >= len(row) {
-						continue
-					}
-					d := row[i]
-					if d.Kind != KindString && d.Kind != KindBytes {
-						continue
-					}
-					label := d.StringValue()
-					for _, ev := range et.Values {
-						if ev.Label == label {
-							row[i] = NewEnumDatum(ev.SortOrder, label)
-							break
-						}
-					}
-				}
-			}
 			// M0119-0004-ACLHEAP: render the heap-backed pg_type.typacl blob
 			// (KindBytes _aclitem ArrayType, written by a USAGE GRANT/REVOKE)
 			// to canonical aclitemout text, resolving grantee/grantor OIDs back
@@ -2054,7 +2025,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 		// consumed by the parent or had their arena Datums
 		// promoted to owned []byte via slot.Materialize() at the
 		// retention boundary (sortOp.Open / windowOp.Open /
-		// lockRowsOp.drainAndStamp / executor.Run; aggregateOp's
+		// lockRowsOp.nextLocked / executor.Run; aggregateOp's
 		// targeted MaterializeArena in evalGroupKey + applyAgg).
 		// Reset rewinds chunk len to 0 but keeps capacity, so the
 		// next page's decode reuses the same backing bytes — no
@@ -2117,6 +2088,8 @@ func (o *seqScanOp) releasePinned() {
 // xmin = ctx.Tx.XID, and writes them through the buffer pool. Each
 // successful insert bumps RowsAffected.
 type insertOp struct {
+	capture *transitionCapture
+
 	leaves       routedLeaves
 	plan         *optimizer.Insert
 	ctx          *Context
@@ -2223,7 +2196,8 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 	row = withOldNew(o.ctx, row, o.plan.OldNewAt, nil, row, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -2482,6 +2456,9 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			row[i] = out
 			continue
 		}
+		if v := storedValueOf(&row[i]); v != nil && v.isOf(ctx, &col.Type) {
+			continue
+		}
 		if row[i].Kind == KindString {
 			// A range column (or an array of one) takes range_in, which
 			// canonicalizes a discrete range: '[1, 10]' into an int4range
@@ -2493,6 +2470,8 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					var out string
 					out, cerr = arrayInElems(ctx, col.Type.Name, row[i].StringValue(), pos)
 					coerced = NewStringDatum(out)
+				} else if s := ctx.rangeState(&col.Type); s != nil && !s.multi {
+					coerced, cerr = s.input(row[i].StringValue(), pos)
 				} else {
 					coerced, cerr = evalCast(row[i], col.Type.Name, pos, ctx)
 				}
@@ -2536,7 +2515,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 				// A literal has the spelling of the session, the index key and
 				// the output function take the canonical one.
 				if hasInputValue(col.Type.Name) {
-					canonical, cerr := evalCast(row[i], col.Type.Name+"[]", pos, ctx)
+					canonical, cerr := evalCast(row[i], valueTypeName(col.Type), pos, ctx)
 					if cerr != nil {
 						return cerr
 					}
@@ -2691,6 +2670,10 @@ func (o *insertOp) insertRows() error {
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "insert"); err != nil {
+			return err
+		}
 	}
 	// insertMissing[i]=true for every target column the source row does
 	// not provide. Computed once per Open since ColumnIndex is immutable
@@ -2828,15 +2811,8 @@ func (o *insertOp) insertRows() error {
 		}
 
 		if !isPartitioned {
-			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row, unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, o.plan.Table, cols, row, unchecked); err != nil {
 				return err
-			}
-		}
-
-		// WITH CHECK OPTION of the view that the INSERT named.
-		if o.plan.ViewCheckQual != nil && !isPartitioned {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-				return withFailingRow(o.ctx, err, cols, row)
 			}
 		}
 
@@ -2895,16 +2871,11 @@ func (o *insertOp) insertRows() error {
 			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
 				return cerr
 			}
-			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow, unchecked); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, partTable, partTable.Columns, partRow, unchecked); err != nil {
 				return err
 			}
 			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
 				return err
-			}
-			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
-					return withFailingRow(o.ctx, err, cols, row)
-				}
 			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return uerr
@@ -2941,6 +2912,12 @@ func (o *insertOp) insertRows() error {
 				return serr
 			}
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
+				return err
+			}
+			if err := o.checkView(row); err != nil {
+				return err
+			}
+			if err := o.capture.add(o.ctx, "insert", partTable, nil, partRow); err != nil {
 				return err
 			}
 			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
@@ -2995,8 +2972,14 @@ func (o *insertOp) insertRows() error {
 		if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, ptr); err != nil {
 			return err
 		}
+		if err := o.checkView(row); err != nil {
+			return err
+		}
 		// AFTER INSERT triggers (M0097-0140) and foreign keys, queued to the
 		// end of the query (M0146-0076).
+		if err := o.capture.add(o.ctx, "insert", o.plan.Table, nil, row); err != nil {
+			return err
+		}
 		if err := queueAfterRowEvent(o.ctx, o.plan.Table, "insert", nil, row, nil, fkCheckOf(o.ctx, o.plan.Table, o.plan.Table, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
 			return err
 		}
@@ -3016,6 +2999,18 @@ func (o *insertOp) insertRows() error {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkView checks the WITH CHECK OPTION of the view that the INSERT named. It comes
+// after the check of the unique indexes, whose error ExecInsert raises first.
+func (o *insertOp) checkView(row Row) error {
+	if o.plan.ViewCheckQual == nil {
+		return nil
+	}
+	if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+		return withFailingRow(o.ctx, err, o.plan.Table.Columns, row)
 	}
 	return nil
 }
@@ -3436,7 +3431,7 @@ func indexScanKey(ix *optimizer.IndexScan, i int) (key optimizer.Expr, ok bool) 
 	if ix.Index.Columns[i] != "" {
 		return indexScanColumnRef(ix, ix.Index.Columns[i])
 	}
-	_, e, ok := pgIndexExprKey(ix.Index, i)
+	_, e, ok := pgIndexExprKey(nil, ix.Index, i)
 	if !ok {
 		return nil, false
 	}
@@ -3590,6 +3585,28 @@ func indexScanBounds(ix *optimizer.IndexScan) optimizer.Expr {
 			}
 			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
 		}
+		for _, t := range ix.SAOPTail {
+			np++
+			tref, tok := indexScanKey(ix, np)
+			if !tok {
+				return nil
+			}
+			var qe optimizer.Expr
+			if t.Array {
+				qe = optimizer.CoerceInList(&optimizer.InExpr{Operand: tref, List: append([]optimizer.Expr(nil), t.Keys...), Quantified: optimizer.SAOPArrayKey(t.Keys)})
+			} else {
+				qe = optimizer.NewComparison(parser.OpEq, tref, t.Keys[0])
+			}
+			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+			for _, q := range t.ColQuals {
+				if q.Array != nil {
+					qe = &optimizer.InExpr{Operand: tref, List: append([]optimizer.Expr(nil), q.Array...)}
+				} else {
+					qe = optimizer.NewComparison(q.Op, tref, q.Key)
+				}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
+			}
+		}
 		// M0145-0029: a SAOP probe's bounds sit on the index column after it.
 		if (ix.LowKey != nil || ix.HighKey != nil) && len(ix.Index.Columns) > np+1 {
 			ref2, ok2 := indexScanKey(ix, np+1)
@@ -3714,9 +3731,9 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	// predicate column can move the row into or out of a partial index.
 	// Neither is a KEY attribute, so updateSetsIndexColumn leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
+		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(ctx.inMemory(), idx, plan.Table)...)
 		// …and the columns its key expressions read (M0148-0001c3a8b).
-		attrs = append(attrs, indexExpressionColumns(idx, plan.Table)...)
+		attrs = append(attrs, indexExpressionColumns(ctx.inMemory(), idx, plan.Table)...)
 		for _, name := range attrs {
 			for i, set := range plan.Set {
 				if set != nil && plan.Table.Columns[i].Name == name {
@@ -4168,9 +4185,26 @@ func stampMovedPartitionOldTuple(ctx *Context, page storage.Page, slot uint16) e
 // old tuple: RelationIsLogicallyLogged at wal_level = logical with REPLICA
 // IDENTITY FULL, or with an out-of-line value that can belong to the identity
 // (heap_update → ExtractReplicaIdentity, heapam.c).
-func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, old *storage.HeapTuple) bool {
+func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, old *storage.HeapTuple) (bool, error) {
 	tbl := logicallyLoggedTable(ctx, rel)
-	return tbl != nil && (catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' || old.Header.Infomask&storage.HeapHasExternal != 0)
+	if tbl == nil || catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' {
+		return tbl != nil, nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || old.Header.Infomask&storage.HeapHasExternal == 0 {
+		return false, nil
+	}
+	row, err := ctx.decodeHeapTuple(cols, *old)
+	if err != nil {
+		return false, err
+	}
+	ident := xlog.IdentityColumns(im, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	for i, c := range cols {
+		if row[i].Kind == KindToastPointer && (ident == nil || ident[c.Name]) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // logicallyLoggedTable returns the table of rel if its changes are decoded
@@ -4205,7 +4239,7 @@ func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column
 	if tbl == nil || im == nil {
 		return tup.MarshalBinary()
 	}
-	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	row, err := ctx.decodeHeapTuple(cols, tup)
 	if err != nil {
 		return nil, err
 	}
@@ -4242,82 +4276,22 @@ func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column
 	return flat.MarshalBinary()
 }
 
+// tryApplyHOTUpdate reports the new tuple's line pointer in *outSlot (when
+// non-nil) — the TID RETURNING's `ctid` reads for a HOT update (same block).
+// M0149-0001h1a84. new is prepared once for this and for placeHeapTuple, so that
+// its long values are not stored twice.
 func tryApplyHOTUpdate(
 	ctx *Context,
 	rel storage.RelFileNode,
 	cols []catalog.Column,
 	blk storage.BlockNumber,
 	oldSlot uint16,
-	newRow Row,
-) (bool, error) {
-	return tryApplyHOTUpdateOut(ctx, rel, cols, blk, oldSlot, newRow, nil)
-}
-
-// tryApplyHOTUpdateOut is tryApplyHOTUpdate reporting the new tuple's line
-// pointer in *outSlot (when non-nil) — the TID RETURNING's `ctid` reads for
-// a HOT update (same block). M0149-0001h1a84.
-func tryApplyHOTUpdateOut(
-	ctx *Context,
-	rel storage.RelFileNode,
-	cols []catalog.Column,
-	blk storage.BlockNumber,
-	oldSlot uint16,
-	newRow Row,
+	new preparedHeapTuple,
 	outSlot *uint16,
 ) (bool, error) {
-	// M0093: materialise the transaction's XID BEFORE the
-	// heapTupleUpdateStatus race check (line 646). Calling it
-	// after would feed XID=0 into the check, letting a foreign
-	// xmax stamp slip through as a false negative (orphan visible
-	// tuples — the M0090 invariant we explicitly guard).
-	if err := ctx.MaterializeWriterXID(); err != nil {
-		return false, err
-	}
-	// TOAST oversized column values before encoding (mirrors
-	// writeHeapRowReturning's non-HOT path, M0046-0006). Without this, a HOT
-	// update whose SET-clause produced a freshly-computed oversized value
-	// (e.g. `SET f1 = '-'||f1||'-'` on a TOASTed column) tries to encode the
-	// raw value in place and fails with "tuple too large for line pointer"
-	// instead of externalizing it — surfaced by fixing the SET-eval
-	// detoast bug above (M0134-0129, indirect_toast.sql).
-	//
-	// Always encode in PG-native physical format (M0111-0002): one on-disk
-	// heap-tuple format for HOT and non-HOT updates alike. goopg reads it back
-	// by selecting the decoder from the tuple header (natts/bitmap).
-	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow, 0)
-	if encErr != nil {
-		return false, encErr
-	}
-	bitmap := NullBitmapPG(newRow)
-	// xmin = effective writer XID (sub-XID inside an open savepoint) so a HOT new
-	// version created in a savepoint disappears on ROLLBACK TO, mirroring the
-	// old-tuple xmax stamp below (PageStampHotOldTuple under effectiveWriterXID);
-	// no-op outside a savepoint. M0118-0009.
-	xmin := effectiveWriterXID(ctx)
-	var tup storage.HeapTuple
-	if len(bitmap) > 0 {
-		tup = storage.NewHeapTupleWithNulls(xmin, storage.InvalidTransactionID, bitmap, body)
-	} else {
-		tup = storage.NewHeapTuple(xmin, storage.InvalidTransactionID, body)
-	}
 	// HEAP_ONLY_TUPLE lives in t_infomask2 (M0131-S11; htup_details.h:568).
+	tup := new.tuple
 	tup.Header.SetHeapOnly()
-	tup.Header.SetNatts(len(cols))
-	tup.Header.Infomask |= storage.HeapXmaxInvalid
-	// HEAP_HASVARWIDTH: PG18 nocachegetattr crashes when this bit is
-	// missing on a TupleDesc with varlena attrs. Mirrors PG's
-	// heap_fill_tuple (heaptuple.c:326). M0118-0131.
-	if pgRowHasVarWidth(cols, newRow) {
-		tup.Header.Infomask |= storage.HeapHasVarWidth
-	}
-	// HEAP_HASEXTERNAL: PG's heap_deform_tuple needs this bit to skip
-	// external TOAST pointers. Mirrors heap_fill_tuple (heaptuple.c:343).
-	// M0118-0131.
-	if pgRowHasExternal(cols, newRow) {
-		tup.Header.Infomask |= storage.HeapHasExternal
-	}
-	// M0129-S8.3c: stamp the inserting command id (cmin).
-	tup.Header.SetCmin(ctx.outputCommandID())
 	tupleBytes, err := tup.MarshalBinary()
 	if err != nil {
 		return false, err
@@ -4357,6 +4331,24 @@ func tryApplyHOTUpdateOut(
 		ctx.Pool.Unpin(s)
 		return false, nil
 	}
+	external, err := externalValues(ctx, cols, &oldTuple)
+	// heap_update logs the old tuple for logical decoding when the
+	// relation's replica identity is FULL (ExtractReplicaIdentity); captured
+	// before the stamp below rewrites its xmax. A HOT update changes no key
+	// column, so DEFAULT / USING INDEX identities need none.
+	var oldImage []byte
+	logsOld := false
+	if err == nil {
+		logsOld, err = hotUpdateLogsOldTuple(ctx, rel, cols, &oldTuple)
+	}
+	if err == nil && logsOld {
+		oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple)
+	}
+	if err != nil {
+		s.Unlock()
+		ctx.Pool.Unpin(s)
+		return false, err
+	}
 	newSlot, addErr := storage.PageAddHeapTuple(s.Page(), tup)
 	if addErr != nil && errors.Is(addErr, storage.ErrNoSpaceInPage) {
 		// Page full: attempt opportunistic pruning before giving up on HOT.
@@ -4394,19 +4386,6 @@ func tryApplyHOTUpdateOut(
 	// instead of clobbering it with the plain single-xid stamp (M0118-0004
 	// producer). A HOT update never changes a key column, so the updater status
 	// is always no-key (keysUpdated=false).
-	// heap_update logs the old tuple for logical decoding when the
-	// relation's replica identity is FULL (ExtractReplicaIdentity); captured
-	// before the stamp below rewrites its xmax. A HOT update changes no key
-	// column, so DEFAULT / USING INDEX identities need none.
-	var oldImage []byte
-	if hotUpdateLogsOldTuple(ctx, rel, &oldTuple) {
-		var err error
-		if oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple); err != nil {
-			s.Unlock()
-			ctx.Pool.Unpin(s)
-			return false, err
-		}
-	}
 	stampErr := func() error {
 		// Carry the old tuple's non-conflicting lockers forward onto the new
 		// version BEFORE re-stamping the old tuple's xmax (the stamp below
@@ -4470,6 +4449,9 @@ func tryApplyHOTUpdateOut(
 	}
 	s.Unlock()
 	ctx.Pool.Unpin(s)
+	if derr == nil {
+		derr = toastDeleteReplaced(ctx, rel, cols, external, &new)
+	}
 	return true, derr
 }
 
@@ -4479,6 +4461,8 @@ func tryApplyHOTUpdateOut(
 // the page has space. Falls back to the classic delete+insert pattern
 // when HOT is ineligible or the page is full.
 type updateOp struct {
+	capture *transitionCapture
+
 	plan         *optimizer.Update
 	set, check   memberExprs     // SET and WITH CHECK OPTION
 	updCols      map[string]bool // updateColumns' cache
@@ -4609,17 +4593,23 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	}
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
 	return o.add(retRow)
 }
 
-// storedForeign takes a row that was moved from one table to foreign table leaf.
-func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+// storedForeign takes a row that was moved from old in one table to foreign table
+// leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, old storage.ItemPointer, oldRow, fromPortion Row) func(Row, Datum) error {
+	returning := len(o.plan.Returning) > 0 || o.merge.returning()
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, returning, func(row Row, tid storage.ItemPointer, has bool) error {
+		if o.merge != nil {
+			return o.merge.moved(from).collectReturningRow(optimizer.MergeActionUpdate, leaf, oldRow, row, fromPortion, old, tid, has)
+		}
+		o.retTID, o.hasRetTID, o.retOldFrom, o.retOldTID = tid, has, from, old
 		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
@@ -4745,13 +4735,13 @@ func (o *updateOp) updateVirtualPgDatabase() error {
 			if datnameOrd >= 0 && datnameOrd < len(rawRow) {
 				datname = rawRow[datnameOrd]
 			}
-			im.SetDatabaseConnLimit(datname, int32(newVal.Int))
-			// M0122-0006: persist the new datconnlimit to the on-disk
-			// pg_database heap row (global/1262) so it survives restart.
-			// Best-effort — the in-memory registry is goopg's truth.
+			// The heap row is what a restart and a standby read. M0122-0006.
 			if dbOid, ok := im.ResolveDatabaseOid(datname); ok && dbOid != 0 {
-				_ = PersistDatConnLimit(o.ctx, catalog.PgDatabaseRowOid(dbOid), int32(newVal.Int))
+				if err := PersistDatConnLimit(o.ctx, catalog.PgDatabaseRowOid(dbOid), int32(newVal.Int)); err != nil {
+					return err
+				}
 			}
+			im.SetDatabaseConnLimit(datname, int32(newVal.Int))
 			row[connLimitOrd] = newVal
 		}
 		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
@@ -4863,6 +4853,10 @@ func (o *updateOp) Next() (TupleSlot, error) {
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
 			return err
 		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "update"); err != nil {
+			return err
+		}
 		if err := o.updateRows(); err != nil {
 			return err
 		}
@@ -4912,6 +4906,8 @@ func (o *updateOp) updateRows() error {
 // deleteOp scans the target relation and stamps xmax on visible
 // matching tuples. v0 doesn't reclaim space here — VACUUM does that.
 type deleteOp struct {
+	capture *transitionCapture
+
 	plan         *optimizer.Delete
 	scan         *optimizer.SeqScan
 	pred         optimizer.Expr
@@ -5046,7 +5042,8 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) err
 	evalRow = withOldNew(o.ctx, evalRow, o.plan.OldNewAt, oldRow, nil, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -5106,6 +5103,10 @@ func (o *deleteOp) Next() (TupleSlot, error) {
 			return o.deleteRows()
 		}
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
+			return err
+		}
+		var err error
+		if o.capture, err = captureTransitions(o.ctx, o.plan.Table, "delete"); err != nil {
 			return err
 		}
 		if err := o.deleteRows(); err != nil {
@@ -5184,6 +5185,14 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 
 // scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
 func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && shownFromCatalog(statOID) {
+		if tbl, ok := im.LookupTableByOID(statOID, ctxSeqDBOid(ctx)); ok && tbl.Virtual {
+			if at != nil {
+				return nil // these rows have no place
+			}
+			return scanShownRows(ctx, tbl, pred, fn)
+		}
+	}
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
@@ -5221,7 +5230,7 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 		}
 		var visible []visibleTuple
 		scanRow := make(Row, len(cols))
-		enums := ctx.enumColumns(cols)
+		info := ctx.colTypes(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
 			if at != nil && slot != at.Offset {
 				continue
@@ -5262,14 +5271,13 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 				return err
 			}
 			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if err := DecodeRowIntoMctxPGTuple(scanRow, cols, tuple.Data, tuple.Bitmap, storedNatts, nil); err != nil {
+			if err := decodeRowIntoInfo(scanRow, cols, info, tuple.Data, tuple.Bitmap, storedNatts, nil, array.DefaultOutputStyle()); err != nil {
 				s.RUnlock()
 				ctx.Pool.Unpin(s)
 				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: slot}, err)
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
-			applyEnumColumns(rowCopy, enums)
 			visible = append(visible, visibleTuple{
 				slot: slot,
 				row:  rowCopy,
@@ -5581,12 +5589,8 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		// so encoding matches the btree probe path. M0097-0022.
 		if v.Kind == KindString && im != nil {
 			if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				label := v.StringValue()
-				for _, ev := range et.Values {
-					if ev.Label == label {
-						v = NewEnumDatum(ev.SortOrder, label)
-						break
-					}
+				if ev := et.ByLabel(v.StringValue()); ev != nil {
+					v = NewEnumDatum(ev)
 				}
 			}
 		}
@@ -5606,7 +5610,7 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range ctx.indexesOf(tbl) {
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
 		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
@@ -5619,65 +5623,6 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 		}
 	}
 	return nil
-}
-
-// openIndexForInsert opens idx's btree. It returns nil for an index that has
-// none: another access method, or one registered without storage (a
-// partitioned index, a GiST exclusion constraint).
-func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointer) (*nbtree.BTree, error) {
-	rel := ctx.Catalog.IndexRelFileNode(idx)
-	tree, err := openIndexBTree(ctx, idx, rel)
-	if err == nil {
-		return tree, nil
-	}
-	if n, nerr := ctx.Pool.NBlocks(rel); errors.Is(err, nbtree.ErrNotABTree) || nerr == nil && n == 0 {
-		return nil, nil
-	}
-	return nil, indexRowError(err, idx, ptr, 0)
-}
-
-// insertIndexEntry files the entry of the heap row at ptr in idx and returns
-// its key. The key is nil when the row has no entry: a NULL key in an index
-// that does not store them.
-func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
-	if idx.IsExclusion && idx.ExclusionOp == "&&" {
-		// There is no entry: the others find the row in the heap.
-		if p := takeUniqueProbe(ctx, row, idx); p != nil {
-			*p.own = ptr
-			return nil, insertUnique(p.stripe, p, func() error { return nil })
-		}
-		return nil, nil
-	}
-	tree, err := openIndexForInsert(ctx, idx, ptr)
-	if tree == nil || err != nil {
-		return nil, err
-	}
-	key, err := ctx.indexEntryKey(idx, cols, row, ptr)
-	if err != nil {
-		return nil, indexRowError(err, idx, ptr, 0)
-	}
-	if key == nil && ctx.pgIndexKeyDesc(idx) == nil {
-		// The blob projection answers nil for an expression key too
-		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
-		// format needs this: a tuple-format index evaluates its expressions in
-		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-		var known bool
-		if key, known = takeExprKey(ctx, row, idx); !known {
-			if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
-				return nil, indexRowError(err, idx, ptr, 0)
-			}
-		}
-	}
-	p := takeUniqueProbe(ctx, row, idx)
-	if key == nil {
-		if p == nil {
-			return nil, nil
-		}
-		// A NULLS NOT DISTINCT row without an entry: the others find it in the
-		// heap, where it already is.
-		return nil, insertUnique(p.stripe, p, func() error { return nil })
-	}
-	return key, indexInsertError(insertUniqueEntry(ctx, idx, cols, p, tree, key, ptr), idx, ptr)
 }
 
 // encodeExprIndexKey encodes a btree key for an expression-based index by
@@ -5732,19 +5677,20 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[i], tbl)
-			if err != nil || planExpr == nil {
-				return nil, err
+			k := indexExprsOf(ctx.inMemory(), idx).keys[idx.ColExprs[i]]
+			if k.err != nil || k.expr == nil {
+				return nil, k.err
 			}
+			planExpr := k.expr
 			v, err := evalExpr(planExpr, row, ctx)
 			if err != nil || v.IsNull() {
 				return nil, err
 			}
-			k := encodeArbiterExprKey(ctx, v, planExpr, 0)
-			if k == nil {
+			part := encodeArbiterExprKey(ctx, v, planExpr, 0)
+			if part == nil {
 				return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not store an entry in index \"%s\": its expression has no btree encoding", idx.Name)}
 			}
-			out = append(out, k...)
+			out = append(out, part...)
 		} else {
 			return nil, nil // expression column without stored ColExpr
 		}
@@ -5815,37 +5761,6 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 		}
 	}
 	return true
-}
-
-// nndDetail builds the 23505 DETAIL for a NULLS-NOT-DISTINCT conflict, rendering
-// a NULL key column as the literal `null` (PostgreSQL prints
-// `Key (a)=(null) already exists.`). Datum.Format() returns "" for KindNull, so
-// NULL columns are mapped explicitly rather than via Format(). Design 0119-0004.
-func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row) string {
-	colNames := make([]string, 0, len(idx.Columns))
-	colVals := make([]string, 0, len(idx.Columns))
-	for k, idxCol := range idx.Columns {
-		if idxCol == "" {
-			// Expression key (BuildIndexValueDescription). M0148-0001c3a8.
-			name, val := expressionKeyDetail(ctx, idx, k, row, "null")
-			colNames = append(colNames, name)
-			colVals = append(colVals, val)
-			continue
-		}
-		colNames = append(colNames, pgQuoteIdent(idxCol))
-		val := "null"
-		for i, col := range cols {
-			if col.Name == idxCol && i < len(row) {
-				if !row[i].IsNull() {
-					val = detailValueText(ctx, col.Type, row[i])
-				}
-				break
-			}
-		}
-		colVals = append(colVals, val)
-	}
-	return fmt.Sprintf("Key (%s)=(%s) already exists.",
-		strings.Join(colNames, ", "), strings.Join(colVals, ", "))
 }
 
 // checkNullsNotDistinctViaHeapScan enforces NULLS NOT DISTINCT uniqueness for a
@@ -5987,18 +5902,18 @@ func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 // would create a duplicate" diagnostic emitted at INSERT time, while
 // avoiding the full XID-wait dance (deferred to a later milestone).
 func checkUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int) error {
-	return checkUniqueIndexesForInsertExcept(ctx, tbl, cols, row, pos, 0)
+	return checkUniqueIndexesForInsertExcept(ctx, tbl, cols, row, pos, 0, false)
 }
 
 // checkUniqueIndexesForInsertExcept skips the index exceptOID: ON CONFLICT's
 // arbiter, which upsertOp checks itself.
-func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int, exceptOID uint32) error {
+func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int, exceptOID uint32, now bool) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range ctx.indexesOf(tbl) {
 		if !idx.Unique && !idx.Primary && !idx.IsExclusion || exceptOID != 0 && idx.OID == exceptOID {
 			continue
 		}
@@ -6009,7 +5924,7 @@ func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []
 		} else if !ok {
 			continue
 		}
-		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos); err != nil {
+		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos, now); err != nil {
 			return err
 		}
 	}
@@ -6073,13 +5988,13 @@ func indexKeyColumnsChanged(idx *catalog.Index, cols []catalog.Column, oldRow, n
 // whether the key changed. It is set for cross-partition moves, which are an
 // internal DELETE+INSERT into a different relation that may already hold the
 // key independently of this row's prior version.
-func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalog.Column, oldRow, newRow Row, forceAll bool, pos int) error {
+func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalog.Column, oldRow, newRow Row, forceAll bool, pos int, now bool) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range ctx.indexesOf(tbl) {
 		if !idx.Unique && !idx.Primary && !idx.IsExclusion {
 			continue
 		}
@@ -6102,12 +6017,15 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 		if !forceAll && oldRow != nil && !newlyAdmitted &&
 			(indexHasExprKey(idx) && indexColumnsEqual(idx, cols, oldRow, newRow) || !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog)) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
+			if !idx.IsExclusion {
+				keepUniqueProbe(ctx, newRow, uniqueProbe{idxOID: idx.OID, unchanged: true})
+			}
 			continue
 		}
 		// The old version is already stamped deleted by this transaction, so the
 		// check sees it as dead and never reports it as a duplicate of the new
 		// one.
-		if err := checkUniqueIndex(ctx, tbl, idx, cols, newRow, rel, pos); err != nil {
+		if err := checkUniqueIndex(ctx, tbl, idx, cols, newRow, rel, pos, now); err != nil {
 			return err
 		}
 	}
@@ -6126,29 +6044,38 @@ func uniqueProbeKey(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols [
 }
 
 // checkUniqueIndex checks row's key in the unique index idx, or queues the
-// check of a deferrable constraint. The passed check is kept for the insert of
-// the entry (unique_insert.go).
-func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+// check of a deferrable constraint. Without now the insertion of the entry checks
+// it (insertCheckedEntry), if the index can.
+func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int, now bool) error {
 	if idx.Order.Wrong() {
 		return misorderedIndexError(idx)
 	}
 	if idx.IsExclusion {
 		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
 	}
+	if !now && (!idx.NullsNotDistinct || ctx.probeKeepsNulls(idx)) {
+		return nil // insertCheckedEntry checks
+	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
 	if err != nil {
 		return nil
 	}
-	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
+	var key []byte
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) != nil {
+		var vals []Datum
+		if key, err = ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, ctx.probeKeepsNulls(idx), &vals); err == nil {
+			keepExprValues(ctx, row, idx, vals)
+		}
+	} else if key, err = uniqueProbeKey(ctx, tbl, idx, cols, row); err == nil && indexHasExprKey(idx) {
+		keepExprKey(ctx, row, idx, key)
+	}
 	if err != nil {
 		return nil // it fails again, and with the row, when the entry is made
 	}
-	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) == nil {
-		keepExprKey(ctx, row, idx, key)
-	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.
-		// Under NULLS NOT DISTINCT they do, and a heap scan finds the other row.
+		// Under NULLS NOT DISTINCT they do; for an index without entries for them
+		// (probeKeepsNulls) a heap scan finds the other row.
 		// Design 0119-0004.
 		if !idx.NullsNotDistinct || !rowHasNullKeyColumn(idx, cols, row) {
 			return nil
@@ -6171,9 +6098,8 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			}
 			return (&ExecError{
 				Code:    "23505",
-				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
-				Detail:  nndDetail(ctx, idx, cols, row),
+				Detail:  buildUniqueConstraintDetail(ctx, idx, cols, row),
 			}).aboutConstraint(tbl, idx.Name)
 		}
 		p := beginUniqueProbe(ctx, idx, cols, nil)
@@ -6191,17 +6117,12 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		queueDeferredUniqueCheck(ctx, tbl, idx, cols, row, key)
 		return nil
 	}
-	detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
-	p := beginUniqueProbe(ctx, idx, cols, key)
-	p.check = func() error { return uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
-	if err := p.check(); err != nil {
-		return err
+	if now {
+		detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
+		if err := uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail); err != nil {
+			return err
+		}
 	}
-	p.free = func() bool {
-		holder, live, _, err := scanUniqueKey(ctx, rel, tree, key)
-		return err == nil && holder == storage.InvalidTransactionID && !live
-	}
-	keepUniqueProbe(ctx, row, p)
 	return nil
 }
 
@@ -6385,47 +6306,12 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 // scanUniqueKey looks for the first row holding key: one that another open
 // transaction inserted or is deleting (its xid is returned), or a live one.
 func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer, err error) {
+	c := uniqueKeyCheck{ctx: ctx, rel: rel}
 	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-		if perr != nil {
-			return false, perr
-		}
-		slot.RLock()
-		// The index entry references the update-chain ROOT: after a
-		// committed HOT update that member is dead while the live row
-		// sits deeper in the same-page chain. Reading only the root let
-		// a duplicate INSERT bypass UNIQUE entirely (M0143-0010), so
-		// each member is checked in chain order.
-		stop := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, mslot uint16) bool {
-			// In-flight other-xact insert: must wait. A sub-XID of our own
-			// transaction tree must never enter this branch (the row is live and
-			// the caller raises 23505 instead), or the wait blocks forever on
-			// goopg's own subtransaction. M0134-0077.
-			if openForeignXID(ctx, tuple.Header.Xmin) {
-				holder = tuple.Header.Xmin
-				stop = true
-				return false
-			}
-			if tupleHoldsUniqueKey(ctx, tuple.Header) {
-				// Whether the key stays is decided by the open deleter.
-				if xmax := openForeignDeleter(ctx, tuple.Header); xmax != storage.InvalidTransactionID {
-					holder = xmax
-					stop = true
-					return false
-				}
-				liveConflict = true
-				conflictPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
-				stop = true
-				return false
-			}
-			return true // dead member — try the HOT successor
-		})
-		slot.RUnlock()
-		ctx.Pool.Unpin(slot)
-		return !stop, nil
+		conflict, err := c.Conflicts(ptr)
+		return !conflict, err
 	})
-	return holder, liveConflict, conflictPtr, err
+	return c.holder, c.row != storage.ItemPointer{}, c.row, err
 }
 
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
@@ -6438,7 +6324,7 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 // produces the <waiting ...> interleaving seen in read-write-unique.spec.
 // detail renders the DETAIL only when a conflict is raised: the typed output
 // path is too costly for every insert into a unique index (M0146-0083).
-func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
+func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string) error {
 	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
@@ -6460,7 +6346,7 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
 		for holder != storage.InvalidTransactionID {
-			// PostgreSQL names the new tuple, which goopg stores after the check.
+			// PostgreSQL names the new tuple, which there is none of yet.
 			if err := waitForXact(ctx, holder, nil); err != nil {
 				return err
 			}
@@ -6468,58 +6354,9 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 				return err
 			}
 		}
-		if liveConflict {
-			if ctx.Tx.Isolation == transam.IsolationSerializable {
-				// M0118-0001: a post-wait unique conflict between two SERIALIZABLE
-				// writers is a serialization failure (40001) only when THIS writer
-				// is the pivot of a dangerous rw-structure — i.e. another
-				// SERIALIZABLE reader holds a predicate lock covering the
-				// conflicting key AND this writer has an out-conflict to an
-				// already-committed xact. We must NOT blanket-raise 40001: that
-				// over-fires for read-write-unique-4 permutations `r1 w1 w2 …`
-				// and `r2 w1 w2 …`, where only one xact read first so there is no
-				// pivot and upstream raises a plain 23505 duplicate-key error.
-				//
-				// Defer the decision to the SSI conflict-in walk against the
-				// committed conflicting tuple's location (tuple → page →
-				// relation holders, incl. retained-committed readers). It fires
-				// 40001 for read-write-unique{,-2,-4} permutation 1 (both xacts
-				// read first → the pivot closes to the just-committed peer) and
-				// stays silent when no dangerous structure exists, where the
-				// duplicate falls through to the 23505 below — mirroring
-				// upstream's _bt_check_unique / CheckForSerializableConflictIn
-				// ordering.
-				if conflictPtr.Offset != 0 {
-					if serr := ssiRecordTupleWrite(ctx, rel, conflictPtr.Block, conflictPtr.Offset); serr != nil {
-						return serr
-					}
-					// No dangerous structure → fall through to 23505 below.
-				} else {
-					// liveConflict was forced by a THIRD still-in-flight xact
-					// (no committed location to walk). Preserve the prior
-					// conservative serialization failure.
-					return &ExecError{
-						Code:    "40001",
-						Pos:     pos,
-						Message: "could not serialize access due to read/write dependencies among transactions",
-						Detail:  "Reason code: Canceled on identification as a pivot, during write.",
-						Hint:    "The transaction might succeed if retried.",
-					}
-				}
-			}
-		} else {
-			// Other xact rolled back — no conflict.
-			return nil
-		}
 	}
-
 	if liveConflict {
-		return (&ExecError{
-			Code:    "23505",
-			Pos:     pos,
-			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
-			Detail:  detail(),
-		}).aboutConstraint(tbl, idxName)
+		return uniqueViolation(ctx, tbl, rel, idxName, detail(), conflictPtr)
 	}
 	return nil
 }
@@ -6532,13 +6369,13 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 	for k, idxCol := range idx.Columns {
 		if idxCol == "" {
 			// Expression key (BuildIndexValueDescription). M0148-0001c3a8.
-			name, val := expressionKeyDetail(ctx, idx, k, row, "")
+			name, val := expressionKeyDetail(ctx, idx, k, row, "null")
 			colNames = append(colNames, name)
 			colVals = append(colVals, val)
 			continue
 		}
 		colNames = append(colNames, pgQuoteIdent(idxCol))
-		val := ""
+		val := "null"
 		for i, col := range cols {
 			if col.Name == idxCol && i < len(row) {
 				if !row[i].IsNull() {
@@ -6779,6 +6616,7 @@ func writeHeapRowReturning(ctx *Context, rel storage.RelFileNode, cols []catalog
 // encoded and stamped — but not yet placed on a page.
 type preparedHeapTuple struct {
 	bytes []byte
+	tuple storage.HeapTuple // its parts, which point into bytes
 }
 
 // prepareHeapTuple is writeHeapRowReturning's first half, PG's
@@ -6791,23 +6629,18 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	var none preparedHeapTuple
 
 	// M0093: lazily materialise the transaction's XID before any
-	// xmin stamp. ToastLargeColumnsIfNeeded may itself call
-	// NewHeapTuple for the TOAST chunk relation; doing this at the
-	// top covers both the TOAST writes and the main-heap NewHeapTuple
-	// below.
+	// xmin stamp: that of the TOAST chunks and that of the tuple.
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return none, err
 	}
 
-	// TOAST oversized column values before encoding (M0046-0006).
-	//
 	// Always encode in PG-native physical format (M0111-0002): a single
 	// on-disk heap-tuple format, byte-valid for a PG standby's
 	// heap_deform_tuple. goopg reads it back by selecting the decoder from the
 	// tuple header (natts/bitmap) in DecodeRowIntoMctxPGTuple.
 	bitmap := NullBitmapPG(row)
 	hoff := (storage.SizeOfHeapTupleHeaderData + len(bitmap) + 7) &^ 7
-	row, tupleBytes, encErr := toastAndEncodeRow(ctx, rel, cols, row, hoff)
+	tupleBytes, external, encErr := formHeapData(ctx, rel, cols, row, make([]byte, hoff, hoff+256))
 	if encErr != nil {
 		return none, encErr
 	}
@@ -6842,7 +6675,7 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	// HEAP_HASEXTERNAL: PG's heap_deform_tuple needs this bit to skip
 	// external TOAST pointers when computing attribute offsets.
 	// Mirrors PG's heap_fill_tuple (heaptuple.c:343). M0118-0131.
-	if pgRowHasExternal(cols, row) {
+	if external {
 		tuple.Header.Infomask |= storage.HeapHasExternal
 	}
 	// M0129-S8.3c: stamp the inserting command id (cmin).
@@ -6853,7 +6686,7 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	if err := tuple.MarshalInto(tupleBytes); err != nil {
 		return none, err
 	}
-	return preparedHeapTuple{bytes: tupleBytes}, nil
+	return preparedHeapTuple{bytes: tupleBytes, tuple: tuple}, nil
 }
 
 // placeHeapTuple is writeHeapRowReturning's second half: choose a page with
@@ -6880,10 +6713,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// which upstream also exempts from the fillfactor test (hio.c:859 checks
 	// only that the tuple physically fits) — otherwise a low-fillfactor table
 	// could reject its own brand-new page and extend forever.
-	// appendedToEmpty reports whether the last successful tryAppendToBlock
-	// put the tuple on a page that held none — heap_multi_insert's
-	// starting_with_empty_page, which the bulk path's page plan reads.
-	appendedToEmpty := false
+	onTarget := false
 	tryAppendToBlock := func(blk storage.BlockNumber, reserve int) (bool, error) {
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -6919,12 +6749,12 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 			ctx.Pool.Unpin(slot)
 			return false, nil
 		}
-		wasEmpty := int(storage.MustHeader(slot.Page()).Lower()) == storage.SizeOfPageHeaderData
 		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
-			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
-			// Update FSM with remaining free space (M0046-0003).
-			if ctx.FSM != nil {
+			// Update FSM with remaining free space (M0046-0003). Not for the
+			// session's own target page: other sessions would come to it, and it
+			// is entered when the session leaves it (hio.c).
+			if ctx.FSM != nil && !onTarget {
 				ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
 			}
 			// Clear VM: page was modified, no longer ALL_VISIBLE (M0046-0004).
@@ -6966,8 +6796,32 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// bistate page choice: current page, the bulk extension's next free
 	// page, the FSM, then a ramped extension (M0146-0009h).
 	if bs := ctx.bulkInsert; bs != nil && bs.rel == rel {
-		err := bs.place(ctx, targetFreeSpace, tryAppendToBlock, func() bool { return appendedToEmpty })
+		onTarget = true
+		blk, err := bs.getBuffer(ctx, targetFreeSpace, 1, tryAppendToBlock, false)
+		if err == nil {
+			bs.cur, bs.haveCur = blk, true
+		}
 		return ptr, err
+	}
+	defer func() {
+		if ptr.Offset != 0 {
+			ctx.FSM.SetTargetBlock(rel, ctx.ProcNum, ptr.Block)
+		}
+	}()
+	target, haveTarget := ctx.FSM.TargetBlock(rel, ctx.ProcNum)
+	if haveTarget {
+		n, err := ctx.Pool.NBlocks(rel)
+		if err != nil {
+			return ptr, err
+		}
+		if haveTarget = target < n; haveTarget {
+			onTarget = true
+			appended, err := tryAppendToBlock(target, targetFreeSpace)
+			onTarget = false
+			if err != nil || appended {
+				return ptr, err
+			}
+		}
 	}
 	if fsmBlk, ok := selectFSMCandidatePage(ctx.FSM, ctx.Pool, rel, minFreeBytes); ok {
 		appended, err := tryAppendToBlock(fsmBlk, targetFreeSpace)
@@ -6981,12 +6835,13 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		// tryAppendToBlock above; fall through to normal path.
 	}
 
-	// Try the last existing block first.
+	// Try the last existing block, but only without a target block (hio.c): it is
+	// the page of another session otherwise.
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return ptr, err
 	}
-	if nBlocks > 0 {
+	if nBlocks > 0 && !haveTarget {
 		appended, err := tryAppendToBlock(nBlocks-1, targetFreeSpace)
 		if err != nil {
 			return ptr, err
@@ -7028,7 +6883,7 @@ loop:
 	if err != nil {
 		return ptr, err
 	}
-	if nBlocks > 0 {
+	if nBlocks > 0 && !haveTarget {
 		appended, err := tryAppendToBlock(nBlocks-1, targetFreeSpace)
 		if err != nil {
 			return ptr, err
@@ -7083,10 +6938,8 @@ loop:
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
-	// New page: record its free space in the FSM (M0046-0003).
-	if ctx.FSM != nil {
-		ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
-	}
+	// The new page is this session's target block and not entered into the FSM
+	// before the session leaves it (hio.c).
 	// New page starts dirty — not ALL_VISIBLE (M0046-0004).
 	if ctx.VM != nil {
 		ctx.VM.ClearBlockNoWAL(rel, blk)

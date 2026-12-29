@@ -995,6 +995,10 @@ type BTree struct {
 	logSplit LogSplitFunc
 	searches *int64 // see CountSearches
 
+	fillFactor int // Options.FillFactor
+
+	nullsNotDistinct bool // Options.NullsNotDistinct
+
 	// deadTIDs, when non-nil, lets the split path reclaim index entries whose
 	// heap tuple is dead to all (dead_purge.go). nil = disabled, no behaviour
 	// change.
@@ -1961,10 +1965,17 @@ type Options struct {
 	// NoDedup makes an index without posting lists. Only for making one: an
 	// existing index says so in its metapage.
 	NoDedup bool
+	// FillFactor is that of the leaves of a bulk build in percent, 0 for the default.
+	FillFactor int
+	// PlainItems makes a bulk build without posting lists: for a unique index, or with
+	// deduplicate_items = off (_bt_load).
+	PlainItems bool
 	// DeadTIDs, when non-nil, enables the split-path dead-entry purge
 	// (dead_purge.go). The executor supplies a heap-verified filter; leaving
 	// it nil keeps the pre-existing behaviour exactly.
 	DeadTIDs DeadTIDFilter
+	// NullsNotDistinct: InsertUnique checks keys with a NULL too.
+	NullsNotDistinct bool
 	// Distinct says that the entries of a bulk build come from SortBulkEntries
 	// and that no two of them have the same key.
 	Distinct bool
@@ -1982,7 +1993,7 @@ func Open(pool *storage.Pool, rel storage.RelFileNode) (*BTree, error) {
 
 // OpenWithOptions is the wired-up Open variant.
 func OpenWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}, deadTIDs: opts.DeadTIDs}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}, deadTIDs: opts.DeadTIDs, nullsNotDistinct: opts.NullsNotDistinct}
 	meta, err := bt.readMeta()
 	if err != nil {
 		return nil, err
@@ -2676,6 +2687,11 @@ func (bt *BTree) descendToLowerBound(lo []byte, loExclusive bool) (storage.Block
 // A root that is itself a leaf is still visited and returned. Only a scan needs
 // no path.
 func (bt *BTree) descendMode(key []byte, forUpdate, nextKey, needPath, stopAboveLeaf bool) (leafBlk storage.BlockNumber, path []storage.BlockNumber, err error) {
+	return bt.descendWith(key, forUpdate, nextKey, needPath, stopAboveLeaf, !needPath)
+}
+
+// descendWith is descendMode; firstEqual is that of findChildBlockDirect.
+func (bt *BTree) descendWith(key []byte, forUpdate, nextKey, needPath, stopAboveLeaf, firstEqual bool) (leafBlk storage.BlockNumber, path []storage.BlockNumber, err error) {
 	cur, rootLevel, fromCache := bt.cachedRoot()
 	if !fromCache {
 		if cur, err = bt.readRoot(); err != nil {
@@ -2744,24 +2760,13 @@ func (bt *BTree) descendMode(key []byte, forUpdate, nextKey, needPath, stopAbove
 		}
 
 		if op.IsLeaf() {
-			// M0055-0002-followup-rightmost-cache: if this leaf
-			// has no Next pointer it IS the rightmost; refresh
-			// the cache. Cheap atomic write, no allocation.
-			// The rightmost page's sibling link is P_NONE on disk,
-			// which readOpaque translates to InvalidBlockNumber —
-			// comparing against 0 was never true, so this cache was
-			// never populated and the fast path below was dead code
-			// (review/260831-2 NB-4).
-			if op.Next == storage.InvalidBlockNumber {
-				bt.rightmostLeafBlk.Store(uint64(cur))
-			}
 			bt.unpinR(slot)
 			return cur, path, nil
 		}
 
 		// Binary-search the internal page directly, without decoding
 		// all items (avoids allocation & linear decode — M0027-0001).
-		child, err := findChildBlockDirect(bt.format(), slot.Page(), key, nextKey, !needPath)
+		child, err := findChildBlockDirect(bt.format(), slot.Page(), key, nextKey, firstEqual)
 		bt.unpinR(slot)
 		if err != nil {
 			return 0, nil, fmt.Errorf("%w (blk=%d rel=%+v)", err, cur, bt.rel)
@@ -2811,52 +2816,6 @@ func rootCacheValid(op BTPageOpaque, level uint32) bool {
 		op.Prev == storage.InvalidBlockNumber && op.Next == storage.InvalidBlockNumber
 }
 
-// Insert places (key, ptr) into the leaf where it belongs, splitting
-// pages on the way up if needed.
-func (bt *BTree) Insert(key []byte, ptr storage.ItemPointer) error {
-	bt.stats.inserts.Add(1) // M0055-0001
-	it := item{ptr: ptr, key: append([]byte(nil), key...)}
-
-	// _bt_doinsert's 1/3-of-a-page restriction (M0130-S11.4 slice 3b-3d — the
-	// rule that replaced goopg's 256-byte MaxHighKeyLen). Upstream checks in
-	// _bt_findinsertloc, once the leaf is pinned; goopg has two leaf writers
-	// below (tryInsertNoSplit and insertIntoBlock) and the answer does not
-	// depend on the page, so the gate sits at the one door they share. The LEAF
-	// bound is the tighter one: it leaves room for the tiebreaker heap TID
-	// _bt_truncate may append to a separator derived from this row, which is
-	// what makes the split path's pivot check and the bulk loader's separator
-	// reserve sound.
-	if err := CheckPGBTThirdPage(true, MaxAlign(bt.format().bodySize(it.key))); err != nil {
-		return err
-	}
-
-	// Fast path: no split required. Writers touching different leaves
-	// only contend on those page latches, not on a tree-wide mutex.
-	if err := bt.tryInsertNoSplit(it); err == nil {
-		return nil
-	} else if !errors.Is(err, errNeedsSplit) {
-		return err
-	}
-
-	// Split path: retry from a fresh descent. No tree-wide lock is taken
-	// (M0122-0010 gap 8): as in _bt_doinsert, the page latches alone order
-	// concurrent splits. A split keeps its left page latched through the
-	// parent insert (child before parent), re-finds the parent by downlink
-	// (getStackBuf), and lifts a new root with both halves latched; vacuum
-	// latches in the same order and re-finds the parent the same way.
-	bt.stats.splits.Add(1) // M0055-0001 — counts insert calls that take the split-path retry.
-
-	leafBlk, path, err := bt.descendForInsert(key)
-	if err != nil {
-		return err
-	}
-	// No child completes a split here: `it` is a leaf tuple, upstream's isleaf
-	// arm, which registers no cbuf (M0130-S11.5b-3).
-	return bt.insertIntoBlock(leafBlk, path, it, storage.InvalidBlockNumber, nil)
-}
-
-var errNeedsSplit = errors.New("btree: insert needs split")
-
 // testHookAbandonSplit, when set by a test, is asked after every split's
 // record is written whether to stop before the parent step; a true answer
 // fails the insert with errSplitAbandoned and leaves the split incomplete.
@@ -2865,60 +2824,20 @@ var testHookAbandonSplit func(level uint32) bool
 
 var errSplitAbandoned = errors.New("btree: split abandoned before its parent step (test hook)")
 
-func (bt *BTree) tryInsertNoSplit(it item) error {
-	// M0055-0002-followup-rightmost-cache: try the cached
-	// rightmost leaf first. When the new key is ≥ the leaf's
-	// highest key (which is true for monotonic / append-shaped
-	// inserts), we skip the descent entirely. On a cache miss
-	// (key falls before the cached leaf's max, or the leaf was
-	// invalidated by a split that bumped Next), fall through to
-	// the slow descent path.
-	if cached := bt.rightmostLeafBlk.Load(); cached != 0 {
-		if ok, err := bt.tryInsertOnCachedRightmost(storage.BlockNumber(cached), it); ok || err != nil {
-			return err
-		}
-	}
-	leafBlk, _, err := bt.descendForInsert(it.key)
-	if err != nil {
-		return err
-	}
-	slot, err := bt.pinW(leafBlk)
-	if err != nil {
-		return err
-	}
-	defer bt.unpinW(slot)
-
-	// The slow path finishes a split left incomplete since the descent, and
-	// steps right from a page unlinked since it (insertIntoBlock).
-	if op := readOpaque(slot.Page()); op.isUnlinked() || op.HasIncompleteSplit() ||
-		keyExceedsHighKey(bt.format(), slot.Page(), it.key) {
-		return errNeedsSplit
-	}
-	if !bt.format().pageHasSpaceFor(slot.Page(), it) {
-		return errNeedsSplit
-	}
-
-	at, err := bt.insertItemSortedVerified("tryInsertNoSplit", leafBlk, slot.Page(), it)
-	if err != nil {
-		return errNeedsSplit
-	}
-	return bt.logInsert(slot, leafBlk, at, it)
-}
-
 // logInsert marks the page changed by insertItemSorted and writes the record of
 // the insertion. Without a WAL hook (test helpers) the page is only marked.
-func (bt *BTree) logInsert(slot *storage.Slot, blk storage.BlockNumber, at insertedAt, it item) error {
+//
+// raw is the item as it was before a posting list split: redo repeats the split.
+func (bt *BTree) logInsert(slot *storage.Slot, blk storage.BlockNumber, at insertedAt, it item, raw []byte) error {
 	bt.traceInsert(blk, at.slotOfTID(), it)
 	logIns := bt.pool.LogBtreeInsert()
 	if logIns == nil {
 		bt.pool.MarkDirty(slot)
 		return nil
 	}
-	// The item as it was before a posting list split: redo repeats the split.
-	itemBytes := bt.format().marshal(it)
 	offnum := pgPhysOffnum(slot.Page(), at.lineIdx)
 	return bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-		return logIns(bt.rel, blk, offnum, at.postingOff, itemBytes, image)
+		return logIns(bt.rel, blk, offnum, at.postingOff, raw, image)
 	})
 }
 
@@ -3006,6 +2925,14 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 		}
 		break
 	}
+	return bt.insertLatched(&held, &child, blk, path, it, childBlk)
+}
+
+// insertLatched is insertIntoBlock for the page blk, latched in held, on which it
+// belongs. It releases held.
+func (bt *BTree) insertLatched(held, child *wlatch, blk storage.BlockNumber, path []storage.BlockNumber, it item, childBlk storage.BlockNumber) error {
+	slot := held.s
+	op := readOpaque(slot.Page())
 
 	// _bt_findinsertloc's "Check 1/3 of a page restriction" (M0130-S11.4 slice
 	// 3b-3d — the rule that replaced MaxHighKeyLen). insertIntoBlock serves both
@@ -3046,7 +2973,7 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 				held.release()
 				return derr
 			}
-			derr := bt.logInsert(slot, blk, at, it)
+			derr := bt.logInsert(slot, blk, at, it, bt.format().marshal(it))
 			held.release()
 			return derr
 		}
@@ -3939,34 +3866,16 @@ func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage
 // no-split fast path should route storage.ErrNoSpaceInPage to the split
 // path instead of panicking (root-0040).
 func insertItemSorted(f indexFormat, p storage.Page, it item) (insertedAt, error) {
-	count, err := PGDataItemCount(p)
+	lo, err := f.lowerBound(p, it.key)
 	if err != nil {
 		panic(err)
 	}
-	// Binary-search for the insertion slot. The line-pointer
-	// accessors decode just one key per probe, not every item
-	// on the page.
-	lo, hi := 0, count
-	for lo < hi {
-		mid := (lo + hi) >> 1
-		midItem, err := f.readPageItem(p, mid)
-		if err != nil {
-			panic(err)
-		}
-		if f.compare(midItem.key, it.key) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	// (M0055-0003 Phase B's in-insertItemSorted dedup-grow path
-	// was tried but produces page-fragment garbage that
-	// accumulates over many duplicate inserts. The pre-split
-	// dedup compaction variant — see `dedupPageBeforeSplit` —
-	// is the safer landing for steady-state dedup retention.)
-	raw := f.marshal(it)
-	// PageInsertItemRawAt is 1-based, line-pointer index lo is
-	// 0-based; convert.
+	return insertItemAt(f, p, lo, it, f.marshal(it))
+}
+
+// insertItemAt inserts it, marshalled in raw, before the data item with the 0-based
+// index lo.
+func insertItemAt(f indexFormat, p storage.Page, lo int, it item, raw []byte) (insertedAt, error) {
 	at := insertedAt{lineIdx: lo}
 	var nposting []byte
 	if lo > 0 && f.tupleKeys() && !it.pivot {
@@ -4099,84 +4008,6 @@ func mustInsertItemSorted(f indexFormat, p storage.Page, it item) int {
 		panic(err)
 	}
 	return idx.lineIdx
-}
-
-// tryInsertOnCachedRightmost (M0055-0002-followup-rightmost-cache)
-// attempts to insert `it` on the cached rightmost leaf. Returns
-// (true, nil) when the insert succeeded on the cached leaf; (false,
-// nil) when the cache is stale or the key doesn't belong on this
-// leaf (so the caller falls back to a full descent); (any, err)
-// when an underlying I/O error fires.
-//
-// Staleness conditions:
-//   - The leaf has a Next pointer set (a later split moved the
-//     rightmost forward), or it is deleted / half-dead / mid-split.
-//     The cache is stale; clear and miss.
-//   - The leaf is full (no space for `it`). Caller takes the
-//     normal split path.
-//   - `it.key < leaf.HighKey` (the key belongs to a left sibling,
-//     not this leaf — the cache is wrong for this insert).
-//
-// The cache is updated by the slow-path descent every time it
-// reaches a leaf that's truly the rightmost (Next == InvalidBlockNumber).
-func (bt *BTree) tryInsertOnCachedRightmost(blk storage.BlockNumber, it item) (bool, error) {
-	slot, err := bt.pinW(blk)
-	if err != nil {
-		// Cache may reference a deleted page — clear and miss.
-		bt.rightmostLeafBlk.Store(0)
-		return false, nil
-	}
-	op := readOpaque(slot.Page())
-	if op.Level != 0 || op.Next != storage.InvalidBlockNumber {
-		// Not a leaf, or no longer rightmost — cache is stale.
-		// (The sentinel is InvalidBlockNumber, not 0 — see NB-4 at
-		// the descent-side store.)
-		bt.unpinW(slot)
-		bt.rightmostLeafBlk.Store(0)
-		return false, nil
-	}
-	// A page that is being deleted, or that carries an unfinished split,
-	// is not a legal insert target: upstream's _bt_findinsertloc reaches
-	// neither (a deleted/half-dead page is unlinked from the descent, and
-	// an incomplete split is completed by _bt_finish_split before the
-	// insert). Only the descent path knows how to handle either, so miss
-	// to it. Without this the cache could hand an insert to a page that
-	// unlinkEmptyLeaf is about to recycle under a different key range
-	// (review/260831-2 NB-5).
-	if op.IsDeleted() || op.IsHalfDead() || op.HasIncompleteSplit() {
-		bt.unpinW(slot)
-		bt.rightmostLeafBlk.Store(0)
-		return false, nil
-	}
-	// M0056-0001: verify the key actually belongs on this leaf
-	// — the rightmost leaf has no high key, but it DOES have a
-	// SMALLEST key. Inserting a key smaller than the leaf's
-	// smallest entry would be a logical error (the key belongs
-	// on a left sibling). For an empty leaf any key is in
-	// range. With concurrent writers inserting disjoint key
-	// ranges, the cache may point at a leaf that's rightmost
-	// for one writer's range but irrelevant for another's;
-	// fall back to the descent path in that case.
-	count, perr := PGDataItemCount(slot.Page())
-	if perr == nil && count > 0 {
-		first, ferr := bt.format().readPageItem(slot.Page(), 0)
-		if ferr == nil && bt.format().compare(it.key, first.key) < 0 {
-			bt.unpinW(slot)
-			return false, nil
-		}
-	}
-	if !bt.format().pageHasSpaceFor(slot.Page(), it) {
-		bt.unpinW(slot)
-		return false, nil
-	}
-	at, err := bt.insertItemSortedVerified("tryInsertOnCachedRightmost", blk, slot.Page(), it)
-	if err != nil {
-		bt.unpinW(slot)
-		return false, nil
-	}
-	err = bt.logInsert(slot, blk, at, it)
-	bt.unpinW(slot)
-	return true, err
 }
 
 // dedupConsolidate (M0055-0003 Phase B) walks a sorted item list

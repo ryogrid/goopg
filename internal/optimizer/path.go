@@ -405,6 +405,8 @@ type Path struct {
 	// ParallelSafe / ParallelWorkers describe parallel eligibility. Workers > 0
 	// only for partial paths (design ch. 08 §2).
 	ParallelSafe bool
+	// hasTarget: the cost has that of the scan/join target.
+	hasTarget bool
 
 	// ParallelAware is PG's `path->parallel_aware` ("engage parallel-aware
 	// logic?", pathnodes.h) — C-19f. It says this node's OPERATOR behaves
@@ -564,6 +566,11 @@ type Path struct {
 	// `baseRelLayout` re-bases it by name (M0134-0187).
 	IndexOnly        bool
 	IndexOnlyCovered []catalog.Column
+	// IndexOnlyImplied: conditions that the index predicate implies and that read
+	// columns the scan does not have.
+	IndexOnlyImplied map[Expr]bool
+	// IndexOnlyUnread says that nothing reads the column of IndexOnlyCovered.
+	IndexOnlyUnread bool
 
 	// MemoizeInfo is the `MemoizePath`-only payload (M0127-P5.4b-ii-b-2): the
 	// entry-count estimate `cost_memoize_rescan` computed on the way to the
@@ -667,6 +674,8 @@ type RelOptInfo struct {
 	// targetApplied: the paths compute the scan/join target.
 	targetApplied bool
 	ecWant ecOrientation
+	// constJoins are the join clauses that constants replaced, likewise.
+	constJoins []constJoin
 	Relids RelSet
 	Rows   float64
 	Width  int

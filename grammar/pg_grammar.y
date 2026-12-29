@@ -70,7 +70,7 @@
 %type <str>	opt_existing_window_name
 %type <exprs>	opt_partition_clause
 %type <sortbys>	opt_window_sort
-%type <node>	opt_all_distinct
+%type <node>	select_head
 %type <targets>	opt_target_list target_list
 %type <rt>	target_el
 %type <fexprs>	from_list opt_from_clause
@@ -124,8 +124,8 @@
 %type <strs>	enum_val_list column_type_ref
 %type <tflds>	type_field_list
 %type <tfld>	type_field
-%type <str>	opt_field_collate range_opt_value typmod_list type_zone words_type_name opt_typmod_p
-%type <node>	range_opt seq_opt domain_constraint
+%type <str>	range_opt_value typmod_list type_zone words_type_name opt_typmod_p
+%type <node>	range_opt seq_opt domain_constraint domain_constraint_elem
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
 %type <mwc>	merge_when_clause merge_match
@@ -167,18 +167,18 @@
 %type <node>	func_arg_expr func_arg_list opt_func_arg_list
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list
-%type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
+%type <str>	sort_using_op func_name_keyword opt_part_opclass
 %type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail paren_limit opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
 %type <exprs>	opt_execute_params
 
-%type <strs>	constr_name_list pub_name_list
+%type <strs>	pub_name_list
 %type <b>	constraints_set_mode opt_no_inherit opt_ctas_with_data
 %type <node>	trunc_name_list trunc_name
 %type <exprs>	opt_func_call_args
 %type <node>	opt_call_args call_arg_list call_arg
 %type <rvar>	relation_expr_opt_alias
-%type <qn>	qualified_name
+%type <qn>	qualified_name collation_name opt_index_collate opt_field_collate
 %type <expr>	a_expr c_expr where_clause having_clause b_expr name_or_call field_select_expr
 %type <expr>	func_expr_common_subexpr
 %type <str>	sql_value_func_name unicode_normal_form
@@ -191,7 +191,6 @@
 %type <b>	opt_ONLY_kw opt_or_replace opt_with_data
 %type <node>	opt_COLUMN
 %type <node>	index_col_list index_col opt_index_nulls
-%type <str>	opt_index_collate
 %type <node>	opt_index_opclass
 %type <ival>	opclass_opt_list opclass_opt
 %type <b>	opt_index_dir
@@ -213,7 +212,7 @@
 %type <expr>	values_item
 %type <ival>	like_op
 %type <str>	attr_name
-%type <str>	collation_name set_guc_name set_value_list set_value_atom
+%type <str>	set_guc_name set_value_list set_value_atom
 %type <b>	opt_transaction opt_savepoint_kw
 %type <stmt>	set_transaction_stmt
 %type <stmt>	refresh_matview_stmt drop_matview_stmt
@@ -996,7 +995,7 @@ select_pos:
 /* with later P1 sub-phases (TODO P1.3); their absence here is what keeps */
 /* unrouted inputs failing cleanly toward the legacy parser. */
 simple_select:
-		SELECT select_pos opt_all_distinct opt_target_list into_clause opt_from_clause where_clause group_clause having_clause opt_window_clause
+		SELECT select_pos select_head into_clause opt_from_clause where_clause group_clause having_clause opt_window_clause
 			{
 				/* The SELECT keyword's own offset. select.go stamps a
 				   SelectStmt everywhere it parses one as a NESTED query —
@@ -1006,34 +1005,33 @@ simple_select:
 				   stmt_list does that zeroing (topLevelSelect), because a
 				   grammar has one rule for all of them. */
 				s := NewSelectStmt($<p>1)
-				if di, ok := $3.(*distinctInfo); ok && di != nil {
-					s.Distinct = di.distinct
-					s.DistinctOn = di.on
-				}
-				s.Targets = $4
+				head := $3.(*selectHead)
+				s.Distinct = head.distinct
+				s.DistinctOn = head.on
+				s.Targets = head.targets
 				// Flatten each comma-item into legacy's dual representation:
 				// s.From carries Base plus every JoinExpr.Right; s.FromExprs
 				// preserves the JOIN chains (planner reads structure here).
-				for _, fe := range val($6) {
+				for _, fe := range val($5) {
 					s.FromExprs = append(s.FromExprs, fe)
 					s.From = append(s.From, fe.Base)
 					for _, jn := range fe.Joins {
 						s.From = append(s.From, jn.Right)
 					}
 				}
-				s.Where = $7
-				if gc, ok := $8.(*groupClause); ok && gc != nil {
+				s.Where = $6
+				if gc, ok := $7.(*groupClause); ok && gc != nil {
 					s.GroupBy = gc.list
 					s.GroupingSets = gc.sets
 				}
-				s.Having = $9
-				if len(val($10)) > 0 {
-					s.WindowClause = val($10)
+				s.Having = $8
+				if len(val($9)) > 0 {
+					s.WindowClause = val($9)
 				}
 				// SELECT ... INTO is CREATE TABLE ... AS in disguise; the
 				// wrap happens at the SelectStmt rule, once ORDER BY / LIMIT
 				// have been attached, so only the target is recorded here.
-				if tgt, ok := $5.(*intoTarget); ok && tgt != nil {
+				if tgt, ok := $4.(*intoTarget); ok && tgt != nil {
 					l := yylex.(*lexerState)
 					if l.intoFor == nil {
 						l.intoFor = map[*SelectStmt]*intoTarget{}
@@ -1495,30 +1493,25 @@ select_fetch_first_value:
 				$$ = NewNumericConst($<p>1, "-"+$2)
 			}
 
-/* opt_all_clause/distinct_clause collapsed into one carrier — upstream */
-/* splits them (gram.y :13221 distinct_clause) because they sit in different */
-/* positions of the two simple_select alternatives; our merged alternative */
-/* needs one slot. Documented deviation, 02 §3 note. */
-opt_all_distinct:
-		/* empty */
+/* The start of gram.y's two alternatives of simple_select, "opt_all_clause */
+/* opt_target_list" and "distinct_clause target_list": DISTINCT needs a target. */
+select_head:
+		opt_target_list
 			{
-				$$ = nil
+				$$ = &selectHead{targets: $1}
 			}
-	| ALL
+	| ALL opt_target_list
 			{
-				$$ = nil
+				$$ = &selectHead{targets: $2}
 			}
-	| DISTINCT
+	| DISTINCT target_list
 			{
-				$$ = &distinctInfo{distinct: true}
+				$$ = &selectHead{distinct: true, targets: $2}
 			}
-	| DISTINCT ON '(' expr_list ')'
+	| DISTINCT ON '(' expr_list ')' target_list
 			{
-				// distinct_clause ON form, gram.y :13213. LEGACY QUIRK:
-				// parseSelect leaves Distinct=false when DistinctOn is set
-				// (dump-verified) even though the ast.go comment claims
-				// otherwise — mirror legacy until cutover.
-				$$ = &distinctInfo{on: $4}
+				// Distinct stays false: what reads it means DISTINCT without ON.
+				$$ = &selectHead{on: $4, targets: $6}
 			}
 
 /* opt_target_list / target_list — gram.y :13505ish / :17246. */
@@ -2554,39 +2547,13 @@ a_expr:
 				}
 				$$ = NewExistsExpr($<p>1, false, sub)
 			}
-	| CASE cse_wl END_P
-			{
-				wl := $2.(*whenList)
-				$$ = NewCaseExpr($<p>1, nil, wl.items, nil)
-			}
-	| CASE cse_wl ELSE a_expr END_P
-			{
-				wl := $2.(*whenList)
-				$$ = NewCaseExpr($<p>1, nil, wl.items, $4)
-			}
-	/* SIMPLE form: CASE operand WHEN value THEN ... (gram.y case_expr's
-	   case_arg). NewCaseExpr has always taken an operand — only the grammar
-	   was missing, so `CASE x WHEN 1 THEN 2 END` was a syntax error on the
-	   routed SELECT path in every shape. WHEN is a reserved keyword and cannot
-	   start an a_expr, so the operand is LALR(1)-unambiguous against the
-	   searched form above. */
-	| CASE a_expr cse_wl END_P
-			{
-				wl := $3.(*whenList)
-				$$ = NewCaseExpr($<p>1, $2, wl.items, nil)
-			}
-	| CASE a_expr cse_wl ELSE a_expr END_P
-			{
-				wl := $3.(*whenList)
-				$$ = NewCaseExpr($<p>1, $2, wl.items, $5)
-			}
 
 	/* Generic operator terminal — gram.y `a_expr Op a_expr` (%left Op).
 	   Covers || << >> ~* !~ <@ @> && -> ->> #> #>> and any future
 	   multi-character spelling routed here by the adapter. */
 	| a_expr COLLATE collation_name
 			{
-				$$ = NewCollateExpr($<p>2, $1, $3)
+				$$ = NewCollateExpr($<p>2, $1, objectNameFromQn($3))
 			}
 	/* AT TIME ZONE / AT LOCAL — gram.y :15540ff. Both are rewritten into a
 	   timezone() call with the ZONE argument FIRST (gram.y builds
@@ -2749,19 +2716,19 @@ a_expr:
 	   via buildSimilarTo (legacy buildSimilarTo parity). */
 	| a_expr SIMILAR TO a_expr %prec SIMILAR
 			{
-				$$ = buildSimilarTo(yylex, $1, $4, nil, $<p>2, false)
+				$$ = similarTo($1, $4, nil, $<p>2, false)
 			}
 	| a_expr SIMILAR TO a_expr ESCAPE a_expr %prec SIMILAR
 			{
-				$$ = buildSimilarTo(yylex, $1, $4, $6, $<p>2, false)
+				$$ = similarTo($1, $4, $6, $<p>2, false)
 			}
 	| a_expr NOT_LA SIMILAR TO a_expr %prec NOT_LA
 			{
-				$$ = buildSimilarTo(yylex, $1, $5, nil, $<p>2, true)
+				$$ = similarTo($1, $5, nil, $<p>2, true)
 			}
 	| a_expr NOT_LA SIMILAR TO a_expr ESCAPE a_expr %prec NOT_LA
 			{
-				$$ = buildSimilarTo(yylex, $1, $5, $7, $<p>2, true)
+				$$ = similarTo($1, $5, $7, $<p>2, true)
 			}
 
 	/* [NOT] LIKE / ILIKE [+ ESCAPE] — gram.y :15080ff. ESCAPE wraps the
@@ -2827,29 +2794,29 @@ a_expr:
 
 	/* [NOT] BETWEEN [SYMMETRIC] — gram.y :15190ff with b_expr operands;
 	   desugars via buildBetween (legacy parseBetweenTail parity). */
-	| a_expr BETWEEN b_expr AND b_expr %prec BETWEEN
+	| a_expr BETWEEN b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $3, $5, false, false)
 			}
-	| a_expr BETWEEN SYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr BETWEEN SYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $4, $6, false, true)
 			}
 	/* ASYMMETRIC is the explicit spelling of the DEFAULT, so it desugars like
 	   the bare form, not like SYMMETRIC. */
-	| a_expr BETWEEN ASYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr BETWEEN ASYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $4, $6, false, false)
 			}
-	| a_expr NOT_LA BETWEEN ASYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr NOT_LA BETWEEN ASYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $5, $7, true, false)
 			}
-	| a_expr NOT_LA BETWEEN b_expr AND b_expr %prec BETWEEN
+	| a_expr NOT_LA BETWEEN b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $4, $6, true, false)
 			}
-	| a_expr NOT_LA BETWEEN SYMMETRIC b_expr AND b_expr %prec BETWEEN
+	| a_expr NOT_LA BETWEEN SYMMETRIC b_expr AND a_expr %prec BETWEEN
 			{
 				$$ = buildBetween($<p>2, $1, $5, $7, true, true)
 			}
@@ -2868,6 +2835,10 @@ field_select_expr:
 	| PARAM '.' attr_name
 			{
 				$$ = NewFieldSelect($<p>1, NewParamRef($<p>1, $1), $3)
+			}
+	| select_with_parens '.' attr_name
+			{
+				$$ = NewFieldSelect($<p>1, NewSubqueryExpr($<p>1, $1.(*SelectStmt)), $3)
 			}
 	| field_select_expr '.' attr_name
 			{
@@ -2910,6 +2881,10 @@ c_expr:
 			{
 				$$ = NewIndirectionStar($<p>1, NewParamRef($<p>1, $1))
 			}
+	| select_with_parens '.' '*'
+			{
+				$$ = NewIndirectionStar($<p>1, NewSubqueryExpr($<p>1, $1.(*SelectStmt)))
+			}
 	/* `(expr).field[.field…]` — composite field selection (field_select_expr). */
 	| field_select_expr
 			{
@@ -2938,6 +2913,32 @@ c_expr:
 					schema = parts[len(parts)-2]
 				}
 				$$ = NewStarExpr($1.pos, schema, table)
+			}
+	| CASE cse_wl END_P
+			{
+				wl := $2.(*whenList)
+				$$ = NewCaseExpr($<p>1, nil, wl.items, nil)
+			}
+	| CASE cse_wl ELSE a_expr END_P
+			{
+				wl := $2.(*whenList)
+				$$ = NewCaseExpr($<p>1, nil, wl.items, $4)
+			}
+	/* SIMPLE form: CASE operand WHEN value THEN ... (gram.y case_expr's
+	   case_arg). NewCaseExpr has always taken an operand — only the grammar
+	   was missing, so `CASE x WHEN 1 THEN 2 END` was a syntax error on the
+	   routed SELECT path in every shape. WHEN is a reserved keyword and cannot
+	   start an a_expr, so the operand is LALR(1)-unambiguous against the
+	   searched form above. */
+	| CASE a_expr cse_wl END_P
+			{
+				wl := $3.(*whenList)
+				$$ = NewCaseExpr($<p>1, $2, wl.items, nil)
+			}
+	| CASE a_expr cse_wl ELSE a_expr END_P
+			{
+				wl := $3.(*whenList)
+				$$ = NewCaseExpr($<p>1, $2, wl.items, $5)
 			}
 	/* B'...' / X'...' — the adapter delivers both as BCONST with legacy's
 	   marker byte in the value; bitStringConst reproduces decodeBitStringLit
@@ -3147,17 +3148,12 @@ c_expr:
    $3 straight through preserves the nil, which name_or_call deliberately
    does NOT do; matching legacy is what matters here. */
 func_expr_common_subexpr:
-	/* `SUBSTRING(str FROM pattern FOR escape)` is the SQL:1999 spelling of the
-	   SIMILAR form, and PG tells it apart from `FROM start FOR count` by
-	   overload resolution at plan time. goopg has no such machinery, so legacy
-	   constant-folds it when BOTH operands are string-or-NULL literals; the
-	   fold has to happen here for the same reason. */
 		SUBSTRING '(' substr_list ')'
-			{ $$ = substringCall(yylex, $<p>1, $3) }
+			{ $$ = specialFormCall($<p>1, "substring", $3) }
 	| SUBSTRING '(' expr_list ')'
-			{ $$ = plainCall(substringCall(yylex, $<p>1, $3)) }
+			{ $$ = plainCall(specialFormCall($<p>1, "substring", $3)) }
 	| SUBSTRING '(' a_expr SIMILAR a_expr ESCAPE a_expr ')'
-			{ $$ = substringSimilar(yylex, $<p>1, $3, $5, $7) }
+			{ $$ = specialFormCall($<p>1, "substring", []Expr{$3, $5, $7}) }
 	| OVERLAY '(' overlay_list ')'
 			{ $$ = specialFormCall($<p>1, "overlay", $3) }
 	| OVERLAY '(' expr_list ')'
@@ -3330,11 +3326,43 @@ b_expr:
 			{
 				$$ = NewUnaryOp($<p>1, OpUnaryPos, $2)
 			}
+	| b_expr '[' a_expr ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2)
+			}
+	| b_expr '[' a_expr ']' '.' attr_name
+			{
+				$$ = NewFieldSelect($1.Pos(), subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2), $6)
+			}
+	| b_expr '[' a_expr ':' a_expr ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, $5), $<p>2)
+			}
+	| b_expr '[' ':' a_expr ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, $4), $<p>2)
+			}
+	| b_expr '[' a_expr ':' ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, nil), $<p>2)
+			}
+	| b_expr '[' ':' ']'
+			{
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, nil), $<p>2)
+			}
 	/* gram.y b_expr also has TYPECAST; POSITION's operands are b_expr, and
 	   strings.sql writes POSITION('x'::bytea IN ''::bytea). */
 	| b_expr TYPECAST cast_typename
 			{
 				$$ = castTo(yylex, $1, *$3, nil, $<p>3, $<p>2)
+			}
+	| b_expr TYPECAST cast_typename '(' ICONST ')' opt_array_tail
+			{
+				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
+			}
+	| b_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail
+			{
+				$$ = castTo(yylex, $1, $3.withArrays($9), []int64{int64($5), $7}, $<p>3, $<p>2)
 			}
 	| b_expr '^' b_expr
 			{
@@ -3674,6 +3702,41 @@ name_or_call:
 				fc.Filter = $6.(Expr)
 				$$ = fc
 			}
+	/* The analysis refuses OVER with WITHIN GROUP. */
+	| qualified_name '(' opt_call_args ')' within_group_clause OVER ColId
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause OVER '(' opt_window_spec ')'
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Over = windowAt($8, $<p>6)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause filter_clause OVER ColId
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Filter = $6.(Expr)
+				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $8)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause filter_clause OVER '(' opt_window_spec ')'
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Filter = $6.(Expr)
+				fc.Over = windowAt($9, $<p>7)
+				$$ = fc
+			}
 	/* args-ORDER-BY × within_group_clause: gram.y's func_expr action raises
 	   "cannot use multiple ORDER BY clauses with WITHIN GROUP" (42601, at
 	   parser_errposition(@2) = the WITHIN token) when agg_order was already
@@ -3812,11 +3875,10 @@ any_or_some:
    grammar calls as_col_label. Using ColId for it rejected `COLLATE
    pg_catalog.default`, the spelling psql appends to every pattern-matching
    \d query (processSQLNamePattern, fe_utils/string_utils.c:1121) and the one
-   `default` is RESERVED in, so it is unreachable through ColId. The qualifier
-   is still discarded: goopg resolves collations by bare name. */
+   `default` is RESERVED in, so it is unreachable through ColId. */
 collation_name:
-		ColId                    { $$ = $1 }
-	| ColId '.' as_col_label     { $$ = $3 }
+		ColId                    { $$ = qname{parts: []string{$1}, pos: $<p>1} }
+	| ColId '.' as_col_label     { $$ = qname{parts: []string{$1, $3}, pos: $<p>1} }
 
 as_col_label:
 		ColLabel          { $$ = $1 }
@@ -3927,7 +3989,7 @@ opt_array_tail:
 	| ARRAY '[' ICONST ']'     { $$ = 1 }
 
 opt_array_bounds:
-		/* empty */          { $$ = 0 }
+		/* empty */ %prec UMINUS { $$ = 0 } /* '[' is of the type */
 	| '[' ']' opt_array_bounds { $$ = $3 + 1 }
 	| '[' ICONST ']' opt_array_bounds { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
 
@@ -4071,10 +4133,10 @@ opt_on_conflict:
 
 opt_arbiter:
 		/* empty */               { $$ = nil }
-	| '(' arbiter_elem_list ')'           { $$ = arbiterAt(arbiterFromExprs($2), $<p>2) } /* items may be expressions, not just names */
+	| '(' arbiter_elem_list ')'           { $$ = arbiterAt(arbiterFromExprs($2), $<p>1) } /* items may be expressions, not just names */
 	| '(' arbiter_elem_list ')' WHERE a_expr
 			{
-				t := arbiterAt(arbiterFromExprs($2), $<p>2)
+				t := arbiterAt(arbiterFromExprs($2), $<p>1)
 				t.Where = $5
 				$$ = t
 			}
@@ -4350,6 +4412,7 @@ col_constraint:
 	| CONSTRAINT ColId col_constraint
 			{
 				c := $3.(*colConstraint)
+				refuseNamed(yylex, c, $<p>3)
 				c.name = $2
 				$$ = c
 			}
@@ -4357,7 +4420,7 @@ col_constraint:
 	   (gram.y puts COLLATE in ColQualList; COMPRESSION sits just before it).
 	   ColId, not a_expr, so `DEFAULT x COLLATE "C"` keeps binding the COLLATE
 	   into the DEFAULT expression exactly as it did before. */
-	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", text: $2} }
+	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", collation: objectNameFromQn($2), pos: $<p>1} }
 	| COMPRESSION ColId   { $$ = &colConstraint{kind: "compression", text: $2} }
 	/* gram.y columnDef has create_generic_options between the storage clauses
 	   and ColQualList; col_constraints' action keeps that order. */

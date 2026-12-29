@@ -18,10 +18,20 @@ type paramNames interface {
 	fields(x *parser.StarExpr) []parser.ResTarget
 }
 
+// nameConflict says what a name is that a parameter and a column have.
+type nameConflict int
+
+const (
+	columnWins    nameConflict = iota
+	parameterWins              // plpgsql_pre_column_ref
+	noneWins                   // an error
+)
+
 // nameBinder is told by the analyzer which references are columns.
 type nameBinder struct {
 	paramNames
-	columns map[sqlFuncRef]bool
+	columns map[sqlFuncRef]bool // true: several columns, which is an error without a parameter
+	order   []*parser.ColumnRef // the columns as they were analyzed
 }
 
 // sqlFuncRef is a reference in the text; the analyzer may see a copy of a node.
@@ -31,9 +41,19 @@ type sqlFuncRef struct {
 }
 
 func (p *nameBinder) Column(x *parser.ColumnRef) {
-	if p.param(x) != nil {
-		p.columns[sqlFuncRef{x.Pos(), x.Column}] = true
+	p.add(x, false)
+}
+
+func (p *nameBinder) Ambiguous(x *parser.ColumnRef) {
+	p.add(x, true)
+}
+
+func (p *nameBinder) add(x *parser.ColumnRef, several bool) {
+	ref := sqlFuncRef{x.Pos(), x.Column}
+	if _, known := p.columns[ref]; !known {
+		p.order = append(p.order, x)
 	}
+	p.columns[ref] = p.columns[ref] || several
 }
 
 func (p *nameBinder) Param(x *parser.ColumnRef) bool { return p.param(x) != nil }
@@ -98,13 +118,14 @@ func bindSQLFuncParams(child *Context, stmt parser.Stmt, function string, names 
 	if len(names) == 0 {
 		return stmt
 	}
-	out, _ := bindParamNames(ctxPlanCatalog(child), stmt, &sqlFuncParams{function: function, names: names})
+	out, _, _ := bindParamNames(ctxPlanCatalog(child), stmt, &sqlFuncParams{function: function, names: names}, columnWins)
 	return out
 }
 
 // bindParamNames puts what names say in place of the references in stmt that are no
-// columns. both is the first reference that is a column too. stmt is not changed.
-func bindParamNames(cat catalog.Catalog, stmt parser.Stmt, names paramNames) (_ parser.Stmt, both *parser.ColumnRef) {
+// columns. both is the first reference that is a column too, and several says that it is
+// more than one. stmt is not changed.
+func bindParamNames(cat catalog.Catalog, stmt parser.Stmt, names paramNames, wins nameConflict) (_ parser.Stmt, both *parser.ColumnRef, several bool) {
 	used, stars := false, false
 	look := func(e parser.Expr) (parser.Expr, bool) {
 		switch x := e.(type) {
@@ -119,10 +140,10 @@ func bindParamNames(cat catalog.Catalog, stmt parser.Stmt, names paramNames) (_ 
 	}
 	rewriteExprValue(reflect.ValueOf(stmt), look, 0)
 	if !used {
-		return stmt, nil
+		return stmt, nil, false
 	}
 	p := &nameBinder{paramNames: names, columns: map[sqlFuncRef]bool{}}
-	scan := stmtNames{relations: map[string]bool{}, outputs: map[*parser.ColumnRef]bool{}, positions: map[*parser.ColumnRef]bool{}}
+	scan := stmtNames{relations: map[string]bool{}, outputs: map[*parser.ColumnRef]bool{}, positions: map[string]bool{}, items: map[*parser.ColumnRef]bool{}, groups: map[*parser.ColumnRef]bool{}}
 	scan.walk(reflect.ValueOf(stmt), 0)
 	if stars {
 		if v, expanded := expandFields(reflect.ValueOf(stmt), func(x *parser.StarExpr) []parser.ResTarget {
@@ -132,36 +153,55 @@ func bindParamNames(cat catalog.Catalog, stmt parser.Stmt, names paramNames) (_ 
 			return names.fields(x)
 		}, 0); expanded {
 			stmt = v.Interface().(parser.Stmt)
-			scan.targets, scan.outputs = nil, map[*parser.ColumnRef]bool{}
+			scan.targets, scan.outputs, scan.groups = nil, map[*parser.ColumnRef]bool{}, map[*parser.ColumnRef]bool{}
 			scan.walk(v, 0)
 		}
 	}
-	if len(scan.relations) > 0 {
+	if len(scan.relations) > 0 && wins != parameterWins {
 		// An error of the statement comes again when it is planned.
-		_ = analyzer.Analyze(stmt, withColumnParams(cat, p))
+		analyzer.AnalyzeNames(stmt, withColumnParams(cat, p))
+	}
+	if r, ok := names.(interface{ forget() }); ok {
+		r.forget()
+	}
+	outputs := map[sqlFuncRef]bool{}
+	for x := range scan.outputs {
+		outputs[sqlFuncRef{x.Pos(), x.Column}] = true
+	}
+	if wins == noneWins {
+		for _, x := range p.order {
+			ref := sqlFuncRef{x.Pos(), x.Column}
+			if !outputs[ref] && names.param(x) != nil {
+				return stmt, x, p.columns[ref]
+			}
+		}
 	}
 	param := func(x *parser.ColumnRef) parser.Expr {
-		if scan.outputs[x] || x.Table != "" && scan.relations[x.Table] {
+		_, column := p.columns[sqlFuncRef{x.Pos(), x.Column}]
+		if scan.outputs[x] || column || wins != parameterWins && (scan.groups[x] || x.Table != "" && scan.relations[x.Table]) {
 			return nil
 		}
 		to := names.param(x)
-		if to != nil && p.columns[sqlFuncRef{x.Pos(), x.Column}] {
-			if both == nil {
-				both = x
+		if scan.positions[x.Column] { // a constant is the number of a column, or refused
+			switch to.(type) {
+			case *parser.IntegerConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "int4"}, nil)
+			case *parser.BooleanConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "bool"}, nil)
+			case *parser.NumericConst:
+				return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "numeric"}, nil)
+			case *parser.StringConst, *parser.NullConst:
+				if scan.items[x] { // elsewhere its type can come from the context
+					return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "text"}, nil)
+				}
 			}
-			return nil
-		}
-		if _, number := to.(*parser.IntegerConst); number && scan.positions[x] {
-			return parser.NewCastExpr(x.Pos(), to, parser.ObjectName{Name: "int4"}, nil) // else the number of a column
 		}
 		return to
 	}
 	// The name in the text still names the output column (FigureColname).
-	aliases := map[int]string{}
+	titles := make([]string, len(scan.targets))
 	for i, t := range scan.targets {
-		if x, ok := t.Expr.(*parser.ColumnRef); ok && t.Alias == "" && param(x) != nil {
-			aliases[i] = x.Column
-		}
+		titles[i] = parser.OutputName(*t)
 	}
 	out, changed := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
 		switch x := e.(type) {
@@ -178,16 +218,16 @@ func bindParamNames(cat catalog.Catalog, stmt parser.Stmt, names paramNames) (_ 
 		return nil, false
 	}, 0)
 	if !changed {
-		return stmt, both
+		return stmt, both, several
 	}
-	if len(aliases) > 0 {
-		scan.targets = nil
-		scan.walk(out, 0)
-		for i, name := range aliases {
-			scan.targets[i].Alias = name
+	scan.targets = nil
+	scan.walk(out, 0)
+	for i, t := range scan.targets {
+		if _, star := t.Expr.(*parser.StarExpr); !star && i < len(titles) && parser.OutputName(*t) != titles[i] {
+			t.Alias = titles[i]
 		}
 	}
-	return out.Interface().(parser.Stmt), both
+	return out.Interface().(parser.Stmt), both, several
 }
 
 var (
@@ -219,8 +259,13 @@ func expandFields(v reflect.Value, fields func(*parser.StarExpr) []parser.ResTar
 		return inner, true
 	case reflect.Struct:
 		out, changed := v, false
+		whole := false // f(x.*) is f(x), ROW(x.*) has the fields
+		if v.Type() == funcCallType {
+			name := v.FieldByName("Name").Interface().(parser.ObjectName)
+			whole = name.Schema != "" || name.Name != "row"
+		}
 		for i := range v.NumField() {
-			if !v.Type().Field(i).IsExported() || v.Type() == funcCallType && v.Type().Field(i).Type == exprListType {
+			if !v.Type().Field(i).IsExported() || whole && v.Type().Field(i).Type == exprListType {
 				continue
 			}
 			if f, ok := expandFields(v.Field(i), fields, depth+1); ok {
@@ -285,7 +330,9 @@ type stmtNames struct {
 	targets   []*parser.ResTarget
 	relations map[string]bool
 	outputs   map[*parser.ColumnRef]bool
-	positions map[*parser.ColumnRef]bool // items that would name a column if they were a number
+	groups    map[*parser.ColumnRef]bool // GROUP BY takes a column before the name of an output column
+	items     map[*parser.ColumnRef]bool // would name a column if they were a number
+	positions map[string]bool            // the names in items, which are the same constant everywhere
 }
 
 func (n *stmtNames) walk(v reflect.Value, depth int) {
@@ -328,23 +375,22 @@ func (n *stmtNames) walk(v reflect.Value, depth int) {
 func (n *stmtNames) outputNames(s *parser.SelectStmt) {
 	names := map[string]bool{}
 	for _, t := range s.Targets {
-		if t.Alias != "" {
-			names[t.Alias] = true
-		} else if c, ok := t.Expr.(*parser.ColumnRef); ok {
-			names[c.Column] = true
-		}
+		names[parser.OutputName(t)] = true
 	}
-	item := func(e parser.Expr) {
+	item := func(e parser.Expr, outputs map[*parser.ColumnRef]bool) {
 		if c, ok := e.(*parser.ColumnRef); ok {
-			if n.positions[c] = true; c.Table == "" && names[c.Column] {
-				n.outputs[c] = true
+			if n.items[c], n.positions[c.Column] = true, true; c.Table == "" && names[c.Column] {
+				outputs[c] = true
 			}
 		}
 	}
 	for _, o := range s.OrderBy {
-		item(o.Expr)
+		item(o.Expr, n.outputs)
 	}
 	for _, g := range s.GroupBy {
-		item(g)
+		item(g, n.groups)
+	}
+	for _, d := range s.DistinctOn {
+		item(d, n.outputs)
 	}
 }

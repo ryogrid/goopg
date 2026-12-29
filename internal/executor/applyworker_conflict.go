@@ -84,7 +84,7 @@ func applyFindConflicts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Tabl
 		if !complete {
 			continue
 		}
-		found, err := applyFindTupleOpts(ctx, rel, tbl, cols, key, idx, skip, false)
+		found, err := applyFindTupleOpts(ctx, rel, tbl, cols, key, idx, skip, false, ctx.tupleVisible)
 		if err != nil {
 			return nil, err
 		}

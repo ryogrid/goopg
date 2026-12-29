@@ -60,13 +60,14 @@ func (t *RoutineTypes) Apply(r *catalog.Routine) *catalog.Routine {
 	}
 	cp := *r
 	cp.ArgTypes, cp.ReturnType = t.Args, t.Return
+	cp.PolymorphicResult = r.PolymorphicResult || parsefunc.IsPolymorphic(builtinTypes().TypeOID(r.ReturnType))
 	return &cp
 }
 
 // unlistedFuncNames are the calls that goopg's parser makes of syntax, and the
 // functions of extensions, that the executor knows by name.
 var unlistedFuncNames = map[string]bool{
-	"array_assign_slice": true, "array_assign_subscript": true, "field_store": true, "array_construct": true, "array_slice": true, "array_subscript": true, "jsonb_assign_subscript": true, HstoreFetchFunc: true, HstoreAssignFunc: true,
+	"array_assign_slice": true, "array_assign_subscript": true, "field_store": true, "array_construct": true, "array_slice": true, "array_subscript": true, "jsonb_assign_subscript": true, HstoreFetchFunc: true, HstoreAssignFunc: true, JSONBFetchFunc: true,
 	"coalesce": true, "greatest": true, "least": true, "nullif": true, "row": true, "grouping": true, "merge_action": true,
 	"current_catalog": true, "current_date": true, "current_role": true, "current_time": true, "current_timestamp": true,
 	"localtime": true, "localtimestamp": true, "user": true,
@@ -160,8 +161,8 @@ func bindRoutineCall(cat catalog.Catalog, rc routineCall, resolve func(parser.Ex
 }
 
 // resolveRoutineCall resolves a call that bindRoutineCall binds. ok is false
-// for the calls that the executor dispatches by name.
-func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) (e Expr, ok bool, err error) {
+// for the calls that the executor dispatches by name. The arguments are over ctx.
+func resolveRoutineCall(cat catalog.Catalog, ctx *resolveContext, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) (e Expr, ok bool, err error) {
 	if x.Operator != nil {
 		return nil, false, nil
 	}
@@ -183,6 +184,9 @@ func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(pa
 	}
 	if bc.cast != "" {
 		return &CastExpr{pos: x.Pos(), Operand: bc.args[0], TargetType: bc.cast, SourceType: exprType(bc.args[0]).Name, Explicit: true}, true, nil
+	}
+	if err := bc.collate(ctx, x.Args); err != nil {
+		return nil, false, err
 	}
 	noteRoutine(cat, bc.routine)
 	e, err = inlineResolved(cat, bc.call(x.Pos(), x.Name.String()))
@@ -206,13 +210,13 @@ func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
 
 func (bc *boundCall) call(pos int, name string) *FuncCall {
 	return &FuncCall{pos: pos, Name: name, Args: bc.args, Variadic: bc.variadic, ReturnType: typeNameWithArray(bc.routine.ReturnType),
-		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Cost: routineProCost(bc.routine)}
+		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Record: outRecordOf(bc.types.Apply(bc.routine)), Cost: routineProCost(bc.routine), Volatile: scalarVolatility(bc.routine), Collation: bc.routine.InputCollation}
 }
 
 // ResolveRoutineCall is resolveRoutineCall for the expressions of PL/pgSQL,
 // which are not planned.
 func ResolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) (Expr, bool, error) {
-	return resolveRoutineCall(cat, x, resolve)
+	return resolveRoutineCall(cat, &resolveContext{cat: cat}, x, resolve)
 }
 
 // BindFuncCall binds a call in an expression that was resolved without a
@@ -230,6 +234,7 @@ func BindFuncCall(cat catalog.Catalog, x *FuncCall) (*FuncCall, error) {
 	if err != nil || bc == nil || bc.routine == nil {
 		return nil, err
 	}
+	bc.routine = bc.routine.WithInputCollation(x.Collation)
 	return bc.call(x.Pos(), x.Name), nil
 }
 
@@ -246,7 +251,7 @@ func (x *FuncCall) Routine(cat catalog.Catalog) *catalog.Routine {
 	if r == nil {
 		return nil
 	}
-	return x.Types.Apply(r)
+	return x.Types.Apply(r).WithInputCollation(x.Collation)
 }
 
 // givenNames drops the entries of the positional arguments.
@@ -397,6 +402,25 @@ func concreteTypes(c *parsefunc.Catalog, r *catalog.Routine, actual, declared []
 	return out
 }
 
+// ActualTypes are the types of a routine that is not called by its name, but by an
+// operator, a cast or an aggregate, for arguments of the given types. nil means that
+// they are the declared ones.
+func ActualTypes(c *parsefunc.Catalog, oid uint32, actual []uint32) (out *RoutineTypes) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			out = nil
+		}
+	}()
+	p, r := c.Proc(oid), c.Routine(oid)
+	if p == nil || r == nil || len(p.ArgTypes) != len(actual) || !slices.ContainsFunc(p.ArgTypes, parsefunc.IsPolymorphic) {
+		return nil
+	}
+	return concreteTypes(c, r, actual, p.ArgTypes)
+}
+
 // parseDefaults returns the default expressions by parameter.
 func parseDefaults(fn *parsefunc.Function, call bool) (map[int]parser.Expr, error) {
 	if len(fn.Declared) == 0 || len(fn.DefaultSQL) == 0 {
@@ -431,6 +455,9 @@ func coerceArgument(cat catalog.Catalog, c *parsefunc.Catalog, e Expr, from, to 
 		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 	}
 	if c.IsRowType(from) && !c.IsRowType(to) || from != parsefunc.UnknownOID && c.IsBinaryCoercible(from, to) {
+		if name == "inet" {
+			return cidrAsInet(e), nil
+		}
 		return e, nil
 	}
 	if n, ok := e.(*NullConst); ok {
@@ -464,4 +491,15 @@ func checkPlainFunction(x *parser.FuncCall) error {
 		return nil
 	}
 	return &PlanError{Pos: x.Pos(), Code: "42809", Message: what + " specified, but " + name + " is not an aggregate function"}
+}
+
+// scalarVolatility is FuncCall.Volatile.
+func scalarVolatility(r *catalog.Routine) byte {
+	switch {
+	case r.ReturnsSet:
+		return 0
+	case r.Volatile == "":
+		return 'v'
+	}
+	return r.Volatile[0]
 }

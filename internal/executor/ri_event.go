@@ -196,7 +196,7 @@ func (ev *fkEvent) run(ctx *Context) error {
 			}
 		}
 		// SET CONSTRAINTS decides when the event fires, not when it is queued.
-		if fkCheckDeferred(ctx, c.fk) {
+		if fkCheckDeferred(ctx, c.table, c.fk) {
 			if sess, ok := ctx.Session.(*BasicSession); ok {
 				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: c.table.OID, FK: c.fk, row: ev, rel: ctx.Catalog.RelFileNode(ev.stored), vals: c.vals})
 				continue
@@ -236,7 +236,7 @@ func (ev *fkEvent) storedRow(ctx *Context) (alive bool, row Row, err error) {
 			if !moved {
 				return true, nil, nil
 			}
-			row, err := DecodeHeapTupleRow(ev.stored.Columns, tup, nil)
+			row, err := ctx.decodeHeapTuple(ev.stored.Columns, tup)
 			return true, row, err
 		}
 		if storage.IsMovedToAnotherPartition(h.CTID) || isChainTailCTID(h.CTID, ptr.Block, ptr.Offset) {
@@ -438,8 +438,12 @@ func (r *fkReference) act(ctx *Context) error {
 		if r.now != nil {
 			return r.setChildren(ctx)
 		}
-		op := &deleteOp{ctx: ctx, plan: &optimizer.Delete{Table: r.child}}
-		err := ctx.inErrContext(r.query("DELETE"), func() error {
+		capture, err := captureTransitions(ctx, r.child, "delete")
+		if err != nil {
+			return err
+		}
+		op := &deleteOp{ctx: ctx, plan: &optimizer.Delete{Table: r.child}, capture: capture}
+		err = ctx.inErrContext(r.query("DELETE"), func() error {
 			return r.changeChildren(ctx, "delete", nil, func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
 				return op.deleteRow(m, ptr, row, nil)
 			})
@@ -451,7 +455,7 @@ func (r *fkReference) act(ctx *Context) error {
 	case parser.FKActionRestrict:
 		return r.assertUnreferenced(ctx, false)
 	}
-	if fkCheckDeferred(ctx, r.fk) {
+	if fkCheckDeferred(ctx, r.child, r.fk) {
 		if sess, ok := ctx.Session.(*BasicSession); ok {
 			sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: r.child.OID, FK: r.fk, ref: r})
 			return nil
@@ -531,7 +535,11 @@ func (r *fkReference) setChildren(ctx *Context) error {
 			set[i] = e
 		}
 	}
-	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set, Uncertain: uncertain}, given: given}
+	capture, err := captureTransitions(ctx, r.child, "update")
+	if err != nil {
+		return err
+	}
+	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set, Uncertain: uncertain}, given: given, capture: capture}
 	op.prepare()
 	query := r.query("UPDATE")
 	query.set = cols
@@ -541,7 +549,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 	case parser.FKActionSetDefault:
 		query.value = "DEFAULT"
 	}
-	err := ctx.inErrContext(query, func() error {
+	err = ctx.inErrContext(query, func() error {
 		return r.changeChildren(ctx, "update", op.updateColumns(), func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
 			return op.updateRow(m, ptr, row, nil)
 		})
@@ -557,6 +565,11 @@ func (r *fkReference) setChildren(ctx *Context) error {
 
 // changeChildren calls change for the rows that refer to the old key.
 func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[string]bool, change func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error)) error {
+	if len(r.child.Rules) > 0 {
+		if err := optimizer.RefuseActionRules(r.child, ctxPlanCatalog(ctx), event); err != nil {
+			return planErrorAsExec(err)
+		}
+	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}

@@ -1,0 +1,319 @@
+create database plain template template0 lc_collate 'C' lc_ctype 'C';
+CREATE DATABASE
+\c plain
+You are now connected to database "plain" as user "postgres".
+select datcollate, datctype, datlocprovider from pg_database where datname = current_database();
+ datcollate | datctype | datlocprovider 
+------------+----------+----------------
+ C          | C        | c
+(1 row)
+
+create collation lc (provider = libc, locale = 'C.utf8'); create collation lic (provider = icu, locale = 'und'); create collation lcc (provider = libc, locale = 'C');
+CREATE COLLATION
+CREATE COLLATION
+CREATE COLLATION
+create function fu(text) returns text language sql as 'select upper($1)'; create function fi(text) returns text language sql immutable as 'select upper($1)'; create function fp(text) returns text language plpgsql as 'begin return upper($1); end';
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+create table t (d text, l text collate lc, i text collate lic, u text collate pg_c_utf8, c text collate "C"); insert into t values ('ä', 'ä', 'ä', 'ä', 'ä');
+CREATE TABLE
+INSERT 0 1
+select upper('ä'), upper('ä' collate lc), upper('ä' collate lic), upper('ä' collate pg_c_utf8), upper('ä' collate "C"), upper('ä' collate "default");
+ upper | upper | upper | upper | upper | upper 
+-------+-------+-------+-------+-------+-------
+ ä     | Ä     | Ä     | Ä     | ä     | ä
+(1 row)
+
+select upper(d), upper(l), upper(i), upper(u), upper(c) from t;
+ upper | upper | upper | upper | upper 
+-------+-------+-------+-------+-------
+ ä     | Ä     | Ä     | Ä     | ä
+(1 row)
+
+select fu(d), fu(l), fu(i), fu(u), fu(c) from t; select fi(d), fi(l), fi(i), fi(u), fi(c) from t; select fp(d), fp(l), fp(i), fp(u), fp(c) from t;
+ fu | fu | fu | fu | fu 
+----+----+----+----+----
+ ä  | Ä  | Ä  | Ä  | ä
+(1 row)
+
+ fi | fi | fi | fi | fi 
+----+----+----+----+----
+ ä  | Ä  | Ä  | Ä  | ä
+(1 row)
+
+ fp | fp | fp | fp | fp 
+----+----+----+----+----
+ ä  | Ä  | Ä  | Ä  | ä
+(1 row)
+
+select fu('ä'), fu('ä' collate lc), fu('ä' collate lic), fu('ä' collate pg_c_utf8), fu('ä' collate "C"); select fp('ä'), fp('ä' collate lc), fp('ä' collate lic), fp('ä' collate pg_c_utf8);
+ fu | fu | fu | fu | fu 
+----+----+----+----+----
+ ä  | Ä  | Ä  | Ä  | ä
+(1 row)
+
+ fp | fp | fp | fp 
+----+----+----+----
+ ä  | Ä  | Ä  | Ä
+(1 row)
+
+select upper(l || i) from t; select upper(l || d), upper(d || l), upper(u || d) from t; select fu(l || i) from t; select fu(d || u) from t;
+ERROR:  could not determine which collation to use for upper() function
+HINT:  Use the COLLATE clause to set the collation explicitly.
+ upper | upper | upper 
+-------+-------+-------
+ ÄÄ    | ÄÄ    | ÄÄ
+(1 row)
+
+ fu 
+----
+ ää
+(1 row)
+
+ fu 
+----
+ ÄÄ
+(1 row)
+
+select 'Ä' ~* 'ä', 'Ä' collate lc ~* 'ä', 'Ä' collate lic ~* 'ä', 'Ä' collate pg_c_utf8 ~* 'ä', 'Ä' collate "C" ~* 'ä'; select d ~ '\w', l ~ '\w', i ~ '\w', u ~ '\w', c ~ '\w' from t; select 'Ä' ilike 'ä', 'Ä' ilike 'ä' collate lc, 'Ä' ilike 'ä' collate pg_c_utf8;
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ f        | t        | t        | t        | f
+(1 row)
+
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ f        | t        | t        | t        | f
+(1 row)
+
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ f        | t        | t
+(1 row)
+
+select initcap('äb cd'), initcap('äb cd' collate lc), initcap('äb cd' collate pg_c_utf8); select lower(null), upper(null || 'ä'), lower(1::text);
+ initcap | initcap | initcap 
+---------+---------+---------
+ äB Cd   | Äb Cd   | Äb Cd
+(1 row)
+
+ lower | upper | lower 
+-------+-------+-------
+       |       | 1
+(1 row)
+
+select upper(x) from (select 'ä' as x) s; select upper(x) from (values ('ä' collate lc)) s(x); select upper(x) from (select l as x from t union all select u from t) s; select upper(x) from (select l as x from t union all select d from t) s;
+ upper 
+-------
+ ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ERROR:  could not determine which collation to use for upper() function
+HINT:  Use the COLLATE clause to set the collation explicitly.
+ upper 
+-------
+ Ä
+ Ä
+(2 rows)
+
+prepare q(text) as select upper($1), fu($1), $1 ~* 'Ä'; execute q('ä'); create domain dl as text collate lc; select upper('ä'::dl), fu('ä'::dl), fp('ä'::dl);
+PREPARE
+ upper | fu | ?column? 
+-------+----+----------
+ ä     | ä  | f
+(1 row)
+
+CREATE DOMAIN
+ upper | fu | fp 
+-------+----+----
+ Ä     | Ä  | Ä
+(1 row)
+
+create index on t (upper(l)); create index on t (upper(d)); set enable_seqscan = off; select count(*) from t where upper(l) = 'Ä'; select count(*) from t where upper(d) = 'Ä'; select count(*) from t where upper(d) = 'ä';
+CREATE INDEX
+CREATE INDEX
+SET
+ count 
+-------
+     1
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+create aggregate ag(text) (sfunc = textcat, stype = text, finalfunc = fu); select ag(d), ag(l), ag(u) from t; do $$ declare a text collate lc := 'ä'; b text := 'ä'; begin raise notice '% %', upper(a), upper(b); end $$;
+CREATE AGGREGATE
+ ag | ag | ag 
+----+----+----
+ ä  | Ä  | Ä
+(1 row)
+
+NOTICE:  Ä ä
+DO
+select upper(x) from (select l as x from t union select d from t) s; select upper(x) from (select c as x from t union select d from t) s;
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ ä
+(1 row)
+
+select upper(x) from (values ('ä' collate lc)) s(x); select upper(x) from (values ('ä' collate pg_c_utf8)) s(x); select upper(x) from (values ('ä'), ('ä' collate pg_c_utf8)) s(x); select upper(x) from (select 'ä' collate pg_c_utf8 as x) s; select upper(x) from (select l as x from t limit 1) s;
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+ Ä
+(2 rows)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+select upper(x) from (select l as x from t intersect select d from t) s; select upper(l) from t group by l; select upper(max(l)) from t; select upper(x) from (select max(l) x from t) s; select upper(x) from (select distinct l x from t) s; select upper(x) from (select l x, row_number() over () from t) s;
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+with w as materialized (select l x from t) select upper(x) from w; select upper((select l from t)); select upper(coalesce(l, d)), upper(case when true then l else d end), upper(l::varchar), upper(array[l]::text), upper((array[l])[1]) from t; select upper(x) from t, unnest(array[l]) x;
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper | upper | upper | upper | upper 
+-------+-------+-------+-------+-------
+ Ä     | Ä     | Ä     | {Ä}   | Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+select upper(x) from (values ((select l from t))) s(x);
+ upper 
+-------
+ Ä
+(1 row)
+
+create table uc (u text collate "pg_c_utf8", d text); insert into uc values ('ä', 'ä');
+CREATE TABLE
+INSERT 0 1
+select upper(x) from (select distinct u as x from uc) s; select upper(x), lag from (select u as x, lag(u) over () from uc) s; select upper(m), upper(f) from (select max(u) m, max(d) f from uc) s; select upper(f) from (select first_value(u) over () f from uc) s;
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper | lag 
+-------+-----
+ Ä     | 
+(1 row)
+
+ upper | upper 
+-------+-------
+ Ä     | ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+select upper(x) from uc, unnest(array[u]) x; select upper(x) from unnest(array['ä' collate pg_c_utf8, 'ö']) x; select upper((select u from uc)), (select u from uc) ~* 'Ä', (select u from uc) ~* any (array['Ä']), upper((select d from uc));
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+ Ö
+(2 rows)
+
+ upper | ?column? | ?column? | upper 
+-------+----------+----------+-------
+ Ä     | t        | t        | ä
+(1 row)
+
+select upper(x) from (select distinct on (d) u as x, d from uc) s; select upper(x) from (select u as x from uc for update) s; select upper(x) from (values ('ä' collate pg_c_utf8), ('ö')) s(x);
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+(1 row)
+
+ upper 
+-------
+ Ä
+ Ö
+(2 rows)
+

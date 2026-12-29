@@ -75,6 +75,12 @@ type Config struct {
 	// wait for the standby to confirm its flush, end the stream
 	// (WalSndDone). nil never closes.
 	Stopping <-chan struct{}
+	// LogicalStopping, when closed, tells logical walsenders to send the
+	// remaining WAL, wait until the subscriber has it, and end. The server
+	// closes it before its shutdown checkpoint, which logical walsenders do
+	// not send (ShutdownXLOG: WalSndInitStopping, WalSndWaitStopping). nil
+	// never closes.
+	LogicalStopping <-chan struct{}
 	// Catalog and PubSub scope the logical walsender's relation lookups and
 	// publication membership. nil PubSub disables logical replication.
 	Catalog catalog.Catalog
@@ -146,6 +152,8 @@ type Handler struct {
 	// already waiting, and WaitGroup forbids an Add from zero concurrent
 	// with Wait (the race detector reports it; AI-20261209-094030-001).
 	streams atomic.Int64
+	// logicalStreams counts the logical ones (WaitLogicalStreams).
+	logicalStreams atomic.Int64
 }
 
 // ErrWalSndDone is returned once WalSndDone has sent the end of the stream
@@ -167,6 +175,19 @@ func (s *Handler) WaitStreams(timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return true
+}
+
+// WaitLogicalStreams waits until no logical walsender streams, or until giveUp
+// is closed. As in PG only wal_sender_timeout limits the wait: a subscriber that
+// answers is waited for.
+func (s *Handler) WaitLogicalStreams(giveUp <-chan struct{}) {
+	for s.logicalStreams.Load() > 0 {
+		select {
+		case <-giveUp:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 // NewHandler returns a Handler. werr must be non-nil in production; see
@@ -239,7 +260,7 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	case strings.HasPrefix(upper, "ALTER_REPLICATION_SLOT "):
 		return true, s.replyAlterReplicationSlot(w, trimmed[len("ALTER_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "CREATE_REPLICATION_SLOT "):
-		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound, txnSessionFrom(stmtCtx))
+		return true, s.replyCreateReplicationSlot(stmtCtx, w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound, txnSessionFrom(stmtCtx))
 	case strings.HasPrefix(upper, "DROP_REPLICATION_SLOT "):
 		return true, s.replyDropReplicationSlot(w, trimmed[len("DROP_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
@@ -391,7 +412,7 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // point (M0149-0069a1); goopg has no snapshot exporter yet, so 'export' only
 // checks its precondition and snapshot_name is always returned NULL. A
 // physical slot reserves WAL only with RESERVE_WAL (M0149-0078a).
-func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool, txn TxnSession) error {
+func (s *Handler) replyCreateReplicationSlot(ctx context.Context, w *libpq.FrameWriter, args, dbName string, dbBound bool, txn TxnSession) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"replication slots are not configured on this server")
@@ -554,7 +575,10 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 				// RestoreTransactionSnapshot(SnapBuildInitialSnapshot): the
 				// transaction sees exactly the commits before the consistent
 				// point.
-				lsn, perr := txn.PinSnapshotAt(s.cfg.WAL.WrittenLSN)
+				lsn, perr := txn.PinSnapshotAt(ctx, s.cfg.WAL.WrittenLSN)
+				if ctx.Err() != nil {
+					return s.writeQueryError(w, errcodes.QueryCanceled, "canceling statement due to user request")
+				}
 				if perr != nil {
 					return s.writeQueryError(w, errcodes.InternalError, perr.Error())
 				}
@@ -562,8 +586,10 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			}
 		}
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
-		if err == nil && s.cfg.LogStandbySnapshot != nil {
-			_ = s.cfg.LogStandbySnapshot()
+		// Not in recovery: the record would stand where the primary's next one
+		// belongs.
+		if err == nil && s.cfg.LogStandbySnapshot != nil && !s.inRecovery() {
+			err = s.cfg.LogStandbySnapshot()
 		}
 		if err == nil && s.cfg.WAL != nil {
 			// DecodingContextFindStartpoint has read the WAL up to the slot's
@@ -955,7 +981,8 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 		segSize = xlog.WALSegmentSize()
 	}
 
-	it, err := xlog.NewRecordIterator(s.cfg.WAL, walDir, segSize, args.StartLSN)
+	// The iterator counts from 1.
+	it, err := xlog.NewRecordIterator(s.cfg.WAL, walDir, segSize, args.StartLSN+1)
 	if err != nil {
 		// The CopyBoth stream is already open; report the failure
 		// and end the conversation rather than rolling back.
@@ -1072,7 +1099,7 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	recErrCh := make(chan error, 1)
 	go func() {
 		for {
-			chunk, err := it.NextRaw(streamCtx, xlog.XLOGBlockSize)
+			chunk, err := it.NextRaw(streamCtx, maxSendSize)
 			if err != nil {
 				recErrCh <- err
 				return
@@ -1199,6 +1226,9 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 		}
 	}
 }
+
+// maxSendSize is MAX_SEND_SIZE.
+const maxSendSize = 16 * xlog.XLOGBlockSize
 
 // historicTimeline is StartReplication's sendTimeLineIsHistoric state: the
 // requested timeline's WAL ends at validUpto, where nextTLI begins.
@@ -1352,13 +1382,15 @@ func (s *Handler) processHSFeedback(slotName string, hs *libpq.HotStandbyFeedbac
 func (s *Handler) walSndDone(w *libpq.FrameWriter, senderHandle *xlog.Sender, sentPtr uint64, receiveDone <-chan struct{}, streamCancel context.CancelFunc) error {
 	// WalSndDone asks for a reply (WalSndKeepalive(true, …)) so the standby
 	// reports its flush now instead of at its next status interval.
-	if senderHandle != nil && senderHandle.FlushLSN() < sentPtr {
-		if err := w.WriteCopyData(libpq.EncodeKeepalive(sentPtr, time.Now().UTC(), true)); err == nil {
-			_ = w.Flush()
-		}
-	}
+	// It asks again, as WalSndDone does after a reply: the first one may be
+	// from before the standby's flush.
 	deadline := time.Now().Add(10 * time.Second)
-	for senderHandle != nil && senderHandle.FlushLSN() < sentPtr && time.Now().Before(deadline) {
+	for i := 0; senderHandle != nil && senderHandle.FlushLSN() < sentPtr && time.Now().Before(deadline); i++ {
+		if i%10 == 0 {
+			if err := w.WriteCopyData(libpq.EncodeKeepalive(sentPtr, time.Now().UTC(), true)); err == nil {
+				_ = w.Flush()
+			}
+		}
 		select {
 		case <-receiveDone:
 			streamCancel()

@@ -32,40 +32,40 @@ func (f *plpgsqlFrame) bindStatement(ctx *Context, stmt parser.Stmt) (parser.Stm
 		if err != nil {
 			return nil, err
 		}
-		if len(f.params) > 0 {
+		if len(f.params) > 0 || f.resultVar != nil {
 			v, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
-				if x, ok := e.(*parser.ParamRef); ok && x.Number >= 1 && x.Number <= len(f.params) {
-					return names.literal(x.Pos(), f.params[x.Number-1].slot), true
+				if x, ok := e.(*parser.ParamRef); ok && f.numbered(x.Number) != nil {
+					return names.literal(x.Pos(), f.numbered(x.Number).slot), true
 				}
 				return nil, false
 			}, 0)
 			stmt = v.Interface().(parser.Stmt)
 		}
-		out, both := bindParamNames(ctxPlanCatalog(ctx), stmt, names)
+		wins := noneWins
+		switch f.conflict {
+		case "use_column":
+			wins = columnWins
+		case "use_variable":
+			wins = parameterWins
+		}
+		out, both, several := bindParamNames(ctxPlanCatalog(ctx), stmt, names, wins)
 		if names.err != nil {
 			return nil, names.err
 		}
-		if ins, ok := stmt.(*parser.InsertStmt); ok && ins.OnConflict != nil && ins.OnConflict.Target != nil && both == nil {
+		if ins, ok := stmt.(*parser.InsertStmt); ok && wins != columnWins && ins.OnConflict != nil && ins.OnConflict.Target != nil && both == nil {
 			for _, c := range ins.OnConflict.Target.Columns { // expressions in the grammar of PostgreSQL
-				if x := parser.NewColumnRef(0, []string{c}); c != "" && names.param(x) != nil {
-					both = x
+				x := parser.NewColumnRef(0, []string{c})
+				if c == "" || names.param(x) == nil {
+					continue
 				}
+				if wins == parameterWins {
+					return nil, &ExecError{Code: "42P10", Message: "there is no unique or exclusion constraint matching the ON CONFLICT specification"}
+				}
+				both = x
 			}
 		}
-		switch f.conflict {
-		case "use_column":
-			return out, nil
-		case "use_variable":
-			if both != nil {
-				nv, _ := rewriteExprValue(reflect.ValueOf(out), func(e parser.Expr) (parser.Expr, bool) {
-					if x, ok := e.(*parser.ColumnRef); ok {
-						to := names.param(x)
-						return to, to != nil
-					}
-					return nil, false
-				}, 0)
-				return nv.Interface().(parser.Stmt), nil
-			}
+		if several { // colNameToVar, before the variable is looked up
+			return nil, &ExecError{Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", both.Column)}
 		}
 		if both != nil {
 			name := both.Column
@@ -116,6 +116,9 @@ type frameNames struct {
 	f   *plpgsqlFrame
 	err error
 }
+
+// forget drops the error of a name that was only looked up.
+func (n *frameNames) forget() { n.err = nil }
 
 // param is plpgsql_post_column_ref: a variable, a field of a record or row variable, or
 // one of these with the name of the function.
@@ -222,7 +225,9 @@ func (n *frameNames) row(pos int, name string) parser.Expr {
 func (n *frameNames) literal(pos, i int) parser.Expr {
 	e := typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
 	if name := n.f.collations[i]; name != "" {
-		return parser.NewCollateExpr(pos, e, name)
+		c := parser.NewCollateExpr(pos, e, parser.ObjectName{Name: name})
+		c.Implicit = true
+		return c
 	}
 	return e
 }

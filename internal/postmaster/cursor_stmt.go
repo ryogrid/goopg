@@ -36,7 +36,7 @@ func (s *Server) declareCursor(ectx *executor.Context, connTx *connTxState, dc *
 	// DECLARE (PortalStart). M0118-0008.
 	if cur, found := connTx.cursorLookup(dc.Name); found {
 		if err := s.openCursor(ectx, cur, dc.Query, connTx.SessCtx); err != nil {
-			connTx.cursorClose(dc.Name)
+			_ = connTx.cursorClose(dc.Name)
 			return err
 		}
 	}
@@ -87,8 +87,7 @@ func closeCursor(connTx *connTxState, name string) (string, error) {
 		if err := connTx.pinnedCursors(); err != nil {
 			return "", err
 		}
-		connTx.cursorClose("")
-		return "CLOSE CURSOR ALL", nil
+		return "CLOSE CURSOR ALL", connTx.cursorClose("")
 	}
 	cur, found := connTx.cursorLookup(name)
 	if !found {
@@ -97,8 +96,7 @@ func closeCursor(connTx *connTxState, name string) (string, error) {
 	if err := pinnedCursor(name, cur); err != nil {
 		return "", err
 	}
-	connTx.cursorClose(name)
-	return "CLOSE CURSOR", nil
+	return "CLOSE CURSOR", connTx.cursorClose(name)
 }
 
 // cursorFields is the row description of a cursor, nil if it has none.
@@ -110,13 +108,13 @@ func (s *Server) cursorFields(cur *cursorEntry, dbOid uint32) []libpq.FieldDescr
 	for i, sc := range cur.Schema {
 		fields[i] = wireFieldDescription(s.cfg.Catalog, dbOid, sc.Name, sc.Type)
 		fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-		setWireTypeOverride(&fields[i], sc.WireTypeOID)
+		setWireTypeOverride(&fields[i], sc.WireOverride())
 	}
 	return fields
 }
 
 // extendedCursorStmt runs DECLARE, FETCH, MOVE or CLOSE for an Execute.
-func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context, connTx *connTxState, stmt parser.Stmt, sql string) (*extendedQueryResult, error) {
+func (s *Server) extendedCursorStmt(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, connTx *connTxState, stmt parser.Stmt, sql string, limit int32) (*extendedQueryResult, error) {
 	switch x := stmt.(type) {
 	case *parser.DeclareCursorStmt:
 		return &extendedQueryResult{CommandTag: "DECLARE CURSOR"}, s.declareCursor(ectx, connTx, x, sql)
@@ -135,16 +133,20 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 		if x.Move {
 			return &extendedQueryResult{CommandTag: fmt.Sprintf("MOVE %d", n)}, nil
 		}
-		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", len(rows))}
-		out := schemaOutput(ectx, cur.Schema)
-		for _, row := range rows {
-			cells := make([][]byte, len(row))
-			for i, d := range row {
-				if !d.IsNull() {
-					cells[i] = out.Append([]byte{}, i, d)
-				}
+		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", n)}
+		out := newResultRows(ectx, w, cur.Schema, limit > 0)
+		for i := range rows.n {
+			row, err := rows.row(i)
+			if err == nil {
+				err = out.put(row)
 			}
-			res.Rows = append(res.Rows, cells)
+			if err != nil {
+				out.store.Close()
+				return nil, err
+			}
+		}
+		if res.store = out.store; res.store == nil {
+			res.sent = out.n
 		}
 		return res, nil
 	}

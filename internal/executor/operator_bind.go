@@ -34,6 +34,19 @@ func operatorOf(e parser.Expr) (name parser.OperatorName, args []parser.Expr) {
 		if x.Op != parser.OpNot {
 			return parser.OperatorName{Name: x.Op.String()}, []parser.Expr{x.Operand}
 		}
+	case *parser.InExpr:
+		if x.Subquery != nil || !x.Quantified && !x.AllOp || len(x.List) == 0 {
+			break
+		}
+		name = parser.OperatorName{Name: optimizer.QuantifiedName(x), Quantifier: "ANY"}
+		if x.AllOp {
+			name.Quantifier = "ALL"
+		}
+		array := x.List[0]
+		if x.SplicedArray {
+			array = parser.NewArrayConstructorExpr(0, x.List)
+		}
+		return name, []parser.Expr{x.Operand, array}
 	}
 	return parser.OperatorName{}, nil
 }
@@ -287,7 +300,7 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope, what string
 		if errors.As(err, &pe) && len(scope.tables) > 0 && pe.Message == `type "`+scope.tables[0].Name+`" does not exist` {
 			return e, nil, nil // the row type of the table that is being made
 		}
-		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42") {
+		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42" && pe.Code != "3F000") {
 			return e, nil, nil // of the value, or goopg cannot plan it
 		}
 		return nil, nil, err
@@ -427,8 +440,8 @@ func checkOperatorsImmutable(ctx *Context, e parser.Expr, name string, cols []ca
 	for _, op := range calls {
 		volatile := op.Volatile != 'i'
 		if rs := ctx.Catalog.Routines(); rs != nil {
-			if r := rs.LookupByOID(op.Proc); r != nil && r.Language == "sql" {
-				volatile = sqlRoutineBodyIsVolatile(r.Body, rs) // it is inlined
+			if r := rs.LookupByOID(op.Proc); r != nil {
+				volatile = routineIsMutable(r, ctx)
 			}
 		}
 		if volatile {
@@ -485,9 +498,20 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 // bindPartitionKey binds the operators and names of the expressions in a key.
 func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, name string, cols []catalog.Column) error {
 	for i, e := range pb.KeyExprs {
+		if e == nil {
+			continue // a column
+		}
 		e, err := bindKeyOperators(ctx, e, name, cols, "a partition key", "functions in partition key expression must be marked IMMUTABLE")
 		if err != nil {
 			return withoutPosition(err)
+		}
+		tbl := &catalog.Table{Name: name, Columns: cols}
+		constant, err := checkPlanned(ctx, e, tbl, 0, "functions in partition key expression must be marked IMMUTABLE")
+		if err != nil {
+			return withoutPosition(err)
+		}
+		if constant || !anyColumnRef(reflect.ValueOf(e), func(*parser.ColumnRef) bool { return true }) {
+			return &ExecError{Code: "42P17", Message: "cannot use constant expression as partition key"}
 		}
 		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols))
 	}
@@ -594,10 +618,7 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	if err != nil {
 		return withoutPosition(err)
 	}
-	if exprHasNonImmutableFunction(e, ctx.Catalog) {
-		return &ExecError{Code: "42P17", Message: "generation expression is not immutable"}
-	}
-	return nil
+	return withoutPosition(checkMutable(ctx, e, &catalog.Table{Columns: cols}, 0, "generation expression is not immutable"))
 }
 
 // displayOperators prints the qualified operators of a stored expression as

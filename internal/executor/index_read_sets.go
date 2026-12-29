@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -37,7 +38,7 @@ func computeIndexReadSets(root optimizer.Node) indexReadSets {
 	if indexReadSetsDisabled || root == nil {
 		return nil
 	}
-	w := indexReadSetWalk{sets: indexReadSets{}}
+	w := indexReadSetWalk{sets: indexReadSets{}, reads: exprReadSet}
 	w.walk(root, nil)
 	if len(w.sets) == 0 {
 		return nil
@@ -48,13 +49,18 @@ func computeIndexReadSets(root optimizer.Node) indexReadSets {
 // UseIndexReadSets gives the scans of root, which Build made, their read sets until
 // the function it returns is called. An OpIterator does it itself.
 func UseIndexReadSets(ctx *Context, root optimizer.Node) func() {
-	prev := ctx.indexReadSets
-	ctx.indexReadSets = computeIndexReadSets(root)
-	return func() { ctx.indexReadSets = prev }
+	prev, prevStored := ctx.indexReadSets, ctx.storedReads
+	ctx.indexReadSets, ctx.storedReads = computeIndexReadSets(root), computeStoredReads(root)
+	return func() { ctx.indexReadSets, ctx.storedReads = prev, prevStored }
 }
 
 type indexReadSetWalk struct {
-	sets indexReadSets
+	sets  indexReadSets
+	reads func([]optimizer.Expr) []bool // the columns that expressions read
+	// table is called for the other scans of a table, and other for a node at
+	// which the walk ends, if they are set.
+	table func(n optimizer.Node, table *catalog.Table, need []bool)
+	other func(n optimizer.Node)
 }
 
 // readSetAll reports whether a set means every column.
@@ -72,13 +78,13 @@ func readSetUnion(a, b []bool) []bool {
 	return out
 }
 
-// readSetAdd is need ∪ the columns exprs read (nil when they cannot be
+// add is need ∪ the columns exprs read (nil when they cannot be
 // enumerated).
-func readSetAdd(need []bool, exprs ...optimizer.Expr) []bool {
+func (w *indexReadSetWalk) add(need []bool, exprs ...optimizer.Expr) []bool {
 	if need == nil {
 		return nil
 	}
-	return readSetUnion(need, exprReadSet(exprs))
+	return readSetUnion(need, w.reads(exprs))
 }
 
 // readSetSlice is s[from:to) re-based at 0, or nil when s is nil.
@@ -119,22 +125,22 @@ func (w *indexReadSetWalk) walk(n optimizer.Node, need []bool) {
 					}
 				}
 			}
-			child = exprReadSet(targets)
+			child = w.reads(targets)
 		}
 		w.walk(p.Child, child)
 	case *optimizer.Filter:
-		w.walk(p.Child, readSetAdd(need, p.Predicate))
+		w.walk(p.Child, w.add(need, p.Predicate))
 	case *optimizer.Sort:
-		w.walk(p.Child, readSetAdd(need, deformSortKeyExprs(p.Keys)...))
+		w.walk(p.Child, w.add(need, deformSortKeyExprs(p.Keys)...))
 	case *optimizer.IncrementalSort:
-		w.walk(p.Child, readSetAdd(need, deformSortKeyExprs(p.Keys)...))
+		w.walk(p.Child, w.add(need, deformSortKeyExprs(p.Keys)...))
 	case *optimizer.Limit:
 		exprs := append([]optimizer.Expr{p.Limit, p.Offset}, p.TiesKeys...)
-		w.walk(p.Child, readSetAdd(need, exprs...))
+		w.walk(p.Child, w.add(need, exprs...))
 	case *optimizer.Gather:
 		w.walk(p.Child, need)
 	case *optimizer.GatherMerge:
-		w.walk(p.Child, readSetAdd(need, deformSortKeyExprs(p.Keys)...))
+		w.walk(p.Child, w.add(need, deformSortKeyExprs(p.Keys)...))
 	case *optimizer.SubqueryScan:
 		// Labelling pass-through: output column i is child column i.
 		w.walk(p.Child, need)
@@ -152,7 +158,7 @@ func (w *indexReadSetWalk) walk(n optimizer.Node, need []bool) {
 			w.walk(p.Child, nil)
 			return
 		}
-		w.walk(p.Child, exprReadSet(aggConsumerExprs(p)))
+		w.walk(p.Child, w.reads(aggConsumerExprs(p)))
 	case *optimizer.SetOp:
 		// A set operation compares and emits whole input rows.
 		w.walk(p.Left, nil)
@@ -170,13 +176,27 @@ func (w *indexReadSetWalk) walk(n optimizer.Node, need []bool) {
 		w.walk(p.Left, left)
 		w.walk(p.Right, right)
 	case *optimizer.NestedLoopIndexJoin:
-		outer, inner := nliReadSets(p, need)
+		outer, inner := nliReadSets(p, need, w.reads)
 		w.walk(p.Outer, outer)
 		if probe, ok := p.Inner.(*optimizer.IndexScan); ok && inner != nil {
 			w.record(probe, inner)
+		} else if probe, ok := p.Inner.(*optimizer.BitmapHeapScan); ok && w.table != nil && inner != nil {
+			w.table(probe, probe.Table, w.add(w.add(inner, probe.Cond), probe.BitmapQual...))
+		}
+	case *optimizer.SeqScan:
+		if w.table != nil {
+			w.table(p, p.Table, need)
+		}
+	case *optimizer.BitmapHeapScan:
+		if w.table != nil {
+			w.table(p, p.Table, w.add(w.add(need, p.Cond), p.BitmapQual...))
+		}
+	default:
+		// The IndexScans below it get no entry.
+		if w.other != nil {
+			w.other(n)
 		}
 	}
-	// Any other node stops the walk: the IndexScans below it get no entry.
 }
 
 // joinSides splits a join's output read set over its sides. The layouts
@@ -207,7 +227,7 @@ func (w *indexReadSetWalk) joinSides(p *optimizer.Join, need []bool) (left, righ
 			}
 		}
 	}
-	pred := exprReadSet([]optimizer.Expr{p.Predicate})
+	pred := w.reads([]optimizer.Expr{p.Predicate})
 	if pred == nil {
 		return nil, nil
 	}
@@ -223,8 +243,8 @@ func (w *indexReadSetWalk) joinSides(p *optimizer.Join, need []bool) (left, righ
 		lk = append(lk, p.LeftKey)
 		rk = append(rk, p.RightKey)
 	}
-	left = readSetFit(readSetAdd(left, lk...), leftW)
-	right = readSetFit(readSetAdd(right, rk...), rightW)
+	left = readSetFit(w.add(left, lk...), leftW)
+	right = readSetFit(w.add(right, rk...), rightW)
 	if p.Lateral && left != nil {
 		left = readSetFit(readSetUnion(left, lateralOuterReadSet(p.Right)), leftW)
 	}
@@ -262,8 +282,6 @@ func lateralOuterReadSet(right optimizer.Node) []bool {
 	switch in := right.(type) {
 	case *optimizer.IndexScan:
 		keys = append(keys, deformNLIOuterKeyExprs(in)...)
-		keys = append(keys, in.SAOPKeys...)
-		keys = append(keys, in.RangePrefix...)
 		conds = append(conds, in.Cond)
 	case *optimizer.IndexOnlyScan:
 		keys = append(keys, deformNLIOuterKeyExprs(in)...)
@@ -333,9 +351,9 @@ func (w *indexReadSetWalk) record(p *optimizer.IndexScan, need []bool) {
 		return
 	}
 	width := len(p.Table.Columns)
-	set := readSetAdd(need, p.Cond)
+	set := w.add(need, p.Cond)
 	if set != nil && p.Index != nil {
-		for _, kc := range append(indexExpressionColumns(p.Index, p.Table), p.Index.Columns...) {
+		for _, kc := range append(indexExpressionColumns(nil, p.Index, p.Table), p.Index.Columns...) {
 			for j, tc := range p.Table.Columns {
 				if tc.Name == kc {
 					set = readSetUnion(set, readSetMark(j))

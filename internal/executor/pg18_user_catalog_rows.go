@@ -15,6 +15,7 @@ package executor
 // the canonical PG18 tupdesc and locates the user table correctly.
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -25,6 +26,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // PGClassColumnsPG18 exports pgClassColumnsPG18 for initdb's
@@ -434,8 +436,8 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 		return 0
 	}
 	col := findColumnByName(tbl, colName)
-	if col == nil {
-		return 0
+	if col == nil || col.Type.Class != 0 {
+		return 0 // a type of the user is not collatable
 	}
 	typOID := catalog.TypeNameToOID(col.Type.Name)
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
@@ -605,6 +607,10 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	if frozenXID != 0 {
 		frozenXID, frozenMXID = max(frozenXID, int64(tbl.RelFrozenXID)), max(frozenMXID, int64(tbl.RelMinMXID))
 	}
+	reltoastrelid := int64(tbl.PGToastRelOID)
+	if tbl.HasToast {
+		reltoastrelid = int64(tbl.ToastOID())
+	}
 	return Row{
 		NewIntDatum(int64(tbl.OID)), // oid
 		NewStringDatum(tbl.Name),    // relname (name)
@@ -619,7 +625,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(0),                                  // reltuples (float4 here; stored 0 == 0.0)
 		NewIntDatum(0),                                  // relallvisible
 		NewIntDatum(0),                                  // relallfrozen
-		NewIntDatum(int64(tbl.PGToastRelOID)),           // reltoastrelid (0 for goopg's own)
+		NewIntDatum(reltoastrelid),
 		NewBoolDatum(pgClassRelhasindex(cat, tbl)),      // relhasindex (M0130-S11.6 — see the note above)
 		NewBoolDatum(false),                             // relisshared
 		NewStringDatum(relpersistence),                  // relpersistence
@@ -684,11 +690,12 @@ func pgClassRelhasindex(cat catalog.Catalog, tbl *catalog.Table) bool {
 	if len(idxs) == 0 {
 		return false
 	}
+	im, _ := underlyingInMemory(cat)
 	for _, idx := range idxs {
 		if idx == nil {
 			return false
 		}
-		if _, err := buildPGIndexKeyDesc(idx); err != nil {
+		if _, inPGOrder, err := describeIndexKeys(im, idx); err != nil || !inPGOrder || strings.EqualFold(idx.Method, "hash") {
 			return false
 		}
 	}
@@ -809,6 +816,15 @@ func storageNameToAttCode(name string) byte {
 	default:
 		return 0
 	}
+}
+
+// SetColumnStorage gives a column read from pg_attribute its attstorage, if that is
+// not the default of the type, and its attcompression.
+func SetColumnStorage(cat catalog.Catalog, col *catalog.Column, attstorage, attcompression byte) {
+	if attstorage != columnTypeStorageCode(cat, *col) {
+		col.Storage = map[byte]string{'p': "plain", 'm': "main", 'e': "external", 'x': "extended"}[attstorage]
+	}
+	col.Compression = map[byte]string{'p': "pglz", 'l': "lz4"}[attcompression]
 }
 
 // compressionNameToAttCode maps a column's per-column compression-method name (as
@@ -1005,7 +1021,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 			attndims = 1
 		case domainArrayOID != 0:
 			// Domain array OIDs are dynamic too. DU-002 slice 251.
-			typOID = domainArrayOID
+			typOID, typmod = domainArrayOID, -1
 			attndims = 1
 		case compositeArrayOID != 0:
 			// Composite array OIDs are dynamic too. DU-002 slice 373.
@@ -1023,6 +1039,9 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 			}
 		}
 	}
+	if col.NoDims {
+		attndims = 0
+	}
 	attrs := userTypeAttrsForOID(typOID)
 	switch {
 	case overArray:
@@ -1032,7 +1051,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// Enum OIDs are dynamic, so userTypeAttrsForOID can't case on them.
 		// Mirror buildUserPGTypeRowForEnum's pg_type shape: a 4-byte,
 		// int-aligned, plain-storage, non-collatable value (like oid).
-		attrs = userTypeAttrs{TypLen: 4, TypByVal: false, TypAlign: 'i', TypStorage: 'p'}
+		attrs = enumTypeAttrs
 	case enumArrayOID != 0:
 		// An enum's array type is a standard varlena array: -1 length,
 		// int-aligned (matching the 4-byte enum element), extended storage.
@@ -1180,8 +1199,14 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// exactly as upstream declines to store a missing value it cannot compute.
 	attHasMissing := false
 	attMissingValDatum := NullDatum
-	if mv, ok := col.MissingValue.(Datum); ok && !mv.IsNull() {
-		if blob, err := pgSingletonArrayBytes(typOID, col.Type, mv); err == nil {
+	switch mv := col.MissingValue.(type) {
+	case storedMissing:
+		attHasMissing, attMissingValDatum = true, NewBytesDatum(singletonArray(typOID, mv))
+	case Datum:
+		if mv.IsNull() {
+			break
+		}
+		if blob, err := pgSingletonArrayBytes(nil, typOID, col.Type, mv); err == nil {
 			attHasMissing = true
 			attMissingValDatum = NewBytesDatum(blob)
 		}
@@ -1206,7 +1231,12 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		NewBoolDatum(false),                  // attisdropped
 		NewBoolDatum(!col.Inherited),         // attislocal
 		func() Datum {
-			if col.Inherited {
+			if im, ok := underlyingInMemory(cat); ok {
+				if n := columnParents(im, tbl, col.Name); n > 0 {
+					return NewIntDatum(int64(n))
+				}
+			}
+			if col.Inherited { // not yet linked
 				return NewIntDatum(1)
 			}
 			return NewIntDatum(0)
@@ -1360,8 +1390,8 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 			// Expression key column (or a column that vanished from the
 			// parent): no heap column to copy from.
 			src = catalog.Column{Name: attname, Type: catalog.Type{Name: "text"}}
-			if key, _, ok := pgIndexExprKey(idx, i); ok {
-				src.Type = key.Type
+			if key, _, ok := pgIndexExprKey((&Context{Catalog: cat}).inMemory(), idx, i); ok {
+				src.Type, src.DeclaredTypeName = key.Type, key.DeclaredTypeName
 			}
 		}
 		row := buildUserPGAttributeRow(cat, idx.Table, src)
@@ -1473,6 +1503,51 @@ func pgIndexColumnsPG18() []catalog.Column {
 	}
 }
 
+func init() { catalog.IndexKeyClasses = indexKeyClasses }
+
+// indexKeyClasses is pg_index.indclass and indcollation, which cover only the key
+// columns (ComputeIndexAttrs).
+func indexKeyClasses(cat catalog.Catalog, idx *catalog.Index) (classes, collations []uint32) {
+	method := cmp.Or(catalog.AccessMethodOIDByName(idx.Method), catalog.AccessMethodOIDByName("btree"))
+	im := (&Context{Catalog: cat}).inMemory()
+	classes, collations = make([]uint32, len(idx.Columns)), make([]uint32, len(idx.Columns))
+	for i, name := range idx.Columns {
+		var class, collation string
+		if i < len(idx.ColOpClasses) {
+			class = idx.ColOpClasses[i]
+		}
+		if i < len(idx.ColCollations) {
+			collation = idx.ColCollations[i]
+		}
+		var typ catalog.Type
+		key, _, isExpr := pgIndexExprKey(im, idx, i)
+		if isExpr {
+			typ = key.Type
+		} else if col := findColumnByName(idx.Table, name); col != nil {
+			typ = col.Type
+		}
+		classes[i] = cat.ResolveIndexColumnOpclassOID(class, typ, method, idx.Table.DBOid)
+		// Without COLLATE it is that of the column or the expression. A zero for a
+		// collatable key makes PostgreSQL refuse each use of the index (42P22).
+		oid := cat.ResolveIndexColumnCollationOID(collation)
+		if oid == 0 {
+			oid = IndexKeyColumnCollationOID(cat, idx.Table, name)
+			if isExpr && typ.Class == 0 {
+				if t, ok := catalog.BuiltinTypeOID(typ.Name); ok {
+					oid = userTypeAttrsForOID(t).TypCollation
+				}
+			}
+		}
+		if oid == 0 && idx.OutdatedRow {
+			// Another change of the row must not lose the mark by which the next
+			// start of the server knows that REINDEX is due.
+			oid = 100
+		}
+		collations[i] = oid
+	}
+	return classes, collations
+}
+
 // buildUserPGIndexRow constructs the 21-column PG18-canonical pg_index row
 // for a user-defined index. Column names are mapped to 1-based attnums via
 // the index's parent table column list.
@@ -1493,17 +1568,6 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		}
 		return 0
 	}
-	colTypeName := func(colName string) string {
-		if idx.Table == nil {
-			return ""
-		}
-		for _, col := range idx.Table.Columns {
-			if col.Name == colName {
-				return col.Type.Name
-			}
-		}
-		return ""
-	}
 	// indkey: key columns first, then INCLUDE columns (M0122-0006 follow-up
 	// 2 of 2) — mirrors real PG's ExecutorGetIndexAttrBitmap layout. Without
 	// appending the INCLUDE attnums here, a checkpointed restart lost every
@@ -1518,55 +1582,7 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 	for _, colName := range idx.IncludeColumns {
 		attnums = append(attnums, colAttnum(colName))
 	}
-	// indcollation/indclass cover only the key columns in real PG (INCLUDE
-	// columns carry no opclass/collation). Per-column OID resolution goes
-	// through the same catalog.Catalog resolvers the live pg_index
-	// VirtualRows renderer uses (internal/catalog/catalog.go,
-	// ResolveIndexColumnOpclassOID/ResolveIndexColumnCollationOID), so a
-	// checkpointed restart or a real PG standby's direct heap scan sees the
-	// same values a live SQL query against pg_index would. M0122-0007
-	// follow-up (previously always zero, ignoring ColOpClasses/ColCollations).
-	opclassMethodOID := catalog.AccessMethodOIDByName(idx.Method)
-	indclassOIDs := make([]uint32, nKey)
-	indcollationOIDs := make([]uint32, nKey)
-	for i, colName := range idx.Columns {
-		var explicitClass, explicitCollation string
-		if i < len(idx.ColOpClasses) {
-			explicitClass = idx.ColOpClasses[i]
-		}
-		if i < len(idx.ColCollations) {
-			explicitCollation = idx.ColCollations[i]
-		}
-		typeName := colTypeName(colName)
-		exprKey, _, isExpr := pgIndexExprKey(idx, i)
-		if isExpr {
-			typeName = exprKey.Type.Name
-		}
-		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, typeName, opclassMethodOID)
-		// An explicit `COLLATE` on the index column wins; otherwise the entry
-		// is the KEY COLUMN'S OWN collation, not InvalidOid. Upstream's
-		// ComputeIndexAttrs (src/backend/catalog/index.c) fills collationIds[]
-		// from the heap attribute's attcollation, and `_bt_mkscankey` hands
-		// that OID to the comparison function — so a zero here on a collatable
-		// key made a real PG 18.3 fail every scan and every insert on the index
-		// with `42P22: could not determine which collation to use for string
-		// comparison`. It was invisible until M0130-S11.6 set relhasindex and
-		// PG actually opened the index. Non-collatable types keep 0, which is
-		// what upstream writes for them.
-		collOID := cat.ResolveIndexColumnCollationOID(explicitCollation)
-		if collOID == 0 {
-			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
-			if isExpr {
-				collOID = userTypeAttrsForOID(catalog.TypeNameToOID(typeName)).TypCollation
-			}
-		}
-		if collOID == 0 && idx.OutdatedRow {
-			// Another change of the row must not lose the mark by which the next
-			// start of the server knows that REINDEX is due.
-			collOID = 100
-		}
-		indcollationOIDs[i] = collOID
-	}
+	indclassOIDs, indcollationOIDs := indexKeyClasses(cat, idx)
 
 	// indoption: per-key ASC/DESC + NULLS FIRST/LAST bitmask, mirroring
 	// upstream's INDOPTION_DESC (0x1) / INDOPTION_NULLS_FIRST (0x2). Lost
@@ -1737,14 +1753,14 @@ const (
 // for one column of a user table. MCV values are stored in slot 1
 // (stakind1=1), histogram in slot 2 (stakind2=2), remaining slots empty.
 func buildUserPGStatisticRow(tableOID uint32, attNum int16, stats catalog.ColumnStats) Row {
-	return buildUserPGStatisticRowTyped(tableOID, attNum, catalog.Type{}, stats)
+	return buildUserPGStatisticRowTyped(tableOID, attNum, catalog.Type{}, nil, stats)
 }
 
 // buildUserPGStatisticRowTyped is buildUserPGStatisticRow with the column's
 // type: its stavalues slots are anyarrays of that type (pgStatValuesBytes),
 // readable by a PG node, where the zero Type keeps the legacy text-element
 // blob. M0149-0001j.
-func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, stats catalog.ColumnStats) Row {
+func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog.Type, enc statEncoder, stats catalog.ColumnStats) Row {
 	// float4 columns (stanullfrac, stadistinct) are encoded as varlena text
 	// by EncodeRowPG's "float4" branch; pass KindString.
 	nullFracStr := strconv.FormatFloat(stats.NullFrac, 'g', -1, 32)
@@ -1780,11 +1796,11 @@ func buildUserPGStatisticRowTyped(tableOID uint32, attNum int16, colType catalog
 			vals[i] = e.Value
 		}
 		stanumbers1 = NewBytesDatum(pgFloat4ArrayBytes(freqs))
-		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, vals))
+		stavalues1 = NewBytesDatum(pgStatValuesBytes(colType, enc, vals))
 	}
 	if len(stats.Histogram) > 0 {
 		stakind2 = statisticKindHistogram
-		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, stats.Histogram))
+		stavalues2 = NewBytesDatum(pgStatValuesBytes(colType, enc, stats.Histogram))
 	}
 	// Correlation rides in slot 3, as a one-element stanumbers array — PG's
 	// layout for STATISTIC_KIND_CORRELATION, which carries no stavalues.
@@ -1871,8 +1887,8 @@ func pgFloat4ArrayBytes(vals []float32) []byte {
 // short header (varlenaTextBytes), which PG's VARSIZE_ANY would still read
 // correctly, but matching upstream's bytes keeps the blob comparable against a
 // real PG's. M0131-S14.2.
-func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte, error) {
-	elem, err := encodeValuePG(t, d)
+func pgSingletonArrayBytes(ctx *Context, elemTypeOID uint32, t catalog.Type, d Datum) ([]byte, error) {
+	elem, err := encodeValuePGCtx(t, d, ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1889,6 +1905,10 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 		copy(full[4:], payload)
 		elem = full
 	}
+	return singletonArray(elemTypeOID, elem), nil
+}
+
+func singletonArray(elemTypeOID uint32, elem []byte) []byte {
 	const hdrSize = 24
 	buf := make([]byte, hdrSize, hdrSize+len(elem))
 	binary.LittleEndian.PutUint32(buf[4:8], 1)             // ndim
@@ -1898,7 +1918,7 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 	binary.LittleEndian.PutUint32(buf[20:24], 1)           // lbound[0]
 	buf = append(buf, elem...)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(buf))<<2)
-	return buf, nil
+	return buf
 }
 
 // pgSingletonArrayElement is the inverse of pgSingletonArrayBytes: it decodes
@@ -1907,7 +1927,7 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 // the heap (rather than the in-memory catalog.Column.MissingValue) the source
 // of truth for goopg's own fast-default reads — see M0131-S14.3. Returns
 // ok=false for anything that is not a well-formed 1-element 1-D array.
-func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
+func pgSingletonArrayElement(blob []byte, t catalog.Type) (any, bool) {
 	const hdrSize = 24
 	if len(blob) < hdrSize {
 		return Datum{}, false
@@ -1918,6 +1938,9 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	if ndim != 1 || dataoffset != 0 || nelems != 1 {
 		return Datum{}, false
 	}
+	if t.Class != 0 {
+		return storedMissing(blob[hdrSize:]), true
+	}
 	d, _, err := decodePhysicalPGValueMctx(t, blob[hdrSize:], nil)
 	if err != nil {
 		return Datum{}, false
@@ -1925,11 +1948,15 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	return d, true
 }
 
+// storedMissing is the MissingValue of a column whose type has a class, as it is
+// stored: a label can get another name.
+type storedMissing []byte
+
 // MissingValueFromCatalog reads the value of a column of type t for rows older
 // than the column from its pg_attribute.attmissingval, as decoded from the heap
 // (the ArrayType without its varlena header). RelationBuildTupleDesc does this
 // for TupleConstr.missing (relcache.c). P0-E32.
-func MissingValueFromCatalog(array []byte, t catalog.Type) (Datum, bool) {
+func MissingValueFromCatalog(array []byte, t catalog.Type) (any, bool) {
 	// The element's bytes must outlive the catalog page they came from.
 	return pgSingletonArrayElement(append(make([]byte, 4, 4+len(array)), array...), t)
 }
@@ -2037,7 +2064,7 @@ func buildUserPGTypeRowForEnum(et *catalog.EnumType) Row {
 		NewIntDatum(int64(typeNamespace(et.NamespaceOID))), // typnamespace
 		NewIntDatum(int64(et.OwnerOrDefault())),        // typowner
 		NewIntDatum(4),                                 // typlen (enum = 4 bytes, like oid)
-		NewBoolDatum(false),                            // typbyval
+		NewBoolDatum(true),                             // typbyval
 		NewStringDatum("e"),                            // typtype = 'e' (enum)
 		NewStringDatum("E"),                            // typcategory = TYPCATEGORY_ENUM
 		NewBoolDatum(false),                            // typispreferred
@@ -2309,7 +2336,7 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 		NewBoolDatum(false),                            // relisshared
 		NewStringDatum("p"),                            // relpersistence
 		NewStringDatum("c"),                            // relkind = 'c' (composite type)
-		NewIntDatum(int64(len(ct.Fields))),             // relnatts
+		NewIntDatum(int64(len(ct.Attrs))),             // relnatts
 		NewIntDatum(0),                                 // relchecks
 		NewBoolDatum(false),                            // relhasrules
 		NewBoolDatum(false),                            // relhastriggers
@@ -2365,12 +2392,19 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 // double-aligned, extended storage), so pg_dump renders the field as
 // `public.<inner>`. Scalar only. DU-002 slice 249.
 func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.CompositeType, field catalog.CompositeField, attnum int) Row {
+	if field.Dropped {
+		return droppedAttributeRow(ct, field, attnum)
+	}
 	typOID, typmod, base, isArray := parseCompositeFieldType(field.ColType)
 	inTypeDB := func(found func(dbOid ...uint32) bool) bool { return foundInDB(ct.DBOid, found) }
 	// goopg finds domains by schema and name, the other types by name.
 	schema, name := "", base
 	if i := strings.LastIndexByte(base, '.'); i >= 0 {
 		schema, name = base[:i], base[i+1:]
+	}
+	typeName := name
+	if sqlkeywords.IsBuiltinTypeName(name) {
+		typeName = base // without its schema the name is the built-in type's
 	}
 	inSchema := func(ns uint32) bool {
 		return schema == "" || cat.SchemaNameForOID(typeNamespace(ns)) == schema
@@ -2379,7 +2413,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	enumArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var et *catalog.EnumType
-		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(name, db...); return ok && inSchema(et.NamespaceOID) }) {
+		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(typeName, db...); return ok && inSchema(et.NamespaceOID) }) {
 			if isArray {
 				enumArrayOID = et.ArrayOID
 			} else {
@@ -2455,7 +2489,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	rangeTypeAlign := byte(0)
 	if cat != nil && typOID == catalog.OIDText {
 		var rt *catalog.RangeType
-		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
+		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(typeName, db...); return ok && inSchema(rt.NamespaceOID) }) {
 			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.ArrayOID
@@ -2463,7 +2497,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 				typOID = rt.OID
 				rangeOID = rt.OID
 			}
-		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(name, db...); return ok && inSchema(rt.NamespaceOID) }) {
+		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(typeName, db...); return ok && inSchema(rt.MultirangeNamespaceOID) }) {
 			rangeTypeAlign = rangeAlign(rt)
 			if isArray {
 				rangeArrayOID = rt.MultirangeArrayOID
@@ -2503,7 +2537,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	attrs := userTypeAttrsForOID(typOID)
 	switch {
 	case enumOID != 0:
-		attrs = userTypeAttrs{TypLen: 4, TypByVal: false, TypAlign: 'i', TypStorage: 'p'}
+		attrs = enumTypeAttrs
 	case enumArrayOID != 0:
 		// An enum's array type is a standard varlena array: -1 length,
 		// int-aligned (matching the 4-byte enum element), extended storage.
@@ -2584,23 +2618,6 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	}
 }
 
-// pgTypeCategoryForOID returns the PG18 pg_type.typcategory single-byte code for
-// a built-in base type OID, used when a domain inherits its base type's category.
-// It mirrors the typcategory values in postgres/src/include/catalog/pg_type.dat.
-// Unknown OIDs fall back to 'U' (TYPCATEGORY_USER). DU-002 slice 90.
-func pgTypeCategoryForOID(oid uint32) byte {
-	switch oid {
-	case catalog.OIDBool:
-		return 'B'
-	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDInt8, catalog.OIDFloat4, catalog.OIDFloat8, catalog.OIDNumeric, catalog.OIDOID:
-		return 'N'
-	case catalog.OIDChar, catalog.OIDText, catalog.OIDBpChar, catalog.OIDVarChar, catalog.OIDName:
-		return 'S'
-	default:
-		return 'U'
-	}
-}
-
 // buildUserPGTypeRowForDomain builds a 32-column pg_type Row for a user-defined
 // DOMAIN type (typtype='d'). A domain stores values physically as its base type,
 // so typlen/typbyval/typalign/typstorage/typcollation are inherited from the base
@@ -2632,7 +2649,11 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		modOID = elem
 	}
 	typmod := pgAttTypmod(modOID, d.Base.Args)
-	domIn, domOut, domRecv, domSend := pgTypeIOProcsForOID(storageOID)
+	domOut, domSend, domAnalyze := domainFunctions(d, storageOID)
+	ndims := int64(0)
+	if _, builtin := catalog.BaseOIDForArray(baseOID); builtin || strings.HasSuffix(d.Base.Name, "[]") {
+		ndims = 1
+	}
 	typdefaultbin := NullDatum
 	if bin := d.DefaultBin(); bin != "" {
 		typdefaultbin = NewStringDatum(bin)
@@ -2650,22 +2671,22 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		NewBoolDatum(true),                             // typisdefined
 		NewStringDatum(","),                            // typdelim
 		NewIntDatum(0),                                 // typrelid
-		NewIntDatum(domainTypsubscript(d.Base)),        // typsubscript: the base type's (DefineDomain)
+		NewIntDatum(0),                                 // typsubscript
 		NewIntDatum(0),                                 // typelem
 		NewIntDatum(int64(d.ArrayOID)),                 // typarray (auto-generated `_name` array type, slice 251)
-		NewIntDatum(domIn),                             // typinput (base type's — DefineDomain copies them; B2.1b)
+		NewIntDatum(2597),                              // typinput: domain_in
 		NewIntDatum(domOut),                            // typoutput (PG's getTypeOutputInfo reads the DOMAIN row directly)
-		NewIntDatum(domRecv),                           // typreceive
+		NewIntDatum(2598),                              // typreceive
 		NewIntDatum(domSend),                           // typsend
 		NewIntDatum(0),                                 // typmodin
 		NewIntDatum(0),                                 // typmodout
-		NewIntDatum(domainTypanalyze(baseOID, d.Base)), // typanalyze: the base type's (DefineDomain)
+		NewIntDatum(domAnalyze),                        // typanalyze: the base type's
 		NewStringDatum(string(attrs.TypAlign)),         // typalign (inherit base)
 		NewStringDatum(string(attrs.TypStorage)),       // typstorage (inherit base)
 		NewBoolDatum(d.NotNull),                        // typnotnull (declared NOT NULL)
 		NewIntDatum(int64(baseOID)),                    // typbasetype
 		NewIntDatum(typmod),                            // typtypmod (base typmod)
-		NewIntDatum(0),                                 // typndims
+		NewIntDatum(ndims),                             // typndims
 		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		typdefaultbin,                                  // typdefaultbin (rendered DEFAULT expr, NULL if none)
 		NullDatum,                                      // typdefault: see domainTypeRow
@@ -2798,7 +2819,7 @@ func buildUserPGTypeRowForMultirange(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.MultirangeOID)),           // oid
 		NewStringDatum(rt.MultirangeName),              // typname
-		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
+		NewIntDatum(int64(typeNamespace(rt.MultirangeNamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (always varlena)
 		NewBoolDatum(false),                            // typbyval
@@ -2883,7 +2904,7 @@ func buildUserPGTypeRowForMultirangeArray(rt *catalog.RangeType) Row {
 	return Row{
 		NewIntDatum(int64(rt.MultirangeArrayOID)),      // oid
 		NewStringDatum("_" + rt.MultirangeName),        // typname (array type name)
-		NewIntDatum(int64(typeNamespace(rt.NamespaceOID))), // typnamespace
+		NewIntDatum(int64(typeNamespace(rt.MultirangeNamespaceOID))), // typnamespace
 		NewIntDatum(int64(rt.OwnerOrDefault())),        // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval
@@ -3044,34 +3065,31 @@ func userRelACLDatum(cat catalog.Catalog, tbl *catalog.Table) Datum {
 	return storedACLDatum(im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
 }
 
-// domainTypanalyze is the typanalyze DefineDomain copies from the base type
-// (typecmds.c: analyzeProcedure = baseType->typanalyze): array_typanalyze for
-// an array base, range_typanalyze / multirange_typanalyze for the built-in
-// range and multirange types, ts_typanalyze for tsvector, 0 otherwise.
-// M0149-0001h1a15.
-func domainTypanalyze(baseOID uint32, base catalog.Type) int64 {
-	if base.IsArray {
-		return 3816
+// domainFunctions are the typoutput, typsend and typanalyze that DefineDomain copies
+// from the base type of d, whose values are of the type storage.
+func domainFunctions(d *catalog.Domain, storage uint32) (out, send, analyze int64) {
+	kind := d.StorageTypType
+	if t := parsefunc.NewCatalog(nil).Type(storage); t != nil && kind == 0 {
+		if kind = t.TypType; t.Category == 'A' {
+			kind = 'A'
+		}
 	}
-	switch baseOID {
-	case 3904, 3906, 3908, 3910, 3912, 3926:
-		return 3916
-	case 4451, 4532, 4533, 4534, 4535, 4536:
-		return 4242
-	case 3614:
-		return 3688
+	switch {
+	case d.BaseIsEnum:
+		return 3507, 3533, 0
+	case kind == 'A':
+		return 751, 2401, 3816
+	case kind == 'c':
+		return 2291, 2403, 0
+	case kind == 'r':
+		return 3835, 3837, 3916
+	case kind == 'm':
+		return 4232, 4234, 4242
 	}
-	return 0
-}
-
-// domainTypsubscript is the typsubscript DefineDomain copies from the base
-// type (subscriptProcedure = baseType->typsubscript): array_subscript_handler
-// for an array base. M0149-0001h1a15.
-func domainTypsubscript(base catalog.Type) int64 {
-	if base.IsArray {
-		return 6179
+	if storage == 3614 { // tsvector
+		analyze = 3688
 	}
-	return 0
+	return int64(parsefunc.TypeFunction(storage, "out")), int64(parsefunc.TypeFunction(storage, "send")), analyze
 }
 
 // catalogRelfilenodeForIndex is relfilenode for an index's pg_class row: 0

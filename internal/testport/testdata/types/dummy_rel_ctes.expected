@@ -1,0 +1,303 @@
+create table t (a int, b int);
+CREATE TABLE
+insert into t select i, i%3 from generate_series(1,2000) i;
+INSERT 0 2000
+analyze t;
+ANALYZE
+-- PostgreSQL has planned a CTE that is read when it finds that the reader returns
+-- no rows: EXPLAIN shows it, and the query pays for it in the estimate.
+explain (costs off) with x as materialized (select a from t) select * from x where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from x join t using (a) where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) with x as materialized (select a from t), y as materialized (select a from x) select * from y where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+   CTE y
+     ->  CTE Scan on x
+(6 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from t left join x on false;
+           QUERY PLAN           
+--------------------------------
+ Nested Loop Left Join
+   Join Filter: false
+   CTE x
+     ->  Seq Scan on t t_1
+   ->  Seq Scan on t
+   ->  Result
+         One-Time Filter: false
+(7 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from t left join x using (a) where x.a > 1 and x.a is null;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Join
+   Hash Cond: (t.a = x.a)
+   CTE x
+     ->  Seq Scan on t t_1
+   ->  Seq Scan on t
+   ->  Hash
+         ->  CTE Scan on x
+               Filter: ((a IS NULL) AND (a > 1))
+(8 rows)
+
+explain (costs off) with x as materialized (select a from t) select a from t union all select a from x where false;
+        QUERY PLAN         
+---------------------------
+ Seq Scan on t
+   CTE x
+     ->  Seq Scan on t t_1
+(3 rows)
+
+explain (costs off) with x as materialized (select a from t) select a from x where false union all select a from x where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) with x as materialized (select a from t) select count(*) from x where false;
+           QUERY PLAN           
+--------------------------------
+ Aggregate
+   CTE x
+     ->  Seq Scan on t
+   ->  Result
+         One-Time Filter: false
+(5 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from t, (select * from x where false) s;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from t where a = 1 and exists (select from x where false);
+              QUERY PLAN              
+--------------------------------------
+ Result
+   One-Time Filter: (InitPlan 2).col1
+   CTE x
+     ->  Seq Scan on t t_1
+   InitPlan 2
+     ->  Result
+           One-Time Filter: false
+   ->  Seq Scan on t
+         Filter: (a = 1)
+(9 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from x where null::bool order by a;
+           QUERY PLAN           
+--------------------------------
+ Sort
+   Sort Key: a
+   CTE x
+     ->  Seq Scan on t
+   ->  Result
+         One-Time Filter: false
+(6 rows)
+
+explain (costs off) with x as (select a from t) select * from x x1, x x2 where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) with x as (select a from t) select * from x where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (select a from t) select * from x where false;
+               QUERY PLAN               
+----------------------------------------
+ Result (actual rows=0.00 loops=1)
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t (never executed)
+(4 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (insert into t values (0, 0) returning a) select * from x where false;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Result (actual rows=0.00 loops=1)
+   One-Time Filter: false
+   CTE x
+     ->  Insert on t (actual rows=1.00 loops=1)
+           ->  Result (actual rows=1.00 loops=1)
+(5 rows)
+
+explain (costs off) select * from pg_ls_tmpdir();
+          QUERY PLAN           
+-------------------------------
+ Function Scan on pg_ls_tmpdir
+(1 row)
+
+create view v as with x as materialized (select a from t) select a, 1 as z from x;
+CREATE VIEW
+explain (costs off) select * from v where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+explain (costs off) select * from t join v using (a) where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+explain (costs off) with x as materialized (select a from t) select * from x where false union select a from x;
+              QUERY PLAN              
+--------------------------------------
+ HashAggregate
+   Group Key: a
+   CTE x
+     ->  Seq Scan on t
+   ->  Append
+         ->  Result
+               One-Time Filter: false
+         ->  CTE Scan on x
+(8 rows)
+
+explain (costs off) with x as materialized (select a from t where b = (select 1)), y as materialized (select a from t) select * from t where a in (select a from x where false) or a in (select a from y);
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Seq Scan on t
+   Filter: ((ANY (a = (hashed SubPlan 4).col1)) OR (ANY (a = (hashed SubPlan 5).col1)))
+   CTE x
+     ->  Seq Scan on t t_1
+           Filter: (b = (InitPlan 1).col1)
+           InitPlan 1
+             ->  Result
+   CTE y
+     ->  Seq Scan on t t_2
+   SubPlan 4
+     ->  Result
+           One-Time Filter: false
+   SubPlan 5
+     ->  CTE Scan on y
+(14 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (select a from t where b = (select 1)) select * from x where false;
+                QUERY PLAN                 
+-------------------------------------------
+ Result (actual rows=0.00 loops=1)
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t (never executed)
+           Filter: (b = (InitPlan 1).col1)
+           InitPlan 1
+             ->  Result (never executed)
+(7 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (select a from t) select * from t left join x on false where t.a = 2;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Nested Loop Left Join (actual rows=1.00 loops=1)
+   Join Filter: false
+   CTE x
+     ->  Seq Scan on t t_1 (never executed)
+   ->  Seq Scan on t (actual rows=1.00 loops=1)
+         Filter: (a = 2)
+         Rows Removed by Filter: 2000
+   ->  Result (actual rows=0.00 loops=1)
+         One-Time Filter: false
+(9 rows)
+
+explain (costs off) with recursive r as (select 1 as a union all select a + 1 from r where a < 5) select * from r where false;
+            QUERY PLAN             
+-----------------------------------
+ Result
+   One-Time Filter: false
+   CTE r
+     ->  Recursive Union
+           ->  Result
+           ->  WorkTable Scan on r
+                 Filter: (a < 5)
+(7 rows)
+
+explain (costs off) with x as materialized (select a from t) insert into t (a) select a from x where false;
+           QUERY PLAN           
+--------------------------------
+ Insert on t
+   CTE x
+     ->  Seq Scan on t t_1
+   ->  Result
+         One-Time Filter: false
+(5 rows)
+
+prepare p as with x as materialized (select a from t) select * from x where false;
+PREPARE
+explain (costs off) execute p; execute p;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+   CTE x
+     ->  Seq Scan on t
+(4 rows)
+
+ a 
+---
+(0 rows)
+
+explain (costs off) select * from (with x as materialized (select a from t) select count(*), a from x group by a) s join t using (a) where false;
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+explain (costs off) with x as materialized (select a from t), y as materialized (select a, b from t) select * from t left join x on false join y using (b) where t.a > 1 order by y.a, x.a;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: y.a, a
+   CTE x
+     ->  Seq Scan on t t_1
+   CTE y
+     ->  Seq Scan on t t_2
+   ->  Hash Join
+         Hash Cond: (t.b = y.b)
+         ->  Nested Loop Left Join
+               Join Filter: false
+               ->  Seq Scan on t
+                     Filter: (a > 1)
+               ->  Result
+                     One-Time Filter: false
+         ->  Hash
+               ->  CTE Scan on y
+(16 rows)
+

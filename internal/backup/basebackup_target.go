@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -269,7 +270,7 @@ func writeServerManifest(dir string, manifest []byte) error {
 		f.Close()
 		return fmt.Errorf("could not write file \"%s\": %w", tmp, err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		return fmt.Errorf("could not fsync file \"%s\": %w", tmp, err)
 	}

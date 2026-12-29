@@ -30,7 +30,7 @@ func (p sessionPortals) Open(ctx *executor.Context, name string, plan optimizer.
 	cur := p.c.cursorCreate(name, sql, options, sess)
 	cur.whole = executor.ChangesRows(stmt)
 	if err := startPortal(ctx, cur, plan, stmt, p.c.SessCtx); err != nil {
-		p.c.cursorClose(name)
+		_ = p.c.cursorClose(name)
 		return "", err
 	}
 	return name, nil
@@ -46,7 +46,11 @@ func (p sessionPortals) Fetch(ctx *executor.Context, f *parser.FetchStmt) ([]exe
 	if !ok {
 		return nil, 0, nil, undefinedCursor(f.CursorName)
 	}
-	rows, n, err := cur.fetch(ctx.Ctx, ctx, f)
+	fetched, n, err := cur.fetch(ctx.Ctx, ctx, f)
+	if err != nil || f.Move {
+		return nil, n, cur.Schema, err
+	}
+	rows, err := fetched.all()
 	return rows, n, cur.Schema, err
 }
 
@@ -72,7 +76,11 @@ func (p sessionPortals) Next(ctx *executor.Context, name string, n int) ([]execu
 	if cur.again == nil { // not all rows of a loop are to stay in memory
 		cur.options = cur.options&^parser.CursorScroll | parser.CursorNoScroll
 	}
-	rows, err := cur.run(ctx.Ctx, ctx, true, int64(n))
+	fetched, err := cur.run(ctx.Ctx, ctx, true, int64(n), false)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := fetched.all()
 	return rows, cur.Schema, err
 }
 
@@ -93,12 +101,12 @@ func (p sessionPortals) HoldPinned(ctx *executor.Context) error {
 
 // hold is HoldPortal: the cursor reads the rest of its rows.
 func (cur *cursorEntry) hold(stmt *executor.Context) error {
-	if cur.dropped > 0 && cur.options&parser.CursorNoScroll == 0 {
+	if cur.Rows.First() > 0 && cur.options&parser.CursorNoScroll == 0 {
 		if err := cur.recall(stmt.Ctx, cur.Pos); err != nil {
 			return err
 		}
 	}
-	if err := fillCursor(stmt.Ctx, stmt, cur, -1); err != nil {
+	if err := fillCursor(stmt.Ctx, stmt, cur, -1, false); err != nil {
 		return err
 	}
 	cur.held = true

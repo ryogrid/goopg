@@ -138,7 +138,7 @@ func TestStampMovedPartitionOldTupleWritesCmax(t *testing.T) {
 			t.Error("moved-partition sentinel lost after the cmax stamp")
 		}
 		// The deleting transaction's next statement must NOT see the row.
-		if transam.TupleVisible(h, snap, deletingXID, nextStmtCurcid, nil, nil) {
+		if transam.TupleVisibleSubxact(h, snap, deletingXID, transam.NoSubxacts{}, nextStmtCurcid, nil, nil) {
 			t.Error("moved-away row still visible to its own transaction at the next command")
 		}
 	})
@@ -162,7 +162,7 @@ func TestStampMovedPartitionOldTupleWritesCmax(t *testing.T) {
 		if got := transam.GetCmax(h, nil); got != staleCmin {
 			t.Fatalf("precondition: cmax = %d, want the stale cmin %d", got, staleCmin)
 		}
-		if !transam.TupleVisible(h, snap, deletingXID, nextStmtCurcid, nil, nil) {
+		if !transam.TupleVisibleSubxact(h, snap, deletingXID, transam.NoSubxacts{}, nextStmtCurcid, nil, nil) {
 			t.Fatal("expected the pre-fix stamp to leak the moved-away row; " +
 				"if this now passes, the visibility rule changed and the fixed sub-test above may be vacuous")
 		}

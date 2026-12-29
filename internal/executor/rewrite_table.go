@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
+	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
@@ -29,12 +31,14 @@ type tableRewrite struct {
 	oldRel, newRel   storage.RelFileNode
 	oldToast         storage.RelFileNode
 	newToast         storage.RelFileNode
+	oldIndex         storage.RelFileNode // of the TOAST relation
+	newIndex         storage.RelFileNode
 	hasOld, hasToast bool // the TOAST files exist
 	scheduled        bool // the new files go at abort without our help
 }
 
 // lockForRewrite locks tbl against readers and writers to the end of the
-// transaction and waits for an autovacuum of it, which takes no lock, to end.
+// transaction and waits for a VACUUM of it that has no lock identity to end.
 func (c *Context) lockForRewrite(tbl *catalog.Table) error {
 	if tbl.ForeignServerName != "" || c.Pool == nil {
 		return c.lockRelationExclusive(c.Catalog.RelFileNode(tbl))
@@ -115,7 +119,7 @@ func (c *Context) gateRelation(tbl *catalog.Table, mode lmgr.Mode, skipLocked bo
 		if skipLocked {
 			return rel, nil, false, nil
 		}
-		if err := c.acquireRelLockMaybeTransient(rel, mode); err != nil {
+		if err := c.lockForMaintenance(rel, mode); err != nil {
 			return rel, nil, false, err
 		}
 	}
@@ -123,16 +127,22 @@ func (c *Context) gateRelation(tbl *catalog.Table, mode lmgr.Mode, skipLocked bo
 
 // newRelFileNumber draws a file number for a new version of rel from the OID
 // counter (GetNewRelFileNumber): one that has no file yet, nor one under the
-// number its TOAST relation would get. A crash can leave a file without owner.
+// numbers its TOAST relation and that one's index would get. A crash can leave a
+// file without owner.
 func newRelFileNumber(ctx *Context, rel storage.RelFileNode) storage.RelFileNode {
 	rel.Fork = storage.MainFork
-	mgr := ctx.Pool.Manager()
 	for {
 		rel.RelOid = ctx.Catalog.AllocOID()
-		if !mgr.Exists(rel) && !mgr.Exists(ToastRelFor(rel)) {
+		if !RelFileTaken(ctx.Pool.Manager(), rel) {
 			return rel
 		}
 	}
+}
+
+// RelFileTaken says whether the number of rel, or one that its TOAST relation and
+// that one's index would get, has a file.
+func RelFileTaken(mgr *storage.Manager, rel storage.RelFileNode) bool {
+	return mgr.Exists(rel) || mgr.Exists(ToastRelFor(rel)) || mgr.Exists(ToastIndexFor(rel))
 }
 
 // beginTableRewrite creates empty files for tbl and, if it has one, for its
@@ -154,7 +164,14 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 	}
 	w.newRel = newRelFileNumber(ctx, target)
 	w.newToast = ToastRelFor(w.newRel)
+	w.oldIndex, w.newIndex = ToastIndexFor(w.oldRel), ToastIndexFor(w.newRel)
 	w.hasToast = w.hasOld || catalog.TableHasToastRelation(tbl)
+	// The values that are written to them get the OID and the settings of the table.
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		im.NoteRelfilenumber(w.newRel.DBOid, w.newRel.RelOid, tbl.OID)
+		im.NoteRelfilenumber(w.newToast.DBOid, w.newToast.RelOid, tbl.ToastOID())
+		im.NoteRelfilenumber(w.newIndex.DBOid, w.newIndex.RelOid, tbl.ToastIndexOID())
+	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return nil, err
 	}
@@ -162,7 +179,11 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 		return nil, err
 	}
 	if w.hasToast {
-		if err := w.create(w.newToast, false); err != nil {
+		created := func(ctx *Context, rel storage.RelFileNode, heap bool) bool {
+			w.scheduled = createdRelationStorage(ctx, rel, heap)
+			return w.scheduled
+		}
+		if err := createToastFiles(ctx, tbl, w.newToast, w.newIndex, created); err != nil {
 			w.abandon()
 			return nil, err
 		}
@@ -184,7 +205,7 @@ func (w *tableRewrite) create(rel storage.RelFileNode, unlogged bool) error {
 	if err := ctx.Pool.CreateFile(rel); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	w.scheduled = createdRewriteStorage(ctx, rel, true)
+	w.scheduled = createdRelationStorage(ctx, rel, true)
 	if !unlogged {
 		return nil
 	}
@@ -207,6 +228,7 @@ func (w *tableRewrite) abandon() {
 	_ = removeRelationStorage(w.ctx.Pool, w.ctx.FSM, w.ctx.VM, w.newRel, true)
 	if w.hasToast {
 		_ = removeRelationStorage(w.ctx.Pool, w.ctx.FSM, w.ctx.VM, w.newToast, true)
+		_ = removeRelationStorage(w.ctx.Pool, w.ctx.FSM, w.ctx.VM, w.newIndex, false)
 	}
 }
 
@@ -214,25 +236,39 @@ func (w *tableRewrite) abandon() {
 // savepoint, switches back. The caller writes the pg_class row.
 func (w *tableRewrite) swap() error {
 	ctx, tbl := w.ctx, w.tbl
-	prevFile, prevStats := tbl.RelFileNodeOID, tbl.Stats
-	prevToast, prevToastFile := tbl.PGToastRelOID, tbl.PGToastRelFileNode
+	prevFile, prevStats, prevToast := tbl.RelFileNodeOID, tbl.Stats, tbl.Toast
+	prevToastFile, prevIndexFile, had := tbl.PGToastRelFileNode, tbl.ToastIndexFileNode, tbl.HasToast
 	if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 		sess.RecordSavepointUndo(func() {
-			tbl.RelFileNodeOID, tbl.Stats = prevFile, prevStats
-			tbl.PGToastRelOID, tbl.PGToastRelFileNode = prevToast, prevToastFile
+			tbl.RelFileNodeOID, tbl.Stats, tbl.Toast = prevFile, prevStats, prevToast
+			tbl.PGToastRelFileNode, tbl.ToastIndexFileNode, tbl.HasToast = prevToastFile, prevIndexFile, had
 			w.abandon()
 		})
 	}
 	tbl.RelFileNodeOID = w.newRel.RelOid
-	// The new file has goopg's own TOAST relation, also when a PostgreSQL
-	// server made the table.
-	tbl.PGToastRelOID, tbl.PGToastRelFileNode = 0, 0
+	// The TOAST relation of a PostgreSQL server keeps its OID, which is in the
+	// pointers.
+	if tbl.PGToastRelOID != 0 {
+		tbl.PGToastRelFileNode = w.newToast.RelOid
+	}
+	tbl.ToastIndexFileNode, tbl.HasToast = 0, w.hasToast
 	ctx.invalidateHeapFillfactor()
 	if err := dropRelationStorage(ctx, w.oldRel, true); err != nil {
 		return err
 	}
 	if w.hasOld {
-		return dropRelationStorage(ctx, w.oldToast, true)
+		if err := dropRelationStorage(ctx, w.oldToast, true); err != nil {
+			return err
+		}
+		if t, ok := toastTarget(ctx, tbl); ok && t.tbl.Stats != nil {
+			tbl.Toast.Stats = nil
+			if err := persistRelSize(ctx, t.tbl, -1, 0); err != nil {
+				return err
+			}
+		}
+	}
+	if ctx.Pool.Exists(w.oldIndex) {
+		return dropRelationStorage(ctx, w.oldIndex, false)
 	}
 	return nil
 }
@@ -297,9 +333,8 @@ func appendPageCopy(ctx *Context, rel storage.RelFileNode, want storage.BlockNum
 	return nil
 }
 
-// copyToast copies the old TOAST file to the new one page by page. The values
-// keep their identifiers, so the pointers in the rows stay valid. Looking each
-// value up instead would read the whole TOAST relation for every value.
+// copyToast copies the old TOAST relation to the new one page by page. The values keep their identifiers, so the pointers in the rows stay
+// valid.
 func (w *tableRewrite) copyToast() error {
 	if !w.hasOld {
 		return nil
@@ -319,6 +354,34 @@ func (w *tableRewrite) copyToast() error {
 		if err := appendPageCopy(w.ctx, w.newToast, blk, buf); err != nil {
 			return err
 		}
+	}
+	return w.indexToast()
+}
+
+// forgetToasted deletes the value that d, a column of an old row, points to from the
+// new TOAST relation: the new row has another one.
+func (w *tableRewrite) forgetToasted(d Datum) error {
+	if d.Kind != KindToastPointer {
+		return nil
+	}
+	ptr, err := varatt.ParsePointer(d.Buf)
+	if err != nil {
+		return &ExecError{Code: "XX001", Message: err.Error()}
+	}
+	return toastDelete(w.ctx, w.newRel, ptr)
+}
+
+// indexToast builds the index of the new TOAST relation after the chunks have
+// been copied to it.
+func (w *tableRewrite) indexToast() error {
+	entries, err := toastIndexEntries(w.ctx, w.newToast)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	opts := toastIndexOptions(w.ctx)
+	opts.CreateXID = w.ctx.Tx.XID
+	if _, err := nbtree.BulkCreateWithOptions(w.ctx.Pool, w.newIndex, entries, opts); err != nil {
+		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	return nil
 }
@@ -372,7 +435,7 @@ func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64, checkUnique 
 	for _, idx := range idxs {
 		delete(o.ctx.pgKeyDescCache, idx.OID)
 	}
-	if err := (&reindexOp{ctx: o.ctx, skipChecks: !checkUnique}).rebuildTableIndexes(tbl, 0); err != nil {
+	if err := (&reindexOp{ctx: o.ctx, skipChecks: !checkUnique, keepToast: true}).rebuildTableIndexes(tbl, 0); err != nil {
 		return err
 	}
 	if err := setRewriteStats(o.ctx, tbl, len(idxs) > 0 && rows > 0, rows); err != nil {
@@ -439,7 +502,7 @@ func (o *ddlOp) moveIndex(idx *catalog.Index, tablespace uint32) error {
 	if err := o.ctx.Pool.CreateFile(newRel); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	scheduled := createdRewriteStorage(o.ctx, newRel, false)
+	scheduled := createdRelationStorage(o.ctx, newRel, false)
 	err := copyRelationPages(o.ctx, oldRel, newRel)
 	if err == nil {
 		err = buildEmptyIndexInitFork(o.ctx, idx, newRel, indexBTreeOptions(o.ctx, idx))
@@ -462,6 +525,7 @@ type columnTypeChange struct {
 	oldType   catalog.Type
 	newType   catalog.Type
 	declared  string
+	collation string
 	using     parser.Expr
 	pos       int
 	checks    []catalog.Column // the changed column, for the constraints of a domain
@@ -479,10 +543,8 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 	}
 	// The coercion has no position in the statement by now: PG evaluates it in
 	// ATRewriteTable.
-	target := c.newType.Name
-	if c.newType.IsArray {
-		target += "[]"
-	} else if using == nil && isTextTypeName(target) && src.Kind == KindString {
+	target := valueTypeName(c.newType)
+	if !c.newType.IsArray && using == nil && isTextTypeName(target) && src.Kind == KindString {
 		src = NewStringDatum(castText(ctx, c.oldType, src))
 	}
 	val, done, err := assignTyped(ctx, src, from, c.newType)
@@ -522,6 +584,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 			return err
 		}
 	}
+	if err := refuseUsedRowType(ctx, tbl); err != nil {
+		return err
+	}
 	oldCols := tbl.Columns
 	newCols := append([]catalog.Column(nil), oldCols...)
 	c.oldType = oldCols[col].Type
@@ -535,7 +600,12 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 			return err
 		}
 	} else {
-		newCols[col].Type, newCols[col].DeclaredTypeName = c.newType, c.declared
+		newCols[col].Type, newCols[col].DeclaredTypeName, newCols[col].Collation = c.newType, c.declared, c.collation
+		newCols[col].NoDims = false
+		newCols[col].Storage, newCols[col].Compression = "", "" // those of the new type
+	}
+	if err := o.checkIndexExprsOver(tbl, newCols); err != nil {
+		return err
 	}
 
 	setColumns := func() {
@@ -596,9 +666,13 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 				return (&ExecError{Code: "23502",
 					Message: fmt.Sprintf("column %q of relation %q contains null values", newCols[col].Name, tbl.Name)}).aboutColumn(tbl, newCols[col].Name)
 			}
+			old := row[col]
 			row[col] = val
 			rows++
-			return writeHeapRow(ctx, w.newRel, newCols, row)
+			if err := writeHeapRow(ctx, w.newRel, newCols, row); err != nil {
+				return err
+			}
+			return w.forgetToasted(old)
 		})
 	}()
 	if err != nil {
@@ -639,6 +713,24 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		}
 		if err := o.validateCheckConstraintRows(tbl, ck.Name, ck.Expr, true); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkIndexExprsOver parses the expressions of tbl's indexes for the new columns, as
+// ATPostAlterTypeParse does: a function may not take the new type.
+func (o *ddlOp) checkIndexExprsOver(tbl *catalog.Table, cols []catalog.Column) error {
+	altered := *tbl
+	altered.Columns = cols
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		for _, e := range idx.ColExprs {
+			if e == nil {
+				continue
+			}
+			if _, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), *e, &altered); err != nil {
+				return withoutPosition(err)
+			}
 		}
 	}
 	return nil
@@ -740,6 +832,7 @@ func (o *ddlOp) fillMatView(plan optimizer.Node, fn func(Row) error) error {
 	if err != nil {
 		return err
 	}
+	defer UseIndexReadSets(o.ctx, plan)()
 	defer op.Close()
 	if err := op.Open(o.ctx); err != nil {
 		return err
@@ -766,13 +859,12 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 	ctx := o.ctx
 	rel := ctx.Catalog.RelFileNode(tbl)
 	work := newRelFileNumber(ctx, rel)
-	workToast := ToastRelFor(work)
-	for _, r := range []storage.RelFileNode{work, workToast} {
+	for _, r := range []storage.RelFileNode{work, ToastRelFor(work), ToastIndexFor(work)} {
 		ctx.Pool.SetRelUnlogged(r, true)
 		if err := ctx.Pool.CreateFile(r); err != nil {
 			return &ExecError{Code: "XX000", Message: err.Error()}
 		}
-		createdRewriteStorage(ctx, r, true)
+		createdRelationStorage(ctx, r, true)
 		defer func() { _ = removeRelationStorage(ctx.Pool, ctx.FSM, ctx.VM, r, true) }()
 	}
 
@@ -831,7 +923,7 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 			o.processed++
 			return nil
 		}
-		return deleteHeapTuple(ctx, rel, tid)
+		return deleteHeapTuple(ctx, rel, tbl.Columns, tid)
 	})
 	if err != nil {
 		return err
@@ -863,21 +955,32 @@ func rowHasNull(row Row) bool {
 	return false
 }
 
-// deleteHeapTuple deletes one live tuple of a table no one else writes to.
-func deleteHeapTuple(ctx *Context, rel storage.RelFileNode, tid storage.ItemPointer) error {
+// deleteHeapTuple deletes one live tuple of a table no one else writes to, with its
+// values out of line.
+func deleteHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tid storage.ItemPointer) error {
 	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: tid.Block})
 	if err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	defer ctx.Pool.Unpin(s)
 	s.Lock()
-	defer s.Unlock()
 	old, err := storage.PageGetHeapTuple(s.Page(), tid.Offset)
+	var external []varatt.Pointer
+	if err == nil {
+		external, err = externalValues(ctx, cols, &old)
+	}
+	if err == nil {
+		err = setTupleDeleted(ctx, s.Page(), tid.Offset, old.Header, effectiveWriterXID(ctx))
+	}
+	if err == nil {
+		err = markHeapDeleteDirtyAndClearVM(ctx, s, rel, tid.Block, tid.Offset, effectiveWriterXID(ctx), nil)
+	}
+	s.Unlock()
+	ctx.Pool.Unpin(s)
 	if err != nil {
+		if _, ok := err.(*ExecError); ok {
+			return err
+		}
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	if err := setTupleDeleted(ctx, s.Page(), tid.Offset, old.Header, effectiveWriterXID(ctx)); err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
-	}
-	return markHeapDeleteDirtyAndClearVM(ctx, s, rel, tid.Block, tid.Offset, effectiveWriterXID(ctx), nil)
+	return toastDeleteReplaced(ctx, rel, cols, external, nil)
 }

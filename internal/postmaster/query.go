@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -76,7 +78,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	defer s.logDuration(stmtStart, wasLogged, "simple", trimmed, sess, connTx)
 
 	matchable := strings.TrimRight(trimmed, ";")
-	matchable = strings.TrimSpace(matchable)
+	matchable = dropSessionScope(strings.TrimSpace(matchable))
 
 	// Multi-statement queries (internal ';' after stripping trailing ones)
 	// must go through the parser-based executor so each statement is parsed
@@ -98,6 +100,10 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// gate stays: it is the one that covers each statement of a multi-statement
 	// message, which this single-statement gate deliberately does not touch.
 	if connTx != nil && connTx.IsFailed() && !allowedInAbortedBlock(upper) {
+		// Raw parsing comes first in exec_simple_query, so a syntax error is one here too.
+		if _, err := parser.Parse(trimmed); err != nil && s.cfg.hasStorage() {
+			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
+		}
 		return s.writeQueryError(w, "25P02", abortedBlockMessage)
 	}
 
@@ -147,10 +153,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// setup_connection issues `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ,
 	// READ ONLY`. The "TRANSACTION " trailing space distinguishes this from the
 	// transaction_timeout GUC ("SET TRANSACTION_TIMEOUT ...").
-	case strings.HasPrefix(upper, "SET TRANSACTION "),
-		strings.HasPrefix(upper, "SET LOCAL TRANSACTION "),
-		strings.HasPrefix(upper, "SET SESSION TRANSACTION "),
-		strings.HasPrefix(upper, "SET SESSION CHARACTERISTICS "):
+	case isSetTransaction(upper):
 		if s.cfg.hasStorage() {
 			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
 		}
@@ -260,6 +263,9 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	case strings.HasPrefix(upper, "SET LOCAL "):
+		if _, _, ok := splitSet(matchable[len("SET LOCAL "):]); !ok && s.cfg.hasStorage() {
+			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts) // the syntax error
+		}
 		return s.handleSet(w, sess, matchable[len("SET LOCAL "):], true)
 	// SET SESSION AUTHORIZATION name — track non-superuser role for privilege checks.
 	// Must be checked before the generic "SET " case so splitSet doesn't mis-parse
@@ -303,6 +309,9 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	case strings.HasPrefix(upper, "SET "):
+		if _, _, ok := splitSet(matchable[len("SET "):]); !ok && s.cfg.hasStorage() {
+			return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts) // the syntax error
+		}
 		return s.handleSet(w, sess, matchable[len("SET "):], false)
 	case upper == "RESET ALL":
 		sess.ResetAll()
@@ -514,6 +523,43 @@ func (s *Server) handleSet(w *libpq.FrameWriter, sess *misc.SessionRegistry, bod
 	return w.ReadyForQuery()
 }
 
+// isSetTransaction reports whether the statement is SET TRANSACTION or SET SESSION
+// CHARACTERISTICS, with any scope, rather than a setting of such a name.
+func isSetTransaction(upper string) bool {
+	if !strings.HasPrefix(upper, "SET ") {
+		return false
+	}
+	words := strings.Fields(upper)
+	for i := 1; i < len(words)-1 && i <= 3; i++ {
+		next := words[i+1]
+		if next == "TO" || strings.HasPrefix(next, "=") {
+			return false
+		}
+		switch words[i] {
+		case "TRANSACTION", "CHARACTERISTICS":
+			return true
+		case "SESSION", "LOCAL":
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// dropSessionScope turns SET SESSION name into SET name, which means the same.
+func dropSessionScope(stmt string) string {
+	const prefix = "SET SESSION "
+	if len(stmt) < len(prefix) || !strings.EqualFold(stmt[:len(prefix)], prefix) {
+		return stmt
+	}
+	rest := strings.TrimSpace(stmt[len(prefix):])
+	word, _, _ := strings.Cut(strings.ToUpper(rest), " ")
+	if word == "TO" || strings.HasPrefix(word, "=") || word == "AUTHORIZATION" || isSetTransaction(strings.ToUpper(stmt)) {
+		return stmt
+	}
+	return "SET " + rest
+}
+
 // stripSetToOrEquals removes an optional "TO " or "=" separator from the
 // front of s, mirroring PG's generic_set grammar (gram.y:1656-1693:
 // `var_name TO var_list | var_name '=' var_list`, both also accepted for
@@ -689,6 +735,15 @@ var errQueryErrorSent = errors.New("server: error response sent to client")
 // backend exits). See shutdownEndsStatement.
 var errShutdownSent = errors.New("server: shutdown message sent to client")
 
+// characterPosition turns pos, a byte offset into query counted from 1, into
+// the count of characters that clients expect (parser_errposition).
+func characterPosition(query string, pos int) int {
+	if pos <= 0 || pos-1 > len(query) {
+		return pos
+	}
+	return utf8.RuneCountInString(query[:pos-1]) + 1
+}
+
 // writeQueryError emits an ErrorResponse with the given SQLSTATE plus a
 // trailing ReadyForQuery, matching how upstream finishes a failed simple
 // Query (the parse error is reported and the connection stays open).
@@ -712,8 +767,12 @@ func (s *Server) writeQueryError(w *libpq.FrameWriter, code errcodes.Code, msg s
 	}
 	fields = append(fields, extra...)
 	var detail, hint, errCtx string
-	for _, f := range extra {
+	for i, f := range extra {
 		switch f.Code {
+		case libpq.FieldPosition:
+			if p, err := strconv.Atoi(f.Value); err == nil {
+				fields[len(fields)-len(extra)+i].Value = strconv.Itoa(characterPosition(w.Statement, p))
+			}
 		case libpq.FieldDetail:
 			detail = f.Value
 		case libpq.FieldHint:
@@ -754,6 +813,9 @@ func extractCString(buf []byte) (string, error) {
 // default_text_search_config looks into the catalog.
 // M0149-0009a, M0095-0004i12.
 func isTransactionReadOnlyGUCStmt(upper string) bool {
+	if !strings.HasPrefix(upper, "SHOW") && !strings.HasPrefix(upper, "SET") && !strings.HasPrefix(upper, "RESET") {
+		return false // before the work below, which every statement would pay for
+	}
 	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
 	if len(f) < 2 {
 		return false

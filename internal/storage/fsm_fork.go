@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // FSM fork page layout (mirrors PG fsm_internals.h / fsmpage.c).
@@ -269,14 +270,14 @@ func (w *forkWriter) flush() error {
 	w.pending = nil
 	if w.sync {
 		for _, p := range pending {
-			_ = syncFileRangeHint(p.tmp) // only starts the writes early
+			_ = syncFileRangeHint(p.tmp, 0, 0) // only starts the writes early
 		}
 	}
 	var failed error
 	for _, p := range pending {
 		var err error
 		if w.sync && failed == nil {
-			err = p.tmp.Sync()
+			err = file.Sync(p.tmp)
 		}
 		if cerr := p.tmp.Close(); err == nil {
 			err = cerr
@@ -344,11 +345,7 @@ func ReadFSMFork(path string) ([]uint16, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	if len(data)%BlockSize != 0 {
-		return nil, fmt.Errorf("fsm fork: %q: size %d not a multiple of page size %d", path, len(data), BlockSize)
-	}
-
-	numPages := len(data) / BlockSize
+	numPages := int(wholeBlocks(int64(len(data)))) // without a partial page at the end
 	if numPages == 0 {
 		return nil, nil
 	}

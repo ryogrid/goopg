@@ -9,6 +9,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // PostgresCatalogsAtBase5Feature marks a cluster whose `postgres`-namespace
@@ -135,7 +136,7 @@ func copyFileSync(src, dst string) error {
 		out.Close()
 		return err
 	}
-	if err := out.Sync(); err != nil {
+	if err := file.Sync(out); err != nil {
 		out.Close()
 		return err
 	}
@@ -151,5 +152,5 @@ func fsyncDir(dir string) error {
 		return err
 	}
 	defer d.Close()
-	return d.Sync()
+	return file.Sync(d)
 }

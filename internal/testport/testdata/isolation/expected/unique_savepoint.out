@@ -1,0 +1,4630 @@
+Parsed test spec with 3 sessions
+
+starting permutation: wb wsp wi oi wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi oi wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oi: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi oi wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi oi wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oi: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi oi wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wr: ROLLBACK;
+step oi: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi ok wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi ok wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ok: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wi ok wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi ok wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wi ok wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wr: ROLLBACK;
+step ok: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wi od wc rd
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step od: INSERT INTO ud VALUES (90, 9); <waiting ...>
+step wc: COMMIT;
+step od: <... completed>
+ERROR:  duplicate key value violates unique constraint "ud_d_key"
+step rd: SELECT * FROM ud ORDER BY id;
+id|d
+--+-
+ 9|9
+(1 row)
+
+
+starting permutation: wb wsp wi od wrb wc rd
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step od: INSERT INTO ud VALUES (90, 9); <waiting ...>
+step wrb: ROLLBACK TO a;
+step od: <... completed>
+step wc: COMMIT;
+step rd: SELECT * FROM ud ORDER BY id;
+id|d
+--+-
+90|9
+(1 row)
+
+
+starting permutation: wb wsp wi od wrel wc rd
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step od: INSERT INTO ud VALUES (90, 9); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step od: <... completed>
+ERROR:  duplicate key value violates unique constraint "ud_d_key"
+step rd: SELECT * FROM ud ORDER BY id;
+id|d
+--+-
+ 9|9
+(1 row)
+
+
+starting permutation: wb wsp wi od wrel wr rd
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step od: INSERT INTO ud VALUES (90, 9); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step od: <... completed>
+step rd: SELECT * FROM ud ORDER BY id;
+id|d
+--+-
+90|9
+(1 row)
+
+
+starting permutation: wb wsp wi od wr rd
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step od: INSERT INTO ud VALUES (90, 9); <waiting ...>
+step wr: ROLLBACK;
+step od: <... completed>
+step rd: SELECT * FROM ud ORDER BY id;
+id|d
+--+-
+90|9
+(1 row)
+
+
+starting permutation: wb wsp wi odn wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odn: <... completed>
+id|k|n
+--+-+-
+(0 rows)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi odn wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odn: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi odn wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odn: <... completed>
+id|k|n
+--+-+-
+(0 rows)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi odn wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odn: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi odn wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wr: ROLLBACK;
+step odn: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi odu wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odu: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+
+starting permutation: wb wsp wi odu wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi odu wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odu: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+
+starting permutation: wb wsp wi odu wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi odu wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wr: ROLLBACK;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi oduk wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step oduk: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+
+starting permutation: wb wsp wi oduk wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step oduk: <... completed>
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wi oduk wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oduk: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+
+starting permutation: wb wsp wi oduk wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oduk: <... completed>
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wi oduk wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wr: ROLLBACK;
+step oduk: <... completed>
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wi oca wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wc: COMMIT;
+step oca: <... completed>
+caught
+------
+ 23505
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi oca wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wsp wi oca wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oca: <... completed>
+caught
+------
+ 23505
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi oca wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wsp wi oca wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wr: ROLLBACK;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wsp wi oup wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wc: COMMIT;
+step oup: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi oup wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wrb: ROLLBACK TO a;
+step oup: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wi oup wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oup: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi oup wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oup: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wi oup wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wr: ROLLBACK;
+step oup: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wk ok wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|9|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 2|2|0
+ 1|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wk ok wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ok: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wk ok wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|9|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 2|2|0
+ 1|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wk ok wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wk ok1 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok1: INSERT INTO us VALUES (90, 1, 1); <waiting ...>
+step wc: COMMIT;
+step ok1: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|9|0
+ 2|2|0
+90|1|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+90|1|1
+ 2|2|0
+ 1|9|0
+(3 rows)
+
+
+starting permutation: wb wsp wk ok1 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok1: INSERT INTO us VALUES (90, 1, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ok1: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wk ok1 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok1: INSERT INTO us VALUES (90, 1, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step ok1: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|9|0
+ 2|2|0
+90|1|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+90|1|1
+ 2|2|0
+ 1|9|0
+(3 rows)
+
+
+starting permutation: wb wsp wk ok1 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step ok1: INSERT INTO us VALUES (90, 1, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok1: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wk oduk wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step oduk: <... completed>
+id|k|  n
+--+-+---
+ 1|9|100
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|9|100
+ 2|2|  0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 2|2|  0
+ 1|9|100
+(2 rows)
+
+
+starting permutation: wb wsp wk oduk wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step oduk: <... completed>
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wk oduk wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oduk: <... completed>
+id|k|  n
+--+-+---
+ 1|9|100
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|9|100
+ 2|2|  0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 2|2|  0
+ 1|9|100
+(2 rows)
+
+
+starting permutation: wb wsp wk oduk wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oduk: <... completed>
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wk oup wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wc: COMMIT;
+step oup: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|9|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 2|2|0
+ 1|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wk oup wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wrb: ROLLBACK TO a;
+step oup: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wk oup wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oup: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|9|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 2|2|0
+ 1|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wk oup wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wk: UPDATE us SET k = 9 WHERE id = 1;
+step oup: UPDATE us SET k = 9 WHERE id = 2; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oup: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|9|0
+(2 rows)
+
+
+starting permutation: wb wsp wh oi2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+
+starting permutation: wb wsp wh oi2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oi2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wh oi2 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oi2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+
+starting permutation: wb wsp wh oi2 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oi2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wh ok2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wc: COMMIT;
+step ok2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+
+starting permutation: wb wsp wh ok2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ok2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wh ok2 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step ok2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|5
+(2 rows)
+
+
+starting permutation: wb wsp wh ok2 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wh odu2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|105
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+
+starting permutation: wb wsp wh odu2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+
+starting permutation: wb wsp wh odu2 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|105
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+
+starting permutation: wb wsp wh odu2 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|100
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+
+starting permutation: wb wsp wd oi2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi2: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+
+starting permutation: wb wsp wd oi2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oi2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wd oi2 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oi2: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+
+starting permutation: wb wsp wd oi2 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step oi2: INSERT INTO us VALUES (2, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oi2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wd ok2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wc: COMMIT;
+step ok2: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+90|2|1
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+90|2|1
+(2 rows)
+
+
+starting permutation: wb wsp wd ok2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ok2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wd ok2 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step ok2: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+90|2|1
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+90|2|1
+(2 rows)
+
+
+starting permutation: wb wsp wd ok2 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step ok2: INSERT INTO us VALUES (90, 2, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok2: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wd odu2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odu2: <... completed>
+id| k|n
+--+--+-
+ 2|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+
+starting permutation: wb wsp wd odu2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|100
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+
+starting permutation: wb wsp wd odu2 wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odu2: <... completed>
+id| k|n
+--+--+-
+ 2|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|90|1
+(2 rows)
+
+
+starting permutation: wb wsp wd odu2 wrel wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wd: DELETE FROM us WHERE id = 2;
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|100
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+
+starting permutation: wb wsp wn on wc rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step on: INSERT INTO un VALUES (1, NULL); <waiting ...>
+step wc: COMMIT;
+step on: <... completed>
+ERROR:  duplicate key value violates unique constraint "un_a_b_key"
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn on wrb wc rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step on: INSERT INTO un VALUES (1, NULL); <waiting ...>
+step wrb: ROLLBACK TO a;
+step on: <... completed>
+step wc: COMMIT;
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn on wrel wc rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step on: INSERT INTO un VALUES (1, NULL); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step on: <... completed>
+ERROR:  duplicate key value violates unique constraint "un_a_b_key"
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn on wrel wr rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step on: INSERT INTO un VALUES (1, NULL); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step on: <... completed>
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn odnn wc rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step odnn: INSERT INTO un VALUES (1, NULL) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odnn: <... completed>
+a|b
+-+-
+(0 rows)
+
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn odnn wrb wc rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step odnn: INSERT INTO un VALUES (1, NULL) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odnn: <... completed>
+a|b
+-+-
+1| 
+(1 row)
+
+step wc: COMMIT;
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn odnn wrel wc rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step odnn: INSERT INTO un VALUES (1, NULL) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odnn: <... completed>
+a|b
+-+-
+(0 rows)
+
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wn odnn wrel wr rn
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wn: INSERT INTO un VALUES (1, NULL);
+step odnn: INSERT INTO un VALUES (1, NULL) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odnn: <... completed>
+a|b
+-+-
+1| 
+(1 row)
+
+step rn: SELECT * FROM un ORDER BY a;
+a|b
+-+-
+1| 
+(1 row)
+
+
+starting permutation: wb wsp wsp2 wi oi wrb2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wsp2: SAVEPOINT b;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrb2: ROLLBACK TO b;
+step oi: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi wsp2 wh odu wrb2 wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wsp2: SAVEPOINT b;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb2: ROLLBACK TO b;
+step wc: COMMIT;
+step odu: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  0
+ 9|9|109
+(3 rows)
+
+
+starting permutation: wb wsp wsp2 wi oi wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wsp2: SAVEPOINT b;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oi: <... completed>
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wi wsp2 wh odu wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wsp2: SAVEPOINT b;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wsp2 wi oi wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wsp2: SAVEPOINT b;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi wsp2 wh odu wrel wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wsp2: SAVEPOINT b;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odu: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  5
+ 9|9|109
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|  5
+ 9|9|109
+(3 rows)
+
+
+starting permutation: wb wsp wf oi wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf oi wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wf oi r ri
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wcf oi wc r ri
+step wb: BEGIN;
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wcs oi wc r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcs oi wr r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wr: ROLLBACK;
+step oi: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wcf oi r ri
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf ok wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step ok: INSERT INTO us VALUES (90, 9, 1);
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wf ok wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step ok: INSERT INTO us VALUES (90, 9, 1);
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wf ok r ri
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step ok: INSERT INTO us VALUES (90, 9, 1);
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wcf ok wc r ri
+step wb: BEGIN;
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step ok: INSERT INTO us VALUES (90, 9, 1);
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wcs ok wc r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcs ok wr r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wr: ROLLBACK;
+step ok: <... completed>
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wcf ok r ri
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step ok: INSERT INTO us VALUES (90, 9, 1);
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wf odn wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf odn wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wf odn r ri
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wcf odn wc r ri
+step wb: BEGIN;
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wcs odn wc r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odn: <... completed>
+id|k|n
+--+-+-
+(0 rows)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcs odn wr r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *; <waiting ...>
+step wr: ROLLBACK;
+step odn: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wcf odn r ri
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf odu wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf odu wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wf odu r ri
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wcf odu wc r ri
+step wb: BEGIN;
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wcs odu wc r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odu: <... completed>
+id|k| n
+--+-+--
+ 9|9|99
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|99
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|99
+(3 rows)
+
+
+starting permutation: wb wcs odu wr r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wr: ROLLBACK;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wcf odu r ri
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf oduk wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wf oduk wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wf oduk r ri
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wcf oduk wc r ri
+step wb: BEGIN;
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wcs oduk wc r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step oduk: <... completed>
+id|k| n
+--+-+--
+ 9|9|99
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|99
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|99
+(3 rows)
+
+
+starting permutation: wb wcs oduk wr r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wr: ROLLBACK;
+step oduk: <... completed>
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wcf oduk r ri
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wsp wf oca wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oca: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wsp wf oca wr r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oca: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wf oca r ri
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oca: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcf oca wc r ri
+step wb: BEGIN;
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step oca: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcs oca wc r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step oca: SELECT caught(9, false); <waiting ...>
+step wc: COMMIT;
+step oca: <... completed>
+caught
+------
+ 23505
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcs oca wr r ri
+step wb: BEGIN;
+step wcs: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step oca: SELECT caught(9, false); <waiting ...>
+step wr: ROLLBACK;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wcf oca r ri
+step wcf: SELECT caught(9, true);
+caught
+------
+ 22012
+(1 row)
+
+step oca: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wcd oi ok1 wc r ri
+step wb: BEGIN;
+step wcd: SELECT caught(1, false);
+caught
+------
+ 23505
+(1 row)
+
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step ok1: INSERT INTO us VALUES (90, 1, 1);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wf wrb wi oi wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step wrb: ROLLBACK TO a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi wrb wi oi wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wrb: ROLLBACK TO a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: wb wsp wi wrb oi wi wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wrb: ROLLBACK TO a;
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi oi wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi oi wrb wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oi: <... completed>
+step wc: COMMIT;
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi oi wrel wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oi: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi oi wrel wr orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oi: <... completed>
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi oi wrel wr oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oi: INSERT INTO us VALUES (9, 90, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oi: <... completed>
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi ok wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi ok wrb wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrb: ROLLBACK TO a;
+step ok: <... completed>
+step wc: COMMIT;
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi ok wrel wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step ok: <... completed>
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi ok wrel wr orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok: <... completed>
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi ok wrel wr oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step ok: INSERT INTO us VALUES (90, 9, 1); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step ok: <... completed>
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi odu wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wc: COMMIT;
+step odu: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi odu wrb wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wc: COMMIT;
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi odu wrel wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step odu: <... completed>
+id|k|  n
+--+-+---
+ 9|9|109
+(1 row)
+
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi odu wrel wr orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi odu wrel wr oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step odu: <... completed>
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi oca wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wc: COMMIT;
+step oca: <... completed>
+caught
+------
+ 23505
+(1 row)
+
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi oca wrb wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrb: ROLLBACK TO a;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step wc: COMMIT;
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi oca wrel wc orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrel: RELEASE a;
+step wc: COMMIT;
+step oca: <... completed>
+caught
+------
+ 23505
+(1 row)
+
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+ 9|9|9
+(3 rows)
+
+
+starting permutation: ob osp wb wsp wi oca wrel wr orb oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step orb: ROLLBACK TO x;
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: ob osp wb wsp wi oca wrel wr oc r ri
+step ob: BEGIN;
+step osp: INSERT INTO un VALUES (0, 0); SAVEPOINT x;
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step oca: SELECT caught(9, false); <waiting ...>
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step oca: <... completed>
+caught  
+--------
+inserted
+(1 row)
+
+step oc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wf oi wr r ri
+step wb: BEGIN;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wf ok wr r ri
+step wb: BEGIN;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step ok: INSERT INTO us VALUES (90, 9, 1);
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wf odn wr r ri
+step wb: BEGIN;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odn: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT DO NOTHING RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wf odu wr r ri
+step wb: BEGIN;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu: INSERT INTO us VALUES (9, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id| k|n
+--+--+-
+ 9|90|1
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wf oduk wr r ri
+step wb: BEGIN;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oduk: INSERT INTO us VALUES (90, 9, 1) ON CONFLICT (k) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|n
+--+-+-
+90|9|1
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+90|9|1
+(3 rows)
+
+
+starting permutation: wb wf oca wr r ri
+step wb: BEGIN;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oca: SELECT caught(9, false);
+caught  
+--------
+inserted
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k| n
+--+-+--
+ 1|1| 0
+ 2|2| 0
+ 9|9|-1
+(3 rows)
+
+
+starting permutation: wb wh wf odu2 wr r ri
+step wb: BEGIN;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|  n
+--+-+---
+ 2|2|100
+(1 row)
+
+step wr: ROLLBACK;
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+
+starting permutation: wb wsp wh wf odu2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *;
+id|k|  n
+--+-+---
+ 2|2|100
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|100
+(2 rows)
+
+
+starting permutation: wb wh wsp wf odu2 wrb wc r ri
+step wb: BEGIN;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|105
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+
+starting permutation: wb wsp wh wrel wsp wf odu2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wh: UPDATE us SET n = 5 WHERE id = 2;
+step wrel: RELEASE a;
+step wsp: SAVEPOINT a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step odu2: INSERT INTO us VALUES (2, 90, 1) ON CONFLICT (id) DO UPDATE SET n = us.n + 100 RETURNING *; <waiting ...>
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step odu2: <... completed>
+id|k|  n
+--+-+---
+ 2|2|105
+(1 row)
+
+step r: SELECT * FROM us ORDER BY id;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|  n
+--+-+---
+ 1|1|  0
+ 2|2|105
+(2 rows)
+
+
+starting permutation: wb wd wf oi2 wc r ri
+step wb: BEGIN;
+step wd: DELETE FROM us WHERE id = 2;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_k_key"
+step oi2: INSERT INTO us VALUES (2, 90, 1);
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id|k|n
+--+-+-
+ 1|1|0
+ 2|2|0
+(2 rows)
+
+
+starting permutation: wb wsp wi wrel wf oi wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wrel: RELEASE a;
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+
+starting permutation: wb wsp wsp2 wi wf oi wrb2 wrb wc r ri
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step wsp2: SAVEPOINT b;
+step wi: INSERT INTO us VALUES (9, 9, 9); INSERT INTO ud VALUES (9, 9);
+step wf: INSERT INTO us VALUES (9, 1, 9);
+ERROR:  duplicate key value violates unique constraint "us_pkey"
+step oi: INSERT INTO us VALUES (9, 90, 1);
+step wrb2: ROLLBACK TO b;
+step wrb: ROLLBACK TO a;
+step wc: COMMIT;
+step r: SELECT * FROM us ORDER BY id;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+
+step ri: SET enable_seqscan = off; SELECT * FROM us WHERE k > 0 ORDER BY k; RESET enable_seqscan;
+id| k|n
+--+--+-
+ 1| 1|0
+ 2| 2|0
+ 9|90|1
+(3 rows)
+

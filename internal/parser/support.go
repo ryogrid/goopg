@@ -9,7 +9,6 @@ import (
 
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
-	"github.com/goopg/goopg/internal/utils/adt/similarto"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -25,11 +24,11 @@ type qname struct {
 	pos   int // absolute offset of the FIRST part
 }
 
-// distinctInfo carries opt_all_distinct's result (upstream splits this into
-// opt_all_clause + distinct_clause; see pg_grammar.y note).
-type distinctInfo struct {
+// selectHead is what stands between SELECT and INTO or FROM.
+type selectHead struct {
 	distinct bool
-	on       []Expr // DISTINCT ON list (P1.3)
+	on       []Expr // DISTINCT ON list
+	targets  []ResTarget
 }
 
 // columnRefFromParts interprets 1..3 parts as column / table.column /
@@ -79,10 +78,10 @@ func rangeVarFromName(q qname, alias string) RangeVar {
 func foldNegate(pos int, e Expr) Expr {
 	switch v := e.(type) {
 	case *IntegerConst:
-		v.Value = -v.Value
+		v.Value, v.pos = -v.Value, pos
 		return v
 	case *NumericConst:
-		v.Value = "-" + v.Value
+		v.Value, v.pos = "-"+v.Value, pos
 		return v
 	default:
 		return NewUnaryOp(pos, OpUnaryNeg, e)
@@ -208,6 +207,13 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 	rv.Lateral = lateral
 	rv.Columns = cols
 	return rv
+}
+
+// Unnamed reports a subquery in FROM without an alias, for which Alias has a
+// made-up name.
+func (rv *RangeVar) Unnamed() bool {
+	digits, ok := strings.CutPrefix(rv.Alias, "__sq_")
+	return ok && rv.Subquery != nil && digits != "" && strings.Trim(digits, "0123456789abcdef") == ""
 }
 
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
@@ -535,51 +541,6 @@ func joinLegacyTokens(l yyLexer, from, to int) string {
 	return b.String()
 }
 
-// substringSimilar ports buildSubstringSimilar (select.go): SUBSTRING(str
-// SIMILAR pattern ESCAPE esc) with LITERAL pattern and escape is folded at
-// parse time into substring(str, <POSIX regex>::text) through the shared
-// similarto converter; a NULL pattern or escape folds to NULL; a non-literal
-// operand is the same error legacy raises.
-func substringSimilar(l yyLexer, pos int, str, pat, esc Expr) Expr {
-	// A NULL subject makes the whole call NULL, before the pattern is even
-	// looked at (legacy buildSubstringSimilar).
-	if _, strNull, strOK := literalValue(str); strOK && strNull {
-		return NewNullConst(pos)
-	}
-	patVal, patNull, patOK := literalValue(pat)
-	escVal, escNull, escOK := literalValue(esc)
-	ls, _ := l.(*lexerState)
-	if !patOK || !escOK {
-		if ls != nil && ls.err == nil {
-			ls.err = &SyntaxError{Message: "SUBSTRING(... SIMILAR ... ESCAPE ...) with non-literal operands is not yet supported", Raw: true, Pos: pos}
-		}
-		return NewNullConst(pos)
-	}
-	if patNull || escNull {
-		return NewNullConst(pos)
-	}
-	folded, err := foldSubstringSimilar(str, patVal, escVal, pos)
-	if err != nil {
-		if se, ok := err.(*SyntaxError); ok {
-			raiseErr(l, se)
-		} else if ls != nil && ls.err == nil {
-			ls.err = &SyntaxError{Message: err.Error(), Raw: true, Pos: pos}
-		}
-		return NewNullConst(pos)
-	}
-	return folded
-}
-
-func literalValue(e Expr) (string, bool, bool) {
-	switch x := e.(type) {
-	case *StringConst:
-		return x.Value, false, true
-	case *NullConst:
-		return "", true, true
-	}
-	return "", false, false
-}
-
 
 // setop machinery types live here so grammar actions stay tiny.
 type opSpec struct {
@@ -657,33 +618,30 @@ type cteItem struct{ cte *CommonTableExpr }
 //
 //	x >= low AND x <= high
 //	SYMMETRIC: (x>=low AND x<=high) OR (x>=high AND x<=low)
-//	NOT: NOT(<the above>)
+//	NOT: x < low OR x > high (transformAExprBetween)
+//	NOT SYMMETRIC: (x<low OR x>high) AND (x<high OR x>low)
+//
 // buildBetween takes the BETWEEN keyword's own offset: select.go desugars the
 // form into comparisons anchored there, not at the left operand.
 func buildBetween(pos int, left Expr, low, high Expr, negated, symmetric bool) Expr {
-	ge := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpGe, a, b)
-	}
-	le := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpLe, a, b)
-	}
-	and := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpAnd, a, b)
-	}
-	or := func(a, b Expr) Expr {
-		return NewBinaryOp(pos, OpOr, a, b)
-	}
-
-	var tree Expr
-	if symmetric {
-		tree = or(and(ge(left, low), le(left, high)), and(ge(left, high), le(left, low)))
-	} else {
-		tree = and(ge(left, low), le(left, high))
-	}
+	above, below, both, either := OpGe, OpLe, OpAnd, OpOr
 	if negated {
-		return NewUnaryOp(pos, OpNot, tree)
+		above, below, both, either = OpLt, OpGt, OpOr, OpAnd
 	}
-	return tree
+	within := func(low, high Expr) Expr {
+		return NewBinaryOp(pos, both, NewBinaryOp(pos, above, left, low), NewBinaryOp(pos, below, left, high))
+	}
+	if symmetric {
+		return NewBinaryOp(pos, either, within(low, high), within(high, low))
+	}
+	return within(low, high)
+}
+
+// IsBetween reports whether x was written as [NOT] BETWEEN.
+func IsBetween(x *BinaryOp) bool {
+	l, left := x.Left.(*BinaryOp)
+	r, right := x.Right.(*BinaryOp)
+	return left && right && (x.Op == OpAnd || x.Op == OpOr) && x.pos > 0 && l.pos == x.pos && r.pos == x.pos
 }
 
 
@@ -713,33 +671,6 @@ func overlapsCall(l yyLexer, pos int, left, right Expr) Expr {
 	return call
 }
 
-// buildSimilarTo ports select.go:4031 constant folding for SIMILAR TO.
-func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool) Expr {
-	patVal, patNull, patOK := similarToLiteralValue(pattern)
-	escVal, escNull, escOK := similarto.DefaultEscape, false, true
-	if escape != nil {
-		escVal, escNull, escOK = similarToLiteralValue(escape)
-	}
-	if !patOK || !escOK {
-		return NewSimilarToPattern(pos, left, pattern, escape, negate)
-	}
-	if patNull || escNull {
-		return NewNullConst(pos)
-	}
-	if err := similarto.ValidateEscape(escVal); err != nil {
-		if ls, ok2 := l.(*lexerState); ok2 && ls.err == nil {
-			ls.err = &SyntaxError{Raw: true, Code: "22025", Message: "invalid escape string", Hint: "Escape string must be empty or one character."}
-		}
-		return NewNullConst(pos)
-	}
-	converted := similarto.Convert(patVal, escVal)
-	op := OpRegexMatch
-	if negate {
-		op = OpRegexNoMatch
-	}
-	return NewBinaryOp(pos, op, left, NewTypedStringLit(pos, "text", converted))
-}
-
 // binOp maps an operator spelling to its OpCode; unknown spellings raise a hard error.
 func binOp(l yyLexer, s string) OpCode {
 	if op := ParseBinaryOp(strings.TrimPrefix(s, "pg_catalog.")); op != OpUnknown {
@@ -765,7 +696,7 @@ type caseBody struct {
 // scalarSub is reserved for future use when internal/parser gains a
 // dedicated ScalarSublink Expr node type (P2.2 remainder).
 
-func lowerIdent(s string) string { return strings.ToLower(s) }
+func lowerIdent(s string) string { return downcaseIdentifier(s) }
 
 // intervalRangeOK mirrors legacy intervalRangeLowField: valid `<hi> TO <lo>`
 // pairs for the interval typmod qualifier. The stored Unit is the LOW field.
@@ -995,9 +926,15 @@ func typedLitExpr(l yyLexer, raw string, typePos, strPos int) Expr {
 	}
 	if schema != "" && schema != "pg_catalog" && args == nil {
 		// A user schema's type: typenameType checks it exists (M0149-0001h1a85).
-		return newTypedLitCast(strPos, val, ObjectName{Schema: schema, Name: name}, typePos)
+		return newTypedLitCast(strPos, val, typeObjectName(schema, name), typePos)
 	}
-	return NewCastExpr(strPos, NewStringConst(strPos, val), ObjectName{Schema: schema, Name: name}, args)
+	return NewCastExpr(strPos, NewStringConst(strPos, val), typeObjectName(schema, name), args)
+}
+
+// typeObjectName is the name of a type for a CastExpr.
+func typeObjectName(schema, name string) ObjectName {
+	schema, name = sqlkeywords.QualifyTypeName(schema, name)
+	return ObjectName{Schema: schema, Name: name}
 }
 
 func typedLitParts(s string) (typ, val string) {
@@ -1008,7 +945,7 @@ func typedLitParts(s string) (typ, val string) {
 }
 
 // partFrameBound / partFrameExtent / partFrameExcl are grammar carriers for
-// window frame clauses (support-carrier pattern: joinSpec, distinctInfo).
+// window frame clauses (support-carrier pattern: joinSpec, selectHead).
 type partFrameBound struct {
 	k   FrameBoundKind
 	off Expr
@@ -1240,7 +1177,7 @@ type ctTail struct {
 	modulus   int64
 	remainder int64
 	isHash    bool
-	hashPos   int
+	boundPos   int
 
 	withKv    []string
 	inherits  []ObjectName
@@ -1709,13 +1646,14 @@ type indexElem struct {
 // name form) or, for the parenthesised expression form, as a CollateExpr that
 // a_expr already absorbed; legacy records both as ColOrders[i].Collation
 // rather than as a CollateExpr node, so the wrapper is unwrapped here.
-func newIndexElem(e Expr, collation string, opclass opClassRef, desc bool, nullsFirst *bool) indexElem {
-	el := indexElem{order: IndexColOrder{Descending: desc, OpClass: opclass.name, Collation: collation}}
+func newIndexElem(e Expr, collation qname, opclass opClassRef, desc bool, nullsFirst *bool) indexElem {
+	n := objectNameFromQn(collation)
+	el := indexElem{order: IndexColOrder{Descending: desc, OpClass: opclass.name, Collation: n.Name, CollationSchema: n.Schema}}
 	if opclass.withOptions {
 		el.optsOpClass = opclass.name
 	}
 	if ce, ok := e.(*CollateExpr); ok {
-		el.order.Collation = ce.CollationName
+		el.order.Collation, el.order.CollationSchema = ce.CollationName, ce.CollationSchema
 		e = ce.Operand
 	}
 	if cr, ok := e.(*ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
@@ -1803,7 +1741,7 @@ type partBound struct {
 	// them as a third mutually exclusive shape alongside IN and FROM/TO.
 	modulus, remainder int64
 	isHash             bool
-	hashPos            int // of WITH
+	boundPos            int // of WITH
 }
 
 // truncTargets carries TRUNCATE's relation list, whose entries each have their
@@ -1831,7 +1769,7 @@ type partKey struct {
 	pos       int         // byte offset of the column token; 0 for an expression key
 	expr      Expr // expression key; nil for a plain column key
 	opClass   string
-	collation string
+	collation ObjectName
 }
 
 // newPartKey classifies one part_elem the way newIndexElem classifies an index
@@ -1839,10 +1777,10 @@ type partKey struct {
 // for M0134-0016b errposition), anything else is an EXPRESSION key. A COLLATE
 // that rode in on the expression is unwrapped into its own field, because
 // legacy records it in Collations rather than as a CollateExpr.
-func newPartKey(e Expr, pos int, collation, opClass string) partKey {
-	k := partKey{collation: collation, opClass: opClass}
+func newPartKey(e Expr, pos int, collation qname, opClass string) partKey {
+	k := partKey{collation: objectNameFromQn(collation), opClass: opClass}
 	if ce, ok := e.(*CollateExpr); ok {
-		k.collation = ce.CollationName
+		k.collation = ce.CollationRef()
 		e = ce.Operand
 	}
 	if cr, ok := e.(*ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
@@ -1868,7 +1806,15 @@ func partitionByFrom(clausePos int, method string, methodPos int, keys []partKey
 		pb.KeyColPos = append(pb.KeyColPos, k.pos)
 		pb.KeyExprs = append(pb.KeyExprs, k.expr)
 		pb.OpClasses = append(pb.OpClasses, k.opClass)
-		pb.Collations = append(pb.Collations, k.collation)
+		pb.Collations = append(pb.Collations, k.collation.Name)
+	}
+	for i, k := range keys {
+		if k.collation.Schema != "" {
+			if pb.CollationSchemas == nil {
+				pb.CollationSchemas = make([]string, len(keys))
+			}
+			pb.CollationSchemas[i] = k.collation.Schema
+		}
 	}
 	return pb
 }
@@ -2303,7 +2249,7 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	if src.partOf.Name != "" {
 		dst.partOf = src.partOf
 		dst.fromVals, dst.toVals, dst.inVals, dst.bDefault = src.fromVals, src.toVals, src.inVals, src.bDefault
-		dst.modulus, dst.remainder, dst.isHash, dst.hashPos = src.modulus, src.remainder, src.isHash, src.hashPos
+		dst.modulus, dst.remainder, dst.isHash, dst.boundPos = src.modulus, src.remainder, src.isHash, src.boundPos
 		dst.partOfElems = src.partOfElems
 	}
 	if src.onCommit != "" {
@@ -2745,17 +2691,17 @@ func tableArgs(base []FunctionArg, cols []FunctionArg) []FunctionArg {
 	return base
 }
 
-// fnConfigUnset is the sentinel a SET clause returns for the two forms legacy
-// records NO config op for: `SET x FROM CURRENT` and `SET x TO DEFAULT`
-// (function.go parseFunctionConfigSetClause returns ok=false for both).
+// fnConfigUnset is what ALTER FUNCTION ... SET SCHEMA gets for a value that is
+// none: FROM CURRENT and TO DEFAULT.
 const fnConfigUnset = "\x00\x00unset"
 
 // fnConfigVal is a function SET clause's value: the comma-joined atom text
 // legacy records plus the typed list the executor flattens with the
-// variable's flags. A nil *fnConfigVal is FROM CURRENT / TO DEFAULT.
+// variable's flags. A nil *fnConfigVal is TO DEFAULT.
 type fnConfigVal struct {
-	text string
-	args []misc.SetArg
+	text    string
+	args    []misc.SetArg
+	current bool // FROM CURRENT
 }
 
 func fnConfigOf(n any) *fnConfigVal {
@@ -2766,20 +2712,20 @@ func fnConfigOf(n any) *fnConfigVal {
 // textOrUnset is the clause text, or fnConfigUnset for FROM CURRENT / TO
 // DEFAULT (what ALTER FUNCTION ... SET SCHEMA receives for those).
 func (cv *fnConfigVal) textOrUnset() string {
-	if cv == nil {
+	if cv == nil || cv.current {
 		return fnConfigUnset
 	}
 	return cv.text
 }
 
-// op builds the SET config op for name. A nil receiver yields an op with an
-// empty value, which callers drop.
+// op builds the config op for name. SET x TO DEFAULT is RESET x
+// (update_proconfig_value).
 func (cv *fnConfigVal) op(name string) FunctionConfigOp {
 	if cv == nil {
-		return NewFunctionConfigOp(false, false, name, fnConfigUnset)
+		return NewFunctionConfigOp(true, false, name, "")
 	}
 	op := NewFunctionConfigOp(false, false, name, cv.text)
-	op.Args = cv.args
+	op.Args, op.FromCurrent = cv.args, cv.current
 	return op
 }
 
@@ -3256,11 +3202,13 @@ func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 				st.RangeSubtypeDiff = name
 			}
 		case "multirange_type_name":
-			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+			i := strings.LastIndexByte(o.val, '.')
+			st.RangeMultirangeSchema, st.RangeMultirangeName = o.val[:max(i, 0)], o.val[i+1:]
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
-			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+			i := strings.LastIndexByte(o.val, '.')
+			st.RangeCollationSchema, st.RangeCollationName = o.val[:max(i, 0)], o.val[i+1:]
 		default:
 			if st.RangeUnknownOption == "" {
 				st.RangeUnknownOption = o.key
@@ -3369,8 +3317,26 @@ type domainNullClause struct {
 	pos     int
 }
 
-func domainNull(notNull bool, name string, pos int) domainNullClause {
-	return domainNullClause{notNull: notNull, name: name, pos: pos}
+// domainConstraint is `[CONSTRAINT name] elem` of CREATE DOMAIN.
+func domainConstraint(elem any, name string, pos int) any {
+	switch x := elem.(type) {
+	case domainNullClause:
+		if x.pos = pos; x.notNull {
+			x.name = name
+		}
+		return x
+	case DomainCheckClause:
+		x.Name = name
+		return domainOp(func(d *CreateDomainStmt) { d.Checks = append(d.Checks, x) })
+	case string:
+		return domainOp(func(d *CreateDomainStmt) {
+			if d.ClauseErr == nil {
+				d.ClauseErr = &DomainClauseError{Code: "42601", Message: x + " constraints not possible for domains", Pos: pos}
+			}
+		})
+	}
+	e, _ := elem.(Expr)
+	return domainDefault(e, pos)
 }
 
 // domainCollate is CREATE DOMAIN's COLLATE clause (M0110-0001e1).
@@ -3378,24 +3344,23 @@ func domainCollate(n ObjectName) domainOp {
 	return func(d *CreateDomainStmt) { d.Collation = &n }
 }
 
-func domainDefault(e Expr) domainOp {
-	return func(d *CreateDomainStmt) { d.Default = e }
+func domainDefault(e Expr, pos int) domainOp {
+	return func(d *CreateDomainStmt) {
+		if d.Default != nil && d.ClauseErr == nil {
+			d.ClauseErr = &DomainClauseError{Code: "42601", Message: "multiple default expressions", Pos: pos}
+		}
+		d.Default = e
+	}
 }
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
 
-// domainCheck keeps the raw token join of a domain's CHECK, with VALUE
+// domainCheckText keeps the raw token join of a domain's CHECK, with VALUE
 // upper-cased and string literals re-quoted (ddl.go parseDomainCheckExpr).
 // The adapter has already folded `CHECK ( ... )` into one terminal whose pos is
 // the '(', so the body is read back out of the token stream here.
-func domainCheck(l yyLexer, name string, openParen int) domainOp {
-	expr := domainCheckText(l, openParen)
-	return func(d *CreateDomainStmt) {
-		d.Checks = append(d.Checks, DomainCheckClause{Name: name, Expr: expr})
-	}
-}
-
-// domainCheckText is the shared reader behind CREATE DOMAIN's check list and
+//
+// It is the shared reader behind CREATE DOMAIN's check list and
 // ALTER DOMAIN ADD CONSTRAINT.
 func domainCheckText(l yyLexer, openParen int) string {
 	st, ok := l.(*lexerState)
@@ -3442,18 +3407,18 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 			// typecmds.c DefineDomain CONSTR_NOTNULL / CONSTR_NULL: a second
 			// NULL-ness clause is "conflicting" when it flips the setting and
 			// "redundant" for a repeated NOT NULL. M0110-0001e.
-			if nullDefined && st.NullClauseError == nil {
+			if nullDefined && st.ClauseErr == nil {
 				switch {
 				case f.notNull && !st.NotNull, !f.notNull && st.NotNull:
-					st.NullClauseError = &DomainNullError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
+					st.ClauseErr = &DomainClauseError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
 				case f.notNull:
-					st.NullClauseError = &DomainNullError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
+					st.ClauseErr = &DomainClauseError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
 				}
 			}
 			nullDefined = true
 			st.NotNull = f.notNull
 			if f.notNull {
-				st.NotNullName = f.name
+				st.NotNullName, st.notNullAt = f.name, len(st.Checks)
 			} else {
 				st.NotNullName = ""
 			}
@@ -3580,22 +3545,10 @@ func trigTiming(word string) int {
 	return 0
 }
 
-// trigTransition is one REFERENCING entry; which side it names is decided by
-// its first word, and an unrecognised word is legacy's "expected OLD or NEW".
-type trigTransition2 struct {
-	old  bool
-	new_ bool
-	name string
-}
-
+// trigTransition is one REFERENCING entry: "old" or "new" for OLD TABLE and NEW
+// TABLE, "row" for OLD ROW and NEW ROW.
 func trigTransition(side, name string) any {
-	switch strings.ToLower(side) {
-	case "old":
-		return &trigTransition2{old: true, name: name}
-	case "new":
-		return &trigTransition2{new_: true, name: name}
-	}
-	return &trigTransition2{name: name}
+	return &TriggerTransition{Side: side, Name: name}
 }
 
 // buildTrigger assembles CREATE [CONSTRAINT] TRIGGER from the pieces the
@@ -3620,14 +3573,15 @@ func buildTrigger(pos int, name string, table ObjectName, isConstraint bool,
 		st.Deferrable, st.InitDeferred = defer_.deferrable, defer_.initDeferred
 	}
 	for _, raw := range asAnySlice(refs) {
-		r, ok := raw.(*trigTransition2)
+		r, ok := raw.(*TriggerTransition)
 		if !ok {
 			continue
 		}
-		if r.old {
-			st.OldTransitionTable = r.name
-		} else if r.new_ {
-			st.NewTransitionTable = r.name
+		st.Transitions = append(st.Transitions, *r)
+		if r.Side == "old" {
+			st.OldTransitionTable = r.Name
+		} else if r.Side == "new" {
+			st.NewTransitionTable = r.Name
 		}
 	}
 	if each != nil {
@@ -3738,12 +3692,8 @@ func alterFnSchema(name string) alterFnOp {
 
 // alterFnConfig records a SET/RESET clause. keep is false for the two forms
 // legacy drops (`FROM CURRENT`, `TO DEFAULT`).
-func alterFnConfig(op FunctionConfigOp, keep bool) alterFnOp {
-	if !keep {
-		return alterFnNoop()
-	}
-	o := op
-	return func(a *AlterFunctionStmt) { a.ConfigOps = append(a.ConfigOps, o) }
+func alterFnConfig(op FunctionConfigOp) alterFnOp {
+	return func(a *AlterFunctionStmt) { a.ConfigOps = append(a.ConfigOps, op) }
 }
 
 func applyAlterFnActions(st *AlterFunctionStmt, v any) {
@@ -3971,14 +3921,14 @@ type alterTypeOp func(*AlterTypeStmt)
 
 func altTypeAddValue(ifNotExists bool, label string, pos *enumPos) alterTypeOp {
 	return func(a *AlterTypeStmt) {
-		a.AddValue, a.IfNotExists = label, ifNotExists
+		a.AddsValue, a.AddValue, a.IfNotExists = true, label, ifNotExists
 		a.Before, a.After = pos.before, pos.after
 	}
 }
 
 func altTypeRenameValue(old, new_ string) alterTypeOp {
 	o, n := old, new_
-	return func(a *AlterTypeStmt) { a.RenameOldValue, a.RenameNewValue = o, n }
+	return func(a *AlterTypeStmt) { a.RenamesValue, a.RenameOldValue, a.RenameNewValue = true, o, n }
 }
 
 func altTypeRenameTo(name string) alterTypeOp {
@@ -4228,9 +4178,9 @@ func altViewDropDefault(pos int, col string) alterViewOp {
 	return altViewAction(pos, AlterTableDropDefault, func(a *AlterTableAction) { a.ColumnName = c })
 }
 
-func altTypeRenameAttr(old, new_ string) alterTypeOp {
+func altTypeRenameAttr(old, new_ string, cascade bool) alterTypeOp {
 	o, n := old, new_
-	return func(a *AlterTypeStmt) { a.RenameAttrOld, a.RenameAttrNew = o, n }
+	return func(a *AlterTypeStmt) { a.RenameAttrOld, a.RenameAttrNew, a.RenameAttrCascade = o, n, cascade }
 }
 
 // subscriptAfter marks a subscript whose base is a parenthesized expression
@@ -4313,7 +4263,7 @@ func castTo(l yyLexer, operand Expr, ct castType, extra []int64, pos, castPos in
 		// GenericType lookup of pg_type "char" (M0149-0001h1a37).
 		args = typmodsFor(name, args, len(args))
 	}
-	ce := NewCastExpr(castPos, operand, ObjectName{Schema: ct.schema, Name: name}, args)
+	ce := NewCastExpr(castPos, operand, typeObjectName(ct.schema, name), args)
 	ce.typePos = pos
 	return ce
 }
@@ -4354,22 +4304,6 @@ func elemsDefineColumn(elems []*tableElem, name string) bool {
 		}
 	}
 	return false
-}
-
-// substringCall builds SUBSTRING(...). The three-argument SQL:1999 spelling
-// `SUBSTRING(str FROM pattern FOR escape)` means the SIMILAR form when BOTH
-// trailing operands are string-or-NULL literals — PG disambiguates it from
-// `FROM start FOR count` by overload resolution at plan time, which goopg has
-// no machinery for, so legacy constant-folds it and so does this.
-func substringCall(l yyLexer, pos int, args []Expr) Expr {
-	if len(args) == 3 {
-		if _, _, ok1 := literalValue(args[1]); ok1 {
-			if _, _, ok2 := literalValue(args[2]); ok2 {
-				return substringSimilar(l, pos, args[0], args[1], args[2])
-			}
-		}
-	}
-	return specialFormCall(pos, "substring", args)
 }
 
 // topLevelSelect reproduces the one asymmetry in select.go's / dml.go's

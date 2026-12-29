@@ -388,7 +388,7 @@ func addPartialGroupOnlyPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggN
 		traceUpperGate("agg-upper", "refused", "gate=keys route=partialgroup")
 		return nil
 	}
-	inWidth := aggInputPGWidth(child, &unwrapped)
+	inWidth := aggInputPGWidth(child, aggNode)
 	return addPartialGroupArm(grouped, partialRel, pseed, &unwrapped, keyRefs, cp,
 		workers, d, perWorkerRows, partialGroups, finalGroups,
 		len(aggNode.GroupExprs), inWidth)
@@ -462,6 +462,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 	// than bypassed: there is genuinely no Gather left in the input, so the
 	// two-Gather hazard it protects against cannot arise.
 	scanJoinChild := child // M0146-0190: the serial input the search candidates describe
+	inWidth := aggInputPGWidth(child, aggNode)
 	if g, ok := gatherToUnwrapForPartialAgg(child); ok {
 		child = g
 		// The aggregate's B-01c input target was derived against the child
@@ -580,7 +581,6 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 
 	nAggs := len(aggNode.Aggs)
 	nGroupCols := len(aggNode.GroupExprs)
-	inWidth := aggInputPGWidth(child, aggNode)
 
 	// ── the SPLIT family, offered only for a DECOMPOSABLE aggregate ─────────
 	//
@@ -770,7 +770,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 					pathkeysForSortKeys(presortedKeys), cp, -1)
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				sortSpec := *aggNode
-				addPath(grouped, &Path{
+				addAggPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &sortSpec,
 					Rel: grouped, Rows: 1,
 					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gatheredRows, sortedGather.Cost.Startup, sortedGather.Cost.Total,
@@ -778,17 +778,17 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 					Pathkeys: sortedGather.Pathkeys, Children: []*Path{sortedGather},
 				}, partialAggNoSplitProducer)
 			}
-			workerGM, gmCrossedRows := workerSortGatherMergePath(grouped, pseed,
-				presortedKeys, cp, workers, gatheredRows)
-			if scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
+			workerGM, sorted := workerSortGatherMergePath(grouped, pseed, scanJoinChild,
+				presortedKeys, cp, workers, gatheredRows, u.catalog())
+			if workerGM != nil && scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				gmSpec := *aggNode
-				addPath(grouped, &Path{
+				addAggPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &gmSpec,
 					Rel: grouped, Rows: 1,
-					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gmCrossedRows, workerGM.Cost.Startup, workerGM.Cost.Total,
+					Cost: costAggNode(cp, aggNode, AggStrategyHashed, sorted.Rows, sorted.Cost.Startup, sorted.Cost.Total,
 						0, 1, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
-					Pathkeys: workerGM.Pathkeys, Children: []*Path{workerGM},
+					Pathkeys: sorted.Pathkeys, Children: []*Path{sorted},
 				}, partialAggGatherMergeProducer)
 			}
 		} else {
@@ -801,7 +801,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 			if keepGather {
 				// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 				plainSpec := *aggNode
-				addPath(grouped, &Path{
+				addAggPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &plainSpec,
 					Rel: grouped, Rows: 1,
 					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gatheredRows, nsGatherCost.Startup, nsGatherCost.Total,
@@ -846,7 +846,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 			sortedInput := sortPathForBounded(nsGather, pathkeysForSortKeys(gatheredKeys), cp, -1)
 			// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 			sortSpec := *aggNode
-			addPath(grouped, &Path{
+			addAggPath(grouped, &Path{
 				Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &sortSpec,
 				Rel: grouped, Rows: finalGroups,
 				Cost: costAggClause(cp, AggStrategySorted, gatheredRows, sortedInput.Cost.Startup, sortedInput.Cost.Total,
@@ -873,24 +873,24 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 		// while this arm builds the sort itself — C-19e's
 		// `createPartialSortPaths` pattern (partialsortpaths.go), whose
 		// worker-side construction this mirrors field for field.
-		workerGM, gmCrossedRows := workerSortGatherMergePath(grouped, pseed,
-			gatheredKeys, cp, workers, gatheredRows)
-		if scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
+		workerGM, sorted := workerSortGatherMergePath(grouped, pseed, scanJoinChild,
+			gatheredKeys, cp, workers, gatheredRows, u.catalog())
+		if workerGM != nil && scanJoinRelKeepsGatherMerge(scanJoinChild, seed, workerGM, cp) {
 			// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 			gmSpec := *aggNode
-			addPath(grouped, &Path{
+			addAggPath(grouped, &Path{
 				Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &gmSpec,
 				Rel: grouped, Rows: finalGroups,
-				Cost: costAggClause(cp, AggStrategySorted, gmCrossedRows, workerGM.Cost.Startup, workerGM.Cost.Total,
+				Cost: costAggClause(cp, AggStrategySorted, sorted.Rows, sorted.Cost.Startup, sorted.Cost.Total,
 					nGroupCols, finalGroups, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
-				Pathkeys: workerGM.Pathkeys, Children: []*Path{workerGM},
+				Pathkeys: sorted.Pathkeys, Children: []*Path{sorted},
 			}, partialAggGatherMergeProducer)
 		}
 	}
 	if keepGather && (groupingHashable(aggNode, presorted) || groupingSetsHashable(aggNode)) {
 		// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 		hashSpec := *aggNode
-		addPath(grouped, &Path{
+		addAggPath(grouped, &Path{
 			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &hashSpec,
 			Rel: grouped, Rows: finalGroups,
 			DisabledNodes: disabledNodesFor(!ps.EnableHashAgg, nsGather),
@@ -1023,15 +1023,18 @@ func addPartialGroupArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode *A
 			nGroupCols, finalGroups, 0, inWidth),
 		Pathkeys: gmPath.Pathkeys, Children: []*Path{gmPath},
 	}
-	addPath(grouped, finalPath, partialGroupMergeProducer)
+	addAggPath(grouped, finalPath, partialGroupMergeProducer)
 	return finalPath
 }
 
 // workerSortGatherMergePath builds the `Gather Merge -> Sort -> <partial>`
 // input the sorted no-split arms share — the R56 group-keys arm and the
 // M0146-0027 slice-6 ordered-PLAIN arm differ only in which SortKey list the
-// worker sort runs. Returns the Gather Merge path and the row count crossing
-// the merge boundary, which the caller needs for its own `costAgg` input.
+// worker sort runs. Returns the Gather Merge path and the aggregate's input.
+//
+// Those are one path unless a key is not parallel-safe: the workers sort by the
+// keys before it (get_useful_pathkeys_for_relation), and the leader finishes the
+// order with an Incremental Sort (make_ordered_path). nil if that is no key at all.
 //
 // Rows crossing the merge boundary: crossRows, the scan/join rel's rows
 // (scanJoinGatherRows), the count the no-split arm's Gather takes too.
@@ -1043,16 +1046,23 @@ func addPartialGroupArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode *A
 // (`partialPathDrivingKind` refuses Sort), while this arm builds the sort
 // itself — C-19e's `createPartialSortPaths` pattern (partialsortpaths.go),
 // whose worker-side construction this mirrors field for field.
-func workerSortGatherMergePath(grouped *RelOptInfo, pseed *Path, keys []SortKey, cp costParams, workers int, crossRows float64) (*Path, float64) {
-	workerSort := orderedPartialInput(pseed, pathkeysForSortKeys(keys), cp)
+func workerSortGatherMergePath(grouped *RelOptInfo, pseed *Path, child Node, keys []SortKey, cp costParams, workers int, crossRows float64, cat catalog.Catalog) (gm, input *Path) {
+	pathkeys := pathkeysForSortKeys(keys)
+	safe := 0
+	for safe < len(pathkeys) && isParallelSafeExpr(pathkeys[safe].Expr, cat) {
+		safe++
+	}
+	if safe < len(pathkeys) && (safe == 0 || !cp.enableIncrementalSort) {
+		return nil, nil
+	}
+	workerSort := orderedPartialInput(pseed, pathkeys[:safe], cp)
 	// `sortPathForBounded` prices ParallelSafe but never plans workers;
 	// without this the GatherMerge build below refuses the subpath
 	// (`gatherChildPlan` panics on 0 workers).
 	workerSort.ParallelWorkers = workers
-	gmCrossedRows := crossRows
-	gmCost := gatherMergeCost(cp, workerSort.Cost, workers, gmCrossedRows)
+	gmCost := gatherMergeCost(cp, workerSort.Cost, workers, crossRows)
 	workerGM := &Path{
-		Kind: PathGatherMerge, Rel: grouped, Rows: gmCrossedRows, Cost: gmCost,
+		Kind: PathGatherMerge, Rel: grouped, Rows: crossRows, Cost: gmCost,
 		// Upstream takes the subpath's own key list ("gather merge
 		// input not sufficiently sorted"); `makeGatherMergePath`
 		// copies it for the same reason.
@@ -1065,7 +1075,10 @@ func workerSortGatherMergePath(grouped *RelOptInfo, pseed *Path, keys []SortKey,
 		DisabledNodes: workerSort.DisabledNodes + disabledNodesFor(!cp.enableGatherMerge),
 		Children:      []*Path{workerSort},
 	}
-	return workerGM, gmCrossedRows
+	if safe < len(pathkeys) {
+		return workerGM, incrementalSortPathOver(grouped, workerGM, child, pathkeys, safe, cp, -1)
+	}
+	return workerGM, workerGM
 }
 
 // scanJoinGatherRows is the row count of the Gather and Gather Merge the
@@ -1227,7 +1240,8 @@ func addPartialAggSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode
 	partialSpec := *aggNode
 	partialPath := &Path{
 		Kind: PathAgg, AggStrategy: strategy, Agg: &partialSpec,
-		Rel: partialRel, Rows: partialGroups, Cost: partialCost,
+		DisabledNodes: disabledNodesFor(nGroupCols > 0 && strategy == AggStrategyHashed && !cp.enableHashAgg, pseed),
+		Rel:           partialRel, Rows: partialGroups, Cost: partialCost,
 		ParallelSafe: true, ParallelWorkers: workers,
 		Children: []*Path{pseed},
 	}
@@ -1253,15 +1267,17 @@ func addPartialAggSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode
 	// and the final function per output group.
 	// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 	finalSpec := *aggNode
+	finalWidth := partialGroupPGWidth(pseed.node, aggNode)
 	split := &Path{
 		Kind: PathFinalizeAgg, AggStrategy: strategy, Agg: &finalSpec,
-		Rel: grouped, Rows: finalGroups,
+		DisabledNodes: disabledNodesFor(nGroupCols > 0 && strategy == AggStrategyHashed && !cp.enableHashAgg, gatherPath),
+		Rel:           grouped, Rows: finalGroups,
 		Cost: costAggNode(cp, aggNode, strategy, crossedRows, gatherAbove.Startup, gatherAbove.Total,
-			nGroupCols, finalGroups, inWidth, aggClauseCosts(cp, aggNode, aggSplitFinalDeserial)),
+			nGroupCols, finalGroups, finalWidth, aggClauseCosts(cp, aggNode, aggSplitFinalDeserial)),
 		ParallelWorkers: workers,
 		Children:        []*Path{gatherPath},
 	}
-	addPath(grouped, split, partialAggSplitPathProducer)
+	addAggPath(grouped, split, partialAggSplitPathProducer)
 	return split
 }
 
@@ -1312,7 +1328,8 @@ func addPartialAggSortedSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, a
 	partialSpec := *aggNode
 	partialPath := &Path{
 		Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &partialSpec,
-		Rel: partialRel, Rows: partialGroups, Cost: partialCost,
+		DisabledNodes: disabledNodesFor(!cp.enableHashAgg, pseed),
+		Rel:           partialRel, Rows: partialGroups, Cost: partialCost,
 		ParallelSafe: true, ParallelWorkers: workers,
 		Children: []*Path{pseed},
 	}
@@ -1356,7 +1373,7 @@ func addPartialAggSortedSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, a
 		ParallelWorkers: workers,
 		Children:        []*Path{gmPath},
 	}
-	addPath(grouped, sorted, partialAggSortedSplitProducer)
+	addAggPath(grouped, sorted, partialAggSortedSplitProducer)
 	return sorted
 }
 
@@ -1432,7 +1449,7 @@ func addPartialAggSortedInputArm(grouped, partialRel *RelOptInfo, pseed *Path, a
 		ParallelWorkers: workers,
 		Children:        []*Path{gmPath},
 	}
-	addPath(grouped, sorted, partialAggSortedInputProducer)
+	addAggPath(grouped, sorted, partialAggSortedInputProducer)
 	return sorted
 }
 

@@ -1,0 +1,5 @@
+-- UPDATE, DELETE and MERGE on pg_proc and pg_constraint that find no row.
+create function f1(int) returns int language sql as 'select 1'; create table t (a int, constraint c1 check (a > 0)); create table n (x name); insert into n values ('zz');
+delete from pg_proc where false; update pg_proc set proname = 'x' where false; update pg_proc p set procost = 1 from n where p.proname = n.x; delete from pg_proc p using n where p.proname = n.x; delete from pg_proc where proname = 'nosuch'; delete from pg_constraint where conname in (select x from n); delete from pg_proc where oid = 1 returning oid;
+merge into pg_proc p using n on p.proname = n.x when matched then delete; merge into pg_proc p using n on p.proname = n.x when matched then update set procost = 3; merge into pg_constraint c using n on c.conname = n.x when matched then delete when not matched then do nothing;
+with d as (delete from pg_proc where proname = 'nosuch' returning proname) select count(*) from d; delete from pg_proc where ctid = '(0,0)'; do $$ begin delete from pg_constraint where conname = 'nosuch'; end $$;

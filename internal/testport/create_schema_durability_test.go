@@ -25,7 +25,10 @@ package testport
 // Design doc: docs/design/0110-0012-create-schema-wal-durability.md.
 
 import (
+	"database/sql"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -409,6 +412,32 @@ func TestPort_EnumSurvivesRestart(t *testing.T) {
 		t.Fatalf("DROP TYPE: %v", err)
 	}
 
+	for _, sql := range []string{
+		"CREATE TYPE b21d_none AS ENUM ()",
+		"CREATE TABLE b21d_t (id int, m b21d_mood DEFAULT 'sad', CHECK (m <> 'happy'))",
+		"CREATE VIEW b21d_v AS SELECT id, m = 'sad' AS sad FROM b21d_t WHERE m IN ('sad', 'fine')",
+		"CREATE FUNCTION b21d_f(m b21d_mood DEFAULT 'sad') RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT CASE m WHEN 'sad' THEN 'sad' END; END",
+		"ALTER TYPE b21d_mood RENAME VALUE 'sad' TO 'blue'",
+		"ALTER TYPE b21d_mood RENAME VALUE 'happy' TO 'glad'",
+	} {
+		if err := runSQLSimple(t, c, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+
+	// So many labels at one place use up the precision of float4, and all
+	// labels get new positions.
+	if err := runSQLSimple(t, c, "CREATE TYPE b21d_many AS ENUM ('a', 'z')"); err != nil {
+		t.Fatalf("CREATE b21d_many: %v", err)
+	}
+	for i := range 30 {
+		if err := runSQLSimple(t, c, fmt.Sprintf("ALTER TYPE b21d_many ADD VALUE 'n%d' AFTER 'a'", i)); err != nil {
+			t.Fatalf("ADD VALUE %d: %v", i, err)
+		}
+	}
+	const labels = "SELECT enum_range(NULL::b21d_many)::text"
+	order := queryScalar(t, c, labels)
+
 	if err := c.Stop(cluster.ShutdownFast); err != nil {
 		t.Fatalf("stop cluster: %v", err)
 	}
@@ -416,8 +445,24 @@ func TestPort_EnumSurvivesRestart(t *testing.T) {
 		t.Fatalf("restart cluster: %v", err)
 	}
 
-	if got := queryScalar(t, c, "SELECT 'happy'::b21d_mood"); got != "happy" {
-		t.Fatalf("post-restart enum cast = %q, want happy (enum not reloaded)", got)
+	if got := queryScalar(t, c, labels); got != order || !strings.HasPrefix(got, "{a,n29,n28,") {
+		t.Fatalf("labels %s, before the restart %s", got, order)
+	}
+	if got := queryScalar(t, c, "SELECT 'glad'::b21d_mood"); got != "glad" {
+		t.Fatalf("post-restart enum cast = %q, want glad (enum not reloaded)", got)
+	}
+	if got := queryScalar(t, c, "SELECT enum_range(NULL::b21d_none)::text"); got != "{}" {
+		t.Fatalf("post-restart enum without labels = %q", got)
+	}
+	// Stored expressions have the new labels.
+	if err := runSQLSimple(t, c, "INSERT INTO b21d_t (id) VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQLSimple(t, c, "INSERT INTO b21d_t VALUES (2, 'glad')"); err == nil {
+		t.Fatal("post-restart CHECK accepts 'glad'")
+	}
+	if got := queryScalar(t, c, "SELECT concat(m, sad, b21d_f(), b21d_f('fine')) FROM b21d_t JOIN b21d_v USING (id)"); got != "bluetsad" {
+		t.Fatalf("post-restart stored expressions give %q", got)
 	}
 	if got := queryScalar(t, c, "SELECT 'ecstatic'::b21d_mood"); got != "ecstatic" {
 		t.Fatalf("post-restart added value = %q, want ecstatic (ADD VALUE not durable)", got)
@@ -1177,14 +1222,23 @@ func TestPort_TablespaceSurvivesRestart(t *testing.T) {
 	mustInitStart(t, c)
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
-	// allow_in_place_tablespaces is a per-session GUC (BootVal off); keep the
-	// SET in the same simple-query batch as the CREATEs so it applies.
-	if err := runSQLSimple(t, c,
-		"SET allow_in_place_tablespaces = on;"+
-			"CREATE TABLESPACE b41_ts LOCATION '';"+
-			"CREATE TABLESPACE b41_gone LOCATION '';"+
-			"DROP TABLESPACE b41_gone"); err != nil {
-		t.Fatalf("create/drop tablespace: %v", err)
+	// One session for the setting, and a message for each statement: CREATE
+	// TABLESPACE cannot run in the implicit block of several.
+	db, err := sql.Open("postgres", c.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"SET allow_in_place_tablespaces = on",
+		"CREATE TABLESPACE b41_ts LOCATION ''",
+		"CREATE TABLESPACE b41_gone LOCATION ''",
+		"DROP TABLESPACE b41_gone",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
 	}
 
 	if err := c.Stop(cluster.ShutdownFast); err != nil {

@@ -1,0 +1,66 @@
+#### 352 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
+ Limit
+   Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-  ->  Result
+-        Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid, orders_1.cust, abs((orders_1.cust - 3))
+-              Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
++  ->  Foreign Scan on public.orders_1
++        Output: orders_1.oid, abs((orders_1.cust - 3))
++        Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
+#### 381 output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) o ORDER BY abs(cust - 3), oid LIMIT 5;
+ Limit
+   Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-  ->  Result
+-        Output: orders_1.oid, (abs((orders_1.cust - 3)))
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid, orders_1.cust, abs((orders_1.cust - 3))
+-              Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
++  ->  Foreign Scan on public.orders_1
++        Output: orders_1.oid, abs((orders_1.cust - 3))
++        Remote SQL: SELECT oid, cust FROM public.orders ORDER BY abs((cust - 3)) ASC NULLS LAST, oid ASC NULLS LAST
+#### 396 columns,output
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT p.oid, p.line, o.oid FROM plain p, LATERAL (SELECT * FROM (SELECT * FROM orders_1 UNION ALL SELECT * FROM orders_2 WHERE false) i WHERE i.oid = p.oid OFFSET 0) o ORDER BY o.oid, p.line LIMIT 5;
+ Limit
+   Output: p.oid, p.line, o.oid
+   ->  Sort
+         Output: p.oid, p.line, o.oid
+         Sort Key: o.oid, p.line
+         ->  Nested Loop
+               Output: p.oid, p.line, o.oid
+               ->  Foreign Scan on public.plain p
+                     Output: p.oid, p.line, p.sku, p.qty, p.price
+                     Remote SQL: SELECT oid, line FROM public.items
+               ->  Memoize
+                     Output: o.oid
+                     Cache Key: p.oid
+                     Cache Mode: binary
+                     ->  Subquery Scan on o
+                           Output: o.oid
+-                          ->  Result
++                          ->  Foreign Scan on public.orders_1
+                                 Output: orders_1.oid, NULL::integer, NULL::text, NULL::date, NULL::numeric
+-                                ->  Foreign Scan on public.orders_1
+-                                      Output: orders_1.oid
+-                                      Remote SQL: SELECT oid FROM public.orders WHERE ((oid = $1::integer))
++                                Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = $1::integer))
+#### 405 output
+# EXPLAIN SELECT o.b, n.b FROM (SELECT * FROM big_1 UNION ALL SELECT * FROM big_2 WHERE false) o JOIN numbers n ON n.a = o.a ORDER BY n.b;
+ Sort  (cost=934.82..941.22 rows=2560 width=8)
+   Sort Key: n.b
+-  ->  Hash Join  (cost=181.50..789.90 rows=2560 width=8)
++  ->  Hash Join  (cost=181.50..789.90 rows=2560 width=16)
+         Hash Cond: (big_1.a = n.a)
+         ->  Foreign Scan on big_1  (cost=100.00..673.20 rows=2560 width=8)
+         ->  Hash  (cost=44.00..44.00 rows=3000 width=8)
+               ->  Seq Scan on numbers n  (cost=0.00..44.00 rows=3000 width=8)
+#### 406 equivalence
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.cust, i.qty FROM orders_1 o LEFT JOIN items_1 i ON i.oid = o.oid WHERE o.oid = 1;
+ Foreign Scan
+   Output: o.cust, i.qty
+   Relations: (public.orders_1 o) LEFT JOIN (public.items_1 i)
+-  Remote SQL: SELECT r1.cust, r2.qty FROM (public.orders r1 LEFT JOIN public.items r2 ON ((true) AND ((r2.oid = 1)))) WHERE ((r1.oid = 1))
++  Remote SQL: SELECT r1.cust, r2.qty FROM (public.orders r1 LEFT JOIN public.items r2 ON (((r2.oid = 1)))) WHERE ((r1.oid = 1))

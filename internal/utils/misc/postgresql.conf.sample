@@ -98,11 +98,13 @@
 #maintenance_work_mem = 64MB            # min 64kB; accepted, VACUUM/CREATE
                                         # INDEX do not yet size off this GUC
 #logical_decoding_work_mem = 64MB       # min 64kB
+#max_stack_depth = 2MB                  # min 100kB
 
 # - Background Writer -
 
 #bgwriter_delay = 200                   # 10-10000 ms between rounds
 #bgwriter_lru_maxpages = 100            # 0-1000 max buffers written/round, 0 disables
+#bgwriter_lru_multiplier = 2            # 0-10.0 multiplier on buffers scanned/round
 #bgwriter_flush_after = 64              # 0-256 pages; 0 disables writeback
                                         # (SIGHUP to apply)
 

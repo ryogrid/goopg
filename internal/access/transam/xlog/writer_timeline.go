@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // SwitchTimeline ends recovery on the writer's timeline and continues WAL on
@@ -70,7 +71,15 @@ func (w *Writer) SwitchTimeline(newTLI uint32, endOfLog, prevRecPtr uint64) erro
 	segSize := uint64(s.cfg.SegmentSize)
 	endSeg := endOfLog / segSize
 	if off := endOfLog % segSize; off != 0 {
-		from := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(endSeg, oldTLI))
+		// A target can lie in front of the fork to oldTLI: the file is then one
+		// of an older timeline (EndOfLogTLI).
+		from, ok, err := newestSegmentPath(s.cfg.WALDir, endSeg, oldTLI)
+		if err == nil && !ok {
+			err = fmt.Errorf("segment %s not found", FormatSegmentNameTLI(endSeg, oldTLI))
+		}
+		if err != nil {
+			return fmt.Errorf("wal: switch timeline: %w", err)
+		}
 		to := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(endSeg, newTLI))
 		if err := copySegmentPrefix(from, to, int64(off), s.cfg.SegmentSize); err != nil {
 			return fmt.Errorf("wal: switch timeline: %w", err)
@@ -195,7 +204,7 @@ func copySegmentPrefix(from, to string, upto, segSize int64) error {
 		}
 		pos += n
 	}
-	if err := dst.Sync(); err != nil {
+	if err := file.Sync(dst); err != nil {
 		return fail(fmt.Errorf("fsync %s: %w", tmp, err))
 	}
 	if err := dst.Close(); err != nil {
@@ -218,8 +227,11 @@ func removeSegmentsAfter(walDir string, tli uint32, lastSeg uint64) error {
 	}
 	for _, e := range entries {
 		segTLI, segNo, ok := ParseXLogFileName(e.Name(), 0)
-		if !ok || segTLI != tli || segNo <= lastSeg {
+		if !ok || segTLI > tli || segNo <= lastSeg {
 			continue
+		}
+		if _, err := os.Stat(filepath.Join(walDir, "archive_status", e.Name()+".ready")); err == nil {
+			continue // removed when it is archived
 		}
 		if err := os.Remove(filepath.Join(walDir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove %s: %w", e.Name(), err)
@@ -234,7 +246,7 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer d.Close()
-	return d.Sync()
+	return file.Sync(d)
 }
 
 // ReopenSegmentFiles drops every cached segment descriptor after flushing

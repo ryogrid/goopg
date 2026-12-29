@@ -57,16 +57,27 @@ func statementLines(t *testing.T, file string) []string {
 func compareAnswers(t *testing.T, stmts []string, pg, g *tapnode.Node) {
 	t.Helper()
 	const mark = "@@next"
+	split := func(out string) []string {
+		if restartMode(t) != "" { // the lines of the script have other numbers
+			out = psqlMessagePrefix.ReplaceAllString(out, "")
+		}
+		return strings.Split(out, mark+"\n")[1:]
+	}
 	answers := func(n *tapnode.Node) []string {
 		cmd := n.PSQLCommandsCmd(n.ConnStr() + " dbname=postgres")
-		cmd.Args = append(cmd.Args, "-A", "-q", "-f", "/dev/stdin")
-		cmd.Stdin = strings.NewReader("\\echo " + mark + "\n" + strings.Join(stmts, "\n\\echo "+mark+"\n"))
+		cmd.Args = append(cmd.Args, "-A", "-q")
+		script := "\\echo " + mark + "\n" + strings.Join(stmts, "\n\\echo "+mark+"\n")
+		if n == g && restartMode(t) != "" {
+			return split(withRestarts(t, n, cmd, script, false))
+		}
+		cmd.Args = append(cmd.Args, "-f", "/dev/stdin")
+		cmd.Stdin = strings.NewReader(script)
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("psql: %v\n%s", err, &out)
 		}
-		return strings.Split(out.String(), mark+"\n")[1:]
+		return split(out.String())
 	}
 	want, got := answers(pg), answers(g)
 	if len(want) != len(stmts) || len(got) != len(stmts) {

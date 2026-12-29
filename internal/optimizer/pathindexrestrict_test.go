@@ -97,11 +97,11 @@ func TestIndexOnlyResidualReadsCoveredColumnsOnly(t *testing.T) {
 	if got := restrictionEqualityPrefix(cat, tbl, composite, []Expr{eqSK, gtFlag}); len(got) != 1 || got[0].local != Expr(eqSK) {
 		t.Fatalf("the composite binds i_item_sk = 2 only; got %d clauses", len(got))
 	}
-	both, _ := indexCoversColumns(cat, composite, []catalog.Column{tbl.Columns[0], tbl.Columns[2]})
+	both, _ := indexCoversColumns(composite, []catalog.Column{tbl.Columns[0], tbl.Columns[2]})
 	if !indexOnlyResidualAdmissible([]Expr{gtFlag}, schema, both) {
 		t.Fatal("i_flag > 7 reads a covered column: want it kept as the Filter")
 	}
-	skOnly, _ := indexCoversColumns(cat, pkey, []catalog.Column{tbl.Columns[0]})
+	skOnly, _ := indexCoversColumns(pkey, []catalog.Column{tbl.Columns[0]})
 	if indexOnlyResidualAdmissible([]Expr{gtFlag}, schema, skOnly) {
 		t.Fatal("i_flag is not in item_pkey: the residual cannot be evaluated over the narrowed row")
 	}
@@ -139,7 +139,7 @@ func TestIndexOnlyScanPlanCarriesIndexQuals(t *testing.T) {
 	if len(clauses) != 2 {
 		t.Fatalf("fixture: want 2 prefix clauses, got %d", len(clauses))
 	}
-	covered, _ := indexCoversColumns(cat, composite, []catalog.Column{tbl.Columns[0], tbl.Columns[2]})
+	covered, _ := indexCoversColumns(composite, []catalog.Column{tbl.Columns[0], tbl.Columns[2]})
 	p := &Path{Kind: PathIndexScan, Rel: rel, IndexInfo: composite, IndexScanDir: ForwardScanDirection,
 		IndexOnly: true, IndexOnlyCovered: covered, IndexClauses: clauses}
 	ios, ok := createIndexScanPlan(p).(*IndexOnlyScan)
@@ -409,23 +409,32 @@ func TestMatchBitmapIndexQualsIsGapless(t *testing.T) {
 	}
 }
 
-// SAOP + range: `a IN (7, 8) AND b > 90` on (a, b) plans one IndexScan with
-// SAOPKeys on a and the bound on b (PG `Index Cond: ((a = ANY (...)) AND
-// (b > 90))`). Since M0148-0001c3a4 (c) the bound is an exact index qual,
-// so no Filter remains, as in PG.
+// SAOP + range: `a IN (7, 8) AND b > 90` on (a, b) has SAOPKeys on a and the bound on b
+// (PG `Index Cond: ((a = ANY (...)) AND (b > 90))`), in a bitmap scan too, which is the
+// cheaper one as in PG.
 func TestRestrictionSAOPPlusRangeOnJointreePipeline(t *testing.T) {
-
 	c := prTestCatalog(t, []string{"a", "b"}, true)
 	node, err := Plan(parseOne(t, "SELECT c FROM pr WHERE a IN (7, 8) AND b > 90"), c)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	scan := findIndexScan(node)
-	if scan == nil || len(scan.SAOPKeys) != 2 || scan.LowKey == nil || scan.LowOp != parser.OpGt || scan.HighKey != nil {
-		t.Fatalf("want SAOPKeys=[7 8] + LowKey > 90, got %+v", scan)
+	var heap *BitmapHeapScan
+	for n := node; n != nil && heap == nil; {
+		heap, _ = n.(*BitmapHeapScan)
+		kids, _ := planChildNodes(n)
+		if n = nil; len(kids) > 0 {
+			n = kids[0]
+		}
 	}
-	if f := findFilterOver(node, scan); f != nil {
-		t.Fatalf("both quals are index quals; want no Filter, got %v", f.Predicate)
+	if heap == nil {
+		t.Fatalf("want a BitmapHeapScan, got %T", node)
+	}
+	scan, ok := heap.Outer.(*BitmapIndexScan)
+	if !ok || len(scan.SAOPKeys) != 2 || scan.LowKey == nil || scan.LowOp != parser.OpGt || scan.HighKey != nil {
+		t.Fatalf("want SAOPKeys=[7 8] + LowKey > 90, got %+v", heap.Outer)
+	}
+	if heap.Cond != nil {
+		t.Fatalf("both quals are index quals; want no Filter, got %v", heap.Cond)
 	}
 }
 
@@ -446,6 +455,21 @@ func TestRestrictionProbeDeclinesUnboundNullableKeyColumn(t *testing.T) {
 		ps := DefaultPlannerSettings()
 		ps.EnableBitmapScan = false
 		node, err := PlanWithSettings(parseOne(t, "SELECT c FROM pr WHERE a = 7 AND b > 90"), c, ps)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		// The index has all columns that the statement reads.
+		only := 0
+		forEachPlanNode(node, func(n Node) bool {
+			if x, ok := n.(*IndexOnlyScan); ok && len(x.Keys) == 1 && x.LowKey != nil {
+				only++
+			}
+			return true
+		})
+		if (only == 1) != cNotNull {
+			t.Fatalf("c NOT NULL is %v, and there are %d index-only scans with prefix and range", cNotNull, only)
+		}
+		node, err = PlanWithSettings(parseOne(t, "SELECT c FROM pr WHERE a = 7 AND b > 90"), withScanToggles(c, false, true, true), ps)
 		if err != nil {
 			t.Fatalf("Plan: %v", err)
 		}

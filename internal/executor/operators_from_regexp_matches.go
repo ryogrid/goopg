@@ -34,22 +34,7 @@ func (o *fromRegexpMatchesOp) Open(ctx *Context) error {
 	if len(ctx.OuterRows) > 0 {
 		outerRow = ctx.OuterRows[len(ctx.OuterRows)-1]
 	}
-	sD, err := evalExpr(o.plan.StringExpr, outerRow, ctx)
-	if err != nil {
-		return err
-	}
-	patD, err := evalExpr(o.plan.PatternExpr, outerRow, ctx)
-	if err != nil {
-		return err
-	}
-	flagsD := NullDatum
-	if o.plan.FlagsExpr != nil {
-		flagsD, err = evalExpr(o.plan.FlagsExpr, outerRow, ctx)
-		if err != nil {
-			return err
-		}
-	}
-	vals, err := evalRegexpMatchesSRF(sD, patD, flagsD)
+	vals, err := evalRegexpMatchesSRF(outerRow, ctx, o.plan.Collation, []optimizer.Expr{o.plan.StringExpr, o.plan.PatternExpr, o.plan.FlagsExpr})
 	if err != nil {
 		return err
 	}

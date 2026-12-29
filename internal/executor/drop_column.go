@@ -33,6 +33,13 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		return err
 	}
 
+	users := o.rowTypeUsers(tbl)
+	var reader *Context
+	if len(users) > 0 {
+		if reader = o.rowTypeReader(tbl, drop); reader == nil {
+			return &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for type %d", tbl.RowTypeOID)}
+		}
+	}
 	before := []int{drop}
 	for _, at := range tbl.DroppedBefore {
 		if at > drop {
@@ -56,6 +63,9 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		err = mapRelationPages(ctx, w.oldRel, w.newRel, remover.page)
 		if err == nil && w.hasOld {
 			err = mapRelationPages(ctx, w.oldToast, w.newToast, remover.toastPage)
+			if err == nil {
+				err = w.indexToast()
+			}
 		}
 		if err != nil {
 			w.abandon()
@@ -75,6 +85,9 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 	if err := rewriteStoredRules(ctx, rules); err != nil {
 		return err
 	}
+	if err := o.rewriteRowTypeUsers(users, reader); err != nil {
+		return err
+	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		return followColumnInViews(ctx, im, tbl.OID, columnChange{kind: 'd', at: drop, columns: oldCols})
 	}
@@ -92,10 +105,13 @@ func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, recurse bool, behavi
 	used := false
 	var columns []*dropObject
 	var add func(tbl *catalog.Table, at int)
+	dropped := map[uint32]bool{}
 	add = func(tbl *catalog.Table, at int) {
+		dropped[tbl.OID] = true
 		if recurse {
 			for _, child := range append(d.im.PartitionChildren(tbl.OID, d.dbOid), d.im.InheritanceChildren(tbl.OID, d.dbOid)...) {
-				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) {
+				if i := columnNumber(child, tbl.Columns[at].Name); i >= 0 && (child.PartitionParentOID != 0 || child.Columns[i].Inherited) &&
+					!dropped[child.OID] && columnParents(d.im, child, tbl.Columns[at].Name, dropped) == 0 {
 					add(child, i)
 				}
 			}
@@ -124,6 +140,7 @@ func (d *foreignDDL) columnUsers(o *ddlOp, tbl *catalog.Table, at int) (users []
 			users = append(users, d.dropTriggerObject(tbl, *t))
 		}
 	}
+	users = append(users, d.columnPublications(tbl, tbl.Columns[at].Name)...)
 	for _, t := range d.im.UserRelations(d.dbOid) {
 		for _, p := range t.Policies {
 			if t.OID == tbl.OID && policyUsesColumn(o.ctx, tbl, p, at) || policySubqueryUsesColumn(o.ctx, t, p, tbl, at) {
@@ -177,7 +194,7 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 	if !ok {
 		return nil
 	}
-	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+	for _, st := range im.StatisticsObjectsForTable(tbl.OID, ctxSeqDBOid(ctx)) {
 		uses := slices.ContainsFunc(st.Columns, is) ||
 			slices.Contains(nodes.VarColumns(st.StoredExprs), int16(tableColumnIndex(tbl, column)+1))
 		for _, e := range st.Exprs {
@@ -196,7 +213,7 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 // dropStatisticsObject is DROP STATISTICS of an object that goes with its
 // table or a column.
 func dropStatisticsObject(ctx *Context, im *catalog.InMemory, st *catalog.StatisticsObject) error {
-	if !im.DropStatistics(st.Name, st.Schema) {
+	if !im.DropStatistics(st.Name, st.Schema, st.DBOid) {
 		return nil
 	}
 	recordCatalogUndo(ctx, func() { im.RestoreStatistics(st) })

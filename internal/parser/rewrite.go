@@ -6,7 +6,7 @@ var exprInterfaceType = reflect.TypeOf((*Expr)(nil)).Elem()
 
 
 func RewriteExprValue(v reflect.Value, repl func(Expr) (Expr, bool), depth int) (reflect.Value, bool) {
-	if depth > 400 || !v.IsValid() {
+	if depth > MaxWalkDepth || !v.IsValid() {
 		return v, false
 	}
 	switch v.Kind() {

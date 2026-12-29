@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -132,6 +133,9 @@ func (r *columnRemover) length(i int, data []byte) (int, error) {
 	if ci.intWidth != 0 {
 		return int(ci.intWidth), nil
 	}
+	if r.cols[i].Type.Class != 0 && ci.attLen > 0 {
+		return int(ci.attLen), nil
+	}
 	if ci.isVarlena && ci.attLen == -1 {
 		if n, ok := physicalPGVarlenaSize(data); ok {
 			return n, nil
@@ -142,8 +146,8 @@ func (r *columnRemover) length(i int, data []byte) (int, error) {
 		return 0, err
 	}
 	if i == r.drop && d.Kind == KindToastPointer {
-		if ptr := d.BytesValue(); len(ptr) >= 4 {
-			r.toasted[binary.BigEndian.Uint32(ptr)] = struct{}{}
+		if ptr, err := varatt.ParsePointer(d.BytesValue()); err == nil {
+			r.toasted[ptr.ValueID] = struct{}{}
 		}
 	}
 	return n, nil

@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -430,6 +431,18 @@ func insertCanonicalSysBtreeLeaf(ctx *Context, indexOID uint32, indexTuple []byt
 	return insertCanonicalSysBtreeLeafInDB(ctx, tableCatalogHeapDBOid(ctx), indexOID, indexTuple, cmp)
 }
 
+// sysBtreeWriters has a *sync.Mutex for each btree of a system catalog, by its file.
+var sysBtreeWriters sync.Map
+
+// lockSysBtreeForWrite lets one session at a time insert into the btree rel. A split
+// reads pages, builds them anew and writes them back without the latch in between, so
+// what another session inserted meanwhile would be lost (sys_catalog_btree_insert_split.go).
+func lockSysBtreeForWrite(rel storage.RelFileNode) (unlock func()) {
+	mu, _ := sysBtreeWriters.LoadOrStore(rel, new(sync.Mutex))
+	mu.(*sync.Mutex).Lock()
+	return mu.(*sync.Mutex).Unlock
+}
+
 // insertCanonicalSysBtreeLeafInDB is insertCanonicalSysBtreeLeaf with an
 // explicit heap DBOid. A SHARED catalog index (pg_tablespace 2697/2698,
 // pg_shdepend 1232/1233, …) passes dbOid=0 so the leaf lands in global/<idx>
@@ -454,6 +467,11 @@ func insertCanonicalSysBtreeLeafInDB(ctx *Context, dbOid, indexOID uint32, index
 	if nBlocks == 0 {
 		// No file at all — bootstrap never ran (in-memory test fixture).
 		return nil
+	}
+	unlock := lockSysBtreeForWrite(rel)
+	defer unlock()
+	if nBlocks, err = ctx.Pool.NBlocks(rel); err != nil {
+		return fmt.Errorf("nblocks sys btree %d: %w", indexOID, err)
 	}
 	if nBlocks == sysBtreeRootBlock {
 		// Metapage-only empty placeholder (initdb's makeBtreeRootPage,

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -76,7 +77,7 @@ func (ctx *Context) pgIndexKeyDesc(idx *catalog.Index) *nbtree.PGIndexKeyDesc {
 		// comma-ok is what keeps that from re-deriving the failure per row.
 		return desc
 	}
-	desc, err := buildPGIndexKeyDesc(idx)
+	desc, err := buildPGIndexKeyDesc(ctx.inMemory(), idx)
 	if err != nil {
 		desc = nil
 	}
@@ -174,7 +175,7 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 	// (subscription/t/002_types.pl, M0149-0046k).
 	for i := range parts {
 		if p := parts[i]; p.col != nil && p.col.Type.IsArray && p.val.Kind == KindString {
-			if norm, err := evalCast(p.val, p.col.Type.Name+"[]", p.pos, ctx); err == nil {
+			if norm, err := evalCast(p.val, valueTypeName(p.col.Type), p.pos, ctx); err == nil {
 				parts[i].val = norm
 			} else if ee, ok := err.(*ExecError); ok {
 				return nil, ee
@@ -202,7 +203,7 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 	// non-nil descriptor guarantees resolvable key columns; taking them from
 	// here rather than from the caller keeps the datums aligned with the
 	// descriptor attributes even if a site looked its column up differently.
-	keyCols := pgIndexKeyColumns(idx)
+	keyCols := pgIndexKeyColumns(ctx.inMemory(), idx)
 	if len(parts) > len(keyCols) {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexProbeKey: %d search-key attributes for index %q with %d key columns", len(parts), idx.Name, len(keyCols))}
@@ -222,7 +223,7 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 		cols[i] = keyCols[i]
 		vals[i] = p.val
 	}
-	key, _, err := pgIndexTupleKey(desc, cols, vals, storage.ItemPointer{})
+	key, _, err := pgIndexTupleKey(ctx, desc, cols, vals, storage.ItemPointer{})
 	if err != nil {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexProbeKey: index %q: %v", idx.Name, err)}
@@ -277,16 +278,25 @@ func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart)
 func (ctx *Context) indexEntryKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer) ([]byte, error) {
 	// An entry keeps its NULL key values in a cluster with
 	// null_keyed_index_entries (tuple format only; see indexRowKey).
-	return ctx.indexRowKey(idx, cols, row, tid, catalog.NullKeyedIndexEntries())
+	return ctx.indexRowKey(idx, cols, row, tid, catalog.NullKeyedIndexEntries(), nil)
 }
 
-// indexRowProbeKey — see indexEntryKey. A probe never keeps NULLs: a NULL
-// key value matches nothing, so there is no probe.
+// probeKeepsNulls says that NULL is equal to NULL in idx, which has entries for
+// them: a probe looks for them as for other values (_bt_check_unique without
+// anynullkeys).
+func (ctx *Context) probeKeepsNulls(idx *catalog.Index) bool {
+	return idx.NullsNotDistinct && catalog.NullKeyedIndexEntries() && ctx.pgIndexKeyDesc(idx) != nil
+}
+
+// indexRowProbeKey — see indexEntryKey. A probe keeps NULLs for an index with
+// NULLS NOT DISTINCT only: elsewhere a NULL key value matches nothing, so there is
+// no probe.
 func (ctx *Context) indexRowProbeKey(idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
-	return ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, false)
+	return ctx.indexRowKey(idx, cols, row, storage.ItemPointer{}, ctx.probeKeepsNulls(idx), nil)
 }
 
-func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer, keepNull bool) ([]byte, error) {
+// indexRowKey is both; known is that of indexRowKeyValuesWithExprs.
+func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer, keepNull bool, known *[]Datum) ([]byte, error) {
 	row, err := ctx.detoastIndexRow(idx, cols, row)
 	if err != nil {
 		return nil, err
@@ -306,7 +316,7 @@ func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row R
 		// Expression keys are evaluated over the row (FormIndexDatum);
 		// M0148-0001c3a8.
 		var err error
-		keyCols, vals, ok, err = ctx.indexRowKeyValuesWithExprs(idx, cols, row, keepNull)
+		keyCols, vals, ok, err = ctx.indexRowKeyValuesWithExprs(idx, cols, row, keepNull, known)
 		if err != nil {
 			return nil, err
 		}
@@ -325,7 +335,7 @@ func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row R
 		return nil, fmt.Errorf("indexRowKey: index %q: %d projected key attributes for a %d-attribute descriptor",
 			idx.Name, len(vals), desc.NKeyAtts())
 	}
-	key, _, err := pgIndexTupleKey(desc, keyCols, vals, tid)
+	key, _, err := pgIndexTupleKey(ctx, desc, keyCols, vals, tid)
 	if err != nil {
 		return nil, fmt.Errorf("indexRowKey: index %q: %w", idx.Name, err)
 	}
@@ -382,7 +392,18 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	}
 	keyCols := cols
 	if indexHasExprKey(idx) {
-		keyCols = pgIndexKeyColumns(idx)
+		keyCols = slices.Clone(cols)
+		for i, name := range idx.Columns {
+			if name != "" || i >= len(keyCols) {
+				continue
+			}
+			col, _, ok := pgIndexExprKey(ctx.inMemory(), idx, i)
+			if !ok {
+				keyCols = nil
+				break
+			}
+			keyCols[i] = col
+		}
 	}
 	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) || len(cols) != len(idx.Columns) {
 		return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -400,7 +421,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 				e = keyExprs[i]
 			}
 			if e == nil {
-				_, e, _ = pgIndexExprKey(idx, i)
+				_, e, _ = pgIndexExprKey(ctx.inMemory(), idx, i)
 			}
 			if e == nil {
 				return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -444,7 +465,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 		}
 		vals[i] = v
 	}
-	k, _, encErr := pgIndexTupleKey(desc, keyCols, vals, tid)
+	k, _, encErr := pgIndexTupleKey(ctx, desc, keyCols, vals, tid)
 	if encErr != nil {
 		// No blob fallback, for B2-c-iii's reason: the tree is tuple-shaped, so
 		// a blob key would be filed in the wrong place rather than rejected.
@@ -485,12 +506,17 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 // misses, it is a key that hits something else.
 //
 // A nil key with a nil error keeps `encodeArbiterKey`'s meaning: a NULL
-// conflict-key column never conflicts, so there is no probe and no entry.
+// conflict-key column never conflicts, so there is no probe and no entry
+// (but see probeKeepsNulls).
 // Expression arbiter columns (`ArbiterColumns[i] == -1`) only ever appear on
 // indexes `buildPGIndexKeyDesc` refuses, which resolve to a nil descriptor and
 // keep the blob path whole.
 func (ctx *Context) arbiterProbeKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, pos int) ([]byte, error) {
-	return ctx.arbiterKey(oc, tbl, row, storage.ItemPointer{}, pos, false)
+	return ctx.arbiterKey(oc, tbl, row, storage.ItemPointer{}, pos, ctx.arbiterKeepsNulls(oc), nil)
+}
+
+func (ctx *Context) arbiterKeepsNulls(oc *optimizer.OnConflictPlan) bool {
+	return oc != nil && oc.ArbiterIndex != nil && ctx.probeKeepsNulls(oc.ArbiterIndex)
 }
 
 // arbiterEntryKey — see arbiterProbeKey.
@@ -498,10 +524,12 @@ func (ctx *Context) arbiterEntryKey(oc *optimizer.OnConflictPlan, tbl *catalog.T
 	// An arbiter ENTRY keeps NULL conflict-key values in a cluster with
 	// null_keyed_index_entries (tuple format; the probe above never does —
 	// NULL never conflicts).
-	return ctx.arbiterKey(oc, tbl, row, tid, pos, catalog.NullKeyedIndexEntries())
+	return ctx.arbiterKey(oc, tbl, row, tid, pos, catalog.NullKeyedIndexEntries(), nil)
 }
 
-func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, tid storage.ItemPointer, pos int, keepNull bool) ([]byte, error) {
+// arbiterKey is both. known has the values of the expressions, or gets them, as in
+// indexRowKeyValuesWithExprs.
+func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table, row Row, tid storage.ItemPointer, pos int, keepNull bool, known *[]Datum) ([]byte, error) {
 	if oc == nil || oc.ArbiterIndex == nil || len(oc.ArbiterColumns) == 0 {
 		return nil, nil
 	}
@@ -528,26 +556,36 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"arbiterKey: index %q: no target table", idx.Name)}
 	}
-	keyCols := pgIndexKeyColumns(idx)
+	keyCols := pgIndexKeyColumns(ctx.inMemory(), idx)
 	if len(keyCols) != desc.NKeyAtts() || len(oc.ArbiterColumns) != len(keyCols) {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"arbiterKey: index %q: %d arbiter columns / %d resolved key columns / %d descriptor attributes",
 			idx.Name, len(oc.ArbiterColumns), len(keyCols), desc.NKeyAtts())}
 	}
+	have := known != nil && len(*known) == len(keyCols)
+	if known != nil && !have {
+		*known = make([]Datum, len(keyCols))
+	}
+	noEntry := false // but the other expressions are evaluated
 	vals := make([]Datum, len(keyCols))
 	for i, ord := range oc.ArbiterColumns {
 		if ord == -1 && i < len(oc.ArbiterExprs) && oc.ArbiterExprs[i] != nil &&
 			i < len(idx.Columns) && idx.Columns[i] == "" && keyCols[i] != nil {
 			// An expression arbiter attribute of a tuple-format expression
 			// index (expression_index_tuple_keys, M0148-0001c3a8).
-			v, evErr := evalExpr(oc.ArbiterExprs[i], row, ctx)
-			if evErr != nil {
-				return nil, evErr
+			if have {
+				vals[i] = (*known)[i]
+			} else {
+				v, evErr := evalExpr(oc.ArbiterExprs[i], row, ctx)
+				if evErr != nil {
+					return nil, evErr
+				}
+				vals[i] = v
+				if known != nil {
+					(*known)[i] = v
+				}
 			}
-			if v.IsNull() && !keepNull {
-				return nil, nil
-			}
-			vals[i] = v
+			noEntry = noEntry || vals[i].IsNull() && !keepNull
 			continue
 		}
 		if ord < 0 || ord >= len(tbl.Columns) || ord >= len(row) || keyCols[i] == nil {
@@ -560,16 +598,16 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 				"arbiterKey: index %q: arbiter column %d is %q, index key attribute %d is %q",
 				idx.Name, i+1, tbl.Columns[ord].Name, i+1, keyCols[i].Name)}
 		}
-		v := row[ord]
-		if v.IsNull() && !keepNull {
-			return nil, nil
-		}
-		vals[i] = v
+		vals[i] = row[ord]
+		noEntry = noEntry || vals[i].IsNull() && !keepNull
+	}
+	if noEntry {
+		return nil, nil
 	}
 	// keyCols, not tbl's columns: the descriptor was derived from these, and the
 	// per-attribute physical layout has to come from the same catalog.Column the
 	// comparator was chosen for (pgindex_keydesc.go's findColumnByName note).
-	key, _, err := pgIndexTupleKey(desc, keyCols, vals, tid)
+	key, _, err := pgIndexTupleKey(ctx, desc, keyCols, vals, tid)
 	if err != nil {
 		// No blob fallback, for B2-c-iii's reason: the tree is tuple-shaped, so a
 		// blob key would address the wrong place rather than be rejected.
@@ -649,6 +687,9 @@ func indexBTreeOptions(ctx *Context, idx *catalog.Index) nbtree.Options {
 		// (docs/design/not_ralph/btree-index-bloat-reclaim/DESIGN.md). nil for
 		// an index with no table behind it, which disables the purge.
 		if idx != nil {
+			opts.FillFactor = idx.Fillfactor
+			opts.NullsNotDistinct = idx.NullsNotDistinct
+			opts.PlainItems = idx.Unique || idx.DeduplicateItems != nil && !*idx.DeduplicateItems
 			opts.DeadTIDs = indexDeadTIDFilter(ctx, idx.Table)
 		}
 	}
@@ -669,11 +710,11 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 	for i, name := range idx.Columns {
 		var col *catalog.Column
 		if name == "" {
-			col, _, _ = pgIndexExprKey(idx, i)
+			col, _, _ = pgIndexExprKey(ctx.inMemory(), idx, i)
 		} else {
 			col = findColumnByName(idx.Table, name)
 		}
-		if col == nil || col.Type.IsArray {
+		if col == nil || col.Type.IsArray || col.Type.Class != 0 && col.Type.Class != catalog.ClassEnum {
 			return false
 		}
 		typ := col.Type.Name
@@ -689,7 +730,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 			}
 		}
 		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" &&
-			ctx.Catalog.ResolveIndexColumnOpclassOID(idx.ColOpClasses[i], typ, catalog.AccessMethodOIDByName(idx.Method)) >= catalog.FirstUserOID {
+			ctx.Catalog.ResolveIndexColumnOpclassOID(idx.ColOpClasses[i], col.Type, catalog.AccessMethodOIDByName(idx.Method), idx.Table.DBOid) >= catalog.FirstUserOID {
 			return false
 		}
 		coll := col.Collation
@@ -852,7 +893,15 @@ func init() {
 		if !pgIndexTupleKeys || idx == nil {
 			return false
 		}
-		_, err := buildPGIndexKeyDesc(idx)
+		if indexHasUserKey(nil, idx) { // cannot be described without the catalog
+			for i, name := range idx.Columns {
+				if _, _, ok := pgIndexExprKey(nil, idx, i); name == "" && !ok {
+					return false
+				}
+			}
+			return true
+		}
+		_, err := buildPGIndexKeyDesc(nil, idx)
 		return err == nil
 	})
 }

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/goopg/goopg/internal/optimizer"
@@ -62,7 +63,7 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 			r.planID = map[optimizer.Node]int{}
 		}
 		r.planID[ref.Plan] = r.lastID
-		if in, ok := ref.Expr.(*optimizer.InExpr); ok && in.UnknownEqFalse && subPlanUsesHashTable(in, r) {
+		if in, ok := ref.Expr.(*optimizer.InExpr); ok && in.UnknownEqFalse && subPlanUsesHashTable(in) {
 			r.lastID++
 			if r.hashedPlanID == nil {
 				r.hashedPlanID = map[optimizer.Node]int{}
@@ -91,7 +92,7 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 				nested = append(nested, x)
 				return
 			}
-			own := optimizer.NodeSublinks(x)
+			own := slices.DeleteFunc(optimizer.NodeSublinks(x), func(ref optimizer.SublinkRef) bool { return optimizer.MovedInward(ref.Expr) })
 			refs = append(refs, own...)
 			rank := preprocessRank(x)
 			if r, ok := x.(*optimizer.Result); ok && r.ComputesMinMax() {
@@ -102,6 +103,12 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 			}
 			for _, c := range renderChildren(x, r.cte) {
 				collect(c)
+			}
+		}
+		// The WHERE of this level had these before they moved into a subquery.
+		for _, ref := range optimizer.LevelInitPlansOf(n) {
+			if optimizer.MovedInward(ref.Expr) {
+				refs, ranks = append(refs, ref), append(ranks, 1)
 			}
 		}
 		collect(n)

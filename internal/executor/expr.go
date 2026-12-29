@@ -3,14 +3,12 @@ package executor
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"crypto/md5"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -18,7 +16,6 @@ import (
 	"math/big"
 	"math/bits"
 	mathrand "math/rand"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,6 +35,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/regex"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/libm"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -68,6 +66,7 @@ type ExecError struct {
 	ErrorObject          // what the error is about
 	noPartition   bool   // no partition takes a row (findLeafPartition)
 	AtStart       bool   // Pos, or InternalPos if there is an InternalQuery, is set though it is 0
+	AfterCopyIn   bool   // as in optimizer.PlanError
 	contextDone   bool   // Context has the lines of the error context stack
 }
 
@@ -537,7 +536,16 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// resolve through a real ColumnRef into the per-leaf
 		// `tableoid` slot added by the partition-union wrapper.
 		// M0100-0005y.
-		return Datum{Kind: KindInt, Int: int64(x.TableOID)}, nil
+		if x.OldNew == 1 && ctx.MergeOldRow == nil || x.OldNew == 2 && ctx.MergeNewRow == nil {
+			return NullDatum, nil
+		}
+		oid := x.TableOID
+		if x.Returned && oid == ctx.returned.parent {
+			if oid = ctx.returned.row; x.OldNew == 1 {
+				oid = ctx.returned.old
+			}
+		}
+		return Datum{Kind: KindInt, Int: int64(oid)}, nil
 	case *optimizer.MergeActionExpr:
 		// MERGE RETURNING merge_action() — returns the action text for this row. M0100-0007.
 		switch ctx.MergeAction {
@@ -633,11 +641,17 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return result, err
 	case *optimizer.CaseTestExpr:
+		if x.Second {
+			return ctx.caseTest2, nil
+		}
 		return ctx.caseTest, nil
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if x.TargetType == "text" && x.SourceType == "bpchar" && v.Kind == KindString && x.Elem == nil && x.Assigned == nil && x.Typmod == 0 {
+			return trimStringDatum(v), nil // rtrim1, without the search for the cast
 		}
 		out, err := evalCastValue(ctx, x, v)
 		if lit, ok := x.Operand.(*optimizer.StringConst); ok && err != nil {
@@ -785,7 +799,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// values look like (M0146-0053; the compiled twin reads the same
 		// decision from payload[16] bit 2). Ahead of the pg_lsn shape test,
 		// which would otherwise claim an "X/Y"-shaped text value.
-		if isComparisonOpCode(x.Op) && left.Kind == KindString && right.Kind == KindString && comparesByImage(ctx, x.Left, x.Right) {
+		if isComparisonOpCode(x.Op) && needImages(left, right) && comparesByImage(ctx, x.Left, x.Right) {
 			left, right = pairImages(ctx, x.Left, x.Right, left, right)
 		}
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
@@ -817,7 +831,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			mode = op.mode
 			left, right = op.operands(ctx, x, left, right)
 		}
-		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		if !mode.isArray() { // an element keeps its padding
+			left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
+		}
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
 			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		var result Datum
@@ -827,7 +843,16 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			// bits 8 and 16.
 			result, err = evalConcat(left, right, x.Pos(), ctx, mode)
 		} else {
-			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
+			if x.Op == parser.OpBitShiftLeft || x.Op == parser.OpBitShiftRight {
+				narrowShift(x.Op, overflowCodeForType(x.ResultType), &right)
+			}
+			result, err = evalBinaryCollated(x.Op, left, right, x.Pos(), ctx, x.Collation)
+			if x.Op == parser.OpBitShiftLeft && result.Kind == KindInt {
+				truncateShift(overflowCodeForType(x.ResultType), &result)
+			}
+		}
+		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
+			result = jsonbScalarElement(x.Op, left, right)
 		}
 		if err != nil {
 			return Datum{}, err
@@ -1319,6 +1344,11 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 // SQL three-valued logic: NULL operand on most operators yields NULL;
 // AND/OR follow Kleene's rules.
 func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Datum, error) {
+	return evalBinaryCollated(op, left, right, pos, ctx, "")
+}
+
+// evalBinaryCollated is evalBinary with the input collation of a pattern match.
+func evalBinaryCollated(op parser.OpCode, left, right Datum, pos int, ctx *Context, collation string) (Datum, error) {
 	if op.IsBoolean() {
 		switch op {
 		case parser.OpAnd:
@@ -1527,9 +1557,9 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		case parser.OpBitXor:
 			return Datum{Kind: KindInt, Int: left.Int ^ right.Int}, nil
 		case parser.OpBitShiftLeft:
-			return Datum{Kind: KindInt, Int: left.Int << uint(right.Int)}, nil
+			return Datum{Kind: KindInt, Int: left.Int << (uint64(right.Int) & 63)}, nil
 		case parser.OpBitShiftRight:
-			return Datum{Kind: KindInt, Int: left.Int >> uint(right.Int)}, nil
+			return Datum{Kind: KindInt, Int: left.Int >> (uint64(right.Int) & 63)}, nil
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: "unknown bitwise operator"}
 	case parser.OpEq, parser.OpLt, parser.OpGt, parser.OpLe, parser.OpGe, parser.OpNe:
@@ -1550,7 +1580,11 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 			// bytea LIKE matches bytes, not characters (bytealike).
 			matched = matchSQLLikeBytes(ls, rs)
 		case op == parser.OpILike || op == parser.OpNotILike:
-			matched = matchSQLLike(strings.ToLower(ls), strings.ToLower(rs))
+			fold, err := lowerOf(collation, "ILIKE")
+			if err != nil {
+				return Datum{}, err
+			}
+			matched = matchSQLLike(fold(ls), fold(rs))
 		default:
 			matched = matchSQLLike(ls, rs)
 		}
@@ -1565,12 +1599,13 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		if !lok || !rok {
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("operator %s requires string operands", op)}
 		}
-		matched, err := evalPOSIXRegex(ls, rs, op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch)
+		flags := regex.Advanced
+		if op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch {
+			flags |= regex.ICase
+		}
+		matched, err := regexMatches(ctx, collation, rs, ls, flags)
 		if err != nil {
-			// No Pos: pure runtime evaluation (RE_compile_and_cache,
-			// postgres/src/backend/utils/adt/regexp.c, has no errposition
-			// call). M0134-0070.
-			return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", err)}
+			return Datum{}, err
 		}
 		if op == parser.OpRegexNoMatch || op == parser.OpRegexINoMatch {
 			matched = !matched
@@ -1644,69 +1679,25 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 //
 // A non-array left operand with an int key, a non-object left operand with a
 // text key, or a missing index/key yields SQL NULL — matching PostgreSQL. The
-// left operand must be syntactically valid JSON (else 22P02). Numbers are
-// decoded via json.Number so integer/exponent formatting round-trips exactly
-// (e.g. the EXPLAIN-FORMAT-json "Heap Fetches" the horizons spec inspects).
-//
-// goopg has no distinct json vs jsonb storage, so -> re-encodes the navigated
-// element as canonical JSON (jsonb-style: whitespace-collapsed, keys sorted by
-// the encoder). The final scalar surface form is identical to PostgreSQL; only
-// object/array key-order fidelity of the `json` (text) type differs — noted in
-// design 0118-0100.
+// left operand must be syntactically valid JSON (else 22P02).
 func evalJSONArrow(op parser.OpCode, left, right Datum, pos int) (Datum, error) {
 	ls, ok := datumAsString(left)
 	if !ok {
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("operator %s requires a json left operand", op)}
 	}
-	dec := json.NewDecoder(strings.NewReader(ls))
-	dec.UseNumber()
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-			Message: "invalid input syntax for type json"}
-	}
-
-	var elem any
-	var found bool
+	var step jsonStep
 	switch right.Kind {
 	case KindInt:
-		arr, isArr := doc.([]any)
-		if !isArr {
-			return NullDatum, nil
-		}
-		idx := int(right.Int)
-		if idx < 0 {
-			idx = len(arr) + idx
-		}
-		if idx < 0 || idx >= len(arr) {
-			return NullDatum, nil
-		}
-		elem, found = arr[idx], true
+		step = jsonStep{index: int(right.Int), isIndex: true}
 	case KindString, KindBytes:
-		obj, isObj := doc.(map[string]any)
-		if !isObj {
-			return NullDatum, nil
-		}
-		key, _ := datumAsString(right)
-		elem, found = obj[key]
+		step = jsonStep{isKey: true}
+		step.key, _ = datumAsString(right)
 	default:
 		// Any other key type: PG has no matching operator; treat as NULL.
 		return NullDatum, nil
 	}
-	if !found {
-		return NullDatum, nil
-	}
-
-	if op == parser.OpJSONGetText {
-		// ->> : a JSON null element is SQL NULL; scalars become their bare
-		// text; objects/arrays become their compact JSON text. Shared with
-		// json_extract_path_text/jsonb_extract_path_text (M0134-0037).
-		return jsonElemAsTextDatum(elem), nil
-	}
-	// -> : return the element re-encoded as JSON (a JSON null → the text
-	// "null"). Shared with json_extract_path/jsonb_extract_path.
-	return jsonElemAsJSONDatum(elem), nil
+	return jsonGet(ls, []jsonStep{step}, op == parser.OpJSONGetText, pos)
 }
 
 // evalJSONPathGet evaluates the JSON path-extraction operators #> and #>>.
@@ -1718,9 +1709,8 @@ func evalJSONArrow(op parser.OpCode, left, right Datum, pos int) (Datum, error) 
 // jsonb_extract_path_text(jsonb, text[]) per
 // postgres/src/include/catalog/pg_operator.dat; PG oracle:
 // postgres/src/backend/utils/adt/jsonfuncs.c get_path_all. The left operand
-// is decoded exactly like evalJSONArrow (22P02 on invalid JSON); the right
-// operand is a text[] path, walked left-to-right via the existing
-// jsonPathStep helper (shared with json[b]_extract_path[_text], M0134-0037).
+// is read exactly like evalJSONArrow's (22P02 on invalid JSON); the right
+// operand is a text[] path (shared with json[b]_extract_path[_text], M0134-0037).
 // A path element that doesn't resolve yields SQL NULL immediately. An empty
 // path array is the identity (returns the original document unchanged).
 func evalJSONPathGet(op parser.OpCode, left, right Datum, pos int) (Datum, error) {
@@ -1729,14 +1719,6 @@ func evalJSONPathGet(op parser.OpCode, left, right Datum, pos int) (Datum, error
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("operator %s requires a json left operand", op)}
 	}
-	dec := json.NewDecoder(strings.NewReader(ls))
-	dec.UseNumber()
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-			Message: "invalid input syntax for type json"}
-	}
-
 	switch right.Kind {
 	case KindString, KindBytes:
 	default:
@@ -1749,90 +1731,12 @@ func evalJSONPathGet(op parser.OpCode, left, right Datum, pos int) (Datum, error
 			Message: fmt.Sprintf("operator %s requires a text[] path operand", op)}
 	}
 	path := parseTextArray(rs)
-
-	var elem any = doc
-	for _, key := range path {
-		v, found := jsonPathStep(elem, key)
-		if !found {
+	if elems, nulls, err := oneDimTextArray(right); err == nil {
+		if path = elems; slices.Contains(nulls, true) {
 			return NullDatum, nil
 		}
-		elem = v
 	}
-
-	if op == parser.OpJSONPathGetText {
-		return jsonElemAsTextDatum(elem), nil
-	}
-	return jsonElemAsJSONDatum(elem), nil
-}
-
-// jsonPathStep performs one step of a json{b}_extract_path[_text] path walk:
-// unlike -> / ->> (whose array-vs-object dispatch is fixed by the operator's
-// static right-operand type, evalJSONArrow above), get_path_all's per-element
-// dispatch is driven by the actual JSON structure encountered at each level
-// (postgres/src/backend/utils/adt/jsonfuncs.c get_array_start/get_object_field_start,
-// via a single text[] path threaded as both tpath/ipath). A numeric-string key
-// against an array indexes it (negative counts from the end); any key against
-// an object looks up that field; anything else — including a non-numeric key
-// against an array — is "not found" (SQL NULL), matching PG's INT_MIN sentinel
-// for a non-numeric path element that will never match an index.
-func jsonPathStep(doc any, key string) (any, bool) {
-	switch v := doc.(type) {
-	case []any:
-		idx, err := strconv.Atoi(key)
-		if err != nil {
-			return nil, false
-		}
-		if idx < 0 {
-			idx += len(v)
-		}
-		if idx < 0 || idx >= len(v) {
-			return nil, false
-		}
-		return v[idx], true
-	case map[string]any:
-		elem, found := v[key]
-		return elem, found
-	default:
-		return nil, false
-	}
-}
-
-// jsonElemAsJSONDatum re-encodes a decoded JSON element (any/json.Number/
-// map[string]any/[]any/bool/nil) as its compact JSON text form — the shared
-// tail of -> and json_extract_path/jsonb_extract_path.
-func jsonElemAsJSONDatum(elem any) Datum {
-	b, err := json.Marshal(elem)
-	if err != nil {
-		return NullDatum
-	}
-	return NewStringDatum(string(b))
-}
-
-// jsonElemAsTextDatum unwraps a decoded JSON element to its ->> text form: a
-// JSON null is SQL NULL, scalars become their bare text, and objects/arrays
-// become their compact JSON text — the shared tail of ->> and
-// json_extract_path_text/jsonb_extract_path_text.
-func jsonElemAsTextDatum(elem any) Datum {
-	if elem == nil {
-		return NullDatum
-	}
-	switch x := elem.(type) {
-	case string:
-		return NewStringDatum(x)
-	case json.Number:
-		return NewStringDatum(x.String())
-	case bool:
-		if x {
-			return NewStringDatum("true")
-		}
-		return NewStringDatum("false")
-	default:
-		b, err := json.Marshal(x)
-		if err != nil {
-			return NullDatum
-		}
-		return NewStringDatum(string(b))
-	}
+	return jsonGet(ls, jsonPathSteps(path), op == parser.OpJSONPathGetText, pos)
 }
 
 // datumAsString returns d's character payload as a Go string when
@@ -3209,39 +3113,6 @@ func matchLikeSegments(s, pat string) (matched, ok bool) {
 	}
 }
 
-// pgPatternToGoRE2 translates PostgreSQL-specific regex escapes that are not
-// supported by Go's RE2 engine into their RE2 equivalents.
-// Currently handles: \m (word-start) and \M (word-end) → \b. M0097-0073.
-func pgPatternToGoRE2(pattern string) string {
-	var b strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			switch pattern[i+1] {
-			case 'm', 'M':
-				b.WriteString(`\b`)
-				i++
-				continue
-			}
-		}
-		b.WriteByte(pattern[i])
-	}
-	return b.String()
-}
-
-// evalPOSIXRegex evaluates a POSIX extended regex match.
-// caseInsensitive applies the (?i) flag. M0097-0011.
-func evalPOSIXRegex(s, pattern string, caseInsensitive bool) (bool, error) {
-	pattern = pgPatternToGoRE2(pattern)
-	if caseInsensitive {
-		pattern = "(?i)" + pattern
-	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return false, err
-	}
-	return re.MatchString(s), nil
-}
-
 // addDateTimeInt adds or subtracts an integer number of days to a DATE
 // datum.  It mirrors upstream date_pli / date_mi: the integer is interpreted
 // as a day count, and the result is a DATE.  ∞-day spans are not supported
@@ -4053,14 +3924,29 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 	if d, ok := elemInput(ctx, elemType, elem); ok {
 		return d, true
 	}
-	return arraySubscriptElemDatum(elemType, elem)
+	if d, ok := arraySubscriptElemDatum(elemType, elem); ok {
+		return d, true
+	}
+	return enumElem(ctx, elemType, elem)
+}
+
+// enumElem is an element or a field with the given label; ok is false if the type is
+// no enum.
+func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
+	et, ok := enumInputType(ctx, typ)
+	if !ok {
+		return Datum{}, false
+	}
+	v := labelOfValue(ctx.inMemory(), et, label)
+	if v == nil {
+		return Datum{}, false
+	}
+	return NewEnumDatum(v), true
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "bpchar":
-		return NewStringDatum(strings.TrimRight(elem, " ")), true
-	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
+	case "text", "varchar", "character varying", "name", "char", "bpchar", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -4471,15 +4357,7 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 		return 0, nil
 	case KindEnum:
 		// Enum comparison uses sort order, not label. M0097-enum-sort.
-		ao := math.Float64frombits(uint64(a.Int))
-		bo := math.Float64frombits(uint64(b.Int))
-		switch {
-		case ao < bo:
-			return -1, nil
-		case ao > bo:
-			return 1, nil
-		}
-		return 0, nil
+		return cmp.Compare(a.EnumSortOrder(), b.EnumSortOrder()), nil
 	case KindInterval:
 		// ±infinity sentinels order exactly: −infinity precedes and +infinity
 		// follows every finite interval (and each other), matching
@@ -4911,9 +4789,9 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		// M0134-0133: `jsonb '...'` must share the same validate+canonicalize
 		// chokepoint as `::jsonb` (the `case "jsonb"` arm of evalCast, above) —
 		// twin input boundaries for jsonb (Hard-won Rule #2).
-		canon, err := canonicalizeJSONB(x.Value)
+		canon, err := canonicalizeJSONB(ctx, x.Value)
 		if err != nil {
-			if ee, ok := err.(*ExecError); ok {
+			if ee, ok := err.(*ExecError); ok && ee.Code != "54001" {
 				ee.Pos = x.Pos()
 			}
 			return Datum{}, err
@@ -4923,8 +4801,8 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		// M0134-0133: `json '...'` preserves the input spelling verbatim (no
 		// re-serialisation, unlike `jsonb` above) but still validates JSON
 		// syntax at the input boundary, mirroring `::json`'s evalCast arm.
-		if err := validateJSONText(x.Value); err != nil {
-			if ee, ok := err.(*ExecError); ok {
+		if err := validateJSONText(ctx, x.Value); err != nil {
+			if ee, ok := err.(*ExecError); ok && ee.Code != "54001" {
 				ee.Pos = x.Pos()
 			}
 			return Datum{}, err
@@ -5444,8 +5322,13 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		}
 	}
-	if d.Kind == KindString && isBpcharTypeName(sourceType) && isTextTargetTypeName(targetType) {
-		return NewStringDatum(bcTrimRight(d.StringValue())), nil
+	if d.Kind == KindString && isBpcharTypeName(sourceType) {
+		switch s := d.StringValue(); {
+		case isTextTargetTypeName(targetType):
+			return NewStringDatum(bcTrimRight(s)), nil
+		case targetType == "name": // bpchar_name
+			return evalCast(NewStringDatum(bcTrimRight(s)), targetType, pos, ctx)
+		}
 	}
 	if targetType == "bytea" && d.Kind == KindInt {
 		switch byteaIntSourceWidth(sourceType) {
@@ -5489,6 +5372,10 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			}
 		case "float4", "real":
 			if !isFloat4Source { // dtof
+				// From the double, not from its shortest text, which can lie beside a tie.
+				if f, ok := datumToFloat64(d); ok && (float32(f) != 0 || f == 0) && (!math.IsInf(float64(float32(f)), 0) || math.IsInf(f, 0)) {
+					return floatTextDatum(PGFloatOut(float64(float32(f)), 32)), nil
+				}
 				out, err := evalCast(d, targetType, pos, ctx)
 				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
 					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
@@ -5712,11 +5599,7 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 				out, err := arrayInElems(ctx, t, d.StringValue(), 0)
 				return NewStringDatum(out), err
 			}
-			sort, err := enumIn(ctx, et, d.StringValue(), 0)
-			if err != nil {
-				return NullDatum, err
-			}
-			return NewEnumDatum(sort, d.StringValue()), nil
+			return enumIn(ctx, et, d.StringValue(), 0)
 		}
 	}
 	if isArray {
@@ -6305,8 +6188,15 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			clock, offset := sessionClock(d.TimeValue(), ctx)
 			return NewTimeTZDatum(clock, offset), nil
 		}
-		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+		if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
 			return NewTimeTZDatum(d.TimeValue(), d.TimeTZOffsetSecs()), nil
+		}
+		if d.Kind == KindTime && d.TimeSub == TimeSubTime { // time_timetz: today's offset of the session's zone
+			ts, offset, err := decodeTimeOnlyText(timeOfDayText(d), dateInputFromCtx(ctx), true)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewTimeTZDatum(ts, offset), nil
 		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
@@ -6557,9 +6447,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// boundaries for jsonb and must agree (Hard-won Rule #2). `json` is
 		// untouched: it preserves the input spelling. M0119-0006 (64th slice).
 		if s, ok := datumAsString(d); ok {
-			canon, err := canonicalizeJSONB(s)
+			canon, err := canonicalizeJSONB(ctx, s)
 			if err != nil {
-				if ee, ok := err.(*ExecError); ok {
+				if ee, ok := err.(*ExecError); ok && ee.Code != "54001" {
 					ee.Pos = pos
 				}
 				return Datum{}, err
@@ -6577,7 +6467,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// ee.Pos is deliberately left at its zero value here (the wire layer
 		// only emits LINE when Pos > 0). M0134-0120.
 		if s, ok := datumAsString(d); ok {
-			if err := validateJSONText(s); err != nil {
+			if err := validateJSONText(ctx, s); err != nil {
 				return Datum{}, err
 			}
 		}
@@ -7015,7 +6905,7 @@ func relationFileNodeForOID(cat *catalog.InMemory, oid, dbOid uint32) (storage.R
 	// the catalog helper instead. pg_relation_size(reltoastrelid) then sizes the
 	// live toast heap; mirrors PG, where reltoastrelid is a real relkind='t'
 	// relation (dbsize.c:371-381). M0134-0070.
-	if toastRel, ok := cat.ToastRelFileNodeByOID(oid); ok {
+	if toastRel, ok := cat.ToastRelFileNodeByOID(oid, dbOid); ok {
 		return toastRel, true
 	}
 	return storage.RelFileNode{}, false
@@ -7073,7 +6963,7 @@ func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (
 		}
 		return cat.IndexRelFileNode(idx), true
 	}
-	if toastRel, ok := cat.ToastRelFileNodeByOID(oid); ok {
+	if toastRel, ok := cat.ToastRelFileNodeByOID(oid, dbOid...); ok {
 		return toastRel, true
 	}
 	return storage.RelFileNode{}, false
@@ -7226,6 +7116,9 @@ func evalPgTableSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	total := relationAllForksSize(ctx.Pool, rel)
 	if toastRel, ok := cat.ToastRelFileNode(rel); ok {
 		total += relationAllForksSize(ctx.Pool, toastRel)
+		if index, ok := cat.ToastIndexRelFileNode(rel); ok {
+			total += relationAllForksSize(ctx.Pool, index)
+		}
 	}
 	return Datum{Kind: KindInt, Int: total}, nil
 }
@@ -7246,6 +7139,10 @@ func evalPgIndexesSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	cat, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return NullDatum, nil
+	}
+	if parent, ok := cat.ToastParentTable(oid, ctxSeqDBOid(ctx)); ok && oid == parent.ToastOID() {
+		index, _ := cat.ToastIndexRelFileNode(cat.RelFileNode(parent))
+		return Datum{Kind: KindInt, Int: relationAllForksSize(ctx.Pool, index)}, nil
 	}
 	var total int64
 	for _, idx := range cat.AllIndexes(ctxSeqDBOid(ctx)) {
@@ -7369,12 +7266,7 @@ func sizePrettyBig(s string) string {
 				curInt.Quo(curInt, big.NewInt(2))
 				return fmt.Sprintf("%s %s", curInt.String(), u.name)
 			}
-			// bytes: display exact value (preserve fractional part like PG).
-			if cur.IsInt() {
-				return fmt.Sprintf("%s %s", cur.Num().String(), u.name)
-			}
-			f, _ := strconv.ParseFloat(cur.FloatString(20), 64)
-			return fmt.Sprintf("%g %s", f, u.name)
+			return s + " " + u.name // with its scale
 		}
 		next := szUnits[i+1]
 		bits := uint(next.unitbits - u.unitbits)
@@ -8224,6 +8116,9 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 			return Datum{}, err
 		}
 	}
+	if src.Kind == KindInterval {
+		return truncInterval(fieldArg.StringValue(), src)
+	}
 	if src.Kind != KindTime {
 		return NullDatum, nil
 	}
@@ -8272,6 +8167,34 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	}
 	// A smaller unit keeps the offset the value had.
 	return zonedTimestampResult(timeToCarrier(t.Add(instant.Sub(wall))), true)
+}
+
+// truncInterval is interval_trunc (timestamp.c). The divisions cut towards zero.
+func truncInterval(field string, d Datum) (Datum, error) {
+	unit, err := decodeTruncUnit(field, "interval")
+	if err != nil {
+		return Datum{}, err
+	}
+	if unit == "week" {
+		return Datum{}, &ExecError{Code: "0A000", Message: fmt.Sprintf("unit \"%s\" not supported for type interval", strings.ToLower(field)),
+			Detail: "Months usually have fractional weeks."}
+	}
+	if d.IsIntervalNotFinite() {
+		return d, nil
+	}
+	months, days, micros := d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
+	step := map[string]int32{"millennium": 12000, "century": 1200, "decade": 120, "year": 12, "quarter": 3, "month": 1}[unit]
+	if step > 0 {
+		return NewIntervalDatumFull(months/step*step, 0, 0), nil
+	}
+	cut := map[string]int64{"day": math.MaxInt64, "hour": 3600e6, "minute": 60e6, "second": 1e6, "milliseconds": 1000, "microseconds": 1}[unit]
+	if cut == 0 {
+		return Datum{}, &ExecError{Code: "0A000", Message: fmt.Sprintf("unit \"%s\" not supported for type interval", strings.ToLower(field))}
+	}
+	if unit == "day" {
+		return NewIntervalDatumFull(months, days, 0), nil
+	}
+	return NewIntervalDatumFull(months, days, micros/cut*cut), nil
 }
 
 // truncTimestampWall truncates a wall clock to unit, as timestamp_trunc's field
@@ -8803,9 +8726,31 @@ func evalMakeDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || dArg.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(int(yArg.Int), time.Month(mArg.Int), int(dArg.Int), 0, 0, 0, 0, time.UTC)
-	return NewTimeDatum(t), nil
+	// make_date (date.c): a negative year is BC. The messages have the year that
+	// ValidateDate made of it.
+	year, mon, day := yArg.Int, mArg.Int, dArg.Int
+	bad := func(what string) (Datum, error) {
+		return Datum{}, &ExecError{Code: "22008", Message: fmt.Sprintf("%s out of range: %d-%02d-%02d", what, year, mon, day)}
+	}
+	if year == 0 || year == math.MinInt32 {
+		return bad("date field value")
+	}
+	if year < 0 {
+		year++
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > int64(time.Date(int(year), time.Month(mon)+1, 0, 0, 0, 0, 0, time.UTC).Day()) {
+		return bad("date field value")
+	}
+	if days := time.Date(int(year), time.Month(mon), int(day), 0, 0, 0, 0, time.UTC).Unix()/86400 - pgEpochUnixDays; days >= int64(pgDateMinDay) && days < int64(pgDateEndDay) {
+		if d, ok := newDateDatumFromPGDays(int32(days)); ok {
+			return d, nil
+		}
+	}
+	return bad("date")
 }
+
+// pgEpochUnixDays is 2000-01-01, the day 0 of a date, in days since 1970.
+const pgEpochUnixDays = 10957
 
 // evalMakeTimestamp implements make_timestamp/make_timestamptz(y,m,d,h,min,sec).
 // M0097-0004.
@@ -8876,8 +8821,7 @@ func makeTimestampWall(year, month, day, hour, min int, sec float64) (time.Time,
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("date field value out of range: %d-%02d-%02d", year, month, day)}
 	}
-	if hour < 0 || hour > 24 || min < 0 || min >= 60 || sec < 0 || sec > 60 ||
-		(hour == 24 && (min > 0 || sec > 0)) {
+	if timeFieldsOverflow(int64(hour), int64(min), sec) {
 		return time.Time{}, &ExecError{Code: "22008",
 			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", hour, min, pgFormatG02(sec))}
 	}
@@ -8908,395 +8852,22 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if err != nil || s.IsNull() {
 		return NullDatum, err
 	}
-	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), int(s.Int), 0, time.UTC)
-	return NewTimeDatum(t), nil
+	sec, _ := datumToFloat64(s)
+	if timeFieldsOverflow(h.Int, m.Int, sec) {
+		return Datum{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", h.Int, m.Int, pgFormatG02(sec))}
+	}
+	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), 0, 0, time.UTC)
+	return NewTimeDatum(t.Add(time.Duration(math.RoundToEven(sec*1e6)) * time.Microsecond)), nil
 }
 
-// regexpFirstMatchArray computes the text[] datum for the FIRST match of re
-// against s, mirroring PostgreSQL's regexp_match/regexp_matches element
-// semantics (postgres/src/backend/utils/adt/regexp.c setup_regexp_matches):
-// when the pattern has parenthesized capture groups, the array holds those
-// groups (NOT the overall match); with no groups, the array's sole element
-// is the whole match. A capture group that did not participate in the match
-// (e.g. the losing side of a `(a)|(b)` alternation) yields SQL NULL, not "".
-// Does not perform PG array-literal escaping/quoting of element contents
-// (pre-existing simplification, unchanged from this function's predecessor).
-func regexpFirstMatchArray(re *regexp.Regexp, s string) Datum {
-	idx := re.FindStringSubmatchIndex(s)
-	if idx == nil {
-		return NullDatum
+// timeFieldsOverflow is float_time_overflows (date.c).
+func timeFieldsOverflow(hour, min int64, sec float64) bool {
+	if hour < 0 || hour > 24 || min < 0 || min >= 60 || math.IsNaN(sec) {
+		return true
 	}
-	return regexpMatchArrayDatum(re, s, idx)
-}
-
-// regexpMatchArrayDatum builds the text[] array-literal Datum for one match,
-// given a submatch index slice as returned by FindStringSubmatchIndex /
-// FindAllStringSubmatchIndex. Shared by regexpFirstMatchArray (single match)
-// and regexpAllMatchesArrays (SRF, one call per match).
-func regexpMatchArrayDatum(re *regexp.Regexp, s string, idx []int) Datum {
-	if re.NumSubexp() == 0 {
-		return NewStringDatum(formatTextArray([]string{s[idx[0]:idx[1]]}))
-	}
-	elems := make([]string, re.NumSubexp())
-	nulls := make([]bool, re.NumSubexp())
-	for i := 1; i <= re.NumSubexp(); i++ {
-		lo, hi := idx[2*i], idx[2*i+1]
-		if lo < 0 {
-			nulls[i-1] = true
-		} else {
-			elems[i-1] = s[lo:hi]
-		}
-	}
-	return NewStringDatum(formatTextArrayWithNulls(elems, nulls))
-}
-
-// regexpAllMatchesArrays mirrors regexp_matches(string, pattern, 'g')'s SRF
-// semantics (postgres/src/backend/utils/adt/regexp.c setup_regexp_matches):
-// with the 'g' flag, one Datum per match against s; without it, PG's SRF form
-// still yields at most one row (the first match), same as the scalar case.
-// Returns nil (zero rows) when there is no match, matching PG's SRF row count
-// (unlike the scalar-position fallback, which returns SQL NULL for no match).
-func regexpAllMatchesArrays(re *regexp.Regexp, s string, global bool) []Datum {
-	if !global {
-		if d := regexpFirstMatchArray(re, s); !d.IsNull() {
-			return []Datum{d}
-		}
-		return nil
-	}
-	allIdx := re.FindAllStringSubmatchIndex(s, -1)
-	if len(allIdx) == 0 {
-		return nil
-	}
-	out := make([]Datum, len(allIdx))
-	for i, idx := range allIdx {
-		out[i] = regexpMatchArrayDatum(re, s, idx)
-	}
-	return out
-}
-
-// pgRegexFlagsToGoModifiers translates a PG regexp_* "flags" argument
-// (postgres/src/backend/utils/adt/regexp.c:parse_re_flags, :385-449) into a
-// Go regexp inline-modifier prefix plus the 'g'/global bit, which Go's
-// regexp package has no inline equivalent for (call sites already loop for
-// 'g' themselves). Per the design doc
-// (docs/design/m0134-0070-regexp-flags-and-family.md):
-//   - 'i' (case-insensitive)                       → Go (?i)
-//   - 'm'/'n' (newline-sensitive) and PG's 'p'/'w'
-//     partial-newline-sensitive variants            → Go (?m) (goopg does not
-//     distinguish full vs. partial newline-sensitivity beyond ^/$ anchoring;
-//     documented simplification, not a silent drop)
-//   - 's' (PG's "single line, \n ordinary", i.e. PG's *default* newline
-//     behavior) is a naming collision with Go's `(?s)` ("dot matches
-//     newline") — they are NOT the same thing, so 's' must NOT map to Go's
-//     (?s). It is a no-op here since goopg's default already matches PG's 's'
-//     behavior.
-//   - 'c'/'e'/'b'/'t'/'q'/'x' are accepted (PG ARE-mode/syntax selectors) but
-//     not yet meaningfully implemented — NOT flagged unknown, matching PG's
-//     own acceptance of them as valid selectors.
-//   - 'g' sets global=true; not folded into goFlags.
-//   - Any other character → 22023 (ERRCODE_INVALID_PARAMETER_VALUE; PG's own
-//     parse_re_flags default case raises invalid_parameter_value, not
-//     invalid_regular_expression, despite the ereport wording).
-func pgRegexFlagsToGoModifiers(flags string) (goFlags string, global bool, err error) {
-	var caseInsensitive, newlineSensitive bool
-	for _, r := range flags {
-		switch r {
-		case 'g':
-			global = true
-		case 'i':
-			caseInsensitive = true
-		case 'm', 'n', 'p', 'w':
-			newlineSensitive = true
-		case 's', 'c', 'e', 'b', 't', 'q', 'x':
-			// Accepted PG flag chars with no goopg-side effect (yet).
-		default:
-			return "", false, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("invalid regular expression option: %q", string(r))}
-		}
-	}
-	if !caseInsensitive && !newlineSensitive {
-		return "", global, nil
-	}
-	var b strings.Builder
-	b.WriteString("(?")
-	if caseInsensitive {
-		b.WriteByte('i')
-	}
-	if newlineSensitive {
-		b.WriteByte('m')
-	}
-	b.WriteByte(')')
-	return b.String(), global, nil
-}
-
-// regexpLocalDotMatchesNewline computes PG's REG_NEWLINE-derived
-// dot-matches-newline behavior LOCALLY for the four M0134-0070 Round E
-// functions (regexp_count/like/instr/substr) only — it does NOT change
-// pgRegexFlagsToGoModifiers's own return value (that function's "'s' is a
-// no-op" contract is pinned by TestPgRegexFlagsToGoModifiers and shared by
-// every other regexp_* call site, out of this slice's scope).
-// postgres/src/backend/utils/adt/regexp.c:385-449 parse_re_flags: cflags
-// default to REG_ADVANCED only (REG_NEWLINE unset), meaning PG's *default*
-// (and explicit 's', "single line, \n ordinary") behavior is that `.`
-// (and `[^...]`) DO match a newline; 'n'/'m' (REG_NEWLINE) and 'p'
-// (REG_NLSTOP only) make `.` stop at a newline; 'w' (REG_NLANCH only)
-// leaves `.` newline-matching but is otherwise handled by the shared
-// (?m) ^/$ anchoring pgRegexFlagsToGoModifiers already applies. Go's RE2
-// requires an explicit (?s) for `.` to match \n (its default is the
-// opposite of PG's), so this reports whether that group must be added.
-func regexpLocalDotMatchesNewline(flags string) bool {
-	dotStops := false
-	for _, r := range flags {
-		switch r {
-		case 'n', 'm', 'p':
-			dotStops = true
-		case 's':
-			dotStops = false
-		}
-	}
-	return !dotStops
-}
-
-// regexpApplyExpandedWhitespace implements the 'x' ("expanded"/free-spacing,
-// REG_EXPANDED) PG regex flag (postgres/src/backend/utils/adt/regexp.c:439
-// parse_re_flags) for the four M0134-0070 Round E functions: when 'x' is
-// present, unescaped whitespace and '#'-to-end-of-line comments in the
-// pattern are insignificant. Go's RE2 has no REG_EXPANDED equivalent, so
-// this strips them from the pattern text before compiling — a
-// simplification of PG's actual ARE tokenizer (e.g. it does not exempt
-// bracket expressions), sufficient for the strings.sql fixture this slice
-// targets.
-func regexpApplyExpandedWhitespace(pattern, flags string) string {
-	if !strings.ContainsRune(flags, 'x') {
-		return pattern
-	}
-	var b strings.Builder
-	inComment := false
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if inComment {
-			if c == '\n' {
-				inComment = false
-				b.WriteByte(c)
-			}
-			continue
-		}
-		if c == '\\' && i+1 < len(pattern) {
-			b.WriteByte(c)
-			b.WriteByte(pattern[i+1])
-			i++
-			continue
-		}
-		if c == '#' {
-			inComment = true
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			continue
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-// pgRegexpReplacementTemplate converts a PostgreSQL regexp_replace()
-// replacement string into a Go regexp expansion template usable with
-// (*regexp.Regexp).Expand{String}/ReplaceAllString. Mirrors
-// postgres/src/backend/utils/adt/varlena.c:4357-4447
-// (appendStringInfoRegexpSubstr), which walks the replacement string
-// splitting on literal '\': "\1".."\9" -> single-digit backreference index
-// (never multi-digit -- "*p - '0'" reads exactly one byte), "\&" -> whole
-// match (pmatch[0]), "\\" -> emits one literal '\' and continues (does NOT
-// treat the following char as an escape), any other "\c" -> emits a literal
-// '\' then falls through to normal-text copying of 'c' (net effect: '\'
-// followed by 'c', both literal, unchanged from input), and a trailing lone
-// '\' at end of string is emitted as literal '\'. M0134-0070 Round G.
-func pgRegexpReplacementTemplate(replacement string) string {
-	// First pass: escape any literal '$' in the original replacement text so
-	// Go's expander doesn't misinterpret it as a template reference.
-	replacement = strings.ReplaceAll(replacement, "$", "$$")
-
-	// Second pass: scan byte-by-byte for PG's '\'-escape grammar.
-	var b strings.Builder
-	b.Grow(len(replacement))
-	for i := 0; i < len(replacement); i++ {
-		c := replacement[i]
-		if c != '\\' {
-			b.WriteByte(c)
-			continue
-		}
-		if i+1 >= len(replacement) {
-			// Trailing lone '\' at end of string: emitted as literal '\'.
-			b.WriteByte('\\')
-			break
-		}
-		next := replacement[i+1]
-		switch {
-		case next >= '1' && next <= '9':
-			b.WriteString("${")
-			b.WriteByte(next)
-			b.WriteByte('}')
-			i++
-		case next == '&':
-			b.WriteString("${0}")
-			i++
-		case next == '\\':
-			// "\\" emits one literal '\' and does NOT consume the next char
-			// as an escape target -- advance past both backslashes only.
-			b.WriteByte('\\')
-			i++
-		default:
-			// Any other "\c": emit literal '\' then let the loop copy 'c'
-			// through unchanged on the next iteration.
-			b.WriteByte('\\')
-		}
-	}
-	return b.String()
-}
-
-// regexpCompilePattern compiles a PG regexp_* pattern for the four
-// M0134-0070 Round E functions, combining the shared pgRegexFlagsToGoModifiers
-// output (goFlags — 'i'/(?i), 'm'/'n'/'p'/'w'/(?m)) with the LOCAL
-// dot-matches-newline and expanded-whitespace handling above (both scoped to
-// this slice's four call sites; see regexpLocalDotMatchesNewline's comment
-// for why they aren't folded into the shared translator).
-func regexpCompilePattern(pattern, flags, goFlags string) (*regexp.Regexp, error) {
-	pattern = regexpApplyExpandedWhitespace(pattern, flags)
-	pattern = pgPatternToGoRE2(pattern)
-	prefix := goFlags
-	if regexpLocalDotMatchesNewline(flags) {
-		prefix = "(?s)" + prefix
-	}
-	return regexp.Compile(prefix + pattern)
-}
-
-// regexpInstrSubstrLocate implements the shared match-and-select core of
-// regexp_instr() and regexp_substr() (postgres/src/backend/utils/adt/regexp.c
-// :1198,1904 — near-identical start_search/n-th-match/subexpr selection,
-// consolidated here so the two "pos" computations can't drift apart,
-// M0134-0070 Round E). `start` is the 1-based char position to begin
-// searching from; the search window is `s` sliced from that rune offset
-// (mirrors evalSubstr's rune-window arithmetic — a documented simplification
-// vs. PG's true start_search-offset-into-the-original-string approach: a
-// `^`-anchored pattern would re-anchor at the window start here rather than
-// the true string start). `n` selects the n-th non-overlapping match
-// (1-based); `subexpr` selects a capture group within that match (0 = whole
-// match). Returns ok=false — NOT an error — when n exceeds the match count,
-// subexpr exceeds the pattern's capture-group count, or the selected group
-// didn't participate in the match (regexp.c:1267-1273,1965-1971 "return
-// 0/NULL" cases). so/eo are BYTE offsets into `window` (valid substring
-// boundaries since match positions always land on rune boundaries for valid
-// UTF-8 input).
-func regexpInstrSubstrLocate(s, pattern, flags, goFlags string, start, n, subexpr int) (window string, so, eo int, ok bool, err error) {
-	runes := []rune(s)
-	winStart := start - 1
-	if winStart > len(runes) {
-		winStart = len(runes)
-	}
-	window = string(runes[winStart:])
-	re, cerr := regexpCompilePattern(pattern, flags, goFlags)
-	if cerr != nil {
-		return "", 0, 0, false, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", cerr)}
-	}
-	npatterns := re.NumSubexp()
-	if subexpr > npatterns {
-		return window, 0, 0, false, nil
-	}
-	matches := re.FindAllStringSubmatchIndex(window, -1)
-	if n > len(matches) {
-		return window, 0, 0, false, nil
-	}
-	loc := matches[n-1]
-	idx := subexpr * 2
-	if idx+1 >= len(loc) {
-		return window, 0, 0, false, nil
-	}
-	so, eo = loc[idx], loc[idx+1]
-	if so < 0 || eo < 0 {
-		return window, 0, 0, false, nil
-	}
-	return window, so, eo, true, nil
-}
-
-// regexpWindowCharPos converts a BYTE offset within `window` (as returned by
-// regexpInstrSubstrLocate) to the 1-based char position within the ORIGINAL
-// string that regexp_instr() reports, given the same `start` used to build
-// the window — mirrors the byte→char idiom `case "strpos", "position"`
-// already uses (expr.go ~11774), extended to add back the (start-1) runes
-// the window skipped.
-func regexpWindowCharPos(window string, start, byteOff int) int {
-	return (start - 1) + len([]rune(window[:byteOff])) + 1
-}
-
-// evalRegexpMatchesSRF evaluates regexp_matches(string, pattern[, flags]) in
-// SELECT-list SRF position (see projectSetOp.openSelectSrfMode). Invalid
-// patterns / NULL string or pattern args yield zero rows rather than an
-// error, matching the permissiveness of the pre-existing scalar case arm. An
-// unrecognized flag character still raises 22023 (M0134-0070).
-func evalRegexpMatchesSRF(sD, patD, flagsD Datum) ([]Datum, error) {
-	if sD.IsNull() || patD.IsNull() {
-		return nil, nil
-	}
-	flags := ""
-	if !flagsD.IsNull() {
-		flags = flagsD.StringValue()
-	}
-	goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-	if ferr != nil {
-		return nil, ferr
-	}
-	pattern := goFlags + patD.StringValue()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, nil
-	}
-	return regexpAllMatchesArrays(re, sD.StringValue(), global), nil
-}
-
-// evalRegexpSplitToTable evaluates regexp_split_to_table(string, pattern[,
-// flags]) in FROM-clause SRF position, one row per substring (plain text,
-// not array-wrapped). Unlike evalRegexpMatchesSRF, this is strict like the
-// scalar regexp_split_to_array case it mirrors: NULL string/pattern yields
-// zero rows, but an explicit 'g' flag and an invalid pattern both raise
-// errors rather than silently returning nothing — regexp_split_to_table and
-// regexp_split_to_array share PG's setup_regexp_matches/split machinery
-// (postgres/src/backend/utils/adt/regexp.c:1748-1797 rejects 'g', then
-// forces glob=true internally so split always finds ALL matches; :1862-1897
-// build_regexp_split_result — N matches → N+1 rows). M0134-0070 Round D.
-func evalRegexpSplitToTable(sD, patD, flagsD Datum) ([]Datum, error) {
-	if sD.IsNull() || patD.IsNull() {
-		return nil, nil
-	}
-	flags := ""
-	if !flagsD.IsNull() {
-		flags = flagsD.StringValue()
-	}
-	goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-	if ferr != nil {
-		return nil, ferr
-	}
-	if global {
-		// regexp_split_to_table() rejects 'g' (regexp.c:1766-1773 — "User
-		// mustn't specify 'g'"), then forces glob=true internally, i.e.
-		// split always finds ALL matches regardless.
-		return nil, &ExecError{Code: "22023",
-			Message: `regexp_split_to_table() does not support the "global" option`}
-	}
-	pattern := goFlags + patD.StringValue()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		// Unlike evalRegexpMatchesSRF's permissiveness (a matches-only
-		// simplification), regexp_split_to_table follows the stricter
-		// regexp_split_to_array precedent: no Pos, pure runtime evaluation
-		// (RE_compile_and_cache has no errposition call). M0134-0070.
-		return nil, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", err)}
-	}
-	parts := re.Split(sD.StringValue(), -1)
-	vals := make([]Datum, len(parts))
-	for i, s := range parts {
-		vals[i] = NewStringDatum(s)
-	}
-	return vals, nil
+	sec = math.RoundToEven(sec * 1e6)
+	return sec < 0 || sec > 60e6 || (hour*60+min)*60e6+int64(sec) > 86400e6
 }
 
 // evalIsFinite implements isfinite(date/timestamp/timestamptz/interval),
@@ -9747,6 +9318,11 @@ func evalInExpr(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error)
 	return d, err
 }
 
+// hasText reports a text among values: beside an enum value it is a label.
+func hasText(values []Datum) bool {
+	return slices.ContainsFunc(values, func(d Datum) bool { return d.Kind == KindString })
+}
+
 func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datum, error) {
 	// Row-constructor IN/NOT IN subquery: (a, b) IN (SELECT x, y FROM ...).
 	// Route to element-wise tuple comparison. M0097-0020.
@@ -9772,8 +9348,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// bundle stage S1b). Only a NON-empty list makes the result NULL.
 	// The subquery therefore must run even for NULL operands; the cost
 	// is bounded by the sublink result caches and, later, the S2 handles.
-	operandNull := operand.IsNull()
-
 	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
 		if ctx.lastInText != x {
 			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
@@ -9784,10 +9358,20 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			return ctx.lastInTextItems.probe(operand, x.Negated), nil
 		}
 	}
+	if x.Plan != nil && x.IsNonCorrelated && ctx != nil && ctx.subPlanStat(x).tooBig {
+		return inSubPlanRows(x, operand, slot, ctx)
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
+	return inValues(x, operand, values, itemBP, itemLit, litList, ctx)
+}
+
+// inValues compares operand with the values of IN, ANY or ALL. litList is set for a list
+// that is the same for all rows.
+func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64, itemLit []bool, litList *inListConst, ctx *Context) (Datum, error) {
+	operandNull := operand.IsNull()
 	opBP := declaredBpcharTypmod(x.Operand)
 	opLit := isUnknownOperand(x.Operand)
 	if operandNull {
@@ -9806,7 +9390,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	}
 	var imageType catalog.Type
 	imaged := false
-	if operand.Kind == KindString && !isTextColumn(x.Operand) {
+	if operand.Kind == KindString && !isTextColumn(x.Operand) || operand.Kind == KindEnum && hasText(values) {
 		imageType, imaged = inOperandImageType(ctx, x)
 	}
 	if imaged {
@@ -9829,6 +9413,11 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if res, ok, err := recordInList(ctx, x, operand, values); ok || err != nil {
 		return res, err
 	}
+	if x.AnyOp == parser.OpNe && x.AllOp { // NOT IN
+		if res, served := litList.probeSet(operand, true, opBP, opLit); served {
+			return res, nil
+		}
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
 	// fails the comparison. M0122-0004.
@@ -9840,7 +9429,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9864,7 +9453,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinary(x.AnyOp, o, vv, 0, ctx)
+			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9919,12 +9508,8 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// A literal list of nine or more items is probed through a hash set,
 	// as PG hashes such a ScalarArrayOp (M0122-0012 slice 50; TPC-DS Q8's
 	// 400 zip codes): exact for the pairings it serves, the loop otherwise.
-	if litList != nil && len(values) >= minHashedInListItems {
-		if h := litList.hashed(opBP, opLit); h.ok {
-			if res, served := h.probe(operand, x.Negated); served {
-				return res, nil
-			}
-		}
+	if res, served := litList.probeSet(operand, x.Negated, opBP, opLit); served {
+		return res, nil
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
 	for i, v := range values {
@@ -9991,15 +9576,11 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
-	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
+	next, done, err := sublinkRows(x, rowOp, leftElems, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
-	if err := op.Open(ctx); err != nil {
-		_ = op.Close()
-		return Datum{}, err
-	}
-	defer func() { _ = op.Close() }()
+	defer done()
 
 	// bpchar metadata per column (M0146): the operand element's declared
 	// type from the row constructor, the inner column's from the subplan
@@ -10020,14 +9601,13 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	records := recordPairs(ctx, rowOp.Elems, x.Plan)
 	sawNullRow := false
 	for {
-		innerSlot, err := op.Next()
+		rightRow, err := next()
 		if err == EOF {
 			break
 		}
 		if err != nil {
 			return Datum{}, err
 		}
-		rightRow := slotRow(innerSlot)
 		if len(rightRow) != nCols {
 			return Datum{}, &ExecError{
 				Code: "42601",
@@ -10196,11 +9776,33 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// intHash is the set of the items that are integers written as text.
+	intHash inListHash
 	// fraction is that of fractionElem.
 	fraction      string
 	fractionKnown bool
 	// text answers for a short list on a column of a text type.
 	text *inListText
+	// array is set for the one array of ANY or ALL that has the same value for many
+	// rows: a parameter or the result of an InitPlan. values are the elements of
+	// arrayText, its last value.
+	array     bool
+	arrayText string
+}
+
+// constantForScan reports whether e is a parameter or an InitPlan, perhaps with a cast.
+func constantForScan(e optimizer.Expr) bool {
+	switch x := e.(type) {
+	case *optimizer.ParamRef, *optimizer.ExecParamRef, *optimizer.OuterColumnRef:
+		return true
+	case *optimizer.ArraySubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.SubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.CastExpr:
+		return constantForScan(x.Operand)
+	}
+	return false
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10220,12 +9822,43 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 	c := ctx.inListConsts[x]
 	if c == nil {
 		c = &inListConst{literal: inListIsLiteral(x)}
+		c.array = !c.literal && x.Quantified && !x.SplicedArray && len(x.List) == 1 && constantForScan(x.List[0])
 		if !c.literal {
 			if ctx.inListConsts == nil {
 				ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 			}
 			ctx.inListConsts[x] = c
 		}
+	}
+	if c.array {
+		e := x.List[0]
+		source := e
+		for cast, ok := source.(*optimizer.CastExpr); ok; cast, ok = source.(*optimizer.CastExpr) {
+			source = cast.Operand
+		}
+		v, err := evalExprSlot(source, slot, ctx)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if v.Kind == KindString && c.values != nil && c.arrayText == v.StringValue() {
+			return c.values, c.itemBP, c.itemLit, c, nil
+		}
+		c.values = nil
+		given := v
+		if source != e {
+			if v, err = evalExprSlot(e, slot, ctx); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+		v = v.MaterializeArena()
+		values, itemBP, itemLit := inListMetaOf(x, expandInArray(x, []Datum{v}, ctx))
+		if given.Kind == KindString && v.Kind == KindString && len(values) > 0 {
+			c.values, c.itemBP, c.itemLit = values, itemBP, itemLit
+			c.arrayText, c.coerced = given.MaterializeArena().StringValue(), nil
+			c.hash, c.intHash = inListHash{}, inListHash{}
+		}
+		// A set is made only when the array is used again.
+		return values, itemBP, itemLit, nil, nil
 	}
 	if !c.literal {
 		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
@@ -10299,6 +9932,12 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		itemBP, itemLit := subqueryInListMeta(x, len(values), ctx)
 		return values, itemBP, itemLit, nil
 	}
+	values, itemBP, itemLit := inListMetaOf(x, values)
+	return values, itemBP, itemLit, nil
+}
+
+// inListMetaOf adds the metadata to the items of a value list or an array.
+func inListMetaOf(x *optimizer.InExpr, values []Datum) ([]Datum, []int64, []bool) {
 	itemBP := make([]int64, len(values))
 	itemLit := make([]bool, len(values))
 	switch {
@@ -10327,7 +9966,7 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemLit[i] = lit
 		}
 	}
-	return values, itemBP, itemLit, nil
+	return values, itemBP, itemLit
 }
 
 func bpcharArray(e optimizer.Expr) bool {
@@ -10480,7 +10119,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		// gate, ch.07 M13). Non-correlated sublinks cache regardless —
 		// upstream's InitPlan is evaluated once per statement even when
 		// volatile (see subplan.go).
-		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+		cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 		// Only param-lowered keys are scope-independent (Stage 10);
 		// everything else lives in the scoped store with the
 		// historical clear-on-depth-change guard.
@@ -10514,7 +10153,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			defer pop()
 			defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return nil, err
 			}
@@ -10536,11 +10175,11 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			pop()
 			if cacheable {
-				ctx.subqCachePut(cacheKey, scoped, out)
+				ctx.keepInValues(x, stat, cacheKey, scoped, out)
 			}
 			return out, nil
 		}
-		op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+		op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 		if err != nil {
 			return nil, err
 		}
@@ -10579,16 +10218,20 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		rawOut = append(rawOut, v)
 	}
-	// Expand array-literal elements: a KindString "{...}" in the list is treated
-	// as an array of individual text values, matching PostgreSQL's = ANY (array)
-	// semantics where the single operand is an array type.
+	return expandInArray(x, rawOut, ctx), nil
+}
+
+// expandInArray expands array-literal elements: a KindString "{...}" in the list is
+// treated as an array of individual text values, matching PostgreSQL's = ANY (array)
+// semantics where the single operand is an array type.
+func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 	if len(rawOut) == 1 {
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
 			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
 			if vector && s == "" {
-				return nil, nil
+				return nil
 			}
 			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
@@ -10610,11 +10253,11 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 					}
 					out[i] = NewStringDatum(el.Text)
 				}
-				return out, nil
+				return out
 			}
 		}
 	}
-	return rawOut, nil
+	return rawOut
 }
 
 // evalExistsExpr evaluates `[NOT] EXISTS (subquery)`. Opens
@@ -10695,10 +10338,8 @@ func existsWithScope(x *optimizer.ExistsExpr, slot SlotView, ctx *Context, lower
 func existsImpl(x *optimizer.ExistsExpr, ctx *Context) (Datum, error) {
 	// Stage 9 (D4.2): the inner plan is built once per statement and
 	// re-run via its handle; only the legacy path (kill switch off)
-	// re-instantiates per call. The lockRowsOp maxDrain=1 EXISTS
-	// optimisation (M0100-0005) is applied at handle build inside
-	// acquireSubPlanOp.
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, true)
+	// re-instantiates per call.
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -10778,7 +10419,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum
 	// Correlated results may be served from the cache only when the
 	// inner plan is volatility/LockRows-free (Stage 9 gate, ch.07 M13);
 	// non-correlated results follow InitPlan semantics and always cache.
-	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
+	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan)
 	// Stage 10: lowered keys are scope-independent; the rest keep the
 	// clear-on-depth-change guard (see Context field comment).
 	scoped := !lowered
@@ -10830,7 +10471,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// handle serves this, classified rescanReOpen (the retired
 		// CorrSubqOps registry had the same lifecycle; M0147-0036).
 		if planIsIndexScanBased(x.Plan) {
-			op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+			op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -10843,7 +10484,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		// statement, so it is a result cache — gated on cacheability
 		// (volatile projections must re-execute per row, ch.07 M13).
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
-			subPlanResultCacheable(ctx, x, x.Plan, false) {
+			subPlanResultCacheable(ctx, x, x.Plan) {
 			if ctx.CorrSubqHashMaps == nil {
 				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
@@ -10861,7 +10502,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 				// just uncached.
 				reserved, fits := ctx.corrSubqHashMapReserve(info.scan)
 				if !fits {
-					op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+					op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 					if err != nil {
 						return Datum{}, err
 					}
@@ -10905,7 +10546,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		}
 	}
 
-	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
+	op, done, err := acquireSubPlanOp(ctx, x, x.Plan)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -11167,11 +10808,11 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *C
 	var elems []string
 	var nulls []bool
 	// Arrays become the sub-arrays of the result (accumArrayResultArr).
-	elem := catalog.Type{}
-	if out := x.Plan.Output(); len(out) > 0 {
-		elem = out[0].Type
+	// A domain over an array type is an element like any other.
+	ofArrays := false
+	if out := x.Plan.Output(); len(out) > 0 && (out[0].Domain.Type == 0 || out[0].Domain.Elem != 0) {
+		ofArrays = out[0].Type.IsArray || strings.HasSuffix(out[0].Type.Name, "[]")
 	}
-	ofArrays := elem.IsArray || strings.HasSuffix(elem.Name, "[]")
 	var dims []int
 	for {
 		slot, err := op.Next()
@@ -11341,6 +10982,9 @@ func evalMultiAssignSubqElem(x *optimizer.MultiAssignSubqElem, slot SlotView, ct
 // First match wins; ELSE is the fallback. Per upstream, NULL
 // WHEN evaluates as "not matched" — never NULL-true.
 func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
+	if x.Tests {
+		return evalTestedCase(x, slot, ctx)
+	}
 	var operand Datum
 	hasOperand := x.Operand != nil
 	if hasOperand {
@@ -11379,6 +11023,34 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 			matched = whenVal.Kind == KindBool && whenVal.BoolValue()
 		}
 		if matched {
+			return evalExprSlot(w.Then, slot, ctx)
+		}
+	}
+	if x.Else != nil {
+		return evalExprSlot(x.Else, slot, ctx)
+	}
+	return NullDatum, nil
+}
+
+// evalTestedCase evaluates a CASE whose WHENs are conditions that read the value of its
+// operand.
+func evalTestedCase(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, error) {
+	v, err := evalExprSlot(x.Operand, slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	place := &ctx.caseTest
+	if x.Second {
+		place = &ctx.caseTest2
+	}
+	defer func(was Datum) { *place = was }(*place)
+	*place = v
+	for _, w := range x.Whens {
+		matched, err := evalExprSlot(w.When, slot, ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		if matched.Kind == KindBool && matched.BoolValue() {
 			return evalExprSlot(w.Then, slot, ctx)
 		}
 	}
@@ -11434,7 +11106,7 @@ func compareEq(a, b Datum) (Datum, error) {
 	case aIsString && b.Kind == KindEnum:
 		return NewBoolDatum(a.StringValue() == string(b.Buf)), nil
 	case a.Kind == KindEnum && b.Kind == KindEnum:
-		return NewBoolDatum(a.Int == b.Int), nil
+		return NewBoolDatum(a.EnumOID() == b.EnumOID()), nil
 	}
 	// Cross-kind fallback: exactly one side is an unknown-typed string
 	// literal. PostgreSQL resolves an IN list at parse time
@@ -11724,13 +11396,23 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		// field; typmod stays 0 and normalises to the bare-char default 1.
 		name = n.Type
 	case *optimizer.FuncCall:
-		// coalesce/greatest/least/nullif take the first argument's type
-		// (planner.exprType), so octet_length(coalesce(charcol, '')) still sees
-		// the declared width.
 		switch strings.ToLower(n.Name) {
-		case "coalesce", "greatest", "least", "nullif":
+		case "coalesce", "greatest", "least":
+			t, ok := optimizer.ExprResultType(n)
+			if !ok || !bpcharCatalogType(t) {
+				return 0
+			}
+			if len(t.Args) > 0 {
+				return t.Args[0]
+			}
+			return 1 // the arguments have different lengths: no blanks are added
+		case "nullif":
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
+			}
+		case optimizer.FieldSelectFuncName:
+			if n.ReturnType == "bpchar" {
+				return 1
 			}
 		case "array_subscript":
 			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
@@ -12028,14 +11710,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
-		} else if name := strings.TrimSpace(arg.StringValue()); name != "" {
-			if parsed, perr := parser.Parse("SELECT 1 FROM " + name); perr == nil && len(parsed) == 1 {
-				if sel, ok := parsed[0].(*parser.SelectStmt); ok && len(sel.From) == 1 {
-					rv := sel.From[0]
-					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-						view = t
-					}
-				}
+		} else {
+			oid, err := regIdentifierInput(NewStringDatum(arg.StringValue()), "regclass", ctx, 0)
+			if err != nil {
+				return NullDatum, err
+			}
+			if t, found := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
+				view = t
 			}
 		}
 		if view == nil || view.View == nil || view.ViewDef == "" {
@@ -12422,100 +12103,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NewIntDatum(1), nil
 
-	// ── Enum support functions (M0097-0063) ──────────────────────────────
-	// enum_first(anyenum) — first value in the enum ordering.
-	// enum_last(anyenum) — last value in the enum ordering.
-	// enum_range(anyenum) — all enum values as an array.
-	// enum_range(anyenum, anyenum) — bounded range as an array.
-	// Arguments are typically NULL::typename or value::typename casts; we
-	// extract the type name from the CastExpr rather than the runtime value.
-	case "enum_first":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		return NewStringDatum(et.Values[0].Label), nil
-
-	case "enum_last":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		lastLabel := et.Values[len(et.Values)-1].Label
-		if isUnsafeEnumValue(ctx, typeName, lastLabel) {
-			return Datum{}, enumUnsafeError(lastLabel, typeName, x.Pos())
-		}
-		return NewStringDatum(lastLabel), nil
-
-	case "enum_range", "enum_range_bounds":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
-		if !ok {
-			return NullDatum, nil
-		}
-		vals := et.Values
-		if len(x.Args) >= 2 {
-			// enum_range(lo, hi): lo=NULL means start from first; hi=NULL means end at last.
-			loVal, loErr := evalExprSlot(x.Args[0], slot, ctx)
-			hiVal, hiErr := evalExprSlot(x.Args[1], slot, ctx)
-			if err := cmp.Or(loErr, hiErr); err != nil {
-				return NullDatum, err
-			}
-			if !loVal.IsNull() {
-				loStr := loVal.StringValue()
-				for i, v := range vals {
-					if v.Label == loStr {
-						vals = vals[i:]
-						break
-					}
-				}
-			}
-			if !hiVal.IsNull() {
-				hiStr := hiVal.StringValue()
-				for i, v := range vals {
-					if v.Label == hiStr {
-						vals = vals[:i+1]
-						break
-					}
-				}
-			}
-		}
-		// Check if any value in range is an unsafe pending enum value.
-		for _, ev := range vals {
-			if isUnsafeEnumValue(ctx, typeName, ev.Label) {
-				return Datum{}, enumUnsafeError(ev.Label, typeName, x.Pos())
-			}
-		}
-		// Convert []EnumValue → []string for formatTextArray.
-		labels := make([]string, len(vals))
-		for i, ev := range vals {
-			labels[i] = ev.Label
-		}
-		return NewStringDatum(formatTextArray(labels)), nil
-
 	// ── Advisory lock functions (M0096-0003) ──────────────────────────────
 	// All variants block/return immediately depending on lock availability.
 	// pg_advisory_lock / pg_advisory_xact_lock return non-NULL (void-like)
@@ -12632,6 +12219,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalJSONBAssign(x, slot, ctx)
 	case optimizer.HstoreFetchFunc:
 		return evalHstoreFetch(x, slot, ctx)
+	case optimizer.JSONBFetchFunc:
+		return evalJSONBFetch(x, slot, ctx)
 	case optimizer.HstoreAssignFunc:
 		return evalHstoreAssign(x, slot, ctx)
 	case "field_store":
@@ -13063,13 +12652,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				timeMid := uint64(b[4])<<8 | uint64(b[5])
 				timeHi := uint64(b[6]&0x0F)<<8 | uint64(b[7])
 				gregTicks := (timeHi << 48) | (timeMid << 32) | timeLow
-				const gregToUnix = uint64(0x01B21DD213814000)
-				unixNs := (int64(gregTicks) - int64(gregToUnix)) * 100
-				return NewTimeDatum(time.Unix(0, unixNs).UTC()), nil
+				const unixToGregorian = (2451545 - 2299161) * 86400e6 // in microseconds, from 2000
+				return zonedTimestampResult(int64(gregTicks)/10-unixToGregorian, true)
 			case 7:
 				ms := int64(b[0])<<40 | int64(b[1])<<32 | int64(b[2])<<24 |
 					int64(b[3])<<16 | int64(b[4])<<8 | int64(b[5])
-				return NewTimeDatum(time.UnixMilli(ms).UTC()), nil
+				return zonedTimestampResult(ms*1000-pgEpochUnixDays*86400e6, true)
 			}
 		}
 		return NullDatum, nil
@@ -13274,47 +12862,36 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
-	// ── POSIX regex functions (M0097-0011) ────────────────────────────────
-	case "regexp_match", "regexp_matches":
-		// regexp_match(string, pattern [, flags]) → text[] (at most one match)
-		// regexp_matches(string, pattern [, flags]) → setof text[] (PG is an
-		// SRF that yields one row per match with the 'g' flag). This scalar
-		// path handles regexp_match always, plus regexp_matches whenever it
-		// is NOT a bare SELECT-list target (e.g. nested in a larger
-		// expression, or in a context buildSelectSrfProjectSet doesn't cover
-		// such as WHERE/GROUP BY) — it returns at most the FIRST match's
-		// capture-group array, matching regexp_match's own behavior. A bare
-		// `regexp_matches(...)` SELECT-list target is instead planned as a
-		// RegexpMatchesCol and expanded per-match by projectSetOp (see
-		// operators_project_set.go / evalRegexpMatchesSRF), which is the only
-		// path that honours the 'g' flag's one-row-per-match semantics. The
-		// FROM-clause form (`FROM regexp_matches(...)`) is still unwired
-		// (ledger M0122-0002/regexp_matches-srf).
-		if len(x.Args) >= 2 {
-			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			caseInsensitive := false
-			if len(x.Args) >= 3 {
-				flags, e3 := evalExprSlot(x.Args[2], slot, ctx)
-				if e3 != nil {
-					return NullDatum, e3
-				}
-				if !flags.IsNull() {
-					caseInsensitive = strings.Contains(flags.StringValue(), "i")
-				}
-			}
-			pattern := pat.StringValue()
-			if caseInsensitive {
-				pattern = "(?i)" + pattern
-			}
-			re, err := regexp.Compile(pattern)
+	case "regexp_match", "regexp_matches", "regexp_like", "regexp_count", "regexp_instr", "regexp_substr",
+		"regexp_replace", "regexp_split_to_array":
+		return evalRegexpFunc(name, x, slot, ctx)
+
+	case "similar_to_escape", "similar_escape":
+		if len(x.Args) == 1 || len(x.Args) == 2 {
+			pat, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
+				return NullDatum, err
+			}
+			var escape []string
+			if len(x.Args) == 2 {
+				esc, err := evalExprSlot(x.Args[1], slot, ctx)
+				if err != nil {
+					return NullDatum, err
+				}
+				if !esc.IsNull() {
+					escape = append(escape, esc.StringValue())
+				} else if name == "similar_to_escape" {
+					return NullDatum, nil
+				}
+			}
+			if pat.IsNull() {
 				return NullDatum, nil
 			}
-			return regexpFirstMatchArray(re, s.StringValue()), nil
+			out, err := similarToEscape(coerceBpcharArgDatum(x.Args[0], pat).StringValue(), escape...)
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(out), nil
 		}
 
 	// ── Sequence functions (M0097-0009) ───────────────────────────────────
@@ -13569,7 +13146,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if obj, ok := im.StatisticsByOID(targetOID); ok {
+			if obj, ok := im.StatisticsByOID(targetOID, ctxSeqDBOid(ctx)); ok {
 				tbl, found := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
 				def := im.BuildStatisticsObjDef(statisticsTexts(ctx, obj, tbl), ctxSeqDBOid(ctx))
 				if def == "" {
@@ -13604,7 +13181,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if obj, ok := im.StatisticsByOID(targetOID); ok {
+			if obj, ok := im.StatisticsByOID(targetOID, ctxSeqDBOid(ctx)); ok {
 				tbl, _ := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
 				def := im.BuildStatisticsObjDefColumns(statisticsTexts(ctx, obj, tbl))
 				if def == "" {
@@ -13627,7 +13204,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if im == nil {
 			return NullDatum, nil
 		}
-		obj, ok := im.StatisticsByOID(uint32(arg.Int))
+		obj, ok := im.StatisticsByOID(uint32(arg.Int), ctxSeqDBOid(ctx))
 		if !ok || len(obj.Exprs) == 0 {
 			return NullDatum, nil
 		}
@@ -13883,7 +13460,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found {
 			return NullDatum, nil
 		}
-		def, err := partitionConstraint(ctx, tbl)
+		def, err := partitionConstraint(ctx, tbl, false)
 		if err != nil || def == "" {
 			return NullDatum, err
 		}
@@ -14171,13 +13748,31 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, err
 		}
 		return NewIntDatum(int64(oid)), nil
-	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
+	case "json_populate_record", "jsonb_populate_record":
+		return evalPopulateRecord(name, x, slot, ctx)
+	case "json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset":
+		return NullDatum, undeterminedRowType(name)
+	case "ts_lexize", "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
 		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
 		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",
 		"tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
 		"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt", "tsquery_cmp",
 		"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt", "tsvector_cmp":
 		return evalTextSearchFunc(name, x, slot, ctx)
+	case "pg_stat_get_backend_activity", "pg_stat_get_backend_activity_start", "pg_stat_get_backend_client_addr", "pg_stat_get_backend_client_port",
+		"pg_stat_get_backend_dbid", "pg_stat_get_backend_pid", "pg_stat_get_backend_start", "pg_stat_get_backend_userid", "pg_stat_get_backend_wait_event",
+		"pg_stat_get_backend_wait_event_type", "pg_stat_get_backend_xact_start", "pg_xact_commit_timestamp":
+		args := make([]Datum, len(x.Args))
+		for i, a := range x.Args {
+			var err error
+			if args[i], err = evalExprSlot(a, slot, ctx); err != nil {
+				return NullDatum, err
+			}
+		}
+		if name == "pg_xact_commit_timestamp" {
+			return pgXactCommitTimestamp(ctx, args)
+		}
+		return statGetBackend(ctx, name, args)
 
 	case "macaddr8_set7bit":
 		// macaddr8_set7bit(macaddr8) → macaddr8 (mac8.c:499-521): sets the
@@ -14438,9 +14033,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
-	case "pg_sequence_parameters":
-		// SRF returning sequence parameters — stub returns NULL.
-		return NullDatum, nil
 	case "pg_sequence_last_value":
 		// pg_sequence_last_value(regclass) → int8 (sequence.c): last_value
 		// when is_called, else NULL. NULL as well for another session's
@@ -14663,6 +14255,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 						return NewStringDatum(ret), nil
 					}
 				}
+				if im, ok := underlyingInMemory(ctx.Catalog); ok {
+					if agg, ok := im.LookupUserAggregateByOID(uint32(oidArg.Int)); ok {
+						return NewStringDatum(routineTypeText(ctx, agg.ResultType, 0)), nil
+					}
+				}
 				// A built-in function: PG 18.3's own text; NULL for a
 				// procedure (M0149-0001h1a23).
 				if sig, ok := catalog.LookupBuiltinFunctionSignature(uint32(oidArg.Int)); ok {
@@ -14676,13 +14273,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NewStringDatum(""), nil
 	// pg_*_is_visible(oid) → bool. Relations, types, functions and
 	// statistics objects follow namespace.c's *IsVisible rule
-	// (pg_is_visible.go, M0149-0001h1a32); the operator / opclass /
-	// opfamily / conversion / text-search kinds still answer true.
+	// (pg_is_visible.go, M0149-0001h1a32); only operators still answer true.
 	case "pg_function_is_visible", "pg_table_is_visible", "pg_type_is_visible",
 		"pg_operator_is_visible", "pg_opfamily_is_visible", "pg_opclass_is_visible",
 		"pg_conversion_is_visible", "pg_aggregate_is_visible", "pg_ts_parser_is_visible",
 		"pg_ts_dict_is_visible", "pg_ts_template_is_visible", "pg_ts_config_is_visible",
-		"pg_statistics_obj_is_visible":
+		"pg_statistics_obj_is_visible", "pg_collation_is_visible":
 		if len(x.Args) == 1 {
 			arg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
@@ -14790,6 +14386,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
+			if s.Kind == KindStored {
+				n, err := storedRawSize(s.BytesValue())
+				return NewIntDatum(n), err
+			}
 			if s.Kind != KindString && s.Kind != KindBytes {
 				typName := "unknown"
 				switch s.Kind {
@@ -14838,6 +14438,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
 				return NullDatum, err
+			}
+			if s.Kind == KindStored {
+				n, err := storedRawSize(s.BytesValue())
+				return NewIntDatum(n), err
 			}
 			if s.Kind == KindBytes {
 				return Datum{Kind: KindInt, Int: int64(len(s.BytesValue()))}, nil
@@ -14897,8 +14501,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToUpper(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := upperOf(x.Collation, "upper() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "lower":
 		if len(x.Args) == 1 {
@@ -14912,8 +14519,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return c.outerBound(s, name == "lower")
 				}
 			}
-			return NewStringDatum(strings.ToLower(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			m, err := lowerOf(x.Collation, "lower() function")
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(m(bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
 	case "initcap":
 		if len(x.Args) == 1 {
@@ -14921,8 +14531,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
-			return NewStringDatum(initCap(
-				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
+			out, err := initCap(x.Collation, bpcharArgAsText(x.Args[0], s.StringValue()))
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(out), nil
 		}
 	case "btrim":
 		// btrim(text [, chars]) — trim chars from both ends
@@ -15165,6 +14778,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
+			if f.StringValue() == "" { // ReplaceAll would insert t before each character
+				return s, nil
+			}
 			return NewStringDatum(strings.ReplaceAll(s.StringValue(), f.StringValue(), t.StringValue())), nil
 		}
 	case "translate":
@@ -15387,6 +15003,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil || s.IsNull() || p.IsNull() {
 				return NullDatum, cmp.Or(e1, e2)
 			}
+			s, p = coerceBpcharArgDatum(x.Args[0], s), coerceBpcharArgDatum(x.Args[1], p)
 			return NewBoolDatum(strings.HasPrefix(s.StringValue(), p.StringValue())), nil
 		}
 	case "reverse":
@@ -15440,14 +15057,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return NewStringDatum(string(rune(n.Int))), nil
 		}
-	case "quote_literal":
+	case "quote_literal", "quote_nullable":
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
 			if s.IsNull() {
-				return NullDatum, nil // strict, unlike quote_nullable
+				if name == "quote_nullable" {
+					return NewStringDatum("NULL"), nil
+				}
+				return NullDatum, nil
 			}
 			return NewStringDatum(pgQuoteLiteral(castText(ctx, optimizer.ExprType(x.Args[0]), s))), nil
 		}
@@ -15465,185 +15085,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// over-quoted e.g. role names in pg_dump's getPolicies TO-clause
 			// resolution. DU-002 slice 330.
 			return NewStringDatum(pgQuoteIdent(s.StringValue())), nil
-		}
-	case "regexp_replace":
-		// regexp_replace(text, pattern, replacement [, flags | start [, N [, flags]]]).
-		// M0097-0011 (3/4-arg forms) + M0134-0070 Round F (5/6-arg extended
-		// forms, pg_proc.dat:3755-3768 oids 6251/6252/6253:
-		//   6251 (6-arg): string, pattern, replacement, start, N, flags
-		//   6252 (5-arg): string, pattern, replacement, start, N       (no flags)
-		//   6253 (4-arg): string, pattern, replacement, start          (no N, no flags)
-		// oid 6253 collides in arity with the pre-existing 4-arg flags form
-		// (oid 2285: string, pattern, replacement, flags) — goopg's untyped
-		// AST can't disambiguate by arity, so branch on the arg-3 Datum kind
-		// (string Datum -> flags form; int Datum -> start form), which is
-		// exactly what upstream's own overload resolution keys off for an
-		// unquoted numeric literal vs a quoted string literal (see
-		// strings.sql "erroneous invocation of non-extended form" case:
-		// regexp_replace(..., 'X', '1') stays on the 4-arg flags form and
-		// errors "invalid regular expression option").
-		// See postgres/src/backend/utils/adt/regexp.c:700-741
-		// (textregexreplace_extended) for the start/N validation rules and
-		// postgres/src/backend/utils/adt/varlena.c:4457-4618
-		// (replace_text_regexp) for the match-and-replace loop mirrored below.
-		if len(x.Args) >= 3 {
-			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			repl, e3 := evalExprSlot(x.Args[2], slot, ctx)
-			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, cmp.Or(e1, e2, e3)
-			}
-			s = coerceBpcharArgDatum(x.Args[0], s)
-			flagsStr := ""
-			start := int64(1)
-			n := int64(1)
-			haveStartN := false
-			switch len(x.Args) {
-			case 4:
-				v, e4 := evalExprSlot(x.Args[3], slot, ctx)
-				if e4 != nil {
-					return NullDatum, e4
-				}
-				if !v.IsNull() {
-					if v.Kind == KindInt {
-						// oid 6253: (string, pattern, replacement, start) — no N, no flags.
-						haveStartN = true
-						start = v.Int
-					} else {
-						flagsStr = v.StringValue()
-						// M0134-0070: textregexreplace (4-arg text overload, oid
-						// 2285) adds a HINT when the 4th arg is non-empty and its
-						// first byte is '0'..'9' — the user probably meant the
-						// start-parameter form (regexp.c:673-684). Print the WHOLE
-						// opt via pg_mblen_range, not the shared helper's %q-of-
-						// first-rune, so "1z" doesn't truncate to "1".
-						if len(flagsStr) > 0 && flagsStr[0] >= '0' && flagsStr[0] <= '9' {
-							return NullDatum, &ExecError{Code: "22023",
-								Message: "invalid regular expression option: \"" + flagsStr + "\"",
-								Hint:    "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly."}
-						}
-					}
-				}
-			case 5:
-				// oid 6252: (string, pattern, replacement, start, N) — no flags.
-				v4, e4 := evalExprSlot(x.Args[3], slot, ctx)
-				if e4 != nil {
-					return NullDatum, e4
-				}
-				v5, e5 := evalExprSlot(x.Args[4], slot, ctx)
-				if e5 != nil {
-					return NullDatum, e5
-				}
-				if v4.IsNull() || v5.IsNull() {
-					return NullDatum, nil
-				}
-				haveStartN = true
-				start = v4.Int
-				n = v5.Int
-			case 6:
-				// oid 6251: (string, pattern, replacement, start, N, flags).
-				v4, e4 := evalExprSlot(x.Args[3], slot, ctx)
-				if e4 != nil {
-					return NullDatum, e4
-				}
-				v5, e5 := evalExprSlot(x.Args[4], slot, ctx)
-				if e5 != nil {
-					return NullDatum, e5
-				}
-				v6, e6 := evalExprSlot(x.Args[5], slot, ctx)
-				if e6 != nil {
-					return NullDatum, e6
-				}
-				if v4.IsNull() || v5.IsNull() {
-					return NullDatum, nil
-				}
-				haveStartN = true
-				start = v4.Int
-				n = v5.Int
-				if !v6.IsNull() {
-					flagsStr = v6.StringValue()
-				}
-			}
-			if haveStartN {
-				if start <= 0 {
-					return NullDatum, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-				if n < 0 {
-					return NullDatum, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "n", n)}
-				}
-			}
-			goFlags := ""
-			replaceAll := false
-			if flagsStr != "" {
-				var ferr error
-				goFlags, replaceAll, ferr = pgRegexFlagsToGoModifiers(flagsStr)
-				if ferr != nil {
-					return NullDatum, ferr
-				}
-			}
-			re, err := regexpCompilePattern(pat.StringValue(), flagsStr, goFlags)
-			if err != nil {
-				return NewStringDatum(s.StringValue()), nil // invalid pattern: return input
-			}
-			replacement := repl.StringValue()
-			// Convert PostgreSQL's replacement-string escape grammar
-			// (\1-\9, \&, \\, other-\c passthrough) to a Go regexp expansion
-			// template. M0134-0070 Round G.
-			replacement = pgRegexpReplacementTemplate(replacement)
-
-			if !haveStartN {
-				var result string
-				if replaceAll {
-					result = re.ReplaceAllString(s.StringValue(), replacement)
-				} else {
-					// Replace only first occurrence.
-					found := false
-					result = re.ReplaceAllStringFunc(s.StringValue(), func(m string) string {
-						if found {
-							return m
-						}
-						found = true
-						return re.ReplaceAllString(m, replacement)
-					})
-				}
-				return NewStringDatum(result), nil
-			}
-
-			// start/N-scoped replace: mirror varlena.c:replace_text_regexp's
-			// successive-match loop. search_start is the 0-based char offset
-			// (start-1); N==0 means replace every match at/after search_start
-			// (like the 'g' flag, scoped to start); N>0 replaces only the
-			// Nth match found and leaves all others (before and after)
-			// unchanged.
-			runes := []rune(s.StringValue())
-			searchStart := int(start) - 1
-			if searchStart > len(runes) {
-				searchStart = len(runes)
-			}
-			prefix := string(runes[:searchStart])
-			window := string(runes[searchStart:])
-			matches := re.FindAllStringSubmatchIndex(window, -1)
-			var b strings.Builder
-			b.WriteString(prefix)
-			last := 0
-			nmatches := int64(0)
-			for _, loc := range matches {
-				nmatches++
-				if n > 0 && nmatches != n {
-					continue // not the target match: leave it unchanged
-				}
-				mstart, mend := loc[0], loc[1]
-				b.WriteString(window[last:mstart])
-				b.Write(re.ExpandString(nil, replacement, window, loc))
-				last = mend
-				if n > 0 {
-					break // only one target match; stop after replacing it
-				}
-			}
-			b.WriteString(window[last:])
-			return NewStringDatum(b.String()), nil
 		}
 	case "format":
 		// format(fmt, args...) — PostgreSQL format() with positional args, width, flags.
@@ -15709,8 +15150,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
 		// json{b}_extract_path[_text](from_json, VARIADIC path_elems text[]).
 		// Oracle: postgres/src/backend/utils/adt/jsonfuncs.c get_path_all /
-		// get_jsonb_path_all — both walk the shared per-step navigation
-		// jsonPathStep also used by evalJSONArrow (-> / ->>), just driven by a
+		// get_jsonb_path_all — jsonGet, also used by evalJSONArrow (-> / ->>), just driven by a
 		// text[] path array instead of a single operator RHS. goopg carries
 		// json and jsonb identically as KindString text, so the json/jsonb
 		// pairs share one implementation (M0134-0037).
@@ -15762,25 +15202,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 			}
 
-			dec := json.NewDecoder(strings.NewReader(ls))
-			dec.UseNumber()
-			var doc any
-			if err := dec.Decode(&doc); err != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-					Message: "invalid input syntax for type json"}
-			}
-
-			elem, found := doc, true
-			for _, key := range path {
-				elem, found = jsonPathStep(elem, key)
-				if !found {
-					return NullDatum, nil
-				}
-			}
-			if asText {
-				return jsonElemAsTextDatum(elem), nil
-			}
-			return jsonElemAsJSONDatum(elem), nil
+			return jsonGet(ls, jsonPathSteps(path), asText, x.Pos())
 		}
 
 	// ── Mathematical functions (M0097-0005) ───────────────────────────────
@@ -16172,206 +15594,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		result := mean + stddev*z
 		return floatTextDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
 
-	// ── float8 aggregate state functions ─────────────────────────────────
-	// These back stddev, variance, regression aggregates in PostgreSQL.
-	// State arrays are represented as PostgreSQL array literals: {n1,n2,...}
-
-	case "float8_accum":
-		// float8_accum(float8[], float8) -> float8[]
-		// Accumulates one value into a 3-element Youngs-Cramer state {N, Sx, Sxx}.
-		if len(x.Args) == 2 {
-			stateD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			valD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || valD.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			var state [3]float64
-			if !stateD.IsNull() {
-				elems := parseTextArray(stateD.StringValue())
-				if len(elems) == 3 {
-					for i := range state {
-						state[i], _ = strconv.ParseFloat(elems[i], 64)
-					}
-				}
-			}
-			newval, _ := strconv.ParseFloat(valD.Format(), 64)
-			nOld := state[0]
-			sxOld := state[1]
-			sxxOld := state[2]
-			n := nOld + 1
-			sx := sxOld + newval
-			var sxx float64
-			if nOld > 0 {
-				tmp := newval*n - sx
-				sxx = sxxOld + tmp*tmp/(n*nOld)
-			} else {
-				if math.IsInf(newval, 0) || math.IsNaN(newval) {
-					sxx = math.NaN()
-				} else {
-					sxx = 0
-				}
-			}
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
-	case "float8_regr_accum":
-		// float8_regr_accum(float8[], float8, float8) -> float8[]
-		// Accumulates one (Y, X) pair into a 6-element regression state
-		// {N, Sx, Sxx, Sy, Syy, Sxy}.
-		if len(x.Args) == 3 {
-			stateD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			yD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			xD, e3 := evalExprSlot(x.Args[2], slot, ctx)
-			if e1 != nil || e2 != nil || e3 != nil || yD.IsNull() || xD.IsNull() {
-				return NullDatum, cmp.Or(e1, e2, e3)
-			}
-			var state [6]float64
-			if !stateD.IsNull() {
-				elems := parseTextArray(stateD.StringValue())
-				if len(elems) == 6 {
-					for i := range state {
-						state[i], _ = strconv.ParseFloat(elems[i], 64)
-					}
-				}
-			}
-			yVal, _ := strconv.ParseFloat(yD.Format(), 64)
-			xVal, _ := strconv.ParseFloat(xD.Format(), 64)
-			nOld := state[0]
-			sxOld, sxxOld := state[1], state[2]
-			syOld, syyOld, sxyOld := state[3], state[4], state[5]
-			n := nOld + 1
-			sx := sxOld + xVal
-			sy := syOld + yVal
-			var sxx, syy, sxy float64
-			if nOld > 0 {
-				tmpX := xVal*n - sx
-				tmpY := yVal*n - sy
-				scale := 1.0 / (n * nOld)
-				sxx = sxxOld + tmpX*tmpX*scale
-				syy = syyOld + tmpY*tmpY*scale
-				sxy = sxyOld + tmpX*tmpY*scale
-			}
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-				strconv.FormatFloat(sy, 'g', -1, 64),
-				strconv.FormatFloat(syy, 'g', -1, 64),
-				strconv.FormatFloat(sxy, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
-	case "float8_combine":
-		// float8_combine(float8[], float8[]) -> float8[]
-		// Merges two 3-element Youngs-Cramer states {N, Sx, Sxx}.
-		if len(x.Args) == 2 {
-			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			parse3 := func(d Datum) ([3]float64, bool) {
-				var s [3]float64
-				if d.IsNull() {
-					return s, false
-				}
-				elems := parseTextArray(d.StringValue())
-				if len(elems) != 3 {
-					return s, false
-				}
-				for i := range s {
-					s[i], _ = strconv.ParseFloat(elems[i], 64)
-				}
-				return s, true
-			}
-			st1, ok1 := parse3(s1D)
-			st2, ok2 := parse3(s2D)
-			if !ok1 || st1[0] == 0 {
-				if ok2 {
-					return s2D, nil
-				}
-				return NullDatum, nil
-			}
-			if !ok2 || st2[0] == 0 {
-				return s1D, nil
-			}
-			n1, sx1, sxx1 := st1[0], st1[1], st1[2]
-			n2, sx2, sxx2 := st2[0], st2[1], st2[2]
-			n := n1 + n2
-			sx := sx1 + sx2
-			tmp := sx1/n1 - sx2/n2
-			sxx := sxx1 + sxx2 + n1*n2*tmp*tmp/n
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
-	case "float8_regr_combine":
-		// float8_regr_combine(float8[], float8[]) -> float8[]
-		// Merges two 6-element regression states {N, Sx, Sxx, Sy, Syy, Sxy}.
-		if len(x.Args) == 2 {
-			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			parse6 := func(d Datum) ([6]float64, bool) {
-				var s [6]float64
-				if d.IsNull() {
-					return s, false
-				}
-				elems := parseTextArray(d.StringValue())
-				if len(elems) != 6 {
-					return s, false
-				}
-				for i := range s {
-					s[i], _ = strconv.ParseFloat(elems[i], 64)
-				}
-				return s, true
-			}
-			st1, ok1 := parse6(s1D)
-			st2, ok2 := parse6(s2D)
-			if !ok1 || st1[0] == 0 {
-				if ok2 {
-					return s2D, nil
-				}
-				return NullDatum, nil
-			}
-			if !ok2 || st2[0] == 0 {
-				return s1D, nil
-			}
-			n1, sx1, sxx1 := st1[0], st1[1], st1[2]
-			sy1, syy1, sxy1 := st1[3], st1[4], st1[5]
-			n2, sx2, sxx2 := st2[0], st2[1], st2[2]
-			sy2, syy2, sxy2 := st2[3], st2[4], st2[5]
-			n := n1 + n2
-			sx := sx1 + sx2
-			sy := sy1 + sy2
-			tmpX := sx1/n1 - sx2/n2
-			tmpY := sy1/n1 - sy2/n2
-			sxx := sxx1 + sxx2 + n1*n2*tmpX*tmpX/n
-			syy := syy1 + syy2 + n1*n2*tmpY*tmpY/n
-			sxy := sxy1 + sxy2 + n1*n2*tmpX*tmpY/n
-			parts := []string{
-				strconv.FormatFloat(n, 'g', -1, 64),
-				strconv.FormatFloat(sx, 'g', -1, 64),
-				strconv.FormatFloat(sxx, 'g', -1, 64),
-				strconv.FormatFloat(sy, 'g', -1, 64),
-				strconv.FormatFloat(syy, 'g', -1, 64),
-				strconv.FormatFloat(sxy, 'g', -1, 64),
-			}
-			return NewStringDatum("{" + strings.Join(parts, ",") + "}"), nil
-		}
-
 	// ── Array functions ──────────────────────────────────────────────────
 
 	case "array_append":
@@ -16458,355 +15680,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			elems, nulls := splitTextToArray(args[0].StringValue(), args[1], nullStr)
 			return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
-		}
-
-	case "regexp_split_to_array":
-		// regexp_split_to_array(string, pattern [, flags]) → text[]
-		// Splits string by regexp and returns the parts as an array. M0097-0035.
-		if len(x.Args) >= 2 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || strD.IsNull() || patD.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			flags := ""
-			if len(x.Args) >= 3 {
-				flagD, fe := evalExprSlot(x.Args[2], slot, ctx)
-				if fe != nil {
-					return NullDatum, fe
-				}
-				if !flagD.IsNull() {
-					flags = flagD.StringValue()
-				}
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return NullDatum, ferr
-			}
-			if global {
-				// regexp_split_to_array() rejects 'g' (regexp.c:1818-1826
-				// regexp_split_to_array — "User mustn't specify 'g'").
-				return NullDatum, &ExecError{Code: "22023",
-					Message: `regexp_split_to_array() does not support the "global" option`}
-			}
-			pat := patD.StringValue()
-			// Build RE2 pattern with flags.
-			reStr := goFlags + pat
-			re, rerr := regexp.Compile(reStr)
-			if rerr != nil {
-				// No Pos: pure runtime evaluation (RE_compile_and_cache,
-				// postgres/src/backend/utils/adt/regexp.c, has no
-				// errposition call). M0134-0070.
-				return NullDatum, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", rerr)}
-			}
-			parts := re.Split(strD.StringValue(), -1)
-			return NewStringDatum(formatTextArray(parts)), nil
-		}
-
-	case "regexp_count":
-		// regexp_count(string, pattern [, start [, flags]]) → int4
-		// postgres/src/backend/utils/adt/regexp.c:1138 regexp_count.
-		if len(x.Args) >= 2 && len(x.Args) <= 4 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			start := int64(1)
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				start = d.Int
-				if start <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-			}
-			flags := ""
-			if len(x.Args) >= 4 {
-				d, e := evalExprSlot(x.Args[3], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				// regexp.c:1160-1166 — "User mustn't specify 'g'".
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_count() does not support the "global" option`}
-			}
-			re, rerr := regexpCompilePattern(patD.StringValue(), flags, goFlags)
-			if rerr != nil {
-				return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", rerr)}
-			}
-			runes := []rune(strD.StringValue())
-			winStart := int(start) - 1
-			if winStart > len(runes) {
-				winStart = len(runes)
-			}
-			window := string(runes[winStart:])
-			matches := re.FindAllStringIndex(window, -1)
-			return Datum{Kind: KindInt, Int: int64(len(matches))}, nil
-		}
-
-	case "regexp_like":
-		// regexp_like(string, pattern [, flags]) → bool.
-		// postgres/src/backend/utils/adt/regexp.c:1329 regexp_like — direct
-		// compile+execute, no start/N, always searches from position 0.
-		if len(x.Args) >= 2 && len(x.Args) <= 3 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			flags := ""
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_like() does not support the "global" option`}
-			}
-			re, rerr := regexpCompilePattern(patD.StringValue(), flags, goFlags)
-			if rerr != nil {
-				return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", rerr)}
-			}
-			return NewBoolDatum(re.MatchString(strD.StringValue())), nil
-		}
-
-	case "regexp_instr":
-		// regexp_instr(string, pattern [, start [, N [, endoption [, flags [, subexpr]]]]]) → int4
-		// postgres/src/backend/utils/adt/regexp.c:1198 regexp_instr.
-		if len(x.Args) >= 2 && len(x.Args) <= 7 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			start := int64(1)
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				start = d.Int
-				if start <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-			}
-			n := int64(1)
-			if len(x.Args) >= 4 {
-				d, e := evalExprSlot(x.Args[3], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				n = d.Int
-				if n <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "n", n)}
-				}
-			}
-			endoption := int64(0)
-			if len(x.Args) >= 5 {
-				d, e := evalExprSlot(x.Args[4], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				endoption = d.Int
-				if endoption != 0 && endoption != 1 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "endoption", endoption)}
-				}
-			}
-			flags := ""
-			if len(x.Args) >= 6 {
-				d, e := evalExprSlot(x.Args[5], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			subexpr := int64(0)
-			if len(x.Args) >= 7 {
-				d, e := evalExprSlot(x.Args[6], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				subexpr = d.Int
-				if subexpr < 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "subexpr", subexpr)}
-				}
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_instr() does not support the "global" option`}
-			}
-			window, so, eo, ok, merr := regexpInstrSubstrLocate(strD.StringValue(), patD.StringValue(), flags, goFlags, int(start), int(n), int(subexpr))
-			if merr != nil {
-				return Datum{}, merr
-			}
-			if !ok {
-				return Datum{Kind: KindInt, Int: 0}, nil
-			}
-			byteOff := so
-			if endoption == 1 {
-				byteOff = eo
-			}
-			return Datum{Kind: KindInt, Int: int64(regexpWindowCharPos(window, int(start), byteOff))}, nil
-		}
-
-	case "regexp_substr":
-		// regexp_substr(string, pattern [, start [, N [, flags [, subexpr]]]]) → text
-		// postgres/src/backend/utils/adt/regexp.c:1904 regexp_substr. Same
-		// start/N/subexpr validation as regexp_instr above, but flags/subexpr
-		// are ONE SLOT EARLIER (no endoption arg) — shares
-		// regexpInstrSubstrLocate so the two "pos" computations can't drift.
-		if len(x.Args) >= 2 && len(x.Args) <= 6 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			start := int64(1)
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				start = d.Int
-				if start <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-			}
-			n := int64(1)
-			if len(x.Args) >= 4 {
-				d, e := evalExprSlot(x.Args[3], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				n = d.Int
-				if n <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "n", n)}
-				}
-			}
-			flags := ""
-			if len(x.Args) >= 5 {
-				d, e := evalExprSlot(x.Args[4], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			subexpr := int64(0)
-			if len(x.Args) >= 6 {
-				d, e := evalExprSlot(x.Args[5], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				subexpr = d.Int
-				if subexpr < 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "subexpr", subexpr)}
-				}
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_substr() does not support the "global" option`}
-			}
-			window, so, eo, ok, merr := regexpInstrSubstrLocate(strD.StringValue(), patD.StringValue(), flags, goFlags, int(start), int(n), int(subexpr))
-			if merr != nil {
-				return Datum{}, merr
-			}
-			if !ok {
-				return NullDatum, nil
-			}
-			return NewStringDatum(window[so:eo]), nil
 		}
 
 	// ── Type conversion functions (M0097-0005) ────────────────────────────
@@ -17369,6 +16242,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 	case "greatest":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -17381,7 +16255,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp > 0 {
 				best = v
 			}
@@ -17389,6 +16267,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return best, nil
 	case "least":
 		best, typed := NullDatum, firstTypedExpr(x.Args)
+		blanks := declaredBpcharTypmod(typed) > 0
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
@@ -17401,7 +16280,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				best = v
 				continue
 			}
-			cmp, cerr := compareValues(ctx, v, best, x.Pos(), typed)
+			l, r := v, best
+			if blanks { // bpcharcmp ignores them
+				l, r = comparisonOperandsAsBpchar(parser.OpLt, v, best, 1, 1, false, false)
+			}
+			cmp, cerr := compareValues(ctx, l, r, x.Pos(), typed)
 			if cerr != nil || cmp < 0 {
 				best = v
 			}
@@ -17555,7 +16438,26 @@ case "pg_char_to_encoding":
 			if err != nil || v.IsNull() {
 				return NullDatum, err
 			}
-			return Datum{Kind: KindInt, Int: int64(len(v.Format()))}, nil
+			if note, err := noteOf(x.Args[0], v); note != 0 || err != nil {
+				return NewIntDatum(int64(note & (noteCompressed - 1))), err
+			}
+			return NewIntDatum(columnSize(ctx, x.Args[0], v)), nil
+		}
+	case "pg_column_compression", "pg_column_toast_chunk_id":
+		// Only a stored value has them.
+		if len(x.Args) == 1 {
+			v, err := evalExprSlot(x.Args[0], slot, ctx)
+			if err != nil || v.IsNull() {
+				return NullDatum, err
+			}
+			note, err := noteOf(x.Args[0], v)
+			switch {
+			case x.Name == "pg_column_compression" && note&noteCompressed != 0:
+				return NewStringDatum("pglz"), err
+			case x.Name == "pg_column_toast_chunk_id" && note>>32 != 0:
+				return NewIntDatum(int64(note >> 32)), err
+			}
+			return NullDatum, err
 		}
 	case "session_user":
 		// session_user() is the authenticated login role, unaffected by SET
@@ -17964,9 +16866,22 @@ case "pg_char_to_encoding":
 			}
 			vals[i] = v
 		}
-		desc, ok := describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		desc, ok := "", false
+		if vals[0].Int != describeClassRelation || vals[1].Int >= catalog.FirstNormalObjectId || vals[2].Int != 0 {
+			desc, ok = describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		}
 		if !ok {
-			return NullDatum, nil
+			c := objectClasses[uint32(vals[0].Int)]
+			if c == nil {
+				return NullDatum, unsupportedObjectClass(uint32(vals[0].Int))
+			}
+			if c.oid == describeClassRelation && vals[2].Int != 0 {
+				return NullDatum, nil
+			}
+			var err error
+			if desc, ok, err = c.describe(ctx, uint32(vals[1].Int)); err != nil || !ok {
+				return NullDatum, err
+			}
 		}
 		return NewStringDatum(desc), nil
 	case "pg_get_userbyid":
@@ -18538,22 +17453,6 @@ func currtid2TIDCheck(relname string, tbl *catalog.Table, block uint32, offset u
 	return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 }
 
-// initCap returns s with the first letter of each word capitalized. M0097-0005.
-func initCap(s string) string {
-	words := strings.Fields(s)
-	for i, w := range words {
-		runes := []rune(w)
-		if len(runes) > 0 {
-			runes[0] = unicode.ToUpper(runes[0])
-			for j := 1; j < len(runes); j++ {
-				runes[j] = unicode.ToLower(runes[j])
-			}
-			words[i] = string(runes)
-		}
-	}
-	return strings.Join(words, " ")
-}
-
 // padLeft left-pads s to length n using the fill string. M0097-0005.
 // PG clamps a negative target length to 0 before any buffer sizing
 // (postgres/src/backend/utils/adt/varlena.c text_lpad), returning ''.
@@ -18646,120 +17545,63 @@ func parseNumericOrZero(s string) *big.Int {
 	return m
 }
 
-// evalAdvisoryLock implements the blocking and non-blocking advisory-lock
-// acquisition variants.
-//
-//   - tryOnly=true : non-blocking (pg_try_advisory_*); returns true/false.
-//   - tryOnly=false: blocking (pg_advisory_lock, pg_advisory_xact_lock);
-//     blocks until the lock is acquired or ctx is cancelled.
-//   - shared=true  : ShareLock mode (pg_advisory_*_shared variants).
-//   - shared=false : ExclusiveLock mode.
-//
-// Argument forms:
-//
-//	(bigint)        → key = bigint, twoArg=false
-//	(int4, int4)    → key = (classid, objid), twoArg=true
-func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnly bool, xactScoped bool, shared bool) (Datum, error) {
-	sess := advisorySessionIDFromContext(ctx)
-
-	var key advisoryKey
-	var twoArg bool
-	switch len(x.Args) {
-	case 1:
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
+// evalAdvisoryKey evaluates the key of an advisory lock function. The functions
+// are strict.
+func evalAdvisoryKey(x *optimizer.FuncCall, slot SlotView, ctx *Context) (key advisoryKey, ok bool, err error) {
+	var n [2]int64
+	if len(x.Args) != 1 && len(x.Args) != 2 {
+		return key, false, nil
+	}
+	ok = true
+	for i, a := range x.Args {
+		v, err := evalExprSlot(a, slot, ctx)
 		if err != nil {
-			return NullDatum, err
+			return key, false, err
 		}
-		n, ok := datumInt64(v)
-		if !ok {
-			return NullDatum, nil
-		}
-		key = bigintToKey(n)
-		twoArg = false
-	case 2:
-		v0, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		v1, err2 := evalExprSlot(x.Args[1], slot, ctx)
-		if err2 != nil {
-			return NullDatum, err2
-		}
-		n0, _ := datumInt64(v0)
-		n1, _ := datumInt64(v1)
-		key = int4ToKey(int32(n0), int32(n1))
-		twoArg = true
-	default:
-		return NullDatum, nil
+		var isInt bool
+		n[i], isInt = datumInt64(v)
+		ok = ok && isInt
 	}
-
-	if tryOnly {
-		ok := globalAdvisoryMgr.tryAcquire(key, sess, xactScoped, shared, twoArg)
-		return NewBoolDatum(ok), nil
+	if len(x.Args) == 1 {
+		return bigintToKey(ctx.CurrentDatabaseOid, n[0]), ok, nil
 	}
-
-	// Blocking acquire — respects ctx cancellation.
-	qctx := ctx.Ctx
-	if qctx == nil {
-		qctx = context.Background()
-	}
-	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg, ctx.deadlockTimeout()); err != nil {
-		// deadlock_timeout found a cycle: 40P01, as ProcSleep reports it.
-		// M0095-0004i11.
-		if ee, ok := err.(*ExecError); ok {
-			return Datum{}, ee
-		}
-		// Context cancelled (step timed out or runner aborted).
-		return NullDatum, nil
-	}
-	// Return a non-NULL void-like empty string (PostgreSQL advisory lock functions
-	// return void; non-NULL so `IS NOT NULL` in WHERE clauses is true).
-	return NewStringDatum(""), nil
+	return int4ToKey(ctx.CurrentDatabaseOid, int32(n[0]), int32(n[1])), ok, nil
 }
 
-// evalAdvisoryUnlock implements pg_advisory_unlock(bigint), pg_advisory_unlock(int4,int4),
-// pg_advisory_unlock_shared(bigint), and pg_advisory_unlock_shared(int4,int4).
-// Returns true if the lock was held by this session and has been released, false otherwise.
-// Emits WARNING "you don't own a lock of type <mode>" when returning false. M0097-0021.
+// evalAdvisoryLock is pg_advisory_[xact_]lock[_shared], and with tryOnly
+// pg_try_advisory_[xact_]lock[_shared].
+func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnly bool, xactScoped bool, shared bool) (Datum, error) {
+	key, ok, err := evalAdvisoryKey(x, slot, ctx)
+	if err != nil || !ok {
+		return NullDatum, err
+	}
+	got := globalAdvisoryMgr.tryAcquire(key, advisorySessionIDFromContext(ctx), xactScoped, shared)
+	if !got && !tryOnly {
+		if err := ctx.acquireAdvisory(key, xactScoped, shared); err != nil {
+			return NullDatum, err
+		}
+		got = true
+	}
+	if got && xactScoped {
+		ctx.releaseAtSubAbort(key, shared)
+	}
+	if tryOnly {
+		return NewBoolDatum(got), nil
+	}
+	return NewStringDatum(""), nil // void, which is not NULL
+}
+
+// evalAdvisoryUnlock is pg_advisory_unlock[_shared].
 func evalAdvisoryUnlock(x *optimizer.FuncCall, slot SlotView, ctx *Context, shared bool) (Datum, error) {
-	sess := advisorySessionIDFromContext(ctx)
-
-	var key advisoryKey
-	switch len(x.Args) {
-	case 1:
-		v, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		n, _ := datumInt64(v)
-		key = bigintToKey(n)
-	case 2:
-		v0, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		v1, err2 := evalExprSlot(x.Args[1], slot, ctx)
-		if err2 != nil {
-			return NullDatum, err2
-		}
-		n0, _ := datumInt64(v0)
-		n1, _ := datumInt64(v1)
-		key = int4ToKey(int32(n0), int32(n1))
-	default:
-		return NewBoolDatum(false), nil
+	key, ok, err := evalAdvisoryKey(x, slot, ctx)
+	if err != nil || !ok {
+		return NullDatum, err
 	}
-
-	ok := globalAdvisoryMgr.release(key, sess)
-	if !ok {
-		lockType := "ExclusiveLock"
-		if shared {
-			lockType = "ShareLock"
-		}
-		if ctx != nil {
-			ctx.AddWarning("you don't own a lock of type " + lockType)
-		}
+	released := globalAdvisoryMgr.release(key, advisorySessionIDFromContext(ctx), shared)
+	if !released {
+		ctx.AddWarning("you don't own a lock of type " + advisoryMode(shared).String())
 	}
-	return NewBoolDatum(ok), nil
+	return NewBoolDatum(released), nil
 }
 
 // evalAdvisoryUnlockAll implements pg_advisory_unlock_all(). Releases every
@@ -18889,49 +17731,48 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 	if src.IsNull() || fromArg.IsNull() {
 		return NullDatum, nil
 	}
+	if src.Kind == KindStored {
+		if src, fromArg, err = storedSubstrArgs(x, slot, ctx, src.BytesValue(), fromArg); err != nil {
+			return NullDatum, err
+		}
+	}
 	if src.Kind != KindString && src.Kind != KindBytes {
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr first argument must be text"}
 	}
 	if fromArg.Kind != KindInt {
-		// SQL-standard regex form: SUBSTRING(str FROM pattern) with a TEXT
-		// pattern rather than an integer start position. PG resolves this via
-		// overload resolution on the static argument type (int4 vs text); goopg's
-		// eval-time Kind check plays the same role. Only the 2-arg FROM-only form
-		// is valid here — a 3-arg call with a text pattern isn't a real PG form
-		// (PG's grammar has no FROM-pattern-FOR-count overload), so it falls
-		// through to the same error as today. M0134-0061.
-		if len(x.Args) == 2 && fromArg.Kind == KindString {
-			if src.Kind != KindString {
-				return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr first argument must be text"}
+		// substring(text from pattern), and substring(text similar pattern
+		// escape escape), which is substring(text from similar_to_escape(...)).
+		// goopg tells them from the form with numbers by the kind of the value.
+		if fromArg.Kind == KindString && src.Kind == KindString {
+			pattern := coerceBpcharArgDatum(x.Args[1], fromArg).StringValue()
+			if len(x.Args) == 3 {
+				esc, err := evalExprSlot(x.Args[2], slot, ctx)
+				if err != nil || esc.IsNull() {
+					return NullDatum, err
+				}
+				if pattern, err = similarToEscape(pattern, esc.StringValue()); err != nil {
+					err.(*ExecError).Context = `SQL function "substring" statement 1`
+					return NullDatum, err
+				}
 			}
-			return evalSubstrRegex(src.StringValue(), fromArg.StringValue(), x.Pos())
+			return regexSubstring(ctx, x.Collation, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr second argument must be integer"}
 	}
-	// bytea_substr (varlena.c) slices BYTES and returns bytea. The window
-	// arithmetic below is already byte-indexed, so the only difference is the
-	// Kind of the result — without it `substring(<bytea> from 2 for 1)` would
-	// hand back a text datum that the wire renderer hex-dumps as garbage.
-	// M0125-0021.
-	mkResult := NewStringDatum
+	// bytea_substr (varlena.c) counts bytes and returns bytea, text_substr counts
+	// characters. M0125-0021.
+	mkResult, offset := NewStringDatum, charOffset
 	if src.Kind == KindBytes {
-		mkResult = func(v string) Datum { return NewBytesDatum([]byte(v)) }
+		mkResult, offset = func(v string) Datum { return NewBytesDatum([]byte(v)) }, byteOffset
 	}
-	s := src.StringValue()
+	s := coerceBpcharArgDatum(x.Args[0], src).StringValue()
 	from := fromArg.Int
 	// Upstream's text_substring: 1-based start, treat values <=0 as
 	// shifting the window left of the string. With no length, the
 	// window is open-ended on the right, so a non-positive `from`
 	// just clamps to position 1.
 	if len(x.Args) == 2 {
-		if from < 1 {
-			from = 1
-		}
-		idx := int(from) - 1
-		if idx >= len(s) {
-			return mkResult(""), nil
-		}
-		return mkResult(s[idx:]), nil
+		return mkResult(s[offset(s, max(from, 1)-1):]), nil
 	}
 	cntArg, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil {
@@ -18950,30 +17791,29 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 		// call). M0134-0070.
 		return Datum{}, &ExecError{Code: "22011", Message: "negative substring length not allowed"}
 	}
-	end := from + count
-	if from < 1 {
-		from = 1
-	}
-	startIdx := int(from) - 1
-	endIdx := int(end) - 1
-	if endIdx < startIdx {
-		endIdx = startIdx
-	}
-	if startIdx >= len(s) {
-		return mkResult(""), nil
-	}
-	if endIdx > len(s) {
-		endIdx = len(s)
-	}
-	return mkResult(s[startIdx:endIdx]), nil
+	start := max(from, 1)
+	s = s[offset(s, start-1):]
+	return mkResult(s[:offset(s, max(from+count-start, 0))]), nil
 }
 
+// byteOffset is n, or the length of s where that is less.
+func byteOffset(s string, n int64) int { return int(min(n, int64(len(s)))) }
+
+// charOffset is the byte offset of character n of s, counted from 0, or the end.
+func charOffset(s string, n int64) int {
+	for i := range s {
+		if n == 0 {
+			return i
+		}
+		n--
+	}
+	return len(s)
+}
 
 // evalOverlay implements the SQL-standard
 // OVERLAY(str PLACING replacement FROM start [FOR count]) function,
 // desugared by the parser to overlay(str, replacement, start[, count]).
-// Mirrors evalSubstr's byte-indexed simplification (no multibyte
-// correctness) and text/bytea Kind-branch structure. M0134-0070.
+// Text counts characters, bytea and bit strings bytes. M0134-0070.
 // PG oracle: postgres/src/backend/utils/adt/varlena.c text_overlay
 // (~line 1167) and bytea_overlay (~line 3221) — same algorithm/errors.
 func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
@@ -19007,13 +17847,14 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 
 	// bytea_overlay (varlena.c) slices BYTES and returns bytea — same split
 	// as evalSubstr's text/bytea Kind branch above. M0134-0070.
-	mkResult := NewStringDatum
+	mkResult, size, offset := NewStringDatum, utf8.RuneCountInString, charOffset
 	if src.Kind == KindBytes {
 		mkResult = func(v string) Datum { return NewBytesDatum([]byte(v)) }
+		size, offset = func(v string) int { return len(v) }, byteOffset
 	}
 
-	s := src.StringValue()
-	r := repl.StringValue()
+	s := coerceBpcharArgDatum(x.Args[0], src).StringValue()
+	r := coerceBpcharArgDatum(x.Args[1], repl).StringValue()
 	sp := startArg.Int
 	if sp <= 0 {
 		// text_overlay/bytea_overlay: sp<=0 raises this exact wording under
@@ -19023,7 +17864,7 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		return Datum{}, &ExecError{Code: "22011", Message: "negative substring length not allowed"}
 	}
 
-	sl := int64(len(r))
+	sl := int64(size(r))
 	if len(x.Args) == 4 {
 		cntArg, err := evalExprSlot(x.Args[3], slot, ctx)
 		if err != nil {
@@ -19038,66 +17879,13 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		sl = cntArg.Int
 	}
 
+	if sp+sl != int64(int32(sp+sl)) {
+		return Datum{}, &ExecError{Code: "22003", Message: "integer out of range"}
+	}
+
 	// result = substring(s, 1, sp-1) + r + substring(s, sp+sl, <rest>).
 	// Mirrors text_overlay's two text_substring calls (varlena.c).
-	part1End := int(sp) - 1
-	if part1End > len(s) {
-		part1End = len(s)
-	}
-	part1 := s[:part1End]
-
-	tailStart := sp + sl
-	if tailStart < 1 {
-		tailStart = 1
-	}
-	tailIdx := int(tailStart) - 1
-	var part2 string
-	if tailIdx < len(s) {
-		part2 = s[tailIdx:]
-	}
-
-	return mkResult(part1 + r + part2), nil
-}
-
-// evalSubstrRegex implements the SQL-standard regex form of SUBSTRING —
-// `SUBSTRING(str FROM pattern)` where pattern is POSIX-regex text, not an
-// integer start position. Mirrors upstream's `textregexsubstr`
-// (postgres/src/backend/utils/adt/regexp.c:583-627): compile the pattern
-// (REG_ADVANCED upstream; here via the shared pgPatternToGoRE2 + regexp.Compile
-// path already used by evalPOSIXRegex and friends), execute with nmatch=2 (Go:
-// FindStringSubmatchIndex). If the pattern has a parenthesized subexpression
-// (re_nsub > 0), the result is ALWAYS taken from that subexpression's match —
-// even when it didn't participate in an otherwise-successful overall match
-// (upstream's own comment: `'foo(bar)?'` matches `'foo'` overall but the
-// subexpression doesn't participate, so `so < 0 || eo < 0` and the function
-// returns NULL, not the whole match). Only when the pattern has NO
-// parenthesized subexpression at all does the whole match get returned.
-// M0134-0061.
-func evalSubstrRegex(src, pattern string, pos int) (Datum, error) {
-	goPattern := pgPatternToGoRE2(pattern)
-	re, err := regexp.Compile(goPattern)
-	if err != nil {
-		// No Pos: pure runtime evaluation (textregexsubstr,
-		// postgres/src/backend/utils/adt/regexp.c, has no errposition
-		// call). M0134-0070.
-		return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", err)}
-	}
-	loc := re.FindStringSubmatchIndex(src)
-	if loc == nil {
-		// Overall match failed: upstream's RE_execute returns no match → NULL.
-		return NullDatum, nil
-	}
-	// loc[0],loc[1] = whole match; loc[2],loc[3] = first subexpression (if any).
-	var so, eo int
-	if len(loc) >= 4 {
-		so, eo = loc[2], loc[3]
-	} else {
-		so, eo = loc[0], loc[1]
-	}
-	if so < 0 || eo < 0 {
-		return NullDatum, nil
-	}
-	return NewStringDatum(src[so:eo]), nil
+	return mkResult(s[:offset(s, sp-1)] + r + s[offset(s, max(sp+sl-1, 0)):]), nil
 }
 
 // evalFloat8Timestamptz is to_timestamp(double precision), PG's
@@ -19260,43 +18048,7 @@ func isIdentContByte(c byte) bool {
 
 // formatTextArray formats a string slice as a PostgreSQL text array literal:
 // {elem1,"elem with spaces",...}. Elements needing quoting get double-quoted. M0097-0003.
-func formatTextArray(elems []string) string {
-	if len(elems) == 0 {
-		return "{}"
-	}
-	var sb strings.Builder
-	sb.WriteByte('{')
-	for i, e := range elems {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		// Quote the element if it contains special chars, spaces, commas, braces, or backslashes,
-		// or spells NULL (array_out quotes it so it reads back as text, not a null).
-		needsQuote := len(e) == 0 || strings.EqualFold(e, "NULL")
-		if !needsQuote {
-			for _, c := range e {
-				if c == '"' || c == ',' || c == '{' || c == '}' || c == '\\' || c == ' ' || c == '\t' {
-					needsQuote = true
-					break
-				}
-			}
-		}
-		if needsQuote {
-			sb.WriteByte('"')
-			for _, c := range e {
-				if c == '"' || c == '\\' {
-					sb.WriteByte('\\')
-				}
-				sb.WriteRune(c)
-			}
-			sb.WriteByte('"')
-		} else {
-			sb.WriteString(e)
-		}
-	}
-	sb.WriteByte('}')
-	return sb.String()
-}
+func formatTextArray(elems []string) string { return formatTextArrayWithNulls(elems, nil) }
 
 // formatTextArrayWithNulls renders a PostgreSQL text-array literal where
 // some elements may be NULL. NULL elements are rendered as the unquoted
@@ -19315,29 +18067,7 @@ func formatTextArrayWithNulls(elems []string, nulls []bool) string {
 			sb.WriteString("NULL")
 			continue
 		}
-		// Quote the element if it contains special chars, spaces, commas, braces, or backslashes,
-		// or spells NULL (array_out quotes it so it reads back as text, not a null).
-		needsQuote := len(e) == 0 || strings.EqualFold(e, "NULL")
-		if !needsQuote {
-			for _, c := range e {
-				if c == '"' || c == ',' || c == '{' || c == '}' || c == '\\' || c == ' ' || c == '\t' {
-					needsQuote = true
-					break
-				}
-			}
-		}
-		if needsQuote {
-			sb.WriteByte('"')
-			for _, c := range e {
-				if c == '"' || c == '\\' {
-					sb.WriteByte('\\')
-				}
-				sb.WriteRune(c)
-			}
-			sb.WriteByte('"')
-		} else {
-			sb.WriteString(e)
-		}
+		sb.WriteString(array.QuoteTextElem(e))
 	}
 	sb.WriteByte('}')
 	return sb.String()
@@ -19743,10 +18473,10 @@ func applyPgFormatFull(fmtStr string, args []Datum) (string, error) {
 // padString pads s to at least minWidth characters. If leftAlign, spaces are
 // added on the right; otherwise on the left.
 func padString(s string, minWidth int, leftAlign bool) string {
-	if minWidth <= 0 || len(s) >= minWidth {
+	if minWidth <= 0 || utf8.RuneCountInString(s) >= minWidth {
 		return s
 	}
-	pad := strings.Repeat(" ", minWidth-len(s))
+	pad := strings.Repeat(" ", minWidth-utf8.RuneCountInString(s))
 	if leftAlign {
 		return s + pad
 	}
@@ -20083,15 +18813,7 @@ func charTypeParseOctalEscape(s string) (byte, bool) {
 // - ASCII → single character
 // - with the high bit → \NNN (3-digit octal escape)
 // M0097-0003.
-func charTypeDisplayForm(b byte) string {
-	if b == 0 {
-		return ""
-	}
-	if b < 0x80 {
-		return string([]byte{b})
-	}
-	return fmt.Sprintf("\\%03o", b)
-}
+func charTypeDisplayForm(b byte) string { return array.CharOut(b) }
 
 // currentSchemaFromSearchPath resolves current_schema by walking the effective
 // search_path and returning the first schema that exists. Built-in schemas
@@ -20456,12 +19178,7 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 				}
 				return NewStringDatum(out), nil
 			}
-			sort, err := enumIn(ctx, et, label, x.Pos())
-			if err != nil {
-				return NullDatum, err
-			}
-			// KindEnum, for correct ORDER BY semantics.
-			return NewEnumDatum(sort, label), nil
+			return enumIn(ctx, et, label, x.Pos())
 		}
 	}
 	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
@@ -20557,7 +19274,14 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		return d, err
 	}
 	if !v.IsNull() && isStringTargetType(castTargetType) {
-		if text, ok := typedCastText(ctx, castSourceType(x, v), v); ok {
+		from := castSourceType(x, v)
+		if from.Name == "inet" && castTargetType == "name" {
+			from.Name = "cidr" // no cast function: CoerceViaIO
+		}
+		if castTargetType == "name" && v.Kind == KindString && isTextTypeName(from.Name) && !from.IsArray && !bpcharCatalogType(from) {
+			return evalNameCast(v.StringValue()), nil // evalCast takes '{a"b}' for an array
+		}
+		if text, ok := typedCastText(ctx, from, v); ok {
 			v = NewStringDatum(text)
 			if castTargetType == "text" {
 				return v, nil
@@ -20702,48 +19426,48 @@ func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema str
 	}
 	if et, ok := cat.LookupEnumByOID(oid); ok {
 		schema := cat.SchemaNameForOID(et.NamespaceOID)
-		return regOutQualified(schema, et.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, et.Name, regOutQualifyType(schema, et.Name, qualify)), true
 	}
 	if et, ok := cat.LookupEnumByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(et.NamespaceOID)
-		return regOutQualified(schema, et.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, et.Name, regOutQualifyType(schema, et.Name, qualify)) + "[]", true
 	}
 	if dom, ok := cat.LookupDomainByOID(oid); ok {
 		schema := cat.SchemaNameForOID(dom.NamespaceOID)
-		return regOutQualified(schema, dom.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, dom.Name, regOutQualifyType(schema, dom.Name, qualify)), true
 	}
 	if dom, ok := cat.LookupDomainByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(dom.NamespaceOID)
-		return regOutQualified(schema, dom.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, dom.Name, regOutQualifyType(schema, dom.Name, qualify)) + "[]", true
 	}
 	if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
 		schema := cat.SchemaNameForOID(ct.NamespaceOID)
-		return regOutQualified(schema, ct.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, ct.Name, regOutQualifyType(schema, ct.Name, qualify)), true
 	}
 	if ct, ok := cat.LookupCompositeTypeByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(ct.NamespaceOID)
-		return regOutQualified(schema, ct.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, ct.Name, regOutQualifyType(schema, ct.Name, qualify)) + "[]", true
 	}
 	if rt, ok := cat.LookupRangeTypeByOID(oid); ok {
 		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeOID(oid); ok {
-		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.MultirangeName, regOutQualifySchema(schema, qualify)), true
+		schema := cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
+		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)) + "[]", true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeArrayOID(oid); ok {
-		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.MultirangeName, regOutQualifySchema(schema, qualify)) + "[]", true
+		schema := cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
+		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)) + "[]", true
 	}
 	// A relation's rowtype / its array (M0149-0001h1a34).
 	if im, ok := cat.(*catalog.InMemory); ok {
 		if tbl, isArr, found := im.LookupTableByRowTypeOID(oid); found {
-			name := regOutQualified(tbl.Schema, tbl.Name, regOutQualifySchema(tbl.Schema, qualify))
+			name := regOutQualified(tbl.Schema, tbl.Name, regOutQualifyType(tbl.Schema, tbl.Name, qualify))
 			if isArr {
 				name += "[]"
 			}
@@ -20774,6 +19498,12 @@ func regOutQualifySchema(schema string, qualify func(schema string) bool) bool {
 		schema = "public"
 	}
 	return qualify(schema)
+}
+
+// regOutQualifyType is regOutQualifySchema for a type. TypeIsVisible: a
+// built-in type hides one of the same name.
+func regOutQualifyType(schema, name string, qualify func(schema string) bool) bool {
+	return regOutQualifySchema(schema, qualify) || sqlkeywords.IsCatalogTypeName(name)
 }
 
 // userTypeOIDForName resolves a user-defined type name to its pg_type OID,
@@ -21457,40 +20187,6 @@ func parseTimezoneOffsetString(s string) (int, error) {
 	return 0, fmt.Errorf("unrecognized timezone: %q", s)
 }
 
-// enumTypeNameFromArgs inspects planner-level argument expressions to find the
-// enum type name for enum_first / enum_last / enum_range. Arguments are
-// typically NULL::typename or value::typename casts; the CastExpr carries the
-// TargetType. M0097-0063.
-func enumTypeNameFromArgs(args []optimizer.Expr) string {
-	for _, arg := range args {
-		if cast, ok := arg.(*optimizer.CastExpr); ok {
-			return cast.TargetType
-		}
-	}
-	return ""
-}
-
-// isUnsafeEnumValue returns true when label is a "pending" enum value that was
-// added by ALTER TYPE … ADD VALUE inside the current (uncommitted) explicit
-// transaction.  Such values must not be used until COMMIT.
-func isUnsafeEnumValue(ctx *Context, typeName, label string) bool {
-	if ctx == nil || ctx.PendingEnumValues == nil {
-		return false
-	}
-	pending := ctx.PendingEnumValues[typeName]
-	return pending != nil && pending[label]
-}
-
-// enumUnsafeError builds the "unsafe use of new value" ExecError.
-func enumUnsafeError(label, typeName string, pos int) error {
-	return &ExecError{
-		Code:    "0A000",
-		Pos:     pos,
-		Message: fmt.Sprintf("unsafe use of new value %q of enum type %s", label, typeName),
-		Hint:    "New enum values must be committed before they can be used.",
-	}
-}
-
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr
 // `(a, b)` or a ROW(a, b) call (planned as FuncCall{Name:"row"}).
 func rowCtorElems(e optimizer.Expr) ([]optimizer.Expr, bool) {
@@ -21574,30 +20270,9 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 // evalRowExpr evaluates a row constructor `(a, b, c)` and returns its
 // PostgreSQL composite text representation `(v1,v2,...,vN)`. NULL elements
 // appear as empty fields. Used for whole-row variable refs. M0097-0020.
-// recordFieldQuote quotes a field of a record's text form as record_out does
-// (rowtypes.c): when it is empty or holds a comma, parenthesis, double quote,
-// backslash or whitespace, with each quote and backslash doubled.
+// recordFieldQuote quotes a field of a record's text form as record_out does.
 func recordFieldQuote(s string) string {
-	needsQuote := s == ""
-	for _, c := range s {
-		if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
-			needsQuote = true
-			break
-		}
-	}
-	if !needsQuote {
-		return s
-	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, c := range s {
-		if c == '"' || c == '\\' {
-			b.WriteRune(c)
-		}
-		b.WriteRune(c)
-	}
-	b.WriteByte('"')
-	return b.String()
+	return string(array.QuoteRecordField([]byte(s), 0))
 }
 
 // recordText renders fields as a record's text form "(f1,f2,…)"; a NULL
@@ -21641,8 +20316,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 			return nil, true, err
 		}
 	}
-	if len(x.Elems) == 0 {
-		return nil, true, nil
+	if len(x.Elems) == 0 && x.NotNullElem >= 0 && !x.Constructor {
+		return nil, true, nil // it can be the missing row of an outer join, which nothing tells
 	}
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
@@ -21675,23 +20350,12 @@ func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error
 //	row IS NOT NULL  → true iff EVERY field is non-null
 //
 // These are deliberately not inverses — a row mixing null and non-null fields
-// returns false for both — and the rule applies recursively to nested row
-// fields. This is what lets `whole_row IS NOT NULL` correctly report false for
+// returns false for both. A field that is itself a row counts as a value,
+// whatever its fields are (ExecEvalRowNullInt). This is what lets `whole_row IS NOT NULL` correctly report false for
 // an outer-join non-match (all fields null), as in pg_amcheck's database
 // resolution query `COUNT(*) FILTER (WHERE d IS NOT NULL)`. M0110-0003.
 func evalRowNullTest(re *optimizer.RowExpr, negated bool, slot SlotView, ctx *Context) (bool, error) {
 	for _, el := range re.Elems {
-		if sub, ok := el.(*optimizer.RowExpr); ok {
-			// Nested row: recurse with the same test (per SQL standard).
-			ok2, err := evalRowNullTest(sub, negated, slot, ctx)
-			if err != nil {
-				return false, err
-			}
-			if !ok2 {
-				return false, nil
-			}
-			continue
-		}
 		d, err := evalExprSlot(el, slot, ctx)
 		if err != nil {
 			return false, err
@@ -22225,6 +20889,18 @@ func isBpcharTypeName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// evalNameCast is text_name: a text of at most NAMEDATALEN - 1 bytes.
+func evalNameCast(s string) Datum {
+	if len(s) < 64 {
+		return NewStringDatum(s)
+	}
+	n := 63
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return NewStringDatum(s[:n])
 }
 
 // isTextTargetTypeName reports whether name is a target the bpchar cast strips

@@ -107,7 +107,7 @@ init_goopg() {
     fi
 
     mkdir -p "$(dirname "$GOOPG_DATA_DIR")"
-    "$GOOPG_BIN" init -D "$GOOPG_DATA_DIR"
+    "$GOOPG_BIN" init --locale=C -D "$GOOPG_DATA_DIR"
 
     # Configure goopg
     cat >> "$GOOPG_DATA_DIR/postgresql.conf" <<EOF

@@ -118,13 +118,14 @@ func TestReloadResetsRemovedFileEntries(t *testing.T) {
 	if err := r.ApplyConfigEntries([]ConfigEntry{{Name: "work_mem", Value: "64MB"}, {Name: "my.custom_x", Value: "1"}}); err != nil {
 		t.Fatalf("boot apply: %v", err)
 	}
-	v, _ := r.Get("work_mem")
-	boot := v.BootVal
+	v, _ := BuildDefaultRegistry().Get("work_mem")
+	boot := v.Value
+	v, _ = r.Get("work_mem")
 	if v.Value == boot {
 		t.Fatalf("fixture: work_mem still at its boot value %q", boot)
 	}
 	res := r.ApplyReloadEntries([]ConfigEntry{{Name: "my.custom_x", Value: "2"}})
-	if v.Value != boot || v.Source != SourceDefault {
+	if v, _ := r.Get("work_mem"); v.Value != boot || v.Source != SourceDefault {
 		t.Errorf("work_mem after its entry was removed: value=%q source=%v, want boot %q", v.Value, v.Source, boot)
 	}
 	for _, w := range res.Warnings {

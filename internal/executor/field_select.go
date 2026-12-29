@@ -24,6 +24,9 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if !ok {
 		return NullDatum, &ExecError{Code: "XX000", Pos: x.Pos(), Message: "malformed field selection"}
 	}
+	if row := rowValueOf(&v); row != nil {
+		return row.field(int(idxConst.Value))
+	}
 	text := v.StringValue()
 	fields, nulls, perr := parseRecordText(text)
 	if perr != nil {
@@ -40,7 +43,13 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if err != nil {
 		return NullDatum, err
 	}
+	if typ == "bpchar" {
+		return NewStringDatum(fields[idx]), nil
+	}
 	if d, ok := elemInput(ctx, typ, fields[idx]); ok {
+		return d, nil
+	}
+	if d, ok := enumElem(ctx, typ, fields[idx]); ok {
 		return d, nil
 	}
 	return evalCast(NewStringDatum(fields[idx]), typ, x.Pos(), ctx)

@@ -56,12 +56,11 @@ func TestVisibilityMapLoadMissingFileIsNoOp(t *testing.T) {
 	}
 }
 
-// TestVisibilityMapLoadRejectsCorruptFork pins format guards.
-// A fork file that is not a multiple of BlockSize must be rejected.
-// (M0130-S1.)
-func TestVisibilityMapLoadRejectsCorruptFork(t *testing.T) {
+// TestVisibilityMapLoadIgnoresPartialPage: a fork that ends in a partial page, as after a
+// crash, is read without that page (_mdnblocks).
+func TestVisibilityMapLoadIgnoresPartialPage(t *testing.T) {
 	dir := t.TempDir()
-	// Write a corrupt _vm file that is not a multiple of BlockSize.
+	// Write a _vm file that is not a multiple of BlockSize.
 	dbDir := filepath.Join(dir, "base", "16384")
 	if err := os.MkdirAll(dbDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -71,8 +70,8 @@ func TestVisibilityMapLoadRejectsCorruptFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	vm := NewVisibilityMap()
-	if err := vm.VMLoadForks(dir, true); err == nil {
-		t.Error("VMLoadForks must reject corrupt fork file")
+	if err := vm.VMLoadForks(dir, true); err != nil {
+		t.Error(err)
 	}
 }
 

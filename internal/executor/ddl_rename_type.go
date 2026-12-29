@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // renameType calls rename, which gives a type a new name, and follows the name
@@ -51,13 +52,15 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 		}
 	}
 	for _, ct := range im.AllCompositeTypes() {
-		if im.LookupCompositeType(ct.Name, db) != ct {
+		if im.ByBareTypeName().LookupCompositeType(ct.Name, db) != ct {
 			continue
 		}
-		for i := range ct.Fields {
-			if spelled := r.spelling(ct.Fields[i].ColType); spelled != ct.Fields[i].ColType {
+		for i := range ct.Attrs {
+			if spelled := r.spelling(ct.Attrs[i].ColType); spelled != ct.Attrs[i].ColType {
 				catalog.Track(im, ct)
-				ct.Fields[i].ColType = spelled
+				attrs := slices.Clone(ct.Attrs)
+				attrs[i].ColType = spelled
+				im.Assign(func() { ct.Attrs = attrs })
 			}
 		}
 	}
@@ -65,36 +68,53 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 		if ld, ok := im.LookupDomain(im.DomainQualifiedName(d), db); !ok || ld != d {
 			continue
 		}
+		base, inDefault := r.spelling(d.Base.Name), anyTypeName(reflect.ValueOf(&d.Default).Elem(), r.names)
+		if base == d.Base.Name && !inDefault && !slices.ContainsFunc(d.Checks, func(ck catalog.DomainCheck) bool { return r.text(ck.Expr) != ck.Expr }) {
+			continue // others may change it now
+		}
 		catalog.Track(im, d)
-		d.Base.Name = r.spelling(d.Base.Name)
-		if anyTypeName(reflect.ValueOf(&d.Default).Elem(), r.names) {
-			d.Default = r.expr(d.Default)
+		im.Assign(func() { d.Base.Name = base })
+		if inDefault {
+			def := r.expr(d.Default)
+			im.Assign(func() { d.Default = def })
 			o.resyncDomainHeapAfterAlter(im, im.DomainQualifiedName(d), db)
 		}
-		d.Checks = slices.Clone(d.Checks)
-		for i, ck := range d.Checks {
-			if d.Checks[i].Expr = r.text(ck.Expr); d.Checks[i].Expr != ck.Expr {
+		was, checks := d.Checks, slices.Clone(d.Checks)
+		for i := range checks {
+			checks[i].Expr = r.text(checks[i].Expr)
+		}
+		im.Assign(func() { d.Checks = checks })
+		for i, ck := range was {
+			if checks[i].Expr != ck.Expr {
 				o.resyncDomainConstraintRow(im, im.DomainQualifiedName(d), ck.Name, db)
 			}
 		}
 	}
 	for _, rt := range im.ListRangeTypes() {
-		if have, ok := im.LookupRangeType(rt.Name, db); ok && have == rt {
-			catalog.Track(im, rt)
-			rt.SubtypeName = r.spelling(rt.SubtypeName)
+		if have, ok := im.ByBareTypeName().LookupRangeType(rt.Name, db); ok && have == rt {
+			if name := r.spelling(rt.SubtypeName); name != rt.SubtypeName {
+				catalog.Track(im, rt)
+				im.Assign(func() { rt.SubtypeName = name })
+			}
 		}
 	}
 	for _, op := range im.ListUserOperators(db) {
-		catalog.Track(im, op)
-		op.LeftType, op.RightType = r.spelling(op.LeftType), r.spelling(op.RightType)
+		if left, right := r.spelling(op.LeftType), r.spelling(op.RightType); left != op.LeftType || right != op.RightType {
+			catalog.Track(im, op)
+			im.Assign(func() { op.LeftType, op.RightType = left, right })
+		}
 	}
 	for _, c := range im.ListCasts(db) {
-		catalog.Track(im, c)
-		c.SourceType, c.TargetType = r.spelling(c.SourceType), r.spelling(c.TargetType)
+		if source, target := r.spelling(c.SourceType), r.spelling(c.TargetType); source != c.SourceType || target != c.TargetType {
+			catalog.Track(im, c)
+			im.Assign(func() { c.SourceType, c.TargetType = source, target })
+		}
 	}
 	for _, t := range im.ListTransforms() {
-		catalog.Track(im, t)
-		t.TypeName = r.spelling(t.TypeName)
+		if name := r.spelling(t.TypeName); name != t.TypeName {
+			catalog.Track(im, t)
+			im.Assign(func() { t.TypeName = name })
+		}
 	}
 	im.RekeyTypeNames()
 	for _, a := range (&foreignDDL{ctx: o.ctx, im: im, dbOid: db}).aggregates() {
@@ -107,7 +127,7 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 			continue
 		}
 		catalog.Track(im, a)
-		a.SType, a.MSType, a.ResultType, a.ArgTypes = stype, mstype, result, args
+		im.Assign(func() { a.SType, a.MSType, a.ResultType, a.ArgTypes = stype, mstype, result, args })
 		updateAggregateProcRow(o.ctx, a)
 	}
 	if rs := routineRegistry(o.ctx); rs != nil {
@@ -178,6 +198,7 @@ func ownsRowType(im *catalog.InMemory, tbl *catalog.Table, dbOid uint32) bool {
 // their schema too.
 type typeRenamer struct {
 	old, new string
+	schema   string // of new
 	row      uint32
 	byName   bool
 	refs     *typeReferences
@@ -215,7 +236,7 @@ func (r typeRenamer) table(ctx *Context, im *catalog.InMemory, t *catalog.Table)
 		text = text || anyTypeName(reflect.ValueOf(&c.DefaultExpr).Elem(), r.names)
 		text = text || columns[i].GeneratedExpr != c.GeneratedExpr
 	}
-	for _, idx := range im.IndexesOnTable(t, catalog.NamespaceDBOid(t.DBOid)) {
+	for _, idx := range im.IndexesToRead(t, catalog.NamespaceDBOid(t.DBOid)) {
 		if r.index(im, idx) {
 			if err := rewriteIndexCatalogRows(ctx, idx); err != nil {
 				return err
@@ -284,6 +305,11 @@ func (r typeRenamer) index(im *catalog.InMemory, idx *catalog.Index) bool {
 
 func (r typeRenamer) is(name string) bool {
 	base, _ := depTypeRef(name)
+	if i := strings.LastIndexByte(base, '.'); i >= 0 {
+		base = base[i+1:]
+	} else if sqlkeywords.IsBuiltinTypeName(base) {
+		return false
+	}
 	return base == r.old || base == "_"+r.old
 }
 
@@ -304,7 +330,16 @@ func (r typeRenamer) spelling(name string) string {
 	if at < 0 {
 		return name
 	}
-	return name[:at] + r.new + name[at+len(r.old):]
+	return name[:at] + r.newName(at > 0) + name[at+len(r.old):]
+}
+
+// newName has the schema if it is not written before the name and the name alone
+// is another type.
+func (r typeRenamer) newName(qualified bool) string {
+	if qualified {
+		return r.new
+	}
+	return typeLookupName(parser.ObjectName{Schema: r.schema, Name: r.new})
 }
 
 func (r typeRenamer) expr(e parser.Expr) parser.Expr {
@@ -335,7 +370,7 @@ func (r typeRenamer) mayName(text string) bool {
 		return strings.Contains(text, r.old)
 	}
 	for sp := range r.refs.was {
-		if strings.Contains(text, depTypeBaseName(sp)) {
+		if strings.Contains(text, sp[strings.LastIndexByte(sp, '.')+1:]) {
 			return true
 		}
 	}
@@ -394,7 +429,7 @@ func (r typeRenamer) rename(v reflect.Value) reflect.Value {
 		switch n := typeNameOf(out); {
 		case !n.name.IsValid():
 		case n.row != 0 && n.row == r.row:
-			n.name.SetString(r.new)
+			n.name.SetString(r.newName(false))
 		case n.row == 0:
 			n.set(r.spelling(n.String()))
 		}

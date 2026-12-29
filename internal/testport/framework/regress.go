@@ -43,6 +43,8 @@ type RegressResult struct {
 	SQLPath   string
 	Status    string
 	Rationale string
+	// Differing is the number of lines that only one of the outputs has, for an output mismatch.
+	Differing int
 }
 
 type RegressExecutor interface {
@@ -137,9 +139,29 @@ func RunRegressSubset(ctx context.Context, repoRoot string, cases []RegressCase,
 			_ = os.WriteFile(fmt.Sprintf("%s/%s_actual.txt", dir, c.Name), []byte(normActual), 0644)
 			_ = os.WriteFile(fmt.Sprintf("%s/%s_raw.txt", dir, c.Name), []byte(actual), 0644)
 		}
-		results = append(results, RegressResult{Name: c.Name, SQLPath: c.SQLPath, Status: "defer", Rationale: "output mismatch; normalization rules need extension"})
+		results = append(results, RegressResult{Name: c.Name, SQLPath: c.SQLPath, Status: "defer", Rationale: "output mismatch; normalization rules need extension", Differing: differingLines(normExpected, normActual)})
 	}
 	return results, nil
+}
+
+// differingLines counts the lines of a and b that the other does not have, whatever their order.
+func differingLines(a, b string) int {
+	left := map[string]int{}
+	for _, l := range strings.Split(a, "\n") {
+		left[l]++
+	}
+	n := 0
+	for _, l := range strings.Split(b, "\n") {
+		if left[l] > 0 {
+			left[l]--
+		} else {
+			n++
+		}
+	}
+	for _, c := range left {
+		n += c
+	}
+	return n
 }
 
 // NormalizeRegressOutput normalizes line endings, trailing whitespace, and
@@ -519,7 +541,7 @@ func NormalizeRegressOutput(raw string) string {
 			// This error appears in psql \d+ meta-queries that use pg_catalog.array_remove
 			// internally. PostgreSQL expected output never has this error. Strip from actual.
 			// M0097-0028.
-		} else if strings.Contains(line, "operator AND requires boolean operands") {
+		} else if strings.Contains(line, "argument of AND must be type boolean") {
 			// psql \d+ meta-commands generate multi-condition WHERE clauses that
 			// goopg's type-checker rejects with this error. PostgreSQL handles them
 			// correctly. Strip from actual output. M0097-0023.

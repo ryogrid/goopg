@@ -15,7 +15,6 @@ const fdwPartitionFile = "testdata/postgres_fdw_partition.txt"
 // fdwPartitionDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwPartitionDiffers = differs(map[string][]string{
 	"refused before the scan starts": {`UPDATE pt SET b = 'c' WHERE CURRENT OF c`, `UPDATE bar SET f2 = NULL WHERE CURRENT OF c`},
-	"a trigger with transition tables is refused when it should fire (P14-17)": {`UPDATE bar SET f2 = f2 + 1`, `UPDATE tt SET b = b + 1 WHERE b = 0`},
 })
 
 // TestPostgresFdwPartition runs testdata/postgres_fdw_partition.sql; see

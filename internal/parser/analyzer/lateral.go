@@ -21,6 +21,7 @@ const (
 type hiddenRel struct {
 	scopeRel
 	ifLateral bool // LATERAL would make it visible
+	at        int  // how many of the relations of the scope come before it
 }
 
 func (r scopeRel) refname() string {
@@ -63,6 +64,14 @@ func hideRels(rels []scopeRel, inSubquery bool) []hiddenRel {
 	return out
 }
 
+// hideAt adds rels to the hidden ones, behind the first n relations of s.
+func (s *scope) hideAt(n int, rels []hiddenRel) {
+	for _, r := range rels {
+		r.at = n
+		s.hidden = append(s.hidden, r)
+	}
+}
+
 // barred are copies of rels as a LATERAL item right of them sees them.
 func barred(rels []scopeRel, bar lateralBar) []scopeRel {
 	out := append([]scopeRel(nil), rels...)
@@ -97,6 +106,40 @@ func (s *scope) joinSiblings() {
 	}
 }
 
+// InlineExpandArray replaces information_schema._pg_expandarray by its body, as
+// inline_set_returning_function does: unnest($1) WITH ORDINALITY with the names x and n.
+func InlineExpandArray(rv parser.RangeVar) parser.RangeVar {
+	tf := rv.TableFunc
+	if tf == nil || rv.Schema != "information_schema" || tf.Name != "_pg_expandarray" || len(tf.Args) != 1 || tf.WithOrdinality || len(tf.ColDefs) > 0 || len(rv.Columns) > 2 {
+		return rv
+	}
+	cp := *tf
+	cp.Name, cp.WithOrdinality = "unnest", true
+	if rv.Schema, rv.TableFunc = "pg_catalog", &cp; rv.Alias == "" {
+		rv.Alias = tf.Name
+	}
+	rv.Columns = append(append([]string(nil), rv.Columns...), []string{"x", "n"}[len(rv.Columns):]...)
+	return rv
+}
+
+// LateralCatalog tells RangeFunction which relations the arguments of the function can
+// name: they decide what a polymorphic function returns.
+type LateralCatalog struct {
+	catalog.Catalog
+	Tables  []*catalog.Table
+	Aliases []string
+}
+
+func (c *LateralCatalog) Unwrap() catalog.Catalog { return c.Catalog }
+
+func besideFunction(cat catalog.Catalog, rels []scopeRel) catalog.Catalog {
+	out := &LateralCatalog{Catalog: cat}
+	for _, r := range rels {
+		out.Tables, out.Aliases = append(out.Tables, r.table), append(out.Aliases, r.alias)
+	}
+	return out
+}
+
 // fromItemRels are the relations of an item in FROM of the query level ctx.
 // left are the relations left of it, which it reads if it is LATERAL, except that
 // bar keeps it from those from first on: they are of the same join.
@@ -110,11 +153,11 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		// The join is part of this query level. An alias hides its tables.
 		beside.siblings, beside.checkOn = true, ctx.checkOn
 		rels, err := buildSelectScopeIn(rv.Subquery, beside)
-		ctx.hidden = append(ctx.hidden, beside.hidden...)
+		ctx.hideAt(len(left), beside.hidden)
 		if grouped || err != nil {
 			return rels, err
 		}
-		ctx.hidden = append(ctx.hidden, hideRels(rels, false)...)
+		ctx.hideAt(len(left), hideRels(rels, false))
 		cols := expandInnerStarColumns(&parser.StarExpr{}, &scope{cat: ctx.cat, rels: rels})
 		if len(rv.Columns) > len(cols) {
 			return nil, analyzeError(0, "42601", fmt.Sprintf("join expression %q has %d columns available but %d columns specified", rv.Alias, len(cols), len(rv.Columns)))
@@ -122,7 +165,7 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		for i, name := range rv.Columns {
 			cols[i].Name = name
 		}
-		tbl = &catalog.Table{Name: rv.Alias, Columns: cols}
+		return []scopeRel{{table: &catalog.Table{Name: rv.Alias, Columns: cols}, alias: rv.Alias, joinAlias: true}}, nil
 	case rv.Subquery != nil:
 		if !rv.MayBeLateral() {
 			beside = &scope{parent: ctx.withoutSiblings(true), cat: ctx.cat, hidden: hideRels(beside.rels, true)}
@@ -131,9 +174,15 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 		}
 		tbl, err = synthesizeSubqueryTable(ctx.cat, rv, beside)
 	default:
+		rv = InlineExpandArray(rv)
 		beside.joinSiblings()
 		if err := checkFunctionItem(rv.TableFunc, beside); err != nil {
 			return nil, err
+		}
+		if rv.TableFunc != nil && len(beside.rels) > 0 {
+			c := *ctx
+			c.cat = besideFunction(ctx.cat, beside.rels)
+			ctx = &c
 		}
 		if err := checkColumnDefinitions(ctx.cat, rv); err != nil {
 			return nil, err
@@ -143,8 +192,9 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 	if err != nil {
 		return nil, err
 	}
-	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget,
-		scalar: IsScalarFunction(ctx.cat, rv, tbl)}}, nil
+	rels := []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget,
+		scalar: IsScalarFunction(ctx.cat, rv, tbl)}}
+	return rels, checkSample(rv.TableSample, beside, rels)
 }
 
 // IsScalarFunction reports a function in FROM, with the columns of tbl, that
@@ -177,6 +227,25 @@ func checkFunctionItem(tf *parser.TableFuncRef, beside *scope) error {
 		lists = append(lists, rf.Args)
 	}
 	return checkRelationRefs(lists, beside)
+}
+
+// checkSample checks the names in a TABLESAMPLE clause of rels. It reads columns of
+// outer queries only, but rels are in the range table already (transformRangeTableSample).
+func checkSample(ts *parser.RangeTableSample, beside *scope, rels []scopeRel) error {
+	if ts == nil {
+		return nil
+	}
+	ctx := &scope{parent: beside.parent, cat: beside.cat, hidden: append(hideRels(beside.rels, true), beside.hidden...)}
+	ctx.hideAt(0, hideRels(rels, false))
+	for _, e := range append(ts.Args[:len(ts.Args):len(ts.Args)], ts.Repeatable) {
+		if e == nil {
+			continue
+		}
+		if _, err := analyzeExpr(e, ctx); nameError(err) != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // nameError is err if it is about a name. The other checks are left to the
@@ -225,26 +294,4 @@ func (s *scope) addFromList(items []parser.RangeVar) error {
 	}
 	s.hidden = append(s.hidden, from.hidden...)
 	return nil
-}
-
-// hiddenColumn is the part of errorMissingColumn (parse_relation.c) for a name
-// that only relations have which cannot be referenced.
-func hiddenColumn(name string, ctx *scope) (detail, hint string) {
-	n := 0
-	for cur := ctx; cur != nil; cur = cur.parent {
-		for _, h := range cur.hidden {
-			if _, ok := lookupColumn(h.table, name); !ok {
-				continue
-			}
-			if n++; n > 1 {
-				return fmt.Sprintf("There are columns named %q, but they are in tables that cannot be referenced from this part of the query.", name),
-					"Try using a table-qualified name."
-			}
-			detail = fmt.Sprintf("There is a column named %q in table %q, but it cannot be referenced from this part of the query.", name, h.refname())
-			if h.ifLateral {
-				hint = "To reference that column, you must mark this subquery with LATERAL."
-			}
-		}
-	}
-	return detail, hint
 }

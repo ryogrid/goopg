@@ -98,6 +98,10 @@ func storeNames(ctx *Context, sql string, node any, found namesFound) string {
 				sql = sql[:start] + "'" + strings.ReplaceAll(qualifiedText(stored, name), "'", "''") + "'" + sql[end:]
 			}
 			continue
+		case parser.CollationRef:
+			if oid, err := collationOID(ctx, 0, parser.ObjectName{Schema: r.Schema, Name: r.Name}); err == nil && oid >= catalog.FirstUserOID {
+				schema = catalog.StoredName(oid)
+			}
 		default:
 			switch f, ok := found.functions[r.Pos]; {
 			case !ok:
@@ -212,6 +216,9 @@ func displayNames(ctx *Context, sql string) string {
 		}
 		now, ok := im.LookupTableByOID(oid, db)
 		if !ok {
+			if c := im.CollationByOID(oid); c != nil {
+				sql = sql[:q.Start] + displayCollation(ctx, im, c) + sql[q.End:]
+			}
 			continue
 		}
 		text, end := displayRelation(ctx, im, now), q.End
@@ -243,6 +250,23 @@ func displayRelation(ctx *Context, im *catalog.InMemory, t *catalog.Table) strin
 		return pgQuoteIdent(t.Name)
 	}
 	return qualifiedText(schema, t.Name)
+}
+
+// displayCollation is generate_collation_name.
+func displayCollation(ctx *Context, im *catalog.InMemory, c *catalog.UserCollation) string {
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	schema := im.SchemaNameForOID(c.NamespaceOID, db)
+	if _, builtin := catalog.BuiltinCollationOIDByName(c.Name); !builtin {
+		for _, s := range searchPathSchemas(ctx) {
+			if im.FindCollation(c.Name, s, db) != nil {
+				if s == schema {
+					return pgQuoteIdent(c.Name)
+				}
+				break
+			}
+		}
+	}
+	return qualifiedText(schema, c.Name)
 }
 
 // displayFunction names a function or an aggregate of a user; "" if it is gone.
@@ -405,7 +429,7 @@ func bindViewNames(ctx *Context, rawDef string) (text string, query *parser.Sele
 		if query = parseView(text); query == nil {
 			continue
 		}
-		again, err := optimizer.Plan(parseView(text), storedPlanCatalog(ctx))
+		again, err := optimizer.Plan(parseView(text), optimizer.WithoutWrappers(storedPlanCatalog(ctx)))
 		if err == nil && sameOutput(base, plan.Output(), again.Output()) {
 			return text, query, true
 		}
@@ -553,7 +577,6 @@ func changeColumnAliases(def string, oid uint32, change columnChange) string {
 // viewsUsingColumn are the views whose query needs the column at of the relation
 // tbl: without it, they cannot be planned.
 func viewsUsingColumn(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, at int) (views []*catalog.Table) {
-	cat := storedPlanCatalog(ctx)
 	for _, v := range im.UserRelations(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if v.View == nil {
 			continue
@@ -565,7 +588,7 @@ func viewsUsingColumn(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, at
 		q := parseView(hidden)
 		if q != nil {
 			var pe *optimizer.PlanError
-			if _, err := optimizer.Plan(q, cat); !errors.As(err, &pe) || pe.Code != "42703" {
+			if _, err := optimizer.Plan(q, optimizer.WithoutWrappers(storedPlanCatalog(ctx))); !errors.As(err, &pe) || pe.Code != "42703" {
 				continue
 			}
 		}

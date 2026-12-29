@@ -1,0 +1,18 @@
+create table case_literal (id int, v varchar(5), b char(3), n name, x "char");
+insert into case_literal values (1, 'v', 'c', 'n', 'x'), (2, 'a', 'a', 'a', 'a');
+select id, case when id = 1 then 'a  ' else b end = 'a', length(case when id = 1 then 'a  ' else b end), case when id = 1 then 'a  ' else b end || '|' from case_literal order by id;
+select id from case_literal where case when id = 1 then 'a  ' else b end = 'a' order by id;
+select case when id = 1 then 'a  ' else b end, count(*) from case_literal group by 1;
+select distinct case when id = 1 then 'a  ' else b end = 'a' from case_literal;
+select count(*) from case_literal l join case_literal r on case when l.id = 1 then 'a ' else l.b end = r.b;
+select max(case when id = 1 then 'a  ' else b end) || '|' from case_literal;
+select id, case id when 1 then 'a  ' when 2 then b end = b from case_literal order by id;
+select pg_typeof(case when id > 1 then 'a' else v end), pg_typeof(case when id > 1 then b else 'a' end), pg_typeof(case when id > 1 then 'a' else n end), pg_typeof(case when id > 1 then 'abc' else x end), case when id = 1 then 'abc' else x end from case_literal order by id;
+select octet_length((case when id = 1 then repeat('a', 3) else n end)::text), case when id = 1 then 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' else n end from case_literal order by id;
+create view case_literal_v as select case when id > 1 then 'a' else v end as v, case when id > 1 then 'a' else b end as b, case when id > 1 then 'a' else n end as n from case_literal;
+select attname, atttypid::regtype, atttypmod from pg_attribute where attrelid = 'case_literal_v'::regclass and attnum > 0 order by attnum;
+select pg_get_viewdef('case_literal_v');
+select * from case_literal_v order by v, b;
+select id from (select id, b from case_literal union all select 3, 'a  ') s where b = 'a' order by 1;
+select b = 'a' from (values ('a  '), ('c'::bpchar)) s(b);
+select greatest('a  ', b) = 'a', coalesce(null, 'a  ', b) = 'a', (array['a  ', b])[1] = 'a', nullif('a  ', b) from case_literal order by id;

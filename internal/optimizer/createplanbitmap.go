@@ -63,12 +63,12 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	var drop map[Expr]bool
 	if child := p.Children[0]; child.Kind == PathBitmapIndexScan {
 		for _, c := range child.IndexClauses {
-			if c.ri == nil && c.local != nil {
+			if c.ri == nil && c.local != nil && testedByIndex(c.local) != nil {
 				if drop == nil {
 					drop = map[Expr]bool{}
 				}
 				drop[c.local] = true
-				bitmapQual = append(bitmapQual, c.local)
+				bitmapQual = append(bitmapQual, testedByIndex(c.local))
 				// M0148-0001c3a4 (i): the column quals merged into the
 				// array are index quals too.
 				for _, q := range c.saopColQuals {
@@ -86,11 +86,7 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	// (predicate_implied_by(indpred, subqual), M0148-0001c3a4 (e)).
 	for _, pp := range partialPreds {
 		if len(bitmapQual) > 0 {
-			var quals Expr = bitmapQual[0]
-			for _, q := range bitmapQual[1:] {
-				quals = &BinaryOp{Op: parser.OpAnd, Left: quals, Right: q}
-			}
-			if predicateImpliedBy(quals, pp) {
+			if predicateImpliedBy(combineAnd(bitmapQual), pp) {
 				continue
 			}
 		}
@@ -137,15 +133,23 @@ func createBitmapIndexScanPlan(p *Path) Node {
 		Pred: pred, schema: id.schema,
 	}
 
-	// The clause list is an equality prefix on index columns 0..n-1, then
-	// at most one of: a ScalarArrayOp on column n (M0148-0001c3a2), or
-	// bounds and / or a NullTest on column n (M0146-0061 leading ranges,
-	// M0148-0001c3a1 NullTests, M0148-0001c3a2 bounds behind the prefix).
+	// Without an array the clause list is an equality prefix on index columns
+	// 0..n-1, then bounds and / or a NullTest on column n (M0146-0061 leading
+	// ranges, M0148-0001c3a1 NullTests, M0148-0001c3a2 bounds behind the prefix).
 	// Anything else is a producer bug.
 	clauses := p.IndexClauses
+	if at := indexClausesSAOPAt(clauses); at >= 0 {
+		probe, problem := lowerSAOPClauses(clauses, at, map[Expr]bool{})
+		if problem != "" {
+			panic(fmt.Sprintf("createPlan: bitmap ScalarArrayOp clauses of %s: %s", p.IndexInfo.Name, problem))
+		}
+		bis.Keys, bis.SAOPKeys, bis.SAOPOp, bis.SAOPColQuals, bis.SAOPTail = probe.prefix, probe.keys, probe.op, probe.colQuals, probe.tail
+		bis.LowKey, bis.LowOp, bis.HighKey, bis.HighOp = probe.low, probe.lowOp, probe.high, probe.highOp
+		return bis
+	}
 	var prefix []Expr
 	for _, c := range clauses {
-		if c.op != parser.OpUnknown || c.nullTest != IndexNullTestNone || len(c.saop) > 0 {
+		if c.op != parser.OpUnknown || c.nullTest != IndexNullTestNone {
 			break
 		}
 		if c.indexCol != len(prefix) {
@@ -167,15 +171,6 @@ func createBitmapIndexScanPlan(p *Path) Node {
 		return bis
 	}
 	bis.Keys = prefix
-	if len(rest[0].saop) > 0 {
-		if len(rest) != 1 || rest[0].indexCol != np {
-			panic(fmt.Sprintf("createPlan: bitmap ScalarArrayOp clause of %s does not follow its equality prefix", p.IndexInfo.Name))
-		}
-		bis.SAOPKeys = append([]Expr(nil), rest[0].saop...)
-		bis.SAOPOp = rest[0].saopOp
-		bis.SAOPColQuals = lowerSAOPColQuals(rest[0], map[Expr]bool{})
-		return bis
-	}
 	sawBound := false
 	var condOrder []IndexCondItem
 	// M0148-0001c3a4 (j): a skip scan's bounds sit on a later column.

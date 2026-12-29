@@ -16,7 +16,11 @@ package parser
 //   - remaining arguments map to exported fields in declaration order,
 //   - nodes with only a pos (NullConst) take just the position.
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+)
 
 func NewIntegerConst(pos int, value int64) *IntegerConst {
 	return &IntegerConst{pos: pos, Value: value}
@@ -149,10 +153,6 @@ func NewTypedStringLit(pos int, typ, value string) *TypedStringLit {
 	return &TypedStringLit{pos: pos, Type: typ, Value: value}
 }
 
-func NewSimilarToPattern(pos int, left, pattern, escape Expr, negate bool) *SimilarToPattern {
-	return &SimilarToPattern{pos: pos, Left: left, Pattern: pattern, Escape: escape, Negate: negate}
-}
-
 func NewCaseWhen(when, then Expr) CaseWhen { return CaseWhen{When: when, Then: then} }
 
 func NewCaseExpr(pos int, operand Expr, whens []CaseWhen, elseExpr Expr) *CaseExpr {
@@ -193,8 +193,8 @@ func newTypedLitCast(strPos int, val string, typ ObjectName, typePos int) *CastE
 	return &CastExpr{pos: strPos, Operand: NewStringConst(strPos, val), Type: typ, typedLiteral: true, typePos: typePos}
 }
 
-func NewCollateExpr(pos int, operand Expr, collation string) *CollateExpr {
-	return &CollateExpr{pos: pos, Operand: operand, CollationName: collation}
+func NewCollateExpr(pos int, operand Expr, collation ObjectName) *CollateExpr {
+	return &CollateExpr{pos: pos, Operand: operand, CollationName: collation.Name, CollationSchema: collation.Schema, namePos: collation.pos}
 }
 
 func NewWindowDef(pos int) *WindowDef { return &WindowDef{pos: pos} }
@@ -319,6 +319,7 @@ func SetDeleteWhereCurrentOf(d *DeleteStmt, cursor string) *DeleteStmt {
 
 // NewColumnType builds a column type (CREATE TABLE positions).
 func NewColumnType(schema, name string, args []int64, isArray bool) ColumnType {
+	schema, name = sqlkeywords.QualifyTypeName(schema, name)
 	return ColumnType{Schema: schema, Name: name, Args: args, IsArray: isArray}
 }
 
@@ -501,6 +502,15 @@ func NewSetTransactionStmt(pos int, isolation string, local bool) *SetTransactio
 	return &SetTransactionStmt{pos: pos, IsolationLevel: isolation, Local: local}
 }
 
+// newSessionCharacteristics builds SET SESSION CHARACTERISTICS AS TRANSACTION.
+func newSessionCharacteristics(m *txModes, local bool) *SetTransactionStmt {
+	return &SetTransactionStmt{
+		IsolationLevel: m.iso, Local: local, Session: true,
+		ReadOnly: m.ro, ReadWrite: m.rwSet && !m.ro,
+		Deferrable: m.def, NotDeferrable: m.defSet && !m.def,
+	}
+}
+
 // NewCommitPreparedStmt / NewRollbackPreparedStmt / NewRollbackToSavepointStmt
 // build the two-phase-commit and savepoint-rollback statements (gram.y
 // TransactionStmt). All three carry an unexported pos.
@@ -523,18 +533,18 @@ func NewDefaultMarker(pos int) *DefaultMarker { return &DefaultMarker{pos: pos} 
 // NewRowExpr builds a row constructor `(a, b, ...)` (gram.y's implicit_row).
 func NewRowExpr(pos int, elems []Expr) *RowExpr { return &RowExpr{pos: pos, Elems: elems} }
 
-// SetPartitionOfHashBound applies a HASH partition bound
-// (`FOR VALUES WITH (modulus m, remainder r)`) to an already-built clause.
+// SetPartitionOfHashBound sets the position of the bound, and for HASH
+// (`FOR VALUES WITH (modulus m, remainder r)`) its values, in an already-built clause.
 func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool, pos int) {
-	if !isHash {
-		return
+	c.pos = pos
+	if isHash {
+		c.Modulus, c.Remainder, c.IsHash = modulus, remainder, true
 	}
-	c.Modulus, c.Remainder, c.IsHash, c.pos = modulus, remainder, true, pos
 }
 
 // NewSetConstraintsStmt builds `SET CONSTRAINTS { ALL | name [, ...] }
 // { DEFERRED | IMMEDIATE }`.
-func NewSetConstraintsStmt(pos int, all bool, names []string, deferred bool) *SetConstraintsStmt {
+func NewSetConstraintsStmt(pos int, all bool, names []ObjectName, deferred bool) *SetConstraintsStmt {
 	return &SetConstraintsStmt{pos: pos, All: all, Names: names, Deferred: deferred}
 }
 
@@ -773,8 +783,9 @@ func NewCreateTypeStmt(pos int, name ObjectName) *CreateTypeStmt {
 	return &CreateTypeStmt{pos: pos, Name: name.Name, Schema: name.Schema}
 }
 
-func NewTypeField(name, colType, collation string) TypeField {
-	return TypeField{Name: name, ColType: colType, Collation: collation}
+func NewTypeField(name, colType string, collation qname) TypeField {
+	n := objectNameFromQn(collation)
+	return TypeField{Name: name, ColType: colType, Collation: n.Name, CollationSchema: n.Schema}
 }
 
 func NewDropTypeStmt(pos int, names []ObjectName, ifExists, cascade bool) *DropTypeStmt {
@@ -909,8 +920,9 @@ func NewAlterDomainStmt(pos int, name, action string) *AlterDomainStmt {
 	return &AlterDomainStmt{pos: pos, Name: name, Action: action}
 }
 
-func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation string, ifExists bool) AlterTypeAttrCmd {
-	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: collation, IfExists: ifExists}
+func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation qname, ifExists, cascade bool) AlterTypeAttrCmd {
+	n := objectNameFromQn(collation)
+	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: n.Name, CollationSchema: n.Schema, collatePos: n.pos, IfExists: ifExists, Cascade: cascade}
 }
 
 // MirrorFirstAttrCmd copies AttrCmds[0] into AlterTypeStmt's legacy scalar

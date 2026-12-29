@@ -19,6 +19,9 @@ type selectListNames struct {
 // the expression as written or, for a column of a `*`, the resolved one. Both
 // are nil when e is an expression of its own.
 func (l selectListNames) find(e parser.Expr, clause string) (parser.Expr, Expr, error) {
+	if err := refuseConstantItem(e, clause); err != nil {
+		return nil, nil, err
+	}
 	switch x := e.(type) {
 	case *parser.IntegerConst:
 		n := int64(0)
@@ -175,6 +178,20 @@ func (l selectListNames) resolved(syntax parser.Expr, e Expr) (Expr, error) {
 	return cols[0], nil
 }
 
+// refuseConstantItem refuses a constant that is no position.
+func refuseConstantItem(e parser.Expr, clause string) error {
+	switch x := e.(type) {
+	case *parser.IntegerConst:
+		if x.Value == int64(int32(x.Value)) {
+			return nil
+		}
+	case *parser.StringConst, *parser.NumericConst, *parser.NullConst, *parser.BooleanConst:
+	default:
+		return nil
+	}
+	return &PlanError{Pos: e.Pos(), Code: "42601", Message: "non-integer constant in " + clause}
+}
+
 func ambiguousItem(x *parser.ColumnRef, clause string) error {
 	return &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("%s %q is ambiguous", clause, x.Column)}
 }
@@ -182,6 +199,9 @@ func ambiguousItem(x *parser.ColumnRef, clause string) error {
 // findOutputColumn is find over the finished columns of a set operation or a
 // VALUES list, which are all different.
 func findOutputColumn(e parser.Expr, clause string, out Schema) (Expr, error) {
+	if err := refuseConstantItem(e, clause); err != nil {
+		return nil, err
+	}
 	at := -1
 	switch x := e.(type) {
 	case *parser.IntegerConst:

@@ -159,7 +159,9 @@ func walLevelInt(reg *misc.Registry) uint32 {
 // (xlog.c:7295-7297, asserted by TestCrashRecoveryLeavesMinRecoveryPointInvalid).
 // Upstream's basebackup.c:352-360 likewise sends XLOG_CONTROL_FILE through a
 // plain sendFile() and never rewrites the source.
-func BackupControlImage(dataDir string, redoLSN, ckptRecordLSN uint64, tli uint32) ([]byte, error) {
+//
+// replayed is the replay position of a standby, 0 on a primary.
+func BackupControlImage(dataDir string, redoLSN, ckptRecordLSN uint64, tli uint32, replayed uint64) ([]byte, error) {
 	// goopg uses 1-based LSNs internally; PG expects 0-based.
 	lsn0 := redoLSN - 1
 	// CheckPoint names the checkpoint RECORD's own start — since
@@ -194,11 +196,22 @@ func BackupControlImage(dataDir string, redoLSN, ckptRecordLSN uint64, tli uint3
 		// stop (backupEndRequired). Pre-setting backupEndPoint = redo made a
 		// standby consistent before replaying anything, which a
 		// recovery_target = 'immediate' standby trips over (M0149-0023d).
+		point, pointTLI := cd.MinRecoveryPoint, cd.MinRecoveryPointTLI
 		cd.MinRecoveryPoint = 0
 		cd.MinRecoveryPointTLI = 0
 		cd.BackupEndPoint = 0
 		cd.BackupStartPoint = 0
 		cd.BackupEndRequired = false
+		if replayed != 0 {
+			// Made on a standby: the state says so, and the files can hold all
+			// changes up to replayed. Pages of the records that are being replayed
+			// can be in it too: pg_control has their end.
+			cd.State = control.DBStateInArchiveRecovery
+			cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = replayed, max(tli, pointTLI)
+			if point > replayed {
+				cd.MinRecoveryPoint, cd.MinRecoveryPointTLI = point, pointTLI
+			}
+		}
 	})
 }
 

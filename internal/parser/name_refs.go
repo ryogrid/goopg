@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// NameRef is a name in SQL text that stands for a relation, a function or, in
-// quotes, a constant of a reg* type.
+// NameRef is a name in SQL text that stands for a relation, a function, a collation or,
+// in quotes, a constant of a reg* type.
 type NameRef struct {
 	Kind         NameRefKind
 	Pos          int
@@ -23,6 +23,7 @@ const (
 	RegclassRef      NameRefKind = 'c' // the text of the constant is in Name
 	OperatorRef      NameRefKind = 'o'
 	ColumnRelRef     NameRefKind = 'q' // the relation of a column or star, written with a schema
+	CollationRef     NameRefKind = 'l'
 )
 
 // NameRefs lists the names in a query or an expression that mean an object
@@ -97,6 +98,8 @@ func (w *nameRefWalk) node(v reflect.Value) {
 		if x.Schema != "" {
 			w.add(NameRef{Kind: ColumnRelRef, Pos: x.pos, Schema: x.Schema, Name: x.Table})
 		}
+	case CollateExpr:
+		w.add(NameRef{Kind: CollationRef, Pos: x.namePos, Schema: x.CollationSchema, Name: x.CollationName})
 	case CastExpr:
 		if x.Type.Name == "regclass" && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			w.regclass(x.Operand)

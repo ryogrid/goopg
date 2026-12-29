@@ -12,6 +12,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // Template1AtBase1Feature marks a cluster whose template1 lives at base/1, the
@@ -166,20 +167,11 @@ func readTemplate1LegacyWALEnd(dataDir string) (uint64, error) {
 // walEndLSN is the end LSN of the last decodable record in walDir (0 when
 // there is none).
 func walEndLSN(walDir string) (uint64, error) {
-	records, err := xlog.ReadAll(walDir, 0)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, err
+	end, err := xlog.EndOfRecords(walDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
 	}
-	var end uint64
-	for _, r := range records {
-		if r.EndLSN > end {
-			end = r.EndLSN
-		}
-	}
-	return end, nil
+	return end, err
 }
 
 func writeFileSync(path string, data []byte) error {
@@ -192,7 +184,7 @@ func writeFileSync(path string, data []byte) error {
 		f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		f.Close()
 		return err
 	}

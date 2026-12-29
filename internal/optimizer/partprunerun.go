@@ -16,6 +16,40 @@ type PartitionPrune struct {
 	// Initial is evaluated once, before the plan starts, and Exec each time the
 	// Append does. Either can be nil.
 	Initial, Exec *PruneLevel
+	// Members is set instead if the Append has members of several partitioned
+	// tables: for each of AppendMembers what applies to it, or nil.
+	Members []*PartitionPrune
+}
+
+// initially evaluates Initial: what is left for all members, nil for all, or for
+// those in byMember.
+func (p *PartitionPrune) initially(so *SetOp, env partition.Env) (left partitionSet, byMember map[Node]partitionSet) {
+	if p.Members == nil {
+		return p.Initial.Matching(env), nil
+	}
+	done := map[*PartitionPrune]partitionSet{}
+	for i, m := range AppendMembers(so) {
+		own := p.Members[i]
+		if own == nil {
+			continue
+		}
+		set, ok := done[own]
+		if !ok {
+			set = own.Initial.Matching(env)
+			done[own] = set
+		}
+		if set != nil {
+			if byMember == nil {
+				byMember = map[Node]partitionSet{}
+			}
+			byMember[m] = set
+		}
+	}
+	return nil, byMember
+}
+
+func (p *PartitionPrune) hasInitial() bool {
+	return p.Initial != nil || slices.ContainsFunc(p.Members, func(m *PartitionPrune) bool { return m != nil && m.hasInitial() })
 }
 
 // PruneLevel is PartitionedRelPruneInfo: the steps for one partitioned table.
@@ -144,7 +178,9 @@ func attachPartitionPruning(root Node, cat catalog.Catalog) {
 			}
 		case *SetOp:
 			if x.partitioned != nil {
-				x.Prune = partitionPruneFor(x, above, cat)
+				x.Prune = partitionPruneFor(x.partitioned, AppendMembers(x)[0], above, x, cat)
+			} else if x.memberOf != nil {
+				x.Prune = memberPruning(x, above, cat)
 			}
 		}
 		for _, sp := range NodeSubplans(n) {
@@ -156,8 +192,34 @@ func attachPartitionPruning(root Node, cat catalog.Catalog) {
 	walk(root, nil)
 }
 
-func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPrune {
-	tbl, im := top.partitioned.root, inMemoryCat(cat)
+// memberPruning is the pruning of an Append with the partitions of several tables.
+func memberPruning(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPrune {
+	members := AppendMembers(top)
+	if len(members) != len(top.memberOf) {
+		return nil
+	}
+	own := make([]*PartitionPrune, len(members))
+	found := false
+	for i, rel := range top.memberOf {
+		switch {
+		case rel == nil:
+		case i > 0 && rel == top.memberOf[i-1]:
+			own[i] = own[i-1]
+		default:
+			own[i] = partitionPruneFor(rel, members[i], above, members[i], cat)
+			found = found || own[i] != nil
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &PartitionPrune{Members: own}
+}
+
+// partitionPruneFor is the pruning of the partitions of rel, of which first is the
+// first one in the Append. above is a condition on the columns of below.
+func partitionPruneFor(rel *partitionedRel, first Node, above Expr, below Node, cat catalog.Catalog) *PartitionPrune {
+	tbl, im := rel.root, inMemoryCat(cat)
 	st := planStateOf(cat)
 	if im == nil || st == nil || !st.settings.EnablePartitionPruning || EvalPruneArg == nil {
 		return nil
@@ -174,8 +236,8 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 			}
 		}
 	}
-	add(above, top)
-	for n := AppendMembers(top)[0]; n != nil; {
+	add(above, below)
+	for n := first; n != nil; {
 		switch x := n.(type) {
 		case *Project:
 			n = x.Child
@@ -190,11 +252,11 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 			n = AppendMembers(x)[0]
 		case *IndexScan:
 			add(x.Cond, x)
-			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, x.RangePrefix, x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
+			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, x.RangePrefix, x.boundColumn(), x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
 			n = nil
 		case *IndexOnlyScan:
 			add(x.Cond, x)
-			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, nil, x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
+			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, nil, x.boundColumn(), x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
 			n = nil
 		case *BitmapHeapScan:
 			add(x.Cond, x)
@@ -322,8 +384,25 @@ func columnNamed(tbl *catalog.Table, name string) int {
 	return -1
 }
 
+// boundColumn is the column of the index that LowKey and HighKey are on: behind the
+// equalities, the array and the columns that a skip scan goes through.
+func (n *IndexScan) boundColumn() int {
+	return boundColumn(len(n.RangePrefix), len(n.SAOPKeys) > 0, n.SkipPrefix) + len(n.SAOPTail)
+}
+
+func (n *IndexOnlyScan) boundColumn() int {
+	return boundColumn(len(n.Keys), len(n.SAOPKeys) > 0, n.SkipPrefix) + len(n.SAOPTail)
+}
+
+func boundColumn(equalities int, array bool, skipped int) int {
+	if array {
+		equalities++
+	}
+	return skipped + equalities
+}
+
 // probeClauses are the comparisons an index scan makes with its keys.
-func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, low, high Expr, lowOp, highOp parser.OpCode, tbl *catalog.Table) []Expr {
+func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, rangeCol int, low, high Expr, lowOp, highOp parser.OpCode, tbl *catalog.Table) []Expr {
 	var out []Expr
 	add := func(i int, op parser.OpCode, v Expr) {
 		if v == nil || idx == nil || i >= len(idx.Columns) {
@@ -347,8 +426,8 @@ func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, l
 	if highOp != parser.OpLt {
 		highOp = parser.OpLe
 	}
-	add(len(prefix), lowOp, low)
-	add(len(prefix), highOp, high)
+	add(rangeCol, lowOp, low)
+	add(rangeCol, highOp, high)
 	return out
 }
 
@@ -358,7 +437,7 @@ func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, l
 func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any) {
 	found := false
 	forEachPlanNodeDeep(root, func(n Node) {
-		if so, ok := n.(*SetOp); ok && so.Prune != nil && so.Prune.Initial != nil {
+		if so, ok := n.(*SetOp); ok && so.Prune != nil && so.Prune.hasInitial() {
 			found = true
 		}
 	})
@@ -382,16 +461,22 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 				cp.Tree = t
 				return &cp
 			}
+		case *Merge:
+			if t := r.withoutMembers(x.Tree, gone); t != x.Tree {
+				cp := *x
+				cp.Tree = t
+				return &cp
+			}
 		}
 		so, ok := n.(*SetOp)
 		if !ok || so.Prune == nil {
 			return n
 		}
-		left := so.Prune.Initial.Matching(env)
-		if left == nil {
+		left, byMember := so.Prune.initially(so, env)
+		if left == nil && byMember == nil {
 			return n
 		}
-		out, _ := removeMembers(so, left, gone)
+		out, _ := removeMembers(so, left, byMember, gone)
 		return out
 	}
 	out = r.node(root, 0)
@@ -427,15 +512,19 @@ func (r *planRewriter) withoutMembers(t *ModifyTree, gone map[Node]bool) *Modify
 	return &cp
 }
 
-// removeMembers takes the scans of other partitions than those of left out of the
-// Append so, and returns whether something of it is left. gone gets the nodes
-// below those it takes out.
-func removeMembers(so *SetOp, left partitionSet, gone map[Node]bool) (*SetOp, bool) {
+// removeMembers takes the scans of other partitions than those of left, or of
+// byMember for the members there, out of the Append so, and returns whether
+// something of it is left. gone gets the nodes below those it takes out.
+func removeMembers(so *SetOp, left partitionSet, byMember map[Node]partitionSet, gone map[Node]bool) (*SetOp, bool) {
 	cp := *so
 	some := false
 	for i, side := range []*Node{&cp.Left, &cp.Right} {
+		left := left
+		if own, ok := byMember[*side]; ok {
+			left = own
+		}
 		if l, ok := (*side).(*SetOp); ok {
-			sub, any := removeMembers(l, left, gone)
+			sub, any := removeMembers(l, left, byMember, gone)
 			*side = sub
 			if (len(l.MergeKeys) > 0) == (len(so.MergeKeys) > 0) {
 				cp.SubplansRemoved += sub.SubplansRemoved // a link of the same Append
@@ -468,12 +557,16 @@ func PrunedPartitions(root Node, env partition.Env) map[uint32]bool {
 		if !ok || so.Prune == nil {
 			return
 		}
-		keep := so.Prune.Initial.Matching(env)
-		if keep == nil {
+		all, byMember := so.Prune.initially(so, env)
+		if all == nil && byMember == nil {
 			return
 		}
 		for _, m := range AppendMembers(so) {
-			if oid := MemberTable(m); oid != 0 && !keep[oid] {
+			keep := all
+			if own, ok := byMember[m]; ok {
+				keep = own
+			}
+			if oid := MemberTable(m); oid != 0 && keep != nil && !keep[oid] {
 				if out == nil {
 					out = map[uint32]bool{}
 				}

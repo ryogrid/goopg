@@ -53,10 +53,12 @@ func linkOperator(im *catalog.InMemory, op *catalog.UserOperator, otherOID uint3
 		return nil
 	}
 	catalog.Track(im, other)
-	if commutator {
-		other.CommutatorOID = op.OID
-	} else {
-		other.NegatorOID = op.OID
-	}
+	im.Assign(func() {
+		if commutator {
+			other.CommutatorOID = op.OID
+		} else {
+			other.NegatorOID = op.OID
+		}
+	})
 	return nil
 }

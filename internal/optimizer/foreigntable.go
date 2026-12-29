@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -57,6 +58,13 @@ func WithSchemaOnly(cat catalog.Catalog) catalog.Catalog {
 	return cat
 }
 
+// WithoutWrappers returns cat for planning a statement to learn whether its analysis has
+// errors, which asks no server upstream. The plan cannot be run.
+func WithoutWrappers(cat catalog.Catalog) catalog.Catalog {
+	// Not the state of a planning around it.
+	return &stmtCatalog{Catalog: cat, st: &planState{analysisOnly: true}}
+}
+
 // Messages of CheckValidResultRel for a wrapper that cannot modify tables.
 const (
 	ForeignInsertRefused = "cannot insert into foreign table \"%s\""
@@ -64,34 +72,45 @@ const (
 	ForeignDeleteRefused = "cannot delete from foreign table \"%s\""
 )
 
-// mergeTargetError is transformMergeStmt's relkind check, and make_modifytable's
+// mergeUnsupported is transformMergeStmt's relkind check, and make_modifytable's
 // for the children of the target.
-func mergeTargetError(cat catalog.Catalog, tbl *catalog.Table) error {
-	unsupported := func(t *catalog.Table) error {
-		return &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot execute MERGE on relation \"%s\"", t.Name),
-			Detail: "This operation is not supported for foreign tables."}
+func mergeUnsupported(t *catalog.Table) error {
+	if t.ForeignServerName == "" {
+		return nil
 	}
-	if tbl.ForeignServerName != "" {
-		return unsupported(tbl)
-	}
-	im := inMemoryCat(cat)
-	if im == nil {
+	return &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot execute MERGE on relation \"%s\"", t.Name),
+		Detail: "This operation is not supported for foreign tables."}
+}
+
+// checkMergeChildren refuses m if a child of the target is a foreign table, unless
+// no row of the partition can meet the conditions.
+func checkMergeChildren(m *Merge, cat catalog.Catalog, ps PlannerSettings) error {
+	tbl, im := m.Target, inMemoryCat(cat)
+	if im == nil || m.Only {
 		return nil
 	}
 	children := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 	if len(tbl.PartitionKey) > 0 {
 		children = append(children, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))...)
 	}
+	children = slices.DeleteFunc(children, func(c *catalog.Table) bool { return c.ForeignServerName == "" })
+	if len(children) == 0 {
+		return nil
+	}
+	var left partitionSet
+	if cond := m.TargetCondition(); cond != nil && ps.EnablePartitionPruning {
+		left = prunePartitions(cat, nil, tbl, splitAnd(cond), pruneInPlanner)
+	}
 	for _, child := range children {
-		if child.ForeignServerName == "" {
+		if !left.has(child) {
 			continue
 		}
-		if !planStateOf(cat).schemaOnlyPlan() {
+		if !planStateOf(cat).withoutWrappers() {
 			if err := RequireForeignRoutine(cat, child); err != nil {
 				return err
 			}
 		}
-		return unsupported(child)
+		return mergeUnsupported(child)
 	}
 	return nil
 }

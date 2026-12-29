@@ -1,0 +1,25 @@
+#### 62 vector
+# SELECT * FROM places('{oidvector}', '(g||'' ''||g+1)::oidvector');
+-43 47 36 49 39 49 37|aacb613e39d74ca17b1d84a5ed8b0551
++XX000|expected bytes for oidvector, got kind 3
+#### 142 traffic
+# WITH x AS (INSERT INTO e VALUES (1, 91, 'cte'), (2, 92, 'cte'), (1, 93, 'cte')) INSERT INTO e VALUES (2, 94, 'cte'), (1, 95, 'cte');
+ 
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < prepare p1: INSERT INTO public.e(k, v, w) VALUES ($1, $2, $3)
+ s1 < bind p1: "1", "95", "cte"
++s1 < DEALLOCATE p1
+ s1 < prepare p2: INSERT INTO public.e(k, v, w) VALUES ($1, $2, $3), ($4, $5, $6)
+ s1 < bind p2: "1", "91", "cte", "1", "93", "cte"
+-s1 < DEALLOCATE p1
+ s1 < DEALLOCATE p2
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < prepare p3: INSERT INTO public.e(k, v, w) VALUES ($1, $2, $3)
+ s2 < bind p3: "2", "94", "cte"
++s2 < DEALLOCATE p3
+ s2 < prepare p4: INSERT INTO public.e(k, v, w) VALUES ($1, $2, $3)
+ s2 < bind p4: "2", "92", "cte"
+-s2 < DEALLOCATE p3
+ s2 < DEALLOCATE p4
+ s2 < COMMIT TRANSACTION

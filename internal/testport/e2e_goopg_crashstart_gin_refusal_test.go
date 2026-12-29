@@ -10,11 +10,12 @@ package testport
 // start and serve an index that silently disagrees with its heap.
 //
 // The chosen unreplayable thing is a GIN index (RM_GIN_ID = 13,
-// postgres/src/include/access/rmgrlist.h:43). M0131-S25 built the refusal:
-// internal/wal/index_am_refusal.go names the access method, and
-// preflightIndexAMRecords scans the replay range BEFORE the first page is
-// written so one failed start reports the whole boundary and the data
-// directory is left byte-identical for a real PG to finish recovering.
+// postgres/src/include/access/rmgrlist.h:43). Redo stops at the
+// first such record with an error that names it, as PostgreSQL's redo stops at
+// a record it cannot apply. The records before it have been applied then, which
+// is the state after a crash during recovery: the redo point has not moved, and
+// a page that is newer than a record is not changed by it. So PostgreSQL can
+// finish the recovery, which the end of this test shows.
 //
 // Three things are asserted, and the design doc (§S28, "Second variant") is
 // explicit that a skip is never an acceptable substitute for any of them:
@@ -24,17 +25,10 @@ package testport
 //  2. goopg exits NON-ZERO. An engine that logs a complaint and then serves
 //     the directory anyway is the failure mode this whole slice exists to
 //     prevent;
-//  3. the message is S25's specific one — it names `gin`, rmid=13 and the
-//     "nothing has been replayed" pre-flight wording. A generic
-//     "unsupported xlog record rmid=13" would mean the pre-flight scan was
-//     bypassed and the per-record arm caught it instead, i.e. after the prefix
-//     had already been applied to the pages.
+//  3. the message names `gin` and rmid=13 and the way out.
 //
 // Unlike the main variant, this test has NO self-arming skip and must never
-// grow one: it does not depend on S21/S22/S24 opcode coverage, because the
-// pre-flight scan runs before any record is applied. If S21's opcode work is
-// incomplete, the GIN refusal still comes first — which is exactly the
-// ordering guarantee being tested.
+// grow one.
 
 import (
 	"context"
@@ -100,7 +94,7 @@ func TestE2E_GoopgCrashStartOnPGDataDirGINRefusal(t *testing.T) {
 
 	// Crash, not shutdown — the same two proofs the main variant carries. A
 	// clean pg_control would send goopg down the S3 open path, where there is
-	// no replay range to pre-flight and this test would pass vacuously.
+	// nothing to replay and this test would pass vacuously.
 	if _, err := os.Stat(filepath.Join(pgDir, "postmaster.pid")); err != nil {
 		t.Fatalf("postmaster.pid absent after KillHard (%v) — pgcluster.KillHard has stopped "+
 			"being a true SIGKILL, so this is no longer a crash test", err)
@@ -111,8 +105,7 @@ func TestE2E_GoopgCrashStartOnPGDataDirGINRefusal(t *testing.T) {
 	}
 	if cd.State == control.DBStateShutdowned {
 		t.Fatalf("pg_control.State = DB_SHUTDOWNED after KillHard — the postmaster ran a "+
-			"shutdown checkpoint, so goopg would take the clean-open path and never "+
-			"reach the index-AM pre-flight (state=%d)", cd.State)
+			"shutdown checkpoint, so goopg would have nothing to replay (state=%d)", cd.State)
 	}
 
 	// Assertion 1: the tail really contains GIN records. Without this the test
@@ -166,29 +159,17 @@ func TestE2E_GoopgCrashStartOnPGDataDirGINRefusal(t *testing.T) {
 			tailLines(output, 40))
 	}
 
-	// Assertion 3: S25's specific message, checked fragment by fragment so a
-	// failure says which part of the contract broke.
 	for _, want := range []string{
-		"index-AM records goopg has no redo for", // the pre-flight wording…
-		"nothing has been replayed",              // …and its ordering guarantee
-		"gin (rmid=13",                           // the access method, by name and by id
-		"REINDEX",                                // the operator's way out
+		"gin index WAL: rmid=13",
+		"goopg has no gin redo",
+		"REINDEX", // the operator's way out
 	} {
 		if !strings.Contains(output, want) {
-			t.Fatalf("goopg's refusal does not contain %q — M0131-S25's specific index-AM message "+
-				"(internal/wal/index_am_refusal.go preflightIndexAMRecords) has regressed to a "+
-				"generic one\n--- output ---\n%s", want, tailLines(output, 40))
+			t.Fatalf("goopg's refusal does not contain %q\n--- output ---\n%s", want, tailLines(output, 40))
 		}
 	}
-	if strings.Contains(output, "unsupported xlog record rmid=13") {
-		t.Fatalf("goopg refused via the PER-RECORD arm, not the pre-flight scan — that happens only "+
-			"after the prefix has already been applied, so the data directory has been mutated and "+
-			"is no longer one a real PG can finish recovering\n--- output ---\n%s", tailLines(output, 40))
-	}
 
-	// The refusal's promise is that the directory is untouched, so PG must
-	// still be able to finish recovery on it. That is the operator-visible
-	// value of pre-flighting, and it is cheap to prove here.
+	// PG must still be able to finish recovery on the directory.
 	//
 	// OpenExisting, not New: New runs initdb (and would refuse on a non-empty
 	// directory anyway). The postgresql.conf PG itself wrote is the one that
@@ -208,8 +189,7 @@ func TestE2E_GoopgCrashStartOnPGDataDirGINRefusal(t *testing.T) {
 	// The stale postmaster.pid a true SIGKILL leaves behind is PG's own to
 	// handle: it re-reads it, finds no live process, and proceeds.
 	if err := pg2.Start(); err != nil {
-		t.Fatalf("real PG could not finish recovery on the directory goopg refused: %v — "+
-			"the pre-flight refusal is supposed to leave the directory byte-identical", err)
+		t.Fatalf("real PG could not finish recovery on the directory goopg refused: %v", err)
 	}
 	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer recoverCancel()

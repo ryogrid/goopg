@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/bits"
 	"os"
+	"strings"
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -55,7 +56,25 @@ type hashAggStat struct {
 	batches    int
 }
 
-// line is that of show_hashagg_info.
+// hashAggLine is the line of show_hashagg_info, "" if there is nothing to say.
+func (r *subPlanReg) hashAggLine(n optimizer.Node, costs bool) string {
+	if r == nil {
+		return ""
+	}
+	var parts []string
+	if costs && r.hashMemLimit > 0 {
+		if label := describePlan(n, nil); strings.HasSuffix(label, "HashAggregate") || strings.HasSuffix(label, "MixedAggregate") {
+			if planned := optimizer.HashAggPlannedPartitions(n, r.hashMemLimit); planned > 0 {
+				parts = append(parts, fmt.Sprintf("Planned Partitions: %d", planned))
+			}
+		}
+	}
+	if s := r.hashAggs[n]; s != nil {
+		parts = append(parts, s.line())
+	}
+	return strings.Join(parts, "  ")
+}
+
 func (s *hashAggStat) line() string {
 	// An empty table of PostgreSQL has some kB too.
 	line := fmt.Sprintf("Batches: %d  Memory Usage: %dkB", s.batches, 24+(s.peak+1023)/1024)
@@ -103,8 +122,8 @@ func newHashAgg(o *aggregateOp, ctx *Context, p optimizer.Node) *hashAgg {
 	}
 	h.groupSize = int64(countVarianceAggs(o.plan))*int64(unsafe.Sizeof(varianceState{})) + int64(unsafe.Sizeof(groupRuntime{})) + int64(len(o.plan.Aggs))*int64(state) +
 		int64(unsafe.Sizeof(intGroupEntry{}))*2 + 16
-	if ctx.WorkMem > 0 && !aggPlanUsesCTID(o.plan) { // a saved row has no ctid
-		h.limit = hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+	if ctx.limits().WorkMem > 0 && !aggPlanUsesCTID(o.plan) { // a saved row has no ctid
+		h.limit = hashsize.HashMemLimit(ctx.limits().WorkMem, ctxHashMemMultiplier(ctx))
 		h.live = consumerLiveColumns(aggConsumerExprs(o.plan))
 		h.grows = h.keepsRow
 	}
@@ -333,7 +352,7 @@ func (h *hashAgg) nextGroup() (*groupRuntime, error) {
 }
 
 func (h *hashAgg) load(f aggFile) error {
-	r, err := newSpillReader(f.path)
+	r, err := h.ctx.openSpillFile(f.path)
 	if err != nil {
 		h.ctx.removeSpillFile(f.path)
 		return err

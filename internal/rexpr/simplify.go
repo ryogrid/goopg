@@ -150,7 +150,7 @@ func (s *simplifier) mutate(n Node) Node {
 		}
 		c := *x
 		c.Args = s.list(x.Args)
-		if k, ok := c.Args[0].(*Const); ok && x.TypeMod == -1 {
+		if k, ok := c.Args[0].(*Const); ok {
 			if v := s.coerceConstArray(k, c.Base); v != nil {
 				return v
 			}
@@ -187,7 +187,7 @@ func (s *simplifier) coerceConstArray(k *Const, result Base) *Const {
 		if it.(*Const).Collation = s.c.TypCollation(from); it.(*Const).IsNull {
 			continue
 		}
-		n := s.coerceToTargetType(it, to, -1, parsefunc.CoerceExplicit, ExplicitCast)
+		n := s.coerceToTargetType(it, to, result.TypeMod, parsefunc.CoerceExplicit, ExplicitCast)
 		if n == nil {
 			return nil
 		}

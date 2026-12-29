@@ -1,6 +1,7 @@
 package initdb
 
 import (
+	"context"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -42,6 +43,19 @@ type Runtime struct {
 	// (pg_twophase files and PREPARE records after redo), still waiting for
 	// COMMIT PREPARED or ROLLBACK PREPARED. M0149-0015a.
 	RecoveredPrepared []RecoveredPrepared
+	// RedoEnd is where the redo of this start ended, 0 if pg_wal did not have
+	// the segment of the redo point.
+	RedoEnd uint64
+	// ReachedTarget is set if that redo ended at the recovery target, RedoLastRec
+	// is then the start (0-based) of the last record before RedoEnd.
+	// RedoConsistent says that the server was consistent at RedoEnd.
+	ReachedTarget  *xlog.StopEval
+	RedoLastRec    uint64
+	RedoConsistent bool
+	// RedoTimelines is what that redo followed in archive recovery, and RedoTLI
+	// the timeline at RedoEnd. nil and 0 if there was no such redo.
+	RedoTimelines *xlog.RecoveryTimelines
+	RedoTLI       uint32
 
 	skippedPages map[skippedPage]storage.LSN // see RefreshCatalogAfterReplay
 	timeZone     string                      // of partition bounds, see catalogLoader
@@ -175,6 +189,7 @@ type WriterSettings struct {
 	CommitSiblings      int
 	BgwriterDelay       time.Duration // <= 0: unchanged
 	BgwriterMaxPages    int
+	BgwriterLRUMult     float64 // bgwriter_lru_multiplier
 	// CheckpointFlushAfter and BgwriterFlushAfter are the checkpointer's and
 	// bgwriter's writeback thresholds in BLCKSZ pages (PGC_SIGHUP).
 	CheckpointFlushAfter int
@@ -203,6 +218,7 @@ func (r *Runtime) ApplyWriterSettings(ws WriterSettings) {
 	if r.bgwriter != nil {
 		r.bgwriter.SetDelay(ws.BgwriterDelay)
 		r.bgwriter.SetMaxPages(ws.BgwriterMaxPages)
+		r.bgwriter.SetLRUMultiplier(ws.BgwriterLRUMult)
 	}
 	if r.Pool != nil {
 		r.Pool.SetCheckpointFlushAfter(ws.CheckpointFlushAfter)
@@ -229,6 +245,15 @@ type OpenOptions struct {
 	// xlog.ErrRecoveryShutdown — a shutdown request during crash recovery
 	// (goopg start's SIGTERM / SIGINT / SIGQUIT).
 	Interrupted func() bool
+
+	// RecoveryTarget is looked at with standby.signal or recovery.signal: redo
+	// ends there if the target lies in the WAL in pg_wal.
+	RecoveryTarget xlog.RecoveryStop
+	// RecoveryTimeline is recovery_target_timeline. RestoreCommand gets history
+	// files from the archive; a done RecoveryContext ends it. Both may be nil.
+	RecoveryTimeline xlog.TargetTimeline
+	RestoreCommand   func() string
+	RecoveryContext  context.Context
 
 	// TimeZone is the server's TimeZone setting. Partition bounds stored by
 	// older versions can hold a timestamptz without a zone.
@@ -518,7 +543,37 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		startStandby, _ = IsStandby(abs)
 		startRecovery, _ = IsRecovery(abs)
 	}
-	recov, err := beginRecovery(abs, startStandby || startRecovery)
+	// With recovery.signal and a label whose checkpoint is not in pg_wal,
+	// RunArchiveRecoveryWith begins at the label, and nothing is replayed here.
+	adopted, labelLeft, haveLabel := false, false, false
+	if abs != "" {
+		label, ok, err := xlog.ReadBackupLabel(abs)
+		if err == nil && ok {
+			err = label.CheckControl(abs)
+		}
+		haveLabel = ok
+		if err == nil && ok {
+			adopted, err = label.Adopt(abs, startStandby || startRecovery)
+			labelLeft = !adopted && startRecovery && !startStandby
+			if !labelLeft {
+				slog.Default().Info(label.StartingBackupRecoveryMessage())
+			}
+			if walDir := filepath.Join(abs, "pg_wal"); err == nil && !adopted && !labelLeft && xlog.HasSegments(walDir) {
+				if xlog.HasSegmentOf(walDir, label.StartLSN) {
+					// The checkpoint record itself comes from the primary.
+					err, adopted = label.AdoptLocation(abs), true
+				} else {
+					err = &xlog.RecoveryFatalError{Msg: fmt.Sprintf("could not locate required checkpoint record at %X/%X", uint32(label.CheckpointLSN>>32), uint32(label.CheckpointLSN)),
+						Hint: "goopg does not fetch WAL in front of the segments in pg_wal. Add the missing segments or empty the directory."}
+				}
+			}
+		}
+		if err != nil {
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: %w", err)
+		}
+	}
+	recov, err := beginRecovery(abs, startStandby || startRecovery || adopted, haveLabel)
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: stamp pg_control DB_IN_CRASH_RECOVERY: %w", err)
@@ -591,14 +646,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: reset unlogged relations (cleanup): %w", err)
 		}
 	}
-	// M0149-0017a: crash recovery that ends inside a record whose
-	// continuation never reached disk writes XLOG_OVERWRITE_CONTRECORD where
-	// the continuation should have begun, and WAL continues from there
-	// (xlog.c StartupXLOG: EndOfLog = missingContrecPtr,
-	// CreateOverwriteContrecordRecord). Not under archive recovery or as a
-	// standby (xlogrecovery.c). Written before replay: replay stops at the
-	// incomplete record either way, and the segment run stays contiguous for
-	// the reader and the WAL writer's resume scan.
+	// PostgreSQL's WAL ends at the first missing segment behind the redo point.
 	//
 	// A standby's local WAL ends at a missing segment the same way: it
 	// replays up to the hole and streams the rest from the primary, whose WAL
@@ -613,30 +661,144 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			slog.Default().Info("WAL ends at a missing segment after the redo point; removed the segments past it", "removed", removed)
 		}
 	}
-	// The end-of-WAL message is xlogreader.c's error for the WAL as it was
-	// read during replay — before any overwrite record repairs the stream
-	// (StartupXLOG writes it only after recovery ends). Compute it first.
-	endOfWALMsg := ""
-	if abs != "" && recov.crashRecovery {
-		endOfWALMsg = xlog.PGEndOfWALMessage(filepath.Join(abs, "pg_wal"), 0)
+	// The commit log and the state of transactions are ready before redo, which
+	// moves them on record by record (StartupCLOG, StartupReplicationOrigin and
+	// restoreTwoPhaseData in StartupXLOG).
+	txnMgr := transam.NewManager()
+	txnMgr.SetTwoPhaseDir(filepath.Join(abs, transam.TwoPhaseDirName))
+	// Open the commit log (pg_xact). Created by bootstrapCLog during initdb;
+	// upgraded on old clusters by InitializeAsCommitted.
+	clogPath := filepath.Join(abs, "global", "pg_xact")
+	clog, err := transam.OpenCLog(clogPath)
+	if err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: open clog: %w", err)
 	}
-	if abs != "" && recov.crashRecovery && !startStandby && !startRecovery {
-		walDir := filepath.Join(abs, "pg_wal")
-		if mc, ok, ferr := xlog.FindMissingContrecord(walDir, opts.WALSegmentSize, recov.redoLSN); ferr != nil {
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: find missing contrecord: %w", ferr)
-		} else if ok {
-			if _, werr := xlog.WriteOverwriteContrecord(walDir, opts.WALSegmentSize, mc, xlog.TimestampTzNow()); werr != nil {
-				_ = mgr.Close()
-				return nil, fmt.Errorf("goopg: write overwrite contrecord: %w", werr)
+	// M0117-0006 Part B follow-up: size the live CLOG SLRU buffer pool from
+	// the transaction_buffers GUC before EnablePGSLRUMirror creates it. 0 (the
+	// boot default) keeps the auto-tuned 16-page floor; a non-zero override is
+	// honoured (clamped in EffectiveCLOGBuffers). Must precede the mirror call —
+	// SetCLOGBuffers is a no-op once the pool exists.
+	clog.SetCLOGBuffers(opts.TransactionBuffers)
+	// M0106-0010 batched-44: wire the PG-canonical pg_xact/ SLRU mirror so
+	// every commit/abort updates the SLRU segment that the basebackup-shipped
+	// standby reads via SimpleLruReadPage_ReadOnly. Since M0117-0006 Part C the
+	// pool created here IS the CLOG store (no flat-file backfill round-trip);
+	// it lazily faults pages in directly from the on-disk SLRU segments.
+	if err := clog.EnablePGSLRUMirror(filepath.Join(abs, "pg_xact")); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: enable pg_xact slru mirror: %w", err)
+	}
+	clog.StartAt(recov.oldestXid)
+	// fsync=off (test harnesses only): skip the CLOG store's per-segment
+	// fsyncs. See ci/design/test-gate-speedups/02.
+	if opts.FsyncDisabled {
+		clog.SetFsyncDisabled(true)
+	}
+	clogWasEmpty := clog.IsEmpty()
+	if err := txnMgr.StartupReplicationOrigin(abs); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", err)
+	}
+	twoPhase, err := readTwoPhaseFiles(abs)
+	if err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: restore prepared transactions: %w", err)
+	}
+	xacts := &xactRedo{clog: clog, txnMgr: txnMgr, twoPhase: twoPhase}
+	walDir := filepath.Join(abs, "pg_wal")
+	redoOpts := xlog.RedoOptions{RedoLSN: recov.redoLSN, Interrupted: opts.Interrupted}
+	if abs != "" && !startStandby && !startRecovery {
+		redoOpts.CheckpointLSN = recov.checkpointLSN
+	}
+	backupEnded := false
+	redoOpts.Record = func(rec xlog.Record) error {
+		if !recov.crashRecovery && recov.checkpointLSN != 0 && rec.StartLSN > recov.checkpointLSN+1 {
+			// pg_control says that the server was shut down, but WAL follows
+			// the checkpoint.
+			slog.Default().Warn("WAL follows the shutdown checkpoint; recovering", "lsn", rec.StartLSN)
+			recov.crashRecovery, inRecovery = true, true
+			if err := storage.ResetUnloggedRelations(abs, storage.UnloggedRelationCleanup); err != nil {
+				return err
 			}
-			slog.Default().Info(fmt.Sprintf("wrote XLOG_OVERWRITE_CONTRECORD at %X/%X for the missing continuation of the record at %X/%X",
-				uint32(mc.MissingContrecPtr>>32), uint32(mc.MissingContrecPtr), uint32(mc.AbortedRecPtr>>32), uint32(mc.AbortedRecPtr)))
+		}
+		backupEnded = backupEnded || xlog.IsBackupEnd(rec, recov.backupStart)
+		return xacts.record(rec)
+	}
+	var consistency *xlog.Consistency
+	if startStandby || startRecovery {
+		cd, err := control.ReadControlFile(abs)
+		if err != nil || cd == nil {
+			cd = &control.ControlFileData{}
+		}
+		c := xlog.ConsistencyOf(cd)
+		if recov.crashFirst {
+			c.MinRecoveryPoint = 0
+		}
+		consistency = &c
+		redoOpts.Consistency, redoOpts.Stop, redoOpts.Checkpoint = consistency, opts.RecoveryTarget, recov.checkpointLSN
+		redoOpts.LogConsistent = !startStandby // a standby reports it itself
+		if !recov.crashFirst {
+			redoOpts.DataDir = abs
+		}
+		if cd.CheckPointCopyThisTLI != 0 && !labelLeft {
+			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, opts.RestoreCommand, opts.RecoveryTimeline, cd)
+			if err != nil {
+				_ = mgr.Close()
+				return nil, fmt.Errorf("goopg: %w", err)
+			}
 		}
 	}
-	if _, err := xlog.ReplayFromDirWithMgrAtInterruptible(mgr, filepath.Join(abs, "pg_wal"), 0, recov.redoLSN, opts.Interrupted); err != nil {
+	var redo xlog.RedoResult
+	if !labelLeft {
+		redo, err = xlog.Redo(mgr, walDir, redoOpts)
+	}
+	if err == nil && redo.Reached != nil && !consistency.Reached {
+		slog.Default().Info(redo.Reached.Result().StopMessage())
+		err = xlog.ErrStopBeforeConsistent()
+	}
+	if err == nil && recov.crashFirst && redo.Reached == nil {
+		end := max(redo.EndLSN, recov.redoLSN)
+		if err = switchIntoArchiveRecovery(abs, end); err == nil {
+			consistency.MinRecoveryPoint = end
+			consistency.Replayed(nil, end)
+		}
+	}
+	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: wal replay: %w", err)
+	}
+	if redo.EarlyEnd != nil {
+		// PostgreSQL does not look behind the end. After a crash of the system
+		// it can be WAL that was never flushed as a whole.
+		slog.Default().Warn("a complete WAL record stands behind the end of the WAL; it is not replayed", "detail", redo.EarlyEnd)
+	}
+	if recov.backupStart != 0 {
+		if err := xlog.CheckBackup(abs, redo.EndLSN, backupEnded, !startStandby && !startRecovery); err != nil {
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: %w", err)
+		}
+	}
+	redoEnd := redo.EndLSN // 0 if nothing was read
+	if redo.EndLSN == 0 && recov.redoLSN != 0 && redo.SegmentSize != 0 && !labelLeft && (startStandby || startRecovery) {
+		// The segment of the redo point is to come; that later ones are there
+		// does not move the start.
+		redo.EndLSN = recov.redoLSN - recov.redoLSN%uint64(redo.SegmentSize)
+	}
+	if opts.WALSegmentSize != 0 && opts.WALSegmentSize != redo.SegmentSize {
+		redo.EndLSN = 0 // a bootstrap segment of another size; the writer skips it
+	}
+	// Not under archive recovery or as a standby (xlogrecovery.c).
+	if redo.HasMissing && recov.crashRecovery && !startStandby && !startRecovery {
+		mc := redo.Missing
+		end, err := xlog.WriteOverwriteContrecord(walDir, redo.SegmentSize, mc, xlog.TimestampTzNow())
+		if err != nil {
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: write overwrite contrecord: %w", err)
+		}
+		redo.EndLSN, redo.LastRecPtr = (end+7)&^7, mc.OverwriteRecPtr(redo.SegmentSize)
+		slog.Default().Info(fmt.Sprintf("wrote XLOG_OVERWRITE_CONTRECORD at %X/%X for the missing continuation of the record at %X/%X",
+			uint32(mc.MissingContrecPtr>>32), uint32(mc.MissingContrecPtr), uint32(mc.AbortedRecPtr>>32), uint32(mc.AbortedRecPtr)))
 	}
 	// A directory of PostgreSQL has no features; there redo knows all multis.
 	features := readGoopgFeatures(abs)
@@ -647,8 +809,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// M0149-0076: crash recovery ends where the WAL stops decoding, and
 	// PostgreSQL logs xlogreader.c's reason at LOG ("invalid record length at
 	// 0/...: expected at least 24, got 0" for an ordinary zero tail).
-	if recov.crashRecovery && endOfWALMsg != "" {
-		slog.Default().Info(endOfWALMsg)
+	if recov.crashRecovery && redo.EndMessage != "" {
+		slog.Default().Info(redo.EndMessage)
 	}
 	// A standby keeps replaying; PG runs the init pass when recovery ends
 	// (promotion), which this startup path does not reach.
@@ -709,7 +871,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// onto the primary's new timeline, its next start must replay
 			// and write there, or a later promotion copies the switch
 			// segment's prefix from the older timeline's file (M0149-0016).
-			if t := xlog.LatestLocalTimeline(filepath.Join(abs, "pg_wal"), tli); t > tli {
+			t := xlog.LatestLocalTimeline(filepath.Join(abs, "pg_wal"), tli)
+			if redoOpts.Timelines != nil {
+				t = min(t, redoOpts.Timelines.Target)
+			}
+			if t > tli {
 				if err := WriteTimelineID(abs, t); err != nil {
 					_ = mgr.Close()
 					return nil, fmt.Errorf("goopg: adopt standby timeline %d: %w", t, err)
@@ -717,7 +883,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				tli = t
 			}
 		}
-		if !isStby {
+		if startRecovery && !isStby {
+			tli = max(tli, redo.EndTLI) // a promotion writes the history
+		} else if !isStby {
 			walDir := filepath.Join(abs, "pg_wal")
 			if newTLI, wrote, tliErr := xlog.WriteHistoryAfterRecovery(walDir, tli, 0); tliErr != nil {
 				_ = mgr.Close()
@@ -755,6 +923,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		PageHeaders: true,
 		SystemID:    systemID,
 		TimelineID:  tli,
+		EndOfLog:    redo.EndLSN,
+		LastRecPtr:  redo.LastRecPtr,
 		// M0107-0005: closure-captures walProcNum (int32) as the FALLBACK
 		// slot for unregistered callers. Probe-audit fix 2026-08-26: the
 		// primary attribution is the CALLING goroutine's own slot — the
@@ -860,6 +1030,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return 0, err
 		}
 		return storage.LSN(end), nil
+	}
+
+	logHeapMultiInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offsets []uint16, tuples [][]byte, initPage, last bool, images ...storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeHeapMultiInsertPG(rel, blk, offsets, tuples, initPage, last, visibleCleared(rel, blk), images...)
+		if err != nil {
+			return 0, err
+		}
+		_, end, err := walWriter.Append(payload)
+		return storage.LSN(end), err
 	}
 
 	// Logical btree non-split insert change record.
@@ -1171,6 +1350,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		LogHeapInsert:  logHeapInsert,
 		LogBtreeInsert: logBtreeInsert,
 
+		LogHeapMultiInsert: logHeapMultiInsert,
+
 		// M0122-0010: XLOG_BTREE_INSERT_UPPER for no-split downlink inserts.
 		LogBtreeInsertUpper: logBtreeInsertUpper,
 		LogHintPageImage:    logHintFPI,
@@ -1228,7 +1409,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeBufferPin, activity.WaitBufferPin)
 		}
 	}
-	pool.OnPinDone = func() {
+	pool.OnPinDone = func(by *storage.Pool) {
 		// The WAIT-EVENT window is emitted for every registered backend
 		// regardless of track_io_timing (upstream reports IO waits
 		// unconditionally); only the read_time ACCUMULATION stays gated on
@@ -1237,7 +1418,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddReadTimeNanos(int64(d))
+				by.AddReadTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1248,11 +1429,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileWrite)
 		}
 	}
-	pool.OnFlushDone = func() {
+	pool.OnFlushDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddWriteTimeNanos(int64(d))
+				by.AddWriteTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1263,11 +1444,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileExtend)
 		}
 	}
-	pool.OnExtendDone = func() {
+	pool.OnExtendDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddExtendTimeNanos(int64(d))
+				by.AddExtendTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1432,8 +1613,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		return int64(n), true
 	})
-	txnMgr := transam.NewManager()
-	txnMgr.SetTwoPhaseDir(filepath.Join(abs, transam.TwoPhaseDirName))
 	var recoveredPrepared []RecoveredPrepared
 	// M0130-S11.5d-3c: b-tree page deletion's recycle horizon. `next` is
 	// upstream's ReadNextFullTransactionId (stamped into the deleted page as
@@ -1452,34 +1631,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// buffer. Errors propagate back through Commit / Rollback so
 	// a WAL-append failure stops the txn from finishing. See
 	// docs/design/0008-0001-logical-decoding-pipeline.md.
-	// Open the commit log (pg_xact). Created by bootstrapCLog during initdb;
-	// upgraded on old clusters by InitializeAsCommitted.
-	clogPath := filepath.Join(abs, "global", "pg_xact")
-	clog, err := transam.OpenCLog(clogPath)
-	if err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: open clog: %w", err)
-	}
-	// M0117-0006 Part B follow-up: size the live CLOG SLRU buffer pool from
-	// the transaction_buffers GUC before EnablePGSLRUMirror creates it. 0 (the
-	// boot default) keeps the auto-tuned 16-page floor; a non-zero override is
-	// honoured (clamped in EffectiveCLOGBuffers). Must precede the mirror call —
-	// SetCLOGBuffers is a no-op once the pool exists.
-	clog.SetCLOGBuffers(opts.TransactionBuffers)
-	// M0106-0010 batched-44: wire the PG-canonical pg_xact/ SLRU mirror so
-	// every commit/abort updates the SLRU segment that the basebackup-shipped
-	// standby reads via SimpleLruReadPage_ReadOnly. Since M0117-0006 Part C the
-	// pool created here IS the CLOG store (no flat-file backfill round-trip);
-	// it lazily faults pages in directly from the on-disk SLRU segments.
-	if err := clog.EnablePGSLRUMirror(filepath.Join(abs, "pg_xact")); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: enable pg_xact slru mirror: %w", err)
-	}
-	clog.StartAt(recov.oldestXid)
 	// M0117-0007 Part B: wire the CLOG SLRU buffer pool's async-commit write
 	// barrier (M0117-0007 Part A, previously never connected to a live WAL
 	// writer) to walWriter.FlushUpTo. From here on, any dirty CLOG page
@@ -1501,12 +1652,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// sum(pgbench_history.delta).
 	txnMgr.SetCLog(clog)
 	cat.SetOldestXmin(txnMgr.OldestXmin)
-	// fsync=off (test harnesses only): skip the CLOG store's per-segment
-	// fsyncs; write-through and ordering (including the FlushWAL barrier
-	// above) are unchanged. See ci/design/test-gate-speedups/02.
-	if opts.FsyncDisabled {
-		clog.SetFsyncDisabled(true)
-	}
 	// M0117-0003: wire the persistent pg_subtrans SLRU so subtransaction
 	// parentage survives a restart (gap G5 read path). EnablePersistence opens
 	// the bootstrapped pg_subtrans/ directory (created by initdb) for write-through
@@ -1533,6 +1678,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	cat.SetDatabaseHorizons(func(dbOid uint32) (storage.TransactionID, multixact.MultiXactId) {
 		ids := executor.DatabaseFrozenIDs(pool, txnMgr, dbOid)
 		return ids.XID, ids.Multi
+	})
+	cat.SetDatabaseLocales(func(rowOid uint32) (catalog.DatabaseLocale, bool) {
+		return executor.ReadDatabaseLocale(pool, txnMgr, rowOid)
 	})
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
@@ -1574,6 +1722,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		commitStampMu.RLock()
 		defer commitStampMu.RUnlock()
 		var payload []byte
+		wait := txnMgr.CommitWaitOf(xid)
+		feedback := wait != nil && wait.ApplyFeedback
 		var perr error
 		// xact_time: the transaction's stop timestamp
 		// (GetCurrentTransactionStopTimestamp), taken as its end record is
@@ -1626,9 +1776,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			if txnMgr.TakeRelcacheInvalPending() {
 				// A6: PG xl_xact_commit with HAS_INVALS (xid in the header).
 				if twoPhase {
-					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, xlog.XactAELocks)
+					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, commitOpts(feedback, xlog.XactAELocks)...)
 				} else {
-					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
+					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, commitOpts(feedback, xactAELockOpts(txnMgr, xid)...)...)
 				}
 				_ = catalog.WithRelCacheInitLock(func() error {
 					if err := catalog.RelcacheInitFileUnlink(abs, catalog.DefaultDBOid); err != nil {
@@ -1647,9 +1797,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					return bootstrapRelcacheInitFiles(abs)
 				})
 			} else if twoPhase {
-				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, xlog.XactAELocks)
+				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, commitOpts(feedback, xlog.XactAELocks)...)
 			} else {
-				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
+				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, commitOpts(feedback, xactAELockOpts(txnMgr, xid)...)...)
 			}
 		case transam.XactAbort:
 			// The relations the transaction created go into the abort record;
@@ -1676,6 +1826,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_, endLSN, err := walWriter.Append(payload)
 		if err != nil {
 			return err
+		}
+		if wait != nil {
+			wait.EndLSN = endLSN
 		}
 		// Synchronous commit (M0042-0003): flush the commit WAL record to
 		// disk before returning to the client so the transaction is durable
@@ -1814,11 +1967,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// nextOid in its WAL tail than in its control file. Without this the
 		// OIDs of catalog rows PG created after its last checkpoint would be
 		// handed out again to new objects.
-		if walNextOID, oerr := replayNextOIDFromWAL(filepath.Join(abs, "pg_wal")); oerr == nil {
-			cat.AdvanceNextOIDPast(walNextOID)
-		} else {
-			slog.Warn("initdb.Open: XLOG_NEXTOID scan failed; OID counter seeded from pg_control only", "err", oerr)
-		}
+		cat.AdvanceNextOIDPast(xacts.nextOID)
 		// M0106-0013: also advance txnMgr.NextXID from the checkpoint's
 		// nextXid so snapshots taken after restart have Xmax >= the
 		// last-checkpointed NextXID. The low 32 bits of the FullTransactionId
@@ -1833,39 +1982,17 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Upgrade path: if the clog is empty (old cluster started before M0030-0007
 	// landed), initialize all prior XIDs as committed so loadUserTablesFromHeap
 	// doesn't reject their rows.
-	// Recovery-window ReadAll memoization (perf-optimize2 fix-05). Hoisted
-	// above the IsEmpty branch (C2-S3) so walHasXactRecords shares the
-	// decode with every replay pass below; nothing appends to the WAL in
-	// this window.
-	xlog.BeginRecoveryCache(filepath.Join(abs, "pg_wal"))
-	defer xlog.EndRecoveryCache()
-	// StartupReplicationOrigin: the origins' progress saved by the last
-	// checkpoint, which the commit records replayed below move on.
-	// M0149-0056d.
-	if oerr := txnMgr.StartupReplicationOrigin(abs); oerr != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: %w", oerr)
-	}
 	// C2-S3 (review MUST-FIX): IsEmpty alone no longer implies "no txn
 	// history" — post-cut, a crashed cluster that never reached its first
 	// checkpoint has an all-zero on-disk pg_xact. Any xact record in the
 	// WAL proves history and forces the crash-recovery sweep branch;
 	// misrouting into the upgrade branch would stamp crashed in-flight
 	// XIDs Committed (row resurrection).
-	hasXactHistory, xerr := walHasXactRecords(filepath.Join(abs, "pg_wal"))
-	if xerr != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: scan wal for xact history: %w", xerr)
-	}
 	// M0146-0152: a cluster this binary initialised is never an old one, so
 	// an empty commit log with no xact record in the WAL only means nothing
 	// has committed yet — run the crash-recovery sweep, which stamps any xid
 	// that crashed in progress Aborted.
-	if clog.IsEmpty() && !hasXactHistory && !readGoopgFeatures(abs)[clogCompleteHistoryFeature] {
+	if clogWasEmpty && !xacts.seen && !readGoopgFeatures(abs)[clogCompleteHistoryFeature] {
 		if uerr := clog.InitializeAsCommitted(txnMgr.NextXID()); uerr != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
@@ -1873,29 +2000,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: clog upgrade: %w", uerr)
 		}
 	} else {
-		// C2-S3 (review MUST-FIX rework): re-stamp CLOG from durable WAL
-		// commit/abort records FIRST — post-cut, runtime lanes are
-		// memory-only, so the on-disk SLRU can lag arbitrarily and every
-		// acked transaction's status must be reconstructed from its WAL
-		// record BEFORE the implicit-abort sweep below and before any
-		// catalog load consults the clog. (The pre-C2 order — sweep first,
-		// replay later — relied on the eager lane flush having already
-		// persisted committed DDL lanes; without it the sweep stamped an
-		// acked DDL commit Aborted and loadUserTablesFromHeap dropped the
-		// table.) The sweep stays Unknown-only, so it cannot clobber these
-		// replayed stamps; replay also advances NextXID past every durable
-		// record's XID, tightening the sweep bound.
-		if rerr := replayCLogFromWAL(filepath.Join(abs, "pg_wal"), clog, txnMgr); rerr != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: clog replay from WAL: %w", rerr)
-		}
 		// restoreTwoPhaseData + the PREPARE records after redo: prepared
 		// transactions come back in progress before the sweep below, which
 		// must not abort them (M0149-0015a).
 		sb, _ := IsStandby(abs)
-		restored, terr := restoreTwoPhaseData(abs, txnMgr, sb)
+		// Archive recovery can still finish them; it gives them their slots.
+		restored, terr := twoPhase.restore(txnMgr, clog, sb || startRecovery)
 		if terr != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
@@ -2193,7 +2303,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// embeds the live nextOid into pg_control and the WAL record.
 		// A crashed cluster can then recover nextOid from pg_control
 		// without depending on pg_catalog.json.
-		NextOIDFn: cat.NextOID,
+		NextOIDFn: cat.CheckpointOID,
 		// M0131-S18.3: the LIVE timeline and full_page_writes setting.
 		// Both used to be hardcoded (TLI 1 / always-on) in the checkpoint
 		// record AND in pg_control, so the first checkpoint after a
@@ -2528,10 +2638,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, err
 	}
 
-	// fix-05: last WAL-scanning recovery pass done — release the memoized WAL
-	// decode now (the deferred EndRecoveryCache remains as a harmless no-op).
-	xlog.EndRecoveryCache()
-
 	// pg_sequences: virtual catalog view listing all registered sequences.
 	// M0097-0024.
 	if err := registerPgSequencesView(cat); err != nil {
@@ -2723,6 +2829,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// The origin file names no commit that is not flushed (XLogFlush of each
 	// origin's local_lsn). M0149-0056d.
 	cp.SetTwoPhaseCheckpointFn(func(redo uint64) error {
+		txnMgr.WaitDelayedCheckpoint()
 		if err := txnMgr.CheckPointReplicationOrigin(abs, flushOriginCommit(walWriter)); err != nil {
 			return err
 		}
@@ -2756,6 +2863,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		replayWritesForks: replayWritesForks,
 	}
 	rt.RecoveredPrepared = recoveredPrepared
+	rt.RedoEnd = redoEnd
+	rt.ReachedTarget, rt.RedoLastRec = redo.Reached, redo.LastRecPtr
+	rt.RedoConsistent = consistency != nil && consistency.Reached
+	rt.RedoTimelines, rt.RedoTLI = redoOpts.Timelines, redo.EndTLI
 	xlog.NewDecodingHistory(cat, pubsub, walWriter, slotsReg)
 	// M0149-0010b: FSM fork files carry pd_checksum on a checksummed cluster.
 	rt.FSM.SetChecksums(checksumsEnabled)
@@ -2916,6 +3027,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
 	}
 
+	if err := checkUserTypeFormats(abs, cat, !standby && !recovery); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+
 	if have := readGoopgFeatures(abs); !standby && !recovery && (!have[multiXactWALFeature] || !have[ctidHalvesFeature]) {
 		var err error
 		if !have[ctidHalvesFeature] && len(txnMgr.PreparedXacts()) > 0 {
@@ -3057,7 +3175,42 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: %w", err)
 	}
 
+	setOIDHooks(cat, walWriter, txnMgr, mgr)
 	return rt, nil
+}
+
+// setOIDHooks lets the catalog log its OID counter and look for the files of
+// relations that a crash left without an owner.
+func setOIDHooks(cat *catalog.InMemory, wal *xlog.Writer, txnMgr *transam.Manager, mgr *storage.Manager) {
+	logNext := func(next uint32) bool { // XLogPutNextOid
+		if wal == nil || txnMgr.InRecovery() {
+			return false
+		}
+		rec, err := xlog.EncodeXLogNextOidPG(next)
+		if err == nil {
+			_, _, err = wal.Append(rec)
+		}
+		if err != nil {
+			slog.Warn("could not log the next OID", "err", err)
+		}
+		return err == nil
+	}
+	taken := func(dbOid, oid uint32) bool {
+		rel := storage.RelFileNode{DBOid: dbOid, RelOid: oid}
+		if executor.RelFileTaken(mgr, rel) {
+			return true
+		}
+		// The tablespace of the relation is not known yet.
+		spaces, _ := os.ReadDir(filepath.Join(mgr.DataDir(), "pg_tblspc"))
+		for _, e := range spaces {
+			spc, err := strconv.ParseUint(e.Name(), 10, 32)
+			if rel.TblOid = uint32(spc); err == nil && executor.RelFileTaken(mgr, rel) {
+				return true
+			}
+		}
+		return false
+	}
+	cat.SetOIDHooks(logNext, taken)
 }
 
 // stampInProduction records DB_IN_PRODUCTION plus the current time in
@@ -3654,8 +3807,12 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			// table by its old file, and logical decoding still reads it.
 			if row.RelFileNode != 0 && row.RelFileNode != row.OID {
 				cat.NoteRelfilenumber(heapDBOid, row.RelFileNode, row.OID)
-				cat.NoteRelfilenumber(heapDBOid, catalog.ToastRelOID(row.RelFileNode), catalog.ToastRelOID(row.OID))
-				cat.AdvanceNextOIDPast(row.RelFileNode)
+				if row.RelKind == "r" || row.RelKind == "m" {
+					cat.NoteRelfilenumber(heapDBOid, catalog.ToastRelOID(row.RelFileNode), catalog.ToastRelOID(row.OID))
+				}
+				if !catalog.IsSyntheticToastOID(row.RelFileNode) {
+					cat.AdvanceNextOIDPast(row.RelFileNode)
+				}
 			}
 			// Legacy-layout rows require a locally-committed xmin
 			// (requireCommittedXmin = !physicalRow); PG18-canonical rows
@@ -3665,7 +3822,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	if err != nil {
 		return fmt.Errorf("loadUserTablesFromHeap: %w", err)
 	}
-	toastFileNodes := map[uint32]uint32{}
+	toastRows := map[uint32]catalog.PGClassRow{}
 	var userTableRows []recoveredPGClassRow
 	for _, r := range classRows {
 		rec := r.(recoveredPGClassRow)
@@ -3689,7 +3846,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// TOAST relations (relkind 't'): their relfilenodes, for the
 		// tables whose pg_class row names a real one. M0149-0029c.
 		if rec.row.RelKind == "t" {
-			toastFileNodes[rec.row.OID] = rec.row.RelFileNode
+			toastRows[rec.row.OID] = rec.row
 		}
 		if (rec.row.RelKind == "r" || rec.row.RelKind == "p" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
 			userTableRows = append(userTableRows, rec)
@@ -3766,6 +3923,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				Type:    colType,
 				NotNull: ar.AttNotNull,
 				Ordinal: i,
+				Inherited:      ar.AttInherited,
 				LoadedHasDef:   ar.AttHasDef,
 				// B1.3b: attidentity round-trips through the heap (the
 				// retired kind-65 IdentityKind marker's replacement).
@@ -3777,11 +3935,13 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				GeneratedVirtual: ar.AttGenerated == 'v',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
+				NoDims:           ar.AttNDims == 0,
 				Collation:        columnCollation(cat, ar),
 				StatTarget:       ar.StatTarget,
 				Options:          optionsFromLiteral(ar.Options),
 				FDWOptions:       optionsFromLiteral(ar.FDWOptions),
 			}
+			executor.SetColumnStorage(cat, &cols[i], ar.AttStorage, ar.AttCompress)
 			if ar.MissingVal != "" {
 				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
 					cols[i].MissingValue = mv
@@ -3795,9 +3955,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		schema := ""
 		if tr.RelNamespace == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if recovered.physical && tr.RelNamespace == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(tr.RelNamespace); name != "" {
+		} else if name := cat.SchemaNameForOID(tr.RelNamespace, nsDBOid); name != "" {
 			// M0110-0003: a user table created in a CREATE SCHEMA namespace
 			// carries that schema's OID in relnamespace (written by
 			// syncTableToCatalogHeap via namespaceOIDForSchema). The schema
@@ -3913,7 +4071,16 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// detoasting and pg_class read PG's TOAST file. M0149-0029c.
 		if tr.RelToastRelid != 0 && tr.RelToastRelid != catalog.ToastRelOID(tr.OID) {
 			tbl.PGToastRelOID = tr.RelToastRelid
-			tbl.PGToastRelFileNode = toastFileNodes[tr.RelToastRelid]
+			tbl.PGToastRelFileNode = toastRows[tr.RelToastRelid].RelFileNode
+		}
+		tbl.HasToast = tr.RelToastRelid != 0
+		toast := toastRows[tr.RelToastRelid]
+		tbl.Toast.RelFrozenXID, tbl.Toast.RelMinMXID = storage.TransactionID(toast.RelFrozenXID), multixact.MultiXactId(toast.RelMinMXID)
+		if o := toast.RelOptions; len(o) > 2 {
+			tbl.ToastReloptions = strings.Split(o[1:len(o)-1], ",")
+		}
+		if name := toast.RelName; name != "" && name != fmt.Sprintf("pg_toast_%d", tr.OID) {
+			cat.RenameToastRel(tr.RelToastRelid, name)
 		}
 		tbl.OfTypeOID = tr.RelOfType
 		if tr.RelType >= catalog.FirstUserOID {
@@ -3947,6 +4114,24 @@ func registerPGToastOverride(cat *catalog.InMemory, tbl *catalog.Table) {
 		return
 	}
 	executor.RegisterToastRelOverride(cat.RelFileNode(tbl), tbl.ToastFileOID())
+}
+
+// registerToastIndex records the index of tbl's TOAST relation as its pg_class
+// row has it.
+func registerToastIndex(cat *catalog.InMemory, tbl *catalog.Table, oid, file uint32, name string) {
+	if oid != tbl.ToastIndexOID() {
+		tbl.ToastIndexOIDOverride = oid
+	}
+	if file != tbl.ToastIndexFileOID() {
+		tbl.ToastIndexFileNode = file
+	}
+	if _, now := cat.ToastRelNames(tbl); name != now {
+		cat.RenameToastRel(oid, name)
+	}
+	rel := cat.RelFileNode(tbl)
+	executor.RegisterToastIndexOverride(rel, file)
+	cat.NoteRelfilenumber(rel.DBOid, file, oid)
+	executor.NoteToastRows(&executor.Context{Catalog: cat}, tbl)
 }
 
 func detectCatalogDBOID(dataDir string) uint32 {
@@ -4247,8 +4432,11 @@ func verifyInitialized(dir string) error {
 		return fmt.Errorf("goopg: %q is not a directory", dir)
 	}
 	pv, err := os.ReadFile(filepath.Join(dir, "PG_VERSION"))
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("goopg: %q is not initialized (run 'goopg init -D %s' first): file \"PG_VERSION\" is missing", dir, dir)
+	}
 	if err != nil {
-		return fmt.Errorf("goopg: %q is not initialized (run 'goopg init -D %s' first)", dir, dir)
+		return fmt.Errorf("goopg: could not read the version of data directory %q: %w", dir, err)
 	}
 	got := strings.TrimSpace(string(pv))
 	if got != CatalogVersion {
@@ -4481,6 +4669,15 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		name string
 	}
 	newest := map[indexName]uint32{}
+	indexRows = slices.DeleteFunc(indexRows, func(ir indexClassRow) bool {
+		if ir.nsp != pgToastNamespaceOID {
+			return false
+		}
+		if tbl, ok := cat.ToastParentTable(byIndexRelid[ir.oid].indRelid, nsDBOid); ok {
+			registerToastIndex(cat, tbl, ir.oid, ir.filenode, ir.name)
+		}
+		return true
+	})
 	usable := func(ir indexClassRow) bool {
 		row, ok := byIndexRelid[ir.oid]
 		if ok {
@@ -4612,7 +4809,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				}
 				exprKey = &exprKeys[nextExpr]
 				nextExpr++
-				col = catalog.Column{Type: catalog.Type{Name: exprKey.TypeName}}
+				col = executor.IndexExprColumn(cat, *exprKey.Expr, tbl)
 			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
 				continue
 			} else {
@@ -4651,7 +4848,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				emptied[tbl] = true
 				classOID = 0
 			}
-			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, methodOID))
+			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type, methodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit
 			// COLLATE" — it now carries the key column's own collation for
 			// every collatable key, because a real PG 18.3 cannot compare an
@@ -4700,9 +4897,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		schema := ""
 		if ir.nsp == catalog.PGCatalogNamespaceOID {
 			schema = "pg_catalog"
-		} else if ir.nsp == catalog.PublicNamespaceOID {
-			schema = "public"
-		} else if name := cat.SchemaNameForOID(ir.nsp); name != "" {
+		} else if name := cat.SchemaNameForOID(ir.nsp, nsDBOid); name != "" {
 			// M0110-0003: reverse-map a user schema's namespace OID (sibling of
 			// the loadUserTablesFromHeap path) so a user-schema index reloads in
 			// its schema.
@@ -4950,10 +5145,17 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	for relid, rows := range byRelid {
 		tbl, ok := cat.LookupTableByOID(relid, nsDBOid)
 		if !ok {
+			if parent, ok := cat.ToastParentTable(relid, nsDBOid); ok {
+				if sz := sizeMap[relid]; sz.rowCount >= 0 {
+					parent.Toast.Stats = &catalog.TableStats{RowCount: sz.rowCount, Pages: int(sz.pages), Analyzed: true,
+						AllVisible: int32(max(sz.allVisible, 0)), AllVisibleSet: sz.allVisible >= 0}
+				}
+				continue
+			}
 			if idx, ok := cat.LookupIndexByOID(relid, nsDBOid); ok && len(rows) > 0 {
 				columns := make(map[int]catalog.ColumnStats, len(rows))
 				for _, sr := range rows {
-					columns[int(sr.StaAttNum)-1] = columnStatsOf(sr)
+					columns[int(sr.StaAttNum)-1] = columnStatsOf(cat, nsDBOid, sr)
 				}
 				executor.RestoreIndexKeyRelation(cat, idx, columns)
 			}
@@ -4969,7 +5171,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if idx < 0 || idx >= len(colStats) {
 				continue
 			}
-			cs := columnStatsOf(sr)
+			cs := columnStatsOf(cat, nsDBOid, sr)
 			if sr.StaInherit {
 				if inhStats == nil {
 					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
@@ -5013,7 +5215,24 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 }
 
 // columnStatsOf is a row of pg_statistic as the planner's statistics.
-func columnStatsOf(sr catalog.PGStatisticRow) catalog.ColumnStats {
+func columnStatsOf(cat *catalog.InMemory, dbOid uint32, sr catalog.PGStatisticRow) catalog.ColumnStats {
+	if sr.ElemOID != 0 {
+		et := cat.LiveEnum(sr.ElemOID)
+		if et == nil {
+			et, _ = cat.LookupEnumByArrayOID(sr.ElemOID)
+		}
+		switch {
+		case et == nil:
+			if sr.Values[0] != nil {
+				sr.MCVValues, _ = executor.RowStatValues(cat, dbOid, sr.Values[0])
+			}
+			if sr.Values[1] != nil && sr.StaKind2 == 2 {
+				sr.HistBounds, _ = executor.RowStatValues(cat, dbOid, sr.Values[1])
+			}
+		case !executor.EnumStatLabels(et, sr.MCVValues) || !executor.EnumStatLabels(et, sr.HistBounds):
+			sr.MCVValues, sr.HistBounds = nil, nil
+		}
+	}
 	// PG's sign convention: a negative stadistinct is a fraction of the
 	// relation's rows, a positive one a count. The fraction stays a
 	// fraction (ledger pq-P6); the conversion is shared with
@@ -5111,6 +5330,14 @@ func flushOriginCommit(w *xlog.Writer) func(lsn uint64) error {
 			time.Sleep(200 * time.Microsecond)
 		}
 	}
+}
+
+// commitOpts adds XACT_COMPLETION_APPLY_FEEDBACK to opts.
+func commitOpts(feedback bool, opts ...xlog.XactOption) []xlog.XactOption {
+	if feedback {
+		return append(opts, xlog.XactApplyFeedback)
+	}
+	return opts
 }
 
 // xactAELockOpts is XactLogCommitRecord / XactLogAbortRecord's

@@ -74,9 +74,15 @@ func (f *folder) inlineOrKeep(x *FuncCall) Expr {
 // inline is inline_function. It returns nil if the call stays; again simplifies the
 // result.
 func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error) {
+	if out := f.inlineSubstring(x); out != nil {
+		return again(out), nil
+	}
 	st := planStateOf(f.cat)
 	if st == nil || !st.statement || st.schemaOnly || InlineBody == nil || x.Variadic || x.Star {
 		return nil, nil
+	}
+	if slices.ContainsFunc(x.Args, readsCaseOperand) {
+		return nil, nil // the body can have a CASE of its own (contain_context_dependent_node)
 	}
 	oid := x.RoutineOID
 	if x.Op != nil {
@@ -108,7 +114,10 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 	}
 	if x.Op == nil {
 		r = x.Types.Apply(r)
+	} else {
+		r = x.Op.Types.Apply(r)
 	}
+	r = r.WithInputCollation(x.Collation)
 	allConst := true
 	for _, a := range x.Args {
 		_, ok := isConstForm(a)
@@ -234,6 +243,23 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 	return again(out), nil
 }
 
+// inlineSubstring does what inline does for a built-in function, whose body is not
+// in the catalog of goopg: substring(text, text, text) is
+// substring($1, similar_to_escape($2, $3)).
+func (f *folder) inlineSubstring(x *FuncCall) Expr {
+	if x.Name != "substring" || len(x.Args) != 3 || x.RoutineOID != 0 || x.Op != nil {
+		return nil
+	}
+	t := f.typer()
+	for _, a := range x.Args[1:] {
+		if o := t.typeOf(a); o != parsefunc.TextOID && o != parsefunc.UnknownOID {
+			return nil
+		}
+	}
+	escape := &FuncCall{pos: x.pos, Name: "similar_to_escape", Args: x.Args[1:]}
+	return &FuncCall{pos: x.pos, Name: "substring", Args: []Expr{x.Args[0], escape}}
+}
+
 // resolveBody resolves the body of a function in the statement of st. It returns nil
 // for a body with a subquery.
 func (f *folder) resolveBody(st *planState, src parser.Expr, cat catalog.Catalog) (Expr, error) {
@@ -336,7 +362,7 @@ func (f *folder) traits(t argTyper, e Expr) (volatile byte, strict, collate, kno
 func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 	quiet, nonstrict := &foldProc{volatile: 'i', strict: true}, &foldProc{volatile: 'i'}
 	switch x := e.(type) {
-	case *IntegerConst, *NumericConst, *BooleanConst, *IntervalLit, *NullConst, *ParamRef, *CollateExpr:
+	case *IntegerConst, *NumericConst, *BooleanConst, *IntervalLit, *NullConst, *ParamRef, *CollateExpr, *CTIDExpr, *TableOidExpr:
 		return quiet
 	case *StringConst, *TypedStringLit:
 		if _, ok := isConstForm(e); !ok {
@@ -349,11 +375,30 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		if x.Op == parser.OpAnd || x.Op == parser.OpOr {
 			return nonstrict
 		}
+		if x.Op == parser.OpConcat {
+			return f.concatProc(t, x)
+		}
+		plain := *x
+		plain.Left, plain.Right = uncompared(x.Left), uncompared(x.Right)
+		p, _ := f.procOf(t, &plain, foldOperands(&plain))
+		return p
+	case *IsDistinctFromExpr:
+		plain := *x
+		plain.Left, plain.Right = uncompared(x.Left), uncompared(x.Right)
+		p, _ := f.procOf(t, &plain, foldOperands(&plain))
+		return p
+	case *InExpr:
+		if slices.ContainsFunc(append([]Expr{x.Operand}, x.List...), func(e Expr) bool { return uncompared(e) != e }) {
+			return nil
+		}
 	case *UnaryOp:
 		if x.Op == parser.OpNot {
 			return quiet
 		}
 	case *CastExpr:
+		if x.Compared {
+			return quiet
+		}
 		if isUntypedString(x.Operand) {
 			if _, ok := isConstForm(x); !ok {
 				return &foldProc{volatile: 's', strict: true}
@@ -363,6 +408,14 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		target := f.c.TypeOID(catalog.Type{Name: x.TargetType})
 		if _, domain := f.c.IsDomain(target); target != 0 && (domain || target == t.typeOf(x.Operand)) {
 			return quiet
+		}
+		// castProc calls more stable than is so, as it computes the values.
+		if from := t.typeOf(x.Operand); target != 0 {
+			if path, _ := f.c.FindCoercionPathway(target, from, parsefunc.CoerceExplicit); path == parsefunc.PathViaIO {
+				if volatile := f.c.IOVolatility(from, target); volatile != 0 {
+					return &foldProc{volatile: volatile, strict: true}
+				}
+			}
 		}
 		plain := *x
 		plain.Typmod, plain.Assigned = 0, nil
@@ -380,7 +433,7 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 		switch strings.TrimPrefix(strings.ToLower(x.Name), "pg_catalog.") {
 		case "coalesce", "least", "greatest", "nullif", "array_construct", "row":
 			return nonstrict
-		case "array_subscript", "array_slice", HstoreFetchFunc:
+		case "array_subscript", "array_slice", HstoreFetchFunc, JSONBFetchFunc:
 			return quiet
 		case "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
 			"current_user", "localtime", "localtimestamp", "session_user", "user":
@@ -389,4 +442,35 @@ func (f *folder) nodeProc(t argTyper, e Expr) *foldProc {
 	}
 	p, _ := f.procOf(t, e, foldOperands(e))
 	return p
+}
+
+// concatProc is nodeProc of ||. Those with one side of any type are stable, but SQL
+// functions that are inlined: what is left is the output function of that type.
+func (f *folder) concatProc(t argTyper, x *BinaryOp) *foldProc {
+	p, _ := f.procOf(t, x, foldOperands(x))
+	if p == nil || p.volatile != 's' {
+		return p
+	}
+	out := &foldProc{volatile: 'i', strict: p.strict}
+	for _, side := range []Expr{x.Left, x.Right} {
+		if typ := t.typeOf(side); typ == parsefunc.TextOID || typ == parsefunc.UnknownOID {
+			continue
+		}
+		c := f.nodeProc(t, &CastExpr{Operand: side, TargetType: "text"})
+		if c == nil {
+			return nil
+		}
+		if c.volatile != 'i' {
+			out.volatile = c.volatile
+		}
+	}
+	return out
+}
+
+// uncompared is the operand that an operator of two types has.
+func uncompared(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && c.Compared {
+		return c.Operand
+	}
+	return e
 }

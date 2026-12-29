@@ -83,7 +83,7 @@ func (o *updateOp) updateViewRow(row, from Row) error {
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, view, row, newRow, from, storage.ItemPointer{}, storage.ItemPointer{})
+		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, view, row, newRow, from, storage.ItemPointer{}, storage.ItemPointer{}, true)
 	}
 	return o.appendUpdateRetRowWithFrom(row, newRow, from)
 }
@@ -113,26 +113,22 @@ func (o *deleteOp) deleteViewRow(row, from Row) error {
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, o.plan.Table, row, nil, from, storage.ItemPointer{}, storage.ItemPointer{})
+		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, o.plan.Table, row, nil, from, storage.ItemPointer{}, storage.ItemPointer{}, true)
 	}
 	return o.appendDeleteRetRowWithUsing(row, from)
 }
 
-// declaredTypeOfOrigin is the domain that a column of a new view is of, because
-// it shows a column of that domain.
-func declaredTypeOfOrigin(ctx *Context, sc optimizer.SchemaColumn) string {
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok || sc.OrigTable == 0 || sc.OrigCol <= 0 {
-		return ""
+// setResultDomain makes c, a column made from the result column sc, a column of the
+// domain that sc is of, or of an array of it. It reports whether sc is of one.
+func setResultDomain(im *catalog.InMemory, c *catalog.Column, sc optimizer.SchemaColumn) bool {
+	oid, isArray := sc.Domain.Type, sc.Domain.Elem != 0
+	if isArray {
+		oid = sc.Domain.Elem
 	}
-	tbl, ok := im.LookupTableByOID(sc.OrigTable, ctxSeqDBOid(ctx))
-	if !ok {
-		return ""
+	d, ok := im.LookupDomainByOID(oid)
+	if oid == 0 || !ok {
+		return false
 	}
-	for i := range tbl.Columns {
-		if int16(tbl.Columns[i].Ordinal)+1 == sc.OrigCol {
-			return tbl.Columns[i].DeclaredTypeName
-		}
-	}
-	return ""
+	c.DeclaredTypeName, c.Type = im.DomainReference(d), DomainColumnType(im, d, isArray)
+	return true
 }

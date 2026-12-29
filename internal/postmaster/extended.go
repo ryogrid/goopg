@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"time"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -32,6 +33,8 @@ type extendedState struct {
 	DBName       string // connection's database; scopes pg_extension (M0110-0003 gap #7c)
 	// ctx ends the message being handled: statement_timeout or a cancel.
 	ctx context.Context
+	// connTx has the cursors of the portals; nil in tests.
+	connTx *connTxState
 }
 
 // beginMessage gives a Parse or Describe message, which can plan its query, a
@@ -70,7 +73,9 @@ type portalState struct {
 	Statement *preparedStatement
 	Params    []boundParam
 	Result    *extendedQueryResult
-	RowPos    int
+	RowPos    int // of the rows that Result has kept
+	// cur is the open plan of a SELECT that was not run to its end.
+	cur *cursorEntry
 }
 
 type boundParam struct {
@@ -89,7 +94,7 @@ type extendedMessageError struct {
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
 	Routine  string
-	Position int // 1-based byte offset; 0 = omit FieldPosition
+	Position int // 1-based offset; 0 = omit FieldPosition
 	// Context is the CONTEXT (W) field: error-context lines, innermost
 	// first, one per line. M0095-0004i4a.
 	Context string
@@ -107,6 +112,13 @@ type extendedQueryResult struct {
 	// WARNING needs (severity WARNING + SQLSTATE 25P01), which the plain
 	// Notice string above cannot express. M0132-S2.
 	WarnFields []libpq.ErrorField
+	// store has the rows instead of Rows, cell by cell as text. Or they went to
+	// the client: sent of them, and if suspended there may be others.
+	store     *executor.RowStore
+	sent      int
+	suspended bool
+	// ended is set if the statement has ended its transaction, or began a block.
+	ended bool
 }
 
 type extendedQueryError struct {
@@ -114,7 +126,7 @@ type extendedQueryError struct {
 	Message  string
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
-	Position int    // 1-based byte offset; 0 = omit FieldPosition
+	Position int    // 1-based offset; 0 = omit FieldPosition
 	Context  string // CONTEXT (W) field text; "" = omit. M0095-0004i4a.
 	Object   executor.ErrorObject
 }
@@ -195,6 +207,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	nparams := max(inferParamCount(query), len(declaredOIDs))
 	a, em := s.analyzeAtParse(state.ctx, query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
 	if em != nil {
+		em.Position = characterPosition(query, em.Position)
 		return em
 	}
 	// exec_parse_message's check_log_duration line. M0095-0004i4c.
@@ -219,9 +232,6 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 		return &extendedMessageError{Code: errcodes.DuplicatePstatement, Message: fmt.Sprintf("prepared statement %q already exists", name), Routine: "StorePreparedStatement"}
 	}
 	state.statements[name] = stmt
-	if name == "" {
-		delete(state.portals, "")
-	}
 	return nil
 }
 
@@ -335,7 +345,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	}
 	if perr != nil && query1 == stmts[0] {
 		var pe *optimizer.PlanError
-		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsSetPlacementError(pe) {
+		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsAnalysisError(pe) {
 			return a, nil
 		}
 		qe := newPlannerExtendedQueryError(perr)
@@ -370,6 +380,7 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 	if !ok {
 		return missingPreparedStatement(statementName, "postmaster.handleBindFrame")
 	}
+	reportRunning(s.cfg.Activity, state.ProcNum, stmt.Query)
 
 	nParamFormats, err := pr.readUint16()
 	if err != nil {
@@ -404,6 +415,19 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 				nParams, statementName, stmt.ParamCount),
 			"postmaster.handleBindFrame",
 		)
+	}
+	if portalName == "" {
+		if err := state.dropPortal(""); err != nil {
+			return portalError(err, "postmaster.handleBindFrame")
+		}
+	} else {
+		_, exists := state.portals[portalName]
+		if !exists && state.connTx != nil {
+			_, exists = state.connTx.cursorLookup(portalName)
+		}
+		if exists { // CreatePortal
+			return &extendedMessageError{Code: "42P03", Message: fmt.Sprintf("cursor \"%s\" already exists", portalName), Routine: "postmaster.handleBindFrame"}
+		}
 	}
 	var inputCtx executor.Context // the input functions run here need no session
 	params := make([]boundParam, 0, nParams)
@@ -590,27 +614,44 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 
 	portal, ok := state.portals[portalName]
 	if ok {
+		if portal.Statement != nil {
+			reportRunning(s.cfg.Activity, state.ProcNum, portal.Statement.Query)
+		}
 		// exec_execute_message's check_log_duration line with
 		// errdetail_params, for a statement that completed. M0095-0004i4c.
 		defer func() {
 			if em == nil && werr == nil && portal.Statement != nil {
 				s.logExtendedDuration(start, "execute", portal.Statement.Name, portalName, portal.Statement.Query, portal.Params, true, sess)
-				// exec_execute_message: a completed statement that is not
-				// transaction control leaves XACT_FLAGS_PIPELINING set, so
-				// what follows before Sync runs in the pipeline's implicit
-				// transaction block. M0095-0004i5a.
-				if !isTransactionControlKeyword(leadingKeyword(portal.Statement.Query)) {
-					sess.SetPipelining(true)
+				// exec_execute_message: a completed statement whose transaction
+				// goes on leaves XACT_FLAGS_PIPELINING set, so what follows
+				// before Sync runs in the pipeline's implicit transaction
+				// block. M0095-0004i5a.
+				goesOn := connTx.pipeline != nil || portal.Result == nil || !portal.Result.ended
+				sess.SetPipelining(goesOn)
+				if !goesOn {
+					state.endPortals()
 				}
 			}
 		}()
 	}
 	if !ok {
-		return &extendedMessageError{
-			Code:    errcodes.InvalidCursorName,
-			Message: fmt.Sprintf("portal %q does not exist", portalName),
-			Routine: "postmaster.handleExecuteFrame",
-		}, nil
+		return noPortal(portalName), nil
+	}
+	if portal.cur != nil && portal.cur.closed {
+		if connTx.IsFailed() { // the error closed its plan, the portal stays until ROLLBACK
+			return &extendedMessageError{Code: "25P02", Message: abortedBlockMessage, Routine: "postmaster.handleExecuteFrame"}, nil
+		}
+		_ = state.dropPortal(portalName) // it is closed
+		return noPortal(portalName), nil
+	}
+	if res := portal.Result; res != nil && !res.Empty {
+		if connTx.IsFailed() {
+			return &extendedMessageError{Code: "25P02", Message: abortedBlockMessage, Routine: "postmaster.handleExecuteFrame"}, nil
+		}
+		if res.Fields == nil {
+			failExplicitBlock(connTx)
+			return &extendedMessageError{Code: "55000", Message: portalNotRunnable(portalName).Message, Routine: "postmaster.handleExecuteFrame"}, nil
+		}
 	}
 
 	// COPY from an extended Execute (exec_execute_message → PortalRun →
@@ -632,6 +673,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				return nil, nil
 			}
 			state.pendingCopyIn = st
+			portal.Result = &extendedQueryResult{} // it cannot be run again
 			return nil, nil
 		}
 	}
@@ -639,14 +681,17 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	// exec_execute_message. An empty query returns before ResetUsage there,
 	// so it logs nothing.
 	usage := startStatementUsage(sess)
+	if !connTx.InExplicit() {
+		sess.BeginImplicitTransaction(false) // lasts until Sync
+	}
 	defer func() {
 		if em == nil && werr == nil && !portal.Result.Empty {
 			s.showUsage(usage, "EXECUTE MESSAGE STATISTICS", sess, connTx)
 		}
 	}()
 
-	if portal.Result == nil {
-		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal.Statement.Query, &portal.Statement.Plans, portal.Params, state.ProcNum, state.DBName, connTx)
+	if portal.Result == nil || portal.cur != nil && !portal.cur.AtEnd {
+		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal, maxRows, state.ProcNum, state.DBName, connTx)
 		if qerr != nil {
 			// M0132-S5: the extended message loop had no connTx.Fail() call
 			// site at all — its only 'Z' write is the plain ReadyForQuery, so
@@ -665,7 +710,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				}
 				ctxText += pc
 			}
-			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
+			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: characterPosition(portal.Statement.Query, qerr.Position), Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
 		if len(res.WarnFields) > 0 {
 			if err := w.WriteNoticeResponse(res.WarnFields); err != nil {
@@ -686,60 +731,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 		portal.RowPos = 0
 	}
 
-	res := portal.Result
-	if res.Empty {
-		if err := w.WriteEmptyQueryResponse(); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-	if len(res.Rows) == 0 {
-		if err := w.WriteCommandComplete(res.CommandTag); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-
-	if portal.RowPos < 0 {
-		portal.RowPos = 0
-	}
-	if portal.RowPos > len(res.Rows) {
-		portal.RowPos = len(res.Rows)
-	}
-	remaining := len(res.Rows) - portal.RowPos
-	if remaining <= 0 {
-		if err := w.WriteCommandComplete(res.CommandTag); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-
-	toSend := remaining
-	if maxRows > 0 && int(maxRows) < toSend {
-		toSend = int(maxRows)
-	}
-	for i := 0; i < toSend; i++ {
-		row := res.Rows[portal.RowPos+i]
-		getSetting := func(name string) (string, bool) {
-			_, val, ok := sess.Get(name)
-			return val, ok
-		}
-		row = s.maybeConvertCellsForClientEncoding(row, getSetting)
-		if err := w.WriteDataRow(row); err != nil {
-			return nil, err
-		}
-	}
-	portal.RowPos += toSend
-	if maxRows > 0 && portal.RowPos < len(res.Rows) {
-		if err := w.WritePortalSuspended(); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-	if err := w.WriteCommandComplete(res.CommandTag); err != nil {
-		return nil, err
-	}
-	return nil, nil
+	return s.sendResult(w, sess, portal, maxRows)
 }
 
 func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extendedMessageError {
@@ -763,21 +755,25 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 		} else {
 			state.prepared.Delete(name)
 		}
+		var err error
 		for pname, p := range state.portals {
 			if p.Statement != nil && p.Statement.Name == name {
-				delete(state.portals, pname)
+				err = cmp.Or(err, state.dropPortal(pname))
 			}
 		}
-		return nil
+		return portalError(err, "postmaster.handleCloseFrame")
 	case 'P':
-		delete(state.portals, name)
-		return nil
+		return portalError(state.dropPortal(name), "postmaster.handleCloseFrame")
 	default:
 		return protoViolation("invalid Close message: target must be 'S' or 'P'", "postmaster.handleCloseFrame")
 	}
 }
 
-func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, plans *planSource, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+// executeExtendedQuery runs the statement of portal, or goes on with it. The rows of
+// a SELECT go to the client, at most limit of them if that is above 0 and the portal
+// can stay open.
+func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, portal *portalState, limit int32, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+	query := portal.Statement.Query
 	trimmed, matchable, upper, empty := normalizeSimpleQuery(query)
 	if empty {
 		return &extendedQueryResult{Empty: true}, nil
@@ -815,6 +811,8 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	}
 
 	switch {
+	case isTransactionReadOnlyGUCStmt(upper) && s.cfg.hasStorage():
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 	case upper == "SHOW ALL":
 		rows := sess.AllDisplay()
 		descs := s.gucShortDescriptions()
@@ -852,6 +850,15 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			Rows:       [][][]byte{{[]byte(eff)}},
 			CommandTag: "SHOW",
 		}, nil
+	case strings.HasPrefix(upper, "SET CONSTRAINTS "), isSetTransaction(upper):
+		if s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
+		}
+		tag := "SET"
+		if strings.HasPrefix(upper, "SET CONSTRAINTS ") {
+			tag = "SET CONSTRAINTS"
+		}
+		return &extendedQueryResult{CommandTag: tag}, nil
 	// SET LOCAL SESSION AUTHORIZATION name — must be checked before the
 	// generic "SET LOCAL " case below, mirroring server/query.go's
 	// simple-query handling (M0119-0004: the extended-protocol fast path
@@ -864,7 +871,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			// (gram.y:1764/:1774: bare rolename or DEFAULT only), so TO/=
 			// spellings must reach the parser-driven path for PG's 42601
 			// instead of being applied as a garbage role name. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 		}
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -882,7 +889,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	// need the grammar; without this case the generic "SET " split read
 	// "TIME" as the parameter name. Mirrors the simple-query path. M0122-0008.
 	case strings.HasPrefix(upper, "SET TIME ZONE "), strings.HasPrefix(upper, "SET LOCAL TIME ZONE "):
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 	case strings.HasPrefix(upper, "SET LOCAL ROLE "), upper == "SET LOCAL ROLE":
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -894,22 +901,20 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	case strings.HasPrefix(upper, "SET LOCAL "):
 		body := matchable[len("SET LOCAL "):]
 		name, value, ok, err := splitSetFlattened(body)
+		if !ok && s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx) // the syntax error
+		}
 		if !ok {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: fmt.Sprintf("could not parse SET statement: %q", body)}
 		}
 		if err != nil {
 			return nil, &extendedQueryError{Code: errcodes.InvalidParameterValue, Message: err.Error()}
 		}
-		if !sess.InTransactionBlock() {
-			// An Execute outside a block is its own transaction: warn and
-			// validate only (see the simple-query handleSet).
-			if err := sess.CheckSet(name, value); err != nil {
-				return nil, gucSetError(err)
-			}
-			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
-		}
 		if err := sess.Set(name, value, true); err != nil {
 			return nil, gucSetError(err)
+		}
+		if !sess.InTransactionBlock() { // it lasts until Sync
+			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
 		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	// SET SESSION AUTHORIZATION name — track non-superuser role for privilege
@@ -919,7 +924,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		upper == "SET SESSION AUTHORIZATION":
 		if setAuthzGenericSetForm(matchable[len("SET SESSION AUTHORIZATION"):]) {
 			// See the SET LOCAL SESSION AUTHORIZATION case above. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 		}
 		if err := s.setSessionAuthorizationFastPath(sess, connTx, matchable, "SET SESSION AUTHORIZATION", false); err != nil {
 			return nil, setRoleExtendedError(err)
@@ -933,17 +938,12 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			return nil, setRoleExtendedError(err)
 		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
-	case strings.HasPrefix(upper, "SET CONSTRAINTS "):
-		// SET CONSTRAINTS is not a GUC. The extended fast path holds only the
-		// GUC SessionRegistry, not the executor BasicSession where FK-deferral
-		// state lives, so accept it here as a correctly-tagged no-op rather than
-		// mis-parsing it as a configuration parameter. Runtime deferral via
-		// SET CONSTRAINTS is supported on the simple-query protocol (the path
-		// psql and the isolation harness use). 0119-0004.
-		return &extendedQueryResult{CommandTag: "SET CONSTRAINTS"}, nil
 	case strings.HasPrefix(upper, "SET "):
 		body := matchable[len("SET "):]
 		name, value, ok, err := splitSetFlattened(body)
+		if !ok && s.cfg.hasStorage() {
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx) // the syntax error
+		}
 		if !ok {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: fmt.Sprintf("could not parse SET statement: %q", body)}
 		}
@@ -990,10 +990,10 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		}
 	}
 	if s.cfg.hasStorage() {
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, portal, limit, procNum, dbName, connTx)
 	}
 
-	if len(params) > 0 {
+	if len(portal.Params) > 0 {
 		return nil, &extendedQueryError{Code: errcodes.FeatureNotSupported, Message: "bind parameters are not supported yet (storage not configured)"}
 	}
 	return nil, &extendedQueryError{
@@ -1137,7 +1137,7 @@ func (s *Server) describeViaPlanner(ctx context.Context, query string, sess *mis
 	for i, sc := range schema {
 		fields[i] = wireFieldDescription(s.cfg.Catalog, connDBOid, sc.Name, sc.Type)
 		fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-		setWireTypeOverride(&fields[i], sc.WireTypeOID)
+		setWireTypeOverride(&fields[i], sc.WireOverride())
 	}
 	if keep != "" {
 		s.pc.results.put(keep, resultFields{slices.Clone(fields), lockEpoch})
@@ -1178,7 +1178,7 @@ func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper
 	if trimmed == "" {
 		return "", "", "", true
 	}
-	matchable = strings.TrimSpace(strings.TrimRight(trimmed, ";"))
+	matchable = dropSessionScope(strings.TrimSpace(strings.TrimRight(trimmed, ";")))
 	// Only the first words are looked at, or all of a short text.
 	upper = strings.ToUpper(matchable[:min(len(matchable), 100)])
 	return trimmed, matchable, upper, false
@@ -1369,14 +1369,3 @@ func (pr *payloadReader) readCString() (string, error) {
 }
 
 func (pr *payloadReader) done() bool { return pr.off == len(pr.buf) }
-
-// isTransactionControlKeyword reports whether a statement's leading keyword
-// makes it transaction control (exec_execute_message's is_xact_command
-// check), which finishes the transaction instead of pipelining.
-func isTransactionControlKeyword(kw string) bool {
-	switch kw {
-	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE":
-		return true
-	}
-	return false
-}

@@ -44,6 +44,15 @@ type OutputStyle struct {
 	RegOut func(typeName string, oid uint32) string
 	// RegAsOID leaves RegOut to the roles in an aclitem.
 	RegAsOID bool
+	// Elem is set for an array of an enum or a composite type.
+	Elem *ElemReader
+}
+
+// ElemReader reads the elements of a type that is not built in.
+type ElemReader struct {
+	Align int
+	// Text is the text of the element at the start of data and its stored length.
+	Text func(data []byte) (string, int, error)
 }
 
 // DefaultOutputStyle writes OIDs as numbers.
@@ -106,6 +115,33 @@ func timestampMicrosToTime(micros int64) time.Time {
 	return time.Unix(pgEpochUnixSec+sec, rem*1000).UTC()
 }
 
+// CharElem is the name of the type "char" of one byte for the functions here: char alone
+// is also the name of char(n).
+const CharElem = `"char"`
+
+// CharOut is charout.
+func CharOut(b byte) string {
+	switch {
+	case b == 0:
+		return ""
+	case b < 0x80:
+		return string([]byte{b})
+	}
+	return fmt.Sprintf("\\%03o", b)
+}
+
+// CharIn is charin.
+func CharIn(s string) byte {
+	octal := func(c byte) bool { return c >= '0' && c <= '7' }
+	if len(s) == 4 && s[0] == '\\' && octal(s[1]) && octal(s[2]) && octal(s[3]) {
+		return (s[1]-'0')<<6 + (s[2]-'0')<<3 + s[3] - '0'
+	}
+	if s == "" {
+		return 0
+	}
+	return s[0]
+}
+
 // ElemTypeInfo returns the element pg_type OID, fixed byte width (-1 for
 // varlena), and storage alignment for an array element type name. ok is false
 // for an unsupported element type (the caller then falls back to text
@@ -134,6 +170,8 @@ func ElemTypeInfo(elemName string) (oid uint32, size, align int, varlena, ok boo
 		return 1043, -1, 4, true, true
 	case "bpchar", "char", "character":
 		return 1042, -1, 4, true, true
+	case CharElem:
+		return 18, 1, 1, false, true
 	// M0119-0006 array-element slice. The three types whose SCALAR storage was
 	// flipped to their PG physical image (interval → uuid → numeric) had left
 	// their array elements behind on the text path: this function had no arm
@@ -280,9 +318,15 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	if n == 0 {
 		return "{}", nil
 	}
+	if elemName == "char" && binary.LittleEndian.Uint32(payload[8:12]) == 18 {
+		elemName = CharElem
+	}
 	wantOID, size, align, varlena, ok := ElemTypeInfo(elemName)
 	if !ok {
 		size, align, varlena = -1, 4, true
+	}
+	if st.Elem != nil {
+		size, align, varlena, ok = 0, st.Elem.Align, false, false
 	}
 	// Legacy-blob compatibility for the interval/uuid/numeric element flip.
 	// Before those arms existed, ElemTypeInfo returned !ok for all three and the
@@ -382,6 +426,10 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 	if len(data) < size {
 		return "", 0, fmt.Errorf("truncated fixed array element")
 	}
+	if st.Elem != nil {
+		text, n, err := st.Elem.Text(data)
+		return QuoteTextElem(text), n, err
+	}
 	switch lower {
 	case "money":
 		// Sibling of encodeArrayElem's money arm: cash_out of the Cash count;
@@ -426,6 +474,8 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 			return "t", 1, nil
 		}
 		return "f", 1, nil
+	case CharElem:
+		return QuoteTextElem(CharOut(data[0])), 1, nil
 	case "name":
 		// Sibling of encodeArrayElem's "name" arm: NameData up to its NUL.
 		nd := data[:64]
@@ -535,7 +585,7 @@ func ByteaOutStyled(b []byte, mode string) string {
 // when empty, equal to the literal NULL, or containing a character that would
 // otherwise be ambiguous ({ } , " \ or whitespace).
 func QuoteTextElem(s string) string {
-	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{},\"\\ \t\n\r") {
+	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{},\"\\ \t\n\r\v\f") {
 		var sb strings.Builder
 		sb.WriteByte('"')
 		for i := 0; i < len(s); i++ {
@@ -548,6 +598,39 @@ func QuoteTextElem(s string) string {
 		return sb.String()
 	}
 	return s
+}
+
+// QuoteRecordField quotes the field that begins at start, as record_out does.
+func QuoteRecordField(out []byte, start int) []byte {
+	field := out[start:]
+	quote, double := len(field) == 0, 0
+	for _, c := range field {
+		switch c {
+		case '"', '\\':
+			quote = true
+			double++
+		case '(', ')', ',', ' ', '\t', '\n', '\r', '\v', '\f':
+			quote = true
+		}
+	}
+	if !quote {
+		return out
+	}
+	if double == 0 {
+		out = append(out, '"', '"')
+		copy(out[start+1:], out[start:len(out)-2])
+		out[start] = '"'
+		return out
+	}
+	raw := bytes.Clone(field)
+	out = append(out[:start], '"')
+	for _, c := range raw {
+		if c == '"' || c == '\\' {
+			out = append(out, c)
+		}
+		out = append(out, c)
+	}
+	return append(out, '"')
 }
 
 func alignPad(off, align int) int {
@@ -594,7 +677,7 @@ func QuoteTextElemDelim(s string, delim byte) string {
 	if delim == ',' {
 		return QuoteTextElem(s)
 	}
-	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{}\"\\ \t\n\r") || strings.IndexByte(s, delim) >= 0 {
+	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{}\"\\ \t\n\r\v\f") || strings.IndexByte(s, delim) >= 0 {
 		var sb strings.Builder
 		sb.WriteByte('"')
 		for i := 0; i < len(s); i++ {

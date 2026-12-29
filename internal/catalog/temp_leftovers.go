@@ -99,7 +99,6 @@ func (c *InMemory) ForgetTempLeftover(l TempLeftover) {
 		if x.OID == l.OID {
 			delete(c.compositeTypes, k)
 			delete(c.compositeTypeNames, k)
-			delete(c.compositeTypeFields, k)
 		}
 	}
 	for k, x := range c.rangeTypes {

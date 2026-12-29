@@ -141,8 +141,14 @@ func (s *Slot) isDirty() bool { return stateDirty(s.state.Load()) }
 // getPinCount returns the current pin count.
 func (s *Slot) getPinCount() int32 { return int32(statePin(s.state.Load())) }
 
-// Pool is the buffer manager. It is goroutine-safe.
+// Pool is the buffer manager. It is goroutine-safe. All pools that ForStatement and
+// ForWorker make of one are the same pool, and differ in what they count.
 type Pool struct {
+	*poolState
+	usage *BufferUsage // nil if only the server counts
+}
+
+type poolState struct {
 	// unloggedRels holds the main-fork RelFileNodes of UNLOGGED relations,
 	// whose changes are not WAL-logged (RelationNeedsWAL). M0149-0003.
 	unloggedRels sync.Map
@@ -161,6 +167,8 @@ type Pool struct {
 	logBtreeSplit LogBtreeSplitFunc
 	// logHeapInsert emits a logical heap-insert WAL record.
 	logHeapInsert LogHeapInsertFunc
+	// logHeapMultiInsert emits one record for several tuples of a page.
+	logHeapMultiInsert LogHeapMultiInsertFunc
 	// logBtreeInsert emits a logical B-tree non-split insert WAL record.
 	logBtreeInsert LogBtreeInsertFunc
 	// logBtreeInsertUpper emits the internal-page insert record that also
@@ -278,6 +286,9 @@ type Pool struct {
 
 	// clockHand is the atomic clock-sweep hand for victim selection.
 	clockHand atomic.Int64
+	// numAllocs counts the buffers claimed since the bgwriter looked last
+	// (StrategyControl->numBufferAllocs).
+	numAllocs atomic.Int64
 
 	// sharedHitCount / sharedReadCount tally shared-buffer cache hits vs.
 	// disk reads across the pool's lifetime, mirroring PgBufferUsage's
@@ -364,15 +375,11 @@ type Pool struct {
 	bgwriterFlushAfterBlocks   atomic.Int32
 	backendFlushAfterBlocks    atomic.Int32
 
-	// pendingCheckpointFlushBlocks / pendingBgwriterFlushBlocks /
-	// pendingBackendFlushBlocks count pages written by each context since
-	// its last writeback hint, mirroring upstream's WritebackContext
-	// pending-block accounting (bufmgr.c's IssuePendingWritebacks),
-	// simplified to a single running counter rather than upstream's
-	// per-relation-segment coalesced range list (see writeback.go).
-	pendingCheckpointFlushBlocks atomic.Int64
-	pendingBgwriterFlushBlocks   atomic.Int64
-	pendingBackendFlushBlocks    atomic.Int64
+	// The blocks that each context has written since its last write-back
+	// (WritebackContext).
+	checkpointWriteback writebackContext
+	bgwriterWriteback   writebackContext
+	backendWriteback    writebackContext
 
 	// sharedCheckpointWritebackCount / sharedBgwriterWritebackCount /
 	// sharedBackendWritebackCount back pg_stat_io's writeback column for
@@ -471,14 +478,14 @@ type Pool struct {
 	OnPinWait func()
 
 	// OnPinDone is called after the disk read finishes.
-	OnPinDone func()
+	OnPinDone func(*Pool)
 
 	// OnFlushWait is called when evictVictim is about to flush a dirty
 	// victim's page to disk (write_time's OnPinWait analogue).
 	OnFlushWait func()
 
 	// OnFlushDone is called after that flush finishes.
-	OnFlushDone func()
+	OnFlushDone func(*Pool)
 
 	// OnFlushSnapshot is an M-NIGHTLY investigation aid
 	// (AI-20260708-064334-001, 8th loop; re-anchored post-write in the 9th
@@ -543,7 +550,7 @@ type Pool struct {
 	OnExtendWait func()
 
 	// OnExtendDone is called after that extend finishes.
-	OnExtendDone func()
+	OnExtendDone func(*Pool)
 
 	// OnBufferIOWait is called when a goroutine waits for an in-flight read.
 	OnBufferIOWait func()
@@ -713,6 +720,7 @@ type PoolConfig struct {
 
 	LogBtreeSplit            LogBtreeSplitFunc
 	LogHeapInsert            LogHeapInsertFunc
+	LogHeapMultiInsert       LogHeapMultiInsertFunc
 	LogBtreeInsert           LogBtreeInsertFunc
 	LogBtreeInsertUpper      LogBtreeInsertUpperFunc
 	LogHeapDelete            LogHeapDeleteFunc
@@ -777,6 +785,11 @@ type LogBtreeSplitFunc func(rel RelFileNode, leftBlk, rightBlk BlockNumber, preP
 // heterogeneous PG standby PageInit's the page before applying (A9).
 type LogHeapInsertFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, tuple []byte, initPage bool, images ...Page) (LSN, error)
 
+// LogHeapMultiInsertFunc emits one record for tuples that were added to a page
+// together (XLOG_HEAP2_MULTI_INSERT). They have one xmin. offsets are their line
+// numbers, last says that the caller has no more of them.
+type LogHeapMultiInsertFunc func(rel RelFileNode, blk BlockNumber, offsets []uint16, tuples [][]byte, initPage, last bool, images ...Page) (LSN, error)
+
 // LogBtreeInsertFunc emits one logical B-tree non-split insert redo record.
 // `offnum` is the physical 1-based offset number the item was placed at, which
 // replay re-inserts at verbatim (upstream xl_btree_insert.offnum; M0130-S11.4
@@ -794,15 +807,17 @@ type LogBtreeInsertUpperFunc func(rel RelFileNode, blk BlockNumber, offnum uint1
 
 // TupleXmax is the xmax of a tuple as the records of delete, update and lock have
 // it, and the transaction that writes the record. The xmax can be a MultiXactId.
+// Moved says that an UPDATE has moved the row to another partition.
 type TupleXmax struct {
 	Xid, Xmax            TransactionID
 	Infomask, Infomask2 uint16
+	Moved                bool
 }
 
 // PageTupleXmax reads the xmax that xid has set. The caller holds the page's lock.
 func PageTupleXmax(p Page, slot uint16, xid TransactionID) (TupleXmax, error) {
 	tup, err := PageGetHeapTupleNoCopy(p, slot)
-	return TupleXmax{xid, tup.Header.Xmax, tup.Header.Infomask, tup.Header.Infomask2}, err
+	return TupleXmax{xid, tup.Header.Xmax, tup.Header.Infomask, tup.Header.Infomask2, IsMovedToAnotherPartition(tup.Header.CTID)}, err
 }
 
 // LogHeapDeleteFunc emits one logical heap-delete (xmax stamp) redo record.
@@ -943,7 +958,7 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	p := &Pool{
+	p := &Pool{poolState: &poolState{
 		mgr:                      mgr,
 		arena:                    a,
 		slots:                    make([]Slot, cfg.Slots),
@@ -952,6 +967,7 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 		logHintFPI:               cfg.LogHintPageImage,
 		logBtreeSplit:            cfg.LogBtreeSplit,
 		logHeapInsert:            cfg.LogHeapInsert,
+		logHeapMultiInsert:       cfg.LogHeapMultiInsert,
 		logBtreeInsert:           cfg.LogBtreeInsert,
 		logBtreeInsertUpper:      cfg.LogBtreeInsertUpper,
 		logHeapDelete:            cfg.LogHeapDelete,
@@ -975,7 +991,8 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 		slotSema:                 make([]uint32, cfg.Slots),
 		slotWaiters:              make([]atomic.Int32, cfg.Slots),
 		slotEvents:               make([]slotEventRing, cfg.Slots),
-	}
+	}}
+
 	p.fullPageWrites.Store(cfg.FullPageWrites)
 	p.SetWALLogHints(false)
 	// Upstream defaults (pg_config_manual.h): DEFAULT_CHECKPOINT_FLUSH_AFTER=32,
@@ -1055,6 +1072,9 @@ func (p *Pool) SetRelTemp(rel RelFileNode, backend uint32) {
 	p.SetRelUnlogged(rel, true)
 }
 
+// RelUnlogged reports whether rel was marked by SetRelUnlogged or SetRelTemp.
+func (p *Pool) RelUnlogged(rel RelFileNode) bool { return p.relSkipsWAL(rel) }
+
 // relSkipsWAL reports whether a change to rel is written without WAL: any
 // fork but the init fork of an UNLOGGED relation.
 func (p *Pool) relSkipsWAL(rel RelFileNode) bool {
@@ -1072,6 +1092,9 @@ func (p *Pool) RelNeedsWAL(rel RelFileNode) bool { return !p.relSkipsWAL(rel) }
 
 // LogHeapInsert returns the configured heap-insert change-record hook.
 func (p *Pool) LogHeapInsert() LogHeapInsertFunc { return p.logHeapInsert }
+
+// LogHeapMultiInsert returns the hook for several tuples on one page.
+func (p *Pool) LogHeapMultiInsert() LogHeapMultiInsertFunc { return p.logHeapMultiInsert }
 
 // LogSmgrCreate emits XLOG_SMGR_CREATE for rel (its fork included), for a
 // caller that creates a fork file without pinning a new block, such as an
@@ -1446,6 +1469,9 @@ func (p *Pool) WalCounters() (records, bytes int64) {
 func (p *Pool) AddReadTimeNanos(n int64) {
 	if n > 0 {
 		p.sharedReadTimeNanos.Add(n)
+		if p.usage != nil {
+			p.usage.ReadTime.Add(n)
+		}
 	}
 }
 
@@ -1463,6 +1489,9 @@ func (p *Pool) ReadTimeNanos() int64 {
 func (p *Pool) AddWriteTimeNanos(n int64) {
 	if n > 0 {
 		p.sharedWriteTimeNanos.Add(n)
+		if p.usage != nil {
+			p.usage.WriteTime.Add(n)
+		}
 	}
 }
 
@@ -1514,6 +1543,9 @@ func (p *Pool) ExtendCount() int64 {
 func (p *Pool) AddExtendTimeNanos(n int64) {
 	if n > 0 {
 		p.sharedExtendTimeNanos.Add(n)
+		if p.usage != nil {
+			p.usage.WriteTime.Add(n)
+		}
 	}
 }
 
@@ -2065,6 +2097,7 @@ func (p *Pool) claimVictim() (victimIdx int, wasDirty bool, oldTag BufferTag, cl
 			if !wasValid {
 				tag = BufferTag{}
 			}
+			p.numAllocs.Add(1)
 			p.traceSlotEvent(int32(i), evClaimVictim, tag, old, newSt)
 			return i, wasValid && dirty, tag, newGen, nil
 		}
@@ -2133,7 +2166,7 @@ func (p *Pool) evictVictim(victimIdx int, wasDirty bool, oldTag BufferTag, claim
 	recordIOTrace(oldTag, "preFlush", s.page)
 	flushErr := p.flushSlot(oldTag, s.page)
 	if p.OnFlushDone != nil {
-		p.OnFlushDone()
+		p.OnFlushDone(p)
 	}
 	s.contentMu.Unlock()
 	p.pinMu.Lock()
@@ -2168,8 +2201,8 @@ func (p *Pool) evictVictim(victimIdx int, wasDirty bool, oldTag BufferTag, claim
 		}
 		return flushErr
 	}
-	p.sharedWrittenCount.Add(1)
-	p.accountBackendWrite(oldTag.Rel)
+	p.countWritten()
+	p.accountBackendWrite(oldTag)
 	return nil
 }
 
@@ -2313,7 +2346,7 @@ func (p *Pool) pinNewXID(rel RelFileNode, createXID TransactionID) (*Slot, Block
 	}
 	blk, err := p.mgr.Extend(rel, s.page)
 	if p.OnExtendDone != nil {
-		p.OnExtendDone()
+		p.OnExtendDone(p)
 	}
 	s.contentMu.Unlock()
 	if err != nil {
@@ -2454,7 +2487,7 @@ func (p *Pool) Pin(tag BufferTag) (*Slot, error) {
 				}
 				newSt := (old &^ (slotPinMask | slotUsageMask)) | (pinCount + 1) | (usage << slotUsageShift)
 				if s.state.CompareAndSwap(old, newSt) {
-					p.sharedHitCount.Add(1)
+					p.countHit()
 					return s, nil
 				}
 				// CAS failed (concurrent pin/unpin); retry fast path.
@@ -2502,7 +2535,7 @@ func (p *Pool) pinSlow(tag BufferTag) (*Slot, error) {
 			if stateValid(old) && stateGen(old) == gen {
 				// Valid: try to pin.
 				if s2 := p.tryPinSlot(slotIdx, gen); s2 != nil {
-					p.sharedHitCount.Add(1)
+					p.countHit()
 					return s2, nil
 				}
 				// tryPinSlot failed (race): retry
@@ -2572,7 +2605,7 @@ func (p *Pool) pinLoad(tag BufferTag) (*Slot, error) {
 		p.OnBlockReload(tag, s.page)
 	}
 	if p.OnPinDone != nil {
-		p.OnPinDone()
+		p.OnPinDone(p)
 	}
 	s.contentMu.Unlock()
 	p.pinMu.Lock()
@@ -2599,7 +2632,7 @@ func (p *Pool) pinLoad(tag BufferTag) (*Slot, error) {
 	for i := int32(0); i < n; i++ {
 		runtimeshim.SemaRelease(&p.slotSema[victimIdx])
 	}
-	p.sharedReadCount.Add(1)
+	p.countRead()
 	return s, nil
 }
 
@@ -2813,7 +2846,7 @@ func (p *Pool) setDirty(s *Slot, ev slotEventKind) {
 		}
 		newSt := old | slotDirtyBit
 		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
+			p.countDirtied()
 			p.traceSlotEvent(s.idx, ev, s.tag, old, newSt)
 			return
 		}
@@ -3203,6 +3236,12 @@ func (p *Pool) FlushAllPaced(pacer func(progress float64) error) error {
 
 // flushBatch flushes a batch of dirty slots.
 func (p *Pool) flushBatch(slots []*Slot, tags []BufferTag) error {
+	var written []BufferTag
+	defer func() { // after the unlocking below
+		for _, tag := range written {
+			p.accountCheckpointerWrite(tag)
+		}
+	}()
 	for _, s := range slots {
 		s.contentMu.RLock()
 	}
@@ -3311,7 +3350,7 @@ func (p *Pool) flushBatch(slots []*Slot, tags []BufferTag) error {
 				}
 			}
 			p.sharedCheckpointWrittenCount.Add(1)
-			p.accountCheckpointerWrite(tags[i].Rel)
+			written = append(written, tags[i])
 		}
 	}
 	return nil
@@ -3376,8 +3415,8 @@ func (p *Pool) ResetVictimStats() {
 	p.totalVictimCount.Reset()
 }
 
-// WriteDirtyPages proactively flushes up to maxPages dirty slots.
-// Called only by the bgwriter goroutine.
+// WriteDirtyPages writes up to maxPages dirty slots, however recently they were
+// used. The bgwriter uses bgBufferSync; this is for the tests.
 func (p *Pool) WriteDirtyPages(maxPages int) int {
 	if maxPages <= 0 {
 		return 0
@@ -3417,41 +3456,46 @@ func (p *Pool) WriteDirtyPages(maxPages int) int {
 
 	written := 0
 	for _, v := range victims {
-		s := &p.slots[v.idx]
-		s.contentMu.RLock()
-
-		// Re-check under RLock that the slot is still dirty with same tag.
-		st := s.state.Load()
-		stillValid := stateValid(st) && s.tag == v.tag && stateDirty(st) && statePin(st) == 0
-
-		if stillValid {
-			if p.OnBgwriterWriteWait != nil {
-				p.OnBgwriterWriteWait()
-			}
-			err := p.flushSlot(v.tag, s.page)
-			if p.OnBgwriterWriteDone != nil {
-				p.OnBgwriterWriteDone()
-			}
-			if err == nil {
-				if s.tag == v.tag {
-					for {
-						old := s.state.Load()
-						if old&slotDirtyBit == 0 {
-							break
-						}
-						if s.state.CompareAndSwap(old, old&^slotDirtyBit) {
-							break
-						}
-					}
-					written++
-					p.sharedBgwriterWrittenCount.Add(1)
-					p.accountBgwriterWrite(v.tag.Rel)
-				}
-			}
+		if p.writeDirtySlot(v.idx, v.tag) {
+			written++
 		}
-		s.contentMu.RUnlock()
 	}
 	return written
+}
+
+// writeDirtySlot writes slot idx if it still holds tag, is dirty and is not
+// pinned. It reports whether it wrote the page.
+func (p *Pool) writeDirtySlot(idx int, tag BufferTag) (written bool) {
+	defer func() {
+		if written { // after the unlocking below
+			p.accountBgwriterWrite(tag)
+		}
+	}()
+	s := &p.slots[idx]
+	s.contentMu.RLock()
+	defer s.contentMu.RUnlock()
+	st := s.state.Load()
+	if !stateValid(st) || s.tag != tag || !stateDirty(st) || statePin(st) != 0 {
+		return false
+	}
+	if p.OnBgwriterWriteWait != nil {
+		p.OnBgwriterWriteWait()
+	}
+	err := p.flushSlot(tag, s.page)
+	if p.OnBgwriterWriteDone != nil {
+		p.OnBgwriterWriteDone()
+	}
+	if err != nil || s.tag != tag {
+		return false
+	}
+	for {
+		old := s.state.Load()
+		if old&slotDirtyBit == 0 || s.state.CompareAndSwap(old, old&^slotDirtyBit) {
+			break
+		}
+	}
+	p.sharedBgwriterWrittenCount.Add(1)
+	return true
 }
 
 // SetLogSmgrTruncateTo installs the truncate-to-N WAL emitter hook (test

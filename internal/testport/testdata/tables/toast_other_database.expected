@@ -1,0 +1,61 @@
+-- TOAST relations in a database other than postgres.
+\set QUIET 1
+create database toast_other;
+\c toast_other
+\set QUIET 0
+create function noise(seed int, n int) returns text language sql immutable as
+  $$ select string_agg(md5(seed::text || '/' || i::text), '' order by i) from generate_series(1, n) i $$;
+CREATE FUNCTION
+create table t (id int primary key, v text);
+CREATE TABLE
+insert into t select i, noise(i, 200) from generate_series(1, 20) i;
+INSERT 0 20
+select 't'::regclass::oid as t, 'pg_toast.pg_toast_' || 't'::regclass::oid as toast \gset
+select count(*), count(distinct chunk_id), min(chunk_seq), max(chunk_seq) from :toast;
+ count | count | min | max 
+-------+-------+-----+-----
+    80 |    20 |   0 |   3
+(1 row)
+
+update t set v = noise(id + 50, 150) where id <= 10;
+UPDATE 10
+delete from t where id > 15;
+DELETE 5
+vacuum t;
+VACUUM
+select count(*), count(distinct chunk_id) from :toast;
+ count | count 
+-------+-------
+    50 |    15
+(1 row)
+
+reindex table :toast;
+REINDEX
+reindex table concurrently :toast;
+REINDEX
+select format('reindex index concurrently %s_index', :'toast') as cmd \gset
+:cmd;
+REINDEX
+vacuum (full) t;
+VACUUM
+cluster t using t_pkey;
+CLUSTER
+truncate t;
+TRUNCATE TABLE
+insert into t select i, noise(i, 200) from generate_series(1, 3) i;
+INSERT 0 3
+select 'pg_toast.pg_toast_' || 't'::regclass::oid as toast \gset
+select count(*), sum(length(v)), md5(string_agg(v, '' order by id)) from t;
+ count |  sum  |               md5                
+-------+-------+----------------------------------
+     3 | 19200 | 7cf0e1777b050c9206935fb404cdbf22
+(1 row)
+
+drop table t;
+DROP TABLE
+select count(*) from pg_class where relname = 'pg_toast_' || :t;
+ count 
+-------
+     0
+(1 row)
+

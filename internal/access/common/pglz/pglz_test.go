@@ -25,6 +25,13 @@ func TestRoundTrip(t *testing.T) {
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
 			comp := Compress(in)
+			switch name {
+			case "empty", "single", "short-literal", "no-match": // no gain
+				if comp != nil {
+					t.Fatalf("compressed to %d bytes", len(comp))
+				}
+				return
+			}
 			got, err := Decompress(comp, len(in))
 			if err != nil {
 				t.Fatalf("Decompress: %v", err)
@@ -93,12 +100,12 @@ func TestDecompressPGSpecTokens(t *testing.T) {
 // TestDecompressHighOffset checks the 12-bit offset reconstruction across the
 // high-nibble/low-byte split (off = ((b0&0xf0)<<4) | b1).
 func TestDecompressHighOffset(t *testing.T) {
-	// 260 distinct-ish bytes then a match referencing offset 260.
+	// 260 distinct-ish bytes, then matches with the offset 260.
 	in := make([]byte, 0, 260)
 	for i := 0; i < 260; i++ {
 		in = append(in, byte(i))
 	}
-	full := append(append([]byte{}, in...), in[:5]...) // repeat first 5 bytes
+	full := bytes.Repeat(in, 3)
 	comp := Compress(full)
 	got, err := Decompress(comp, len(full))
 	if err != nil {

@@ -216,6 +216,14 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 			walkExprTree(n.Offset, visit)
 		}
 	case *SeqScan:
+		if ts := n.TableSample; ts != nil {
+			for _, e := range ts.Args {
+				walkExprTree(e, visit)
+			}
+			if ts.Repeatable != nil {
+				walkExprTree(ts.Repeatable, visit)
+			}
+		}
 	case *ForeignScan:
 		for _, e := range n.FdwExprs {
 			walkExprTree(e, visit)
@@ -234,7 +242,7 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		for _, k := range n.Keys {
 			walkExprTree(k, visit)
 		}
-		for _, k := range n.SAOPKeys {
+		for _, k := range SAOPProbeExprs(n.SAOPKeys, n.SAOPTail) {
 			walkExprTree(k, visit)
 		}
 		if n.LowKey != nil {
@@ -264,7 +272,7 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		for _, k := range n.Keys {
 			walkExprTree(k, visit)
 		}
-		for _, k := range n.SAOPKeys {
+		for _, k := range SAOPProbeExprs(n.SAOPKeys, n.SAOPTail) {
 			walkExprTree(k, visit)
 		}
 		if n.LowKey != nil {
@@ -694,6 +702,9 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 	case *SeqScan:
 		c := *n
 		c.schema = remapSchema(n.schema)
+		if c.TableSample, err = n.TableSample.rewrite(remapExpr); err != nil {
+			return nil, err
+		}
 		return &c, nil
 	case *ForeignScan:
 		c := *n

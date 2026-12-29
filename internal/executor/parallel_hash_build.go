@@ -25,6 +25,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -61,6 +62,10 @@ type sharedHashBuild struct {
 	// gone; reclaimed at statement end (Cut 3 owns the explicit teardown).
 	buildBytes *mmgr.Context
 
+	// nullBuild are the rows with a NULL key that an outer join returns all the same
+	// (joinOp.fillNullBuild). Only one participant runs such a join.
+	nullBuild []Row
+
 	preserveBuildSide bool
 	antiBuildRows     int
 	antiBuildHasNull  bool
@@ -96,6 +101,7 @@ func (o *joinOp) captureSharedBuild(probeIsLeft bool) (*sharedHashBuild, error) 
 		intHash:           o.lazyIntHash,
 		hashIsInt:         o.lazyHashIsInt,
 		probeIsLeft:       probeIsLeft,
+		nullBuild:         o.fillNullBuild,
 		preserveBuildSide: o.preserveBuildSide,
 		antiBuildRows:     o.antiBuildRows,
 		antiBuildHasNull:  o.antiBuildHasNull,
@@ -130,14 +136,14 @@ func (sb *sharedHashBuild) release(ctx *Context) {
 // releaseSharedHashBuilds retracts a Gather's publication from ctx and
 // unlinks the batch files it carried. Called from Gather / GatherMerge Close
 // AFTER the fan-out has joined — no participant may still be reading.
-func releaseSharedHashBuilds(ctx *Context) {
+func releaseSharedHashBuilds(ctx *Context, own map[*optimizer.Join]*sharedHashBuild) {
 	if ctx == nil {
 		return
 	}
-	for _, sb := range ctx.SharedHashBuilds {
+	for _, sb := range own {
 		sb.release(ctx)
 	}
-	ctx.SharedHashBuilds = nil
+	ctx.SharedHashBuilds = withoutShared(ctx.SharedHashBuilds, own)
 }
 
 // applySharedBuild adopts a published table instead of building one.
@@ -157,6 +163,7 @@ func (o *joinOp) applySharedBuild(ctx *Context, sb *sharedHashBuild) {
 	o.lazyHashCTID = sb.hashCTID
 	o.lazyIntHash = sb.intHash
 	o.lazyHashIsInt = sb.hashIsInt
+	o.fillNullBuild, o.fillNullIdx = slices.Clip(sb.nullBuild), 0
 	o.preserveBuildSide = sb.preserveBuildSide
 	o.antiBuildRows = sb.antiBuildRows
 	o.antiBuildHasNull = sb.antiBuildHasNull
@@ -232,6 +239,11 @@ func prebuildSharedHashJoins(ctx *Context, plan optimizer.Node, buildChild func(
 	tree, err := buildChild(scope)
 	if err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		// A cooperative build files its counts here, too.
+		defer func(s *instrumenter) { ctx.explainScope = s }(ctx.explainScope)
+		ctx.explainScope = scope
 	}
 	var joins []*joinOp
 	collectShareableJoins(tree, &joins)
@@ -464,6 +476,7 @@ func coopDrivingScan(node optimizer.Node) *optimizer.SeqScan {
 //  3. The build child exposes a partitionable driving scan: a SeqScan under
 //     Filter/Project, and (slice 2) under a hash join's probe side.
 //  4. The relation has enough blocks (≥ MinParallelTableScanBlocks).
+//  5. What the producers evaluate is parallel-safe.
 //
 // The function never mutates join state.
 func (o *joinOp) parallelBuildEligible(ctx *Context, buildLeft bool) bool {
@@ -549,11 +562,13 @@ func (o *joinOp) parallelBuildEligible(ctx *Context, buildLeft bool) bool {
 
 	// Rule 4: enough blocks.
 	nBlocks, err := ctx.Pool.NBlocks(ctx.Catalog.RelFileNode(scan.Table))
-	if err != nil || int64(nBlocks) < ctx.MinParallelTableScanBlocks {
+	if err != nil || int64(nBlocks) < ctx.limits().MinParallelTableScanBlocks {
 		return false
 	}
 
-	return true
+	// Rule 5: the producers are workers. A foreign scan in a sublink, nextval() or
+	// a function that is not PARALLEL SAFE is for the leader only.
+	return optimizer.PlanExprsParallelSafe(buildPlan, ctx.Catalog)
 }
 
 // coopSpillingBuilds counts cooperative parallel hash builds that ACTUALLY
@@ -623,7 +638,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	// Determine worker count. At least 2 producers, capped by
 	// MaxParallelWorkers. One goroutine is the consumer (the leader); the
 	// rest are producers.
-	maxProducers := ctx.MaxParallelWorkers
+	maxProducers := ctx.limits().MaxParallelWorkers
 	if maxProducers < 2 {
 		maxProducers = 2
 	}
@@ -657,9 +672,6 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	if nestedScope != nil {
 		// The nested builds ran once, in the leader (M0122-0021 slice 4).
 		foldCoopBuildStats(ctx.explainScope, []nodeStatsTable{nestedScope.table})
-		for node, st := range nestedScope.table {
-			scopeStats(node, ctx.explainScope).addUsage(st)
-		}
 	}
 	defer func() {
 		for _, sb := range nested {
@@ -827,7 +839,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	source := &channelSource{ch: ch, schema: buildSchema, free: free}
 
 	// Run the SAME build loop as the serial path, but from the channel.
-	buildStart := startHashBuild()
+	buildStart := startHashBuild(ctx)
 	var loopErr error
 	var probeIsLeft bool
 	if buildLeft {
@@ -877,9 +889,9 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	foldCoopBuildStats(mainScope, siteTables)
 	if mainScope != nil {
 		produced.stopUsage(ctx.Pool, nil)
-		// The consumer wrote the temporary blocks, for the Hash node.
-		produced.tempRead, produced.tempWritten = 0, 0
-		addCoopBuildUsage(mainScope, buildPlan, produced)
+		// The producers have counted their blocks themselves.
+		produced = nodeStats{walRecords: produced.walRecords, walBytes: produced.walBytes}
+		addCoopBuildUsage(ctx, mainScope, buildPlan, produced)
 	}
 
 	if loopErr != nil {
@@ -897,23 +909,24 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	return probeIsLeft, nil
 }
 
-// addCoopBuildUsage gives the blocks that all producers of a cooperative build used to
-// the nodes from the scan up, whose own counts overlap: the counters are the pool's.
-// A join on the way has those of its hashed side, too. It returns the sum.
-func addCoopBuildUsage(scope *instrumenter, node optimizer.Node, produced nodeStats) nodeStats {
+// addCoopBuildUsage gives the WAL that all producers of a cooperative build wrote to
+// the nodes from the scan up, whose own counts overlap: the counters are the server's.
+// A join on the way has the use of its hashed side, too. It returns the sum.
+func addCoopBuildUsage(ctx *Context, scope *instrumenter, node optimizer.Node, produced nodeStats) nodeStats {
 	switch n := node.(type) {
 	case *optimizer.Filter:
-		produced = addCoopBuildUsage(scope, n.Child, produced)
+		produced = addCoopBuildUsage(ctx, scope, n.Child, produced)
 	case *optimizer.Project:
-		produced = addCoopBuildUsage(scope, n.Child, produced)
+		produced = addCoopBuildUsage(ctx, scope, n.Child, produced)
 	case *optimizer.Join:
 		probe, build := n.Left, n.Right
 		if !probeSideIsLeft(n) {
 			probe, build = build, probe
 		}
-		produced = addCoopBuildUsage(scope, probe, produced)
+		produced = addCoopBuildUsage(ctx, scope, probe, produced)
 		if s := hashInputStats(build, scope.table); s != nil {
 			produced.addUsage(s)
+			produced.tempWritten += ctx.hashJoinStat(n).BuildTempWritten
 		}
 	}
 	if s := scope.table[node]; s != nil {
@@ -994,6 +1007,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 		exactPages, lossyPages, recheck                   int64
 		startup, total                                    int64
 		looped                                            bool
+		used                                              nodeStats
 	}
 	sum := make(map[optimizer.Node]*agg)
 	for _, tab := range sites {
@@ -1015,6 +1029,8 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 			a.exactPages += st.exactPages
 			a.lossyPages += st.lossyPages
 			a.recheck += st.recheckRejected
+			used := st.blocks()
+			a.used.addUsage(&used)
 			if st.loops > 0 {
 				if !a.looped || st.startupNs < a.startup {
 					a.startup = st.startupNs
@@ -1037,6 +1053,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 		s.exactPages += a.exactPages
 		s.lossyPages += a.lossyPages
 		s.recheckRejected += a.recheck
+		s.addUsage(&a.used)
 		if a.looped {
 			s.loops++
 			s.startupNs += a.startup

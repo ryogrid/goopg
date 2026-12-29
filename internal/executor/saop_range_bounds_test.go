@@ -160,7 +160,7 @@ func TestSAOPBehindEqualityPrefix(t *testing.T) {
 // TestIndexOnlySAOP pins M0148-0001c3a4 (h) against PG 18.3: a leading
 // ScalarArrayOp (optionally bounded on the second column) drives an Index
 // Only Scan — IndexOnlyScan.SAOPKeys over the same sorted, de-duplicated
-// element windows as the plain scan (saopWindows) — forward and backward
+// element windows as the plain scan (saopScan) — forward and backward
 // (the IOS reverses its materialised rows). Rows match a `+ 0` twin.
 func TestIndexOnlySAOP(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
@@ -175,20 +175,25 @@ func TestIndexOnlySAOP(t *testing.T) {
 	for _, c := range []struct {
 		q, twin string
 		want    []string
+		// noBitmap: relallvisible stays 0 in the fixture, and the heap fetches charged
+		// for it make a bitmap scan the cheaper one; on a server it is not.
+		noBitmap bool
 	}{
 		{"SELECT thousand, tenthous FROM th WHERE thousand IN (182, 183) AND tenthous > 7550 ORDER BY 1, 2",
 			"SELECT thousand, tenthous FROM th WHERE thousand + 0 IN (182, 183) AND tenthous + 0 > 7550 ORDER BY 1, 2",
-			[]string{"Index Only Scan using th_tt on th", "  Index Cond: ((thousand = ANY ('{182,183}'::integer[])) AND (tenthous > 7550))"}},
+			[]string{"Index Only Scan using th_tt on th", "  Index Cond: ((thousand = ANY ('{182,183}'::integer[])) AND (tenthous > 7550))"}, true},
 		{"SELECT unique1 FROM th WHERE unique1 IN (7, 1, 42, 7) ORDER BY unique1",
 			"SELECT unique1 FROM th WHERE unique1 + 0 IN (7, 1, 42) ORDER BY unique1",
-			[]string{"Index Only Scan using th_u on th", "  Index Cond: (unique1 = ANY ('{7,1,42,7}'::integer[]))"}},
+			[]string{"Index Only Scan using th_u on th", "  Index Cond: (unique1 = ANY ('{7,1,42,7}'::integer[]))"}, false},
 		{"SELECT unique1 FROM th WHERE unique1 IN (7, 1, 42) ORDER BY unique1 DESC",
 			"SELECT unique1 FROM th WHERE unique1 + 0 IN (7, 1, 42) ORDER BY unique1 DESC",
-			[]string{"Index Only Scan Backward using th_u on th", "  Index Cond: (unique1 = ANY ('{7,1,42}'::integer[]))"}},
+			[]string{"Index Only Scan Backward using th_u on th", "  Index Cond: (unique1 = ANY ('{7,1,42}'::integer[]))"}, false},
 		{"SELECT thousand, tenthous FROM th WHERE thousand IN (5, 3) ORDER BY thousand DESC, tenthous DESC LIMIT 3",
 			"SELECT thousand, tenthous FROM th WHERE thousand + 0 IN (5, 3) ORDER BY thousand DESC, tenthous DESC LIMIT 3",
-			[]string{"Limit", "  ->  Index Only Scan Backward using th_tt on th", "        Index Cond: (thousand = ANY ('{5,3}'::integer[]))"}},
+			[]string{"Limit", "  ->  Index Only Scan Backward using th_tt on th", "        Index Cond: (thousand = ANY ('{5,3}'::integer[]))"}, false},
 	} {
+		ps := ps
+		ps.EnableBitmapScan = !c.noBitmap
 		got := renderRows(runSQLWith(t, ctx, "EXPLAIN (COSTS OFF) "+c.q, ps))
 		if strings.Join(got, "\n") != strings.Join(c.want, "\n") {
 			t.Errorf("%s:\ngot:\n%s\nwant (PG 18.3):\n%s", c.q, strings.Join(got, "\n"), strings.Join(c.want, "\n"))
@@ -209,7 +214,7 @@ func TestIndexOnlySAOP(t *testing.T) {
 // (match_orclause_to_indexcol / group_similar_or_args), as is an explicit
 // `col >= ANY (array[…])`, and nbtree runs it as the one range of the extreme
 // element (_bt_find_extreme_element) — on every probe (bitmap, plain, index
-// only) through saopWindows. Counts match a `+ 0` twin on ASC and DESC
+// only) through saopScan. Counts match a `+ 0` twin on ASC and DESC
 // indexes, with NULL elements ignored.
 func TestInequalitySAOP(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)

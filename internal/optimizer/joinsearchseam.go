@@ -252,7 +252,7 @@ func searchAboveFrom(node Node, pred Expr, ctx *resolveContext, cat catalog.Cata
 	above := *pu
 	above.base, above.outerQuals, above.refused = 1, nil, nil
 	ctx.bindings = []rangeBinding{{table: &catalog.Table{Name: "", Columns: cols}}}
-	ctx.joinlist, _ = foldPulledBodyLeaves(joinlist{leafItem(0)}, 1, pu.bodies, defaultCollapseLimits().joinCollapseLimit)
+	ctx.joinlist, _ = foldPulledBodyLeaves(joinlist{leafItem(0)}, 1, pu.bodies, collapseLimitsOf(ctx.settings).joinCollapseLimit)
 	ctx.joinInfoList, ctx.jtPullup, ctx.opaqueFrom = nil, &above, true
 	searched, residual, used := tryPGShapedJoinSearch(from, combineAnd(pulled), ctx, cat)
 	if !used {
@@ -763,6 +763,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// radius was 2 keep-assertions adjudicated against PG. Join-order may
 	// still not fall — the DP must also CHOOSE PG's order (costing half,
 	// K26 §9.2) — but the candidate half is now open.
+	written := slices.Clone(conjuncts)
 	if synth := inferTransitiveEqualities(conjuncts); len(synth) > 0 {
 		conjuncts = append(conjuncts, synth...)
 	}
@@ -833,9 +834,13 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// sits on a nullable side (a WHERE conjunct reaching one was held
 		// above, and the ON conjuncts are not in the list yet).
 		derived, redundant := deriveOuterLinkConstants(outerLinks, conjuncts, spans, outerRefs)
+		noteImplied(scans, slices.Collect(maps.Keys(redundant)))
 		derived = append(derived, belowFull...)
 		for _, lk := range outerLinks {
 			for _, c := range splitAnd(lk.pred) {
+				if redundant[c] {
+					written = append(written, c)
+				}
 				if redundant[c] || doneByFull[c] {
 					continue
 				}
@@ -982,6 +987,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		}
 		delayedQuals = append(delayedQuals, newDelayedQual(delayedCondition{c, scope}, outerLinks, ctx.joinInfoList, spans))
 	}
+	written = append(written, semiQuals...)
 	conjuncts, ecInner, semiQuals = semiConstantClasses(conjuncts, ecInner, semiQuals, spans, ctx.joinInfoList, outerNullable, scans, outerRefs)
 	reduced := reducedPulledEqualities(ecInner, semiQuals, spans, leafRangeRelSet(nReal, len(scans)), ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, reduced...)
@@ -994,12 +1000,14 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			links = append(links, lk)
 		}
 		derived, redundant := deriveOuterLinkConstants(links, conjuncts, spans, outerRefs)
+		noteImplied(scans, slices.Collect(maps.Keys(redundant)))
 		derived = slices.DeleteFunc(derived, func(d Expr) bool { // pushValuesIntoSublinks
 			return slices.ContainsFunc(conjuncts, func(c Expr) bool { return exprEqual(c, d) })
 		})
 		conjuncts = append(slices.DeleteFunc(conjuncts, func(c Expr) bool { return redundant[c] }), derived...)
 	}
 	conjuncts = places.inOrder(conjuncts)
+	constJoins := constJoinsOf(written, slices.Concat(conjuncts, delayedClauses(delayedQuals)))
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
 	// The join with a lateral leaf pushes its outer row below these conditions.
 	raised := func(from map[int]int) bool {
@@ -1411,8 +1419,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
-		neededCols:      withConditionColumns(ctx.neededCols, conjuncts),
+		neededCols:      withConditionColumns(ctx.neededCols, slices.Concat(conjuncts, delayedClauses(delayedQuals), chainOnQualPreds(onQuals)), leaves, spans),
 		neededColsKnown: ctx.neededColsKnown,
+		neededWithout:   ctx.neededWithout,
 		// Take2 P4-01 Slice 3: the above-tree set, plus the pinned-spine
 		// gates and the correlated-statement gate. A non-empty outer spine
 		// reads the prefix output from above (its ON quals); a pinned
@@ -1493,6 +1502,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		ecWant = foreignOrientation(searched, ecWant)
 	}
 	applyECOrientation(searched, ecWant)
+	noteConstJoins(searched, constJoins)
 	for _, c := range conjuncts {
 		orientECExpr(c, ecWant)
 	}
@@ -1500,7 +1510,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// (searchedBoundaryRebuild) is lowered after this point, with clause
 	// copies the line above never saw.
 	if rel := searchedRelOf(searched); rel != nil {
-		rel.ecWant = ecWant
+		rel.ecWant, rel.constJoins = ecWant, constJoins
 	}
 	return searched, residual, true
 }
@@ -3315,22 +3325,48 @@ func linkScopeHasColumns(lk outerChainLink, spans []leafSpan) bool {
 // needed, the names that the statement reads. Those are the same except for the
 // value that the body of an IN gives, which has no name in the statement:
 // `IN (SELECT min(x) ...)`. A join above the one with the sublink may read it, in
-// a condition that comes from an equivalence class.
-func withConditionColumns(needed map[string]bool, conjuncts []Expr) map[string]bool {
+// a condition that comes from an equivalence class. A condition that was pulled up
+// from the body of a sublink can read other columns, too, than its text names: those
+// below a view or its whole row.
+func withConditionColumns(needed map[string]bool, conjuncts []Expr, leaves []Node, spans []leafSpan) map[string]bool {
 	if needed == nil {
 		return nil
 	}
 	copied := false
+	add := func(key string) {
+		if needed[key] {
+			return
+		}
+		if !copied {
+			needed, copied = maps.Clone(needed), true
+		}
+		needed[key] = true
+	}
+	visit := func(e Expr) bool {
+		c, ok := e.(*ColumnRef)
+		if !ok || c.Name == "" {
+			return true
+		}
+		add(c.Name)
+		if !needed[neededMarkersKey] || needed[neededUnqualKey(c.Name)] {
+			return true
+		}
+		for i, sp := range spans {
+			if i >= len(leaves) || c.Index < sp.lo || c.Index >= sp.hi {
+				continue
+			}
+			if scan, _, found := scanLeafFor(leaves[i]); found && scan != nil {
+				qual := scan.alias
+				if qual == "" && scan.table != nil {
+					qual = scan.table.Name
+				}
+				add(neededQualKey(qual, c.Name))
+			}
+		}
+		return true
+	}
 	for _, c := range conjuncts {
-		visitColumnRefsByName(c, func(name string) {
-			if needed[name] {
-				return
-			}
-			if !copied {
-				needed, copied = maps.Clone(needed), true
-			}
-			needed[name] = true
-		})
+		walkExprRefs(c, scopeIgnore, exprVisitor{Visit: visit})
 	}
 	return needed
 }

@@ -14,7 +14,7 @@ package testport
 //     currentTID() there would stamp an arbitrary tuple.
 //  2. the slot side-channel — sortOp.ctids carries (block, off, has) in
 //     lockstep with its rows and re-attaches it in Next, precisely so route 1
-//     may fail for `ORDER BY ... FOR UPDATE`; drainAndStamp's ms.hasCTID
+//     may fail for `ORDER BY ... FOR UPDATE`; nextLocked's ms.hasCTID
 //     fallback consumes it.
 //
 // Route 2 only fires if the slot ENTERING the sort already has hasCTID. A

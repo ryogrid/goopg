@@ -3,7 +3,22 @@ package catalog
 import (
 	"slices"
 	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
+
+// NamedTypeOID is the OID of a built-in type, or of a user's type of one database;
+// 0 if there is none of the name.
+func (c *InMemory) NamedTypeOID(t Type, dbOid uint32) uint32 {
+	name := t.Name
+	if t.IsArray && !strings.HasSuffix(name, "[]") {
+		name += "[]"
+	}
+	if oid, ok := BuiltinTypeOID(name); ok {
+		return oid
+	}
+	return c.UserTypeOID(name, dbOid)
+}
 
 // UserTypeOID finds a user-defined type of one database by name, or the array
 // type over it for `name[]`; 0 when there is none.
@@ -19,7 +34,7 @@ func (c *InMemory) UserTypeOID(name string, dbOid uint32) uint32 {
 	if d, ok := c.LookupDomain(elem, db); ok && d != nil {
 		return pick(d.OID, d.ArrayOID)
 	}
-	if i := strings.LastIndexByte(elem, '.'); i >= 0 {
+	if i := strings.LastIndexByte(elem, '.'); i >= 0 && !sqlkeywords.IsBuiltinTypeName(elem[i+1:]) {
 		elem = elem[i+1:]
 	}
 	if e, ok := c.LookupEnum(elem, db); ok && e != nil {
@@ -57,7 +72,6 @@ func (c *InMemory) dropDatabaseTypesLocked(db uint32) {
 		if t.DBOid == db {
 			delete(c.compositeTypes, k)
 			delete(c.compositeTypeNames, k)
-			delete(c.compositeTypeFields, k)
 		}
 	}
 }

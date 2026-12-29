@@ -248,10 +248,15 @@ func (m *layoutMaker) wrapped(sql string) string {
 	case kind < 9:
 		return prepared(query) + mark
 	}
-	return "declare qc cursor with hold for " + query + "; fetch 3 from qc; fetch all from qc; close qc" + mark
+	// The first FETCH is in the block: statement_timeout does not end a query that runs
+	// at the commit.
+	return "begin; declare qc cursor with hold for " + query + "; fetch 3 from qc; commit; fetch all from qc; close qc" + mark
 }
 
 func prepared(sql string) string {
+	if strings.Contains(sql, "insert") { // the ids have to stay unique
+		return "deallocate all; prepare qp as " + sql + "; execute qp"
+	}
 	return "deallocate all; prepare qp as " + sql + "; execute qp; execute qp"
 }
 
@@ -533,9 +538,21 @@ func (m *layoutMaker) change(q *queryMaker, t *layoutTable, alone bool) (string,
 	value := t.cols[2].name
 	returning := func(source *sqlRel) (string, []sqlColumn) {
 		if alone {
-			switch m.n(5) {
+			switch m.n(7) {
 			case 0:
 				return "", nil
+			case 5, 6: // the old and the new row, which may not exist
+				row := m.pick("old", "new")
+				list := []string{"old", "new", "(select " + row + ")", "(select " + row + "." + value + " + 1)", "coalesce((select " + row + ".k), -1)", row + ".tableoid is null", "(select " + row + ".tableoid is null)",
+					row + "." + value + " is null", "(select (select " + row + ".id))", "(new." + value + " > old." + value + ")"}
+				if others := m.readable(q); len(others) > 0 {
+					list = append(list, "(select count(*) from "+others[m.n(len(others))].alias+" z where z.id < "+row+".id)")
+				}
+				some := make([]string, 1+m.n(4))
+				for i := range some {
+					some[i] = list[m.n(len(list))]
+				}
+				return " returning " + strings.Join(some, ", "), nil
 			case 1:
 				return " returning " + q.expr(sqlInt, s, 1) + ", " + name + ".*", nil
 			case 2:
@@ -560,6 +577,10 @@ func (m *layoutMaker) change(q *queryMaker, t *layoutTable, alone bool) (string,
 		return " where " + strings.Join(conds, " and ")
 	}
 	set := func(on *sqlScope) string {
+		if m.n(5) == 4 {
+			both := "(" + q.expr(sqlInt, on, 1) + ")::int, (" + q.expr(sqlInt, on, 1) + ")::int"
+			return " set (" + value + ", k) = " + m.pick("("+both+")", "row("+both+")", "(select "+both+")")
+		}
 		set := []string{value + " = " + q.expr(sqlInt, on, 2)}
 		if m.n(3) == 2 {
 			set = append(set, "k = "+m.pick("("+name+".k + 1) % 5", "null", strconv.Itoa(m.n(m.span)), "("+q.expr(sqlInt, on, 1)+")::int"))
@@ -583,8 +604,8 @@ func (m *layoutMaker) change(q *queryMaker, t *layoutTable, alone bool) (string,
 			name + "." + m.pick("k", "id") + " = " + rel.alias + ".k", rel
 	}
 	kind := m.n(20)
-	if kind >= 17 && t.foreign {
-		kind = m.n(17) // no MERGE
+	if kind >= 17 && t.foreign && m.n(4) > 0 {
+		kind = m.n(17) // MERGE is mostly refused
 	}
 	switch {
 	case kind < 5:
@@ -684,7 +705,9 @@ func (m *layoutMaker) change(q *queryMaker, t *layoutTable, alone bool) (string,
 	source := &sqlScope{rels: s.rels[1:]}
 	if m.n(2) == 1 {
 		m.nextID += 10000
-		when("not matched and "+q.pred(source, 1), fmt.Sprintf("insert (id, k, %s) values (%s + %d, (%s)::int, 7)", value, first(q.column(sqlInt, source), "1"), m.nextID, q.expr(sqlInt, source, 1)))
+		// The first column of the source is unique: with an id twice the order of window
+		// functions is not determined.
+		when("not matched and "+q.pred(source, 1), fmt.Sprintf("insert (id, k, %s) values (coalesce(%s.%s, -99) + %d, (%s)::int, 7)", value, rel.alias, rel.cols[0].name, m.nextID, q.expr(sqlInt, source, 1)))
 	}
 	target := &sqlScope{rels: s.rels[:1]}
 	switch m.n(4) {

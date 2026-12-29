@@ -1,0 +1,120 @@
+-- P18-157: ANY and ALL with operators of ranges, jsonb and geometric types
+create table j6(id int, k int, r int4range, j jsonb, p point); insert into j6 values (1, 1, '[1,3)', '{"a":1}', '(1,1)'), (2, 7, 'empty', '[1]', '(5,5)'), (3, null, null, null, null);
+CREATE TABLE
+INSERT 0 3
+select id, k <@ any (array[int4range(1,2), 'empty']), k <@ all (array[int4range(1,2), 'empty']), r @> any (array[1, 9]), r @> all (array[1, 2]), r @> any ('{1,9}'::int[]), int4range(1,3) @> any (array[k]) from j6 order by id;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------+----------
+  1 | t        | f        | t        | t        | t        | t
+  2 | f        | f        | f        | f        | f        | f
+  3 |          |          |          |          |          | 
+(3 rows)
+
+select id, r && any (array[int4range(1,2), 'empty']), r = any (array[int4range(1,3), 'empty']), r <@ any (array[int4range(0,5), null]), r << any (array[int4range(4,5)]), r -|- any (array[int4range(3,5)]) from j6 order by id;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------
+  1 | t        | t        | t        | t        | t
+  2 | f        | t        | t        | f        | f
+  3 |          |          |          |          | 
+(3 rows)
+
+select id, j @> any (array['{"a":1}'::jsonb, '[1]']), j <@ any (array['{"a":1,"b":2}'::jsonb]), j ? any (array['a', 'b']), j = any (array['[1]'::jsonb]) from j6 order by id;
+ id | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------
+  1 | t        | t        | t        | f
+  2 | t        | f        | f        | t
+  3 |          |          |          | 
+(3 rows)
+
+select id, p <@ any (array[box '((0,0),(2,2))']), p <<| any (array[point '(3,3)']) from j6 order by id;
+ id | ?column? | ?column? 
+----+----------+----------
+  1 | t        | t
+  2 | f        | f
+  3 |          | 
+(3 rows)
+
+select id from j6 where array[k] <@ any (select array[1,2]) order by 1; select id from j6 where k <@ any (select r from j6) order by 1; select '10.0.0.1'::inet << any (array['10.0.0.0/8'::inet]), array[1] && any (array[[1]]);
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+
+ERROR:  operator does not exist: integer[] && integer
+LINE 1: ...inet << any (array['10.0.0.0/8'::inet]), array[1] && any (ar...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+explain (costs off) select id from j6 where k <@ any (array[int4range(1,2), 'empty']); explain (costs off) select id from j6 where j @> any (array['{"a":1}'::jsonb]) and not j <@ all (array['[1]'::jsonb]);
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Seq Scan on j6
+   Filter: (k <@ ANY ('{"[1,2)",empty}'::int4range[]))
+(2 rows)
+
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Seq Scan on j6
+   Filter: ((j @> ANY ('{"{\"a\": 1}"}'::jsonb[])) AND (NOT (j <@ ALL ('{[1]}'::jsonb[]))))
+(2 rows)
+
+select id from j6 where j @> any (select j from j6) order by 1; select id from j6 where not k <@ all (array[int4range(1,2)]) order by 1; select 'a' like any (array['a%', 'b']), 'fat cat'::tsvector @@ any (array['fat'::tsquery, 'dog']); select id, r = any (array['[1,3)'::int4range]), r < all (array['[5,6)'::int4range]), r > any (select r from j6) from j6 order by id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  2
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+ id | ?column? | ?column? | ?column? 
+----+----------+----------+----------
+  1 | t        | t        | t
+  2 | f        | t        | 
+  3 |          |          | 
+(3 rows)
+
+create view v6 as select id from j6 where k <@ any (array[int4range(1,2), 'empty']); select pg_get_viewdef('v6'); select * from v6; prepare p6(int4range[]) as select id from j6 where k <@ any ($1); execute p6('{"[1,8)"}'); select '10.0.0.1'::inet << any (array['10.0.0.0/8'::inet]), '10.0.0.0/8'::inet >>= all ('{10.1.1.1,10.2.0.0/16}'), array[1] && any (array['{1}'::int[]]); select k <@ any (1) from j6; select k <@ any ('{1}'::int[]) from j6;
+CREATE VIEW
+                          pg_get_viewdef                          
+------------------------------------------------------------------
+  SELECT id                                                      +
+    FROM j6                                                      +
+   WHERE (k <@ ANY (ARRAY[int4range(1, 2), 'empty'::int4range]));
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+
+PREPARE
+ id 
+----
+  1
+  2
+(2 rows)
+
+ERROR:  operator does not exist: integer[] && integer
+LINE 1: ...inet >>= all ('{10.1.1.1,10.2.0.0/16}'), array[1] && any (ar...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  op ANY/ALL (array) requires array on right side
+LINE 1: select k <@ any (1) from j6;
+                 ^
+ERROR:  operator does not exist: integer <@ integer
+LINE 1: select k <@ any ('{1}'::int[]) from j6;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.

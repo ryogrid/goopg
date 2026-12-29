@@ -50,6 +50,24 @@ func overflowCodeForType(resultType string) uint8 {
 	return ovfNone
 }
 
+// narrowShift makes the count of a shift of an int2 or int4 what the processor takes of
+// it: int2shl and the like shift 32 bits. evalBinary shifts 64 bits.
+func narrowShift(op parser.OpCode, overflow uint8, count *Datum) {
+	if (op == parser.OpBitShiftLeft || op == parser.OpBitShiftRight) && overflow != ovfNone && count.Kind == KindInt {
+		count.Int &= 31
+	}
+}
+
+// truncateShift cuts what a left shift moved out of the type, which is not an error.
+func truncateShift(overflow uint8, result *Datum) {
+	switch overflow {
+	case ovfInt2:
+		result.Int = int64(int16(result.Int))
+	case ovfInt4:
+		result.Int = int64(int32(result.Int))
+	}
+}
+
 // isFloatResultType reports whether a BinaryOp ResultType denotes a
 // floating-point type. Float arithmetic needs evalExprSlot's float64 code
 // path (the fast path's exact integer/decimal arithmetic diverges from
@@ -267,7 +285,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 	case *optimizer.BinaryOp:
 		// The compiled payload has no room for the types of the operands.
 		// concatOperandNodes compiles the usual case.
-		if t.Op == parser.OpConcat && (concatModeOf(t.Left, t.Right) != concatText && concatNeedsTypes(ctx, t) || ctx == nil && concatOfUserType(t)) {
+		if t.Op == parser.OpConcat && (concatModeOf(t) == concatTSVector || concatModeOf(t) != concatText && concatNeedsTypes(ctx, t) || ctx == nil && concatOfUserType(t)) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -275,7 +293,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// Float-typed arithmetic must use evalExprSlot's float64 path; the
 		// fast path's exact arithmetic diverges from PostgreSQL float8 output.
 		// The containment operators of jsonb and ^ are found by their operands' types.
-		if isFloatResultType(t.ResultType) || isJSONBContains(t) || comparesArrayElems(t) || isNumericPower(t) {
+		if isFloatResultType(t.ResultType) || isJSONBContains(t) || comparesArrayElems(t) || isNumericPower(t) || t.Collation != "" {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -384,7 +402,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// static operand types (M0146-0074; the interpreted twin calls
 		// concatModeOf directly).
 		if t.Op == parser.OpConcat {
-			switch concatModeOf(t.Left, t.Right) {
+			switch concatModeOf(t) {
 			case concatText:
 				(*s)[idx].payload[16] |= 8
 			case concatJSONB:
@@ -395,7 +413,12 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 				(*s)[idx].payload[16] |= 64
 			case concatArrayPrepend:
 				(*s)[idx].payload[16] |= 128
+			case concatTSVector:
+				(*s)[idx].payload[16] |= 8 | 16
 			}
+		}
+		if isJSONArrow(t.Op) && jsonbOperand(t) {
+			(*s)[idx].payload[16] |= 16
 		}
 		return idx
 
@@ -416,9 +439,9 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// argument, a projection or a qual no longer flattens the slot into a
 		// Row and re-boxes it for every branch it evaluates (evalCaseExpr's
 		// path through evalExprSlot). A malformed arm keeps the adapter, and so does
-		// one that compares key images.
+		// one that compares key images or with an operator of a user.
 		for _, w := range t.Whens {
-			if w.When == nil || w.Then == nil || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
+			if w.When == nil || w.Then == nil || t.Tests || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
 				idx := int32(len(*s))
 				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 				return idx
@@ -450,7 +473,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if t.Operand == nil || mayBeRecord(ctx, t.Operand) {
+		if t.Operand == nil || mayBeRecord(ctx, t.Operand) || isRowDomain(ctx, t.Operand) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -762,6 +785,7 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 				}
 				return result, nil
 			}
+			narrowShift(op, n.payload[1], &right)
 			result, err := evalBinary(op, left, right, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))), ctx)
 			if err != nil {
 				return Datum{}, err
@@ -902,7 +926,7 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 	// those preconditions are tested here first. A scan qual's numeric
 	// or integer comparison then skips two calls that each copy four
 	// Datums: about 9% of a filtered TPC-DS store_sales scan.
-	if op == parser.OpConcat {
+	if op == parser.OpConcat && n.payload[16]&(32|64|128) == 0 { // an element of an array keeps its padding
 		left, right = concatOperandsAsText(op, left, right, lbp, rbp)
 	}
 	if lbp > 0 || rbp > 0 {
@@ -913,6 +937,8 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 	if op == parser.OpConcat {
 		mode := concatGuess
 		switch {
+		case n.payload[16]&(8|16) == 8|16:
+			mode = concatTSVector
 		case n.payload[16]&8 != 0:
 			mode = concatText
 		case n.payload[16]&16 != 0:
@@ -926,7 +952,11 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 		}
 		result, err = evalConcat(left, right, pos, ctx, mode)
 	} else {
+		narrowShift(op, n.payload[1], &right)
 		result, err = evalBinary(op, left, right, pos, ctx)
+		if err == nil && result.IsNull() && isJSONArrow(op) && n.payload[16]&16 != 0 {
+			result = jsonbScalarElement(op, left, right)
+		}
 	}
 	if err != nil {
 		return err
@@ -1143,10 +1173,18 @@ func fastIntOverflow(n *ExprNode, result *Datum) error {
 		switch n.payload[1] {
 		case ovfInt2:
 			if result.Int < -32768 || result.Int > 32767 {
+				if parser.OpCode(n.payload[0]) == parser.OpBitShiftLeft {
+					truncateShift(ovfInt2, result)
+					return nil
+				}
 				return &ExecError{Code: "22003", Message: "smallint out of range"}
 			}
 		case ovfInt4:
 			if result.Int < -2147483648 || result.Int > 2147483647 {
+				if parser.OpCode(n.payload[0]) == parser.OpBitShiftLeft {
+					truncateShift(ovfInt4, result)
+					return nil
+				}
 				return &ExecError{Code: "22003", Message: "integer out of range"}
 			}
 		}

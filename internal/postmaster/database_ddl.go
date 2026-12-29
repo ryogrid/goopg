@@ -44,6 +44,7 @@ package postmaster
 // a crash, connections to a recovered database succeeding) still holds.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -61,6 +62,7 @@ import (
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -1257,6 +1259,7 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t := *src
 	t.DBOid = newOid
 	t.Stats = nil
+	t.ToastRows = catalog.ToastCatalogRows{}
 	t.Columns = append([]catalog.Column(nil), src.Columns...)
 	t.CheckConstraints = append([]string(nil), src.CheckConstraints...)
 	t.NamedChecks = append([]catalog.NamedCheckConstraint(nil), src.NamedChecks...)
@@ -1507,26 +1510,12 @@ func (s *Server) copyTemplateMatViews(newOid uint32, matViews []*catalog.Table) 
 		return nil
 	}
 	for _, srcMV := range matViews {
-		cols := append([]catalog.Column(nil), srcMV.Columns...)
-		name := parser.ObjectName{Schema: srcMV.Schema, Name: srcMV.Name}
-		newTbl, err := im.CreateTable(name, cols, newOid)
-		if err != nil {
+		// As a table, it keeps its OID: the pointers to its long values have the OID
+		// of its TOAST relation.
+		if err := im.TryRegisterUserTable(cloneTemplateTable(srcMV, newOid, nil), newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning materialized view %q: %w", srcMV.Name, err)
 		}
-		// CreateTable only registers an ordinary heap table — the
-		// matview-specific state execCreateMatView stamps post-creation
-		// (mirrors its own ordering, operators_ddl.go's execCreateMatView)
-		// must be copied across explicitly, same as copyTemplateViews does
-		// for a plain view's fields. The AST is safe to share by reference:
-		// a matview's Query is only ever replaced wholesale by a later
-		// CREATE OR REPLACE, never mutated in place (same reasoning as
-		// copyTemplateViews).
-		newTbl.IsMatView = true
-		newTbl.IsPopulated = srcMV.IsPopulated
-		newTbl.View = srcMV.View
-		newTbl.ViewDef = srcMV.ViewDef
-		copyRelationOwner(im, srcMV, newTbl)
 	}
 	return nil
 }
@@ -1548,8 +1537,8 @@ func (s *Server) storeTemplateMatViews(srcOid, newOid uint32, matViews []*catalo
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning materialized view %q: %w", srcMV.Name, err)
 		}
-		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
-		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
+		oldRel := storage.RelFileNode{TblOid: srcMV.Tablespace, DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for materialized view %q: %w", srcMV.Name, err)
@@ -1674,7 +1663,7 @@ func copyRelationFileFsync(src, dst string) (err error) {
 	if _, err = io.Copy(out, in); err != nil {
 		return err
 	}
-	return out.Sync()
+	return file.Sync(out)
 }
 
 // syncCopiedTableCatalogHeap persists newTbl's pg_class/pg_attribute rows
@@ -1732,7 +1721,7 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 	if err := fn(ectx); err != nil {
 		return err
 	}
-	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
+	if err := s.commitDatabaseDDL(tx); err != nil {
 		return fmt.Errorf("commit catalog-heap sync transaction: %w", err)
 	}
 	committed = true
@@ -1747,9 +1736,9 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 // real PG18 standby replays the XLOG_HEAP_INSERT; goopg's own pg_database is
 // still served from the registry VirtualRows. A nil Pool/TxnMgr (test/embedded)
 // is a no-op, matching syncCopiedTableCatalogHeap.
-func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, tablespace uint32) error {
+func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, locale catalog.DatabaseLocale, tablespace uint32) error {
 	return s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
-		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride, tablespace)
+		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride, locale, tablespace)
 	})
 }
 
@@ -1798,7 +1787,7 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if err := fn(ectx); err != nil {
 		return err
 	}
-	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
+	if err := s.commitDatabaseDDL(tx); err != nil {
 		return fmt.Errorf("commit pg_database sync transaction: %w", err)
 	}
 	committed = true
@@ -1840,7 +1829,7 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if err := executor.SyncDbRoleSettingRow(ectx, setDatabase, setRole, entries); err != nil {
 		return err
 	}
-	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
+	if err := s.commitDatabaseDDL(tx); err != nil {
 		return fmt.Errorf("commit pg_db_role_setting sync transaction: %w", err)
 	}
 	committed = true
@@ -1877,6 +1866,15 @@ func (s *Server) tryHandleDatabaseDDL(sql string, liveDBName string, actingRole 
 // tryHandleDatabaseDDLWith is tryHandleDatabaseDDL with the calling
 // session's statement context and lock identity (st may be nil).
 func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
+	before := s.databaseDDLEnd.Load()
+	handled, notice, err := s.databaseDDL(st, sql, liveDBName, actingRole, resolveCurrent)
+	if handled && err == nil && st != nil && st.syncRep != nil && s.databaseDDLEnd.Load() != before {
+		st.syncRep()
+	}
+	return handled, notice, err
+}
+
+func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
 	// CREATE / ALTER / DROP DATABASE are not read-only commands
 	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
 	// M0149-0009a.
@@ -1999,7 +1997,12 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// The provider-specific locale checks follow the strategy check in
 		// createdb. M0095-0004m2.
-		if err := checkCreateDatabaseLocale(sql, templateName, locProvider, databaseEncodingName(s.cfg.Catalog, templateName, dbEncodingID)); err != nil {
+		template := catalog.DefaultLocale
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+			template, _ = im.DatabaseLocale(im.DatabaseOid(cmp.Or(templateName, "template1")))
+		}
+		dbLocale, err := checkCreateDatabaseLocale(sql, templateName, template, locProvider, databaseEncodingName(s.cfg.Catalog, templateName, dbEncodingID))
+		if err != nil {
 			return true, "", err
 		}
 		// STRATEGY=FILE_COPY copies the template's directory as
@@ -2208,7 +2211,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// The template's pg_database ROW oid, not its namespace oid: they
 		// differ for template1 (catalog.PgDatabaseRowOid).
-		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID, storage.DatabaseTablespace(oid)); err != nil && s.cfg.Logger != nil {
+		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID, dbLocale, storage.DatabaseTablespace(oid)); err != nil && s.cfg.Logger != nil {
 			s.cfg.Logger.Warn("pg_database heap row sync failed", "database", name, "err", err)
 		}
 		// The RM_DBASE XLOG_DBASE_CREATE_WAL_LOG record + the template0 catalog
@@ -2658,6 +2661,9 @@ type ddlCallState struct {
 	session     string // session user
 	inBlock     bool   // inside a transaction block
 	checks      settingChecks
+	// syncRep waits for the synchronous standbys: this DDL commits its catalog
+	// rows in transactions of the server's own.
+	syncRep func()
 }
 
 func (st *ddlCallState) settingChecks() settingChecks {

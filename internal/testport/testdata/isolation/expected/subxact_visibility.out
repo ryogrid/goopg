@@ -1,0 +1,1793 @@
+Parsed test spec with 10 sessions
+
+starting permutation: wb wu wsp w1 w2 w3 w4 bump seq idx bmp ios par tid tids wrel seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wrel: RELEASE a;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id
+---
+  1
+  2
+604
+610
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600| 18|181507
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+
+starting permutation: wb wu wsp w1 w2 w3 w4 bump seq idx bmp ios par tid tids wrb bump seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wrb: ROLLBACK TO a;
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  1|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+
+starting permutation: wb wu wsp w1 w2 w3 w4 bump wrel wr seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step wrel: RELEASE a;
+step wr: ROLLBACK;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+
+starting permutation: wb wsp w1 w2 w3 w4 bump seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id
+---
+  1
+  2
+604
+610
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600| 17|181507
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+
+starting permutation: wb wsp w1 w2 w3 w4 bump wrb seq idx bmp ios par tid tids wu bump seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step wrb: ROLLBACK TO a;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  1|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+
+starting permutation: wb wdo bump seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wdo: SELECT sx_block(false);
+sx_block
+--------
+        
+(1 row)
+
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id
+---
+  1
+  2
+604
+610
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600| 18|181507
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+
+starting permutation: wb wdofail bump seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wdofail: SELECT sx_block(true);
+sx_block
+--------
+        
+(1 row)
+
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  1|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+
+starting permutation: wb wdeep bump seq idx bmp ios par tid tids wc seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wdeep: SELECT sx_deep(80);
+sx_deep
+-------
+       
+(1 row)
+
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|1
+ 3|1
+ 4|1
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|1
+ 3|1
+ 4|1
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|1
+ 3|1
+ 4|1
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600| 80|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|1
+ 3|1
+ 4|1
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|1
+ 3|1
+ 4|1
+(4 rows)
+
+
+starting permutation: wb wu wsp w1 w2 w3 w4 bump ob oi wrel wc seq idx vac oi oseq oc oi
+step wb: BEGIN;
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wrel: RELEASE a;
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step vac: VACUUM sx;
+step oi: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step oseq: SET enable_seqscan=on; SET enable_indexscan=off; SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step oc: COMMIT;
+step oi: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+
+starting permutation: wb wsp w1 w2 w3 w4 bump ob oi wrb wu wc seq idx vac oi oseq oc oi
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wrb: ROLLBACK TO a;
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step wc: COMMIT;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step vac: VACUUM sx;
+step oi: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step oseq: SET enable_seqscan=on; SET enable_indexscan=off; SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step oc: COMMIT;
+step oi: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|1
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+
+starting permutation: wb wsp w1 w2 w3 w4 bump vac ana tuples seq idx bmp ios par tid tids wc vac seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step vac: VACUUM sx;
+step ana: ANALYZE sx;
+step tuples: SELECT reltuples FROM pg_class WHERE relname = 'sx';
+reltuples
+---------
+      600
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step vac: VACUUM sx;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id
+---
+  1
+  2
+604
+610
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600| 17|181507
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 0
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+
+starting permutation: wb wsp w1 w2 w3 w4 bump vac wrb vac seq idx bmp ios par tid tids wc vac seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step vac: VACUUM sx;
+step wrb: ROLLBACK TO a;
+step vac: VACUUM sx;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step wc: COMMIT;
+step vac: VACUUM sx;
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+
+starting permutation: wb wu wsp w1 w2 w3 w4 wprep bump seq idx bmp ios par tid tids vac wcp seq idx bmp ios par tid tids
+step wb: BEGIN;
+step wu: UPDATE sx SET n = 1 WHERE id = 1;
+step wsp: SAVEPOINT a;
+step w1: UPDATE sx SET n = 7 WHERE id = 2;
+step w2: DELETE FROM sx WHERE id = 3;
+step w3: UPDATE sx SET id = 604 WHERE id = 4;
+step w4: INSERT INTO sx VALUES (610, 10);
+step wprep: PREPARE TRANSACTION 'sx';
+step bump: SELECT pg_current_xact_id() IS NOT NULL AS bump;
+bump
+----
+t   
+(1 row)
+
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600|  0|180300
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+id|n
+--+-
+ 1|0
+ 2|0
+ 3|0
+ 4|0
+(4 rows)
+
+step vac: VACUUM sx;
+step wcp: COMMIT PREPARED 'sx';
+step seq: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step idx: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step bmp: SELECT id, n FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step ios: SELECT id FROM sx WHERE id IN (1, 2, 3, 4, 604, 610) ORDER BY id;
+ id
+---
+  1
+  2
+604
+610
+(4 rows)
+
+step par: SELECT count(*), sum(n), sum(id) FROM sx;
+count|sum|   sum
+-----+---+------
+  600| 18|181507
+(1 row)
+
+step tid: SELECT id, n FROM sx WHERE ctid >= '(0,1)' AND ctid < '(1000,1)' AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+
+step tids: SELECT id, n FROM sx WHERE ctid = ANY (ARRAY(SELECT ('(' || b || ',' || l || ')')::tid FROM generate_series(0, 6) b, generate_series(1, 230) l)) AND (id < 5 OR id > 600) ORDER BY id;
+ id| n
+---+--
+  1| 1
+  2| 7
+604| 0
+610|10
+(4 rows)
+

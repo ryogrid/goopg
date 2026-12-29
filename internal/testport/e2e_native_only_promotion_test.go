@@ -2,6 +2,7 @@ package testport
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,18 @@ func TestE2E_NativeOnlyReplicationAndPromotion(t *testing.T) {
 		}
 	}
 
+	// The standby knows the OIDs that the primary gave to relations which are not
+	// in the catalogs (XLOG_NEXTOID).
+	rows, err := rc.Primary.Query(context.Background(), "BEGIN; CREATE TABLE gone (x int); SELECT 'gone'::regclass::oid::int8")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("OID of a relation that is rolled back: %v, %v", rows, err)
+	}
+	gone, _ := strconv.Atoi(rows[0][0])
+	if err := runSQLSimple(t, rc.Primary, "INSERT INTO promo_t VALUES (77)"); err != nil {
+		t.Fatal(err)
+	}
+	waitGoopgRow(t, rc.Standby, "SELECT count(*) FROM promo_t WHERE id = 77", "1")
+
 	// Promote the standby; it must accept writes afterwards.
 	if err := rc.Promote(); err != nil {
 		t.Fatalf("promote: %v", err)
@@ -89,11 +102,19 @@ func TestE2E_NativeOnlyReplicationAndPromotion(t *testing.T) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	rows, err := rc.Standby.Query(context.Background(), "SELECT count(*) FROM promo_t")
+	rows, err = rc.Standby.Query(context.Background(), "CREATE TABLE after_promotion (x int); SELECT 'after_promotion'::regclass::oid::int8")
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	if n, _ := strconv.Atoi(rows[0][0]); n <= gone {
+		t.Errorf("OID %d after the promotion, the primary had given out %d", n, gone)
+	}
+
+	rows, err = rc.Standby.Query(context.Background(), "SELECT count(*) FROM promo_t")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0][0] != "2" {
-		t.Fatalf("promoted standby count: want 2, got %v", rows)
+	if len(rows) != 1 || rows[0][0] != "3" {
+		t.Fatalf("promoted standby count: want 3, got %v", rows)
 	}
 }

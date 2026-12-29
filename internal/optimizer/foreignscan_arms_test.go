@@ -35,6 +35,8 @@ var seqScanOnly = map[string]struct {
 	"joinsearch.go:prebuiltLeafDisabledNodes":          {1, "no enable_* setting for foreign scans"},
 	"orderedpartitionappend.go:memberKeyExpr":          {1, "partition indexes only"},
 	"orderedpartitionappend.go:memberSeqScan":          {1, "partition indexes only"},
+	"appendrelpartial.go:ownScan":                      {1, "no parallel foreign scans"},
+	"appendrelpartial.go:partialMemberScan":            {1, "no parallel foreign scans"},
 	"parallel.go:drivingScan":                          {1, "no parallel foreign scans"},
 	"parallel.go:stampParallelScan":                    {1, "no parallel foreign scans"},
 	"parallel.go:unstampParallelScan":                  {1, "no parallel foreign scans"},
@@ -43,7 +45,6 @@ var seqScanOnly = map[string]struct {
 	"paramappend.go:filteredMemberPath":                {1, "a foreign member has its own parameterized paths"},
 	"partitionwisejoin.go:appendChildRel":              {1, "declines foreign partitions"},
 	"planner.go:findCtidLeafSchema":                    {1, "a foreign leaf has its ctid column from the start"},
-	"planner.go:planIsBareSeqScanTree":                 {1, "asks whether an index scan could replace it"},
 	"planner.go:tryPromoteOrderedIndexOnlyScan":        {1, "looks for an index"},
 	"planner.go:isPlainPlan":                          {1, "a foreign table takes all passes"},
 	"plancost.go:DeriveLegacyDisplayCost":             {2, "a foreign scan has the costs of its path"},
@@ -59,6 +60,7 @@ var seqScanOnly = map[string]struct {
 	"parallel_hash_build.go:coopDrivingScan":           {1, "no parallel foreign scans"},
 	"parallel_hash_build.go:extractSeqScanFromPlan":    {1, "no parallel foreign scans"},
 	"scan_deform.go:rowMarksFrom":                      {1, "heap tuple deforming"},
+	"index_read_sets.go:walk":                         {1, "a wrapper makes the values itself"},
 	"scan_deform.go:deformSideWidth":                   {1, "for scans with an empty schema"},
 }
 

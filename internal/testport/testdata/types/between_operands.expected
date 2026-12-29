@@ -1,0 +1,114 @@
+create table i(a int, b int[], c text, t timestamptz); insert into i values (1,'{1,2}','x','2020-01-01'),(5,'{0,3}','b','2021-01-01');
+CREATE TABLE
+INSERT 0 2
+select a from i where a between 0 and b[1];
+ a 
+---
+ 1
+(1 row)
+
+select a from i where a between b[1] and b[2] or c = 'x';
+ a 
+---
+ 1
+(1 row)
+
+select a from i where a not between b[1] and b[array_length(b,1)] and c = 'b';
+ a 
+---
+ 5
+(1 row)
+
+select a from i where a between symmetric b[2] and b[1] order by 1;
+ a 
+---
+ 1
+(1 row)
+
+select a, a between 0 and b[1] as x, 1 between 0 and 2 = true as y from i;
+ a | x | y 
+---+---+---
+ 1 | t | t
+ 5 | f | t
+(2 rows)
+
+select a from i where c between 'a' and 'y' collate "C";
+ a 
+---
+ 1
+ 5
+(2 rows)
+
+select a from i where t between '2019-01-01' and '2020-06-01' at time zone 'UTC';
+ a 
+---
+ 1
+(1 row)
+
+select a from i where a between 0 and 3 is true;
+ a 
+---
+ 1
+(1 row)
+
+select a from i where a between 0 and 1 + 3 and a > 0;
+ a 
+---
+ 1
+(1 row)
+
+select 1 between 0 and 2 between 0 and 1;
+ERROR:  syntax error at or near "between"
+LINE 1: select 1 between 0 and 2 between 0 and 1;
+                                 ^
+select 1 between 0 and 2 in (3);
+ERROR:  syntax error at or near "in"
+LINE 1: select 1 between 0 and 2 in (3);
+                                 ^
+select a from i where a between 1 and 2 = true and b[1] between 0 and 1;
+ a 
+---
+ 1
+(1 row)
+
+select 2 between 1 and 3 is null, 2 between 1 and not true;
+ERROR:  operator does not exist: integer <= boolean
+LINE 1: select 2 between 1 and 3 is null, 2 between 1 and not true;
+                                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a from i where b[1:1] between b[1:1] and b[1:2] and b[:1] between b[:] and b[2:];
+ a 
+---
+(0 rows)
+
+select 5 between 1 and 9 and true, not 5 between 1 and 9;
+ ?column? | ?column? 
+----------+----------
+ t        | f
+(1 row)
+
+select 5 between 1 and 9::int, -5 between -9 and -1;
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+select 'a' between 'A' and 'b' || 'c' like 'b%';
+ERROR:  syntax error at or near "like"
+LINE 1: select 'a' between 'A' and 'b' || 'c' like 'b%';
+                                              ^
+select 5 between 1 and case when true then 6 end;
+ ?column? 
+----------
+ t
+(1 row)
+
+create table j(a int check (a between 1 and 5), b int default 3, check (b between 0 and a or a is null));
+CREATE TABLE
+select position(b[1]::text in 'x1') from i;
+ position 
+----------
+        2
+        0
+(2 rows)
+

@@ -15,7 +15,25 @@ func (c *InMemory) ForSession(owner string) *InMemory {
 	if owner == c.tempOwner {
 		return c
 	}
-	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: c.touched, atEnd: c.atEnd, tempOwner: owner, viewer: cmp.Or(owner, c.viewer)}
+	return c.session(owner)
+}
+
+// ToRead returns a handle for looking at objects that the statement has no lock on.
+// What another session does to them meanwhile is not taken for a change by the
+// statement (TrackRelations).
+func (c *InMemory) ToRead() *InMemory {
+	if c.touched == nil {
+		return c
+	}
+	v := c.session(c.tempOwner)
+	v.viewer, v.bareTypes = c.viewer, c.bareTypes
+	v.mu.reader = c.reads(&v.inMemoryState, v.viewer)
+	v.touched = nil
+	return v
+}
+
+func (c *InMemory) session(owner string) *InMemory {
+	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: c.touched, atEnd: c.atEnd, tempOwner: owner, viewer: cmp.Or(owner, c.viewer), database: c.database}
 	v.mu = catalogLock{rw: c.mu.rw, captures: c.mu.captures, record: c.mu.record, version: c.mu.version, writer: c.mu.writer}
 	v.mu.reader = c.reads(&v.inMemoryState, v.viewer)
 	return v

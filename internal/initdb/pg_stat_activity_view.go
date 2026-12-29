@@ -38,6 +38,6 @@ func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) e
 			{Name: "backend_type", Type: catalog.Type{Name: "text"}},
 		},
 	}
-	tbl.VirtualRows = func() [][]string { return executor.ActivityViewRows(tbl.Name, reg, cat, 0) }
+	tbl.VirtualRows = func() [][]string { return executor.ActivityViewRows(nil, tbl.Name, reg, cat, 0) }
 	return cat.RegisterVirtualTable(tbl)
 }

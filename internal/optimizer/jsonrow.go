@@ -42,7 +42,7 @@ func jsonRow(e Expr) Expr {
 
 // jsonFunctionArgs prepares the arguments of the functions that make JSON of any
 // value. to_json and to_jsonb take anyelement, which an untyped literal is not.
-func jsonFunctionArgs(fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
+func jsonFunctionArgs(cat catalog.Catalog, fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
 	name := strings.TrimPrefix(strings.ToLower(fc.Name), "pg_catalog.")
 	switch name {
 	case "to_json", "row_to_json", "array_to_json":
@@ -51,6 +51,13 @@ func jsonFunctionArgs(fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr
 		fc.ReturnType = "jsonb"
 	case "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object":
 		return jsonBuildArgs(fc, name, x, resolve)
+	case "json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset":
+		if fc.RoutineOID != 0 {
+			return nil
+		}
+		var err error
+		fc.Args, err = populateRecordArgs(cat, name, fc.Args)
+		return err
 	default:
 		return nil
 	}
@@ -109,13 +116,19 @@ func noSuchFunction(name string, args []Expr, pos int) error {
 		Hint: "No function matches the given name and argument types. You might need to add explicit type casts."}
 }
 
-func checkAnyElement(arg Expr) error {
-	lit, ok := arg.(*StringConst)
-	untyped := ok && !lit.BitString
-	if null, ok := arg.(*NullConst); ok {
-		untyped = null.Type.Name == "" || null.Type.Name == "unknown"
+// untypedLiteral says that e is a string or NULL of type unknown.
+func untypedLiteral(e Expr) bool {
+	typ := "text"
+	if lit, ok := e.(*StringConst); ok && !lit.BitString {
+		typ = lit.Type.Name
+	} else if null, ok := e.(*NullConst); ok {
+		typ = null.Type.Name
 	}
-	if untyped {
+	return typ == "" || typ == UnknownTypeName
+}
+
+func checkAnyElement(arg Expr) error {
+	if untypedLiteral(arg) {
 		return &PlanError{Code: "42804", Message: "could not determine polymorphic type because input has type unknown"}
 	}
 	return nil

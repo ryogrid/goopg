@@ -1,0 +1,119 @@
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host ''127.0.0.1'', dbname %L, port %L)', current_database(), current_setting('port')); execute format('create user mapping for current_user server s options (user %L)', current_user); end $$;
+DO
+create table r1 (a int, b int); create table r2 (a int, b int); create table r3 (b int, a int); create table r4 (b int, a int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table p (a int, b int) partition by range (a); create foreign table p1 partition of p for values from (1000) to (2000) server s options (table_name 'r1'); create foreign table p2 partition of p for values from (2000) to (3000) server s options (table_name 'r2');
+CREATE TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+create table q (b int, a int) partition by range (b); create foreign table q1 partition of q for values from (0) to (1000) server s options (table_name 'r3'); create foreign table q2 partition of q for values from (1000) to (3000) server s options (table_name 'r4');
+CREATE TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+insert into p select 1000 + i, i from generate_series(0, 1999, 5) i; insert into q select i, 4000 - i from generate_series(0, 1999, 5) i; analyze r1; analyze r2; analyze r3; analyze r4; analyze p; analyze q;
+INSERT 0 400
+INSERT 0 400
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+explain (costs off, analyze, timing off, summary off, buffers off) select l.a, (select sum(b) from (select a, b from p union all select b, a from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Values Scan on "*VALUES*" (actual rows=4.00 loops=1)
+   SubPlan 1
+     ->  Aggregate (actual rows=1.00 loops=4)
+           ->  Append (actual rows=239.00 loops=4)
+                 ->  Foreign Scan on p1 p (actual rows=119.50 loops=2)
+                 ->  Foreign Scan on p2 p_1 (actual rows=153.00 loops=3)
+                 ->  Foreign Scan on q1 q (actual rows=19.00 loops=1)
+                 ->  Foreign Scan on q2 q_1 (actual rows=79.67 loops=3)
+(8 rows)
+
+select l.a, (select sum(b) from (select a, b from p union all select b, a from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+  a   |  sum   
+------+--------
+  900 | 957450
+ 1800 | 416500
+ 2700 | 109150
+ 5000 |       
+(4 rows)
+
+explain (costs off, analyze, timing off, summary off, buffers off) select l.a, (select sum(b) from (select a, b from p union all select a, b from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Values Scan on "*VALUES*" (actual rows=4.00 loops=1)
+   SubPlan 1
+     ->  Aggregate (actual rows=1.00 loops=4)
+           ->  Append (actual rows=439.50 loops=4)
+                 ->  Foreign Scan on p1 p (actual rows=119.50 loops=2)
+                 ->  Foreign Scan on p2 p_1 (actual rows=153.00 loops=3)
+                 ->  Foreign Scan on q1 q (actual rows=150.00 loops=4)
+                 ->  Foreign Scan on q2 q_1 (actual rows=115.00 loops=4)
+(8 rows)
+
+select l.a, (select sum(b) from (select a, b from p union all select a, b from q) x where x.a > l.a) from (values (900), (1800), (2700), (5000)) l(a);
+  a   |  sum   
+------+--------
+  900 | 798000
+ 1800 | 733600
+ 2700 | 277500
+ 5000 |       
+(4 rows)
+
+explain (costs off, analyze, timing off, summary off, buffers off) select l.a, (select b from (select a, b from p union all select b, a from q) x where x.a > l.a order by a, b limit 1) from (values (900), (1800), (2700), (5000)) l(a);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Values Scan on "*VALUES*" (actual rows=4.00 loops=1)
+   SubPlan 1
+     ->  Limit (actual rows=0.75 loops=4)
+           ->  Merge Append (actual rows=0.75 loops=4)
+                 Sort Key: p.a, p.b
+                 ->  Foreign Scan on p1 p (actual rows=1.00 loops=2)
+                 ->  Foreign Scan on p2 p_1 (actual rows=1.00 loops=3)
+                 ->  Foreign Scan on q1 q (actual rows=1.00 loops=1)
+                 ->  Foreign Scan on q2 q_1 (actual rows=0.67 loops=3)
+(9 rows)
+
+select l.a, (select b from (select a, b from p union all select b, a from q) x where x.a > l.a order by a, b limit 1) from (values (900), (1800), (2700), (5000)) l(a);
+  a   |  b   
+------+------
+  900 | 3095
+ 1800 |  805
+ 2700 | 1705
+ 5000 |     
+(4 rows)
+
+set plan_cache_mode = force_generic_plan;
+SET
+prepare u(int) as select * from (select a, b from p union all select b, a from q) x where a = $1;
+PREPARE
+explain (costs off, analyze, timing off, summary off, buffers off) execute u(1100);
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Append (actual rows=2.00 loops=1)
+   Subplans Removed: 2
+   ->  Foreign Scan on p1 p (actual rows=1.00 loops=1)
+   ->  Foreign Scan on q2 q (actual rows=1.00 loops=1)
+(4 rows)
+
+execute u(1100);
+  a   |  b   
+------+------
+ 1100 |  100
+ 1100 | 2900
+(2 rows)
+
+execute u(50);
+ a  |  b   
+----+------
+ 50 | 3950
+(1 row)
+

@@ -22,7 +22,7 @@ func rowKeyTestValues() []Datum {
 		NewStringDatum("x  "), NewStringDatum("..."), NewStringDatum("a|b"),
 		NewBytesDatum([]byte{0, 'z', '.'}), NewBytesDatum(nil),
 		NewTimestampTZDatum(ts), NewIntervalDatum(14, 3),
-		NewEnumDatum(1.5, "lbl.0"),
+		testEnumDatum(1.5, "lbl.0"),
 	}
 }
 

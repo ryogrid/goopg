@@ -251,7 +251,11 @@ func (nm *explainNames) shown(rtid int32, colName string) string {
 // current node scans, its columns with the prefix of indexCondColumnPrefix.
 func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
 	name := idx.Columns[i]
-	if _, e, ok := pgIndexExprKey(idx, i); ok {
+	if _, e, ok := pgIndexExprKey(reg.inMemory(), idx, i); ok {
+		// A function of it that the query inlines is inlined here too.
+		if own := optimizer.InlinedIndexExpr(reg.stored, idx, i); own != nil {
+			e = own
+		}
 		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
 		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
 			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}
@@ -265,7 +269,15 @@ func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string)
 					}
 				}
 			}
-			return formatExprQual(key, reg, prefix != "")
+			onlyIndex := false
+			if n := reg.currentNode(); n != nil {
+				_, onlyIndex = n.(*optimizer.IndexOnlyScan)
+			}
+			shown := formatExprQual(key, reg, prefix != "")
+			if onlyIndex { // a column of the index: get_special_variable
+				return "(" + shown + ")"
+			}
+			return shown
 		}
 	}
 	if nm := reg.names(); nm != nil && nm.aliases != nil {
@@ -282,7 +294,7 @@ func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string)
 // explainIdent is quote_identifier. A name that is the text of an expression,
 // as goopg gives to some computed columns, is left alone.
 func explainIdent(name string) string {
-	if name == "" || strings.ContainsAny(name, "(?*") {
+	if name == "" || strings.ContainsAny(name, "(?*") && !strings.HasPrefix(name, "*SELECT* ") {
 		return name
 	}
 	return pgQuoteIdent(name)
@@ -504,6 +516,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	var valuesNodes []optimizer.Node
 	var foreignJoins []*optimizer.ForeignScan
 	cteWalked := map[string]bool{}
+	var dropped []*optimizer.CTEScan
 	var walk func(optimizer.Node)
 	walk = func(node optimizer.Node) {
 		if node == nil {
@@ -599,6 +612,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		// before hanging bodies, consumer before CTE body — and the
 		// bySrc pass below keeps the outer name on a per-level
 		// SourceTableIdx collision for exactly that reason.
+		dropped = append(dropped, optimizer.DroppedCTEScans(node)...)
 		for _, sp := range optimizer.NodeSubplans(node) {
 			outer, first := plan, len(found)
 			if id := nm.planID[sp]; id > 0 {
@@ -614,6 +628,19 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		}
 	}
 	walk(n)
+	for i := 0; i < len(dropped); i++ {
+		scan := dropped[i]
+		if key := scan.DeclKey(); !scan.Inlined() && !cteWalked[key] {
+			cteWalked[key] = true
+			// The scan has no name in the plan, and the relations of the body
+			// are not what its columns are of.
+			if rtid, ok := explainNodeRTID(scan); ok {
+				src, _ := explainSingleSourceIdx(scan)
+				found = append(found, entry{rtid: rtid, src: src, node: scan})
+			}
+			walk(scan.Child)
+		}
+	}
 	// bySrc first-wins in WALK order (not RTID order): this reproduces
 	// today's collision preference exactly — root tree before sublink
 	// bodies, consumer before CTE body — so a bare SourceTableIdx lookup
@@ -801,6 +828,11 @@ func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) 
 }
 
 func explainRelBaseName(n optimizer.Node) (string, bool) {
+	if o, ok := n.(*optimizer.OrdinalityWrap); ok {
+		if n = functionWithOrdinality(o); n == nil {
+			return "", false
+		}
+	}
 	switch p := n.(type) {
 	case *optimizer.Values:
 		if !p.IsCatalogScan() {
@@ -816,6 +848,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.Delete:
 		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Merge:
+		if p.Tree == nil {
+			return p.Target.Name, true
+		}
+		return targetBaseName(p.Target, p.Tree.Alias, nil), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).
@@ -932,6 +969,11 @@ func explainSingleSourceIdx(n optimizer.Node) (int16, bool) {
 // scan kinds whose stamping lands in a later cut) is reported as absent, so
 // those nodes keep today's unqualified rendering.
 func explainNodeRTID(n optimizer.Node) (int32, bool) {
+	if o, ok := n.(*optimizer.OrdinalityWrap); ok {
+		if n = functionWithOrdinality(o); n == nil {
+			return 0, false
+		}
+	}
 	var rtid int32
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
@@ -1140,7 +1182,8 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan,
+		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 		return true
 	}
 	return false

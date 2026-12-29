@@ -1,0 +1,333 @@
+-- TOAST values that are gone, and what VACUUM makes of them
+create function val(i int, n int) returns text language sql immutable as $$ select string_agg(md5((i * 1000 + g)::text), '') from generate_series(1, n / 32) g $$;
+CREATE FUNCTION
+create table t (id int primary key, a text, b text);
+CREATE TABLE
+alter table t alter a set storage external, alter b set storage external;
+ALTER TABLE
+create function toast(rel regclass) returns text language sql stable as $$ select format('pg_toast.%I', relname) from pg_class where oid = (select reltoastrelid from pg_class where oid = rel) $$;
+CREATE FUNCTION
+create function chunks(rel regclass, out vals bigint, out chunks bigint) language plpgsql as $$ begin execute 'select count(distinct chunk_id), count(*) from ' || toast(rel) into vals, chunks; end $$;
+CREATE FUNCTION
+insert into t select i, val(i, 6400), val(-i, 3200) from generate_series(1, 20) i;
+INSERT 0 20
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   40 |    120
+(1 row)
+
+-- an update keeps the values that it does not change
+update t set id = id + 100 where id <= 3;
+UPDATE 3
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   40 |    120
+(1 row)
+
+update t set a = 'short' where id = 101;
+UPDATE 1
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   39 |    116
+(1 row)
+
+update t set a = val(5, 6400) where id = 5;
+UPDATE 1
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   39 |    116
+(1 row)
+
+update t set a = a || 'x' where id = 6;
+UPDATE 1
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   39 |    116
+(1 row)
+
+update t set a = null, b = null where id = 7;
+UPDATE 1
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   37 |    110
+(1 row)
+
+delete from t where id in (8, 9);
+DELETE 2
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   33 |     98
+(1 row)
+
+begin; delete from t where id = 10; update t set a = '' where id = 11; select * from chunks('t'); rollback;
+BEGIN
+DELETE 1
+UPDATE 1
+ vals | chunks 
+------+--------
+   30 |     88
+(1 row)
+
+ROLLBACK
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   33 |     98
+(1 row)
+
+begin; savepoint s; delete from t where id = 10; rollback to s; commit;
+BEGIN
+SAVEPOINT
+DELETE 1
+ROLLBACK
+COMMIT
+select * from chunks('t'); select id, length(a), length(b), md5(a) from t where id in (10, 11, 101, 5, 6) order by 1;
+ vals | chunks 
+------+--------
+   33 |     98
+(1 row)
+
+ id  | length | length |               md5                
+-----+--------+--------+----------------------------------
+   5 |   6400 |   3200 | c3162bff1cac66f7b3752ccfbc6bd3ca
+   6 |   6401 |   3200 | b010261aaf86bbc1f7d2d56f34358783
+  10 |   6400 |   3200 | 9cf6a847705391e67345e7c5d0098e64
+  11 |   6400 |   3200 | 8762a05857b9d04fe99400038a7eb81e
+ 101 |      5 |   3200 | 4f09daa9d95bcb166a302407a0e0babe
+(5 rows)
+
+-- the same version twice in one transaction
+begin; update t set a = val(12, 6464) where id = 12; update t set a = val(12, 6496) where id = 12; delete from t where id = 12; select * from chunks('t'); commit;
+BEGIN
+UPDATE 1
+UPDATE 1
+DELETE 1
+ vals | chunks 
+------+--------
+   31 |     92
+(1 row)
+
+COMMIT
+-- on conflict, merge
+insert into t values (13, 'n', 'n') on conflict (id) do update set a = excluded.a;
+INSERT 0 1
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   30 |     88
+(1 row)
+
+insert into t values (14, val(1, 6400), 'n') on conflict (id) do nothing;
+INSERT 0 0
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   30 |     88
+(1 row)
+
+merge into t using (values (15), (16)) v(i) on id = i when matched and i = 15 then delete when matched then update set b = 'm';
+MERGE 2
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   27 |     80
+(1 row)
+
+-- the old snapshot has its values
+begin isolation level repeatable read; select count(*) from t;
+BEGIN
+ count 
+-------
+    16
+(1 row)
+
+commit;
+COMMIT
+-- VACUUM
+vacuum t;
+VACUUM
+select * from chunks('t');
+ vals | chunks 
+------+--------
+   27 |     80
+(1 row)
+
+select relpages, reltuples from pg_class where oid = (select reltoastrelid from pg_class where relname = 't');
+ relpages | reltuples 
+----------+-----------
+       29 |        80
+(1 row)
+
+insert into t select i, val(i, 6400), val(-i, 3200) from generate_series(21, 24) i;
+INSERT 0 4
+select pg_relation_size(toast('t')::regclass);
+ pg_relation_size 
+------------------
+           237568
+(1 row)
+
+delete from t where id > 10; vacuum t;
+DELETE 15
+VACUUM
+select pg_relation_size(toast('t')::regclass), pg_relation_size((select indexrelid from pg_index where indrelid = toast('t')::regclass)) > 8192;
+ pg_relation_size | ?column? 
+------------------+----------
+           237568 | t
+(1 row)
+
+select relpages, reltuples, relallvisible from pg_class where oid = toast('t')::regclass;
+ relpages | reltuples | relallvisible 
+----------+-----------+---------------
+       29 |        24 |            29
+(1 row)
+
+-- only one of the two
+create table u (id int, a text);
+CREATE TABLE
+alter table u alter a set storage external;
+ALTER TABLE
+insert into u select i, val(i, 6400) from generate_series(1, 20) i;
+INSERT 0 20
+delete from u;
+DELETE 20
+vacuum (process_toast false) u;
+VACUUM
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+                0 |           163840
+(1 row)
+
+vacuum (process_main false) u;
+VACUUM
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+                0 |                0
+(1 row)
+
+insert into u select i, val(i, 6400) from generate_series(1, 20) i;
+INSERT 0 20
+delete from u;
+DELETE 20
+vacuum (process_main false) u;
+VACUUM
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+             8192 |                0
+(1 row)
+
+insert into u select i, val(i, 6400) from generate_series(1, 20) i;
+INSERT 0 20
+delete from u where id > 2;
+DELETE 18
+select toast('u') as toast \gset
+vacuum :toast;
+VACUUM
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+             8192 |            16384
+(1 row)
+
+insert into u select i, val(i, 6400) from generate_series(1, 20) i;
+INSERT 0 20
+delete from u where id between 3 and 18;
+DELETE 16
+vacuum full u;
+VACUUM
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+             8192 |            49152
+(1 row)
+
+select relpages, reltuples from pg_class where oid = toast('u')::regclass;
+ relpages | reltuples 
+----------+-----------
+        0 |        -1
+(1 row)
+
+select id, length(a), md5(a) from u order by id;
+ id | length |               md5                
+----+--------+----------------------------------
+  1 |   6400 | 38b10bd502e9f4b495cf5a37ee16ffc1
+  1 |   6400 | 38b10bd502e9f4b495cf5a37ee16ffc1
+  2 |   6400 | 31e25ff80332b8ef08ddc4eb8ca3a355
+  2 |   6400 | 31e25ff80332b8ef08ddc4eb8ca3a355
+ 19 |   6400 | e9c45f111d4ea635e4059802945f4e80
+ 20 |   6400 | 6800e30dc2172474872b664b3ba9660c
+(6 rows)
+
+delete from u where id = 1; create index ui on u (id); cluster u using ui;
+DELETE 2
+CREATE INDEX
+CLUSTER
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+             8192 |            32768
+(1 row)
+
+select relpages, reltuples from pg_class where oid = toast('u')::regclass;
+ relpages | reltuples 
+----------+-----------
+        0 |        -1
+(1 row)
+
+truncate u;
+TRUNCATE TABLE
+select pg_relation_size('u'), pg_relation_size(toast('u')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+                0 |                0
+(1 row)
+
+-- partitions: the row moves with its values
+create table p (id int, a text) partition by range (id);
+CREATE TABLE
+create table p1 partition of p for values from (0) to (10);
+CREATE TABLE
+create table p2 partition of p for values from (10) to (20);
+CREATE TABLE
+alter table p1 alter a set storage external; alter table p2 alter a set storage external;
+ALTER TABLE
+ALTER TABLE
+insert into p select i, val(i, 6400) from generate_series(1, 3) i;
+INSERT 0 3
+update p set id = id + 10 where id < 3;
+UPDATE 2
+select * from chunks('p1'); select * from chunks('p2');
+ vals | chunks 
+------+--------
+    1 |      4
+(1 row)
+
+ vals | chunks 
+------+--------
+    2 |      8
+(1 row)
+
+-- options of the TOAST relation
+create table o (a text) with (toast.vacuum_index_cleanup = off, toast.vacuum_truncate = off);
+CREATE TABLE
+alter table o alter a set storage external;
+ALTER TABLE
+insert into o select val(i, 6400) from generate_series(1, 5) i; delete from o; vacuum o;
+INSERT 0 5
+DELETE 5
+VACUUM
+select pg_relation_size('o'), pg_relation_size(toast('o')::regclass);
+ pg_relation_size | pg_relation_size 
+------------------+------------------
+                0 |            40960
+(1 row)
+

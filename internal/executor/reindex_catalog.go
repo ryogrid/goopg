@@ -96,9 +96,8 @@ func (o *reindexOp) reindexCatalogIndex(catOID uint32, d catIdxDef, cols []catal
 	oldMeta.Unlock()
 	ctx.Pool.Unpin(oldMeta)
 
-	newRel := oldRel
-	newRel.RelOid = ctx.Catalog.AllocOID()
-	scheduled := createdRewriteStorage(ctx, newRel, false)
+	newRel := newRelFileNumber(ctx, oldRel)
+	scheduled := createdRelationStorage(ctx, newRel, false)
 	metaSlot, blk, err := ctx.Pool.PinNew(newRel)
 	if err != nil {
 		return fmt.Errorf("reindex catalog index %d: extend: %w", d.oid, err)

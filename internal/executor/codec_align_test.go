@@ -229,8 +229,8 @@ func TestAlignLivePGGolden(t *testing.T) {
 }
 
 // TestAlignToastAmidShorts pins the TOAST-pointer interplay: a pointer
-// blob (0x01 first byte — never a short header) still aligns to 4 even
-// when surrounded by packed shorts, and round-trips as a pointer.
+// blob (0x01 first byte — never a short header) follows a packed short without
+// padding, as in fill_val, and round-trips as a pointer.
 func TestAlignToastAmidShorts(t *testing.T) {
 	cols := []catalog.Column{
 		{Name: "a", Type: catalog.Type{Name: "int2"}},
@@ -238,18 +238,18 @@ func TestAlignToastAmidShorts(t *testing.T) {
 		{Name: "c", Type: catalog.Type{Name: "json"}},
 		{Name: "d", Type: catalog.Type{Name: "text"}},
 	}
-	ptr := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC}
+	ptr := testToastPointer().BytesValue()
 	row := Row{NewIntDatum(7), NewStringDatum("hi"), NewToastPointerDatum(ptr), NewStringDatum("yo")}
 	body, err := EncodeRowPG(cols, row)
 	if err != nil {
 		t.Fatalf("EncodeRowPG: %v", err)
 	}
-	// int2[0:2], short 'hi' packed[2:5], pad[5:8], 13B pointer[8:21],
-	// short 'yo' packed[21:24].
-	if len(body) != 24 {
-		t.Fatalf("body len = %d, want 24:\n%x", len(body), body)
+	// int2[0:2], short 'hi' packed[2:5], pointer[5:23],
+	// short 'yo' packed[23:26].
+	if len(body) != 26 {
+		t.Fatalf("body len = %d, want 26:\n%x", len(body), body)
 	}
-	if body[2] != 0x07 || body[8] != 0x01 {
+	if body[2] != 0x07 || body[5] != 0x01 {
 		t.Fatalf("placement wrong:\n%x", body)
 	}
 	dst := make(Row, len(cols))

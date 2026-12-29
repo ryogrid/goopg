@@ -25,14 +25,14 @@ func expressionIndexes(ctx *Context, tbl *catalog.Table) []*catalog.Index {
 // IndexKeyRelation is idx as a relation of its key columns, without statistics,
 // and the expressions among them, nil for a column. ANALYZE has nothing to do
 // for a column: its statistics are the table's.
-func IndexKeyRelation(idx *catalog.Index) (*catalog.Table, []optimizer.Expr) {
+func IndexKeyRelation(im *catalog.InMemory, idx *catalog.Index) (*catalog.Table, []optimizer.Expr) {
 	names := pgDeduplicateColNames(append(indexNameColumnsPtr(idx.Columns, idx.ColExprs), idx.IncludeColumns...))
 	none := 0
 	keys := &catalog.Table{Schema: idx.Schema, Name: idx.Name, OID: idx.OID, Columns: make([]catalog.Column, len(idx.Columns))}
 	exprs := make([]optimizer.Expr, len(idx.Columns))
 	for i := range idx.Columns {
 		col := catalog.Column{StatTarget: &none}
-		if key, e, ok := pgIndexExprKey(idx, i); ok {
+		if key, e, ok := pgIndexExprKey(im, idx, i); ok {
 			col, exprs[i] = *key, e
 		}
 		col.Name, col.Ordinal = names[i], i
@@ -54,7 +54,7 @@ func computeIndexStats(ctx *Context, indexes []*catalog.Index, sample []Row, tar
 				return nil, err
 			}
 		}
-		keys, exprs := IndexKeyRelation(idx)
+		keys, exprs := IndexKeyRelation(ctx.inMemory(), idx)
 		var rows []Row
 		for _, row := range sample {
 			if err := checkInterrupts(ctx); err != nil {
@@ -168,7 +168,7 @@ func forgetIndexStatistics(ctx *Context, tbl *catalog.Table, col int) error {
 	}
 	for _, idx := range expressionIndexes(ctx, tbl) {
 		old := idx.KeyRelation
-		uses := append(append(indexExpressionColumns(idx, tbl), indexPredicateColumns(idx, tbl)...), idx.Columns...)
+		uses := append(append(indexExpressionColumns(ctx.inMemory(), idx, tbl), indexPredicateColumns(ctx.inMemory(), idx, tbl)...), idx.Columns...)
 		if old == nil || !slices.Contains(uses, tbl.Columns[col].Name) {
 			continue
 		}
@@ -184,7 +184,7 @@ func forgetIndexStatistics(ctx *Context, tbl *catalog.Table, col int) error {
 // RestoreIndexKeyRelation gives idx the statistics that pg_statistic has for its
 // key columns, by number from 0.
 func RestoreIndexKeyRelation(cat *catalog.InMemory, idx *catalog.Index, columns map[int]catalog.ColumnStats) {
-	keys, exprs := IndexKeyRelation(idx)
+	keys, exprs := IndexKeyRelation(cat, idx)
 	keys.Stats = &catalog.TableStats{Analyzed: true, Columns: make([]catalog.ColumnStats, len(exprs))}
 	if !slices.ContainsFunc(exprs, func(e optimizer.Expr) bool { return e != nil }) {
 		return

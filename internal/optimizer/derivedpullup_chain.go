@@ -144,7 +144,7 @@ func planFromLeaf(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 			q, err = expandVirtual(q, ctx.bindings, func(*rangeBinding) bool { return true }, leaf.cat)
 		}
 		if err == nil {
-			q, err = foldQualConstants(q, leaf.cat)
+			q, err = foldWhere(q, leaf.cat)
 		}
 		if err != nil {
 			return nil, b, err
@@ -701,7 +701,7 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 	cands, added, next := len(p.cands), len(p.added), p.next
 	if out, rel, ok := p.subquery(rv, owner, cat, at, inner, up); ok {
 		return out, []chainRel{rel}, true
-	} else if len(up) > 0 && !up[0].outside && rv.Subquery != nil {
+	} else if len(up) > 0 && !up[0].outside && rv.Subquery != nil && !readsNothingOutside(rv.Subquery, cat) {
 		return parser.FromExpr{}, nil, false // the names in it would be wrong
 	}
 	p.cands, p.added, p.next = p.cands[:cands], p.added[:added], next
@@ -773,7 +773,7 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		return fail()
 	}
 	if parserExprHasNode(reflect.ValueOf(body.Where), 0, parserNodeIsSelect) &&
-		(at.full || relationsWritten(p.query) > defaultCollapseLimits().joinCollapseLimit) {
+		(at.full || relationsWritten(p.query) > collapseLimitsOf(mustPlanState(cat).settings).joinCollapseLimit) {
 		// The join list of the statement has parts then, and a sublink can only go
 		// to the last one (pullUpSublinksIntoJointree).
 		return fail()
@@ -963,6 +963,12 @@ func ownColumnRefs(e parser.Expr, cat catalog.Catalog) (map[*parser.ColumnRef]bo
 	return own, w.walk(reflect.ValueOf(e)) == nil && known
 }
 
+// readsNothingOutside reports whether sub is known to have no column of another query.
+func readsNothingOutside(sub *parser.SelectStmt, cat catalog.Catalog) bool {
+	own, ok := ownColumnRefs(&parser.ExistsExpr{Subquery: sub}, cat)
+	return ok && len(own) == 0
+}
+
 // chainColumn finds the one relation of rels that has the column cr.
 func chainColumn(cr *parser.ColumnRef, rels []chainRel) (parser.Expr, bool) {
 	var found parser.Expr
@@ -1028,7 +1034,11 @@ func asTypedOutput(e parser.Expr) (parser.Expr, bool) {
 	default:
 		return e, true
 	}
-	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Schema: "pg_catalog", Name: "text"}, nil), true
+	return asText(e), true
+}
+
+func asText(e parser.Expr) parser.Expr {
+	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Schema: "pg_catalog", Name: "text"}, nil)
 }
 
 // onlyStrict is !contain_nonstrict_functions: e is NULL if one of its columns is.
@@ -1047,12 +1057,7 @@ func onlyStrict(e parser.Expr, tables map[string]*catalog.Table, cat catalog.Cat
 	case *parser.CollateExpr:
 		return all(x.Operand)
 	case *parser.CastExpr:
-		// A domain can refuse NULL, and the function of a user's cast can be not strict.
-		if cat == nil || catalog.TypeNameToOID(x.Type.Name) == 0 {
-			return false
-		}
-		_, isDomain := cat.LookupDomain(x.Type.Name)
-		return !isDomain && all(x.Operand)
+		return strictCast(x, cat) && all(x.Operand)
 	case *parser.FuncCall:
 		return !strings.Contains(x.Name.Name, "_extract_path") && strictFunction(x, cat) && all(x.Args...)
 	}

@@ -1,0 +1,481 @@
+-- a unique index with NULLS NOT DISTINCT over an expression
+create function f(int) returns int language sql immutable as 'select case when $1 < 0 then null else $1 % 100 end';
+CREATE FUNCTION
+create function pf(int) returns int language plpgsql immutable as 'begin return case when $1 < 0 then null else $1 % 100 end; end';
+CREATE FUNCTION
+create table t (id int, a int); create unique index t_f on t (f(a)) nulls not distinct;
+CREATE TABLE
+CREATE INDEX
+insert into t values (1, null); insert into t values (2, null); insert into t values (3, -5); insert into t values (4, 7), (5, 107); insert into t values (6, 7); insert into t values (7, 207); select * from t order by id;
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(null) already exists.
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(null) already exists.
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(7) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(7) already exists.
+ id | a 
+----+---
+  1 |  
+  6 | 7
+(2 rows)
+
+update t set a = -1 where id = 6; update t set a = 8 where id = 1; update t set a = -1 where id = 6; update t set a = -2 where id = 6; update t set id = 60 where id = 6; insert into t values (8, null); select * from t order by id;
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(null) already exists.
+UPDATE 1
+UPDATE 1
+UPDATE 1
+UPDATE 1
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(null) already exists.
+ id | a  
+----+----
+  1 |  8
+ 60 | -2
+(2 rows)
+
+insert into t values (9, null) on conflict do nothing; insert into t values (9, null) on conflict (f(a)) do nothing; insert into t values (9, -9) on conflict (f(a)) do update set id = t.id + excluded.id returning *; insert into t values (9, 8) on conflict (f(a)) do update set id = 99 returning *; insert into t values (10, 9), (11, -3), (12, 109) on conflict (f(a)) do nothing returning *; select * from t order by id;
+INSERT 0 0
+INSERT 0 0
+ id | a  
+----+----
+ 69 | -2
+(1 row)
+
+INSERT 0 1
+ id | a 
+----+---
+ 99 | 8
+(1 row)
+
+INSERT 0 1
+ id | a 
+----+---
+ 10 | 9
+(1 row)
+
+INSERT 0 1
+ id | a  
+----+----
+ 10 |  9
+ 69 | -2
+ 99 |  8
+(3 rows)
+
+insert into t values (20, 20), (21, -1) on conflict (f(a)) do update set a = 20 returning *; delete from t where f(a) is null; insert into t values (22, null); insert into t values (23, null), (24, null) on conflict (f(a)) do update set id = 0; begin; delete from t where a is null; insert into t values (25, -4); rollback; select * from t order by id;
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(20) already exists.
+DELETE 1
+INSERT 0 1
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+BEGIN
+DELETE 1
+INSERT 0 1
+ROLLBACK
+ id | a 
+----+---
+ 10 | 9
+ 22 |  
+ 99 | 8
+(3 rows)
+
+copy t from stdin;
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(null) already exists.
+CONTEXT:  COPY t, line 2
+copy t from stdin;
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(31) already exists.
+CONTEXT:  COPY t, line 2
+create table d (id int, a int, b text); insert into d values (1, null, 'x'), (2, -1, 'x'); create unique index on d (f(a)) nulls not distinct; create unique index on d (pf(a)) nulls not distinct; create unique index on d (f(a), b) nulls not distinct; create unique index on d (f(a)); create unique index d2 on d (f(a), id) nulls not distinct; insert into d values (2, null, 'q'); insert into d values (3, null, null);
+CREATE TABLE
+INSERT 0 2
+ERROR:  could not create unique index "d_f_idx"
+DETAIL:  Key (public.f(a))=(null) is duplicated.
+ERROR:  could not create unique index "d_pf_idx"
+DETAIL:  Key (public.pf(a))=(null) is duplicated.
+ERROR:  could not create unique index "d_f_b_idx"
+DETAIL:  Key (public.f(a), b)=(null, x) is duplicated.
+CREATE INDEX
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "d2"
+DETAIL:  Key (f(a), id)=(null, 2) already exists.
+INSERT 0 1
+create table m (id int, a int, b text, c numeric); create unique index m_k on m (f(a), b, abs(c)) nulls not distinct;
+CREATE TABLE
+CREATE INDEX
+insert into m values (1, null, null, null); insert into m values (2, null, null, null); insert into m values (3, null, 'x', null); insert into m values (4, -1, 'x', null); insert into m values (5, 1, null, -2.0); insert into m values (6, 101, null, 2.00); insert into m values (7, 1, 'x', 2); insert into m values (8, 1, 'x', -2); insert into m values (9, null, null, 1); insert into m values (10, null, null, null) on conflict (f(a), b, abs(c)) do update set id = -m.id returning *; select * from m order by id;
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "m_k"
+DETAIL:  Key (f(a), b, abs(c))=(null, null, null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "m_k"
+DETAIL:  Key (f(a), b, abs(c))=(null, x, null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "m_k"
+DETAIL:  Key (f(a), b, abs(c))=(1, null, 2.00) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "m_k"
+DETAIL:  Key (f(a), b, abs(c))=(1, x, 2) already exists.
+INSERT 0 1
+ id | a | b | c 
+----+---+---+---
+ -1 |   |   |  
+(1 row)
+
+INSERT 0 1
+ id | a | b |  c   
+----+---+---+------
+ -1 |   |   |     
+  3 |   | x |     
+  5 | 1 |   | -2.0
+  7 | 1 | x |    2
+  9 |   |   |    1
+(5 rows)
+
+create table p (id int, a int, b int); create unique index p_f on p (f(a)) nulls not distinct where id > 10; insert into p values (1, null), (2, null), (11, null); insert into p values (12, null); insert into p values (3, null); update p set id = 13 where id = 1; update p set id = 5 where id = 11; update p set id = 13 where id = 1; select * from p order by id;
+CREATE TABLE
+CREATE INDEX
+INSERT 0 3
+ERROR:  duplicate key value violates unique constraint "p_f"
+DETAIL:  Key (f(a))=(null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "p_f"
+DETAIL:  Key (f(a))=(null) already exists.
+UPDATE 1
+UPDATE 1
+ id | a | b 
+----+---+---
+  2 |   |  
+  3 |   |  
+  5 |   |  
+ 13 |   |  
+(4 rows)
+
+create unique index p_b on p (b) nulls not distinct where id < 0; insert into p values (-1, 50, null); insert into p values (-2, 51, null); insert into p values (14, 52, null); create table p2 (id int, b int); insert into p2 values (1, null), (2, null); create unique index on p2 (b) nulls not distinct where id > 1; insert into p2 values (3, null); insert into p2 values (0, null); update p2 set id = 7 where id = 1; insert into p2 values (4, null) on conflict (b) where id > 1 do update set id = 40 returning *; select * from p2 order by id;
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "p_b"
+DETAIL:  Key (b)=(null) already exists.
+INSERT 0 1
+CREATE TABLE
+INSERT 0 2
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "p2_b_idx"
+DETAIL:  Key (b)=(null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "p2_b_idx"
+DETAIL:  Key (b)=(null) already exists.
+ id | b 
+----+---
+ 40 |  
+(1 row)
+
+INSERT 0 1
+ id | b 
+----+---
+  0 |  
+  1 |  
+ 40 |  
+(3 rows)
+
+create table g (id int, a int); create unique index g_f on g (pf(a)) nulls not distinct; insert into g values (1, null); insert into g values (2, -2); insert into g values (3, 3), (4, 103); insert into g select i, i from generate_series(1, 5) i; insert into g select i, -i from generate_series(1, 5) i; select * from g order by id;
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "g_f"
+DETAIL:  Key (pf(a))=(null) already exists.
+ERROR:  duplicate key value violates unique constraint "g_f"
+DETAIL:  Key (pf(a))=(3) already exists.
+INSERT 0 5
+ERROR:  duplicate key value violates unique constraint "g_f"
+DETAIL:  Key (pf(a))=(null) already exists.
+ id | a 
+----+---
+  1 |  
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | 5
+(6 rows)
+
+create table q (id int, a int) partition by list (id); create table q1 partition of q for values in (1); create table q2 (a int, id int); alter table q attach partition q2 for values in (2); create unique index on q (id, f(a)) nulls not distinct; insert into q values (1, null), (2, null); insert into q values (2, -1); insert into q values (1, -1) on conflict do nothing; update q set id = 1 where id = 2; select tableoid::regclass, * from q order by 2;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+CREATE INDEX
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "q2_id_f_idx"
+DETAIL:  Key (id, f(a))=(2, null) already exists.
+INSERT 0 0
+ERROR:  duplicate key value violates unique constraint "q1_id_f_idx"
+DETAIL:  Key (id, f(a))=(1, null) already exists.
+ tableoid | id | a 
+----------+----+---
+ q1       |  1 |  
+ q2       |  2 |  
+(2 rows)
+
+create table n (a int unique nulls not distinct, b int, unique nulls not distinct (a, b)); insert into n values (null, 1); insert into n values (null, 2); insert into n values (1, null); insert into n values (1, null);
+CREATE TABLE
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "n_a_key"
+DETAIL:  Key (a)=(null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "n_a_key"
+DETAIL:  Key (a)=(1) already exists.
+create table df (id int, a int, unique nulls not distinct (a) deferrable); insert into df values (1, null), (2, null); insert into df values (1, null), (2, 2); update df set a = case when a is null then 2 end; begin; set constraints all deferred; insert into df values (3, null); select count(*) from df; update df set a = 9 where id = 3; commit; begin; set constraints all deferred; insert into df values (4, null); commit; select * from df order by id;
+CREATE TABLE
+ERROR:  duplicate key value violates unique constraint "df_a_key"
+DETAIL:  Key (a)=(null) already exists.
+INSERT 0 2
+UPDATE 2
+BEGIN
+SET CONSTRAINTS
+INSERT 0 1
+ count 
+-------
+     3
+(1 row)
+
+UPDATE 1
+COMMIT
+BEGIN
+SET CONSTRAINTS
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "df_a_key"
+DETAIL:  Key (a)=(null) already exists.
+ id | a 
+----+---
+  1 | 2
+  2 |  
+  3 | 9
+(3 rows)
+
+create table r (a int); create unique index r_f on r (f(a)) nulls not distinct; insert into r values (-1), (1); reindex index r_f; reindex table r; insert into r values (-2); vacuum r; cluster r using r_f; insert into r values (-3); truncate r; insert into r values (-4); insert into r values (-5);
+CREATE TABLE
+CREATE INDEX
+INSERT 0 2
+REINDEX
+REINDEX
+ERROR:  duplicate key value violates unique constraint "r_f"
+DETAIL:  Key (f(a))=(null) already exists.
+VACUUM
+CLUSTER
+ERROR:  duplicate key value violates unique constraint "r_f"
+DETAIL:  Key (f(a))=(null) already exists.
+TRUNCATE TABLE
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "r_f"
+DETAIL:  Key (f(a))=(null) already exists.
+create table w (s text); create unique index w_l on w (lower(nullif(s, ''))) nulls not distinct; insert into w values (''), ('A'); insert into w values (null); insert into w values ('a'); insert into w values ('b'), (''); begin; insert into w values ('c'); savepoint x; delete from w where s = ''; insert into w values (null); rollback to x; insert into w values (null); rollback; select * from w order by s;
+CREATE TABLE
+CREATE INDEX
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "w_l"
+DETAIL:  Key (lower(NULLIF(s, ''::text)))=(null) already exists.
+ERROR:  duplicate key value violates unique constraint "w_l"
+DETAIL:  Key (lower(NULLIF(s, ''::text)))=(a) already exists.
+ERROR:  duplicate key value violates unique constraint "w_l"
+DETAIL:  Key (lower(NULLIF(s, ''::text)))=(null) already exists.
+BEGIN
+INSERT 0 1
+SAVEPOINT
+DELETE 1
+INSERT 0 1
+ROLLBACK
+ERROR:  duplicate key value violates unique constraint "w_l"
+DETAIL:  Key (lower(NULLIF(s, ''::text)))=(null) already exists.
+ROLLBACK
+ s 
+---
+ 
+ A
+(2 rows)
+
+merge into t using (values (-7), (77)) v(x) on t.id = v.x when not matched then insert values (v.x, v.x);
+ERROR:  duplicate key value violates unique constraint "t_f"
+DETAIL:  Key (f(a))=(null) already exists.
+create table a (id int, x int, y text); create unique index on a (x desc nulls last, lower(y) nulls first) nulls not distinct;
+CREATE TABLE
+CREATE INDEX
+insert into a values (1, null, null), (2, null, 'A'), (3, 1, null); insert into a values (4, null, null); insert into a values (4, null, 'a'); insert into a values (4, 1, null); insert into a values (4, 1, 'a'); select * from a order by id;
+INSERT 0 3
+ERROR:  duplicate key value violates unique constraint "a_x_lower_idx"
+DETAIL:  Key (x, lower(y))=(null, null) already exists.
+ERROR:  duplicate key value violates unique constraint "a_x_lower_idx"
+DETAIL:  Key (x, lower(y))=(null, a) already exists.
+ERROR:  duplicate key value violates unique constraint "a_x_lower_idx"
+DETAIL:  Key (x, lower(y))=(1, null) already exists.
+INSERT 0 1
+ id | x | y 
+----+---+---
+  1 |   | 
+  2 |   | A
+  3 | 1 | 
+  4 | 1 | a
+(4 rows)
+
+create table b (id int, x int, p int); create unique index b_i on b (x) include (p) nulls not distinct; insert into b values (1, null, 1); insert into b values (2, null, 2); insert into b values (2, null, 2) on conflict (x) do update set p = b.p + 10 returning *;
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "b_i"
+DETAIL:  Key (x)=(null) already exists.
+ id | x | p  
+----+---+----
+  1 |   | 11
+(1 row)
+
+INSERT 0 1
+create table c (id int, x numeric, y int[], z float8, u uuid, j jsonb); create unique index on c (x, y, z, u, j) nulls not distinct; insert into c values (1, 1.0, '{1,null}', 'nan', null, '{"a": 1}'); insert into c values (2, 1.00, '{1,null}', 'nan', null, '{"a": 1}'); insert into c values (2, 1.00, '{1}', 'nan', null, '{"a": 1}'); insert into c values (3), (4);
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "c_x_y_z_u_j_idx"
+DETAIL:  Key (x, y, z, u, j)=(1.00, {1,NULL}, NaN, null, {"a": 1}) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "c_x_y_z_u_j_idx"
+DETAIL:  Key (x, y, z, u, j)=(null, null, null, null, null) already exists.
+create type ct as (a int, b int); create table e (id int, x ct); create unique index on e (x) nulls not distinct; insert into e values (1, null); insert into e values (2, null); insert into e values (3, row(null, null)); insert into e values (4, row(null, null)); create type en as enum ('a', 'b'); create table e2 (x en, y int4range); create unique index on e2 (x, y) nulls not distinct; insert into e2 values (null, null), ('a', null); insert into e2 values (null, null); insert into e2 values ('a', null); insert into e2 values (null, '[1,2]'); insert into e2 values (null, '[1,3)');
+CREATE TYPE
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "e_x_idx"
+DETAIL:  Key (x)=(null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "e_x_idx"
+DETAIL:  Key (x)=((,)) already exists.
+CREATE TYPE
+CREATE TABLE
+CREATE INDEX
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "e2_x_y_idx"
+DETAIL:  Key (x, y)=(null, null) already exists.
+ERROR:  duplicate key value violates unique constraint "e2_x_y_idx"
+DETAIL:  Key (x, y)=(a, null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "e2_x_y_idx"
+DETAIL:  Key (x, y)=(null, [1,3)) already exists.
+create domain dn as text; create table dd (x dn, y dn); create unique index on dd (x, (y || 'x')) nulls not distinct; insert into dd values (null, null); insert into dd values (null, null); insert into dd values (null, 'a'); insert into dd values (null, 'a');
+CREATE DOMAIN
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "dd_x_expr_idx"
+DETAIL:  Key (x, (y::text || 'x'::text))=(null, null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "dd_x_expr_idx"
+DETAIL:  Key (x, (y::text || 'x'::text))=(null, ax) already exists.
+create table h (id int, x int, note text); create unique index on h (abs(x)) nulls not distinct; insert into h values (1, null, 'a'), (2, 2, 'b'); update h set note = note || 'z'; update h set note = note || 'z', x = x; update h set x = null; update h set x = case when x is null then 2 end; select * from h order by id; update h set x = 3 where x = 2; insert into h values (3, null, ''); insert into h values (3, 2, ''); insert into h values (4, -2, ''); select * from h order by id;
+CREATE TABLE
+CREATE INDEX
+INSERT 0 2
+UPDATE 2
+UPDATE 2
+ERROR:  duplicate key value violates unique constraint "h_abs_idx"
+DETAIL:  Key (abs(x))=(null) already exists.
+ERROR:  duplicate key value violates unique constraint "h_abs_idx"
+DETAIL:  Key (abs(x))=(2) already exists.
+ id | x | note 
+----+---+------
+  1 |   | azz
+  2 | 2 | bzz
+(2 rows)
+
+UPDATE 1
+ERROR:  duplicate key value violates unique constraint "h_abs_idx"
+DETAIL:  Key (abs(x))=(null) already exists.
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "h_abs_idx"
+DETAIL:  Key (abs(x))=(2) already exists.
+ id | x | note 
+----+---+------
+  1 |   | azz
+  2 | 3 | bzz
+  3 | 2 | 
+(3 rows)
+
+begin; update h set x = null where x = 3; rollback; begin; delete from h where x is null; insert into h values (9, null, 'n'); commit; insert into h values (10, null, 'n'); select * from h order by id;
+BEGIN
+ERROR:  duplicate key value violates unique constraint "h_abs_idx"
+DETAIL:  Key (abs(x))=(null) already exists.
+ROLLBACK
+BEGIN
+DELETE 1
+INSERT 0 1
+COMMIT
+ERROR:  duplicate key value violates unique constraint "h_abs_idx"
+DETAIL:  Key (abs(x))=(null) already exists.
+ id | x | note 
+----+---+------
+  2 | 3 | bzz
+  3 | 2 | 
+  9 |   | n
+(3 rows)
+
+create table k (x int); insert into k values (null), (1), (null); create unique index concurrently k_i on k (abs(x)) nulls not distinct; delete from k where x is null; drop index k_i; create unique index concurrently k_i on k (abs(x)) nulls not distinct; insert into k values (null); insert into k values (null); reindex index concurrently k_i; insert into k values (null);
+CREATE TABLE
+INSERT 0 3
+ERROR:  could not create unique index "k_i"
+DETAIL:  Key (abs(x))=(null) is duplicated.
+DELETE 2
+DROP INDEX
+CREATE INDEX
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "k_i"
+DETAIL:  Key (abs(x))=(null) already exists.
+REINDEX
+ERROR:  duplicate key value violates unique constraint "k_i"
+DETAIL:  Key (abs(x))=(null) already exists.
+create function noisy(int) returns int language plpgsql immutable as 'begin raise notice ''f(%)'', $1; return $1; end'; create table o (x int); create unique index on o (noisy(x)) nulls not distinct; insert into o values (null), (1); insert into o values (null); insert into o values (2);
+CREATE FUNCTION
+CREATE TABLE
+CREATE INDEX
+NOTICE:  f(<NULL>)
+NOTICE:  f(1)
+INSERT 0 2
+NOTICE:  f(<NULL>)
+ERROR:  duplicate key value violates unique constraint "o_noisy_idx"
+DETAIL:  Key (noisy(x))=(null) already exists.
+NOTICE:  f(2)
+INSERT 0 1
+create table xc (a int, b int, constraint xu unique nulls not distinct (a, b) deferrable initially deferred); begin; insert into xc values (null, 1), (null, 1); select count(*) from xc; delete from xc; insert into xc values (null, 1); commit; begin; insert into xc values (null, 1); commit; select * from xc; insert into xc values (null, 1) on conflict do nothing;
+CREATE TABLE
+BEGIN
+INSERT 0 2
+ count 
+-------
+     2
+(1 row)
+
+DELETE 2
+INSERT 0 1
+COMMIT
+BEGIN
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "xu"
+DETAIL:  Key (a, b)=(null, 1) already exists.
+ a | b 
+---+---
+   | 1
+(1 row)
+
+ERROR:  ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+explain (costs off) select * from h where abs(x) is null;
+              QUERY PLAN              
+--------------------------------------
+ Bitmap Heap Scan on h
+   Recheck Cond: (abs(x) IS NULL)
+   ->  Bitmap Index Scan on h_abs_idx
+         Index Cond: (abs(x) IS NULL)
+(4 rows)
+

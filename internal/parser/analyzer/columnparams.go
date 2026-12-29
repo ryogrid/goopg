@@ -12,6 +12,8 @@ import (
 type ColumnParams interface {
 	// Column is told of a reference that names a column.
 	Column(x *parser.ColumnRef)
+	// Ambiguous is told of one that names several columns, which is an error.
+	Ambiguous(x *parser.ColumnRef)
 	// Param reports whether x, which names no column, names a parameter.
 	Param(x *parser.ColumnRef) bool
 }

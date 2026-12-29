@@ -163,6 +163,7 @@ type joinlistProblem struct {
 	// the STATEMENT, not of a FROM subset.
 	neededCols      map[string]bool
 	neededColsKnown bool
+	neededWithout   func(implied map[string]bool) map[string]bool
 
 	// outputCols / outputColsKnown carry the statement's above-tree
 	// needed-column set (outputColumnNames) to `searchCtx`. Take2 P4-01
@@ -293,7 +294,8 @@ func planJoinlistSearch(jl joinlist, prob *joinlistProblem) (Node, *RelOptInfo, 
 			rebuildable = true
 		}
 	}
-	if rebuildable && r.info.table != nil && jl.nrels() == 1 {
+	only, _, _ := onlyMember(r.node)
+	if (rebuildable && r.info.table != nil || only != nil) && jl.nrels() == 1 {
 		r, err = prob.searchOneProblem([]joinlistRel{r}, prob.tupleFraction)
 		if err != nil {
 			return nil, nil, err
@@ -765,7 +767,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// leaves, now that the clause list and query pathkeys it reads exist.
 	s.target = prob.target
 	s.addCTEScanPathkeys()
-	s.neededCols, s.neededColsKnown = prob.neededCols, prob.neededColsKnown
+	s.neededCols, s.neededColsKnown, s.neededWithout = prob.neededCols, prob.neededColsKnown, prob.neededWithout
 	s.outputCols, s.outputColsKnown = prob.outputCols, prob.outputColsKnown
 	// Take2 P4-01 Slice 3: parent-aware narrowing is eligible only for the
 	// problem covering its statement's whole prefix (a strict sub-joinlist
@@ -799,6 +801,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0231: set_subquery_pathlist's further paths for derived and
 	// inlined-CTE leaves, now that their rels' consider_parallel holds.
 	s.addSubqueryLeafAltPaths()
+	if err := s.addOnlyMemberPaths(); err != nil {
+		return joinlistRel{}, err
+	}
 	s.addBaseRelPartialPaths()
 	// M0145-0004: `add_paths_to_append_rel`'s partial arm — hoist the
 	// Parallel Append candidate a marked UNION ALL leaf's nested scope
@@ -813,6 +818,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 	}
 	s.addBaseRelIndexPaths(prob.cat)
+	s.addPartitionPartialPaths()
 	// R121 Slice A(i): narrow the COST width triple on every base-rel scan
 	// path, in ONE sweep after all of them exist.
 	//
@@ -948,6 +954,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	}
 	if s.cp.enablePartitionwiseAggregate {
 		s.partitionOf(p.Rel) // of a single table; that of a join is known
+		if p.Rel != nil && p.Rel.targetApplied && p.Rel.part != nil {
+			s.applyTargetTo(p.Rel)
+		}
 	}
 	node := createPlanAtSearchRootRange(p, base, width, fill)
 	// M0146-0148: the sub-problem's ordered runner-up paths, rebuilt on
@@ -1057,6 +1066,7 @@ func subproblemAltTrees(p *Path, winner Node, base, width int, fill func(int) (S
 func buildSubproblemAltTree(q *Path, base, width int, fill func(int) (SchemaColumn, bool)) (r Node) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			raiseAgain(rec)
 			if dpTraceEnabled() {
 				fmt.Fprintf(os.Stderr, "DPPATH subproblem-alt declined: %v\n", rec)
 			}
@@ -1065,7 +1075,7 @@ func buildSubproblemAltTree(q *Path, base, width int, fill func(int) (SchemaColu
 	}()
 	r = createPlanAtSearchRootRange(q, base, width, fill)
 	if r != nil && q.Rel != nil {
-		applyECOrientation(r, q.Rel.ecWant)
+		finishSearched(r, q.Rel)
 	}
 	return r
 }

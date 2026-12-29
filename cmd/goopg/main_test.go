@@ -890,13 +890,14 @@ func TestStopDuringArchiveRecoveryLeavesRecoveryUnfinished(t *testing.T) {
 // TestStartRecoveryTargetLSNFatals pins goopg start's recovery_target_lsn
 // end-of-redo checks: a target the archive never reaches is FATAL
 // "recovery ended before configured recovery target was reached", and a
-// target inside the WAL initdb.Open already replayed is FATAL "requested
-// recovery stop point is before consistent recovery point". Neither
+// target in pg_wal of a server that crashed as a primary is FATAL "requested
+// recovery stop point is before consistent recovery point", since all of that
+// WAL is needed. Neither
 // promotes: recovery.signal stays and no new timeline appears.
 func TestStartRecoveryTargetLSNFatals(t *testing.T) {
 	for _, c := range []struct{ lsn, want string }{
 		{"FFFFFFFF/0", "FATAL: recovery ended before configured recovery target was reached"},
-		{"0/1", "FATAL: requested recovery stop point is before consistent recovery point"},
+		{"0/1", "FATAL:  requested recovery stop point is before consistent recovery point"},
 	} {
 		t.Run(c.lsn, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "data")

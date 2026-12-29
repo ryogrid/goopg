@@ -186,12 +186,12 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		fc.ResultType = multirangeElement(cat, exprType(fc.Args[0])).Name
 	}
 	if call.Proc == 0 && call.Operator == parser.OpUnknown && call.CastFrom == "" {
-		if t := exprType(fc).Name; t == UnknownTypeName && !parsefunc.IsPolymorphic(fn.Result) {
-			fc.ResultType = c.GoopgTypeName(fn.Result)
+		if t := exprType(fc).Name; t == UnknownTypeName {
+			fc.ResultType = resultTypeName(c, fn, given)
 		}
-		return coerceLiteralArgs(fc, fn, c, given, cat)
+		return coerceBuiltinArgs(fc, fn, c, given, cat)
 	}
-	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		actual := make([]uint32, len(given))
 		for i, g := range given {
 			actual[i] = g.Type
@@ -230,11 +230,27 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 	return nil
 }
 
-// coerceLiteralArgs gives the untyped literals among the arguments of a function that
-// the executor calls by name the types of the parameters. Such a function took '2'
-// for a number that is missing, and returned NULL.
-func coerceLiteralArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalog, given []parsefunc.Arg, cat catalog.Catalog) error {
-	if len(fn.Declared) < len(given) || !slices.ContainsFunc(fc.Args, func(a Expr) bool { return openLiteral(a) != nil }) {
+// IsBpchar tells whether e is a char(n) or a domain over it.
+func IsBpchar(e Expr, cat catalog.Catalog) bool {
+	c := parsefunc.NewCatalog(cat)
+	t := argTyper{c}.typeOf(e)
+	return t != 0 && t != parsefunc.UnknownOID && c.GetBaseType(t) == parsefunc.BpcharOID
+}
+
+// coerceBuiltinArgs is make_fn_arguments for a function that the executor calls by
+// name, as far as the executor cannot do it: untyped literals get the types of the
+// parameters ('2' was taken for a number that is missing), and char(n) loses its
+// padding when it becomes text.
+func coerceBuiltinArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalog, given []parsefunc.Arg, cat catalog.Catalog) error {
+	padded := func(i int) bool {
+		return given[i].Type != parsefunc.UnknownOID && c.GetBaseType(given[i].Type) == parsefunc.BpcharOID &&
+			(fn.Declared[i] == parsefunc.TextOID || fn.Declared[i] == parsefunc.NameOID)
+	}
+	todo := false
+	for i, a := range fc.Args {
+		todo = todo || i < len(fn.Declared) && (openLiteral(a) != nil || padded(i))
+	}
+	if len(fn.Declared) < len(given) || !todo {
 		return nil
 	}
 	actual := make([]uint32, len(given))
@@ -245,6 +261,10 @@ func coerceLiteralArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalo
 	args := slices.Clone(fc.Args)
 	for i := range args {
 		want := fn.Declared[i]
+		if padded(i) {
+			args[i] = &CastExpr{pos: args[i].Pos(), Operand: args[i], TargetType: c.GoopgTypeName(want), SourceType: "bpchar"}
+			continue
+		}
 		if parsefunc.IsPolymorphic(want) {
 			want = c.EnforceGenericTypeConsistency(slices.Clone(actual), slices.Clone(fn.Declared[:len(actual)]), want)
 		}
@@ -264,16 +284,21 @@ func coerceLiteralArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalo
 var operatorFunctionsByName = map[string]bool{
 	"array_append": true, "array_cat": true, "array_prepend": true, "json_extract_path": true, "json_extract_path_text": true,
 	"jsonb_extract_path": true, "jsonb_extract_path_text": true, "starts_with": true, "bitand": true, "bitcat": true, "bitnot": true,
-	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true,
+	"mul_d_interval": true, "bitor": true, "bitshiftleft": true, "bitshiftright": true, "bitxor": true, "tsquery_or": true,
 }
+
+const tsvectorOID, tsqueryOID = 3614, 3615
 
 // operatorOf is the built-in operator that uses the function, if the executor can run it
 // on operands of the declared types.
 func operatorOf(c *parsefunc.Catalog, fn *parsefunc.Function, args []Expr) parser.OpCode {
-	if len(args) != len(fn.Declared) || slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
+	if len(args) != len(fn.Declared) || len(args) == 0 {
 		return parser.OpUnknown
 	}
 	name := c.OperatorOfFunction(fn.OID)
+	if fn.Declared[0] == tsvectorOID || fn.Declared[0] == tsqueryOID {
+		return parser.OpUnknown // the operator is the call
+	}
 	if len(args) == 1 {
 		return map[string]parser.OpCode{"-": parser.OpUnaryNeg, "+": parser.OpUnaryPos, "~": parser.OpBitNot}[name]
 	}
@@ -304,4 +329,29 @@ func startsAndEnds(fc *FuncCall, cat catalog.Catalog) error {
 func checkExtract(e *ExtractExpr, cat catalog.Catalog) error {
 	field := &StringConst{Value: e.Field, Type: catalog.Type{Name: UnknownTypeName}}
 	return checkBuiltinCall(&FuncCall{pos: e.pos, Args: []Expr{field, e.Source}}, parser.ObjectName{Schema: "pg_catalog", Name: "extract"}, false, cat)
+}
+
+// resultTypeName is the type that a call of fn has for these arguments, "" if they
+// do not decide a polymorphic one.
+func resultTypeName(c *parsefunc.Catalog, fn *parsefunc.Function, given []parsefunc.Arg) string {
+	if !parsefunc.IsPolymorphic(fn.Result) {
+		return c.GoopgTypeName(fn.Result)
+	}
+	if len(given) != len(fn.Declared) {
+		return ""
+	}
+	actual := make([]uint32, len(given))
+	for i, g := range given {
+		actual[i] = g.Type
+	}
+	own := *fn
+	own.Declared = slices.Clone(fn.Declared)
+	if c.Enforce(&own, actual) != nil {
+		return ""
+	}
+	name := c.GoopgTypeName(own.Result)
+	if strings.HasSuffix(name, "]") {
+		return "" // see arrayCallResultType
+	}
+	return name
 }

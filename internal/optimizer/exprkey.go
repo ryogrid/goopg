@@ -51,11 +51,10 @@ import (
 // normalisations rather than being walked structurally.
 var parserExprType = reflect.TypeOf((*parser.Expr)(nil)).Elem()
 
-// maxStructuralKeyDepth bounds the walk. Real parse trees are nowhere near
-// this deep; the cap only exists so a pathological (or maliciously nested)
-// input cannot blow the stack. Cycles are handled separately and exactly, by
-// path-marking, so this is a backstop and not a correctness mechanism.
-const maxStructuralKeyDepth = 200
+// maxStructuralKeyDepth bounds the walk. The parser refuses what is deeper, and a key
+// that stopped earlier would be that of other expressions too. Cycles are handled
+// separately, by path-marking.
+const maxStructuralKeyDepth = parser.MaxWalkDepth
 
 // structuralExprKey builds a content-bearing key for an expression node that
 // parserExprKey's explicit switch does not enumerate. The key encodes the

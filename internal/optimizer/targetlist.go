@@ -739,7 +739,7 @@ func isTargetLeaf(n Node) bool {
 	switch x := n.(type) {
 	case *SetOp:
 		return isMemberAppend(x)
-	case *SubqueryScan, *CTEScan:
+	case *SubqueryScan, *CTEScan, *BitmapHeapScan:
 		return true
 	}
 	kids, _ := planChildNodes(n)
@@ -1544,6 +1544,9 @@ func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]Output
 	if flags&(listExact|listSmall) != 0 || w.joinedMembers {
 		return nil, false
 	}
+	if x, ok := n.(interface{ isLoneMember() bool }); ok && x.isLoneMember() {
+		return nil, false
+	}
 	dropped := false
 	switch x := n.(type) {
 	case *SeqScan:
@@ -1564,7 +1567,7 @@ func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]Output
 		}
 		dropped = tableDropsColumn(x.Table)
 	case *ForeignScan:
-		if x.Rels != nil || x.LockParentOID != 0 || x.InheritParentOID != 0 {
+		if x.Rels != nil || x.alone || x.LockParentOID != 0 || x.InheritParentOID != 0 {
 			return nil, false
 		}
 		dropped = tableDropsColumn(x.Table)
@@ -1861,6 +1864,7 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 	for _, q := range joinQuals(n) {
 		below = w.readsFrom(below, q, n, w.pair(left, right))
 	}
+	below = w.constJoinReads(below, constJoinsAt(n), left, right)
 	below = w.parameters(below, left, right)
 	leftFlags, rightFlags := 0, 0
 	first, second := left, right
@@ -1964,10 +1968,15 @@ func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int)
 			}
 		}
 	}
-	ranges := func(idx *catalog.Index, prefix []Expr, low, high Expr) {
-		keys(idx, prefix, 0)
-		keys(idx, []Expr{low}, len(prefix))
-		keys(idx, []Expr{high}, len(prefix))
+	arrays := func(idx *catalog.Index, array []Expr, tail []SAOPTailKey, first int) {
+		for _, k := range array {
+			keys(idx, []Expr{k}, first)
+		}
+		for i, t := range tail {
+			for _, k := range t.Keys {
+				keys(idx, []Expr{k}, first+1+i)
+			}
+		}
 	}
 	switch x := n.(type) {
 	case nil:
@@ -1983,11 +1992,16 @@ func (w *targetWalker) paramColumns(list []OutputEntry, left, n Node, depth int)
 	case *IndexScan:
 		keys(x.Index, []Expr{x.Key}, 0)
 		keys(x.Index, x.Keys, x.SkipPrefix)
-		ranges(x.Index, x.RangePrefix, x.LowKey, x.HighKey)
+		keys(x.Index, x.RangePrefix, 0)
+		arrays(x.Index, x.SAOPKeys, x.SAOPTail, len(x.RangePrefix))
+		keys(x.Index, []Expr{x.LowKey}, x.boundColumn())
+		keys(x.Index, []Expr{x.HighKey}, x.boundColumn())
 	case *IndexOnlyScan:
 		keys(x.Index, []Expr{x.Key}, 0)
 		keys(x.Index, x.Keys, 0)
-		ranges(x.Index, nil, x.LowKey, x.HighKey)
+		arrays(x.Index, x.SAOPKeys, x.SAOPTail, len(x.Keys))
+		keys(x.Index, []Expr{x.LowKey}, x.boundColumn())
+		keys(x.Index, []Expr{x.HighKey}, x.boundColumn())
 	}
 	kids, _ := planChildNodes(n)
 	for _, k := range kids {
@@ -2018,6 +2032,16 @@ func joinQuals(n Node) []Expr {
 		add(x.Predicate)
 	}
 	return quals
+}
+
+func constJoinsAt(n Node) []constJoin {
+	switch x := n.(type) {
+	case *Join:
+		return x.constJoins
+	case *NestedLoopIndexJoin:
+		return x.constJoins
+	}
+	return nil
 }
 
 // tableDropsColumn reports a dropped column: build_physical_tlist gives up then.
@@ -2118,9 +2142,15 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 			for _, q := range joinQuals(x) {
 				add(q, n, w.pair(x.Left, x.Right))
 			}
+			for i, c := range x.constJoins {
+				clauses = append(clauses, clause{c.pos, w.constJoinReads(nil, x.constJoins[i:i+1], x.Left, x.Right)})
+			}
 		case *NestedLoopIndexJoin:
 			for _, q := range joinQuals(x) {
 				add(q, n, w.pair(x.Outer, x.Inner))
+			}
+			for i, c := range x.constJoins {
+				clauses = append(clauses, clause{c.pos, w.constJoinReads(nil, x.constJoins[i:i+1], x.Outer, x.Inner)})
 			}
 			clauses = append(clauses, clause{reads: w.parameters(nil, x.Outer, x.Inner)})
 		case *Filter:
@@ -2215,7 +2245,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		var list []OutputEntry
 		for _, e := range below {
 			if e.Home == Node(x) { // computed by each member
-				list = append(list, OutputEntry{Expr: e.Expr, Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
+				list = append(list, OutputEntry{Expr: overAppend(e, x, columns), Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
 				continue
 			}
 			at := slices.IndexFunc(columns, func(c OutputEntry) bool { return sameEntry(c, e) })
@@ -2233,6 +2263,23 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		w.walk(m, list, nil, listExact, true)
 	}
 	return out
+}
+
+// overAppend is the expression of e over the row of x, whose entries are columns.
+// It can be over another row with the columns of x: that of a projection above it.
+func overAppend(e OutputEntry, x *SetOp, columns []OutputEntry) Expr {
+	if e.Over == nil || e.Over == Node(x) {
+		return e.Expr
+	}
+	moved, ok := moveColumns(e.Expr, func(i int) (int, bool) {
+		c, known := EntryOf(e.Over, i)
+		at := slices.IndexFunc(columns, func(o OutputEntry) bool { return sameEntry(o, c) })
+		return at, known && at >= 0
+	})
+	if !ok {
+		return e.Expr
+	}
+	return moved
 }
 
 // appendMemberRTIDs has the RTIDs of the partitioned tables of x for those of the

@@ -1,0 +1,1503 @@
+-- || with operands from functions, chains, parameters, views, stored expressions and functions:
+-- the operator follows from the types and not from what the values look like.
+\set VERBOSITY terse
+create domain dj as jsonb; create domain dt as text;
+CREATE DOMAIN
+CREATE DOMAIN
+create table s (n int, o jsonb, a jsonb, js json, t text, ia int[], ta text[], b bytea, vb varbit, tv tsvector, tq tsquery, r int4range, dj dj, dt dt, d date);
+CREATE TABLE
+insert into s values (1, '{"k": [1], "n": 2}', '[7]', '{"k": [2]}', 'k', '{1,2}', '{k,n}', 'ab', '1100', 'a:1 b:2', 'a & b', '[1,5)', '[8]', 'dt', '2020-01-02');
+INSERT 0 1
+prepare p1 as select o || $1 || jsonb_build_array(n), jsonb_build_array(n) || $2, $3 || (o #> '{k}') || '[3]', ta || $4, $5::text || jsonb_build_array(n), pg_typeof(o || $1) from s;
+PREPARE
+execute p1('[3]', '{"z": 1}', '[0]', '{y}', 'x');
+          ?column?          |   ?column?    | ?column?  | ?column? | ?column? | pg_typeof 
+----------------------------+---------------+-----------+----------+----------+-----------
+ [{"k": [1], "n": 2}, 3, 1] | [1, {"z": 1}] | [0, 1, 3] | {k,n,y}  | x[1]     | jsonb
+(1 row)
+
+prepare p2 as select t || $1, $1 || js, $2 || strip(tv), b || $3, vb || $4 from s; execute p2('{x}', 'c', '\x41', '101');
+PREPARE
+ ?column? |   ?column?    |  ?column?   | ?column? | ?column? 
+----------+---------------+-------------+----------+----------
+ k{x}     | {x}{"k": [2]} | 'a' 'b' 'c' | \x616241 | 1100101
+(1 row)
+
+select o || $1 || jsonb_build_array(n), jsonb_build_array(n) || $2 from s \bind '[3]' '{"z": 1}' \g
+          ?column?          |   ?column?    
+----------------------------+---------------
+ [{"k": [1], "n": 2}, 3, 1] | [1, {"z": 1}]
+(1 row)
+
+select $1 || (o #> '{k}') || $2, ia || $3, $4 || t || d from s \bind '[0]' '[3]' '{4}' '{z}' \g
+ ?column?  | ?column? |    ?column?    
+-----------+----------+----------------
+ [0, 1, 3] | {1,2,4}  | {z}k2020-01-02
+(1 row)
+
+select $1::jsonb || jsonb_build_array($2::text), $3::text || jsonb_build_array(1) \bind '[0]' 'v' 'x' \g
+ ?column? | ?column? 
+----------+----------
+ [0, "v"] | x[1]
+(1 row)
+
+\bind '[0]'
+select $1 || jsonb_build_array(1), jsonb_build_array(1) || $1
+\g
+ ?column? | ?column? 
+----------+----------
+ [0, 1]   | [1, 0]
+(1 row)
+
+create view v as select '[1]' || jsonb_build_array(n) || '[3]' as x, a || (o #> '{k}') as y, t || js as z, strip(tv) || 'c' as w, ta || t as u, d || t as dd, dj || '[1]' as dj, '{q}' || js as q from s;
+CREATE VIEW
+select * from v; \d+ v
+     x     |   y    |      z      |      w      |    u    |     dd      |   dj   |       q       
+-----------+--------+-------------+-------------+---------+-------------+--------+---------------
+ [1, 1, 3] | [7, 1] | k{"k": [2]} | 'a' 'b' 'c' | {k,n,k} | 2020-01-02k | [8, 1] | {q}{"k": [2]}
+(1 row)
+
+                               View "public.v"
+ Column |   Type   | Collation | Nullable | Default | Storage  | Description 
+--------+----------+-----------+----------+---------+----------+-------------
+ x      | jsonb    |           |          |         | extended | 
+ y      | jsonb    |           |          |         | extended | 
+ z      | text     |           |          |         | extended | 
+ w      | tsvector |           |          |         | extended | 
+ u      | text[]   |           |          |         | extended | 
+ dd     | text     |           |          |         | extended | 
+ dj     | jsonb    |           |          |         | extended | 
+ q      | text     |           |          |         | extended | 
+View definition:
+ SELECT ('[1]'::jsonb || jsonb_build_array(n)) || '[3]'::jsonb AS x,
+    a || (o #> '{k}'::text[]) AS y,
+    t || js AS z,
+    strip(tv) || '''c'''::tsvector AS w,
+    ta || t AS u,
+    d || t AS dd,
+    dj::jsonb || '[1]'::jsonb AS dj,
+    '{q}'::text || js AS q
+   FROM s;
+
+select x || '[4]', y || x, z || '{a}', w || 'd', '[0]' || x || '[5]' from v;
+   ?column?   |    ?column?     |    ?column?    |    ?column?     |    ?column?     
+--------------+-----------------+----------------+-----------------+-----------------
+ [1, 1, 3, 4] | [7, 1, 1, 1, 3] | k{"k": [2]}{a} | 'a' 'b' 'c' 'd' | [0, 1, 1, 3, 5]
+(1 row)
+
+create table g (j jsonb, t text, r int4range, c jsonb generated always as ('[0]' || jsonb_build_array(j) || '[9]') stored, d text generated always as (t || jsonb_build_array(j)) stored, e jsonb default '[1]' || jsonb_build_array(2) || '[3]', check ((j || jsonb_build_array(1) || '[2]') <> '[5, 1, 2]'));
+ERROR:  generation expression is not immutable
+insert into g (j, t) values ('[1]', '{x}'); insert into g (j) values ('[5]'); select * from g;
+ERROR:  relation "g" does not exist at character 13
+ERROR:  relation "g" does not exist at character 13
+ERROR:  relation "g" does not exist at character 15
+create index gi on g ((j || jsonb_build_array(t) || '[2]'));
+ERROR:  relation "g" does not exist
+create unique index gu on g ((('[0]' || jsonb_build_array(j)) || '[1]'));
+ERROR:  relation "g" does not exist
+insert into g (j, t) values ('[1]', '{x}');
+ERROR:  relation "g" does not exist at character 13
+set enable_seqscan = off;
+SET
+explain (costs off) select t from g where j || jsonb_build_array(t) || '[2]' = '[1, "{x}", 2]';
+ERROR:  relation "g" does not exist at character 35
+select t from g where j || jsonb_build_array(t) || '[2]' = '[1, "{x}", 2]';
+ERROR:  relation "g" does not exist at character 15
+reset enable_seqscan; \d g
+RESET
+error: Did not find any relation named "g".
+create function sf(j jsonb, t text) returns jsonb language sql as $$ select '[1]' || jsonb_build_array(j) || '[3]' $$;
+CREATE FUNCTION
+create function sf2(j jsonb, t text) returns text language sql as $$ select t || jsonb_build_array(j) || '{3}' $$;
+CREATE FUNCTION
+create function sa(j jsonb, t text) returns jsonb language sql immutable begin atomic select '[1]' || jsonb_build_array(j) || '[3]'; end;
+CREATE FUNCTION
+create function pa(anyelement) returns text language sql as $$ select '{x}' || $1::text || '{y}' $$;
+CREATE FUNCTION
+create function pc(x anyelement, y anyarray) returns anyarray language sql as $$ select x || y || x $$;
+CREATE FUNCTION
+select sf(a, t), sf2(a, '{x}'), sa(a, t), pa(a), pc(n, ia), pc(t, ta) from s;
+     sf      |     sf2     |     sa      |    pa     |    pc     |    pc     
+-------------+-------------+-------------+-----------+-----------+-----------
+ [1, [7], 3] | {x}[[7]]{3} | [1, [7], 3] | {x}[7]{y} | {1,1,2,1} | {k,k,n,k}
+(1 row)
+
+select case when n = 1 then '[1]' || jsonb_build_array(2) else a end || '[3]', coalesce(null, a || jsonb_build_array(1)) || '[2]', (select '[1]' || jsonb_agg(n) || '[2]' from s), greatest(o #> '{k}', a) || '[1]' from s;
+ ?column?  | ?column?  | ?column?  | ?column? 
+-----------+-----------+-----------+----------
+ [1, 2, 3] | [7, 1, 2] | [1, 1, 2] | [7, 1]
+(1 row)
+
+select '[0]' || jsonb_agg(a || jsonb_build_array(n)) || '[9]', '{x}' || string_agg(t, ',') || '{y}', '{x}' || json_agg(n) || '{y}', max(n) || '{x}' from s group by t;
+    ?column?    | ?column? | ?column?  | ?column? 
+----------------+----------+-----------+----------
+ [0, [7, 1], 9] | {x}k{y}  | {x}[1]{y} | 1{x}
+(1 row)
+
+select '[0]' || jsonb_agg(a) over () || '[9]', '[0]' || to_jsonb(row_number() over ()) || '[9]' from s;
+  ?column?   | ?column?  
+-------------+-----------
+ [0, [7], 9] | [0, 1, 9]
+(1 row)
+
+select 1 from s where '[1]' || jsonb_build_array(2) || '[3]' = '[1,2,3]' group by a || jsonb_build_array(1) having '[1]' || jsonb_agg(n) = '[1,1]' order by a || jsonb_build_array(1);
+ ?column? 
+----------
+        1
+(1 row)
+
+update s set o = o || jsonb_build_object('u', n) || '{"w": 1}', a = '[1]' || jsonb_build_array(2) || '[3]' returning o, a, a || jsonb_build_array(n) || '[4]';
+                 o                  |     a     |    ?column?     
+------------------------------------+-----------+-----------------
+ {"k": [1], "n": 2, "u": 1, "w": 1} | [1, 2, 3] | [1, 2, 3, 1, 4]
+(1 row)
+
+UPDATE 1
+merge into s using (values (1)) v(n) on s.n = v.n when matched then update set a = '[0]' || jsonb_build_array(v.n) || '[9]' returning a;
+     a     
+-----------
+ [0, 1, 9]
+(1 row)
+
+MERGE 1
+with recursive w(i, j) as (select 1, '[]'::jsonb union all select i + 1, j || jsonb_build_array(i) || '[0]' from w where i < 3) select * from w;
+ i |      j       
+---+--------------
+ 1 | []
+ 2 | [1, 0]
+ 3 | [1, 0, 2, 0]
+(3 rows)
+
+select x, x || (select jsonb_build_array(1)) || '[2]' from (select '[1]' || jsonb_build_array(2) as x) q;
+   x    |   ?column?   
+--------+--------------
+ [1, 2] | [1, 2, 1, 2]
+(1 row)
+
+values ('[1]' || jsonb_build_array(2) || '[3]'), ('[4]');
+  column1  
+-----------
+ [1, 2, 3]
+ [4]
+(2 rows)
+
+select textcat('{a}', 'b'), textcat(t, '{b}'), jsonb_concat(a, '[1]'), jsonb_concat('[1]', '[2]'), byteacat(b, '\x41'), tsvector_concat(tv, 'c'), tsquery_or(tq, 'c'), array_cat(ta, '{z}'), array_append(ta, 'z'), bitcat(vb, vb) from s;
+ textcat | textcat | jsonb_concat | jsonb_concat | byteacat | tsvector_concat |   tsquery_or    | array_cat | array_append |  bitcat  
+---------+---------+--------------+--------------+----------+-----------------+-----------------+-----------+--------------+----------
+ {a}b    | k{b}    | [0, 1, 9, 1] | [1, 2]       | \x616241 | 'a':1 'b':2 'c' | 'a' & 'b' | 'c' | {k,n,z}   | {k,n,z}      | 11001100
+(1 row)
+
+select '{a}' || 'b', '{a}'::text || 'b', 'a' || '{b}'::text, '{1}'::int[] || 2, 1 || '{2}'::int[], null || '{a}'::text[], array[1, 2] || 3.5, '[1]'::json || 'x', null || jsonb_build_array(1), jsonb_build_array(1) || null;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column?  | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+-----------+----------+----------+----------
+ {a}b     | {a}b     | a{b}     | {1,2}    | {1,2}    | {a}      | {1,2,3.5} | [1]x     |          | 
+(1 row)
+
+select row(1, 2) || 'x', 'x' || s::text, s || '{x}' from s;
+ ?column? |                                                                             ?column?                                                                              |                                                                              ?column?                                                                               
+----------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ (1,2)x   | x(1,"{""k"": [1], ""n"": 2, ""u"": 1, ""w"": 1}","[0, 1, 9]","{""k"": [2]}",k,"{1,2}","{k,n}","\\x6162",1100,"'a':1 'b':2","'a' & 'b'","[1,5)",[8],dt,2020-01-02) | (1,"{""k"": [1], ""n"": 2, ""u"": 1, ""w"": 1}","[0, 1, 9]","{""k"": [2]}",k,"{1,2}","{k,n}","\\x6162",1100,"'a':1 'b':2","'a' & 'b'","[1,5)",[8],dt,2020-01-02){x}
+(1 row)
+
+select a || 1 from s; select a || js from s; select js || js from s; select b || n from s; select d || n from s; select 'k' || a from s; select ia || 'x' from s; select ia || a from s;
+ERROR:  operator does not exist: jsonb || integer at character 10
+ERROR:  operator does not exist: jsonb || json at character 10
+ERROR:  operator does not exist: json || json at character 11
+ERROR:  operator does not exist: bytea || integer at character 10
+ERROR:  operator does not exist: date || integer at character 10
+ERROR:  invalid input syntax for type json at character 8
+ERROR:  malformed array literal: "x" at character 14
+ERROR:  operator does not exist: integer[] || jsonb at character 11
+create table bad as select a || n from s;
+ERROR:  operator does not exist: jsonb || integer at character 30
+prepare p3 as select $1 || $2; execute p3('{a}', 'b');
+PREPARE
+ ?column? 
+----------
+ {a}b
+(1 row)
+
+do $$ declare e jsonb := '[]'; j jsonb := '[7]'; i int := 5; t text; begin t := e || case when i > 3 then jsonb_build_array(i) else j end; raise notice '%', t; end $$;
+NOTICE:  [5]
+DO
+do $$ declare e jsonb := '[]'; j jsonb := '[7]'; o jsonb := '{"k": 1}'; b jsonb; begin b := e || (o -> 'k') || (j -> 0); raise notice '%', b; end $$;
+NOTICE:  [1, 7]
+DO
+do $$ declare e jsonb := '[]'; j jsonb := '[7]'; o jsonb := '{"k": 1}'; b jsonb; begin b := (j -> 0); raise notice '%', b;  b := e || (j -> 0); raise notice '%', b; end $$;
+NOTICE:  7
+NOTICE:  [7]
+DO
+do $$ declare x json; begin x := '[1]' || jsonb_build_array(2) || '[3]'; raise notice '%', x; end $$;
+NOTICE:  [1, 2, 3]
+DO
+do $$ declare x json; e jsonb := '[]'; begin x := e || coalesce(e, '[1]') || nullif(e, '[2]') || greatest(e, '[3]'); raise notice '%', x; end $$;
+NOTICE:  [3]
+DO
+create table m (a int[], b text[], c char(4), d date, i interval, n numeric(5,2), f float8, y bytea, bo bool);
+CREATE TABLE
+do $$ declare a int[] := '{1,2}'; b text[] := '{x,y}'; c char(4) := 'ab'; d date := '2020-01-02'; f float8 := 1.5; n numeric(5,2) := 2; y bytea := 'ab'; bo bool := true; t text; v varchar(5) := 'vv'; iv interval := '1 day'; r m; tm timestamp := '2020-01-02 03:04'; begin
+ t := a || 3; raise notice '%', t; t := b || c; raise notice '%', t; t := c || 'x'; raise notice '%', t; t := 'x' || c || v; raise notice '%', t; t := d || 'x' || f || n || bo; raise notice '%', t; t := y || 'z'; raise notice '%', t; t := y || y; raise notice '%', t; t := iv || 'x' || tm; raise notice '%', t; t := 'x' || a[1] || b[2] || a::text; raise notice '%', t; t := '{x}' || v; raise notice '%', t; t := v || '{y}' || '{z}'; raise notice '%', t; t := '{1}' || a; raise notice '%', t; t := null || v; raise notice '%', t; t := b || null; raise notice '%', t; r := row(a, b, c, d, iv, n, f, y, bo); t := 'r' || r; raise notice '%', t; t := r.a || r.a; raise notice '%', t; t := r.b || r.c || 'z'; raise notice '%', t; t := '{' || upper(v) || '}' || lower('Q'); raise notice '%', t; t := '{' || v || '}'; t := t || '{a}'; raise notice '%', t; t := 'n' || array_length(a, 1) || '/' || count(*) from (values (1)) z; raise notice '%', t; end $$;
+NOTICE:  {1,2,3}
+NOTICE:  {x,y,ab}
+NOTICE:  abx
+NOTICE:  xabvv
+NOTICE:  2020-01-02x1.52.00true
+NOTICE:  \x61627a
+NOTICE:  \x61626162
+NOTICE:  1 dayx2020-01-02 03:04:00
+NOTICE:  x1y{1,2}
+NOTICE:  {x}vv
+NOTICE:  vv{y}{z}
+NOTICE:  {1,1,2}
+NOTICE:  <NULL>
+NOTICE:  {x,y}
+NOTICE:  r("{1,2}","{x,y}","ab  ",2020-01-02,"1 day",2.00,1.5,"\\x6162",t)
+NOTICE:  {1,2,1,2}
+ERROR:  malformed array literal: "z" at character 20
+do $$ declare e jsonb := '[]'; begin raise notice '%', e || 1; end $$;
+ERROR:  operator does not exist: jsonb || integer at character 3
+select (jsonb_extract_path(o, 'k')) || '{4}' as x, pg_typeof((jsonb_extract_path(o, 'k')) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 40
+select '{4}' || (jsonb_extract_path(o, 'k')) as x, pg_typeof('{4}' || (jsonb_extract_path(o, 'k'))) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (jsonb_extract_path(o, 'k')) || '101' as x, pg_typeof('101' || (jsonb_extract_path(o, 'k')) || '101') from s;
+       x       | pg_typeof 
+---------------+-----------
+ [101, 1, 101] | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, 'k')) || '101' || (jsonb_extract_path(o, 'k')) as x, pg_typeof((jsonb_extract_path(o, 'k')) || '101' || (jsonb_extract_path(o, 'k'))) from s;
+      x      | pg_typeof 
+-------------+-----------
+ [1, 101, 1] | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, 'k')) || t as x, pg_typeof((jsonb_extract_path(o, 'k')) || t) from s;
+  x   | pg_typeof 
+------+-----------
+ [1]k | text
+(1 row)
+
+select t || (jsonb_extract_path(o, 'k')) as x, pg_typeof(t || (jsonb_extract_path(o, 'k'))) from s;
+  x   | pg_typeof 
+------+-----------
+ k[1] | text
+(1 row)
+
+select (jsonb_extract_path(o, 'k')) || null as x, pg_typeof((jsonb_extract_path(o, 'k')) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, 'k')) || a as x, pg_typeof((jsonb_extract_path(o, 'k')) || a) from s;
+      x       | pg_typeof 
+--------------+-----------
+ [1, 0, 1, 9] | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, 'k')) || ta as x, pg_typeof((jsonb_extract_path(o, 'k')) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 37
+select (jsonb_extract_path(o, variadic ta)) || '{4}' as x, pg_typeof((jsonb_extract_path(o, variadic ta)) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 48
+select '{4}' || (jsonb_extract_path(o, variadic ta)) as x, pg_typeof('{4}' || (jsonb_extract_path(o, variadic ta))) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (jsonb_extract_path(o, variadic ta)) || '101' as x, pg_typeof('101' || (jsonb_extract_path(o, variadic ta)) || '101') from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, variadic ta)) || '101' || (jsonb_extract_path(o, variadic ta)) as x, pg_typeof((jsonb_extract_path(o, variadic ta)) || '101' || (jsonb_extract_path(o, variadic ta))) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, variadic ta)) || t as x, pg_typeof((jsonb_extract_path(o, variadic ta)) || t) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select t || (jsonb_extract_path(o, variadic ta)) as x, pg_typeof(t || (jsonb_extract_path(o, variadic ta))) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (jsonb_extract_path(o, variadic ta)) || null as x, pg_typeof((jsonb_extract_path(o, variadic ta)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, variadic ta)) || a as x, pg_typeof((jsonb_extract_path(o, variadic ta)) || a) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (jsonb_extract_path(o, variadic ta)) || ta as x, pg_typeof((jsonb_extract_path(o, variadic ta)) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 45
+select (o #> '{k}') || '{4}' as x, pg_typeof((o #> '{k}') || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 24
+select '{4}' || (o #> '{k}') as x, pg_typeof('{4}' || (o #> '{k}')) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (o #> '{k}') || '101' as x, pg_typeof('101' || (o #> '{k}') || '101') from s;
+       x       | pg_typeof 
+---------------+-----------
+ [101, 1, 101] | jsonb
+(1 row)
+
+select (o #> '{k}') || '101' || (o #> '{k}') as x, pg_typeof((o #> '{k}') || '101' || (o #> '{k}')) from s;
+      x      | pg_typeof 
+-------------+-----------
+ [1, 101, 1] | jsonb
+(1 row)
+
+select (o #> '{k}') || t as x, pg_typeof((o #> '{k}') || t) from s;
+  x   | pg_typeof 
+------+-----------
+ [1]k | text
+(1 row)
+
+select t || (o #> '{k}') as x, pg_typeof(t || (o #> '{k}')) from s;
+  x   | pg_typeof 
+------+-----------
+ k[1] | text
+(1 row)
+
+select (o #> '{k}') || null as x, pg_typeof((o #> '{k}') || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (o #> '{k}') || a as x, pg_typeof((o #> '{k}') || a) from s;
+      x       | pg_typeof 
+--------------+-----------
+ [1, 0, 1, 9] | jsonb
+(1 row)
+
+select (o #> '{k}') || ta as x, pg_typeof((o #> '{k}') || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 21
+select (o -> 'k') || '{4}' as x, pg_typeof((o -> 'k') || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 22
+select '{4}' || (o -> 'k') as x, pg_typeof('{4}' || (o -> 'k')) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (o -> 'k') || '101' as x, pg_typeof('101' || (o -> 'k') || '101') from s;
+       x       | pg_typeof 
+---------------+-----------
+ [101, 1, 101] | jsonb
+(1 row)
+
+select (o -> 'k') || '101' || (o -> 'k') as x, pg_typeof((o -> 'k') || '101' || (o -> 'k')) from s;
+      x      | pg_typeof 
+-------------+-----------
+ [1, 101, 1] | jsonb
+(1 row)
+
+select (o -> 'k') || t as x, pg_typeof((o -> 'k') || t) from s;
+  x   | pg_typeof 
+------+-----------
+ [1]k | text
+(1 row)
+
+select t || (o -> 'k') as x, pg_typeof(t || (o -> 'k')) from s;
+  x   | pg_typeof 
+------+-----------
+ k[1] | text
+(1 row)
+
+select (o -> 'k') || null as x, pg_typeof((o -> 'k') || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (o -> 'k') || a as x, pg_typeof((o -> 'k') || a) from s;
+      x       | pg_typeof 
+--------------+-----------
+ [1, 0, 1, 9] | jsonb
+(1 row)
+
+select (o -> 'k') || ta as x, pg_typeof((o -> 'k') || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 19
+select (to_jsonb(t)) || '{4}' as x, pg_typeof((to_jsonb(t)) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 25
+select '{4}' || (to_jsonb(t)) as x, pg_typeof('{4}' || (to_jsonb(t))) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (to_jsonb(t)) || '101' as x, pg_typeof('101' || (to_jsonb(t)) || '101') from s;
+        x        | pg_typeof 
+-----------------+-----------
+ [101, "k", 101] | jsonb
+(1 row)
+
+select (to_jsonb(t)) || '101' || (to_jsonb(t)) as x, pg_typeof((to_jsonb(t)) || '101' || (to_jsonb(t))) from s;
+        x        | pg_typeof 
+-----------------+-----------
+ ["k", 101, "k"] | jsonb
+(1 row)
+
+select (to_jsonb(t)) || t as x, pg_typeof((to_jsonb(t)) || t) from s;
+  x   | pg_typeof 
+------+-----------
+ "k"k | text
+(1 row)
+
+select t || (to_jsonb(t)) as x, pg_typeof(t || (to_jsonb(t))) from s;
+  x   | pg_typeof 
+------+-----------
+ k"k" | text
+(1 row)
+
+select (to_jsonb(t)) || null as x, pg_typeof((to_jsonb(t)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (to_jsonb(t)) || a as x, pg_typeof((to_jsonb(t)) || a) from s;
+       x        | pg_typeof 
+----------------+-----------
+ ["k", 0, 1, 9] | jsonb
+(1 row)
+
+select (to_jsonb(t)) || ta as x, pg_typeof((to_jsonb(t)) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 22
+select (jsonb_set(o, '{k}', '2')) || '{4}' as x, pg_typeof((jsonb_set(o, '{k}', '2')) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 38
+select '{4}' || (jsonb_set(o, '{k}', '2')) as x, pg_typeof('{4}' || (jsonb_set(o, '{k}', '2'))) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (jsonb_set(o, '{k}', '2')) || '101' as x, pg_typeof('101' || (jsonb_set(o, '{k}', '2')) || '101') from s;
+                      x                       | pg_typeof 
+----------------------------------------------+-----------
+ [101, {"k": 2, "n": 2, "u": 1, "w": 1}, 101] | jsonb
+(1 row)
+
+select (jsonb_set(o, '{k}', '2')) || '101' || (jsonb_set(o, '{k}', '2')) as x, pg_typeof((jsonb_set(o, '{k}', '2')) || '101' || (jsonb_set(o, '{k}', '2'))) from s;
+                                     x                                     | pg_typeof 
+---------------------------------------------------------------------------+-----------
+ [{"k": 2, "n": 2, "u": 1, "w": 1}, 101, {"k": 2, "n": 2, "u": 1, "w": 1}] | jsonb
+(1 row)
+
+select (jsonb_set(o, '{k}', '2')) || t as x, pg_typeof((jsonb_set(o, '{k}', '2')) || t) from s;
+                 x                 | pg_typeof 
+-----------------------------------+-----------
+ {"k": 2, "n": 2, "u": 1, "w": 1}k | text
+(1 row)
+
+select t || (jsonb_set(o, '{k}', '2')) as x, pg_typeof(t || (jsonb_set(o, '{k}', '2'))) from s;
+                 x                 | pg_typeof 
+-----------------------------------+-----------
+ k{"k": 2, "n": 2, "u": 1, "w": 1} | text
+(1 row)
+
+select (jsonb_set(o, '{k}', '2')) || null as x, pg_typeof((jsonb_set(o, '{k}', '2')) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (jsonb_set(o, '{k}', '2')) || a as x, pg_typeof((jsonb_set(o, '{k}', '2')) || a) from s;
+                      x                      | pg_typeof 
+---------------------------------------------+-----------
+ [{"k": 2, "n": 2, "u": 1, "w": 1}, 0, 1, 9] | jsonb
+(1 row)
+
+select (jsonb_set(o, '{k}', '2')) || ta as x, pg_typeof((jsonb_set(o, '{k}', '2')) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 35
+select (json_extract_path(js, 'k')) || '{4}' as x, pg_typeof((json_extract_path(js, 'k')) || '{4}') from s;
+   x    | pg_typeof 
+--------+-----------
+ [2]{4} | text
+(1 row)
+
+select '{4}' || (json_extract_path(js, 'k')) as x, pg_typeof('{4}' || (json_extract_path(js, 'k'))) from s;
+   x    | pg_typeof 
+--------+-----------
+ {4}[2] | text
+(1 row)
+
+select '101' || (json_extract_path(js, 'k')) || '101' as x, pg_typeof('101' || (json_extract_path(js, 'k')) || '101') from s;
+     x     | pg_typeof 
+-----------+-----------
+ 101[2]101 | text
+(1 row)
+
+select (json_extract_path(js, 'k')) || '101' || (json_extract_path(js, 'k')) as x, pg_typeof((json_extract_path(js, 'k')) || '101' || (json_extract_path(js, 'k'))) from s;
+     x     | pg_typeof 
+-----------+-----------
+ [2]101[2] | text
+(1 row)
+
+select (json_extract_path(js, 'k')) || t as x, pg_typeof((json_extract_path(js, 'k')) || t) from s;
+  x   | pg_typeof 
+------+-----------
+ [2]k | text
+(1 row)
+
+select t || (json_extract_path(js, 'k')) as x, pg_typeof(t || (json_extract_path(js, 'k'))) from s;
+  x   | pg_typeof 
+------+-----------
+ k[2] | text
+(1 row)
+
+select (json_extract_path(js, 'k')) || null as x, pg_typeof((json_extract_path(js, 'k')) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (json_extract_path(js, 'k')) || a as x, pg_typeof((json_extract_path(js, 'k')) || a) from s;
+ERROR:  operator does not exist: json || jsonb at character 37
+select (json_extract_path(js, 'k')) || ta as x, pg_typeof((json_extract_path(js, 'k')) || ta) from s;
+ERROR:  operator does not exist: json || text[] at character 37
+select (json_build_array(n)) || '{4}' as x, pg_typeof((json_build_array(n)) || '{4}') from s;
+   x    | pg_typeof 
+--------+-----------
+ [1]{4} | text
+(1 row)
+
+select '{4}' || (json_build_array(n)) as x, pg_typeof('{4}' || (json_build_array(n))) from s;
+   x    | pg_typeof 
+--------+-----------
+ {4}[1] | text
+(1 row)
+
+select '101' || (json_build_array(n)) || '101' as x, pg_typeof('101' || (json_build_array(n)) || '101') from s;
+     x     | pg_typeof 
+-----------+-----------
+ 101[1]101 | text
+(1 row)
+
+select (json_build_array(n)) || '101' || (json_build_array(n)) as x, pg_typeof((json_build_array(n)) || '101' || (json_build_array(n))) from s;
+     x     | pg_typeof 
+-----------+-----------
+ [1]101[1] | text
+(1 row)
+
+select (json_build_array(n)) || t as x, pg_typeof((json_build_array(n)) || t) from s;
+  x   | pg_typeof 
+------+-----------
+ [1]k | text
+(1 row)
+
+select t || (json_build_array(n)) as x, pg_typeof(t || (json_build_array(n))) from s;
+  x   | pg_typeof 
+------+-----------
+ k[1] | text
+(1 row)
+
+select (json_build_array(n)) || null as x, pg_typeof((json_build_array(n)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (json_build_array(n)) || a as x, pg_typeof((json_build_array(n)) || a) from s;
+ERROR:  operator does not exist: json || jsonb at character 30
+select (json_build_array(n)) || ta as x, pg_typeof((json_build_array(n)) || ta) from s;
+ERROR:  operator does not exist: json || text[] at character 30
+select (js -> 'k') || '{4}' as x, pg_typeof((js -> 'k') || '{4}') from s;
+   x    | pg_typeof 
+--------+-----------
+ [2]{4} | text
+(1 row)
+
+select '{4}' || (js -> 'k') as x, pg_typeof('{4}' || (js -> 'k')) from s;
+   x    | pg_typeof 
+--------+-----------
+ {4}[2] | text
+(1 row)
+
+select '101' || (js -> 'k') || '101' as x, pg_typeof('101' || (js -> 'k') || '101') from s;
+     x     | pg_typeof 
+-----------+-----------
+ 101[2]101 | text
+(1 row)
+
+select (js -> 'k') || '101' || (js -> 'k') as x, pg_typeof((js -> 'k') || '101' || (js -> 'k')) from s;
+     x     | pg_typeof 
+-----------+-----------
+ [2]101[2] | text
+(1 row)
+
+select (js -> 'k') || t as x, pg_typeof((js -> 'k') || t) from s;
+  x   | pg_typeof 
+------+-----------
+ [2]k | text
+(1 row)
+
+select t || (js -> 'k') as x, pg_typeof(t || (js -> 'k')) from s;
+  x   | pg_typeof 
+------+-----------
+ k[2] | text
+(1 row)
+
+select (js -> 'k') || null as x, pg_typeof((js -> 'k') || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (js -> 'k') || a as x, pg_typeof((js -> 'k') || a) from s;
+ERROR:  operator does not exist: json || jsonb at character 20
+select (js -> 'k') || ta as x, pg_typeof((js -> 'k') || ta) from s;
+ERROR:  operator does not exist: json || text[] at character 20
+select (strip(tv)) || '{4}' as x, pg_typeof((strip(tv)) || '{4}') from s;
+       x       | pg_typeof 
+---------------+-----------
+ 'a' 'b' '{4}' | tsvector
+(1 row)
+
+select '{4}' || (strip(tv)) as x, pg_typeof('{4}' || (strip(tv))) from s;
+       x       | pg_typeof 
+---------------+-----------
+ 'a' 'b' '{4}' | tsvector
+(1 row)
+
+select '101' || (strip(tv)) || '101' as x, pg_typeof('101' || (strip(tv)) || '101') from s;
+       x       | pg_typeof 
+---------------+-----------
+ '101' 'a' 'b' | tsvector
+(1 row)
+
+select (strip(tv)) || '101' || (strip(tv)) as x, pg_typeof((strip(tv)) || '101' || (strip(tv))) from s;
+       x       | pg_typeof 
+---------------+-----------
+ '101' 'a' 'b' | tsvector
+(1 row)
+
+select (strip(tv)) || t as x, pg_typeof((strip(tv)) || t) from s;
+    x     | pg_typeof 
+----------+-----------
+ 'a' 'b'k | text
+(1 row)
+
+select t || (strip(tv)) as x, pg_typeof(t || (strip(tv))) from s;
+    x     | pg_typeof 
+----------+-----------
+ k'a' 'b' | text
+(1 row)
+
+select (strip(tv)) || null as x, pg_typeof((strip(tv)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | tsvector
+(1 row)
+
+select (strip(tv)) || a as x, pg_typeof((strip(tv)) || a) from s;
+ERROR:  operator does not exist: tsvector || jsonb at character 20
+select (strip(tv)) || ta as x, pg_typeof((strip(tv)) || ta) from s;
+ERROR:  operator does not exist: tsvector || text[] at character 20
+select (array_to_tsvector(ta)) || '{4}' as x, pg_typeof((array_to_tsvector(ta)) || '{4}') from s;
+       x       | pg_typeof 
+---------------+-----------
+ 'k' 'n' '{4}' | tsvector
+(1 row)
+
+select '{4}' || (array_to_tsvector(ta)) as x, pg_typeof('{4}' || (array_to_tsvector(ta))) from s;
+       x       | pg_typeof 
+---------------+-----------
+ 'k' 'n' '{4}' | tsvector
+(1 row)
+
+select '101' || (array_to_tsvector(ta)) || '101' as x, pg_typeof('101' || (array_to_tsvector(ta)) || '101') from s;
+       x       | pg_typeof 
+---------------+-----------
+ '101' 'k' 'n' | tsvector
+(1 row)
+
+select (array_to_tsvector(ta)) || '101' || (array_to_tsvector(ta)) as x, pg_typeof((array_to_tsvector(ta)) || '101' || (array_to_tsvector(ta))) from s;
+       x       | pg_typeof 
+---------------+-----------
+ '101' 'k' 'n' | tsvector
+(1 row)
+
+select (array_to_tsvector(ta)) || t as x, pg_typeof((array_to_tsvector(ta)) || t) from s;
+    x     | pg_typeof 
+----------+-----------
+ 'k' 'n'k | text
+(1 row)
+
+select t || (array_to_tsvector(ta)) as x, pg_typeof(t || (array_to_tsvector(ta))) from s;
+    x     | pg_typeof 
+----------+-----------
+ k'k' 'n' | text
+(1 row)
+
+select (array_to_tsvector(ta)) || null as x, pg_typeof((array_to_tsvector(ta)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | tsvector
+(1 row)
+
+select (array_to_tsvector(ta)) || a as x, pg_typeof((array_to_tsvector(ta)) || a) from s;
+ERROR:  operator does not exist: tsvector || jsonb at character 32
+select (array_to_tsvector(ta)) || ta as x, pg_typeof((array_to_tsvector(ta)) || ta) from s;
+ERROR:  operator does not exist: tsvector || text[] at character 32
+select (to_tsquery('simple', t)) || '{4}' as x, pg_typeof((to_tsquery('simple', t)) || '{4}') from s;
+      x      | pg_typeof 
+-------------+-----------
+ 'k' | '{4}' | tsquery
+(1 row)
+
+select '{4}' || (to_tsquery('simple', t)) as x, pg_typeof('{4}' || (to_tsquery('simple', t))) from s;
+      x      | pg_typeof 
+-------------+-----------
+ '{4}' | 'k' | tsquery
+(1 row)
+
+select '101' || (to_tsquery('simple', t)) || '101' as x, pg_typeof('101' || (to_tsquery('simple', t)) || '101') from s;
+          x          | pg_typeof 
+---------------------+-----------
+ '101' | 'k' | '101' | tsquery
+(1 row)
+
+select (to_tsquery('simple', t)) || '101' || (to_tsquery('simple', t)) as x, pg_typeof((to_tsquery('simple', t)) || '101' || (to_tsquery('simple', t))) from s;
+         x         | pg_typeof 
+-------------------+-----------
+ 'k' | '101' | 'k' | tsquery
+(1 row)
+
+select (to_tsquery('simple', t)) || t as x, pg_typeof((to_tsquery('simple', t)) || t) from s;
+  x   | pg_typeof 
+------+-----------
+ 'k'k | text
+(1 row)
+
+select t || (to_tsquery('simple', t)) as x, pg_typeof(t || (to_tsquery('simple', t))) from s;
+  x   | pg_typeof 
+------+-----------
+ k'k' | text
+(1 row)
+
+select (to_tsquery('simple', t)) || null as x, pg_typeof((to_tsquery('simple', t)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | tsquery
+(1 row)
+
+select (to_tsquery('simple', t)) || a as x, pg_typeof((to_tsquery('simple', t)) || a) from s;
+ERROR:  operator does not exist: tsquery || jsonb at character 34
+select (to_tsquery('simple', t)) || ta as x, pg_typeof((to_tsquery('simple', t)) || ta) from s;
+ERROR:  operator does not exist: tsquery || text[] at character 34
+select (tsquery_or(tq, tq)) || '{4}' as x, pg_typeof((tsquery_or(tq, tq)) || '{4}') from s;
+               x               | pg_typeof 
+-------------------------------+-----------
+ 'a' & 'b' | 'a' & 'b' | '{4}' | tsquery
+(1 row)
+
+select '{4}' || (tsquery_or(tq, tq)) as x, pg_typeof('{4}' || (tsquery_or(tq, tq))) from s;
+               x               | pg_typeof 
+-------------------------------+-----------
+ '{4}' | 'a' & 'b' | 'a' & 'b' | tsquery
+(1 row)
+
+select '101' || (tsquery_or(tq, tq)) || '101' as x, pg_typeof('101' || (tsquery_or(tq, tq)) || '101') from s;
+                   x                   | pg_typeof 
+---------------------------------------+-----------
+ '101' | 'a' & 'b' | 'a' & 'b' | '101' | tsquery
+(1 row)
+
+select (tsquery_or(tq, tq)) || '101' || (tsquery_or(tq, tq)) as x, pg_typeof((tsquery_or(tq, tq)) || '101' || (tsquery_or(tq, tq))) from s;
+                           x                           | pg_typeof 
+-------------------------------------------------------+-----------
+ 'a' & 'b' | 'a' & 'b' | '101' | 'a' & 'b' | 'a' & 'b' | tsquery
+(1 row)
+
+select (tsquery_or(tq, tq)) || t as x, pg_typeof((tsquery_or(tq, tq)) || t) from s;
+           x            | pg_typeof 
+------------------------+-----------
+ 'a' & 'b' | 'a' & 'b'k | text
+(1 row)
+
+select t || (tsquery_or(tq, tq)) as x, pg_typeof(t || (tsquery_or(tq, tq))) from s;
+           x            | pg_typeof 
+------------------------+-----------
+ k'a' & 'b' | 'a' & 'b' | text
+(1 row)
+
+select (tsquery_or(tq, tq)) || null as x, pg_typeof((tsquery_or(tq, tq)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | tsquery
+(1 row)
+
+select (tsquery_or(tq, tq)) || a as x, pg_typeof((tsquery_or(tq, tq)) || a) from s;
+ERROR:  operator does not exist: tsquery || jsonb at character 29
+select (tsquery_or(tq, tq)) || ta as x, pg_typeof((tsquery_or(tq, tq)) || ta) from s;
+ERROR:  operator does not exist: tsquery || text[] at character 29
+select (string_to_array(t, ',')) || '{4}' as x, pg_typeof((string_to_array(t, ',')) || '{4}') from s;
+   x   | pg_typeof 
+-------+-----------
+ {k,4} | text[]
+(1 row)
+
+select '{4}' || (string_to_array(t, ',')) as x, pg_typeof('{4}' || (string_to_array(t, ','))) from s;
+   x   | pg_typeof 
+-------+-----------
+ {4,k} | text[]
+(1 row)
+
+select '101' || (string_to_array(t, ',')) || '101' as x, pg_typeof('101' || (string_to_array(t, ',')) || '101') from s;
+ERROR:  malformed array literal: "101" at character 8
+select (string_to_array(t, ',')) || '101' || (string_to_array(t, ',')) as x, pg_typeof((string_to_array(t, ',')) || '101' || (string_to_array(t, ','))) from s;
+ERROR:  malformed array literal: "101" at character 37
+select (string_to_array(t, ',')) || t as x, pg_typeof((string_to_array(t, ',')) || t) from s;
+   x   | pg_typeof 
+-------+-----------
+ {k,k} | text[]
+(1 row)
+
+select t || (string_to_array(t, ',')) as x, pg_typeof(t || (string_to_array(t, ','))) from s;
+   x   | pg_typeof 
+-------+-----------
+ {k,k} | text[]
+(1 row)
+
+select (string_to_array(t, ',')) || null as x, pg_typeof((string_to_array(t, ',')) || null) from s;
+  x  | pg_typeof 
+-----+-----------
+ {k} | text[]
+(1 row)
+
+select (string_to_array(t, ',')) || a as x, pg_typeof((string_to_array(t, ',')) || a) from s;
+ERROR:  operator does not exist: text[] || jsonb at character 34
+select (string_to_array(t, ',')) || ta as x, pg_typeof((string_to_array(t, ',')) || ta) from s;
+    x    | pg_typeof 
+---------+-----------
+ {k,k,n} | text[]
+(1 row)
+
+select (array_append(ia, 4)) || '{4}' as x, pg_typeof((array_append(ia, 4)) || '{4}') from s;
+     x     | pg_typeof 
+-----------+-----------
+ {1,2,4,4} | integer[]
+(1 row)
+
+select '{4}' || (array_append(ia, 4)) as x, pg_typeof('{4}' || (array_append(ia, 4))) from s;
+     x     | pg_typeof 
+-----------+-----------
+ {4,1,2,4} | integer[]
+(1 row)
+
+select '101' || (array_append(ia, 4)) || '101' as x, pg_typeof('101' || (array_append(ia, 4)) || '101') from s;
+ERROR:  malformed array literal: "101" at character 8
+select (array_append(ia, 4)) || '101' || (array_append(ia, 4)) as x, pg_typeof((array_append(ia, 4)) || '101' || (array_append(ia, 4))) from s;
+ERROR:  malformed array literal: "101" at character 33
+select (array_append(ia, 4)) || t as x, pg_typeof((array_append(ia, 4)) || t) from s;
+ERROR:  operator does not exist: integer[] || text at character 30
+select t || (array_append(ia, 4)) as x, pg_typeof(t || (array_append(ia, 4))) from s;
+ERROR:  operator does not exist: text || integer[] at character 10
+select (array_append(ia, 4)) || null as x, pg_typeof((array_append(ia, 4)) || null) from s;
+    x    | pg_typeof 
+---------+-----------
+ {1,2,4} | integer[]
+(1 row)
+
+select (array_append(ia, 4)) || a as x, pg_typeof((array_append(ia, 4)) || a) from s;
+ERROR:  operator does not exist: integer[] || jsonb at character 30
+select (array_append(ia, 4)) || ta as x, pg_typeof((array_append(ia, 4)) || ta) from s;
+ERROR:  operator does not exist: integer[] || text[] at character 30
+select (int4range(1, n + 3)) || '{4}' as x, pg_typeof((int4range(1, n + 3)) || '{4}') from s;
+    x     | pg_typeof 
+----------+-----------
+ [1,4){4} | text
+(1 row)
+
+select '{4}' || (int4range(1, n + 3)) as x, pg_typeof('{4}' || (int4range(1, n + 3))) from s;
+    x     | pg_typeof 
+----------+-----------
+ {4}[1,4) | text
+(1 row)
+
+select '101' || (int4range(1, n + 3)) || '101' as x, pg_typeof('101' || (int4range(1, n + 3)) || '101') from s;
+      x      | pg_typeof 
+-------------+-----------
+ 101[1,4)101 | text
+(1 row)
+
+select (int4range(1, n + 3)) || '101' || (int4range(1, n + 3)) as x, pg_typeof((int4range(1, n + 3)) || '101' || (int4range(1, n + 3))) from s;
+       x       | pg_typeof 
+---------------+-----------
+ [1,4)101[1,4) | text
+(1 row)
+
+select (int4range(1, n + 3)) || t as x, pg_typeof((int4range(1, n + 3)) || t) from s;
+   x    | pg_typeof 
+--------+-----------
+ [1,4)k | text
+(1 row)
+
+select t || (int4range(1, n + 3)) as x, pg_typeof(t || (int4range(1, n + 3))) from s;
+   x    | pg_typeof 
+--------+-----------
+ k[1,4) | text
+(1 row)
+
+select (int4range(1, n + 3)) || null as x, pg_typeof((int4range(1, n + 3)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (int4range(1, n + 3)) || a as x, pg_typeof((int4range(1, n + 3)) || a) from s;
+ERROR:  operator does not exist: int4range || jsonb at character 30
+select (int4range(1, n + 3)) || ta as x, pg_typeof((int4range(1, n + 3)) || ta) from s;
+ERROR:  operator does not exist: int4range || text[] at character 30
+select (int4multirange(r)) || '{4}' as x, pg_typeof((int4multirange(r)) || '{4}') from s;
+     x      | pg_typeof 
+------------+-----------
+ {[1,5)}{4} | text
+(1 row)
+
+select '{4}' || (int4multirange(r)) as x, pg_typeof('{4}' || (int4multirange(r))) from s;
+     x      | pg_typeof 
+------------+-----------
+ {4}{[1,5)} | text
+(1 row)
+
+select '101' || (int4multirange(r)) || '101' as x, pg_typeof('101' || (int4multirange(r)) || '101') from s;
+       x       | pg_typeof 
+---------------+-----------
+ 101{[1,5)}101 | text
+(1 row)
+
+select (int4multirange(r)) || '101' || (int4multirange(r)) as x, pg_typeof((int4multirange(r)) || '101' || (int4multirange(r))) from s;
+         x         | pg_typeof 
+-------------------+-----------
+ {[1,5)}101{[1,5)} | text
+(1 row)
+
+select (int4multirange(r)) || t as x, pg_typeof((int4multirange(r)) || t) from s;
+    x     | pg_typeof 
+----------+-----------
+ {[1,5)}k | text
+(1 row)
+
+select t || (int4multirange(r)) as x, pg_typeof(t || (int4multirange(r))) from s;
+    x     | pg_typeof 
+----------+-----------
+ k{[1,5)} | text
+(1 row)
+
+select (int4multirange(r)) || null as x, pg_typeof((int4multirange(r)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (int4multirange(r)) || a as x, pg_typeof((int4multirange(r)) || a) from s;
+ERROR:  operator does not exist: int4multirange || jsonb at character 28
+select (int4multirange(r)) || ta as x, pg_typeof((int4multirange(r)) || ta) from s;
+ERROR:  operator does not exist: int4multirange || text[] at character 28
+select (range_merge(r, r)) || '{4}' as x, pg_typeof((range_merge(r, r)) || '{4}') from s;
+    x     | pg_typeof 
+----------+-----------
+ [1,5){4} | text
+(1 row)
+
+select '{4}' || (range_merge(r, r)) as x, pg_typeof('{4}' || (range_merge(r, r))) from s;
+    x     | pg_typeof 
+----------+-----------
+ {4}[1,5) | text
+(1 row)
+
+select '101' || (range_merge(r, r)) || '101' as x, pg_typeof('101' || (range_merge(r, r)) || '101') from s;
+      x      | pg_typeof 
+-------------+-----------
+ 101[1,5)101 | text
+(1 row)
+
+select (range_merge(r, r)) || '101' || (range_merge(r, r)) as x, pg_typeof((range_merge(r, r)) || '101' || (range_merge(r, r))) from s;
+       x       | pg_typeof 
+---------------+-----------
+ [1,5)101[1,5) | text
+(1 row)
+
+select (range_merge(r, r)) || t as x, pg_typeof((range_merge(r, r)) || t) from s;
+   x    | pg_typeof 
+--------+-----------
+ [1,5)k | text
+(1 row)
+
+select t || (range_merge(r, r)) as x, pg_typeof(t || (range_merge(r, r))) from s;
+   x    | pg_typeof 
+--------+-----------
+ k[1,5) | text
+(1 row)
+
+select (range_merge(r, r)) || null as x, pg_typeof((range_merge(r, r)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (range_merge(r, r)) || a as x, pg_typeof((range_merge(r, r)) || a) from s;
+ERROR:  operator does not exist: int4range || jsonb at character 28
+select (range_merge(r, r)) || ta as x, pg_typeof((range_merge(r, r)) || ta) from s;
+ERROR:  operator does not exist: int4range || text[] at character 28
+select (substring(b from 1 for 1)) || '{4}' as x, pg_typeof((substring(b from 1 for 1)) || '{4}') from s;
+     x      | pg_typeof 
+------------+-----------
+ \x617b347d | bytea
+(1 row)
+
+select '{4}' || (substring(b from 1 for 1)) as x, pg_typeof('{4}' || (substring(b from 1 for 1))) from s;
+     x      | pg_typeof 
+------------+-----------
+ \x7b347d61 | bytea
+(1 row)
+
+select '101' || (substring(b from 1 for 1)) || '101' as x, pg_typeof('101' || (substring(b from 1 for 1)) || '101') from s;
+        x         | pg_typeof 
+------------------+-----------
+ \x31303161313031 | bytea
+(1 row)
+
+select (substring(b from 1 for 1)) || '101' || (substring(b from 1 for 1)) as x, pg_typeof((substring(b from 1 for 1)) || '101' || (substring(b from 1 for 1))) from s;
+      x       | pg_typeof 
+--------------+-----------
+ \x6131303161 | bytea
+(1 row)
+
+select (substring(b from 1 for 1)) || t as x, pg_typeof((substring(b from 1 for 1)) || t) from s;
+   x   | pg_typeof 
+-------+-----------
+ \x61k | text
+(1 row)
+
+select t || (substring(b from 1 for 1)) as x, pg_typeof(t || (substring(b from 1 for 1))) from s;
+   x   | pg_typeof 
+-------+-----------
+ k\x61 | text
+(1 row)
+
+select (substring(b from 1 for 1)) || null as x, pg_typeof((substring(b from 1 for 1)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | bytea
+(1 row)
+
+select (substring(b from 1 for 1)) || a as x, pg_typeof((substring(b from 1 for 1)) || a) from s;
+ERROR:  operator does not exist: bytea || jsonb at character 36
+select (substring(b from 1 for 1)) || ta as x, pg_typeof((substring(b from 1 for 1)) || ta) from s;
+ERROR:  operator does not exist: bytea || text[] at character 36
+select (decode('41', 'hex')) || '{4}' as x, pg_typeof((decode('41', 'hex')) || '{4}') from s;
+     x      | pg_typeof 
+------------+-----------
+ \x417b347d | bytea
+(1 row)
+
+select '{4}' || (decode('41', 'hex')) as x, pg_typeof('{4}' || (decode('41', 'hex'))) from s;
+     x      | pg_typeof 
+------------+-----------
+ \x7b347d41 | bytea
+(1 row)
+
+select '101' || (decode('41', 'hex')) || '101' as x, pg_typeof('101' || (decode('41', 'hex')) || '101') from s;
+        x         | pg_typeof 
+------------------+-----------
+ \x31303141313031 | bytea
+(1 row)
+
+select (decode('41', 'hex')) || '101' || (decode('41', 'hex')) as x, pg_typeof((decode('41', 'hex')) || '101' || (decode('41', 'hex'))) from s;
+      x       | pg_typeof 
+--------------+-----------
+ \x4131303141 | bytea
+(1 row)
+
+select (decode('41', 'hex')) || t as x, pg_typeof((decode('41', 'hex')) || t) from s;
+   x   | pg_typeof 
+-------+-----------
+ \x41k | text
+(1 row)
+
+select t || (decode('41', 'hex')) as x, pg_typeof(t || (decode('41', 'hex'))) from s;
+   x   | pg_typeof 
+-------+-----------
+ k\x41 | text
+(1 row)
+
+select (decode('41', 'hex')) || null as x, pg_typeof((decode('41', 'hex')) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | bytea
+(1 row)
+
+select (decode('41', 'hex')) || a as x, pg_typeof((decode('41', 'hex')) || a) from s;
+ERROR:  operator does not exist: bytea || jsonb at character 30
+select (decode('41', 'hex')) || ta as x, pg_typeof((decode('41', 'hex')) || ta) from s;
+ERROR:  operator does not exist: bytea || text[] at character 30
+select (vb & vb) || '{4}' as x, pg_typeof((vb & vb) || '{4}') from s;
+ERROR:  "{" is not a valid binary digit at character 21
+select '{4}' || (vb & vb) as x, pg_typeof('{4}' || (vb & vb)) from s;
+ERROR:  "{" is not a valid binary digit at character 8
+select '101' || (vb & vb) || '101' as x, pg_typeof('101' || (vb & vb) || '101') from s;
+     x      |  pg_typeof  
+------------+-------------
+ 1011100101 | bit varying
+(1 row)
+
+select (vb & vb) || '101' || (vb & vb) as x, pg_typeof((vb & vb) || '101' || (vb & vb)) from s;
+      x      |  pg_typeof  
+-------------+-------------
+ 11001011100 | bit varying
+(1 row)
+
+select (vb & vb) || t as x, pg_typeof((vb & vb) || t) from s;
+   x   | pg_typeof 
+-------+-----------
+ 1100k | text
+(1 row)
+
+select t || (vb & vb) as x, pg_typeof(t || (vb & vb)) from s;
+   x   | pg_typeof 
+-------+-----------
+ k1100 | text
+(1 row)
+
+select (vb & vb) || null as x, pg_typeof((vb & vb) || null) from s;
+ x |  pg_typeof  
+---+-------------
+   | bit varying
+(1 row)
+
+select (vb & vb) || a as x, pg_typeof((vb & vb) || a) from s;
+ERROR:  operator does not exist: bit || jsonb at character 18
+select (vb & vb) || ta as x, pg_typeof((vb & vb) || ta) from s;
+ERROR:  operator does not exist: bit || text[] at character 18
+select (overlay(vb placing vb from 1)) || '{4}' as x, pg_typeof((overlay(vb placing vb from 1)) || '{4}') from s;
+ERROR:  "{" is not a valid binary digit at character 43
+select '{4}' || (overlay(vb placing vb from 1)) as x, pg_typeof('{4}' || (overlay(vb placing vb from 1))) from s;
+ERROR:  "{" is not a valid binary digit at character 8
+select '101' || (overlay(vb placing vb from 1)) || '101' as x, pg_typeof('101' || (overlay(vb placing vb from 1)) || '101') from s;
+     x      |  pg_typeof  
+------------+-------------
+ 1011100101 | bit varying
+(1 row)
+
+select (overlay(vb placing vb from 1)) || '101' || (overlay(vb placing vb from 1)) as x, pg_typeof((overlay(vb placing vb from 1)) || '101' || (overlay(vb placing vb from 1))) from s;
+      x      |  pg_typeof  
+-------------+-------------
+ 11001011100 | bit varying
+(1 row)
+
+select (overlay(vb placing vb from 1)) || t as x, pg_typeof((overlay(vb placing vb from 1)) || t) from s;
+   x   | pg_typeof 
+-------+-----------
+ 1100k | text
+(1 row)
+
+select t || (overlay(vb placing vb from 1)) as x, pg_typeof(t || (overlay(vb placing vb from 1))) from s;
+   x   | pg_typeof 
+-------+-----------
+ k1100 | text
+(1 row)
+
+select (overlay(vb placing vb from 1)) || null as x, pg_typeof((overlay(vb placing vb from 1)) || null) from s;
+ x |  pg_typeof  
+---+-------------
+   | bit varying
+(1 row)
+
+select (overlay(vb placing vb from 1)) || a as x, pg_typeof((overlay(vb placing vb from 1)) || a) from s;
+ERROR:  operator does not exist: bit || jsonb at character 40
+select (overlay(vb placing vb from 1)) || ta as x, pg_typeof((overlay(vb placing vb from 1)) || ta) from s;
+ERROR:  operator does not exist: bit || text[] at character 40
+select (coalesce(o -> 'x', a)) || '{4}' as x, pg_typeof((coalesce(o -> 'x', a)) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 35
+select '{4}' || (coalesce(o -> 'x', a)) as x, pg_typeof('{4}' || (coalesce(o -> 'x', a))) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (coalesce(o -> 'x', a)) || '101' as x, pg_typeof('101' || (coalesce(o -> 'x', a)) || '101') from s;
+          x          | pg_typeof 
+---------------------+-----------
+ [101, 0, 1, 9, 101] | jsonb
+(1 row)
+
+select (coalesce(o -> 'x', a)) || '101' || (coalesce(o -> 'x', a)) as x, pg_typeof((coalesce(o -> 'x', a)) || '101' || (coalesce(o -> 'x', a))) from s;
+            x            | pg_typeof 
+-------------------------+-----------
+ [0, 1, 9, 101, 0, 1, 9] | jsonb
+(1 row)
+
+select (coalesce(o -> 'x', a)) || t as x, pg_typeof((coalesce(o -> 'x', a)) || t) from s;
+     x      | pg_typeof 
+------------+-----------
+ [0, 1, 9]k | text
+(1 row)
+
+select t || (coalesce(o -> 'x', a)) as x, pg_typeof(t || (coalesce(o -> 'x', a))) from s;
+     x      | pg_typeof 
+------------+-----------
+ k[0, 1, 9] | text
+(1 row)
+
+select (coalesce(o -> 'x', a)) || null as x, pg_typeof((coalesce(o -> 'x', a)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (coalesce(o -> 'x', a)) || a as x, pg_typeof((coalesce(o -> 'x', a)) || a) from s;
+         x          | pg_typeof 
+--------------------+-----------
+ [0, 1, 9, 0, 1, 9] | jsonb
+(1 row)
+
+select (coalesce(o -> 'x', a)) || ta as x, pg_typeof((coalesce(o -> 'x', a)) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 32
+select (case when n = 1 then a end) || '{4}' as x, pg_typeof((case when n = 1 then a end) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 40
+select '{4}' || (case when n = 1 then a end) as x, pg_typeof('{4}' || (case when n = 1 then a end)) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || (case when n = 1 then a end) || '101' as x, pg_typeof('101' || (case when n = 1 then a end) || '101') from s;
+          x          | pg_typeof 
+---------------------+-----------
+ [101, 0, 1, 9, 101] | jsonb
+(1 row)
+
+select (case when n = 1 then a end) || '101' || (case when n = 1 then a end) as x, pg_typeof((case when n = 1 then a end) || '101' || (case when n = 1 then a end)) from s;
+            x            | pg_typeof 
+-------------------------+-----------
+ [0, 1, 9, 101, 0, 1, 9] | jsonb
+(1 row)
+
+select (case when n = 1 then a end) || t as x, pg_typeof((case when n = 1 then a end) || t) from s;
+     x      | pg_typeof 
+------------+-----------
+ [0, 1, 9]k | text
+(1 row)
+
+select t || (case when n = 1 then a end) as x, pg_typeof(t || (case when n = 1 then a end)) from s;
+     x      | pg_typeof 
+------------+-----------
+ k[0, 1, 9] | text
+(1 row)
+
+select (case when n = 1 then a end) || null as x, pg_typeof((case when n = 1 then a end) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select (case when n = 1 then a end) || a as x, pg_typeof((case when n = 1 then a end) || a) from s;
+         x          | pg_typeof 
+--------------------+-----------
+ [0, 1, 9, 0, 1, 9] | jsonb
+(1 row)
+
+select (case when n = 1 then a end) || ta as x, pg_typeof((case when n = 1 then a end) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 37
+select ((select a)) || '{4}' as x, pg_typeof(((select a)) || '{4}') from s;
+ERROR:  invalid input syntax for type json at character 24
+select '{4}' || ((select a)) as x, pg_typeof('{4}' || ((select a))) from s;
+ERROR:  invalid input syntax for type json at character 8
+select '101' || ((select a)) || '101' as x, pg_typeof('101' || ((select a)) || '101') from s;
+          x          | pg_typeof 
+---------------------+-----------
+ [101, 0, 1, 9, 101] | jsonb
+(1 row)
+
+select ((select a)) || '101' || ((select a)) as x, pg_typeof(((select a)) || '101' || ((select a))) from s;
+            x            | pg_typeof 
+-------------------------+-----------
+ [0, 1, 9, 101, 0, 1, 9] | jsonb
+(1 row)
+
+select ((select a)) || t as x, pg_typeof(((select a)) || t) from s;
+     x      | pg_typeof 
+------------+-----------
+ [0, 1, 9]k | text
+(1 row)
+
+select t || ((select a)) as x, pg_typeof(t || ((select a))) from s;
+     x      | pg_typeof 
+------------+-----------
+ k[0, 1, 9] | text
+(1 row)
+
+select ((select a)) || null as x, pg_typeof(((select a)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | jsonb
+(1 row)
+
+select ((select a)) || a as x, pg_typeof(((select a)) || a) from s;
+         x          | pg_typeof 
+--------------------+-----------
+ [0, 1, 9, 0, 1, 9] | jsonb
+(1 row)
+
+select ((select a)) || ta as x, pg_typeof(((select a)) || ta) from s;
+ERROR:  operator does not exist: jsonb || text[] at character 21
+select (format('%s', a)) || '{4}' as x, pg_typeof((format('%s', a)) || '{4}') from s;
+      x       | pg_typeof 
+--------------+-----------
+ [0, 1, 9]{4} | text
+(1 row)
+
+select '{4}' || (format('%s', a)) as x, pg_typeof('{4}' || (format('%s', a))) from s;
+      x       | pg_typeof 
+--------------+-----------
+ {4}[0, 1, 9] | text
+(1 row)
+
+select '101' || (format('%s', a)) || '101' as x, pg_typeof('101' || (format('%s', a)) || '101') from s;
+        x        | pg_typeof 
+-----------------+-----------
+ 101[0, 1, 9]101 | text
+(1 row)
+
+select (format('%s', a)) || '101' || (format('%s', a)) as x, pg_typeof((format('%s', a)) || '101' || (format('%s', a))) from s;
+           x           | pg_typeof 
+-----------------------+-----------
+ [0, 1, 9]101[0, 1, 9] | text
+(1 row)
+
+select (format('%s', a)) || t as x, pg_typeof((format('%s', a)) || t) from s;
+     x      | pg_typeof 
+------------+-----------
+ [0, 1, 9]k | text
+(1 row)
+
+select t || (format('%s', a)) as x, pg_typeof(t || (format('%s', a))) from s;
+     x      | pg_typeof 
+------------+-----------
+ k[0, 1, 9] | text
+(1 row)
+
+select (format('%s', a)) || null as x, pg_typeof((format('%s', a)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (format('%s', a)) || a as x, pg_typeof((format('%s', a)) || a) from s;
+         x          | pg_typeof 
+--------------------+-----------
+ [0, 1, 9][0, 1, 9] | text
+(1 row)
+
+select (format('%s', a)) || ta as x, pg_typeof((format('%s', a)) || ta) from s;
+         x         | pg_typeof 
+-------------------+-----------
+ {"[0, 1, 9]",k,n} | text[]
+(1 row)
+
+select (concat(a)) || '{4}' as x, pg_typeof((concat(a)) || '{4}') from s;
+      x       | pg_typeof 
+--------------+-----------
+ [0, 1, 9]{4} | text
+(1 row)
+
+select '{4}' || (concat(a)) as x, pg_typeof('{4}' || (concat(a))) from s;
+      x       | pg_typeof 
+--------------+-----------
+ {4}[0, 1, 9] | text
+(1 row)
+
+select '101' || (concat(a)) || '101' as x, pg_typeof('101' || (concat(a)) || '101') from s;
+        x        | pg_typeof 
+-----------------+-----------
+ 101[0, 1, 9]101 | text
+(1 row)
+
+select (concat(a)) || '101' || (concat(a)) as x, pg_typeof((concat(a)) || '101' || (concat(a))) from s;
+           x           | pg_typeof 
+-----------------------+-----------
+ [0, 1, 9]101[0, 1, 9] | text
+(1 row)
+
+select (concat(a)) || t as x, pg_typeof((concat(a)) || t) from s;
+     x      | pg_typeof 
+------------+-----------
+ [0, 1, 9]k | text
+(1 row)
+
+select t || (concat(a)) as x, pg_typeof(t || (concat(a))) from s;
+     x      | pg_typeof 
+------------+-----------
+ k[0, 1, 9] | text
+(1 row)
+
+select (concat(a)) || null as x, pg_typeof((concat(a)) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (concat(a)) || a as x, pg_typeof((concat(a)) || a) from s;
+         x          | pg_typeof 
+--------------------+-----------
+ [0, 1, 9][0, 1, 9] | text
+(1 row)
+
+select (concat(a)) || ta as x, pg_typeof((concat(a)) || ta) from s;
+         x         | pg_typeof 
+-------------------+-----------
+ {"[0, 1, 9]",k,n} | text[]
+(1 row)
+
+select (n || t) || '{4}' as x, pg_typeof((n || t) || '{4}') from s;
+   x   | pg_typeof 
+-------+-----------
+ 1k{4} | text
+(1 row)
+
+select '{4}' || (n || t) as x, pg_typeof('{4}' || (n || t)) from s;
+   x   | pg_typeof 
+-------+-----------
+ {4}1k | text
+(1 row)
+
+select '101' || (n || t) || '101' as x, pg_typeof('101' || (n || t) || '101') from s;
+    x     | pg_typeof 
+----------+-----------
+ 1011k101 | text
+(1 row)
+
+select (n || t) || '101' || (n || t) as x, pg_typeof((n || t) || '101' || (n || t)) from s;
+    x    | pg_typeof 
+---------+-----------
+ 1k1011k | text
+(1 row)
+
+select (n || t) || t as x, pg_typeof((n || t) || t) from s;
+  x  | pg_typeof 
+-----+-----------
+ 1kk | text
+(1 row)
+
+select t || (n || t) as x, pg_typeof(t || (n || t)) from s;
+  x  | pg_typeof 
+-----+-----------
+ k1k | text
+(1 row)
+
+select (n || t) || null as x, pg_typeof((n || t) || null) from s;
+ x | pg_typeof 
+---+-----------
+   | text
+(1 row)
+
+select (n || t) || a as x, pg_typeof((n || t) || a) from s;
+      x      | pg_typeof 
+-------------+-----------
+ 1k[0, 1, 9] | text
+(1 row)
+
+select (n || t) || ta as x, pg_typeof((n || t) || ta) from s;
+    x     | pg_typeof 
+----------+-----------
+ {1k,k,n} | text[]
+(1 row)
+
+drop view v; drop table s, g, m; drop function sf, sf2, sa, pa, pc; drop domain dj, dt;
+DROP VIEW
+ERROR:  table "g" does not exist
+DROP FUNCTION
+ERROR:  cannot drop desired object(s) because other objects depend on them

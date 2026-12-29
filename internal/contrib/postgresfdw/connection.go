@@ -72,6 +72,7 @@ type connEntry struct {
 	parallelAbort     bool
 	invalidated       bool // reconnect as soon as possible
 	keepConnections   bool
+	unasked           bool // made for a remote estimate that upstream might not have asked for
 	serverOID         uint32
 
 	// The catalog rows the connection was made with.
@@ -188,15 +189,20 @@ func (cc *connCache) Close() {
 // GetConnectionFor is GetConnection with GetUserMapping: checkAsUser is the user
 // whose mapping counts.
 func GetConnectionFor(ctx *executor.Context, serverOID, checkAsUser uint32, willPrepStmt bool) (*RemoteConn, error) {
+	user, err := userMapping(ctx, serverOID, checkAsUser)
+	if err != nil {
+		return nil, err
+	}
+	return GetConnection(ctx, user, willPrepStmt)
+}
+
+func userMapping(ctx *executor.Context, serverOID, checkAsUser uint32) (*optimizer.UserMapping, error) {
 	im, ok := executor.UnderlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil, internalError("postgres_fdw needs the session's catalog")
 	}
 	user, err := optimizer.GetUserMapping(im, checkAsUser, serverOID)
-	if err != nil {
-		return nil, execError(err)
-	}
-	return GetConnection(ctx, user, willPrepStmt)
+	return user, execError(err)
 }
 
 // GetConnection returns a connection to the server of the user mapping, made
@@ -208,6 +214,14 @@ func GetConnectionFor(ctx *executor.Context, serverOID, checkAsUser uint32, will
 //
 // It must be called within a transaction, which ends the remote one.
 func GetConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepStmt bool) (*RemoteConn, error) {
+	return getConnection(ctx, user, willPrepStmt, false)
+}
+
+// getConnection is GetConnection. With later, a new connection (pendingConnect) or
+// START TRANSACTION (pendingStart) may be the pending request of the connection
+// returned, instead of being waited for: the caller has to process it before the
+// statement that begins its scans returns.
+func getConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepStmt, later bool) (*RemoteConn, error) {
 	cc, err := sessionCache(ctx)
 	if err != nil {
 		return nil, err
@@ -227,14 +241,42 @@ func GetConnection(ctx *executor.Context, user *optimizer.UserMapping, willPrepS
 		e.disconnect()
 	}
 	if e.conn == nil {
+		if later {
+			return cc.startConnect(ctx, e, user)
+		}
 		if err := cc.makeNewConnection(ctx, e, user); err != nil {
 			return nil, err
 		}
 	}
+	if p, ok := e.conn.PendingAreq.(*pendingConnect); ok {
+		if later && p.level == nestLevel(ctx) {
+			return e.conn, nil
+		}
+		if err := p.Process(ctx); err != nil {
+			return nil, err
+		}
+	}
 
+	if !later {
+		e.unasked = false
+	}
+	later = later && nestLevel(ctx) == 1
+	if p, ok := e.conn.PendingAreq.(*pendingStart); ok {
+		if later {
+			return e.conn, nil
+		}
+		if err := p.Process(ctx); err != nil {
+			return nil, err
+		}
+	}
 	err = nil
 	if e.conn.PendingAreq != nil {
 		err = e.conn.PendingAreq.Process(ctx)
+	}
+	if err == nil && later && e.xactDepth <= 0 {
+		if err = e.startBegin(ctx, user); err == nil {
+			return e.conn, nil
+		}
 	}
 	if err == nil {
 		err = cc.beginRemoteXact(ctx, e)
@@ -304,14 +346,30 @@ func hashBucket(key, maxBucket uint32) uint32 {
 	return c & (highMask >> 1)
 }
 
+// makeNewConnection connects to the server of user for e.
 func (cc *connCache) makeNewConnection(ctx *executor.Context, e *connEntry, user *optimizer.UserMapping) error {
+	k, err := cc.newConnector(ctx, e, user)
+	if err != nil {
+		return err
+	}
+	conn, err := k.connect(stmtContext(ctx), cc)
+	if err != nil {
+		return err
+	}
+	e.conn, e.invalidated = &RemoteConn{Conn: conn, cache: cc}, k.invalidated
+	return nil
+}
+
+// newConnector resets e and does what comes before the server is asked: the options,
+// and the check that a password is given if one is needed.
+func (cc *connCache) newConnector(ctx *executor.Context, e *connEntry, user *optimizer.UserMapping) (*connector, error) {
 	*e = connEntry{umid: user.OID, serverOID: user.Server.OID, keepConnections: true}
 	// The state is taken before the options are read, so that a change made
 	// meanwhile is noticed later on.
 	e.serverState, e.mappingState = cc.im.ForeignServerState(e.serverOID), cc.im.UserMappingState(e.umid)
 	server, err := optimizer.GetForeignServerByID(cc.im, e.serverOID)
 	if err != nil {
-		return execError(err)
+		return nil, execError(err)
 	}
 	options := optimizer.ForeignOptions(server.Options)
 	for _, o := range options {
@@ -327,46 +385,21 @@ func (cc *connCache) makeNewConnection(ctx *executor.Context, e *connEntry, user
 			continue
 		}
 		if *dst, err = optionBool(o.Name, o.Value); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	conn, err := cc.connectPGServer(ctx, server.Name, options, user)
-	if err != nil {
-		return err
-	}
-	e.conn = conn
-	// The caller may have looked up the mapping before it changed.
-	e.invalidated = !slices.Equal(user.Options, optimizer.ForeignOptions(e.mappingState.Options))
-	return nil
-}
-
-func (cc *connCache) connectPGServer(ctx *executor.Context, serverName string, serverOptions []optimizer.ForeignOption, user *optimizer.UserMapping) (*RemoteConn, error) {
-	params, err := cc.connectionParams(ctx, serverOptions, user)
+	params, err := cc.connectionParams(ctx, options, user)
 	if err != nil {
 		return nil, err
 	}
 	if err := cc.checkConnParams(params, user); err != nil {
 		return nil, err
 	}
-
-	done := cc.wait(weConnect)
-	conn, err := client.ConnectPoll(stmtContext(ctx), params)
-	done()
-	if err != nil {
-		if isDone(err) {
-			return nil, executor.StatementCanceled(err)
-		}
-		return nil, &executor.ExecError{Code: "08001", Message: fmt.Sprintf("could not connect to server \"%s\"", serverName), Detail: err.Error()}
-	}
-	rc := &RemoteConn{Conn: conn, cache: cc}
-	if err = cc.securityCheck(params, user, conn.UsedPassword()); err == nil {
-		err = rc.configureRemoteSession(stmtContext(ctx))
-	}
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return rc, nil
+	return &connector{
+		serverName: server.Name, params: params,
+		invalidated:   !slices.Equal(user.Options, optimizer.ForeignOptions(e.mappingState.Options)),
+		checkPassword: cc.securityCheck(params, user),
+	}, nil
 }
 
 // connectionParams puts the options for libpq together. Of a repeated keyword
@@ -414,6 +447,7 @@ func (cc *connCache) connectionParams(ctx *executor.Context, serverOptions []opt
 
 func (e *connEntry) disconnect() {
 	e.dropCursors(0)
+	e.dropConnect(0)
 	if e.conn != nil {
 		e.conn.Close()
 		e.conn = nil
@@ -479,22 +513,25 @@ func (cc *connCache) checkConnParams(params []client.KV, user *optimizer.UserMap
 		Detail: "Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping."}
 }
 
-// securityCheck insists that the password of a non-superuser was really used:
-// a server that did not ask for one has let in the user this server runs as.
-func (cc *connCache) securityCheck(params []client.KV, user *optimizer.UserMapping, usedPassword bool) error {
-	if cc.im.IsSuperuser(user.UserOID) {
-		return nil
-	}
+// securityCheck returns the check that the password of a non-superuser was really
+// used: a server that did not ask for one has let in the user this server runs as.
+func (cc *connCache) securityCheck(params []client.KV, user *optimizer.UserMapping) func(usedPassword bool) error {
+	superuser, given := cc.im.IsSuperuser(user.UserOID), hasPassword(params)
 	required, err := userMappingPasswordRequired(user)
-	if err != nil {
-		return err
+	passThrough := cc.hasRequiredSCRAMOptions(params)
+	return func(usedPassword bool) error {
+		switch {
+		case superuser:
+			return nil
+		case err != nil:
+			return err
+		case !required || usedPassword && given || passThrough:
+			return nil
+		}
+		return &executor.ExecError{Code: "2F003", Message: "password or GSSAPI delegated credentials required",
+			Detail: "Non-superuser cannot connect if the server does not request a password or use GSSAPI with delegated credentials.",
+			Hint:   "Target server's authentication method must be changed or password_required=false set in the user mapping attributes."}
 	}
-	if !required || usedPassword && hasPassword(params) || cc.hasRequiredSCRAMOptions(params) {
-		return nil
-	}
-	return &executor.ExecError{Code: "2F003", Message: "password or GSSAPI delegated credentials required",
-		Detail: "Non-superuser cannot connect if the server does not request a password or use GSSAPI with delegated credentials.",
-		Hint:   "Target server's authentication method must be changed or password_required=false set in the user mapping attributes."}
 }
 
 // configureRemoteSession makes sure that names are looked up and values are
@@ -556,7 +593,8 @@ func (c *RemoteConn) doSQLCommandEnd(ctx context.Context, sql string, consumeInp
 }
 
 func (cc *connCache) beginRemoteXact(ctx *executor.Context, e *connEntry) error {
-	step := func(sql string) error {
+	step := func() error {
+		sql := beginCommand(ctx, e.xactDepth)
 		e.changingXactState = true
 		if err := e.conn.DoSQLCommand(ctx, sql); err != nil {
 			return err
@@ -567,22 +605,33 @@ func (cc *connCache) beginRemoteXact(ctx *executor.Context, e *connEntry) error 
 	}
 	// At least REPEATABLE READ, so that the scans of a query see the same data.
 	if e.xactDepth <= 0 {
-		sql := "START TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-		if ctx.Tx.Isolation == transam.IsolationSerializable {
-			sql = "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"
-		}
-		if err := step(sql); err != nil {
+		if err := step(); err != nil {
 			return err
 		}
 	}
 	// A savepoint for each local level, so that the abort of a subtransaction
 	// undoes just what belongs to it.
 	for level := nestLevel(ctx); e.xactDepth < level; {
-		if err := step(fmt.Sprintf("SAVEPOINT s%d", e.xactDepth+1)); err != nil {
+		if err := step(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// beginCommand takes a remote transaction from depth to the next level.
+func beginCommand(ctx *executor.Context, depth int) string {
+	if depth <= 0 {
+		return startCommand(ctx)
+	}
+	return fmt.Sprintf("SAVEPOINT s%d", depth+1)
+}
+
+func startCommand(ctx *executor.Context) string {
+	if ctx.Tx.Isolation == transam.IsolationSerializable {
+		return "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+	}
+	return "START TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 }
 
 // nestLevel is GetCurrentTransactionNestLevel.
@@ -730,7 +779,10 @@ func (cc *connCache) xactCallback(ctx context.Context, event executor.XactEvent)
 	cc.processInvalidations()
 	var pending, cancelled []*connEntry
 	for _, e := range cc.entries {
-		if e.conn == nil {
+		if e.conn == nil || e.dropConnect(0) || e.dropUnasked(0) {
+			continue
+		}
+		if event == executor.XactAbort && e.startLost() {
 			continue
 		}
 		if e.xactDepth > 0 {
@@ -739,7 +791,16 @@ func (cc *connCache) xactCallback(ctx context.Context, event executor.XactEvent)
 				if err := cc.rejectIncompleteXactStateChange(e); err != nil {
 					return err
 				}
-				if err := e.conn.finishClose(ctx); err != nil {
+				if p, ok := e.conn.PendingAreq.(*pendingStart); ok {
+					if lost, err := p.end(ctx); lost {
+						e.disconnect() // nothing was done on it
+						e.xactDepth = 0
+						continue
+					} else if err != nil {
+						return err
+					}
+				}
+				if err := e.conn.finishPending(ctx); err != nil {
 					return err
 				}
 				e.changingXactState = true
@@ -800,7 +861,7 @@ func (cc *connCache) subxactCallback(ctx context.Context, event executor.SubXact
 	var pending, cancelled []*connEntry
 	release := fmt.Sprintf("RELEASE SAVEPOINT s%d", level)
 	for _, e := range cc.entries {
-		if e.conn == nil || e.xactDepth < level {
+		if e.conn == nil || e.dropConnect(level) || e.dropUnasked(level) || e.xactDepth < level {
 			continue
 		}
 		if e.xactDepth > level {
@@ -815,7 +876,7 @@ func (cc *connCache) subxactCallback(ctx context.Context, event executor.SubXact
 			if err := cc.rejectIncompleteXactStateChange(e); err != nil {
 				return err
 			}
-			if err := e.conn.finishClose(ctx); err != nil {
+			if err := e.conn.finishPending(ctx); err != nil {
 				return err
 			}
 			e.changingXactState = true
@@ -950,6 +1011,9 @@ func (cc *connCache) cancelQueryEnd(conn *RemoteConn, end, retryCancel time.Time
 	case timedOut:
 		cc.warnf("01000", "could not get result of cancel request due to timeout")
 	case failed:
+		if _, starting := conn.PendingAreq.(*pendingStart); starting && conn.Status() == client.StatusBad {
+			break // nothing was done on it (startLost)
+		}
 		cc.warnf("08006", "could not get result of cancel request: %s", conn.ErrorMessage())
 	}
 	return !failed
@@ -1043,7 +1107,8 @@ func (cc *connCache) abortCleanup(e *connEntry, toplevel bool) {
 	e.dropCursors(e.xactDepth)
 	e.haveError = true // we may have lost track of prepared statements
 
-	e.conn.closeAnswered()
+	e.conn.dropAnswered()
+	e.conn.forgetDeclare()
 	if e.conn.TransactionStatus() == client.TxActive {
 		now := time.Now()
 		end := now.Add(connectionCleanupTimeout)
@@ -1075,7 +1140,8 @@ func (cc *connCache) abortCleanupBegin(e *connEntry, toplevel bool, pending, can
 	e.dropCursors(e.xactDepth)
 	e.haveError = true
 
-	e.conn.closeAnswered()
+	e.conn.dropAnswered()
+	e.conn.forgetDeclare()
 	if e.conn.TransactionStatus() == client.TxActive {
 		if !cc.cancelQueryBegin(e.conn, time.Now().Add(connectionCleanupTimeout)) {
 			return false
@@ -1203,7 +1269,10 @@ func forEachConnection(ctx *executor.Context, f func(*connCache, *connEntry)) {
 	}
 	cc.processInvalidations()
 	for _, e := range cc.entries {
-		if e.conn != nil {
+		if e.conn == nil {
+			continue
+		}
+		if _, connecting := e.conn.PendingAreq.(*pendingConnect); !connecting {
 			f(cc, e)
 		}
 	}

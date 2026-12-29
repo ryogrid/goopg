@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -335,9 +336,9 @@ func projectVarying(targets []optimizer.Expr, child Operator) []int {
 	if io, ok := child.(*instrumentedOp); ok {
 		child = io.inner
 	}
-	var needed []bool
+	var needed, inRow []bool
 	if scan, ok := child.(*foreignScanOp); ok && scan.plan.Operation == optimizer.ForeignSelect && len(scan.plan.Virtual) == 0 {
-		needed = scan.plan.Needed
+		needed, inRow = scan.plan.Needed, scan.plan.InRow
 	}
 	out := make([]int, 0, len(targets))
 	for i, t := range targets {
@@ -345,7 +346,7 @@ func projectVarying(targets []optimizer.Expr, child Operator) []int {
 		case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
 			continue
 		case *optimizer.ColumnRef:
-			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] {
+			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] && (inRow == nil || !inRow[x.Index]) {
 				continue
 			}
 		}
@@ -407,6 +408,9 @@ func (o *projectOp) Next() (TupleSlot, error) {
 			o.fastIdx[i] = o.fast.buildExprCtx(t, o.ctx)
 		}
 		o.varying = projectVarying(o.targets, o.child)
+		if o.live != nil {
+			o.varying = slices.DeleteFunc(o.varying, func(i int) bool { return !o.live[i] })
+		}
 		o.first = true
 	}
 	var inRow Row
@@ -446,14 +450,18 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		}
 		o.out[i] = v
 	}
-	o.first = false
 	if o.ownNulls {
-		for i := range o.out {
+		for k := range n {
+			i := k
+			if !o.first {
+				i = o.varying[k]
+			}
 			if o.out[i].IsNullExtended() {
 				o.out[i] = NullDatum
 			}
 		}
 	}
+	o.first = false
 	// propagate hasCTID so downstream operators can access the row's TID.
 	o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(inSlot)
 	// M0092-0002: the returned slot ALIASES o.out, which is
@@ -1088,8 +1096,8 @@ func (o *sortOp) chunkLimit() int64 {
 	// (at bench settings a 4x band: 64 MB priced vs 256 MiB acted on).
 	// ctx.WorkMem carries session work_mem in bytes (0 = unset);
 	// explicit test override still wins, unset keeps today's constant.
-	if o.ctx != nil && o.ctx.WorkMem > 0 {
-		return o.ctx.WorkMem
+	if o.ctx != nil && o.ctx.limits().WorkMem > 0 {
+		return o.ctx.limits().WorkMem
 	}
 	return sortChunkBytes
 }
@@ -1530,7 +1538,7 @@ func (o *sortOp) sortKeyValsTID(row Row, c sortCTID) ([]Datum, error) {
 //
 // Callers are the side-channel's consumers, each before opening its child:
 // lockRowsOp (unconditional — ORDER BY ... FOR UPDATE reads the channel via
-// drainAndStamp's ms.hasCTID fallback) and the operators that evaluate
+// nextLocked's ms.hasCTID fallback) and the operators that evaluate
 // *optimizer.CTIDExpr against child slots (project/filter/aggregate, gated
 // on exprTreeUsesCTID).
 func markSortWantCTIDs(op Operator) {
@@ -1904,7 +1912,7 @@ func (o *sortOp) initMerge() error {
 		tailCTIDs = o.ctids
 	}
 	for _, p := range o.spillFiles {
-		r, err := newSpillReader(p)
+		r, err := o.ctx.openSpillFile(p)
 		if err != nil {
 			return err
 		}
@@ -2066,6 +2074,9 @@ func (h *sortHeap) Pop() any {
 // the alias; an arena-backed value is detached as usual. P0-E12.
 func ownComputedValue(d Datum) Datum {
 	if d.ArenaID != 0 {
+		if storedValueOf(&d) != nil { // it has its own bytes
+			return d
+		}
 		return d.MaterializeArena()
 	}
 	if (d.Kind == KindString || d.Kind == KindBytes) && len(d.Buf) > 0 {

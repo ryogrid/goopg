@@ -109,14 +109,14 @@ create_table_stmt:
 part_bound_spec2:
 		FOR VALUES IN_P '(' expr_list ')'
 			{
-				$$ = &partBound{inVals: $5}
+				$$ = &partBound{inVals: $5, boundPos: $<p>3}
 			}
 	/* A range bound's elements are NOT plain expressions: bare MINVALUE and
 	   MAXVALUE are sentinels with their own node, and both are unreserved
 	   words that a_expr would otherwise read as column references. */
 	| FOR VALUES FROM '(' expr_list ')' TO '(' expr_list ')'
 			{
-				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9)}
+				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9), boundPos: $<p>3}
 			}
 	/* MODULUS / REMAINDER are not kwlist keywords in this build, so they arrive
 	   as plain IDENTs; the action validates the spelling. begin_pos is reduced
@@ -127,7 +127,7 @@ part_bound_spec2:
 				if !eqFold($6, "modulus") || !eqFold($9, "remainder") {
 					lerr(yylex, "expected MODULUS m, REMAINDER r", yylex.(*lexerState).lastConsumedPos())
 				}
-				$$ = &partBound{modulus: m, remainder: r, isHash: true, hashPos: $5}
+				$$ = &partBound{modulus: m, remainder: r, isHash: true, boundPos: $5}
 			}
 	| DEFAULT
 			{
@@ -546,14 +546,6 @@ pub_name_list:
 		ColId                              { $$ = []string{$1} }
 	| pub_name_list ',' ColId              { $$ = append($1, $3) }
 
-constr_name_list:
-		constr_name                        { $$ = []string{$1} }
-	| constr_name_list ',' constr_name     { $$ = append($1, $3) }
-
-constr_name:
-		ColId              { $$ = $1 }
-	| ColId '.' ColId      { $$ = $3 }
-
 /* The attributes of a table-level CHECK. NOT VALID says nothing for a new
    table, which has no rows (transformCheckConstraints). */
 tbl_check_tail:
@@ -612,7 +604,7 @@ ct_tail_item:
 				i.partOf = par
 				b := $4.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+				i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 				$$ = i
 			}
 	/* `PARTITION OF p ( elements ) bound` — gram.y's OptTypedTableElementList
@@ -627,7 +619,7 @@ ct_tail_item:
 				i.partOf = objectNameFromQn($3)
 				b := $7.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
+				i.modulus, i.remainder, i.isHash, i.boundPos = b.modulus, b.remainder, b.isHash, b.boundPos
 				i.partOfElems = val($5)
 				$$ = i
 			}
@@ -768,8 +760,8 @@ index_col:
    end, because by the time the outer action runs the ')' is no longer the last
    consumed token. */
 opt_index_collate:
-		/* empty */   { $$ = "" }
-	| COLLATE collation_name { $$ = $2 }
+		/* empty */   { $$ = qname{} }
+	| COLLATE collation_name { $$ = qname{parts: $2.parts, pos: $<p>1} }
 
 /* IDENT, not ColId: an opclass name is always a real identifier
    (float8_ops, text_pattern_ops), and ColId also admits FILTER and WITHIN,
@@ -820,7 +812,7 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
-				b.ReadWrite = m.rwSet && !m.ro
+				b.ReadWrite, b.NotDeferrable = m.rwSet && !m.ro, m.defSet && !m.def
 				$$ = b
 			}
 	| START TRANSACTION begin_pos opt_tx_modes
@@ -828,7 +820,8 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
-				b.ReadWrite = m.rwSet && !m.ro
+				b.ReadWrite, b.NotDeferrable = m.rwSet && !m.ro, m.defSet && !m.def
+				b.Start = true
 				$$ = b
 			}
 
@@ -907,8 +900,8 @@ set_stmt:
 	   which overwrites rather than appends. */
 		SET CONSTRAINTS ALL constraints_set_mode
 			{ $$ = NewSetConstraintsStmt(0, true, nil, $4) }
-	| SET CONSTRAINTS constr_name_list constraints_set_mode
-			{ $$ = NewSetConstraintsStmt(0, false, $3, $4) }
+	| SET CONSTRAINTS drop_name_list constraints_set_mode
+			{ $$ = NewSetConstraintsStmt(0, false, val($3), $4) }
 	| SET set_scope set_guc_name set_eq_to set_value_list
 			{
 				// One alternative, not two: `SET x = DEFAULT` differs from
@@ -1009,9 +1002,23 @@ set_transaction_stmt:
 				st.Deferrable, st.NotDeferrable = m.def, m.defSet && !m.def
 				$$ = st
 			}
+	/* gram.y's set_rest: SESSION CHARACTERISTICS AS TRANSACTION. SESSION is read
+	   as the scope here, since it is one in SET SESSION characteristics = 1. */
+	| SET set_scope CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{
+				if $2 || $<p>2 < 0 {
+					raiseErr(yylex, &SyntaxError{Pos: $<p>4, Message: sourceWord(yylex, $<p>4, "as")})
+				}
+				$$ = newSessionCharacteristics($6.(*txModes), false)
+			}
+	| SET set_scope SESSION CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{ $$ = newSessionCharacteristics($7.(*txModes), false) }
+	| SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION tx_mode_list
+			{ $$ = newSessionCharacteristics($7.(*txModes), true) }
 
+/* The position is -1 without a scope. */
 set_scope:
-		/* empty */   { $$ = false }
+		/* empty */   { $$ = false; $<p>$ = -1 }
 	| SESSION          { $$ = false }
 	| LOCAL            { $$ = true }
 
@@ -1246,13 +1253,14 @@ alter_table_action:
 				a.IfExists = true
 				$$ = a
 			}
-	| ALTER opt_COLUMN ColId TYPE_P col_type_name opt_at_using
+	| ALTER opt_COLUMN ColId TYPE_P col_type_name opt_index_collate opt_at_using
 			{
 				ct := $5.(*typeWithArgs)
 				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
 				a.ColumnName = $3
 				a.NewType = colTypeOf(yylex, ct, $<p>5)
-				a.UsingExpr, _ = $6.(Expr)
+				a.Column.setCollation($6)
+				a.UsingExpr, _ = $7.(Expr)
 				$$ = a
 			}
 	| RENAME TO ColId
@@ -1409,13 +1417,14 @@ alter_table_action:
 				a.Column.GeneratedExpr = joinLegacyTokens(yylex, $<p>7, $<p>9)
 				$$ = a
 			}
-	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_at_using
+	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_index_collate opt_at_using
 			{
 				ct := $7.(*typeWithArgs)
 				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
 				a.ColumnName = $3
 				a.NewType = colTypeOf(yylex, ct, $<p>7)
-				a.UsingExpr, _ = $8.(Expr)
+				a.Column.setCollation($8)
+				a.UsingExpr, _ = $9.(Expr)
 				$$ = a
 			}
 	| ALTER opt_COLUMN ColId identity_changes
@@ -1543,13 +1552,19 @@ alter_table_action:
 			{
 				b := $4.(*partBound)
 				a := NewATAttachPartition($<p>3, objectNameFromQn($3), b.from, b.to, b.inVals, b.isDefault)
-				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.hashPos)
+				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.boundPos)
 				$$ = a
 			}
 	| DETACH PARTITION qualified_name opt_detach_tail
 			{
 				a := NewATDetachPartition(0, objectNameFromQn($3))
 				a.DetachConcurrently = $4
+				$$ = a
+			}
+	| DETACH PARTITION qualified_name FINALIZE
+			{
+				a := NewATDetachPartition(0, objectNameFromQn($3))
+				a.DetachFinalize = true
 				$$ = a
 			}
 
@@ -1617,8 +1632,6 @@ at_constraint:
 			}
 
 /* `USING expr` on a column type change. */
-/* DETACH PARTITION's tail — CONCURRENTLY is recorded, FINALIZE is not (legacy
-   accepts and drops it). */
 /* `ALTER TABLE e_star* ...` — the inheritance star, consumed and recorded
    nowhere, exactly as in a FROM clause. */
 opt_inh_star:
@@ -1663,7 +1676,6 @@ identity_change:
 opt_detach_tail:
 		/* empty */     { $$ = false }
 	| CONCURRENTLY      { $$ = true }
-	| FINALIZE          { $$ = false }
 
 opt_at_using:
 		/* empty */    { $$ = (Expr)(nil) }
@@ -2008,14 +2020,7 @@ fn_attr:
 	| SET fn_config_name fn_config_value
 			{
 				n, cv := $2, fnConfigOf($3)
-				$$ = func(a *fnAttrs) {
-					/* FROM CURRENT / TO DEFAULT record NO config op: goopg has
-					   no GUC snapshot to capture (function.go
-					   parseFunctionConfigSetClause returns ok=false). */
-					if cv != nil {
-						a.configOps = append(a.configOps, cv.op(n))
-					}
-				}
+				$$ = func(a *fnAttrs) { a.configOps = append(a.configOps, cv.op(n)) }
 			}
 	| RESET ALL                   { $$ = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(false, true, "", "")) } }
 	| RESET fn_config_name        { n := $2; $$ = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(true, false, n, "")) } }
@@ -2050,7 +2055,7 @@ fn_config_value:
 					$$ = &fnConfigVal{text: $2, args: setArgsAt(yylex, $<p>2)}
 				}
 			}
-	| FROM CURRENT_P                { $$ = nil }
+	| FROM CURRENT_P                { $$ = &fnConfigVal{current: true} }
 
 /* set_value_list keeps only its FIRST atom (its callers recover the rest from
    the token stream via lexerState.setValueAtoms, which scans a whole SET
@@ -2386,7 +2391,7 @@ lock_rel_list:
 	| lock_rel_list ',' lock_rel        { $$ = box(append(val($1), *$3)) }
 
 lock_rel:
-		opt_ONLY_kw qualified_name      { n := objectNameFromQn($2); $$ = box(NewLockTableRelation(n.Schema, n.Name, $1)) }
+		vacuum_relation                 { t := $1.(*vacTarget); $$ = box(NewLockTableRelation(t.name.Schema, t.name.Name, t.only)) }
 
 opt_lock_mode:
 		/* empty */                     { $$ = "AccessExclusiveLock" }
@@ -2514,6 +2519,12 @@ create_type_stmt:
 				st.HasOptions, st.Options = true, val($5)
 				$$ = st
 			}
+	| CREATE TYPE_P qualified_name AS ENUM_P '(' ')'
+			{
+				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
+				st.IsEnum = true
+				$$ = st
+			}
 	| CREATE TYPE_P qualified_name AS ENUM_P '(' enum_val_list ')'
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
@@ -2540,8 +2551,6 @@ create_type_stmt:
 				$$ = st
 			}
 
-/* Legacy rejects an EMPTY enum list ("expected string literal in ENUM value
-   list"), so this is not an optional list. */
 enum_val_list:
 		SCONST                       { $$ = []string{$1} }
 	| enum_val_list ',' SCONST       { $$ = append($1, $3) }
@@ -2559,8 +2568,8 @@ type_field:
 			{ $$ = box(NewTypeField($1, typeSpelling(yylex, $2, $<p>2), $3)) }
 
 opt_field_collate:
-		/* empty */          { $$ = "" }
-	| COLLATE qualified_name { $$ = qnLastPart($2) }
+		/* empty */          { $$ = qname{} }
+	| COLLATE collation_name { $$ = qname{parts: $2.parts, pos: $<p>1} }
 
 /* The base-type option list reaches the AST only as HasOptions, so the values
    are accepted in the shapes gram.y allows and then dropped. */
@@ -2675,17 +2684,20 @@ domain_constraints:
 	| domain_constraints domain_constraint    { $$ = box(append(val($1), $2)) }
 
 domain_constraint:
-		NOT NULL_P                { $$ = domainNull(true, "", $<p>1) }
-	| NULL_P                      { $$ = domainNull(false, "", $<p>1) }
-	| DEFAULT a_expr              { $$ = domainDefault($2) }
-	| check_body                  { $$ = domainCheck(yylex, "", $<p>1) }
-	| CONSTRAINT ColId check_body { $$ = domainCheck(yylex, $2, $<p>3) }
-	/* gram.y DomainConstraint: CONSTRAINT name DomainConstraintElem, whose
-	   elements include NOT NULL / NULL (M0110-0001e). */
-	| CONSTRAINT ColId NOT NULL_P { $$ = domainNull(true, $2, $<p>1) }
-	| CONSTRAINT ColId NULL_P     { $$ = domainNull(false, "", $<p>1) }
+		domain_constraint_elem    { $$ = domainConstraint($1, "", $<p>1) }
+	| CONSTRAINT ColId domain_constraint_elem { $$ = domainConstraint($3, $2, $<p>1) }
 	/* COLLATE: DefineDomain's collClause (M0110-0001e1). */
 	| COLLATE qualified_name      { $$ = domainCollate(objectNameFromQn($2)) }
+
+/* ColConstraintElem; DefineDomain refuses the last three. */
+domain_constraint_elem:
+		NOT NULL_P                { $$ = domainNullClause{notNull: true} }
+	| NULL_P                      { $$ = domainNullClause{} }
+	| DEFAULT a_expr              { $$ = $2 }
+	| check_body                  { $$ = DomainCheckClause{Expr: domainCheckText(yylex, $<p>1)} }
+	| UNIQUE opt_unique_nnd { $$ = "unique" }
+	| PRIMARY KEY                 { $$ = "primary key" }
+	| REFERENCES qualified_name opt_ref_cols opt_fk_match opt_fk_actions { $$ = "foreign key" }
 
 create_sequence_stmt:
 		CREATE opt_create_modifier SEQUENCE opt_if_not_exists qualified_name seq_opts
@@ -2770,14 +2782,14 @@ create_trigger_stmt:
 	/* CONSTRAINT triggers additionally take the [NOT] DEFERRABLE trailer, and
 	   ONLY they do: parseCreateTriggerTail reads it under `if isConstraint`. */
 	| CREATE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
-		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		opt_constr_defer opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
-			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, val($6), $9, val($10), $11, $12, objectNameFromQn($14), $16)) }
+			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, val($6), $9, nil, $10, $11, objectNameFromQn($13), $15)) }
 	| CREATE OR REPLACE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
-		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
+		opt_constr_defer opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
 			{
-				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, val($8), $11, val($12), $13, $14, objectNameFromQn($16), $18))
+				$$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $6, objectNameFromQn($10), true, $7, val($8), $11, nil, $12, $13, objectNameFromQn($15), $17))
 				$$.(*CreateTriggerStmt).Replace = true
 			}
 
@@ -2827,6 +2839,8 @@ trig_transitions:
 trig_transition:
 		OLD TABLE opt_AS_kw ColId       { $$ = trigTransition("old", $4) }
 	| NEW TABLE opt_AS_kw ColId         { $$ = trigTransition("new", $4) }
+	| OLD ROW opt_AS_kw ColId           { $$ = trigTransition("row", $4) }
+	| NEW ROW opt_AS_kw ColId           { $$ = trigTransition("row", $4) }
 
 /* Spelled out rather than `FOR opt_EACH_kw ColId`: an empty nonterminal after
    FOR reduces before EACH is visible. */
@@ -2997,11 +3011,11 @@ alter_fn_action:
 				if eqFold(n, "schema") {
 					$$ = alterFnSchema(cv.textOrUnset())
 				} else {
-					$$ = alterFnConfig(cv.op(n), cv != nil)
+					$$ = alterFnConfig(cv.op(n))
 				}
 			}
-	| RESET ALL                      { $$ = alterFnConfig(NewFunctionConfigOp(false, true, "", ""), true) }
-	| RESET fn_config_name           { $$ = alterFnConfig(NewFunctionConfigOp(true, false, $2, ""), true) }
+	| RESET ALL                      { $$ = alterFnConfig(NewFunctionConfigOp(false, true, "", "")) }
+	| RESET fn_config_name           { $$ = alterFnConfig(NewFunctionConfigOp(true, false, $2, "")) }
 
 /* CURRENT_USER / SESSION_USER / CURRENT_ROLE all collapse to the sentinel
    "current_user", and so does an unparsable name (ddl.go's else branch). */
@@ -3498,7 +3512,7 @@ alter_type_action:
 			{ $$ = altTypeAddValue($3, $4, $5.(*enumPos)) }
 	| RENAME VALUE_P SCONST TO SCONST      { $$ = altTypeRenameValue($3, $5) }
 	| RENAME ATTRIBUTE ColId TO ColId opt_drop_behavior
-			{ $$ = altTypeRenameAttr($3, $5) }
+			{ $$ = altTypeRenameAttr($3, $5, $6 == "cascade") }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
 	| SET SCHEMA ColId                     { $$ = altTypeSchema($3) }
@@ -3531,11 +3545,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false, $6 == "cascade") }
 	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, qname{}, $3, $5 == "cascade") }
 	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false, $8 == "cascade") }
 
 /* ColLabel in gram.y: every keyword can name a column after a dot. */
 attr_name:

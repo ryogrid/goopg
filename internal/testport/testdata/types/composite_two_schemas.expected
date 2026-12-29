@@ -1,0 +1,99 @@
+-- The same composite type in two schemas, as with one schema per tenant.
+create schema s; create type c as (a int); create table t (v c); insert into t values (row(1)); create type s.c as (a int);
+CREATE SCHEMA
+CREATE TYPE
+CREATE TABLE
+INSERT 0 1
+CREATE TYPE
+select row(1)::c, row(2)::s.c, '(3)'::public.c; select '{(1)}'::c[]; select '(1)'::c; insert into t values (row(2)); select (v).a from t;
+ row | row |  c  
+-----+-----+-----
+ (1) | (2) | (3)
+(1 row)
+
+   c   
+-------
+ {(1)}
+(1 row)
+
+  c  
+-----
+ (1)
+(1 row)
+
+INSERT 0 1
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+create table u (v s.c); insert into u values (row(5)); select * from u; create table w (v c); insert into w values (row(6)); select * from w;
+CREATE TABLE
+INSERT 0 1
+  v  
+-----
+ (5)
+(1 row)
+
+CREATE TABLE
+INSERT 0 1
+  v  
+-----
+ (6)
+(1 row)
+
+create function g(c) returns int language sql as 'select ($1).a'; select g(v) from t; create domain dc as c check ((value).a > 0); select row(1)::dc;
+CREATE FUNCTION
+ g 
+---
+ 1
+ 2
+(2 rows)
+
+CREATE DOMAIN
+ row 
+-----
+ (1)
+(1 row)
+
+do $$ declare x c; y s.c; begin x.a := 5; y := row(1); raise notice '% %', x, y; end $$;
+NOTICE:  (5) (1)
+DO
+set search_path = s; select row(1)::c; select row(1)::public.c; set search_path = public; select row(1)::c; select row(1)::s.c;
+SET
+ row 
+-----
+ (1)
+(1 row)
+
+ row 
+-----
+ (1)
+(1 row)
+
+SET
+ row 
+-----
+ (1)
+(1 row)
+
+ row 
+-----
+ (1)
+(1 row)
+
+create schema s2; create type s2.c as (a int); select row(1)::c, row(1)::s.c, row(1)::s2.c; set search_path = s2, s; select row(1)::c;
+CREATE SCHEMA
+CREATE TYPE
+ row | row | row 
+-----+-----+-----
+ (1) | (1) | (1)
+(1 row)
+
+SET
+ row 
+-----
+ (1)
+(1 row)
+

@@ -46,8 +46,26 @@ func (f *plpgsqlFrame) newSlot(typ catalog.Type, value Datum) int {
 	return len(f.values) - 1
 }
 
+// setCall notes the input collation of the call of r, before the parameters are added.
+func (f *plpgsqlFrame) setCall(ctx *Context, r *catalog.Routine) {
+	if r.InputCollation != "" {
+		f.collation, f.cat = r.InputCollation, ctxPlanCatalogBase(ctx)
+	}
+}
+
+func (f *plpgsqlFrame) setCollation(slot int, name string) {
+	if f.collations == nil {
+		f.collations = map[int]string{}
+	}
+	f.collations[slot] = name
+}
+
 func (f *plpgsqlFrame) newVariable(typ catalog.Type, value Datum) *plVariable {
-	return &plVariable{slot: f.newSlot(typ, value)}
+	v := &plVariable{slot: f.newSlot(typ, value)}
+	if f.collation != "" && optimizer.Collatable(f.cat, f.types[v.slot]) {
+		f.setCollation(v.slot, f.collation)
+	}
+	return v
 }
 
 // local is the variable that belongs to key, a declaration or a loop, with a new value.
@@ -181,6 +199,11 @@ func (f *plpgsqlFrame) resolveStar(x *parser.StarExpr) (name string, ok bool) {
 // numberParams finds the variables of $1, $2, …, of which some have no name.
 func (f *plpgsqlFrame) numberParams(ctx *Context) {
 	r, input := f.routine, 0
+	if hasResultVar(r) {
+		typ := parameterType(r.ReturnType)
+		f.resultVar = f.newVariable(typ, NullDatum)
+		f.resultVar.fields = fieldsOfType(ctx, typ)
+	}
 	for i, t := range r.ArgTypes {
 		out := i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t")
 		at := input
@@ -212,8 +235,18 @@ func (f *plpgsqlFrame) numberParams(ctx *Context) {
 // parameter is the variable $n.
 func (f *plpgsqlFrame) parameter(name string) *plVariable {
 	n, err := strconv.Atoi(strings.TrimPrefix(name, "$"))
-	if err != nil || n < 1 || n > len(f.params) {
+	if err != nil {
 		return nil
+	}
+	return f.numbered(n)
+}
+
+func (f *plpgsqlFrame) numbered(n int) *plVariable {
+	switch {
+	case f == nil || n < 0 || n > len(f.params):
+		return nil
+	case n == 0:
+		return f.resultVar
 	}
 	return f.params[n-1]
 }
@@ -258,10 +291,7 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 	v.cursor = cursor
 	v.constant = d.Constant
 	if d.Collate.Name != "" {
-		if f.collations == nil {
-			f.collations = map[int]string{}
-		}
-		f.collations[v.slot] = d.Collate.Name
+		f.setCollation(v.slot, d.Collate.Name)
 	}
 	if err := f.noteNotNull(d, v.slot); err != nil {
 		return err
@@ -367,4 +397,7 @@ func bindRecordRowComposite(name string, row Row, schema optimizer.Schema, frame
 		}
 	}
 	frame.values[v.slot] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
+	if frame.isTriggerRow(name) {
+		frame.keepTriggerRow(name)
+	}
 }

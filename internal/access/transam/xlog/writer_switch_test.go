@@ -47,7 +47,7 @@ func TestSwitchSegmentReplayAndPosition(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	recs, err := readAllUncached(dir, segSize)
+	recs, err := ReadAll(dir, segSize)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // DeferredFKCheck is the event of a deferred foreign key constraint, to be fired
@@ -90,6 +91,7 @@ type BasicSession struct {
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
 	undoing             bool                       // RunSavepointUndosToDepth is running
 	cursorCloses        []*savepointUndo           // see RecordCursorClose (M0146-0205)
+	subxactLocks        []subxactLock              // relation locks taken in subtransactions; activeMu guards it
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
 	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
@@ -102,7 +104,7 @@ type BasicSession struct {
 	deferredTrigEvents  []DeferredTriggerEvent     // deferred constraint trigger events (P0-E14)
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
-	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
+	constraintDeferral  map[constraintKey]bool     // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
 	activeMu            sync.Mutex                 // guards the next two
 	activeUses          [][]TableUse               // the tables of each running statement
 	activeQueryTables   map[uint32]int             // tables that get rows, with the number of statements
@@ -320,6 +322,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.pendingDDL = nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil
+	s.subxactLocks = nil
 	s.subxactStack = transam.SubxactStack{}
 	s.currentSubXid = 0
 	s.usedSubxids = false
@@ -384,29 +387,24 @@ func (s *BasicSession) SetConstraintsAll(deferred bool) {
 }
 
 // SetConstraintsNamed records `SET CONSTRAINTS name [, ...] { DEFERRED |
-// IMMEDIATE }`. A per-name setting overrides the ALL mode for that constraint.
-// 0119-0004.
-func (s *BasicSession) SetConstraintsNamed(names []string, deferred bool) {
+// IMMEDIATE }` for the constraints found (findDeferrable). It overrides the ALL
+// mode for them.
+func (s *BasicSession) SetConstraintsNamed(found map[constraintKey]bool, deferred bool) {
 	if s.constraintDeferral == nil {
-		s.constraintDeferral = make(map[string]bool)
+		s.constraintDeferral = make(map[constraintKey]bool)
 	}
-	for _, n := range names {
-		s.constraintDeferral[n] = deferred
+	for k := range found {
+		s.constraintDeferral[k] = deferred
 	}
 }
 
-// constraintDeferredByName resolves whether a DEFERRABLE constraint's check
-// should be deferred to COMMIT, honouring any in-effect SET CONSTRAINTS override
-// and the constraint's declared INITIALLY {DEFERRED|IMMEDIATE} default. A
-// per-name override wins over an ALL setting, which wins over the declared
-// default. The deferral state is constraint-kind-agnostic (PG's
-// AfterTriggerSetState applies equally to FK, UNIQUE and EXCLUDE constraints),
-// so FK and UNIQUE callers share it. 0119-0004.
-func (s *BasicSession) constraintDeferredByName(name string, initiallyDeferred bool) bool {
-	if name != "" && s.constraintDeferral != nil {
-		if v, ok := s.constraintDeferral[name]; ok {
-			return v
-		}
+// constraintDeferred resolves whether the check of a DEFERRABLE constraint is
+// deferred to COMMIT: SET CONSTRAINTS for the constraint wins over that for ALL,
+// which wins over the declared INITIALLY mode. As AfterTriggerSetState it is the
+// same for FOREIGN KEY, UNIQUE, EXCLUDE and constraint triggers. 0119-0004.
+func (s *BasicSession) constraintDeferred(table uint32, name string, initiallyDeferred bool) bool {
+	if v, ok := s.constraintDeferral[constraintKey{table, name}]; ok {
+		return v
 	}
 	switch s.constraintsAllMode {
 	case 1:
@@ -415,27 +413,6 @@ func (s *BasicSession) constraintDeferredByName(name string, initiallyDeferred b
 		return false
 	}
 	return initiallyDeferred
-}
-
-// FKConstraintDeferred reports whether a foreign-key constraint's check should
-// be deferred to COMMIT. Callers must have already established the constraint is
-// DEFERRABLE. 0119-0004.
-func (s *BasicSession) FKConstraintDeferred(name string, initiallyDeferred bool) bool {
-	return s.constraintDeferredByName(name, initiallyDeferred)
-}
-
-// UniqueConstraintDeferred reports whether a UNIQUE / PRIMARY KEY constraint's
-// uniqueness check should be deferred to COMMIT. Callers must have already
-// established the constraint is DEFERRABLE. 0119-0004 (deferred-unique).
-func (s *BasicSession) UniqueConstraintDeferred(name string, initiallyDeferred bool) bool {
-	return s.constraintDeferredByName(name, initiallyDeferred)
-}
-
-// ExclusionConstraintDeferred reports whether an EXCLUDE constraint's check
-// should be deferred to COMMIT. Callers must have already established the
-// constraint is DEFERRABLE. 0119-0004 (deferred-exclusion).
-func (s *BasicSession) ExclusionConstraintDeferred(name string, initiallyDeferred bool) bool {
-	return s.constraintDeferredByName(name, initiallyDeferred)
 }
 
 // ConstraintsOverrideActive reports whether a SET CONSTRAINTS override is in
@@ -550,19 +527,15 @@ func (s *BasicSession) TakeDeferredUniqueChecksStmtEnd() []DeferredUniqueCheck {
 // TakeDeferredUniqueChecksMatching removes and returns the queued deferred
 // UNIQUE/PK checks made immediate by a `SET CONSTRAINTS … IMMEDIATE`, mirroring
 // TakeDeferredFKChecksMatching. The rest stay queued for COMMIT. 0119-0004.
-func (s *BasicSession) TakeDeferredUniqueChecksMatching(all bool, names []string) []DeferredUniqueCheck {
+func (s *BasicSession) TakeDeferredUniqueChecksMatching(all bool, found map[constraintKey]bool) []DeferredUniqueCheck {
 	if all {
 		out := s.deferredUniqChecks
 		s.deferredUniqChecks = nil
 		return out
 	}
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
-	}
 	var taken, kept []DeferredUniqueCheck
 	for _, c := range s.deferredUniqChecks {
-		if c.IndexName != "" && want[c.IndexName] {
+		if found[constraintKey{c.TableOID, c.IndexName}] {
 			taken = append(taken, c)
 		} else {
 			kept = append(kept, c)
@@ -613,19 +586,15 @@ func (s *BasicSession) TakeDeferredExclusionChecks() []DeferredExclusionCheck {
 // TakeDeferredExclusionChecksMatching removes and returns the queued deferred
 // EXCLUDE checks made immediate by a `SET CONSTRAINTS … IMMEDIATE`, mirroring
 // TakeDeferredUniqueChecksMatching. The rest stay queued for COMMIT. 0119-0004.
-func (s *BasicSession) TakeDeferredExclusionChecksMatching(all bool, names []string) []DeferredExclusionCheck {
+func (s *BasicSession) TakeDeferredExclusionChecksMatching(all bool, found map[constraintKey]bool) []DeferredExclusionCheck {
 	if all {
 		out := s.deferredExclChecks
 		s.deferredExclChecks = nil
 		return out
 	}
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
-	}
 	var taken, kept []DeferredExclusionCheck
 	for _, c := range s.deferredExclChecks {
-		if c.IndexName != "" && want[c.IndexName] {
+		if found[constraintKey{c.TableOID, c.IndexName}] {
 			taken = append(taken, c)
 		} else {
 			kept = append(kept, c)
@@ -638,20 +607,16 @@ func (s *BasicSession) TakeDeferredExclusionChecksMatching(all bool, names []str
 // TakeDeferredFKChecksMatching removes and returns the queued deferred FK
 // checks affected by a `SET CONSTRAINTS … IMMEDIATE` so they can be run now.
 // When all is true every queued check is taken; otherwise only those whose FK
-// constraint name is in names. The rest stay queued for COMMIT. 0119-0004.
-func (s *BasicSession) TakeDeferredFKChecksMatching(all bool, names []string) []DeferredFKCheck {
+// constraint is in found. The rest stay queued for COMMIT. 0119-0004.
+func (s *BasicSession) TakeDeferredFKChecksMatching(all bool, found map[constraintKey]bool) []DeferredFKCheck {
 	if all {
 		out := s.deferredFKChecks
 		s.deferredFKChecks = nil
 		return out
 	}
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
-	}
 	var taken, kept []DeferredFKCheck
 	for _, c := range s.deferredFKChecks {
-		if c.FK.Name != "" && want[c.FK.Name] {
+		if found[constraintKey{c.ChildOID, c.FK.Name}] {
 			taken = append(taken, c)
 		} else {
 			kept = append(kept, c)
@@ -708,7 +673,10 @@ type subxactMark struct {
 	exclChecks []DeferredExclusionCheck
 	trigEvents []DeferredTriggerEvent
 	allMode    int8
-	deferral   map[string]bool
+	deferral   map[constraintKey]bool
+	// readOnly comes back at the end of the subtransaction, also at a commit
+	// (prevXactReadOnly).
+	readOnly, readOnlySet bool
 }
 
 func (s *BasicSession) markSubxact() subxactMark {
@@ -720,6 +688,8 @@ func (s *BasicSession) markSubxact() subxactMark {
 		trigEvents: slices.Clip(s.deferredTrigEvents),
 		allMode:    s.constraintsAllMode,
 		deferral:   maps.Clone(s.constraintDeferral),
+
+		readOnly: s.modes.readOnly, readOnlySet: s.modes.readOnlySet,
 	}
 }
 
@@ -729,6 +699,7 @@ func (s *BasicSession) abortSubxactsFrom(idx int) []*transam.SubTransactionState
 	aborted := s.subxactStack.AbortFrom(idx)
 	m := s.subxactMarks[idx]
 	s.subxactMarks = s.subxactMarks[:idx]
+	s.modes.readOnly, s.modes.readOnlySet = m.readOnly, m.readOnlySet
 	s.deferredFKChecks, s.deferredUniqChecks = m.fkChecks, m.uniqChecks
 	s.deferredExclChecks, s.deferredTrigEvents = m.exclChecks, m.trigEvents
 	s.constraintsAllMode, s.constraintDeferral = m.allMode, m.deferral
@@ -753,6 +724,7 @@ func (s *BasicSession) FindSavepoint(name string) (int, error) {
 // not that of a later sibling savepoint at the same depth. M0149-0105.
 func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	s.subxactStack.ReleaseFrom(idx)
+	s.modes.readOnly, s.modes.readOnlySet = s.subxactMarks[idx].readOnly, s.subxactMarks[idx].readOnlySet
 	s.subxactMarks = s.subxactMarks[:idx]
 	depth := s.SavepointDepth()
 	for i := range s.savepointUndos {
@@ -761,6 +733,11 @@ func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	for i := range s.cursorCloses {
 		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
 	}
+	s.activeMu.Lock()
+	for i := range s.subxactLocks {
+		s.subxactLocks[i].depth = min(s.subxactLocks[i].depth, depth)
+	}
+	s.activeMu.Unlock()
 	s.resetCurrentSubXid()
 }
 
@@ -842,6 +819,34 @@ func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
 	prior.savepointUndos = nil
 }
 
+// subxactLock is a relation lock that the transaction did not have before the
+// subtransaction at savepoint depth depth.
+type subxactLock struct {
+	depth int
+	tag   lmgr.LockTag
+	mode  lmgr.Mode
+}
+
+func (s *BasicSession) recordSubxactLock(tag lmgr.LockTag, mode lmgr.Mode) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.subxactLocks = append(s.subxactLocks, subxactLock{s.SavepointDepth(), tag, mode})
+}
+
+// releaseSubxactLocks releases the relation locks taken at savepoint depth depth
+// or deeper (ResourceOwnerRelease of an aborted subtransaction).
+func (s *BasicSession) releaseSubxactLocks(ctx *Context, depth int) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.subxactLocks = slices.DeleteFunc(s.subxactLocks, func(l subxactLock) bool {
+		if l.depth < depth || ctx.TxnFastLocks == nil {
+			return false
+		}
+		ctx.TxnFastLocks.ReleaseLock(ctx.TxnLockBackendID, l.tag, l.mode)
+		return true
+	})
+}
+
 // RecordCursorClose queues fn, which closes a cursor declared in the current
 // (sub)transaction, for when that is rolled back. forget is to be called when the
 // cursor has been closed before. M0146-0205.
@@ -897,6 +902,9 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	defer func() { s.undoing = false }()
 	for i := len(run) - 1; i >= 0; i-- {
 		run[i].fn()
+	}
+	if len(run) > 0 {
+		catalogGeneration.Add(1)
 	}
 	return len(run) > 0
 }

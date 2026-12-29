@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"reflect"
@@ -27,6 +28,12 @@ var ErrNoAsyncRow = errors.New("the rows of an asynchronous scan have not arrive
 type ForeignAsyncScanState interface {
 	ForeignScanState
 	SetAsync()
+	// Begun is called when all scans that are begun together are, before anything
+	// else. BeginForeignScan can leave to it to wait for the remote server.
+	Begun() error
+	// Ended is called when all scans of the Append are closed without an error.
+	// EndForeignScan can leave to it to wait for the remote server.
+	Ended() error
 	// ForeignAsyncRequest produces a row, or starts to and leaves the request
 	// pending.
 	ForeignAsyncRequest(areq *AsyncRequest) error
@@ -160,17 +167,18 @@ type asyncResult struct {
 
 // asyncAppendMember is a subplan; areq is nil for a synchronous one.
 type asyncAppendMember struct {
-	op     Operator
-	areq   *AsyncRequest
-	table  uint32 // the partition it scans
-	pruned bool
+	op      Operator
+	areq    *AsyncRequest
+	table   uint32         // the partition it scans
+	pruning *appendPruning // nil: none at run time
+	pruned  bool
 }
 
 // asyncAppendOp is an Append with asynchronous members. All others are setOps.
 type asyncAppendOp struct {
 	plan    *optimizer.SetOp
 	members []asyncAppendMember
-	pruning *appendPruning // nil: no pruning at run time
+	starts  []*appendPruning // the pruning at run time
 	ctx     *Context
 
 	begun       bool
@@ -201,7 +209,13 @@ func buildAsyncAppend(p *optimizer.SetOp, scope *instrumenter) (Operator, error)
 	}
 	a.needRequest = make([]bool, len(a.members))
 	if p.Prune != nil {
-		a.pruning = &appendPruning{info: p.Prune}
+		whole, byMember, starts := newAppendPruning(p)
+		a.starts = starts
+		for i, n := range optimizer.AppendMembers(p) {
+			if a.members[i].pruning = whole; whole == nil {
+				a.members[i].pruning = byMember[n]
+			}
+		}
 	}
 	return maybeInstrument(p, a, scope), nil
 }
@@ -245,17 +259,20 @@ func (a *asyncAppendOp) Open(ctx *Context) error {
 			}
 		}
 	}
-	if a.pruning != nil {
-		a.pruning.start(ctx)
+	for _, p := range a.starts {
+		p.start(ctx)
 	}
 	for i := range a.members {
 		m := &a.members[i]
-		m.pruned = a.pruning.excludes(m.table)
+		m.pruned = m.pruning.excludes(m.table)
 		if m.areq != nil && !m.pruned {
 			if err := m.op.Open(ctx); err != nil {
-				return err
+				return cmp.Or(a.membersBegun(i), err)
 			}
 		}
+	}
+	if err := a.membersBegun(len(a.members)); err != nil {
+		return err
 	}
 	for _, m := range a.members {
 		if m.areq != nil {
@@ -269,18 +286,44 @@ func (a *asyncAppendOp) Open(ctx *Context) error {
 	return nil
 }
 
+// membersBegun waits for what the scans of the first n members have begun. Their errors
+// come before one of a later member.
+func (a *asyncAppendOp) membersBegun(n int) error {
+	for _, m := range a.members[:n] {
+		if m.areq != nil && !m.pruned && m.areq.state != nil {
+			if err := m.areq.state.Begun(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (a *asyncAppendOp) Close() error {
 	var first error
+	var ended []ForeignAsyncScanState
 	for _, m := range a.members {
 		if m.areq == nil && !a.syncOpen {
 			continue
+		}
+		if m.areq != nil && m.areq.state != nil {
+			ended = append(ended, m.areq.state) // Close forgets it
 		}
 		if err := m.op.Close(); err != nil && first == nil {
 			first = err
 		}
 	}
 	a.syncOpen = false
-	return first
+	if first != nil || len(ended) == 0 || a.ctx.StatementFailed() {
+		return first
+	}
+	for _, state := range ended {
+		if err := state.Ended(); err != nil {
+			a.ctx.noteEndError(err)
+			return err
+		}
+	}
+	return nil
 }
 
 // Next is ExecAppend.

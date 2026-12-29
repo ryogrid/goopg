@@ -17,6 +17,9 @@ func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, boo
 	if reg.names() == nil || reg.root == nil {
 		return nil, false
 	}
+	if _, ok := n.(*optimizer.BitmapIndexScan); ok {
+		return nil, true // it returns no rows
+	}
 	reg.findTargets()
 	if _, ok := reg.targets[n]; !ok {
 		return nil, false
@@ -24,8 +27,7 @@ func (reg *subPlanReg) targetList(n optimizer.Node, qualify bool) ([]string, boo
 	if so, isSetOp := n.(*optimizer.SetOp); isSetOp && setOpRendersAsAppend(so) {
 		return nil, true // "The tlist of an Append isn't real helpful"
 	}
-	switch n.(type) {
-	case *optimizer.RecursiveUnion, *optimizer.BitmapIndexScan:
+	if _, ok := n.(*optimizer.RecursiveUnion); ok {
 		return nil, true
 	}
 	return reg.listText(reg.targets[n], n, qualify), true
@@ -137,7 +139,8 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 				}
 				if ok {
 					leaves := optimizer.RecheckLeaves(at)
-					return lr.RowText(e.Column, rel, len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
+					_, isLock := at.(*optimizer.LockRows) // a leaf there
+					return lr.RowText(e.Column, rel, !isLock && len(leaves) == 1 && (below || at != theHash && leaves[0] == at))
 				}
 			}
 			return reg.rowText(e.Column, text, at)
@@ -235,6 +238,7 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	t = t.SplitArray()
 	oid := columnTypeOID(im, &catalog.Table{}, t)
 	typmod := int64(catalog.AttTypmodForOID(oid, t.Args))
 	label := "::" + formatTypeWithTypmod(ctx, oid, typmod)
@@ -320,6 +324,14 @@ func (reg *subPlanReg) columnText(c optimizer.RelOutput, qualify bool) string {
 	nm := reg.names()
 	if c.Column == "*" && c.Row != "" {
 		return explainIdent(c.Row) + ".*"
+	}
+	if sq, ok := c.Rel.(*optimizer.SubqueryScan); ok && c.Column == "*" && sq.IsAppendRelMember() {
+		// adjust_appendrel_attrs makes a RowExpr of the row.
+		cols := make([]string, len(sq.Output()))
+		for i, col := range sq.Output() {
+			cols[i] = pgQuoteIdent(sq.Alias) + "." + pgQuoteIdent(col.Name)
+		}
+		return "ROW(" + strings.Join(cols, ", ") + ")"
 	}
 	if c.Column == "*" {
 		return relOutputNames([]optimizer.RelOutput{c}, nm)[0]
@@ -419,6 +431,9 @@ func (reg *subPlanReg) wholeRowText(r *optimizer.RowExpr) (string, bool) {
 			return "", false
 		}
 		rel = at
+	}
+	if strings.HasPrefix(rel, `"*SELECT* `) {
+		return "", false // adjust_appendrel_attrs makes a RowExpr of it
 	}
 	if id, _ := reg.rowParent(rel); ownsRow(reg.currentNode(), id) {
 		return rel + ".*", true

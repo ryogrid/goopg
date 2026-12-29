@@ -46,11 +46,9 @@ func rangeDefinition(ctx *Context, im *catalog.InMemory, s *parser.CreateTypeStm
 	case def.CollationOID == 0:
 		return def, &ExecError{Code: "42809", Message: "range collation specified but subtype does not support collation"}
 	default:
-		oid, rerr := im.RangeCollationOID(s.RangeCollationName)
-		if rerr != nil {
-			return def, &ExecError{Code: rerr.Code, Message: rerr.Message}
+		if def.CollationOID, err = collationOID(ctx, 0, parser.ObjectName{Schema: s.RangeCollationSchema, Name: s.RangeCollationName}); err != nil {
+			return def, err
 		}
-		def.CollationOID = oid
 	}
 	if s.RangeCanonical.Name != "" {
 		if t, ok := pgTypeByName(ctx, s.Name, ns); ok && !t.defined {

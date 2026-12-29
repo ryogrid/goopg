@@ -2,99 +2,50 @@ package parser
 
 import "testing"
 
-// TestParseSimilarToConstantFold pins the M0134-0070 constant-fold
-// requirement: `expr SIMILAR TO pattern [ESCAPE escape]` with a literal
-// pattern/escape must desugar at PARSE time into a plain
-// BinaryOp{Op: OpRegexMatch, Right: TypedStringLit{Type:"text", ...}} —
-// the same shape real PG's planner constant-folding produces for
-// similar_to_escape(pattern[, escape]), so EXPLAIN shows the converted POSIX
-// pattern directly (postgres/src/test/regress/expected/strings.out:617-690).
-func TestParseSimilarToConstantFold(t *testing.T) {
-	cases := []struct {
-		name    string
-		sql     string
-		wantOp  OpCode
-		wantPat string
+// SIMILAR TO is `~ similar_to_escape(pattern [, escape])`, as in gram.y.
+func TestParseSimilarTo(t *testing.T) {
+	for _, c := range []struct {
+		sql  string
+		op   OpCode
+		args int
 	}{
-		{"plain", `SELECT 'abcdefg' SIMILAR TO '_bcd%'`, OpRegexMatch, "^(?:.bcd.*)$"},
-		{"percent-and-underscore", `SELECT x SIMILAR TO '%bc_d%'`, OpRegexMatch, "^(?:.*bc.d.*)$"},
-		{"custom-escape", `SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#'`, OpRegexMatch, `^(?:.bcd\%)$`},
-		{"default-escape-backslash", `SELECT x SIMILAR TO '_bcd\%'`, OpRegexMatch, `^(?:.bcd\%)$`},
-		{"class-underscore", `SELECT f1 SIMILAR TO '_[_[:alpha:]_]_'`, OpRegexMatch, "^(?:.[_[:alpha:]_].)$"},
-		{"class-percent", `SELECT f1 SIMILAR TO '%[%[:alnum:]%]%'`, OpRegexMatch, "^(?:.*[%[:alnum:]%].*)$"},
-		{"class-dot", `SELECT f1 SIMILAR TO '.[.[:alnum:].].'`, OpRegexMatch, `^(?:\.[.[:alnum:].]\.)$`},
-		{"class-dollar", `SELECT f1 SIMILAR TO '$[$[:alnum:]$]$'`, OpRegexMatch, `^(?:\$[$[:alnum:]$]\$)$`},
-		{"class-paren", `SELECT f1 SIMILAR TO '()[([:alnum:](]()'`, OpRegexMatch, `^(?:(?:)[([:alnum:](](?:))$`},
-		{"class-caret", `SELECT f1 SIMILAR TO '^[^[:alnum:]^[^^][[^^]][\^][[\^]]\^]^'`, OpRegexMatch,
-			`^(?:\^[^[:alnum:]^[^^][[^^]][\^][[\^]]\^]\^)$`},
-		{"class-close-bracket", `SELECT f1 SIMILAR TO '[]%][^]%][^%]%'`, OpRegexMatch, `^(?:[]%][^]%][^%].*)$`},
-		{"class-close-bracket-caret", `SELECT f1 SIMILAR TO '[^^]^'`, OpRegexMatch, `^(?:[^^]\^)$`},
-		{"class-escape-then-close", `SELECT f1 SIMILAR TO '[|a]%' ESCAPE '|'`, OpRegexMatch, `^(?:[\a].*)$`},
-		{"not-similar-to", `SELECT 'abcdefg' NOT SIMILAR TO 'bcd%'`, OpRegexNoMatch, "^(?:bcd.*)$"},
-		{"escape-empty-no-escape", `SELECT 'abcd\efg' SIMILAR TO '_bcd\%' ESCAPE ''`, OpRegexMatch, `^(?:.bcd\\.*)$`},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			stmts, err := Parse(c.sql)
-			if err != nil {
-				t.Fatalf("Parse(%q): %v", c.sql, err)
-			}
-			sel := stmts[0].(*SelectStmt)
-			bo, ok := sel.Targets[0].Expr.(*BinaryOp)
-			if !ok {
-				t.Fatalf("target[0]=%T(%v), want *BinaryOp", sel.Targets[0].Expr, sel.Targets[0].Expr)
-			}
-			if bo.Op != c.wantOp {
-				t.Errorf("Op=%v, want %v", bo.Op, c.wantOp)
-			}
-			tsl, ok := bo.Right.(*TypedStringLit)
-			if !ok {
-				t.Fatalf("Right=%T(%v), want *TypedStringLit", bo.Right, bo.Right)
-			}
-			if tsl.Type != "text" {
-				t.Errorf("Right.Type=%q, want %q", tsl.Type, "text")
-			}
-			if tsl.Value != c.wantPat {
-				t.Errorf("Right.Value=%q, want %q", tsl.Value, c.wantPat)
-			}
-		})
+		{`SELECT x SIMILAR TO 'a%'`, OpRegexMatch, 1},
+		{`SELECT x SIMILAR TO p ESCAPE '#'`, OpRegexMatch, 2},
+		{`SELECT x NOT SIMILAR TO p`, OpRegexNoMatch, 1},
+		{`SELECT x NOT SIMILAR TO 'a%' ESCAPE NULL`, OpRegexNoMatch, 2},
+	} {
+		stmts, err := Parse(c.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		op, ok := stmts[0].(*SelectStmt).Targets[0].Expr.(*BinaryOp)
+		if !ok || op.Op != c.op {
+			t.Fatalf("%s: %#v", c.sql, stmts[0].(*SelectStmt).Targets[0].Expr)
+		}
+		fc, ok := op.Right.(*FuncCall)
+		if !ok || fc.Name.Schema != "pg_catalog" || fc.Name.Name != "similar_to_escape" || len(fc.Args) != c.args {
+			t.Errorf("%s: right operand %#v", c.sql, op.Right)
+		}
 	}
 }
 
-// TestParseSimilarToEscapeNull pins the STRICT-function NULL propagation:
-// `x SIMILAR TO pattern ESCAPE NULL` folds the whole expression to NULL at
-// parse time (PG oracle: similar_escape_internal is called through a STRICT
-// SQL function, no PG_ARGISNULL special-casing). strings.out:611-613.
-func TestParseSimilarToEscapeNull(t *testing.T) {
-	stmts, err := Parse(`SELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL`)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	sel := stmts[0].(*SelectStmt)
-	if _, ok := sel.Targets[0].Expr.(*NullConst); !ok {
-		t.Fatalf("target[0]=%T(%v), want *NullConst", sel.Targets[0].Expr, sel.Targets[0].Expr)
-	}
-}
-
-// TestParseSimilarToEscapeTooLong pins ERROR 22025 for a >1-character
-// ESCAPE string, raised immediately at parse time (constant-fold path).
-// PG oracle: regexp.c:797-806, strings.out:614-616.
-func TestParseSimilarToEscapeTooLong(t *testing.T) {
-	_, err := Parse(`SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##'`)
-	if err == nil {
-		t.Fatal("Parse: want error, got nil")
-	}
-	se, ok := err.(*SyntaxError)
-	if !ok {
-		t.Fatalf("err=%T(%v), want *SyntaxError", err, err)
-	}
-	if se.Code != "22025" {
-		t.Errorf("Code=%q, want 22025", se.Code)
-	}
-	if se.Hint != "Escape string must be empty or one character." {
-		t.Errorf("Hint=%q, want the PG hint text", se.Hint)
-	}
-	if se.Error() != "invalid escape string" {
-		t.Errorf("Error()=%q, want %q", se.Error(), "invalid escape string")
+// Both spellings of substring with an escape are a call with three arguments;
+// their types tell it from substring(string from start for count).
+func TestParseSubstringSimilar(t *testing.T) {
+	for _, sql := range []string{
+		`SELECT SUBSTRING(x SIMILAR 'a#"b#"c' ESCAPE '#')`,
+		`SELECT SUBSTRING(x SIMILAR p ESCAPE e)`,
+		`SELECT SUBSTRING(x FROM 'a#"b#"c' FOR '#')`,
+		`SELECT SUBSTRING(x FROM p FOR NULL)`,
+		`SELECT SUBSTRING(x FROM 2 FOR 3)`,
+	} {
+		stmts, err := Parse(sql)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		fc, ok := stmts[0].(*SelectStmt).Targets[0].Expr.(*FuncCall)
+		if !ok || fc.Name.Name != "substring" || len(fc.Args) != 3 || !fc.SQLSyntax {
+			t.Errorf("%s: %#v", sql, stmts[0].(*SelectStmt).Targets[0].Expr)
+		}
 	}
 }

@@ -303,7 +303,7 @@ func (f *plpgsqlFrame) planningError(ctx *Context, e parser.Expr, pe optimizer.E
 	}
 	// The interpreter does not check the types of operators and functions.
 	if bound, berr := f.bindSelect(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}}); berr == nil {
-		_, perr := planNested(ctx, bound)
+		_, perr := planForAnalysis(ctx, bound)
 		if errors.As(planErrorAsExec(perr), &found) && (found.Pos > 0 || strings.HasPrefix(found.Code, "42")) {
 			found.AtStart = found.Pos == 0
 			return failed(found)
@@ -322,9 +322,20 @@ func (f *plpgsqlFrame) planningError(ctx *Context, e parser.Expr, pe optimizer.E
 	return failed(err)
 }
 
-// assignError is the error of the cast of e's value to a variable: PostgreSQL makes that
-// cast in the expression of an assignment, so it fails in planning for a constant.
-func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error {
+// stableInput reports whether the input function of t is not immutable.
+func stableInput(ctx *Context, t catalog.Type) bool {
+	switch name := strings.ToLower(t.Name); name {
+	case "date", "time", "timetz", "timestamp", "timestamptz", "interval", "money":
+		return true
+	default:
+		return t.IsArray || isRegIdentifierTypeName(name) || rangeColumnType(ctx, name) || catalog.TypeNameToOID(name) == catalog.OIDText && !isTextTypeName(name)
+	}
+}
+
+// assignError is the error of the cast of e's value to the type typ of a variable:
+// PostgreSQL makes that cast in the expression of an assignment, so it fails in planning
+// for a constant if the functions of the cast are immutable.
+func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, typ catalog.Type, err error) error {
 	var ee *ExecError
 	src := f.exprContext(e)
 	if src == nil || src.what != "PL/pgSQL assignment" || !errors.As(err, &ee) || ee.contextDone ||
@@ -334,6 +345,9 @@ func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error
 	}
 	pe, lerr := lowerPLpgSQLExpr(e, f)
 	if lerr != nil {
+		if parser.HasSubquery(&parser.SelectStmt{Targets: []parser.ResTarget{{Expr: e}}}) { // runs as a query
+			return ctx.inErrContext(src, func() error { return err })
+		}
 		return ctx.withErrContext(err)
 	}
 	if _, ok := pe.(*optimizer.StringConst); !ok && strings.HasPrefix(ee.Message, "malformed array literal") {
@@ -342,10 +356,10 @@ func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error
 	out := *ee
 	out.Pos = 0
 	// The cast to a length or precision comes after the input function.
-	toTypmod := ee.Code == "22001" || ee.Message == "numeric field overflow"
+	toTypmod := ee.Code == "22001" || ee.Code == "22026" || ee.Message == "numeric field overflow"
 	if lit, ok := pe.(*optimizer.StringConst); ok && lit.IsUntyped() && !toTypmod {
 		out.Pos, out.AtStart = e.Pos(), e.Pos() == 0
-	} else if folded, ferr := optimizer.FoldConstantsIn(f.cat, pe); ferr != nil || !optimizer.IsConst(folded) {
+	} else if folded, ferr := optimizer.FoldConstantsIn(f.cat, pe); ferr != nil || !optimizer.IsConst(folded) || !toTypmod && stableInput(ctx, typ) {
 		return ctx.withErrContext(err)
 	}
 	return ctx.inErrContext(src, func() error { return &out })

@@ -19,6 +19,11 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	if tbl.IsMatView && !tbl.IsPopulated {
 		return nil
 	}
+	restore, err := restrictSearchPath(ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	oldRel := ctx.Catalog.RelFileNode(tbl)
 	horizon := indexBuildHorizon(ctx, tbl)
 	// It freezes all that it can: the ages of the settings are for a VACUUM that
@@ -57,15 +62,16 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	}
 	copyHeap.Append = into(w.newRel)
 	st, err := copyHeap.Run()
-	stats := []vacuum.Stats{{NewRelFrozenXID: st.FrozenXID, NewRelMinMXID: st.MinMulti}}
+	var toastStats vacuum.RewriteStats
 	if err == nil && w.hasOld {
 		// The chunks of a value have the xmin and xmax of its row, so the same
 		// ones stay. They keep their identifiers.
 		toast := *copyHeap
 		toast.Old, toast.Order, toast.Reform, toast.Reserve, toast.Append = w.oldToast, nil, nil, 0, into(w.newToast)
-		var ts vacuum.RewriteStats
-		ts, err = toast.Run()
-		stats = append(stats, vacuum.Stats{NewRelFrozenXID: ts.FrozenXID, NewRelMinMXID: ts.MinMulti})
+		toastStats, err = toast.Run()
+		if err == nil {
+			err = w.indexToast()
+		}
 	}
 	if err != nil {
 		w.abandon()
@@ -86,7 +92,14 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	if err := setRewriteStats(ctx, tbl, true, int64(st.Live)); err != nil {
 		return err
 	}
-	return freezing.Finish(stats...)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && w.hasOld {
+		ofToast := *freezing
+		ofToast.tbl = im.ToastTable(tbl)
+		if err := ofToast.Finish(vacuum.Stats{NewRelFrozenXID: toastStats.FrozenXID, NewRelMinMXID: toastStats.MinMulti}); err != nil {
+			return err
+		}
+	}
+	return freezing.Finish(vacuum.Stats{NewRelFrozenXID: st.FrozenXID, NewRelMinMXID: st.MinMulti})
 }
 
 func rewriteError(err error) error {
@@ -111,11 +124,14 @@ func clusterOrder(ctx *Context, heap *vacuum.Rewrite, tbl *catalog.Table, idx *c
 		}
 		cols[i] = col
 	}
-	exprs := resolveIndexKeyExprs(storedPlanCatalog(ctx), tbl, idx)
+	exprs, _, err := indexBuildExprs(ctx.inMemory(), idx, tbl)
+	if err != nil {
+		return nil, err
+	}
 	var entries []nbtree.BulkEntry
 	order := []storage.ItemPointer{}
 	var last []storage.ItemPointer // those without a key
-	err := heap.Scan(func(tid storage.ItemPointer, raw []byte) error {
+	err = heap.Scan(func(tid storage.ItemPointer, raw []byte) error {
 		if heap.Dead(raw) {
 			// The chains need them: a dead version ends the wait for it.
 			last = append(last, tid)
@@ -125,7 +141,7 @@ func clusterOrder(ctx *Context, heap *vacuum.Rewrite, tbl *catalog.Table, idx *c
 		if err != nil {
 			return unreadableTuple(heap.Old, tid, err)
 		}
-		row, err := DecodeHeapTupleRow(tbl.Columns, tup, nil)
+		row, err := ctx.decodeHeapTuple(tbl.Columns, tup)
 		if err != nil {
 			return unreadableTuple(heap.Old, tid, err)
 		}
@@ -165,7 +181,7 @@ func withoutDroppedColumns(ctx *Context, tbl *catalog.Table) func([]byte) ([]byt
 		if err != nil {
 			return nil, err
 		}
-		row, err := DecodeHeapTupleRow(tbl.Columns, tup, nil)
+		row, err := ctx.decodeHeapTuple(tbl.Columns, tup)
 		if err != nil {
 			return nil, err
 		}

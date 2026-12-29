@@ -33,8 +33,7 @@ func TestVariableUnitConversion(t *testing.T) {
 		Name: "shared_buffers", Type: TypeInt, Unit: UnitKB,
 		BootVal: "128", Context: ContextPostmaster,
 	})
-	// File-driven set bypasses Context gating, exercising
-	// setFromFile via Registry.ApplyConfigEntries.
+	// Registry.ApplyConfigEntries bypasses Context gating.
 	r := NewRegistry()
 	r.MustRegister(v)
 	if err := r.ApplyConfigEntries([]ConfigEntry{
@@ -43,7 +42,7 @@ func TestVariableUnitConversion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 8MB / 1KB = 8192
-	if v.Value != "8192" {
+	if v, _ := r.Get("shared_buffers"); v.Value != "8192" {
 		t.Fatalf("got %q, want 8192", v.Value)
 	}
 }
@@ -64,7 +63,7 @@ func TestFormatDisplayValue(t *testing.T) {
 		want string
 	}{
 		{"work_mem", UnitKB, "78848", "77MB"},       // SET work_mem = '77MB'
-		{"shared_buffers", UnitKB, "131072", "128MB"}, // 128MB boot value
+		{"shared_buffers", UnitBlocks, "16384", "128MB"}, // 128MB boot value
 		{"checkpoint_timeout", UnitS, "300", "5min"},
 		{"deadlock_timeout", UnitMs, "1000", "1s"},
 		{"wal_receiver_status_interval", UnitS, "10", "10s"},
@@ -73,7 +72,7 @@ func TestFormatDisplayValue(t *testing.T) {
 		{"lock_timeout (disabled)", UnitMs, "0", "0"},
 		{"max_slot_wal_keep_size (disabled)", UnitMB, "-1", "-1"},
 		{"min_wal_size", UnitMB, "80", "80MB"},
-		{"effective_cache_size", UnitKB, "4194304", "4GB"},
+		{"effective_cache_size", UnitBlocks, "524288", "4GB"},
 		{"odd kb amount, no evenly-dividing MB", UnitKB, "1025", "1025kB"},
 	}
 	for _, c := range cases {

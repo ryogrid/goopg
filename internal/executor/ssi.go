@@ -606,6 +606,22 @@ func ssiRecordTupleInsert(ctx *Context, rel storage.RelFileNode, block storage.B
 	return nil
 }
 
+// ssiRecordIndexInserts checks the predicate locks on the indexes of tbl for a new row.
+func ssiRecordIndexInserts(ctx *Context, tbl *catalog.Table, row Row) error {
+	if !ssiActive(ctx) {
+		return nil
+	}
+	db := ctx.Catalog.RelFileNode(tbl).DBOid
+	for _, check := range []func(*Context, *catalog.Table, []catalog.Column, Row, uint32) error{
+		ssiRecordHashIndexInsert, ssiRecordGistIndexInsert, ssiRecordGinIndexInsert,
+	} {
+		if err := check(ctx, tbl, tbl.Columns, row, db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ssiRecordTableWrite is the executor-side SSI hook for a relation-wide
 // logical mass delete/rewrite — TRUNCATE, DROP, or REFRESH MATERIALIZED VIEW.
 // Mirroring upstream CheckTableForSerializableConflictIn (predicate.c), it

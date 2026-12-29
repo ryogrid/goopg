@@ -4396,7 +4396,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// grammar was previously a hard parse error in goopg (unlike the CHECK
 	// forms, which merely discarded the flag), so this is the FK form's first
 	// pg_dump round-trip coverage at all, not just a precedence fix.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.fknenf_parent (id integer)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.fknenf_parent (id integer PRIMARY KEY)"); err != nil {
 		t.Fatalf("create table fknenf_parent: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.fknenf_child (id integer, pid integer)"); err != nil {
@@ -4414,13 +4414,13 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// as the ALTER TABLE-authored fknenf_fk above — auto-named
 	// <table>_<col>_fkey (inline) / <table>_<firstcol>_fkey (table-level),
 	// same as an ordinary (enforced) FK of the same shape.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.ctfknenf_parent (id integer)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.ctfknenf_parent (id integer PRIMARY KEY)"); err != nil {
 		t.Fatalf("create table ctfknenf_parent: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.ctfknenf_child (id integer, pid integer REFERENCES public.ctfknenf_parent(id) NOT ENFORCED)"); err != nil {
 		t.Fatalf("create table ctfknenf_child with inline FK not enforced: %v", err)
 	}
-	if err := runSQLSimple(t, c, "CREATE TABLE public.cttlfknenf_parent (id integer)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.cttlfknenf_parent (id integer PRIMARY KEY)"); err != nil {
 		t.Fatalf("create table cttlfknenf_parent: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.cttlfknenf_child (id integer, pid integer, FOREIGN KEY (pid) REFERENCES public.cttlfknenf_parent(id) NOT ENFORCED)"); err != nil {
@@ -4433,7 +4433,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// conenforced='f' straight off pg_constraint regardless of how the row
 	// got that way, so the dumped ALTER TABLE ADD CONSTRAINT statement must
 	// be byte-identical to the direct-NOT-ENFORCED forms above.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.acfknenf_parent (id integer)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.acfknenf_parent (id integer PRIMARY KEY)"); err != nil {
 		t.Fatalf("create table acfknenf_parent: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.acfknenf_child (id integer, pid integer)"); err != nil {
@@ -10711,7 +10711,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// Regression guard for the recursive-view RawDef synthesis.
 		recViewDefs := []string{
 			"CREATE VIEW public.foo_rec AS",
-			"WITH RECURSIVE foo_rec(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM foo_rec WHERE n < 5) SELECT n FROM foo_rec;",
+			" WITH RECURSIVE foo_rec(n) AS (\n         SELECT 1 AS \"?column?\"\n        UNION ALL\n         SELECT (foo_rec_1.n + 1)\n" +
+				"           FROM foo_rec foo_rec_1\n          WHERE (foo_rec_1.n < 5)\n        )\n SELECT n\n   FROM foo_rec;",
 		}
 		for _, sub := range recViewDefs {
 			if !strings.Contains(res.Stdout, sub) {

@@ -273,7 +273,7 @@ func nodeOwnExprs(n Node) []Expr {
 			exprs = append(exprs, t.Key)
 		}
 		exprs = append(exprs, t.Keys...)
-		exprs = append(exprs, t.SAOPKeys...)
+		exprs = append(exprs, SAOPProbeExprs(t.SAOPKeys, t.SAOPTail)...)
 		exprs = append(exprs, t.RangePrefix...)
 		if t.LowKey != nil {
 			exprs = append(exprs, t.LowKey)
@@ -289,7 +289,7 @@ func nodeOwnExprs(n Node) []Expr {
 			exprs = append(exprs, t.Key)
 		}
 		exprs = append(exprs, t.Keys...)
-		exprs = append(exprs, t.SAOPKeys...)
+		exprs = append(exprs, SAOPProbeExprs(t.SAOPKeys, t.SAOPTail)...)
 		if t.LowKey != nil {
 			exprs = append(exprs, t.LowKey)
 		}
@@ -388,18 +388,18 @@ func nodeOwnExprs(n Node) []Expr {
 			}
 			exprs = append(exprs, t.OnConflict.ArbiterExprs...)
 		}
-	case *LockRows:
-		if t.LimitCount != nil {
-			exprs = append(exprs, t.LimitCount)
-		}
-		if t.OffsetCount != nil {
-			exprs = append(exprs, t.OffsetCount)
-		}
 	case *ProjectSet:
 		exprs = append(exprs, t.OtherExprs...)
 		for _, uc := range t.UnnestCols {
 			if uc.ArrExpr != nil {
 				exprs = append(exprs, uc.ArrExpr)
+			}
+		}
+	case *SeqScan:
+		if ts := t.TableSample; ts != nil {
+			exprs = append(exprs, ts.Args...)
+			if ts.Repeatable != nil {
+				exprs = append(exprs, ts.Repeatable)
 			}
 		}
 	case *GenerateSeries:
@@ -459,6 +459,9 @@ func nodeOwnExprs(n Node) []Expr {
 	case *VerifyHeapam:
 		if t.Arg != nil {
 			exprs = append(exprs, t.Arg)
+		}
+		if t.CheckToast != nil {
+			exprs = append(exprs, t.CheckToast)
 		}
 		if t.StartBlock != nil {
 			exprs = append(exprs, t.StartBlock)

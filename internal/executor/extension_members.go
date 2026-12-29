@@ -357,16 +357,16 @@ func (d *foreignDDL) memberByAddress(a catalog.ObjectAddress) *memberObject {
 		}
 	case pgTypeRelOID:
 		if t, ok := d.im.LookupDomainByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 		if t, ok := d.im.LookupEnumByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 		if t, ok := d.im.LookupCompositeTypeByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 		if t, ok := d.im.LookupRangeTypeByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 	}
 	return nil
@@ -449,7 +449,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 	}
 	if types := castTypesOf(stmt); kind == "cast" && len(types) == 2 {
 		var m *memberObject
-		if c := d.im.CastByTypes(types[0], types[1], o.ctx.CurrentDatabaseOid); c != nil {
+		if c := castOf(o.ctx, d.im, types[0], types[1]); c != nil {
 			m = d.memberByAddress(catalog.ObjectAddress{Class: pgCastRelOID, OID: c.OID})
 		}
 		err := add(m, undefinedObject("cast from type %s to type %s does not exist", types[0], types[1]))
@@ -472,7 +472,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			}
 		case "type", "domain":
 			missing = undefinedObject("type \"%s\" does not exist", n.String())
-			if m = d.namedType(n.Name); m != nil {
+			if m = d.namedType(typeLookupName(n)); m != nil {
 				if n.Schema != "" && m.schema != n.Schema {
 					m = nil
 				} else if must && kind == "domain" && !strings.HasPrefix(m.sql, "DOMAIN") {

@@ -54,6 +54,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -494,7 +495,11 @@ func createSetOpPaths(u *upperRels, setOpNode *SetOp, ps PlannerSettings, tupleF
 	// M0141-S2b-4b: a distinct UNION's folded input is generate_union_paths'
 	// territory at any nesting depth, so it takes the top-level (pure-arm
 	// only) placement rule.
-	addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
+	// The search did not see the branches' target lists: one that is not
+	// parallel-safe ends consider_parallel of its query (grouping_planner).
+	if PlanExprsParallelSafe(setOpNode, u.catalog()) {
+		addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
+	}
 
 	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp, ps.EnableHashAgg)
 	// M0140-0006b-2: the upper-rel Gather reader — the live site. Reads the
@@ -569,7 +574,7 @@ func createUnionDistinctPaths(u *upperRels, distinctNode *Distinct, leaves []Nod
 	}
 	setOpRel.Width = nodeTupleWidth(distinctNode)
 	addUnionDistinctPaths(setOpRel, seed, distinctNode, distinctNode.Child, cp, ps)
-	addUnionMergeAppendPath(setOpRel, seed, distinctNode, leaves, cp)
+	addUnionMergeAppendPath(setOpRel, seed, distinctNode, leaves, cp, u.catalog())
 	setCheapest(setOpRel)
 	best := getCheapestFractionalPath(setOpRel, tupleFraction)
 	if best == nil {
@@ -579,6 +584,14 @@ func createUnionDistinctPaths(u *upperRels, distinctNode *Distinct, leaves []Nod
 	node, _ := createPlanNode(best)
 	switch node.(type) {
 	case *Distinct, *DistinctOn:
+		if u.unions == nil {
+			u.unions = map[Node][]*Path{}
+		}
+		for _, p := range setOpRel.Pathlist {
+			if len(p.Pathkeys) > 0 {
+				u.unions[node] = append(u.unions[node], p)
+			}
+		}
 		return node, nil
 	}
 	return nil, &PlanError{Pos: distinctNode.Pos(), Code: "XX000",
@@ -623,8 +636,9 @@ func unionAppendCost(leaves []Node, rows float64, cp costParams) Cost {
 //
 // Not ported (ledgered): PG also offers a child's already-sorted path
 // (a Gather Merge over a partial path, as on TPC-DS Q75) and incremental
-// sorts; here every branch gets an explicit Sort over its finished plan.
-func addUnionMergeAppendPath(rel *RelOptInfo, seed *Path, distinctNode *Distinct, leaves []Node, cp costParams) {
+// sorts; here a branch gets an explicit Sort over its finished plan, unless it
+// reads foreign tables, whose servers can sort (unionLeafInOrder).
+func addUnionMergeAppendPath(rel *RelOptInfo, seed *Path, distinctNode *Distinct, leaves []Node, cp costParams, cat catalog.Catalog) {
 	if len(leaves) < 2 {
 		return
 	}
@@ -632,12 +646,26 @@ func addUnionMergeAppendPath(rel *RelOptInfo, seed *Path, distinctNode *Distinct
 	if len(keys) == 0 {
 		return // groupList == NIL: PG offers no Merge Append.
 	}
+	// generate_union_paths gives up when one branch has no path in this order: if
+	// its types are not those of the result (generate_setop_child_grouplist), or a
+	// column is a constant, which is no pathkey.
+	if chain, ok := distinctNode.Child.(*SetOp); ok && chain.TlistTypesDiffer || slices.ContainsFunc(leaves, hasConstantColumn) {
+		return
+	}
 	pathkeys := pathkeysForSortKeys(keys)
 	var startupSum, totalSum, rows float64
 	disabled := 0
 	sorted := make([]Node, 0, len(leaves))
 	for _, leaf := range leaves {
 		sp := sortPathForBounded(seedPathForNode(rel, leaf), pathkeys, cp, -1)
+		if own, p := unionLeafInOrder(leaf, distinctAllColKeys(leaf), cp, cat); own != nil && unionLeafBetter(p, sp) {
+			startupSum += p.Cost.Startup
+			totalSum += p.Cost.Total
+			rows += p.Rows
+			disabled += p.DisabledNodes
+			sorted = append(sorted, own)
+			continue
+		}
 		startupSum += sp.Cost.Startup
 		totalSum += sp.Cost.Total
 		rows += sp.Rows
@@ -663,6 +691,132 @@ func addUnionMergeAppendPath(rel *RelOptInfo, seed *Path, distinctNode *Distinct
 		Cost:          uniquePathCost(merge.Cost.Startup, merge.Cost.Total, seed.Rows, len(keys), cp),
 		Pathkeys:      pathkeys, Children: []*Path{merge},
 	}, setOpMergeAppendProducer)
+}
+
+// unionLeafInOrder is a branch of a UNION that reads one foreign table, or a
+// partitioned one, in the order of keys, as build_setop_child_paths finds it among
+// the paths of the branch: the servers sort. nil if there is no such path.
+func unionLeafInOrder(leaf Node, keys []SortKey, cp costParams, cat catalog.Catalog) (Node, *Path) {
+	if cat == nil || cp.keepAppendRelsWhole {
+		return nil, nil
+	}
+	members := []Node{beforeForeignPlan(leaf)}
+	parent, over := memberAppendRel(leaf)
+	if parent != nil {
+		members, _, _, _ = appendMemberList(parent, beforeForeignPlan)
+		for i, m := range members {
+			members[i] = over(m)
+		}
+	}
+	if !slices.ContainsFunc(members, isForeignMember) {
+		return nil, nil
+	}
+	out := leaf.Output()
+	rel := newRelOptInfo(1, math.Max(float64(EstimateRows(leaf)), 1), nodeTupleWidth(leaf))
+	rel.NCols, rel.baseLeaf = len(out), leaf
+	order := pathkeysForSortKeys(keys)
+	s := &searchCtx{nrels: 1, cp: cp, cat: cat, queryPathkeys: order,
+		relInfos: []baseRelInfo{{appendrel: true}}, joinrels: [][]*RelOptInfo{nil, {rel}}}
+	rels := make([]*RelOptInfo, len(members))
+	for i, m := range members {
+		r, addPaths := s.memberRel(rel, m, nil, out, s.relInfos[0])
+		if r == nil || !addPaths() {
+			return nil, nil
+		}
+		if r.memberOf != nil { // the target of the branch
+			s.target = targetCost{}
+			for _, e := range r.memberOf.targets {
+				s.target.add(e)
+			}
+			s.applyTargetTo(r)
+		}
+		rels[i] = r
+	}
+	from := rels[0]
+	if parent != nil {
+		if len(parent.PartitionwiseParents) == 1 {
+			parent = parent.PartitionwiseParents[0]
+		}
+		s.addMergeAppendRelChildPaths(rel, []*SetOp{parent}, rels, make([]map[int]Expr, len(rels)), order)
+		from = rel
+	}
+	p := getCheapestPathForPathkeys(from.Pathlist, order, totalCost)
+	if p == nil {
+		return nil, nil
+	}
+	n, _ := createPlanNode(p)
+	if !outputSchemaEqual(n.Output(), out) {
+		return nil, nil
+	}
+	if so, ok := n.(*SetOp); ok { // it is not a part of the Merge Append above
+		so.KeysOf = leaf
+		all := &Project{pos: leaf.Pos(), Child: so, schema: out}
+		for i, c := range so.Output() {
+			all.Targets = append(all.Targets, &ColumnRef{Index: i, Name: c.Name, Type: c.Type})
+		}
+		n = all
+	}
+	return n, p
+}
+
+// unionLeafBetter says that the path a survives add_path beside b, which has the
+// same order, and is the cheaper one of the survivors.
+func unionLeafBetter(a, b *Path) bool {
+	switch comparePathCostsFuzzily(a, b, stdFuzzFactor) {
+	case costsBetter1:
+		return true
+	case costsBetter2:
+		return false
+	}
+	return comparePathCosts(a, b, totalCost) <= 0
+}
+
+func hasConstantColumn(n Node) bool { return slices.Contains(constantColumns(n), true) }
+
+// constantColumns says which columns of n are constants, also behind a cast or a
+// column of a Project below.
+func constantColumns(n Node) []bool {
+	switch v := n.(type) {
+	case *Values:
+		if len(v.Rows) != 1 {
+			return nil
+		}
+		constant := make([]bool, len(v.Rows[0]))
+		for i, e := range v.Rows[0] {
+			constant[i] = isPlainConst(e)
+		}
+		return constant
+	case *Project:
+		below := constantColumns(v.Child)
+		constant := make([]bool, len(v.Targets))
+		for i, e := range v.Targets {
+			for {
+				c, ok := e.(*CastExpr)
+				if !ok {
+					break
+				}
+				e = c.Operand
+			}
+			ref, ok := e.(*ColumnRef)
+			constant[i] = isPlainConst(e) || ok && ref.Index < len(below) && below[ref.Index]
+		}
+		return constant
+	}
+	return nil
+}
+
+// addOrderedUnionPaths adds the paths of a UNION that come in the order of the
+// ORDER BY, or in a part of it.
+func addOrderedUnionPaths(ordered *RelOptInfo, input Node, u *upperRels, keys []PathKey, cp costParams, limitTuples float64) {
+	for _, p := range u.unions[input] {
+		contained, common := pathkeysCountContainedIn(p.Pathkeys, keys)
+		switch {
+		case contained:
+			addPath(ordered, p, upperOrderedMergeAppendProducer)
+		case common > 0 && cp.enableIncrementalSort:
+			addPath(ordered, incrementalSortPathOver(ordered, p, input, keys, common, cp, limitTuples), upperOrderedMergeAppendProducer)
+		}
+	}
 }
 
 // seedPathForNode wraps a finished branch Node as a `PathPrebuilt` carrying
@@ -1434,38 +1588,20 @@ func cheapestRunnableSetOpBranchPartial(branch *RelOptInfo) *Path {
 	return nil
 }
 
-// appendNonPartialCost is `append_nonpartial_cost` (costsize.c:2168-2243)
-// specialised to goopg's two-child shape: a greedy LPT scheduling simulation
-// over min(workers, n) buckets — each non-partial child (PG walks them in
-// descending cost, irrelevant at n <= 2) is assigned to the currently
-// lightest bucket, and the answer is the heaviest bucket, i.e. the makespan
-// of running the claimed-whole branches concurrently. With one child it is
-// its total cost; with two children and workers >= 2 it is max(left, right);
-// with fewer workers than children it degenerates to a single bucket's sum.
+// appendNonPartialCost is append_nonpartial_cost: the time after which the workers
+// have run the paths whole, if each takes the next one of npCosts, which descend.
 func appendNonPartialCost(npCosts []float64, workers int) float64 {
-	n := len(npCosts)
-	if n == 0 {
+	if len(npCosts) == 0 {
 		return 0
 	}
-	buckets := workers
-	if n < buckets {
-		buckets = n
+	n := min(max(workers, 1), len(npCosts))
+	busy := slices.Clone(npCosts[:n])
+	at := n - 1
+	for _, c := range npCosts[n:] {
+		busy[at] += c
+		at = slices.Index(busy, slices.Min(busy))
 	}
-	if buckets <= 1 {
-		sum := 0.0
-		for _, c := range npCosts {
-			sum += c
-		}
-		return sum
-	}
-	// buckets >= 2 and n <= 2: each child gets its own bucket.
-	max := npCosts[0]
-	for _, c := range npCosts[1:] {
-		if c > max {
-			max = c
-		}
-	}
-	return max
+	return slices.Max(busy)
 }
 
 // swapIntersectInputs is generate_nonunion_paths' input swap (prepunion.c):

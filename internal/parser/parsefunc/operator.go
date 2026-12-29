@@ -50,6 +50,13 @@ type Operator struct {
 	BuiltinName string
 }
 
+// The functions of jsonb @> jsonb and jsonb <@ jsonb. These operators are calls only with
+// ANY and ALL, as indexes know them.
+const (
+	JSONBContainsProc  = 4046
+	JSONBContainedProc = 4050
+)
+
 // ResolveOperator is oper() and left_oper() with their errors, and the
 // coercions of make_op and make_scalar_array_op. The error is an *Error.
 func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Operator, err error) {
@@ -90,7 +97,8 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 	if o == nil {
 		Fail("its operand types or function")
 	}
-	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) && !implemented[o.Code] {
+	if oid < FirstGenbkiObjectID && !TextSearchOperator(o) && (o.Left == AnyEnumOID || !implemented[o.Code] &&
+		!(op.Quantifier != "" && (o.Code == JSONBContainsProc || o.Code == JSONBContainedProc))) {
 		if op.Quantifier != "" && input[1] == UnknownOID { // else the array is there
 			declared := []uint32{o.Left, o.Right}
 			c.EnforceGenericTypeConsistency(input, declared, o.Result)

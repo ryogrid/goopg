@@ -30,10 +30,10 @@ func TestRowValuedNullTest(t *testing.T) {
 		// Mixed null/non-null: false for BOTH tests (the not-inverse property).
 		{`SELECT (1, NULL) IS NOT NULL`, false},
 		{`SELECT (1, NULL) IS NULL`, false},
-		// Nested row applies the rule recursively.
+		// A row in a row is a value: IS [NOT] NULL doesn't recurse (ExecEvalRowNullInt).
 		{`SELECT (1, (2, 3)) IS NOT NULL`, true},
-		{`SELECT (1, (2, NULL)) IS NOT NULL`, false},
-		{`SELECT (NULL, (NULL, NULL)) IS NULL`, true},
+		{`SELECT (1, (2, NULL)) IS NOT NULL`, true},
+		{`SELECT (NULL, (NULL, NULL)) IS NULL`, false},
 	}
 	for _, tc := range cases {
 		rows := runSQL(t, ctx, tc.sql)

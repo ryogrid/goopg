@@ -20,6 +20,7 @@ package postmaster
 // is still open at the time the second session tries the same key.
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,21 +44,17 @@ import (
 // Pos is the *next* row index for a forward fetch; ranges [0, pulled()].
 type cursorEntry struct {
 	SQL          string         // the query string with the DECLARE
-	Rows         []executor.Row // rows pulled so far, without the first dropped
+	Rows         *executor.RowStore // rows pulled so far, without the first that dropPassed gave back
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
 	// AtEnd is portal->atEnd: behind the last row, where Pos is the number of
 	// rows, as it is on the last row.
 	AtEnd bool
-	// dropped counts the rows that dropPassed has given back.
-	dropped int
 	// again opens the plan a second time, with the snapshot of the DECLARE; nil
 	// if that could return other rows. keep is set once the cursor has gone back.
 	again func() error
 	keep  bool
-	// madeOf has the table rows that each of Rows was made of, for WHERE
-	// CURRENT OF, and tables says where to look for them.
-	madeOf [][]executor.CursorRow
+	// tables says which table rows a row was made of, for WHERE CURRENT OF.
 	tables *executor.CursorTables
 	// uses has the OIDs of the tables that the plan opens.
 	uses []executor.TableUse
@@ -78,6 +75,8 @@ type cursorEntry struct {
 	pinned bool
 	// whole: the first FETCH runs the plan to its end (FillPortalStore).
 	whole bool
+	// closed: the cursor is gone, for the protocol portal that has it.
+	closed bool
 	// forget drops what closes the cursor on ROLLBACK TO; may be nil.
 	forget func()
 }
@@ -85,22 +84,19 @@ type cursorEntry struct {
 // connTxState is the per-connection explicit-transaction holder.
 // Zero value means "no explicit transaction active" (auto-commit mode).
 type connTxState struct {
+	plans executor.SessionPlans
+
+	// finishesPrepared: COMMIT PREPARED or ROLLBACK PREPARED is ending the
+	// transaction.
+	finishesPrepared bool
+
 	started time.Time // the start of the open block, for now()
 	mu     sync.Mutex
 	active bool
 	failed bool // 25P02: in_failed_sql_transaction
-	// preparedGid is the global transaction identifier set by
-	// `PREPARE TRANSACTION 'gid'`. While non-empty the connection's active
-	// transaction is "prepared": its writes, locks and SSI predicate-lock
-	// state persist (the transaction is kept open) until a matching
-	// `COMMIT PREPARED 'gid'` / `ROLLBACK PREPARED 'gid'` finalises it via the
-	// canonical commit/rollback path. Same-backend only — cross-backend commit
-	// of a prepared xact and the pg_prepared_xacts view are deferred.
-	// M0118-0009 (prepared-transactions).
-	preparedGid string
-	// isPrepared marks a prepared transaction: an empty gid ('') is a valid
-	// one, so preparedGid alone cannot say. M0149-0068a.
-	isPrepared bool
+	// pipeline is the transaction of the Execute messages since the last Sync, if
+	// they are not in a transaction block.
+	pipeline *ownXact
 	tx         transam.Transaction
 	sess       *executor.BasicSession // session state, non-nil when active
 	// SessCtx is the per-connection session-level mctx (M0107-0001).
@@ -143,13 +139,8 @@ type connTxState struct {
 	SeqLastVal  int64
 	SeqLastSet  bool
 	SeqLastName string
-	// PendingEnumValues tracks enum labels added via ALTER TYPE … ADD VALUE
-	// inside the current explicit transaction.  They are "unsafe" until COMMIT.
-	// map[enumTypeName][label]=true.  Cleared on COMMIT/ROLLBACK (End()).
-	PendingEnumValues map[string]map[string]bool
-	// PendingCreatedEnums tracks CREATE TYPE … AS ENUM within the current tx.
-	// map[name(lowercase)]=true.  M0097-0022.
-	PendingCreatedEnums map[string]bool
+	// UncommittedEnums is that of the statements' contexts, for the open block.
+	UncommittedEnums *executor.UncommittedEnums
 	// NonSuperuserRole is the effective role's name when that role is not a
 	// superuser, else empty; every privilege check keys on it. Derived from
 	// LoginUser / SessionUser / ActiveRole by Server.nonSuperuserRole at
@@ -227,6 +218,8 @@ type connTxState struct {
 	// executor.ReleaseTableLocks) on COMMIT/ROLLBACK. Assigned once at
 	// connection start in runPostStartupLoop. M0118-0003 (lock-nowait).
 	LockBackendID lmgr.BackendID
+	// prepared says that this is a prepared transaction, not a connection.
+	prepared bool
 
 	// StmtFastLocks and TxnFastLocks are the connection's fast-path lock slots,
 	// for a statement outside a transaction block and for a block.
@@ -273,8 +266,33 @@ type connTxState struct {
 // role is the role state at the start of a subtransaction (unset for the
 // transaction top level). M0118-0009 (async-notify).
 type notifyLevel struct {
-	role   roleSnapshot
-	notifs []Notification
+	role    roleSnapshot
+	notifs  []Notification
+	listens []listenAction
+}
+
+// listenAction is a LISTEN, UNLISTEN or, without a channel, UNLISTEN *, which the
+// commit carries out.
+type listenAction struct {
+	channel  string
+	unlisten bool
+}
+
+func (c *connTxState) bufferListen(a listenAction) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pendingNotify) == 0 {
+		c.pendingNotify = append(c.pendingNotify, notifyLevel{})
+	}
+	top := &c.pendingNotify[len(c.pendingNotify)-1]
+	top.listens = append(top.listens, a)
+}
+
+// usedNotify reports whether the transaction has executed LISTEN, UNLISTEN or NOTIFY.
+func (c *connTxState) usedNotify() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.pendingNotify, func(l notifyLevel) bool { return len(l.notifs)+len(l.listens) > 0 })
 }
 
 // bufferNotify queues one NOTIFY for publication at the current transaction's
@@ -328,6 +346,7 @@ func (c *connTxState) endSubxacts(depth int, committed bool) bool {
 	if committed {
 		for _, lvl := range ending {
 			c.pendingNotify[depth].notifs = append(c.pendingNotify[depth].notifs, lvl.notifs...)
+			c.pendingNotify[depth].listens = append(c.pendingNotify[depth].listens, lvl.listens...)
 		}
 		return false
 	}
@@ -340,15 +359,14 @@ func (c *connTxState) endSubxacts(depth int, committed bool) bool {
 
 // takePendingNotify flattens every level into a single FIFO slice and clears
 // the buffer (called at COMMIT to publish; discards otherwise). M0118-0009.
-func (c *connTxState) takePendingNotify() []Notification {
+func (c *connTxState) takePendingNotify() (out []Notification, listens []listenAction) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []Notification
 	for _, lvl := range c.pendingNotify {
-		out = append(out, lvl.notifs...)
+		out, listens = append(out, lvl.notifs...), append(listens, lvl.listens...)
 	}
 	c.pendingNotify = nil
-	return out
+	return out, listens
 }
 
 // Begin marks an explicit transaction as active. tx is the TxnMgr
@@ -396,37 +414,20 @@ func (c *connTxState) ReleasePinnedSnapshotOnFail(mgr *transam.Manager) {
 	}
 }
 
-// AbortInPlaceOnFail releases this transaction's XID for the purpose of
-// WaitForXID / IsXIDActive the moment a top-level statement is aborted as a
-// deadlock victim, WITHOUT clearing its proc-array slot. This mirrors
-// PostgreSQL's AbortTransaction releasing the transaction's XID at the abort, so
-// a concurrent session blocked on this transaction's catalog-tuple xmax (the
-// intra-grant-inplace pg_class in-place wait) unblocks at the abort rather than
-// at the eventual explicit ROLLBACK. The slot stays open so the subsequent
-// COMMIT/ROLLBACK on this block still finalises it through the canonical path —
-// the victim is write-less (its statement errored before writing), so there is
-// nothing to make visible or roll back.
-//
-// Gated on SavepointDepth()==0 exactly like Fail()/ReleasePinnedSnapshotOnFail:
-// when a savepoint is open the error aborts only the subtransaction and ROLLBACK
-// TO SAVEPOINT resumes the same top-level XID, which must therefore stay active.
-// Used only when the executor flagged the statement as a deadlock victim
-// (Context.DeadlockVictim), so the blast radius is confined to the pg_class
-// in-place deadlock path. Design 0118-0115 (intra-grant-inplace perm 8).
-func (c *connTxState) AbortInPlaceOnFail(mgr *transam.Manager) {
-	if mgr == nil {
-		return
-	}
+// releaseAbortedXIDs makes the changes and the row locks of the innermost level, which an
+// error aborts, those of an aborted transaction (RecordTransactionAbort): others do not
+// wait until the client ends the block.
+func (c *connTxState) releaseAbortedXIDs(mgr *transam.Manager) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sess == nil || c.sess.SavepointDepth() != 0 {
+	if mgr == nil || c.sess == nil {
 		return
 	}
-	tx := c.tx
-	if curTx, _, ok := c.sess.CurrentTransaction(); ok {
-		tx = curTx
+	if c.sess.SavepointDepth() > 0 {
+		c.sess.AbortXIDsOfLevel(mgr)
+		return
 	}
-	mgr.ReleaseXIDWaiters(tx.XID)
+	mgr.ReleaseXIDWaiters(mgr.AssignedXID(c.tx))
 }
 
 // ClearFailed clears the failed transaction state.  Used after ROLLBACK TO
@@ -547,17 +548,13 @@ func (c *connTxState) RestoreTxRoleForRollback() {
 // while upstream aborts the transaction before emitting 'Z'; reporting 'E' for
 // an explicit block that is erroring right now restores upstream's ordering
 // without moving the Fail() call.
-//
-// A prepared transaction reports 'I': PREPARE TRANSACTION ends the client's
-// transaction block even though goopg keeps the underlying transaction open
-// until COMMIT/ROLLBACK PREPARED.
 func (c *connTxState) wireStatus(afterError bool) libpq.TransactionStatus {
 	if c == nil {
 		return libpq.TxStatusIdle
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.active || c.isPrepared {
+	if !c.active {
 		return libpq.TxStatusIdle
 	}
 	if c.failed || afterError {
@@ -630,7 +627,12 @@ func (c *connTxState) End() {
 		if advID == nil {
 			advID = c.sess
 		}
-		executor.ReleaseAdvisoryTransactionLocks(advID)
+		if c.prepared {
+			// Those of the session belong to its present transaction.
+			executor.ReleasePreparedAdvisoryLocks(c.LockBackendID)
+		} else {
+			executor.ReleaseAdvisoryTransactionLocks(advID)
+		}
 		executor.ReleaseRelationLocks(c.sess)
 		// Drop transaction-scoped LOCK TABLE heavyweight locks held under the
 		// stable per-connection backend identity. Per-statement locks use a
@@ -641,13 +643,11 @@ func (c *connTxState) End() {
 	}
 	c.active = false
 	c.failed = false
-	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
-	c.PendingEnumValues = nil
-	c.PendingCreatedEnums = nil
+	c.UncommittedEnums = nil
 	// Restore a pending SET LOCAL ROLE / SET LOCAL SESSION AUTHORIZATION to
 	// its pre-transaction value on both COMMIT and ROLLBACK — see
-	// SnapshotLocalRoleIfNeeded. Mirrors PendingEnumValues et al.: cleared
+	// SnapshotLocalRoleIfNeeded. Mirrors UncommittedEnums et al.: cleared
 	// unconditionally here (not only via EndLocalTransaction) so a stale
 	// snapshot can never leak into the connection's next transaction even on
 	// paths that skip EndLocalTransaction (e.g. connection teardown).
@@ -676,39 +676,6 @@ func (c *connTxState) End() {
 	c.mu.Unlock()
 }
 
-// MarkPrepared records the two-phase-commit gid on the active transaction. The
-// transaction is kept open so its writes, locks and SSI state persist until a
-// matching COMMIT/ROLLBACK PREPARED finalises it. M0118-0009.
-func (c *connTxState) MarkPrepared(gid string) {
-	c.mu.Lock()
-	c.preparedGid, c.isPrepared = gid, true
-	c.mu.Unlock()
-}
-
-// HasPrepared reports whether the connection holds a prepared transaction.
-func (c *connTxState) HasPrepared() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.isPrepared
-}
-
-// PreparedGid returns the gid of the active prepared transaction, or "" when the
-// connection has no prepared transaction. M0118-0009.
-func (c *connTxState) PreparedGid() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.preparedGid
-}
-
-// ClearPrepared drops the prepared marker without ending the transaction. Called
-// just before the canonical COMMIT/ROLLBACK path finalises the prepared xact.
-// M0118-0009.
-func (c *connTxState) ClearPrepared() {
-	c.mu.Lock()
-	c.preparedGid, c.isPrepared = "", false
-	c.mu.Unlock()
-}
-
 // DetachPrepared moves this connection's active transaction into a standalone
 // connTxState (for parking in the server's prepared-xact registry) and resets
 // the live connection to a free auto-commit state — preserving the
@@ -726,14 +693,13 @@ func (c *connTxState) ClearPrepared() {
 // keeps using. The isolation specs that exercise cross-backend 2PC hold no such
 // locks across the PREPARE..finalise window, so this is sound for them; full
 // dummy-PGPROC lock hand-off is deferred.
-func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *connTxState {
+func (c *connTxState) DetachPrepared(newTx transam.Transaction) *connTxState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := &connTxState{
+		prepared:                 true,
 		active:                   true,
 		failed:                   c.failed,
-		preparedGid:              gid,
-		isPrepared:               true,
 		tx:                       newTx,
 		sess:                     c.sess,
 		ProcNum:                  c.ProcNum,
@@ -742,19 +708,16 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 		AdvisoryID:               c.AdvisoryID,
 		BackendPID:               c.BackendPID,
 		NotifySession:            c.NotifySession,
-		PendingEnumValues:        c.PendingEnumValues,
-		PendingCreatedEnums:      c.PendingCreatedEnums,
+		UncommittedEnums:         c.UncommittedEnums,
 		pendingNotify:            c.pendingNotify,
 	}
 	// Reset the live connection to free/auto-commit, keeping the per-connection
 	// identities (left untouched above).
 	c.active = false
 	c.failed = false
-	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.sess = nil
-	c.PendingEnumValues = nil
-	c.PendingCreatedEnums = nil
+	c.UncommittedEnums = nil
 	c.pendingNotify = nil
 	return p
 }
@@ -991,7 +954,7 @@ func (c *connTxState) cursorCreate(name, sql string, options parser.CursorOption
 	if sess != nil {
 		entry.forget = sess.RecordCursorClose(func() {
 			if cur, ok := c.cursorLookup(name); ok && cur == entry && !entry.held {
-				c.cursorsDrop(name, true)
+				_ = c.cursorsDrop(name, true)
 			}
 		})
 	}
@@ -1011,9 +974,9 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 
 // cursorClose removes a named cursor (or all cursors when name is "").
 // A closed cursor's portal is dropped (PortalDrop).
-func (c *connTxState) cursorClose(name string) { c.cursorsDrop(name, false) }
+func (c *connTxState) cursorClose(name string) error { return c.cursorsDrop(name, false) }
 
-func (c *connTxState) cursorsDrop(name string, abort bool) {
+func (c *connTxState) cursorsDrop(name string, abort bool) error {
 	var closed []*cursorEntry
 	c.mu.Lock()
 	if name == "" {
@@ -1028,7 +991,7 @@ func (c *connTxState) cursorsDrop(name string, abort bool) {
 		delete(c.Cursors, name)
 	}
 	c.mu.Unlock()
-	closeCursorPortals(closed, abort)
+	return closeCursors(closed, abort)
 }
 
 // preCommitPortals is PreCommit_Portals: the transaction's WITH HOLD cursors are
@@ -1051,7 +1014,9 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 		}
 	}
 	c.mu.Unlock()
-	closeCursorPortals(drop, false)
+	if err := closeCursors(drop, false); err != nil {
+		return true, err
+	}
 	if isPrepare && len(hold) > 0 {
 		return true, &executor.ExecError{Code: "0A000",
 			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
@@ -1080,7 +1045,7 @@ func (c *connTxState) dropPortals() {
 		}
 	}
 	c.mu.Unlock()
-	closeCursorPortals(drop, true)
+	_ = closeCursors(drop, true)
 }
 
 // releaseTableLocks drops the relation locks of the transaction block.

@@ -58,7 +58,7 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 		if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 			continue
 		}
-		conjuncts := extractFilterConjuncts(rel.baseLeaf)
+		conjuncts := withPatternQuals(extractFilterConjuncts(rel.baseLeaf))
 		if len(conjuncts) == 0 {
 			continue
 		}
@@ -94,23 +94,30 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 func (s *searchCtx) addRestrictionPathsOf(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
 	conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
 	if v := newExprKeyView(cat, tbl, idx, rel.baseLeaf, conjuncts); v != nil {
-		ordered := colExprs
-		if colExprs != nil {
-			ordered = maps.Clone(colExprs)
-			if r, ok := s.baseRelIndex2(rel.Relids); ok && rel.memberKeys == nil {
-				for i := range idx.Columns {
-					if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, s.queryPathkeys, s.relInfos[r].sourceIdx); ok {
-						ordered[v.index.Columns[i]] = e
-					}
-				}
-			}
-			addConstEquated(ordered, v.conjuncts)
-		}
+		ordered := s.exprViewOrdering(cat, rel, tbl, idx, v, colExprs)
 		if s.addOneRestrictionIndexPath(cat, rel, v.table, v.index, v, v.conjuncts, ordered, relPages, relTuples, totalPages) {
 			return true
 		}
 	}
 	return s.addOneRestrictionIndexPath(cat, rel, tbl, idx, nil, conjuncts, colExprs, relPages, relTuples, totalPages)
+}
+
+// exprViewOrdering is colExprs with the expression keys that v names.
+func (s *searchCtx) exprViewOrdering(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, v *exprKeyView,
+	colExprs map[string]Expr) map[string]Expr {
+	if colExprs == nil {
+		return nil
+	}
+	ordered := maps.Clone(colExprs)
+	if r, ok := s.baseRelIndex2(rel.Relids); ok && rel.memberKeys == nil {
+		for i := range idx.Columns {
+			if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, s.queryPathkeys, s.relInfos[r].sourceIdx); ok {
+				ordered[v.index.Columns[i]] = e
+			}
+		}
+	}
+	addConstEquated(ordered, v.conjuncts)
+	return ordered
 }
 
 // restrictionEqualityPrefix binds `idx`'s gapless leading prefix to the local
@@ -141,7 +148,7 @@ func restrictionEqualityOn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 			return &indexPathClause{indexCol: pos, key: &BooleanConst{pos: conj.Pos(), Value: val}, local: conj}
 		}
 		bin, ok := conj.(*BinaryOp)
-		if !ok || bin.Op != parser.OpEq {
+		if !ok || bin.Op != parser.OpEq || !bin.fitsIndex(cat, tbl, idx, pos) {
 			continue
 		}
 		cr, val, _, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
@@ -326,7 +333,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 			continue
 		}
 		cr, val, colOnRight, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
-		if !ok {
+		if !ok || !bin.fitsIndex(cat, tbl, idx, pos) {
 			continue
 		}
 		if cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != lead {
@@ -340,7 +347,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 		if colOnRight {
 			op = swapInequalityOp(op)
 		}
-		c := &indexPathClause{indexCol: pos, key: val, op: op}
+		c := &indexPathClause{indexCol: pos, key: val, op: op, counted: bin.of != nil && !indexInStatisticsOrder(cat, tbl, idx, pos)}
 		if withLocal && exact {
 			c.local = conj
 		}
@@ -521,8 +528,15 @@ func restrictionSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 func rangeIndexSelectivity(leaf Node, conjuncts []Expr, clauses []indexPathClause) float64 {
 	var quals []Expr
 	for _, c := range clauses {
-		if c.rowCompare && c.local != nil {
-			// rowcomparesel over the comparison (M0148-0001c3a12).
+		if c.rowCompare && c.local != nil || isPatternQual(c.local) {
+			// rowcomparesel over the comparison (M0148-0001c3a12). The
+			// conditions of a pattern are not the same expressions each time.
+			if bin, ok := c.local.(*BinaryOp); ok && c.counted {
+				cp := *bin
+				cp.counted = true
+				quals = append(quals, &cp)
+				continue
+			}
 			quals = append(quals, c.local)
 			continue
 		}
@@ -572,7 +586,7 @@ func restrictionNullTestOnColumn(idx *catalog.Index, pos int, conjuncts []Expr) 
 	}
 	for _, conj := range conjuncts {
 		nt, ok := conj.(*IsNullExpr)
-		if !ok {
+		if !ok || !plainNullTest(nt) {
 			continue
 		}
 		cr, ok := nt.Operand.(*ColumnRef)
@@ -779,8 +793,7 @@ func runtimeKeyFits(col, val catalog.Type) bool {
 	return builtIn(col) && builtIn(val) && indexKeyTypeFits(col, val)
 }
 
-// sameKeyType compares types by pg_type OID where both names resolve, else by
-// name, with the array flag matching.
+// sameKeyType compares built-in types by pg_type OID and those of users by name, with the array flag matching.
 func sameKeyType(a, b catalog.Type) bool {
 	plain := func(t catalog.Type) (string, bool) {
 		n := strings.TrimSpace(t.Name)
@@ -792,10 +805,7 @@ func sameKeyType(a, b catalog.Type) bool {
 	if aArray != bArray {
 		return false
 	}
-	if x, y := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn); x != 0 && y != 0 {
-		return x == y
-	}
-	return an == bn
+	return an == bn || catalog.SameBuiltinType(an, bn)
 }
 
 // restrictionIndexSelectivity is the index quals' selectivity alone
@@ -873,23 +883,14 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		if sa := restrictionSAOPOnColumn(cat, tbl, idx, n, conjuncts); len(sa) > 0 {
 			clauses = append(clauses, sa...)
 			isSAOP, saopAt = true, n
-			// An inequality array is a range on its column; the next
-			// column's quals stay in the Filter (M0148-0001c3a4 (a)).
-			if n+1 < len(idx.Columns) && sa[0].saopOp == parser.OpUnknown {
-				clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, n+1, conjuncts)...)
-			}
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, sa[0], conjuncts)...)
 		}
 	}
 	if len(clauses) == 0 {
 		clauses = restrictionLeadingSAOP(cat, tbl, idx, conjuncts)
 		isSAOP = len(clauses) > 0
-		// A SAOP on the leading column may be followed by bounds on the
-		// second (PG `Index Cond: ((a = ANY (...)) AND (b > 1))`).
-		// M0148-0001c3a4 (c): exact index quals, as behind an equality
-		// prefix — the executor bounds each element's descent with
-		// indexRangeBounds (NULL stop, DESC swap), so no Filter recheck.
-		if isSAOP && len(idx.Columns) > 1 && clauses[0].saopOp == parser.OpUnknown {
-			clauses = append(clauses, restrictionRangeBehindPrefix(cat, tbl, idx, 1, conjuncts)...)
+		if isSAOP {
+			clauses = append(clauses, clausesBehindSAOP(cat, tbl, idx, clauses[0], conjuncts)...)
 		}
 	}
 	if len(clauses) == 0 {
@@ -937,7 +938,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	// addIndexOnlyPaths will build that index-only path with these same
 	// clauses, a plain twin here would tie it on cost and — filed first —
 	// win add_path's tie, electing the heap-fetching shape PG never builds.
-	if s.restrictionPathIsIndexOnly(cat, rel, tbl, idx, conjuncts) {
+	if s.restrictionPathIsIndexOnly(cat, rel, tbl, idx, view, conjuncts) {
 		return false
 	}
 	// The byte-key btree stores NO entry whose key has a NULL column
@@ -958,23 +959,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	case trailing:
 		sel, boundSel, numSAScans = trailingSAOPSelectivity(cat, rel, tbl, idx, clauses, trailingAt, relTuples, conjuncts)
 	case isSAOP:
-		// scalararraysel over the IN (clauseSelectivity's InExpr arm), and
-		// one descent per element (btcostestimate's num_sa_scans).
-		sel = clampSelectivity(clauseSelectivity(saopPricedClause(cat, tbl, idx, clauses[saopAt]), rel.baseLeaf))
-		if saopAt > 0 {
-			// The equality prefix's own selectivity (clauselist_selectivity
-			// multiplies the independent quals).
-			eqSel, _ := restrictionIndexSelectivity(tbl, idx, clauses[:saopAt], relTuples)
-			sel = clampSelectivity(sel * eqSel)
-		}
-		if len(clauses) > saopAt+1 {
-			sel = clampSelectivity(sel * rangeIndexSelectivity(rel.baseLeaf, conjuncts, clauses[saopAt+1:]))
-		}
-		numSAScans = saopDescents(clauses[saopAt])
-		// M0148-0001c3a4 (i): the column quals merged into the array.
-		for _, q := range clauses[saopAt].saopColQuals {
-			sel = clampSelectivity(sel * clauseSelectivity(q.local, rel.baseLeaf))
-		}
+		sel, numSAScans = saopClausesSelectivity(cat, rel.baseLeaf, tbl, idx, clauses, saopAt, relTuples, conjuncts)
 	case isRange:
 		sel = rangeIndexSelectivity(rel.baseLeaf, conjuncts, clauses)
 	case prefixRange:
@@ -1271,7 +1256,7 @@ func coercedLiteralKey(e Expr) Expr {
 	if _, isStr := c.Operand.(*StringConst); isStr {
 		return c.Operand
 	}
-	if _, isTyped := c.Operand.(*TypedStringLit); isTyped {
+	if _, isTyped := c.Operand.(*TypedStringLit); isTyped && c.TargetType != "timetz" { // a time is read in the session's zone
 		return c.Operand
 	}
 	return e
@@ -1309,6 +1294,11 @@ func runtimeKeyType(e Expr) (catalog.Type, bool) {
 		return p.Type, true
 	}
 	return initPlanKeyType(e)
+}
+
+func isRuntimeKey(e Expr) bool {
+	_, ok := runtimeKeyType(e)
+	return ok
 }
 
 // initPlanKeyType is runtimeKeyType for the output of an InitPlan alone.

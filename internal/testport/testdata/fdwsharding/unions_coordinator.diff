@@ -1,0 +1,628 @@
+#### 46 sort
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders UNION SELECT 7 UNION SELECT oid FROM items WHERE line = 2 ORDER BY 1;
+ Unique
+   Output: orders.oid
+   ->  Sort
+         Output: orders.oid
+         Sort Key: orders.oid
+         ->  Append
+               ->  Append
+                     ->  Foreign Scan on public.orders_1
+                           Output: orders_1.oid
+-                          Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++                          Remote SQL: SELECT oid FROM public.orders
+                     ->  Foreign Scan on public.orders_2
+                           Output: orders_2.oid
+-                          Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++                          Remote SQL: SELECT oid FROM public.orders
+                     ->  Foreign Scan on public.orders_3
+                           Output: orders_3.oid
+-                          Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++                          Remote SQL: SELECT oid FROM public.orders
+               ->  Result
+                     Output: 7
+               ->  Append
+                     ->  Foreign Scan on public.items_1
+                           Output: items_1.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+                     ->  Foreign Scan on public.items_2
+                           Output: items_2.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+                     ->  Foreign Scan on public.items_3
+                           Output: items_3.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+#### 47 sort
+# SELECT oid FROM orders UNION SELECT 7 UNION SELECT oid FROM items WHERE line = 2 ORDER BY 1;
+ 1
+ 2
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+ 10
+ 11
+ 12
+ 13
+ 14
+ 15
+ 16
+ 17
+ 18
+ 19
+ 20
+ 21
+ 22
+ 23
+ 24
+ 25
+ 26
+ 27
+ 28
+ 29
+ 30
+ 31
+ 32
+ 33
+ 34
+ 35
+ 36
+ 37
+ 38
+ 39
+ 40
+ 41
+ 42
+ 43
+ 44
+ 45
+ 46
+ 47
+ 48
+ 49
+ 50
+ 51
+ 52
+ 53
+ 54
+ 55
+ 56
+ 57
+ 58
+ 59
+ 60
+ 61
+ 62
+ 63
+ 64
+ 65
+ 66
+ 67
+ 68
+ 69
+ 70
+ 71
+ 72
+ 73
+ 74
+ 75
+ 76
+ 77
+ 78
+ 79
+ 80
+ 81
+ 82
+ 83
+ 84
+ 85
+ 86
+ 87
+ 88
+ 89
+ 90
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+-s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.items WHERE ((line = 2))
+ s1 < bind: 
+ s1 < FETCH 100 FROM c4
+ s1 < CLOSE c1
+ s1 < CLOSE c4
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders
+ s2 < bind: 
+ s2 < FETCH 100 FROM c2
+-s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.items WHERE ((line = 2))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c5
+ s2 < CLOSE c2
+ s2 < CLOSE c5
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders
+ s3 < bind: 
+ s3 < FETCH 100 FROM c3
+-s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.items WHERE ((line = 2))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c6
+ s3 < CLOSE c3
+ s3 < CLOSE c6
+ s3 < COMMIT TRANSACTION
+#### 50 sort,unique
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT x.oid, o.cust FROM (SELECT oid FROM items WHERE line = 1 UNION SELECT oid FROM items WHERE line = 2) x JOIN orders o USING (oid) ORDER BY 1;
+ Merge Join
+   Output: items.oid, o.cust
+-  Inner Unique: true
+   Merge Cond: (o.oid = items.oid)
+   ->  Merge Append
+         Sort Key: o.oid
+         ->  Foreign Scan on public.orders_1 o_1
+               Output: o_1.cust, o_1.oid
+               Remote SQL: SELECT oid, cust FROM public.orders ORDER BY oid ASC NULLS LAST
+         ->  Foreign Scan on public.orders_2 o_2
+               Output: o_2.cust, o_2.oid
+               Remote SQL: SELECT oid, cust FROM public.orders ORDER BY oid ASC NULLS LAST
+         ->  Foreign Scan on public.orders_3 o_3
+               Output: o_3.cust, o_3.oid
+               Remote SQL: SELECT oid, cust FROM public.orders ORDER BY oid ASC NULLS LAST
+-  ->  Unique
++  ->  Sort
+         Output: items.oid
+-        ->  Merge Append
+-              Sort Key: items.oid
++        Sort Key: items.oid
++        ->  Unique
++              Output: items.oid
+               ->  Merge Append
+                     Sort Key: items.oid
+-                    ->  Foreign Scan on public.items_1
+-                          Output: items_1.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 1)) ORDER BY oid ASC NULLS LAST
+-                    ->  Foreign Scan on public.items_2
+-                          Output: items_2.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 1)) ORDER BY oid ASC NULLS LAST
+-                    ->  Foreign Scan on public.items_3
+-                          Output: items_3.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 1)) ORDER BY oid ASC NULLS LAST
+-              ->  Merge Append
+-                    Sort Key: items_4.oid
+-                    ->  Foreign Scan on public.items_1 items_5
+-                          Output: items_5.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
+-                    ->  Foreign Scan on public.items_2 items_6
+-                          Output: items_6.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
+-                    ->  Foreign Scan on public.items_3 items_7
+-                          Output: items_7.oid
+-                          Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++                    ->  Merge Append
++                          Sort Key: items.oid
++                          ->  Foreign Scan on public.items_1
++                                Output: items_1.oid
++                                Remote SQL: SELECT oid FROM public.items WHERE ((line = 1)) ORDER BY oid ASC NULLS LAST
++                          ->  Foreign Scan on public.items_2
++                                Output: items_2.oid
++                                Remote SQL: SELECT oid FROM public.items WHERE ((line = 1)) ORDER BY oid ASC NULLS LAST
++                          ->  Foreign Scan on public.items_3
++                                Output: items_3.oid
++                                Remote SQL: SELECT oid FROM public.items WHERE ((line = 1)) ORDER BY oid ASC NULLS LAST
++                    ->  Merge Append
++                          Sort Key: items_4.oid
++                          ->  Foreign Scan on public.items_1 items_5
++                                Output: items_5.oid
++                                Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++                          ->  Foreign Scan on public.items_2 items_6
++                                Output: items_6.oid
++                                Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
++                          ->  Foreign Scan on public.items_3 items_7
++                                Output: items_7.oid
++                                Remote SQL: SELECT oid FROM public.items WHERE ((line = 2)) ORDER BY oid ASC NULLS LAST
+#### 54 sort
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT d FROM orders EXCEPT SELECT d FROM orders WHERE oid > 40 ORDER BY 1;
+ SetOp Except
+   Output: orders.d
+-  ->  Merge Append
++  ->  Sort
++        Output: orders.d
+         Sort Key: orders.d
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.d
+-              Remote SQL: SELECT d FROM public.orders ORDER BY d ASC NULLS LAST
+-        ->  Foreign Scan on public.orders_2
+-              Output: orders_2.d
+-              Remote SQL: SELECT d FROM public.orders ORDER BY d ASC NULLS LAST
+-        ->  Foreign Scan on public.orders_3
+-              Output: orders_3.d
+-              Remote SQL: SELECT d FROM public.orders ORDER BY d ASC NULLS LAST
+-  ->  Merge Append
++        ->  Append
++              ->  Foreign Scan on public.orders_1
++                    Output: orders_1.d
++                    Remote SQL: SELECT d FROM public.orders
++              ->  Foreign Scan on public.orders_2
++                    Output: orders_2.d
++                    Remote SQL: SELECT d FROM public.orders
++              ->  Foreign Scan on public.orders_3
++                    Output: orders_3.d
++                    Remote SQL: SELECT d FROM public.orders
++  ->  Sort
++        Output: orders_4.d
+         Sort Key: orders_4.d
+-        ->  Foreign Scan on public.orders_1 orders_5
+-              Output: orders_5.d
+-              Remote SQL: SELECT d FROM public.orders WHERE ((oid > 40)) ORDER BY d ASC NULLS LAST
+-        ->  Foreign Scan on public.orders_2 orders_6
+-              Output: orders_6.d
+-              Remote SQL: SELECT d FROM public.orders WHERE ((oid > 40)) ORDER BY d ASC NULLS LAST
+-        ->  Foreign Scan on public.orders_3 orders_7
+-              Output: orders_7.d
+-              Remote SQL: SELECT d FROM public.orders WHERE ((oid > 40)) ORDER BY d ASC NULLS LAST
++        ->  Append
++              ->  Foreign Scan on public.orders_1 orders_5
++                    Output: orders_5.d
++                    Remote SQL: SELECT d FROM public.orders WHERE ((oid > 40))
++              ->  Foreign Scan on public.orders_2 orders_6
++                    Output: orders_6.d
++                    Remote SQL: SELECT d FROM public.orders WHERE ((oid > 40))
++              ->  Foreign Scan on public.orders_3 orders_7
++                    Output: orders_7.d
++                    Remote SQL: SELECT d FROM public.orders WHERE ((oid > 40))
+#### 55 sort
+# SELECT d FROM orders EXCEPT SELECT d FROM orders WHERE oid > 40 ORDER BY 1;
+ 
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT d FROM public.orders ORDER BY d ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT d FROM public.orders
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+-s1 < prepare: DECLARE c4 CURSOR FOR SELECT d FROM public.orders WHERE ((oid > 40)) ORDER BY d ASC NULLS LAST
++s1 < prepare: DECLARE c4 CURSOR FOR SELECT d FROM public.orders WHERE ((oid > 40))
+ s1 < bind: 
+ s1 < FETCH 100 FROM c4
+ s1 < CLOSE c1
+ s1 < CLOSE c4
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT d FROM public.orders ORDER BY d ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT d FROM public.orders
+ s2 < bind: 
+ s2 < FETCH 100 FROM c2
+-s2 < prepare: DECLARE c5 CURSOR FOR SELECT d FROM public.orders WHERE ((oid > 40)) ORDER BY d ASC NULLS LAST
++s2 < prepare: DECLARE c5 CURSOR FOR SELECT d FROM public.orders WHERE ((oid > 40))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c5
+ s2 < CLOSE c2
+ s2 < CLOSE c5
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT d FROM public.orders ORDER BY d ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT d FROM public.orders
+ s3 < bind: 
+ s3 < FETCH 100 FROM c3
+-s3 < prepare: DECLARE c6 CURSOR FOR SELECT d FROM public.orders WHERE ((oid > 40)) ORDER BY d ASC NULLS LAST
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT d FROM public.orders WHERE ((oid > 40))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c6
+ s3 < CLOSE c3
+ s3 < CLOSE c6
+ s3 < COMMIT TRANSACTION
+#### 56 sort
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT oid FROM orders INTERSECT SELECT oid FROM items ORDER BY 1;
+-SetOp Intersect
++Sort
+   Output: items.oid
+-  ->  Merge Append
+-        Sort Key: items.oid
+-        ->  Foreign Scan on public.items_1
+-              Output: items_1.oid
+-              Remote SQL: SELECT oid FROM public.items ORDER BY oid ASC NULLS LAST
+-        ->  Foreign Scan on public.items_2
+-              Output: items_2.oid
+-              Remote SQL: SELECT oid FROM public.items ORDER BY oid ASC NULLS LAST
+-        ->  Foreign Scan on public.items_3
+-              Output: items_3.oid
+-              Remote SQL: SELECT oid FROM public.items ORDER BY oid ASC NULLS LAST
+-  ->  Merge Append
+-        Sort Key: orders.oid
+-        ->  Foreign Scan on public.orders_1
+-              Output: orders_1.oid
+-              Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
+-        ->  Foreign Scan on public.orders_2
+-              Output: orders_2.oid
+-              Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
+-        ->  Foreign Scan on public.orders_3
+-              Output: orders_3.oid
+-              Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++  Sort Key: items.oid
++  ->  HashSetOp Intersect
++        Output: items.oid
++        ->  Append
++              ->  Foreign Scan on public.items_1
++                    Output: items_1.oid
++                    Remote SQL: SELECT oid FROM public.items
++              ->  Foreign Scan on public.items_2
++                    Output: items_2.oid
++                    Remote SQL: SELECT oid FROM public.items
++              ->  Foreign Scan on public.items_3
++                    Output: items_3.oid
++                    Remote SQL: SELECT oid FROM public.items
++        ->  Append
++              ->  Foreign Scan on public.orders_1
++                    Output: orders_1.oid
++                    Remote SQL: SELECT oid FROM public.orders
++              ->  Foreign Scan on public.orders_2
++                    Output: orders_2.oid
++                    Remote SQL: SELECT oid FROM public.orders
++              ->  Foreign Scan on public.orders_3
++                    Output: orders_3.oid
++                    Remote SQL: SELECT oid FROM public.orders
+#### 57 sort
+# SELECT oid FROM orders INTERSECT SELECT oid FROM items ORDER BY 1;
+ 1
+ 2
+ 3
+ 4
+ 5
+ 6
+ 7
+ 9
+ 10
+ 11
+ 12
+ 13
+ 14
+ 15
+ 17
+ 18
+ 19
+ 20
+ 21
+ 22
+ 23
+ 25
+ 26
+ 27
+ 28
+ 29
+ 30
+ 31
+ 33
+ 34
+ 35
+ 36
+ 37
+ 38
+ 39
+ 41
+ 42
+ 43
+ 44
+ 45
+ 46
+ 47
+ 49
+ 50
+ 51
+ 52
+ 53
+ 54
+ 55
+ 57
+ 58
+ 59
+ 60
+ 61
+ 62
+ 63
+ 65
+ 66
+ 67
+ 68
+ 69
+ 70
+ 71
+ 73
+ 74
+ 75
+ 76
+ 77
+ 78
+ 79
+ 81
+ 82
+ 83
+ 84
+ 85
+ 86
+ 87
+ 89
+ 90
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.items ORDER BY oid ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.items
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+-s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++s1 < FETCH 100 FROM c1
++s1 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders
+ s1 < bind: 
+ s1 < FETCH 100 FROM c4
+-s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+ s1 < CLOSE c4
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.items ORDER BY oid ASC NULLS LAST
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.items
+ s2 < bind: 
+ s2 < FETCH 100 FROM c2
+-s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++s2 < FETCH 100 FROM c2
++s2 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.orders
+ s2 < bind: 
+ s2 < FETCH 100 FROM c5
+-s2 < FETCH 100 FROM c2
+ s2 < CLOSE c2
+ s2 < CLOSE c5
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.items ORDER BY oid ASC NULLS LAST
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.items
+ s3 < bind: 
+ s3 < FETCH 100 FROM c3
+-s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
++s3 < FETCH 100 FROM c3
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.orders
+ s3 < bind: 
+ s3 < FETCH 100 FROM c6
+-s3 < FETCH 100 FROM c3
+ s3 < CLOSE c3
+ s3 < CLOSE c6
+ s3 < COMMIT TRANSACTION
+#### 70 order
+# SELECT oid FROM orders UNION SELECT oid FROM items;
+#### 87 unique
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT x.oid, o.cust FROM (SELECT oid FROM items WHERE line = 1 UNION SELECT oid FROM items WHERE line = 2) x JOIN orders o USING (oid) ORDER BY 1;
+ Sort
+   Output: items.oid, o.cust
+   Sort Key: items.oid
+   ->  Hash Join
+         Output: items.oid, o.cust
+-        Inner Unique: true
+         Hash Cond: (o.oid = items.oid)
+         ->  Append
+               ->  Foreign Scan on public.orders_1 o_1
+                     Output: o_1.cust, o_1.oid
+                     Remote SQL: SELECT oid, cust FROM public.orders
+               ->  Foreign Scan on public.orders_2 o_2
+                     Output: o_2.cust, o_2.oid
+                     Remote SQL: SELECT oid, cust FROM public.orders
+               ->  Foreign Scan on public.orders_3 o_3
+                     Output: o_3.cust, o_3.oid
+                     Remote SQL: SELECT oid, cust FROM public.orders
+         ->  Hash
+               Output: items.oid
+               ->  Unique
+                     Output: items.oid
+                     ->  Sort
+                           Output: items.oid
+                           Sort Key: items.oid
+                           ->  Append
+                                 ->  Append
+                                       ->  Foreign Scan on public.items_1
+                                             Output: items_1.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 1))
+                                       ->  Foreign Scan on public.items_2
+                                             Output: items_2.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 1))
+                                       ->  Foreign Scan on public.items_3
+                                             Output: items_3.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 1))
+                                 ->  Append
+                                       ->  Foreign Scan on public.items_1 items_5
+                                             Output: items_5.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+                                       ->  Foreign Scan on public.items_2 items_6
+                                             Output: items_6.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+                                       ->  Foreign Scan on public.items_3 items_7
+                                             Output: items_7.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s3 < COMMIT TRANSACTION
+#### 104 order
+# SELECT oid FROM orders UNION SELECT oid FROM items;
+#### 121 unique
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT x.oid, o.cust FROM (SELECT oid FROM items WHERE line = 1 UNION SELECT oid FROM items WHERE line = 2) x JOIN orders o USING (oid) ORDER BY 1;
+ Sort
+   Output: items.oid, o.cust
+   Sort Key: items.oid
+   ->  Hash Join
+         Output: items.oid, o.cust
+-        Inner Unique: true
+         Hash Cond: (o.oid = items.oid)
+         ->  Append
+               ->  Foreign Scan on public.orders_1 o_1
+                     Output: o_1.cust, o_1.oid
+                     Remote SQL: SELECT oid, cust FROM public.orders
+               ->  Foreign Scan on public.orders_2 o_2
+                     Output: o_2.cust, o_2.oid
+                     Remote SQL: SELECT oid, cust FROM public.orders
+               ->  Foreign Scan on public.orders_3 o_3
+                     Output: o_3.cust, o_3.oid
+                     Remote SQL: SELECT oid, cust FROM public.orders
+         ->  Hash
+               Output: items.oid
+               ->  Unique
+                     Output: items.oid
+                     ->  Sort
+                           Output: items.oid
+                           Sort Key: items.oid
+                           ->  Append
+                                 ->  Append
+                                       ->  Foreign Scan on public.items_1
+                                             Output: items_1.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 1))
+                                       ->  Foreign Scan on public.items_2
+                                             Output: items_2.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 1))
+                                       ->  Foreign Scan on public.items_3
+                                             Output: items_3.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 1))
+                                 ->  Append
+                                       ->  Foreign Scan on public.items_1 items_5
+                                             Output: items_5.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+                                       ->  Foreign Scan on public.items_2 items_6
+                                             Output: items_6.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+                                       ->  Foreign Scan on public.items_3 items_7
+                                             Output: items_7.oid
+                                             Remote SQL: SELECT oid FROM public.items WHERE ((line = 2))
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s3 < COMMIT TRANSACTION
+#### 130 sort
+# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE u (5);
+ Unique
+   Output: orders.oid
+-  ->  Sort
+-        Output: orders.oid
++  ->  Merge Append
+         Sort Key: orders.oid
+-        ->  Append
+-              ->  Foreign Scan on public.orders_3 orders
+-                    Output: orders.oid
+-                    Remote SQL: SELECT oid FROM public.orders WHERE ((oid = 5))
+-              ->  Foreign Scan on public.items_3 items
+-                    Output: items.oid
+-                    Remote SQL: SELECT oid FROM public.items WHERE ((oid = 5))
++        ->  Foreign Scan on public.orders_3 orders
++              Output: orders.oid
++              Remote SQL: SELECT oid FROM public.orders WHERE ((oid = 5))
++        ->  Foreign Scan on public.items_3 items
++              Output: items.oid
++              Remote SQL: SELECT oid FROM public.items WHERE ((oid = 5))
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s3 < COMMIT TRANSACTION

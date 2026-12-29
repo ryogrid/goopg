@@ -1,0 +1,406 @@
+-- The schema of a name after COLLATE, in every statement that takes one (P17-216)
+create schema s1; create collation s1.cx from "C"; create collation s1.nd (provider = icu, locale = 'und', deterministic = false);
+CREATE SCHEMA
+CREATE COLLATION
+CREATE COLLATION
+create table a1 (a text collate zz);
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+LINE 1: create table a1 (a text collate zz);
+                                ^
+create table a2 (a text collate public.zz);
+ERROR:  collation "public.zz" for encoding "UTF8" does not exist
+LINE 1: create table a2 (a text collate public.zz);
+                                ^
+create table a3 (a text collate nos.zz);
+ERROR:  schema "nos" does not exist
+LINE 1: create table a3 (a text collate nos.zz);
+                                ^
+create table a4 (a text collate pg_catalog."C", b text collate "C", c text collate s1.cx);
+CREATE TABLE
+create table a5 (a int collate "C");
+ERROR:  collations are not supported by type integer
+LINE 1: create table a5 (a int collate "C");
+                               ^
+create table a6 (a text collate pg_catalog.zz);
+ERROR:  collation "pg_catalog.zz" for encoding "UTF8" does not exist
+LINE 1: create table a6 (a text collate pg_catalog.zz);
+                                ^
+create table a7 (a text) partition by range (a collate nos."C");
+ERROR:  schema "nos" does not exist
+create table a7 (a text) partition by range (a collate zz);
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create table a7 (a text) partition by range (a collate public."C");
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+create table a7 (a text) partition by range (a collate s1.cx);
+CREATE TABLE
+create table a8 (like a4);
+CREATE TABLE
+\d a8
+               Table "public.a8"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ a      | text | C         |          | 
+ b      | text | C         |          | 
+ c      | text | cx        |          | 
+
+alter table a4 add d text collate nos.zz;
+ERROR:  schema "nos" does not exist
+LINE 1: alter table a4 add d text collate nos.zz;
+                                  ^
+alter table a4 add d text collate zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+LINE 1: alter table a4 add d text collate zz;
+                                  ^
+alter table a4 add d text collate s1.cx;
+ALTER TABLE
+alter table a4 alter a type text collate nos.zz;
+ERROR:  schema "nos" does not exist
+LINE 1: alter table a4 alter a type text collate nos.zz;
+                                         ^
+alter table a4 alter a type text collate zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+LINE 1: alter table a4 alter a type text collate zz;
+                                         ^
+alter table a4 alter a type text collate public."C";
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+LINE 1: alter table a4 alter a type text collate public."C";
+                                         ^
+alter table a4 alter a type text collate s1.cx;
+ALTER TABLE
+alter table a4 alter b type varchar(10) collate s1.cx using b || 'x';
+ALTER TABLE
+alter table a4 alter b type int collate "C" using 1;
+ERROR:  collations are not supported by type integer
+LINE 1: alter table a4 alter b type int collate "C" using 1;
+                                        ^
+create index i1 on a4 (a collate zz);
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create index i1 on a4 (a collate nos.zz);
+ERROR:  schema "nos" does not exist
+create index i2 on a4 (lower(a) collate nos.x, b);
+ERROR:  schema "nos" does not exist
+create index i2 on a4 (lower(a collate nos.x), b);
+ERROR:  schema "nos" does not exist
+LINE 1: create index i2 on a4 (lower(a collate nos.x), b);
+                                       ^
+create index on nosuch (a collate nos.zz);
+ERROR:  relation "nosuch" does not exist
+create type ct as (a text collate nos.zz);
+ERROR:  schema "nos" does not exist
+create type ct as (a text collate zz);
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create type ct as (a int collate "C");
+ERROR:  collations are not supported by type integer
+create type ct as (a text collate pg_catalog."C", b text collate s1.cx);
+CREATE TYPE
+alter type ct add attribute c text collate nos.zz;
+ERROR:  schema "nos" does not exist
+LINE 1: alter type ct add attribute c text collate nos.zz;
+                                           ^
+alter type ct add attribute c text collate zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+LINE 1: alter type ct add attribute c text collate zz;
+                                           ^
+alter type ct add attribute c text collate s1.cx;
+ALTER TYPE
+alter type ct alter attribute a type text collate nos.zz;
+ERROR:  schema "nos" does not exist
+LINE 1: alter type ct alter attribute a type text collate nos.zz;
+                                                  ^
+alter type ct alter attribute a type text collate zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+LINE 1: alter type ct alter attribute a type text collate zz;
+                                                  ^
+alter type ct alter attribute a type text collate s1.cx;
+ALTER TYPE
+\d ct
+           Composite type "public.ct"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ a      | text | cx        |          | 
+ b      | text | cx        |          | 
+ c      | text | cx        |          | 
+
+create domain d1 as text collate nos.zz;
+ERROR:  schema "nos" does not exist
+create domain d1 as text collate zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create domain d1 as text collate public."C";
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+create domain d1 as text collate s1.cx;
+CREATE DOMAIN
+create collation c1 from nos."C";
+ERROR:  schema "nos" does not exist
+create collation c1 from zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create collation c1 from public."C";
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+create collation nos.c1 from "C";
+ERROR:  schema "nos" does not exist
+create collation c1 from pg_catalog."C";
+CREATE COLLATION
+create collation c2 from s1.cx;
+CREATE COLLATION
+create collation c1 from "C";
+ERROR:  collation "c1" already exists
+create collation if not exists c1 from "C";
+NOTICE:  collation "c1" already exists, skipping
+CREATE COLLATION
+create collation if not exists c1 from zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create type r1 as range (subtype = text, collation = nos."C");
+ERROR:  schema "nos" does not exist
+create type r1 as range (subtype = text, collation = zz);
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+create type r1 as range (subtype = text, collation = public."C");
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+create type r1 as range (subtype = text, collation = s1.cx);
+CREATE TYPE
+select * from rows from (json_to_record('{"a":"x"}') as (a text collate nos."C"));
+ERROR:  schema "nos" does not exist
+LINE 1: ...rows from (json_to_record('{"a":"x"}') as (a text collate no...
+                                                             ^
+select * from json_to_record('{"a":"x"}') as (a text collate zz);
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+LINE 1: ...ect * from json_to_record('{"a":"x"}') as (a text collate zz...
+                                                             ^
+select * from json_to_record('{"a":"x"}') as (a text collate s1.cx);
+ a 
+---
+ x
+(1 row)
+
+create function f1() returns void language plpgsql as $$ declare v text collate nos."C"; begin end $$;
+ERROR:  schema "nos" does not exist
+CONTEXT:  compilation of PL/pgSQL function "f1" near line 1
+create function f1() returns void language plpgsql as $$ declare v text collate public."C"; begin end $$;
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+CONTEXT:  compilation of PL/pgSQL function "f1" near line 1
+create function f1() returns void language plpgsql as $$ declare v text collate s1.cx; begin end $$;
+CREATE FUNCTION
+select 'a' collate nos."C"; select 'a' < 'b' collate nos.zz; select 'a' collate public."C"; select 'a' collate s1.cx; select 1 collate nos.zz;
+ERROR:  schema "nos" does not exist
+LINE 1: select 'a' collate nos."C";
+                   ^
+ERROR:  schema "nos" does not exist
+LINE 1: select 'a' < 'b' collate nos.zz;
+                         ^
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+LINE 1: select 'a' collate public."C";
+                   ^
+ ?column? 
+----------
+ a
+(1 row)
+
+ERROR:  collations are not supported by type integer
+LINE 1: select 1 collate nos.zz;
+                 ^
+select 'nos."C"'::regcollation;
+ERROR:  collation "nos.C" for encoding "UTF8" does not exist
+LINE 1: select 'nos."C"'::regcollation;
+               ^
+select 'public."C"'::regcollation;
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+LINE 1: select 'public."C"'::regcollation;
+               ^
+create view v1 as select a collate nos.zz from a4;
+ERROR:  schema "nos" does not exist
+LINE 1: create view v1 as select a collate nos.zz from a4;
+                                   ^
+create view v1 as select a collate s1.cx x from a4;
+CREATE VIEW
+create view v2 as select a collate "C" x from a4;
+CREATE VIEW
+create materialized view v3 as select a collate nos.zz from a4;
+ERROR:  schema "nos" does not exist
+LINE 1: create materialized view v3 as select a collate nos.zz from ...
+                                                ^
+alter table a4 alter c set default 'x' collate nos.zz;
+ERROR:  schema "nos" does not exist
+insert into a4 values ('b', 'x', 'y', 'z');
+INSERT 0 1
+select * from v1 order by x collate nos."C";
+ERROR:  schema "nos" does not exist
+LINE 1: select * from v1 order by x collate nos."C";
+                                    ^
+select * from v1 order by x collate s1.cx;
+ x 
+---
+ b
+(1 row)
+
+drop collation nos.c1; drop collation if exists nos.c1; drop collation zz; drop collation if exists zz; drop collation public.zz;
+ERROR:  schema "nos" does not exist
+NOTICE:  schema "nos" does not exist, skipping
+DROP COLLATION
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+NOTICE:  collation "zz" does not exist, skipping
+DROP COLLATION
+ERROR:  collation "public.zz" for encoding "UTF8" does not exist
+alter collation nos.c1 rename to x; alter collation nos.c1 owner to postgres; alter collation nos.c1 set schema public; alter collation c1 set schema nos; alter collation nos.c1 refresh version;
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+alter collation zz rename to x; alter collation public.zz rename to x; alter collation zz refresh version;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+ERROR:  collation "public.zz" for encoding "UTF8" does not exist
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+comment on collation nos.c1 is 'x'; comment on collation zz is 'x'; comment on collation public.zz is 'x'; comment on collation c1 is 'x';
+ERROR:  schema "nos" does not exist
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+ERROR:  collation "public.zz" for encoding "UTF8" does not exist
+COMMENT
+alter schema s1 rename to s2;
+ALTER SCHEMA
+drop collation "C"; drop collation pg_catalog.ucs_basic; drop collation public."C"; drop collation if exists "C";
+ERROR:  cannot drop collation "C" because it is required by the database system
+ERROR:  cannot drop collation ucs_basic because it is required by the database system
+ERROR:  collation "public.C" for encoding "UTF8" does not exist
+ERROR:  cannot drop collation "C" because it is required by the database system
+create statistics nos.st1 on a, b from a4; create conversion nos.c for 'UTF8' to 'LATIN1' from utf8_to_iso8859_1; create text search dictionary nos.d (template = simple); create operator family nos.f using btree; create operator class nos.f for type int using btree as storage int; create text search configuration nos.d (copy = simple);
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+ERROR:  schema "nos" does not exist
+drop view v1, v2;
+DROP VIEW
+create schema q1; create collation q1.nd (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create collation q1.cx from "C";
+CREATE SCHEMA
+CREATE COLLATION
+CREATE COLLATION
+create table t (id int primary key, a text, b text);
+CREATE TABLE
+create unique index u on t ((a || 'x' collate q1.cx)); create index w on t (b) where a collate q1.cx > 'b';
+CREATE INDEX
+CREATE INDEX
+insert into t values (1, 'a', 'x') on conflict ((a || 'x' collate q1.cx)) do nothing;
+INSERT 0 1
+insert into t values (2, 'a', 'x') on conflict ((a || 'x' collate q1.cx)) do update set b = 'y' returning *;
+ id | a | b 
+----+---+---
+  1 | a | y
+(1 row)
+
+INSERT 0 1
+alter table t add constraint ck check (a collate q1.cx < 'z'), add c text generated always as (a collate q1.cx) stored;
+ALTER TABLE
+create view v as select a collate q1.cx as x, row_number() over (order by b collate q1.cx) n from t where a collate q1.cx > '' order by a collate q1.cx;
+CREATE VIEW
+create policy p on t using (a collate q1.cx > '');
+CREATE POLICY
+create function f(x text default 'q' collate q1.cx) returns text language sql begin atomic select x collate q1.cx; end;
+CREATE FUNCTION
+create domain d as text check (value collate q1.cx > '');
+CREATE DOMAIN
+create table pt (a text) partition by range ((a || 'x') collate q1.cx);
+CREATE TABLE
+\d t
+                                    Table "public.t"
+ Column |  Type   | Collation | Nullable |                   Default                    
+--------+---------+-----------+----------+----------------------------------------------
+ id     | integer |           | not null | 
+ a      | text    |           |          | 
+ b      | text    |           |          | 
+ c      | text    |           |          | generated always as (a COLLATE q1.cx) stored
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (id)
+    "u" UNIQUE, btree ((a || ('x'::text COLLATE q1.cx)))
+    "w" btree (b) WHERE (a COLLATE q1.cx) > 'b'::text
+Check constraints:
+    "ck" CHECK ((a COLLATE q1.cx) < 'z'::text)
+Policies (row security disabled):
+    POLICY "p"
+      USING (((a COLLATE q1.cx) > ''::text))
+
+alter schema q1 rename to q2; create schema q1; create collation q1.cx (provider = icu, locale = 'de');
+ALTER SCHEMA
+CREATE SCHEMA
+CREATE COLLATION
+\d t
+                                    Table "public.t"
+ Column |  Type   | Collation | Nullable |                   Default                    
+--------+---------+-----------+----------+----------------------------------------------
+ id     | integer |           | not null | 
+ a      | text    |           |          | 
+ b      | text    |           |          | 
+ c      | text    |           |          | generated always as (a COLLATE q2.cx) stored
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (id)
+    "u" UNIQUE, btree ((a || ('x'::text COLLATE q2.cx)))
+    "w" btree (b) WHERE (a COLLATE q2.cx) > 'b'::text
+Check constraints:
+    "ck" CHECK ((a COLLATE q2.cx) < 'z'::text)
+Policies (row security disabled):
+    POLICY "p"
+      USING (((a COLLATE q2.cx) > ''::text))
+
+select * from v; select f(); insert into t values (3, 'b', 'x'); select 'q'::d; insert into t values (4, 'zz', 'x');
+ x | n 
+---+---
+ a | 1
+(1 row)
+
+ f 
+---
+ q
+(1 row)
+
+INSERT 0 1
+ d 
+---
+ q
+(1 row)
+
+ERROR:  new row for relation "t" violates check constraint "ck"
+DETAIL:  Failing row contains (4, zz, x, zz).
+alter collation q2.cx rename to cy;
+ALTER COLLATION
+select * from v; select f(); insert into t values (4, 'c', 'x');
+ x | n 
+---+---
+ a | 2
+ b | 1
+(2 rows)
+
+ f 
+---
+ q
+(1 row)
+
+INSERT 0 1
+set search_path = q2, public; \d t
+SET
+                                  Table "public.t"
+ Column |  Type   | Collation | Nullable |                  Default                  
+--------+---------+-----------+----------+-------------------------------------------
+ id     | integer |           | not null | 
+ a      | text    |           |          | 
+ b      | text    |           |          | 
+ c      | text    |           |          | generated always as (a COLLATE cy) stored
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (id)
+    "u" UNIQUE, btree ((a || ('x'::text COLLATE cy)))
+    "w" btree (b) WHERE (a COLLATE cy) > 'b'::text
+Check constraints:
+    "ck" CHECK ((a COLLATE cy) < 'z'::text)
+Policies (row security disabled):
+    POLICY "p"
+      USING (((a COLLATE cy) > ''::text))
+
+create table z (a text, b int);
+CREATE TABLE
+alter table z add check (b collate "C" > 'x');
+ERROR:  collations are not supported by type integer
+alter table z alter a set default 'x' collate zz;
+ERROR:  collation "zz" for encoding "UTF8" does not exist
+alter table z alter a set default 'x' collate "C";
+ALTER TABLE
+create domain z2 as text default 'x' collate nos.zz;
+ERROR:  schema "nos" does not exist
+create domain z2 as text check (value collate nos.zz > 'x');
+ERROR:  schema "nos" does not exist

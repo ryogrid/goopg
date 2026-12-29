@@ -335,6 +335,8 @@ type InExpr struct {
 	// array-operand check of M0122-0015f — `op ANY (non-array-expr)` is
 	// 42809 — skips these. Only set with the splicing sites.
 	SplicedArray bool
+	// PgCatalog: see BinaryOp.
+	PgCatalog bool `dump:"-"`
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -357,27 +359,6 @@ type LikeEscapePattern struct {
 
 func (n *LikeEscapePattern) Pos() int { return n.pos }
 func (*LikeEscapePattern) exprNode()  {}
-
-// SimilarToPattern is a full `expr SIMILAR TO pattern [ESCAPE escape]`
-// expression, used only when Pattern and/or Escape are not literal at parse
-// time (buildSimilarTo could not constant-fold them into the usual
-// BinaryOp{Op: OpRegexMatch/OpRegexNoMatch} shape — see
-// internal/parser/select.go buildSimilarTo). Escape is nil when the source
-// had no ESCAPE clause (runtime evaluation must then default to
-// similarto.DefaultEscape). Not exercised by strings.sql — see M0134-0070
-// report for the coverage note. PG oracle: postgres/src/backend/parser/
-// gram.y:15080-15115 (similar_to_escape_1/2 desugar),
-// postgres/src/backend/utils/adt/regexp.c:768-1063 (similar_escape_internal).
-type SimilarToPattern struct {
-	pos     int
-	Left    Expr
-	Pattern Expr
-	Escape  Expr // nil = no ESCAPE clause (default backslash escape)
-	Negate  bool // NOT SIMILAR TO
-}
-
-func (n *SimilarToPattern) Pos() int { return n.pos }
-func (*SimilarToPattern) exprNode()  {}
 
 // ExistsExpr is `EXISTS (subquery)` and its NOT variant. The
 // executor opens the inner plan, asks for the first row, and
@@ -442,10 +423,21 @@ type CollateExpr struct {
 	pos           int
 	Operand       Expr
 	CollationName string
+	// CollationSchema is set if the name was written with a schema.
+	CollationSchema string `dump:"omitempty"`
+	namePos         int
+	// Implicit is set for a parameter or variable of a function, which has its
+	// collation without a COLLATE clause.
+	Implicit bool
 }
 
 func (e *CollateExpr) Pos() int { return e.pos }
 func (*CollateExpr) exprNode()  {}
+
+// CollationRef is the name of the collation as it was written, at the position of COLLATE.
+func (e *CollateExpr) CollationRef() ObjectName {
+	return ObjectName{pos: e.pos, Schema: e.CollationSchema, Name: e.CollationName}
+}
 
 func (e *IsDistinctFromExpr) Pos() int { return e.pos }
 func (*IsDistinctFromExpr) exprNode()  {}
@@ -621,6 +613,8 @@ type BinaryOp struct {
 	Op    OpCode
 	Left  Expr
 	Right Expr
+	// PgCatalog marks OPERATOR(pg_catalog.op), which no operator of a user can be.
+	PgCatalog bool `dump:"-"`
 }
 
 func (e *BinaryOp) Pos() int { return e.pos }

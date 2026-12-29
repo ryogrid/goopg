@@ -81,12 +81,26 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 	for _, entry := range sess.abortSubxactsFrom(depth) {
 		// With the subtransactions released into it (TransactionIdAbortTree).
 		for _, xid := range entry.Xids() {
-			ctx.TxnMgr.MarkSubxactAborted(xid)
+			if !ctx.TxnMgr.IsAborted(xid) { // else AbortXIDsOfLevel did
+				ctx.TxnMgr.MarkSubxactAborted(xid)
+			}
 		}
 	}
 	undoSubxactCatalog(ctx, sess, level)
+	ctx.TxnMgr.EndSubxactRelDeletes(ctx.TxnMgr.TopLevelXid(ctx.Tx.XID))
+	sess.releaseSubxactLocks(ctx, level)
 	if ctx.EndSubxacts != nil {
 		ctx.EndSubxacts(depth, false)
+	}
+}
+
+// AbortXIDsOfLevel marks the XIDs of the innermost subtransaction as aborted, which stays
+// on the stack until ROLLBACK TO.
+func (s *BasicSession) AbortXIDsOfLevel(mgr *transam.Manager) {
+	if e := s.subxactStack.Top(); e != nil {
+		for _, xid := range e.Xids() {
+			mgr.MarkSubxactAborted(xid)
+		}
 	}
 }
 
@@ -95,5 +109,11 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 func undoSubxactCatalog(ctx *Context, sess *BasicSession, depth int) {
 	if sess.RunSavepointUndosToDepth(depth) && ctx.OnCommitDDL != nil {
 		ctx.OnCommitDDL() // plans cached under the rolled-back catalog
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		im.ShowUndone()
+	}
+	if ctx.PubSub != nil {
+		ctx.PubSub.ShowUndone()
 	}
 }

@@ -108,6 +108,15 @@ func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]st
 // fetchHeapRow reads the tuple at tid, whatever its visibility; nil if there is
 // none.
 func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Row, error) {
+	row, err := fetchStoredRow(ctx, tbl, tid)
+	if err != nil || !needsDetoast(row) {
+		return row, err
+	}
+	return DetoastRow(ctx, ctx.Catalog.RelFileNode(tbl), tbl.Columns, row)
+}
+
+// fetchStoredRow is fetchHeapRow with the pointers to the values out of line.
+func fetchStoredRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Row, error) {
 	slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: ctx.Catalog.RelFileNode(tbl), Block: tid.Block})
 	if err != nil {
 		return nil, err
@@ -119,9 +128,9 @@ func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Ro
 	if err != nil {
 		return nil, nil
 	}
-	row, err := wholeHeapRow(ctx, ctx.Catalog.RelFileNode(tbl), tbl.Columns, tup)
+	row, err := ctx.decodeHeapTuple(tbl.Columns, tup)
 	if err != nil {
-		return nil, err
+		return nil, scanDecodeError(err)
 	}
 	return cloneRowOwned(row), nil
 }
@@ -387,6 +396,10 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 		}
 		scan.Key, scan.LowKey, scan.HighKey = key(x.Key), key(x.LowKey), key(x.HighKey)
 		scan.Keys, scan.SAOPKeys, scan.RangePrefix = keys(x.Keys), keys(x.SAOPKeys), keys(x.RangePrefix)
+		scan.SAOPTail = append([]optimizer.SAOPTailKey(nil), x.SAOPTail...)
+		for i := range scan.SAOPTail {
+			scan.SAOPTail[i].Keys = keys(scan.SAOPTail[i].Keys)
+		}
 		scan.SAOPColQuals = append([]optimizer.SAOPColQual(nil), x.SAOPColQuals...)
 		for i := range scan.SAOPColQuals {
 			q := &scan.SAOPColQuals[i]

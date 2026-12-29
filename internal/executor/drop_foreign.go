@@ -264,7 +264,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 				owned.auto, owned.drop = true, nil // dropTableByRef drops it
 				out = append(out, owned)
 			}
-			for _, st := range d.im.StatisticsObjectsForTable(tbl.OID) {
+			for _, st := range d.im.StatisticsObjectsForTable(tbl.OID, d.dbOid) {
 				own := d.dropStatisticsObject(st)
 				own.auto = true
 				out = append(out, own)
@@ -341,7 +341,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 func (d *foreignDDL) dropCastObject(c *catalog.Cast) *dropObject {
-	return &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c),
+	return &dropObject{class: pgCastClassOID, oid: c.OID, desc: castDependencyDesc(d.ctx, c), auto: isRangeCast(d.im, c),
 		drop: func() error { return dropCast(d.ctx, d.im, c) }}
 }
 

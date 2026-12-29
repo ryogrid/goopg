@@ -124,6 +124,9 @@ func New(name string, opts Options) (*Cluster, error) {
 	goopg := opts.GoopgCommand
 	if len(goopg) == 0 {
 		goopg = []string{"go", "run", "./cmd/goopg"}
+		if bin := os.Getenv("GOOPG_TEST_BINARY"); bin != "" { // for runs with many starts
+			goopg = []string{bin}
+		}
 	}
 	psql := opts.PSQLPath
 	if strings.TrimSpace(psql) == "" {
@@ -163,7 +166,8 @@ func New(name string, opts Options) (*Cluster, error) {
 		startupWait:  startup,
 		shutdownWait: shutdown,
 		logPath:      filepath.Join(dataDir, "cluster.log"),
-		initArgs:     opts.InitArgs,
+		// The locale of the environment must not decide the result of a test.
+		initArgs:     append([]string{"--locale=C"}, opts.InitArgs...),
 		syncInit:     opts.SyncInit,
 		syncRuntime:  opts.SyncRuntime,
 	}, nil
@@ -202,6 +206,10 @@ func (c *Cluster) Init() error {
 		if err := c.AppendPostgresqlConf("fsync = off"); err != nil {
 			return fmt.Errorf("append fsync=off: %w", err)
 		}
+	}
+	// As pg_regress has it.
+	if err := c.AppendPostgresqlConf("max_prepared_transactions = 10"); err != nil {
+		return fmt.Errorf("append max_prepared_transactions: %w", err)
 	}
 	return nil
 }

@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/big"
 	"os"
-	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -40,23 +39,31 @@ type spillWriter struct {
 	lenBuf [4]byte
 }
 
-// tempBlocks counts the blocks of temporary files, as temp_blks_read and
-// temp_blks_written of pgBufferUsage (buffile.c), but for all sessions.
-var tempBlocks struct{ read, written atomic.Int64 }
-
-type countTempWrites struct{ f *os.File }
+// countTempWrites counts the blocks of temporary files, as temp_blks_written of
+// pgBufferUsage (buffile.c), if the statement counts.
+type countTempWrites struct {
+	f *os.File
+	u *storage.BufferUsage
+}
 
 func (c countTempWrites) Write(p []byte) (int, error) {
 	n, err := c.f.Write(p)
-	tempBlocks.written.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	if c.u != nil {
+		c.u.TempWritten.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	}
 	return n, err
 }
 
-type countTempReads struct{ f *os.File }
+type countTempReads struct {
+	f *os.File
+	u *storage.BufferUsage
+}
 
 func (c countTempReads) Read(p []byte) (int, error) {
 	n, err := c.f.Read(p)
-	tempBlocks.read.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	if c.u != nil {
+		c.u.TempRead.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	}
 	return n, err
 }
 
@@ -73,7 +80,7 @@ func newSpillWriter(ctx *Context) (*spillWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	w, err := newSpillWriterInDir(dir)
+	w, err := newCountedSpillWriter(dir, ctx.bufferUsage())
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +91,9 @@ func newSpillWriter(ctx *Context) (*spillWriter, error) {
 // newSpillWriterInDir is the directory-explicit form. It exists for the
 // registry itself (which resolves the directory once per statement) and for
 // tests that want a t.TempDir() with no Context at all.
-func newSpillWriterInDir(dir string) (*spillWriter, error) {
+func newSpillWriterInDir(dir string) (*spillWriter, error) { return newCountedSpillWriter(dir, nil) }
+
+func newCountedSpillWriter(dir string, u *storage.BufferUsage) (*spillWriter, error) {
 	f, err := os.CreateTemp(dir, file.FilePattern(os.Getpid()))
 	if err != nil {
 		return nil, fmt.Errorf("spillWriter: create temp file: %w", err)
@@ -95,7 +104,7 @@ func newSpillWriterInDir(dir string) (*spillWriter, error) {
 	// deferral row noted the buffer did not exist yet); sizing the buffer at
 	// exactly that constant makes the assumption true instead of aspirational.
 	// It also collapses the two write syscalls WriteRow used to make per row.
-	w := &spillWriter{f: f, path: f.Name(), bw: bufio.NewWriterSize(countTempWrites{f}, hashsize.FileBufferBytes)}
+	w := &spillWriter{f: f, path: f.Name(), bw: bufio.NewWriterSize(countTempWrites{f, u}, hashsize.FileBufferBytes)}
 	// Cache the registry reference once at construction time instead
 	// of calling LookupCurrentGoroutine (→ runtime.Stack) on every
 	// spilled row.  See docs/design/tpch-round5-fixes/01.
@@ -283,6 +292,7 @@ func appendRowPayload(buf []byte, row Row) []byte {
 const (
 	spillNulls        = 0xff // and their number
 	spillSmallNumeric = 0xfe // the mantissa in 8 bytes, the scale in 2
+	spillNoted        = 0xfd // the storedNote in 8 bytes, the value
 )
 
 // writeFrame emits w.buf prefixed by its little-endian 4-byte length.
@@ -322,6 +332,7 @@ func (w *spillWriter) Path() string { return w.path }
 
 // spillReader reads rows written by spillWriter.
 type spillReader struct {
+	usage *storage.BufferUsage
 	f    *os.File
 	br   *bufio.Reader
 	path string
@@ -342,12 +353,19 @@ type spillReader struct {
 	hasReg  bool
 }
 
-func newSpillReader(path string) (*spillReader, error) {
+// openSpillFile reads a file that newSpillWriter has made.
+func (c *Context) openSpillFile(path string) (*spillReader, error) {
+	return newCountedSpillReader(path, c.bufferUsage())
+}
+
+func newSpillReader(path string) (*spillReader, error) { return newCountedSpillReader(path, nil) }
+
+func newCountedSpillReader(path string, u *storage.BufferUsage) (*spillReader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("spillReader: open %s: %w", path, err)
 	}
-	r := &spillReader{f: f, path: path, br: bufio.NewReaderSize(countTempReads{f}, hashsize.FileBufferBytes)}
+	r := &spillReader{f: f, path: path, usage: u, br: bufio.NewReaderSize(countTempReads{f, u}, hashsize.FileBufferBytes)}
 	if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 		r.reg = reg
 		r.procNum = procNum
@@ -497,7 +515,7 @@ func (r *spillReader) rewind() error {
 	}
 	// The buffered reader may hold prefetched bytes from before the seek;
 	// discard them so the replay starts at frame zero.
-	r.br.Reset(countTempReads{r.f})
+	r.br.Reset(countTempReads{r.f, r.usage})
 	return nil
 }
 
@@ -511,6 +529,9 @@ func (r *spillReader) closeKeepFile() error { return r.f.Close() }
 
 // encodeDatum serialises one Datum into buf, returning the extended slice.
 func encodeDatum(d Datum, buf []byte) []byte {
+	if d.Hi != 0 && hasStoredNote(d) {
+		buf = binary.LittleEndian.AppendUint64(append(buf, spillNoted), d.Hi)
+	}
 	if d.Kind == KindNumeric && d.Flags == 0 {
 		buf = binary.LittleEndian.AppendUint64(append(buf, spillSmallNumeric), uint64(d.Int))
 		return binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
@@ -599,10 +620,7 @@ func encodeDatum(d Datum, buf []byte) []byte {
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(d.Int))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(d.Buf)))
 		buf = append(buf, d.Buf...)
-	case KindToastPointer:
-		// The 12-byte on-disk pointer [toast_oid|total_len|num_chunks]. Length
-		// prefixed rather than fixed-width so a future pointer layout does not
-		// silently truncate here.
+	case KindToastPointer, KindStored:
 		b := d.BytesValue()
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(b)))
 		buf = append(buf, b...)
@@ -618,6 +636,13 @@ func decodeDatum(data []byte) (Datum, int, error) {
 	kind := DatumKind(data[0])
 	pos := 1
 	switch kind {
+	case spillNoted:
+		if len(data) < 10 {
+			return Datum{}, 0, fmt.Errorf("truncated note at %d", pos)
+		}
+		d, n, err := decodeDatum(data[9:])
+		d.Hi = binary.LittleEndian.Uint64(data[1:])
+		return d, 9 + n, err
 	case spillSmallNumeric:
 		if len(data) < 11 {
 			return Datum{}, 0, fmt.Errorf("truncated numeric at %d", pos)
@@ -726,7 +751,7 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		label := make([]byte, llen)
 		copy(label, data[pos:pos+llen])
 		return Datum{Kind: KindEnum, Int: order, Buf: label}, pos + llen, nil
-	case KindToastPointer:
+	case KindToastPointer, KindStored:
 		if pos+4 > len(data) {
 			return Datum{}, 0, fmt.Errorf("truncated toast pointer len at %d", pos)
 		}
@@ -737,7 +762,7 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		}
 		ptr := make([]byte, plen)
 		copy(ptr, data[pos:pos+plen])
-		return Datum{Kind: KindToastPointer, Buf: ptr}, pos + plen, nil
+		return Datum{Kind: kind, Buf: ptr}, pos + plen, nil
 	default:
 		return Datum{}, 0, fmt.Errorf("unknown datum kind %d", kind)
 	}
@@ -856,7 +881,7 @@ func drainRowsBounded(ctx *Context, op Operator, maxBytes int64) (Operator, erro
 			ctx.removeSpillFile(w.Path())
 			return nil, err
 		}
-		r, err := newSpillReader(w.Path())
+		r, err := ctx.openSpillFile(w.Path())
 		if err != nil {
 			ctx.removeSpillFile(w.Path())
 			return nil, err

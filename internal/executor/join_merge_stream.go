@@ -264,7 +264,7 @@ func newMergeSortedSource(o *joinOp, child Operator, isLeft bool) (*mergeSortedS
 		rowSlot:  SlotFromRow(child.Schema(), nil),
 	}
 	if o.ctx != nil {
-		s.limit = o.ctx.WorkMem
+		s.limit = o.ctx.limits().WorkMem
 	}
 	return s, nil
 }
@@ -505,7 +505,7 @@ func (s *mergeSortedSource) flushRun() error {
 		s.o.ctx.removeSpillFile(w.Path())
 		return err
 	}
-	rd, err := newSpillReader(w.Path())
+	rd, err := s.o.ctx.openSpillFile(w.Path())
 	if err != nil {
 		s.o.ctx.removeSpillFile(w.Path())
 		return err
@@ -819,7 +819,7 @@ func (m *mergeJoinStream) bufferGroup() error {
 	m.groupCount = 0
 	limit := int64(0)
 	if m.o.ctx != nil {
-		limit = m.o.ctx.WorkMem
+		limit = m.o.ctx.limits().WorkMem
 	}
 	for {
 		if err := m.loadRight(); err != nil {
@@ -854,7 +854,7 @@ func (m *mergeJoinStream) bufferGroup() error {
 			return err
 		}
 		m.groupWriter = nil
-		rd, err := newSpillReader(m.groupPath)
+		rd, err := m.o.ctx.openSpillFile(m.groupPath)
 		if err != nil {
 			return err
 		}

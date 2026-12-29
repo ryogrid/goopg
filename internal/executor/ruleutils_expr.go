@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
@@ -36,6 +37,9 @@ const (
 	ruleArray
 	ruleRow
 	ruleSubscript
+	ruleField     // FieldSelect
+	ruleSublink   // SubLink
+	ruleAggregate // Aggref, WindowFunc
 )
 
 // ruleNode is a node of an analyzed expression.
@@ -55,6 +59,10 @@ type ruleNode struct {
 	operand  bool // CASE has an operand, the first of args
 	slices   []bool
 	syntax   []syntaxPart
+	// In the query of a view:
+	variable *viewVar // instead of name
+	query    *viewQuery
+	call     *viewCall
 }
 
 // syntaxPart is a text and the argument after it, none if arg is negative.
@@ -74,6 +82,9 @@ type exprPrinter struct {
 	flat   bool // not PRETTYFLAG_INDENT
 	// literal is told the type that a literal gets.
 	literal func(pos int, typ uint32, value string)
+	// query is the one that the expression is in, and printed what is written now.
+	query   *viewQuery
+	printed printedQuery
 
 	buf    []byte
 	indent int
@@ -97,6 +108,15 @@ func tableExprPrinter(ctx *Context, tbl *catalog.Table, pretty bool, aliases ...
 		}}
 }
 
+// columnTypeTypmod is atttypid and atttypmod of the column col of tbl.
+func columnTypeTypmod(ctx *Context, tbl *catalog.Table, col catalog.Column) (typ uint32, typmod int32) {
+	row := buildUserPGAttributeRow(ctx.Catalog, tbl, col)
+	at := func(name string) int64 {
+		return row[slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == name })].Int
+	}
+	return uint32(at("atttypid")), int32(at("atttypmod"))
+}
+
 // tableColumn is the type of a column of tbl.
 func tableColumn(ctx *Context, tbl *catalog.Table, c *parser.ColumnRef) (typ uint32, typmod int32, name string, ok bool) {
 	if tbl == nil || c.Schema != "" {
@@ -105,11 +125,8 @@ func tableColumn(ctx *Context, tbl *catalog.Table, c *parser.ColumnRef) (typ uin
 	name = pgQuoteIdent(c.Column)
 	for _, col := range tbl.Columns {
 		if !col.Dropped && col.Name == c.Column {
-			row := buildUserPGAttributeRow(ctx.Catalog, tbl, col)
-			at := func(name string) int64 {
-				return row[slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == name })].Int
-			}
-			return uint32(at("atttypid")), int32(at("atttypmod")), name, true
+			typ, typmod = columnTypeTypmod(ctx, tbl, col)
+			return typ, typmod, name, true
 		}
 	}
 	if c.Column == "tableoid" {
@@ -173,6 +190,28 @@ func constNode(typ uint32, value string) *ruleNode {
 
 // node is transformExprRecurse.
 func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
+	if p.query != nil {
+		switch x := e.(type) {
+		case *parser.ColumnRef:
+			return p.query.columnRef(x)
+		case *parser.StarExpr: // count(t.*)
+			if r := p.query.relation(p.query.space, x.Schema, x.Table); r != nil {
+				return p.query.wholeRow(r)
+			}
+		case *parser.FieldSelect:
+			return p.query.field(x)
+		case *parser.SubqueryExpr:
+			return p.query.sublink("", x.Inner, nil, "", false)
+		case *parser.ArraySubqueryExpr:
+			return p.query.sublink("ARRAY", x.Inner, nil, "", false)
+		case *parser.ExistsExpr:
+			n, err := p.query.sublink("EXISTS", x.Subquery, nil, "", false)
+			if err == nil && x.Negated {
+				n = boolNode(ruleBool, "NOT", n)
+			}
+			return n, err
+		}
+	}
 	switch x := e.(type) {
 	case *parser.ColumnRef:
 		if x.Column == "*" {
@@ -325,6 +364,9 @@ func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 		for i := range parts {
 			parts[i] = pgQuoteIdent(parts[i])
 		}
+		if x.CollationSchema != "" && x.CollationSchema != "pg_catalog" {
+			parts = slices.Insert(parts, 0, pgQuoteIdent(x.CollationSchema))
+		}
 		return &ruleNode{kind: ruleCollate, typ: arg.typ, typmod: arg.typmod, name: strings.Join(parts, "."), args: []*ruleNode{arg}}, nil
 	case *parser.CastExpr:
 		return p.cast(x)
@@ -395,7 +437,8 @@ func (p *exprPrinter) boolean(x *parser.BinaryOp) (*ruleNode, error) {
 		}
 	}
 	name := x.Op.String()
-	if args[0].kind == ruleBool && args[0].name == name {
+	left, _ := x.Left.(*parser.BinaryOp)
+	if args[0].kind == ruleBool && args[0].name == name && !parser.IsBetween(left) {
 		args = append(args[0].args, args[1])
 	}
 	return boolNode(ruleBool, name, args...), nil
@@ -486,6 +529,23 @@ func (p *exprPrinter) coerce(n *ruleNode, typ uint32, typmod int32, implicit boo
 			if base != typ {
 				n = &ruleNode{kind: ruleRelabel, typ: typ, typmod: -1, args: []*ruleNode{n}, implicit: implicit}
 			}
+		case typ == parsefunc.RecordOID && p.funcs.Type(p.funcs.GetBaseType(n.typ)).TypType == 'c':
+			return n, nil // ISCOMPLEX
+		case n.typ == parsefunc.RecordOID && n.kind == ruleRow && base == typ: // coerce_record_to_complex
+			cols, ok := compositeCastTarget(p.ctx, p.funcs.GoopgTypeName(typ))
+			if !ok || len(cols) != len(n.args) {
+				return nil, errNotPrintable
+			}
+			row := &ruleNode{kind: ruleRow, typ: typ, typmod: -1, implicit: implicit}
+			for i, c := range cols {
+				t := p.funcs.TypeOID(c.Type)
+				a, err := p.coerce(n.args[i], t, p.funcs.ColumnTypmod(t, c.Type.Args), implicit)
+				if err != nil {
+					return nil, err
+				}
+				row.args = append(row.args, a)
+			}
+			return row, nil
 		case n.typ == parsefunc.RecordOID || typ == parsefunc.RecordOID:
 			return nil, errNotPrintable
 		default:
@@ -578,18 +638,30 @@ func (p *exprPrinter) commonType(args []*ruleNode) (uint32, error) {
 
 // array is transformArrayExpr; typ is the array type of a cast around it.
 func (p *exprPrinter) array(x *parser.ArrayConstructorExpr, typ uint32, typmod int32) (*ruleNode, error) {
+	var args []*ruleNode
+	nested := false
 	for _, e := range x.Elements {
-		if _, nested := e.(*parser.ArrayConstructorExpr); nested {
-			return nil, errNotPrintable
+		sub, ok := e.(*parser.ArrayConstructorExpr)
+		n, err := (*ruleNode)(nil), error(nil)
+		if ok {
+			nested = true
+			n, err = p.array(sub, typ, typmod)
+		} else {
+			n, err = p.node(e)
 		}
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, n)
 	}
-	args, err := p.nodes(x.Elements)
-	if err != nil {
-		return nil, err
-	}
+	err := error(nil)
 	if typ != 0 {
 		for i := range args {
-			if args[i], err = p.coerce(args[i], p.funcs.GetElementType(typ), typmod, false); err != nil {
+			if nested {
+				if args[i].typ != typ {
+					return nil, errNotPrintable
+				}
+			} else if args[i], err = p.coerce(args[i], p.funcs.GetElementType(typ), typmod, false); err != nil {
 				return nil, err
 			}
 		}
@@ -602,6 +674,9 @@ func (p *exprPrinter) array(x *parser.ArrayConstructorExpr, typ uint32, typmod i
 	if err != nil {
 		return nil, err
 	}
+	if nested || p.funcs.GetElementType(elem) != 0 && p.funcs.Type(elem).Category == 'A' {
+		return &ruleNode{kind: ruleArray, typ: elem, typmod: -1, args: args}, nil
+	}
 	t := p.funcs.Type(elem)
 	if t == nil || t.Array == 0 {
 		return nil, errNotPrintable
@@ -611,6 +686,20 @@ func (p *exprPrinter) array(x *parser.ArrayConstructorExpr, typ uint32, typmod i
 
 // in is transformAExprIn, and transformAExprOpAny for ANY and ALL.
 func (p *exprPrinter) in(x *parser.InExpr) (*ruleNode, error) {
+	if x.Subquery != nil && p.query != nil {
+		op, negated := "=", x.Negated && !x.Quantified
+		switch {
+		case x.AnyOp != parser.OpUnknown:
+			op = parsefunc.BinaryOpNames[x.AnyOp]
+		case x.NotEqualAny || x.Negated && x.Quantified:
+			op = "<>"
+		}
+		n, err := p.query.sublink("", x.Subquery, x.Operand, op, x.AllOp || x.Negated && x.Quantified)
+		if err == nil && negated {
+			n = boolNode(ruleBool, "NOT", n)
+		}
+		return n, err
+	}
 	if x.Subquery != nil {
 		return nil, errNotPrintable
 	}
@@ -694,7 +783,7 @@ func (p *exprPrinter) in(x *parser.InExpr) (*ruleNode, error) {
 }
 
 func hasVariable(n *ruleNode) bool {
-	return n.kind == ruleVar || slices.ContainsFunc(n.args, hasVariable)
+	return n.kind == ruleVar || n.kind == ruleSublink || slices.ContainsFunc(n.args, hasVariable)
 }
 
 // anyOperator is make_scalar_array_op.
@@ -789,17 +878,19 @@ func (p *exprPrinter) subscript(x *parser.ArraySubscriptExpr) (*ruleNode, error)
 		return nil, err
 	}
 	elem := p.funcs.GetElementType(n.typ)
+	jsonb := p.funcs.GetBaseType(n.typ) == catalog.OIDJsonb
+	if jsonb {
+		elem = catalog.OIDJsonb
+	}
 	if n.kind == ruleSubscript && !x.BaseParenthesized {
 		elem = n.typ
 		if slices.Contains(n.slices, true) || x.IsSlice {
 			return nil, errNotPrintable
 		}
-	} else if n.kind != ruleVar {
-		return nil, errNotPrintable
 	} else {
 		n = &ruleNode{kind: ruleSubscript, typmod: n.typmod, args: []*ruleNode{n}}
 	}
-	if elem == 0 || x.Index == nil || x.IsSlice && x.Upper == nil {
+	if elem == 0 || jsonb && x.IsSlice || x.Index == nil || x.IsSlice && x.Upper == nil {
 		return nil, errNotPrintable
 	}
 	bounds := []parser.Expr{x.Index}
@@ -812,7 +903,15 @@ func (p *exprPrinter) subscript(x *parser.ArraySubscriptExpr) (*ruleNode, error)
 		return nil, err
 	}
 	for i, a := range args {
-		if a, err = p.coerce(a, catalog.OIDInt4, -1, true); err != nil {
+		to := uint32(catalog.OIDInt4)
+		if jsonb {
+			name, err := optimizer.JSONBSubscriptType(p.funcs, a.typ)
+			if err != nil {
+				return nil, err
+			}
+			to = p.funcs.TypeOID(catalog.Type{Name: name})
+		}
+		if a, err = p.coerce(a, to, -1, true); err != nil {
 			return nil, err
 		}
 		n.args, n.slices = append(n.args, a), append(n.slices, i > 0)
@@ -832,7 +931,18 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 		}
 		return p.operator(*x.Operator, args...)
 	}
+	if v, ok := x.VariadicArray.(*parser.ArrayConstructorExpr); ok && len(v.Elements) <= len(x.Args) {
+		call := *x
+		call.Args = append(slices.Clone(x.Args[:len(x.Args)-len(v.Elements)]), v)
+		call.Variadic = make([]bool, len(call.Args))
+		call.Variadic[len(call.Args)-1] = true
+		call.VariadicArray = nil
+		x = &call
+	}
 	if x.Star || x.Distinct || x.Over != nil || x.Filter != nil || len(x.OrderBy) > 0 || len(x.WithinGroup) > 0 || x.VariadicArray != nil {
+		if p.query != nil {
+			return p.query.call(x)
+		}
 		return nil, errNotPrintable
 	}
 	name := x.Name.Name
@@ -851,6 +961,9 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 	if x.Name.Schema == "" {
 		n := &ruleNode{kind: ruleKeyword, typmod: -1, name: strings.ToUpper(name), args: args}
 		switch {
+		case name == "row": // how the parser gives ROW()
+			n.kind, n.typ = ruleRow, parsefunc.RecordOID
+			return n, nil
 		case len(args) == 0:
 		case name == "coalesce", name == "greatest", name == "least":
 			n.typ, err = p.commonType(args)
@@ -886,6 +999,9 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 		return p.coerce(args[0], fn.Coercion.OID, -1, false)
 	}
 	if fn.Kind != 'f' {
+		if p.query != nil {
+			return p.query.call(x)
+		}
 		return nil, errNotPrintable
 	}
 	actual := make([]uint32, len(fn.Declared))
@@ -901,13 +1017,22 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 	}
 	n := &ruleNode{kind: ruleFunc, typ: fn.Result, typmod: -1, name: catalog.FunctionNameSQL(x.Name), names: x.ArgNames, variadic: x.ExplicitArray()}
 	for i, a := range args {
-		if a.typ == parsefunc.UnknownOID && (parsefunc.IsPolymorphic(fn.Declared[i]) || fn.Declared[i] == parsefunc.AnyOID) {
+		if a.typ == parsefunc.UnknownOID && parsefunc.IsPolymorphic(fn.Declared[i]) {
 			return nil, errNotPrintable
 		}
 		if a, err = p.coerce(a, fn.Declared[i], -1, true); err != nil {
 			return nil, err
 		}
 		n.args = append(n.args, a)
+	}
+	if fn.NVArgs > 0 && fn.Declared[len(n.args)-fn.NVArgs] != parsefunc.AnyOID { // the last arguments are elements of an array
+		first := len(n.args) - fn.NVArgs
+		t := p.funcs.Type(fn.Declared[first])
+		if t == nil || t.Array == 0 {
+			return nil, errNotPrintable
+		}
+		array := &ruleNode{kind: ruleArray, typ: t.Array, typmod: -1, args: n.args[first:]}
+		n.args, n.variadic = append(slices.Clone(n.args[:first]), array), true
 	}
 	if x.SQLSyntax {
 		if n.syntax = sqlSyntax(name, n.args); n.syntax != nil {
@@ -940,6 +1065,10 @@ func sqlSyntax(name string, args []*ruleNode) []syntaxPart {
 			return []syntaxPart{{"(", 0, true}, {" AT LOCAL)", -1, false}}
 		}
 		return []syntaxPart{{"(", 1, true}, {" AT TIME ZONE ", 0, true}, {")", -1, false}}
+	case "overlaps":
+		if len(args) == 4 {
+			return []syntaxPart{{"((", 0, false}, {", ", 1, false}, {") OVERLAPS (", 2, false}, {", ", 3, false}, {"))", -1, false}}
+		}
 	case "is_normalized":
 		form := constant()
 		if form != "" {
@@ -986,12 +1115,7 @@ func (p *exprPrinter) keyword(s string, before, after int) {
 		p.add(s)
 		return
 	}
-	p.indent = max(p.indent+before, 0)
-	for len(p.buf) > 0 && p.buf[len(p.buf)-1] == ' ' {
-		p.buf = p.buf[:len(p.buf)-1]
-	}
-	p.add("\n" + strings.Repeat(" ", p.indent) + s)
-	p.indent += after
+	p.contextKeyword(s, before, after, 0)
 }
 
 func (p *exprPrinter) list(args []*ruleNode) {
@@ -1011,7 +1135,7 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 	}
 	switch n.kind {
 	case ruleVar:
-		p.add(n.name)
+		p.variable(n, p.printed.prefix, false)
 	case ruleConst:
 		p.constant(n, true)
 	case ruleOp:
@@ -1053,6 +1177,9 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 			p.add(" " + n.name + " ANY (")
 		}
 		p.operand(n.args[1], true, n)
+		if n.args[1].kind == ruleSublink { // it is no list of values
+			p.add("::" + p.typeName(n.args[1].typ, n.args[1].typmod))
+		}
 		p.add(")" + end)
 	case ruleFunc:
 		p.add(n.name + "(")
@@ -1132,10 +1259,24 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 		}
 	case ruleRow:
 		p.add("ROW(")
-		p.list(n.args)
+		for i, a := range n.args {
+			if i > 0 {
+				p.add(", ")
+			}
+			p.topExpr(a, true)
+		}
 		p.add(")")
+		if n.typ != parsefunc.RecordOID && !n.implicit {
+			p.add("::" + p.typeName(n.typ, -1))
+		}
 	case ruleSubscript:
-		p.expr(n.args[0], implicit)
+		if n.args[0].kind == ruleVar {
+			p.expr(n.args[0], implicit)
+		} else {
+			p.add("(")
+			p.expr(n.args[0], implicit)
+			p.add(")")
+		}
 		for i, a := range n.args[1:] {
 			if n.slices[i] {
 				p.buf[len(p.buf)-1] = ':'
@@ -1145,6 +1286,20 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 			p.expr(a, false)
 			p.add("]")
 		}
+	case ruleField:
+		arg := n.args[0]
+		if paren := arg.kind != ruleSubscript && arg.kind != ruleField; paren {
+			p.add("(")
+			p.expr(arg, true)
+			p.add(")")
+		} else {
+			p.expr(arg, true)
+		}
+		p.add("." + pgQuoteIdent(n.name))
+	case ruleSublink:
+		p.sublink(n)
+	case ruleAggregate:
+		p.aggregate(n)
 	default:
 		panic(fmt.Sprintf("kind %d of an expression", n.kind))
 	}
@@ -1168,7 +1323,7 @@ func simpleRuleNode(n, parent *ruleNode) bool {
 		return false
 	case ruleRelabel:
 		return simpleRuleNode(n.args[0], n)
-	case ruleOp, ruleTest, ruleBool:
+	case ruleOp, ruleTest, ruleBool, ruleSublink:
 	default:
 		return true
 	}
@@ -1186,7 +1341,7 @@ func simpleRuleNode(n, parent *ruleNode) bool {
 			return parent.name != "NOT" && (n.name != "OR" || parent.name == "OR")
 		}
 		return true
-	case ruleFunc, ruleKeyword, ruleSubscript, ruleArray, ruleRow, ruleCase:
+	case ruleFunc, ruleKeyword, ruleSubscript, ruleArray, ruleRow, ruleCase, ruleAggregate:
 		return true
 	}
 	return false

@@ -127,6 +127,7 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 		}
 		return nil, nil
 	}
+	w.Statement = q
 	_, matchable, upper, empty := normalizeSimpleQuery(q)
 	// Multi-statement simple-query batches (psql's `\;`-joined commands
 	// arrive as a single Query message with internal ';') must go through
@@ -251,6 +252,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// Such a COPY is planned below, once ectx exists.
 	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
 	if err != nil && !needsSession {
+		if err := askForRefusedData(w, stmts[0], err); err != nil {
+			return nil, err
+		}
 		code, msg := planErrorFields(err)
 		// Carry any planner hint (e.g. "Try the COPY (SELECT ...) TO
 		// variant." for a COPY-from-view rejection) onto the wire.
@@ -279,8 +283,11 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if connTx != nil {
 		own.slot = []int32{connTx.ProcNum}
 	}
+	var prior *executor.Context
 	if connTx != nil && connTx.InExplicit() {
 		own.tx = connTx.Tx() // an extended-protocol COPY joins the block
+	} else if x, last := connTx.takePipeline(); x != nil {
+		own, prior = x, last // or the pipeline
 	} else if err := own.begin(); err != nil {
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	} else {
@@ -290,7 +297,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	defer func() {
 		if !streaming {
 			stmtDone()
-			own.abort() // unless it has ended
+			if connTx == nil || connTx.pipeline != own {
+				own.abort() // unless it has ended
+			}
 		}
 	}()
 	snap, err := s.cfg.TxnMgr.SnapshotFor(own.tx)
@@ -324,6 +333,8 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		ectx.SetCmdCounter(sess.CmdCounter())
 		ectx.SetComboCIDStore(sess.ComboCIDStore())
 		ectx.TxnLockBackendID = connTx.LockBackendID
+	} else if prior != nil {
+		own.join(ectx, prior)
 	}
 	ectx.CommandCounterIncrement()
 	ectx.CmdID = ectx.GetCurrentCommandId(true)
@@ -341,7 +352,11 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		ectx.AdvisorySessionIdentity = sess
 		own.advisoryOwner = sess
 	}
-	ectx.AsyncCommit = sessionAsyncCommit(sess)
+	s.wireSyncRep(ectx, sess, w)
+	ectx.Activity = s.cfg.Activity // shows what the statement waits for
+	if connTx != nil {
+		ectx.ProcNum = connTx.ProcNum
+	}
 	// Thread session identity (M0134-0009 round 2, R5 — the named SELECT/COPY
 	// twin): without this, `COPY (SELECT current_user) TO STDOUT` reported the
 	// hardcoded/login default instead of the connection's actual SET ROLE /
@@ -380,6 +395,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
 		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
@@ -413,7 +429,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			return fail(err)
 		}
 		stmtDone()
-		if err := own.commit(); err != nil {
+		if err := own.endCopy(e != nil); err != nil {
 			return fail(err)
 		}
 		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
@@ -431,6 +447,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		node, err = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
 	}
 	if err != nil {
+		if err := askForRefusedData(w, stmts[0], err); err != nil {
+			return nil, err
+		}
 		code, msg := planErrorFields(err)
 		return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
 	}
@@ -528,6 +547,9 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 		node, perr = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
 	}
 	if perr != nil {
+		if err := askForRefusedData(w, cs, perr); err != nil {
+			return err
+		}
 		code, msg := planErrorFields(perr)
 		return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
 	}
@@ -571,6 +593,24 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 		return s.runInlineCopyFromStdin(r, w, ectx, plan)
 	}
 	return s.writeQueryError(w, errcodes.FeatureNotSupported, "unknown COPY direction")
+}
+
+// askForRefusedData sends CopyInResponse before the error of a COPY FROM STDIN if
+// PostgreSQL does (BeginCopyFrom). Else psql takes the lines of data for statements.
+// What the client sends is ignored, as after any COPY that failed.
+func askForRefusedData(w *libpq.FrameWriter, stmt parser.Stmt, refused error) error {
+	var pe *optimizer.PlanError
+	var ee *executor.ExecError
+	cs, ok := stmt.(*parser.CopyStmt)
+	if !ok || cs.Direction != parser.CopyFrom || cs.Endpoint != parser.CopyEndpointStdin ||
+		!(errors.As(refused, &pe) && pe.AfterCopyIn || errors.As(refused, &ee) && ee.AfterCopyIn) {
+		return nil
+	}
+	format := byte(0)
+	if executor.IsBinaryFormat(cs.Options) {
+		format = 1
+	}
+	return w.WriteCopyInResponse(format, nil)
 }
 
 // runInlineCopyFromStdin drives the CopyInResponse / CopyData* / CopyDone
@@ -818,7 +858,7 @@ func (st *copyInState) complete(w *libpq.FrameWriter, rows int64) error {
 			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 		st.stmtDone()
-		if err := st.own.commit(); err != nil {
+		if err := st.own.endCopy(st.extended); err != nil {
 			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 	}

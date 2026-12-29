@@ -24,9 +24,8 @@ type Record struct {
 	OverwrittenRecPtr uint64
 }
 
-// readAllUncached decodes every record found under walDir across ordered
-// segments. It is the implementation behind ReadAll; the exported ReadAll
-// (recovery_cache.go) adds a startup-recovery memoization layer.
+// ReadAll decodes every record found under walDir across ordered
+// segments, into memory. Only tests use it: a start reads with walReader.
 //
 // Auto-detects the on-disk format via DetectWALFormat: page-emitted
 // segments (WALFormatPGCompat) are walked with page-header skipping
@@ -34,68 +33,14 @@ type Record struct {
 // pre-M0014 zero-record-header EOS sentinel. The caller does not
 // need to know which format is in use — the same call site handles
 // both during the M0014 rollout window.
-func readAllUncached(walDir string, segmentSize int64) ([]Record, error) {
-	// M0045-0001/0003: WAL retention may remove segment 0.  Determine
-	// the first retained segment so (a) we read the correct files and
-	// (b) we offset all LSN values by firstSegNo*segmentSize so that
-	// returned StartLSN/EndLSN are ABSOLUTE byte positions — matching
-	// the values the WAL writer assigned and the values stored in page
-	// pd_lsn headers for idempotency checks.
-	firstSegNoI, err := firstAvailableSegment(walDir)
-	if err != nil {
+func ReadAll(walDir string, segmentSize int64) ([]Record, error) {
+	first, segmentSize, err := walDirSegment(walDir, segmentSize)
+	if err != nil || first < 0 {
 		return nil, err
 	}
-	if firstSegNoI < 0 {
-		return nil, nil
-	}
-	firstSegNo := uint64(firstSegNoI)
-
-	// root-0035: a caller that does not know the cluster's
-	// wal_segment_size passes 0, which used to mean DefaultSegmentSize
-	// (16 MiB) — wrong for any cluster built with a different size, and
-	// wrong in a way that is silent and destructive: baseOffset below is
-	// firstSegNo*segmentSize, so every StartLSN/EndLSN comes out 16× too
-	// large, the pd_lsn idempotency check in replay never fires, and redo
-	// re-applies records the running server had already applied. Derive
-	// it from the stream itself instead, exactly as upstream's stand-alone
-	// WAL readers do (pg_waldump.c search_directory() takes WalSegSz from
-	// the first file's longhdr->xlp_seg_size and validates it with
-	// IsValidWalSegSize).
-	if segmentSize <= 0 {
-		segmentSize = detectSegmentSizeAt(walDir, firstSegNo)
-	}
-	if segmentSize <= 0 {
-		segmentSize = WALSegmentSize()
-	}
-
-	stream, err := readStreamFrom(walDir, segmentSize, firstSegNo)
-	if err != nil {
-		return nil, err
-	}
-	if len(stream) == 0 {
-		return nil, nil
-	}
-
-	// baseOffset is the absolute byte position of the first byte of
-	// stream[].  LSN = baseOffset + stream_offset + 1 (1-based).
-	baseOffset := firstSegNo * uint64(segmentSize)
-
-	// Format auto-detection: a successful classification picks
-	// the matching reader path. Classification errors (e.g.
-	// segment shorter than a page header — short tests use
-	// 32-byte segments) silently fall back to the legacy
-	// flat-record-stream walk. The legacy path's per-record
-	// CRC validates correctness; misclassification of a real
-	// page-emitted segment as legacy would surface as a CRC
-	// mismatch on the very first record.
-	// A9: the legacy IEEE-CRC frame is retired — goopg WAL is always the
-	// PG-compat page-headered stream, so ReadAll always walks it page-aware.
-	// A legacy data dir (written by a pre-A9 PageHeaders=false writer) is
-	// rejected explicitly; re-init is required (there is no in-place upgrade).
-	if format, derr := DetectWALFormat(walDir); derr == nil && format == WALFormatLegacy {
-		return nil, fmt.Errorf("wal: legacy WAL format in %s is unsupported (retired in A9) — re-init required", walDir)
-	}
-	return readAllPageAware(stream, segmentSize, baseOffset)
+	src := newWALFiles(walDir, segmentSize)
+	defer src.close()
+	return readRecordsOf(src, segmentSize, uint64(first)*uint64(segmentSize))
 }
 
 // readAllPageAware walks a page-emitted WAL stream (M0014-0003):
@@ -105,254 +50,35 @@ func readAllUncached(walDir string, segmentSize int64) ([]Record, error) {
 // header bytes between record fragments, mirroring upstream's
 // LSN-as-byte-offset semantics.
 func readAllPageAware(stream []byte, segSize int64, baseOffset uint64) ([]Record, error) {
-	var records []Record
-	var overwritten uint64 // M0149-0017b: start of a dropped partial record
-	off := 0
+	return readRecordsOf(walMem{data: stream, base: baseOffset}, segSize, baseOffset)
+}
 
-	// M0131-S19: every page header this walk crosses is validated against the
-	// address it is stored at (and against the previous page's timeline)
-	// before its bytes are trusted — see xlogPageValidator. `pos` below is
-	// stream-relative, but baseOffset is a whole multiple of segSize, so the
-	// absolute page address is simply baseOffset+off.
-	pv := xlogPageValidator{segSize: segSize}
-
-	// M0131-S30.2: every stop below is a candidate end-of-WAL, but only a stop
-	// with nothing durable behind it is a real one. `stop` logs the WARN as
-	// before and, when durable WAL is still present past the stop point,
-	// records the refusal that readAllPageAware returns to its caller — which
-	// initdb.Open turns into a refused start instead of a silently truncated
-	// cluster. See reader_early_end.go.
-	var early error
-	stop := func(off int, reason string, cause error) {
-		if early == nil {
-			early = earlyEndOfWAL(stream, off, segSize, baseOffset, reason, cause)
-		}
-		endOfWAL(off, baseOffset, reason, cause)
+// prevLinkError is ValidXLogRecordHeader's check of xl_prev when the previous
+// record, at prev (0-based), was read. An old record of a recycled segment can
+// stand exactly behind the last one and has a valid CRC.
+func prevLinkError(header []byte, prev uint64) error {
+	if got := binary.LittleEndian.Uint64(header[8:16]); got != prev {
+		return fmt.Errorf("record with incorrect prev-link %X/%X, expected %X/%X", uint32(got>>32), uint32(got), uint32(prev>>32), uint32(prev))
 	}
-	// A page whose header is all zero is the ordinary preallocated tail — the
-	// normal way the walk ends, so it gets no WARN. It is still checked: a
-	// zeroed page with durable pages BEHIND it is a hole, which is the exact
-	// shape the writer defects of this series left behind.
-	stopQuiet := func(off int, reason string, cause error) {
-		if early == nil {
-			early = earlyEndOfWAL(stream, off, segSize, baseOffset, reason, cause)
-		}
-	}
-
-	// root-0032: the stream does not necessarily begin on a record boundary.
-	// It starts at the first segment of the live run, and the record that was
-	// being written when that segment began may have started in a segment that
-	// retention has since removed — the page then carries XLP_FIRST_IS_CONTRECORD
-	// and xlp_rem_len, and its first MAXALIGN(xlp_rem_len) bytes are the tail of
-	// a record whose header is gone. Decoding those bytes as a record header
-	// yields garbage ("padding bytes nonzero", "unknown rmid=N"). Upstream skips
-	// them the same way — XLogReadRecord/XLogFindNextRecord advance past
-	// xlp_rem_len when they pick a page up mid-record
-	// (postgres/src/backend/access/transam/xlogreader.c). The truncated record
-	// is not replayable and predates the retention keep point, so dropping it is
-	// correct, not lossy.
-	if hsize := pageHeaderSizeAt(0, segSize); len(stream) >= hsize {
-		// M0131-S19: validate before trusting xlp_rem_len. On a recycled
-		// segment the stale header can carry XLP_FIRST_IS_CONTRECORD with a
-		// rem_len from the previous cycle, which would skip an arbitrary
-		// distance into bytes that are not this record's tail.
-		// An all-zero header is the preallocated-tail EOS sentinel, not a
-		// corrupt page — leave it to the main loop's isZeroBytes branch.
-		if !isZeroBytes(stream[:hsize]) {
-			if err := pv.check(stream[:hsize], baseOffset); err != nil {
-				stop(0, "invalid page header", err)
-				return nil, early
-			}
-		}
-		// M0149-0120: the tail can span several pages (an FPI straddling the
-		// segment boundary); follow it page by page as upstream does.
-		if hdr, err := DecodeXLogPageHeader(stream[:hsize]); err == nil && hdr.Info&XLPFirstIsContRecord != 0 {
-			off = skipLeadingContRecord(stream, int64(baseOffset), segSize, &pv)
-			if off > len(stream) {
-				return nil, nil
-			}
-		}
-	}
-
-	for off < len(stream) {
-		pos := int64(off)
-		if pos%XLOGBlockSize == 0 {
-			hsize := pageHeaderSizeAt(pos, segSize)
-			if off+hsize > len(stream) {
-				break
-			}
-			if isZeroBytes(stream[off : off+hsize]) {
-				stopQuiet(off, "zero page header", errPreallocatedPage)
-				break
-			}
-			// M0131-S19: a page that does not claim the address it is stored
-			// at is not part of this stream — the classic signature of a
-			// recycled segment PostgreSQL renamed into place without
-			// zero-filling. Upstream ends the read here too.
-			if err := pv.check(stream[off:off+hsize], baseOffset+uint64(off)); err != nil {
-				stop(off, "invalid page header", err)
-				break
-			}
-			off += hsize
-			continue
-		}
-		// M0131-S30.1: a segment tail too small to hold a record header may be
-		// unusable space rather than the start of a record — skip it instead
-		// of reading garbage and calling it end-of-WAL.
-		//
-		// The stripe writer (Path B, the production path) never lets a record
-		// straddle a segment boundary: when a reservation would cross one,
-		// insertPosTracker.reserveEmittedAndPublish re-lands the record at the
-		// boundary and fills the gap `[curr, boundary)` with an XLOG_NOOP pad
-		// — except when the gap is smaller than one record header, which
-		// cannot carry a pad and is left untouched (reserve_emitted.go,
-		// `gapLen < xlogMinimumRecordSize`). This walk used to decode those
-		// leftover bytes as a record header; extractRecordBytes completes the
-		// 24 bytes from the NEXT segment's first page, so the assembled
-		// "header" is the gap bytes glued to the head of a real record. The
-		// measured failure was exactly that: `padding bytes nonzero
-		// (0xff 0x07)` at lsn=134217721 — 8 bytes before a segment boundary —
-		// where 0x07ff is the high half of the FOLLOWING record's xl_prev.
-		// Replay called that end-of-WAL and discarded every committed record
-		// behind it (docs/design/0131-0020, docs/design/0131-0022).
-		//
-		// The skip is conditional on the bytes NOT being a valid record,
-		// because goopg's other writer path disagrees about this layout:
-		// state.appendPGCompat's Path A (walBuf disabled / oversized record /
-		// drain) emits at `trackerCurr` through emitWithPageHeaders with no
-		// boundary re-land, so it DOES produce records that begin in the last
-		// few bytes of a segment and continue after the next segment's long
-		// page header. Those are real, CRC-valid records and must still be
-		// replayed — hence recordStartsAt below decides, not the offset alone.
-		// (The writer divergence itself is filed separately; the reader must
-		// read every stream goopg has already written either way.)
-		//
-		// Guarded on segSize >= XLOGBlockSize: a few unit fixtures build
-		// sub-page "segments" whose every offset would otherwise look like an
-		// unusable tail.
-		if segRemain := segSize - pos%segSize; segSize >= XLOGBlockSize &&
-			segRemain < int64(xlogRecordHeaderSize) &&
-			!recordStartsAt(stream, off, pos, segSize) {
-			off += int(segRemain)
-			continue
-		}
-		// Mid-page record. The first 24 bytes are the XLogRecord
-		// header; if all zero, EOS.
-		if off+xlogRecordHeaderSize > len(stream) {
-			break
-		}
-		header, _ := extractRecordBytes(stream[off:], pos, segSize, xlogRecordHeaderSize)
-		if len(header) < xlogRecordHeaderSize {
-			break
-		}
-		if isZeroXLogRecordHeader(header) {
-			break
-		}
-		// M0149-0017b: a continuation replaced by XLOG_OVERWRITE_CONTRECORD
-		// drops the partial record; reading restarts at the flagged page
-		// (xlogreader.c), and the next record carries its start. Checked on
-		// the raw xl_tot_len, before header validation.
-		// pos is relative to the stream start; the page addresses and the
-		// dropped record's LSN are absolute (baseOffset is segment-aligned).
-		if next, ok := overwritePageWithin(stream, off, int64(baseOffset)+pos, int(binary.LittleEndian.Uint32(header[0:4])), segSize); ok {
-			overwritten = baseOffset + uint64(off)
-			off = next
-			continue
-		}
-		h, err := DecodeXLogRecordHeader(header)
-		if err != nil {
-			// M0088-0001: see ReadAll. Page-aware path uses
-			// "everything from the corrupt header on is zero" as the EOS
-			// signal.
-			if isPreallocatedTail(stream[off:]) {
-				break
-			}
-			// M0131-S16.2: a header goopg cannot validate is end-of-WAL only
-			// when the bytes were never durable. If the record's own CRC
-			// checks out, these bytes ARE a record — from a producer goopg
-			// does not understand — and stopping here would silently drop it
-			// and everything after it, which the next append then overwrites.
-			if derr := durableUnknownRecord(stream, off, pos, segSize, header, err); derr != nil {
-				return records, fmt.Errorf("wal: lsn %d: %w", baseOffset+uint64(off)+1, derr)
-			}
-			stop(off, "invalid record header", err)
-			break
-		}
-		total := int(h.TotLen)
-		if total < xlogRecordHeaderSize {
-			if isPreallocatedTail(stream[off:]) {
-				break
-			}
-			stop(off, "bad xlog total length", fmt.Errorf("xl_tot_len=%d", total))
-			break
-		}
-		paddedTotal := maxAlignXLog(total)
-		fullBytes, consumed := extractRecordBytes(stream[off:], pos, segSize, paddedTotal)
-		if len(fullBytes) < total {
-			break
-		}
-		// M0131-S19: extractRecordBytes just skipped any page headers this
-		// record straddles without looking at them. Validate them before the
-		// assembled bytes are trusted.
-		if verr := pv.checkSpan(stream, off, consumed, baseOffset); verr != nil {
-			stop(off, "invalid page header", verr)
-			break
-		}
-		decoded, err := decodeRecordXLogDetailed(fullBytes)
-		if err != nil {
-			// M0131-S16.2/S16.5: ErrUnsupportedRecord is only ever raised
-			// AFTER the record CRC has validated (decodeRecordXLogDetailed
-			// verifies the CRC before parsing the body), so these bytes are
-			// durable by construction — a compressed backup-block image or a
-			// non-default tablespace locator, not a torn tail. It must reach
-			// the caller.
-			if errors.Is(err, ErrUnsupportedRecord) {
-				return records, fmt.Errorf("wal: lsn %d: %w", baseOffset+uint64(off)+1, err)
-			}
-			tailStart := off + consumed
-			if tailStart > len(stream) {
-				tailStart = len(stream)
-			}
-			if isPreallocatedTail(stream[tailStart:]) {
-				break
-			}
-			stop(off, "record failed to decode", err)
-			break
-		}
-		if decoded.Consumed != len(fullBytes) {
-			tailStart := off + consumed
-			if tailStart > len(stream) {
-				tailStart = len(stream)
-			}
-			if isPreallocatedTail(stream[tailStart:]) {
-				break
-			}
-			stop(off, "record size mismatch",
-				fmt.Errorf("decoded %d of %d bytes", decoded.Consumed, len(fullBytes)))
-			break
-		}
-		start := baseOffset + uint64(off) + 1
-		end := baseOffset + uint64(off) + uint64(consumed)
-		records = append(records, Record{StartLSN: start, EndLSN: end, Payload: decoded.Payload, XLog: decoded.XLog, OverwrittenRecPtr: overwritten})
-		overwritten = 0
-		off += consumed
-		// An XLOG_SWITCH record ends its segment: the next record starts at
-		// the next segment boundary (XLogDecodeNextRecord, xlogreader.c).
-		// baseOffset is a whole multiple of segSize, so the boundary is
-		// stream-relative too. M0149-0076.
-		if isXLogSwitchHeader(h) && segSize > 0 {
-			if rem := int64(off) % segSize; rem != 0 {
-				off += int(segSize - rem)
-			}
-		}
-	}
-	return records, early
+	return nil
 }
 
 // isXLogSwitchHeader reports whether h is an RM_XLOG_ID / XLOG_SWITCH record
 // header.
 func isXLogSwitchHeader(h XLogRecord) bool {
 	return h.Rmid == RmgrXLog && h.Info&0xF0 == xlogXLogSwitch
+}
+
+// endOfRecord is EndRecPtr. XLogDecodeNextRecord on XLOG_SWITCH: "Pretend it
+// extends to end of segment".
+func endOfRecord(rec Record, segSize int64) uint64 {
+	end := rec.EndLSN
+	if rec.XLog != nil && isXLogSwitchHeader(rec.XLog.Header) && segSize > 0 {
+		if off := end % uint64(segSize); off != 0 {
+			end += uint64(segSize) - off
+		}
+	}
+	return end
 }
 
 // (afterCorruptIsZeroTail was removed in A9 with the legacy ReadAll walk; the
@@ -446,12 +172,11 @@ func durableUnknownRecord(stream []byte, off int, pos, segSize int64, header []b
 //
 // Everything before the stop point is replayed; a record whose bytes are not
 // intact was never durable, so nothing replayable is dropped.
-func endOfWAL(off int, baseOffset uint64, reason string, cause error) {
+func endOfWAL(at uint64, reason string, cause error) {
 	slog.Warn("wal: end of WAL reached during replay",
 		"reason", reason,
 		"detail", cause,
-		"lsn", baseOffset+uint64(off)+1,
-		"stream_offset", off)
+		"lsn", at+1)
 }
 
 // isPreallocatedTail reports whether b is entirely zero — the

@@ -73,19 +73,14 @@ func exprIsNonNullable(e Expr, tbl *catalog.Table, srcIdx int) bool {
 // a provably-non-nullable operand is ever classified true/false; everything
 // else is truthUnknown and must be kept.
 //
-// Row-valued NullTest operands (`(a,b) IS NULL`, upstream's `argisrow`) are
-// never folded by upstream. goopg's IsNullExpr has no row-operand
-// representation at all (Operand is a single Expr, never a RowExpr wrapped
-// specially for this purpose) — see notnull_qual_reduce_test.go for the
-// assertion that a row-valued IS NULL simply falls through singleClauseTruth
-// as an ordinary (non-Var) operand and is therefore never folded, matching
-// upstream's guard without needing one.
+// Row-valued NullTest operands (upstream's `argisrow`) are never folded: such a
+// value is NULL if its fields are.
 func singleClauseTruth(e Expr, nonNull func(Expr) bool) quantifiedTruth {
 	nt, ok := e.(*IsNullExpr)
 	if !ok {
 		return truthUnknown
 	}
-	if !nonNull(nt.Operand) {
+	if !nonNull(nt.Operand) || !plainNullTest(nt) {
 		return truthUnknown
 	}
 	if nt.Negated {
@@ -216,6 +211,9 @@ func flattenOrConjuncts(e Expr) []Expr {
 func andConjuncts(parts []Expr) Expr {
 	if len(parts) == 0 {
 		return nil
+	}
+	if len(parts) > parser.LongChain {
+		return balancedChain(parser.OpAnd, parts)
 	}
 	out := parts[0]
 	for _, p := range parts[1:] {

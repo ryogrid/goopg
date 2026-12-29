@@ -68,7 +68,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
 	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
-		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
 		`SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l`,
 		`SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l`,
 	},
@@ -197,6 +196,13 @@ func (r *remoteLog) statements(t *testing.T) []string {
 var remoteAnyStatementRE = regexp.MustCompile(`^seq_(\w+)\|(LOG:  statement: |LOG:  execute (?:<unnamed>|pgsql_fdw_prep_\d+): |DETAIL:  Parameters: )(.*)$`)
 
 func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script string) []fdwStep {
+	return runFdwScriptUntil(t, l, remote, script, nil)
+}
+
+// runFdwScriptUntil is runFdwScript for commands that goopg does not wait for: the
+// remote servers may log them after the step has ended. arrived says whether the
+// reply of step i has them all; after 10 seconds it is taken as it is.
+func runFdwScriptUntil(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script string, arrived func(i int, reply string) bool) []fdwStep {
 	src, err := os.ReadFile(script)
 	if err != nil {
 		t.Fatal(err)
@@ -280,24 +286,37 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` && cmd != `\plan` && cmd != `\changes` {
 			reply = strings.Join(append(out[:6], fmt.Sprintf("(%d lines)", len(out)), out[len(out)-1]), "\n")
 		}
-		lines := log.statements(t)
-		if reply != "" {
-			lines = append(strings.Split(reply, "\n"), lines...)
-		}
-		// A long scan is the same command over and over.
-		for i := 0; i < len(lines); i++ {
-			n := 1
-			for i+n < len(lines) && lines[i+n] == lines[i] {
-				n++
-			}
-			if n > 2 {
-				lines = slices.Replace(lines, i+1, i+n, fmt.Sprintf("(%d times)", n))
+		start, text := log.pos, ""
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			log.pos = start
+			text = fdwReply(reply, log.statements(t), remote.Port())
+			if arrived == nil || arrived(len(out), text) || time.Now().After(end) {
+				break
 			}
 		}
-		text := regexp.MustCompile(`\b`+strconv.Itoa(remote.Port())+`\b`).ReplaceAllString(strings.Join(lines, "\n"), "PORT")
 		out = append(out, fdwStep{section, step, text})
 	}
 	return out
+}
+
+// fdwReply is what is recorded for a step: the reply, and what the remote servers
+// got.
+func fdwReply(reply string, lines []string, port int) string {
+	if reply != "" {
+		lines = append(strings.Split(reply, "\n"), lines...)
+	}
+	// A long scan is the same command over and over.
+	for i := 0; i < len(lines); i++ {
+		n := 1
+		for i+n < len(lines) && lines[i+n] == lines[i] {
+			n++
+		}
+		if n > 2 {
+			lines = slices.Replace(lines, i+1, i+n, fmt.Sprintf("(%d times)", n))
+		}
+	}
+	// Only behind the word: a sum can have the digits of the port.
+	return regexp.MustCompile(`(\bport\W{1,3})`+strconv.Itoa(port)+`\b`).ReplaceAllString(strings.Join(lines, "\n"), "${1}PORT")
 }
 
 func formatFdwSteps(steps []fdwStep) string {

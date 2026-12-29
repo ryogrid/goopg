@@ -93,6 +93,18 @@ func TestOpenRejectsUninitializedDir(t *testing.T) {
 	}
 }
 
+// TestOpenReportsUnreadableVersion: any other error than a missing file is shown.
+func TestOpenReportsUnreadableVersion(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "PG_VERSION"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(OpenOptions{DataDir: dir})
+	if err == nil || strings.Contains(err.Error(), "not initialized") || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("err=%v, want the error of the read", err)
+	}
+}
+
 // TestOpenRejectsMissingDir: clearer diagnostic when the path
 // doesn't exist at all.
 func TestOpenRejectsMissingDir(t *testing.T) {

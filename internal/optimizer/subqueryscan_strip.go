@@ -111,7 +111,8 @@ func stripTrivialSubqueryScans(root Node, derived []Node, force bool) Node {
 			inner = n
 			innerPhysical = false
 		} else if sq, ok := n.(*SubqueryScan); ok {
-			leaves = append(leaves, leaf{region: region, parent: parent, scan: sq, physical: physical,
+			leaves = append(leaves, leaf{region: region, parent: parent, scan: sq, physical: physical && !sq.loneMember, // use_physical_tlist refuses RELOPT_OTHER_MEMBER_REL
+				
 				path: append([]Node(nil), path...)})
 			inner = n
 			innerPhysical = false
@@ -574,9 +575,12 @@ func stripPlanRebuild(n Node, trivial map[*SubqueryScan]bool) Node {
 	}
 	if sq, ok := n.(*SubqueryScan); ok && trivial[sq] {
 		body := stripPlanRebuild(sq.Child, trivial)
-		if _, ok := body.(interface{ setElided() }); ok {
+		if _, ok := body.(interface{ setElided(*SubqueryScan) }); ok {
 			body = shallowNode(body)
-			body.(interface{ setElided() }).setElided()
+			body.(interface{ setElided(*SubqueryScan) }).setElided(sq)
+		}
+		if to, ok := chargeTarget(body).(initPlanCharger); ok && sq.queryLevelTop {
+			to.mergeLevel(&sq.InitPlanCharge)
 		}
 		return body
 	}

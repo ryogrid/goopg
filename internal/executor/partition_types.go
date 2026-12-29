@@ -192,7 +192,7 @@ func partitionEnv(env partition.Env, im *catalog.InMemory) *Context {
 // setPartitionCompare chooses how the values of a RANGE or LIST key compare.
 func setPartitionCompare(im *catalog.InMemory, parent *catalog.Table, col *partition.KeyCol, ext *partKeyCol, opclass string) error {
 	if opclass != "" {
-		if oid, ok := im.LookupOpClassSupportProcOID(opclass, 403, 1); ok {
+		if oid, ok := im.LookupOpClassSupportProcOID(opclass, 403, 1, parent.DBOid); ok {
 			ext.value = func(_ *Context, d Datum) (partition.Value, error) { return partition.Value{V: d}, nil }
 			col.Compare = func(env partition.Env, a, b any) (int, error) {
 				n, err := callPartitionSupport(partitionEnv(env, im), parent, oid, a.(Datum), b.(Datum))
@@ -360,7 +360,7 @@ func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *C
 		return btree
 	}
 	ctx := &Context{Catalog: im}
-	if _, ok := compositeKeyFields(ctx, col.Type.Name); ok {
+	if _, ok := compositeKeyFields(ctx, col.Type); ok {
 		return btree
 	}
 	if _, ok := enumInputType(ctx, col.Type.Name); ok {

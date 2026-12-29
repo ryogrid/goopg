@@ -1,6 +1,7 @@
 package testport
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,14 +30,33 @@ func (n changeNodes) connect(at int) string {
 }
 
 func (n changeNodes) psql(script string) string {
-	cmd := exec.Command(filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-f", "-")
+	ctx, cancel := context.WithTimeout(context.Background(), scriptLimit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-f", "-")
 	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout="+map[bool]string{true: "1s", false: "3s"}[n.name == "ref"])
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil && n.name == "ref" {
+		n.killStuck()
+	}
 	if err != nil {
 		return string(out) + "\n#x psql: " + err.Error() + "\n"
 	}
 	return string(out)
+}
+
+// scriptLimit is far more than a script needs whose statements all end in time.
+const scriptLimit = 3 * time.Minute
+
+// killStuck ends the backends of PostgreSQL that ignore statement_timeout: some
+// asynchronous plans of 18.3 wait for a connection in a loop without interrupts
+// (layout 3084). The server starts again, as after an assertion.
+func (n changeNodes) killStuck() {
+	out, _ := exec.Command(filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-c",
+		"select pid from pg_stat_activity where state = 'active' and query_start < now() - interval '30 s'").Output()
+	for _, pid := range strings.Fields(string(out)) {
+		_ = exec.Command(filepath.Join(n.bin, "pg_ctl"), "kill", "QUIT", pid).Run()
+	}
 }
 
 // prepare makes the databases, the servers and the tables that the scripts read.
@@ -177,7 +197,9 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 			answers[i], cur = cur, changeAnswer{}
 			at++
 		} else if m := changeFailed.FindStringSubmatch(line); m != nil {
-			cur.message = m[1]
+			if !strings.Contains(cur.message, "statement timeout") {
+				cur.message = m[1]
+			}
 		} else if _, detail, ok := strings.Cut(line, "DETAIL:"); ok && cur.message != "" {
 			cur.message += detail
 		} else if line != "" && !changeNoise.MatchString(line) && strings.TrimLeft(line, " ^") != "" && line != "SET" && !strings.HasPrefix(line, "You are now connected") {
@@ -191,6 +213,21 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 }
 
 // changeDifference is the first difference: its kind, and how it reads.
+// misplacedRows lists the foreign partitions with rows that they must not have:
+// nothing checks what is written through the foreign table itself. What a query
+// returns then depends on the partitions that its plan leaves out.
+func (n changeNodes) misplacedRows() string {
+	var found []string
+	for _, line := range strings.Split(n.psql(n.connect(0)+`select format('select %L, count(*) from %s where (%s) is not true having count(*) > 0', 'misplaced: ' || oid::regclass, oid::regclass, pg_get_partition_constraintdef(oid))
+from pg_class where relispartition and relkind = 'f' and relnamespace = to_regnamespace('w') and pg_get_partition_constraintdef(oid) is not null \gexec
+`), "\n") {
+		if strings.HasPrefix(line, "misplaced: ") {
+			found = append(found, line)
+		}
+	}
+	return strings.Join(found, "\n")
+}
+
 func changeDifference(want, got []changeAnswer) (class, detail string) {
 	for i, w := range want {
 		g := got[i]
@@ -428,8 +465,11 @@ func compareRandomScripts(t *testing.T, env string, count int, maker func(*choic
 		if i := slices.IndexFunc(out[len(out)-1], func(a changeAnswer) bool {
 			// ExecInitModifyTable of 18.3 takes the SQL of another partition if the
 			// executor has pruned one before it: relation "w.t2" does not exist.
+			// Two changes in WITH with asynchronous scans can meet on one connection,
+			// and a constant record that a shard returns has no input function.
 			return a.code == "gone" || a.code == "XX000" || strings.HasPrefix(a.message, "moving row to another partition") ||
-				a.code == "42P01" && strings.HasPrefix(a.message, `relation "w.`)
+				a.code == "42P01" && strings.HasPrefix(a.message, `relation "w.`) ||
+				a.message == "another command is already in progress" || strings.HasPrefix(a.message, "input of anonymous composite types")
 		}); i >= 0 {
 			failure = out[len(out)-1][i]
 			return nil
@@ -470,6 +510,10 @@ seeds:
 			class, first := changeDifference(answers[2], answers[i])
 			if class == "" {
 				continue
+			}
+			if rows := ref.misplacedRows(); rows != "" && strings.HasPrefix(class, "rows of ") {
+				t.Logf("seed %d: %s not counted, rows outside of the bounds of foreign partitions:\n%s\n%s", seed, class, rows, first)
+				continue seeds
 			}
 			if seen[class]++; seen[class] > 3 {
 				t.Errorf("seed %d, %s: %s", seed, n.name, class)

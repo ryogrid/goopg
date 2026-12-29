@@ -1,0 +1,510 @@
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host ''127.0.0.1'', dbname %L, port %L, use_remote_estimate ''true'')', current_database(), current_setting('port')); execute format('create user mapping for current_user server s options (user %L)', current_user); end $$;
+DO
+create schema r; create table r.o0 (id int primary key, cust int, amt numeric, d date, note text); create table r.o1 (like r.o0 including all); create table r.o2 (like r.o0 including all); create table r.l0 (oid int, no int, qty int, price numeric, primary key (oid, no)); create table r.l1 (like r.l0 including all); create table r.l2 (like r.l0 including all);
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table o (id int, cust int, amt numeric, d date, note text) partition by hash (id); create table l (oid int, no int, qty int, price numeric) partition by hash (oid);
+CREATE TABLE
+CREATE TABLE
+create foreign table o0 partition of o for values with (modulus 3, remainder 0) server s options (schema_name 'r', table_name 'o0'); create foreign table o1 partition of o for values with (modulus 3, remainder 1) server s options (schema_name 'r', table_name 'o1'); create foreign table o2 partition of o for values with (modulus 3, remainder 2) server s options (schema_name 'r', table_name 'o2'); create foreign table l0 partition of l for values with (modulus 3, remainder 0) server s options (schema_name 'r', table_name 'l0'); create foreign table l1 partition of l for values with (modulus 3, remainder 1) server s options (schema_name 'r', table_name 'l1'); create foreign table l2 partition of l for values with (modulus 3, remainder 2) server s options (schema_name 'r', table_name 'l2');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+insert into o select g, g % 100, g * 1.5, date '2020-01-01' + g % 365, 'n' || g from generate_series(1, 6000) g; insert into l select g, n, g % 7, n * 2.5 from generate_series(1, 6000) g, generate_series(1, 3) n; analyze r.o0; analyze r.o1; analyze r.o2; analyze r.l0; analyze r.l1; analyze r.l2; analyze o; analyze l;
+INSERT 0 6000
+INSERT 0 18000
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+explain (costs off, verbose) select id from o0 union all select oid from l0 order by 1;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Merge Append
+   Sort Key: o0.id
+   ->  Foreign Scan on public.o0
+         Output: o0.id
+         Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.l0
+         Output: l0.oid
+         Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+(8 rows)
+
+explain (costs off, verbose) select id from o union all select oid from l0 order by 1;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Merge Append
+   Sort Key: o.id
+   ->  Foreign Scan on public.o0 o
+         Output: o.id
+         Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o1 o_1
+         Output: o_1.id
+         Remote SQL: SELECT id FROM r.o1 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o2 o_2
+         Output: o_2.id
+         Remote SQL: SELECT id FROM r.o2 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.l0
+         Output: l0.oid
+         Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+(14 rows)
+
+explain (costs off, verbose) select id from o union all select oid from l order by 1;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Merge Append
+   Sort Key: o.id
+   ->  Foreign Scan on public.o0 o
+         Output: o.id
+         Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o1 o_1
+         Output: o_1.id
+         Remote SQL: SELECT id FROM r.o1 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o2 o_2
+         Output: o_2.id
+         Remote SQL: SELECT id FROM r.o2 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.l0 l
+         Output: l.oid
+         Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+   ->  Foreign Scan on public.l1 l_1
+         Output: l_1.oid
+         Remote SQL: SELECT oid FROM r.l1 ORDER BY oid ASC NULLS LAST
+   ->  Foreign Scan on public.l2 l_2
+         Output: l_2.oid
+         Remote SQL: SELECT oid FROM r.l2 ORDER BY oid ASC NULLS LAST
+(20 rows)
+
+explain (costs off, verbose) select id from o union all select oid from l order by 1 limit 5;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Limit
+   Output: o.id
+   ->  Merge Append
+         Sort Key: o.id
+         ->  Foreign Scan on public.o0 o
+               Output: o.id
+               Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+         ->  Foreign Scan on public.o1 o_1
+               Output: o_1.id
+               Remote SQL: SELECT id FROM r.o1 ORDER BY id ASC NULLS LAST
+         ->  Foreign Scan on public.o2 o_2
+               Output: o_2.id
+               Remote SQL: SELECT id FROM r.o2 ORDER BY id ASC NULLS LAST
+         ->  Foreign Scan on public.l0 l
+               Output: l.oid
+               Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+         ->  Foreign Scan on public.l1 l_1
+               Output: l_1.oid
+               Remote SQL: SELECT oid FROM r.l1 ORDER BY oid ASC NULLS LAST
+         ->  Foreign Scan on public.l2 l_2
+               Output: l_2.oid
+               Remote SQL: SELECT oid FROM r.l2 ORDER BY oid ASC NULLS LAST
+(22 rows)
+
+explain (costs off, verbose) select id from (select id from o union all select oid from l) x order by 1;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Merge Append
+   Sort Key: o.id
+   ->  Foreign Scan on public.o0 o
+         Output: o.id
+         Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o1 o_1
+         Output: o_1.id
+         Remote SQL: SELECT id FROM r.o1 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.o2 o_2
+         Output: o_2.id
+         Remote SQL: SELECT id FROM r.o2 ORDER BY id ASC NULLS LAST
+   ->  Foreign Scan on public.l0 l
+         Output: l.oid
+         Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+   ->  Foreign Scan on public.l1 l_1
+         Output: l_1.oid
+         Remote SQL: SELECT oid FROM r.l1 ORDER BY oid ASC NULLS LAST
+   ->  Foreign Scan on public.l2 l_2
+         Output: l_2.oid
+         Remote SQL: SELECT oid FROM r.l2 ORDER BY oid ASC NULLS LAST
+(20 rows)
+
+explain (costs off, verbose) select id from o0 union select oid from l0 order by 1;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Unique
+   Output: o0.id
+   ->  Merge Append
+         Sort Key: o0.id
+         ->  Foreign Scan on public.o0
+               Output: o0.id
+               Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+         ->  Foreign Scan on public.l0
+               Output: l0.oid
+               Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+(10 rows)
+
+explain (costs off, verbose) select id from o union select oid from l;
+                      QUERY PLAN                      
+------------------------------------------------------
+ HashAggregate
+   Output: o.id
+   Group Key: o.id
+   ->  Append
+         ->  Append
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id
+                     Remote SQL: SELECT id FROM r.o0
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id
+                     Remote SQL: SELECT id FROM r.o1
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id
+                     Remote SQL: SELECT id FROM r.o2
+         ->  Append
+               ->  Foreign Scan on public.l0 l_1
+                     Output: l_1.oid
+                     Remote SQL: SELECT oid FROM r.l0
+               ->  Foreign Scan on public.l1 l_2
+                     Output: l_2.oid
+                     Remote SQL: SELECT oid FROM r.l1
+               ->  Foreign Scan on public.l2 l_3
+                     Output: l_3.oid
+                     Remote SQL: SELECT oid FROM r.l2
+(24 rows)
+
+explain (costs off, verbose) select id from o union select oid from l order by 1;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Unique
+   Output: o.id
+   ->  Merge Append
+         Sort Key: o.id
+         ->  Merge Append
+               Sort Key: o.id
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id
+                     Remote SQL: SELECT id FROM r.o0 ORDER BY id ASC NULLS LAST
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id
+                     Remote SQL: SELECT id FROM r.o1 ORDER BY id ASC NULLS LAST
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id
+                     Remote SQL: SELECT id FROM r.o2 ORDER BY id ASC NULLS LAST
+         ->  Merge Append
+               Sort Key: l.oid
+               ->  Foreign Scan on public.l0 l_1
+                     Output: l_1.oid
+                     Remote SQL: SELECT oid FROM r.l0 ORDER BY oid ASC NULLS LAST
+               ->  Foreign Scan on public.l1 l_2
+                     Output: l_2.oid
+                     Remote SQL: SELECT oid FROM r.l1 ORDER BY oid ASC NULLS LAST
+               ->  Foreign Scan on public.l2 l_3
+                     Output: l_3.oid
+                     Remote SQL: SELECT oid FROM r.l2 ORDER BY oid ASC NULLS LAST
+(26 rows)
+
+explain (costs off, verbose) select id, cust from o union select oid, no from l order by 1 limit 7;
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: o.id, o.cust
+   ->  Unique
+         Output: o.id, o.cust
+         ->  Merge Append
+               Sort Key: o.id, o.cust
+               ->  Merge Append
+                     Sort Key: o.id, o.cust
+                     ->  Foreign Scan on public.o0 o_1
+                           Output: o_1.id, o_1.cust
+                           Remote SQL: SELECT id, cust FROM r.o0 ORDER BY id ASC NULLS LAST, cust ASC NULLS LAST
+                     ->  Foreign Scan on public.o1 o_2
+                           Output: o_2.id, o_2.cust
+                           Remote SQL: SELECT id, cust FROM r.o1 ORDER BY id ASC NULLS LAST, cust ASC NULLS LAST
+                     ->  Foreign Scan on public.o2 o_3
+                           Output: o_3.id, o_3.cust
+                           Remote SQL: SELECT id, cust FROM r.o2 ORDER BY id ASC NULLS LAST, cust ASC NULLS LAST
+               ->  Merge Append
+                     Sort Key: l.oid, l.no
+                     ->  Foreign Scan on public.l0 l_1
+                           Output: l_1.oid, l_1.no
+                           Remote SQL: SELECT oid, no FROM r.l0 ORDER BY oid ASC NULLS LAST, no ASC NULLS LAST
+                     ->  Foreign Scan on public.l1 l_2
+                           Output: l_2.oid, l_2.no
+                           Remote SQL: SELECT oid, no FROM r.l1 ORDER BY oid ASC NULLS LAST, no ASC NULLS LAST
+                     ->  Foreign Scan on public.l2 l_3
+                           Output: l_3.oid, l_3.no
+                           Remote SQL: SELECT oid, no FROM r.l2 ORDER BY oid ASC NULLS LAST, no ASC NULLS LAST
+(28 rows)
+
+explain (costs off, verbose) select id, cust from o union select oid, no from l order by 1, 2 desc;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Output: o.id, o.cust
+   Sort Key: o.id, o.cust DESC
+   ->  HashAggregate
+         Output: o.id, o.cust
+         Group Key: o.id, o.cust
+         ->  Append
+               ->  Append
+                     ->  Foreign Scan on public.o0 o_1
+                           Output: o_1.id, o_1.cust
+                           Remote SQL: SELECT id, cust FROM r.o0
+                     ->  Foreign Scan on public.o1 o_2
+                           Output: o_2.id, o_2.cust
+                           Remote SQL: SELECT id, cust FROM r.o1
+                     ->  Foreign Scan on public.o2 o_3
+                           Output: o_3.id, o_3.cust
+                           Remote SQL: SELECT id, cust FROM r.o2
+               ->  Append
+                     ->  Foreign Scan on public.l0 l_1
+                           Output: l_1.oid, l_1.no
+                           Remote SQL: SELECT oid, no FROM r.l0
+                     ->  Foreign Scan on public.l1 l_2
+                           Output: l_2.oid, l_2.no
+                           Remote SQL: SELECT oid, no FROM r.l1
+                     ->  Foreign Scan on public.l2 l_3
+                           Output: l_3.oid, l_3.no
+                           Remote SQL: SELECT oid, no FROM r.l2
+(27 rows)
+
+explain (costs off, verbose) select id, cust from o union select oid, no from l order by 2, 1;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Output: o.id, o.cust
+   Sort Key: o.cust, o.id
+   ->  HashAggregate
+         Output: o.id, o.cust
+         Group Key: o.id, o.cust
+         ->  Append
+               ->  Append
+                     ->  Foreign Scan on public.o0 o_1
+                           Output: o_1.id, o_1.cust
+                           Remote SQL: SELECT id, cust FROM r.o0
+                     ->  Foreign Scan on public.o1 o_2
+                           Output: o_2.id, o_2.cust
+                           Remote SQL: SELECT id, cust FROM r.o1
+                     ->  Foreign Scan on public.o2 o_3
+                           Output: o_3.id, o_3.cust
+                           Remote SQL: SELECT id, cust FROM r.o2
+               ->  Append
+                     ->  Foreign Scan on public.l0 l_1
+                           Output: l_1.oid, l_1.no
+                           Remote SQL: SELECT oid, no FROM r.l0
+                     ->  Foreign Scan on public.l1 l_2
+                           Output: l_2.oid, l_2.no
+                           Remote SQL: SELECT oid, no FROM r.l1
+                     ->  Foreign Scan on public.l2 l_3
+                           Output: l_3.oid, l_3.no
+                           Remote SQL: SELECT oid, no FROM r.l2
+(27 rows)
+
+explain (costs off, verbose) select id, cust from o where id < 50 union select oid, no from l where oid < 20 order by id;
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
+ Unique
+   Output: o.id, o.cust
+   ->  Merge Append
+         Sort Key: o.id, o.cust
+         ->  Merge Append
+               Sort Key: o.id, o.cust
+               ->  Foreign Scan on public.o0 o_1
+                     Output: o_1.id, o_1.cust
+                     Remote SQL: SELECT id, cust FROM r.o0 WHERE ((id < 50)) ORDER BY id ASC NULLS LAST, cust ASC NULLS LAST
+               ->  Foreign Scan on public.o1 o_2
+                     Output: o_2.id, o_2.cust
+                     Remote SQL: SELECT id, cust FROM r.o1 WHERE ((id < 50)) ORDER BY id ASC NULLS LAST, cust ASC NULLS LAST
+               ->  Foreign Scan on public.o2 o_3
+                     Output: o_3.id, o_3.cust
+                     Remote SQL: SELECT id, cust FROM r.o2 WHERE ((id < 50)) ORDER BY id ASC NULLS LAST, cust ASC NULLS LAST
+         ->  Merge Append
+               Sort Key: l.oid, l.no
+               ->  Foreign Scan on public.l0 l_1
+                     Output: l_1.oid, l_1.no
+                     Remote SQL: SELECT oid, no FROM r.l0 WHERE ((oid < 20)) ORDER BY oid ASC NULLS LAST, no ASC NULLS LAST
+               ->  Foreign Scan on public.l1 l_2
+                     Output: l_2.oid, l_2.no
+                     Remote SQL: SELECT oid, no FROM r.l1 WHERE ((oid < 20)) ORDER BY oid ASC NULLS LAST, no ASC NULLS LAST
+               ->  Foreign Scan on public.l2 l_3
+                     Output: l_3.oid, l_3.no
+                     Remote SQL: SELECT oid, no FROM r.l2 WHERE ((oid < 20)) ORDER BY oid ASC NULLS LAST, no ASC NULLS LAST
+(26 rows)
+
+explain (costs off, verbose) select count(*) from (select id from o union select oid from l) x;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Aggregate
+   Output: count(*)
+   ->  HashAggregate
+         Output: o.id
+         Group Key: o.id
+         ->  Append
+               ->  Append
+                     ->  Foreign Scan on public.o0 o_1
+                           Output: o_1.id
+                           Remote SQL: SELECT id FROM r.o0
+                     ->  Foreign Scan on public.o1 o_2
+                           Output: o_2.id
+                           Remote SQL: SELECT id FROM r.o1
+                     ->  Foreign Scan on public.o2 o_3
+                           Output: o_3.id
+                           Remote SQL: SELECT id FROM r.o2
+               ->  Append
+                     ->  Foreign Scan on public.l0 l_1
+                           Output: l_1.oid
+                           Remote SQL: SELECT oid FROM r.l0
+                     ->  Foreign Scan on public.l1 l_2
+                           Output: l_2.oid
+                           Remote SQL: SELECT oid FROM r.l1
+                     ->  Foreign Scan on public.l2 l_3
+                           Output: l_3.oid
+                           Remote SQL: SELECT oid FROM r.l2
+(26 rows)
+
+explain (costs off, verbose) select id from o union select 7 union select oid from l order by 1;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Unique
+   Output: o.id
+   ->  Sort
+         Output: o.id
+         Sort Key: o.id
+         ->  Append
+               ->  Append
+                     ->  Foreign Scan on public.o0 o_1
+                           Output: o_1.id
+                           Remote SQL: SELECT id FROM r.o0
+                     ->  Foreign Scan on public.o1 o_2
+                           Output: o_2.id
+                           Remote SQL: SELECT id FROM r.o1
+                     ->  Foreign Scan on public.o2 o_3
+                           Output: o_3.id
+                           Remote SQL: SELECT id FROM r.o2
+               ->  Result
+                     Output: 7
+               ->  Append
+                     ->  Foreign Scan on public.l0 l_1
+                           Output: l_1.oid
+                           Remote SQL: SELECT oid FROM r.l0
+                     ->  Foreign Scan on public.l1 l_2
+                           Output: l_2.oid
+                           Remote SQL: SELECT oid FROM r.l1
+                     ->  Foreign Scan on public.l2 l_3
+                           Output: l_3.oid
+                           Remote SQL: SELECT oid FROM r.l2
+(28 rows)
+
+explain (costs off, verbose) select id from o union select oid from l union all select 3 order by 1;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Sort
+   Output: o.id
+   Sort Key: o.id
+   ->  Append
+         ->  HashAggregate
+               Output: o.id
+               Group Key: o.id
+               ->  Append
+                     ->  Append
+                           ->  Foreign Scan on public.o0 o_1
+                                 Output: o_1.id
+                                 Remote SQL: SELECT id FROM r.o0
+                           ->  Foreign Scan on public.o1 o_2
+                                 Output: o_2.id
+                                 Remote SQL: SELECT id FROM r.o1
+                           ->  Foreign Scan on public.o2 o_3
+                                 Output: o_3.id
+                                 Remote SQL: SELECT id FROM r.o2
+                     ->  Append
+                           ->  Foreign Scan on public.l0 l_1
+                                 Output: l_1.oid
+                                 Remote SQL: SELECT oid FROM r.l0
+                           ->  Foreign Scan on public.l1 l_2
+                                 Output: l_2.oid
+                                 Remote SQL: SELECT oid FROM r.l1
+                           ->  Foreign Scan on public.l2 l_3
+                                 Output: l_3.oid
+                                 Remote SQL: SELECT oid FROM r.l2
+         ->  Result
+               Output: 3
+(30 rows)
+
+select id, cust from o union select oid, no from l order by 1 limit 7;
+ id | cust 
+----+------
+  1 |    1
+  1 |    2
+  1 |    3
+  2 |    1
+  2 |    2
+  2 |    3
+  3 |    1
+(7 rows)
+
+select id, cust from o where id < 5 union select oid, no from l where oid < 3 order by id, cust;
+ id | cust 
+----+------
+  1 |    1
+  1 |    2
+  1 |    3
+  2 |    1
+  2 |    2
+  2 |    3
+  3 |    3
+  4 |    4
+(8 rows)
+
+select count(*), sum(id) from (select id from o union select oid from l order by 1) x;
+ count |   sum    
+-------+----------
+  6000 | 18003000
+(1 row)
+
+select id, cust from o where id < 5 union select oid, no from l where oid < 3 order by 2 desc, 1;
+ id | cust 
+----+------
+  4 |    4
+  1 |    3
+  2 |    3
+  3 |    3
+  1 |    2
+  2 |    2
+  1 |    1
+  2 |    1
+(8 rows)
+
+select id, note from o where id < 9 union select oid, 'n' || no from l where oid < 5 order by 1, 2;
+ id | note 
+----+------
+  1 | n1
+  1 | n2
+  1 | n3
+  2 | n1
+  2 | n2
+  2 | n3
+  3 | n1
+  3 | n2
+  3 | n3
+  4 | n1
+  4 | n2
+  4 | n3
+  4 | n4
+  5 | n5
+  6 | n6
+  7 | n7
+  8 | n8
+(17 rows)
+

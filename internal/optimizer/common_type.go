@@ -66,6 +66,10 @@ func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
 		return 'T', true, true
 	case "bool":
 		return 'B', true, true
+	case "inet":
+		return 'I', true, true
+	case "cidr":
+		return 'I', false, true
 	}
 	return 0, false, false
 }
@@ -90,6 +94,8 @@ func implicitlyCoercible(from, to string) bool {
 		return to == "timestamptz"
 	case "time":
 		return to == "timetz" || to == "interval"
+	case "cidr":
+		return to == "inet"
 	}
 	return false
 }
@@ -233,12 +239,20 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
 			l, r = coerceArrayLiterals(l, r)
 			l, r = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
-			fc.Args[0], fc.Args[1] = coerceEqualOperand(l, r), coerceEqualOperand(r, l)
+			fc.Args[0], fc.Args[1] = cidrAsInet(coerceEqualOperand(l, r)), coerceEqualOperand(r, l)
 		}
 		return nil
 	case "array_cat":
 		if len(fc.Args) == 2 {
 			fc.Args[0], fc.Args[1] = coerceArrayLiterals(fc.Args[0], fc.Args[1])
+			if blankPaddedAfterString(fc.Args[0], fc.Args[1]) {
+				fc.Args[1] = stringOfFirst(fc.Args[0], fc.Args[1])
+			}
+		}
+		return nil
+	case "array_append", "array_prepend":
+		if len(fc.Args) == 2 && blankPaddedAfterString(fc.Args[0], fc.Args[1]) {
+			fc.Args[1] = stringOfFirst(fc.Args[0], fc.Args[1])
 		}
 		return nil
 	case "coalesce":
@@ -253,6 +267,23 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		return nil
 	}
 	return coerceCommonType(context, fc.Args)
+}
+
+// CastArgsToCommonType is coerceCommonTypeArgs for an expression of PL/pgSQL. known is
+// false if the types are not among those that selectCommonType knows.
+func CastArgsToCommonType(fc *FuncCall) (known bool, err error) {
+	if _, _, known, err = selectCommonType(strings.ToUpper(fc.Name), fc.Args); err != nil || !known {
+		return known, err
+	}
+	return true, coerceCommonTypeArgs(fc)
+}
+
+// CastToCommonType is the same for the results of CASE.
+func CastToCommonType(results []Expr) (known bool, err error) {
+	if _, _, known, err = selectCommonType("CASE", results); err != nil || !known {
+		return known, err
+	}
+	return true, coerceCommonType("CASE", results)
 }
 
 // coerceCommonType casts the expressions to their common type.
@@ -508,6 +539,77 @@ func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	return cast(l, r), cast(r, l)
 }
 
+// blankPaddedAfterString tells whether r is a char(n), or an array of them, that
+// joins the text or varchar array or element l: the common type is that of l
+// (select_common_type keeps the first of two types that convert to each other).
+func blankPaddedAfterString(l, r Expr) bool {
+	lt, lok := ExprResultType(l)
+	rt, rok := ExprResultType(r)
+	untyped := func(e Expr) bool { s, ok := e.(*StringConst); return ok && s.IsUntyped() }
+	if !lok || !rok || untyped(l) || untyped(r) { // an untyped literal has the type of the other one
+		return false
+	}
+	switch commonTypeCanonical(strings.TrimSuffix(lt.Name, "[]")) {
+	case "text", "varchar":
+	default:
+		return false
+	}
+	name := strings.TrimSuffix(rt.Name, "[]")
+	c, cast := r.(*CastExpr)
+	return commonTypeCanonical(name) == "bpchar" && (name != "char" || len(rt.Args) > 0 || cast && c.Typmod > 0) // not "char"
+}
+
+// stringOfFirst is the cast of r that blankPaddedAfterString asks for. It takes
+// the padding away.
+func stringOfFirst(l, r Expr) Expr {
+	lt, _ := ExprResultType(l)
+	rt, _ := ExprResultType(r)
+	array := ""
+	if isArrayType(rt) {
+		array = "[]"
+	}
+	to := commonTypeCanonical(strings.TrimSuffix(lt.Name, "[]"))
+	return &CastExpr{pos: r.Pos(), Operand: r, TargetType: to + array, SourceType: "bpchar" + array}
+}
+
+// coerceConcatOperands types the operands of `||`. array_cat and its kin take numbers of
+// two types in the common one (anycompatible).
+func coerceConcatOperands(l, r Expr) (Expr, Expr) {
+	l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
+	if !isArrayType(exprType(l)) && !isArrayType(exprType(r)) {
+		return l, r
+	}
+	if blankPaddedAfterString(l, r) {
+		return l, stringOfFirst(l, r)
+	}
+	elem := func(e Expr) (string, string) {
+		if t, ok := ExprResultType(e); ok && isArrayType(t) { // array_append(int[], numeric) is numeric[]
+			return commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")), "[]"
+		}
+		name, array := strings.CutSuffix(exprType(e).Name, "[]")
+		if array || exprType(e).IsArray {
+			return commonTypeCanonical(name), "[]"
+		}
+		if t, ok := ExprResultType(e); ok { // an integer literal is int4
+			name = t.Name
+		}
+		return commonTypeCanonical(name), ""
+	}
+	lt, la := elem(l)
+	rt, ra := elem(r)
+	common, ok := setOpCommonTypeName(lt, rt)
+	if !ok || lt == rt {
+		return l, r
+	}
+	if lt != common {
+		l = &CastExpr{pos: l.Pos(), Operand: l, TargetType: common + la, SourceType: lt + la}
+	}
+	if rt != common {
+		r = &CastExpr{pos: r.Pos(), Operand: r, TargetType: common + ra, SourceType: rt + ra}
+	}
+	return l, r
+}
+
 // coerceComparisonOperands types a bare literal opposite a timestamp or timestamptz, and
 // casts operands of two types that have to be compared in one.
 func coerceComparisonOperands(l, r Expr) (Expr, Expr) {
@@ -653,6 +755,11 @@ func dateTimeLiteralCall(pos int, op parser.OpCode, l, r Expr) (Expr, bool, erro
 		return n
 	}
 	ln, rn := name(l), name(r)
+	if parser.TimeAsInterval(op, ln, rn) {
+		l, ln = &CastExpr{pos: l.Pos(), Operand: l, TargetType: "interval", SourceType: "time"}, "interval"
+	} else if op == parser.OpMul && parser.TimeAsInterval(op, rn, ln) {
+		r, rn = &CastExpr{pos: r.Pos(), Operand: r, TargetType: "interval", SourceType: "time"}, "interval"
+	}
 	result, lit, status := parser.ResolveDateTimeLiteralOperator(op, kind(ln), kind(rn))
 	switch status {
 	case parser.TimeOperatorNone:

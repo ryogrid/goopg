@@ -82,36 +82,7 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	if !ctx.defersChecks() {
 		return false
 	}
-	// M0134-0005g: SET CONSTRAINTS <name> DEFERRED keys BasicSession's
-	// name-keyed map by the name the user typed, which for a partitioned
-	// table's PK/UNIQUE constraint is the PARENT index's name — goopg's
-	// per-partition clone gets a DIFFERENT auto-generated name (e.g.
-	// "<child>_<col>_key" vs the parent's "<parent>_<col>_key", see
-	// operators_ddl.go's PARTITION OF / ATTACH PARTITION clone loops). Try
-	// idx's own name first (a directly-named partition constraint must keep
-	// working), then walk PartitionParentOID up to the root, trying each
-	// ancestor's name in turn; first hit wins. Bounded (maxPartitionParentWalk)
-	// so a cyclic/corrupt linkage cannot spin — mirrors maxCTIDChainWalk's
-	// idiom in operators_storage.go.
-	if sess.UniqueConstraintDeferred(idx.Name, idx.InitiallyDeferred) {
-		return true
-	}
-	im, isIM := ctx.Catalog.(*catalog.InMemory)
-	if !isIM {
-		return idx.InitiallyDeferred
-	}
-	cur := idx
-	for i := 0; i < maxPartitionParentWalk && cur.PartitionParentOID != 0; i++ {
-		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-		if !ok {
-			break
-		}
-		if sess.UniqueConstraintDeferred(parent.Name, idx.InitiallyDeferred) {
-			return true
-		}
-		cur = parent
-	}
-	return idx.InitiallyDeferred
+	return sess.constraintDeferred(idx.Table.OID, idx.Name, idx.InitiallyDeferred)
 }
 
 // queueDeferredUniqueCheck enqueues a deferred uniqueness re-probe for idx's
@@ -169,7 +140,7 @@ func queueDeferredNNDUniqueCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 		TableOID:      tbl.OID,
 		IndexName:     idx.Name,
 		NNDKeyCols:    nnd,
-		Detail:        nndDetail(ctx, idx, cols, row),
+		Detail:        buildUniqueConstraintDetail(ctx, idx, cols, row),
 		DeferToCommit: uniqueCheckDeferToCommit(ctx, idx),
 	})
 }

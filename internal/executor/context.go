@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -35,8 +38,9 @@ type Context struct {
 	creating parser.ObjectName
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
-	// caseTest is the value of a CaseTestExpr.
-	caseTest Datum
+	// caseTest is the value of a CaseTestExpr, caseTest2 of one that is Second.
+	caseTest  Datum
+	caseTest2 Datum
 	// permsChecked says that checkPlanPermissions accepted the running
 	// statement; a plan that did not pass there is checked by its scans.
 	permsChecked bool
@@ -250,6 +254,10 @@ type Context struct {
 	// the column list they are for, and DEFAULTs of the statement's targets.
 	generatedCols  map[*catalog.Column]generatedCols
 	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
+	userColTypes   map[columnList][]colTypeInfo       // see colTypes
+	enumStates     map[string]*enumState              // by type name
+	rowStates      map[rowStateKey]*rowState          // see rowState
+	rangeStates    map[string]*rangeState             // by type name
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// parentVirtual holds the virtual columns of a table for rows of another one
 	// that is below it, by their column lists.
@@ -400,11 +408,6 @@ type Context struct {
 	// the several NewContext() sites that never populate these (COPY, DDL)
 	// then simply behave serially rather than reading a sentinel.
 
-	// MaxParallelWorkersPerGather is the effective
-	// `max_parallel_workers_per_gather`. Zero — whether set by the user or
-	// left unpopulated — means no Gather fan-out.
-	MaxParallelWorkersPerGather int
-
 	// MaxParallelWorkers is the effective cluster-wide `max_parallel_workers`
 	// cap. It bounds workers launched across all concurrent Gathers, which is
 	// what makes EXPLAIN's `Workers Launched:` differ from `Workers Planned:`.
@@ -428,11 +431,6 @@ type Context struct {
 	// Gather exists, and a Gather is only built by the wire path, which
 	// populates this.
 	ParallelLeaderParticipation bool
-
-	// DebugParallelQuery is the effective `debug_parallel_query`
-	// ("off" / "on" / "regress") — upstream's lever for forcing parallel
-	// plans in testing. Empty is equivalent to "off".
-	DebugParallelQuery string
 
 	// SharedHashBuilds carries hash-join build tables that a Gather built ONCE
 	// in the leader and published before fanning out (P8, chapter 07). A
@@ -477,6 +475,13 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+	// openIndexes has the indexes of the tables that the statement inserts into
+	// (index_insert.go).
+	openIndexes *openIndexes
+
+	// toastFiles are the TOAST relations that the statement has opened, by the
+	// file of the table.
+	toastFiles map[storage.RelFileNode]*toastFiles
 
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config
@@ -588,6 +593,8 @@ type Context struct {
 	// operators that call TxnMgr.Begin (e.g. execBegin) can supply it.
 	ProcNum int32
 
+	// namedStores are the transition tables that the trigger function sees.
+	namedStores []catalog.NamedStore
 	// workTables are those of the recursive queries whose recursive term is running.
 	workTables map[*optimizer.WorkTable]*workTable
 
@@ -595,6 +602,15 @@ type Context struct {
 	// spill-to-disk. Zero means unlimited (no spill). Defaults to
 	// 512 MiB when the GUC is active. See milestone 0037.
 	WorkMem int64
+
+	// SessionLimits returns the settings of ExecLimits as they are now, also if this
+	// message, a function or its SET clause has changed them. If it is nil, the
+	// fields of the same names count.
+	SessionLimits func() ExecLimits
+
+	// NoWorkers: a plan that is opened now may not be run to its end, so it
+	// starts no parallel workers.
+	NoWorkers bool
 
 	// tempFiles owns every spill file WorkMem's budget forces to disk, so
 	// the statement's end unlinks them whether or not the operator that
@@ -714,6 +730,13 @@ type Context struct {
 	// a multi-statement message's implicit block. SET LOCAL outside one
 	// warns (WarnNoTransactionBlock). nil = assume inside.
 	InTransactionBlock func() bool
+	// NeedImmediateCommit is XACT_FLAGS_NEEDIMMEDIATECOMMIT: the transaction ends with
+	// the statement also where others would go on until Sync.
+	NeedImmediateCommit bool
+	// CommittedItself is set by a command that needs it and commits on its way. The
+	// flag goes with its first transaction, so in a pipeline the next statement is in
+	// a transaction block all the same.
+	CommittedItself bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
 	// the current transaction and immediately begins a fresh one (with the
@@ -797,6 +820,8 @@ type Context struct {
 	// Sequence session state — maps sequence key → last nextval result
 	// for currval(); LastSeqVal/LastSeqSet track the lastval() return. M0097-0009.
 	CurrSeqVals map[string]int64
+	// SessionPlans is that of the connection, nil if there is none.
+	SessionPlans *SessionPlans
 
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.
@@ -811,14 +836,9 @@ type Context struct {
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)
 
-	// PendingEnumValues tracks enum labels added via ALTER TYPE … ADD VALUE inside
-	// the current explicit transaction.  They must not be used until COMMIT.
-	// map[enumTypeName][label]=true.  Nil when not in an explicit transaction.
-	PendingEnumValues map[string]map[string]bool
-	// PendingCreatedEnums tracks enum types created via CREATE TYPE … AS ENUM
-	// within the current explicit transaction, whose later ADD VALUE labels are
-	// usable at once.  map[enumTypeName(lowercase)]=true.  M0097-0022.
-	PendingCreatedEnums map[string]bool
+	// UncommittedEnums are the enum types and labels of the transaction in
+	// progress; nil without any.
+	UncommittedEnums *UncommittedEnums
 
 	// WAL exposes the cluster's WAL writer so execCommit can read the
 	// WrittenLSN after a local flush to bound the SyncRep wait. nil
@@ -839,8 +859,21 @@ type Context struct {
 	// wire commands do. M-NIGHTLY AI-20260810-011258-003.
 	ReplSlots *xlog.Slots
 
-	// SyncRep is the synchronous-replication wait primitive. execCommit
-	// calls SyncRep.WaitForLSN(commitLSN, mode) after local flush when
+	// SyncCommitLevel reads the session's synchronous_commit when the
+	// transaction commits (SET LOCAL in a function counts); nil keeps
+	// SyncCommitMode and AsyncCommit.
+	SyncCommitLevel func() (mode xlog.SyncRepMode, async bool)
+	// Client is the connection the statement came from; nil without one.
+	// SessionEnding reports that the session is being terminated; Mute drops
+	// everything written to the client from now on.
+	Client interface {
+		SessionEnding() bool
+		Mute()
+		WithoutClient() context.Context
+	}
+
+	// SyncRep is the synchronous-replication wait primitive. CommitTransaction
+	// waits on it for the commit record's end when
 	// SyncCommitMode is anything other than SyncRepOff and the configured
 	// `synchronous_standby_names` rule is non-empty. nil disables
 	// sync replication (async — upstream default). M0102-0005.
@@ -1049,18 +1082,6 @@ type Context struct {
 	// needed. M0125-0054.
 	pendingDMLCTEs *cteDMLPrefixOp
 
-	// DeadlockVictim is set by the pg_class in-place lock waits
-	// (waitPgClassInplaceXID) when this statement is chosen as a deadlock
-	// victim and raises SQLSTATE 40P01. The wire dispatch layer reads it on the
-	// failure path to abort this transaction's MVCC state in place — clearing
-	// its proc-array slot and waking any WaitForXID waiter — while keeping the
-	// transaction block open, mirroring PostgreSQL's AbortTransaction releasing
-	// the XID the moment the deadlock is reported (the winner blocked on the
-	// victim's catalog-tuple xmax must unblock at the abort, not at the victim's
-	// later explicit ROLLBACK). Reset per statement. Design 0118-0115
-	// (intra-grant-inplace perm 8).
-	DeadlockVictim bool
-
 	// heldTupleLocks are the tuple locks of the statement (acquireTupleLock).
 	heldTupleLocks []heldTupleLock
 
@@ -1196,6 +1217,10 @@ type Context struct {
 	// (treated as 0.0). M0118-0009 (async-notify).
 	NotifyQueueUsage func() float64
 
+	// ListeningChannels are the channels that the session listens to, in the order of
+	// the LISTENs.
+	ListeningChannels func() []string
+
 	// MergeAction holds the current MERGE action for MergeActionExpr evaluation
 	// in a MERGE RETURNING clause. Set by mergeOp.collectReturningRow. M0100-0007.
 	MergeAction optimizer.MergeActionKind
@@ -1204,10 +1229,13 @@ type Context struct {
 	// DELETE has no new). M0100-0007.
 	MergeOldRow Row
 	MergeNewRow Row
+	returned    returnedTable // see TableOidExpr.Returned
 	// indexReadSets is the executing statement's index-scan read sets
 	// (computeIndexReadSets, M0122-0012 C34), published by OpIterator.Open
 	// and copied into worker contexts. Read-only once published.
 	indexReadSets indexReadSets
+	// storedReads are the columns that its scans pass on as they are stored.
+	storedReads storedReads
 }
 
 // SubPlanSiteStats counts what one sublink expression (a
@@ -1241,6 +1269,9 @@ type SubPlanSiteStats struct {
 	// plan; scopeKnown marks it computed (scopedSublinkKey, M0146-0079).
 	readsPastParent bool
 	scopeKnown      bool
+
+	// tooBig says that the values of an ANY or ALL sublink do not fit in the cache.
+	tooBig bool
 }
 
 // SessionUserName returns the authenticated login role for this connection
@@ -1444,10 +1475,80 @@ func (c *Context) ResetComboCIDStore() {
 // session's synchronous_commit setting is honoured consistently.
 // M0117-0007 Part B.
 func (c *Context) CommitTransaction(tx transam.Transaction) error {
-	if c.AsyncCommit {
-		return c.TxnMgr.CommitAsync(tx)
+	c.readSyncCommitLevel()
+	return c.TxnMgr.FinishWith(tx, transam.XactCommit, !c.AsyncCommit, c.commitWait(true))
+}
+
+// RollbackPrepared aborts the prepared transaction tx; like its commit, it
+// waits for the synchronous standbys (RecordTransactionAbortPrepared).
+func (c *Context) RollbackPrepared(tx transam.Transaction) error {
+	c.readSyncCommitLevel()
+	return c.TxnMgr.FinishWith(tx, transam.XactAbort, true, c.commitWait(false))
+}
+
+func (c *Context) readSyncCommitLevel() {
+	if c.SyncCommitLevel != nil {
+		c.SyncCommitMode, c.AsyncCommit = c.SyncCommitLevel()
 	}
-	return c.TxnMgr.Commit(tx)
+}
+
+// commitWait is nil when nothing is to be done for the standbys, which is the
+// usual case and must stay cheap.
+func (c *Context) commitWait(commit bool) *transam.CommitWait {
+	if c.SyncCommitMode == xlog.SyncRepOff {
+		return nil
+	}
+	feedback := commit && c.SyncCommitMode == xlog.SyncRepRemoteApply
+	needs := c.SyncRep != nil && c.SyncRep.NeedsWait()
+	if !needs && !feedback {
+		return nil
+	}
+	w := &transam.CommitWait{ApplyFeedback: feedback}
+	if needs {
+		w.Wait = func(lsn uint64) { c.SyncRepWaitForLSN(lsn, commit) }
+	}
+	return w
+}
+
+// SyncRepWaitForLSN waits until the synchronous standbys have confirmed lsn.
+// A cancel or the end of the session ends the wait with a WARNING: what lsn
+// belongs to has been committed. Only commit records give apply feedback, so
+// for anything else (commit false) remote_apply means remote_flush.
+func (c *Context) SyncRepWaitForLSN(lsn uint64, commit bool) {
+	c.readSyncCommitLevel()
+	mode := c.SyncCommitMode
+	if c.SyncRep == nil || mode == xlog.SyncRepOff || !c.SyncRep.NeedsWait() {
+		return
+	}
+	if !commit && mode == xlog.SyncRepRemoteApply {
+		mode = xlog.SyncRepRemoteFlush
+	}
+	ctx := c.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.Activity != nil && c.ProcNum > 0 {
+		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeIPC, activity.WaitSyncRep)
+		defer c.Activity.WaitEventEnd(c.ProcNum)
+	}
+	err := c.SyncRep.WaitForLSN(ctx, lsn, mode)
+	if err != nil && c.Client != nil && !c.Client.SessionEnding() && errors.Is(context.Cause(ctx), libpq.ErrClientGone) {
+		// A lost client does not end the wait: the transaction would become
+		// visible without the standby.
+		err = c.SyncRep.WaitForLSN(c.Client.WithoutClient(), lsn, mode)
+	}
+	if err == nil {
+		return
+	}
+	const detail = "The transaction has already committed locally, but might not have been replicated to the standby."
+	if c.Client != nil && c.Client.SessionEnding() {
+		c.AddWarningFields("57P01", "canceling the wait for synchronous replication and terminating connection due to administrator command", detail, "", "")
+		// whereToSendOutput = DestNone: an acknowledged commit would be taken
+		// for a replicated one.
+		c.Client.Mute()
+		return
+	}
+	c.AddWarningFields("01000", "canceling wait for synchronous replication due to user request", detail, "", "")
 }
 
 // SettingValue is one effective session setting exposed to SHOW ALL.
@@ -1595,8 +1696,8 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1667,8 +1768,8 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return errDeadlock()
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -1815,6 +1916,9 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 	statementLockPIDs.Delete(b)
 }
 
+// errRelLockNotAvailable is for a caller that knows the name of the relation.
+var errRelLockNotAvailable error = &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
 // tableLockMgr under the *transaction* backend identity
 // (TxnLockBackendID) rather than the per-statement BackendID, so the
@@ -1835,6 +1939,22 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 // historical display-only behaviour and never leaks a lock that nothing
 // would release.
 func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
+	bs, _ := c.Session.(*BasicSession)
+	if bs == nil || bs.SavepointDepth() == 0 || c.TxnLockBackendID == 0 || c.TxnFastLocks == nil {
+		return c.lockRelTxn(rel, mode, nowait)
+	}
+	tag := c.relLockTag(rel)
+	if c.TxnFastLocks.Holds(c.TxnLockBackendID, tag, mode) {
+		return nil
+	}
+	err := c.lockRelTxn(rel, mode, nowait)
+	if err == nil {
+		bs.recordSubxactLock(tag, mode)
+	}
+	return err
+}
+
+func (c *Context) lockRelTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
 	if mode == lmgr.AccessExclusiveLock {
 		c.logAccessExclusiveLock(rel)
 	}
@@ -1851,7 +1971,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 			return nil
 		}
 		if err == lmgr.ErrLockNotAvailable {
-			return &ExecError{Code: "55P03", Message: "could not obtain lock on relation"}
+			return errRelLockNotAvailable
 		}
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -1869,8 +1989,8 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if err == nil {
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -2102,8 +2222,8 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 		}
 		return nil
 	}
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+	if errors.Is(err, lmgr.ErrDeadlockDetected) {
+		return tableLockDeadlock(err)
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
@@ -2132,8 +2252,12 @@ func (c *Context) acquireRelLockHeld(rel storage.RelFileNode, mode lmgr.Mode) er
 	if c.BackendID == 0 {
 		return nil
 	}
-	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.FastLocks != nil)
+	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.releasesStatementLocks())
 }
+
+// releasesStatementLocks reports whether somebody releases what the statement's
+// identity holds when its transaction ends: a session, or an autovacuum worker.
+func (c *Context) releasesStatementLocks() bool { return c.FastLocks != nil || c.Autovacuum }
 
 // releaseStatementRelLock gives a lock of acquireRelLockHeld back before the
 // end of a statement that runs outside a transaction block.
@@ -2168,28 +2292,36 @@ func PlansOutdated() { tableLockMgr.CatalogChanged() }
 // NewFastPathLocks returns the fast-path lock slots for one connection.
 func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }
 
-// tryAcquireMaintenanceLock is the conditional (non-blocking) lock acquire that
-// backs VACUUM/ANALYZE (SKIP_LOCKED): it mirrors PostgreSQL's
-// ConditionalLockRelationOid, returning true when `mode` is free to take on rel
-// and false the instant a conflicting lock is held by any other backend (the
-// caller then skips the relation rather than waiting). The lock is released
-// immediately on success — goopg's VACUUM/ANALYZE is a self-contained statement
-// that needs the lock only to detect contention, not to hold off concurrent
-// access for its duration. System catalogs (OID < firstNormalObjectOID) are
-// never contended this way, so they always report available.
-//
-// The acquire runs under whichever backend identity is active — the transaction
-// backend inside an explicit block, else the per-statement backend — both of
-// which are minted from the same counter and unique, so the targeted Release
-// drops exactly this probe. A zero backend (no identity at all) reports
-// available. M0118-0008 (vacuum-skip-locked).
+// lockForMaintenance takes the lock of a VACUUM or ANALYZE on rel and holds it to
+// the end of the transaction. System catalogs are not locked.
+func (c *Context) lockForMaintenance(rel storage.RelFileNode, mode lmgr.Mode) error {
+	if rel.RelOid < firstNormalObjectOID {
+		return nil
+	}
+	return c.acquireRelLockHeld(rel, mode)
+}
+
+// lockIndexesOf is vac_open_indexes. No index comes or goes while VACUUM or ANALYZE
+// has locked the table.
+func (c *Context) lockIndexesOf(tbl *catalog.Table, mode lmgr.Mode) error {
+	for _, idx := range c.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(c.CurrentDatabaseOid)) {
+		if err := c.lockForMaintenance(c.Catalog.IndexRelFileNode(idx), mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tryAcquireMaintenanceLock is ConditionalLockRelationOid for VACUUM and ANALYZE
+// (SKIP_LOCKED) and for autovacuum: false if somebody has a conflicting lock. The
+// lock is held to the end of the transaction. System catalogs are not locked.
 func (c *Context) tryAcquireMaintenanceLock(rel storage.RelFileNode, mode lmgr.Mode) bool {
 	if rel.RelOid < firstNormalObjectOID {
 		return true
 	}
-	backend := c.BackendID
+	backend, held := c.BackendID, c.releasesStatementLocks()
 	if c.TxnLockBackendID != 0 {
-		backend = c.TxnLockBackendID
+		backend, held = c.TxnLockBackendID, true
 	}
 	if backend == 0 {
 		return true
@@ -2198,7 +2330,9 @@ func (c *Context) tryAcquireMaintenanceLock(rel storage.RelFileNode, mode lmgr.M
 	if err := tableLockMgr.TryAcquire(backend, tag, mode); err != nil {
 		return false
 	}
-	tableLockMgr.Release(backend, tag, mode)
+	if !held {
+		tableLockMgr.Release(backend, tag, mode)
+	}
 	return true
 }
 
@@ -2232,38 +2366,55 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	const pollInterval = 10 * time.Millisecond
-	waiting := false
-	for {
-		hasOther := false
-		for b := range tableLockMgr.Holders(tag) {
-			if b == c.TxnLockBackendID || b == c.BackendID {
-				continue
-			}
-			hasOther = true
-			break
-		}
-		if !hasOther {
-			if waiting && c.Activity != nil {
-				c.Activity.WaitEventEnd(c.ProcNum)
-			}
-			return nil
-		}
-		if !waiting {
-			waiting = true
-			if c.Activity != nil {
-				c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
+	// GetLockConflicts: those who come later are not waited for.
+	others := tableLockMgr.Holders(tag)
+	delete(others, c.TxnLockBackendID)
+	delete(others, c.BackendID)
+	left := func() bool {
+		now := tableLockMgr.Holders(tag)
+		maps.DeleteFunc(others, func(b lmgr.BackendID, _ lmgr.Mask) bool { return now[b] == 0 })
+		return len(others) > 0
+	}
+	if !left() {
+		return nil
+	}
+	waitFor := slices.Collect(maps.Keys(others))
+	end, err := c.registerLockWait(waitXact, func() (out []storage.TransactionID) {
+		now := tableLockMgr.Holders(tag)
+		for _, b := range waitFor {
+			// One that has ended may wait in the queue again with its next statement.
+			if n, ok := lockWaiterNode[b]; ok && now[b] != 0 {
+				out = append(out, n)
 			}
 		}
+		return out
+	})
+	if err != nil {
+		return tableLockDeadlock(err)
+	}
+	defer end()
+	if c.Activity != nil {
+		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
+		defer c.Activity.WaitEventEnd(c.ProcNum)
+	}
+	var expired <-chan time.Time
+	if d, ok := lockwait.Timeout(lockCtx); ok {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		expired = t.C
+	}
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for left() {
 		select {
 		case <-lockCtx.Done():
-			if c.Activity != nil {
-				c.Activity.WaitEventEnd(c.ProcNum)
-			}
 			return statementCanceled(lockCtx.Err())
-		case <-time.After(pollInterval):
+		case <-expired:
+			return statementCanceled(lockwait.ErrLockTimeout)
+		case <-poll.C:
 		}
 	}
+	return nil
 }
 
 // lockWaitCancelError maps the cancellation/timeout error returned by a
@@ -2311,6 +2462,13 @@ func (c *Context) NoteStatementFailed() {
 // work that the abort makes unnecessary is to be left out.
 func (c *Context) StatementFailed() bool {
 	return c.afterTrigQuery != nil && c.afterTrigQuery.failed
+}
+
+// noteEndError keeps an error of EndForeignScan for the end of the statement.
+func (c *Context) noteEndError(err error) {
+	if q := c.afterTrigQuery; err != nil && q != nil && q.endErr == nil {
+		q.endErr = err
+	}
 }
 
 // checkInterrupts is CHECK_FOR_INTERRUPTS.
@@ -2567,4 +2725,24 @@ func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
 		// XACT_XINFO_HAS_AE_LOCKS, or a standby never releases the lock.
 		c.TxnMgr.MarkAccessExclusiveLocked(c.TxnMgr.TopLevelXid(storage.TransactionID(xid)))
 	}
+}
+
+// ExecLimits are the settings that operators read when they start.
+type ExecLimits struct {
+	WorkMem                     int64
+	StatsTarget                 int
+	MaxParallelWorkers          int
+	MinParallelTableScanBlocks  int64
+	ParallelLeaderParticipation bool
+}
+
+func (c *Context) limits() ExecLimits {
+	l := ExecLimits{c.WorkMem, c.StatsTarget, c.MaxParallelWorkers, c.MinParallelTableScanBlocks, c.ParallelLeaderParticipation}
+	if c.SessionLimits != nil {
+		l = c.SessionLimits()
+	}
+	if c.NoWorkers {
+		l.MaxParallelWorkers = 0
+	}
+	return l
 }

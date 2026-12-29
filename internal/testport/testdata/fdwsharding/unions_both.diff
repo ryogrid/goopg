@@ -1,0 +1,4 @@
+#### 70 order
+# SELECT oid FROM orders UNION SELECT oid FROM items;
+#### 104 order
+# SELECT oid FROM orders UNION SELECT oid FROM items;

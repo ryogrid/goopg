@@ -47,11 +47,30 @@ const (
 	concatTSVector
 )
 
+func (m concatMode) isArray() bool {
+	return m == concatArrayCat || m == concatArrayAppend || m == concatArrayPrepend
+}
+
 // concatModeOf is the `||` operator PG resolves for operands l and r. An
 // untyped string literal next to jsonb resolves to jsonb, as an unknown
 // literal adopts the other operand's type; jsonb next to a typed character
 // string is text concatenation.
-func concatModeOf(l, r optimizer.Expr) concatMode {
+func concatModeOf(x *optimizer.BinaryOp) concatMode {
+	switch x.Concat {
+	case optimizer.ConcatText, optimizer.ConcatTextAny, optimizer.ConcatAnyText, optimizer.ConcatBytea:
+		return concatText
+	case optimizer.ConcatJSONB:
+		return concatJSONB
+	case optimizer.ConcatTSVector:
+		return concatTSVector
+	case optimizer.ConcatArrays:
+		return concatArrayCat
+	case optimizer.ConcatAppend:
+		return concatArrayAppend
+	case optimizer.ConcatPrepend:
+		return concatArrayPrepend
+	}
+	l, r := x.Left, x.Right
 	lt, lok := optimizer.ExprResultType(l)
 	rt, rok := optimizer.ExprResultType(r)
 	if _, row := rowCtorElems(l); row && !lok {
@@ -104,7 +123,7 @@ func concatNeedsTypes(ctx *Context, x *optimizer.BinaryOp) bool {
 		}
 		return castNeedsType(ctx, t)
 	}
-	switch concatModeOf(x.Left, x.Right) {
+	switch concatModeOf(x) {
 	case concatText, concatGuess:
 		return needs(x.Left) || needs(x.Right)
 	case concatArrayAppend:
@@ -124,12 +143,18 @@ type concatOp struct {
 }
 
 func newConcatOp(x *optimizer.BinaryOp) *concatOp {
-	op := &concatOp{mode: concatModeOf(x.Left, x.Right)}
+	op := &concatOp{mode: concatModeOf(x)}
 	op.left, op.leftKnown = optimizer.ExprResultType(x.Left)
 	op.right, op.rightKnown = optimizer.ExprResultType(x.Right)
 	if op.leftKnown && op.rightKnown {
 		ls, rs := isCharacterStringType(op.left), isCharacterStringType(op.right)
 		op.leftAsText, op.rightAsText = rs && !ls, ls && !rs
+	}
+	switch x.Concat { // the domain over a text, too, is only known there
+	case optimizer.ConcatAnyText:
+		op.leftAsText, op.rightAsText = true, false
+	case optimizer.ConcatTextAny:
+		op.leftAsText, op.rightAsText = false, true
 	}
 	return op
 }
@@ -198,7 +223,7 @@ func concatOfUserType(x *optimizer.BinaryOp) bool {
 
 // concatOperandNodes is concatOp.operands for compiled operands of a concatText.
 func (s *exprTreeSlab) concatOperandNodes(ctx *Context, x *optimizer.BinaryOp, left, right int32) (int32, int32) {
-	if concatModeOf(x.Left, x.Right) != concatText {
+	if concatModeOf(x) != concatText {
 		return left, right
 	}
 	lt, _ := optimizer.ExprResultType(x.Left)
@@ -287,8 +312,11 @@ func jsonbConcat(l, r string) (Datum, error) {
 func parseJSONBText(s string) (jsonbValue, error) {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
-	v, err := parseJSONBValue(dec)
+	v, err := parseJSONBValue(nil, dec, 0)
 	if err != nil {
+		if ee, ok := err.(*ExecError); ok {
+			return jsonbValue{}, ee
+		}
 		return jsonbValue{}, invalidJSONBError()
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -305,8 +333,8 @@ func isConcreteArrayType(t catalog.Type) bool {
 
 // isBareNullExpr is an untyped NULL literal.
 func isBareNullExpr(e optimizer.Expr) bool {
-	_, ok := e.(*optimizer.NullConst)
-	return ok
+	n, ok := e.(*optimizer.NullConst)
+	return ok && (n.Type.Name == "" || n.Type.Name == optimizer.UnknownTypeName)
 }
 
 // isArrayText reports a value in array-literal form.

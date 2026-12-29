@@ -1,0 +1,238 @@
+-- The checks of ATAddForeignKeyConstraint, in CREATE TABLE as in ALTER TABLE.
+\set VERBOSITY terse
+create table f1 (a int references nowhere); create table f2 (a int, constraint fx foreign key (a) references nowhere); create table f3 (a int constraint nn references nowhere (x)); create table f4 (a int primary key, b int references f4); create table f5 (a int references f4 (b)); create table f6 (a text references f4); create table f7 (a int references f4 (zz)); create table f8 (a int, foreign key (a, b) references f4); create table f9 (a int, foreign key (a, a) references f4); create view fv as select 1 a; create table f10 (a int references fv); create table f11 (a int constraint myname primary key, b int constraint fk1 references f4, c int constraint u1 unique, d int constraint c1 check (d > 0), e int constraint nn1 not null);
+ERROR:  relation "nowhere" does not exist
+ERROR:  relation "nowhere" does not exist
+ERROR:  relation "nowhere" does not exist
+CREATE TABLE
+ERROR:  there is no unique constraint matching given keys for referenced table "f4"
+ERROR:  foreign key constraint "f6_a_fkey" cannot be implemented
+ERROR:  column "zz" referenced in foreign key constraint does not exist
+ERROR:  column "b" referenced in foreign key constraint does not exist
+ERROR:  number of referencing and referenced columns for foreign key disagree
+CREATE VIEW
+ERROR:  referenced relation "fv" is not a table
+CREATE TABLE
+select conrelid::regclass, conname, contype, pg_get_constraintdef(oid) from pg_constraint where conrelid::regclass::text like 'f%' order by 1, 2; create temp table t1 (a int primary key); create table f12 (a int references t1); create temp table t2 (a int references f4); create table f13 (a int references nos.t); create table f14 (a int references f4 on delete set default on update cascade, b int references f4 match full deferrable initially deferred); select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'f14'::regclass order by 1;
+ conrelid |    conname     | contype |       pg_get_constraintdef       
+----------+----------------+---------+----------------------------------
+ f4       | f4_a_not_null  | n       | NOT NULL a
+ f4       | f4_b_fkey      | f       | FOREIGN KEY (b) REFERENCES f4(a)
+ f4       | f4_pkey        | p       | PRIMARY KEY (a)
+ f11      | c1             | c       | CHECK ((d > 0))
+ f11      | f11_a_not_null | n       | NOT NULL a
+ f11      | fk1            | f       | FOREIGN KEY (b) REFERENCES f4(a)
+ f11      | myname         | p       | PRIMARY KEY (a)
+ f11      | nn1            | n       | NOT NULL e
+ f11      | u1             | u       | UNIQUE (c)
+(9 rows)
+
+CREATE TABLE
+ERROR:  constraints on permanent tables may reference only permanent tables
+ERROR:  constraints on temporary tables may reference only temporary tables
+ERROR:  schema "nos" does not exist
+CREATE TABLE
+  conname   |                           pg_get_constraintdef                            
+------------+---------------------------------------------------------------------------
+ f14_a_fkey | FOREIGN KEY (a) REFERENCES f4(a) ON UPDATE CASCADE ON DELETE SET DEFAULT
+ f14_b_fkey | FOREIGN KEY (b) REFERENCES f4(a) MATCH FULL DEFERRABLE INITIALLY DEFERRED
+(2 rows)
+
+alter table f4 add foreign key (b) references nowhere; alter table f4 add column c int references nowhere; alter table f4 add constraint cc check (nofunc(a) > 0); alter table f4 alter a set default nofunc(); \d f4
+ERROR:  relation "nowhere" does not exist
+ERROR:  relation "nowhere" does not exist
+ERROR:  function nofunc(integer) does not exist
+ERROR:  function nofunc() does not exist
+                 Table "public.f4"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | integer |           |          | 
+Indexes:
+    "f4_pkey" PRIMARY KEY, btree (a)
+Foreign-key constraints:
+    "f4_b_fkey" FOREIGN KEY (b) REFERENCES f4(a)
+Referenced by:
+    TABLE "f14" CONSTRAINT "f14_a_fkey" FOREIGN KEY (a) REFERENCES f4(a) ON UPDATE CASCADE ON DELETE SET DEFAULT
+    TABLE "f14" CONSTRAINT "f14_b_fkey" FOREIGN KEY (b) REFERENCES f4(a) MATCH FULL DEFERRABLE INITIALLY DEFERRED
+    TABLE "f4" CONSTRAINT "f4_b_fkey" FOREIGN KEY (b) REFERENCES f4(a)
+    TABLE "f11" CONSTRAINT "fk1" FOREIGN KEY (b) REFERENCES f4(a)
+
+drop table if exists f1,f2,f3,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19,f4,t1,t2; drop view fv;
+NOTICE:  table "f1" does not exist, skipping
+NOTICE:  table "f2" does not exist, skipping
+NOTICE:  table "f3" does not exist, skipping
+NOTICE:  table "f5" does not exist, skipping
+NOTICE:  table "f6" does not exist, skipping
+NOTICE:  table "f7" does not exist, skipping
+NOTICE:  table "f8" does not exist, skipping
+NOTICE:  table "f9" does not exist, skipping
+NOTICE:  table "f10" does not exist, skipping
+NOTICE:  table "f12" does not exist, skipping
+NOTICE:  table "f13" does not exist, skipping
+NOTICE:  table "f15" does not exist, skipping
+NOTICE:  table "f16" does not exist, skipping
+NOTICE:  table "f17" does not exist, skipping
+NOTICE:  table "f18" does not exist, skipping
+NOTICE:  table "f19" does not exist, skipping
+NOTICE:  table "t2" does not exist, skipping
+DROP TABLE
+DROP VIEW
+create table p1 (a int primary key, b int unique, c text unique deferrable, d date, e int, unique (a, b)); create table p2 (a int primary key deferrable); create unique index on p1 (d) where e > 0; create unique index on p1 ((e + 1)); create sequence sq; create type ct as (a int); create domain dm as int; create type en as enum ('a'); create table p3 (e en primary key); create table p4 (a int[] primary key); create table p5 (r int4range primary key); create table p6 (n numeric primary key); create table p7 (i inet primary key); create table p8 (v varchar(10) primary key); create table p9 (t timestamptz primary key); create table p10 (c char(3) primary key); create table p11 (dd dm primary key); create table p12 (n name primary key); create table p13 (a int, b int, primary key (b, a));
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+CREATE SEQUENCE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table c1 (a int references p1 (c)); create table c2 (a text references p1 (c)); create table c3 (a int references p2); create table c4 (a int references p2 (a)); create table c5 (a date references p1 (d)); create table c6 (a int references p1 (e)); create table c7 (a int references sq); create table c9 (a oid references pg_class (oid)); create table c10 (a int, foreign key (a) references p1 (a, b)); create table c11 (a int, b int, foreign key (a, b) references p1 (b, a)); create table c12 (a int, b int, foreign key (a, b) references p1 (a, a)); create table c13 (a int, foreign key (ctid) references p1); create table c14 (a int, b int, foreign key (a, b) references p13 on delete set null (c)); create table c15 (a int, b int, c int, foreign key (a, b) references p13 on delete set null (c)); create table c16 (a int, b int, foreign key (a, b) references p13 on delete set null (a));
+ERROR:  cannot use a deferrable unique constraint for referenced table "p1"
+ERROR:  cannot use a deferrable unique constraint for referenced table "p1"
+ERROR:  cannot use a deferrable primary key for referenced table "p2"
+ERROR:  cannot use a deferrable unique constraint for referenced table "p2"
+ERROR:  there is no unique constraint matching given keys for referenced table "p1"
+ERROR:  there is no unique constraint matching given keys for referenced table "p1"
+ERROR:  referenced relation "sq" is not a table
+ERROR:  permission denied: "pg_class" is a system catalog
+ERROR:  number of referencing and referenced columns for foreign key disagree
+CREATE TABLE
+ERROR:  foreign key referenced-columns list must not contain duplicates
+ERROR:  system columns cannot be used in foreign keys
+ERROR:  column "c" referenced in foreign key constraint does not exist
+ERROR:  column "c" referenced in ON DELETE SET action must be part of foreign key
+CREATE TABLE
+create table d1 (e en references p3); create table d2 (e text references p3); create table d3 (a int[] references p4); create table d4 (a int8[] references p4); create table d5 (a text references p4); create table d6 (r int4range references p5); create table d7 (r int8range references p5); create table d8 (a int references p6); create table d9 (a float8 references p6); create table d10 (a cidr references p7); create table d11 (a text references p8); create table d12 (a char(5) references p8); create table d13 (a date references p9); create table d14 (a time references p9); create table d15 (a varchar references p10); create table d16 (a dm references p1); create table d17 (a int references p11); create table d18 (a int8 references p1); create table d19 (a numeric references p1); create table d20 (a text references p12); create table d21 (a name references p8); create table d22 (a varchar references p12); create table d23 (a bool references p1); create table d24 (a oid references p1); create table d25 (a float4 references p1);
+CREATE TABLE
+ERROR:  foreign key constraint "d2_e_fkey" cannot be implemented
+CREATE TABLE
+ERROR:  foreign key constraint "d4_a_fkey" cannot be implemented
+ERROR:  foreign key constraint "d5_a_fkey" cannot be implemented
+CREATE TABLE
+ERROR:  foreign key constraint "d7_r_fkey" cannot be implemented
+CREATE TABLE
+ERROR:  foreign key constraint "d9_a_fkey" cannot be implemented
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ERROR:  foreign key constraint "d14_a_fkey" cannot be implemented
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ERROR:  foreign key constraint "d19_a_fkey" cannot be implemented
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ERROR:  foreign key constraint "d23_a_fkey" cannot be implemented
+ERROR:  foreign key constraint "d24_a_fkey" cannot be implemented
+ERROR:  foreign key constraint "d25_a_fkey" cannot be implemented
+create table g1 (a int, b int generated always as (a) stored references p1 on update cascade); create table g2 (a int, b int generated always as (a) stored references p1 on delete set null); create table g3 (a int, b int generated always as (a) stored references p1); create table g4 (a int, b int generated always as (a) virtual references p1); create table s1 (a int primary key, b int references s1 (a), c int references s1 (zz)); create table s2 (a int references s2); create table s3 (a int unique references s3 (a)); begin; create table s4 (a int references nowhere); rollback; create unlogged table un (a int primary key); create table u1 (a int references un); create unlogged table u2 (a int references p1); create table if not exists u2 (a int references nowhere);
+ERROR:  invalid ON UPDATE action for foreign key constraint containing generated column
+ERROR:  invalid ON DELETE action for foreign key constraint containing generated column
+CREATE TABLE
+ERROR:  foreign key constraints on virtual generated columns are not supported
+ERROR:  column "zz" referenced in foreign key constraint does not exist
+ERROR:  there is no primary key for referenced table "s2"
+CREATE TABLE
+BEGIN
+ERROR:  relation "nowhere" does not exist
+ROLLBACK
+CREATE TABLE
+ERROR:  constraints on permanent tables may reference only permanent tables
+CREATE TABLE
+NOTICE:  relation "u2" already exists, skipping
+CREATE TABLE
+create table pt (a int primary key) partition by range (a); create table pt1 partition of pt for values from (0) to (10); create table pc (a int references pt) partition by range (a); create table pc1 partition of pc for values from (0) to (10); create table pc2 partition of pc (constraint pf foreign key (a) references p1) for values from (10) to (20); create table lk (like p1 including all, foreign key (a) references p1); create table ih (foreign key (a) references p1) inherits (c10); create table ih (foreign key (a) references p1) inherits (p1); create table x1 (a int constraint same check (a > 0) constraint same references p1); create table x2 (a int references p1, foreign key (a) references p1); create table of1 of ct (foreign key (a) references p1);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ERROR:  relation "c10" does not exist
+CREATE TABLE
+ERROR:  constraint "same" for relation "x1" already exists
+CREATE TABLE
+CREATE TABLE
+create table al (a int, b text); alter table al add foreign key (b) references p1; alter table al add foreign key (a) references p1 (e); alter table al add foreign key (a, b) references p1; alter table al add foreign key (a) references p2; alter table al add foreign key (a) references sq; alter table al add foreign key (a) references nos.x; alter table al add foreign key (a) references p1; alter table al add z int references p1 (d); alter table al add z int references p1 (b); alter table al add y text references p1;
+CREATE TABLE
+ERROR:  foreign key constraint "al_b_fkey" cannot be implemented
+ERROR:  there is no unique constraint matching given keys for referenced table "p1"
+ERROR:  number of referencing and referenced columns for foreign key disagree
+ERROR:  cannot use a deferrable primary key for referenced table "p2"
+ERROR:  referenced relation "sq" is not a table
+ERROR:  schema "nos" does not exist
+ALTER TABLE
+ERROR:  there is no unique constraint matching given keys for referenced table "p1"
+ALTER TABLE
+ERROR:  foreign key constraint "al_y_fkey" cannot be implemented
+select conrelid::regclass, conname, contype, pg_get_constraintdef(oid) from pg_constraint where conrelid::regclass::text not like 'pc%' and contype = 'f' order by 1::text, 2;
+ conrelid |   conname    | contype |                      pg_get_constraintdef                      
+----------+--------------+---------+----------------------------------------------------------------
+ al       | al_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ al       | al_z_fkey    | f       | FOREIGN KEY (z) REFERENCES p1(b)
+ c11      | c11_a_b_fkey | f       | FOREIGN KEY (a, b) REFERENCES p1(b, a)
+ c16      | c16_a_b_fkey | f       | FOREIGN KEY (a, b) REFERENCES p13(b, a) ON DELETE SET NULL (a)
+ d10      | d10_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p7(i)
+ d11      | d11_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p8(v)
+ d12      | d12_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p8(v)
+ d13      | d13_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p9(t)
+ d15      | d15_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p10(c)
+ d16      | d16_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ d17      | d17_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p11(dd)
+ d18      | d18_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ d1       | d1_e_fkey    | f       | FOREIGN KEY (e) REFERENCES p3(e)
+ d20      | d20_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p12(n)
+ d21      | d21_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p8(v)
+ d22      | d22_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p12(n)
+ d3       | d3_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p4(a)
+ d6       | d6_r_fkey    | f       | FOREIGN KEY (r) REFERENCES p5(r)
+ d8       | d8_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p6(n)
+ g3       | g3_b_fkey    | f       | FOREIGN KEY (b) REFERENCES p1(a)
+ ih       | ih_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ lk       | lk_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ of1      | of1_a_fkey   | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ s3       | s3_a_fkey    | f       | FOREIGN KEY (a) REFERENCES s3(a)
+ u2       | u2_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ x2       | x2_a_fkey    | f       | FOREIGN KEY (a) REFERENCES p1(a)
+ x2       | x2_a_fkey1   | f       | FOREIGN KEY (a) REFERENCES p1(a)
+(27 rows)
+
+insert into p1 values (1, 2); insert into c11 values (2, 1); insert into c11 values (1, 2); insert into d18 values (1); insert into d18 values (2); insert into p9 values ('2020-01-01'); insert into d13 values ('2020-01-01'); insert into d13 values ('2020-01-02'); insert into p6 values (1.0); insert into d8 values (1); insert into d8 values (2); insert into s1 values (1, 1); insert into s1 values (2, 3); delete from p1; insert into p7 values ('10.0.0.0/8'); insert into d10 values ('10.0.0.0/8'); insert into d10 values ('10.0.0.0/9'); insert into p12 values ('x'); insert into d20 values ('x'); insert into d20 values ('y'); insert into p10 values ('a'); insert into d15 values ('a'); insert into d15 values ('b');
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "c11" violates foreign key constraint "c11_a_b_fkey"
+INSERT 0 1
+ERROR:  insert or update on table "d18" violates foreign key constraint "d18_a_fkey"
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "d13" violates foreign key constraint "d13_a_fkey"
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "d8" violates foreign key constraint "d8_a_fkey"
+ERROR:  relation "s1" does not exist at character 13
+ERROR:  relation "s1" does not exist at character 13
+ERROR:  update or delete on table "p1" violates foreign key constraint "c11_a_b_fkey" on table "c11"
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "d10" violates foreign key constraint "d10_a_fkey"
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "d20" violates foreign key constraint "d20_a_fkey"
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "d15" violates foreign key constraint "d15_a_fkey"

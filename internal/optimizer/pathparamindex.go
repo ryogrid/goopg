@@ -373,8 +373,7 @@ func (s *searchCtx) addOneParameterizedIndexPath(rel *RelOptInfo, tbl *catalog.T
 	// because its name sorted first.
 	seenTbl, idxs := probeIndexes(cat, tbl, rel.baseLeaf, bound)
 	idxs = slices.DeleteFunc(idxs, func(ix probeIndex) bool {
-		_, ok := leadingPrefixProbeKeys(seenTbl, ix.seen, innerToOuter)
-		return !ok
+		return paramIndexClauses(cat, seenTbl, ix.seen, rel.baseLeaf, bound) == nil
 	})
 	if len(idxs) == 0 {
 		// No index starts a leading-prefix probe under this
@@ -406,11 +405,15 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	// not index quals still filter (`get_parameterized_baserel_size`,
 	// costsize.c:5379). Sharing one number would either over-charge the probe
 	// or under-count the filter.
-	clauses := indexPathClauses(idx, bound)
+	clauses := paramIndexClauses(cat, tbl, idx, rel.baseLeaf, bound)
 	nameExprKeys(clauses, idx, rel.baseLeaf)
 	probed := boundPrefixClauses(bound, clauses)
-	fullyBound := len(clauses) == len(idx.Columns)
+	fullyBound := len(equalityClauses(clauses)) == len(idx.Columns)
 	sel := parameterizedIndexSelectivity(tbl, idx, probed, relTuples, fullyBound)
+	localSel, descents := localClauseSelectivity(cat, tbl, idx, clauses, rel.baseLeaf)
+	if !idx.Unique || !fullyBound {
+		sel = clampSelectivity(sel * localSel)
+	}
 	rows := clampRowEst(parameterizedBaserelRows(rel, idx, parameterizedIndexSelectivity(tbl, idx, bound, relTuples, fullyBound), fullyBound) *
 		s.movableNonEquiJoinSelectivity(rel, req))
 	// The index's own ordering (`build_index_pathkeys`, pathkeys.c:740) AND the
@@ -438,15 +441,22 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	// quals keeps the plain probe: an index-only probe would need them as a
 	// Filter over its covered schema (M0146-0019a).
 	var ioCovered []catalog.Column
-	indexOnly := false
-	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) && !hasExprKeyColumn(idx) {
-		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
-			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
+	indexOnly, unread := false, false
+	conjuncts := extractFilterConjuncts(rel.baseLeaf)
+	rest := conjunctsNotImplied(cat, tbl, idx, conjuncts)
+	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rest) {
+		if needed := s.neededColumnsForIndex(cat, rel, tbl, idx, conjuncts); needed != nil {
+			ioCovered, indexOnly = indexCoversColumns(idx, needed)
+			unread = len(needed) == 0
 		}
 	}
 	allVisFrac := 0.0
 	if indexOnly {
 		allVisFrac = relAllVisibleFraction(cat, tbl, relPages)
+	}
+	qualOps := s.paramQualOps(rel, req, clauses) - indexClausesEvalOps(clauses)
+	if idx.HasPredicate {
+		sel, qualOps, _ = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qualOps)
 	}
 	cost := costIndexScan(s.cp, indexScanInputs{
 		indexOnly:       indexOnly,
@@ -465,8 +475,9 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		correlation:             indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
 		totalTablePages: totalPages,
 		loopCount:       s.loopCountForKeys(rel, req, paramOuterKeys(bound)),
-		numQualOps:    s.paramQualOps(rel, req, clauses),
-		numIndexQuals: float64(len(clauses)),
+		numQualOps:    max(0, qualOps),
+		numIndexQuals: indexQualCount(clauses),
+		numSAScans:    descents,
 	})
 	// take2 P4-01 Slice 1: the scan Target, computed from NeededCols at
 	// path-creation time. Assert-only — never applied, never costed.
@@ -504,7 +515,15 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		// The same width fields the unparameterised index-only path carries
 		// (addOneIndexOnlyPath): the probe emits only the covered columns.
 		path.IndexOnly = true
-		path.IndexOnlyCovered = ioCovered
+		path.IndexOnlyCovered, path.IndexOnlyUnread = ioCovered, unread
+		for _, c := range conjuncts { // the probe has no place for a Filter
+			if !slices.Contains(rest, c) {
+				if path.IndexOnlyImplied == nil {
+					path.IndexOnlyImplied = map[Expr]bool{}
+				}
+				path.IndexOnlyImplied[c] = true
+			}
+		}
 		path.NCols = len(ioCovered)
 		path.AvgVarBytes = coveredAvgVarBytes(tbl, ioCovered)
 		path.OutputWidth = indexOnlyOutputWidth(ioCovered)
@@ -621,10 +640,11 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 	// `index_only_scan` flag applies to it too (TPC-DS Q94's `wr1` probe on
 	// web_returns_pkey's second key).
 	var ioCovered []catalog.Column
-	indexOnly := false
+	indexOnly, unread := false, false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) {
-		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
-			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
+		if needed := s.neededColumnsOfRel(rel, tbl); needed != nil {
+			ioCovered, indexOnly = indexCoversColumns(idx, needed)
+			unread = len(needed) == 0
 		}
 	}
 	allVisFrac := 0.0
@@ -668,7 +688,7 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 	producer := "index.parameterised.skip"
 	if indexOnly {
 		path.IndexOnly = true
-		path.IndexOnlyCovered = ioCovered
+		path.IndexOnlyCovered, path.IndexOnlyUnread = ioCovered, unread
 		path.NCols = len(ioCovered)
 		path.AvgVarBytes = coveredAvgVarBytes(tbl, ioCovered)
 		path.OutputWidth = indexOnlyOutputWidth(ioCovered)
@@ -1257,9 +1277,6 @@ func columnTypeByName(tbl *catalog.Table, name string) string {
 // remainder are movable clauses that could not become index quals; they still
 // filter, so they belong to the row estimate but not to the probe's page cost.
 func boundPrefixClauses(bound []paramIndexClause, clauses []indexPathClause) []paramIndexClause {
-	if len(clauses) >= len(bound) {
-		return bound
-	}
 	keep := make([]paramIndexClause, 0, len(clauses))
 	for _, ipc := range clauses {
 		for _, c := range bound {

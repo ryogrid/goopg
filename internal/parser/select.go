@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goopg/goopg/internal/utils/adt/similarto"
 )
 
 // parseValuesSelect parses a VALUES statement that may be followed by
@@ -2066,14 +2065,7 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 				continue
 			}
 			// `expr SIMILAR TO pattern [ESCAPE escape_expr]` and its NOT
-			// variant. PG oracle: postgres/src/backend/parser/gram.y:15080-
-			// 15115 desugars this to `x ~ similar_to_escape(pattern[,
-			// escape])` / `x !~ similar_to_escape(...)` — real PG's planner
-			// constant-folds that function call away when its arguments are
-			// literals, so `EXPLAIN` shows the plain `~`/`!~` BinaryOp with a
-			// pre-converted POSIX pattern. goopg mirrors that by performing
-			// the conversion here, at parse time, via buildSimilarTo.
-			// M0134-0070.
+			// variant.
 			if t := p.cur(); t.Kind == TokenKeyword && t.Keyword == KwSimilar &&
 				p.peek(1).Kind == TokenKeyword && p.peek(1).Keyword == KwTo {
 				pos := t.Pos
@@ -2087,11 +2079,7 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 				if err != nil {
 					return nil, err
 				}
-				newLeft, err := p.buildSimilarTo(left, rhs, escExpr, pos, false)
-				if err != nil {
-					return nil, err
-				}
-				left = newLeft
+				left = similarTo(left, rhs, escExpr, pos, false)
 				continue
 			}
 			if t := p.cur(); t.Kind == TokenKeyword && t.Keyword == KwNot &&
@@ -2109,11 +2097,7 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 				if err != nil {
 					return nil, err
 				}
-				newLeft, err := p.buildSimilarTo(left, rhs, escExpr, pos, true)
-				if err != nil {
-					return nil, err
-				}
-				left = newLeft
+				left = similarTo(left, rhs, escExpr, pos, true)
 				continue
 			}
 			// POSIX regex operators: ~ ~* !~ !~* (M0097-0011).
@@ -3866,76 +3850,20 @@ func (p *parser) parseOptionalEscape() (Expr, error) {
 	return nil, nil
 }
 
-// similarToLiteralValue reports whether e is a literal usable for
-// parse-time SIMILAR TO constant folding: a plain string literal (returns
-// its Value, isNull=false) or the NULL literal (isNull=true, Value
-// meaningless). ok=false for anything else (a column ref, subquery, etc.),
-// signalling the caller to fall back to runtime evaluation. M0134-0070.
-func similarToLiteralValue(e Expr) (value string, isNull bool, ok bool) {
-	switch x := e.(type) {
-	case *StringConst:
-		return x.Value, false, true
-	case *NullConst:
-		return "", true, true
-	}
-	return "", false, false
-}
-
-// buildSimilarTo implements the parse-time constant-fold half of `expr
-// SIMILAR TO pattern [ESCAPE escape]` / `expr NOT SIMILAR TO pattern
-// [ESCAPE escape]` (PG oracle: postgres/src/backend/parser/gram.y:15080-
-// 15115 desugar to similar_to_escape_1/2; postgres/src/backend/utils/adt/
-// regexp.c:768-1063 similar_escape_internal). escape is nil when no ESCAPE
-// clause was written (defaults to backslash, similarto.DefaultEscape).
-//
-// When pattern and escape (if present) are both literal, the conversion
-// runs immediately and the result is a plain BinaryOp{Op: OpRegexMatch /
-// OpRegexNoMatch} with a `'<posix>'::text` right operand — the same shape
-// real PG's planner constant-folding produces, so EXPLAIN output matches
-// byte-for-byte. A NULL pattern or escape literal folds the whole
-// expression to NULL (the underlying PG function is STRICT). An
-// escape string of more than one character is ERROR 22025 raised
-// immediately, matching similar_escape_internal's ereport (no
-// errposition call in the C source, hence Pos: -1 here to suppress the
-// wire LINE/caret PG itself doesn't emit for this error).
-//
-// When either operand isn't a literal, folding is deferred to a
-// SimilarToPattern runtime node — not exercised by strings.sql, see
-// M0134-0070 report for the deferral note.
-func (p *parser) buildSimilarTo(left, pattern, escape Expr, pos int, negate bool) (Expr, error) {
-	patVal, patNull, patOK := similarToLiteralValue(pattern)
-	escVal, escNull, escOK := similarto.DefaultEscape, false, true
+// similarTo gives `left SIMILAR TO pattern [ESCAPE escape]` the form that the
+// grammar of PostgreSQL gives it: left ~ similar_to_escape(pattern [, escape]).
+func similarTo(left, pattern, escape Expr, pos int, negate bool) Expr {
+	args := []Expr{pattern}
 	if escape != nil {
-		escVal, escNull, escOK = similarToLiteralValue(escape)
+		args = append(args, escape)
 	}
-	if !patOK || !escOK {
-		return &SimilarToPattern{pos: pos, Left: left, Pattern: pattern, Escape: escape, Negate: negate}, nil
-	}
-	if patNull || escNull {
-		return &NullConst{pos: pos}, nil
-	}
-	if err := similarto.ValidateEscape(escVal); err != nil {
-		return nil, &SyntaxError{
-			Pos: -1, Raw: true, Code: "22025",
-			Message: "invalid escape string",
-			Hint:    "Escape string must be empty or one character.",
-		}
-	}
-	converted := similarto.Convert(patVal, escVal)
+	call := NewFuncCall(pos, ObjectName{pos: pos, Schema: "pg_catalog", Name: "similar_to_escape"}, args, false)
+	call.Variadic = nil
 	op := OpRegexMatch
 	if negate {
 		op = OpRegexNoMatch
 	}
-	return &BinaryOp{
-		pos:  pos,
-		Op:   op,
-		Left: left,
-		Right: &TypedStringLit{
-			pos:   pos,
-			Type:  "text",
-			Value: converted,
-		},
-	}, nil
+	return NewBinaryOp(pos, op, left, call)
 }
 
 func (p *parser) parseInTail(left Expr, pos int, negated bool) (Expr, error) {
@@ -4101,21 +4029,7 @@ func (p *parser) parseBetweenTail(left Expr, pos int, negated bool, symmetric bo
 	if err != nil {
 		return nil, err
 	}
-	rangeExpr := func(lo, hi Expr) Expr {
-		ge := &BinaryOp{pos: pos, Op: OpGe, Left: left, Right: lo}
-		le := &BinaryOp{pos: pos, Op: OpLe, Left: left, Right: hi}
-		return &BinaryOp{pos: pos, Op: OpAnd, Left: ge, Right: le}
-	}
-	var combined Expr
-	if symmetric {
-		combined = &BinaryOp{pos: pos, Op: OpOr, Left: rangeExpr(low, high), Right: rangeExpr(high, low)}
-	} else {
-		combined = rangeExpr(low, high)
-	}
-	if negated {
-		combined = &UnaryOp{pos: pos, Op: OpNot, Operand: combined}
-	}
-	return combined, nil
+	return buildBetween(pos, left, low, high, negated, symmetric), nil
 }
 
 // parseCaseExpr parses both forms of CASE:
@@ -4254,21 +4168,7 @@ func (p *parser) parseSubstringFuncCall(pos int, name string) (Expr, error) {
 		return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: name}, Args: args}, nil
 	}
 
-	// SQL:1999/2003 form: SUBSTRING(str SIMILAR pattern ESCAPE escape).
-	// PG oracle: postgres/src/backend/parser/gram.y substr_list production
-	// `a_expr SIMILAR a_expr ESCAPE a_expr` — unlike the boolean `SIMILAR TO`
-	// operator's optional ESCAPE clause (parseOptionalEscape), the grammar
-	// makes ESCAPE mandatory here; there is no escape-optional alternative
-	// for this production. Desugars (via system_functions.sql's
-	// substring(text,text,text) SQL wrapper, `RETURN substring($1,
-	// similar_to_escape($2, $3))`) to a plain 2-arg substring(str, pattern)
-	// call once pattern/escape are constant-folded through
-	// similarto.ConvertSubstring. M0134-0070; see
-	// docs/design/m0134-0070-substring-similar-escape.md. The older SQL:1999
-	// `SUBSTRING(str FROM pattern FOR escape)` overload spelling of this same
-	// semantics is a separate, out-of-scope mechanism (overload resolution
-	// on FROM/FOR operand types, not a distinct grammar production) — not
-	// handled here.
+	// SUBSTRING(str SIMILAR pattern ESCAPE escape)
 	if t := p.cur(); t.Kind == TokenKeyword && t.Keyword == KwSimilar {
 		p.advance() // SIMILAR
 		pattern, err := p.parseExpr()
@@ -4285,7 +4185,7 @@ func (p *parser) parseSubstringFuncCall(pos int, name string) (Expr, error) {
 		if !p.acceptSymbol(")") {
 			return nil, p.errAtCur("expected ')' to close SUBSTRING")
 		}
-		return p.buildSubstringSimilar(str, pattern, escape, pos)
+		return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: name}, Args: []Expr{str, pattern, escape}, SQLSyntax: true}, nil
 	}
 
 	// SQL-standard form: SUBSTRING(str FROM start [FOR count])
@@ -4303,92 +4203,12 @@ func (p *parser) parseSubstringFuncCall(pos int, name string) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Older SQL:1999 overload: SUBSTRING(str FROM pattern FOR escape). PG
-		// desugars this spelling (`a_expr FROM a_expr FOR a_expr` in gram.y's
-		// substr_list production) to the SAME 3-arg substring(text,text,text)
-		// SQL wrapper as the SIMILAR form (system_functions.sql: `RETURN
-		// substring($1, similar_to_escape($2, $3))`), disambiguating it from
-		// `start FOR count` by function overload resolution on operand types
-		// at plan time. goopg has no plan-time overload machinery, so
-		// constant-fold here: when BOTH FROM and FOR operands are
-		// string-or-NULL literals, route through the same buildSubstringSimilar
-		// fold as the SIMILAR form. M0134-0070; see
-		// docs/design/m0134-0070-substring-similar-escape.md §"Explicitly out
-		// of scope".
-		if _, _, startOK := similarToLiteralValue(start); startOK {
-			if _, _, countOK := similarToLiteralValue(count); countOK {
-				if !p.acceptSymbol(")") {
-					return nil, p.errAtCur("expected ')' to close SUBSTRING")
-				}
-				return p.buildSubstringSimilar(str, start, count, pos)
-			}
-		}
 		args = append(args, count)
 	}
 	if !p.acceptSymbol(")") {
 		return nil, p.errAtCur("expected ')' to close SUBSTRING")
 	}
 	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: name}, Args: args, SQLSyntax: true}, nil
-}
-
-// buildSubstringSimilar constant-folds SUBSTRING(str SIMILAR pattern ESCAPE
-// escape) (SQL:1999/2003 form) into a plain 2-arg substring(str,
-// <converted-pattern>) FuncCall, mirroring buildSimilarTo's literal-check →
-// validate-escape → convert → fold shape but adapted for this form's
-// 3-operand STRICT semantics: str, pattern, AND escape all participate in
-// NULL propagation (PG oracle: system_functions.sql's substring(text,text,
-// text) wrapper is declared STRICT, so any of the three being SQL NULL
-// makes the whole call NULL), not just pattern/escape as in buildSimilarTo's
-// 2-operand boolean-operator case. The converted pattern lands directly on
-// the existing evalSubstr/evalSubstrRegex 2-arg path — no executor changes.
-// M0134-0070.
-func (p *parser) buildSubstringSimilar(str, pattern, escape Expr, pos int) (Expr, error) {
-	_, strNull, strOK := similarToLiteralValue(str)
-	patVal, patNull, patOK := similarToLiteralValue(pattern)
-	escVal, escNull, escOK := similarToLiteralValue(escape)
-	if !strOK || !patOK || !escOK {
-		return nil, p.errAtCur("SUBSTRING(... SIMILAR ... ESCAPE ...) with non-literal operands is not yet supported")
-	}
-	if strNull || patNull || escNull {
-		return &NullConst{pos: pos}, nil
-	}
-	return foldSubstringSimilar(str, patVal, escVal, pos)
-}
-
-// foldSubstringSimilar is the half of buildSubstringSimilar that runs once the
-// three operands are known to be non-NULL literals: validate the escape,
-// convert the SQL:1999 pattern, fold to a 2-arg substring(). It is a free
-// function because the goyacc grammar needs the same behaviour and cannot
-// reach a *parser — and its own copy had quietly dropped BOTH SQLSTATEs
-// (22025 with its HINT, and 2200C) plus the Pos: -1 convention, so the same
-// input produced a 42601 there. Pos is -1 because the fold has no token to
-// point at; that matches buildSimilarTo.
-func foldSubstringSimilar(str Expr, patVal, escVal string, pos int) (Expr, error) {
-	if err := similarto.ValidateEscape(escVal); err != nil {
-		return nil, &SyntaxError{
-			Pos: -1, Raw: true, Code: "22025",
-			Message: "invalid escape string",
-			Hint:    "Escape string must be empty or one character.",
-		}
-	}
-	converted, err := similarto.ConvertSubstring(patVal, escVal)
-	if err != nil {
-		if err == similarto.ErrTooManyQuoteSeparators {
-			return nil, &SyntaxError{
-				Pos: -1, Raw: true, Code: "2200C",
-				Message: err.Error(),
-			}
-		}
-		return nil, err
-	}
-	return &FuncCall{
-		pos:  pos,
-		Name: ObjectName{pos: pos, Name: "substring"},
-		Args: []Expr{
-			str,
-			&TypedStringLit{pos: pos, Type: "text", Value: converted},
-		},
-	}, nil
 }
 
 

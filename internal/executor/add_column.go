@@ -61,7 +61,7 @@ func (o *ddlOp) columnFromDef(table string, temp bool, c parser.ColumnDef) (cata
 	if err := validateColumnCompression(o.ctx.Catalog, col); err != nil {
 		return col, err
 	}
-	if err := validateColumnCollation(c.Collation, c.Type.Name, typ.Name, c.Pos()); err != nil {
+	if err := checkColumnCollation(o.ctx, c.CollationRef(), c.Type, c.CollationPos()); err != nil {
 		return col, err
 	}
 	return col, nil
@@ -84,7 +84,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 		return nil, notForeignTable(tbl.Name)
 	}
 	// The order of these checks is PG's; none has an error position.
-	if tbl.OfTypeOID != 0 {
+	if tbl.OfTypeOID != 0 && !o.ofTypedTable {
 		return nil, &ExecError{Code: "42809", Message: "cannot add column to typed table"}
 	}
 	im, inMemory := o.ctx.Catalog.(*catalog.InMemory)
@@ -142,6 +142,11 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	col, err := o.columnFromDef(tbl.Name, tbl.Temp, def)
 	if err != nil {
 		return nil, err
+	}
+	if types := newTypeContents(o.ctx); types.im != nil {
+		if err := types.refuseMemberOfItself(types.columnType(tbl, col), tbl.RowTypeOID); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateDefaultExpr(col.DefaultExpr, 0, o.ctx); err != nil {
 		return nil, withoutPosition(err)
@@ -241,6 +246,16 @@ func (o *ddlOp) resolveAddedDefault(add *addedColumn) error {
 	return err
 }
 
+// hasValues reports whether PostgreSQL computes the column for the rows that exist, which
+// it does also if there are none.
+func (a *addedColumn) hasValues() bool {
+	if a.sequence.Name != "" || a.col.GeneratedExpr != "" && !a.col.GeneratedVirtual {
+		return true
+	}
+	_, null := a.def.(*optimizer.NullConst)
+	return a.def != nil && !null
+}
+
 func (a *addedColumn) evalDefault(ctx *Context) (Datum, error) {
 	v, err := evalExprSlot(a.def, nil, ctx)
 	if err != nil {
@@ -290,6 +305,13 @@ func defaultHasOneValue(ctx *Context, e parser.Expr) bool {
 	return false
 }
 
+func collationNameOf(c catalog.Column) string {
+	if c.Collation == "" {
+		return "default"
+	}
+	return c.Collation
+}
+
 // addColumnRecursive adds the column to tbl and its children. A child that has
 // a column of the name keeps it.
 func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot bool) error {
@@ -299,13 +321,16 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	if !isRoot {
 		col.Inherited, col.FDWOptions = true, nil
 		if old, exists := ctx.Catalog.LookupColumn(tbl, col.Name); exists {
-			if old.Type.Name != col.Type.Name || old.Type.IsArray != col.Type.IsArray || !slices.Equal(old.Type.Args, col.Type.Args) {
-				if catalog.TypeNameToOID(old.Type.Name) != catalog.TypeNameToOID(col.Type.Name) || old.Type.IsArray != col.Type.IsArray {
-					return &ExecError{Code: "42804", Message: fmt.Sprintf("child table %q has different type for column %q", tbl.Name, col.Name)}
-				}
+			differs := attributeDiffers(ctx.Catalog, tbl, col, tbl, *old)
+			if differs("atttypid") || differs("atttypmod") {
+				return &ExecError{Code: "42804", Message: fmt.Sprintf("child table \"%s\" has different type for column \"%s\"", tbl.Name, col.Name)}
+			}
+			if differs("attcollation") {
+				return &ExecError{Code: "42P21", Message: fmt.Sprintf("child table \"%s\" has different collation for column \"%s\"", tbl.Name, col.Name),
+					Detail: fmt.Sprintf("\"%s\" versus \"%s\"", collationNameOf(col), collationNameOf(*old))}
 			}
 			ctx.AddNotice(fmt.Sprintf("merging definition of column %q for child %q", col.Name, tbl.Name))
-			return o.addColumnToChildren(tbl, add)
+			return o.resyncNotNullCatalogHeap(tbl) // attinhcount
 		}
 	}
 	o.recordAddColumnUndo(tbl)
@@ -320,6 +345,11 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	if isRoot && add.sequence.Name != "" {
 		// Its pg_depend row names the column, which must exist.
 		if err := o.createColumnSequence(add.sequence, tbl, col, col.IdentityOptions); err != nil {
+			return err
+		}
+	}
+	if add.hasValues() {
+		if err := refuseUsedRowType(ctx, tbl); err != nil {
 			return err
 		}
 	}
@@ -389,7 +419,7 @@ func (o *ddlOp) fillAddedColumn(tbl *catalog.Table, add *addedColumn) error {
 		if add.value.IsNull() {
 			return nil
 		}
-		if missing, ok := storableMissingValue(add.col.Type, add.value); ok {
+		if missing, ok := storableMissingValue(ctx, tbl.Columns[at].Type, add.value); ok {
 			tbl.Columns[at].MissingValue = missing
 			return nil
 		}
@@ -506,12 +536,12 @@ func (o *ddlOp) tableHasRows(tbl *catalog.Table) (bool, error) {
 	return false, err
 }
 
-// storableMissingValue returns v as it reads from pg_attribute.attmissingval,
-// if goopg can store it there.
-func storableMissingValue(t catalog.Type, v Datum) (Datum, bool) {
-	blob, err := pgSingletonArrayBytes(0, t, v)
+// storableMissingValue returns v as Column.MissingValue has it after reading it
+// from pg_attribute.attmissingval, if goopg can store it there.
+func storableMissingValue(ctx *Context, t catalog.Type, v Datum) (any, bool) {
+	blob, err := pgSingletonArrayBytes(ctx, 0, t, v)
 	if err != nil {
-		return NullDatum, false
+		return nil, false
 	}
 	return MissingValueFromCatalog(blob[4:], t)
 }

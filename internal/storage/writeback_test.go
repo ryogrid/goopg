@@ -1,6 +1,9 @@
 package storage
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestPoolBackendWritebackTriggersAtThreshold pins the M0122-0003 pg_stat_io
 // follow-up: a backend's own dirty-victim-eviction writes must issue a real
@@ -329,7 +332,27 @@ func TestSyncFileRangeHintOnRealFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := mgr.SyncFileRangeHint(rel); err != nil {
+	if err := mgr.SyncFileRangeHint(rel, 0, 1); err != nil {
 		t.Fatalf("SyncFileRangeHint on a real just-extended file: %v", err)
+	}
+}
+
+// TestCoalesceWriteback: only the written blocks are written back.
+func TestCoalesceWriteback(t *testing.T) {
+	a, b := RelFileNode{DBOid: 5, RelOid: 1}, RelFileNode{DBOid: 5, RelOid: 2}
+	got := coalesceWriteback([]BufferTag{{b, 1}, {a, 7}, {a, 3}, {a, 4}, {a, 3}, {a, 9}, {b, 0}, {a, 5}})
+	want := []writebackRange{{BufferTag{a, 3}, 3}, {BufferTag{a, 7}, 1}, {BufferTag{a, 9}, 1}, {BufferTag{b, 0}, 2}}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	var wb writebackContext
+	if wb.add(BufferTag{a, 1}, 2) != nil || len(wb.add(BufferTag{a, 2}, 2)) != 2 || len(wb.pending) != 0 {
+		t.Error("the blocks are not returned at the threshold")
+	}
+	// A dropped file must not come back.
+	mgr := NewManager(ManagerConfig{DataDir: t.TempDir()})
+	defer mgr.Close()
+	if err := mgr.SyncFileRangeHint(a, 0, 1); err == nil || mgr.Exists(a) {
+		t.Errorf("a file that is not open: %v, exists %v", err, mgr.Exists(a))
 	}
 }

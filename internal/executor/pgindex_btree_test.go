@@ -35,7 +35,7 @@ func TestPGIndexKeyDescGateOffYieldsNil(t *testing.T) {
 	idx := &catalog.Index{OID: 100, Name: "i", Table: tbl, Method: "btree", Columns: []string{"a"}}
 	// Sanity: this index IS describable, so a nil result here can only come
 	// from the gate — otherwise the test would pass for the wrong reason.
-	if _, err := buildPGIndexKeyDesc(idx); err != nil {
+	if _, err := buildPGIndexKeyDesc(nil, idx); err != nil {
 		t.Fatalf("fixture index is not describable: %v", err)
 	}
 	ctx := &Context{}

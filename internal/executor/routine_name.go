@@ -118,7 +118,7 @@ func parseFuncError(err error) error {
 
 // missingRoutineNotice is does_not_exist_skipping for a function.
 func (o *ddlOp) missingRoutineNotice(kind string, name parser.ObjectName, args []parser.FunctionArg) {
-	if o.dropSchemaQualifiedNotice(name) {
+	if skip, _ := o.missingSchema(name, true); skip {
 		return
 	}
 	c := functionCatalog(o.ctx)
@@ -254,7 +254,7 @@ func (o *ddlOp) alterAggregate(s *parser.AlterFunctionStmt, a *catalog.UserAggre
 		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is an aggregate function", s.Name.String())}
 	}
 	catalog.Track(im, a)
-	*a = changed
+	im.Assign(func() { *a = changed })
 	updateAggregateProcRow(o.ctx, a)
 	return nil
 }

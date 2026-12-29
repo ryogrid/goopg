@@ -772,7 +772,7 @@ func (s *searchCtx) relHasJoinClause(relids RelSet) bool {
 // expression; a path can deliver it when an expression index computes it
 // (build_index_pathkeys matches the index tlist expression,
 // M0148-0001c3a8). The shapes admitted are the ones an index expression can
-// take: function calls, operators, casts and COLLATE over columns and
+// take: function calls, operators, CASE, tests, casts and COLLATE over columns and
 // literals. Aggregates, window calls, sublinks and anything else decline, as
 // do volatile functions (an expression index cannot hold one, and a volatile
 // sort key is never equal to a stored value).
@@ -815,6 +815,28 @@ func presearchSortExprShape(e parser.Expr, hasCol *bool) bool {
 		return presearchSortExprShape(x.Operand, hasCol)
 	case *parser.CollateExpr:
 		return presearchSortExprShape(x.Operand, hasCol)
+	case *parser.NullConst, nil:
+		return true
+	case *parser.IsNullExpr:
+		return presearchSortExprShape(x.Operand, hasCol)
+	case *parser.IsBoolExpr:
+		return presearchSortExprShape(x.Operand, hasCol)
+	case *parser.IsDistinctFromExpr:
+		return presearchSortExprShape(x.Left, hasCol) && presearchSortExprShape(x.Right, hasCol)
+	case *parser.ExtractExpr:
+		return presearchSortExprShape(x.Source, hasCol)
+	case *parser.InExpr:
+		if x.Subquery != nil || !presearchSortExprShape(x.Operand, hasCol) {
+			return false
+		}
+		return !slices.ContainsFunc(x.List, func(v parser.Expr) bool { return !presearchSortExprShape(v, hasCol) })
+	case *parser.CaseExpr:
+		for _, w := range x.Whens {
+			if !presearchSortExprShape(w.When, hasCol) || !presearchSortExprShape(w.Then, hasCol) {
+				return false
+			}
+		}
+		return presearchSortExprShape(x.Operand, hasCol) && presearchSortExprShape(x.Else, hasCol)
 	case *parser.FuncCall:
 		if x.Star || x.Distinct || x.Over != nil || x.Filter != nil || len(x.OrderBy) > 0 ||
 			len(x.WithinGroup) > 0 || exprHasAggregate(x) {

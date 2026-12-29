@@ -55,7 +55,7 @@ func (o *vacuumOp) Open(ctx *Context) error {
 	// vacuum(): the VACUUM command (not ANALYZE alone) calls
 	// PreventInTransactionBlock. M0095-0004i5a.
 	if _, ok := o.plan.Stmt.(*parser.VacuumStmt); ok {
-		if err := preventInTransactionBlock(ctx, "VACUUM"); err != nil {
+		if err := runsOwnTransactions(ctx, "VACUUM"); err != nil {
 			return err
 		}
 	}
@@ -72,6 +72,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	defer catalogGeneration.Add(1)
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.TxnMgr == nil {
 		return nil, EOF
 	}
@@ -146,6 +147,18 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		if vt.heapRel != nil {
 			rel = *vt.heapRel
 		}
+		if vt.toastOf != nil {
+			_, ok, err := o.vacuumToast(vs, vt, vs.SkipLocked, o.freezeAges(vs))
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
+			} else if vs.Analyze {
+				o.ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot analyze non-tables or special system tables", tbl.Name), "", "", "")
+			}
+			continue
+		}
 		if vs.SkipLocked {
 			if !o.ctx.tryAcquireMaintenanceLock(rel, lmMode) {
 				// Only a relation the user named explicitly produces a WARNING;
@@ -157,7 +170,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmMode); err != nil {
+		} else if err := o.ctx.lockForMaintenance(rel, lmMode); err != nil {
 			// Without SKIP_LOCKED the per-relation lock is acquired blocking
 			// (vacuum.c vacuum_open_relation → LockRelationOid), so VACUUM waits
 			// behind a conflicting holder such as LOCK ... IN SHARE MODE.
@@ -208,9 +221,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			continue
 		}
 		// One VACUUM per relation from the first heap pass through the second
-		// (PG holds ShareUpdateExclusiveLock for the whole run; goopg's lock
-		// above is only waited for). SKIP_LOCKED skips a relation another
-		// VACUUM or autovacuum is processing.
+		// SKIP_LOCKED skips a relation another VACUUM or autovacuum is processing.
+		// The gate is for system catalogs, which nobody locks.
 		var releaseVacuum func()
 		if vt.heapRel != nil {
 			releaseVacuum = vacuum.LockRelationForVacuum(rel)
@@ -232,10 +244,21 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 		if err := func() error {
 			defer releaseVacuum()
+			if vs.NoProcessMain {
+				return nil
+			}
 			_, err := o.vacuumRelation(vs, vt, rel, o.freezeAges(vs))
 			return err
 		}(); err != nil {
 			return nil, err
+		}
+		if toast, ok := toastTarget(o.ctx, tbl); ok && !vs.NoProcessToast && !vt.idsOnly {
+			if err := o.ctx.commitBetweenRelations(); err != nil {
+				return nil, err
+			}
+			if _, _, err := o.vacuumToast(vs, toast, false, o.freezeAges(vs)); err != nil {
+				return nil, err
+			}
 		}
 
 		// VACUUM (ANALYZE): vacuum() runs analyze_rel on each target right
@@ -299,6 +322,9 @@ type vacuumTarget struct {
 	// statistics stay.
 	idsOnly bool
 	ids     FrozenIDs
+	// toastOf is the table whose TOAST relation tbl is, and main its file.
+	toastOf *catalog.Table
+	main    storage.RelFileNode
 }
 
 func (c *Context) commitBetweenRelations() error {
@@ -362,6 +388,15 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
 			tbl, ok := cat.LookupTable(name)
+			if toast, is := catalog.LookupToastTable(cat, name); !ok && is && im != nil && vacuumPermitted(o.ctx, toast) {
+				if parent, ok := im.ToastParentTable(toast.OID, nsOid); ok {
+					if t, ok := toastTarget(o.ctx, parent); ok {
+						t.explicit = true
+						out = append(out, t)
+					}
+				}
+				continue
+			}
 			if !ok {
 				return nil, &ExecError{Code: "42P01", Pos: vs.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 			}

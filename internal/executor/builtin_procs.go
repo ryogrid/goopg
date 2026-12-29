@@ -36,10 +36,10 @@ var builtinProcs = map[uint32]builtinProc{
 	2161: {fn: comparePattern(func(c int) bool { return c <= 0 })},
 	2163: {fn: comparePattern(func(c int) bool { return c >= 0 })},
 	2164: {fn: comparePattern(func(c int) bool { return c > 0 })},
-	2174: {fn: comparePattern(func(c int) bool { return c < 0 })}, // bpchar_pattern_lt
-	2175: {fn: comparePattern(func(c int) bool { return c <= 0 })},
-	2177: {fn: comparePattern(func(c int) bool { return c >= 0 })},
-	2178: {fn: comparePattern(func(c int) bool { return c > 0 })},
+	2174: {fn: withoutPadding(comparePattern(func(c int) bool { return c < 0 }))}, // bpchar_pattern_lt
+	2175: {fn: withoutPadding(comparePattern(func(c int) bool { return c <= 0 }))},
+	2177: {fn: withoutPadding(comparePattern(func(c int) bool { return c >= 0 }))},
+	2178: {fn: withoutPadding(comparePattern(func(c int) bool { return c > 0 }))},
 	3696: {fn: func(args []Datum) (Datum, error) { // starts_with
 		return NewBoolDatum(strings.HasPrefix(args[0].StringValue(), args[1].StringValue())), nil
 	}},
@@ -64,7 +64,9 @@ var builtinProcs = map[uint32]builtinProc{
 
 func init() {
 	registerPointMath()
-	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs, rangeProcs} {
+	registerGeoSearch()
+	registerFunctionProcs()
+	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs, rangeProcs, floatStateProcs, functionProcs, enumProcs} {
 		for oid, p := range m {
 			builtinProcs[oid] = p
 		}
@@ -101,6 +103,17 @@ func callBuiltinProc(p builtinProc, x *optimizer.FuncCall, slot SlotView, ctx *C
 func comparePattern(f func(c int) bool) func([]Datum) (Datum, error) {
 	return func(args []Datum) (Datum, error) {
 		return NewBoolDatum(f(strings.Compare(args[0].StringValue(), args[1].StringValue()))), nil
+	}
+}
+
+// withoutPadding is fn for the arguments without the blanks at their ends.
+func withoutPadding(fn func([]Datum) (Datum, error)) func([]Datum) (Datum, error) {
+	return func(args []Datum) (Datum, error) {
+		trimmed := make([]Datum, len(args))
+		for i, a := range args {
+			trimmed[i] = NewStringDatum(strings.TrimRight(a.StringValue(), " "))
+		}
+		return fn(trimmed)
 	}
 }
 
@@ -446,6 +459,26 @@ func (m *geoMath) hypot(x, y float64) float64 {
 var jsonbProcs = map[uint32]builtinProc{
 	3210: {fn: jsonTypeof}, // jsonb_typeof
 	3968: {fn: jsonTypeof},
+	3207: {fn: jsonArrayLength}, // jsonb_array_length
+	3956: {fn: jsonArrayLength},
+	3262: {fn: func(args []Datum) (Datum, error) { // jsonb_strip_nulls
+		v, err := parseJSONBText(args[0].StringValue())
+		if err != nil {
+			return NullDatum, err
+		}
+		var b strings.Builder
+		err = appendJSONBCanonical(&b, stripJSONNulls(v, len(args) > 1 && args[1].BoolValue()))
+		return NewStringDatum(b.String()), err
+	}},
+	3261: {fn: func(args []Datum) (Datum, error) { // json_strip_nulls
+		v, err := parseJSONBText(args[0].StringValue())
+		if err != nil {
+			return NullDatum, err
+		}
+		var b strings.Builder
+		err = appendJSONCompact(&b, stripJSONNulls(v, len(args) > 1 && args[1].BoolValue()))
+		return NewStringDatum(b.String()), err
+	}},
 	4047: {fn: func(args []Datum) (Datum, error) { // jsonb_exists
 		has, err := jsonbKeys(args[0])
 		return NewBoolDatum(err == nil && has(args[1].StringValue())), err
@@ -477,6 +510,75 @@ var jsonbProcs = map[uint32]builtinProc{
 func jsonTypeof(args []Datum) (Datum, error) {
 	v, err := parseJSONBText(args[0].StringValue())
 	return NewStringDatum([...]string{"null", "boolean", "number", "string", "array", "object"}[v.kind]), err
+}
+
+func jsonArrayLength(args []Datum) (Datum, error) {
+	v, err := parseJSONBText(args[0].StringValue())
+	switch {
+	case err != nil:
+		return NullDatum, err
+	case v.kind == jsonbArray:
+		return NewIntDatum(int64(len(v.arr))), nil
+	case v.kind == jsonbObject:
+		return NullDatum, &ExecError{Code: "22023", Message: "cannot get array length of a non-array"}
+	}
+	return NullDatum, &ExecError{Code: "22023", Message: "cannot get array length of a scalar"}
+}
+
+// stripJSONNulls leaves out the fields that are null, and with inArrays the elements.
+func stripJSONNulls(v jsonbValue, inArrays bool) jsonbValue {
+	var arr []jsonbValue
+	for _, e := range v.arr {
+		if !inArrays || e.kind != jsonbNull {
+			arr = append(arr, stripJSONNulls(e, inArrays))
+		}
+	}
+	var obj []jsonbMember
+	for _, m := range v.obj {
+		if m.val.kind != jsonbNull {
+			obj = append(obj, jsonbMember{key: m.key, val: stripJSONNulls(m.val, inArrays)})
+		}
+	}
+	v.arr, v.obj = arr, obj
+	return v
+}
+
+// appendJSONCompact writes v as json_strip_nulls does: no blanks, the numbers and the
+// order of the fields as they were.
+func appendJSONCompact(b *strings.Builder, v jsonbValue) error {
+	switch v.kind {
+	case jsonbNumber:
+		b.WriteString(v.num)
+	case jsonbArray:
+		b.WriteByte('[')
+		for i, e := range v.arr {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if err := appendJSONCompact(b, e); err != nil {
+				return err
+			}
+		}
+		b.WriteByte(']')
+	case jsonbObject:
+		b.WriteByte('{')
+		for i, m := range v.obj {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if err := appendJSONBCanonical(b, jsonbValue{kind: jsonbString, str: m.key}); err != nil {
+				return err
+			}
+			b.WriteByte(':')
+			if err := appendJSONCompact(b, m.val); err != nil {
+				return err
+			}
+		}
+		b.WriteByte('}')
+	default:
+		return appendJSONBCanonical(b, v)
+	}
+	return nil
 }
 
 func jsonbKeys(d Datum) (func(string) bool, error) {

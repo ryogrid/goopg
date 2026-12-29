@@ -1,0 +1,457 @@
+-- Index-only scans of an index with an expression key: the conditions on the expression
+-- are index conditions, and the columns that the statement reads come from the other keys.
+set max_parallel_workers_per_gather = 0;
+SET
+create table t (id int, k int, s text, n numeric(8,2), ts timestamptz);
+CREATE TABLE
+insert into t select i, i % 500, case when i % 7 > 0 then 'Name' || i end, i / 4.0, '2024-01-01 00:00Z'::timestamptz + i * interval '1 hour'
+  from generate_series(-5000, 15000) i;
+INSERT 0 20001
+create index t_abs on t (abs(id), id);
+CREATE INDEX
+create index t_low on t (lower(s), s);
+CREATE INDEX
+create index t_num on t (round(n), n desc, id);
+CREATE INDEX
+create index t_part on t ((k + 1), k) where id > 0;
+CREATE INDEX
+create table u (v int, w text);
+CREATE TABLE
+insert into u select i * 90, 'name' || i * 11 from generate_series(1, 20) i;
+INSERT 0 20
+vacuum analyze t; vacuum analyze u;
+VACUUM
+VACUUM
+explain (costs off) select id from t where abs(id) = 60;
+            QUERY PLAN            
+----------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: ((abs(id)) = 60)
+(2 rows)
+
+select id from t where abs(id) = 60;
+ id  
+-----
+ -60
+  60
+(2 rows)
+
+explain (costs off) select id from t where abs(id) = 60 and id > 0;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: (((abs(id)) = 60) AND (id > 0))
+(2 rows)
+
+select id from t where abs(id) = 60 and id > 0;
+ id 
+----
+ 60
+(1 row)
+
+explain (costs off) select count(*) from t where abs(id) = 60;
+               QUERY PLAN               
+----------------------------------------
+ Aggregate
+   ->  Index Only Scan using t_abs on t
+         Index Cond: ((abs(id)) = 60)
+(3 rows)
+
+explain (costs off) select id from t where abs(id) in (7, 9, 5000) and id < 0;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: (((abs(id)) = ANY ('{7,9,5000}'::integer[])) AND (id < 0))
+(2 rows)
+
+select id from t where abs(id) in (7, 9, 5000) and id < 0;
+  id   
+-------
+    -7
+    -9
+ -5000
+(3 rows)
+
+explain (costs off) select id from t where abs(id) between 3 and 5 order by abs(id), id;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: (((abs(id)) >= 3) AND ((abs(id)) <= 5))
+(2 rows)
+
+select id from t where abs(id) between 3 and 5 order by abs(id), id;
+ id 
+----
+ -3
+  3
+ -4
+  4
+ -5
+  5
+(6 rows)
+
+explain (costs off) select id from t where abs(id) < 5 order by abs(id) desc, id desc;
+                QUERY PLAN                 
+-------------------------------------------
+ Index Only Scan Backward using t_abs on t
+   Index Cond: ((abs(id)) < 5)
+(2 rows)
+
+select id from t where abs(id) < 5 order by abs(id) desc, id desc;
+ id 
+----
+  4
+ -4
+  3
+ -3
+  2
+ -2
+  1
+ -1
+  0
+(9 rows)
+
+explain (costs off) select id from t where abs(id) = 60 and id % 2 = 0;
+            QUERY PLAN            
+----------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: ((abs(id)) = 60)
+   Filter: ((id % 2) = 0)
+(3 rows)
+
+select id from t where abs(id) = 60 and id % 2 = 0;
+ id  
+-----
+ -60
+  60
+(2 rows)
+
+explain (costs off) select id, k from t where abs(id) = 60;
+          QUERY PLAN          
+------------------------------
+ Index Scan using t_abs on t
+   Index Cond: (abs(id) = 60)
+(2 rows)
+
+explain (costs off) select abs(id) from t where abs(id) = 60;
+            QUERY PLAN            
+----------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: ((abs(id)) = 60)
+(2 rows)
+
+select abs(id) from t where abs(id) = 60;
+ abs 
+-----
+  60
+  60
+(2 rows)
+
+explain (costs off) select s from t where lower(s) = 'name11';
+                 QUERY PLAN                  
+---------------------------------------------
+ Index Only Scan using t_low on t
+   Index Cond: ((lower(s)) = 'name11'::text)
+(2 rows)
+
+select s from t where lower(s) = 'name11';
+   s    
+--------
+ Name11
+(1 row)
+
+explain (costs off) select count(s) from t where lower(s) is null;
+                QUERY PLAN                
+------------------------------------------
+ Aggregate
+   ->  Index Only Scan using t_low on t
+         Index Cond: ((lower(s)) IS NULL)
+(3 rows)
+
+select count(*), count(s) from t where lower(s) is null;
+ count | count 
+-------+-------
+  7143 |     0
+(1 row)
+
+explain (costs off) select n, id from t where round(n) = 25 order by n desc;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Index Only Scan using t_num on t
+   Index Cond: ((round(n, 0)) = '25'::numeric)
+(2 rows)
+
+select n, id from t where round(n) = 25 order by n desc;
+   n   | id  
+-------+-----
+ 25.25 | 101
+ 25.00 | 100
+ 24.75 |  99
+ 24.50 |  98
+(4 rows)
+
+explain (costs off) select k from t where k + 1 = 77 and id > 0;
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using t_part on t
+   Index Cond: (((k + 1)) = 77)
+(2 rows)
+
+select count(k), sum(k) from t where k + 1 = 77 and id > 0;
+ count | sum  
+-------+------
+    30 | 2280
+(1 row)
+
+explain (costs off) select k from t where k + 1 = 77;
+        QUERY PLAN        
+--------------------------
+ Seq Scan on t
+   Filter: ((k + 1) = 77)
+(2 rows)
+
+explain (costs off) select id from t order by abs(id), id limit 3;
+               QUERY PLAN               
+----------------------------------------
+ Limit
+   ->  Index Only Scan using t_abs on t
+(2 rows)
+
+select id from t order by abs(id), id limit 3;
+ id 
+----
+  0
+ -1
+  1
+(3 rows)
+
+explain (costs off) select id from t order by abs(id) limit 3;
+               QUERY PLAN               
+----------------------------------------
+ Limit
+   ->  Index Only Scan using t_abs on t
+(2 rows)
+
+explain (costs off) select t.id, u.v from t join u on abs(t.id) = u.v;
+               QUERY PLAN               
+----------------------------------------
+ Nested Loop
+   ->  Seq Scan on u
+   ->  Index Only Scan using t_abs on t
+         Index Cond: ((abs(id)) = u.v)
+(4 rows)
+
+select count(*), sum(t.id) from t join u on abs(t.id) = u.v;
+ count | sum 
+-------+-----
+    40 |   0
+(1 row)
+
+explain (costs off) select u.v from u where exists (select 1 from t where lower(t.s) = u.w);
+               QUERY PLAN               
+----------------------------------------
+ Nested Loop Semi Join
+   ->  Seq Scan on u
+   ->  Index Only Scan using t_low on t
+         Index Cond: ((lower(s)) = u.w)
+(4 rows)
+
+select count(*) from u where exists (select 1 from t where lower(t.s) = u.w);
+ count 
+-------
+    18
+(1 row)
+
+-- A changed page is read from the table.
+update t set id = -id where id = 60;
+UPDATE 1
+select id from t where abs(id) = 60;
+ id  
+-----
+ -60
+ -60
+(2 rows)
+
+begin; delete from t where abs(id) = 61; select id from t where abs(id) = 61; rollback;
+BEGIN
+DELETE 2
+ id 
+----
+(0 rows)
+
+ROLLBACK
+select id from t where abs(id) = 61 order by id;
+ id  
+-----
+ -61
+  61
+(2 rows)
+
+prepare p(int) as select id from t where abs(id) = $1;
+PREPARE
+explain (costs off) execute p(62);
+            QUERY PLAN            
+----------------------------------
+ Index Only Scan using t_abs on t
+   Index Cond: ((abs(id)) = 62)
+(2 rows)
+
+execute p(62);
+ id  
+-----
+ -62
+  62
+(2 rows)
+
+-- Keys of other types, an index of an expression only, partitions.
+create table m (id int, k int, v varchar(10), j jsonb, a int[]);
+CREATE TABLE
+insert into m select i, i % 50, 'v' || i % 30, jsonb_build_object('n', i % 40), array[i % 20, i] from generate_series(1, 4000) i;
+INSERT 0 4000
+insert into m values (null, null, null, null, null);
+INSERT 0 1
+create index m_cast on m ((k::varchar), id);
+CREATE INDEX
+create index m_json on m ((j ->> 'n'), id);
+CREATE INDEX
+create index m_only on m ((k * 2));
+CREATE INDEX
+vacuum analyze m;
+VACUUM
+explain (costs off) select id from m where k::varchar = '7' and id < 100;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Bitmap Heap Scan on m
+   Recheck Cond: ((((k)::character varying)::text = '7'::text) AND (id < 100))
+   ->  Bitmap Index Scan on m_cast
+         Index Cond: ((((k)::character varying)::text = '7'::text) AND (id < 100))
+(4 rows)
+
+select id from m where k::varchar = '7' and id < 100;
+ id 
+----
+  7
+ 57
+(2 rows)
+
+explain (costs off) select id from m where j ->> 'n' = '7' and id < 100;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Bitmap Heap Scan on m
+   Recheck Cond: (((j ->> 'n'::text) = '7'::text) AND (id < 100))
+   ->  Bitmap Index Scan on m_json
+         Index Cond: (((j ->> 'n'::text) = '7'::text) AND (id < 100))
+(4 rows)
+
+select id from m where j ->> 'n' = '7' and id < 100;
+ id 
+----
+  7
+ 47
+ 87
+(3 rows)
+
+set enable_seqscan = off;
+SET
+explain (costs off) select count(*) from m;
+               QUERY PLAN                
+-----------------------------------------
+ Aggregate
+   ->  Index Only Scan using m_only on m
+(2 rows)
+
+select count(*) from m;
+ count 
+-------
+  4001
+(1 row)
+
+explain (costs off) select k from m where k * 2 = 14;
+             QUERY PLAN             
+------------------------------------
+ Bitmap Heap Scan on m
+   Recheck Cond: ((k * 2) = 14)
+   ->  Bitmap Index Scan on m_only
+         Index Cond: ((k * 2) = 14)
+(4 rows)
+
+explain (costs off) select max(k * 2) from m;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Scan Backward using m_only on m
+                 Index Cond: ((k * 2) IS NOT NULL)
+(5 rows)
+
+explain (costs off, verbose) select id from m where k::varchar = '7' and id < 100;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Bitmap Heap Scan on public.m
+   Output: id
+   Recheck Cond: ((((m.k)::character varying)::text = '7'::text) AND (m.id < 100))
+   ->  Bitmap Index Scan on m_cast
+         Index Cond: ((((m.k)::character varying)::text = '7'::text) AND (m.id < 100))
+(5 rows)
+
+reset enable_seqscan;
+RESET
+create table pt (id int, k int) partition by range (k);
+CREATE TABLE
+create table pt1 partition of pt for values from (0) to (500);
+CREATE TABLE
+create table pt2 partition of pt for values from (500) to (1000);
+CREATE TABLE
+create index pt_abs on pt (abs(id), id);
+CREATE INDEX
+insert into pt select i, i % 1000 from generate_series(-10000, 10000) i;
+ERROR:  no partition of relation "pt" found for row
+DETAIL:  Partition key of the failing row contains (k) = (-999).
+vacuum analyze pt;
+VACUUM
+explain (costs off) select id from pt where abs(id) = 77;
+           QUERY PLAN           
+--------------------------------
+ Append
+   ->  Seq Scan on pt1 pt_1
+         Filter: (abs(id) = 77)
+   ->  Seq Scan on pt2 pt_2
+         Filter: (abs(id) = 77)
+(5 rows)
+
+select id from pt where abs(id) = 77 order by id;
+ id 
+----
+(0 rows)
+
+explain (costs off) select id from pt where abs(id) < 3 order by abs(id), id;
+             QUERY PLAN              
+-------------------------------------
+ Sort
+   Sort Key: (abs(pt.id)), pt.id
+   ->  Append
+         ->  Seq Scan on pt1 pt_1
+               Filter: (abs(id) < 3)
+         ->  Seq Scan on pt2 pt_2
+               Filter: (abs(id) < 3)
+(7 rows)
+
+select id from pt where abs(id) < 3 order by abs(id), id;
+ id 
+----
+(0 rows)
+
+explain (costs off) select pt.id from u join pt on abs(pt.id) = u.v where u.v = 90;
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop
+   ->  Seq Scan on u
+         Filter: (v = 90)
+   ->  Append
+         ->  Seq Scan on pt1 pt_1
+               Filter: (abs(id) = 90)
+         ->  Seq Scan on pt2 pt_2
+               Filter: (abs(id) = 90)
+(8 rows)
+

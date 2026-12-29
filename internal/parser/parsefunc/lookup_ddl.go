@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // ddlType is the type of a parameter in a statement or in the catalog. The
@@ -230,6 +231,9 @@ func (c *Catalog) LookupFuncWithArgs(kind string, name parser.ObjectName, args [
 
 // statementType is LookupTypeNameOid.
 func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
+	if i := strings.LastIndexByte(t.Name, '.'); i > 0 && t.Schema == "" && sqlkeywords.IsBuiltinTypeName(t.Name[i+1:]) {
+		t.Schema, t.Name = t.Name[:i], t.Name[i+1:]
+	}
 	typ := catalog.Type{Name: t.Name, IsArray: t.IsArray}
 	if t.Schema == "" && t.Name == "char" && len(t.Args) > 0 {
 		typ.Name = "bpchar" // not "char"
@@ -289,6 +293,9 @@ func (c *Catalog) CheckTypeName(t parser.ColumnType) error {
 	_, err := c.statementType(t)
 	return err
 }
+
+// NamedType is LookupTypeNameOid.
+func (c *Catalog) NamedType(t parser.ColumnType) (uint32, error) { return c.statementType(t) }
 
 // TypeNameError is the error of a name that means no type, nil for the name of a type.
 // The brackets of an array are part of the name.
@@ -368,6 +375,9 @@ func FunctionArgs(types []string) []parser.FunctionArg {
 	args := make([]parser.FunctionArg, len(types))
 	for i, t := range types {
 		args[i].Type.Name = t
+		if dot := strings.LastIndexByte(t, '.'); dot > 0 {
+			args[i].Type.Schema, args[i].Type.Name = t[:dot], t[dot+1:]
+		}
 	}
 	return args
 }

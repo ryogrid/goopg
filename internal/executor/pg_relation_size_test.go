@@ -38,8 +38,9 @@ func TestPgRelationSizeReflectsActualStorage(t *testing.T) {
 	}
 
 	tableSize := scalarInt(t, ctx, "SELECT pg_table_size('rs_t'::regclass)")
-	if tableSize != relSize {
-		t.Fatalf("pg_table_size: want %d (no TOAST relation), got %d", relSize, tableSize)
+	toastSize := scalarInt(t, ctx, "SELECT pg_total_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'rs_t'")
+	if toastSize <= 0 || tableSize != relSize+toastSize {
+		t.Fatalf("pg_table_size: want %d and the %d of the index of the TOAST relation, got %d", relSize, toastSize, tableSize)
 	}
 
 	totalSize := scalarInt(t, ctx, "SELECT pg_total_relation_size('rs_t'::regclass)")

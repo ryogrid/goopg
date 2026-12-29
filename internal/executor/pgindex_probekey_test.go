@@ -85,7 +85,7 @@ func TestIndexProbeKeyTupleIsAnIndexTuple(t *testing.T) {
 	// The image, and the SEARCH-key TID: zero, i.e. minus infinity in the
 	// heapkeyspace tiebreaker, so an equality probe lands before every real
 	// entry sharing its key attributes.
-	want, _, err := pgIndexTupleKey(desc, []*catalog.Column{&idx.Table.Columns[0], &idx.Table.Columns[1]},
+	want, _, err := pgIndexTupleKey(&Context{}, desc, []*catalog.Column{&idx.Table.Columns[0], &idx.Table.Columns[1]},
 		[]Datum{a, b}, storage.ItemPointer{})
 	if err != nil {
 		t.Fatalf("pgIndexTupleKey: %v", err)

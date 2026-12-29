@@ -72,6 +72,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	defer catalogGeneration.Add(1)
 	if o.ctx == nil || o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		return nil, &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "ANALYZE requires Pool/Catalog/TxnMgr in Context"}
 	}
@@ -124,7 +125,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 				}
 				continue
 			}
-		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
+		} else if err := o.ctx.lockForMaintenance(rel, lmgr.ShareUpdateExclusiveLock); err != nil {
 			return nil, err
 		}
 		// After taking the lock the relation may have been dropped by a
@@ -160,7 +161,15 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table, cols []string) error {
 			return errLockNotAvailable
 		}
 		defer release()
+		if err := ctx.lockIndexesOf(tbl, lmgr.AccessShareLock); err != nil {
+			return err
+		}
 	}
+	restore, err := restrictSearchPath(ctx)
+	if err != nil {
+		return err
+	}
+	defer restore()
 	start := time.Now()
 	selected := columnsToAnalyze(tbl, cols)
 	var indexes []*catalog.Index // with expressions, unless there is a column list
@@ -402,9 +411,10 @@ func persistStatsToPGStatistic(ctx *Context, tbl *catalog.Table, stats *catalog.
 // An oversized row is truncated to fit, as there (B-02).
 func writeColumnStatRow(ctx *Context, statRel storage.RelFileNode, cols []catalog.Column, tbl *catalog.Table, col catalog.Column, cs catalog.ColumnStats, inh bool) error {
 	attNum := int16(col.Ordinal + 1)
-	row := buildUserPGStatisticRowTyped(tbl.OID, attNum, col.Type, cs)
+	enc := statEncoderOf(ctx, &col, tbl.DBOid)
+	row := buildUserPGStatisticRowTyped(tbl.OID, attNum, col.Type, enc, cs)
 	if n, serr := pgStatisticRowTupleLen(cols, row); serr == nil && n > storage.MaxHeapTupleSize {
-		row, _ = truncateColumnStatsToFitTyped(tbl.OID, attNum, col.Type, cols, cs)
+		row, _ = truncateColumnStatsToFitTyped(tbl.OID, attNum, col.Type, enc, cols, cs)
 	}
 	row[2] = NewBoolDatum(inh) // stainherit
 	if _, err := writeHeapRowCanonical(ctx, statRel, cols, row); err != nil {
@@ -522,8 +532,8 @@ func pgStatisticRowTupleLen(cols []catalog.Column, row Row) (int, error) {
 // pgStatisticRowIfFits builds the row for cs and reports whether its tuple
 // fits on a heap page. Encode failures report not-fits; the caller then falls
 // through to the scalar-only last resort.
-func pgStatisticRowIfFits(tableOID uint32, attNum int16, colType catalog.Type, cols []catalog.Column, cs catalog.ColumnStats) (Row, bool) {
-	row := buildUserPGStatisticRowTyped(tableOID, attNum, colType, cs)
+func pgStatisticRowIfFits(tableOID uint32, attNum int16, colType catalog.Type, enc statEncoder, cols []catalog.Column, cs catalog.ColumnStats) (Row, bool) {
+	row := buildUserPGStatisticRowTyped(tableOID, attNum, colType, enc, cs)
 	n, err := pgStatisticRowTupleLen(cols, row)
 	if err != nil {
 		return row, false
@@ -538,13 +548,13 @@ func pgStatisticRowIfFits(tableOID uint32, attNum int16, colType catalog.Type, c
 // outright. The scalar-only last resort (a few hundred bytes) always fits. A
 // cs that already fits is returned unchanged with its byte-identical row.
 func truncateColumnStatsToFit(tableOID uint32, attNum int16, cols []catalog.Column, cs catalog.ColumnStats) (Row, catalog.ColumnStats) {
-	return truncateColumnStatsToFitTyped(tableOID, attNum, catalog.Type{}, cols, cs)
+	return truncateColumnStatsToFitTyped(tableOID, attNum, catalog.Type{}, nil, cols, cs)
 }
 
 // truncateColumnStatsToFitTyped is truncateColumnStatsToFit for a column of
 // type colType (typed stavalues, M0149-0001j).
-func truncateColumnStatsToFitTyped(tableOID uint32, attNum int16, colType catalog.Type, cols []catalog.Column, cs catalog.ColumnStats) (Row, catalog.ColumnStats) {
-	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, cols, cs); ok {
+func truncateColumnStatsToFitTyped(tableOID uint32, attNum int16, colType catalog.Type, enc statEncoder, cols []catalog.Column, cs catalog.ColumnStats) (Row, catalog.ColumnStats) {
+	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, cs); ok {
 		return row, cs
 	}
 	trunc := cs
@@ -556,24 +566,24 @@ func truncateColumnStatsToFitTyped(tableOID uint32, attNum int16, colType catalo
 	for i, e := range cs.MCV {
 		trunc.MCV[i] = catalog.MCVEntry{Value: truncateUTF8Prefix(e.Value, pgStatisticMaxBoundBytes), Frequency: e.Frequency}
 	}
-	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, cols, trunc); ok {
+	if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, trunc); ok {
 		return row, trunc
 	}
 	for len(trunc.Histogram) > 2 {
 		trunc.Histogram = thinStatisticBounds(trunc.Histogram, (len(trunc.Histogram)+1)/2)
-		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, cols, trunc); ok {
+		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, trunc); ok {
 			return row, trunc
 		}
 	}
 	for len(trunc.MCV) > 0 {
 		trunc.MCV = trunc.MCV[:len(trunc.MCV)/2]
-		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, cols, trunc); ok {
+		if row, ok := pgStatisticRowIfFits(tableOID, attNum, colType, enc, cols, trunc); ok {
 			return row, trunc
 		}
 	}
 	trunc.Histogram = nil
 	trunc.MCV = nil
-	return buildUserPGStatisticRowTyped(tableOID, attNum, colType, trunc), trunc
+	return buildUserPGStatisticRowTyped(tableOID, attNum, colType, enc, trunc), trunc
 }
 
 // persistRelSize writes one relation's ANALYZE/VACUUM-measured size to the
@@ -816,7 +826,7 @@ func analyzeSeedFor(tbl *catalog.Table) int64 {
 // dead is the estimated number of dead rows, and keys are the statistics of the
 // expressions of indexes.
 func analyzeRelationCtx(ctx *Context, tbl *catalog.Table, indexes []*catalog.Index) (stats *catalog.TableStats, keys []*catalog.Table, dead int64, err error) {
-	target := ctx.StatsTarget
+	target := ctx.limits().StatsTarget
 	if target <= 0 {
 		target = upstreamDefaultStatsTarget
 	}
@@ -970,7 +980,11 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	// re-sorting the sample into ItemPointer order before computing stats
 	// (analyze.c:1312-1322, `compare_rows`); goopg never did, so correlation
 	// collapsed toward 0 for every relation bigger than the sample cap.
-	info := resolveColTypeInfo(tbl.Columns)
+	typeCtx := dsCtx
+	if typeCtx == nil {
+		typeCtx = &Context{Catalog: cat, CurrentDatabaseOid: tbl.DBOid}
+	}
+	info := typeCtx.resolveColTypes(tbl.Columns)
 	out := &relationSample{pages: int(nBlocks)}
 	var totalBytes int64
 	// PG: liverows == samplerows. acquire_sample_rows keeps these as two
@@ -1031,7 +1045,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 				curcid = dsCtx.CmdID
 				combo = dsCtx.comboStore()
 			}
-			if !transam.TupleVisible(t.Header, snap, ownXID, curcid, combo, mxs) {
+			if !transam.TupleVisibleSubxact(t.Header, snap, ownXID, mgr, curcid, combo, mxs) {
 				if t.Header.Xmin == ownXID || !mgr.IsXIDActive(t.Header.Xmin) {
 					deadrows++
 				}
@@ -1262,10 +1276,9 @@ func columnStatsTarget(col *catalog.Column, tableTarget int) (target int, ok boo
 //   - otherwise: the Haas-Stokes Duj1 estimator n*d / (n - f1 + f1*n/N),
 //     clamped to [d, N]. f1 is the number of values seen exactly once.
 //
-// goopg has no `toowide_cnt` (no width-truncated sample values), so upstream's
-// toowide terms are constant-folded to zero.
-func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64, totalRows int64) float64 {
-	if sampleDistinct == 0 || nonNull == 0 {
+// tooWide values, which the statistics leave out, count as distinct ones.
+func ndistinctEstimate(sampleDistinct, nmultiple, nonNull, tooWide int, nullFrac float64, totalRows int64) float64 {
+	if nonNull == 0 {
 		return 0
 	}
 	// N: the relation's non-NULL row count. Upstream's
@@ -1275,7 +1288,7 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 		// No measured row count (the test-only wrapper, or a relation whose
 		// scan produced no count). Fall back to the sample's own distinct
 		// count — the pre-M0127 behaviour, which is at least a lower bound.
-		return float64(sampleDistinct)
+		return float64(sampleDistinct + tooWide)
 	}
 
 	switch {
@@ -1283,13 +1296,13 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 		// Unique column: upstream stores -1.0 * (1 - nullfrac), i.e. one
 		// distinct value per non-NULL row.
 		return N
-	case nmultiple == sampleDistinct:
+	case tooWide == 0 && nmultiple == sampleDistinct:
 		// Every sampled value repeated — the column's whole value set is in
 		// the sample.
 		return float64(sampleDistinct)
 	}
 
-	f1 := float64(sampleDistinct - nmultiple)
+	f1 := float64(sampleDistinct - nmultiple + tooWide)
 	d := f1 + float64(nmultiple)
 	// n = samplerows - null_cnt, which is exactly the non-NULL sample count.
 	n := float64(nonNull)
@@ -1310,6 +1323,10 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 	return math.Floor(est + 0.5)
 }
 
+// analyzeWidthThreshold is WIDTH_THRESHOLD: a value of more bytes, with the header
+// of a varlena, counts for the width and the number of distinct values only.
+const analyzeWidthThreshold = 1024
+
 // computeColumnStats derives the per-column NDistinct / NullFrac
 // / MCV / Histogram from the sample. Mirrors the bookkeeping in
 // upstream's `compute_scalar_stats` while staying within the v0
@@ -1321,6 +1338,9 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 func datumVariablePayloadWidth(d Datum) int {
 	switch d.Kind {
 	case KindString, KindBytes, KindEnum:
+		if v := storedValueOf(&d); v != nil {
+			return len(v.String())
+		}
 		if d.ArenaID != 0 {
 			return int(uint32(d.Int & 0xFFFFFFFF))
 		}
@@ -1422,7 +1442,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		stats.AvgWidth = float64(typLen)
 	}
 
-	var nullCount, nonNull int
+	var nullCount, nonNull, tooWide int
 	var totalPayloadWidth int64
 
 	// Correlation data: PG's compute_scalar_stats (analyze.c:2853-2890)
@@ -1453,7 +1473,17 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			continue
 		}
 		nonNull++
-		totalPayloadWidth += int64(analyzeVarsizeAny(d))
+		width, payload := analyzeVarsizeAny(d), datumVariablePayloadWidth(d)
+		if (colType.IsArray || colType.Class != 0 && colType.Class != catalog.ClassEnum) && dsCtx != nil { // d is a text
+			if n, ok := storedSize(dsCtx, colType, d, true); ok {
+				width, payload = n, n-4
+			}
+		}
+		totalPayloadWidth += int64(width)
+		if !fixedWidth && payload+4 > analyzeWidthThreshold {
+			tooWide++
+			continue
+		}
 		// The index in values is the contiguous non-null index (PG's `tupno`), not
 		// the raw sample offset — see the comment above.
 		values = append(values, d)
@@ -1474,6 +1504,14 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if nonNull == 0 {
 		return stats
 	}
+	if catalog.IsRangeClass(colType.Class) && !colType.IsArray {
+		// compute_range_stats has no most common values. Its histograms of the bounds and
+		// of the lengths are not made: no estimate uses them.
+		stats.NDistinctFrac = 1 - stats.NullFrac
+		stats.NDistinct = int64(stats.NDistinctFrac*float64(totalRows) + 0.5)
+		return stats
+	}
+	// Without a value to sort, nothing is repeated: the column is taken as unique.
 	groups, corrXYSum, orderable := groupStatValues(values, colType, dsCtx)
 
 	// Number of sampled values seen more than once — upstream's `nmultiple`
@@ -1485,7 +1523,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			nmultiple++
 		}
 	}
-	ndAbs := ndistinctEstimate(len(groups), nmultiple, nonNull, stats.NullFrac, totalRows)
+	ndAbs := ndistinctEstimate(len(groups), nmultiple, nonNull, tooWide, stats.NullFrac, totalRows)
 	stats.NDistinct = int64(ndAbs + 0.5)
 	if totalRows > 0 {
 		stats.NDistinctFrac = ndAbs / float64(totalRows)
@@ -1503,8 +1541,8 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	// sum(x^2)=sum(y^2)=n*(n-1)*(2n-1)/6, so the coefficient reduces to
 	//   corr = (n * Σxy - Σx²) / (n * Σx² - Σx²)
 	// where Σxy is the sum of original_position[i] * sorted_position[i].
-	if orderable && nonNull > 1 {
-		n := float64(nonNull)
+	if orderable && len(values) > 1 {
+		n := float64(len(values))
 		corrXSum := (n - 1.0) * n / 2.0
 		corrX2Sum := (n - 1.0) * n * (2.0*n - 1.0) / 6.0
 		denom := n*corrX2Sum - corrXSum*corrXSum
@@ -1582,7 +1620,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	// signed convention flips negative once the 10% row-count switch fires
 	// (see catalog.ColumnStats.StaDistinct), which the plain `len(buckets)`
 	// check never consulted at all.
-	completeAndFits := nmultiple == len(buckets) && len(buckets) <= statsTarget && stats.StaDistinct() > 0
+	completeAndFits := nmultiple == len(buckets) && tooWide == 0 && len(buckets) <= statsTarget && stats.StaDistinct() > 0
 	if !completeAndFits {
 		// M0138-0004: upstream's `track[]` array is sized `num_mcv =
 		// attstattarget` and only ever gains an entry for a multiply-occurring
@@ -1600,10 +1638,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			for i := 0; i < mcvCount; i++ {
 				counts[i] = buckets[i].count
 			}
-			// staDistinct here is the absolute distinct count this sample implies;
-			// analyzeMCVList accepts PG's signed convention and this is the
-			// positive form.
-			mcvCount = analyzeMCVList(counts, mcvCount, float64(len(buckets)),
+			mcvCount = analyzeMCVList(counts, mcvCount, ndAbs,
 				stats.NullFrac, len(sample), float64(totalRows))
 		}
 	}
@@ -1689,6 +1724,9 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 // MCVs with equal counts and the histogram follow from the ranks of the groups. Without an
 // order of the values the ranks are those of the positions in the sample.
 func groupStatValues(values []Datum, colType catalog.Type, ctx *Context) (groups []statGroup, positions float64, orderable bool) {
+	if len(values) == 0 {
+		return nil, 0, false
+	}
 	if keys, texts, ok := statKeys(values, colType); ok {
 		groups = sortStatKeys(values, keys, texts)
 		for sortedPos, k := range keys {

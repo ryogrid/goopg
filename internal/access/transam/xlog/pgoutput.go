@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
@@ -368,7 +369,7 @@ func (p *PgOutput) Change(c Change) error {
 		return nil
 	}
 	leaf := rel
-	defer func() { p.dropToast(leaf, c) }()
+	defer func() { dropToast(leaf, c) }()
 	if !relationIsPublishable(rel) {
 		// System catalogs never reach the output plugin: reorderbuffer.c
 		// skips a change whose relation is not RelationIsLogicallyLogged
@@ -838,11 +839,11 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 			continue
 		}
 		if ext != nil && body[off] == 0x01 && catalog.PhysicalTypeIsVarlena(col.Type) {
-			if len(body)-off < toastPointerSize {
-				return nil, fmt.Errorf("col %q: truncated TOAST pointer", col.Name)
+			ptr, perr := varatt.ParsePointer(body[off:])
+			if perr != nil {
+				return nil, fmt.Errorf("col %q: %w", col.Name, perr)
 			}
-			ptr := body[off+1 : off+toastPointerSize]
-			off += toastPointerSize
+			off += varatt.PointerSize
 			if skip {
 				continue
 			}
@@ -861,7 +862,7 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 			}
 			continue
 		}
-		val, n, derr := pgoDecodePhysicalValue(col.Type, body[off:], regOut)
+		val, n, derr := columnText(&col, body[off:], regOut)
 		if derr != nil {
 			return nil, fmt.Errorf("col %q: %w", col.Name, derr)
 		}
@@ -878,6 +879,30 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 		out = append(out, val...)
 	}
 	return out, nil
+}
+
+// columnText reads a stored value of the column: its text, and the bytes it takes.
+func columnText(col *ColumnDef, data []byte, regOut func(string, uint32) string) ([]byte, int, error) {
+	if col.Type.Class != 0 {
+		return decodeUserColumn(col, data, regOut)
+	}
+	return pgoDecodePhysicalValue(col.Type, data, regOut)
+}
+
+// decodeUserColumn is pgoDecodePhysicalValue for a column whose type has a Class.
+func decodeUserColumn(col *ColumnDef, data []byte, regOut func(string, uint32) string) (text []byte, n int, err error) {
+	if !col.Dropped {
+		return col.userValue().decode(data, regOut)
+	}
+	if col.Type.Class == catalog.ClassEnum && !col.Type.IsArray {
+		return nil, 4, nil
+	}
+	_, n, err = pgoDecodePhysicalVarlena(data)
+	return nil, n, err
+}
+
+func (col *ColumnDef) userValue() userValue {
+	return userValue{t: &col.Type, enum: col.Enum, row: col.Row}
 }
 
 // pgoPhysicalAlign rounds off up to the PG storage alignment for t's physical

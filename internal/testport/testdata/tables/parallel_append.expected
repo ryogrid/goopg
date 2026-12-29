@@ -1,0 +1,250 @@
+-- Partitions are scanned by the workers of a Gather, and joined and aggregated there.
+create table pap (id int, a int, pad text) partition by list (a);
+CREATE TABLE
+create table pap0 partition of pap for values in (0, 1);
+CREATE TABLE
+create table pap1 partition of pap for values in (2);
+CREATE TABLE
+create table pap2 partition of pap default;
+CREATE TABLE
+insert into pap select i, i % 5, repeat('x', 200) from generate_series(1, 20000) i;
+INSERT 0 20000
+create index on pap (id);
+CREATE INDEX
+create table pas (id int, b int);
+CREATE TABLE
+insert into pas select i, i % 7 from generate_series(1, 500) i;
+INSERT 0 500
+vacuum analyze pap;
+VACUUM
+vacuum analyze pas;
+VACUUM
+set max_parallel_workers_per_gather = 2;
+SET
+set parallel_setup_cost = 0;
+SET
+set parallel_tuple_cost = 0;
+SET
+set min_parallel_table_scan_size = 0;
+SET
+set min_parallel_index_scan_size = 0;
+SET
+set work_mem = '64MB';
+SET
+explain (costs off) select count(*), sum(id) from pap where pad > 'a';
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Parallel Append
+                     ->  Parallel Seq Scan on pap0 pap_1
+                           Filter: (pad > 'a'::text)
+                     ->  Parallel Seq Scan on pap2 pap_3
+                           Filter: (pad > 'a'::text)
+                     ->  Parallel Seq Scan on pap1 pap_2
+                           Filter: (pad > 'a'::text)
+(11 rows)
+
+select count(*), sum(id) from pap where pad > 'a';
+ count |    sum    
+-------+-----------
+ 20000 | 200010000
+(1 row)
+
+select a, count(*), sum(id) from pap group by a order by a;
+ a | count |   sum    
+---+-------+----------
+ 0 |  4000 | 40010000
+ 1 |  4000 | 39994000
+ 2 |  4000 | 39998000
+ 3 |  4000 | 40002000
+ 4 |  4000 | 40006000
+(5 rows)
+
+select count(*), sum(p.id), sum(s.b) from pap p join pas s on p.id = s.id;
+ count |  sum   | sum  
+-------+--------+------
+   500 | 125250 | 1497
+(1 row)
+
+select count(*), sum(s.b) from pap p left join pas s on p.id = s.id;
+ count | sum  
+-------+------
+ 20000 | 1497
+(1 row)
+
+select count(*) from pap p join pap q on p.id = q.id where q.a > 2;
+ count 
+-------
+  8000
+(1 row)
+
+select count(*) from pap p where exists (select from pas s where s.id = p.id and s.b = 3);
+ count 
+-------
+    72
+(1 row)
+
+select count(*) from pap p where not exists (select from pas s where s.id = p.id);
+ count 
+-------
+ 19500
+(1 row)
+
+select count(*), sum(id) from pap where id < 3000;
+ count |   sum   
+-------+---------
+  2999 | 4498500
+(1 row)
+
+select id, a from pap where id between 10 and 15 order by id;
+ id | a 
+----+---
+ 10 | 0
+ 11 | 1
+ 12 | 2
+ 13 | 3
+ 14 | 4
+ 15 | 0
+(6 rows)
+
+set enable_parallel_append = off;
+SET
+explain (costs off) select count(*), sum(id) from pap where pad > 'a';
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Append
+                     ->  Parallel Seq Scan on pap0 pap_1
+                           Filter: (pad > 'a'::text)
+                     ->  Parallel Seq Scan on pap1 pap_2
+                           Filter: (pad > 'a'::text)
+                     ->  Parallel Seq Scan on pap2 pap_3
+                           Filter: (pad > 'a'::text)
+(11 rows)
+
+select count(*), sum(id) from pap where pad > 'a';
+ count |    sum    
+-------+-----------
+ 20000 | 200010000
+(1 row)
+
+reset enable_parallel_append;
+RESET
+set parallel_leader_participation = off;
+SET
+select count(*), sum(p.id), sum(s.b) from pap p join pas s on p.id = s.id;
+ count |  sum   | sum  
+-------+--------+------
+   500 | 125250 | 1497
+(1 row)
+
+drop table pap, pas;
+DROP TABLE
+-- The key of an inner index scan is an outer reference, but the branch still runs in workers.
+create table paf1 (k int, d int, v int);
+CREATE TABLE
+create table paf2 (k int, d int, v int);
+CREATE TABLE
+create table pad (d int primary key, y int);
+CREATE TABLE
+insert into paf1 select nullif(i % 7, 0), i % 5000, i from generate_series(1, 20000) i;
+INSERT 0 20000
+insert into paf2 select nullif(i % 7, 0), i % 5000, i from generate_series(1, 20000) i;
+INSERT 0 20000
+insert into pad select i, i % 5 from generate_series(0, 4999) i;
+INSERT 0 5000
+create function par(int) returns int language plpgsql parallel restricted as 'begin return $1; end';
+CREATE FUNCTION
+vacuum analyze paf1;
+VACUUM
+vacuum analyze paf2;
+VACUUM
+vacuum analyze pad;
+VACUUM
+set parallel_leader_participation = on;
+SET
+set parallel_setup_cost = 1;
+SET
+set parallel_tuple_cost = 0.001;
+SET
+set enable_hashjoin = off;
+SET
+set enable_mergejoin = off;
+SET
+set enable_memoize = off;
+SET
+explain (costs off) select c, y, count(*), sum(v) from (
+  select 'one' as c, y, v from paf1, pad where k is null and paf1.d = pad.d
+  union all select 'two', y, v from paf2, pad where k is null and paf2.d = pad.d) x group by c, y;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Finalize HashAggregate
+   Group Key: ('one'::text), pad.y
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial HashAggregate
+               Group Key: ('one'::text), pad.y
+               ->  Parallel Append
+                     ->  Nested Loop
+                           ->  Parallel Seq Scan on paf1
+                                 Filter: (k IS NULL)
+                           ->  Index Scan using pad_pkey on pad
+                                 Index Cond: (d = paf1.d)
+                     ->  Nested Loop
+                           ->  Parallel Seq Scan on paf2
+                                 Filter: (k IS NULL)
+                           ->  Index Scan using pad_pkey on pad pad_1
+                                 Index Cond: (d = paf2.d)
+(17 rows)
+
+select c, y, count(*), sum(v) from (
+  select 'one' as c, y, v from paf1, pad where k is null and paf1.d = pad.d
+  union all select 'two', y, v from paf2, pad where k is null and paf2.d = pad.d) x group by c, y order by c, y;
+  c  | y | count |   sum   
+-----+---+-------+---------
+ one | 0 |   571 | 5715710
+ one | 1 |   571 | 5707716
+ one | 2 |   572 | 5719714
+ one | 3 |   571 | 5711713
+ one | 4 |   572 | 5723718
+ two | 0 |   571 | 5715710
+ two | 1 |   571 | 5707716
+ two | 2 |   572 | 5719714
+ two | 3 |   571 | 5711713
+ two | 4 |   572 | 5723718
+(10 rows)
+
+explain (costs off) select c, y, count(*) from (
+  select 'one' as c, par(y) as y from paf1, pad where k is null and paf1.d = pad.d
+  union all select 'two', y from paf2, pad where k is null and paf2.d = pad.d) x group by c, y;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ HashAggregate
+   Group Key: ('one'::text), (par(pad.y))
+   ->  Append
+         ->  Gather
+               Workers Planned: 2
+               ->  Nested Loop
+                     ->  Parallel Seq Scan on paf1
+                           Filter: (k IS NULL)
+                     ->  Index Scan using pad_pkey on pad
+                           Index Cond: (d = paf1.d)
+         ->  Gather
+               Workers Planned: 2
+               ->  Nested Loop
+                     ->  Parallel Seq Scan on paf2
+                           Filter: (k IS NULL)
+                     ->  Index Scan using pad_pkey on pad pad_1
+                           Index Cond: (d = paf2.d)
+(17 rows)
+
+drop table paf1, paf2, pad;
+DROP TABLE
+drop function par(int);
+DROP FUNCTION

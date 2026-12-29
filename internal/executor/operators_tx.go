@@ -8,7 +8,6 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
-	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
 // transactionOp is a one-shot operator that mutates explicit
@@ -204,20 +203,6 @@ func (o *transactionOp) execCommit() error {
 	}
 	o.ctx.XactCallbacks.Commit()
 	o.clearPgClassRowMarks(tx)
-	// M0102-0005: synchronous-replication wait. The xactMarker hook
-	// in initdb.Open writes the commit WAL record and flushes locally
-	// before TxnMgr.Commit returns; if SyncRep is configured and the
-	// session-effective synchronous_commit level is remote_*, block
-	// here until enough standbys have acknowledged the commit's LSN.
-	// The flush position covers the commit record, and unlike the write
-	// position it is something the walsender may send: waiting for WAL
-	// another backend has written but not flushed would last until the WAL
-	// writer's next round (M0149-0111). NeedsWait short-circuits the cheap
-	// path when synchronous_standby_names is empty.
-	if o.ctx.SyncRep != nil && o.ctx.WAL != nil &&
-		o.ctx.SyncCommitMode != xlog.SyncRepOff && o.ctx.SyncRep.NeedsWait() {
-		_ = o.ctx.SyncRep.WaitForLSN(o.ctx.Ctx, o.ctx.WAL.FlushedLSN(), o.ctx.SyncCommitMode)
-	}
 	// M0118-0009 (`stats`, rung 7; design 0118-0131): fold this transaction's
 	// staged relation-stat counters (tuples_inserted/_updated/_deleted + live/dead
 	// deltas) into the backend's pending counters using commit math
@@ -359,6 +344,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 // production-server Context (which has Pool set).  Must be called BEFORE
 // TxnMgr.Rollback so catalog.DropTable/DropIndex can still find entries.
 func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
+	defer CatalogChanged()
 	sess.runCursorClosesToDepth(0)
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
@@ -380,8 +366,7 @@ func (o *transactionOp) clearCtxTransaction() {
 	// Clear pending enum values so that after COMMIT/ROLLBACK the
 	// write-back in dispatch.go does not restore stale pending labels
 	// and incorrectly block usage of committed enum values.
-	o.ctx.PendingEnumValues = nil
-	o.ctx.PendingCreatedEnums = nil
+	o.ctx.UncommittedEnums = nil
 }
 
 // execSavepoint allocates a sub-transaction XID and pushes the savepoint
@@ -389,7 +374,7 @@ func (o *transactionOp) clearCtxTransaction() {
 // sub-XID so they can be selectively aborted by execRollbackTo.
 func (o *transactionOp) execSavepoint() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -434,7 +419,7 @@ func (o *transactionOp) startSavepoint(sess *BasicSession) error {
 // committed and restores the effective writer XID to the parent level.
 func (o *transactionOp) execRelease() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "RELEASE SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -461,7 +446,7 @@ func (o *transactionOp) execRelease() error {
 // entry with a new sub-XID for continued use.
 func (o *transactionOp) execRollbackTo() error {
 	if !o.ctx.Session.InExplicitTransaction() {
-		return &ExecError{Code: "25P01", Pos: o.plan.Pos(),
+		return &ExecError{Code: "25P01",
 			Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"}
 	}
 	sess, ok := o.ctx.Session.(*BasicSession)
@@ -501,6 +486,12 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Session == nil {
 		return nil, EOF
 	}
+	if o.stmt.Session {
+		if err := o.setDefaults(); err != nil {
+			return nil, err
+		}
+		return nil, EOF
+	}
 	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 		o.ctx.AddWarningWithHint("25P01", "SET TRANSACTION can only be used in transaction blocks", "")
 	}
@@ -524,6 +515,45 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 		return nil, &ExecError{Code: "0A000", Message: err.Error()}
 	}
 	return nil, o.ctx.SetIsolation(level)
+}
+
+// setDefaults is SET SESSION CHARACTERISTICS AS TRANSACTION: it changes the
+// default_transaction_* settings, not the current transaction.
+func (o *setTransactionOp) setDefaults() error {
+	set := func(name, value string) error {
+		if o.ctx.SetSetting == nil {
+			return &ExecError{Code: "0A000", Message: "SET is not supported in this executor context"}
+		}
+		if err := o.ctx.SetSetting(name, value, o.stmt.Local); err != nil {
+			return execErrorFromGUCError(0, err)
+		}
+		return nil
+	}
+	s := o.stmt
+	o.ctx.keepXactReadOnly()
+	if s.IsolationLevel != "" {
+		if err := set("default_transaction_isolation", s.IsolationLevel); err != nil {
+			return err
+		}
+	}
+	for _, m := range []struct {
+		name    string
+		on, off bool
+	}{
+		{"default_transaction_read_only", s.ReadOnly, s.ReadWrite},
+		{"default_transaction_deferrable", s.Deferrable, s.NotDeferrable},
+	} {
+		value := "off"
+		if m.on {
+			value = "on"
+		}
+		if m.on || m.off {
+			if err := set(m.name, value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // setConstraintsOp applies a SET CONSTRAINTS { ALL | name [, ...] }
@@ -557,29 +587,36 @@ func (o *setConstraintsOp) Next() (TupleSlot, error) {
 	if !ok {
 		return nil, EOF
 	}
+	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
+		o.ctx.AddWarningWithHint("25P01", "SET CONSTRAINTS can only be used in transaction blocks", "")
+	}
+	found, err := findDeferrable(o.ctx, o.stmt)
+	if err != nil {
+		return nil, err
+	}
 	if !o.ctx.defersChecks() {
 		return nil, EOF
 	}
 	if o.stmt.All {
 		sess.SetConstraintsAll(o.stmt.Deferred)
 	} else {
-		sess.SetConstraintsNamed(o.stmt.Names, o.stmt.Deferred)
+		sess.SetConstraintsNamed(found, o.stmt.Deferred)
 	}
 	// IMMEDIATE: run any pending deferred FK + UNIQUE checks the change makes
 	// immediate right away, so a violation raises at this statement (PG semantics).
 	if !o.stmt.Deferred {
-		if err := fireDeferredTriggerEvents(o.ctx, sess.TakeDeferredTriggerEventsMatching(o.stmt.All, o.stmt.Names)); err != nil {
+		if err := fireDeferredTriggerEvents(o.ctx, sess.TakeDeferredTriggerEventsMatching(o.stmt.All, found)); err != nil {
 			return nil, err
 		}
-		checks := sess.TakeDeferredFKChecksMatching(o.stmt.All, o.stmt.Names)
+		checks := sess.TakeDeferredFKChecksMatching(o.stmt.All, found)
 		if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
 			return nil, err
 		}
-		uChecks := sess.TakeDeferredUniqueChecksMatching(o.stmt.All, o.stmt.Names)
+		uChecks := sess.TakeDeferredUniqueChecksMatching(o.stmt.All, found)
 		if err := runAllDeferredUniqueChecks(o.ctx, uChecks); err != nil {
 			return nil, err
 		}
-		xChecks := sess.TakeDeferredExclusionChecksMatching(o.stmt.All, o.stmt.Names)
+		xChecks := sess.TakeDeferredExclusionChecksMatching(o.stmt.All, found)
 		if err := runAllDeferredExclusionChecks(o.ctx, xChecks); err != nil {
 			return nil, err
 		}

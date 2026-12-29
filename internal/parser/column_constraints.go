@@ -6,8 +6,9 @@ type colConstraint struct {
 	kind       string        // "nn" | "pk" | "uq" | "def" | "check" | "fk" | ...
 	pos        int           // of its first word, CONSTRAINT if it has a name
 	name       string        // of CONSTRAINT name
-	text       string        // check, gen: the expression; collate, compression, storage: the name
+	text       string        // check, gen: the expression; compression, storage: the name
 	expr       Expr          // def
+	collation  ObjectName    // collate
 	fk         *fkInfo       // fk
 	seq        *identityOpts // identity_*
 	fdwOptions []FDWOptionChange
@@ -190,7 +191,7 @@ func applyColConstraints(l yyLexer, cd *ColumnDef, c *colConstraints) {
 				cd.FKNotValid, cd.FKNotEnforced = k.notValid, k.notEnforced
 			}
 		case "collate":
-			cd.Collation = k.text
+			cd.Collation, cd.CollationSchema, cd.collatePos = k.collation.Name, k.collation.Schema, k.pos
 		case "storage":
 			cd.Storage = k.text
 		case "compression":

@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // analysisErrors are the errors that parse analysis raises for a wrong name or type.
@@ -24,6 +25,9 @@ var analysisErrors = map[string]bool{
 // checkSQLBody is fmgr_sql_validator for the new routine r, which its body can call. A
 // body without quotes is analyzed whatever check_function_bodies says.
 func checkSQLBody(ctx *Context, r *catalog.Routine) error {
+	if err := checkSQLSignature(ctx, r); err != nil {
+		return err
+	}
 	unquoted := r.BeginAtomic || r.IsReturnForm
 	if !unquoted && !checkFunctionBodies(ctx) {
 		return nil
@@ -66,6 +70,29 @@ func checkSQLBody(ctx *Context, r *catalog.Routine) error {
 	return nil
 }
 
+// checkSQLSignature is the check of fmgr_sql_validator for the types of the result and of
+// the arguments.
+func checkSQLSignature(ctx *Context, r *catalog.Routine) error {
+	c := functionCatalog(ctx)
+	pseudo := func(t catalog.Type) (uint32, bool) {
+		oid := c.TypeOID(t)
+		ti := c.Type(oid)
+		return oid, ti != nil && ti.TypType == 'p' && !parsefunc.IsPolymorphic(oid)
+	}
+	if oid, ok := pseudo(r.ReturnType); ok && !r.IsProcedure && oid != parsefunc.RecordOID && r.ReturnType.Name != "void" {
+		return &ExecError{Code: "42P13", Message: "SQL functions cannot return type " + c.FormatTypeBE(oid)}
+	}
+	for i, t := range r.ArgTypes {
+		if i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t") {
+			continue
+		}
+		if oid, ok := pseudo(t); ok {
+			return &ExecError{Code: "42P13", Message: "SQL functions cannot have arguments of type " + c.FormatTypeBE(oid)}
+		}
+	}
+	return nil
+}
+
 func isAnalyzed(stmt parser.Stmt) bool {
 	switch stmt.(type) {
 	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
@@ -80,14 +107,20 @@ func analysisError(ctx *Context, stmt parser.Stmt) *ExecError {
 	return ee
 }
 
+// planForAnalysis plans stmt for the errors of its analysis. It takes neither the values of
+// parameters nor the scan settings of now into account, which the analysis does not know.
+func planForAnalysis(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
+	return planNestedIn(ctx, stmt, func() catalog.Catalog { return optimizer.WithoutWrappers(ctxPlanCatalog(ctx)) })
+}
+
 // analyze plans stmt. The plan is nil also after an error that is none of the analysis.
 func analyze(ctx *Context, stmt parser.Stmt) (optimizer.Node, *ExecError) {
-	node, err := planNested(ctx, stmt)
+	node, err := planForAnalysis(ctx, stmt)
 	if err == nil {
 		return node, nil
 	}
 	var ee *ExecError
-	if !errors.As(planErrorAsExec(err), &ee) || !analysisErrors[ee.Code] && !optimizer.IsSetPlacementError(err) {
+	if !errors.As(planErrorAsExec(err), &ee) || !analysisErrors[ee.Code] && !optimizer.IsAnalysisError(err) {
 		return nil, nil
 	}
 	return nil, ee
@@ -103,9 +136,9 @@ func checkRule(ctx *Context, tbl *catalog.Table, s *parser.CreateRuleStmt, actio
 		}
 		if !whole {
 			// A set is refused for the clause.
-			_, err := planNested(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: parser.NewIntegerConst(0, 1)}}, Where: where})
+			_, err := planForAnalysis(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: parser.NewIntegerConst(0, 1)}}, Where: where})
 			var set *ExecError
-			if optimizer.IsSetPlacementError(err) && errors.As(planErrorAsExec(err), &set) {
+			if optimizer.IsAnalysisError(err) && errors.As(planErrorAsExec(err), &set) {
 				return set
 			}
 			node, ee := analyze(ctx, &parser.SelectStmt{Targets: []parser.ResTarget{{Expr: where}}})
@@ -204,7 +237,7 @@ func bindRuleRows[T any](cat catalog.Catalog, tbl *catalog.Table, event string, 
 			}
 			i := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == x.Column && !c.Dropped })
 			if i < 0 {
-				err = &ExecError{Code: "42703", Pos: x.Pos(), Message: fmt.Sprintf("column %s.%s does not exist", x.Table, x.Column)}
+				err = &ExecError{Code: "42703", Pos: x.Pos(), Message: fmt.Sprintf("column %s.%s does not exist", x.Table, x.Column), Hint: missingRowColumnHint(tbl, x.Table, x.Column)}
 				return nil, false
 			}
 			return typedDatumLiteral(x.Pos(), NullDatum, tbl.Columns[i].Type, cat), true

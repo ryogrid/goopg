@@ -33,6 +33,9 @@ func (o *callOp) Schema() optimizer.Schema {
 			if i < len(o.routine.ArgNames) {
 				colName = o.routine.ArgNames[i]
 			}
+			if colName == "" { // build_function_result_tupdesc_d
+				colName = fmt.Sprintf("column%d", len(schema)+1)
+			}
 			colType := catalog.Type{Name: "text"}
 			if i < len(o.routine.ArgTypes) {
 				colType = o.routine.ArgTypes[i]
@@ -95,7 +98,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 		if o.plan != nil && o.plan.Stmt != nil {
 			callPos = o.plan.Stmt.Pos()
 		}
-		leave, derr := enterRoutineBody(o.ctx, callPos)
+		leave, derr := enterRoutineBody(o.ctx)
 		if derr != nil {
 			return nil, derr
 		}
@@ -132,7 +135,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 		*child = *o.ctx
 	}
 	// The procedure body is not top-level (PG executes it through SPI).
-	leave, derr := enterRoutineBody(child, o.plan.Stmt.Pos())
+	leave, derr := enterRoutineBody(child)
 	if derr != nil {
 		return nil, derr
 	}
@@ -151,6 +154,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 	child.Params = make([]Datum, len(r.ArgTypes))
 	bindRoutineScope(child, r, r.ArgTypes)
 	frame := newPLpgSQLFrame()
+	frame.setCall(child, r)
 	frame.paramTypes = r.ArgTypes
 
 	// o.args is POSITION-aligned (resolve() scatters, reorders and pads it to
@@ -348,7 +352,7 @@ func argTypeSchema(t parser.ColumnType, cat catalog.Catalog, dbOid uint32) strin
 		return cat.SchemaNameForOID(rt.NamespaceOID)
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeName(name); ok {
-		return cat.SchemaNameForOID(rt.NamespaceOID)
+		return cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
 	}
 	return ""
 }

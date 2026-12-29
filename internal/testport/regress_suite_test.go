@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,7 @@ func TestPort_RegressSuite(t *testing.T) {
 	// divergence on one of these is a regression, surfaced here as a FAIL
 	// rather than the deferred skip the framework otherwise reports.
 	mustPass := regressMustPass(t, root)
+	differing := regressDifferingLines(t)
 
 	for _, rc := range cases {
 		rc := rc
@@ -173,6 +175,14 @@ func TestPort_RegressSuite(t *testing.T) {
 					t.Errorf("regress case %s (must-pass) diverged: %s", rc.Name, r.Rationale)
 					return
 				}
+				if r.Differing > 0 {
+					// regress_differing_lines.csv is made from these lines.
+					t.Logf("differing lines: %s,%d", rc.Name, r.Differing)
+					if most, ok := differing[rc.Name]; !ok || r.Differing > most {
+						t.Errorf("regress case %s: %d lines differ from PostgreSQL, testdata/regress_differing_lines.csv allows %d", rc.Name, r.Differing, most)
+						return
+					}
+				}
 				t.Skipf("deferred: %s", r.Rationale)
 			}
 		})
@@ -198,6 +208,28 @@ func regressMustPass(t *testing.T, root string) map[string]bool {
 		}
 	}
 	return must
+}
+
+// regressDifferingLines is how many lines of each case may differ from PostgreSQL. A
+// change that makes a case worse fails here even if the case never passed. The numbers
+// are the largest of some runs, with a margin for cases whose output is not the same in
+// each run; lower them when a case gets better.
+func regressDifferingLines(t *testing.T) map[string]int {
+	t.Helper()
+	text, err := os.ReadFile(filepath.Join("testdata", "regress_differing_lines.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	most := map[string]int{}
+	for _, line := range strings.Fields(string(text)) {
+		name, count, ok := strings.Cut(line, ",")
+		n, err := strconv.Atoi(count)
+		if !ok || err != nil {
+			t.Fatalf("regress_differing_lines.csv: %q", line)
+		}
+		most[name] = n
+	}
+	return most
 }
 
 // restoreRegressFixtures brings the shared test_setup.sql fixture tables back

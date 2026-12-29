@@ -37,6 +37,18 @@ func dropPartialIndexImpliedQuals(cat catalog.Catalog, root Node) Node {
 			walk(sp)
 		}
 		setPlanChildrenInPlace(n, walk)
+		if s, ok := n.(*IndexScan); ok && s.Cond != nil { // the inner side of a nested loop
+			if kept, changed := implicationResidue(cat, s.Index, s.Table, s.Cond); changed {
+				s.Cond = kept
+			}
+		}
+		if s, ok := n.(*BitmapHeapScan); ok && s.Cond != nil {
+			if bi, ok := s.Outer.(*BitmapIndexScan); ok {
+				if kept, changed := implicationResidue(cat, bi.Index, s.Table, s.Cond); changed {
+					s.Cond = kept
+				}
+			}
+		}
 		if f, ok := n.(*Filter); ok {
 			if kept, changed := partialIndexFilterResidue(cat, f); changed {
 				if kept == nil {
@@ -80,6 +92,10 @@ func partialIndexFilterResidue(cat catalog.Catalog, f *Filter) (kept Expr, chang
 	default:
 		return nil, false
 	}
+	return implicationResidue(cat, idx, tbl, f.Predicate)
+}
+
+func implicationResidue(cat catalog.Catalog, idx *catalog.Index, tbl *catalog.Table, cond Expr) (kept Expr, changed bool) {
 	if idx == nil || tbl == nil || !idx.HasPredicate {
 		return nil, false
 	}
@@ -88,7 +104,7 @@ func partialIndexFilterResidue(cat catalog.Catalog, f *Filter) (kept Expr, chang
 		return nil, false
 	}
 	var rest []Expr
-	for _, c := range splitAnd(f.Predicate) {
+	for _, c := range splitAnd(cond) {
 		// predicate_implied_by(list_make1(clause), indexpred) — the full
 		// prover (M0148-0001c3a4 (e)).
 		if predicateImpliedBy(pred, c) {

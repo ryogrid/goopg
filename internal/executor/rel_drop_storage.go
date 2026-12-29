@@ -59,24 +59,13 @@ func storageWaitsForEnd(ctx *Context) bool {
 
 // createdRelationStorage is RelationCreateStorage's pending delete
 // (catalog/storage.c): a relation CREATE TABLE / CREATE INDEX / CREATE
-// MATERIALIZED VIEW made is scheduled for removal if the transaction aborts.
+// MATERIALIZED VIEW made, or a new file of an existing one, is scheduled for removal if the transaction aborts.
 // The abort record lists it (XACT_XINFO_HAS_RELFILELOCATORS), the storage goes
 // after that record, and replay of the abort removes the files too, so a
 // crash after the abort leaves no orphan. It reports whether the removal was
 // scheduled; when it was not (storageWaitsForEnd), the
 // caller's ROLLBACK undo removes the file itself.
 func createdRelationStorage(ctx *Context, rel storage.RelFileNode, heap bool) bool {
-	return createdStorage(ctx, rel, heap, false)
-}
-
-// createdRewriteStorage is createdRelationStorage for a new file of a relation
-// that exists already. A ROLLBACK TO gives the relation its old file back, so
-// the new one goes even if the transaction commits.
-func createdRewriteStorage(ctx *Context, rel storage.RelFileNode, heap bool) bool {
-	return createdStorage(ctx, rel, heap, true)
-}
-
-func createdStorage(ctx *Context, rel storage.RelFileNode, heap, rewrite bool) bool {
 	if !storageWaitsForEnd(ctx) {
 		return false
 	}
@@ -89,9 +78,8 @@ func createdStorage(ctx *Context, rel storage.RelFileNode, heap, rewrite bool) b
 		}
 	}
 	ctx.TxnMgr.AddPendingRelDelete(ctx.TxnMgr.TopLevelXid(ctx.Tx.XID), transam.PendingRelDelete{
-		Rel:     rel,
-		Xid:     effectiveWriterXID(ctx),
-		Rewrite: rewrite,
+		Rel: rel,
+		Xid: effectiveWriterXID(ctx),
 		Drop: func() {
 			if err := removeRelationStorage(pool, fsm, vm, rel, heap); err != nil {
 				slog.Warn("could not remove relation storage at abort", "rel", rel, "err", err)
@@ -101,13 +89,17 @@ func createdStorage(ctx *Context, rel storage.RelFileNode, heap, rewrite bool) b
 	return true
 }
 
-// removeRelationStorage drops rel's buffers and file, and for a heap its
+// removeRelationStorage drops rel's buffers and files, and for a heap its
 // free-space and visibility maps (smgrdounlinkall).
 func removeRelationStorage(pool *storage.Pool, fsm *storage.FSM, vm *storage.VisibilityMap, rel storage.RelFileNode, heap bool) error {
 	if pool != nil {
-		pool.DropRelBuffers(rel)
-		if err := pool.Manager().DropRelation(rel); err != nil {
-			return err
+		init := rel
+		init.Fork = storage.InitFork
+		for _, fork := range []storage.RelFileNode{init, rel} {
+			pool.DropRelBuffers(fork)
+			if err := pool.Manager().DropRelation(fork); err != nil {
+				return err
+			}
 		}
 	}
 	if heap {

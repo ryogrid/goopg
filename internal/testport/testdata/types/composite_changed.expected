@@ -1,0 +1,182 @@
+-- Stored composite values, their indexes, missing values and statistics follow changes
+-- of the types in them.
+\a
+Output format is unaligned.
+create type en as enum ('a','b');
+CREATE TYPE
+create table r1 (a int, b text, c int, e en);
+CREATE TABLE
+create type inr as (x int, r r1, ra r1[]);
+CREATE TYPE
+create domain dr as r1;
+CREATE DOMAIN
+create table r2 (id int, r r1, ra r1[], n inr, d dr, na inr[]);
+CREATE TABLE
+insert into r2 select i, row(i,'x' || i, 2, 'b')::r1, array[row(1,'x',2,'a'), null, row(null,null,3,null)]::r1[], row(5, row(1,'in',2,'b'), array[row(7,'y',9,'a')]::r1[])::inr, row(8,'dom',9,'b')::r1, array[row(5, row(1,'in',2,'b'), null)::inr] from generate_series(1,300) i;
+INSERT 0 300
+insert into r2 values (301, row(1, repeat('long', 5000), 77, 'a'));
+INSERT 0 1
+insert into r2 values (302, null);
+INSERT 0 1
+create index r2_r on r2 (r);
+CREATE INDEX
+create unique index r2_u on r2 (id, r);
+CREATE INDEX
+alter table r2 add column late r1 default row(1,'late',3,'a');
+ALTER TABLE
+create table r3 (id int);
+CREATE TABLE
+insert into r3 values (1);
+INSERT 0 1
+alter table r3 add column late r1 default row(1,'late',3,'a'), add column la r1[] default array[row(1,'late',3,'a')::r1];
+ALTER TABLE
+analyze r2;
+ANALYZE
+select most_common_vals from pg_stats where tablename='r2' and attname in ('ra', 'n', 'd', 'na', 'late') order by attname;
+most_common_vals
+{"(8,dom,9,b)"}
+{"(1,late,3,a)"}
+{"(5,\"(1,in,2,b)\",\"{\"\"(7,y,9,a)\"\"}\")"}
+{"{\"(5,\\\"(1,in,2,b)\\\",)\"}"}
+{"{\"(1,x,2,a)\",NULL,\"(,,3,)\"}"}
+(5 rows)
+alter type en rename value 'b' to 'bb';
+ALTER TYPE
+select most_common_vals from pg_stats where tablename='r2' and attname in ('ra', 'n', 'd', 'na', 'late') order by attname;
+most_common_vals
+{"(8,dom,9,bb)"}
+{"(1,late,3,a)"}
+{"(5,\"(1,in,2,bb)\",\"{\"\"(7,y,9,a)\"\"}\")"}
+{"{\"(5,\\\"(1,in,2,bb)\\\",)\"}"}
+{"{\"(1,x,2,a)\",NULL,\"(,,3,)\"}"}
+(5 rows)
+begin;
+BEGIN
+alter table r1 drop column b;
+ALTER TABLE
+select r, ra, n, d, na, late from r2 where id in (1, 301, 302) order by id;
+r|ra|n|d|na|late
+(1,2,bb)|{"(1,2,a)",NULL,"(,3,)"}|(5,"(1,2,bb)","{""(7,9,a)""}")|(8,9,bb)|{"(5,\"(1,2,bb)\",)"}|(1,3,a)
+(1,77,a)|||||(1,3,a)
+|||||(1,3,a)
+(3 rows)
+rollback;
+ROLLBACK
+select r, ra, n, d, na, late from r2 where id in (1, 302) order by id;
+r|ra|n|d|na|late
+(1,x1,2,bb)|{"(1,x,2,a)",NULL,"(,,3,)"}|(5,"(1,in,2,bb)","{""(7,y,9,a)""}")|(8,dom,9,bb)|{"(5,\"(1,in,2,bb)\",)"}|(1,late,3,a)
+|||||(1,late,3,a)
+(2 rows)
+select * from r3;
+id|late|la
+1|(1,late,3,a)|{"(1,late,3,a)"}
+(1 row)
+alter table r1 drop column b;
+ALTER TABLE
+select r, ra, n, d, na, late from r2 where id in (1, 301, 302) order by id;
+r|ra|n|d|na|late
+(1,2,bb)|{"(1,2,a)",NULL,"(,3,)"}|(5,"(1,2,bb)","{""(7,9,a)""}")|(8,9,bb)|{"(5,\"(1,2,bb)\",)"}|(1,3,a)
+(1,77,a)|||||(1,3,a)
+|||||(1,3,a)
+(3 rows)
+select * from r3;
+id|late|la
+1|(1,3,a)|{"(1,3,a)"}
+(1 row)
+set enable_seqscan = off;
+SET
+select id from r2 where r = '(17,2,bb)';
+ERROR:  input of anonymous composite types is not implemented
+LINE 1: select id from r2 where r = '(17,2,bb)';
+                                    ^
+select id from r2 where r > '(299,2,bb)' order by r;
+ERROR:  input of anonymous composite types is not implemented
+LINE 1: select id from r2 where r > '(299,2,bb)' order by r;
+                                    ^
+select id from r2 where (r).c = 77;
+id
+301
+(1 row)
+select * from r3;
+id|late|la
+1|(1,3,a)|{"(1,3,a)"}
+(1 row)
+alter type inr drop attribute x;
+ALTER TYPE
+select n, na from r2 where id = 1;
+n|na
+("(1,2,bb)","{""(7,9,a)""}")|{"(\"(1,2,bb)\",)"}
+(1 row)
+alter type inr add attribute z text, drop attribute r;
+ALTER TYPE
+select n, na from r2 where id = 1;
+n|na
+("{""(7,9,a)""}",)|{"(,)"}
+(1 row)
+analyze r2;
+ANALYZE
+select most_common_vals from pg_stats where tablename='r2' and attname in ('ra', 'n', 'd', 'na', 'late') order by attname;
+most_common_vals
+{"(8,9,bb)"}
+{"(1,3,a)"}
+{"(\"{\"\"(7,9,a)\"\"}\",)"}
+{"{\"(,)\"}"}
+{"{\"(1,2,a)\",NULL,\"(,3,)\"}"}
+(5 rows)
+alter type inr drop attribute ra;
+ALTER TYPE
+select most_common_vals from pg_stats where tablename='r2' and attname in ('ra', 'n', 'd', 'na', 'late') order by attname;
+most_common_vals
+{"(8,9,bb)"}
+{"(1,3,a)"}
+{()}
+{"{()}"}
+{"{\"(1,2,a)\",NULL,\"(,3,)\"}"}
+(5 rows)
+select count(*) from r2 where n = '(,)';
+ERROR:  input of anonymous composite types is not implemented
+LINE 1: select count(*) from r2 where n = '(,)';
+                                          ^
+select count(*) from r2 where n is not distinct from row(null)::inr;
+count
+300
+(1 row)
+alter table r1 add column nw numeric(6,2);
+ALTER TABLE
+update r2 set r.nw = 3.14159 where id = 5;
+UPDATE 1
+select r from r2 where id in (5,6) order by id;
+r
+(5,2,bb,3.14)
+(6,2,bb,)
+(2 rows)
+alter table r1 drop column a, drop column c;
+ALTER TABLE
+select r, d, late from r2 where id in (5,6) order by id;
+r|d|late
+(bb,3.14)|(bb,)|(a,)
+(bb,)|(bb,)|(a,)
+(2 rows)
+create table pt (id int, r r1) partition by range (id);
+CREATE TABLE
+create table pt1 partition of pt for values from (0) to (10);
+CREATE TABLE
+insert into pt values (1, row('a', 1));
+INSERT 0 1
+alter table r1 drop column nw;
+ALTER TABLE
+select * from pt;
+id|r
+1|(a)
+(1 row)
+alter table r1 drop column e cascade;
+ALTER TABLE
+select * from pt;
+id|r
+1|()
+(1 row)
+select r, d, late, ra from r2 where id in (5,6) order by id;
+r|d|late|ra
+()|()|()|{(),NULL,()}
+()|()|()|{(),NULL,()}
+(2 rows)

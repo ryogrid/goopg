@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -49,6 +50,8 @@ const (
 	// so an unknown operator's lifecycle assumptions are never
 	// violated.
 	rescanRebuild
+	// rescanReplay: the plan is a Materialize, which returns its rows again.
+	rescanReplay
 )
 
 // subPlanHandle is the per-sublink execution state, keyed by the
@@ -61,7 +64,6 @@ type subPlanHandle struct {
 	cacheable bool
 	opOpen    bool // op has been Opened and not yet Closed
 	built     bool // op is non-nil and usable
-	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
 	// foreign ends the foreign scans of a plan whose operators stay.
 	foreign foreignScanOwner
 }
@@ -88,6 +90,8 @@ func subPlanExprVolatile(e optimizer.Expr, ctx *Context) bool {
 		switch x := sub.(type) {
 		case *optimizer.MergeActionExpr, *optimizer.MergeWholeRowRef, *optimizer.ReturningExpr:
 			vol = true // of the current row, which is no parameter
+		case *optimizer.TableOidExpr:
+			vol = vol || x.Returned
 		case *optimizer.FuncCall:
 			name := strings.ToLower(x.Name)
 			if catalog.FuncNameIsVolatile(name) {
@@ -185,6 +189,13 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			// (rows/idx cleared, child re-drained); the tree's kind is
 			// then decided by the child.
 			walk(x.Child)
+		case *optimizer.DistinctOn:
+			walk(x.Child)
+		case *optimizer.CTEScan: // a recursive query has nodes that are not modelled
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
 		case *optimizer.WindowAgg:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
@@ -202,6 +213,21 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			}
 			walk(x.Left)
 			walk(x.Right)
+		case *optimizer.Materialize:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
+		case *optimizer.Memoize:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
+		case *optimizer.Result:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Child)
 		case *optimizer.SetOp:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
@@ -245,7 +271,12 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			kind = rescanRebuild
 		}
 	}
-	walk(n)
+	if m, ok := n.(*optimizer.Materialize); ok { // keepSubPlanRows
+		walk(m.Child)
+		kind = rescanReplay
+	} else {
+		walk(n)
+	}
 	if cacheable && subPlanContainsVolatile(n, ctx) {
 		cacheable = false
 	}
@@ -254,14 +285,14 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 
 // getSubPlanHandle returns (allocating on first use) the handle for
 // sublink key whose inner plan is plan.
-func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, forExists bool) *subPlanHandle {
+func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node) *subPlanHandle {
 	if ctx.SubPlanHandles == nil {
 		ctx.SubPlanHandles = make(map[optimizer.Expr]*subPlanHandle)
 	}
 	h, ok := ctx.SubPlanHandles[key]
 	if !ok {
 		kind, cacheable := classifySubPlan(plan, ctx)
-		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable, forExists: forExists}
+		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable}
 		if kind != rescanRebuild {
 			h.foreign.begin(ctx, appendForeignScans(nil, plan))
 		}
@@ -274,8 +305,8 @@ func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 // by key (with inner plan `plan`) may be served from a value cache.
 // Only meaningful for CORRELATED sublinks — non-correlated ones follow
 // InitPlan semantics and cache unconditionally (see the file comment).
-func subPlanResultCacheable(ctx *Context, key optimizer.Expr, plan optimizer.Node, forExists bool) bool {
-	return getSubPlanHandle(ctx, key, plan, forExists).cacheable
+func subPlanResultCacheable(ctx *Context, key optimizer.Expr, plan optimizer.Node) bool {
+	return getSubPlanHandle(ctx, key, plan).cacheable
 }
 
 // acquireSubPlanOp returns an OPEN operator for the sublink's inner
@@ -291,19 +322,14 @@ func subPlanResultCacheable(ctx *Context, key optimizer.Expr, plan optimizer.Nod
 // Rebuilds; a reOpen or Close+Open of the retained tree counts as
 // Rescans (no Build() ran — Close+Open reconstructs runtime state only,
 // which is what upstream's ExecReScan does for hash state too).
-func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, forExists bool) (Operator, func(), error) {
+func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node) (Operator, func(), error) {
 	stat := ctx.subPlanStat(key)
-	h := getSubPlanHandle(ctx, key, plan, forExists)
+	h := getSubPlanHandle(ctx, key, plan)
 	noop := func() {}
 	if !h.built {
 		op, err := buildNode(plan, deformBoundNone, ctx.explainScope)
 		if err != nil {
 			return nil, nil, err
-		}
-		if forExists {
-			if lop, ok := op.(*lockRowsOp); ok {
-				lop.maxDrain = 1
-			}
 		}
 		h.op = op
 		h.built = true
@@ -323,7 +349,7 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	case rescanReOpen:
 		stat.Rescans++
 		if err := h.op.Open(ctx); err != nil {
-			h.close()
+			_ = h.close()
 			return nil, nil, err
 		}
 		h.opOpen = true
@@ -331,25 +357,35 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 		stat.Rescans++
 		if h.opOpen {
 			keepHashTables(h.op, true)
-			_ = h.op.Close()
+			if err := h.op.Close(); err != nil {
+				_ = h.close()
+				return nil, nil, err
+			}
 			h.opOpen = false
 		}
 		if err := h.op.Open(ctx); err != nil {
-			h.close()
+			_ = h.close()
 			return nil, nil, err
 		}
 		h.opOpen = true
+	case rescanReplay:
+		r, ok := h.op.(rescannable)
+		if !ok || planMaterializeOp(h.op) == nil {
+			return nil, nil, fmt.Errorf("SubPlan: no materializeOp was built")
+		}
+		stat.Rescans++
+		if err := r.Rescan(); err != nil {
+			_ = h.close()
+			return nil, nil, err
+		}
 	default: // rescanRebuild
-		h.close()
+		if err := h.close(); err != nil {
+			return nil, nil, err
+		}
 		stat.Rebuilds++
 		op, err := buildNode(plan, deformBoundNone, ctx.explainScope)
 		if err != nil {
 			return nil, nil, err
-		}
-		if forExists {
-			if lop, ok := op.(*lockRowsOp); ok {
-				lop.maxDrain = 1
-			}
 		}
 		h.op = op
 		h.built = true
@@ -365,30 +401,43 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 }
 
 // close tears down the handle's operator (idempotent).
-func (h *subPlanHandle) close() {
+func (h *subPlanHandle) close() error {
+	var err error
 	if h.built && h.op != nil {
 		keepHashTables(h.op, false)
-		_ = h.op.Close()
+		err = h.op.Close()
 	}
-	h.foreign.end()
+	if ferr := h.foreign.end(); err == nil {
+		err = ferr
+	}
 	h.op = nil
 	h.built = false
 	h.opOpen = false
+	return err
 }
 
 // CloseSubPlans closes every SubPlan handle's operator tree and those of the
 // WITH queries, and clears the tables. Called at the statement-dispatch teardown seam (simple and
 // extended protocol paths); Operator.Close never releases heavyweight
 // locks (design bundle ch.04 §10.5), so this is lock-safe at any point
-// after execution. Idempotent and nil-safe.
-func (c *Context) CloseSubPlans() {
-	if c == nil {
-		return
+// after execution. Idempotent and nil-safe. The error is the first of a foreign
+// scan's end, and one of the statement.
+func (c *Context) CloseSubPlans() error {
+	if c == nil || len(c.startedCTEs) == 0 && len(c.SubPlanHandles) == 0 {
+		return nil
 	}
-	c.startedCTEs.close(nil)
+	var first error
+	note := func(err error) {
+		if first == nil && err != nil {
+			first = err
+			c.NoteStatementFailed()
+		}
+	}
+	note(c.startedCTEs.close(nil))
 	c.startedCTEs = nil
 	for _, h := range c.SubPlanHandles {
-		h.close()
+		note(h.close())
 	}
 	c.SubPlanHandles = nil
+	return first
 }

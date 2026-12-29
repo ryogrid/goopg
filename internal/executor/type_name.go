@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 )
 
@@ -108,6 +109,18 @@ func splitTypeName(t parser.ColumnType) parser.ColumnType {
 		t.Schema, t.Name = schema, name
 	}
 	return t
+}
+
+// typeLookupName is the name that the catalog's registries of types know.
+func typeLookupName(n parser.ObjectName) string {
+	_, name := sqlkeywords.QualifyTypeName(n.Schema, n.Name)
+	return name
+}
+
+// spelledUserType is how a type of the user in the schema ns is written in
+// goopg's catalog entries.
+func spelledUserType(im *catalog.InMemory, ns uint32, name string) string {
+	return typeLookupName(parser.ObjectName{Schema: cmpOrPublic(im.SchemaNameForOID(ns)), Name: name})
 }
 
 // typeNameText is TypeNameToString.
@@ -299,8 +312,8 @@ func checkDeclaredCollation(ctx *Context, d *plpgsql.Declaration, r *catalog.Rou
 	fail := func(code, format string, args ...any) *plpgsql.SyntaxError {
 		return &plpgsql.SyntaxError{Code: code, Message: fmt.Sprintf(format, args...), NoPos: true, Near: d.Pos()}
 	}
-	if im, ok := underlyingInMemory(ctx.Catalog); ok && im.CollationOIDByName(d.Collate.Name) == 0 {
-		return fail("42704", "collation \"%s\" for encoding \"UTF8\" does not exist", d.Collate)
+	if _, err := collationOID(ctx, 0, d.Collate); err != nil {
+		return fail(err.(*ExecError).Code, "%s", err.(*ExecError).Message)
 	}
 	if d.TypeOf == nil {
 		c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
@@ -362,12 +375,19 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 	return t, nil
 }
 
-// pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema.
+// pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema nor a table.
 func pgTypeofOID(ctx *Context, cat catalog.Catalog, name string) uint32 {
 	if ctx != nil && ctx.Catalog != nil && strings.Contains(name, ".") {
 		if oid := functionCatalog(ctx).StoredTypeOID(name); oid != 0 {
 			return oid
 		}
 	}
-	return pgTypeofOIDForName(cat, name)
+	oid := pgTypeofOIDForName(cat, name)
+	if oid == catalog.OIDText && name != "text" && ctx != nil && ctx.Catalog != nil {
+		// The row type of a table is none of the registries there.
+		if row := functionCatalog(ctx).StoredTypeOID(name); row != 0 {
+			return row
+		}
+	}
+	return oid
 }

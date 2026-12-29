@@ -51,6 +51,13 @@ func jsonTypeOf(ctx *Context, typ catalog.Type) (jsonType, error) {
 	case "json", "jsonb":
 		t.cat = jsonJSON
 	case "record":
+		if r := typ.Record; r != nil {
+			t.cat = jsonComposite
+			for i, name := range r.Names {
+				t.fields = append(t.fields, catalog.Column{Name: name, Type: r.Types[i]})
+			}
+			return t, nil
+		}
 		return t, &ExecError{Code: "0A000", Message: "cannot make JSON of a record whose fields are not known here",
 			Hint: "Use a named composite type, or make the JSON value where the row is made."}
 	case "", "unknown", "text", "varchar", "bpchar", "char", "name":
@@ -381,7 +388,7 @@ func evalToJSON(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context)
 		return Datum{}, err
 	}
 	if name == "to_jsonb" {
-		s, err := canonicalizeJSONB(b.String())
+		s, err := canonicalizeJSONB(ctx, b.String())
 		if err != nil {
 			return Datum{}, err
 		}
@@ -476,7 +483,7 @@ func evalJSONBuild(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if !jsonb {
 		return NewStringDatum(b.String()), nil
 	}
-	s, err := canonicalizeJSONB(b.String())
+	s, err := canonicalizeJSONB(ctx, b.String())
 	if err != nil {
 		return Datum{}, err
 	}
@@ -565,7 +572,7 @@ func (s *jsonAggState) add(ctx *Context, call *optimizer.AggregateCall, first, s
 	}
 	p.value = b.String()
 	if agg.JSONB {
-		if p.value, err = canonicalizeJSONB(p.value); err != nil {
+		if p.value, err = canonicalizeJSONB(ctx, p.value); err != nil {
 			return false, err
 		}
 	}

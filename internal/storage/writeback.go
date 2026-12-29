@@ -1,6 +1,11 @@
 package storage
 
-import "sync/atomic"
+import (
+	"cmp"
+	"slices"
+	"sync"
+	"sync/atomic"
+)
 
 // writeback.go implements pg_stat_io's writeback/writeback_time columns
 // (M0122-0003 follow-up; see .ralph/deferral_ledger.md 2026-07-05 row on
@@ -12,29 +17,15 @@ import "sync/atomic"
 // to WRITEBACK_MAX_PENDING_FLUSHES per-relation-segment ranges, and issues
 // sync_file_range(2) once *_flush_after pages have accumulated.
 //
-// goopg simplifies the accounting to a single running page counter per
-// context (no multi-range coalescing) that triggers one SyncFileRangeHint
-// call, over the just-written relation's current extent, once the
-// threshold is crossed — a real kernel write-behind hint at the real
-// GUC-configured cadence, not a fabricated counter. The simplification
-// (one relation per hint instead of a coalesced batch across whichever
-// relations were touched since the last hint) is recorded in the deferral
-// ledger. (The sibling "background writer/checkpointer writes/write_bytes/
-// write_time stay 0" simplification this file's doc comment used to name is
-// now closed — see Pool.sharedBgwriterWrittenCount/sharedCheckpointWrittenCount
-// in bufpool.go and their OnBgwriterWriteWait/Done/OnCheckpointerWriteWait/Done
-// hooks, a distinct real counter from this file's writeback-hint accounting.)
-// writeback_time is added separately by the caller's
-// On*WritebackDone hook (initdb.Open), which measures the real elapsed
-// time around SyncFileRangeHint the same way OnFlushDone/OnExtendDone
-// measure write_time/extend_time.
-func (p *Pool) accountCheckpointerWrite(rel RelFileNode) {
-	p.accountWrite(rel, p.checkpointFlushAfterBlocks.Load(), &p.pendingCheckpointFlushBlocks,
+// writeback_time is added separately by the caller's On*WritebackDone hook
+// (initdb.Open), as for write_time and extend_time.
+func (p *Pool) accountCheckpointerWrite(tag BufferTag) {
+	p.accountWrite(tag, p.checkpointFlushAfterBlocks.Load(), &p.checkpointWriteback,
 		&p.sharedCheckpointWritebackCount, p.OnCheckpointerWritebackWait, p.OnCheckpointerWritebackDone)
 }
 
-func (p *Pool) accountBgwriterWrite(rel RelFileNode) {
-	p.accountWrite(rel, p.bgwriterFlushAfterBlocks.Load(), &p.pendingBgwriterFlushBlocks,
+func (p *Pool) accountBgwriterWrite(tag BufferTag) {
+	p.accountWrite(tag, p.bgwriterFlushAfterBlocks.Load(), &p.bgwriterWriteback,
 		&p.sharedBgwriterWritebackCount, p.OnBgwriterWritebackWait, p.OnBgwriterWritebackDone)
 }
 
@@ -45,14 +36,14 @@ func (p *Pool) accountBgwriterWrite(rel RelFileNode) {
 // process-wide default set at boot / by a caller with no per-session
 // context (M0122-0003 writeback follow-up, "backend_flush_after applied
 // process-wide" simplification).
-func (p *Pool) accountBackendWrite(rel RelFileNode) {
+func (p *Pool) accountBackendWrite(tag BufferTag) {
 	threshold := p.backendFlushAfterBlocks.Load()
 	if p.BackendFlushAfterOverride != nil {
 		if n, ok := p.BackendFlushAfterOverride(); ok {
 			threshold = n
 		}
 	}
-	p.accountWrite(rel, threshold, &p.pendingBackendFlushBlocks,
+	p.accountWrite(tag, threshold, &p.backendWriteback,
 		&p.sharedBackendWritebackCount, p.OnBackendWritebackWait, p.OnBackendWritebackDone)
 }
 
@@ -62,27 +53,72 @@ func (p *Pool) accountBackendWrite(rel RelFileNode) {
 // parameters rather than a context enum so each call site stays a plain,
 // greppable, independently-labelled method matching this package's
 // existing per-context counter style.
-func (p *Pool) accountWrite(rel RelFileNode, threshold int32, pendingBlocks *atomic.Int64,
+func (p *Pool) accountWrite(tag BufferTag, threshold int32, wb *writebackContext,
 	writebackCount *atomic.Int64, onWait, onDone func()) {
 	if threshold <= 0 {
 		return
 	}
-	if pendingBlocks.Add(1) < int64(threshold) {
+	pending := wb.add(tag, int(threshold))
+	if pending == nil {
 		return
 	}
-	pendingBlocks.Store(0)
-
 	if onWait != nil {
 		onWait()
 	}
-	err := p.mgr.SyncFileRangeHint(rel)
+	for _, r := range coalesceWriteback(pending) {
+		if p.mgr.SyncFileRangeHint(r.tag.Rel, r.tag.Block, r.nblocks) == nil {
+			writebackCount.Add(int64(r.nblocks))
+		}
+	}
 	if onDone != nil {
 		onDone()
 	}
-	if err != nil {
-		// ErrWritebackUnsupported (or any real error): no writeback
-		// actually happened, so don't count one.
-		return
+}
+
+// writebackContext is WritebackContext (buf_internals.h).
+type writebackContext struct {
+	mu      sync.Mutex
+	pending []BufferTag
+}
+
+// add is ScheduleBufferTagForWriteback: it returns the blocks to write back, if
+// there are enough now.
+func (wb *writebackContext) add(tag BufferTag, threshold int) []BufferTag {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.pending = append(wb.pending, tag)
+	if len(wb.pending) < threshold {
+		return nil
 	}
-	writebackCount.Add(1)
+	full := wb.pending
+	wb.pending = nil
+	return full
+}
+
+type writebackRange struct {
+	tag     BufferTag // the first block
+	nblocks int
+}
+
+// coalesceWriteback sorts the blocks and joins neighbours, but nothing else, as
+// IssuePendingWritebacks does. Blocks between them that others are filling are
+// not written: with the whole file as the range each round of the bgwriter wrote
+// all pages that a load had just added, and the load waited for it.
+func coalesceWriteback(tags []BufferTag) []writebackRange {
+	slices.SortFunc(tags, func(a, b BufferTag) int {
+		return cmp.Or(cmp.Compare(a.Rel.TblOid, b.Rel.TblOid), cmp.Compare(a.Rel.DBOid, b.Rel.DBOid),
+			cmp.Compare(a.Rel.RelOid, b.Rel.RelOid), cmp.Compare(a.Rel.Fork, b.Rel.Fork), cmp.Compare(a.Block, b.Block))
+	})
+	var out []writebackRange
+	for i, tag := range slices.Compact(tags) {
+		if i > 0 {
+			last := &out[len(out)-1]
+			if last.tag.Rel == tag.Rel && last.tag.Block+BlockNumber(last.nblocks) == tag.Block {
+				last.nblocks++
+				continue
+			}
+		}
+		out = append(out, writebackRange{tag, 1})
+	}
+	return out
 }

@@ -1,0 +1,42 @@
+-- ANALYZE leaves values of more than 1024 bytes out of the lists of pg_stats and counts them as distinct
+create table tw(id int, w text, v text, x text, e text);
+CREATE TABLE
+insert into tw select i, repeat('x', 1700), case when i % 3 = 0 then repeat(chr(65 + i % 26), 1500) else 'n' || i % 5 end, repeat(chr(65 + i % 20), 1019 + i % 3), case when i % 4 = 0 then repeat('y', 1021) end from generate_series(1, 2000) i;
+INSERT 0 2000
+analyze tw;
+ANALYZE
+select attname, null_frac, n_distinct, most_common_vals is null as no_mcv, array_length(most_common_vals::text::text[], 1) as mcv, max(length(u.v)) as longest, histogram_bounds is null as no_hist, correlation from pg_stats left join lateral unnest(most_common_vals::text::text[]) u(v) on true where tablename = 'tw' group by 1, 2, 3, 4, 5, 7, 8 order by 1;
+ attname | null_frac | n_distinct | no_mcv | mcv | longest | no_hist | correlation 
+---------+-----------+------------+--------+-----+---------+---------+-------------
+ e       |      0.75 |      -0.25 | t      |     |         | t       |            
+ id      |         0 |         -1 | t      |     |         | f       |           1
+ v       |         0 |    -0.3355 | f      |   5 |       2 | t       |   0.2008928
+ w       |         0 |         -1 | t      |     |         | t       |            
+ x       |         0 |    -0.3535 | f      |  40 |    1020 | t       | 0.032335185
+(5 rows)
+
+-- A list of a table that is only sampled: values that are far from equally frequent, since the sample is random.
+create table ts(a int, b int); alter table ts alter a set statistics 10, alter b set statistics 10;
+CREATE TABLE
+ALTER TABLE
+insert into ts select case when i % 10 < 6 then i % 7 else i end, case when i % 10 < 9 then i % 3 else i end from generate_series(1, 30000) i;
+INSERT 0 30000
+analyze ts;
+ANALYZE
+select array_length(most_common_vals::text::text[], 1) as mcv from pg_stats where tablename = 'ts' order by attname;
+ mcv 
+-----
+   7
+   3
+(2 rows)
+
+explain (costs off) select t.id from tw t join tw u on t.w = u.w and t.id = u.id;
+                  QUERY PLAN                  
+----------------------------------------------
+ Hash Join
+   Hash Cond: ((t.w = u.w) AND (t.id = u.id))
+   ->  Seq Scan on tw t
+   ->  Hash
+         ->  Seq Scan on tw u
+(5 rows)
+

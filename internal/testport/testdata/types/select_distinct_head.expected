@@ -1,0 +1,51 @@
+-- SELECT and SELECT ALL may have an empty list, SELECT DISTINCT may not.
+create table t (a int, b int);
+CREATE TABLE
+insert into t values (1, 1), (1, 2), (2, 1);
+INSERT 0 3
+select from t;
+--
+(3 rows)
+
+select all from t;
+--
+(3 rows)
+
+select all a from t;
+ a 
+---
+ 1
+ 1
+ 2
+(3 rows)
+
+select distinct from t;
+ERROR:  syntax error at or near "from"
+LINE 1: select distinct from t;
+                        ^
+select distinct from t where a > 0;
+ERROR:  syntax error at or near "from"
+LINE 1: select distinct from t where a > 0;
+                        ^
+select distinct;
+ERROR:  syntax error at or near ";"
+LINE 1: select distinct;
+                       ^
+select distinct on (a) from t;
+ERROR:  syntax error at or near "from"
+LINE 1: select distinct on (a) from t;
+                               ^
+select distinct a from t order by a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+select distinct on (a) a, b from t order by a, b desc;
+ a | b 
+---+---
+ 1 | 2
+ 2 | 1
+(2 rows)
+
