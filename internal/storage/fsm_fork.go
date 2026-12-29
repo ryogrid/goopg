@@ -345,11 +345,7 @@ func ReadFSMFork(path string) ([]uint16, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	if len(data)%BlockSize != 0 {
-		return nil, fmt.Errorf("fsm fork: %q: size %d not a multiple of page size %d", path, len(data), BlockSize)
-	}
-
-	numPages := len(data) / BlockSize
+	numPages := int(wholeBlocks(int64(len(data)))) // without a partial page at the end
 	if numPages == 0 {
 		return nil, nil
 	}

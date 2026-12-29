@@ -793,10 +793,6 @@ func (m *Manager) relFileForTruncate(rel RelFileNode) (*relFile, bool, error) {
 		_ = osFile.Close()
 		return nil, false, fmt.Errorf("stat %s: %w", path, err)
 	}
-	if st.Size()%BlockSize != 0 {
-		_ = osFile.Close()
-		return nil, false, fmt.Errorf("file %s size %d not multiple of %d", path, st.Size(), BlockSize)
-	}
 	f := &relFile{
 		f:              osFile,
 		path:           path,
@@ -805,10 +801,15 @@ func (m *Manager) relFileForTruncate(rel RelFileNode) (*relFile, bool, error) {
 		ignoreChecksum: m.cfg.IgnoreChecksumFailure,
 		onChecksumFail: m.cfg.OnChecksumFailure,
 	}
-	f.nblocks.Store(uint32(st.Size() / BlockSize))
+	f.nblocks.Store(wholeBlocks(st.Size()))
 	m.files[rel] = f
 	return f, true, nil
 }
+
+// wholeBlocks is _mdnblocks (md.c) for a file of size bytes. A partial block at the
+// end, which a crash leaves when the file was being extended, is ignored; the next
+// extension writes over it.
+func wholeBlocks(size int64) uint32 { return uint32(size / BlockSize) }
 
 func (m *Manager) relFile(rel RelFileNode) (*relFile, error) {
 	rel = rel.Canonical()
@@ -831,10 +832,6 @@ func (m *Manager) relFile(rel RelFileNode) (*relFile, error) {
 		_ = osFile.Close()
 		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
-	if st.Size()%BlockSize != 0 {
-		_ = osFile.Close()
-		return nil, fmt.Errorf("file %s size %d not multiple of %d", path, st.Size(), BlockSize)
-	}
 	f := &relFile{
 		f:              osFile,
 		path:           path,
@@ -843,7 +840,7 @@ func (m *Manager) relFile(rel RelFileNode) (*relFile, error) {
 		ignoreChecksum: m.cfg.IgnoreChecksumFailure,
 		onChecksumFail: m.cfg.OnChecksumFailure,
 	}
-	f.nblocks.Store(uint32(st.Size() / BlockSize))
+	f.nblocks.Store(wholeBlocks(st.Size()))
 	m.files[rel] = f
 	return f, nil
 }

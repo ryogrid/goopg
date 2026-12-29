@@ -124,11 +124,7 @@ func readVMFork(path string, verify bool) (masks []uint8, torn bool, err error) 
 	if len(data) == 0 {
 		return nil, false, nil
 	}
-	if len(data)%BlockSize != 0 {
-		return nil, false, fmt.Errorf("vm fork: %q: size %d not a multiple of page size %d", path, len(data), BlockSize)
-	}
-
-	numPages := len(data) / BlockSize
+	numPages := int(wholeBlocks(int64(len(data)))) // without a partial page at the end
 	masks = make([]uint8, 0, numPages*vmMaxHeapPagesPerPage)
 	for i := 0; i < numPages; i++ {
 		pageOff := i * BlockSize
