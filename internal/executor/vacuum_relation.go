@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/parser"
@@ -115,7 +116,7 @@ func (o *vacuumOp) vacuumRelation(vs *parser.VacuumStmt, vt vacuumTarget, rel st
 		Aggressive:       vs.Freeze || vs.Full || vs.DisablePageSkipping,
 		MaxDeadItemBytes: o.maintenanceWorkMemBytes(),
 	}
-	if vt.heapRel == nil {
+	if vt.heapRel == nil || vt.toastOf != nil {
 		tag := ctx.relLockTag(rel)
 		opts.LockForTruncate = TruncateLocker(tag.DB, tag.Rel, ctx.BackendID)
 	}
@@ -140,7 +141,7 @@ func (o *vacuumOp) vacuumRelation(vs *parser.VacuumStmt, vt vacuumTarget, rel st
 	}
 
 	cleanup := indexCleanupFor(vs, tbl)
-	pass := deadItemsPass{ctx: ctx, tbl: tbl, rel: rel, prog: prog,
+	pass := deadItemsPass{ctx: ctx, tbl: tbl, rel: rel, prog: prog, toastOf: vt.toastOf, main: vt.main,
 		vis: vacuum.Visibility{VM: opts.VM, OldestXmin: opts.Horizon}}
 	opts.FlushDeadItems = func(tids []storage.ItemPointer) error {
 		if cleanup == indexCleanupOff {
@@ -150,7 +151,7 @@ func (o *vacuumOp) vacuumRelation(vs *parser.VacuumStmt, vt vacuumTarget, rel st
 	}
 	opts.LastDeadItems = func(stats vacuum.Stats) error {
 		if cleanup == indexCleanupOff ||
-			cleanup == indexCleanupAuto && pass.passes == 0 && o.bypassIndexes(tbl, stats) {
+			cleanup == indexCleanupAuto && pass.passes == 0 && o.bypassIndexes(vt, stats) {
 			return nil
 		}
 		return pass.run(stats.DeadTIDs)
@@ -173,20 +174,15 @@ func (o *vacuumOp) vacuumRelation(vs *parser.VacuumStmt, vt vacuumTarget, rel st
 			// Non-fatal, as for the statistics of ANALYZE: the cleaning is done.
 			_ = persistRelSize(ctx, tbl, int64(tuples), stats.RelPages)
 		}
+		if im, ok := underlyingInMemory(ctx.Catalog); ok && vt.toastOf != nil {
+			im.SetToastState(vt.toastOf, tbl)
+		}
 		reportVacuum(ctx, tbl.OID, int64(max(tuples, 0)), int64(stats.RecentlyDead), start)
 	} else {
 		reportVacuum(ctx, tbl.OID, int64(stats.LiveTuples), int64(stats.RecentlyDead), start)
 	}
 
-	parts := []vacuum.Stats{stats}
-	toast, has, err := VacuumToast(ctx.Pool, ctx.TxnMgr, rel, opts)
-	if has {
-		parts = append(parts, toast)
-	}
-	if err == nil {
-		err = freezing.Finish(parts...)
-	}
-	if err != nil {
+	if err := freezing.Finish(stats); err != nil {
 		return stats, err
 	}
 	// The relcache init files of a PostgreSQL that opens the directory contain
@@ -205,10 +201,10 @@ func reportVacuum(ctx *Context, oid uint32, live, dead int64, start time.Time) {
 
 // bypassIndexes says that there are so few dead items that the indexes are not
 // worth reading (lazy_vacuum). The items stay for a later VACUUM.
-func (o *vacuumOp) bypassIndexes(tbl *catalog.Table, stats vacuum.Stats) bool {
+func (o *vacuumOp) bypassIndexes(vt vacuumTarget, stats vacuum.Stats) bool {
 	const maxItemBytes, pagesFraction = 32 * 1024 * 1024, 0.02
 	if vacuum.DeadItemsBytes(stats.DeadTIDs) >= maxItemBytes ||
-		len(o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) == 0 {
+		vt.toastOf == nil && len(o.ctx.Catalog.IndexesOnTable(vt.tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) == 0 {
 		return false
 	}
 	return float64(deadItemBlocks(stats.DeadTIDs)) < float64(stats.TotalPages)*pagesFraction
@@ -232,6 +228,9 @@ type deadItemsPass struct {
 	prog   *vacuum.Progress
 	vis    vacuum.Visibility
 	passes int
+	// for a TOAST relation
+	toastOf *catalog.Table
+	main    storage.RelFileNode
 }
 
 func (p *deadItemsPass) run(tids []storage.ItemPointer) error {
@@ -259,6 +258,20 @@ func (p *deadItemsPass) run(tids []storage.ItemPointer) error {
 // catalog has on disk (M0145-0008v).
 func (p *deadItemsPass) indexes(tids []storage.ItemPointer) (clean bool, err error) {
 	ctx, tbl := p.ctx, p.tbl
+	vacuumIndex := func(tree *nbtree.BTree) error {
+		_, err := tree.VacuumIndexPagesWith(tids, func(dirtied bool) error {
+			ctx.VacuumDelay.Page(dirtied)
+			return ctx.VacuumDelay.Point()
+		})
+		return err
+	}
+	if p.toastOf != nil {
+		toast, err := ctx.openToast(p.main)
+		if err != nil {
+			return false, err
+		}
+		return true, vacuumIndex(toast.index)
+	}
 	clean = tbl.OID >= firstNormalObjectOID && tbl.Schema != "pg_toast"
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if idx.Method != "btree" {
@@ -274,10 +287,7 @@ func (p *deadItemsPass) indexes(tids []storage.ItemPointer) (clean bool, err err
 		if err != nil {
 			return false, err
 		}
-		if _, err := tree.VacuumIndexPagesWith(tids, func(dirtied bool) error {
-			ctx.VacuumDelay.Page(dirtied)
-			return ctx.VacuumDelay.Point()
-		}); err != nil {
+		if err := vacuumIndex(tree); err != nil {
 			return false, err
 		}
 	}

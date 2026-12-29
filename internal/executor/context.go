@@ -479,6 +479,10 @@ type Context struct {
 	// (index_insert.go).
 	openIndexes *openIndexes
 
+	// toastFiles are the TOAST relations that the statement has opened, by the
+	// file of the table.
+	toastFiles map[storage.RelFileNode]*toastFiles
+
 	// tsConfigs has the text search configurations that the statement uses.
 	tsConfigs map[uint32]*tsearch.Config
 	// keyEncoders are the key images of the types that the statement compares
@@ -1230,6 +1234,8 @@ type Context struct {
 	// (computeIndexReadSets, M0122-0012 C34), published by OpIterator.Open
 	// and copied into worker contexts. Read-only once published.
 	indexReadSets indexReadSets
+	// storedReads are the columns that its scans pass on as they are stored.
+	storedReads storedReads
 }
 
 // SubPlanSiteStats counts what one sublink expression (a

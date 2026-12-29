@@ -39,7 +39,7 @@ func pglzVarlenaDatum(s string) executor.Datum {
 		return executor.NewStringDatum(s)
 	}
 	compressed := pglz.Compress(data)
-	if 8+len(compressed) >= len(data)+4 {
+	if compressed == nil || 8+len(compressed) >= len(data)+4 {
 		// Compression didn't help; store an uncompressed 4-byte varlena.
 		return executor.NewStringDatum(s)
 	}

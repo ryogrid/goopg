@@ -193,7 +193,7 @@ func TestTupleDescAttCacheOffFollowsPGRule(t *testing.T) {
 // about, so it is refused on the ENCODE side where the error can be reported.
 func TestPackedTupleRejectsAToastPointerInAPlainColumn(t *testing.T) {
 	plain := testDesc(t, testCol("a", "int4"))
-	ptr := Datum{Kind: KindToastPointer, Buf: make([]byte, 12)}
+	ptr := testToastPointer()
 	if _, err := FormPackedTuple(plain, Row{ptr}, nil); err == nil {
 		t.Fatal("a TOAST pointer packed into an int4 column was accepted")
 	}
@@ -298,12 +298,17 @@ func packedKindCases() map[DatumKind]packedKindCase {
 			}
 		}, ""},
 		KindToastPointer: {"text",
-			Datum{Kind: KindToastPointer, Buf: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}},
+			testToastPointer(),
 			func(t *testing.T, got Datum) {
-				if len(got.BytesValue()) != 12 || got.BytesValue()[11] != 12 {
+				if got.StringValue() != testToastPointer().StringValue() {
 					t.Errorf("toast pointer = %v", got.BytesValue())
 				}
 			}, ""},
+		KindStored: {"text", Datum{Kind: KindStored, Buf: []byte{7, 1, 2}}, func(t *testing.T, got Datum) {
+			if string(got.BytesValue()) != "\x07\x01\x02" {
+				t.Errorf("stored value = %v", got.BytesValue())
+			}
+		}, ""},
 		KindEnum: {"mood",
 			Datum{Kind: KindEnum, Int: 7, Buf: []byte("shipped")},
 			func(t *testing.T, got Datum) {

@@ -57,9 +57,8 @@ collation everywhere.
   the *send functions; `&&` of a tsquery with a literal says "invalid box value" [PFDW-R1]
 - [ ] P18-203, P18-210 (large and deep statements): the time of planning grows with the square (3000 times `+ 1`: 12.8 s; 500 scalar subqueries:
   more than 20 s), statement_timeout does not end the planning; a malformed record of 20 MB closes the connection [PFDW-R4]
-- [ ] P14-115 TOAST: reads scan the whole TOAST file for each value, old values are never removed, VACUUM of the TOAST relation does nothing;
-  a standby of PostgreSQL, and PostgreSQL started on the directory, crash on out-of-line values (execTuples.c:1087; 63f27f2eb, too) and on
-  jsonb; one such value costs about 2 ms to read (3000 rows, 7.2 MB: 6 s). Branch pfdw3-part-toast, not fully tested [PFDW-R5]
+- [x] P14-115 (by decision of the user on 2026-12-29) TOAST as in PostgreSQL: real pg_toast relations with an index, reads by the index, old values
+  are deleted, VACUUM works on them (design 22). Left: jsonb is stored as text (P18-213), so PostgreSQL cannot read it [PFDW-R23]
 - [ ] P14-114 ON CONFLICT: a killed row keeps its xmin, nobody waits for the speculative token, 40P01 is possible (by reading) [PFDW-R6]
 - [ ] P17-271 bt_index_check of some system indexes checks nothing [PFDW-R5]; P17-272 REINDEX SYSTEM takes no lock on the catalogs (by reading;
   ledger M0095-0004n2e2)
@@ -373,14 +372,14 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-79 [recorded: ledger PFDW-R2] CREATE COLLATION, CONVERSION and TEXT SEARCH objects without a schema go to public, not to the first schema of search_path; ALTER and DROP OPERATOR look the name up twice
 - [x] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
 - [x] P14-88 Arrays, numeric, tsvector, ranges and composites are never stored out of line: a value above 8 kB fails with "not enough free space in page"
-- [ ] P14-87 [recorded: ledger PFDW-R5] (later) Reading an out-of-line value scans the whole TOAST relation (10 s for 1200 values); an index on an enum column is not used for `e > 'z'`; elements of enum arrays compare as text; no index-only scan over INCLUDE columns; `goopg stop` leaves a server whose query does not end
 - [ ] P14-86 [recorded: ledger PFDW-R9] (rights, later) ALTER OPERATOR ... OWNER TO and SET SCHEMA report success and do nothing
 - [ ] P14-81 [recorded: ledger PFDW-R9] (rights, later) DROP and ALTER OPERATOR of a role that owns nothing work on another role's operator: name of a built-in one, or an older operator of the attacker on the search path
-- [ ] P14-82 [recorded: ledger PFDW-R5] (later) The first large INSERT into a table after a start scans its TOAST relation; a row whose large value cannot be read can be neither updated nor deleted; no SELECT from pg_toast tables, pg_column_toast_chunk_id, pg_read_file
 - [x] P14-83 (closed 2026-12-28: the cases below give the answers of PostgreSQL) `BEGIN; DROP TABLE p; ALTER TABLE p_new RENAME TO p;` fails with 42P07
 - [ ] P14-84 [recorded: ledger PFDW-R5] (later) EXCLUDE constraints with operators other than btree `=` and box `&&` are accepted and never checked, nor are those of a directory made by PostgreSQL; half a fix, with P14-22c, P14-22d and P14-5, on branch p22c
 - [x] P14-85 A bitmap heap scan compares enums by their text, does not fetch out-of-line values and leaves out rows that it cannot decode; ON UPDATE CASCADE compares TOAST pointers and changes rows of other keys
-- [ ] P14-66 [recorded: ledger PFDW-R5] TOAST values of deleted and updated rows are never removed
+- [ ] P14-87 [recorded: ledger PFDW-R5] (first part done, design 22) Reading an out-of-line value scanned the whole TOAST relation. Left: an index on an enum column is not used for `e > 'z'`; elements of enum arrays compare as text; no index-only scan over INCLUDE columns; `goopg stop` leaves a server whose query does not end
+- [ ] P14-82 [recorded: ledger PFDW-R5] (first part done, design 22) The first large INSERT after a start scanned the TOAST relation; no SELECT from pg_toast tables. Left, not checked again: a row whose large value cannot be read can be neither updated nor deleted; pg_read_file
+- [x] P14-66 TOAST values of deleted and updated rows are never removed (done with P17-131, design 22)
 - [x] P14-67 Autovacuum works in the database postgres only and does not clean index entries
 - [ ] P14-68 [recorded: ledger PFDW-R6; the UPDATE with IN and the MERGE that were run are right without concurrent writes; EXPLAIN of MERGE lacks the SubPlan] UPDATE and DELETE with IN or EXISTS evaluate the subquery again in the recheck and can change a row that PostgreSQL leaves; MERGE has no row marks for subqueries; UNION ALL members without the join condition are checked against the old row
 - [ ] P14-69 [recorded: ledger PFDW-R5; DROP and TRUNCATE are refused now; the rest was not run] A table with pending events of deferred foreign keys can be dropped, truncated or rewritten; the truncation lock of VACUUM is not in the WAL for standbys; a rollback flushes the WAL
@@ -947,7 +946,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P14-95 A running standby followed only some changes of the primary's catalogs: after TRUNCATE, REINDEX, DROP INDEX, a rewrite by ALTER TABLE or a changed constraint it read index files that were gone ("short read at block"), a changed column type was decoded as the old one, and new indexes were unknown. After its promotion it did not maintain them, so that after the next restart unique indexes and primary keys lacked rows. The catalog is read again from the heaps after such a commit
 - [x] P14-96 In a cluster taken over from PostgreSQL, CREATE EXTENSION, EVENT TRIGGER, PUBLICATION, FOREIGN DATA WRAPPER, SERVER, LANGUAGE and TABLESPACE ended the connection by a panic (names in the catalog's indexes are cstrings), and a sequence that had been altered began again at its start (its file is not named by its OID)
 - [ ] P14-97 [recorded: ledger PFDW-R9] (later, permissions) GRANTs that PostgreSQL has written are not read: `relacl` is NULL on a standby of PostgreSQL and in a cluster taken over from it
-- [ ] P14-98 [recorded: ledger PFDW-R5] (later) `bt_index_check` does not find `pg_toast.pg_toast_N_index` (relation does not exist)
+- [x] P14-98 (done, design 22) `bt_index_check` does not find `pg_toast.pg_toast_N_index` (relation does not exist)
 - [x] P14-89 `DROP SCHEMA` without `CASCADE` dropped a schema that still had members
 - [x] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
 - [x] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
@@ -1023,7 +1022,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-61 count(DISTINCT) and others over a LATERAL subquery that cuts a string out of the outer row gave wrong values
 - [x] P16-62 (done before) Planner settings (enable_hashjoin ...) did not reach statements run by PL/pgSQL EXECUTE
 - [ ] P14-114 ON CONFLICT: a row that loses the race keeps its xmin when it is killed (`heap_abort_speculative` makes it invalid), so another session that inserts the key waits for the whole transaction; and an inserter that meets a speculative row in a second unique index waits for the transaction and not for the speculative token. Both can be a deadlock (40P01) that PostgreSQL does not have (design 10, section 26)
-- [ ] P14-115 A PostgreSQL standby of goopg, or PostgreSQL started on its directory, crashes when it reads a value out of line: the TOAST table is a file beside the table (relfilenode + 100000000) without rows in pg_class, pg_attribute and pg_index and without an index, `reltoastrelid` is 0, and the pointer has goopg's own form (number of chunks) and not `varatt_external`. P14-66 and P14-82 need the same change. Short values, also after a short varlena without padding, and values compressed in line are read
+- [x] P14-115 (done, design 22) A PostgreSQL standby of goopg, or PostgreSQL started on its directory, crashes when it reads a value out of line: the TOAST table is a file beside the table (relfilenode + 100000000) without rows in pg_class, pg_attribute and pg_index and without an index, `reltoastrelid` is 0, and the pointer has goopg's own form (number of chunks) and not `varatt_external`. P14-66 and P14-82 need the same change. Short values, also after a short varlena without padding, and values compressed in line are read
 - [ ] P18-213 The same standby crashes when it reads a jsonb column: goopg stores jsonb as text and not as JsonbContainer
 - [x] P16-89 PL/pgSQL: a whole row of a table whose name is a variable too (`SELECT n::text FROM n` with a variable n) reads the variable; PostgreSQL raises 42702 "column reference is ambiguous". Done: 42702 as in PostgreSQL
 - [x] P15-30 (closed 2026-12-28: the cases below give the answers of PostgreSQL) `row_to_json(x)` of a view with column aliases gives the aliases as names, PostgreSQL the names of the columns of the view

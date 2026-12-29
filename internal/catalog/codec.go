@@ -24,6 +24,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/access/common/varatt"
 )
 
 const (
@@ -1682,15 +1684,13 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 		if off >= len(data) {
 			return nil, fmt.Errorf("pg_statistic col %d: varlena header truncated", col)
 		}
-		// VARATT_IS_1B_E: an external (TOAST pointer) datum. goopg writes a
-		// 13-byte pointer (executor's decodePhysicalPGVarlena sibling); it
-		// carries no inline array to decode.
-		if data[off] == 0x01 {
-			const toastPointerLen = 13
-			if off+toastPointerLen > len(data) {
+		// VARATT_IS_1B_E: an external (TOAST pointer) datum. It carries no
+		// inline array to decode.
+		if varatt.IsExternal(data[off:]) {
+			if off+varatt.PointerSize > len(data) {
 				return nil, fmt.Errorf("pg_statistic col %d: toast pointer truncated", col)
 			}
-			off += toastPointerLen
+			off += varatt.PointerSize
 			return nil, nil
 		}
 		// VARATT_IS_1B: the one-byte short header. Length INCLUDES the header

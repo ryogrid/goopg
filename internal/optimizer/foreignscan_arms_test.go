@@ -60,6 +60,7 @@ var seqScanOnly = map[string]struct {
 	"parallel_hash_build.go:coopDrivingScan":           {1, "no parallel foreign scans"},
 	"parallel_hash_build.go:extractSeqScanFromPlan":    {1, "no parallel foreign scans"},
 	"scan_deform.go:rowMarksFrom":                      {1, "heap tuple deforming"},
+	"index_read_sets.go:walk":                         {1, "a wrapper makes the values itself"},
 	"scan_deform.go:deformSideWidth":                   {1, "for scans with an empty schema"},
 }
 

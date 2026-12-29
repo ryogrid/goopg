@@ -1072,6 +1072,9 @@ func (p *Pool) SetRelTemp(rel RelFileNode, backend uint32) {
 	p.SetRelUnlogged(rel, true)
 }
 
+// RelUnlogged reports whether rel was marked by SetRelUnlogged or SetRelTemp.
+func (p *Pool) RelUnlogged(rel RelFileNode) bool { return p.relSkipsWAL(rel) }
+
 // relSkipsWAL reports whether a change to rel is written without WAL: any
 // fork but the init fork of an UNLOGGED relation.
 func (p *Pool) relSkipsWAL(rel RelFileNode) bool {

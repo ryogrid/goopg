@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -1038,6 +1039,11 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	if err := computeStoredGenerated(ctx, tbl, cols, newRow); err != nil {
 		return err
 	}
+	tup, err := prepareHeapTuple(ctx, rel, cols, newRow)
+	if err != nil {
+		return err
+	}
+	var replaced []varatt.Pointer
 	if found != nil {
 		// heap_update: no new index entries if the new version fits on the page
 		// and no indexed column changes.
@@ -1048,7 +1054,7 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 				t.req = multixact.StatusNoKeyUpdate
 			}
 			if hot {
-				if used, err := tryApplyHOTUpdate(ctx, rel, cols, found.ptr.Block, found.ptr.Offset, newRow); err != nil || used {
+				if used, err := tryApplyHOTUpdate(ctx, rel, cols, found.ptr.Block, found.ptr.Offset, tup, nil); err != nil || used {
 					return err
 				}
 			}
@@ -1056,9 +1062,13 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 		if err := applyStampTuple(t, "update"); err != nil {
 			return err
 		}
+		replaced = t.external
 	}
-	ptr, err := writeHeapRowReturning(ctx, rel, cols, newRow)
+	ptr, err := placeHeapTuple(ctx, rel, tup)
 	if err != nil {
+		return err
+	}
+	if err := toastDeleteReplaced(ctx, rel, cols, replaced, &tup); err != nil {
 		return err
 	}
 	if tbl != nil {

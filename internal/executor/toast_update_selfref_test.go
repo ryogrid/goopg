@@ -10,7 +10,7 @@ import (
 // column of the row being updated (`SET f1 = '-'||f1||'-'`) must evaluate
 // against the real detoasted value, not a raw KindToastPointer datum.
 // Before the fix, the scan row handed to SET-expression evaluation still
-// carried the unresolved 12-byte TOAST pointer, so string concatenation
+// carried the unresolved TOAST pointer, so string concatenation
 // stringified the *pointer* via AppendValueText's `?datum kind=N?`
 // fallback and durably wrote that garbage back as the column's new value
 // — silent, permanent data corruption (not just a display bug: a fresh
@@ -24,7 +24,7 @@ func TestToastUpdateSetSelfReferenceDetoasts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f1 := strings.Repeat("1234567890", 30000) // 300000 bytes, well over ToastThreshold
+	f1 := strings.Repeat("1234567890", 30000) // 300000 bytes, well over the threshold
 	f2 := strings.Repeat("1234567890", 50000) // 500000 bytes
 	insertSQL := "INSERT INTO indtoasttest(descr, f1, f2) VALUES('two-toasted', '" + f1 + "', '" + f2 + "')"
 	if _, err := runQueryWithErr(ctx, insertSQL); err != nil {

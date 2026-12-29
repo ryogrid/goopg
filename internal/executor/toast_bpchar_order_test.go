@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -33,8 +34,6 @@ func TestToastPadsBpcharBeforeDeciding(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
 	defer cleanup()
 
-	// 3000 > ToastThreshold, but only once the padding is counted: the value
-	// as written is a single character.
 	cols := []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
 		{Name: "c", Type: catalog.Type{Name: "char", Args: []int64{3000}}, Ordinal: 1},
@@ -45,36 +44,22 @@ func TestToastPadsBpcharBeforeDeciding(t *testing.T) {
 	}
 
 	row := Row{{Kind: KindInt, Int: 1}, NewStringDatum("x")}
-	out, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	data, external, err := formHeapData(ctx, rel, cols, row, make([]byte, 24))
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatal(err)
 	}
-	if out[1].Kind != KindToastPointer {
-		t.Fatalf("char(3000) holding 'x' was NOT toasted (kind=%v). The padding must be "+
-			"applied before the threshold check, or a wide bpchar is written raw inline "+
-			"and the heap grows 50x past PostgreSQL's", out[1].Kind)
+	// 4 bytes of id and the 45 of pg_column_size(c).
+	if len(data) != 24+4+45 || external {
+		t.Fatalf("char(3000) holding 'x' takes %d bytes, external %v; the padding is not compressed", len(data)-24, external)
+	}
+	if out, err := DecodeRow(cols, data[24:]); err != nil || out[1].StringValue() != fmt.Sprintf("%-3000s", "x") {
+		t.Fatalf("read back %v, %v", out, err)
 	}
 
 	// The input row must not be mutated — every other caller of this function
 	// relies on copy-on-write, and padding in place would be a silent
 	// aliasing bug rather than a loud one.
 	if row[1].StringValue() != "x" {
-		t.Errorf("input row was mutated to %q; ToastLargeColumnsIfNeeded must copy on write",
-			row[1].StringValue())
-	}
-
-	// A NARROW bpchar must still be left alone: padding it cannot push it over
-	// the threshold, and the K41 witnesses this whole task is about
-	// (`customer`/`item`, char(10)/char(16)) are all in this class.
-	narrowCols := []catalog.Column{
-		{Name: "c", Type: catalog.Type{Name: "char", Args: []int64{10}}, Ordinal: 0},
-	}
-	narrow := Row{NewStringDatum("ab")}
-	nOut, err := ToastLargeColumnsIfNeeded(ctx, rel, narrowCols, narrow)
-	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded(narrow): %v", err)
-	}
-	if nOut[0].Kind == KindToastPointer {
-		t.Errorf("char(10) was toasted; a padded narrow bpchar is still far below the threshold")
+		t.Errorf("input row was mutated to %q", row[1].StringValue())
 	}
 }

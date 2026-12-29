@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/adt/ranges"
@@ -77,8 +78,8 @@ func (s *rangeState) elemOID() uint32 { return s.oid }
 func (s *rangeState) arrayTypeOID() uint32 { return s.arrayOID }
 
 func (s *rangeState) decode(t *catalog.Type, data []byte, st array.OutputStyle) (Datum, int, error) {
-	if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
-		return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+	if varatt.IsExternal(data) {
+		return decodeToastPointer(data)
 	}
 	if t.IsArray {
 		st.Elem = &array.ElemReader{Align: catalog.PhysicalTypeAlignName(catalog.Type{Class: t.Class}), Text: func(data []byte) (string, int, error) {

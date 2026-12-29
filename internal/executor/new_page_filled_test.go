@@ -71,7 +71,8 @@ func TestNewPageFilledByOthers(t *testing.T) {
 			return err
 		}},
 		{"toast", func(ctx *Context, rel storage.RelFileNode) error {
-			return writeHeapTupleToRel(ctx, rel, storage.NewHeapTuple(3, 0, make([]byte, 1990)))
+			_, err := writeHeapTupleToRel(ctx, rel, storage.NewHeapTuple(3, 0, make([]byte, 1990)))
+			return err
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,7 +116,7 @@ func TestNewPageFilledByOthers(t *testing.T) {
 // other sessions fill the pages that it found empty. It ended with
 // "ExtendRelationBatch: n=0 must be > 0".
 func TestCopyPagePlanRunsOut(t *testing.T) {
-	rest := []preparedHeapTuple{{make([]byte, 5000)}, {make([]byte, 5000)}}
+	rest := []preparedHeapTuple{{bytes: make([]byte, 5000)}, {bytes: make([]byte, 5000)}}
 	var plan heapPagePlan
 	for i, want := range []int{2, 1, 1, 1} {
 		if n := plan.next(rest, 0, i > 0); n != want {

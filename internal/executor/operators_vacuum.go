@@ -147,6 +147,18 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		if vt.heapRel != nil {
 			rel = *vt.heapRel
 		}
+		if vt.toastOf != nil {
+			_, ok, err := o.vacuumToast(vs, vt, vs.SkipLocked, o.freezeAges(vs))
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
+			} else if vs.Analyze {
+				o.ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot analyze non-tables or special system tables", tbl.Name), "", "", "")
+			}
+			continue
+		}
 		if vs.SkipLocked {
 			if !o.ctx.tryAcquireMaintenanceLock(rel, lmMode) {
 				// Only a relation the user named explicitly produces a WARNING;
@@ -232,10 +244,21 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 		if err := func() error {
 			defer releaseVacuum()
+			if vs.NoProcessMain {
+				return nil
+			}
 			_, err := o.vacuumRelation(vs, vt, rel, o.freezeAges(vs))
 			return err
 		}(); err != nil {
 			return nil, err
+		}
+		if toast, ok := toastTarget(o.ctx, tbl); ok && !vs.NoProcessToast && !vt.idsOnly {
+			if err := o.ctx.commitBetweenRelations(); err != nil {
+				return nil, err
+			}
+			if _, _, err := o.vacuumToast(vs, toast, false, o.freezeAges(vs)); err != nil {
+				return nil, err
+			}
 		}
 
 		// VACUUM (ANALYZE): vacuum() runs analyze_rel on each target right
@@ -299,6 +322,9 @@ type vacuumTarget struct {
 	// statistics stay.
 	idsOnly bool
 	ids     FrozenIDs
+	// toastOf is the table whose TOAST relation tbl is, and main its file.
+	toastOf *catalog.Table
+	main    storage.RelFileNode
 }
 
 func (c *Context) commitBetweenRelations() error {
@@ -362,6 +388,15 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
 			tbl, ok := cat.LookupTable(name)
+			if toast, is := catalog.LookupToastTable(cat, name); !ok && is && im != nil && vacuumPermitted(o.ctx, toast) {
+				if parent, ok := im.ToastParentTable(toast.OID, nsOid); ok {
+					if t, ok := toastTarget(o.ctx, parent); ok {
+						t.explicit = true
+						out = append(out, t)
+					}
+				}
+				continue
+			}
 			if !ok {
 				return nil, &ExecError{Code: "42P01", Pos: vs.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 			}

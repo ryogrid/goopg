@@ -1,0 +1,188 @@
+-- Long values of composite, range and enum types, and of domains over them.
+create type mood as enum ('sad', 'ok', 'happy');
+CREATE TYPE
+create type pair as (a int, b text);
+CREATE TYPE
+create type outerp as (p pair, r text[], m mood);
+CREATE TYPE
+create type textrange as range (subtype = text);
+CREATE TYPE
+create domain dpair as pair check ((value).a > 0);
+CREATE DOMAIN
+create table ut (id int primary key, p pair, o outerp, ps pair[], r textrange, ms mood[], d dpair, mr int4multirange);
+CREATE TABLE
+create function long(n int) returns text language sql immutable as $$ select string_agg(md5(i::text), '') from generate_series(1, n) i $$;
+CREATE FUNCTION
+insert into ut select g, row(g, long(300 + g))::pair, row(row(g, long(200)), array[long(100), null, 'x'], 'ok')::outerp,
+  (select array_agg(row(i, md5(i::text))::pair) from generate_series(1, 400) i), textrange('a' || long(200), 'b' || long(200)),
+  (select array_agg((array['sad','ok','happy'])[i % 3 + 1]::mood) from generate_series(1, 3000 * g) i), row(g, long(250))::pair,
+  (select range_agg(int4range(i * 10, i * 10 + 5)) from generate_series(1, 900) i) from generate_series(1, 3) g;
+INSERT 0 3
+insert into ut values (4, row(1, repeat('x', 50000)), null, null, 'empty', '{}', row(1, repeat('y', 3000)), '{}');
+INSERT 0 1
+\d ut
+                    Table "public.ut"
+ Column |      Type      | Collation | Nullable | Default 
+--------+----------------+-----------+----------+---------
+ id     | integer        |           | not null | 
+ p      | pair           |           |          | 
+ o      | outerp         |           |          | 
+ ps     | pair[]         |           |          | 
+ r      | textrange      |           |          | 
+ ms     | mood[]         |           |          | 
+ d      | dpair          |           |          | 
+ mr     | int4multirange |           |          | 
+Indexes:
+    "ut_pkey" PRIMARY KEY, btree (id)
+
+select id, md5(p::text), md5(o::text), md5(ps::text), md5(r::text), md5(ms::text), md5(d::text), md5(mr::text) from ut order by id;
+ id |               md5                |               md5                |               md5                |               md5                |               md5                |               md5                |               md5                
+----+----------------------------------+----------------------------------+----------------------------------+----------------------------------+----------------------------------+----------------------------------+----------------------------------
+  1 | 0e0c32488bcbfb7f9b997677b483b542 | 0cc81cf1a68ecae40388bf7c40c61b69 | ff064887fdcff59857b33947a8e46a56 | 095d968bd89a758ba60b47302fa7ca65 | 4483dfb1e04e22e5977bb552f7d9620a | 4d993fe3de400e3380d3441bc2d18f1a | 9b61a9333c016024d6e5ad7c35128f96
+  2 | f02892e5309b0bb3f0051b95b3a00bcc | 5cc4efd26b06f51bf5fe307ae2f302e2 | ff064887fdcff59857b33947a8e46a56 | 095d968bd89a758ba60b47302fa7ca65 | c76d09a7d841b5efe49fabf04fcfc914 | d3974ca47400c7268927cff878c6e264 | 9b61a9333c016024d6e5ad7c35128f96
+  3 | 60337768ddf2dbae74a6ada44c345144 | 74aab034a708a589b09f393c752786bd | ff064887fdcff59857b33947a8e46a56 | 095d968bd89a758ba60b47302fa7ca65 | 413db69adb29ad0c4f5067590ae58ff1 | 0f4f9b3e630f0c16f2238ef50e51bdfa | 9b61a9333c016024d6e5ad7c35128f96
+  4 | 2adee7ed85df1aebd521e5ac4038e1d8 |                                  |                                  | a2e4822a98337283e39f7b60acf85ec9 | 99914b932bd37a50b983c5e7c90ae93b | 71d1abdd36f967b720a07e58a56558b4 | 99914b932bd37a50b983c5e7c90ae93b
+(4 rows)
+
+select id, (p).a, length((p).b), length(((o).p).b), ((o).r)[3], (o).m, cardinality(ps), (ps[400]).a, length(lower(r)), ms[2999], length((d).b), upper(mr) from ut order by id;
+ id | a | length | length | r | m  | cardinality |  a  | length |  ms   | length | upper 
+----+---+--------+--------+---+----+-------------+-----+--------+-------+--------+-------
+  1 | 1 |   9632 |   6400 | x | ok |         400 | 400 |   6401 | happy |   8000 |  9005
+  2 | 2 |   9664 |   6400 | x | ok |         400 | 400 |   6401 | happy |   8000 |  9005
+  3 | 3 |   9696 |   6400 | x | ok |         400 | 400 |   6401 | happy |   8000 |  9005
+  4 | 1 |  50000 |        |   |    |             |     |        |       |   3000 |      
+(4 rows)
+
+select id, pg_column_compression(p), pg_column_compression(ms), pg_column_compression(d), pg_column_size(p) < 1000 from ut order by id;
+ id | pg_column_compression | pg_column_compression | pg_column_compression | ?column? 
+----+-----------------------+-----------------------+-----------------------+----------
+  1 |                       | pglz                  |                       | f
+  2 |                       | pglz                  |                       | f
+  3 |                       | pglz                  |                       | f
+  4 | pglz                  |                       | pglz                  | t
+(4 rows)
+
+select count(distinct chunk_id) from (select pg_column_toast_chunk_id(p) as chunk_id from ut union all select pg_column_toast_chunk_id(ps) from ut union all select pg_column_toast_chunk_id(r) from ut) x;
+ count 
+-------
+     9
+(1 row)
+
+-- An UPDATE keeps what it does not change; a new value takes the place of the old one.
+create temp table was as select id, pg_column_toast_chunk_id(p) as p, pg_column_toast_chunk_id(ps) as ps from ut;
+SELECT 4
+update ut set p.a = 77 where id = 2;
+UPDATE 1
+update ut set d = row(9, long(260)) where id = 3;
+UPDATE 1
+select u.id, pg_column_toast_chunk_id(u.p) = w.p as p, pg_column_toast_chunk_id(u.ps) = w.ps as ps from ut u join was w using (id) order by id;
+ id | p | ps 
+----+---+----
+  1 | t | t
+  2 | f | t
+  3 | t | t
+  4 |   | 
+(4 rows)
+
+select id, (p).a, md5((p).b), (d).a, length((d).b) from ut order by id;
+ id | a  |               md5                | a | length 
+----+----+----------------------------------+---+--------
+  1 |  1 | 68b7488f482b0af5aa36ca33eada3804 | 1 |   8000
+  2 | 77 | 2e2908ce4aee8051673a45a81c854b58 | 2 |   8000
+  3 |  3 | 7e01b44c7a8cc902da45822489b224cb | 9 |   8320
+  4 |  1 | cee2229b94417b1693618845d0eacc55 | 1 |   3000
+(4 rows)
+
+-- Comparison, sorting, joins and grouping read the values.
+select count(*) from ut x join ut y on x.p = y.p;
+ count 
+-------
+     4
+(1 row)
+
+select id from ut order by p desc, id;
+ id 
+----
+  2
+  3
+  4
+  1
+(4 rows)
+
+select count(*) from (select distinct o, ps, r from ut) x;
+ count 
+-------
+     4
+(1 row)
+
+select a.id, b.id from ut a join ut b on a.r && b.r order by 1, 2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  1 |  3
+  2 |  1
+  2 |  2
+  2 |  3
+  3 |  1
+  3 |  2
+  3 |  3
+(9 rows)
+
+select u.id, pg_column_compression(u.ms), pg_column_size(u.r) from ut u join was w using (id) order by id;
+ id | pg_column_compression | pg_column_size 
+----+-----------------------+----------------
+  1 | pglz                  |          12818
+  2 | pglz                  |          12818
+  3 | pglz                  |          12818
+  4 |                       |              6
+(4 rows)
+
+-- A label and an attribute change after the values were stored.
+alter type mood rename value 'ok' to 'fine';
+ALTER TYPE
+alter type pair add attribute c int;
+ALTER TYPE
+select id, (o).m, ms[2], (p).c, length((p).b) from ut order by id;
+ id |  m   |  ms   | c | length 
+----+------+-------+---+--------
+  1 | fine | happy |   |   9632
+  2 | fine | happy |   |   9664
+  3 | fine | happy |   |   9696
+  4 |      |       |   |  50000
+(4 rows)
+
+update ut set d = row(0, long(200), 1) where id = 1;
+ERROR:  value for domain dpair violates check constraint "dpair_check"
+insert into ut (id, ps) select 5, ps from ut where id = 1;
+INSERT 0 1
+create table ut2 as select * from ut;
+SELECT 5
+select (select md5(string_agg(x::text, ',' order by id)) from ut x) = (select md5(string_agg(x::text, ',' order by id)) from ut2 x);
+ ?column? 
+----------
+ t
+(1 row)
+
+delete from ut where id < 3;
+DELETE 2
+vacuum ut;
+VACUUM
+select id, md5(ps::text), md5(d::text) from ut order by id;
+ id |               md5                |               md5                
+----+----------------------------------+----------------------------------
+  3 | 3f1d7db3879ffadfd09d3ae8c2cf6805 | e9a7e5059445f78fd54e8869a00c3cc7
+  4 |                                  | 6d766b12ac961864a7826f5836bb141e
+  5 | 3f1d7db3879ffadfd09d3ae8c2cf6805 | 
+(3 rows)
+
+vacuum full ut;
+VACUUM
+select id, md5(ps::text), md5(d::text) from ut order by id;
+ id |               md5                |               md5                
+----+----------------------------------+----------------------------------
+  3 | 3f1d7db3879ffadfd09d3ae8c2cf6805 | e9a7e5059445f78fd54e8869a00c3cc7
+  4 |                                  | 6d766b12ac961864a7826f5836bb141e
+  5 | 3f1d7db3879ffadfd09d3ae8c2cf6805 | 
+(3 rows)
+

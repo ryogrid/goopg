@@ -45,7 +45,13 @@ func TestPort_ForeignPartitionScripts(t *testing.T) {
 	runOracleScripts(t, "foreign_partitions")
 }
 
-func runOracleScripts(t *testing.T, dir string) {
+// TestPort_DecodingScripts does the same for testdata/decoding: test_decoding with
+// values out of line.
+func TestPort_DecodingScripts(t *testing.T) {
+	runOracleScripts(t, "decoding", "wal_level = logical")
+}
+
+func runOracleScripts(t *testing.T, dir string, conf ...string) {
 	if testing.Short() {
 		t.Skip("skipping cluster test in short mode")
 	}
@@ -63,6 +69,9 @@ func runOracleScripts(t *testing.T, dir string) {
 				t.Fatal(err)
 			}
 			n := tapnode.NewGoopg(t, repo, "main")
+			for _, c := range conf {
+				n.AppendConf(c)
+			}
 			n.Start()
 			cmd := n.PSQLCommandsCmd(n.ConnStr())
 			cmd.Args = append(cmd.Args, "-a")

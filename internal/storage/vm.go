@@ -406,8 +406,12 @@ func PageAllVisible(p Page, horizon TransactionID) bool {
 		// all-visible — the conservative direction needs no multixact resolution
 		// (resolving could only ever mark MORE pages all-visible, and an
 		// all-locker multi already carries LOCK_ONLY, so it is handled below).
-		if t.Header.Xmax != InvalidTransactionID && !IsHeapTupleLockOnly(t.Header.Infomask) {
-			return false
+		if x := t.Header.Xmax; x != InvalidTransactionID && !IsHeapTupleLockOnly(t.Header.Infomask) {
+			aborted := t.Header.Infomask&HeapXmaxInvalid != 0 ||
+				t.Header.Infomask&HeapXmaxIsMulti == 0 && XIDPrecedes(x, horizon) && XidCommitted != nil && !XidCommitted(x)
+			if !aborted {
+				return false
+			}
 		}
 	}
 	return true

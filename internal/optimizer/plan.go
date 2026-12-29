@@ -3494,12 +3494,12 @@ func (n *FromRegexpSplitToTable) Output() Schema { return n.schema }
 // arguments; the executor op resolves the relation, walks its heap blocks
 // through the committed internal/amcheck engine (VerifyHeapRelation), and emits
 // one (blkno, offnum, attnum, msg) row per structural-corruption finding. The
-// remaining SRF arguments (on_error_stop, check_toast, skip) are accepted by the
-// parser but have no effect — check_toast is goopg-divergent (see 0110-0005) and
-// the others do not change which structural checks run. M0110-0003.
+// SRF arguments on_error_stop and skip are accepted by the parser but have no
+// effect. M0110-0003.
 type VerifyHeapam struct {
 	pos        int
 	Arg        Expr // the regclass relation argument (required)
+	CheckToast Expr // check_toast bool (optional, nil = false)
 	StartBlock Expr // startblock int8 (optional, nil = whole relation)
 	EndBlock   Expr // endblock int8 (optional, nil = whole relation)
 	schema     Schema

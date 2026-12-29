@@ -607,6 +607,10 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	if frozenXID != 0 {
 		frozenXID, frozenMXID = max(frozenXID, int64(tbl.RelFrozenXID)), max(frozenMXID, int64(tbl.RelMinMXID))
 	}
+	reltoastrelid := int64(tbl.PGToastRelOID)
+	if tbl.HasToast {
+		reltoastrelid = int64(tbl.ToastOID())
+	}
 	return Row{
 		NewIntDatum(int64(tbl.OID)), // oid
 		NewStringDatum(tbl.Name),    // relname (name)
@@ -621,7 +625,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(0),                                  // reltuples (float4 here; stored 0 == 0.0)
 		NewIntDatum(0),                                  // relallvisible
 		NewIntDatum(0),                                  // relallfrozen
-		NewIntDatum(int64(tbl.PGToastRelOID)),           // reltoastrelid (0 for goopg's own)
+		NewIntDatum(reltoastrelid),
 		NewBoolDatum(pgClassRelhasindex(cat, tbl)),      // relhasindex (M0130-S11.6 — see the note above)
 		NewBoolDatum(false),                             // relisshared
 		NewStringDatum(relpersistence),                  // relpersistence

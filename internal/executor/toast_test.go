@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"strconv"
@@ -10,7 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/access/common/pglz"
+	"github.com/goopg/goopg/internal/access/common/varatt"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -29,6 +30,29 @@ func incompressibleString(n int) string {
 		b[i] = byte(33 + (x % 94)) // printable ASCII 33..126
 	}
 	return string(b)
+}
+
+// toastRow is row as it is read from its tuple: a value that went out of line is a
+// pointer.
+func toastRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row Row) (Row, error) {
+	data, _, err := formHeapData(ctx, rel, cols, row, make([]byte, 24))
+	if err != nil {
+		return nil, err
+	}
+	return DecodeRow(cols, data[24:])
+}
+
+func testToastPointer() Datum {
+	return NewToastPointerDatum(varatt.NewPointer(5000, 5000, false, 1, 2).Append(nil))
+}
+
+// hotUpdate is an UPDATE of the tuple to row by tryApplyHOTUpdate.
+func hotUpdate(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, blk storage.BlockNumber, slot uint16, row Row) (bool, error) {
+	tup, err := prepareHeapTuple(ctx, rel, cols, row)
+	if err != nil {
+		return false, err
+	}
+	return tryApplyHOTUpdate(ctx, rel, cols, blk, slot, tup, nil)
 }
 
 // newToastFixture creates a test context suitable for TOAST tests.
@@ -85,7 +109,7 @@ func TestToastRoundTripDoD(t *testing.T) {
 	}
 }
 
-// TestToastInlineSmallValue verifies that small values (below ToastThreshold)
+// TestToastInlineSmallValue verifies that small values (below the threshold)
 // are stored inline in the main heap — no TOAST relation is involved.
 func TestToastInlineSmallValue(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
@@ -125,7 +149,7 @@ func TestToastMultipleChunks(t *testing.T) {
 	}
 
 	// Exactly 3 chunks: 3 * ToastMaxChunkSize bytes.
-	threeChunks := strings.Repeat("A", 3*ToastMaxChunkSize)
+	threeChunks := incompressibleString(3 * ToastMaxChunkSize)
 
 	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "chunk_test"})
 	rel := ctx.Catalog.RelFileNode(tbl)
@@ -280,14 +304,14 @@ func TestToastByteaRoundTrip(t *testing.T) {
 	}
 }
 
-// toastPointerCompressed reports whether a 12-byte TOAST pointer's
-// num_chunks word has the compressed flag set.
-func toastPointerCompressed(t *testing.T, ptr []byte) bool {
+// parsePointer reads the pointer of a value that went out of line.
+func parsePointer(t *testing.T, d Datum) varatt.Pointer {
 	t.Helper()
-	if len(ptr) != 12 {
-		t.Fatalf("TOAST pointer: want 12 bytes, got %d", len(ptr))
+	ptr, err := varatt.ParsePointer(d.BytesValue())
+	if d.Kind != KindToastPointer || err != nil {
+		t.Fatalf("kind %d, %v; want a TOAST pointer", d.Kind, err)
 	}
-	return binary.BigEndian.Uint32(ptr[8:12])&toastCompressedFlag != 0
+	return ptr
 }
 
 // TestToastCompressionRoundTrip pins DU-002 slice 183 (unimplemented_feat
@@ -304,32 +328,37 @@ func TestToastCompressionRoundTrip(t *testing.T) {
 	const rawLen = 40960
 	compressible := strings.Repeat("goopg-toast-", rawLen/12+1)[:rawLen]
 
-	toastRel := ToastRelFor(storage.RelFileNode{DBOid: 1, RelOid: 900, Fork: storage.MainFork})
+	mainRel := storage.RelFileNode{DBOid: 1, RelOid: 900, Fork: storage.MainFork}
 
 	// Materialise the writer XID so the chunk tuples we write directly are
 	// visible to our own snapshot on read-back (the SQL write path does this
-	// for us; the low-level toastStore call below does not).
+	// for us; the low-level toastSave call below does not).
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		t.Fatalf("MaterializeWriterXID: %v", err)
 	}
 
 	// Store directly through the low-level path so we can inspect the pointer.
-	blob := pglzMustCompress(t, []byte(compressible))
-	ptr, err := toastStore(ctx, toastRel, blob, true)
+	stored := compressStored(append(binary.LittleEndian.AppendUint32(nil, (4+rawLen)<<2), compressible...))
+	if stored == nil {
+		t.Fatal("the value was not compressed")
+	}
+	toast, err := ctx.openToast(mainRel)
 	if err != nil {
-		t.Fatalf("toastStore compressed: %v", err)
+		t.Fatal(err)
 	}
-	if !toastPointerCompressed(t, ptr) {
-		t.Fatalf("expected compressed flag set in TOAST pointer")
+	pointer, err := toastSave(ctx, toast, stored)
+	if err != nil {
+		t.Fatalf("toastSave: %v", err)
 	}
-	// The compressed blob is far smaller than the raw value, so it fits in a
-	// single chunk — proving compression actually reduced physical storage.
-	numChunks := int(binary.BigEndian.Uint32(ptr[8:12]) &^ toastCompressedFlag)
-	if numChunks != 1 {
-		t.Errorf("compressed 40 KiB value: want 1 chunk, got %d", numChunks)
+	ptr := parsePointer(t, NewToastPointerDatum(pointer))
+	if !ptr.Compressed() || ptr.RawSize != rawLen+4 || ptr.Size() != len(stored)-4 || ptr.ToastRelID != ToastRelFor(mainRel).RelOid {
+		t.Fatalf("pointer %+v for %d bytes stored", ptr, len(stored))
+	}
+	if ptr.Size() > ToastMaxChunkSize {
+		t.Errorf("compressed 40 KiB value: want 1 chunk, got %d bytes", ptr.Size())
 	}
 
-	got, err := DetoastValue(ctx, toastRel, ptr)
+	got, err := DetoastValue(ctx, mainRel, pointer)
 	if err != nil {
 		t.Fatalf("DetoastValue compressed: %v", err)
 	}
@@ -385,39 +414,24 @@ func TestToastStorageExternalSkipsCompression(t *testing.T) {
 		t.Fatalf("MaterializeWriterXID: %v", err)
 	}
 	row := Row{{Kind: KindInt, Int: 1}, NewStringDatum(compressible)}
-	out, err := ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
+	out, err := toastRow(ctx, rel, cols, row)
 	if err != nil {
-		t.Fatalf("ToastLargeColumnsIfNeeded: %v", err)
+		t.Fatalf("toastRow: %v", err)
 	}
 	if out[1].Kind != KindToastPointer {
 		t.Fatalf("expected column toasted, got kind %d", out[1].Kind)
 	}
-	if toastPointerCompressed(t, out[1].BytesValue()) {
+	if parsePointer(t, out[1]).Compressed() {
 		t.Errorf("STORAGE EXTERNAL column must not be compressed")
 	}
 	// Full-fidelity detoast still works for the raw out-of-line value.
-	got, err := DetoastValue(ctx, ToastRelFor(rel), out[1].BytesValue())
+	got, err := DetoastValue(ctx, rel, out[1].BytesValue())
 	if err != nil {
 		t.Fatalf("DetoastValue: %v", err)
 	}
 	if string(got) != compressible {
 		t.Errorf("EXTERNAL raw round-trip mismatch")
 	}
-}
-
-// pglzMustCompress builds the inline-compressed varlena blob for data,
-// failing the test if the value is not actually compressible.
-func pglzMustCompress(t *testing.T, data []byte) []byte {
-	t.Helper()
-	comp := pglz.Compress(data)
-	if comp == nil {
-		t.Fatalf("pglz.Compress returned nil for %d bytes", len(data))
-	}
-	blob := pglz.BuildCompressedVarlena(comp, len(data))
-	if len(blob) >= len(data) {
-		t.Fatalf("test data is not compressible: blob=%d raw=%d", len(blob), len(data))
-	}
-	return blob
 }
 
 // TestToastPointerCodecRoundTrip verifies that a KindToastPointer datum
@@ -427,7 +441,7 @@ func TestToastPointerCodecRoundTrip(t *testing.T) {
 		{Name: "id", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
 		{Name: "data", Type: catalog.Type{Name: "text"}, Ordinal: 1},
 	}
-	ptr := []byte{0, 0, 0, 1, 0, 16, 0, 0, 0, 0, 0, 2} // oid=1, len=1M, chunks=2
+	ptr := testToastPointer().BytesValue()
 	row := Row{
 		{Kind: KindInt, Int: 99},
 		NewToastPointerDatum(ptr),
@@ -452,33 +466,21 @@ func TestToastPointerCodecRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDetoastValueRejectsImplausibleChunkCount(t *testing.T) {
+// A damaged pointer is an error before anything is read or allocated for it.
+func TestDetoastValueRejectsDamagedPointer(t *testing.T) {
 	ctx, cleanup := newToastFixture(t)
 	defer cleanup()
-
-	ptr := make([]byte, 12)
-	binary.BigEndian.PutUint32(ptr[0:4], 1)
-	binary.BigEndian.PutUint32(ptr[4:8], 16)
-	binary.BigEndian.PutUint32(ptr[8:12], maxDetoastChunks+1)
-
-	_, err := DetoastValue(ctx, storage.RelFileNode{DBOid: 1, RelOid: 2, Fork: storage.MainFork}, ptr)
-	if err == nil || !strings.Contains(err.Error(), "implausible chunk count") {
-		t.Fatalf("expected implausible chunk count error, got %v", err)
-	}
-}
-
-func TestDetoastValueRejectsImplausibleTotalLength(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
-
-	ptr := make([]byte, 12)
-	binary.BigEndian.PutUint32(ptr[0:4], 1)
-	binary.BigEndian.PutUint32(ptr[4:8], maxDetoastTotalLen+1)
-	binary.BigEndian.PutUint32(ptr[8:12], 1)
-
-	_, err := DetoastValue(ctx, storage.RelFileNode{DBOid: 1, RelOid: 2, Fork: storage.MainFork}, ptr)
-	if err == nil || !strings.Contains(err.Error(), "implausible total length") {
-		t.Fatalf("expected implausible total length error, got %v", err)
+	good := testToastPointer().BytesValue()
+	for name, damage := range map[string]func(p []byte) []byte{
+		"short":              func(p []byte) []byte { return p[:17] },
+		"tag":                func(p []byte) []byte { p[1] = 1; return p },
+		"negative size":      func(p []byte) []byte { p[5] = 0xff; return p },
+		"stored over actual": func(p []byte) []byte { p[8] = 1; return p },
+	} {
+		_, err := DetoastValue(ctx, storage.RelFileNode{DBOid: 1, RelOid: 2, Fork: storage.MainFork}, damage(bytes.Clone(good)))
+		if err == nil || !strings.Contains(err.Error(), "invalid TOAST pointer") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 
@@ -490,7 +492,7 @@ func restartToastIDs() {
 }
 
 // toastedTable creates a table and returns functions that insert a value for
-// an id, all of one letter, and check the values of all ids so far.
+// an id, each with another first letter, and check the values of all ids so far.
 func toastedTable(t *testing.T, ctx *Context, name string) (rel storage.RelFileNode, insert func(id int64, n int), check func()) {
 	t.Helper()
 	if err := runDDL(t, ctx, "CREATE TABLE "+name+" (id int, v text)"); err != nil {
@@ -501,7 +503,8 @@ func toastedTable(t *testing.T, ctx *Context, name string) (rel storage.RelFileN
 	want := map[int64]string{}
 	insert = func(id int64, n int) {
 		t.Helper()
-		want[id] = strings.Repeat(string(rune('A'+id)), n)
+		// Not to be compressed, and of another first letter for each id.
+		want[id] = string(rune('A'+id)) + incompressibleString(n-1)
 		if err := writeHeapRow(ctx, rel, tbl.Columns, Row{{Kind: KindInt, Int: id}, NewStringDatum(want[id])}); err != nil {
 			t.Fatal(err)
 		}
@@ -559,19 +562,6 @@ func TestToastOIDCounterWraparound(t *testing.T) {
 	}
 }
 
-// A lookup of chunk_ids does not create the file of a relation without values.
-func TestToastIDsWithoutFile(t *testing.T) {
-	ctx, cleanup := newToastFixture(t)
-	defer cleanup()
-	toastRel := storage.RelFileNode{DBOid: 1, RelOid: 999_000_000, Fork: storage.MainFork}
-	if _, err := toastNewID(ctx, toastRel); err != nil {
-		t.Fatal(err)
-	}
-	if ctx.Pool.Exists(toastRel) {
-		t.Error("the TOAST file exists")
-	}
-}
-
 // A chunk whose data cannot be decoded still counts, and one whose chunk_id
 // cannot be read does not keep the scan from those after it.
 func TestToastIDsDamagedChunks(t *testing.T) {
@@ -579,7 +569,7 @@ func TestToastIDsDamagedChunks(t *testing.T) {
 	defer cleanup()
 	rel, insert, _ := toastedTable(t, ctx, "dmg")
 	for id := int64(1); id <= 3; id++ {
-		insert(id, ToastThreshold+1)
+		insert(id, 2100)
 	}
 	used := uint32(toastOIDCounter.Load())
 	damage := func(tupleNo uint16, fn func(tuple []byte)) {
@@ -611,7 +601,11 @@ func TestToastIDsDamagedChunks(t *testing.T) {
 		t.Errorf("value without its chunk is read, want an error")
 	}
 	restartToastIDs()
-	next, err := toastNewID(ctx, ToastRelFor(rel))
+	toast, err := ctx.openToast(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := toastNewID(toast)
 	if err != nil || next <= used {
 		t.Errorf("next chunk_id %d, %v; want one above %d", next, err, used)
 	}

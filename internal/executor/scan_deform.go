@@ -850,7 +850,7 @@ func columnRefs(set []bool) []optimizer.Expr {
 // nliReadSets splits what the parent of a NestedLoopIndexJoin reads of its rows over
 // the outer side and the probe. nil is every column. The probe's keys read the
 // outer row.
-func nliReadSets(p *optimizer.NestedLoopIndexJoin, need []bool) (outer, inner []bool) {
+func nliReadSets(p *optimizer.NestedLoopIndexJoin, need []bool, reads func([]optimizer.Expr) []bool) (outer, inner []bool) {
 	outerW, innerW := deformSideWidth(p.Outer), deformNLIInnerWidth(p.Inner)
 	if need == nil || outerW <= 0 || innerW <= 0 {
 		return nil, nil
@@ -867,7 +867,7 @@ func nliReadSets(p *optimizer.NestedLoopIndexJoin, need []bool) (outer, inner []
 	default:
 		return nil, nil
 	}
-	pred, keys := exprReadSet([]optimizer.Expr{p.Predicate}), lateralOuterReadSet(p.Inner)
+	pred, keys := reads([]optimizer.Expr{p.Predicate}), lateralOuterReadSet(p.Inner)
 	all := readSetFit(readSetUnion(need, pred), outerW+innerW)
 	if all == nil {
 		return nil, nil

@@ -422,7 +422,7 @@ func TestPGIndexTupleKeyRejectsWhatItCannotIndex(t *testing.T) {
 	tbl := keyDescTable(col("a", "text"))
 	desc, keyCols, _ := tupleKeyIndex(t, tbl, "a")
 
-	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{NewToastPointerDatum(make([]byte, 12))}, tupleKeyHeapTID); err == nil {
+	if _, _, err := pgIndexTupleKey(&Context{}, desc, keyCols, []Datum{testToastPointer()}, tupleKeyHeapTID); err == nil {
 		t.Errorf("an unresolved TOAST pointer was accepted as a key datum; PostgreSQL detoasts before index_form_tuple")
 	}
 	// Only what does not compress below BTMaxItemSize is refused, and only as

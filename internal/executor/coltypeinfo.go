@@ -54,6 +54,8 @@ type colTypeInfo struct {
 	// change's clothes. TestColTypeInfoVarlenaMatchesLive pins the equality
 	// against the live function so the two cannot drift.
 	isVarlena bool
+	// stored passes the value on as KindStored.
+	stored bool
 
 	// D-01 (MD-01): the PG TupleDesc descriptor fields the packed-row work
 	// needs — `attlen`, `attbyval`, `attstorage`, mirroring
@@ -288,6 +290,11 @@ func (ctx *Context) colTypes(cols []catalog.Column) []colTypeInfo {
 	if !user {
 		return nil
 	}
+	return ctx.allColTypes(cols)
+}
+
+// allColTypes is resolveColTypes for the statement, which must not change it.
+func (ctx *Context) allColTypes(cols []catalog.Column) []colTypeInfo {
 	key := columnList{&cols[0], len(cols)}
 	info, ok := ctx.userColTypes[key]
 	if !ok {

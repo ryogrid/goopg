@@ -96,15 +96,22 @@ func (s *Server) checkTemplateObjects(name string) error {
 	})
 }
 
-// copyTemplateToast copies the out-of-line values of the table whose file is
-// src to the copy of the table.
+// copyTemplateToast copies the TOAST relation of the table whose file is src to
+// the copy of the table.
 func (s *Server) copyTemplateToast(src, dst storage.RelFileNode) error {
 	from, to := executor.ToastRelFor(src), executor.ToastRelFor(dst)
 	if src.RelOid == dst.RelOid && from.RelOid != to.RelOid {
 		executor.RegisterToastRelOverride(dst, from.RelOid)
 		to.RelOid = from.RelOid
 	}
-	return s.copyTemplateRelationFile(from, to)
+	if err := s.copyTemplateRelationFile(from, to); err != nil {
+		return err
+	}
+	index := executor.ToastIndexFor(src)
+	if src.RelOid == dst.RelOid {
+		executor.RegisterToastIndexOverride(dst, index.RelOid)
+	}
+	return s.copyTemplateRelationFile(index, executor.ToastIndexFor(dst))
 }
 
 func templateNotCopied(err error) error {

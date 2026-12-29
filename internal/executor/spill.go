@@ -292,6 +292,7 @@ func appendRowPayload(buf []byte, row Row) []byte {
 const (
 	spillNulls        = 0xff // and their number
 	spillSmallNumeric = 0xfe // the mantissa in 8 bytes, the scale in 2
+	spillNoted        = 0xfd // the storedNote in 8 bytes, the value
 )
 
 // writeFrame emits w.buf prefixed by its little-endian 4-byte length.
@@ -528,6 +529,9 @@ func (r *spillReader) closeKeepFile() error { return r.f.Close() }
 
 // encodeDatum serialises one Datum into buf, returning the extended slice.
 func encodeDatum(d Datum, buf []byte) []byte {
+	if d.Hi != 0 && hasStoredNote(d) {
+		buf = binary.LittleEndian.AppendUint64(append(buf, spillNoted), d.Hi)
+	}
 	if d.Kind == KindNumeric && d.Flags == 0 {
 		buf = binary.LittleEndian.AppendUint64(append(buf, spillSmallNumeric), uint64(d.Int))
 		return binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
@@ -616,10 +620,7 @@ func encodeDatum(d Datum, buf []byte) []byte {
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(d.Int))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(d.Buf)))
 		buf = append(buf, d.Buf...)
-	case KindToastPointer:
-		// The 12-byte on-disk pointer [toast_oid|total_len|num_chunks]. Length
-		// prefixed rather than fixed-width so a future pointer layout does not
-		// silently truncate here.
+	case KindToastPointer, KindStored:
 		b := d.BytesValue()
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(b)))
 		buf = append(buf, b...)
@@ -635,6 +636,13 @@ func decodeDatum(data []byte) (Datum, int, error) {
 	kind := DatumKind(data[0])
 	pos := 1
 	switch kind {
+	case spillNoted:
+		if len(data) < 10 {
+			return Datum{}, 0, fmt.Errorf("truncated note at %d", pos)
+		}
+		d, n, err := decodeDatum(data[9:])
+		d.Hi = binary.LittleEndian.Uint64(data[1:])
+		return d, 9 + n, err
 	case spillSmallNumeric:
 		if len(data) < 11 {
 			return Datum{}, 0, fmt.Errorf("truncated numeric at %d", pos)
@@ -743,7 +751,7 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		label := make([]byte, llen)
 		copy(label, data[pos:pos+llen])
 		return Datum{Kind: KindEnum, Int: order, Buf: label}, pos + llen, nil
-	case KindToastPointer:
+	case KindToastPointer, KindStored:
 		if pos+4 > len(data) {
 			return Datum{}, 0, fmt.Errorf("truncated toast pointer len at %d", pos)
 		}
@@ -754,7 +762,7 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		}
 		ptr := make([]byte, plen)
 		copy(ptr, data[pos:pos+plen])
-		return Datum{Kind: KindToastPointer, Buf: ptr}, pos + plen, nil
+		return Datum{Kind: kind, Buf: ptr}, pos + plen, nil
 	default:
 		return Datum{}, 0, fmt.Errorf("unknown datum kind %d", kind)
 	}

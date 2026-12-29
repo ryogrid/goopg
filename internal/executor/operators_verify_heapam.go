@@ -87,26 +87,19 @@ func (o *verifyHeapamOp) Open(ctx *Context) error {
 		return nil
 	}
 	tbl, ok := verifyHeapamResolveTable(argVal, im, ctx.CurrentDatabaseOid)
+	if !ok && argVal.Kind == KindString {
+		if argVal, err = regIdentifierInput(argVal, "regclass", ctx, o.plan.Arg.Pos()); err != nil {
+			return err
+		}
+		tbl, ok = verifyHeapamResolveTable(argVal, im, ctx.CurrentDatabaseOid)
+	}
 	if !ok {
 		if argVal.Kind == KindInt {
-			if _, isToast := im.ToastParentTable(uint32(argVal.Int)); isToast {
-				// Synthetic TOAST relation OID (catalog.go's toastRelidOffset
-				// scheme): goopg exposes pg_toast_<oid> only as a pg_class/
-				// pg_dump join target with no real backing heap (see
-				// tableHasToastRelation's doc comment) — no value is ever
-				// actually stored there, so it is vacuously always a healthy,
-				// empty relation. Report no findings instead of erroring, so
-				// pg_amcheck's default whole-table walk (which checks every
-				// table's TOAST relation alongside the table itself) does not
-				// treat every table as corrupt just because its TOAST
-				// relation cannot be opened.
-				return nil
-			}
 			if catalog.IsCapturedSystemRelation(uint32(argVal.Int)) {
 				// A system relation pg_class lists from PG 18.3's captured
 				// rows (M0149-0001h1a35) that goopg serves virtually, with no
 				// backing heap to read: nothing is stored there, so report no
-				// findings, as for the synthetic TOAST relation above.
+				// findings.
 				return nil
 			}
 		}
@@ -183,14 +176,47 @@ func (o *verifyHeapamOp) Open(ctx *Context) error {
 		// Range / read errors map to the upstream invalid-parameter-value ereport.
 		return &ExecError{Code: "22023", Pos: o.plan.Pos(), Message: err.Error()}
 	}
-
-	o.rows = make([]Row, len(reports))
-	for i, r := range reports {
-		o.rows[i] = Row{
-			NewIntDatum(int64(r.Blkno)),  // blkno int8
-			NewIntDatum(int64(r.Offset)), // offnum int8
-			NullDatum,                    // attnum int4 — NULL for page/header-level findings
-			NewStringDatum(r.Msg),        // msg text
+	checkToast := false
+	if o.plan.CheckToast != nil {
+		d, err := evalExprSlot(o.plan.CheckToast, o.outerSlot, ctx)
+		if err != nil {
+			return err
+		}
+		checkToast = !d.IsNull() && d.BoolValue()
+	}
+	attrs, err := newAttributeCheck(ctx, tbl, rel, checkToast)
+	if err != nil {
+		return err
+	}
+	first, end := storage.BlockNumber(0), nblocks
+	if opts.StartBlock != nil {
+		first = storage.BlockNumber(*opts.StartBlock)
+	}
+	if opts.EndBlock != nil {
+		end = storage.BlockNumber(*opts.EndBlock) + 1
+	}
+	for blk := first; blk < end; blk++ {
+		if err := checkInterrupts(ctx); err != nil {
+			return err
+		}
+		for ; len(reports) > 0 && reports[0].Blkno == blk; reports = reports[1:] {
+			o.rows = append(o.rows, Row{
+				NewIntDatum(int64(blk)),               // blkno int8
+				NewIntDatum(int64(reports[0].Offset)), // offnum int8
+				NullDatum,                             // attnum int4 — NULL for page/header-level findings
+				NewStringDatum(reports[0].Msg),        // msg text
+			})
+		}
+		page, err := src(blk)
+		if err != nil {
+			return err
+		}
+		attrs.reports = nil
+		if err := attrs.page(blk, page); err != nil {
+			return err
+		}
+		for _, r := range attrs.reports {
+			o.rows = append(o.rows, Row{NewIntDatum(int64(r.blk)), NewIntDatum(int64(r.line)), NewIntDatum(int64(r.attnum)), NewStringDatum(r.msg)})
 		}
 	}
 	return nil
@@ -283,7 +309,8 @@ func verifyHeapamResolveTable(d Datum, im *catalog.InMemory, dbOid uint32) (*cat
 	dbOid = catalog.NamespaceDBOid(dbOid)
 	switch d.Kind {
 	case KindInt:
-		return im.LookupTableByOID(uint32(d.Int), dbOid)
+		oid := uint32(d.Int)
+		return tableOrToast(im, oid, dbOid)
 	case KindString:
 		return im.LookupTable(parser.ObjectName{Name: d.StringValue()}, dbOid)
 	default:

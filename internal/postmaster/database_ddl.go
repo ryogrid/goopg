@@ -1259,6 +1259,7 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t := *src
 	t.DBOid = newOid
 	t.Stats = nil
+	t.ToastRows = catalog.ToastCatalogRows{}
 	t.Columns = append([]catalog.Column(nil), src.Columns...)
 	t.CheckConstraints = append([]string(nil), src.CheckConstraints...)
 	t.NamedChecks = append([]catalog.NamedCheckConstraint(nil), src.NamedChecks...)

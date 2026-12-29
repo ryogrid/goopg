@@ -391,7 +391,7 @@ func (o *mergeOp) mergeJoined() error {
 		if !ok {
 			return &ExecError{Code: "XX000", Message: "ctid is NULL"}
 		}
-		stored, err := fetchHeapRow(ctx, m.tbl, ptr)
+		stored, err := m.fetch(ctx, ptr)
 		if err != nil {
 			return err
 		}
