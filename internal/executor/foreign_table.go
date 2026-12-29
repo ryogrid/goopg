@@ -193,7 +193,7 @@ func (o *ddlOp) uniqueOnForeignPartition(tbl *catalog.Table) error {
 	if !ok || tbl.PartitionMethod == "" {
 		return nil
 	}
-	for _, part := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+	for _, part := range optimizer.PartitionsInOrder(im, tbl, im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
 		if part.ForeignServerName != "" {
 			return uniqueWithForeignPartitions(tbl)
 		}

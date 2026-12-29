@@ -1694,22 +1694,6 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 				continue
 			}
 		}
-		if info != nil && info[i].stored {
-			if d, n, ok := storedDatum(data[off:]); ok {
-				if d.Buf[0]&3 == 0 && effectiveAttStorage(c) != 'p' { // PostgreSQL stores a short length word
-					d.Buf, _ = shortVarlena(d.Buf, nil)
-				}
-				dst[i] = d
-				off += n
-				continue
-			}
-		}
-		var note uint64
-		if isVarlena && data[off]&3 == 2 { // compressed
-			if n, ok := physicalPGVarlenaSize(data[off:]); ok {
-				note = uint64(n) | noteCompressed
-			}
-		}
 		// M0122-0012: a by-value integer is read straight into the slot, as
 		// PG's fetch_att does. Through the generic decoder the 48-byte Datum
 		// comes back in a stack slot written with mixed-width stores and is
@@ -1734,14 +1718,25 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 			// A numeric whose stored NumericData fits an int64 mantissa is
 			// the generic arm's first exit; take it here for the same reason.
 			// Anything else (legacy text payloads, NaN/±Infinity, wide
-			// mantissas, malformed varlenas) goes to that arm unchanged.
-			if info[i].isNumeric {
+			// mantissas, malformed varlenas) goes to that arm unchanged, and so
+			// does a compressed value, for its note.
+			if info[i].isNumeric && data[off]&3 != 2 {
 				if payload, n, err := decodePhysicalPGVarlena(data[off:]); err == nil {
 					if v, scale, ok := nodes.NumericInt64FromStoredPayload(payload); ok {
-						dst[i] = Datum{Kind: KindNumeric, Int: v, Scale: scale, Hi: note}
+						dst[i] = Datum{Kind: KindNumeric, Int: v, Scale: scale}
 						off += n
 						continue
 					}
+				}
+			}
+			if info[i].stored {
+				if d, n, ok := storedDatum(data[off:]); ok {
+					if d.Buf[0]&3 == 0 && effectiveAttStorage(c) != 'p' { // PostgreSQL stores a short length word
+						d.Buf, _ = shortVarlena(d.Buf, nil)
+					}
+					dst[i] = d
+					off += n
+					continue
 				}
 			}
 		}
@@ -1755,8 +1750,8 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 				return off, fmt.Errorf("column %s: %w", c.Name, err)
 			}
 			dst[i] = v
-			if note != 0 {
-				dst[i].Hi = note
+			if isVarlena && data[off]&3 == 2 {
+				noteCompressedSize(&dst[i], data[off:])
 			}
 			off += consumed
 			continue
@@ -1766,8 +1761,8 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 			return off, fmt.Errorf("DecodePhysicalPGRow: %s: %w", c.Name, err)
 		}
 		dst[i] = v
-		if note != 0 {
-			dst[i].Hi = note
+		if isVarlena && data[off]&3 == 2 {
+			noteCompressedSize(&dst[i], data[off:])
 		}
 		off += consumed
 	}

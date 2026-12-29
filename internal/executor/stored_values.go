@@ -189,7 +189,7 @@ func applyStoredReads(ctx *Context, plan optimizer.Node, info []colTypeInfo) {
 	}
 	for i, stored := range ctx.storedReads[plan] {
 		if stored && i < len(info) && info[i].attLen == -1 {
-			info[i].stored = true
+			info[i].stored, info[i].isNumeric = true, false
 		}
 	}
 }
@@ -241,6 +241,16 @@ func storedNote(stored []byte) uint64 {
 		note |= noteCompressed
 	}
 	return note
+}
+
+// noteCompressedSize gives d, the value of the compressed stored value that data
+// begins with, its storedNote.
+//
+//go:noinline
+func noteCompressedSize(d *Datum, data []byte) {
+	if n, ok := physicalPGVarlenaSize(data); ok {
+		d.Hi = uint64(n) | noteCompressed
+	}
 }
 
 // hasStoredNote reports whether Hi of a datum of that kind is free for the note.
