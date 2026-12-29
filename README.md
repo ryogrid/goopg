@@ -124,6 +124,9 @@ The highlights below are a non-exhaustive excerpt of the major subsystems:
 - All 22 HammerDB TPC-H queries pass (SF=1)
 - pgbench: standard, simple-update, select-only workloads
 
+### Extension
+- Embedded postgres_fdw (directly implemented on goopg because goopg has no extension mechanism and porting it is very difficult at clone)
+  - Sharding cluster can be composed with multi PG/goopg servers!
 ---
 
 ## Project Status
