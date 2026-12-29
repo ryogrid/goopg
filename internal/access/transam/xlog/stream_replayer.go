@@ -65,6 +65,7 @@ type StreamReplayer struct {
 	onApplied func()
 	// onStatsDropReplay: pgstat_execute_transactional_drops (M0149-0032c).
 	onStatsDropReplay func(items []transam.XactStatsItem)
+	onNextOIDReplay func(next uint32)
 	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
 	onRelDropReplay  func(rel storage.RelFileNode)
 	onSeqReplay      func(rel storage.RelFileNode) // M0149-0077a
@@ -211,6 +212,10 @@ func (sr *StreamReplayer) SetSequenceReplayHook(fn func(rel storage.RelFileNode)
 func (sr *StreamReplayer) SetStatsDropReplayHook(fn func(items []transam.XactStatsItem)) {
 	sr.onStatsDropReplay = fn
 }
+
+// SetNextOIDReplayHook installs fn, called with the value of each replayed
+// XLOG_NEXTOID record. Must be called before Run.
+func (sr *StreamReplayer) SetNextOIDReplayHook(fn func(next uint32)) { sr.onNextOIDReplay = fn }
 
 // SetRelDropReplayHook installs fn, called for every fork of each relation
 // a replayed commit or abort record drops (XACT_XINFO_HAS_RELFILELOCATORS)
@@ -512,6 +517,12 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			rec.XLog.Header.Info&XLRRmgrInfoMask == xlogSeqLog {
 			if b, ok := xlogBlockRefByID(rec.XLog, 0); ok {
 				sr.onSeqReplay(b.Rel)
+			}
+		}
+		if sr.onNextOIDReplay != nil && rec.XLog != nil && rec.XLog.Header.Rmid == RmgrXLog &&
+			rec.XLog.Header.Info&XLRRmgrInfoMask == xlogXLogNextOid {
+			if next, err := DecodeXLogNextOid(rec.XLog.MainData); err == nil {
+				sr.onNextOIDReplay(next)
 			}
 		}
 		finishesPrepared := false

@@ -3242,7 +3242,13 @@ type inMemoryState struct {
 	// behavior. 4c/4d thread a real per-connection dbOid through.
 	namespaces map[uint32]*tableNamespace
 	nextOID    uint32
-	dbOid      uint32
+	// loggedOID is the value of the last XLOG_NEXTOID record: no OID from there
+	// on is given out without a new one, so that a crash does not lead to an OID
+	// being given out twice.
+	loggedOID    uint32
+	logNextOID   func(next uint32) bool
+	relFileTaken func(dbOid, oid uint32) bool
+	dbOid        uint32
 
 	// nextSystemViewOID counts down from FirstUserOID-1 for goopg-only
 	// system views (RegisterVirtualTable, M0149-0077f).
@@ -6490,7 +6496,7 @@ func (c *InMemory) CreateDatabase(name string, owner uint32) (uint32, error) {
 		return 0, ErrDatabaseExists
 	}
 	oid := c.nextOID
-	c.nextOID++
+	c.tookOIDsLocked(1)
 	c.databases[name] = true
 	c.databaseOwner[name] = owner
 	c.databaseOid[name] = oid
@@ -8160,6 +8166,51 @@ func (c *InMemory) advanceNextOIDLocked(oid uint32) {
 	}
 }
 
+// oidPrefetch is VAR_OID_PREFETCH.
+const oidPrefetch = 8192
+
+// tookOIDsLocked moves the counter past the n OIDs from nextOID on, which the
+// caller has taken (GetNewObjectId). Caller must hold c.mu.
+func (c *InMemory) tookOIDsLocked(n uint32) {
+	c.nextOID += n
+	if c.logNextOID != nil && c.nextOID > c.loggedOID && c.logNextOID(c.nextOID+oidPrefetch) {
+		c.loggedOID = c.nextOID + oidPrefetch
+	}
+}
+
+// newRelOIDLocked draws the OID of a new relation, which is the number of its
+// file too: one that has no file yet, since a crash can leave a file without an
+// owner (GetNewRelFileNumber). Caller must hold c.mu.
+func (c *InMemory) newRelOIDLocked(dbOid uint32) uint32 {
+	for {
+		oid := c.allocOIDLocked()
+		if c.relFileTaken == nil || !c.relFileTaken(dbOid, oid) {
+			return oid
+		}
+	}
+}
+
+// SetOIDHooks gives the catalog what it needs to draw OIDs that a crash does not
+// give out again. logNext writes the XLOG_NEXTOID record and says whether it did;
+// taken says whether there is a file for a relation of that OID.
+func (c *InMemory) SetOIDHooks(logNext func(next uint32) bool, taken func(dbOid, oid uint32) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.logNextOID, c.relFileTaken = logNext, taken
+}
+
+// CheckpointOID is the counter for a checkpoint record. An online checkpoint takes
+// the OIDs covered by the last XLOG_NEXTOID record for used, as that record can be
+// older than the point where redo starts (CreateCheckPoint).
+func (c *InMemory) CheckpointOID(shutdown bool) uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if shutdown {
+		return c.nextOID
+	}
+	return max(c.nextOID, c.loggedOID)
+}
+
 // NextOID returns the current next-OID counter value. Used by the
 // checkpointer (M0106-0013) to embed the live counter into each
 // checkpoint WAL record and pg_control so a crashed cluster can
@@ -8194,7 +8245,7 @@ func (c *InMemory) AllocOID() uint32 {
 // allocOIDLocked is AllocOID's body for callers that already hold c.mu.
 func (c *InMemory) allocOIDLocked() uint32 {
 	oid := c.nextOID
-	c.nextOID++
+	c.tookOIDsLocked(1)
 	return oid
 }
 
@@ -13800,7 +13851,7 @@ func (c *InMemory) RegisterVirtualTable(t *Table) error {
 	}
 	if t.OID == 0 {
 		t.OID = c.nextOID
-		c.nextOID++
+		c.tookOIDsLocked(1)
 	}
 	for i := range t.Columns {
 		t.Columns[i].Ordinal = i
@@ -14103,10 +14154,9 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 		Schema:  name.Schema,
 		Name:    name.Name,
 		Columns: append([]Column(nil), cols...),
-		OID:     c.nextOID,
+		OID:     c.newRelOIDLocked(resolveDBOid(dbOid)),
 		DBOid:   resolveDBOid(dbOid),
 	}
-	c.nextOID++
 	c.reserveRowTypeLocked(t)
 	c.noteTable(ns, k)
 	ns.tables[k] = t
@@ -14116,9 +14166,9 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 // reserveRowTypeLocked allocates t's array type and rowtype OIDs right after
 // its relation OID, as heap_create_with_catalog does (M0149-0001h1a34).
 func (c *InMemory) reserveRowTypeLocked(t *Table) {
-	c.nextOID++ // array type (AssignTypeArrayOid)
+	c.tookOIDsLocked(1) // array type (AssignTypeArrayOid)
 	t.RowTypeOID = c.nextOID
-	c.nextOID++
+	c.tookOIDsLocked(1)
 }
 
 // CreateSequenceRelation is CreateTable for a sequence: PG 18 gives a
@@ -14138,10 +14188,9 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 		Schema:  name.Schema,
 		Name:    name.Name,
 		Columns: append([]Column(nil), cols...),
-		OID:     c.nextOID,
+		OID:     c.newRelOIDLocked(resolveDBOid(dbOid)),
 		DBOid:   resolveDBOid(dbOid),
 	}
-	c.nextOID++
 	c.noteTable(ns, k)
 	ns.tables[k] = t
 	return t, nil
@@ -14179,10 +14228,9 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 		Unique:  unique,
 		Method:  strings.ToLower(method),
 		Primary: primary,
-		OID:     c.nextOID,
+		OID:     c.newRelOIDLocked(resolveDBOid(dbOid)),
 		DBOid:   resolveDBOid(dbOid),
 	}
-	c.nextOID++
 	c.noteIndex(ns, k, table.OID)
 	idx.setOwner(c)
 	ns.indexes[k] = idx
@@ -14488,7 +14536,7 @@ func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []s
 		// database, so a view created under a distinct dbOid must carry it.
 		DBOid: resolveDBOid(dbOid),
 	}
-	c.nextOID++
+	c.tookOIDsLocked(1)
 	c.reserveRowTypeLocked(t)
 	ns.tables[k] = t
 	return t, nil
@@ -17418,7 +17466,7 @@ func (c *InMemory) EnsureTempNamespace(owner string) uint32 {
 		return oid
 	}
 	oid := c.nextOID
-	c.nextOID++
+	c.tookOIDsLocked(1)
 	c.tempNamespaces[owner] = oid
 	return oid
 }
@@ -17529,7 +17577,7 @@ func (c *InMemory) RegisterRole(name string) {
 		return
 	}
 	c.roles[key] = c.nextOID
-	c.nextOID++
+	c.tookOIDsLocked(1)
 	c.noteRoleSpellingLocked(name)
 }
 
@@ -22190,7 +22238,7 @@ func (c *InMemory) RegisterEnum(name string, values []string, dbOid ...uint32) (
 		ArrayOID: c.nextOID + 1,
 		DBOid:    oid,
 	}
-	c.nextOID += 2
+	c.tookOIDsLocked(2)
 	var err error
 	if et.Values, err = c.newEnumLabelsLocked(et.OID, values); err != nil {
 		return nil, err
@@ -22497,7 +22545,7 @@ func (c *InMemory) RegisterBaseTypeIn(name string, nsOID uint32, dbOid ...uint32
 	// out anywhere. M0134-0110.
 	if _, ok := c.compositeTypes[k]; !ok {
 		c.compositeTypes[k] = &CompositeType{Name: name, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
-		c.nextOID += 3
+		c.tookOIDsLocked(3)
 	}
 	return c.compositeTypes[k]
 }
@@ -22525,7 +22573,7 @@ func (c *InMemory) RegisterCompositeTypeIn(name string, fields []CompositeField,
 	ct, ok := c.compositeTypes[k]
 	if !ok {
 		ct = &CompositeType{Name: name, OID: c.nextOID, ArrayOID: c.nextOID + 1, RelOID: c.nextOID + 2, DBOid: oid, NamespaceOID: nsOID, TempOwner: owner}
-		c.nextOID += 3
+		c.tookOIDsLocked(3)
 		c.compositeTypes[k] = ct
 	} else if cmp.Or(ct.NamespaceOID, PublicNamespaceOID) != cmp.Or(nsOID, PublicNamespaceOID) {
 		old := *ct
@@ -23238,7 +23286,7 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 			DBOid:              oid,
 			TempOwner:          owner,
 		}
-		c.nextOID += 4
+		c.tookOIDsLocked(4)
 		c.rangeTypes[key] = rt
 	}
 	rt.NamespaceOID, rt.MultirangeNamespaceOID = nsOID, cmp.Or(def.MultirangeNamespaceOID, nsOID)
@@ -23564,7 +23612,7 @@ func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull boo
 		DBOid:    oid,
 	}
 	d.NamespaceOID, d.TempOwner = nsOID, c.tempOwnerOfLocked(nsOID)
-	c.nextOID += 2
+	c.tookOIDsLocked(2)
 	c.domains[domainKey(oid, nsOID, name)] = d
 	return d, nil
 }
@@ -23644,7 +23692,7 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string) {
 		Expr: expr,
 		OID:  c.nextOID,
 	})
-	c.nextOID++
+	c.tookOIDsLocked(1)
 }
 
 // AddDomainConstraint adds a named CHECK constraint to an already-registered
@@ -23954,7 +24002,7 @@ func (c *InMemory) addDomainNotNullLocked(d *Domain, name string) {
 	d.NotNull = true
 	d.NotNullName = name
 	d.NotNullOID = c.nextOID
-	c.nextOID++
+	c.tookOIDsLocked(1)
 }
 
 // TablesWithColumnOfType returns all non-virtual tables that have at least one

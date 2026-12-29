@@ -152,7 +152,7 @@ type CheckpointerConfig struct {
 	// 16384) and a crashed cluster that had allocated OIDs above 16384
 	// cannot recover the OID counter from pg_control alone, requiring
 	// pg_catalog.json. M0106-0013.
-	NextOIDFn func() uint32
+	NextOIDFn func(shutdown bool) uint32
 
 	// TimelineIDFn, when non-nil, is invoked at each checkpoint to read
 	// the LIVE timeline the WAL writer is emitting on (M0131-S18.3).
@@ -1241,7 +1241,7 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 	// the need for pg_catalog.json to survive a crash.
 	var nextOid uint32
 	if c.cfg.NextOIDFn != nil {
-		nextOid = c.cfg.NextOIDFn()
+		nextOid = c.cfg.NextOIDFn(recordShutdown)
 	}
 	// M0131-S18.3/.4: sample the live timeline, full_page_writes and
 	// multixact counters ONCE, before the record is encoded, so the
@@ -1369,9 +1369,9 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 			}
 			// M0106-0013: refresh checkPointCopy.nextOid so a crashed cluster
 			// can recover the OID counter from pg_control rather than from
-			// pg_catalog.json. Only update when the hook is wired and the
-			// value advances — nextOid must be monotonic.
-			if nextOid > cd.CheckPointCopyNextOid {
+			// pg_catalog.json. A shutdown checkpoint can have a lower value than
+			// the online one before it (InMemory.CheckpointOID).
+			if nextOid != 0 {
 				cd.CheckPointCopyNextOid = nextOid
 			}
 			cd.MinRecoveryPoint = 0

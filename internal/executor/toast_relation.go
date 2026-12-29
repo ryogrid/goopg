@@ -438,9 +438,8 @@ func rebuildToastIndex(ctx *Context, tbl *catalog.Table, newOID bool) error {
 		return err
 	}
 	toast, idx := toastTableOf(ctx, tbl)
-	file := old
-	file.RelOid = ctx.Catalog.AllocOID()
-	createdRewriteStorage(ctx, file, false)
+	file := newRelFileNumber(ctx, old)
+	createdRelationStorage(ctx, file, false)
 	markIndexUnlogged(ctx, idx, file)
 	opts := toastIndexOptions(ctx)
 	opts.CreateXID = ctx.Tx.XID

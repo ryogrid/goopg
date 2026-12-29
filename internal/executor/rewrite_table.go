@@ -131,13 +131,18 @@ func (c *Context) gateRelation(tbl *catalog.Table, mode lmgr.Mode, skipLocked bo
 // file without owner.
 func newRelFileNumber(ctx *Context, rel storage.RelFileNode) storage.RelFileNode {
 	rel.Fork = storage.MainFork
-	mgr := ctx.Pool.Manager()
 	for {
 		rel.RelOid = ctx.Catalog.AllocOID()
-		if !mgr.Exists(rel) && !mgr.Exists(ToastRelFor(rel)) && !mgr.Exists(ToastIndexFor(rel)) {
+		if !RelFileTaken(ctx.Pool.Manager(), rel) {
 			return rel
 		}
 	}
+}
+
+// RelFileTaken says whether the number of rel, or one that its TOAST relation and
+// that one's index would get, has a file.
+func RelFileTaken(mgr *storage.Manager, rel storage.RelFileNode) bool {
+	return mgr.Exists(rel) || mgr.Exists(ToastRelFor(rel)) || mgr.Exists(ToastIndexFor(rel))
 }
 
 // beginTableRewrite creates empty files for tbl and, if it has one, for its
@@ -175,7 +180,7 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 	}
 	if w.hasToast {
 		created := func(ctx *Context, rel storage.RelFileNode, heap bool) bool {
-			w.scheduled = createdRewriteStorage(ctx, rel, heap)
+			w.scheduled = createdRelationStorage(ctx, rel, heap)
 			return w.scheduled
 		}
 		if err := createToastFiles(ctx, tbl, w.newToast, w.newIndex, created); err != nil {
@@ -200,7 +205,7 @@ func (w *tableRewrite) create(rel storage.RelFileNode, unlogged bool) error {
 	if err := ctx.Pool.CreateFile(rel); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	w.scheduled = createdRewriteStorage(ctx, rel, true)
+	w.scheduled = createdRelationStorage(ctx, rel, true)
 	if !unlogged {
 		return nil
 	}
@@ -497,7 +502,7 @@ func (o *ddlOp) moveIndex(idx *catalog.Index, tablespace uint32) error {
 	if err := o.ctx.Pool.CreateFile(newRel); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	scheduled := createdRewriteStorage(o.ctx, newRel, false)
+	scheduled := createdRelationStorage(o.ctx, newRel, false)
 	err := copyRelationPages(o.ctx, oldRel, newRel)
 	if err == nil {
 		err = buildEmptyIndexInitFork(o.ctx, idx, newRel, indexBTreeOptions(o.ctx, idx))
@@ -859,7 +864,7 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 		if err := ctx.Pool.CreateFile(r); err != nil {
 			return &ExecError{Code: "XX000", Message: err.Error()}
 		}
-		createdRewriteStorage(ctx, r, true)
+		createdRelationStorage(ctx, r, true)
 		defer func() { _ = removeRelationStorage(ctx.Pool, ctx.FSM, ctx.VM, r, true) }()
 	}
 

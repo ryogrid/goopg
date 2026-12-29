@@ -2303,7 +2303,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// embeds the live nextOid into pg_control and the WAL record.
 		// A crashed cluster can then recover nextOid from pg_control
 		// without depending on pg_catalog.json.
-		NextOIDFn: cat.NextOID,
+		NextOIDFn: cat.CheckpointOID,
 		// M0131-S18.3: the LIVE timeline and full_page_writes setting.
 		// Both used to be hardcoded (TLI 1 / always-on) in the checkpoint
 		// record AND in pg_control, so the first checkpoint after a
@@ -3175,7 +3175,42 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: %w", err)
 	}
 
+	setOIDHooks(cat, walWriter, txnMgr, mgr)
 	return rt, nil
+}
+
+// setOIDHooks lets the catalog log its OID counter and look for the files of
+// relations that a crash left without an owner.
+func setOIDHooks(cat *catalog.InMemory, wal *xlog.Writer, txnMgr *transam.Manager, mgr *storage.Manager) {
+	logNext := func(next uint32) bool { // XLogPutNextOid
+		if wal == nil || txnMgr.InRecovery() {
+			return false
+		}
+		rec, err := xlog.EncodeXLogNextOidPG(next)
+		if err == nil {
+			_, _, err = wal.Append(rec)
+		}
+		if err != nil {
+			slog.Warn("could not log the next OID", "err", err)
+		}
+		return err == nil
+	}
+	taken := func(dbOid, oid uint32) bool {
+		rel := storage.RelFileNode{DBOid: dbOid, RelOid: oid}
+		if executor.RelFileTaken(mgr, rel) {
+			return true
+		}
+		// The tablespace of the relation is not known yet.
+		spaces, _ := os.ReadDir(filepath.Join(mgr.DataDir(), "pg_tblspc"))
+		for _, e := range spaces {
+			spc, err := strconv.ParseUint(e.Name(), 10, 32)
+			if rel.TblOid = uint32(spc); err == nil && executor.RelFileTaken(mgr, rel) {
+				return true
+			}
+		}
+		return false
+	}
+	cat.SetOIDHooks(logNext, taken)
 }
 
 // stampInProduction records DB_IN_PRODUCTION plus the current time in

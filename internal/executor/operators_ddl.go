@@ -20195,6 +20195,9 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 			seqTbl.Unlogged = true
 		}
 		seqTbl.Owner = owner
+		if !temp { // a temporary sequence has no file
+			createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(seqTbl), false)
+		}
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
 		if err := applyRelationDefaultACL(o.ctx, seqTbl); err != nil {

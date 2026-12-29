@@ -47,7 +47,7 @@ func (c *InMemory) RegisterTempEnum(name string, values []string, owner string, 
 	if id, ok := gls.BackendID(); ok {
 		et.TempBackend = id
 	}
-	c.nextOID += 2
+	c.tookOIDsLocked(2)
 	var err error
 	if et.Values, err = c.newEnumLabelsLocked(et.OID, values); err != nil {
 		return nil, err

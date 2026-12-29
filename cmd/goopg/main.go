@@ -1490,6 +1490,9 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// M0149-0032c: a replayed commit/abort's dropped-stats items drop the
 	// standby's stats entries (pgstat_execute_transactional_drops).
 	sr.SetStatsDropReplayHook(executor.ExecuteTransactionalStatsDrops)
+	if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
+		sr.SetNextOIDReplayHook(func(next uint32) { im.AdvanceNextOIDPast(next - 1) })
+	}
 	// M0149-0032c: a replayed DROP discards the relation's buffers before
 	// its files go (DropRelationFiles → DropRelationsAllBuffers).
 	if rt.Pool != nil {

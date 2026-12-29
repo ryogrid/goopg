@@ -1983,14 +1983,8 @@ func DecodeStandbyLocks(mainData []byte) ([]StandbyLock, error) {
 }
 
 // EncodeXLogNextOidPG builds the pre-assembled envelope for an XLOG_NEXTOID
-// record carrying nextOID — the encode sibling of DecodeXLogNextOid.
-//
-// goopg does not emit XLOG_NEXTOID in normal operation: it allocates OIDs one
-// at a time from the in-memory catalog and republishes the counter at every
-// checkpoint, where PG pre-allocates blocks of VAR_OID_PREFETCH and must
-// therefore log each block's ceiling. The encoder exists so the decode/replay
-// path can be exercised against bytes produced by goopg's own real framing
-// rather than a hand-built buffer, keeping the encode↔decode pair honest.
+// record carrying nextOID — the encode sibling of DecodeXLogNextOid
+// (XLogPutNextOid).
 func EncodeXLogNextOidPG(nextOID uint32) ([]byte, error) {
 	mainData := make([]byte, 4)
 	binary.LittleEndian.PutUint32(mainData, nextOID)

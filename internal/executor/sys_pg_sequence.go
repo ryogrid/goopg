@@ -14,6 +14,7 @@ package executor
 
 import (
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -254,6 +255,9 @@ func dropSequenceRelation(ctx *Context, name parser.ObjectName, dbOid uint32) {
 			deleteCatalogRowsForOID(ctx, db, tbl.OID, ctx.Tx.XID)
 		}
 		deleteSequenceOwnedByDependRow(ctx, tbl.OID, ctx.Tx.XID)
+	}
+	if err := dropRelationStorage(ctx, ctx.Catalog.RelFileNode(tbl), false); err != nil {
+		slog.Warn("could not remove the storage of a sequence", "sequence", tbl.Name, "err", err)
 	}
 	_ = ctx.Catalog.DropTable(tbl.ExplicitName(), dbOid)
 }

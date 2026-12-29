@@ -16,7 +16,10 @@ import (
 //     survives a rolled-back DROP.
 //   - !AtCommit (RelationCreateStorage): storage the transaction created. The
 //     abort record lists it (PendingAbortRelDeletes) and Drop runs after it;
-//     a commit forgets the entry.
+//     a commit forgets the entry. If only the subtransaction is rolled back,
+//     Drop runs at once (EndSubxactRelDeletes), and the record of the
+//     transaction lists the storage whether it commits or aborts, since goopg
+//     writes no record for the end of a subtransaction.
 type PendingRelDelete struct {
 	Rel storage.RelFileNode
 	// Xid is the (sub)transaction that dropped or created Rel. A drop entry
@@ -26,11 +29,8 @@ type PendingRelDelete struct {
 	Xid storage.TransactionID
 	// AtCommit selects a drop (true) or a create (false).
 	AtCommit bool
-	// Rewrite marks a created file that replaces the one of an existing
-	// relation. The rollback of its subtransaction gives the relation the old
-	// file back, so this one goes at commit as well.
-	Rewrite bool
-	// Drop removes the storage: buffers, files, in-memory maps.
+	// Drop removes the storage: buffers, files, in-memory maps. nil when that
+	// is done.
 	Drop func()
 }
 
@@ -93,11 +93,6 @@ func (m *Manager) PendingAbortRelDeletes(top storage.TransactionID) []storage.Re
 // endPendingRelDeletes ends top's pending deletes (smgrDoPendingDeletes): at
 // commit it runs the live drop entries' Drop, at abort every create entry's.
 // The other kind is forgotten.
-//
-// A create inside a savepoint that was rolled back is forgotten at commit,
-// not removed: PG removes it at the subtransaction's abort, but goopg keeps
-// such a table in the catalog (filed), so its storage must stay too. The new
-// file of a rewrite does go (Rewrite).
 func (m *Manager) endPendingRelDeletes(top storage.TransactionID, commit bool) {
 	p := &m.pendingRelDel
 	p.mu.Lock()
@@ -112,12 +107,27 @@ func (m *Manager) endPendingRelDeletes(top storage.TransactionID, commit bool) {
 	}
 }
 
+// EndSubxactRelDeletes removes the storage that subtransactions of top created
+// which are rolled back now (AtSubAbort_smgr).
+func (m *Manager) EndSubxactRelDeletes(top storage.TransactionID) {
+	p := &m.pendingRelDel
+	p.mu.Lock()
+	var drops []func()
+	for i, e := range p.byTop[top] {
+		if !e.AtCommit && e.Drop != nil && m.subxactTreeAborted(e.Xid) {
+			drops = append(drops, e.Drop)
+			p.byTop[top][i].Drop = nil
+		}
+	}
+	p.mu.Unlock()
+	for _, drop := range drops {
+		drop()
+	}
+}
+
 // dropsAtCommit reports whether e's storage goes when its transaction commits.
 func (m *Manager) dropsAtCommit(e PendingRelDelete) bool {
-	if e.AtCommit {
-		return !m.subxactTreeAborted(e.Xid)
-	}
-	return e.Rewrite && m.subxactTreeAborted(e.Xid)
+	return e.AtCommit != m.subxactTreeAborted(e.Xid)
 }
 
 // subxactTreeAborted reports whether xid, or any subtransaction between it

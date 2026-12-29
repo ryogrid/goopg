@@ -87,6 +87,7 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 		}
 	}
 	undoSubxactCatalog(ctx, sess, level)
+	ctx.TxnMgr.EndSubxactRelDeletes(ctx.TxnMgr.TopLevelXid(ctx.Tx.XID))
 	sess.releaseSubxactLocks(ctx, level)
 	if ctx.EndSubxacts != nil {
 		ctx.EndSubxacts(depth, false)

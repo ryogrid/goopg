@@ -375,9 +375,8 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	// OID counter); the new file goes if the transaction aborts, the old one
 	// once it commits, and pg_class.relfilenode names the new one.
 	// M0095-0004n2b.
-	newRel := idxRel
-	newRel.RelOid = o.ctx.Catalog.AllocOID()
-	scheduled := createdRewriteStorage(o.ctx, newRel, false)
+	newRel := newRelFileNumber(o.ctx, idxRel)
+	scheduled := createdRelationStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
 	skipped := o.skipChecks && (idx.Unique || idx.IsExclusion)
 	unique := idx.Unique && !skipped
@@ -829,10 +828,9 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 	if err != nil {
 		return indexShadow{}, err
 	}
-	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
-	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
+	shadowRel := newRelFileNumber(o.ctx, o.ctx.Catalog.IndexRelFileNode(idx))
 	// RelationCreateStorage's pending delete: an abort removes the copy.
-	scheduled := createdRewriteStorage(o.ctx, shadowRel, false)
+	scheduled := createdRelationStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
 	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, keyExprs, idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
