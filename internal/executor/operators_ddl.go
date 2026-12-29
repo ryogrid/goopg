@@ -20196,7 +20196,11 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		}
 		seqTbl.Owner = owner
 		if !temp { // a temporary sequence has no file
-			createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(seqTbl), false)
+			rel := o.ctx.Catalog.RelFileNode(seqTbl)
+			if unlogged && o.ctx.Pool != nil {
+				o.ctx.Pool.SetRelUnlogged(rel, true) // no Storage CREATE record
+			}
+			createdRelationStorage(o.ctx, rel, false)
 		}
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
@@ -21947,24 +21951,24 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 	catalog.Track(im, op)
 	if s.RestrictSet {
 		if s.Restrict.Name == "" {
-			op.RestrictOID = 0
+			im.Assign(func() { op.RestrictOID = 0 })
 		} else {
 			oid, err := o.operatorEstimator(s.Restrict, false)
 			if err != nil {
 				return err
 			}
-			op.RestrictOID = oid
+			im.Assign(func() { op.RestrictOID = oid })
 		}
 	}
 	if s.JoinSet {
 		if s.Join.Name == "" {
-			op.JoinOID = 0
+			im.Assign(func() { op.JoinOID = 0 })
 		} else {
 			oid, err := o.operatorEstimator(s.Join, true)
 			if err != nil {
 				return err
 			}
-			op.JoinOID = oid
+			im.Assign(func() { op.JoinOID = oid })
 		}
 	}
 	if s.CommutatorSet {
@@ -21979,7 +21983,7 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		if op.CommutatorOID != 0 && op.CommutatorOID != otherOID {
 			return invalidDef("commutator")
 		}
-		op.CommutatorOID = otherOID
+		im.Assign(func() { op.CommutatorOID = otherOID })
 		if !selfLink {
 			if err := linkOperator(im, op, otherOID, true); err != nil {
 				return err
@@ -21997,7 +22001,7 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		if op.NegatorOID != 0 && op.NegatorOID != otherOID {
 			return invalidDef("negator")
 		}
-		op.NegatorOID = otherOID
+		im.Assign(func() { op.NegatorOID = otherOID })
 		if err := linkOperator(im, op, otherOID, false); err != nil {
 			return err
 		}
@@ -22006,13 +22010,13 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		if op.CanMerge && !*s.Merges {
 			return invalidDef("merges")
 		}
-		op.CanMerge = *s.Merges
+		im.Assign(func() { op.CanMerge = *s.Merges })
 	}
 	if s.Hashes != nil {
 		if op.CanHash && !*s.Hashes {
 			return invalidDef("hashes")
 		}
-		op.CanHash = *s.Hashes
+		im.Assign(func() { op.CanHash = *s.Hashes })
 	}
 	return nil
 }
@@ -24131,7 +24135,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			def.NamespaceOID, def.MultirangeNamespaceOID = ns, multirangeNs
 			rt := cat.RegisterRange(def, o.ctx.CurrentDatabaseOid)
-			rt.Owner = o.currentDDLOwnerOID()
+			owner := o.currentDDLOwnerOID()
+			cat.Assign(func() { rt.Owner = owner })
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err
 			}
@@ -24201,8 +24206,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				}
 			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
-			ct.Owner = o.currentDDLOwnerOID()
-			ct.NamespaceOID = nsOID
+			owner := o.currentDDLOwnerOID()
+			cat.Assign(func() { ct.Owner, ct.NamespaceOID = owner, nsOID })
 			// Write pg_type heap rows (typtype='c' + its `_name` array) so the
 			// composite type is visible to pg_dump's getTypes and catalog
 			// queries. DU-002 slice 242.
@@ -24345,7 +24350,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			}
 			if rt, ok := cat.LookupRangeTypeByMultirangeName(s.Name, o.ctx.CurrentDatabaseOid); ok {
 				catalog.Track(cat, rt)
-				rt.MultirangeName = s.RenameTo
+				cat.Assign(func() { rt.MultirangeName = s.RenameTo })
 				o.resyncRangeHeapAfterAlter(cat, rt.Name)
 				return nil
 			}
@@ -24616,7 +24621,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	// "Creator becomes owner" convention, mirroring execCreateType's range
 	// branch. M0122-0005 (domain follow-up).
-	d.Owner = o.currentDDLOwnerOID()
+	owner := o.currentDDLOwnerOID()
+	cat.Assign(func() { d.Owner = owner })
 	// Resolve a user-defined enum base type's dynamically-allocated OID and
 	// record it on the domain. TypeNameToOID falls back to text for enum names,
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
@@ -24627,9 +24633,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if oid := parsefunc.NewCatalog(ctxPlanCatalog(o.ctx)).TypeOID(named); oid >= catalog.FirstUserOID {
 		SetDomainBaseOID(cat, d, oid)
 	} else if d.Base.Name == "char" && len(d.Base.Args) == 0 {
-		d.BaseOID = catalog.OIDChar // char(n) has the same name
+		cat.Assign(func() { d.BaseOID = catalog.OIDChar }) // char(n) has the same name
 	} else if valueTypeName(d.Base) == "bpchar[]" {
-		d.BaseOID = catalog.OIDArrayBpChar // not that of "char"[]
+		cat.Assign(func() { d.BaseOID = catalog.OIDArrayBpChar }) // not that of "char"[]
 	}
 	// COLLATE (DefineDomain domaincoll): get_collation_oid, then refuse a
 	// collation on an uncollatable base type. M0110-0001e1.
@@ -24645,16 +24651,16 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			_, _ = cat.DropDomain(cat.DomainQualifiedName(d), true, false, o.ctx.CurrentDatabaseOid)
 			return cerr
 		}
-		d.Collation = collOID
+		cat.Assign(func() { d.Collation = collOID })
 	} else if base, ok := cat.LookupDomainByOID(d.BaseOID); ok {
-		d.Collation = base.Collation
+		cat.Assign(func() { d.Collation = base.Collation })
 	}
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.
-	d.Default = def
 	if base, ok := cat.LookupDomainByOID(d.BaseOID); ok && def == nil {
-		d.Default = base.Default
+		def = base.Default
 	}
+	cat.Assign(func() { d.Default = def })
 	// Record every CHECK predicate (e.g. `VALUE > 0`) so pg_dump's
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain

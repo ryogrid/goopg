@@ -293,6 +293,9 @@ func (p *PubSub) Uncommitted(im *InMemory) {
 	}
 }
 
+// ShowUndone is InMemory.ShowUndone.
+func (p *PubSub) ShowUndone() { p.showUndone(p.viewer) }
+
 // WithUndo returns a handle on the same registry whose changes are handed to
 // record as undo functions.
 func (p *PubSub) WithUndo(record func(undo func())) *PubSub {

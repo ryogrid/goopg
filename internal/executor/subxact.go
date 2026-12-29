@@ -110,4 +110,10 @@ func undoSubxactCatalog(ctx *Context, sess *BasicSession, depth int) {
 	if sess.RunSavepointUndosToDepth(depth) && ctx.OnCommitDDL != nil {
 		ctx.OnCommitDDL() // plans cached under the rolled-back catalog
 	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		im.ShowUndone()
+	}
+	if ctx.PubSub != nil {
+		ctx.PubSub.ShowUndone()
+	}
 }

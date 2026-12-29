@@ -167,7 +167,7 @@ func (o *ddlOp) storedLabels(im *catalog.InMemory, et *catalog.EnumType, old, ne
 	db := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	for _, t := range im.UserRelations(db) {
 		follow = append(follow, o.tableLabels(im, c, t)...)
-		for _, idx := range im.IndexesOnTable(t, db) {
+		for _, idx := range im.IndexesToRead(t, db) {
 			if change := o.indexLabels(im, c, t, idx); change != nil {
 				follow = append(follow, change)
 			}
@@ -180,7 +180,7 @@ func (o *ddlOp) storedLabels(im *catalog.InMemory, et *catalog.EnumType, old, ne
 			if changed {
 				follow = append(follow, func() error {
 					catalog.Track(im, st)
-					st.Exprs = exprs
+					im.Assign(func() { st.Exprs = exprs })
 					return o.resyncStatisticExtHeap(st)
 				})
 			}
@@ -195,7 +195,7 @@ func (o *ddlOp) storedLabels(im *catalog.InMemory, et *catalog.EnumType, old, ne
 		if c.expr(&def, nil, exprScope{column: &catalog.Column{Type: d.Base}}) {
 			follow = append(follow, func() error {
 				catalog.Track(im, d)
-				d.Default = def
+				im.Assign(func() { d.Default = def })
 				o.resyncDomainHeapAfterAlter(im, name, db)
 				return nil
 			})
@@ -207,8 +207,9 @@ func (o *ddlOp) storedLabels(im *catalog.InMemory, et *catalog.EnumType, old, ne
 			}
 			follow = append(follow, func() error {
 				catalog.Track(im, d)
-				d.Checks = slices.Clone(d.Checks)
-				d.Checks[i].Expr = ck.Expr
+				changed := slices.Clone(d.Checks)
+				changed[i].Expr = ck.Expr
+				im.Assign(func() { d.Checks = changed })
 				o.resyncDomainConstraintRow(im, name, ck.Name, db)
 				return nil
 			})

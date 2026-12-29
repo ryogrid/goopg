@@ -350,7 +350,7 @@ func (t *typeContents) usedByColumns(typ uint32, message string) error {
 				return refuse(tbl.Name, c.Name)
 			}
 		}
-		for _, idx := range t.im.IndexesOnTable(tbl, t.db) {
+		for _, idx := range t.im.IndexesToRead(tbl, t.db) {
 			if !slices.ContainsFunc(idx.ColExprs, func(e *parser.Expr) bool { return e != nil }) {
 				continue
 			}

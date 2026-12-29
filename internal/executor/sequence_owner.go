@@ -203,11 +203,11 @@ func sequenceDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
 	dbOid := ctxSeqDBOid(ctx)
 	var found []sequenceDefault
 	for _, tbl := range im.UserTableHandles(dbOid) {
-		for i := range tbl.Columns {
-			if tbl.Columns[i].Dropped {
+		for _, c := range tbl.Columns { // another session may drop one meanwhile
+			if c.Dropped {
 				continue
 			}
-			nextvalNames(tbl.Columns[i].DefaultExpr, func(name *parser.StringConst) {
+			nextvalNames(c.DefaultExpr, func(name *parser.StringConst) {
 				schema, bare, ok := splitRegQualifiedName(name.Value)
 				if !ok || catalog.IsStoredName(schema) {
 					return // follows by itself
@@ -217,7 +217,7 @@ func sequenceDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
 					rel, ok = im.LookupTable(catalog.ExplicitName(tbl.Schema, bare), dbOid)
 				}
 				if ok && rel.OID == seq.OID {
-					found = append(found, sequenceDefault{tbl, tbl.Columns[i].Name, name, seq.Schema, schema != ""})
+					found = append(found, sequenceDefault{tbl, c.Name, name, seq.Schema, schema != ""})
 				}
 			})
 		}

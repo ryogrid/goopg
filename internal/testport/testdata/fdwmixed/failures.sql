@@ -41,6 +41,14 @@ call in_order(:'wanted');
 \c
 call in_order(:'wanted');
 \c
+call in_order(:'wanted');
+\c
+call in_order(:'wanted');
+\c
+call in_order(:'wanted');
+\c
+call in_order(:'wanted');
+\c
 set client_min_messages = warning; select count(*) from mv;
 select string_agg(server_name, ',') = :'wanted' as in_order from postgres_fdw_get_connections();
 \set here '(' :n ' - 1) * 100'

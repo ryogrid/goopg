@@ -82,6 +82,8 @@ type catalogWriter struct {
 	entries map[entryKey]func(b *viewBuilder)
 	order   []entryKey // of entries, oldest first
 	objects map[any]*objectImage
+	// undone are to forget the images of changes that ROLLBACK TO has undone.
+	undone []func()
 }
 
 type entryKey struct {
@@ -180,21 +182,68 @@ func (h *changeHider[S]) writerLocked() *catalogWriter {
 	return w
 }
 
-// hide keeps the image of a change that was made under the lock.
-func (h *changeHider[S]) hide(ch catalogChange) {
+// hide keeps the image of a change that was made under the lock. If it is the first
+// one of the object or entry, undone is to be called when the change is undone.
+func (h *changeHider[S]) hide(ch catalogChange) (undone func()) {
 	if ch.object == nil && ch.restore == nil {
-		return
+		return nil
 	}
 	w := h.writerLocked()
 	if ch.object == nil {
-		if h.shared.addEntry(w, ch.key, ch.restore) {
+		added, conflict := h.shared.addEntry(w, ch.key, ch.restore)
+		if conflict {
 			*h.conflict = true
 		}
-		return
+		if !added {
+			return nil
+		}
+		return func() { w.undone = append(w.undone, func() { h.shared.forgetEntry(w, ch.key) }) }
 	}
-	h.shared.addObject(w, ch.object, ch.was)
+	added := h.shared.addObject(w, ch.object, ch.was)
 	if h.shared.conflicts(w, ch.object) {
 		*h.conflict = true
+	}
+	if !added {
+		return nil
+	}
+	return func() { h.undone(ch.object) }
+}
+
+// undone notes that the first change of object p has been undone. Caller holds
+// the lock.
+func (h *changeHider[S]) undone(p any) {
+	if w := h.shared.writer(h.viewer); w != nil {
+		w.undone = append(w.undone, func() { h.shared.forgetObject(w, p) })
+	}
+}
+
+// ShowUndone forgets the images of what ROLLBACK TO has undone, so that other
+// transactions can change it.
+func (c *InMemory) ShowUndone() {
+	c.showUndone(c.viewer)
+	c.live.routines.showUndone(c.viewer)
+}
+
+func (u *sharedState[S]) showUndone(session string) {
+	if session == "" || u.images.Load() == 0 {
+		return
+	}
+	u.rw.Lock()
+	defer u.rw.Unlock()
+	if w := u.writer(session); w != nil {
+		undone := w.undone
+		w.undone = nil
+		for _, forget := range undone {
+			forget()
+		}
+	}
+}
+
+func (u *sharedState[S]) forgetEntry(w *catalogWriter, key entryKey) {
+	if _, has := w.entries[key]; has {
+		delete(w.entries, key)
+		w.order = slices.DeleteFunc(w.order, func(k entryKey) bool { return k == key })
+		u.changed(-1)
 	}
 }
 
@@ -267,8 +316,8 @@ func (u *sharedState[S]) conflicts(w *catalogWriter, p any) bool {
 }
 
 // addEntry keeps how to give a view the entry key of a registry as it was. It
-// reports a conflict with another writer.
-func (u *sharedState[S]) addEntry(w *catalogWriter, key entryKey, restore func(*viewBuilder)) (conflict bool) {
+// reports whether that is new, and a conflict with another writer.
+func (u *sharedState[S]) addEntry(w *catalogWriter, key entryKey, restore func(*viewBuilder)) (added, conflict bool) {
 	for _, x := range u.writers {
 		_, has := x.entries[key]
 		conflict = conflict || has && x != w
@@ -277,8 +326,9 @@ func (u *sharedState[S]) addEntry(w *catalogWriter, key entryKey, restore func(*
 		w.entries[key] = restore
 		w.order = append(w.order, key)
 		u.changed(1)
+		added = true
 	}
-	return conflict
+	return added, conflict
 }
 
 // addObject keeps was, the content of object p before a change in place. It

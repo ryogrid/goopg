@@ -7956,13 +7956,10 @@ func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
 // sides of R126 already compute it). Until then, preferring the referencing
 // table's own schema would resolve the common case deterministically.
 // Follow-up, not this round.
+//
+// The table is for reading only: the statement has no lock on it, and a change
+// that another session makes to it is not the statement's (TrackRelations).
 func (c *InMemory) LookupTableByNameAnySchema(name string, dbOid uint32) *Table {
-	t := c.lookupTableByNameAnySchemaUntracked(name, dbOid)
-	c.touch(t)
-	return t
-}
-
-func (c *InMemory) lookupTableByNameAnySchemaUntracked(name string, dbOid uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var found *Table
@@ -21162,6 +21159,13 @@ func (c *InMemory) DropIndex(name parser.ObjectName, dbOid ...uint32) error {
 		}
 	}
 	return nil
+}
+
+// IndexesToRead is IndexesOnTable for a relation that the statement looks at
+// without a lock on it: its indexes do not count as changed by the statement if
+// another session changes them (TrackRelations).
+func (c *InMemory) IndexesToRead(table *Table, dbOid ...uint32) []*Index {
+	return c.indexesOnTableUntracked(table, dbOid...)
 }
 
 // IndexesOnTable returns indexes whose base relation is table.

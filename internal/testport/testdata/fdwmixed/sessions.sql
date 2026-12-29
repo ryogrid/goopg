@@ -56,7 +56,7 @@ commit;
 \if :one
 alter database one set lock_timeout = '3s';
 \else
-alter server s1 options (add options '-c lock_timeout=3s'); alter server s2 options (add options '-c lock_timeout=3s');
+alter server s1 options (add options '-c lock_timeout=3s'); alter server s2 options (add options '-c lock_timeout=8s'); -- apart, for a clock that jumps
 \endif
 begin; update mv set v = 'x' where k = 2;
 \! $MIXED behind 1 "begin; update mv set v = 'y' where k = 102; update mv set v = 'y' where k = 2; commit"

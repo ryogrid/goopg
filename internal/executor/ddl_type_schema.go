@@ -25,7 +25,7 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		if _, taken := pgTypeByName(o.ctx, typeName, ns); taken {
 			return &ExecError{Code: "42710", Message: fmt.Sprintf("type \"%s\" already exists in schema \"%s\"", typeName, schema)}
 		}
-		*at = ns
+		im.Assign(func() { *at = ns })
 		return nil
 	}
 	domain := name.Name

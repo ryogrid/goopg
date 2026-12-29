@@ -29,8 +29,9 @@ func (o *ddlOp) keepTypeStatistics(oid uint32) (follow func()) {
 		if t == nil || t.Stats == nil {
 			return
 		}
-		for i := range t.Columns {
-			c := &t.Columns[i]
+		columns := t.Columns // another session may drop one meanwhile
+		for i := range columns {
+			c := &columns[i]
 			if c.Type.Class == 0 || c.Dropped || !contents.contains(contents.columnType(t, *c), oid) {
 				continue
 			}
@@ -54,7 +55,7 @@ func (o *ddlOp) keepTypeStatistics(oid uint32) (follow func()) {
 	}
 	for _, t := range im.UserRelations(contents.db) {
 		add(t)
-		for _, idx := range im.IndexesOnTable(t, contents.db) {
+		for _, idx := range im.IndexesToRead(t, contents.db) {
 			add(idx.KeyRelation)
 		}
 	}
@@ -151,8 +152,8 @@ func (o *ddlOp) rowTypeUsers(tbl *catalog.Table) map[*catalog.Table][]int {
 		if t == tbl || t.ForeignServerName != "" || catalog.TableRelkind(t) != "r" && catalog.TableRelkind(t) != "m" && catalog.TableRelkind(t) != "p" {
 			continue
 		}
-		for i := range t.Columns {
-			if !t.Columns[i].Dropped && t.Columns[i].Type.Class != 0 && contents.contains(contents.columnType(t, t.Columns[i]), tbl.RowTypeOID) {
+		for i, c := range t.Columns { // another session may drop one meanwhile
+			if !c.Dropped && c.Type.Class != 0 && contents.contains(contents.columnType(t, c), tbl.RowTypeOID) {
 				users[t] = append(users[t], i)
 			}
 		}

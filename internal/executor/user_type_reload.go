@@ -50,7 +50,9 @@ func UserTypeByOID(im *catalog.InMemory, oid uint32) (name string, isArray bool,
 // SetDomainBaseOID records the user-defined type a domain is declared over
 // (typbasetype) and, below any further domains, the type its values are stored
 // as.
-func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
+func SetDomainBaseOID(im *catalog.InMemory, to *catalog.Domain, baseOID uint32) {
+	d := new(catalog.Domain)
+	*d = *to
 	name, isArray, kind := UserTypeByOID(im, baseOID)
 	if kind == 0 {
 		row, ok := im.RowTypeName(baseOID)
@@ -92,6 +94,7 @@ func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
 	default:
 		d.StorageTypType = kind
 	}
+	im.Assign(func() { *to = *d })
 }
 
 // domainStorage is the pg_type OID a domain's values are stored as, with its

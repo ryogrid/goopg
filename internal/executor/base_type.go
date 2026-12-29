@@ -102,10 +102,11 @@ func (o *ddlOp) execCreateBaseType(im *catalog.InMemory, s *parser.CreateTypeStm
 	prevBase := shell.Name
 	o.deleteTypeRows(shell)
 	catalog.Track(im, shell)
-	if shell.ArrayOID == 0 {
-		shell.ArrayOID = im.AllocOID()
+	array, owner := shell.ArrayOID, o.currentDDLOwnerOID()
+	if array == 0 {
+		array = im.AllocOID()
 	}
-	shell.Owner, shell.Base = o.currentDDLOwnerOID(), base
+	im.Assign(func() { shell.ArrayOID, shell.Owner, shell.Base = array, owner, base })
 	if err := applyTypeDefaultACL(o.ctx, shell.OID, shell.Owner, shell.NamespaceOID); err != nil {
 		return err
 	}
@@ -607,7 +608,7 @@ func (o *ddlOp) alterBaseType(im *catalog.InMemory, ct *catalog.CompositeType, s
 	prevBase, prevArray := pgTypeStoredName(o.ctx, ct.OID), pgTypeStoredName(o.ctx, ct.ArrayOID)
 	o.deleteTypeRows(ct)
 	catalog.Track(im, ct)
-	ct.Base = &b
+	im.Assign(func() { ct.Base = &b })
 	return writeBaseTypeRows(o.ctx, ct, prevBase, prevArray)
 }
 

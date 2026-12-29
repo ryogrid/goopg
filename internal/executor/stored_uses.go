@@ -155,7 +155,7 @@ func (d *foreignDDL) tableUses(o *ddlOp, tbl *catalog.Table, uses func(any) bool
 				drop: func() error { return dropTableCheck(d.ctx, tbl, c.OID) }})
 		}
 	}
-	for _, idx := range d.im.IndexesOnTable(tbl, d.dbOid) {
+	for _, idx := range d.im.IndexesToRead(tbl, d.dbOid) {
 		used := uses(&idx.Predicate) || uses(idx.PredicateString) || uses(idx.StoredExprs) || uses(idx.StoredPredicate)
 		for _, e := range idx.ColExprs {
 			used = used || e != nil && uses(e)

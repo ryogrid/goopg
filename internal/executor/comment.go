@@ -126,6 +126,7 @@ func (o *ddlOp) deleteCommentsOfDropped() error {
 			if err != nil {
 				return err
 			}
+			d.im = d.im.ToRead()
 			exists = &commentTargets{d: d, pubSub: o.ctx.PubSub}
 		}
 		if exists.has(r) {

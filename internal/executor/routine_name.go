@@ -254,7 +254,7 @@ func (o *ddlOp) alterAggregate(s *parser.AlterFunctionStmt, a *catalog.UserAggre
 		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is an aggregate function", s.Name.String())}
 	}
 	catalog.Track(im, a)
-	*a = changed
+	im.Assign(func() { *a = changed })
 	updateAggregateProcRow(o.ctx, a)
 	return nil
 }

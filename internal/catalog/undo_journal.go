@@ -58,7 +58,8 @@ type stateReader interface {
 
 // changeWriter is a changeHider.
 type changeWriter interface {
-	hide(catalogChange)
+	hide(catalogChange) (undone func())
+	undone(p any)
 	track(p, was any) bool
 	settle(p any, changed, imaged bool)
 }
@@ -111,12 +112,14 @@ func (l *catalogLock) Unlock() {
 		l.rw.Unlock()
 		return
 	}
-	var undos []func()
+	var undos, undone []func()
 	for _, capture := range l.pending {
 		for _, ch := range capture() {
 			undos = append(undos, ch.undo)
 			if l.writer != nil {
-				l.writer.hide(ch)
+				if f := l.writer.hide(ch); f != nil {
+					undone = append(undone, f)
+				}
 			}
 		}
 	}
@@ -132,6 +135,9 @@ func (l *catalogLock) Unlock() {
 		defer l.changed()
 		for _, u := range slices.Backward(undos) {
 			u()
+		}
+		for _, f := range undone {
+			f()
 		}
 	})
 }
@@ -542,6 +548,15 @@ func (c *InMemory) TrackRelations() {
 	}
 }
 
+// Assign runs assignments to the fields of objects of the registries. Made outside
+// the lock, another session that changes the catalog at that moment would take them
+// for its own (captureObjects). change must not use the catalog.
+func (c *InMemory) Assign(change func()) {
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	change()
+}
+
 // Track captures objects the caller is about to change in place, for
 // TrackedUndo. It does nothing on a handle that records no undo.
 func Track[T any](c *InMemory, objects ...*T) {
@@ -575,7 +590,22 @@ func (c *InMemory) TrackedUndo() func() {
 	if c.mu.writer != nil {
 		c.showUntouched()
 	}
-	return undo
+	return c.touched.andUndone(&c.rw, c.mu.writer, undo)
+}
+
+// andUndone adds to undo that the objects first changed here are as before.
+func (t *objectTracker) andUndone(rw *sync.RWMutex, writer changeWriter, undo func()) func() {
+	if undo == nil || writer == nil {
+		return undo
+	}
+	return func() {
+		undo()
+		rw.Lock()
+		defer rw.Unlock()
+		for p := range t.imaged {
+			writer.undone(p)
+		}
+	}
 }
 
 // showUntouched forgets the images of tracked objects that have not changed.
@@ -793,6 +823,13 @@ func (s *RoutineSnapshot) Undo() func() {
 			p, _ := o.object()
 			w.settle(p, o.undo() != nil, s.imaged[i])
 		}
+		t := &objectTracker{imaged: map[any]bool{}}
+		for i, o := range s.routines {
+			if p, _ := o.object(); s.imaged[i] {
+				t.imaged[p] = true
+			}
+		}
+		undo = t.andUndone(&s.rs.rw, w, undo)
 	}
 	return undo
 }
