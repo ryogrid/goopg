@@ -21317,12 +21317,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `select wa\.a, wb\.ctid from wa left join wb on wa\.a = wb\.a` returns NULL ctid for the matched row too; PG 18\.3 returns `\(0,1\)`\. The ctid is a slot side channel that a join does not carry\.
   - First step: resolve rel\.ctid above a join as a real column the scan emits \(as PG's system attribute Var\), not the slot's ctid\.
   - 2026\-12\-16 \(done\): covered by M0146\-0238 — the joined relation's scan carries its ctid as a column; TestPort\_CtidAboveJoinsAndWindows checks `y\.ctid` above a LEFT JOIN\.
-- [ ] **M0150-0061 — ORDER BY on a composite value sorts it as text** \(filed 2026\-12\-15 by P0\-E28; wrong results \(order\); nearby, not worked\)
+- [x] **M0150-0061 — ORDER BY on a composite value sorts it as text** \(filed 2026\-12\-15 by P0\-E28; wrong results \(order\); nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E28
   - `order by wb` puts `\(,\)` before `\(1,z\)`; PG compares records field by field \(record\_cmp\) and orders a NULL field after a non\-NULL one, giving `\(1,z\)` first\.
   - First step: carry composite values as fields rather than their text for comparison \(or parse the record text back per field\) in compareDatum / the sort key path\.
+  - 2026\-12\-30: fixed by earlier work. ORDER BY \(both directions\), row comparison, max/min and DISTINCT over composite values compare field by field with NULL fields last, matching the PG 18.3 reference. Pin TestPort\_CompositeValuesOrderFieldByField.
+  - Still differs \(ledger\): ORDER BY over ROW\(10, 'x'\) with an untyped literal field sorts; PG raises could not identify a comparison function for type unknown.
+  - Movement: none — pin only
 - [ ] **M0150-0062 — a USING or NATURAL join inside parentheses returns the wrong table's values** \(filed 2026\-12\-15 by P0\-E29; S2 — wrong results, reproduced; nearby, not worked\)
   Kind: impl
   Parent: none
