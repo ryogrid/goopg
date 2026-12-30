@@ -21395,12 +21395,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: resolve the column type in CREATE TABLE's executor path with the same lookup `typenameType` does, and raise 42704 when it is missing\.
   - 2026\-12\-30: fixed by earlier work. CREATE TABLE with public.nosuch, nosuch, nosuch\[\] or pg\_catalog.nosuch and ALTER TABLE ADD COLUMN ... nosuch raise 42704 type "..." does not exist at the type name, and no table is created. Pin TestPort\_UnknownColumnTypeRefused.
   - Movement: none — pin only
-- [ ] **M0150-0070 — EXPLAIN prints an interval literal as `''::interval` and drops the cast of `'2 s'::interval`** \(filed 2026\-12\-16 by M0149\-0001h1a43; wrong output; nearby, not worked\)
+- [x] **M0150-0070 — EXPLAIN prints an interval literal as `''::interval` and drops the cast of `'2 s'::interval`** \(filed 2026\-12\-16 by M0149\-0001h1a43; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a43
   - `explain \(verbose, costs off\) select ts \+ interval '1 s', ts \+ '2 s'::interval from t` prints `Output: \(ts \+ ''::interval\), \(ts \+ '2 s'\)` on goopg; PG 18\.3 prints `\(ts \+ '00:00:01'::interval\), \(ts \+ '00:00:02'::interval\)` — the Const's interval\_out text with its type\.
   - First step: the EXPLAIN deparser's IntervalLit and TypedStringLit\(interval\) arms: render interval\_out of the value and the `::interval` suffix\.
+  - 2026\-12\-30: fixed by earlier work. EXPLAIN VERBOSE prints \(ts \+ '00:00:01'::interval\), \(ts \+ '00:00:02'::interval\), '1 day 02:00:00'::interval, '1 year'::interval year. Pin TestPort\_ExplainIntervalLiteral.
+  - Found while comparing with the PG reference: PG folds an immutable operator over constants \(timestamp '2020\-01\-01' \+ interval '1 s' prints as one timestamp constant, a constant one\-time filter disappears\); goopg keeps the expression. Filed as M0150\-0147.
+  - Movement: none — pin only
 - [ ] **M0150-0071 — CREATE TABLE AS loses timestamp precision and interval range qualifiers** \(filed 2026\-12\-16 by M0149\-0001h1a46; wrong type; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -21905,6 +21908,12 @@ completion path.
   Origin: M0150-0064
   - select count\(\*\) filter \(where ctid is null\) from pg\_class is 420 of 420; the same for pg\_namespace, pg\_proc, pg\_index, pg\_database and pg\_authid. PG returns each row's TID; pg\_attribute and pg\_type, read from the heap, already have it.
   - First step: the virtual rows have heap twins \(pg\_class heap\-append, catalog\-DDL durability\); give each virtual row the TID of its heap tuple, or serve these catalogs from the heap as pg\_attribute is.
+- [ ] **M0150-0147 — immutable operators over constants are not folded: EXPLAIN shows the expression, a constant filter stays** \(filed 2026\-12\-30 by M0150\-0070\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0070
+  - Over a VALUES row, explain \(verbose, costs off\) select ts \+ interval '1 s' prints \('2020\-01\-01 00:00:00'::timestamp without time zone \+ '00:00:01'::interval\); PG 18.3 prints '2020\-01\-01 00:00:01'::timestamp without time zone \(eval\_const\_expressions folds timestamp\_pl\_interval, date \+ int4, date \+ interval\). A WHERE ts \> timestamp '2019\-01\-01' \- interval '1 week' over the same row leaves One\-Time Filter: \(ts \> '2018\-12\-25 00:00:00'::timestamp\) that PG folds away.
+  - First step: in the optimizer's constant folding, evaluate a BinaryOp whose operands are constants and whose operator is immutable \(provolatile = i\) as evaluate\_expr does; the datetime operators that depend on the session TimeZone \(timestamptz arithmetic\) are stable and stay.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
