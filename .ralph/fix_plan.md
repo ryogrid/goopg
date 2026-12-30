@@ -21166,13 +21166,17 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149-0098
   - > **ESCALATION 2026-12-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create table b3\(id int, v text, k int\); create index on b3\(k\); a row with v = repeat\('x', 3000\); set enable\_seqscan = off; select length\(v\), v = repeat\('x', 3000\) from b3 where k < 10 order by k desc; fails with: function length\(unknown\) does not exist, and the comparison alone gives f \(PG: t\). min\(v\) = max\(v\) fails with: comparison not supported for kind 8. The same query over a Seq Scan is right. First step: the Bitmap Heap Scan \(and what sits above it\) hands out a Datum of kind KindToastPointer; detoast the columns the parent reads, as the Seq Scan does \(DetoastRowBound\).
-- [ ] **M0150-0043 — small index and type gaps found while testing index keys** \(filed 2026-12-14 by M0149-0098\)
+- [x] **M0150-0043 — small index and type gaps found while testing index keys** \(filed 2026-12-14 by M0149-0098\)
   Kind: impl
   Parent: none
   Origin: M0149-0098
   - INSERT ... SELECT of an enum column fails: kind 9 cannot encode as en. The same for oidvector from a literal: expected bytes for oidvector, got kind 3.
   - CREATE INDEX \(btree\) is refused for macaddr, macaddr8, jsonb, bit, varbit, ranges, multiranges, tsvector, tsquery, pg\_lsn, xid8, tid and oidvector.
   - An index with an explicit operator class \(text\_pattern\_ops\) or a non-C collation, and a hash index, refuse values over 2704 bytes that PG stores; INCLUDE columns are not stored in the index at all.
+  - Done 2026\-12\-30: btree indexes on macaddr, macaddr8, pg\_lsn, xid8 and tid \(btree\_fixed\_keys.go: canonical\-text key for the MAC addresses, unsigned int8 key for pg\_lsn / xid8, block\<\<16 \| offset for tid\), with decode for index\-only scans. Pins TestFixedBTreeKeysOrderAndRoundTrip, TestPort\_BTreeIndexOnMacaddrLsnXid8Tid.
+  - Fixed by earlier work \(checked on a fresh server\): INSERT ... SELECT of an enum column; btree on jsonb, ranges, multiranges; a hash index stores a 3000\-byte value.
+  - The rest moved to M0150\-0144.
+  - Movement: regress macaddr 4→0 and macaddr8 2→0, both promoted to pass; xid 211→46 \(re\-measured, mostly earlier work\)
 - [ ] **M0150-0044 — most generation expressions store NULL, and ALTER TABLE ignores generated columns** \(filed 2026-12-14 by M0149-0100; S2 — wrong results, reproduced\)
   Kind: impl
   Parent: none
@@ -21828,6 +21832,22 @@ completion path.
   - COPY ... \(FREEZE\) is accepted where PG accepts it, but the rows get a normal xmin and the pages are not marked all\-visible \(PG: TABLE\_INSERT\_FROZEN, heap\_multi\_insert sets HEAP\_XMIN\_FROZEN and PD\_ALL\_VISIBLE \+ the VM bits\). First step: pass a frozen flag from CopyFromExecutor to the heap insert, as heap\_multi\_insert does.
   - The prior\-transaction\-activity check is missing: PG raises 55000 cannot perform COPY FREEZE because of prior transaction activity when another snapshot is registered or a portal is open \(ThereAreNoPriorRegisteredSnapshots, ThereAreNoReadyPortals\).
   - Every background write throws its own page out of the buffer pool: Pool.flushSlot calls Manager.WriteBlock, whose OnBlockWritten \(initdb/open.go\) calls InvalidateBlock, which is meant for WAL replay. Costs cache hits only. First step: a write that comes from the pool itself must not invalidate the slot \(the checkpoint path, WriteBlockAIO, already skips it\).
+- [ ] **M0150-0144 — btree still refused for bit, varbit, tsvector, tsquery, oidvector; an oidvector literal does not insert; long keys and INCLUDE** \(filed 2026\-12\-30 by M0150\-0043\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0043
+  - CREATE INDEX \(btree\) on bit, varbit, tsvector, tsquery and oidvector fails with 0A000 btree v0 only supports int4 / numeric keys. PG orders them by bitcmp \(bits, then length\), tsvector\_cmp, tsquery\_cmp and oidvectorcmp \(length first\). First step: a key arm per type in btree\_fixed\_keys.go, each a port of the comparator's order.
+  - insert into ov values \('1 2 3'\) into an oidvector column fails with: expected bytes for oidvector, got kind 3 \(PG stores it\).
+  - A 3000\-byte value in a btree with text\_pattern\_ops is refused \(index row size 3016 exceeds btree version 4 maximum 2704\); PG compresses the index tuple \(index\_form\_tuple, toast\_compress\_datum\) and stores it.
+  - An index with INCLUDE \(b\) is not used for an Index Only Scan of a, b \(PG: Index Only Scan\), so the INCLUDE columns are probably not stored in the index.
+- [ ] **M0150-0145 — two must\-pass regress cases fail at HEAD: pg\_lsn and tid** \(filed 2026\-12\-30 by M0150\-0043\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0043
+  - Found while re\-measuring; the same on a HEAD build \(b33e4eecf\) in a separate worktree, so earlier work broke them. The inventory still says pass.
+  - pg\_lsn: EXPLAIN prints Sort Key and Group Key without the ::pg\_lsn cast of the grouped expression \(3 lines\).
+  - tid: SELECT currtid2\('tid\_matview'::text, '\(0,1\)'::tid\) and its siblings print a LINE 1 / caret position under the error that PG does not print.
+  - First step: scripts/pg\-regress\-runner.sh \-v pg\_lsn tid, then find the commit with git log on the EXPLAIN expression deparser and on the currtid2 error.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

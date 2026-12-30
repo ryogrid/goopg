@@ -16261,7 +16261,9 @@ func isSupportedBTreeKeyType(name string) bool {
 		name == "jsonb" || // btree_jsonb_key.go
 		catalog.IsBuiltinRangeType(name) || // the order image of key_image.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
-		isMoneyTypeName(name)
+		isMoneyTypeName(name) ||
+		// macaddr, macaddr8, pg_lsn, xid8, tid — M0150-0043 (btree_fixed_keys.go).
+		isFixedBTreeKeyType(name)
 }
 
 // btreeKeyTypeRejectionError returns the PG-faithful rejection for a type goopg
