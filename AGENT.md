@@ -256,6 +256,16 @@ ran only targeted `go test` and never the pgbench workload, so the pgbench TPC-B
 concurrency-regression class reached CI undetected. **Do NOT bypass with
 `git commit --no-verify`** — that re-opens exactly that blind spot.
 
+**Smoke reuse (2026-12-31).** The hook still checks every commit. A commit
+that stages **no engine source** (no non-test file under `internal/` or
+`cmd/` outside `internal/testport/`) reuses a smoke PASS younger than 24 h
+for the **byte-identical** goopg binary (`go build -buildvcs=false`), client
+tools, smoke script and environment. The hook prints `smoke REUSED: …` with
+the binary sha256. Every engine commit runs the smoke for real. A smoke that
+runs and fails overwrites the stamp (`tmp/gate-stamps/pgbench-smoke.json`)
+with FAIL. Force a run with `GOOPG_SMOKE_REUSE=0`. Rationale, what is given
+up, and what still covers it: `scripts/lib/smoke-reuse.sh` header.
+
 The hook runs the **pgbench smoke only**. So you do NOT run pgbench by hand —
 that would run it twice (once manually, once in the hook). Your manual,
 mandatory pre-commit job is the **unit/component suite**, which the hook does
