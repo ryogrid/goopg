@@ -20894,11 +20894,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED at 8a33bb404\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - About once per run of the 59 regress cases that use GRANT, OWNER TO or a role switch, in one server: 3 of 4 runs on the unmodified build. It hit INSERT INTO a temporary table \(temp\), COPY tenk1 \(test\_setup\) and tablespace. The evicted page belongs to a relation whose file was truncated or dropped, but the error goes to whichever statement needed the buffer. Same class as the closed nightly items of 2026\-10\-31 and 2026\-11\-03, so some drop path still leaves a dirty buffer behind; temporary tables are the first suspect.
   - 2026\-12\-14 \(M0146\-0205\): a likely cause is fixed. InvalidateRel did not wait for a bgwriter or checkpointer write of the discarded page, so the write could come after the file was truncated or removed. Still open: InvalidateRel skips a buffer that is pinned at that moment \(rel\_drop\_storage.go, rollbackDDLCreate\); DROP and the rollback of CREATE hold the relation exclusively and could use InvalidateRelForTruncate. Next step: rerun the 59 cases four times.
-- [ ] **M0150-0008 — a column GRANT does not allow the SELECT it grants** \(filed 2026\-12\-13 by M0146\-0161\)
+- [x] **M0150-0008 — a column GRANT does not allow the SELECT it grants** \(filed 2026\-12\-13 by M0146\-0161\)
   Kind: impl
   Parent: none
   Origin: M0146-0161
   - GRANT SELECT \(x\) ON t TO r; as r, SELECT x FROM t fails with permission denied for table t. PG checks the columns when the table privilege is missing \(ExecCheckOneRelPerms\). attacl itself is stored correctly.
+  - 2026\-12\-30 \(closed, already fixed at 68e8759d9\): with GRANT SELECT \(x\) ON t and no table privilege, the role reads x and is refused y with "permission denied for table t", as PG\. Fixed by owner work\.
+  - Pin added: TestPort\_ColumnGrantAllowsSelect \(internal/testport/column\_grant\_select\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0150-0009 — any role can grant itself privileges on a column, a database or a parameter** \(filed 2026\-12\-13 by M0146-0161a; S2 — privilege, reproduced\)
   Kind: impl
   Parent: none
@@ -20911,11 +20914,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   Origin: M0146-0161a
   - GRANT SELECT ON t TO rn; ALTER ROLE rn RENAME TO rn2; as rn2, SELECT fails and relacl still shows rn. The ACL store is keyed by role name; InMemory.RenameRole moves only the role registry. First step: re\-key tableACLs, tableACLGrantor, tableACLOrder, aclItems and the attrACLs maps there.
+  - 2026\-12\-30 probe at 68e8759d9: after ALTER ROLE rn RENAME TO rn2, rn2 can SELECT and relacl shows rn2=r/postgres — looks fixed; close with a pin in its own loop\.
 - [ ] **M0150-0011 — CREATE ROLE ignores ROLE, IN ROLE and ADMIN** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
   Origin: M0146-0161a
   - create role g1; create role g2 role g1; create role g3 in role g1; leaves pg\_auth\_members empty, with no error \(PG: two memberships\). One privileges regress block depends on it \(regress\_grantor2\). First step: AddRoleMems from the CREATE ROLE handler in postmaster/role\_ddl.go.
+  - 2026\-12\-30 probe at 68e8759d9: create role g2 role g1 and create role g3 in role g1 record g1→g2 and g3→g1 in pg\_auth\_members — looks fixed; close with a pin in its own loop\.
 - [ ] **M0150-0012 — GRANT on a language, tablespace, built-in function, aggregate or unknown type reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
