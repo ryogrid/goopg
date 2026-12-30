@@ -78,29 +78,42 @@ fi
 # Online clone (scripts/lib/tpch-private-clone.sh, the same path the loop's
 # tpch-spotcheck uses): when :65433 is live -- its normal state since the
 # reference cluster became persistent under ref-clusters-ensure.sh -- this is
-# `pg_basebackup -X fetch` against it (one immediate checkpoint + a ~2 GB
+# `pg_basebackup -X fetch` against it (one immediate checkpoint + a ~7 GB
 # read; the shared server is never stopped, started or written). When the
-# port answers nothing it falls back to the old quiesce-then-`cp -a`.
+# port answers nothing it uses the old quiesce-then-`cp -a`.
 #
 # The previous wait-for-:65433-to-be-free loop could never succeed against
 # a persistent cluster: every nightly from 2026-10 to 2026-12-31 recorded
 # skip(port-busy) after burning NIGHTLY_PORT_WAIT (900 s), so the 22-query
 # TPC-H sweep had not run for over two months (test-thinning 2026-12-31,
-# tmp/test-thinning-result-20261231.md).
+# tmp/test-thinning-result-20261231.md). A live source whose online clone
+# fails is therefore fail(clone), never a skip: a skip is what hid the loss
+# for two months. It is also forced to TPCH_CLONE_MODE=online. auto mode's
+# fallback would wait up to 3 x NIGHTLY_PORT_WAIT for a quiet window that a
+# persistent cluster never gives.
 # shellcheck source=/dev/null
 source "${REPO_ROOT}/scripts/lib/tpch-private-clone.sh"
-progress "S2" "tpch: cloning ${SRC_DATA} (${data_mb} MB; online if :${SRC_PORT} is live) -> ${RUN_DATA}"
+src_live=0
+pg_isready -h "${PG_HOST}" -p "${SRC_PORT}" -q 2>/dev/null && src_live=1
+clone_mode=copy
+[[ ${src_live} -eq 1 ]] && clone_mode=online
+progress "S2" "tpch: cloning ${SRC_DATA} (${data_mb} MB, mode=${clone_mode}) -> ${RUN_DATA}"
+# The clone is several GB: remove it on ANY exit from here on (a build or
+# startup failure used to leave it behind). `cleanup` below replaces this trap
+# once the server exists and removes the dir itself.
+trap 'rm -rf "${RUN_DATA}"' EXIT
 clone_t0=${SECONDS}
 clone_rc=0
-tpch_private_clone_snapshot "${SRC_DATA}" "${RUN_DATA}" "${PG_HOST}" "${SRC_PORT}" "${NIGHTLY_PORT_WAIT:-900}" \
+TPCH_CLONE_MODE="${clone_mode}" \
+    tpch_private_clone_snapshot "${SRC_DATA}" "${RUN_DATA}" "${PG_HOST}" "${SRC_PORT}" "${NIGHTLY_PORT_WAIT:-900}" \
     > "${TPCH_DIR}/clone.log" 2>&1 || clone_rc=$?
 case "${clone_rc}" in
-    0) progress "S2" "tpch: clone ready in $(( SECONDS - clone_t0 ))s (see tpch/clone.log)" ;;
+    0) progress "S2" "tpch: clone ready in $(( SECONDS - clone_t0 ))s (mode=${clone_mode}, see tpch/clone.log)" ;;
     3) [[ -e "${SRC_DATA}.HOLD" ]] && skip_stage hold "source cluster went under HOLD before the clone"
        skip_stage no-data "no initialised cluster at ${SRC_DATA} (clone rc=3)" ;;
     4) skip_stage copy-failed "cp -a failed (disk space?) -- see tpch/clone.log" ;;
-    5) skip_stage port-busy "online clone unavailable and no quiet copy window in 3 attempts -- see tpch/clone.log" ;;
-    *) progress "S2" "tpch FAIL: clone failed rc=${clone_rc} -- see tpch/clone.log"
+    5) skip_stage port-busy "source was down but a server kept appearing mid-copy (3 attempts) -- see tpch/clone.log" ;;
+    *) progress "S2" "tpch FAIL: clone failed rc=${clone_rc} (mode=${clone_mode}) -- see tpch/clone.log"
        stage_status tpch "fail(clone)"
        exit 1 ;;
 esac
