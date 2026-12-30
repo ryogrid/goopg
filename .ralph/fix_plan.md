@@ -20261,6 +20261,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - A clean restart resumes a sequence at its WAL pre\-log horizon; PG resumes from the page its shutdown
     checkpoint flushed.
   - XLOG\_SEQ\_LOG's encoder writes spcOid 1663 for every sequence; a sequence in a tablespace is mis\-addressed.
+  - 2026\-12\-30 probe at 8db40d850: a hash index on an unlogged table now has an init fork, a GiST index does not; `ALTER TABLE … SET LOGGED / SET UNLOGGED` is refused \("ALTER action SET UNLOGGED cannot be performed on relation"\); after a clean restart nextval continues at 4 after 1, 2, 3 \(as PG\)\. Still needs engine code; skipped while the tpch\-spotcheck gate is blocked \(see M0149\-0001h1a47\)\.
   - Sequence pages written by an older goopg for a never\-called sequence hold last\_value = start \- increment.
 - [ ] **M0149-0005a — database DDL residue from 037** (filed 2026-11-23 by M0149-0005)
   Kind: impl
@@ -20298,12 +20299,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149-0016
   Found while probing 009 \(not a 009 requirement\). PG exposes xmin, xmax, cmin, cmax, ctid and tableoid on every
   table.
-- [ ] **M0149-0016i — a promoted goopg node keeps backup\_label**
+- [x] **M0149-0016i — a promoted goopg node keeps backup\_label**
   Kind: impl
   Parent: none
   Origin: M0149-0016
   Found while verifying 0016e. PG renames backup\_label to backup\_label.old when recovery starts. goopg leaves it, so
   PG 18.3 refuses to start on the files \("could not locate required checkpoint record"\).
+  - 2026\-12\-30 \(closed, already fixed at 8db40d850\): a `pg\_basebackup \-X stream \-R` copy started as a goopg standby renames backup\_label to backup\_label.old at recovery start \(xlog/backup\_label.go RenameBackupLabel, as PG's StartupXLOG\); after `pg\_promote\(\)` it has backup\_label.old and no backup\_label or standby.signal\. Fixed by owner work \(P18\-233, 24134a462\)\.
+  - Covered by the owner's TestPort test in internal/testport/wal\_start\_test.go \("all WAL": backup\_label.old after archive recovery\); the standby \+ promotion path was probed by hand, no new test\.
+Movement: none — fixed earlier by owner work\.
 - [ ] **M0149-0016j — goopg's catalog name indexes use NameData keys typed name; PG's are cstring**
   Kind: impl
   Parent: none
