@@ -20462,18 +20462,21 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149-0078
   - Path-to-TAP: none proven. Found in the 0078c loop \(tmp/wsact-probe.sh\): a caught-up physical walsender shows Client/ClientRead, PG shows Activity/WalSenderMain \(WalSndLoop, walsender.c\); a logical one shows nothing, PG shows Client/WalSenderWaitForWal \(WalSndWaitForWal\).
   - The goroutine that reads standby replies runs the frame reader's OnBeforeRead hook \(server.go\), which reports ClientRead on the connection's slot. The replication package has no handle on the activity registry; the stream loops in walsender.go and logicalwalsender.go need one, and the read hook must not report while streaming.
-- [ ] **M0149-0084 — read\-only transactions do not restrict DML on a primary**
+- [x] **M0149-0084 — read\-only transactions do not restrict DML on a primary**
   Kind: impl
   Parent: none \(found while fixing M0149-0077b; not a 001 requirement\)
   `BEGIN READ ONLY; INSERT …` and `SET default_transaction_read_only = on; INSERT …` succeed on goopg. PG raises
   "cannot execute INSERT in a read\-only transaction" \(ExecCheckXactReadOnly / PreventCommandIfReadOnly, also for
   DDL\). `SHOW transaction_read_only` is unrecognised. On a standby, DDL is not refused either, and in\_hot\_standby
   is not re\-reported to existing sessions at promotion.
+  - 2026\-12\-30 \(closed, already fixed\): `BEGIN READ ONLY; INSERT …`, `SET default\_transaction\_read\_only = on; INSERT …` and `BEGIN READ ONLY; CREATE TABLE …` raise "cannot execute INSERT / CREATE TABLE in a read\-only transaction" on a fresh cluster, as PG\. Fixed and pinned by M0149\-0009a: TestXactReadOnlyChecks \(internal/executor/xact\_read\_only\_test.go, 6e1b9612b\), PASS at 0fe0a2759\.
+Movement: none — fixed earlier; existing pin\.
 - [ ] **M0149-0085 — pg\_settings has 62 rows; PG 18.3 has 401**
   Kind: impl
   Parent: none \(found while fixing M0149-0077c; not a 001 requirement\)
   `SELECT … FROM pg_settings WHERE name IN \('port', 'wal\_keep\_size', 'work\_mem'\)` returns no row on goopg. PG lists
   every GUC with setting and source \(`port|5545|command line`\). pg\_settings should come from the GUC registry.
+  - 2026\-12\-30 probe at 0fe0a2759: pg\_settings now comes from the GUC registry — port, wal\_keep\_size and work\_mem are listed with setting and source \(`port\|5533\|command line`\) — but it has 301 rows; PG 18.3 \(:65438, a cassert build\) has 401\. Still open: the missing GUCs \(engine code\)\.
 - [ ] **M0149-0086 — pg\_basebackup's temporary slot survives the backup**
   Kind: impl
   Parent: none \(found while fixing M0149-0077d; not a 001 assertion\)
@@ -20486,6 +20489,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   `SELECT ctid, xmin, xmax FROM pg_event_trigger` fails with `column "xmin" does not exist`. On PG every catalog is a
   heap with system attributes. goopg renders pg\_event\_trigger from the in\-memory registry
   \(catalog.go VirtualRows\), so the heap's system columns are not reachable.
+  - 2026\-12\-30 probe at 0fe0a2759: `SELECT ctid, xmin, xmax FROM pg\_event\_trigger` now fails "column \"xmin\" of system catalog \"pg\_event\_trigger\" is not supported"; still open \(engine code\)\.
 - [ ] **M0149-0089 — slot SQL functions: FROM\-clause calls and creation LSN differ from PG**
   Kind: impl
   Parent: none \(found while fixing M0149-0077j; not a 001 assertion\)
@@ -20494,6 +20498,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `pg_create_physical_replication_slot(name, true)` reports WrittenLSN\+1 \(0/10000A1\), where PG reports the insert
     position. Without immediately\_reserve, goopg still reserves WAL, so "cannot be advanced" \(never reserved\) cannot
     happen.
+  - 2026\-12\-30 probe at 0fe0a2759: `SELECT \* FROM pg\_replication\_slot\_advance\(…\)` still fails "table\-valued function … not supported" \(`SELECT \* FROM pg\_create\_logical\_replication\_slot\(…\)` works\); still open \(engine code\)\.
 - [ ] **M0149-0090 — a walsender's pg\_stat\_activity backend\_type is "client backend"**
   Kind: impl
   Parent: none \(found while fixing M0149-0077l; not a 001 assertion\)
