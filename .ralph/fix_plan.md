@@ -21466,12 +21466,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - On an int4range column holding `\[1,5\)`, `select upper\(a\)` returns `\[1,5\)` on goopg; PG 18\.3 returns `5` \(range\_upper\)\. On a daterange\[\] column, `pg\_typeof\(h\)` is `daterange` on goopg, `daterange\[\]` on PG\. Both before and after a restart\.
   - First step: the upper/lower builtin arms for a range operand \(internal/executor\), and pg\_typeof's IsArray handling for a range element\.
   - 2026\-12\-31: fixed by earlier work\. upper / lower of int4range and tsrange columns return the bound typed as the subtype, and pg\_typeof of a daterange\[\] column is daterange\[\], before and after a restart\. Pin: TestPort\_RangeBoundsColumn \(internal/testport/range\_bounds\_column\_test\.go\)\.
-- [ ] **M0150-0079 — regclass output prints the OID for a table in a created database** \(filed 2026\-12\-16 by M0150\-0001; wrong output; nearby, not worked\)
+- [x] **M0150-0079 — regclass output prints the OID for a table in a created database** \(filed 2026\-12\-16 by M0150\-0001; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0001
   - In a database made by CREATE DATABASE, `select 'chi'::regclass` and `tableoid::regclass` print the bare OID \(16449\) on goopg; PG 18\.3 prints the relation name\. Input works \(`'lp\_d'::regclass::oid` resolves\); only regclassout misses the table\.
   - First step: regclass output's OID→name lookup — it searches the default database's tables; pass the session database \(catalog\.NamespaceDBOid\(ctx\.CurrentDatabaseOid\)\)\.
+  - 2026\-12\-31: fixed by earlier work\. In a created database regclass output names tables, partitions \(tableoid::regclass\), indexes, sequences, views and catalogs, before and after a restart\. Pin: TestPort\_RegclassCreatedDatabase \(internal/testport/regclass\_created\_db\_test\.go\)\.
 
 - [ ] **M0150-0080 — a row constructor in HAVING is rejected** \(filed 2026\-12\-16 by P0\-E16; valid statement rejected; nearby, not worked\)
   Kind: impl
