@@ -21125,13 +21125,18 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026\-12\-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create table p \(id int primary key\); create table ch \(id int references p\); copy ch from stdin with a value that p does not have: stored \(PG: 23503\). With a DEFERRABLE INITIALLY DEFERRED key the COMMIT succeeds too. The table then holds rows that violate its constraint.
   - First step: keep the rows of a table with foreign keys, as afterRows does for triggers, and call checkFKInsert for each in CopyFromExecutor.endStatement \(executor/copy.go\): PG runs the checks after the last row, so a self\-reference may point forward. The routed leaf and the subscription's table sync use the same path; the sync must not check \(session\_replication\_role = replica\).
-- [ ] **M0150-0038 — COPY gaps: extended protocol, cancel, FREEZE, error context** \(filed 2026\-12\-14 by M0146\-0205\)
+- [x] **M0150-0038 — COPY gaps: extended protocol, cancel, FREEZE, error context** \(filed 2026\-12\-14 by M0146\-0205\)
   Kind: impl
   Parent: none
   Origin: M0146-0205
   - Parse / Bind / Execute of a COPY is refused: COPY is only supported in the simple query protocol \(PG runs it\). pg\_cancel\_backend returns t but a COPY FROM STDIN that waits for data goes on. COPY ... \(FREEZE\) on a table not created or truncated in the subtransaction is accepted \(PG: 55000\).
   - Every background write throws its own page out of the buffer pool: Manager.OnBlockWritten \(initdb/open.go\) calls InvalidateBlock, which is meant for WAL replay. Found here, costs cache hits only.
   - A COPY error has no DETAIL and no CONTEXT \(COPY c, line 2\), and a bad value gives goopg's own text instead of invalid input syntax for type integer.
+  - Done 2026\-12\-30: COPY ... \(FREEZE\) now raises 55000 unless the table was created or truncated in the current subtransaction \(per\-session rd\_createSubid / rd\_newRelfilelocatorSubid in BasicSession; RELEASE passes them to the parent, an abort drops them\). Pin TestPort\_CopyFreezeNeedsNewTable.
+  - Checked on a fresh server, fixed by earlier work: Parse / Bind / Execute of COPY TO and COPY FROM STDIN run; a bad value gives invalid input syntax for type integer with CONTEXT COPY c, line 2, column a.
+  - Cancel is PG's behaviour, not a defect: CopyGetData holds cancel interrupts while it reads a message \(HOLD\_CANCEL\_INTERRUPTS, copyfromparse.c\), so PG too ends the COPY only when the next message comes.
+  - Moved to M0150\-0143: the OnBlockWritten invalidation, frozen rows, the prior\-transaction\-activity check.
+  - Movement: regress copy 46→20, copy2 193→86 \(re\-measured; most of it from earlier work\)
 - [ ] **M0150-0039 — role DDL and ALTER ROLE / DATABASE ... SET are not transactional** \(filed 2026-12-14 by M0149-0001h1a25; S2 — a rolled-back change persists, reproduced\)
   Kind: impl
   Parent: none
@@ -21813,6 +21818,13 @@ completion path.
   Origin: M0150-0030
   - As the superuser, select count\(\*\) from pg\_catalog.pg\_statistic fails with 42P01 \(PG: a row per analyzed column; SELECT is revoked from PUBLIC only\). pg\_stats works. The catalog's heap exists \(PGStatisticColumnsPG18 in executor/pg18\_user\_catalog\_rows.go\), so the relation is not registered for queries.
   - First step: find how pg\_stats reads statistics and register pg\_statistic as a heap\-backed catalog table for SELECT, with the superuser\-only ACL of PG.
+- [ ] **M0150-0143 — COPY FREEZE writes ordinary rows, and every buffer write evicts its own page** \(filed 2026\-12\-30 by M0150\-0038\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0038
+  - COPY ... \(FREEZE\) is accepted where PG accepts it, but the rows get a normal xmin and the pages are not marked all\-visible \(PG: TABLE\_INSERT\_FROZEN, heap\_multi\_insert sets HEAP\_XMIN\_FROZEN and PD\_ALL\_VISIBLE \+ the VM bits\). First step: pass a frozen flag from CopyFromExecutor to the heap insert, as heap\_multi\_insert does.
+  - The prior\-transaction\-activity check is missing: PG raises 55000 cannot perform COPY FREEZE because of prior transaction activity when another snapshot is registered or a portal is open \(ThereAreNoPriorRegisteredSnapshots, ThereAreNoReadyPortals\).
+  - Every background write throws its own page out of the buffer pool: Pool.flushSlot calls Manager.WriteBlock, whose OnBlockWritten \(initdb/open.go\) calls InvalidateBlock, which is meant for WAL replay. Costs cache hits only. First step: a write that comes from the pool itself must not invalidate the slot \(the checkpoint path, WriteBlockAIO, already skips it\).
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

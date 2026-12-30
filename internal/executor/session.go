@@ -115,6 +115,12 @@ type BasicSession struct {
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
 	onCommitActions     []OnCommitAction           // ON COMMIT {DELETE ROWS|DROP} registrations (M0134-0072)
+	// createSubids and newFileSubids map a relation created / given a new
+	// file (TRUNCATE) in this transaction to the subtransaction that did it:
+	// rd_createSubid and rd_newRelfilelocatorSubid. 0 is the top level,
+	// otherwise the Id of the savepoint entry. COPY FREEZE needs them
+	// (CopyFrom). M0150-0038.
+	createSubids, newFileSubids map[uint32]transam.SubTxnId
 }
 
 // NewBasicSession constructs an explicit-transaction session state
@@ -320,6 +326,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.inTx = false
 	s.modes = xactModes{}
 	s.pendingDDL = nil
+	s.createSubids, s.newFileSubids = nil, nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil
 	s.subxactLocks = nil
@@ -696,6 +703,7 @@ func (s *BasicSession) markSubxact() subxactMark {
 // abortSubxactsFrom marks the subtransactions from stack index idx up as
 // aborted, takes them off the stack and returns them.
 func (s *BasicSession) abortSubxactsFrom(idx int) []*transam.SubTransactionState {
+	s.endNewRelSubids(idx, false)
 	aborted := s.subxactStack.AbortFrom(idx)
 	m := s.subxactMarks[idx]
 	s.subxactMarks = s.subxactMarks[:idx]
@@ -723,6 +731,7 @@ func (s *BasicSession) FindSavepoint(name string) (int, error) {
 // it, so only a rollback of an enclosing savepoint (or ROLLBACK) undoes them —
 // not that of a later sibling savepoint at the same depth. M0149-0105.
 func (s *BasicSession) releaseSubxactsFrom(idx int) {
+	s.endNewRelSubids(idx, true)
 	s.subxactStack.ReleaseFrom(idx)
 	s.modes.readOnly, s.modes.readOnlySet = s.subxactMarks[idx].readOnly, s.subxactMarks[idx].readOnlySet
 	s.subxactMarks = s.subxactMarks[:idx]
@@ -772,6 +781,72 @@ func (s *BasicSession) SetTransactionFailed() { s.txFailed = true }
 // 2026-07-04). A session that never aborts simply never drains this list.
 func (s *BasicSession) RecordDDLCreate(e DDLUndoEntry) {
 	s.pendingDDL = append(s.pendingDDL, e)
+	if !e.IsIndex && e.RelOID != 0 {
+		s.createSubids = setSubid(s.createSubids, e.RelOID, s.currentSubTxnID())
+	}
+}
+
+// currentSubTxnID is GetCurrentSubTransactionId: the Id of the innermost open
+// savepoint entry, or 0 at the top level.
+func (s *BasicSession) currentSubTxnID() transam.SubTxnId {
+	if e := s.subxactStack.Top(); e != nil {
+		return e.Id
+	}
+	return 0
+}
+
+func setSubid(m map[uint32]transam.SubTxnId, rel uint32, id transam.SubTxnId) map[uint32]transam.SubTxnId {
+	if m == nil {
+		m = map[uint32]transam.SubTxnId{}
+	}
+	m[rel] = id
+	return m
+}
+
+// RecordNewRelfilenode notes that TRUNCATE gave relOID a new file in the
+// current subtransaction (RelationSetNewRelfilenumber sets
+// rd_newRelfilelocatorSubid).
+func (s *BasicSession) RecordNewRelfilenode(relOID uint32) {
+	if relOID != 0 {
+		s.newFileSubids = setSubid(s.newFileSubids, relOID, s.currentSubTxnID())
+	}
+}
+
+// NewInCurrentSubxact is COPY FREEZE's test rd_createSubid ==
+// GetCurrentSubTransactionId() || rd_newRelfilelocatorSubid == the same.
+func (s *BasicSession) NewInCurrentSubxact(relOID uint32) bool {
+	cur := s.currentSubTxnID()
+	c, okc := s.createSubids[relOID]
+	n, okn := s.newFileSubids[relOID]
+	return (okc && c == cur) || (okn && n == cur)
+}
+
+// endNewRelSubids is AtEOSubXact_cleanup for the subtransactions from stack
+// index idx up: a commit hands their records to the parent, an abort drops
+// them (the creation is undone; the new file is given up, while a creation by
+// an outer level stays).
+func (s *BasicSession) endNewRelSubids(idx int, committed bool) {
+	all := s.subxactStack.All()
+	if idx < 0 || idx >= len(all) {
+		return
+	}
+	first := all[idx].Id
+	parent := transam.SubTxnId(0)
+	if idx > 0 {
+		parent = all[idx-1].Id
+	}
+	for _, m := range []map[uint32]transam.SubTxnId{s.createSubids, s.newFileSubids} {
+		for rel, id := range m {
+			if id < first {
+				continue
+			}
+			if committed {
+				m[rel] = parent
+			} else {
+				delete(m, rel)
+			}
+		}
+	}
 }
 
 // TakePendingDDLCreates drains and returns the pending DDL undo list.

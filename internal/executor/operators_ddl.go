@@ -16533,6 +16533,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		if err := truncate(tbl); err != nil {
 			return err
 		}
+		if sess, ok := o.ctx.Session.(*BasicSession); ok && !tempTables {
+			sess.RecordNewRelfilenode(tbl.OID) // RelationSetNewRelfilenumber
+		}
 		recordRelTruncate(o.ctx, tbl.OID)
 	}
 	if err := truncateForeign(o.ctx, rels, cascade, s.RestartIdentity); err != nil {
