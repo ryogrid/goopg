@@ -49,6 +49,12 @@ cd "$(dirname "$0")/.."
 # once. `full` remains for one-shot local runs (e.g. exercising pgbench yourself
 # before committing a concurrency/executor change) — using it means the hook's
 # `smoke` re-runs pgbench, which is harmless defense-in-depth, not required.
+#
+# Smoke reuse (2026-12-31, scripts/lib/smoke-reuse.sh): in the `smoke` scope a
+# commit that stages no engine source (no non-test file under internal/ or
+# cmd/ outside internal/testport/) reuses a PASS younger than 24 h for the
+# byte-identical goopg binary, client tools, smoke script and environment.
+# Engine commits always run it. GOOPG_SMOKE_REUSE=0 forces a run.
 # The pgbench smoke is the CI-parity workload the Ralph loop was otherwise blind
 # to (it only ran targeted `go test`, so the TPC-B concurrency regression class
 # slipped straight through to CI). Override: RALPH_PRECOMMIT_SCOPE=units|smoke|full.
@@ -178,6 +184,12 @@ done
 server_pid=""
 cleanup() {
   status=$?
+  # A smoke that RAN and failed overwrites any earlier PASS for the same key
+  # (scripts/lib/smoke-reuse.sh), so a later commit of the same binary cannot
+  # reuse a PASS that a newer run contradicts.
+  if [ "$status" -ne 0 ] && [ "${SMOKE_STARTED:-0}" = "1" ] && [ -n "${SMOKE_KEY:-}" ]; then
+    smoke_reuse_write "$SMOKE_STAMP" "$SMOKE_KEY" "$SMOKE_BIN_SHA" FAIL
+  fi
   # On a red gate, surface the server log (as CI does on failure) before we
   # tear everything down — otherwise the cause is lost with the data dir.
   if [ "$status" -ne 0 ] && [ -f "$LOGFILE" ]; then
@@ -200,27 +212,63 @@ cleanup() {
     systemctl --user stop "${CG_UNIT}.scope" 2>/dev/null || true
     systemctl --user reset-failed "${CG_UNIT}.scope" 2>/dev/null || true
   fi
-  # Drop the throwaway data dir so a re-run starts clean.
+  # Drop the throwaway data dir (and this run's private binary) so a re-run
+  # starts clean.
   rm -rf "$DATADIR"
+  rm -f "${SMOKE_BIN:-/nonexistent-smoke-bin}"
 }
 trap cleanup EXIT INT TERM
 
 mkdir -p tmp
 rm -rf "$DATADIR"
 
-go build -o bin/goopg ./cmd/goopg
+# Build this run's own binary and run THAT one (bin/goopg is shared: a
+# concurrent build could replace it mid-run). -buildvcs=false drops the VCS
+# stamp, so the same sources give the same bytes, which is what the reuse key
+# below hashes. Nothing in goopg reads its build info. bin/goopg is still
+# refreshed from the same build, as before.
+SMOKE_BIN="tmp/ralph-precommit-goopg-bin-$RUN_ID"
+go build -buildvcs=false -o "$SMOKE_BIN" ./cmd/goopg
+cp -f "$SMOKE_BIN" "bin/goopg.tmp.$RUN_ID" && mv -f "bin/goopg.tmp.$RUN_ID" bin/goopg
+
+# Reuse an earlier PASS for this exact binary + client + script + environment
+# (scripts/lib/smoke-reuse.sh: rationale, what is lost, what still covers it).
+# Only in the hook's `smoke` scope, and only for a commit that stages no
+# engine source. Every engine commit runs the smoke for real. Any failure to
+# compute the key means "run the smoke".
+# shellcheck source=lib/smoke-reuse.sh
+source scripts/lib/smoke-reuse.sh
+SMOKE_STAMP="tmp/gate-stamps/pgbench-smoke.json"
+SMOKE_BIN_SHA="$(sha256sum "$SMOKE_BIN" | cut -d' ' -f1)"
+SMOKE_KEY="$(smoke_reuse_key "$PWD" "$PWD/$SMOKE_BIN" 2>/dev/null || true)"
+SMOKE_REUSED=0
+if [ "$SCOPE" = "smoke" ] && [ "${GOOPG_SMOKE_REUSE:-1}" = "1" ] && [ -n "$SMOKE_KEY" ]; then
+  if smoke_reuse_eligible "$PWD"; then
+    if why="$(smoke_reuse_lookup "$SMOKE_STAMP" "$SMOKE_KEY")"; then
+      SMOKE_REUSED=1
+      echo "ralph-precommit-test.sh: smoke REUSED: no engine source staged, and $why — binary sha256 $SMOKE_BIN_SHA, key $SMOKE_KEY"
+    else
+      echo "ralph-precommit-test.sh: smoke reuse not possible ($why) — running the smoke"
+    fi
+  else
+    echo "ralph-precommit-test.sh: engine source staged — running the smoke (reuse never applies to engine commits)"
+  fi
+fi
+
+if [ "$SMOKE_REUSED" = "0" ]; then
+SMOKE_STARTED=1
 
 # Throwaway per-commit instance — skip the recursive durability fsync, exactly
 # as upstream pg_regress does for its temp instance (pg_regress.c: initdb
 # --no-clean --no-sync). The data dir is deleted in the EXIT trap.
-./bin/goopg init --locale=C -D "$DATADIR" --no-sync
+"./$SMOKE_BIN" init --locale=C -D "$DATADIR" --no-sync
 
 # Start the server under the memory cap (AGENT.md mandates that any goopg
 # server / pgbench run go through scripts/goopg-test-run.sh on this WSL2 box;
 # the wrapper degrades to an uncapped run with a warning where cgroup
 # delegation is unavailable, e.g. CI).
 GOOPG_CG_UNIT="$CG_UNIT" scripts/goopg-test-run.sh \
-    ./bin/goopg start -D "$DATADIR" --listen 127.0.0.1:"$PORT" \
+    "./$SMOKE_BIN" start -D "$DATADIR" --listen 127.0.0.1:"$PORT" \
     > "$LOGFILE" 2>&1 &
 
 # Wait up to 30 s for the server to accept connections. PORT is passed through
@@ -241,6 +289,14 @@ pgbench -i              -h 127.0.0.1 -p "$PORT" -U postgres postgres
 pgbench -T 30 -c 2 -j 2 -P 5    -h 127.0.0.1 -p "$PORT" -U postgres postgres
 pgbench -T 30 -c 2 -j 2 -P 5 -N -h 127.0.0.1 -p "$PORT" -U postgres postgres
 pgbench -T 30 -c 2 -j 2 -P 5 -S -h 127.0.0.1 -p "$PORT" -U postgres postgres
+
+# All three workloads passed (set -e). Re-derive the key before stamping, so a
+# script, client or environment change during the run cannot stamp the new
+# state with the old verdict.
+if [ -n "$SMOKE_KEY" ] && [ "$(smoke_reuse_key "$PWD" "$PWD/$SMOKE_BIN" 2>/dev/null || true)" = "$SMOKE_KEY" ]; then
+  smoke_reuse_write "$SMOKE_STAMP" "$SMOKE_KEY" "$SMOKE_BIN_SHA" PASS
+fi
+fi  # end of the real smoke run (skipped when SMOKE_REUSED=1)
 
 fi  # end Part 2 (skipped when SCOPE=units)
 
