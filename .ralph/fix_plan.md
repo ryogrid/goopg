@@ -20604,13 +20604,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)
   Parent: none
   - The inventory marks copydml `pass`, but `scripts/pg-regress-runner.sh copydml` fails at HEAD 39783c8d5 in a clean worktree, and again with M0149\-0071a. The diff: `copy (insert … returning id) to stdout` prints `8` after `NOTICE:  AFTER INSERT 8`; PG prints it between the BEFORE and AFTER notices. The same happens for update and delete. PG sends each RETURNING row while the statement runs and fires the AFTER ROW triggers at statement end. goopg seems to fire them before it streams the rows.
-- [ ] **M0149-0109 — pg\_replication\_slots.database is empty for a slot made by pg\_create\_logical\_replication\_slot** \(filed 2026\-11\-30 by M0149\-0073b; nearby, not worked\)
+  - 2026\-12\-30 re\-measured at fddad862a: still fails 3/116 \(the RETURNING row of `copy \(insert/update/delete … returning id\) to stdout` comes after the AFTER ROW trigger's NOTICE; PG sends it before\)\. The inventory row said pass; it is now failed / pass\_required no with this rationale, 3/116 written by \-\-update\-inventory, derived docs regenerated\. Still open \(engine code\)\.
+- [x] **M0149-0109 — pg\_replication\_slots.database is empty for a slot made by pg\_create\_logical\_replication\_slot** \(filed 2026\-11\-30 by M0149\-0073b; nearby, not worked\)
   Kind: impl
   Movement: none — catalog view field — no plan instrument
   Parent: none
   - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
   - 2026\-11\-30 \(M0149\-0080e\): `SELECT slot\_name FROM pg\_create\_logical\_replication\_slot\('s', 'pgoutput'\)` fails with "column "slot\_name" does not exist". PG exposes the function's OUT columns there.
   - 2026\-12\-30 probe at 104112218: a slot made with pg\_create\_logical\_replication\_slot\('testslot', 'pgoutput'\) in database d1 shows database d1 in pg\_replication\_slots — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at fddad862a\): a slot made with pg\_create\_logical\_replication\_slot in d1 shows database d1, also after a restart\. Fixed by owner work\.
+  - Pin added: TestPort\_LogicalSlotRecordsItsDatabase \(internal/testport/logical\_slot\_database\_pin\_test.go\)\.
 - [ ] **M0149-0110 — the apply worker takes no table lock, so concurrent DDL can change a table while a change is being applied** \(filed 2026\-11\-30 by M0149\-0080c; nearby, not worked\)
   Kind: impl
   Movement: none — concurrency correctness — no plan instrument
