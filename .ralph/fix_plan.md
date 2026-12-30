@@ -20338,11 +20338,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   Only the FROM form exists. `SELECT pg\_ls\_dir\('x'\)` errors "function pg\_ls\_dir does not exist", and
   `\(pg\_stat\_file\('x'\)\).size` does not resolve. The privilege check treats only superusers as members of
   pg\_read\_server\_files \(has\_privs\_of\_role is not consulted\).
-- [ ] **M0149-0017c — RAISE LOG reaches the client as NOTICE**
+  - 2026\-12\-30 probe at a3111ad9d: the select\-list forms now work \(`SELECT pg\_ls\_dir\('pg\_tblspc'\)`, `\(pg\_stat\_file\('PG\_VERSION'\)\).size` = 3\), EXECUTE is revoked from PUBLIC \(42501 permission denied for function pg\_ls\_dir\), and a non\-member is limited to the data directory \(absolute path not allowed / path must be in or below the data directory\)\. Still open: a role GRANTed pg\_read\_server\_files is still refused `pg\_ls\_dir\('/tmp'\)` with "absolute path not allowed"; genfile.c convert\_and\_check\_filename lets has\_privs\_of\_role\(…, ROLE\_PG\_READ\_SERVER\_FILES\) through\. Needs engine code; skipped while the tpch\-spotcheck gate is blocked\.
+- [x] **M0149-0017c — RAISE LOG reaches the client as NOTICE**
   Kind: impl
   Parent: none \(re\-parented 2026\-11\-24: a nearby defect, not a 026 requirement\)
   Found while porting 026 \(not a 026 blocker: safe\_psql ignores stderr\). PG sends LOG to the server log only
   \(below client\_min\_messages=notice\); goopg prints "NOTICE:  exiting after …" to psql.
+  - 2026\-12\-30 \(closed, already fixed\): RAISE LOG and RAISE DEBUG are not sent to the client under the default client\_min\_messages=notice, on both protocols; NOTICE, WARNING and INFO are\. Fixed and pinned by the owner's 5b91e7f85 \(P4\-7\): TestNoticesBothProtocols \(internal/postmaster/statement\_context\_test.go\), PASS at a3111ad9d\.
+Movement: none — fixed earlier by owner work; existing pin\.
 - [ ] **M0149-0022b — recovery\_target\_action = pause: stay in recovery and serve hot\-standby reads at the target**
   Kind: impl
   Parent: none \(found while porting 045; NOT a 045 blocker — 045's restore node is a standby\)
