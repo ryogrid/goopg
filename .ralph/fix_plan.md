@@ -21371,12 +21371,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-16 \(M0149\-0001h1a46\): `array\['1234'\]::varchar\(5\)\[\]` is the same syntax error — any typmod followed by `\[\]` in a cast\.
   - 2026\-12\-30: the three items of the entry were fixed by earlier work \(char\[\] and bpchar\[\] are character\[\], char\(2\)\[\] parses and pads\). The probe found the inverse: a quoted "char"\[\] cast printed character\[\] in pg\_typeof, because pgTypeofDisplayName returned a cast's "char\[\]" name unchanged and the executor read its element as bpchar. It now resolves the element of a \[\]\-suffixed name and appends \[\]. Checked against the PG 18.3 reference for 20 array types. Pin TestPort\_CharArrayCastTypes.
   - Movement: none
-- [ ] **M0150-0067 — format\_type\(bpchar, \-1\) prints character** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong output; nearby, not worked\)
+- [x] **M0150-0067 — format\_type\(bpchar, \-1\) prints character** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a37
   - `select format\_type\('bpchar'::regtype, \-1\)` and a `pg\_catalog\.bpchar` column's format\_type are `character` on goopg; PG 18\.3 prints `bpchar` \(format\_type\.c: BPCHAROID with typemod < 0 and typemod\_given prints "bpchar"; a NULL typmod prints "character"\)\.
   - First step: the bpchar arm of goopg's format\_type: distinguish an explicit \-1 from a NULL typmod\.
+  - 2026\-12\-30: format\_type of bpchar / "bit" / bpchar\[\] with typmod \-1, NULL and explicit typmods, and a pg\_catalog.bpchar column, were fixed by earlier work \(typeNamesWithTypmodMinusOne\). Fixed here: format\_type\(0, ...\) is "-" \(InvalidOid with FORMAT\_TYPE\_ALLOW\_INVALID\), was ???. Checked against the PG 18.3 reference. Pin TestPort\_FormatTypeTypmods.
+  - Movement: none
 - [ ] **M0150-0068 — pg\_typeof of a SQL function parameter is unknown** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none

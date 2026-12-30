@@ -16401,6 +16401,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			typeOID := oidArg.Int
+			if typeOID == 0 {
+				// InvalidOid with FORMAT_TYPE_ALLOW_INVALID (format_type.c),
+				// whatever the typmod. M0150-0067.
+				return NewStringDatum("-"), nil
+			}
 			typmod := int64(-1)
 			if len(x.Args) >= 2 {
 				modArg, merr := evalExprSlot(x.Args[1], slot, ctx)
