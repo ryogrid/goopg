@@ -21500,12 +21500,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the three error sites \(operators\_storage\.go insert routing, operators\_upsert\.go, copy\.go\) — add the DETAIL from the key values routeToPartitionDepth computed and pg\_get\_partkeydef's column text\.
   - 2026\-12\-31: fixed by earlier work\. INSERT, INSERT … ON CONFLICT, INSERT … SELECT, COPY \(with CONTEXT\) and a cross\-partition UPDATE all add `Partition key of the failing row contains …`, for column, expression and multi\-column keys \(null spelled out\)\. Pin: TestPort\_PartitionRouteDetail \(internal/testport/partition\_route\_detail\_test\.go\)\. Filed M0150\-0150 \(COPY … PROGRAM refused\), found while writing the pin\.
 
-- [ ] **M0150-0083 — the planner does not prune partitions on an expression partition key** \(filed 2026\-12\-16 by P0\-E31; plan gap; nearby, not worked\)
+- [x] **M0150-0083 — the planner does not prune partitions on an expression partition key** \(filed 2026\-12\-16 by P0\-E31; plan gap; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E31
   - `select a from plt1\_e where ltrim\(c, 'A'\) = '0002'` scans both partitions on goopg; PG 18\.3 scans only plt1\_e\_p2 \(partprune\.c match\_clause\_to\_partition\_key matches an expression key by equal\(\)\)\. Results are correct\.
   - First step: the planner's partition pruning — match a qual operand against the resolved key expression, not only a key column\.
+  - 2026\-12\-31: fixed by earlier work\. `ltrim\(c, 'A'\) = '0002'` scans only plt1\_e\_p2; a range key \(\(a \+ 1\)\) prunes on `a \+ 1 = 5` and `\(a \+ 1\) < 5`, and `a = 5` prunes nothing, as in PG\. Pin: TestPort\_ExpressionKeyPruning \(internal/testport/expression\_key\_pruning\_test\.go\)\.
 
 - [ ] **M0150-0084 — jsonb `?` and text `^@` are rejected as unsupported operators** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
   Kind: impl
