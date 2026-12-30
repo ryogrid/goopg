@@ -20322,12 +20322,15 @@ Movement: none — fixed earlier by owner work\.
   Self\-consistent, so PG nodes read goopg's indexes, but the bytes and pg\_attribute rows differ from PG's. Check
   user indexes on name columns too \(buildUserPGAttributeRowsForIndex\). Owner call: changing the format
   touches every existing goopg cluster.
-- [ ] **M0149-0016k — FROM regexp\_split\_to\_table with a lateral argument fails \("column ref f/0 on nil slot"\)**
+- [x] **M0149-0016k — FROM regexp\_split\_to\_table with a lateral argument fails \("column ref f/0 on nil slot"\)**
   Kind: impl
   Parent: none
   Origin: M0149-0016
   Found while fixing 0016c. nodeReferencesOuter has no FromRegexpSplitToTable case, so `FROM t,
   regexp\_split\_to\_table\(t.x, ','\)` never gets the per\-outer\-row driver. Audit the other FROM SRF nodes too.
+  - 2026\-12\-30 \(closed, already fixed at cc5e1b48d\): `FROM t, regexp\_split\_to\_table\(t.x, ','\)` runs per outer row on a fresh cluster; the audit of the other FROM SRFs \(string\_to\_table, unnest, generate\_series, regexp\_matches with a lateral argument\) found them right too\. Fixed by owner work\.
+  - Pin added: TestFromSetReturningFunctionsTakeLateralArguments \(internal/executor/lateral\_from\_srf\_pin\_test.go\), all five functions\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0016l — pg\_ls\_dir / pg\_stat\_file in the select list**
   Kind: impl
   Parent: none
