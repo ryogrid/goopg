@@ -21294,12 +21294,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: carry the plpgsql error context out of executePLpgSQLTriggerBody as for plain function calls\.
   - 2026\-12\-30: fixed by earlier work. A RAISE in a BEFORE ROW trigger, an error of a statement inside an AFTER ROW trigger \(SQL statement line \+ PL/pgSQL line\) and a deferred constraint trigger at COMMIT and in autocommit all carry PG's CONTEXT line. Pin TestPort\_TriggerErrorHasContext.
   - Movement: none — pin only
-- [ ] **M0150-0058 — a parallel backward index scan errors: "backward index scan with a ScalarArrayOp, skip or parallel probe is not supported"** \(filed 2026\-12\-15 by P0\-E27; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0058 — a parallel backward index scan errors: "backward index scan with a ScalarArrayOp, skip or parallel probe is not supported"** \(filed 2026\-12\-15 by P0\-E27; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E27
   - Before P0\-E27, `select string\_agg\(ten::text, ','\) from \(select ten from tk order by unique1 desc\) ss` under forced parallel settings planned a Parallel Index Scan Backward and failed with that error; PG 18\.3 runs Parallel Index Scan Backward \(btree supports it\)\. P0\-E27 removes this shape; other plans may still choose it\.
   - First step: find where the planner admits a backward index scan as a partial path \(drivingScan / plainIndexScanIsPartialCapable\) and either refuse it or implement the backward leaf\-block claim in the executor's parallel index scan\.
+  - 2026\-12\-30: fixed by owner work f57910721 \(P17\-101, the participants share the btree position in both directions, \_bt\_parallel\_seize\) and 09196b966 \(the planner adds the backward partial path\). Gather Merge over Parallel Index Scan Backward and Parallel Index Only Scan Backward runs and returns every row once in descending order \(300000 rows, 4 workers planned\); the executor guard now names only ScalarArrayOp and skip probes. Pin TestPort\_ParallelBackwardIndexScan.
+  - Movement: none — pin only
 - [ ] **M0150-0059 — row\_to\_json does not exist** \(filed 2026\-12\-15 by P0\-E28; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
