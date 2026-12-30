@@ -21260,12 +21260,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026\-12\-15 \(possible S2, not reproduced\) — OWNER PLACEMENT NEEDED\.** Filed, not selected\.
   - P0\-E9 made seqScanOp raise on a decode error\. operators\_fk\.go \(two DecodeHeapTupleRow sites\) and applyworker\_lookup\.go still `continue` past such a tuple, so a referencing row the decoder cannot read is invisible to an FK check, and a row is invisible to the apply worker\. No such tuple is known to exist after P0\-E9\.
   - First step: raise the same XX001 error there \(scanDecodeError\) and run the FK and subscription TAP tests\.
-- [ ] **M0150-0054 — an IN list item that is not a valid integer is accepted instead of raising** \(filed 2026\-12\-15 by P0\-E10; accepts invalid input; nearby, not worked\)
+- [x] **M0150-0054 — an IN list item that is not a valid integer is accepted instead of raising** \(filed 2026\-12\-15 by P0\-E10; accepts invalid input; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E10
   - `int_col IN \('1\.0'\)` and `IN \('abc'\)` return no row; PG 18\.3 raises 22P02 `invalid input syntax for type integer` at the literal\. `int_col IN \(SELECT '08'\)` returns no row; PG raises 42883 `operator does not exist: integer = text`\.
   - First step: coerce an IN list's unknown literals to the operand's type once, at plan time or first evaluation \(inListConst\), and raise the input error there, as transformAExprIn does\.
+  - 2026\-12\-30: fixed by earlier owner work. int\_col IN \('1.0'\), IN \('abc'\), NOT IN \('x'\) and int8\_col IN \('2', 'x'\) raise 22P02 at the literal, also through an index; IN \(SELECT '08'\) raises 42883 integer = text \(same messages as the PG 18.3 reference, also checked over VALUES for text, numeric and date columns\). Pin TestPort\_InListUntypedLiteralIsCoerced.
+  - Movement: none — pin only
 - [ ] **M0150-0055 — AFTER ROW triggers fire at each row, not at the end of the statement** \(filed 2026\-12\-15 by P0\-E14; wrong results \(trigger order and visibility\); nearby, not worked\)
   Kind: impl
   Parent: none
