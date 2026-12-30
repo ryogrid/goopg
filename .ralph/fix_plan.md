@@ -21379,12 +21379,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the bpchar arm of goopg's format\_type: distinguish an explicit \-1 from a NULL typmod\.
   - 2026\-12\-30: format\_type of bpchar / "bit" / bpchar\[\] with typmod \-1, NULL and explicit typmods, and a pg\_catalog.bpchar column, were fixed by earlier work \(typeNamesWithTypmodMinusOne\). Fixed here: format\_type\(0, ...\) is "-" \(InvalidOid with FORMAT\_TYPE\_ALLOW\_INVALID\), was ???. Checked against the PG 18.3 reference. Pin TestPort\_FormatTypeTypmods.
   - Movement: none
-- [ ] **M0150-0068 — pg\_typeof of a SQL function parameter is unknown** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong results; nearby, not worked\)
+- [x] **M0150-0068 — pg\_typeof of a SQL function parameter is unknown** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a37
   - `create function f3\(x int\) returns text language sql as 'select pg\_typeof\(x\)::text'; select f3\(1\)` returns `unknown` \(also with `$1`, and for a `"char"` parameter\); PG 18\.3 returns `integer`\. proargtypes is right\.
   - First step: the SQL\-function body's parameter binding — the parameter reaches pg\_typeof as an untyped literal \(see the plpgsql text\-substitution note\) instead of a typed Param\.
+  - 2026\-12\-30: fixed by earlier work. pg\_typeof of a named, positional, "char", numeric and text\[\] parameter, and in a BEGIN ATOMIC body, prints the declared type. Pin TestPort\_SQLFunctionParamTypeof.
+  - Movement: none — pin only
 - [ ] **M0150-0069 — CREATE TABLE accepts an unknown column type and stores text** \(filed 2026\-12\-16 by M0149\-0001h1a37; invalid statement accepted; nearby, not worked\)
   Kind: impl
   Parent: none
