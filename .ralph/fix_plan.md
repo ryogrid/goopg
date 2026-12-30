@@ -20825,7 +20825,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - The walsender parses `CREATE_REPLICATION_SLOT … TEMPORARY` \(internal/replication/walsender.go\) and then creates a persistent slot. `pg_basebackup_N` stays in pg\_replslot after the backup and through restarts, and holds WAL back.
   - PG 18.3 creates the slot RS\_TEMPORARY and drops it when the walsender exits \(ReplicationSlotCleanup\). A temporary slot is also never restored at startup.
   - Found by RestoreSlotFromDisk's physical\-slot check, "physical replication slot "pg\_basebackup\_2" exists, but "wal\_level" < "replica"": it refused recovery 024's restart at wal\_level minimal. That check is deferred until this lands.
-- [ ] **M0149-0139 — CREATE ROLE of an existing role succeeds on goopg; PG raises 42710 role "…" already exists** \(filed 2026\-12\-12 from M0149\-0072d; nearby, not worked\)
+- [x] **M0149-0139 — CREATE ROLE of an existing role succeeds on goopg; PG raises 42710 role "…" already exists** \(filed 2026\-12\-12 from M0149\-0072d; nearby, not worked\)
   Kind: impl
   Movement: none — role DDL — no plan instrument
   Parent: none
@@ -20833,6 +20833,8 @@ Movement: none — fixed earlier by owner work; pin only\.
   - PG 18\.3: CreateRole \(user\.c\) raises ERRCODE\_DUPLICATE\_OBJECT "role \"%s\" already exists"\.
   - Found when the 040 port wrongly created repl\_role twice: the PG pairings failed and the goopg pairings did not\. The port is fixed, so 040 no longer depends on this\.
   - 2026\-12\-30 probe at 01fd9683f: a second CREATE ROLE rr raises `role "rr" already exists` — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at 81123ef02\): a second CREATE ROLE r1, from the same database or another one, fails `role "r1" already exists` and pg\_roles keeps one r1, as PG\. Fixed by owner work\.
+  - Pin added: TestPort\_CreateRoleDuplicateFails \(internal/testport/create\_role\_duplicate\_pin\_test.go\)\.
 - [ ] **M0149-0141 — pg\_create\_logical\_replication\_slot ignores its twophase argument** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
   Kind: impl
   Movement: none — slot creation — no plan instrument
