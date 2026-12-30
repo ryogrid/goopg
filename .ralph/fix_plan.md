@@ -21103,11 +21103,12 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - begin; drop sequence sq; rollback; select nextval\('sq'\) fails with: relation "sq" does not exist. The rows on disk are right. First step: defer the drop to commit, as PendingTableDrop does for tables. Related: ALTER TABLE ... DROP COLUMN keeps the sequence the column owns \(PG drops it\).
   - Done 2026-12-14 by M0149-0001h1a25 \(catalog/undo\_journal.go\): DROP, RENAME and ALTER SEQUENCE are undone. The related DROP COLUMN gap moved to M0150-0041. Test: TestPort\_RolledBackDDLLeavesNoTrace.
-- [ ] **M0150-0035 — ALTER SERVER reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0160\)
+- [x] **M0150-0035 — ALTER SERVER reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0160\)
   Kind: impl
   Parent: none
   Origin: M0146-0160
   - alter server s options \(set host 'h2'\), options \(add ...\) and version '2' leave pg\_foreign\_server unchanged. First step: the server arm next to the foreign\-data wrapper one \(operators\_ddl.go\), then writeForeignServerCatalogRow.
+  - 2026\-12\-30 probe: fixed by owner work. OPTIONS SET/ADD/DROP, VERSION, OWNER TO and RENAME TO change pg\_foreign\_server and survive a restart; ADD of an existing option and SET/DROP of a missing one fail as in PG. Pin TestPort\_AlterServerUpdatesCatalogRow.
 - [ ] **M0150-0036 — small catalog differences outside postgres and in sequences** \(filed 2026\-12\-13 by M0146\-0160\)
   Kind: impl
   Parent: none
