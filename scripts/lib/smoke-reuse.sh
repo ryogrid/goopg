@@ -41,32 +41,49 @@
 # A FAIL overwrites an earlier PASS for the same key. Disable reuse with
 # GOOPG_SMOKE_REUSE=0.
 
-: "${SMOKE_REUSE_TTL_S:=86400}"
+# A constant, deliberately not read from the environment: an exported value
+# would silently extend the window and is not part of the key. (The self-test
+# assigns it after sourcing.)
+SMOKE_REUSE_TTL_S=86400
 
-# smoke_reuse_key <repo-root> <goopg-binary> — sha256 on stdout; empty output
-# and rc!=0 on any failure (the caller then runs the smoke).
+# smoke_reuse_key <repo-root> <goopg-binary> -- sha256 on stdout; NO output
+# and rc!=0 on any failure (the caller then runs the smoke). Every step checks
+# its own status: callers use `$(smoke_reuse_key ... || true)`, and bash
+# disables errexit for anything on the left of `||`, so `set -e` here would
+# not fail closed. The material is collected in a temp file first, so that a
+# failed step cannot be hidden inside a pipeline into sha256sum.
 smoke_reuse_key() {
-    local root="$1" bin="$2"
+    local root="$1" bin="$2" mat f pgb pgi lib out
+    [ -n "${root}" ] && [ -n "${bin}" ] && [ -f "${bin}" ] && [ -r "${bin}" ] || return 1
+    pgb="$(command -v pgbench)" || return 1
+    pgi="$(command -v pg_isready)" || return 1
+    mat="$(mktemp)" || return 1
     (
-        set -euo pipefail
-        cd "${root}"
-        [ -f "${bin}" ]
-        local f pgb pgi lib
-        pgb="$(command -v pgbench)"; pgi="$(command -v pg_isready)"
-        {
-            echo "goopg $(sha256sum "${bin}" | cut -d' ' -f1)"
-            for f in scripts/ralph-precommit-test.sh scripts/lib/smoke-reuse.sh \
-                     scripts/goopg-test-run.sh .githooks/pre-commit "${pgb}" "${pgi}"; do
-                sha256sum "$(readlink -f "${f}")"
-            done
-            # The libpq the client tools load (pinned PG 18.3 install first).
-            lib="$(ldd "${pgb}" 2>/dev/null | awk '$1 ~ /^libpq\.so/ {print $3; exit}')"
-            if [ -n "${lib}" ] && [ -e "${lib}" ]; then sha256sum "$(readlink -f "${lib}")"; else echo "libpq unresolved"; fi
-            # Environment the server or the client reads.
-            env | LC_ALL=C grep -E '^(GOOPG_|GOGC=|GOMEMLIMIT=|GODEBUG=|GOMAXPROCS=|PG|TZ=|LC_|LANG=|LOCPATH=|ZONEINFO=|LD_LIBRARY_PATH=)' \
-                | LC_ALL=C grep -vE '^(GOOPG_SKIP_PRECOMMIT|GOOPG_SMOKE_REUSE)=' | LC_ALL=C sort || true
-        } | sha256sum | cut -d' ' -f1
-    )
+        printf 'goopg ' || exit 1
+        sha256sum < "${bin}" || exit 1
+        for f in "${root}/scripts/ralph-precommit-test.sh" "${root}/scripts/lib/smoke-reuse.sh" \
+                 "${root}/scripts/goopg-test-run.sh" "${root}/.githooks/pre-commit" "${pgb}" "${pgi}"; do
+            f="$(readlink -e "${f}")" || exit 1
+            sha256sum "${f}" || exit 1
+        done
+        # The libpq the client tools load (pinned PG 18.3 install first).
+        lib="$(ldd "${pgb}" | awk '$1 ~ /^libpq\.so/ {print $3; exit}')" || exit 1
+        lib="$(readlink -e "${lib}")" || exit 1
+        sha256sum "${lib}" || exit 1
+        # Environment the server or the client reads.
+        env | LC_ALL=C grep -E '^(GOOPG_|GOGC=|GOMEMLIMIT=|GODEBUG=|GOMAXPROCS=|PG|TZ=|LC_|LANG=|LOCPATH=|ZONEINFO=|LD_LIBRARY_PATH=)' \
+            | LC_ALL=C grep -vE '^(GOOPG_SKIP_PRECOMMIT|GOOPG_SMOKE_REUSE)=' | LC_ALL=C sort
+        exit 0
+    ) > "${mat}" 2>/dev/null
+    if [ $? -ne 0 ] || [ ! -s "${mat}" ]; then
+        rm -f "${mat}"
+        return 1
+    fi
+    out="$(sha256sum < "${mat}")" || { rm -f "${mat}"; return 1; }
+    rm -f "${mat}"
+    out="${out%% *}"
+    [ "${#out}" -eq 64 ] || return 1
+    printf '%s\n' "${out}"
 }
 
 # smoke_reuse_eligible <repo-root> — rc 0 when the staged set has no non-test

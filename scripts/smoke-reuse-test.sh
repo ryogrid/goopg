@@ -59,5 +59,44 @@ want 1 "corrupt stamp -> no reuse" smoke_reuse_lookup "$S" k1
 printf '{"key":"k1","result":"PASS","epoch":%s}\n' "$(( $(date +%s) + 3600 ))" > "$S"
 want 1 "future-dated stamp -> no reuse" smoke_reuse_lookup "$S" k1
 
+# --- smoke_reuse_key: fail-closed and sensitive to every input -------------
+if [ -x "$SRC/postgres/local_install/bin/pgbench" ]; then
+  export PATH="$SRC/postgres/local_install/bin:$PATH"
+  export LD_LIBRARY_PATH="$SRC/postgres/local_install/lib:${LD_LIBRARY_PATH:-}"
+fi
+R="$T/root"; mkdir -p "$R/scripts/lib" "$R/.githooks"
+for f in scripts/ralph-precommit-test.sh scripts/lib/smoke-reuse.sh scripts/goopg-test-run.sh .githooks/pre-commit; do
+  printf 'x %s\n' "$f" > "$R/$f"
+done
+printf 'binary-1\n' > "$R/bin1"
+k() { smoke_reuse_key "$R" "$1" 2>/dev/null || true; }   # the caller's exact form
+if command -v pgbench >/dev/null 2>&1; then
+  k1="$(k "$R/bin1")"
+  [ "${#k1}" -eq 64 ] && ok || bad "key for a valid root is a sha256 (got '$k1')"
+  [ "$(k "$R/bin1")" = "$k1" ] && ok || bad "key is deterministic"
+  [ -z "$(k "$R/missing-bin")" ] && ok || bad "missing binary gives an EMPTY key under \$(... || true)"
+  [ -z "$(k "")" ] && ok || bad "empty binary path gives an empty key"
+  printf 'binary-2\n' > "$R/bin1"
+  k2="$(k "$R/bin1")"; [ -n "$k2" ] && [ "$k2" != "$k1" ] && ok || bad "changed binary changes the key"
+  printf 'binary-1\n' > "$R/bin1"
+  echo y >> "$R/scripts/ralph-precommit-test.sh"
+  k3="$(k "$R/bin1")"; [ -n "$k3" ] && [ "$k3" != "$k1" ] && ok || bad "changed smoke script changes the key"
+  echo y >> "$R/.githooks/pre-commit"
+  k4="$(k "$R/bin1")"; [ -n "$k4" ] && [ "$k4" != "$k3" ] && ok || bad "changed hook changes the key"
+  k5="$(GOOPG_THIN_TEST=1 bash -c "source '$SRC/scripts/lib/smoke-reuse.sh'; smoke_reuse_key '$R' '$R/bin1' 2>/dev/null || true")"
+  [ -n "$k5" ] && [ "$k5" != "$k4" ] && ok || bad "a GOOPG_ environment variable changes the key"
+  k6="$(GOOPG_SMOKE_REUSE=1 bash -c "source '$SRC/scripts/lib/smoke-reuse.sh'; smoke_reuse_key '$R' '$R/bin1' 2>/dev/null || true")"
+  [ "$k6" = "$k4" ] && ok || bad "GOOPG_SMOKE_REUSE itself does not change the key"
+  rm "$R/scripts/goopg-test-run.sh"
+  [ -z "$(k "$R/bin1")" ] && ok || bad "missing input script gives an EMPTY key"
+  printf 'x\n' > "$R/scripts/goopg-test-run.sh"
+  kn="$(/usr/bin/env PATH=/nonexistent /bin/bash -c "source '$SRC/scripts/lib/smoke-reuse.sh'; smoke_reuse_key '$R' '$R/bin1' 2>/dev/null || true")"
+  [ -z "$kn" ] && ok || bad "no pgbench on PATH gives an empty key"
+else
+  echo "smoke-reuse-test: NOTE pgbench not available — key cases skipped"
+fi
+SMOKE_REUSE_TTL_S=123; source "$SRC/scripts/lib/smoke-reuse.sh"
+[ "$SMOKE_REUSE_TTL_S" = "86400" ] && ok || bad "TTL is a constant, not taken from the environment"
+
 echo "smoke-reuse-test: ${pass} passed, ${fail} failed"
 [ "$fail" -eq 0 ]
