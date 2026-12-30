@@ -10226,11 +10226,13 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   Parent: M0146-0162
   - The statement parses as a no\-op, so the owner does not change. pg\_dump emits it, so a restored materialized view belongs to the restoring role. Parser change: read the goyacc playbook §12 first, then route it to changeTableOwner.
   - Also: SET LOCAL ROLE outside a transaction block warns but does not validate the role, where PG warns and then fails on an unknown one.
-- [!] **M0146-0162c — OWNER ACTION: give the :65433 TPC\-H tables back to `tpch` before its binary is upgraded** \(filed 2026\-12\-12 by M0146\-0162\)
+- [x] **M0146-0162c — OWNER ACTION: give the :65433 TPC\-H tables back to `tpch` before its binary is upgraded** \(filed 2026\-12\-12 by M0146\-0162\)
   Kind: impl
   Parent: M0146-0162
   - > **ESCALATION 2026\-12\-12 — OWNER\-ONLY \(reference cluster write\).** :65433 still runs its pinned older binary \(bench/tpch/runtime\_goopg/goopg\-bin\), so nothing is broken today. Started on a build with M0146\-0162, a `tpch` login is refused its own tables, because pg\_class says postgres owns them.
   - Action, as postgres in database tpch: change the owner of the eight tables to tpch. This rewrites pg\_class rows only; no ANALYZE, no data change. The gates do the same on their clones, and their digests are unchanged. preloss\-clone\-20260915 stays untouched.
+  - 2026-12-30 (done, owner action delegated to Muse): the eight tables are owned by tpch, database tpch is owned by tpch and schema public by pg_database_owner, matching the PG :65432 reference; the pinned goopg-bin was rebuilt at HEAD 2433645b1 and :65433 restarted on it (pre-upgrade evidence copy tmp/evidence-65433-20261230-preupgrade, old binary kept as goopg-bin.pre-20261230). GRANT CREATE ON SCHEMA public TO tpch was also needed: has_schema_privilege does not yet honour the database owner implicit pg_database_owner membership, so CREATE VIEW as tpch was denied even with PG-shaped ownership; that engine gap still needs filing. tpch-spotcheck PASS (Q12=2, Q13=35), acceptance arm 24/24 MATCH.
+Movement: none - owner cluster operation; gates unblocked.
 - [ ] **M0146\-0163 — now\(\) is typed timestamp, not timestamptz** \(filed 2026\-10\-12 by
   M0146\-0126\)\. `pg\_typeof\(now\(\)\)` is `timestamp without time zone` on goopg, `timestamp with
   time zone` on PG 18\.3 \(pg\_proc prorettype 1184\); it also skews the COALESCE mismatch error text\.
@@ -19677,7 +19679,7 @@ Movement: none — not reproducible; the inventory move is earlier owner work\.
     - Movement: regress arrays 749→748 \(inventory updated\); 20 cases against a HEAD binary, no other change\.
     - Test: TestPort\_ArrayElementAndCTASTypmods \(PG 18\.3 arm; 13 checks fail on HEAD\)\.
     - Still differs: CREATE TABLE AS loses timestamp\(p\) / timestamptz\(p\) precision and interval range qualifiers \(M0150\-0071\); a cast to `varchar\(5\)\[\]` is a syntax error \(M0150\-0066\); the domain\-array error has no LINE position and the COPY element error no CONTEXT line \(ledger\)\.
-- [!] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
+- [ ] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
   Kind: impl
   Parent: M0149-0001h1a
   - A cast to a domain over time or timestamp prints as a timestamp with six fractional digits
@@ -19691,6 +19693,7 @@ Movement: none — not reproducible; the inventory move is earlier owner work\.
   - 2026\-12\-30 probe at 3bc4971e1: the time / timestamp domain output and the typmod\-before\-CHECK order already match PG \(fixed by owner work\)\. Still differing: `length\('a'::dc\)` 3 and `format\_type\(dn, 262149\)` `dn`\.
   - 2026\-12\-30 \(implemented, STAGED, not committed\): optimizer.CastExpr carries DomainBase / DomainTypmod, set by ApplyCast when the target is a domain; executor declaredBpcharTypmod and a cast from a domain use the base \(length / char\_length 1, octet\_length 3, `\('a'::dc\)::text` = `a`\); formatTypeWithTypmod adds printTypmod's `\(n\)` for user types, before `\[\]` \(`dn\(262149\)`, `dc\(7\)`, `dn\(262149\)\[\]`\)\. Domain columns keep atttypmod \-1, so \\d is unchanged\. Test TestDomainCastConsumesBaseType \(mutation\-checked\)\. Backup: tmp/m0149\-0001h1a47.patch\.
   > **ESCALATION 2026\-12\-30 \(G1, OWNER ACTION\) — tpch\-spotcheck cannot run on any current build.** The gate clones live :65433 online \(pg\_basebackup \-X fetch\). :65433 runs the pinned 2026\-10\-16 binary, which writes no XLOG\_BACKUP\_END \(pg\_waldump of the clone: CHECKPOINT\_REDO, CHECKPOINT\_ONLINE, end of WAL\)\. Since the owner's P18\-233/236/237 recovery commits, recovery needs that record, as PG 18.3 does, and fails `WAL ends before end of online backup`\. Proven with a HEAD binary without this change \(G7\); a HEAD\-to\-HEAD pg\_basebackup restores fine\. The acceptance arm clones the same cluster\. Unblock, owner\-only: stop :65433 so the gate clones offline, or move :65433 to a current binary \(first M0146\-0162c\), or an entry in .ralph/gate\-exceptions.md\. Every loop commit of non\-test internal/ code is blocked until then\.
+  - 2026-12-30 (escalation resolved, owner action delegated to Muse): :65433 moved to a current binary (see M0146-0162c), so online clones carry XLOG_BACKUP_END again. Gates on the staged code all PASS at HEAD 2433645b1: tpch-spotcheck (Q12=2, Q13=35), tpch-acceptance-arm 24/24 MATCH vs bench/tpch/baseline-digests.txt, tpcds-sf025 sweep 99 PASS MISMATCH=0, tpcds-fireset PASS (no changed plans), units PASS (68 ok; internal/initdb timed out once under concurrent load, passed alone in 482s). Stamps in tmp/gate-stamps match the staged code_tree. Left staged for the loop to commit (loop 16 was running a replication batch); commit with a PARITY/CATEGORIES-EXCL-MATCH line per the hook.
 - [x] **M0149-0001h1a49 — WRONG RESULTS: `AT TIME ZONE '+05'` on timetz uses the opposite sign** (filed 2026-11-18 by M0149-0001h1a48; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20372,12 +20375,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   Origin: M0149-0040
   - Same check from the subscriber side: applyUpdate / applyDelete match the old tuple on every non\-null cell \(rowMatchesKey\), so a row whose non\-key column differs locally \(the trigger kept bid = 1\) is not found, and applyUpdateByKey then installs a new row. PG's FindReplTupleInLocalRel searches the local replica identity index \(or primary key\) on its key columns only, uses every column only for REPLICA IDENTITY FULL, and skips a change whose row is missing \(logging "logical replication did not find row to be updated"\). Either 0040d or 0040e unblocks 003; PG behaves as both.
-- [ ] **M0149-0041d — TestPort\_PgoutputInteropPGToGoopgPgbenchKillAsync fails its row\-loss bound inside the batch run**
+- [x] **M0149-0041d — TestPort\_PgoutputInteropPGToGoopgPgbenchKillAsync fails its row\-loss bound inside the batch run**
   Kind: test
   Parent: none \(nearby, seen while gating M0149\-0040d/0041b; not on any TAP path\)
   - In `go test -p 1 -run 'TestPort_PgoutputInterop|TestPort_Subscription|TestPubSubCluster'` it failed on 3 of 4 runs since 2026\-11\-26 \("async DoD lower bound: count\(\*\)=407 < 489 … too many rows lost"\) and passes every time alone \(6 s\). The PG publisher and goopg subscriber paths it uses were not changed by those loops. Check whether a preceding test's leftover server or slot load shortens the window \(timing\-based kill\), or whether asyncLossBound is too tight.
   - 2026\-11\-26: now also fails standalone, 5/5 runs, on HEAD 514c91732 and on the M0149\-0048c tree alike \(count 258\-393 vs bound \~500\); it passed inside the replication set at 49a081800 earlier the same day.
   - 2026\-12\-16: nightly AI\-20261216\-005754\-002 at c8b5c86b4 — count\(\*\)=6 < 607 \(killCommitted=656, asyncLossBound=50\); tracked here, not re\-filed in M\-NIGHTLY\.
+  - 2026\-12\-30 \(closed, no longer fails at 2433645b1\): 4/4 standalone runs PASS \(6.6–7.9 s, \-count=1, verbose run confirms it executes\), and one run of the full replication set `go test \-count=1 \-p 1 \-v \-timeout 55m \-run 'TestPort\_PgoutputInterop\|TestPort\_Subscription\|TestPubSubCluster'` passed all 65 tests, this one in 9.05 s\. The row loss was not traced to a commit; owner work on recovery and WAL \(P18\-23x, P18\-26x\) since 2026\-12\-16 is the likely fix\. Note: that set no longer fits go test's default 10\-minute timeout \(TestPort\_Subscription015Stream alone takes \~4 min\)\.
+Movement: none — test passes again; no code change\.
 - [ ] **M0149-0050d — a goopg publisher writes binary pgoutput tuples when asked**
   Kind: impl
   Parent: none
