@@ -20808,7 +20808,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Connected to a database other than postgres, `pg_relation_filepath('t')` returns NULL for a user table, and `pg_relation_filepath('pg_class')` reports base/5/1259. PG 18.3 \(dbsize.c pg\_relation\_filepath\) uses the relation's own database and tablespace: base/<db>/<relfilenode> or pg\_tblspc/…/<db>/….
   - goopg: executor/expr.go evalPgRelationFilepath — relationStorageForOID / seedRelationStorage ignore the session's database. Not on 033's path, since 033 uses pg\_database / tablespace paths only.
   - 2026\-12\-30 probe at 01fd9683f: in database d2 a user table now gives base/<d2 oid>/<relfilenode>; pg\_relation\_filepath\('pg\_class'\) still gives base/5/1259 \(PG base/<d2 oid>/1259\); still open \(engine code\)\.
-- [ ] **M0149-0137 — a database made by CREATE DATABASE has no plpgsql in pg\_extension** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
+- [x] **M0149-0137 — a database made by CREATE DATABASE has no plpgsql in pg\_extension** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
   Kind: impl
   Movement: none — catalog row — no plan instrument
   Parent: none
@@ -20816,6 +20816,8 @@ Movement: none — fixed earlier by owner work; pin only\.
   - So pg\_available\_extensions.installed\_version for plpgsql is NULL there too.
   - The registry entry comes from the default database's pg\_extension heap \(initdb/pg\_plpgsql\_bootstrap.go\). CREATE DATABASE does not give the new database a scoped copy \(catalog extensionForDBLocked\).
   - 2026\-12\-30 probe at 01fd9683f: a new database has plpgsql in pg\_extension — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at 208fd020c\): in a database made by CREATE DATABASE, pg\_extension lists plpgsql 1.0 and pg\_available\_extensions.installed\_version is 1.0, also after a restart, as PG\. Fixed by owner work\.
+  - Pin added: TestPort\_NewDatabaseHasPlpgsql \(internal/testport/new\_database\_plpgsql\_pin\_test.go\)\.
 - [ ] **M0149-0138 — pg\_basebackup's TEMPORARY replication slot outlives the backup on a goopg server** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
   Kind: impl
   Movement: none — slot lifecycle — no plan instrument
