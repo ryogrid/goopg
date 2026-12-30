@@ -21068,11 +21068,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - select count\(\*\) from pg\_class where oid::regclass in \('r1', 'pg\_class'\) gives 0 \(PG: 2\); = ANY \('\{r1,pg\_class\}'\) gives 0 and oid::regtype in \('int4', 'text'\) gives 1 \(PG: 2\); reloftype = 'ct'::regtype gives 0 for a composite type \(PG: 1\). = 'r1' alone and explicit casts work.
   - Regression, bisected: cdb3a4fe5 \(2026\-12\-11, M0149\-0033d\) made oid::regclass keep the OID, so the unknown literals of the list are now compared as text with a number. Regress inherit went from 574 to 591 lines with it \(the inventory still says 574\). First step: coerce an IN / ANY list's unknown literals to the left side's reg\* type, as the = operator does.
-- [ ] **M0150-0030 — pg\_attribute.attmissingval is shown as \\x01** \(filed 2026\-12\-13 by P0\-E32\)
+- [x] **M0150-0030 — pg\_attribute.attmissingval is shown as \\x01** \(filed 2026\-12\-13 by P0\-E32\)
   Kind: impl
   Parent: none
   Origin: P0-E32
   - select attmissingval, or ::text, prints the first byte of the array \(PG: \{4\}\). The value on disk is right, a PG server reads it. First step: render anyarray columns by the element type in the array's header, where operators\_storage.go renders attacl.
+  - Done 2026\-12\-30: by 2026\-12\-30 the raw bytes printed as an empty field. outputFuncFor gives anyarray its own kind; anyarrayOut \(executor/output\_text.go\) renders by the header's element OID, restyled for the session, with enum and array elements. Also fixes pg\_stats.most\_common\_vals / histogram\_bounds. Pin TestPort\_AnyarrayOutput. Design: docs/design/0150\-0199/m0150\-0030\-anyarray\-output.md.
+  - Movement: regress fast\_default 88→21, stats\_ext 432→356, stats\_import 133→114, rowsecurity 2069→808 \(re\-measured; rowsecurity mostly earlier work\).
+  - Found: SELECT FROM pg\_statistic fails with relation does not exist \(filed M0150\-0142\).
 - [ ] **M0150-0031 — operators, casts, transforms and event triggers belong to the whole cluster** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
   Kind: impl
   Parent: none
@@ -21801,6 +21804,12 @@ completion path.
   - > **ESCALATION 2026\-12\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. The owner of a tablespace is lost at restart \(catalog data loss\).
   - create role r1; create tablespace ts owner r1 location ''; select spcowner::regrole from pg\_tablespace gives postgres \(PG: r1\): tablespaceVirtualRows \(catalog.go\) prints "10". After a restart reloadUserTablespacesFromHeap registers the tablespace with owner "" because it runs before the roles are loaded, so TablespaceOwner falls back to the bootstrap superuser: the owner's implicit CREATE, ALTER/DROP TABLESPACE by the owner and the acldefault of a later GRANT are wrong.
   - First step: keep the owner as an OID in tablespaceRow \(the heap row has spcowner\) and print it in the view.
+- [ ] **M0150-0142 — pg\_statistic cannot be read: relation "pg\_statistic" does not exist** \(filed 2026\-12\-30 by M0150\-0030\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0030
+  - As the superuser, select count\(\*\) from pg\_catalog.pg\_statistic fails with 42P01 \(PG: a row per analyzed column; SELECT is revoked from PUBLIC only\). pg\_stats works. The catalog's heap exists \(PGStatisticColumnsPG18 in executor/pg18\_user\_catalog\_rows.go\), so the relation is not registered for queries.
+  - First step: find how pg\_stats reads statistics and register pg\_statistic as a heap\-backed catalog table for SELECT, with the superuser\-only ACL of PG.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
