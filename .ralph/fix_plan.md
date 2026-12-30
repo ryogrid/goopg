@@ -21404,13 +21404,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30: fixed by earlier work. EXPLAIN VERBOSE prints \(ts \+ '00:00:01'::interval\), \(ts \+ '00:00:02'::interval\), '1 day 02:00:00'::interval, '1 year'::interval year. Pin TestPort\_ExplainIntervalLiteral.
   - Found while comparing with the PG reference: PG folds an immutable operator over constants \(timestamp '2020\-01\-01' \+ interval '1 s' prints as one timestamp constant, a constant one\-time filter disappears\); goopg keeps the expression. Filed as M0150\-0147.
   - Movement: none — pin only
-- [ ] **M0150-0071 — CREATE TABLE AS loses timestamp precision and interval range qualifiers** \(filed 2026\-12\-16 by M0149\-0001h1a46; wrong type; nearby, not worked\)
+- [x] **M0150-0071 — CREATE TABLE AS loses timestamp precision and interval range qualifiers** \(filed 2026\-12\-16 by M0149\-0001h1a46; wrong type; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a46
   - `create table c2 as select \* from src` with src columns `timestamp\(2\)`, `timestamptz\(1\)`, `interval hour` gives `timestamp without time zone`, `timestamp with time zone`, `interval` on goopg; PG 18\.3 keeps `timestamp\(2\) without time zone`, `timestamp\(1\) with time zone`, `interval hour`\. `'1 h'::interval minute` as a CTAS column is `interval` too \(PG `interval minute`\)\.
   - The planner's output SchemaColumn for those columns carries no Args, so execCreateTableAs \(which now copies Args\) has none to copy; an interval cast's typmod packs its range differently from a column's \(parser castType\.ivCol\), so ctasColumnTypmod drops interval Args on purpose\.
   - First step: carry the scan column's Args into the planner output schema for time types, and translate an interval cast typmod into the column packing\.
+  - 2026\-12\-30: fixed by earlier work\. A source column and a cast both keep timestamp\(p\) / timestamptz\(p\) / interval range in CTAS \(and in a view\), with PG's atttypmod packing \(interval hour 67174399, minute 134283263, year 327679\), and they survive a restart\. Pin: TestPort\_CTASTimeTypmods \(internal/testport/ctas\_time\_typmod\_test\.go\)\.
 - [ ] **M0150-0072 — a two\-dimensional array cannot be stored in an array column** \(filed 2026\-12\-16 by M0149\-0001h1a78e; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
