@@ -11584,8 +11584,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// (pg_proc.dat: now/statement_timestamp/transaction_timestamp prorettype
 		// 1184), so they render through timestamptz_out. `localtimestamp` below
 		// is the plain-`timestamp` sibling and deliberately keeps NewTimeDatum.
-		// M0119-0006 (40th slice).
-		return NewTimestampTZDatum(ctx.Now), nil
+		// M0119-0006 (40th slice). current_timestamp(p) rounds to p digits
+		// (M0150-0050); now() and transaction_timestamp() take no argument.
+		return sqlValueFunctionPrecision(NewTimestampTZDatum(ctx.Now), x, slot, ctx)
 	case "current_date":
 		// Tag the result TimeSubDate (M0134-0084): current_date shares the
 		// KindTime carrier with timestamp, and NewTimeDatum leaves TimeSub
@@ -16653,7 +16654,9 @@ case "pg_char_to_encoding":
 		// FuncCall previously skipped it and returned the raw UTC instant
 		// relabelled as local wall clock, silently off by the zone's UTC
 		// offset whenever TimeZone != UTC.
-		return NewTimeDatum(misc.TimestampTZToTimestamp(ctx.Now, timeZoneFromCtx(ctx))), nil
+		// localtimestamp(p) rounds to p digits, as the timestamp(p) cast does
+		// (AdjustTimestampForTypmod; M0150-0050).
+		return sqlValueFunctionPrecision(NewTimeDatum(misc.TimestampTZToTimestamp(ctx.Now, timeZoneFromCtx(ctx))), x, slot, ctx)
 	case "pg_is_in_recovery":
 		return NewBoolDatum(ctx.IsStandby), nil
 	// pg_switch_wal() → pg_lsn (xlogfuncs.c): XLOG_SWITCH, the end of the
@@ -21369,4 +21372,23 @@ func outerRowKey(slot SlotView) string {
 		key += "|" + datumKey(tid)
 	}
 	return key
+}
+
+// sqlValueFunctionPrecision applies the optional precision argument of
+// CURRENT_TIMESTAMP(p) / LOCALTIMESTAMP(p): the value is rounded to p
+// fractional digits, as GetSQLCurrentTimestamp / GetSQLLocalTimestamp do with
+// AdjustTimestampForTypmod (timestamp.c). Without an argument d is returned
+// as it is. M0150-0050.
+func sqlValueFunctionPrecision(d Datum, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if len(x.Args) == 0 {
+		return d, nil
+	}
+	prec, err := evalExprSlot(x.Args[0], slot, ctx)
+	if err != nil {
+		return NullDatum, err
+	}
+	if prec.Kind == KindInt {
+		d = roundTimestampDatumToPrecision(d, prec.Int)
+	}
+	return d, nil
 }

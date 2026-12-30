@@ -21226,12 +21226,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026-12-15 \(possible S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - In TestPort\_UniqueUnderConcurrency's former "update from" case \(8 sessions, each statement updating its own row to a key another session also writes\), 1 of 8 runs ended with 851 of 1000 keys: 851 statements updated a row, 5928 failed with a duplicate key, and 1221 reported success without updating their row. Every statement touched only its own row. Not reproduced at a8359fbc0, which raised no errors because it stored the duplicates.
   - Suspicion, not shown: a dead version left by a failed update is pruned while the scan holds the row's TID, and the EPQ path in updateWithFrom skips the row \(operators\_storage.go, "row deleted or chain exhausted"\). First step: count skips there under the same workload.
-- [ ] **M0150-0050 — localtimestamp\(p\) and localtime\(p\) ignore the precision** \(filed 2026-12-15 by M0149-0001h1a75; wrong results, reproduced; nearby, not worked\)
+- [x] **M0150-0050 — localtimestamp\(p\) and localtime\(p\) ignore the precision** \(filed 2026-12-15 by M0149-0001h1a75; wrong results, reproduced; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149-0001h1a75
   - `select localtimestamp(0)` returns `2026-12-15 02:59:52.653312`; PG 18.3 returns `2026-12-15 02:59:53` \(rounded to the precision, as `now()::timestamp(0)` already is in goopg\).
   - First step: the localtimestamp arm of the planner/executor; apply the typmod rounding that the timestamp\(p\) cast uses.
+  - Done 2026\-12\-30: localtimestamp\(p\) and current\_timestamp\(p\) round to p digits \(sqlValueFunctionPrecision → roundTimestampDatumToPrecision, AdjustTimestampForTypmod\); localtime\(p\) and current\_time\(p\) already did. The deparser prints the four SVFOP\_\*\_N forms as LOCALTIMESTAMP\(p\) etc. with p clamped to 6, so pg\_get\_viewdef and pg\_get\_expr no longer fall back to the captured text. Pin TestPort\_SQLValueFunctionPrecision.
+  - Not done \(ledger\): the WARNING TIMESTAMP\(7\) precision reduced to maximum allowed, 6 \(goopg emits it for no typmod check\); goopg accepts localtimestamp\(\-1\), which is a syntax error in PG \(the grammar takes an Iconst\).
+  - Movement: regress expressions 44→10, create\_view 1140→350 \(re\-measured; most of it from earlier work\)
 - [ ] **M0150-0051 — date\_trunc\(unknown, unknown\) is accepted; PG reports the function as not unique** \(filed 2026-12-15 by M0149-0001h1a75; accepts invalid input; nearby, not worked\)
   Kind: impl
   Parent: none

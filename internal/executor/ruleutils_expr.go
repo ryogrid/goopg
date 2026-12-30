@@ -954,6 +954,17 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 		}
 		return &ruleNode{kind: ruleKeyword, typ: typ, typmod: -1, name: strings.ToUpper(name)}, nil
 	}
+	// CURRENT_TIME(p), CURRENT_TIMESTAMP(p), LOCALTIME(p), LOCALTIMESTAMP(p):
+	// SVFOP_*_N, printed as the keyword with its precision and typed with it
+	// as typmod (get_rule_expr's T_SQLValueFunction). M0150-0050.
+	if len(x.Args) == 1 && x.Name.Schema == "" {
+		typ := map[string]uint32{"current_time": catalog.OIDTimeTZ, "current_timestamp": catalog.OIDTimestampTZ,
+			"localtime": catalog.OIDTime, "localtimestamp": catalog.OIDTimestamp}[name]
+		if c, ok := x.Args[0].(*parser.IntegerConst); ok && typ != 0 && c.Value >= 0 {
+			prec := min(c.Value, 6) // anytimestamp_typmod_check / anytime_typmod_check clamp to MAX_*_PRECISION
+			return &ruleNode{kind: ruleKeyword, typ: typ, typmod: int32(prec), name: fmt.Sprintf("%s(%d)", strings.ToUpper(name), prec)}, nil
+		}
+	}
 	args, err := p.nodes(x.Args)
 	if err != nil {
 		return nil, err
