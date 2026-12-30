@@ -20873,12 +20873,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149-0116
   - PG's libpqrcv\_connect fails with "password is required" when a non\-superuser's subscription \(password\_required = true\) connects without the server requesting a password, so the subscription cannot borrow the server's own trust. goopg checks only that the conninfo has a password.
   - goopg's replication client supports trust authentication only, so it must first answer a password / SCRAM request. Resume at replication/logicalreceiver.go and applylauncher.go \(must\_use\_password = password\_required and the owner is not a superuser\).
-- [ ] **M0150-0005 — pg\_subscription.subowner and pg\_publication.pubowner are typed text** \(filed 2026\-12\-12 by M0149\-0116\)
+- [x] **M0150-0005 — pg\_subscription.subowner and pg\_publication.pubowner are typed text** \(filed 2026\-12\-12 by M0149\-0116\)
   Kind: impl
   Parent: none
   Origin: M0149-0116
   - pg\_typeof\(subowner\) is text and pg\_get\_userbyid\(subowner\) answers "unknown \(OID=0\)", so psql's dRs shows that as the owner; most of the remaining subscription regress mismatch is this column. Same at HEAD before M0149\-0116. First step: the column types in initdb/replication\_views.go \(pubowner declared the same way; its effect was not checked\).
   - 2026\-12\-30 probe at 01fd9683f \(psql \\gdesc\): subowner and pubowner are oid now — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at bfa7b27d2\): pg\_typeof\(pubowner\) and pg\_typeof\(subowner\) are oid and pg\_get\_userbyid names the creating role for a publication and a subscription \(connect = false\), as PG\. Fixed by owner work\. The subscription regress case was not re\-measured here\.
+  - Pin added: TestPort\_PubSubOwnerColumnsAreOid \(internal/testport/pubsub\_owner\_type\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0150-0006 — a goopg standby does not see a view created after it started** \(filed 2026\-12\-13 by M0146\-0161\)
   Kind: impl
   Parent: none
