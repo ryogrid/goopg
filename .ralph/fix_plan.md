@@ -21492,12 +21492,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Care: rows already stored in hash partitions were placed by the old hash; fixing it moves where new rows go and what pruning expects\. Decide how existing clusters are handled \(rewrite, or a cluster feature flag\) before changing the function\.
   - First step: a unit test pinning hash\_bytes\_extended / hash\_bytes\_uint32\_extended outputs against the libpgcommon C harness, then fix both functions\.
 
-- [ ] **M0150-0082 — "no partition of relation … found for row" lacks the failing\-row DETAIL** \(filed 2026\-12\-16 by P0\-E31; wrong error text; nearby, not worked\)
+- [x] **M0150-0082 — "no partition of relation … found for row" lacks the failing\-row DETAIL** \(filed 2026\-12\-16 by P0\-E31; wrong error text; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E31
   - PG 18\.3 adds `DETAIL: Partition key of the failing row contains \(a\) = \(5\)\.` \(execPartition\.c ExecFindPartition, ExecBuildSlotPartitionKeyDescription\); goopg prints no DETAIL, for column and expression keys alike\.
   - First step: the three error sites \(operators\_storage\.go insert routing, operators\_upsert\.go, copy\.go\) — add the DETAIL from the key values routeToPartitionDepth computed and pg\_get\_partkeydef's column text\.
+  - 2026\-12\-31: fixed by earlier work\. INSERT, INSERT … ON CONFLICT, INSERT … SELECT, COPY \(with CONTEXT\) and a cross\-partition UPDATE all add `Partition key of the failing row contains …`, for column, expression and multi\-column keys \(null spelled out\)\. Pin: TestPort\_PartitionRouteDetail \(internal/testport/partition\_route\_detail\_test\.go\)\. Filed M0150\-0150 \(COPY … PROGRAM refused\), found while writing the pin\.
 
 - [ ] **M0150-0083 — the planner does not prune partitions on an expression partition key** \(filed 2026\-12\-16 by P0\-E31; plan gap; nearby, not worked\)
   Kind: impl
@@ -21941,6 +21942,12 @@ completion path.
   Origin: M0150-0075
   - collate\.windows\.win1252 is `pass` in the inventory but scripts/pg\-regress\-runner\.sh measures 909/922 at HEAD: the runner diffs only against expected/collate\.windows\.win1252\.out, while goopg's output matches the skip variant collate\.windows\.win1252\_1\.out \(pg\_regress picks the closest of the \_N alternatives\)\.
   - First step: in the runner, diff against every expected/<case>\{,\_N\}\.out and keep the smallest mismatch, as pg\_regress results\_differ does\.
+- [ ] **M0150-0150 — COPY … FROM / TO PROGRAM is refused** \(filed 2026\-12\-31 by M0150\-0082; valid statement rejected\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0082
+  - `COPY p FROM PROGRAM 'printf ...'` raises `COPY to/from PROGRAM is not supported` on goopg; PG 18\.3 runs the command through the shell \(copy\.c / copyfromparse\.c OpenPipeStream, popen\) for a superuser or a member of pg\_execute\_server\_program, reads its stdout for FROM and writes its stdin for TO, and reports a failing command's exit status \(ClosePipeToProgram: `program "…" failed`, DETAIL from wait\_result\_to\_str\)\.
+  - First step: in the COPY executor, open the program with os/exec through /bin/sh \-c, stream it as the file source / sink, and check the privilege and exit status as PG does\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
