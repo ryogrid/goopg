@@ -3265,6 +3265,7 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   Parent: M0110-0001
   - Proof: `CREATE TYPE dump_test.composite AS \(f1 int, f2 dump_test.int42\)` then `COMMENT ON COLUMN dump_test.composite.f1 IS …` fails 42P01 \(check first whether the CREATE TYPE itself was skipped because f2's type is missing — see g\)\.
   - Scope: comment\.c CommentObject OBJECT\_COLUMN on a composite type's pg\_class \(relkind c\) row\.
+  - 2026\-12\-30 probe: COMMENT ON COLUMN of a plain composite works; the 42P01 comes from the composite's CREATE TYPE failing on `dump\_test.int42`, whose shell type landed in public \(filed as M0150\-0137\)\. Not worked: the M0110\-0001 root is parked `\[!\]`\.
 - [ ] **M0110-0001g — COMMENT ON TYPE for range, shell and base types: "type does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -21634,6 +21635,13 @@ completion path.
   Origin: M0149\-0001h1a42
   - Proof \(at d7179d855\): `select btrim\('a', 'b', 'c'\)` and `ltrim\('xa', 'x', 'y'\)` return `a` on goopg; PG raises 42883 `function btrim\(unknown, unknown, unknown\) does not exist` \(pg\_proc has the 1\- and 2\-argument forms only\)\. `trim\('a', 'b', 'c'\)` reaches the same call\.
   - Scope: the builtin dispatch for the trim family does not check arity; reject other counts with PG's 42883 and hint\.
+- [ ] **M0150-0137 — shell and base types ignore their schema: an implicit shell lands in public, and a qualified name does not find it** \(filed 2026\-12\-30 by M0110\-0001f probe; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001f
+  - Proof \(fresh cluster at 401033607\): `CREATE SCHEMA dump\_test; CREATE FUNCTION dump\_test.int42\_in\(cstring\) RETURNS dump\_test.int42 AS 'int4in' LANGUAGE internal` makes the shell in public \(pg\_type typnamespace = public\); then `CREATE FUNCTION dump\_test.int42\_out\(dump\_test.int42\) …` fails 42704 `type dump\_test.int42 does not exist`, and `CREATE TYPE t3.int42` in another schema fails 42710 `type "int42" already exists`\. PG 18.3 makes the shell in the named schema \(TypeShellMake with the creation namespace\) and keys types by \(name, namespace\)\.
+  - Effect: 002\_pg\_dump's int42 setup fails, so `CREATE TYPE dump\_test.composite AS \(f1 int, f2 dump\_test.int42\)` fails and the later COMMENT ON COLUMN reports 42P01 \(the real cause of M0110\-0001f and part of M0110\-0001g; a plain composite's COMMENT ON COLUMN works\)\.
+  - Scope: executor/base\_type.go typeTaken \(ByBareTypeName\) and the implicit shell from CREATE FUNCTION's return type \(base\_type.go near the 'is not yet defined' notice\) — use the qualified name's namespace; give the base\-type registry the e2a per\-schema keys \(see M0150\-0116 for enum / composite / range\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
