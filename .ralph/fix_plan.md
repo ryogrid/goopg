@@ -20295,12 +20295,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   \(SQL\-body deparse, EXPLAIN of SQL functions\). Re\-measure with \-\-update\-inventory and file the deparse gap.
   - 2026\-12\-30 \(done\): re\-measured at d05e397db: 18/761 mismatch lines \(was 39\)\. The runner refuses to record a measurement on a `pass` row \("pass\-status row … not recorded"\), so the row was set to `failed` / pass\_required `no` with a rationale naming the gap, then `\-\-update\-inventory` wrote 18/761; derived docs regenerated\. The gap is filed as M0150\-0140\.
 Movement: none — inventory correction; create\_function\_sql −→18/761 recorded\.
-- [ ] **M0149-0016d — the xmin system column is rejected \("column xmin does not exist"\)**
+- [x] **M0149-0016d — the xmin system column is rejected \("column xmin does not exist"\)**
   Kind: impl
   Parent: none
   Origin: M0149-0016
   Found while probing 009 \(not a 009 requirement\). PG exposes xmin, xmax, cmin, cmax, ctid and tableoid on every
   table.
+  - 2026\-12\-30 \(closed, already fixed at f21a918c8\): on a fresh cluster xmin, xmax, cmin, cmax, ctid and tableoid all read on an ordinary table \(xmax 0, cmin = cmax = 0 for an autocommit insert, ctid \(0,n\), tableoid the table's OID\), as PG 18.3\. Fixed by owner work\.
+  - Pin added: TestSystemColumnsOnEveryTable \(internal/executor/system\_columns\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [x] **M0149-0016i — a promoted goopg node keeps backup\_label**
   Kind: impl
   Parent: none
