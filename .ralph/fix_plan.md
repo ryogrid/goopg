@@ -20422,6 +20422,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   Origin: M0149-0054
   - Only the apply worker's lookups count idx\_scan; an ordinary IndexScan / IndexOnlyScan / BitmapIndexScan counts nothing \(PG: pgstat\_count\_index\_scan in \_bt\_first / hashgettuple / btgetbitmap\), last\_idx\_scan stays NULL and idx\_tup\_read / idx\_tup\_fetch 0. pg\_stat\_all\_indexes also lists a partitioned table's index \(PG's view keeps relkind r, t, m\). PG parity only.
+  - 2026\-12\-30 probe at 7f06133a3: after an Index Scan \(`a = 5`\) and a Bitmap scan \(`a < 10`\) on ix\_pkey, pg\_stat\_user\_indexes still shows idx\_scan 0, last\_idx\_scan NULL, idx\_tup\_read / idx\_tup\_fetch 0; still open \(engine code\)\.
 - [ ] **M0149-0078l — an invalidated slot keeps its walsender, and standby replies move it again**
   Kind: impl
   Parent: none
@@ -20434,6 +20435,7 @@ Movement: none — fixed earlier by owner work; pin only\.
     busy\-loop CPUs at HEAD 4f5ee5b6a: 24/26 every time \(the two unreached are 0078g\). The link stays unproven; tapnode
     now prints each node's log tail on a failure \(a306ee615\), so the next failure carries the evidence this note asks
     for. Skipped as unproven, with 0078m, 0078n \(disproven\), 0078p and 0078q.
+  - 2026\-12\-30 re\-run at 7f06133a3: the 019 terminate\-walsender section fails in all three pairings \(see 0078n for the counts\); still open\.
 - [ ] **M0149-0078m — temporary slots outlive their session**
   Kind: impl
   Parent: none
@@ -20447,6 +20449,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Path-to-TAP: 019 assertion 11 \(all-goopg: the slot is invalidated at the CHECKPOINT before logstart, so the message comes too early\) ← after reconnect\(\) the slot's restart\_lsn is where the standby flushed, as with a PG standby \(1 link, proven by the 2026-12-02 0078h run: invalidated at segment 22 with a goopg standby, kept until segment 29 with a PG one\).
   - The walsender moves restart\_lsn from each reply's flush position \(handleStandbyCopyData, AdvanceConfirmedFlushLSN\), and waitForCatchup waits for replay\_lsn in pg\_stat\_replication, which comes from the same reply. So either the goopg standby's flush position is behind its replay position, or a reply is lost or comes from a different session. Probe first: print restart\_lsn, pg\_stat\_replication and the standby's reply positions after each reconnect\(\) on goopg and PG standbys. May also explain all-goopg assertion 12 \(0078k, 0078l\).
   - 2026-12-02 \(0078k loop\): DISPROVEN for 019. The instrumented run showed restart\_lsn equal to pg\_current\_wal\_lsn\(\) after every reconnect\(\) with a goopg standby. The early invalidation came from the early volume checkpoint \(0078k\), and assertion 11 now passes. Nothing left on 019's path; close or re-scope when selected.
+  - 2026\-12\-30 re\-run at 7f06133a3 \(`GOOPG\_TAP\_019=1 go test \-count=1 \-run TestPort\_Recovery019ReplslotLimitWire ./internal/testport/`\): all\-goopg 18/26 assertions \(limit and terminate\-walsender fail\), goopg\-primary\-pg18\-standby 24/26, pg18\-primary\-goopg\-standby 24/26\. In all\-goopg the slot rep1 is invalidated \("wal\_removed"\) before standby\_1 catches up \("timed out waiting for standby\_1 to catch up to 0/16000D8"\) — still this task's symptom; still open\.
 - [ ] **M0149-0078p — a volume checkpoint request made on a stale redo point runs a second checkpoint**
   Kind: impl
   Parent: none
