@@ -20396,6 +20396,7 @@ Movement: none — test passes again; no code change\.
   Parent: none
   Origin: M0149-0051
   - begin\_cb\_wrapper sets write\_location = txn\->first\_lsn; goopg's reorder buffer keeps no first LSN, so the B row shows the commit LSN. The upto\_lsn / upto\_nchanges arguments are accepted and ignored. 020 checks neither. PG parity only.
+  - 2026\-12\-30 probe at 849e5131d \(test\_decoding\): the BEGIN row now carries the first change's LSN, as PG's begin\_cb\_wrapper; upto\_nchanges is still ignored \(peek with upto\_nchanges 1 returned all 7 rows; PG stops after the first transaction, 4 rows\)\. Still open \(engine code\)\.
 - [ ] **M0149-0051c — a logical slot made by CREATE\_REPLICATION\_SLOT keeps its plugin and database**
   Kind: impl
   Parent: none
@@ -20406,12 +20407,16 @@ Movement: none — test passes again; no code change\.
   Parent: none
   Origin: M0149-0052
   - Only pid is typed \(int4\); every other column of the virtual view is text \(PG: usesysid oid, client\_addr inet, client\_port int4, backend\_start / reply\_time timestamptz, backend\_xmin xid, \*\_lsn pg\_lsn, \*\_lag interval, sync\_priority int4\), so e.g. `sent_lsn >= '0/…'` compares as text. usesysid / usename / client\_port are empty strings. PG parity only.
-- [ ] **M0149-0053c — ALTER TABLE … SET SCHEMA residuals: durability, row type, owned sequences, constraints**
+  - 2026\-12\-30 probe at 849e5131d \(psql \\gdesc\): the LSN, lag, timestamp, inet, oid, xid and int columns now have PG's types; still different: usename is text \(PG name\), and the view returns four columns PG does not have \(slot\_name, send\_buffer\_hits, send\_buffer\_misses, send\_buffer\_bytes\_resident\) although pg\_attribute lists PG's 20\. Still open \(engine code\)\.
+- [x] **M0149-0053c — ALTER TABLE … SET SCHEMA residuals: durability, row type, owned sequences, constraints**
   Kind: impl
   Parent: none
   Origin: M0149-0053
   - SET SCHEMA changes only the in\-memory catalog \(no pg\_class relnamespace heap update\), so it does not survive a restart; the table's row type, owned sequences and constraints do not move \(AlterTableNamespaceInternal → AlterRelationNamespaceInternal, AlterIndexNamespaces, AlterSeqNamespaces, AlterConstraintNamespaces, AlterTypeNamespaceInternal\). PG parity only; 025 does not restart.
   - Verified 2026\-11\-27: `CREATE TABLE sch1.t5 …; ALTER TABLE sch1.t5 SET SCHEMA public;` then a restart → `public.t5` is 42P01 and `sch1.t5` holds the row again \(pre\-existing; the old arm did not persist either\).
+  - 2026\-12\-30 \(closed, already fixed at 849e5131d\): `ALTER TABLE sch1.t5 SET SCHEMA public` moves the table, t5\_pkey, the owned sequence t5\_id\_seq, the row type and the constraints to public, and after a restart public.t5 holds the row and sch1.t5 is 42P01, as PG\. Fixed by owner work\.
+  - Pin added: TestAlterTableSetSchemaMovesDependents \(internal/executor/alter\_table\_set\_schema\_pin\_test.go; catalog side — restart and row type checked by the probe\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0054c — index\-scan statistics for ordinary queries; pg\_stat\_\*\_indexes details**
   Kind: impl
   Parent: none
@@ -20434,6 +20439,7 @@ Movement: none — test passes again; no code change\.
   Parent: none
   Origin: M0149-0078
   - Path-to-TAP: none proven yet. Found during 0078b: after PG's pg\_basebackup ran against a goopg primary, its pg\_basebackup\_N slot was still listed. PG drops a temporary slot when its session ends \(ReplicationSlotCleanup\). Prove which 019 assertion it changes before working on it.
+  - 2026\-12\-30 probe at 849e5131d: `pg\_create\_logical\_replication\_slot\('tmp1', 'test\_decoding', true\)` fails "temporary replication slots are not supported" — temporary slots cannot be made through SQL at all; still open \(engine code\)\.
 - [ ] **M0149-0078n — after a goopg standby catches up and stops, the slot's restart\_lsn is still far behind**
   Kind: impl
   Parent: none
