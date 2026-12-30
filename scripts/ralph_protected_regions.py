@@ -78,6 +78,11 @@ HARNESS_SUFFIXES = (
     "scripts/lever-count.sh",
     "scripts/s9-census-due.sh",
     "scripts/ralph-prev-loop-check.sh",
+    # smoke reuse + units stamp plumbing (test-thinning 2026-12-31): a loop
+    # that could edit these could skip the smoke or forge "units ran".
+    "scripts/ralph-precommit-test.sh",
+    "scripts/lib/smoke-reuse.sh",
+    "scripts/smoke-reuse-test.sh",
     ".git/config",
 )
 
