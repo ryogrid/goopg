@@ -19823,7 +19823,8 @@ Movement: none — fixed earlier by owner work; pin only\.
       - Resume: register the five domains \(base types and CHECKs from information\_schema.sql\) where both the
         cast evaluator and exprType see them. Keep them out of the user\-domain pg\_type/pg\_dump output: they
         already have bootstrap pg\_type rows.
-- [ ] **M0149-0001h1a86 — remaining range type behaviour** (filed 2026-11-19 by M0149-0001h1a72)
+  - 2026\-12\-30 probe at ad71c1f07: still open — `'\-1'::information\_schema.cardinal\_number` and `'maybe'::information\_schema.yes\_or\_no` are accepted \(no CHECK\), time\_stamp keeps the input text, cardinal\_number prints left\-aligned \(text\); pg\_typeof already names the domain\. Needs engine code: skipped while the tpch\-spotcheck gate is blocked \(see M0149\-0001h1a47\)\.
+- [x] **M0149-0001h1a86 — remaining range type behaviour** (filed 2026-11-19 by M0149-0001h1a72)
   Kind: impl
   Parent: M0149-0001h1a
   - `numrange(1.50, 2) = numrange(1.5, 2)` is false; PG compares bounds with the subtype \(range\_eq\).
@@ -19831,6 +19832,9 @@ Movement: none — fixed earlier by owner work; pin only\.
   - isempty, lower\_inc, upper\_inf, range\_merge and the rest of the range functions do not exist.
   - Operators over user\-defined range types and multiranges are not resolved.
   - Resume: range\_ops.go in internal/executor; the sort comparator for range types; rangeOpCall for catalog range types.
+  - 2026\-12\-30 \(closed, already fixed at ad71c1f07\): every item matches PG 18.3 on a fresh cluster — numrange equality by subtype, ORDER BY by range\_cmp \(built\-in and user ranges\), isempty / lower\_inc / upper\_inf / lower\_inf / range\_merge, and the operators of a user\-defined range \(`&&`, `@>`, `\+`, `\*`, `\-`, `<`, `<<`, `\-\|\-`\) and of its multirange fr\_multirange \(`\+`, `\-`, `@>`\)\. Fixed by owner work since 2026\-11\-19\.
+  - Pin added: TestRangeBehaviourMatchesPG \(internal/executor/range\_behaviour\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0001h1a87 — money locale gaps outside casts and output** (filed 2026-11-19 by M0149-0001h1a73)
   Kind: impl
   Parent: M0149-0001h1a
