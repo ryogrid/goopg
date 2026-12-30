@@ -11391,6 +11391,14 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 	case *optimizer.CastExpr:
 		name = n.TargetType
 		typmod = n.Typmod
+		if n.DomainBase != "" {
+			// A cast to a domain over char(n): the base type and its length
+			// (typtypmod is n plus the varlena header). M0149-0001h1a47.
+			name, typmod = n.DomainBase, 0
+			if n.DomainTypmod >= 4 {
+				typmod = int64(n.DomainTypmod) - 4
+			}
+		}
 	case *optimizer.TypedStringLit:
 		// `char(10) 'x'` — the literal carries the type name but no typmod
 		// field; typmod stays 0 and normalises to the bare-char default 1.
@@ -19303,7 +19311,13 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			return charToInt4(v), nil
 		}
 	}
-	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
+	source := x.SourceType
+	if in, ok := x.Operand.(*optimizer.CastExpr); ok && in.DomainBase != "" && in.TargetType == source {
+		// A cast from a domain converts its base type: `('a'::d)::text` over
+		// char(3) is rtrim1, as for the base. M0149-0001h1a47.
+		source = in.DomainBase
+	}
+	result, err := evalCastTyped(v, castTargetType, source, castErrPos(x), ctx)
 	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
 		return beyondTimestamps(v, TimeSubTimestampTZ), nil
 	}
@@ -19659,8 +19673,33 @@ func formatTypeWithTypmod(ctx *Context, typeOID uint32, typmod int64) string {
 		// makes every schema non-visible, forcing the qualified form.
 		// DU-002 slices 88-90/249-251/(M0110-0001); M0119-0006 slice B.
 		if uname, ok := userTypeNameForOID(ctx.Catalog, typeOID, func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
-			name = uname
+			name = userTypeTypmodSuffix(ctx.Catalog, typeOID, uname, typmod)
 		}
+	}
+	return name
+}
+
+// userTypeTypmodSuffix is format_type_extended's default branch for a user
+// type given a typmod: printTypmod with an invalid typmodout prints the bare
+// integer in parentheses, so a domain over numeric(4,1) is `dn(262149)`. The
+// decoration goes on the element name, before an array's `[]`
+// (format_type.c: printTypmod, then `%s[]`). A user base type declared with a
+// typmod_out function would print that function's output; goopg does not call
+// type functions, so such a type is left undecorated. M0149-0001h1a47.
+func userTypeTypmodSuffix(cat catalog.Catalog, typeOID uint32, name string, typmod int64) string {
+	if typmod < 0 {
+		return name
+	}
+	if ct, ok := cat.LookupCompositeTypeByOID(typeOID); ok && ct.Base != nil && ct.Base.TypmodOut != 0 {
+		return name
+	}
+	if ct, ok := cat.LookupCompositeTypeByArrayOID(typeOID); ok && ct.Base != nil && ct.Base.TypmodOut != 0 {
+		return name
+	}
+	elem, array := strings.CutSuffix(name, "[]")
+	name = fmt.Sprintf("%s(%d)", elem, typmod)
+	if array {
+		name += "[]"
 	}
 	return name
 }

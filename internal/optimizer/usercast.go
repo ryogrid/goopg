@@ -162,6 +162,11 @@ func ApplyCast(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, cc parsef
 	if row, ok := x.Operand.(*RowExpr); ok && row.RowTypeOID == 0 {
 		from = parsefunc.RecordOID
 	}
+	if base, domain := c.IsDomain(target); domain && target != 0 {
+		typmod := int32(-1)
+		c.GetBaseTypeAndTypmod(target, &typmod)
+		x.DomainBase, x.DomainTypmod = c.GoopgTypeName(base), typmod
+	}
 	if target == 0 || from == parsefunc.UnknownOID || from == target && x.Assigned == nil {
 		return x, nil
 	}

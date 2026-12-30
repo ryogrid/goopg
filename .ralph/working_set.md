@@ -1,54 +1,28 @@
-# OWNER UPDATE 2026-12-21 17:40 JST — both escalations below are RESOLVED
+# Working Set — loop end 2026-12-30 (31)
 
-- `:65433` HOLD RELEASED: evidence copied to tmp/evidence-65433-20261221-unclean/
-  (verified 1344 entries / 7614175203 bytes); dead pid 1770104's postmaster.pid moved
-  to data/postmaster.pid.stale-killed-20261220; in-place crash recovery (redo began at
-  the 2026-12-20 05:37 checkpoint, the server was idle); `scripts/tpch-spotcheck.sh` PASS
-  (Q12=2, Q13=35); all 8 tables sorted-md5 identical to tpch-golden-20261015. The server was killed with no log line at 2026-12-20 08:31:46, ~60 s after a
-  manual loop interrupt. No OOM was logged, and the PG clusters started with it survived.
-  Cause undetermined.
-- M0110-0001a placed at banner item 0 (S2 owner placement 2026-12-21): commit the staged
-  M0095-0004n2c first (run spotcheck + acceptance arm with it staged), then M0110-0001a.
-- Disk had hit 100% (1.9 GB free): 1702 untracked sf025 plan-channel *.flow.log files (284 GB)
-  pruned to the 10 newest; scripts/tpcds-sf025-regression.sh now prunes them every run.
 
-# Working Set — loop end 2026-12-21 (S8 x2, re-verified: HOLD present, no exception row; every task needs internal/ code)
-
-- ESCALATION (S8, owner action needed) — all remaining selectable work needs internal/ code,
-  and the commit-msg hook refuses any internal/ commit without tpch-spotcheck +
-  tpch-acceptance-arm PASS, both SKIP-BLOCKED by bench/tpch/runtime_goopg/data.HOLD
-  (unclean shutdown 2026-12-21T00:17:06, stale pid 1770104). Unblock by EITHER the
-  owner-only TPC-H reference recovery (release the HOLD) OR a .ralph/gate-exceptions.md row
-  (banner item 0 says that file stays empty, so in practice: release the HOLD).
-  Blocked: M0095-0004n2c (implemented+staged), n2d, n2e, n3, n4; M0095-0005c, h;
-  M0110-0001a (S2, also needs banner placement) .. l; all 102 open M0150 tasks;
-  M0131/M0134/M0135/M0136. Test-only work is exhausted (M0095-0004m..r, 0005a/b/d-g/i/j,
-  0006 all landed today).
-- ESCALATION (S2, owner placement needed): M0110-0001a — schema `public` is shared by
-  every database. DROP SCHEMA public / ALTER SCHEMA public OWNER / COMMENT ON SCHEMA
-  public in ONE database removes/changes it in ALL (probe: CREATE DATABASE d1; in d1
-  DROP SCHEMA public → postgres and d2 have no `public`; CREATE TABLE public.x fails
-  3F000; existing tables keep relnamespace 2200 with the namespace row gone; pg_dump
-  fails "schema with OID 2200 does not exist"). Per S2 the owner places it in the banner.
-- Task done this loop: none (2nd S8 report). Re-verified: data.HOLD still present, gate-exceptions
-  empty, item-0 S2 batches all [x]/archived. Last landed: M0095-0006 7fd485039.
-- Task pending: M0095-0004n2c (TOAST index relfilenode) — STAGED, HOLD-blocked. Staged: internal/catalog/catalog.go, internal/executor/operators_reindex.go,
-  internal/executor/reindex_toast_index_test.go. Unstaged n2c doc edits: split design
-  doc 0095-0004n-*.md ## 0004n2c, README phrase, inventory CSV create_index 607 +
-  docs/test-port/*.md, ledger row, fix_plan n2c Progress note. Backup: tmp/m0095-0004n2c.patch.
-- Foreign staged files (ci/logs/*, scripts/s9-census-due.sh) are NOT mine — commit by pathspec;
-  set aside n2c doc hunks before any other fix_plan/docs commit, restore after.
-- Next step: if data.HOLD is gone (or an exception row exists): spotcheck + acceptance arm
-  with n2c staged (sf025 stamp PASS), commit n2c, then M0095-0004n2d. Else repeat the S8
-  report (NOTHING_SELECTABLE) — do not stack more uncommitted engine code beside n2c.
-- Prove recipe: tmp/b8/prove-goopg/bin (goopg + defaults.go temp GUC shim; includes n2c
-  code), prove in tmp/b8/prove-* with PATH/LD_LIBRARY_PATH/PERL5LIB/PG_REGRESS/TESTDATADIR/
-  TESTLOGDIR, with_icu=no. Throwaway probe servers: `goopg init` (not initdb), port 5533.
+- Task done this loop: M0150-0011 (CREATE ROLE ROLE / IN ROLE / ADMIN) — already fixed; pin
+  TestPort_CreateRoleMembershipClauses; 7aae9b1ee. Next: probe M0150-0012 (GRANT on language/tablespace/…),
+  0013 (initdb-revoked builtins callable), 0014 (domain/multirange checks), 0015 (ADD COLUMN defaults),
+  0016 (enum array compare), 0017 (lower/upper of user range) — close fixed ones.
+- Earlier today (no-code close-outs): h1a42, e3*, h1a44, h1a52, h1a86, h1a89, i, 0002a, 0016i, 0015g
+  (inventory), 0016d, 0016k, 0017c, 0032h, 0041d, 0053c, 0084, 0095, 0106, 0109, 0121, 0134, 0137, 0139, M0150-0003, M0150-0005, M0150-0008, M0150-0010, M0150-0011. (*e3 was a held M0110 child — slip, harmless.)
+- h1a47 committed by Supervisor 2026-12-30 (gates re-run PASS on code_tree 968b6100); :65433 on current binary since 14:37, escalation closed. Engine-code tasks blocked-on tpch-spotcheck are unblocked.
+- Next step: continue M0150 in file order
+  with: probes of M0150-0012 … 0017, then later tasks in file order. Most remaining M0150 tasks need engine code; the no-code queue is
+  thinning, which makes the owner unblock more urgent.
+- Habits: blocker check and SQL probes in separate Bash calls (guard); DDL in its own psql -c; print the
+  exact fix_plan anchor before editing; fixture renderRows skips wire output (::text); the fixture runs
+  DDL+DML in one transaction (cmin 1).
+- M0110-0001 is [!] (lineage) — children held (S7).
 - Top-residual: n/a.
-- Skip-rationale: items 0-9 open tasks — M0146-0014(channel),
-  M0146-0042(below-item-10), M0146-0012b(below-item-10), M0146-0067(below-item-10),
-  M0146-0175(below-item-10), M0146-0243(below-item-10), M0146-0007(below-item-10),
-  M0146-0010a(owner-held), M0146-0035(owner-held), M0140-0007(owner-held),
-  M0142-0005(owner-held), M0142-0008a-3/0008c-*(owner-parked).
-- Gates run: none this loop (state verification only).
+- Skip-rationale: items 0-9 open tasks — M0146-0014(channel), M0146-0042(below-item-10),
+  M0146-0012b(below-item-10), M0146-0067(below-item-10), M0146-0175(below-item-10),
+  M0146-0243(below-item-10), M0146-0007(below-item-10), M0146-0010a(owner-held),
+  M0146-0035(owner-held), M0140-0007(owner-held), M0142-0005(owner-held),
+  M0142-0008a-3/0008c-*(owner-parked), M0146-0162a/b(owner-placement). In M0150: h1a50, h1a85b, h1a87,
+  h1a88, M0149-0001j, M0149-0001k5, M0149-0003a, M0149-0005a, M0149-0006c, M0149-0016l, M0149-0022c, M0149-0032g, M0149-0051b, M0149-0052b, M0149-0078m, M0149-0054c, M0149-0078l, M0149-0078n, M0149-0085, M0149-0087, M0149-0089, M0149-0091, M0149-0101, M0149-0108, M0149-0114, M0149-0130, M0149-0131, M0149-0136 (blocked-on
+  tpch-spotcheck gate, engine code); M0149-0015d (needs a PG primary).
+- Gates run: TestPort_CreateRoleMembershipClauses PASS; pgbench smoke PASS;
+  fix-plan-order OK.
 - In-flight: none.
