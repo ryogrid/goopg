@@ -21361,7 +21361,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - The regress join query of the entry now plans Hash Left Join with Hash Cond: \(p.k = c.k\), as PG's expected output \(fixed by earlier work\).
   - Not done \(ledger\): the fixed order is sorted key order, not PG's bucket order \(hash value mod nbuckets\).
   - Movement: none — determinism; regress join was not re\-measured
-- [ ] **M0150-0066 — array casts of the CHAR keyword type as "char"\[\], and `char\(n\)\[\]` is a syntax error in a cast** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong type; nearby, not worked\)
+- [x] **M0150-0066 — array casts of the CHAR keyword type as "char"\[\], and `char\(n\)\[\]` is a syntax error in a cast** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong type; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a37
@@ -21369,6 +21369,8 @@ Movement: none — fixed earlier by owner work; pin only\.
   - The parser now gives `char\[\]` its implicit length \(typmod 1\) like the scalar form; the planner's cast arm keeps TargetType `char\[\]`, which typeOIDFor maps to OID 1002\. Renaming it `bpchar\[\]` does not work: nothing downstream knows that name\.
   - First step: give the cast path the column path's representation \(element name \+ IsArray \+ typmod\) so `char` with a typmod maps to bpchar\[\] \(1014\), and let cast\_target take `\( ICONST \) opt\_array\_tail`\.
   - 2026\-12\-16 \(M0149\-0001h1a46\): `array\['1234'\]::varchar\(5\)\[\]` is the same syntax error — any typmod followed by `\[\]` in a cast\.
+  - 2026\-12\-30: the three items of the entry were fixed by earlier work \(char\[\] and bpchar\[\] are character\[\], char\(2\)\[\] parses and pads\). The probe found the inverse: a quoted "char"\[\] cast printed character\[\] in pg\_typeof, because pgTypeofDisplayName returned a cast's "char\[\]" name unchanged and the executor read its element as bpchar. It now resolves the element of a \[\]\-suffixed name and appends \[\]. Checked against the PG 18.3 reference for 20 array types. Pin TestPort\_CharArrayCastTypes.
+  - Movement: none
 - [ ] **M0150-0067 — format\_type\(bpchar, \-1\) prints character** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none

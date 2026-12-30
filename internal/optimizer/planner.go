@@ -17919,6 +17919,15 @@ func pgTypeofDisplayName(t catalog.Type) string {
 		elem.IsArray = false
 		return pgTypeofDisplayName(elem) + "[]"
 	}
+	// A cast's target keeps the array in its name ('{a}'::"char"[] is
+	// "char[]" with no typmod): the element decides the spelling, so a
+	// quoted "char" array is "char"[] and a bare char array character[].
+	// M0150-0066.
+	if elemName, ok := strings.CutSuffix(t.Name, "[]"); ok && !t.IsArray && !strings.HasSuffix(elemName, "[]") {
+		elem := t
+		elem.Name = elemName
+		return pgTypeofDisplayName(elem) + "[]"
+	}
 	switch t.Name {
 	case "int4", "int", "integer", "serial":
 		return "integer"
