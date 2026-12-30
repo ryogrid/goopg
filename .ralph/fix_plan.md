@@ -21189,11 +21189,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - ALTER TABLE ... ADD COLUMN b int GENERATED ALWAYS AS \(a + 1\) STORED makes an ordinary column: attgenerated is empty, old and new rows read NULL \(PG fills both\). execAlterTableAddColumn does not copy the Generated fields.
   - ALTER COLUMN ... DROP EXPRESSION and SET EXPRESSION AS \(...\) succeed and change nothing \(goopg\_ext.y accepts them as no-ops\).
   - GENERATED ALWAYS AS \("Mixed Name" - 1\): the stored text is Mixed Name - 1, so the column is NULL and pg\_dump writes invalid SQL. joinGeneratedExprTokens \(parser/ddl.go\) does not quote TokenQuotedIdent.
-- [ ] **M0150-0045 — TestTemplateCloneEquivalence fails: the cloned data directory differs at pg\_stat/pgstat.stat** \(filed 2026-12-14 by M0149-0111\)
+- [x] **M0150-0045 — TestTemplateCloneEquivalence fails: the cloned data directory differs at pg\_stat/pgstat.stat** \(filed 2026-12-14 by M0149-0111\)
   Kind: impl
   Parent: none
   Origin: M0149-0111
   - go test ./internal/testutil/cluster fails on 838ec28b7: clone differs from direct init at pg\_stat/pgstat.stat. The package is not part of the units gate. First step: find what in the file differs between two inits \(a timestamp, most likely\) and leave it out of the comparison, as the test does for other such fields.
+  - 2026\-12\-30: fixed by owner work 0dfdfc4e3 \(P14\-29\): the comparison leaves out pg\_stat/pgstat.stat, which holds the time of its initdb. go test ./internal/testutil/cluster passes, and TestTemplateCloneEquivalence passes 8 runs of 8. The test itself is the pin.
+  - Movement: none
 - [ ] **M0150-0046 — a renamed table or schema drops out of its publication until a restart** \(filed 2026-12-15 by M0149-0115; S2 — changes are not replicated, reproduced\)
   Kind: impl
   Parent: none
