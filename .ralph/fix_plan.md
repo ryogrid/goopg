@@ -21459,12 +21459,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `select 1\.5::numeric\(3,\-1\), 15::numeric\(3,\-1\)` raises `syntax error at or near "\-"` on goopg; PG 18\.3 \(negative scale since PG 15\) returns `0 \| 20`, and `create table t\(a numeric\(3,\-1\)\)` declares it\.
   - First step: let the typmod list take a signed integer \(gram.y opt\_type\_modifiers is an expr\_list\), then pack the scale in numeric's 11\-bit signed field \(make\_numeric\_typmod\) in encodeTypmod and its readers\.
   - 2026\-12\-31: fixed by earlier work\. Casts round to 10^\-s \(1\.5 → 0, 15 → 20, \-15 → \-20\), a column declares numeric\(3,\-1\) with atttypmod 198659 \(make\_numeric\_typmod\), the overflow message uses p \- s digits, and a scale outside \-1000\.\.1000 is refused as in PG\. Pin: TestPort\_NumericNegativeScale \(internal/testport/numeric\_negative\_scale\_test\.go\)\.
-- [ ] **M0150-0078 — upper\(\) of a range returns the range, and pg\_typeof of a range\-array column drops the \[\]** \(filed 2026\-12\-16 by M0149\-0099; wrong results; nearby, not worked\)
+- [x] **M0150-0078 — upper\(\) of a range returns the range, and pg\_typeof of a range\-array column drops the \[\]** \(filed 2026\-12\-16 by M0149\-0099; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0099
   - On an int4range column holding `\[1,5\)`, `select upper\(a\)` returns `\[1,5\)` on goopg; PG 18\.3 returns `5` \(range\_upper\)\. On a daterange\[\] column, `pg\_typeof\(h\)` is `daterange` on goopg, `daterange\[\]` on PG\. Both before and after a restart\.
   - First step: the upper/lower builtin arms for a range operand \(internal/executor\), and pg\_typeof's IsArray handling for a range element\.
+  - 2026\-12\-31: fixed by earlier work\. upper / lower of int4range and tsrange columns return the bound typed as the subtype, and pg\_typeof of a daterange\[\] column is daterange\[\], before and after a restart\. Pin: TestPort\_RangeBoundsColumn \(internal/testport/range\_bounds\_column\_test\.go\)\.
 - [ ] **M0150-0079 — regclass output prints the OID for a table in a created database** \(filed 2026\-12\-16 by M0150\-0001; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none
