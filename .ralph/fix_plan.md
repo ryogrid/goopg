@@ -21003,11 +21003,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: P0-E25
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create table u \(x nosuch\) succeeds \(PG: 42704 type "nosuch" does not exist\). A misspelled type is silently stored as text. Also, a column of a domain with a DEFAULT does not get that default \(PG: it does\).
-- [ ] **M0150-0020 — ALTER COLUMN TYPE to an enum fails with an internal error** \(filed 2026\-12\-13 by P0\-E25\)
+- [x] **M0150-0020 — ALTER COLUMN TYPE to an enum fails with an internal error** \(filed 2026\-12\-13 by P0\-E25\)
   Kind: impl
   Parent: none
   Origin: P0-E25
   - create table m2 \(a text\); insert into m2 values \('sad'\); alter table m2 alter column a type mood using a::mood; fails with: kind 9 cannot encode as mood. PG rewrites the table. The rewrite encodes a KindEnum datum that encodeValuePG does not accept.
+  - 2026\-12\-30 probe: the rewrite works \(owner work\): text→mood, text\[\]→mood\[\], mood→text, NULL kept, order by enum sort order.
+  - Fixed here: a bad label read at run time \(ALTER ... USING a::mood, SELECT a::mood\) reported a LINE/caret at the cast; PG gives no position \(enum\_in at execution, no parser callback\). A literal keeps the literal's position; the array literal's caret moved from :: to the literal. castValue \(executor/expr.go\). Pin TestAlterColumnTypeToEnum.
+  - Movement: regress alter\_table 613→242 \(re\-measured; mostly earlier owner work\), enum stays pass.
 - [ ] **M0150-0021 — base and shell types vanish after a restart** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
   Kind: impl
   Parent: none

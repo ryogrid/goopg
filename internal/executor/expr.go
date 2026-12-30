@@ -19179,14 +19179,21 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		elem, isArray := strings.CutSuffix(x.TargetType, "[]")
 		if et, ok := enumInputType(ctx, elem); ok {
 			label := v.StringValue()
+			// enum_in reports a position only for a literal, which the
+			// parser coerces (the Const's location); a value read at run
+			// time, as by ALTER COLUMN TYPE ... USING, has none. M0150-0020.
+			pos := 0
+			if lit, ok := x.Operand.(*optimizer.StringConst); ok {
+				pos = lit.Pos()
+			}
 			if isArray || strings.HasPrefix(label, "{") {
-				out, err := arrayInElems(ctx, elem, label, x.Pos())
+				out, err := arrayInElems(ctx, elem, label, pos)
 				if err != nil {
 					return NullDatum, err
 				}
 				return NewStringDatum(out), nil
 			}
-			return enumIn(ctx, et, label, x.Pos())
+			return enumIn(ctx, et, label, pos)
 		}
 	}
 	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
