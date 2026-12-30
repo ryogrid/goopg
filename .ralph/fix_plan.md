@@ -20236,7 +20236,7 @@ Movement: none — fixed earlier by owner work; pin only\.
     - Movement: regress numeric 864→857 \(inventory updated\); 9 other numeric/int/aggregate cases unchanged against a HEAD binary; fire set 99/99, no plan changed\.
     - Test: TestPort\_NumericPrecisionOnlyCast \(PG 18\.3 arm; 11 checks fail on HEAD\)\.
     - Still differs: a negative scale `numeric\(3,\-1\)` is a syntax error \(M0150\-0077\); `numeric\(3\)\[\]` in a cast is M0150\-0066\.
-- [ ] **M0149-0002a — TRUNCATE's new relfilenode and PG's freeze bits** (filed 2026-11-23 by M0149-0002)
+- [x] **M0149-0002a — TRUNCATE's new relfilenode and PG's freeze bits** (filed 2026-11-23 by M0149-0002)
   Kind: impl
   Parent: none
   - Not a TAP prerequisite: 036 passes without them. Do not select under M0149 \(ANTI\-DETOUR RULE\) unless a TAP test
@@ -20247,6 +20247,9 @@ Movement: none — fixed earlier by owner work; pin only\.
     and keeps xmin, so after replay the pages differ in xmin only.
   - The executor's truncate record is not flushed before the file shrinks; RelationTruncate flushes when a VM or FSM
     exists.
+  - 2026\-12\-30 \(closed, already fixed at 45cf4067c\): on a fresh cluster TRUNCATE moves pg\_class.relfilenode \(16385 → 16388\), VACUUM FREEZE keeps xmin \(758 before and after\), and VACUUM's tail truncation flushes its XLOG\_SMGR\_TRUNCATE before the file shrinks \(initdb/open.go logSmgrTruncateTo → FlushUpTo, called first by storage Pool.TruncateRelationTail\)\. Fixed by owner work since 2026\-11\-23\.
+  - Pin added: TestTruncateNewRelfilenodeAndFreezeKeepsXmin \(internal/executor/truncate\_freeze\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0003a — remaining unlogged-relation and sequence-persistence gaps** (filed 2026-11-23 by M0149-0003)
   Kind: impl
   Parent: none
