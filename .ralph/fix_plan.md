@@ -20569,6 +20569,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Kind: impl
   Parent: none
   - `CREATE COLLATION c (provider = icu, locale = 'und', deterministic = false); SELECT U&'\00E4bc' = U&'\0061\0308bc' COLLATE c` → goopg `f`, PG `t` \(texteq → varstr\_cmp under a nondeterministic collation\). The same applies to WHERE, unique indexes, GROUP BY and DISTINCT on such columns. The apply worker's row lookup now uses internal/executor/collation\_nondet.go; the SQL evaluator, btree and hashing do not.
+  - 2026\-12\-30 probe at 104112218: `U&'\\00E4bc' = U&'\\0061\\0308bc' COLLATE c` under a nondeterministic ICU collation is still `f` \(PG `t`\); still open \(engine code\)\.
 - [x] **M0149-0102 — ALTER COLUMN TYPE after a DROP COLUMN and an UPDATE loses every row** \(filed 2026\-11\-27 by M0149\-0061l; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -20591,11 +20592,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-16 \(done, already fixed\): bisected to 794414ffc \(M0149\-0001h1a25, 2026\-12\-14, "ROLLBACK reverses every kind of DDL"\) — its parent returns `\{1,3,4\}`, it returns PG's `\{1,4\}`\. At HEAD the filed repro and its nested, UPDATE, DELETE and RELEASE\-then\-commit variants match PG 18\.3, read back from a new session\. This loop adds the focused port test\.
     - Test: TestPort\_RollbackToDiscardsReleasedChild \(PG 18\.3 arm\)\.
     - Movement: none \(test\-only\)\.
-- [ ] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+- [x] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
   Kind: impl
   Movement: none — client-visible error fields — no plan instrument
   Parent: none
   - `printf '1\\n' | psql -c "COPY a FROM STDIN"` on a table already holding key 1 → goopg sends only `ERROR: duplicate key value violates unique constraint "a_pkey"`; PG 18.3 adds `DETAIL: Key (i)=(1) already exists.` and `CONTEXT: COPY a, line 1`. The same applies to every COPY FROM row error \(NOT NULL, CHECK\). internal/postmaster/copy.go writes `writeQueryError(w, execErrCode(perr), execErrMsg(perr))`, which drops ExecError.Detail / Hint / Context; storeCopyRow's errors carry no copyContext\(\).
+  - 2026\-12\-30 \(closed, already fixed at 104112218\): the duplicate\-key COPY error now carries `DETAIL: Key \(i\)=\(1\) already exists.` and `CONTEXT: COPY a, line 1` on the wire, as PG\. Fixed by owner work\.
+  - Pin added: TestCopyFromErrorKeepsDetailAndContext \(internal/postmaster/copy\_error\_fields\_pin\_test.go\), reading the ErrorResponse D and W fields\.
 - [ ] **M0149-0108 — regress copydml fails at HEAD: a COPY \(DML RETURNING\) TO stdout row comes after the AFTER ROW trigger's NOTICE** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
   Kind: impl
   Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)
@@ -20607,6 +20610,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
   - 2026\-11\-30 \(M0149\-0080e\): `SELECT slot\_name FROM pg\_create\_logical\_replication\_slot\('s', 'pgoutput'\)` fails with "column "slot\_name" does not exist". PG exposes the function's OUT columns there.
+  - 2026\-12\-30 probe at 104112218: a slot made with pg\_create\_logical\_replication\_slot\('testslot', 'pgoutput'\) in database d1 shows database d1 in pg\_replication\_slots — looks fixed; close with a pin in its own loop\.
 - [ ] **M0149-0110 — the apply worker takes no table lock, so concurrent DDL can change a table while a change is being applied** \(filed 2026\-11\-30 by M0149\-0080c; nearby, not worked\)
   Kind: impl
   Movement: none — concurrency correctness — no plan instrument
