@@ -21351,12 +21351,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30: three of the four fixed by earlier work: a partitioned table in a join gives the leaf row's TID, UPDATE ... FROM / DELETE ... USING filter on the source's ctid \(UPDATE 1, DELETE 1\), and a sublink reads its outer row's ctid. Pin TestPort\_CtidOfPartitionsDMLSourcesAndSublinks.
   - The virtual catalogs moved to M0150\-0146: ctid is NULL on every row of pg\_class, pg\_namespace, pg\_proc, pg\_index, pg\_database and pg\_authid \(heap\-backed pg\_attribute and pg\_type have it\).
   - Movement: none — pin only
-- [ ] **M0150-0065 — a hash join emits its unmatched outer rows in a nondeterministic order** \(filed 2026\-12\-16 by M0146\-0238; nondeterministic output; nearby, not worked\)
+- [x] **M0150-0065 — a hash join emits its unmatched outer rows in a nondeterministic order** \(filed 2026\-12\-16 by M0146\-0238; nondeterministic output; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0146\-0238
   - regress join: `select p\.\*, linked from parent p left join \(select c\.\*, true as linked from child c\) as ss on \(p\.k = ss\.k\)` \(Hash Right Join\) returns the unmatched rows 2 and 3 in either order across runs of the same binary; PG scans its hash table in bucket order, so the order is stable\. The plan also prints `Hash Cond: \(c\.k = c\.k\)`\.
   - First step: find the map iteration in the hash join's unmatched\-row scan and walk the buckets in a fixed order\.
+  - Done 2026\-12\-30: the unmatched\-build sweep \(fillSweepNext, join\_outer\_fill.go\) took the map's keys in Go map order, so a Hash Full Join returned its unmatched build rows in another order every run \(30 runs, 30 orders\); it now sorts the key snapshot. Pin TestPort\_HashJoinUnmatchedRowsInFixedOrder.
+  - The regress join query of the entry now plans Hash Left Join with Hash Cond: \(p.k = c.k\), as PG's expected output \(fixed by earlier work\).
+  - Not done \(ledger\): the fixed order is sorted key order, not PG's bucket order \(hash value mod nbuckets\).
+  - Movement: none — determinism; regress join was not re\-measured
 - [ ] **M0150-0066 — array casts of the CHAR keyword type as "char"\[\], and `char\(n\)\[\]` is a syntax error in a cast** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong type; nearby, not worked\)
   Kind: impl
   Parent: none
