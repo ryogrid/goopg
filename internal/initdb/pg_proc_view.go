@@ -379,11 +379,9 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				}
 			}
 		}
-		// GRANT and REVOKE on a built-in change its proacl (column 7).
+		// GRANT and REVOKE on a built-in change its proacl (column 7), also
+		// where initdb left it NULL (M0150-0012).
 		for i, r := range rows {
-			if r[7] == vn {
-				continue
-			}
 			if oid, err := strconv.ParseUint(r[0], 10, 32); err == nil {
 				if acl := cat.ObjectACLText(catalog.ObjectACLKey(db, uint32(oid))); acl != "" && acl != r[7] {
 					row := append([]string(nil), r...)

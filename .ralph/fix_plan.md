@@ -20929,11 +20929,25 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30 \(closed, already fixed at b347c0c83\): CREATE ROLE g2 ROLE g1, g3 IN ROLE g1 and g4 ADMIN g1 record g2>g1, g1>g3 and g4>g1 with admin\_option true in pg\_auth\_members, as PG\. Fixed by owner work\. The privileges regress block \(regress\_grantor2\) was not re\-measured here\.
   - Pin added: TestPort\_CreateRoleMembershipClauses \(internal/testport/create\_role\_membership\_pin\_test.go\)\.
 Movement: none — fixed earlier by owner work; pin only\.
-- [ ] **M0150-0012 — GRANT on a language, tablespace, built-in function, aggregate or unknown type reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0161a\)
+- [x] **M0150-0012 — GRANT on a language, tablespace, built-in function, aggregate or unknown type reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
   Origin: M0146-0161a
   - lanacl, spcacl and a built\-in function's proacl stay NULL; an unknown type name gives no error. For REVOKE EXECUTE ON FUNCTION pg\_read\_file\(text\) FROM PUBLIC the user believes access is closed. First step: more classes in grantObjectClass \(parser\) and aclTargets \(executor/object\_acl.go\), and a stored ACL for rows that initdb wrote.
+  - 2026\-12\-30 probe: an unknown type now gives 42704 and the REVOKE on pg\_read\_file\(text\) is stored \(owner work\). Still wrong: lanacl, spcacl and the proacl of every built\-in whose initdb proacl is NULL.
+  - Done 2026\-12\-30: built\-in functions and aggregates. aclTargets gives every built\-in a target \(acldefault: PUBLIC and owner EXECUTE\), SyncObjectACL writes its pg\_proc row, the restart reload reads it, and the virtual pg\_proc overlays it also where initdb left NULL. Pin TestPort\_GrantOnBuiltinWithNullProacl. Design: docs/design/0150\-0199/m0150\-0012\-builtin\-function\-grant.md.
+  - Movement: regress privileges 519→175, dependency 23→14 \(re\-measured; includes earlier owner work\).
+  - Not done: a REVOKE on such a built\-in is stored but not enforced \(M0150\-0013\); languages and tablespaces split to M0150\-0012a/b.
+- [ ] **M0150-0012a — GRANT USAGE ON LANGUAGE reports success and leaves pg\_language.lanacl NULL** \(filed 2026\-12\-30 by M0150\-0012\)
+  Kind: impl
+  Parent: M0150-0012
+  Origin: M0150-0012
+  - grant usage on language sql to public; select lanacl from pg\_language where lanname='sql' gives NULL \(PG: \{=U/postgres,postgres=U/postgres\}\). The statement does not reach ObjectACLChange: grantObjectClass returns "" for language. First step: a language class in grantObjectClass and aclTargets, and the pg\_language row writer and reload.
+- [ ] **M0150-0012b — GRANT CREATE ON TABLESPACE reports success and leaves pg\_tablespace.spcacl NULL** \(filed 2026\-12\-30 by M0150\-0012\)
+  Kind: impl
+  Parent: M0150-0012
+  Origin: M0150-0012
+  - grant create on tablespace pg\_default to public; spcacl stays NULL \(PG: \{postgres=C/postgres,=C/postgres\}\), and sys\_pg\_tablespace.go writes spcacl as NULL always. pg\_tablespace is a shared catalog, so the ACL is cluster\-wide \(ACLKey DB 0\). First step: a tablespace class in grantObjectClass and aclTargets, spcacl from the store in the row builder, and a durable write for the shared row.
 - [ ] **M0150-0013 — built-in functions that initdb revokes from PUBLIC can be called by any role** \(filed 2026\-12\-13 by M0150\-0002; S2 — privilege, reproduced\)
   Kind: impl
   Parent: none

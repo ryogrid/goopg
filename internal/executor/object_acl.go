@@ -339,11 +339,11 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			if err != nil {
 				return nil, err
 			}
-			// goopg keeps no ACL of an aggregate, nor of a built-in function
-			// that everybody may call.
+			// A user aggregate keeps no ACL in goopg; a built-in function or
+			// aggregate has its proacl row from initdb (M0150-0012).
 			if f.r != nil {
 				out = append(out, aclRoutineTarget(f.r))
-			} else if f.builtin() && catalog.BuiltinProcHasInitACL(f.oid) {
+			} else if f.builtin() {
 				out = append(out, builtinACLTarget(f.oid))
 			}
 		}
@@ -471,10 +471,17 @@ func aclRoutineTarget(r *catalog.Routine) aclTarget {
 		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", worldPrivs: "X"}
 }
 
+// builtinACLTarget is a built-in function or aggregate. Its acldefault gives
+// PUBLIC EXECUTE unless system_functions.sql revoked it at initdb, in which
+// case the store already holds that ACL.
 func builtinACLTarget(oid uint32) aclTarget {
 	name, _ := catalog.RegprocName(oid)
-	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid},
+	t := aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid},
 		name: name, owner: catalog.BootstrapSuperuserOID, allowed: "X"}
+	if !catalog.BuiltinProcHasInitACL(oid) {
+		t.worldPrivs = "X"
+	}
+	return t
 }
 
 // aclTargetsInSchema lists a schema's relations or routines, by OID.

@@ -141,9 +141,9 @@ func reloadACLColumn(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus
 				return nil, false, errSkipBuiltinRow // a legacy-layout row has no ACL
 			}
 			r := aclRow{oid: uint32(d[0].Int)}
-			// Of what every database has, only schemas and the functions
-			// that initdb revokes from PUBLIC have their GRANTs written.
-			known := r.oid >= catalog.FirstUserOID || c.name == "pg_namespace" || c.name == "pg_proc" && catalog.BuiltinProcHasInitACL(r.oid)
+			// Of what every database has, only schemas and built-in
+			// functions have their GRANTs written (M0150-0012).
+			known := r.oid >= catalog.FirstUserOID || c.name == "pg_namespace" || c.name == "pg_proc"
 			if !known || executor.ACLColumnIsNull(d[aclCol]) {
 				return nil, false, errSkipBuiltinRow
 			}
