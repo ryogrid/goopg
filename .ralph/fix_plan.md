@@ -21212,11 +21212,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Reproduced: on a goopg primary with a PG 18.3 standby, BEGIN; ALTER TABLE f ENABLE ROW LEVEL SECURITY; ROLLBACK. The primary is right. On the standby the pg\_class row of f is gone, so the table does not exist there. A rolled\-back CLUSTER and DROP POLICY lost their rows in the same way.
   - Cause: stampCatalogRowsTuple \(executor/operators\_ddl.go\) sets HEAP\_XMAX\_COMMITTED together with xmax, before the transaction commits, and the page goes to the WAL as a full image. PG trusts hint bits. It is left out only for a subtransaction, for exactly this reason. The same data directory started with PG should show it too \(not tested\).
   - First step: never set the hint there. The comment says goopg's own scans need it, because a conservative snapshot may keep the old row visible after the commit; find that case first and fix it in the visibility check.
-- [ ] **M0150-0048 — an aborted simple\-query batch is undone after ReadyForQuery** \(filed 2026-12-15 by M0149-0124\)
+- [x] **M0150-0048 — an aborted simple\-query batch is undone after ReadyForQuery** \(filed 2026-12-15 by M0149-0124\)
   Kind: impl
   Parent: none
   Origin: M0149-0124
   - TestConnTxSessionNilWhenNotExplicit and TestSimpleQueryBatchAbortUndoesEarlierCreateType \(internal/postmaster\) fail in about 1 of 70 runs, at a8359fbc0 too \(6 of 400 runs there, 7 of 400 with M0149-0124\). They read the catalog right after ReadyForQuery and still see the CREATE of the aborted batch, so the undo apparently runs after the reply. First step: find where dispatch.go runs ProcessRollbackUndos relative to the ReadyForQuery frame.
+  - 2026\-12\-30: fixed by earlier work. The failed message is undone before its ReadyForQuery: FrameWriter.OnErrorSent \(installXactHooks\) runs connTxState.runAbortXact when the ErrorResponse is written, ahead of writeQueryError's ReadyForQuery. TestConnTxSessionNilWhenNotExplicit, TestSimpleQueryBatchAbortUndoesEarlierCreateType and TestFailedAutocommitBatchUndoneBeforeReady passed 200 runs each with no failure \(the old rate was 6 to 7 in 400\). Pin: TestFailedAutocommitBatchUndoneBeforeReady \(b33e4eecf\), which fails every run if the abort moves behind the ReadyForQuery.
+  - Movement: none
 - [ ] **M0150-0049 — UPDATE ... FROM sometimes updates no row while other sessions' updates fail** \(filed 2026-12-15 by M0149-0124; possible S2 — a lost update, reproduced\)
   Kind: impl
   Parent: none
