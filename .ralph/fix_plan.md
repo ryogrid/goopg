@@ -20884,11 +20884,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30 \(closed, already fixed at bfa7b27d2\): pg\_typeof\(pubowner\) and pg\_typeof\(subowner\) are oid and pg\_get\_userbyid names the creating role for a publication and a subscription \(connect = false\), as PG\. Fixed by owner work\. The subscription regress case was not re\-measured here\.
   - Pin added: TestPort\_PubSubOwnerColumnsAreOid \(internal/testport/pubsub\_owner\_type\_pin\_test.go\)\.
 Movement: none — fixed earlier by owner work; pin only\.
-- [ ] **M0150-0006 — a goopg standby does not see a view created after it started** \(filed 2026\-12\-13 by M0146\-0161\)
+- [x] **M0150-0006 — a goopg standby does not see a view created after it started** \(filed 2026\-12\-13 by M0146\-0161\)
   Kind: impl
   Parent: none
   Origin: M0146-0161
   - CREATE VIEW on the primary, then pg\_class on the running goopg standby has no row for it; a PG 18.3 standby of the same primary has. First step: RefreshCatalogAfterReplay \(initdb/catalog\_heap\_reload.go\) loads tables, routines and sequences but never runs the pg\_rewrite pass \(loadViewsFromHeap\).
+  - 2026\-12\-30: fixed by earlier work. loadViewsFromHeap now runs inside catalogLoader.loadRelations, which RefreshCatalogAfterReplay calls, so a view and a materialized view created after the standby started are in its pg\_class, can be queried and have pg\_get\_viewdef. Pin TestPort\_GoopgStandbySeesViewCreatedAfterStart \(checked: it fails when the view pass is skipped on a running server\).
+  - Found while writing the pin: pg\_views and pg\_matviews cannot be queried \(42P01\) though pg\_class lists them; noted on M0150\-0075.
+  - Movement: none — pin only
 - [ ] **M0150-0007 — "flush victim: write ... out of range \(nblocks=0\)" fails a random statement** \(filed 2026\-12\-13 by M0146\-0161; S2 — the statement is lost, reproduced\)
   Kind: impl
   Parent: none
@@ -21384,6 +21387,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149\-0001h1a81b
   - `select \* from pg\_catalog\.pg\_views` and `select \* from information\_schema\.views` raise 42P01 on goopg; PG 18\.3 lists every view with its pg\_get\_viewdef definition \(system\_views\.sql\)\. Noted earlier as ledgered in M0149's pg\_rules work, without a task\.
   - First step: add pg\_views as a system view over pg\_class relkind 'v' with pg\_get\_viewdef\(c\.oid\), and information\_schema\.views per information\_schema\.sql\.
+  - 2026\-12\-30 \(M0150\-0006\): pg\_matviews is missing the same way; both have pg\_class rows \(seed rows 12028 etc.\) but no relation to read.
 - [ ] **M0150-0076 — MERGE … RETURNING ctid is NULL** \(filed 2026\-12\-16 by M0149\-0001h1a84; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
