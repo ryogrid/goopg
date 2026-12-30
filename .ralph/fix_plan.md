@@ -21412,12 +21412,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - The planner's output SchemaColumn for those columns carries no Args, so execCreateTableAs \(which now copies Args\) has none to copy; an interval cast's typmod packs its range differently from a column's \(parser castType\.ivCol\), so ctasColumnTypmod drops interval Args on purpose\.
   - First step: carry the scan column's Args into the planner output schema for time types, and translate an interval cast typmod into the column packing\.
   - 2026\-12\-30: fixed by earlier work\. A source column and a cast both keep timestamp\(p\) / timestamptz\(p\) / interval range in CTAS \(and in a view\), with PG's atttypmod packing \(interval hour 67174399, minute 134283263, year 327679\), and they survive a restart\. Pin: TestPort\_CTASTimeTypmods \(internal/testport/ctas\_time\_typmod\_test\.go\)\.
-- [ ] **M0150-0072 — a two\-dimensional array cannot be stored in an array column** \(filed 2026\-12\-16 by M0149\-0001h1a78e; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0072 — a two\-dimensional array cannot be stored in an array column** \(filed 2026\-12\-16 by M0149\-0001h1a78e; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a78e
   - `create table t\(a int\[\]\); insert into t values \('\{\{1,2\},\{3,4\}\}'\)` fails with `invalid input syntax for type integer: "\{1"` on goopg; PG 18\.3 stores it\. The array codec \(encodeArrayValuePGCtx\) writes ndim=1 and splits only the top level\.
   - First step: encode through parseMDArrayText \(internal/executor/array\_multidim\.go\): ndim, dims and lbounds in the header, elements row\-major; the decoder must rebuild the nested text\.
+  - 2026\-12\-30: fixed by earlier work\. A 2\-D literal, a bounds\-decorated literal \(`\[0:1\]\[1:2\]=…`\) and `array\[\[…\]\]` store into int\[\], text\[\] \(with NULL\), numeric\[\] and date\[\] columns with their dims and lbounds, compare equal to the literal and read back the same after a restart\. Pin: TestPort\_MultidimensionalArrayColumn \(internal/testport/multidim\_array\_column\_test\.go\)\.
 - [ ] **M0150-0073 — multidimensional slices and array\_dims / array\_ndims / array\_length are wrong on a 2\-D array** \(filed 2026\-12\-16 by M0149\-0001h1a78e; S2 — wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -21426,6 +21427,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: fold a slice chain like the subscript chain \(PG: one slice in the list makes every subscript a slice\) and build the result with parseMDArrayText; read dims/lbounds from it in the metadata functions\.
   > \#\# ESCALATION 2026\-12\-16 \(S2\) — M0150\-0073: multidimensional slices and array metadata return wrong values
   > A 2\-D slice returns the wrong sub\-array and array\_dims/array\_ndims misreport the shape\. Found while fixing h1a78e; HEAD has the same output\.
+  - 2026\-12\-30 \(observed during M0150\-0072, not worked: S2 awaits owner placement\): at fce6b026b the filed examples already return PG's answers — `\[1:2\]\[1:1\]` gives `\{\{1\},\{3\}\}`, array\_dims `\[1:2\]\[1:2\]`, array\_ndims 2, array\_length\(…, 2\) 2 \(on a stored column too\)\. Likely closable with a pin once placed\.
 - [ ] **M0150-0074 — make\_interval does not exist** \(filed 2026\-12\-16 by M0149\-0001h1a79a; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
