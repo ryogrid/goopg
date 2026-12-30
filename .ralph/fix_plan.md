@@ -19866,7 +19866,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30 \(closed, already fixed at 6798e3b99\): postgres\_verbose, sql\_standard, iso\_8601 and postgres match PG 18.3 on a fresh cluster, and the regress interval diff has no IntervalStyle hunk left \(interval 259→16 mismatch lines on this build, from owner work; the 16 left are filed as M0150\-0139\)\.
   - Pin added: TestEncodeIntervalStyles \(internal/utils/adt/datetime/interval\_style\_test.go\), with interval.out's sql\_standard values\.
 Movement: none — fixed earlier by owner work; pin only \(inventory interval 259→16 re\-measured\)\.
-- [ ] **M0149-0001i — regnamespace has no name-resolution seam: `'public'::regnamespace::oid` errors, `99::regnamespace` prints 99** \(filed 2026-11-16 by M0149-0001g slice 24; correctness, below the item-10 rank\)
+- [x] **M0149-0001i — regnamespace has no name-resolution seam: `'public'::regnamespace::oid` errors, `99::regnamespace` prints 99** \(filed 2026-11-16 by M0149-0001g slice 24; correctness, below the item-10 rank\)
   Kind: impl
   Parent: none
   - Repro on goopg: `select 'public'::regnamespace::oid` → "invalid input syntax for type oid"; `select 99::regnamespace` → `99`. PG 18.3: 2200 and `pg_toast`.
@@ -19879,6 +19879,9 @@ Movement: none — fixed earlier by owner work; pin only \(inventory interval 25
     - add the input and output arms;
     - add "regnamespace" to all the lists above together \(Hard-won Rule \#2\);
     - re-run the full regress suite, since a regnamespace column's on-disk encoding changes \(Rule \#5\).
+  - 2026\-12\-30 \(closed, already fixed at e47ee0c84\): on a fresh cluster `'public'::regnamespace::oid` is 2200, `99::regnamespace` prints pg\_toast, a dangling OID prints the number, `'nosuch'` is 3F000 and `'a.b'` 42602; a regnamespace column stores, sorts, COPYs out and survives a restart\. Fixed by owner work since 2026\-11\-16\.
+  - Pin added: TestRegnamespaceInputOutput \(internal/executor/regnamespace\_pin\_test.go, 9f3586efe\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0001j — goopg-written pg\_statistic stavalues are unreadable on a PG node: 0-dimensional, text-typed arrays** \(filed 2026-11-16 by M0149-0001g; C3 interop, estimates only, below the item-10 rank\)
   Kind: impl
   Parent: M0149-0001g
