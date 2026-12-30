@@ -20287,12 +20287,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   TestE2E\_OldPrimaryRejoinsAfterPromotion's PG\-primary variant, a table created before the base backup, or after it,
   gave `relation "r" does not exist` on the goopg standby and after its promotion. Filed per the detour guard; not
   selectable ahead of 0015a/b.
-- [ ] **M0149-0015g — create\_function\_sql is recorded `pass` but fails 39/761 at HEAD**
+- [x] **M0149-0015g — create\_function\_sql is recorded `pass` but fails 39/761 at HEAD**
   Kind: test
   Parent: none
   Origin: M0149-0015
   The inventory row says pass/pass\_required, but pg\-regress\-runner fails it identically at HEAD and on this branch
   \(SQL\-body deparse, EXPLAIN of SQL functions\). Re\-measure with \-\-update\-inventory and file the deparse gap.
+  - 2026\-12\-30 \(done\): re\-measured at d05e397db: 18/761 mismatch lines \(was 39\)\. The runner refuses to record a measurement on a `pass` row \("pass\-status row … not recorded"\), so the row was set to `failed` / pass\_required `no` with a rationale naming the gap, then `\-\-update\-inventory` wrote 18/761; derived docs regenerated\. The gap is filed as M0150\-0140\.
+Movement: none — inventory correction; create\_function\_sql −→18/761 recorded\.
 - [ ] **M0149-0016d — the xmin system column is rejected \("column xmin does not exist"\)**
   Kind: impl
   Parent: none
@@ -21680,6 +21682,13 @@ completion path.
   - `interval '0.1 2562047788:0:54.775808 ago'` returns a value; PG raises 22015 field value out of range; `'2562047788.1:0:54.775807'` reports 22007 invalid input syntax where PG reports 22015\.
   - `ORDER BY f1` over a btree\-indexed interval column with enable\_seqscan off is a disabled Seq Scan \+ Sort; PG uses an Index Only Scan\.
   - `EXTRACT\(TIMEZONE FROM INTERVAL '2 days'\)` adds a LINE/caret that PG's message does not have\.
+- [ ] **M0150-0140 — SQL\-standard function bodies print as written: pg\_get\_functiondef and the create\_function\_sql regress case** \(filed 2026\-12\-30 by M0149\-0015g\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0015g
+  - Proof \(regress create\_function\_sql, 18/761 at d05e397db\): `pg\_get\_functiondef` of a `RETURN …` / `BEGIN ATOMIC … END` body prints the text as written \(`RETURN a = 'abcd' AND b > '2001\-01\-01'`, `RETURN a \[ 1 \] :: int`, `INSERT INTO functest1 SELECT a \+ b`\); PG deparses the stored prosqlbody tree \(`RETURN \(\(a = 'abcd'::text\) AND \(b > '01\-01\-2001'::date\)\)`, `RETURN \(\(a\)\[1\]\)::integer`, `INSERT INTO functest1 \(i\)  SELECT \(functest\_s\_16.a \+ functest\_s\_16.b\)`, a CASE as a multi\-line block with `AS "case"`\)\.
+  - Also: `duplicate function body specified` carries a LINE/caret PG does not print, and the parse\-analysis error of `RETURN x > 1` over a date lacks PG's LINE 3 caret\.
+  - Scope: ruleutils.c pg\_get\_functiondef → print\_function\_sqlbody \(get\_query\_def over the analyzed body, DateStyle at analysis time for the literal\); goopg must keep the analyzed body \(prosqlbody\) and deparse it with the existing ruleutils printer\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
