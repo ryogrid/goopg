@@ -21795,6 +21795,7 @@ completion path.
   Kind: impl
   Parent: none
   Origin: M0150-0012b
+  - > **ESCALATION 2026\-12\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. The owner of a tablespace is lost at restart \(catalog data loss\).
   - create role r1; create tablespace ts owner r1 location ''; select spcowner::regrole from pg\_tablespace gives postgres \(PG: r1\): tablespaceVirtualRows \(catalog.go\) prints "10". After a restart reloadUserTablespacesFromHeap registers the tablespace with owner "" because it runs before the roles are loaded, so TablespaceOwner falls back to the bootstrap superuser: the owner's implicit CREATE, ALTER/DROP TABLESPACE by the owner and the acldefault of a later GRANT are wrong.
   - First step: keep the owner as an OID in tablespaceRow \(the heap row has spcowner\) and print it in the view.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
