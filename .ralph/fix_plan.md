@@ -21387,12 +21387,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the SQL\-function body's parameter binding — the parameter reaches pg\_typeof as an untyped literal \(see the plpgsql text\-substitution note\) instead of a typed Param\.
   - 2026\-12\-30: fixed by earlier work. pg\_typeof of a named, positional, "char", numeric and text\[\] parameter, and in a BEGIN ATOMIC body, prints the declared type. Pin TestPort\_SQLFunctionParamTypeof.
   - Movement: none — pin only
-- [ ] **M0150-0069 — CREATE TABLE accepts an unknown column type and stores text** \(filed 2026\-12\-16 by M0149\-0001h1a37; invalid statement accepted; nearby, not worked\)
+- [x] **M0150-0069 — CREATE TABLE accepts an unknown column type and stores text** \(filed 2026\-12\-16 by M0149\-0001h1a37; invalid statement accepted; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a37
   - `create table nx\(a public\.nosuch\)` and `create table nx2\(a nosuch\)` succeed on goopg with column type `text`; PG 18\.3 raises 42704 `type "public\.nosuch" does not exist` at the type name\.
   - First step: resolve the column type in CREATE TABLE's executor path with the same lookup `typenameType` does, and raise 42704 when it is missing\.
+  - 2026\-12\-30: fixed by earlier work. CREATE TABLE with public.nosuch, nosuch, nosuch\[\] or pg\_catalog.nosuch and ALTER TABLE ADD COLUMN ... nosuch raise 42704 type "..." does not exist at the type name, and no table is created. Pin TestPort\_UnknownColumnTypeRefused.
+  - Movement: none — pin only
 - [ ] **M0150-0070 — EXPLAIN prints an interval literal as `''::interval` and drops the cast of `'2 s'::interval`** \(filed 2026\-12\-16 by M0149\-0001h1a43; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none
