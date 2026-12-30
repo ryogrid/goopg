@@ -21149,7 +21149,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149-0001h1a25
   - > **ESCALATION 2026-12-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create table rc\(a int check \(a > 0\)\); alter table rc rename a to b; insert into rc values \(1\); fails with: could not evaluate check constraint, column a does not exist \(PG inserts the row\). First step: rewrite the column's name in CheckConstraints / NamedChecks in the RENAME COLUMN arm, or bind checks by attribute number as PG's conbin does.
-- [ ] **M0150-0041 — small DDL gaps found while testing rollback** \(filed 2026-12-14 by M0149-0001h1a25\)
+- [x] **M0150-0041 — small DDL gaps found while testing rollback** \(filed 2026-12-14 by M0149-0001h1a25\)
   Kind: impl
   Parent: none
   Origin: M0149-0001h1a25
@@ -21157,6 +21157,9 @@ Movement: none — fixed earlier by owner work; pin only\.
   - ALTER TABLE ... INHERIT checks a dropped column of the parent \(column b in child table must be marked NOT NULL\), and accepts a child without the parent's CHECK constraint \(PG: child table is missing constraint\).
   - CREATE GROUP g WITH ADMIN u records no membership. ALTER TABLE ... DROP COLUMN keeps the sequence the column owns \(from M0150-0034\).
   - The simple protocol sends ReadyForQuery before it undoes a failed autocommit message, so another session can see the failed message's objects for a moment; TestConnTxSessionNilWhenNotExplicit fails about 1 time in 100 for it.
+  - 2026\-12\-30 probe: every item was fixed by earlier work. begin; drop index i; create index i on t \(b\); commit works; ALTER TABLE ... INHERIT skips the parent's dropped column and reports child table is missing constraint; CREATE GROUP g WITH ADMIN u records u as an admin member; DROP COLUMN drops the owned sequence.
+  - The failed message is now undone before its ReadyForQuery: FrameWriter.OnErrorSent \(installXactHooks\) runs connTxState.runAbortXact when the ErrorResponse is written. Pin TestFailedAutocommitBatchUndoneBeforeReady: a test hook delays the dispatcher's deferred abort, so a return to the old order fails every time \(checked by disabling the OnErrorSent abort\).
+  - Movement: none — pin only
 - [ ] **M0150-0042 — a long text value read through an index and then sorted is not fetched from its TOAST table** \(filed 2026-12-14 by M0149-0098; S2 — error or wrong result, reproduced\)
   Kind: impl
   Parent: none

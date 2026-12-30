@@ -26,6 +26,13 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
+// testHookBeforeDeferredAbort, set by tests only, runs when a simple-query
+// message ends, before its deferred transaction cleanup: a delay there shows
+// that a failed message is undone before its ReadyForQuery (writeQueryError
+// runs the abort hook first, as PostgreSQL aborts before it reports ready),
+// not by this late cleanup. M0150-0041.
+var testHookBeforeDeferredAbort func()
+
 // dispatchSimpleQueryViaExecutor is the parser-driven path for the
 // simple-query protocol: it parses the SQL, plans each statement,
 // builds the executor operator tree, runs it, and emits the right
@@ -165,6 +172,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		executor.ReleaseTupleLocks(backendID)
 	}
 	defer func() {
+		if testHookBeforeDeferredAbort != nil {
+			testHookBeforeDeferredAbort()
+		}
 		own.abort() // normally done after the ErrorResponse
 		own.releaseLocks()
 		sess.EndImplicitTransaction(false)
