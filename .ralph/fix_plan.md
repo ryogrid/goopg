@@ -20918,12 +20918,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30 \(closed, already fixed at ea08e8c63\): after GRANT SELECT ON t TO rn; ALTER ROLE rn RENAME TO rn2, rn2 can SELECT at once and relacl shows rn2=r/postgres with no rn entry, also after a restart, as PG\. Fixed by owner work\.
   - Pin added: TestPort\_RenameRoleKeepsPrivileges \(internal/testport/rename\_role\_privileges\_pin\_test.go\)\.
 Movement: none — fixed earlier by owner work; pin only\.
-- [ ] **M0150-0011 — CREATE ROLE ignores ROLE, IN ROLE and ADMIN** \(filed 2026\-12\-13 by M0146\-0161a\)
+- [x] **M0150-0011 — CREATE ROLE ignores ROLE, IN ROLE and ADMIN** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
   Origin: M0146-0161a
   - create role g1; create role g2 role g1; create role g3 in role g1; leaves pg\_auth\_members empty, with no error \(PG: two memberships\). One privileges regress block depends on it \(regress\_grantor2\). First step: AddRoleMems from the CREATE ROLE handler in postmaster/role\_ddl.go.
   - 2026\-12\-30 probe at 68e8759d9: create role g2 role g1 and create role g3 in role g1 record g1→g2 and g3→g1 in pg\_auth\_members — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at b347c0c83\): CREATE ROLE g2 ROLE g1, g3 IN ROLE g1 and g4 ADMIN g1 record g2>g1, g1>g3 and g4>g1 with admin\_option true in pg\_auth\_members, as PG\. Fixed by owner work\. The privileges regress block \(regress\_grantor2\) was not re\-measured here\.
+  - Pin added: TestPort\_CreateRoleMembershipClauses \(internal/testport/create\_role\_membership\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0150-0012 — GRANT on a language, tablespace, built-in function, aggregate or unknown type reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
