@@ -85,7 +85,52 @@ if [ -z "$pkgs" ]; then
   exit 1
 fi
 
-go test -timeout 10m $pkgs
+# Units stamp (2026-12-31): tmp/gate-stamps/units.json records that THIS
+# suite ran and passed on THIS staged engine code (scripts/lib/gate-stamp.sh:
+# code_tree over `internal cmd go.mod go.sum` in the index, FAIL when the
+# worktree differs from the index there). Until now, "units ran before the
+# commit" was only the loop's word. The stamp makes it checkable afterwards.
+# The commit-msg check that requires it is an owner patch
+# (tmp/test-thinning-result-20261231.md). The code_tree is taken at the
+# START as well: a suite takes 5-40 min, and if the staged code changes
+# meanwhile, the end-of-run hash would name code the suite never compiled.
+# The stamp is written right here, on PASS and on FAIL. Part 2 later replaces
+# the EXIT trap, so this cannot live in one.
+units_tree_start="$(git ls-files -s -- internal cmd go.mod go.sum | sha256sum | cut -d' ' -f1)"
+# What `go test` compiles is the WORKTREE. The stamp names the INDEX. They
+# must agree at the start and at the end: no unstaged edit (gate-stamp.sh
+# checks that only at the end, so an edit reverted mid-run would slip by), and
+# no untracked .go under internal/ or cmd/ (compiled by the suite, but absent
+# from the index the stamp names; `git diff` never sees untracked files).
+units_worktree_clean() {
+  git diff --quiet -- internal cmd go.mod go.sum 2>/dev/null || return 1
+  [ -z "$(git ls-files --others --exclude-standard -- internal cmd go.mod go.sum 2>/dev/null)" ] || return 1
+  return 0
+}
+units_clean_start=1
+units_worktree_clean || units_clean_start=0
+# -timeout 20m (was 10m): internal/initdb alone takes 685-780 s in the nightly
+# (tmp/test-duration-report-20261231.md), and the 10m limit produced false
+# FAILs on initdb under load: once in loop 75 (.ralph/working_set.md
+# 2026-12-31) and once in the test-thinning validation run the same night.
+# A timeout only bounds how long a hang takes to detect. It asserts nothing.
+units_rc=0
+go test -timeout 20m $pkgs || units_rc=$?
+# shellcheck source=lib/gate-stamp.sh
+source scripts/lib/gate-stamp.sh
+units_tree_end="$(git ls-files -s -- internal cmd go.mod go.sum | sha256sum | cut -d' ' -f1)"
+if [ "$units_rc" -ne 0 ]; then
+  gate_stamp_write units FAIL "" "units: go test exited $units_rc; see the output above for the failing package"
+elif [ "$units_clean_start" -ne 1 ] || ! units_worktree_clean; then
+  gate_stamp_write units FAIL "" "units: unstaged or untracked engine files under internal/ cmd/ (at the start or the end): the suite compiled a tree that is not the index"
+elif [ "$units_tree_start" != "$units_tree_end" ]; then
+  gate_stamp_write units FAIL "" "units: the staged engine code changed while the suite ran (code_tree $units_tree_start -> $units_tree_end); re-run on the final index"
+else
+  gate_stamp_write units PASS
+fi
+if [ "$units_rc" -ne 0 ]; then
+  exit "$units_rc"
+fi
 
 # --------------------------------------------------------------------------- #
 # Part 1b — optional race detector pass (RALPH_PRECOMMIT_RACE=1 to enable)
