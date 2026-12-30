@@ -21286,12 +21286,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the plpgsql trigger record lookup \(plpgsql\_runtime\.go\): a field of an unassigned OLD/NEW record yields NULL\.
   - 2026\-12\-30: fixed by earlier work \(the error text no longer exists in the code\). OLD in an INSERT trigger and NEW in a DELETE trigger are NULL before and after, both are NULL in a statement trigger, and coalesce\(new.id, old.id\) works for every event. Pin TestPort\_TriggerOldNewNullWhenNotApplicable.
   - Movement: none — pin only
-- [ ] **M0150-0057 — an error raised in a trigger function has no CONTEXT line** \(filed 2026\-12\-15 by P0\-E14; error reporting; nearby, not worked\)
+- [x] **M0150-0057 — an error raised in a trigger function has no CONTEXT line** \(filed 2026\-12\-15 by P0\-E14; error reporting; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E14
   - PG reports `CONTEXT:  PL/pgSQL function dtf\(\) line 2 at RAISE` after a RAISE EXCEPTION in a trigger; goopg sends no CONTEXT field for it\.
   - First step: carry the plpgsql error context out of executePLpgSQLTriggerBody as for plain function calls\.
+  - 2026\-12\-30: fixed by earlier work. A RAISE in a BEFORE ROW trigger, an error of a statement inside an AFTER ROW trigger \(SQL statement line \+ PL/pgSQL line\) and a deferred constraint trigger at COMMIT and in autocommit all carry PG's CONTEXT line. Pin TestPort\_TriggerErrorHasContext.
+  - Movement: none — pin only
 - [ ] **M0150-0058 — a parallel backward index scan errors: "backward index scan with a ScalarArrayOp, skip or parallel probe is not supported"** \(filed 2026\-12\-15 by P0\-E27; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
