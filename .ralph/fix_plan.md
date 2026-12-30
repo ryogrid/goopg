@@ -20947,12 +20947,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Learned: lanacl was declared aclitem \+ IsArray \(text array codec\); the binary ACL value then failed to decode at reload and the row was skipped as legacy. Now aclitem\[\]. spcacl has the same declaration \(M0150\-0012b\).
   - Movement: regress privileges 175→171, create\_procedure 27→8 \(re\-measured\).
   - Not done \(ledger\): owner of a CREATE LANGUAGE language not in pg\_shdepend; CREATE TRANSFORM's USAGE check.
-- [ ] **M0150-0012b — GRANT CREATE ON TABLESPACE reports success and leaves pg\_tablespace.spcacl NULL** \(filed 2026\-12\-30 by M0150\-0012\)
+- [x] **M0150-0012b — GRANT CREATE ON TABLESPACE reports success and leaves pg\_tablespace.spcacl NULL** \(filed 2026\-12\-30 by M0150\-0012\)
   Kind: impl
   Parent: M0150-0012
   Origin: M0150-0012
   - grant create on tablespace pg\_default to public; spcacl stays NULL \(PG: \{postgres=C/postgres,=C/postgres\}\), and sys\_pg\_tablespace.go writes spcacl as NULL always. pg\_tablespace is a shared catalog, so the ACL is cluster\-wide \(ACLKey DB 0\). First step: a tablespace class in grantObjectClass and aclTargets, spcacl from the store in the row builder, and a durable write for the shared row.
   - 2026\-12\-30 \(M0150\-0012a\): declare spcacl as aclitem\[\] \(as lanacl now is\); aclitem \+ IsArray takes the text array codec, which cannot read the binary ACL.
+  - Done 2026\-12\-30: grantObjectClass "tablespace"; tablespaceACLTarget \(shared ACLKey, acldefault owner CREATE\); syncTablespaceACL rewrites the global/1213 row \(pg\_default and pg\_global too\) with its index leaves; reloadTablespaceACLsFromHeap after the roles; the virtual pg\_tablespace shows spcacl; pg\_shdepend lists the grantees of the built\-in tablespaces; DROP OWNED revokes; resolveTablespaceClause checks CREATE for CREATE TABLE / INDEX / ALTER TABLE. spcacl is aclitem\[\] now. Pin TestPort\_GrantOnTablespace.
+  - Movement: regress tablespace 106→69.
+  - Found: spcowner always reads 10 and the owner is lost at restart \(filed M0150\-0141\).
 - [ ] **M0150-0013 — built-in functions that initdb revokes from PUBLIC can be called by any role** \(filed 2026\-12\-13 by M0150\-0002; S2 — privilege, reproduced\)
   Kind: impl
   Parent: none
@@ -21788,6 +21791,12 @@ completion path.
   - Proof \(regress create\_function\_sql, 18/761 at d05e397db\): `pg\_get\_functiondef` of a `RETURN …` / `BEGIN ATOMIC … END` body prints the text as written \(`RETURN a = 'abcd' AND b > '2001\-01\-01'`, `RETURN a \[ 1 \] :: int`, `INSERT INTO functest1 SELECT a \+ b`\); PG deparses the stored prosqlbody tree \(`RETURN \(\(a = 'abcd'::text\) AND \(b > '01\-01\-2001'::date\)\)`, `RETURN \(\(a\)\[1\]\)::integer`, `INSERT INTO functest1 \(i\)  SELECT \(functest\_s\_16.a \+ functest\_s\_16.b\)`, a CASE as a multi\-line block with `AS "case"`\)\.
   - Also: `duplicate function body specified` carries a LINE/caret PG does not print, and the parse\-analysis error of `RETURN x > 1` over a date lacks PG's LINE 3 caret\.
   - Scope: ruleutils.c pg\_get\_functiondef → print\_function\_sqlbody \(get\_query\_def over the analyzed body, DateStyle at analysis time for the literal\); goopg must keep the analyzed body \(prosqlbody\) and deparse it with the existing ruleutils printer\.
+- [ ] **M0150-0141 — pg\_tablespace.spcowner always reads 10, and a tablespace's owner is lost at restart** \(filed 2026\-12\-30 by M0150\-0012b\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0012b
+  - create role r1; create tablespace ts owner r1 location ''; select spcowner::regrole from pg\_tablespace gives postgres \(PG: r1\): tablespaceVirtualRows \(catalog.go\) prints "10". After a restart reloadUserTablespacesFromHeap registers the tablespace with owner "" because it runs before the roles are loaded, so TablespaceOwner falls back to the bootstrap superuser: the owner's implicit CREATE, ALTER/DROP TABLESPACE by the owner and the acldefault of a later GRANT are wrong.
+  - First step: keep the owner as an OID in tablespaceRow \(the heap row has spcowner\) and print it in the view.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

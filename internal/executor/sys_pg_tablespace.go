@@ -11,8 +11,7 @@ package executor
 // pg_tablespace's two indexes (2697 oid / 2698 spcname) ARE boot-critical —
 // PG's TABLESPACEOID syscache lookup during InitPostgres uses them — so unlike
 // the index-less pg_shdepend/pg_am writers they are maintained at runtime.
-// spcacl/spcoptions are always NULL (goopg supports only in-place tablespaces
-// with no ACL/options). No base/5 mirror: a shared catalog in global/ is
+// spcacl comes from the ACL store (syncTablespaceACL, M0150-0012b). No base/5 mirror: a shared catalog in global/ is
 // already visible to every database. Column layout:
 // postgres/src/include/catalog/pg_tablespace.h.
 
@@ -36,7 +35,7 @@ func PGTablespaceColumnsPG18() []catalog.Column {
 		{Name: "oid", Type: catalog.Type{Name: "oid"}},
 		{Name: "spcname", Type: catalog.Type{Name: "name"}},
 		{Name: "spcowner", Type: catalog.Type{Name: "oid"}},
-		{Name: "spcacl", Type: catalog.Type{Name: "aclitem", IsArray: true}},
+		{Name: "spcacl", Type: catalog.Type{Name: "aclitem[]"}}, // the binary codec of the other ACL columns
 		{Name: "spcoptions", Type: catalog.Type{Name: "text", IsArray: true}},
 	}
 }
@@ -82,6 +81,36 @@ func writeTablespaceCatalogRow(ctx *Context, oid uint32, name string, ownerOID u
 		return err
 	}
 	return nil
+}
+
+// syncTablespaceACL replaces a tablespace's pg_tablespace row after GRANT or
+// REVOKE changed its ACL (ExecGrant_Tablespace's CatalogTupleUpdate). The
+// built-in rows (pg_default, pg_global) are replaced the same way.
+func syncTablespaceACL(ctx *Context, im *catalog.InMemory, oid uint32) error {
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	name, ok := im.TablespaceNameByOID(oid)
+	if !ok {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	deleteTablespaceCatalogRow(ctx, oid)
+	row := buildPGTablespaceRow(oid, name, im.TablespaceOwner(name))
+	row[3] = storedACLDatum(im, catalog.ACLKey{OID: oid})
+	tid, err := writeHeapRowCanonical(ctx, pgTablespaceRel(), PGTablespaceColumnsPG18(), row)
+	if err != nil {
+		return err
+	}
+	blk, off := uint32(tid.Block), tid.Offset
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, 0, pgTablespaceOidIndexOID,
+		buildIndexTupleOidKey(blk, off, oid), cmpKeyUint32); err != nil {
+		return err
+	}
+	return insertCanonicalSysBtreeLeafInDB(ctx, 0, pgTablespaceSpcnameIndexID,
+		buildIndexTupleNameKey(blk, off, name), cmpKeyName)
 }
 
 // deleteTablespaceCatalogRow stamps xmax on the tablespace's pg_tablespace row

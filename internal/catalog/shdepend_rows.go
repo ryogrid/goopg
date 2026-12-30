@@ -185,6 +185,14 @@ func (c *InMemory) SharedDependencies() []SharedDependency {
 		owner, _ := c.roleOIDLocked(ts.owner)
 		owned(SharedDependency{Class: shdepClassPgTablespace, Obj: ts.oid, Desc: "tablespace " + name}, owner)
 	}
+	// The GRANTs on the built-in tablespaces (M0150-0012b).
+	for _, ts := range []struct {
+		oid  uint32
+		name string
+	}{{DefaultTablespaceOID, "pg_default"}, {GlobalTablespaceOID, "pg_global"}} {
+		d := SharedDependency{Class: shdepClassPgTablespace, Obj: ts.oid, Desc: "tablespace " + ts.name}
+		acl(d, BootstrapSuperuserOID, held(d))
+	}
 	for _, d := range c.foreignShDepsLocked() {
 		add(SharedDependency{DB: d.db, Class: d.class, Obj: d.obj, Role: d.role, Type: d.depType[0], Desc: d.desc})
 	}

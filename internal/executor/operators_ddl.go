@@ -836,6 +836,9 @@ func resolveTablespaceClause(ctx *Context, pos int, name string) (uint32, error)
 	if !found {
 		return 0, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("tablespace %q does not exist", name)}
 	}
+	if err := checkTablespaceCreate(ctx, oid, name); err != nil {
+		return 0, err
+	}
 	if oid == catalog.GlobalTablespaceOID {
 		return 0, &ExecError{Code: "22023", Pos: pos, Message: "only shared relations can be placed in pg_global tablespace"}
 	}

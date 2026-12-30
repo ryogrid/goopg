@@ -481,6 +481,9 @@ func (l *catalogLoader) loadRelations() error {
 	if err := reloadDatabaseACLsFromHeap(mgr, cat, clog); err != nil {
 		return fmt.Errorf("goopg: pg_database datacl reload: %w", err)
 	}
+	if err := reloadTablespaceACLsFromHeap(mgr, cat, clog); err != nil {
+		return fmt.Errorf("goopg: pg_tablespace spcacl reload: %w", err)
+	}
 	if err := reloadObjectACLsFromHeap(mgr, cat, clog); err != nil {
 		return fmt.Errorf("goopg: object ACL reload: %w", err)
 	}

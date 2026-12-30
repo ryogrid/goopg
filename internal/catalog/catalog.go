@@ -16477,19 +16477,21 @@ func (c *InMemory) PGCollationRowsForDBOid(dbOid uint32) [][]string {
 // BKI_DEFAULT(_null_) and AlterTableSpaceOptions writes repl_null when the
 // merged array comes back empty (tablespace.c:1063-1066).
 func (c *InMemory) tablespaceVirtualRows() [][]string {
-	rows := [][]string{
-		{"1663", "pg_default", "10", "", ""},
-		{"1664", "pg_global", "10", "", ""},
-	}
 	c.mu.RLock()
+	defer c.mu.RUnlock()
+	// spcacl: GRANT and REVOKE ON TABLESPACE (M0150-0012b).
+	acl := func(oid uint32) string { return c.objectACLTextLocked(ACLKey{OID: oid}) }
+	rows := [][]string{
+		{"1663", "pg_default", "10", acl(DefaultTablespaceOID), ""},
+		{"1664", "pg_global", "10", acl(GlobalTablespaceOID), ""},
+	}
 	extra := make([]*tablespaceRow, 0, len(c.tablespaces))
 	for _, ts := range c.tablespaces {
 		extra = append(extra, ts)
 	}
-	c.mu.RUnlock()
 	sort.Slice(extra, func(i, j int) bool { return extra[i].oid < extra[j].oid })
 	for _, ts := range extra {
-		rows = append(rows, []string{strconv.FormatUint(uint64(ts.oid), 10), ts.name, "10", "", pgTextArrayLiteral(ts.options)})
+		rows = append(rows, []string{strconv.FormatUint(uint64(ts.oid), 10), ts.name, "10", acl(ts.oid), pgTextArrayLiteral(ts.options)})
 	}
 	return rows
 }
@@ -17402,6 +17404,24 @@ func (c *InMemory) LookupTablespaceOID(name string) (uint32, bool) {
 		return 0, false
 	}
 	return ts.oid, true
+}
+
+// TablespaceNameByOID names a tablespace, built-in or of CREATE TABLESPACE.
+func (c *InMemory) TablespaceNameByOID(oid uint32) (string, bool) {
+	switch oid {
+	case DefaultTablespaceOID:
+		return "pg_default", true
+	case GlobalTablespaceOID:
+		return "pg_global", true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return ts.name, true
+		}
+	}
+	return "", false
 }
 
 // allSchemasLocked returns the (name, oid) pairs of the schemas dbOid's

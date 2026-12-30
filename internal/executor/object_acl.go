@@ -107,8 +107,8 @@ func (o *ddlOp) execObjectACLChange(oc *parser.ObjectACLChange, columns []parser
 }
 
 func (t aclTarget) key(ctx *Context) catalog.ACLKey {
-	if t.obj.Kind == ACLDatabase {
-		return catalog.ACLKey{OID: t.obj.OID}
+	if t.obj.Kind == ACLDatabase || t.obj.Kind == ACLTablespace {
+		return catalog.ACLKey{OID: t.obj.OID} // a shared catalog's row
 	}
 	if t.table != nil {
 		return catalog.ObjectACLKey(t.table.DBOid, t.obj.OID)
@@ -155,6 +155,8 @@ func (t aclTarget) className() string {
 		return "database"
 	case ACLLanguage:
 		return "language"
+	case ACLTablespace:
+		return "tablespace"
 	}
 	if t.isSequence() {
 		return "sequence"
@@ -174,6 +176,8 @@ func aclStatementPrivs(oc *parser.ObjectACLChange) (privs uint64, all bool, err 
 		letters = "UC"
 	case "database":
 		letters = "CTc"
+	case "tablespace":
+		letters = "C"
 	case "foreign server", "foreign-data wrapper", "type", "domain", "language":
 		letters = "U"
 	}
@@ -398,6 +402,12 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 				return nil, &ExecError{Code: "3D000", Message: fmt.Sprintf("database \"%s\" does not exist", n.Name)}
 			}
 			out = append(out, t)
+		case "tablespace":
+			t, err := tablespaceACLTarget(ctx, n.Name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, t)
 		case "language":
 			t, err := languageACLTarget(ctx, im, n.Name)
 			if err != nil {
@@ -475,6 +485,38 @@ func languageACLTarget(ctx *Context, im *catalog.InMemory, name string) (aclTarg
 		owner = aclOwnerOrBootstrap(l.Owner)
 	}
 	return aclTarget{obj: ACLObject{Kind: ACLLanguage, OID: oid}, name: name, owner: owner, allowed: "U", worldPrivs: "U"}, nil
+}
+
+// tablespaceACLTarget is a tablespace for GRANT and REVOKE
+// (ExecGrant_Tablespace). acldefault gives PUBLIC nothing and the owner
+// CREATE. M0150-0012b.
+func tablespaceACLTarget(ctx *Context, name string) (aclTarget, error) {
+	oid, ok := ctx.Catalog.LookupTablespaceOID(name)
+	if !ok {
+		return aclTarget{}, undefinedObject("tablespace \"%s\" does not exist", name)
+	}
+	owner := uint32(catalog.BootstrapSuperuserOID)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		owner = im.TablespaceOwner(name)
+	}
+	return aclTarget{obj: ACLObject{Kind: ACLTablespace, OID: oid}, name: name, owner: owner, allowed: "C"}, nil
+}
+
+// checkTablespaceCreate is DefineRelation's and DefineIndex's check of
+// CREATE on a tablespace other than the database's own. M0150-0012b.
+func checkTablespaceCreate(ctx *Context, oid uint32, name string) error {
+	if ctx == nil || ctx.NonSuperuserRole == "" || oid == catalog.DefaultTablespaceOID {
+		return nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	obj := storedACLObject(im, catalog.ACLKey{OID: oid}, aclObject{owner: im.TablespaceOwner(name), defaultOwner: "C"})
+	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'C', false}}) {
+		return &ExecError{Code: "42501", Message: "permission denied for tablespace " + name}
+	}
+	return nil
 }
 
 // checkLanguageUsage is CreateFunction's and ExecuteDoStmt's check of USAGE
