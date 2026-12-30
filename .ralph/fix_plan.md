@@ -20644,6 +20644,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Movement: none — GUC parity — no plan instrument
   Parent: none
   - `autovacuum\_naptime = 1s` in postgresql.conf stops the server from starting: "variable does not accept unit". PG declares it GUC\_UNIT\_S, but defaults.go:1277 sets no Unit; check its neighbours too. `SHOW data\_directory` fails with "unrecognized configuration parameter".
+  - 2026\-12\-30 probe at 56c8538e1: `autovacuum\_naptime = 1s` in postgresql.conf is accepted now \(SHOW gives 1s\); `SHOW data\_directory` still fails "unrecognized configuration parameter"\. Still open \(engine code\)\.
 - [x] **M0149-0115 — a publication created outside the default database is gone after a restart** \(filed 2026\-11\-30 by M0149\-0080e; S2 — lost catalog object, reproduced\)
   Kind: impl
   Parent: none
@@ -20692,11 +20693,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Cause, from reading the code: an empty connTx.NonSuperuserRole means "superuser", and only SET ROLE and SET SESSION AUTHORIZATION fill it, never a login. Only the table read and the superuser\-only settings were tested; every check that reads the field needs an audit. The settings check is fixed \(settingsRole, SetStartup\). PG: InitializeSessionUserId sets the role and its superuser status at connection start. First step: set the field from the catalog at login, as applySetSessionAuthorization does, treat other superuser roles correctly \(only the name postgres counts today\), and handle RESET and SET SESSION AUTHORIZATION DEFAULT. Also check is\_superuser, whether SET ROLE postgres needs membership \(not tested\), and test the change on the whole regress and TAP sets, because many tests log in directly. Related: currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(M0149\-0116\).
   - **Owner triage 2026-12-12 (HEAD cb2c2ad5d):** duplicate of M0146-0162 (same cause: a direct login is treated as superuser).
   Movement: none — closed by owner triage, no code change
-- [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
+- [x] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
   Kind: impl
   Movement: none — correctness — no plan instrument
   Parent: none
   - Reproduced: after BEGIN; ALTER TABLE u REPLICA IDENTITY FULL; ROLLBACK, pg\_class shows f instead of i, and the indisreplident flag is cleared. The rows on disk are right, so a restart restores the old values. Same area as M0149-0105.
+  - 2026\-12\-30 \(closed, already fixed at 56c8538e1\): after `BEGIN; ALTER TABLE u REPLICA IDENTITY FULL; ROLLBACK` \(and the same with DEFAULT\) a table with REPLICA IDENTITY USING INDEX keeps relreplident i and indisreplident t, as PG\. Fixed by owner work\.
+  - Pin added: TestPort\_ReplicaIdentityRollback \(internal/testport/replica\_identity\_rollback\_pin\_test.go\)\.
 - [x] **M0149-0122 — CLUSTER and row-security state are lost at a restart** \(filed 2026-12-01 by M0149-0080h; possible S2 — the apply worker RLS check reads the lost flag\)
   Kind: impl
   Movement: none — durability — no plan instrument
