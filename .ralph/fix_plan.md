@@ -19677,7 +19677,7 @@ Movement: none — not reproducible; the inventory move is earlier owner work\.
     - Movement: regress arrays 749→748 \(inventory updated\); 20 cases against a HEAD binary, no other change\.
     - Test: TestPort\_ArrayElementAndCTASTypmods \(PG 18\.3 arm; 13 checks fail on HEAD\)\.
     - Still differs: CREATE TABLE AS loses timestamp\(p\) / timestamptz\(p\) precision and interval range qualifiers \(M0150\-0071\); a cast to `varchar\(5\)\[\]` is a syntax error \(M0150\-0066\); the domain\-array error has no LINE position and the COPY element error no CONTEXT line \(ledger\)\.
-- [ ] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
+- [!] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
   Kind: impl
   Parent: M0149-0001h1a
   - A cast to a domain over time or timestamp prints as a timestamp with six fractional digits
@@ -19688,6 +19688,9 @@ Movement: none — not reproducible; the inventory move is earlier owner work\.
     value too long.
   - `format_type(oid, typtypmod)` of a domain prints `dn`; PG prints `dn(262149)`.
   - Resume: exprType for casts to domains needs the catalog; operators\_fk.go's domain check runs before encoding.
+  - 2026\-12\-30 probe at 3bc4971e1: the time / timestamp domain output and the typmod\-before\-CHECK order already match PG \(fixed by owner work\)\. Still differing: `length\('a'::dc\)` 3 and `format\_type\(dn, 262149\)` `dn`\.
+  - 2026\-12\-30 \(implemented, STAGED, not committed\): optimizer.CastExpr carries DomainBase / DomainTypmod, set by ApplyCast when the target is a domain; executor declaredBpcharTypmod and a cast from a domain use the base \(length / char\_length 1, octet\_length 3, `\('a'::dc\)::text` = `a`\); formatTypeWithTypmod adds printTypmod's `\(n\)` for user types, before `\[\]` \(`dn\(262149\)`, `dc\(7\)`, `dn\(262149\)\[\]`\)\. Domain columns keep atttypmod \-1, so \\d is unchanged\. Test TestDomainCastConsumesBaseType \(mutation\-checked\)\. Backup: tmp/m0149\-0001h1a47.patch\.
+  > **ESCALATION 2026\-12\-30 \(G1, OWNER ACTION\) — tpch\-spotcheck cannot run on any current build.** The gate clones live :65433 online \(pg\_basebackup \-X fetch\). :65433 runs the pinned 2026\-10\-16 binary, which writes no XLOG\_BACKUP\_END \(pg\_waldump of the clone: CHECKPOINT\_REDO, CHECKPOINT\_ONLINE, end of WAL\)\. Since the owner's P18\-233/236/237 recovery commits, recovery needs that record, as PG 18.3 does, and fails `WAL ends before end of online backup`\. Proven with a HEAD binary without this change \(G7\); a HEAD\-to\-HEAD pg\_basebackup restores fine\. The acceptance arm clones the same cluster\. Unblock, owner\-only: stop :65433 so the gate clones offline, or move :65433 to a current binary \(first M0146\-0162c\), or an entry in .ralph/gate\-exceptions.md\. Every loop commit of non\-test internal/ code is blocked until then\.
 - [x] **M0149-0001h1a49 — WRONG RESULTS: `AT TIME ZONE '+05'` on timetz uses the opposite sign** (filed 2026-11-18 by M0149-0001h1a48; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21642,6 +21645,12 @@ completion path.
   - Proof \(fresh cluster at 401033607\): `CREATE SCHEMA dump\_test; CREATE FUNCTION dump\_test.int42\_in\(cstring\) RETURNS dump\_test.int42 AS 'int4in' LANGUAGE internal` makes the shell in public \(pg\_type typnamespace = public\); then `CREATE FUNCTION dump\_test.int42\_out\(dump\_test.int42\) …` fails 42704 `type dump\_test.int42 does not exist`, and `CREATE TYPE t3.int42` in another schema fails 42710 `type "int42" already exists`\. PG 18.3 makes the shell in the named schema \(TypeShellMake with the creation namespace\) and keys types by \(name, namespace\)\.
   - Effect: 002\_pg\_dump's int42 setup fails, so `CREATE TYPE dump\_test.composite AS \(f1 int, f2 dump\_test.int42\)` fails and the later COMMENT ON COLUMN reports 42P01 \(the real cause of M0110\-0001f and part of M0110\-0001g; a plain composite's COMMENT ON COLUMN works\)\.
   - Scope: executor/base\_type.go typeTaken \(ByBareTypeName\) and the implicit shell from CREATE FUNCTION's return type \(base\_type.go near the 'is not yet defined' notice\) — use the qualified name's namespace; give the base\-type registry the e2a per\-schema keys \(see M0150\-0116 for enum / composite / range\)\.
+- [ ] **M0150-0138 — the array type of a domain cannot be named: `'\_dn'::regtype` is 42704** \(filed 2026\-12\-30 by M0149\-0001h1a47; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a47
+  - Proof: after `CREATE DOMAIN dn AS numeric\(4,1\)`, pg\_type has `\_dn` \(typelem = dn\), and `'dn\[\]'::regtype` works, but `'\_dn'::regtype` fails `type "\_dn" does not exist`; PG's regtypein \(parseTypeString → typenameTypeId\) finds the row by its typname\.
+  - Scope: the regtype input path for user types — resolve a name through the pg\_type rows \(array types of domains, enums, composites, ranges\) and not only through the type registries\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
