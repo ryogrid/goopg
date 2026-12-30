@@ -21278,12 +21278,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - The entry's "deferred ones after the command tag" is wrong for PG: exec\_simple\_query calls finish\_xact\_command before EndCommand for the last statement, so their notices precede the tag, as goopg does.
   - Seen once and not reproduced \(0 of 22 repeats\): psql \-c "insert into c values \(5\); select 'second'" printed none of the trigger notices.
   - Movement: none — pin only
-- [ ] **M0150-0056 — reading old\.col in an INSERT trigger raises "column not found in trigger old record"** \(filed 2026\-12\-15 by P0\-E14; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0056 — reading old\.col in an INSERT trigger raises "column not found in trigger old record"** \(filed 2026\-12\-15 by P0\-E14; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E14
   - `coalesce\(new\.id, old\.id\)` in a trigger fired for INSERT errors in goopg; in PG 18\.3 OLD is NULL there and `old\.id` is NULL \(likewise NEW in a DELETE trigger\)\.
   - First step: the plpgsql trigger record lookup \(plpgsql\_runtime\.go\): a field of an unassigned OLD/NEW record yields NULL\.
+  - 2026\-12\-30: fixed by earlier work \(the error text no longer exists in the code\). OLD in an INSERT trigger and NEW in a DELETE trigger are NULL before and after, both are NULL in a statement trigger, and coalesce\(new.id, old.id\) works for every event. Pin TestPort\_TriggerOldNewNullWhenNotApplicable.
+  - Movement: none — pin only
 - [ ] **M0150-0057 — an error raised in a trigger function has no CONTEXT line** \(filed 2026\-12\-15 by P0\-E14; error reporting; nearby, not worked\)
   Kind: impl
   Parent: none
