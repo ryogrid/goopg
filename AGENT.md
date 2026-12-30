@@ -280,10 +280,10 @@ PASS/FAIL for the **staged** engine code (`code_tree` over `internal cmd
 go.mod go.sum`). It is FAIL when an unstaged or untracked engine file exists
 at the start or the end, or when the staged code changes during the run. So:
 stage first, run units, then commit the same index. Running it last is cheap,
-because the test cache re-executes only changed packages. Enforcement by the
-commit-msg hook is pending an owner patch
-(`tmp/test-thinning-owner-patches-20261231/`). Until then the stamp is the
-audit record.
+because the test cache re-executes only changed packages. In the
+loop, the commit-msg hook requires a units PASS for the committed code_tree
+whenever a file under `internal/` or `cmd/` outside `internal/testport/` is
+staged (e5cc4b2a3).
 
 Fast-gate defaults (mechanisms landed 2026-07-17; design:
 `ci/design/test-gate-speedups/`):
