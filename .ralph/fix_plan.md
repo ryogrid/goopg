@@ -20354,14 +20354,19 @@ Movement: none — fixed earlier by owner work; existing pin\.
   Kind: impl
   Parent: none \(found while porting 045; NOT a 045 blocker\)
   - Diagnosed 2026\-11\-25: an idle goopg primary writes no XLOG\_RUNNING\_XACTS between checkpoints. PG's bgwriter writes one every 15 s when important WAL was written since the last \(bgwriter.c, GetLastImportantRecPtr\), so a hot standby reaches a consistent snapshot without a checkpoint, and WAL ending at a switch gets a record in the next segment. A tested implementation \(Checkpointer.LogStandbySnapshot \+ a 1 s ticker goroutine in cmd/goopg/main.go, compared with the snapshot's own end because goopg has no XLOG\_MARK\_UNIMPORTANT\) was written and set aside as off\-path: it reproduced PG's oracle output \(RUNNING\_XACTS at 0/1500028, PG restore paused at 0/1500060\).
+  - 2026\-12\-30 probe at 5fc4875b0: after one INSERT an idle primary wrote no XLOG\_RUNNING\_XACTS in 20 s \(pg\_waldump from the LSN before the insert\); still open\. Needs engine code; skipped while the tpch\-spotcheck gate is blocked\.
 - [ ] **M0149-0032g — pg\_stat\_user\_tables seq\_scan / n\_tup\_ins and pg\_stat\_user\_functions calls stay 0 after a flushed session's SELECT / CTAS / function call**
   Kind: impl
   Parent: none \(found while fixing M0149\-0032e; not on 030's path\)
   - After `CREATE TABLE t2 AS SELECT 1`, `SELECT * FROM t2` and `SELECT f1()` \(SQL, track\_functions = all\), each in its own session, pg\_stat\_have\_stats is t but pg\_stat\_user\_tables shows seq\_scan 0, n\_tup\_ins 0 and pg\_stat\_user\_functions has no row \(PG: 1, 1, 1 call\). Check recordRelScan / recordRelInsert call sites for these paths, and SQL\-function call accounting \(funcStats.record is only in plpgsql\_runtime\).
-- [ ] **M0149-0032h — DROP SCHEMA CASCADE removes its tables from the catalog only**
+  - 2026\-12\-30 probe at 5fc4875b0: seq\_scan is now 1 after the SELECT, but n\_tup\_ins stays 0 after `CREATE TABLE t2 AS SELECT 1 AS c` \(PG 1\); the function\-call part was not re\-probed \(`SET track\_functions = 'all'` needs the quotes, as in PG\)\. Needs engine code; skipped while the tpch\-spotcheck gate is blocked\.
+- [x] **M0149-0032h — DROP SCHEMA CASCADE removes its tables from the catalog only**
   Kind: impl
   Parent: none \(found while fixing M0149\-0032b; not on 030's path\)
   - execDropCompat's schema branch calls Catalog.DropTable for each table in the schema, without dropTableByRefImmediate's dropRelationStorage, pg\_class / pg\_attribute heap deletes or index removal. Check whether the relation files and catalog heap rows survive a DROP SCHEMA CASCADE \(PG: performDeletion → heap\_drop\_with\_catalog for each\) and route the cascade through the table\-drop path.
+  - 2026\-12\-30 \(closed, already fixed at 5fc4875b0\): on a fresh cluster DROP SCHEMA sx CASCADE removes sx.t and sx.t\_pkey — both relation files are gone and no pg\_class row remains\. Fixed by owner work\.
+  - Pin added: TestDropSchemaCascadeRemovesItsTables \(internal/executor/drop\_schema\_cascade\_storage\_pin\_test.go; the single\-transaction fixture checks the catalog side, the files were checked by the probe\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0040e — a goopg apply worker locates UPDATE/DELETE rows by the local replica identity**
   Kind: impl
   Parent: none
