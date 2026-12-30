@@ -21268,12 +21268,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: coerce an IN list's unknown literals to the operand's type once, at plan time or first evaluation \(inListConst\), and raise the input error there, as transformAExprIn does\.
   - 2026\-12\-30: fixed by earlier owner work. int\_col IN \('1.0'\), IN \('abc'\), NOT IN \('x'\) and int8\_col IN \('2', 'x'\) raise 22P02 at the literal, also through an index; IN \(SELECT '08'\) raises 42883 integer = text \(same messages as the PG 18.3 reference, also checked over VALUES for text, numeric and date columns\). Pin TestPort\_InListUntypedLiteralIsCoerced.
   - Movement: none — pin only
-- [ ] **M0150-0055 — AFTER ROW triggers fire at each row, not at the end of the statement** \(filed 2026\-12\-15 by P0\-E14; wrong results \(trigger order and visibility\); nearby, not worked\)
+- [x] **M0150-0055 — AFTER ROW triggers fire at each row, not at the end of the statement** \(filed 2026\-12\-15 by P0\-E14; wrong results \(trigger order and visibility\); nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E14
   - PG queues every AFTER ROW trigger event and fires the queue at the end of the statement \(AfterTriggerEndQuery, trigger\.c\), and deferred ones after the command tag at the implicit COMMIT\. goopg runs each AFTER ROW trigger as the row is written: with triggers dct/ict, `INSERT … VALUES \(1\), \(2\)` notifies dct 1, ict 1, dct 2, ict 2 where PG gives ict 1, ict 2, then dct 1, dct 2 after the tag; an AFTER trigger also sees a table its own statement has only partly written\.
   - First step: an after\-trigger event queue per statement in fireTriggersCols \(the deferred queue of P0\-E14 is its COMMIT tier\), fired from the statement end in dispatch\.go / dispatch\_extended\.go\.
+  - 2026\-12\-30: fixed by owner work 21fa73ee7 \(AFTER triggers queue to query end\) and 13303c34d \(CommandComplete waits for the commit\). AFTER ROW triggers fire after every BEFORE ROW trigger and see all rows of the statement, the AFTER STATEMENT trigger follows; immediate constraint triggers fire at statement end, deferred ones at the commit \(in a block at COMMIT, after the SELECT that follows\). Pin TestPort\_AfterRowTriggersFireAtStatementEnd.
+  - The entry's "deferred ones after the command tag" is wrong for PG: exec\_simple\_query calls finish\_xact\_command before EndCommand for the last statement, so their notices precede the tag, as goopg does.
+  - Seen once and not reproduced \(0 of 22 repeats\): psql \-c "insert into c values \(5\); select 'second'" printed none of the trigger notices.
+  - Movement: none — pin only
 - [ ] **M0150-0056 — reading old\.col in an INSERT trigger raises "column not found in trigger old record"** \(filed 2026\-12\-15 by P0\-E14; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
