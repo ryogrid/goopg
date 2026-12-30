@@ -21474,12 +21474,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: regclass output's OID→name lookup — it searches the default database's tables; pass the session database \(catalog\.NamespaceDBOid\(ctx\.CurrentDatabaseOid\)\)\.
   - 2026\-12\-31: fixed by earlier work\. In a created database regclass output names tables, partitions \(tableoid::regclass\), indexes, sequences, views and catalogs, before and after a restart\. Pin: TestPort\_RegclassCreatedDatabase \(internal/testport/regclass\_created\_db\_test\.go\)\.
 
-- [ ] **M0150-0080 — a row constructor in HAVING is rejected** \(filed 2026\-12\-16 by P0\-E16; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0080 — a row constructor in HAVING is rejected** \(filed 2026\-12\-16 by P0\-E16; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E16
   - `SELECT pad FROM mo GROUP BY pad HAVING \(pad, 1\) = \(2, 1\)` fails with `unsupported expression \*parser\.RowExpr` \(the same with `count\(\*\)` in the row, or a sub\-SELECT on the right\); PG 18\.3 returns the group\.
   - First step: resolveExprAfterAggregate \(internal/optimizer/planner\.go\) has no RowExpr arm; resolve each element through it, as resolveExpr's RowExpr arm does\.
+  - 2026\-12\-31: fixed by earlier work\. Row constructors over grouping columns and aggregates work in HAVING \(= a row, = a sub\-SELECT, row\-wise <\) and in the target list after aggregation\. Pin: TestPort\_HavingRowConstructor \(internal/testport/having\_row\_constructor\_test\.go\)\.
 
 - [ ] **M0150-0081 — hash partitioning routes every key differently from PG: the partition hash seeds the wrong state word** \(filed 2026\-12\-16 by P0\-E31; S2 — rows land in a different partition than PG, satisfies\_hash\_partition answers differ\)
   Kind: impl
