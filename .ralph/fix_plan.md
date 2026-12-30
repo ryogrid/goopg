@@ -2322,6 +2322,12 @@ heuristic stays live.)
   Parent: none
   - Filed 2026\-12\-21 from nightly 20261221\-001705 \(sha ef03a8cb8\)\. Same signature as the closed AI\-20261031\-002109\-005 and AI\-20261103\-004134\-005 rows \(a dirty buffer evicted for a relation whose file reports 0 blocks\); relation 16385 is pgbench\_accounts\. S2 escalation in \.ralph/working\_set\.md\. Evidence: ci/logs/20261221\-001705/pgbench/pgbench\.log\.
 
+- [ ] **testport/\* — 191 \[regression\] items from nightly 20261230\-115108: the nightly source tree has no postgres/local\_install** \(AI\-20261230\-115108\-001 … \-191; repro: `go test \-v \-run '^TestCatalogRestartParity$' \./internal/testport/` from the worktree\)
+  Kind: impl
+  Parent: none
+  - Filed 2026\-12\-30 as ONE entry \(one cause\)\. Run at sha 2ae17024e from the worktree wt/tj\-supervisor, created 2026\-12\-30 11:50: its postgres/ submodule is not populated, so tmp/nightly\-src\-20261230\-115108/postgres/local\_install/bin has no initdb / pg\_ctl / pg\_checksums \(612 `no such file or directory`, 27 `executable file not found` in ci/logs/20261230\-115108/testport/go\-test\.log\); tests that need the upstream tools fail or skip\. Not an engine regression\.
+  - Resume \(owner, environment\): populate postgres/ in this worktree \(or point the nightly's source checkout at the main tree's local\_install\), re\-run the nightly, and close this entry if the 191 items clear\. Re\-file any item that still fails as its own entry\.
+
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
 
@@ -3274,6 +3280,9 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   - Proof: after `CREATE TYPE dump_test.textrange AS RANGE …`, `CREATE TYPE dump_test.undefined` \(shell\) and `CREATE TYPE dump_test.int42 \(input = …, output = …\)`, which raise no error, COMMENT ON TYPE of each fails 42704\.
   - Scope: find out whether those CREATE TYPE forms create a resolvable type at all \(typtype r / p / b\) and resolve them in COMMENT ON TYPE \(objectaddress\.c\)\.
   - Re\-probed 2026\-12\-30 at 2ae17024e: COMMENT ON TYPE of the range and the shell type now succeed; still failing — after `CREATE FUNCTION dump\_test\.int42\_in\(cstring\) RETURNS dump\_test\.int42 …` \(NOTICE: creating a shell type\), `CREATE FUNCTION dump\_test\.int42\_out\(dump\_test\.int42\)` fails 42704 type dump\_test\.int42 does not exist, so the base type is never created\.
+  - 2026\-12\-30 \(implemented, NOT committed — gate\-blocked\): shellResultType \(executor/base\_type\.go\) builds the shell's name from ColumnType\.Schema too, so `RETURNS dump\_test\.int42` makes dump\_test\.int42 \(compute\_return\_type → QualifiedNameGetCreationNamespace → TypeShellMake\); the three notices print the name as written \(TypeNameToString: `type "dump\_test\.int42" is not yet defined`, `return/argument type dump\_test\.int42 is only a shell`\); a schema\-qualified built\-in name such as `public\.int4` no longer short\-circuits the shell \(PG makes one\)\. Probe on a scratch server: the int42\_in / int42\_out / CREATE TYPE / COMMENT ON TYPE / composite f2 sequence without an explicit shell works and pg\_dump writes it as 002 expects; PG's order \(notice, then 3F000 for a missing schema\) holds\. Test TestShellResultTypeGoesToItsSchema \(fails on the old code\)\. Patch: tmp/m0110\-0001g\-shell\-schema\.patch \(also in the working tree, unstaged\)\.
+  - Note: 002\_pg\_dump itself creates the shell explicitly first \(create\_order 39\), and that sequence already passed before this change; so do M0110\-0001f's composite and COMMENT ON COLUMN with it\.
+  - Blocker: .githooks/commit\-msg needs tpch\-spotcheck, tpcds\-sf025 and tpch\-acceptance\-arm PASS stamps for an internal/executor commit; in this worktree bench/tpch/runtime\_goopg and the TPC\-DS corpora do not exist, so spotcheck stamps SKIP \(no cluster\) and the commit is refused\. Owner decision needed \(see working\_set escalation\)\.
 - [ ] **M0110-0001h — a trigger on a partitioned table is not cloned to partitions created later** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
