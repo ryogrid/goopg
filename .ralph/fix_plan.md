@@ -21428,12 +21428,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   > \#\# ESCALATION 2026\-12\-16 \(S2\) — M0150\-0073: multidimensional slices and array metadata return wrong values
   > A 2\-D slice returns the wrong sub\-array and array\_dims/array\_ndims misreport the shape\. Found while fixing h1a78e; HEAD has the same output\.
   - 2026\-12\-30 \(observed during M0150\-0072, not worked: S2 awaits owner placement\): at fce6b026b the filed examples already return PG's answers — `\[1:2\]\[1:1\]` gives `\{\{1\},\{3\}\}`, array\_dims `\[1:2\]\[1:2\]`, array\_ndims 2, array\_length\(…, 2\) 2 \(on a stored column too\)\. Likely closable with a pin once placed\.
-- [ ] **M0150-0074 — make\_interval does not exist** \(filed 2026\-12\-16 by M0149\-0001h1a79a; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0074 — make\_interval does not exist** \(filed 2026\-12\-16 by M0149\-0001h1a79a; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a79a
   - `select make\_interval\(1, 2\)`, `make\_interval\(days => 3\)` and `make\_interval\(\)` raise `function make\_interval does not exist` on goopg; PG 18\.3 builds the interval \(make\_interval\(years, months, weeks, days, hours, mins, secs\), all defaulted, timestamp\.c make\_interval\) and raises 22008 on overflow \(interval\.sql's overflow block calls it four times\)\.
   - First step: register the builtin with its seven defaulted parameters and implement it with the itmAccum overflow checks \(internal/parser/interval\_accum\.go\) plus make\_interval's own int64/float8 secs handling\.
+  - 2026\-12\-30: fixed by earlier work\. Positional, named and defaulted calls work, and all 38 make\_interval / IntervalStyle statements of interval\.sql give PG's expected output, including the 22008 overflow block and `value out of range: overflow` for secs := 1e308\. interval regress unchanged at 16/2159 \(the rest is interval\-input overflow parsing and an index\-only\-scan plan, not make\_interval\)\. Pin: TestPort\_MakeInterval \(internal/testport/make\_interval\_test\.go\)\.
 - [ ] **M0150-0075 — pg\_views and information\_schema\.views do not exist** \(filed 2026\-12\-16 by M0149\-0001h1a81b; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
