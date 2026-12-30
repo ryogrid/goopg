@@ -358,7 +358,8 @@ func elemType(t catalog.Type) catalog.Type {
 	case t.Name == "oidvector":
 		return catalog.Type{Name: "oid"}
 	}
-	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args}
+	// The fields of an array of anonymous records stay with its elements.
+	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args, Record: t.Record}
 }
 
 // recordOf is the text of an anonymous record whose fields have the given types.

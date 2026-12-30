@@ -400,7 +400,7 @@ type compositeField struct {
 // compositeTypeFields lists typ's fields when it is a composite type: a
 // CREATE TYPE ... AS (...) type, or a table's row type.
 func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeField, bool) {
-	if r := typ.Record; r != nil && !typ.IsArray {
+	if r := typ.Record; r != nil && !typ.IsArray && !strings.HasSuffix(typ.Name, "[]") {
 		return fieldsOfRecord(r), true
 	}
 	cols, ok := catalog.CompositeColumns(cat, typ)

@@ -21302,12 +21302,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: find where the planner admits a backward index scan as a partial path \(drivingScan / plainIndexScanIsPartialCapable\) and either refuse it or implement the backward leaf\-block claim in the executor's parallel index scan\.
   - 2026\-12\-30: fixed by owner work f57910721 \(P17\-101, the participants share the btree position in both directions, \_bt\_parallel\_seize\) and 09196b966 \(the planner adds the backward partial path\). Gather Merge over Parallel Index Scan Backward and Parallel Index Only Scan Backward runs and returns every row once in descending order \(300000 rows, 4 workers planned\); the executor guard now names only ScalarArrayOp and skip probes. Pin TestPort\_ParallelBackwardIndexScan.
   - Movement: none — pin only
-- [ ] **M0150-0059 — row\_to\_json does not exist** \(filed 2026\-12\-15 by P0\-E28; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0059 — row\_to\_json does not exist** \(filed 2026\-12\-15 by P0\-E28; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E28
   - `select row\_to\_json\(wb\) from wb` fails with `function row\_to\_json does not exist`; PG 18\.3 returns `\{"a":1,"b":"z"\}` \(and NULL for a NULL row\)\.
   - First step: implement row\_to\_json\(record \[, bool\]\) beside to\_json over the RowExpr / composite value, with PG's field names and JSON value rendering \(json\.c composite\_to\_json\)\.
+  - Done 2026\-12\-30: row\_to\_json itself was already there \(earlier work\). Two gaps fixed: an array of anonymous rows keeps their fields \(array\_construct's type carries the element Record, elemType keeps it\), so to\_json / to\_jsonb / array\_to\_json / row\_to\_json of ARRAY\[ROW\(...\)\] give \[\{"f1":1,...\}\]; and the four functions are strict, so NULL::record gives NULL instead of "cannot make JSON of a record whose fields are not known here". Checked against the PG 18.3 reference. Pin TestPort\_RowToJSONRecords.
+  - Movement: regress json 1133→181, jsonb 2421→522 \(re\-measured; most of it from earlier work\)
 - [x] **M0150-0060 — rel\.ctid of a joined relation reads NULL above the join** \(filed 2026\-12\-15 by P0\-E28; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none

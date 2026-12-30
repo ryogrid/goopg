@@ -18963,7 +18963,11 @@ func exprType(e Expr) catalog.Type {
 					// (transformArrayExpr: exprTypmod of an ArrayExpr is
 					// the elements' common typmod). M0149-0001h1a41.
 					et = typeWithCommonTypmod(et, x.Args)
-					return catalog.Type{Name: et.Name + "[]", Args: et.Args}
+					// An array of anonymous rows keeps their fields, as PG's
+					// record[] value keeps the blessed rowtype of its
+					// elements (ARRAY[ROW(1, 'b')] reads {"f1":1,"f2":"b"} in
+					// to_json). M0150-0059.
+					return catalog.Type{Name: et.Name + "[]", Args: et.Args, Record: et.Record}
 				}
 			}
 			return catalog.Type{Name: "text[]"}
