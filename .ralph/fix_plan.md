@@ -19853,7 +19853,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `select '1 day' * 2` raises `operator * requires integer operands`; PG reads the literal as an integer and raises
     `invalid input syntax for type integer`.
   - Resume: the json function table in internal/executor; VALUES pull\-up in the planner; the SQLValueFunction deparse.
-- [ ] **M0149-0001h1a89 — IntervalStyle is ignored** (filed 2026-11-20 by M0149-0001h1a76)
+- [x] **M0149-0001h1a89 — IntervalStyle is ignored** (filed 2026-11-20 by M0149-0001h1a76)
   Kind: impl
   Parent: M0149-0001h1a
   - `set intervalstyle = postgres_verbose; select '05:30:00'::interval` prints `05:30:00`; PG prints `@ 5 hours 30 mins`.
@@ -19863,6 +19863,9 @@ Movement: none — fixed earlier by owner work; pin only\.
     emit interval values.
   - Resume: EncodeInterval's four styles in internal/utils/adt/datetime/interval\_format.go, read from the session in the
     wire output and the text casts.
+  - 2026\-12\-30 \(closed, already fixed at 6798e3b99\): postgres\_verbose, sql\_standard, iso\_8601 and postgres match PG 18.3 on a fresh cluster, and the regress interval diff has no IntervalStyle hunk left \(interval 259→16 mismatch lines on this build, from owner work; the 16 left are filed as M0150\-0139\)\.
+  - Pin added: TestEncodeIntervalStyles \(internal/utils/adt/datetime/interval\_style\_test.go\), with interval.out's sql\_standard values\.
+Movement: none — fixed earlier by owner work; pin only \(inventory interval 259→16 re\-measured\)\.
 - [ ] **M0149-0001i — regnamespace has no name-resolution seam: `'public'::regnamespace::oid` errors, `99::regnamespace` prints 99** \(filed 2026-11-16 by M0149-0001g slice 24; correctness, below the item-10 rank\)
   Kind: impl
   Parent: none
@@ -21658,6 +21661,15 @@ completion path.
   Origin: M0149\-0001h1a47
   - Proof: after `CREATE DOMAIN dn AS numeric\(4,1\)`, pg\_type has `\_dn` \(typelem = dn\), and `'dn\[\]'::regtype` works, but `'\_dn'::regtype` fails `type "\_dn" does not exist`; PG's regtypein \(parseTypeString → typenameTypeId\) finds the row by its typname\.
   - Scope: the regtype input path for user types — resolve a name through the pg\_type rows \(array types of domains, enums, composites, ranges\) and not only through the type registries\.
+- [ ] **M0150-0139 — regress interval: the last 16 mismatch lines** \(filed 2026\-12\-30 by M0149\-0001h1a89; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a89
+  - `interval\_hash\(interval\)` does not exist \(PG: interval\_hash, and `interval\_hash\('30 days'\) = interval\_hash\('1 month'\)`\)\.
+  - `'4 millenniums 5 centuries 4 decades …'::interval` is 22007; PG accepts the plural unit spellings \(datetktbl: millenniums, centuries, decades\)\.
+  - `interval '0.1 2562047788:0:54.775808 ago'` returns a value; PG raises 22015 field value out of range; `'2562047788.1:0:54.775807'` reports 22007 invalid input syntax where PG reports 22015\.
+  - `ORDER BY f1` over a btree\-indexed interval column with enable\_seqscan off is a disabled Seq Scan \+ Sort; PG uses an Index Only Scan\.
+  - `EXTRACT\(TIMEZONE FROM INTERVAL '2 days'\)` adds a LINE/caret that PG's message does not have\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
