@@ -7,11 +7,11 @@
 # batch must NOT hold that dir/port for its multi-hour stage. Instead the
 # stage takes a SNAPSHOT COPY of the data dir (~2.2 GB, tens of seconds) and
 # runs its own server on the copy at port ${NIGHTLY_TPCH_PORT:-65434}. The
-# only touchpoint with the loop is the copy window, which requires the
-# canonical dir to be server-free (a spotcheck run is ~3-4 min; we wait up to
-# NIGHTLY_PORT_WAIT and verify no server appeared mid-copy).
+# copy is an ONLINE clone (pg_basebackup -X fetch against the live :65433,
+# scripts/lib/tpch-private-clone.sh); only a source with no server falls back
+# to `cp -a` after waiting up to NIGHTLY_PORT_WAIT for a quiet window.
 #
-#   step 0  data precondition + snapshot copy (skip-with-note, exit 0)
+#   step 0  data precondition + online snapshot clone (skip-with-note, exit 0)
 #   step 1  fresh capped server on the copy + spotcheck tripwire (runner
 #           Q12/Q13 vs spotcheck_expected.env); mismatch => fail(spotcheck)
 #   step 2  EXPLAIN capture (+ pinned plan-diff, informational)
@@ -39,13 +39,13 @@ GOOPG_BIN="${NIGHTLY_TPCH_BIN:-${REPO_ROOT}/tmp/goopg-nightly-tpch-bin}"
 SRC_DATA="${PGDATA}"            # canonical dir — loop-owned; NEVER stop/start a server on it
 SRC_PORT="${PG_PORT}"           # 65433 — loop's spotcheck lane
 RUN_PORT="${NIGHTLY_TPCH_PORT:-65434}"   # batch-reserved
-RUN_DATA="${REPO_ROOT}/tmp/goopg-nightly-tpch-data"
+RUN_DATA="${NIGHTLY_TPCH_DATA:-${REPO_ROOT}/tmp/goopg-nightly-tpch-data}"
 
 BUDGET="${NIGHTLY_TPCH_BUDGET:-7200}"
 RESERVE=120
 PER_Q_CAP=1200
 CG_UNIT="goopg-nightly-tpch"
-RUNNER_BIN="${REPO_ROOT}/tmp/tpch-nightly-runner"
+RUNNER_BIN="${NIGHTLY_TPCH_RUNNER_BIN:-${REPO_ROOT}/tmp/tpch-nightly-runner}"
 SERVER_LOG="${TPCH_DIR}/server.log"
 # Canonical power-test order (matches tpch_power_test_20260526.md).
 SWEEP_ORDER=(14 2 9 20 6 17 18 8 21 13 3 22 16 4 11 15 1 10 19 5 7 12)
@@ -74,30 +74,37 @@ if port_busy 127.0.0.1 "${RUN_PORT}"; then
     skip_stage port-busy "batch-reserved port ${RUN_PORT} unexpectedly held — never killing the holder"
 fi
 
-# --- step 0b: snapshot copy of the canonical data dir --------------------------
-# The copy is only consistent while NO server runs on the source. A loop
-# spotcheck may start one at any moment, so: wait for 65433 free, copy, then
-# verify it stayed free — retry a few times on interference.
-copy_ok=0
-for attempt in 1 2 3; do
-    progress "S2" "tpch: waiting for canonical ${SRC_PORT} to be server-free for the snapshot copy (attempt ${attempt}/3)"
-    if ! wait_port_free "${PG_HOST}" "${SRC_PORT}"; then
-        skip_stage port-busy "canonical port ${SRC_PORT} busy for ${NIGHTLY_PORT_WAIT:-900}s — no consistent copy window"
-    fi
-    progress "S2" "tpch: copying ${SRC_DATA} -> ${RUN_DATA} (${data_mb} MB)"
-    rm -rf "${RUN_DATA}"
-    if ! cp -a "${SRC_DATA}" "${RUN_DATA}"; then
-        rm -rf "${RUN_DATA}"
-        skip_stage copy-failed "cp -a failed (disk space?)"
-    fi
-    if ! port_busy 127.0.0.1 "${SRC_PORT}"; then
-        copy_ok=1
-        break
-    fi
-    progress "S2" "tpch: a server appeared on ${SRC_PORT} mid-copy — copy may be inconsistent; retrying"
-done
-[[ ${copy_ok} -eq 1 ]] || skip_stage port-busy "could not get an interference-free copy in 3 attempts"
-rm -f "${RUN_DATA}/postmaster.pid"   # stale pidfile from the copy would block start
+# --- step 0b: snapshot clone of the canonical data dir --------------------------
+# Online clone (scripts/lib/tpch-private-clone.sh, the same path the loop's
+# tpch-spotcheck uses): when :65433 is live -- its normal state since the
+# reference cluster became persistent under ref-clusters-ensure.sh -- this is
+# `pg_basebackup -X fetch` against it (one immediate checkpoint + a ~2 GB
+# read; the shared server is never stopped, started or written). When the
+# port answers nothing it falls back to the old quiesce-then-`cp -a`.
+#
+# The previous wait-for-:65433-to-be-free loop could never succeed against
+# a persistent cluster: every nightly from 2026-10 to 2026-12-31 recorded
+# skip(port-busy) after burning NIGHTLY_PORT_WAIT (900 s), so the 22-query
+# TPC-H sweep had not run for over two months (test-thinning 2026-12-31,
+# tmp/test-thinning-result-20261231.md).
+# shellcheck source=/dev/null
+source "${REPO_ROOT}/scripts/lib/tpch-private-clone.sh"
+progress "S2" "tpch: cloning ${SRC_DATA} (${data_mb} MB; online if :${SRC_PORT} is live) -> ${RUN_DATA}"
+clone_t0=${SECONDS}
+clone_rc=0
+tpch_private_clone_snapshot "${SRC_DATA}" "${RUN_DATA}" "${PG_HOST}" "${SRC_PORT}" "${NIGHTLY_PORT_WAIT:-900}" \
+    > "${TPCH_DIR}/clone.log" 2>&1 || clone_rc=$?
+case "${clone_rc}" in
+    0) progress "S2" "tpch: clone ready in $(( SECONDS - clone_t0 ))s (see tpch/clone.log)" ;;
+    3) [[ -e "${SRC_DATA}.HOLD" ]] && skip_stage hold "source cluster went under HOLD before the clone"
+       skip_stage no-data "no initialised cluster at ${SRC_DATA} (clone rc=3)" ;;
+    4) skip_stage copy-failed "cp -a failed (disk space?) -- see tpch/clone.log" ;;
+    5) skip_stage port-busy "online clone unavailable and no quiet copy window in 3 attempts -- see tpch/clone.log" ;;
+    *) progress "S2" "tpch FAIL: clone failed rc=${clone_rc} -- see tpch/clone.log"
+       stage_status tpch "fail(clone)"
+       exit 1 ;;
+esac
+rm -f "${RUN_DATA}/postmaster.pid"   # belt and braces: a stale pidfile would block start
 
 # --- build server + runner ------------------------------------------------------
 progress "S2" "tpch: building goopg + tpch-runner"
@@ -157,9 +164,7 @@ if [[ ${ready} -ne 1 ]]; then
 fi
 
 # The clone is this lane's own (RUN_PORT); the loop-facing helper refuses the
-# shared ports. Sourced here only for this function.
-# shellcheck source=/dev/null
-source "${REPO_ROOT}/scripts/lib/tpch-private-clone.sh"
+# shared ports (library sourced at step 0b).
 if ! tpch_clone_restore_owner "${PG_HOST}" "${RUN_PORT}" "${TPCH_DB}" "${TPCH_USER}"; then
     progress "S2" "tpch FAIL: could not restore the TPC-H table owner on the clone"
     stage_status tpch "fail(startup)"
