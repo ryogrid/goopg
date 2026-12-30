@@ -19710,12 +19710,15 @@ Movement: none — not reproducible; the inventory move is earlier owner work\.
     a different partition from PG's, which breaks physical compatibility.
   - Changing it moves rows between partitions, so a cluster with such tables needs a rewrite or a compatibility rule.
   - Resume: internal/executor/hash\_partition.go, then satisfies\_hash\_partition and partition pruning.
-- [ ] **M0149-0001h1a52 — btree indexes on timestamp and date arrays fail to build** (filed 2026-11-18 by M0149-0001h1a48c)
+- [x] **M0149-0001h1a52 — btree indexes on timestamp and date arrays fail to build** (filed 2026-11-18 by M0149-0001h1a48c)
   Kind: impl
   Parent: M0149-0001h1a
   - `create table a(x timestamp[]); insert ...; create index on a(x)` raises `column "x" is not a timestamp at runtime`;
     `date[]` raises the matching error. PG builds both with array\_ops.
   - Resume: the scalar arms of the key encoder in operators\_ddl.go are reached for array columns; compare btree\_array\_key.go.
+  - 2026\-12\-30 \(closed, already fixed at 6e06d4571\): both indexes build; with enable\_seqscan off `x = ARRAY\[…\]` is an Index Scan and `d < '\{2000\-01\-05\}'` an Index Only Scan, both with the right counts, and REINDEX works\. Likely fixed by the owner's 003d0dba3 \(P16\-77, conditions on array columns use indexes\)\.
+  - Pin added: TestBtreeIndexOnTimestampAndDateArrays \(internal/executor/btree\_datetime\_array\_index\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [x] **M0149-0001h1a75 — WRONG RESULTS: time zone arguments on timestamps are mishandled** (filed 2026-11-19 by M0149-0001h1a61; S2)
   Kind: impl
   Parent: M0149-0001h1a
