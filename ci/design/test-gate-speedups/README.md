@@ -63,6 +63,30 @@ tmpfs; the `^TestInit` initdb subset 17.9 s on disk → 1.6 s on tmpfs).
 
 ## Implementation status
 
+2026-12-31 (owner-delegated test-thinning session; full record in
+`tmp/test-thinning-result-20261231.md`). Decisions that touch this bundle:
+
+- **05 §3 smoke policy — partly revisited.** The `-T 30` windows are
+  unchanged, and the rejection of a file-name "doc-only" classifier stands.
+  What landed instead is **content-addressed reuse**
+  (`scripts/lib/smoke-reuse.sh`). A commit that stages no engine source reuses
+  a PASS younger than 24 h for the byte-identical goopg binary
+  (`-buildvcs=false`), client tools, smoke script and environment. Every
+  engine commit still runs the smoke. This is 05 §1 rule 2 ("a cached PASS is
+  a real PASS") applied to the smoke. It is not the classifier §3 rejected.
+  Given up: repeat samples of an unchanged binary for timing-dependent
+  failures. Still covered: a real smoke on every engine commit, at least once
+  per 24 h per binary, and the nightly pgbench stage.
+- **05 §2 affected-package selection (stage 6) — still NOT adopted.** Its
+  precondition, a sustained-green nightly, is still unmet. Measured marginal
+  gain is also small: a warm `units` run is dominated by internal/initdb and
+  cmd/goopg, which depend on nearly everything and re-run for any engine
+  change.
+- **Non-goal "no change to what the nightly runs" — kept.** The nightly
+  testport shards now run as two concurrent streams (same tests, budgets and
+  caps). The TPC-H stage, which had skipped every night since 2026-10 on a
+  wait it could never win, clones the live reference online again.
+
 2026-07-17 (follow-up session, same day): the mechanisms of stages 1, 3, and
 5 are LANDED, effective for both the Ralph loop and interactive sessions —
 02A (`--no-sync` in the smoke-gate init; `SyncInit`/`SyncRuntime` in
