@@ -3294,12 +3294,14 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
   - Done 2026\-12\-30 \(stale — no code\): 002's exact create\_order 92/93 statements \(row trigger on the partitioned dump\_test\.measurement, then three partitions in dump\_test\_second\_schema with DISABLE / ENABLE REPLICA / ENABLE ALWAYS TRIGGER test\_trigger\) run under ON\_ERROR\_STOP; pg\_trigger holds the cloned rows \(tgparentid set, tgenabled D / R / A\) and pg\_dump writes the three `ALTER TABLE dump\_test\_second\_schema\.measurement\_y2006m… … TRIGGER test\_trigger;` lines 002's regexps want\. Probed on bin/goopg = 92c53b31e plus the uncommitted M0110\-0001g shell\-type patch, which does not touch triggers\.
   Movement: none — stale, already fixed before this loop
-- [ ] **M0110-0001i — RANGE partition routing fails for date and timestamp keys** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001i — RANGE partition routing fails for date and timestamp keys** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE TABLE d \(k date\) PARTITION BY RANGE \(k\); CREATE TABLE d1 PARTITION OF d FOR VALUES FROM \('2006\-02\-01'\) TO \('2006\-03\-01'\); INSERT INTO d VALUES \('2006\-02\-12'\)` fails "no partition of relation … found for row"; the same with timestamp; int and text keys route \(probe 2026\-12\-21\)\. The \.pl's `INSERT INTO dump_test.measurement` fails this way\.
   - Scope: partbounds\.c / execPartition\.c get\_partition\_for\_tuple: bounds coerced to the key type and compared with its btree support function\.
   - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
+  - Done 2026\-12\-30 \(stale — no code\): 002's create\_order 91/93 statements \(measurement\_y2006m2 PARTITION OF dump\_test\.measurement with its column DEFAULT/CHECK, FOR VALUES FROM \('2006\-02\-01'\) TO \('2006\-03\-01'\); `INSERT … VALUES \(1, '2006\-02\-12', 35, 1\)`\) run under ON\_ERROR\_STOP; the row lands in measurement\_y2006m2 and pg\_dump \-a writes it\. timestamp and timestamptz keys route the same way; the exclusive upper bound \('2006\-03\-01'\) is refused with PG's `no partition of relation … found for row` and its DETAIL\. Probed on bin/goopg = 41b638252 plus the uncommitted M0110\-0001g patch \(unrelated\)\.
+  Movement: none — stale, already fixed before this loop
 - [ ] **M0110-0001j — btree indexes on range types; UNIQUE / PRIMARY KEY \(… WITHOUT OVERLAPS\)** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
