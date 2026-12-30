@@ -19650,12 +19650,18 @@ Movement: none — grammar landed by c03b9315a; this close\-out adds a value tes
     - Movement: none on regress \(16 interval/timestamp cases against a HEAD binary, all unchanged\)\.
     - Test: TestPort\_TimestampPlusIntervalCast \(PG 18\.3 arm; fails on HEAD\)\.
     - Still differs: casts to other types stay `unknown` in the analyzer, so `'1 day'::interval \+ 'abc'::text` and `ts \+ 1` keep goopg's own error text \(ledger\); EXPLAIN prints an interval literal as `''::interval` \(M0150\-0070\)\.
-- [ ] **M0149-0001h1a44 — regress polymorphism and plpgsql vary between runs on one build: `column "x" does not exist`** (filed 2026-11-18 by M0149-0001h1a38)
+- [x] **M0149-0001h1a44 — regress polymorphism and plpgsql vary between runs on one build: `column "x" does not exist`** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
   - `select x, pg_typeof(x), y, pg_typeof(y) from polyf(11, array[1, 2], 42, 34.5)`, where polyf has polymorphic
     OUT parameters, sometimes fails. Four isolated runs of polymorphism on HEAD gave 683, 683, 683 and 677.
   - Resume: reproduce in a loop and look for map iteration in the resolution of a function's OUT columns.
+  - 2026\-12\-30 \(closed, no longer reproduces at 401033607\):
+    - The polyf query in 60 fresh sessions and polymorphism.sql's first 118 lines in 15 fresh databases: always `\{11,1,2\} \| integer\[\] \| \{42,34.5\} \| numeric\[\]`, as PG 18.3\.
+    - Four runner passes of polymorphism and plpgsql: byte\-identical diffs, none containing `column "x" does not exist`; mismatch polymorphism 66, plpgsql 361 every time\.
+    - The variance was not traced to a commit; the owner's emb\-pfdw merges \(P14\-\*, P15\-\*, P17\-251 polymorphic argument types\) rewrote the resolution of polymorphic functions since 2026\-11\-18\. Reopen with a new task if a flapping diff reappears\.
+    - Inventory re\-measured with \-\-update\-inventory: polymorphism 683→66, plpgsql 1214→361 \(owner work, not this task\)\.
+Movement: none — not reproducible; the inventory move is earlier owner work\.
 - [x] **M0149-0001h1a46 — WRONG RESULTS: array elements and CREATE TABLE AS columns ignore their typmod** (filed 2026-11-18 by M0149-0001h1a39; S2)
   Kind: impl
   Parent: M0149-0001h1a
