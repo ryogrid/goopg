@@ -21243,12 +21243,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the function resolution for builtins with several datetime overloads; an untyped second argument must stay ambiguous between timestamp, timestamptz and interval.
   - 2026\-12\-30: fixed by owner work a405469c6 \(P18\-67, untyped literals as arguments of built\-in functions\). date\_trunc, date\_part and EXTRACT with an untyped datetime argument raise 42725 is not unique with PG's hint \(checked against the PG 18.3 reference\); date\_trunc\(text, unknown, text\) resolves. Pin TestPort\_UntypedDatetimeArgumentsAreAmbiguous.
   - Movement: none — pin only
-- [ ] **M0150-0052 — numeric functions and window RANGE frames mishandle NaN and ±Infinity** \(filed 2026\-12\-15 by P0\-E9; wrong results, reproduced in regress; nearby, not worked\)
+- [x] **M0150-0052 — numeric functions and window RANGE frames mishandle NaN and ±Infinity** \(filed 2026\-12\-15 by P0\-E9; wrong results, reproduced in regress; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E9
   - Since P0\-E9 the rows holding specials reach these paths: `gcd\('Infinity', 42\)` returns 42 \(PG: NaN\), and window frames `RANGE BETWEEN 'inf' PRECEDING AND 'inf' FOLLOWING` over a numeric/float column give other first\_value/last\_value rows than PG \(regress numeric and window diffs\)\.
   - First step: list every numeric function in the numeric regress diff that receives a special \(gcd, lcm, trunc, round, width\_bucket, …\) and port numeric\.c's NUMERIC\_IS\_SPECIAL branch for each; then in\_range\_numeric\_numeric for the window offsets\.
+  - Done 2026\-12\-30: RANGE frames port the special\-value part of in\_range\_numeric\_numeric / in\_range\_float8\_float8 \(numericSpecialInRange: NaN sorts last, an infinite offset reaches every row or only the infinite ones\), and an untyped offset takes the in\_range type: numeric for numeric/float columns \('inf'\), integer for integer columns, interval for date/time and interval columns; NaN, \-inf and negative interval offsets give 22013. All checked row for row against the PG 18.3 reference. Pin TestPort\_RangeFrameSpecialValuesAndUntypedOffsets.
+  - The numeric functions with specials \(gcd, lcm, trunc, round, sqrt, exp, ln, log, power, mod, div, scale, width\_bucket, arithmetic\) already matched PG \(fixed by earlier work, checked against the reference\).
+  - Not done \(ledger\): a special cast to an integer says invalid input syntax instead of cannot convert infinity to integer / cannot convert NaN to bigint; numeric\_inc does not exist; RANGE over numeric with a float8 offset runs \(PG: 0A000 not supported for column type numeric and offset type double precision\); the untyped\-offset errors come when the first row is compared, not at parse.
+  - Movement: regress window 1021→514, numeric 857→88, float8 545→242, float4 366→294 \(re\-measured; most of it from earlier work, window 531→514 from this change\)
 - [ ] **M0150-0053 — FK checks and the apply worker skip a tuple they cannot decode** \(filed 2026\-12\-15 by P0\-E9; possible S2 — an FK check could pass on a row it never read; nearby, not worked\)
   Kind: impl
   Parent: none
