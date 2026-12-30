@@ -12080,7 +12080,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2601,
 	}
-	pgAm.rowsFor = func(c *InMemory) [][]string {
+	pgAm.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		rows := [][]string{
 			{"2", "heap", "3", "t"},
 			{"403", "btree", "330", "i"},
@@ -12095,6 +12095,10 @@ func (c *InMemory) registerSystemTables() {
 		// FirstNormalObjectId rows are dumpable — the 7 built-ins above are
 		// filtered out there, not here). DU-002 (M0119-0004).
 		for _, am := range c.ListAccessMethods() {
+			// Only this database's (M0150-0036).
+			if NamespaceDBOid(am.DBOid) != NamespaceDBOid(dbOid) {
+				continue
+			}
 			rows = append(rows, []string{
 				strconv.FormatUint(uint64(am.OID), 10),
 				am.Name,
@@ -12104,6 +12108,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return rows
 	}
+	pgAm.rowsFor = func(c *InMemory) [][]string { return pgAm.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_am"] = pgAm
 
 	// pg_depend — dependency catalog (OID 2608). It lists PG 18.3 initdb's
@@ -12484,13 +12489,17 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2616,
 	}
-	pgOpclass.rowsFor = func(c *InMemory) [][]string {
+	pgOpclass.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		classes := c.ListUserOperatorClasses()
 		// Every built-in opclass from a PG 18.3 initdb (M0149-0001h1a20);
 		// the range-subtype subset this view used to surface is part of it.
 		out := make([][]string, 0, len(seedPgOpclassRows)+len(classes))
 		out = append(out, seedPgOpclassRows...)
 		for _, oc := range classes {
+			// Only this database's (M0150-0036).
+			if NamespaceDBOid(oc.DBOid) != NamespaceDBOid(dbOid) {
+				continue
+			}
 			out = append(out, []string{
 				strconv.FormatUint(uint64(oc.OID), 10),    // oid
 				strconv.FormatUint(uint64(oc.Method), 10), // opcmethod
@@ -12505,6 +12514,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
+	pgOpclass.rowsFor = func(c *InMemory) [][]string { return pgOpclass.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_opclass"] = pgOpclass
 
 	// pg_opfamily — operator-family catalog (OID 2753). pg_dump's getOpfamilies

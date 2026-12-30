@@ -21109,13 +21109,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0146-0160
   - alter server s options \(set host 'h2'\), options \(add ...\) and version '2' leave pg\_foreign\_server unchanged. First step: the server arm next to the foreign\-data wrapper one \(operators\_ddl.go\), then writeForeignServerCatalogRow.
   - 2026\-12\-30 probe: fixed by owner work. OPTIONS SET/ADD/DROP, VERSION, OWNER TO and RENAME TO change pg\_foreign\_server and survive a restart; ADD of an existing option and SET/DROP of a missing one fail as in PG. Pin TestPort\_AlterServerUpdatesCatalogRow.
-- [ ] **M0150-0036 — small catalog differences outside postgres and in sequences** \(filed 2026\-12\-13 by M0146\-0160\)
+- [x] **M0150-0036 — small catalog differences outside postgres and in sequences** \(filed 2026\-12\-13 by M0146\-0160\)
   Kind: impl
   Parent: none
   Origin: M0146-0160
   - 2026-12-15: the publication catalogs are fixed by M0149-0115. pg\_subscription\_rel still lists every database's rows \(from reading the code\).
   - pg\_publication\_tables, pg\_am, pg\_opfamily and pg\_opclass list the objects of every database; pg\_ts\_config\_map is empty and pg\_publication\_rel.prrelid is the OID of a postgres table outside postgres; CREATE OPERATOR CLASS writes no pg\_amop rows.
   - CREATE SEQUENCE ignores CACHE; pg\_sequences shows int for AS int \(PG: integer\); a clean restart skips up to 32 values \(PG goes on with the next one\).
+  - Done 2026\-12\-30: pg\_am, pg\_opclass and pg\_subscription\_rel now list only their own database's rows; pg\_sequences shows the owner \(pg\_get\_userbyid\(relowner\)\) and CACHE. Fixed by earlier work, checked on a fresh server: pg\_opfamily, pg\_publication\_tables and pg\_publication\_rel are per database, pg\_ts\_config\_map has 570 rows \(PG 570\), CREATE OPERATOR CLASS writes pg\_amop rows, AS int shows integer, a clean restart goes on with the next value. Pin TestPort\_CatalogRowsStayInTheirDatabase.
+  - Movement: none — correctness fix
 - [ ] **M0150-0037 — COPY never checks foreign keys** \(filed 2026\-12\-14 by M0146\-0205; S2 — invalid data, reproduced\)
   Kind: impl
   Parent: none
