@@ -425,7 +425,7 @@ def analyze(run_dir, repo_root, run_id):
             ev("testport/go-test.log"),
         )
 
-    # A shard's -timeout panic (stage-testport.sh runs three shards).
+    # A shard's -timeout panic (stage-testport.sh runs four shards).
     for budget, running in go_test_timeouts(tp_log):
         who = ", ".join(running) if running else "an unnamed test"
         first = running[0] if running else "TestPort_"

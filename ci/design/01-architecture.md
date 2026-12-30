@@ -88,8 +88,18 @@ Rationale for exactly two lanes: they have **complementary resource
 profiles** — Lane L is pure-CPU `go test` with no server; Lane H spends much
 of its wall clock waiting on a capped server process (I/O + IPC). Running them
 together roughly halves the S1 wall clock without doubling peak memory.
-Anything wider (e.g. splitting testport into parallel shards) multiplies
-server processes and OOM surface for little gain. See doc 03 for the caps.
+Anything wider multiplies server processes and OOM surface. See doc 03 for the
+caps.
+
+One exception since 2026-12-31 (delegated owner decision): `stage-testport.sh`
+runs its shards as **two** parallel streams. This section used to reject that
+as "little gain". The suite has since grown to ~4 h one after another, which is
+the critical path of the whole batch, and two streams bring it to ~2.1 h. The
+memory concern was measured in the 2026-12-31 validation run: scope peaks
+2.5 GiB and 6.0 GiB, host MemAvailable never below 22 GiB, and both scopes stay
+under the aggregate cap of `goopg-workloads.slice`. That run did not overlap
+units/race; the per-stream `testport/mem-*.log` shows the real nightly's peaks.
+Set `TESTPORT_STREAMS="recovery,subscription,scripts,rest"` to go back.
 
 **Lane L (server-less), sequential within lane** — both stages run inside a
 `scripts/goopg-test-run.sh` cgroup scope of their own (doc 03 §A), so every

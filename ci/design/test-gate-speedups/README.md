@@ -83,8 +83,8 @@ tmpfs; the `^TestInit` initdb subset 17.9 s on disk → 1.6 s on tmpfs).
   cmd/goopg, which depend on nearly everything and re-run for any engine
   change.
 - **Non-goal "no change to what the nightly runs" — kept.** The nightly
-  testport shards now run as two concurrent streams (same tests, budgets and
-  caps). The TPC-H stage, which had skipped every night since 2026-10 on a
+  testport suite now runs as four shards in two concurrent streams (same tests
+  and caps; the rest shard's budget went from 120 m to 180 m). The TPC-H stage, which had skipped every night since 2026-10 on a
   wait it could never win, clones the live reference online again.
 
 2026-07-17 (follow-up session, same day): the mechanisms of stages 1, 3, and

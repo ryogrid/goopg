@@ -31,6 +31,21 @@ if ! flock -n 8; then
     exit 5
 fi
 
+# --- leftover nightly scopes ---------------------------------------------------
+# With the run lock held, no other nightly can own a goopg-nightly-* scope, so
+# anything still active is a leftover of a run that died without cleanup (a
+# leaked server keeps its scope alive). Stop them here. stage-testport.sh
+# refuses to start a stream whose scope is already active, and it never stops
+# a scope it did not start (2026-12-31: a test run's stop_scope killed the live
+# nightly's rest shard). Without this sweep, one leaked server would fail
+# testport every night with rc 97.
+for _u in $(systemctl --user list-units --type=scope --state=active --plain --no-legend 'goopg-nightly-*' 2>/dev/null | awk '{print $1}'); do
+    echo "nightly: stopping leftover scope ${_u} (previous run died without cleanup)" >&2
+    systemctl --user stop "${_u}" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "${_u}" >/dev/null 2>&1 || true
+done
+unset _u
+
 # --- run dir FIRST, so even a failing build has a home (design 01 §S0 step 0)
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="${LOGS_DIR}/${RUN_ID}"
@@ -145,7 +160,7 @@ abort_cleanup() {
         # Kill the lane subshells and any in-flight stage FIRST — otherwise a
         # lane would keep starting new stages after the scopes are stopped.
         kill_tree ${LANE_PIDS} ${CUR_STAGE_PID}
-        for u in goopg-nightly-units goopg-nightly-race goopg-nightly-testport goopg-nightly-pgbench goopg-nightly-tpch goopg-nightly-tpcds; do
+        for u in goopg-nightly-units goopg-nightly-race goopg-nightly-testport goopg-nightly-testport-recovery goopg-nightly-testport-subscription goopg-nightly-testport-scripts goopg-nightly-pgbench goopg-nightly-tpch goopg-nightly-tpcds; do
             stop_scope "${u}"
         done
         # Minimal machine record so an aborted run is still accounted for.
