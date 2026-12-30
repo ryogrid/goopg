@@ -21334,12 +21334,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `select t1\.a, t2\.b, t3\.b from \(q1 t1 natural left join q2 t2\) left join q3 t3 on t3\.c = t1\.c` prints t1\.b in t2\.b; `\(q1 t1 join q2 t2 using \(c\)\) full join q3 t3 using \(c\)` returns other rows than PG\. Pre\-existing \(same output at a8b6daf17\)\.
   - Cause: the parenthesized join becomes a synthetic `SELECT \*` subquery whose output merges the USING columns and drops the right side's copy, so t2\.c is not in it and the other columns shift; P0\-E29's positional map declines USING/NATURAL\.
   - First step: map USING/NATURAL output the way `SELECT \*` builds it \(merged columns first, then each side's rest\), or keep the parenthesized join as a join item instead of a subquery \(PG's JoinExpr\)\.
-- [ ] **M0150-0063 — nested or right\-side parenthesized joins are rejected** \(filed 2026\-12\-15 by P0\-E29; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0063 — nested or right\-side parenthesized joins are rejected** \(filed 2026\-12\-15 by P0\-E29; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E29
   - `\(\(q1 t1 left join q2 t2 on …\) left join q3 t3 on …\)` fails with `column "a" does not exist`; `q3 t3 right join \(q1 t1 left join q2 t2 on …\) on …` fails with `missing FROM\-clause entry for table "t1"`\. PG 18\.3 runs both\. Also `\(…\) as j\(a\) … j\.c` is accepted where PG raises `column reference "c" is ambiguous`\.
   - First step: let groupedJoinSourceBindings recurse into a grouped join that is itself parenthesized, and expose the inner bindings when the group is the right side of a join \(planFromItem only does it for the Base\)\.
+  - 2026\-12\-30: fixed by earlier work. Nested and right\-side parenthesized joins, a join pair on both sides, an aliased join j\(a\) and \(\(\(...\)\)\) all run with PG's rows, and j\(a, b, c\) over two a columns raises column reference "c" is ambiguous \(checked on the PG 18.3 reference\). Pin TestPort\_ParenthesizedJoins.
+  - Movement: none — pin only
 - [ ] **M0150-0064 — ctid still reads NULL for partitioned relations in a join, DML FROM/USING relations, a correlated subquery over one scan, and virtual catalogs** \(filed 2026\-12\-16 by M0146\-0238; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
