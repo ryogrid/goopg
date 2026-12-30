@@ -21235,12 +21235,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Done 2026\-12\-30: localtimestamp\(p\) and current\_timestamp\(p\) round to p digits \(sqlValueFunctionPrecision → roundTimestampDatumToPrecision, AdjustTimestampForTypmod\); localtime\(p\) and current\_time\(p\) already did. The deparser prints the four SVFOP\_\*\_N forms as LOCALTIMESTAMP\(p\) etc. with p clamped to 6, so pg\_get\_viewdef and pg\_get\_expr no longer fall back to the captured text. Pin TestPort\_SQLValueFunctionPrecision.
   - Not done \(ledger\): the WARNING TIMESTAMP\(7\) precision reduced to maximum allowed, 6 \(goopg emits it for no typmod check\); goopg accepts localtimestamp\(\-1\), which is a syntax error in PG \(the grammar takes an Iconst\).
   - Movement: regress expressions 44→10, create\_view 1140→350 \(re\-measured; most of it from earlier work\)
-- [ ] **M0150-0051 — date\_trunc\(unknown, unknown\) is accepted; PG reports the function as not unique** \(filed 2026-12-15 by M0149-0001h1a75; accepts invalid input; nearby, not worked\)
+- [x] **M0150-0051 — date\_trunc\(unknown, unknown\) is accepted; PG reports the function as not unique** \(filed 2026-12-15 by M0149-0001h1a75; accepts invalid input; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149-0001h1a75
   - `SELECT date_trunc('day', '2020-07-01 12:00+00')` returns a timestamptz; PG 18.3 raises 42725 `function date_trunc(unknown, unknown) is not unique` with a hint.
   - First step: the function resolution for builtins with several datetime overloads; an untyped second argument must stay ambiguous between timestamp, timestamptz and interval.
+  - 2026\-12\-30: fixed by owner work a405469c6 \(P18\-67, untyped literals as arguments of built\-in functions\). date\_trunc, date\_part and EXTRACT with an untyped datetime argument raise 42725 is not unique with PG's hint \(checked against the PG 18.3 reference\); date\_trunc\(text, unknown, text\) resolves. Pin TestPort\_UntypedDatetimeArgumentsAreAmbiguous.
+  - Movement: none — pin only
 - [ ] **M0150-0052 — numeric functions and window RANGE frames mishandle NaN and ±Infinity** \(filed 2026\-12\-15 by P0\-E9; wrong results, reproduced in regress; nearby, not worked\)
   Kind: impl
   Parent: none
