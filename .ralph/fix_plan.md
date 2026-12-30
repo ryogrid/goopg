@@ -20909,12 +20909,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - As a plain role li: GRANT CREATE ON DATABASE postgres TO li, GRANT SET ON PARAMETER work\_mem TO li and GRANT SELECT \(a\) ON postgres\_table TO li all take effect. PG warns "no privileges were granted" for the database and refuses the other two \(42501\).
   - First step: run execAttrACLChange, execDatabaseACLChange and execParameterACLChange \(executor\) through aclApplyGrant, as execObjectACLChange does; columns also need the relation's own grant options \(ExecGrant\_Attribute\), and the errors for an unknown table or column.
-- [ ] **M0150-0010 — ALTER ROLE ... RENAME TO loses the role's privileges until a restart** \(filed 2026\-12\-13 by M0146\-0161a\)
+- [x] **M0150-0010 — ALTER ROLE ... RENAME TO loses the role's privileges until a restart** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
   Origin: M0146-0161a
   - GRANT SELECT ON t TO rn; ALTER ROLE rn RENAME TO rn2; as rn2, SELECT fails and relacl still shows rn. The ACL store is keyed by role name; InMemory.RenameRole moves only the role registry. First step: re\-key tableACLs, tableACLGrantor, tableACLOrder, aclItems and the attrACLs maps there.
   - 2026\-12\-30 probe at 68e8759d9: after ALTER ROLE rn RENAME TO rn2, rn2 can SELECT and relacl shows rn2=r/postgres — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at ea08e8c63\): after GRANT SELECT ON t TO rn; ALTER ROLE rn RENAME TO rn2, rn2 can SELECT at once and relacl shows rn2=r/postgres with no rn entry, also after a restart, as PG\. Fixed by owner work\.
+  - Pin added: TestPort\_RenameRoleKeepsPrivileges \(internal/testport/rename\_role\_privileges\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0150-0011 — CREATE ROLE ignores ROLE, IN ROLE and ADMIN** \(filed 2026\-12\-13 by M0146\-0161a\)
   Kind: impl
   Parent: none
