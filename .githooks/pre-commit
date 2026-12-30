@@ -22,6 +22,11 @@
 # DO NOT bypass with `git commit --no-verify`: that re-opens the exact blind
 # spot this gate exists to close.
 #
+# Smoke reuse (2026-12-31, scripts/lib/smoke-reuse.sh): a commit that stages
+# no engine source may reuse a PASS younger than 24 h for the byte-identical
+# goopg binary, client tools, smoke script and environment; every engine
+# commit runs the workloads for real. The script prints which one happened.
+#
 # Escape hatch for environments without the pinned pgbench client (the script
 # errors loudly if pgbench/pg_isready are absent): set GOOPG_SKIP_PRECOMMIT=1
 # to skip — intended only for hosts that genuinely cannot run the smoke (e.g. a
@@ -114,4 +119,4 @@ fi
 
 echo "pre-commit: running CI-parity pgbench smoke (RALPH_PRECOMMIT_SCOPE=smoke)..."
 RALPH_PRECOMMIT_SCOPE=smoke "$ROOT/scripts/ralph-precommit-test.sh"
-echo "pre-commit: pgbench smoke PASS — commit allowed"
+echo "pre-commit: pgbench smoke gate PASS (ran, or reused for the identical binary — see above) — commit allowed"

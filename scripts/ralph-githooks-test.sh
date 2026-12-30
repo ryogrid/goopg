@@ -4,6 +4,11 @@
 # (the pgbench smoke is stubbed there; nothing touches this repository).
 # Usage: scripts/ralph-githooks-test.sh   (exit 0 = all cases pass)
 set -uo pipefail
+# Hermetic default: every case passes RALPH_LOOP explicitly, but the setup
+# commit and fixture commits used the caller's value. Run from a session that
+# exports RALPH_LOOP=1 (a loop, or an interactive shell started from one), the
+# setup commit itself was rejected ("setup commit failed").
+export RALPH_LOOP=0
 
 SRC="${RALPH_HOOKS_SRC:-$(cd "$(dirname "$0")/.." && pwd)}"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
@@ -14,8 +19,9 @@ git init -q .
 git config user.name tester; git config user.email t@example.invalid
 git config commit.gpgsign false
 mkdir -p .githooks scripts/lib .ralph .claude internal/optimizer internal/executor internal/catalog internal/testport cmd/goopg docs tmp/gate-stamps ci/logs
-cp "$SRC/.githooks/pre-commit" "$SRC/.githooks/commit-msg" .githooks/
-cp "$SRC/scripts/ralph_protected_regions.py" "$SRC/scripts/ralph-lineage-guard.py" scripts/
+cp "${RALPH_HOOKS_PRECOMMIT:-$SRC/.githooks/pre-commit}" .githooks/pre-commit
+cp "${RALPH_HOOKS_COMMITMSG:-$SRC/.githooks/commit-msg}" .githooks/commit-msg
+cp "$SRC/scripts/ralph_protected_regions.py" "$SRC/scripts/ralph-lineage-guard.py" "$SRC/scripts/fireset-scope.sh" scripts/
 printf '#!/usr/bin/env bash\nexit 0\n' > scripts/ralph-precommit-test.sh
 chmod +x .githooks/* scripts/*
 git config core.hooksPath .githooks
@@ -162,14 +168,14 @@ expect reject "msg: recon with production file" "catalog(M0136-1): recon — tra
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
 expect reject "msg: recon in scope with production file" "catalog(M0136-1-recon): trace" RALPH_LOOP=1
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
 expect ok "msg: 'recon' mid-summary is not a recon label" "catalog(M0136-1): fix reconciliation after recon"$'\n\nPARITY: N/A — x' RALPH_LOOP=1
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
 expect reject "msg: docs label with production file" "docs(M0136-1): x" RALPH_LOOP=1
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
 expect reject "msg: ralph label with production file" "ralph: x" RALPH_LOOP=1
 echo '// c' >> internal/catalog/x.go; echo x >> docs/a.md; git add internal/catalog/x.go docs/a.md
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
 expect ok "msg: scripts label with production file is not policed" "scripts(M0136-1): x"$'\n\nPARITY: N/A — x' RALPH_LOOP=1
 # --- commit-msg: gate stamps -------------------------------------------------
 BODY=$'\n\nCATEGORIES-EXCL-MATCH: 539 -> 530'
@@ -177,31 +183,31 @@ echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
 rm -f tmp/gate-stamps/*.json
 expect reject "msg: no stamps" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
 expect reject "msg: optimizer file without the acceptance arm" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect ok "msg: stamps PASS for tree" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect reject "msg: missing CATEGORIES line" "optimizer(M0141-S9): x" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect ok "msg: PARITY N/A line" "optimizer(M0141-S9): x"$'\n\nPARITY: N/A — trace only' RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS 0000000000000000000000000000000000000000000000000000000000000000; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS 0000000000000000000000000000000000000000000000000000000000000000; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect reject "msg: stale tree stamp" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect reject "msg: SKIP-BLOCKED without ledger" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/cost.go; git add internal/optimizer/cost.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
 expect reject "msg: cost file needs acceptance-arm" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/executor/scan.go; git add internal/executor/scan.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect ok "msg: executor with all three stamps" "executor(M0139-0009): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/executor/scan.go; git add internal/executor/scan.go
-stamp tpch-spotcheck FAIL; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck FAIL; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect reject "msg: spotcheck FAIL" "executor(M0139-0009): x$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
 rm -f tmp/gate-stamps/*.json
@@ -230,20 +236,20 @@ expect reject "msg: internal/catalog .go is gated too" "catalog(M0143-0002): x$B
 echo '// c' >> internal/testport/h.go; git add internal/testport/h.go
 expect ok "msg: internal/testport is not gated" "testport(M0143-0002): x" RALPH_LOOP=1
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm SKIP-BLOCKED
 echo '// c' >> internal/executor/scan.go; git add internal/executor/scan.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm SKIP-BLOCKED
 expect reject "msg: acceptance-arm SKIP-BLOCKED rejected even with ledger" "executor(M0139-0009): x$BODY"$'\nledger: x' RALPH_LOOP=1
 # code_tree ignores non-code index content (docs staged after the gate ran)
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 echo z >> docs/a.md; git add docs/a.md
 expect ok "msg: docs staged after stamping keeps code_tree" "optimizer(M0141-S9): x$BODY" RALPH_LOOP=1
 # partial-pathspec commit: ls-files inside the hook sees the temp index, so a
 # stamp taken with another internal/ change staged does not match.
 echo '// c' >> internal/optimizer/join.go; echo '// c' >> internal/catalog/x.go
 git add internal/optimizer/join.go internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 if env RALPH_LOOP=1 git commit -q -m "optimizer(M0141-S9): x$BODY" -- internal/optimizer/join.go >/dev/null 2>&1; then
   fail=$((fail + 1)); echo "FAIL msg: pathspec commit with a full-index stamp should mismatch"
 else pass=$((pass + 1)); fi
@@ -254,13 +260,13 @@ git reset -q; git checkout -q -- .
 # nothing but `if pathTraceEnabled { ... }` blocks — exactly what rule C1
 # forbids — because recon detection was a subject-string match.
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect reject "msg: Kind: recon task staging internal/ is rejected" "optimizer(M0143-0900): add pathTrace blocks$BODY" RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect reject "msg: Kind: recon task named only in the body" "optimizer: add pathTrace blocks$BODY"$'\nPart of M0143-0900.' RALPH_LOOP=1
 echo '// c' >> internal/optimizer/join.go; git add internal/optimizer/join.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS; stamp tpch-acceptance-arm PASS; stamp tpcds-fireset PASS
 expect ok "msg: Kind: impl task staging internal/ is fine" "optimizer(M0143-0901): add pathTrace blocks$BODY" RALPH_LOOP=1
 echo x >> docs/a.md; git add docs/a.md
 expect ok "msg: Kind: recon task staging docs only is fine" "docs(M0143-0900): findings" RALPH_LOOP=1
@@ -269,12 +275,12 @@ expect ok "msg: Kind: recon task staging docs only is fine" "docs(M0143-0900): f
 # hole C: the P0-E5-only grant was re-used in 18 commits because commit-msg
 # auto-widened it for as long as bench/tpch/runtime_goopg/data.HOLD existed.
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect reject "msg: SKIP-BLOCKED with ledger but no exception row" "catalog(M0143-0002): x$BODY"$'\nledger: sf025-cluster-down' RALPH_LOOP=1
 : > ci/logs/gate-exception-usage.log
 exc_table '| M0143-0002 | tpcds-sf025 | 1 | 2999-12-31 | test fixture: sf025 cluster down |'
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect ok "msg: SKIP-BLOCKED with an exception row + ledger" "catalog(M0143-0002): x$BODY"$'\nledger: sf025-cluster-down' RALPH_LOOP=1
 if grep -q 'task=M0143-0002 gate=tpcds-sf025 ' ci/logs/gate-exception-usage.log 2>/dev/null; then pass=$((pass + 1))
 else fail=$((fail + 1)); echo "FAIL msg: exception usage not logged"; fi
@@ -283,27 +289,27 @@ else fail=$((fail + 1)); echo "FAIL msg: usage line missing staged tree/subject"
 # the same row is now exhausted (max-commits 1, one usage recorded)
 exc_table '| M0143-0002 | tpcds-sf025 | 1 | 2999-12-31 | test fixture: sf025 cluster down |'
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect reject "msg: exception budget exhausted" "catalog(M0143-0002): x$BODY"$'\nledger: sf025-cluster-down' RALPH_LOOP=1
 # a row for another task does not cover this commit
 exc_table '| P0-E5 | tpcds-sf025 | 9 | 2999-12-31 | other task |'
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect reject "msg: exception row belongs to another task" "catalog(M0143-0002): x$BODY"$'\nledger: sf025-cluster-down' RALPH_LOOP=1
 # expired row
 exc_table '| M0143-0002 | tpcds-sf025 | 9 | 2000-01-01 | expired |'
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect reject "msg: exception row expired" "catalog(M0143-0002): x$BODY"$'\nledger: sf025-cluster-down' RALPH_LOOP=1
 # right task+expiry, wrong gate
 exc_table '| M0143-0002 | tpch-spotcheck | 9 | 2999-12-31 | wrong gate |'
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect reject "msg: exception row names a different gate" "catalog(M0143-0002): x$BODY"$'\nledger: sf025-cluster-down' RALPH_LOOP=1
 # a granted row still needs the ledger: line
 exc_table '| M0143-0002 | tpcds-sf025 | 9 | 2999-12-31 | granted |'
 echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
-stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
+stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 SKIP-BLOCKED
 expect reject "msg: exception row without a ledger: line" "catalog(M0143-0002): x$BODY" RALPH_LOOP=1
 # --- pre-commit: gate-exceptions.md is owner-only -----------------------------
 printf '| M0143-0002 | tpcds-sf025 | 9 | 2999-12-31 | self-granted |\n' >> .ralph/gate-exceptions.md
@@ -384,6 +390,44 @@ sed -i 's/- \[ \] \*\*M0143-0777/- [x] **M0143-0777/' .ralph/fix_plan.md; git ad
 expect ok "pre: D3.3 task with no design doc is unaffected" "ralph: x" RALPH_LOOP=1
 sed -i 's/- \[ \] \*\*M0142-0012/- [x] **M0142-0012/' .ralph/fix_plan.md; git add .ralph/fix_plan.md
 expect ok "pre: D3.3 off outside the loop" "ralph: x" RALPH_LOOP=0
+
+# --- commit-msg: units stamp (test-thinning 2026-12-31) --------------------
+U_BODY=$'\n\nPARITY: N/A — units case'
+printf 'package executor\n' > internal/executor/scan_test.go
+git add internal/executor/scan_test.go; git commit -qm "test: seed scan_test.go" --no-gpg-sign >/dev/null 2>&1 || true
+echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_test.go
+rm -f tmp/gate-stamps/*.json
+expect reject "msg: engine _test.go without units stamp" "test(M0150-0001): pin$U_BODY" RALPH_LOOP=1
+echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_test.go
+rm -f tmp/gate-stamps/*.json; stamp units PASS
+expect ok "msg: engine _test.go needs units only (no spotcheck/sf025)" "test(M0150-0001): pin" RALPH_LOOP=1
+echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_test.go
+rm -f tmp/gate-stamps/*.json; stamp units FAIL
+expect reject "msg: units FAIL stamp" "test(M0150-0001): pin" RALPH_LOOP=1
+echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_test.go
+rm -f tmp/gate-stamps/*.json; stamp units PASS 0000000000000000000000000000000000000000000000000000000000000000
+expect reject "msg: stale units stamp" "test(M0150-0001): pin" RALPH_LOOP=1
+echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_test.go
+rm -f tmp/gate-stamps/*.json; stamp units SKIP-BLOCKED
+expect reject "msg: units SKIP-BLOCKED is never waivable" "test(M0150-0001): pin"$'\n\nledger: x' RALPH_LOOP=1
+printf 'k\tv\n' >> internal/catalog/assets.tsv; git add internal/catalog/assets.tsv
+rm -f tmp/gate-stamps/*.json
+expect reject "msg: embedded engine asset needs a units stamp" "catalog(M0150-0001): x" RALPH_LOOP=1
+printf 'k\tv\n' >> internal/catalog/assets.tsv; git add internal/catalog/assets.tsv
+rm -f tmp/gate-stamps/*.json; stamp units PASS
+expect ok "msg: embedded engine asset with units stamp" "catalog(M0150-0001): x" RALPH_LOOP=1
+echo '// t' >> internal/testport/h.go; git add internal/testport/h.go
+rm -f tmp/gate-stamps/*.json
+expect ok "msg: testport-only needs no stamps" "test(M0150-0001): pin" RALPH_LOOP=1
+echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
+rm -f tmp/gate-stamps/*.json; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
+expect reject "msg: engine .go with gate stamps but no units stamp" "catalog(M0150-0001): x$U_BODY" RALPH_LOOP=1
+echo '// c' >> internal/catalog/x.go; git add internal/catalog/x.go
+rm -f tmp/gate-stamps/*.json; stamp units PASS; stamp tpch-spotcheck PASS; stamp tpcds-sf025 PASS
+expect ok "msg: engine .go with units + gate stamps" "catalog(M0150-0001): x$U_BODY" RALPH_LOOP=1
+echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_test.go
+rm -f tmp/gate-stamps/*.json; stamp units PASS
+expect ok "msg: units rule off outside loop" "test(x): y" RALPH_LOOP=0
 
 echo "ralph-githooks-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

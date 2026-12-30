@@ -27,6 +27,17 @@
 #          is the same predicate for pre-commit checks)
 #      and a body line starting `CATEGORIES-EXCL-MATCH:` or `PARITY: N/A — `.
 #
+# (i-b) Units stamp (test-thinning 2026-12-31). Any commit that stages a
+#      file under internal/ or cmd/ outside internal/testport/ (test files,
+#      testdata and go:embed assets such as postgresql.conf.sample or the
+#      initdb *.dat/*.tsv included, since the unit suite reads them all) must carry
+#        tmp/gate-stamps/units.json  result PASS  for the committed code_tree,
+#      written by `RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh`
+#      (AGENT.md "Pre-commit test gate"). Until now "units passed" was the
+#      loop's own word. units is not in the exception table's gate list, so a
+#      units SKIP-BLOCKED can never be waived. A commit that stages only
+#      internal/testport/ files, docs or scripts needs no units stamp.
+#
 #      A SKIP-BLOCKED stamp is NOT a pass. It is accepted only against an
 #      owner-maintained row in .ralph/gate-exceptions.md naming the commit's
 #      task id and that gate, with an unexpired `expires` date, a `ledger:`
@@ -76,11 +87,16 @@ mapfile -t files < <(git diff --cached --name-only --diff-filter=ACMRD)
 is_test_path() { case "$1" in *_test.go|*/testdata/*) return 0 ;; esac; return 1; }
 
 prod_internal=0     # non-test file under internal/ or cmd/
+units_needed=0      # any file under internal/ or cmd/ outside internal/testport/
 gated_go=0          # non-test .go under internal/ or cmd/ (not internal/testport/)
 arm_needed=0        # costing / stats / executor / optimizer / planner
 for f in "${files[@]}"; do
   case "$f" in
     internal/*|cmd/*) is_test_path "$f" || prod_internal=1 ;;
+  esac
+  case "$f" in
+    internal/testport/*) ;;
+    internal/*|cmd/*) units_needed=1 ;;
   esac
   case "$f" in
     internal/testport/*) ;;
@@ -322,7 +338,7 @@ grep -Eq '(M01(3[7-9]|4[0-5])|P0-)' <<<"$msg" && plan_parity_task=1
 
 pending_usage=()    # "<gate> <task-id>" appended to the usage log on success
 
-if [ "$gated_go" -eq 1 ]; then
+if [ "$gated_go" -eq 1 ] || [ "$units_needed" -eq 1 ]; then
   stamp_field() { # <file> <key>
     python3 -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
@@ -344,7 +360,11 @@ except Exception: print("")' "$1" "$2"
     local gate="$1" f s_tree s_res
     f="$STAMPS/$gate.json"
     if [ ! -f "$f" ]; then
-      errors+=("missing gate stamp tmp/gate-stamps/$gate.json. Run the $gate gate on exactly the staged content, then commit.")
+      if [ "$gate" = units ]; then
+        errors+=("missing gate stamp tmp/gate-stamps/units.json. Stage the change, run RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh (it writes the stamp), then commit the same index.")
+      else
+        errors+=("missing gate stamp tmp/gate-stamps/$gate.json. Run the $gate gate on exactly the staged content, then commit.")
+      fi
       return
     fi
     s_tree="$(stamp_field "$f" code_tree)"
@@ -363,6 +383,11 @@ except Exception: print("")' "$1" "$2"
       *) errors+=("gate $gate result is '${s_res:-<none>}' for this tree (PASS required). Fix the failure; do not commit around it.") ;;
     esac
   }
+fi
+if [ "$units_needed" -eq 1 ]; then
+  check_stamp units
+fi
+if [ "$gated_go" -eq 1 ]; then
   check_stamp tpch-spotcheck
   check_stamp tpcds-sf025
   if [ "$arm_needed" -eq 1 ]; then

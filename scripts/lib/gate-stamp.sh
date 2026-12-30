@@ -80,10 +80,14 @@ gate_stamp_write() {
     head="$(git -C "${GATE_STAMP_ROOT}" rev-parse HEAD 2>/dev/null || true)"
     code_tree="$(git -C "${GATE_STAMP_ROOT}" ls-files -s -- internal cmd go.mod go.sum 2>/dev/null \
         | sha256sum | cut -d' ' -f1)"
-    if ! git -C "${GATE_STAMP_ROOT}" diff --quiet -- internal cmd go.mod go.sum 2>/dev/null; then
+    # Untracked files count too: `go build`/`go test` compile an untracked
+    # .go under internal/ or cmd/, but `git diff` never sees it and the index
+    # the stamp names does not contain it (test-thinning 2026-12-31 review).
+    if ! git -C "${GATE_STAMP_ROOT}" diff --quiet -- internal cmd go.mod go.sum 2>/dev/null \
+       || [[ -n "$(git -C "${GATE_STAMP_ROOT}" ls-files --others --exclude-standard -- internal cmd go.mod go.sum 2>/dev/null)" ]]; then
         dirty_code=true
         result=FAIL
-        reason="unstaged code changes: gate built a tree that is not the index"
+        reason="unstaged or untracked code changes: gate built a tree that is not the index"
         [[ "${orig}" != "FAIL" ]] && reason="${reason} (gate verdict was ${orig})"
         echo "gate-stamp: ${gate}: ${reason} — stamping FAIL" >&2
     fi
