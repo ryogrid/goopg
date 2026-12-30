@@ -21342,12 +21342,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: let groupedJoinSourceBindings recurse into a grouped join that is itself parenthesized, and expose the inner bindings when the group is the right side of a join \(planFromItem only does it for the Base\)\.
   - 2026\-12\-30: fixed by earlier work. Nested and right\-side parenthesized joins, a join pair on both sides, an aliased join j\(a\) and \(\(\(...\)\)\) all run with PG's rows, and j\(a, b, c\) over two a columns raises column reference "c" is ambiguous \(checked on the PG 18.3 reference\). Pin TestPort\_ParenthesizedJoins.
   - Movement: none — pin only
-- [ ] **M0150-0064 — ctid still reads NULL for partitioned relations in a join, DML FROM/USING relations, a correlated subquery over one scan, and virtual catalogs** \(filed 2026\-12\-16 by M0146\-0238; wrong results; nearby, not worked\)
+- [x] **M0150-0064 — ctid still reads NULL for partitioned relations in a join, DML FROM/USING relations, a correlated subquery over one scan, and virtual catalogs** \(filed 2026\-12\-16 by M0146\-0238; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0146\-0238
   - `select p\.ctid from p join a using \(id\)` with p partitioned; `update c set z = 1 from a where a\.id = c\.id and a\.ctid = '\(0,2\)'` \(UPDATE 0; PG UPDATE 1\) and the DELETE … USING twin; `select \(select t\.ctid\) from a t`; `select pg\_class\.ctid is not null from pg\_class join pg\_namespace …` \(f; PG t\)\. PG 18\.3 returns each row's TID\. Same on HEAD\.
   - First step: append the ctid column per leaf under the partition/inheritance Append \(as wrapWithTableoid does\), and route the DML FROM planner and a sublink's outer reference through statementCtidNeed\.
+  - 2026\-12\-30: three of the four fixed by earlier work: a partitioned table in a join gives the leaf row's TID, UPDATE ... FROM / DELETE ... USING filter on the source's ctid \(UPDATE 1, DELETE 1\), and a sublink reads its outer row's ctid. Pin TestPort\_CtidOfPartitionsDMLSourcesAndSublinks.
+  - The virtual catalogs moved to M0150\-0146: ctid is NULL on every row of pg\_class, pg\_namespace, pg\_proc, pg\_index, pg\_database and pg\_authid \(heap\-backed pg\_attribute and pg\_type have it\).
+  - Movement: none — pin only
 - [ ] **M0150-0065 — a hash join emits its unmatched outer rows in a nondeterministic order** \(filed 2026\-12\-16 by M0146\-0238; nondeterministic output; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -21884,6 +21887,12 @@ completion path.
   - pg\_lsn: EXPLAIN prints Sort Key and Group Key without the ::pg\_lsn cast of the grouped expression \(3 lines\).
   - tid: SELECT currtid2\('tid\_matview'::text, '\(0,1\)'::tid\) and its siblings print a LINE 1 / caret position under the error that PG does not print.
   - First step: scripts/pg\-regress\-runner.sh \-v pg\_lsn tid, then find the commit with git log on the EXPLAIN expression deparser and on the currtid2 error.
+- [ ] **M0150-0146 — ctid is NULL in the catalogs goopg serves as virtual relations** \(filed 2026\-12\-30 by M0150\-0064\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0064
+  - select count\(\*\) filter \(where ctid is null\) from pg\_class is 420 of 420; the same for pg\_namespace, pg\_proc, pg\_index, pg\_database and pg\_authid. PG returns each row's TID; pg\_attribute and pg\_type, read from the heap, already have it.
+  - First step: the virtual rows have heap twins \(pg\_class heap\-append, catalog\-DDL durability\); give each virtual row the TID of its heap tuple, or serve these catalogs from the heap as pg\_attribute is.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
