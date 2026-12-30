@@ -3268,12 +3268,15 @@ prev-link fixes.
   - Found nearby, filed as M0150\-0152: COMMENT ON DOMAIN / COMMENT ON CONSTRAINT … ON DOMAIN drop the schema of a qualified domain name\.
   - Sibling re\-probe at 2ae17024e \(same scratch server\): f, h, i, l, m now behave as PG \(COMMENT ON COLUMN of a composite, DISABLE TRIGGER on a later partition, date RANGE routing, public nspacl keeps the owner entry and quotes the element, C function probin/prosrc\); g's range and shell cases pass but its base\-type case still fails \(a shell made by `RETURNS dump\_test\.int42` is 42883/42704 as an argument type\); j unchanged; k now fails on pg\_catalog\.pg\_statistic instead of pg\_user\_mapping\.
 Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only\.
-- [ ] **M0110-0001f — COMMENT ON COLUMN of a composite type fails "relation does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001f — COMMENT ON COLUMN of a composite type fails "relation does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE TYPE dump_test.composite AS \(f1 int, f2 dump_test.int42\)` then `COMMENT ON COLUMN dump_test.composite.f1 IS …` fails 42P01 \(check first whether the CREATE TYPE itself was skipped because f2's type is missing — see g\)\.
   - Scope: comment\.c CommentObject OBJECT\_COLUMN on a composite type's pg\_class \(relkind c\) row\.
   - 2026\-12\-30 probe: COMMENT ON COLUMN of a plain composite works; the 42P01 comes from the composite's CREATE TYPE failing on `dump\_test.int42`, whose shell type landed in public \(filed as M0150\-0137\)\. Not worked: the M0110\-0001 root is parked `\[!\]`\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
+  - Done 2026\-12\-30 \(stale — no code\): on the unpatched 2ae17024e binary, 002's own order \(`CREATE TYPE dump\_test\.int42;` shell, int42\_in / int42\_out, `CREATE TYPE dump\_test\.int42 \(…\)`, `CREATE TYPE dump\_test\.composite AS \(f1 int, f2 dump\_test\.int42\)`, `COMMENT ON COLUMN dump\_test\.composite\.f1 IS …`\) runs without error, and pg\_dump writes the composite and `COMMENT ON COLUMN dump\_test\.composite\.f1 IS …`\. The 42P01 came from the failed CREATE TYPE in round 1 \(the shell\-schema bug is M0110\-0001g\), since fixed by the P14/P18 merges for the explicit\-shell path\.
+  Movement: none — stale, already fixed before this loop
 - [ ] **M0110-0001g — COMMENT ON TYPE for range, shell and base types: "type does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
