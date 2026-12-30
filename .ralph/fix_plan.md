@@ -20513,6 +20513,7 @@ Movement: none — fixed earlier; existing pin\.
   - PG's ATExecSetRelPersistence rewrites the relation into a new relfilenode and updates the pg\_class row in place
     \(heap\_update\).
   - Audit the other callers that run syncTableToCatalogHeap on an already\-written relation.
+  - 2026\-12\-30 probe at 8f22ba08c: the duplicate rows are gone — after SET UNLOGGED / SET LOGGED pg\_class has one row, pg\_attribute 9 \(3 columns \+ 6 system\), relpersistence and the init fork follow, and it survives a restart\. Still different from PG: relfilenode stays the same \(16385 before and after\); ATExecSetRelPersistence rewrites into a new relfilenode\. Still open \(engine code\)\.
 - [ ] **M0149-0092 — a backup taken from a goopg standby says "BACKUP FROM: primary"**
   Kind: impl
   Parent: none \(found while fixing M0149-0077f; not a 001 assertion\)
@@ -20528,10 +20529,13 @@ Movement: none — fixed earlier; existing pin\.
   Kind: impl
   Parent: none \(found while diagnosing M0149\-0023c; not a 003 assertion — recovery\_target\_xid truncates to 32 bits\)
   - After `pg_resetwal --epoch 1`, PG's pg\_current\_xact\_id\(\) returns epoch<<32 \| xid \(4294968049 for xid 753\); goopg returns 753. pg\_control's nextXid epoch \(FullTransactionId\) is not carried into xid8 values.
-- [ ] **M0149-0095 — a standalone VALUES with a set\-returning function returns one row instead of erroring**
+- [x] **M0149-0095 — a standalone VALUES with a set\-returning function returns one row instead of erroring**
   Kind: impl
   Parent: none \(found while fixing M0149\-0023c\)
   - `VALUES (generate_series(1,3))` and `SELECT … FROM (VALUES (generate_series(1,3))) v` return 1 row on goopg; PG raises "set\-returning functions are not allowed in VALUES" \(0A000\) — the check transformValuesClause applies to every VALUES RTE.
+  - 2026\-12\-30 \(closed, already fixed at 8f22ba08c\): both `VALUES \(generate\_series\(1,3\)\)` and `SELECT \* FROM \(VALUES \(generate\_series\(1,3\)\)\) v` raise "set\-returning functions are not allowed in VALUES", as PG\. Fixed by owner work\.
+  - Pin added: TestValuesRejectsSetReturningFunctions \(internal/executor/values\_srf\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0096 — promotion does not archive the old timeline's last segment as .partial**
   Kind: impl
   Parent: none \(found while porting M0149\-0027\)
