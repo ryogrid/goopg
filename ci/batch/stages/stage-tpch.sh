@@ -93,20 +93,32 @@ fi
 # persistent cluster never gives.
 # shellcheck source=/dev/null
 source "${REPO_ROOT}/scripts/lib/tpch-private-clone.sh"
+# Liveness is a TCP connect (port_busy), not pg_isready: a :65433 that is
+# listening but not accepting (startup, recovery, wedged) must NOT count as
+# down, or the copy path would `cp -a` a data dir under a live writer.
+# Listening-but-unhealthy goes online and ends as fail(clone).
 src_live=0
-pg_isready -h "${PG_HOST}" -p "${SRC_PORT}" -q 2>/dev/null && src_live=1
+port_busy "${PG_HOST}" "${SRC_PORT}" && src_live=1
 clone_mode=copy
 [[ ${src_live} -eq 1 ]] && clone_mode=online
+# A refused destination (<dst>.HOLD, preloss-clone-*) fails HERE, before the
+# cleanup trap below exists: that trap must never `rm -rf` a held directory.
+if tpch_clone_dst_refused "${RUN_DATA}" 2> "${TPCH_DIR}/clone.log"; then
+    progress "S2" "tpch FAIL: clone destination ${RUN_DATA} is refused (HOLD / preloss) -- see tpch/clone.log"
+    stage_status tpch "fail(clone)"
+    exit 1
+fi
 progress "S2" "tpch: cloning ${SRC_DATA} (${data_mb} MB, mode=${clone_mode}) -> ${RUN_DATA}"
 # The clone is several GB: remove it on ANY exit from here on (a build or
 # startup failure used to leave it behind). `cleanup` below replaces this trap
-# once the server exists and removes the dir itself.
+# once the server exists and removes the dir itself. The destination was
+# checked as not refused just above.
 trap 'rm -rf "${RUN_DATA}"' EXIT
 clone_t0=${SECONDS}
 clone_rc=0
 TPCH_CLONE_MODE="${clone_mode}" \
     tpch_private_clone_snapshot "${SRC_DATA}" "${RUN_DATA}" "${PG_HOST}" "${SRC_PORT}" "${NIGHTLY_PORT_WAIT:-900}" \
-    > "${TPCH_DIR}/clone.log" 2>&1 || clone_rc=$?
+    >> "${TPCH_DIR}/clone.log" 2>&1 || clone_rc=$?
 case "${clone_rc}" in
     0) progress "S2" "tpch: clone ready in $(( SECONDS - clone_t0 ))s (mode=${clone_mode}, see tpch/clone.log)" ;;
     3) [[ -e "${SRC_DATA}.HOLD" ]] && skip_stage hold "source cluster went under HOLD before the clone"
@@ -117,6 +129,12 @@ case "${clone_rc}" in
        stage_status tpch "fail(clone)"
        exit 1 ;;
 esac
+# A copy-mode clone is only consistent if nothing started on the source
+# meanwhile; the library re-checks with pg_isready, so re-check by TCP too.
+if [[ "${clone_mode}" == copy ]] && port_busy "${PG_HOST}" "${SRC_PORT}"; then
+    progress "S2" "tpch: a listener appeared on :${SRC_PORT} during the copy -- copy may be torn"
+    skip_stage port-busy "source started listening during the cp -a window"
+fi
 rm -f "${RUN_DATA}/postmaster.pid"   # belt and braces: a stale pidfile would block start
 
 # --- build server + runner ------------------------------------------------------
