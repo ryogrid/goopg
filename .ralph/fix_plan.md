@@ -20858,12 +20858,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - S2 (privilege). Repro: revoke execute on pf() from public; `set role u1; select pf()` still returns 1 (PG: permission denied). Triage also saw the revoked ACL lost after a restart.
   - 2026\-12\-13 \(done\): function, procedure and set\-returning calls, and CREATE TRIGGER / OPERATOR / AGGREGATE, check EXECUTE as PG does. Test: TestPort\_FunctionExecutePrivilege. Design: docs/design/0150\-0199/m0150\-0002\-function\-execute\-privilege.md.
   Movement: yes — regress create_procedure 28→27, create_operator 38→37, privileges 525→523
-- [ ] **M0150-0003 — a slice of array_agg(...) is unsupported** (filed 2026-12-12 by owner triage)
+- [x] **M0150-0003 — a slice of array_agg(...) is unsupported** (filed 2026-12-12 by owner triage)
   Kind: impl
   Parent: none
   Origin: P0-E27
   - `select (array_agg(ten))[1:12] from ...` → unsupported expression *parser.ArraySubscriptExpr.
   - 2026\-12\-30 probe at 01fd9683f: `\(array\_agg\(g\)\)\[1:2\]` returns \{1,2\} — looks fixed; close with a pin in its own loop\.
+  - 2026\-12\-30 \(closed, already fixed at 2ac51f27f\): `\(array\_agg\(g\)\)\[1:2\]`, the clamped `\[1:12\]` over 5 elements and `\[3\]` give PG's results\. Fixed by owner work\.
+  - Pin added: TestArrayAggSlice \(internal/executor/array\_agg\_slice\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0150-0004 — a subscription's worker never checks that the publisher asked for the password** \(filed 2026\-12\-12 by M0149\-0116\)
   Kind: impl
   Parent: none
