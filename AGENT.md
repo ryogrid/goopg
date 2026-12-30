@@ -727,9 +727,10 @@ Run on the change, in the task that changes production code:
 
 | gate | when | pass |
 |---|---|---|
-| `scripts/tpch-spotcheck.sh` | any planner/executor change | exit 0, Q12/Q13 canonical |
+| `scripts/tpch-spotcheck.sh` | any non-test `.go` under `internal/` or `cmd/` outside `internal/testport/` (the commit-msg hook's predicate — wider than "planner/executor") | exit 0, Q12/Q13 canonical |
 | `scripts/tpch-acceptance-arm.sh` | statistics, costing or executor change | digest byte-identical |
-| `scripts/tpcds-sf025-regression.sh sweep` | any planner/executor change | `MISMATCH=0 CKMISMATCH=0 ERROR=0 TIMEOUT=0` |
+| `scripts/tpcds-sf025-regression.sh sweep` | same predicate as the spotcheck | `MISMATCH=0 CKMISMATCH=0 ERROR=0 TIMEOUT=0` |
+| `RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh` | any file (tests, testdata, embedded assets included) under `internal/` or `cmd/` outside `internal/testport/` | `tmp/gate-stamps/units.json` PASS for the staged code |
 | floor capture + `pg-plan-parity-diff.py` | production planner/stats change | floor held |
 | `make ea-ratchet` | estimate/selectivity/stats change | PASS, or ledger row **and** owning task per NEW finding class |
 
