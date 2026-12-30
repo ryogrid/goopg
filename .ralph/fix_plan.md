@@ -21508,12 +21508,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the planner's partition pruning — match a qual operand against the resolved key expression, not only a key column\.
   - 2026\-12\-31: fixed by earlier work\. `ltrim\(c, 'A'\) = '0002'` scans only plt1\_e\_p2; a range key \(\(a \+ 1\)\) prunes on `a \+ 1 = 5` and `\(a \+ 1\) < 5`, and `a = 5` prunes nothing, as in PG\. Pin: TestPort\_ExpressionKeyPruning \(internal/testport/expression\_key\_pruning\_test\.go\)\.
 
-- [ ] **M0150-0084 — jsonb `?` and text `^@` are rejected as unsupported operators** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0084 — jsonb `?` and text `^@` are rejected as unsupported operators** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: Boolean predicate columns task \(M0122\-0009 lineage\)
   - `select e ? 'k' from t` \(e jsonb\) and `select b ^@ 'a' from t` \(b text\) fail with `unsupported operator "?"` / `"^@"`; PG 18\.3 evaluates both \(jsonb\_exists, starts\_with\)\. `?\|` and `?&` likely share the gap\.
   - First step: the parser/planner operator table — map `?`, `?\|`, `?&` to jsonb\_exists / jsonb\_exists\_any / jsonb\_exists\_all and `^@` to starts\_with\.
+  - 2026\-12\-31: fixed by earlier work\. `?`, `?\|`, `?&` and `^@` evaluate on columns and constants \(a top\-level array string element counts for `?`\), NULL in gives NULL, and a GIN index on the column returns the same rows\. Pin: TestPort\_JsonbExistsStartsWithOps \(internal/testport/jsonb\_exists\_starts\_with\_ops\_test\.go\)\.
 
 - [ ] **M0150-0085 — `IS \[NOT\] JSON` is a syntax error** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
   Kind: impl
