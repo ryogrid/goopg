@@ -11731,9 +11731,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if view == nil || view.View == nil || view.ViewDef == "" {
 			return NullDatum, nil
 		}
-		// M0148-0001g: deparse the stored body as ruleutils prints the
-		// analysed query (viewdef_deparse.go); outside its subset, fall back
-		// to the captured text below.
 		pretty := false
 		if len(x.Args) >= 2 {
 			pv, err := evalExprSlot(x.Args[1], slot, ctx)
@@ -11742,25 +11739,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			pretty = pv.Kind != KindBool || pv.BoolValue()
 		}
-		if txt, ok := deparseViewDef(ctx, view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
-			return NewStringDatum(displayOperators(ctx, txt)), nil
+		if txt, ok := viewDefinitionText(ctx, im, view, pretty); ok {
+			return NewStringDatum(txt), nil
 		}
-		def := view.ViewDef
-		if viewDefIsNodeTree(def) {
-			// A restored canonical rule the deparser could not print: never
-			// hand back the node tree as if it were the query text
-			// (M0149-0001h1a81b).
-			return NullDatum, nil
-		}
-		// A `CREATE VIEW v (c1, c2, …) AS …` explicit column list renames the
-		// view's output columns. PG's pg_get_viewdef bakes those names into the
-		// SELECT as `expr AS cN`; goopg captures the body verbatim (no deparser),
-		// so splice the aliases into the raw select-list text. Skipped (raw text
-		// returned) when the view has no explicit column list. M0110-0001 (DU-002).
-		if len(view.ViewColumnAliases) > 0 {
-			def = applyViewColumnAliases(def, view.ViewColumnAliases)
-		}
-		return NewStringDatum(displayOperators(ctx, def) + ";"), nil
+		return NullDatum, nil
 	case "pg_collation_for":
 		// Left unchanged deliberately for the ordered-set-aggregate WITHIN
 		// GROUP collation merge (M0134-0001 S20): this runtime path sees only

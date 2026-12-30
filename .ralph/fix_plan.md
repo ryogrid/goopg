@@ -21435,13 +21435,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `select make\_interval\(1, 2\)`, `make\_interval\(days => 3\)` and `make\_interval\(\)` raise `function make\_interval does not exist` on goopg; PG 18\.3 builds the interval \(make\_interval\(years, months, weeks, days, hours, mins, secs\), all defaulted, timestamp\.c make\_interval\) and raises 22008 on overflow \(interval\.sql's overflow block calls it four times\)\.
   - First step: register the builtin with its seven defaulted parameters and implement it with the itmAccum overflow checks \(internal/parser/interval\_accum\.go\) plus make\_interval's own int64/float8 secs handling\.
   - 2026\-12\-30: fixed by earlier work\. Positional, named and defaulted calls work, and all 38 make\_interval / IntervalStyle statements of interval\.sql give PG's expected output, including the 22008 overflow block and `value out of range: overflow` for secs := 1e308\. interval regress unchanged at 16/2159 \(the rest is interval\-input overflow parsing and an index\-only\-scan plan, not make\_interval\)\. Pin: TestPort\_MakeInterval \(internal/testport/make\_interval\_test\.go\)\.
-- [ ] **M0150-0075 — pg\_views and information\_schema\.views do not exist** \(filed 2026\-12\-16 by M0149\-0001h1a81b; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0075 — pg\_views and information\_schema\.views do not exist** \(filed 2026\-12\-16 by M0149\-0001h1a81b; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a81b
   - `select \* from pg\_catalog\.pg\_views` and `select \* from information\_schema\.views` raise 42P01 on goopg; PG 18\.3 lists every view with its pg\_get\_viewdef definition \(system\_views\.sql\)\. Noted earlier as ledgered in M0149's pg\_rules work, without a task\.
   - First step: add pg\_views as a system view over pg\_class relkind 'v' with pg\_get\_viewdef\(c\.oid\), and information\_schema\.views per information\_schema\.sql\.
   - 2026\-12\-30 \(M0150\-0006\): pg\_matviews is missing the same way; both have pg\_class rows \(seed rows 12028 etc.\) but no relation to read.
+  - 2026\-12\-30 done: pg\_views, pg\_matviews and information\_schema\.views are per\-database virtual views \(internal/executor/view\_catalog\_views\.go viewCatalogViewRows, registered by internal/initdb/view\_catalog\_views\.go\) with pg\_get\_viewdef definitions; the 145 initdb views are listed with NULL definitions; optimizer\.RelationIsUpdatable ports relation\_is\_updatable \(include\_triggers false\) for is\_updatable / is\_insertable\_into\. Pin: TestPort\_ViewCatalogViews\. Design: docs/design/0150\-0199/m0150\-0075\-view\-catalog\-views\.md\.
+  - Movement: regress \(vs a HEAD build\) collate 90→76, create\_view 350→346, rangefuncs 201→160, updatable\_views 686→566, xml 1030→1028, rules unchanged; no case gained a mismatch line\. Inventory re\-measured \(older rows also caught earlier drift: rules 1994→2104 is HEAD's own count\)\.
+  - Deferred to M0150\-0148 \(ledger row\): system\-view definitions, information\_schema domain types, SQL\-callable pg\_relation\_is\_updatable / pg\_column\_is\_updatable, the postgres\_fdw updatable option; the privilege filter is recorded only \(owner rule\)\.
 - [ ] **M0150-0076 — MERGE … RETURNING ctid is NULL** \(filed 2026\-12\-16 by M0149\-0001h1a84; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -21918,6 +21921,21 @@ completion path.
   Origin: M0150-0070
   - Over a VALUES row, explain \(verbose, costs off\) select ts \+ interval '1 s' prints \('2020\-01\-01 00:00:00'::timestamp without time zone \+ '00:00:01'::interval\); PG 18.3 prints '2020\-01\-01 00:00:01'::timestamp without time zone \(eval\_const\_expressions folds timestamp\_pl\_interval, date \+ int4, date \+ interval\). A WHERE ts \> timestamp '2019\-01\-01' \- interval '1 week' over the same row leaves One\-Time Filter: \(ts \> '2018\-12\-25 00:00:00'::timestamp\) that PG folds away.
   - First step: in the optimizer's constant folding, evaluate a BinaryOp whose operands are constants and whose operator is immutable \(provolatile = i\) as evaluate\_expr does; the datetime operators that depend on the session TimeZone \(timestamptz arithmetic\) are stable and stay.
+- [ ] **M0150-0148 — pg\_views residuals: system\-view definitions, information\_schema domains, pg\_relation\_is\_updatable** \(filed 2026\-12\-30 by M0150\-0075\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0075
+  - pg\_views lists the 145 initdb views \(pg\_catalog, information\_schema\) with a NULL definition; PG 18.3 prints each one's pg\_get\_viewdef \(the rules regress block `SELECT viewname, definition FROM pg\_views WHERE schemaname = 'pg\_catalog'` expects them\)\. goopg computes those views as virtual tables and keeps no stored query\.
+  - information\_schema\.views columns are text, not the sql\_identifier / character\_data / yes\_or\_no domains \(pg\_typeof differs\)\.
+  - pg\_relation\_is\_updatable\(regclass, bool\) and pg\_column\_is\_updatable raise 42883; optimizer\.RelationIsUpdatable already computes the first with include\_triggers false \(the true case needs the INSTEAD OF trigger events too\)\.
+  - A foreign table counts as supporting every event; postgres\_fdw's updatable server / table option is not consulted \(postgresIsForeignRelUpdatable\)\.
+  - First step: register pg\_relation\_is\_updatable over RelationIsUpdatable \(add the trigger events for include\_triggers true\); then carry the system\-view definitions as generated text from a PG 18.3 initdb \(like the pg\_proc rows\)\.
+- [ ] **M0150-0149 — pg\-regress\-runner ignores alternative expected outputs \(\_N\.out\)** \(filed 2026\-12\-30 by M0150\-0075\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0075
+  - collate\.windows\.win1252 is `pass` in the inventory but scripts/pg\-regress\-runner\.sh measures 909/922 at HEAD: the runner diffs only against expected/collate\.windows\.win1252\.out, while goopg's output matches the skip variant collate\.windows\.win1252\_1\.out \(pg\_regress picks the closest of the \_N alternatives\)\.
+  - First step: in the runner, diff against every expected/<case>\{,\_N\}\.out and keep the smallest mismatch, as pg\_regress results\_differ does\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

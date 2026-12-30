@@ -2656,6 +2656,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, err
 	}
 
+	// pg_views, pg_matviews, information_schema.views. M0150-0075.
+	if err := registerViewCatalogViews(cat); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+
 	// pg_stat_activity: M0022 Stage A. Backend-activity registry
 	// tracking connection lifecycle, current query, and state.
 	// One row per active backend. Backed by *activity.Registry.
