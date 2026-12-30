@@ -19624,12 +19624,15 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
     - Still open here: whole\-row and domain\-array EXPRESSIONS on the wire \(`coalesce\(wr, wr\)`, `array\[wr\]`, `c\[1:1\]`\); domain columns — the wire type of a domain\-array expression that is not a plain reference \(`c\[1:1\]`, `coalesce\(c, c\)`\) and of a view column over a `d\[\]` column, pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); UNION typmod when the arms differ; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\)\.
   - 2026\-12\-23 \(closed\): slices 1–9 landed; every item still open above is filed as its own task: M0150\-0131 \(typed expressions on the wire\), M0150\-0132 \(view columns over domains\), M0150\-0133 \(set\-op typmods\), M0150\-0134 \(pg\_attribute option columns, storage\), M0150\-0135 \(composite / user\-type sort\-group checks, CYCLE\)\.
 Movement: yes — regress collate 149→148, arrays 680→675, domain 379→371 \(inventory\)
-- [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
+- [x] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
   - `select trim('a')` and `select trim(ch) from t` fail with `syntax error at or near ")"`; `trim(both from 'a')`
     works. PG accepts both \(gram.y func\_expr\_common\_subexpr, trim\_list\) and maps the first to btrim.
   - Read docs/design/not\_ralph/06\-goyacc\-parser\-playbook.md before changing the grammar.
+  - 2026\-12\-23 \(done, not committed\): the loop added gram.y trim\_list's bare expr\_list alternative; it was cut off mid\-commit and the WIP was stashed for the emb\-pfdw merge \(stash 0b444ad76\)\.
+  - 2026\-12\-30 \(closed\): the owner's c03b9315a \(P15\-26\) had landed the same grammar alternative, the TestTrimForms parity pins and the postgres\_fdw `declined` removal\. This close\-out adds TestTrimWithoutFromKeyword \(internal/executor/trim\_fromless\_test.go, values `a\|a\|b` as PG 18.3\) and the design doc m0149\-0001h1a42\-trim\-without\-from.md\. Found nearby: M0150\-0136\.
+Movement: none — grammar landed by c03b9315a; this close\-out adds a value test only\.
 - [x] **M0149-0001h1a43 — WRONG RESULTS: timestamp plus or minus an interval: a cast operand is rejected and the result prints `.000000`** (filed 2026-11-18 by M0149-0001h1a38; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21616,6 +21619,12 @@ completion path.
   Origin: M0149\-0001h1a41
   - Proof: rowtypes\.sql `select \* from cc order by f1` over a composite containing a type without btree ops \(PG: could not identify an ordering operator for type cantcompare\); with\.sql's CYCLE over a point column \(PG: could not identify an equality operator for type point\)\. goopg accepts both\. The caret for `SELECT DISTINCT \*` is also missing\.
   - Scope: sort\_group\_ops\.go holds a fixed list of built\-in types; derive the sets from pg\_opclass plus binary coercibility, and recurse into composite columns \(record\_ops\)\.
+- [ ] **M0150-0136 — btrim / ltrim / rtrim accept any number of arguments** \(filed 2026\-12\-23 by M0149\-0001h1a42; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a42
+  - Proof \(at d7179d855\): `select btrim\('a', 'b', 'c'\)` and `ltrim\('xa', 'x', 'y'\)` return `a` on goopg; PG raises 42883 `function btrim\(unknown, unknown, unknown\) does not exist` \(pg\_proc has the 1\- and 2\-argument forms only\)\. `trim\('a', 'b', 'c'\)` reaches the same call\.
+  - Scope: the builtin dispatch for the trim family does not check arity; reject other counts with PG's 42883 and hint\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
