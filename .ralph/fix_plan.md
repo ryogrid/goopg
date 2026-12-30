@@ -21452,12 +21452,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - `merge into mt using \(values \(1\),\(2\)\) s\(k\) on mt\.k = s\.k when matched then update set v = 9 when not matched then insert values \(s\.k, 0\) returning merge\_action\(\), mt\.ctid` returns NULL ctids on goopg; PG 18\.3 returns `\(0,2\)` and `\(0,3\)`\.
   - First step: mergeOp\.collectReturningRow — evaluate over returningSlot \(operators\_storage\.go\) with the TID of the tuple each action wrote \(the INSERT ptr, the UPDATE helper's newPtr, the DELETE target's location\)\.
   - 2026\-12\-31: fixed by earlier work\. RETURNING mt\.ctid gives the written tuple's TID for UPDATE / INSERT / DELETE \(\(0,2\), \(0,3\) as in PG\), and PG 18's old\.ctid / new\.ctid give the versions before and after \(NULL old for INSERT\)\. Pin: TestPort\_MergeReturningCtid \(internal/testport/merge\_returning\_ctid\_test\.go\)\.
-- [ ] **M0150-0077 — a negative numeric scale is a syntax error** \(filed 2026\-12\-16 by M0149\-0001l; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0077 — a negative numeric scale is a syntax error** \(filed 2026\-12\-16 by M0149\-0001l; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001l
   - `select 1\.5::numeric\(3,\-1\), 15::numeric\(3,\-1\)` raises `syntax error at or near "\-"` on goopg; PG 18\.3 \(negative scale since PG 15\) returns `0 \| 20`, and `create table t\(a numeric\(3,\-1\)\)` declares it\.
   - First step: let the typmod list take a signed integer \(gram.y opt\_type\_modifiers is an expr\_list\), then pack the scale in numeric's 11\-bit signed field \(make\_numeric\_typmod\) in encodeTypmod and its readers\.
+  - 2026\-12\-31: fixed by earlier work\. Casts round to 10^\-s \(1\.5 → 0, 15 → 20, \-15 → \-20\), a column declares numeric\(3,\-1\) with atttypmod 198659 \(make\_numeric\_typmod\), the overflow message uses p \- s digits, and a scale outside \-1000\.\.1000 is refused as in PG\. Pin: TestPort\_NumericNegativeScale \(internal/testport/numeric\_negative\_scale\_test\.go\)\.
 - [ ] **M0150-0078 — upper\(\) of a range returns the range, and pg\_typeof of a range\-array column drops the \[\]** \(filed 2026\-12\-16 by M0149\-0099; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
