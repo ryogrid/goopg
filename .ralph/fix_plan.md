@@ -20758,6 +20758,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 022 path: PG's table sync sends BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ and the slot command directly.
   - Reproduced \(tmp/spsnap-probe.sh <binary>\): BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT a; another session inserts a row; SELECT count\(\*\). PG 18.3 sees the row \(a transaction statement takes no snapshot; the first query does\), goopg does not: dispatchSimpleQueryViaExecutor calls TxnMgr.SnapshotFor before every statement, which pins the RR snapshot. SET and SHOW already match \(their fast paths take none\); SELECT 1 matches since 0069a1. Side effect: CREATE\_REPLICATION\_SLOT ... \(SNAPSHOT 'use'\) after a SAVEPOINT reports "must be called before any query" where PG reports "must not be called in a subtransaction".
+  - 2026\-12\-30 probe at 01fd9683f: BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT a; \(another session inserts a row\); SELECT count\(\*\) still gives 0 \(PG 1\); still open \(engine code\)\.
 - [ ] **M0149-0131 — pg\_lsn \- pg\_lsn is typed bigint; PG's pg\_lsn\_mi returns numeric** \(filed 2026\-12\-09 by M0149\-0013a; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -20766,6 +20767,7 @@ Movement: none — fixed earlier by owner work; pin only\.
     18.3 returns numeric \(pg\_proc.dat pg\_lsn\_mi, prorettype numeric\). The value itself is a string datum
     \(internal/executor/expr.go, the OpSub arm for pg\_lsn\), so only the declared type differs. Check RowDescription
     and a difference beyond the bigint range.
+  - 2026\-12\-30 probe at 01fd9683f: pg\_lsn \- pg\_lsn is still bigint \(\-8\); still open \(engine code\)\.
 - [ ] **M0149-0132 — at shutdown a goopg walsender ends the stream with CopyDone; PG sends CommandComplete COPY 0** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; wire divergence; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -20782,7 +20784,7 @@ Movement: none — fixed earlier by owner work; pin only\.
     goroutines read one socket, the race fixed for walSndDone. PG has one reader: after an ERROR in a streaming
     walsender, WalSndErrorCleanup exits when stopping and otherwise returns to command mode. Resume: make the
     feedback reader stoppable \(a read deadline on the connection\), or end the session as walSndDone now does.
-- [ ] **M0149-0134 — current\_schema\(\) with search\_path = pg\_temp returns nothing; PG creates the temporary namespace and returns its name** \(filed 2026\-12\-09 by AI\-20261209\-094030\-008; nearby, not worked\)
+- [x] **M0149-0134 — current\_schema\(\) with search\_path = pg\_temp returns nothing; PG creates the temporary namespace and returns its name** \(filed 2026\-12\-09 by AI\-20261209\-094030\-008; nearby, not worked\)
   Kind: impl
   Parent: none
   - OWNER PLACEMENT NEEDED. Filed, not selected.
@@ -20791,6 +20793,9 @@ Movement: none — fixed earlier by owner work; pin only\.
     \(namespace.c fetch\_search\_path → AccessTempTableNamespace\), which also sets
     XACT\_FLAGS\_ACCESSEDTEMPNAMESPACE, so the following PREPARE TRANSACTION is refused. Resume: the current\_schema
     builtin and goopg's search\_path handling of `pg_temp`.
+  - 2026\-12\-30 \(closed, already fixed at 01fd9683f\): with search\_path pg\_temp, current\_schema\(\) returns pg\_temp\_N \(the namespace is created\) and a following PREPARE TRANSACTION fails "cannot PREPARE a transaction that has operated on temporary objects", as PG\. Fixed by owner work \(P15\-26\)\.
+  - Pin added: TestPort\_CurrentSchemaCreatesTempNamespace \(internal/testport/current\_schema\_pg\_temp\_pin\_test.go\)\.
+Movement: none — fixed earlier by owner work; pin only\.
 - [ ] **M0149-0135 — regress truncate fails at HEAD: nextval on a dropped sequence loses its LINE / errposition** \(filed 2026\-12\-10 by M0149\-0105; nearby, not worked\)
   Kind: impl
   Movement: regress — truncate pass→failed at HEAD ea788a763 \(2/543\)
@@ -20802,6 +20807,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   - Connected to a database other than postgres, `pg_relation_filepath('t')` returns NULL for a user table, and `pg_relation_filepath('pg_class')` reports base/5/1259. PG 18.3 \(dbsize.c pg\_relation\_filepath\) uses the relation's own database and tablespace: base/<db>/<relfilenode> or pg\_tblspc/…/<db>/….
   - goopg: executor/expr.go evalPgRelationFilepath — relationStorageForOID / seedRelationStorage ignore the session's database. Not on 033's path, since 033 uses pg\_database / tablespace paths only.
+  - 2026\-12\-30 probe at 01fd9683f: in database d2 a user table now gives base/<d2 oid>/<relfilenode>; pg\_relation\_filepath\('pg\_class'\) still gives base/5/1259 \(PG base/<d2 oid>/1259\); still open \(engine code\)\.
 - [ ] **M0149-0137 — a database made by CREATE DATABASE has no plpgsql in pg\_extension** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
   Kind: impl
   Movement: none — catalog row — no plan instrument
@@ -20809,6 +20815,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - In a database made by CREATE DATABASE, `SELECT extname FROM pg_extension` is empty on goopg; PG 18.3 copies template1, so plpgsql \(1.0\) is present in every new database.
   - So pg\_available\_extensions.installed\_version for plpgsql is NULL there too.
   - The registry entry comes from the default database's pg\_extension heap \(initdb/pg\_plpgsql\_bootstrap.go\). CREATE DATABASE does not give the new database a scoped copy \(catalog extensionForDBLocked\).
+  - 2026\-12\-30 probe at 01fd9683f: a new database has plpgsql in pg\_extension — looks fixed; close with a pin in its own loop\.
 - [ ] **M0149-0138 — pg\_basebackup's TEMPORARY replication slot outlives the backup on a goopg server** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
   Kind: impl
   Movement: none — slot lifecycle — no plan instrument
@@ -20823,6 +20830,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Seen on a fresh goopg cluster: `CREATE ROLE r1 LOGIN` twice reports CREATE ROLE both times, and so does a third from another database\. pg\_roles then shows one r1\.
   - PG 18\.3: CreateRole \(user\.c\) raises ERRCODE\_DUPLICATE\_OBJECT "role \"%s\" already exists"\.
   - Found when the 040 port wrongly created repl\_role twice: the PG pairings failed and the goopg pairings did not\. The port is fixed, so 040 no longer depends on this\.
+  - 2026\-12\-30 probe at 01fd9683f: a second CREATE ROLE rr raises `role "rr" already exists` — looks fixed; close with a pin in its own loop\.
 - [ ] **M0149-0141 — pg\_create\_logical\_replication\_slot ignores its twophase argument** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
   Kind: impl
   Movement: none — slot creation — no plan instrument
@@ -20851,6 +20859,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   Origin: P0-E27
   - `select (array_agg(ten))[1:12] from ...` → unsupported expression *parser.ArraySubscriptExpr.
+  - 2026\-12\-30 probe at 01fd9683f: `\(array\_agg\(g\)\)\[1:2\]` returns \{1,2\} — looks fixed; close with a pin in its own loop\.
 - [ ] **M0150-0004 — a subscription's worker never checks that the publisher asked for the password** \(filed 2026\-12\-12 by M0149\-0116\)
   Kind: impl
   Parent: none
@@ -20862,6 +20871,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   Parent: none
   Origin: M0149-0116
   - pg\_typeof\(subowner\) is text and pg\_get\_userbyid\(subowner\) answers "unknown \(OID=0\)", so psql's dRs shows that as the owner; most of the remaining subscription regress mismatch is this column. Same at HEAD before M0149\-0116. First step: the column types in initdb/replication\_views.go \(pubowner declared the same way; its effect was not checked\).
+  - 2026\-12\-30 probe at 01fd9683f \(psql \\gdesc\): subowner and pubowner are oid now — looks fixed; close with a pin in its own loop\.
 - [ ] **M0150-0006 — a goopg standby does not see a view created after it started** \(filed 2026\-12\-13 by M0146\-0161\)
   Kind: impl
   Parent: none
