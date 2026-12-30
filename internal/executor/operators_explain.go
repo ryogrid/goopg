@@ -6460,6 +6460,22 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
 		}
+		if x.Name == parser.JSONIsPredicateFunc && len(x.Args) == 2 {
+			// T_JsonIsPredicate prints as the predicate (M0150-0085).
+			suffix := ""
+			if c, ok := x.Args[1].(*optimizer.StringConst); ok {
+				suffix = c.Value
+			}
+			arg := x.Args[0]
+			if c, ok := arg.(*optimizer.CastExpr); ok && !c.Explicit {
+				arg = c.Operand
+			}
+			text := formatExprQual(arg, reg, qualify)
+			if c, ok := arg.(*optimizer.StringConst); ok && c.Type.Name != "text" {
+				text = quoteLiteral(c.Value) + "::text" // an unknown operand is coerced to text
+			}
+			return "(" + text + " IS JSON" + suffix + ")"
+		}
 		if x.Math != nil && x.Math.Name == "overlaps" && len(x.Args) == 4 {
 			parts := make([]any, 4)
 			for i, a := range x.Args {

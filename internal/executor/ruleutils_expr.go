@@ -969,6 +969,23 @@ func (p *exprPrinter) call(x *parser.FuncCall) (*ruleNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	if name == parser.JSONIsPredicateFunc && x.SQLSyntax && len(args) == 2 {
+		// T_JsonIsPredicate (no pg_proc entry): an unknown operand is text
+		// (transformJsonParseArg), the rest prints as written.
+		suffix := ""
+		if c, ok := x.Args[1].(*parser.StringConst); ok {
+			suffix = c.Value
+		}
+		arg := args[0]
+		if arg.typ == parsefunc.UnknownOID {
+			if arg, err = p.coerce(arg, catalog.OIDText, -1, true); err != nil {
+				return nil, err
+			}
+		}
+		// Printed like a NullTest: parenthesized unless pretty (ruleutils
+		// get_rule_expr T_JsonIsPredicate, PRETTY_PAREN).
+		return boolNode(ruleTest, "IS JSON"+suffix, arg), nil
+	}
 	if x.Name.Schema == "" {
 		n := &ruleNode{kind: ruleKeyword, typmod: -1, name: strings.ToUpper(name), args: args}
 		switch {

@@ -14663,6 +14663,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return NewStringDatum(form.String(s.StringValue())), nil
 		}
+	case parser.JSONIsPredicateFunc:
+		return evalJSONIsPredicate(x, slot, ctx) // IS [NOT] JSON (M0150-0085)
 	case "is_normalized":
 		// is_normalized(text [, form]) — PG: varlena.c:6670 unicode_is_normalized.
 		// Same 1-arg NFC default as normalize() above. M0134-0184.

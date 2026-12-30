@@ -21516,12 +21516,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - First step: the parser/planner operator table — map `?`, `?\|`, `?&` to jsonb\_exists / jsonb\_exists\_any / jsonb\_exists\_all and `^@` to starts\_with\.
   - 2026\-12\-31: fixed by earlier work\. `?`, `?\|`, `?&` and `^@` evaluate on columns and constants \(a top\-level array string element counts for `?`\), NULL in gives NULL, and a GIN index on the column returns the same rows\. Pin: TestPort\_JsonbExistsStartsWithOps \(internal/testport/jsonb\_exists\_starts\_with\_ops\_test\.go\)\.
 
-- [ ] **M0150-0085 — `IS \[NOT\] JSON` is a syntax error** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
+- [x] **M0150-0085 — `IS \[NOT\] JSON` is a syntax error** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: Boolean predicate columns task \(M0122\-0009 lineage\)
   - `select b IS NOT JSON from t` → `syntax error at or near "JSON"`; PG 18\.3 supports `IS \[NOT\] JSON \[VALUE \| ARRAY \| OBJECT \| SCALAR\] \[WITH \| WITHOUT UNIQUE KEYS\]` \(gram\.y json\_predicate, JsonIsPredicate\)\.
   - First step: grammar rule plus a JsonIsPredicate evaluator; read the goyacc playbook §12 first\.
+  - 2026\-12\-31 done: the grammar rules \(gram\.y :15394\) build the keyword\-syntax call "is json"\(x, suffix\) \(parser\.JSONIsPredicateFunc\); jsonIsPredicateArg checks the operand type on exact types in jsonFunctionArgs \(42804\); evalJSONIsPredicate ports ExecEvalJsonIsPredicate; the view printer \(ruleTest\), EXPLAIN and the stored\-expression printer print `\(x IS JSON …\)`; the column label is ?column?\. Pins: TestPort\_JSONIsPredicate, TestParseJSONIsPredicateParity \(12 goldens\)\. Design: docs/design/0150\-0199/m0150\-0085\-is\-json\-predicate\.md\.
+  - Movement: regress sqljson 753→646 \(743→646 against a HEAD build; no case gained a mismatch line\), sqljson\_queryfuncs unchanged\.
+  - Residuals filed as M0150\-0151 with a ledger row\.
 
 - [ ] **M0150-0086 — after a restart, an index on a serial column finds no rows and accepts duplicate keys** \(filed 2026\-12\-16 by M0149\-0029a; S2 — wrong results and a broken unique constraint\)
   Kind: impl
@@ -21950,6 +21953,14 @@ completion path.
   Origin: M0150-0082
   - `COPY p FROM PROGRAM 'printf ...'` raises `COPY to/from PROGRAM is not supported` on goopg; PG 18\.3 runs the command through the shell \(copy\.c / copyfromparse\.c OpenPipeStream, popen\) for a superuser or a member of pg\_execute\_server\_program, reads its stdout for FROM and writes its stdin for TO, and reports a failing command's exit status \(ClosePipeToProgram: `program "…" failed`, DETAIL from wait\_result\_to\_str\)\.
   - First step: in the COPY executor, open the program with os/exec through /bin/sh \-c, stream it as the file source / sink, and check the privilege and exit status as PG does\.
+- [ ] **M0150-0151 — IS JSON residuals: "char" operand, \\u0000 keys under WITH UNIQUE KEYS, quoted internal name** \(filed 2026\-12\-31 by M0150\-0085\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0085
+  - `'a'::"char" IS JSON` is accepted; PG 18\.3 raises 42804 `cannot use type "char" in IS JSON predicate` \("char" has typcategory Z, transformJsonParseArg coerces only category S\)\. goopg's type name "char" is ambiguous with bpchar on some paths, so optimizer\.jsonIsPredicateArg accepts it\.
+  - `'\{"\\u0000":1\}' IS JSON WITH UNIQUE KEYS`: PG's de\-escaping of the key fails and json\_validate returns false; jsonKeysUnique compares the decoded key\.
+  - `"is json"\('x', ''\)` gives `function is json\(unknown, unknown\) does not exist`; PG quotes a name that needs it \(func\_signature\_string\)\.
+  - First step: tell "char" from bpchar in jsonIsPredicateArg by OID; reject a key escape that json de\-escaping refuses in jsonKeysUnique\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
