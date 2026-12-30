@@ -21445,12 +21445,13 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2026\-12\-30 done: pg\_views, pg\_matviews and information\_schema\.views are per\-database virtual views \(internal/executor/view\_catalog\_views\.go viewCatalogViewRows, registered by internal/initdb/view\_catalog\_views\.go\) with pg\_get\_viewdef definitions; the 145 initdb views are listed with NULL definitions; optimizer\.RelationIsUpdatable ports relation\_is\_updatable \(include\_triggers false\) for is\_updatable / is\_insertable\_into\. Pin: TestPort\_ViewCatalogViews\. Design: docs/design/0150\-0199/m0150\-0075\-view\-catalog\-views\.md\.
   - Movement: regress \(vs a HEAD build\) collate 90→76, create\_view 350→346, rangefuncs 201→160, updatable\_views 686→566, xml 1030→1028, rules unchanged; no case gained a mismatch line\. Inventory re\-measured \(older rows also caught earlier drift: rules 1994→2104 is HEAD's own count\)\.
   - Deferred to M0150\-0148 \(ledger row\): system\-view definitions, information\_schema domain types, SQL\-callable pg\_relation\_is\_updatable / pg\_column\_is\_updatable, the postgres\_fdw updatable option; the privilege filter is recorded only \(owner rule\)\.
-- [ ] **M0150-0076 — MERGE … RETURNING ctid is NULL** \(filed 2026\-12\-16 by M0149\-0001h1a84; wrong results; nearby, not worked\)
+- [x] **M0150-0076 — MERGE … RETURNING ctid is NULL** \(filed 2026\-12\-16 by M0149\-0001h1a84; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a84
   - `merge into mt using \(values \(1\),\(2\)\) s\(k\) on mt\.k = s\.k when matched then update set v = 9 when not matched then insert values \(s\.k, 0\) returning merge\_action\(\), mt\.ctid` returns NULL ctids on goopg; PG 18\.3 returns `\(0,2\)` and `\(0,3\)`\.
   - First step: mergeOp\.collectReturningRow — evaluate over returningSlot \(operators\_storage\.go\) with the TID of the tuple each action wrote \(the INSERT ptr, the UPDATE helper's newPtr, the DELETE target's location\)\.
+  - 2026\-12\-31: fixed by earlier work\. RETURNING mt\.ctid gives the written tuple's TID for UPDATE / INSERT / DELETE \(\(0,2\), \(0,3\) as in PG\), and PG 18's old\.ctid / new\.ctid give the versions before and after \(NULL old for INSERT\)\. Pin: TestPort\_MergeReturningCtid \(internal/testport/merge\_returning\_ctid\_test\.go\)\.
 - [ ] **M0150-0077 — a negative numeric scale is a syntax error** \(filed 2026\-12\-16 by M0149\-0001l; valid statement rejected; nearby, not worked\)
   Kind: impl
   Parent: none
