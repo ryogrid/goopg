@@ -6201,6 +6201,33 @@ func (c *InMemory) RestoreUserLanguage(l *UserLanguage) {
 	c.userLanguages = append(c.userLanguages, l)
 }
 
+// LanguageByOID names database dbOid's language oid, built-in or made by
+// CREATE LANGUAGE, and tells whether it is trusted.
+func (c *InMemory) LanguageByOID(dbOid, oid uint32) (name string, trusted, ok bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.languageByOIDLocked(NamespaceDBOid(dbOid), oid)
+}
+
+func (c *InMemory) languageByOIDLocked(db, oid uint32) (name string, trusted, ok bool) {
+	switch oid {
+	case 12:
+		return "internal", false, true
+	case 13:
+		return "c", false, true
+	case 14:
+		return "sql", true, true
+	case 13627:
+		return "plpgsql", true, true
+	}
+	for _, l := range c.userLanguages {
+		if l.DBOid == db && l.OID == oid {
+			return l.Name, l.Trusted, true
+		}
+	}
+	return "", false, false
+}
+
 // DropUserLanguage removes l.
 func (c *InMemory) DropUserLanguage(l *UserLanguage) {
 	c.mu.Lock()
@@ -6237,7 +6264,8 @@ func (c *InMemory) pgLanguageUserRows(dbOid uint32) [][]string {
 		out = append(out, []string{
 			strconv.FormatUint(uint64(l.OID), 10), l.Name, strconv.FormatUint(uint64(l.Owner), 10),
 			"t", trusted, strconv.FormatUint(uint64(l.Handler), 10),
-			strconv.FormatUint(uint64(l.Inline), 10), strconv.FormatUint(uint64(l.Validator), 10), "",
+			strconv.FormatUint(uint64(l.Inline), 10), strconv.FormatUint(uint64(l.Validator), 10),
+			c.objectACLTextLocked(ObjectACLKey(db, l.OID)),
 		})
 	}
 	return out
@@ -12327,7 +12355,14 @@ func (c *InMemory) registerSystemTables() {
 	// CREATE LANGUAGE … HANDLER adds rows of the connection's database.
 	// M0110-0001c.
 	pgLanguage.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
-		return append(builtinLanguageRows(), c.pgLanguageUserRows(dbOid)...)
+		rows := builtinLanguageRows()
+		// GRANT and REVOKE on a built-in language set its lanacl in this
+		// database (M0150-0012a).
+		for _, r := range rows {
+			oid, _ := strconv.ParseUint(r[0], 10, 32)
+			r[8] = c.ObjectACLText(ObjectACLKey(dbOid, uint32(oid)))
+		}
+		return append(rows, c.pgLanguageUserRows(dbOid)...)
 	}
 	pgLanguage.rowsFor = func(c *InMemory) [][]string {
 		return pgLanguage.rowsForDB(c, DefaultDBOid)

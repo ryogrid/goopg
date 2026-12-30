@@ -528,6 +528,12 @@ func (d *foreignDDL) revokeFrom(o *ddlOp, dep catalog.SharedDependency, roles []
 	case pgTypeRelOID:
 		oid, owner, _ := userTypeOwner(d.im, dep.Obj)
 		t = typeACLTarget("", oid, owner)
+	case pgLanguageRelOID:
+		name, _, _ := d.im.LanguageByOID(d.dbOid, dep.Obj)
+		var err error
+		if t, err = languageACLTarget(d.ctx, d.im, name); err != nil {
+			return err
+		}
 	case pgFdwRelOID:
 		t = fdwACLTarget(d.im.LookupForeignDataWrapperByOID(dep.Obj))
 	case pgForeignServerRelOID:

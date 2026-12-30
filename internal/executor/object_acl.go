@@ -153,6 +153,8 @@ func (t aclTarget) className() string {
 		return "type"
 	case ACLDatabase:
 		return "database"
+	case ACLLanguage:
+		return "language"
 	}
 	if t.isSequence() {
 		return "sequence"
@@ -172,7 +174,7 @@ func aclStatementPrivs(oc *parser.ObjectACLChange) (privs uint64, all bool, err 
 		letters = "UC"
 	case "database":
 		letters = "CTc"
-	case "foreign server", "foreign-data wrapper", "type", "domain":
+	case "foreign server", "foreign-data wrapper", "type", "domain", "language":
 		letters = "U"
 	}
 	allowed, _ := aclModeFromPrivLetters(letters)
@@ -396,6 +398,12 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 				return nil, &ExecError{Code: "3D000", Message: fmt.Sprintf("database \"%s\" does not exist", n.Name)}
 			}
 			out = append(out, t)
+		case "language":
+			t, err := languageACLTarget(ctx, im, n.Name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, t)
 		case "type", "domain":
 			t, err := aclNamedType(ctx, im, n, oc.ObjClass == "domain")
 			if err != nil {
@@ -438,6 +446,57 @@ func aclNamedType(ctx *Context, im *catalog.InMemory, n parser.ObjectName, domai
 		return aclTarget{}, unsupported("GRANT and REVOKE are not supported for the built-in type %s", n.Name)
 	}
 	return aclTarget{}, undefinedObject("type \"%s\" does not exist", n.String())
+}
+
+// languageOID is a language of the current database by name: a built-in
+// one or one of CREATE LANGUAGE.
+func languageOID(ctx *Context, im *catalog.InMemory, name string) uint32 {
+	if l, ok := im.LookupUserLanguage(ctx.CurrentDatabaseOid, name); ok {
+		return l.OID
+	}
+	return catalog.LanguageNameToOID(name)
+}
+
+// languageACLTarget is a language for GRANT and REVOKE
+// (ExecGrant_Language_check): only a trusted one has privileges.
+// acldefault gives PUBLIC USAGE. M0150-0012a.
+func languageACLTarget(ctx *Context, im *catalog.InMemory, name string) (aclTarget, error) {
+	oid := languageOID(ctx, im, name)
+	_, trusted, ok := im.LanguageByOID(ctx.CurrentDatabaseOid, oid)
+	if oid == 0 || !ok {
+		return aclTarget{}, undefinedObject("language \"%s\" does not exist", name)
+	}
+	if !trusted {
+		return aclTarget{}, &ExecError{Code: "42809", Message: fmt.Sprintf("language \"%s\" is not trusted", name),
+			Detail: "GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages."}
+	}
+	owner := uint32(catalog.BootstrapSuperuserOID)
+	if l, ok := im.LookupUserLanguage(ctx.CurrentDatabaseOid, name); ok {
+		owner = aclOwnerOrBootstrap(l.Owner)
+	}
+	return aclTarget{obj: ACLObject{Kind: ACLLanguage, OID: oid}, name: name, owner: owner, allowed: "U", worldPrivs: "U"}, nil
+}
+
+// checkLanguageUsage is CreateFunction's and ExecuteDoStmt's check of USAGE
+// on a trusted language for a role that is not a superuser. A language
+// without a stored ACL gives PUBLIC USAGE. M0150-0012a.
+func checkLanguageUsage(ctx *Context, name string) error {
+	if ctx == nil || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	t, err := languageACLTarget(ctx, im, strings.ToLower(name))
+	if err != nil {
+		return nil // an unknown or untrusted language is refused elsewhere
+	}
+	obj := storedACLObject(im, t.key(ctx), aclObject{owner: t.owner, defaultOwner: "U", defaultPublic: "U"})
+	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'U', false}}) {
+		return &ExecError{Code: "42501", Message: "permission denied for language " + t.name}
+	}
+	return nil
 }
 
 func serverACLTarget(s *catalog.ForeignServer) aclTarget {

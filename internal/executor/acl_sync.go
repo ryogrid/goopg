@@ -17,6 +17,7 @@ const (
 	ACLForeignServer
 	ACLType
 	ACLDatabase
+	ACLLanguage
 )
 
 // ACLObject is an object whose ACL a GRANT or REVOKE changed. Name is set for
@@ -69,6 +70,8 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		return resyncDatabaseACLHeapRow(ctx, im, obj.OID)
 	case ACLType:
 		return syncTypeACL(ctx, im, obj.OID)
+	case ACLLanguage:
+		return syncLanguageACL(ctx, im, obj.OID)
 	default:
 		return fmt.Errorf("SyncObjectACL: class %d", obj.Kind)
 	}

@@ -3419,6 +3419,9 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 		return &ExecError{Code: "0A000", Pos: s.Pos(),
 			Message: fmt.Sprintf("DO block language %q is not supported in v0", s.Language)}
 	}
+	if err := checkLanguageUsage(o.ctx, "plpgsql"); err != nil {
+		return err
+	}
 	o.ctx.loadPLpgSQL()
 	r := &catalog.Routine{Name: "inline_code_block", Language: s.Language, Body: s.Body, ReturnType: catalog.Type{Name: "void"}}
 	block, err := plpgsql.ParseFunction(s.Body, outerNames(r))
@@ -17041,6 +17044,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if (lang == "c" || lang == "internal") && o.ctx.NonSuperuserRole != "" {
 		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "permission denied for language " + lang}
 	}
+	if err := checkLanguageUsage(o.ctx, lang); err != nil {
+		return err
+	}
 	if err := checkParameterDefaults(s.Args, false); err != nil {
 		return err
 	}
@@ -17906,6 +17912,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	}
 	if lang != "plpgsql" && lang != "sql" && lang != "c" && lang != "internal" {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("language %q is not supported (Stage B: plpgsql, sql)", s.Language)}
+	}
+	if err := checkLanguageUsage(o.ctx, lang); err != nil {
+		return err
 	}
 	// Validate procedure-invalid attributes.
 	if s.Window {

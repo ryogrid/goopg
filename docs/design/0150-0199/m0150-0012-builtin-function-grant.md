@@ -1,7 +1,7 @@
 # GRANT and REVOKE on a built-in function or aggregate (M0150-0012)
 
-Status: done 2026-12-30 for built-in functions and aggregates; languages
-(M0150-0012a) and tablespaces (M0150-0012b) are still open.
+Status: done 2026-12-30 for built-in functions and aggregates, and for
+languages (M0150-0012a). Tablespaces (M0150-0012b) are still open.
 
 ## Problem
 
@@ -41,12 +41,48 @@ the owner. It then merges the change and writes the row with
   not enforced. `checkBuiltinExecute` checks only the init-ACL functions,
   by name. Enforcement belongs to M0150-0013; it needs the resolved function
   OID at the call site, because names are overloaded.
-- `pg_language.lanacl` (M0150-0012a) and `pg_tablespace.spcacl`
-  (M0150-0012b).
+- `pg_tablespace.spcacl` (M0150-0012b). Its column is declared like the
+  old `lanacl` (`aclitem` with `IsArray`), so it needs the same codec fix
+  described below.
+
+## Languages (M0150-0012a)
+
+PostgreSQL: `ExecGrant_Language_check` refuses an untrusted language
+(42809, "language ... is not trusted"). `acldefault(OBJECT_LANGUAGE)` gives
+USAGE to PUBLIC and to the owner. `CreateFunction` and `ExecuteDoStmt`
+(functioncmds.c) check USAGE on a trusted language with `object_aclcheck`.
+
+goopg:
+
+- `grantObjectClass` (parser) now has a `language` class, so GRANT and
+  REVOKE ON LANGUAGE become an `ObjectACLChange`. Before this, the statement
+  was a no-op that reported success.
+- `languageACLTarget` (`object_acl.go`) resolves a built-in language
+  (internal, c, sql, plpgsql) or a CREATE LANGUAGE one. It refuses an
+  untrusted language.
+- `syncLanguageACL` / `writeLanguageRow` (`sys_pg_language.go`) rewrite the
+  `pg_language` heap row with the stored `lanacl`, for built-in rows too
+  (`builtinLanguages` mirrors the bootstrap rows).
+- The virtual `pg_language` (`catalog.go`) shows the store's ACL. The
+  restart reload reads `lanacl` (`acl_reload.go`).
+- `lanacl` was declared as `aclitem` with `IsArray`. That type has the text
+  array codec, which cannot decode what the binary ACL encoder writes
+  ("truncated array text element body"). The row was then dropped at reload
+  as if it had a legacy layout. It is now `aclitem[]`, like `proacl`,
+  `nspacl`, `fdwacl` and `srvacl`.
+- pg_shdepend lists a language's grantees with the description
+  `language <name>`, so DROP ROLE and DROP OWNED handle them.
+- `checkLanguageUsage` runs at CREATE FUNCTION, CREATE PROCEDURE and DO.
+
+Not done: the owner of a CREATE LANGUAGE language is not in pg_shdepend.
+CREATE TRANSFORM's USAGE check (functioncmds.c CreateTransform) is missing.
 
 ## Test
 
 `TestPort_GrantOnBuiltinWithNullProacl` (`internal/testport`): GRANT, GRANT
 WITH GRANT OPTION on an aggregate, REVOKE FROM PUBLIC, and a rolled-back
 GRANT. It checks before and after a restart, and checks that another
-database's rows stay NULL.
+database's rows stay NULL. `TestPort_GrantOnLanguage`: lanacl, the
+untrusted, unknown-language and wrong-privilege errors, the USAGE check of
+DO and CREATE FUNCTION, DROP ROLE and DROP OWNED, before and after a
+restart.

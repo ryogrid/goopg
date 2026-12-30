@@ -493,7 +493,7 @@ func grantObjectClass(toks []Token) (class string, allInSchema bool, n int) {
 		return ""
 	}
 	switch w := word(0); w {
-	case "table", "sequence", "schema", "function", "procedure", "routine":
+	case "table", "sequence", "schema", "function", "procedure", "routine", "language":
 		return w, false, 1
 	case "foreign":
 		if word(1) == "server" {
