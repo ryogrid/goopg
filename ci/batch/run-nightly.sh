@@ -192,12 +192,23 @@ commit_and_push_logs() {
         progress "RUN" "log-push: no changes in batch log files — nothing to commit"
         return 0
     fi
+    # Area label `ci`: the commit-msg hook (active whenever RALPH_LOOP=1 is in
+    # the environment, which the scheduler's is) only accepts
+    # docs|analysis|ralph|scripts|ci|bench|test for a commit with no engine
+    # files. The old `chore(ci)` subject was rejected on every retry, while
+    # this function still reported "committed + pushed" (2026-12-31,
+    # git-logs-push.log of run 20261231-000000).
+    local committed=0
     for try in 1 2 3 4 5; do
-        git -C "${REPO_ROOT}" commit \
-            -m "chore(ci): nightly batch ${RUN_ID} logs (action-items, launch, scheduler, history)" \
-            -- "${paths[@]}" >>"${glog}" 2>&1 && break
+        if git -C "${REPO_ROOT}" commit \
+            -m "ci(nightly): batch ${RUN_ID} logs (action-items, launch, scheduler, history)" \
+            -- "${paths[@]}" >>"${glog}" 2>&1; then committed=1; break; fi
         sleep 3
     done
+    if [[ ${committed} -ne 1 ]]; then
+        progress "RUN" "log-push: commit FAILED after retries — logs left staged; see ${glog#${REPO_ROOT}/}"
+        return 0
+    fi
     local pushed=0
     for try in 1 2 3 4 5; do
         if git -C "${REPO_ROOT}" push origin "${branch}" >>"${glog}" 2>&1; then pushed=1; break; fi
