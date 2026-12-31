@@ -83,6 +83,10 @@ HARNESS_SUFFIXES = (
     "scripts/ralph-precommit-test.sh",
     "scripts/lib/smoke-reuse.sh",
     "scripts/smoke-reuse-test.sh",
+    # affected-package selection (2027-01-01): a loop that could edit the
+    # selector could shrink the units gate to nothing.
+    "scripts/affected-packages.sh",
+    "scripts/affected-packages-test.sh",
     ".git/config",
 )
 

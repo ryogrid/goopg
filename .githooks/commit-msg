@@ -373,6 +373,20 @@ except Exception: print("")' "$1" "$2"
       errors+=("gate stamp $gate.json is for code_tree ${s_tree:-<none>}, but the committed internal/ cmd/ go.mod go.sum index hashes to $tree. Re-run $gate with the staged content (stage first, then run the gate, then commit the same index).")
       return
     fi
+    # Affected-package selection (2027-01-01): a units PASS whose recorded
+    # selection is empty must never cover an engine commit (units_needed
+    # is exactly the predicate the units gate itself uses to FAIL such a
+    # run; this is the hook-side belt to that brace). Stamps written before
+    # the selection field existed have no selection and are judged by
+    # code_tree alone, as before.
+    if [ "$gate" = units ] && [ "$units_needed" -eq 1 ]; then
+      s_sel="$(stamp_field "$f" selection)"
+      case "$s_sel" in
+        empty:*)
+          errors+=("gate stamp units.json records an EMPTY affected-package selection ($s_sel) but engine files are staged. Re-run RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh on the staged content.")
+          return ;;
+      esac
+    fi
     case "$s_res" in
       PASS) ;;
       SKIP-BLOCKED)
