@@ -72,7 +72,7 @@ func runScan(t *testing.T, ctx *Context, sql string, limit int, borrow bool, cha
 }
 
 func forceJit(t testing.TB, ctx *Context) (on, off func()) {
-	t.Cleanup(jit.ReplaceProvider(jit.Interpreter{}))
+	t.Cleanup(jit.ReplaceProvider(testJitProvider))
 	open := jit.OpenContexts()
 	t.Cleanup(func() {
 		if n := jit.OpenContexts() - open; n != 0 {

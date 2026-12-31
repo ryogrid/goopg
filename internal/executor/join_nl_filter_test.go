@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/jit"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -21,9 +22,15 @@ type nlFilterCase struct {
 	analyze      bool // with the counters of EXPLAIN ANALYZE
 }
 
-// run returns all that can be seen of the join, and whether the filter was used.
-func (c *nlFilterCase) run(t *testing.T) (seen []string, used bool) {
+// run returns all that can be seen of the join, and whether the filter, or a kernel for
+// it if withJit is set, was used.
+func (c *nlFilterCase) run(t *testing.T, withJit bool) (seen []string, used bool) {
 	t.Helper()
+	ctx := &Context{WorkMem: c.workMem}
+	if withJit {
+		ctx.jit = jit.New(jit.PGJIT_PERFORM | jit.PGJIT_EXPR | jit.PGJIT_DEFORM)
+		defer ctx.EndJit()
+	}
 	left := &rowsOp{rows: c.outer, schema: nlFilterSchema(&c.plan, 0)}
 	child := newCountingOp(c.inner, nlFilterSchema(&c.plan, 2))
 	var right Operator = newMaterializeOp(child)
@@ -38,7 +45,7 @@ func (c *nlFilterCase) run(t *testing.T) (seen []string, used bool) {
 	if c.analyze {
 		o.setJoinFilterRemoveCounter(&removed)
 	}
-	if err := o.Open(&Context{WorkMem: c.workMem}); err != nil {
+	if err := o.Open(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for c.limit == 0 || len(seen) < c.limit {
@@ -64,18 +71,22 @@ func (c *nlFilterCase) run(t *testing.T) (seen []string, used bool) {
 	if f := o.nlStream.filter; f != nil {
 		used = len(f.keys) > 0
 	}
+	if j := o.nlStream.jit; j != nil {
+		used = j.rows > 0 && !j.off
+	}
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return append(seen, fmt.Sprintf("child read %d, removed %d, inner rows %d, loops %d", child.nexts, removed, st.rowsOut, st.loops)), used
 }
 
-func (c *nlFilterCase) compare(t *testing.T) (used bool) {
+func (c *nlFilterCase) compare(t *testing.T, withJit bool) (used bool) {
 	t.Helper()
-	got, used := c.run(t)
+	defer func(old bool) { nlFilterDisabled = old }(nlFilterDisabled)
+	nlFilterDisabled = withJit
+	got, used := c.run(t, withJit)
 	nlFilterDisabled = true
-	defer func() { nlFilterDisabled = false }()
-	want, _ := c.run(t)
+	want, _ := c.run(t, false)
 	if !slices.Equal(got, want) {
 		i := 0
 		for i < len(got) && i < len(want) && got[i] == want[i] {
@@ -113,7 +124,15 @@ func binary2(op parser.OpCode, l, r optimizer.Expr) optimizer.Expr {
 // TestNLFilterAgrees runs random joins of all kinds with and without the filter: the rows
 // and their order, the error that ends the join, what was read of the inner side, and the
 // counts of EXPLAIN ANALYZE have to be the same.
-func TestNLFilterAgrees(t *testing.T) {
+func TestNLFilterAgrees(t *testing.T) { testNLJoins(t, false) }
+
+// The same joins with a kernel, which has no part in the first pairs.
+func TestNLJitAgrees(t *testing.T) {
+	useJoinKernels(t, 70)
+	testNLJoins(t, true)
+}
+
+func testNLJoins(t *testing.T, withJit bool) {
 	rng := rand.New(rand.NewSource(1))
 	dec := func(m int64, scale int16) Datum { return Datum{Kind: KindNumeric, Int: m, Scale: scale} }
 	pick := func(vals ...Datum) func() Datum { return func() Datum { return vals[rng.Intn(len(vals))] } }
@@ -173,7 +192,11 @@ func TestNLFilterAgrees(t *testing.T) {
 						l, r = r, l
 					}
 					c := nlFilterCase{plan: optimizer.Join{Type: j.typ, Algo: optimizer.JoinAlgoNestedLoop, InnerUnique: j.unique, NoMatch: j.noMatch}}
-					c.plan.Predicate = binary2(parser.OpEq, l, r)
+					op := parser.OpEq
+					if withJit {
+						op = []parser.OpCode{parser.OpEq, parser.OpNe, parser.OpLt, parser.OpGe}[rng.Intn(4)]
+					}
+					c.plan.Predicate = binary2(op, l, r)
 					lv, rv := nlFilterCol(1, "int4", 0), nlFilterCol(3, "int4", 0)
 					// It raises an error if both are equal.
 					fails := binary2(parser.OpGt, binary2(parser.OpDiv, lv, binary2(parser.OpSub, lv, rv)), &optimizer.IntegerConst{Value: 0})
@@ -204,7 +227,7 @@ func TestNLFilterAgrees(t *testing.T) {
 					if rng.Intn(4) == 0 {
 						c.limit = 1 + rng.Intn(30)
 					}
-					if c.compare(t) {
+					if c.compare(t, withJit) {
 						used = true
 					}
 				}
@@ -220,11 +243,11 @@ func TestNLFilterAgrees(t *testing.T) {
 func TestNLFilterNotInFirstPass(t *testing.T) {
 	c := nlFilterCase{outer: seqRows(1, "l"), inner: seqRows(3000, "r")}
 	c.plan = *nlJoinPlan(optimizer.JoinTypeInner, 2)
-	if _, used := c.run(t); used {
+	if _, used := c.run(t, false); used {
 		t.Error("the filter was filled for one outer row")
 	}
 	c.outer = seqRows(2, "l")
-	if _, used := c.run(t); !used {
+	if _, used := c.run(t, false); !used {
 		t.Error("the filter was not used")
 	}
 }
@@ -244,10 +267,10 @@ func TestNLFilterWorkMem(t *testing.T) {
 		used    bool
 	}{{size - 1, false}, {size, false}, {size + 3000*nlFilterRowBytes - 1, false}, {size + 3000*nlFilterRowBytes, true}} {
 		c.workMem = x.workMem
-		if _, used := c.run(t); used != x.used {
+		if _, used := c.run(t, false); used != x.used {
 			t.Errorf("used with %d bytes for %d: %v", x.workMem, size, used)
 		}
-		c.compare(t)
+		c.compare(t, false)
 	}
 }
 

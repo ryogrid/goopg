@@ -405,6 +405,7 @@ type joinOp struct {
 	// non-lateral NL join; see join_nl_stream.go. Its presence is what routes
 	// Next away from the eager path, exactly as mergeStream does for merge.
 	nlStream *nlJoinStream
+	nlJit    *nlJit // kept over the runs of the join
 
 	// M0127-P4.4 (07 §4): the streaming LATERAL join. Non-nil for every
 	// `Join.Lateral` join; see join_lateral_stream.go. It was the last operator
@@ -2356,6 +2357,7 @@ func (o *joinOp) Close() error {
 	o.releaseBatches()
 	o.closeMergeStream()
 	o.closeNLStream()
+	o.closeNLJit()
 	o.closeLateralStream()
 	o.lazyHash = nil
 	o.lazyIntHash = nil

@@ -123,6 +123,7 @@ type nlJoinStream struct {
 	// filter finds the cached inner rows that can match; nil without one. innerStats is
 	// the node that counts them for EXPLAIN ANALYZE, or nil.
 	filter     *nlFilter
+	jit        *nlJit // nil without a kernel, and with a filter
 	innerStats *instrumentedOp
 
 	sweepIdx int
@@ -241,7 +242,10 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		fillInner: o.plan.Type == optimizer.JoinTypeRight || o.plan.Type == optimizer.JoinTypeFull,
 	}
 	m.armOuterDefer()
-	if m.filter = newNLFilter(o, mat, m.lw); m.filter != nil && inner == o.right {
+	if m.filter = newNLFilter(o, mat, m.lw); m.filter == nil {
+		m.jit = newNLJit(o, mat, m.lw)
+	}
+	if inner == o.right {
 		m.innerStats = nlInnerStats(o.right)
 	}
 	o.nlStream = m
@@ -477,14 +481,27 @@ func (m *nlJoinStream) stepOuter() (Row, bool, error) {
 	if m.filter != nil {
 		m.filter.ready = false
 	}
+	if m.jit != nil {
+		m.jit.loaded = false
+	}
 	m.phase = nlPhaseInner
 	return nil, false, nil
 }
 
 // stepInner advances the inner scan by one tuple for the current outer tuple.
 func (m *nlJoinStream) stepInner() (Row, bool, error) {
-	if f := m.filter; f != nil && !f.off && m.innerIdx < m.mat.buf.count && !m.skipInner() {
-		return nil, false, nil
+	passes := false // the join filter is known to be true
+	if m.innerIdx < m.mat.cached() {
+		found := true
+		var err error
+		if m.filter != nil && !m.filter.off {
+			found = m.skipInner()
+		} else if m.jit != nil {
+			found, passes, err = m.judgeInner()
+		}
+		if !found || err != nil {
+			return nil, false, err
+		}
 	}
 	slot, err := m.inner.Next()
 	if err == EOF {
@@ -499,11 +516,11 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 	if m.rw == 0 && len(inner) > 0 {
 		m.rw = len(inner)
 	}
-	match, err := m.pairMatches(inner)
-	if err != nil {
+	if passes {
+		m.setPair(inner)
+	} else if match, err := m.pairMatches(inner); err != nil {
 		return nil, false, err
-	}
-	if !match {
+	} else if !match {
 		// A NULL predicate result counts as no-match (joinPredicateMatch),
 		// which is exactly the semi/anti contract too.
 		return nil, false, nil
@@ -636,6 +653,11 @@ func (m *nlJoinStream) drainInner() error {
 // nested loops re-copied a wide outer row for each of thousands of inner
 // tuples — 10 % of its instructions in memmove (M0122-0012 slice 65).
 func (m *nlJoinStream) pairMatches(inner Row) (bool, error) {
+	m.setPair(inner)
+	return m.o.joinPredicateMatch(m.pair)
+}
+
+func (m *nlJoinStream) setPair(inner Row) {
 	ow := len(m.outerRow)
 	n := ow + len(inner)
 	if cap(m.pair) < n {
@@ -648,7 +670,6 @@ func (m *nlJoinStream) pairMatches(inner Row) (bool, error) {
 		m.pairOuterValid = true
 	}
 	copy(m.pair[ow:], inner)
-	return m.o.joinPredicateMatch(m.pair)
 }
 
 // markInner records that inner ordinal j matched. Ordinals arrive in order on

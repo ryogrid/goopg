@@ -103,7 +103,7 @@ func (o *joinOp) isIntColumn(i, lw int) bool {
 		return false
 	}
 	switch s[i].Type.Name {
-	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
+	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint", "smallserial", "serial", "bigserial":
 		return true
 	}
 	return false
@@ -221,15 +221,7 @@ func (m *nlJoinStream) skipInner() bool {
 		f.ready, f.null = true, f.tag == 0
 	}
 	to := f.next(at)
-	if n := to - at; n > 0 {
-		m.innerIdx, m.mat.pos = to, to
-		if m.o.joinFilterRemoved != nil {
-			*m.o.joinFilterRemoved += int64(n)
-		}
-		if m.innerStats != nil {
-			m.innerStats.skipped(n)
-		}
-	}
+	m.rejectInner(to)
 	f.looked += to - at
 	if to == len(f.keys) || f.keys[to] != f.key || f.null {
 		return false
@@ -243,6 +235,22 @@ func (m *nlJoinStream) skipInner() bool {
 		f.looked, f.found = 0, 0
 	}
 	return true
+}
+
+// rejectInner passes over the cached rows before number to, for which the join filter is
+// not true.
+func (m *nlJoinStream) rejectInner(to int) {
+	n := to - m.innerIdx
+	if n == 0 {
+		return
+	}
+	m.innerIdx, m.mat.pos = to, to
+	if m.o.joinFilterRemoved != nil {
+		*m.o.joinFilterRemoved += int64(n)
+	}
+	if m.innerStats != nil {
+		m.innerStats.skipped(n)
+	}
 }
 
 // nlInnerStats returns the node under EXPLAIN ANALYZE that counts the rows of the inner
