@@ -11,25 +11,25 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 - [x] T0.2 Design documents
 - [x] T0.3 Agent review of the design: 2 reviews, 40 findings, all worked in (`docs/design/jit/review-20261231.md`)
 - [x] T0.4 PostgreSQL 18.3 with LLVM in a private prefix, as a reference for EXPLAIN and for the gain
-- [~] T0.5 `scripts/jit-bench.sh`
+- [x] T0.5 `scripts/jit-bench.sh` (goopg and PG, both workloads; report, digests)
 - [ ] T0.6 Baseline: TPC-H and TPC-DS, goopg; PG with JIT off and on
 
 ## P1 Second build
 
-- [ ] T1.1 Shims `internal/port/gls` and `runtimeshim` for Go 1.27; tests under 1.27
-- [ ] T1.2 `cmd/goopg` body moved to `internal/goopgmain`
-- [ ] T1.3 Nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh` (starts under `env -i`), licence notice
-- [ ] T1.4 One helper for the server binary in tests and scripts
-- [ ] T1.5 Hooks count `jit/` as code; `scripts/jit-gate.sh`; nightly stage
+- [~] T1.1 Shims `internal/port/gls` and `runtimeshim` for Go 1.27; tests under 1.27
+- [~] T1.2 `cmd/goopg` body moved to `internal/goopgmain`
+- [~] T1.3 Nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh` (starts under `env -i`), licence notice
+- [~] T1.4 One helper for the server binary in tests and scripts
+- [~] T1.5 Hooks count `jit/` as code; `scripts/jit-gate.sh`; nightly stage
 - [ ] T1.6 JIT binary with `jit = off` against the default binary: tests and speed
 
 ## P2 Provider-independent layer
 
-- [ ] T2.1 `internal/jit`: flags, `Provider`, `Register`, `Context`, lifetime, `Instrumentation`
-- [ ] T2.2 Settings read at executor start (with -1), top-level cost, workers get the context
-- [ ] T2.3 `pg_jit_available()`
-- [ ] T2.4 EXPLAIN block: text, JSON, XML, YAML; plain EXPLAIN
-- [ ] T2.5 Ledger rows for what is out of scope
+- [~] T2.1 `internal/jit`: flags, `Provider`, `Register`, `Context`, lifetime, `Instrumentation`
+- [~] T2.2 Settings read at executor start (with -1), top-level cost, workers get the context
+- [~] T2.3 `pg_jit_available()`
+- [~] T2.4 EXPLAIN block: text, JSON, XML, YAML; plain EXPLAIN
+- [~] T2.5 Ledger rows for what is out of scope
 
 ## P3 Programs
 
