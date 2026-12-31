@@ -96,11 +96,18 @@
 #   SF025_NO_BUILD=1         keep the binary already at GOOPG_BIN instead of
 #                           rebuilding from the tree (bisect probes); the report
 #                           says its provenance is unknown — see sf025_ensure_bin
+#   GOOPG_TEST_BINARY=<path> run this server binary (as the Go tests do) for the
+#                           whole run and build nothing, e.g. bin/goopg-jit. It
+#                           overrides GOOPG_BIN. Such a sweep is no evidence for
+#                           the tree, so it writes no gate stamp.
 #   GOOPG_BIN=<path>        build/run this binary. Default is the lane-private
 #                           tmp/goopg-sf025-bin (METHODLOGY3 04-actions H1(c)):
 #                           the old default was the SHARED tmp/goopg-bench-bin,
 #                           and rebuilding it under the live :65433 server left
 #                           that server's /proc/<pid>/exe "(deleted)".
+#   SF025_CG_UNIT=<name>    memory-cap scope of the server (default goopg-tpcds-sf025);
+#                           give another worktree its own, the start stops a scope
+#                           of the same name
 #   SF025_LOG=<path>        server + plan-channel log. Default (unset) is a
 #                           per-run file bench/tpcds/runtime_goopg/goopg.sf025-
 #                           <ts>.log, pruned to the 10 newest — the shared
@@ -126,6 +133,13 @@ cd "${REPO_ROOT}"
 # caller GOOPG_BIN still wins. (env_tpcds.sh's own default is now the
 # lane-private tmp/goopg-tpcds-bin; the nightly stage uses its own.)
 GOOPG_BIN="${GOOPG_BIN:-${REPO_ROOT}/tmp/goopg-sf025-bin}"
+if [[ -n "${GOOPG_TEST_BINARY:-}" ]]; then
+    # A relative path is taken from the repository root (internal/testutil/serverbin).
+    GOOPG_BIN="${GOOPG_TEST_BINARY}"
+    [[ "${GOOPG_BIN}" == /* ]] || GOOPG_BIN="${REPO_ROOT}/${GOOPG_BIN}"
+    [[ -x "${GOOPG_BIN}" ]] || { echo "FATAL: GOOPG_TEST_BINARY=${GOOPG_TEST_BINARY} is not executable" >&2; exit 1; }
+    SF025_NO_BUILD=1
+fi
 # SF025 log rotation (owner item filed 2026-10-30 under M0122-0014): capture a
 # caller's SF025_LOG BEFORE sourcing env_tpcds.sh — its `${SF025_LOG:-…}`
 # default is indistinguishable from a caller value after the source.
@@ -192,7 +206,7 @@ ORACLE_TIMEOUT="${ORACLE_TIMEOUT:-600}"
 # and the SAME normalisation, so "same ck" means "same answer" and nothing else.
 CKSUM="${SCRIPT_DIR}/tpcds-result-checksum.py"
 TIMEOUT_SEC="${TIMEOUT_SEC:-300}"
-CG_UNIT="goopg-tpcds-sf025"
+CG_UNIT="${SF025_CG_UNIT:-goopg-tpcds-sf025}"
 
 # dsqgen artefacts that fail on upstream PG too. Empty since M0146-0140:
 # Q36/Q70/Q86 failed only because tpcds-setup.sh's subquery wrapper swallowed
@@ -379,6 +393,7 @@ sf025_ensure_bin() {
     if [[ "${SF025_NO_BUILD:-0}" == "1" ]]; then
         [[ -x "${GOOPG_BIN}" ]] || die "SF025_NO_BUILD=1 but ${GOOPG_BIN} is not executable"
         built="PRE-EXISTING, NOT BUILT BY THIS RUN (SF025_NO_BUILD=1) — provenance unknown"
+        [[ -z "${GOOPG_TEST_BINARY:-}" ]] || built="GIVEN BINARY ${GOOPG_BIN} (GOOPG_TEST_BINARY) — not built by this run"
     else
         # Refuse to clobber the SHARED default while a foreign bench harness owns
         # the host: the nightly runs servers from this exact file for hours and
@@ -461,6 +476,8 @@ sf025_guard_engine_stable() {
     now_sha=$(bench_engine_bin_sha "${GOOPG_BIN}")
     if [[ "${now_id}" != "${sf025_engine_id_at_start}" ]]; then
         msg="      *** SWEEP VOID: engine source changed mid-sweep (engine-id ${sf025_engine_id_at_start} -> ${now_id}); verdicts before and after this restart are not one measurement ***"
+    elif [[ "${now_sha}" != "${sf025_bin_sha_at_start}" && -n "${GOOPG_TEST_BINARY:-}" ]]; then
+        msg="      *** SWEEP VOID: the given binary ${GOOPG_BIN} changed mid-sweep (${sf025_bin_sha_at_start} -> ${now_sha}) ***"
     elif [[ "${now_sha}" != "${sf025_bin_sha_at_start}" ]]; then
         msg="      (engine source unchanged; ${GOOPG_BIN} image re-built ${sf025_bin_sha_at_start} -> ${now_sha} — docs/tracker commit, not a code change)"
     fi
@@ -1150,8 +1167,9 @@ load-pg)     cmd_load_pg ;;
 load-goopg)  cmd_load_goopg ;;
 oracle)      cmd_oracle ;;
 sweep)
-    # Stamp only the FULL gate: a QUERIES= subset is a probe, not a gate result.
-    if [[ -z "${QUERIES:-}" ]]; then
+    # Stamp only the FULL gate: a QUERIES= subset is a probe, not a gate result,
+    # and a given binary (GOOPG_TEST_BINARY) is not the build of this tree.
+    if [[ -z "${QUERIES:-}" && -z "${GOOPG_TEST_BINARY:-}" ]]; then
         sf025_stamp_on_exit() {
             local rc=$? res
             res="$(gate_stamp_result_for_rc "${rc}" 3)"

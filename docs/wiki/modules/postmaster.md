@@ -281,7 +281,7 @@ sequenceDiagram
   `storage` (+`file`, `lmgr`), `access/transam` (+`multixact`, `xlog`,
   `control`), `backup`, `replication`, `postmaster/autovacuum`, `utils/*`,
   `port/gls`. Hands off `parser.Parse → optimizer.Plan → executor.BuildFastIterator`.
-- **Used by** `cmd/goopg/main.go`, `internal/replication/*`,
+- **Used by** `internal/goopgmain/main.go`, `internal/replication/*`,
   `internal/backup/basebackup.go`. The executor wires callbacks back into
   `Server` (`CancelBackend`, `QueueNotify`, `PLpgSQLCommitChain`, …).
 

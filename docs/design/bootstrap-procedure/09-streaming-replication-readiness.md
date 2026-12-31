@@ -159,7 +159,7 @@ A standby attaching after a promotion follows the chain by reading
 file is FATAL inside `validateRecoveryParameters`.
 
 The goopg promotion path already calls `wal.WriteHistory` from
-`cmd/goopg/standby.go:279`; what is missing is the call from a
+`internal/goopgmain/standby.go:279`; what is missing is the call from a
 *primary-initiated* promotion (i.e., a goopg primary that itself was
 promoted from a former standby and now needs to advertise its new
 TLI to downstream standbys). See "What goopg must produce" below.
@@ -301,7 +301,7 @@ above, the following are missing or partial:
 | `standby.signal` create / detect / remove helpers | `done` | `internal/initdb/standby.go:29-86` (`StandbySignalFile`, `IsStandby`, `CreateStandbySignal`, `RemoveStandbySignal`) | — |
 | `recovery.signal` constant + handling | `partial` | `internal/initdb/standby.go:35` declares the constant; no create / detect path. | Wire `RecoverySignalFile` into the startup decision tree (`open.go:977`) once archive-recovery support lands; not needed for streaming. |
 | Timeline-history file writer | `done` | `internal/wal/timeline_history.go:121` (`WriteHistory`) — atomic `tmp` + `rename`, mode `0o600`. | — |
-| Timeline-history caller on standby promotion | `done` | `cmd/goopg/standby.go:279` (`runPromote` → `finalizePromotion`) reads parent history, appends `{TLI, SwitchLSN, "no recovery target specified"}`, writes new history. | — |
+| Timeline-history caller on standby promotion | `done` | `internal/goopgmain/standby.go:279` (`runPromote` → `finalizePromotion`) reads parent history, appends `{TLI, SwitchLSN, "no recovery target specified"}`, writes new history. | — |
 | Timeline-history caller on **primary** promotion (rare; PITR or `pg_promote()` against a primary that came up from crash recovery) | `missing` | none. | Add a hook in the (future) `internal/wal/recovery.go` end-of-recovery path that calls `wal.WriteHistory` if the running mode transitions to `DB_IN_PRODUCTION` with a new TLI. |
 | Replication-slot directory layout | `partial` | `internal/wal/slots.go:101-130` (`OpenSlots`) creates `pg_replslot/` at mode `0o700` and reads existing slot files. | — |
 | Slot file format (PG-compatible binary) | `missing` | `internal/wal/slots.go:393` (`writeSlotLocked`) writes JSON; PG18's `RestoreSlotFromDisk` will FATAL on `cp.magic != SLOT_MAGIC`. | Add a binary encoder mirroring `ReplicationSlotOnDisk`: 4-byte magic `0x1051CA1`, 4-byte CRC32C placeholder, 4-byte version `5`, 4-byte length, then `ReplicationSlotPersistentData` body. Compute the CRC32C over bytes `[8 .. end]`. Atomic `state.tmp` → `rename → state`, `fsync` both file and parent dir. New file: `internal/wal/slots_pg.go`. |

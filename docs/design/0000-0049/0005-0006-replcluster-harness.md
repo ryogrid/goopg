@@ -58,7 +58,7 @@ needed to bring up a primary→standby pair from scratch.
 5. Stamp the standby with `standby.signal` and append
    `primary_conninfo = 'host=… port=…'` + `primary_slot_name = '…'`
    to its `postgresql.conf`. The auto-discover change in
-   `cmd/goopg/main.go` ensures the standby actually reads them.
+   `internal/goopgmain/main.go` ensures the standby actually reads them.
 6. Restart the primary, then start the standby. The auto-spawned
    walreceiver dials the primary, the slot becomes active, and
    WAL streams.
@@ -90,7 +90,7 @@ seconds to bring up).
 `TestReplClusterNewValidates` is the cheap argument-validation
 guard.
 
-### `cmd/goopg/main.go` — auto-discover postgresql.conf
+### `internal/goopgmain/main.go` — auto-discover postgresql.conf
 
 When `runStart` sees `-D <dir>` and `-config` is empty, it now
 checks for `<dir>/postgresql.conf` and uses it if present. This is

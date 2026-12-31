@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
@@ -62,11 +63,9 @@ func oldPartitions(t *testing.T) string {
 // buildGoopg returns the path of a goopg binary.
 func buildGoopg(t *testing.T, repo string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "goopg")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/goopg")
-	cmd.Dir = repo
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
+	bin, err := serverbin.Path(repo)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return bin
 }

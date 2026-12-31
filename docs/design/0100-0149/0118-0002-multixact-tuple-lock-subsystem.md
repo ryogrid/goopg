@@ -210,7 +210,7 @@ visibility — the only consumer that must become multixact-aware is the row-loc
 path itself. This is what bounds the change to `stampLockInner` and keeps the
 single-holder fast path byte-identical.
 
-The `Store` is process-shared: instantiated once in `cmd/goopg/main.go`
+The `Store` is process-shared: instantiated once in `internal/goopgmain/main.go`
 (`multixact.NewStore()`), carried on `server.Config.MultiXact`, and plumbed into
 every `executor.Context` by the dispatch paths. A nil store disables the
 multixact path entirely, preserving single-holder behaviour for tests and any
@@ -291,7 +291,7 @@ The last read consumers live in package `storage`, which **cannot** import
 `internal/multixact` — `multixact` imports `storage`, so a direct dependency would
 cycle. Instead `storage` exposes a process-level resolver hook
 `storage.ResolveMultiUpdater` (in `heap.go`, beside `IsHeapTupleXmaxMulti`), wired
-once from the process-shared `multixact.Store` in `cmd/goopg/main.go` right after
+once from the process-shared `multixact.Store` in `internal/goopgmain/main.go` right after
 the store is created. It returns `(updater TransactionID, hasUpdater bool, resolved
 bool)`, mirroring `Store.Members` + `multixact.GetUpdateXid`:
 
@@ -1187,7 +1187,7 @@ verified primitive:
      slice threads them). See *Hot-path wiring slice 2 (continued)* above.
    - ✅ `storage` vacuum read consumers (`freeze.go` / `prune.go`; `vm.go`
      conservative, no change) are multixact-aware via the `storage.ResolveMultiUpdater`
-     hook wired from `cmd/goopg/main.go` — see *Hot-path wiring slice 2 (continued, 2)*
+     hook wired from `internal/goopgmain/main.go` — see *Hot-path wiring slice 2 (continued, 2)*
      above.
    - ✅ `mvcc.TupleVisibleSubxact` (the **main sequential-scan** / FK / `MERGE` / DDL
      visibility twin of `TupleVisible`) is multixact-aware — see *Hot-path wiring

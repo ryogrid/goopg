@@ -152,7 +152,7 @@ authentication/configuration loops that don't need storage.
 - `internal/initdb/open_test.go` — happy-path Open, missing-dir
   diagnostic, uninitialized-dir diagnostic, version-mismatch
   guard, idempotent Close.
-- `cmd/goopg/main_test.go` — CLI integration: `goopg init -D
+- `internal/goopgmain/main_test.go` — CLI integration: `goopg init -D
   <tmp>` materialises the layout; `goopg init` without `-D`
   exits 2 with a `-D` diagnostic.
 

@@ -36,7 +36,7 @@ there. The gaps:
 
 ## Standby from backup\_label \(M0149\-0021a\)
 
-- **Start position**: at standby start, `startStandbyFromBackupLabel` \(cmd/goopg/standby.go\) reads backup\_label and
+- **Start position**: at standby start, `startStandbyFromBackupLabel` \(internal/goopgmain/standby.go\) reads backup\_label and
   logs "starting backup recovery with redo LSN …". With an empty pg\_wal it moves the WAL writer to the label's redo
   segment \(`Writer.StartAt`; pg\_control's checkpoint redo without a label\). The archive feeder and the continuous
   replayer both start from the writer's position, and they started at 0. The label is then renamed to

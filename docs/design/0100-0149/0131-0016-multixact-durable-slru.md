@@ -60,7 +60,7 @@ helper*; the actual emission sites are `ZeroMultiXactOffsetPage`
   truncated/vacuumed**.
 - The seeding seam `NewStoreAt(next MultiXactId)` (`store.go:88`), documented as
   *"Use this to seed the allocator from pg_control's nextMulti"* — with **no
-  caller**: `cmd/goopg/main.go:560` always calls `NewStore()`. (M0131-S20.4 wires
+  caller**: `internal/goopgmain/main.go:560` always calls `NewStore()`. (M0131-S20.4 wires
   it; S24 needs it too.)
 - `pg_multixact/{offsets,members}` exist on disk but hold a single zero page each,
   written once by `bootstrapSLRUPlaceholders` (`internal/initdb/initdb.go:1371-1384`,
@@ -277,7 +277,7 @@ only permitted form of deferral.
    regression bar for the extraction itself.
 5. `NewStoreAt` is actually called: a test that a `pg_control` with
    `nextMulti = k` yields `Store.Next() == k` after `Open()` (today
-   `cmd/goopg/main.go:560` hardcodes `NewStore()`).
+   `internal/goopgmain/main.go:560` hardcodes `NewStore()`).
 6. Defect (a): a goopg-only crash test — session A `FOR KEY SHARE`, session B
    no-key `UPDATE` (producing an updater-bearing multi), `kill -9`, restart,
    assert the row is visible with the right value. **Expected to fail before the

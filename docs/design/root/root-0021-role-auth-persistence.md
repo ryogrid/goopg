@@ -67,7 +67,7 @@ segment pruning — the known limitation of pure logical-record persistence.
 
 ## Auth wiring
 
-`cmd/goopg/main.go` now always builds a mutable `auth.MapUserStore`: seeded
+`internal/goopgmain/main.go` now always builds a mutable `auth.MapUserStore`: seeded
 from the restored catalog roles (including the bootstrap `--pwfile`
 verifier — password auth for `postgres` now survives restart with no
 hand-written file), then overlaid with the optional `pg_auth` file (operator

@@ -114,7 +114,7 @@ untouched and remains owner-only.
     not seed `log_file_mode` (guards against accidental relaxation).
   - `TestInitAllowGroupAccessWithWALDir` — `-g` + `-X` relaxes the external WAL
     directory reached through the `pg_wal` symlink.
-- `cmd/goopg/main_test.go`: `TestInitCommandAllowGroupAccess` drives the full
+- `internal/goopgmain/main_test.go`: `TestInitCommandAllowGroupAccess` drives the full
   `init -D <dir> --allow-group-access` CLI and re-validates the recursive modes
   + seeded GUC.
 

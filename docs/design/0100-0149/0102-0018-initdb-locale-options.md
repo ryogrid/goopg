@@ -132,7 +132,7 @@ Wiring:
 - `internal/initdb/pg_database_encoding_test.go` /
   `pg_database_pg18_schema_test.go` — updated callers (default libc settings)
   confirm the unchanged tuple format.
-- `cmd/goopg/main_test.go::TestInitCommandLocaleProvider` — drives the CLI for
+- `internal/goopgmain/main_test.go::TestInitCommandLocaleProvider` — drives the CLI for
   the builtin success cases and the five always-run non-ICU rejection cases of
   `001_initdb.pl`, asserting exit code, diagnostic text, and that a rejected
   init lays out nothing.

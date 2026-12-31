@@ -227,7 +227,7 @@ func BuildDefaultRegistry() *Registry {
 	// flag is passed (internal/initdb/config_seed.go:32-83,
 	// internal/initdb/locale.go:235-245). Until they were registered,
 	// ApplyConfigEntries (guc.go) made each one a hard "unrecognized
-	// configuration parameter" error and cmd/goopg/main.go exited 1 — so
+	// configuration parameter" error and internal/goopgmain/main.go exited 1 — so
 	// goopg refused to start on a PG-created data directory (and, for the
 	// last two plus the lc_* four, on one of its OWN directories) before
 	// reading a single catalog page.

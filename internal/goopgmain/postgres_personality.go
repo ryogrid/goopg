@@ -1,4 +1,4 @@
-package main
+package goopgmain
 
 // M0095-0004b1: goopg as the `postgres` executable.
 //

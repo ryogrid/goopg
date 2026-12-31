@@ -263,7 +263,7 @@ case RmgrXLog:
 - `LogCanonical` plumbing: `executor/context.go:391/395`, `operators_vacuum.go:77`,
   `vacuum.go:53-60`, `open.go:76/2222/2250`, `server/server.go:236`, the
   `ectx.LogCanonical=…` sites (`dispatch_extended.go:233`, `database_ddl.go:1119`,
-  `copy.go:189`, `dispatch.go:497`), `cmd/goopg/main.go:602`.
+  `copy.go:189`, `dispatch.go:497`), `internal/goopgmain/main.go:602`.
 - `format.go` `0xFE` branches (`wrapXLogMainData:162-164`,
   `classifyXLogRecord:226-229`); `recovery.go` canonical arm (`9150`) +
   `RecordKindCanonical` (1387).

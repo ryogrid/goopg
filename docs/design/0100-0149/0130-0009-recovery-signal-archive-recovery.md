@@ -43,7 +43,7 @@ When `recovery.signal` exists at startup (and `standby.signal` does NOT):
 
 ### Promotion at end of recovery (S9.3)
 
-- Reuses the existing `finalizePromotion` from `cmd/goopg/standby.go`.
+- Reuses the existing `finalizePromotion` from `internal/goopgmain/standby.go`.
 - The difference from standby promotion: no live streaming connection
   to drain — just replay the last fetched segment and promote.
 
@@ -64,7 +64,7 @@ When `recovery.signal` exists at startup (and `standby.signal` does NOT):
 ## References
 
 - `internal/initdb/standby.go:35` — signal file recognition
-- `cmd/goopg/standby.go` — `finalizePromotion`
+- `internal/goopgmain/standby.go` — `finalizePromotion`
 - `internal/wal/stream_replayer.go` — `StreamReplayer`
 - `postgres/src/backend/access/transam/xlogarchive.c` — `RestoreArchivedFile`
 - `postgres/src/backend/access/transam/xlogrecovery.c` — recovery loop
@@ -86,8 +86,8 @@ When `recovery.signal` exists at startup (and `standby.signal` does NOT):
 | `internal/config/defaults.go` | Registered `restore_command` GUC (string, default `""`; `ContextPostmaster` at first, PGC\_SIGHUP since 2026-10-29 — see the update below) |
 | `internal/initdb/standby.go` | Added `IsRecovery()`, `RemoveRecoverySignal()` — mirror `IsStandby()`/`RemoveStandbySignal()` for `recovery.signal` |
 | `internal/initdb/open.go` | Added `Recovery bool` field to `Runtime`; check for `recovery.signal` at Open time |
-| `cmd/goopg/main.go` | Archive recovery path at startup: when `recovery.signal` present (and `standby.signal` absent), call `RunArchiveRecovery` → `promoteAfterRecovery` → become primary |
-| `cmd/goopg/standby.go` | Added `promoteAfterRecovery()` — TLI bump + history write + pg_control update + signal removal, mirrors `finalizePromotion` without the standby controller |
+| `internal/goopgmain/main.go` | Archive recovery path at startup: when `recovery.signal` present (and `standby.signal` absent), call `RunArchiveRecovery` → `promoteAfterRecovery` → become primary |
+| `internal/goopgmain/standby.go` | Added `promoteAfterRecovery()` — TLI bump + history write + pg_control update + signal removal, mirrors `finalizePromotion` without the standby controller |
 
 ### Deferred
 

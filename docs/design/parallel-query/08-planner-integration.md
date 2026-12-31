@@ -193,7 +193,7 @@ alone; chapter 11 consults them only for the split decision.
 
 `planner.Plan(stmt, cat)` (`internal/planner/planner.go:89`) takes no settings,
 and the existing GUC→planner bridge (`Registry.OnChange`,
-`internal/config/guc.go:423`, wired at `cmd/goopg/main.go:397,403`) sets a
+`internal/config/guc.go:423`, wired at `internal/goopgmain/main.go:397,403`) sets a
 **process-global** `atomic.Bool`. That is fine for a boolean kill switch where
 last-writer-wins is acceptable. It is wrong for
 `max_parallel_workers_per_gather`, a per-session integer: two sessions with

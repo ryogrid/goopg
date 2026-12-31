@@ -131,7 +131,7 @@ row #388 names this as its re-arm trigger.
 **Checksum state differs, but goopg adapts.** PG 18's `initdb` defaults
 `data_checksums` to **true** (`postgres/src/bin/initdb/initdb.c:167`), so the
 handed-over directory is checksummed. goopg's `init` **CLI** also defaults it true
-(`cmd/goopg/main.go:184`); it is the library entry point `initdb.Init(Options{})`
+(`internal/goopgmain/main.go:184`); it is the library entry point `initdb.Init(Options{})`
 that leaves it off via the Go zero value — the path `reverse_path_test.go:23`
 takes. Either way `Open` reads the flag from `pg_control` and configures the
 storage `Manager` accordingly (`open.go:286-294`). The comment at `:290` calling

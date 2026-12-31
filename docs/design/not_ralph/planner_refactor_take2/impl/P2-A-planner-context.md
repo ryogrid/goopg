@@ -36,7 +36,7 @@ would make the executor honour 64MB while the planner prices at 512MB.
 **[R2]** There are already **two** session→planner channels, and this adds a
 third; the doc must say so rather than pretend it is the first:
 
-1. Six **process-global** setters bridged at `cmd/goopg/main.go:398-431`
+1. Six **process-global** setters bridged at `internal/goopgmain/main.go:398-431`
    (`enable_nestloop_index`, `enable_memoize`, `enable_presorted_aggregate`,
    `enable_hashagg`, `geqo`, `geqo_threshold`). A `SET` in one session changes
    the planner for every session. That is P2-02c, out of scope here.

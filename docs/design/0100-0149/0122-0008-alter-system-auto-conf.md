@@ -69,7 +69,7 @@ reported `ALTER SYSTEM`, and nothing changed. Three pieces were missing:
 
 ### Server and executor
 
-- **Boot** (`cmd/goopg/main.go`) and **reload** (`Server.reloadConfig`)
+- **Boot** (`internal/goopgmain/main.go`) and **reload** (`Server.reloadConfig`)
   apply the auto file after postgresql.conf.
 - **`Context.AlterSystem` / `Context.ReloadConfig`** are wired in both
   dispatch paths.

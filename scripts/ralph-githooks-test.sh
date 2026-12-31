@@ -429,5 +429,40 @@ echo '// t' >> internal/executor/scan_test.go; git add internal/executor/scan_te
 rm -f tmp/gate-stamps/*.json; stamp units PASS
 expect ok "msg: units rule off outside loop" "test(x): y" RALPH_LOOP=0
 
+# --- commit-msg: jit/ is code and needs the jit-gate stamp ------------------
+# The stamps here come from the real writer, so the two code_tree formulas are
+# checked against each other.
+cp "$SRC/scripts/lib/gate-stamp.sh" "$T/tmp/gate-stamp-real.sh"
+rstamp() { GATE_STAMP_ROOT="$T" bash -c 'source "$1"; gate_stamp_write "$2" "$3"' _ "$T/tmp/gate-stamp-real.sh" "$1" "$2" 2>/dev/null; }
+rm -f internal/catalog/assets.tsv   # untracked leftover: the writer would stamp FAIL
+mkdir -p jit/llvmjit internal/jit
+printf 'package llvmjit\n' | tee jit/llvmjit/a.go > jit/llvmjit/a_test.go
+printf 'package jit\n' > internal/jit/j.go
+git add jit internal/jit; git commit -qm "test: seed jit" >/dev/null 2>&1 || true
+jitcase() { # <want> <name> <file> <msg> <gate:result>... -- fresh stamps, one staged file
+  local want="$1" name="$2" file="$3" msg="$4" s; shift 4
+  echo '// j' >> "$file"; git add "$file"
+  rm -f tmp/gate-stamps/*.json
+  for s in "$@"; do rstamp "${s%%:*}" "${s#*:}"; done
+  expect "$want" "$name" "$msg" RALPH_LOOP=1
+}
+jitcase reject "msg: jit .go without jit-gate stamp"   jit/llvmjit/a.go      "jit(x): y"
+jitcase ok     "msg: jit .go needs jit-gate only"      jit/llvmjit/a.go      "jit(x): y"  jit-gate:PASS
+jitcase reject "msg: jit .go with a docs label"        jit/llvmjit/a.go      "docs(x): y" jit-gate:PASS
+jitcase reject "msg: jit-gate FAIL"                    jit/llvmjit/a.go      "jit(x): y"  jit-gate:FAIL
+jitcase reject "msg: jit-gate SKIP-BLOCKED"            jit/llvmjit/a.go      "jit(x): y"$'\n\nledger: x' jit-gate:SKIP-BLOCKED
+jitcase reject "msg: jit _test.go without stamp"       jit/llvmjit/a_test.go "test(x): y"
+jitcase ok     "msg: jit _test.go with stamp"          jit/llvmjit/a_test.go "test(x): y" jit-gate:PASS
+jitcase reject "msg: internal/jit needs jit-gate too"  internal/jit/j.go     "jit(x): y$U_BODY" units:PASS tpch-spotcheck:PASS tpcds-sf025:PASS
+jitcase ok     "msg: internal/jit with all stamps"     internal/jit/j.go     "jit(x): y$U_BODY" units:PASS tpch-spotcheck:PASS tpcds-sf025:PASS jit-gate:PASS
+echo '// j' >> jit/llvmjit/a.go; git add jit; rm -f tmp/gate-stamps/*.json; rstamp jit-gate PASS
+echo '// k' >> jit/llvmjit/a.go; git add jit
+expect reject "msg: jit-gate stamp of another jit/ tree" "jit(x): y" RALPH_LOOP=1
+echo '// j' >> jit/llvmjit/a.go; git add jit; echo '// k' >> jit/llvmjit/a.go
+rm -f tmp/gate-stamps/*.json; rstamp jit-gate PASS
+expect reject "msg: jit-gate stamp with unstaged jit/ change" "jit(x): y" RALPH_LOOP=1
+echo '// j' >> jit/llvmjit/a.go; git add jit
+expect ok "msg: jit rule off outside loop" "jit(x): y" RALPH_LOOP=0
+
 echo "ralph-githooks-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -123,7 +123,7 @@ func TestE2E_PGCrashStartOnGoopgDataDir(t *testing.T) {
 	// pg_control.State becomes DB_IN_PRODUCTION with a redo point that is not
 	// the start of WAL, and everything step 4 writes lands strictly after it,
 	// so the post-checkpoint assertions can only pass through replay of the
-	// tail. (`goopg checkpoint -D <dir>`, cmd/goopg/main.go runCheckpoint.)
+	// tail. (`goopg checkpoint -D <dir>`, internal/goopgmain/main.go runCheckpoint.)
 	if err := g.Checkpoint(); err != nil {
 		logTail, _ := os.ReadFile(g.LogPath())
 		t.Fatalf("goopg checkpoint: %v\n--- goopg log ---\n%s", err, tailLines(string(logTail), 40))

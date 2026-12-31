@@ -261,7 +261,7 @@ follow-up loop will touch.
 - `internal/control/control.go:234-277` — add `PROMOTE` command;
   new `OnPromote` callback in `startControlPlane`
   (`server.go:250-266`).
-- `cmd/goopg/main.go` — add `goopg promote -D <dir>`
+- `internal/goopgmain/main.go` — add `goopg promote -D <dir>`
   subcommand that sends `PROMOTE` over the control socket.
 
 ### WAL layer
@@ -334,7 +334,7 @@ Standby side:
 
 ### `primary_conninfo` key parsing (2026-07-08)
 
-`cmd/goopg/main.go`'s `parsePrimaryConninfoFull` parses `host`,
+`internal/goopgmain/main.go`'s `parsePrimaryConninfoFull` parses `host`,
 `port`, `application_name`, `user`, and (as of this loop) `sslmode`
 out of the libpq-style DSN. `sslmode` is enforced, not just captured:
 goopg has no TLS implementation, so `internal/server`'s

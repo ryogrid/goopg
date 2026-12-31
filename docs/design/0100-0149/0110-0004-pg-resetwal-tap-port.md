@@ -268,7 +268,7 @@ checkpoint") was closed by giving goopg a **real immediate shutdown**:
 - **Runtime** (`internal/initdb/open.go`): `Runtime.SetImmediateShutdown()`
   sets a flag that makes `Close()` **skip** the final `CheckpointShutdown()`,
   so `pg_control.State` stays `DB_IN_PRODUCTION`.
-- **CLI** (`cmd/goopg/main.go`): `goopg stop -mode immediate` sends
+- **CLI** (`internal/goopgmain/main.go`): `goopg stop -mode immediate` sends
   `STOPIMMEDIATE`; `runStart` wires `cfg.OnStopImmediate` to
   `rt.SetImmediateShutdown()`. `smart`/`fast` still map to the graceful `STOP`.
 

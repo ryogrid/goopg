@@ -405,7 +405,7 @@ func TestPort_PgResetwal001BasicServer(t *testing.T) {
 // shutdown checkpoint, so pg_control's State stays DB_IN_PRODUCTION — an
 // unclean cluster that pg_resetwal refuses to reset without --force, and
 // that goopg's own next start recovers via WAL replay. See
-// cmd/goopg/main.go (runStop / cfg.OnStopImmediate),
+// internal/goopgmain/main.go (runStop / cfg.OnStopImmediate),
 // internal/server/server.go (OnStopImmediate handler), and
 // internal/initdb/open.go (Runtime.SetImmediateShutdown / Close).
 //

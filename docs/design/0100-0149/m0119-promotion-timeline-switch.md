@@ -4,7 +4,7 @@ Status: landed 2026-10-21 (streaming-standby promotion; archive-recovery promoti
 
 ## 1. Gap
 
-`finalizePromotion` (cmd/goopg/standby.go) did three things:
+`finalizePromotion` (internal/goopgmain/standby.go) did three things:
 
 - bumped the timeline in `global/timeline_id` and pg\_control;
 - wrote `<newTLI>.history`;
@@ -137,7 +137,7 @@ desc: END_OF_RECOVERY tli 2; prev tli 1; time …; wal_level replica
 
 ## Update 2026-10-29 — recovery.signal promotion (M0122-0013, P0-E17)
 
-The archive-recovery promotion now goes through the same switch. `switchWriterToNewTimeline` (cmd/goopg/standby.go) is
+The archive-recovery promotion now goes through the same switch. `switchWriterToNewTimeline` (internal/goopgmain/standby.go) is
 shared by both promotions. Before it switches, `promoteAfterRecovery` brings the writer to EndOfLog with
 `adoptRestoredWAL`, feeding the segments `restore_command` supplied through `Writer.AppendRaw`. Before this change
 the writer resumed at its pre-archive end and overwrote restored, already-replayed WAL (S2). Details are in
@@ -154,7 +154,7 @@ PG ends recovery with a checkpoint (xlog.c):
 goopg's promotions used to wait for the checkpoint schedule. Until then pg\_control kept the last restartpoint on the
 old timeline.
 
-`promotionCheckpoint` (cmd/goopg/standby.go) now runs `CheckpointNow`:
+`promotionCheckpoint` (internal/goopgmain/standby.go) now runs `CheckpointNow`:
 - **Streaming promotion:** as its last step, after the `DB_IN_PRODUCTION` stamp.
 - **recovery.signal promotion:** right after the timeline switch and before `recovery_end_command`, in PG's order.
 

@@ -887,7 +887,7 @@ AGG_HASHED arm as `cost_agg` does — `postgres/src/backend/optimizer/path/costs
 `applyEnableHashAggRule` (`internal/planner/groupagg_hashagg.go`, new) mirrors the
 Slice 2a bridge one-to-one: `hashAggEnabled atomic.Bool` (init true) +
 `SetHashAggEnabled` test toggle, an `enable_hashagg` OnChange bridge in
-`cmd/goopg/main.go` next to `enable_presorted_aggregate`, and a call in
+`internal/goopgmain/main.go` next to `enable_presorted_aggregate`, and a call in
 `planner.go:1290` immediately after `applyPresortedAggregateRule`. When the GUC is
 off, a plain grouped aggregate (still `AggStrategyHashed`, no grouping sets,
 `len(GroupExprs) > 0`, `Mode == AggModeSimple`) is wrapped in an ascending `Sort`

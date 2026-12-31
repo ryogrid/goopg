@@ -21,6 +21,7 @@ and `MemoryHigh` reclaim/throttling engages well before `MemoryMax`.
 |-------|-----------|----------------------------|
 | Lane L units | `scripts/goopg-test-run.sh` (capping works for server-less commands too) | `GOOPG_CG_UNIT=goopg-nightly-units`, `GOOPG_MEM_HIGH=6G`, `GOOPG_MEM_MAX=8G`, `GOOPG_MEM_SWAP_MAX=0`, `GOMEMLIMIT=5GiB`, `GOFLAGS=-p=4` |
 | Lane L race | `scripts/goopg-test-run.sh` | same caps, `GOOPG_CG_UNIT=goopg-nightly-race` |
+| Lane L jit | `scripts/goopg-test-run.sh` | same caps, `GOOPG_CG_UNIT=goopg-nightly-jit` |
 | Lane H testport | `scripts/goopg-test-run.sh` | `GOOPG_CG_UNIT=goopg-nightly-testport`, `GOOPG_MEM_HIGH=6G`, `GOOPG_MEM_MAX=8G`, `GOOPG_MEM_SWAP_MAX=0`, `GOMEMLIMIT=5GiB` |
 | Lane H pgbench nightly (s=50 c=100 j=20 T=180×3) | `scripts/goopg-test-run.sh` | `GOOPG_CG_UNIT=goopg-nightly-pgbench`, `GOOPG_MEM_HIGH=6G`, `GOOPG_MEM_MAX=8G`, `GOOPG_MEM_SWAP_MAX=0`, `GOMEMLIMIT=5GiB`; free-port probe from 5555; throwaway per-run data dir |
 | S2 TPC-H server + runner | `scripts/goopg-test-run.sh` | `GOOPG_CG_UNIT=goopg-nightly-tpch`, `GOOPG_MEM_HIGH=10G`, `GOOPG_MEM_MAX=12G`, `GOOPG_MEM_SWAP_MAX=0`, `GOMEMLIMIT=9GiB` |

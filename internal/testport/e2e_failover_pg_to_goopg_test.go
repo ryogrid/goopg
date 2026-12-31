@@ -21,6 +21,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/testutil/cluster"
 	"github.com/goopg/goopg/internal/testutil/pgcluster"
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
@@ -700,9 +701,13 @@ func clusterLogTail(path string, maxLines int) string {
 }
 
 func runGoopgPromote(repo, dataDir string) error {
+	bin, err := serverbin.Path(repo)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/goopg", "promote", "-D", dataDir)
+	cmd := exec.CommandContext(ctx, bin, "promote", "-D", dataDir)
 	cmd.Dir = repo
 	out, err := cmd.CombinedOutput()
 	if err != nil {

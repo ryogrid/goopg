@@ -140,7 +140,7 @@ methods that map onto a single syscall call:
   `dataSync` on non-Linux, since there's no separate fdatasync
   primitive to skip there either); everything else runs the existing
   `dataSync` (`fdatasync`) path.
-- `cmd/goopg/main.go` reads the GUC (`stringGUC(registry,
+- `internal/goopgmain/main.go` reads the GUC (`stringGUC(registry,
   "wal_sync_method", "fdatasync")`) and threads it through
   `initdb.OpenOptions.WALSyncMethod` → `wal.Config.SyncMethod`,
   mirroring the `wal_init_zero`/`wal_buffers` wiring already in place.

@@ -20,7 +20,7 @@ cluster:
 
 goopg's map lives in memory (`storage.VisibilityMap`).
 - **Persistence:** it reaches disk only from the clean-shutdown `SaveVM`
-  (`cmd/goopg/main.go`).
+  (`internal/goopgmain/main.go`).
 - **Bit changes:** VACUUM sets bits and heap writes clear them
   (`ClearBlock`), with no WAL for either. The native `RecordKindHeapVisible`
   has a no-op redo, and goopg's heap redo clears only `PD_ALL_VISIBLE` on

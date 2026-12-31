@@ -140,7 +140,7 @@ truth (sibling-path rule).
   - `Init` with `--auth=md5 --pwfile`: `password_encryption = md5` seeded;
     `rolpassword` is the `md5…` form.
   - `Init` with `--auth=scram-sha-256` and no pwfile → error.
-- `cmd/goopg/main_test.go`: `TestInitCommandAuthAndPwfile` (flags thread
+- `internal/goopgmain/main_test.go`: `TestInitCommandAuthAndPwfile` (flags thread
   through; method reflected in `pg_hba.conf`).
 
 No executor/planner/catalog-format change → the TPC-H spotcheck gate does

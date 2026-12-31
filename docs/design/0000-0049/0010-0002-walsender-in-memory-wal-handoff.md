@@ -46,7 +46,7 @@ window cleanly miss and stream from disk — no protocol regression.
 | `internal/wal/iterator.go` | `readBytesAt` consults `it.writer.MemRing().ReadAt(pos, out)` first; on hit returns from RAM, on miss falls through to the legacy per-segment pread loop. |
 | `internal/config/defaults.go` | Registers `wal_sender_memory_buffer` GUC (`TypeInt`, default `16777216`, range `[0, 1 GiB]`, `ContextPostmaster`). |
 | `internal/initdb/open.go` | `OpenOptions.WALSenderMemoryBuffer` plumbs to `wal.Config.SenderMemoryBuffer`. |
-| `cmd/goopg/main.go` | Reads the GUC; logs `event=wal_sender_memory_buffer_attached capacity_bytes=N` at startup when the ring is configured. |
+| `internal/goopgmain/main.go` | Reads the GUC; logs `event=wal_sender_memory_buffer_attached capacity_bytes=N` at startup when the ring is configured. |
 | `internal/wal/mem_ring_test.go` | Unit tests for the ring + integration tests for the iterator hit / miss paths. |
 
 ## Concurrency model

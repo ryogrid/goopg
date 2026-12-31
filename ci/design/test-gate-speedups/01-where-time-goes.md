@@ -59,7 +59,7 @@ cost — or ~2.9 h when a cold run coincides with nightly co-load (the
 `goopg init` ends with a recursive fsync of the data directory
 (`internal/initdb/initdb.go:1285-1288`, mirroring upstream `initdb.c`
 `sync_pgdata`), skippable via `Options.NoSync` / the `--no-sync` CLI flag
-(`cmd/goopg/main.go:239`). Measured on this host (see
+(`internal/goopgmain/main.go:239`). Measured on this host (see
 [02 §5](02-durability-off-for-test-servers.md) for the probe protocol):
 
 | command | wall |

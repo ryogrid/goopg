@@ -336,7 +336,7 @@ def analyze(run_dir, repo_root, run_id):
             "make build", ev("preflight/build.log"),
         )
 
-    # ---- units / race (package-level)
+    # ---- units / race / jit (package-level)
     for stage, repro_tpl in (
         ("units", "go test -timeout 10m ./{pkg}/"),
         # 45m matches the nightly's real RACE_TIMEOUT (ci/batch/stages/stage-race.sh
@@ -344,6 +344,7 @@ def analyze(run_dir, repo_root, run_id):
         # triage rounds into thinking the gate had a tighter budget than it does
         # (AI-20260815-011722-001 / AI-20260816-005117-001).
         ("race", "go test -race -timeout 45m ./{pkg}/"),
+        ("jit", "scripts/jit-gate.sh"),
     ):
         st = stages.get(stage, {}).get("status", "")
         if not st.startswith("fail"):
@@ -760,6 +761,7 @@ def analyze(run_dir, repo_root, run_id):
         "preflight": {"build", "preflight"},
         "units": {"units"},
         "race": {"race"},
+        "jit": {"jit"},
         "testport": {"testport", "regress"},
         "pgbench": {"pgbench"},
         "tpch": {"tpch"},

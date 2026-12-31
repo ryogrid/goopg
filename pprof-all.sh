@@ -9,7 +9,7 @@
 #   GOOPG_MUTEX_PROFILE_RATE=1 GOOPG_BLOCK_PROFILE_RATE=1 \
 #     bin/goopg start -D <data> --listen 127.0.0.1:65433
 #
-# (See cmd/goopg/main.go — the env-var hooks call
+# (See internal/goopgmain/main.go — the env-var hooks call
 # runtime.SetMutexProfileFraction / runtime.SetBlockProfileRate.)
 #
 # Usage:

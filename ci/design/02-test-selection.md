@@ -71,6 +71,14 @@ stale suffix in `RACE_SHARD_PKGS` masquerading as success). Measured
 slowest shard 1154s — comfortably inside the 45m budget and faster than the
 timeout it replaced.
 
+### Lane L step 3 — LLVM JIT module (`stage-jit.sh`)
+
+`scripts/jit-gate.sh` in the pinned worktree, wrapped the same way with
+`GOOPG_CG_UNIT=goopg-nightly-jit`: vet, tests, race tests and the server build
+of the nested module `jit/`, which `go test ./...` of the root module does not
+reach. No expected-fail. A host without LLVM 23 fails the stage
+(`fail(no-llvm)`); `scripts/setup-llvm23.sh` installs it.
+
 ### Lane H step 1 — oracle-port suite (`stage-testport.sh`)
 
 ```bash

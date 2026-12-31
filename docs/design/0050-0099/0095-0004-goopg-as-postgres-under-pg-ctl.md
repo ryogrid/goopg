@@ -11,7 +11,7 @@ that\. A faithful port of `pg_basebackup/t/040_pg_createsubscriber.pl` \(M0095\-
 
 ## What landed
 
-- **argv\[0\] dispatch** \(`cmd/goopg/postgres_personality.go`\)\. Invoked as `postgres`, goopg answers like the
+- **argv\[0\] dispatch** \(`internal/goopgmain/postgres_personality.go`\)\. Invoked as `postgres`, goopg answers like the
   postmaster:
   - `-V`/`--version` prints `postgres (PostgreSQL) 18.3`, which `find_other_exec` compares;
   - `-C name` prints a parameter \(command line, then postgresql\.auto\.conf, then postgresql\.conf, then the boot value\);
@@ -221,7 +221,7 @@ sends to the server\.
 - Why: `pg_ctl initdb` \(pg\_ctl 001 assertion 11, and every client\-tool TAP test that builds a cluster through
   pg\_ctl\) runs the `initdb` found beside pg\_ctl, after find\_other\_exec checks that `initdb -V` prints
   "initdb \(PostgreSQL\) 18\.3"\. goopg answered `unknown command "-V"`\.
-- Design: `cmd/goopg/initdb_personality.go`\. When argv\[0\]'s base name is `initdb`, main dispatches to
+- Design: `internal/goopgmain/initdb_personality.go`\. When argv\[0\]'s base name is `initdb`, main dispatches to
   runAsInitdb, as it does for `postgres`\. `-V`/`--version` prints initdb's version line \(pgServerVersion is
   shared with the postgres personality\); `-?`/`--help` prints usage\. translateInitdbArgs maps initdb's command
   line onto `goopg init`: `-D dir`, `-Ddir`, `--pgdata[=]dir`, a positional DATADIR, and PGDATA as the

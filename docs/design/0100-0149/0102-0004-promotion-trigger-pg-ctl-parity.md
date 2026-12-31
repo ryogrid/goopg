@@ -21,7 +21,7 @@ it on each WAL replay cycle (`CheckForStandbyTrigger`) and ends recovery
 when the file appears, then deletes the file.
 
 goopg already implements promotion logic in
-`cmd/goopg/standby.go::standbyController.Promote(ctx)` — accessible via
+`internal/goopgmain/standby.go::standbyController.Promote(ctx)` — accessible via
 goopg's own control socket (`goopg promote -D <datadir>`). But upstream
 `pg_ctl promote` cannot drive it, which forces the M0102 E2E tests to embed
 goopg-specific RPC logic. For test simplicity and operator parity, the
@@ -47,7 +47,7 @@ the promote path (TLI bump, history file write, accept writes — covered in
 
 ### Add a poller goroutine to `standbyController`
 
-In `cmd/goopg/standby.go`, alongside the existing replayer + walreceiver
+In `internal/goopgmain/standby.go`, alongside the existing replayer + walreceiver
 goroutines, add a `promoteSignalWatcher`:
 
 ```go
@@ -80,7 +80,7 @@ successful Promote.
 ### Idempotency with the existing control-socket PROMOTE
 
 `Promote(ctx)` already has `promoteOnce sync.Once` (per
-`cmd/goopg/standby.go:65`), so a concurrent control-socket PROMOTE and a
+`internal/goopgmain/standby.go:65`), so a concurrent control-socket PROMOTE and a
 `promote.signal` arrival do not double-promote. The error from a
 second-time invocation is surfaced via `promoteErr` for the caller; the
 signal watcher just logs.
@@ -100,8 +100,8 @@ Match upstream exactly: `<datadir>/promote.signal`. Do **not** use
 
 | File | Change |
 |---|---|
-| `cmd/goopg/standby.go` | Add `promoteSignalWatcher` goroutine + start/stop wiring |
-| `cmd/goopg/standby_test.go` | New test: write `promote.signal`, assert standby promotes within 1 s |
+| `internal/goopgmain/standby.go` | Add `promoteSignalWatcher` goroutine + start/stop wiring |
+| `internal/goopgmain/standby_test.go` | New test: write `promote.signal`, assert standby promotes within 1 s |
 | `docs/design/0005-0005-promotion.md` | Cross-reference update: M0102-0004 added file-trigger path |
 
 ## Verification
@@ -118,7 +118,7 @@ sleep 1
 ./postgres/local_install/bin/pg_ctl promote -D /tmp/standby
 ```
 
-Unit test in `cmd/goopg/standby_test.go`: spin up `standbyController` in a
+Unit test in `internal/goopgmain/standby_test.go`: spin up `standbyController` in a
 goroutine, drop `promote.signal`, observe `rt.Standby` flip to `false` within
 the test timeout.
 

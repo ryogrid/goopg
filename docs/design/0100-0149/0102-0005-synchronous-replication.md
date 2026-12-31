@@ -231,7 +231,7 @@ standby).
 - **Application_name plumbing.** The standby's libpq connection string
   must carry `application_name=<name>` and walsender must propagate it to
   the SyncRep registration. Verify both sides; the goopg walreceiver in
-  `cmd/goopg/standby.go` builds the conninfo — add `application_name` if
+  `internal/goopgmain/standby.go` builds the conninfo — add `application_name` if
   missing.
 
 ## Implementation log (2026-05-14)
@@ -274,7 +274,7 @@ Landed:
 - `internal/server/dispatch.go` + `dispatch_extended.go` — populate
   `ectx.SyncRep`, `ectx.WAL`, and `ectx.SyncCommitMode` (parsed from
   session-effective `synchronous_commit`) on every dispatch.
-- `cmd/goopg/main.go` — plumb `cfg.SyncRep = rt.SyncRep`; on startup
+- `internal/goopgmain/main.go` — plumb `cfg.SyncRep = rt.SyncRep`; on startup
   read `synchronous_standby_names` from the GUC and call
   `SetStandbyNames`. Walreceiver gets `ApplicationName` from
   `primary_conninfo`'s `application_name=…` token via the new

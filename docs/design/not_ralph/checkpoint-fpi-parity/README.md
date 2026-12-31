@@ -21,7 +21,7 @@ Everything is traced on both sides with file:line citations:
   `internal/access/transam/xlog/checkpointer.go`,
   `internal/executor/operators_checkpoint.go`,
   `internal/postmaster/server.go`, `internal/initdb/{open,recovery_state}.go`,
-  `cmd/goopg/main.go`, `internal/utils/misc/defaults.go`
+  `internal/goopgmain/main.go`, `internal/utils/misc/defaults.go`
 
 Method: one real DML (heap insert) is traced end-to-end from executor →
 bufpool → WAL record in [02](02-goopg-current-state.md) to establish exactly

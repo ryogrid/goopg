@@ -15,7 +15,7 @@ import "sync/atomic"
 // strategy. Initialised to "on" (1), mirroring PG's enable_hashagg BootVal.
 // Tests toggle it via SetHashAggEnabled(false). The GUC is registered in
 // internal/config/defaults.go; the runtime SET bridge lives in
-// cmd/goopg/main.go (same OnChange pattern as enable_presorted_aggregate).
+// internal/goopgmain/main.go (same OnChange pattern as enable_presorted_aggregate).
 var hashAggEnabled atomic.Bool
 
 func init() {
@@ -24,7 +24,7 @@ func init() {
 
 // SetHashAggEnabled flips the enable_hashagg kill-switch on or off. Test-only
 // API; the production toggle path is the enable_hashagg GUC bridged in
-// cmd/goopg/main.go.
+// internal/goopgmain/main.go.
 // HashAggEnabled reports the process-wide enable_hashagg SEED — the value a
 // planner call with no session defaults to (take2 P2-02c). It is not what a
 // session's SET reads; that travels on PlannerSettings.

@@ -26,7 +26,9 @@
 # finished — that is the contract: a commit-msg hook compares it with the
 # tree being committed, so stage first, then run the gate.
 #
-# Gate names in use: tpch-spotcheck, tpch-acceptance-arm, tpcds-sf025.
+# Gate names in use: tpch-spotcheck, tpch-acceptance-arm, tpcds-sf025,
+# tpcds-fireset, units, jit-gate. jit-gate also builds the module jit/, so its
+# code_tree and dirty check cover jit/ too; the other gates do not read jit/.
 #
 # The write is atomic (temp file in the same dir + mv) and never fails the
 # caller: a stamp problem is reported on stderr and swallowed, so it cannot
@@ -73,18 +75,20 @@ gate_stamp_write() {
     if [[ -z "${reason}" ]]; then
         reason="$(_gate_stamp_default_reason "${gate}" "${result}")"
     fi
+    local paths=(internal cmd go.mod go.sum)
+    [[ "${gate}" != jit-gate ]] || paths+=(jit)
     dir="${GATE_STAMP_DIR:-${GATE_STAMP_ROOT}/tmp/gate-stamps}"
     mkdir -p "${dir}" 2>/dev/null || {
         echo "gate-stamp: cannot create ${dir} — not stamped" >&2; return 0; }
     tree="$(git -C "${GATE_STAMP_ROOT}" write-tree 2>/dev/null || true)"
     head="$(git -C "${GATE_STAMP_ROOT}" rev-parse HEAD 2>/dev/null || true)"
-    code_tree="$(git -C "${GATE_STAMP_ROOT}" ls-files -s -- internal cmd go.mod go.sum 2>/dev/null \
+    code_tree="$(git -C "${GATE_STAMP_ROOT}" ls-files -s -- "${paths[@]}" 2>/dev/null \
         | sha256sum | cut -d' ' -f1)"
     # Untracked files count too: `go build`/`go test` compile an untracked
     # .go under internal/ or cmd/, but `git diff` never sees it and the index
     # the stamp names does not contain it (test-thinning 2026-12-31 review).
-    if ! git -C "${GATE_STAMP_ROOT}" diff --quiet -- internal cmd go.mod go.sum 2>/dev/null \
-       || [[ -n "$(git -C "${GATE_STAMP_ROOT}" ls-files --others --exclude-standard -- internal cmd go.mod go.sum 2>/dev/null)" ]]; then
+    if ! git -C "${GATE_STAMP_ROOT}" diff --quiet -- "${paths[@]}" 2>/dev/null \
+       || [[ -n "$(git -C "${GATE_STAMP_ROOT}" ls-files --others --exclude-standard -- "${paths[@]}" 2>/dev/null)" ]]; then
         dirty_code=true
         result=FAIL
         reason="unstaged or untracked code changes: gate built a tree that is not the index"

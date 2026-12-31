@@ -1018,7 +1018,7 @@ enumerating every subset. Design: `docs/design/0100-0149/m0134-0190-geqo-genetic
 The dispatch lives in `searchOneProblem` (`relfromjoinlist.go`): when
 `GeqoEnabled() && len(items) >= GeqoThreshold()`, `geqoSearch` runs instead of
 the DP `joinSearch`. `geqo` / `geqo_threshold` are bridged from the GUC registry
-to process-global atomics in `cmd/goopg/main.go` (the same `OnChange` pattern as
+to process-global atomics in `internal/goopgmain/main.go` (the same `OnChange` pattern as
 `enable_memoize`), so `SET geqo = off` and `SET geqo_threshold = N` take effect.
 The other `geqo_*` tuning GUCs stay accepted but use PG's defaults (effort 5,
 pool = `2^(nrels+1)` clamped to `[10·effort, 50·effort]`, generations = pool
