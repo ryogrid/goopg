@@ -44,6 +44,23 @@ than the in-memory model would (parentage only redirects a sub-XID to its top-le
 ancestor, and the top-level's own commit/abort decision is unchanged), so it is a
 conservative addition.
 
+**Corrected 2026-12-31.** The sentence above holds only while an xid belongs to
+the same transaction. A link is written at once, but the WAL of its transaction is
+flushed later, so a crash can take back xids whose links stay. The xids were then
+given to other transactions, which were taken for children of the old parent:
+
+- a committed row was not visible while the transaction that now had the parent's
+  xid was running or had aborted;
+- the row of a transaction that a second crash ended was visible if the
+  transaction with the parent's xid had committed (the sweep in `initdb.Open`
+  records such a child as committed).
+
+`initdb.Open` now calls `SubxactMap.ClearFrom(nextXid)` when recovery knows the next
+xid. It drops the links of all unassigned xids, in memory and on disk, which is the
+part of `StartupSUBTRANS` that goopg needs. Test: `TestPort_SubxactLinksAfterCrash`
+(goopg and PostgreSQL), `TestClearFrom`. A stale link that an earlier version left
+below the next xid is not detected.
+
 ## Design
 
 ### 1. Read-back primitive — `SubtransSLRU.ScanParents`
