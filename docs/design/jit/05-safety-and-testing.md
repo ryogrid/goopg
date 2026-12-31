@@ -60,7 +60,7 @@ The gates of the root module stay as they are and must pass as before. The commi
 
 - TPC-H SF1 (22 queries) and TPC-DS SF0.25 (99 queries) on private clones, never on the reference clusters; no ANALYZE; removed afterwards. Free disk is checked first.
 - For each query: `jit = off` and `jit = on`, with the default thresholds and with cost 0 (arms `on` and `force`; operators do not wait for the compiler in either), alternating in the same server so that server age and cache are equal. At least 5 runs, minimum and median.
-  Execution time, JIT time and the number of functions are recorded.
+  Execution time, JIT time and the number of functions are recorded. Kernels stay for later runs (04 §6), so only the first run of an arm compiles: the minimum is the time with a warm cache, and the first run is in `raw.tsv`.
 - The default binary against the JIT binary with `jit = off`: a loss from Go 1.27 or from linking LLVM would not be seen inside one server.
 - Parallelism: default, and serial as a second table.
 - The same queries on the PG 18.3 build with LLVM, JIT off and on: what PG gains is the reference for the goal.

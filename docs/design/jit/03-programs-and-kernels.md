@@ -188,7 +188,8 @@ A plain Go loop over the same blocks may gain a large part of this. It is measur
 
 ### 5.5 K5: bitmap heap scan
 
-As K1, on the pages of `operators_bitmap.go`, which uses the same `preparePage`. Pages that need a recheck keep the present path.
+Not built. It would be K1 on the pages of `operators_bitmap.go`, which uses the same `preparePage`; pages that need a recheck would keep the present path. The bitmap scans of TPC-H and TPC-DS give it nothing to do: none has a filter
+or removes a row on recheck, and they return 1 or 2 rows per page, so there would be a native call for each. Deforming is 7 % of the CPU time of the query where they matter most (Q53, 67 ms). The numbers are in TODO-JIT.md, P9.
 
 ### 5.6 Not planned
 

@@ -79,9 +79,53 @@ Done on branch `jit-llvm`, merged into `jit`.
 
 ## P9 Bitmap scans, code cache
 
-- [~] T9.1 K5 bitmap heap scan
-- [ ] T9.2 Cache, single compilation of equal programs, eviction
-- [ ] T9.3 Benchmark of short queries
+- [-] T9.1 K5 bitmap heap scan: measured, not worth building (03 §5.5; ledger, JIT-P9-bitmap-scan)
+- [x] T9.2 Cache, single compilation of equal programs, eviction (`internal/jit/cache.go`, 04 §6)
+- [x] T9.3 Benchmark of short queries
+
+T9.1, own time of bitmap heap scans (EXPLAIN ANALYZE, `jit = off`). None has a filter, is lossy, or removes rows on recheck; 1 to 2 rows per page.
+
+| Workload | Of all operator time | By query: ms (share of the query) |
+|---|---|---|
+| TPC-H SF1 | 333 of 50,016 ms, 0.7 % | Q17 323 (11 %), Q2 5.0 (0.8 %), Q21 3.4 (0.1 %), Q11 1.6 (0.9 %), Q20 0.5 (0.2 %) |
+| TPC-DS SF0.25 | 167 of 108,571 ms, 0.15 % | Q53 67 (35 %), Q63 63 (37 %), Q54 23 (6.9 %), Q55 14 (40 %), Q3 1.2 (17 %), Q92 and Q32 0.2 |
+
+With the default thresholds only Q17 and Q21 cost enough for the JIT. CPU profile of Q53: scan 48 % of the query, of that deforming 7 % of the query, copying of rows in Go 13 %, pages 24 %, qual 0; Q55: deforming 4.6 %. The profiles of Q17 and
+Q54 had too few samples.
+
+T9.2, before it was built (prototype without a limit, best of 5 runs, default thresholds, other work on the machine):
+
+- One session, all queries: no difference beyond noise (TPC-H 0.711 and 0.709 of `off`, TPC-DS 0.942 and 0.956), but single queries: TPC-DS Q41 218 to 105 ms, Q6 93 to 80, Q28 94 to 83, Q9 109 to 99; TPC-H Q3 273 to 249, Q14 183 to 170.
+- With cost 0: TPC-DS 0.954 to 0.919, TPC-H 0.706 to 0.699; Q13 52 to 22 ms, Q19 of TPC-H 46 to 28.
+- CPU time of the compilations in one run of all queries: TPC-H 174 ms (18 kernels), TPC-DS 529 (39); with cost 0 315 (29) and 1980 (170).
+- Several sessions with the same query, transactions per second, best of 3 runs of 5 s:
+
+| Query | 1 session: off | JIT | JIT, cache | 16 sessions: off | JIT | JIT, cache |
+|---|---|---|---|---|---|---|
+| Q9 | 5.0 | 8.8 | 9.4 | 12.9 | 20.5 | 25.3 |
+| Q10 | 4.13 | 4.14 | 4.16 | 24.1 | 23.4 | 25.0 |
+| Q28 | 6.9 | 10.4 | 11.7 | 19.5 | 28.0 | 37.3 |
+| Q35 | 9.1 | 9.4 | 9.6 | 30.1 | 27.8 | 32.0 |
+| Q41 | 1.1 | 4.9 | 9.5 | 10.7 | 23.3 | 95.0 |
+| Q88 | 3.32 | 3.36 | 3.44 | 7.80 | 7.79 | 7.87 |
+
+T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with a limit of 0; default thresholds, Q19 with cost 0). The first run with JIT compiles, the others have the kernels of the cache:
+
+| Query | off | no cache | cache | cache, first run |
+|---|---|---|---|---|
+| TPC-DS Q6 | 214 | 98 | 91 | 107 |
+| TPC-DS Q9 | 176 | 94 | 81 | 112 |
+| TPC-DS Q10 | 232 | 228 | 231 | 235 |
+| TPC-DS Q28 | 148 | 107 | 94 | 121 |
+| TPC-DS Q35 | 122 | 131 | 119 | 123 |
+| TPC-DS Q41 | 1093 | 221 | 101 | 245 |
+| TPC-DS Q88 | 316 | 321 | 311 | 330 |
+| TPC-H Q3 | 283 | 258 | 277 | 291 |
+| TPC-H Q6 | 122 | 85 | 81 | 87 |
+| TPC-H Q14 | 218 | 183 | 197 | 209 |
+| TPC-H Q19 | 37.3 | 25.2 | 13.0 | |
+
+`off` is that of the run with the cache; Q3 and Q14 vary by more than the difference.
 
 ## P10 Completion
 
