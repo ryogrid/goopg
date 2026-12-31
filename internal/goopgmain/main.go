@@ -36,6 +36,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/initdb"
+	"github.com/goopg/goopg/internal/jit"
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/postmaster/autovacuum"
 	"github.com/goopg/goopg/internal/postmaster/syslogger"
@@ -317,6 +318,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// serverLogLevel follows log_min_messages (applyLogMinMessages): a
 	// debugN setting enables the server's debug messages.
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: serverLogLevel}))
+	jit.SetLogger(logger)
 
 	// M0054-0004: optional mutex / block profile activation. The
 	// goroutine, heap, and CPU profiles work without runtime

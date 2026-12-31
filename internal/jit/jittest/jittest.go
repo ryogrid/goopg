@@ -37,9 +37,10 @@ func (p *Provider) Init() error {
 	return p.InitErr
 }
 
-// Supports is jit.Provider's.
+// Supports is jit.Provider's. The programs of operators are not for it.
 func (p *Provider) Supports(prog jit.Program, _ jit.Flags) bool {
-	return !prog.(*Program).Unsupported
+	own, ok := prog.(*Program)
+	return ok && !own.Unsupported
 }
 
 // Compile is jit.Provider's.

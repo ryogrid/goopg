@@ -57,6 +57,19 @@ func (s *Settings) Flags(totalCost float64) Flags {
 	return f
 }
 
+var logger atomic.Pointer[slog.Logger]
+
+// SetLogger has debug messages about kernels written to l.
+func SetLogger(l *slog.Logger) { logger.Store(l) }
+
+// Logger returns the logger of the server.
+func Logger() *slog.Logger {
+	if l := logger.Load(); l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
 // Provider generates code (JitProviderCallbacks). Its methods are called by many
 // goroutines at once, except Init.
 type Provider interface {

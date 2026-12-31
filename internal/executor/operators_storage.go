@@ -896,6 +896,8 @@ type seqScanOp struct {
 	// consume / Materialize before the next Next() invocation.
 	slot MaterializedSlot
 
+	jit *scanJit // nil without a kernel
+
 	// statReturned counts visible tuples this scan has yielded; recorded into
 	// cumulative relation stats (numscans + tuples_returned) at Close.
 	// M0118-0009 (`stats`, rung 6; design 0118-0128).
@@ -1205,6 +1207,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		}
 		o.releaseScanState()
 	}
+	o.closeJit()
 	if o.tbl != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.pos, Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
 	}
@@ -1519,6 +1522,12 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	if o.pscan == nil && ctx.Pool != nil && int(n) > ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(ctx.Pool, o.rel)
 	}
+	if ctx.jit != nil {
+		if err := o.openJit(); err != nil {
+			o.releaseScanState()
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1591,11 +1600,15 @@ func (o *seqScanOp) rewind() error {
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)
 	}
+	if o.jit != nil && o.jit.kernel != nil {
+		return o.jit.load(o.ctx)
+	}
 	return nil
 }
 
 func (o *seqScanOp) Close() error {
 	o.releaseScanState()
+	o.closeJit()
 	// Record this sequential scan into cumulative relation stats: one scan that
 	// read statReturned visible tuples (mirrors pgstat_count_heap_scan +
 	// pgstat_count_heap_getnext). Non-transactional, gated by track_counts.
@@ -1630,6 +1643,13 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 	o.deferPending = false
 	for {
 		if o.pinned == nil && o.activePage == nil {
+			if o.jit != nil && o.jit.kernel == nil {
+				if o.probeDeferFrom > 0 {
+					o.jit = nil
+				} else if err := o.compileJit(); err != nil {
+					return nil, err
+				}
+			}
 			// Serial: curBlock walks 0..nBlocks-1 locally. Parallel: the
 			// next block is claimed from the shared allocator, so workers
 			// partition the relation between them. advanceBlock() below
@@ -1689,8 +1709,21 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				o.releasePinned()
 				return nil, err
 			}
+			if o.jit != nil {
+				o.jit.judge(o.activePage, o.vis)
+			}
 		}
 		for o.visAt < len(o.vis) {
+			if o.jit != nil {
+				switch v, err := o.nextJudged(); {
+				case err != nil:
+					return nil, err
+				case v == pagePass:
+					return &o.slot, nil
+				case v == pageReject:
+					continue // to the end of the page
+				}
+			}
 			v := &o.vis[o.visAt]
 			o.visAt++
 			o.curSlot = v.slot + 1
