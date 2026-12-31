@@ -5,13 +5,13 @@
 Port of `llvm_session_initialize` (llvmjit.c:824). PG has one per backend, goopg one per process, created at first use under a `sync.Once`:
 
 - native target, host CPU name and features; the triple and data layout of the target machine;
-- one shared `jit.LLJIT`, with no process symbols: generated code calls nothing outside itself;
+- one shared `jit.LLJIT`;
 - two pools of `target.TargetMachine`: code generation level None is never used (its code is slower than Go), Less for plain JIT, Aggressive for
   OPT3. A `TargetMachine` is not thread-safe, so a compilation takes one from the pool;
-- a semaphore of `GOMAXPROCS/2`, which bounds memory and CPU of concurrent compilations.
+- a semaphore of `max(1, GOMAXPROCS/2)`, which bounds memory and CPU of concurrent compilations.
 
-`memcmp` and `memcpy` may be created by LLVM from loops. The functions carry the attribute `no-builtins`, and the emitted object is checked for undefined symbols
-through the failing `Lookup`. String comparison is an emitted loop over 8-byte words.
+LLVM creates calls to `memcpy`, `memset`, `memcmp` and `__udivti3` by itself, also with `no-builtins`, and `LLJIT` resolves them, and every other symbol, from the process by default. These four are harmless.
+Before `AddObjectFile` the undefined symbols of the object are read (`debug/elf`), and anything but these and `_GLOBAL_OFFSET_TABLE_` makes the compilation fail.
 
 ## 2. One compilation
 
@@ -19,8 +19,8 @@ through the failing `Lookup`. String comparison is an emitted loop over 8-byte w
 2. Generate: deform function, expression function, driver. Names as in PG: `evalexpr_<generation>_<n>`, `deform_<generation>_<n>`, plus `kernel_<generation>_<n>`.
    The first two are `internal alwaysinline`.
 3. `Module.Verify`, always, also in release builds. An error is a failed compilation.
-4. Passes. PG without OPT3 runs `default<O0>,mem2reg`, and with it `default<O3>` (reference-postgres-jit.md §3.5). Here `always-inline,mem2reg` plus
-   `instcombine,simplifycfg` without OPT3, and `default<O3>` with it.
+4. Passes. PG without OPT3 runs `default<O0>,mem2reg`, and with it `default<O3>` (reference-postgres-jit.md §3.5). Here `always-inline,sroa,early-cse,gvn,licm,instcombine,simplifycfg`
+   without OPT3, and `default<O3>` with it. Measured on 16 columns: 1.5 ns per row against 2.7 with `mem2reg` alone, O3 1.3. `mem2reg` does not promote arrays, so each value has its own scalar alloca.
 5. `TargetMachine.Emit` into an object, close the module and the context.
 6. `ResourceTracker.AddObjectFile`, `Lookup`. The address goes into `jit.Kernel`, the tracker into its owner.
 
@@ -34,7 +34,7 @@ A panic in steps 1 to 6 is recovered, the context closed, and an error returned.
 
 Port of `slot_compile_deform`. Compile-time analysis as in PG:
 
-- the last column that is NOT NULL and has no missing value, and is needed by nothing else than being there: tuples have at least so many attributes, and up to it the test of `natts` is left out;
+- the last column that is valid NOT NULL, has no missing value and is not dropped (llvmjit_deform.c:126): every tuple has at least so many attributes, and up to it the test of `natts` is left out;
 - a column that is NOT NULL needs no test of the null bitmap;
 - the alignment of the offset is known after fixed-width columns, so `att_align` is folded where possible;
 - the offset itself is constant until the first varlena or nullable column. PG never uses a constant offset across attributes of the generated code explicitly,
@@ -44,14 +44,23 @@ NOT NULL counts only if the constraint is validated, as `attnullability` in PG.
 
 Differences:
 
-1. **Bounds.** Before a load the function checks `offset + width <= end`. For a run of fixed-width NOT NULL columns one check covers the run. A failure gives `redo`.
+1. **Bounds.** Before a load the function checks `width <= end - offset`, in i64 and with `offset <= end` known, so that it cannot overflow. For a run of fixed-width NOT NULL columns one check covers the run. A failure gives `redo`.
 2. **Read set.** Columns that nobody reads are stepped over and not loaded. PG stores all up to the last one.
 3. **Values** leave in registers to the expression function, and are written to the output arrays only when the row passes.
 4. Missing columns (`natts` too small) give `redo` in the first version. PG calls `slot_getmissingattrs`.
 5. A varlena: a 1-byte header or an uncompressed 4-byte header is read in line; TOAST pointer and compressed give `redo` when the value is needed, and are stepped over otherwise.
 6. numeric: the base-10000 digits are turned into mantissa and scale as `NumericInt64FromStoredPayload` does, at most 5 digits in line by a loop; more, or an overflow, or a special value gives `redo`.
 
+7. **Two bodies**, for tuples with and without a null bitmap, chosen once per row. A test per column made 16 nullable columns without NULLs 4.7 times slower than O3 code.
+
 By-value columns are sign-extended. (PG had a bug from zero-extension.)
+
+Rules for access to tuples, without exception:
+
+- Loads from the page have `align 1`. Data behind a 1-byte varlena header is not aligned, and `PageHeapTupleAt` checks the alignment of neither the tuple nor its data.
+- No `inbounds`, `nuw`, `nsw` or `dereferenceable` on addresses in a tuple. Offsets are zero-extended to i64. A varlena size is checked to be at least 4, an index into powers of ten to be at most 18.
+- Only `[bitmap, bitmap + (natts+7)/8)` and `[data, end)` are read, and `natts` comes from `rows`. The first 23 bytes of the tuple are never read, because other sessions set hint bits there.
+- Strings: 8-byte words only while at least 8 bytes remain, then single bytes. For an ordered comparison the words are byte-swapped.
 
 PG's entry block jumps through a `switch` on `tts_nvalid` to continue a partly deformed tuple. A kernel always starts at the first column, so there is no switch.
 Step 1 of a qual needs only its own columns: the deform function is split at the last column of each `SCAN_FETCHSOME`, and later parts run only for rows that got so far.
@@ -77,14 +86,15 @@ for i in first..count:
 
 ## 6. Code cache
 
-Compiling takes 1-6 ms, and many TPC-DS queries run for less than 100 ms. PG has no cache, because its code has absolute addresses of the execution in it. goopg's
+Compiling takes 4-12 ms for 16 columns, and many TPC-DS queries run for less than 100 ms. PG has no cache, because its code has absolute addresses of the execution in it. goopg's
 code has none, and the constants are in the state block. So a process-wide cache is possible: the key is the canonical form of the program (steps, operand classes, column layout, kernel kind, optimisation level).
 
 - The column layout is part of the key, so DDL cannot make an entry wrong.
 - Entries are reference-counted. Unused entries are kept up to 256, and evicted in LRU order.
 - Two sessions that need the same entry at the same time compile it once.
+- Wrong layouts cannot meet even without the cache, see 02 §3.
 
-The cache is a phase of its own (06, P8), so that the gain without it is known.
+The cache is a phase of its own (06, P9), so that the gain without it is known.
 
 ## 7. go-llvm in the build
 

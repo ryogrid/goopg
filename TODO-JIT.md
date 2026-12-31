@@ -9,71 +9,82 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 
 - [x] T0.1 Survey: PostgreSQL's JIT, goopg's executor with TPC-H and TPC-DS profiles, go-llvm spike
 - [x] T0.2 Design documents
-- [~] T0.3 Agent review of the design, findings settled
+- [x] T0.3 Agent review of the design: 2 reviews, 40 findings, all worked in (`docs/design/jit/review-20261231.md`)
 - [x] T0.4 PostgreSQL 18.3 with LLVM in a private prefix, as a reference for EXPLAIN and for the gain
-- [ ] T0.5 `scripts/jit-bench.sh`
+- [~] T0.5 `scripts/jit-bench.sh`
 - [ ] T0.6 Baseline: TPC-H and TPC-DS, goopg; PG with JIT off and on
 
-## P1 Provider-independent layer
+## P1 Second build
 
-- [ ] T1.1 `internal/jit`: flags, `Provider`, `Register`, `Context`, `Instrumentation`
-- [ ] T1.2 Settings read at executor start (with -1), top-level cost, workers get the context
-- [ ] T1.3 `pg_jit_available()`
-- [ ] T1.4 EXPLAIN block: text, JSON, XML, YAML; plain EXPLAIN
-- [ ] T1.5 Ledger rows for what is out of scope
+- [ ] T1.1 Shims `internal/port/gls` and `runtimeshim` for Go 1.27; tests under 1.27
+- [ ] T1.2 `cmd/goopg` body moved to `internal/goopgmain`
+- [ ] T1.3 Nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh` (starts under `env -i`), licence notice
+- [ ] T1.4 One helper for the server binary in tests and scripts
+- [ ] T1.5 Hooks count `jit/` as code; `scripts/jit-gate.sh`; nightly stage
+- [ ] T1.6 JIT binary with `jit = off` against the default binary: tests and speed
 
-## P2 Programs
+## P2 Provider-independent layer
 
-- [ ] T2.1 `Program`, steps, validation, key, block layout
-- [ ] T2.2 Reference interpreter
-- [ ] T2.3 Builder from the slab
-- [ ] T2.4 Differential tests against the Go executor
+- [ ] T2.1 `internal/jit`: flags, `Provider`, `Register`, `Context`, lifetime, `Instrumentation`
+- [ ] T2.2 Settings read at executor start (with -1), top-level cost, workers get the context
+- [ ] T2.3 `pg_jit_available()`
+- [ ] T2.4 EXPLAIN block: text, JSON, XML, YAML; plain EXPLAIN
+- [ ] T2.5 Ledger rows for what is out of scope
 
-## P3 Scan kernel, Go side
+## P3 Programs
 
-- [ ] T3.1 K1 in `seqScanOp`
-- [ ] T3.2 Server tests with the `interp` provider
-- [ ] T3.3 Regress and TPC-DS SF0.25 with `interp` forced
+- [ ] T3.1 `Program`, steps, validation, key, state block layout
+- [ ] T3.2 Reference interpreter
+- [ ] T3.3 Builder from slab, plan expression and column types
+- [ ] T3.4 Differential tests against the Go executor
 
-## P4 LLVM provider
+## P4 Scan kernel, Go side
 
-- [ ] T4.1 `internal/goopgmain`, nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh`
-- [ ] T4.2 Session, emission by object files, trampoline, release
-- [ ] T4.3 Deform functions
-- [ ] T4.4 Expression functions, K1 driver
-- [ ] T4.5 Provider against interpreter, fuzzing, leaks, races
-- [ ] T4.6 `scripts/jit-gate.sh`
-- [ ] T4.7 Benchmark, checkpoint
+- [ ] T4.1 K1 in `seqScanOp`
+- [ ] T4.2 Server tests with the `interp` provider
+- [ ] T4.3 Regress and TPC-DS SF0.25 with `interp` forced
 
-## P5 Plain aggregates
+## P5 LLVM provider
 
-- [ ] T5.1 Transition steps in program, interpreter and provider
-- [ ] T5.2 K2 in the executor, instrumentation of fused nodes
-- [ ] T5.3 Benchmark
+- [ ] T5.1 Session, emission by object files, symbol check, trampoline, release
+- [ ] T5.2 Slice a: driver, deforming, int and time
+- [ ] T5.3 Slice b: numeric
+- [ ] T5.4 Slice c: strings and IN
+- [ ] T5.5 Slice d: CASE, boolean logic
+- [ ] T5.6 Fuzzing, guard pages, leaks, races, panics
+- [ ] T5.7 Benchmark, checkpoint
 
-## P6 Grouped aggregates
+## P6 Nested loop filter (K4)
 
-- [ ] T6.1 Group table in interpreter and provider
-- [ ] T6.2 K3 in `hashAgg`
+- [ ] T6.1 Column blocks and a Go loop over them; benchmark
+- [ ] T6.2 Native loop
 - [ ] T6.3 Benchmark
 
-## P7 Joins and bitmap scans
+## P7 Plain aggregates (K2)
 
-- [ ] T7.1 K4 nested loop filter
-- [ ] T7.2 K5 bitmap heap scan
-- [ ] T7.3 Benchmark, checkpoint
+- [ ] T7.1 Two-phase transition steps in program, interpreter and provider
+- [ ] T7.2 K2 in the executor, parameters, instrumentation of fused nodes
+- [ ] T7.3 Benchmark
 
-## P8 Code cache
+## P8 Grouped aggregates (K3)
 
-- [ ] T8.1 Cache, single compilation of equal programs, eviction
-- [ ] T8.2 Benchmark of short queries
+- [ ] T8.1 Group table in the interpreter
+- [ ] T8.2 Group table in the provider
+- [ ] T8.3 Flush into the generic loop (Partial) and `hashAgg` (Simple)
+- [ ] T8.4 Benchmark, checkpoint
 
-## P9 Completion
+## P9 Bitmap scans, code cache
 
-- [ ] T9.1 Whole regress suite with JIT forced
-- [ ] T9.2 `jit_dump_bitcode`
-- [ ] T9.3 Default of `jit`
-- [ ] T9.4 Findings moved into the design documents, ledger complete
+- [ ] T9.1 K5 bitmap heap scan
+- [ ] T9.2 Cache, single compilation of equal programs, eviction
+- [ ] T9.3 Benchmark of short queries
+
+## P10 Completion
+
+- [ ] T10.1 Whole regress suite with JIT forced
+- [ ] T10.2 `jit_dump_bitcode`
+- [ ] T10.3 Default of `jit`
+- [ ] T10.4 Findings moved into the design documents, ledger complete
 
 ## Environment
 
@@ -93,6 +104,11 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 | 2026-12-31 | `LLJIT.AddIRModule` crashes with concurrent use and leaks; the object route does not | D4 |
 | 2026-12-31 | The default `jit_above_cost` is exceeded by 11 of 22 TPC-H and 12 of 99 TPC-DS SF0.25 queries | benchmarks run with default thresholds and with cost 0 |
 | 2026-12-31 | A large part of the TPC-DS expression time is in nested loop filters | K4 |
+| 2026-12-31 | Go 1.27 switches off goopg's runtime shims: temporary enums of other sessions become visible, WAL insertion uses one stripe | P1 first |
+| 2026-12-31 | `LLJIT` resolves process symbols by default, and LLVM creates `memcpy` and `__udivti3` calls | symbol check of the object, 04 §1 |
+| 2026-12-31 | Compile time grows quickly with the number of columns (400 columns: up to 0.8 s) | limits, 03 §3.4 |
+| 2026-12-31 | Grouped aggregates in default plans are Partial and do not use `hashAgg` | K3 has two receivers |
+| 2026-12-31 | Proposed outside the JIT: fold stable functions once per execution (Q15: 46 % of its time) | ledger, T2.5 |
 
 ## Benchmarks
 
