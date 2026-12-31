@@ -67,6 +67,22 @@ class SplitGoTestPkgBlocksTest(unittest.TestCase):
         self.assertNotIn("--- FAIL", by_pkg["github.com/goopg/goopg/cmd/goopg"])
 
 
+class StageTableTest(unittest.TestCase):
+    def test_every_stage_that_ran_is_listed(self):
+        ran = lambda s: {"status": "pass", "elapsed_s": s}
+        stages = {"tpch": ran(4), "new": ran(5), "jit": ran(3), "units": {"status": "fail 1", "elapsed_s": None}, "preflight": ran(1)}
+        self.assertEqual(
+            summarize.stage_table(stages)[2:],
+            ["| preflight | pass | 1 |", "| units | fail 1 |  |", "| jit | pass | 3 |", "| tpch | pass | 4 |", "| new | pass | 5 |"],
+        )
+
+    def test_the_default_stages_have_a_place(self):
+        """The stages of run-nightly.sh and STAGE_ORDER are the same."""
+        with open(os.path.join(_HERE, "..", "run-nightly.sh")) as f:
+            default = f.read().split('NIGHTLY_STAGES="${NIGHTLY_STAGES:-', 1)[1].split("}", 1)[0]
+        self.assertEqual(tuple(default.split(",")), summarize.STAGE_ORDER)
+
+
 class AnalyzeUnitsClassificationTest(unittest.TestCase):
     def _run_analyze(self, log_text, stage="units", status="fail 2160"):
         with tempfile.TemporaryDirectory() as tmp:

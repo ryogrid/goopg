@@ -830,6 +830,19 @@ def prev_inconclusive(logs_dir):
         return False
 
 
+STAGE_ORDER = ("preflight", "units", "race", "jit", "testport", "pgbench", "tpch", "tpcds", "summary")
+
+
+def stage_table(stages):
+    """The stages that ran, as the lines of a Markdown table: the known ones in
+    their order, then any other, so that a new stage is never left out."""
+    lines = ["| stage | status | elapsed_s |", "|-------|--------|----------:|"]
+    for name in [n for n in STAGE_ORDER if n in stages] + sorted(set(stages) - set(STAGE_ORDER)):
+        s = stages[name]
+        lines.append(f"| {name} | {s['status']} | {s['elapsed_s'] if s['elapsed_s'] is not None else ''} |")
+    return lines
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
@@ -920,12 +933,7 @@ def main():
     md = [f"# Nightly run {run_id} — **{status.upper()}**", ""]
     md.append(f"sha `{summary['sha'][:12]}` dirty={summary['dirty_files']} generated {now}")
     md.append("")
-    md.append("| stage | status | elapsed_s |")
-    md.append("|-------|--------|----------:|")
-    for name in ("preflight", "units", "race", "testport", "pgbench", "tpch", "tpcds", "summary"):
-        if name in stages:
-            s = stages[name]
-            md.append(f"| {name} | {s['status']} | {s['elapsed_s'] if s['elapsed_s'] is not None else ''} |")
+    md += stage_table(stages)
     for title, rows in (
         ("Regressions", it.regressions),
         ("Perf-drastic", it.perf_drastic),
