@@ -33,6 +33,7 @@ type kernel struct {
 
 	page, st pointer
 	once     ir.Block // runs once per call; the program may add to it
+	trimmed  map[int]value // the lengths of constants without trailing blanks, computed there
 
 	// Of the current row.
 	nsel                     value // its entry of the selection vector, i64
@@ -53,7 +54,7 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.
 	}
 	k := &kernel{
 		emitter: e, p: p, layout: p.Layout(), flags: flags, instr: instr,
-		page: e.fn.ParamAs[llvm.PtrT](0), st: e.fn.ParamAs[llvm.PtrT](2), once: e.here(),
+		page: e.fn.ParamAs[llvm.PtrT](0), st: e.fn.ParamAs[llvm.PtrT](2), once: e.here(), trimmed: map[int]value{},
 		pass: e.block("pass"), reject: e.block("reject"), redo: e.block("redo"),
 	}
 	rows := e.fn.ParamAs[llvm.PtrT](1)

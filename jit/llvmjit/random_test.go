@@ -279,7 +279,7 @@ func (g *generator) boolean(depth int) jit.Reg {
 	some := func() jit.Class { return pick(g.Rand, valueClasses[1:]) }
 	n := g.Intn(16)
 	if !full {
-		n = pick(g.Rand, []int{0, 1, 2, 3, 4, 7, 8, 15}) // no jumps, no lists
+		n = pick(g.Rand, []int{0, 1, 2, 3, 4, 7, 8, 13, 14, 15}) // no jumps
 	}
 	switch {
 	case n < 7:

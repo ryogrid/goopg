@@ -17,15 +17,8 @@ func supports(p *jit.KernelProgram) bool {
 	for i := range p.Steps {
 		switch s := &p.Steps[i]; s.Op {
 		case jit.EEOP_DONE_RETURN, jit.EEOP_SCAN_FETCHSOME, jit.EEOP_CONST, jit.EEOP_PARAM_EXEC, jit.EEOP_PARAM_EXTERN,
-			jit.EEOP_NULLTEST_ISNULL, jit.EEOP_NULLTEST_ISNOTNULL, jit.EEOP_QUAL:
-		case jit.EEOP_SCAN_VAR:
-			if p.Regs[s.Out] == jit.ClassStr {
-				return false
-			}
-		case jit.EEOP_FUNCEXPR_STRICT_1, jit.EEOP_FUNCEXPR_STRICT_2:
-			if p.Regs[s.Args[0]] == jit.ClassStr {
-				return false
-			}
+			jit.EEOP_NULLTEST_ISNULL, jit.EEOP_NULLTEST_ISNOTNULL, jit.EEOP_QUAL, jit.EEOP_SCAN_VAR,
+			jit.EEOP_FUNCEXPR_STRICT_1, jit.EEOP_FUNCEXPR_STRICT_2, jit.EEOP_SCALARARRAYOP:
 		default:
 			return false
 		}
@@ -41,6 +34,8 @@ type regValue struct {
 	val  value   // bool: i1; int, time and mantissa: i64
 	aux  value   // the scale: i32; the length of a string: i64
 	ptr  pointer // the string
+	// 1 + the number of the constant that this is, or 0.
+	konst int
 	// Instead of val: emits it, where the register is known not to be NULL.
 	later func() value
 }
@@ -122,6 +117,9 @@ func (x *exprState) join(i int) {
 			if x.lastUse[r] < i || !w.regs[r].isSet() {
 				v = regValue{}
 			}
+			if w.regs[r].konst != v.konst {
+				v.konst = 0
+			}
 		}
 		if v.isSet() && len(ways) > 1 {
 			part := func(first value, of func(v *regValue) value) value {
@@ -173,6 +171,13 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 
 	case jit.EEOP_FUNCEXPR_STRICT_2:
 		set(x.callFn2(s, x.p.Regs[s.Args[0]], arg(0), arg(1)))
+
+	case jit.EEOP_SCALARARRAYOP:
+		a, null := arg(0), x.no
+		if x.p.Consts[s.Num].Class == jit.ClassDec {
+			null = a.null
+		}
+		set(x.strict(null, jit.ClassBool, func() regValue { return x.scalarArrayOp(s, a) }))
 
 	case jit.EEOP_QUAL:
 		a := arg(0)
@@ -296,7 +301,7 @@ func (x *exprState) constField(n int, off int64, t llvm.IntType, align uint32) v
 }
 
 func (x *exprState) constant(n int) regValue {
-	v := regValue{null: x.cmp(llvm.IntNE, x.constField(n, constNull, x.i8, 1), x.ctx.ConstInt(x.i8, 0).Value)}
+	v := regValue{konst: n + 1, null: x.cmp(llvm.IntNE, x.constField(n, constNull, x.i8, 1), x.ctx.ConstInt(x.i8, 0).Value)}
 	val := x.constField(n, 0, x.i64, 8)
 	switch x.p.Consts[n].Class {
 	case jit.ClassBool:
@@ -327,6 +332,9 @@ func (x *exprState) callFn2(s *jit.Step, class jit.Class, a, b *regValue) regVal
 	null := x.or(a.null, b.null)
 	if class == jit.ClassDec {
 		return x.strict(null, x.p.Regs[s.Out], func() regValue { return x.decimal2(s.Fn, a, b) })
+	}
+	if class == jit.ClassStr {
+		return x.string2(s, null, a, b)
 	}
 	if s.Fn.IsComparison() {
 		return regValue{null: null, val: x.cmp(intPred(s.Fn), a.val, b.val)}

@@ -354,6 +354,18 @@ func (x *exprState) column(n int, class jit.Class, output bool) regValue {
 			var ok value
 			v.val, v.aux, ok = x.call3(x.decodeNumeric(), x.at(d.base, c.off), c.len)
 			x.unless(x.not(ok), x.redo)
+		case jit.ColumnText:
+			x.unless(x.cmp(llvm.IntSLT, c.len, x.c(0)), x.redo)
+			v.ptr, v.aux = x.at(d.base, c.off), c.len
+		case jit.ColumnName:
+			v.ptr = x.at(d.base, c.off)
+			v.aux = x.call(x.nameLength(), v.ptr)
+		case jit.ColumnChar:
+			// The byte 0 is the empty string. What is not ASCII is shown as an octal number.
+			v.ptr = x.at(d.base, c.off)
+			b := x.tuple(x.i8, v.ptr)
+			x.unless(x.cmp(llvm.IntSLT, b, x.ctx.ConstInt(x.i8, 0).Value), x.redo)
+			v.aux = x.extend(x.cmp(llvm.IntNE, b, x.ctx.ConstInt(x.i8, 0).Value))
 		default:
 			v.val = plain()
 		}
