@@ -1,4 +1,4 @@
-//go:build go1.24 && !go1.27 && !noLinkname
+//go:build go1.24 && !go1.28 && !noLinkname
 
 package gls
 
@@ -17,7 +17,7 @@ import (
 func runtime_getProfLabel() unsafe.Pointer
 
 // labelMapMirror mirrors the memory layout of runtime/pprof.labelMap on
-// the supported Go window (1.24–1.26):
+// the supported Go window (1.24–1.27):
 //
 //	type labelMap struct { label.Set }          // pprof
 //	type Set      struct { List []Label }        // internal/runtime/pprof/label
