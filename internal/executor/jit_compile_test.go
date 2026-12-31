@@ -373,6 +373,7 @@ func TestJitPrograms(t *testing.T) {
 		{"length(x) < 9", "function length"}, {"i4::int8 = 1", "a cast to int8"}, {"i4 = (SELECT a FROM w WHERE b = i8)", "a sublink"},
 		{"u = '00000000-0000-0000-0000-000000000001'", "a column of type uuid"}, {"ia = '{1,2}'", "operator ="},
 		{"ts - ts > interval '1 day'", "operator - of other types"}, {"CASE WHEN b THEN n ELSE i4 END > 1", "a cast to numeric"}, {"b = (i4 = 1)", "a comparison of other types"}, {"ts IN ('2020-01-05', '2020-01-06')", "IN with items of another type"},
+		{"x IN ('a'::char(3), 'MAIL'::char(5))", "IN with items of another type"},
 		{"i4 IS DISTINCT FROM 1", "another expression"}, {"x COLLATE \"C\" < 'b'", "another expression"}, {"jq IS NULL", "another expression"},
 	} {
 		c.redone = 0
