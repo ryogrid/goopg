@@ -40,9 +40,9 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 
 ## P4 Scan kernel, Go side
 
-- [~] T4.1 K1 in `seqScanOp`
-- [~] T4.2 Server tests with the `interp` provider
-- [~] T4.3 Regress and TPC-DS SF0.25 with `interp` forced
+- [x] T4.1 K1 in `seqScanOp`
+- [x] T4.2 Server tests with the `interp` provider
+- [x] T4.3 Regress and TPC-DS SF0.25 with `interp` forced
 
 ## P5 LLVM provider
 
@@ -130,6 +130,12 @@ Done on branch `jit-llvm`, merged into `jit`.
 | 2026-12-31 | Plain EXPLAIN does not count the function of a join kernel, unlike PG | ledger, JIT-P6-join-explain |
 | 2026-12-31 | `date + int` in a join filter is not compiled; numerics with a very long scale gain little | open |
 | 2026-12-31 | All 99 TPC-DS queries with JIT forced: 9.6 s of 38.3 s is compilation | matters for P9 (code cache) and for the default of `jit` |
+| 2026-12-31 | K1 leaves no tuple to Go in any query of TPC-H SF1 and TPC-DS SF0.25; kernels ran in all 22 and all 99 | |
+| 2026-12-31 | A `to_date` of literals, also with an interval added, is a constant of the program. Q15 went through 3313 ms without JIT, 409 ms with it | |
+| 2026-12-31 | A scan without a qual compiles at its first page, as a hash join can still ask it to defer columns; plain EXPLAIN can show two functions more than are created | 03 §5.1 to be corrected |
+| 2026-12-31 | Kernels that only filter: 0.84 of the time if 1 % of the rows pass, 1.03 to 1.06 if half or all do. First condition not compiled (LIKE): 1.10 if 1 % pass, 0.71 if all do | decide at the checkpoint, T5.7 |
+| 2026-12-31 | No kernel for scans that return the ctid (UPDATE, DELETE, FOR UPDATE); `float8` columns cannot be extracted | ledger, JIT-P4-ctid; `float8` open |
+| 2026-12-31 | TPC-H with LLVM forced: 0.88 of the total time, but 18 of 22 queries are slower, mostly by compile time, about 3 s in total. Loaded machine, 3 runs | thresholds and compile time are the question of T5.7 |
 
 ## Benchmarks
 
