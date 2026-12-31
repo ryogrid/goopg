@@ -30,7 +30,7 @@ func joinSample() KernelProgram {
 
 func TestInterpreterJoin(t *testing.T) {
 	st := newState(t, joinSample(), Value{Class: ClassInt, Int: 5}, Value{Class: ClassStr, Str: "x"})
-	b := NewJoinBlock(st.kernel.Program.(*KernelProgram))
+	b := NewRowBlock(st.kernel.Program.(*KernelProgram))
 	row := func(a, s Value) {
 		b.Set(0, b.Rows, &a)
 		b.Set(1, b.Rows, &s)

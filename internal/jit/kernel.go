@@ -15,7 +15,7 @@ import (
 // where input is the page, rows an array of Row, and st the state block (join.go says what
 // they are for a join). It judges the
 // rows first to count-1 and returns the index of the row behind the last one that it has
-// done: count, except that KernelAgg stops at a redo row.
+// done: count, except that KernelAgg and KernelAggBatch stop at a redo row.
 
 const (
 	// PageSize is BLCKSZ.
@@ -38,7 +38,7 @@ type Row struct {
 // StateHeader is the beginning of a state block.
 type StateHeader struct {
 	First, Count int32 // the rows to judge
-	NSel         int32 // the entries of the selection vector, or of KernelAgg the rows that passed
+	NSel         int32 // the entries of the selection vector, or of an aggregate the rows that passed
 	Stop         int32 // what the kernel returned
 }
 
@@ -124,7 +124,7 @@ func (p *KernelProgram) Layout() Layout {
 	l := Layout{Consts: headerSize, Results: make([]ResultLayout, len(p.Results))}
 	l.Sel = l.Consts + constEntrySize*len(p.Consts)
 	at := l.Sel
-	if p.Kind != KernelAgg {
+	if !p.Kind.Aggregates() {
 		at = align8(at + 2*p.maxRows())
 	}
 	for i := range l.Results {
@@ -134,7 +134,7 @@ func (p *KernelProgram) Layout() Layout {
 		r.Null = align8(r.Aux + 4*MaxRows)
 		at = align8(r.Null + MaxRows)
 	}
-	if p.Groups > 0 {
+	if len(p.Keys) > 0 {
 		at = p.layoutGroups(&l.Groups, at)
 	}
 	l.Aggs = at

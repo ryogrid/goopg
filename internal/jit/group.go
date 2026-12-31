@@ -104,6 +104,11 @@ func (p *KernelProgram) layoutGroups(l *GroupLayout, at int) int {
 // validateGroups checks what is not about a single step.
 func (p *KernelProgram) validateGroups() error {
 	switch {
+	case p.Kind == KernelAggBatch:
+		if len(p.Keys) > 0 || p.Groups <= 0 || p.Groups > MaxGroups {
+			return fmt.Errorf("%d keys, room for %d groups", len(p.Keys), p.Groups)
+		}
+		return nil
 	case len(p.Keys) == 0 && p.Groups == 0:
 		return nil
 	case len(p.Keys) == 0 || len(p.Keys) > MaxKeys || p.Kind != KernelAgg:
@@ -242,7 +247,7 @@ func (s *State) groupRow() *groupRow {
 
 // UnknownKey reports whether RunAgg has stopped because it did not know the key of the row.
 func (s *State) UnknownKey() bool {
-	return s.program().Groups > 0 && s.groupRow().Unknown != 0
+	return len(s.program().Keys) > 0 && s.groupRow().Unknown != 0
 }
 
 // AddKey makes the unknown key at which RunAgg has stopped one of the group, whose number is
@@ -289,7 +294,7 @@ func (s *State) AddKey(page []byte, group int) bool {
 // ForgetKeys empties the table and clears all states.
 func (s *State) ForgetKeys() {
 	p, l := s.program(), &s.layout.Groups
-	if p.Groups == 0 {
+	if len(p.Keys) == 0 {
 		clear(s.GroupAggs(0))
 		return
 	}

@@ -110,6 +110,7 @@ var (
 	jitFunctionsLine = regexp.MustCompile(`Functions: (\d+)`)
 	jitMasked        = regexp.MustCompile(`"(?:JIT:| +(?:Functions|Options|Timing): |Planning Time|Execution Time|Planning:)[^"]*" ?$| Memory Usage: \d+kB|\(cost=[^)]*\)`)
 	jitKernelLog     = regexp.MustCompile(`JIT kernel of a sequential scan.* aggregates=(\d+) keys=\d+ passed=(\d+) rejected=(\d+) redone=(\d+)`)
+	jitBatchLog      = regexp.MustCompile(`JIT kernel of an aggregate.* rows=(\d+)`)
 )
 
 // explain has the plan of a statement with its row counts, and how many functions the JIT
@@ -126,14 +127,14 @@ func (s jitSession) explain(q string) (plan []string, functions int) {
 	return plan, functions
 }
 
-// jitKernels is how many scans have had a kernel so far, from the server's log.
+// jitKernels is how many scans and aggregates have had a kernel so far, from the server's log.
 func jitKernels(t *testing.T, c *cluster.Cluster) int {
 	t.Helper()
 	log, err := os.ReadFile(c.LogPath())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(jitKernelLog.FindAllIndex(log, -1))
+	return len(jitKernelLog.FindAllIndex(log, -1)) + len(jitBatchLog.FindAllIndex(log, -1))
 }
 
 // jitTuples sums up what the kernels have done so far, from the server's log.
@@ -160,6 +161,20 @@ func jitTuplesAggregated(t *testing.T, c *cluster.Cluster) (passed, rejected, re
 		}
 	}
 	return passed, rejected, redone, aggregated
+}
+
+// jitBatchRows is how many rows from Go kernels have aggregated so far, from the server's log.
+func jitBatchRows(t *testing.T, c *cluster.Cluster) (rows int) {
+	t.Helper()
+	log, err := os.ReadFile(c.LogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range jitBatchLog.FindAllSubmatch(log, -1) {
+		n, _ := strconv.Atoi(string(m[1]))
+		rows += n
+	}
+	return rows
 }
 
 const jitScanTables = `
@@ -446,6 +461,36 @@ func TestJitScan(t *testing.T) {
 			"SELECT id % 3, sum(n), min(n), count(n) FROM wide GROUP BY id % 3",
 			"SELECT z = 0, sum(i + 1) FROM edge GROUP BY z = 0",
 		}, "parallel"},
+		{"batches of rows", []string{
+			"SELECT y.v, count(*), sum(x.n), min(x.d), max(y.ts), sum(CASE WHEN x.a > 50 THEN y.n ELSE 0 END) FROM js x JOIN js y ON x.id = y.id + 1 GROUP BY y.v ORDER BY 1",
+			"SELECT count(*), sum(x.n * (1 - y.n)), avg(x.b), count(y.t) FROM js x LEFT JOIN js y ON x.id = y.a",
+			"SELECT count(*), sum(k), max(d) FROM small JOIN js ON a > k AND s < k * 9",
+			"SELECT o, sum(a), min(ts) FROM js WHERE t LIKE '%9' GROUP BY o",
+			"SELECT f, sum(a) FROM js WHERE id < 300 GROUP BY f",
+			"SELECT sum(q), count(q) FROM (SELECT a / 3 AS q FROM js UNION ALL SELECT i FROM edge) x",
+			"SELECT z = 0, sum(n), max(n) FROM (SELECT * FROM wide JOIN edge USING (id) OFFSET 0) x GROUP BY 1",
+			"SELECT sum(i + 1) FROM (SELECT * FROM edge ORDER BY id OFFSET 0) x",
+		}, ""},
+		{"spilled batches", []string{
+			"SET LOCAL work_mem = '64kB'", "SET LOCAL enable_sort = off",
+			"SELECT x.id % 900, y.t IS NULL, sum(x.a), count(*) FROM js x JOIN js y ON x.id = y.id GROUP BY 1, 2",
+		}, ""},
+		{"rescan of batches", []string{
+			"SELECT k, (SELECT sum(a + k) FROM js WHERE s = k AND t LIKE '%7%') FROM small",
+			"SELECT k, x.* FROM small, LATERAL (SELECT o, sum(n), count(*) FILTER (WHERE v = name) FROM js WHERE a > k * 20 AND t LIKE '%7' GROUP BY o ORDER BY o) x",
+		}, ""},
+		{"generic plan of batches", []string{
+			"SET LOCAL plan_cache_mode = force_generic_plan",
+			"PREPARE p(int, numeric) AS SELECT o, count(*), sum(n + $2) FROM js WHERE a < $1 AND t LIKE '%7' GROUP BY o",
+			"EXECUTE p(20, 1.5)", "EXECUTE p(99, 1e30)", "EXECUTE p(NULL, 1)", "EXECUTE p(50, NULL)", "EXECUTE p(50, 'NaN')",
+		}, ""},
+		{"parallel batches", []string{
+			"SET LOCAL parallel_setup_cost = 0", "SET LOCAL parallel_tuple_cost = 0", "SET LOCAL min_parallel_table_scan_size = 0",
+			"SET LOCAL max_parallel_workers_per_gather = 3",
+			"SELECT y.v, count(*), sum(x.n), avg(x.b), min(x.d) FROM js x JOIN js y ON x.id = y.id GROUP BY y.v",
+			"SELECT count(*), sum(x.n), max(y.ts) FROM js x JOIN js y ON x.id = y.id",
+			"SELECT sum(i + 1) FROM edge JOIN js ON edge.id = js.id + 990",
+		}, "parallel"},
 		{"cancel", []string{
 			"SET LOCAL statement_timeout = 300", "SELECT count(*) FROM js x, js y, js z WHERE x.a + y.a + z.a > 5 AND x.id > 3",
 		}, "error"},
@@ -494,6 +539,7 @@ func TestJitScan(t *testing.T) {
 				return results, functions
 			}
 			passed, rejected, redone, aggregated := jitTuplesAggregated(t, c)
+			batches := jitBatchRows(t, c)
 			want, n := run(false)
 			p, j, d := jitTuples(t, c)
 			if n != 0 || p != passed || j != rejected || d != redone {
@@ -504,6 +550,9 @@ func TestJitScan(t *testing.T) {
 			t.Logf("%d passed, %d rejected, %d redone", passed-p, rejected-j, redone-d)
 			if used := passed+rejected+redone > p+j+d; used == (tc.mode == "none") {
 				t.Errorf("kernels have run: %v", used)
+			}
+			if strings.Contains(tc.name, "batches") && jitBatchRows(t, c) == batches {
+				t.Error("no kernel has got rows from Go")
 			}
 			switch _, _, _, now := jitTuplesAggregated(t, c); {
 			case strings.Contains(tc.name, "aggregate") && now == aggregated:
@@ -522,7 +571,7 @@ func TestJitScan(t *testing.T) {
 					t.Errorf("%s: with JIT\n%s\nwithout\n%s", w.q, strings.Join(got[i].plan, "\n"), strings.Join(w.plan, "\n"))
 				}
 			}
-			for _, bad := range [][2]string{{"overflow", "22003"}, {"overflow of bigint", "22003"}, {"overflow in an aggregate", "22003"}, {"parallel aggregates", "22003"}, {"grouped aggregates", "22003"}, {"parallel grouped aggregates", "22003"}, {"overflow before division", "22012"}, {"division before overflow", "22012"}, {"division after overflow in the row", "22003"}, {"cancel", "57014"}} {
+			for _, bad := range [][2]string{{"overflow", "22003"}, {"overflow of bigint", "22003"}, {"overflow in an aggregate", "22003"}, {"parallel aggregates", "22003"}, {"grouped aggregates", "22003"}, {"parallel grouped aggregates", "22003"}, {"batches of rows", "22003"}, {"parallel batches", "22003"}, {"overflow before division", "22012"}, {"division before overflow", "22012"}, {"division after overflow in the row", "22003"}, {"cancel", "57014"}} {
 				last := want[len(want)-1].rows
 				if tc.name == bad[0] && (len(last) == 0 || !strings.Contains(last[len(last)-1], bad[1])) {
 					t.Errorf("no error %s: %.300v", bad[1], last)

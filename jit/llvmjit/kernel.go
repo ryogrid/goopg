@@ -36,8 +36,8 @@ type kernel struct {
 	flags  jit.Flags
 	instr  *jit.Instrumentation
 
-	page, st pointer       // for a join, page is the strings of the block
-	inner    pointer       // the array of BlockColumn of a join
+	page, st pointer       // over a block, page is its strings
+	inner    pointer       // the array of BlockColumn of a block
 	once     ir.Block      // runs once per call; the program may add to it
 	trimmed  map[int]value // the lengths of constants without trailing blanks, computed there
 
@@ -80,7 +80,7 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optL
 	e.MoveToEnd(loop)
 	i, nsel := e.PHI(e.i64, "i"), e.PHI(e.i64, "nsel")
 	k.index, k.nsel = i.Value, nsel.Value
-	if p.Kind == jit.KernelJoin {
+	if p.Kind.OverBlock() {
 		k.inner = rows
 	} else {
 		row := e.at(rows, e.Mul(i, e.c(rowSize), ""))
@@ -92,7 +92,7 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optL
 		e.unless(e.cmp(llvm.IntNE, k.bitmap, e.c(0)), k.redo)
 	}
 	switch {
-	case len(p.Columns) == 0 || p.Kind == jit.KernelJoin:
+	case len(p.Columns) == 0 || p.Kind.OverBlock():
 		k.compileExpr(noBitmap)
 	case flags&jit.PGJIT_DEFORM == 0:
 		k.compileExpr(anyBitmap)
@@ -113,7 +113,7 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optL
 	}
 	index := func() value { return e.Trunc(i, e.i16, "") }
 	e.MoveToEnd(k.pass)
-	agg := p.Kind == jit.KernelAgg
+	agg := p.Kind.Aggregates()
 	if agg {
 		e.Br(next)
 	} else {
@@ -154,7 +154,18 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optL
 	e.Br(start)
 }
 
-// innerVar loads a column of the inner row, which is NULL as 0.
+// groupStates are the states that the current row advances, unless a lookup says others.
+func (k *kernel) groupStates() pointer {
+	states := k.at(k.st, k.c(int64(k.layout.Aggs)))
+	if k.p.Kind != jit.KernelAggBatch {
+		return states
+	}
+	at := k.add(k.Shl(k.index, k.c(3), ""), k.c(int64(len(k.p.Columns))*blockColumnSize+blockColumnVal))
+	group := k.aligned(k.i64, k.at(k.inner, at), 8)
+	return k.at(states, k.Mul(group, k.c(aggStateSize*int64(len(k.p.Aggs))), ""))
+}
+
+// innerVar loads a column of the row in the block, which is NULL as 0.
 func (x *exprState) innerVar(n int, class jit.Class) regValue {
 	// field loads entry index of an array with entries of 1<<shift bytes.
 	field := func(t llvm.IntType, array int64, shift int) value {

@@ -58,24 +58,24 @@ func TestJitBackground(t *testing.T) {
 	s.force(true)
 	for i, q := range queries {
 		for round := range 4 {
-			functions := 2
+			functions, batch := 2, 0
 			switch {
 			case strings.Contains(q, "FROM js WHERE"), strings.Contains(q, "/ (id"):
 				functions = 0 // too small; fails
 			case strings.Contains(q, "FROM part"):
-				functions = 4
+				functions, batch = 4, 1
 			case strings.Contains(q, "sum(n)"), strings.Contains(q, "FROM small"):
 				functions = 3 // the qual, the transitions, and one that deforms
 			case strings.Contains(q, "LIMIT"):
 				continue // it can end before the first page is full
 			case strings.Contains(q, "JOIN"):
-				functions = 3
+				functions, batch = 3, 1
 			}
-			if _, n := s.explain(q); n != functions {
-				t.Errorf("%s, round %d: %d functions, want %d", q, round, n, functions)
+			if _, n := s.explain(q); n != functions+batch {
+				t.Errorf("%s, round %d: %d functions, want %d", q, round, n, functions+batch)
 			}
 			if strings.Contains(q, "JOIN") || strings.Contains(q, "/ (id") {
-				continue // a plain EXPLAIN has no join kernels
+				continue // a plain EXPLAIN has no join kernels, and none for batches
 			}
 			if plain := strings.Join(s.run("EXPLAIN "+q), "\n"); strings.Contains(plain, fmt.Sprintf("Functions: %d", functions)) != (functions > 0) {
 				t.Errorf("%s: want %d functions in\n%s", queries[i], functions, plain)

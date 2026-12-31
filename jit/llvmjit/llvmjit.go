@@ -204,7 +204,7 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 	defer func() { instr.Emission += time.Since(start) }()
 	tracker := s.lljit.NewResourceTracker()
 	c := &code{size: p.Layout().Data, input: jit.PageSize, maxRows: jit.MaxRows, tracker: &tracker, memory: codeOverhead + len(object.Bytes())}
-	if p.Kind == jit.KernelJoin {
+	if p.Kind.OverBlock() {
 		c.input, c.maxRows = -1, jit.BlockRows
 	}
 	if err := tracker.AddObjectFile(object); err != nil {

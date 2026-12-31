@@ -1,6 +1,7 @@
 package llvmjit
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -15,7 +16,7 @@ import (
 // randomBlock returns a block of n rows in guarded memory: strings read beyond their end
 // fault at the last one.
 func randomBlock(t testing.TB, r *rand.Rand, p *jit.KernelProgram, n int) *testPage {
-	b := jit.NewJoinBlock(p)
+	b := jit.NewRowBlock(p)
 	g := &generator{Rand: r}
 	for i := range n {
 		for c, column := range p.Columns {
@@ -28,13 +29,22 @@ func randomBlock(t testing.TB, r *rand.Rand, p *jit.KernelProgram, n int) *testP
 				b.Columns[c].State[i] = jit.CellRedo
 			}
 		}
+		if b.Groups != nil {
+			b.SetGroup(i, r.Intn(p.Groups))
+		}
 		b.Rows++
 	}
-	if len(b.Columns) > 0 {
+	all := b.Columns
+	if b.Groups != nil {
+		all = all[:len(all)+1]
+	}
+	if len(all) > 0 {
 		size := int(unsafe.Sizeof(jit.BlockColumn{}))
-		columns := unsafe.Slice((*jit.BlockColumn)(unsafe.Pointer(&guarded(t, size*len(b.Columns))[0])), len(b.Columns))
-		copy(columns, b.Columns)
-		b.Columns = columns
+		columns := unsafe.Slice((*jit.BlockColumn)(unsafe.Pointer(&guarded(t, size*len(all))[0])), len(all))
+		copy(columns, all)
+		if b.Columns = columns[:len(b.Columns)]; b.Groups != nil {
+			b.Groups = &columns[len(columns)-1]
+		}
 	}
 	if len(b.Strings) > 0 {
 		strs := guarded(t, len(b.Strings))
@@ -72,6 +82,94 @@ func TestRandomJoins(t *testing.T) {
 	t.Log(all)
 	if all.pass*4 < all.rows || all.redo*3 > all.rows {
 		t.Error("too few rows pass")
+	}
+}
+
+// TestRandomBatches is TestRandomAggregates for the rows of a block, whose groups are known.
+func TestRandomBatches(t *testing.T) {
+	n := 400
+	if testing.Short() {
+		n = 40
+	}
+	if s := os.Getenv("GOOPG_JIT_PROGRAMS"); s != "" {
+		fmt.Sscan(s, &n)
+	}
+	const parts = 4
+	var mu sync.Mutex
+	var all verdicts
+	t.Run("group", func(t *testing.T) {
+		for part := range parts {
+			t.Run(fmt.Sprint(part), func(t *testing.T) {
+				t.Parallel()
+				for i := range n / parts {
+					v := randomBatchRun(t, int64(parts*i+part))
+					mu.Lock()
+					all.add(v)
+					mu.Unlock()
+				}
+			})
+		}
+	})
+	t.Log(all)
+	if all.pass*3 < all.rows {
+		t.Error("too few rows pass")
+	}
+}
+
+// FuzzBatch looks for seeds with which the two differ.
+func FuzzBatch(f *testing.F) {
+	for seed := range int64(20) {
+		f.Add(-1 - seed)
+	}
+	f.Fuzz(func(t *testing.T, seed int64) { randomBatchRun(t, seed) })
+}
+
+func randomBatchRun(t *testing.T, seed int64) (all verdicts) {
+	r := rand.New(rand.NewSource(seed))
+	kp, values := randomBatch(r, shape{columns: 8, results: 6})
+	p, err := jit.NewKernelProgram(kp)
+	if err != nil {
+		t.Fatalf("seed %d: %v", seed, err)
+	}
+	t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+		at := r.Intn(len(variants))
+		comparisons := []*comparison{compare(t, p, values, variants[at]), compare(t, p, values, variants[(at+1)%len(variants)])}
+		for _, rows := range []int{0, 1, 2 + r.Intn(200), jit.BlockRows - 1, jit.BlockRows} {
+			tp := randomBlock(t, r, p, rows)
+			for range 2 {
+				for n := range min(p.Groups, 4) {
+					for i, a := range p.Aggs {
+						st := randomState(r, a)
+						for _, c := range comparisons {
+							c.want.GroupAggs(n)[i], c.got.GroupAggs(n)[i] = st, st
+						}
+					}
+				}
+				first := r.Intn(rows + 1)
+				for _, c := range comparisons {
+					all.add(c.runBatch(tp.block, first))
+				}
+			}
+		}
+	})
+	return all
+}
+
+// runBatch has both aggregate the rows from first on, and go on behind each redo row.
+func (c *comparison) runBatch(b *jit.RowBlock, first int) (v verdicts) {
+	c.t.Helper()
+	v.rows = b.Rows - first
+	for {
+		stop := c.want.RunBatch(b, first)
+		if got := c.got.RunBatch(b, first); got != stop || !bytes.Equal(c.spies[0].block, c.spies[1].block) {
+			c.t.Fatalf("%s: rows %d to %d: stop %d, want %d\ncolumns %+v\n%s", c.name, first, b.Rows, got, stop, c.p.Columns, c.p)
+		}
+		v.pass += stop - first
+		if stop == b.Rows {
+			return v
+		}
+		v.redo++
+		first = stop + 1
 	}
 }
 
@@ -162,7 +260,7 @@ func BenchmarkJoin(b *testing.B) {
 					}
 					return jit.Value{Class: class, Int: int64(i)}
 				}
-				block := jit.NewJoinBlock(p)
+				block := jit.NewRowBlock(p)
 				for i := range jit.BlockRows {
 					for c, column := range p.Columns {
 						v := value(column.Kind.Class(), i)

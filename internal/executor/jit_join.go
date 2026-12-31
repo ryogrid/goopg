@@ -7,8 +7,9 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// joinProgram is the program of a join filter (jit.KernelJoin). The columns of the outer
-// row are constants of it, those of the inner side come from blocks.
+// joinProgram is the program of a join filter (jit.KernelJoin), or that of an aggregate over
+// rows in blocks (jit.KernelAggBatch). The columns of the outer row are constants of it,
+// those of the inner side, and all of the aggregate, come from blocks.
 type joinProgram struct {
 	prog   *jit.KernelProgram
 	values []jit.Value
@@ -18,6 +19,10 @@ type joinProgram struct {
 	outer []joinColumn // by constant
 	inner []joinColumn // by column of the program
 	whole bool         // the program is all of the filter, not only its first conjuncts
+
+	// exact is set for aggregates: a value has to be of the kind that a scan has for the type
+	// of the column, so that the kernel's results are of the same kind as Go's.
+	exact bool
 }
 
 // joinColumn is a column of a side, with the constant or column of the program it is.
@@ -25,6 +30,7 @@ type joinColumn struct {
 	col  int
 	num  int
 	kind jit.ColumnKind
+	tstz bool // it is a timestamptz
 }
 
 // planJoinProgram compiles the leading conjuncts of the filter qual, over pairs whose
@@ -60,6 +66,11 @@ func planJoinProgram(ctx *Context, qual optimizer.Expr, cols []catalog.Column, l
 	if len(b.prog.Steps) == 0 || len(p.inner) == 0 {
 		return nil, b.refused
 	}
+	return p.finish(b)
+}
+
+// finish makes the program of what b has compiled.
+func (p *joinProgram) finish(b *jitBuilder) (*joinProgram, string) {
 	b.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
 	for _, c := range p.inner {
 		b.prog.Columns = append(b.prog.Columns, jit.Column{Kind: c.kind})
@@ -78,7 +89,7 @@ func planJoinProgram(ctx *Context, qual optimizer.Expr, cols []catalog.Column, l
 // joinColumn loads column i of the pair. The type of a column above a scan does not say
 // whether a number is a KindInt or a KindNumeric.
 func (b *jitBuilder) joinColumn(i int, kind jit.ColumnKind) jitOperand {
-	o := jitOperand{class: kind.Class(), col: i, asInt: kind.Class() == jit.ClassDec}
+	o := jitOperand{class: kind.Class(), col: i, asInt: kind.Class() == jit.ClassDec && !b.join.exact}
 	if r, ok := b.loaded[i]; ok {
 		o.reg = r
 		return o
@@ -88,7 +99,7 @@ func (b *jitBuilder) joinColumn(i int, kind jit.ColumnKind) jitOperand {
 	var s jit.Step
 	if i < p.lw {
 		s = jit.Step{Op: jit.EEOP_OUTER_VAR, Num: b.constant(jit.Value{Class: o.class, Null: true})}
-		p.outer = append(p.outer, joinColumn{i, s.Num, kind})
+		p.outer = append(p.outer, joinColumn{i, s.Num, kind, b.info[i].isTSTZ})
 	} else {
 		s = jit.Step{Op: jit.EEOP_INNER_VAR}
 		at := -1
@@ -99,7 +110,9 @@ func (b *jitBuilder) joinColumn(i int, kind jit.ColumnKind) jitOperand {
 		}
 		if at < 0 {
 			at = len(p.inner)
-			p.inner = append(p.inner, joinColumn{i - p.lw, at, kind})
+			p.inner = append(p.inner, joinColumn{i - p.lw, at, kind, b.info[i].isTSTZ})
+		} else if kind != jit.ColumnOpaque {
+			p.inner[at].kind = kind
 		}
 		s.Num = at
 	}
@@ -144,7 +157,7 @@ func (p *joinProgram) loadOuter(row Row) (ok bool) {
 }
 
 // add copies an inner row into the block.
-func (p *joinProgram) add(b *jit.JoinBlock, row Row) {
+func (p *joinProgram) add(b *jit.RowBlock, row Row) {
 	for i := range p.inner {
 		c := &p.inner[i]
 		v, ok := c.value(row)

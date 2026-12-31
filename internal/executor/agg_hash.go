@@ -157,10 +157,15 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 					return err
 				}
 			}
+			if o.batch != nil {
+				if err := o.batch.end(); err != nil {
+					return err
+				}
+			}
 			break
 		}
 		if err != nil {
-			return err
+			return o.failed(err)
 		}
 		if h.ctx.Ctx != nil {
 			if err := h.ctx.Ctx.Err(); err != nil {
@@ -170,19 +175,19 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 		h.rows++
 		vals, err := o.evalGroupRefs(slot)
 		if err != nil {
-			return err
+			return o.failed(err)
 		}
 		e := h.table.find(o, 0, set, vals, false)
 		if e == nil {
 			if h.full() {
 				if err := h.save(h.table.hash(), slot); err != nil {
-					return err
+					return o.failed(err)
 				}
 				continue
 			}
 			gr, err := h.factory.newGroup(0, set, vals, slot)
 			if err != nil {
-				return err
+				return o.failed(err)
 			}
 			e = h.table.add(gr)
 			h.used += h.groupSize + int64(len(gr.key)) + estimatedRowBytes(gr.groupValues) + estimatedRowBytes(gr.passthroughVals)
@@ -193,8 +198,16 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 				return err
 			}
 		}
-		if err := o.advanceStates(e.g, o.plainStates(e.plain), slot); err != nil {
-			return err
+		taken := false
+		if o.batch != nil {
+			if taken, err = o.batch.add(e.g, slot); err != nil {
+				return err
+			}
+		}
+		if !taken {
+			if err := o.advanceStates(e.g, o.plainStates(e.plain), slot); err != nil {
+				return o.failed(err)
+			}
 		}
 		if h.grows {
 			h.used += estimatedRowBytes(h.liveCells(slot))

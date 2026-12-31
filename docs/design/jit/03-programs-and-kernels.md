@@ -151,7 +151,7 @@ the last aggregate would count the row twice in the others.
 At a `redo` row, which includes every overflow, the kernel stops before that row and returns its index. Go merges the native state into `aggRuntime`, runs the row through scan and `applyAgg`, clears
 the native state and continues behind it. So the rows are processed in order. The merge uses the combine functions of parallel aggregation (`combineNumericSum`).
 
-### 5.3 Grouped aggregates: Go first, then K3 for few groups
+### 5.3 Grouped aggregates: Go first, then K3 for few groups, then batches
 
 Measured before anything was built (31 December 2026, numbers in `TODO-JIT.md`, "P8 analysis"). For the same nodes with the same rows goopg needs 2 to 4 times the time of PG 18.3 in the
 aggregate (Q1 of TPC-H 1.4 times, Q18 less than PG), and PG's own JIT saves only about 10 % of its time. So most of the difference is not interpretation of expressions, except in Q1. Order of work:
@@ -182,9 +182,18 @@ aggregate (Q1 of TPC-H 1.4 times, Q18 less than PG), and PG's own JIT saves only
 
 NULLs form one key. Strings of 1 to 7 bytes in the first 8 bytes of a page would be `redo`; there are none, as the page header is there.
 
-**(c) A kernel for batches of join output (not planned).** Rows of a join are `Datum`s in slots; the needed columns would have to be copied into blocks as for K4, with the group number of each row found by Go. After (a) it could save
-a quarter to a third of the time of TPC-DS Q59 and Q2, whose arguments are seven `CASE` each, about 6 % of Q23, and next to nothing elsewhere: Q4 and Q11 divide, which gives mantissas beyond int64 in every row, and Q39 needs `stddev_samp`.
-A cheaper `CASE WHEN column = constant` in the Go evaluator should be tried before.
+**(c) A kernel for batches of rows from Go (`KernelAggBatch`, `internal/executor/agg_batch_jit.go`).** For aggregates over joins, index and bitmap scans, appends, subqueries, and over a sequential scan whose filter or keys have no kernel.
+
+- *The rows.* Go reads a row from the child and finds or founds its group, as without a kernel. Then it copies the columns that the aggregates read into a block of 1024 rows as that of K4 (`RowBlock`), with the number of the group next to it.
+  The kernel computes arguments and transitions for the whole block; it has no filter, no keys and no table, only the states of up to 32,768 groups. Any key and any child will do, so the program depends only on the aggregates.
+- *The values.* The type of a column does not fix the kind of a `Datum` above a scan (§3). A block takes a value only if a scan would have the same one for the type: a numeric that is held as an integer, one beyond int64, or a date that is
+  tagged as a timestamp stays with Go, together with its row. So every value in the block can be turned back into the `Datum` that it was, and the results are of the kinds that Go gives.
+- *Order.* As in (b), the kernel's states of a group are merged into Go's before Go advances the group. A row at which the kernel stops is made again from the block and advanced by Go. A row that the block does not take has the block done first.
+- *Errors.* A row is aggregated later than it is read. When reading, grouping, founding or saving a row fails, the rows in the block are aggregated first, and an error of one of them is the one that is raised (`aggregateOp.failed`).
+- *Cost control.* The kernel is compiled after 16,384 rows of the operator, counted over its runs until it is closed. It is given up for the rest of a run by the rule of K2 (at least 1000 rows, and more than a quarter, left to Go), if the
+  states are full, and if after 16,384 rows there are more than three groups for four rows, as a merge costs more than the transitions of one row.
+- *Files.* Rows of groups in files (`hashAgg`) are read back and aggregated by the same loop, so they reach the kernel, too. At the end of each pass all states are merged.
+- Used for Partial and Simple mode with strategy hashed and one grouping set, or without GROUP BY. Not for sorted input, where the loop reads only up to the end of a group.
 
 ### 5.4 K4: join filter over a materialised inner side
 

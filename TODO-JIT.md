@@ -88,6 +88,7 @@ Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
 - [ ] T8.4 `jitDatum` without the extra call per cell (Q1 lost 4 % with K2)
 - [x] T8.5 K3, up to 32,768 groups: interpreter, provider, executor (ee36a867c); shorter compilation of large programs
 - [ ] T8.6 Benchmark, checkpoint
+- [x] T8.7 A kernel for batches of rows from Go: aggregates over joins, index scans, appends, subqueries (03 §5.3 (c))
 
 ## P9 Bitmap scans, code cache
 
@@ -260,10 +261,20 @@ Where goopg's time goes, ms of CPU per run (`perf`, user mode, all aggregates of
 
 Q4 is no measure of the idea: the prototype evaluates an argument twice if its scale differs from that of the sum, which happens there in many rows.
 
-**(b) K3 over scans.** Q1 takes 991 ms with the JIT forced. The same aggregates without GROUP BY, which K2 does, take 140 ms (984 without JIT). With the lookup of 4 groups, 150 to 200 ms are expected.
-Q15 has 10,000 groups and Q44 8,900, more than the table holds; at most 50 to 90 ms each could be gained with a larger one. Q18 gives up.
+**(b) K3 over scans** (ee36a867c, without (a)), off and force, ms: Q1 1337 and 142, Q15 3458 and 337, Q10 593 and 497, Q13 2021 and 1815, Q3 279 and 260, Q4 129 and 125, Q16 287 and 275, Q18 2471 and 2437.
+Before, Q1 took 991 ms with force. Compiling, before and after 61b433cea, ms: DS Q41 137 and 93, Q53 43 and 28, Q63 48 and 31, Q85 42 and 36, Q13 42 and 36, Q48 39 and 38.
 
-**(c) Batches of join output.** Estimate, not measured: at most what arguments and transitions cost after (a), less copying and the kernel: Q59 about 190 of 608 ms, Q23 130 of 2100, Q2 35 of 158, all others below 20 ms or refused.
+**(c) Batches of rows from Go**, on top of (a) and (b), force, median of 3 runs, ms. Without a kernel for them, and with it:
+
+| TPC-DS | without | with |
+|---|---|---|
+| Q59 | 456 | 340 |
+| Q2 | 153 | 119 |
+| Q97 | 234 | 197 |
+| Q23 | 1793 | 1686 |
+
+That is what had been estimated from the profile (at most 190, 35 and 130 ms for Q59, Q2 and Q23). Q14, Q22, Q31, Q33, Q43, Q47, Q51, Q65, Q70, Q75 and Q78, and Q3, Q5, Q7 to Q10, Q12, Q14 and Q19 of TPC-H, differ by no more than the
+noise of a few percent.
 
 **Q1 since K2.** Real, but smaller than it looked: 5 servers each, alternating, 8 runs per server, median: 991 ms before K2, 1035 with it, 1000 with K2 and the old `jitDatum`. K2 moved the cases of
 `jitDatum` into `jitScalar`, which is too large to be inlined, so K1 makes one more call and one more copy of a `Datum` per cell, 7 per row. With `jit = off` both binaries execute the same number of instructions. No kernel is offered or refused per page.

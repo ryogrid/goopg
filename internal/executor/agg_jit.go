@@ -22,14 +22,19 @@ import (
 // number. So all groups are Go's, with their first values, in their order, and in its
 // memory; the kernel never takes a row of a group that is not there.
 type aggJit struct {
+	kernelAggs
+	scan  *seqScanOp
+	node  *instrumentedOp // of the scan, with EXPLAIN ANALYZE
+	taken int64           // the rows of this scan that Go has not seen
+}
+
+// kernelAggs are the aggregates of op in the state block of a kernel.
+type kernelAggs struct {
 	op     *aggregateOp
-	scan   *seqScanOp
-	node   *instrumentedOp // of the scan, with EXPLAIN ANALYZE
-	values []aggJitValue   // of the aggregates, for minimum and maximum
+	values []aggJitValue // for minimum and maximum
 
 	state  *jit.State      // nil while no states can be there
 	groups []*groupRuntime // by the number that they have in the kernel
-	taken  int64           // the rows of this scan that Go has not seen
 }
 
 // aggJitValue is what the Datum of an argument has beside its value.
@@ -38,10 +43,11 @@ type aggJitValue struct {
 	tstz bool
 }
 
-// offerJit gives the scan below o the aggregate, if a kernel can do that at all. Not for a
-// kernel is what keeps input values (DISTINCT, ORDER BY, WITHIN GROUP), what has functions
-// of its own, several grouping sets and sorted input. What passes has to go through the loop
-// of Open or through hashAgg.fill.
+// offerJit gives the scan below o the aggregate, or lets o give its input to a kernel in
+// batches (aggBatch), if a kernel can do that at all. Not for a kernel is what keeps input
+// values (DISTINCT, ORDER BY, WITHIN GROUP), what has functions of its own, several grouping
+// sets and sorted input. What passes has to go through the loop of Open or through
+// hashAgg.fill.
 func (o *aggregateOp) offerJit(child Operator) {
 	p := o.plan
 	if p.Mode == optimizer.AggModeFinal || p.GroupingSets != nil || p.GroupedNoKeys || len(p.Aggs) > jit.MaxAggs || !aggsKeepNoRow(p) {
@@ -54,7 +60,8 @@ func (o *aggregateOp) offerJit(child Operator) {
 	} else if len(p.Passthrough) > 0 || len(p.Aggs) == 0 {
 		return
 	}
-	a := &aggJit{op: o}
+	o.takesBatches = len(p.Aggs) > 0
+	a := &aggJit{kernelAggs: kernelAggs{op: o}}
 	if i, ok := child.(*instrumentedOp); ok {
 		a.node, child = i, i.inner
 	}
@@ -149,7 +156,7 @@ func (b *jitBuilder) groupColumns(e optimizer.Expr) bool {
 
 // transitions is ExecBuildAggTrans. The arguments of all aggregates come first, as every
 // row needs them.
-func (a *aggJit) transitions(b *jitBuilder) bool {
+func (a *kernelAggs) transitions(b *jitBuilder) bool {
 	a.values = make([]aggJitValue, len(a.op.plan.Aggs))
 	steps := make([]jit.Step, len(a.values))
 	b.prog.Aggs = nil
@@ -171,7 +178,7 @@ func (a *aggJit) transitions(b *jitBuilder) bool {
 	return true
 }
 
-func (a *aggJit) transition(b *jitBuilder, call *optimizer.AggregateCall, v *aggJitValue) (agg jit.Agg, arg jitOperand, ok bool) {
+func (a *kernelAggs) transition(b *jitBuilder, call *optimizer.AggregateCall, v *aggJitValue) (agg jit.Agg, arg jitOperand, ok bool) {
 	no := func(what string) (jit.Agg, jitOperand, bool) { return agg, arg, b.refuse(what) }
 	name := normalizeAggName(call.Name)
 	switch name {
@@ -310,13 +317,18 @@ func (s *scanJit) leave() {
 // begin is called when the child is open, before its first row. The group of an aggregate
 // without columns to group by is there already.
 func (a *aggJit) begin(groups ...*groupRuntime) {
-	a.groups, a.taken = append(a.groups[:0], groups...), 0
-	for i, gr := range groups {
-		gr.jitNo = int32(i + 1)
-	}
+	a.reset(groups)
+	a.taken = 0
 	a.attach()
 	if a.state != nil {
 		a.state.ForgetKeys() // of the scan before
+	}
+}
+
+func (a *kernelAggs) reset(groups []*groupRuntime) {
+	a.groups = append(a.groups[:0], groups...)
+	for i, gr := range groups {
+		gr.jitNo = int32(i + 1)
 	}
 }
 
@@ -336,12 +348,8 @@ func (a *aggJit) enter(gr *groupRuntime) error {
 	}
 	if a.state.UnknownKey() {
 		known := a.knows(gr)
-		if !known && len(a.groups) == jit.MaxGroups {
+		if !known && !a.number(gr) {
 			return nil
-		}
-		if !known {
-			a.groups = append(a.groups, gr)
-			gr.jitNo = int32(len(a.groups))
 		}
 		a.state.AddKey(a.scan.activePage, int(gr.jitNo-1))
 		if !known {
@@ -356,8 +364,18 @@ func (a *aggJit) enter(gr *groupRuntime) error {
 
 // knows reports whether the group has a number. One that it has had before the kernel was
 // replaced does not count.
-func (a *aggJit) knows(gr *groupRuntime) bool {
+func (a *kernelAggs) knows(gr *groupRuntime) bool {
 	return gr.jitNo > 0 && int(gr.jitNo) <= len(a.groups) && a.groups[gr.jitNo-1] == gr
+}
+
+// number gives the group the next number, if there is one.
+func (a *kernelAggs) number(gr *groupRuntime) bool {
+	if len(a.groups) == jit.MaxGroups {
+		return false
+	}
+	a.groups = append(a.groups, gr)
+	gr.jitNo = int32(len(a.groups))
+	return true
 }
 
 // end is called when the child has no more rows.
@@ -366,17 +384,24 @@ func (a *aggJit) end() error {
 	return a.take()
 }
 
-// take merges all states of the kernel, after which it has no groups.
+// take merges all states of the kernel, after which it has no groups and is not in use.
 func (a *aggJit) take() error {
 	if a.state == nil {
 		return nil
 	}
+	err := a.mergeAll()
+	a.state = nil
+	return err
+}
+
+// mergeAll merges the states of all groups. Then the kernel has no groups, but for the one
+// of an aggregate without columns to group by.
+func (a *kernelAggs) mergeAll() error {
 	for n := range a.groups {
 		if err := a.merge(n); err != nil {
 			return err
 		}
 	}
-	a.state = nil
 	if len(a.op.plan.GroupExprs) > 0 {
 		clear(a.groups)
 		a.groups = a.groups[:0]
@@ -385,7 +410,7 @@ func (a *aggJit) take() error {
 }
 
 // merge adds the states that the kernel has for a group to those of Go, and clears them.
-func (a *aggJit) merge(group int) error {
+func (a *kernelAggs) merge(group int) error {
 	states := a.state.GroupAggs(group)
 	for i := range states {
 		st := &states[i]

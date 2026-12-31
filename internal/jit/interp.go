@@ -74,22 +74,30 @@ func (c *interpreted) Call(page []byte, rows unsafe.Pointer, block []byte) int32
 	le := binary.LittleEndian
 	r := &rowRun{p: c.p, layout: &c.layout, page: page, block: block,
 		regs: make([]regValue, len(c.p.Regs)), offs: make([]int, len(c.p.Columns))}
-	if c.p.Kind == KernelJoin {
-		r.inner = unsafe.Slice((*BlockColumn)(rows), len(c.p.Columns))
+	batch := c.p.Kind == KernelAggBatch
+	switch n := len(c.p.Columns); {
+	case batch:
+		r.inner = unsafe.Slice((*BlockColumn)(rows), n+1)
+	case c.p.Kind == KernelJoin:
+		r.inner = unsafe.Slice((*BlockColumn)(rows), n)
 	}
 	stop := st.Count
 rows:
 	for i := st.First; i < st.Count; i++ {
-		if r.at = int(i); r.inner == nil {
+		if r.at = int(i); !c.p.Kind.OverBlock() {
 			r.row = (*Row)(unsafe.Add(rows, r.at*rowSize))
 		}
 		skip := c.p.RedoBitmaps() && r.row.Bitmap != 0
-		if c.p.Kind == KernelAgg {
+		if c.p.Kind.Aggregates() {
 			if skip {
 				stop = i
 				break rows
 			}
-			r.useGroup(0)
+			group := 0
+			if batch {
+				group = int(r.inner[len(c.p.Columns)].Val[i])
+			}
+			r.useGroup(group)
 			switch r.eval() {
 			case redo:
 				stop = i
@@ -148,14 +156,14 @@ type regValue struct {
 type rowRun struct {
 	p      *KernelProgram
 	layout *Layout
-	page   []byte // or the strings of a JoinBlock
+	page   []byte // or the strings of a RowBlock
 	block  []byte
 	regs   []regValue
 	group  int
 	aggs   []AggState // of the group, as they are if the row passes
 
 	at    int
-	inner []BlockColumn // of a join
+	inner []BlockColumn // of a RowBlock
 
 	row     *Row
 	fetched int   // the columns that have been located

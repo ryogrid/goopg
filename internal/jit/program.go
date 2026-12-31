@@ -77,7 +77,7 @@ type Op uint8
 const (
 	EEOP_DONE_RETURN           Op = iota // the row passes; the last step
 	EEOP_SCAN_FETCHSOME                  // locate the columns before Num
-	EEOP_INNER_VAR                       // Out = column Num of the inner row, in a block (JoinBlock)
+	EEOP_INNER_VAR                       // Out = column Num of the row, in a block (RowBlock)
 	EEOP_OUTER_VAR                       // Out = constant Num, a column of the outer row
 	EEOP_SCAN_VAR                        // Out = column Num
 	EEOP_CONST                           // Out = constant Num
@@ -190,11 +190,18 @@ type Agg struct {
 type KernelKind uint8
 
 const (
-	KernelScan KernelKind = iota // K1: filter the tuples of a page and extract columns
-	KernelJoin                   // K4: the join filter for an outer row and a block of inner rows
-	KernelAgg                    // K2, with Keys K3: filter the tuples of a page and aggregate them
+	KernelScan     KernelKind = iota // K1: filter the tuples of a page and extract columns
+	KernelJoin                       // K4: the join filter for an outer row and a block of inner rows
+	KernelAgg                        // K2, with Keys K3: filter the tuples of a page and aggregate them
+	KernelAggBatch                   // aggregate rows of any origin, whose groups are known, in a block
 	numKernelKinds
 )
+
+// Aggregates reports whether the program has transitions, and no selection vector.
+func (k KernelKind) Aggregates() bool { return k == KernelAgg || k == KernelAggBatch }
+
+// OverBlock reports whether the rows of the kernel are in a RowBlock, not on a page.
+func (k KernelKind) OverBlock() bool { return k == KernelJoin || k == KernelAggBatch }
 
 // The limits of a program (03 §3.4); compiling takes longer than linear time.
 const (
@@ -220,10 +227,10 @@ type KernelProgram struct {
 	Regs    []Class
 	Steps   []Step
 	Results []Reg // the output columns of a row that passes, each set by EEOP_SCAN_VAR
-	Aggs    []Agg // of KernelAgg
+	Aggs    []Agg // of KernelAgg and KernelAggBatch
 
 	// Keys are the grouping columns of KernelAgg, none without GROUP BY, and Groups the
-	// room for them, a power of 2.
+	// room for them, a power of 2. KernelAggBatch has only Groups.
 	Keys   []Reg
 	Groups int
 
@@ -251,7 +258,7 @@ func (p *KernelProgram) Key() string { return p.key }
 // for the projection, and one that deforms the tuple for it. An aggregate has one more
 // for the transitions, and with GROUP BY two for the hash and the comparison of the keys.
 func (p *KernelProgram) Functions() (expressions, deforms int) {
-	if len(p.Columns) > 0 && p.Kind != KernelJoin {
+	if len(p.Columns) > 0 && !p.Kind.OverBlock() {
 		deforms = 1
 	}
 	expressions = 1
@@ -266,7 +273,7 @@ func (p *KernelProgram) Functions() (expressions, deforms int) {
 
 // RedoBitmaps reports whether NoBitmap has an effect.
 func (p *KernelProgram) RedoBitmaps() bool {
-	return p.NoBitmap && p.Kind != KernelJoin && len(p.Columns) > 0
+	return p.NoBitmap && !p.Kind.OverBlock() && len(p.Columns) > 0
 }
 
 func (p *KernelProgram) makeKey() string {
@@ -343,21 +350,21 @@ func (p *KernelProgram) validate() error {
 	case p.Steps[len(p.Steps)-1].Op != EEOP_DONE_RETURN:
 		return fmt.Errorf("the last step is not EEOP_DONE_RETURN")
 	}
-	join := p.Kind == KernelJoin
+	block := p.Kind.OverBlock()
 	if p.Kind != KernelScan && len(p.Results) > 0 {
 		return fmt.Errorf("results of a kernel that has none")
 	}
-	if agg := p.Kind == KernelAgg; agg != (len(p.Aggs)+len(p.Keys) > 0) || len(p.Aggs) > MaxAggs {
+	if agg := p.Kind.Aggregates(); agg != (len(p.Aggs)+len(p.Keys) > 0) || len(p.Aggs) > MaxAggs {
 		return fmt.Errorf("%d aggregates", len(p.Aggs))
 	}
 	if err := p.validateGroups(); err != nil {
 		return err
 	}
 	for i, c := range p.Columns {
-		if join && c.Kind < numColumnKinds && c == (Column{Kind: c.Kind}) {
+		if block && c.Kind < numColumnKinds && c == (Column{Kind: c.Kind}) {
 			continue
 		}
-		if join || c.Kind >= numColumnKinds || bits.OnesCount8(c.Align) != 1 || c.Align > 8 || c.Len < -1 || c.Len == 0 {
+		if block || c.Kind >= numColumnKinds || bits.OnesCount8(c.Align) != 1 || c.Align > 8 || c.Len < -1 || c.Len == 0 {
 			return fmt.Errorf("column %d: %+v", i, c)
 		}
 		if want := columnKinds[c.Kind].len; want != 0 && want != c.Len {
@@ -380,7 +387,7 @@ func (p *KernelProgram) validate() error {
 	jumped := make([]regSet, len(p.Steps))   // on the jumps to a step
 	reached := true
 	fetched, maxJump, aggs, lookups := 0, 0, 0, 0
-	if join {
+	if block {
 		fetched = len(p.Columns)
 	}
 	for i, s := range p.Steps {
@@ -533,12 +540,20 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 	}
 	switch s.Op {
 	case EEOP_SCAN_FETCHSOME, EEOP_SCAN_VAR:
-		if p.Kind == KernelJoin {
+		if p.Kind.OverBlock() {
 			return fmt.Errorf("there is no tuple")
 		}
-	case EEOP_INNER_VAR, EEOP_OUTER_VAR:
+	case EEOP_INNER_VAR:
+		if !p.Kind.OverBlock() {
+			return fmt.Errorf("there is no block")
+		}
+	case EEOP_OUTER_VAR:
 		if p.Kind != KernelJoin {
 			return fmt.Errorf("there is no join")
+		}
+	case EEOP_QUAL:
+		if p.Kind == KernelAggBatch {
+			return fmt.Errorf("the rows have passed")
 		}
 	}
 	switch s.Op {

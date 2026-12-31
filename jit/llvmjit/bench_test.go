@@ -165,29 +165,7 @@ func BenchmarkStoreSales(b *testing.B) {
 // BenchmarkAgg is a part of the aggregates of TPC-DS Q28 and TPC-H Q1: count(*), the sums of
 // a quantity and of price * (1 - discount), and min(price), over all rows.
 func BenchmarkAgg(b *testing.B) {
-	num := jit.Column{Len: -1, Align: 4, Kind: jit.ColumnNumeric}
-	one := jit.Value{Class: jit.ClassDec, Int: 1}
-	kp := jit.KernelProgram{
-		Kind:    jit.KernelAgg,
-		Columns: []jit.Column{{Len: 4, Align: 4, Kind: jit.ColumnInt4}, num, num},
-		Consts:  []jit.Const{one.Const()},
-		Regs:    []jit.Class{jit.ClassInt, jit.ClassDec, jit.ClassDec, jit.ClassDec, jit.ClassDec, jit.ClassDec},
-		Steps: []jit.Step{
-			{Op: jit.EEOP_SCAN_FETCHSOME, Num: 3},
-			{Op: jit.EEOP_SCAN_VAR, Out: 0, Num: 0},
-			{Op: jit.EEOP_SCAN_VAR, Out: 1, Num: 1},
-			{Op: jit.EEOP_SCAN_VAR, Out: 2, Num: 2},
-			{Op: jit.EEOP_CONST, Out: 3},
-			{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnSub, Out: 4, Args: [2]jit.Reg{3, 2}},
-			{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnMul, Out: 5, Args: [2]jit.Reg{1, 4}},
-			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 0},
-			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 1, Args: [2]jit.Reg{0}},
-			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 2, Args: [2]jit.Reg{5}},
-			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 3, Args: [2]jit.Reg{1}},
-			{Op: jit.EEOP_DONE_RETURN},
-		},
-		Aggs: []jit.Agg{{Fn: jit.AggCountStar}, {Fn: jit.AggSum, Class: jit.ClassInt}, {Fn: jit.AggSum, Class: jit.ClassDec}, {Fn: jit.AggMin, Class: jit.ClassDec}},
-	}
+	kp, one := aggProgram()
 	p, err := jit.NewKernelProgram(kp)
 	if err != nil {
 		b.Fatal(err)
@@ -207,6 +185,77 @@ func BenchmarkAgg(b *testing.B) {
 		return price(11)
 	}, p.Columns, func(int) bool { return false })
 	benchRun(b, p, []jit.Value{one}, tp)
+}
+
+// BenchmarkBatch is BenchmarkAgg for the rows of a block, with GROUP BY.
+func BenchmarkBatch(b *testing.B) {
+	for _, groups := range []int{1, 100, 10000} {
+		for _, flags := range []jit.Flags{flagsLess, flagsLess | jit.PGJIT_OPT3} {
+			b.Run(fmt.Sprintf("groups=%d/O3=%v", groups, flags&jit.PGJIT_OPT3 != 0), func(b *testing.B) {
+				kp, one := aggProgram()
+				kp.Kind, kp.Groups, kp.Steps = jit.KernelAggBatch, groups, slices.Clone(kp.Steps[1:])
+				for i := range kp.Columns {
+					kp.Columns[i] = jit.Column{Kind: kp.Columns[i].Kind}
+					kp.Steps[i].Op = jit.EEOP_INNER_VAR
+				}
+				p, err := jit.NewKernelProgram(kp)
+				if err != nil {
+					b.Fatal(err)
+				}
+				code, err := testSessions()[0].compile(p, flags, new(jit.Instrumentation))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer code.Free()
+				st, err := (&jit.Kernel{Program: p, Code: code}).NewState([]jit.Value{one})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer st.Free()
+				r := rand.New(rand.NewSource(1))
+				block := jit.NewRowBlock(p)
+				for i := range jit.BlockRows {
+					for c, v := range []jit.Value{{Class: jit.ClassInt, Int: r.Int63n(100)}, {Class: jit.ClassDec, Int: r.Int63n(100000), Scale: 2}, {Class: jit.ClassDec, Int: r.Int63n(11), Scale: 2}} {
+						block.Set(c, i, &v)
+					}
+					block.SetGroup(i, r.Intn(groups))
+					block.Rows++
+				}
+				for b.Loop() {
+					if st.RunBatch(block, 0) != block.Rows {
+						b.Fatal("a row for Go")
+					}
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/jit.BlockRows, "ns/row")
+			})
+		}
+	}
+}
+
+func aggProgram() (kp jit.KernelProgram, one jit.Value) {
+	num := jit.Column{Len: -1, Align: 4, Kind: jit.ColumnNumeric}
+	one = jit.Value{Class: jit.ClassDec, Int: 1}
+	return jit.KernelProgram{
+		Kind:    jit.KernelAgg,
+		Columns: []jit.Column{{Len: 4, Align: 4, Kind: jit.ColumnInt4}, num, num},
+		Consts:  []jit.Const{one.Const()},
+		Regs:    []jit.Class{jit.ClassInt, jit.ClassDec, jit.ClassDec, jit.ClassDec, jit.ClassDec, jit.ClassDec},
+		Steps: []jit.Step{
+			{Op: jit.EEOP_SCAN_FETCHSOME, Num: 3},
+			{Op: jit.EEOP_SCAN_VAR, Out: 0, Num: 0},
+			{Op: jit.EEOP_SCAN_VAR, Out: 1, Num: 1},
+			{Op: jit.EEOP_SCAN_VAR, Out: 2, Num: 2},
+			{Op: jit.EEOP_CONST, Out: 3},
+			{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnSub, Out: 4, Args: [2]jit.Reg{3, 2}},
+			{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnMul, Out: 5, Args: [2]jit.Reg{1, 4}},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 0},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 1, Args: [2]jit.Reg{0}},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 2, Args: [2]jit.Reg{5}},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 3, Args: [2]jit.Reg{1}},
+			{Op: jit.EEOP_DONE_RETURN},
+		},
+		Aggs: []jit.Agg{{Fn: jit.AggCountStar}, {Fn: jit.AggSum, Class: jit.ClassInt}, {Fn: jit.AggSum, Class: jit.ClassDec}, {Fn: jit.AggMin, Class: jit.ClassDec}},
+	}, one
 }
 
 func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPage) {

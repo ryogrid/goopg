@@ -18,12 +18,13 @@ import (
 // aggKernels counts what kernels for aggregates do.
 type aggKernels struct {
 	jit.Provider
+	kind                           jit.KernelKind
 	compiled, calls, taken, redone atomic.Int64 // taken and redone are rows
 }
 
 func (k *aggKernels) Compile(p jit.Program, f jit.Flags, i *jit.Instrumentation) (jit.Code, error) {
 	c, err := k.Provider.Compile(p, f, i)
-	if err != nil || c == nil || p.(*jit.KernelProgram).Kind != jit.KernelAgg {
+	if err != nil || c == nil || p.(*jit.KernelProgram).Kind != k.kind {
 		return c, err
 	}
 	k.compiled.Add(1)
@@ -54,7 +55,7 @@ func (k *aggKernels) reset() {
 
 func useAggKernels(t testing.TB, ctx *Context) (k *aggKernels, on, off func()) {
 	on, off = forceJit(t, ctx)
-	k = &aggKernels{Provider: testJitProvider}
+	k = &aggKernels{Provider: testJitProvider, kind: jit.KernelAgg}
 	t.Cleanup(jit.ReplaceProvider(k))
 	return k, on, off
 }
@@ -146,7 +147,7 @@ func (g jitQuals) aggQuery() string {
 // TestJitAggAgreesWithGo compares random aggregates with and without a kernel: the values
 // with their scales, the errors, and what EXPLAIN ANALYZE counts.
 func TestJitAggAgreesWithGo(t *testing.T) {
-	jitAggAgrees(t, jitQuals.aggQuery, 500, 60000, 1000, 8, []string{
+	jitAggAgrees(t, jit.KernelAgg, jitQuals.aggQuery, 500, 60000, 1000, 8, []string{
 		"SELECT sum(a), avg(b) FROM jb WHERE a > 0",
 		"SELECT count(*), sum(i4), avg(i4), min(i4), max(i4) FROM jq",
 		"SELECT sum(n2), avg(n2), min(n2), max(n2), sum(n2 * (1 - n2)) FROM jq WHERE i4 > 0",
@@ -164,7 +165,7 @@ func TestJitAggAgreesWithGo(t *testing.T) {
 // TestJitGroupsAgreeWithGo is the same with GROUP BY, where the groups have to be in the
 // same order, too.
 func TestJitGroupsAgreeWithGo(t *testing.T) {
-	jitAggAgrees(t, jitQuals.groupQuery, 380, 50000, 10000, 8, []string{
+	jitAggAgrees(t, jit.KernelAgg, jitQuals.groupQuery, 380, 50000, 10000, 8, []string{
 		"SELECT a % 7, sum(a), avg(b) FROM jb WHERE a > 0 GROUP BY 1",
 		"SELECT i2, count(*), sum(i4), avg(i4), min(i4), max(i4) FROM jq GROUP BY i2",
 		"SELECT c1, ch, sum(n2), avg(n2), min(n2), max(n2), sum(n2 * (1 - n2)) FROM jq WHERE i4 > 0 GROUP BY c1, ch",
@@ -179,12 +180,14 @@ func TestJitGroupsAgreeWithGo(t *testing.T) {
 	})
 }
 
-func jitAggAgrees(t *testing.T, query func(jitQuals) string, minKernels int, minRows, minRedone int64, minFailed int, fixed []string) {
+func jitAggAgrees(t *testing.T, kind jit.KernelKind, query func(jitQuals) string, minKernels int, minRows, minRedone int64, minFailed int, fixed []string) {
 	ctx := jitProgramFixture(t)
 	runSQL(t, ctx, "CREATE TABLE jb AS SELECT x AS a, x / 4.0 AS b FROM generate_series(1, 2000) x")
 	runSQL(t, ctx, "CREATE TABLE jp (p int PRIMARY KEY, q text)")
 	runSQL(t, ctx, "INSERT INTO jp SELECT x, 'q' || x FROM generate_series(1, 200) x")
+	runSQL(t, ctx, "CREATE TABLE jw AS SELECT x % 15 AS w1, x AS w2 FROM generate_series(1, 30) x")
 	k, on, off := useAggKernels(t, ctx)
+	k.kind = kind
 	g := jitQuals{rand.New(rand.NewSource(11))}
 	kernels, rows, redone, failed := 0, int64(0), int64(0), 0
 	for i := range 800 {
@@ -228,7 +231,7 @@ func jitAggAgrees(t *testing.T, query func(jitQuals) string, minKernels int, min
 					break
 				}
 				// Go reads the value of x that is out of line even if it is not needed.
-				if !strings.Contains(sql, "FROM jq") || !strings.Contains(line, "Buffers:") {
+				if !strings.Contains(sql, " jq") || !strings.Contains(line, "Buffers:") {
 					out = append(out, line)
 				}
 			}

@@ -708,7 +708,14 @@ func (b *jitBuilder) cast(x *optimizer.CastExpr) (jitOperand, bool) {
 
 func (b *jitBuilder) nullTest(slab exprTreeSlab, idx int32, e optimizer.Expr, op jit.Op) (jitOperand, bool) {
 	var arg jit.Reg
-	if i := slab[idx].column(); i >= 0 && i < len(b.cols) && b.join == nil {
+	if i := slab[idx].column(); i >= 0 && i < len(b.cols) && b.join != nil && b.join.exact {
+		r, ok := b.loaded[i]
+		if !ok {
+			r = b.joinColumn(i, jit.ColumnOpaque).reg
+			delete(b.loaded, i) // it is not the value
+		}
+		arg = r
+	} else if i >= 0 && i < len(b.cols) && b.join == nil {
 		// The value is not read, so its type does not matter.
 		r, ok := b.loaded[i]
 		if !ok {

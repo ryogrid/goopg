@@ -110,8 +110,15 @@ func randomAgg(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 		g.p.Columns = []jit.Column{randomColumn(r), randomColumn(r)}
 		g.fetch(2)
 	}
+	g.aggregates(results)
+	return g.p, g.values
+}
+
+// aggregates ends the program with at most n aggregates.
+func (g *generator) aggregates(n int) {
+	r := g.Rand
 	var trans []jit.Step
-	for n := range 1 + r.Intn(results) {
+	for n := range 1 + r.Intn(n) {
 		a := jit.Agg{Fn: jit.AggFn(r.Intn(5))}
 		switch a.Fn {
 		case jit.AggCount:
@@ -132,7 +139,6 @@ func randomAgg(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 		g.step(s)
 	}
 	g.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
-	return g.p, g.values
 }
 
 // randomGroups makes a program with aggregates and keys.
@@ -185,18 +191,21 @@ func randomState(r *rand.Rand, a jit.Agg) (st jit.AggState) {
 	return st
 }
 
-// randomJoin makes a program for a join. Its columns are all there from the start.
+// randomBatch makes a program with aggregates for blocks.
+func randomBatch(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
+	g := &generator{Rand: r}
+	g.p.Kind = jit.KernelAggBatch
+	g.p.Groups = 1 << r.Intn(8)
+	g.blockColumns(sh)
+	g.aggregates(sh.results)
+	return g.p, g.values
+}
+
+// randomJoin makes a program for a join.
 func randomJoin(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 	g := &generator{Rand: r}
 	g.p.Kind = jit.KernelJoin
-	for range r.Intn(sh.columns + 1) {
-		c := jit.Column{}
-		if r.Intn(8) > 0 {
-			c.Kind = pick(r, kindsOf[pick(r, valueClasses)])
-		}
-		g.p.Columns = append(g.p.Columns, c)
-	}
-	g.fetched = len(g.p.Columns)
+	g.blockColumns(sh)
 	for range r.Intn(sh.conjuncts + 1) {
 		q := g.expr(jit.ClassBool, 1+r.Intn(sh.depth))
 		if r.Intn(3) > 0 {
@@ -206,6 +215,19 @@ func randomJoin(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 	}
 	g.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
 	return g.p, g.values
+}
+
+// blockColumns makes the columns of a block, which are all there from the start.
+func (g *generator) blockColumns(sh shape) {
+	r := g.Rand
+	for range r.Intn(sh.columns + 1) {
+		c := jit.Column{}
+		if r.Intn(8) > 0 {
+			c.Kind = pick(r, kindsOf[pick(r, valueClasses)])
+		}
+		g.p.Columns = append(g.p.Columns, c)
+	}
+	g.fetched = len(g.p.Columns)
 }
 
 func (g *generator) step(s jit.Step) int {
@@ -235,7 +257,7 @@ func (g *generator) column(n int) jit.Reg {
 }
 
 func (g *generator) columnOp() jit.Op {
-	if g.p.Kind == jit.KernelJoin {
+	if g.p.Kind.OverBlock() {
 		return jit.EEOP_INNER_VAR
 	}
 	return jit.EEOP_SCAN_VAR
@@ -611,7 +633,7 @@ func datum(r *rand.Rand, c jit.Column) []byte {
 type testPage struct {
 	page  []byte
 	rows  []jit.Row
-	block *jit.JoinBlock // for a join, instead of the page
+	block *jit.RowBlock // for a join, instead of the page
 }
 
 // fill puts random tuples for the columns into the page, from its end, until it is full or

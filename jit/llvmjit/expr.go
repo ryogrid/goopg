@@ -12,7 +12,7 @@ import (
 // supports reports whether compileExpr can translate all of p, which is so for every valid
 // program with the kinds and operations that there are today.
 func supports(p *jit.KernelProgram) bool {
-	return p.Kind <= jit.KernelAgg &&
+	return p.Kind <= jit.KernelAggBatch &&
 		!slices.ContainsFunc(p.Steps, func(s jit.Step) bool { return s.Op > jit.EEOP_AGG_PLAIN_TRANS })
 }
 
@@ -102,8 +102,8 @@ func (k *kernel) compileTwice(without, with ir.Block) {
 	}
 	x.base = phiOf(k.emitter, edgeOf[llvm.PtrT]{x.base, endX}, edgeOf[llvm.PtrT]{y.base, endY})
 	x.meet(split, []way{{endX, slices.Clone(x.regs)}, {endY, y.regs}})
-	if k.p.Kind == jit.KernelAgg {
-		x.states = k.at(k.st, k.c(int64(k.layout.Aggs)))
+	if k.p.Kind.Aggregates() {
+		x.states = k.groupStates()
 	}
 	x.steps(split, len(k.p.Steps))
 }
@@ -136,8 +136,8 @@ func (k *kernel) newExpr(bitmap bitmapKind) *exprState {
 		x.output[r] = x.lastUse[r] == 0 && sets[r] == 1
 		x.lastUse[r] = len(p.Steps)
 	}
-	if p.Kind == jit.KernelAgg {
-		x.states = x.at(x.st, x.c(int64(x.layout.Aggs)))
+	if p.Kind.Aggregates() {
+		x.states = k.groupStates()
 	}
 	return x
 }

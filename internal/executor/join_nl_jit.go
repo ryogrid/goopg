@@ -22,7 +22,7 @@ type nlJit struct {
 
 	never  bool // it cannot be compiled
 	off    bool // until the next rescan of the join
-	blocks []*jit.JoinBlock
+	blocks []*jit.RowBlock
 	rows   int   // the first rows of the cache, which are in the blocks
 	size   int64 // of the blocks
 
@@ -141,7 +141,7 @@ func (j *nlJit) load(row Row) error {
 func (j *nlJit) fill(b *materialBuffer) (ok bool) {
 	at := j.rows % jit.BlockRows
 	if at == 0 {
-		j.blocks = append(j.blocks, jit.NewJoinBlock(j.p.prog))
+		j.blocks = append(j.blocks, jit.NewRowBlock(j.p.prog))
 	} else {
 		j.size -= j.blocks[len(j.blocks)-1].Size()
 	}

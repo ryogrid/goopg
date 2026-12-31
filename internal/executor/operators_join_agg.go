@@ -2456,6 +2456,10 @@ type aggregateOp struct {
 
 	jit *aggJit // nil if no kernel can do the transitions
 
+	takesBatches bool      // aggBatch can have a program
+	batch        *aggBatch // while it takes rows
+	batchJit     *aggBatch // kept for the next Open
+
 	// hashed is set by Open for one grouping set that is hashed (hashesOneSet).
 	hashed *hashAgg
 
@@ -2835,6 +2839,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		if o.jit != nil {
 			o.jit.begin()
 		}
+		if err := o.beginBatch(); err != nil {
+			return err
+		}
 		return o.hashed.fill(o.child.Next)
 	}
 
@@ -2925,6 +2932,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	if o.jit != nil {
 		o.jit.begin(founded...)
 	}
+	if err := o.beginBatch(); err != nil {
+		return err
+	}
 
 	for {
 		slot, err := o.child.Next()
@@ -2934,10 +2944,15 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					return err
 				}
 			}
+			if o.batch != nil {
+				if err := o.batch.end(); err != nil {
+					return err
+				}
+			}
 			break
 		}
 		if err != nil {
-			return err
+			return o.failed(err)
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
@@ -2959,7 +2974,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		// routed into every set's hash table.
 		allVals, err := o.evalGroupRefs(slot)
 		if err != nil {
-			return err
+			return o.failed(err)
 		}
 		rowSeq++
 		o.aggArgRow++
@@ -2970,7 +2985,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					gr = e.g
 				} else {
 					if gr, err = newGroup(si, set, allVals, slot); err != nil {
-						return err
+						return o.failed(err)
 					}
 					table.add(gr)
 					founded = append(founded, gr)
@@ -2996,8 +3011,15 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					return err
 				}
 			}
+			if o.batch != nil {
+				if taken, err := o.batch.add(gr, slot); err != nil {
+					return err
+				} else if taken {
+					continue
+				}
+			}
 			if err := o.advanceGroup(gr, slot); err != nil {
-				return err
+				return o.failed(err)
 			}
 		}
 	}
@@ -5952,6 +5974,7 @@ func (o *aggregateOp) Next() (TupleSlot, error) {
 func (o *aggregateOp) Close() error {
 	o.rows = nil
 	o.closeHashed()
+	o.closeBatch()
 	o.sorted, o.sCur, o.sCurEnds, o.sEOF = false, nil, nil, false
 	o.ctx = nil
 	o.idx = 0
