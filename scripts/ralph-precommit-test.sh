@@ -43,7 +43,8 @@ cd "$(dirname "$0")/.."
 #   smoke           Part 2 only — what .githooks/pre-commit runs on EVERY commit.
 #
 # Division of labour (no duplication): the agent runs `units` by hand to clear
-# the unit suite (~5 min warm test-cache / up to ~40 min cold) once per change;
+# the affected-package unit suite (scripts/affected-packages.sh; full set on
+# any ambiguous change, ~5 min warm test-cache / up to ~40 min cold) once per change;
 # the commit hook runs `smoke` (~2-3 min
 # pgbench) on every commit. Together that is full CI parity with each part run
 # once. `full` remains for one-shot local runs (e.g. exercising pgbench yourself
@@ -79,11 +80,62 @@ EXCLUDE='internal/testport|internal/postmaster|internal/testutil/cluster|interna
 # package that fails to compile) is caught by `set -e`/`pipefail` instead of
 # being swallowed inside a command substitution and yielding an empty,
 # falsely-green run.
-pkgs=$(go list ./... | grep -vE "$EXCLUDE")
-if [ -z "$pkgs" ]; then
+all_pkgs=$(go list ./... | grep -vE "$EXCLUDE")
+if [ -z "$all_pkgs" ]; then
   echo "ralph-precommit-test.sh: no packages selected — refusing to report a green run" >&2
   exit 1
 fi
+
+# Affected-package selection (2027-01-01, owner decision; design:
+# ci/design/test-gate-speedups/05 §2). Per commit, run only the packages
+# whose tests could see the STAGED change: changed packages plus the
+# reverse-import closure over the test-expanded graph
+# (scripts/affected-packages.sh, fail-open: every ambiguous case widens to
+# the full set). CI and the nightly batch still run the FULL suite; this
+# scopes only this per-commit gate. The pgbench smoke (Part 2) is never
+# selected away. RALPH_PRECOMMIT_UNITS=full forces the full set (the safe
+# direction; for validation runs).
+# The selection is intersected with the EXCLUDE-filtered set above. An
+# empty intersection (doc-only / testport-only staged diff) runs no
+# `go test` and stamps PASS with an empty selection — EXCEPT when engine
+# files are staged (the commit-msg hook's units_needed predicate: any
+# file under internal/ or cmd/ outside internal/testport/), where an
+# empty selection is a FAIL stamp, never a green run.
+units_selection=""
+units_widen_reason=""
+if [ "${RALPH_PRECOMMIT_UNITS:-affected}" = "full" ]; then
+  pkgs="$all_pkgs"
+  units_selection="widen:forced-full"
+  echo "ralph-precommit-test.sh: units selection forced to the full set (RALPH_PRECOMMIT_UNITS=full)"
+else
+  sel_err="$(mktemp)"
+  if sel_raw="$(scripts/affected-packages.sh 2>"$sel_err")"; then
+    cat "$sel_err" >&2
+    units_widen_reason="$(sed -n 's/^affected-packages\.sh: auto-widen (\(.*\))$/\1/p' "$sel_err" | head -n1)"
+  else
+    cat "$sel_err" >&2
+    echo "ralph-precommit-test.sh: affected-packages.sh failed — widening to the full set (fail-open)" >&2
+    sel_raw="$all_pkgs"
+    units_widen_reason="selection-error"
+  fi
+  rm -f "$sel_err"
+  if [ -n "$sel_raw" ]; then
+    pkgs="$(printf '%s\n' "$all_pkgs" | grep -Fx -f <(printf '%s\n' "$sel_raw") || true)"
+  else
+    pkgs=""
+  fi
+  if [ -n "$units_widen_reason" ]; then
+    units_selection="widen:$units_widen_reason"
+  elif [ -n "$pkgs" ]; then
+    units_selection="affected"
+  else
+    units_selection="empty"
+  fi
+fi
+units_pkg_count=0
+[ -n "$pkgs" ] && units_pkg_count="$(printf '%s\n' "$pkgs" | grep -c .)"
+units_selection="$units_selection:$units_pkg_count:$(printf '%s\n' "$pkgs" | sha256sum | cut -d' ' -f1)"
+echo "ralph-precommit-test.sh: units selection: $units_selection (full set: $(printf '%s\n' "$all_pkgs" | grep -c .) packages)"
 
 # Units stamp (2026-12-31): tmp/gate-stamps/units.json records that THIS
 # suite ran and passed on THIS staged engine code (scripts/lib/gate-stamp.sh:
@@ -114,12 +166,33 @@ units_worktree_clean || units_clean_start=0
 # FAILs on initdb under load: once in loop 75 (.ralph/working_set.md
 # 2026-12-31) and once in the test-thinning validation run the same night.
 # A timeout only bounds how long a hang takes to detect. It asserts nothing.
+# Engine-staged predicate, identical to the commit-msg hook's units_needed:
+# any staged file under internal/ or cmd/ outside internal/testport/.
+units_engine_staged=0
+while read -r f; do
+  case "$f" in
+    internal/testport/*) ;;
+    internal/*|cmd/*) units_engine_staged=1 ;;
+  esac
+done < <(git diff --cached --name-only)
+units_empty_fail=0
+if [ -z "$pkgs" ] && [ "$units_engine_staged" -eq 1 ]; then
+  units_empty_fail=1
+fi
 units_rc=0
-go test -timeout 20m $pkgs || units_rc=$?
+if [ -n "$pkgs" ]; then
+  # shellcheck disable=SC2086
+  go test -timeout 20m $pkgs || units_rc=$?
+else
+  echo "ralph-precommit-test.sh: no affected packages — skipping go test (smoke hook still runs)"
+fi
 # shellcheck source=lib/gate-stamp.sh
 source scripts/lib/gate-stamp.sh
 units_tree_end="$(git ls-files -s -- internal cmd go.mod go.sum | sha256sum | cut -d' ' -f1)"
-if [ "$units_rc" -ne 0 ]; then
+export GATE_STAMP_SELECTION="$units_selection"
+if [ "$units_empty_fail" -eq 1 ]; then
+  gate_stamp_write units FAIL "" "units: engine files are staged but the affected-package selection is empty; refusing an empty-selection PASS (run with RALPH_PRECOMMIT_UNITS=full and investigate scripts/affected-packages.sh)"
+elif [ "$units_rc" -ne 0 ]; then
   gate_stamp_write units FAIL "" "units: go test exited $units_rc; see the output above for the failing package"
 elif [ "$units_clean_start" -ne 1 ] || ! units_worktree_clean; then
   gate_stamp_write units FAIL "" "units: unstaged or untracked engine files under internal/ cmd/ (at the start or the end): the suite compiled a tree that is not the index"
@@ -127,6 +200,10 @@ elif [ "$units_tree_start" != "$units_tree_end" ]; then
   gate_stamp_write units FAIL "" "units: the staged engine code changed while the suite ran (code_tree $units_tree_start -> $units_tree_end); re-run on the final index"
 else
   gate_stamp_write units PASS
+fi
+unset GATE_STAMP_SELECTION
+if [ "$units_empty_fail" -eq 1 ]; then
+  exit 1
 fi
 if [ "$units_rc" -ne 0 ]; then
   exit "$units_rc"
@@ -141,9 +218,14 @@ fi
 # Enable with: RALPH_PRECOMMIT_RACE=1 scripts/ralph-precommit-test.sh
 # --------------------------------------------------------------------------- #
 if [ "${RALPH_PRECOMMIT_RACE:-0}" = "1" ]; then
-  echo "ralph-precommit-test.sh: Part 1b — race detector pass (RALPH_PRECOMMIT_RACE=1)..."
-  go test -race -timeout 15m $pkgs
-  echo "ralph-precommit-test.sh: race pass PASS"
+  if [ -n "$pkgs" ]; then
+    echo "ralph-precommit-test.sh: Part 1b — race detector pass (RALPH_PRECOMMIT_RACE=1, same selected set as units)..."
+    # shellcheck disable=SC2086
+    go test -race -timeout 15m $pkgs
+    echo "ralph-precommit-test.sh: race pass PASS"
+  else
+    echo "ralph-precommit-test.sh: Part 1b — race detector pass skipped (empty selection)"
+  fi
 fi
 
 fi  # end Part 1 (skipped when SCOPE=smoke)

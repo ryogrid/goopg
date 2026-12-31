@@ -301,6 +301,24 @@ loop, the commit-msg hook requires a units PASS for the committed code_tree
 whenever a file under `internal/` or `cmd/` outside `internal/testport/` is
 staged (e5cc4b2a3).
 
+**Affected-package selection (2027-01-01, owner decision).** The per-commit
+units run no longer runs the whole suite: `scripts/affected-packages.sh`
+selects the changed packages plus the reverse-import closure over the
+test-expanded graph (`go list -test`, `.ForTest` mapping), intersected with
+the EXCLUDE list. It is **fail-open**: any non-doc non-`.go` change,
+format/build-bearing path (`internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/`),
+more than 8 changed packages, or an unresolvable changed path widens to the
+full set. Pure-doc staged diffs select nothing and run no `go test`; an
+empty selection with engine files staged is a FAIL stamp, and the
+commit-msg hook likewise refuses an empty-selection units PASS for an
+engine commit. The stamp records the selection (`affected|widen:<reason>|empty`,
+package count, list hash) in its `selection` field. This was adopted
+**without** waiting for the sustained-green nightly precondition in
+`ci/design/test-gate-speedups/05` §2 — the owner explicitly accepted the
+detection-latency risk on 2027-01-01. CI and the nightly batch still run
+the FULL unit suite; selection scopes only this per-commit gate, and never
+the pgbench smoke. `RALPH_PRECOMMIT_UNITS=full` forces the full set.
+
 Fast-gate defaults (mechanisms landed 2026-07-17; design:
 `ci/design/test-gate-speedups/`):
 

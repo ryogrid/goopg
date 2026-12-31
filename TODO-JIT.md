@@ -87,9 +87,11 @@ Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
 - [x] T8.3 Go: binary keys and an own hash table for `hashAgg` and the generic loop (16c534835, 6c7f5c459)
 - [x] T8.4 `jitDatum` without the extra call per cell (Q1 lost 4 % with K2) (f943b3d2b)
 - [x] T8.5 K3, up to 32,768 groups: interpreter, provider, executor (ee36a867c); shorter compilation of large programs
-- [ ] T8.6 Benchmark, checkpoint
+- [x] T8.6 Benchmark, checkpoint: with the default thresholds no query of TPC-H or TPC-DS is slower than 1.05x
 - [x] T8.7 A kernel for batches of rows from Go: aggregates over joins, index scans, appends, subqueries (03 §5.3 (c))
 - [x] T8.8 Third independent review, of P8: no wrong rows, crash, race or leak from P8; one speed defect, integer keys with some strides were up to 4 times slower in the hash table, fixed together with an older defect, the zone of timetz keys; the other older differences are in the ledger (JIT-R3-*)
+
+- [ ] T8.9 TPC-H Q2 with `jit = off`: 466 ms in the JIT build, 350 in the default build, same plan. No kernel is involved; see "T8.6"
 
 ## P9 Bitmap scans, code cache
 
@@ -279,6 +281,34 @@ that of TPC-H from 8.6 to 8.4 s. No query is slower by more than the differences
 
 **Q1 since K2.** Real, but smaller than it looked: 5 servers each, alternating, 8 runs per server, median: 991 ms before K2, 1035 with it, 1000 with K2 and the old `jitDatum`. K2 moved the cases of
 `jitDatum` into `jitScalar`, which is too large to be inlined, so K1 makes one more call and one more copy of a `Datum` per cell, 7 per row. With `jit = off` both binaries execute the same number of instructions. No kernel is offered or refused per page.
+
+### T8.6, quiet machine, 750179111, GOAMD64=v3, sum of the minimum of 5 runs (PG: TPC-H 3, TPC-DS 2), s
+
+`on` has the default thresholds. The results of all arms are equal. PG on TPC-H is the measurement of T5.7.
+
+| Engine, workload | off | on | force | slower than 1.05x with `on` |
+|---|---|---|---|---|
+| goopg, TPC-H SF1 | 13.01 | 8.85 | 8.58 | none |
+| goopg, TPC-DS SF0.25 | 27.00 | 25.54 | 24.93 | none |
+| PG 18.3, TPC-H SF1 | 9.04 | 8.90 | 12.94 | Q3 1.06, Q10 1.06 |
+| PG 18.3, TPC-DS SF0.25 | 85.64 | 87.11 | | Q10 4.78, Q35 3.08, Q28 1.38, Q88 1.36, Q9 1.31, Q41 1.29, Q23 1.08 |
+
+- PG's sum on TPC-DS comes mostly from a few queries (Q74, Q6, Q4, Q1, Q14: 64 of the 87 s), whose plans it chooses badly on this data. By count PG is faster than goopg in 57 of the 99 queries. PG is built with -O2, without assertions.
+- With `force` slower than 1.05x: TPC-DS Q92 and Q93, 1.07 each, minimum of 5.
+- `on` against `off`: TPC-H Q15 0.10, Q1 0.13, Q6 0.66, Q21 0.79, Q12 0.80, Q10 0.81; TPC-DS Q41 0.14, Q6 0.42, Q9 0.46, Q28 0.59.
+- First run of a query, where the kernels are compiled, sum: TPC-H 13.39 off, 9.35 on; TPC-DS 28.31 and 26.68. The slowest first runs (Q72, Q18, Q86) have no kernel with `on`.
+
+`jit = off`, sum of the minimum of 2 x 3 runs, s:
+
+| Binary | TPC-H | TPC-DS |
+|---|---|---|
+| before the JIT work (9b8b50af7) | 14.92 | 40.23 |
+| default build | 13.70 | 28.56 |
+
+No query of TPC-H is slower than 1.05x; of TPC-DS Q24 (15 to 16 ms), Q40 (20 to 22), Q82 (3 to 4) and Q90 (20 to 22).
+
+**TPC-H Q2.** With `jit = off` the JIT build needs 466 ms in every run, the default build 340 to 370. The plans are equal and no kernel runs. The JIT build of T5.7 had 352 to 373 in two servers and 475 to 483 in a third, so one binary can do both:
+it is a property of the server's start, not of P8. The two builds also differ in the Go version (go1.27.5 and go1.26.8). The cause is not known.
 
 ### T5.7, quiet machine, 773bc7e30, GOAMD64=v3, sum of the minimum of 5 runs (PG: 3), s
 
