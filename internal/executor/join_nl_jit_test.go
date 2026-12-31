@@ -60,7 +60,8 @@ func (g jitQuals) join() string {
 	}
 	switch g.Intn(4) {
 	case 0:
-		conds = append(conds, g.pick("i.f + o.f > 2", "10 / (o.i4 - i.i4) >= 0", "length(o.x || i.x) < 9"))
+		// Some fail only for the last outer rows, when there is a kernel.
+		conds = append(conds, g.pick("i.f + o.f > 2", "10 / (o.i4 - i.i4) >= 0", "10 / (o.i4 - 5) < 1000 + i.i4", "o.i4 + 1 > i.i4", "length(o.x || i.x) < 9"))
 	case 1:
 		conds = append([]string{g.pick("o.i4 < i.i4", "o.c <> i.c", "o.n >= i.n")}, conds...)
 	}
@@ -80,13 +81,14 @@ func (g jitQuals) join() string {
 	return sql
 }
 
-// runJoin returns the rows or the error of a query, and what EXPLAIN ANALYZE counts. It is
-// nil if the query cannot be planned.
-func runJoin(t *testing.T, ctx *Context, sql string) (out []string) {
+// runJoin returns the rows of a query, up to its error if there is one, and what EXPLAIN
+// ANALYZE counts, with the number of kernels that each of the two has compiled. The rows
+// are nil if the query cannot be planned.
+func runJoin(t *testing.T, ctx *Context, k *joinKernels, sql string) (out []string, kernels [2]int64) {
 	t.Helper()
 	ps := optimizer.DefaultPlannerSettings()
 	ps.EnableHashJoin, ps.EnableMergeJoin = false, false
-	for _, prefix := range []string{"", "EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF) "} {
+	for i, prefix := range []string{"", "EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF) "} {
 		advanceStmtCounter(ctx)
 		stmts, err := parser.Parse(prefix + sql)
 		if err != nil {
@@ -94,18 +96,25 @@ func runJoin(t *testing.T, ctx *Context, sql string) (out []string) {
 		}
 		plan, err := optimizer.PlanWithSettings(stmts[0], ctx.Catalog, ps)
 		if err != nil {
-			return nil
+			return nil, kernels
 		}
-		op, err := Build(plan)
+		op, err := buildStatementScoped(plan) // it starts the JIT
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx.StartJit(plan)
-		rows, err := Run(op, ctx)
-		ctx.EndJit()
-		if err != nil {
-			return append(out, "ERROR "+err.Error())
+		start := k.compiled.Load()
+		var rows []Row
+		err = op.Open(ctx)
+		for err == nil {
+			var slot TupleSlot
+			if slot, err = op.Next(); err == nil {
+				rows = append(rows, slot.Materialize().Row())
+			}
 		}
+		if closeErr := op.Close(); err == EOF && closeErr != nil {
+			err = closeErr
+		}
+		kernels[i] = k.compiled.Load() - start
 		for _, line := range renderRows(rows) {
 			if strings.Contains(line, "JIT:") {
 				break
@@ -114,8 +123,11 @@ func runJoin(t *testing.T, ctx *Context, sql string) (out []string) {
 				out = append(out, line)
 			}
 		}
+		if err != EOF {
+			return append(out, "ERROR "+err.Error()), kernels
+		}
 	}
-	return out
+	return out, kernels
 }
 
 func joinFixture(t *testing.T) *Context {
@@ -136,17 +148,16 @@ func TestJitJoinAgreesWithGo(t *testing.T) {
 	nlFilterDisabled = true // a kernel for each join, also with an equality
 	defer func() { nlFilterDisabled = false }()
 	g := jitQuals{rand.New(rand.NewSource(3))}
-	joins, failed := 0, 0
+	joins, failed, failedInKernel := 0, 0, 0
 	for range 900 {
 		sql := g.join()
 		ctx.JitSettings = nil
-		want := runJoin(t, ctx, sql)
+		want, _ := runJoin(t, ctx, k, sql)
 		if want == nil {
 			continue // an overflow of literals, or a FULL JOIN that no method can do
 		}
-		before := k.compiled.Load()
 		ctx.JitSettings = &jit.Settings{Expressions: true, TupleDeforming: true}
-		got := runJoin(t, ctx, sql)
+		got, kernels := runJoin(t, ctx, k, sql)
 		if !slices.Equal(got, want) {
 			i := 0
 			for i < min(len(got), len(want)) && got[i] == want[i] {
@@ -155,15 +166,22 @@ func TestJitJoinAgreesWithGo(t *testing.T) {
 			t.Fatalf("%s: line %d of %d and %d: with JIT\n%s\nwithout\n%s", sql, i, len(got), len(want),
 				strings.Join(got[i:min(i+9, len(got))], "\n"), strings.Join(want[i:min(i+9, len(want))], "\n"))
 		}
-		if k.compiled.Load() > before {
+		isError := strings.HasPrefix(want[len(want)-1], "ERROR")
+		if kernels[0] != kernels[1] && !isError {
+			t.Errorf("%s: %d kernels, with EXPLAIN ANALYZE %d", sql, kernels[0], kernels[1])
+		}
+		if kernels[0] > 0 {
 			joins++
 		}
-		if strings.HasPrefix(want[len(want)-1], "ERROR") {
+		if isError {
 			failed++
+			if kernels[0] > 0 {
+				failedInKernel++
+			}
 		}
 	}
-	t.Logf("%d joins with a kernel, %d errors", joins, failed)
-	if joins < 150 || failed < 10 {
+	t.Logf("%d joins with a kernel, %d errors, %d of them with a kernel", joins, failed, failedInKernel)
+	if joins < 150 || failed < 10 || failedInKernel < 5 {
 		t.Error("too few of a kind")
 	}
 }

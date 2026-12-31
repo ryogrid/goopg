@@ -107,34 +107,36 @@ func TestJitJoin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := jitSession{t, conn}
 			for _, q := range tc.sql {
-				run := func(on bool) (rows, plan []string) {
+				// The kernels and pairs are those of the query itself, not of EXPLAIN ANALYZE.
+				run := func(on bool) (rows, plan []string, kernels, pairs int) {
 					s.force(on)
 					s.must("BEGIN; " + tc.set)
 					defer s.must("ROLLBACK")
 					s.must("SAVEPOINT s")
 					plan, _ = s.explain(q)
 					s.must("ROLLBACK TO s")
-					return s.run(q), plan
+					k, p := jitPairs(t, c)
+					rows = s.run(q)
+					kernels, pairs = jitPairs(t, c)
+					return rows, plan, kernels - k, pairs - p
 				}
 				before, _ := jitPairs(t, c)
-				want, wantPlan := run(false)
+				want, wantPlan, _, _ := run(false)
 				if n, _ := jitPairs(t, c); n != before {
 					t.Error("kernels with jit = off")
 				}
-				_, pairsBefore := jitPairs(t, c)
-				got, plan := run(true)
-				after, pairs := jitPairs(t, c)
-				t.Logf("%d rows, %d kernels, %d pairs", len(want), after-before, pairs-pairsBefore)
+				got, plan, kernels, pairs := run(true)
+				t.Logf("%d rows, %d kernels, %d pairs", len(want), kernels, pairs)
 				if tc.mode == parallel {
-					if after-before < 2*2 { // EXPLAIN ANALYZE and the query itself
+					if kernels < 2 {
 						t.Errorf("%s: no kernels in parallel workers\n%s", q, strings.Join(plan, "\n"))
 					}
 					slices.Sort(got)
 					slices.Sort(want)
 					plan, wantPlan = nil, nil
 				}
-				if (pairs > pairsBefore) == (tc.mode == none) {
-					t.Errorf("%s: %d pairs judged by kernels\n%s", q, pairs-pairsBefore, strings.Join(plan, "\n"))
+				if (pairs > 0) == (tc.mode == none) {
+					t.Errorf("%s: %d pairs judged by kernels\n%s", q, pairs, strings.Join(plan, "\n"))
 				}
 				if !slices.Equal(got, want) {
 					t.Errorf("%s: with JIT %d rows\n%.2000s\nwithout %d rows\n%.2000s", q, len(got), strings.Join(got, "\n"), len(want), strings.Join(want, "\n"))

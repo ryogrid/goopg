@@ -122,6 +122,16 @@ func (s jitSession) explain(q string) (plan []string, functions int) {
 	return plan, functions
 }
 
+// jitKernels is how many scans have had a kernel so far, from the server's log.
+func jitKernels(t *testing.T, c *cluster.Cluster) int {
+	t.Helper()
+	log, err := os.ReadFile(c.LogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(jitKernelLog.FindAllIndex(log, -1))
+}
+
 // jitTuples sums up what the kernels have done so far, from the server's log.
 func jitTuples(t *testing.T, c *cluster.Cluster) (passed, rejected, redone int) {
 	t.Helper()
@@ -368,24 +378,31 @@ func TestJitScan(t *testing.T) {
 				defer s.must("ROLLBACK; DEALLOCATE ALL")
 				for _, q := range tc.sql {
 					r := result{q: q}
+					explainedKernels := false
 					if explained.MatchString(q) && !strings.Contains(q, "CURRENT OF") && tc.mode != "error" {
 						n := 0
 						s.must("SAVEPOINT s")
 						r.plan, n = s.explain(q)
 						s.must("ROLLBACK TO s")
 						functions += n
+						explainedKernels = n > 0
 						failed := strings.HasPrefix(r.plan[len(r.plan)-1], "ERROR")
 						if on && n == 0 && reads.MatchString(q) && !failed && (tc.mode == "" || tc.mode == "parallel") {
 							t.Errorf("%s: no kernels\n%s", q, strings.Join(r.plan, "\n"))
 						}
 					}
+					before := jitKernels(t, c)
 					r.rows = s.run(q)
+					isError := len(r.rows) > 0 && strings.HasPrefix(r.rows[len(r.rows)-1], "ERROR")
+					if explainedKernels && !isError && jitKernels(t, c) == before {
+						t.Errorf("%s: kernels only with EXPLAIN ANALYZE", q)
+					}
 					if tc.mode == "parallel" {
 						slices.Sort(r.rows)
 						r.plan = nil
 					}
 					results = append(results, r)
-					if len(r.rows) > 0 && strings.HasPrefix(r.rows[len(r.rows)-1], "ERROR") {
+					if isError {
 						break // the transaction has ended
 					}
 				}
