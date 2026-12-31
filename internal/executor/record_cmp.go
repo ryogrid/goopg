@@ -62,7 +62,7 @@ func mayBeRecord(ctx *Context, e optimizer.Expr) bool {
 		return true
 	}
 	if ctx == nil {
-		return catalog.TypeNameToOID(compositeFieldBaseTypeName(t.Name)) == catalog.OIDText && !isCharacterStringType(t)
+		return catalog.TypeNameToOID(compositeFieldBaseTypeName(t.Name)) == catalog.OIDText && !isCharacterStringType(t) && !textIsKey(&t)
 	}
 	_, ok = compositeCastTarget(ctx, columnTypeName(ctx, t))
 	return ok
