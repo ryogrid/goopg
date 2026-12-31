@@ -38,7 +38,7 @@ func textIsKey(t *catalog.Type) bool {
 	switch t.Name {
 	case "", "varchar", "character varying", "bpchar", "char", "character", "name", "unknown",
 		"numeric", "decimal", "float8", "double precision", "float4", "real", "bool", "boolean",
-		"int2", "int4", "int8", "smallint", "integer", "bigint", "oid", "date", "timestamp", "timestamptz",
+		"int2", "int4", "int8", "smallint", "int", "integer", "bigint", "smallserial", "serial", "bigserial", "oid", "date", "timestamp", "timestamptz",
 		"time", "timetz", "interval", "bytea", "uuid", "bit", "varbit", "json", "record":
 		return true
 	}

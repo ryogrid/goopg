@@ -46,21 +46,21 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 
 ## P5 LLVM provider
 
-Branch `jit-llvm`, at the same time as P4.
+Done on branch `jit-llvm`, merged into `jit`.
 
-- [~] T5.1 Session, emission by object files, symbol check, trampoline, release
-- [~] T5.2 Slice a: driver, deforming, int and time
-- [~] T5.3 Slice b: numeric
-- [~] T5.4 Slice c: strings and IN
-- [~] T5.5 Slice d: CASE, boolean logic
-- [~] T5.6 Fuzzing, guard pages, leaks, races, panics
+- [x] T5.1 Session, emission by object files, symbol check, trampoline, release
+- [x] T5.2 Slice a: driver, deforming, int and time
+- [x] T5.3 Slice b: numeric
+- [x] T5.4 Slice c: strings and IN
+- [x] T5.5 Slice d: CASE, boolean logic
+- [x] T5.6 Fuzzing, guard pages, leaks, races, panics
 - [ ] T5.7 Benchmark, checkpoint
 
 ## P6 Nested loop filter (K4)
 
-- [ ] T6.1 Column blocks and a Go loop over them; benchmark
-- [ ] T6.2 Native loop
-- [ ] T6.3 Benchmark
+- [x] T6.1 Instead of a Go loop over column blocks: a hash filter for join filters with an equality, in every build (`join_nl_filter.go`)
+- [x] T6.2 Native kernel for the other join filters, after 65,536 pairs (`join_nl_jit.go`)
+- [~] T6.3 Benchmark: first numbers below; to be repeated on a quiet machine with T5.7
 
 ## P7 Plain aggregates (K2)
 
@@ -123,7 +123,43 @@ Branch `jit-llvm`, at the same time as P4.
 | 2026-12-31 | Older defect, not from the JIT: `char(n)` compared with a text that looks like a pg_lsn matches as a pg_lsn in the row path | ledger, JIT-P3-bpchar-lsn-compare |
 | 2026-12-31 | Go fuzzing with 16 workers on a loaded host ends with "fuzzing process hung", the input passes alone | fuzz with `-parallel 4` |
 | 2026-12-31 | Proposed outside the JIT: fold stable functions once per execution (Q15: 46 % of its time) | ledger, T2.5 |
+| 2026-12-31 | `MaxOptimized` is 16 columns, not 64: O3 on more columns costs compile time and the code is not faster. Only early-cse runs without `PGJIT_OPT3` | 03 §3.4, 04 §2 to be corrected |
+| 2026-12-31 | Join filters: a Go hash filter on the equality is about 10 times faster than native code over blocks. Q74 needs no JIT for its gain | K4 only serves filters without a usable equality; 03 and 05 to be corrected |
+| 2026-12-31 | Q74: PG has the same plan and removes the same 127,916,814 pairs. The cause is the row estimate of 1, which PG shares | planner not changed |
+| 2026-12-31 | Comparisons of columns declared `int` or `serial` went through the interpreter in join filters | fixed in 92b90d6b9 |
+| 2026-12-31 | Plain EXPLAIN does not count the function of a join kernel, unlike PG | ledger, JIT-P6-join-explain |
+| 2026-12-31 | `date + int` in a join filter is not compiled; numerics with a very long scale gain little | open |
+| 2026-12-31 | All 99 TPC-DS queries with JIT forced: 9.6 s of 38.3 s is compilation | matters for P9 (code cache) and for the default of `jit` |
 
 ## Benchmarks
 
-(none yet)
+Preliminary: the machine was not quiet, other work ran at the same time. T0.6 and T5.7 replace these numbers.
+
+### P5, compile time and scan kernel (micro-benchmark)
+
+Compile 3.4 to 28 ms up to 16 columns. Kernel with deforming of 16 columns about 4.8 ns a row; the Go page qual 152 ns, on other data (order of magnitude only).
+
+### P6, TPC-DS SF0.25, minimum of 3 rounds of 2 runs, ms
+
+Compare only the first two columns with each other, and the last two: `goopg-jit` is built with go1.27.5 and GOAMD64=v3, the others with go1.26.8 and v1.
+
+| Query | before | hash filter | `goopg-jit`, `jit = off` | `goopg-jit`, forced |
+|---|---|---|---|---|
+| Q74 | 8503 | 449 | 336 | 371 |
+| Q4 | 4067 | 3318 | 3207 | 3229 |
+| Q11 | 2083 | 1852 | 1405 | 1400 |
+| Q95 | 1246 | 934 | 922 | 995 |
+| all 99, one run each | 51.4 s | 42.1 s | 30.7 s | 38.3 s |
+
+### P6, joins of 20,000 x 2,000 rows without a usable equality, s
+
+| Join filter | off | forced |
+|---|---|---|
+| range | 2.4 | 0.07 |
+| OR | 3.2 | 0.16 |
+| arithmetic | 8.4 | 0.12 |
+| numeric(12,2) | 8.4 | 0.26 |
+| date range | 2.6 | 0.10 |
+| text | 2.6 | 0.21 |
+| NOT EXISTS | 1.5 | 0.07 |
+| range and `length()` | 2.7 | 0.13 |

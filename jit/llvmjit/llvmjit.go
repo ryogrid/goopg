@@ -149,17 +149,19 @@ func (s *session) putMachine(level optLevel, tm *target.TargetMachine) {
 type code struct {
 	entry   uintptr
 	size    int // of the state block, without data
+	input   int // the length of the page, or -1 for the strings of a join
+	maxRows int32
 	tracker orc.ResourceTracker
 }
 
 // Call implements jit.Code. The kernel relies on what is checked here.
 func (c *code) Call(page []byte, rows unsafe.Pointer, block []byte) int32 {
 	h := (*jit.StateHeader)(unsafe.Pointer(&block[0]))
-	if len(page) != jit.PageSize || len(block) < c.size ||
-		h.First < 0 || h.First > h.Count || h.Count > jit.MaxRows || h.NSel < 0 || h.NSel > jit.MaxRows-(h.Count-h.First) {
+	if c.input >= 0 && len(page) != c.input || len(block) < c.size ||
+		h.First < 0 || h.First > h.Count || h.Count > c.maxRows || h.NSel < 0 || h.NSel > c.maxRows-(h.Count-h.First) {
 		panic(fmt.Sprintf("jit: a page of %d bytes, a block of %d with %+v", len(page), len(block), *h))
 	}
-	return callKernel(c.entry, unsafe.Pointer(&page[0]), rows, uintptr(unsafe.Pointer(h)))
+	return callKernel(c.entry, unsafe.Pointer(unsafe.SliceData(page)), rows, uintptr(unsafe.Pointer(h)))
 }
 
 // Alloc implements jit.Code.
@@ -199,7 +201,10 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 		object.Close()
 		return nil, err
 	}
-	c := &code{size: p.Layout().Data, tracker: s.lljit.NewResourceTracker()}
+	c := &code{size: p.Layout().Data, input: jit.PageSize, maxRows: jit.MaxRows, tracker: s.lljit.NewResourceTracker()}
+	if p.Kind == jit.KernelJoin {
+		c.input, c.maxRows = -1, jit.BlockRows
+	}
 	if err := c.tracker.AddObjectFile(object); err != nil {
 		c.tracker.Remove()
 		return nil, err

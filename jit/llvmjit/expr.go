@@ -10,9 +10,9 @@ import (
 )
 
 // supports reports whether compileExpr can translate all of p, which is so for every valid
-// program for a scan with the operations that there are today.
+// program with the kinds and operations that there are today.
 func supports(p *jit.KernelProgram) bool {
-	return p.Kind == jit.KernelScan &&
+	return p.Kind <= jit.KernelJoin &&
 		!slices.ContainsFunc(p.Steps, func(s jit.Step) bool { return s.Op > jit.EEOP_SCALARARRAYOP })
 }
 
@@ -153,7 +153,10 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 	case jit.EEOP_SCAN_VAR:
 		set(x.column(s.Num, x.p.Regs[s.Out], x.output[s.Out]))
 
-	case jit.EEOP_CONST, jit.EEOP_PARAM_EXEC, jit.EEOP_PARAM_EXTERN:
+	case jit.EEOP_INNER_VAR:
+		set(x.innerVar(s.Num, x.p.Regs[s.Out]))
+
+	case jit.EEOP_CONST, jit.EEOP_PARAM_EXEC, jit.EEOP_PARAM_EXTERN, jit.EEOP_OUTER_VAR:
 		set(x.constant(s.Num))
 
 	case jit.EEOP_FUNCEXPR_STRICT_1:

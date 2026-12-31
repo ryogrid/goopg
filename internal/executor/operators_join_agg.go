@@ -405,6 +405,7 @@ type joinOp struct {
 	// non-lateral NL join; see join_nl_stream.go. Its presence is what routes
 	// Next away from the eager path, exactly as mergeStream does for merge.
 	nlStream *nlJoinStream
+	nlJit    *nlJit // kept over the runs of the join
 
 	// M0127-P4.4 (07 §4): the streaming LATERAL join. Non-nil for every
 	// `Join.Lateral` join; see join_lateral_stream.go. It was the last operator
@@ -1660,11 +1661,7 @@ func (o *joinOp) joinPredicateMatch(row Row) (bool, error) {
 	// (M0127-PS6.1): the interpreted evalExpr boxed the row into a fresh
 	// interface and walked the tree for every candidate pair — a third of
 	// TPC-DS Q35, whose nested loop filters 5.7 M pairs (slice 45).
-	if !o.predCompiled {
-		o.predExprs = o.predExprs[:0]
-		o.predIdx = o.predExprs.buildQual(o.plan.Predicate, nil)
-		o.predCompiled = true
-	}
+	o.compilePredicate()
 	o.predSlot.row = row
 	v, err := evalFastExpr(o.predExprs, o.predIdx, &o.predSlot, o.ctx)
 	o.predSlot.row = nil
@@ -2360,6 +2357,7 @@ func (o *joinOp) Close() error {
 	o.releaseBatches()
 	o.closeMergeStream()
 	o.closeNLStream()
+	o.closeNLJit()
 	o.closeLateralStream()
 	o.lazyHash = nil
 	o.lazyIntHash = nil

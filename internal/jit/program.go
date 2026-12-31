@@ -77,6 +77,8 @@ type Op uint8
 const (
 	EEOP_DONE_RETURN           Op = iota // the row passes; the last step
 	EEOP_SCAN_FETCHSOME                  // locate the columns before Num
+	EEOP_INNER_VAR                       // Out = column Num of the inner row, in a block (JoinBlock)
+	EEOP_OUTER_VAR                       // Out = constant Num, a column of the outer row
 	EEOP_SCAN_VAR                        // Out = column Num
 	EEOP_CONST                           // Out = constant Num
 	EEOP_PARAM_EXEC                      // the same, but the constant is written at each rescan
@@ -166,6 +168,7 @@ type KernelKind uint8
 
 const (
 	KernelScan KernelKind = iota // K1: filter the tuples of a page and extract columns
+	KernelJoin                   // K4: the join filter for an outer row and a block of inner rows
 	numKernelKinds
 )
 
@@ -187,7 +190,7 @@ const (
 // that cannot give the exact result, for whatever reason, ends the program with it.
 type KernelProgram struct {
 	Kind    KernelKind
-	Columns []Column // of the tuple, up to the last one that is fetched
+	Columns []Column // of the tuple, up to the last one that is fetched; of a block, only Kind
 	Consts  []Const
 	Regs    []Class
 	Steps   []Step
@@ -212,7 +215,7 @@ func (p *KernelProgram) Key() string { return p.key }
 // Functions implements Program. PostgreSQL has one function for the qual, or without one
 // for the projection, and one that deforms the tuple for it.
 func (p *KernelProgram) Functions() (expressions, deforms int) {
-	if len(p.Columns) > 0 {
+	if len(p.Columns) > 0 && p.Kind == KernelScan {
 		deforms = 1
 	}
 	return 1, deforms
@@ -284,8 +287,15 @@ func (p *KernelProgram) validate() error {
 	case p.Steps[len(p.Steps)-1].Op != EEOP_DONE_RETURN:
 		return fmt.Errorf("the last step is not EEOP_DONE_RETURN")
 	}
+	join := p.Kind == KernelJoin
+	if join && len(p.Results) > 0 {
+		return fmt.Errorf("results of a join filter")
+	}
 	for i, c := range p.Columns {
-		if c.Kind >= numColumnKinds || bits.OnesCount8(c.Align) != 1 || c.Align > 8 || c.Len < -1 || c.Len == 0 {
+		if join && c.Kind < numColumnKinds && c == (Column{Kind: c.Kind}) {
+			continue
+		}
+		if join || c.Kind >= numColumnKinds || bits.OnesCount8(c.Align) != 1 || c.Align > 8 || c.Len < -1 || c.Len == 0 {
 			return fmt.Errorf("column %d: %+v", i, c)
 		}
 		if want := columnKinds[c.Kind].len; want != 0 && want != c.Len {
@@ -308,6 +318,9 @@ func (p *KernelProgram) validate() error {
 	jumped := make([]regSet, len(p.Steps))   // on the jumps to a step
 	reached := true
 	fetched, maxJump := 0, 0
+	if join {
+		fetched = len(p.Columns)
+	}
 	for i, s := range p.Steps {
 		if in := jumped[i]; in != nil {
 			for w := range set {
@@ -394,7 +407,7 @@ func (s *Step) isBoolStep() bool {
 // but the last one set it only when they jump.
 func (s *Step) writes() bool {
 	switch s.Op {
-	case EEOP_SCAN_VAR, EEOP_CONST, EEOP_PARAM_EXEC, EEOP_PARAM_EXTERN, EEOP_ASSIGN_TMP,
+	case EEOP_INNER_VAR, EEOP_OUTER_VAR, EEOP_SCAN_VAR, EEOP_CONST, EEOP_PARAM_EXEC, EEOP_PARAM_EXTERN, EEOP_ASSIGN_TMP,
 		EEOP_FUNCEXPR_STRICT_1, EEOP_FUNCEXPR_STRICT_2,
 		EEOP_BOOL_AND_STEP_LAST, EEOP_BOOL_OR_STEP_LAST, EEOP_BOOL_NOT_STEP,
 		EEOP_NULLTEST_ISNULL, EEOP_NULLTEST_ISNOTNULL,
@@ -440,6 +453,16 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 		return fmt.Errorf("a function")
 	}
 	switch s.Op {
+	case EEOP_SCAN_FETCHSOME, EEOP_SCAN_VAR:
+		if p.Kind != KernelScan {
+			return fmt.Errorf("there is no tuple")
+		}
+	case EEOP_INNER_VAR, EEOP_OUTER_VAR:
+		if p.Kind != KernelJoin {
+			return fmt.Errorf("there is no join")
+		}
+	}
+	switch s.Op {
 	case EEOP_DONE_RETURN:
 		if at != len(p.Steps)-1 {
 			return fmt.Errorf("it is not the last step")
@@ -451,7 +474,7 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 		}
 		*fetched = s.Num
 		return nil
-	case EEOP_SCAN_VAR:
+	case EEOP_SCAN_VAR, EEOP_INNER_VAR:
 		if s.Num < 0 || s.Num >= *fetched {
 			return fmt.Errorf("the column has not been fetched")
 		}
@@ -459,7 +482,7 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 			return nil
 		}
 		return out(p.Columns[s.Num].Kind.Class())
-	case EEOP_CONST, EEOP_PARAM_EXEC, EEOP_PARAM_EXTERN:
+	case EEOP_CONST, EEOP_PARAM_EXEC, EEOP_PARAM_EXTERN, EEOP_OUTER_VAR:
 		if s.Num < 0 || s.Num >= len(p.Consts) || p.Consts[s.Num].Elems != 0 {
 			return fmt.Errorf("no such constant")
 		}

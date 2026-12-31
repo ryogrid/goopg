@@ -97,6 +97,29 @@ func randomProgram(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 	return g.p, g.values
 }
 
+// randomJoin makes a program for a join. Its columns are all there from the start.
+func randomJoin(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
+	g := &generator{Rand: r}
+	g.p.Kind = jit.KernelJoin
+	for range r.Intn(sh.columns + 1) {
+		c := jit.Column{}
+		if r.Intn(8) > 0 {
+			c.Kind = pick(r, kindsOf[pick(r, valueClasses)])
+		}
+		g.p.Columns = append(g.p.Columns, c)
+	}
+	g.fetched = len(g.p.Columns)
+	for range r.Intn(sh.conjuncts + 1) {
+		q := g.expr(jit.ClassBool, 1+r.Intn(sh.depth))
+		if r.Intn(3) > 0 {
+			q = g.mostlyTrue(q)
+		}
+		g.step(jit.Step{Op: jit.EEOP_QUAL, Args: [2]jit.Reg{q}})
+	}
+	g.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
+	return g.p, g.values
+}
+
 func (g *generator) step(s jit.Step) int {
 	g.p.Steps = append(g.p.Steps, s)
 	return len(g.p.Steps) - 1
@@ -120,7 +143,14 @@ func (g *generator) emit(c jit.Class, s jit.Step) jit.Reg {
 }
 
 func (g *generator) column(n int) jit.Reg {
-	return g.emit(g.p.Columns[n].Kind.Class(), jit.Step{Op: jit.EEOP_SCAN_VAR, Num: n})
+	return g.emit(g.p.Columns[n].Kind.Class(), jit.Step{Op: g.columnOp(), Num: n})
+}
+
+func (g *generator) columnOp() jit.Op {
+	if g.p.Kind == jit.KernelJoin {
+		return jit.EEOP_INNER_VAR
+	}
+	return jit.EEOP_SCAN_VAR
 }
 
 func (g *generator) constant(v jit.Value) int {
@@ -172,6 +202,9 @@ func (g *generator) leaf(class jit.Class) jit.Reg {
 		}
 	}
 	op := pick(g.Rand, []jit.Op{jit.EEOP_CONST, jit.EEOP_PARAM_EXEC, jit.EEOP_PARAM_EXTERN})
+	if g.p.Kind == jit.KernelJoin && g.Intn(4) > 0 {
+		op = jit.EEOP_OUTER_VAR
+	}
 	return g.emit(class, jit.Step{Op: op, Num: g.constant(g.value(class))})
 }
 
@@ -288,7 +321,7 @@ func (g *generator) boolean(depth int) jit.Reg {
 		if g.fetched == 0 || g.Intn(2) == 0 {
 			return is(jit.Step{Op: op, Args: [2]jit.Reg{g.expr(some(), depth-1)}})
 		}
-		a := g.emit(jit.ClassNone, jit.Step{Op: jit.EEOP_SCAN_VAR, Num: c})
+		a := g.emit(jit.ClassNone, jit.Step{Op: g.columnOp(), Num: c})
 		return is(jit.Step{Op: op, Args: [2]jit.Reg{a}})
 	case n < 11:
 		first := pick(g.Rand, []jit.Op{jit.EEOP_BOOL_AND_STEP_FIRST, jit.EEOP_BOOL_OR_STEP_FIRST})
@@ -486,8 +519,9 @@ func datum(r *rand.Rand, c jit.Column) []byte {
 
 // testPage is a page with its rows, in memory between guard pages.
 type testPage struct {
-	page []byte
-	rows []jit.Row
+	page  []byte
+	rows  []jit.Row
+	block *jit.JoinBlock // for a join, instead of the page
 }
 
 // fill puts random tuples for the columns into the page, from its end, until it is full or

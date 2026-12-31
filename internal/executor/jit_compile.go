@@ -72,6 +72,7 @@ type jitBuilder struct {
 	need    int              // the columns that the steps so far read, up to the last one
 	fetched int              // those that are fetched
 	elems   int              // of all IN lists
+	join    *joinProgram     // of a join filter: cols are those of the pair
 
 	refused string
 }
@@ -361,6 +362,9 @@ func (b *jitBuilder) column(i int) (jitOperand, bool) {
 	if kind == jit.ColumnOpaque {
 		return b.no("a column of type " + b.cols[i].Type.Name)
 	}
+	if b.join != nil {
+		return b.joinColumn(i, kind), true
+	}
 	if r, ok := b.loaded[i]; ok {
 		return jitOperand{class: kind.Class(), reg: r, col: i}, true
 	}
@@ -409,8 +413,12 @@ func (b *jitBuilder) param(e optimizer.Expr, t *catalog.Type, op jit.Op) (jitOpe
 // one is not of the kind that the program expects, or not set: then the scan has to do
 // without the program until its next rescan.
 func (p *scanProgram) loadParams(ctx *Context) (ok bool) {
-	for i := range p.params {
-		m := &p.params[i]
+	return loadJitParams(ctx, p.params, p.values)
+}
+
+func loadJitParams(ctx *Context, params []jitParam, values []jit.Value) (ok bool) {
+	for i := range params {
+		m := &params[i]
 		var d *Datum
 		switch x := m.expr.(type) {
 		case *optimizer.ParamRef:
@@ -440,7 +448,7 @@ func (p *scanProgram) loadParams(ctx *Context) (ok bool) {
 				return false
 			}
 		}
-		p.values[m.num] = v
+		values[m.num] = v
 	}
 	return true
 }
@@ -618,7 +626,7 @@ func (b *jitBuilder) adapter(e optimizer.Expr) (jitOperand, bool) {
 
 func (b *jitBuilder) nullTest(slab exprTreeSlab, idx int32, e optimizer.Expr, op jit.Op) (jitOperand, bool) {
 	var arg jit.Reg
-	if i := slab[idx].column(); i >= 0 && i < len(b.cols) {
+	if i := slab[idx].column(); i >= 0 && i < len(b.cols) && b.join == nil {
 		// The value is not read, so its type does not matter.
 		r, ok := b.loaded[i]
 		if !ok {

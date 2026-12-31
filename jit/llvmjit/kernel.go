@@ -20,6 +20,11 @@ const (
 	stateCount = int64(unsafe.Offsetof(jit.StateHeader{}.Count))
 	stateNSel  = int64(unsafe.Offsetof(jit.StateHeader{}.NSel))
 	stateStop  = int64(unsafe.Offsetof(jit.StateHeader{}.Stop))
+
+	blockColumnSize  = int64(unsafe.Sizeof(jit.BlockColumn{}))
+	blockColumnVal   = int64(unsafe.Offsetof(jit.BlockColumn{}.Val))
+	blockColumnAux   = int64(unsafe.Offsetof(jit.BlockColumn{}.Aux))
+	blockColumnState = int64(unsafe.Offsetof(jit.BlockColumn{}.State))
 )
 
 // kernel is the function that is being generated: a loop over the rows, and in it the
@@ -31,11 +36,13 @@ type kernel struct {
 	flags  jit.Flags
 	instr  *jit.Instrumentation
 
-	page, st pointer
+	page, st pointer // for a join, page is the strings of the block
+	inner    pointer // the array of BlockColumn of a join
 	once     ir.Block      // runs once per call; the program may add to it
 	trimmed  map[int]value // the lengths of constants without trailing blanks, computed there
 
 	// Of the current row.
+	index                    value // i64
 	nsel                     value // its entry of the selection vector, i64
 	natts, bitmap, data, end value // of jit.Row, i64
 	pass, reject, redo       ir.Block
@@ -68,13 +75,17 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.
 
 	e.MoveToEnd(loop)
 	i, nsel := e.PHI(e.i64, "i"), e.PHI(e.i64, "nsel")
-	k.nsel = nsel.Value
-	row := e.at(rows, e.Mul(i, e.c(rowSize), ""))
-	field := func(off int64) value { return e.extend(e.aligned(e.i16, e.at(row, e.c(off)), 2)) }
-	k.natts, k.bitmap, k.data, k.end = field(rowNatts), field(rowBitmap), field(rowData), field(rowEnd)
+	k.index, k.nsel = i.Value, nsel.Value
+	if p.Kind == jit.KernelJoin {
+		k.inner = rows
+	} else {
+		row := e.at(rows, e.Mul(i, e.c(rowSize), ""))
+		field := func(off int64) value { return e.extend(e.aligned(e.i16, e.at(row, e.c(off)), 2)) }
+		k.natts, k.bitmap, k.data, k.end = field(rowNatts), field(rowBitmap), field(rowData), field(rowEnd)
+	}
 	selected := e.add(k.nsel, e.c(1))
 	switch {
-	case len(p.Columns) == 0:
+	case len(p.Columns) == 0 || p.Kind == jit.KernelJoin:
 		k.compileExpr(noBitmap)
 	case flags&jit.PGJIT_DEFORM == 0:
 		k.compileExpr(anyBitmap)
@@ -118,4 +129,35 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.
 
 	e.MoveToEnd(k.once)
 	e.Br(start)
+}
+
+// innerVar loads a column of the inner row, which is NULL as 0.
+func (x *exprState) innerVar(n int, class jit.Class) regValue {
+	// field loads entry index of an array with entries of 1<<shift bytes.
+	field := func(t llvm.IntType, array int64, shift int) value {
+		off := x.index
+		if shift > 0 {
+			off = x.Shl(off, x.c(int64(shift)), "")
+		}
+		return x.aligned(t, x.at(x.inner, x.add(off, x.c(int64(n)*blockColumnSize+array))), 1<<shift)
+	}
+	state := field(x.i8, blockColumnState, 0)
+	is := func(s uint64) value { return x.cmp(llvm.IntEQ, state, x.ctx.ConstInt(x.i8, s).Value) }
+	x.unless(is(jit.CellRedo), x.redo)
+	v := regValue{null: is(jit.CellNull)}
+	if class == jit.ClassNone {
+		return v
+	}
+	val := field(x.i64, blockColumnVal, 3)
+	switch class {
+	case jit.ClassBool:
+		v.val = x.cmp(llvm.IntNE, val, x.c(0))
+	case jit.ClassDec:
+		v.val, v.aux = val, field(x.i32, blockColumnAux, 2)
+	case jit.ClassStr:
+		v.ptr, v.aux = x.at(x.page, val), x.extend(field(x.i32, blockColumnAux, 2))
+	default:
+		v.val = val
+	}
+	return v
 }

@@ -147,9 +147,13 @@ func (c *comparison) run(tp *testPage, first, count int) (v verdicts) {
 			s.block[l.Sel+i] = 0xA5
 		}
 	}
-	rows := unsafe.Pointer(unsafe.SliceData(tp.rows))
-	want := c.want.Run(tp.page, rows, first, count)
-	got := c.got.Run(tp.page, rows, first, count)
+	var want, got []uint16
+	if tp.block != nil {
+		want, got = c.want.RunJoin(tp.block, first, count), c.got.RunJoin(tp.block, first, count)
+	} else {
+		rows := unsafe.Pointer(unsafe.SliceData(tp.rows))
+		want, got = c.want.Run(tp.page, rows, first, count), c.got.Run(tp.page, rows, first, count)
+	}
 	if !bytes.Equal(c.spies[0].block, c.spies[1].block) {
 		c.t.Fatalf("%s: %s\n%s", c.name, c.difference(tp, want, got), c.p)
 	}
@@ -172,6 +176,9 @@ func (c *comparison) difference(tp *testPage, want, got []uint16) string {
 				if k < len(s) && (row < 0 || int(s[k]&^jit.SelRedo) < row) {
 					row = int(s[k] &^ jit.SelRedo)
 				}
+			}
+			if tp.block != nil {
+				return fmt.Sprintf("entry %d: selected %v, want %v; row %d; columns %+v", k, got[k:min(k+3, len(got))], want[k:min(k+3, len(want))], row, c.p.Columns)
 			}
 			r := tp.rows[row]
 			data := []byte("outside")

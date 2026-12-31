@@ -88,7 +88,7 @@ func (c *jitChecker) checkScan(t testing.TB, sql string, scan *seqScanOp) (*scan
 	if !p.loadParams(c.ctx) {
 		t.Fatalf("%s: the parameters are not of the types of the program", sql)
 	}
-	code, err := jit.Interpreter{}.Compile(p.prog, 0, nil)
+	code, err := testJitProvider.Compile(p.prog, 0, &jit.Instrumentation{})
 	if err != nil {
 		t.Fatal(err)
 	}

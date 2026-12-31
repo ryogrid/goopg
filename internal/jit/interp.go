@@ -71,10 +71,15 @@ func (c *interpreted) Call(page []byte, rows unsafe.Pointer, block []byte) int32
 	le := binary.LittleEndian
 	r := &rowRun{p: c.p, layout: &c.layout, page: page, block: block,
 		regs: make([]regValue, len(c.p.Regs)), offs: make([]int, len(c.p.Columns))}
+	if c.p.Kind == KernelJoin {
+		r.inner = unsafe.Slice((*BlockColumn)(rows), len(c.p.Columns))
+	}
 	for i := st.First; i < st.Count; i++ {
-		row := (*Row)(unsafe.Add(rows, int(i)*rowSize))
+		if r.at = int(i); r.inner == nil {
+			r.row = (*Row)(unsafe.Add(rows, r.at*rowSize))
+		}
 		sel := block[c.layout.Sel+2*int(st.NSel):]
-		switch r.eval(row) {
+		switch r.eval() {
 		case redo:
 			le.PutUint16(sel, uint16(i)|SelRedo)
 			st.NSel++
@@ -117,9 +122,12 @@ type regValue struct {
 type rowRun struct {
 	p      *KernelProgram
 	layout *Layout
-	page   []byte
+	page   []byte // or the strings of a JoinBlock
 	block  []byte
 	regs   []regValue
+
+	at    int
+	inner []BlockColumn // of a join
 
 	row     *Row
 	fetched int   // the columns that have been located
@@ -127,8 +135,8 @@ type rowRun struct {
 	offs    []int // where in the page the value of a column is, -1 for NULL
 }
 
-func (r *rowRun) eval(row *Row) verdict {
-	r.row, r.fetched, r.off = row, 0, 0
+func (r *rowRun) eval() verdict {
+	r.fetched, r.off = 0, 0
 	for i := 0; ; i++ {
 		s := &r.p.Steps[i]
 		switch s.Op {
@@ -147,7 +155,14 @@ func (r *rowRun) eval(row *Row) verdict {
 			}
 			r.regs[s.Out] = v
 
-		case EEOP_CONST, EEOP_PARAM_EXEC, EEOP_PARAM_EXTERN:
+		case EEOP_INNER_VAR:
+			v, ok := r.innerVar(s.Num)
+			if !ok {
+				return redo
+			}
+			r.regs[s.Out] = v
+
+		case EEOP_CONST, EEOP_PARAM_EXEC, EEOP_PARAM_EXTERN, EEOP_OUTER_VAR:
 			r.regs[s.Out] = r.constant(s.Num)
 
 		case EEOP_ASSIGN_TMP:
@@ -378,6 +393,21 @@ func (r *rowRun) column(n int, class Class) (v regValue, ok bool) {
 		return pageString(at, b[:1]), b[0] < 0x80
 	}
 	panic("jit: a column without a value")
+}
+
+func (r *rowRun) innerVar(n int) (v regValue, ok bool) {
+	c := &r.inner[n]
+	switch c.State[r.at] {
+	case CellNull:
+		return regValue{null: true}, true
+	case CellRedo:
+		return v, false
+	}
+	v = regValue{val: c.Val[r.at], aux: c.Aux[r.at]}
+	if r.p.Columns[n].Kind.Class() == ClassStr {
+		v.str = r.page[v.val:][:v.aux]
+	}
+	return v, true
 }
 
 // The range of dates in microseconds: DATETIME_MIN_JULIAN and TIMESTAMP_END_JULIAN, as
