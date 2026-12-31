@@ -74,7 +74,7 @@ scan. The entry stores the canonical key, which determines the layout of the sta
 - The statement and each parallel worker hold a reference to the context. The statement's is dropped by a `defer` around the whole execution, after `CloseSubPlans`; subplans close later than the root. The last one frees blocks and code.
 - An operator has no reference of its own: its `Close` does not run after a panic. Its state block is registered with the context, so the same release frees it.
 - The contexts that a goroutine has started for statements in functions are its own to release, also after a panic: each parallel worker has its own list. After a panic of the leader the workers still run, and nobody else holds those contexts.
-- A compilation holds no reference. The statement can end, fail or be cancelled at any time. If its context is released, a compilation that waits for its turn is given up, and one that runs frees its code itself when it is ready.
+- A compilation holds no reference. The statement can end, fail or be cancelled at any time. A compilation that waits for its turn is given up if no other statement wants it, and one that runs goes on for the cache (04 §6).
 - A failure or a panic in the compiler is logged, and the operator stays with its ordinary path.
 
 **Tests** need to know what is compiled. With `GOOPG_JIT_WAIT=1` in the environment of a server, or `jit.SetWaiting`, operators start their compilations at the first page, whatever the size, and wait for them; then cancel ends the wait.

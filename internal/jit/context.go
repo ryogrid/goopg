@@ -2,9 +2,7 @@ package jit
 
 import (
 	"context"
-	"fmt"
 	"maps"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -26,11 +24,9 @@ type Context struct {
 	flags Flags
 	refs  atomic.Int32
 
-	mu       sync.Mutex
-	instr    Instrumentation   // the times
-	entries  map[string]*Entry // by Program.Key
-	blocks   map[Block]struct{}
-	released chan struct{} // closed when the last reference has gone
+	mu      sync.Mutex
+	entries map[string]*Entry // by Program.Key
+	blocks  map[Block]struct{}
 }
 
 // Role tells the kernels of one plan node apart.
@@ -40,23 +36,30 @@ type Role int
 // program share its kernel.
 type Entry struct {
 	c    *Context
-	prov Provider
+	prov *providerState
 	work atomic.Int64
 
 	first, second version // of Start and of Replace
 
 	// Under the lock of c.
-	uses    map[use]struct{} // that Instrumentation counts
-	counted int              // the functions for each of them, if there is a kernel or Prepare was called
+	uses      map[use]struct{} // that Instrumentation counts
+	functions int              // for each of them
+	prepared  bool             // they are counted even without a kernel
 }
 
-// version is one compilation of the program.
+// version is one compilation of the program, by this statement or an earlier one.
 type version struct {
-	done chan struct{} // closed when kernel is final
+	kernel atomic.Pointer[cached] // nil until it is started
+	mine   bool                   // this statement has started the compiler; under the lock of the context
+}
 
-	// Under the lock of the context, kernel only until done is closed.
-	started bool
-	kernel  *Kernel // nil if the compilation has failed
+// ready returns the kernel, which is nil if the compilation has failed. ok is false if it
+// has not been started or is not over.
+func (v *version) ready() (k *Kernel, ok bool) {
+	if c := v.kernel.Load(); c != nil && isClosed(c.done) {
+		return c.kernel, true
+	}
+	return nil, false
 }
 
 type use struct {
@@ -92,7 +95,7 @@ func SetTestHook(fn func(*Context)) (restore func()) {
 
 // New returns a context with one reference.
 func New(flags Flags) *Context {
-	c := &Context{flags: flags, released: make(chan struct{})}
+	c := &Context{flags: flags}
 	c.refs.Store(1)
 	open.Add(1)
 	if fn := testHookNew.Load(); fn != nil {
@@ -110,17 +113,29 @@ func (c *Context) Flags() Flags {
 }
 
 // Instrumentation is the sum over the statement and its workers. The functions are counted
-// as PostgreSQL does, for each plan node, also if they share a kernel. What is being compiled
-// is not in it (Wait).
+// as PostgreSQL does, for each plan node, also if they share a kernel or an earlier statement
+// has left it; the times are those of the compilations that this statement has started. What
+// is being compiled is not in it (Wait).
 func (c *Context) Instrumentation() Instrumentation {
 	if c == nil {
 		return Instrumentation{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sum := c.instr
+	var sum Instrumentation
 	for _, e := range c.entries {
-		sum.CreatedFunctions += e.counted * len(e.uses)
+		counts := e.prepared
+		for _, v := range []*version{&e.first, &e.second} {
+			if k, _ := v.ready(); k != nil {
+				counts = true
+				if v.mine {
+					sum.Add(v.kernel.Load().instr)
+				}
+			}
+		}
+		if counts {
+			sum.CreatedFunctions += e.functions * len(e.uses)
+		}
 	}
 	return sum
 }
@@ -146,22 +161,17 @@ func (c *Context) Release() {
 	c.mu.Lock()
 	entries, blocks := c.entries, c.blocks
 	c.entries, c.blocks = nil, nil
-	var kernels []*Kernel
-	for _, e := range entries {
-		for _, v := range []*version{&e.first, &e.second} {
-			if v.kernel != nil {
-				kernels = append(kernels, v.kernel)
-			}
-		}
-	}
-	close(c.released) // from here on, compile frees what it has made
 	c.mu.Unlock()
 	open.Add(-1)
 	for b := range blocks {
 		b.Free()
 	}
-	for _, k := range kernels {
-		k.Code.Free()
+	for _, e := range entries {
+		for _, v := range []*version{&e.first, &e.second} {
+			if k := v.kernel.Load(); k != nil {
+				e.prov.cache.release(k)
+			}
+		}
 	}
 }
 
@@ -190,7 +200,7 @@ func (c *Context) FreeBlock(b Block) {
 }
 
 // supporting returns the provider if it is to compile p (the tests of jit_compile_expr).
-func (c *Context) supporting(p Program) (Provider, error) {
+func (c *Context) supporting(p Program) (*providerState, error) {
 	const need = PGJIT_PERFORM | PGJIT_EXPR
 	if c.Flags()&need != need || c.refs.Load() <= 0 {
 		return nil, nil
@@ -217,8 +227,7 @@ func (c *Context) Entry(node any, role Role, p Program) (*Entry, error) {
 		if c.entries == nil {
 			c.entries = map[string]*Entry{}
 		}
-		e = &Entry{c: c, prov: prov, uses: map[use]struct{}{}}
-		e.first.done, e.second.done = make(chan struct{}), make(chan struct{})
+		e = &Entry{c: c, prov: prov, uses: map[use]struct{}{}, functions: functions(p, c.flags)}
 		c.entries[p.Key()] = e
 	}
 	e.uses[use{node, role}] = struct{}{}
@@ -229,8 +238,9 @@ func (c *Context) Entry(node any, role Role, p Program) (*Entry, error) {
 // choice, and returns the sum.
 func (e *Entry) AddWork(n int64) int64 { return e.work.Add(n) }
 
-// Start has p compiled in the background, unless that has been started. p is the program of
-// the entry, or one that differs from it only in what is not part of the key.
+// Start has p compiled in the background, unless that has been started or the cache of the
+// provider has the kernel. p is the program of the entry, or one that differs from it only in
+// what is not part of the key.
 func (e *Entry) Start(p Program) { e.start(&e.first, p) }
 
 // Replace has p compiled in the background, once, for an operator to which the kernel of
@@ -241,43 +251,32 @@ func (e *Entry) start(v *version, p Program) {
 	c := e.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if v.started || c.isReleased() {
+	if v.kernel.Load() != nil || c.refs.Load() <= 0 {
 		return
 	}
-	v.started = true
-	compiling.Add(1)
-	go e.compile(v, p)
+	k, mine := e.prov.cache.acquire(p, c.flags)
+	v.mine = mine
+	v.kernel.Store(k)
 }
 
 // Kernel returns the kernel, that of Replace as soon as there is one, or nil if the program
 // could not be compiled. ok is false if it is not known yet.
 func (e *Entry) Kernel() (k *Kernel, ok bool) {
-	select {
-	case <-e.second.done:
-		if e.second.kernel != nil {
-			return e.second.kernel, true
-		}
-	default:
+	if k, _ := e.second.ready(); k != nil {
+		return k, true
 	}
-	select {
-	case <-e.first.done:
-		return e.first.kernel, true
-	default:
-		return nil, false
-	}
+	return e.first.ready()
 }
 
 // Wait waits until the compilations that have been started are over, or ctx is.
 func (e *Entry) Wait(ctx context.Context) error {
 	for _, v := range []*version{&e.first, &e.second} {
-		e.c.mu.Lock()
-		started := v.started
-		e.c.mu.Unlock()
-		if !started {
+		k := v.kernel.Load()
+		if k == nil {
 			continue
 		}
 		select {
-		case <-v.done:
+		case <-k.done:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -301,70 +300,6 @@ func (c *Context) Wait(ctx context.Context) error {
 	return nil
 }
 
-func (c *Context) isReleased() bool {
-	select {
-	case <-c.released:
-		return true
-	default:
-		return false
-	}
-}
-
-// slots bounds the memory and the processors that compilations take.
-var slots = sync.OnceValue(func() chan struct{} { return make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2)) })
-
-var compiling atomic.Int64
-
-// Compiling is the number of compilations that run or wait for their turn. They can go on
-// after the end of their statement, which nobody waits for.
-func Compiling() int64 { return compiling.Load() }
-
-// compile is the goroutine of a compilation. It has no reference to the context: if that is
-// released meanwhile, the code is freed here. A compilation cannot be interrupted, but one
-// that waits for its turn ends with the context.
-func (e *Entry) compile(v *version, p Program) {
-	defer compiling.Add(-1)
-	defer close(v.done)
-	c := e.c
-	select {
-	case slots() <- struct{}{}:
-		defer func() { <-slots() }()
-	case <-c.released:
-		return
-	}
-	if c.isReleased() {
-		return
-	}
-	var instr Instrumentation
-	code, err := compile(e.prov, p, c.flags, &instr)
-	if err != nil {
-		logFailure(err)
-		return
-	}
-	c.mu.Lock()
-	released := c.isReleased()
-	if !released {
-		v.kernel = &Kernel{Program: p, Code: code}
-		e.counted = functions(p, c.flags)
-		c.instr.Add(instr)
-	}
-	c.mu.Unlock()
-	if released {
-		discard(code)
-	}
-}
-
-// discard frees code in the goroutine of its compilation, where a panic would end the
-// server.
-func discard(code Code) {
-	defer func() {
-		if r := recover(); r != nil {
-			logFailure(fmt.Errorf("panic: %v", r))
-		}
-	}()
-	code.Free()
-}
-
 // Compile returns the kernel of p and waits for it, until ctx ends. A nil kernel without an
 // error means that the ordinary code of the operator has to be used.
 func (c *Context) Compile(ctx context.Context, node any, role Role, p Program) (*Kernel, error) {
@@ -384,7 +319,7 @@ func (c *Context) Compile(ctx context.Context, node any, role Role, p Program) (
 func (e *Entry) Prepare(p Program) {
 	e.c.mu.Lock()
 	defer e.c.mu.Unlock()
-	e.counted = functions(p, e.c.flags)
+	e.functions, e.prepared = functions(p, e.c.flags), true
 }
 
 func functions(p Program, flags Flags) int {
@@ -393,14 +328,4 @@ func functions(p Program, flags Flags) int {
 		n += deforms
 	}
 	return n
-}
-
-// compile is Provider.Compile; a panic is a failure like others.
-func compile(prov Provider, p Program, flags Flags, instr *Instrumentation) (code Code, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			code, err = nil, fmt.Errorf("panic: %v", r)
-		}
-	}()
-	return prov.Compile(p, flags, instr)
 }

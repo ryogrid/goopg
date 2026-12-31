@@ -145,10 +145,15 @@ func (s *session) putMachine(level optLevel, tm *target.TargetMachine) {
 	s.machines[level] = append(s.machines[level], tm)
 }
 
+// codeOverhead is what the JIT needs for a kernel beside its object file: whole pages for the
+// code, the constants and the unwind table, and the symbol.
+const codeOverhead = 16 << 10
+
 // code is a kernel in the memory of the LLJIT.
 type code struct {
 	entry   uintptr
 	size    int // of the state block, without data
+	memory  int // of the code
 	input   int // the length of the page, or -1 for the strings of a join
 	maxRows int32
 	tracker interface{ Remove() error } // orc.ResourceTracker
@@ -163,6 +168,9 @@ func (c *code) Call(page []byte, rows unsafe.Pointer, block []byte) int32 {
 	}
 	return callKernel(c.entry, unsafe.Pointer(unsafe.SliceData(page)), rows, uintptr(unsafe.Pointer(h)))
 }
+
+// Size implements jit.Code.
+func (c *code) Size() int { return c.memory }
 
 // Alloc implements jit.Code.
 func (c *code) Alloc(size int) jit.Memory { return allocMemory(size) }
@@ -195,7 +203,7 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 	start := time.Now()
 	defer func() { instr.Emission += time.Since(start) }()
 	tracker := s.lljit.NewResourceTracker()
-	c := &code{size: p.Layout().Data, input: jit.PageSize, maxRows: jit.MaxRows, tracker: &tracker}
+	c := &code{size: p.Layout().Data, input: jit.PageSize, maxRows: jit.MaxRows, tracker: &tracker, memory: codeOverhead + len(object.Bytes())}
 	if p.Kind == jit.KernelJoin {
 		c.input, c.maxRows = -1, jit.BlockRows
 	}

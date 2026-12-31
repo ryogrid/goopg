@@ -58,34 +58,54 @@ func (p *Provider) Compile(prog jit.Program, _ jit.Flags, instr *jit.Instrumenta
 	}
 	instr.Add(Times)
 	p.Compiled.Add(1)
-	return code{p, prog.(*Program).Fail == "free"}, nil
+	return &code{p: p, failFree: prog.(*Program).Fail == "free"}, nil
 }
 
 type code struct {
 	p        *Provider
 	failFree bool
+	freed    atomic.Bool
 }
 
-func (c code) Free() {
+// CodeSize is the size of each kernel.
+const CodeSize = 1000
+
+func (*code) Size() int { return CodeSize }
+
+func (c *code) Free() {
+	if c.freed.Swap(true) {
+		panic("jittest: freed twice")
+	}
 	c.p.Freed.Add(1)
 	if c.failFree {
 		panic("jittest: asked for")
 	}
 }
 
-func (code) Call([]byte, unsafe.Pointer, []byte) int32 { panic("jittest: no code") }
-func (code) Alloc(int) jit.Memory                      { panic("jittest: no code") }
+// Call does nothing, but not after Free.
+func (c *code) Call([]byte, unsafe.Pointer, []byte) int32 {
+	if c.freed.Load() {
+		panic("jittest: called after Free")
+	}
+	return 0
+}
+
+func (*code) Alloc(int) jit.Memory { panic("jittest: no memory") }
 
 // Program is a program without content.
 type Program struct {
 	Name                 string
 	Expressions, Deforms int
 	Unsupported          bool
+	Narrow               bool   // has less code than another with the same name
 	Fail                 string // the error of Compile, "panic", or "free" for a panic of Free
 }
 
 // Key is jit.Program's.
 func (p *Program) Key() string { return p.Name }
+
+// RedoBitmaps is that of a jit.KernelProgram.
+func (p *Program) RedoBitmaps() bool { return p.Narrow }
 
 // Functions is jit.Program's.
 func (p *Program) Functions() (expressions, deforms int) { return p.Expressions, p.Deforms }

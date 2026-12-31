@@ -21,7 +21,7 @@ const providerEnv = "GOOPG_JIT_PROVIDER"
 
 func init() {
 	if os.Getenv(providerEnv) == "interp" {
-		registered.Store(&providerState{Provider: Interpreter{}})
+		registered.Store(newProvider(Interpreter{}, maxCacheSize))
 	}
 }
 
@@ -47,6 +47,9 @@ type interpreted struct {
 	p      *KernelProgram
 	layout Layout
 }
+
+// Size implements Code. The code is that of the server.
+func (*interpreted) Size() int { return 0 }
 
 func (c *interpreted) Free() {}
 

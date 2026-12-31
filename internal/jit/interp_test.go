@@ -255,7 +255,7 @@ func TestInt64Overflow(t *testing.T) {
 func TestInterpreterIsNotReplaced(t *testing.T) {
 	defer ReplaceProvider(Interpreter{})()
 	Register(nil)
-	if p, err := provider(); p != (Interpreter{}) || err != nil {
+	if p, err := provider(); p.Provider != (Interpreter{}) || err != nil {
 		t.Errorf("the provider is %v, %v", p, err)
 	}
 }

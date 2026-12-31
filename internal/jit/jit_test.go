@@ -3,6 +3,7 @@ package jit_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -306,12 +307,12 @@ func TestReleaseWhileCompiling(t *testing.T) {
 		}
 		var running, waiting []*jit.Context
 		slots := max(1, runtime.GOMAXPROCS(0)/2)
-		for range slots {
-			running = append(running, start("running"))
+		for i := range slots {
+			running = append(running, start(fmt.Sprint("running", i)))
 		}
 		waitFor(t, "all slots taken", func() bool { return int(p.Started.Load()) == slots })
-		for range 3 * slots {
-			waiting = append(waiting, start("waiting"))
+		for i := range 3 * slots {
+			waiting = append(waiting, start(fmt.Sprint("waiting", i/2)))
 		}
 		for _, c := range append(running, waiting...) {
 			c.Release()
@@ -337,7 +338,7 @@ func TestReplace(t *testing.T) {
 	for _, fail := range []string{"", "broken"} {
 		p := (&jittest.Provider{}).Install(t)
 		c := jit.New(all)
-		first, second := &jittest.Program{Name: "p", Expressions: 2}, &jittest.Program{Name: "p", Expressions: 2, Fail: fail}
+		first, second := &jittest.Program{Name: "p", Expressions: 2, Narrow: true}, &jittest.Program{Name: "p", Expressions: 2, Fail: fail}
 		k, err := c.Compile(context.Background(), 1, 0, first)
 		if k == nil || err != nil {
 			t.Fatal(k, err)

@@ -103,6 +103,8 @@ type Code interface {
 	// Alloc returns zeroed memory for a state block, aligned to 8 bytes, that the code
 	// can use.
 	Alloc(size int) Memory
+	// Size is about how much memory it takes, in bytes.
+	Size() int
 	// Free gives the code back. No call is running or will follow.
 	Free()
 }
@@ -122,6 +124,7 @@ var (
 
 type providerState struct {
 	Provider
+	cache  *cache
 	once   sync.Once
 	failed atomic.Bool
 }
@@ -137,7 +140,11 @@ func Register(p Provider) {
 		}
 		panic("jit: a provider is registered already")
 	}
-	registered.Store(&providerState{Provider: p})
+	registered.Store(newProvider(p, maxCacheSize))
+}
+
+func newProvider(p Provider, cacheSize int64) *providerState {
+	return &providerState{Provider: p, cache: newCache(p, cacheSize)}
 }
 
 // waiting has operators start their compilations at once and wait for them, for tests that
@@ -158,13 +165,14 @@ func SetWaiting(on bool) (restore func()) {
 }
 
 // ReplaceProvider is for tests: it makes p the provider, or none if p is nil, until
-// the returned function is called. Operators wait for their kernels so long.
+// the returned function is called. Operators wait for their kernels so long, and a kernel
+// that no statement uses is freed (SetCacheSize).
 func ReplaceProvider(p Provider) (restore func()) {
 	regMu.Lock()
 	defer regMu.Unlock()
 	var s *providerState
 	if p != nil {
-		s = &providerState{Provider: p}
+		s = newProvider(p, 0)
 	}
 	old, wait := registered.Swap(s), SetWaiting(true)
 	return func() { registered.Store(old); wait() }
@@ -185,7 +193,7 @@ func Available() (bool, error) {
 	return p != nil, err
 }
 
-func provider() (Provider, error) {
+func provider() (*providerState, error) {
 	s := registered.Load()
 	if s == nil {
 		return nil, nil
@@ -203,7 +211,7 @@ func provider() (Provider, error) {
 	if s.failed.Load() {
 		return nil, nil
 	}
-	return s.Provider, nil
+	return s, nil
 }
 
 // maxLoggedFailures bounds the memory of logFailure.

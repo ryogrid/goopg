@@ -92,14 +92,18 @@ for i in first..count:
 ## 6. Code cache
 
 Compiling takes 2 ms for 1 column, 3.4 (without `NoBitmap` 9) for 16 of fixed length, and 10 (25) for 16 with numerics and strings; 90 % of it is code generation. Many TPC-DS queries run for less than 100 ms. PG has no cache, because its code has absolute addresses of the execution in it. goopg's
-code has none, and the constants are in the state block. So a process-wide cache is possible: the key is the canonical form of the program (steps, operand classes, column layout, kernel kind, optimisation level).
+code has none, and the constants are in the state block. So the kernels of a provider are kept for all sessions
+(`internal/jit/cache.go`).
 
-- The column layout is part of the key, so DDL cannot make an entry wrong.
-- Entries are reference-counted. Unused entries are kept up to 256, and evicted in LRU order.
-- Two sessions that need the same entry at the same time compile it once.
-- Wrong layouts cannot meet even without the cache, see 02 §3.
-
-The cache is a phase of its own (06, P9), so that the gain without it is known.
+- The key is the canonical form of the program (steps, operand classes, column layout, kernel kind), the flags of the statement, and `NoBitmap`. A statement that would be content with a kernel without the null bitmap code also takes
+  one with it. The processor is that of the server.
+- The column layout is part of the key, so DDL cannot make an entry wrong. Values are not, so nothing of a session's data is in it.
+- The contexts that use a kernel hold it. When the last one is released the kernel is idle. If all kernels together take more than 64 MB, idle ones are freed, the least recently used first. One that is in use is never freed, so the size
+  can exceed the limit. A kernel counts with its object file and 16 kB for whole pages and symbols, typically 20 kB; measured growth of the process is 12 kB.
+- Two sessions that need the same kernel at the same time compile it once. The compilation belongs to none of them: it goes on when they end, and the next one has the kernel. One that waits for its turn is given up when no statement wants it any more.
+- A failed compilation is not kept; the next statement tries again.
+- The cache does not change when an operator asks for a kernel (02 §3), so what EXPLAIN counts does not depend on it.
+- `jit.Cache()` shows the number of kernels, their size, hits and misses, for tests.
 
 ## 7. go-llvm in the build
 

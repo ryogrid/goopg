@@ -417,3 +417,49 @@ func TestJitScanCompiledAtFirstPage(t *testing.T) {
 		}
 	}
 }
+
+// Statements that differ only in their literals share a kernel, one after the other, and
+// each has its own constants and settings.
+func TestJitScanCache(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	k := &scanKernels{Provider: testJitProvider}
+	t.Cleanup(jit.ReplaceProvider(k))
+	t.Cleanup(jit.SetCacheSize(1 << 30))
+	run := func(sql string) string {
+		advanceStmtCounter(ctx)
+		op, err := buildStatementScoped(planFor(t, ctx, sql))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := Run(op, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(rows)
+	}
+	for _, x := range []struct {
+		sql     string
+		deform  bool
+		kernels int64 // so far
+	}{
+		{"SELECT i4 FROM jq WHERE n > 1", true, 1},
+		{"SELECT i4 FROM jq WHERE n > 2", true, 1},
+		{"SELECT i4 FROM jq WHERE n < 2", true, 2},
+		{"SELECT i4 FROM jq WHERE n > 1.55", true, 2},
+		{"SELECT i4 FROM jq WHERE i4 IN (1, 2, 3)", true, 3},
+		{"SELECT i4 FROM jq WHERE i4 IN (4, 5, 7)", true, 3},
+		{"SELECT i4 FROM jq WHERE i4 IN (4, 5)", true, 4},
+		{"SELECT i4 FROM jq WHERE n > 1", false, 5},
+		{"SELECT i4 FROM jq WHERE n > 1", true, 5},
+	} {
+		ctx.JitSettings = nil
+		want := run(x.sql)
+		ctx.JitSettings = &jit.Settings{Expressions: true, TupleDeforming: x.deform}
+		if run(x.sql) != want {
+			t.Errorf("%s: other rows than without JIT", x.sql)
+		}
+		if n := k.compiled.Load(); n != x.kernels {
+			t.Errorf("%s: %d kernels so far, want %d", x.sql, n, x.kernels)
+		}
+	}
+}
