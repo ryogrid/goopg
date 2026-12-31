@@ -1,0 +1,121 @@
+package llvmjit
+
+import (
+	"unsafe"
+
+	"github.com/goopg/goopg/internal/jit"
+	"github.com/kkkunny/go-llvm"
+	"github.com/kkkunny/go-llvm/ir"
+)
+
+// Offsets in the structures of package jit.
+const (
+	rowSize   = int64(unsafe.Sizeof(jit.Row{}))
+	rowNatts  = int64(unsafe.Offsetof(jit.Row{}.Natts))
+	rowBitmap = int64(unsafe.Offsetof(jit.Row{}.Bitmap))
+	rowData   = int64(unsafe.Offsetof(jit.Row{}.Data))
+	rowEnd    = int64(unsafe.Offsetof(jit.Row{}.End))
+
+	stateFirst = int64(unsafe.Offsetof(jit.StateHeader{}.First))
+	stateCount = int64(unsafe.Offsetof(jit.StateHeader{}.Count))
+	stateNSel  = int64(unsafe.Offsetof(jit.StateHeader{}.NSel))
+	stateStop  = int64(unsafe.Offsetof(jit.StateHeader{}.Stop))
+)
+
+// kernel is the function that is being generated: a loop over the rows, and in it the
+// program.
+type kernel struct {
+	*emitter
+	p      *jit.KernelProgram
+	layout jit.Layout
+	flags  jit.Flags
+	instr  *jit.Instrumentation
+
+	page, st pointer
+	once     ir.Block      // runs once per call; the program may add to it
+	trimmed  map[int]value // the lengths of constants without trailing blanks, computed there
+
+	// Of the current row.
+	nsel                     value // its entry of the selection vector, i64
+	natts, bitmap, data, end value // of jit.Row, i64
+	pass, reject, redo       ir.Block
+}
+
+// compileKernel adds the kernel (04 §5) to the module.
+//
+// It is one function. PostgreSQL makes one that evaluates the expression and one that
+// deforms the tuple, and has LLVM inline the second.
+func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.Flags, instr *jit.Instrumentation) {
+	sh := newShared(mod.Context())
+	e := sh.function(mod, name, sh.i32, sh.ptr, sh.ptr, sh.ptr)
+	defer e.Close()
+	for i := range uint(3) {
+		e.fn.Param(i).AddAttr(e.ctx.EnumAttrName("noalias", 0))
+	}
+	k := &kernel{
+		emitter: e, p: p, layout: p.Layout(), flags: flags, instr: instr,
+		page: e.fn.ParamAs[llvm.PtrT](0), st: e.fn.ParamAs[llvm.PtrT](2), once: e.here(), trimmed: map[int]value{},
+		pass: e.block("pass"), reject: e.block("reject"), redo: e.block("redo"),
+	}
+	rows := e.fn.ParamAs[llvm.PtrT](1)
+	start, loop, next, done := e.block("start"), e.block("loop"), e.block("next"), e.block("done")
+
+	e.MoveToEnd(start)
+	header := func(off int64) pointer { return e.at(k.st, e.c(off)) }
+	load := func(off int64) value { return e.extend(e.aligned(e.i32, header(off), 4)) }
+	first, count, nsel0 := load(stateFirst), load(stateCount), load(stateNSel)
+	e.CondBr(e.cmp(llvm.IntULT, first, count), loop, done)
+
+	e.MoveToEnd(loop)
+	i, nsel := e.PHI(e.i64, "i"), e.PHI(e.i64, "nsel")
+	k.nsel = nsel.Value
+	row := e.at(rows, e.Mul(i, e.c(rowSize), ""))
+	field := func(off int64) value { return e.extend(e.aligned(e.i16, e.at(row, e.c(off)), 2)) }
+	k.natts, k.bitmap, k.data, k.end = field(rowNatts), field(rowBitmap), field(rowData), field(rowEnd)
+	selected := e.add(k.nsel, e.c(1))
+	switch {
+	case len(p.Columns) == 0:
+		k.compileExpr(noBitmap)
+	case flags&jit.PGJIT_DEFORM == 0:
+		k.compileExpr(anyBitmap)
+	default:
+		// The program is there twice. A test for each column whether there is a bitmap
+		// would make tuples without one slower.
+		without, with := e.block("no_bitmap"), e.block("bitmap")
+		e.CondBr(e.cmp(llvm.IntEQ, k.bitmap, e.c(0)), without, with)
+		e.MoveToEnd(without)
+		k.compileExpr(noBitmap)
+		e.MoveToEnd(with)
+		k.compileExpr(hasBitmap)
+	}
+
+	sel := func(entry value) {
+		at := e.add(e.Shl(k.nsel, e.c(1), ""), e.c(int64(k.layout.Sel)))
+		e.Store(entry, e.at(k.st, at)).SetAlign(2)
+		e.Br(next)
+	}
+	index := func() value { return e.Trunc(i, e.i16, "") }
+	e.MoveToEnd(k.pass)
+	sel(index())
+	e.MoveToEnd(k.redo)
+	sel(e.Or(index(), e.ctx.ConstInt(e.i16, jit.SelRedo), ""))
+	e.MoveToEnd(k.reject)
+	e.Br(next)
+
+	e.MoveToEnd(next)
+	nselNext := e.phi(edge{selected, k.pass}, edge{selected, k.redo}, edge{k.nsel, k.reject})
+	iNext := e.add(i.Value, e.c(1))
+	e.CondBr(e.cmp(llvm.IntULT, iNext, count), loop, done)
+	cycle(i, edge{first, start}, edge{iNext, next})
+	cycle(nsel, edge{nsel0, start}, edge{nselNext, next})
+
+	e.MoveToEnd(done)
+	n := e.phi(edge{nsel0, start}, edge{nselNext, next})
+	e.Store(e.Trunc(n, e.i32, ""), header(stateNSel)).SetAlign(4)
+	count32 := e.Trunc(count, e.i32, "")
+	e.Store(count32, header(stateStop)).SetAlign(4)
+	e.Ret(count32)
+
+	e.MoveToEnd(k.once)
+	e.Br(start)
+}

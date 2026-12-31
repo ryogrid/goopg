@@ -175,7 +175,7 @@ const (
 	MaxListElems     = 4096 // of all IN lists together
 	MaxColumns       = 200
 	MaxResults       = 64
-	MaxOptimized     = 64 // columns up to which PGJIT_OPT3 has an effect
+	MaxOptimized     = 16 // columns up to which PGJIT_OPT3 has an effect: 0.1 s for 16, 0.6 s for 64
 	MaxNumericDigits = 5  // base-10000 digits that a kernel reads; more give redo
 	MaxNumericScale  = 16383
 )
@@ -331,7 +331,7 @@ func (p *KernelProgram) validate() error {
 			}
 			maxJump = max(maxJump, s.Jump)
 			out := slices.Clone(set)
-			if s.Op >= EEOP_BOOL_AND_STEP_FIRST && s.Op <= EEOP_BOOL_OR_STEP_LAST {
+			if s.isBoolStep() {
 				out.add(s.Out)
 			}
 			if in := jumped[s.Jump]; in == nil {
@@ -345,6 +345,18 @@ func (p *KernelProgram) validate() error {
 		}
 		if s.writes() {
 			set.add(s.Out)
+		}
+	}
+	// What the steps of AND and OR have in anynull is a flag, not a bool that can be NULL.
+	anynull := make(regSet, len(set))
+	for _, s := range p.Steps {
+		if s.isBoolStep() {
+			anynull.add(s.Args[1])
+		}
+	}
+	for i, s := range p.Steps {
+		if (s.writes() || s.isBoolStep()) && anynull.has(s.Out) {
+			return fmt.Errorf("step %d writes to an anynull", i)
 		}
 	}
 	if fetched != len(p.Columns) {
@@ -371,6 +383,11 @@ func (s *Step) jumps() bool {
 		return true
 	}
 	return false
+}
+
+// isBoolStep reports whether s is a step of AND or OR.
+func (s *Step) isBoolStep() bool {
+	return s.Op >= EEOP_BOOL_AND_STEP_FIRST && s.Op <= EEOP_BOOL_OR_STEP_LAST
 }
 
 // writes reports whether the step sets Out before the next step. The steps of AND and OR
@@ -472,7 +489,7 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 		}
 		return fmt.Errorf("function %d", s.Fn)
 	case EEOP_BOOL_AND_STEP_FIRST, EEOP_BOOL_OR_STEP_FIRST:
-		// It sets anynull, which nothing else may use.
+		// It sets anynull, which nothing else may set.
 		if s.Args[0] == s.Args[1] || s.Args[1] == s.Out || class(s.Args[1]) != ClassBool {
 			return fmt.Errorf("anynull")
 		}
