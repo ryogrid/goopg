@@ -54,6 +54,61 @@ type way struct {
 // compileExpr is llvm_compile_expr. It emits the program into the current block and those
 // that it adds, and all ways end in pass, reject or redo.
 func (k *kernel) compileExpr(bitmap bitmapKind) {
+	k.newExpr(bitmap).steps(0, len(k.p.Steps))
+}
+
+// compileTwice does that for tuples without a null bitmap in one block and for those with
+// one in the other. Both go on together behind the last EEOP_SCAN_FETCHSOME, from where on
+// it makes no difference any more, unless a jump leads over that step, or a transition is
+// before it.
+func (k *kernel) compileTwice(without, with ir.Block) {
+	k.MoveToEnd(without)
+	x := k.newExpr(noBitmap)
+	k.MoveToEnd(with)
+	y := k.newExpr(hasBitmap)
+	split := 0
+	for i := range k.p.Steps {
+		if k.p.Steps[i].Op == jit.EEOP_SCAN_FETCHSOME {
+			split = i + 1
+		}
+	}
+	for i := range split {
+		if s := &k.p.Steps[i]; s.Jump >= split || s.Op >= jit.EEOP_GROUP_LOOKUP {
+			split = len(k.p.Steps)
+		}
+	}
+	k.MoveToEnd(without)
+	x.steps(0, split)
+	endX := k.here()
+	k.MoveToEnd(with)
+	y.steps(0, split)
+	if split == len(k.p.Steps) {
+		return
+	}
+	endY, both := k.here(), k.block("both")
+	k.Br(both)
+	k.MoveToEnd(endX)
+	k.Br(both)
+	k.MoveToEnd(both)
+	for i := range x.cols {
+		a, b := &x.cols[i], &y.cols[i]
+		a.null = k.phi(edge{a.null, endX}, edge{b.null, endY})
+		if !a.off.IsNil() {
+			a.off = k.phi(edge{a.off, endX}, edge{b.off, endY})
+		}
+		if !a.len.IsNil() {
+			a.len = k.phi(edge{a.len, endX}, edge{b.len, endY})
+		}
+	}
+	x.base = phiOf(k.emitter, edgeOf[llvm.PtrT]{x.base, endX}, edgeOf[llvm.PtrT]{y.base, endY})
+	x.meet(split, []way{{endX, slices.Clone(x.regs)}, {endY, y.regs}})
+	if k.p.Kind == jit.KernelAgg {
+		x.states = k.at(k.st, k.c(int64(k.layout.Aggs)))
+	}
+	x.steps(split, len(k.p.Steps))
+}
+
+func (k *kernel) newExpr(bitmap bitmapKind) *exprState {
 	p := k.p
 	x := &exprState{
 		kernel: k, deform: k.newDeform(bitmap), regs: make([]regValue, len(p.Regs)), lastUse: make([]int, len(p.Regs)),
@@ -84,15 +139,20 @@ func (k *kernel) compileExpr(bitmap bitmapKind) {
 	if p.Kind == jit.KernelAgg {
 		x.states = x.at(x.st, x.c(int64(x.layout.Aggs)))
 	}
+	return x
+}
+
+// steps emits the steps from first to end-1.
+func (x *exprState) steps(first, end int) {
 	reached := true
-	for i := range p.Steps {
+	for i := first; i < end; i++ {
 		if x.ways[i] != nil {
 			if reached {
 				x.Br(x.stepBlock(i, x.regs))
 			}
 			x.join(i)
 		}
-		reached = x.step(&p.Steps[i], i)
+		reached = x.step(&x.p.Steps[i], i)
 	}
 }
 
@@ -110,7 +170,10 @@ func (x *exprState) stepBlock(i int, regs []regValue) ir.Block {
 // read from there on.
 func (x *exprState) join(i int) {
 	x.MoveToEnd(x.blocks[i])
-	ways := x.ways[i]
+	x.meet(i, x.ways[i])
+}
+
+func (x *exprState) meet(i int, ways []way) {
 	for r := range x.regs {
 		v := ways[0].regs[r]
 		for _, w := range ways {

@@ -17,11 +17,11 @@ func (x *exprState) scalarArrayOp(s *jit.Step, a *regValue) regValue {
 	var found value
 	if c.Class == jit.ClassStr {
 		length := x.strLen(a, s.Trim[0])
+		search := x.linearStr
 		if c.Sorted() {
-			found = x.call(x.searchStr(), x.st, elems, count(), a.ptr, length)
-		} else {
-			found = x.linearStr(elems, int64(c.Elems)-1, a.ptr, length)
+			search = x.searchStr
 		}
+		found = x.call(search(), x.st, elems, count(), a.ptr, length)
 	} else {
 		key, possible := a.val, x.yes
 		if c.Class == jit.ClassDec {
@@ -68,27 +68,30 @@ func (x *exprState) toScale(a *regValue, scale value) (key, possible value) {
 	return x.phi(edge{more, upEnd}, edge{less, down}), x.phi(edge{x.yes, upEnd}, edge{exact, down})
 }
 
-// linearStr compares a string with n elements in turn.
-func (x *exprState) linearStr(elems pointer, n int64, s pointer, length value) value {
-	if n == 0 {
-		return x.no
-	}
-	after := x.block("")
-	var edges []edge
-	for i := range n {
-		ptr, l := x.strElem(x.st, elems, x.c(i))
-		same := x.sameString(s, length, ptr, l)
-		edges = append(edges, edge{same, x.here()})
-		if i == n-1 {
-			x.Br(after)
-			break
-		}
-		next := x.block("")
-		x.CondBr(same, after, next)
-		x.MoveToEnd(next)
-	}
-	x.MoveToEnd(after)
-	return x.phi(edges...)
+// linearStr is the function i1 list_linear_str(block, elems, count, key, length), which
+// compares a string with each element in turn. Mostly the lengths differ.
+func (e *emitter) linearStr() ir.Function {
+	return e.helper("list_linear_str", e.i1, []llvm.AnyType{e.ptr, e.ptr, e.i64, e.ptr, e.i64}, func(e *emitter) {
+		block, elems, count := e.fn.ParamAs[llvm.PtrT](0), e.fn.ParamAs[llvm.PtrT](1), e.fn.ParamAs[llvm.IntT](2)
+		key, length := e.fn.ParamAs[llvm.PtrT](3), e.fn.ParamAs[llvm.IntT](4)
+		entry, loop, elem, same, next, found, missing := e.here(), e.block("loop"), e.block("elem"), e.block("same"), e.block("next"), e.block("found"), e.block("missing")
+		e.Br(loop)
+		e.MoveToEnd(loop)
+		i := e.PHI(e.i64, "")
+		e.CondBr(e.cmp(llvm.IntULT, i.Value, count), elem, missing)
+		e.MoveToEnd(elem)
+		ptr, l := e.strElem(block, elems, i.Value)
+		e.CondBr(e.cmp(llvm.IntEQ, l, length), same, next)
+		e.MoveToEnd(same)
+		e.CondBr(e.call(e.strEqual(), key, ptr, length), found, next)
+		e.MoveToEnd(next)
+		cycle(i, edge{e.c(0), entry}, edge{e.add(i.Value, e.c(1)), next})
+		e.Br(loop)
+		e.MoveToEnd(found)
+		e.Ret(e.yes)
+		e.MoveToEnd(missing)
+		e.Ret(e.no)
+	})
 }
 
 // strElem is element i of a list of strings.

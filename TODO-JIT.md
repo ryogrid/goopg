@@ -86,7 +86,7 @@ Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
 - [ ] T8.2 Go: transitions chosen once, compiled grouping expressions, states in place
 - [ ] T8.3 Go: binary keys and an own hash table for `hashAgg` and the generic loop
 - [ ] T8.4 `jitDatum` without the extra call per cell (Q1 lost 4 % with K2)
-- [ ] T8.5 K3 for few groups: interpreter, provider, executor
+- [x] T8.5 K3, up to 32,768 groups: interpreter, provider, executor (ee36a867c); shorter compilation of large programs
 - [ ] T8.6 Benchmark, checkpoint
 
 ## P9 Bitmap scans, code cache

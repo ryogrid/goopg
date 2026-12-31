@@ -317,6 +317,13 @@ func TestJitAggPrograms(t *testing.T) {
 		}
 		ctx.EndJit()
 	}
+	// Groups of sorted input do not go through the loops that begin and enter.
+	agg := seqScans(mustBuildDeform(t, planFor(t, ctx, "SELECT i4, count(*) FROM jq GROUP BY i4")))[0].agg.op
+	agg.jit = nil
+	agg.plan.Strategy = optimizer.AggStrategySorted
+	if agg.offerJit(agg.child); agg.jit != nil {
+		t.Error("a kernel for sorted input")
+	}
 	// A numeric parameter can have an integer, and then so has the sum.
 	o := seqScans(mustBuildDeform(t, planFor(t, ctx, "SELECT sum(n) FROM jq")))[0]
 	o.agg.op.plan.Aggs[0].Arg = &optimizer.ExecParamRef{Type: numeric}
@@ -409,15 +416,19 @@ func TestJitGroupsGivenUp(t *testing.T) {
 // TestJitGroupsSpilled has groups for which there is no memory. The kernel knows the others.
 func TestJitGroupsSpilled(t *testing.T) {
 	ctx := jitProgramFixture(t)
-	runSQL(t, ctx, "CREATE TABLE jt AS SELECT x AS i, k, x / 4.0 AS n, 'k' || k AS s FROM (SELECT x, CASE WHEN x % 10 < 8 THEN x % 20 ELSE x * 7919 % 3000 END AS k FROM generate_series(1, 60000) x) q")
+	runSQL(t, ctx, "CREATE TABLE jt AS SELECT x AS i, k, x / 4.0 AS n, 'k' || k AS s, CASE WHEN x % 10 < 5 THEN 0 ELSE x END AS many FROM (SELECT x, CASE WHEN x % 10 < 8 THEN x % 20 ELSE x * 7919 % 3000 END AS k FROM generate_series(1, 60000) x) q")
 	k, on, off := useAggKernels(t, ctx)
 	defer func(old int64) { ctx.WorkMem = old }(int64(ctx.WorkMem))
 	for _, sql := range []string{
+		"SELECT many, count(*) FROM jt GROUP BY many",
 		"SELECT k, count(*), sum(i), avg(n), min(n), max(i) FROM jt GROUP BY k",
 		"SELECT s, count(*), sum(i) FROM jt WHERE i > 100 GROUP BY s",
 		"SELECT k + 1, count(*) FROM jt GROUP BY 1",
 	} {
 		for _, kb := range []int64{64, 80, 100} {
+			if strings.Contains(sql, "many") {
+				kb *= 20 // enough for the number of files to depend on the rows
+			}
 			ctx.WorkMem = kb << 10
 			explain := func() (rows []string, line string) {
 				rows, _ = runJitAgg(t, ctx, sql)

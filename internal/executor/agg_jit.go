@@ -311,9 +311,12 @@ func (s *scanJit) leave() {
 // without columns to group by is there already.
 func (a *aggJit) begin(groups ...*groupRuntime) {
 	a.groups, a.taken = append(a.groups[:0], groups...), 0
+	for i, gr := range groups {
+		gr.jitNo = int32(i + 1)
+	}
 	a.attach()
 	if a.state != nil {
-		a.state.ForgetKeys() // of the scan before, which can have ended early
+		a.state.ForgetKeys() // of the scan before
 	}
 }
 
@@ -332,7 +335,7 @@ func (a *aggJit) enter(gr *groupRuntime) error {
 		return nil
 	}
 	if a.state.UnknownKey() {
-		known := gr.jitNo > 0 && int(gr.jitNo) <= len(a.groups) && a.groups[gr.jitNo-1] == gr
+		known := a.knows(gr)
 		if !known && len(a.groups) == jit.MaxGroups {
 			return nil
 		}
@@ -345,13 +348,16 @@ func (a *aggJit) enter(gr *groupRuntime) error {
 			return nil // it has no states yet
 		}
 	}
-	if len(a.op.plan.GroupExprs) == 0 {
-		return a.merge(0)
-	}
-	if n := int(gr.jitNo); n > 0 && n <= len(a.groups) && a.groups[n-1] == gr {
-		return a.merge(n - 1)
+	if a.knows(gr) {
+		return a.merge(int(gr.jitNo - 1))
 	}
 	return nil
+}
+
+// knows reports whether the group has a number. One that it has had before the kernel was
+// replaced does not count.
+func (a *aggJit) knows(gr *groupRuntime) bool {
+	return gr.jitNo > 0 && int(gr.jitNo) <= len(a.groups) && a.groups[gr.jitNo-1] == gr
 }
 
 // end is called when the child has no more rows.
@@ -370,7 +376,6 @@ func (a *aggJit) take() error {
 			return err
 		}
 	}
-	a.state.ForgetKeys()
 	a.state = nil
 	if len(a.op.plan.GroupExprs) > 0 {
 		clear(a.groups)

@@ -166,17 +166,21 @@ aggregate (Q1 of TPC-H 1.4 times, Q18 less than PG), and PG's own JIT saves only
 4. *States used in place and close together.* `hashAgg` copies 144 bytes per aggregate out and in for each row, and reaches them through table, group and slice: three cache misses with many groups.
    The entry gets a pointer to the states, and the fields that `count`, `sum` and `avg` need come first.
 
-**(b) K3: scan, filter, few groups and transitions in one kernel (second).** Worth it for Q1 of TPC-H, not for TPC-DS. It is K2 with a group number:
+**(b) K3: scan, filter, groups and transitions in one kernel (second, built).** It is K2 with one more step before the transitions, `EEOP_GROUP_LOOKUP`, which finds the group of the row and with it the states to advance.
 
-- The state block has an open-addressing table of up to 4096 groups. An entry is the hash and the key in the same binary form as in (a), up to 64 bytes; the states are arrays of `AggState` by group number.
-- *Go founds the groups.* The kernel only notes, for each new group, the row of the page that founded it. After the call, with the page still pinned, Go evaluates the grouping and passthrough expressions of these rows and
-  founds the groups by its ordinary code. So the first value of a key is returned as in Go, the order of the groups is the same as without a kernel, memory is counted as ever, and the kernel never has to hand back a key.
-- *`redo` rows* work as in K2. Before Go gets a row, `take` merges the native states. With groups it merges those that were touched since the last time; a list of them is in the block.
-- *No flush.* When the table is full, a row of an unknown group is a `redo` row. Go keeps such groups for itself. The rule of K2 (more than a quarter of the rows left to Go) then ends the use of the kernel, as for Q18 with 1.5 million groups.
-  The same happens when `hashAgg` is out of memory and new groups go to files.
-- Used for Partial and Simple mode over a sequential scan with one grouping set. Final, sorted and several sets keep the ordinary path.
+- *The table* is in the state block (`internal/jit/group.go`): open addressing with linear probing, an index of 65,536 entries of 32 bits (number of the key, 16 bits of the hash), room for 32,768 keys, 2 MB for strings of more than 8 bytes,
+  and for each group an array of `AggState`. Together 1 to 10 MB, of which only the touched pages exist (`calloc`). The size is part of the program, so that tests can use small tables.
+- *A key is the raw value of the columns*: an integer, a mantissa with its scale, the bytes of a string. Keys that are equal for the kernel are equal for Go; the reverse need not hold: 1.0 and 1.00, or a `bpchar` with and without trailing
+  blanks, are two keys of one group. So the kernel needs no common key format with Go, and an expression that it cannot compile (`substr`, `extract`) is replaced by the columns that the expression reads, unless it is volatile.
+- *Go founds the groups.* A row with an unknown key is an ordinary `redo` row: the kernel stops there, and the aggregate evaluates the row, finds or founds its group and advances it as without a kernel. When it knows the group, `aggJit.enter` tells the
+  kernel its number, while the page is still pinned. So the first value of a key, the order of the groups, the passthrough columns, the count of the memory and errors are Go's. An earlier form of this section, with a list of the founding rows of a page that
+  Go would evaluate after the call, would have needed a second way to found groups.
+- *Order.* `enter` is called for every row that Go gets, before its group is advanced, and merges the kernel's states of this group first. At the end of the scan, or when the kernel is replaced or given up, all states are merged.
+- *No flush.* A key that Go has not told the kernel, because the table is full or because the row went to a file (`hash_agg_enter_spill_mode`), stays unknown, and its rows are `redo` rows. These count for the rule of K2 (more than a quarter of the
+  rows, and at least 1000), which ends the use of the kernel; the rows that got to know a key do not. Go's groups in memory never miss a row, and rows of groups in files never reach the kernel.
+- Used for Partial and Simple mode with strategy hashed over a sequential scan with one grouping set. Final, sorted and several sets keep the ordinary path.
 
-Equality of keys is SQL equality: decimals without trailing zeros, bpchar without trailing blanks. NULLs form one group.
+NULLs form one key. Strings of 1 to 7 bytes in the first 8 bytes of a page would be `redo`; there are none, as the page header is there.
 
 **(c) A kernel for batches of join output (not planned).** Rows of a join are `Datum`s in slots; the needed columns would have to be copied into blocks as for K4, with the group number of each row found by Go. After (a) it could save
 a quarter to a third of the time of TPC-DS Q59 and Q2, whose arguments are seven `CASE` each, about 6 % of Q23, and next to nothing elsewhere: Q4 and Q11 divide, which gives mantissas beyond int64 in every row, and Q39 needs `stddev_samp`.

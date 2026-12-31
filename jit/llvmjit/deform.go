@@ -322,7 +322,8 @@ func (x *exprState) column(n int, class jit.Class, output bool) regValue {
 	if class == jit.ClassNone {
 		return regValue{null: c.null}
 	}
-	load := func(t llvm.IntType) value { return x.tuple(t, x.at(d.base, c.off)) }
+	// For an output column at the end, when compileTwice can have changed the offset.
+	load := func(t llvm.IntType) value { return x.tuple(t, x.at(d.base, d.cols[n].off)) }
 	var plain func() value // the value, if it needs no test
 	switch x.p.Columns[n].Kind {
 	case jit.ColumnBool:

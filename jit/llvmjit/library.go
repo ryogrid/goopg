@@ -29,6 +29,7 @@ var library = map[string]func(*emitter) ir.Function{
 	"bctruelen":       (*emitter).bcTruelen,
 	"namestrlen":      (*emitter).nameLength,
 	"list_search":     (*emitter).searchInt,
+	"list_linear_str": (*emitter).linearStr,
 	"list_search_str": (*emitter).searchStr,
 }
 

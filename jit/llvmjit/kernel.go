@@ -99,14 +99,11 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optL
 	case p.RedoBitmaps():
 		k.compileExpr(noBitmap)
 	default:
-		// The program is there twice. A test for each column whether there is a bitmap
-		// would make tuples without one slower.
+		// The program is there twice, up to the step that locates the last columns. A test
+		// for each column whether there is a bitmap would make tuples without one slower.
 		without, with := e.block("no_bitmap"), e.block("bitmap")
 		e.CondBr(e.cmp(llvm.IntEQ, k.bitmap, e.c(0)), without, with)
-		e.MoveToEnd(without)
-		k.compileExpr(noBitmap)
-		e.MoveToEnd(with)
-		k.compileExpr(hasBitmap)
+		k.compileTwice(without, with)
 	}
 
 	sel := func(entry value) {
