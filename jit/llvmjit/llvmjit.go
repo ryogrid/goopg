@@ -151,7 +151,7 @@ type code struct {
 	size    int // of the state block, without data
 	input   int // the length of the page, or -1 for the strings of a join
 	maxRows int32
-	tracker orc.ResourceTracker
+	tracker interface{ Remove() error } // orc.ResourceTracker
 }
 
 // Call implements jit.Code. The kernel relies on what is checked here.
@@ -167,10 +167,11 @@ func (c *code) Call(page []byte, rows unsafe.Pointer, block []byte) int32 {
 // Alloc implements jit.Code.
 func (c *code) Alloc(size int) jit.Memory { return allocMemory(size) }
 
-// Free implements jit.Code (llvm_release_context).
+// Free implements jit.Code (llvm_release_context). It has no caller that could handle an
+// error, and can run in the goroutine of a compilation: the code stays in memory then.
 func (c *code) Free() {
 	if err := c.tracker.Remove(); err != nil {
-		panic(err)
+		jit.Logger().Error("JIT code could not be released", "err", err)
 	}
 }
 
@@ -193,21 +194,18 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 	}
 	start := time.Now()
 	defer func() { instr.Emission += time.Since(start) }()
-	if err := checkSymbols(object.Bytes()); err != nil {
-		object.Close()
-		return nil, err
-	}
-	c := &code{size: p.Layout().Data, input: jit.PageSize, maxRows: jit.MaxRows, tracker: s.lljit.NewResourceTracker()}
+	tracker := s.lljit.NewResourceTracker()
+	c := &code{size: p.Layout().Data, input: jit.PageSize, maxRows: jit.MaxRows, tracker: &tracker}
 	if p.Kind == jit.KernelJoin {
 		c.input, c.maxRows = -1, jit.BlockRows
 	}
-	if err := c.tracker.AddObjectFile(object); err != nil {
-		c.tracker.Remove()
+	if err := tracker.AddObjectFile(object); err != nil {
+		tracker.Remove()
 		return nil, err
 	}
 	entry, err := s.lljit.Lookup(name)
 	if err != nil {
-		c.tracker.Remove()
+		tracker.Remove()
 		return nil, err
 	}
 	c.entry = uintptr(entry)
@@ -215,7 +213,7 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 }
 
 // object has emit fill a module, optimises it (llvm_optimize_module) and returns the object
-// file.
+// file, which refers to nothing but the allowed symbols.
 func (s *session) object(name string, level optLevel, instr *jit.Instrumentation, emit func(*ir.Module)) (*llvm.MemoryBuffer, error) {
 	tm, err := s.machine(level)
 	if err != nil {
@@ -248,7 +246,14 @@ func (s *session) object(name string, level optLevel, instr *jit.Instrumentation
 		s.dump(name, true, mod)
 		optimized = time.Now()
 	}
+	defer func() { instr.Emission += time.Since(optimized) }()
 	object, err := tm.Emit(mod, target.ObjectFile)
-	instr.Emission += time.Since(optimized)
-	return object, err
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSymbols(object.Bytes()); err != nil {
+		object.Close()
+		return nil, err
+	}
+	return object, nil
 }

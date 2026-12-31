@@ -2,7 +2,9 @@ package llvmjit
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -13,9 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/jit"
-	"github.com/kkkunny/go-llvm"
 	"github.com/kkkunny/go-llvm/ir"
-	"github.com/kkkunny/go-llvm/target"
 )
 
 func TestVersionAndTarget(t *testing.T) {
@@ -110,36 +110,43 @@ func TestRegistration(t *testing.T) {
 	}
 }
 
-// Generated code can call only what LLVM needs for itself.
+// Generated code, the library too, can call only what LLVM needs for itself.
 func TestCheckSymbols(t *testing.T) {
 	s := testSessions()[0]
-	object := func(callee string) []byte {
-		tm, err := s.machine(optLess)
-		if err != nil {
-			t.Fatal(err)
+	calling := func(callee string) error {
+		o, err := s.object("symbols", optLess, new(jit.Instrumentation), func(m *ir.Module) {
+			sh := newShared(m.Context())
+			e := sh.function(m, "f", sh.i32)
+			e.MoveToEnd(e.block("entry"))
+			e.Ret(e.call(m.NewFunction(callee, m.Context().Fn(sh.i32, nil, false))))
+			e.Close()
+		})
+		if err == nil {
+			o.Close()
 		}
-		defer s.putMachine(optLess, tm)
-		ctx := llvm.NewContext()
-		defer ctx.Close()
-		m := ir.NewModule(ctx, "symbols")
-		tm.ApplyTo(m)
-		sh := newShared(ctx)
-		e := sh.function(m, "f", sh.i32)
-		e.MoveToEnd(e.block("entry"))
-		e.Ret(e.call(m.NewFunction(callee, ctx.Fn(sh.i32, nil, false))))
-		e.Close()
-		o, err := tm.Emit(m, target.ObjectFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer o.Close()
-		return append([]byte(nil), o.Bytes()...)
+		return err
 	}
-	if err := checkSymbols(object("memcmp")); err != nil {
+	if err := calling("memcmp"); err != nil {
 		t.Error(err)
 	}
-	if err := checkSymbols(object("getpid")); err == nil || !strings.Contains(err.Error(), "getpid") {
+	if err := calling("getpid"); err == nil || !strings.Contains(err.Error(), "getpid") {
 		t.Errorf("a call of getpid: %v", err)
+	}
+}
+
+type stuckTracker struct{}
+
+func (stuckTracker) Remove() error { return errors.New("stuck") }
+
+// An error while code is released is logged: nobody could handle it.
+func TestFailedRelease(t *testing.T) {
+	var log strings.Builder
+	old := jit.Logger()
+	jit.SetLogger(slog.New(slog.NewTextHandler(&log, nil)))
+	defer jit.SetLogger(old)
+	(&code{tracker: stuckTracker{}}).Free()
+	if !strings.Contains(log.String(), "stuck") {
+		t.Errorf("log: %q", log.String())
 	}
 }
 
