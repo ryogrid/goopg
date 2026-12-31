@@ -175,7 +175,7 @@ const (
 	MaxListElems     = 4096 // of all IN lists together
 	MaxColumns       = 200
 	MaxResults       = 64
-	MaxOptimized     = 64 // columns up to which PGJIT_OPT3 has an effect
+	MaxOptimized     = 16 // columns up to which PGJIT_OPT3 has an effect: 0.1 s for 16, 0.6 s for 64
 	MaxNumericDigits = 5  // base-10000 digits that a kernel reads; more give redo
 	MaxNumericScale  = 16383
 )

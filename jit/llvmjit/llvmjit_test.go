@@ -160,13 +160,22 @@ func TestCallChecks(t *testing.T) {
 	block := make([]byte, p.Layout().Data)
 	header := (*jit.StateHeader)(unsafe.Pointer(&block[0]))
 	for name, call := range map[string]func(){
-		"too many rows":      func() { st.Run(page, unsafe.Pointer(&rows[0]), 0, jit.MaxRows+1) },
-		"half a page":        func() { st.Run(page[:4096], unsafe.Pointer(&rows[0]), 0, 1) },
-		"rows from 2 to 1":   func() { st.Run(page, unsafe.Pointer(&rows[0]), 2, 1) },
-		"292 rows, directly": func() { *header = jit.StateHeader{Count: jit.MaxRows + 1}; c.Call(page, unsafe.Pointer(&rows[0]), block) },
-		"row -1":             func() { *header = jit.StateHeader{First: -1, Count: 1}; c.Call(page, unsafe.Pointer(&rows[0]), block) },
-		"a full block":       func() { *header = jit.StateHeader{Count: 1, NSel: jit.MaxRows}; c.Call(page, unsafe.Pointer(&rows[0]), block) },
-		"a short block":      func() { *header = jit.StateHeader{Count: 1}; c.Call(page, unsafe.Pointer(&rows[0]), block[:len(block)-8]) },
+		"too many rows":    func() { st.Run(page, unsafe.Pointer(&rows[0]), 0, jit.MaxRows+1) },
+		"half a page":      func() { st.Run(page[:4096], unsafe.Pointer(&rows[0]), 0, 1) },
+		"rows from 2 to 1": func() { st.Run(page, unsafe.Pointer(&rows[0]), 2, 1) },
+		"292 rows, directly": func() {
+			*header = jit.StateHeader{Count: jit.MaxRows + 1}
+			c.Call(page, unsafe.Pointer(&rows[0]), block)
+		},
+		"row -1": func() { *header = jit.StateHeader{First: -1, Count: 1}; c.Call(page, unsafe.Pointer(&rows[0]), block) },
+		"a full block": func() {
+			*header = jit.StateHeader{Count: 1, NSel: jit.MaxRows}
+			c.Call(page, unsafe.Pointer(&rows[0]), block)
+		},
+		"a short block": func() {
+			*header = jit.StateHeader{Count: 1}
+			c.Call(page, unsafe.Pointer(&rows[0]), block[:len(block)-8])
+		},
 	} {
 		func() {
 			defer func() {

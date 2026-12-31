@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"os"
 	"sync"
 	"syscall"
 	"testing"
@@ -189,11 +190,14 @@ func (c *comparison) difference(tp *testPage, want, got []uint16) string {
 }
 
 // TestRandomPrograms is the main test: random programs, on tuples as they are stored, and
-// after damage to them.
+// after damage to them. GOOPG_JIT_PROGRAMS is their number for a longer run.
 func TestRandomPrograms(t *testing.T) {
 	n := 800
 	if testing.Short() {
 		n = 60
+	}
+	if s := os.Getenv("GOOPG_JIT_PROGRAMS"); s != "" {
+		fmt.Sscan(s, &n)
 	}
 	const groups = 4
 	var mu sync.Mutex
@@ -203,7 +207,7 @@ func TestRandomPrograms(t *testing.T) {
 			t.Run(fmt.Sprint(g), func(t *testing.T) {
 				t.Parallel()
 				for i := range n / groups {
-					a, b := randomRun(t, int64(1000*g+i))
+					a, b := randomRun(t, int64(groups*i+g))
 					mu.Lock()
 					sound.add(a)
 					damaged.add(b)

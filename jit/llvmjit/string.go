@@ -48,7 +48,9 @@ func (e *emitter) words(a, b pointer, length value, ordered bool, differ ir.Bloc
 		wa.AddIncoming(ir.Incoming[llvm.IntT]{Value: x64, Block: from})
 		wb.AddIncoming(ir.Incoming[llvm.IntT]{Value: y64, Block: from})
 	}
-	load := func(t llvm.IntType, off value) (x, y value) { return e.word(t, a, off, ordered), e.word(t, b, off, ordered) }
+	load := func(t llvm.IntType, off value) (x, y value) {
+		return e.word(t, a, off, ordered), e.word(t, b, off, ordered)
+	}
 
 	less8, loop, more, last, four, four2, less4, some := e.block("less8"), e.block("loop"), e.block("more"), e.block("last"),
 		e.block("four"), e.block("four2"), e.block("less4"), e.block("some")

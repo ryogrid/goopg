@@ -32,7 +32,7 @@ type kernel struct {
 	instr  *jit.Instrumentation
 
 	page, st pointer
-	once     ir.Block // runs once per call; the program may add to it
+	once     ir.Block      // runs once per call; the program may add to it
 	trimmed  map[int]value // the lengths of constants without trailing blanks, computed there
 
 	// Of the current row.

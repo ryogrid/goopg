@@ -116,9 +116,11 @@ const (
 	optAggressive
 )
 
-// The passes for the two levels. The generated code is in SSA form already.
+// The passes for the two levels. PostgreSQL's lower one is little more than mem2reg, and
+// the generated code is in SSA form already. More passes there made it at most 10 % faster,
+// if at all, for as much more compile time.
 var passes = [2]string{
-	optLess:       "function(early-cse,instcombine<no-verify-fixpoint>,simplifycfg)",
+	optLess:       "function(early-cse)",
 	optAggressive: "default<O3>",
 }
 
