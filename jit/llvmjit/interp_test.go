@@ -85,17 +85,19 @@ var testSessions = sync.OnceValue(func() (s [2]*session) {
 
 // variant is a way to compile a program.
 type variant struct {
-	name    string
-	session int
-	flags   jit.Flags
+	name     string
+	session  int
+	flags    jit.Flags
+	noBitmap bool // jit.KernelProgram.NoBitmap
 }
 
 var variants = []variant{
-	{"host", 0, flagsLess},
-	{"host O3", 0, flagsLess | jit.PGJIT_OPT3},
-	{"generic", 1, flagsLess},
-	{"generic O3", 1, flagsLess | jit.PGJIT_OPT3},
-	{"no deforming", 0, flagsLess &^ jit.PGJIT_DEFORM},
+	{"host", 0, flagsLess, false},
+	{"host O3 no bitmap", 0, flagsLess | jit.PGJIT_OPT3, true},
+	{"generic", 1, flagsLess, false},
+	{"generic O3", 1, flagsLess | jit.PGJIT_OPT3, false},
+	{"no deforming", 0, flagsLess &^ jit.PGJIT_DEFORM, false},
+	{"no deforming no bitmap", 0, flagsLess &^ jit.PGJIT_DEFORM, true},
 }
 
 // verdicts counts the rows by what the program said.
@@ -118,6 +120,11 @@ type comparison struct {
 
 func compare(t testing.TB, p *jit.KernelProgram, values []jit.Value, v variant) *comparison {
 	t.Helper()
+	if v.noBitmap {
+		other := *p
+		other.NoBitmap = true
+		p = &other
+	}
 	interpreted, err := jit.Interpreter{}.Compile(p, v.flags, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -125,6 +125,7 @@ func TestCheckSymbols(t *testing.T) {
 		tm.ApplyTo(m)
 		sh := newShared(ctx)
 		e := sh.function(m, "f", sh.i32)
+		e.MoveToEnd(e.block("entry"))
 		e.Ret(e.call(m.NewFunction(callee, ctx.Fn(sh.i32, nil, false))))
 		e.Close()
 		o, err := tm.Emit(m, target.ObjectFile)

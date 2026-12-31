@@ -90,6 +90,11 @@ func TestInterpreter(t *testing.T) {
 	if sel := st.Run(page, unsafe.Pointer(&rows[0]), 2, 5); !reflect.DeepEqual(sel, []uint16{2, 4}) {
 		t.Errorf("rows 2 to 5: %v", sel)
 	}
+	p := sample()
+	p.NoBitmap = true
+	if sel := newState(t, p, Value{Class: ClassInt, Int: 1}, Value{Class: ClassStr, Str: "x"}).Run(page, unsafe.Pointer(&rows[0]), 6, 10); !reflect.DeepEqual(sel, []uint16{6 | SelRedo, 7 | SelRedo, 8 | SelRedo, 9 | SelRedo}) {
+		t.Errorf("NoBitmap: %v", sel)
+	}
 	if fits, err := st.SetConsts([]Value{{Class: ClassInt, Null: true}, {Class: ClassStr, Str: "x"}}); !fits || err != nil {
 		t.Errorf("SetConsts = %v, %v", fits, err)
 	}

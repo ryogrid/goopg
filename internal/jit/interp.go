@@ -79,7 +79,11 @@ func (c *interpreted) Call(page []byte, rows unsafe.Pointer, block []byte) int32
 			r.row = (*Row)(unsafe.Add(rows, r.at*rowSize))
 		}
 		sel := block[c.layout.Sel+2*int(st.NSel):]
-		switch r.eval() {
+		verdict := redo
+		if !c.p.RedoBitmaps() || r.row.Bitmap == 0 {
+			verdict = r.eval()
+		}
+		switch verdict {
 		case redo:
 			le.PutUint16(sel, uint16(i)|SelRedo)
 			st.NSel++

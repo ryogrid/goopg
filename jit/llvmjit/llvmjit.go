@@ -102,8 +102,10 @@ func newSession(host Host) (*session, error) {
 		return nil, err
 	}
 	s.putMachine(optLess, tm)
-	s.lljit, err = orc.NewLLJIT()
-	return s, err
+	if s.lljit, err = orc.NewLLJIT(); err != nil {
+		return nil, err
+	}
+	return s, s.addLibrary()
 }
 
 // optLevel is PostgreSQL's choice between llvm_opt0_targetmachine and
@@ -180,20 +182,16 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 	s.compiling <- struct{}{}
 	defer func() { <-s.compiling }()
 
+	// default<O3> takes three times as long, and the loop of a scan is at most 5 % faster
+	// with it. That of a join is up to 2.5 times as fast.
 	level := optLess
-	if flags&jit.PGJIT_OPT3 != 0 && len(p.Columns) <= jit.MaxOptimized {
+	if flags&jit.PGJIT_OPT3 != 0 && p.Kind == jit.KernelJoin && len(p.Columns) <= jit.MaxOptimized {
 		level = optAggressive
 	}
-	tm, err := s.machine(level)
-	if err != nil {
-		return nil, err
-	}
-	defer s.putMachine(level, tm)
-
 	name := fmt.Sprintf("kernel_%d_0", s.generation.Add(1)) // llvm_expand_funcname
-	object, err := s.object(p, name, tm, level, flags, instr)
+	object, err := s.object(name, level, instr, func(mod *ir.Module) { compileKernel(mod, p, name, level, flags, instr) })
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w\n%s", err, p)
 	}
 	start := time.Now()
 	defer func() { instr.Emission += time.Since(start) }()
@@ -218,42 +216,41 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 	return c, nil
 }
 
-// object generates the kernel, optimises it (llvm_optimize_module) and returns the object
+// object has emit fill a module, optimises it (llvm_optimize_module) and returns the object
 // file.
-func (s *session) object(p *jit.KernelProgram, name string, tm *target.TargetMachine, level optLevel, flags jit.Flags, instr *jit.Instrumentation) (*llvm.MemoryBuffer, error) {
-	ctx := llvm.NewContext()
-	defer ctx.Close() // and with it the module
-	mod, err := generate(ctx, tm, p, name, flags, instr)
+func (s *session) object(name string, level optLevel, instr *jit.Instrumentation, emit func(*ir.Module)) (*llvm.MemoryBuffer, error) {
+	tm, err := s.machine(level)
 	if err != nil {
 		return nil, err
 	}
+	defer s.putMachine(level, tm)
+	ctx := llvm.NewContext()
+	defer ctx.Close() // and with it the module
+
+	start := time.Now()
+	mod := ir.NewModule(ctx, "goopg")
 	defer mod.Close()
+	tm.ApplyTo(mod)
+	emit(mod)
+	if err := mod.Verify(); err != nil {
+		return nil, err
+	}
+	generated := time.Now()
+	instr.Generation += generated.Sub(start)
 	if s.dump != nil {
 		s.dump(name, false, mod)
+		generated = time.Now()
 	}
-	start := time.Now()
 	if err := pass.RunPasses(mod, passes[level], pass.WithTargetMachine(tm)); err != nil {
 		return nil, err
 	}
 	optimized := time.Now()
-	instr.Optimization += optimized.Sub(start)
+	instr.Optimization += optimized.Sub(generated)
 	if s.dump != nil {
 		s.dump(name, true, mod)
+		optimized = time.Now()
 	}
 	object, err := tm.Emit(mod, target.ObjectFile)
 	instr.Emission += time.Since(optimized)
 	return object, err
-}
-
-// generate makes the module and verifies it.
-func generate(ctx *llvm.Context, tm *target.TargetMachine, p *jit.KernelProgram, name string, flags jit.Flags, instr *jit.Instrumentation) (*ir.Module, error) {
-	start := time.Now()
-	defer func() { instr.Generation += time.Since(start) }()
-	mod := ir.NewModule(ctx, "goopg")
-	tm.ApplyTo(mod)
-	compileKernel(mod, p, name, flags, instr)
-	if err := mod.Verify(); err != nil {
-		return nil, fmt.Errorf("%w\n%s", err, p)
-	}
-	return mod, nil
 }

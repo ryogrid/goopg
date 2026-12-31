@@ -56,18 +56,17 @@ var benchKinds = map[string][]jit.ColumnKind{
 	"mixed": {jit.ColumnInt4, jit.ColumnNumeric, jit.ColumnNumeric, jit.ColumnDate, jit.ColumnText},
 }
 
-var benchLevels = map[string]jit.Flags{"less": flagsLess, "O3": flagsLess | jit.PGJIT_OPT3}
-
 // Compile times by the number of columns (03 §3.4).
 func BenchmarkCompile(b *testing.B) {
 	for _, kinds := range []string{"fixed", "mixed"} {
 		for _, n := range []int{1, 4, 16, 64, 200} {
 			p, _ := scanProgram(b, n, benchKinds[kinds]...)
-			for _, level := range []string{"less", "O3"} {
-				b.Run(fmt.Sprintf("%s/columns=%d/%s", kinds, n, level), func(b *testing.B) {
+			for _, bitmap := range []bool{true, false} {
+				b.Run(fmt.Sprintf("%s/columns=%d/bitmap=%v", kinds, n, bitmap), func(b *testing.B) {
+					p.NoBitmap = !bitmap
 					var instr jit.Instrumentation
 					for range b.N {
-						c, err := testSessions()[0].compile(p, benchLevels[level], &instr)
+						c, err := testSessions()[0].compile(p, flagsLess, &instr)
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -91,11 +90,7 @@ func BenchmarkRun(b *testing.B) {
 			for _, nulls := range []int{0, 1} {
 				tp := newTestPage(b)
 				tp.fillRealistic(rand.New(rand.NewSource(1)), p.Columns, nulls)
-				for _, level := range []string{"less", "O3"} {
-					b.Run(fmt.Sprintf("%s/columns=%d/nulls=%d/%s", kinds, n, nulls, level), func(b *testing.B) {
-						benchRun(b, p, values, tp, benchLevels[level])
-					})
-				}
+				b.Run(fmt.Sprintf("%s/columns=%d/nulls=%d", kinds, n, nulls), func(b *testing.B) { benchRun(b, p, values, tp) })
 			}
 		}
 	}
@@ -164,13 +159,11 @@ func BenchmarkStoreSales(b *testing.B) {
 		}
 		return price(20000)
 	}, p.Columns, func(int) bool { return false })
-	for _, level := range []string{"less", "O3"} {
-		b.Run(level, func(b *testing.B) { benchRun(b, p, values, tp, benchLevels[level]) })
-	}
+	benchRun(b, p, values, tp)
 }
 
-func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPage, flags jit.Flags) {
-	c, err := testSessions()[0].compile(p, flags, new(jit.Instrumentation))
+func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPage) {
+	c, err := testSessions()[0].compile(p, flagsLess, new(jit.Instrumentation))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -202,21 +195,19 @@ func TestDump(t *testing.T) {
 	for kinds := range benchKinds {
 		for _, n := range []int{1, 4, 16, 64} {
 			p, _ := scanProgram(t, n, benchKinds[kinds]...)
-			for level, flags := range benchLevels {
-				s.dump = func(_ string, optimized bool, mod *ir.Module) {
-					name := fmt.Sprintf("%s/%s-%d", dir, kinds, n)
-					if optimized {
-						name += "-" + level
-					}
-					if err := os.WriteFile(name+".ll", []byte(mod.String()), 0o644); err != nil {
-						t.Error(err)
-					}
+			s.dump = func(_ string, optimized bool, mod *ir.Module) {
+				name := fmt.Sprintf("%s/%s-%d", dir, kinds, n)
+				if optimized {
+					name += "-optimized"
 				}
-				if c, err := s.compile(p, flags, new(jit.Instrumentation)); err != nil {
+				if err := os.WriteFile(name+".ll", []byte(mod.String()), 0o644); err != nil {
 					t.Error(err)
-				} else {
-					c.Free()
 				}
+			}
+			if c, err := s.compile(p, flagsLess, new(jit.Instrumentation)); err != nil {
+				t.Error(err)
+			} else {
+				c.Free()
 			}
 		}
 	}

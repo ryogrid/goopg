@@ -196,6 +196,10 @@ type KernelProgram struct {
 	Steps   []Step
 	Results []Reg // the output columns of a row that passes, each set by EEOP_SCAN_VAR
 
+	// NoBitmap makes less code, which leaves tuples with a null bitmap to redo. It is not
+	// part of the key: of programs that differ only in this, the first to be compiled counts.
+	NoBitmap bool
+
 	key string
 }
 
@@ -219,6 +223,11 @@ func (p *KernelProgram) Functions() (expressions, deforms int) {
 		deforms = 1
 	}
 	return 1, deforms
+}
+
+// RedoBitmaps reports whether NoBitmap has an effect.
+func (p *KernelProgram) RedoBitmaps() bool {
+	return p.NoBitmap && p.Kind == KernelScan && len(p.Columns) > 0
 }
 
 func (p *KernelProgram) makeKey() string {

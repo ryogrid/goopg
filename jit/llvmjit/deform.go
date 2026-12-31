@@ -266,9 +266,9 @@ func (d *deform) varlena(c *jit.Column, null value, read bool) {
 // less than size. next is the offset behind it, or negative if the varlena is damaged.
 // data and length are those of the bytes behind the length word, and length is negative if
 // they are compressed or out of line.
-func (k *kernel) varsizeAny() ir.Function {
-	t := k.ctx.Struct([]llvm.AnyType{k.i64, k.i64, k.i64}, false)
-	return k.helper("varsize_any", t, []llvm.AnyType{k.ptr, k.i64, k.i64, k.i64}, func(e *emitter) {
+func (e *emitter) varsizeAny() ir.Function {
+	t := e.ctx.Struct([]llvm.AnyType{e.i64, e.i64, e.i64}, false)
+	return e.helper("varsize_any", t, []llvm.AnyType{e.ptr, e.i64, e.i64, e.i64}, func(e *emitter) {
 		const pointerSize, onDisk = 18, 18 // VARSIZE_EXTERNAL, VARTAG_ONDISK
 		i8 := func(v uint64) value { return e.ctx.ConstInt(e.i8, v).Value }
 		base, off0, size, align := e.fn.ParamAs[llvm.PtrT](0), e.fn.ParamAs[llvm.IntT](1), e.fn.ParamAs[llvm.IntT](2), e.fn.ParamAs[llvm.IntT](3)

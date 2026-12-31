@@ -36,8 +36,8 @@ type kernel struct {
 	flags  jit.Flags
 	instr  *jit.Instrumentation
 
-	page, st pointer // for a join, page is the strings of the block
-	inner    pointer // the array of BlockColumn of a join
+	page, st pointer       // for a join, page is the strings of the block
+	inner    pointer       // the array of BlockColumn of a join
 	once     ir.Block      // runs once per call; the program may add to it
 	trimmed  map[int]value // the lengths of constants without trailing blanks, computed there
 
@@ -52,10 +52,14 @@ type kernel struct {
 //
 // It is one function. PostgreSQL makes one that evaluates the expression and one that
 // deforms the tuple, and has LLVM inline the second.
-func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.Flags, instr *jit.Instrumentation) {
+func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optLevel, flags jit.Flags, instr *jit.Instrumentation) {
 	sh := newShared(mod.Context())
+	if level == optLess {
+		sh.library = libraryDeclared
+	}
 	e := sh.function(mod, name, sh.i32, sh.ptr, sh.ptr, sh.ptr)
 	defer e.Close()
+	e.MoveToEnd(e.block("entry"))
 	for i := range uint(3) {
 		e.fn.Param(i).AddAttr(e.ctx.EnumAttrName("noalias", 0))
 	}
@@ -84,11 +88,16 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.
 		k.natts, k.bitmap, k.data, k.end = field(rowNatts), field(rowBitmap), field(rowData), field(rowEnd)
 	}
 	selected := e.add(k.nsel, e.c(1))
+	if p.RedoBitmaps() {
+		e.unless(e.cmp(llvm.IntNE, k.bitmap, e.c(0)), k.redo)
+	}
 	switch {
 	case len(p.Columns) == 0 || p.Kind == jit.KernelJoin:
 		k.compileExpr(noBitmap)
 	case flags&jit.PGJIT_DEFORM == 0:
 		k.compileExpr(anyBitmap)
+	case p.RedoBitmaps():
+		k.compileExpr(noBitmap)
 	default:
 		// The program is there twice. A test for each column whether there is a bitmap
 		// would make tuples without one slower.

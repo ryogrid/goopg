@@ -26,6 +26,7 @@ type shared struct {
 	i1, i8, i16, i32, i64 llvm.IntType
 	ptr                   llvm.PtrType
 	no, yes               value
+	library               libraryUse
 	functions             map[string]ir.Function
 	tables                map[string]pointer
 	unlikely, invariant   llvm.Metadata
@@ -44,28 +45,34 @@ func newShared(ctx *llvm.Context) *shared {
 }
 
 // function adds a function to the module, with the attributes that all have: it does not
-// unwind, and calls no library function. The caller closes the emitter.
+// unwind, and calls no function of libc. It has no block yet. The caller closes the emitter.
 func (s *shared) function(mod *ir.Module, name string, ret llvm.AnyType, params ...llvm.AnyType) *emitter {
 	ctx := mod.Context()
 	fn := mod.NewFunction(name, ctx.Fn(ret, params, false))
 	fn.AddAttr(llvm.AttrFunction, ctx.EnumAttrName("nounwind", 0))
 	fn.AddAttr(llvm.AttrFunction, ctx.StringAttr("no-builtins", ""))
-	e := &emitter{Builder: ir.NewBuilder(ctx), ctx: ctx, mod: mod, fn: fn, shared: s}
-	e.MoveToEnd(e.block("entry"))
-	return e
+	return &emitter{Builder: ir.NewBuilder(ctx), ctx: ctx, mod: mod, fn: fn, shared: s}
 }
 
-// helper returns an internal function of the module that only reads the memory its
-// arguments point to, and has body emit it when it is first used. It is the counterpart of
-// a function in llvmjit_types.c.
+// helper returns a function of the library, which only reads the memory its arguments point
+// to. If the module has functions of its own, body emits it when it is first used.
 func (e *emitter) helper(name string, ret llvm.AnyType, params []llvm.AnyType, body func(e *emitter)) ir.Function {
 	fn, ok := e.functions[name]
 	if !ok {
-		h := e.function(e.mod, name, ret, params...)
-		h.fn.SetLinkage(llvm.LinkageInternal)
+		symbol := name
+		if e.library != libraryInternal {
+			symbol = libraryPrefix + name
+		}
+		h := e.function(e.mod, symbol, ret, params...)
+		if e.library == libraryInternal {
+			h.fn.SetLinkage(llvm.LinkageInternal)
+		}
 		h.fn.AddAttr(llvm.AttrFunction, e.ctx.EnumAttrName("willreturn", 0))
 		h.fn.AddAttr(llvm.AttrFunction, e.ctx.EnumAttrName("memory", 1)) // argmem: read
-		body(h)
+		if e.library != libraryDeclared {
+			h.MoveToEnd(h.block("entry"))
+			body(h)
+		}
 		h.Close()
 		fn = h.fn
 		e.functions[name] = fn

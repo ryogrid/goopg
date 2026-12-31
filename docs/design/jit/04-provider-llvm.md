@@ -6,21 +6,25 @@ Port of `llvm_session_initialize` (llvmjit.c:824). PG has one per backend, goopg
 
 - native target, host CPU name and features; the triple and data layout of the target machine;
 - one shared `jit.LLJIT`;
+- the library: the functions that kernels call for a numeric, a varlena, a string or a list (`library.go`, the counterpart of `llvmjit_types.c`). They are compiled once, into the
+  LLJIT, and a kernel refers to them. Before, each kernel had its own, and `decode_numeric` alone took as long to compile as 15 integer columns;
 - two pools of `target.TargetMachine`: code generation level None is never used (its code is slower than Go), Less for plain JIT, Aggressive for
-  OPT3. A `TargetMachine` is not thread-safe, so a compilation takes one from the pool;
+  the joins with OPT3. A `TargetMachine` is not thread-safe, so a compilation takes one from the pool;
 - a semaphore of `max(1, GOMAXPROCS/2)`, which bounds memory and CPU of concurrent compilations.
 
 LLVM creates calls to `memcpy`, `memset`, `memcmp` and `__udivti3` by itself, also with `no-builtins`, and `LLJIT` resolves them, and every other symbol, from the process by default. These four are harmless.
-Before `AddObjectFile` the undefined symbols of the object are read (`debug/elf`), and anything but these and `_GLOBAL_OFFSET_TABLE_` makes the compilation fail.
+Before `AddObjectFile` the undefined symbols of the object are read (`debug/elf`), and anything but these, `_GLOBAL_OFFSET_TABLE_` and the library makes the compilation fail.
+
+The session takes about 20 ms, once in the life of the server.
 
 ## 2. One compilation
 
 1. A new `llvm.Context`, an `ir.Module`, triple and layout applied.
-2. Generate: deform function, expression function, driver. Names as in PG: `evalexpr_<generation>_<n>`, `deform_<generation>_<n>`, plus `kernel_<generation>_<n>`.
-   The first two are `internal alwaysinline`.
+2. Generate one function, `kernel_<generation>_0`, with the loop, the deforming and the program. PG has a function for the expression and one for deforming, and inlines the second.
 3. `Module.Verify`, always, also in release builds. An error is a failed compilation.
-4. Passes. PG without OPT3 runs `default<O0>,mem2reg`, and with it `default<O3>` (reference-postgres-jit.md §3.5). Here `always-inline,sroa,early-cse,gvn,licm,instcombine,simplifycfg`
-   without OPT3, and `default<O3>` with it. Measured on 16 columns: 1.5 ns per row against 2.7 with `mem2reg` alone, O3 1.3. `mem2reg` does not promote arrays, so each value has its own scalar alloca.
+4. Passes. PG without OPT3 runs `default<O0>,mem2reg`, and with it `default<O3>` (reference-postgres-jit.md §3.5). Here `early-cse`, because the code is generated in SSA form, and
+   for a join with OPT3 `default<O3>`, with its own copies of the library to inline. A scan never gets O3: its loop became at most 5 % faster, and the compilation took three times as long
+   (37 ms instead of 12 for 4 columns). The loop of a join becomes 1.2 to 2.1 times as fast.
 5. `TargetMachine.Emit` into an object, close the module and the context.
 6. `ResourceTracker.AddObjectFile`, `Lookup`. The address goes into `jit.Kernel`, the tracker into its owner.
 
@@ -52,6 +56,7 @@ Differences:
 6. numeric: the base-10000 digits are turned into mantissa and scale as `NumericInt64FromStoredPayload` does, at most 5 digits in line by a loop; more, or an overflow, or a special value gives `redo`.
 
 7. **Two bodies**, for tuples with and without a null bitmap, chosen once per row. A test per column made 16 nullable columns without NULLs 4.7 times slower than O3 code.
+   With `KernelProgram.NoBitmap` there is only the one without, and a tuple with a bitmap gives `redo`. That halves the compile time. The scan sets it if the tuples that it has seen so far have none.
 
 By-value columns are sign-extended. (PG had a bug from zero-extension.)
 
@@ -86,7 +91,7 @@ for i in first..count:
 
 ## 6. Code cache
 
-Compiling takes 4-12 ms for 16 columns, and many TPC-DS queries run for less than 100 ms. PG has no cache, because its code has absolute addresses of the execution in it. goopg's
+Compiling takes 2 ms for 1 column, 3.4 (without `NoBitmap` 9) for 16 of fixed length, and 10 (25) for 16 with numerics and strings; 90 % of it is code generation. Many TPC-DS queries run for less than 100 ms. PG has no cache, because its code has absolute addresses of the execution in it. goopg's
 code has none, and the constants are in the state block. So a process-wide cache is possible: the key is the canonical form of the program (steps, operand classes, column layout, kernel kind, optimisation level).
 
 - The column layout is part of the key, so DDL cannot make an entry wrong.
