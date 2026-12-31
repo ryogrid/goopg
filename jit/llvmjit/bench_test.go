@@ -62,9 +62,6 @@ func BenchmarkCompile(b *testing.B) {
 	for _, kinds := range []string{"fixed", "mixed"} {
 		for _, n := range []int{1, 4, 16, 64, 200} {
 			p, _ := scanProgram(b, n, benchKinds[kinds]...)
-			if !supports(p) {
-				continue
-			}
 			for _, level := range []string{"less", "O3"} {
 				b.Run(fmt.Sprintf("%s/columns=%d/%s", kinds, n, level), func(b *testing.B) {
 					var instr jit.Instrumentation
@@ -90,9 +87,6 @@ func BenchmarkRun(b *testing.B) {
 	for _, kinds := range []string{"fixed", "mixed"} {
 		for _, n := range []int{4, 16} {
 			p, values := scanProgram(b, n, benchKinds[kinds]...)
-			if !supports(p) {
-				continue
-			}
 			for _, nulls := range []int{0, 1} {
 				tp := newTestPage(b)
 				tp.fillRealistic(rand.New(rand.NewSource(1)), p.Columns, nulls)
@@ -139,9 +133,6 @@ func TestDump(t *testing.T) {
 	for kinds := range benchKinds {
 		for _, n := range []int{1, 4, 16, 64} {
 			p, _ := scanProgram(t, n, benchKinds[kinds]...)
-			if !supports(p) {
-				continue
-			}
 			for level, flags := range benchLevels {
 				s.dump = func(_ string, optimized bool, mod *ir.Module) {
 					name := fmt.Sprintf("%s/%s-%d", dir, kinds, n)

@@ -9,21 +9,11 @@ import (
 	"github.com/kkkunny/go-llvm/ir"
 )
 
-// supports reports whether compileExpr can translate all of p.
+// supports reports whether compileExpr can translate all of p, which is so for every valid
+// program for a scan with the operations that there are today.
 func supports(p *jit.KernelProgram) bool {
-	if p.Kind != jit.KernelScan {
-		return false
-	}
-	for i := range p.Steps {
-		switch s := &p.Steps[i]; s.Op {
-		case jit.EEOP_DONE_RETURN, jit.EEOP_SCAN_FETCHSOME, jit.EEOP_CONST, jit.EEOP_PARAM_EXEC, jit.EEOP_PARAM_EXTERN,
-			jit.EEOP_NULLTEST_ISNULL, jit.EEOP_NULLTEST_ISNOTNULL, jit.EEOP_QUAL, jit.EEOP_SCAN_VAR,
-			jit.EEOP_FUNCEXPR_STRICT_1, jit.EEOP_FUNCEXPR_STRICT_2, jit.EEOP_SCALARARRAYOP:
-		default:
-			return false
-		}
-	}
-	return true
+	return p.Kind == jit.KernelScan &&
+		!slices.ContainsFunc(p.Steps, func(s jit.Step) bool { return s.Op > jit.EEOP_SCALARARRAYOP })
 }
 
 // regValue is the content of a register: resvalue and resnull of a step. PostgreSQL has
@@ -172,6 +162,35 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 	case jit.EEOP_FUNCEXPR_STRICT_2:
 		set(x.callFn2(s, x.p.Regs[s.Args[0]], arg(0), arg(1)))
 
+	case jit.EEOP_ASSIGN_TMP:
+		set(*arg(0))
+
+	case jit.EEOP_BOOL_AND_STEP_FIRST, jit.EEOP_BOOL_AND_STEP, jit.EEOP_BOOL_AND_STEP_LAST,
+		jit.EEOP_BOOL_OR_STEP_FIRST, jit.EEOP_BOOL_OR_STEP, jit.EEOP_BOOL_OR_STEP_LAST:
+		x.boolStep(s)
+
+	case jit.EEOP_BOOL_NOT_STEP:
+		set(regValue{null: arg(0).null, val: x.not(arg(0).val)})
+
+	case jit.EEOP_JUMP:
+		x.Br(x.stepBlock(s.Jump, x.regs))
+		return false
+	case jit.EEOP_JUMP_IF_NULL:
+		x.jumpIf(arg(0).null, s.Jump, x.regs)
+	case jit.EEOP_JUMP_IF_NOT_NULL:
+		x.jumpIf(x.not(arg(0).null), s.Jump, x.regs)
+	case jit.EEOP_JUMP_IF_NOT_TRUE:
+		x.jumpIf(x.not(x.is(arg(0), true)), s.Jump, x.regs)
+
+	case jit.EEOP_BOOLTEST_IS_TRUE:
+		set(regValue{null: x.no, val: x.is(arg(0), true)})
+	case jit.EEOP_BOOLTEST_IS_NOT_TRUE:
+		set(regValue{null: x.no, val: x.not(x.is(arg(0), true))})
+	case jit.EEOP_BOOLTEST_IS_FALSE:
+		set(regValue{null: x.no, val: x.is(arg(0), false)})
+	case jit.EEOP_BOOLTEST_IS_NOT_FALSE:
+		set(regValue{null: x.no, val: x.not(x.is(arg(0), false))})
+
 	case jit.EEOP_SCALARARRAYOP:
 		a, null := arg(0), x.no
 		if x.p.Consts[s.Num].Class == jit.ClassDec {
@@ -180,9 +199,8 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 		set(x.strict(null, jit.ClassBool, func() regValue { return x.scalarArrayOp(s, a) }))
 
 	case jit.EEOP_QUAL:
-		a := arg(0)
 		next := x.block("")
-		x.CondBr(x.and(x.not(a.null), a.val), next, x.reject)
+		x.CondBr(x.is(arg(0), true), next, x.reject)
 		x.MoveToEnd(next)
 
 	case jit.EEOP_NULLTEST_ISNULL:
@@ -194,6 +212,43 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 		panic(fmt.Sprintf("step %d has the operation %d", i, s.Op))
 	}
 	return true
+}
+
+// is reports whether a bool is not NULL and has the value v.
+func (x *exprState) is(a *regValue, v bool) value {
+	val := a.val
+	if !v {
+		val = x.not(val)
+	}
+	return x.and(x.not(a.null), val)
+}
+
+// jumpIf goes to step i if cond is true, with the registers regs.
+func (x *exprState) jumpIf(cond value, i int, regs []regValue) {
+	next := x.block("")
+	x.CondBr(cond, x.stepBlock(i, regs), next)
+	x.MoveToEnd(next)
+}
+
+// boolStep emits a step of AND or OR. AND is false if an argument is, or else NULL if one
+// is, and stops at the first that is false; OR likewise with true.
+func (x *exprState) boolStep(s *jit.Step) {
+	or := s.Op >= jit.EEOP_BOOL_OR_STEP_FIRST
+	arg := x.regs[s.Args[0]]
+	decides := x.is(&arg, or)
+	if s.Op == jit.EEOP_BOOL_AND_STEP_FIRST || s.Op == jit.EEOP_BOOL_OR_STEP_FIRST {
+		x.regs[s.Args[1]] = regValue{null: x.no, val: x.no}
+	}
+	anynull := &x.regs[s.Args[1]]
+	if s.Op == jit.EEOP_BOOL_AND_STEP_LAST || s.Op == jit.EEOP_BOOL_OR_STEP_LAST {
+		// Unless it is NULL, the result is the last argument.
+		x.regs[s.Out] = regValue{null: x.or(arg.null, x.and(anynull.val, x.not(decides))), val: arg.val}
+		return
+	}
+	out := slices.Clone(x.regs)
+	out[s.Out] = regValue{null: x.no, val: x.ctx.ConstBool(or)}
+	x.jumpIf(decides, s.Jump, out)
+	anynull.val = x.or(anynull.val, arg.null)
 }
 
 // storeResults writes the output columns of a row that passes.
@@ -275,8 +330,6 @@ func (x *exprState) strict(null value, class jit.Class, fn func() regValue) regV
 // zero is the value of a NULL.
 func (x *exprState) zero(class jit.Class) regValue {
 	switch class {
-	case jit.ClassNone:
-		return regValue{null: x.yes}
 	case jit.ClassBool:
 		return regValue{null: x.yes, val: x.no}
 	case jit.ClassDec:

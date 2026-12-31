@@ -281,7 +281,7 @@ func TestNoLeak(t *testing.T) {
 	var programs []*jit.KernelProgram
 	for len(programs) < 20 {
 		kp, _ := randomProgram(r, shape{columns: 5, conjuncts: 2, depth: 2, results: 3})
-		if p, err := jit.NewKernelProgram(kp); err == nil && supports(p) {
+		if p, err := jit.NewKernelProgram(kp); err == nil {
 			programs = append(programs, p)
 		}
 	}

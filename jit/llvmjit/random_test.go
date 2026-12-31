@@ -129,11 +129,8 @@ func (g *generator) constant(v jit.Value) int {
 	return len(g.values) - 1
 }
 
-// mostlyTrue is q OR (constant that is mostly true), or q itself if that is not supported.
+// mostlyTrue is q OR (constant that is mostly true).
 func (g *generator) mostlyTrue(q jit.Reg) jit.Reg {
-	if !full {
-		return q
-	}
 	c := g.emit(jit.ClassBool, jit.Step{Op: jit.EEOP_CONST, Num: g.constant(jit.Value{Class: jit.ClassBool, Int: int64(min(1, g.Intn(4)))})})
 	return g.logic(jit.EEOP_BOOL_OR_STEP_FIRST, func(i int) jit.Reg { return []jit.Reg{q, c}[i] }, 2)
 }
@@ -250,7 +247,7 @@ func (g *generator) expr(class jit.Class, depth int) jit.Reg {
 	if len(g.p.Steps) > jit.MaxSteps/2 {
 		depth = 0
 	}
-	if full && depth > 0 && g.Intn(5) == 0 {
+	if depth > 0 && g.Intn(5) == 0 {
 		if g.Intn(2) == 0 {
 			return g.caseExpr(class, depth-1)
 		}
@@ -277,11 +274,7 @@ func (g *generator) expr(class jit.Class, depth int) jit.Reg {
 func (g *generator) boolean(depth int) jit.Reg {
 	is := func(s jit.Step) jit.Reg { return g.emit(jit.ClassBool, s) }
 	some := func() jit.Class { return pick(g.Rand, valueClasses[1:]) }
-	n := g.Intn(16)
-	if !full {
-		n = pick(g.Rand, []int{0, 1, 2, 3, 4, 7, 8, 13, 14, 15}) // no jumps
-	}
-	switch {
+	switch n := g.Intn(16); {
 	case n < 7:
 		class := some()
 		s := jit.Step{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnEq + jit.Fn(g.Intn(6)), Args: [2]jit.Reg{g.expr(class, depth-1), g.expr(class, depth-1)}}

@@ -14,9 +14,6 @@ import (
 
 // The generated code against the interpreter, which defines what a program means.
 
-// full: the random programs have all operations.
-const full = false
-
 const flagsLess = jit.PGJIT_PERFORM | jit.PGJIT_EXPR | jit.PGJIT_DEFORM
 
 // guarded returns n bytes that end at a page that cannot be accessed, and if n is a
@@ -120,9 +117,6 @@ type comparison struct {
 
 func compare(t testing.TB, p *jit.KernelProgram, values []jit.Value, v variant) *comparison {
 	t.Helper()
-	if !supports(p) {
-		t.Fatalf("not supported:\n%s", p)
-	}
 	interpreted, err := jit.Interpreter{}.Compile(p, v.flags, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +191,7 @@ func (c *comparison) difference(tp *testPage, want, got []uint16) string {
 // TestRandomPrograms is the main test: random programs, on tuples as they are stored, and
 // after damage to them.
 func TestRandomPrograms(t *testing.T) {
-	n := 400
+	n := 800
 	if testing.Short() {
 		n = 60
 	}
@@ -234,15 +228,10 @@ func randomRun(t *testing.T, seed int64) (sound, damaged verdicts) {
 	if r.Intn(20) == 0 {
 		sh = shape{columns: jit.MaxColumns, conjuncts: 5, depth: 4, results: jit.MaxResults}
 	}
-	var p *jit.KernelProgram
-	var values []jit.Value
-	for p == nil || !supports(p) {
-		kp, vals := randomProgram(r, sh)
-		var err error
-		if p, err = jit.NewKernelProgram(kp); err != nil {
-			t.Fatalf("seed %d: %v", seed, err)
-		}
-		values = vals
+	kp, values := randomProgram(r, sh)
+	p, err := jit.NewKernelProgram(kp)
+	if err != nil {
+		t.Fatalf("seed %d: %v", seed, err)
 	}
 	t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 		tp := newTestPage(t)
@@ -269,4 +258,48 @@ func randomRun(t *testing.T, seed int64) (sound, damaged verdicts) {
 		}
 	})
 	return sound, damaged
+}
+
+// FuzzKernel compares the program and page that a seed makes, after changes to the bytes of
+// the tuples and to the rows. The gate runs it on these inputs only; for more:
+//
+//	go test -run '^$' -fuzz FuzzKernel -fuzztime 5m -parallel 4 ./llvmjit
+func FuzzKernel(f *testing.F) {
+	for seed := range int64(20) {
+		f.Add(seed, []byte{})
+		f.Add(seed, []byte{0, 0, 0, 1, 1, 9, 0xFF, 2, 0x80, 3, 3, 0xFF})
+	}
+	f.Fuzz(func(t *testing.T, seed int64, changes []byte) {
+		r := rand.New(rand.NewSource(seed))
+		kp, values := randomProgram(r, shape{columns: 8, conjuncts: 2, depth: 3, results: 4})
+		p, err := jit.NewKernelProgram(kp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := newTestPage(t)
+		tp.fill(r, p.Columns, 1+r.Intn(20))
+		if len(tp.rows) == 0 {
+			return
+		}
+		tp.atEnd()
+		// Each change is the number of a row, a position and a byte.
+		for ; len(changes) >= 3; changes = changes[3:] {
+			row := &tp.rows[int(changes[0])%len(tp.rows)]
+			at, b := int(changes[1]), changes[2]
+			switch {
+			case at < 240:
+				if at += int(row.Data); at < jit.PageSize {
+					tp.page[at] = b
+				}
+			case at < 248:
+				fields := unsafe.Slice((*byte)(unsafe.Pointer(&row.Natts)), 8)
+				fields[at-240] = b
+			default:
+				if at += int(row.Bitmap) - 248; at < jit.PageSize {
+					tp.page[at] = b
+				}
+			}
+		}
+		compare(t, p, values, variants[int(uint64(seed)%uint64(len(variants)))]).run(tp, 0, len(tp.rows))
+	})
 }
