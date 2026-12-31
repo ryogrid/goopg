@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/goopg/goopg/internal/jit"
 )
@@ -62,6 +63,9 @@ func (p *Provider) Compile(prog jit.Program, _ jit.Flags, instr *jit.Instrumenta
 type code struct{ p *Provider }
 
 func (c code) Free() { c.p.Freed.Add(1) }
+
+func (code) Call([]byte, unsafe.Pointer, []byte) int32 { panic("jittest: no code") }
+func (code) Alloc(int) jit.Memory                      { panic("jittest: no code") }
 
 // Program is a program without content.
 type Program struct {

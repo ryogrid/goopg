@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // Flags says what JIT operations to perform.
@@ -82,8 +83,20 @@ type Program interface {
 
 // Code is what a provider has generated for a program.
 type Code interface {
+	// Call judges the tuples of a page, see StateHeader. rows is an array of Row, and
+	// block a state block from Alloc.
+	Call(page []byte, rows unsafe.Pointer, block []byte) int32
+	// Alloc returns zeroed memory for a state block, aligned to 8 bytes, that the code
+	// can use.
+	Alloc(size int) Memory
 	// Free gives the code back. No call is running or will follow.
 	Free()
+}
+
+// Memory is a Block that holds a state block.
+type Memory interface {
+	Block
+	Bytes() []byte // of at least the size asked for
 }
 
 // The provider is that of the whole server, unlike PostgreSQL's, which each backend
@@ -99,11 +112,15 @@ type providerState struct {
 	failed atomic.Bool
 }
 
-// Register makes p the provider of the server. It is called from an init function.
+// Register makes p the provider of the server, unless the environment asks for the
+// Interpreter. It is called from an init function.
 func Register(p Provider) {
 	regMu.Lock()
 	defer regMu.Unlock()
-	if registered.Load() != nil {
+	if s := registered.Load(); s != nil {
+		if _, ok := s.Provider.(Interpreter); ok {
+			return
+		}
 		panic("jit: a provider is registered already")
 	}
 	registered.Store(&providerState{Provider: p})
