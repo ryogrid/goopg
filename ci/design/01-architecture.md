@@ -26,6 +26,7 @@ ci/
       stage-preflight.sh      # S0
       stage-units.sh          # S1 Lane L step 1
       stage-race.sh           # S1 Lane L step 2
+      stage-jit.sh            # S1 Lane L step 3
       stage-testport.sh       # S1 Lane H step 1
       stage-pgbench.sh        # S1 Lane H step 2
       stage-tpch.sh           # S2 (doc 05)
@@ -101,7 +102,7 @@ under the aggregate cap of `goopg-workloads.slice`. That run did not overlap
 units/race; the per-stream `testport/mem-*.log` shows the real nightly's peaks.
 Set `TESTPORT_STREAMS="recovery,subscription,scripts,rest"` to go back.
 
-**Lane L (server-less), sequential within lane** — both stages run inside a
+**Lane L (server-less), sequential within lane** — all stages run inside a
 `scripts/goopg-test-run.sh` cgroup scope of their own (doc 03 §A), so every
 batch stage is memory-capped, not only the server-based ones:
 1. `stage-units.sh` → the CI-parity unit/component set, run directly
@@ -110,6 +111,7 @@ batch stage is memory-capped, not only the server-based ones:
    co-load — see doc 02 §A).
 2. `stage-race.sh` → `make race-gate RACE_TIMEOUT=${NIGHTLY_RACE_TIMEOUT:-45m}`
    (same EXCLUDE list with `-race`).
+3. `stage-jit.sh` → `scripts/jit-gate.sh`, the nested module `jit/`.
 
 **Lane H (server-based), sequential within lane:**
 1. `stage-testport.sh` → the oracle-port suite: the **whole
@@ -152,6 +154,7 @@ dirs, sets the batch exit code. Schema in doc 04.
 | Unit suite | (CI EXCLUDE list mirrored) | `stage-units.sh` — direct `go test`, nightly timeout |
 | pgbench nightly run | (server plumbing pattern mirrored from `ralph-precommit-test.sh`) | `stage-pgbench.sh` — own params s=50/c=100/j=20/T=180 |
 | Race detector | `make race-gate` | — |
+| LLVM JIT module | `scripts/jit-gate.sh` | — |
 | cgroup capping | `scripts/goopg-test-run.sh` | per-stage unit naming |
 | TPC-H spotcheck | `scripts/tpch-spotcheck.sh` | — |
 | TPC-H query driver | `cmd/tpch-runner` (built to `tmp/tpch-runner`; flags `-queries`, `-per-query-timeout`, `-explain`, `-signal-file`) | budget loop around it |

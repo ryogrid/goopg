@@ -68,19 +68,28 @@ class SplitGoTestPkgBlocksTest(unittest.TestCase):
 
 
 class AnalyzeUnitsClassificationTest(unittest.TestCase):
-    def _run_analyze(self, log_text):
+    def _run_analyze(self, log_text, stage="units", status="fail 2160"):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = os.path.join(tmp, "20260101-000000")
-            os.makedirs(os.path.join(run_dir, "units"))
+            os.makedirs(os.path.join(run_dir, stage))
             os.makedirs(os.path.join(run_dir, "stages"))
-            with open(os.path.join(run_dir, "units", "go-test.log"), "w") as f:
+            with open(os.path.join(run_dir, stage, "go-test.log"), "w") as f:
                 f.write(log_text)
-            with open(os.path.join(run_dir, "stages", "units.status"), "w") as f:
-                f.write("fail 2160\n")
+            with open(os.path.join(run_dir, "stages", f"{stage}.status"), "w") as f:
+                f.write(status + "\n")
             # repo_root doesn't need to be real: every read_csv/read_file call
             # in analyze() tolerates a missing path (returns [] / "").
             it, _stages, _timings, _tpcds_timings, _spot, _extra = summarize.analyze(run_dir, tmp, "20260101-000000")
             return it
+
+    def test_jit_stage_failure_is_reported(self):
+        log = "--- FAIL: TestCompileAndCall (0.01s)\nFAIL\tgithub.com/goopg/goopg/jit/llvmjit\t0.030s\n"
+        it = self._run_analyze(log, "jit", "fail 30")
+        self.assertEqual({r["subject"] for r in it.regressions}, {"jit/jit/llvmjit"})
+
+    def test_jit_stage_without_llvm_is_not_green(self):
+        it = self._run_analyze("SKIP-BLOCKED: LLVM 23 not found\n", "jit", "fail(no-llvm) 1")
+        self.assertEqual({r["subject"] for r in it.regressions}, {"jit/suite"})
 
     def test_resource_kills_and_regression_classified_independently(self):
         it = self._run_analyze(SYNTHETIC_UNITS_LOG)

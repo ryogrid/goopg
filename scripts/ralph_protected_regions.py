@@ -83,6 +83,7 @@ HARNESS_SUFFIXES = (
     "scripts/ralph-precommit-test.sh",
     "scripts/lib/smoke-reuse.sh",
     "scripts/smoke-reuse-test.sh",
+    "scripts/jit-gate.sh",
     ".git/config",
 )
 

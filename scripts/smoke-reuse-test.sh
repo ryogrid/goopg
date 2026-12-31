@@ -18,9 +18,9 @@ want() { # <0|1> <name> <cmd...>
 }
 
 cd "$T" && git init -q . && git config user.email t@example.invalid && git config user.name t
-mkdir -p internal/executor internal/testport/framework cmd/goopg docs scripts internal/x/testdata
+mkdir -p internal/executor internal/testport/framework cmd/goopg jit/llvmjit docs scripts internal/x/testdata
 for f in internal/executor/a.go internal/executor/a_test.go internal/testport/framework/h.go \
-         internal/testport/p_test.go cmd/goopg/main.go docs/a.md scripts/s.sh internal/x/testdata/d.txt; do
+         internal/testport/p_test.go cmd/goopg/main.go jit/llvmjit/a.go jit/llvmjit/a_test.go docs/a.md scripts/s.sh internal/x/testdata/d.txt; do
   echo 1 > "$f"
 done
 git add -A && git commit -qm init
@@ -33,6 +33,8 @@ stage internal/x/testdata/d.txt;         want 0 "testdata is eligible"          
 stage scripts/s.sh docs/a.md;            want 0 "scripts+docs is eligible"        smoke_reuse_eligible "$T"
 stage internal/executor/a.go;            want 1 "engine .go is NOT eligible"      smoke_reuse_eligible "$T"
 stage cmd/goopg/main.go;                 want 1 "cmd .go is NOT eligible"         smoke_reuse_eligible "$T"
+stage jit/llvmjit/a.go;                  want 1 "jit .go is NOT eligible"         smoke_reuse_eligible "$T"
+stage jit/llvmjit/a_test.go;             want 0 "jit _test.go is eligible"        smoke_reuse_eligible "$T"
 stage docs/a.md internal/executor/a.go;  want 1 "mixed doc+engine is NOT eligible" smoke_reuse_eligible "$T"
 git reset -q; git rm -q --cached internal/executor/a.go
 want 1 "engine deletion is NOT eligible" smoke_reuse_eligible "$T"

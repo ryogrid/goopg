@@ -38,6 +38,12 @@
 #      units SKIP-BLOCKED can never be waived. A commit that stages only
 #      internal/testport/ files, docs or scripts needs no units stamp.
 #
+# (i-c) JIT stamp. Any commit that stages a file under jit/ (the nested module
+#      with the LLVM provider) or internal/jit/ must carry
+#        tmp/gate-stamps/jit-gate.json  result PASS
+#      written by scripts/jit-gate.sh, whose code_tree also covers jit/. A jit/
+#      file is not part of the root module, so it asks for no other stamp.
+#
 #      A SKIP-BLOCKED stamp is NOT a pass. It is accepted only against an
 #      owner-maintained row in .ralph/gate-exceptions.md naming the commit's
 #      task id and that gate, with an unexpired `expires` date, a `ledger:`
@@ -48,14 +54,14 @@
 #      the previous data.HOLD-conditional widening let a single-task grant
 #      (P0-E5) cover 18 commits.
 #
-# (ii) Area label (H11). A commit that stages no non-test file under internal/
-#      or cmd/ uses area docs|analysis|ralph|scripts|ci|bench|test; a commit
+# (ii) Area label (H11). A commit that stages no non-test file under internal/,
+#      cmd/ or jit/ uses area docs|analysis|ralph|scripts|ci|bench|test; a commit
 #      that DOES stage one may not use area docs|analysis|ralph.
 #
 # (iii) Recon tasks (audit hole B). Recon detection is no longer a subject
 #      string match: every task id named in the subject or body is looked up in
 #      .ralph/fix_plan.md and its `Kind:` line read. A commit referencing a
-#      `Kind: recon` task may not stage non-test internal/ or cmd/ files —
+#      `Kind: recon` task may not stage non-test internal/, cmd/ or jit/ files —
 #      "env-gated trace blocks only" is still a production change, i.e. an
 #      impl task. Tasks with no Kind line fall back to the old title/subject
 #      `recon` marker.
@@ -86,13 +92,17 @@ mapfile -t files < <(git diff --cached --name-only --diff-filter=ACMRD)
 
 is_test_path() { case "$1" in *_test.go|*/testdata/*) return 0 ;; esac; return 1; }
 
-prod_internal=0     # non-test file under internal/ or cmd/
+prod_internal=0     # non-test file under internal/, cmd/ or jit/
 units_needed=0      # any file under internal/ or cmd/ outside internal/testport/
 gated_go=0          # non-test .go under internal/ or cmd/ (not internal/testport/)
+jit_needed=0        # any file under jit/ or internal/jit/
 arm_needed=0        # costing / stats / executor / optimizer / planner
 for f in "${files[@]}"; do
   case "$f" in
-    internal/*|cmd/*) is_test_path "$f" || prod_internal=1 ;;
+    internal/*|cmd/*|jit/*) is_test_path "$f" || prod_internal=1 ;;
+  esac
+  case "$f" in
+    jit/*|internal/jit/*) jit_needed=1 ;;
   esac
   case "$f" in
     internal/testport/*) ;;
@@ -200,7 +210,7 @@ def cmd_kinds(argv):
 
 
 ROW_GATES = ("tpch-spotcheck", "tpch-acceptance-arm", "tpcds-sf025",
-             "tpcds-fireset")
+             "tpcds-fireset", "jit-gate")
 
 
 def exc_rows(path):
@@ -295,18 +305,18 @@ summary="${summary#"${summary%%[![:space:]]*}"}"
 if [ "$prod_internal" -eq 0 ] && [ "${#files[@]}" -gt 0 ]; then
   case "$area" in
     docs|analysis|ralph|scripts|ci|bench|test) ;;
-    *) errors+=("area label '$area' claims a code change, but no non-test file under internal/ or cmd/ is staged. Use docs(...), analysis(...), ralph(...), scripts(...), ci(...), bench(...) or test(...).") ;;
+    *) errors+=("area label '$area' claims a code change, but no non-test file under internal/, cmd/ or jit/ is staged. Use docs(...), analysis(...), ralph(...), scripts(...), ci(...), bench(...) or test(...).") ;;
   esac
 fi
 if [ "$prod_internal" -eq 1 ]; then
   case "$area" in
     docs|analysis|ralph)
-      errors+=("area label '$area' claims a docs/analysis/ralph change, but non-test files under internal/ or cmd/ are staged. Use the code area label, or unstage the production files into their own commit.") ;;
+      errors+=("area label '$area' claims a docs/analysis/ralph change, but non-test files under internal/, cmd/ or jit/ are staged. Use the code area label, or unstage the production files into their own commit.") ;;
   esac
 fi
 
 # --------------------------------------------------------------- (iii) recon
-RECON_REMEDY="A recon task may not stage non-test files under internal/ or cmd/ (comments and env-gated traces included): a trace-only production change is an IMPLEMENTATION change. File an impl task (Kind: impl) for the trace/instrumentation code and commit it under that id, or keep this commit to analysis/docs files."
+RECON_REMEDY="A recon task may not stage non-test files under internal/, cmd/ or jit/ (comments and env-gated traces included): a trace-only production change is an IMPLEMENTATION change. File an impl task (Kind: impl) for the trace/instrumentation code and commit it under that id, or keep this commit to analysis/docs files."
 if [ "$prod_internal" -eq 1 ]; then
   # Explicit Kind: recon on any referenced task (audit hole B).
   if [ "${#task_ids[@]}" -gt 0 ] && [ -f "$PLAN_FILE" ]; then
@@ -314,20 +324,21 @@ if [ "$prod_internal" -eq 1 ]; then
       [ -n "${tid:-}" ] || continue
       case "$kind" in
         recon)
-          errors+=("task $tid is a recon task in .ralph/fix_plan.md (Kind: recon, or a 'recon' title with no Kind line), but this commit stages non-test internal/ or cmd/ files. $RECON_REMEDY") ;;
+          errors+=("task $tid is a recon task in .ralph/fix_plan.md (Kind: recon, or a 'recon' title with no Kind line), but this commit stages non-test internal/, cmd/ or jit/ files. $RECON_REMEDY") ;;
       esac
     done < <(pyh kinds "$PLAN_FILE" "${task_ids[@]}")
   fi
   # Subject/scope fallback, unchanged: area/scope contains `recon`, or the
   # summary after `):`/`:` starts with `recon`.
   if grep -qi 'recon' <<<"$prefix" || grep -qi '^recon' <<<"$summary"; then
-    errors+=("the subject labels this a recon commit, but non-test files under internal/ or cmd/ are staged. $RECON_REMEDY")
+    errors+=("the subject labels this a recon commit, but non-test files under internal/, cmd/ or jit/ are staged. $RECON_REMEDY")
   fi
 fi
 
 # ---------------------------------------------------------------- (i) stamps
 # Must match scripts/lib/gate-stamp.sh's code_tree computation exactly.
 tree="$(cd "$ROOT" && git ls-files -s -- internal cmd go.mod go.sum | sha256sum | cut -d' ' -f1)"
+jit_tree="$(cd "$ROOT" && git ls-files -s -- internal cmd go.mod go.sum jit | sha256sum | cut -d' ' -f1)"
 has_ledger=0
 grep -q '^ledger:' <<<"$body" && has_ledger=1
 # Plan-parity task ids (M0137..M0145 / P0-) no longer decide WHETHER the gates
@@ -338,7 +349,7 @@ grep -Eq '(M01(3[7-9]|4[0-5])|P0-)' <<<"$msg" && plan_parity_task=1
 
 pending_usage=()    # "<gate> <task-id>" appended to the usage log on success
 
-if [ "$gated_go" -eq 1 ] || [ "$units_needed" -eq 1 ]; then
+if [ "$gated_go" -eq 1 ] || [ "$units_needed" -eq 1 ] || [ "$jit_needed" -eq 1 ]; then
   stamp_field() { # <file> <key>
     python3 -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
@@ -357,7 +368,8 @@ except Exception: print("")' "$1" "$2"
     return 1
   }
   check_stamp() { # <gate>
-    local gate="$1" f s_tree s_res
+    local gate="$1" f s_tree s_res want="$tree" paths="internal/ cmd/ go.mod go.sum"
+    if [ "$gate" = jit-gate ]; then want="$jit_tree"; paths="$paths jit/"; fi
     f="$STAMPS/$gate.json"
     if [ ! -f "$f" ]; then
       if [ "$gate" = units ]; then
@@ -369,8 +381,8 @@ except Exception: print("")' "$1" "$2"
     fi
     s_tree="$(stamp_field "$f" code_tree)"
     s_res="$(stamp_field "$f" result)"
-    if [ "$s_tree" != "$tree" ]; then
-      errors+=("gate stamp $gate.json is for code_tree ${s_tree:-<none>}, but the committed internal/ cmd/ go.mod go.sum index hashes to $tree. Re-run $gate with the staged content (stage first, then run the gate, then commit the same index).")
+    if [ "$s_tree" != "$want" ]; then
+      errors+=("gate stamp $gate.json is for code_tree ${s_tree:-<none>}, but the committed $paths index hashes to $want. Re-run $gate with the staged content (stage first, then run the gate, then commit the same index).")
       return
     fi
     case "$s_res" in
@@ -386,6 +398,9 @@ except Exception: print("")' "$1" "$2"
 fi
 if [ "$units_needed" -eq 1 ]; then
   check_stamp units
+fi
+if [ "$jit_needed" -eq 1 ]; then
+  check_stamp jit-gate
 fi
 if [ "$gated_go" -eq 1 ]; then
   check_stamp tpch-spotcheck

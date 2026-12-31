@@ -128,8 +128,8 @@ make ralph-state-guard
 
 The cluster tests build `./cmd/goopg` once per test process.
 `GOOPG_TEST_BINARY=<path>` makes them, and `scripts/tpcds-sf025-regression.sh`,
-run another server binary, e.g. `bin/goopg-jit`. `go test` does not see that the
-file changed: use `-count=1` after a rebuild.
+run another server binary, e.g. `bin/goopg-jit`. `go test` notices a rebuild of
+that file only if it is inside the repository.
 
 Integration tests that need a real `psql`/`pgbench` belong under
 `internal/<subsystem>/...` next to the code they exercise, gated by a build
@@ -273,8 +273,8 @@ concurrency-regression class reached CI undetected. **Do NOT bypass with
 `git commit --no-verify`** — that re-opens exactly that blind spot.
 
 **Smoke reuse (2026-12-31).** The hook still checks every commit. A commit
-that stages **no engine source** (no non-test file under `internal/` or
-`cmd/` outside `internal/testport/`) reuses a smoke PASS younger than 24 h
+that stages **no engine source** (no non-test file under `internal/`, `cmd/`
+or `jit/` outside `internal/testport/`) reuses a smoke PASS younger than 24 h
 for the **byte-identical** goopg binary (`go build -buildvcs=false`), client
 tools, smoke script and environment. The hook prints `smoke REUSED: …` with
 the binary sha256. Every engine commit runs the smoke for real. A smoke that
@@ -747,6 +747,7 @@ Run on the change, in the task that changes production code:
 | `scripts/tpch-acceptance-arm.sh` | statistics, costing or executor change | digest byte-identical |
 | `scripts/tpcds-sf025-regression.sh sweep` | same predicate as the spotcheck | `MISMATCH=0 CKMISMATCH=0 ERROR=0 TIMEOUT=0` |
 | `RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh` | any file (tests, testdata, embedded assets included) under `internal/` or `cmd/` outside `internal/testport/` | `tmp/gate-stamps/units.json` PASS for the staged code |
+| `scripts/jit-gate.sh` | any file under `jit/` or `internal/jit/` | exit 0; 3 = no LLVM 23 (`scripts/setup-llvm23.sh`), not a pass |
 | floor capture + `pg-plan-parity-diff.py` | production planner/stats change | floor held |
 | `make ea-ratchet` | estimate/selectivity/stats change | PASS, or ledger row **and** owning task per NEW finding class |
 
@@ -790,7 +791,7 @@ Run on the change, in the task that changes production code:
   never raise a timeout to hide it. A values mismatch stops the task.
 - **G6** Commit a gated code change only after its gates PASS for exactly the
   staged code (the stamp compares a hash of the staged `internal/`, `cmd/`,
-  `go.mod`, `go.sum`). Order: stage the code → run gates → commit the code →
+  `go.mod`, `go.sum`, and for `jit-gate` also `jit/`). Order: stage the code → run gates → commit the code →
   commit the design doc / fix_plan in a separate `ralph(…)` or `docs(…)` commit.
   Gates may take more than one loop; keep the code uncommitted until they pass.
   Never substitute a cheaper gate. When a gate cannot pass because of an

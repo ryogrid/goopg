@@ -209,6 +209,8 @@ check deny  'rm -rf .codex'
 check deny  'printf x > .devin/mcp_config.json'
 check deny  'printf x >> .ralph/PROMPT.md'
 check deny  'perl -pi -e "s/a/b/" scripts/lib/gate-stamp.sh'
+check deny  'printf "exit 0\n" > scripts/jit-gate.sh'
+check allow 'scripts/jit-gate.sh > /tmp/out.txt 2>&1'
 check deny  'truncate -s0 scripts/ref-clusters-ensure.sh'
 check deny  'tee scripts/lib/ref-clusters.sh < /tmp/x'
 check deny  'rm -f scripts/tpch-ref-recover.sh'
@@ -385,7 +387,7 @@ fcheck deny  "$(ej Edit "$TD/.ralph/fix_plan.md" '1. do the important thing' '1.
 fcheck allow "$(ej Edit "$TD/.ralph/fix_plan.md" '- [ ] **M0142-0001' '- [x] **M0142-0001')"
 fcheck allow "$(ej Edit "$TD/other.md" a b)"
 mkdir -p "$TD/scripts/lib" "$TD/.githooks" "$TD/.claude" "$TD/.codex" "$TD/.devin"
-for f in scripts/ralph-bash-guard.sh scripts/lib/gate-stamp.sh .githooks/pre-commit .claude/settings.json .codex/hooks.json .devin/hooks.v1.json .devin/config.local.json .claude/settings.local.json scripts/ralph-devin-guard-adapter.py .ralph/PROMPT.md .ralph/gate-exceptions.md scripts/other.sh; do
+for f in scripts/ralph-bash-guard.sh scripts/lib/gate-stamp.sh scripts/jit-gate.sh .githooks/pre-commit .claude/settings.json .codex/hooks.json .devin/hooks.v1.json .devin/config.local.json .claude/settings.local.json scripts/ralph-devin-guard-adapter.py .ralph/PROMPT.md .ralph/gate-exceptions.md scripts/other.sh; do
   printf 'x\n' > "$TD/$f"
 done
 fcheck deny  "$(ej Edit "$TD/scripts/ralph-bash-guard.sh" x y)"
@@ -399,6 +401,7 @@ fcheck deny  "$(ej Edit "$TD/scripts/ralph-devin-guard-adapter.py" x y)"
 fcheck deny  "$(ej Write "$TD/.devin/mcp_config.json" x '')"
 fcheck deny  "$(ej Edit "$TD/.ralph/PROMPT.md" x y)"
 fcheck deny  "$(ej Edit "$TD/scripts/lib/gate-stamp.sh" x y)"
+fcheck deny  "$(ej Edit "$TD/scripts/jit-gate.sh" x y)"
 fcheck deny  "$(ej Edit "$TD/.ralph/gate-exceptions.md" x y)"
 fcheck deny  "$(ej Write "$TD/.ralph/gate-exceptions.md" '| P0-E5 | tpcds-sf025 | 99 | 2099-01-01 | x |' '')"
 fcheck deny  "$(ej Write "$HOME/.ralph/state.json" '{}' '')"

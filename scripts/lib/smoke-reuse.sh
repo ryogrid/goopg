@@ -21,8 +21,8 @@
 # toolchain.
 #
 # EXTRA CONDITION (defence in depth; the review's suggestion). Reuse is allowed
-# only when the commit stages no non-test file under internal/ or cmd/ outside
-# internal/testport/, the same set the commit-msg hook treats as engine code.
+# only when the commit stages no non-test file under internal/, cmd/ or jit/
+# outside internal/testport/, the same set the commit-msg hook treats as engine code.
 # So every engine commit still runs the full smoke for real. Reuse only
 # covers commits that cannot change the binary anyway: tests, testport pins,
 # docs, ralph state, scripts. A hand-written stamp therefore cannot let an
@@ -87,7 +87,7 @@ smoke_reuse_key() {
 }
 
 # smoke_reuse_eligible <repo-root> — rc 0 when the staged set has no non-test
-# file under internal/ or cmd/ outside internal/testport/. Inside the
+# file under internal/, cmd/ or jit/ outside internal/testport/. Inside the
 # pre-commit hook `git diff --cached` sees the index being committed (git sets
 # GIT_INDEX_FILE, including the temporary index of `git commit -- <paths>`).
 # Fails closed: if git cannot list the index, the commit is not eligible.
@@ -99,7 +99,7 @@ smoke_reuse_eligible() {
         case "${f}" in
             internal/testport/*) continue ;;
             *_test.go|*/testdata/*) continue ;;
-            internal/*|cmd/*) return 1 ;;
+            internal/*|cmd/*|jit/*) return 1 ;;
         esac
     done <<<"${files}"
     return 0

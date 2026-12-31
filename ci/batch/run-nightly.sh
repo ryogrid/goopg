@@ -3,7 +3,7 @@
 # Design: ci/design/ (01 architecture, 03 resources, 04 logging, 05 tpch, 06 locks).
 #
 # Single entrypoint (also `make nightly-batch`). Stage flow:
-#   S0 preflight -> S1 [Lane L: units,race | Lane H: testport,pgbench] (parallel)
+#   S0 preflight -> S1 [Lane L: units,race,jit | Lane H: testport,pgbench] (parallel)
 #   -> barrier -> S2 tpch (solo) -> S3 tpcds (solo) -> S4 summary.
 #
 # Exit codes (normative, ci/design/04 §D): 0 pass, 2 fail, 3 inconclusive,
@@ -21,7 +21,7 @@ export REPO_ROOT
 export NIGHTLY_GO_P="${NIGHTLY_GO_P:-4}"
 export NIGHTLY_PORT_WAIT="${NIGHTLY_PORT_WAIT:-900}"
 NIGHTLY_KEEP="${NIGHTLY_KEEP:-14}"
-NIGHTLY_STAGES="${NIGHTLY_STAGES:-preflight,units,race,testport,pgbench,tpch,tpcds,summary}"
+NIGHTLY_STAGES="${NIGHTLY_STAGES:-preflight,units,race,jit,testport,pgbench,tpch,tpcds,summary}"
 
 # --- run lock (fd 8): manual + scheduled firings never overlap (design 06 §C)
 LOCK_DIR="${HOME}/.ralph/locks"; mkdir -p "${LOCK_DIR}"
@@ -160,7 +160,7 @@ abort_cleanup() {
         # Kill the lane subshells and any in-flight stage FIRST — otherwise a
         # lane would keep starting new stages after the scopes are stopped.
         kill_tree ${LANE_PIDS} ${CUR_STAGE_PID}
-        for u in goopg-nightly-units goopg-nightly-race goopg-nightly-testport goopg-nightly-testport-recovery goopg-nightly-testport-subscription goopg-nightly-testport-scripts goopg-nightly-pgbench goopg-nightly-tpch goopg-nightly-tpcds; do
+        for u in goopg-nightly-units goopg-nightly-race goopg-nightly-jit goopg-nightly-testport goopg-nightly-testport-recovery goopg-nightly-testport-subscription goopg-nightly-testport-scripts goopg-nightly-pgbench goopg-nightly-tpch goopg-nightly-tpcds; do
             stop_scope "${u}"
         done
         # Minimal machine record so an aborted run is still accounted for.
@@ -280,12 +280,13 @@ if [[ ${build_failed} -eq 0 ]]; then
     lane_l() {
         if want units; then run_stage units || true; fi
         if want race;  then run_stage race  || true; fi
+        if want jit;   then run_stage jit   || true; fi
     }
     lane_h() {
         if want testport; then run_stage testport || true; fi
         if want pgbench;  then run_stage pgbench  || true; fi
     }
-    progress "RUN" "S1 lanes start (L: units,race | H: testport,pgbench — filtered by NIGHTLY_STAGES)"
+    progress "RUN" "S1 lanes start (L: units,race,jit | H: testport,pgbench — filtered by NIGHTLY_STAGES)"
     lane_l & pid_l=$!
     lane_h & pid_h=$!
     LANE_PIDS="${pid_l} ${pid_h}"
