@@ -607,10 +607,12 @@ func TestPackedSlotArmExistsAtEveryTypeSwitchSite(t *testing.T) {
 		want   int
 		reason string
 	}{
-		{"slot.go", "case *PackedSlot:", 1,
-			"site 1 — slotToRow: `default: return nil` makes the row silently nil"},
-		{"exprnode.go", "case *PackedSlot:", 1,
-			"site 2 — evalFastExpr ColumnRef: falls through to an unchecked Get"},
+		{"slot.go", "case *PackedSlot:", 2,
+			"site 1 — slotToRow: `default: return nil` makes the row silently nil; " +
+				"the other is VirtualSlot.cell"},
+		{"exprnode.go", "case *PackedSlot:", 2,
+			"site 2 — evalFastExpr ColumnRef: falls through to an unchecked Get; " +
+				"the other is fastOperandPtr"},
 		{"expr.go", "slot.(*PackedSlot)", 1,
 			"site 3 — evalExprSlot ColumnRef hoist: without it the per-type " +
 				"bounds guards are skipped and a stale index panics raw"},

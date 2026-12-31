@@ -109,7 +109,7 @@ func (s jitSession) run(q string, args ...any) (out []string) {
 var (
 	jitFunctionsLine = regexp.MustCompile(`Functions: (\d+)`)
 	jitMasked        = regexp.MustCompile(`"(?:JIT:| +(?:Functions|Options|Timing): |Planning Time|Execution Time|Planning:)[^"]*" ?$| Memory Usage: \d+kB|\(cost=[^)]*\)`)
-	jitKernelLog     = regexp.MustCompile(`JIT kernel of a sequential scan.* aggregates=(\d+) passed=(\d+) rejected=(\d+) redone=(\d+)`)
+	jitKernelLog     = regexp.MustCompile(`JIT kernel of a sequential scan.* aggregates=(\d+) keys=\d+ passed=(\d+) rejected=(\d+) redone=(\d+)`)
 )
 
 // explain has the plan of a statement with its row counts, and how many functions the JIT
@@ -411,6 +411,41 @@ func TestJitScan(t *testing.T) {
 			"SELECT count(*), sum(a), avg(n), min(d), max(ts), sum(n) FILTER (WHERE o) FROM js WHERE id > 7",
 			"SELECT sum(n), min(n), count(n) FROM wide", "SELECT sum(b)::text, avg(b) FROM edge", "SELECT sum(i + 1) FROM edge",
 		}, "parallel"},
+		{"grouped aggregates", []string{
+			"SELECT a, count(*), sum(n), avg(b), min(d), max(ts) FROM js GROUP BY a",
+			"SELECT c, v, o, count(t), sum(CASE WHEN a > 50 THEN n ELSE 0 END), sum(a) FILTER (WHERE o) FROM js WHERE id > 7 GROUP BY c, v, o",
+			"SELECT t, count(*), sum(a) FROM js GROUP BY t HAVING sum(a) > 98",
+			"SELECT extract(year FROM d), substr(v, 1, 2), sum(n), count(*) FROM js GROUP BY 1, 2 ORDER BY 1, 2",
+			"SELECT a, s % 3, sum(n) / count(*) FROM js WHERE a < 20 GROUP BY a, s % 3",
+			"SELECT n, d, count(*) FROM js WHERE id < 300 GROUP BY n, d",
+			"SELECT n, count(*), max(id) FROM wide GROUP BY n",
+			"SELECT long, count(*), min(id) FROM toasted WHERE tail > 5 GROUP BY long",
+			"SELECT count(*), sum(cnt) FROM (SELECT ts, count(*) AS cnt FROM js GROUP BY ts) x",
+			"SELECT o, sum(i + 1) FROM edge, LATERAL (SELECT i < 500 AS o) x GROUP BY o",
+		}, "some"},
+		{"spilled grouped aggregates", []string{
+			"SET LOCAL work_mem = '64kB'", "SET LOCAL enable_sort = off",
+			"CREATE TABLE skewed AS SELECT CASE WHEN id % 10 < 7 THEN id % 3 ELSE id END AS k, t, n FROM js",
+			"SELECT k, count(*), sum(n), min(n) FROM skewed GROUP BY k",
+			"SELECT id, t, sum(a) FROM js GROUP BY id, t",
+		}, "some"},
+		{"rescan of a grouped aggregate", []string{
+			"SELECT k, x.* FROM small, LATERAL (SELECT s, sum(n), count(*) FROM js WHERE a > k * 20 GROUP BY s ORDER BY 2 DESC NULLS LAST, s LIMIT 3) x",
+			"SELECT k, (SELECT count(*) FROM (SELECT o, sum(a) FROM js WHERE s = k GROUP BY o) x) FROM small",
+		}, ""},
+		{"generic plan of a grouped aggregate", []string{
+			"SET LOCAL plan_cache_mode = force_generic_plan",
+			"PREPARE p(int, numeric) AS SELECT o, count(*), sum(n + $2) FROM js WHERE a < $1 GROUP BY o",
+			"EXECUTE p(20, 1.5)", "EXECUTE p(99, 1e30)", "EXECUTE p(NULL, 1)", "EXECUTE p(50, NULL)", "EXECUTE p(50, 'NaN')",
+		}, ""},
+		{"parallel grouped aggregates", []string{
+			"SET LOCAL parallel_setup_cost = 0", "SET LOCAL parallel_tuple_cost = 0", "SET LOCAL min_parallel_table_scan_size = 0",
+			"SET LOCAL max_parallel_workers_per_gather = 3",
+			"SELECT a, count(*), sum(n), avg(b), min(d) FROM js WHERE id > 7 GROUP BY a",
+			"SELECT c, v, sum(n) FILTER (WHERE o), max(ts) FROM js GROUP BY c, v",
+			"SELECT id % 3, sum(n), min(n), count(n) FROM wide GROUP BY id % 3",
+			"SELECT z = 0, sum(i + 1) FROM edge GROUP BY z = 0",
+		}, "parallel"},
 		{"cancel", []string{
 			"SET LOCAL statement_timeout = 300", "SELECT count(*) FROM js x, js y, js z WHERE x.a + y.a + z.a > 5 AND x.id > 3",
 		}, "error"},
@@ -487,7 +522,7 @@ func TestJitScan(t *testing.T) {
 					t.Errorf("%s: with JIT\n%s\nwithout\n%s", w.q, strings.Join(got[i].plan, "\n"), strings.Join(w.plan, "\n"))
 				}
 			}
-			for _, bad := range [][2]string{{"overflow", "22003"}, {"overflow of bigint", "22003"}, {"overflow in an aggregate", "22003"}, {"parallel aggregates", "22003"}, {"overflow before division", "22012"}, {"division before overflow", "22012"}, {"division after overflow in the row", "22003"}, {"cancel", "57014"}} {
+			for _, bad := range [][2]string{{"overflow", "22003"}, {"overflow of bigint", "22003"}, {"overflow in an aggregate", "22003"}, {"parallel aggregates", "22003"}, {"grouped aggregates", "22003"}, {"parallel grouped aggregates", "22003"}, {"overflow before division", "22012"}, {"division before overflow", "22012"}, {"division after overflow in the row", "22003"}, {"cancel", "57014"}} {
 				last := want[len(want)-1].rows
 				if tc.name == bad[0] && (len(last) == 0 || !strings.Contains(last[len(last)-1], bad[1])) {
 					t.Errorf("no error %s: %.300v", bad[1], last)

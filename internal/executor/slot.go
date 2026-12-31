@@ -154,6 +154,25 @@ func (s *VirtualSlot) Get(col int) Datum {
 	return s.sources[c.sourceIdx].Get(int(c.sourceCol))
 }
 
+// cell returns where the value of a column lies, nil if that is not known.
+func (s *VirtualSlot) cell(col int) *Datum {
+	if col < 0 || col >= len(s.cols) {
+		return nil
+	}
+	c := s.cols[col]
+	switch src := s.sources[c.sourceIdx].(type) {
+	case *MaterializedSlot:
+		if int(c.sourceCol) < len(src.row) {
+			return &src.row[c.sourceCol]
+		}
+	case *VirtualSlot:
+		return src.cell(int(c.sourceCol))
+	case *PackedSlot:
+		return src.cell(int(c.sourceCol))
+	}
+	return nil
+}
+
 // VirtualCol returns the runtime coordinate (sourceIdx,
 // sourceCol) for the col-th output column. Used by
 // chained-NLI diagnostics + future planner-side rebind

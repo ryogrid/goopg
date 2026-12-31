@@ -150,10 +150,10 @@ func TestExactIntVarianceMatchesPGDigits(t *testing.T) {
 // TestCombineVarianceKeepsNumericScale: the result scale depends on the largest
 // input scale, which a worker's partial state must hand to the leader.
 func TestCombineVarianceKeepsNumericScale(t *testing.T) {
-	dst := aggRuntime{numericExact: true, count: 1, numericScale: 1,
-		numericSx: big.NewRat(1, 1), numericSxx: big.NewRat(1, 1)}
-	src := aggRuntime{numericExact: true, count: 1, numericScale: 4,
-		numericSx: big.NewRat(2, 1), numericSxx: big.NewRat(4, 1)}
+	dst := aggRuntime{sumState: sumState{count: 1}, varianceState: varianceState{numericExact: true, numericScale: 1,
+		numericSx: big.NewRat(1, 1), numericSxx: big.NewRat(1, 1)}}
+	src := aggRuntime{sumState: sumState{count: 1}, varianceState: varianceState{numericExact: true, numericScale: 4,
+		numericSx: big.NewRat(2, 1), numericSxx: big.NewRat(4, 1)}}
 	combineVariance(&dst, &src)
 	if dst.numericScale != 4 {
 		t.Errorf("numericScale = %d, want 4", dst.numericScale)

@@ -3,6 +3,7 @@ package executor
 import (
 	"encoding/binary"
 	"maps"
+	"math"
 	"slices"
 	"unsafe"
 
@@ -366,11 +367,10 @@ func jitScalar(kind jit.ColumnKind, tstz bool, v int64, scale int32) Datum {
 	case jit.ColumnDate:
 		return Datum{Kind: KindTime, Int: v, TimeSub: TimeSubDate}
 	case jit.ColumnTimestamp:
-		d := Datum{Kind: KindTime, Int: v}
-		if tstz && !d.IsTimestampNotFinite() {
-			d.TimeSub = TimeSubTimestampTZ
+		if tstz && v != math.MaxInt64 && v != math.MinInt64 { // an infinity has no TimeSub
+			return Datum{Kind: KindTime, Int: v, TimeSub: TimeSubTimestampTZ}
 		}
-		return d
+		return Datum{Kind: KindTime, Int: v}
 	}
 	return Datum{Kind: KindInt, Int: v}
 }

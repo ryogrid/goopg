@@ -25,12 +25,10 @@ type hashAgg struct {
 
 	limit     int64 // bytes, 0 for none
 	used      int64
-	groupSize int64 // without the text of its key
+	groupSize int64 // without its key
 
 	factory groupFactory
-	ints    *intGroupTable // while all keys are integers (datumToInt64Key)
-	intKeys []int64        // of founded, as long as there is ints
-	groups  map[string]*groupRuntime
+	table   *groupTable
 	founded []*groupRuntime
 	next    int // of founded, to return
 
@@ -109,7 +107,7 @@ const minHashAggGroups = 64
 // have several sets, or hand the groups to another node by their keys.
 func (o *aggregateOp) hashesOneSet() bool {
 	return o.plan.Strategy == optimizer.AggStrategyHashed && o.plan.Mode == optimizer.AggModeSimple &&
-		o.plan.GroupingSets == nil && len(o.plan.GroupExprs) > 0 && !aggEmitFoundedDisabled
+		o.plan.GroupingSets == nil && len(o.plan.GroupExprs) > 0
 }
 
 // newHashAgg prepares the aggregation of o for the node p, which EXPLAIN shows.
@@ -121,7 +119,7 @@ func newHashAgg(o *aggregateOp, ctx *Context, p optimizer.Node) *hashAgg {
 		h.scratch, state = make([]aggRuntime, len(o.plan.Aggs)), unsafe.Sizeof(plainAggState{})
 	}
 	h.groupSize = int64(countVarianceAggs(o.plan))*int64(unsafe.Sizeof(varianceState{})) + int64(unsafe.Sizeof(groupRuntime{})) + int64(len(o.plan.Aggs))*int64(state) +
-		int64(unsafe.Sizeof(intGroupEntry{}))*2 + 16
+		int64(unsafe.Sizeof(groupTableEntry{}))*2
 	if ctx.limits().WorkMem > 0 && !aggPlanUsesCTID(o.plan) { // a saved row has no ctid
 		h.limit = hashsize.HashMemLimit(ctx.limits().WorkMem, ctxHashMemMultiplier(ctx))
 		h.live = consumerLiveColumns(aggConsumerExprs(o.plan))
@@ -139,12 +137,7 @@ func newHashAgg(o *aggregateOp, ctx *Context, p optimizer.Node) *hashAgg {
 }
 
 func (h *hashAgg) reset() {
-	h.ints, h.intKeys, h.groups = nil, nil, nil
-	if len(h.o.plan.GroupExprs) == 1 && !aggIntLaneDisabled {
-		h.ints = newIntGroupTable()
-	} else {
-		h.groups = make(map[string]*groupRuntime)
-	}
+	h.table = newGroupTable(len(h.o.plan.GroupExprs) == 1 && !aggIntLaneDisabled)
 	h.factory = groupFactory{o: h.o, scratch: h.scratch}
 	h.founded, h.next, h.used, h.rows = nil, 0, 0, 0
 }
@@ -175,64 +168,33 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 			}
 		}
 		h.rows++
-		vals, err := o.evalGroupValsScratch(slot)
+		vals, err := o.evalGroupRefs(slot)
 		if err != nil {
 			return err
 		}
-		var gr *groupRuntime
-		var key int64
-		if h.ints != nil {
-			var ok bool
-			if key, ok = datumToInt64Key(vals[0]); ok {
-				gr = h.ints.get(key)
-			} else {
-				h.keysAreText()
-			}
-		}
-		if h.ints == nil {
-			o.gkBuf = o.appendGroupKey(o.gkBuf[:0], 0, set, vals, false)
-			gr = h.groups[string(o.gkBuf)]
-		}
-		if gr == nil {
+		e := h.table.find(o, 0, set, vals, false)
+		if e == nil {
 			if h.full() {
-				var hash uint32
-				if h.ints != nil {
-					hash = joinBatchHashInt64(key)
-				} else {
-					hash = hashKeyBytes(o.gkBuf)
-				}
-				if err := h.save(hash, slot); err != nil {
+				if err := h.save(h.table.hash(), slot); err != nil {
 					return err
 				}
 				continue
 			}
-			if gr, err = h.factory.newGroup(0, set, vals, slot); err != nil {
+			gr, err := h.factory.newGroup(0, set, vals, slot)
+			if err != nil {
 				return err
 			}
-			if h.ints != nil {
-				h.ints.put(key, gr)
-				h.intKeys = append(h.intKeys, key)
-				h.used += h.groupSize + estimatedRowBytes(gr.groupValues)
-			} else {
-				h.groups[string(o.gkBuf)] = gr
-				h.used += h.groupSize + estimatedRowBytes(gr.groupValues) + int64(len(o.gkBuf))
-			}
-			h.used += estimatedRowBytes(gr.passthroughVals)
+			e = h.table.add(gr)
+			h.used += h.groupSize + int64(len(gr.key)) + estimatedRowBytes(gr.groupValues) + estimatedRowBytes(gr.passthroughVals)
 			h.founded = append(h.founded, gr)
 		}
 		if o.jit != nil {
-			if err := o.jit.enter(gr); err != nil {
+			if err := o.jit.enter(e.g); err != nil {
 				return err
 			}
 		}
-		for i := range gr.plain {
-			gr.plain[i].load(&h.scratch[i])
-		}
-		if err := o.advanceGroup(gr, slot); err != nil {
+		if err := o.advanceStates(e.g, o.plainStates(e.plain), slot); err != nil {
 			return err
-		}
-		for i := range gr.plain {
-			gr.plain[i].store(&h.scratch[i])
 		}
 		if h.grows {
 			h.used += estimatedRowBytes(h.liveCells(slot))
@@ -254,16 +216,6 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 		h.measure()
 	}
 	return nil
-}
-
-// keysAreText files the groups by the text of their key, which is the same for an
-// integer whether it came through h.ints or not.
-func (h *hashAgg) keysAreText() {
-	h.groups = make(map[string]*groupRuntime, len(h.founded))
-	for i, k := range h.intKeys {
-		h.groups[canonicalNumericKey(k, 0)] = h.founded[i]
-	}
-	h.ints, h.intKeys = nil, nil
 }
 
 func (h *hashAgg) full() bool {
@@ -335,8 +287,14 @@ func (h *hashAgg) nextRow() (Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := range gr.plain {
-		gr.plain[i].load(&h.scratch[i])
+	if plain := h.o.plainStates(gr.plain); plain != nil {
+		if len(h.o.plan.GroupingMasks) == 0 {
+			return h.o.finishPlainGroup(gr, plain)
+		}
+		for i := range plain {
+			plain[i].load(&h.scratch[i])
+		}
+		gr.aggs = h.scratch
 	}
 	return h.o.finalizeGroup(gr)
 }
@@ -433,21 +391,27 @@ type groupFactory struct {
 // plainAggState holds the fields of an aggRuntime that count, sum, avg, min and max use
 // (aggregateBorrowsGatherRows), a fifth of its size. A variance has more in variance.
 type plainAggState struct {
-	value, numericSum Datum
-	sum, count        int64
-	floatSx, floatM2  float64
-	floatSpecial      floatSpecialKind
-	hasValue          bool
-	variance          *varianceState // nil if the aggregate is another one
+	sumState
+	value            Datum
+	floatSx, floatM2 float64
+	variance         *varianceState // nil if the aggregate is another one
 }
 
-// varianceState holds the exact sums of var_pop, stddev_samp and so on.
+// varianceState holds the exact sums of var_pop, stddev_samp and so on. finishAgg takes
+// them instead of the float Youngs-Cramer values.
 type varianceState struct {
-	intExact, int128On, numericExact bool
-	sx128, sxx128                    int128
-	intSx, intSxx                    *big.Int
-	numericSx, numericSxx            *big.Rat
-	numericScale                     int
+	intExact     bool // of integers, as in int8_accum
+	int128On     bool // the sums are in sx128 and sxx128
+	numericExact bool // of numerics, as in numeric_accum. M0097-0125.
+	// int2 / int4 input accumulates in 128-bit integers first, as PG's
+	// int2_accum / int4_accum do (do_int128_accum, Int128AggState): x² < 2^62,
+	// so neither sum can overflow. intSums folds them into intSx / intSxx for
+	// every reader (M0122-0012 slice 67: two big.Int per group and a big.Int
+	// multiply per row were most of TPC-DS Q39's stddev_samp accumulation).
+	sx128, sxx128         int128
+	intSx, intSxx         *big.Int // Σx, Σx²
+	numericSx, numericSxx *big.Rat // the same
+	numericScale          int      // largest input display scale
 }
 
 func countVarianceAggs(p *optimizer.Aggregate) (n int) {
@@ -460,28 +424,22 @@ func countVarianceAggs(p *optimizer.Aggregate) (n int) {
 }
 
 func (p *plainAggState) load(st *aggRuntime) {
-	st.value, st.numericSum, st.sum, st.count = p.value, p.numericSum, p.sum, p.count
-	st.floatSx, st.floatM2, st.floatSpecial, st.hasValue = p.floatSx, p.floatM2, p.floatSpecial, p.hasValue
+	st.sumState, st.value, st.floatSx, st.floatM2 = p.sumState, p.value, p.floatSx, p.floatM2
 	if v := p.variance; v != nil {
-		st.intExact, st.int128On, st.numericExact = v.intExact, v.int128On, v.numericExact
-		st.sx128, st.sxx128, st.intSx, st.intSxx = v.sx128, v.sxx128, v.intSx, v.intSxx
-		st.numericSx, st.numericSxx, st.numericScale = v.numericSx, v.numericSxx, v.numericScale
+		st.varianceState = *v
 	}
 }
 
 func (p *plainAggState) store(st *aggRuntime) {
-	p.value, p.numericSum, p.sum, p.count = st.value, st.numericSum, st.sum, st.count
-	p.floatSx, p.floatM2, p.floatSpecial, p.hasValue = st.floatSx, st.floatM2, st.floatSpecial, st.hasValue
+	p.sumState, p.value, p.floatSx, p.floatM2 = st.sumState, st.value, st.floatSx, st.floatM2
 	if v := p.variance; v != nil {
-		v.intExact, v.int128On, v.numericExact = st.intExact, st.int128On, st.numericExact
-		v.sx128, v.sxx128, v.intSx, v.intSxx = st.sx128, st.sxx128, st.intSx, st.intSxx
-		v.numericSx, v.numericSxx, v.numericScale = st.numericSx, st.numericSxx, st.numericScale
+		*v = st.varianceState
 	}
 }
 
 // newGroup founds a group of grouping set si, with the columns set, from its first
 // input row.
-func (f *groupFactory) newGroup(si int, set []int, allVals Row, slot TupleSlot) (*groupRuntime, error) {
+func (f *groupFactory) newGroup(si int, set []int, allVals []*Datum, slot TupleSlot) (*groupRuntime, error) {
 	o := f.o
 	// The passthrough (functionally determined) columns are those of the first row.
 	var ptVals Row
@@ -502,7 +460,7 @@ func (f *groupFactory) newGroup(si int, set []int, allVals Row, slot TupleSlot) 
 		// A fresh chunk row is already NULL throughout.
 		gv = f.values.take(len(o.plan.GroupExprs))
 		for _, ci := range set {
-			gv[ci] = o.retain(allVals[ci]) // of this row only (M0145-0008f)
+			gv[ci] = o.retain(*allVals[ci]) // of this row only (M0145-0008f)
 		}
 	}
 	if len(f.groups) == 0 {
@@ -517,16 +475,16 @@ func (f *groupFactory) newGroup(si int, set []int, allVals Row, slot TupleSlot) 
 		if len(f.plain) < n {
 			f.plain = make([]plainAggState, n*groupChunkGroups)
 		}
-		g.aggs, g.plain = f.scratch, f.plain[:n:n]
-		f.plain = f.plain[n:]
-		for i := range g.plain {
+		plain := f.plain[:n]
+		g.plain, f.plain = &plain[0], f.plain[n:]
+		for i := range plain {
 			if !isVarianceAgg(o.plan.Aggs[i].Name) {
 				continue
 			}
 			if len(f.variances) == 0 {
 				f.variances = make([]varianceState, groupChunkGroups)
 			}
-			g.plain[i].variance = &f.variances[0]
+			plain[i].variance = &f.variances[0]
 			f.variances = f.variances[1:]
 		}
 	} else {
@@ -536,52 +494,6 @@ func (f *groupFactory) newGroup(si int, set []int, allVals Row, slot TupleSlot) 
 		g.aggs = f.aggs[:n:n]
 		f.aggs = f.aggs[n:]
 	}
-	g.setIdx, g.groupValues, g.passthroughVals = si, gv, ptVals
+	g.setIdx, g.groupValues, g.passthroughVals = int32(si), gv, ptVals
 	return g, nil
-}
-
-// advanceGroup runs the transitions of one input row.
-func (o *aggregateOp) advanceGroup(gr *groupRuntime, slot TupleSlot) error {
-	o.currentRowVersion++
-	for i := range o.plan.Aggs {
-		call := &o.plan.Aggs[i]
-		// For user-defined aggregates with shared transition state, only the
-		// "leader" (first call with this SharedStateSlot) calls sfunc. Followers
-		// skip applyAgg — they will be synced from the leader's final state just
-		// before finishAgg. M0097-0035.
-		if call.SharedStateSlot >= 0 && call.UserAgg != nil && i > 0 {
-			isFollower := false
-			for j := 0; j < i; j++ {
-				if o.plan.Aggs[j].SharedStateSlot == call.SharedStateSlot {
-					isFollower = true
-					break
-				}
-			}
-			if isFollower {
-				continue
-			}
-		}
-		if err := o.applyAgg(&gr.aggs[i], call, slot, i); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// combineState adds src, a state of the kernel (aggJit) with only count and sum, numericSum
-// or value, to that of aggregate i of the group.
-func (o *aggregateOp) combineState(gr *groupRuntime, i int, src *aggRuntime) error {
-	call := &o.plan.Aggs[i]
-	if gr.plain == nil {
-		dst := &gr.aggs[i]
-		err := combineAggRuntime(*call, dst, src, o.ctx)
-		dst.hasValue = true
-		return err
-	}
-	var dst aggRuntime
-	gr.plain[i].load(&dst)
-	err := combineAggRuntime(*call, &dst, src, o.ctx)
-	dst.hasValue = true
-	gr.plain[i].store(&dst)
-	return err
 }

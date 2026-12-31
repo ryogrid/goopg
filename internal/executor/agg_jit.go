@@ -392,7 +392,7 @@ func (a *aggJit) merge(group int) error {
 		if st.Count == 0 {
 			continue
 		}
-		src := aggRuntime{hasValue: true, count: st.Count}
+		src := aggRuntime{sumState: sumState{hasValue: true, count: st.Count}}
 		d := jitScalar(a.values[i].kind, a.values[i].tstz, st.Val, st.Scale)
 		switch normalizeAggName(a.op.plan.Aggs[i].Name) {
 		case "sum", "avg":
@@ -410,4 +410,23 @@ func (a *aggJit) merge(group int) error {
 		}
 	}
 	return nil
+}
+
+// combineState adds src, a state of a kernel with only count and sum, numericSum or value,
+// to that of aggregate i of the group.
+func (o *aggregateOp) combineState(gr *groupRuntime, i int, src *aggRuntime) error {
+	call := &o.plan.Aggs[i]
+	if gr.plain == nil {
+		dst := &gr.aggs[i]
+		err := combineAggRuntime(*call, dst, src, o.ctx)
+		dst.hasValue = true
+		return err
+	}
+	st := &o.plainStates(gr.plain)[i]
+	var dst aggRuntime
+	st.load(&dst)
+	err := combineAggRuntime(*call, &dst, src, o.ctx)
+	dst.hasValue = true
+	st.store(&dst)
+	return err
 }
