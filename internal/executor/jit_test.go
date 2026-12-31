@@ -406,6 +406,76 @@ func TestJitWorkers(t *testing.T) {
 	}
 }
 
+// TestJitWorkerFunctions: a statement in a function that a worker runs has a context of its
+// own, which is the worker's to release. A panic of the leader does not wait for the worker.
+func TestJitWorkerFunctions(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	on, off := forceJit(t, ctx)
+	defer off()
+	on()
+	ctx.Ctx = context.Background()
+	outer := planFor(t, ctx, "SELECT i4 FROM jq WHERE i4 > 0")
+	inner := planFor(t, ctx, "SELECT i4, n FROM jq WHERE n > 0")
+	advanceStmtCounter(ctx)
+	before := jit.OpenContexts()
+	for _, how := range []string{"ends", "is left open", "panics"} {
+		opened, resume := make(chan *jit.Context), make(chan struct{})
+		var g *ParallelGroup
+		rows := 0
+		func() {
+			defer func() { _ = recover() }()
+			defer ctx.EndJit()
+			ctx.StartJit(outer)
+			g = newParallelGroup(ctx)
+			w := NewWorkerContext(ctx, nil, g.Context())
+			g.goWorker(w, func(context.Context) error {
+				op, err := buildStatementScoped(inner) // as PL/pgSQL does
+				if err != nil {
+					return err
+				}
+				if err := op.Open(w); err != nil {
+					return err
+				}
+				if _, err := op.Next(); err != nil {
+					return err
+				}
+				opened <- op.(*stmtCTEScopeOp).state.jit
+				<-resume
+				if how == "panics" {
+					panic("in the worker")
+				}
+				for err = nil; err == nil; rows++ {
+					_, err = op.Next()
+				}
+				if err != EOF {
+					return err
+				}
+				if how == "ends" {
+					return op.Close()
+				}
+				return nil
+			})
+			if j := <-opened; j == nil {
+				t.Error("the function's statement has no context")
+			}
+			panic("in the leader")
+		}()
+		if n := jit.OpenContexts() - before; n != 2 {
+			t.Errorf("%s: %d contexts while the worker runs, want 2", how, n)
+		}
+		close(resume)
+		if err := g.Wait(); (err != nil) != (how == "panics") {
+			t.Errorf("%s: %v", how, err)
+		}
+		if how != "panics" && rows < 10 {
+			t.Errorf("%s: %d rows", how, rows)
+		}
+		if n := jit.OpenContexts() - before; n != 0 {
+			t.Errorf("%s: %d contexts at the end", how, n)
+		}
+	}
+}
+
 // BenchmarkStartJitOff is what a statement pays with jit = off.
 func BenchmarkStartJitOff(b *testing.B) {
 	restore := jit.ReplaceProvider(&jittest.Provider{})

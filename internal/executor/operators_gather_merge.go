@@ -287,7 +287,7 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 
 	for i := 0; i < n; i++ {
 		wctx, idx := o.workers[i], i
-		o.group.Go(func(gctx context.Context) error {
+		o.group.goWorker(wctx, func(gctx context.Context) error {
 			return o.runWorker(idx, wctx)
 		})
 	}

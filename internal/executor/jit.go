@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,8 +34,8 @@ func (c *Context) startJit(plan optimizer.Node, s *jit.Settings) {
 		return
 	}
 	c.jit = jit.New(flags)
-	if c.tempFiles != nil {
-		c.tempFiles.jits.add(c.jit)
+	if c.jits != nil {
+		c.jits.add(c.jit)
 	}
 }
 
@@ -49,7 +48,7 @@ func (c *Context) endPlanJit() {
 	_ = c.CloseSubPlans() // done before, unless the plan has failed
 	j := c.jit
 	c.jit = nil
-	if c.tempFiles == nil || c.tempFiles.jits.remove(j) {
+	if c.jits == nil || c.jits.remove(j) {
 		j.Release()
 	}
 }
@@ -58,45 +57,37 @@ func (c *Context) endPlanJit() {
 // functions that a panic has cut off are released here too.
 func (c *Context) EndJit() {
 	c.endPlanJit()
-	if c.tempFiles != nil && c.tempFiles.jits.n.Load() > 0 {
-		c.tempFiles.jits.releaseAll()
+	if c.jits != nil && len(c.jits.open) > 0 {
+		c.jits.releaseAll()
 	}
 }
 
-// jitContexts are the contexts that plans of one top-level statement have started. Those
-// of workers are among them.
+// jitContexts are the contexts of the plans that one goroutine has started and not ended:
+// the connection for a top-level statement, or a parallel worker for the functions that it
+// runs. Only that goroutine uses it. It cannot be shared with the workers: after a panic
+// the leader releases what it has without waiting for them, and a context that a worker
+// has started has no other reference.
 type jitContexts struct {
-	n    atomic.Int32 // len(open), for a look without the lock
-	mu   sync.Mutex
 	open map[*jit.Context]struct{}
 }
 
 func (s *jitContexts) add(j *jit.Context) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.open == nil {
 		s.open = map[*jit.Context]struct{}{}
 	}
 	s.open[j] = struct{}{}
-	s.n.Store(int32(len(s.open)))
 }
 
 // remove reports whether j was still there, and so is the caller's to release.
 func (s *jitContexts) remove(j *jit.Context) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	_, ok := s.open[j]
 	delete(s.open, j)
-	s.n.Store(int32(len(s.open)))
 	return ok
 }
 
 func (s *jitContexts) releaseAll() {
-	s.mu.Lock()
 	open := s.open
 	s.open = nil
-	s.n.Store(0)
-	s.mu.Unlock()
 	for j := range open {
 		j.Release()
 	}

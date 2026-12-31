@@ -631,6 +631,9 @@ type Context struct {
 	// NewContext installs it; a bare &Context{} literal (unit tests) has
 	// none and every registry call degrades to a no-op.
 	tempFiles *tempFileRegistry
+	// jits are the JIT contexts of the plans that run in this goroutine; a portal and a
+	// parallel worker have their own.
+	jits *jitContexts
 
 	// GetSetting returns the effective session GUC value for the given
 	// name. Wired by the server from the per-connection SessionRegistry;
@@ -2574,7 +2577,7 @@ func NewContext() *Context {
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
 	now := time.Now()
-	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), jits: &jitContexts{}, CmdID: storage.InvalidCommandId}
 	c.comboCIDs = &c.comboCIDStore
 	// Child contexts are copies; the pointer makes the counter one for the
 	// statement and the functions it calls, as currentCommandId is.

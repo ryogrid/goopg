@@ -731,7 +731,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	for i := 0; i < maxProducers; i++ {
 		wctx := workerCtxs[i]
 		site := i
-		group.Go(func(workerCtx context.Context) error {
+		group.goWorker(wctx, func(workerCtx context.Context) error {
 			// EX0-03b: the scope travels as an argument — a fresh per-site
 			// instrumenter under ANALYZE, nil otherwise — so nothing shared
 			// leaks into a producer's tree.

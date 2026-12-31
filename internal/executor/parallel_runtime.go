@@ -261,6 +261,15 @@ func (g *ParallelGroup) Go(fn func(ctx context.Context) error) {
 	}()
 }
 
+// goWorker is Go for a worker with the context w. Whatever w has started for functions and
+// not ended, for a panic perhaps, is released when fn has returned, and not before.
+func (g *ParallelGroup) goWorker(w *Context, fn func(ctx context.Context) error) {
+	g.Go(func(ctx context.Context) error {
+		defer w.jits.releaseAll()
+		return fn(ctx)
+	})
+}
+
 // fail records an error and stops the other workers.
 func (g *ParallelGroup) fail(err error) {
 	g.errBox.record(err)
