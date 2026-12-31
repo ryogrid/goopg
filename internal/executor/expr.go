@@ -4324,11 +4324,11 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 	case KindBytes:
 		return bytes.Compare(a.BytesValue(), b.BytesValue()), nil
 	case KindTime:
-		// For timetz datums (Scale != 0) PostgreSQL compares by UTC time
+		// For timetz datums PostgreSQL compares by UTC time
 		// (local_nanos - offset_nanos), then by offset as tiebreaker.
-		// Plain time/timestamp datums (Scale == 0) compare by Int directly.
+		// Plain time/timestamp datums compare by Int directly.
 		// M0097-0004.
-		if a.Scale != 0 || b.Scale != 0 {
+		if aZone, bZone := a.TimeTZOffsetSecs(), b.TimeTZOffsetSecs(); aZone != 0 || bZone != 0 {
 			aUTC := timeTZCompareKey(a)
 			bUTC := timeTZCompareKey(b)
 			switch {
@@ -4339,9 +4339,9 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 			}
 			// Same UTC: smaller offset (more east) sorts last in PG.
 			switch {
-			case a.Scale > b.Scale:
+			case aZone > bZone:
 				return -1, nil
-			case a.Scale < b.Scale:
+			case aZone < bZone:
 				return 1, nil
 			}
 			return 0, nil
@@ -11123,7 +11123,7 @@ func compareEq(a, b Datum) (Datum, error) {
 	case aIsString && bIsString:
 		return NewBoolDatum(a.StringValue() == b.StringValue()), nil
 	case a.Kind == KindTime && b.Kind == KindTime:
-		return NewBoolDatum(a.TimeValue().Equal(b.TimeValue())), nil
+		return NewBoolDatum(a.TimeValue().Equal(b.TimeValue()) && a.TimeTZOffsetSecs() == b.TimeTZOffsetSecs()), nil
 	// KindEnum vs string: compare by label (used in = ANY with array literals).
 	// M0097-enum-any.
 	case a.Kind == KindEnum && bIsString:

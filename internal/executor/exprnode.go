@@ -1123,7 +1123,7 @@ func fastCompareDatum(a, b *Datum) (int, bool) {
 	switch a.Kind {
 	case KindInt:
 	case KindTime:
-		if a.Scale != 0 || b.Scale != 0 {
+		if a.TimeTZOffsetSecs() != 0 || b.TimeTZOffsetSecs() != 0 {
 			return 0, false
 		}
 	case KindNumeric:

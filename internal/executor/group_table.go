@@ -18,6 +18,7 @@ const (
 	groupKeyString  // length and bytes
 	groupKeyBytes   // length and bytes
 	groupKeyTime    // 8 bytes
+	groupKeyTimeTZ  // 8 bytes and 4 of the zone, which is not UTC
 	groupKeyOther   // length and the text of datumKey
 )
 
@@ -69,6 +70,10 @@ func appendBinaryDatumKey(buf []byte, d *Datum) []byte {
 		buf = binary.AppendUvarint(append(buf, groupKeyBytes), uint64(len(b)))
 		return append(buf, b...)
 	case KindTime:
+		if zone := d.TimeTZOffsetSecs(); zone != 0 {
+			buf = binary.LittleEndian.AppendUint64(append(buf, groupKeyTimeTZ), uint64(d.Int))
+			return binary.LittleEndian.AppendUint32(buf, uint32(zone))
+		}
 		return binary.LittleEndian.AppendUint64(append(buf, groupKeyTime), uint64(d.Int))
 	}
 	return appendGroupKeyText(buf, groupKeyOther, datumKey(*d))
@@ -188,9 +193,10 @@ func (t *groupTable) hash() uint32 {
 }
 
 // slot gives 8 successive integers entries side by side: neighbours often come together,
-// as the rows of an order do in lineitem.
+// as the rows of an order do in lineitem. The rest is mixed twice, as the products of some
+// strides with one number are neighbours too, and make long chains.
 func (t *groupTable) slot(word uint64) int {
-	return int(word>>3*0x9E3779B97F4A7C15>>t.shift) ^ int(word&7)
+	return int(mixGroupKey(word>>3)*0x9E3779B97F4A7C15>>t.shift) ^ int(word&7)
 }
 
 func (t *groupTable) place(e groupTableEntry) *groupTableEntry {

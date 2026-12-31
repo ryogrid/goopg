@@ -6222,6 +6222,9 @@ func datumKey(d Datum) string {
 		var buf [20]byte
 		b := append(buf[:0], 't', ':')
 		b = strconv.AppendInt(b, d.Int, 10)
+		if zone := d.TimeTZOffsetSecs(); zone != 0 { // as timetz_eq: the clock and the zone
+			b = strconv.AppendInt(append(b, ':'), int64(zone), 10)
+		}
 		return string(b)
 	case KindInterval:
 		// interval_cmp_value: a month has 30 days and a day 24 hours.

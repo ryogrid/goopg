@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/rand"
 	"testing"
+	"time"
 )
 
 // groupKeyValues are values of all kinds that a group key can have, with neighbours that
@@ -34,6 +35,12 @@ func groupKeyValues() []Datum {
 	}
 	for _, b := range [][]byte{{0}, {0, 0}, {0, 's', ':'}, {1, 'a'}} {
 		vals = append(vals, NewBytesDatum(b))
+	}
+	for _, clock := range []int64{0, 1, 12 * 3600 * 1000000, 13 * 3600 * 1000000} {
+		vals = append(vals, Datum{Kind: KindTime, Int: clock, TimeSub: TimeSubTime})
+		for _, zone := range []int{0, 30, -30, 3600, 3630, -3600} {
+			vals = append(vals, NewTimeTZDatum(time.UnixMicro(pgEpochUnixSeconds*1000000+clock), zone))
+		}
 	}
 	const day = 24 * 3600 * 1000000
 	for _, m := range []int32{0, 1, -1, math.MaxInt32, math.MinInt32} {
@@ -156,5 +163,68 @@ func TestGroupTable(t *testing.T) {
 		if table.n != len(want) || 3*table.n > 2*len(table.entries) {
 			t.Errorf("%s: %d groups in %d entries, not %d", name, table.n, len(table.entries), len(want))
 		}
+	}
+}
+
+// The entries stay near their slots whatever the distance between the integers is: the
+// products of some strides with one number are neighbours.
+func TestGroupTableStrides(t *testing.T) {
+	groups := make([]groupRuntime, 1<<20/3*2)
+	worst, at := 0.0, ""
+	check := func(name string, n int, key func(i int) int64) {
+		table := newGroupTable(true)
+		for i := range n {
+			table.word = uint64(key(i))
+			if e := table.add(&groups[i]); e.g != &groups[i] || e.word != table.word {
+				t.Fatalf("%s: %d has the entry of %d", name, key(i), int64(e.word))
+			}
+		}
+		used, sum := 0, 0
+		for i, e := range table.entries {
+			if e.g != nil {
+				used++
+				sum += (i - table.slot(e.word)) & (len(table.entries) - 1)
+			}
+		}
+		// 8 neighbours move together, so that a full table has up to 9, in one or two lines.
+		if mean := float64(sum) / float64(n); used != n || mean > 12 {
+			t.Errorf("%s: %d keys in %d entries, %.1f from their slots", name, n, used, mean)
+		} else if n > 1000 && mean > worst {
+			worst, at = mean, fmt.Sprint(name, ", ", n, " keys")
+		}
+	}
+	strides := []int64{1, 2, 7, 8, 10, 100, 165, 329, 483, 615, 1000, 4300000, 43000000, 43000001, 1600000000, 3200000000, -1, -165, 1 << 20, 1 << 32, 1 << 40, 86400000000}
+	for i := range int64(1500) {
+		stride := i + 3
+		if i < int64(len(strides)) {
+			stride = strides[i]
+		}
+		for _, n := range []int{42, 1300, 2730, 21000, 1 << 18 / 3 * 2, 1 << 20 / 3 * 2} { // full tables, except for 1300 and 21000
+			if n > 3000 && i%100 > 21 || n > 30000 && i >= int64(len(strides)) || n > 200000 && testing.Short() {
+				continue
+			}
+			check(fmt.Sprint("stride ", stride), n, func(i int) int64 { return int64(i) * stride })
+			if stride > 1 {
+				check(fmt.Sprint("pairs, stride ", stride), n, func(i int) int64 { return int64(i/2)*stride + int64(i%2) })
+			}
+		}
+	}
+	t.Logf("at most %.1f entries from the slot: %s", worst, at)
+
+	table, place, near := newGroupTable(true), map[uint64]int{}, 0
+	for i := range 1 << 16 {
+		table.word = uint64(i)
+		table.add(&groups[i])
+	}
+	for i, e := range table.entries {
+		place[e.word] = i
+	}
+	for word := range uint64(1<<16 - 1) {
+		if d := place[word+1] - place[word]; -16 < d && d < 16 {
+			near++
+		}
+	}
+	if near < 1<<16*3/4 {
+		t.Errorf("only %d of 65536 successive keys are near each other", near)
 	}
 }
