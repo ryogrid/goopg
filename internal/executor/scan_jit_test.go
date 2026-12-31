@@ -94,6 +94,8 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 		"SELECT i4 FROM jq WHERE i8 + i8 > 5 AND x LIKE 'q%'",
 		"SELECT i4 FROM jq WHERE x LIKE 'q%' AND - i8 > 5",
 		"SELECT x FROM jq WHERE n > 1 AND 10 / (i4 - 5) > 0",
+		"SELECT i4 FROM jq WHERE d > to_date('2020-01-05', 'YYYY-MM-DD')",
+		"SELECT i4 FROM jq WHERE i4 = 5 AND d > to_date('no', 'YYYY')",
 		"SELECT n, c FROM jq",
 		"SELECT * FROM jq",
 		"SELECT count(*) FROM jq",
@@ -129,7 +131,7 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 		if want.err != "" {
 			failed++
 		}
-		if k == nil {
+		if k == nil || !k.usable { // the second to_date
 			continue
 		}
 		kernels++
@@ -147,7 +149,7 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 	}
 	off()
 	t.Logf("%d kernels, %d extract, %d only filter, %d with a rest; %d errors", kernels, extracting, filtering, partial, failed)
-	if extracting < 200 || filtering < 50 || partial < 50 || failed < 3 {
+	if extracting < 200 || filtering < 50 || partial < 50 || failed < 4 {
 		t.Error("too few of a kind")
 	}
 }

@@ -33,6 +33,7 @@ var allowedSwallows = map[string]string{
 	"pgindex_exprkey.go:expressionKeyDetail":      "text of an error that is being reported",
 	"operators_storage.go:extractGinSearchKeys":   "the filter reports it; the whole relation is locked",
 	"series_estimate.go:estimateSeriesRows":       "estimate",
+	"jit_compile.go:loadParams":                   "the scan does without the kernel; its qual fails when it runs",
 }
 
 // TestEvaluationErrorsAreNotSwallowed fails when the error of an expression
