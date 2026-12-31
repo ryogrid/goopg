@@ -372,6 +372,25 @@ func (b *jitBuilder) column(i int) (jitOperand, bool) {
 	return o, true
 }
 
+// jitConstantCall reports whether e is made of literals and calls of to_date, which is
+// stable but has one value in a statement.
+func jitConstantCall(e optimizer.Expr) bool {
+	calls, others := 0, 0
+	optimizer.WalkExprTree(e, func(sub optimizer.Expr) {
+		switch x := sub.(type) {
+		case *optimizer.FuncCall:
+			if x.Name != "to_date" || x.RoutineOID != 0 {
+				others++
+			}
+			calls++
+		case *optimizer.BinaryOp, *optimizer.CastExpr, *optimizer.StringConst, *optimizer.IntegerConst, *optimizer.IntervalLit:
+		default:
+			others++
+		}
+	})
+	return calls > 0 && others == 0
+}
+
 // param makes a parameter a constant, whose value loadParams finds at each scan.
 func (b *jitBuilder) param(e optimizer.Expr, t *catalog.Type, op jit.Op) (jitOperand, bool) {
 	cols := []catalog.Column{{Type: *t}}
@@ -402,6 +421,11 @@ func (p *scanProgram) loadParams(ctx *Context) (ok bool) {
 			var s exprTreeSlab
 			if n := s.buildExpr(m.expr); s[n].Kind == ExprOuterColumnRef || s[n].Kind == ExprExecParamRef {
 				d = fastRefOperand(&s[n], ctx)
+			} else if ctx != nil {
+				// With an error the ordinary code fails in its turn, if there is a tuple.
+				if v, err := evalExprSlot(m.expr, nil, ctx); err == nil {
+					d = &v
+				}
 			}
 		}
 		if d == nil {
@@ -464,6 +488,10 @@ func (b *jitBuilder) expr(slab exprTreeSlab, idx int32, e optimizer.Expr) (jitOp
 		return b.no("an empty expression")
 	}
 	n := &slab[idx]
+	if (n.Kind == ExprAdapter || n.Kind == ExprBinaryOp) && jitConstantCall(e) {
+		t := optimizer.ExprType(e)
+		return b.param(e, &t, jit.EEOP_PARAM_EXEC)
+	}
 	switch n.Kind {
 	case ExprConstVal:
 		if n.constVal.IsNull() {

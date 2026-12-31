@@ -542,7 +542,8 @@ func (g jitQuals) str() string {
 }
 
 func (g jitQuals) time() string {
-	return g.pick("d", "d2", "ts", "DATE '2020-01-08'", "TIMESTAMP '2020-01-09 01:00'", "DATE 'infinity'", "DATE '2020-01-08' + interval '1 day'")
+	return g.pick("d", "d2", "ts", "DATE '2020-01-08'", "TIMESTAMP '2020-01-09 01:00'", "DATE 'infinity'", "DATE '2020-01-08' + interval '1 day'",
+		"to_date('2020-01-08', 'YYYY-MM-DD')", "(to_date('2020-01-07', 'YYYY-MM-DD') + interval '1 day')")
 }
 
 func (g jitQuals) bool(depth int) string {

@@ -214,9 +214,11 @@ func TestJitScan(t *testing.T) {
 		{"types", []string{
 			"SELECT id, d, ts, f FROM js WHERE d BETWEEN date '1995-02-01' AND date '1995-02-10' AND ts < timestamp '2001-02-05'",
 			"SELECT id, n, b, s FROM js WHERE n BETWEEN 100.25 AND 200 AND b > 5000000000 AND s <> 7",
+			"SELECT id FROM js WHERE d >= to_date('1995-02-01', 'YYYY-MM-DD') AND d < to_date('1995-02-01', 'YYYY-MM-DD') + interval '1 month'",
 			"SELECT id, c, v FROM js WHERE c = 'c7' AND v < 'v3'",
 			"SELECT sum(n * 2), count(*), min(t), max(c) FROM js WHERE n > 17.5",
 			"SELECT id, a + s FROM js WHERE a + s < 20",
+			"SELECT id FROM js WHERE d >= to_date('no date', 'YYYY-MM-DD')",
 		}, ""},
 		{"without a qual", []string{"SELECT id, a, b, s, n, d, ts, t, c, v, o FROM js", "SELECT a, sum(n), max(t) FROM js GROUP BY a ORDER BY a"}, ""},
 		{"no kernel", []string{"SELECT count(*) FROM js", "SELECT id FROM js WHERE t LIKE '%9'", "SELECT * FROM js"}, "some"},
