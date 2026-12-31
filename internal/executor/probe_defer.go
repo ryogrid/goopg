@@ -50,6 +50,7 @@ func (o *seqScanOp) armProbeDefer(keyCols []int) bool {
 // cloning scan too: the page stays pinned until the scan advances.
 func (o *seqScanOp) armDefer(keyCols []int, requireBorrow bool) bool {
 	if probeDeferDisabled || seqScanDeformPoison || (requireBorrow && !o.borrowRows) || o.qualSet || o.prefilterSet ||
+		o.jit != nil && o.jit.kernel != nil ||
 		o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 ||
 		o.typeACLColIdx >= 0 || o.attrACLColIdx >= 0 || o.dbACLColIdx >= 0 ||
 		len(o.schema) > len(o.cols) || len(o.colInfo) != len(o.cols) {

@@ -88,10 +88,12 @@ type jitOperand struct {
 }
 
 // planScanProgram compiles the leading conjuncts of the qual, which is slab[idx] too, and
-// the columns that read marks. It returns nil if there is nothing to compile.
+// the columns that read marks or the rest of the qual needs. It returns nil if there is
+// nothing to compile.
 func planScanProgram(ctx *Context, slab exprTreeSlab, idx int32, qual optimizer.Expr, cols []catalog.Column, info []colTypeInfo, read []bool) (*scanProgram, string) {
 	b := &jitBuilder{ctx: ctx, cols: cols, info: info, loaded: map[int]jit.Reg{}, kinds: make([]jit.ColumnKind, len(cols))}
 	p := &scanProgram{}
+	var rest []optimizer.Expr
 	var walk func(e optimizer.Expr, idx int32)
 	walk = func(e optimizer.Expr, idx int32) {
 		if n := &slab[idx]; n.Kind == ExprBinaryOp && parser.OpCode(n.payload[0]) == parser.OpAnd {
@@ -105,13 +107,21 @@ func planScanProgram(ctx *Context, slab exprTreeSlab, idx int32, qual optimizer.
 			p.conjuncts++
 			return
 		}
-		p.rest = append(p.rest, idx)
+		p.rest, rest = append(p.rest, idx), append(rest, e)
 	}
 	if idx != noExpr {
 		walk(qual, idx)
 	}
 	p.refused = b.refused
 	b.refused = ""
+	if len(rest) > 0 {
+		used := deformScanReadSet(len(cols), rest...)
+		all := make([]bool, len(cols))
+		for i := range all { // nil is all columns
+			all[i] = used == nil && !cols[i].Dropped || i < len(used) && used[i] || i < len(read) && read[i]
+		}
+		read = all
+	}
 	p.extracts = b.section(func() bool { return b.extract(read, p) })
 	if !p.extracts {
 		p.results, p.kinds, p.tstz = nil, nil, nil

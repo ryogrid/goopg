@@ -1,0 +1,235 @@
+package executor
+
+import (
+	"unsafe"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/jit"
+	"github.com/goopg/goopg/internal/storage"
+)
+
+// scanJit is the kernel of a sequential scan (docs/design/jit/03-programs-and-kernels.md
+// §5.1). It judges the visible tuples of a page at once, before the scan returns the first
+// of them, and extracts the columns of those that pass. That is not visible: a kernel
+// raises no error, and the tuples that it leaves to Go are evaluated in their turn.
+type scanJit struct {
+	p      *scanProgram
+	owner  *jit.Context
+	kernel *jit.Kernel // nil until it is compiled
+	state  *jit.State
+
+	usable bool     // the parameters have values for the program
+	judged bool     // sel is about the current page
+	sel    []uint16 // jit.State.Run
+	selAt  int
+	clean  bool // the cells of scanRow that the kernel does not set are NULL
+
+	passed, rejected, redone int64
+}
+
+// jitFilterOnly keeps a kernel that cannot extract all columns of the scan, for the tuples
+// that it rejects. Those that pass are judged once more by the ordinary code.
+const jitFilterOnly = true
+
+const jitScanRole jit.Role = 0
+
+// jitProgram makes the program of the scan, or nil if it has to do without one.
+func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info []colTypeInfo) *scanProgram {
+	switch {
+	case ctx.jit.Flags()&jit.PGJIT_EXPR == 0 || o.plan == nil || o.tbl == nil:
+		return nil
+	case o.sampleSpec != nil || o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 || len(o.schema) > len(o.cols):
+		return nil
+	}
+	switch o.tbl.OID { // their ACLs are rewritten
+	case catalog.TypeRelationId, catalog.AttributeRelationId, catalog.PgDatabaseRelationOID, catalog.LargeObjectMetadataRelationId:
+		return nil
+	}
+	read := make([]bool, len(o.cols))
+	for i := range seqScanSurvivorWidth(o.deformBound, len(o.cols)) {
+		read[i] = (o.readCols == nil || i < len(o.readCols) && o.readCols[i]) && !o.cols[i].Dropped
+	}
+	p, _ := planScanProgram(ctx, slab, idx, o.qual, o.cols, info, read)
+	if p != nil && !p.extracts && !jitFilterOnly {
+		return nil
+	}
+	return p
+}
+
+// openJit is the end of Open. A scan without a qual is compiled at its first page: until
+// then a join can still ask it to defer columns (armDefer).
+func (o *seqScanOp) openJit() error {
+	p := o.jitProgram(o.ctx, o.pfSlab, o.pfIdx, o.colInfo)
+	if p == nil {
+		return nil
+	}
+	o.jit = &scanJit{p: p, owner: o.ctx.jit}
+	if !o.qualSet {
+		return nil
+	}
+	return o.compileJit()
+}
+
+// prepareJit implements jitPreparer.
+func (o *seqScanOp) prepareJit(ctx *Context) error {
+	info := ctx.resolveColTypes(o.cols)
+	if o.plan != nil {
+		applyStoredReads(ctx, o.plan, info)
+	}
+	var slab exprTreeSlab
+	idx := noExpr
+	if o.qualSet && o.qual != nil {
+		idx = slab.buildQual(o.qual, ctx)
+	}
+	p := o.jitProgram(ctx, slab, idx, info)
+	if p == nil {
+		return nil
+	}
+	return jitProviderError(ctx.jit.Prepare(o.plan, jitScanRole, p.prog))
+}
+
+func (o *seqScanOp) compileJit() error {
+	k, err := o.ctx.jitCompile(o.plan, jitScanRole, o.jit.p.prog)
+	if err != nil || k == nil {
+		o.jit = nil
+		return err
+	}
+	o.jit.kernel = k
+	return o.jit.load(o.ctx)
+}
+
+// load gives the kernel the values that the parameters have now, for a scan or a rescan.
+func (s *scanJit) load(ctx *Context) error {
+	s.judged, s.clean = false, false
+	if s.usable = s.p.loadParams(ctx); !s.usable {
+		return nil
+	}
+	if s.state != nil {
+		if len(s.p.params) == 0 {
+			return nil
+		}
+		fits, err := s.state.SetConsts(s.p.values)
+		if err != nil {
+			return jitProviderError(err)
+		}
+		if fits {
+			return nil
+		}
+		s.owner.FreeBlock(s.state)
+		s.state = nil
+	}
+	st, err := s.kernel.NewState(s.p.values)
+	if err != nil {
+		return jitProviderError(err)
+	}
+	s.owner.Own(st)
+	s.state = st
+	return nil
+}
+
+// closeJit frees the state block. The code belongs to the context.
+func (o *seqScanOp) closeJit() {
+	s := o.jit
+	if s == nil {
+		return
+	}
+	o.jit = nil
+	if s.state != nil {
+		s.owner.FreeBlock(s.state)
+	}
+	if s.kernel != nil {
+		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
+	}
+}
+
+// judge runs the kernel for the tuples of a page.
+func (s *scanJit) judge(page storage.Page, vis []visibleTuple) {
+	s.judged = s.usable && len(vis) > 0 && len(vis) <= jit.MaxRows
+	if s.judged {
+		s.sel, s.selAt = s.state.Run(page, unsafe.Pointer(&vis[0]), 0, len(vis)), 0
+	}
+}
+
+// nextJudged goes on to the next tuple that is not rejected. With pagePass it is a row of
+// the scan, in slot; with pageUnknown it is left to the ordinary code, and with pageReject
+// there is none on this page.
+func (o *seqScanOp) nextJudged() (pageVerdict, error) {
+	s := o.jit
+	if !s.judged {
+		s.clean = false
+		return pageUnknown, nil
+	}
+	for s.selAt < len(s.sel) {
+		k := s.selAt
+		s.selAt++
+		o.skipRejected(int(s.sel[k] &^ jit.SelRedo))
+		if s.sel[k]&jit.SelRedo != 0 {
+			s.redone++
+			s.clean = false
+			return pageUnknown, nil
+		}
+		s.passed++
+		if !s.p.extracts {
+			return pageUnknown, nil
+		}
+		if keep, err := o.jitRow(k); keep || err != nil {
+			return pagePass, err
+		}
+	}
+	o.skipRejected(len(o.vis))
+	return pageReject, nil
+}
+
+// skipRejected counts the tuples before the one at index at, which have been rejected.
+func (o *seqScanOp) skipRejected(at int) {
+	n := int64(at - o.visAt)
+	o.visAt = at
+	o.statReturned += n
+	o.jit.rejected += n
+	if o.filterRemoved != nil {
+		*o.filterRemoved += n
+	}
+}
+
+// jitRow makes the row of the tuple in entry k of the selection vector, and evaluates the
+// conditions that are not in the program.
+func (o *seqScanOp) jitRow(k int) (keep bool, err error) {
+	s := o.jit
+	v := &o.vis[o.visAt]
+	o.visAt++
+	o.curSlot = v.slot + 1
+	bound := seqScanSurvivorWidth(o.deformBound, len(o.cols))
+	if o.scanRow == nil {
+		o.scanRow, o.scanSlot = acquireRow(len(o.cols)), nil
+	}
+	if !s.clean {
+		clear(o.scanRow)
+		if seqScanDeformPoison {
+			poisonDeformTail(o.scanRow, 0)
+		}
+		s.clean = true
+	}
+	for i, col := range s.p.results {
+		o.scanRow[col] = s.p.jitDatum(s.state, i, k, o.activePage, o.sctx)
+	}
+	assertRowShapeInline("seqScanOp", o.schema, len(o.scanRow))
+	o.slot.schema, o.slot.row = o.schema, o.scanRow
+	o.slot.hasCTID, o.slot.ctidBlock, o.slot.ctidOff = true, uint32(o.curBlock), v.slot
+	o.statReturned++
+	for _, idx := range s.p.rest {
+		d, err := evalFastExpr(o.pfSlab, idx, &o.slot, o.ctx)
+		if err != nil {
+			return false, err
+		}
+		if d.Kind != KindBool || !d.BoolValue() {
+			if o.filterRemoved != nil {
+				*o.filterRemoved++
+			}
+			return false, nil
+		}
+	}
+	if !o.borrowRows {
+		o.slot.row = cloneRowOwnedPrefixRoom(o.scanRow, bound, 0)
+	}
+	return true, nil
+}
