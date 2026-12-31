@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
@@ -23,11 +24,9 @@ func TestPort_PostgresFdwMixedShards(t *testing.T) {
 	tapnode.Available(t, repo)
 	bin := postgresFdwBin(t, repo)
 	dir := t.TempDir()
-	goopg := filepath.Join(dir, "goopg")
-	build := exec.Command("go", "build", "-o", goopg, "./cmd/goopg")
-	build.Dir = repo
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
+	goopg, err := serverbin.Path(repo)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var ports []string
 	for range 4 {

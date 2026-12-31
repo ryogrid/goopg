@@ -126,6 +126,11 @@ go test -cover ./...                            # coverage summary
 make ralph-state-guard
 ```
 
+The cluster tests build `./cmd/goopg` once per test process.
+`GOOPG_TEST_BINARY=<path>` makes them, and `scripts/tpcds-sf025-regression.sh`,
+run another server binary, e.g. `bin/goopg-jit`. `go test` does not see that the
+file changed: use `-count=1` after a rebuild.
+
 Integration tests that need a real `psql`/`pgbench` belong under
 `internal/<subsystem>/...` next to the code they exercise, gated by a build
 tag (`//go:build integration`) so the default `go test ./...` stays fast.
