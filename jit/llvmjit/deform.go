@@ -349,6 +349,11 @@ func (x *exprState) column(n int, class jit.Class, output bool) regValue {
 			days := x.SExt(load(x.i32), x.i64, "")
 			x.unless(x.cmp(llvm.IntUGE, x.sub(days, x.c(minDateDay)), x.c(endDateDay-minDateDay)), x.redo)
 			v.val = x.Mul(days, x.c(usecsPerDay), "")
+		case jit.ColumnNumeric:
+			x.unless(x.cmp(llvm.IntSLT, c.len, x.c(0)), x.redo)
+			var ok value
+			v.val, v.aux, ok = x.call3(x.decodeNumeric(), x.at(d.base, c.off), c.len)
+			x.unless(x.not(ok), x.redo)
 		default:
 			v.val = plain()
 		}

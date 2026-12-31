@@ -19,11 +19,11 @@ func supports(p *jit.KernelProgram) bool {
 		case jit.EEOP_DONE_RETURN, jit.EEOP_SCAN_FETCHSOME, jit.EEOP_CONST, jit.EEOP_PARAM_EXEC, jit.EEOP_PARAM_EXTERN,
 			jit.EEOP_NULLTEST_ISNULL, jit.EEOP_NULLTEST_ISNOTNULL, jit.EEOP_QUAL:
 		case jit.EEOP_SCAN_VAR:
-			if c := p.Regs[s.Out]; c == jit.ClassDec || c == jit.ClassStr {
+			if p.Regs[s.Out] == jit.ClassStr {
 				return false
 			}
 		case jit.EEOP_FUNCEXPR_STRICT_1, jit.EEOP_FUNCEXPR_STRICT_2:
-			if c := p.Regs[s.Args[0]]; c == jit.ClassDec || c == jit.ClassStr || p.Regs[s.Out] == jit.ClassDec {
+			if p.Regs[s.Args[0]] == jit.ClassStr {
 				return false
 			}
 		default:
@@ -313,14 +313,21 @@ func (x *exprState) constant(n int) regValue {
 
 func (x *exprState) callFn1(s *jit.Step, class jit.Class, a *regValue) regValue {
 	switch s.Fn {
+	case jit.FnIntToDec:
+		return regValue{null: a.null, val: a.val, aux: x.c32(0)}
 	case jit.FnNeg:
-		return x.arithmetic("ssub", class, s.Width, a.null, x.c(0), a.val)
+		v := x.arithmetic("ssub", class, s.Width, a.null, x.c(0), a.val)
+		v.aux = a.aux
+		return v
 	}
 	panic(fmt.Sprintf("function %d", s.Fn))
 }
 
 func (x *exprState) callFn2(s *jit.Step, class jit.Class, a, b *regValue) regValue {
 	null := x.or(a.null, b.null)
+	if class == jit.ClassDec {
+		return x.strict(null, x.p.Regs[s.Out], func() regValue { return x.decimal2(s.Fn, a, b) })
+	}
 	if s.Fn.IsComparison() {
 		return regValue{null: null, val: x.cmp(intPred(s.Fn), a.val, b.val)}
 	}

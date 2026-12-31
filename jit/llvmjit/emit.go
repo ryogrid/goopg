@@ -202,6 +202,11 @@ func phiOf[T llvm.Kind](e *emitter, edges ...edgeOf[T]) llvm.Value[T] {
 	return phi.Value
 }
 
+// cycle completes a phi at the start of a loop.
+func cycle(phi ir.Phi[llvm.IntT], first, next edge) {
+	phi.AddIncoming(ir.Incoming[llvm.IntT]{Value: first.val, Block: first.from}, ir.Incoming[llvm.IntT]{Value: next.val, Block: next.from})
+}
+
 // withOverflow is op, one of sadd, ssub and smul, on i64.
 func (e *emitter) withOverflow(op string, a, b value) (result, overflow value) {
 	in, _ := ir.FindIntrinsic("llvm." + op + ".with.overflow")

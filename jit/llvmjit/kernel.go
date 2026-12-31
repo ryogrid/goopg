@@ -105,11 +105,8 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, flags jit.
 	nselNext := e.phi(edge{selected, k.pass}, edge{selected, k.redo}, edge{k.nsel, k.reject})
 	iNext := e.add(i.Value, e.c(1))
 	e.CondBr(e.cmp(llvm.IntULT, iNext, count), loop, done)
-	incoming := func(p ir.Phi[llvm.IntT], start0, next0 value) {
-		p.AddIncoming(ir.Incoming[llvm.IntT]{Value: start0, Block: start}, ir.Incoming[llvm.IntT]{Value: next0, Block: next})
-	}
-	incoming(i, first, iNext)
-	incoming(nsel, nsel0, nselNext)
+	cycle(i, edge{first, start}, edge{iNext, next})
+	cycle(nsel, edge{nsel0, start}, edge{nselNext, next})
 
 	e.MoveToEnd(done)
 	n := e.phi(edge{nsel0, start}, edge{nselNext, next})
