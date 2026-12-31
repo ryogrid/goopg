@@ -34,7 +34,7 @@ func runScan(t *testing.T, ctx *Context, sql string, limit int, borrow bool, nex
 		return r, nil
 	}
 	o := scans[0]
-	o.borrowRows = borrow
+	o.borrowRows, o.agg = borrow, nil
 	removed := int64(0)
 	o.setFilterRemoveCounter(&removed)
 	for range 2 {
@@ -353,7 +353,9 @@ func TestJitScanExplain(t *testing.T) {
 	for sql, want := range map[string]string{
 		"SELECT i4 FROM jq WHERE n > 1":                         "Functions: 2",
 		"SELECT i4 FROM jq":                                     "Functions: 2",
-		"SELECT count(*) FROM jq":                               "",
+		"SELECT count(*) FROM jq":                               "Functions: 1",
+		"SELECT count(*) FROM jq WHERE i4 = 1":                  "Functions: 3",
+		"SELECT max(f) FROM jq":                                 "",
 		"SELECT i4 FROM jq WHERE x LIKE 'a%'":                   "Functions: 2",
 		"SELECT i4 FROM jq a WHERE i4 > (SELECT max(b) FROM w)": "Functions: 4",
 		"SELECT f FROM jq":                                      "",
@@ -416,6 +418,42 @@ func TestJitScanCompiledAtFirstPage(t *testing.T) {
 			t.Errorf("%s: %d rows and %d kernels, want %d and %d", x.sql, len(rows), n, x.rows, x.kernels)
 		}
 	}
+}
+
+// So does an aggregate, whose kernel must not be given up for these tuples, and none of
+// what the first kernel has aggregated is lost.
+func TestJitAggNullsFromTheMiddle(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	runSQL(t, ctx, "CREATE TABLE late (id int, a int, n numeric(9,2))")
+	runSQL(t, ctx, "INSERT INTO late SELECT i, CASE WHEN i < 1000 OR i % 2 = 0 THEN i END, i / 4.0 FROM generate_series(1, 9000) i")
+	k, on, off := useAggKernels(t, ctx)
+	old := jitNullTuples
+	defer func() { jitNullTuples = old }()
+	for _, sql := range []string{
+		"SELECT count(*), count(a), sum(a), sum(n), min(n), max(n), min(id), max(id) FROM late",
+		"SELECT count(*), sum(id), avg(n) FROM late WHERE id * 2 > 7 AND (a > 3 OR a IS NULL)",
+	} {
+		off()
+		want, ok := runJitAgg(t, ctx, sql)
+		if !ok {
+			t.Fatal(sql)
+		}
+		on()
+		var taken []int64
+		for _, limit := range []int64{1 << 40, 200, 700, 1000, 1500} {
+			jitNullTuples = limit
+			k.reset()
+			got, _ := runJitAgg(t, ctx, sql)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: limit %d: with JIT\n%s\nwithout\n%s", sql, limit, got, want)
+			}
+			taken = append(taken, k.taken.Load())
+		}
+		if slices.Min(taken[1:]) < taken[0]+2000 {
+			t.Errorf("%s: %d rows from the first kernel alone, %d with a second one", sql, taken[0], taken[1:])
+		}
+	}
+	off()
 }
 
 // Statements that differ only in their literals share a kernel, one after the other, and

@@ -97,6 +97,62 @@ func randomProgram(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 	return g.p, g.values
 }
 
+// randomAgg makes a program with aggregates.
+func randomAgg(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
+	results := sh.results
+	sh.results = 0
+	kp, values := randomProgram(r, sh)
+	g := &generator{Rand: r, p: kp, values: values, fetched: len(kp.Columns)}
+	g.p.Kind = jit.KernelAgg
+	g.p.Steps = g.p.Steps[:len(g.p.Steps)-1]
+	if g.fetched == 0 {
+		g.p.Columns = []jit.Column{randomColumn(r), randomColumn(r)}
+		g.fetch(2)
+	}
+	var trans []jit.Step
+	for n := range 1 + r.Intn(results) {
+		a := jit.Agg{Fn: jit.AggFn(r.Intn(5))}
+		switch a.Fn {
+		case jit.AggCount:
+			a.Class = jit.ClassBool
+		case jit.AggSum:
+			a.Class = pick(r, []jit.Class{jit.ClassInt, jit.ClassDec, jit.ClassDec})
+		case jit.AggMin, jit.AggMax:
+			a.Class = pick(r, []jit.Class{jit.ClassInt, jit.ClassTime, jit.ClassDec})
+		}
+		s := jit.Step{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: n}
+		if a.Class != jit.ClassNone {
+			s.Args[0] = g.expr(a.Class, r.Intn(2))
+		}
+		g.p.Aggs = append(g.p.Aggs, a)
+		trans = append(trans, s)
+	}
+	for _, s := range trans {
+		g.step(s)
+	}
+	g.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
+	return g.p, g.values
+}
+
+// randomState is a state of the aggregate before a page, often near an overflow.
+func randomState(r *rand.Rand, a jit.Agg) (st jit.AggState) {
+	if r.Intn(4) == 0 {
+		return st
+	}
+	st.Count = int64(1 + r.Intn(1000))
+	switch {
+	case a.Fn == jit.AggCountStar || a.Fn == jit.AggCount:
+	case a.Class == jit.ClassDec:
+		d := randomDecimal(r)
+		st.Val, st.Scale = d.Mantissa, d.Scale
+	case a.Class == jit.ClassTime:
+		st.Val = randomDay(r) * 86400000000
+	default:
+		st.Val = randomInt(r)
+	}
+	return st
+}
+
 // randomJoin makes a program for a join. Its columns are all there from the start.
 func randomJoin(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 	g := &generator{Rand: r}
@@ -292,6 +348,8 @@ func (g *generator) expr(class jit.Class, depth int) jit.Reg {
 	if depth > 0 && (class == jit.ClassInt || class == jit.ClassDec) && g.Intn(2) == 0 {
 		s := jit.Step{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: pick(g.Rand, []jit.Fn{jit.FnAdd, jit.FnSub, jit.FnMul}), Width: pick(g.Rand, []uint8{2, 4, 8, 8})}
 		switch n := g.Intn(8); {
+		case n == 1 && class == jit.ClassInt:
+			s = jit.Step{Op: jit.EEOP_FUNCEXPR_STRICT_1, Fn: jit.FnIntToInt, Width: s.Width, Args: [2]jit.Reg{g.expr(class, depth-1)}}
 		case n == 0:
 			s = jit.Step{Op: jit.EEOP_FUNCEXPR_STRICT_1, Fn: jit.FnNeg, Width: s.Width, Args: [2]jit.Reg{g.expr(class, depth-1)}}
 		case n == 1 && class == jit.ClassDec:

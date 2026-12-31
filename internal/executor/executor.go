@@ -273,6 +273,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		aggOp := newAggregateOp(p, child)
 		aggOp.retainOwned = borrowsScan || readsJoinCells(p.Child)
+		aggOp.offerJit(child)
 		return maybeInstrument(p, aggOp, scope), nil
 	case *optimizer.WindowAgg:
 		child, err := buildNode(p.Child, deformBoundFull, scope)

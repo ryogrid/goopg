@@ -33,6 +33,7 @@ type scanJit struct {
 	clean  bool // the cells of scanRow that the kernel does not set are NULL
 
 	passed, rejected, redone int64
+	given                    int64 // of redone, those that count for giving up an aggregate
 }
 
 // jitFilterOnly keeps a kernel that cannot extract all columns of the scan, for the tuples
@@ -63,6 +64,13 @@ func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info 
 	switch o.tbl.OID { // their ACLs are rewritten
 	case catalog.TypeRelationId, catalog.AttributeRelationId, catalog.PgDatabaseRelationOID, catalog.LargeObjectMetadataRelationId:
 		return nil
+	}
+	if o.agg != nil {
+		p, refused := planAggProgram(ctx, slab, idx, o.qual, o.cols, info, o.agg)
+		if p != nil {
+			return p
+		}
+		jit.Logger().Debug("no JIT kernel for the aggregate over a sequential scan", "table", o.tbl.Name, "refused", refused)
 	}
 	read := make([]bool, len(o.cols))
 	for i := range seqScanSurvivorWidth(o.deformBound, len(o.cols)) {
@@ -145,7 +153,7 @@ func (o *seqScanOp) awaitJit() error {
 		o.jit = nil
 		return nil
 	}
-	return s.use(o.ctx, k)
+	return o.useKernel(k)
 }
 
 // widenJit replaces a narrow kernel if too many tuples are not for it.
@@ -163,20 +171,26 @@ func (o *seqScanOp) widenJit() error {
 		}
 	}
 	if k, _ := s.entry.Kernel(); k != s.kernel {
-		return s.use(o.ctx, k)
+		return o.useKernel(k)
 	}
 	return nil
 }
 
-// use takes the kernel from the current page on.
-func (s *scanJit) use(ctx *Context, k *jit.Kernel) error {
+// useKernel takes the kernel from the current page on.
+func (o *seqScanOp) useKernel(k *jit.Kernel) error {
+	s := o.jit
+	if s.p.agg {
+		if err := o.agg.take(); err != nil {
+			return err
+		}
+	}
 	if s.state != nil {
 		s.owner.FreeBlock(s.state)
 		s.state = nil
 	}
 	p, ok := k.Program.(*jit.KernelProgram)
 	s.kernel, s.narrow = k, ok && p.RedoBitmaps()
-	return s.load(ctx)
+	return s.load(o.ctx)
 }
 
 // load gives the kernel the values that the parameters have now, for a scan or a rescan.
@@ -219,13 +233,13 @@ func (o *seqScanOp) closeJit() {
 		s.owner.FreeBlock(s.state)
 	}
 	if s.kernel != nil {
-		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
+		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "aggregates", len(s.p.prog.Aggs), "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
 	}
 }
 
 // judge runs the kernel for the tuples of a page.
 func (s *scanJit) judge(page storage.Page, vis []visibleTuple) {
-	s.judged = s.usable && len(vis) > 0 && len(vis) <= jit.MaxRows
+	s.judged = s.usable && !s.p.agg && len(vis) > 0 && len(vis) <= jit.MaxRows
 	if s.judged {
 		s.sel, s.selAt = s.state.Run(page, unsafe.Pointer(&vis[0]), 0, len(vis)), 0
 	}
@@ -236,6 +250,9 @@ func (s *scanJit) judge(page storage.Page, vis []visibleTuple) {
 // there is none on this page.
 func (o *seqScanOp) nextJudged() (pageVerdict, error) {
 	s := o.jit
+	if s.p.agg {
+		return o.absorb()
+	}
 	if !s.judged {
 		s.clean = false
 		return pageUnknown, nil

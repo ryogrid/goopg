@@ -15,7 +15,7 @@ import (
 // where input is the page, rows an array of Row, and st the state block (join.go says what
 // they are for a join). It judges the
 // rows first to count-1 and returns the index of the row behind the last one that it has
-// done: count, except for the kernels that stop at a redo row.
+// done: count, except that KernelAgg stops at a redo row.
 
 const (
 	// PageSize is BLCKSZ.
@@ -38,7 +38,7 @@ type Row struct {
 // StateHeader is the beginning of a state block.
 type StateHeader struct {
 	First, Count int32 // the rows to judge
-	NSel         int32 // the entries of the selection vector
+	NSel         int32 // the entries of the selection vector, or of KernelAgg the rows that passed
 	Stop         int32 // what the kernel returned
 }
 
@@ -59,6 +59,15 @@ type constEntry struct {
 	_     uint8
 }
 
+// AggState is the state of an aggregate in a state block (AggStatePerGroupData), all 0
+// before its first value.
+type AggState struct {
+	Count int64 // the values that it has got
+	Val   int64 // sum, minimum or maximum: integer, microseconds or mantissa
+	Scale int32 // of a ClassDec: the largest of all values, or that of the minimum or maximum
+	_     int32
+}
+
 // strEntry is an element of a list of strings: where in the block it is.
 type strEntry struct{ Off, Len uint32 }
 
@@ -67,6 +76,7 @@ const (
 	headerSize     = 16
 	constEntrySize = 16
 	strEntrySize   = 8
+	aggStateSize   = 24
 )
 
 // The provider reads these structures by offset.
@@ -77,6 +87,7 @@ var (
 	_ [constEntrySize]byte = [unsafe.Sizeof(constEntry{})]byte{}
 	_ [14]byte             = [unsafe.Offsetof(constEntry{}.Null)]byte{}
 	_ [strEntrySize]byte   = [unsafe.Sizeof(strEntry{})]byte{}
+	_ [aggStateSize]byte   = [unsafe.Sizeof(AggState{})]byte{}
 )
 
 // Layout says where the parts of a state block are, as offsets from its start. It is the
@@ -85,6 +96,7 @@ type Layout struct {
 	Consts  int // constEntry of each constant
 	Sel     int // uint16[MaxRows], or [BlockRows] for a join: index of the row, with SelRedo
 	Results []ResultLayout
+	Aggs    int // AggState of each aggregate
 	Data    int // the elements of lists and the bytes of strings, in no fixed order
 }
 
@@ -110,7 +122,10 @@ func (p *KernelProgram) maxRows() int {
 func (p *KernelProgram) Layout() Layout {
 	l := Layout{Consts: headerSize, Results: make([]ResultLayout, len(p.Results))}
 	l.Sel = l.Consts + constEntrySize*len(p.Consts)
-	at := align8(l.Sel + 2*p.maxRows())
+	at := l.Sel
+	if p.Kind != KernelAgg {
+		at = align8(at + 2*p.maxRows())
+	}
 	for i := range l.Results {
 		r := &l.Results[i]
 		r.Val = at
@@ -118,7 +133,8 @@ func (p *KernelProgram) Layout() Layout {
 		r.Null = align8(r.Aux + 4*MaxRows)
 		at = align8(r.Null + MaxRows)
 	}
-	l.Data = at
+	l.Aggs = at
+	l.Data = at + aggStateSize*len(p.Aggs)
 	return l
 }
 
@@ -316,13 +332,42 @@ func (s *State) Run(page []byte, rows unsafe.Pointer, first, count int) []uint16
 }
 
 func (s *State) call(input []byte, rows unsafe.Pointer, first, count int) []uint16 {
+	stop, n := s.callKernel(input, rows, first, count)
+	if stop != count {
+		panic(fmt.Sprintf("jit: the kernel stopped at %d of %d", stop, count))
+	}
+	return unsafe.Slice((*uint16)(unsafe.Pointer(&s.block[s.layout.Sel])), n)
+}
+
+func (s *State) callKernel(input []byte, rows unsafe.Pointer, first, count int) (stop, nsel int) {
 	h := (*StateHeader)(unsafe.Pointer(&s.block[0]))
 	*h = StateHeader{First: int32(first), Count: int32(count)}
-	stop := s.kernel.Code.Call(input, rows, s.block)
-	if n := int(h.NSel); int(stop) != count || h.Stop != stop || n < 0 || n > count-first {
-		panic(fmt.Sprintf("jit: the kernel returned %d with the state %+v", stop, *h))
+	ret := s.kernel.Code.Call(input, rows, s.block)
+	stop, nsel = int(ret), int(h.NSel)
+	if h.Stop != ret || stop < first || stop > count || nsel < 0 || nsel > stop-first {
+		panic(fmt.Sprintf("jit: the kernel returned %d with the state %+v", ret, *h))
 	}
-	return unsafe.Slice((*uint16)(unsafe.Pointer(&s.block[s.layout.Sel])), h.NSel)
+	return stop, nsel
+}
+
+// RunAgg aggregates the tuples rows[first:count] of the page up to the first that the
+// executor has to process, at index stop, or all. passed is the number of those before
+// stop that were not rejected. The states go on from one call to the next.
+func (s *State) RunAgg(page []byte, rows unsafe.Pointer, first, count int) (stop, passed int) {
+	if len(page) != PageSize || first < 0 || first > count || count > MaxRows {
+		panic(fmt.Sprintf("jit: rows %d to %d of a page of %d bytes", first, count, len(page)))
+	}
+	return s.callKernel(page, rows, first, count)
+}
+
+// Aggs are the states of the aggregates in the block. The caller can change them between
+// two calls.
+func (s *State) Aggs() []AggState {
+	n := len(s.kernel.Program.(*KernelProgram).Aggs)
+	if n == 0 {
+		return nil
+	}
+	return unsafe.Slice((*AggState)(unsafe.Pointer(&s.block[s.layout.Aggs])), n)
 }
 
 // Result returns the output column i.

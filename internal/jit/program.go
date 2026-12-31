@@ -105,6 +105,7 @@ const (
 	EEOP_BOOLTEST_IS_FALSE               //
 	EEOP_BOOLTEST_IS_NOT_FALSE           //
 	EEOP_SCALARARRAYOP                   // Out = Args[0] = ANY (list Num), or <> ALL if Negate
+	EEOP_AGG_PLAIN_TRANS                 // the new state of aggregate Num, from Args[0] (Agg)
 	numOps
 )
 
@@ -125,6 +126,7 @@ const (
 	FnMul         //
 	FnNeg         // unary minus
 	FnIntToDec    // the cast int8 to numeric, with scale 0
+	FnIntToInt    // the cast of an integer to one of the width
 	numFns
 )
 
@@ -163,12 +165,33 @@ const (
 // Sorted reports whether c is a list whose length the code does not know.
 func (c Const) Sorted() bool { return c.Elems == listSorted }
 
+// AggFn is the transition function of an aggregate.
+type AggFn uint8
+
+const (
+	AggCountStar AggFn = iota // counts all rows, without an argument
+	AggCount                  // counts the rows for which the argument, a bool, is true
+	AggSum                    // of integers or decimals, with their number: also for avg
+	AggMin                    // the later one of two that are equal, as decimals can differ in the scale
+	AggMax                    //
+	numAggFns
+)
+
+// Agg is an aggregate of the program. All but AggCountStar are strict. The step
+// EEOP_AGG_PLAIN_TRANS computes the new state in registers. It is stored when the row
+// passes, so that a redo in a later step finds all states without the row.
+type Agg struct {
+	Fn    AggFn
+	Class Class // of the argument, ClassNone without one
+}
+
 // KernelKind is the kind of loop around a program (03 §5).
 type KernelKind uint8
 
 const (
 	KernelScan KernelKind = iota // K1: filter the tuples of a page and extract columns
 	KernelJoin                   // K4: the join filter for an outer row and a block of inner rows
+	KernelAgg                    // K2: filter the tuples of a page and aggregate them
 	numKernelKinds
 )
 
@@ -178,6 +201,7 @@ const (
 	MaxListElems     = 4096 // of all IN lists together
 	MaxColumns       = 200
 	MaxResults       = 64
+	MaxAggs          = 64
 	MaxOptimized     = 16 // columns up to which PGJIT_OPT3 has an effect: 0.1 s for 16, 0.6 s for 64
 	MaxNumericDigits = 5  // base-10000 digits that a kernel reads; more give redo
 	MaxNumericScale  = 16383
@@ -195,6 +219,7 @@ type KernelProgram struct {
 	Regs    []Class
 	Steps   []Step
 	Results []Reg // the output columns of a row that passes, each set by EEOP_SCAN_VAR
+	Aggs    []Agg // of KernelAgg
 
 	// NoBitmap makes less code, which leaves tuples with a null bitmap to redo. It is not
 	// part of the key: programs that differ only in this share an Entry.
@@ -217,17 +242,21 @@ func NewKernelProgram(p KernelProgram) (*KernelProgram, error) {
 func (p *KernelProgram) Key() string { return p.key }
 
 // Functions implements Program. PostgreSQL has one function for the qual, or without one
-// for the projection, and one that deforms the tuple for it.
+// for the projection, and one that deforms the tuple for it. An aggregate has one more
+// for the transitions.
 func (p *KernelProgram) Functions() (expressions, deforms int) {
-	if len(p.Columns) > 0 && p.Kind == KernelScan {
+	if len(p.Columns) > 0 && p.Kind != KernelJoin {
 		deforms = 1
+	}
+	if p.Kind == KernelAgg && slices.ContainsFunc(p.Steps, func(s Step) bool { return s.Op == EEOP_QUAL }) {
+		return 2, deforms
 	}
 	return 1, deforms
 }
 
 // RedoBitmaps reports whether NoBitmap has an effect.
 func (p *KernelProgram) RedoBitmaps() bool {
-	return p.NoBitmap && p.Kind == KernelScan && len(p.Columns) > 0
+	return p.NoBitmap && p.Kind != KernelJoin && len(p.Columns) > 0
 }
 
 func (p *KernelProgram) makeKey() string {
@@ -269,6 +298,9 @@ func (p *KernelProgram) makeKey() string {
 	for _, r := range p.Results {
 		num(int(r))
 	}
+	for _, a := range p.Aggs { // up to the end
+		b = append(b, byte(a.Fn), byte(a.Class))
+	}
 	return string(b)
 }
 
@@ -297,8 +329,11 @@ func (p *KernelProgram) validate() error {
 		return fmt.Errorf("the last step is not EEOP_DONE_RETURN")
 	}
 	join := p.Kind == KernelJoin
-	if join && len(p.Results) > 0 {
-		return fmt.Errorf("results of a join filter")
+	if p.Kind != KernelScan && len(p.Results) > 0 {
+		return fmt.Errorf("results of a kernel that has none")
+	}
+	if agg := p.Kind == KernelAgg; agg != (len(p.Aggs) > 0) || len(p.Aggs) > MaxAggs {
+		return fmt.Errorf("%d aggregates", len(p.Aggs))
 	}
 	for i, c := range p.Columns {
 		if join && c.Kind < numColumnKinds && c == (Column{Kind: c.Kind}) {
@@ -326,7 +361,7 @@ func (p *KernelProgram) validate() error {
 	set := make(regSet, (len(p.Regs)+63)/64) // on the way to the current step
 	jumped := make([]regSet, len(p.Steps))   // on the jumps to a step
 	reached := true
-	fetched, maxJump := 0, 0
+	fetched, maxJump, aggs := 0, 0, 0
 	if join {
 		fetched = len(p.Columns)
 	}
@@ -346,6 +381,12 @@ func (p *KernelProgram) validate() error {
 		}
 		if err := p.validateStep(&s, i, set, &fetched, maxJump); err != nil {
 			return fmt.Errorf("step %d (%+v): %w", i, s, err)
+		}
+		if s.Op == EEOP_AGG_PLAIN_TRANS {
+			if s.Num != aggs || i < maxJump {
+				return fmt.Errorf("step %d for aggregate %d after %d, or conditional", i, s.Num, aggs)
+			}
+			aggs++
 		}
 		if s.jumps() {
 			if s.Jump <= i || s.Jump >= len(p.Steps) {
@@ -380,6 +421,9 @@ func (p *KernelProgram) validate() error {
 		if (s.writes() || s.isBoolStep()) && anynull.has(s.Out) {
 			return fmt.Errorf("step %d writes to an anynull", i)
 		}
+	}
+	if aggs != len(p.Aggs) {
+		return fmt.Errorf("%d aggregates, %d steps for them", len(p.Aggs), aggs)
 	}
 	if fetched != len(p.Columns) {
 		return fmt.Errorf("%d columns, %d fetched", len(p.Columns), fetched)
@@ -463,7 +507,7 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 	}
 	switch s.Op {
 	case EEOP_SCAN_FETCHSOME, EEOP_SCAN_VAR:
-		if p.Kind != KernelScan {
+		if p.Kind == KernelJoin {
 			return fmt.Errorf("there is no tuple")
 		}
 	case EEOP_INNER_VAR, EEOP_OUTER_VAR:
@@ -504,6 +548,8 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 			return first(arg(0, ClassInt, ClassDec), out(class(s.Args[0])), s.checkWidth(class(s.Out)))
 		case FnIntToDec:
 			return first(arg(0, ClassInt), out(ClassDec))
+		case FnIntToInt:
+			return first(arg(0, ClassInt), out(ClassInt), s.checkWidth(ClassInt))
 		}
 		return fmt.Errorf("function %d", s.Fn)
 	case EEOP_FUNCEXPR_STRICT_2:
@@ -552,8 +598,35 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 			return fmt.Errorf("nothing to trim")
 		}
 		return first(arg(0, p.Consts[s.Num].Class), out(ClassBool))
+	case EEOP_AGG_PLAIN_TRANS:
+		if s.Num < 0 || s.Num >= len(p.Aggs) {
+			return fmt.Errorf("no such aggregate")
+		}
+		return p.Aggs[s.Num].validate(arg)
 	}
 	return fmt.Errorf("unknown operation")
+}
+
+// validate checks a, where arg checks the class of argument i.
+func (a Agg) validate(arg func(i int, want ...Class) error) error {
+	ok := false
+	switch a.Fn {
+	case AggCountStar:
+		if a.Class != ClassNone {
+			return fmt.Errorf("an argument of count(*)")
+		}
+		return nil
+	case AggCount:
+		ok = a.Class == ClassBool
+	case AggSum:
+		ok = a.Class == ClassInt || a.Class == ClassDec
+	case AggMin, AggMax:
+		ok = a.Class == ClassInt || a.Class == ClassDec || a.Class == ClassTime
+	}
+	if !ok {
+		return fmt.Errorf("aggregate %+v", a)
+	}
+	return arg(0, a.Class)
 }
 
 func (s *Step) checkWidth(c Class) error {

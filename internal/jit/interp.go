@@ -77,13 +77,36 @@ func (c *interpreted) Call(page []byte, rows unsafe.Pointer, block []byte) int32
 	if c.p.Kind == KernelJoin {
 		r.inner = unsafe.Slice((*BlockColumn)(rows), len(c.p.Columns))
 	}
+	var states []AggState
+	if c.p.Kind == KernelAgg {
+		states = unsafe.Slice((*AggState)(unsafe.Pointer(&block[c.layout.Aggs])), len(c.p.Aggs))
+	}
+	stop := st.Count
+rows:
 	for i := st.First; i < st.Count; i++ {
 		if r.at = int(i); r.inner == nil {
 			r.row = (*Row)(unsafe.Add(rows, r.at*rowSize))
 		}
+		skip := c.p.RedoBitmaps() && r.row.Bitmap != 0
+		if c.p.Kind == KernelAgg {
+			if skip {
+				stop = i
+				break rows
+			}
+			r.aggs = append(r.aggs[:0], states...)
+			switch r.eval() {
+			case redo:
+				stop = i
+				break rows
+			case pass:
+				copy(states, r.aggs)
+				st.NSel++
+			}
+			continue
+		}
 		sel := block[c.layout.Sel+2*int(st.NSel):]
 		verdict := redo
-		if !c.p.RedoBitmaps() || r.row.Bitmap == 0 {
+		if !skip {
 			verdict = r.eval()
 		}
 		switch verdict {
@@ -106,8 +129,8 @@ func (c *interpreted) Call(page []byte, rows unsafe.Pointer, block []byte) int32
 			st.NSel++
 		}
 	}
-	st.Stop = st.Count
-	return st.Count
+	st.Stop = stop
+	return stop
 }
 
 func b2i(b bool) uint8 {
@@ -132,6 +155,7 @@ type rowRun struct {
 	page   []byte // or the strings of a JoinBlock
 	block  []byte
 	regs   []regValue
+	aggs   []AggState // as they are if the row passes
 
 	at    int
 	inner []BlockColumn // of a join
@@ -271,10 +295,53 @@ func (r *rowRun) eval() verdict {
 			}
 			r.regs[s.Out] = v
 
+		case EEOP_AGG_PLAIN_TRANS:
+			if agg, st := r.p.Aggs[s.Num], &r.aggs[s.Num]; agg.Fn == AggCountStar {
+				st.Count++
+			} else if !st.advance(agg, r.regs[s.Args[0]]) {
+				return redo
+			}
+
 		default:
 			panic(fmt.Sprintf("jit: step %d has the operation %d", i, s.Op))
 		}
 	}
+}
+
+// advance is the transition for the argument a. It is false if the new state does not fit.
+func (st *AggState) advance(agg Agg, a regValue) (ok bool) {
+	switch {
+	case a.null || agg.Fn == AggCount && a.val == 0:
+		return true
+	case agg.Fn == AggCount:
+		st.Count++
+		return true
+	case st.Count == 0:
+		st.Val, st.Scale = a.val, a.aux
+		st.Count++
+		return true
+	}
+	old, v := regValue{val: st.Val, aux: st.Scale}, a
+	if agg.Class == ClassDec && !align(&old, &v) {
+		return false
+	}
+	switch agg.Fn {
+	case AggSum:
+		if st.Val, ok = addInt64(old.val, v.val); !ok {
+			return false
+		}
+		st.Scale = v.aux
+	case AggMin:
+		if v.val <= old.val {
+			st.Val, st.Scale = a.val, a.aux
+		}
+	case AggMax:
+		if v.val >= old.val {
+			st.Val, st.Scale = a.val, a.aux
+		}
+	}
+	st.Count++
+	return true
 }
 
 func boolean(b bool) regValue { return regValue{val: int64(b2i(b))} }
@@ -561,6 +628,8 @@ func callFn1(s *Step, class Class, a regValue) (regValue, bool) {
 	switch s.Fn {
 	case FnIntToDec:
 		return regValue{val: a.val}, true
+	case FnIntToInt:
+		return a, fits(a.val, s.Width)
 	case FnNeg:
 		v, ok := subInt64(0, a.val)
 		return regValue{val: v, aux: a.aux}, ok && (class != ClassInt || fits(v, s.Width))

@@ -897,6 +897,7 @@ type seqScanOp struct {
 	slot MaterializedSlot
 
 	jit *scanJit // nil without a kernel
+	agg *aggJit  // of an aggregate above that takes rows from a kernel, or nil
 
 	// statReturned counts visible tuples this scan has yielded; recorded into
 	// cumulative relation stats (numscans + tuples_returned) at Close.
