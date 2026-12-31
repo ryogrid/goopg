@@ -721,7 +721,7 @@ func (s explainStructure) finish(parent, n *explainPlanNode) {
 	}
 }
 
-func (s explainStructure) costs() bool { return !s.opts.Set.Costs || s.opts.Costs }
+func (s explainStructure) costs() bool { return explainShowsCosts(s.opts) }
 
 // counts adds the counters of EXPLAIN ANALYZE that are zero.
 func (s explainStructure) counts(n *explainPlanNode, node string) {
@@ -818,9 +818,14 @@ func (o *explainOp) structure(ctx *Context, opts parser.ExplainOptions, summary 
 	}
 	if opts.Analyze {
 		query.add("Triggers", explainList{element: "Trigger"})
-		if summary {
-			query.add("Execution Time", ms(execNs))
+	}
+	if s.costs() {
+		if g := explainJITGroup(ctx.jit, opts.Analyze && s.timing); g != nil {
+			query.add("JIT", g)
 		}
+	}
+	if opts.Analyze && summary {
+		query.add("Execution Time", ms(execNs))
 	}
 	o.rows = []Row{{NewStringDatum(renderExplainGroup(opts.Format, query))}}
 }

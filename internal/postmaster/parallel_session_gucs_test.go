@@ -138,7 +138,7 @@ func TestSessionDebugParallelQuery(t *testing.T) {
 // TestSessionLimits: what operators read follows the settings of the session.
 func TestSessionLimits(t *testing.T) {
 	sess := misc.NewSessionRegistry(misc.BuildDefaultRegistry())
-	limits := func() executor.ExecLimits { return sessionLimits(sess) }
+	limits := func() executor.ExecLimits { return *sessionLimits(sess) }
 	set := func(name, val string) {
 		if err := sess.Set(name, val, false); err != nil {
 			t.Fatalf("Set(%s=%s): %v", name, val, err)

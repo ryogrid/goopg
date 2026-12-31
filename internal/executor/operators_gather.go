@@ -264,7 +264,7 @@ func (o *gatherOp) Open(ctx *Context) error {
 		n = 0
 	}
 
-	o.group = NewParallelGroup(ctx.Ctx)
+	o.group = newParallelGroup(ctx)
 	o.ch = make(chan rowBatch, gatherChanDepth*(n+1))
 	// One claim set shared by every child tree, including the leader's.
 	o.parallelClaimSet = newParallelClaimSet()

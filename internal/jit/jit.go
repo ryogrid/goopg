@@ -1,0 +1,182 @@
+// Package jit is the provider-independent part of the JIT compiler, a port of
+// src/backend/jit/jit.c and src/include/jit/jit.h. The code generator is a Provider
+// that registers itself; without one, everything here answers "not available".
+//
+// Design: docs/design/jit/02-control-flow.md.
+package jit
+
+import (
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+)
+
+// Flags says what JIT operations to perform.
+type Flags int
+
+const (
+	PGJIT_NONE    Flags = 0
+	PGJIT_PERFORM Flags = 1 << 0
+	PGJIT_OPT3    Flags = 1 << 1
+	PGJIT_INLINE  Flags = 1 << 2
+	PGJIT_EXPR    Flags = 1 << 3
+	PGJIT_DEFORM  Flags = 1 << 4
+)
+
+// Settings are the jit* parameters of a session that has jit = on. With jit = off there
+// are none: a nil *Settings.
+type Settings struct {
+	Expressions       bool    // jit_expressions
+	TupleDeforming    bool    // jit_tuple_deforming
+	AboveCost         float64 // jit_above_cost; negative: never
+	OptimizeAboveCost float64 // jit_optimize_above_cost; likewise
+	InlineAboveCost   float64 // jit_inline_above_cost; likewise
+}
+
+// Flags decides for a plan with the given total cost, as standard_planner does
+// (planner.c:586).
+func (s *Settings) Flags(totalCost float64) Flags {
+	if s == nil || s.AboveCost < 0 || !(totalCost > s.AboveCost) {
+		return PGJIT_NONE
+	}
+	f := PGJIT_PERFORM
+	if s.OptimizeAboveCost >= 0 && totalCost > s.OptimizeAboveCost {
+		f |= PGJIT_OPT3
+	}
+	if s.InlineAboveCost >= 0 && totalCost > s.InlineAboveCost {
+		f |= PGJIT_INLINE
+	}
+	if s.Expressions {
+		f |= PGJIT_EXPR
+	}
+	if s.TupleDeforming {
+		f |= PGJIT_DEFORM
+	}
+	return f
+}
+
+// Provider generates code (JitProviderCallbacks). Its methods are called by many
+// goroutines at once, except Init.
+type Provider interface {
+	// Init is called once, before the provider is first used
+	// (_PG_jit_provider_init). An error disables the provider.
+	Init() error
+	// Supports reports whether Compile can translate all of p. It must be cheap: a
+	// plain EXPLAIN asks it as well.
+	Supports(p Program, flags Flags) bool
+	// Compile translates p and adds the times that it took to instr. The number of
+	// functions is counted by the caller.
+	Compile(p Program, flags Flags, instr *Instrumentation) (Code, error)
+}
+
+// Program is the provider-independent description of a kernel.
+type Program interface {
+	// Key is canonical: programs with the same key have the same code and the same
+	// layout of the state block.
+	Key() string
+	// Functions is the number of functions PostgreSQL would generate for the
+	// expressions and for deforming tuples.
+	Functions() (expressions, deforms int)
+}
+
+// Code is what a provider has generated for a program.
+type Code interface {
+	// Free gives the code back. No call is running or will follow.
+	Free()
+}
+
+// The provider is that of the whole server, unlike PostgreSQL's, which each backend
+// loads for itself.
+var (
+	registered atomic.Pointer[providerState]
+	regMu      sync.Mutex
+)
+
+type providerState struct {
+	Provider
+	once   sync.Once
+	failed atomic.Bool
+}
+
+// Register makes p the provider of the server. It is called from an init function.
+func Register(p Provider) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	if registered.Load() != nil {
+		panic("jit: a provider is registered already")
+	}
+	registered.Store(&providerState{Provider: p})
+}
+
+// ReplaceProvider is for tests: it makes p the provider, or none if p is nil, until
+// the returned function is called.
+func ReplaceProvider(p Provider) (restore func()) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	var s *providerState
+	if p != nil {
+		s = &providerState{Provider: p}
+	}
+	old := registered.Swap(s)
+	return func() { registered.Store(old) }
+}
+
+// HasProvider reports whether a provider is registered that has not failed. It does not
+// initialise it.
+func HasProvider() bool {
+	s := registered.Load()
+	return s != nil && !s.failed.Load()
+}
+
+// Available is provider_init: it initialises the provider if that has not been done. The
+// error of a failure is returned once, to the caller that met it; from then on the
+// provider is not available. The caller has checked that jit is on.
+func Available() (bool, error) {
+	p, err := provider()
+	return p != nil, err
+}
+
+func provider() (Provider, error) {
+	s := registered.Load()
+	if s == nil {
+		return nil, nil
+	}
+	var err error
+	s.once.Do(func() {
+		s.failed.Store(true) // stays if Init panics
+		if err = s.Init(); err == nil {
+			s.failed.Store(false)
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("could not initialize the JIT provider: %w", err)
+	}
+	if s.failed.Load() {
+		return nil, nil
+	}
+	return s.Provider, nil
+}
+
+// maxLoggedFailures bounds the memory of logFailure.
+const maxLoggedFailures = 100
+
+var logged struct {
+	sync.Mutex
+	messages map[string]bool
+}
+
+// logFailure reports that a program could not be compiled, each message once.
+func logFailure(err error) {
+	msg := err.Error()
+	logged.Lock()
+	defer logged.Unlock()
+	if logged.messages[msg] || len(logged.messages) >= maxLoggedFailures {
+		return
+	}
+	if logged.messages == nil {
+		logged.messages = map[string]bool{}
+	}
+	logged.messages[msg] = true
+	slog.Error("JIT compilation failed, using the interpreter", "err", msg)
+}

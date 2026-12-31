@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/goopg/goopg/internal/jit"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 )
 
@@ -205,6 +206,14 @@ type ParallelGroup struct {
 	ctx    context.Context
 	wg     sync.WaitGroup
 	errBox parallelErrBox
+	jit    *jit.Context // of the leader; each worker holds a reference while it runs
+}
+
+// newParallelGroup returns a group for the workers of leader.
+func newParallelGroup(leader *Context) *ParallelGroup {
+	g := NewParallelGroup(leader.Ctx)
+	g.jit = leader.jit
+	return g
 }
 
 // NewParallelGroup derives a cancellable child of parent. Cancelling the child
@@ -234,8 +243,10 @@ func (g *ParallelGroup) Context() context.Context { return g.ctx }
 // The first error, however it arose, cancels the siblings.
 func (g *ParallelGroup) Go(fn func(ctx context.Context) error) {
 	g.wg.Add(1)
+	g.jit.Retain()
 	go func() {
 		defer g.wg.Done()
+		defer g.jit.Release()
 		defer func() {
 			if r := recover(); r != nil {
 				g.fail(&ExecError{

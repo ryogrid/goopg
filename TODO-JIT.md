@@ -11,32 +11,32 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 - [x] T0.2 Design documents
 - [x] T0.3 Agent review of the design: 2 reviews, 40 findings, all worked in (`docs/design/jit/review-20261231.md`)
 - [x] T0.4 PostgreSQL 18.3 with LLVM in a private prefix, as a reference for EXPLAIN and for the gain
-- [~] T0.5 `scripts/jit-bench.sh`
+- [x] T0.5 `scripts/jit-bench.sh` (goopg and PG, both workloads; report, digests)
 - [ ] T0.6 Baseline: TPC-H and TPC-DS, goopg; PG with JIT off and on
 
 ## P1 Second build
 
-- [ ] T1.1 Shims `internal/port/gls` and `runtimeshim` for Go 1.27; tests under 1.27
-- [ ] T1.2 `cmd/goopg` body moved to `internal/goopgmain`
-- [ ] T1.3 Nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh` (starts under `env -i`), licence notice
-- [ ] T1.4 One helper for the server binary in tests and scripts
-- [ ] T1.5 Hooks count `jit/` as code; `scripts/jit-gate.sh`; nightly stage
+- [x] T1.1 Shims `internal/port/gls` and `runtimeshim` for Go 1.27; tests under 1.27
+- [x] T1.2 `cmd/goopg` body moved to `internal/goopgmain`
+- [x] T1.3 Nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh` (starts under `env -i`), licence notice
+- [x] T1.4 One helper for the server binary in tests and scripts
+- [x] T1.5 Hooks count `jit/` as code; `scripts/jit-gate.sh`; nightly stage
 - [ ] T1.6 JIT binary with `jit = off` against the default binary: tests and speed
 
 ## P2 Provider-independent layer
 
-- [ ] T2.1 `internal/jit`: flags, `Provider`, `Register`, `Context`, lifetime, `Instrumentation`
-- [ ] T2.2 Settings read at executor start (with -1), top-level cost, workers get the context
-- [ ] T2.3 `pg_jit_available()`
-- [ ] T2.4 EXPLAIN block: text, JSON, XML, YAML; plain EXPLAIN
-- [ ] T2.5 Ledger rows for what is out of scope
+- [x] T2.1 `internal/jit`: flags, `Provider`, `Register`, `Context`, lifetime, `Instrumentation`
+- [x] T2.2 Settings read at executor start (with -1), top-level cost, workers get the context
+- [x] T2.3 `pg_jit_available()`
+- [x] T2.4 EXPLAIN block: text, JSON, XML, YAML; plain EXPLAIN
+- [x] T2.5 Ledger rows for what is out of scope
 
 ## P3 Programs
 
-- [ ] T3.1 `Program`, steps, validation, key, state block layout
-- [ ] T3.2 Reference interpreter
-- [ ] T3.3 Builder from slab, plan expression and column types
-- [ ] T3.4 Differential tests against the Go executor
+- [~] T3.1 `Program`, steps, validation, key, state block layout
+- [~] T3.2 Reference interpreter
+- [~] T3.3 Builder from slab, plan expression and column types
+- [~] T3.4 Differential tests against the Go executor
 
 ## P4 Scan kernel, Go side
 
@@ -108,6 +108,13 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 | 2026-12-31 | `LLJIT` resolves process symbols by default, and LLVM creates `memcpy` and `__udivti3` calls | symbol check of the object, 04 §1 |
 | 2026-12-31 | Compile time grows quickly with the number of columns (400 columns: up to 0.8 s) | limits, 03 §3.4 |
 | 2026-12-31 | Grouped aggregates in default plans are Partial and do not use `hashAgg` | K3 has two receivers |
+| 2026-12-31 | A context reference is held by the statement and by each worker goroutine, not by operators: `Close` does not run after a panic | 02 to be corrected in P10 |
+| 2026-12-31 | goopg's plan cache does not know the `jit*` settings; the flags are decided at every execution | ledger, JIT-P2-generic-plan-flags |
+| 2026-12-31 | `jit/go.mod` needs `godebug default=go1.25`, otherwise the two binaries run with different GODEBUG defaults | done in P1 |
+| 2026-12-31 | apt.llvm.org deletes old builds, so the pinned URLs of `setup-llvm23.sh` can stop working | `GOOPG_LLVM_DEBS` takes local copies (`~/.local/opt/llvm-23-debs`) |
+| 2026-12-31 | `jit-gate.sh` has no TPC runs with JIT forced yet | add when the provider generates code (T5.6) |
+| 2026-12-31 | `gls` `TestBackendIDRoundTrip` fails with `-tags noLinkname` with both Go versions | check whether it is older than this branch |
+| 2026-12-31 | `TestPort_PostgresFdwMixedShards`: the lost row is fixed by f68fcdc3e (0 of 8 runs, 4 of 8 without it); one run with the fix failed at the commit order check, cause unknown | examine apart from the JIT |
 | 2026-12-31 | Proposed outside the JIT: fold stable functions once per execution (Q15: 46 % of its time) | ledger, T2.5 |
 
 ## Benchmarks

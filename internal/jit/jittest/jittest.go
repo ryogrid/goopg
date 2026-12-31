@@ -1,0 +1,78 @@
+// Package jittest has a JIT provider for tests, which generates nothing.
+package jittest
+
+import (
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/goopg/goopg/internal/jit"
+)
+
+// Times are what the provider says each compilation took.
+var Times = jit.Instrumentation{
+	Generation: 1259 * time.Microsecond, Deform: 34 * time.Microsecond,
+	Optimization: 797 * time.Microsecond, Emission: 5048 * time.Microsecond,
+}
+
+// Provider compiles every Program. It counts what it has done.
+type Provider struct {
+	InitErr error         // returned by Init
+	Gate    chan struct{} // if set, Compile waits until it is closed
+
+	Inits, Started, Compiled, Freed atomic.Int32
+}
+
+// Install makes p the provider for the time of the test.
+func (p *Provider) Install(t testing.TB) *Provider {
+	t.Cleanup(jit.ReplaceProvider(p))
+	return p
+}
+
+// Init is jit.Provider's.
+func (p *Provider) Init() error {
+	p.Inits.Add(1)
+	return p.InitErr
+}
+
+// Supports is jit.Provider's.
+func (p *Provider) Supports(prog jit.Program, _ jit.Flags) bool {
+	return !prog.(*Program).Unsupported
+}
+
+// Compile is jit.Provider's.
+func (p *Provider) Compile(prog jit.Program, _ jit.Flags, instr *jit.Instrumentation) (jit.Code, error) {
+	p.Started.Add(1)
+	if p.Gate != nil {
+		<-p.Gate
+	}
+	switch prog.(*Program).Fail {
+	case "":
+	case "panic":
+		panic("jittest: asked for")
+	default:
+		return nil, errors.New(prog.(*Program).Fail)
+	}
+	instr.Add(Times)
+	p.Compiled.Add(1)
+	return code{p}, nil
+}
+
+type code struct{ p *Provider }
+
+func (c code) Free() { c.p.Freed.Add(1) }
+
+// Program is a program without content.
+type Program struct {
+	Name                 string
+	Expressions, Deforms int
+	Unsupported          bool
+	Fail                 string // the error of Compile, or "panic"
+}
+
+// Key is jit.Program's.
+func (p *Program) Key() string { return p.Name }
+
+// Functions is jit.Program's.
+func (p *Program) Functions() (expressions, deforms int) { return p.Expressions, p.Deforms }
