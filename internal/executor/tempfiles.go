@@ -43,6 +43,9 @@ type tempFileRegistry struct {
 	dir     string
 	dirDone bool
 	dirErr  error
+
+	// jits belong to the same owner: the JIT state of the plans that run.
+	jits jitContexts
 }
 
 func newTempFileRegistry() *tempFileRegistry {

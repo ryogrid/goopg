@@ -92,6 +92,8 @@ func (o *explainOp) Open(ctx *Context) error {
 		planNs = o.plan.PlanningNs
 		execStart := time.Now()
 		defer ctx.Pool.CountUsage()()
+		ctx.StartJit(o.plan.Child)
+		defer ctx.endPlanJit()
 		var inner Operator
 		var err error
 		prevScope := ctx.explainScope
@@ -138,10 +140,13 @@ func (o *explainOp) Open(ctx *Context) error {
 		}
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
-			o.rows = append(o.rows,
-				Row{NewStringDatum(fmt.Sprintf("Planning Time: %.3f ms", nsToMs(planNs)))},
-				Row{NewStringDatum(fmt.Sprintf("Execution Time: %.3f ms", nsToMs(execNs)))},
-			)
+			o.rows = append(o.rows, Row{NewStringDatum(fmt.Sprintf("Planning Time: %.3f ms", nsToMs(planNs)))})
+		}
+		if explainShowsCosts(opts) {
+			o.rows = append(o.rows, explainJITLines(ctx.jit, timing)...)
+		}
+		if summary {
+			o.rows = append(o.rows, Row{NewStringDatum(fmt.Sprintf("Execution Time: %.3f ms", nsToMs(execNs)))})
 		}
 		return nil
 	}
@@ -154,6 +159,13 @@ func (o *explainOp) Open(ctx *Context) error {
 	// prints the planner's time alone (ExplainQuery: es->summary =
 	// summary_set ? summary : analyze; ExplainOnePlan, explain.c:624).
 	plainSummary := opts.Set.Summary && opts.Summary
+	if explainShowsCosts(opts) {
+		ctx.StartJit(o.plan.Child)
+		defer ctx.endPlanJit()
+		if err := ctx.prepareJit(o.plan.Child); err != nil {
+			return err
+		}
+	}
 	var b strings.Builder
 	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 	o.showNames(ctx)
@@ -166,8 +178,14 @@ func (o *explainOp) Open(ctx *Context) error {
 		o.rows = append(o.rows,
 			Row{NewStringDatum(fmt.Sprintf("Planning Time: %.3f ms", nsToMs(o.plan.PlanningNs)))})
 	}
+	if explainShowsCosts(opts) {
+		o.rows = append(o.rows, explainJITLines(ctx.jit, false)...)
+	}
 	return nil
 }
+
+// explainShowsCosts says whether COSTS is on, which is the default.
+func explainShowsCosts(opts parser.ExplainOptions) bool { return !opts.Set.Costs || opts.Costs }
 
 // appendExplainSettingsRow adds the upstream `Settings: k = 'v', ...` TEXT
 // line (ExplainPrintSettings in explain.c, non-JSON branch) when EXPLAIN

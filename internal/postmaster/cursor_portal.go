@@ -127,6 +127,7 @@ func (p *cursorPortal) close(abort bool) error {
 	if serr := p.ectx.CloseSubPlans(); err == nil {
 		err = serr
 	}
+	p.ectx.EndJit()
 	p.ectx.ReleaseSpillFiles()
 	if p.mctx != nil {
 		p.mctx.Release()

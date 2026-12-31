@@ -360,6 +360,8 @@ existing `jit_above_cost`) and `jit_debugging_support`/
 `ContextUserset`). goopg has no JIT compiler at all — not even a
 consulted-but-inert code path — so, like their three siblings, these
 remain pure enumeration/SET-acceptance stubs with no runtime effect.
+(Superseded 2026-12-31: the executor reads `jit`, the costs,
+`jit_expressions` and `jit_tuple_deforming`, see `docs/design/jit`.)
 Choosing `ContextSuBackend` for the two `SU_BACKEND` GUCs is
 functionally meaningful despite the "just a stub" framing:
 `SessionRegistry.Set` already rejects any `Context < ContextSuset`

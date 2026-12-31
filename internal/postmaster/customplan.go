@@ -149,7 +149,7 @@ func (s *Server) planExtended(ctx *executor.Context, sess *misc.SessionRegistry,
 	node, err = src.get(len(ctx.Params), mode, 0, settings.CPUOperatorCost, func(withValues bool) (plannedStmt, error) {
 		if !withValues && caching {
 			if e, ok := s.pc.lookup(key); ok {
-				custom, rels = false, e.rels
+				custom, rels, ctx.PlanTotal = false, e.rels, e.total
 				return plannedStmt{node: e.node, cached: true}, nil
 			}
 		}

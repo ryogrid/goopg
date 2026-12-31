@@ -833,6 +833,8 @@ func (o *ddlOp) fillMatView(plan optimizer.Node, fn func(Row) error) error {
 		return err
 	}
 	defer UseIndexReadSets(o.ctx, plan)()
+	o.ctx.StartJit(plan)
+	defer o.ctx.endPlanJit()
 	defer op.Close()
 	if err := op.Open(o.ctx); err != nil {
 		return err

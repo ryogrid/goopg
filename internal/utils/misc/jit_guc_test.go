@@ -2,14 +2,9 @@ package misc
 
 import "testing"
 
-// TestJitGUCFamilyStubs asserts the remainder of upstream's jit_* GUC family
-// (guc_tables.c) is registered with PG's boot values, contexts, and bounds,
-// so SET/SHOW/pg_settings on a script written against real PostgreSQL never
-// fails with "unrecognized configuration parameter" — goopg has no JIT
-// compiler at all, so these exist purely as compatibility stubs, matching
-// the pre-existing "jit"/"jit_above_cost"/"compute_query_id" stubs
-// (M0097-0073). M0122-0007 follow-up.
-func TestJitGUCFamilyStubs(t *testing.T) {
+// TestJitGUCFamily: the jit_* parameters have the boot values and contexts of
+// guc_tables.c.
+func TestJitGUCFamily(t *testing.T) {
 	cases := []struct {
 		name        string
 		bootVal     string

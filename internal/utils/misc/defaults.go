@@ -566,7 +566,8 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeServer,
 	}))
 
-	// Compatibility stubs for GUCs checked by pg_regress tests. M0097-0073.
+	// jit is on in PostgreSQL. Here no operator has compiled code yet
+	// (docs/design/jit).
 	r.MustRegister(NewVariable(Variable{
 		Name: "jit", Type: TypeBool, BootVal: "off",
 		Context: ContextUserset,
@@ -590,15 +591,9 @@ func BuildDefaultRegistry() *Registry {
 		Context:     ContextUserset,
 		Scope:       ScopeServer,
 	}))
-	// The rest of upstream's jit_* GUC family (guc_tables.c) — goopg has
-	// no JIT compiler at all (not even a stub code path consulted at
-	// runtime, unlike enable_nestloop-style planner toggles), so these
-	// exist purely so SET/SHOW and pg_settings enumeration don't fail
-	// with "unrecognized configuration parameter" on scripts written
-	// against a real PostgreSQL. Contexts/defaults/bounds mirror
-	// guc_tables.c exactly (jit_debugging_support/jit_profiling_support
-	// are PGC_SU_BACKEND; jit_dump_bitcode is PGC_SUSET; jit_provider is
-	// PGC_POSTMASTER; the rest are PGC_USERSET).
+	// The rest of the jit_* parameters, as in guc_tables.c.
+	// jit_debugging_support, jit_profiling_support, jit_dump_bitcode and
+	// jit_provider have no effect.
 	r.MustRegister(NewVariable(Variable{
 		Name: "jit_debugging_support", Type: TypeBool, BootVal: "off",
 		Context: ContextSuBackend,
@@ -1028,9 +1023,7 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
 	}))
-	// Planner cost GUCs — goopg ignores them but SET succeeds so test
-	// scripts that adjust them don't fail with "unrecognized parameter".
-	// Values mirror postgres/src/backend/utils/misc/guc_tables.c.
+	// The costs from which the executor compiles a plan (jit.Settings).
 	r.MustRegister(NewVariable(Variable{
 		Name: "jit_above_cost", Type: TypeReal, BootVal: "100000",
 		MinVal: -1, MaxVal: math.MaxFloat64, // DBL_MAX (guc_tables.c)

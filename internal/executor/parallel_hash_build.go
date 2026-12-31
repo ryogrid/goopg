@@ -643,7 +643,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 		maxProducers = 2
 	}
 
-	group := NewParallelGroup(ctx.Ctx)
+	group := newParallelGroup(ctx)
 	pscan := newParallelScanState(0)
 	ch := make(chan coopBatch, gatherChanDepth*(maxProducers+1))
 	free := make(chan []Datum, gatherChanDepth*(maxProducers+1)+maxProducers)

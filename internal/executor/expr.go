@@ -11878,6 +11878,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		ctx.ReloadConfig()
 		return NewBoolDatum(true), nil
+	case "pg_jit_available":
+		return pgJitAvailable(ctx)
 	case "pg_backend_pid":
 		// pg_backend_pid() → int4: the PID of the server process attached to the
 		// current session. goopg is a single OS process multiplexing connections,

@@ -1,8 +1,11 @@
 package postmaster
 
 import (
+	"strconv"
+
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/jit"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -24,11 +27,12 @@ type execInputs struct {
 	noBitmapScan                bool
 	noIndexOnlyScan             bool
 	restrictForeignTable        bool
+	limits                      executor.ExecLimits
 }
 
 func readExecInputs(sess *misc.SessionRegistry) execInputs {
 	_, restrict, ok := sess.Get("restrict_nonsystem_relation_kind")
-	return execInputs{
+	in := execInputs{
 		statsTarget:                 readStatsTarget(sess),
 		workMem:                     readWorkMem(sess),
 		maxParallelWorkersPerGather: readMaxParallelWorkersPerGather(sess),
@@ -45,22 +49,51 @@ func readExecInputs(sess *misc.SessionRegistry) execInputs {
 		noIndexOnlyScan:             sessionScanToggleOff(sess, "enable_indexonlyscan"),
 		restrictForeignTable:        ok && misc.RestrictsRelationKind(restrict, "foreign-table"),
 	}
-}
-
-// sessionLimits is executor.Context.SessionLimits.
-func sessionLimits(sess *misc.SessionRegistry) executor.ExecLimits {
-	if sess == nil {
-		return executor.ExecLimits{StatsTarget: readStatsTarget(nil), MinParallelTableScanBlocks: readMinParallelTableScanSize(nil),
-			ParallelLeaderParticipation: readParallelLeaderParticipation(nil)}
-	}
-	in := plannerInputsOf(sess).exec
-	return executor.ExecLimits{
+	in.limits = executor.ExecLimits{
 		WorkMem:                     in.workMem,
 		StatsTarget:                 in.statsTarget,
 		MaxParallelWorkers:          in.maxParallelWorkers,
 		MinParallelTableScanBlocks:  in.minParallelTableScanSize,
 		ParallelLeaderParticipation: in.parallelLeaderParticipation,
+		Jit:                         readJitSettings(sess),
 	}
+	return in
+}
+
+// readJitSettings returns nil if jit is off. A negative cost is kept, it stands for
+// "never" (plannerSettingsFrom would drop it).
+func readJitSettings(sess *misc.SessionRegistry) *jit.Settings {
+	on := func(name string) bool {
+		_, v, ok := sess.Get(name)
+		return ok && v == "on"
+	}
+	if !on("jit") {
+		return nil
+	}
+	cost := func(name string) float64 {
+		_, v, _ := sess.Get(name)
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return -1
+		}
+		return f
+	}
+	return &jit.Settings{
+		Expressions:       on("jit_expressions"),
+		TupleDeforming:    on("jit_tuple_deforming"),
+		AboveCost:         cost("jit_above_cost"),
+		OptimizeAboveCost: cost("jit_optimize_above_cost"),
+		InlineAboveCost:   cost("jit_inline_above_cost"),
+	}
+}
+
+// sessionLimits is executor.Context.SessionLimits.
+func sessionLimits(sess *misc.SessionRegistry) *executor.ExecLimits {
+	if sess == nil {
+		return &executor.ExecLimits{StatsTarget: readStatsTarget(nil), MinParallelTableScanBlocks: readMinParallelTableScanSize(nil),
+			ParallelLeaderParticipation: readParallelLeaderParticipation(nil)}
+	}
+	return &plannerInputsOf(sess).exec.limits
 }
 
 func sessionMaxParallelWorkersPerGather(sess *misc.SessionRegistry) int {
