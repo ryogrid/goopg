@@ -83,12 +83,13 @@ Done on branch `jit-llvm`, merged into `jit`.
 Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
 
 - [x] T8.1 Analysis: where the time goes, compared with PG 18.3; prototype of the Go part (not committed)
-- [ ] T8.2 Go: transitions chosen once, compiled grouping expressions, states in place
-- [ ] T8.3 Go: binary keys and an own hash table for `hashAgg` and the generic loop
-- [ ] T8.4 `jitDatum` without the extra call per cell (Q1 lost 4 % with K2)
+- [x] T8.2 Go: transitions chosen once, compiled grouping expressions, states in place (16c534835)
+- [x] T8.3 Go: binary keys and an own hash table for `hashAgg` and the generic loop (16c534835, 6c7f5c459)
+- [x] T8.4 `jitDatum` without the extra call per cell (Q1 lost 4 % with K2) (f943b3d2b)
 - [x] T8.5 K3, up to 32,768 groups: interpreter, provider, executor (ee36a867c); shorter compilation of large programs
 - [ ] T8.6 Benchmark, checkpoint
 - [x] T8.7 A kernel for batches of rows from Go: aggregates over joins, index scans, appends, subqueries (03 §5.3 (c))
+- [x] T8.8 Third independent review, of P8: no wrong rows, crash, race or leak from P8; one speed defect, integer keys with some strides were up to 4 times slower in the hash table, fixed together with an older defect, the zone of timetz keys; the other older differences are in the ledger (JIT-R3-*)
 
 ## P9 Bitmap scans, code cache
 
