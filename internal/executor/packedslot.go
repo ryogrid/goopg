@@ -231,6 +231,17 @@ func (s *PackedSlot) Get(col int) Datum {
 	return s.values[col]
 }
 
+// cell returns where Get's result lies until the next tuple, nil for no column.
+func (s *PackedSlot) cell(col int) *Datum {
+	if col < 0 || col >= len(s.values) {
+		return nil
+	}
+	if col >= s.nvalid {
+		s.deformTo(col + 1)
+	}
+	return &s.values[col]
+}
+
 // IsNull implements SlotView. It goes through Get so the watermark rule holds
 // for the null test too — reading `values[col]` directly here would be the
 // escape-rule violation in its smallest form.

@@ -18,7 +18,7 @@ func TestCombineUserAggStateStrictRules(t *testing.T) {
 	ctx := NewContext()
 	ctx.Catalog = catalog.NewInMemory()
 	partial := func(v int64) aggRuntime {
-		return aggRuntime{userState: NewIntDatum(v), userStateSet: true, hasValue: true}
+		return aggRuntime{sumState: sumState{hasValue: true}, userState: NewIntDatum(v), userStateSet: true}
 	}
 	sum := func(t *testing.T, ua *catalog.UserAggregate, parts ...aggRuntime) aggRuntime {
 		t.Helper()
@@ -47,7 +47,7 @@ func TestCombineUserAggStateStrictRules(t *testing.T) {
 	}
 
 	// A NULL partial is skipped by a strict COMBINEFUNC.
-	nullPart := aggRuntime{userState: NullDatum, userStateSet: true, hasValue: true}
+	nullPart := aggRuntime{sumState: sumState{hasValue: true}, userState: NullDatum, userStateSet: true}
 	if got := sum(t, withInit, partial(3), nullPart, partial(4)); got.userState.IsNull() || iv(got.userState) != 7 {
 		t.Errorf("NULL partial: combined state %v, want 7", got.userState)
 	}
@@ -64,8 +64,8 @@ func TestCombineUserAggStateStrictRules(t *testing.T) {
 func TestUserAggStateTransportRoundTrip(t *testing.T) {
 	call := optimizer.AggregateCall{Name: "s", UserAgg: &catalog.UserAggregate{Name: "s", CombineFunc: "int8pl"}}
 	for _, st := range []aggRuntime{
-		{userState: NewIntDatum(495000), userStateSet: true, hasValue: true},
-		{userState: NullDatum, userStateSet: true, hasValue: true},
+		{userState: NewIntDatum(495000), userStateSet: true, sumState: sumState{hasValue: true}},
+		{userState: NullDatum, userStateSet: true, sumState: sumState{hasValue: true}},
 		{},
 	} {
 		d, err := serializeAggCall(call, &st)

@@ -977,7 +977,7 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 }
 
 // fastOperandPtr returns where the value of node idx already lies, or nil when
-// it must be evaluated: an in-range column of a *MaterializedSlot, an in-range
+// it must be evaluated: an in-range column of the row, an in-range
 // outer-row column or a set SubPlan parameter (fastRefOperand), or a folded
 // constant. Every value it returns is the one evalFastExpr would return for
 // the node; a nil leaves the node to evalFastExpr, errors included.
@@ -1005,7 +1005,13 @@ func fastOperandPtr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) 
 			if colIdx >= 0 && colIdx < len(s) {
 				return &s[colIdx]
 			}
+		case *VirtualSlot: // of a join
+			return s.cell(colIdx)
+		case *PackedSlot:
+			return s.cell(colIdx)
 		}
+	case ExprNullConst:
+		return &NullDatum
 	case ExprOuterColumnRef, ExprExecParamRef:
 		return fastRefOperand(n, ctx)
 	case ExprConstVal:
@@ -1380,8 +1386,7 @@ func fastComparisonBool(exprs exprTreeSlab, n *ExprNode, op parser.OpCode, slot 
 		}
 	}
 	// A character-string comparison of two operands that live somewhere
-	// already compares them in place when both are plain strings: that
-	// is evalFastBinaryApply's plain-string branch (slice 30), reached
+	// already compares them in place: that is binaryTextComparison, reached
 	// without copying four Datums through the two operand calls and the
 	// apply. The general path gets there the same way — two strings fail
 	// fastBinarySimple, and coerceUnknownLit replaces a literal only
@@ -1392,17 +1397,19 @@ func fastComparisonBool(exprs exprTreeSlab, n *ExprNode, op parser.OpCode, slot 
 	if op.IsComparison() && n.payload[16]&4 != 0 && (n.constVal == nil || DatumKind(n.payload[17]) != KindString) {
 		if lp := fastOperandPtr(exprs, n.childA, slot, ctx); lp != nil && lp.Kind == KindString {
 			if rp := fastOperandPtr(exprs, n.childB, slot, ctx); rp != nil && rp.Kind == KindString {
-				if ls, rs := stringValueInline(lp), stringValueInline(rp); plainCompareString(ls) && plainCompareString(rs) {
-					if lbp, rbp := binary.LittleEndian.Uint32(n.payload[8:]), binary.LittleEndian.Uint32(n.payload[12:]); lbp > 0 || rbp > 0 {
-						if lbp > 0 || n.payload[16]&1 != 0 {
-							ls = bcTrimRight(ls)
-						}
-						if rbp > 0 || n.payload[16]&2 != 0 {
-							rs = bcTrimRight(rs)
-						}
+				ls, rs := stringValueInline(lp), stringValueInline(rp)
+				if lbp, rbp := binary.LittleEndian.Uint32(n.payload[8:]), binary.LittleEndian.Uint32(n.payload[12:]); lbp > 0 || rbp > 0 {
+					if lbp > 0 || n.payload[16]&1 != 0 {
+						ls = bcTrimRight(ls)
 					}
-					return cmpResult(op, strings.Compare(ls, rs)), true
+					if rbp > 0 || n.payload[16]&2 != 0 {
+						rs = bcTrimRight(rs)
+					}
 				}
+				if op == parser.OpEq {
+					return ls == rs, true
+				}
+				return cmpResult(op, strings.Compare(ls, rs)), true
 			}
 		}
 	}
@@ -1416,12 +1423,21 @@ func fastComparisonBool(exprs exprTreeSlab, n *ExprNode, op parser.OpCode, slot 
 // result counting as no match; the first match's THEN is the result, else the
 // ELSE, else NULL. Only the matched THEN (or the ELSE) is evaluated.
 func evalFastCase(exprs exprTreeSlab, ci *exprCaseInfo, slot SlotView, ctx *Context) (Datum, error) {
+	arm, err := fastCaseArm(exprs, ci, slot, ctx)
+	if err != nil || arm == noExpr {
+		return NullDatum, err
+	}
+	return evalFastCaseResult(exprs, arm, slot, ctx)
+}
+
+// fastCaseArm is the THEN or ELSE that gives the value of the CASE, noExpr for NULL.
+func fastCaseArm(exprs exprTreeSlab, ci *exprCaseInfo, slot SlotView, ctx *Context) (int32, error) {
 	var operand Datum
 	hasOperand := ci.operand != noExpr
 	if hasOperand {
 		v, err := evalFastExpr(exprs, ci.operand, slot, ctx)
 		if err != nil {
-			return Datum{}, err
+			return noExpr, err
 		}
 		operand = v
 	}
@@ -1436,7 +1452,7 @@ func evalFastCase(exprs exprTreeSlab, ci *exprCaseInfo, slot SlotView, ctx *Cont
 				if op := parser.OpCode(wn.payload[0]); op.IsComparison() {
 					if matched, ok := fastComparisonBool(exprs, wn, op, slot, ctx); ok {
 						if matched {
-							return evalFastCaseResult(exprs, ci.thens[i], slot, ctx)
+							return ci.thens[i], nil
 						}
 						continue
 					}
@@ -1445,7 +1461,7 @@ func evalFastCase(exprs exprTreeSlab, ci *exprCaseInfo, slot SlotView, ctx *Cont
 		}
 		whenVal, err := evalFastExpr(exprs, w, slot, ctx)
 		if err != nil {
-			return Datum{}, err
+			return noExpr, err
 		}
 		var matched bool
 		if hasOperand {
@@ -1453,20 +1469,17 @@ func evalFastCase(exprs exprTreeSlab, ci *exprCaseInfo, slot SlotView, ctx *Cont
 				ci.opBP, ci.whenBP[i], ci.opLit, ci.whenLit[i])
 			eq, err := compareEq(o, vv)
 			if err != nil {
-				return Datum{}, err
+				return noExpr, err
 			}
 			matched = eq.Kind == KindBool && eq.BoolValue()
 		} else {
 			matched = whenVal.Kind == KindBool && whenVal.BoolValue()
 		}
 		if matched {
-			return evalFastCaseResult(exprs, ci.thens[i], slot, ctx)
+			return ci.thens[i], nil
 		}
 	}
-	if ci.els != noExpr {
-		return evalFastCaseResult(exprs, ci.els, slot, ctx)
-	}
-	return NullDatum, nil
+	return ci.els, nil
 }
 
 // evalFastCaseResult evaluates a CASE result arm. A constant arm — TPC-DS

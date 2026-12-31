@@ -215,7 +215,7 @@ func (a *aggJit) take() error {
 			continue
 		}
 		call := &a.op.plan.Aggs[i]
-		src := aggRuntime{hasValue: true, count: st.Count}
+		src := aggRuntime{sumState: sumState{hasValue: true, count: st.Count}}
 		d := jitScalar(a.values[i].kind, a.values[i].tstz, st.Val, st.Scale)
 		switch normalizeAggName(call.Name) {
 		case "sum", "avg":

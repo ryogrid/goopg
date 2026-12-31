@@ -112,3 +112,45 @@ func TestNumericDivUint128RoundingAndDeclines(t *testing.T) {
 		t.Fatal("division by zero did not raise")
 	}
 }
+
+// numericAddUint128 gives what big.Int gives, for sums and differences.
+func TestNumericAddUint128MatchesBigPath(t *testing.T) {
+	r := rand.New(rand.NewSource(8))
+	took, long := 0, 0
+	for range 200000 {
+		var v [2]Datum
+		for i := range v {
+			m := new(big.Int).Rand(r, new(big.Int).Lsh(big.NewInt(1), uint(1+r.Intn(130))))
+			if r.Intn(2) == 0 {
+				m.Neg(m)
+			}
+			v[i] = newNumeric(m, r.Intn(24))
+		}
+		if r.Intn(20) == 0 {
+			v[1] = v[0]
+		}
+		am, bm, scale := alignNumericBig(numericMant(v[0]), v[0].Scale, numericMant(v[1]), v[1].Scale)
+		for _, sub := range []bool{false, true} {
+			sum := new(big.Int).Add(am, bm)
+			if sub {
+				sum.Sub(am, bm)
+			}
+			want := newNumeric(sum, int(scale))
+			got, ok := numericAddUint128(v[0], v[1], sub)
+			if !ok {
+				if am.BitLen() <= 128 && bm.BitLen() <= 128 && sum.BitLen() <= 128 {
+					t.Fatalf("%v and %v, sub %v: refused", v[0], v[1], sub)
+				}
+				long++
+				continue
+			}
+			took++
+			if got.Flags != want.Flags || got.Int != want.Int || got.Scale != want.Scale || !bytes.Equal(got.Buf, want.Buf) {
+				t.Fatalf("%v and %v, sub %v: %v, not %v", v[0], v[1], sub, got, want)
+			}
+		}
+	}
+	if took < 100000 || long < 1000 {
+		t.Fatalf("%d taken, %d refused", took, long)
+	}
+}

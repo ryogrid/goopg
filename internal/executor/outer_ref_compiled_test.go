@@ -99,7 +99,7 @@ func TestOuterRefCompiledMatchesInterpreted(t *testing.T) {
 				}
 				// A slot kind the in-place read does not know takes the
 				// general path and must agree too.
-				got, gotErr = evalFastExpr(slab, idx, identityVirtualSlot(slot), ctx)
+				got, gotErr = evalFastExpr(slab, idx, otherSlot{slot}, ctx)
 				if !sameResult(got, gotErr, want, wantErr) {
 					t.Fatalf("outer %d expr %d row %d (virtual): compiled %q (%v), interpreted %q (%v)", oi, ei, r, got.Format(), gotErr, want.Format(), wantErr)
 				}
@@ -145,8 +145,13 @@ func TestOperandPtrReadsInPlace(t *testing.T) {
 	if p := fastOperandPtr(slab, konst, ms, ctx); p == nil || p.StringValue() != "k" {
 		t.Fatalf("constant: %v", p)
 	}
+	virtual := NewVirtualSlot(nil, []TupleSlot{ms}, []virtualCol{{sourceCol: 1}, {sourceCol: 1}})
+	if p := fastOperandPtr(slab, col, virtual, ctx); p != &row[1] {
+		t.Fatalf("virtual column: %p, want %p", p, &row[1])
+	}
 	for name, p := range map[string]*Datum{
-		"virtual slot":   fastOperandPtr(slab, col, identityVirtualSlot(ms), ctx),
+		"other slot":     fastOperandPtr(slab, col, otherSlot{ms}, ctx),
+		"virtual range":  fastOperandPtr(slab, colBad, virtual, ctx),
 		"row view range": fastOperandPtr(slab, colBad, rowSlotView(row), ctx),
 		"out of range":   fastOperandPtr(slab, colBad, ms, ctx),
 		"unset":          fastOperandPtr(slab, unset, ms, ctx),
@@ -160,13 +165,6 @@ func TestOperandPtrReadsInPlace(t *testing.T) {
 	}
 }
 
-// identityVirtualSlot is a *VirtualSlot whose column i is ms's column i: a
-// slot kind fastOperandPtr does not read in place, so evalFastExpr takes its
-// general path over it.
-func identityVirtualSlot(ms *MaterializedSlot) *VirtualSlot {
-	cols := make([]virtualCol, len(ms.row))
-	for i := range cols {
-		cols[i] = virtualCol{sourceIdx: 0, sourceCol: int16(i)}
-	}
-	return NewVirtualSlot(nil, []TupleSlot{ms}, cols)
-}
+// otherSlot is a slot of a kind that fastOperandPtr does not read in place, so
+// evalFastExpr takes its general path over it.
+type otherSlot struct{ TupleSlot }
