@@ -12,17 +12,18 @@ import (
 )
 
 // The core calls a contrib module only through what the module registers;
-// cmd/goopg links the modules in. A core package that imports one would work
+// internal/goopgmain links the modules in. A core package that imports one would work
 // only as long as that module is there.
 func TestCoreDoesNotImportContrib(t *testing.T) {
 	fset := token.NewFileSet()
 	files := 0
+	mainPackage := filepath.Join("..", "goopgmain") // the program; it links contrib in, and nothing here may import it
 	err := filepath.WalkDir("..", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if filepath.Base(path) == "contrib" || d.Name() == "testdata" {
+			if filepath.Base(path) == "contrib" || path == mainPackage || d.Name() == "testdata" {
 				return fs.SkipDir
 			}
 			return nil
@@ -37,7 +38,7 @@ func TestCoreDoesNotImportContrib(t *testing.T) {
 		files++
 		for _, imp := range f.Imports {
 			name, _ := strconv.Unquote(imp.Path.Value)
-			if strings.Contains(name, "/internal/contrib/") {
+			if strings.Contains(name, "/internal/contrib/") || strings.HasSuffix(name, "/internal/goopgmain") {
 				t.Errorf("%s imports %s", path, name)
 			}
 		}
