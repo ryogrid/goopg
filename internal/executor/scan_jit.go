@@ -28,7 +28,9 @@ type scanJit struct {
 }
 
 // jitFilterOnly keeps a kernel that cannot extract all columns of the scan, for the tuples
-// that it rejects. Those that pass are judged once more by the ordinary code.
+// that it rejects. Those that pass are judged once more by the ordinary code. With LLVM,
+// a float8 column and 2 million rows that took 0.84 of the time if 1 % pass, compilation
+// included, and 1.03 to 1.06 if half or all of them do.
 const jitFilterOnly = true
 
 const jitScanRole jit.Role = 0
