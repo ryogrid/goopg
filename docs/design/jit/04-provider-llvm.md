@@ -9,13 +9,12 @@ Port of `llvm_session_initialize` (llvmjit.c:824). PG has one per backend, goopg
 - the library: the functions that kernels call for a numeric, a varlena, a string or a list (`library.go`, the counterpart of `llvmjit_types.c`). They are compiled once, into the
   LLJIT, and a kernel refers to them. Before, each kernel had its own, and `decode_numeric` alone took as long to compile as 15 integer columns;
 - two pools of `target.TargetMachine`: code generation level None is never used (its code is slower than Go), Less for plain JIT, Aggressive for
-  the joins with OPT3. A `TargetMachine` is not thread-safe, so a compilation takes one from the pool;
-- a semaphore of `max(1, GOMAXPROCS/2)`, which bounds memory and CPU of concurrent compilations.
+  the joins with OPT3. A `TargetMachine` is not thread-safe, so a compilation takes one from the pool.
 
 LLVM creates calls to `memcpy`, `memset`, `memcmp` and `__udivti3` by itself, also with `no-builtins`, and `LLJIT` resolves them, and every other symbol, from the process by default. These four are harmless.
 Before `AddObjectFile` the undefined symbols of the object are read (`debug/elf`), and anything but these, `_GLOBAL_OFFSET_TABLE_` and the library makes the compilation fail.
 
-The session takes about 20 ms, once in the life of the server.
+The library takes about 15 ms. It is compiled with the first kernel, in the background like that.
 
 ## 2. One compilation
 

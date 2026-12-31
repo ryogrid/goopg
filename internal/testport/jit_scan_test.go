@@ -19,9 +19,13 @@ import (
 )
 
 // newJitCluster starts a server with a JIT provider: that of the binary that
-// GOOPG_TEST_BINARY names, otherwise the interpreter of internal/jit.
-func newJitCluster(t *testing.T, name string) *cluster.Cluster {
+// GOOPG_TEST_BINARY names, otherwise the interpreter of internal/jit. With wait, statements
+// compile what they can, and wait for it.
+func newJitCluster(t *testing.T, name string, wait bool) *cluster.Cluster {
 	t.Helper()
+	if wait {
+		t.Setenv("GOOPG_JIT_WAIT", "1")
+	}
 	if os.Getenv(serverbin.Env) == "" {
 		t.Setenv("GOOPG_JIT_PROVIDER", "interp")
 	}
@@ -185,7 +189,7 @@ func TestJitScan(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
 	}
-	c := newJitCluster(t, "jit_scan")
+	c := newJitCluster(t, "jit_scan", true)
 	db, err := sql.Open("postgres", c.DSN())
 	if err != nil {
 		t.Fatal(err)
@@ -452,7 +456,7 @@ func TestJitScanExtended(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
 	}
-	c := newJitCluster(t, "jit_scan_extended")
+	c := newJitCluster(t, "jit_scan_extended", true)
 	db, err := sql.Open("postgres", c.DSN())
 	if err != nil {
 		t.Fatal(err)

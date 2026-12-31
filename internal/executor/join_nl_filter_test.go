@@ -18,8 +18,9 @@ type nlFilterCase struct {
 	plan         optimizer.Join
 	outer, inner []Row
 	workMem      int64
-	limit        int  // stop after so many rows, 0 for all
-	analyze      bool // with the counters of EXPLAIN ANALYZE
+	limit        int    // stop after so many rows, 0 for all
+	analyze      bool   // with the counters of EXPLAIN ANALYZE
+	next         func() // called before each row, if set
 }
 
 // run returns all that can be seen of the join, and whether the filter, or a kernel for
@@ -49,6 +50,9 @@ func (c *nlFilterCase) run(t *testing.T, withJit bool) (seen []string, used bool
 		t.Fatal(err)
 	}
 	for c.limit == 0 || len(seen) < c.limit {
+		if c.next != nil {
+			c.next()
+		}
 		slot, err := o.Next()
 		if err == EOF {
 			break
@@ -124,15 +128,21 @@ func binary2(op parser.OpCode, l, r optimizer.Expr) optimizer.Expr {
 // TestNLFilterAgrees runs random joins of all kinds with and without the filter: the rows
 // and their order, the error that ends the join, what was read of the inner side, and the
 // counts of EXPLAIN ANALYZE have to be the same.
-func TestNLFilterAgrees(t *testing.T) { testNLJoins(t, false) }
+func TestNLFilterAgrees(t *testing.T) { testNLJoins(t, false, false) }
 
 // The same joins with a kernel, which has no part in the first pairs.
 func TestNLJitAgrees(t *testing.T) {
 	useJoinKernels(t, 70)
-	testNLJoins(t, true)
+	testNLJoins(t, true, false)
 }
 
-func testNLJoins(t *testing.T, withJit bool) {
+// The same with a kernel that is ready only after some rows.
+func TestNLJitComesLate(t *testing.T) {
+	useJoinKernels(t, 70)
+	testNLJoins(t, true, true)
+}
+
+func testNLJoins(t *testing.T, withJit, late bool) {
 	rng := rand.New(rand.NewSource(1))
 	dec := func(m int64, scale int16) Datum { return Datum{Kind: KindNumeric, Int: m, Scale: scale} }
 	pick := func(vals ...Datum) func() Datum { return func() Datum { return vals[rng.Intn(len(vals))] } }
@@ -227,9 +237,14 @@ func testNLJoins(t *testing.T, withJit bool) {
 					if rng.Intn(4) == 0 {
 						c.limit = 1 + rng.Intn(30)
 					}
+					end := func() {}
+					if late {
+						c.next, end = kernelAfter(t, 1+rng.Intn(40))
+					}
 					if c.compare(t, withJit) {
 						used = true
 					}
+					end()
 				}
 			}
 			if k.used && !used {

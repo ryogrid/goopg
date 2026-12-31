@@ -3,6 +3,7 @@ package jit_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -115,7 +116,8 @@ func TestRegisterTwice(t *testing.T) {
 	jit.Register(p)
 }
 
-// TestCompile: workers share a kernel, other nodes, roles and programs have their own.
+// TestCompile: workers and nodes with the same program share a kernel, and its functions
+// are counted for each node.
 func TestCompile(t *testing.T) {
 	p := (&jittest.Provider{}).Install(t)
 	before := jit.OpenContexts()
@@ -144,21 +146,21 @@ func TestCompile(t *testing.T) {
 			t.Error("the workers have different kernels")
 		}
 	}
-	if compile(b, 0, "x") == kernels[0] || compile(a, 1, "x") == kernels[0] || compile(a, 0, "y") == kernels[0] {
-		t.Error("a kernel was taken for another node, role or program")
+	if compile(b, 0, "x") != kernels[0] || compile(a, 1, "x") != kernels[0] || compile(a, 0, "y") == kernels[0] {
+		t.Error("the program alone decides which kernel it is")
 	}
 	want := jit.Instrumentation{CreatedFunctions: 12}
-	for range 4 {
+	for range 2 {
 		want.Add(jittest.Times)
 	}
 	if got := c.Instrumentation(); got != want {
 		t.Errorf("instrumentation %+v, want %+v", got, want)
 	}
-	if p.Compiled.Load() != 4 || p.Freed.Load() != 0 {
+	if p.Compiled.Load() != 2 || p.Freed.Load() != 0 {
 		t.Errorf("%d compiled, %d freed", p.Compiled.Load(), p.Freed.Load())
 	}
 	c.Release()
-	if p.Freed.Load() != 4 || jit.OpenContexts() != before {
+	if p.Freed.Load() != 2 || jit.OpenContexts() != before {
 		t.Errorf("%d freed, %d contexts left", p.Freed.Load(), jit.OpenContexts()-before)
 	}
 	if k, err := c.Compile(context.Background(), a, 0, &jittest.Program{Name: "late"}); k != nil || err != nil {
@@ -229,16 +231,122 @@ func TestCompileCancel(t *testing.T) {
 	}
 }
 
+// waitFor waits until the condition holds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for range 5000 {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("not reached: " + what)
+}
+
+// TestStart: a compilation in the background does not hold up anybody.
+func TestStart(t *testing.T) {
+	p := (&jittest.Provider{Gate: make(chan struct{})}).Install(t)
+	c := jit.New(all)
+	defer c.Release()
+	prog := &jittest.Program{Name: "p", Expressions: 1}
+	e, err := c.Entry(1, 0, prog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := c.Entry(2, 0, &jittest.Program{Name: "p", Expressions: 1})
+	if e.AddWork(3); other.AddWork(4) != 7 {
+		t.Error("the nodes do not add up their work")
+	}
+	if err := c.Wait(context.Background()); err != nil { // nothing has been started
+		t.Error(err)
+	}
+	e.Start(prog)
+	other.Start(prog)
+	waitFor(t, "the compiler", func() bool { return p.Started.Load() > 0 })
+	if k, ok := e.Kernel(); k != nil || ok {
+		t.Errorf("Kernel = %v, %v while it is compiled", k, ok)
+	}
+	if n := c.Instrumentation(); n != (jit.Instrumentation{}) {
+		t.Errorf("counted already: %+v", n)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.Wait(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Wait = %v", err)
+	}
+	close(p.Gate)
+	if err := c.Wait(context.Background()); err != nil {
+		t.Error(err)
+	}
+	k, ok := e.Kernel()
+	if k2, _ := other.Kernel(); k == nil || !ok || k2 != k || p.Compiled.Load() != 1 {
+		t.Errorf("Kernel = %v, %v, for the other node %v, after %d compilations", k, ok, k2, p.Compiled.Load())
+	}
+	if n := c.Instrumentation().CreatedFunctions; n != 2 {
+		t.Errorf("%d functions", n)
+	}
+}
+
+// TestReleaseWhileCompiling: the end of a statement does not wait for its compilations. The
+// code of those that run is freed when they are ready, and those that wait for their turn
+// are given up.
+func TestReleaseWhileCompiling(t *testing.T) {
+	for _, fail := range []string{"", "broken", "panic"} {
+		p := (&jittest.Provider{Gate: make(chan struct{})}).Install(t)
+		before := jit.OpenContexts()
+		start := func(name string) *jit.Context {
+			c := jit.New(all)
+			prog := &jittest.Program{Name: name, Fail: fail}
+			e, err := c.Entry(1, 0, prog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.Start(prog)
+			return c
+		}
+		var running, waiting []*jit.Context
+		slots := max(1, runtime.GOMAXPROCS(0)/2)
+		for range slots {
+			running = append(running, start("running"))
+		}
+		waitFor(t, "all slots taken", func() bool { return int(p.Started.Load()) == slots })
+		for range 3 * slots {
+			waiting = append(waiting, start("waiting"))
+		}
+		for _, c := range append(running, waiting...) {
+			c.Release()
+		}
+		if n := jit.OpenContexts() - before; n != 0 {
+			t.Errorf("%d contexts left", n)
+		}
+		waitFor(t, "the end of those that wait", func() bool { return int(jit.Compiling()) == slots })
+		close(p.Gate)
+		waitFor(t, "the end of the compilations", func() bool { return jit.Compiling() == 0 })
+		if n := int(p.Started.Load()); n != slots {
+			t.Errorf("%d compilations were started, want %d", n, slots)
+		}
+		if p.Freed.Load() != p.Compiled.Load() || (p.Compiled.Load() > 0) != (fail == "") {
+			t.Errorf("%d compiled, %d freed", p.Compiled.Load(), p.Freed.Load())
+		}
+	}
+}
+
 func TestPrepare(t *testing.T) {
 	p := (&jittest.Provider{}).Install(t)
 	c := jit.New(all)
 	defer c.Release()
 	for range 2 { // the second is the same program
-		if err := c.Prepare(1, 0, &jittest.Program{Name: "p", Expressions: 2, Deforms: 1}); err != nil {
-			t.Error(err)
+		prog := &jittest.Program{Name: "p", Expressions: 2, Deforms: 1}
+		e, err := c.Entry(1, 0, prog)
+		if e == nil || err != nil {
+			t.Fatal(e, err)
 		}
+		e.Prepare(prog)
 	}
-	_ = c.Prepare(2, 0, &jittest.Program{Name: "p", Expressions: 2, Unsupported: true})
+	if e, err := c.Entry(2, 0, &jittest.Program{Name: "p", Expressions: 2, Unsupported: true}); e != nil || err != nil {
+		t.Error(e, err)
+	}
+	_, _ = c.Entry(3, 0, &jittest.Program{Name: "not prepared", Expressions: 2})
 	if got, want := c.Instrumentation(), (jit.Instrumentation{CreatedFunctions: 3}); got != want {
 		t.Errorf("instrumentation %+v, want %+v", got, want)
 	}

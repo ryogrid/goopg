@@ -45,7 +45,7 @@ func TestJitJoin(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
 	}
-	c := newJitCluster(t, "jit_join")
+	c := newJitCluster(t, "jit_join", true)
 	db, err := sql.Open("postgres", c.DSN())
 	if err != nil {
 		t.Fatal(err)

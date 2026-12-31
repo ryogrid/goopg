@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sync/atomic"
@@ -93,18 +92,40 @@ func (s *jitContexts) releaseAll() {
 	}
 }
 
-// jitCompile is jit_compile_expr for the kernel p of the plan node in the given role. A nil
-// kernel without an error means that the operator runs its ordinary code.
-func (c *Context) jitCompile(node optimizer.Node, role jit.Role, p jit.Program) (*jit.Kernel, error) {
-	ctx := c.Ctx
-	if ctx == nil {
-		ctx = context.Background()
+// jitKernel is jit_compile_expr for an operator without a kernel, except that it does not
+// wait for the compiler: the operator goes on with its ordinary code and asks again later.
+// It starts the compilation of p, the program of e, if that is worth it now. ok is true if
+// the kernel is there, or if it is nil because there will be none.
+func (c *Context) jitKernel(e *jit.Entry, p jit.Program, worth bool) (k *jit.Kernel, ok bool, err error) {
+	wait := jit.Waiting()
+	if worth || wait {
+		e.Start(p)
 	}
-	k, err := c.jit.Compile(ctx, node, role, p)
-	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		return nil, statementCanceled(err)
+	if wait {
+		if err := jitWaitError(e.Wait(c.jitWaitContext())); err != nil {
+			return nil, false, err
+		}
 	}
-	return k, jitProviderError(err)
+	k, ok = e.Kernel()
+	return k, ok, nil
+}
+
+// waitJit waits for what is being compiled, for EXPLAIN ANALYZE: a query that is over does
+// not need it any more, but which kernels are ready by then is a matter of chance.
+func (c *Context) waitJit() error { return jitWaitError(c.jit.Wait(c.jitWaitContext())) }
+
+func (c *Context) jitWaitContext() context.Context {
+	if c.Ctx == nil {
+		return context.Background()
+	}
+	return c.Ctx
+}
+
+func jitWaitError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return statementCanceled(err)
 }
 
 func jitProviderError(err error) error {
@@ -124,7 +145,7 @@ func pgJitAvailable(c *Context) (Datum, error) {
 }
 
 // jitPreparer is an operator that compiles a kernel when it runs. prepareJit builds the
-// program and has it counted (jit.Context.Prepare); the operator is not open.
+// program and has it counted (jit.Entry.Prepare); the operator is not open.
 type jitPreparer interface{ prepareJit(ctx *Context) error }
 
 // prepareJit does for a plain EXPLAIN what ExecutorStart does in PostgreSQL, which has the

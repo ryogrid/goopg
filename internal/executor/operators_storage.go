@@ -1670,13 +1670,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					return nil, statementCanceled(err)
 				}
 			}
-			if o.jit != nil && o.jit.kernel == nil {
-				if o.probeDeferFrom > 0 {
-					o.jit = nil
-				} else if err := o.compileJit(); err != nil {
-					return nil, err
-				}
-			}
 			if o.ring != nil {
 				// Ring strategy: cache hit → pool slot (pinned);
 				// cache miss → private ring buffer (no pool eviction).
@@ -1705,6 +1698,12 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			if err := o.preparePage(); err != nil {
 				o.releasePinned()
 				return nil, err
+			}
+			if o.jit != nil && o.jit.kernel == nil {
+				if err := o.awaitJit(); err != nil {
+					o.releasePinned()
+					return nil, err
+				}
 			}
 			if o.jit != nil {
 				o.jit.judge(o.activePage, o.vis)

@@ -8,6 +8,7 @@ package jit
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -139,8 +140,25 @@ func Register(p Provider) {
 	registered.Store(&providerState{Provider: p})
 }
 
+// waiting has operators start their compilations at once and wait for them, for tests that
+// have to know what is compiled. A server does so with waitEnv set.
+var waiting atomic.Bool
+
+const waitEnv = "GOOPG_JIT_WAIT"
+
+func init() { waiting.Store(os.Getenv(waitEnv) != "") }
+
+// Waiting reports whether operators are to wait for their kernels.
+func Waiting() bool { return waiting.Load() }
+
+// SetWaiting sets it, and returns the function that takes that back.
+func SetWaiting(on bool) (restore func()) {
+	old := waiting.Swap(on)
+	return func() { waiting.Store(old) }
+}
+
 // ReplaceProvider is for tests: it makes p the provider, or none if p is nil, until
-// the returned function is called.
+// the returned function is called. Operators wait for their kernels so long.
 func ReplaceProvider(p Provider) (restore func()) {
 	regMu.Lock()
 	defer regMu.Unlock()
@@ -148,8 +166,8 @@ func ReplaceProvider(p Provider) (restore func()) {
 	if p != nil {
 		s = &providerState{Provider: p}
 	}
-	old := registered.Swap(s)
-	return func() { registered.Store(old) }
+	old, wait := registered.Swap(s), SetWaiting(true)
+	return func() { registered.Store(old); wait() }
 }
 
 // HasProvider reports whether a provider is registered that has not failed. It does not

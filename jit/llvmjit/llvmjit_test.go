@@ -204,19 +204,14 @@ func TestFailedCompilation(t *testing.T) {
 	if supports(&broken) {
 		t.Fatal("operation 200 is supported")
 	}
-	for range 2 * cap(s.compiling) {
-		func() {
-			defer func() {
-				if r := recover(); r == nil {
-					t.Error("operation 200 was compiled")
-				}
-			}()
-			s.compile(&broken, flagsLess, new(jit.Instrumentation))
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Error("operation 200 was compiled")
+			}
 		}()
-	}
-	if len(s.compiling) != 0 {
-		t.Errorf("%d compilations are running", len(s.compiling))
-	}
+		s.compile(&broken, flagsLess, new(jit.Instrumentation))
+	}()
 	useFilter(t, flagsLess)
 }
 

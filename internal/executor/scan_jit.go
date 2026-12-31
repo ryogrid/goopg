@@ -11,12 +11,17 @@ import (
 // scanJit is the kernel of a sequential scan (docs/design/jit/03-programs-and-kernels.md
 // §5.1). It judges the visible tuples of a page at once, before the scan returns the first
 // of them, and extracts the columns of those that pass. That is not visible: a kernel
-// raises no error, and the tuples that it leaves to Go are evaluated in their turn.
+// raises no error, and the tuples that it leaves to Go are evaluated in their turn. So the
+// scan can begin without a kernel, and take it at any page.
 type scanJit struct {
 	p      *scanProgram
 	owner  *jit.Context
+	entry  *jit.Entry  // from the first page on
 	kernel *jit.Kernel // nil until it is compiled
 	state  *jit.State
+
+	started bool // the program can be in use by the compiler
+	bitmap  bool // a tuple so far had a null bitmap
 
 	usable bool     // the parameters have values for the program
 	judged bool     // sel is about the current page
@@ -34,6 +39,10 @@ type scanJit struct {
 const jitFilterOnly = true
 
 const jitScanRole jit.Role = 0
+
+// jitScanPages is the size of a table, or the number of pages that the scans with the same
+// program have read, from which on the program is compiled.
+var jitScanPages int64 = 256
 
 // jitProgram makes the program of the scan, or nil if it has to do without one.
 func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info []colTypeInfo) *scanProgram {
@@ -58,9 +67,9 @@ func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info 
 	return p
 }
 
-// openJit is the end of Open. The program is compiled at the first page: a scan that is
-// not run or has no page needs no code, and until then a join can still ask a scan
-// without a qual to defer columns (armDefer).
+// openJit is the end of Open. The program is compiled at the first page at the earliest: a
+// scan that is not run or has no page needs no code, and until then a join can still ask a
+// scan without a qual to defer columns (armDefer).
 func (o *seqScanOp) openJit() {
 	if p := o.jitProgram(o.ctx, o.pfSlab, o.pfIdx, o.colInfo); p != nil {
 		o.jit = &scanJit{p: p, owner: o.ctx.jit}
@@ -82,17 +91,51 @@ func (o *seqScanOp) prepareJit(ctx *Context) error {
 	if p == nil {
 		return nil
 	}
-	return jitProviderError(ctx.jit.Prepare(o.plan, jitScanRole, p.prog))
+	e, err := ctx.jit.Entry(o.plan, jitScanRole, p.prog)
+	if e == nil {
+		return jitProviderError(err)
+	}
+	n, _ := ctx.Pool.CachedNBlocks(ctx.Catalog.RelFileNode(o.tbl)) // the planner has asked for it
+	if e.AddWork(int64(n)) >= jitScanPages || jit.Waiting() {
+		e.Prepare(p.prog)
+	}
+	return nil
 }
 
-func (o *seqScanOp) compileJit() error {
-	k, err := o.ctx.jitCompile(o.plan, jitScanRole, o.jit.p.prog)
-	if err != nil || k == nil {
-		o.jit = nil
+// awaitJit looks after the kernel at a page that the scan has just prepared, as long as
+// there is none.
+func (o *seqScanOp) awaitJit() error {
+	s := o.jit
+	if s.entry == nil {
+		if o.probeDeferFrom > 0 {
+			o.jit = nil
+			return nil
+		}
+		e, err := s.owner.Entry(o.plan, jitScanRole, s.p.prog)
+		if e == nil {
+			o.jit = nil
+			return jitProviderError(err)
+		}
+		s.entry = e
+	}
+	worth := !s.started && (int64(o.nBlocks) >= jitScanPages || s.entry.AddWork(1) >= jitScanPages)
+	if !s.started {
+		for i := 0; i < len(o.vis) && !s.bitmap; i++ {
+			s.bitmap = o.vis[i].bitmap != 0
+		}
+		s.p.prog.NoBitmap = !s.bitmap
+		s.started = worth || jit.Waiting()
+	}
+	k, ok, err := o.ctx.jitKernel(s.entry, s.p.prog, worth)
+	if !ok {
 		return err
 	}
-	o.jit.kernel = k
-	return o.jit.load(o.ctx)
+	if k == nil {
+		o.jit = nil
+		return nil
+	}
+	s.kernel = k
+	return s.load(o.ctx)
 }
 
 // load gives the kernel the values that the parameters have now, for a scan or a rescan.

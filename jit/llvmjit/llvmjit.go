@@ -7,7 +7,6 @@ package llvmjit
 
 import (
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,8 +74,8 @@ type session struct {
 	native target.Target
 	lljit  *orc.LLJIT
 
-	// compiling bounds the memory and the processors that compilations take.
-	compiling  chan struct{}
+	// library is added with the first kernel, so that no query waits for it.
+	library    func() error
 	generation atomic.Uint64
 
 	// dump, if set, gets each module as generated, and after the passes. It is for
@@ -95,17 +94,16 @@ func newSession(host Host) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &session{host: host, native: native, compiling: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))}
+	s := &session{host: host, native: native}
 	// The first machine shows whether the target works.
 	tm, err := s.machine(optLess)
 	if err != nil {
 		return nil, err
 	}
 	s.putMachine(optLess, tm)
-	if s.lljit, err = orc.NewLLJIT(); err != nil {
-		return nil, err
-	}
-	return s, s.addLibrary()
+	s.library = sync.OnceValue(s.addLibrary)
+	s.lljit, err = orc.NewLLJIT()
+	return s, err
 }
 
 // optLevel is PostgreSQL's choice between llvm_opt0_targetmachine and
@@ -179,9 +177,9 @@ func (c *code) Free() {
 // compile is llvm_compile_module, for a module with one kernel. A panic of go-llvm, which
 // is how it reports a wrong use, goes to package jit as a failure; all is given back then.
 func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Instrumentation) (*code, error) {
-	s.compiling <- struct{}{}
-	defer func() { <-s.compiling }()
-
+	if err := s.library(); err != nil {
+		return nil, err
+	}
 	// default<O3> takes three times as long, and the loop of a scan is at most 5 % faster
 	// with it. That of a join is up to 2.5 times as fast.
 	level := optLess

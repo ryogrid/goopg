@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/jit"
@@ -20,9 +21,9 @@ type scanRun struct {
 	returned, removed []int64 // statReturned and filterRemoved after each row and at the end
 }
 
-// runScan runs the first scan of a query alone, twice, the second time as a rescan with
-// what change has done. It closes the scan after limit rows.
-func runScan(t *testing.T, ctx *Context, sql string, limit int, borrow bool, change func()) (r scanRun, kernel *scanJit) {
+// runScan runs the first scan of a query alone, twice, the second time as a rescan. It
+// closes the scan after limit rows. next, if set, is called before each row.
+func runScan(t *testing.T, ctx *Context, sql string, limit int, borrow bool, next func()) (r scanRun, kernel *scanJit) {
 	t.Helper()
 	advanceStmtCounter(ctx)
 	plan := planFor(t, ctx, sql)
@@ -36,14 +37,14 @@ func runScan(t *testing.T, ctx *Context, sql string, limit int, borrow bool, cha
 	o.borrowRows = borrow
 	removed := int64(0)
 	o.setFilterRemoveCounter(&removed)
-	for i := range 2 {
-		if i == 1 && change != nil {
-			change()
-		}
+	for range 2 {
 		if err := o.Open(ctx); err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
 		for range limit {
+			if next != nil {
+				next()
+			}
 			slot, err := o.Next()
 			r.returned, r.removed = append(r.returned, o.statReturned), append(r.removed, removed)
 			if err == EOF {
@@ -83,8 +84,47 @@ func forceJit(t testing.TB, ctx *Context) (on, off func()) {
 	return func() { ctx.JitSettings = &jit.Settings{Expressions: true, TupleDeforming: true} }, func() { ctx.JitSettings = nil }
 }
 
+// gatedProvider compiles nothing until its gate is closed.
+type gatedProvider struct {
+	jit.Provider
+	gate chan struct{}
+}
+
+func (g *gatedProvider) Compile(p jit.Program, f jit.Flags, i *jit.Instrumentation) (jit.Code, error) {
+	<-g.gate
+	return g.Provider.Compile(p, f, i)
+}
+
+// kernelAfter has scans begin without a kernel and get it with the returned function, which
+// is called before each row, at the call with number n. end has to be called afterwards.
+func kernelAfter(t *testing.T, n int) (next, end func()) {
+	t.Helper()
+	g := &gatedProvider{Provider: testJitProvider, gate: make(chan struct{})}
+	restore, wait, pages := jit.ReplaceProvider(g), jit.SetWaiting(false), jitScanPages
+	jitScanPages = 1
+	next = func() {
+		if n--; n != 0 {
+			return
+		}
+		close(g.gate)
+		for jit.Compiling() > 0 {
+			time.Sleep(10 * time.Microsecond)
+		}
+	}
+	return next, func() {
+		if n > 0 {
+			n = 1
+			next()
+		}
+		jitScanPages = pages
+		wait()
+		restore()
+	}
+}
+
 // A scan with a kernel gives the same rows with the same ctid, counts the same tuples at
-// the same time, and fails at the same place as one without.
+// the same time, and fails at the same place as one without. That is so at whatever page
+// the kernel comes.
 func TestJitScanAgreesWithGo(t *testing.T) {
 	ctx := jitProgramFixture(t)
 	on, off := forceJit(t, ctx)
@@ -105,7 +145,7 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 		"SELECT i4 FROM jq WHERE length(x) < 9 AND n > 1",
 		"SELECT ctid, i4 FROM jq WHERE i4 > 0",
 	}
-	kernels, extracting, filtering, partial, failed := 0, 0, 0, 0, 0
+	kernels, extracting, filtering, partial, failed, late := 0, 0, 0, 0, 0, 0
 	for i := range 700 {
 		sql := ""
 		if i < len(fixed) {
@@ -124,7 +164,15 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 		want, _ := runScan(t, ctx, sql, limit, borrow, nil)
 		on()
 		seqScanDeformPoison = i%2 == 0
-		got, k := runScan(t, ctx, sql, limit, borrow, nil)
+		var next, end func()
+		isLate := i%3 == 0
+		if isLate {
+			next, end = kernelAfter(t, 1+g.Intn(max(len(want.rows), 1)))
+		}
+		got, k := runScan(t, ctx, sql, limit, borrow, next)
+		if isLate {
+			end()
+		}
 		seqScanDeformPoison = false
 		if fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Fatalf("%s (limit %d): with JIT\n%.3000s\nwithout\n%.3000s", sql, limit, fmt.Sprint(got), fmt.Sprint(want))
@@ -132,7 +180,7 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 		if want.err != "" {
 			failed++
 		}
-		if k == nil || !k.usable { // the second to_date
+		if k == nil || !k.usable { // the second to_date; or no page came after the kernel
 			continue
 		}
 		kernels++
@@ -144,13 +192,17 @@ func TestJitScanAgreesWithGo(t *testing.T) {
 		if len(k.p.rest) > 0 {
 			partial++
 		}
-		if n := got.returned[len(got.returned)-1]; k.passed+k.rejected+k.redone != n {
+		n, judged := got.returned[len(got.returned)-1], k.passed+k.rejected+k.redone
+		if judged > n || judged < n && !isLate {
 			t.Errorf("%s: %d passed, %d rejected, %d redone of %d", sql, k.passed, k.rejected, k.redone, n)
+		}
+		if judged > 0 && judged < n {
+			late++
 		}
 	}
 	off()
-	t.Logf("%d kernels, %d extract, %d only filter, %d with a rest; %d errors", kernels, extracting, filtering, partial, failed)
-	if extracting < 200 || filtering < 50 || partial < 50 || failed < 4 {
+	t.Logf("%d kernels, %d extract, %d only filter, %d with a rest, %d came in the middle; %d errors", kernels, extracting, filtering, partial, late, failed)
+	if extracting < 200 || filtering < 50 || partial < 50 || late < 50 || failed < 4 {
 		t.Error("too few of a kind")
 	}
 }
@@ -215,6 +267,49 @@ func TestJitScanRescan(t *testing.T) {
 	}
 }
 
+// A scan is not compiled before it is worth it: at once if the table is large enough, or
+// when the scans with the same program have read so many pages together.
+func TestJitScanThreshold(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	k := &scanKernels{Provider: testJitProvider}
+	t.Cleanup(jit.ReplaceProvider(k))
+	old := jitScanPages
+	defer func() { jitScanPages = old }()
+	ctx.JitSettings = &jit.Settings{Expressions: true, TupleDeforming: true}
+	n, err := ctx.Pool.NBlocks(ctx.Catalog.RelFileNode(seqScans(mustBuildDeform(t, planFor(t, ctx, "SELECT i4 FROM jq")))[0].tbl))
+	if err != nil || n < 4 {
+		t.Fatal(n, err)
+	}
+	pages := int64(n)
+	const once, twice = "SELECT i4 FROM jq WHERE n > 1", "SELECT i4 FROM jq WHERE n > 1 UNION ALL SELECT i4 FROM jq WHERE n > 2"
+	for _, x := range []struct {
+		sql       string
+		threshold int64
+		kernels   int64
+		functions string
+	}{
+		{once, pages, 1, "Functions: 2"},
+		{once, pages + 1, 0, ""},
+		{twice, pages, 1, "Functions: 4"},
+		{twice, 2 * pages, 1, "Functions: 4"},
+		{twice, 2*pages + 1, 0, ""},
+	} {
+		jitScanPages = x.threshold
+		wait := jit.SetWaiting(false)
+		for _, explain := range []string{"", "ANALYZE, "} {
+			k.compiled.Store(0)
+			out := strings.Join(runExplainRows(t, ctx, "EXPLAIN ("+explain+"TIMING OFF) "+x.sql), "\n")
+			if x.functions == "" && strings.Contains(out, "JIT") || !strings.Contains(out, x.functions) {
+				t.Errorf("%s%s from %d pages of %d: want %q in\n%s", explain, x.sql, x.threshold, pages, x.functions, out)
+			}
+			if n := k.compiled.Load(); explain != "" && n != x.kernels || explain == "" && n != 0 {
+				t.Errorf("%s%s from %d pages of %d: %d kernels", explain, x.sql, x.threshold, pages, n)
+			}
+		}
+		wait()
+	}
+}
+
 // EXPLAIN without ANALYZE counts the functions that the execution creates.
 func TestJitScanExplain(t *testing.T) {
 	ctx := jitProgramFixture(t)
@@ -252,8 +347,8 @@ func (k *scanKernels) Compile(p jit.Program, f jit.Flags, i *jit.Instrumentation
 	return k.Provider.Compile(p, f, i)
 }
 
-// A scan is compiled at its first page: not for an empty partition, nor for one that a
-// LIMIT does not reach.
+// A scan is compiled at its first page, not if it has none. The partitions of a table share
+// the kernel.
 func TestJitScanCompiledAtFirstPage(t *testing.T) {
 	ctx := jitProgramFixture(t)
 	runSQL(t, ctx, "CREATE TABLE pt (a int, b int) PARTITION BY RANGE (a)")
@@ -268,10 +363,10 @@ func TestJitScanCompiledAtFirstPage(t *testing.T) {
 		sql           string
 		rows, kernels int
 	}{
-		{"SELECT a FROM pt WHERE b = 1", 3, 3},
+		{"SELECT a FROM pt WHERE b = 1", 3, 1},
 		{"SELECT a FROM pt WHERE b = 1 LIMIT 1", 1, 1},
 		{"SELECT a FROM pt WHERE b = 1 AND a = 9", 0, 0},
-		{"SELECT a FROM pt", 4, 3},
+		{"SELECT a FROM pt", 4, 1},
 	} {
 		k.compiled.Store(0)
 		advanceStmtCounter(ctx)

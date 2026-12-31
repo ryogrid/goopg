@@ -125,6 +125,9 @@ func (o *explainOp) Open(ctx *Context) error {
 			return err
 		}
 		execNs = time.Since(execStart).Nanoseconds()
+		if err := ctx.waitJit(); err != nil {
+			return err
+		}
 		// Nodes below a Gather report the sum over their execution sites
 		// on their own line, as PG folds worker instrumentation into the
 		// node's (InstrAggNode) before ExplainNode runs (M0122-0021).

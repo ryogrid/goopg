@@ -12,10 +12,11 @@ import (
 // and the pairs that it leaves to Go are evaluated in their turn, so it is not visible that
 // it judges pairs which an earlier match makes superfluous.
 type nlJit struct {
-	pairs  int64 // that Go has judged before there was a kernel, over all rescans of the join
+	pairs  int64 // that Go has judged while there was no kernel, over all rescans of the join
 	native int64 // that the kernel has judged
 	p      *joinProgram
 	owner  *jit.Context
+	entry  *jit.Entry  // from nlJitPairs on
 	kernel *jit.Kernel // nil until it is compiled
 	state  *jit.State
 
@@ -35,8 +36,11 @@ type nlJit struct {
 const jitJoinRole jit.Role = 0
 
 // nlJitPairs is the number of pairs after which the kernel is compiled: Go takes about as
-// long for them as the compiler does.
+// long for them as the compiler does. From then on the join asks after every
+// nlJitAskPairs pairs whether it is ready.
 var nlJitPairs int64 = 1 << 16
+
+const nlJitAskPairs = 256
 
 // newNLJit returns the state for a new run of the join, or nil if it has to do without a
 // kernel.
@@ -50,7 +54,7 @@ func newNLJit(o *joinOp, mat *materializeOp, lw int) *nlJit {
 		if old.never {
 			return nil
 		}
-		*old = nlJit{pairs: old.pairs, native: old.native, p: old.p, owner: old.owner, kernel: old.kernel, state: old.state}
+		*old = nlJit{pairs: old.pairs, native: old.native, p: old.p, owner: old.owner, entry: old.entry, kernel: old.kernel, state: old.state}
 		if old.kernel != nil {
 			old.off = !loadJitParams(ctx, old.p.params, old.p.values)
 		}
@@ -77,8 +81,24 @@ func (o *joinOp) closeNLJit() {
 	}
 }
 
-// compileJit makes the kernel. Without one the join goes on in Go.
-func (o *joinOp) compileJit(lw int) error {
+// awaitJit looks after the kernel. Until it is there the join goes on in Go.
+func (o *joinOp) awaitJit(lw int) error {
+	j := o.nlJit
+	if j.entry == nil {
+		if err := o.requestJit(lw); err != nil || j.never {
+			return err
+		}
+	}
+	k, ok, err := o.ctx.jitKernel(j.entry, j.p.prog, true)
+	if ok {
+		j.kernel, j.never = k, k == nil
+		j.off = k == nil || !loadJitParams(o.ctx, j.p.params, j.p.values)
+	}
+	return err
+}
+
+// requestJit makes the program.
+func (o *joinOp) requestJit(lw int) error {
 	j := o.nlJit
 	var cols []catalog.Column
 	for _, s := range []optimizer.Schema{o.left.Schema(), o.right.Schema()} {
@@ -87,15 +107,12 @@ func (o *joinOp) compileJit(lw int) error {
 		}
 	}
 	if j.p, _ = planJoinProgram(o.ctx, o.plan.Predicate, cols, lw); j.p == nil {
+		j.never = true
 		return nil
 	}
-	k, err := o.ctx.jitCompile(o.plan, jitJoinRole, j.p.prog)
-	if err != nil {
-		return err
-	}
-	j.kernel = k
-	j.off = k == nil || !loadJitParams(o.ctx, j.p.params, j.p.values)
-	return nil
+	e, err := j.owner.Entry(o.plan, jitJoinRole, j.p.prog)
+	j.entry, j.never = e, e == nil
+	return jitProviderError(err)
 }
 
 // load gives the kernel the values of an outer row.
@@ -146,14 +163,16 @@ func (j *nlJit) fill(b *materialBuffer) (ok bool) {
 func (m *nlJoinStream) judgeInner() (found, passes bool, err error) {
 	j := m.jit
 	if j.kernel == nil {
-		if j.pairs++; j.pairs <= nlJitPairs {
+		if j.pairs++; j.pairs <= nlJitPairs || j.entry != nil && j.pairs%nlJitAskPairs != 0 {
 			return true, false, nil
 		}
-		if err := m.o.compileJit(m.lw); err != nil {
+		if err := m.o.awaitJit(m.lw); err != nil {
 			return false, false, err
 		}
+		if j.never {
+			m.jit = nil
+		}
 		if j.kernel == nil {
-			j.never, m.jit = true, nil
 			return true, false, nil
 		}
 	}

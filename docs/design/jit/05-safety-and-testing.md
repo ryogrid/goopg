@@ -7,8 +7,8 @@
 | fault in generated code | every tuple access bounds-checked (04 §3); output indexes are bounded, since pages with more than 291 visible tuples take the Go path and the call asserts the count; no pointer from a tuple is followed; fuzzing with damaged pages |
 | endless loop in generated code | the only backward edges are the driver, the digit loop, string loops and the group table probe, all with a counter |
 | LLVM fatal error | no target intrinsics, host CPU only, `Verify` before code generation, limits on program size |
-| LLVM memory | not counted by `GOMEMLIMIT`; semaphore, size limit, bounded cache |
-| code freed while running | reference counts; a worker holds one until it ends |
+| LLVM memory | not counted by `GOMEMLIMIT`; limited number of compilations at once, size limit, bounded cache |
+| code freed while running | reference counts; a worker holds one until it ends, and releases the contexts of the functions that it runs itself |
 | Go memory misuse | no Go pointers in C memory; `GOEXPERIMENT=cgocheck2` run of the tests |
 | stack | generated code has only small allocas and runs on the system stack of cgo |
 
@@ -31,20 +31,22 @@ A native call blocks cancel and delays garbage collection only for its own lengt
 7. A panic injected into an operator: no leak, no code freed while a worker runs.
 8. The Go executor, interpreter and LLVM run on the same input: 2 and 3 alone miss an error of the program builder that both evaluators share.
 9. The share of `redo` is reported, so that a test that only compares `redo` with `redo` is noticed; the tests assert minimum pass shares.
-10. Leak test: 10,000 compile and release cycles with flat RSS; concurrent compile, run and release under `-race` (which does not see native accesses).
+10. The kernel that comes late: a scan or join gets it before a random row and returns the same rows, with the same counters, as without it.
+11. Leak test: 10,000 compile and release cycles with flat RSS; concurrent compile, run and release under `-race` (which does not see native accesses).
 
 ## 4. Server tests
 
 - SQL tests in `internal/testport` with `jit_above_cost = 0`: each kernel, NULLs, overflow errors and their position, order of errors, LIMIT, rescans, cursors,
   prepared statements, parallel plans, cancel, ALTER TABLE between executions, fast defaults, TOAST. They run with the `interp` provider in the default build, and with LLVM
-  in the JIT build. `GOOPG_TEST_BINARY` selects the server binary, but only `cluster.New` reads it; about ten tests and `tpcds-sf025-regression.sh` build `./cmd/goopg` themselves. One helper
+  in the JIT build. They run with `GOOPG_JIT_WAIT=1` (02 §3), so that what is compiled does not depend on time; `TestJitBackground` runs without it, in 8 sessions with cancels and errors. `GOOPG_TEST_BINARY` selects the server binary, but only `cluster.New` reads it; about ten tests and `tpcds-sf025-regression.sh` build `./cmd/goopg` themselves. One helper
   replaces these.
 - EXPLAIN output against the PG build with JIT (`--with-llvm`, private prefix), numbers masked.
 - The whole regress suite and the TPC-DS SF0.25 gate with JIT forced on (`jit = on`, all three costs 0), compared with the same run with JIT off. This is how
   PG's own CI covers its JIT.
 - TPC-H: result digests of the 22 queries, JIT off against on.
 
-Every such run asserts `pg_jit_available()` and that kernels were really used (a counter in the log or EXPLAIN), otherwise it proves nothing.
+Every such run asserts `pg_jit_available()` and that kernels were really used by the query itself, not only by its EXPLAIN ANALYZE (a counter in the log or EXPLAIN), otherwise it proves nothing.
+The runs with JIT forced on need `GOOPG_JIT_WAIT=1` too.
 
 ## 5. Gates
 

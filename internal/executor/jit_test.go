@@ -41,7 +41,9 @@ func jitFunctions(t *testing.T, analyze bool) {
 	t.Cleanup(jit.SetTestHook(func(j *jit.Context) {
 		p := &jittest.Program{Name: "agg", Expressions: 3, Deforms: 2}
 		if !analyze {
-			_ = j.Prepare(1, 0, p)
+			if e, _ := j.Entry(1, 0, p); e != nil {
+				e.Prepare(p)
+			}
 			return
 		}
 		_, _ = j.Compile(context.Background(), 1, 0, p)
@@ -387,7 +389,7 @@ func TestJitWorkers(t *testing.T) {
 	gate, compiled := make(chan struct{}), make(chan bool, 1)
 	g.Go(func(context.Context) error {
 		<-gate
-		k, err := w.jitCompile(plan, 0, &jittest.Program{Name: "p"})
+		k, err := w.jit.Compile(context.Background(), plan, 0, &jittest.Program{Name: "p"})
 		compiled <- k != nil && err == nil
 		return nil
 	})
