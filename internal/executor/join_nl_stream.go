@@ -120,6 +120,11 @@ type nlJoinStream struct {
 	innerMatched []bool
 	innerIdx     int
 
+	// filter finds the cached inner rows that can match; nil without one. innerStats is
+	// the node that counts them for EXPLAIN ANALYZE, or nil.
+	filter     *nlFilter
+	innerStats *instrumentedOp
+
 	sweepIdx int
 
 	scanLeaf currentTIDProvider
@@ -236,6 +241,9 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		fillInner: o.plan.Type == optimizer.JoinTypeRight || o.plan.Type == optimizer.JoinTypeFull,
 	}
 	m.armOuterDefer()
+	if m.filter = newNLFilter(o, mat, m.lw); m.filter != nil && inner == o.right {
+		m.innerStats = nlInnerStats(o.right)
+	}
 	o.nlStream = m
 	return nil
 }
@@ -466,12 +474,18 @@ func (m *nlJoinStream) stepOuter() (Row, bool, error) {
 	}
 	m.innerIdx = 0
 	m.outerMatched = false
+	if m.filter != nil {
+		m.filter.ready = false
+	}
 	m.phase = nlPhaseInner
 	return nil, false, nil
 }
 
 // stepInner advances the inner scan by one tuple for the current outer tuple.
 func (m *nlJoinStream) stepInner() (Row, bool, error) {
+	if f := m.filter; f != nil && !f.off && m.innerIdx < m.mat.buf.count && !m.skipInner() {
+		return nil, false, nil
+	}
 	slot, err := m.inner.Next()
 	if err == EOF {
 		return m.finishOuter()
