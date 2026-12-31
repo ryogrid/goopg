@@ -55,7 +55,7 @@ Done on branch `jit-llvm`, merged into `jit`.
 - [x] T5.5 Slice d: CASE, boolean logic
 - [x] T5.6 Fuzzing, guard pages, leaks, races, panics
 - [x] T5.7 Benchmark, checkpoint: `jit` stays off; compile cost first (T5.9)
-- [~] T5.8 Independent review of the code: 4 defects, see findings; to be fixed
+- [~] T5.8 Independent review of the code: 4 defects, see findings; 1 and 4 fixed (129b48623, 4d9d3da9a), 2 and 3 in work
 - [~] T5.9 Compile cost: no TPC query slower than 1.05x with default thresholds
 
 ## P6 Nested loop filter (K4)
@@ -66,7 +66,7 @@ Done on branch `jit-llvm`, merged into `jit`.
 
 ## P7 Plain aggregates (K2)
 
-- [ ] T7.1 Two-phase transition steps in program, interpreter and provider
+- [~] T7.1 Two-phase transition steps in program, interpreter and provider
 - [ ] T7.2 K2 in the executor, parameters, instrumentation of fused nodes
 - [ ] T7.3 Benchmark
 
@@ -138,11 +138,12 @@ Done on branch `jit-llvm`, merged into `jit`.
 | 2026-12-31 | Kernels that only filter: 0.84 of the time if 1 % of the rows pass, 1.03 to 1.06 if half or all do. First condition not compiled (LIKE): 1.10 if 1 % pass, 0.71 if all do | decide at the checkpoint, T5.7 |
 | 2026-12-31 | No kernel for scans that return the ctid (UPDATE, DELETE, FOR UPDATE); `float8` columns cannot be extracted | ledger, JIT-P4-ctid; `float8` open |
 | 2026-12-31 | TPC-H with LLVM forced: 0.88 of the total time, but 18 of 22 queries are slower, mostly by compile time, about 3 s in total. Loaded machine, 3 runs | thresholds and compile time are the question of T5.7 |
-| 2026-12-31 | Review 1: comparisons of two strings guess uuid, array or pg_lsn from the value, so the row path, the hash filter and the kernel can differ, also with `jit = off` | compare by declared type |
+| 2026-12-31 | Review 1: comparisons of two strings guess uuid, array or pg_lsn from the value, so the row path, the hash filter and the kernel can differ, also with `jit = off` | fixed, 129b48623: the declared types decide, in all paths; about 5,000 statements compared with PG 18.3 |
 | 2026-12-31 | Review 2: after a panic of the leader, code can be freed that a parallel worker still runs | to be fixed |
 | 2026-12-31 | Review 3: `TestJitJoinAgreesWithGo` compared Go with Go; with the fix it passes | to be fixed |
-| 2026-12-31 | Review 4: a scan with a qual compiles in Open, even if it never reads a page (40 partitions: 40 kernels) | compile at the first page |
+| 2026-12-31 | Review 4: a scan with a qual compiles in Open, even if it never reads a page (40 partitions: 40 kernels) | fixed, 4d9d3da9a |
 | 2026-12-31 | LLVM forced on the merged tree: digests equal for 22 of 22 and 99 of 99 queries, server tests pass | |
+| 2026-12-31 | Older defect, not from the JIT, wrong rows: an untyped literal left of a sub-SELECT is not converted to the type of the column (`'0/0A' IN (SELECT lsn ...)`) | ledger, JIT-R2-literal-sublink; a task of its own, in the planner |
 
 ## Benchmarks
 
