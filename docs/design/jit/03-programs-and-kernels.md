@@ -151,26 +151,36 @@ the last aggregate would count the row twice in the others.
 At a `redo` row, which includes every overflow, the kernel stops before that row and returns its index. Go merges the native state into `aggRuntime`, runs the row through scan and `applyAgg`, clears
 the native state and continues behind it. So the rows are processed in order. The merge uses the combine functions of parallel aggregation (`combineNumericSum`).
 
-### 5.3 K3: the same with GROUP BY
+### 5.3 Grouped aggregates: Go first, then K3 for few groups
 
-The kernel has its own open-addressing table in the C block: a key of up to 64 bytes with a null bit per column (integers, times, decimals, short strings), a hash,
-and a group number. The transition states are arrays indexed by the group number. The kernel stops before a row if the table is full (4096 groups) or the key does not fit.
+Measured before anything was built (31 December 2026, numbers in `TODO-JIT.md`, "P8 analysis"). For the same nodes with the same rows goopg needs 2 to 4 times the time of PG 18.3 in the
+aggregate (Q1 of TPC-H 1.4 times, Q18 less than PG), and PG's own JIT saves only about 10 % of its time. So most of the difference is not interpretation of expressions, except in Q1. Order of work:
 
-Go then **flushes**: it merges all native groups into its own groups. There are two implementations of the receiving side behind one interface:
+**(a) Better grouping in Go, for every build and every input (first).** Four changes in `aggregateOp` and `hashAgg`:
 
-| Mode | Receiver |
-|---|---|
-| Partial (default plans; Q1) | the generic loop of `aggregateOp.Open` with its maps; it never spills |
-| Simple, one grouping set | `hashAgg` (`hashesOneSet`) |
+1. *Transitions chosen once.* `applyAgg` finds the aggregate by its name and tests about ten properties for each row and aggregate. `compileAggExprs` can classify the call; `count`, `sum` and `avg`
+   of integers and numerics without DISTINCT, ORDER BY or a user's function then go straight to a short function, and everything else to `applyAgg` as now. A value of another scale is handled there, not by a second evaluation.
+2. *Compiled grouping expressions* (`evalFastExpr` instead of `evalExprSlot`).
+3. *A binary key and an own table.* Now a key is text: integers are formatted as decimals, and a Go map hashes it. Instead: a tag and 8 bytes for a number without trailing zeros, length and bytes for text, one
+   open-addressing table with the hash in the entry. Two keys must be equal exactly if `appendGroupKey` gives equal text; a randomized test compares the two. Partial aggregates that publish their groups by key, and spill files, keep the text at the border.
+4. *States used in place and close together.* `hashAgg` copies 144 bytes per aggregate out and in for each row, and reaches them through table, group and slice: three cache misses with many groups.
+   The entry gets a pointer to the states, and the fields that `count`, `sum` and `avg` need come first.
 
-Final, sorted and grouping sets keep the ordinary path.
+**(b) K3: scan, filter, few groups and transitions in one kernel (second).** Worth it for Q1 of TPC-H, not for TPC-DS. It is K2 with a group number:
 
-`hashAgg` spills *input rows* of new groups when memory is full; a flushed group has no row any more. So a flush always founds its groups, and may exceed the limit by one table. Before each
-call `h.full()` is checked, and once it is true the node leaves the kernel for good. The flush also maintains `h.used`, `h.rows`, `h.founded` and `intKeys`. The node also leaves the kernel
-if it flushes more than once per 16 pages.
+- The state block has an open-addressing table of up to 4096 groups. An entry is the hash and the key in the same binary form as in (a), up to 64 bytes; the states are arrays of `AggState` by group number.
+- *Go founds the groups.* The kernel only notes, for each new group, the row of the page that founded it. After the call, with the page still pinned, Go evaluates the grouping and passthrough expressions of these rows and
+  founds the groups by its ordinary code. So the first value of a key is returned as in Go, the order of the groups is the same as without a kernel, memory is counted as ever, and the kernel never has to hand back a key.
+- *`redo` rows* work as in K2. Before Go gets a row, `take` merges the native states. With groups it merges those that were touched since the last time; a list of them is in the block.
+- *No flush.* When the table is full, a row of an unknown group is a `redo` row. Go keeps such groups for itself. The rule of K2 (more than a quarter of the rows left to Go) then ends the use of the kernel, as for Q18 with 1.5 million groups.
+  The same happens when `hashAgg` is out of memory and new groups go to files.
+- Used for Partial and Simple mode over a sequential scan with one grouping set. Final, sorted and several sets keep the ordinary path.
 
-Equality of keys is SQL equality: decimals are compared without trailing zeros, bpchar without trailing blanks. The first value seen of a
-group is what is returned, as in Go; so the table keeps the first key as it was. NULLs form one group.
+Equality of keys is SQL equality: decimals without trailing zeros, bpchar without trailing blanks. NULLs form one group.
+
+**(c) A kernel for batches of join output (not planned).** Rows of a join are `Datum`s in slots; the needed columns would have to be copied into blocks as for K4, with the group number of each row found by Go. After (a) it could save
+a quarter to a third of the time of TPC-DS Q59 and Q2, whose arguments are seven `CASE` each, about 6 % of Q23, and next to nothing elsewhere: Q4 and Q11 divide, which gives mantissas beyond int64 in every row, and Q39 needs `stddev_samp`.
+A cheaper `CASE WHEN column = constant` in the Go evaluator should be tried before.
 
 ### 5.4 K4: join filter over a materialised inner side
 

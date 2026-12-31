@@ -66,16 +66,20 @@ Done on branch `jit-llvm`, merged into `jit`.
 
 ## P7 Plain aggregates (K2)
 
-- [~] T7.1 Two-phase transition steps in program, interpreter and provider
-- [ ] T7.2 K2 in the executor, parameters, instrumentation of fused nodes
-- [ ] T7.3 Benchmark
+- [x] T7.1 Two-phase transition steps in program, interpreter and provider
+- [x] T7.2 K2 in the executor, parameters, instrumentation of fused nodes (227c226c6)
+- [x] T7.3 Benchmark of the affected queries; the full one follows
 
-## P8 Grouped aggregates (K3)
+## P8 Grouped aggregates
 
-- [ ] T8.1 Group table in the interpreter
-- [ ] T8.2 Group table in the provider
-- [ ] T8.3 Flush into the generic loop (Partial) and `hashAgg` (Simple)
-- [ ] T8.4 Benchmark, checkpoint
+Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
+
+- [x] T8.1 Analysis: where the time goes, compared with PG 18.3; prototype of the Go part (not committed)
+- [ ] T8.2 Go: transitions chosen once, compiled grouping expressions, states in place
+- [ ] T8.3 Go: binary keys and an own hash table for `hashAgg` and the generic loop
+- [ ] T8.4 `jitDatum` without the extra call per cell (Q1 lost 4 % with K2)
+- [ ] T8.5 K3 for few groups: interpreter, provider, executor
+- [ ] T8.6 Benchmark, checkpoint
 
 ## P9 Bitmap scans, code cache
 
@@ -193,6 +197,68 @@ T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with
 | 2026-12-31 | Older defect, not from the JIT, wrong rows: an untyped literal left of a sub-SELECT is not converted to the type of the column (`'0/0A' IN (SELECT lsn ...)`) | ledger, JIT-R2-literal-sublink; a task of its own, in the planner |
 
 ## Benchmarks
+
+### P8 analysis, 39a56d87c, JIT off if not said otherwise
+
+Aggregate nodes, self time from EXPLAIN ANALYZE with timing, ns per input row. Both engines have the same plans and rows in these nodes, except Q18, which PG runs in 5 processes.
+The time of the instrumentation is in all numbers.
+
+| Node | rows | goopg | PG 18.3 | PG, JIT forced |
+|---|---|---|---|---|
+| TPC-DS Q4, 3 nodes, 8 keys | 1.21 M | 1860 | 720 | 640 |
+| TPC-DS Q59, 2 keys, 7 sums of CASE | 0.69 M | 990 | 268 | 228 |
+| TPC-DS Q39, 3 keys, avg and stddev | 0.39 M | 965 | 351 | 317 |
+| TPC-DS Q2, 1 key, 7 sums of CASE | 0.54 M | 862 | 245 | 233 |
+| TPC-DS Q23, customer | 0.69 M | 861 | 449 | 523 |
+| TPC-DS Q31, 3 keys | 0.67 M | 567 | 215 | 179 |
+| TPC-H Q13, 150,000 groups | 1.53 M | 836 | 280 | 256 |
+| TPC-H Q1, 4 groups, 8 aggregates | 5.92 M | 744 | 541 | 537 |
+| TPC-H Q9, 2 keys | 0.32 M | 1520 | 452 | 420 |
+| TPC-H Q18, 1.5 M groups | 6.00 M | 253 | 429 | 378 |
+
+All grouped nodes of the 74 TPC-DS queries that PG has been measured with: goopg 9.2 s, PG 3.9 s; those over hash joins 6.0 and 2.3 s.
+
+Where goopg's time goes, ms of CPU per run (`perf`, user mode, all aggregates of the query, without the nodes below). `state` is copying the states out and in, `lookup` has the hash of the key:
+
+| Query | sum | evaluate keys | build key | lookup | state | arguments | transition | allocation | rest |
+|---|---|---|---|---|---|---|---|---|---|
+| DS Q4 | 1504 | 171 | 205 | 157 | 28 | 422 | 236 | 179 | 106 |
+| DS Q23 | 1752 | 360 | 109 | 483 | 128 | 178 | 58 | 183 | 253 |
+| DS Q39 | 580 | 54 | 58 | 164 | 54 | 32 | 44 | 35 | 138 |
+| DS Q59 | 481 | 30 | 31 | 40 | 47 | 268 | 59 | 1 | 6 |
+| DS Q31 | 232 | 42 | 58 | 55 | 21 | 20 | 15 | 4 | 18 |
+| H Q1 | 4984 | 312 | 254 | 118 | 0 | 3288 | 838 | 0 | 175 |
+| H Q13 | 866 | 49 | 0 | 464 | 236 | 33 | 33 | 12 | 39 |
+| H Q18 | 1636 | 209 | 0 | 557 | 132 | 153 | 150 | 97 | 337 |
+| H Q9 | 327 | 94 | 36 | 20 | 0 | 105 | 38 | 11 | 23 |
+
+**(a) Go.** Prototype of about 200 lines in a private build, wall time in ms, minimum of 6 runs in 2 servers each; results equal. The state layout was only in the second build (Q13, Q18, Q44).
+
+| Query | now | prototype | |
+|---|---|---|---|
+| DS Q59 | 849 | 608 | 0.72 |
+| DS Q2 | 190 | 158 | 0.83 |
+| DS Q31 | 819 | 688 | 0.84 |
+| DS Q39 | 860 | 725 | 0.84 |
+| DS Q23 | 2478 | 2103 | 0.85 |
+| DS Q11 | 1505 | 1394 | 0.93 |
+| DS Q44 | 233 | 217 | 0.93 |
+| DS Q67 | 1403 | 1318 | 0.94 |
+| DS Q74, Q22, Q4 | 373, 368, 3085 | 365, 372, 3176 | 0.98, 1.01, 1.03 |
+| H Q13 | 2027 | 1704 | 0.84 |
+| H Q1 | 1248 | 1096 | 0.88 |
+| H Q18 | 3015 | 2692 | 0.89 |
+| H Q9 | 556 | 530 | 0.95 |
+
+Q4 is no measure of the idea: the prototype evaluates an argument twice if its scale differs from that of the sum, which happens there in many rows.
+
+**(b) K3 over scans.** Q1 takes 991 ms with the JIT forced. The same aggregates without GROUP BY, which K2 does, take 140 ms (984 without JIT). With the lookup of 4 groups, 150 to 200 ms are expected.
+Q15 has 10,000 groups and Q44 8,900, more than the table holds; at most 50 to 90 ms each could be gained with a larger one. Q18 gives up.
+
+**(c) Batches of join output.** Estimate, not measured: at most what arguments and transitions cost after (a), less copying and the kernel: Q59 about 190 of 608 ms, Q23 130 of 2100, Q2 35 of 158, all others below 20 ms or refused.
+
+**Q1 since K2.** Real, but smaller than it looked: 5 servers each, alternating, 8 runs per server, median: 991 ms before K2, 1035 with it, 1000 with K2 and the old `jitDatum`. K2 moved the cases of
+`jitDatum` into `jitScalar`, which is too large to be inlined, so K1 makes one more call and one more copy of a `Datum` per cell, 7 per row. With `jit = off` both binaries execute the same number of instructions. No kernel is offered or refused per page.
 
 ### T5.7, quiet machine, 773bc7e30, GOAMD64=v3, sum of the minimum of 5 runs (PG: 3), s
 
