@@ -192,11 +192,16 @@ func (t *groupTable) hash() uint32 {
 	return uint32(t.word >> 32)
 }
 
-// slot gives 8 successive integers entries side by side: neighbours often come together,
-// as the rows of an order do in lineitem. The rest is mixed twice, as the products of some
-// strides with one number are neighbours too, and make long chains.
 func (t *groupTable) slot(word uint64) int {
-	return int(mixGroupKey(word>>3)*0x9E3779B97F4A7C15>>t.shift) ^ int(word&7)
+	return int(intKeySlot(word, t.shift))
+}
+
+// intKeySlot gives 8 successive integers entries side by side: neighbours often come together,
+// as the rows of an order do in lineitem. The rest is mixed twice, as the products of some
+// strides with one number are neighbours too, and make long chains. The table has 1<<(64-shift)
+// entries, at least 8.
+func intKeySlot(word uint64, shift uint) uint64 {
+	return mixGroupKey(word>>3)*0x9E3779B97F4A7C15>>shift ^ word&7
 }
 
 func (t *groupTable) place(e groupTableEntry) *groupTableEntry {

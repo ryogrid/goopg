@@ -566,8 +566,8 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeServer,
 	}))
 
-	// jit is on in PostgreSQL. Here no operator has compiled code yet
-	// (docs/design/jit).
+	// jit is on in PostgreSQL. Whether it will be here is open (TODO-JIT.md,
+	// T10.3; docs/design/jit).
 	r.MustRegister(NewVariable(Variable{
 		Name: "jit", Type: TypeBool, BootVal: "off",
 		Context: ContextUserset,
