@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -41,6 +42,7 @@ var armSettings = map[string]string{
 	"off":         "SET jit = off; RESET jit_above_cost; RESET jit_inline_above_cost; RESET jit_optimize_above_cost",
 	"on":          "SET jit = on; RESET jit_above_cost; RESET jit_inline_above_cost; RESET jit_optimize_above_cost",
 	"force":       "SET jit = on; SET jit_above_cost = 0; SET jit_inline_above_cost = 0; SET jit_optimize_above_cost = 0",
+	"force-wait":  "SET jit = on; SET jit_above_cost = 0; SET jit_inline_above_cost = 0; SET jit_optimize_above_cost = 0",
 	"force-noopt": "SET jit = on; SET jit_above_cost = 0; SET jit_inline_above_cost = -1; SET jit_optimize_above_cost = -1",
 }
 
@@ -60,6 +62,7 @@ type armResult struct {
 	functions int64
 	jitMS     float64
 	explained bool
+	kernels   int    // that ran, over all runs (newKernels)
 	failed    string // TIMEOUT or ERROR
 }
 
@@ -90,6 +93,7 @@ type bench struct {
 	runs       int
 	explainDir string
 	tsv        *os.File
+	serverLog  *os.File // for counting kernels, or nil
 	mismatch   int
 	queryError int
 }
@@ -112,6 +116,7 @@ func main() {
 	timeout := flag.Duration("timeout", 120*time.Second, "statement_timeout")
 	out := flag.String("out", "", "output directory")
 	title := flag.String("title", "", "title of the markdown report")
+	minKernels := flag.String("min-kernels", "", "count the kernels that run, from server.log in -out; at least \"queries,kernels\" of force-wait must have some")
 	checkOnly := flag.Bool("check", false, "only check the arguments")
 	var info multiFlag
 	flag.Var(&info, "info", "line for the header of the report (repeatable)")
@@ -128,6 +133,12 @@ func main() {
 	if !seen["off"] || *runs < 1 || *timeout < time.Second || *out == "" {
 		usage("need arm off, runs >= 1, timeout >= 1s and -out")
 	}
+	var minQueries, minRuns int
+	if *minKernels != "" {
+		if _, err := fmt.Sscanf(*minKernels, "%d,%d", &minQueries, &minRuns); err != nil {
+			usage("-min-kernels %q: %v", *minKernels, err)
+		}
+	}
 	list, err := loadQueries(*workload, *queryDir, *queries)
 	if err != nil {
 		usage("%v", err)
@@ -136,6 +147,12 @@ func main() {
 		return
 	}
 
+	if *minKernels != "" {
+		if b.serverLog, err = os.Open(filepath.Join(*out, "server.log")); err != nil {
+			fatal("%v", err)
+		}
+		defer b.serverLog.Close()
+	}
 	b.explainDir = filepath.Join(*out, "explain")
 	if err := os.MkdirAll(b.explainDir, 0o755); err != nil {
 		fatal("%v", err)
@@ -197,6 +214,19 @@ func main() {
 	if lost {
 		md += "\n**INCOMPLETE: the connection to the server was lost.**\n"
 	}
+	tooFew := false
+	if b.serverLog != nil {
+		queries, kernels := 0, 0
+		for _, r := range results {
+			if ar := r.arms["force-wait"]; ar.kernels > 0 {
+				queries, kernels = queries+1, kernels+ar.kernels
+			}
+		}
+		kernels /= b.runs
+		tooFew = queries < minQueries || kernels < minRuns
+		md += fmt.Sprintf("\n- Kernels that ran in the queries themselves, without EXPLAIN: %d per run, in %d of %d queries; required %d in %d\n",
+			kernels, queries, len(results), minRuns, minQueries)
+	}
 	if err := os.WriteFile(filepath.Join(*out, "report.md"), []byte(md), 0o644); err != nil {
 		fatal("%v", err)
 	}
@@ -206,6 +236,9 @@ func main() {
 		os.Exit(4)
 	case b.mismatch > 0 || b.queryError > 0:
 		fmt.Fprintf(os.Stderr, "jit-bench: FAILED: %d result mismatch(es), %d query error(s)\n", b.mismatch, b.queryError)
+		os.Exit(1)
+	case tooFew:
+		fmt.Fprintln(os.Stderr, "jit-bench: FAILED: too few kernels ran, equal results prove little")
 		os.Exit(1)
 	}
 }
@@ -413,7 +446,9 @@ func (b *bench) runQuery(index int, q query) (*queryResult, error) {
 			if ar.failed != "" {
 				continue
 			}
+			b.newKernels()
 			ms, rows, digest, err := b.runArm(q, arm, false)
+			ar.kernels += b.newKernels()
 			b.logRun(q.name, "run", arm, run, pos+1, ms, rows, digest, err)
 			if err != nil {
 				ar.failed = statusOf(err)
@@ -446,6 +481,19 @@ func (b *bench) runQuery(index int, q query) (*queryResult, error) {
 		}
 	}
 	return r, nil
+}
+
+// newKernels is the number of operators that have ended since the last call and had a
+// kernel, from the messages of scanJit and nlJit in the server's log.
+func (b *bench) newKernels() int {
+	if b.serverLog == nil {
+		return 0
+	}
+	text, err := io.ReadAll(b.serverLog) // from where the last call stopped
+	if err != nil {
+		fatal("server.log: %v", err)
+	}
+	return strings.Count(string(text), "\"JIT kernel of a ")
 }
 
 // judgeDifference decides whether different digests are wrong results. A LIMIT

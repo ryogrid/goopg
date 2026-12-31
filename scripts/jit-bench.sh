@@ -11,7 +11,7 @@
 #   --runs N         measured runs per query and arm (default 5)
 #   --queries LIST   e.g. 1,6,10-12 (default all)
 #   --serial         max_parallel_workers_per_gather = 0
-#   --arms LIST      default off,on,force; also force-noopt
+#   --arms LIST      default off,on,force; also force-noopt, or off,force-wait
 #   --timeout SEC    statement_timeout per statement (default 120)
 #   --out DIR        results (default tmp/jit-bench-out/<engine>-<workload>-<time>)
 #   --keep DIR       keep the clone in DIR and use it again in later calls;
@@ -25,9 +25,17 @@
 #        force        jit=on, jit_above_cost, jit_inline_above_cost and
 #                     jit_optimize_above_cost = 0
 #        force-noopt  jit=on, jit_above_cost=0, no inlining, no optimization
+#        force-wait   as force, in a server that waits for the compiler
+#                     (GOOPG_JIT_WAIT=1). goopg compiles in the background, so
+#                     with force many short queries end before their kernels are
+#                     there. This arm is the one for comparing results, not
+#                     times: it counts the kernels that ran in the queries
+#                     themselves (from the server's log) and fails if there are
+#                     fewer than expected. Only goopg, and only beside off.
 #
 # Output in DIR: report.md, raw.tsv (every run), explain/ (JSON plans), server.log.
-# Exit: 0 fine, 1 results differ between the arms or a query failed, 2 usage,
+# Exit: 0 fine, 1 results differ between the arms, a query failed or too few
+#       kernels ran, 2 usage,
 #       3 refused (disk, port, source cluster), 4 setup failed or server lost,
 #       130/143 interrupted. Timeouts are reported but are no failure.
 #
@@ -98,6 +106,17 @@ elif [[ -f "${ENGINE}" && -x "${ENGINE}" ]]; then
     ENGINE_BIN="${ENGINE}"
 else
     die 2 "--engine: '${ENGINE}' is neither a goopg binary nor a PostgreSQL prefix"
+fi
+
+KERNELS=() SERVER_ENV=() SERVER_ARGS=()
+if [[ ",${ARMS}," == *,force-wait,* ]]; then
+    [[ "${KIND}" == goopg && ( "${ARMS}" == off,force-wait || "${ARMS}" == force-wait,off ) ]] ||
+        die 2 "force-wait is for goopg, with --arms off,force-wait"
+    SERVER_ENV=(GOOPG_JIT_WAIT=1)
+    SERVER_ARGS=(-c log_min_messages=debug1) # has a message for each kernel that ran
+    min=1,1
+    [[ -n "${QUERIES}" ]] || case "${WORKLOAD}" in tpch) min=22,800 ;; tpcds) min=97,750 ;; esac
+    KERNELS=(-min-kernels "${min}")
 fi
 
 case "${KIND}-${WORKLOAD}" in
@@ -208,10 +227,10 @@ start_server() { # extra PostgreSQL arguments
         [[ -f "${CLONE}/pg_hba.conf" ]] && hba=(--hba "${CLONE}/pg_hba.conf")
         CG_UNIT="goopg-jit-bench-${PORT}"
         systemctl --user reset-failed "${CG_UNIT}.scope" >/dev/null 2>&1 || true
-        env GOMEMLIMIT="${GOMEMLIMIT_SERVER}" GOGC="${GOGC_SERVER}" GOOPG_CG_UNIT="${CG_UNIT}" \
+        env GOMEMLIMIT="${GOMEMLIMIT_SERVER}" GOGC="${GOGC_SERVER}" GOOPG_CG_UNIT="${CG_UNIT}" "${SERVER_ENV[@]}" \
             ${SERVER_LDLP:+LD_LIBRARY_PATH="${SERVER_LDLP}"} \
             "${SCRIPT_DIR}/goopg-test-run.sh" "${ENGINE_BIN}" start -D "${CLONE}" \
-            --listen "127.0.0.1:${PORT}" "${hba[@]}" >>"${OUT}/server.log" 2>&1 9>&- &
+            --listen "127.0.0.1:${PORT}" "${hba[@]}" "${SERVER_ARGS[@]}" >>"${OUT}/server.log" 2>&1 9>&- &
     else
         "${ENGINE_BIN}" -D "${CLONE}" -c port="${PORT}" -c listen_addresses=127.0.0.1 \
             -c unix_socket_directories= -c autovacuum=off -c logging_collector=off "$@" \
@@ -378,7 +397,7 @@ join "${BUILD_JOB}" || die 4 "build of scripts/jit-bench failed"
 
 client=("${CLIENT}" -port "${PORT}" -db "${DB}" -user "${DBUSER}" -password postgres -workload "${WORKLOAD}"
     -query-dir "${QUERY_DIR}" -queries "${QUERIES}" -runs "${RUNS}" -arms "${ARMS}" -timeout "${TIMEOUT}s" -out "${OUT}"
-    -serial="$([[ ${SERIAL} == 1 ]] && echo true || echo false)")
+    -serial="$([[ ${SERIAL} == 1 ]] && echo true || echo false)" "${KERNELS[@]}")
 "${client[@]}" -check || exit 2
 
 say "starting ${KIND} on 127.0.0.1:${PORT}"

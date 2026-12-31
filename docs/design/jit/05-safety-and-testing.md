@@ -46,7 +46,8 @@ A native call blocks cancel and delays garbage collection only for its own lengt
 - TPC-H: result digests of the 22 queries, JIT off against on.
 
 Every such run asserts `pg_jit_available()` and that kernels were really used by the query itself, not only by its EXPLAIN ANALYZE (a counter in the log or EXPLAIN), otherwise it proves nothing.
-The runs with JIT forced on need `GOOPG_JIT_WAIT=1` too.
+The runs with JIT forced on need `GOOPG_JIT_WAIT=1` too, or many short queries end before their kernels are there. For the two TPC workloads that is `scripts/jit-bench.sh --arms off,force-wait`: it compares the
+digests, counts the kernels that ran in the queries themselves by the messages in the server's log, and fails if there are fewer than expected.
 
 ## 5. Gates
 
@@ -58,7 +59,7 @@ The gates of the root module stay as they are and must pass as before. The commi
 `scripts/jit-bench.sh`: the yardstick of the project (D9).
 
 - TPC-H SF1 (22 queries) and TPC-DS SF0.25 (99 queries) on private clones, never on the reference clusters; no ANALYZE; removed afterwards. Free disk is checked first.
-- For each query: `jit = off` and `jit = on`, with the default thresholds and with cost 0, alternating in the same server so that server age and cache are equal. At least 5 runs, minimum and median.
+- For each query: `jit = off` and `jit = on`, with the default thresholds and with cost 0 (arms `on` and `force`; operators do not wait for the compiler in either), alternating in the same server so that server age and cache are equal. At least 5 runs, minimum and median.
   Execution time, JIT time and the number of functions are recorded.
 - The default binary against the JIT binary with `jit = off`: a loss from Go 1.27 or from linking LLVM would not be seen inside one server.
 - Parallelism: default, and serial as a second table.
