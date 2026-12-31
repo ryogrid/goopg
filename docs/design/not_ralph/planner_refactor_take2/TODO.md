@@ -1003,7 +1003,7 @@ not grow; no query slower than 1.2×.
       session, while a cached plan may ignore the same `SET`.
       *design: 08 §5.1; gate: a cross-session isolation test.*
       **Verified 2026-09-03** — the premise is exactly right, and the bridges
-      are in `cmd/goopg/main.go` (`registry.OnChange`), not under `internal/`.
+      are in `internal/goopgmain/main.go` (`registry.OnChange`), not under `internal/`.
       Each writes a package-level `atomic`, and the `enable_nestloop_index`
       bridge's own comment states the consequence: "most-recent SET wins
       process-wide". **`enable_memoize` is now per-statement** — carried on

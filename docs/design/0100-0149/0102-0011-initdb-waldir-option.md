@@ -42,7 +42,7 @@ command_fails([ 'initdb', '--waldir' => 'pgxlog', $datadir ],
 
 ## Implementation
 
-All changes are in `internal/initdb/initdb.go` and `cmd/goopg/main.go`; no
+All changes are in `internal/initdb/initdb.go` and `internal/goopgmain/main.go`; no
 on-disk format change, and the default (no `WALDir`) layout is byte-identical to
 before.
 

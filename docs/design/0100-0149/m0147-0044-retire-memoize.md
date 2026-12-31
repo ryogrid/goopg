@@ -29,7 +29,7 @@ from tests. take2 P2-02c had already moved the session `SET enable_memoize` onto
 - `flaglabels.go`: the resolver row is deleted, and the variable moves to `flagProvenanceRetired`
   (`retired(M0147-0044)`). `scripts/planner-flags.env` is regenerated.
 - Comments:
-  - `cmd/goopg/main.go`, `parallel.go`, `exists_to_any.go`, `unnest.go` and `nl_index_join.go` no longer point at
+  - `internal/goopgmain/main.go`, `parallel.go`, `exists_to_any.go`, `unnest.go` and `nl_index_join.go` no longer point at
     the deleted symbols.
   - The `docs/wiki/modules/optimizer.md` env-table row is removed.
 

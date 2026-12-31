@@ -62,7 +62,7 @@ default `goopg init` was silently less durable than upstream.
     the fsync of a directory opened `O_RDONLY` (some filesystems reject it;
     that is not a durability failure).
 
-### `cmd/goopg/main.go`
+### `internal/goopgmain/main.go`
 
 `runInit` registers `-N`/`--no-sync` and `-S`/`--sync-only` (both short and
 long forms bind to the same variable) and threads them into `Options`. The

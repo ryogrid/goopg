@@ -944,7 +944,7 @@ was `distinctOp.Open` (the `Unique` node), not the NL join.
       `Cache Key:` line; ANALYZE adds `Hits/Misses/Evictions/Overflows`
       (Memory Usage deferred — accounting is budget-grade, not report-grade)
 - [x] `enable_memoize` GUC un-no-op'd via `registry.OnChange` bridge in
-      cmd/goopg/main.go (same pattern as enable_nestloop_index); env kill
+      internal/goopgmain/main.go (same pattern as enable_nestloop_index); env kill
       switch `GOOPG_MEMOIZE=off`; `planner.SetMemoizeEnabled` test hook
 - [x] tests: planner gate table (7 cases + kill switch + out-of-schema key),
       executor e2e ×3 (Memoize node + off/on result equality; exact

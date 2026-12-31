@@ -2196,7 +2196,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// never updated afterward: unlike a client backend, a background
 	// worker has no per-session `SET track_io_timing` to react to.
 	//
-	// Previously cmd/goopg/main.go registered a "cp-0" backend via
+	// Previously internal/goopgmain/main.go registered a "cp-0" backend via
 	// act.Register (the regular, numeric-PID-keyed path), which silently
 	// collided with walProcNum: procNumForPID treats every non-numeric PID
 	// as bgBase, the exact slot RegisterBackground(WalWriterIdx, ...)
@@ -2311,7 +2311,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// while pg_wal held segments named for timeline 2 — a real PG then
 		// PANICs "could not locate a valid checkpoint record". The pool is
 		// the right source for full_page_writes because that is where the
-		// runtime GUC lands (cmd/goopg/main.go, Pool.SetFullPageWrites),
+		// runtime GUC lands (internal/goopgmain/main.go, Pool.SetFullPageWrites),
 		// mirroring upstream's Insert->fullPageWrites sample.
 		TimelineIDFn:     walWriter.TimelineID,
 		FullPageWritesFn: pool.FullPageWrites,

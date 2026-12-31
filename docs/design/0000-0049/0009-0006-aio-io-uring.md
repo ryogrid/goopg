@@ -46,7 +46,7 @@ fixed buffers) on top of this seam.
 | `internal/aio/method_iouring_linux_test.go` | Linux-only round-trip + parallel write/read tests. Skips when the engine fell back. |
 | `internal/storage/smgr.go` | `relFile.Fd()` exposes the underlying `*os.File`'s fd so the io_uring path can submit by fd. |
 | `internal/initdb/open.go` | `aioFileAdapter.Fd()` + `walAIOFileAdapter.Fd()` forward through to the wrapped storage / wal AIOFile. |
-| `cmd/goopg/main.go` | Removes the temporary `io_uring → worker` shim; logs `event=aio_method_fallback` post-Open when `Engine.FallbackFrom()` reports a fallback. |
+| `internal/goopgmain/main.go` | Removes the temporary `io_uring → worker` shim; logs `event=aio_method_fallback` post-Open when `Engine.FallbackFrom()` reports a fallback. |
 
 ## Submission model
 
@@ -91,7 +91,7 @@ locked-memory limits) it returns `errProbeFailed` — a sentinel that
 `NewEngine` matches via `errors.Is` and uses to fall back to the worker
 method. The fallback is silent at the engine layer; the operator sees
 `event=aio_method_fallback requested=io_uring actual=worker reason=...`
-in the server log via `cmd/goopg/main.go`.
+in the server log via `internal/goopgmain/main.go`.
 
 `Engine.FallbackFrom()` returns `(requested, reason)` so other consumers
 (future `pg_stat_aio.method_requested` column? acceptance tests?) can

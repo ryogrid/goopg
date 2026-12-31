@@ -7,7 +7,7 @@
 ## Problem
 
 `goopg start -D <dir>` auto-discovers `<dir>/postgresql.conf` when no explicit
-`-config` is given (`cmd/goopg/main.go:360-365`, mirroring pg_ctl), parses it,
+`-config` is given (`internal/goopgmain/main.go:360-365`, mirroring pg_ctl), parses it,
 and hands the entries to `Registry.ApplyConfigEntries`
 (`internal/config/guc.go:563-579`). That function aggregates every unrecognised
 parameter into a single error, and `main.go:406-415` turns any error into
@@ -155,7 +155,7 @@ it here.
 
 ## References
 
-- `cmd/goopg/main.go:360-365` — conf auto-discovery; `:406-415` — hard exit
+- `internal/goopgmain/main.go:360-365` — conf auto-discovery; `:406-415` — hard exit
 - `internal/config/guc.go:563-579` — `ApplyConfigEntries`; `:107` — `FlagDisallowInFile`; `:31-38` — `Context` enum
 - `internal/config/defaults.go:117-140` — pg_dump accepted-stub pattern (M0122-0007); `:61` — `TimeZone`
 - `internal/config/sample_test.go:56-85` — `TestSampleConfigCoversRegistry`

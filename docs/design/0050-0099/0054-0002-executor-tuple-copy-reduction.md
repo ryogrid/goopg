@@ -550,7 +550,7 @@ top, and Q9 walltime improves by ≥ 20 %.
 - `internal/executor/executor.go` — walk the plan tree after
   build; call `SetBorrow(BorrowedRow)` on children of
   `filterOp`, `projectOp`, `limitOp`, and the outermost protocol
-  writer (`cmd/goopg/main.go`'s row sink — a single
+  writer (`internal/goopgmain/main.go`'s row sink — a single
   `outputOp.SetBorrow(BorrowedRow)` if it implements Borrowable).
 - `internal/executor/operators.go:60-74` (project) — rewrite
   `projectOp.Next`: allocate `o.out` once in `Open`, fill in place,

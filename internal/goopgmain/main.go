@@ -1,10 +1,11 @@
-// Package main is the goopg command-line entrypoint. It plays the combined
+// Package goopgmain is the goopg command-line entrypoint, called by the main
+// packages (cmd/goopg and jit/cmd/goopg). It plays the combined
 // role that PostgreSQL splits across initdb, postmaster, and pg_ctl: data
 // directory initialization, server lifecycle, and the operator-facing
 // commands that PostgreSQL drives via signals.
 //
 // See .ralph/specs/GOAL_AND_REQUIREMENTS.md §3.3 and §7.
-package main
+package goopgmain
 
 import (
 	"context"
@@ -86,7 +87,8 @@ var subcommands = []subcommand{
 	{"version", runVersion},
 }
 
-func main() {
+// Main runs the command of os.Args and exits with its status.
+func Main() {
 	// Invoked as `postgres` (pg_ctl execs the postgres beside it): answer as
 	// PostgreSQL's postmaster. M0095-0004b1.
 	if invokedAsPostgres(os.Args[0]) {

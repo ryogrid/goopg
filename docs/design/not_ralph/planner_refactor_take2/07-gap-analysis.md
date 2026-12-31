@@ -253,7 +253,7 @@ non-declaration reference:
 | GUC | consumed? | where |
 |---|---|---|
 | `enable_seqscan`, `enable_indexscan`, `enable_indexonlyscan`, `enable_bitmapscan` | **yes, per session** | `internal/postmaster/dispatch.go` → catalog wrapper → producer skip |
-| `enable_memoize`, `enable_nestloop_index`, `enable_hashagg`, `enable_presorted_aggregate`, `geqo`, `geqo_threshold` | **yes, but process-global** | `cmd/goopg/main.go` `registry.OnChange` → a process-wide atomic |
+| `enable_memoize`, `enable_nestloop_index`, `enable_hashagg`, `enable_presorted_aggregate`, `geqo`, `geqo_threshold` | **yes, but process-global** | `internal/goopgmain/main.go` `registry.OnChange` → a process-wide atomic |
 | `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_material`, `enable_sort`, `enable_incremental_sort`, `enable_gathermerge`, `enable_partition_pruning`, `enable_async_append`, `enable_parallel_hash`, … | **no** | a registration list in `internal/utils/misc/defaults.go` plus a `pg_settings` row in `internal/catalog/catalog.go`, and nothing else |
 
 The six bridged ones go through a **process-global atomic**, which the

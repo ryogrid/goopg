@@ -152,7 +152,7 @@ segments from. Replay calls that when it switches segments (xlogrecovery.c XLogP
 restartpoint once `CheckPointSegments − 1` segments have gone by.
 
 goopg's restartpoint never moved the checkpointer's redo anchor (`lastCheckpointRedoLSN`). Every runtime's
-checkpointer, a standby's included, gets `max_wal_size` (cmd/goopg/main.go), and a standby runs in recovery mode,
+checkpointer, a standby's included, gets `max_wal_size` (internal/goopgmain/main.go), and a standby runs in recovery mode,
 so `runCheckpoint` routes to `runRecoveryFlush`. The volume trigger kept the anchor it seeded at start, and once
 `max_wal_size / (1 + checkpoint_completion_target)` of WAL had arrived (512 MB at the defaults), every 1-second volume
 tick ran a full restartpoint flush and data-file sync.
@@ -249,7 +249,7 @@ when `ArchiveRecoveryRequested`, after `PerformRecoveryXLogAction` and `XLogRepo
 - Any other failure is a WARNING.
 
 goopg ends archive recovery in two places. Both now run the command through `runRecoveryEndCommand`
-(cmd/goopg/standby.go):
+(internal/goopgmain/standby.go):
 - **Standby promotion** (`standbyController` promote path): after the checkpointer leaves recovery mode, before the
   `DB_IN_PRODUCTION` stamp. A FATAL fails the promotion. That promotion stays retryable, because the in-flight guard is
   released on every exit.
@@ -290,7 +290,7 @@ opens a restored base backup without replaying its archived WAL, which is the in
 prevent.
 
 What changed:
-- `validateRecoveryParameters` (cmd/goopg/standby.go) now ports both arms. `goopg start` exits 1 with PG's message, and
+- `validateRecoveryParameters` (internal/goopgmain/standby.go) now ports both arms. `goopg start` exits 1 with PG's message, and
   `recovery.signal` stays so the operator can supply the command and restart.
 - `restore_command` is registered as PGC\_SIGHUP, as in PG 18 (guc\_tables.c), with PG's sample-file lines. Its one
   consumer, the start-time archive recovery, reads it before the server accepts connections.
@@ -319,7 +319,7 @@ leaves the anchor in place, it requested one on every poll; each was a pg\_contr
 
 Now:
 
-- `Checkpointer.SetReplayPositionSource` installs the replayer's `ApplyLSN` (standby startup, `cmd/goopg/standby.go`;
+- `Checkpointer.SetReplayPositionSource` installs the replayer's `ApplyLSN` (standby startup, `internal/goopgmain/standby.go`;
   cleared at promotion). In recovery mode `volumeTriggerFires` measures that position.
 - In recovery a request fires once per replay segment (`recoveryVolumeSegNo`): PG evaluates the test only when replay
   leaves a segment, so the next request comes from the next segment, not the next poll.
@@ -591,7 +591,7 @@ This is the receiver half of the end-of-timeline protocol. The walsender half is
   WAL writer is still on the same timeline afterwards, it waits wal\_retrieve\_retry\_interval (the 5 s default)
   before reconnecting, as WalRcvWaitForStartPosition waits for the startup process.
 
-**Standby** (`cmd/goopg/standby.go`, `followUpstreamTimeline`) does the startup process's part:
+**Standby** (`internal/goopgmain/standby.go`, `followUpstreamTimeline`) does the startup process's part:
 
 - **Target timeline:**
   - 'latest': the newest timeline with a history file in pg\_wal (rescanLatestTimeLine);

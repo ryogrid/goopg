@@ -9,7 +9,7 @@
 //
 // See docs/design/0005-0005-promotion.md.
 
-package main
+package goopgmain
 
 import (
 	"context"

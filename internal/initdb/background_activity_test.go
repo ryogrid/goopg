@@ -10,7 +10,7 @@ import (
 
 // TestOpenRegistersDistinctWalWriterAndCheckpointerSlots is the M0122-0003
 // writeback-simplification-3 regression test. Before this fix,
-// cmd/goopg/main.go registered the checkpointer via act.Register(&Backend{
+// internal/goopgmain/main.go registered the checkpointer via act.Register(&Backend{
 // PID: "cp-0", ...}) — the regular, numeric-PID-keyed path. procNumForPID
 // treats any non-numeric PID as r.bgBase, the exact slot
 // RegisterBackground(WalWriterIdx, ...) already claims for the WAL writer,

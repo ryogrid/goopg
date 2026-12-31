@@ -12,7 +12,7 @@ complete); S20.1 + S20.2 **accepted — landed 2026-08-11**; S20.3 + S20.4 + S20
 The design held without correction. `Open` (`internal/initdb/open.go`) now calls a
 new `stampInProduction` immediately before it returns the `Runtime` — after WAL
 replay, the buffer pool, the VM/FSM loads and the background workers, and
-strictly before `cmd/goopg/main.go` hands the runtime to the server's accept
+strictly before `internal/goopgmain/main.go` hands the runtime to the server's accept
 loop. It is the only non-test caller of `initdb.Open` (`main.go:453`, inside
 `runStart`), so the stamp is server-start-only: `goopg init`, `goopg stop` and
 `goopg checkpoint` do not go through it.
@@ -118,7 +118,7 @@ Landed as designed, with three deviations worth recording.
    Upstream reads `Insert->fullPageWrites` under the WAL insert lock
    (`xlog.c:7041`), not the `postgresql.conf` text, because a runtime change
    only takes effect at the next `XLOG_FPW_CHANGE`. goopg's equivalent of that
-   shadow copy is `Pool.fullPageWrites` (where `cmd/goopg/main.go` lands the
+   shadow copy is `Pool.fullPageWrites` (where `internal/goopgmain/main.go` lands the
    GUC), so `FullPageWritesFn` is wired to `Pool.FullPageWrites`.
 
 Two smaller notes. `UpdateControlCheckpoint` took the TLI as a new parameter
@@ -129,7 +129,7 @@ off its own hardcoded `1` at the same time, since a mismatch there is the exact
 `xlogrecovery.c:878-886` FATAL that S29 is filed for. And the multixact hook is
 a **setter** (`SetNextMultiXactFn`), not a `CheckpointerConfig` field like the
 other two, because the process-shared multixact store is created in
-`cmd/goopg/main.go` long after `initdb.Open` has built the checkpointer.
+`internal/goopgmain/main.go` long after `initdb.Open` has built the checkpointer.
 
 Guards, all proven fail-when-broken by scripted revert over a `/tmp` backup —
 eight break directions, each caught by a different assertion:
@@ -258,7 +258,7 @@ break directions fail as they should.
 
 **S20.4 — the seed.** `beginRecovery` now also returns
 `checkPointCopy.nextMulti`, `Open` publishes it as `Runtime.NextMultiXact`, and
-`cmd/goopg/main.go` builds the process-shared store with
+`internal/goopgmain/main.go` builds the process-shared store with
 `multixact.NewStoreAt(...)` instead of `NewStore()`. The split is deliberate:
 the store is process-shared and constructed after `Open` returns, so `initdb`
 publishes the value and `cmd` applies it. `NewStoreAt` clamps anything below
@@ -316,7 +316,7 @@ server-startup path.** `initdb` stamps `DB_SHUTDOWNED`
 at `:185`*), and the checkpointer's first tick is one full `checkpoint_timeout`
 after start: `ticker := time.NewTicker(c.cfg.Interval)` (`checkpointer.go:440`),
 **no leading immediate checkpoint**. `checkpoint_timeout` BootVal is `300` s
-(`internal/config/defaults.go:348`, plumbed at `cmd/goopg/main.go:701-705`); the
+(`internal/config/defaults.go:348`, plumbed at `internal/goopgmain/main.go:701-705`); the
 `max_wal_size` volume trigger (BootVal `1024` MB, `defaults.go:360`; ticker
 `checkpointer.go:447-453`, case `:463-472`, predicate `:483-494`) never fires
 under a light workload.
@@ -451,7 +451,7 @@ Thread the live TLI into `Checkpointer.Config` and `UpdateControlCheckpoint`'s
 signature — the value is already on disk via `initdb.LoadOrCreateTimelineID`,
 which BASE_BACKUP calls at `internal/server/basebackup.go:225`. Thread
 `full_page_writes` the same way: the GUC reaches the buffer pool
-(`cmd/goopg/main.go:719-721`) but not pg_control, where both writers hardcode
+(`internal/goopgmain/main.go:719-721`) but not pg_control, where both writers hardcode
 `true` (`checkpointer.go:755`, `initdb/pgcontrol.go:155`) — so a cluster run with
 `full_page_writes = off` advertises FPI protection it does not have.
 
@@ -502,7 +502,7 @@ pg_control for `DataChecksumVersion` (`internal/initdb/open.go:292`) and later f
 - **S20.4** Seed the MultiXact allocator. `multixact.NewStoreAt`
   (`internal/multixact/store.go:88`) exists, is documented as *"seed the allocator
   from pg_control's nextMulti"*, and **has no non-test caller** —
-  `cmd/goopg/main.go:560` always calls `NewStore()` (`store.go:82`). Wire it to
+  `internal/goopgmain/main.go:560` always calls `NewStore()` (`store.go:82`). Wire it to
   the decoded `nextMulti` once S18.2 lands. This does **not** make MultiXacts
   durable; that is S24.
 - **S20.5** `minRecoveryPoint` policy, written down: for **crash** recovery (not
@@ -638,7 +638,7 @@ fails half 2 (`shipped pg_control is byte-identical to the live one`).
   `internal/wal/recovery.go:724-798`, `:4408-4464`;
   `internal/catalog/relcache_inval.go:14-33`; `internal/multixact/store.go:82`, `:88`;
   `internal/server/server.go:677`; `internal/server/basebackup.go:223`, `:225`;
-  `cmd/goopg/main.go:560`, `:701-705`, `:719-721`;
+  `internal/goopgmain/main.go:560`, `:701-705`, `:719-721`;
   `internal/config/defaults.go:348`, `:360`
 - upstream: `postgres/src/include/catalog/pg_control.h:35-65`;
   `postgres/src/include/c.h:631`, `:633`;

@@ -54,7 +54,7 @@ match upstream so an operator's mental model carries over.
 ```
 ┌──────────────────────────┐    ┌────────────────────────┐
 │ goopg start              │    │ pg_hba / postgresql    │
-│   (cmd/goopg/main.go)    │◄───┤   .conf                │
+│   (internal/goopgmain/main.go)    │◄───┤   .conf                │
 └──────────┬───────────────┘    └────────────────────────┘
            │ reads GUCs (checkpoint_timeout,
            │   checkpoint_completion_target,

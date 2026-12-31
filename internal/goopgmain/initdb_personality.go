@@ -1,4 +1,4 @@
-package main
+package goopgmain
 
 // M0095-0004f1: goopg as the `initdb` executable.
 //

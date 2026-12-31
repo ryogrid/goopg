@@ -19,7 +19,7 @@ risk-adjusted value first.
 
 ## Phase 1 — D-2 GUC liveness (MED-LOW)
 
-- [ ] Extract `applyCheckpointGUCs(rt, registry)` from cmd/goopg/main.go:754-779.
+- [ ] Extract `applyCheckpointGUCs(rt, registry)` from internal/goopgmain/main.go:754-779.
 - [ ] Call it from Server.reloadConfig (internal/postmaster/server.go:823).
 - [ ] Make Checkpointer.Run honor live Interval changes (timer-reset or
   intervalChanged channel; checkpointer.go:482-538, SetInterval :431-441).

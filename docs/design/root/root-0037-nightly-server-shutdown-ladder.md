@@ -105,7 +105,7 @@ the wedged server can be inspected — every rung below it destroys the evidence
 helper now pulls `/debug/pprof/goroutine?debug=2` into the stage's log dir first. This
 loop could not do that for the live process: goopg's pprof endpoint is unconditional but
 binds `127.0.0.1:6060`, and losing that race to another instance is logged only at
-`Debug` (`cmd/goopg/main.go:343`) — the nightly server's log has no `pprof endpoint`
+`Debug` (`internal/goopgmain/main.go:343`) — the nightly server's log has no `pprof endpoint`
 line at all, so it had silently skipped. Both stages now pass a private
 `GOOPG_PPROF_ADDR` (6160 TPC-H, 6161 TPC-DS, overridable). The next occurrence therefore
 leaves `<stage>/server-goroutines.txt` behind automatically, and the leaked backend's

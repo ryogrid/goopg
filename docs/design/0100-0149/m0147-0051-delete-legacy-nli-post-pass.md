@@ -41,7 +41,7 @@ PG has no such pass. Its parameterised index nested loop is an ordinary path fro
   `scripts/planner-flags.env` is regenerated. The lever count stays at 2: the variable was on the keep list, so it
   was never counted.
 - Comments that described the pass as live are updated: `joinpathsmemoize.go`, `createplannl.go`, `nlicensus.go`
-  (its `rewrite` route is no longer produced), `unnest.go`, `cmd/goopg/main.go`, `guc.go`, `cluster.go`, and the
+  (its `rewrite` route is no longer produced), `unnest.go`, `internal/goopgmain/main.go`, `guc.go`, `cluster.go`, and the
   wiki's optimizer and cmd-goopg pages.
 
 `deadcode ./cmd/...` was run to a fixed point. Nothing new became unreachable, and one already-unreachable entry

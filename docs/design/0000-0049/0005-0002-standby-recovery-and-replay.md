@@ -184,6 +184,6 @@ restart needed.
   driver.
 - `internal/wal/stream_replayer_test.go` (new) — three tests
   pinning the apply path, resume contract, and shutdown.
-- `cmd/goopg/main.go` — `startStandbyReplayer` helper; wired
+- `internal/goopgmain/main.go` — `startStandbyReplayer` helper; wired
   alongside the existing `startWalreceiver` in the standby boot
   path.

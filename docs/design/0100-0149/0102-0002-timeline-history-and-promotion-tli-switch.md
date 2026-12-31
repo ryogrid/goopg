@@ -77,7 +77,7 @@ Reuse `internal/wal/xlog_page.XLogFileName`-style `%08X` formatting for the
 filename. Use atomic rename (`os.WriteFile` to `.tmp` then `os.Rename`) for
 durability.
 
-### Promote path integration (`cmd/goopg/standby.go`)
+### Promote path integration (`internal/goopgmain/standby.go`)
 
 In `standbyController.Promote(ctx)` (existing), after the replay drain and
 before clearing `standby.signal`:
@@ -129,7 +129,7 @@ upstream wire shape, parseable by libpqwalreceiver.
 | `internal/wal/timeline_history.go` | New: `ReadHistory`, `WriteHistory`, `TimelineHistoryEntry` |
 | `internal/wal/timeline_history_test.go` | New: round-trip + format compatibility test |
 | `internal/server/replication.go` | Add `TIMELINE_HISTORY` dispatcher arm |
-| `cmd/goopg/standby.go` `Promote(ctx)` | Integrate TLI increment + history file write |
+| `internal/goopgmain/standby.go` `Promote(ctx)` | Integrate TLI increment + history file write |
 
 ## Verification
 
@@ -179,7 +179,7 @@ Unit test: round-trip a 3-timeline history through `WriteHistory`+`ReadHistory`.
   arm and the `oidBytea = 17` constant. Missing files (typically TLI=1)
   return a row with NULL content, matching the upstream walreceiver
   contract.
-- `cmd/goopg/standby.go` `finalizePromotion` runs the M0102-0003 sequence:
+- `internal/goopgmain/standby.go` `finalizePromotion` runs the M0102-0003 sequence:
   bump TLI from `LoadOrCreateTimelineID`, append a history entry anchored
   at the replayer's `ApplyLSN` (or `WrittenLSN` if replay never started),
   write `<newTLI>.history` via `wal.WriteHistory`, then persist newTLI via
@@ -191,7 +191,7 @@ Unit test: round-trip a 3-timeline history through `WriteHistory`+`ReadHistory`.
   - `internal/wal/timeline_history_test.go` — round-trip, format pinning,
     missing-file behaviour, comment/blank-line tolerance.
   - `internal/initdb/timeline_test.go` — load default, write-then-load.
-  - `cmd/goopg/standby_test.go::TestStandbyControllerPromoteWritesTimelineHistory`
+  - `internal/goopgmain/standby_test.go::TestStandbyControllerPromoteWritesTimelineHistory`
     — full promote path produces `pg_wal/00000002.history` (line begins with
     `1\t`) and `global/timeline_id` advances to 2.
   - `internal/server/replication_test.go::TestReplicationTimelineHistoryReturnsFile`

@@ -172,7 +172,7 @@ type CheckpointerConfig struct {
 	// Insert->fullPageWrites under the WAL insert lock (xlog.c:7041), not
 	// the postgresql.conf text, because a runtime ALTER SYSTEM takes
 	// effect only at the next XLOG_FPW_CHANGE. The GUC reaches the pool
-	// (cmd/goopg/main.go, Pool.SetFullPageWrites) but never reached
+	// (internal/goopgmain/main.go, Pool.SetFullPageWrites) but never reached
 	// pg_control or the checkpoint record before M0131-S18.3. nil keeps
 	// the historical unconditional `on`.
 	FullPageWritesFn func() bool

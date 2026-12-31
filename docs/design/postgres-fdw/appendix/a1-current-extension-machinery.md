@@ -140,7 +140,7 @@ throwaway cluster (port 5534, PG 18.3 psql/pg_dump clients; since stopped). **[R
   (internal/utils/misc/pg_gucs_gen.go:101,133,194,315,321; pg_settings_meta_gen.go:94,126,185,303,309). **Not registered** in BuildDefaultRegistry.
   - SHOW -> 42704; SET -> 22023 "unrecognized configuration parameter"; ALTER SYSTEM -> 42704; absent from pg_settings **[L]**.
   - **`shared_preload_libraries = 'postgres_fdw'` in postgresql.conf stops startup**: `goopg start: ...: unknown parameter "shared_preload_libraries"` **[L]**
-    (guc.go ApplyConfigEntries :688 -> cmd/goopg/main.go:461).
+    (guc.go ApplyConfigEntries :688 -> internal/goopgmain/main.go:461).
 - LOAD: token exists, no rule: 42601 `unsupported statement (got load)` (parser.go:1537) **[L]**.
 - pg_get_loaded_modules(): pg_proc row only (pg_proc_seed_data.go:3328); FROM -> 0A000, SELECT -> 42883 **[L]**.
 - No consumer / library loading code.
@@ -148,7 +148,7 @@ throwaway cluster (port 5534, PG 18.3 psql/pg_dump clients; since stopped). **[R
   process_shared_preload_libraries :1903, process_session_preload_libraries :1917. Missing file: dfmgr.c:213 `could not access file "%s": %m` (58P01) —
   FATAL at postmaster start, connection failure for session_preload.
 - Insertion points: register the five near internal/utils/misc/defaults.go:1112 (contexts per pg_gucs_gen.go, FlagListInput|FlagListQuote for the preload lists);
-  shared preload in cmd/goopg/main.go after the argGUC loop (~:491) but before the listener; session preload in
+  shared preload in internal/goopgmain/main.go after the argGUC loop (~:491) but before the listener; session preload in
   internal/postmaster/server.go after startup-packet settings (~:1785).
   Boot values/flags to copy from guc_tables.c; internal/utils/misc/guc_registry_pg_parity_test.go checks contexts and names.
 

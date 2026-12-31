@@ -110,7 +110,7 @@ func TestDisabledNodesAccumulatesFromChildren(t *testing.T) {
 // TestEnableMemoizeIsPerStatementNotProcessGlobal pins take2 P2-02c.
 //
 // enable_memoize used to reach the planner through a registry.OnChange bridge
-// in cmd/goopg/main.go that stored into a process-global atomic, so one
+// in internal/goopgmain/main.go that stored into a process-global atomic, so one
 // session's `SET enable_memoize = off` disabled Memoize for every other session
 // on the server — "the most-recent SET wins process-wide", as that bridge's own
 // comment said. The GUC is a per-statement planner input and now travels on

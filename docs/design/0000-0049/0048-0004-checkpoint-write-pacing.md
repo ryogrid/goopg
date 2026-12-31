@@ -22,7 +22,7 @@ the foreground impact barely perceptible.
 ### 2.1 GUC (`internal/config/defaults.go`)
 
 `checkpoint_completion_target` is a TypeReal GUC with BootVal `"0.9"`. It is
-read in `cmd/goopg/main.go` and applied via
+read in `internal/goopgmain/main.go` and applied via
 `Checkpointer.SetCompletionTarget(t float64)`.
 
 ### 2.2 Pacer (`internal/wal/checkpointer.go`)
@@ -82,7 +82,7 @@ Iterates the dirty-slot list, calling `pacer(progress)` after each write.
 count at the start of the scan. The pacer drives the timing; the pool does
 not sleep on its own.
 
-### 2.5 Wiring (`cmd/goopg/main.go`)
+### 2.5 Wiring (`internal/goopgmain/main.go`)
 
 ```go
 cp.SetCompletionTarget(gucRegistry.MustGetReal("checkpoint_completion_target"))

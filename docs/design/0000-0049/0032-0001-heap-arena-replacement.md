@@ -144,7 +144,7 @@ O_DIRECT reads/writes, which requires 4 KiB-aligned buffers. The alignment
 trimming in `newArena` (`off := align - (uintptrOf(raw[:1]) % align)`) guarantees
 this regardless of whether the arena is mmap'd or Go-heap allocated.
 
-AlignedIO is currently `false` in production (not set in `cmd/goopg/main.go`),
+AlignedIO is currently `false` in production (not set in `internal/goopgmain/main.go`),
 so alignment is a safety net for future O_DIRECT enablement, not a current
 correctness dependency.
 

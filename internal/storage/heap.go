@@ -324,7 +324,7 @@ func (h *HeapTupleHeader) GetRawCommandId() CommandId {
 //
 // The storage package cannot import internal/multixact (multixact imports
 // storage, so the dependency would cycle); instead the process owner wires this
-// callback from the process-shared multixact.Store at startup (cmd/goopg/main.go),
+// callback from the process-shared multixact.Store at startup (internal/goopgmain/main.go),
 // mirroring how mvcc.TupleVisible / executor.heapTupleUpdateStatus take the Store
 // directly. The three return values mirror Store.Members + GetUpdateXid:
 //

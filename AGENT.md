@@ -72,7 +72,8 @@ wrapper prints a warning and runs the command **uncapped** rather than failing.
 
 ```
 .
-├── cmd/goopg/         # Top-level CLI entrypoint (replaces postmaster + pg_ctl + initdb)
+├── cmd/goopg/         # Command goopg: calls internal/goopgmain
+├── internal/goopgmain/ # Top-level CLI entrypoint (replaces postmaster + pg_ctl + initdb)
 ├── internal/          # All non-public packages live here
 │   ├── server/        # Listener, connection lifecycle, shutdown orchestration
 │   ├── protocol/      # PostgreSQL wire protocol (v3) framing and messages
@@ -782,7 +783,7 @@ Run on the change, in the task that changes production code:
   task `[!]` naming the blocker.
 - **G7** A red gate is "pre-existing" only with proof: run it at HEAD with your
   change stashed and paste the output. Known: two `lostcancel` vet findings in
-  `cmd/goopg/main.go`.
+  `internal/goopgmain/main.go`.
 - **G8 Dual-pipeline transition (M0145).** `GOOPG_JOINTREE_PIPELINE=1`
   selects the jointree-first pipeline; the env knob is the sanctioned
   migration mechanism (precedent: `GOOPG_PGSHAPED_DP`, `unnestPreDP`).

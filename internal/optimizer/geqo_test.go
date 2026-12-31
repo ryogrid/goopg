@@ -324,7 +324,7 @@ func (r *refusingBuilder) addPaths(joinrel, outer, inner *RelOptInfo, clauses []
 
 // TestGeqoDispatchConditions checks the two GUC-backed knobs that gate GEQO:
 // GeqoEnabled (default on) and GeqoThreshold (default 12, matching PG), plus
-// the SetGeqo* setters used by the cmd/goopg/main.go bridge.
+// the SetGeqo* setters used by the internal/goopgmain/main.go bridge.
 func TestGeqoDispatchConditions(t *testing.T) {
 	if !GeqoEnabled() {
 		t.Error("GEQO should default to enabled (PG geqo=on)")

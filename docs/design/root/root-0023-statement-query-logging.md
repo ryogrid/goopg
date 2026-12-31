@@ -32,7 +32,7 @@ PostgreSQL's `log_statement` GUC and its severity ordering
 `postgres/src/backend/tcop/postgres.c` (`check_log_statement`) and
 `postgres/official_docs_in_md/` (`log_statement`).
 
-The value is read once in `cmd/goopg/main.go` (`run()`, alongside the existing
+The value is read once in `internal/goopgmain/main.go` (`run()`, alongside the existing
 `GOOPG_*` toggles such as `GOOPG_DISABLE_NLI`) and passed as
 `server.Config.LogStatement`. `server.New` parses it once into an unexported
 `Server.logStmtLevel`; an unrecognised value logs a `WARN` and disables logging
@@ -163,7 +163,7 @@ matching upstream `guc_tables.c` exactly: like real PostgreSQL it is
 config-file-only (a client `SET log_line_prefix = ...` is rejected, since
 `ContextSigHup` is below the `SET`-allowed threshold), so it is picked up
 through `postgresql.conf`/`-c log_line_prefix=...` via the existing
-`ParseConfigFile`/`ApplyConfigEntries` path (`cmd/goopg/main.go`), not through
+`ParseConfigFile`/`ApplyConfigEntries` path (`internal/goopgmain/main.go`), not through
 any new env var.
 
 `formatLogLinePrefix(format, logLineFields)` (`internal/server/statement_log.go`)

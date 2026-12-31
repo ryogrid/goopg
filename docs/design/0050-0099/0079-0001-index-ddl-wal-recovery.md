@@ -28,7 +28,7 @@ runtime; they are visible to the planner during the same session. But
 they disappear from the catalog after a non-graceful restart because:
 
 1. `Runtime.SaveCatalog()` (the JSON snapshot writer) is called from a
-   single `defer` in `cmd/goopg/main.go:331`. SIGKILL, OOM, or panic
+   single `defer` in `internal/goopgmain/main.go:331`. SIGKILL, OOM, or panic
    bypasses it.
 2. `loadUserTablesFromHeap` in `internal/initdb/open.go:1242`
    reconstructs user TABLES from the `pg_class` heap relation on

@@ -294,13 +294,13 @@ host-endian. goopg only targets little-endian.
     `CheckpointerConfig.GUCParams.WalLevel` (`checkpointer.go:920`).
     - **That is not the GUC.** `initdb/open.go:1954,1990` passes `xlog.DefaultGUCParameters()`,
       which hard-codes `WalLevel: 1` (`checkpointer.go:89`).
-    - `applyCheckpointGUCs` (`cmd/goopg/main.go:760-809`) never touches it.
+    - `applyCheckpointGUCs` (`internal/goopgmain/main.go:760-809`) never touches it.
     - So SHUTDOWN records also always say `replica`.
   - `XLOG_PARAMETER_CHANGE` and `XLOG_END_OF_RECOVERY` are decoded but **never emitted**.
   - The end-of-recovery checkpoint is an ordinary online `CheckpointNow`
     (`internal/initdb/recovery_state.go:159-167`).
 - **Background processes:**
-  - The checkpointer goroutine is started in `cmd/goopg/main.go:868-871`.
+  - The checkpointer goroutine is started in `internal/goopgmain/main.go:868-871`.
   - The autovacuum launcher is built in `main.go:601-612` and started in
     `internal/postmaster/server.go:640-647` on `runCtx`.
   - SIGHUP and `goopg reload` go through `Server.reloadConfig` (`server.go:824`), which ends with
