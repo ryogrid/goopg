@@ -61,7 +61,8 @@ Rule 3 has no counterpart in PG, whose provider can always call a C helper.
 
 **When it is started.** `jit_above_cost` looks at the whole plan, and an expensive plan has small tables too: TPC-DS Q88 compiled 8 kernels for a table of 12 rows. So a scan starts the
 compiler if its table has at least 256 pages (2 MB), or when the scans with the same program have read so many pages together, which counts rescans and partitions; a join after 65536 pairs. The first tuples are known by then: if none of them has a null bitmap, the kernel
-is compiled without the code for it (04 §3).
+is compiled without the code for it (04 §3). They can mislead, for example if a column was added later. So a scan that had to evaluate 4096 tuples in Go for that reason has the full kernel compiled
+(`Entry.Replace`) and changes over to it at a later page.
 
 **What is shared.** An entry belongs to a program, not to a plan node: constants are in the state block, so the six scans of TPC-DS Q28 with other constants have one kernel, as have the partitions of a table and the workers of a
 scan. The entry stores the canonical key, which determines the layout of the state block. An operator whose program has another key has another entry, so code never meets a block of another layout.

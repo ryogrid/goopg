@@ -55,7 +55,8 @@ Differences:
 6. numeric: the base-10000 digits are turned into mantissa and scale as `NumericInt64FromStoredPayload` does, at most 5 digits in line by a loop; more, or an overflow, or a special value gives `redo`.
 
 7. **Two bodies**, for tuples with and without a null bitmap, chosen once per row. A test per column made 16 nullable columns without NULLs 4.7 times slower than O3 code.
-   With `KernelProgram.NoBitmap` there is only the one without, and a tuple with a bitmap gives `redo`. That halves the compile time. The scan sets it if the tuples that it has seen so far have none.
+   With `KernelProgram.NoBitmap` there is only the one without, and a tuple with a bitmap gives `redo`. That halves the compile time. The scan sets it if the tuples that it has seen so far have none, and
+   asks for the other kernel if it was wrong (02 §3).
 
 By-value columns are sign-extended. (PG had a bug from zero-extension.)
 

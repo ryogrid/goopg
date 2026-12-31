@@ -291,7 +291,7 @@ func TestStart(t *testing.T) {
 // code of those that run is freed when they are ready, and those that wait for their turn
 // are given up.
 func TestReleaseWhileCompiling(t *testing.T) {
-	for _, fail := range []string{"", "broken", "panic"} {
+	for _, fail := range []string{"", "broken", "panic", "free"} {
 		p := (&jittest.Provider{Gate: make(chan struct{})}).Install(t)
 		before := jit.OpenContexts()
 		start := func(name string) *jit.Context {
@@ -325,8 +325,50 @@ func TestReleaseWhileCompiling(t *testing.T) {
 		if n := int(p.Started.Load()); n != slots {
 			t.Errorf("%d compilations were started, want %d", n, slots)
 		}
-		if p.Freed.Load() != p.Compiled.Load() || (p.Compiled.Load() > 0) != (fail == "") {
+		if p.Freed.Load() != p.Compiled.Load() || (p.Compiled.Load() > 0) != (fail == "" || fail == "free") {
 			t.Errorf("%d compiled, %d freed", p.Compiled.Load(), p.Freed.Load())
+		}
+	}
+}
+
+// A second version of a program replaces the first when it is ready, and its functions are
+// not counted again. If it fails, the first stays.
+func TestReplace(t *testing.T) {
+	for _, fail := range []string{"", "broken"} {
+		p := (&jittest.Provider{}).Install(t)
+		c := jit.New(all)
+		first, second := &jittest.Program{Name: "p", Expressions: 2}, &jittest.Program{Name: "p", Expressions: 2, Fail: fail}
+		k, err := c.Compile(context.Background(), 1, 0, first)
+		if k == nil || err != nil {
+			t.Fatal(k, err)
+		}
+		p.Gate = make(chan struct{})
+		e, err := c.Entry(1, 0, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Replace(second)
+		e.Replace(first)
+		if got, ok := e.Kernel(); got != k || !ok {
+			t.Error("no kernel while the second is compiled", got, ok)
+		}
+		close(p.Gate)
+		if err := e.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		want := jit.Program(second)
+		if fail != "" {
+			want = first
+		}
+		if got, ok := e.Kernel(); !ok || got.Program != want {
+			t.Errorf("fail %q: kernel of %v", fail, got.Program)
+		}
+		if n := c.Instrumentation().CreatedFunctions; n != 2 {
+			t.Errorf("%d functions", n)
+		}
+		c.Release()
+		if p.Started.Load() != 2 || p.Freed.Load() != p.Compiled.Load() {
+			t.Errorf("%d started, %d compiled, %d freed", p.Started.Load(), p.Compiled.Load(), p.Freed.Load())
 		}
 	}
 }

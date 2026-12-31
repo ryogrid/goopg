@@ -267,6 +267,40 @@ func TestJitScanRescan(t *testing.T) {
 	}
 }
 
+// The kernel of a table without a null on its first page has no code for null bitmaps. If
+// many tuples have one, the scan gets another kernel, and its rows are the same.
+func TestJitScanNullsFromTheMiddle(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	runSQL(t, ctx, "CREATE TABLE late (id int, a int, t text)")
+	runSQL(t, ctx, "INSERT INTO late SELECT i, CASE WHEN i < 1000 OR i % 3 = 0 THEN i END, CASE WHEN i < 1000 OR i % 5 > 0 THEN 't' || i END FROM generate_series(1, 6000) i")
+	on, off := forceJit(t, ctx)
+	old := jitNullTuples
+	defer func() { jitNullTuples = old }()
+	const sql = "SELECT id, t FROM late WHERE id % 2 = 0 AND (a > 5 OR a IS NULL)"
+	off()
+	want, _ := runScan(t, ctx, sql, 1<<30, true, nil)
+	on()
+	for _, x := range []struct {
+		limit  int64
+		narrow bool
+	}{{1, false}, {500, false}, {1 << 40, true}} {
+		jitNullTuples = x.limit
+		got, k := runScan(t, ctx, sql, 1<<30, true, nil)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("limit %d: other rows", x.limit)
+		}
+		switch {
+		case k == nil || k.narrow != x.narrow:
+			t.Fatalf("limit %d: kernel %+v", x.limit, k)
+		case !x.narrow && (k.redone < x.limit || k.redone > x.limit+jit.MaxRows):
+			t.Errorf("limit %d: %d tuples left to Go", x.limit, k.redone)
+		case x.narrow && k.redone < 2000:
+			t.Errorf("only %d tuples have a null bitmap", k.redone)
+		}
+	}
+	off()
+}
+
 // A scan is not compiled before it is worth it: at once if the table is large enough, or
 // when the scans with the same program have read so many pages together.
 func TestJitScanThreshold(t *testing.T) {

@@ -197,7 +197,7 @@ type KernelProgram struct {
 	Results []Reg // the output columns of a row that passes, each set by EEOP_SCAN_VAR
 
 	// NoBitmap makes less code, which leaves tuples with a null bitmap to redo. It is not
-	// part of the key: of programs that differ only in this, the first to be compiled counts.
+	// part of the key: programs that differ only in this share an Entry.
 	NoBitmap bool
 
 	key string

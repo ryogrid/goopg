@@ -1699,7 +1699,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				o.releasePinned()
 				return nil, err
 			}
-			if o.jit != nil && o.jit.kernel == nil {
+			if o.jit != nil && (o.jit.kernel == nil || o.jit.narrow) {
 				if err := o.awaitJit(); err != nil {
 					o.releasePinned()
 					return nil, err

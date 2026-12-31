@@ -50,7 +50,7 @@ func (p *Provider) Compile(prog jit.Program, _ jit.Flags, instr *jit.Instrumenta
 		<-p.Gate
 	}
 	switch prog.(*Program).Fail {
-	case "":
+	case "", "free":
 	case "panic":
 		panic("jittest: asked for")
 	default:
@@ -58,12 +58,20 @@ func (p *Provider) Compile(prog jit.Program, _ jit.Flags, instr *jit.Instrumenta
 	}
 	instr.Add(Times)
 	p.Compiled.Add(1)
-	return code{p}, nil
+	return code{p, prog.(*Program).Fail == "free"}, nil
 }
 
-type code struct{ p *Provider }
+type code struct {
+	p        *Provider
+	failFree bool
+}
 
-func (c code) Free() { c.p.Freed.Add(1) }
+func (c code) Free() {
+	c.p.Freed.Add(1)
+	if c.failFree {
+		panic("jittest: asked for")
+	}
+}
 
 func (code) Call([]byte, unsafe.Pointer, []byte) int32 { panic("jittest: no code") }
 func (code) Alloc(int) jit.Memory                      { panic("jittest: no code") }
@@ -73,7 +81,7 @@ type Program struct {
 	Name                 string
 	Expressions, Deforms int
 	Unsupported          bool
-	Fail                 string // the error of Compile, or "panic"
+	Fail                 string // the error of Compile, "panic", or "free" for a panic of Free
 }
 
 // Key is jit.Program's.

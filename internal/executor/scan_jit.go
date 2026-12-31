@@ -23,6 +23,9 @@ type scanJit struct {
 	started bool // the program can be in use by the compiler
 	bitmap  bool // a tuple so far had a null bitmap
 
+	narrow bool  // the kernel leaves tuples with a null bitmap to Go (KernelProgram.NoBitmap)
+	nulls  int64 // how many it has left
+
 	usable bool     // the parameters have values for the program
 	judged bool     // sel is about the current page
 	sel    []uint16 // jit.State.Run
@@ -43,6 +46,11 @@ const jitScanRole jit.Role = 0
 // jitScanPages is the size of a table, or the number of pages that the scans with the same
 // program have read, from which on the program is compiled.
 var jitScanPages int64 = 256
+
+// jitNullTuples is the number of tuples that a scan evaluates in Go because they have a null
+// bitmap, before it asks for a kernel that can deform them: the first pages of a table say
+// nothing about the others.
+var jitNullTuples int64 = 4096
 
 // jitProgram makes the program of the scan, or nil if it has to do without one.
 func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info []colTypeInfo) *scanProgram {
@@ -103,9 +111,12 @@ func (o *seqScanOp) prepareJit(ctx *Context) error {
 }
 
 // awaitJit looks after the kernel at a page that the scan has just prepared, as long as
-// there is none.
+// there is none, or only a narrow one.
 func (o *seqScanOp) awaitJit() error {
 	s := o.jit
+	if s.kernel != nil {
+		return o.widenJit()
+	}
 	if s.entry == nil {
 		if o.probeDeferFrom > 0 {
 			o.jit = nil
@@ -134,8 +145,38 @@ func (o *seqScanOp) awaitJit() error {
 		o.jit = nil
 		return nil
 	}
-	s.kernel = k
-	return s.load(o.ctx)
+	return s.use(o.ctx, k)
+}
+
+// widenJit replaces a narrow kernel if too many tuples are not for it.
+func (o *seqScanOp) widenJit() error {
+	s := o.jit
+	if s.nulls >= jitNullTuples {
+		s.nulls = 0
+		wide := *s.p.prog
+		wide.NoBitmap = false
+		s.entry.Replace(&wide)
+		if jit.Waiting() {
+			if err := jitWaitError(s.entry.Wait(o.ctx.jitWaitContext())); err != nil {
+				return err
+			}
+		}
+	}
+	if k, _ := s.entry.Kernel(); k != s.kernel {
+		return s.use(o.ctx, k)
+	}
+	return nil
+}
+
+// use takes the kernel from the current page on.
+func (s *scanJit) use(ctx *Context, k *jit.Kernel) error {
+	if s.state != nil {
+		s.owner.FreeBlock(s.state)
+		s.state = nil
+	}
+	p, ok := k.Program.(*jit.KernelProgram)
+	s.kernel, s.narrow = k, ok && p.RedoBitmaps()
+	return s.load(ctx)
 }
 
 // load gives the kernel the values that the parameters have now, for a scan or a rescan.
@@ -205,6 +246,9 @@ func (o *seqScanOp) nextJudged() (pageVerdict, error) {
 		o.skipRejected(int(s.sel[k] &^ jit.SelRedo))
 		if s.sel[k]&jit.SelRedo != 0 {
 			s.redone++
+			if o.vis[o.visAt].bitmap != 0 {
+				s.nulls++
+			}
 			s.clean = false
 			return pageUnknown, nil
 		}
