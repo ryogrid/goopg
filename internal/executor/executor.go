@@ -594,8 +594,8 @@ func Run(op Operator, ctx *Context) ([]Row, error) {
 // skipping scan's results with the full decode.
 var scanSkipDisabled = false
 
-// markProjectScanReads records, on a seq scan directly under a non-identity
-// Project, the columns the Project's targets read (M0122-0012 slice 19). The
+// markProjectScanReads records, on a seq scan directly under a Project, the
+// columns the Project's targets read (M0122-0012 slice 19). The
 // Project evaluates only its targets against the scan's row, and the row
 // leaves the scan through nothing else, so the remaining columns of the
 // deform window need not be decoded — PG's projection likewise fetches only
@@ -965,7 +965,7 @@ func liveProjectTargets(p *optimizer.Project, live []bool) []optimizer.Expr {
 }
 
 func markProjectScanReads(p *optimizer.Project, child Operator, live []bool) {
-	if scanSkipDisabled || isIdentityProject(p) {
+	if scanSkipDisabled {
 		return
 	}
 	switch c := p.Child.(type) {
