@@ -72,6 +72,12 @@ func TestProgramValidation(t *testing.T) {
 		"step 10": func(p *KernelProgram) { // register 5 is not set on the jump
 			p.Steps = slices.Insert(p.Steps, 8, Step{Op: EEOP_JUMP_IF_NOT_TRUE, Args: [2]Reg{2}, Jump: 10})
 		},
+		"step 10 writes to an anynull": func(p *KernelProgram) { // the comparison of the strings
+			p.Regs = append(p.Regs, ClassBool)
+			p.Steps = slices.Insert(p.Steps, 4,
+				Step{Op: EEOP_BOOL_AND_STEP_FIRST, Out: 6, Args: [2]Reg{2, 5}, Jump: 6},
+				Step{Op: EEOP_BOOL_AND_STEP_LAST, Out: 6, Args: [2]Reg{2, 5}})
+		},
 	} {
 		p := sample()
 		change(&p)
