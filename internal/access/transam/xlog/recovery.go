@@ -2347,10 +2347,22 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 	if err != nil {
 		return res, err
 	}
+	var files *timelineFiles
+	if tl := o.Timelines; tl != nil {
+		files = &timelineFiles{walDir: walDir, segSize: segSize, spans: tl.Spans, cur: tl.Start, have: func(name string) (bool, error) {
+			_, err := os.Stat(filepath.Join(walDir, name))
+			return err == nil, nil
+		}}
+	}
 	if o.CheckpointLSN != 0 {
 		ok := first >= 0
 		if ok {
-			if _, ok, err = readCheckpointRecord(walDir, segSize, o.CheckpointLSN, nil); err != nil {
+			var find func(uint64) (string, error)
+			if files != nil {
+				look := *files // redo begins earlier, maybe on an older timeline
+				find = look.find
+			}
+			if _, ok, err = readCheckpointRecord(walDir, segSize, o.CheckpointLSN, find); err != nil {
 				return res, err
 			}
 		}
@@ -2369,13 +2381,6 @@ func Redo(mgr *storage.Manager, walDir string, o RedoOptions) (RedoResult, error
 		}
 	}
 	// from returns the records that end behind lsn.
-	var files *timelineFiles
-	if tl := o.Timelines; tl != nil {
-		files = &timelineFiles{walDir: walDir, segSize: segSize, spans: tl.Spans, cur: tl.Start, have: func(name string) (bool, error) {
-			_, err := os.Stat(filepath.Join(walDir, name))
-			return err == nil, nil
-		}}
-	}
 	from := func(lsn uint64) (*walReader, *walFiles, func() (Record, bool, error), error) {
 		src := newWALFiles(walDir, segSize)
 		if files != nil {

@@ -52,7 +52,7 @@ type Runtime struct {
 	ReachedTarget  *xlog.StopEval
 	RedoLastRec    uint64
 	RedoConsistent bool
-	// RedoTimelines is what that redo followed in archive recovery, and RedoTLI
+	// RedoTimelines is what that redo followed, and RedoTLI
 	// the timeline at RedoEnd. nil and 0 if there was no such redo.
 	RedoTimelines *xlog.RecoveryTimelines
 	RedoTLI       uint32
@@ -743,6 +743,20 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		if cd.CheckPointCopyThisTLI != 0 && !labelLeft {
 			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, opts.RestoreCommand, opts.RecoveryTimeline, cd)
+			if err != nil {
+				_ = mgr.Close()
+				return nil, fmt.Errorf("goopg: %w", err)
+			}
+		}
+	}
+	if abs != "" && !startStandby && !startRecovery && !labelLeft {
+		// Crash recovery follows the history of pg_control's timeline
+		// (validateRecoveryParameters: recoveryTargetTLI is the larger of the
+		// checkpoint's and minRecoveryPoint's). pg_wal can have segments of
+		// others: after a promotion with recovery_target_timeline = 1, those of
+		// a timeline 2 that is no ancestor.
+		if cd, cerr := control.ReadControlFile(abs); cerr == nil && cd != nil && cd.CheckPointCopyThisTLI != 0 {
+			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, nil, xlog.TargetTimeline{Goal: xlog.TargetTimelineCurrent}, cd)
 			if err != nil {
 				_ = mgr.Close()
 				return nil, fmt.Errorf("goopg: %w", err)
