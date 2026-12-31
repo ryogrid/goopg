@@ -18,7 +18,7 @@ const (
 type aggState struct{ count, val, scale value }
 
 func (x *exprState) aggField(n int, off int64) pointer {
-	return x.at(x.st, x.c(int64(x.layout.Aggs)+aggStateSize*int64(n)+off))
+	return x.at(x.states, x.c(aggStateSize*int64(n)+off))
 }
 
 // transition emits EEOP_AGG_PLAIN_TRANS: the new state of an aggregate, which storeAggs

@@ -45,7 +45,7 @@ func TestInterpreterAgg(t *testing.T) {
 		if s, n := st.RunAgg(page, unsafe.Pointer(&rows[0]), first, count); s != stop || n != passed {
 			t.Errorf("rows %d to %d: stop %d, %d passed, want %d, %d", first, count, s, n, stop, passed)
 		}
-		if got := st.Aggs(); !reflect.DeepEqual(got, want) {
+		if got := st.GroupAggs(0); !reflect.DeepEqual(got, want) {
 			t.Errorf("states %+v, want %+v", got, want)
 		}
 	}
@@ -55,7 +55,7 @@ func TestInterpreterAgg(t *testing.T) {
 	run(0, len(rows), 3, 2, before...)
 	run(3, len(rows), 3, 0, before...)
 	run(4, len(rows), len(rows), 1, AggState{Count: 3}, AggState{Count: 3, Val: math.MaxInt64}, AggState{Count: 3, Val: 1}, AggState{Count: 2})
-	clear(st.Aggs())
+	clear(st.GroupAggs(0))
 	run(1, 2, 2, 0, make([]AggState, 4)...)
 
 	p := aggSample()

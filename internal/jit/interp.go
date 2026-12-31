@@ -77,10 +77,6 @@ func (c *interpreted) Call(page []byte, rows unsafe.Pointer, block []byte) int32
 	if c.p.Kind == KernelJoin {
 		r.inner = unsafe.Slice((*BlockColumn)(rows), len(c.p.Columns))
 	}
-	var states []AggState
-	if c.p.Kind == KernelAgg {
-		states = unsafe.Slice((*AggState)(unsafe.Pointer(&block[c.layout.Aggs])), len(c.p.Aggs))
-	}
 	stop := st.Count
 rows:
 	for i := st.First; i < st.Count; i++ {
@@ -93,13 +89,13 @@ rows:
 				stop = i
 				break rows
 			}
-			r.aggs = append(r.aggs[:0], states...)
+			r.useGroup(0)
 			switch r.eval() {
 			case redo:
 				stop = i
 				break rows
 			case pass:
-				copy(states, r.aggs)
+				copy(r.states(r.group), r.aggs)
 				st.NSel++
 			}
 			continue
@@ -155,7 +151,8 @@ type rowRun struct {
 	page   []byte // or the strings of a JoinBlock
 	block  []byte
 	regs   []regValue
-	aggs   []AggState // as they are if the row passes
+	group  int
+	aggs   []AggState // of the group, as they are if the row passes
 
 	at    int
 	inner []BlockColumn // of a join
@@ -164,6 +161,10 @@ type rowRun struct {
 	fetched int   // the columns that have been located
 	off     int   // where the next one starts, from the start of the data
 	offs    []int // where in the page the value of a column is, -1 for NULL
+}
+
+func (r *rowRun) useGroup(group int) {
+	r.group, r.aggs = group, append(r.aggs[:0], r.states(group)...)
 }
 
 func (r *rowRun) eval() verdict {
@@ -294,6 +295,12 @@ func (r *rowRun) eval() verdict {
 				return redo
 			}
 			r.regs[s.Out] = v
+
+		case EEOP_GROUP_LOOKUP:
+			if !r.lookup() {
+				return redo
+			}
+			r.useGroup(r.group)
 
 		case EEOP_AGG_PLAIN_TRANS:
 			if agg, st := r.p.Aggs[s.Num], &r.aggs[s.Num]; agg.Fn == AggCountStar {

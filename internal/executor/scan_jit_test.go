@@ -432,6 +432,7 @@ func TestJitAggNullsFromTheMiddle(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT count(*), count(a), sum(a), sum(n), min(n), max(n), min(id), max(id) FROM late",
 		"SELECT count(*), sum(id), avg(n) FROM late WHERE id * 2 > 7 AND (a > 3 OR a IS NULL)",
+		"SELECT a IS NULL, count(*), sum(id), avg(n) FROM late GROUP BY 1",
 	} {
 		off()
 		want, ok := runJitAgg(t, ctx, sql)

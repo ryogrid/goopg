@@ -32,12 +32,15 @@ type cMemory []byte
 
 var cBlocks atomic.Int64 // the blocks that have not been freed, for the tests
 
-// allocMemory returns size zeroed bytes. cgo's malloc does not return if there is no
-// memory, as in the Go runtime.
+// allocMemory returns size zeroed bytes. The pages of a large block that are never touched
+// cost nothing. Without memory it panics, where the Go runtime would end the server.
 func allocMemory(size int) cMemory {
 	size = max(size, 1)
-	m := unsafe.Slice((*byte)(C.malloc(C.size_t(size))), size)
-	clear(m)
+	p := C.calloc(1, C.size_t(size))
+	if p == nil {
+		panic("jit: out of memory")
+	}
+	m := unsafe.Slice((*byte)(p), size)
 	cBlocks.Add(1)
 	return m
 }

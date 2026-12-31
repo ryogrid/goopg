@@ -224,7 +224,7 @@ func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPa
 	b.ResetTimer()
 	for range b.N {
 		if p.Kind == jit.KernelAgg {
-			clear(st.Aggs())
+			clear(st.GroupAggs(0))
 			st.RunAgg(tp.page, rows, 0, len(tp.rows))
 		} else {
 			st.Run(tp.page, rows, 0, len(tp.rows))

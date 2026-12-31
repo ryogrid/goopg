@@ -159,6 +159,11 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 	for {
 		slot, err := next()
 		if err == EOF {
+			if o.jit != nil {
+				if err := o.jit.end(); err != nil {
+					return err
+				}
+			}
 			break
 		}
 		if err != nil {
@@ -214,6 +219,11 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 			}
 			h.used += estimatedRowBytes(gr.passthroughVals)
 			h.founded = append(h.founded, gr)
+		}
+		if o.jit != nil {
+			if err := o.jit.enter(gr); err != nil {
+				return err
+			}
 		}
 		for i := range gr.plain {
 			gr.plain[i].load(&h.scratch[i])
@@ -307,7 +317,11 @@ func (h *hashAgg) fileBits() uint { return uint(bits.TrailingZeros(uint(len(h.fi
 // numFiles is hash_choose_num_partitions: enough for each to fit in memory, but with
 // buffers of a quarter of it at most. The groups are estimated from the rows so far.
 func (h *hashAgg) numFiles() int {
-	groups := h.expect * float64(len(h.founded)) / float64(h.rows)
+	rows := h.rows
+	if h.o.jit != nil {
+		rows += h.o.jit.taken
+	}
+	groups := h.expect * float64(len(h.founded)) / float64(rows)
 	size := float64(h.used) / float64(len(h.founded))
 	n := 1 + 1.5*groups*size/float64(h.limit)
 	n = min(n, float64(h.limit)/4/hashsize.FileBufferBytes, 1024)
@@ -552,4 +566,22 @@ func (o *aggregateOp) advanceGroup(gr *groupRuntime, slot TupleSlot) error {
 		}
 	}
 	return nil
+}
+
+// combineState adds src, a state of the kernel (aggJit) with only count and sum, numericSum
+// or value, to that of aggregate i of the group.
+func (o *aggregateOp) combineState(gr *groupRuntime, i int, src *aggRuntime) error {
+	call := &o.plan.Aggs[i]
+	if gr.plain == nil {
+		dst := &gr.aggs[i]
+		err := combineAggRuntime(*call, dst, src, o.ctx)
+		dst.hasValue = true
+		return err
+	}
+	var dst aggRuntime
+	gr.plain[i].load(&dst)
+	err := combineAggRuntime(*call, &dst, src, o.ctx)
+	dst.hasValue = true
+	gr.plain[i].store(&dst)
+	return err
 }

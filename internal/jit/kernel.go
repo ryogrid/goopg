@@ -96,7 +96,8 @@ type Layout struct {
 	Consts  int // constEntry of each constant
 	Sel     int // uint16[MaxRows], or [BlockRows] for a join: index of the row, with SelRedo
 	Results []ResultLayout
-	Aggs    int // AggState of each aggregate
+	Groups  GroupLayout
+	Aggs    int // AggState of each aggregate, for each group
 	Data    int // the elements of lists and the bytes of strings, in no fixed order
 }
 
@@ -133,8 +134,11 @@ func (p *KernelProgram) Layout() Layout {
 		r.Null = align8(r.Aux + 4*MaxRows)
 		at = align8(r.Null + MaxRows)
 	}
+	if p.Groups > 0 {
+		at = p.layoutGroups(&l.Groups, at)
+	}
 	l.Aggs = at
-	l.Data = at + aggStateSize*len(p.Aggs)
+	l.Data = at + aggStateSize*len(p.Aggs)*max(p.Groups, 1)
 	return l
 }
 
@@ -260,6 +264,7 @@ type State struct {
 	mem     Memory
 	block   []byte
 	results []ResultColumn
+	table   groupTable
 }
 
 // ResultColumn is an output column in the state block, see ResultLayout.
@@ -352,22 +357,16 @@ func (s *State) callKernel(input []byte, rows unsafe.Pointer, first, count int) 
 
 // RunAgg aggregates the tuples rows[first:count] of the page up to the first that the
 // executor has to process, at index stop, or all. passed is the number of those before
-// stop that were not rejected. The states go on from one call to the next.
+// stop that were not rejected. The states go on from one call to the next. If the row at stop
+// has an unknown key, UnknownKey says so.
 func (s *State) RunAgg(page []byte, rows unsafe.Pointer, first, count int) (stop, passed int) {
 	if len(page) != PageSize || first < 0 || first > count || count > MaxRows {
 		panic(fmt.Sprintf("jit: rows %d to %d of a page of %d bytes", first, count, len(page)))
 	}
-	return s.callKernel(page, rows, first, count)
-}
-
-// Aggs are the states of the aggregates in the block. The caller can change them between
-// two calls.
-func (s *State) Aggs() []AggState {
-	n := len(s.kernel.Program.(*KernelProgram).Aggs)
-	if n == 0 {
-		return nil
+	if s.layout.Groups.KeySize > 0 {
+		s.groupRow().Unknown = 0
 	}
-	return unsafe.Slice((*AggState)(unsafe.Pointer(&s.block[s.layout.Aggs])), n)
+	return s.callKernel(page, rows, first, count)
 }
 
 // Result returns the output column i.

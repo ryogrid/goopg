@@ -107,6 +107,30 @@ func (g jitQuals) aggregate() string {
 	return agg
 }
 
+// groupQuery is aggQuery with GROUP BY.
+func (g jitQuals) groupQuery() string {
+	keys := make([]string, 1+g.Intn(3))
+	for i := range keys {
+		switch g.Intn(5) {
+		case 0:
+			keys[i] = g.pick("substr(x, 1, 2)", "extract(day FROM d)", "x || v", "c = 'MAIL'", "n > 1 AND b", "upper(v)", "i4 + i2", "coalesce(i4b, 3)", "n2 * 2",
+				"n::numeric(8,1)", "length(x)", "(ts - interval '1 day')::date", "date_trunc('month', tz)", "7")
+		default:
+			keys[i] = g.pick("i4", "b", "i2", "i8", "n", "n2", "d", "ts", "tz", "ch", "v", "c", "nm", "o", "c1", "x", "late", "late2", "n3", "ia", "f", "u")
+		}
+	}
+	sql := strings.Replace(g.aggQuery(), "SELECT ", "SELECT "+strings.Join(keys, ", ")+", ", 1)
+	if g.Intn(8) == 0 {
+		at := strings.Index(sql, " FROM jq")
+		sql = "SELECT " + strings.Join(keys, ", ") + sql[at:]
+	}
+	by := make([]string, len(keys))
+	for i := range by {
+		by[i] = fmt.Sprint(i + 1)
+	}
+	return sql + " GROUP BY " + strings.Join(by, ", ")
+}
+
 func (g jitQuals) aggQuery() string {
 	aggs := make([]string, 1+g.Intn(4))
 	for i := range aggs {
@@ -122,11 +146,7 @@ func (g jitQuals) aggQuery() string {
 // TestJitAggAgreesWithGo compares random aggregates with and without a kernel: the values
 // with their scales, the errors, and what EXPLAIN ANALYZE counts.
 func TestJitAggAgreesWithGo(t *testing.T) {
-	ctx := jitProgramFixture(t)
-	runSQL(t, ctx, "CREATE TABLE jb AS SELECT x AS a, x / 4.0 AS b FROM generate_series(1, 2000) x")
-	k, on, off := useAggKernels(t, ctx)
-	g := jitQuals{rand.New(rand.NewSource(11))}
-	fixed := []string{
+	jitAggAgrees(t, jitQuals.aggQuery, 500, 60000, 1000, 8, []string{
 		"SELECT sum(a), avg(b) FROM jb WHERE a > 0",
 		"SELECT count(*), sum(i4), avg(i4), min(i4), max(i4) FROM jq",
 		"SELECT sum(n2), avg(n2), min(n2), max(n2), sum(n2 * (1 - n2)) FROM jq WHERE i4 > 0",
@@ -138,14 +158,41 @@ func TestJitAggAgreesWithGo(t *testing.T) {
 		"SELECT count(*) FILTER (WHERE n > 1), sum(i4) FILTER (WHERE b), min(d) FILTER (WHERE i4 > 3), count(x) FILTER (WHERE b) FROM jq",
 		"SELECT sum(i4) FROM jq WHERE i4 > 1000000 AND i4 < 0",
 		"SELECT count(*) FROM jq HAVING count(*) > 3",
-	}
+	})
+}
+
+// TestJitGroupsAgreeWithGo is the same with GROUP BY, where the groups have to be in the
+// same order, too.
+func TestJitGroupsAgreeWithGo(t *testing.T) {
+	jitAggAgrees(t, jitQuals.groupQuery, 380, 50000, 10000, 8, []string{
+		"SELECT a % 7, sum(a), avg(b) FROM jb WHERE a > 0 GROUP BY 1",
+		"SELECT i2, count(*), sum(i4), avg(i4), min(i4), max(i4) FROM jq GROUP BY i2",
+		"SELECT c1, ch, sum(n2), avg(n2), min(n2), max(n2), sum(n2 * (1 - n2)) FROM jq WHERE i4 > 0 GROUP BY c1, ch",
+		"SELECT n, min(n), max(n), sum(n), avg(n), count(n) FROM jq GROUP BY n", // 0 and 0.000, NaN
+		"SELECT x, c, count(*) FROM jq GROUP BY x, c",                           // long strings, one out of line
+		"SELECT b, sum(i4 * 2) FROM jq GROUP BY b",                              // an error
+		"SELECT b, sum(CASE WHEN i4 = 9 THEN 2147483647 ELSE 1 END * i4) FROM jq GROUP BY b",
+		"SELECT v FROM jq GROUP BY v HAVING count(*) > 20",
+		"SELECT v, count(*) FROM jq GROUP BY v, v || 'x', substr(v, 1, 1)",
+		"SELECT nm, d, tz, o, count(*) FROM jq WHERE i4 < 5 GROUP BY 1, 2, 3, 4",
+		"SELECT p, q, count(*) FROM jp GROUP BY p", // q depends on p
+	})
+}
+
+func jitAggAgrees(t *testing.T, query func(jitQuals) string, minKernels int, minRows, minRedone int64, minFailed int, fixed []string) {
+	ctx := jitProgramFixture(t)
+	runSQL(t, ctx, "CREATE TABLE jb AS SELECT x AS a, x / 4.0 AS b FROM generate_series(1, 2000) x")
+	runSQL(t, ctx, "CREATE TABLE jp (p int PRIMARY KEY, q text)")
+	runSQL(t, ctx, "INSERT INTO jp SELECT x, 'q' || x FROM generate_series(1, 200) x")
+	k, on, off := useAggKernels(t, ctx)
+	g := jitQuals{rand.New(rand.NewSource(11))}
 	kernels, rows, redone, failed := 0, int64(0), int64(0), 0
 	for i := range 800 {
 		sql := ""
 		if i < len(fixed) {
 			sql = fixed[i]
 		} else {
-			sql = g.aggQuery()
+			sql = query(g)
 		}
 		off()
 		want, ok := runJitAgg(t, ctx, sql)
@@ -167,7 +214,7 @@ func TestJitAggAgreesWithGo(t *testing.T) {
 		kernels++
 		rows += k.taken.Load()
 		redone += k.redone.Load()
-		if strings.HasPrefix(want[0], "ERROR") {
+		if len(want) > 0 && strings.HasPrefix(want[0], "ERROR") {
 			failed++
 			continue
 		}
@@ -198,7 +245,7 @@ func TestJitAggAgreesWithGo(t *testing.T) {
 	}
 	off()
 	t.Logf("%d kernels with %d rows, %d left to Go; %d errors", kernels, rows, redone, failed)
-	if kernels < 500 || rows < 60000 || redone < 1000 || failed < 8 {
+	if kernels < minKernels || rows < minRows || redone < minRedone || failed < minFailed {
 		t.Error("too few of a kind")
 	}
 }
@@ -231,7 +278,14 @@ func TestJitAggPrograms(t *testing.T) {
 		{"SELECT count(DISTINCT i4) FROM jq", "-"},
 		{"SELECT string_agg(v, ',' ORDER BY i4) FROM jq", "-"},
 		{"SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i4) FROM jq", "-"},
-		{"SELECT i4, count(*) FROM jq GROUP BY i4", "-"},
+		{"SELECT i4, count(*) FROM jq GROUP BY i4", ""},
+		{"SELECT v, c, b, n, d, tz, i4 + 1 FROM jq GROUP BY 1, 2, 3, 4, 5, 6, 7", ""},
+		{"SELECT substr(v, 1, 2), extract(year FROM d), sum(i4) FROM jq GROUP BY 1, 2", ""}, // by the columns
+		{"SELECT upper(v || c) FROM jq GROUP BY 1", ""},
+		{"SELECT f, count(*) FROM jq GROUP BY f", "a column of type float8"},
+		{"SELECT f::int4 + 1, count(*) FROM jq GROUP BY 1", "a cast of float8 to int4"},
+		{"SELECT random() * i4, count(*) FROM jq GROUP BY 1", "operator *"},
+		{"SELECT tableoid, count(*) FROM jq GROUP BY 1", "another expression"},
 		{"SELECT count(*) FROM jq WHERE i4 = 1 GROUP BY i4", "-"},
 		{"SELECT count(*) FROM jq GROUP BY ROLLUP (i4)", "-"},
 		{"SELECT sum(q) FROM (SELECT i4 AS q FROM jq OFFSET 0) s", "-"},
@@ -283,6 +337,9 @@ func TestJitAggRescan(t *testing.T) {
 		"SELECT a, (SELECT sum(n2 * o.b) FROM jq WHERE v = o.c) FROM jb o",
 		"SELECT a, (SELECT max(d) FROM jq WHERE i4 = o.a) FROM jb o",
 		"SELECT a, (SELECT sum(i4 + 2147483600) FROM jq WHERE i4 = o.a) FROM jb o", // an error
+		"SELECT a, (SELECT string_agg(s, ' ') FROM (SELECT v || sum(i8) AS s FROM jq WHERE i4 < o.a AND i8 < 1000 GROUP BY v) q) FROM jb o",
+		"SELECT a, (SELECT max(s) FROM (SELECT count(*) AS s FROM jq WHERE i4 < 5 GROUP BY i4 + o.a) q) FROM jb o",
+		"SELECT a, (SELECT q FROM (SELECT i2 + sum(n2) AS q FROM jq WHERE i4 > o.a - 20 GROUP BY i2) s LIMIT 1) FROM jb o",
 	} {
 		off()
 		want, ok := runJitAgg(t, ctx, sql)
@@ -316,6 +373,77 @@ func TestJitAggGivenUp(t *testing.T) {
 	}
 }
 
+// TestJitGroupsGivenUp has more groups than the kernel has room for, with many rows each or
+// few.
+func TestJitGroupsGivenUp(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	runSQL(t, ctx, "CREATE TABLE jt AS SELECT x AS i, x % 2 AS two, CASE WHEN x < 33000 THEN x ELSE x % 8 + 1 END AS few, 'a string of a certain length ' || x % 50000 AS s FROM generate_series(1, 100000) x")
+	k, on, off := useAggKernels(t, ctx)
+	run := func(sql string) (taken, redone int64) {
+		t.Helper()
+		off()
+		want, _ := runJitAgg(t, ctx, sql)
+		on()
+		k.reset()
+		got, _ := runJitAgg(t, ctx, sql)
+		off()
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: the rows differ", sql)
+		}
+		return k.taken.Load(), k.redone.Load()
+	}
+	const room = jit.MaxGroups
+	if taken, redone := run("SELECT two, count(*), min(i) FROM jt GROUP BY two"); taken < 99000 || redone > 200 {
+		t.Errorf("2 groups: the kernel took %d rows, and left %d to Go", taken, redone)
+	}
+	for _, by := range []string{"i", "i / 2", "s"} {
+		if taken, redone := run("SELECT " + by + ", count(*), sum(i) FROM jt GROUP BY " + by); redone < room || redone > room+room/2 {
+			t.Errorf("by %s: the kernel took %d rows, and left %d to Go", by, taken, redone)
+		}
+	}
+	if taken, redone := run("SELECT few, count(*) FROM jt GROUP BY few"); taken < 60000 || redone > 34000 {
+		t.Errorf("a full table: the kernel took %d rows, and left %d to Go", taken, redone)
+	}
+}
+
+// TestJitGroupsSpilled has groups for which there is no memory. The kernel knows the others.
+func TestJitGroupsSpilled(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	runSQL(t, ctx, "CREATE TABLE jt AS SELECT x AS i, k, x / 4.0 AS n, 'k' || k AS s FROM (SELECT x, CASE WHEN x % 10 < 8 THEN x % 20 ELSE x * 7919 % 3000 END AS k FROM generate_series(1, 60000) x) q")
+	k, on, off := useAggKernels(t, ctx)
+	defer func(old int64) { ctx.WorkMem = old }(int64(ctx.WorkMem))
+	for _, sql := range []string{
+		"SELECT k, count(*), sum(i), avg(n), min(n), max(i) FROM jt GROUP BY k",
+		"SELECT s, count(*), sum(i) FROM jt WHERE i > 100 GROUP BY s",
+		"SELECT k + 1, count(*) FROM jt GROUP BY 1",
+	} {
+		for _, kb := range []int64{64, 80, 100} {
+			ctx.WorkMem = kb << 10
+			explain := func() (rows []string, line string) {
+				rows, _ = runJitAgg(t, ctx, sql)
+				for _, l := range runExplainRows(t, ctx, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) "+sql) {
+					if strings.Contains(l, "Batches:") {
+						line = l
+					}
+				}
+				return rows, line
+			}
+			off()
+			want, line := explain()
+			on()
+			k.reset()
+			got, line2 := explain()
+			off()
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: the rows differ", sql)
+			}
+			if strings.Contains(line, "Batches: 1 ") || line2 != line || k.taken.Load() == 0 {
+				t.Errorf("%s: %q, want %q; %d rows for the kernel", sql, line2, line, k.taken.Load())
+			}
+		}
+	}
+}
+
 // hooked calls f whenever the executor looks for a cancel request: at each page and for
 // each row that the aggregate gets.
 type hooked struct {
@@ -342,8 +470,16 @@ func TestJitAggSwitches(t *testing.T) {
 	runs, switches, taken, late := 0, 0, int64(0), 0
 	for i := range 600 {
 		sql := g.aggQuery()
-		if i%4 == 0 {
+		if i%2 == 0 {
+			sql = g.groupQuery()
+		}
+		switch i % 8 {
+		case 3:
 			sql = fmt.Sprintf("SELECT min(n), max(n), sum(n) FROM jt WHERE i < %d", 1000+g.Intn(2000))
+		case 4:
+			sql = fmt.Sprintf("SELECT i %% 30, min(n), max(n), sum(n) FROM jt WHERE i < %d GROUP BY i %% 30, i %% 10", 1000+g.Intn(2000))
+		case 6:
+			sql = fmt.Sprintf("SELECT n, min(n), max(n), sum(n) FROM jt WHERE i < %d GROUP BY n", 1000+g.Intn(2000))
 		}
 		off()
 		ctx.Ctx = nil

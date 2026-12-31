@@ -38,6 +38,7 @@ type exprState struct {
 	*deform
 	regs    []regValue
 	aggs    []aggState // the new states
+	states  pointer    // those of the group in the state block
 	lastUse []int      // of each register, the last step that reads it
 	output  []bool     // the registers that no step reads and one step sets
 	blocks  []ir.Block // of each step that is jumped to
@@ -70,10 +71,18 @@ func (k *kernel) compileExpr(bitmap bitmapKind) {
 		if s.Op == jit.EEOP_SCAN_VAR {
 			sets[s.Out]++
 		}
+		if s.Op == jit.EEOP_GROUP_LOOKUP {
+			for _, r := range p.Keys {
+				x.lastUse[r] = i
+			}
+		}
 	}
 	for _, r := range p.Results {
 		x.output[r] = x.lastUse[r] == 0 && sets[r] == 1
 		x.lastUse[r] = len(p.Steps)
+	}
+	if p.Kind == jit.KernelAgg {
+		x.states = x.at(x.st, x.c(int64(x.layout.Aggs)))
 	}
 	reached := true
 	for i := range p.Steps {
@@ -208,6 +217,8 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 		x.CondBr(x.is(arg(0), true), next, x.reject)
 		x.MoveToEnd(next)
 
+	case jit.EEOP_GROUP_LOOKUP:
+		x.lookup()
 	case jit.EEOP_AGG_PLAIN_TRANS:
 		x.transition(s)
 

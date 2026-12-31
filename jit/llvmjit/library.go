@@ -25,6 +25,7 @@ var library = map[string]func(*emitter) ir.Function{
 	"decode_numeric":  (*emitter).decodeNumeric,
 	"str_equal":       (*emitter).strEqual,
 	"str_compare":     (*emitter).strCompare,
+	"str_hash":        (*emitter).strHash,
 	"bctruelen":       (*emitter).bcTruelen,
 	"namestrlen":      (*emitter).nameLength,
 	"list_search":     (*emitter).searchInt,

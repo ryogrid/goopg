@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/jit"
@@ -131,6 +132,37 @@ func randomAgg(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
 		g.step(s)
 	}
 	g.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
+	return g.p, g.values
+}
+
+// randomGroups makes a program with aggregates and keys.
+func randomGroups(r *rand.Rand, sh shape) (jit.KernelProgram, []jit.Value) {
+	kp, values := randomAgg(r, sh)
+	g := &generator{Rand: r, p: kp, values: values, fetched: len(kp.Columns)}
+	at := len(g.p.Steps) - 1 - len(g.p.Aggs)
+	trans := slices.Clone(g.p.Steps[at:])
+	g.p.Steps = g.p.Steps[:at]
+	if r.Intn(10) == 0 {
+		g.p.Aggs, trans = nil, trans[len(trans)-1:]
+	}
+	g.p.Groups = 4 << r.Intn(7)
+	var columns []int
+	for i, c := range g.p.Columns {
+		if c.Kind != jit.ColumnOpaque {
+			columns = append(columns, i)
+		}
+	}
+	for range 1 + r.Intn(3) {
+		if len(columns) > 0 && r.Intn(4) > 0 {
+			g.p.Keys = append(g.p.Keys, g.column(pick(r, columns)))
+		} else {
+			g.p.Keys = append(g.p.Keys, g.expr(pick(r, valueClasses[:4]), r.Intn(2)))
+		}
+	}
+	g.step(jit.Step{Op: jit.EEOP_GROUP_LOOKUP})
+	for _, s := range trans {
+		g.step(s)
+	}
 	return g.p, g.values
 }
 
@@ -663,7 +695,7 @@ func (tp *testPage) damage(r *rand.Rand) {
 		if r.Intn(5) != 0 {
 			continue
 		}
-		switch r.Intn(7) {
+		switch r.Intn(8) {
 		case 0:
 			row.End = row.Data + uint16(r.Intn(int(row.End-row.Data)+1))
 		case 1:
@@ -678,6 +710,9 @@ func (tp *testPage) damage(r *rand.Rand) {
 			row.Data, row.End = uint16(r.Intn(jit.PageSize)), jit.PageSize
 		case 6:
 			row.Data++
+		case 7: // a string of less than 8 bytes at the start of the page
+			row.Data, row.End = uint16(r.Intn(8)), 64
+			copy(tp.page[row.Data:], shortVarlena([]byte("abc")))
 		}
 	}
 }

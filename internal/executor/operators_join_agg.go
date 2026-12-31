@@ -2571,6 +2571,7 @@ type groupRuntime struct {
 	// its set. Only a sorted single-rollup aggregate stamps it (see
 	// rollupCloseOrder).
 	closeSeq int
+	jitNo    int32 // the number that the group has in the kernel (aggJit), plus 1
 }
 
 // floatSpecialKind encodes the IEEE 754 special-value state for
@@ -2844,6 +2845,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 
 	if o.hashesOneSet() {
 		o.hashed = newHashAgg(o, ctx, o.plan)
+		if o.jit != nil {
+			o.jit.begin()
+		}
 		return o.hashed.fill(o.child.Next)
 	}
 
@@ -2960,14 +2964,14 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	rowSeq := 0
 	var onlyGroup *groupRuntime // of an aggregation without columns to group by
 	if o.jit != nil {
-		o.jit.group = founded[0]
+		o.jit.begin(founded...)
 	}
 
 	for {
 		slot, err := o.child.Next()
 		if err == EOF {
 			if o.jit != nil {
-				if err := o.jit.take(); err != nil {
+				if err := o.jit.end(); err != nil {
 					return err
 				}
 			}
@@ -3051,6 +3055,11 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				}
 			}
 
+			if o.jit != nil {
+				if err := o.jit.enter(gr); err != nil {
+					return err
+				}
+			}
 			if err := o.advanceGroup(gr, slot); err != nil {
 				return err
 			}

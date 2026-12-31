@@ -115,6 +115,8 @@ type comparison struct {
 	p         *jit.KernelProgram
 	want, got *jit.State
 	spies     [2]*spy
+	keys      int // that were unknown
+	added     int // those in the table
 	name      string
 }
 
@@ -178,8 +180,8 @@ func (c *comparison) run(tp *testPage, first, count int) (v verdicts) {
 	return v
 }
 
-// runAgg has both aggregate the rows, and go on behind each redo row. The states stay from
-// one call to the next.
+// runAgg has both aggregate the rows, and go on behind each redo row, or with it if only its
+// key was unknown. The states stay from one call to the next.
 func (c *comparison) runAgg(tp *testPage, first, count int) (v verdicts) {
 	c.t.Helper()
 	rows := unsafe.Pointer(unsafe.SliceData(tp.rows))
@@ -188,14 +190,69 @@ func (c *comparison) runAgg(tp *testPage, first, count int) (v verdicts) {
 		stop, passed := c.want.RunAgg(tp.page, rows, first, count)
 		if got, n := c.got.RunAgg(tp.page, rows, first, count); got != stop || n != passed || !bytes.Equal(c.spies[0].block, c.spies[1].block) {
 			c.t.Fatalf("%s: rows %d to %d: stop %d, %d passed, states %+v; want %d, %d, %+v\ncolumns %+v\n%s", c.name, first, count,
-				got, n, c.got.Aggs(), stop, passed, c.want.Aggs(), c.p.Columns, c.p)
+				got, n, c.got.GroupAggs(0), stop, passed, c.want.GroupAggs(0), c.p.Columns, c.p)
 		}
 		v.pass += passed
 		if stop == count {
 			return v
 		}
+		if first = stop; c.addKey(tp.page) {
+			continue
+		}
 		v.redo++
 		first = stop + 1
+	}
+}
+
+// addKey gives an unknown key a group. Some groups have several keys.
+func (c *comparison) addKey(page []byte) bool {
+	if !c.want.UnknownKey() {
+		return false
+	}
+	group := c.keys * 5 % (c.p.Groups * 3 / 4)
+	added := c.want.AddKey(page, group)
+	if got := c.got.AddKey(page, group); got != added || !bytes.Equal(c.spies[0].block, c.spies[1].block) {
+		c.t.Fatalf("%s: the key was added: %v, want %v", c.name, got, added)
+	}
+	if c.keys++; !added && c.keys%3 == 0 {
+		c.want.ForgetKeys()
+		c.got.ForgetKeys()
+		c.added = 0
+		l := c.p.Layout()
+		for _, b := range c.spies[0].block[l.Groups.Index:l.Groups.Keys] {
+			if b != 0 {
+				c.t.Fatalf("%s: a key was not forgotten", c.name)
+			}
+		}
+		for _, b := range c.spies[0].block[l.Aggs:l.Data] {
+			if b != 0 {
+				c.t.Fatalf("%s: a state was not cleared", c.name)
+			}
+		}
+	}
+	if added {
+		if c.added++; c.keys%4 == 0 {
+			c.changeKey()
+		}
+	}
+	return added
+}
+
+// changeKey changes a bit of the key that was added last. The hash of the row leads to that
+// key as before, and only the comparison finds the difference.
+func (c *comparison) changeKey() {
+	l := c.p.Layout().Groups
+	i := c.keys / 4 % len(c.p.Keys)
+	at := l.Keys + l.KeySize*(c.added-1) + jit.GroupKeyHeader + jit.GroupKeySize*i
+	aux := int32(le.Uint32(c.spies[0].block[at+jit.GroupKeyAux:]))
+	switch {
+	case c.p.Regs[c.p.Keys[i]] == jit.ClassStr && aux > 8:
+		at = int(le.Uint32(c.spies[0].block[at+jit.GroupKeyOff:])) + int(aux) - 1 // the last byte
+	case c.keys%8 == 0:
+		at += jit.GroupKeyAux
+	}
+	for _, s := range c.spies {
+		s.block[at] ^= 1
 	}
 }
 
@@ -203,8 +260,8 @@ func (c *comparison) setStates(states []jit.AggState) {
 	if len(states) == 0 {
 		return
 	}
-	copy(c.want.Aggs(), states)
-	copy(c.got.Aggs(), states)
+	copy(c.want.GroupAggs(0), states)
+	copy(c.got.GroupAggs(0), states)
 }
 
 func (c *comparison) difference(tp *testPage, want, got []uint16) string {
@@ -242,6 +299,9 @@ func TestRandomPrograms(t *testing.T) { randomRuns(t, randomProgram) }
 // TestRandomAggregates is the same with aggregates. A row of which only the transition of
 // one overflows must leave the states of all as they are.
 func TestRandomAggregates(t *testing.T) { randomRuns(t, randomAgg) }
+
+// TestRandomGroups is the same with keys.
+func TestRandomGroups(t *testing.T) { randomRuns(t, randomGroups) }
 
 type programs func(*rand.Rand, shape) (jit.KernelProgram, []jit.Value)
 
@@ -334,7 +394,7 @@ func FuzzKernel(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, seed int64, changes []byte) {
 		r := rand.New(rand.NewSource(seed))
-		kp, values := []programs{randomProgram, randomAgg}[uint64(seed)%2](r, shape{columns: 8, conjuncts: 2, depth: 3, results: 4})
+		kp, values := []programs{randomProgram, randomAgg, randomGroups}[uint64(seed)%3](r, shape{columns: 8, conjuncts: 2, depth: 3, results: 4})
 		p, err := jit.NewKernelProgram(kp)
 		if err != nil {
 			t.Fatal(err)

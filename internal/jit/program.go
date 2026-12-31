@@ -105,6 +105,7 @@ const (
 	EEOP_BOOLTEST_IS_FALSE               //
 	EEOP_BOOLTEST_IS_NOT_FALSE           //
 	EEOP_SCALARARRAYOP                   // Out = Args[0] = ANY (list Num), or <> ALL if Negate
+	EEOP_GROUP_LOOKUP                    // the group of Keys, whose states the next steps take (LookupTupleHashEntry)
 	EEOP_AGG_PLAIN_TRANS                 // the new state of aggregate Num, from Args[0] (Agg)
 	numOps
 )
@@ -191,7 +192,7 @@ type KernelKind uint8
 const (
 	KernelScan KernelKind = iota // K1: filter the tuples of a page and extract columns
 	KernelJoin                   // K4: the join filter for an outer row and a block of inner rows
-	KernelAgg                    // K2: filter the tuples of a page and aggregate them
+	KernelAgg                    // K2, with Keys K3: filter the tuples of a page and aggregate them
 	numKernelKinds
 )
 
@@ -221,6 +222,11 @@ type KernelProgram struct {
 	Results []Reg // the output columns of a row that passes, each set by EEOP_SCAN_VAR
 	Aggs    []Agg // of KernelAgg
 
+	// Keys are the grouping columns of KernelAgg, none without GROUP BY, and Groups the
+	// room for them, a power of 2.
+	Keys   []Reg
+	Groups int
+
 	// NoBitmap makes less code, which leaves tuples with a null bitmap to redo. It is not
 	// part of the key: programs that differ only in this share an Entry.
 	NoBitmap bool
@@ -243,15 +249,19 @@ func (p *KernelProgram) Key() string { return p.key }
 
 // Functions implements Program. PostgreSQL has one function for the qual, or without one
 // for the projection, and one that deforms the tuple for it. An aggregate has one more
-// for the transitions.
+// for the transitions, and with GROUP BY two for the hash and the comparison of the keys.
 func (p *KernelProgram) Functions() (expressions, deforms int) {
 	if len(p.Columns) > 0 && p.Kind != KernelJoin {
 		deforms = 1
 	}
+	expressions = 1
 	if p.Kind == KernelAgg && slices.ContainsFunc(p.Steps, func(s Step) bool { return s.Op == EEOP_QUAL }) {
-		return 2, deforms
+		expressions++
 	}
-	return 1, deforms
+	if len(p.Keys) > 0 {
+		expressions += 2
+	}
+	return expressions, deforms
 }
 
 // RedoBitmaps reports whether NoBitmap has an effect.
@@ -298,8 +308,13 @@ func (p *KernelProgram) makeKey() string {
 	for _, r := range p.Results {
 		num(int(r))
 	}
-	for _, a := range p.Aggs { // up to the end
+	num(len(p.Aggs))
+	for _, a := range p.Aggs {
 		b = append(b, byte(a.Fn), byte(a.Class))
+	}
+	num(p.Groups)
+	for _, r := range p.Keys { // up to the end
+		num(int(r))
 	}
 	return string(b)
 }
@@ -332,8 +347,11 @@ func (p *KernelProgram) validate() error {
 	if p.Kind != KernelScan && len(p.Results) > 0 {
 		return fmt.Errorf("results of a kernel that has none")
 	}
-	if agg := p.Kind == KernelAgg; agg != (len(p.Aggs) > 0) || len(p.Aggs) > MaxAggs {
+	if agg := p.Kind == KernelAgg; agg != (len(p.Aggs)+len(p.Keys) > 0) || len(p.Aggs) > MaxAggs {
 		return fmt.Errorf("%d aggregates", len(p.Aggs))
+	}
+	if err := p.validateGroups(); err != nil {
+		return err
 	}
 	for i, c := range p.Columns {
 		if join && c.Kind < numColumnKinds && c == (Column{Kind: c.Kind}) {
@@ -361,7 +379,7 @@ func (p *KernelProgram) validate() error {
 	set := make(regSet, (len(p.Regs)+63)/64) // on the way to the current step
 	jumped := make([]regSet, len(p.Steps))   // on the jumps to a step
 	reached := true
-	fetched, maxJump, aggs := 0, 0, 0
+	fetched, maxJump, aggs, lookups := 0, 0, 0, 0
 	if join {
 		fetched = len(p.Columns)
 	}
@@ -381,6 +399,11 @@ func (p *KernelProgram) validate() error {
 		}
 		if err := p.validateStep(&s, i, set, &fetched, maxJump); err != nil {
 			return fmt.Errorf("step %d (%+v): %w", i, s, err)
+		}
+		if s.Op == EEOP_GROUP_LOOKUP {
+			if lookups++; lookups > 1 || aggs > 0 || i < maxJump || len(p.Keys) == 0 {
+				return fmt.Errorf("step %d is another lookup, late or conditional", i)
+			}
 		}
 		if s.Op == EEOP_AGG_PLAIN_TRANS {
 			if s.Num != aggs || i < maxJump {
@@ -421,6 +444,9 @@ func (p *KernelProgram) validate() error {
 		if (s.writes() || s.isBoolStep()) && anynull.has(s.Out) {
 			return fmt.Errorf("step %d writes to an anynull", i)
 		}
+	}
+	if lookups == 0 && len(p.Keys) > 0 {
+		return fmt.Errorf("keys without a lookup")
 	}
 	if aggs != len(p.Aggs) {
 		return fmt.Errorf("%d aggregates, %d steps for them", len(p.Aggs), aggs)
@@ -598,6 +624,13 @@ func (p *KernelProgram) validateStep(s *Step, at int, set regSet, fetched *int, 
 			return fmt.Errorf("nothing to trim")
 		}
 		return first(arg(0, p.Consts[s.Num].Class), out(ClassBool))
+	case EEOP_GROUP_LOOKUP:
+		for i, r := range p.Keys {
+			if !set.has(r) {
+				return fmt.Errorf("key %d is not set", i)
+			}
+		}
+		return nil
 	case EEOP_AGG_PLAIN_TRANS:
 		if s.Num < 0 || s.Num >= len(p.Aggs) {
 			return fmt.Errorf("no such aggregate")

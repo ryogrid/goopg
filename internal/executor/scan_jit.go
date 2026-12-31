@@ -190,7 +190,11 @@ func (o *seqScanOp) useKernel(k *jit.Kernel) error {
 	}
 	p, ok := k.Program.(*jit.KernelProgram)
 	s.kernel, s.narrow = k, ok && p.RedoBitmaps()
-	return s.load(o.ctx)
+	err := s.load(o.ctx)
+	if s.p.agg && err == nil {
+		o.agg.attach()
+	}
+	return err
 }
 
 // load gives the kernel the values that the parameters have now, for a scan or a rescan.
@@ -229,11 +233,14 @@ func (o *seqScanOp) closeJit() {
 		return
 	}
 	o.jit = nil
+	if o.agg != nil {
+		o.agg.state = nil
+	}
 	if s.state != nil {
 		s.owner.FreeBlock(s.state)
 	}
 	if s.kernel != nil {
-		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "aggregates", len(s.p.prog.Aggs), "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
+		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "aggregates", len(s.p.prog.Aggs), "keys", len(s.p.prog.Keys), "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
 	}
 }
 

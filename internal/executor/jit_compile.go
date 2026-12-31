@@ -75,6 +75,7 @@ type jitBuilder struct {
 	fetched int              // those that are fetched
 	elems   int              // of all IN lists
 	join    *joinProgram     // of a join filter: cols are those of the pair
+	asKey   bool             // only the bytes of the columns matter: colTypeInfo.stored does not
 
 	refused string
 }
@@ -380,6 +381,11 @@ func (b *jitBuilder) column(i int) (jitOperand, bool) {
 		return b.no("a system column")
 	}
 	kind := jitColumnKind(&b.cols[i].Type, &b.info[i])
+	if b.info[i].stored && b.asKey {
+		ci := b.info[i]
+		ci.stored = false
+		kind = jitColumnKind(&b.cols[i].Type, &ci)
+	}
 	if kind == jit.ColumnOpaque {
 		return b.no("a column of type " + b.cols[i].Type.Name)
 	}
