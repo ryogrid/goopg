@@ -12,14 +12,15 @@ import (
 //
 //	int32_t kernel(const uint8_t *input, const uint8_t *rows, struct KernelState *st)
 //
-// where input is the page, rows an array of Row, and st the state block. It judges the
+// where input is the page, rows an array of Row, and st the state block (join.go says what
+// they are for a join). It judges the
 // rows first to count-1 and returns the index of the row behind the last one that it has
 // done: count, except for the kernels that stop at a redo row.
 
 const (
 	// PageSize is BLCKSZ.
 	PageSize = 8192
-	// MaxRows is the capacity of a state block, MaxHeapTuplesPerPage.
+	// MaxRows is the capacity of a state block for a scan, MaxHeapTuplesPerPage.
 	MaxRows = 291
 	// SelRedo marks an entry of the selection vector whose row the executor has to judge.
 	SelRedo = 1 << 15
@@ -82,7 +83,7 @@ var (
 // same for all programs with the same key. All parts begin at a multiple of 8.
 type Layout struct {
 	Consts  int // constEntry of each constant
-	Sel     int // uint16[MaxRows]: index of the row, with SelRedo
+	Sel     int // uint16[MaxRows], or [BlockRows] for a join: index of the row, with SelRedo
 	Results []ResultLayout
 	Data    int // the elements of lists and the bytes of strings, in no fixed order
 }
@@ -98,11 +99,18 @@ type ResultLayout struct {
 
 func align8(n int) int { return (n + 7) &^ 7 }
 
+func (p *KernelProgram) maxRows() int {
+	if p.Kind == KernelJoin {
+		return BlockRows
+	}
+	return MaxRows
+}
+
 // Layout computes the layout of the state block of p.
 func (p *KernelProgram) Layout() Layout {
 	l := Layout{Consts: headerSize, Results: make([]ResultLayout, len(p.Results))}
 	l.Sel = l.Consts + constEntrySize*len(p.Consts)
-	at := align8(l.Sel + 2*MaxRows)
+	at := align8(l.Sel + 2*p.maxRows())
 	for i := range l.Results {
 		r := &l.Results[i]
 		r.Val = at
@@ -304,13 +312,17 @@ func (s *State) Run(page []byte, rows unsafe.Pointer, first, count int) []uint16
 	if len(page) != PageSize || first < 0 || first > count || count > MaxRows {
 		panic(fmt.Sprintf("jit: rows %d to %d of a page of %d bytes", first, count, len(page)))
 	}
+	return s.call(page, rows, first, count)
+}
+
+func (s *State) call(input []byte, rows unsafe.Pointer, first, count int) []uint16 {
 	h := (*StateHeader)(unsafe.Pointer(&s.block[0]))
 	*h = StateHeader{First: int32(first), Count: int32(count)}
-	stop := s.kernel.Code.Call(page, rows, s.block)
+	stop := s.kernel.Code.Call(input, rows, s.block)
 	if n := int(h.NSel); int(stop) != count || h.Stop != stop || n < 0 || n > count-first {
 		panic(fmt.Sprintf("jit: the kernel returned %d with the state %+v", stop, *h))
 	}
-	return (*[MaxRows]uint16)(unsafe.Pointer(&s.block[s.layout.Sel]))[:h.NSel]
+	return unsafe.Slice((*uint16)(unsafe.Pointer(&s.block[s.layout.Sel])), h.NSel)
 }
 
 // Result returns the output column i.
