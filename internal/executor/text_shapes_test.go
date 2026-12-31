@@ -16,6 +16,10 @@ var textShapeTables = []string{
 	"INSERT INTO sh SELECT i, x, x, x FROM (VALUES (1, 'abcdefab-1234-1234-1234-123456789abc'), (2, 'ABCDEFAB-1234-1234-1234-123456789ABC'), (3, 'abcdefab123412341234123456789abc'), (4, '0/0A'), (5, '0/A'), (6, '10/0'), (7, '9/0'), (8, '{01}'), (9, '{1}'), (10, '[1:1]={01}'), (11, '[1:1]={1}'), (12, '(01,2)'), (13, '(1,2)')) s(i, x)",
 	"CREATE TABLE ty (id int, u uuid, l pg_lsn, a int[], n inet)",
 	"INSERT INTO ty VALUES (1, 'abcdefab-1234-1234-1234-123456789abc', '0/A', '{1}', '10.0.0.1'), (2, 'bbbbbbbb-1234-1234-1234-123456789abc', '10/0', '{10}', '9.0.0.1'), (3, '00000000-0000-0000-0000-000000000001', '9/0', '{9}', '10.0.0.0/8')",
+	"CREATE DOMAIN dmr AS int4multirange",
+	"CREATE DOMAIN darr AS int[]",
+	"CREATE TABLE one (id int, m int4multirange, d dmr, a int[], da darr, j jsonb, t text)",
+	`INSERT INTO one VALUES (1, '{[1,3)}', '{[1,3)}', '{1,2}', '{1,2}', '{"a":1}', '{1,2}'), (2, '{}', '{}', '{}', '{}', '{}', '{}')`,
 }
 
 // textShapeQueries are run with each column of sh for $. One that is no SELECT is a
@@ -95,6 +99,18 @@ var textShapeTypedQueries = [][2]string{
 	{"SELECT '0/0A' = '0/A', '{01}' = '{1}', pg_lsn '0/0A' = '0/A', '{01}'::int[] = '{1}'", "f|f|t|t"},
 }
 
+// oneItemQueries have a list with one item, whose value looks like an array: only its
+// declared type tells whether it is one.
+var oneItemQueries = [][2]string{
+	{"SELECT '{[1,3)}'::int4multirange = ANY (ARRAY['{[1,3)}'::int4multirange]), '{[1,3)}'::int4multirange IN ('{[1,3)}'), '{}'::int4multirange <> ALL (ARRAY['{}'::int4multirange])", "t|t|f"},
+	{"SELECT id, m = ANY (ARRAY[m]), m IN (m), d = ANY (ARRAY[d]), d IN (d), m = ANY (ARRAY[d]), m <> ALL (ARRAY[m]) FROM one ORDER BY id", "1|t|t|t|t|t|f;2|t|t|t|t|t|f"},
+	{"SELECT id, j = ANY (ARRAY[j]), j IN (j), t = ANY (ARRAY[t]), t IN (t), '1' = ANY (ARRAY[t]) FROM one ORDER BY id", "1|t|t|t|t|f;2|t|t|t|t|f"},
+	{"SELECT id, 1 = ANY (ARRAY[a]), 3 = ANY (ARRAY[a]), 1 <> ALL (ARRAY[a]), 1 = ANY (a), a IN (a) FROM one ORDER BY id", "1|t|f|f|t|t;2|f|f|t|f|t"},
+	{"SELECT id, 1 = ANY (da), da IN (da), a IN (da) FROM one ORDER BY id", "1|t|t|t;2|f|t|t"},
+	{"SELECT id FROM one WHERE m = ANY (ARRAY['{[1,3)}'::int4multirange])", "1"},
+	{"SELECT a.id, b.id FROM one a JOIN one b ON a.m = ANY (ARRAY[b.m]) ORDER BY 1, 2", "1|1;2|2"},
+}
+
 // The declared types decide how two values compare, not what they look like: with both
 // evaluators, every kind of join, the filter of the nested loop, and kernels.
 func TestTextShapesCompareByType(t *testing.T) {
@@ -116,6 +132,7 @@ func TestTextShapesCompareByType(t *testing.T) {
 		add("sh", col, textShapeQueries)
 	}
 	add("ty", "", textShapeTypedQueries)
+	add("", "", oneItemQueries)
 	on, off := forceJit(t, ctx)
 	joins, scans := useJoinKernels(t, 0), &scanKernels{Provider: testJitProvider}
 	defer func() { nlFilterDisabled = false }()

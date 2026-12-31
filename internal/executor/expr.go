@@ -10227,14 +10227,23 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	return expandInArray(x, rawOut, ctx), nil
 }
 
-// inItemIsScalar reports that the one item in the list of x is not the array of ANY or ALL
-// and has a type whose values can look like an array.
-func inItemIsScalar(x *optimizer.InExpr) bool {
+// inItemIsScalar reports that the one item in the list of x is a value to compare with, even
+// if it looks like an array: it is not the array of ANY or ALL, and its declared type, or the
+// base type of that, is no array type.
+func inItemIsScalar(x *optimizer.InExpr, ctx *Context) bool {
 	if x.Quantified && !x.SplicedArray || len(x.List) != 1 {
 		return false
 	}
-	t, _ := optimizer.ExprResultType(x.List[0])
-	return exprIsCharacterString(x.List[0]) || t.Name == "jsonb" && !t.IsArray
+	t, ok := optimizer.ExprResultType(x.List[0])
+	if !ok || t.Name == "" || t.Name == optimizer.UnknownTypeName {
+		return false
+	}
+	if im, isMem := ctx.Catalog.(*catalog.InMemory); isMem && !t.IsArray {
+		if base, isDomain := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); isDomain {
+			t = base
+		}
+	}
+	return !t.SplitArray().IsArray
 }
 
 // expandInArray expands array-literal elements: a KindString "{...}" in the list is
@@ -10249,7 +10258,7 @@ func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 			if vector && s == "" {
 				return nil
 			}
-			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' && !inItemIsScalar(x) {
+			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' && !inItemIsScalar(x, ctx) {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
 				fraction := ""
