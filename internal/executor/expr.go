@@ -802,8 +802,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isComparisonOpCode(x.Op) && needImages(left, right) && comparesByImage(ctx, x.Left, x.Right) {
 			left, right = pairImages(ctx, x.Left, x.Right, left, right)
 		}
-		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
-			exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right) {
+		if isComparisonOpCode(x.Op) && pairIsText(x.Left, x.Right, left, right) {
 			return binaryTextComparison(x.Op, left, right, declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
 				isUnknownOperand(x.Left), isUnknownOperand(x.Right)), nil
 		}
@@ -975,8 +974,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			return NewBoolDatum(eq.Kind == KindBool && eq.BoolValue() == x.Negated), err
 		}
 		lv, rv = pairImages(ctx, x.Left, x.Right, lv, rv)
-		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
-		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
+		return evalIsDistinctFrom(lv, rv, x.Negated, pairIsText(x.Left, x.Right, lv, rv))
 	}
 	return Datum{}, &ExecError{Code: "XX000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported expression %T", e)}
 }
@@ -9429,7 +9427,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
+			res, err := evalInOp(x, o, vv, ctx)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9453,7 +9451,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
+			res, err := evalInOp(x, o, vv, ctx)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9539,6 +9537,14 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 	return NewBoolDatum(x.Negated), nil
 }
 
+// evalInOp compares the operand of ANY or ALL with one item; neither is NULL.
+func evalInOp(x *optimizer.InExpr, operand, item Datum, ctx *Context) (Datum, error) {
+	if isComparisonOpCode(x.AnyOp) && textShapeAmbiguous(operand, item) && inComparesText(x) {
+		return NewBoolDatum(cmpResult(x.AnyOp, compareText(operand, item))), nil
+	}
+	return evalBinaryCollated(x.AnyOp, operand, item, 0, ctx, x.Collation)
+}
+
 // evalRowConstructorInExpr handles (a, b, ...) IN (SELECT x, y, ... FROM ...)
 // using element-wise 3-valued-logic tuple comparison. M0097-0020.
 func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, error) {
@@ -9616,7 +9622,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 					nCols, len(rightRow)),
 			}
 		}
-		res, err := compareRowValues(rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
+		res, err := compareRowValues(ctx, rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
 			var rbp int64
 			if i < len(innerBP) && innerBP[i] {
 				rbp = 1
@@ -10221,6 +10227,16 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	return expandInArray(x, rawOut, ctx), nil
 }
 
+// inItemIsScalar reports that the one item in the list of x is not the array of ANY or ALL
+// and has a type whose values can look like an array.
+func inItemIsScalar(x *optimizer.InExpr) bool {
+	if x.Quantified && !x.SplicedArray || len(x.List) != 1 {
+		return false
+	}
+	t, _ := optimizer.ExprResultType(x.List[0])
+	return exprIsCharacterString(x.List[0]) || t.Name == "jsonb" && !t.IsArray
+}
+
 // expandInArray expands array-literal elements: a KindString "{...}" in the list is
 // treated as an array of individual text values, matching PostgreSQL's = ANY (array)
 // semantics where the single operand is an array type.
@@ -10233,7 +10249,7 @@ func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 			if vector && s == "" {
 				return nil
 			}
-			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
+			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' && !inItemIsScalar(x) {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
 				fraction := ""
@@ -16226,6 +16242,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			l, r := comparisonOperandsAsBpchar(parser.OpEq, ca, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
 				isUnknownOperand(x.Args[0]), isUnknownOperand(x.Args[1]))
 			l, r = pairImages(ctx, x.Args[0], x.Args[1], l, r)
+			if pairIsText(x.Args[0], x.Args[1], l, r) {
+				if compareText(l, r) == 0 {
+					return NullDatum, nil
+				}
+				return a, nil
+			}
 			eq, err := evalBinary(parser.OpEq, l, r, x.Pos(), ctx)
 			if err != nil {
 				return Datum{}, err
@@ -20379,7 +20401,7 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error) {
 	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isUnknownOperand(l), isUnknownOperand(r))
 	lv, rv = pairImages(ctx, l, r, lv, rv)
-	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
+	return compareDatumPlain(lv, rv, 0, pairIsText(l, r, lv, rv))
 }
 
 // evalRowNullTest implements PostgreSQL's row-valued IS [NOT] NULL semantics

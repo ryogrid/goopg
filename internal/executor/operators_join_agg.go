@@ -5683,7 +5683,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				deduped = st.distinctUserAggRows
 			}
 			var sortErr error
-			compare := newSortCompare(o.ctx, &sortErr)
+			compare, args := newSortCompare(o.ctx, &sortErr), aggArgs(call)
 			// Sort by ORDER BY sort keys when present. When no ORDER BY is given,
 			// sort by the argument values (PostgreSQL's default for DISTINCT
 			// aggregates — ensures deterministic, reproducible order). M0097-0035.
@@ -5729,7 +5729,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 					if bNull {
 						return true
 					}
-					cmp, err := compareDatum(ai, bj, 0)
+					cmp, err := compareValues(o.ctx, ai, bj, 0, exprAt(args, k))
 					if err != nil || cmp == 0 {
 						continue
 					}
@@ -6255,12 +6255,18 @@ func identicalDatum(a, b Datum) bool {
 	return true
 }
 
+// aggArgs are the arguments of an aggregate.
+func aggArgs(call *optimizer.AggregateCall) []optimizer.Expr {
+	args := []optimizer.Expr{call.Arg}
+	if call.Arg2 != nil {
+		args = append(args, call.Arg2)
+	}
+	return append(args, call.ExtraArgs...)
+}
+
 // distinctArgsKey is the key of the arguments of an aggregate with DISTINCT.
 func distinctArgsKey(ctx *Context, call *optimizer.AggregateCall, args []Datum) string {
-	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
-	if call.Arg2 == nil {
-		exprs = append(exprs[:1], call.ExtraArgs...)
-	}
+	exprs := aggArgs(call)
 	var b []byte
 	for i, d := range args {
 		if e := exprAt(exprs, i); e != nil {

@@ -878,12 +878,8 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 	// those branches is skipped, so the result is strings.Compare of the
 	// bpchar-normalised operands, exactly what evalBinary would return.
 	// TPC-H Q10's `l_returnflag = 'R'` took the whole path per row.
-	// M0122-0012 slice 64: the plain pair is decided before the
-	// character-string ambiguity test below — two plain strings are never
-	// textShapeAmbiguous (a uuid needs 32+ bytes, a pg_lsn a '/', a row or
-	// array a leading '(' / '{'), so for them that test, two isValidUUIDStr
-	// scans and a pg_lsn sniff per row, could only answer false. TPC-DS
-	// Q59's seven char(9) `d_day_name = 'Sunday'` arms paid it per row.
+	// Two operands declared as character strings compare as text below in
+	// any case; this shortcut is for them and for a pair of another type.
 	if op.IsComparison() && left.Kind == KindString && right.Kind == KindString {
 		if ls, rs := stringValueInline(&left), stringValueInline(&right); plainCompareString(ls) && plainCompareString(rs) {
 			// comparisonOperandsAsBpchar's rule on the strings themselves:
@@ -901,7 +897,7 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 			return nil
 		}
 	}
-	if n.payload[16]&4 != 0 && textShapeAmbiguous(left, right) {
+	if n.payload[16]&4 != 0 && left.Kind == KindString && right.Kind == KindString {
 		*out = binaryTextComparison(op, left, right,
 			int64(binary.LittleEndian.Uint32(n.payload[8:])), int64(binary.LittleEndian.Uint32(n.payload[12:])),
 			n.payload[16]&1 != 0, n.payload[16]&2 != 0)
@@ -1058,8 +1054,8 @@ func fastBinarySimple(n *ExprNode, op parser.OpCode, left, right *Datum) bool {
 // plainCompareString reports that s can match none of the value sniffs a
 // string comparison makes (compareDatum's KindString arm and
 // evalFastBinaryApply's pg_lsn check): looksLikePgLSN needs a '/',
-// isValidUUIDStr accepts only 32, 36 or 38 bytes, and the row / array
-// comparisons need a leading '(' or '{'. Trimming trailing blanks (the bpchar
+// isValidUUIDStr accepts no less than 32 bytes, and the row / array
+// comparisons need a leading '(', '{' or '['. Trimming trailing blanks (the bpchar
 // normalisation) cannot make a plain string unplain.
 //
 // The '/' test is a byte loop, not strings.IndexByte: the string is under 32
@@ -1068,7 +1064,7 @@ func fastBinarySimple(n *ExprNode, op parser.OpCode, left, right *Datum) bool {
 // state codes per inner row (M0122-0012 slice 90). The loop lets the function
 // inline.
 func plainCompareString(s string) bool {
-	if len(s) >= 32 || (len(s) > 0 && (s[0] == '(' || s[0] == '{')) {
+	if len(s) >= 32 || (len(s) > 0 && (s[0] == '(' || s[0] == '{' || s[0] == '[')) {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
