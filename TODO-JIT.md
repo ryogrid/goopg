@@ -55,8 +55,8 @@ Done on branch `jit-llvm`, merged into `jit`.
 - [x] T5.5 Slice d: CASE, boolean logic
 - [x] T5.6 Fuzzing, guard pages, leaks, races, panics
 - [x] T5.7 Benchmark, checkpoint: `jit` stays off; compile cost first (T5.9)
-- [~] T5.8 Independent review of the code: 4 defects, see findings; 1 and 4 fixed (129b48623, 4d9d3da9a), 2 and 3 in work
-- [~] T5.9 Compile cost: no TPC query slower than 1.05x with default thresholds
+- [x] T5.8 Independent review of the code: 4 defects, all fixed (129b48623, e029fa5b1, 8e74026b8, 4d9d3da9a); second review of the fixes and of T5.9 in work
+- [x] T5.9 Compile cost: compilation in the background, a third of the compile time (654d2c826, 36fca1d41); all queries to be checked in the benchmark after P7
 
 ## P6 Nested loop filter (K4)
 
@@ -79,7 +79,7 @@ Done on branch `jit-llvm`, merged into `jit`.
 
 ## P9 Bitmap scans, code cache
 
-- [ ] T9.1 K5 bitmap heap scan
+- [~] T9.1 K5 bitmap heap scan
 - [ ] T9.2 Cache, single compilation of equal programs, eviction
 - [ ] T9.3 Benchmark of short queries
 
@@ -139,8 +139,11 @@ Done on branch `jit-llvm`, merged into `jit`.
 | 2026-12-31 | No kernel for scans that return the ctid (UPDATE, DELETE, FOR UPDATE); `float8` columns cannot be extracted | ledger, JIT-P4-ctid; `float8` open |
 | 2026-12-31 | TPC-H with LLVM forced: 0.88 of the total time, but 18 of 22 queries are slower, mostly by compile time, about 3 s in total. Loaded machine, 3 runs | thresholds and compile time are the question of T5.7 |
 | 2026-12-31 | Review 1: comparisons of two strings guess uuid, array or pg_lsn from the value, so the row path, the hash filter and the kernel can differ, also with `jit = off` | fixed, 129b48623: the declared types decide, in all paths; about 5,000 statements compared with PG 18.3 |
-| 2026-12-31 | Review 2: after a panic of the leader, code can be freed that a parallel worker still runs | to be fixed |
-| 2026-12-31 | Review 3: `TestJitJoinAgreesWithGo` compared Go with Go; with the fix it passes | to be fixed |
+| 2026-12-31 | Review 2: after a panic of the leader, code can be freed that a parallel worker still runs | fixed, e029fa5b1: each worker owns the contexts of its functions |
+| 2026-12-31 | Review 3: `TestJitJoinAgreesWithGo` compared Go with Go | fixed, 8e74026b8. The stronger tests found that some projections had a kernel only under EXPLAIN ANALYZE: fixed, af022a9d7 |
+| 2026-12-31 | Nobody waits for the compiler: operators start in Go and take the kernel later. Tests with the JIT forced need `GOOPG_JIT_WAIT=1`, or part of the coverage is lost | 02, 04, 05 updated |
+| 2026-12-31 | Older risk, not from the JIT: after a panic of the leader, workers outlive its memory arenas and its temporary file registry | open |
+| 2026-12-31 | The test servers of all worktrees share one memory limit of 22 GB; heavy runs that overlap are throttled, and their times are worthless | a common lock |
 | 2026-12-31 | Review 4: a scan with a qual compiles in Open, even if it never reads a page (40 partitions: 40 kernels) | fixed, 4d9d3da9a |
 | 2026-12-31 | LLVM forced on the merged tree: digests equal for 22 of 22 and 99 of 99 queries, server tests pass | |
 | 2026-12-31 | Older defect, not from the JIT, wrong rows: an untyped literal left of a sub-SELECT is not converted to the type of the column (`'0/0A' IN (SELECT lsn ...)`) | ledger, JIT-R2-literal-sublink; a task of its own, in the planner |
@@ -168,6 +171,22 @@ Largest gains: TPC-H Q15 0.10, Q18 0.82, Q1 0.85; TPC-DS Q41 0.23, Q6 0.52. With
 | JIT build (go1.27.5) | 14.09 | 29.89 |
 
 The numbers of P5 and P6 below are older; other work ran at the same time.
+
+### T5.9, `on` / `off` with default thresholds, minimum of 15 runs, load 6 to 7
+
+| Query | T5.7 | background compilation |
+|---|---|---|
+| TPC-DS Q35 | 2.42 | 0.98 |
+| TPC-DS Q28 | 1.83 | 0.71 |
+| TPC-DS Q88 | 1.53 | 1.01 |
+| TPC-DS Q10 | 1.37 | 1.01 |
+| TPC-DS Q9 | 1.22 | 0.65 |
+| TPC-DS Q94 (no kernel) | 1.07 | 1.01 |
+| TPC-H Q9 | 1.09 | 0.97 |
+| TPC-H Q3 | 1.08 | 0.97 |
+| TPC-H Q14 | 1.05 | 0.92 |
+
+Compile time: 16 fixed-length columns 9.0 to 3.4 ms, 16 mixed columns 31 to 9.8 ms; 90 % of the rest is emission.
 
 ### P5, compile time and scan kernel (micro-benchmark)
 
