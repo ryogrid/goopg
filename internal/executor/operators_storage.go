@@ -1523,10 +1523,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		o.ring = storage.NewScanRing(ctx.Pool, o.rel)
 	}
 	if ctx.jit != nil {
-		if err := o.openJit(); err != nil {
-			o.releaseScanState()
-			return err
-		}
+		o.openJit()
 	}
 	return nil
 }
@@ -1643,13 +1640,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 	o.deferPending = false
 	for {
 		if o.pinned == nil && o.activePage == nil {
-			if o.jit != nil && o.jit.kernel == nil {
-				if o.probeDeferFrom > 0 {
-					o.jit = nil
-				} else if err := o.compileJit(); err != nil {
-					return nil, err
-				}
-			}
 			// Serial: curBlock walks 0..nBlocks-1 locally. Parallel: the
 			// next block is claimed from the shared allocator, so workers
 			// partition the relation between them. advanceBlock() below
@@ -1678,6 +1668,13 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			if o.ctx.Ctx != nil {
 				if err := o.ctx.Ctx.Err(); err != nil {
 					return nil, statementCanceled(err)
+				}
+			}
+			if o.jit != nil && o.jit.kernel == nil {
+				if o.probeDeferFrom > 0 {
+					o.jit = nil
+				} else if err := o.compileJit(); err != nil {
+					return nil, err
 				}
 			}
 			if o.ring != nil {

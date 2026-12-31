@@ -58,18 +58,13 @@ func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info 
 	return p
 }
 
-// openJit is the end of Open. A scan without a qual is compiled at its first page: until
-// then a join can still ask it to defer columns (armDefer).
-func (o *seqScanOp) openJit() error {
-	p := o.jitProgram(o.ctx, o.pfSlab, o.pfIdx, o.colInfo)
-	if p == nil {
-		return nil
+// openJit is the end of Open. The program is compiled at the first page: a scan that is
+// not run or has no page needs no code, and until then a join can still ask a scan
+// without a qual to defer columns (armDefer).
+func (o *seqScanOp) openJit() {
+	if p := o.jitProgram(o.ctx, o.pfSlab, o.pfIdx, o.colInfo); p != nil {
+		o.jit = &scanJit{p: p, owner: o.ctx.jit}
 	}
-	o.jit = &scanJit{p: p, owner: o.ctx.jit}
-	if !o.qualSet {
-		return nil
-	}
-	return o.compileJit()
 }
 
 // prepareJit implements jitPreparer.

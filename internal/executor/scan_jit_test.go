@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -234,6 +235,56 @@ func TestJitScanExplain(t *testing.T) {
 			if want == "" && strings.Contains(out, "JIT") || !strings.Contains(out, want) {
 				t.Errorf("%s%s: want %q in\n%s", analyze, sql, want, out)
 			}
+		}
+	}
+}
+
+// scanKernels counts the kernels for scans.
+type scanKernels struct {
+	jit.Provider
+	compiled atomic.Int64
+}
+
+func (k *scanKernels) Compile(p jit.Program, f jit.Flags, i *jit.Instrumentation) (jit.Code, error) {
+	if p.(*jit.KernelProgram).Kind == jit.KernelScan {
+		k.compiled.Add(1)
+	}
+	return k.Provider.Compile(p, f, i)
+}
+
+// A scan is compiled at its first page: not for an empty partition, nor for one that a
+// LIMIT does not reach.
+func TestJitScanCompiledAtFirstPage(t *testing.T) {
+	ctx := jitProgramFixture(t)
+	runSQL(t, ctx, "CREATE TABLE pt (a int, b int) PARTITION BY RANGE (a)")
+	for i := range 40 {
+		runSQL(t, ctx, fmt.Sprintf("CREATE TABLE pt%d PARTITION OF pt FOR VALUES FROM (%d) TO (%d)", i, i, i+1))
+	}
+	runSQL(t, ctx, "INSERT INTO pt VALUES (3, 1), (5, 1), (5, 2), (7, 1)")
+	k := &scanKernels{Provider: testJitProvider}
+	t.Cleanup(jit.ReplaceProvider(k))
+	ctx.JitSettings = &jit.Settings{Expressions: true, TupleDeforming: true}
+	for _, x := range []struct {
+		sql           string
+		rows, kernels int
+	}{
+		{"SELECT a FROM pt WHERE b = 1", 3, 3},
+		{"SELECT a FROM pt WHERE b = 1 LIMIT 1", 1, 1},
+		{"SELECT a FROM pt WHERE b = 1 AND a = 9", 0, 0},
+		{"SELECT a FROM pt", 4, 3},
+	} {
+		k.compiled.Store(0)
+		advanceStmtCounter(ctx)
+		op, err := buildStatementScoped(planFor(t, ctx, x.sql))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := Run(op, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := int(k.compiled.Load()); len(rows) != x.rows || n != x.kernels {
+			t.Errorf("%s: %d rows and %d kernels, want %d and %d", x.sql, len(rows), n, x.rows, x.kernels)
 		}
 	}
 }
