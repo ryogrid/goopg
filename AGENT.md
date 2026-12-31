@@ -103,6 +103,16 @@ go build ./...                       # whole module
 go build -o bin/goopg ./cmd/goopg    # produce the binary explicitly
 ```
 
+The server with the LLVM JIT provider is a second binary, built from the nested
+module `jit/` (Go 1.27, LLVM 23; `docs/design/jit/01-architecture.md` §4). `./...`
+in the root does not see that module; after a new dependency in the root, run
+`go mod tidy` in `jit/`.
+
+```bash
+scripts/setup-llvm23.sh               # once: LLVM 23 into ~/.local/opt/llvm-23, no root
+scripts/build-goopg-jit.sh            # bin/goopg-jit
+```
+
 ## Test
 
 ```bash

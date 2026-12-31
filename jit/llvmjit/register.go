@@ -1,0 +1,3 @@
+package llvmjit
+
+func init() {}
