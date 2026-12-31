@@ -593,27 +593,34 @@ func (tp *testPage) damage(r *rand.Rand) {
 // fillRealistic fills the page with tuples as they are in a real table: aligned, complete,
 // not toasted. nulls is the percentage of NULLs.
 func (tp *testPage) fillRealistic(r *rand.Rand, columns []jit.Column, nulls int) {
+	tp.fillWith(func(j int) []byte {
+		switch c := columns[j]; c.Kind {
+		case jit.ColumnNumeric:
+			return shortVarlena(encodeNumeric(jit.Decimal{Mantissa: int64(r.Intn(1000000)), Scale: 2}, false))
+		case jit.ColumnText:
+			return shortVarlena([]byte(pick(r, someStrings)))
+		default:
+			return le.AppendUint64(nil, uint64(r.Intn(10000)))[:c.Len]
+		}
+	}, columns, func(j int) bool { return j > 0 && r.Intn(100) < nulls })
+}
+
+// fillWith fills the page with tuples whose column j is value(j), short if it is a
+// varlena, or NULL.
+func (tp *testPage) fillWith(value func(j int) []byte, columns []jit.Column, null func(j int) bool) {
 	at := jit.PageSize
 	for len(tp.rows) < jit.MaxRows {
 		bitmap := make([]byte, (len(columns)+7)/8)
 		var data []byte
 		hasNull := false
 		for j, c := range columns {
-			if j > 0 && r.Intn(100) < nulls {
+			if null(j) {
 				hasNull = true
 				continue
 			}
 			bitmap[j/8] |= 1 << (j % 8)
-			var d []byte
-			switch c.Kind {
-			case jit.ColumnNumeric:
-				d = shortVarlena(encodeNumeric(jit.Decimal{Mantissa: int64(r.Intn(1000000)), Scale: 2}, false))
-			case jit.ColumnText:
-				d = shortVarlena([]byte(someStrings[r.Intn(len(someStrings))]))
-			default:
-				d = le.AppendUint64(nil, uint64(r.Intn(10000)))[:c.Len]
-			}
-			for d[0]&1 == 0 && c.Len < 0 || c.Len > 0 && len(data)%int(c.Align) != 0 {
+			d := value(j)
+			for c.Len > 0 && len(data)%int(c.Align) != 0 {
 				data = append(data, 0)
 			}
 			data = append(data, d...)

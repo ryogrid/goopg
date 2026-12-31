@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -97,6 +98,74 @@ func BenchmarkRun(b *testing.B) {
 				}
 			}
 		}
+	}
+}
+
+// storeSales is the qual of BenchmarkStoreSalesQualBatch of internal/executor:
+//
+//	quantity BETWEEN 1 AND 20 AND sales_price > 10 AND ext_sales_price < 500
+//
+// on tuples with the columns of TPC-DS's store_sales up to ss_ext_sales_price. That
+// benchmark begins with rows that have been deformed.
+func storeSales(t testing.TB) (*jit.KernelProgram, []jit.Value) {
+	i4 := jit.Column{Len: 4, Align: 4, Kind: jit.ColumnInt4}
+	num := jit.Column{Len: -1, Align: 4, Kind: jit.ColumnNumeric}
+	p := jit.KernelProgram{Columns: slices.Concat(slices.Repeat([]jit.Column{i4}, 11), slices.Repeat([]jit.Column{num}, 5))}
+	var values []jit.Value
+	fetched := 0
+	for _, q := range []struct {
+		column int
+		fn     jit.Fn
+		value  jit.Value
+	}{
+		{10, jit.FnGe, jit.Value{Class: jit.ClassInt, Int: 1}},
+		{10, jit.FnLe, jit.Value{Class: jit.ClassInt, Int: 20}},
+		{13, jit.FnGt, jit.Value{Class: jit.ClassDec, Int: 10}},
+		{15, jit.FnLt, jit.Value{Class: jit.ClassDec, Int: 500}},
+	} {
+		if n := q.column + 1; n > fetched {
+			p.Steps = append(p.Steps, jit.Step{Op: jit.EEOP_SCAN_FETCHSOME, Num: n})
+			fetched = n
+		}
+		r := jit.Reg(len(p.Regs))
+		p.Regs = append(p.Regs, q.value.Class, q.value.Class, jit.ClassBool)
+		p.Steps = append(p.Steps,
+			jit.Step{Op: jit.EEOP_SCAN_VAR, Num: q.column, Out: r},
+			jit.Step{Op: jit.EEOP_CONST, Num: len(values), Out: r + 1},
+			jit.Step{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: q.fn, Out: r + 2, Args: [2]jit.Reg{r, r + 1}},
+			jit.Step{Op: jit.EEOP_QUAL, Args: [2]jit.Reg{r + 2}})
+		p.Consts = append(p.Consts, q.value.Const())
+		values = append(values, q.value)
+	}
+	p.Steps = append(p.Steps, jit.Step{Op: jit.EEOP_DONE_RETURN})
+	prog, err := jit.NewKernelProgram(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prog, values
+}
+
+func BenchmarkStoreSales(b *testing.B) {
+	p, values := storeSales(b)
+	tp := newTestPage(b)
+	r := rand.New(rand.NewSource(1))
+	i4 := func(n int) []byte { return le.AppendUint32(nil, uint32(n)) }
+	price := func(n int) []byte {
+		return shortVarlena(encodeNumeric(jit.Decimal{Mantissa: int64(r.Intn(n)), Scale: 2}, false))
+	}
+	tp.fillWith(func(j int) []byte {
+		switch {
+		case j < 10:
+			return i4(r.Intn(100000))
+		case j == 10:
+			return i4(1 + r.Intn(100))
+		case j == 15:
+			return price(100000)
+		}
+		return price(20000)
+	}, p.Columns, func(int) bool { return false })
+	for _, level := range []string{"less", "O3"} {
+		b.Run(level, func(b *testing.B) { benchRun(b, p, values, tp, benchLevels[level]) })
 	}
 }
 
