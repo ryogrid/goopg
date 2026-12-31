@@ -273,8 +273,8 @@ Before, Q1 took 991 ms with force. Compiling, before and after 61b433cea, ms: DS
 | Q97 | 234 | 197 |
 | Q23 | 1793 | 1686 |
 
-That is what had been estimated from the profile (at most 190, 35 and 130 ms for Q59, Q2 and Q23). Q14, Q22, Q31, Q33, Q43, Q47, Q51, Q65, Q70, Q75 and Q78, and Q3, Q5, Q7 to Q10, Q12, Q14 and Q19 of TPC-H, differ by no more than the
-noise of a few percent.
+That is what had been estimated from the profile (at most 190, 35 and 130 ms for Q59, Q2 and Q23). All queries, median of 3 runs, 6c7f5c459 against 466ecb90d with force (TPC-H without Q15): the sum of TPC-DS goes from 26.1 to 25.7 s and
+that of TPC-H from 8.6 to 8.4 s. No query is slower by more than the differences between the two with `off`, where they run the same code.
 
 **Q1 since K2.** Real, but smaller than it looked: 5 servers each, alternating, 8 runs per server, median: 991 ms before K2, 1035 with it, 1000 with K2 and the old `jitDatum`. K2 moved the cases of
 `jitDatum` into `jitScalar`, which is too large to be inlined, so K1 makes one more call and one more copy of a `Datum` per cell, 7 per row. With `jit = off` both binaries execute the same number of instructions. No kernel is offered or refused per page.
