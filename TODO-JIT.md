@@ -12,7 +12,7 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 - [x] T0.3 Agent review of the design: 2 reviews, 40 findings, all worked in (`docs/design/jit/review-20261231.md`)
 - [x] T0.4 PostgreSQL 18.3 with LLVM in a private prefix, as a reference for EXPLAIN and for the gain
 - [x] T0.5 `scripts/jit-bench.sh` (goopg and PG, both workloads; report, digests)
-- [ ] T0.6 Baseline: TPC-H and TPC-DS, goopg; PG with JIT off and on
+- [~] T0.6 Baseline: done but for PG on TPC-DS, stopped after 73 of 99 queries; the owner wants the next full measurement after P7
 
 ## P1 Second build
 
@@ -21,7 +21,7 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 - [x] T1.3 Nested module `jit/`, `scripts/setup-llvm23.sh`, `scripts/build-goopg-jit.sh` (starts under `env -i`), licence notice
 - [x] T1.4 One helper for the server binary in tests and scripts
 - [x] T1.5 Hooks count `jit/` as code; `scripts/jit-gate.sh`; nightly stage
-- [ ] T1.6 JIT binary with `jit = off` against the default binary: tests and speed
+- [x] T1.6 JIT binary with `jit = off` against the default binary: not slower
 
 ## P2 Provider-independent layer
 
@@ -54,13 +54,15 @@ Done on branch `jit-llvm`, merged into `jit`.
 - [x] T5.4 Slice c: strings and IN
 - [x] T5.5 Slice d: CASE, boolean logic
 - [x] T5.6 Fuzzing, guard pages, leaks, races, panics
-- [ ] T5.7 Benchmark, checkpoint
+- [x] T5.7 Benchmark, checkpoint: `jit` stays off; compile cost first (T5.9)
+- [~] T5.8 Independent review of the code: 4 defects, see findings; to be fixed
+- [~] T5.9 Compile cost: no TPC query slower than 1.05x with default thresholds
 
 ## P6 Nested loop filter (K4)
 
 - [x] T6.1 Instead of a Go loop over column blocks: a hash filter for join filters with an equality, in every build (`join_nl_filter.go`)
 - [x] T6.2 Native kernel for the other join filters, after 65,536 pairs (`join_nl_jit.go`)
-- [~] T6.3 Benchmark: first numbers below; to be repeated on a quiet machine with T5.7
+- [x] T6.3 Benchmark
 
 ## P7 Plain aggregates (K2)
 
@@ -136,10 +138,35 @@ Done on branch `jit-llvm`, merged into `jit`.
 | 2026-12-31 | Kernels that only filter: 0.84 of the time if 1 % of the rows pass, 1.03 to 1.06 if half or all do. First condition not compiled (LIKE): 1.10 if 1 % pass, 0.71 if all do | decide at the checkpoint, T5.7 |
 | 2026-12-31 | No kernel for scans that return the ctid (UPDATE, DELETE, FOR UPDATE); `float8` columns cannot be extracted | ledger, JIT-P4-ctid; `float8` open |
 | 2026-12-31 | TPC-H with LLVM forced: 0.88 of the total time, but 18 of 22 queries are slower, mostly by compile time, about 3 s in total. Loaded machine, 3 runs | thresholds and compile time are the question of T5.7 |
+| 2026-12-31 | Review 1: comparisons of two strings guess uuid, array or pg_lsn from the value, so the row path, the hash filter and the kernel can differ, also with `jit = off` | compare by declared type |
+| 2026-12-31 | Review 2: after a panic of the leader, code can be freed that a parallel worker still runs | to be fixed |
+| 2026-12-31 | Review 3: `TestJitJoinAgreesWithGo` compared Go with Go; with the fix it passes | to be fixed |
+| 2026-12-31 | Review 4: a scan with a qual compiles in Open, even if it never reads a page (40 partitions: 40 kernels) | compile at the first page |
+| 2026-12-31 | LLVM forced on the merged tree: digests equal for 22 of 22 and 99 of 99 queries, server tests pass | |
 
 ## Benchmarks
 
-Preliminary: the machine was not quiet, other work ran at the same time. T0.6 and T5.7 replace these numbers.
+### T5.7, quiet machine, 773bc7e30, GOAMD64=v3, sum of the minimum of 5 runs (PG: 3), s
+
+`on` has the default thresholds.
+
+| Engine, workload | off | on | force | JIT used by `on` | slower than 1.05x with `on` |
+|---|---|---|---|---|---|
+| goopg, TPC-H SF1 | 13.58 | 10.11 | 12.39 | 11 of 22 | Q9 1.09, Q3 1.08, Q14 1.05 |
+| goopg, TPC-DS SF0.25 | 29.27 | 28.69 | 36.30 | 12 of 99 | Q35 2.42, Q28 1.83, Q88 1.53, Q10 1.37, Q9 1.22, Q94 1.07 |
+| PG 18.3, TPC-H SF1 | 9.04 | 8.90 | 12.94 | 11 of 22 | Q3 1.06, Q10 1.06 |
+
+Largest gains: TPC-H Q15 0.10, Q18 0.82, Q1 0.85; TPC-DS Q41 0.23, Q6 0.52. Without Q15 the gain on TPC-H is 6 %.
+
+`jit = off`, sum of the minimum of 2 x 3 runs, s:
+
+| Binary | TPC-H | TPC-DS |
+|---|---|---|
+| before the JIT work (9b8b50af7) | 14.77 | 40.45 |
+| default build | 14.36 | 30.70 |
+| JIT build (go1.27.5) | 14.09 | 29.89 |
+
+The numbers of P5 and P6 below are older; other work ran at the same time.
 
 ### P5, compile time and scan kernel (micro-benchmark)
 
