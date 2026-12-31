@@ -43,7 +43,7 @@ type kernel struct {
 
 	// Of the current row.
 	index                    value // i64
-	nsel                     value // its entry of the selection vector, i64
+	nsel                     value // its entry of the selection vector, or the rows passed; i64
 	natts, bitmap, data, end value // of jit.Row, i64
 	pass, reject, redo       ir.Block
 }
@@ -116,25 +116,42 @@ func compileKernel(mod *ir.Module, p *jit.KernelProgram, name string, level optL
 	}
 	index := func() value { return e.Trunc(i, e.i16, "") }
 	e.MoveToEnd(k.pass)
-	sel(index())
+	agg := p.Kind == jit.KernelAgg
+	if agg {
+		e.Br(next)
+	} else {
+		sel(index())
+	}
 	e.MoveToEnd(k.redo)
-	sel(e.Or(index(), e.ctx.ConstInt(e.i16, jit.SelRedo), ""))
+	if agg {
+		e.Br(done)
+	} else {
+		sel(e.Or(index(), e.ctx.ConstInt(e.i16, jit.SelRedo), ""))
+	}
 	e.MoveToEnd(k.reject)
 	e.Br(next)
 
 	e.MoveToEnd(next)
-	nselNext := e.phi(edge{selected, k.pass}, edge{selected, k.redo}, edge{k.nsel, k.reject})
+	ways := []edge{{selected, k.pass}, {k.nsel, k.reject}}
+	if !agg {
+		ways = append(ways, edge{selected, k.redo})
+	}
+	nselNext := e.phi(ways...)
 	iNext := e.add(i.Value, e.c(1))
 	e.CondBr(e.cmp(llvm.IntULT, iNext, count), loop, done)
 	cycle(i, edge{first, start}, edge{iNext, next})
 	cycle(nsel, edge{nsel0, start}, edge{nselNext, next})
 
 	e.MoveToEnd(done)
-	n := e.phi(edge{nsel0, start}, edge{nselNext, next})
+	ways = []edge{{nsel0, start}, {nselNext, next}}
+	stops := []edge{{count, start}, {count, next}}
+	if agg {
+		ways, stops = append(ways, edge{k.nsel, k.redo}), append(stops, edge{i.Value, k.redo})
+	}
+	n, stop := e.phi(ways...), e.Trunc(e.phi(stops...), e.i32, "")
 	e.Store(e.Trunc(n, e.i32, ""), header(stateNSel)).SetAlign(4)
-	count32 := e.Trunc(count, e.i32, "")
-	e.Store(count32, header(stateStop)).SetAlign(4)
-	e.Ret(count32)
+	e.Store(stop, header(stateStop)).SetAlign(4)
+	e.Ret(stop)
 
 	e.MoveToEnd(k.once)
 	e.Br(start)

@@ -56,6 +56,13 @@ func (o *seqScanOp) jitProgram(ctx *Context, slab exprTreeSlab, idx int32, info 
 	case catalog.TypeRelationId, catalog.AttributeRelationId, catalog.PgDatabaseRelationOID, catalog.LargeObjectMetadataRelationId:
 		return nil
 	}
+	if o.agg != nil {
+		p, refused := planAggProgram(ctx, slab, idx, o.qual, o.cols, info, o.agg)
+		if p != nil {
+			return p
+		}
+		jit.Logger().Debug("no JIT kernel for the aggregate over a sequential scan", "table", o.tbl.Name, "refused", refused)
+	}
 	read := make([]bool, len(o.cols))
 	for i := range seqScanSurvivorWidth(o.deformBound, len(o.cols)) {
 		read[i] = (o.readCols == nil || i < len(o.readCols) && o.readCols[i]) && !o.cols[i].Dropped
@@ -178,13 +185,13 @@ func (o *seqScanOp) closeJit() {
 		s.owner.FreeBlock(s.state)
 	}
 	if s.kernel != nil {
-		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
+		jit.Logger().Debug("JIT kernel of a sequential scan", "table", o.tbl.Name, "aggregates", len(s.p.prog.Aggs), "passed", s.passed, "rejected", s.rejected, "redone", s.redone)
 	}
 }
 
 // judge runs the kernel for the tuples of a page.
 func (s *scanJit) judge(page storage.Page, vis []visibleTuple) {
-	s.judged = s.usable && len(vis) > 0 && len(vis) <= jit.MaxRows
+	s.judged = s.usable && !s.p.agg && len(vis) > 0 && len(vis) <= jit.MaxRows
 	if s.judged {
 		s.sel, s.selAt = s.state.Run(page, unsafe.Pointer(&vis[0]), 0, len(vis)), 0
 	}
@@ -195,6 +202,9 @@ func (s *scanJit) judge(page storage.Page, vis []visibleTuple) {
 // there is none on this page.
 func (o *seqScanOp) nextJudged() (pageVerdict, error) {
 	s := o.jit
+	if s.p.agg {
+		return o.absorb()
+	}
 	if !s.judged {
 		s.clean = false
 		return pageUnknown, nil

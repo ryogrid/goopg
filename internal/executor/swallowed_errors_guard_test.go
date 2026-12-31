@@ -33,6 +33,7 @@ var allowedSwallows = map[string]string{
 	"pgindex_exprkey.go:expressionKeyDetail":      "text of an error that is being reported",
 	"operators_storage.go:extractGinSearchKeys":   "the filter reports it; the whole relation is locked",
 	"series_estimate.go:estimateSeriesRows":       "estimate",
+	"jit_compile.go:cast":                         "no kernel then; the ordinary code raises it when a tuple gets there",
 	"jit_compile.go:loadJitParams":                "the operator does without the kernel; its qual fails when it runs",
 }
 

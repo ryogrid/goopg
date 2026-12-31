@@ -39,7 +39,8 @@ func planJoinProgram(ctx *Context, qual optimizer.Expr, cols []catalog.Column, l
 		return nil, "no condition"
 	}
 	p := &joinProgram{lw: lw, whole: true}
-	b := &jitBuilder{ctx: ctx, cols: cols, info: ctx.resolveColTypes(cols), loaded: map[int]jit.Reg{}, kinds: make([]jit.ColumnKind, len(cols)), join: p}
+	b := newJitBuilder(ctx, cols, ctx.resolveColTypes(cols))
+	b.join = p
 	b.prog.Kind = jit.KernelJoin
 	var walk func(e optimizer.Expr, idx int32)
 	walk = func(e optimizer.Expr, idx int32) {

@@ -12,8 +12,8 @@ import (
 // supports reports whether compileExpr can translate all of p, which is so for every valid
 // program with the kinds and operations that there are today.
 func supports(p *jit.KernelProgram) bool {
-	return p.Kind <= jit.KernelJoin &&
-		!slices.ContainsFunc(p.Steps, func(s jit.Step) bool { return s.Op > jit.EEOP_SCALARARRAYOP })
+	return p.Kind <= jit.KernelAgg &&
+		!slices.ContainsFunc(p.Steps, func(s jit.Step) bool { return s.Op > jit.EEOP_AGG_PLAIN_TRANS })
 }
 
 // regValue is the content of a register: resvalue and resnull of a step. PostgreSQL has
@@ -37,6 +37,7 @@ type exprState struct {
 	*kernel
 	*deform
 	regs    []regValue
+	aggs    []aggState // the new states
 	lastUse []int      // of each register, the last step that reads it
 	output  []bool     // the registers that no step reads and one step sets
 	blocks  []ir.Block // of each step that is jumped to
@@ -55,7 +56,7 @@ func (k *kernel) compileExpr(bitmap bitmapKind) {
 	p := k.p
 	x := &exprState{
 		kernel: k, deform: k.newDeform(bitmap), regs: make([]regValue, len(p.Regs)), lastUse: make([]int, len(p.Regs)),
-		output: make([]bool, len(p.Regs)), blocks: make([]ir.Block, len(p.Steps)), ways: make([][]way, len(p.Steps)),
+		aggs: make([]aggState, len(p.Aggs)), output: make([]bool, len(p.Regs)), blocks: make([]ir.Block, len(p.Steps)), ways: make([][]way, len(p.Steps)),
 	}
 	sets := make([]int, len(p.Regs))
 	for i := range p.Steps {
@@ -144,6 +145,7 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 	switch s.Op {
 	case jit.EEOP_DONE_RETURN:
 		x.storeResults()
+		x.storeAggs()
 		x.Br(x.pass)
 		return false
 
@@ -205,6 +207,9 @@ func (x *exprState) step(s *jit.Step, i int) (goesOn bool) {
 		next := x.block("")
 		x.CondBr(x.is(arg(0), true), next, x.reject)
 		x.MoveToEnd(next)
+
+	case jit.EEOP_AGG_PLAIN_TRANS:
+		x.transition(s)
 
 	case jit.EEOP_NULLTEST_ISNULL:
 		set(regValue{null: x.no, val: arg(0).null})
@@ -376,6 +381,9 @@ func (x *exprState) callFn1(s *jit.Step, class jit.Class, a *regValue) regValue 
 	switch s.Fn {
 	case jit.FnIntToDec:
 		return regValue{null: a.null, val: a.val, aux: x.c32(0)}
+	case jit.FnIntToInt:
+		x.unless(x.and(x.not(a.null), x.beyond(a.val, s.Width)), x.redo)
+		return *a
 	case jit.FnNeg:
 		v := x.arithmetic("ssub", class, s.Width, a.null, x.c(0), a.val)
 		v.aux = a.aux
@@ -412,13 +420,21 @@ func overflowOp(f jit.Fn) string {
 // where an overflow means nothing.
 func (x *exprState) arithmetic(op string, class jit.Class, width uint8, null, a, b value) regValue {
 	r, bad := x.withOverflow(op, a, b)
-	if class == jit.ClassInt && width < 8 {
-		t := x.i16
-		if width == 4 {
-			t = x.i32
-		}
-		bad = x.or(bad, x.cmp(llvm.IntNE, x.SExt(x.Trunc(r, t, ""), x.i64, ""), r))
+	if class == jit.ClassInt {
+		bad = x.or(bad, x.beyond(r, width))
 	}
 	x.unless(x.and(bad, x.not(null)), x.redo)
 	return regValue{null: null, val: r}
+}
+
+// beyond reports whether v is no value of an integer type of the given width.
+func (x *exprState) beyond(v value, width uint8) value {
+	t := x.i16
+	switch width {
+	case 8:
+		return x.no
+	case 4:
+		t = x.i32
+	}
+	return x.cmp(llvm.IntNE, x.SExt(x.Trunc(v, t, ""), x.i64, ""), v)
 }

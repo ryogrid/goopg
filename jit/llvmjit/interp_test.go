@@ -148,6 +148,9 @@ func compare(t testing.TB, p *jit.KernelProgram, values []jit.Value, v variant) 
 // what is not to be written.
 func (c *comparison) run(tp *testPage, first, count int) (v verdicts) {
 	c.t.Helper()
+	if c.p.Kind == jit.KernelAgg {
+		return c.runAgg(tp, first, count)
+	}
 	l := c.p.Layout()
 	for _, s := range c.spies {
 		for i := range s.block[l.Sel:l.Data] {
@@ -173,6 +176,35 @@ func (c *comparison) run(tp *testPage, first, count int) (v verdicts) {
 		}
 	}
 	return v
+}
+
+// runAgg has both aggregate the rows, and go on behind each redo row. The states stay from
+// one call to the next.
+func (c *comparison) runAgg(tp *testPage, first, count int) (v verdicts) {
+	c.t.Helper()
+	rows := unsafe.Pointer(unsafe.SliceData(tp.rows))
+	v.rows = count - first
+	for {
+		stop, passed := c.want.RunAgg(tp.page, rows, first, count)
+		if got, n := c.got.RunAgg(tp.page, rows, first, count); got != stop || n != passed || !bytes.Equal(c.spies[0].block, c.spies[1].block) {
+			c.t.Fatalf("%s: rows %d to %d: stop %d, %d passed, states %+v; want %d, %d, %+v\ncolumns %+v\n%s", c.name, first, count,
+				got, n, c.got.Aggs(), stop, passed, c.want.Aggs(), c.p.Columns, c.p)
+		}
+		v.pass += passed
+		if stop == count {
+			return v
+		}
+		v.redo++
+		first = stop + 1
+	}
+}
+
+func (c *comparison) setStates(states []jit.AggState) {
+	if len(states) == 0 {
+		return
+	}
+	copy(c.want.Aggs(), states)
+	copy(c.got.Aggs(), states)
 }
 
 func (c *comparison) difference(tp *testPage, want, got []uint16) string {
@@ -205,7 +237,15 @@ func (c *comparison) difference(tp *testPage, want, got []uint16) string {
 
 // TestRandomPrograms is the main test: random programs, on tuples as they are stored, and
 // after damage to them. GOOPG_JIT_PROGRAMS is their number for a longer run.
-func TestRandomPrograms(t *testing.T) {
+func TestRandomPrograms(t *testing.T) { randomRuns(t, randomProgram) }
+
+// TestRandomAggregates is the same with aggregates. A row of which only the transition of
+// one overflows must leave the states of all as they are.
+func TestRandomAggregates(t *testing.T) { randomRuns(t, randomAgg) }
+
+type programs func(*rand.Rand, shape) (jit.KernelProgram, []jit.Value)
+
+func randomRuns(t *testing.T, program programs) {
 	n := 800
 	if testing.Short() {
 		n = 60
@@ -221,7 +261,7 @@ func TestRandomPrograms(t *testing.T) {
 			t.Run(fmt.Sprint(g), func(t *testing.T) {
 				t.Parallel()
 				for i := range n / groups {
-					a, b := randomRun(t, int64(groups*i+g))
+					a, b := randomRun(t, program, int64(groups*i+g))
 					mu.Lock()
 					sound.add(a)
 					damaged.add(b)
@@ -240,13 +280,13 @@ func TestRandomPrograms(t *testing.T) {
 }
 
 // randomRun compares one random program, compiled in two ways.
-func randomRun(t *testing.T, seed int64) (sound, damaged verdicts) {
+func randomRun(t *testing.T, program programs, seed int64) (sound, damaged verdicts) {
 	r := rand.New(rand.NewSource(seed))
 	sh := shape{columns: 12, conjuncts: 3, depth: 3, results: 6}
 	if r.Intn(20) == 0 {
 		sh = shape{columns: jit.MaxColumns, conjuncts: 5, depth: 4, results: jit.MaxResults}
 	}
-	kp, values := randomProgram(r, sh)
+	kp, values := program(r, sh)
 	p, err := jit.NewKernelProgram(kp)
 	if err != nil {
 		t.Fatalf("seed %d: %v", seed, err)
@@ -266,7 +306,12 @@ func randomRun(t *testing.T, seed int64) (sound, damaged verdicts) {
 			if r.Intn(3) == 0 {
 				first = r.Intn(len(tp.rows))
 			}
+			states := make([]jit.AggState, len(p.Aggs))
+			for i, a := range p.Aggs {
+				states[i] = randomState(r, a)
+			}
 			for _, c := range comparisons {
+				c.setStates(states)
 				sound.add(c.run(tp, first, len(tp.rows)))
 			}
 			tp.damage(r)
@@ -289,7 +334,7 @@ func FuzzKernel(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, seed int64, changes []byte) {
 		r := rand.New(rand.NewSource(seed))
-		kp, values := randomProgram(r, shape{columns: 8, conjuncts: 2, depth: 3, results: 4})
+		kp, values := []programs{randomProgram, randomAgg}[uint64(seed)%2](r, shape{columns: 8, conjuncts: 2, depth: 3, results: 4})
 		p, err := jit.NewKernelProgram(kp)
 		if err != nil {
 			t.Fatal(err)

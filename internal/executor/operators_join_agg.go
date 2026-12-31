@@ -2457,6 +2457,8 @@ type aggregateOp struct {
 	rows []Row
 	idx  int
 
+	jit *aggJit // nil if no kernel can do the transitions
+
 	// hashed is set by Open for one grouping set that is hashed (hashesOneSet).
 	hashed *hashAgg
 
@@ -2957,10 +2959,18 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	}
 	rowSeq := 0
 	var onlyGroup *groupRuntime // of an aggregation without columns to group by
+	if o.jit != nil {
+		o.jit.group = founded[0]
+	}
 
 	for {
 		slot, err := o.child.Next()
 		if err == EOF {
+			if o.jit != nil {
+				if err := o.jit.take(); err != nil {
+					return err
+				}
+			}
 			break
 		}
 		if err != nil {

@@ -34,7 +34,7 @@ func runScan(t *testing.T, ctx *Context, sql string, limit int, borrow bool, nex
 		return r, nil
 	}
 	o := scans[0]
-	o.borrowRows = borrow
+	o.borrowRows, o.agg = borrow, nil
 	removed := int64(0)
 	o.setFilterRemoveCounter(&removed)
 	for range 2 {
@@ -319,7 +319,9 @@ func TestJitScanExplain(t *testing.T) {
 	for sql, want := range map[string]string{
 		"SELECT i4 FROM jq WHERE n > 1":                         "Functions: 2",
 		"SELECT i4 FROM jq":                                     "Functions: 2",
-		"SELECT count(*) FROM jq":                               "",
+		"SELECT count(*) FROM jq":                               "Functions: 1",
+		"SELECT count(*) FROM jq WHERE i4 = 1":                  "Functions: 3",
+		"SELECT max(f) FROM jq":                                 "",
 		"SELECT i4 FROM jq WHERE x LIKE 'a%'":                   "Functions: 2",
 		"SELECT i4 FROM jq a WHERE i4 > (SELECT max(b) FROM w)": "Functions: 4",
 		"SELECT f FROM jq":                                      "",

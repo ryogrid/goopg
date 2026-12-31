@@ -162,6 +162,53 @@ func BenchmarkStoreSales(b *testing.B) {
 	benchRun(b, p, values, tp)
 }
 
+// BenchmarkAgg is a part of the aggregates of TPC-DS Q28 and TPC-H Q1: count(*), the sums of
+// a quantity and of price * (1 - discount), and min(price), over all rows.
+func BenchmarkAgg(b *testing.B) {
+	num := jit.Column{Len: -1, Align: 4, Kind: jit.ColumnNumeric}
+	one := jit.Value{Class: jit.ClassDec, Int: 1}
+	kp := jit.KernelProgram{
+		Kind:    jit.KernelAgg,
+		Columns: []jit.Column{{Len: 4, Align: 4, Kind: jit.ColumnInt4}, num, num},
+		Consts:  []jit.Const{one.Const()},
+		Regs:    []jit.Class{jit.ClassInt, jit.ClassDec, jit.ClassDec, jit.ClassDec, jit.ClassDec, jit.ClassDec},
+		Steps: []jit.Step{
+			{Op: jit.EEOP_SCAN_FETCHSOME, Num: 3},
+			{Op: jit.EEOP_SCAN_VAR, Out: 0, Num: 0},
+			{Op: jit.EEOP_SCAN_VAR, Out: 1, Num: 1},
+			{Op: jit.EEOP_SCAN_VAR, Out: 2, Num: 2},
+			{Op: jit.EEOP_CONST, Out: 3},
+			{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnSub, Out: 4, Args: [2]jit.Reg{3, 2}},
+			{Op: jit.EEOP_FUNCEXPR_STRICT_2, Fn: jit.FnMul, Out: 5, Args: [2]jit.Reg{1, 4}},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 0},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 1, Args: [2]jit.Reg{0}},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 2, Args: [2]jit.Reg{5}},
+			{Op: jit.EEOP_AGG_PLAIN_TRANS, Num: 3, Args: [2]jit.Reg{1}},
+			{Op: jit.EEOP_DONE_RETURN},
+		},
+		Aggs: []jit.Agg{{Fn: jit.AggCountStar}, {Fn: jit.AggSum, Class: jit.ClassInt}, {Fn: jit.AggSum, Class: jit.ClassDec}, {Fn: jit.AggMin, Class: jit.ClassDec}},
+	}
+	p, err := jit.NewKernelProgram(kp)
+	if err != nil {
+		b.Fatal(err)
+	}
+	r := rand.New(rand.NewSource(1))
+	price := func(n int) []byte {
+		return shortVarlena(encodeNumeric(jit.Decimal{Mantissa: int64(r.Intn(n)), Scale: 2}, false))
+	}
+	tp := newTestPage(b)
+	tp.fillWith(func(j int) []byte {
+		switch j {
+		case 0:
+			return le.AppendUint32(nil, uint32(r.Intn(100)))
+		case 1:
+			return price(100000)
+		}
+		return price(11)
+	}, p.Columns, func(int) bool { return false })
+	benchRun(b, p, []jit.Value{one}, tp)
+}
+
 func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPage) {
 	c, err := testSessions()[0].compile(p, flagsLess, new(jit.Instrumentation))
 	if err != nil {
@@ -176,7 +223,12 @@ func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPa
 	rows := unsafe.Pointer(&tp.rows[0])
 	b.ResetTimer()
 	for range b.N {
-		st.Run(tp.page, rows, 0, len(tp.rows))
+		if p.Kind == jit.KernelAgg {
+			clear(st.Aggs())
+			st.RunAgg(tp.page, rows, 0, len(tp.rows))
+		} else {
+			st.Run(tp.page, rows, 0, len(tp.rows))
+		}
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(len(tp.rows)), "ns/row")
 }

@@ -109,7 +109,7 @@ func (s jitSession) run(q string, args ...any) (out []string) {
 var (
 	jitFunctionsLine = regexp.MustCompile(`Functions: (\d+)`)
 	jitMasked        = regexp.MustCompile(`"(?:JIT:| +(?:Functions|Options|Timing): |Planning Time|Execution Time|Planning:)[^"]*" ?$| Memory Usage: \d+kB|\(cost=[^)]*\)`)
-	jitKernelLog     = regexp.MustCompile(`JIT kernel of a sequential scan.* passed=(\d+) rejected=(\d+) redone=(\d+)`)
+	jitKernelLog     = regexp.MustCompile(`JIT kernel of a sequential scan.* aggregates=(\d+) passed=(\d+) rejected=(\d+) redone=(\d+)`)
 )
 
 // explain has the plan of a statement with its row counts, and how many functions the JIT
@@ -139,17 +139,27 @@ func jitKernels(t *testing.T, c *cluster.Cluster) int {
 // jitTuples sums up what the kernels have done so far, from the server's log.
 func jitTuples(t *testing.T, c *cluster.Cluster) (passed, rejected, redone int) {
 	t.Helper()
+	passed, rejected, redone, _ = jitTuplesAggregated(t, c)
+	return passed, rejected, redone
+}
+
+// jitTuplesAggregated also has how many of the passed tuples a kernel has aggregated.
+func jitTuplesAggregated(t *testing.T, c *cluster.Cluster) (passed, rejected, redone, aggregated int) {
+	t.Helper()
 	log, err := os.ReadFile(c.LogPath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range jitKernelLog.FindAllSubmatch(log, -1) {
 		for i, n := range []*int{&passed, &rejected, &redone} {
-			v, _ := strconv.Atoi(string(m[i+1]))
+			v, _ := strconv.Atoi(string(m[i+2]))
 			*n += v
+			if i == 0 && string(m[1]) != "0" {
+				aggregated += v
+			}
 		}
 	}
-	return passed, rejected, redone
+	return passed, rejected, redone, aggregated
 }
 
 const jitScanTables = `
@@ -365,6 +375,42 @@ func TestJitScan(t *testing.T) {
 		}, "none"},
 		{"sample", []string{"SELECT count(*), sum(id) FROM js TABLESAMPLE SYSTEM (50) REPEATABLE (7) WHERE a > 5"}, "none"},
 		{"serializable", []string{"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SELECT id FROM js WHERE a = 17"}, ""},
+		{"aggregates", []string{
+			"SELECT count(*), count(a), count(t), sum(a), avg(a), min(a), max(a) FROM js",
+			"SELECT sum(b), avg(b), max(b), sum(s), min(s), sum(n), avg(n), min(n), max(n) FROM js WHERE a > 5",
+			"SELECT min(d), max(d), min(ts), max(ts) FROM js WHERE o",
+			"SELECT sum(n * (1 - n)), avg(n * a), sum(-n), sum(a + s) FROM js",
+			"SELECT sum(CASE WHEN a > 50 THEN n ELSE 0 END), sum(CASE WHEN o THEN 1 ELSE 0 END), sum(coalesce(n, 0)), sum(a::numeric / 1) FROM js WHERE id > 5",
+			"SELECT count(*) FILTER (WHERE a > 50), sum(n) FILTER (WHERE o), min(d) FILTER (WHERE t IS NULL) FROM js",
+			"SELECT count(*), sum(a), avg(n), max(d) FROM js WHERE a > 1000",
+			"SELECT avg(n) * 2 + sum(a) / 3 FROM js WHERE a < 20 HAVING count(*) > 5",
+			"SELECT sum(x), count(y) FROM (SELECT a * 2 AS x, t AS y FROM js WHERE id < 4000 OFFSET 0) z",
+		}, ""},
+		{"DISTINCT, float, ORDER BY", []string{
+			"SELECT count(DISTINCT a), sum(a) FROM js", "SELECT sum(f) FROM js", "SELECT string_agg(v, ',' ORDER BY id) FROM js WHERE a = 1",
+			"SELECT stddev(a), sum(a) FROM js", "SELECT max(t), sum(a) FROM js", "SELECT sum(n / 3) FROM js", "SELECT count(js) FROM js WHERE a = 3",
+			"SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a) FROM js", "SELECT sum(a) FROM js WHERE t LIKE '%9'",
+		}, "some"},
+		{"aggregates of large numbers", []string{
+			"SELECT sum(n), avg(n), min(n), max(n), count(*) FROM wide", "SELECT sum(n), max(n) FROM wide WHERE n <> 'NaN'", "SELECT sum(b)::text, avg(b) FROM edge",
+			"SELECT sum(b::numeric * 1000000007) FROM js",
+		}, ""},
+		{"overflow in an aggregate", []string{"SELECT count(*), sum(i + 1) FROM edge"}, ""},
+		{"rescan of an aggregate", []string{
+			"SELECT k, (SELECT sum(n) FROM js WHERE a = k), (SELECT count(*) FROM js WHERE v = name) FROM small",
+			"SELECT id, (SELECT sum(x.i + 2147482700) FROM edge x WHERE x.i < 2000 AND x.id > y.id) FROM edge y WHERE id > 940",
+		}, ""},
+		{"generic plan of an aggregate", []string{
+			"SET LOCAL plan_cache_mode = force_generic_plan",
+			"PREPARE p(int, numeric) AS SELECT count(*), sum(n + $2) FROM js WHERE a < $1",
+			"EXECUTE p(20, 1.5)", "EXECUTE p(99, 1e30)", "EXECUTE p(NULL, 1)", "EXECUTE p(50, NULL)", "EXECUTE p(50, 'NaN')",
+		}, ""},
+		{"parallel aggregates", []string{
+			"SET LOCAL parallel_setup_cost = 0", "SET LOCAL parallel_tuple_cost = 0", "SET LOCAL min_parallel_table_scan_size = 0",
+			"SET LOCAL max_parallel_workers_per_gather = 3",
+			"SELECT count(*), sum(a), avg(n), min(d), max(ts), sum(n) FILTER (WHERE o) FROM js WHERE id > 7",
+			"SELECT sum(n), min(n), count(n) FROM wide", "SELECT sum(b)::text, avg(b) FROM edge", "SELECT sum(i + 1) FROM edge",
+		}, "parallel"},
 		{"cancel", []string{
 			"SET LOCAL statement_timeout = 300", "SELECT count(*) FROM js x, js y, js z WHERE x.a + y.a + z.a > 5 AND x.id > 3",
 		}, "error"},
@@ -412,7 +458,7 @@ func TestJitScan(t *testing.T) {
 				}
 				return results, functions
 			}
-			passed, rejected, redone := jitTuples(t, c)
+			passed, rejected, redone, aggregated := jitTuplesAggregated(t, c)
 			want, n := run(false)
 			p, j, d := jitTuples(t, c)
 			if n != 0 || p != passed || j != rejected || d != redone {
@@ -423,6 +469,12 @@ func TestJitScan(t *testing.T) {
 			t.Logf("%d passed, %d rejected, %d redone", passed-p, rejected-j, redone-d)
 			if used := passed+rejected+redone > p+j+d; used == (tc.mode == "none") {
 				t.Errorf("kernels have run: %v", used)
+			}
+			switch _, _, _, now := jitTuplesAggregated(t, c); {
+			case strings.Contains(tc.name, "aggregate") && now == aggregated:
+				t.Error("no kernel has aggregated")
+			case strings.HasPrefix(tc.name, "DISTINCT") && now > aggregated:
+				t.Errorf("kernels have aggregated %d rows", now-aggregated)
 			}
 			if len(got) != len(want) {
 				t.Fatalf("%d statements with JIT, %d without", len(got), len(want))
@@ -435,7 +487,7 @@ func TestJitScan(t *testing.T) {
 					t.Errorf("%s: with JIT\n%s\nwithout\n%s", w.q, strings.Join(got[i].plan, "\n"), strings.Join(w.plan, "\n"))
 				}
 			}
-			for _, bad := range [][2]string{{"overflow", "22003"}, {"overflow of bigint", "22003"}, {"overflow before division", "22012"}, {"division before overflow", "22012"}, {"division after overflow in the row", "22003"}, {"cancel", "57014"}} {
+			for _, bad := range [][2]string{{"overflow", "22003"}, {"overflow of bigint", "22003"}, {"overflow in an aggregate", "22003"}, {"parallel aggregates", "22003"}, {"overflow before division", "22012"}, {"division before overflow", "22012"}, {"division after overflow in the row", "22003"}, {"cancel", "57014"}} {
 				last := want[len(want)-1].rows
 				if tc.name == bad[0] && (len(last) == 0 || !strings.Contains(last[len(last)-1], bad[1])) {
 					t.Errorf("no error %s: %.300v", bad[1], last)

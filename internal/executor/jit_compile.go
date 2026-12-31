@@ -48,6 +48,8 @@ type scanProgram struct {
 	kinds    []jit.ColumnKind // of the results
 	tstz     []bool           // the result is a timestamptz
 
+	agg bool // the program does the transitions of an aggregate, for all of the qual
+
 	refused string // the first construct that is not supported
 }
 
@@ -88,13 +90,13 @@ type jitOperand struct {
 	col   int // the column, or -1
 }
 
-// planScanProgram compiles the leading conjuncts of the qual, which is slab[idx] too, and
-// the columns that read marks or the rest of the qual needs. It returns nil if there is
-// nothing to compile.
-func planScanProgram(ctx *Context, slab exprTreeSlab, idx int32, qual optimizer.Expr, cols []catalog.Column, info []colTypeInfo, read []bool) (*scanProgram, string) {
-	b := &jitBuilder{ctx: ctx, cols: cols, info: info, loaded: map[int]jit.Reg{}, kinds: make([]jit.ColumnKind, len(cols))}
-	p := &scanProgram{}
-	var rest []optimizer.Expr
+func newJitBuilder(ctx *Context, cols []catalog.Column, info []colTypeInfo) *jitBuilder {
+	return &jitBuilder{ctx: ctx, cols: cols, info: info, loaded: map[int]jit.Reg{}, kinds: make([]jit.ColumnKind, len(cols))}
+}
+
+// conjunctsOf compiles the leading conjuncts of the qual, which is slab[idx] too. It returns
+// the others.
+func (p *scanProgram) conjunctsOf(b *jitBuilder, slab exprTreeSlab, idx int32, qual optimizer.Expr) (rest []optimizer.Expr) {
 	var walk func(e optimizer.Expr, idx int32)
 	walk = func(e optimizer.Expr, idx int32) {
 		if n := &slab[idx]; n.Kind == ExprBinaryOp && parser.OpCode(n.payload[0]) == parser.OpAnd {
@@ -115,7 +117,34 @@ func planScanProgram(ctx *Context, slab exprTreeSlab, idx int32, qual optimizer.
 	}
 	p.refused = b.refused
 	b.refused = ""
-	if len(rest) > 0 {
+	return rest
+}
+
+// finish makes the program of what b has compiled.
+func (p *scanProgram) finish(b *jitBuilder) (*scanProgram, string) {
+	b.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
+	for i := range b.fetched {
+		n, _ := jitColumnLen(&b.info[i])
+		b.prog.Columns = append(b.prog.Columns, jit.Column{Len: n, Align: uint8(b.info[i].align), Kind: b.kinds[i]})
+	}
+	for i := range b.values {
+		b.prog.Consts = append(b.prog.Consts, b.values[i].Const())
+	}
+	prog, err := jit.NewKernelProgram(b.prog)
+	if err != nil {
+		return nil, err.Error()
+	}
+	p.prog, p.values, p.params = prog, b.values, b.params
+	return p, p.refused
+}
+
+// planScanProgram compiles the leading conjuncts of the qual, which is slab[idx] too, and
+// the columns that read marks or the rest of the qual needs. It returns nil if there is
+// nothing to compile.
+func planScanProgram(ctx *Context, slab exprTreeSlab, idx int32, qual optimizer.Expr, cols []catalog.Column, info []colTypeInfo, read []bool) (*scanProgram, string) {
+	b := newJitBuilder(ctx, cols, info)
+	p := &scanProgram{}
+	if rest := p.conjunctsOf(b, slab, idx, qual); len(rest) > 0 {
 		used := deformScanReadSet(len(cols), rest...)
 		all := make([]bool, len(cols))
 		for i := range all { // nil is all columns
@@ -130,20 +159,7 @@ func planScanProgram(ctx *Context, slab exprTreeSlab, idx int32, qual optimizer.
 	if p.conjuncts == 0 && len(p.results) == 0 {
 		return nil, p.refused
 	}
-	b.step(jit.Step{Op: jit.EEOP_DONE_RETURN})
-	for i := range b.fetched {
-		n, _ := jitColumnLen(&info[i])
-		b.prog.Columns = append(b.prog.Columns, jit.Column{Len: n, Align: uint8(info[i].align), Kind: b.kinds[i]})
-	}
-	for i := range b.values {
-		b.prog.Consts = append(b.prog.Consts, b.values[i].Const())
-	}
-	prog, err := jit.NewKernelProgram(b.prog)
-	if err != nil {
-		return nil, err.Error()
-	}
-	p.prog, p.values, p.params = prog, b.values, b.params
-	return p, p.refused
+	return p.finish(b)
 }
 
 // section compiles a part that every row reaches: a conjunct, or the output columns. If fn
@@ -332,25 +348,30 @@ func (p *scanProgram) jitDatum(st *jit.State, i, k int, page []byte, sctx *mmgr.
 	if c.Null[k] != 0 {
 		return NullDatum
 	}
-	v := c.Val[k]
-	switch p.kinds[i] {
+	if p.kinds[i].Class() != jit.ClassStr {
+		return jitScalar(p.kinds[i], p.tstz[i], c.Val[k], c.Aux[k])
+	}
+	off, n := sctx.AllocBytes(page[c.Val[k]:][:c.Aux[k]])
+	return newStringArenaDatum(sctx, off, n)
+}
+
+// jitScalar is the Datum of a value that is not a string.
+func jitScalar(kind jit.ColumnKind, tstz bool, v int64, scale int32) Datum {
+	switch kind {
 	case jit.ColumnBool:
 		return NewBoolDatum(v != 0)
-	case jit.ColumnInt2, jit.ColumnInt4, jit.ColumnInt8, jit.ColumnOid:
-		return Datum{Kind: KindInt, Int: v}
 	case jit.ColumnNumeric:
-		return Datum{Kind: KindNumeric, Int: v, Scale: int16(c.Aux[k])}
+		return Datum{Kind: KindNumeric, Int: v, Scale: int16(scale)}
 	case jit.ColumnDate:
 		return Datum{Kind: KindTime, Int: v, TimeSub: TimeSubDate}
 	case jit.ColumnTimestamp:
 		d := Datum{Kind: KindTime, Int: v}
-		if p.tstz[i] && !d.IsTimestampNotFinite() {
+		if tstz && !d.IsTimestampNotFinite() {
 			d.TimeSub = TimeSubTimestampTZ
 		}
 		return d
 	}
-	off, n := sctx.AllocBytes(page[v:][:c.Aux[k]])
-	return newStringArenaDatum(sctx, off, n)
+	return Datum{Kind: KindInt, Int: v}
 }
 
 // column loads a column by its value.
@@ -595,6 +616,8 @@ func (b *jitBuilder) adapter(e optimizer.Expr) (jitOperand, bool) {
 			break
 		}
 		return b.param(x, &x.Type, jit.EEOP_PARAM_EXTERN)
+	case *optimizer.CastExpr:
+		return b.cast(x)
 	case *optimizer.InExpr:
 		return b.inList(x)
 	case *optimizer.IsBoolExpr:
@@ -622,6 +645,59 @@ func (b *jitBuilder) adapter(e optimizer.Expr) (jitOperand, bool) {
 		return b.result(jit.ClassBool, jit.Step{Op: op, Args: [2]jit.Reg{b.load(o)}}), true
 	}
 	return b.no(jitExprName(e))
+}
+
+// cast compiles the casts between integers and to numeric without a typmod, as evalCast
+// does them. A cast of a constant is one.
+func (b *jitBuilder) cast(x *optimizer.CastExpr) (jitOperand, bool) {
+	if b.ctx != nil && exprFoldable(x) && floatDecimalDigits(x.TargetType) == 0 {
+		d, err := evalExprSlot(x, nil, b.ctx)
+		if err != nil { // raised by the ordinary code, if a tuple gets there
+			return b.no("a cast that fails")
+		}
+		if d.IsNull() {
+			return jitOperand{col: -1}, true
+		}
+		v, ok := jitValue(&d)
+		if !ok {
+			return b.no("a constant of another type")
+		}
+		return jitOperand{class: v.Class, value: &v, col: -1}, true
+	}
+	width, numeric := uint8(0), false
+	switch x.TargetType {
+	case "int2", "smallint":
+		width = 2
+	case "int4", "integer", "int":
+		width = 4
+	case "int8", "bigint":
+		width = 8
+	case "numeric", "decimal":
+		numeric = true
+	}
+	if width == 0 && !numeric || x.Typmod != 0 || x.Elem != nil || x.Assigned != nil || x.DomainBase != "" {
+		return b.no(jitExprName(x))
+	}
+	switch x.SourceType {
+	case "", "int2", "smallint", "int4", "integer", "int", "int8", "bigint", "numeric", "decimal":
+	default: // oid and int4 share their bits
+		return b.no("a cast of " + x.SourceType + " to " + x.TargetType)
+	}
+	var slab exprTreeSlab
+	o, ok := b.expr(slab.buildExprOperand(x.Operand, b.ctx))
+	switch {
+	case !ok:
+		return o, false
+	case numeric && (o.class == jit.ClassInt || o.class == jit.ClassDec):
+		o = b.toDec(o)
+		o.asInt = false
+		return o, true
+	case o.class != jit.ClassInt:
+		return b.no("a cast of another type to " + x.TargetType)
+	case width == 8:
+		return o, true
+	}
+	return b.result(jit.ClassInt, jit.Step{Op: jit.EEOP_FUNCEXPR_STRICT_1, Fn: jit.FnIntToInt, Width: width, Args: [2]jit.Reg{b.load(o)}}), true
 }
 
 func (b *jitBuilder) nullTest(slab exprTreeSlab, idx int32, e optimizer.Expr, op jit.Op) (jitOperand, bool) {

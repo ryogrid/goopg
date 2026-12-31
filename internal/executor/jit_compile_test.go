@@ -367,12 +367,14 @@ func TestJitPrograms(t *testing.T) {
 		{"CASE WHEN i4 > 0 THEN n ELSE 2 END > 1", ""}, {"CASE i2 WHEN 1 THEN d WHEN 2 THEN d2 END = DATE '2020-01-03'", ""}, {"CASE c WHEN 'MAIL' THEN 1 ELSE 0 END = 1", ""},
 		{"CASE WHEN b THEN i4 = 1 END", ""}, {"coalesce(i4b, i4, 0) = 0", ""}, {"coalesce(n, 0) < 1", ""}, {"coalesce(x, 'q') = 'MAIL'", ""},
 		{"i4 BETWEEN 1 AND 5 AND NOT (n > 2 OR x IS NULL)", ""},
+		{"i4::int8 = 1", ""}, {"i8::int4 = 3", ""}, {"i4::int2 > 0", ""}, {"i4::numeric = 3", ""}, {"n::numeric > 1", ""}, {"CASE WHEN b THEN n ELSE i4 END > 1", ""},
+		{"i4::numeric * 0.5 > 1", ""}, {"i4 > '2'::numeric(4,1)", ""}, {"d > CAST('2020-01-05' AS date)", ""},
 		{"late = 4", ""}, {"late2 = 'l1'", ""},
 
 		{"f > 2", "a column of type float8"}, {"i4 / 2 = 1", "operator /"}, {"i4 % 2 = 1", "operator %"}, {"x LIKE 'a%'", "operator LIKE"},
-		{"length(x) < 9", "function length"}, {"i4::int8 = 1", "a cast to int8"}, {"i4 = (SELECT a FROM w WHERE b = i8)", "a sublink"},
+		{"length(x) < 9", "function length"}, {"i4::numeric(5,1) = 1", "a cast to numeric"}, {"n::int4 = 1", "a cast of another type to int4"}, {"o::int4 = 1", "a cast of oid to int4"}, {"i4::float8 = 1", "a cast to float8"}, {"i4 = (SELECT a FROM w WHERE b = i8)", "a sublink"},
 		{"u = '00000000-0000-0000-0000-000000000001'", "a column of type uuid"}, {"ia = '{1,2}'", "operator ="},
-		{"ts - ts > interval '1 day'", "operator - of other types"}, {"CASE WHEN b THEN n ELSE i4 END > 1", "a cast to numeric"}, {"b = (i4 = 1)", "a comparison of other types"}, {"ts IN ('2020-01-05', '2020-01-06')", "IN with items of another type"},
+		{"ts - ts > interval '1 day'", "operator - of other types"}, {"b = (i4 = 1)", "a comparison of other types"}, {"ts IN ('2020-01-05', '2020-01-06')", "IN with items of another type"},
 		{"x IN ('a'::char(3), 'MAIL'::char(5))", "IN with items of another type"},
 		{"i4 IS DISTINCT FROM 1", "another expression"}, {"x COLLATE \"C\" < 'b'", "another expression"}, {"jq IS NULL", "another expression"},
 	} {
