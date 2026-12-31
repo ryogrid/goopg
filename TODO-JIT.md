@@ -70,6 +70,14 @@ Done on branch `jit-llvm`, merged into `jit`.
 - [x] T7.2 K2 in the executor, parameters, instrumentation of fused nodes (227c226c6)
 - [x] T7.3 Benchmark of the affected queries; the full one follows
 
+## Order of the remaining work (owner, 31 December 2026)
+
+1. All three options of 03 §5.3: (a) better grouping in Go and (b) K3 over scans at the same time, then (c) a kernel for batches of join output.
+2. The full benchmark on a quiet machine: goopg before this branch, default build, JIT build with `off`, `on` and `force`; PG for TPC-DS.
+3. Merge into `after-embd-pfdw`, in the main checkout, without touching the staged work of M0150-0087 there.
+4. Then the nightly, by hand: `ci/batch/run-nightly.sh`. The one of 1 January 00:00 is skipped: the user unit `jit-nightly-hold` holds `~/.ralph/locks/goopg-nightly-run.lock`,
+   until it is stopped (`systemctl --user stop jit-nightly-hold`) or until 1 January 23:50.
+
 ## P8 Grouped aggregates
 
 Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
