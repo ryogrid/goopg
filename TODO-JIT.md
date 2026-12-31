@@ -33,25 +33,27 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 
 ## P3 Programs
 
-- [~] T3.1 `Program`, steps, validation, key, state block layout
-- [~] T3.2 Reference interpreter
-- [~] T3.3 Builder from slab, plan expression and column types
-- [~] T3.4 Differential tests against the Go executor
+- [x] T3.1 `Program`, steps, validation, key, state block layout
+- [x] T3.2 Reference interpreter
+- [x] T3.3 Builder from slab, plan expression and column types
+- [x] T3.4 Differential tests against the Go executor
 
 ## P4 Scan kernel, Go side
 
-- [ ] T4.1 K1 in `seqScanOp`
-- [ ] T4.2 Server tests with the `interp` provider
-- [ ] T4.3 Regress and TPC-DS SF0.25 with `interp` forced
+- [~] T4.1 K1 in `seqScanOp`
+- [~] T4.2 Server tests with the `interp` provider
+- [~] T4.3 Regress and TPC-DS SF0.25 with `interp` forced
 
 ## P5 LLVM provider
 
-- [ ] T5.1 Session, emission by object files, symbol check, trampoline, release
-- [ ] T5.2 Slice a: driver, deforming, int and time
-- [ ] T5.3 Slice b: numeric
-- [ ] T5.4 Slice c: strings and IN
-- [ ] T5.5 Slice d: CASE, boolean logic
-- [ ] T5.6 Fuzzing, guard pages, leaks, races, panics
+Branch `jit-llvm`, at the same time as P4.
+
+- [~] T5.1 Session, emission by object files, symbol check, trampoline, release
+- [~] T5.2 Slice a: driver, deforming, int and time
+- [~] T5.3 Slice b: numeric
+- [~] T5.4 Slice c: strings and IN
+- [~] T5.5 Slice d: CASE, boolean logic
+- [~] T5.6 Fuzzing, guard pages, leaks, races, panics
 - [ ] T5.7 Benchmark, checkpoint
 
 ## P6 Nested loop filter (K4)
@@ -115,6 +117,11 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 | 2026-12-31 | `jit-gate.sh` has no TPC runs with JIT forced yet | add when the provider generates code (T5.6) |
 | 2026-12-31 | `gls` `TestBackendIDRoundTrip` fails with `-tags noLinkname` with both Go versions | check whether it is older than this branch |
 | 2026-12-31 | `TestPort_PostgresFdwMixedShards`: the lost row is fixed by f68fcdc3e (0 of 8 runs, 4 of 8 without it); one run with the fix failed at the commit order check, cause unknown | examine apart from the JIT |
+| 2026-12-31 | Coverage of the program builder, sequential scans. TPC-H: 24 quals fully, 2 in part, 8 not, 19 without a qual. TPC-DS: 216, 3, 6, 233. Refused: LIKE 6, `to_date` 4, `substr` 3, sublink values 8, `/` 2 | K1 covers nearly all scans of both workloads |
+| 2026-12-31 | The programs ignore NOT NULL and always read the null bitmap (safer for damaged tuples); the state block has offsets instead of pointers | 03 §4.2, 04 §3 to be corrected |
+| 2026-12-31 | Casts are refused, also those the planner adds to CASE and COALESCE | to be solved for K2 (P7) |
+| 2026-12-31 | Older defect, not from the JIT: `char(n)` compared with a text that looks like a pg_lsn matches as a pg_lsn in the row path | ledger, JIT-P3-bpchar-lsn-compare |
+| 2026-12-31 | Go fuzzing with 16 workers on a loaded host ends with "fuzzing process hung", the input passes alone | fuzz with `-parallel 4` |
 | 2026-12-31 | Proposed outside the JIT: fold stable functions once per execution (Q15: 46 % of its time) | ledger, T2.5 |
 
 ## Benchmarks
