@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // pg_subtrans SLRU layout constants. Unlike CLOG (2 bits per XID), pg_subtrans
@@ -262,6 +264,75 @@ func (s *SubtransSLRU) ScanParents() (map[storage.TransactionID]storage.Transact
 		}
 	}
 	return out, nil
+}
+
+// ClearFrom removes the links of nextXid and all later xids, none of which is
+// assigned yet. The links are written at once but the WAL of their transactions
+// is not, so a crash can take back xids that still have a link here. The xids
+// are then given to other transactions, for which the links are wrong.
+// PostgreSQL zeroes the active pages for that (StartupSUBTRANS).
+func (s *SubtransSLRU) ClearFrom(nextXid storage.TransactionID) error {
+	nextXid = max(nextXid, FirstNormalTransactionID)
+	segNo, byteOffset := subtransLocate(nextXid)
+	page := int64(uint64(nextXid) / subtransXactsPerPage)
+	pageEnd := (byteOffset/storage.BlockSize + 1) * storage.BlockSize
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("subtrans slru: readdir %q: %w", s.dir, err)
+	}
+	for _, entry := range entries {
+		seg, ok := parseSLRUSegName(entry.Name())
+		if !ok || entry.IsDir() || len(entry.Name()) != 4 {
+			continue
+		}
+		path := filepath.Join(s.dir, entry.Name())
+		if seg != int64(segNo) {
+			if SubtransPagePrecedes(page, seg*subtransPagesPerSegment) {
+				if err := os.Remove(path); err != nil {
+					return fmt.Errorf("subtrans slru: remove %q: %w", path, err)
+				}
+			}
+			continue
+		}
+		if err := clearSubtransSegment(path, byteOffset, pageEnd); err != nil {
+			return fmt.Errorf("subtrans slru: clear %q from %d: %w", path, byteOffset, err)
+		}
+	}
+	return nil
+}
+
+// clearSubtransSegment zeroes a segment file from off to pageEnd and cuts it
+// there. It is synced if a link was there: if an operating system crash brought
+// the link back, the xid could be in use by then.
+func clearSubtransSegment(path string, off, pageEnd int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	tail, err := io.ReadAll(io.NewSectionReader(f, off, 1<<62-off))
+	if err != nil {
+		return err
+	}
+	if len(bytes.Trim(tail, "\x00")) == 0 {
+		return nil
+	}
+	if off+int64(len(tail)) > pageEnd {
+		if err := f.Truncate(pageEnd); err != nil {
+			return err
+		}
+		tail = tail[:pageEnd-off]
+	}
+	if _, err := f.WriteAt(make([]byte, len(tail)), off); err != nil {
+		return err
+	}
+	return file.Sync(f)
 }
 
 // SubtransPagePrecedes reports whether SLRU page1 logically precedes page2 in

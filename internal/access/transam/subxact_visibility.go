@@ -160,9 +160,9 @@ func (m *SubxactMap) ExtendSubtrans(newestXact storage.TransactionID) error {
 //
 // Note: PostgreSQL zeroes pg_subtrans on startup (subtrans.c StartupSUBTRANS);
 // goopg deliberately restores it so subxact parentage survives a restart for the
-// G5 consumers (durable standby resolution, 2PC, post-backend-exit readers). This
-// only redirects a sub-XID to its top-level ancestor; the ancestor's own
-// commit/abort decision is unchanged, so it never makes a tuple more visible.
+// G5 consumers (durable standby resolution, 2PC, post-backend-exit readers). A
+// link is only right as long as the xid belongs to the same transaction, so
+// ClearFrom must follow when recovery knows the next xid.
 func (m *SubxactMap) RestoreFromSLRU() (int, error) {
 	m.mu.RLock()
 	slru := m.slru
@@ -182,6 +182,34 @@ func (m *SubxactMap) RestoreFromSLRU() (int, error) {
 	}
 	m.mu.Unlock()
 	return len(links), nil
+}
+
+// ClearFrom forgets nextXid and all later xids, here and on disk, because the
+// transactions they will be given to are other ones (SubtransSLRU.ClearFrom).
+func (m *SubxactMap) ClearFrom(nextXid storage.TransactionID) error {
+	m.mu.Lock()
+	for subxid, parent := range m.parents {
+		if storage.XIDPrecedes(subxid, nextXid) {
+			continue
+		}
+		delete(m.parents, subxid)
+		subs := slices.DeleteFunc(m.children[parent], func(x storage.TransactionID) bool { return x == subxid })
+		if len(subs) == 0 {
+			delete(m.children, parent)
+		} else {
+			m.children[parent] = subs
+		}
+	}
+	m.nParents.Store(int64(len(m.parents)))
+	maps.DeleteFunc(m.aborted, func(subxid storage.TransactionID, _ bool) bool {
+		return !storage.XIDPrecedes(subxid, nextXid)
+	})
+	slru := m.slru
+	m.mu.Unlock()
+	if slru == nil {
+		return nil
+	}
+	return slru.ClearFrom(nextXid)
 }
 
 // Truncate discards in-memory parent/abort entries for every subxid strictly
