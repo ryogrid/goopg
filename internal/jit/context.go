@@ -206,7 +206,7 @@ func (c *Context) Compile(ctx context.Context, node any, role Role, p Program) (
 		logFailure(err)
 		return nil, nil
 	}
-	instr.CreatedFunctions = functions(p)
+	instr.CreatedFunctions = functions(p, c.flags)
 	e.kernel = &Kernel{Program: p, Code: code}
 	c.mu.Lock()
 	c.instr.Add(instr)
@@ -226,14 +226,17 @@ func (c *Context) Prepare(node any, role Role, p Program) error {
 	}
 	close(e.done)
 	c.mu.Lock()
-	c.instr.CreatedFunctions += functions(p)
+	c.instr.CreatedFunctions += functions(p, c.flags)
 	c.mu.Unlock()
 	return nil
 }
 
-func functions(p Program) int {
-	expressions, deforms := p.Functions()
-	return expressions + deforms
+func functions(p Program, flags Flags) int {
+	n, deforms := p.Functions()
+	if flags&PGJIT_DEFORM != 0 {
+		n += deforms
+	}
+	return n
 }
 
 // compile is Provider.Compile; a panic is a failure like others.
