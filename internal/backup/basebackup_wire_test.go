@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -163,10 +164,15 @@ func TestBaseBackupWireProtocolFraming(t *testing.T) {
 	if len(tsCells) != 3 {
 		t.Fatalf("tablespace row columns = %d, want 3", len(tsCells))
 	}
-	for i, c := range tsCells {
+	// The default tablespace: no OID or location; with PROGRESS its size in
+	// kB (SendTablespaceList, M0150-0117).
+	for i, c := range tsCells[:2] {
 		if c != nil {
 			t.Errorf("tablespace cell[%d] = %q, want NULL", i, c)
 		}
+	}
+	if n, err := strconv.ParseInt(string(tsCells[2]), 10, 64); tsCells[2] == nil || err != nil || n < 0 {
+		t.Errorf("tablespace size = %q, want a size in kB under PROGRESS", tsCells[2])
 	}
 	if frames[5].Type != libpq.MsgCommandComplete {
 		t.Fatalf("frame[5] = %c, want C", frames[5].Type)

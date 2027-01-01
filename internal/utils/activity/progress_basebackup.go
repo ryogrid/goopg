@@ -83,6 +83,16 @@ func (p *BaseBackupProgress) SetTablespacesTotal(n int64) {
 	p.mu.Unlock()
 }
 
+// SetBackupTotal records the estimated size of the backup (with PROGRESS).
+func (p *BaseBackupProgress) SetBackupTotal(n int64) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.backupTotal = n
+	p.mu.Unlock()
+}
+
 // AddStreamed adds n archive bytes sent.
 func (p *BaseBackupProgress) AddStreamed(n int64) {
 	if p == nil {
@@ -90,6 +100,11 @@ func (p *BaseBackupProgress) AddStreamed(n int64) {
 	}
 	p.mu.Lock()
 	p.backupStreamed += n
+	// basebackup_progress_archive_contents: an estimate the stream has
+	// passed follows it, so done never exceeds the total.
+	if p.backupTotal >= 0 && p.backupStreamed > p.backupTotal {
+		p.backupTotal = p.backupStreamed
+	}
 	p.mu.Unlock()
 }
 

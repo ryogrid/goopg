@@ -21907,12 +21907,16 @@ completion path.
     - Pin: TestPort\_DomainCastFollowsSearchPath\.
     - Found on the way: M0150\-0161 \(a domain cast whose value is unused is not evaluated\)\.
   - Movement: regress domain 371→89, create\_type 112→69, namespace 48→30, rowtypes 438→177 are inventory catch\-up \(identical on a HEAD build\); this change moves none of them\.
-- [ ] **M0150-0117 — BASE\_BACKUP: tablespace list size is always NULL; symlinks outside pg\_tblspc are not handled as sendDir does** \(filed 2026\-12\-23 by M0095\-0005c; nearby, not worked\)
+- [x] **M0150-0117 — BASE\_BACKUP: tablespace list size is always NULL; symlinks outside pg\_tblspc are not handled as sendDir does** \(filed 2026\-12\-23 by M0095\-0005c; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0005c
   - Proof: with PROGRESS, PG's tablespace list row carries each tablespace's size \(perform\_base\_backup: sendTablespace / sendDir with sizeonly\); goopg writes NULL\. sendDir ships a symlinked pg\_wal as a directory \(convert\_link\_to\_directory\) and warns on other special files; goopg's walker queues any non\-pg\_tblspc symlink as a regular file\.
   - Scope: internal/backup/basebackup\.go writeTablespaceList \(size under PROGRESS\) and emitBaseBackupTar's walker \(pg\_wal symlink → directory entry, other symlinks skipped with a WARNING\)\.
+  - 2027\-01\-02 \(done\): the data\-directory walk is collectBaseEntries, shared by the archive and the PROGRESS size estimate\. A symlinked pg\_wal or excluded directory \(pg\_stat\_tmp …\) is a directory entry \(convert\_link\_to\_directory\); another link or special file outside pg\_tblspc is skipped with the WARNING `skipping special file "\./…"` sent as a notice; excluded files \(goopg's control socket\) are skipped by name first, as sendDir does\.
+    - With PROGRESS: phase "estimating backup size", each tablespace's and the base directory's size by sendDir's sizeonly arithmetic \(512\-byte header per member, contents padded\), sent in kB in the tablespace list; backup\_total is their sum and follows backup\_streamed when passed \(basebackup\_progress\_archive\_contents\)\.
+    - pg\_basebackup \-P against goopg and PG 18\.3 with a stray symlink and a symlinked pg\_stat\_tmp: same two WARNINGs, a kB total, pg\_stat\_tmp/ as a directory\. TestCollectBaseEntriesSymlinks; PgBasebackup010/011 and PgVerifybackup001\-010 pass\.
+  - Movement: none\.
 - [ ] **M0150-0118 — BASE\_BACKUP server\-side lz4 / zstd compression is refused** \(filed 2026\-12\-23 by M0095\-0005h; nearby, not worked\)
   Kind: impl
   Parent: none

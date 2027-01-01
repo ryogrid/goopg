@@ -417,8 +417,46 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 			fmt.Sprintf("BASE_BACKUP: tablespaces: %v", err))
 	}
 
+	// sendDir's WARNINGs (a skipped special file) reach the client as
+	// notices, from the size estimate and from the archive alike.
+	warn := func(msg string) {
+		_ = w.WriteNoticeResponse([]libpq.ErrorField{
+			{Code: libpq.FieldSeverity, Value: "WARNING"},
+			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
+			{Code: libpq.FieldSQLState, Value: string(errcodes.Warning)},
+			{Code: libpq.FieldMessage, Value: msg},
+		})
+	}
+
+	// With PROGRESS, perform_base_backup first estimates each archive's
+	// size (sendDir / sendTablespace with sizeonly): the tablespace list
+	// carries it in kB and backup_total the sum. M0150-0117.
+	sizes := make([]int64, len(tblspcs)+1) // the default tablespace last
+	for i := range sizes {
+		sizes[i] = -1
+	}
+	if opts.Progress {
+		progress.SetPhase(activity.BaseBackupPhaseEstimateBackupSize)
+		var total int64
+		for i, ts := range tblspcs {
+			n, err := tablespaceSize(ts)
+			if err != nil {
+				return s.writeQueryError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: tablespace size: %v", err))
+			}
+			sizes[i] = n
+			total += n
+		}
+		entries, _, err := collectBaseEntries(s.cfg.DataDir, baseSkipRpath(tblspcs), opts.TablespaceMap, warn)
+		if err != nil {
+			return s.writeQueryError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: backup size: %v", err))
+		}
+		sizes[len(tblspcs)] = baseEntriesSize(entries)
+		total += sizes[len(tblspcs)]
+		progress.SetBackupTotal(total)
+	}
+
 	// --- result-set 2: tablespace list (default NULL row + one per tablespace) ---
-	if err := writeTablespaceList(w, tblspcs); err != nil {
+	if err := writeTablespaceList(w, tblspcs, sizes); err != nil {
 		return err
 	}
 	if err := w.WriteCommandComplete("SELECT"); err != nil {
@@ -506,7 +544,7 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		return max(walEndSeg, walStartSeg), nil
 	}
 
-	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, standby, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage, tblspcs, opts.TablespaceMap)
+	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, standby, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage, tblspcs, opts.TablespaceMap, warn)
 	if err != nil {
 		if ctx.Err() != nil {
 			return s.writeStreamingError(w, errcodes.QueryCanceled, "canceling statement due to user request")
@@ -644,7 +682,10 @@ func writeRecPtrResult(w *libpq.FrameWriter, lsn uint64, tli uint32) error {
 // Note: this does NOT terminate with CommandComplete — caller
 // follows with one shared CommandComplete("SELECT") to match
 // upstream's `bbsink_copystream_begin_backup` framing.
-func writeTablespaceList(w *libpq.FrameWriter, tblspcs []inPlaceTablespace) error {
+// sizes holds each archive's estimated size in bytes, the default
+// tablespace last; -1 (no PROGRESS) is sent as NULL, else the size in kB
+// (SendTablespaceList).
+func writeTablespaceList(w *libpq.FrameWriter, tblspcs []inPlaceTablespace, sizes []int64) error {
 	if err := w.WriteRowDescription([]libpq.FieldDescription{
 		{Name: "spcoid", TypeOID: 26 /* oid */, TypeSize: 4, TypeModifier: -1, Format: 0},
 		{Name: "spclocation", TypeOID: oidText, TypeSize: -1, TypeModifier: -1, Format: 0},
@@ -657,14 +698,20 @@ func writeTablespaceList(w *libpq.FrameWriter, tblspcs []inPlaceTablespace) erro
 	// archives (tablespaces first, base.tar last) in upstream. goopg streams
 	// base.tar first, but the tablespace-list ordering is informational for
 	// tar-format clients, so we keep the upstream row order for parity.
-	for _, ts := range tblspcs {
+	kB := func(i int) []byte {
+		if i >= len(sizes) || sizes[i] < 0 {
+			return nil
+		}
+		return []byte(strconv.FormatInt(sizes[i]/1024, 10))
+	}
+	for i, ts := range tblspcs {
 		oid := []byte(strconv.FormatUint(uint64(ts.oid), 10))
 		loc := []byte(ts.path)
-		if err := w.WriteDataRow([][]byte{oid, loc, nil}); err != nil {
+		if err := w.WriteDataRow([][]byte{oid, loc, kB(i)}); err != nil {
 			return err
 		}
 	}
-	return w.WriteDataRow([][]byte{nil, nil, nil})
+	return w.WriteDataRow([][]byte{nil, nil, kB(len(tblspcs))})
 }
 
 // newArchiveFrame emits the CopyData 'n' header that names the
@@ -1005,7 +1052,7 @@ type manifestEntry struct {
 // the bytes on disk: BASE_BACKUP patches the checkpoint fields for the backup's
 // consumer only, and must leave the live cluster's control file alone
 // (M0131-S29).
-func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, standby bool, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage func() []byte, tblspcs []inPlaceTablespace, sendTblspcMap bool) ([]manifestEntry, error) {
+func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, standby bool, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage func() []byte, tblspcs []inPlaceTablespace, sendTblspcMap bool, warn func(string)) ([]manifestEntry, error) {
 	tw := tar.NewWriter(out)
 
 	var manifest []manifestEntry
@@ -1049,95 +1096,12 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 	}
 	// sendDir does not descend into a tablespace directory that lies inside
 	// PGDATA (ti->rpath); it is sent as its own archive.
-	skipRpath := make(map[string]bool, len(tblspcs))
-	for _, ts := range tblspcs {
-		if ts.rpath != "" {
-			skipRpath[ts.rpath] = true
-		}
-	}
+	skipRpath := baseSkipRpath(tblspcs)
 
 	// 2. Collect entries up-front so we can defer pg_control to the
-	// end and skip excluded paths. We don't need to sort — tar
-	// readers accept any ordering — but a deterministic walk makes
-	// the unit test golden-file friendly.
-	var pgControlPath string
-	type entry struct {
-		abs    string
-		rel    string
-		info   fs.FileInfo
-		isFile bool
-		link   string // symlink target: a pg_tblspc/<oid> link entry
-	}
-	var entries []entry
-	err := filepath.Walk(dataDir, func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(dataDir, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		// Defer pg_control to the end; record but don't queue.
-		if rel == filepath.Join("global", "pg_control") {
-			pgControlPath = path
-			return nil
-		}
-		// pg_wal is never walked: ship it as an empty directory (plus the
-		// archive_status/summaries empty subdirs PG also emits) so a
-		// recovering standby can stat the paths. WAL segments are appended
-		// separately, only when the client requested WAL inclusion
-		// (-X fetch). Mirrors basebackup.c sendDir():1385-1407.
-		if filepath.ToSlash(rel) == "pg_wal" && info.IsDir() {
-			entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
-			entries = append(entries, entry{abs: "", rel: filepath.Join("pg_wal", "archive_status"), info: info, isFile: false})
-			entries = append(entries, entry{abs: "", rel: filepath.Join("pg_wal", "summaries"), info: info, isFile: false})
-			return filepath.SkipDir
-		}
-		// Symbolic links are allowed in pg_tblspc only: each is shipped as a
-		// tar symlink entry to its target (sendDir's S_ISLNK arm); the
-		// tablespace's files follow as its own <oid>.tar. With a
-		// tablespace_map the links are not shipped at all. M0095-0005c.
-		inTblspc := filepath.ToSlash(filepath.Dir(rel)) == "pg_tblspc"
-		if inTblspc && sendTblspcMap {
-			return skipWalkEntry(info)
-		}
-		if inTblspc && info.Mode()&os.ModeSymlink != 0 {
-			target, lerr := os.Readlink(path)
-			if lerr != nil {
-				return fmt.Errorf("could not read symbolic link \"%s\": %w", path, lerr)
-			}
-			entries = append(entries, entry{abs: path, rel: rel, info: info, link: target})
-			return nil
-		}
-		// A directory that is a tablespace inside PGDATA (an in-place
-		// pg_tblspc/<oid>, or a link target under PGDATA): ship the directory
-		// entry into base.tar (so the placeholder exists) but do NOT recurse —
-		// the tablespace's version dir + relfiles are streamed as a separate
-		// <oid>.tar archive. Mirrors basebackup.c sendDir's skip_this_dir.
-		if info.IsDir() && skipRpath[filepath.ToSlash(rel)] {
-			entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
-			return filepath.SkipDir
-		}
-		base := filepath.Base(rel)
-		if info.IsDir() {
-			if _, skip := excludeDirContents[base]; skip {
-				// Ship the directory entry itself as an empty tar dir
-				// so standby startup code can stat the path, but omit
-				// all contents (slots, stats, etc. are primary-owned).
-				entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
-				return filepath.SkipDir
-			}
-		} else {
-			if isExcludedFile(base) {
-				return nil
-			}
-		}
-		entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: !info.IsDir()})
-		return nil
-	})
+	// end and skip excluded paths (collectBaseEntries, shared with the
+	// PROGRESS size estimate).
+	entries, pgControlPath, err := collectBaseEntries(dataDir, skipRpath, sendTblspcMap, warn)
 	if err != nil {
 		return nil, err
 	}
@@ -1204,6 +1168,161 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 		return nil, err
 	}
 	return manifest, nil
+}
+
+// baseEntry is one member of base.tar that the data directory walk found.
+type baseEntry struct {
+	abs    string
+	rel    string
+	info   fs.FileInfo
+	isFile bool
+	link   string // symlink target: a pg_tblspc/<oid> link entry
+}
+
+// baseSkipRpath is the set of tablespace directories inside PGDATA that
+// sendDir does not descend into (ti->rpath): each is its own archive.
+func baseSkipRpath(tblspcs []inPlaceTablespace) map[string]bool {
+	skipRpath := make(map[string]bool, len(tblspcs))
+	for _, ts := range tblspcs {
+		if ts.rpath != "" {
+			skipRpath[ts.rpath] = true
+		}
+	}
+	return skipRpath
+}
+
+// collectBaseEntries walks dataDir as sendDir does: pg_control is returned
+// apart (it goes last), excluded directories and pg_wal are entries without
+// contents, and a symbolic link is followed only in pg_tblspc. A symlinked
+// pg_wal or excluded directory is written as a directory
+// (convert_link_to_directory); any other link or special file is skipped
+// with sendDir's WARNING "skipping special file" (M0150-0117).
+func collectBaseEntries(dataDir string, skipRpath map[string]bool, sendTblspcMap bool, warn func(string)) ([]baseEntry, string, error) {
+	var pgControlPath string
+	var entries []baseEntry
+	asDir := func(path string, info fs.FileInfo) fs.FileInfo {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Stat(path); err == nil && target.IsDir() {
+				return target
+			}
+		}
+		return info
+	}
+	err := filepath.Walk(dataDir, func(path string, info fs.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dataDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		// Defer pg_control to the end; record but don't queue.
+		if rel == filepath.Join("global", "pg_control") {
+			pgControlPath = path
+			return nil
+		}
+		base := filepath.Base(rel)
+		isLink := info.Mode()&os.ModeSymlink != 0
+		// Directories whose contents are excluded, and pg_wal: the entry
+		// itself only, a symlink written as a directory. pg_wal also gets the
+		// archive_status and summaries subdirectories PG emits; its segments
+		// are appended separately under -X fetch. Mirrors sendDir.
+		if _, skip := excludeDirContents[base]; skip && (info.IsDir() || isLink) {
+			entries = append(entries, baseEntry{abs: path, rel: rel, info: asDir(path, info)})
+			return skipWalkEntry(info)
+		}
+		if filepath.ToSlash(rel) == "pg_wal" && (info.IsDir() || isLink) {
+			d := asDir(path, info)
+			entries = append(entries, baseEntry{abs: path, rel: rel, info: d})
+			entries = append(entries, baseEntry{rel: filepath.Join("pg_wal", "archive_status"), info: d})
+			entries = append(entries, baseEntry{rel: filepath.Join("pg_wal", "summaries"), info: d})
+			return skipWalkEntry(info)
+		}
+		// Symbolic links are allowed in pg_tblspc only: each is shipped as a
+		// tar symlink entry to its target (sendDir's S_ISLNK arm); the
+		// tablespace's files follow as its own <oid>.tar. With a
+		// tablespace_map the links are not shipped at all. M0095-0005c.
+		inTblspc := filepath.ToSlash(filepath.Dir(rel)) == "pg_tblspc"
+		if inTblspc && sendTblspcMap {
+			return skipWalkEntry(info)
+		}
+		if inTblspc && isLink {
+			target, lerr := os.Readlink(path)
+			if lerr != nil {
+				return fmt.Errorf("could not read symbolic link \"%s\": %w", path, lerr)
+			}
+			entries = append(entries, baseEntry{abs: path, rel: rel, info: info, link: target})
+			return nil
+		}
+		// sendDir skips the excluded files by name before looking at their
+		// type (goopg's control socket is one).
+		if !info.IsDir() && isExcludedFile(base) {
+			return nil
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			if warn != nil {
+				warn(fmt.Sprintf("skipping special file \"%s\"", "./"+filepath.ToSlash(rel)))
+			}
+			return nil
+		}
+		// A directory that is a tablespace inside PGDATA (an in-place
+		// pg_tblspc/<oid>, or a link target under PGDATA): ship the directory
+		// entry into base.tar (so the placeholder exists) but do NOT recurse —
+		// the tablespace's version dir + relfiles are streamed as a separate
+		// <oid>.tar archive. Mirrors basebackup.c sendDir's skip_this_dir.
+		if info.IsDir() && skipRpath[filepath.ToSlash(rel)] {
+			entries = append(entries, baseEntry{abs: path, rel: rel, info: info})
+			return filepath.SkipDir
+		}
+		entries = append(entries, baseEntry{abs: path, rel: rel, info: info, isFile: !info.IsDir()})
+		return nil
+	})
+	return entries, pgControlPath, err
+}
+
+// tarMemberSize is what one member adds to a tar archive: its header, and a
+// file's contents padded to the block size (sendDir's sizeonly arithmetic).
+func tarMemberSize(isFile bool, size int64) int64 {
+	const block = 512
+	if !isFile {
+		return block
+	}
+	return block + (size+block-1)/block*block
+}
+
+// baseEntriesSize is sendDir(".", sizeonly)'s result for the entries of
+// base.tar; pg_control, backup_label and tablespace_map are not counted, as
+// in perform_base_backup.
+func baseEntriesSize(entries []baseEntry) int64 {
+	var n int64
+	for _, e := range entries {
+		n += tarMemberSize(e.isFile, e.info.Size())
+	}
+	return n
+}
+
+// tablespaceSize is sendTablespace(sizeonly)'s result: the version
+// directory's header and everything below it; 0 when it does not exist.
+func tablespaceSize(ts inPlaceTablespace) (int64, error) {
+	verAbs := filepath.Join(ts.dir, misc.TablespaceVersionDirectory)
+	if _, err := os.Stat(verAbs); err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var n int64
+	err := filepath.Walk(verAbs, func(path string, info fs.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		n += tarMemberSize(!info.IsDir(), info.Size())
+		return nil
+	})
+	return n, err
 }
 
 // appendWALSegments scans <dataDir>/pg_wal and appends the WAL segments in
