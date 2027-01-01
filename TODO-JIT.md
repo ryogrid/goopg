@@ -1,7 +1,7 @@
 # TODO-JIT
 
-LLVM JIT for goopg. Design: `docs/design/jit/README.md`. This file has the state of the work, and it is the first place for findings and changes of plan;
-settled ones move into the design documents. Branch `jit`, from `after-embd-pfdw` (38f5aabe0).
+LLVM JIT for goopg. How it works, and why: `docs/design/jit/README.md`. This file has the list of tasks, the benchmark tables and the environment. What is postponed is in `.ralph/deferral_ledger.md`, rows `JIT-*`.
+Branch `jit`, from `after-embd-pfdw` (38f5aabe0).
 
 States: `[ ]` open, `[~]` in work, `[x]` done.
 
@@ -12,7 +12,7 @@ States: `[ ]` open, `[~]` in work, `[x]` done.
 - [x] T0.3 Agent review of the design: 2 reviews, 40 findings, all worked in (`docs/design/jit/review-20261231.md`)
 - [x] T0.4 PostgreSQL 18.3 with LLVM in a private prefix, as a reference for EXPLAIN and for the gain
 - [x] T0.5 `scripts/jit-bench.sh` (goopg and PG, both workloads; report, digests)
-- [~] T0.6 Baseline: done but for PG on TPC-DS, stopped after 73 of 99 queries; the owner wants the next full measurement after P7
+- [x] T0.6 Baseline; PG on TPC-DS measured completely with T8.6
 
 ## P1 Second build
 
@@ -55,7 +55,7 @@ Done on branch `jit-llvm`, merged into `jit`.
 - [x] T5.5 Slice d: CASE, boolean logic
 - [x] T5.6 Fuzzing, guard pages, leaks, races, panics
 - [x] T5.7 Benchmark, checkpoint: `jit` stays off; compile cost first (T5.9)
-- [x] T5.8 Independent review of the code: 4 defects, all fixed (129b48623, e029fa5b1, 8e74026b8, 4d9d3da9a); second review of the fixes and of T5.9 in work
+- [x] T5.8 Independent review of the code: 4 defects, all fixed (129b48623, e029fa5b1, 8e74026b8, 4d9d3da9a); second review, of the fixes and of T5.9: ledger, JIT-R2-*
 - [x] T5.9 Compile cost: compilation in the background, a third of the compile time (654d2c826, 36fca1d41); all queries to be checked in the benchmark after P7
 
 ## P6 Nested loop filter (K4)
@@ -70,17 +70,9 @@ Done on branch `jit-llvm`, merged into `jit`.
 - [x] T7.2 K2 in the executor, parameters, instrumentation of fused nodes (227c226c6)
 - [x] T7.3 Benchmark of the affected queries; the full one follows
 
-## Order of the remaining work (owner, 31 December 2026)
-
-1. All three options of 03 §5.3: (a) better grouping in Go and (b) K3 over scans at the same time, then (c) a kernel for batches of join output.
-2. The full benchmark on a quiet machine: goopg before this branch, default build, JIT build with `off`, `on` and `force`; PG for TPC-DS.
-3. Merge into `after-embd-pfdw`, in the main checkout, without touching the staged work of M0150-0087 there.
-4. Then the nightly, by hand: `ci/batch/run-nightly.sh`. The one of 1 January 00:00 is skipped: the user unit `jit-nightly-hold` holds `~/.ralph/locks/goopg-nightly-run.lock`,
-   until it is stopped (`systemctl --user stop jit-nightly-hold`) or until 1 January 23:50.
-
 ## P8 Grouped aggregates
 
-Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
+Design: 03 §5.3. The analysis is under "Benchmarks", P8.
 
 - [x] T8.1 Analysis: where the time goes, compared with PG 18.3; prototype of the Go part (not committed)
 - [x] T8.2 Go: transitions chosen once, compiled grouping expressions, states in place (16c534835)
@@ -92,6 +84,7 @@ Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
 - [x] T8.8 Third independent review, of P8: no wrong rows, crash, race or leak from P8; one speed defect, integer keys with some strides were up to 4 times slower in the hash table, fixed together with an older defect, the zone of timetz keys; the other older differences are in the ledger (JIT-R3-*)
 
 - [x] T8.9 TPC-H Q2 with `jit = off`: 466 ms in the JIT build, 350 in the default build, same plan. Page faults of fresh memory, in every build; no defect of goopg, see "T8.6"
+- [x] T8.10 The probe index of hash joins had the same defect as the table of groups with some strides, and is older than the JIT; it uses the same function now ("T8.10" below)
 
 ## P9 Bitmap scans, code cache
 
@@ -148,7 +141,7 @@ T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with
 - [x] T10.1 Whole regress suite and isolation suite with JIT forced: no difference to `jit = off`, see below
 - [x] T10.2 `jit_dump_bitcode`
 - [ ] T10.3 Default of `jit`
-- [ ] T10.4 Findings moved into the design documents, ledger complete
+- [x] T10.4 Findings moved into the design documents, ledger complete
 
 ### T10.1, 6f5d24fd0 and c5e319cc7, LLVM, all thresholds 0, every statement waits for its kernels
 
@@ -172,55 +165,7 @@ T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with
 - LLVM 23.1.8: `~/.local/opt/llvm-23`, `source ~/.local/opt/llvm-23/env.sh`. Do not mix its `LD_LIBRARY_PATH` with other programs.
 - PostgreSQL 18.3 with JIT (LLVM 20): `~/.local/opt/pg183-jit`. Run it without `LD_LIBRARY_PATH`, otherwise it takes the libpq of `local_install`.
 - `postgres/local_install` was built without LLVM and with assertions: neither for JIT output nor for timing.
-
-## Findings and changes of plan
-
-| Date | Finding | Effect |
-|---|---|---|
-| 2026-12-31 | Owner: x86-64 Linux only | D8 |
-| 2026-12-31 | Owner: judge the effect on OLAP workloads, TPC-H and TPC-DS | D9, 05 §6 |
-| 2026-12-31 | `LLJIT.AddIRModule` crashes with concurrent use and leaks; the object route does not | D4 |
-| 2026-12-31 | The default `jit_above_cost` is exceeded by 11 of 22 TPC-H and 12 of 99 TPC-DS SF0.25 queries | benchmarks run with default thresholds and with cost 0 |
-| 2026-12-31 | A large part of the TPC-DS expression time is in nested loop filters | K4 |
-| 2026-12-31 | Go 1.27 switches off goopg's runtime shims: temporary enums of other sessions become visible, WAL insertion uses one stripe | P1 first |
-| 2026-12-31 | `LLJIT` resolves process symbols by default, and LLVM creates `memcpy` and `__udivti3` calls | symbol check of the object, 04 §1 |
-| 2026-12-31 | Compile time grows quickly with the number of columns (400 columns: up to 0.8 s) | limits, 03 §3.4 |
-| 2026-12-31 | Grouped aggregates in default plans are Partial and do not use `hashAgg` | K3 has two receivers |
-| 2026-12-31 | A context reference is held by the statement and by each worker goroutine, not by operators: `Close` does not run after a panic | 02 to be corrected in P10 |
-| 2026-12-31 | goopg's plan cache does not know the `jit*` settings; the flags are decided at every execution | ledger, JIT-P2-generic-plan-flags |
-| 2026-12-31 | `jit/go.mod` needs `godebug default=go1.25`, otherwise the two binaries run with different GODEBUG defaults | done in P1 |
-| 2026-12-31 | apt.llvm.org deletes old builds, so the pinned URLs of `setup-llvm23.sh` can stop working | `GOOPG_LLVM_DEBS` takes local copies (`~/.local/opt/llvm-23-debs`) |
-| 2026-12-31 | `jit-gate.sh` has no TPC runs with JIT forced yet | add when the provider generates code (T5.6) |
-| 2026-12-31 | `gls` `TestBackendIDRoundTrip` fails with `-tags noLinkname` with both Go versions | check whether it is older than this branch |
-| 2026-12-31 | `TestPort_PostgresFdwMixedShards`: the lost row is fixed by f68fcdc3e (0 of 8 runs, 4 of 8 without it); one run with the fix failed at the commit order check, cause unknown | examine apart from the JIT |
-| 2026-12-31 | Coverage of the program builder, sequential scans. TPC-H: 24 quals fully, 2 in part, 8 not, 19 without a qual. TPC-DS: 216, 3, 6, 233. Refused: LIKE 6, `to_date` 4, `substr` 3, sublink values 8, `/` 2 | K1 covers nearly all scans of both workloads |
-| 2026-12-31 | The programs ignore NOT NULL and always read the null bitmap (safer for damaged tuples); the state block has offsets instead of pointers | 03 §4.2, 04 §3 to be corrected |
-| 2026-12-31 | Casts are refused, also those the planner adds to CASE and COALESCE | to be solved for K2 (P7) |
-| 2026-12-31 | Older defect, not from the JIT: `char(n)` compared with a text that looks like a pg_lsn matches as a pg_lsn in the row path | ledger, JIT-P3-bpchar-lsn-compare |
-| 2026-12-31 | Go fuzzing with 16 workers on a loaded host ends with "fuzzing process hung", the input passes alone | fuzz with `-parallel 4` |
-| 2026-12-31 | Proposed outside the JIT: fold stable functions once per execution (Q15: 46 % of its time) | ledger, T2.5 |
-| 2026-12-31 | `MaxOptimized` is 16 columns, not 64: O3 on more columns costs compile time and the code is not faster. Only early-cse runs without `PGJIT_OPT3` | 03 §3.4, 04 §2 to be corrected |
-| 2026-12-31 | Join filters: a Go hash filter on the equality is about 10 times faster than native code over blocks. Q74 needs no JIT for its gain | K4 only serves filters without a usable equality; 03 and 05 to be corrected |
-| 2026-12-31 | Q74: PG has the same plan and removes the same 127,916,814 pairs. The cause is the row estimate of 1, which PG shares | planner not changed |
-| 2026-12-31 | Comparisons of columns declared `int` or `serial` went through the interpreter in join filters | fixed in 92b90d6b9 |
-| 2026-12-31 | Plain EXPLAIN does not count the function of a join kernel, unlike PG | ledger, JIT-P6-join-explain |
-| 2026-12-31 | `date + int` in a join filter is not compiled; numerics with a very long scale gain little | open |
-| 2026-12-31 | All 99 TPC-DS queries with JIT forced: 9.6 s of 38.3 s is compilation | matters for P9 (code cache) and for the default of `jit` |
-| 2026-12-31 | K1 leaves no tuple to Go in any query of TPC-H SF1 and TPC-DS SF0.25; kernels ran in all 22 and all 99 | |
-| 2026-12-31 | A `to_date` of literals, also with an interval added, is a constant of the program. Q15 went through 3313 ms without JIT, 409 ms with it | |
-| 2026-12-31 | A scan without a qual compiles at its first page, as a hash join can still ask it to defer columns; plain EXPLAIN can show two functions more than are created | 03 §5.1 to be corrected |
-| 2026-12-31 | Kernels that only filter: 0.84 of the time if 1 % of the rows pass, 1.03 to 1.06 if half or all do. First condition not compiled (LIKE): 1.10 if 1 % pass, 0.71 if all do | decide at the checkpoint, T5.7 |
-| 2026-12-31 | No kernel for scans that return the ctid (UPDATE, DELETE, FOR UPDATE); `float8` columns cannot be extracted | ledger, JIT-P4-ctid; `float8` open |
-| 2026-12-31 | TPC-H with LLVM forced: 0.88 of the total time, but 18 of 22 queries are slower, mostly by compile time, about 3 s in total. Loaded machine, 3 runs | thresholds and compile time are the question of T5.7 |
-| 2026-12-31 | Review 1: comparisons of two strings guess uuid, array or pg_lsn from the value, so the row path, the hash filter and the kernel can differ, also with `jit = off` | fixed, 129b48623: the declared types decide, in all paths; about 5,000 statements compared with PG 18.3 |
-| 2026-12-31 | Review 2: after a panic of the leader, code can be freed that a parallel worker still runs | fixed, e029fa5b1: each worker owns the contexts of its functions |
-| 2026-12-31 | Review 3: `TestJitJoinAgreesWithGo` compared Go with Go | fixed, 8e74026b8. The stronger tests found that some projections had a kernel only under EXPLAIN ANALYZE: fixed, af022a9d7 |
-| 2026-12-31 | Nobody waits for the compiler: operators start in Go and take the kernel later. Tests with the JIT forced need `GOOPG_JIT_WAIT=1`, or part of the coverage is lost | 02, 04, 05 updated |
-| 2026-12-31 | Older risk, not from the JIT: after a panic of the leader, workers outlive its memory arenas and its temporary file registry | open |
-| 2026-12-31 | The test servers of all worktrees share one memory limit of 22 GB; heavy runs that overlap are throttled, and their times are worthless | a common lock |
-| 2026-12-31 | Review 4: a scan with a qual compiles in Open, even if it never reads a page (40 partitions: 40 kernels) | fixed, 4d9d3da9a |
-| 2026-12-31 | LLVM forced on the merged tree: digests equal for 22 of 22 and 99 of 99 queries, server tests pass | |
-| 2026-12-31 | Older defect, not from the JIT, wrong rows: an untyped literal left of a sub-SELECT is not converted to the type of the column (`'0/0A' IN (SELECT lsn ...)`) | ledger, JIT-R2-literal-sublink; a task of its own, in the planner |
+- The test servers of all worktrees share one memory limit of 22 GB. Heavy runs that overlap are throttled, and their times are worthless.
 
 ## Benchmarks
 
@@ -331,6 +276,27 @@ With `GOGC=off` nothing is reused, so each run of Q2 touches 200 MB of new pages
 | Q2 after 7 times Q1, 3 servers each: first runs, then after 9 to 13 runs | 345, 475 | 345, 480 | 350, 480 | 340, 485 |
 
 With `GOGC=100` the runs that reuse memory take 265 to 280 ms. Comparisons of binaries have to alternate them, and take the minimum of several servers.
+
+### T8.10, hash join on integer keys with a stride
+
+1,000,000 probe rows, `jit = off`, no workers, minimum of 3, ms. "hit": all probes find a row; "miss": none does. PG 18.3 for comparison; before the JIT work (9b8b50af7) the times are those of "old". The third column is the mean number of entries
+that a probe passes, old and new.
+
+| Keys | probes | entries passed | old | new | PG |
+|---|---|---|---|---|---|
+| 2730, k * 1600000000 | hit | 424, 1 | 538 | 248 | 130 |
+| 2730, k * 615 | hit | 90, 1 | 300 | 237 | 122 |
+| 174762, k * 4300000 | hit | 295, 1 | 606 | 326 | 174 |
+| 174762, k * 43000000 | hit | 112, 1 | 420 | 329 | 178 |
+| 699050, k * 4300000 | hit | 936, 1 | 1730 | 573 | 346 |
+| 699050, k * 4300000 | miss | 1.5, 4 | 847 | 526 | 303 |
+| 699050, k | hit | 0, 8 | 573 | 493 | 319 |
+| 174762, k * 165 | hit | 3, 1 | 291 | 317 | 168 |
+| 174762, k * 165 | miss | 0.7, 4 | 230 | 275 | 132 |
+| 699050, k * 3200000000 | hit | 0, 1 | 508 | 613 | 361 |
+
+The last three are the price: strides that Fibonacci hashing spreads almost perfectly are mostly 5 to 10 % slower now, at worst 21 %. The usual joins are not slower: median of 12 runs in 3 servers each, new / old: TPC-H Q3 0.98,
+Q9 0.96, Q18 1.01, TPC-DS Q23 1.00, Q59 1.02; the minima of Q18, Q23 and Q59 are within 1 %.
 
 ### T5.7, quiet machine, 773bc7e30, GOAMD64=v3, sum of the minimum of 5 runs (PG: 3), s
 

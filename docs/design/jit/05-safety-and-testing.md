@@ -4,66 +4,77 @@
 
 | Risk | Prevention |
 |---|---|
-| fault in generated code | every tuple access bounds-checked (04 §3); output indexes are bounded, since pages with more than 291 visible tuples take the Go path and the call asserts the count; no pointer from a tuple is followed; fuzzing with damaged pages |
-| endless loop in generated code | the only backward edges are the driver, the digit loop, string loops and the group table probe, all with a counter |
-| LLVM fatal error | no target intrinsics, host CPU only, `Verify` before code generation, limits on program size |
-| LLVM memory | not counted by `GOMEMLIMIT`; limited number of compilations at once, size limit, bounded cache |
-| code freed while running | reference counts; a worker holds one until it ends, and releases the contexts of the functions that it runs itself |
-| Go memory misuse | no Go pointers in C memory; `GOEXPERIMENT=cgocheck2` run of the tests |
-| stack | generated code has only small allocas and runs on the system stack of cgo |
+| fault in generated code | every access to a tuple is bounds-checked (04 §3), as in the Go path; no pointer from a tuple is followed; a page with more than 291 visible tuples takes the Go path, and `State.Run` checks the row numbers before the call and what the kernel returns after it |
+| endless loop in generated code | the only backward edges are those of the driver, of digits, strings and list searches, and of the probe of the group table, all with a counter |
+| LLVM fatal error | no target intrinsics, host CPU only, `Verify` before code generation, limits on program size (03 §3.4) |
+| symbol that is not there | the object may refer to a fixed list only (04 §1) |
+| LLVM memory | not counted by `GOMEMLIMIT`; a limited number of compilations at once, the limits on size, the bounded cache (04 §6) |
+| code or state block freed while it is used | references of the statement and of each worker (02 §3) |
+| Go memory misuse | no pointers in state blocks, no Go pointers in C memory; page and rows are passed for the length of the call |
+| stack | generated code has no stack variables of its own, and runs on the system stack of cgo |
 
-An emergency switch exists by nature: `jit = off` in `postgresql.conf`.
-
-A damaged page that passes `PageHeapTupleAt` must not fault: the native reader has the same checks as `locate`.
+A failed `calloc` of a state block is a panic, which ends the query and not the server. The emergency switch is `jit = off` in `postgresql.conf`.
 
 ## 2. Long calls
 
-A native call blocks cancel and delays garbage collection only for its own length: one page, microseconds. The driver never loops over several pages.
+A native call blocks cancel and delays garbage collection only for its own length: one page or one block of 1024 rows, microseconds. The driver never loops over several.
 
 ## 3. Unit tests
 
-1. `internal/jit`: flags against a table derived from planner.c; program validation; key stability; block layout.
-2. Reference interpreter against the Go executor: for random schemas, rows and quals, `interp` and `evalFastExpr` agree, or `interp` says `redo`. Runs in the default build.
-3. Provider against the interpreter: for the same random programs, the state block is byte-identical. Runs in `jit/`.
-4. Fuzzing of 3 with damaged tuples (offsets, lengths, headers): no fault, the same verdicts.
-5. Pages are placed against an `mmap` guard page, so that reading too far faults; more than 291 rows, unaligned tuples, strings ending at byte 8192, a block of another layout.
-6. The generic CPU baseline as well as the host CPU.
-7. A panic injected into an operator: no leak, no code freed while a worker runs.
-8. The Go executor, interpreter and LLVM run on the same input: 2 and 3 alone miss an error of the program builder that both evaluators share.
-9. The share of `redo` is reported, so that a test that only compares `redo` with `redo` is noticed; the tests assert minimum pass shares.
-10. The kernel that comes late: a scan or join gets it before a random row and returns the same rows, with the same counters, as without it.
-11. Leak test: 10,000 compile and release cycles with flat RSS; concurrent compile, run and release under `-race` (which does not see native accesses).
+The same input goes through three evaluators: the ordinary Go path, the reference interpreter of `internal/jit`, and LLVM. Comparing only the last two would miss an error of the program builder, which both share.
+
+**`internal/jit`** (default build): flags against a table derived from planner.c (`TestFlags`); validation, keys and layout of programs; life cycle of contexts and entries; the cache; the interpreter on cases with known results; `FuzzInterpreterDamage`.
+
+**`internal/executor`** (default build, with the interpreter as provider; `jit-gate.sh` runs the same tests with LLVM):
+
+| Test | Compares with the ordinary path |
+|---|---|
+| `TestJitProgramsAgreeWithGo`, `FuzzJitPrograms` | verdicts and output of random quals over random rows, also over damaged pages |
+| `TestJitScanAgreesWithGo` | rows and counters of random scans, where the kernel can come before a random row |
+| `TestJitAggAgreesWithGo`, `TestJitGroupsAgreeWithGo`, `TestJitAggBatchesAgreeWithGo` | the same for K2, K3 and batches |
+| `TestJitJoinAgreesWithGo` | the same for K4, with all join types |
+| `TestJitWorkers`, `TestJitWorkerFunctions`, `TestJitPanic` | no context is left, and none freed early, with workers, functions and a panic in an operator |
+
+Others pin when kernels are compiled, replaced and given up, rescans, spilled groups, and which expressions have a program.
+
+**`jit/llvmjit`**: `TestRandomPrograms`, `-Aggregates`, `-Groups`, `-Joins`, `-Batches` compare the provider with the interpreter; `FuzzKernel` and `FuzzBatch` do so for damaged input.
+
+- The whole state block has to be the same byte for byte, also what is not to be written.
+- Each program runs in up to six variants: with and without the code for null bitmaps, OPT3, deforming off, and for a generic x86-64 as well as for the host's processor.
+- Pages and state blocks are placed against an `mmap` guard page, so that one byte too far faults; `TestPageEnd` and `TestRowBounds` have the borders.
+- The shares of `pass` and `redo` are asserted (at least 25 % pass, at most 35 % `redo` for sound pages), as a test that only compares `redo` with `redo` proves nothing.
+- `TestNoLeak`: 1000 compilations and releases add at most 16 MB (`GOOPG_JIT_LEAK_CYCLES` for more). `TestConcurrentUse` and `TestWorkersShareKernel` also run under `-race`, which does not see native accesses.
+
+Fuzzing by hand needs `-parallel 4`: with 16 workers on a loaded host Go reports "fuzzing process hung or terminated" for inputs that pass alone.
 
 ## 4. Server tests
 
-- SQL tests in `internal/testport` with `jit_above_cost = 0`: each kernel, NULLs, overflow errors and their position, order of errors, LIMIT, rescans, cursors,
-  prepared statements, parallel plans, cancel, ALTER TABLE between executions, fast defaults, TOAST. They run with the `interp` provider in the default build, and with LLVM
-  in the JIT build. They run with `GOOPG_JIT_WAIT=1` (02 §3), so that what is compiled does not depend on time; `TestJitBackground` runs without it, in 8 sessions with cancels and errors. `GOOPG_TEST_BINARY` selects the server binary, but only `cluster.New` reads it; about ten tests and `tpcds-sf025-regression.sh` build `./cmd/goopg` themselves. One helper
-  replaces these.
-- EXPLAIN output against the PG build with JIT (`--with-llvm`, private prefix), numbers masked.
-- The whole regress suite and the TPC-DS SF0.25 gate with JIT forced on (`jit = on`, all three costs 0), compared with the same run with JIT off. This is how
-  PG's own CI covers its JIT.
-- TPC-H: result digests of the 22 queries, JIT off against on.
+`internal/testport`: `TestJitScan`, `TestJitScanExtended` and `TestJitJoin` compare results, errors with all their fields, and counters with `jit` off and forced; `TestJitBackground` runs 8 sessions with cancels and errors.
 
-Every such run asserts `pg_jit_available()` and that kernels were really used by the query itself, not only by its EXPLAIN ANALYZE (a counter in the log or EXPLAIN), otherwise it proves nothing.
-The runs with JIT forced on need `GOOPG_JIT_WAIT=1` too, or many short queries end before their kernels are there. For the two TPC workloads that is `scripts/jit-bench.sh --arms off,force-wait`: it compares the
-digests, counts the kernels that ran in the queries themselves by the messages in the server's log, and fails if there are fewer than expected.
+- They take the interpreter, or the provider of the server that `GOOPG_TEST_BINARY` names. All tests take that binary from one helper, `internal/testutil/serverbin`; `tpcds-sf025-regression.sh` knows the variable too.
+- `GOOPG_JIT_WAIT=1` (02 §3) makes what is compiled independent of time. `TestJitBackground` runs without it.
+- The regress suite, or any other test, can run with JIT forced by `jit = on` and the three costs 0 in `postgresql.conf`. It needs `GOOPG_JIT_WAIT=1` too, or many short queries end before their kernels are there. So PG's own CI covers its JIT.
+- EXPLAIN output is compared with that of a PG 18.3 with LLVM (`TestExplainJIT`), numbers masked.
+- The two TPC workloads: `scripts/jit-bench.sh --arms off,force-wait` compares the digests of all queries, counts the kernels that ran in the queries themselves by the messages in the server's log, and fails if there are fewer than expected.
+  A run that does not know that kernels were used proves nothing.
 
 ## 5. Gates
 
-`scripts/jit-gate.sh`: vet and test in `jit/`, forced-JIT SF0.25 sweep, TPC-H digests. If LLVM is missing it reports SKIP with a non-zero exit code, never success.
-The gates of the root module stay as they are and must pass as before. The commit hooks count `jit/` as code and know the stamp of this gate; the nightly run has a stage for it.
+`scripts/jit-gate.sh`: vet of `jit/`, its tests with the checks of the bindings, the same under `-race` with the release build of the bindings, the JIT tests of `internal/executor` with LLVM, and the build of the server, which is started once. If LLVM is
+missing it reports SKIP-BLOCKED with exit code 3, never success. It has no TPC run; that is `jit-bench.sh`, by hand (ledger, JIT-P10-gate-without-tpc).
+
+The commit hooks count `jit/` as code, and ask for the stamp of this gate when `jit/` or `internal/jit/` changes. The nightly run has a stage for it (`ci/batch/stages/stage-jit.sh`). The gates of the root module do not need LLVM.
 
 ## 6. Benchmarks
 
 `scripts/jit-bench.sh`: the yardstick of the project (D9).
 
-- TPC-H SF1 (22 queries) and TPC-DS SF0.25 (99 queries) on private clones, never on the reference clusters; no ANALYZE; removed afterwards. Free disk is checked first.
-- For each query: `jit = off` and `jit = on`, with the default thresholds and with cost 0 (arms `on` and `force`; operators do not wait for the compiler in either), alternating in the same server so that server age and cache are equal. At least 5 runs, minimum and median.
-  Execution time, JIT time and the number of functions are recorded. Kernels stay for later runs (04 §6), so only the first run of an arm compiles: the minimum is the time with a warm cache, and the first run is in `raw.tsv`.
-- The default binary against the JIT binary with `jit = off`: a loss from Go 1.27 or from linking LLVM would not be seen inside one server.
-- Parallelism: default, and serial as a second table.
-- The same queries on the PG 18.3 build with LLVM, JIT off and on: what PG gains is the reference for the goal.
+- TPC-H SF1 (22 queries) and TPC-DS SF0.25 (99 queries) on private clones, never on the reference clusters; no ANALYZE. Free disk is checked first.
+- Arms: `off`, `on` with the default thresholds, `force` with cost 0; operators do not wait for the compiler in any of them. They alternate in one session of one server, so that server age and cache are equal. The report has minimum and median of 5 runs,
+  JIT time and number of functions. Kernels stay for later runs (04 §6), so only the first run of an arm compiles: the minimum is the time with a warm cache, and the first run is in `raw.tsv`.
+- The default build is compared with the JIT build, and with the state before this work, in runs with `jit = off`, as a loss from another Go version or from linking LLVM would not be seen inside one server.
+- The same queries on PG 18.3 with LLVM, JIT off and on: what PG gains is the reference for the goal.
 - Results are checked by digest in the same run.
-- Reported: per query ratio, total, geometric mean, and the queries that got slower. Micro-benchmarks only explain results; they do not replace them.
-- Improvements of the Go path (constant folding, IN lists, line pointers) are measured apart from the JIT.
+- Reported: ratio per query, total, geometric mean, and the queries that got slower. Micro-benchmarks only explain results; they do not replace them.
+
+The results are in `TODO-JIT.md`.
