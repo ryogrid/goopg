@@ -529,6 +529,6 @@ var genTokenNums = map[string]int{
 	"yyEofCode": 1,
 	"yyErrCode": 2,
 	"yyInitialStackSize": 64,
-	"yyLast": 87963,
+	"yyLast": 87843,
 	"yyPrivate": 57344,
 }

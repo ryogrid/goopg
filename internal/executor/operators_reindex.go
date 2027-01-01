@@ -86,11 +86,14 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	}
 	// REINDEX DATABASE (its name is optional since PG 15) rebuilds the
 	// indexes of every user table of the current database. M0095-0004n2b.
-	if err := o.checkDatabasePermission(); err != nil {
+	if err := o.checkDatabaseTarget(); err != nil {
 		return nil, err
 	}
 	if strings.EqualFold(o.stmt.ObjectType, "DATABASE") {
 		return nil, o.reindexDatabase()
+	}
+	if strings.EqualFold(o.stmt.ObjectType, "SYSTEM") {
+		return nil, o.reindexSystemCatalogs()
 	}
 	if o.stmt.Name == "" {
 		return nil, EOF
@@ -274,16 +277,6 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 			}
 		}
 		return nil, o.reindexTables(o.tablesWithStorage(schemaName))
-	case "SYSTEM":
-		// ReindexMultipleTables REINDEX_OBJECT_SYSTEM: every system catalog of
-		// the current database. M0095-0004n2e2. CONCURRENTLY is refused first,
-		// as ReindexMultipleTables does (indexcmds.c). M0095-0004n3.
-		if o.stmt.Concurrently {
-			return nil, &ExecError{Code: "0A000", Message: "cannot reindex system catalogs concurrently"}
-		}
-		if err := o.reindexSystemCatalogs(); err != nil {
-			return nil, err
-		}
 	}
 	return nil, EOF
 }
@@ -297,13 +290,24 @@ func mayReindexAll(im *catalog.InMemory, ctx *Context, owner uint32) bool {
 	return im.HasPrivsOfRole(role, aclOwnerOrBootstrap(owner)) || im.HasPrivsOfRole(role, rolePgMaintain)
 }
 
-func (o *reindexOp) checkDatabasePermission() error {
-	im, ok := underlyingInMemory(o.ctx.Catalog)
-	if !ok || !strings.EqualFold(o.stmt.ObjectType, "DATABASE") && !strings.EqualFold(o.stmt.ObjectType, "SYSTEM") {
+// checkDatabaseTarget is ReindexMultipleTables' opening checks for REINDEX
+// SYSTEM / DATABASE, in its order: SYSTEM CONCURRENTLY is refused, a name
+// other than the current database's is refused (the name is optional since
+// PG 15), then the caller must own the database or have pg_maintain.
+// M0150-0107 (REINDEX SYSTEM other used to succeed).
+func (o *reindexOp) checkDatabaseTarget() error {
+	if !strings.EqualFold(o.stmt.ObjectType, "DATABASE") && !strings.EqualFold(o.stmt.ObjectType, "SYSTEM") {
 		return nil
 	}
+	if strings.EqualFold(o.stmt.ObjectType, "SYSTEM") && o.stmt.Concurrently {
+		return &ExecError{Code: "0A000", Message: "cannot reindex system catalogs concurrently"}
+	}
 	if o.stmt.Name != "" && o.stmt.Name != o.ctx.CurrentDatabase {
-		return nil // reported by the statement
+		return &ExecError{Code: "0A000", Message: "can only reindex the currently open database"}
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
 	}
 	if !mayReindexAll(im, o.ctx, im.DatabaseOwner(o.ctx.CurrentDatabase)) {
 		return notOwner("database", o.ctx.CurrentDatabase)
@@ -982,9 +986,6 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 // them), as are other sessions' temporary tables (RELATION_IS_OTHER_TEMP);
 // a relation dropped meanwhile is skipped. M0095-0004n2b.
 func (o *reindexOp) reindexDatabase() error {
-	if o.stmt.Name != "" && o.stmt.Name != o.ctx.CurrentDatabase {
-		return &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "can only reindex the currently open database"}
-	}
 	return o.reindexTables(o.tablesWithStorage(""))
 }
 

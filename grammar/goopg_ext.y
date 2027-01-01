@@ -2349,6 +2349,19 @@ reindex_stmt:
 				r.Tablespace = o.tablespace
 				$$ = r
 			}
+	/* gram.y reindex_target_all opt_single_name: the database name is
+	   optional for DATABASE / SYSTEM (PG 15+) and a plain ColId. M0150-0107. */
+	| REINDEX opt_reindex_opts opt_concurrently reindex_all_kind opt_concurrently opt_reindex_db_name
+			{
+				o := $2.(*reindexOpts)
+				r := NewReindexStmt($<p>1, o.verbose, $3 || $5, $4, $6)
+				r.Tablespace = o.tablespace
+				$$ = r
+			}
+
+opt_reindex_db_name:
+		/* empty */   { $$ = "" }
+	| ColId           { $$ = $1 }
 
 /* REINDEX ( VERBOSE | TABLESPACE name , ... ): ExecReindex's option list.
    TABLESPACE used to be parsed and dropped; it is carried now so a move of a
@@ -2368,8 +2381,10 @@ reindex_opt:
 reindex_kind:
 		INDEX       { $$ = "INDEX" }
 	| TABLE         { $$ = "TABLE" }
-	| DATABASE      { $$ = "DATABASE" }
 	| SCHEMA        { $$ = "SCHEMA" }
+
+reindex_all_kind:
+		DATABASE    { $$ = "DATABASE" }
 	| SYSTEM_P      { $$ = "SYSTEM" }
 
 /* CLUSTER takes NO parenthesised option list in legacy ("expected identifier

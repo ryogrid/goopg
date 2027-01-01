@@ -21785,12 +21785,18 @@ completion path.
   - 2027\-01\-02 \(done, stale\): at c06016ff4 `polroles::regrole[]` and `'{<oid>}'::oid[]::regrole[]` print `{r2}`; regclass\[\] and regtype\[\] print names too\. Fixed by later work \(likely 6c0bea623, P15\-8a, one output function for the wire, COPY TO and DETAIL\)\.
     - Pin added: TestPort\_RegArrayOutput\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0107 — REINDEX DATABASE / REINDEX SYSTEM without a name is a syntax error** \(filed 2026\-12\-20 by M0095\-0004n2b; nearby, not worked\)
+- [x] **M0150-0107 — REINDEX DATABASE / REINDEX SYSTEM without a name is a syntax error** \(filed 2026\-12\-20 by M0095\-0004n2b; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004n2b
   - Proof: `REINDEX DATABASE;` fails `syntax error at end of input`; PG 15\+ gram\.y ReindexStmt accepts `REINDEX opt_reindex_option_list {SYSTEM_P|DATABASE} opt_concurrently opt_single_name` with the name optional \(the current database\)\. reindexdb always sends the name, so scripts 090 is not blocked\.
   - Scope: grammar ReindexStmt optional name for DATABASE / SYSTEM; the executor already treats an empty name as the current database \(reindexDatabase\)\.
+  - 2027\-01\-02 \(done\): grammar/goopg\_ext\.y reindex\_stmt gets a second production `REINDEX opts [CONCURRENTLY] reindex\_all\_kind [CONCURRENTLY] opt\_reindex\_db\_name` \(DATABASE / SYSTEM, name an optional ColId as gram\.y opt\_single\_name\); reindex\_kind keeps INDEX / TABLE / SCHEMA with a required name\.
+    - Executor: reindexOp\.checkDatabaseTarget runs ReindexMultipleTables' checks in its order — SYSTEM CONCURRENTLY refused, a name other than the current database refused \(0A000\) for SYSTEM too \(`REINDEX SYSTEM other` used to succeed\), then ownership; SYSTEM without a name now reindexes the catalogs instead of returning early\.
+    - `REINDEX DATABASE a\.b` is now a syntax error at "\." as in PG \(it used to parse as a qualified name\)\.
+    - Tests: TestReindexDatabaseSystemName, 4 new parity goldens; TestPort\_Scripts090/091 and TestReindexSystemRebuildsCatalogIndexes still pass\.
+    - Filed M0150\-0158 \(REINDEX \(VERBOSE\) prints no INFO lines\)\.
+  - Movement: none — regress create\_index line 1298 still fails on the option\-list CONCURRENTLY task\.
 - [ ] **M0150-0108 — CREATE DATABASE … TEMPLATE t copies the default database's user schemas, not t's, when t has no tables** \(filed 2026\-12\-21 by M0110\-0001a; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22117,6 +22123,12 @@ completion path.
   Origin: M0150\-0105
   - goopg behaves as a PG build configured \-\-without\-icu \(initdb: error: ICU is not supported in this build; CREATE COLLATION … provider icu refused\)\. The PG 18\.3 oracle is built with ICU, so initdb/t/001 under prove with with\_icu=yes gives 48/57 and regress collate\.icu\.utf8 cannot pass\.
   - Options: \(a\) stay no\-ICU and run the TAP / regress ports with with\_icu=no \(the current state\); \(b\) implement the ICU provider \(pg\_locale\_icu\.c: collation, ctype, icu\_validation\_level, ICU rules\) — a Go ICU binding or a pure\-Go collator, a large dependency decision\.
+- [ ] **M0150-0158 — REINDEX \(VERBOSE\) prints no INFO lines** \(filed 2027\-01\-02 by M0150\-0107; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0107
+  - Proof: on goopg `REINDEX \(VERBOSE\) TABLE vt`, `REINDEX \(VERBOSE\) DATABASE` and `REINDEX \(VERBOSE\) SYSTEM` print only the REINDEX tag; PG prints `INFO:  index "vt\_pkey" was reindexed` with `DETAIL:  CPU: user: … s, system: … s, elapsed: … s` per index, and `INFO:  table "…" was reindexed` per table for the multi\-table forms \(probe 2027\-01\-02\)\.
+  - Scope: index\.c reindex\_index \(REINDEXOPT\_VERBOSE ereport INFO with pg\_rusage\_show\) and indexcmds\.c ReindexMultipleInternal \(table INFO\); the reindexOpts\.verbose flag already reaches ReindexStmt\.Verbose\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
