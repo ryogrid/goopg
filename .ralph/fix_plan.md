@@ -21662,12 +21662,14 @@ Movement: none — fixed earlier by owner work; pin only\.
     - Wire trace \(strace of psql\) was the key: psql prints a NOTICE at once but COPY rows only at CopyDone, so the AFTER NOTICE must come after CopyDone, not merely after the row\.
     - regress copydml 3→0 \(flipped to pass, TestPort\_RegressSuite/copydml\); copy, copy2, copyselect, triggers, returning, with unchanged vs a HEAD build; COPY TAP tests PASS\.
   - Movement: regress copydml 3→0\.
-- [ ] **M0150-0095 — pass\-required regress time and timetz fail** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
+- [x] **M0150-0095 — pass\-required regress time and timetz fail** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004c3
   - Measured on HEAD 4c02b2f0a and with the c3 change: time 2/207, timetz 12/298 \(inventory says pass\)\. The diffs: the LINE/caret context of the `INSERT … VALUES ('15:36:39 America/New_York')` error is missing and an EXTRACT\(DAY/FORTNIGHT/TIMEZONE FROM TIME …\) error carries one PG does not; timetz's view over `AT LOCAL` / `AT TIME ZONE` deparses as written instead of PG's ruleutils form\.
   - Resume: bisect first \(the rows were passing\); then the error position of time/timetz input errors and ruleutils' AT LOCAL / AT TIME ZONE deparse\.
+  - 2027\-01\-01 \(done, stale\): at 3f98e1782 pg\-regress\-runner gives time 0/207 and timetz 0/298, and TestPort\_RegressSuite/time and /timetz pass; the inventory rows were already pass\. Fixed by later work \(likely the P18 owner merges of 2026\-12\-28, e\.g\. 6f4f1a3e4\); the must\-pass suite is the pin\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0096 — statistics views that still carry timestamps as text** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
   Kind: impl
   Parent: none
