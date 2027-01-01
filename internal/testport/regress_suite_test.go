@@ -360,8 +360,7 @@ var regressExcluded = map[string]string{
 	"psql": "psql meta-commands; out of scope for goopg v0.", "psql_crosstab": "psql crosstab; out of scope for goopg v0.",
 	"psql_pipeline": "psql pipelining; out of scope for goopg v0.",
 	// Network types
-	"inet": "Network address type; out of scope for goopg v0.", "macaddr": "MAC address type; out of scope for goopg v0.",
-	"macaddr8": "MAC address 8-byte type; out of scope for goopg v0.",
+	"inet": "Network address type; out of scope for goopg v0.",
 	// Catalog sanity
 	"misc_sanity": "Catalog sanity; excluded.", "oidjoins": "OID referential integrity; excluded.",
 	"opr_sanity": "Operator catalog sanity; excluded.", "sanity_check": "General catalog sanity; excluded.",

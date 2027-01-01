@@ -182,6 +182,7 @@
 %type <expr>	a_expr c_expr where_clause having_clause b_expr name_or_call field_select_expr
 %type <expr>	func_expr_common_subexpr
 %type <str>	sql_value_func_name unicode_normal_form
+%type <str>	json_predicate_type_constraint json_key_uniqueness_constraint_opt
 %type <node>	cse_wl when_then filter_clause within_group_clause
 %type <exprs>	opt_func_call_args
 %type <str>	subq_op extract_field
@@ -2530,6 +2531,21 @@ a_expr:
 			{
 				$$ = NewUnaryOp($<p>2, OpNot, specialFormCall($<p>2, "is_normalized", []Expr{$1, NewStringConst($<p>4, $4)}))
 			}
+	/* IS [NOT] JSON [VALUE | ARRAY | OBJECT | SCALAR] [WITH | WITHOUT UNIQUE
+	   [KEYS]] — gram.y :15394 json_predicate_type_constraint /
+	   json_key_uniqueness_constraint_opt (JsonIsPredicate). goopg has no
+	   JsonIsPredicate node: the predicate is a keyword-syntax call of the
+	   internal name "is json" (unreachable unquoted) whose second argument is
+	   the SQL text that follows IS JSON, as ruleutils prints it. The NOT form
+	   wraps it, as gram.y's makeNotExpr does. */
+	| a_expr IS json_predicate_type_constraint json_key_uniqueness_constraint_opt %prec IS
+			{
+				$$ = jsonIsPredicate($<p>2, $1, $3+$4)
+			}
+	| a_expr IS NOT json_predicate_type_constraint json_key_uniqueness_constraint_opt %prec IS
+			{
+				$$ = NewUnaryOp($<p>2, OpNot, jsonIsPredicate($<p>2, $1, $4+$5))
+			}
 	/* Postfix spellings — gram.y :15200 ISNULL / NOTNULL. */
 	| a_expr ISNULL
 			{
@@ -3248,6 +3264,22 @@ unicode_normal_form:
 	| NFD			{ $$ = "NFD" }
 	| NFKC			{ $$ = "NFKC" }
 	| NFKD			{ $$ = "NFKD" }
+
+json_predicate_type_constraint:
+	JSON %prec UNBOUNDED		{ $$ = "" }
+	| JSON VALUE_P			{ $$ = "" }
+	| JSON ARRAY			{ $$ = " ARRAY" }
+	| JSON OBJECT_P			{ $$ = " OBJECT" }
+	| JSON SCALAR			{ $$ = " SCALAR" }
+
+/* KEYS is a noise word; the KEYS-less forms take a precedence below KEYS
+   (gram.y's comment on json_key_uniqueness_constraint_opt). */
+json_key_uniqueness_constraint_opt:
+	WITH UNIQUE KEYS			{ $$ = " WITH UNIQUE KEYS" }
+	| WITH UNIQUE %prec UNBOUNDED		{ $$ = " WITH UNIQUE KEYS" }
+	| WITHOUT UNIQUE KEYS			{ $$ = "" }
+	| WITHOUT UNIQUE %prec UNBOUNDED	{ $$ = "" }
+	| /* EMPTY */ %prec UNBOUNDED		{ $$ = "" }
 
 sql_value_func_name:
 		CURRENT_TIMESTAMP	{ $$ = "current_timestamp" }

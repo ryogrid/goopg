@@ -92,6 +92,8 @@ func (o *explainOp) Open(ctx *Context) error {
 		planNs = o.plan.PlanningNs
 		execStart := time.Now()
 		defer ctx.Pool.CountUsage()()
+		ctx.StartJit(o.plan.Child)
+		defer ctx.endPlanJit()
 		var inner Operator
 		var err error
 		prevScope := ctx.explainScope
@@ -123,6 +125,9 @@ func (o *explainOp) Open(ctx *Context) error {
 			return err
 		}
 		execNs = time.Since(execStart).Nanoseconds()
+		if err := ctx.waitJit(); err != nil {
+			return err
+		}
 		// Nodes below a Gather report the sum over their execution sites
 		// on their own line, as PG folds worker instrumentation into the
 		// node's (InstrAggNode) before ExplainNode runs (M0122-0021).
@@ -138,10 +143,13 @@ func (o *explainOp) Open(ctx *Context) error {
 		}
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
-			o.rows = append(o.rows,
-				Row{NewStringDatum(fmt.Sprintf("Planning Time: %.3f ms", nsToMs(planNs)))},
-				Row{NewStringDatum(fmt.Sprintf("Execution Time: %.3f ms", nsToMs(execNs)))},
-			)
+			o.rows = append(o.rows, Row{NewStringDatum(fmt.Sprintf("Planning Time: %.3f ms", nsToMs(planNs)))})
+		}
+		if explainShowsCosts(opts) {
+			o.rows = append(o.rows, explainJITLines(ctx.jit, timing)...)
+		}
+		if summary {
+			o.rows = append(o.rows, Row{NewStringDatum(fmt.Sprintf("Execution Time: %.3f ms", nsToMs(execNs)))})
 		}
 		return nil
 	}
@@ -154,6 +162,13 @@ func (o *explainOp) Open(ctx *Context) error {
 	// prints the planner's time alone (ExplainQuery: es->summary =
 	// summary_set ? summary : analyze; ExplainOnePlan, explain.c:624).
 	plainSummary := opts.Set.Summary && opts.Summary
+	if explainShowsCosts(opts) {
+		ctx.StartJit(o.plan.Child)
+		defer ctx.endPlanJit()
+		if err := ctx.prepareJit(o.plan.Child); err != nil {
+			return err
+		}
+	}
 	var b strings.Builder
 	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 	o.showNames(ctx)
@@ -166,8 +181,14 @@ func (o *explainOp) Open(ctx *Context) error {
 		o.rows = append(o.rows,
 			Row{NewStringDatum(fmt.Sprintf("Planning Time: %.3f ms", nsToMs(o.plan.PlanningNs)))})
 	}
+	if explainShowsCosts(opts) {
+		o.rows = append(o.rows, explainJITLines(ctx.jit, false)...)
+	}
 	return nil
 }
+
+// explainShowsCosts says whether COSTS is on, which is the default.
+func explainShowsCosts(opts parser.ExplainOptions) bool { return !opts.Set.Costs || opts.Costs }
 
 // appendExplainSettingsRow adds the upstream `Settings: k = 'v', ...` TEXT
 // line (ExplainPrintSettings in explain.c, non-JSON branch) when EXPLAIN
@@ -6459,6 +6480,22 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				typ = x.Cast.TargetType
 			}
 			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
+		}
+		if x.Name == parser.JSONIsPredicateFunc && len(x.Args) == 2 {
+			// T_JsonIsPredicate prints as the predicate (M0150-0085).
+			suffix := ""
+			if c, ok := x.Args[1].(*optimizer.StringConst); ok {
+				suffix = c.Value
+			}
+			arg := x.Args[0]
+			if c, ok := arg.(*optimizer.CastExpr); ok && !c.Explicit {
+				arg = c.Operand
+			}
+			text := formatExprQual(arg, reg, qualify)
+			if c, ok := arg.(*optimizer.StringConst); ok && c.Type.Name != "text" {
+				text = quoteLiteral(c.Value) + "::text" // an unknown operand is coerced to text
+			}
+			return "(" + text + " IS JSON" + suffix + ")"
 		}
 		if x.Math != nil && x.Math.Name == "overlaps" && len(x.Args) == 4 {
 			parts := make([]any, 4)

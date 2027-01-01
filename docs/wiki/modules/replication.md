@@ -340,7 +340,7 @@ sequenceDiagram
 
 ## Dependencies
 
-- **Used by** `internal/postmaster` (wires `NewApplyLauncher`, `NewHandler`) and `cmd/goopg/standby.go` (`StartWalReceiver`). Direction is **postmaster → replication → backup**; replication must not import postmaster.
+- **Used by** `internal/postmaster` (wires `NewApplyLauncher`, `NewHandler`) and `internal/goopgmain/standby.go` (`StartWalReceiver`). Direction is **postmaster → replication → backup**; replication must not import postmaster.
 - **Uses** `internal/libpq`, `internal/catalog` (`PubSub`), `internal/executor` (`ApplyWorker`), `internal/access/transam/xlog` (`Writer`, `Slots`, `SyncRep`, `SlotDecoder`, `PgOutput`, `RecordIterator`, …), `internal/backup`, `internal/storage`, `internal/utils/misc` + `errcodes`.
 
 ## Notable patterns / gotchas

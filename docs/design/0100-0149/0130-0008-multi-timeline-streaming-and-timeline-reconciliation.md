@@ -18,7 +18,7 @@ Three timeline-related gaps block PG physical replication:
    TLI in pg_control's `checkPointCopy.ThisTimeLineID`. On promotion,
    these could diverge if only one is updated.
 
-3. **Promotion TLI bump:** `cmd/goopg/standby.go finalizePromotion` bumps
+3. **Promotion TLI bump:** `internal/goopgmain/standby.go finalizePromotion` bumps
    TLI and writes the history file, but the running WAL writer keeps the
    old TLI for the process lifetime (mid-stream segment renaming deferred).
 
@@ -59,7 +59,7 @@ Three timeline-related gaps block PG physical replication:
 
 ### Promotion (S8.5)
 
-- `finalizePromotion` in `cmd/goopg/standby.go`:
+- `finalizePromotion` in `internal/goopgmain/standby.go`:
   1. Drain WAL to current LSN.
   2. newTLI = oldTLI + 1.
   3. Append history entry: `oldTLI \t switch_lsn \t "promoted"`.
@@ -84,7 +84,7 @@ Three timeline-related gaps block PG physical replication:
 - `internal/server/replication.go:427` — single-timeline rejection
 - `internal/initdb/timeline.go` — `LoadOrCreateTimelineID`, `WriteTimelineID`
 - `internal/wal/timeline_history.go` — `ReadHistory`, `WriteHistory`
-- `cmd/goopg/standby.go` — `finalizePromotion`
+- `internal/goopgmain/standby.go` — `finalizePromotion`
 - `postgres/src/backend/access/transam/xlog.c` — timeline management
 
 ## What was built (2026-08-09)
@@ -127,7 +127,7 @@ recovery and tests find segments regardless of TLI.
 
 ### S8.5 — Promotion pg_control update
 
-`finalizePromotion` (`cmd/goopg/standby.go`) now calls `control.UpdateControlFile`
+`finalizePromotion` (`internal/goopgmain/standby.go`) now calls `control.UpdateControlFile`
 to set `CheckPointCopyThisTLI = newTLI` and `CheckPointCopyPrevTLI = oldTLI` after
 writing the flat file. Mirrors upstream's `CreateEndOfRecoveryRecord`.
 

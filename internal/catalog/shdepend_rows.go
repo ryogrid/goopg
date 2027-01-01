@@ -13,7 +13,7 @@ import (
 // the rows for pg_shdepend, DROP ROLE and DROP OWNED. M0095-0004m3, P14-38.
 //
 // Not covered: collations, conversions, statistics objects, publications,
-// event triggers, languages, large objects and the grants of role membership.
+// event triggers, the owners of languages, large objects and the grants of role membership.
 
 const (
 	shdepClassPgClass        = 1259 // RelationRelationId
@@ -31,6 +31,7 @@ const (
 	shdepClassPgOpfamily     = 2753
 	shdepClassPgTSDict       = 3600
 	shdepClassPgTSConfig     = 3602
+	shdepClassPgLanguage     = 2612
 	// firstUnpinnedObjectID is FirstUnpinnedObjectId (access/transam.h):
 	// shdepAddDependency records nothing for a referenced role below it (the
 	// bootstrap superuser and the predefined pg_* roles are pinned).
@@ -136,8 +137,18 @@ func (c *InMemory) SharedDependencies() []SharedDependency {
 	for _, a := range aggregates {
 		inDB(shdepClassPgProc, a.DBOid, a.OID, a.Owner)
 	}
-	for k := range c.objectACLs { // of the functions that every database has
-		if _, isSchema := initdbACLs()[k.OID]; k.OID < FirstUserOID && k.DB != 0 && !relations[k.OID] && (!isSchema || BuiltinProcHasInitACL(k.OID)) {
+	for k := range c.objectACLs { // of the functions and languages that every database has
+		if k.Col != 0 || k.DB == 0 {
+			continue
+		}
+		if name, _, isLang := c.languageByOIDLocked(k.DB, k.OID); isLang {
+			// Only the GRANTs of a language: its owner is not recorded
+			// (M0150-0012a).
+			d := SharedDependency{DB: k.DB, Class: shdepClassPgLanguage, Obj: k.OID, Desc: "language " + name}
+			acl(d, c.languageOwnerLocked(k.DB, k.OID), held(d))
+			continue
+		}
+		if _, isSchema := initdbACLs()[k.OID]; k.OID < FirstUserOID && !relations[k.OID] && (!isSchema || BuiltinProcHasInitACL(k.OID)) {
 			inDB(shdepClassPgProc, k.DB, k.OID, 0)
 		}
 	}
@@ -174,6 +185,14 @@ func (c *InMemory) SharedDependencies() []SharedDependency {
 		owner, _ := c.roleOIDLocked(ts.owner)
 		owned(SharedDependency{Class: shdepClassPgTablespace, Obj: ts.oid, Desc: "tablespace " + name}, owner)
 	}
+	// The GRANTs on the built-in tablespaces (M0150-0012b).
+	for _, ts := range []struct {
+		oid  uint32
+		name string
+	}{{DefaultTablespaceOID, "pg_default"}, {GlobalTablespaceOID, "pg_global"}} {
+		d := SharedDependency{Class: shdepClassPgTablespace, Obj: ts.oid, Desc: "tablespace " + ts.name}
+		acl(d, BootstrapSuperuserOID, held(d))
+	}
 	for _, d := range c.foreignShDepsLocked() {
 		add(SharedDependency{DB: d.db, Class: d.class, Obj: d.obj, Role: d.role, Type: d.depType[0], Desc: d.desc})
 	}
@@ -208,4 +227,13 @@ func (c *InMemory) PGShdependRows() [][]string {
 			strconv.Itoa(shdepClassPgAuthID), foreignOIDText(d.Role), string(d.Type)})
 	}
 	return out
+}
+
+func (c *InMemory) languageOwnerLocked(db, oid uint32) uint32 {
+	for _, l := range c.userLanguages {
+		if l.DBOid == db && l.OID == oid {
+			return l.Owner
+		}
+	}
+	return BootstrapSuperuserOID
 }

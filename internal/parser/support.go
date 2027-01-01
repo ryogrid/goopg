@@ -1836,6 +1836,16 @@ func specialFormCall(pos int, name string, args []Expr) *FuncCall {
 	return fc
 }
 
+// JSONIsPredicateFunc is the internal name of `x IS JSON …` (gram.y
+// JsonIsPredicate): a keyword-syntax call whose first argument is x and whose
+// second is the text that follows IS JSON (" OBJECT", " WITH UNIQUE KEYS"),
+// as ruleutils prints it. The space keeps it from being written unquoted.
+const JSONIsPredicateFunc = "is json"
+
+func jsonIsPredicate(pos int, x Expr, suffix string) *FuncCall {
+	return specialFormCall(pos, JSONIsPredicateFunc, []Expr{x, NewStringConst(pos, suffix)})
+}
+
 // plainCall is for the spelling with commas, which is an ordinary function call.
 func plainCall(e Expr) Expr {
 	if fc, ok := e.(*FuncCall); ok {

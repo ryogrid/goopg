@@ -21,6 +21,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/testutil/freeport"
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/testutil/util"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 )
@@ -39,7 +40,7 @@ type Options struct {
 	RepoRoot     string
 	DataDir      string
 	ListenAddr   string
-	GoopgCommand []string // default: ["go", "run", "./cmd/goopg"]
+	GoopgCommand []string // default: the binary of serverbin.Path
 	PSQLPath     string   // default: "psql"
 	PGbenchPath  string   // default: "pgbench"
 	User         string   // default: "postgres"
@@ -121,13 +122,6 @@ func New(name string, opts Options) (*Cluster, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = filepath.Join(opts.RepoRoot, "tmp", "clusters", name)
 	}
-	goopg := opts.GoopgCommand
-	if len(goopg) == 0 {
-		goopg = []string{"go", "run", "./cmd/goopg"}
-		if bin := os.Getenv("GOOPG_TEST_BINARY"); bin != "" { // for runs with many starts
-			goopg = []string{bin}
-		}
-	}
 	psql := opts.PSQLPath
 	if strings.TrimSpace(psql) == "" {
 		psql = "psql"
@@ -158,7 +152,7 @@ func New(name string, opts Options) (*Cluster, error) {
 		repoRoot:     opts.RepoRoot,
 		dataDir:      dataDir,
 		listenAddr:   listen,
-		goopgCommand: goopg,
+		goopgCommand: opts.GoopgCommand,
 		psqlPath:     psql,
 		pgbenchPath:  pgbench,
 		user:         user,
@@ -262,9 +256,14 @@ func (c *Cluster) Start() error {
 	if err != nil {
 		return err
 	}
-	args := append(append([]string{}, c.goopgCommand[1:]...), "start", "-D", c.dataDir, "-listen", c.listenAddr)
+	goopg, err := c.command()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	args := append(append([]string{}, goopg[1:]...), "start", "-D", c.dataDir, "-listen", c.listenAddr)
 	args = append(args, c.startArgs...)
-	cmd := exec.Command(c.goopgCommand[0], args...)
+	cmd := exec.Command(goopg[0], args...)
 	cmd.Dir = c.repoRoot
 	if _, set := os.LookupEnv(mmgr.ClobberFreedMemoryEnv); !set {
 		cmd.Env = append(os.Environ(), mmgr.ClobberFreedMemoryEnv+"=1")
@@ -569,8 +568,7 @@ func (c *Cluster) Stop(mode ShutdownMode) error {
 		mode = ShutdownFast
 	}
 	// Use an adaptive timeout: the goopg stop command itself waits up to
-	// shutdownWait seconds, plus "go run" may need to recompile the binary
-	// (cold-cache ~10s). A fixed 30s races shutdownWait=20s + compile.
+	// shutdownWait seconds.
 	res, err := c.runGoopgTimeout(c.shutdownWait+30*time.Second, "stop", "-D", c.dataDir, "-mode", string(mode), "-t", strconv.Itoa(int(c.shutdownWait.Seconds())))
 	if err != nil {
 		return err
@@ -956,18 +954,33 @@ func (c *Cluster) TruncateLog() error {
 	return os.WriteFile(c.logPath, nil, 0o644)
 }
 
-// initTimeout is long because init waits for a busy disk, after `go run` has linked the
-// server; tests run beside each other.
+// initTimeout is long because init waits for a busy disk; tests run beside each other.
 const initTimeout = 3 * time.Minute
+
+// command returns the program that runs goopg, with its leading arguments.
+func (c *Cluster) command() ([]string, error) {
+	if len(c.goopgCommand) > 0 {
+		return c.goopgCommand, nil
+	}
+	bin, err := serverbin.Path(c.repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	return []string{bin}, nil
+}
 
 func (c *Cluster) runGoopg(args ...string) (util.CommandResult, error) {
 	return c.runGoopgTimeout(30*time.Second, args...)
 }
 
 func (c *Cluster) runGoopgTimeout(timeout time.Duration, args ...string) (util.CommandResult, error) {
-	cmdArgs := append(append([]string{}, c.goopgCommand[1:]...), args...)
+	goopg, err := c.command()
+	if err != nil {
+		return util.CommandResult{ExitCode: -1}, err
+	}
+	cmdArgs := append(append([]string{}, goopg[1:]...), args...)
 	return util.RunCommand(util.CommandSpec{
-		Name:    c.goopgCommand[0],
+		Name:    goopg[0],
 		Args:    cmdArgs,
 		Dir:     c.repoRoot,
 		Timeout: timeout,

@@ -23,10 +23,10 @@ import (
 // PG picks the comparison function from the operand type at plan time. The
 // sites below do the same: each knows the expression it compares, and when
 // that expression's static type is a character-string type the values
-// compare as plain strings. The type is consulted only when the values'
-// shape would make compareDatum guess (textShapeAmbiguous), so the common
-// path pays nothing. An expression whose type cannot be resolved keeps the
-// guess, as before.
+// compare as plain strings, whatever they look like. textShapeAmbiguous only
+// saves the look at the type for values that compareDatum compares as strings
+// anyway; it must never miss one that it does not. An expression whose type
+// cannot be resolved keeps the guess, as before.
 
 // isCharacterStringType reports whether t is a character-string type whose
 // values compare as plain strings: text, varchar, bpchar (callers trim it
@@ -43,31 +43,53 @@ func isCharacterStringType(t catalog.Type) bool {
 }
 
 // exprIsCharacterString reports whether e's static type is a character-string
-// type.
+// type, or a domain over one.
 func exprIsCharacterString(e optimizer.Expr) bool {
 	if e == nil {
 		return false
+	}
+	if c, ok := e.(*optimizer.CastExpr); ok && c.DomainBase != "" {
+		return isCharacterStringType(catalog.Type{Name: c.DomainBase})
 	}
 	t, ok := optimizer.ExprResultType(e)
 	return ok && isCharacterStringType(t)
 }
 
-// textShapeAmbiguous reports whether compareDatum would compare a and b by a
-// value-shape rule rather than as plain strings: both are owned strings and
-// both look like rows, both like arrays, both like pg_lsn values, or either
-// like a uuid.
+// textShapeAmbiguous reports whether compareDatum might not compare a and b as
+// plain strings, as they are or without their trailing blanks. The answer is no
+// for certain, and yes for all strings that plainCompareString cannot rule out.
 func textShapeAmbiguous(a, b Datum) bool {
-	if a.Kind != KindString || b.Kind != KindString {
-		return false
+	return a.Kind == KindString && b.Kind == KindString &&
+		!(plainCompareString(a.StringValue()) && plainCompareString(b.StringValue()))
+}
+
+// pairIsText reports that a value of l and one of r, which are both strings, compare as
+// text: neither has another type.
+func pairIsText(l, r optimizer.Expr, a, b Datum) bool {
+	return textShapeAmbiguous(a, b) && exprIsCharacterString(l) && exprIsCharacterString(r)
+}
+
+// inComparesText reports that x compares its operand with items as text: the operand, or
+// if it is an untyped literal the items, are character strings.
+func inComparesText(x *optimizer.InExpr) bool {
+	if !isUnknownOperand(x.Operand) {
+		return exprIsCharacterString(x.Operand)
 	}
-	as, bs := a.StringValue(), b.StringValue()
-	if len(as) > 0 && len(bs) > 0 && as[0] == bs[0] && (as[0] == '(' || as[0] == '{') {
-		return true
+	if x.Plan != nil {
+		out := x.Plan.Output()
+		return len(out) > 0 && isCharacterStringType(out[0].Type)
 	}
-	if looksLikePgLSN(as) && looksLikePgLSN(bs) {
-		return true
+	for _, e := range x.List {
+		if isUnknownOperand(e) {
+			continue
+		}
+		t, ok := optimizer.ExprResultType(e)
+		if x.Quantified && !x.SplicedArray { // the item is the array
+			t.Name, t.IsArray = strings.TrimSuffix(t.Name, "[]"), false
+		}
+		return ok && isCharacterStringType(t)
 	}
-	return isValidUUIDStr(as) || isValidUUIDStr(bs)
+	return true
 }
 
 // compareText compares two string Datums as plain strings (bttextcmp under
@@ -77,9 +99,8 @@ func compareText(a, b Datum) int {
 }
 
 // compareDatumTyped is compareDatum for values of expression e: when e is a
-// character string and the values' shape would make compareDatum guess, they
-// compare as plain strings. The values of a type with a key image are images
-// already (evalSortKeyValue); compareValues is for others.
+// character string they compare as plain strings. The values of a type with a
+// key image are images already (evalSortKeyValue); compareValues is for others.
 func compareDatumTyped(a, b Datum, pos int, e optimizer.Expr) (int, error) {
 	if textShapeAmbiguous(a, b) && exprIsCharacterString(e) {
 		return compareText(a, b), nil

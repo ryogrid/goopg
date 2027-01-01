@@ -888,6 +888,12 @@ type CastExpr struct {
 	Compared bool
 	// Subtracted marks a date or timestamp cast for `-` (subtractedAs), which EXPLAIN shows.
 	Subtracted bool
+	// DomainBase is goopg's name of the base type when TargetType is a domain, else
+	// ""; DomainTypmod is the domain's typtypmod (-1 for none). A function over the
+	// cast consumes the base type, as getBaseType makes func_select_candidate see
+	// it: `length('a'::d)` for a domain over char(3) is bpcharlen. M0149-0001h1a47.
+	DomainBase   string
+	DomainTypmod int32
 }
 
 // CaseTestExpr stands for the element that CastExpr.Elem converts, or for the operand of

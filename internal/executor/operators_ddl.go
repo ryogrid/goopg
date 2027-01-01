@@ -836,6 +836,9 @@ func resolveTablespaceClause(ctx *Context, pos int, name string) (uint32, error)
 	if !found {
 		return 0, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("tablespace %q does not exist", name)}
 	}
+	if err := checkTablespaceCreate(ctx, oid, name); err != nil {
+		return 0, err
+	}
 	if oid == catalog.GlobalTablespaceOID {
 		return 0, &ExecError{Code: "22023", Pos: pos, Message: "only shared relations can be placed in pg_global tablespace"}
 	}
@@ -3418,6 +3421,9 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	if strings.ToLower(s.Language) != "plpgsql" {
 		return &ExecError{Code: "0A000", Pos: s.Pos(),
 			Message: fmt.Sprintf("DO block language %q is not supported in v0", s.Language)}
+	}
+	if err := checkLanguageUsage(o.ctx, "plpgsql"); err != nil {
+		return err
 	}
 	o.ctx.loadPLpgSQL()
 	r := &catalog.Routine{Name: "inline_code_block", Language: s.Language, Body: s.Body, ReturnType: catalog.Type{Name: "void"}}
@@ -6678,6 +6684,8 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: buildErr.Error()}
 	}
 	defer UseIndexReadSets(o.ctx, selectNode)()
+	o.ctx.StartJit(selectNode)
+	defer o.ctx.endPlanJit()
 	if err := op.Open(o.ctx); err != nil {
 		_ = op.Close()
 		return ctasError(err, "XX000", s.Pos())
@@ -16255,7 +16263,9 @@ func isSupportedBTreeKeyType(name string) bool {
 		name == "jsonb" || // btree_jsonb_key.go
 		catalog.IsBuiltinRangeType(name) || // the order image of key_image.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
-		isMoneyTypeName(name)
+		isMoneyTypeName(name) ||
+		// macaddr, macaddr8, pg_lsn, xid8, tid — M0150-0043 (btree_fixed_keys.go).
+		isFixedBTreeKeyType(name)
 }
 
 // btreeKeyTypeRejectionError returns the PG-faithful rejection for a type goopg
@@ -16526,6 +16536,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		}
 		if err := truncate(tbl); err != nil {
 			return err
+		}
+		if sess, ok := o.ctx.Session.(*BasicSession); ok && !tempTables {
+			sess.RecordNewRelfilenode(tbl.OID) // RelationSetNewRelfilenumber
 		}
 		recordRelTruncate(o.ctx, tbl.OID)
 	}
@@ -17040,6 +17053,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	}
 	if (lang == "c" || lang == "internal") && o.ctx.NonSuperuserRole != "" {
 		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "permission denied for language " + lang}
+	}
+	if err := checkLanguageUsage(o.ctx, lang); err != nil {
+		return err
 	}
 	if err := checkParameterDefaults(s.Args, false); err != nil {
 		return err
@@ -17906,6 +17922,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	}
 	if lang != "plpgsql" && lang != "sql" && lang != "c" && lang != "internal" {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("language %q is not supported (Stage B: plpgsql, sql)", s.Language)}
+	}
+	if err := checkLanguageUsage(o.ctx, lang); err != nil {
+		return err
 	}
 	// Validate procedure-invalid attributes.
 	if s.Window {

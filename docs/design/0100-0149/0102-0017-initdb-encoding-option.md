@@ -96,7 +96,7 @@ Wiring:
 - `bootstrapPostgresDatabase(dataDir string, encodingID int32)` now takes the
   resolved ID and writes it into the `encoding` column for all three seeded
   databases (template1/template0/postgres) instead of the hard-coded `6`.
-- `cmd/goopg/main.go` registers `-E` and `--encoding` (both bind one variable),
+- `internal/goopgmain/main.go` registers `-E` and `--encoding` (both bind one variable),
   threaded into `initdb.Options{Encoding: ...}`.
 
 No on-disk **format** change: the `pg_database` tuple still has the same 18
@@ -113,7 +113,7 @@ physical-load tests are unaffected (the default path still writes `6`).
 - `internal/initdb/pg_database_encoding_test.go` — decodes the `encoding` int4
   column out of the written `global/1262` heap page and confirms the resolved
   ID lands there for UTF8 (default), LATIN1, and SQL_ASCII (the wiring half).
-- `cmd/goopg/main_test.go` `TestInitCommandEncoding` — CLI contract: a valid
+- `internal/goopgmain/main_test.go` `TestInitCommandEncoding` — CLI contract: a valid
   name lays out a cluster; a client-only (`SJIS`) or unknown name exits 1 with
   initdb's diagnostic and lays out nothing.
 

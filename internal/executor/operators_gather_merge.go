@@ -226,7 +226,7 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 		n = 0
 	}
 
-	o.group = NewParallelGroup(ctx.Ctx)
+	o.group = newParallelGroup(ctx)
 	o.parallelClaimSet = newParallelClaimSet()
 
 	// M0146-0002: Parallel Hash build states, one per join, published before
@@ -287,7 +287,7 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 
 	for i := 0; i < n; i++ {
 		wctx, idx := o.workers[i], i
-		o.group.Go(func(gctx context.Context) error {
+		o.group.goWorker(wctx, func(gctx context.Context) error {
 			return o.runWorker(idx, wctx)
 		})
 	}

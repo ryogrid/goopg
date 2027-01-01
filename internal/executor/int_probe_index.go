@@ -6,7 +6,7 @@ import "math/bits"
 // design docs/design/0100-0149/0122-0012-c59-int-lane-open-addressing.md):
 // a flat open-addressing copy of lazyIntHash that the per-row probe reads
 // instead of the Go map. Each probe touches one {key, rows} slot of a
-// power-of-two array (Fibonacci hash, linear probing), where the map's swiss
+// power-of-two array (intKeySlot, linear probing), where the map's swiss
 // table first reads a group's control word and then a slot in another cache
 // line. PG probes its hash join's bucket array the same way
 // (ExecScanHashBucket, nodeHash.c) and its grouping tables are simplehash.h's
@@ -57,7 +57,7 @@ func (o *joinOp) intProbeRows(ik int64) []Row {
 	if x.entries == nil {
 		return m[ik]
 	}
-	i := (uint64(ik) * 0x9E3779B97F4A7C15) >> x.shift
+	i := intKeySlot(uint64(ik), x.shift)
 	for {
 		e := &x.entries[i]
 		if e.rows == nil {
@@ -82,7 +82,7 @@ func sameIntMap(a, b map[int64][]Row) bool {
 }
 
 func (x *intProbeIndex) build(m map[int64][]Row) {
-	c := 2
+	c := 8 // intKeySlot needs 8 entries
 	for c < len(m)+len(m)/2 {
 		c <<= 1
 	}
@@ -100,7 +100,7 @@ func (x *intProbeIndex) build(m map[int64][]Row) {
 			// slice does; leaving it out keeps nil as the empty marker.
 			continue
 		}
-		i := (uint64(k) * 0x9E3779B97F4A7C15) >> x.shift
+		i := intKeySlot(uint64(k), x.shift)
 		for x.entries[i].rows != nil {
 			i = (i + 1) & x.mask
 		}

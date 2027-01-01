@@ -32,7 +32,10 @@ array of entries probed linearly, one array slot per step, with no control-word 
 
 - **Entries.** A flat array of `{key int64, rows []Row}`, where a nil `rows` marks an empty slot.
 - **Capacity.** A power of two at load ≤ 2/3.
-- **Hash.** Fibonacci hashing (`key × 0x9E3779B97F4A7C15 >> shift`), then linear probing.
+- **Hash.** `intKeySlot` (group\_table.go), then linear probing. It puts 8 successive integers side by side and mixes
+  the rest twice. Until 2027-01-01 it was Fibonacci hashing (`key × 0x9E3779B97F4A7C15 >> shift`), which puts the
+  multiples of some numbers side by side: for 699,050 keys `k * 4300000` a key was 935 entries from its slot, and the
+  join took three times as long. `TestIntProbeIndexStrides` pins the distances.
 - **Lookup.** One slot read in the common case, and the slot holds the rows slice header itself.
 
 ### Slice 1 (landed): a frozen probe index for the hash join
@@ -86,7 +89,8 @@ Gates:
   slot.
 - **Growth.** It starts at 64 slots and doubles with a full rehash past a 2/3 load. PG's `build_hash_tables` sizes
   its table from the planner's group estimate instead; that is ledgered.
-- **Lookup.** The same Fibonacci hash and linear probe as slice 1.
+- **Lookup.** The same hash and linear probe as slice 1. (The table has since become `groupTable`, group\_table.go, for
+  keys of all kinds; docs/design/jit/03-programs-and-kernels.md, 5.3.)
 - **Lifetime.** Inserts and lookups interleave, so this is a real table owned by the aggregate's `Open`, not a
   frozen view.
 - **Order unchanged.** Groups are still emitted in founding order (the `founded` / `iorder` lists), never in table

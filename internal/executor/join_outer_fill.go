@@ -1,6 +1,10 @@
 package executor
 
-import "github.com/goopg/goopg/internal/optimizer"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/optimizer"
+)
 
 // M0127-P4.2 (design leftdeep-joins/07 §3): outer-join fill for the hash join.
 //
@@ -167,6 +171,12 @@ func (o *joinOp) fillSweepNext() TupleSlot { //nolint:ireturn
 		for k := range o.lazyIntHash {
 			o.sweepKeysI = append(o.sweepKeysI, k)
 		}
+		// Go map order changes from run to run; PG walks its buckets in a
+		// fixed order (ExecScanHashTableForUnmatched), so the same query
+		// returns its unmatched rows in the same order every time. Sorted
+		// keys give that stability. M0150-0065.
+		slices.Sort(o.sweepKeysS)
+		slices.Sort(o.sweepKeysI)
 	}
 	for {
 		if o.sweepRowIdx < len(o.sweepRows) {

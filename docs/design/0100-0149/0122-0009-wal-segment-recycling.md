@@ -84,7 +84,7 @@ larger, higher-risk change out of scope here).
   pre-M0122-0009 behaviour. Wired from the `min_wal_size` GUC
   (`internal/config/defaults.go`, already registered, previously unread) via
   `internal/initdb/open.go`'s `OpenOptions.WALMinSize` →
-  `wal.Config.MinWALSize`, read at startup in `cmd/goopg/main.go` the same
+  `wal.Config.MinWALSize`, read at startup in `internal/goopgmain/main.go` the same
   way `max_wal_size` is (`v.Display()` is the GUC's MB-scaled string; `* 1024
   * 1024` converts to bytes).
 - `state.removeOldSegments` (`internal/wal/writer.go`) now returns
@@ -167,13 +167,13 @@ float64`. When `CheckPointDistanceEstimateFn` is set, `Retain` calls the new
 `Writer.RemoveOldSegmentsWithEstimate(keepLSN, distanceEstimateBytes,
 completionTarget)` instead of the plain `RemoveOldSegments(keepLSN)`; nil
 (the pre-existing test default) preserves the exact old behaviour.
-`cmd/goopg/main.go` wires `retainer.CheckPointDistanceEstimateFn =
+`internal/goopgmain/main.go` wires `retainer.CheckPointDistanceEstimateFn =
 rt.Checkpointer.CheckPointDistanceEstimate` and reads
 `checkpoint_completion_target` into `retainer.CompletionTarget` (the same
 GUC `Checkpointer.SetCompletionTarget` already consumes for dirty-page
 pacing). New `wal.Config.MaxWALSize` (bytes) forwards from a new
 `initdb.OpenOptions.WALMaxSize`, wired from the `max_wal_size` GUC (default
-1024 MB, matching upstream) in `cmd/goopg/main.go` the same way
+1024 MB, matching upstream) in `internal/goopgmain/main.go` the same way
 `WALMinSize`/`min_wal_size` already are — a startup-time snapshot, not
 live-reloadable, matching `MinWALSize`'s existing precedent.
 
@@ -247,7 +247,7 @@ PASS (0 failed transactions, all 3 pgbench workloads).
 - At HEAD, the code lives in `internal/access/transam/xlog/` (the old
   `internal/wal/` package moved there): `state.removeOldSegments`,
   `computeSpareSegments` and `recycleSegmentFile` in `writer.go`.
-- `cmd/goopg/main.go` wires `WALMinSize` and `CheckPointDistanceEstimateFn`.
+- `internal/goopgmain/main.go` wires `WALMinSize` and `CheckPointDistanceEstimateFn`.
 - The recycling and sizing tests pass:
   - `TestRemoveOldSegmentsRecyclesUpToMinWALSize`
   - `TestComputeSpareSegments*`

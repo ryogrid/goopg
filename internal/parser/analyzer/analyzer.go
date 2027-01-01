@@ -1890,6 +1890,8 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		}
 		name := strings.ToLower(x.Name.Name)
 		switch name {
+		case parser.JSONIsPredicateFunc:
+			return analyzeJSONIsPredicate(x, ctx)
 		case "count":
 			if x.Star {
 				if len(x.Args) != 0 {
@@ -4023,6 +4025,21 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	ae := analyzeError(x.Pos(), code, message)
 	ae.Hint = hint
 	return catalog.Type{}, true, ae
+}
+
+// analyzeJSONIsPredicate types `x IS JSON …` as boolean. The internal name
+// answers only to the keyword syntax: written as a call it is a function that
+// does not exist, as in PostgreSQL. The operand's type is checked by the
+// planner, which knows it exactly (optimizer jsonIsPredicateArg).
+func analyzeJSONIsPredicate(x *parser.FuncCall, ctx *scope) (catalog.Type, error) {
+	if !x.SQLSyntax || x.Name.Schema != "" || len(x.Args) != 2 {
+		types := make([]catalog.Type, len(x.Args))
+		for i, a := range x.Args {
+			types[i], _ = analyzeExpr(a, ctx)
+		}
+		return catalog.Type{}, noFunction(x, scopeCatalog(ctx), types...)
+	}
+	return catalog.Type{Name: "bool"}, nil
 }
 
 // wrongArgCount is the error for an aggregate of one argument that has none or several.

@@ -48,6 +48,7 @@ type nestedPlan struct {
 // genericPlan is a plan with what it was made for. It is not changed any more.
 type genericPlan struct {
 	node              optimizer.Node
+	total             *PlanTotal
 	rels              []optimizer.PlanRelation
 	epoch, generation uint64
 	path              []string // nil: the function has a path of its own
@@ -119,6 +120,7 @@ func (p *nestedPlan) plan(ctx *Context, stmt func() (parser.Stmt, error), finish
 		}
 		private := optimizer.HasForeignScan(node)
 		if !private && !plansVary(ctx) {
+			g.total = NewPlanTotal(node)
 			g.node, g.rels = node, append([]optimizer.PlanRelation{}, optimizer.PlanRelations(node)...) // not nil
 		} else {
 			g = nil
@@ -170,6 +172,7 @@ func lockCachedPlan(ctx *Context, g *genericPlan, replan func() (optimizer.Node,
 		}
 		ctx.LockEpoch = g.epoch
 	}
+	ctx.PlanTotal = g.total
 	return LockPlan(ctx, g.node, g.rels, refresh, replan)
 }
 

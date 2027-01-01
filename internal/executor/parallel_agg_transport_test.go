@@ -187,32 +187,31 @@ func TestAggRuntimeSerialization(t *testing.T) {
 		name  string
 		st    aggRuntime
 	}{
-		{"count", "count", aggRuntime{count: 991}},
-		{"sum", "sum", aggRuntime{hasValue: true, sum: -7, count: 3, floatSpecial: floatSpecialPosInf}},
-		{"sum-numeric", "sum", aggRuntime{hasValue: true, count: 2,
-			numericSum: Datum{Kind: KindNumeric, Int: 12345, Scale: 2}}},
-		{"avg-floatnan", "avg", aggRuntime{hasValue: true, count: 5, floatSpecial: floatSpecialNaN}},
-		{"min", "min", aggRuntime{hasValue: true, value: mkDatum()}},
+		{"count", "count", aggRuntime{sumState: sumState{count: 991}}},
+		{"sum", "sum", aggRuntime{sumState: sumState{hasValue: true, sum: -7, count: 3, floatSpecial: floatSpecialPosInf}}},
+		{"sum-numeric", "sum", aggRuntime{sumState: sumState{hasValue: true, count: 2,
+			numericSum: Datum{Kind: KindNumeric, Int: 12345, Scale: 2}}}},
+		{"avg-floatnan", "avg", aggRuntime{sumState: sumState{hasValue: true, count: 5, floatSpecial: floatSpecialNaN}}},
+		{"min", "min", aggRuntime{sumState: sumState{hasValue: true}, value: mkDatum()}},
 		{"max-empty", "max", aggRuntime{}},
-		{"bool_and", "bool_and", aggRuntime{hasValue: true, boolResult: true}},
-		{"bool_or", "bool_or", aggRuntime{hasValue: true}},
-		{"bit_and", "bit_and", aggRuntime{hasValue: true, intResult: -255, strResult: "32"}},
-		{"any_value", "any_value", aggRuntime{hasValue: true, value: NewStringDatum("picked")}},
+		{"bool_and", "bool_and", aggRuntime{sumState: sumState{hasValue: true}, boolResult: true}},
+		{"bool_or", "bool_or", aggRuntime{sumState: sumState{hasValue: true}}},
+		{"bit_and", "bit_and", aggRuntime{sumState: sumState{hasValue: true}, intResult: -255, strResult: "32"}},
+		{"any_value", "any_value", aggRuntime{sumState: sumState{hasValue: true}, value: NewStringDatum("picked")}},
 		{"var_samp-int", "var_samp", func() aggRuntime {
-			st := aggRuntime{hasValue: true, intExact: true, count: 4}
+			st := aggRuntime{sumState: sumState{hasValue: true, count: 4}, varianceState: varianceState{intExact: true}}
 			st.intSx = big.NewInt(300)
 			st.intSxx = big.NewInt(25000)
 			return st
 		}()},
 		{"var_pop-numeric", "var_pop", func() aggRuntime {
-			st := aggRuntime{hasValue: true, numericExact: true, count: 2, numericScale: 3}
+			st := aggRuntime{sumState: sumState{hasValue: true, count: 2}, varianceState: varianceState{numericExact: true, numericScale: 3}}
 			st.numericSx = big.NewRat(7, 2)
 			st.numericSxx = big.NewRat(99, 8)
 			return st
 		}()},
-		{"stddev-float", "stddev", aggRuntime{hasValue: true, count: 9,
-			floatSx: 12.5, floatM2: math.Float64frombits(math.Float64bits(3.25))}},
-		{"stddev-nan", "stddev", aggRuntime{hasValue: true, count: 1, floatSx: 1, floatM2: math.NaN()}},
+		{"stddev-float", "stddev", aggRuntime{sumState: sumState{hasValue: true, count: 9}, floatSx: 12.5, floatM2: math.Float64frombits(math.Float64bits(3.25))}},
+		{"stddev-nan", "stddev", aggRuntime{sumState: sumState{hasValue: true, count: 1}, floatSx: 1, floatM2: math.NaN()}},
 		{"regr_slope", "regr_slope", aggRuntime{regrN: 7, regrSx: 2.5, regrSy: -3.5,
 			regrSxx: 9.25, regrSxy: -8.125, regrSyy: 17.75}},
 	}
@@ -312,7 +311,7 @@ func TestAggRuntimeSerializationRefusals(t *testing.T) {
 	if _, err := deserializeAggRuntime("count", []byte{1, 2}); err == nil {
 		t.Error("a truncated count frame decoded")
 	}
-	full, err := serializeAggRuntime("count", &aggRuntime{count: 1})
+	full, err := serializeAggRuntime("count", &aggRuntime{sumState: sumState{count: 1}})
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
@@ -428,7 +427,7 @@ func TestPartialEmitSortedRejectsUnsorted(t *testing.T) {
 	final.PartialSource = nil
 
 	mk := func(grp, cnt int64) Row {
-		d, err := serializeAggRuntime("count", &aggRuntime{count: cnt})
+		d, err := serializeAggRuntime("count", &aggRuntime{sumState: sumState{count: cnt}})
 		if err != nil {
 			t.Fatalf("serialize: %v", err)
 		}
@@ -490,7 +489,7 @@ func sortedTransportFinalSpec(t *testing.T, ctx *Context, clause []optimizer.Gro
 
 func mkStateRow(t *testing.T, grp Datum, cnt int64) Row {
 	t.Helper()
-	d, err := serializeAggRuntime("count", &aggRuntime{count: cnt})
+	d, err := serializeAggRuntime("count", &aggRuntime{sumState: sumState{count: cnt}})
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}

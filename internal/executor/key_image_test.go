@@ -3,9 +3,12 @@ package executor
 import (
 	"bytes"
 	"cmp"
+	"fmt"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // TestKeyImageOrder lists values of a type in the order of its btree operator
@@ -54,6 +57,28 @@ func TestKeyImageOrder(t *testing.T) {
 	for _, typ := range []string{"text", "json", "inet", "uuid"} {
 		if d := keyImage(ctx, catalog.Type{Name: typ}, NewStringDatum("{1}")); d.Kind != KindString {
 			t.Errorf("a value of %s has an image", typ)
+		}
+	}
+}
+
+// Comparisons of the ordinary types are compiled without a catalog too, as for the filter
+// of a join, whatever name of the type CREATE TABLE has kept.
+func TestCompiledComparisonsOfTypeNames(t *testing.T) {
+	ctx := deformW8Fixture(t)
+	names := []string{"int", "int2", "int4", "int8", "integer", "bigint", "smallint", "serial", "bigserial", "smallserial", "dec(5,2)", "numeric",
+		"float", "real", "double precision", "timestamp with time zone", "timestamp without time zone", "time with time zone", "date",
+		"character varying(4)", "character(4)", "text", "boolean", "bit varying(4)", "bit(3)", "oid", "uuid", "name", "bytea"}
+	for i, name := range names {
+		table := fmt.Sprintf("tn%d", i)
+		runSQL(t, ctx, "CREATE TABLE "+table+" (a "+name+", b text)")
+		plan := planFor(t, ctx, "SELECT * FROM "+table)
+		c := &optimizer.ColumnRef{Type: seqScans(mustBuildDeform(t, plan))[0].cols[0].Type}
+		var slab exprTreeSlab
+		slab.buildQual(&optimizer.BinaryOp{Op: parser.OpGt, Left: c, Right: c}, nil)
+		for _, n := range slab {
+			if n.Kind == ExprAdapter {
+				t.Errorf("%s: a comparison of two columns is not compiled", name)
+			}
 		}
 	}
 }

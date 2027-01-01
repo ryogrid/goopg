@@ -355,7 +355,7 @@ group-scoped, and says so.
   pre-existing, say so **with the command and its output**; if it is yours, fix
   it. "Unrelated concurrent work" is a hypothesis, not a finding.
   One red *is* already proved, so nobody need re-prove it: `go vet ./...` reports
-  two `lostcancel` findings in `cmd/goopg/main.go:837` and `:881`
+  two `lostcancel` findings in `internal/goopgmain/main.go:837` and `:881`
   (`cpCancel` not used on all paths). Verified pre-existing at HEAD on
   2026-09-15 and unrelated to this group; every other package is clean. Any
   **third** vet finding is yours.

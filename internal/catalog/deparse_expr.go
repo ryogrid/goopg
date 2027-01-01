@@ -101,6 +101,8 @@ func syntaxCallSQL(v *parser.FuncCall, args []string) string {
 		return "(" + args[0] + " AT LOCAL)"
 	case name == "timezone" && n == 2:
 		return "(" + args[1] + " AT TIME ZONE " + args[0] + ")"
+	case name == parser.JSONIsPredicateFunc && n == 2:
+		return "(" + args[0] + " IS JSON" + form + ")"
 	case name == "is_normalized" && n == 1:
 		return "(" + args[0] + " IS NORMALIZED)"
 	case name == "is_normalized" && form != "":

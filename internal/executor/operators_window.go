@@ -1239,6 +1239,37 @@ func (o *windowOp) rangeEndReached(val, cur Datum, desc, nullsFirst bool) (bool,
 // sum = base∓offset (sub subtracts), result = val<=sum (less) or val>=sum.
 // offset is nil for a CURRENT ROW bound, where sum degenerates to base.
 func (o *windowOp) inRange(val, base, offset Datum, sub, less bool) (bool, error) {
+	if offset.Kind == KindString && (base.Kind == KindTime || base.Kind == KindInterval) {
+		// An untyped offset of a date/time or interval column is an interval
+		// (in_range_timestamp_interval, in_range_interval_interval and their
+		// siblings), checked for a negative size as they check it.
+		// M0150-0052.
+		iv, err := evalCast(offset, "interval", o.rangePos(), o.ctx)
+		if err != nil {
+			return false, err
+		}
+		if rangeOffsetNegative(iv) {
+			return false, &ExecError{Code: "22013", Message: "invalid preceding or following size in window function"}
+		}
+		offset = iv
+	}
+	if base.Kind == KindInt && offset.Kind == KindString {
+		// in_range_int4_int4: the untyped offset is an integer.
+		p := tryParseStringAs(KindInt, offset.StringValue())
+		if p.Kind != KindInt {
+			return false, &ExecError{Code: "22P02", Pos: o.rangePos(), Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", offset.StringValue())}
+		}
+		offset = p
+	}
+	if numericRangeOperand(base) && !offset.IsNull() {
+		var err error
+		if offset, err = numericRangeOffset(offset); err != nil {
+			return false, err
+		}
+		if result, handled := numericSpecialInRange(val, base, offset, sub, less); handled {
+			return result, nil
+		}
+	}
 	sum := base
 	if !offset.IsNull() {
 		op := parser.OpAdd
@@ -1355,4 +1386,84 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// numericRangeOperand reports whether d is a value of a numeric or float
+// ORDER BY column: a number or one of the specials NaN / ±Infinity, which
+// goopg carries as their output text.
+func numericRangeOperand(d Datum) bool {
+	switch d.Kind {
+	case KindInt, KindNumeric:
+		return true
+	}
+	return numericSpecialOf(d) != numFinite
+}
+
+// numericRangeOffset gives an untyped offset of a numeric or float RANGE frame
+// the column's type, as parse analysis resolves the in_range support function
+// (RANGE BETWEEN 'inf' PRECEDING ...), and rejects a NaN or -Infinity offset
+// with 22013 as in_range_numeric_numeric / in_range_float8_float8 do.
+// M0150-0052.
+func numericRangeOffset(offset Datum) (Datum, error) {
+	if offset.Kind == KindString {
+		if sp, ok := numericSpecialDatum(offset.StringValue()); ok {
+			offset = sp
+		} else if p := tryParseStringAs(KindNumeric, offset.StringValue()); p.Kind == KindNumeric {
+			offset = p
+		}
+	}
+	if k := numericSpecialOf(offset); k == numNaN || k == numNInf {
+		return Datum{}, &ExecError{Code: "22013", Message: "invalid preceding or following size in window function"}
+	}
+	return offset, nil
+}
+
+// numericSpecialInRange is the part of in_range_numeric_numeric (numeric.c)
+// and in_range_float8_float8 (float.c) that deals with NaN and infinite
+// values: NaN sorts after everything, an infinite offset makes base ± offset
+// infinite (or NaN, then every row is in range), and with a finite offset an
+// infinite val or base decides alone. handled is false when none of val,
+// base and offset is special; the ordinary base ± offset comparison then
+// runs. M0150-0052.
+func numericSpecialInRange(val, base, offset Datum, sub, less bool) (result, handled bool) {
+	vk, bk, ok := numericSpecialOf(val), numericSpecialOf(base), numericSpecialOf(offset)
+	switch {
+	case vk == numNaN:
+		if bk == numNaN {
+			return true, true // NaN = NaN
+		}
+		return !less, true // NaN > non-NaN
+	case bk == numNaN:
+		return less, true // non-NaN < NaN
+	case ok == numPInf:
+		if (sub && bk == numPInf) || (!sub && bk == numNInf) {
+			return true, true // base ± offset would be NaN: every val
+		}
+		if sub { // base - offset is -Infinity
+			if less {
+				return vk == numNInf, true
+			}
+			return true, true
+		}
+		// base + offset is +Infinity
+		if less {
+			return true, true
+		}
+		return vk == numPInf, true
+	case vk == numPInf:
+		if bk == numPInf {
+			return true, true
+		}
+		return !less, true
+	case vk == numNInf:
+		if bk == numNInf {
+			return true, true
+		}
+		return less, true
+	case bk == numNInf:
+		return !less, true // finite > -Infinity
+	case bk == numPInf:
+		return less, true // finite < +Infinity
+	}
+	return false, false
 }

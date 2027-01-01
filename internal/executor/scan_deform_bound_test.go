@@ -1031,3 +1031,32 @@ func TestScanDeformQ9ShapeBound(t *testing.T) {
 		}
 	}
 }
+
+// TestScanReadSetInBothTrees: the tree of a simple query (BuildFast) gives a scan the same
+// read set as that of EXPLAIN ANALYZE and of the extended protocol (Build).
+func TestScanReadSetInBothTrees(t *testing.T) {
+	ctx := deformW8Fixture(t)
+	runSQL(t, ctx, "CREATE TABLE rs (a int, b float8, c text, d int)")
+	for q, want := range map[string]string{
+		"SELECT a FROM rs":                          "[true false false false]", // targets that are the first columns
+		"SELECT a FROM rs WHERE c LIKE '%9'":        "[true false false false]",
+		"SELECT a, b FROM rs WHERE d > 1":           "[true true false false]",
+		"SELECT d, a + 1 FROM rs WHERE c = 'x'":     "[true false false true]",
+		"SELECT a, b, c, d FROM rs WHERE a + d > 1": "[true true true true]",
+	} {
+		plan := planFor(t, ctx, q)
+		tree, _, err := BuildFast(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fast := ""
+		for _, n := range tree.ops {
+			if o, ok := n.state.(*seqScanOp); ok {
+				fast = fmt.Sprint(o.readCols)
+			}
+		}
+		if got := fmt.Sprint(seqScans(mustBuildDeform(t, plan))[0].readCols); got != want || fast != want {
+			t.Errorf("%s: %s, with BuildFast %s, want %s", q, got, fast, want)
+		}
+	}
+}

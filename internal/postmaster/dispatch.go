@@ -26,6 +26,13 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
+// testHookBeforeDeferredAbort, set by tests only, runs when a simple-query
+// message ends, before its deferred transaction cleanup: a delay there shows
+// that a failed message is undone before its ReadyForQuery (writeQueryError
+// runs the abort hook first, as PostgreSQL aborts before it reports ready),
+// not by this late cleanup. M0150-0041.
+var testHookBeforeDeferredAbort func()
+
 // dispatchSimpleQueryViaExecutor is the parser-driven path for the
 // simple-query protocol: it parses the SQL, plans each statement,
 // builds the executor operator tree, runs it, and emits the right
@@ -165,6 +172,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		executor.ReleaseTupleLocks(backendID)
 	}
 	defer func() {
+		if testHookBeforeDeferredAbort != nil {
+			testHookBeforeDeferredAbort()
+		}
 		own.abort() // normally done after the ErrorResponse
 		own.releaseLocks()
 		sess.EndImplicitTransaction(false)
@@ -196,6 +206,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// across outer rows for rescan; tear them down when the dispatch
 	// (and with it this statement batch's Context) ends. Lock-safe:
 	// Operator.Close never releases heavyweight locks.
+	defer ectx.EndJit() // after CloseSubPlans
 	defer ectx.CloseSubPlans()
 	ectx.Mctx = stmtCtx
 	ectx.Ctx = ctx
@@ -256,7 +267,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
 	}
-	ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
+	ectx.SessionLimits = func() *executor.ExecLimits { return sessionLimits(sess) }
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
 		ectx.GetSetting = func(name string) (string, bool) {
@@ -917,8 +928,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 			settings := sessionPlannerSettings(sess)
 			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess)+s.tempFingerprint(sess))
-			if cached, rels, ok := s.pc.Get(cacheKey); ok {
-				precached, ectx.PlanRels = cached, rels
+			if e, ok := s.pc.lookup(cacheKey); ok {
+				precached, ectx.PlanRels, ectx.PlanTotal = e.node, e.rels, e.total
 			} else {
 				// Cache miss: plan now so we can store it.
 				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), ectx), settings.WithContext(ectx.Ctx))
@@ -3155,6 +3166,8 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		// SAVEPOINT, ROLLBACK TO, and RELEASE fall through to BuildFastIterator
 		// so execSavepoint / execRollbackTo / execRelease run properly (M0097-0023).
 	}
+	ctx.StartJit(node)
+	defer ctx.EndJit()
 	op, err := executor.BuildFastIterator(node)
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
@@ -3586,6 +3599,7 @@ func startPortal(ectx *executor.Context, cur *cursorEntry, node optimizer.Node, 
 		executor.BorrowRows(op) // RowStore copies them
 		mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 		cur.portal = &cursorPortal{op: op, ectx: newCursorContext(declared, mctx), mctx: mctx}
+		cur.portal.ectx.StartJit(node)
 	}
 	start(op)
 	if cur.options&parser.CursorNoScroll == 0 && !cur.whole && optimizer.RepeatsRows(node, ctxPlanCatalog(ectx, ectx.Catalog)) {

@@ -12,7 +12,7 @@ import (
 // in the comments are that file's.
 //
 // Before M0131-S1 every one of these aborted Registry.ApplyConfigEntries
-// with "unrecognized configuration parameter", and cmd/goopg/main.go
+// with "unrecognized configuration parameter", and internal/goopgmain/main.go
 // turns that into exit 1 — so `goopg start -D <a PG data directory>`
 // failed before opening a buffer pool, let alone reading base/5/1259.
 // That is the first obstacle on M0131's reverse cold-start path, and it

@@ -98,7 +98,7 @@ via `catalog.InMemory.AllTables()`.
 | `initdb.Runtime` | New `FSM *storage.FSM` field; created by `Open()` |
 | `server.Config` | New `FSM *storage.FSM` field |
 | `server/dispatch.go` | `ctx.FSM = s.cfg.FSM` |
-| `cmd/goopg/main.go` | `cfg.FSM = rt.FSM` |
+| `internal/goopgmain/main.go` | `cfg.FSM = rt.FSM` |
 | `autovacuum.Launcher` | New `FSM *storage.FSM` field; used in vacuum dispatch |
 | `executor.Context` | New `FSM *storage.FSM` field |
 

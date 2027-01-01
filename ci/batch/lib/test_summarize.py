@@ -67,20 +67,45 @@ class SplitGoTestPkgBlocksTest(unittest.TestCase):
         self.assertNotIn("--- FAIL", by_pkg["github.com/goopg/goopg/cmd/goopg"])
 
 
+class StageTableTest(unittest.TestCase):
+    def test_every_stage_that_ran_is_listed(self):
+        ran = lambda s: {"status": "pass", "elapsed_s": s}
+        stages = {"tpch": ran(4), "new": ran(5), "jit": ran(3), "units": {"status": "fail 1", "elapsed_s": None}, "preflight": ran(1)}
+        self.assertEqual(
+            summarize.stage_table(stages)[2:],
+            ["| preflight | pass | 1 |", "| units | fail 1 |  |", "| jit | pass | 3 |", "| tpch | pass | 4 |", "| new | pass | 5 |"],
+        )
+
+    def test_the_default_stages_have_a_place(self):
+        """The stages of run-nightly.sh and STAGE_ORDER are the same."""
+        with open(os.path.join(_HERE, "..", "run-nightly.sh")) as f:
+            default = f.read().split('NIGHTLY_STAGES="${NIGHTLY_STAGES:-', 1)[1].split("}", 1)[0]
+        self.assertEqual(tuple(default.split(",")), summarize.STAGE_ORDER)
+
+
 class AnalyzeUnitsClassificationTest(unittest.TestCase):
-    def _run_analyze(self, log_text):
+    def _run_analyze(self, log_text, stage="units", status="fail 2160"):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = os.path.join(tmp, "20260101-000000")
-            os.makedirs(os.path.join(run_dir, "units"))
+            os.makedirs(os.path.join(run_dir, stage))
             os.makedirs(os.path.join(run_dir, "stages"))
-            with open(os.path.join(run_dir, "units", "go-test.log"), "w") as f:
+            with open(os.path.join(run_dir, stage, "go-test.log"), "w") as f:
                 f.write(log_text)
-            with open(os.path.join(run_dir, "stages", "units.status"), "w") as f:
-                f.write("fail 2160\n")
+            with open(os.path.join(run_dir, "stages", f"{stage}.status"), "w") as f:
+                f.write(status + "\n")
             # repo_root doesn't need to be real: every read_csv/read_file call
             # in analyze() tolerates a missing path (returns [] / "").
             it, _stages, _timings, _tpcds_timings, _spot, _extra = summarize.analyze(run_dir, tmp, "20260101-000000")
             return it
+
+    def test_jit_stage_failure_is_reported(self):
+        log = "--- FAIL: TestCompileAndCall (0.01s)\nFAIL\tgithub.com/goopg/goopg/jit/llvmjit\t0.030s\n"
+        it = self._run_analyze(log, "jit", "fail 30")
+        self.assertEqual({r["subject"] for r in it.regressions}, {"jit/jit/llvmjit"})
+
+    def test_jit_stage_without_llvm_is_not_green(self):
+        it = self._run_analyze("SKIP-BLOCKED: LLVM 23 not found\n", "jit", "fail(no-llvm) 1")
+        self.assertEqual({r["subject"] for r in it.regressions}, {"jit/suite"})
 
     def test_resource_kills_and_regression_classified_independently(self):
         it = self._run_analyze(SYNTHETIC_UNITS_LOG)

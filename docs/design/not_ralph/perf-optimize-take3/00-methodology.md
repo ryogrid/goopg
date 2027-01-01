@@ -17,7 +17,7 @@ synchronous_commit = on
 
 `fsync` and `synchronous_commit` are stated explicitly rather than left at
 `BootVal`, and both were verified to be genuinely consumed by goopg at runtime —
-`cmd/goopg/main.go:445` (`fsyncEnabled := boolGUC(registry, "fsync", true)`) and
+`internal/goopgmain/main.go:445` (`fsyncEnabled := boolGUC(registry, "fsync", true)`) and
 `internal/postmaster/dispatch.go:1430` / `:1448` (`sessionSyncCommitMode` /
 `sessionAsyncCommit`). This matters because goopg has a documented history of
 GUCs that are declared but never read.
@@ -106,7 +106,7 @@ tmp/take3/perfrun.sh R5b-goopg-N-perf -N
 ## 4. Profiler configuration
 
 goopg's pprof endpoint is **always on**, with no flag —
-`cmd/goopg/main.go:330-353` spawns it unconditionally on `127.0.0.1:6060`,
+`internal/goopgmain/main.go:330-353` spawns it unconditionally on `127.0.0.1:6060`,
 overridable via `GOOPG_PPROF_ADDR`. Block and mutex profiling are env-gated and
 off by default (`main.go:265-291`):
 

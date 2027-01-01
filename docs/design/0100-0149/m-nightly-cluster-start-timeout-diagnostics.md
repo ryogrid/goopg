@@ -20,7 +20,7 @@ msg="loaded postgresql.conf" … entries=1
 ```
 
 The next line on a healthy start is `aio engine attached`, which is logged
-right after `initdb.Open` returns (cmd/goopg/main.go). Both servers therefore
+right after `initdb.Open` returns (internal/goopgmain/main.go). Both servers therefore
 spent at least 20 s inside `initdb.Open`. The specs around them started in
 seconds.
 

@@ -1818,6 +1818,44 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 	return nil
 }
 
+// reloadTablespaceACLsFromHeap restores the ACL store from the shared
+// pg_tablespace.spcacl column, the built-in rows included. M0150-0012b.
+func reloadTablespaceACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus) error {
+	if cat == nil {
+		return nil
+	}
+	type aclRow struct {
+		oid   uint32
+		items []catalog.ACLItem
+	}
+	rel := storage.RelFileNode{DBOid: 0, RelOid: 1213, Fork: storage.MainFork}
+	cols := executor.PGTablespaceColumnsPG18()
+	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_tablespace spcacl",
+		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+			d := make(executor.Row, len(cols))
+			if derr := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
+				return nil, false, derr
+			}
+			if executor.ACLColumnIsNull(d[3]) {
+				return nil, false, errSkipBuiltinRow
+			}
+			items, derr := executor.DecodeACLItems(d[3].BytesValue())
+			if derr != nil {
+				return nil, false, fmt.Errorf("pg_tablespace spcacl for oid %d: %w", d[0].Int, derr)
+			}
+			return aclRow{oid: uint32(d[0].Int), items: items}, false, nil
+		})
+	if err != nil {
+		return err
+	}
+	for _, raw := range rows {
+		r := raw.(aclRow)
+		cat.SetObjectACL(catalog.ACLKey{OID: r.oid}, r.items)
+	}
+	return nil
+}
+
 // reloadRolesFromAuthidHeap is B4.5's pg_authid reload — the generic heap-scan
 // replacement for the retired LoadRolesFromAuthidHeap (raw os.ReadFile) +
 // replayRoleDDLRecords (WAL-tail scanner, RecordKinds 67/68/72). pg_authid is

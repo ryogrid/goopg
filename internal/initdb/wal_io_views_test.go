@@ -122,7 +122,7 @@ func TestStatWALIOPreallocationCounters(t *testing.T) {
 		if err != nil {
 			t.Errorf("wal_init_zero_bytes_total=%q, want integer (err=%v)", row[9], err)
 		} else if segs >= 1 && bytes != segs*segSize {
-			t.Errorf("wal_init_zero_bytes_total=%q, want %d (%d segments x SegmentSize)", bytes, segs*segSize, segs)
+			t.Errorf("wal_init_zero_bytes_total=%d, want %d (%d segments x SegmentSize)", bytes, segs*segSize, segs)
 		}
 	})
 	t.Run("preallocate-off", func(t *testing.T) {

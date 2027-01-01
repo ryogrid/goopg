@@ -129,3 +129,18 @@ pin passes both ways by construction).
   (`INSERT INTO t(b) VALUES ('true')` into a `bool` column raises `XX000
   expected bool, got kind 3`); that gap is in `codec.go`'s encode arms, upstream
   of index keys — ledger row.
+
+## macaddr, macaddr8, pg_lsn, xid8, tid (M0150-0043)
+
+`btree_fixed_keys.go` adds five more types, each with its default opclass's
+order:
+
+| type | PG comparator | key |
+|---|---|---|
+| macaddr / macaddr8 | `macaddr_cmp` / `macaddr8_cmp` (bytes in order) | varchar key of the canonical text: fixed-width lower-case hex, so text order is byte order (as for uuid). A probe literal is canonicalised first (`08-00-2b-...` finds `08:00:2b:...`). |
+| pg_lsn | `pg_lsn_cmp` (unsigned 64-bit) | int8 key of the value with the sign bit flipped |
+| xid8 | `xid8cmp` (unsigned 64-bit) | the same |
+| tid | `bttidcmp` (block, then offset) | int8 key of `block<<16 \| offset` |
+
+`decodeFixedBTreeKey` inverts each (index-only scans, the composite walk).
+Still refused: bit, varbit, tsvector, tsquery, oidvector (M0150-0144).

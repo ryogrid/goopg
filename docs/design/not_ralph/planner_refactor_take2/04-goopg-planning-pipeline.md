@@ -568,7 +568,7 @@ if GeqoEnabled() && len(items) >= GeqoThreshold() { s.builder = builder; return 
 `geqoSelection`, `linearRand`, `geqoEval`, `gimmeTree`, `mergeClump`.
 
 **Correction to the code map:** `SetGeqoEnabled` / `SetGeqoThreshold`
-(`geqo.go:23`, `:26`) **are** wired — `cmd/goopg/main.go:425-431` registers
+(`geqo.go:23`, `:26`) **are** wired — `internal/goopgmain/main.go:425-431` registers
 `registry.OnChange("geqo", …)` and `registry.OnChange("geqo_threshold", …)`.
 The bridge is **process-global** (`atomic.Bool` / `atomic.Int64`,
 `geqo.go:11-20`), so the most recent `SET` in any session wins for all sessions
@@ -918,7 +918,7 @@ Retired but still stamped (so old artefacts remain attributable):
 `GOOPG_COST_DRIVEN_JOINORDER` (M0127-P5.9), `GOOPG_MHJ_PACKING_OFF`
 (M0127-P6.2), `GOOPG_GS_SHARE_SOURCE` (M0125-0048).
 
-Package-level setters with production callers in `cmd/goopg/main.go`:
+Package-level setters with production callers in `internal/goopgmain/main.go`:
 `SetNLIEnabled` (`:399`), `SetMemoizeEnabled` (`:405`),
 `SetPresortedAggEnabled` (`:411`), `SetHashAggEnabled` (`:419`),
 `SetGeqoEnabled` (`:426`), `SetGeqoThreshold` (`:430`). All six are
@@ -1040,7 +1040,7 @@ it violates. This is the list the gap-analysis document consumes.
     (`collapse.go:defaultCollapseLimits`, `:pgShapedCollapseEnabled`).
     `SET join_collapse_limit = 1` is a no-op. — violates §13 items 29, 85.
 14. **GEQO is wired but effectively unreachable.** `SetGeqoEnabled` /
-    `SetGeqoThreshold` are bridged (`cmd/goopg/main.go:425-431`) as
+    `SetGeqoThreshold` are bridged (`internal/goopgmain/main.go:425-431`) as
     process-global atomics, but the threshold is compared against `len(items)`
     of a single `searchOneProblem` (`relfromjoinlist.go:370`), which the default
     collapse regime keeps at 2. `geqo_effort` is hard-coded to 5; four other
@@ -1133,7 +1133,7 @@ specific claims are wrong or incomplete at HEAD:
 
 | Map claim | Actual |
 |---|---|
-| "`SetGeqoEnabled`/`SetGeqoThreshold` have **no callers** outside the package — `geqo`/`geqo_threshold` GUCs registered but never wired" | **Wrong.** Both are bridged in `cmd/goopg/main.go:425-431` via `registry.OnChange`. The real divergence is that the bridge is process-global, not per-session, and that GEQO is unreachable in practice because the collapse default keeps every problem 2 items wide. |
+| "`SetGeqoEnabled`/`SetGeqoThreshold` have **no callers** outside the package — `geqo`/`geqo_threshold` GUCs registered but never wired" | **Wrong.** Both are bridged in `internal/goopgmain/main.go:425-431` via `registry.OnChange`. The real divergence is that the bridge is process-global, not per-session, and that GEQO is unreachable in practice because the collapse default keeps every problem 2 items wide. |
 | "`searchOneProblem` at `relfromjoinlist.go:336`" (implied free function) | It is a method: `func (prob *joinlistProblem) searchOneProblem(...)`, `relfromjoinlist.go:336`. Correct otherwise. |
 | "`joinsearchseam.go:168 tryJoinSearch`, `:182 tryPGShapedJoinSearch`, `:446 splitOuterSpine`, `:551 extractSearchLeaves`, `:629 searchTupleFraction`" | All five verified exact at HEAD. |
 | "`makeRelFromJoinlist(:257)`" | Verified exact. |

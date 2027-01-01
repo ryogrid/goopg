@@ -95,7 +95,7 @@ goopg_start() {
     refuse_rebuild_of_served_binary "${DATA}"
     ( cd "${REPO_ROOT}" && go build -o "${GOOPG_BIN}" ./cmd/goopg )
     # Residency guard (2026-09-06). goopg turns shared_buffers into pool slots
-    # as shared_buffers/8 (cmd/goopg/main.go poolSlotsFromGUC), and a
+    # as shared_buffers/8 (internal/goopgmain/main.go poolSlotsFromGUC), and a
     # postgresql.conf that leaves it commented falls back to the 128MB GUC
     # BootVal = 16384 slots. Both TPC-DS clusters were in exactly that state
     # while their working sets are 1.1 GiB (half-scale era) and 2.2 GiB (SF1): measured,

@@ -140,7 +140,7 @@ Their backend entries must also be registered in the activity registry
 | `WALWrite`                | ✅ Done   | `wal/writer.go` writeAt (hook)     |
 | `WALSync`                 | ✅ Done   | `wal/writer.go` FlushUpTo (hook)   |
 | `BufferPin`               | ✅ Done   | `storage/bufpool.go` Pin (hook)    |
-| `CheckpointerMain`        | ✅ Done   | `cmd/goopg/main.go` goroutine      |
+| `CheckpointerMain`        | ✅ Done   | `internal/goopgmain/main.go` goroutine      |
 | `WalWriterMain`           | ✅ Done   | `wal/writer.go` state loop (register) |
 | `AutovacuumMain`          | ✅ Done   | `internal/autovacuum` (hook fields)|
 | `BuffileRead/Write`       | ⬜ N/A    | No buffile I/O in v0 executor      |

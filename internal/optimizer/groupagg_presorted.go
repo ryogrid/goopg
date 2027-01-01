@@ -21,7 +21,7 @@ import (
 // enable_presorted_aggregate BootVal. Tests toggle it via
 // SetPresortedAggEnabled(false). The GUC is registered in
 // internal/config/defaults.go; the runtime SET bridge lives in
-// cmd/goopg/main.go (same OnChange pattern as enable_memoize).
+// internal/goopgmain/main.go (same OnChange pattern as enable_memoize).
 var presortedAggEnabled atomic.Bool
 
 func init() {
@@ -30,7 +30,7 @@ func init() {
 
 // SetPresortedAggEnabled flips the presorted-aggregate rule on or off.
 // Test-only API; the production toggle path is the enable_presorted_aggregate
-// GUC bridged in cmd/goopg/main.go.
+// GUC bridged in internal/goopgmain/main.go.
 // PresortedAggEnabled reports the process-wide enable_presorted_aggregate SEED;
 // see HashAggEnabled for what "seed" means here (take2 P2-02c).
 func PresortedAggEnabled() bool { return presortedAggEnabled.Load() }

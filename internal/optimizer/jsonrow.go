@@ -45,6 +45,8 @@ func jsonRow(e Expr) Expr {
 func jsonFunctionArgs(cat catalog.Catalog, fc *FuncCall, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) error {
 	name := strings.TrimPrefix(strings.ToLower(fc.Name), "pg_catalog.")
 	switch name {
+	case parser.JSONIsPredicateFunc:
+		return jsonIsPredicateArg(cat, fc)
 	case "to_json", "row_to_json", "array_to_json":
 		fc.ReturnType = "json"
 	case "to_jsonb":
@@ -205,4 +207,31 @@ func regconfigArg(fc *FuncCall) {
 	if c, ok := fc.Args[0].(*StringConst); ok && c.IsUntyped() {
 		fc.Args[0] = NewCastExpr(c.Pos(), c, "regconfig", true)
 	}
+}
+
+// jsonIsPredicateArg is transformJsonIsPredicate (parse_expr.c) on the
+// resolved operand of IS JSON: a string type (coerced to text), unknown, json,
+// jsonb or bytea; anything else is 42804 with no position. M0150-0085.
+func jsonIsPredicateArg(cat catalog.Catalog, fc *FuncCall) error {
+	if len(fc.Args) != 2 {
+		return nil
+	}
+	t := exprType(fc.Args[0])
+	base := t
+	if cat != nil && !t.IsArray {
+		if d, ok := cat.LookupDomain(t.Name); ok && d != nil {
+			base = d.Base
+		}
+	}
+	if !base.IsArray {
+		switch strings.ToLower(base.Name) {
+		case "", UnknownTypeName, "text", "varchar", "bpchar", "char", "name", "citext", "json", "jsonb", "bytea":
+			return nil
+		}
+	}
+	display := catalog.ArgTypeDisplayAlias(t.Name)
+	if t.IsArray {
+		display += "[]"
+	}
+	return &PlanError{Code: "42804", Message: fmt.Sprintf("cannot use type %s in IS JSON predicate", display)}
 }

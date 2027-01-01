@@ -27,9 +27,9 @@ rationale ("why") lives in the repo's own `docs/design/` bundles.
 
 ## Entry Points
 
-- `cmd/goopg/main.go` — the single binary: `init` / `start` / `stop` /
+- `internal/goopgmain/main.go` — the single binary: `init` / `start` / `stop` /
   `restart` / `reload` / `checkpoint` / `promote` / `status` / `version`.
-- `cmd/goopg/standby.go` — streaming-standby lifecycle and promotion.
+- `internal/goopgmain/standby.go` — streaming-standby lifecycle and promotion.
 
 ## High-Level Architecture
 

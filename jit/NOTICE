@@ -1,0 +1,20 @@
+goopg's LLVM JIT provider (the module github.com/goopg/goopg/jit) uses software
+of others. The default build of goopg (cmd/goopg of the root module) contains
+none of it.
+
+go-llvm                    linked into the binary
+  https://github.com/kkkunny/go-llvm, v0.0.0-20261006060351-b5ef04e1705e
+  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+LLVM 23                    shared library, not distributed with goopg;
+                           its headers are compiled into the binary
+  https://llvm.org
+  Apache License 2.0 with LLVM Exceptions: https://llvm.org/LICENSE.txt
+
+Z3                         shared library that LLVM needs, not distributed with goopg
+  https://github.com/Z3Prover/z3
+  MIT License: https://github.com/Z3Prover/z3/blob/master/LICENSE.txt
+
+Whoever distributes a binary with the JIT must add the text of the Apache License
+2.0 (go-llvm's file LICENSE; it has no NOTICE file), and the licences of the shared
+libraries if they are part of the package.

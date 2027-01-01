@@ -374,6 +374,15 @@ func evalToJSON(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context)
 	}
 	t, err := jsonTypeOf(ctx, jsonExprType(x.Args[0]))
 	if err != nil {
+		// The four are strict: a NULL argument (NULL::record) is NULL
+		// before its fields are needed. M0150-0059.
+		d, derr := evalExprSlot(x.Args[0], slot, ctx)
+		if derr != nil {
+			return Datum{}, derr
+		}
+		if d.IsNull() {
+			return NullDatum, nil
+		}
 		return Datum{}, err
 	}
 	if name == "row_to_json" && t.cat != jsonComposite || name == "array_to_json" && t.cat != jsonArray {

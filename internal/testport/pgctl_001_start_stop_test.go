@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/testutil/freeport"
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
@@ -45,10 +46,8 @@ func TestPort_PgCtl001StartStop(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	build := exec.Command("go", "build", "-o", filepath.Join(bin, "goopg"), "./cmd/goopg")
-	build.Dir = repo
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	if err := serverbin.Install(repo, filepath.Join(bin, "goopg")); err != nil {
+		t.Fatal(err)
 	}
 	for _, name := range []string{"postgres", "initdb"} {
 		if err := os.Symlink(filepath.Join(bin, "goopg"), filepath.Join(bin, name)); err != nil {

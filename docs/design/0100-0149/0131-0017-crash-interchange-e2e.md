@@ -36,7 +36,7 @@ plus `pgcluster.Available(t, <repo>/postgres/local_install/bin)`
    stdin holding `BEGIN; INSERT …;` and no COMMIT, left running.
 3. One online checkpoint: `g.Checkpoint()` (`cluster.go:356`), which shells out to
    `goopg checkpoint -D <dir>` — a real subcommand, registered at
-   `cmd/goopg/main.go:71` (`{"checkpoint", runCheckpoint}`), implemented at
+   `internal/goopgmain/main.go:71` (`{"checkpoint", runCheckpoint}`), implemented at
    `:1341`. *(Theme F cites `main.go:1340`; that is the last line of the doc
    comment.)* This makes `state` `DB_IN_PRODUCTION` **and** puts a real tail past
    redo — both are load-bearing.
@@ -98,7 +98,7 @@ S28 does **not** inherit this. goopg has no `CreateLockFile` equivalent:
 `WritePIDFile` writes a temp file and renames over whatever is there
 (`internal/control/control.go:104-118`), and no `goopg start` path calls
 `ParsePIDFile` (its callers are stop/status/reload/checkpoint,
-`cmd/goopg/main.go:1177`–`:1426`). A stale PG-authored `postmaster.pid` is
+`internal/goopgmain/main.go:1177`–`:1426`). A stale PG-authored `postmaster.pid` is
 silently overwritten.
 
 #### Torn contrecord — `TestE2E_PGCrashStartOnGoopgTornContrecord` (LANDED 2026-08-12)
@@ -501,7 +501,7 @@ trigger for M0131-S24")` — so the trigger is code, not a ledger sentence.
   `:120`, `:236`, `:325-336`, `:455`; `internal/control/control.go:61-69`, `:104-118`;
   `internal/server/server.go:677`, `:808-815`; `internal/wal/xlog_emit.go:129`;
   `internal/wal/reader.go:119`; `internal/wal/recovery.go:2525`, `:2605-2613`;
-  `internal/initdb/xact_recovery.go:87-92`; `cmd/goopg/main.go:71`, `:1341`
+  `internal/initdb/xact_recovery.go:87-92`; `internal/goopgmain/main.go:71`, `:1341`
 - upstream: `postgres/src/backend/utils/init/miscinit.c:1210`, `:1275`, `:1354-1372`,
   `:1387-1412`, `:1415-1419`, `:1495`, `:1517`; `src/include/utils/pidfile.h:37-44`;
   `…/access/transam/xlogreader.c:760`, `:773`, `:939-940`;

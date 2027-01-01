@@ -87,7 +87,7 @@ cosmetic and collapsed to a single space); or appends a new line on no
 match. `formatGUCValue`/`gucValueRequiresQuotes` port the quoting rules
 verbatim.
 
-### CLI (`cmd/goopg/main.go`)
+### CLI (`internal/goopgmain/main.go`)
 
 - `-T`/`--text-search-config` → `*string` (both forms bind one variable).
 - `-c`/`--set` → a `flag.Value` (`gucFlag`) collecting repeated
@@ -116,7 +116,7 @@ verbatim.
   wins and does not duplicate the line); in-place rewrite of a template GUC
   preserving its inline comment; append of an unknown GUC; no seeding leaves
   the template untouched.
-- `cmd/goopg/main_test.go` — `TestInitCommandSeedsGUCs` drives the full
+- `internal/goopgmain/main_test.go` — `TestInitCommandSeedsGUCs` drives the full
   001_initdb.pl command through the CLI; `TestInitCommandSetRequiresValue`
   pins the `--set bogus` → exit 2 error path (and that nothing is laid out).
 

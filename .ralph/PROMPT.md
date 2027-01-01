@@ -394,6 +394,20 @@ roll-up (`docs/test-port/postgres-oracle-target-inventory.md`) and the
   pgbench smoke is therefore mandatory on **every commit regardless of which
   files changed**, and is now machine-enforced by `.githooks/pre-commit`
   (run `make install-hooks` once). Never `git commit --no-verify`.
+  Since 2026-12-31 a commit that stages no engine source may REUSE a smoke
+  PASS for the byte-identical binary (< 24 h, scripts/lib/smoke-reuse.sh) —
+  the hook decides that by content hash, never by file names; do not try to
+  predict or force it (GOOPG_SMOKE_REUSE=0 forces a run).
+- The unit suite writes `tmp/gate-stamps/units.json` (PASS/FAIL for the
+  staged code_tree). Stage first, run `RALPH_PRECOMMIT_SCOPE=units
+  scripts/ralph-precommit-test.sh`, then commit the same index; the commit-msg
+  hook requires a units PASS for any staged file under internal/ or cmd/
+  outside internal/testport/. Since 2027-01-01 (owner decision) the run is
+  scoped to affected packages (scripts/affected-packages.sh, fail-open:
+  ambiguous changes widen to the full suite; design
+  ci/design/test-gate-speedups/05 §2). CI and the nightly still run the
+  full suite. Do not try to shrink the selection further; the selector is
+  a protected harness file.
 - If tests fail: fix them as part of your current work
 - Keep AGENT.md updated with build/run instructions
 - Document the WHY behind tests and implementations

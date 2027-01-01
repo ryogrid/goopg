@@ -138,7 +138,7 @@ Two changes:
    1.5 s total against 40 s of timeouts before.
 
 Still deferred (ledger row): in production `NewCheckpointer` runs inside
-`initdb.Open` while `Run` is not started until `cmd/goopg/main.go`, so WAL
+`initdb.Open` while `Run` is not started until `internal/goopgmain/main.go`, so WAL
 appended in between — including the end-of-recovery checkpoint — is absorbed into
 the anchor and widens the first `max_wal_size` window. It self-corrects at the
 first checkpoint, after which `lastCheckpointRedoLSN` is the anchor.

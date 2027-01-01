@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -189,5 +190,54 @@ func TestManagerSubxactMapAttachment(t *testing.T) {
 	}
 	if m3.IsSubxact(999) {
 		t.Error("m3.IsSubxact(999) [no map] = true, want false")
+	}
+}
+
+// TestClearFrom: the links of xids that are not assigned yet go, in memory and on
+// disk, and the earlier ones stay.
+func TestClearFrom(t *testing.T) {
+	const page, seg = subtransXactsPerPage, subtransXactsPerSegment
+	for _, next := range []storage.TransactionID{3, 100, page, page + 7, seg - 1, seg, seg + 5} {
+		dir := t.TempDir()
+		m := NewSubxactMap()
+		if err := m.EnablePersistence(dir); err != nil {
+			t.Fatal(err)
+		}
+		xids := []storage.TransactionID{50, 99, 100, 101, page - 1, page, page + 6, page + 7, 3 * page, seg - 1, seg, seg + 4, seg + 5, 2*seg + 9}
+		for _, x := range xids {
+			m.Register(x, x-1)
+		}
+		if err := m.ClearFrom(next); err != nil {
+			t.Fatalf("ClearFrom(%d): %v", next, err)
+		}
+		restored := NewSubxactMap()
+		if err := restored.EnablePersistence(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restored.RestoreFromSLRU(); err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range xids {
+			if got, want := m.IsSubxact(x), x < next; got != want {
+				t.Errorf("ClearFrom(%d): xid %d has a link: %v, want %v", next, x, got, want)
+			}
+			if got, want := restored.IsSubxact(x), x < next; got != want {
+				t.Errorf("ClearFrom(%d): xid %d has a link on disk: %v, want %v", next, x, got, want)
+			}
+		}
+		segments, err := filepath.Glob(filepath.Join(dir, "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range segments {
+			if fi, err := os.Stat(s); err != nil || fi.Size()%storage.BlockSize != 0 {
+				t.Errorf("ClearFrom(%d): %s is not made of whole pages: %v, %v", next, s, fi.Size(), err)
+			}
+		}
+		// The xids can be used again.
+		m.Register(next+1, next)
+		if m.Parent(next+1) != next {
+			t.Errorf("ClearFrom(%d): no new link", next)
+		}
 	}
 }

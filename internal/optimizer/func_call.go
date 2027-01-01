@@ -76,6 +76,7 @@ var unlistedFuncNames = map[string]bool{
 	"bt_index_check": true, "bt_index_parent_check": true, "verify_heapam": true, "digest": true,
 	"injection_points_attach": true, "injection_points_detach": true, "injection_points_wakeup": true,
 	"goopg_partition_convert": true, "goopg_partition_state": true, "goopg_partition_stray": true,
+	parser.JSONIsPredicateFunc: true, // IS [NOT] JSON (M0150-0085)
 }
 
 // functionWatch is SearchPathCatalog.OnFunction, nil if nobody asks.

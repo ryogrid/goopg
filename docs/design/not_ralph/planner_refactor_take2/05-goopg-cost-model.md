@@ -130,7 +130,7 @@ What *is* bridged, and how:
 | `enable_indexscan` | `wrapped.DisableIndexScan` (dispatch.go:1827) | `currentIndexScanDisabled` → **producer skip** at `pathindexordered.go:57-61` |
 | `enable_bitmapscan` | `wrapped.DisableBitmapScan` (:1828) | `currentBitmapScanDisabled` → producer skip at `pathindexordered.go:66-69` |
 | `enable_indexonlyscan` | `wrapped.DisableIndexOnlyScan` (:1829) | `indexOnlyScanRejected` → producer skip at `pathindexordered.go:73-75` |
-| `enable_memoize` | `registry.OnChange` in `cmd/goopg/main.go:404` → `optimizer.SetMemoizeEnabled` | package-global `memoizeOn` atomic, gate 1 of `getMemoizePath` |
+| `enable_memoize` | `registry.OnChange` in `internal/goopgmain/main.go:404` → `optimizer.SetMemoizeEnabled` | package-global `memoizeOn` atomic, gate 1 of `getMemoizePath` |
 | `enable_hashagg` | `main.go:419` → `SetHashAggEnabled` | `applyEnableHashAggRule` (rewrite, not cost) |
 | `enable_presorted_aggregate` | `main.go:411` | `applyPresortedAggregateRule` |
 | `enable_nestloop_index` (goopg-only) | `main.go:398` → `SetNLIEnabled` | `rewriteJoinsToNLI` kill switch |

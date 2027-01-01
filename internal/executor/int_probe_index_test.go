@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,7 +10,7 @@ import (
 
 // TestIntProbeIndexMatchesMap pins M0122-0012 C59's probe table against the
 // map it indexes: every present key returns the same rows slice, absent keys
-// return nil, and keys built to collide in the Fibonacci hash (multiples of
+// return nil, and keys with a common factor (multiples of
 // 2^40, negatives, zero, the int64 extremes) probe past one another. The
 // index follows the map: another map of the same length, a shrunk map and a
 // nil map each rebuild it or fall back.
@@ -112,6 +113,50 @@ func TestIntProbeIndexJoinsMatchMap(t *testing.T) {
 		}
 		if len(got) == 0 {
 			t.Fatalf("%s: no rows", q)
+		}
+	}
+}
+
+// Neither a key that is there nor one that is not has a long way to go, whatever the
+// distance between the keys is (TestGroupTableStrides).
+func TestIntProbeIndexStrides(t *testing.T) {
+	rows := []Row{{}}
+	check := func(name string, n int, key func(i int) int64) {
+		m := make(map[int64][]Row, n)
+		for i := range n {
+			m[key(i)] = rows
+		}
+		var x intProbeIndex
+		x.build(m)
+		mean := func(from int) float64 { // entries passed on the way, for n keys
+			sum := 0
+			for i := from; i < from+n; i++ {
+				k := key(i)
+				at := intKeySlot(uint64(k), x.shift)
+				for ; x.entries[at].rows != nil && x.entries[at].key != k; sum++ {
+					at = (at + 1) & x.mask
+				}
+				if found := x.entries[at].rows != nil; found != (i < n) {
+					t.Fatalf("%s, %d keys: %d found: %v", name, n, k, found)
+				}
+			}
+			return float64(sum) / float64(n)
+		}
+		// 8 neighbours move together: up to 8 entries for a key, and 29 behind the last of
+		// successive keys.
+		if hit, miss := mean(0), mean(n); hit > 12 || miss > 40 {
+			t.Errorf("%s: %d keys, %.1f entries to a key, %.1f to the end without one", name, n, hit, miss)
+		}
+	}
+	for _, stride := range []int64{1, 2, 8, 100, 165, 329, 483, 615, 1000, 4300000, 43000000, 1600000000, 3200000000, -165, 1 << 32, 1 << 40, 86400000000} {
+		for _, n := range []int{5, 42, 1300, 2730, 21000, 1 << 18 / 3 * 2, 1 << 20 / 3 * 2} { // full tables, except for 1300 and 21000
+			if n > 200000 && (testing.Short() || stride%1000 != 0) {
+				continue
+			}
+			check(fmt.Sprint("stride ", stride), n, func(i int) int64 { return int64(i) * stride })
+			if stride > 1 {
+				check(fmt.Sprint("pairs, stride ", stride), n, func(i int) int64 { return int64(i/2)*stride + int64(i%2) })
+			}
 		}
 	}
 }

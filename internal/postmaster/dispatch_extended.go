@@ -59,6 +59,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	var node optimizer.Node
 	var rels []optimizer.PlanRelation // of a cached plan
+	var total *executor.PlanTotal     // likewise
 	// Without parameters there is one plan. Otherwise plans chooses, for which it
 	// needs the values, except if they do not matter.
 	mode := ""
@@ -72,7 +73,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	takesSnapshot := true
 	if !resumed && cacheable && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 		if e, ok := s.pc.lookup(cacheKey); ok && (len(params) == 0 || e.valueFree && mode != "force_custom_plan") {
-			node, rels = e.node, e.rels
+			node, rels, total = e.node, e.rels, e.total
 			if len(params) > 0 {
 				plans.genericPlans++
 			}
@@ -262,6 +263,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	own.ectx = ectx
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
+	ectx.PlanTotal = total
+	defer ectx.EndJit() // after CloseSubPlans
 	defer ectx.CloseSubPlans()
 	// A standby runs every statement read-only, whichever protocol carries
 	// it (the simple path's twin, dispatch.go). M0149-0009a.
@@ -315,7 +318,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// resolved to os.TempDir() instead of <datadir>/base/pgsql_tmp — the
 	// sibling-path divergence class again. DataDir is read-only state here.
 	ectx.DataDir = s.cfg.DataDir
-	ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
+	ectx.SessionLimits = func() *executor.ExecLimits { return sessionLimits(sess) }
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
 		ectx.GetSetting = func(name string) (string, bool) {
@@ -628,6 +631,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	held := ectx.HoldTables()
 	defer held.Release()
 	defer executor.UseIndexReadSets(ectx, node)()
+	ectx.StartJit(node)
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)

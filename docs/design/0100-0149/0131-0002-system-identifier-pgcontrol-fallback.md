@@ -24,7 +24,7 @@ That value is not cosmetic. `Open` passes it into the WAL writer as
 into every long WAL page header — the field a reader compares against its own
 `system_identifier` and rejects on mismatch
 (`postgres/src/backend/access/transam/xlogreader.c:1282-1286`). The same value is
-reported by `IDENTIFY_SYSTEM` (`cmd/goopg/main.go:594-595` →
+reported by `IDENTIFY_SYSTEM` (`internal/goopgmain/main.go:594-595` →
 `internal/server/replication.go:139`) and by BASE_BACKUP
 (`internal/server/basebackup.go:338`). So on a PG-authored directory goopg
 would emit WAL that PG's own reader repudiates, and advertise a system identity
@@ -138,7 +138,7 @@ not repair a directory goopg has already written a divergent identity into.
 - `internal/initdb/timeline.go:37-68` — `LoadOrCreateTimelineID` (M0130-S8.1), the shape to mirror
 - `internal/control/pgcontrol.go:44-46` — `ControlFileData` (no `system_identifier` field today); `:116` `decodeControlFileData`; `:150` `encodeControlFileData`; `:205` `UpdateControlFile`; `:237-262` `ReadControlFile` + CRC32C gate (`pgControlCRCOffset = 292` at `:26`)
 - `internal/initdb/open.go:354-359` — `Open` caller; `internal/wal/writer.go:131-135` — `SystemID` → `xlp_sysid`
-- `internal/server/basebackup.go:338`, `cmd/goopg/main.go:594-595`, `internal/server/replication.go:139` — other consumers
+- `internal/server/basebackup.go:338`, `internal/goopgmain/main.go:594-595`, `internal/server/replication.go:139` — other consumers
 - `postgres/src/include/catalog/pg_control.h:104-117` — `system_identifier` at offset 0
 - `postgres/src/backend/access/transam/xlog.c:5099-5101` — bootstrap generation; `:4217` `InitControlFile`; `:2137` `xlp_sysid` from `ControlFile`
 - `postgres/src/backend/access/transam/xlogreader.c:1282-1286` — reader rejects a mismatched `xlp_sysid`

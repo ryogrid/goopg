@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,35 @@ func publicationViewRows(ctx *Context, name string) ([][]string, bool) {
 		return nil, false
 	}
 	return PublicationViewRows(im, ctx.PubSub, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), name)
+}
+
+// subscriptionRelViewRows is pg_subscription_rel for the connection's
+// database. The catalog is per database in PG (only pg_subscription is
+// shared), so a connection sees the rows of its own database's
+// subscriptions only. M0150-0036.
+func subscriptionRelViewRows(ctx *Context) [][]string {
+	if ctx == nil || ctx.PubSub == nil {
+		return nil
+	}
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	ours := map[uint32]bool{}
+	for _, sub := range ctx.PubSub.Subscriptions() {
+		if catalog.NamespaceDBOid(sub.DBOid) == db {
+			ours[sub.OID] = true
+		}
+	}
+	var out [][]string
+	for _, sr := range ctx.PubSub.AllSubscriptionRels() {
+		if !ours[sr.SubID] {
+			continue
+		}
+		lsn := ""
+		if sr.LSN != 0 {
+			lsn = fmt.Sprintf("%X/%X", uint32(sr.LSN>>32), uint32(sr.LSN))
+		}
+		out = append(out, []string{fmt.Sprintf("%d", sr.SubID), fmt.Sprintf("%d", sr.RelOID), sr.State, lsn})
+	}
+	return out
 }
 
 // PublicationViewRows is publicationViewRows without a connection, for the

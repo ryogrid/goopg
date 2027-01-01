@@ -15,7 +15,6 @@ var pgSettingsBootDivergences = map[string]string{
 	"server_encoding":                 "goopg boots UTF8",
 	"timezone":                        "goopg boots UTC (PG GMT before initdb's conf)",
 	"debug_assertions":                "the oracle is a cassert build; goopg has no assertions",
-	"jit":                             "goopg has no JIT",
 	"work_mem":                        "owner-gated 512MB default",
 	"max_parallel_workers_per_gather": "owner-gated default",
 	"io_max_concurrency":              "goopg resolves -1 at boot",

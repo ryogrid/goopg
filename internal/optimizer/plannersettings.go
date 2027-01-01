@@ -26,7 +26,7 @@ import (
 // The precedent is `ParallelSettings` (parallel.go) — a plain value struct built
 // from the session by the postmaster and handed to the planner. It is
 // deliberately NOT a package-level global: the six `enable_*`/`geqo` bridges in
-// cmd/goopg/main.go are, and a `SET` in one session changes the planner for
+// internal/goopgmain/main.go are, and a `SET` in one session changes the planner for
 // every session. That is the defect P2-02c removes, not a pattern to copy.
 //
 // design: docs/design/not_ralph/planner_refactor_take2/impl/P2-A-planner-context.md
@@ -185,7 +185,7 @@ type PlannerSettings struct {
 	// EnableMemoize is `enable_memoize`. take2 P2-02c.
 	//
 	// It used to reach the planner through a registry.OnChange bridge in
-	// cmd/goopg/main.go that wrote a process-global atomic, so `SET
+	// internal/goopgmain/main.go that wrote a process-global atomic, so `SET
 	// enable_memoize = off` in ONE session silently disabled Memoize for every
 	// other session on the server. It is a per-statement planner input like any
 	// other and now travels with the rest.

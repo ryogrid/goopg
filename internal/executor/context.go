@@ -22,6 +22,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/jit"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
@@ -587,6 +588,11 @@ type Context struct {
 	CursorUses func(oid uint32) bool
 	// PlanRels are the relations of the cached plan about to run.
 	PlanRels []optimizer.PlanRelation
+	// PlanTotal is the total cost of a cached plan. It counts only for that plan, so
+	// that nobody has to clear it.
+	PlanTotal *PlanTotal
+	// jit is es_jit of the running plan, nil if that is not compiled (StartJit).
+	jit *jit.Context
 
 	// ProcNum is the backend's slot index in the Manager's ProcArray.
 	// Set once per connection in serveConn and carried on every ectx so
@@ -606,7 +612,10 @@ type Context struct {
 	// SessionLimits returns the settings of ExecLimits as they are now, also if this
 	// message, a function or its SET clause has changed them. If it is nil, the
 	// fields of the same names count.
-	SessionLimits func() ExecLimits
+	SessionLimits func() *ExecLimits
+
+	// JitSettings are the jit* settings of a parallel worker (ExecLimits.Jit).
+	JitSettings *jit.Settings
 
 	// NoWorkers: a plan that is opened now may not be run to its end, so it
 	// starts no parallel workers.
@@ -622,6 +631,9 @@ type Context struct {
 	// NewContext installs it; a bare &Context{} literal (unit tests) has
 	// none and every registry call degrades to a no-op.
 	tempFiles *tempFileRegistry
+	// jits are the JIT contexts of the plans that run in this goroutine; a portal and a
+	// parallel worker have their own.
+	jits *jitContexts
 
 	// GetSetting returns the effective session GUC value for the given
 	// name. Wired by the server from the per-connection SessionRegistry;
@@ -2565,7 +2577,7 @@ func NewContext() *Context {
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
 	now := time.Now()
-	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), jits: &jitContexts{}, CmdID: storage.InvalidCommandId}
 	c.comboCIDs = &c.comboCIDStore
 	// Child contexts are copies; the pointer makes the counter one for the
 	// statement and the functions it calls, as currentCommandId is.
@@ -2734,12 +2746,21 @@ type ExecLimits struct {
 	MaxParallelWorkers          int
 	MinParallelTableScanBlocks  int64
 	ParallelLeaderParticipation bool
+	Jit                         *jit.Settings // nil: jit is off
+}
+
+// jitSettings is limits().Jit, but cheap enough for each statement.
+func (c *Context) jitSettings() *jit.Settings {
+	if c.SessionLimits != nil {
+		return c.SessionLimits().Jit
+	}
+	return c.JitSettings
 }
 
 func (c *Context) limits() ExecLimits {
-	l := ExecLimits{c.WorkMem, c.StatsTarget, c.MaxParallelWorkers, c.MinParallelTableScanBlocks, c.ParallelLeaderParticipation}
+	l := ExecLimits{c.WorkMem, c.StatsTarget, c.MaxParallelWorkers, c.MinParallelTableScanBlocks, c.ParallelLeaderParticipation, c.JitSettings}
 	if c.SessionLimits != nil {
-		l = c.SessionLimits()
+		l = *c.SessionLimits()
 	}
 	if c.NoWorkers {
 		l.MaxParallelWorkers = 0

@@ -183,7 +183,7 @@ with the deviations noted:
     the auto-16 floor (behaviour unchanged for every default deployment); a
     non-zero `postgresql.conf` override now actually sizes the live pool instead
     of being silently dropped. Regression coverage:
-    `cmd/goopg/main_test.go:TestTransactionBuffersFromGUC` (+ nil-registry) pins
+    `internal/goopgmain/main_test.go:TestTransactionBuffersFromGUC` (+ nil-registry) pins
     the GUC read; `clog_bufferpool_live_test.go:TestSetCLOGBuffersSizesPool` pins
     the `SetCLOGBuffers` → `pool.nslots = EffectiveCLOGBuffers(n,0)` end of the
     wire (auto floor, explicit 128, below-floor clamp to 16).

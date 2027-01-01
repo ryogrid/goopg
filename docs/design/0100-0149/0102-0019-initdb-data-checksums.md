@@ -205,7 +205,7 @@ the standby is real PG on goopg's *bootstrapped* catalog, which does not define
 PG's `pg_stat_*` system views; the seq-scan is the canonical signal regardless.)
 
 **Both gates passed, and the default-ON flip LANDED (loop #44, 2026-06-14).**
-`cmd/goopg/main.go` `init` now defaults `dataChecksums` to **true** for both
+`internal/goopgmain/main.go` `init` now defaults `dataChecksums` to **true** for both
 `-k` and `--data-checksums`; `--no-data-checksums` still overrides
 (`useDataChecksums := *dataChecksums && !*noDataChecksums`, unchanged). This
 matches upstream PG 18, where `initdb` defaults data checksums ON (commit
@@ -248,7 +248,7 @@ Tracked under M0102-0010.
   `pd_checksum` on every page read; a full seq-scan returning the exact row
   count with `data_checksums = on` proves byte-level checksum compatibility.
   Skipped under `-short` / `GOOPG_SKIP_M0102_E2E` / missing PG binaries.
-- `cmd/goopg/main_test.go` `TestInitCommandDataChecksums` — the `-k` /
+- `internal/goopgmain/main_test.go` `TestInitCommandDataChecksums` — the `-k` /
   `--data-checksums` / `--no-data-checksums` flags drive pg_control's
   `data_checksum_version`; `--no-data-checksums` overrides `-k`.
 - Gates: `go build ./...`, `go vet`, `gofmt`, full `internal/initdb`,

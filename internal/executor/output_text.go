@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"encoding/binary"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -99,6 +101,7 @@ const (
 	outputRecord
 	outputRange
 	outputMultirange
+	outputAnyarray
 )
 
 // outputFunc is the output function of a type.
@@ -154,6 +157,8 @@ func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 		f.kind, f.needs = outputMoney, needMonetary
 	case "xid8":
 		f.kind = outputXid8
+	case "anyarray":
+		f.kind = outputAnyarray
 	default:
 		if isRegIdentifierTypeName(name) {
 			f.kind, f.names = outputReg, true
@@ -177,6 +182,12 @@ func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 // that the function has written already, or a literal.
 func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) []byte {
 	switch f.kind {
+	case outputAnyarray:
+		if d.Kind == KindString {
+			if text, ok := anyarrayOut(ctx, d.StringValue()); ok {
+				return append(dst, text...)
+			}
+		}
 	case outputFloat:
 		return appendFloatOut(dst, d, f.bits, st.FloatDigits)
 	case outputGeometric:
@@ -347,7 +358,8 @@ func elemType(t catalog.Type) catalog.Type {
 	case t.Name == "oidvector":
 		return catalog.Type{Name: "oid"}
 	}
-	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args}
+	// The fields of an array of anonymous records stay with its elements.
+	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args, Record: t.Record}
 }
 
 // recordOf is the text of an anonymous record whose fields have the given types.
@@ -536,4 +548,75 @@ func appendFloatsOfText(dst []byte, text string, digits int) []byte {
 		text = text[n:]
 	}
 	return dst
+}
+
+// anyarrayOut is array_out for a value of the anyarray pseudo-type, such as
+// pg_attribute.attmissingval or pg_statistic.stavalues*: the element type
+// comes from the array header, not from the column (anyarray_out,
+// arrayfuncs.c). The value is the ArrayType without its varlena header, as
+// the heap decoder leaves it. Elements are rendered as the session's array
+// output function of the element type would (DateStyle, TimeZone, ...). An
+// element of an enum or of an array type is read as well, the latter as
+// array_out of each element; ok is false for any other element type, and
+// the caller then prints what it has. M0150-0030.
+func anyarrayOut(ctx *Context, raw string) (string, bool) {
+	payload := []byte(raw)
+	if len(payload) < 20 || payload[0] == '{' {
+		return "", false
+	}
+	oid := binary.LittleEndian.Uint32(payload[8:12])
+	st := arrayOutputStyle(ctx)
+	name := catalog.OIDToTypeName(oid)
+	switch {
+	case catalog.TypeNameToOID(name) == oid:
+	case anyarrayEnumElem(ctx, oid, &name, &st):
+	default:
+		inner, isArray := catalog.BaseOIDForArray(oid)
+		if !isArray {
+			return "", false
+		}
+		align := 4
+		if _, _, a, _, ok := array.ElemTypeInfo(catalog.OIDToTypeName(inner)); ok && a == 8 {
+			align = 8
+		}
+		st.Elem = &array.ElemReader{Align: align, Text: func(data []byte) (string, int, error) {
+			body, n, err := decodePhysicalPGVarlena(data)
+			if err != nil {
+				return "", 0, err
+			}
+			text, ok := anyarrayOut(ctx, string(body))
+			if !ok {
+				return "", 0, fmt.Errorf("anyarray: element of type %d", oid)
+			}
+			return text, n, nil
+		}}
+		text, err := array.RenderTextStyled(name, payload, st)
+		return text, err == nil
+	}
+	text, err := array.RenderTextStyled(name, payload, st)
+	if err != nil {
+		return "", false
+	}
+	f := outputFuncFor(ctx, catalog.Type{Name: name, IsArray: true})
+	session := outputStyleFor(ctx, f.needs)
+	return string(f.append(nil, NewStringDatum(text), &session, ctx)), true
+}
+
+// anyarrayEnumElem sets the element reader of an array whose element type is
+// the enum oid.
+func anyarrayEnumElem(ctx *Context, oid uint32, name *string, st *array.OutputStyle) bool {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return false
+	}
+	et, ok := im.LookupEnumByOID(oid)
+	if !ok {
+		return false
+	}
+	s := ctx.enumState(et.Name)
+	if s == nil {
+		return false
+	}
+	*name, *st = et.Name, s.arrayStyle(*st)
+	return true
 }

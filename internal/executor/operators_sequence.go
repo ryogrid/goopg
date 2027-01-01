@@ -989,6 +989,7 @@ type SeqInfo struct {
 	Cycle     bool
 	LastValue int64
 	Called    bool // false → last_value is NULL in pg_sequences
+	Cache     int64
 }
 
 // AllSequenceInfos returns a snapshot of all registered sequences.
@@ -1017,6 +1018,7 @@ func AllSequenceInfos(dbOid ...uint32) []SeqInfo {
 			Cycle:     s.cycle,
 			Called:    s.called.Load(),
 			LastValue: s.current.Load(),
+			Cache:     max(s.cache, 1),
 		}
 		s.mu.Unlock()
 		out = append(out, info)
@@ -1062,14 +1064,14 @@ func PGSequencesRows(dbOid uint32, seenBy ...catalog.Catalog) [][]string {
 		base := []string{
 			seq.Schema,
 			seq.Name,
-			"", // sequenceowner — not tracked
+			sequenceOwnerName(dbOid, seq, seenBy), // pg_get_userbyid(c.relowner)
 			seq.DataType,
 			fmt.Sprintf("%d", seq.Start),
 			fmt.Sprintf("%d", seq.Min),
 			fmt.Sprintf("%d", seq.Max),
 			fmt.Sprintf("%d", seq.Increment),
 			boolTextSeq(seq.Cycle),
-			"1", // cache_size — not tracked, default 1
+			fmt.Sprintf("%d", seq.Cache), // s.seqcache
 		}
 		if seq.Called {
 			// Append last_value; omitting it leaves last_value as NULL.
@@ -1078,6 +1080,22 @@ func PGSequencesRows(dbOid uint32, seenBy ...catalog.Catalog) [][]string {
 		rows[i] = base
 	}
 	return rows
+}
+
+// sequenceOwnerName is pg_sequences.sequenceowner: the name of the
+// sequence relation's owner, or "" (NULL) where no catalog is at hand.
+// M0150-0036.
+func sequenceOwnerName(dbOid uint32, seq SeqInfo, seenBy []catalog.Catalog) string {
+	for _, cat := range seenBy {
+		im, ok := underlyingInMemory(cat)
+		if !ok {
+			continue
+		}
+		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: seq.Schema, Name: seq.Name}, dbOid); ok && tbl != nil {
+			return im.RoleNameForOID(tbl.OwnerOID())
+		}
+	}
+	return ""
 }
 
 // InformationSchemaSequencesRows builds dbOid's own row-set for the

@@ -336,7 +336,7 @@ def analyze(run_dir, repo_root, run_id):
             "make build", ev("preflight/build.log"),
         )
 
-    # ---- units / race (package-level)
+    # ---- units / race / jit (package-level)
     for stage, repro_tpl in (
         ("units", "go test -timeout 10m ./{pkg}/"),
         # 45m matches the nightly's real RACE_TIMEOUT (ci/batch/stages/stage-race.sh
@@ -344,6 +344,7 @@ def analyze(run_dir, repo_root, run_id):
         # triage rounds into thinking the gate had a tighter budget than it does
         # (AI-20260815-011722-001 / AI-20260816-005117-001).
         ("race", "go test -race -timeout 45m ./{pkg}/"),
+        ("jit", "scripts/jit-gate.sh"),
     ):
         st = stages.get(stage, {}).get("status", "")
         if not st.startswith("fail"):
@@ -425,7 +426,7 @@ def analyze(run_dir, repo_root, run_id):
             ev("testport/go-test.log"),
         )
 
-    # A shard's -timeout panic (stage-testport.sh runs three shards).
+    # A shard's -timeout panic (stage-testport.sh runs four shards).
     for budget, running in go_test_timeouts(tp_log):
         who = ", ".join(running) if running else "an unnamed test"
         first = running[0] if running else "TestPort_"
@@ -760,6 +761,7 @@ def analyze(run_dir, repo_root, run_id):
         "preflight": {"build", "preflight"},
         "units": {"units"},
         "race": {"race"},
+        "jit": {"jit"},
         "testport": {"testport", "regress"},
         "pgbench": {"pgbench"},
         "tpch": {"tpch"},
@@ -826,6 +828,19 @@ def prev_inconclusive(logs_dir):
         return json.loads(lines[-1]).get("status") == "inconclusive"
     except json.JSONDecodeError:
         return False
+
+
+STAGE_ORDER = ("preflight", "units", "race", "jit", "testport", "pgbench", "tpch", "tpcds", "summary")
+
+
+def stage_table(stages):
+    """The stages that ran, as the lines of a Markdown table: the known ones in
+    their order, then any other, so that a new stage is never left out."""
+    lines = ["| stage | status | elapsed_s |", "|-------|--------|----------:|"]
+    for name in [n for n in STAGE_ORDER if n in stages] + sorted(set(stages) - set(STAGE_ORDER)):
+        s = stages[name]
+        lines.append(f"| {name} | {s['status']} | {s['elapsed_s'] if s['elapsed_s'] is not None else ''} |")
+    return lines
 
 
 def main():
@@ -918,12 +933,7 @@ def main():
     md = [f"# Nightly run {run_id} — **{status.upper()}**", ""]
     md.append(f"sha `{summary['sha'][:12]}` dirty={summary['dirty_files']} generated {now}")
     md.append("")
-    md.append("| stage | status | elapsed_s |")
-    md.append("|-------|--------|----------:|")
-    for name in ("preflight", "units", "race", "testport", "pgbench", "tpch", "tpcds", "summary"):
-        if name in stages:
-            s = stages[name]
-            md.append(f"| {name} | {s['status']} | {s['elapsed_s'] if s['elapsed_s'] is not None else ''} |")
+    md += stage_table(stages)
     for title, rows in (
         ("Regressions", it.regressions),
         ("Perf-drastic", it.perf_drastic),

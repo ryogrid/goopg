@@ -23,7 +23,7 @@ inlining decisions, branch-weight hints, and register allocation. Go 1.21+ GA.
 
 ### (c) Runtime knobs in server startup
 
-Added to `cmd/goopg/main.go` `runStart()`:
+Added to `internal/goopgmain/main.go` `runStart()`:
 
 - **GOGC** (`debug.SetGCPercent`): Default 200 if GOGC env not set.  
   Halves GC frequency at the cost of 2× peak heap. Reduces STW pauses under
@@ -48,6 +48,6 @@ Added to `cmd/goopg/main.go` `runStart()`:
 
 | File | Change |
 |------|--------|
-| `cmd/goopg/main.go` | GOGC=200 default + GOMEMLIMIT env var support |
+| `internal/goopgmain/main.go` | GOGC=200 default + GOMEMLIMIT env var support |
 | `Makefile` | build target uses PGO (when present) + GOAMD64=v3 |
 | `docs/design/README.md` | Index entry |

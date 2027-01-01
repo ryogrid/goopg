@@ -102,7 +102,11 @@ func (c *Cluster) initFromTemplate() (bool, error) {
 // (~9 MB each, a handful per process).
 func (c *Cluster) templateFor() (string, error) {
 	args := append([]string{"--no-sync"}, c.initArgs...)
-	key := c.repoRoot + "\x00" + strings.Join(c.goopgCommand, "\x00") + "\x00\x00" + strings.Join(args, "\x00")
+	goopg, err := c.command()
+	if err != nil {
+		return "", err
+	}
+	key := c.repoRoot + "\x00" + strings.Join(goopg, "\x00") + "\x00\x00" + strings.Join(args, "\x00")
 	templateMu.Lock()
 	defer templateMu.Unlock()
 	if dir, ok := templateDirs[key]; ok {

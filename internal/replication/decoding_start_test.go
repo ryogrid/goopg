@@ -71,7 +71,7 @@ func TestSQLDecodingStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(rows) != 1 || !bytes.HasSuffix(rows[0].Data, []byte("new")) {
-		t.Errorf("rows = %q, want only the message after confirmed_flush_lsn", rows)
+		t.Errorf("rows = %+v, want only the message after confirmed_flush_lsn", rows)
 	}
 	want := fmt.Sprintf(`starting logical decoding for slot \"lo\"\nDETAIL:  Streaming transactions committing after %s, reading WAL from %s.`,
 		formatLSN(confirmed), formatLSN(restart))

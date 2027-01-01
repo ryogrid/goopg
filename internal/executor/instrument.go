@@ -647,6 +647,8 @@ func (c *Context) recordGatherLaunched(n optimizer.Node, launched int) {
 type instrumenter struct {
 	timing bool
 	table  nodeStatsTable
+	// built, if set, collects the operators, which stay as they are (prepareJit).
+	built *[]Operator
 }
 
 // withInstrumentation runs fn under a fresh instrumenter. Returns
@@ -842,6 +844,10 @@ func scopeStats(plan optimizer.Node, scope *instrumenter) *nodeStats {
 // unchanged (keeping every existing path unchanged byte-for-byte).
 func maybeInstrument(plan optimizer.Node, op Operator, scope *instrumenter) Operator {
 	if scope == nil || op == nil {
+		return op
+	}
+	if scope.built != nil {
+		*scope.built = append(*scope.built, op)
 		return op
 	}
 	stats := scopeStats(plan, scope)

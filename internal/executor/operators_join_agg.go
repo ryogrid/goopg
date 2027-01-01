@@ -405,6 +405,7 @@ type joinOp struct {
 	// non-lateral NL join; see join_nl_stream.go. Its presence is what routes
 	// Next away from the eager path, exactly as mergeStream does for merge.
 	nlStream *nlJoinStream
+	nlJit    *nlJit // kept over the runs of the join
 
 	// M0127-P4.4 (07 §4): the streaming LATERAL join. Non-nil for every
 	// `Join.Lateral` join; see join_lateral_stream.go. It was the last operator
@@ -1660,11 +1661,7 @@ func (o *joinOp) joinPredicateMatch(row Row) (bool, error) {
 	// (M0127-PS6.1): the interpreted evalExpr boxed the row into a fresh
 	// interface and walked the tree for every candidate pair — a third of
 	// TPC-DS Q35, whose nested loop filters 5.7 M pairs (slice 45).
-	if !o.predCompiled {
-		o.predExprs = o.predExprs[:0]
-		o.predIdx = o.predExprs.buildQual(o.plan.Predicate, nil)
-		o.predCompiled = true
-	}
+	o.compilePredicate()
 	o.predSlot.row = row
 	v, err := evalFastExpr(o.predExprs, o.predIdx, &o.predSlot, o.ctx)
 	o.predSlot.row = nil
@@ -2360,6 +2357,7 @@ func (o *joinOp) Close() error {
 	o.releaseBatches()
 	o.closeMergeStream()
 	o.closeNLStream()
+	o.closeNLJit()
 	o.closeLateralStream()
 	o.lazyHash = nil
 	o.lazyIntHash = nil
@@ -2441,14 +2439,11 @@ type aggregateOp struct {
 	// instead of a fresh slice per row. The sorted path keeps its own allocations: it holds the
 	// previous row's key parts across rows (curParts).
 	gkVals Row
+	gkRefs []*Datum // see evalGroupRefs
 	// aggLower / aggLowerSrc cache each aggregate's lower-cased name by
 	// aggregate index (aggLowerName).
 	aggLower    []string
 	aggLowerSrc []string
-	// gkBuf is the per-row group key, built in place by appendGroupKey so
-	// the map lookup allocates nothing for a row of an existing group
-	// (M0122-0012). It holds exactly setGroupKey's bytes.
-	gkBuf []byte
 	// gkForms are those of the grouping expressions in the group key: char(20)
 	// 'x' and char(5) 'x' are one group. M0146.
 	gkForms keyForms
@@ -2458,6 +2453,12 @@ type aggregateOp struct {
 	ctx  *Context
 	rows []Row
 	idx  int
+
+	jit *aggJit // nil if no kernel can do the transitions
+
+	takesBatches bool      // aggBatch can have a program
+	batch        *aggBatch // while it takes rows
+	batchJit     *aggBatch // kept for the next Open
 
 	// hashed is set by Open for one grouping set that is hashed (hashesOneSet).
 	hashed *hashAgg
@@ -2503,6 +2504,9 @@ type aggregateOp struct {
 	// per Open; the window helper (bare struct, never Opened) runs
 	// interpreted via the idx<0 path.
 	aggExprs       exprTreeSlab
+	groupNodes     []int32        // of plan.GroupExprs
+	transitions    []aggTransKind // of plan.Aggs
+	argVal         Datum          // the last argument that had to be evaluated
 	aggArgNodes    []int32
 	aggFilterNodes []int32
 	aggArg2Nodes   []int32
@@ -2561,16 +2565,18 @@ func rollupCloseOrder(rows []Row, setOf, closedAt []int, sets [][]int, lastSeq i
 // this group (NULL for a column rolled up away at this grouping set level);
 // setIdx identifies the grouping set that produced it.
 type groupRuntime struct {
-	setIdx          int // which grouping set produced this group
+	setIdx          int32  // which grouping set produced this group
+	key             string // in a groupTable whose keys are not integers
 	groupValues     Row
 	passthroughVals Row // values of functionally-determined passthrough columns
 	aggs            []aggRuntime
-	plain           []plainAggState // instead of aggs in a hashAgg of plain aggregates
+	plain           *plainAggState // the first of its states in a hashAgg of plain aggregates, instead of aggs
 	// closeSeq is the input row (1-based) whose key left this group behind
 	// in a sorted rollup's drain; 0 while it is still the current group of
 	// its set. Only a sorted single-rollup aggregate stamps it (see
 	// rollupCloseOrder).
 	closeSeq int
+	jitNo    int32 // the number that the group has in the kernel (aggJit), plus 1
 }
 
 // floatSpecialKind encodes the IEEE 754 special-value state for
@@ -2588,23 +2594,29 @@ const (
 // allocation of runtimes, states and key rows.
 const groupChunkGroups = 32
 
-type aggRuntime struct {
-	json   *jsonAggState // of json_agg and its relatives
-	ranges *rangeCalc    // of range_agg and range_intersect_agg
-	spans  spans         // of range_agg
-	hasValue bool
-	value    Datum
+// sumState is the part of a state that count needs, and sum and avg of integers and
+// numerics. It has the first 72 bytes of a group's states, the most used ones first.
+type sumState struct {
+	count int64
 	// sum tracks INT-only running sums; numericSum tracks the
 	// NUMERIC accumulator. Each aggregate-call uses exactly one
 	// of them based on the first non-NULL argument's kind. The
 	// two are not mixed within a single aggregate.
-	sum        int64
-	numericSum Datum
-	count      int64
+	sum      int64
+	hasValue bool
 	// floatSpecial tracks NaN/Infinity state for sum/avg when float
 	// inputs contain special IEEE 754 values (stored as KindString).
 	// M0097-0053.
 	floatSpecial floatSpecialKind
+	numericSum   Datum
+}
+
+type aggRuntime struct {
+	sumState
+	value  Datum
+	json   *jsonAggState // of json_agg and its relatives
+	ranges *rangeCalc    // of range_agg and range_intersect_agg
+	spans  spans         // of range_agg
 	distinct     map[string]struct{}
 	// Extended aggregate accumulators (M0097-0007).
 	boolResult bool   // for bool_and / bool_or / every
@@ -2658,27 +2670,7 @@ type aggRuntime struct {
 	// and float8 use them too (float_agg.go).
 	floatSx float64 // running sum of values (Youngs-Cramer Sx)
 	floatM2 float64 // running sum of squared deviations (Youngs-Cramer Sxx)
-	// Exact integer accumulators for var_pop/var_samp/stddev on integer inputs.
-	// When intExact is true, these hold exact values and finishAgg uses them
-	// instead of the float Youngs-Cramer values. Matches PG's int4_accum/int8_accum.
-	intExact bool
-	intSx    *big.Int // Σx
-	intSxx   *big.Int // Σx²
-	// int2 / int4 input accumulates in 128-bit integers first, as PG's
-	// int2_accum / int4_accum do (do_int128_accum, Int128AggState): x² < 2^62,
-	// so neither sum can overflow. intSums folds them into intSx / intSxx for
-	// every reader (M0122-0012 slice 67: two big.Int per group and a big.Int
-	// multiply per row were most of TPC-DS Q39's stddev_samp accumulation).
-	int128On bool
-	sx128    int128
-	sxx128   int128
-	// Exact rational accumulators for var_pop/var_samp/stddev on numeric inputs.
-	// When numericExact is true, these hold exact rational values matching PG's
-	// numeric_accum path (which uses exact arithmetic, not floating point). M0097-0125.
-	numericExact bool
-	numericSx    *big.Rat // Σx (exact)
-	numericSxx   *big.Rat // Σx² (exact)
-	numericScale int      // largest input display scale
+	varianceState
 	// Regression accumulators for regr_*/covar_*/corr. M0097-0020.
 	// Follows PostgreSQL's float8_regr_accum signature: first arg is y, second is x.
 	regrN     int64   // count of non-NULL (x,y) pairs
@@ -2844,20 +2836,22 @@ func (o *aggregateOp) Open(ctx *Context) error {
 
 	if o.hashesOneSet() {
 		o.hashed = newHashAgg(o, ctx, o.plan)
+		if o.jit != nil {
+			o.jit.begin()
+		}
+		if err := o.beginBatch(); err != nil {
+			return err
+		}
 		return o.hashed.fill(o.child.Next)
 	}
 
-	groups := map[string]*groupRuntime{}
-	order := make([]string, 0)
-	// M0122-0012 C29: founded lists every group in founding order — the
-	// order `order` lists their keys in — so the Simple-mode emit walks the
-	// groups themselves, as PG's agg_retrieve_hash_table iterates the hash
-	// table's entries (ScanTupleHashTable), instead of looking every group up
-	// again by key. With it the int64 lane need not be re-keyed into the
-	// string map at the end of the drain. Partial / Final / row-transport
-	// aggregates publish or rebuild by key and keep `order`.
+	// The groups in the order in which they were founded, which is that of the output.
 	var founded []*groupRuntime
-	emitFounded := o.plan.Mode == optimizer.AggModeSimple && !aggEmitFoundedDisabled
+	absorbs := o.plan.Mode == optimizer.AggModeFinal && o.plan.PartialEmit
+	var groups map[string]*groupRuntime // of a Finalize node that absorbs state rows
+	if absorbs {
+		groups = map[string]*groupRuntime{}
+	}
 
 	nGroupCols := len(o.plan.GroupExprs)
 
@@ -2875,6 +2869,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		sets = [][]int{all}
 	}
 	multiSet := len(sets) > 1
+	table := newGroupTable(!aggIntLaneDisabled && len(sets) == 1 && len(sets[0]) == 1)
 	// M0122-0012 C27: PG's ExecBuildAggTrans (execExpr.c) evaluates a
 	// transition's arguments once and then calls the transition for each
 	// concurrently evaluated grouping set; applyAgg runs once per set, so
@@ -2907,42 +2902,17 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				gv[i] = NullDatum
 			}
 		}
-		key := o.setGroupKey(si, nil, nil, multiSet)
-		groups[key] = &groupRuntime{setIdx: si, groupValues: gv, passthroughVals: ptVals, aggs: make([]aggRuntime, len(o.plan.Aggs))}
-		order = append(order, key)
-		founded = append(founded, groups[key])
+		gr := &groupRuntime{setIdx: int32(si), groupValues: gv, passthroughVals: ptVals, aggs: make([]aggRuntime, len(o.plan.Aggs))}
+		if absorbs {
+			groups[o.setGroupKey(si, nil, nil, multiSet)] = gr
+		} else {
+			table.find(o, si, nil, nil, multiSet)
+			table.add(gr)
+		}
+		founded = append(founded, gr)
 	}
 
 	newGroup := (&groupFactory{o: o}).newGroup
-
-	// M0122-0012 slice 24: the int64 group lane. A single grouping set over a
-	// single key files each group under datumToInt64Key(value) in igroups
-	// instead of hashing the key's canonical string — HammerDB declares every
-	// TPC-H key numeric, so TPC-H Q13's GROUP BY c_custkey hashed a string per
-	// input row (about 5 % of the query). datumToInt64Key is exact — every integral in-range value of
-	// every numeric representation maps, and appendGroupKey's canonical key for
-	// such a value is canonicalNumericKey(v, 0) — so a group's identity does
-	// not depend on the lane. The first key the lane cannot represent (NULL, a
-	// fraction, any other kind) demotes it: every int group moves to the string
-	// map under that canonical key, in founding order, so groups and order end
-	// up exactly as the string path alone would have built them.
-	intLane := !aggIntLaneDisabled && !multiSet && len(sets) == 1 && len(sets[0]) == 1 &&
-		!(o.plan.Mode == optimizer.AggModeFinal && o.plan.PartialEmit)
-	// M0122-0012 C60: the lane's groups live in an intGroupTable (PG's
-	// simplehash TupleHashTable), not a Go map.
-	var igroups *intGroupTable
-	var iorder []int64
-	if intLane {
-		igroups = newIntGroupTable()
-	}
-	demoteIntGroups := func() {
-		for _, ik := range iorder {
-			key := canonicalNumericKey(ik, 0)
-			groups[key] = igroups.get(ik)
-			order = append(order, key)
-		}
-		igroups, iorder = nil, nil
-	}
 
 	// M0122-0012 C23: a sorted single-rollup aggregate records when each
 	// group closes, so the emit below can put the groups in PG's one-pass
@@ -2959,14 +2929,30 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	}
 	rowSeq := 0
 	var onlyGroup *groupRuntime // of an aggregation without columns to group by
+	if o.jit != nil {
+		o.jit.begin(founded...)
+	}
+	if err := o.beginBatch(); err != nil {
+		return err
+	}
 
 	for {
 		slot, err := o.child.Next()
 		if err == EOF {
+			if o.jit != nil {
+				if err := o.jit.end(); err != nil {
+					return err
+				}
+			}
+			if o.batch != nil {
+				if err := o.batch.end(); err != nil {
+					return err
+				}
+			}
 			break
 		}
 		if err != nil {
-			return err
+			return o.failed(err)
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
@@ -2976,8 +2962,8 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		// M0146-0003b: a row-transport finalize's child delivers
 		// serialized-state rows, not aggregate inputs — absorb each one
 		// into the group map instead of running transitions on it.
-		if o.plan.Mode == optimizer.AggModeFinal && o.plan.PartialEmit {
-			if err := o.absorbPartialStateRow(slot, groups, &order); err != nil {
+		if absorbs {
+			if err := o.absorbPartialStateRow(slot, groups, &founded); err != nil {
 				return err
 			}
 			continue
@@ -2986,45 +2972,22 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		// keys below are cut out of that one vector. This is the whole point
 		// of the single-pass shape — the source is read once and each row is
 		// routed into every set's hash table.
-		allVals, err := o.evalGroupValsScratch(slot)
+		allVals, err := o.evalGroupRefs(slot)
 		if err != nil {
-			return err
+			return o.failed(err)
 		}
 		rowSeq++
 		o.aggArgRow++
 		for si, set := range sets {
 			gr := onlyGroup
-			// M0122-0012 slice 24: the int64 group lane (see intLane above).
-			if intLane {
-				if ik, ok := datumToInt64Key(allVals[set[0]]); ok {
-					gr = igroups.get(ik)
-					if gr == nil {
-						if gr, err = newGroup(si, set, allVals, slot); err != nil {
-							return err
-						}
-						igroups.put(ik, gr)
-						iorder = append(iorder, ik)
-						founded = append(founded, gr)
-					}
-				} else {
-					intLane = false
-					demoteIntGroups()
-				}
-			}
 			if gr == nil {
-				// M0122-0012: the key is built into gkBuf and looked up as
-				// string(gkBuf), which Go does not allocate for; the key string
-				// is materialised only when this row founds a group.
-				o.gkBuf = o.appendGroupKey(o.gkBuf[:0], si, set, allVals, multiSet)
-				var ok bool
-				gr, ok = groups[string(o.gkBuf)]
-				if !ok {
-					key := string(o.gkBuf)
+				if e := table.find(o, si, set, allVals, multiSet); e != nil {
+					gr = e.g
+				} else {
 					if gr, err = newGroup(si, set, allVals, slot); err != nil {
-						return err
+						return o.failed(err)
 					}
-					groups[key] = gr
-					order = append(order, key)
+					table.add(gr)
 					founded = append(founded, gr)
 				}
 				if len(sets) == 1 && len(set) == 0 {
@@ -3043,20 +3006,28 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				}
 			}
 
+			if o.jit != nil {
+				if err := o.jit.enter(gr); err != nil {
+					return err
+				}
+			}
+			if o.batch != nil {
+				if taken, err := o.batch.add(gr, slot); err != nil {
+					return err
+				} else if taken {
+					continue
+				}
+			}
 			if err := o.advanceGroup(gr, slot); err != nil {
-				return err
+				return o.failed(err)
 			}
 		}
-	}
-
-	if intLane && !emitFounded {
-		demoteIntGroups()
 	}
 
 	switch o.plan.Mode {
 	case optimizer.AggModePartial:
 		if o.plan.PartialEmit {
-			return o.emitPartialStateRows(groups, order)
+			return o.emitPartialStateRows(founded)
 		}
 		// Publish this worker's groups and emit NOTHING. The Finalize node
 		// supplies every output row from the accumulator, so a Partial node
@@ -3070,12 +3041,10 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					"a Partial node was built without the Finalize node that reads it",
 			}
 		}
-		for _, key := range order {
-			gr := groups[key]
-			if gr == nil {
-				continue
-			}
-			if err := pub.merge(key, gr.groupValues, gr.passthroughVals, gr.aggs, o.plan.Aggs, o.ctx); err != nil {
+		var key []byte
+		for _, gr := range founded {
+			key = o.appendGroupKey(key[:0], int(gr.setIdx), sets[gr.setIdx], gr.groupValues, multiSet)
+			if err := pub.merge(string(key), gr.groupValues, gr.passthroughVals, gr.aggs, o.plan.Aggs, o.ctx); err != nil {
 				return err
 			}
 		}
@@ -3090,7 +3059,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					Message: "internal error: row-transport finalize does not support grouping sets",
 				}
 			}
-			// groups/order were absorbed from the state rows in the drain
+			// The groups were absorbed from the state rows in the drain
 			// above; nothing to adopt — fall through to the shared emit.
 			break
 		}
@@ -3107,24 +3076,19 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		// ordinary emit path so finishAgg, passthrough and the output sort are
 		// the SAME code serial execution uses.
 		accum.mu.Lock()
-		groups = make(map[string]*groupRuntime, len(accum.groups))
-		order = order[:0]
+		founded = founded[:0]
 		for _, key := range accum.order {
 			g := accum.groups[key]
-			groups[key] = &groupRuntime{
+			founded = append(founded, &groupRuntime{
 				groupValues:     g.groupValues,
 				passthroughVals: g.passthrough,
 				aggs:            g.states,
-			}
-			order = append(order, key)
+			})
 		}
 		accum.mu.Unlock()
 	}
 
-	nEmit := len(order)
-	if emitFounded {
-		nEmit = len(founded)
-	}
+	nEmit := len(founded)
 	o.rows = make([]Row, 0, nEmit)
 	// emitted[i] is the grouping set that produced o.rows[i]; consumed by the
 	// output sort below. M0125-0048.
@@ -3134,7 +3098,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	if closeOrderOK {
 		closedAt = make([]int, 0, nEmit)
 	}
-	for idx := 0; idx < nEmit; idx++ {
+	for idx, gr := range founded {
 		// M0062-followup: mirror the input-drain ctx check (line ~629)
 		// on the output-materialisation loop. A 1 M-group aggregate's
 		// rebuild can otherwise take seconds without a cancel
@@ -3144,21 +3108,12 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				return statementCanceled(err)
 			}
 		}
-		var gr *groupRuntime
-		if emitFounded {
-			gr = founded[idx]
-		} else {
-			gr = groups[order[idx]]
-		}
-		if gr == nil {
-			continue
-		}
 		out, ferr := o.finalizeGroup(gr)
 		if ferr != nil {
 			return ferr
 		}
 		o.rows = append(o.rows, out)
-		emitted = append(emitted, gr.setIdx)
+		emitted = append(emitted, int(gr.setIdx))
 		if closeOrderOK {
 			closedAt = append(closedAt, gr.closeSeq)
 		}
@@ -3348,19 +3303,17 @@ func (o *aggregateOp) aggLowerName(idx int, name string) string {
 	return lower
 }
 
-// evalGroupValsScratch evaluates the grouping columns for the hashed grouping
+// evalGroupValsScratch evaluates the grouping columns for the sorted grouping
 // loop into the operator's reused gkVals. The values are NOT detached from the
 // input arena: the caller materializes the ones it retains (a new group's
-// groupValues). The slice is valid only until the next call. appendGroupKey
-// builds the row's key from it (M0122-0012; this replaced
-// evalGroupKeysScratch, which also built a datumKey string per column).
+// groupValues). The slice is valid only until the next call.
 func (o *aggregateOp) evalGroupValsScratch(slot TupleSlot) (Row, error) {
 	if len(o.plan.GroupExprs) == 0 {
 		return nil, nil
 	}
 	vals := o.gkVals[:0]
-	for _, g := range o.plan.GroupExprs {
-		v, err := evalExprSlot(g, slot, o.ctx)
+	for _, node := range o.groupNodes {
+		v, err := evalFastExpr(o.aggExprs, node, slot, o.ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -3368,6 +3321,27 @@ func (o *aggregateOp) evalGroupValsScratch(slot TupleSlot) (Row, error) {
 	}
 	o.gkVals = vals
 	return vals, nil
+}
+
+// evalGroupRefs evaluates the grouping columns for the hashed grouping loops. Each
+// result is where the value lies in the row, or in gkVals, until the next row.
+func (o *aggregateOp) evalGroupRefs(slot TupleSlot) ([]*Datum, error) {
+	if len(o.gkRefs) != len(o.groupNodes) {
+		o.gkRefs, o.gkVals = make([]*Datum, len(o.groupNodes)), make(Row, len(o.groupNodes))
+	}
+	for i, node := range o.groupNodes {
+		p := fastOperandPtr(o.aggExprs, node, slot, o.ctx)
+		if p == nil {
+			var err error
+			if o.gkVals[i], err = evalFastExpr(o.aggExprs, node, slot, o.ctx); err != nil {
+				return nil, err
+			}
+			p = &o.gkVals[i]
+		}
+		checkDeformPoison(*p)
+		o.gkRefs[i] = p
+	}
+	return o.gkRefs, nil
 }
 
 // appendGroupKey appends setGroupKey(si, set, allKeys, multiSet)'s bytes to
@@ -3409,17 +3383,15 @@ func (o *aggregateOp) appendGroupColKey(buf []byte, ci int, v Datum) []byte {
 }
 
 // aggIntLaneDisabled turns the hashed aggregate's int64 group lane off. Tests
-// set it to compare the lane's output, order included, with the string path.
+// set it to compare the lane's output, order included, with that of binary keys.
 var aggIntLaneDisabled = false
 
 // aggArgShareDisabled makes a multi-set aggregate evaluate each argument
 // once per grouping set again. Tests set it to compare the two.
 var aggArgShareDisabled = false
 
-// aggEmitFoundedDisabled makes a Simple-mode hash aggregate emit by
-// re-looking each group up by key (and re-key its int64 lane) again. Tests
-// set it to compare the two.
-var aggEmitFoundedDisabled = false
+// aggTransitionsDisabled leaves every transition to applyAgg. Tests set it to compare.
+var aggTransitionsDisabled = false
 
 // rollupCloseOrderDisabled sends a sorted rollup's output through the column
 // comparator instead of rollupCloseOrder. Tests set it to compare the two
@@ -3487,13 +3459,9 @@ func (o *aggregateOp) setGroupKey(si int, set []int, allKeys []string, multiSet 
 // same deterministic convention the shared emit tail uses; a Sort node
 // above the partial (PG's `Sort -> Partial HashAggregate`) can only
 // reorder, never change the set.
-func (o *aggregateOp) emitPartialStateRows(groups map[string]*groupRuntime, order []string) error {
-	o.rows = make([]Row, 0, len(order))
-	for _, key := range order {
-		gr := groups[key]
-		if gr == nil {
-			continue
-		}
+func (o *aggregateOp) emitPartialStateRows(founded []*groupRuntime) error {
+	o.rows = make([]Row, 0, len(founded))
+	for _, gr := range founded {
 		row := make(Row, 0, len(gr.groupValues)+len(gr.passthroughVals)+len(gr.aggs))
 		row = append(row, gr.groupValues...)
 		row = append(row, gr.passthroughVals...)
@@ -3609,27 +3577,8 @@ func (o *aggregateOp) openSortedPartialEmit(ctx *Context) error {
 			cur = &groupRuntime{setIdx: 0, groupValues: gv, passthroughVals: ptVals, aggs: make([]aggRuntime, len(o.plan.Aggs))}
 			curParts = parts
 		}
-		o.currentRowVersion++
-		for i := range o.plan.Aggs {
-			call := &o.plan.Aggs[i]
-			// SharedStateSlot followers skip sfunc exactly as the hash
-			// drain and openSorted do (M0097-0035): they are synced from
-			// the leader's combined state on the FINALIZE side.
-			if call.SharedStateSlot >= 0 && call.UserAgg != nil && i > 0 {
-				isFollower := false
-				for j := 0; j < i; j++ {
-					if o.plan.Aggs[j].SharedStateSlot == call.SharedStateSlot {
-						isFollower = true
-						break
-					}
-				}
-				if isFollower {
-					continue
-				}
-			}
-			if err := o.applyAgg(&cur.aggs[i], call, slot, i); err != nil {
-				return err
-			}
+		if err := o.advanceGroup(cur, slot); err != nil {
+			return err
 		}
 	}
 	return flush()
@@ -3697,7 +3646,7 @@ func (o *aggregateOp) decodePartialStateRow(row Row) (*partialStateRow, error) {
 // through the SAME combineAggRuntime rules the shared-accumulator
 // transport uses, so the two transports can never disagree about what a
 // combination means.
-func (o *aggregateOp) absorbPartialStateRow(slot TupleSlot, groups map[string]*groupRuntime, order *[]string) error {
+func (o *aggregateOp) absorbPartialStateRow(slot TupleSlot, groups map[string]*groupRuntime, founded *[]*groupRuntime) error {
 	dr, err := o.decodePartialStateRow(slot.Row())
 	if err != nil {
 		return err
@@ -3726,7 +3675,7 @@ func (o *aggregateOp) absorbPartialStateRow(slot TupleSlot, groups map[string]*g
 		}
 		gr = &groupRuntime{setIdx: 0, groupValues: ngv, passthroughVals: npt, aggs: make([]aggRuntime, len(dr.states))}
 		groups[key] = gr
-		*order = append(*order, key)
+		*founded = append(*founded, gr)
 	}
 	for i := range dr.states {
 		if err := combineAggRuntime(o.plan.Aggs[i], &gr.aggs[i], &dr.states[i], o.ctx); err != nil {
@@ -4034,7 +3983,7 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 	// and the passthrough columns, matching the output schema
 	// buildAggregateStage laid out. M0125-0048.
 	for _, masks := range o.plan.GroupingMasks {
-		if gr.setIdx < len(masks) {
+		if int(gr.setIdx) < len(masks) {
 			out = append(out, NewIntDatum(masks[gr.setIdx]))
 		} else {
 			out = append(out, NewIntDatum(0))
@@ -4257,7 +4206,15 @@ func (o *aggregateOp) compileAggExprs() {
 	if o.plan == nil {
 		return
 	}
+	o.groupNodes = o.groupNodes[:0]
+	for _, g := range o.plan.GroupExprs {
+		o.groupNodes = append(o.groupNodes, o.aggExprs.buildExpr(g))
+	}
 	n := len(o.plan.Aggs)
+	o.transitions = make([]aggTransKind, n)
+	for i := range o.transitions {
+		o.transitions[i] = transitionOf(o.plan.Aggs, i)
+	}
 	o.aggArgNodes = make([]int32, n)
 	o.aggFilterNodes = make([]int32, n)
 	o.aggArg2Nodes = make([]int32, n)
@@ -4437,6 +4394,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			o.aggArgVal[idx], o.aggArgSeen[idx] = arg, o.aggArgRow
 		}
 	}
+	return o.applyAggTo(st, call, name, arg, slot, idx)
+}
+
+// applyAggTo is applyAgg for a row that passes the FILTER, with the first argument.
+func (o *aggregateOp) applyAggTo(st *aggRuntime, call *optimizer.AggregateCall, name string, arg Datum, slot TupleSlot, idx int) error {
 	// For user-defined aggregates with a strict sfunc: skip rows where any arg is NULL.
 	// STRICT means "returns null on null input" — sfunc not called when any arg is NULL.
 	// This includes the state (first sfunc arg): if state is NULL, skip all subsequent rows.
@@ -4558,39 +4520,8 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				}
 				st.numericSum = s
 			}
-		case KindInt:
-			r := st.sum + arg.Int
-			if (st.sum^r)&(arg.Int^r) < 0 { // the sum has a sign that neither has
-				if err := st.spillIntSum(call); err != nil {
-					return err
-				}
-				r = arg.Int
-			}
-			st.sum = r
-		case KindNumeric:
-			if !st.hasValue || st.numericSum.Kind != KindNumeric {
-				st.numericSum = Datum{Kind: KindNumeric, Scale: arg.Scale}
-			}
-			// M0122-0012: numericAdd's int64 lane, in place. With both
-			// operands outside the big-mantissa lane and at one scale,
-			// numericAdd aligns nothing and returns
-			// Datum{KindNumeric, Int: a+b, Scale} when the add does not
-			// overflow, which is exactly this update (st.numericSum carries
-			// no other field). Anything else takes numericAdd.
-			if st.numericSum.Flags&flagBigNumeric == 0 && arg.Flags&flagBigNumeric == 0 && st.numericSum.Scale == arg.Scale {
-				if r, ok := addInt64Overflow(st.numericSum.Int, arg.Int); ok {
-					st.numericSum.Int = r
-					break
-				}
-			}
-			s, err := numericAdd(st.numericSum, arg)
-			if err != nil {
-				return &ExecError{Code: "22003", Pos: call.Pos(), Message: err.Error()}
-			}
-			if isBigNumeric(s) && call.InputType.Name == "money" { // cash_pl
-				return &ExecError{Code: "22003", Message: "money out of range"}
-			}
-			st.numericSum = s
+		case KindInt, KindNumeric:
+			return st.add(&arg, call)
 		case KindString:
 			// IEEE 754 special values and regular float strings from evalCast.
 			// NaN dominates; +Inf/-Inf obey IEEE addition rules. M0097-0053 / M0097-0020.
@@ -4638,35 +4569,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		st.count++
 		st.hasValue = true
 	case "min":
-		if !st.hasValue {
-			// M0073-0004 retention boundary: arena-backed
-			// Datums must be promoted before storage in
-			// st.value (next input page's Reset would
-			// invalidate the arena bytes otherwise).
-			st.value = o.retain(arg)
-			st.hasValue = true
-			return nil
-		}
-		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
-		if err != nil {
-			return err
-		}
-		if cmp < 0 || cmp == 0 && !identicalDatum(arg, st.value) {
-			st.value = o.retain(arg)
-		}
+		return o.extremum(&st.sumState, &st.value, &arg, call, -1)
 	case "max":
-		if !st.hasValue {
-			st.value = o.retain(arg)
-			st.hasValue = true
-			return nil
-		}
-		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
-		if err != nil {
-			return err
-		}
-		if cmp > 0 || cmp == 0 && !identicalDatum(arg, st.value) {
-			st.value = o.retain(arg)
-		}
+		return o.extremum(&st.sumState, &st.value, &arg, call, 1)
 	case "bool_and", "every":
 		bv, ok := arg.Kind == KindBool && arg.BoolValue(), arg.Kind == KindBool
 		if !ok {
@@ -5005,10 +4910,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 					return false
 				}
 				if arg.Kind == KindInt && arg.Int >= math.MinInt32 && arg.Int <= math.MaxInt32 && inputIsInt32(call.InputType.Name) {
-					st.intExact, st.int128On = true, true
-					st.sx128.addInt64(arg.Int)
-					st.sxx128.addUint64(uint64(arg.Int * arg.Int))
-					st.count++
+					st.addInt32(&st.sumState, arg.Int)
 					break
 				}
 				if arg.Kind == KindInt && inputIsInt() {
@@ -5685,7 +5587,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				deduped = st.distinctUserAggRows
 			}
 			var sortErr error
-			compare := newSortCompare(o.ctx, &sortErr)
+			compare, args := newSortCompare(o.ctx, &sortErr), aggArgs(call)
 			// Sort by ORDER BY sort keys when present. When no ORDER BY is given,
 			// sort by the argument values (PostgreSQL's default for DISTINCT
 			// aggregates — ensures deterministic, reproducible order). M0097-0035.
@@ -5731,7 +5633,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 					if bNull {
 						return true
 					}
-					cmp, err := compareDatum(ai, bj, 0)
+					cmp, err := compareValues(o.ctx, ai, bj, 0, exprAt(args, k))
 					if err != nil || cmp == 0 {
 						continue
 					}
@@ -5798,7 +5700,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 
 // spillIntSum moves the sum of integers to numericSum, as the next one does not fit:
 // sum and avg of int8 are numeric.
-func (st *aggRuntime) spillIntSum(call *optimizer.AggregateCall) error {
+func (st *sumState) spillIntSum(call *optimizer.AggregateCall) error {
 	s := numericFromInt(st.sum)
 	if st.numericSum.Kind == KindNumeric {
 		var err error
@@ -6072,6 +5974,7 @@ func (o *aggregateOp) Next() (TupleSlot, error) {
 func (o *aggregateOp) Close() error {
 	o.rows = nil
 	o.closeHashed()
+	o.closeBatch()
 	o.sorted, o.sCur, o.sCurEnds, o.sEOF = false, nil, nil, false
 	o.ctx = nil
 	o.idx = 0
@@ -6257,12 +6160,18 @@ func identicalDatum(a, b Datum) bool {
 	return true
 }
 
+// aggArgs are the arguments of an aggregate.
+func aggArgs(call *optimizer.AggregateCall) []optimizer.Expr {
+	args := []optimizer.Expr{call.Arg}
+	if call.Arg2 != nil {
+		args = append(args, call.Arg2)
+	}
+	return append(args, call.ExtraArgs...)
+}
+
 // distinctArgsKey is the key of the arguments of an aggregate with DISTINCT.
 func distinctArgsKey(ctx *Context, call *optimizer.AggregateCall, args []Datum) string {
-	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
-	if call.Arg2 == nil {
-		exprs = append(exprs[:1], call.ExtraArgs...)
-	}
+	exprs := aggArgs(call)
 	var b []byte
 	for i, d := range args {
 		if e := exprAt(exprs, i); e != nil {
@@ -6313,6 +6222,9 @@ func datumKey(d Datum) string {
 		var buf [20]byte
 		b := append(buf[:0], 't', ':')
 		b = strconv.AppendInt(b, d.Int, 10)
+		if zone := d.TimeTZOffsetSecs(); zone != 0 { // as timetz_eq: the clock and the zone
+			b = strconv.AppendInt(append(b, ':'), int64(zone), 10)
+		}
 		return string(b)
 	case KindInterval:
 		// interval_cmp_value: a month has 30 days and a day 24 hours.
@@ -6385,9 +6297,20 @@ func appendCanonicalNumericKey(b []byte, mantissa int64, scale int) []byte {
 // The big.Int allocations here are acceptable because this lane is cold:
 // the int64 fast path above handles every normal-magnitude numeric.
 func canonicalBigNumericKey(m *big.Int, scale int) string {
-	if m.Sign() == 0 {
-		return "m:0:0"
+	m, scale = stripBigNumeric(m, scale)
+	if m.IsInt64() {
+		return canonicalNumericKey(m.Int64(), scale)
 	}
+	var b []byte
+	b = append(b, 'm', ':')
+	b = append(b, m.String()...)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, int64(scale), 10)
+	return string(b)
+}
+
+// stripBigNumeric strips the trailing zeros after the decimal point. It can change m.
+func stripBigNumeric(m *big.Int, scale int) (*big.Int, int) {
 	ten := big.NewInt(10)
 	q, r := new(big.Int), new(big.Int)
 	for scale > 0 {
@@ -6398,15 +6321,7 @@ func canonicalBigNumericKey(m *big.Int, scale int) string {
 		m.Set(q)
 		scale--
 	}
-	if m.IsInt64() {
-		return canonicalNumericKey(m.Int64(), scale)
-	}
-	var b []byte
-	b = append(b, 'm', ':')
-	b = append(b, m.String()...)
-	b = append(b, ':')
-	b = strconv.AppendInt(b, int64(scale), 10)
-	return string(b)
+	return m, scale
 }
 
 // userAggInitState is GetAggInitVal: INITCOND read as a value of the state type,

@@ -404,7 +404,7 @@ same plan line carries the planner's *estimated* `rows=` first.
 ## Buffer residency — read before publishing any TPC-DS timing
 
 Measured 2026-09-06. goopg converts `shared_buffers` into pool slots as
-`shared_buffers / 8` (`cmd/goopg/main.go`, `poolSlotsFromGUC`), and both
+`shared_buffers / 8` (`internal/goopgmain/main.go`, `poolSlotsFromGUC`), and both
 TPC-DS `postgresql.conf` files had **left `shared_buffers` commented out**, so
 the clusters ran on the `128MB` GUC BootVal — **16,384 slots** — against
 working sets of **~0.6 GiB (SF0.25, 75 relations — halved from the 2026-09-06 half-scale measurement of 1.113 GiB; re-measure before publishing timings)** and **2.2 GiB (SF1)**.
