@@ -14,7 +14,7 @@ import (
 // column carries (relation OID, attnum) on the plan's output schema, sent as
 // RowDescription's table OID / column number. Each want is PG 18.3's
 // PQftable / PQftablecol, written as table.attnum (- for none).
-// M0149-0001h1a40.
+// M0149-0001h1a40; RETURNING lists M0150-0126.
 func TestTargetListOrigins(t *testing.T) {
 	c := catalog.NewInMemory()
 	t1, err := c.CreateTable(parser.ObjectName{Name: "o1"}, []catalog.Column{
@@ -52,6 +52,22 @@ func TestTargetListOrigins(t *testing.T) {
 		{"select count(*), a from o1 group by a", "- o1.1"},
 		{"select * from (values (1)) v(z)", "-"},
 		{"select (select a from o1 limit 1)", "-"},
+		// A whole-row reference: the relation, attnum 0.
+		{"select o1 from o1", "o1.0"},
+		{"select x from o1 x", "o1.0"},
+		// RETURNING lists (transformReturningList; M0150-0126): the target
+		// under its alias and OLD / NEW, then UPDATE FROM / DELETE USING
+		// items; MERGE's source expands before the target.
+		{"insert into o1 values (1, 'x') returning a, b", "o1.1 o1.2"},
+		{"insert into o1 values (1, 'x') returning b, a+1, o1.a, 5", "o1.2 - o1.1 -"},
+		{"insert into o1 as z values (1, 'x') returning z.a, z", "o1.1 o1.0"},
+		{"insert into o1 values (1, 'x') returning old.a, new.*", "o1.1 o1.1 o1.2"},
+		{"update o1 set b = 'y' returning with (old as p, new as q) p.b, q.b", "o1.2 o1.2"},
+		{"update o1 set b = 'y' from o2 where o1.a = o2.a returning *", "o1.1 o1.2 o2.1 o2.2"},
+		{"delete from o1 using o2 where o1.a = o2.a returning o2.e, b", "o2.2 o1.2"},
+		{"merge into o1 using o2 s on o1.a = s.a when matched then update set b = 'm' returning *", "o2.1 o2.2 o1.1 o1.2"},
+		{"merge into o1 using o2 s on o1.a = s.a when matched then delete returning merge_action(), o1.a, s.e", "- o1.1 o2.2"},
+		{"with w as (insert into o1 values (2, 'w') returning b, a) select * from w", "o1.2 o1.1"},
 	} {
 		stmts, err := parser.Parse(tc.sql)
 		if err != nil {

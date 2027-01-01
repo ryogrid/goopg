@@ -34,6 +34,9 @@ type colOrigin struct {
 	// reference to a FROM-clause relation (`SELECT t FROM t`), which PG
 	// types as that rowtype rather than record. 0 otherwise.
 	rowType uint32
+	// wholeRowOf is the relation a whole-row reference reads: the origin is
+	// (relation, 0). 0 otherwise.
+	wholeRowOf uint32
 }
 
 // fromItemScope is the column list one FROM item exposes under its alias.
@@ -44,6 +47,8 @@ type fromItemScope struct {
 	// (a whole-row reference to it has that type); 0 for a subquery, CTE
 	// or function, whose whole-row reference is record.
 	rowType uint32
+	// relOID is the relation itself when the item is a table or view.
+	relOID uint32
 	// known is false when the item's columns could not be enumerated
 	// (a table function, an unknown relation); a star over it, or a
 	// reference resolving ambiguously into it, gives up.
@@ -79,8 +84,16 @@ func targetOrigins(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string][]
 			joined = append(joined, it)
 		}
 	}
+	return targetListOrigins(s.Targets, items, joined)
+}
+
+// targetListOrigins applies markTargetListOrigins to one target list:
+// items are the single FROM items, for qualified references; joined is each
+// top-level FROM entry's column list after its joins, which `*` and
+// unqualified references read. nil when a star cannot be expanded.
+func targetListOrigins(targets []parser.ResTarget, items, joined []fromItemScope) []colOrigin {
 	var out []colOrigin
-	for _, t := range s.Targets {
+	for _, t := range targets {
 		name := t.Alias
 		switch x := t.Expr.(type) {
 		case *parser.StarExpr:
@@ -113,6 +126,9 @@ func targetOrigins(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string][]
 				if o.tbl == 0 && !columnNameVisible(x.Column, joined) {
 					if sc, ok := scopeByAlias(items, x.Column); ok {
 						o.rowType = sc.rowType
+						// A whole-row Var of a relation: resorigtbl is the
+						// relation, resorigcol InvalidAttrNumber (0).
+						o.wholeRowOf = sc.relOID
 					}
 				}
 			}
@@ -143,8 +159,11 @@ func withCTEOrigins(w *parser.WithClause, cat catalog.Catalog, ctes map[string][
 	}
 	for _, c := range items {
 		var cols []colOrigin
-		if c.Query != nil && !c.Recursive {
+		switch {
+		case c.Query != nil && !c.Recursive:
 			cols = targetOrigins(c.Query, cat, next)
+		case c.DMLBody != nil:
+			cols = returningOrigins(c.DMLBody, cat, next)
 		}
 		cols = renameOrigins(cols, c.Columns)
 		next[c.Name] = cols
@@ -194,7 +213,7 @@ func fromItemOrigins(rv parser.RangeVar, cat catalog.Catalog, ctes map[string][]
 		}
 		cols = append(cols, o)
 	}
-	return fromItemScope{alias: alias, cols: renameOrigins(cols, rv.Columns), known: true, rowType: tbl.RowTypeOID}
+	return fromItemScope{alias: alias, cols: renameOrigins(cols, rv.Columns), known: true, rowType: tbl.RowTypeOID, relOID: tbl.OID}
 }
 
 // columnNameVisible reports whether any visible column of scopes is named
@@ -268,14 +287,80 @@ func columnRefOrigin(x *parser.ColumnRef, scopes []fromItemScope) colOrigin {
 	return *found
 }
 
+// returningOrigins applies markTargetListOrigins to the RETURNING list of
+// an INSERT / UPDATE / DELETE / MERGE (transformReturningList). The target
+// relation is visible under its alias, and under the RETURNING names of its
+// old and new rows (OLD / NEW unless RETURNING WITH renames them) for
+// qualified references; UPDATE's FROM and DELETE's USING items are visible
+// after it, MERGE's source before it (the order RETURNING * expands).
+// nil when the statement has no RETURNING list.
+func returningOrigins(stmt parser.Stmt, cat catalog.Catalog, ctes map[string][]colOrigin) []colOrigin {
+	var (
+		with    *parser.WithClause
+		target  parser.RangeVar
+		extra   []parser.RangeVar
+		before  bool
+		targets []parser.ResTarget
+		opts    []parser.ReturningOption
+	)
+	switch x := stmt.(type) {
+	case *parser.InsertStmt:
+		with, target, targets, opts = x.With, x.Target, x.Returning, x.ReturningOptions
+	case *parser.UpdateStmt:
+		with, target, extra, targets, opts = x.With, x.Target, x.From, x.Returning, x.ReturningOptions
+	case *parser.DeleteStmt:
+		with, target, extra, targets, opts = x.With, x.Target, x.Using, x.Returning, x.ReturningOptions
+	case *parser.MergeStmt:
+		with, target, extra, targets, opts = x.With, x.Target, []parser.RangeVar{x.Source}, x.Returning, x.ReturningOptions
+		before = true
+	default:
+		return nil
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	ctes = withCTEOrigins(with, cat, ctes)
+	// The target is a relation, never a CTE reference.
+	tgt := fromItemOrigins(target, cat, nil)
+	var others []fromItemScope
+	for _, rv := range extra {
+		others = append(others, fromItemOrigins(rv, cat, ctes))
+	}
+	joined := append([]fromItemScope{tgt}, others...)
+	if before {
+		joined = append(others, tgt)
+	}
+	items := append([]fromItemScope(nil), joined...)
+	oldName, newName := "old", "new"
+	for _, o := range opts {
+		if o.New {
+			newName = o.Name
+		} else {
+			oldName = o.Name
+		}
+	}
+	for _, n := range []string{oldName, newName} {
+		alias := tgt
+		alias.alias = n
+		items = append(items, alias)
+	}
+	return targetListOrigins(targets, items, joined)
+}
+
 // stampTargetOrigins records the origins of a top-level SELECT's output
-// columns on the plan root's schema, when they line up one for one with its
-// user-visible columns.
-func stampTargetOrigins(s *parser.SelectStmt, node Node, cat catalog.Catalog) {
+// columns — or of a data-modifying statement's RETURNING list — on the plan
+// root's schema, when they line up one for one with its user-visible
+// columns.
+func stampTargetOrigins(stmt parser.Stmt, node Node, cat catalog.Catalog) {
 	if node == nil {
 		return
 	}
-	origins := targetOrigins(s, cat, nil)
+	var origins []colOrigin
+	if s, ok := stmt.(*parser.SelectStmt); ok {
+		origins = targetOrigins(s, cat, nil)
+	} else {
+		origins = returningOrigins(stmt, cat, nil)
+	}
 	if origins == nil {
 		return
 	}
@@ -295,6 +380,9 @@ func stampTargetOrigins(s *parser.SelectStmt, node Node, cat catalog.Catalog) {
 			continue
 		}
 		schema[i].OrigTable, schema[i].OrigCol = origins[k].tbl, origins[k].col
+		if origins[k].wholeRowOf != 0 {
+			schema[i].OrigTable, schema[i].OrigCol = origins[k].wholeRowOf, 0
+		}
 		// The output keeps the base array type for the executor; the wire
 		// reports the domain's array type only while the column is still
 		// that array (a USING-merged column may have been coerced).

@@ -589,8 +589,11 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	}
 	// markTargetListOrigins: resorigtbl / resorigcol of a SELECT's output,
 	// for RowDescription (M0149-0001h1a40).
-	if sel, ok := stmt.(*parser.SelectStmt); ok {
-		stampTargetOrigins(sel, node, cat)
+	// Likewise the RETURNING list of INSERT / UPDATE / DELETE / MERGE
+	// (transformReturningList; M0150-0126).
+	switch stmt.(type) {
+	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
+		stampTargetOrigins(stmt, node, cat)
 	}
 	return node, int(scope.next-1) - st.prune.dropped + st.prune.excluded, nil
 }

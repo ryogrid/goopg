@@ -52,10 +52,20 @@ tables. goopg sent 0 / 0 for every field.
   left input's column for an inner or LEFT join, the right input's for RIGHT,
   and none for FULL (a COALESCE); TestTargetListOrigins pins the NATURAL cases.
 
+- RETURNING lists (M0150-0126): returningOrigins applies the same rule to
+  the RETURNING list of INSERT / UPDATE / DELETE / MERGE, as
+  transformReturningList calls markTargetListOrigins. The target relation is
+  visible under its alias and under the names of its old and new rows (OLD /
+  NEW, or the RETURNING WITH names) for qualified references; UPDATE's FROM
+  and DELETE's USING items come after it and MERGE's source before it, the
+  order in which RETURNING * expands. A data-modifying CTE's columns take
+  the origins of its RETURNING list. A whole-row reference (`SELECT t FROM
+  t`, `RETURNING t`) has the relation and column 0 as its origin, as
+  markTargetListOrigin gives for a Var with varattno 0. A libpq probe of 20
+  statements matches PG 18.3 on the simple and extended paths.
+
 ## Not done
 
 - A column after a dropped one reports goopg's renumbered attnum: goopg
   rewrites the table on DROP COLUMN and keeps no `attisdropped` row (ledger,
   M0149-0105). The origin agrees with goopg's own `pg_attribute`.
-- RETURNING lists: PG also marks their origins (transformReturningList); a
-  DML statement's RowDescription still sends 0.
