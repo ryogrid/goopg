@@ -85,3 +85,30 @@ func TestInitdbPersonalityGetopt(t *testing.T) {
 		}
 	}
 }
+
+// TestInitdbPersonalityErrorLabel: run as initdb, goopg init's error lines
+// carry pg_fatal's "initdb: error: " label, as a PG build without ICU prints
+// them for an ICU locale provider. M0150-0105.
+func TestInitdbPersonalityErrorLabel(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--locale-provider", "icu", "--icu-locale", "en"}, "initdb: error: ICU is not supported in this build\n"},
+		{[]string{"--icu-locale", "en"}, "initdb: error: --icu-locale cannot be specified unless locale provider \"icu\" is chosen\n"},
+	} {
+		var out, errb bytes.Buffer
+		args := append(append([]string{}, c.args...), "-D", t.TempDir()+"/d")
+		if code := runAsInitdb("initdb", args, &out, &errb); code != 1 || errb.String() != c.want {
+			t.Errorf("%v: exit %d, stderr %q; want %q", c.args, code, errb.String(), c.want)
+		}
+	}
+	var buf bytes.Buffer
+	w := &initdbErrorWriter{w: &buf}
+	_, _ = w.Write([]byte("goopg init: a"))
+	_, _ = w.Write([]byte("b\nnot ours\ngoopg init: c"))
+	w.flush()
+	if got := buf.String(); got != "initdb: error: ab\nnot ours\ninitdb: error: c" {
+		t.Errorf("relabel: %q", got)
+	}
+}

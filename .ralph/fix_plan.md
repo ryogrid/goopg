@@ -21767,12 +21767,15 @@ completion path.
   - 2027\-01\-02 \(done\): internal/goopgmain/initdb\_personality\.go checkInitdbOptions walks the command line as glibc getopt\_long walks initdb's table \(getopt string A:c:dD:E:gkL:nNsST:U:WX: and the 40 long\_options in table order\) before setup\_pgdata: unrecognized / invalid option, ambiguous abbreviation \(candidates in table order\), missing or forbidden argument, each with argv\[0\] as prefix and initdb's "Try \\"initdb \-\-help\\"" hint, exit 1; a unique abbreviation is expanded\. Messages checked against PG 18\.3's initdb\.
     - Test TestInitdbPersonalityGetopt; TestPort\_Initdb001 and the pg\_ctl TAP ports PASS\.
   - Movement: none — client\-tool conformance\.
-- [ ] **M0150-0105 — ICU locale provider \(goopg behaves as a \-\-without\-icu build\)** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
+- [x] **M0150-0105 — ICU locale provider \(goopg behaves as a \-\-without\-icu build\)** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004k
   - Proof: prove of initdb/t/001\_initdb\.pl with with\_icu=yes \(the PG 18\.3 oracle is built with ICU\): 48/57\. goopg answers `ICU is not supported in this build` for `--locale-provider icu --icu-locale en`, and its ICU validation messages say `goopg init:` where PG says `initdb: error:` \(tests 26–38\)\.
   - Scope: decide whether goopg provides ICU collations \(pg\_locale\_icu\.c, initdb's ICU checks, CREATE COLLATION \.\.\. provider icu\); until then goopg is a no\-ICU build and the TAP ports run with with\_icu=no\.
+  - 2027\-01\-02 \(done, the no\-ICU half\): run as initdb, goopg's error lines now carry pg\_fatal's label \(initdbErrorWriter in internal/goopgmain/initdb\_personality\.go: "goopg init: " → "initdb: error: "\), so `--locale-provider icu` gives `initdb: error: ICU is not supported in this build` exactly as a PG 18\.3 \-\-without\-icu initdb does, and the ICU validation messages \(`--icu-locale cannot be specified unless locale provider "icu" is chosen`\) match too\. Test TestInitdbPersonalityErrorLabel; TestPort\_Initdb001 PASS\.
+    - The decision whether goopg provides ICU collations at all is the owner's — filed M0150\-0157 \(not selectable until decided\)\.
+  - Movement: none — client\-tool conformance\.
 - [ ] **M0150-0106 — regrole\[\] \(and other reg\* arrays\) print OIDs instead of names** \(filed 2026\-12\-20 by M0095\-0004m1; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22104,6 +22107,13 @@ completion path.
   Origin: M0150\-0101
   - `CREATE INDEX i ON t \(a\) TABLESPACE ts` \(and a constraint index with USING INDEX TABLESPACE\): pg\_class\.reltablespace names ts, but `SELECT tablespace FROM pg\_indexes` is empty; PG's view \(system\_views\.sql\) joins pg\_tablespace on i\.reltablespace and shows ts\.
   - Resume: the pg\_indexes view builder's tablespace column — read the index's Tablespace \(reltablespace\) and name it through pg\_tablespace\.
+
+- [ ] **M0150-0157 — OWNER DECISION: provide ICU collations, or stay a \-\-without\-icu build** \(filed 2027\-01\-02 by M0150\-0105; awaits owner, not selectable\)
+  Kind: decision
+  Parent: none
+  Origin: M0150\-0105
+  - goopg behaves as a PG build configured \-\-without\-icu \(initdb: error: ICU is not supported in this build; CREATE COLLATION … provider icu refused\)\. The PG 18\.3 oracle is built with ICU, so initdb/t/001 under prove with with\_icu=yes gives 48/57 and regress collate\.icu\.utf8 cannot pass\.
+  - Options: \(a\) stay no\-ICU and run the TAP / regress ports with with\_icu=no \(the current state\); \(b\) implement the ICU provider \(pg\_locale\_icu\.c: collation, ctype, icu\_validation\_level, ICU rules\) — a Go ICU binding or a pure\-Go collator, a large dependency decision\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

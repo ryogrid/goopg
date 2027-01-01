@@ -11,6 +11,7 @@ package goopgmain
 // handing over to `goopg init`.
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -208,5 +209,44 @@ func runAsInitdb(argv0 string, args []string, stdout, stderr io.Writer) int {
 			"Do this with either the invocation option -D or the environment variable PGDATA.\n")
 		return 1
 	}
-	return runInit(translated, stdout, stderr)
+	pe := &initdbErrorWriter{w: stderr}
+	code := runInit(translated, stdout, pe)
+	pe.flush()
+	return code
+}
+
+// initdbErrorWriter relabels goopg init's error lines as initdb's pg_fatal
+// prints them: "goopg init: msg" becomes "initdb: error: msg". Every line
+// runInit writes to stderr is an error. M0150-0105.
+type initdbErrorWriter struct {
+	w       io.Writer
+	partial []byte
+}
+
+func (e *initdbErrorWriter) Write(p []byte) (int, error) {
+	e.partial = append(e.partial, p...)
+	for {
+		i := bytes.IndexByte(e.partial, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		if _, err := io.WriteString(e.w, relabelInitdbError(string(e.partial[:i+1]))); err != nil {
+			return len(p), err
+		}
+		e.partial = e.partial[i+1:]
+	}
+}
+
+func (e *initdbErrorWriter) flush() {
+	if len(e.partial) > 0 {
+		_, _ = io.WriteString(e.w, relabelInitdbError(string(e.partial)))
+		e.partial = nil
+	}
+}
+
+func relabelInitdbError(line string) string {
+	if rest, ok := strings.CutPrefix(line, "goopg init: "); ok {
+		return "initdb: error: " + rest
+	}
+	return line
 }
