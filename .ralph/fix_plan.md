@@ -21704,12 +21704,16 @@ filed and implemented as that suite task's child. Ledger-only parking is not a
 completion path.
 
   - 2026\-11\-25 \(blocked\): 027's "regression tests pass" assertion runs pg\_regress parallel\_schedule against the primary, so it needs M0148 regress parity, per this entry. It also loads pg\_stat\_statements through shared\_preload\_libraries \(compute\_query\_id = regress, pg\_stat\_statements.max\) and checks its contents. The replication part — the standby replays everything the regress workload writes, and pg\_dumpall / pg\_dump \-\-schema pg\_catalog of primary and standby are identical — is filed as M0149\-0074a.
-- [ ] **M0150-0098 — restart\_after\_crash and log\_replication\_commands are unknown parameters** \(filed 2026\-12\-19 by M0095\-0004i; nearby, not worked\)
+- [x] **M0150-0098 — restart\_after\_crash and log\_replication\_commands are unknown parameters** \(filed 2026\-12\-19 by M0095\-0004i; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004i
   - PostgreSQL::Test::Cluster's init writes `restart_after_crash = off` and `log_replication_commands = on` into every node's postgresql\.conf, and goopg refuses to start \("unknown parameter"\)\. No upstream TAP \.pl can therefore run against goopg as\-is \(found while running 001\_pgbench\_with\_server\.pl through prove\)\.
   - Resume: register both with guc\_tables\.c contexts and defaults \(restart\_after\_crash bool on, SIGHUP; log\_replication\_commands bool off, SUSET\), plus sample\-file entries; log\_replication\_commands then logs walsender commands \("received replication command: …"\)\.
+  - 2027\-01\-01 \(done\): both registered in internal/utils/misc/defaults\.go with guc\_tables\.c's contexts and defaults, and in postgresql\.conf\.sample \(log\_replication\_commands after log\_statement; a new ERROR HANDLING section for restart\_after\_crash\)\. A server with both lines in postgresql\.conf starts; pg\_settings shows superuser/off and sighup/on\.
+    - log\_replication\_commands on: the walsender logs "received replication command: %s" for repl\_scanner\.l's command keywords \(SHOW included\), not for SQL \(probe: IDENTIFY\_SYSTEM and SHOW logged, SELECT not\); test TestLogReplicationCommands\.
+    - restart\_after\_crash is accepted but has no effect \(no backend processes to restart\), and log\_replication\_commands is read at server level — ledger\.
+  - Movement: none — GUC registration\.
 - [ ] **M0150-0099 — pass\-required regress enum fails: extra LINE/cursor lines on two errors** \(filed 2026\-12\-19 by M0095\-0004i1; nearby, not worked\)
   Kind: impl
   Parent: none

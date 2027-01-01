@@ -254,6 +254,7 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	}
 	trimmed := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(q), ";"))
 	upper := strings.ToUpper(trimmed)
+	s.logReplicationCommand(q, upper)
 	switch {
 	case upper == "IDENTIFY_SYSTEM":
 		return true, s.replyIdentifySystem(w, dbName, dbBound)
@@ -1826,4 +1827,35 @@ func (s *Handler) walLevelInsufficient() string {
 		return standbyWalLevelMsg
 	}
 	return ""
+}
+
+// replicationCommandWords are the first keywords replication_scanner_is_
+// replication_command (repl_scanner.l) takes for a replication command; any
+// other statement on a walsender connection is SQL.
+var replicationCommandWords = []string{"IDENTIFY_SYSTEM", "BASE_BACKUP", "START_REPLICATION",
+	"CREATE_REPLICATION_SLOT", "DROP_REPLICATION_SLOT", "ALTER_REPLICATION_SLOT",
+	"READ_REPLICATION_SLOT", "TIMELINE_HISTORY", "UPLOAD_MANIFEST", "SHOW"}
+
+// logReplicationCommand is exec_replication_command's "received replication
+// command: %s" (walsender.c), at LOG when log_replication_commands is on; PG
+// logs it at DEBUG1 otherwise, which goopg does not print. SQL sent over a
+// database walsender is not a replication command and is not logged.
+// M0150-0098.
+func (s *Handler) logReplicationCommand(cmd, upper string) {
+	if s.cfg.Setting == nil {
+		return
+	}
+	if v, ok := s.cfg.Setting("log_replication_commands"); !ok || v != "on" {
+		return
+	}
+	word := upper
+	if i := strings.IndexAny(word, " \t\r\n("); i >= 0 {
+		word = word[:i]
+	}
+	for _, w := range replicationCommandWords {
+		if word == w {
+			s.logger().Info("received replication command: " + cmd)
+			return
+		}
+	}
 }

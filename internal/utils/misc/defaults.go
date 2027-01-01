@@ -1860,6 +1860,24 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSigHup,
 		Scope:   ScopeServer,
 	}))
+	// log_replication_commands (guc_tables.c, PGC_SUSET, off): a walsender
+	// logs each replication command it receives. PostgreSQL::Test::Cluster
+	// writes it on, and a postgresql.conf naming an unknown parameter does
+	// not start. M0150-0098.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_replication_commands", Type: TypeBool, BootVal: "off",
+		Context: ContextSuset,
+		Scope:   ScopeServer | ScopeSession | ScopeTransaction,
+	}))
+	// restart_after_crash (guc_tables.c, PGC_SIGHUP, on): whether the
+	// postmaster reinitializes after a backend crash. goopg has no separate
+	// backend processes to lose, so it is accepted and shown but changes
+	// nothing (ledger M0150-0098). M0150-0098.
+	r.MustRegister(NewVariable(Variable{
+		Name: "restart_after_crash", Type: TypeBool, BootVal: "on",
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "log_disconnections", Type: TypeBool, BootVal: "off",
 		Context: ContextSuBackend,
