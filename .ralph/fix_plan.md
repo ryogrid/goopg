@@ -21714,12 +21714,14 @@ completion path.
     - log\_replication\_commands on: the walsender logs "received replication command: %s" for repl\_scanner\.l's command keywords \(SHOW included\), not for SQL \(probe: IDENTIFY\_SYSTEM and SHOW logged, SELECT not\); test TestLogReplicationCommands\.
     - restart\_after\_crash is accepted but has no effect \(no backend processes to restart\), and log\_replication\_commands is read at server level — ledger\.
   - Movement: none — GUC registration\.
-- [ ] **M0150-0099 — pass\-required regress enum fails: extra LINE/cursor lines on two errors** \(filed 2026\-12\-19 by M0095\-0004i1; nearby, not worked\)
+- [x] **M0150-0099 — pass\-required regress enum fails: extra LINE/cursor lines on two errors** \(filed 2026\-12\-19 by M0095\-0004i1; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004i1
   - enum\.sql \(inventory: pass, pass\_required\) now diffs with 0 expected\-side mismatches but 4 extra "LINE 1: … ^" cursor blocks: on "value for domain rgb violates check constraint" \(`SELECT 'purple'::rgb`, `'purple'::rainbow::rgb`\) and on "unsafe use of new value" \(`enum_last(null::bogus)`, `enum_range(null::bogus)`\)\. PG reports these errors without a position\. It already failed at 32fbf5e05, before this session's work, and at HEAD; it is not from M0095\-0004i1\.
   - Resume: find where those two errors get a Position \(the domain check in the cast path, enum\_last/enum\_range's unsafe\-value check\) and drop it, as PG's errors carry no errposition there\.
+  - 2027\-01\-01 \(done, stale\): at 29448a6e5 pg\-regress\-runner enum is a clean PASS \(0/660, no extra cursor lines\) and TestPort\_RegressSuite/enum passes; the must\-pass suite is the pin\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0100 — extended\-protocol pipelining: one transaction from the first Execute to Sync** \(filed 2026\-12\-19 by M0095\-0004i5a; nearby, not worked\)
   Kind: impl
   Parent: none
