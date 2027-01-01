@@ -45,12 +45,17 @@ tables. goopg sent 0 / 0 for every field.
   a cursor FETCH, except for two goopg defects recorded below.
 - Test: `TestTargetListOrigins`.
 
+## Resolved since
+
+- `select a from t1 natural join t2` resolves `a` to the merged column, as in
+  PG (M0150-0125, fixed by P16-7's analyzer.JoinColumns). Its origin is the
+  left input's column for an inner or LEFT join, the right input's for RIGHT,
+  and none for FULL (a COALESCE); TestTargetListOrigins pins the NATURAL cases.
+
 ## Not done
 
 - A column after a dropped one reports goopg's renumbered attnum: goopg
   rewrites the table on DROP COLUMN and keeps no `attisdropped` row (ledger,
   M0149-0105). The origin agrees with goopg's own `pg_attribute`.
-- `select a from t1 natural join t2` is "column reference a is ambiguous" in
-  goopg (M0150-0125). PG resolves `a` to the merged column.
 - RETURNING lists: PG also marks their origins (transformReturningList); a
   DML statement's RowDescription still sends 0.

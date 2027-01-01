@@ -41,6 +41,12 @@ func TestTargetListOrigins(t *testing.T) {
 		{"select * from o1 right join o2 using (a)", "o2.1 o1.2 o2.2"},
 		{"select * from o1 full join o2 using (a)", "- o1.2 o2.2"},
 		{"select q.a, q.z from (select a, b as z from o1) q", "o1.1 o1.2"},
+		// NATURAL merges the common columns as USING does: the bare a is the
+		// merged column, not ambiguous (M0150-0125).
+		{"select a, o2.a from o1 natural join o2", "o1.1 o2.1"},
+		{"select * from o1 natural join o2", "o1.1 o1.2 o2.2"},
+		{"select a from o1 natural right join o2", "o2.1"},
+		{"select a from o1 natural full join o2", "-"},
 		{"with c as (select b from o1) select b from c", "o1.2"},
 		{"select a from o1 union select a from o2", "-"},
 		{"select count(*), a from o1 group by a", "- o1.1"},
