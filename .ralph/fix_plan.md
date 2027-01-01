@@ -21973,12 +21973,16 @@ completion path.
     - Probe identical to PG 18\.3 \(rule = view OID \+ 3, rename keeps it, DROP removes it, matview, restart\); TestPort\_ViewReturnRule; pg\_dump ports and view ports pass\.
     - Found on the way: M0150\-0163 \(views have no pg\_depend rows: a dump orders a matview before the views it reads — also at HEAD\)\.
   - Movement: regress create\_view 346→345 \(this change\); matview 79→31 is inventory catch\-up \(31 on a HEAD build\)\.
-- [ ] **M0150-0124 — temp relations' pg\_class heap rows name public; the rowtype names hand\-off map keeps an entry per dropped relation** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+- [x] **M0150-0124 — temp relations' pg\_class heap rows name public; the rowtype names hand\-off map keeps an entry per dropped relation** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a36
   - Proof: a temp table's pg\_class heap row carries relnamespace = public \(buildUserPGClassRow → namespaceOIDForSchema\); the virtual pg\_class shows pg\_temp\_N, but a PG reader of the heap \(standby, pg\_upgrade\-style tools\) sees public\. Separately, deleteRelationRowtypeFromCatalogHeap stores the stamped names in deletedRowtypes \(pg\_type\_array\_name\.go\) and a DROP never consumes them, so the map grows by one entry per dropped relation until restart\.
   - Scope: buildUserPGClassRow relnamespace via relationTypeNamespaceOID; drop the deletedRowtypes entry in the DROP paths \(or key it to the statement\)\.
+  - 2027\-01\-02 \(done\): buildUserPGClassRow writes relnamespace through relationTypeNamespaceOID \(pg\_temp\_N for a temporary table\), and buildUserPGClassRowForIndex through indexNamespaceOID \(the temp table's namespace for its indexes\), as heap\_create\_with\_catalog / index\_create do\. The rowtype names hand\-off moved from a process\-wide sync\.Map to Context\.deletedRowtypes, so a DROP's entry goes with its statement\.
+    - A committed, checkpointed temp table with an index survives an immediate crash as nothing: after restart no tt / tt\_pkey rows, the regular table intact, a new temp table fine\.
+    - TestTempRelationPgClassNamespace; TestPort\_Temp\* pass\.
+  - Movement: regress temp 51→32 is inventory catch\-up \(32 on a HEAD build\)\.
 - [ ] **M0150-0125 — an unqualified reference to a NATURAL JOIN's merged column is "ambiguous"** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
   Kind: impl
   Parent: none

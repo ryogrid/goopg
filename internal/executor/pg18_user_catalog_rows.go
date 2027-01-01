@@ -614,7 +614,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	return Row{
 		NewIntDatum(int64(tbl.OID)), // oid
 		NewStringDatum(tbl.Name),    // relname (name)
-		NewIntDatum(int64(namespaceOIDForSchema(cat, tbl.Schema, dbOid...))), // relnamespace
+		NewIntDatum(int64(relationTypeNamespaceOID(cat, tbl, dbOid...))), // relnamespace (pg_temp_N for a temp table, M0150-0124)
 		NewIntDatum(int64(tbl.RowTypeOID)),              // reltype (the relation's rowtype; 0 for a sequence, M0149-0001h1a34)
 		NewIntDatum(int64(tbl.OfTypeOID)),               // reloftype (typed table `OF type`; 0 otherwise, DU-002 slice 374)
 		NewIntDatum(int64(tbl.OwnerOID())),              // relowner (M0149-0001h1a26)
@@ -763,7 +763,7 @@ func buildUserPGClassRowForIndex(cat catalog.Catalog, idx *catalog.Index, dbOid 
 	return Row{
 		NewIntDatum(int64(idx.OID)),
 		NewStringDatum(idx.Name),
-		NewIntDatum(int64(namespaceOIDForSchema(cat, idx.Schema, dbOid...))),
+		NewIntDatum(int64(indexNamespaceOID(cat, idx, dbOid...))),
 		NewIntDatum(0),                        // reltype
 		NewIntDatum(0),                        // reloftype
 		NewIntDatum(indexOwnerOID(cat, idx)),  // relowner (the table owner's, M0149-0001h1a28)
@@ -3126,4 +3126,14 @@ func fieldComposite(cat catalog.Catalog, spelled, base string, dbOid ...uint32) 
 		return &catalog.CompositeType{Name: tbl.Name, OID: tbl.RowTypeOID, ArrayOID: tbl.RowTypeOID - 1}
 	}
 	return nil
+}
+
+// indexNamespaceOID is an index's relnamespace: its table's, which for a
+// temporary table is the session's pg_temp_N (index_create takes the heap's
+// namespace). M0150-0124.
+func indexNamespaceOID(cat catalog.Catalog, idx *catalog.Index, dbOid ...uint32) uint32 {
+	if idx.Table != nil && idx.Table.Temp {
+		return relationTypeNamespaceOID(cat, idx.Table, dbOid...)
+	}
+	return namespaceOIDForSchema(cat, idx.Schema, dbOid...)
 }

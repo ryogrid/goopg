@@ -494,6 +494,10 @@ type Context struct {
 	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
 	// not keep in memory.
 	replacedClassFlags map[uint32]*pgClassFlags
+	// deletedRowtypes has, over the same time, the rowtype and array names
+	// of the relations whose pg_type rows a rewrite ended; a DROP leaves its
+	// entry to go with the statement (M0150-0124).
+	deletedRowtypes map[rowtypeNamesKey]deletedRowtypeNames
 	// replacedPrimaryKeys has, over the same time, the pg_constraint row of the
 	// table's primary key, if PostgreSQL wrote one: goopg itself writes none.
 	replacedPrimaryKeys map[uint32]Row

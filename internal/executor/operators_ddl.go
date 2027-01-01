@@ -18247,7 +18247,7 @@ func deleteRelationRowtypeFromCatalogHeap(ctx *Context, dbOid, relOID uint32, xm
 		}
 		return false
 	})
-	rememberDeletedRowtypeNames(dbOid, relOID, names)
+	rememberDeletedRowtypeNames(ctx, dbOid, relOID, names)
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 		for _, rt := range rowtypes {
 			im.DeleteTypeHeapTID(rt)

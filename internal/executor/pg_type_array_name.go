@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -245,15 +244,19 @@ type deletedRowtypeNames struct{ rowName, arrayName string }
 
 type rowtypeNamesKey struct{ db, rel uint32 }
 
-// deletedRowtypes carries the names from deleteRelationRowtypeFromCatalogHeap
-// to the syncTableToCatalogHeap that re-writes the rows in the same command.
-var deletedRowtypes sync.Map // rowtypeNamesKey → deletedRowtypeNames
-
-func rememberDeletedRowtypeNames(db, rel uint32, n deletedRowtypeNames) {
+// rememberDeletedRowtypeNames carries the names from
+// deleteRelationRowtypeFromCatalogHeap to the syncTableToCatalogHeap that
+// re-writes the rows in the same command (ctx.deletedRowtypes). It used to be
+// a process-wide map that a DROP, which writes nothing back, left one entry
+// in per dropped relation until restart (M0150-0124).
+func rememberDeletedRowtypeNames(ctx *Context, db, rel uint32, n deletedRowtypeNames) {
 	if n.arrayName == "" {
 		return
 	}
-	deletedRowtypes.Store(rowtypeNamesKey{db, rel}, n)
+	if ctx.deletedRowtypes == nil {
+		ctx.deletedRowtypes = map[rowtypeNamesKey]deletedRowtypeNames{}
+	}
+	ctx.deletedRowtypes[rowtypeNamesKey{db, rel}] = n
 }
 
 // relationArrayTypeName is the name the relation's rowtype array is written
@@ -264,8 +267,9 @@ func rememberDeletedRowtypeNames(db, rel uint32, n deletedRowtypeNames) {
 // renamed, takes makeArrayTypeName's first free name.
 func relationArrayTypeName(ctx *Context, tbl *catalog.Table, ns uint32) string {
 	key := rowtypeNamesKey{tableCatalogHeapDBOid(ctx), tbl.OID}
-	if v, ok := deletedRowtypes.LoadAndDelete(key); ok {
-		if n := v.(deletedRowtypeNames); n.rowName == tbl.Name {
+	if n, ok := ctx.deletedRowtypes[key]; ok {
+		delete(ctx.deletedRowtypes, key)
+		if n.rowName == tbl.Name {
 			if r, taken := pgTypeByName(ctx, n.arrayName, ns); !taken || r.oid == tbl.RowTypeOID-1 {
 				return n.arrayName
 			}
