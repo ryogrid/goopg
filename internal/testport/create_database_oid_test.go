@@ -84,3 +84,34 @@ func TestPort_CreateDatabaseFoldsUnquotedName(t *testing.T) {
 		t.Errorf("after DROP: %q, want none", got)
 	}
 }
+
+// TestPort_CreateDatabaseOIDAfterDrop: a database dropped and made again with
+// the same OID from a template with an index, a view and data starts from the
+// template, as createdb does after dropdb. AI-20270102-000001-004 found the
+// second CREATE failing `cloning index "t_pkey": relation "t_pkey" already
+// exists` (DROP DATABASE left its relations registered), and after that the
+// new database's catalog rows written on pages of the dropped one that were
+// still in the buffer pool (dropdb's DropDatabaseBuffers was missing).
+func TestPort_CreateDatabaseOIDAfterDrop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	n := tapnode.NewGoopg(t, repo, "createdboiddrop")
+	n.Start()
+
+	n.SafePSQL("postgres", "CREATE DATABASE tmpl")
+	n.SafePSQL("tmpl", "CREATE TABLE t (id int PRIMARY KEY, v int); CREATE INDEX ON t (v); CREATE VIEW w AS SELECT count(*) AS n FROM t; INSERT INTO t SELECT g, 0 FROM generate_series(1, 100) g")
+	for i := 1; i <= 3; i++ {
+		n.SafePSQL("postgres", "CREATE DATABASE c TEMPLATE tmpl OID = 50001")
+		if got := n.SafePSQL("c", "SELECT v, count(*) FROM t GROUP BY v"); got != "0|100" {
+			t.Errorf("round %d: t = %q, want the template's 0|100", i, got)
+		}
+		n.SafePSQL("c", "UPDATE t SET v = 1; CREATE TABLE extra (a int)")
+		if got := n.SafePSQL("c", "SELECT n FROM w"); got != "100" {
+			t.Errorf("round %d: w = %q", i, got)
+		}
+		n.SafePSQL("postgres", "DROP DATABASE c")
+	}
+}

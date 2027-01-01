@@ -1254,6 +1254,13 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 	if dataDir == "" {
 		return
 	}
+	// dropdb: DropDatabaseBuffers before the files go, dirty pages
+	// discarded unwritten. Left in the pool, a page of the dropped database
+	// was read back by a later CREATE DATABASE ... OID with that oid: its
+	// catalog inserts then landed on the old page, not on the copied one a
+	// standby had (AI-20270102-000001-004).
+	s.cfg.Pool.DropDatabaseBuffers(oid)
+	_ = s.cfg.Pool.Manager().CloseDatabaseRelations(oid)
 	s.cfg.VM.DropDatabase(oid) // the next checkpoint must not write forks there
 	s.cfg.FSM.DropDatabase(oid)
 	_ = initdb.RemovePerDatabaseScaffolding(dataDir, oid)
@@ -2479,6 +2486,13 @@ func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, ac
 		defer releaseTblspc()
 		// Its pg_db_role_setting rows go with it (dropdb's DropSetting).
 		settingOid, hasSettingOid := s.settingDatabaseOid(name)
+		// Its relations go with it too: with CREATE DATABASE ... OID the
+		// same oid can come back, and a relation left registered under it
+		// made the next copy of the template fail "relation already
+		// exists" (AI-20270102-000001-004, 032_relfilenode_reuse).
+		if cat.HasDatabase(name) && droppedOid != 0 {
+			s.rollbackTemplateCopy(droppedOid)
+		}
 		if err := cat.DropDatabase(name); err != nil {
 			if errors.Is(err, catalog.ErrDatabaseNotFound) {
 				// Unreachable in practice (HasDatabase above already
