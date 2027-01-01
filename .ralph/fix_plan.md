@@ -21679,12 +21679,17 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2027\-01\-01 \(done, stale\): at e9298b5f0 pg\_stat\_replication\.backend\_start / reply\_time, pg\_stat\_wal\_receiver and pg\_stat\_subscription time columns are timestamptz both in pg\_attribute and in the result \(\\gdesc\); pg\_stat\_activity\.xact\_start is set for an implicit transaction \(≤ query\_start\) and equals now\(\) in an explicit one\. Fixed by later work \(commit not pinned down\)\.
     - Pin added: TestPort\_StatViewTimestamps\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0097 — a statement goopg cannot parse reports goopg's own text, not PG's syntax error** \(filed 2026\-12\-19 by M0095\-0004h2; nearby, not worked\)
+- [x] **M0150-0097 — a statement goopg cannot parse reports goopg's own text, not PG's syntax error** \(filed 2026\-12\-19 by M0095\-0004h2; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004h2
   - `fee fi fo fum` returns `syntax error at or near "unsupported statement (got fee)"`, where PG says `syntax error at or near "fee"` with the token's position\. The goopg text reaches clients and, since h2, the server log\.
   - Resume: find where internal/postmaster or the parser builds "unsupported statement \(got …\)" and report gram\.y's error with the offending token and its cursor position, as scanner\_yyerror does\.
+  - 2027\-01\-01 \(done\): `fee fi fo fum` already gave PG's error; the class remained in the hand\-written parser's errAtCur \(409 call sites\), e\.g\. `CREATE FOO bar` → `syntax error at or near "expected TABLE, INDEX, … after CREATE \(got foo\)"`\. errAtCur now builds what scanner\_yyerror does: Message = the token's raw spelling \(nearTextOf\), or Raw "syntax error at end of input"; the explanation only documents the call site \(playbook §12\.7\)\.
+    - Test TestSyntaxErrorNamesTheToken; parser package and goldens unchanged\.
+    - The regress framework had been DROPPING goopg's "expected X \(got Y\)" lines from the actual output; in PG form they stay, so the ratchet for with went 445 → 465 \(expected\-side 570 on this build and on a HEAD build — only the goopg side grew\)\. Re\-pinned\.
+    - Found: a statement with leading blanks \(`  blah;`\) puts the caret at column 1, PG at the token — filed M0150\-0155\.
+  - Movement: none on the expected side; ratchet with 445→465 \(unmasked goopg lines\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
@@ -22064,6 +22069,13 @@ completion path.
   Origin: M0150\-0091
   - `CREATE TABLE <70 b's> \(a int\)` stores a 70\-byte relname; `CREATE DATABASE <64 A's>` a 64\-byte datname\. PG's scanner calls truncate\_identifier \(scansup\.c\) on every identifier: clipped to 63 bytes at a character boundary \(pg\_mbcliplen\) with `NOTICE:  identifier "…" will be truncated to "…"` \(42622\)\. Only the ::name cast truncates in goopg\.
   - Resume: internal/parser/lexer\.go identifier and quoted\-identifier tokens \(downcaseIdentifier callers\) plus the postmaster's string\-parsed database names \(extractFirstIdentifierSpan\); the NOTICE needs the lexer to carry warnings to the session\.
+
+- [ ] **M0150-0155 — the syntax error caret of a statement with leading blanks points at column 1, not at the token** \(filed 2027\-01\-01 by M0150\-0097; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0097
+  - `psql -c '  blah;'` prints `LINE 1:   blah;` with the caret under column 1; PG's cursor position is the token's offset in the query string \(scanner\_errposition\), so the caret sits under `b`\. `fee fi fo fum` \(no leading blanks\) is right\.
+  - Resume: internal/parser/dispatch\.go / adapter\.go — the fragment offset of a trimmed statement is probably dropped from SyntaxError\.Pos; check the ErrorResponse Position for a leading\-blank statement against PG\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

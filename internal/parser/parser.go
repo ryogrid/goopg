@@ -1201,13 +1201,19 @@ func splitTokRoles(toks []Token) []string {
 
 // errAtCur builds a SyntaxError pinned at the current token. The
 // message echoes the token text, matching upstream's "at or near".
+//
+// It reports what gram.y's scanner_yyerror does, whatever msg says: "syntax
+// error at or near" the current token's raw spelling (nearTextOf), or "syntax
+// error at end of input". msg is goopg's own explanation of what was expected
+// and only documents the call site; sending it to the client put goopg's text
+// where PG prints the token (M0150-0097).
 func (p *parser) errAtCur(msg string) error {
+	_ = msg
 	t := p.cur()
-	near := t.Value
 	if t.Kind == TokenEOF {
-		near = "end of input"
+		return &SyntaxError{Pos: t.Pos, Message: "syntax error at end of input", Raw: true}
 	}
-	return &SyntaxError{Pos: t.Pos, Message: msg + " (got " + near + ")"}
+	return &SyntaxError{Pos: t.Pos, Message: nearTextOf(p.src, t)}
 }
 
 // errSyntaxAtCur returns a bare PostgreSQL-style "syntax error at or
