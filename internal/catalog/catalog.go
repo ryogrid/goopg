@@ -6518,13 +6518,62 @@ func (c *InMemory) HasDatabase(name string) bool {
 // recovery paths use `RegisterDatabaseDuringRecovery` instead, which
 // is idempotent.
 func (c *InMemory) CreateDatabase(name string, owner uint32) (uint32, error) {
+	return c.CreateDatabaseWithOID(name, owner, 0)
+}
+
+// DatabaseOIDInUseError is createdb's refusal of an OID option that another
+// database has (dbcommands.c: "database OID %u is already in use by database
+// \"%s\"").
+type DatabaseOIDInUseError struct {
+	OID  uint32
+	Name string
+}
+
+func (e *DatabaseOIDInUseError) Error() string {
+	return fmt.Sprintf("database OID %d is already in use by database %q", e.OID, e.Name)
+}
+
+// CreateDatabaseWithOID is CreateDatabase with createdb's OID option: oid
+// non-zero is used as pg_database.oid (the name is checked first, as createdb
+// does), refused when another database has it. With oid zero the next OID is
+// taken, skipping one a database already has (GetNewOidWithIndex on
+// pg_database_oid_index). The OID counter is not moved by a requested OID.
+// M0150-0087.
+func (c *InMemory) CreateDatabaseWithOID(name string, owner, oid uint32) (uint32, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.databases[name] {
 		return 0, ErrDatabaseExists
 	}
-	oid := c.nextOID
-	c.tookOIDsLocked(1)
+	used := func(o uint32) string {
+		switch o { // the databases initdb makes (databaseDisplayOID)
+		case 1:
+			return "template1"
+		case 4:
+			return "template0"
+		case PostgresDBOid:
+			return "postgres"
+		}
+		for n, v := range c.databaseOid {
+			if v == o && c.databases[n] {
+				return n
+			}
+		}
+		return ""
+	}
+	if oid != 0 {
+		if other := used(oid); other != "" {
+			return 0, &DatabaseOIDInUseError{OID: oid, Name: other}
+		}
+	} else {
+		for {
+			oid = c.nextOID
+			c.tookOIDsLocked(1)
+			if used(oid) == "" {
+				break
+			}
+		}
+	}
 	c.databases[name] = true
 	c.databaseOwner[name] = owner
 	c.databaseOid[name] = oid

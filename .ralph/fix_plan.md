@@ -21561,12 +21561,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Repro at HEAD 7dc712620 \(also in the `postgres` database, 1000 rows\): `create table s4\(id serial primary key, v text\); insert into s4\(v\) select g::text from generate\_series\(1,1000\) g;` restart; `set enable\_seqscan = off; select v from s4 where id = 7` → 0 rows \(before the restart: 7\), and inserting an existing id succeeds\. The same table with `id int primary key` is fine across the restart\.
   - First step: compare the index's OID / relfilenode before and after the restart against the sequence's OID — the serial's sequence and its pkey are created together, and the reload likely binds the index to the wrong file\.
 
-- [ ] **M0150-0087 — CREATE DATABASE … OID = n ignores the requested OID** \(filed 2026\-12\-16 by M0149\-0029a; nearby, not worked\)
+- [x] **M0150-0087 — CREATE DATABASE … OID = n ignores the requested OID** \(filed 2026\-12\-16 by M0149\-0029a; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0029a
   - `create database y oid = 50000` gives pg\_database\.oid 16393; PG 18\.3 uses 50000 \(createdb's dboid option, with the 'OID %u is already in use' check\)\. 032 drops and recreates conflict\_db with OID = 50001 to reuse relfilenodes, so its intent depends on this\.
   - First step: honour the OID option in the CREATE DATABASE path \(database\_ddl\.go\), with PG's checks \(below FirstNormalObjectId → error, already used → error\)\.
+  - Done 2027\-01\-01: createDatabaseOID \(internal/postmaster/database\_ddl\.go\) reads the OID option as a createdb\_opt\_list name/value pair \(defGetObjectId messages: 42601 "oid requires a numeric value", out\-of\-range / invalid oid input, 22023 below FirstNormalObjectId unless allow\_system\_table\_mods\); catalog\.InMemory\.CreateDatabaseWithOID uses it after the name check, refuses an OID another database has \(22023 "database OID %u is already in use by database"\), and the OID\-less path skips an OID a database already has \(GetNewOidWithIndex\); an existing base/<oid> without a database gives "data directory with the specified OID %u already exists" \(check\_db\_file\_conflict\)\.
+  - Pins: TestPort\_CreateDatabaseOID \(reuse after DROP, survives restart\), TestCreateDatabaseOIDOption \(OWNER oid / OWNER oid\_user not read as the option\)\.
+  - Movement: none — no regress case uses the option; recovery 032 \(conflict\_db OID = 50001\) relies on it\.
+  - Nearby, pre\-existing: the TEMPLATE / STRATEGY / TABLESPACE option regexes \(createDatabaseTemplateRe etc\.\) still match inside option values \(`OWNER template\_owner`\); recorded in the deferral ledger, not filed as a task\.
 
 - [ ] **M0150-0088 — TOAST relation identity: goopg's own tables, the TOAST index and logical decoding still use the synthetic parent \+ 100M scheme** \(filed 2026\-12\-16 by M0149\-0029c; nearby, not worked\)
   Kind: impl

@@ -664,6 +664,98 @@ func createDatabaseFileCopy(sql string) (bool, error) {
 	}
 }
 
+// createDatabaseOptTokenRe splits a CREATE DATABASE option list into
+// tokens: a quoted string, `=`, or a run of other non-blank characters.
+var createDatabaseOptTokenRe = regexp.MustCompile(`'(?:[^']|'')*'|"(?:[^"]|"")*"|=|[^\s=]+`)
+
+// createDatabaseOptToken walks a CREATE DATABASE option list the way
+// gram.y's createdb_opt_list reads it — `[WITH] name [=] value ...`, the
+// name CONNECTION LIMIT being two words — and returns the value given for
+// the option name (case-insensitive). Walking name/value pairs keeps a
+// value such as `OWNER oid` from being read as the option.
+func createDatabaseOptToken(opts, name string) (string, bool) {
+	toks := createDatabaseOptTokenRe.FindAllString(opts, -1)
+	i := 0
+	if i < len(toks) && strings.EqualFold(toks[i], "with") {
+		i++
+	}
+	for i < len(toks) {
+		opt := strings.ToLower(toks[i])
+		i++
+		if opt == "connection" && i < len(toks) && strings.EqualFold(toks[i], "limit") {
+			i++
+		}
+		if i < len(toks) && toks[i] == "=" {
+			i++
+		}
+		if i >= len(toks) {
+			return "", opt == name
+		}
+		val := toks[i]
+		i++
+		if opt == name {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+// createDatabaseOID is createdb's OID option (dbcommands.c): defGetObjectId
+// (a number; anything else is 42601 "oid requires a numeric value"; a value
+// beyond the OID range fails as oidin does), refused below
+// FirstNormalObjectId unless allow_system_table_mods is on. 0 when absent.
+// M0150-0087.
+func createDatabaseOID(sql string, resolveCurrent currentGUCResolver) (uint32, error) {
+	s := strings.TrimSpace(sql)
+	for strings.HasSuffix(s, ";") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	}
+	if !strings.HasPrefix(strings.ToLower(s), "create database ") {
+		return 0, nil
+	}
+	rest := s[len("create database "):]
+	_, end := extractFirstIdentifierSpan(rest)
+	v, ok := createDatabaseOptToken(rest[end:], "oid")
+	if !ok {
+		return 0, nil
+	}
+	if v == "" || strings.ContainsAny(v[:1], `'"`) || strings.Trim(v, "0123456789.eE+-") != "" {
+		return 0, &databaseDDLError{code: errcodes.SyntaxError, msg: "oid requires a numeric value"}
+	}
+	n, perr := strconv.ParseUint(v, 10, 32)
+	if perr != nil {
+		if _, ferr := strconv.ParseFloat(v, 64); ferr == nil && strings.Trim(v, "0123456789") == "" {
+			return 0, &databaseDDLError{code: errcodes.NumericValueOutOfRange,
+				msg: fmt.Sprintf("value \"%s\" is out of range for type oid", v)}
+		}
+		return 0, &databaseDDLError{code: errcodes.InvalidTextRepresentation,
+			msg: fmt.Sprintf("invalid input syntax for type oid: \"%s\"", v)}
+	}
+	if n < uint64(catalog.FirstUserOID) {
+		mods := ""
+		if resolveCurrent != nil {
+			mods, _ = resolveCurrent("allow_system_table_mods")
+		}
+		if v := strings.ToLower(strings.TrimSpace(mods)); v != "on" && v != "true" && v != "yes" && v != "1" {
+			return 0, &databaseDDLError{code: errcodes.InvalidParameterValue,
+				msg: fmt.Sprintf("OIDs less than %d are reserved for system objects", catalog.FirstUserOID)}
+		}
+	}
+	return uint32(n), nil
+}
+
+// createDatabaseOIDOwner names the database that has oid, if any.
+func createDatabaseOIDOwner(cat catalog.Catalog, oid uint32) (string, bool) {
+	if im, ok := cat.(*catalog.InMemory); ok {
+		for _, n := range im.ListDatabases() {
+			if im.DatabaseOid(n) == oid {
+				return n, true
+			}
+		}
+	}
+	return "", false
+}
+
 // createDatabaseEncodingRe matches the `ENCODING [=] <name>` option
 // (gram.y's createdb_opt_item ENCODING case) within a CREATE DATABASE
 // statement's trailing option list. Applied only to the substring AFTER the
@@ -1936,6 +2028,10 @@ func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, ac
 		if err != nil {
 			return true, "", err
 		}
+		dboid, err := createDatabaseOID(sql, resolveCurrent)
+		if err != nil {
+			return true, "", err
+		}
 		owner, err := s.checkCreateDatabase(sql, actingRole)
 		if err != nil {
 			return true, "", err
@@ -2030,7 +2126,30 @@ func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, ac
 				}
 			}
 		}
-		oid, err := cat.CreateDatabase(name, owner)
+		// createdb: with an OID option, the name is checked, then the OID
+		// (another database has it), then the data directory (base/<oid>
+		// exists already). M0150-0087.
+		if dboid != 0 && !cat.HasDatabase(name) && s.cfg.Pool != nil && s.cfg.Pool.Manager().DataDir() != "" {
+			if _, statErr := os.Stat(filepath.Join(s.cfg.Pool.Manager().DataDir(), "base", strconv.FormatUint(uint64(dboid), 10))); statErr == nil {
+				if _, inUse := createDatabaseOIDOwner(s.cfg.Catalog, dboid); !inUse {
+					return true, "", &databaseDDLError{code: errcodes.InvalidParameterValue,
+						msg: fmt.Sprintf("data directory with the specified OID %d already exists", dboid)}
+				}
+			}
+		}
+		var oid uint32
+		if wo, ok := s.cfg.Catalog.(interface {
+			CreateDatabaseWithOID(string, uint32, uint32) (uint32, error)
+		}); ok {
+			oid, err = wo.CreateDatabaseWithOID(name, owner, dboid)
+		} else {
+			oid, err = cat.CreateDatabase(name, owner)
+		}
+		var inUse *catalog.DatabaseOIDInUseError
+		if errors.As(err, &inUse) {
+			return true, "", &databaseDDLError{code: errcodes.InvalidParameterValue,
+				msg: fmt.Sprintf("database OID %d is already in use by database \"%s\"", inUse.OID, inUse.Name)}
+		}
 		if err != nil {
 			if errors.Is(err, catalog.ErrDatabaseExists) {
 				// PG: dbcommands.c createdb(), ERRCODE_DUPLICATE_DATABASE.
