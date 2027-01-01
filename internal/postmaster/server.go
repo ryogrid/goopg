@@ -1771,9 +1771,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// Echo StartupMessage values for variables clients commonly send.
 	// Failures are not fatal — clients send a wide variety of values
 	// and we want to keep the connection going.
-	if app != "" {
-		_ = sess.Set("application_name", app, false)
-	}
+	// application_name goes through setStartup below with the other startup
+	// keys: the connection's value (PGC_S_CLIENT) is what RESET restores, and
+	// it outranks ALTER ROLE / DATABASE ... SET. M0150-0092.
 	if user != "" {
 		// session_authorization is FlagReport; use a layer-write so the
 		// effective value matches.
@@ -1843,7 +1843,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}
 	for name, val := range params {
 		switch name {
-		case "user", "database", "application_name", "replication", "options":
+		case "user", "database", "replication", "options":
 			continue
 		}
 		if strings.HasPrefix(name, "_pq_.") {

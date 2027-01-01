@@ -21635,12 +21635,15 @@ Movement: none — fixed earlier by owner work; pin only\.
     - Tests: TestExtractFirstIdentifier \(FooBar, TPCH, non\-ASCII kept\), TestClassifyDatabaseDDL expectation Foo → foo, pin TestPort\_CreateDatabaseFoldsUnquotedName\.
     - Found: identifiers over 63 bytes are never truncated — filed M0150\-0154\.
   - Movement: none — database names\.
-- [ ] **M0150-0092 — a startup\-packet application\_name is a SET, not the session's starting value** \(filed 2026\-12\-19 by M0095\-0004b3; nearby, not worked\)
+- [x] **M0150-0092 — a startup\-packet application\_name is a SET, not the session's starting value** \(filed 2026\-12\-19 by M0095\-0004b3; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004b3
   - internal/postmaster/server\.go applies the startup packet's application\_name with `sess.Set`, so pg\_settings shows source `session` where PG shows `client`, and `RESET application_name` restores the boot value '' where PG restores the connection's value \(reset\_val, PGC\_S\_CLIENT\)\. Every other startup key already goes through SetStartup\.
   - Resume: use SetStartup for application\_name \(it must stay before the ParameterStatus hook\); check RESET and the pg\_stat\_activity application\_name hook\.
+  - 2027\-01\-01 \(done\): the early `sess\.Set\("application\_name"\)` is gone and the generic startup loop no longer skips the key, so it goes through SetStartup after applyDbRoleSettings and before the ParameterStatus hook\. pg\_settings now shows source client, reset\_val = the connection's value; RESET / RESET ALL restore it, also in pg\_stat\_activity \(it showed '' after RESET ALL\); the startup value outranks ALTER ROLE … SET application\_name, as PGC\_S\_CLIENT does\.
+    - Test TestStartupApplicationNameIsResetValue; sync\-rep / stream\-rep / timeline TAP \(10 tests, application\_name matching\) PASS\.
+  - Movement: none — session GUC source\.
 - [ ] **M0150-0093 — pg\_subscription lists only the current database's subscriptions** \(filed 2026\-12\-19 by M0095\-0004b5; nearby, not worked\)
   Kind: impl
   Parent: none
