@@ -2338,11 +2338,12 @@ heuristic stays live.)
   Parent: none
   - Filed 2026\-12\-21 from nightly 20261221\-001705 \(sha ef03a8cb8\)\. Same signature as the closed AI\-20261031\-002109\-005 and AI\-20261103\-004134\-005 rows \(a dirty buffer evicted for a relation whose file reports 0 blocks\); relation 16385 is pgbench\_accounts\. S2 escalation in \.ralph/working\_set\.md\. Evidence: ci/logs/20261221\-001705/pgbench/pgbench\.log\.
 
-- [ ] **testport/\* — 191 \[regression\] items from nightly 20261230\-115108: the nightly source tree has no postgres/local\_install** \(AI\-20261230\-115108\-001 … \-191; repro: `go test \-v \-run '^TestCatalogRestartParity$' \./internal/testport/` from the worktree\)
+- [x] **testport/\* — 191 \[regression\] items from nightly 20261230\-115108: the nightly source tree has no postgres/local\_install** \(AI\-20261230\-115108\-001 … \-191; repro: `go test \-v \-run '^TestCatalogRestartParity$' \./internal/testport/` from the worktree\)
   Kind: impl
   Parent: none
   - Filed 2026\-12\-30 as ONE entry \(one cause\)\. Run at sha 2ae17024e from the worktree wt/tj\-supervisor, created 2026\-12\-30 11:50: its postgres/ submodule is not populated, so tmp/nightly\-src\-20261230\-115108/postgres/local\_install/bin has no initdb / pg\_ctl / pg\_checksums \(612 `no such file or directory`, 27 `executable file not found` in ci/logs/20261230\-115108/testport/go\-test\.log\); tests that need the upstream tools fail or skip\. Not an engine regression\.
   - Resume \(owner, environment\): populate postgres/ in this worktree \(or point the nightly's source checkout at the main tree's local\_install\), re\-run the nightly, and close this entry if the 191 items clear\. Re\-file any item that still fails as its own entry\.
+  - 2027\-01\-01 \(done, stale\): nightly 20270101\-050132 \(sha d87520612\) ran the testport stage with local\_install present — 1052 PASS, TestCatalogRestartParity PASS \(27\.4 s\); its only 3 failures were new and each got its own entry \(rules ratchet, Scripts010Clusterdb, TypeScripts/range\_subtype, all fixed 2027\-01\-01\)\. None of the 191 recurred\.
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
