@@ -21615,12 +21615,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2027\-01\-01 \(done, stale\): fixed by 2015221ed \(P14\-95, 2026\-12\-25, "a running standby follows every change of the catalogs"\)\. Probe tmp/m0150\-0089/probe\.sh at af08784dc \(PG 18\.3 primary :5535 → goopg standby :5536\): large\_pkey / large\_a / pre\_v are in the standby's pg\_class and pg\_index with the primary's relfilenodes, an index scan on large\_pkey answers, and CREATE INDEX / DROP INDEX / REINDEX replay into the catalog\.
     - Pin exists: TestPort\_StandbyCatalogChanges/pg18\-primary\-goopg\-standby \(created / reindexed indexes in pg\_index\), PASS at af08784dc\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0090 — a goopg standby's pg\_class\.relfilenode shows the OID after the primary rewrote the table** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
+- [x] **M0150-0090 — a goopg standby's pg\_class\.relfilenode shows the OID after the primary rewrote the table** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0029g
   - After VACUUM FULL on the PG primary, the standby's pg\_relation\_filenode\('large'\) is the new 16394 but `SELECT relfilenode FROM pg\_class` still says 16385 \(the OID\)\. The pg\_class cell ignores Table\.RelFileNodeOID for this table\.
   - Resume: the pg\_class view builder's relfilenode column — use the same identity as catalog\.InMemory\.RelFileNode\.
+  - 2027\-01\-01 \(done, stale\): probe tmp/m0150\-0090\-probe\.sh at d04a446e0 \(PG 18\.3 primary → goopg standby\): after VACUUM FULL large, CLUSTER pre and TRUNCATE pre the standby's pg\_class\.relfilenode equals pg\_relation\_filenode and the primary's \(large 16404, large\_pkey 16409, pre 16411 then 16418\), counts 4000 / 100 / 1\. Fixed by 2015221ed \(P14\-95\), which replaced SetRelFileNodeDuringRecovery\.
+    - Pin: TestPort\_StandbyCatalogChanges now also compares relfilenode = pg\_relation\_filenode for every user table and index \(the standby's output must equal the primary's\); both variants PASS\.
+  - Movement: none — already fixed\.
 
 - [ ] **M0150-0091 — CREATE DATABASE keeps the case of an unquoted name** \(filed 2026\-12\-19 by M0095\-0004b; nearby, not worked\)
   Kind: impl

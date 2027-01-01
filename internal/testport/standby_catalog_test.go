@@ -76,7 +76,7 @@ func TestPort_StandbyCatalogChanges(t *testing.T) {
 	const names = `SELECT c.relname, i.relname, i.relfilenode = pg_relation_filenode(i.oid), pg_get_indexdef(i.oid)
 			FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid
 			WHERE c.relkind = 'r' AND c.oid >= 16384 ORDER BY 1, 2;
-		SELECT relname, pg_relation_filenode(oid) FROM pg_class WHERE relkind IN ('r', 'i') AND oid >= 16384 AND relname NOT LIKE 'pg_%' ORDER BY 1;
+		SELECT relname, pg_relation_filenode(oid), relfilenode = pg_relation_filenode(oid) FROM pg_class WHERE relkind IN ('r', 'i') AND oid >= 16384 AND relname NOT LIKE 'pg_%' ORDER BY 1;
 		SELECT f(), 'y'::e, (SELECT count(b) FROM v), (SELECT c FROM rewritten WHERE a = 5), obj_description('hot'::regclass);
 		SELECT last_value, is_called FROM sq;
 		SELECT seqincrement FROM pg_sequence WHERE seqrelid = 'sq'::regclass;
