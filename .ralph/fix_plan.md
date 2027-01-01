@@ -21944,12 +21944,15 @@ completion path.
   - 2027\-01\-02 \(done, stale\): at ee6d31a0c both halves match PG 18\.3 on the probe: a temp table's tfoo / \_tfoo rows are gone once its backend has exited \(and after a restart\), and `ALTER TABLE attmp RENAME TO attmp\_new` / `… attmp\_new2` behind a temp shadow rename the temp then the public relation, whose rowtype rows go with DROP\. Fixed by later work \(d4a0a4a43, P14\-2: temporary relations are dropped, not forgotten\)\.
     - Pin added: TestPort\_TempRowtypeCleanup \(the session\-end cleanup runs after the client has gone, so the test polls, as PG needs too\)\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0121 — DROP DOMAIN / DROP TYPE … CASCADE leaves a dependent range type in place** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+- [x] **M0150-0121 — DROP DOMAIN / DROP TYPE … CASCADE leaves a dependent range type in place** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a36
   - Proof: `create domain mydomain as int4; create type mydomainrange as range\(subtype=mydomain\); drop domain mydomain cascade` — PG drops mydomainrange \(and its multirange and arrays\); goopg reports DROP DOMAIN but `'mydomainrange'::regtype` and `'\[1,2\)'::mydomainrange` still work, also after a restart, and its four pg\_type rows stay\. Same for `drop type two\_ints cascade` over `two\_ints\_range`\. Regress multirangetypes / rangetypes re\-create these names and now hit 42710\.
   - Scope: the CASCADE dependency walk for a domain / composite \(dependency\.c findDependentObjects\) must reach range types whose subtype it is, and RemoveTypeById must drop the range, its multirange and both arrays from the registry and the pg\_type heap \(and pg\_range\)\.
+  - 2027\-01\-02 \(done, stale\): at b070da4ff `drop domain mydomain cascade` and `drop type two\_ints cascade` print PG's `NOTICE:  drop cascades to type …` and drop the range with its multirange and arrays — no pg\_type or pg\_range rows left, also after a restart; output identical to PG 18\.3 on the probe\. Fixed by later owner work on type dependencies\.
+    - Pin added: TestPort\_DropCascadeDependentRange \(re\-creating the names afterwards works\)\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0122 — `multirange\_type\_name` naming a built\-in type alias is accepted** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
