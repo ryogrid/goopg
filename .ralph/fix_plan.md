@@ -3259,6 +3259,8 @@ prev-link fixes.
   - Scope: renderDomainCheckPredicate \(executor/expr\.go\): parse the stored predicate and deparse it like a table CHECK \(get\_rule\_expr: upper\-case boolean operators, parenthesise each operand, cast untyped literals to the operand type\)\.
   - 2026\-12\-30 \(closed\): already fixed at HEAD by the owner's 25e92abfb \(P14\-16\): domainCheckText \(executor/ruleutils\_expr.go\) prints the predicate through the typed ruleutils printer with VALUE typed as the domain's base\. Probe on a fresh cluster: pg\_get\_constraintdef and pg\_dump give `CHECK \(\(\(VALUE ~ '^\\d\{5\}$'::text\) OR \(VALUE ~ '^\\d\{5\}\-\\d\{4\}$'::text\)\)\)`, and psql \\dD\+ the pretty form, as PG 18.3\.
   - Added the missing pin TestDomainCheckDeparseCastsAndParens \(internal/executor/domain\_check\_deparse\_test.go\); mutation\-checked \(with the typed printer bypassed it fails on the missing `::text`\)\.
+  - Found nearby, filed as M0150\-0152: COMMENT ON DOMAIN / COMMENT ON CONSTRAINT … ON DOMAIN drop the schema of a qualified domain name\.
+  - Sibling re\-probe at 2ae17024e \(same scratch server\): f, h, i, l, m now behave as PG \(COMMENT ON COLUMN of a composite, DISABLE TRIGGER on a later partition, date RANGE routing, public nspacl keeps the owner entry and quotes the element, C function probin/prosrc\); g's range and shell cases pass but its base\-type case still fails \(a shell made by `RETURNS dump\_test\.int42` is 42883/42704 as an argument type\); j unchanged; k now fails on pg\_catalog\.pg\_statistic instead of pg\_user\_mapping\.
 Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only\.
 - [ ] **M0110-0001f — COMMENT ON COLUMN of a composite type fails "relation does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
@@ -3271,16 +3273,19 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   Parent: M0110-0001
   - Proof: after `CREATE TYPE dump_test.textrange AS RANGE …`, `CREATE TYPE dump_test.undefined` \(shell\) and `CREATE TYPE dump_test.int42 \(input = …, output = …\)`, which raise no error, COMMENT ON TYPE of each fails 42704\.
   - Scope: find out whether those CREATE TYPE forms create a resolvable type at all \(typtype r / p / b\) and resolve them in COMMENT ON TYPE \(objectaddress\.c\)\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e: COMMENT ON TYPE of the range and the shell type now succeed; still failing — after `CREATE FUNCTION dump\_test\.int42\_in\(cstring\) RETURNS dump\_test\.int42 …` \(NOTICE: creating a shell type\), `CREATE FUNCTION dump\_test\.int42\_out\(dump\_test\.int42\)` fails 42704 type dump\_test\.int42 does not exist, so the base type is never created\.
 - [ ] **M0110-0001h — a trigger on a partitioned table is not cloned to partitions created later** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE TRIGGER test_trigger AFTER INSERT ON dump_test.measurement …` then `CREATE TABLE … measurement_y2006m3 PARTITION OF dump_test.measurement …; ALTER TABLE … measurement_y2006m3 DISABLE TRIGGER test_trigger` fails 'trigger "test\_trigger" for table … does not exist' \(also ENABLE REPLICA / ENABLE ALWAYS\)\.
   - Scope: tablecmds\.c DefineRelation → CloneRowTriggersToPartition for every row trigger of the parent\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
 - [ ] **M0110-0001i — RANGE partition routing fails for date and timestamp keys** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE TABLE d \(k date\) PARTITION BY RANGE \(k\); CREATE TABLE d1 PARTITION OF d FOR VALUES FROM \('2006\-02\-01'\) TO \('2006\-03\-01'\); INSERT INTO d VALUES \('2006\-02\-12'\)` fails "no partition of relation … found for row"; the same with timestamp; int and text keys route \(probe 2026\-12\-21\)\. The \.pl's `INSERT INTO dump_test.measurement` fails this way\.
   - Scope: partbounds\.c / execPartition\.c get\_partition\_for\_tuple: bounds coerced to the key type and compared with its btree support function\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
 - [ ] **M0110-0001j — btree indexes on range types; UNIQUE / PRIMARY KEY \(… WITHOUT OVERLAPS\)** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -3291,16 +3296,19 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   Parent: M0110-0001
   - Proof: `pg_dump --schema pg_catalog` fails: LOCK TABLE … pg\_catalog\.pg\_user\_mapping … "relation does not exist" \(test 21\)\.
   - Scope: expose the pg\_user\_mapping catalog \(OID 1418\) as a lockable, selectable relation like the other catalogs\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e: pg\_user\_mapping now resolves; the same LOCK TABLE now fails on pg\_catalog\.pg\_statistic \(relation does not exist\)\.
 - [ ] **M0110-0001l — the `public` schema ACL after ALTER SCHEMA OWNER: owner entry lost and aclitem\[\] element not quoted** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: after `ALTER SCHEMA public OWNER TO "regress_quoted  \"" role"`, nspacl prints `{=U/"regress_quoted  \"" role"}`: the owner's =UC entry is missing \(aclnewowner\) and the element containing quotes and spaces is not array\-quoted, so pg\_dump fails "could not parse ACL list" \(test 39\) and the \.pl dies\.
   - Scope: acl\.c aclnewowner in AlterSchemaOwner\_internal; array\_out quoting \(and aclitemout's putid quoting\) for aclitem elements\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
 - [ ] **M0110-0001m — a LANGUAGE C function's `AS 'obj', 'symbol'` loses the symbol: prosrc holds the object file, probin is empty** \(filed 2026\-12\-21 by M0110\-0001c; 002\_pg\_dump\)
   Kind: impl
   Parent: M0110-0001
   - Proof: after `CREATE FUNCTION dump_test.pltestlang_call_handler\(\) RETURNS LANGUAGE_HANDLER AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE C`, pg\_proc has prosrc='$libdir/plpgsql', probin='' and pg\_dump writes `AS $_$$libdir/plpgsql$_$`; 002\_pg\_dump expects `AS '$libdir/plpgsql', 'plpgsql_call_handler'` \(PG: probin = obj file, prosrc = link symbol\) \(probe 2026\-12\-21\)\.
   - Scope: grammar fn\_body\_list keeps both strings \(goopg\_ext\.y drops the second\); CREATE FUNCTION stores probin/prosrc as interpret\_AS\_clause does; the pg\_proc rows and pg\_dump's dumpFunc read them\.
+  - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
 - [!] **M0110-0002 — pg_waldump TAP**.
   - Held 2026-12-12: the only unported script (002_save_fullpage) is deferred
     with canonical WAL off.
@@ -21961,6 +21969,12 @@ completion path.
   - `'\{"\\u0000":1\}' IS JSON WITH UNIQUE KEYS`: PG's de\-escaping of the key fails and json\_validate returns false; jsonKeysUnique compares the decoded key\.
   - `"is json"\('x', ''\)` gives `function is json\(unknown, unknown\) does not exist`; PG quotes a name that needs it \(func\_signature\_string\)\.
   - First step: tell "char" from bpchar in jsonIsPredicateArg by OID; reject a key escape that json de\-escaping refuses in jsonKeysUnique\.
+- [ ] **M0150-0152 — COMMENT ON DOMAIN and COMMENT ON CONSTRAINT … ON DOMAIN ignore the schema of a qualified domain name** \(filed 2026\-12\-30 by M0110\-0001e3\) Renumbered from M0150\-0136 on merge with master \(ID taken there by the btrim arity task\)\.
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001e3
+  - Proof: `CREATE SCHEMA dump\_test; CREATE DOMAIN dump\_test\.us\_postal\_code AS text CONSTRAINT nn NOT NULL; CREATE DOMAIN public\.us\_postal\_code AS text CHECK \(VALUE <> ''\); COMMENT ON CONSTRAINT nn ON DOMAIN dump\_test\.us\_postal\_code IS 'x'` fails 42704 constraint "nn" for domain us\_postal\_code does not exist — the lookup found public\.us\_postal\_code; without the public twin it succeeds\. PG resolves the qualified name in its schema \(get\_object\_address\_type → LookupTypeNameOid\)\. COMMENT ON DOMAIN dump\_test\.us\_postal\_code would comment the public one the same way\.
+  - Scope: operators\_ddl\.go COMMENT arms `domain` and the domain\-constraint arm call `im\.LookupDomain\(typeLookupName\(s\.ObjName\)\)`; typeLookupName keeps the schema only for built\-in type names, so a user schema is dropped and domainEntryLocked's bare\-name rule \(public first\) picks the wrong domain\. Use qualifiedTypeName \(as typeToDrop does\) and audit the other typeLookupName → Lookup\* callers \(LookupCompositeType in COMMENT ON COLUMN and base\_type\.go\) for the same loss\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
