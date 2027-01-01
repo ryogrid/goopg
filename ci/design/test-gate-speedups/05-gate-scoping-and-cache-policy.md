@@ -99,11 +99,15 @@ fi
 #      plumbing — the import graph sees none of these. Simple and safe: widen.
 #  (b) build/format-bearing .go paths (REAL paths — there is no internal/codec;
 #      the heap codec lives in internal/executor, its WAL twin in internal/wal).
+#      _test.go files are exempt (owner decision 2027-01-01): they do not
+#      change the production on-disk format and are never imported by
+#      another package, so a _test.go-only change there uses normal closure
+#      selection; a mixed production+test change still widens.
 #  (c) breadth: >8 changed packages.
 if echo "$nondoc_changed" | grep -qv '\.go$'; then
   echo "affected-packages.sh: auto-widen (non-.go change)" >&2; full_set
 fi
-if echo "$nondoc_changed" | grep -qE \
+if echo "$nondoc_changed" | grep -v '_test\.go$' | grep -qE \
   '^internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/'; then
   echo "affected-packages.sh: auto-widen (format-or-build-bearing path)" >&2; full_set
 fi
@@ -153,7 +157,7 @@ answer:
 |--------|---------|--------|
 | test-only imports | `internal/analyzer`'s tests import `internal/planner` test-only; planner isn't in the widen regex, so a planner change would miss analyzer's tests under a `.Deps` closure | the closure runs over the test-expanded graph (`go list -test` + `.ForTest` mapping, §2.1) — this class is closed by construction, not by widening |
 | non-`.go` build inputs | `go:embed` of `postgresql.conf.sample` or initdb bootstrap data; testdata; go.mod; scripts | auto-widen on any non-doc non-`.go` change, §2.1 |
-| on-disk-format coupling without imports | codec change breaks a testport row that only talks wire protocol | auto-widen on format-bearing paths (real ones: `catalog|storage|wal|access|config|initdb|mvcc|pglz|executor`), §2.1 |
+| on-disk-format coupling without imports | codec change breaks a testport row that only talks wire protocol | auto-widen on format-bearing paths (real ones: `catalog|storage|wal|access|config|initdb|mvcc|pglz|executor`), non-`_test.go` only — `_test.go`-only changes there use normal closure selection, since test files do not change the format and are not imported by other packages, §2.1 |
 | deleted/moved packages | importers of a removed package never selected | unresolvable changed path ⇒ widen, §2.1 |
 | build tags / generated code | `//go:build integration` files invisible to plain `go list` | `-tags`-aware listing in the implementing loop; integration suites are outside the unit gate anyway |
 | behavioral coupling through a live server | dispatch change surfaces only in pgbench | the smoke hook still runs on EVERY commit, unconditionally — selection never touches it |
@@ -180,7 +184,10 @@ Until then this proposal must not be adopted at all.
 > the units stamp and an empty selection refused for engine commits (gate
 > and commit-msg hook). CI and the nightly batch still run the FULL unit
 > suite; selection scopes only the per-commit units gate and never the
-> pgbench smoke. Self-test: `scripts/affected-packages-test.sh`.
+> pgbench smoke. Self-test: `scripts/affected-packages-test.sh`. Also on
+> 2027-01-01 the owner directed that `_test.go` files be exempt from the
+> format/build-bearing widen trigger (b) above, for the reason stated
+> there; a mixed production+test change under those paths still widens.
 
 With a warm cache the honest marginal win is minutes, not tens of minutes —
 the cache already skips unchanged packages' *execution*, selection only skips

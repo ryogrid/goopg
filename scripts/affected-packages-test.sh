@@ -25,6 +25,7 @@ echo 'package c' > internal/c/c.go
 printf 'package c\n\nimport (\n\t"testing"\n\n\t_ "example.com/affectedtest/internal/a"\n)\n\nfunc TestC(t *testing.T) {}\n' > internal/c/c_test.go
 echo 'package d' > internal/d/d.go
 echo 'package catalog' > internal/catalog/catalog.go
+printf 'package catalog\n\nimport "testing"\n\nfunc TestCatalog(t *testing.T) {}\n' > internal/catalog/catalog_test.go
 echo 'package e' > internal/e/e.go
 echo '# doc' > docs/a.md
 git add -A && git commit -qm init
@@ -40,6 +41,7 @@ A=example.com/affectedtest/internal/a
 B=example.com/affectedtest/internal/b
 C=example.com/affectedtest/internal/c
 D=example.com/affectedtest/internal/d
+CAT=example.com/affectedtest/internal/catalog
 
 # (a) single-package change: closure = changed + importers + test importers.
 stage internal/a/a.go; run_sel
@@ -55,6 +57,17 @@ else bad "non-.go widen: out=[$OUT] err=[$ERR]"; fi
 stage internal/catalog/catalog.go; run_sel
 if has "$D" && printf '%s' "$ERR" | grep -q 'auto-widen (format-or-build-bearing path)'; then ok
 else bad "format-path widen: out=[$OUT] err=[$ERR]"; fi
+
+# (c2) _test.go-only change under a format/build-bearing path does NOT
+# widen: normal closure selection (catalog only here, d excluded).
+stage internal/catalog/catalog_test.go; run_sel
+if has "$CAT" && hasnot "$D" && ! printf '%s' "$ERR" | grep -q 'auto-widen'; then ok
+else bad "format-path _test.go-only: out=[$OUT] err=[$ERR]"; fi
+
+# (c3) mixed production .go + _test.go under a format path still widens.
+stage internal/catalog/catalog.go internal/catalog/catalog_test.go; run_sel
+if has "$D" && printf '%s' "$ERR" | grep -q 'auto-widen (format-or-build-bearing path)'; then ok
+else bad "format-path mixed widen: out=[$OUT] err=[$ERR]"; fi
 
 # (d) doc-only selects nothing.
 stage docs/a.md; run_sel
