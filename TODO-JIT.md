@@ -162,8 +162,10 @@ The difference is as large as that between two servers of one build. Slower than
 | regress, twice | count and diff of 231 cases | 59 pass, 172 differ from PostgreSQL | the same | 6787 of scans (379 of them aggregate), 1224 of aggregates, 2 of nested loops; in 147 cases |
 | isolation | result of 122 specs and of 126 test functions | 246 pass, 3 skipped | the same | 11081 of scans, 292 of aggregates; in 53 of 126 servers |
 
-- Six regress cases differ between the runs, and also between two runs with `jit = off`: xid (transaction ids), random, foreign_key (order of constraints), stats (times), oidjoins (ctids), publication (order of a column list that the query does
-  not sort; no kernel runs in this case). No compilation failed.
+- Repeated for regress on 418ea42a9 (Go 1.27.5, with the hash join of T8.10 merged): the same counts; 6787 kernels of scans (374 aggregate), 1229 of aggregates, 2 of nested loops.
+- Seven regress cases differ between the runs, and also between two runs with `jit = off`: xid (transaction ids), random, foreign_key (order of constraints), stats (times), oidjoins (ctids), publication (order of a column list that the query does
+  not sort; no kernel runs in this case),
+  type_sanity (order of rows that follows their place in pg_attribute, which depends on when vacuum runs). No compilation failed.
 - The cases run one after the other in four servers, not in the parallel groups of PostgreSQL's schedule.
 - 84 regress cases ran no kernel. Of the nested loops there were only 2, so the kernels of joins rest on TestJitJoin, the random tests and the digests.
 - The runner ignores empty lines and the amount of white space.
