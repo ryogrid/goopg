@@ -21589,7 +21589,7 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Movement: none — no regress case uses the option; recovery 032 \(conflict\_db OID = 50001\) relies on it\.
   - Nearby, pre\-existing: the TEMPLATE / STRATEGY / TABLESPACE option regexes \(createDatabaseTemplateRe etc\.\) still match inside option values \(`OWNER template\_owner`\); recorded in the deferral ledger, not filed as a task\.
 
-- [ ] **M0150-0088 — TOAST relation identity: goopg's own tables, the TOAST index and logical decoding still use the synthetic parent \+ 100M scheme** \(filed 2026\-12\-16 by M0149\-0029c; nearby, not worked\)
+- [x] **M0150-0088 — TOAST relation identity: goopg's own tables, the TOAST index and logical decoding still use the synthetic parent \+ 100M scheme** \(filed 2026\-12\-16 by M0149\-0029c; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0029c
@@ -21601,6 +21601,10 @@ Movement: none — fixed earlier by owner work; pin only\.
     - Probe: CREATE TABLE big → TOAST 16388 / index 16389 \(PG's order\); VACUUM FULL → files 16393 / 16394, OIDs kept; test\_decoding reassembles values before and after the rewrite; all survive a restart\.
     - Gates: 10 TOAST TAP tests, 82 decoding / pgoutput / subscription TAP tests, 34 TOAST\-related regress cases unchanged vs a HEAD build, units, postmaster package, spotcheck, sf025, arm 24/24\.
   - Still left: \(a\) a table whose TOAST relation is first made by a rewrite \(ALTER COLUMN TYPE to a varlena\) still gets the synthetic identity; \(b\) ALTER TABLE rewrites keep the TOAST OID where ATRewriteTables gives the table the new TOAST relation's OID \(documented difference\); \(c\) data directories of older binaries keep synthetic OIDs; \(d\) the Table\.PGToastRelOID field comment still says "PG\-origin only"\.
+  - 2027\-01\-01 \(done\): \(a\) does not exist — DDL that rewrites into a TOAST\-needing shape \(ALTER COLUMN TYPE to text\) calls ensureToastRelation first, so the relation already has counter OIDs before the rewrite \(probe on the 5aee76be0 binary: late → reltoastrelid 16389\)\. A rewrite\-side fallback was written and reverted as unreachable\.
+    - Pin TestPort\_ToastRelationIdentity: counter OIDs at creation \(index = relation \+ 1, file = OID\), also for a TOAST relation first needed by ALTER COLUMN TYPE; VACUUM FULL keeps the OIDs with new counter files; values and identity survive a restart\.
+    - Closed with \(b\) as the kept difference in docs/design/postgres\-fdw/22\-toast\.md §3, \(c\) under the no\-upgrade\-path rule, and \(d\) — the stale Table\.PGToastRelOID comment — left for the next change to internal/catalog/catalog\.go \(ledger\)\.
+  - Movement: none — identity change; 34 TOAST\-related regress cases unchanged\.
 
 - [ ] **M0150-0089 — a goopg standby of a PG primary does not register the primary's indexes in its catalog** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
   Kind: impl
