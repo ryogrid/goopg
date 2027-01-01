@@ -574,12 +574,85 @@ func (c *Cluster) Stop(mode ShutdownMode) error {
 		return err
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("stop failed: %s", strings.TrimSpace(res.Stderr))
+		c.mu.Lock()
+		cmd, exited := c.cmd, c.exited
+		c.mu.Unlock()
+		return fmt.Errorf("stop failed: %s%s", strings.TrimSpace(res.Stderr), c.stuckStopStacks(cmd, exited))
 	}
 	c.mu.Lock()
 	c.cmd = nil
 	c.mu.Unlock()
 	return nil
+}
+
+// stuckStopStacks makes a server that did not finish its shutdown say where
+// it is stuck. A running goopg handles SIGQUIT itself (immediate shutdown),
+// so it gets SIGABRT, on which the Go runtime writes every goroutine's stack
+// to stderr — cluster.log — and exits. The stacks of goroutine 1 and of the
+// goroutines in the checkpointer, the buffer pool, WAL or a shutdown path are
+// inlined, because the log is deleted with the run.
+//
+// WHY: TestPort_AlterServerUpdatesCatalogRow's restart on the 2027-01-02
+// nightly ended with "checkpoint starting: shutdown immediate" and no exit in
+// 30 s; it did not reproduce in 23 runs, four at a time
+// (AI-20270102-000001-001).
+func (c *Cluster) stuckStopStacks(cmd *exec.Cmd, exited <-chan struct{}) string {
+	if cmd == nil || cmd.Process == nil || c.logPath == "" {
+		return ""
+	}
+	before := int64(0)
+	if fi, err := os.Stat(c.logPath); err == nil {
+		before = fi.Size()
+	}
+	pgid, err := syscall.Getpgid(cmd.Process.Pid)
+	if err != nil {
+		pgid = cmd.Process.Pid
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGABRT); err != nil {
+		return fmt.Sprintf("\n--- no goroutine dump: SIGABRT: %v ---", err)
+	}
+	if exited != nil {
+		select {
+		case <-exited:
+		case <-time.After(stuckStartWait):
+		}
+	} else {
+		time.Sleep(stuckStartWait)
+	}
+	c.mu.Lock()
+	c.cmd = nil
+	c.mu.Unlock()
+	data, err := os.ReadFile(c.logPath)
+	if err != nil || int64(len(data)) <= before {
+		return "\n--- no goroutine dump in cluster.log after SIGABRT ---"
+	}
+	stacks := shutdownGoroutines(string(data[before:]))
+	if stacks == "" {
+		return "\n--- SIGABRT output holds no goroutine 1 or shutdown stack ---"
+	}
+	if len(stacks) > stuckStartStacksBytes {
+		stacks = stacks[:stuckStartStacksBytes] + "\n…(truncated)"
+	}
+	return "\n--- stuck-stop goroutines (SIGABRT) ---\n" + stacks + "\n--- end goroutines ---"
+}
+
+// shutdownGoroutines selects, from a Go runtime goroutine dump, goroutine 1
+// and every goroutine with a checkpointer, buffer-pool, WAL or shutdown
+// frame.
+func shutdownGoroutines(dump string) string {
+	var keep []string
+	for block := range strings.SplitSeq(dump, "\n\n") {
+		block = strings.TrimSpace(block)
+		if !strings.HasPrefix(block, "goroutine ") {
+			continue
+		}
+		lower := strings.ToLower(block)
+		if strings.HasPrefix(block, "goroutine 1 ") || strings.Contains(block, "/internal/storage.") ||
+			strings.Contains(block, "/xlog.") || strings.Contains(lower, "shutdown") || strings.Contains(lower, "checkpoint") {
+			keep = append(keep, block)
+		}
+	}
+	return strings.Join(keep, "\n\n")
 }
 
 // Kill sends SIGKILL to the goopg server process unconditionally
