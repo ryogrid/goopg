@@ -98,7 +98,7 @@ func Main() {
 	// Invoked as `initdb` (pg_ctl initdb runs the initdb beside it).
 	// M0095-0004f1.
 	if invokedAsInitdb(os.Args[0]) {
-		os.Exit(runAsInitdb(os.Args[1:], os.Stdout, os.Stderr))
+		os.Exit(runAsInitdb(os.Args[0], os.Args[1:], os.Stdout, os.Stderr))
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }

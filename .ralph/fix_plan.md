@@ -21758,12 +21758,15 @@ completion path.
   - 2027\-01\-02 \(done, stale\): at eb95d3fea an advisory lock wait ends with 55P03 "canceling statement due to lock timeout" \(exclusive and shared\), 57014 "… due to statement timeout" and, on pg\_cancel\_backend, 57014 "… due to user request" — no NULL row\. Fixed by later work \(likely 920b8494e, P17\-136\)\.
     - Pin added: TestPort\_AdvisoryLockWaitCancel\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0104 — initdb: an unrecognized option is reported as \"no data directory specified\"** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
+- [x] **M0150-0104 — initdb: an unrecognized option is reported as \"no data directory specified\"** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004k
   - Proof: `initdb --not-a-valid-option`: PG prints `initdb: unrecognized option '--not-a-valid-option'` and the hint `Try \"initdb --help\" for more information.`; goopg's initdb personality prints `initdb: error: no data directory specified` with the PGDATA hint\. initdb 001's program\_options\_handling\_ok only checks that stderr is non\-empty, so the port passes\.
   - Scope: cmd/goopg/initdb\_personality\.go: reject an option initdb's getopt\_long table does not know before the data\-directory check, with getopt's message and initdb's hint\.
+  - 2027\-01\-02 \(done\): internal/goopgmain/initdb\_personality\.go checkInitdbOptions walks the command line as glibc getopt\_long walks initdb's table \(getopt string A:c:dD:E:gkL:nNsST:U:WX: and the 40 long\_options in table order\) before setup\_pgdata: unrecognized / invalid option, ambiguous abbreviation \(candidates in table order\), missing or forbidden argument, each with argv\[0\] as prefix and initdb's "Try \\"initdb \-\-help\\"" hint, exit 1; a unique abbreviation is expanded\. Messages checked against PG 18\.3's initdb\.
+    - Test TestInitdbPersonalityGetopt; TestPort\_Initdb001 and the pg\_ctl TAP ports PASS\.
+  - Movement: none — client\-tool conformance\.
 - [ ] **M0150-0105 — ICU locale provider \(goopg behaves as a \-\-without\-icu build\)** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
   Kind: impl
   Parent: none
