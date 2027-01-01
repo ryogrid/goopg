@@ -306,7 +306,10 @@ units run no longer runs the whole suite: `scripts/affected-packages.sh`
 selects the changed packages plus the reverse-import closure over the
 test-expanded graph (`go list -test`, `.ForTest` mapping), intersected with
 the EXCLUDE list. It is **fail-open**: any non-doc non-`.go` change,
-format/build-bearing path (`internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/`),
+format/build-bearing path (`internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/`,
+non-`_test.go` only — a `_test.go`-only change there goes through normal
+closure selection, since test files neither change the on-disk format nor
+are imported by other packages; mixed production+test still widens),
 more than 8 changed packages, or an unresolvable changed path widens to the
 full set. Pure-doc staged diffs select nothing and run no `go test`; an
 empty selection with engine files staged is a FAIL stamp, and the

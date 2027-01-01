@@ -55,11 +55,15 @@ fi
 #      these. Simple and safe: widen.
 #  (b) build/format-bearing .go paths: on-disk-format coupling without
 #      imports (a codec change breaking a wire-protocol test) is invisible
-#      to the import graph.
+#      to the import graph. _test.go files are EXEMPT from this trigger
+#      (owner decision 2027-01-01): a test file does not change the
+#      production on-disk format and is never imported by another package,
+#      so a _test.go-only change there goes through normal closure
+#      selection. A mixed production+test change still widens.
 if printf '%s\n' "$nondoc_changed" | grep -qv '\.go$'; then
   widen "non-.go change"
 fi
-if printf '%s\n' "$nondoc_changed" | grep -qE \
+if printf '%s\n' "$nondoc_changed" | grep -v '_test\.go$' | grep -qE \
   '^internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/'; then
   widen "format-or-build-bearing path"
 fi
