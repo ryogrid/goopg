@@ -21741,12 +21741,14 @@ completion path.
     - Tests: TestCreateTableConsTablespace \(parser\), TestPort\_ConstraintIndexTablespace \(reltablespace, partition clone, restart, unknown tablespace\)\.
     - Found: pg\_indexes\.tablespace is empty even when reltablespace is set \(also for CREATE INDEX … TABLESPACE\) — filed M0150\-0156\.
   - Movement: regress tablespace 69→66; constraints, create\_table, alter\_table, create\_index, indexing, partition\_join unchanged vs a HEAD build\.
-- [ ] **M0150-0102 — shared advisory locks: concurrent pg\_advisory\_lock\_shared holders** \(filed 2026\-12\-19 by M0095\-0004i9; nearby, not worked\)
+- [x] **M0150-0102 — shared advisory locks: concurrent pg\_advisory\_lock\_shared holders** \(filed 2026\-12\-19 by M0095\-0004i9; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004i9
   - Proof: internal/executor/advisory\.go acquire makes any session wait while another session holds the key, whatever the modes; PG's ShareLock advisory locks \(pg\_advisory\_lock\_shared, pg\_advisory\_xact\_lock\_shared, pg\_try\_advisory\_lock\_shared\) are held by many sessions at once and conflict only with ExclusiveLock\. The hold also records one owner, so pg\_locks cannot list several shared holders\. Found by code reading\.
   - Scope: hold per \(key, session, mode\) with lock\.c conflict rules for ShareLock/ExclusiveLock, wake order, and one pg\_locks row per holder\.
+  - 2027\-01\-02 \(done, stale\): fixed by 920b8494e \(P17\-136, 2026\-12\-28\)\. Probe at b09db9c36: three sessions hold pg\_advisory\_lock\_shared\(1\) at once, pg\_locks lists three granted ShareLock rows, pg\_try\_advisory\_lock\(1\) is false\. Pin: TestPort\_RowLockDeadlock "shared advisory lock, then exclusive" \(two sessions hold the shared lock together\) PASS\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0103 — a cancelled or timed\-out advisory lock wait returns NULL instead of raising** \(filed 2026\-12\-19 by M0095\-0004i11; nearby, not worked\)
   Kind: impl
   Parent: none
