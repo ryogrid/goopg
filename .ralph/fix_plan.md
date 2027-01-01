@@ -21776,12 +21776,15 @@ completion path.
   - 2027\-01\-02 \(done, the no\-ICU half\): run as initdb, goopg's error lines now carry pg\_fatal's label \(initdbErrorWriter in internal/goopgmain/initdb\_personality\.go: "goopg init: " → "initdb: error: "\), so `--locale-provider icu` gives `initdb: error: ICU is not supported in this build` exactly as a PG 18\.3 \-\-without\-icu initdb does, and the ICU validation messages \(`--icu-locale cannot be specified unless locale provider "icu" is chosen`\) match too\. Test TestInitdbPersonalityErrorLabel; TestPort\_Initdb001 PASS\.
     - The decision whether goopg provides ICU collations at all is the owner's — filed M0150\-0157 \(not selectable until decided\)\.
   - Movement: none — client\-tool conformance\.
-- [ ] **M0150-0106 — regrole\[\] \(and other reg\* arrays\) print OIDs instead of names** \(filed 2026\-12\-20 by M0095\-0004m1; nearby, not worked\)
+- [x] **M0150-0106 — regrole\[\] \(and other reg\* arrays\) print OIDs instead of names** \(filed 2026\-12\-20 by M0095\-0004m1; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004m1
   - Proof: `select '{16387}'::oid[]::regrole[], polroles::regrole[] from pg_policy` prints `{16387}`; PG prints `{r2}`\. A single `16387::oid::regrole` prints `r2`, so only the array element output path misses the reg\* output function\. Found while probing DROP OWNED\.
   - Scope: array\_out over regrole/regclass/regproc/regtype/… elements must call the element type's output function \(regroleout etc\.\)\.
+  - 2027\-01\-02 \(done, stale\): at c06016ff4 `polroles::regrole[]` and `'{<oid>}'::oid[]::regrole[]` print `{r2}`; regclass\[\] and regtype\[\] print names too\. Fixed by later work \(likely 6c0bea623, P15\-8a, one output function for the wire, COPY TO and DETAIL\)\.
+    - Pin added: TestPort\_RegArrayOutput\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0107 — REINDEX DATABASE / REINDEX SYSTEM without a name is a syntax error** \(filed 2026\-12\-20 by M0095\-0004n2b; nearby, not worked\)
   Kind: impl
   Parent: none
