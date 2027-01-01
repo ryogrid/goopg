@@ -20,13 +20,17 @@ alter server s2 options (add parallel_commit :'parallel', add parallel_abort :'p
 \c
 truncate mv; insert into mv (k, v) values (1, 'one'), (101, 'two');
 -- The connections are committed in the order of a hash table by the OID of the user
--- mapping: here shard :n is the first or the second one, as position says.
+-- mapping: here shard :n is the first or the second one, as position says. Both
+-- mappings are made again: with s1's mapping in bucket 0, no OID of s2's could put s2
+-- first (AI-20270102-000001-003).
 create procedure in_order(want text) language plpgsql as $$
 begin
   for i in 1..6 loop -- with more than 8 entries the table splits its buckets
     perform count(*) from mv;
     exit when (select string_agg(server_name, ',') from postgres_fdw_get_connections()) = want;
     commit;
+    drop user mapping for postgres server s1;
+    create user mapping for postgres server s1 options (user 'postgres', password_required 'false');
     drop user mapping for postgres server s2;
     create user mapping for postgres server s2 options (user 'postgres', password_required 'false');
     commit;
