@@ -407,20 +407,25 @@ func (o *ddlOp) shellResultType(t parser.ColumnType, lang string) error {
 	if !ok || t.IsArray || lang != "c" && lang != "internal" {
 		return nil
 	}
-	name := parser.ObjectName{Name: t.Name}
-	if i := strings.LastIndexByte(t.Name, '.'); i >= 0 {
+	// The shell goes to the schema the name is qualified with
+	// (QualifiedNameGetCreationNamespace), and the notices print the name as
+	// written (TypeNameToString): `RETURNS dump_test.int42` makes
+	// dump_test.int42, not public.int42.
+	name := parser.ObjectName{Schema: t.Schema, Name: t.Name}
+	if i := strings.LastIndexByte(t.Name, '.'); name.Schema == "" && i >= 0 {
 		name = parser.ObjectName{Schema: t.Name[:i], Name: t.Name[i+1:]}
 	}
+	written := qualifiedTypeName(name)
 	if ct := im.LookupCompositeType(typeLookupName(name), o.ctx.CurrentDatabaseOid); ct != nil {
 		if ct.Base != nil && !ct.Base.Defined {
-			o.ctx.AddNoticeFields("42809", fmt.Sprintf("return type %s is only a shell", t.Name), "", "")
+			o.ctx.AddNoticeFields("42809", fmt.Sprintf("return type %s is only a shell", written), "", "")
 		}
 		return nil
 	}
-	if isBuiltinTypeName(name.Name) || regTypeOIDOf(o.ctx, t.Name) != 0 {
+	if isBuiltinTypeName(name.Name) && name.Schema == "" || regTypeOIDOf(o.ctx, written) != 0 {
 		return nil
 	}
-	o.ctx.AddNoticeFields("42704", fmt.Sprintf("type \"%s\" is not yet defined", t.Name), "Creating a shell type definition.", "")
+	o.ctx.AddNoticeFields("42704", fmt.Sprintf("type \"%s\" is not yet defined", written), "Creating a shell type definition.", "")
 	return o.createMemberType(name.Name, o.makeShellType(name))
 }
 
@@ -430,8 +435,9 @@ func (o *ddlOp) noticeShellArguments(args []parser.FunctionArg) {
 		return
 	}
 	for _, a := range args {
-		if ct := im.LookupCompositeType(depTypeBaseName(a.Type.Name), o.ctx.CurrentDatabaseOid); ct != nil && ct.Base != nil && !ct.Base.Defined {
-			o.ctx.AddNoticeFields("42809", fmt.Sprintf("argument type %s is only a shell", a.Type.Name), "", "")
+		written := typeNameText(a.Type) // TypeNameToString
+		if ct := im.LookupCompositeType(depTypeBaseName(written), o.ctx.CurrentDatabaseOid); ct != nil && ct.Base != nil && !ct.Base.Defined {
+			o.ctx.AddNoticeFields("42809", fmt.Sprintf("argument type %s is only a shell", written), "", "")
 		}
 	}
 }

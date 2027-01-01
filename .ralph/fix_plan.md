@@ -3277,7 +3277,7 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
   - Done 2026\-12\-30 \(stale — no code\): on the unpatched 2ae17024e binary, 002's own order \(`CREATE TYPE dump\_test\.int42;` shell, int42\_in / int42\_out, `CREATE TYPE dump\_test\.int42 \(…\)`, `CREATE TYPE dump\_test\.composite AS \(f1 int, f2 dump\_test\.int42\)`, `COMMENT ON COLUMN dump\_test\.composite\.f1 IS …`\) runs without error, and pg\_dump writes the composite and `COMMENT ON COLUMN dump\_test\.composite\.f1 IS …`\. The 42P01 came from the failed CREATE TYPE in round 1 \(the shell\-schema bug is M0110\-0001g\), since fixed by the P14/P18 merges for the explicit\-shell path\.
   Movement: none — stale, already fixed before this loop
-- [ ] **M0110-0001g — COMMENT ON TYPE for range, shell and base types: "type does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001g — COMMENT ON TYPE for range, shell and base types: "type does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: after `CREATE TYPE dump_test.textrange AS RANGE …`, `CREATE TYPE dump_test.undefined` \(shell\) and `CREATE TYPE dump_test.int42 \(input = …, output = …\)`, which raise no error, COMMENT ON TYPE of each fails 42704\.
@@ -3286,6 +3286,7 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   - 2026\-12\-30 \(implemented, NOT committed — gate\-blocked\): shellResultType \(executor/base\_type\.go\) builds the shell's name from ColumnType\.Schema too, so `RETURNS dump\_test\.int42` makes dump\_test\.int42 \(compute\_return\_type → QualifiedNameGetCreationNamespace → TypeShellMake\); the three notices print the name as written \(TypeNameToString: `type "dump\_test\.int42" is not yet defined`, `return/argument type dump\_test\.int42 is only a shell`\); a schema\-qualified built\-in name such as `public\.int4` no longer short\-circuits the shell \(PG makes one\)\. Probe on a scratch server: the int42\_in / int42\_out / CREATE TYPE / COMMENT ON TYPE / composite f2 sequence without an explicit shell works and pg\_dump writes it as 002 expects; PG's order \(notice, then 3F000 for a missing schema\) holds\. Test TestShellResultTypeGoesToItsSchema \(fails on the old code\)\. Patch: tmp/m0110\-0001g\-shell\-schema\.patch \(also in the working tree, unstaged\)\.
   - Note: 002\_pg\_dump itself creates the shell explicitly first \(create\_order 39\), and that sequence already passed before this change; so do M0110\-0001f's composite and COMMENT ON COLUMN with it\.
   - Blocker: .githooks/commit\-msg needs tpch\-spotcheck, tpcds\-sf025 and tpch\-acceptance\-arm PASS stamps for an internal/executor commit; in this worktree bench/tpch/runtime\_goopg and the TPC\-DS corpora do not exist, so spotcheck stamps SKIP \(no cluster\) and the commit is refused\. Owner decision needed \(see working\_set escalation\)\.
+  - Done 2027-01-01: the shell-schema fix and TestShellResultTypeGoesToItsSchema landed on after-jit (cherry-picked from the tj-supervisor worktree); the pin test passes. Movement: none — 002_pg_dump already passed via the explicit-shell path.
 - [x] **M0110-0001h — a trigger on a partitioned table is not cloned to partitions created later** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -3313,12 +3314,14 @@ Movement: none — fixed earlier by 25e92abfb; this close\-out adds the pin only
   - Proof: `pg_dump --schema pg_catalog` fails: LOCK TABLE … pg\_catalog\.pg\_user\_mapping … "relation does not exist" \(test 21\)\.
   - Scope: expose the pg\_user\_mapping catalog \(OID 1418\) as a lockable, selectable relation like the other catalogs\.
   - Re\-probed 2026\-12\-30 at 2ae17024e: pg\_user\_mapping now resolves; the same LOCK TABLE now fails on pg\_catalog\.pg\_statistic \(relation does not exist\)\.
-- [ ] **M0110-0001l — the `public` schema ACL after ALTER SCHEMA OWNER: owner entry lost and aclitem\[\] element not quoted** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001l — the `public` schema ACL after ALTER SCHEMA OWNER: owner entry lost and aclitem\[\] element not quoted** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: after `ALTER SCHEMA public OWNER TO "regress_quoted  \"" role"`, nspacl prints `{=U/"regress_quoted  \"" role"}`: the owner's =UC entry is missing \(aclnewowner\) and the element containing quotes and spaces is not array\-quoted, so pg\_dump fails "could not parse ACL list" \(test 39\) and the \.pl dies\.
   - Scope: acl\.c aclnewowner in AlterSchemaOwner\_internal; array\_out quoting \(and aclitemout's putid quoting\) for aclitem elements\.
   - Re\-probed 2026\-12\-30 at 2ae17024e \(M0110\-0001e3 loop\): the proof statement now behaves as PG — likely fixed by the P14/P18 merges; close as stale after confirming in the next 002\_pg\_dump run\.
+  - Done 2026\-12\-30 \(stale — no code\): after `CREATE ROLE "regress\_quoted  \\"" role"` and `ALTER SCHEMA public OWNER TO` it \(002 create\_order 15, and create\_order 100 in database regress\_public\_owner\), nspacl is `\{"\\"regress\_quoted  \\\\\\"\\" role\\"=UC/…","=U/…"\}` — the owner entry kept as aclnewowner does and the element array\-quoted; pg\_dump of postgres and of regress\_public\_owner parses it, writes `ALTER SCHEMA public OWNER TO "regress\_quoted  \\"" role";` and no GRANT/REVOKE line \(002's "w/o ACL changes" check\)\. Probed on bin/goopg = 9a574d053 plus the uncommitted M0110\-0001g patch \(unrelated\)\.
+  Movement: none — stale, already fixed before this loop
 - [ ] **M0110-0001m — a LANGUAGE C function's `AS 'obj', 'symbol'` loses the symbol: prosrc holds the object file, probin is empty** \(filed 2026\-12\-21 by M0110\-0001c; 002\_pg\_dump\)
   Kind: impl
   Parent: M0110-0001
