@@ -21625,12 +21625,16 @@ Movement: none — fixed earlier by owner work; pin only\.
     - Pin: TestPort\_StandbyCatalogChanges now also compares relfilenode = pg\_relation\_filenode for every user table and index \(the standby's output must equal the primary's\); both variants PASS\.
   - Movement: none — already fixed\.
 
-- [ ] **M0150-0091 — CREATE DATABASE keeps the case of an unquoted name** \(filed 2026\-12\-19 by M0095\-0004b; nearby, not worked\)
+- [x] **M0150-0091 — CREATE DATABASE keeps the case of an unquoted name** \(filed 2026\-12\-19 by M0095\-0004b; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004b
   - `CREATE DATABASE FooBar` creates `FooBar`; PG folds an unquoted identifier to lower case \(downcase\_identifier\) and creates `foobar`\. The postmaster's string\-prefix CREATE/DROP DATABASE path \(internal/postmaster/database\_ddl\.go extractFirstIdentifierSpan\) returns bare names as written\.
   - Resume: fold unquoted names in extractFirstIdentifierSpan \(and check every caller: DROP, ALTER … RENAME, TEMPLATE, OWNER\)\.
+  - 2027\-01\-01 \(done\): extractFirstIdentifierSpan folds the ASCII letters of an unquoted name \(downcaseASCII = downcase\_identifier for a multibyte encoding\), and createDatabaseTemplateName folds a bare TEMPLATE\. OWNER / TABLESPACE / STRATEGY already folded \(createDatabaseOptionValue\); ALTER … RENAME goes through the parser\. Before, CREATE made FooBar that ALTER FooBar \(folded\) could not find\.
+    - Tests: TestExtractFirstIdentifier \(FooBar, TPCH, non\-ASCII kept\), TestClassifyDatabaseDDL expectation Foo → foo, pin TestPort\_CreateDatabaseFoldsUnquotedName\.
+    - Found: identifiers over 63 bytes are never truncated — filed M0150\-0154\.
+  - Movement: none — database names\.
 - [ ] **M0150-0092 — a startup\-packet application\_name is a SET, not the session's starting value** \(filed 2026\-12\-19 by M0095\-0004b3; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22040,6 +22044,12 @@ completion path.
   - Passed in nightly 20270101\-050132 at d87520612; fails at HEAD c51d88572 on a binary built without any working\-tree change, deterministic, also with PGOPTIONS=\-c jit=off\. Engine commits between: 6d17ef8b4, c5e319cc7, 66478d8ac, 418ea42a9 \(Go 1\.27 for both builds\) — suspect the depth guard of the JSON parser \(a stack measure that moved with the toolchain\)\.
   - First step: bisect those four commits with GOOPG\_TEST\_BINARY and `go test \-run '^TestPort\_TypeScripts$/^json\_depth$' \./internal/testport/` \(PG bin on PATH\)\.
 
+- [ ] **M0150-0154 — identifiers longer than 63 bytes are kept whole; PG truncates them to NAMEDATALEN\-1 with a NOTICE** \(filed 2027\-01\-01 by M0150\-0091; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0091
+  - `CREATE TABLE <70 b's> \(a int\)` stores a 70\-byte relname; `CREATE DATABASE <64 A's>` a 64\-byte datname\. PG's scanner calls truncate\_identifier \(scansup\.c\) on every identifier: clipped to 63 bytes at a character boundary \(pg\_mbcliplen\) with `NOTICE:  identifier "…" will be truncated to "…"` \(42622\)\. Only the ::name cast truncates in goopg\.
+  - Resume: internal/parser/lexer\.go identifier and quoted\-identifier tokens \(downcaseIdentifier callers\) plus the postmaster's string\-parsed database names \(extractFirstIdentifierSpan\); the NOTICE needs the lexer to carry warnings to the session\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

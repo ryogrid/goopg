@@ -52,3 +52,35 @@ func TestPort_CreateDatabaseOID(t *testing.T) {
 		t.Errorf("database y after restart: got %q", got)
 	}
 }
+
+// TestPort_CreateDatabaseFoldsUnquotedName: an unquoted database name is
+// folded to lower case (downcase_identifier) by CREATE, DROP, ALTER ...
+// RENAME and the TEMPLATE option alike; a quoted one keeps its case.
+// M0150-0091 found CREATE DATABASE FooBar making "FooBar".
+func TestPort_CreateDatabaseFoldsUnquotedName(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	n := tapnode.NewGoopg(t, repo, "createdbfold")
+	n.Start()
+
+	n.SafePSQL("postgres", "CREATE DATABASE FooBar")
+	n.SafePSQL("postgres", `CREATE DATABASE "QuOt"`)
+	n.SafePSQL("postgres", "ALTER DATABASE FOOBAR RENAME TO BazQux")
+	n.SafePSQL("postgres", "CREATE DATABASE Cpy TEMPLATE BAZQUX")
+	const q = "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1')"
+	if got, want := n.SafePSQL("postgres", q), "QuOt,bazqux,cpy"; got != want {
+		t.Errorf("databases = %q, want %q", got, want)
+	}
+	if got := n.SafePSQL("bazqux", "SELECT current_database()"); got != "bazqux" {
+		t.Errorf("connect to bazqux: %q", got)
+	}
+	n.SafePSQL("postgres", "DROP DATABASE BazQux")
+	n.SafePSQL("postgres", "DROP DATABASE IF EXISTS CPY")
+	n.SafePSQL("postgres", `DROP DATABASE "QuOt"`)
+	if got := n.SafePSQL("postgres", q); got != "" {
+		t.Errorf("after DROP: %q, want none", got)
+	}
+}

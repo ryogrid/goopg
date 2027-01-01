@@ -25,7 +25,7 @@ func TestClassifyDatabaseDDL(t *testing.T) {
 	}{
 		{"CREATE DATABASE tpch", databaseDDLCreate, "tpch"},
 		{"create database tpch;", databaseDDLCreate, "tpch"},
-		{"  CREATE DATABASE  Foo  ", databaseDDLCreate, "Foo"},
+		{"  CREATE DATABASE  Foo  ", databaseDDLCreate, "foo"}, // unquoted: folded (M0150-0091)
 		{`CREATE DATABASE "Mixed Case"`, databaseDDLCreate, "Mixed Case"},
 		{"CREATE DATABASE tpch OWNER tpch", databaseDDLCreate, "tpch"},
 		{"DROP DATABASE tpch", databaseDDLDrop, "tpch"},
@@ -55,6 +55,10 @@ func TestExtractFirstIdentifier(t *testing.T) {
 		`"Mixed Case"`:     "Mixed Case",
 		`"Mixed" SOMETHING`: "Mixed",
 		"tpch;":            "tpch",
+		// An unquoted name is folded (downcase_identifier); ASCII only. M0150-0091.
+		"FooBar":           "foobar",
+		"TPCH OWNER x":     "tpch",
+		"ÄbC":              "Äbc",
 		"tpch,more":        "tpch",
 		"":                 "",
 		"   ":              "",

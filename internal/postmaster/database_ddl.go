@@ -606,7 +606,7 @@ func createDatabaseTemplateName(sql string) string {
 	if m[1] != "" {
 		return m[1]
 	}
-	return m[2]
+	return downcaseASCII(m[2]) // M0150-0091
 }
 
 // createDatabaseStrategyRe / createDatabaseTablespaceRe match the
@@ -843,7 +843,27 @@ func extractFirstIdentifierSpan(s string) (name string, end int) {
 		}
 		e++
 	}
-	return trimmed[:e], skipped + e
+	// An unquoted identifier is folded to lower case, as scan.l does with
+	// downcase_identifier (ASCII letters only in a multibyte encoding), so
+	// CREATE DATABASE FooBar makes foobar. M0150-0091.
+	return downcaseASCII(trimmed[:e]), skipped + e
+}
+
+// downcaseASCII is downcase_identifier (scansup.c) for a multibyte server
+// encoding: only the ASCII letters change.
+func downcaseASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 // databaseDDLCommandTag returns the wire-protocol CommandComplete tag
