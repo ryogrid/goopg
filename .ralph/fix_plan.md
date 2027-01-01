@@ -21644,12 +21644,14 @@ Movement: none — fixed earlier by owner work; pin only\.
   - 2027\-01\-01 \(done\): the early `sess\.Set\("application\_name"\)` is gone and the generic startup loop no longer skips the key, so it goes through SetStartup after applyDbRoleSettings and before the ParameterStatus hook\. pg\_settings now shows source client, reset\_val = the connection's value; RESET / RESET ALL restore it, also in pg\_stat\_activity \(it showed '' after RESET ALL\); the startup value outranks ALTER ROLE … SET application\_name, as PGC\_S\_CLIENT does\.
     - Test TestStartupApplicationNameIsResetValue; sync\-rep / stream\-rep / timeline TAP \(10 tests, application\_name matching\) PASS\.
   - Movement: none — session GUC source\.
-- [ ] **M0150-0093 — pg\_subscription lists only the current database's subscriptions** \(filed 2026\-12\-19 by M0095\-0004b5; nearby, not worked\)
+- [x] **M0150-0093 — pg\_subscription lists only the current database's subscriptions** \(filed 2026\-12\-19 by M0095\-0004b5; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004b5
   - pg\_subscription is a shared catalog \(relisshared, global/6100\): PG shows every database's subscriptions, each with its subdbid\. goopg's per\-connection rows \(internal/postmaster/dispatch\.go subscriptionRowsForDBOid, M0119\-0004 per\-DB scoping\) list only the connecting database's; the initdb fallback view already lists all\.
   - Resume: build the per\-connection rows from PubSub\.Subscriptions\(\) \(all databases\); keep the per\-database lookups that need scoping \(LookupSubscription by name\) as they are; check pg\_dump's subscription query and the subscription TAP ports\.
+  - 2027\-01\-01 \(done, stale\): fixed by 25f9bdb2f \(P17\-149, 2026\-12\-27\)\. Probe at 2e29c406c: subscriptions sa \(db a\) and sp \(postgres\) both show from either database with their subdbid, also after a restart; `\\dRs` filters to the current database as PG's psql does\. Pin pg\_subscription\_shared\_test\.go PASS\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0094 — copydml: COPY \(DML … RETURNING\) TO STDOUT row arrives after the AFTER trigger's NOTICE** \(filed 2026\-12\-19 by M0095\-0004c2; nearby, not worked\)
   Kind: impl
   Parent: none
