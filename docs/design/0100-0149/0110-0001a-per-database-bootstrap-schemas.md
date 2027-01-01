@@ -92,3 +92,22 @@ restart reload also skipped every row with an OID below `FirstUserOID`.
   - CREATE DATABASE does not copy the template's own comments\.
   - Comments are not persisted at all \(M0150\-0033\)\.
   - COMMENT ON DATABASE / ROLE / TABLESPACE still has no writer \(ledgered earlier\)\.
+
+## M0150\-0108 — CREATE DATABASE … TEMPLATE copies the bootstrap schema state \(done 2027\-01\-02\)
+
+- **PG:** createdb copies the template's pg\_namespace, so a template without public, with public renamed, or
+  with public owned by another role gives a database in the same state\.
+- **goopg before:** only the template's user schemas were copied \(CopyUserSchemas\); the new database got the
+  bootstrap rows back, and a renamed public was inserted as a second row with OID 2200\.
+- **Now:**
+  - catalog BootstrapSchemaChanges lists a database's dropped, renamed and re\-owned bootstrap schemas\. An owner
+    equal to pg\_namespace\.dat's \(pg\_database\_owner for public, the bootstrap superuser for the others\) is not a
+    change, because the restart reload records every bootstrap owner\.
+  - HasTemplateObjects counts those changes, so such a template takes the copy path, not FILE\_COPY\.
+  - CopyBootstrapSchemaChanges copies the hidden names and owners\. executor ApplyTemplateBootstrapSchemaRows then
+    deletes or updates the new database's copied rows in its catalog transaction, before the user schemas' rows
+    are written \(a re\-created public reuses the name\)\.
+- **Result:** the five shapes \(dropped, renamed, re\-owned, dropped and re\-created, dropped only\) give PG 18\.3's
+  rows, across a restart\. TestPort\_CreateDatabaseTemplateBootstrapSchemas\.
+- **Remaining \(ledger\):** the template's ACL on public is not copied \(M0150\-0159\); the new heap reaches the rows
+  by delete and update, so it holds dead tuples PG's page copy does not\.

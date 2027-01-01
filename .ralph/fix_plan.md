@@ -21797,12 +21797,18 @@ completion path.
     - Tests: TestReindexDatabaseSystemName, 4 new parity goldens; TestPort\_Scripts090/091 and TestReindexSystemRebuildsCatalogIndexes still pass\.
     - Filed M0150\-0158 \(REINDEX \(VERBOSE\) prints no INFO lines\)\.
   - Movement: none — regress create\_index line 1298 still fails on the option\-list CONCURRENTLY task\.
-- [ ] **M0150-0108 — CREATE DATABASE … TEMPLATE t copies the default database's user schemas, not t's, when t has no tables** \(filed 2026\-12\-21 by M0110\-0001a; nearby, not worked\)
+- [x] **M0150-0108 — CREATE DATABASE … TEMPLATE t copies the default database's user schemas, not t's, when t has no tables** \(filed 2026\-12\-21 by M0110\-0001a; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0110\-0001a
   - Proof: in d1 `CREATE SCHEMA s1`, then `CREATE DATABASE d1c2 TEMPLATE d1`: d1c2 has no s1 \(probe 2026\-12\-21\); resolveCreateDatabaseTemplate returns srcOid 0 for a template without user tables, so CopyUserSchemas reads the default namespace\. A template's dropped / renamed public \(tableNamespace\.hiddenBootstrap\) is not carried over either, and the new database's pg\_namespace heap is seeded with the bootstrap rows rather than copied\.
   - Scope: dbcommands\.c createdb copies the template's catalogs: copy t's user schemas and its pg\_namespace state \(including a dropped public, deleted from the new heap\) whatever t holds\.
+  - 2027\-01\-02 \(done\): at 119d85bd7 user schemas were already copied \(s1 arrived\); the bootstrap half was still wrong — a template's dropped public came back in the copy\.
+    - catalog/template\_schemas\.go: BootstrapSchemaChanges / CopyBootstrapSchemaChanges — a database's dropped, renamed or re\-owned bootstrap schemas \(an owner equal to pg\_namespace\.dat's is not a change; the restart reload records every owner\); HasTemplateObjects counts them, so such a template takes the copy path\.
+    - executor ApplyTemplateBootstrapSchemaRows rewrites the new database's bootstrap pg\_namespace rows in its catalog transaction \(delete / update name / update owner\), before the user schemas' rows; a renamed bootstrap schema is no longer inserted a second time\.
+    - Pin: TestPort\_CreateDatabaseTemplateBootstrapSchemas \(dropped, renamed, re\-owned, dropped\+re\-created, dropped\-only; across a restart; values equal PG 18\.3's\)\.
+    - Filed M0150\-0159 \(a template's GRANT on public is not copied; privilege, record only\)\.
+  - Movement: none\.
 - [ ] **M0150-0109 — an index on a partitioned table is gone after a restart** \(filed 2026\-12\-21 by M0095\-0004n2d2; S2 — lost objects; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22129,6 +22135,12 @@ completion path.
   Origin: M0150\-0107
   - Proof: on goopg `REINDEX \(VERBOSE\) TABLE vt`, `REINDEX \(VERBOSE\) DATABASE` and `REINDEX \(VERBOSE\) SYSTEM` print only the REINDEX tag; PG prints `INFO:  index "vt\_pkey" was reindexed` with `DETAIL:  CPU: user: … s, system: … s, elapsed: … s` per index, and `INFO:  table "…" was reindexed` per table for the multi\-table forms \(probe 2027\-01\-02\)\.
   - Scope: index\.c reindex\_index \(REINDEXOPT\_VERBOSE ereport INFO with pg\_rusage\_show\) and indexcmds\.c ReindexMultipleInternal \(table INFO\); the reindexOpts\.verbose flag already reaches ReindexStmt\.Verbose\.
+- [ ] **M0150-0159 — CREATE DATABASE … TEMPLATE t does not copy t's privileges on public** \(filed 2027\-01\-02 by M0150\-0108; privilege — record only \(owner rule\); nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0108
+  - Proof: in d8 `GRANT CREATE ON SCHEMA public TO r5`; `CREATE DATABASE d8c TEMPLATE d8`: d8's nspacl has `r5=C/pg\_database\_owner`, d8c's does not \(probe 2027\-01\-02\)\. PG copies the template's pg\_namespace row, nspacl included\.
+  - Scope: CopyBootstrapSchemaChanges / copyInitdbACLs: copy the ACL of the bootstrap schemas \(ObjectACLKey\(src, 2200\)\) and write it into the new database's row\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

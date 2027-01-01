@@ -157,6 +157,12 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 	if !ok {
 		return nil
 	}
+	return deleteSchemaHeapRowAt(ctx, im, name, tid)
+}
+
+// deleteSchemaHeapRowAt deletes the pg_namespace row at tid and forgets
+// name's cached TID.
+func deleteSchemaHeapRowAt(ctx *Context, im *catalog.InMemory, name string, tid catalog.SchemaHeapTID) error {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
@@ -195,6 +201,36 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 	im.DeleteSchemaHeapTID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	return mirrorSchemaCatalogFiles(ctx)
 }
+// ApplyTemplateBootstrapSchemaRows makes the new database's copies of the
+// bootstrap pg_namespace rows match its template's (createdb copies the
+// template's pg_namespace): a row the template dropped is deleted, a renamed
+// one is updated to the new name, a re-owned one to the new owner. Runs in
+// the new database's catalog transaction, before its user schemas' rows are
+// written (a re-created public reuses the name). M0150-0108.
+func ApplyTemplateBootstrapSchemaRows(ctx *Context, im *catalog.InMemory, changes []catalog.BootstrapSchemaChange) error {
+	for _, ch := range changes {
+		switch {
+		case ch.Hidden && ch.NewName == "":
+			tid, ok := schemaHeapTIDByScan(ctx, ch.OID)
+			if !ok {
+				continue
+			}
+			if err := deleteSchemaHeapRowAt(ctx, im, ch.Name, tid); err != nil {
+				return err
+			}
+		case ch.Hidden:
+			if err := updateSchemaCatalogHeapRow(ctx, im, ch.Name, ch.NewName, ch.OID, ch.Owner); err != nil {
+				return err
+			}
+		default:
+			if err := updateSchemaCatalogHeapRow(ctx, im, ch.Name, ch.Name, ch.OID, ch.Owner); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // schemaHeapTIDByScan finds the live row of namespace oid in the connection's
 // pg_namespace heap. The bootstrap rows (pg_catalog, pg_toast, public,
 // information_schema) reach a database with its template's catalog, so no

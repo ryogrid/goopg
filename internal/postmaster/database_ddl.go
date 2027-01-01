@@ -2268,8 +2268,27 @@ func (s *Server) databaseDDL(st *ddlCallState, sql string, liveDBName string, ac
 		//
 		// srcOid 0 is a template without user objects.
 		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && srcOid != 0 {
-			for _, schema := range im.CopyUserSchemas(srcOid, oid) {
+			schemas := im.CopyUserSchemas(srcOid, oid)
+			// The template's dropped, renamed or re-owned bootstrap schemas
+			// (DROP SCHEMA public ...): the new database's copies of those
+			// rows are changed the same way, before the user schemas' rows
+			// are written. M0150-0108.
+			if changes := im.CopyBootstrapSchemaChanges(srcOid, oid); len(changes) > 0 {
+				if serr := s.runCopiedCatalogHeapTxn(oid, func(ctx *executor.Context) error {
+					return executor.ApplyTemplateBootstrapSchemaRows(ctx, im, changes)
+				}); serr != nil {
+					s.rollbackTemplateCopy(oid)
+					_ = cat.DropDatabase(name)
+					s.removeDatabasePhysicalDirectory(oid)
+					return true, "", &databaseDDLError{code: errcodes.InternalError, msg: fmt.Sprintf("CREATE DATABASE: copy the bootstrap schemas: %v", serr)}
+				}
+			}
+			for _, schema := range schemas {
 				if s.cfg.Pool == nil {
+					continue
+				}
+				if im.SchemaOID(schema, catalog.NamespaceDBOid(oid)) < catalog.FirstUserOID {
+					// A renamed bootstrap schema: its row was updated above.
 					continue
 				}
 				if serr := executor.SyncCompatSchemaToCatalogHeap(s.cfg.Pool, im, oid, schema); serr != nil {

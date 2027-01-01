@@ -45,7 +45,8 @@ func (c *InMemory) HasTemplateObjects(dbOid uint32, name string) bool {
 	db := NamespaceDBOid(dbOid)
 	if slices.ContainsFunc(c.routines.List(), func(r *Routine) bool { return r.DBOid == db }) ||
 		len(c.ListUserOperators(db)) > 0 || len(c.ListForeignDataWrappers(db)) > 0 ||
-		len(c.ListForeignServers(db)) > 0 || len(c.DefaultACLs(db)) > 0 || len(c.UserSchemasInDB(db)) > 0 {
+		len(c.ListForeignServers(db)) > 0 || len(c.DefaultACLs(db)) > 0 || len(c.UserSchemasInDB(db)) > 0 ||
+		len(c.BootstrapSchemaChanges(db)) > 0 {
 		return true
 	}
 	return !slices.EqualFunc(c.ListExtensions(name), c.ListExtensions("template0"), sameExtension)
