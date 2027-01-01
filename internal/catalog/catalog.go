@@ -1666,8 +1666,8 @@ func (c *InMemory) ToastRelName(oid uint32, dbOid ...uint32) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	t, ok := c.tableByOID(parentOID, resolved)
-	if !ok || !tableHasToastRelation(t) {
-		return "", false
+	if !ok || !tableHasToastRelation(t) || t.PGToastRelOID != 0 {
+		return "", false // a TOAST relation with an OID of its own has no synthetic one (M0150-0088)
 	}
 	return "pg_toast." + c.toastDisplayNameLocked(oid, "pg_toast_"+strconv.Itoa(int(parentOID))), true
 }
@@ -1718,6 +1718,13 @@ func (c *InMemory) LookupToastRel(schema, name string, dbOid ...uint32) (oid uin
 		if _, found := c.toastIndexOverrideParentLocked(ov, db); found {
 			return ov, true, true
 		}
+		// A TOAST relation with an OID of its own (M0150-0088).
+		if _, found := c.toastOverrideParentLocked(ov, db); found {
+			return ov, false, true
+		}
+		if !IsSyntheticToastOID(ov) {
+			continue
+		}
 		var parentOID uint32
 		idx := ov >= toastIndexOidOffset
 		if idx {
@@ -1752,7 +1759,7 @@ func (c *InMemory) LookupToastRel(schema, name string, dbOid ...uint32) (oid uin
 	if isIdx {
 		return t.ToastIndexOID(), true, true
 	}
-	return parentOID + toastRelidOffset, false, true
+	return t.ToastOID(), false, true
 }
 
 // ToastParentTable maps a synthetic TOAST relation/index OID back to the user
@@ -1792,6 +1799,9 @@ func (c *InMemory) ToastParentTable(toastOID uint32, dbOid ...uint32) (*Table, b
 	}
 	if toastOID >= toastIndexOidOffset && t.ToastIndexOIDOverride != 0 {
 		return nil, false // the synthetic OID was replaced by REINDEX CONCURRENTLY
+	}
+	if toastOID < toastIndexOidOffset && t.PGToastRelOID != 0 {
+		return nil, false // the TOAST relation has an OID of its own (M0150-0088)
 	}
 	return t, true
 }

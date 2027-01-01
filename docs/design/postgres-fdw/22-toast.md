@@ -29,10 +29,21 @@ started on the directory, or replicated from it, could not read a value out of l
 - **Logical decoding** puts the chunks of a transaction together. A HOT update logs the old row only if an identity column is out of line.
 - **Composite, range and enum values** that are out of line are read the same way (`decodeToastPointer`), also by logical decoding.
 - **amcheck.** `verify_heapam` checks a TOAST relation, and with `check_toast` the values of a table; `bt_index_check` checks the index.
+- **Identity (M0150\-0088).** When a table first needs its TOAST relation, the relation and then its index take OIDs of their own from
+  the OID counter, each with the file of the same number, as `create_toast_table` does (`giveToastRelationOIDs`, recorded in
+  `Table.PGToastRelOID` / `ToastIndexOIDOverride` and their file fields). `pg_class`, `regclass`, the reload after a restart and
+  `ToastRelFor` / `ToastIndexFor` all read these. CLUSTER and `VACUUM FULL` keep both OIDs and give both new file numbers from the
+  counter, as `swap_relation_files` with `swap_toast_by_content` does. Logical decoding has only the files of a change, so
+  `catalog.NoteToastFile` records each table file's TOAST file (never removed: older WAL may still be decoded) and decoding asks
+  `catalog.IsToastFile` / `ToastFileOf` instead of testing the old number range. A synthetic number (table OID plus 100 000 000,
+  index plus 200 000 000) is left only for tables of older data directories, and for a table whose TOAST relation is first made by
+  a rewrite; it no longer resolves for a table that has OIDs of its own.
 
 ## 3. Differences from PostgreSQL that are kept
 
 - `ALTER TABLE` that rewrites a table leaves the values where they are, and the TOAST relation keeps its OID.
+  PostgreSQL's `ATRewriteTables` swaps the TOAST relations themselves (`swap_toast_by_content` false), so there the table gets the new
+  TOAST relation's OID.
 - Such a rewrite does not keep the compression of a value that is short enough for the row.
 - `INSERT ... SELECT` compresses a value again instead of passing on the compressed one.
 - A numeric that is out of line is stored again by each UPDATE of its row.

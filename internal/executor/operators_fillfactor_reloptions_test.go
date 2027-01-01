@@ -2723,7 +2723,7 @@ func TestToastAutovacuumEnabledSurfacesInPgClassToastRow(t *testing.T) {
 		t.Fatal("pg_class virtual table not found")
 	}
 	// Locate the parent table row and the synthesized TOAST row.
-	wantToastOID := strconv.Itoa(int(avTbl.OID) + 100_000_000)
+	wantToastOID := strconv.Itoa(int(avTbl.ToastOID()))
 	var parentReltoastrelid, parentReloptions string
 	var toastRowReloptions, toastRowRelkind, toastRowName string
 	plainReltoastrelid := "MISSING"

@@ -221,12 +221,38 @@ func ensureToastRelation(ctx *Context, tbl *catalog.Table) error {
 		return nil
 	}
 	main := ctx.Catalog.RelFileNode(tbl)
+	if tbl.PGToastRelOID == 0 {
+		giveToastRelationOIDs(ctx, tbl, main)
+	}
 	if err := createToastFiles(ctx, tbl, ToastRelFor(main), ToastIndexFor(main), createdRelationStorage); err != nil {
 		return err
 	}
 	tbl.HasToast = true
 	recordCatalogUndo(ctx, func() { tbl.HasToast = false })
 	return nil
+}
+
+// giveToastRelationOIDs gives tbl's TOAST relation and its index OIDs of their
+// own from the OID counter, each with the file of the same number, as
+// create_toast_table (toasting.c) does through heap_create_with_catalog and
+// index_create: the TOAST relation first, then its index. Before, they were
+// the table's OID plus toastRelOIDOffset and toastIndexOIDOffset, numbers no
+// PostgreSQL server would give. A rollback takes them back; the OIDs stay
+// used, as in PostgreSQL. M0150-0088.
+func giveToastRelationOIDs(ctx *Context, tbl *catalog.Table, main storage.RelFileNode) {
+	rel, index := ctx.Catalog.AllocOID(), ctx.Catalog.AllocOID()
+	prevRel, prevRelFile := tbl.PGToastRelOID, tbl.PGToastRelFileNode
+	prevIndex, prevIndexFile := tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode
+	tbl.PGToastRelOID, tbl.PGToastRelFileNode = rel, rel
+	tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode = index, index
+	RegisterToastRelOverride(main, rel)
+	RegisterToastIndexOverride(main, index)
+	recordCatalogUndo(ctx, func() {
+		tbl.PGToastRelOID, tbl.PGToastRelFileNode = prevRel, prevRelFile
+		tbl.ToastIndexOIDOverride, tbl.ToastIndexFileNode = prevIndex, prevIndexFile
+		RegisterToastRelOverride(main, 0)
+		RegisterToastIndexOverride(main, 0)
+	})
 }
 
 // createToastFiles makes the empty files of the TOAST relation of tbl, with the

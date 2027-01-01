@@ -149,9 +149,9 @@ func TestRegCastToTextDirectKindIntMatrix(t *testing.T) {
 	}
 	sources := []cell{
 		{"regclass", int64(qmt.OID), "qmt"},
-		{"regclass", int64(wtoast.OID) + 100_000_000,
+		{"regclass", int64(wtoast.ToastOID()),
 			"pg_toast.pg_toast_" + strconv.Itoa(int(wtoast.OID))},
-		{"regclass", int64(wtoast.OID) + 200_000_000,
+		{"regclass", int64(wtoast.ToastIndexOID()),
 			"pg_toast.pg_toast_" + strconv.Itoa(int(wtoast.OID)) + "_index"},
 		{"regproc", int64(fvb[0].OID), "f_varbit"},
 		{"regprocedure", int64(fvb[0].OID), "f_varbit(bit varying)"},

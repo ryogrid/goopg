@@ -251,7 +251,7 @@ func (t *TestDecoding) LogicalMessage(_ storage.TransactionID, _ uint64, transac
 func (t *TestDecoding) tuple(b *strings.Builder, rel *RelationDef, raw []byte, skipNulls bool, c Change) error {
 	ext := func(col ColumnDef, ptr varatt.Pointer) (byte, []byte, error) {
 		if c.toast != nil {
-			if val, ok, err := c.toast.value(catalog.ToastRelOID(c.Rel.RelOid), ptr); err != nil {
+			if val, ok, err := c.toast.value(catalog.ToastFileOf(c.Rel.DBOid, c.Rel.RelOid), ptr); err != nil {
 				return 0, nil, err
 			} else if ok {
 				text, _, err := columnText(&col, val, t.snap.RegOut)

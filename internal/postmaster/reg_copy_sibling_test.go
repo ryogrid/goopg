@@ -95,15 +95,15 @@ func TestRegCopyAndSelectSiblingRenderersAgree(t *testing.T) {
 		{"regcollation", 950, `"C"`},
 		{"regcollation", 100, `"default"`},
 		{"regcollation", 0, "-"},
-		// A synthetic TOAST relation/index OID (parent + 100M / +200M) renders
+		// A TOAST relation/index OID (from the OID counter, M0150-0088) renders
 		// the schema-qualified pg_toast.pg_toast_<parentOID>[_index] name in
 		// BOTH renderers via InMemory.ToastRelName (M0119-0006, deferral row
 		// L1305) — identical to the `oid::regclass` CastExpr arm's output. The
 		// pg_toast namespace is never on a search_path, so qualify=false still
 		// yields the qualified name.
-		{"regclass", int64(wideTbl.OID) + 100_000_000,
+		{"regclass", int64(wideTbl.ToastOID()),
 			"pg_toast.pg_toast_" + strconv.Itoa(int(wideTbl.OID))},
-		{"regclass", int64(wideTbl.OID) + 200_000_000,
+		{"regclass", int64(wideTbl.ToastIndexOID()),
 			"pg_toast.pg_toast_" + strconv.Itoa(int(wideTbl.OID)) + "_index"},
 		// An OID unresolvable by either source falls back to the raw numeric
 		// text in both renderers.

@@ -14,7 +14,8 @@ import (
 // relation, not the synthetic parent OID + 100M one — reltoastrelid, the
 // relkind 't' row's OID and relfilenode, the OID → name / parent / file
 // lookups — and ToastRelFor stores and reads its chunks in that file. A table
-// without one keeps the synthetic identity.
+// goopg creates gets such an identity too, with OIDs from the OID counter
+// (M0150-0088), never the old synthetic parent OID + 100M.
 func TestToastRelationUsesPGClassIdentity(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -60,8 +61,8 @@ func TestToastRelationUsesPGClassIdentity(t *testing.T) {
 	if toastRowFile != strconv.Itoa(int(toastFile)) {
 		t.Errorf("TOAST row relfilenode = %q, want %d", toastRowFile, toastFile)
 	}
-	if want := strconv.Itoa(int(catalog.ToastRelOID(local.OID))); localReltoast != want {
-		t.Errorf("local reltoastrelid = %q, want the synthetic %s", localReltoast, want)
+	if local.PGToastRelOID == 0 || local.PGToastRelOID >= 100_000_000 || localReltoast != strconv.Itoa(int(local.PGToastRelOID)) {
+		t.Errorf("local reltoastrelid = %q (PGToastRelOID %d), want an OID from the counter", localReltoast, local.PGToastRelOID)
 	}
 	if name, ok := im.ToastRelName(toastOID); !ok || name != "pg_toast.pg_toast_"+strconv.Itoa(int(tbl.OID)) {
 		t.Errorf("ToastRelName = %q, %v", name, ok)
@@ -75,7 +76,7 @@ func TestToastRelationUsesPGClassIdentity(t *testing.T) {
 	if got := ToastRelFor(mainRel); got.RelOid != toastFile || got.DBOid != mainRel.DBOid {
 		t.Errorf("ToastRelFor = %+v, want RelOid %d", got, toastFile)
 	}
-	if got := ToastRelFor(im.RelFileNode(local)); got.RelOid != local.OID+100_000_000 {
-		t.Errorf("ToastRelFor(local) = %+v, want the synthetic file", got)
+	if got := ToastRelFor(im.RelFileNode(local)); got.RelOid != local.PGToastRelFileNode || got.RelOid != local.PGToastRelOID {
+		t.Errorf("ToastRelFor(local) = %+v, want its own file %d", got, local.PGToastRelOID)
 	}
 }

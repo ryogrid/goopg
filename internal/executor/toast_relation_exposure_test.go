@@ -43,7 +43,6 @@ func TestToastRelationAutoExposed(t *testing.T) {
 	}
 
 	// pg_class column indices: 0=oid, 1=relname, 13=reltoastrelid, 17=relkind.
-	const offset = 100_000_000
 	var wideReltoast, narrowReltoast string
 	wideToastName := "pg_toast_" + strconv.Itoa(int(wideTbl.OID))
 	narrowToastName := "pg_toast_" + strconv.Itoa(int(narrowTbl.OID))
@@ -62,16 +61,16 @@ func TestToastRelationAutoExposed(t *testing.T) {
 			if r[17] != "t" {
 				t.Errorf("%s relkind = %q, want \"t\"", wideToastName, r[17])
 			}
-			if r[0] != strconv.Itoa(int(wideTbl.OID)+offset) {
-				t.Errorf("%s oid = %q, want %d", wideToastName, r[0], int(wideTbl.OID)+offset)
+			if r[0] != strconv.Itoa(int(wideTbl.ToastOID())) || wideTbl.ToastOID() >= 100_000_000 {
+				t.Errorf("%s oid = %q, want %d from the OID counter", wideToastName, r[0], wideTbl.ToastOID())
 			}
 		case narrowToastName:
 			sawNarrowToastRow = true
 		}
 	}
 
-	// wide: reltoastrelid set to OID+offset, and a pg_toast row exists.
-	wantWideReltoast := strconv.Itoa(int(wideTbl.OID) + offset)
+	// wide: reltoastrelid names its TOAST relation, and a pg_toast row exists.
+	wantWideReltoast := strconv.Itoa(int(wideTbl.ToastOID()))
 	if wideReltoast != wantWideReltoast {
 		t.Errorf("wide.reltoastrelid = %q, want %q", wideReltoast, wantWideReltoast)
 	}
@@ -143,14 +142,10 @@ func TestToastRelationIndexExposed(t *testing.T) {
 	if !ok {
 		t.Fatal("reind_con_wide not found")
 	}
-	const (
-		relOffset = 100_000_000
-		idxOffset = 200_000_000
-	)
 	toastRelName := "pg_toast_" + strconv.Itoa(int(wideTbl.OID))
 	toastIdxName := toastRelName + "_index"
-	wantIdxOID := strconv.Itoa(int(wideTbl.OID) + idxOffset)
-	wantRelOID := strconv.Itoa(int(wideTbl.OID) + relOffset)
+	wantIdxOID := strconv.Itoa(int(wideTbl.ToastIndexOID()))
+	wantRelOID := strconv.Itoa(int(wideTbl.ToastOID()))
 
 	// pg_class: relkind='i' row for the toast index + the toast relation row now
 	// reports relhasindex='t'.
@@ -245,14 +240,10 @@ func TestToastRelationRenameViaAlter(t *testing.T) {
 	if !ok {
 		t.Fatal("reind_con_wide not found")
 	}
-	const (
-		relOffset = 100_000_000
-		idxOffset = 200_000_000
-	)
 	toastRelName := "pg_toast_" + strconv.Itoa(int(wideTbl.OID))
 	toastIdxName := toastRelName + "_index"
-	wantRelOID := strconv.Itoa(int(wideTbl.OID) + relOffset)
-	wantIdxOID := strconv.Itoa(int(wideTbl.OID) + idxOffset)
+	wantRelOID := strconv.Itoa(int(wideTbl.ToastOID()))
+	wantIdxOID := strconv.Itoa(int(wideTbl.ToastIndexOID()))
 
 	// Rename the TOAST relation.
 	if err := runDDL(t, ctx, `ALTER TABLE pg_toast.`+toastRelName+` RENAME TO reind_con_toast`); err != nil {

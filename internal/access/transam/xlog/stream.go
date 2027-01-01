@@ -60,7 +60,7 @@ func (rb *ReorderBuffer) largestTop() *txn {
 // for their row).
 func (rb *ReorderBuffer) takeStreamable(t *txn) []Change {
 	n := len(t.changes)
-	for n > 0 && catalog.IsToastRelOID(t.changes[n-1].Rel.RelOid) {
+	for n > 0 && catalog.IsToastFile(t.changes[n-1].Rel.DBOid, t.changes[n-1].Rel.RelOid) {
 		n--
 	}
 	if n > 0 && t.changes[n-1].Kind == ChangeDelete {

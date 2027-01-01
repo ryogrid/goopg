@@ -60,6 +60,8 @@ func RegisterToastRelOverride(mainRel storage.RelFileNode, toastFileOID uint32) 
 		return
 	}
 	toastRelOverrides.Store(k, toastFileOID)
+	// Logical decoding finds the TOAST chunks of the table by it. M0150-0088.
+	catalog.NoteToastFile(mainRel.DBOid, mainRel.RelOid, toastFileOID)
 }
 
 // ToastRelFor returns the RelFileNode of the TOAST table for mainRel.

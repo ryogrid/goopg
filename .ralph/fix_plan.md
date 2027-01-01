@@ -21595,6 +21595,12 @@ Movement: none — fixed earlier by owner work; pin only\.
   Origin: M0149\-0029c
   - Slice 1 \(M0149\-0029c\) adopts a real TOAST relation only when a table's pg\_class row names one \(PG\-origin tables on a goopg standby\)\. PG gives every table a TOAST relation with its own OID and relfilenode \(create\_toast\_table, toasting\.c\) and a toast index\.
   - Left: CREATE TABLE allocating a real TOAST OID / relfilenode and toast index \(pg\_class / pg\_index heap rows\); the TOAST index identity for PG\-origin tables; logical decoding's IsToastRelOID range test \(xlog/toast\_decode\.go, stream\.go, test\_decoding\.go\) for PG\-origin TOAST changes; clearing executor\.RegisterToastRelOverride on DROP / rewrite\.
+  - 2027\-01\-01 slice 2 \(landed\): a table's TOAST relation and its index take OIDs of their own from the OID counter when first made \(giveToastRelationOIDs, internal/executor/toast\_relation\.go\), file = OID, as create\_toast\_table; CLUSTER / VACUUM FULL keep both OIDs and take new file numbers from the counter \(beginTableRewriteIn / swap\)\.
+    - Logical decoding: catalog\.NoteToastFile / IsToastFile / ToastFileOf \(internal/catalog/toast\_files\.go\) replace the number\-range test in toast\_decode\.go, stream\.go, test\_decoding\.go; fed by RegisterToastRelOverride, so PG\-origin TOAST changes are recognised too\.
+    - LookupToastRel resolved pg\_toast\_N to the synthetic OID and lost a renamed TOAST relation with its own OID; ToastRelName / ToastParentTable still accepted the old synthetic OID — all fixed\.
+    - Probe: CREATE TABLE big → TOAST 16388 / index 16389 \(PG's order\); VACUUM FULL → files 16393 / 16394, OIDs kept; test\_decoding reassembles values before and after the rewrite; all survive a restart\.
+    - Gates: 10 TOAST TAP tests, 82 decoding / pgoutput / subscription TAP tests, 34 TOAST\-related regress cases unchanged vs a HEAD build, units, postmaster package, spotcheck, sf025, arm 24/24\.
+  - Still left: \(a\) a table whose TOAST relation is first made by a rewrite \(ALTER COLUMN TYPE to a varlena\) still gets the synthetic identity; \(b\) ALTER TABLE rewrites keep the TOAST OID where ATRewriteTables gives the table the new TOAST relation's OID \(documented difference\); \(c\) data directories of older binaries keep synthetic OIDs; \(d\) the Table\.PGToastRelOID field comment still says "PG\-origin only"\.
 
 - [ ] **M0150-0089 — a goopg standby of a PG primary does not register the primary's indexes in its catalog** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
   Kind: impl

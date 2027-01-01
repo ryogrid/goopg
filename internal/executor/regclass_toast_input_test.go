@@ -25,8 +25,8 @@ func TestRegclassInputResolvesToastNames(t *testing.T) {
 	}
 	parent := strconv.Itoa(int(wt.OID))
 	for name, want := range map[string]int64{
-		"pg_toast.pg_toast_" + parent:            int64(wt.OID) + 100_000_000,
-		"pg_toast.pg_toast_" + parent + "_index": int64(wt.OID) + 200_000_000,
+		"pg_toast.pg_toast_" + parent:            int64(wt.ToastOID()),
+		"pg_toast.pg_toast_" + parent + "_index": int64(wt.ToastIndexOID()),
 	} {
 		got, err := regIdentifierInput(NewStringDatum(name), "regclass", ctx, 0)
 		if err != nil {

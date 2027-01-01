@@ -606,21 +606,17 @@ func TestRegOutToastRelnameRendersSchemaQualified(t *testing.T) {
 	if !ok {
 		t.Fatal("wide_toast not found")
 	}
-	const (
-		relOffset = 100_000_000
-		idxOffset = 200_000_000
-	)
 	wantRel := "pg_toast.pg_toast_" + strconv.Itoa(int(wide.OID))
 	wantIdx := wantRel + "_index"
-	if got := RegOut("regclass", wide.OID+relOffset, ctx.Catalog, false); got != wantRel {
+	if got := RegOut("regclass", wide.ToastOID(), ctx.Catalog, false); got != wantRel {
 		t.Errorf("regclass(toast relation OID) qualify=false = %q, want %q", got, wantRel)
 	}
 	// qualify=true (pg_dump-style empty search_path) changes nothing: pg_toast
 	// is off every search_path, so the name is always schema-qualified.
-	if got := RegOut("regclass", wide.OID+relOffset, ctx.Catalog, true); got != wantRel {
+	if got := RegOut("regclass", wide.ToastOID(), ctx.Catalog, true); got != wantRel {
 		t.Errorf("regclass(toast relation OID) qualify=true = %q, want %q", got, wantRel)
 	}
-	if got := RegOut("regclass", wide.OID+idxOffset, ctx.Catalog, false); got != wantIdx {
+	if got := RegOut("regclass", wide.ToastIndexOID(), ctx.Catalog, false); got != wantIdx {
 		t.Errorf("regclass(toast index OID) = %q, want %q", got, wantIdx)
 	}
 }

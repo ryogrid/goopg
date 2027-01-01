@@ -101,7 +101,7 @@ func (s *toastSet) value(toastRel uint32, ptr varatt.Pointer) (val []byte, ok bo
 func (t *txn) replay(in []Change) []Change {
 	hasToast := t.toast != nil
 	for i := 0; i < len(in) && !hasToast; i++ {
-		hasToast = catalog.IsToastRelOID(in[i].Rel.RelOid)
+		hasToast = catalog.IsToastFile(in[i].Rel.DBOid, in[i].Rel.RelOid)
 	}
 	if !hasToast {
 		return foldChanges(in)
@@ -111,7 +111,7 @@ func (t *txn) replay(in []Change) []Change {
 	}
 	out := make([]Change, 0, len(in))
 	for _, c := range in {
-		if catalog.IsToastRelOID(c.Rel.RelOid) {
+		if catalog.IsToastFile(c.Rel.DBOid, c.Rel.RelOid) {
 			if c.Kind == ChangeInsert {
 				t.toast.add(c)
 			}
@@ -174,7 +174,7 @@ func (p *PgOutput) newTupleExternal(rel *RelationDef, c Change, fill bool) exter
 		}
 		return old[i].Bytes, true, nil
 	}
-	toastRel := catalog.ToastRelOID(c.Rel.RelOid)
+	toastRel := catalog.ToastFileOf(c.Rel.DBOid, c.Rel.RelOid)
 	return func(col ColumnDef, ptr varatt.Pointer) (byte, []byte, error) {
 		val, ok, err := c.toast.value(toastRel, ptr)
 		switch {
@@ -216,7 +216,7 @@ func dropToast(leaf *RelationDef, c Change) {
 	if c.toast == nil || len(c.toast.values) == 0 || len(c.NewTuple) == 0 {
 		return
 	}
-	toastRel := catalog.ToastRelOID(c.Rel.RelOid)
+	toastRel := catalog.ToastFileOf(c.Rel.DBOid, c.Rel.RelOid)
 	// The walk's output is not used, and a tuple it cannot decode has
 	// already been reported by the encoder if it was published.
 	_, _ = encodePgoTupleMasked(leaf.Columns, c.NewTuple, nil, nil, func(_ ColumnDef, ptr varatt.Pointer) (byte, []byte, error) {

@@ -166,6 +166,15 @@ func beginTableRewriteIn(ctx *Context, tbl *catalog.Table, tablespace *uint32) (
 	w.newToast = ToastRelFor(w.newRel)
 	w.oldIndex, w.newIndex = ToastIndexFor(w.oldRel), ToastIndexFor(w.newRel)
 	w.hasToast = w.hasOld || catalog.TableHasToastRelation(tbl)
+	// A TOAST relation with an OID of its own keeps it, and it and its index
+	// get new files with numbers from the OID counter, as CLUSTER / VACUUM FULL
+	// swap the TOAST relation by content (swap_relation_files). M0150-0088.
+	if tbl.PGToastRelOID != 0 && w.hasToast {
+		w.newToast = newRelFileNumber(ctx, w.newToast)
+		w.newIndex = newRelFileNumber(ctx, w.newIndex)
+		RegisterToastRelOverride(w.newRel, w.newToast.RelOid)
+		RegisterToastIndexOverride(w.newRel, w.newIndex.RelOid)
+	}
 	// The values that are written to them get the OID and the settings of the table.
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		im.NoteRelfilenumber(w.newRel.DBOid, w.newRel.RelOid, tbl.OID)
@@ -252,6 +261,9 @@ func (w *tableRewrite) swap() error {
 		tbl.PGToastRelFileNode = w.newToast.RelOid
 	}
 	tbl.ToastIndexFileNode, tbl.HasToast = 0, w.hasToast
+	if tbl.PGToastRelOID != 0 && w.hasToast {
+		tbl.ToastIndexFileNode = w.newIndex.RelOid
+	}
 	ctx.invalidateHeapFillfactor()
 	if err := dropRelationStorage(ctx, w.oldRel, true); err != nil {
 		return err
