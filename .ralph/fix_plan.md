@@ -21963,12 +21963,16 @@ completion path.
     - Grammar: range\_opt\_value now yields the parsed type; newRangeOpt keeps a quoted value of a name option \(multirange\_type\_name, canonical, subtype\_diff, collation\) as written and marks it; CreateTypeStmt\.RangeMultirangeQuoted; checkRangeTypeNames skips the keyword / alias checks for it\. Goldens unchanged\.
     - Probe identical to PG 18\.3 \(9 statements, incl\. `"Mixed"` and unquoted `text`\); TestRangeMultirangeTypeNameQuoting, TestPort\_RangeMultirangeTypeName\.
   - Movement: none — regress multirangetypes 17 / rangetypes 39 unchanged \(run in schedule order; multirangetypes alone gives 34 because rangetypes creates arrayrange\)\.
-- [ ] **M0150-0123 — a view's `\_RETURN` rule has no pg\_rewrite row and takes no OID** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+- [x] **M0150-0123 — a view's `\_RETURN` rule has no pg\_rewrite row and takes no OID** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a36
   - Proof: `create view v2 as select \* from u; select rulename from pg\_rewrite where ev\_class = 'v2'::regclass` — PG returns `\_RETURN` \(DefineQueryRewrite, OID drawn right after the view's rowtype\); goopg returns no row, and the next relation's OID is 2 lower than PG's per view created before it \(probe: v2 − v = 10 on goopg, 12 on PG, with one view and a TOAST\-bearing table between\)\.
   - Scope: execCreateView: allocate the rule OID after the rowtype and expose / persist the pg\_rewrite row for every view \(writeViewRewriteRow already exists for the canonical case\); TOAST OIDs are M0150\-0088\.
+  - 2027\-01\-02 \(done\): at 8235f91f5 the rule OID was already drawn after the rowtype \(OID gaps match PG\) and the heap row written, but the pg\_rewrite view listed user rules only\. catalog\.Table\.ViewRuleOID / ViewRuleAction record the row \(writeViewRewriteRow; the OID is kept when a re\-sync rewrites the row, as a rename does in PG; the restart reload restores both from the heap\); PGRewriteRowsForDBOid lists a \_RETURN row per view and matview\.
+    - Probe identical to PG 18\.3 \(rule = view OID \+ 3, rename keeps it, DROP removes it, matview, restart\); TestPort\_ViewReturnRule; pg\_dump ports and view ports pass\.
+    - Found on the way: M0150\-0163 \(views have no pg\_depend rows: a dump orders a matview before the views it reads — also at HEAD\)\.
+  - Movement: regress create\_view 346→345 \(this change\); matview 79→31 is inventory catch\-up \(31 on a HEAD build\)\.
 - [ ] **M0150-0124 — temp relations' pg\_class heap rows name public; the rowtype names hand\-off map keeps an entry per dropped relation** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22229,6 +22233,12 @@ completion path.
   Origin: M0150\-0119
   - Proof: regress polymorphism: `create function anyctest\(anycompatible\) returns anycompatiblemultirange as $$ select $1 $$ language sql` succeeds on goopg; PG 18\.3 raises 42P13 `cannot determine result data type` with DETAIL `A result of type anycompatiblemultirange requires at least one input of type anycompatiblerange or anycompatiblemultirange\.` \(5 such statements in the case\)\. The leftover functions then make later calls `anyctest\(variadic array\[11, 12\]\)` fail `is not unique`\.
   - Scope: pg\_proc\.c / funcapi\.c check\_valid\_polymorphic\_signature at CREATE FUNCTION \(and CREATE AGGREGATE\), with its DETAIL variants per result pseudo\-type\.
+- [ ] **M0150-0163 — views and matviews have no pg\_depend rows, so pg\_dump orders a matview before the views it reads and the dump does not restore** \(filed 2027\-01\-02 by M0150\-0123; S2 — unrestorable dump; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0123
+  - Proof: `create table t\(a int\); create view v1 as select a from t; create view v2 as select a from v1 where a > 0; create materialized view m1 as select \* from v2;` then pg\_dump: `CREATE MATERIALIZED VIEW public\.m1` comes first and a restore into PG 18\.3 fails `relation "public\.v2" does not exist` \(probe 2027\-01\-02, same at HEAD 8235f91f5 before M0150\-0123\)\. goopg's pg\_depend has only the rowtype / array rows, no rule rows\.
+  - Scope: DefineQueryRewrite's recordDependencyOnExpr for the rule \(normal dependencies of pg\_rewrite \_RETURN on every relation / column / function the query references\) and the rule's internal dependency on its view; pg\_dump's BuildArchiveDependencies reads them through the rule row M0150\-0123 now exposes\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

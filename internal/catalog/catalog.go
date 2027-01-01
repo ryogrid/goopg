@@ -843,6 +843,12 @@ type Table struct {
 	// startup by loadViewsFromHeap (canonical ev_action ⇒ true). False for
 	// matviews and every system/information_schema virtual relation.
 	RuleIsCanonical bool
+	// ViewRuleOID and ViewRuleAction are the pg_rewrite row of a view's or
+	// matview's _RETURN rule (DefineQueryRewrite): its OID, kept across a
+	// rename, and its ev_action as stored. pg_rewrite shows the row. 0 before
+	// the row is written. M0150-0123.
+	ViewRuleOID    uint32
+	ViewRuleAction string
 
 	// ForeignDroppedColumn marks a table with a column that a PostgreSQL server
 	// dropped (pg_attribute.attisdropped). Its rows still have the column, and
@@ -13190,7 +13196,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2618,
 	}
-	// The query of a view is not among the rows.
+	// A view's query is its _RETURN rule row (M0150-0123).
 	pgRewrite.rowsFor = func(c *InMemory) [][]string {
 		return c.PGRewriteRowsForDBOid(DefaultDBOid)
 	}
@@ -17248,8 +17254,20 @@ func (c *InMemory) PGRewriteRowsForDBOid(dbOid uint32) [][]string {
 	defer c.mu.RUnlock()
 	var out [][]string
 	for _, tbl := range c.ns(dbOid).tables {
-		if tbl == nil || len(tbl.Rules) == 0 {
+		if tbl == nil {
 			continue
+		}
+		if tbl.ViewRuleOID != 0 && (tbl.View != nil || tbl.IsMatView) {
+			out = append(out, []string{
+				fmt.Sprintf("%d", tbl.ViewRuleOID), // oid
+				"_RETURN",                          // rulename
+				fmt.Sprintf("%d", tbl.OID),         // ev_class
+				"1",                                // ev_type = CMD_SELECT
+				"O",                                // ev_enabled
+				"t",                                // is_instead
+				"<>",                               // ev_qual
+				cmp.Or(tbl.ViewRuleAction, "<>"),   // ev_action
+			})
 		}
 		for _, r := range tbl.Rules {
 			if r.OID == 0 {

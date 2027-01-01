@@ -101,7 +101,14 @@ func canonicalViewEvAction(ctx *Context, tbl *catalog.Table, sqlText string) (ev
 // ev_action forms by the leading "({" and rebuilds the view AST accordingly.
 func writeViewRewriteRow(ctx *Context, tbl *catalog.Table, evAction string) error {
 	rel := pgRewriteRel(ctx)
-	ruleOID := ctx.Catalog.AllocOID()
+	// The rule keeps its OID when the view is renamed or moved (the caller
+	// stamps the old row and writes it again); a new view draws one right
+	// after its rowtype, as DefineQueryRewrite does. M0150-0123.
+	ruleOID := tbl.ViewRuleOID
+	if ruleOID == 0 {
+		ruleOID = ctx.Catalog.AllocOID()
+	}
+	tbl.ViewRuleOID, tbl.ViewRuleAction = ruleOID, evAction
 	row := Row{
 		NewIntDatum(int64(ruleOID)),  // oid (rule OID; identity only)
 		NewStringDatum(viewRuleName), // rulename

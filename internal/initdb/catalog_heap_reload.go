@@ -1586,6 +1586,7 @@ func loadViewsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStat
 // relkind-tagged relation with View=nil), never failing startup.
 func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid uint32) error {
 	type rewriteRow struct {
+		oid      uint32
 		rulename string
 		evClass  uint32
 		evAction string
@@ -1601,6 +1602,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog xi
 				return nil, false, derr
 			}
 			return rewriteRow{
+				oid:      uint32(decoded[0].Int),
 				rulename: decoded[1].StringValue(),
 				evClass:  uint32(decoded[2].Int),
 				evAction: decoded[7].StringValue(),
@@ -1623,6 +1625,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog xi
 			tbl.Rules = append(tbl.Rules, r.rule)
 			continue
 		}
+		tbl.ViewRuleOID, tbl.ViewRuleAction = r.oid, r.evAction
 		sel, canonical, err := rebuildViewFromEvAction(r.evAction, func(oid uint32) *catalog.Table {
 			t, _, _ := tableOfHeapRow(cat, oid, heapDBOid)
 			return t
