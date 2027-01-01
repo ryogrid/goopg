@@ -3381,6 +3381,12 @@ func inputOfOtherType(ctx *Context, v Datum, from, typ catalog.Type) (Datum, err
 		case name == "cidr" && fromName == "inet":
 			return inetToCidr(v.StringValue())
 		default:
+			if !typ.IsArray {
+				// A scalar target: '{...}' is no array here (M0150-0129).
+				if d, ok, err := scalarNumericBraceIn(v, name, 0); ok {
+					return d, err
+				}
+			}
 			return evalCastTyped(v, valueTypeName(typ), from.Name, 0, ctx)
 		}
 	}
@@ -4355,6 +4361,10 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 		}
 		if isIntegerTypeName(tn) || isNumericType(tn) || isBoolTypeName(tn) ||
 			isTimeTypeName(tn) || strings.HasPrefix(tn, "time") || isIntervalTypeName(tn) {
+			// A scalar target: '{...}' is no array here (M0150-0129).
+			if d, ok, err := scalarNumericBraceIn(v, tn, 0); ok {
+				return d, err
+			}
 			return evalCast(v, typ.Name, 0, ctx)
 		}
 		if _, isRange := lookupRangeTypeForIO(tn, ctx); isRange || isMultirangeTypeName(ctx, tn) {

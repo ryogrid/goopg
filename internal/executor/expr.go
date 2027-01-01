@@ -19120,6 +19120,43 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 	return d, err
 }
 
+// scalarNumericBraceIn runs int2in / int4in / int8in / float4in / float8in on
+// a string that starts with '{' when an explicit cast names a scalar numeric
+// type. evalCast lets such a string through unchanged, because its callers
+// that store array columns pass the element type's name (M0097-0063); a
+// CastExpr's target carries its "[]", so here the value is a scalar and PG's
+// input function rejects it: `'{}'::int` and `j::text::int` over a json '{}'
+// raise 22P02. M0150-0129.
+func scalarNumericBraceIn(v Datum, target string, pos int) (Datum, bool, error) {
+	if v.Kind != KindString {
+		return Datum{}, false, nil
+	}
+	s := v.StringValue()
+	if len(s) == 0 || s[0] != '{' {
+		return Datum{}, false, nil
+	}
+	var d Datum
+	var err error
+	switch target {
+	case "int2", "smallint":
+		_, err = parseIntegerInput(s, "smallint", 16)
+	case "int4", "integer", "int":
+		_, err = parseIntegerInput(s, "integer", 32)
+	case "int8", "bigint":
+		_, err = parseIntegerInput(s, "bigint", 64)
+	case "float4", "real":
+		d, err = floatInDatumOrErr(s, 32, pos)
+	case "float", "float8", "double precision":
+		d, err = floatInDatumOrErr(s, 64, pos)
+	default:
+		return Datum{}, false, nil
+	}
+	if ee, ok := err.(*ExecError); ok {
+		ee.Pos = pos
+	}
+	return d, true, err
+}
+
 func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	if x.Elem != nil {
 		return evalArrayCoerce(ctx, x, v)
@@ -19349,7 +19386,12 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		// char(3) is rtrim1, as for the base. M0149-0001h1a47.
 		source = in.DomainBase
 	}
-	result, err := evalCastTyped(v, castTargetType, source, castErrPos(x), ctx)
+	var result Datum
+	if d, ok, ierr := scalarNumericBraceIn(v, castTargetType, castErrPos(x)); ok {
+		result, err = d, ierr
+	} else {
+		result, err = evalCastTyped(v, castTargetType, source, castErrPos(x), ctx)
+	}
 	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
 		return beyondTimestamps(v, TimeSubTimestampTZ), nil
 	}

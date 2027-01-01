@@ -138,6 +138,10 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 	if name == "interval" && len(typ.Args) > 0 { // the fields say how '3 4' is read
 		return applyIntervalCastTypmod(ctx, NewStringDatum(text), typ.Args[0], pos)
 	}
+	// typ is no array here, so '{...}' is a scalar's text (M0150-0129).
+	if d, ok, err := scalarNumericBraceIn(NewStringDatum(text), name, pos); ok {
+		return d, err
+	}
 	return evalCast(NewStringDatum(text), name, pos, ctx)
 }
 
