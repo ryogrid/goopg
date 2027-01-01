@@ -769,6 +769,13 @@ Loop rule:
 placeholder is a comment, not a checkbox, so the plan-complete exit
 heuristic stays live.)
 
+- [x] testport/TestPort\_RegressSuite — case `rules` over its differing\-lines ratchet, 2679 against 2600 \(AI\-20270101\-050132\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/rules' \./internal/testport/`\)\.
+  - Reproduced at HEAD 308ea8ec7: 2679\. Cause 7432f9ef8 \(M0150\-0075\): `SELECT viewname, definition FROM pg\_views WHERE schemaname = 'pg\_catalog'` failed with 42P01 at the ratchet commit 6ca204355 and now lists PG's 80 pg\_catalog views by name with NULL definitions \(M0150\-0148\)\.
+    - pg\-regress\-runner on both builds: expected\-side lines 2020 → 2020 \(mismatch unchanged\), goopg\-side 584 → 661 = 80 `name|` rows − 3 error lines; the ratchet counts both sides\.
+  - 2027\-01\-01 \(done\): pin raised to 2679 in internal/testport/testdata/regress\_differing\_lines\.csv; M0150\-0148's system\-view definitions will turn the 80 lines into matches and lower it again\.
+  - Movement: regress rules 2104 → 2104 \(no expected\-side change\)\.
+- [ ] testport/TestPort\_Scripts010Clusterdb — FAIL \(AI\-20270101\-050132\-002; repro: `go test \-v \-run '^TestPort\_Scripts010Clusterdb$' \./internal/testport/`\)\.
+- [ ] testport/TestPort\_TypeScripts — subtest range\_subtype fails \(AI\-20270101\-050132\-003; repro: `go test \-v \-run '^TestPort\_TypeScripts$' \./internal/testport/`\)\.
 - [x] testport/TestE2E\_LogicalMessageReachesPgRecvlogical — the test itself is flaky \(AI\-20261214\-013440\-001; repro: `go test \-v \-count=3 \-run '^TestE2E\_LogicalMessageReachesPgRecvlogical$' \./internal/testport/`\)\.
   - Reproduced 1 of 3 at fefc9f308. The stream is right: BEGIN, message, COMMIT. The test looks for a byte C between the BEGIN and the message, and the commit timestamp inside BEGIN sometimes holds 0x43.
   - Fix: BEGIN is 21 bytes and pg\_recvlogical adds a newline, so check that the byte 22 before the message header is B, instead of searching.
@@ -21968,6 +21975,7 @@ completion path.
   Parent: none
   Origin: M0150-0075
   - pg\_views lists the 145 initdb views \(pg\_catalog, information\_schema\) with a NULL definition; PG 18.3 prints each one's pg\_get\_viewdef \(the rules regress block `SELECT viewname, definition FROM pg\_views WHERE schemaname = 'pg\_catalog'` expects them\)\. goopg computes those views as virtual tables and keeps no stored query\.
+  - The 80 pg\_catalog rows with NULL definitions raised the `rules` ratchet to 2679 \(M\-NIGHTLY AI\-20270101\-050132\-001\); lower internal/testport/testdata/regress\_differing\_lines\.csv when the definitions land\.
   - information\_schema\.views columns are text, not the sql\_identifier / character\_data / yes\_or\_no domains \(pg\_typeof differs\)\.
   - pg\_relation\_is\_updatable\(regclass, bool\) and pg\_column\_is\_updatable raise 42883; optimizer\.RelationIsUpdatable already computes the first with include\_triggers false \(the true case needs the INSTEAD OF trigger events too\)\.
   - A foreign table counts as supporting every event; postgres\_fdw's updatable server / table option is not consulted \(postgresIsForeignRelUpdatable\)\.
