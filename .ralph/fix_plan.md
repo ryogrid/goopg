@@ -21606,12 +21606,15 @@ Movement: none — fixed earlier by owner work; pin only\.
     - Closed with \(b\) as the kept difference in docs/design/postgres\-fdw/22\-toast\.md §3, \(c\) under the no\-upgrade\-path rule, and \(d\) — the stale Table\.PGToastRelOID comment — left for the next change to internal/catalog/catalog\.go \(ledger\)\.
   - Movement: none — identity change; 34 TOAST\-related regress cases unchanged\.
 
-- [ ] **M0150-0089 — a goopg standby of a PG primary does not register the primary's indexes in its catalog** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
+- [x] **M0150-0089 — a goopg standby of a PG primary does not register the primary's indexes in its catalog** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0029g
   - On a goopg standby of a PG 18\.3 primary, `CREATE TABLE large\(id serial primary key, …\)` makes `large` visible but `large\_pkey` never appears in the standby's pg\_class \(pg\_relation\_filenode\('large\_pkey'\) → relation does not exist\)\. RefreshCatalogAfterReplay reloads tables, types, routines, sequences, publications — no indexes \(loadUserIndexesFromHeap runs only at startup\)\. Queries still answer by sequential scan; index scans, `\\d`, and index\-dependent features on the standby do not see the index\.
   - Resume: internal/initdb/catalog\_heap\_reload\.go RefreshCatalogAfterReplay — add a replay\-mode index reload \(pg\_index \+ pg\_class relkind 'i'\) with relfilenode refresh as for tables\.
+  - 2027\-01\-01 \(done, stale\): fixed by 2015221ed \(P14\-95, 2026\-12\-25, "a running standby follows every change of the catalogs"\)\. Probe tmp/m0150\-0089/probe\.sh at af08784dc \(PG 18\.3 primary :5535 → goopg standby :5536\): large\_pkey / large\_a / pre\_v are in the standby's pg\_class and pg\_index with the primary's relfilenodes, an index scan on large\_pkey answers, and CREATE INDEX / DROP INDEX / REINDEX replay into the catalog\.
+    - Pin exists: TestPort\_StandbyCatalogChanges/pg18\-primary\-goopg\-standby \(created / reindexed indexes in pg\_index\), PASS at af08784dc\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0090 — a goopg standby's pg\_class\.relfilenode shows the OID after the primary rewrote the table** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
   Kind: impl
   Parent: none
