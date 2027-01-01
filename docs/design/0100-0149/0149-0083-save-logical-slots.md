@@ -127,3 +127,22 @@ After the fix, 038 passed 20 of 20 runs with no delay: all 60 pairing runs were 
 
 Test: TestShutdownCheckpointLimitsSavedSlots. It checks that the limit is set before the record is written, that a
 confirmation past it is not saved, and that a late one below it is. It fails without the limit.
+
+## Lazy saves of confirmations \(2027\-01\-02, AI\-20270102\-000001\-005\)
+
+M0149\-0056d gave goopg subscribers durable origin progress, so the reason above for saving every confirmation is
+gone. `Slots.AdvanceLogicalFeedback` now follows `LogicalConfirmReceivedLocation`:
+
+- A confirmation that moves only `confirmed_flush_lsn` changes memory and sets the slot's `dirty` flag.
+- A move of `restart_lsn` or `catalog_xmin` is saved at once, as before.
+- Every checkpoint calls `Slots.SaveDirty` \(`Checkpointer.SetSaveSlotsFn`, the `CheckPointReplicationSlots` step of
+  `CheckPointGuts`\); the shutdown checkpoint calls it after `LimitSavedLSNs`, so the limit above still holds.
+
+Why it mattered: while no transaction is pending, a PG apply worker reports flush = its receive position
+\(`get_flush_position`\), so during a streamed transaction every reply moved `confirmed_flush_lsn`. With fsync on, one
+slot save per reply held a PG subscriber's catch\-up back by tens of seconds \(32 s → 0\.3 s by hand;
+TestPort\_Subscription015Stream goopg\-publisher\-pg18\-subscriber 310 s → 9 s\).
+
+Still not ported \(ledger\): `last_saved_confirmed_flush` / `last_saved_restart_lsn`, the restartpoint's call of
+`CheckPointReplicationSlots`, and the decoder commit path and physical feedback \(`AdvanceConfirmedFlushLSN`\), which
+still save on every change. Test: TestConfirmationSavedAtCheckpoint.
