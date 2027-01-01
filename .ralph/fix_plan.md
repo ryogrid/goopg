@@ -21749,12 +21749,15 @@ completion path.
   - Scope: hold per \(key, session, mode\) with lock\.c conflict rules for ShareLock/ExclusiveLock, wake order, and one pg\_locks row per holder\.
   - 2027\-01\-02 \(done, stale\): fixed by 920b8494e \(P17\-136, 2026\-12\-28\)\. Probe at b09db9c36: three sessions hold pg\_advisory\_lock\_shared\(1\) at once, pg\_locks lists three granted ShareLock rows, pg\_try\_advisory\_lock\(1\) is false\. Pin: TestPort\_RowLockDeadlock "shared advisory lock, then exclusive" \(two sessions hold the shared lock together\) PASS\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0103 — a cancelled or timed\-out advisory lock wait returns NULL instead of raising** \(filed 2026\-12\-19 by M0095\-0004i11; nearby, not worked\)
+- [x] **M0150-0103 — a cancelled or timed\-out advisory lock wait returns NULL instead of raising** \(filed 2026\-12\-19 by M0095\-0004i11; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004i11
   - Proof: internal/executor/expr\.go evalAdvisoryLock turns a context error from the blocking acquire into a NULL result \(\"step timed out or runner aborted\"\)\. PG's ProcSleep raises 57014 \(\"canceling statement due to user request\" / \"… due to statement timeout\" / \"… due to lock timeout\"\), so `SELECT pg_advisory_lock(1)` under statement\_timeout or lock\_timeout, or a pg\_cancel\_backend, must error, not return a row\. Found by code reading\.
   - Scope: map the context error with lockWaitCancelError \(and honour lock\_timeout in the advisory wait\); check the isolation runner's step cancellation still works\.
+  - 2027\-01\-02 \(done, stale\): at eb95d3fea an advisory lock wait ends with 55P03 "canceling statement due to lock timeout" \(exclusive and shared\), 57014 "… due to statement timeout" and, on pg\_cancel\_backend, 57014 "… due to user request" — no NULL row\. Fixed by later work \(likely 920b8494e, P17\-136\)\.
+    - Pin added: TestPort\_AdvisoryLockWaitCancel\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0104 — initdb: an unrecognized option is reported as \"no data directory specified\"** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
   Kind: impl
   Parent: none
