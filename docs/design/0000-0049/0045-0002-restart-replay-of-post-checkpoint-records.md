@@ -73,7 +73,7 @@ truncated WAL streams (segments before `startLSN` are not read).
 
 ## 4. Where the recovery driver runs
 
-`recoverFromWAL` runs in `cmd/goopg/main.go::runStart` (or
+`recoverFromWAL` runs in `internal/goopgmain/main.go::runStart` (or
 `internal/server/server.go::startBackends` — wherever the WAL
 writer is wired up at startup) **after** `detectWritePos` returns
 and **before** the listener accepts connections. Order:

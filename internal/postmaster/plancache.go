@@ -69,6 +69,7 @@ type cachedPlan struct {
 	epoch uint64
 	// valueFree is optimizer.PlanIgnoresValues(node).
 	valueFree bool
+	total     *executor.PlanTotal
 }
 
 type resultFields struct {
@@ -197,7 +198,7 @@ func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
 	if pc.personal != nil && pc.personal() {
 		return
 	}
-	e := cachedPlan{node, optimizer.PlanRelations(node), epoch, optimizer.PlanIgnoresValues(node)}
+	e := cachedPlan{node, optimizer.PlanRelations(node), epoch, optimizer.PlanIgnoresValues(node), executor.NewPlanTotal(node)}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()

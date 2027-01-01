@@ -219,8 +219,14 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// information_schema.sequences mirrors the pg_sequences branch
 			// above. M0122-0007 4e follow-up 35.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, InformationSchemaSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), ctx.Catalog))
+		} else if rows, ok := viewCatalogViewRows(ctx, tbl); ok {
+			// pg_views / pg_matviews / information_schema.views list the
+			// connecting database's views with pg_get_viewdef. M0150-0075.
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_user_mappings" && ctx != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, userMappingsViewRows(ctx))
+		} else if tbl.Name == "pg_subscription_rel" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.PubSub != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, subscriptionRelViewRows(ctx))
 		} else if rows, ok := publicationViewRows(ctx, tbl.Name); ok {
 			// pg_publication_rel / _namespace / _tables, per database too.
 			// M0149-0115.

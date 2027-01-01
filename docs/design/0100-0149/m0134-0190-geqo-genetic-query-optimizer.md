@@ -5,7 +5,7 @@
 **IMPLEMENTED and MERGED** — not a draft. The implementation landed in
 `internal/optimizer/geqo.go` (commit `7609d15ef`), wired at
 `relfromjoinlist.go:searchOneProblem` (`GeqoEnabled() && len(items) >=
-GeqoThreshold()`), with the GUC bridge in `cmd/goopg/main.go` and wiki
+GeqoThreshold()`), with the GUC bridge in `internal/goopgmain/main.go` and wiki
 documentation in `docs/wiki/modules/optimizer.md`.
 
 Both required agent reviews were performed and are recorded in
@@ -66,7 +66,7 @@ this one.
 
 The existing `geqo*` GUCs in `defaults.go` are currently no-op stubs. The
 implementation makes **`geqo`** and **`geqo_threshold`** live (bridged to
-process-global atomics via `OnChange` in `cmd/goopg/main.go`, the same pattern
+process-global atomics via `OnChange` in `internal/goopgmain/main.go`, the same pattern
 as `enable_memoize`): `geqo` (bool, default on) and `geqo_threshold` (int,
 default 12) control whether GEQO is used.
 
@@ -186,7 +186,7 @@ that range); widening the RelSet representation is a separate task.
 | File | Change |
 |---|---|
 | `internal/optimizer/relfromjoinlist.go` | `searchOneProblem` routes to `geqoSearch` when `GeqoEnabled() && len(items) >= GeqoThreshold()`, instead of the DP `joinSearch`. |
-| `cmd/goopg/main.go` | GUC bridge: `SET geqo = off\|on` → `SetGeqoEnabled`, `SET geqo_threshold = N` → `SetGeqoThreshold` (same pattern as `enable_memoize`). |
+| `internal/goopgmain/main.go` | GUC bridge: `SET geqo = off\|on` → `SetGeqoEnabled`, `SET geqo_threshold = N` → `SetGeqoThreshold` (same pattern as `enable_memoize`). |
 | `docs/wiki/modules/optimizer.md` | Document GEQO integration. |
 
 ## Acceptance criteria

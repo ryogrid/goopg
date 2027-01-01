@@ -52,7 +52,7 @@ seam keeps the server package agnostic of the receiver/replayer
 goroutines: `cmd/goopg start` is the only caller that knows how
 those are wired.
 
-### `cmd/goopg/standby.go` — `standbyController`
+### `internal/goopgmain/standby.go` — `standbyController`
 
 New file. Owns the receiver + replayer goroutines for the lifetime
 of a standby-mode `goopg start`. Constructed via `startStandby`,
@@ -84,7 +84,7 @@ promoting", and post-completion calls return nil.
 shutdown path: it cancels both contexts (no-op after Promote ran)
 and waits for the goroutines to exit before main returns.
 
-### `cmd/goopg/main.go` — wire-up
+### `internal/goopgmain/main.go` — wire-up
 
 `startStandbyReplayer` now returns the `*wal.StreamReplayer` it
 constructs so `standbyController` can poll its `ApplyLSN`. The
@@ -96,7 +96,7 @@ runStart function:
 - Calls `sc.Close()` on shutdown (mirroring the existing checkpointer
   cancel pattern).
 
-### `cmd/goopg/main.go` — `runPromote` CLI
+### `internal/goopgmain/main.go` — `runPromote` CLI
 
 New subcommand. Reads `<DataDir>/postmaster.pid`, sends `PROMOTE`
 over the control socket with a generous client-side timeout (default
@@ -112,7 +112,7 @@ verbatim.
   `ERR promote not configured`.
 - `TestPromoteHandlerError` — handler errors propagate verbatim.
 
-`cmd/goopg/standby_test.go` (new) exercises the controller end-to-
+`internal/goopgmain/standby_test.go` (new) exercises the controller end-to-
 end against a real `initdb`-prepared data directory:
 - `TestStandbyControllerPromoteRemovesSignal` — Promote on an idle
   standby removes `standby.signal`, flips `Runtime.Standby` to

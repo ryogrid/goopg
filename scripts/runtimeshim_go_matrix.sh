@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # runtimeshim_go_matrix.sh — verify the //go:linkname bindings in
-# internal/port/runtimeshim against every Go toolchain present on the host.
+# internal/port/runtimeshim and internal/port/gls against every Go toolchain present on the host.
 #
 # The runtimeshim package binds three primitives to runtime/sync internal
 # symbols via //go:linkname (per docs/design/perf-optimize/08-runtime-internals.md
 # §8). The build-tag pair on each `*_linkname.go` file expressly enumerates
 # the *tested* Go minors. When a new Go minor lands, the maintainer must
 # (a) verify the linkname targets still link and behave, and (b) bump the
-# upper bound on the build tag from `!go1.27` to `!go1.28` (or introduce a
+# upper bound on the build tag from `!go1.28` to `!go1.29` (or introduce a
 # new file gated on the new minor if the runtime symbol moved).
 #
 # This script runs the per-primitive test suite under every Go toolchain
@@ -74,7 +74,7 @@ for tc in "${TOOLCHAINS[@]}"; do
   ver="$("$tc" version 2>/dev/null || echo "unknown")"
   echo "=== $tc ($ver) [linkname] ==="
 
-  if "$tc" test -race -count=1 ./internal/port/runtimeshim/...; then
+  if "$tc" test -race -count=1 ./internal/port/runtimeshim/... ./internal/port/gls/...; then
     SUMMARY+=("$tc linkname: PASS ($ver)")
   else
     SUMMARY+=("$tc linkname: FAIL ($ver)")

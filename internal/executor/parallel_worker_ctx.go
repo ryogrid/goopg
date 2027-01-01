@@ -91,6 +91,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	limits := leader.limits()
 	w.WorkMem = limits.WorkMem
 	w.StatsTarget = limits.StatsTarget
+	w.JitSettings, w.jit = limits.Jit, leader.jit
 	w.DataDir = leader.DataDir
 	w.CurrentDatabase = leader.CurrentDatabase
 	w.CurrentDatabaseOid = leader.CurrentDatabaseOid
@@ -292,10 +293,12 @@ func NewPortalContext(stmt *Context) *Context {
 	p := *stmt
 	p.portal = true
 	p.tempFiles = newTempFileRegistry()
+	p.jits = &jitContexts{}
 	p.SubPlanHandles = nil
 	p.scanOwners = nil
 	p.begunScans = nil
 	p.startedCTEs = nil
+	p.jit = nil
 	p.Notices = nil
 	p.NoticesWithDetail = nil
 	p.Warnings = nil

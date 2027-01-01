@@ -44,7 +44,7 @@ the writer advances. `TestRecordIteratorStartLSNSkipsExisting` and
 the (now-added) `TestRecordIteratorAnchorAtTailBlocks` exercise
 both arms of this convention.
 
-`startStandbyReplayer` and `startWalreceiver` in `cmd/goopg/main.go`
+`startStandbyReplayer` and `startWalreceiver` in `internal/goopgmain/main.go`
 passed `rt.WAL.WrittenLSN()` directly, which made the iterator
 anchor *inside* the last record on disk (offset `WrittenLSN()-1`).
 `readOneAt` would read 24 bytes starting at the last data byte of
@@ -60,7 +60,7 @@ instead of the post-restart tail.
 
 ## Fix
 
-Two single-call-site fixes in `cmd/goopg/main.go`:
+Two single-call-site fixes in `internal/goopgmain/main.go`:
 
 1. `startStandbyReplayer`: anchor the iterator at `WrittenLSN()+1`
    (block at tail). The replayer's `applyLSN` baseline stays at

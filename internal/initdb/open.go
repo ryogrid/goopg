@@ -52,7 +52,7 @@ type Runtime struct {
 	ReachedTarget  *xlog.StopEval
 	RedoLastRec    uint64
 	RedoConsistent bool
-	// RedoTimelines is what that redo followed in archive recovery, and RedoTLI
+	// RedoTimelines is what that redo followed, and RedoTLI
 	// the timeline at RedoEnd. nil and 0 if there was no such redo.
 	RedoTimelines *xlog.RecoveryTimelines
 	RedoTLI       uint32
@@ -743,6 +743,20 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		if cd.CheckPointCopyThisTLI != 0 && !labelLeft {
 			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, opts.RestoreCommand, opts.RecoveryTimeline, cd)
+			if err != nil {
+				_ = mgr.Close()
+				return nil, fmt.Errorf("goopg: %w", err)
+			}
+		}
+	}
+	if abs != "" && !startStandby && !startRecovery && !labelLeft {
+		// Crash recovery follows the history of pg_control's timeline
+		// (validateRecoveryParameters: recoveryTargetTLI is the larger of the
+		// checkpoint's and minRecoveryPoint's). pg_wal can have segments of
+		// others: after a promotion with recovery_target_timeline = 1, those of
+		// a timeline 2 that is no ancestor.
+		if cd, cerr := control.ReadControlFile(abs); cerr == nil && cd != nil && cd.CheckPointCopyThisTLI != 0 {
+			redoOpts.Timelines, err = xlog.ResolveRecoveryTimelines(opts.RecoveryContext, abs, nil, xlog.TargetTimeline{Goal: xlog.TargetTimelineCurrent}, cd)
 			if err != nil {
 				_ = mgr.Close()
 				return nil, fmt.Errorf("goopg: %w", err)
@@ -1659,7 +1673,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// parent links back into memory before any query can run; SetSubxactMap makes
 	// the Manager route all subxact registration/resolution through it. Unlike PG
 	// (which zeroes pg_subtrans on startup) goopg restores it for durable subxact
-	// resolution by an attached standby / 2PC / post-backend-exit readers.
+	// resolution by an attached standby / 2PC / post-backend-exit readers. The
+	// links of xids that recovery gives out again go below (ClearFrom).
 	subxactMap := transam.NewSubxactMap()
 	if err := subxactMap.EnablePersistence(filepath.Join(abs, "pg_subtrans")); err != nil {
 		_ = pool.Close()
@@ -2069,6 +2084,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if highClogXID := clog.HighestKnownXID(); highClogXID > 0 {
 		txnMgr.SetNextXID(highClogXID + 1)
 	}
+	// The next xid is known now. pg_subtrans can have links for it and later
+	// ones, of transactions whose WAL a crash has taken (StartupSUBTRANS).
+	if err := subxactMap.ClearFrom(txnMgr.NextXID()); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: clear pg_subtrans: %w", err)
+	}
 	loader := &catalogLoader{dataDir: abs, mgr: mgr, pool: pool, cat: cat, clog: clog, timeZone: opts.TimeZone}
 	if err := loader.loadRelations(); err != nil {
 		_ = pool.Close()
@@ -2196,7 +2219,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// never updated afterward: unlike a client backend, a background
 	// worker has no per-session `SET track_io_timing` to react to.
 	//
-	// Previously cmd/goopg/main.go registered a "cp-0" backend via
+	// Previously internal/goopgmain/main.go registered a "cp-0" backend via
 	// act.Register (the regular, numeric-PID-keyed path), which silently
 	// collided with walProcNum: procNumForPID treats every non-numeric PID
 	// as bgBase, the exact slot RegisterBackground(WalWriterIdx, ...)
@@ -2311,7 +2334,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// while pg_wal held segments named for timeline 2 — a real PG then
 		// PANICs "could not locate a valid checkpoint record". The pool is
 		// the right source for full_page_writes because that is where the
-		// runtime GUC lands (cmd/goopg/main.go, Pool.SetFullPageWrites),
+		// runtime GUC lands (internal/goopgmain/main.go, Pool.SetFullPageWrites),
 		// mirroring upstream's Insert->fullPageWrites sample.
 		TimelineIDFn:     walWriter.TimelineID,
 		FullPageWritesFn: pool.FullPageWrites,
@@ -2650,6 +2673,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// information_schema.sequences: standard SQL view of sequence metadata.
 	// M0097-0068.
 	if err := registerInformationSchemaSequencesView(cat); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+
+	// pg_views, pg_matviews, information_schema.views. M0150-0075.
+	if err := registerViewCatalogViews(cat); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()

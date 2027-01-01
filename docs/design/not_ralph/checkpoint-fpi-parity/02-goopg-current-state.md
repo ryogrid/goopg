@@ -104,7 +104,7 @@ Startup seeding: `initdb.Open` reads pg_control and calls
   `BootVal: "on"`, ContextSigHup) [PG: default true xlog.c:123].
 * Runtime plumbing: `Pool.SetFullPageWrites/FullPageWrites`
   (bufpool.go:993-997); applied once at startup from the registry in
-  cmd/goopg/main.go:777-779; the checkpointer samples the live value into
+  internal/goopgmain/main.go:777-779; the checkpointer samples the live value into
   every checkpoint record + pg_control via `FullPageWritesFn`
   (checkpointer.go:166-174, :852-863, :943-948).
 * Suppression semantics match upstream: with FPW off none of the three emit

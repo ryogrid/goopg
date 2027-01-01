@@ -26,7 +26,7 @@ Hot-fire sites (per Explore audit):
 The Registry + PID returned by `LookupGoroutine` are known at
 goroutine-registration time:
 
-- `cmd/goopg/main.go:471` — checkpointer registers
+- `internal/goopgmain/main.go:471` — checkpointer registers
   `(act, cpPID)`.
 - `internal/server/server.go:578` — `acceptLoop.func1`
   per-connection goroutine registers `(reg, pidStr)`.
@@ -78,7 +78,7 @@ The hooks that fire while inside the WAL writer's goroutine
 `act` and the literal PID `"wal-writer-0"`.
 
 Same for the checkpointer hooks at lines 890, 895 (the
-checkpointer's PID is `cpPID` set at `cmd/goopg/main.go:471`,
+checkpointer's PID is `cpPID` set at `internal/goopgmain/main.go:471`,
 known when `Open()` is called).
 
 **Phase 3 — Client-driven Manager / Pool / AIO hooks:**

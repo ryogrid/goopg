@@ -2,6 +2,7 @@
 #
 # Typical flow:
 #   make build      # compile ./bin/goopg
+#   make build-jit  # compile ./bin/goopg-jit, the server with the LLVM JIT (optional)
 #   make init       # create a data directory under $(DATA_DIR)
 #   make start      # launch the server in the background, logging to $(LOG_FILE)
 #   make psql       # open psql against the running server
@@ -23,6 +24,7 @@ HBA_FILE      ?=
 LOG_FILE      ?= $(REPO_ROOT)/tmp/goopg.log
 PID_FILE      := $(DATA_DIR)/postmaster.pid
 GOOPG_BIN     := $(REPO_ROOT)/bin/goopg
+GOOPG_JIT_BIN := $(REPO_ROOT)/bin/goopg-jit
 
 # Memory-cap wrapper (OOM containment — see scripts/goopg-test-run.sh and the
 # "Memory-capped execution" section of .ralph/AGENT.md). Confines a goopg run
@@ -43,11 +45,12 @@ PSQL_USER     ?= postgres
 # Wrap shell invocations with the in-tree PostgreSQL paths.
 ENV_PREFIX = PATH="$(PG_BIN_DIR):$$PATH" LD_LIBRARY_PATH="$(PG_LIB_DIR):$$LD_LIBRARY_PATH"
 
-.PHONY: help build init start goopg-test-server stop restart psql status clean clean-data print-env install-hooks ralph-state-check ralph-state-repair ralph-state-guard fix-plan-order-check ralph-metrics check-testport-inventory regen-testport bench-build bench-build-optimized pgo-profile pgbench-compare pgbench-compare-matrix pgbench-compare-report plan-snapshot-build plan-snapshot-capture plan-diff plan-gate runtimeshim-matrix race-gate parity-dashboard nightly-batch ea-ratchet ea-ratchet-repin ledger-triage
+.PHONY: help build build-jit init start goopg-test-server stop restart psql status clean clean-data print-env install-hooks ralph-state-check ralph-state-repair ralph-state-guard fix-plan-order-check ralph-metrics check-testport-inventory regen-testport bench-build bench-build-optimized pgo-profile pgbench-compare pgbench-compare-matrix pgbench-compare-report plan-snapshot-build plan-snapshot-capture plan-diff plan-gate runtimeshim-matrix race-gate parity-dashboard nightly-batch ea-ratchet ea-ratchet-repin ledger-triage
 
 help:
 	@echo "goopg lifecycle targets:"
 	@echo "  make build           Build ./bin/goopg from ./cmd/goopg."
+	@echo "  make build-jit       Build ./bin/goopg-jit, the server with the LLVM JIT; fails without LLVM 23 (scripts/setup-llvm23.sh)."
 	@echo "  make init            Initialize data directory at DATA_DIR."
 	@echo "  make start           Start the server in the background, memory-capped (logs to LOG_FILE)."
 	@echo "  make goopg-test-server  Run the server in the foreground inside the memory-cap cgroup scope."
@@ -56,7 +59,7 @@ help:
 	@echo "  make psql            Connect to the running server with the in-tree psql."
 	@echo "  make status          Show whether a postmaster.pid exists in DATA_DIR."
 	@echo "  make clean-data      Remove DATA_DIR (after stopping)."
-	@echo "  make clean           Remove DATA_DIR and the goopg binary."
+	@echo "  make clean           Remove DATA_DIR and the goopg binaries."
 	@echo "  make print-env       Print the PATH/LD_LIBRARY_PATH this Makefile uses."
 	@echo "  make install-hooks   Enable the committed git hooks (.githooks): pgbench CI-parity pre-commit gate."
 	@echo "  make ralph-state-check  Validate .ralph/status.json and .ralph/progress.json consistency."
@@ -94,6 +97,13 @@ build:
 	else \
 		GOAMD64=$(GOAMD64) go build -o "$(GOOPG_BIN)" ./cmd/goopg; \
 	fi
+
+# The same server with the LLVM JIT provider, from the nested module jit/
+# (docs/design/jit/). `build` and everything that depends on it need no LLVM.
+# The script stops with an error that names what is missing: LLVM 23, a library
+# that libLLVM needs, or a C/C++ compiler.
+build-jit:
+	GOAMD64=$(GOAMD64) "$(REPO_ROOT)/scripts/build-goopg-jit.sh" -o "$(GOOPG_JIT_BIN)"
 
 init: build
 	@mkdir -p "$(dir $(DATA_DIR))"
@@ -158,7 +168,7 @@ clean-data:
 	rm -rf "$(DATA_DIR)"
 
 clean: clean-data
-	rm -f "$(GOOPG_BIN)"
+	rm -f "$(GOOPG_BIN)" "$(GOOPG_JIT_BIN)"
 
 print-env:
 	@echo "PATH=$(PG_BIN_DIR):\$$PATH"

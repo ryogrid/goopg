@@ -399,7 +399,7 @@ through a live query context). `internal/testport/client_tools_port_test.go`'s
 `SET`-able), but the value gating the per-I/O wait-event hooks (`Pool.
 OnPinWait`/`OnPinDone`, and the AIO/data-file `OnReadWait`/`OnWriteWait`/
 `OnExtendWait`/`OnSyncWait` pairs, all in `internal/initdb/open.go`) was
-read exactly once at process boot (`cmd/goopg/main.go`'s `boolGUC` →
+read exactly once at process boot (`internal/goopgmain/main.go`'s `boolGUC` →
 `initdb.OpenOptions.TrackIOTiming`) and baked into whether those hooks were
 installed *at all*. A live `SET track_io_timing = on` updated the GUC
 registry but nothing re-read it — the hooks, if never installed at boot,
@@ -823,7 +823,7 @@ fabricated" rule). Three GUCs — `checkpoint_flush_after` (default 32),
 (`postgres/src/include/pg_config_manual.h`'s `DEFAULT_CHECKPOINT_FLUSH_AFTER`/
 `DEFAULT_BGWRITER_FLUSH_AFTER`/`DEFAULT_BACKEND_FLUSH_AFTER`, 0-256 range
 mirroring `WRITEBACK_MAX_PENDING_FLUSHES`=256), threaded through
-`initdb.OpenOptions`→`cmd/goopg/main.go`'s `intGUC` the same way
+`initdb.OpenOptions`→`internal/goopgmain/main.go`'s `intGUC` the same way
 `BgwriterMaxPages` already is (boot-time only, like most of this codebase's
 storage-tuning GUCs — no SIGHUP live-reload wiring in this slice).
 
@@ -1206,7 +1206,7 @@ the real `ActivityRegistry` wait-event clock instead of a plain
 in `pg_stat_activity`, not just `pg_stat_io`.
 
 **Bug found while closing this.** The checkpointer's activity-registry
-registration (`cmd/goopg/main.go`) called `act.Register(&activity.Backend{
+registration (`internal/goopgmain/main.go`) called `act.Register(&activity.Backend{
 PID: "cp-0", ...})` — the regular, numeric-PID-keyed path
 (`procNumForPID`). For a non-numeric PID, `procNumForPID` always returns
 `r.bgBase`: exactly the slot `RegisterBackground(WalWriterIdx, ...)`
@@ -1263,7 +1263,7 @@ textually identical: all three call `act.LookupTrackedGoroutine()` →
 `bgwriterWritebackStart`/`checkpointWritebackStart` local `time.Time` vars
 and their `opts.TrackIOTiming` closure-capture are gone.
 
-`cmd/goopg/main.go`'s checkpointer-goroutine launch no longer registers
+`internal/goopgmain/main.go`'s checkpointer-goroutine launch no longer registers
 `"cp-0"` itself (that duplicate call would have re-collided the pidMap
 entry back onto `bgBase`, undoing the fix) — registration and per-
 goroutine tracking now live entirely behind `CheckpointerConfig`'s

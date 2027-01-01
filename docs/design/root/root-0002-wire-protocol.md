@@ -227,7 +227,7 @@ permanently. Cancellation flow:
    return, then returns the original cancellation cause.
 
 The translation from POSIX signals to context cancellation lives in
-`cmd/goopg/main.go` (the `start` subcommand) — `internal/server` itself
+`internal/goopgmain/main.go` (the `start` subcommand) — `internal/server` itself
 neither imports `os/signal` nor knows about CLI flags.
 
 ### What this doc does NOT cover

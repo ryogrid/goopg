@@ -106,7 +106,7 @@ Two build-tagged files:
   ever called, matching the `command_fails` arm of the upstream test on
   syncfs-less builds.
 
-### CLI (`cmd/goopg/main.go`)
+### CLI (`internal/goopgmain/main.go`)
 
 `--sync-method <fsync|syncfs>` (string) and `--no-sync-data-files`
 (bool, long form only — upstream has no short form) registered on the
@@ -130,7 +130,7 @@ Two build-tagged files:
   - `--sync-method=syncfs` succeeds on Linux.
   - `resolveSyncMethod` table test: `""`/`fsync`/`syncfs` accepted,
     `bogus` → `unrecognized sync method`.
-- `cmd/goopg/main_test.go`: `init --sync-only --no-sync-data-files` and
+- `internal/goopgmain/main_test.go`: `init --sync-only --no-sync-data-files` and
   `init --sync-only --sync-method=syncfs` both exit 0 on a previously
   initialised dir; `--sync-method=bogus` exits 1 with the error text.
 

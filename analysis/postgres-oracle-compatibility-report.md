@@ -1,6 +1,6 @@
 # PostgreSQL Oracle Compatibility Report (M0060)
 
-Generated at: 2026-12-19T20:33:58+09:00
+Generated at: 2026-12-30T21:39:21+09:00
 
 Single authority: `docs/test-port/postgres-oracle-target-inventory.csv`.
 ## Inventory Snapshot
@@ -20,7 +20,7 @@ Single authority: `docs/test-port/postgres-oracle-target-inventory.csv`.
 
 | suite_id | pass | failed | not-tried | excluded | port | defer |
 | -------- | ---: | -----: | --------: | -------: | ---: | ----: |
-| client-tools-tap | 0 | 0 | 41 | 3 | 45 | 5 |
+| client-tools-tap | 0 | 0 | 30 | 3 | 56 | 5 |
 | contrib-suites | 0 | 0 | 0 | 0 | 0 | 63 |
 | isolation-specs | 119 | 1 | 0 | 0 | 0 | 1 |
 | modules-suites | 0 | 0 | 0 | 1 | 0 | 46 |

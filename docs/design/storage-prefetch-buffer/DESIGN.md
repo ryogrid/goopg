@@ -33,7 +33,7 @@ installed into the pool** — it is dropped when `Prefetch` returns. The
 following `Pin` of that block therefore does a full read anyway.
 
 An AIO engine *is* attached in production (`io_method` BootVal `"worker"`,
-`internal/utils/misc/defaults.go:683` → `cmd/goopg/main.go:445` →
+`internal/utils/misc/defaults.go:683` → `internal/goopgmain/main.go:445` →
 `internal/initdb/open.go:335`), so this is a genuine asynchronous submit, not
 a synchronous double-read; `Manager.PrefetchBlock`'s inline fallback
 (`internal/storage/smgr.go:204`) only fires with no engine attached. The one

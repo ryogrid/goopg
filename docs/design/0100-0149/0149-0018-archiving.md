@@ -47,7 +47,7 @@ Not done:
 ## Slice 2 \(0018b, landed\): a standby restoring from the archive
 
 - With standby.signal, restore\_command and no primary\_conninfo, the standby runs `runArchiveFeeder`
-  \(`cmd/goopg/standby_archive.go`\) in the walreceiver's slot. This is the XLOG\_FROM\_ARCHIVE source of PG's
+  \(`internal/goopgmain/standby_archive.go`\) in the walreceiver's slot. This is the XLOG\_FROM\_ARCHIVE source of PG's
   WaitForWALToBecomeAvailable.
 - Each round:
   - take the segment that holds the next WAL byte \(the writer's WrittenLSN, on the writer's timeline\);

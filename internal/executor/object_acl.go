@@ -107,8 +107,8 @@ func (o *ddlOp) execObjectACLChange(oc *parser.ObjectACLChange, columns []parser
 }
 
 func (t aclTarget) key(ctx *Context) catalog.ACLKey {
-	if t.obj.Kind == ACLDatabase {
-		return catalog.ACLKey{OID: t.obj.OID}
+	if t.obj.Kind == ACLDatabase || t.obj.Kind == ACLTablespace {
+		return catalog.ACLKey{OID: t.obj.OID} // a shared catalog's row
 	}
 	if t.table != nil {
 		return catalog.ObjectACLKey(t.table.DBOid, t.obj.OID)
@@ -153,6 +153,10 @@ func (t aclTarget) className() string {
 		return "type"
 	case ACLDatabase:
 		return "database"
+	case ACLLanguage:
+		return "language"
+	case ACLTablespace:
+		return "tablespace"
 	}
 	if t.isSequence() {
 		return "sequence"
@@ -172,7 +176,9 @@ func aclStatementPrivs(oc *parser.ObjectACLChange) (privs uint64, all bool, err 
 		letters = "UC"
 	case "database":
 		letters = "CTc"
-	case "foreign server", "foreign-data wrapper", "type", "domain":
+	case "tablespace":
+		letters = "C"
+	case "foreign server", "foreign-data wrapper", "type", "domain", "language":
 		letters = "U"
 	}
 	allowed, _ := aclModeFromPrivLetters(letters)
@@ -339,11 +345,11 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			if err != nil {
 				return nil, err
 			}
-			// goopg keeps no ACL of an aggregate, nor of a built-in function
-			// that everybody may call.
+			// A user aggregate keeps no ACL in goopg; a built-in function or
+			// aggregate has its proacl row from initdb (M0150-0012).
 			if f.r != nil {
 				out = append(out, aclRoutineTarget(f.r))
-			} else if f.builtin() && catalog.BuiltinProcHasInitACL(f.oid) {
+			} else if f.builtin() {
 				out = append(out, builtinACLTarget(f.oid))
 			}
 		}
@@ -396,6 +402,18 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 				return nil, &ExecError{Code: "3D000", Message: fmt.Sprintf("database \"%s\" does not exist", n.Name)}
 			}
 			out = append(out, t)
+		case "tablespace":
+			t, err := tablespaceACLTarget(ctx, n.Name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, t)
+		case "language":
+			t, err := languageACLTarget(ctx, im, n.Name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, t)
 		case "type", "domain":
 			t, err := aclNamedType(ctx, im, n, oc.ObjClass == "domain")
 			if err != nil {
@@ -440,6 +458,89 @@ func aclNamedType(ctx *Context, im *catalog.InMemory, n parser.ObjectName, domai
 	return aclTarget{}, undefinedObject("type \"%s\" does not exist", n.String())
 }
 
+// languageOID is a language of the current database by name: a built-in
+// one or one of CREATE LANGUAGE.
+func languageOID(ctx *Context, im *catalog.InMemory, name string) uint32 {
+	if l, ok := im.LookupUserLanguage(ctx.CurrentDatabaseOid, name); ok {
+		return l.OID
+	}
+	return catalog.LanguageNameToOID(name)
+}
+
+// languageACLTarget is a language for GRANT and REVOKE
+// (ExecGrant_Language_check): only a trusted one has privileges.
+// acldefault gives PUBLIC USAGE. M0150-0012a.
+func languageACLTarget(ctx *Context, im *catalog.InMemory, name string) (aclTarget, error) {
+	oid := languageOID(ctx, im, name)
+	_, trusted, ok := im.LanguageByOID(ctx.CurrentDatabaseOid, oid)
+	if oid == 0 || !ok {
+		return aclTarget{}, undefinedObject("language \"%s\" does not exist", name)
+	}
+	if !trusted {
+		return aclTarget{}, &ExecError{Code: "42809", Message: fmt.Sprintf("language \"%s\" is not trusted", name),
+			Detail: "GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages."}
+	}
+	owner := uint32(catalog.BootstrapSuperuserOID)
+	if l, ok := im.LookupUserLanguage(ctx.CurrentDatabaseOid, name); ok {
+		owner = aclOwnerOrBootstrap(l.Owner)
+	}
+	return aclTarget{obj: ACLObject{Kind: ACLLanguage, OID: oid}, name: name, owner: owner, allowed: "U", worldPrivs: "U"}, nil
+}
+
+// tablespaceACLTarget is a tablespace for GRANT and REVOKE
+// (ExecGrant_Tablespace). acldefault gives PUBLIC nothing and the owner
+// CREATE. M0150-0012b.
+func tablespaceACLTarget(ctx *Context, name string) (aclTarget, error) {
+	oid, ok := ctx.Catalog.LookupTablespaceOID(name)
+	if !ok {
+		return aclTarget{}, undefinedObject("tablespace \"%s\" does not exist", name)
+	}
+	owner := uint32(catalog.BootstrapSuperuserOID)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		owner = im.TablespaceOwner(name)
+	}
+	return aclTarget{obj: ACLObject{Kind: ACLTablespace, OID: oid}, name: name, owner: owner, allowed: "C"}, nil
+}
+
+// checkTablespaceCreate is DefineRelation's and DefineIndex's check of
+// CREATE on a tablespace other than the database's own. M0150-0012b.
+func checkTablespaceCreate(ctx *Context, oid uint32, name string) error {
+	if ctx == nil || ctx.NonSuperuserRole == "" || oid == catalog.DefaultTablespaceOID {
+		return nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	obj := storedACLObject(im, catalog.ACLKey{OID: oid}, aclObject{owner: im.TablespaceOwner(name), defaultOwner: "C"})
+	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'C', false}}) {
+		return &ExecError{Code: "42501", Message: "permission denied for tablespace " + name}
+	}
+	return nil
+}
+
+// checkLanguageUsage is CreateFunction's and ExecuteDoStmt's check of USAGE
+// on a trusted language for a role that is not a superuser. A language
+// without a stored ACL gives PUBLIC USAGE. M0150-0012a.
+func checkLanguageUsage(ctx *Context, name string) error {
+	if ctx == nil || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	t, err := languageACLTarget(ctx, im, strings.ToLower(name))
+	if err != nil {
+		return nil // an unknown or untrusted language is refused elsewhere
+	}
+	obj := storedACLObject(im, t.key(ctx), aclObject{owner: t.owner, defaultOwner: "U", defaultPublic: "U"})
+	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'U', false}}) {
+		return &ExecError{Code: "42501", Message: "permission denied for language " + t.name}
+	}
+	return nil
+}
+
 func serverACLTarget(s *catalog.ForeignServer) aclTarget {
 	return aclTarget{obj: ACLObject{Kind: ACLForeignServer, OID: s.OID},
 		name: s.Name, owner: aclOwnerOrBootstrap(s.Owner), allowed: "U"}
@@ -471,10 +572,17 @@ func aclRoutineTarget(r *catalog.Routine) aclTarget {
 		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", worldPrivs: "X"}
 }
 
+// builtinACLTarget is a built-in function or aggregate. Its acldefault gives
+// PUBLIC EXECUTE unless system_functions.sql revoked it at initdb, in which
+// case the store already holds that ACL.
 func builtinACLTarget(oid uint32) aclTarget {
 	name, _ := catalog.RegprocName(oid)
-	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid},
+	t := aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid},
 		name: name, owner: catalog.BootstrapSuperuserOID, allowed: "X"}
+	if !catalog.BuiltinProcHasInitACL(oid) {
+		t.worldPrivs = "X"
+	}
+	return t
 }
 
 // aclTargetsInSchema lists a schema's relations or routines, by OID.

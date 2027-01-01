@@ -784,7 +784,7 @@ The legend matches `README.md` § "Status legend".
 - **Cache invalidation:** none (state transition; SI queue is
   flushed by post-recovery startup).
 - **goopg status:** `partial` —
-  `cmd/goopg/standby.go::runPromote:178` →
+  `internal/goopgmain/standby.go::runPromote:178` →
   `finalizePromotion:249` writes `pg_wal/<TLI>.history` via
   `internal/wal/timeline_history.go::WriteHistory:121` and removes
   `standby.signal`; the `XLOG_END_OF_RECOVERY` record emission and
@@ -955,7 +955,7 @@ implementation rule.
 | `pg_create_logical_replication_slot` | `internal/wal/slots.go::CreateLogical:171` | partial | same |
 | `pg_replication_slot_advance` | `internal/wal/slots.go::AdvanceConfirmedFlushLSN:257` | partial | same |
 | `pg_drop_replication_slot` | `internal/wal/slots.go::Drop:206` | done | — |
-| `pg_promote()` | `cmd/goopg/standby.go::runPromote:178` | partial | add `XLOG_END_OF_RECOVERY` emit + `pg_control` state rewrite |
+| `pg_promote()` | `internal/goopgmain/standby.go::runPromote:178` | partial | add `XLOG_END_OF_RECOVERY` emit + `pg_control` state rewrite |
 | `XLOG_PARAMETER_CHANGE` emission | new `internal/wal/parameter_change.go` | missing | postmaster-startup + SIGHUP hook ([`02-`](02-pg-control-and-checkpoint.md) §"Recommended Go API") |
 | `Backup start` | `internal/server/basebackup.go::replyBaseBackup:103` | partial | set `backupStartPoint`, `backupEndRequired=true` |
 | `Backup stop` | same | partial | emit `XLOG_BACKUP_END` and clear backup fields |

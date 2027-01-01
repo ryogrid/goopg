@@ -9,7 +9,7 @@ Milestone: [M0147 lever retirement](../../milestones/0147-lever-retirement.md), 
 
 M0054-0006 added goopg's nested-loop-index (NLI) rewrite: a post-search pass, `rewriteJoinsToNLI`, that turns an
 eligible `*Join` into a `*NestedLoopIndexJoin` probing a B-tree index. It came with a rollback switch:
-`GOOPG_DISABLE_NLI=1`, read in `cmd/goopg/main.go`, called `optimizer.SetNLIEnabled(false)` on a process-wide atomic.
+`GOOPG_DISABLE_NLI=1`, read in `internal/goopgmain/main.go`, called `optimizer.SetNLIEnabled(false)` on a process-wide atomic.
 take2 P2-02c moved the real control onto the per-statement `PlannerSettings.EnableNestLoopIndex`, which the session
 GUC `goopg.enable_nestloop_index` feeds (`internal/postmaster/dispatch.go`). The atomic survived only as the seed
 `DefaultPlannerSettings` read, and the env switch was its only production setter.
@@ -19,7 +19,7 @@ PG has no such switch. Its parameterised index nested loop is an ordinary join p
 
 ## Removed
 
-- `cmd/goopg/main.go`: the `GOOPG_DISABLE_NLI` read and the now-unused `optimizer` import. The comment that called
+- `internal/goopgmain/main.go`: the `GOOPG_DISABLE_NLI` read and the now-unused `optimizer` import. The comment that called
   `SetNLIEnabled` "the test hook and the env default" now records the retirement.
 - `internal/optimizer/nl_index_join.go`: `nliEnabled`, its `init` store, `SetNLIEnabled` and `NLIEnabled`.
   `rewriteJoinsToNLI`'s doc comment now names `PlannerSettings.EnableNestLoopIndex` as its kill-switch.

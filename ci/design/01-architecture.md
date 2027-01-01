@@ -26,6 +26,7 @@ ci/
       stage-preflight.sh      # S0
       stage-units.sh          # S1 Lane L step 1
       stage-race.sh           # S1 Lane L step 2
+      stage-jit.sh            # S1 Lane L step 3
       stage-testport.sh       # S1 Lane H step 1
       stage-pgbench.sh        # S1 Lane H step 2
       stage-tpch.sh           # S2 (doc 05)
@@ -88,10 +89,20 @@ Rationale for exactly two lanes: they have **complementary resource
 profiles** — Lane L is pure-CPU `go test` with no server; Lane H spends much
 of its wall clock waiting on a capped server process (I/O + IPC). Running them
 together roughly halves the S1 wall clock without doubling peak memory.
-Anything wider (e.g. splitting testport into parallel shards) multiplies
-server processes and OOM surface for little gain. See doc 03 for the caps.
+Anything wider multiplies server processes and OOM surface. See doc 03 for the
+caps.
 
-**Lane L (server-less), sequential within lane** — both stages run inside a
+One exception since 2026-12-31 (delegated owner decision): `stage-testport.sh`
+runs its shards as **two** parallel streams. This section used to reject that
+as "little gain". The suite has since grown to ~4 h one after another, which is
+the critical path of the whole batch, and two streams bring it to ~2.1 h. The
+memory concern was measured in the 2026-12-31 validation run: scope peaks
+2.5 GiB and 6.0 GiB, host MemAvailable never below 22 GiB, and both scopes stay
+under the aggregate cap of `goopg-workloads.slice`. That run did not overlap
+units/race; the per-stream `testport/mem-*.log` shows the real nightly's peaks.
+Set `TESTPORT_STREAMS="recovery,subscription,scripts,rest"` to go back.
+
+**Lane L (server-less), sequential within lane** — all stages run inside a
 `scripts/goopg-test-run.sh` cgroup scope of their own (doc 03 §A), so every
 batch stage is memory-capped, not only the server-based ones:
 1. `stage-units.sh` → the CI-parity unit/component set, run directly
@@ -100,6 +111,7 @@ batch stage is memory-capped, not only the server-based ones:
    co-load — see doc 02 §A).
 2. `stage-race.sh` → `make race-gate RACE_TIMEOUT=${NIGHTLY_RACE_TIMEOUT:-45m}`
    (same EXCLUDE list with `-race`).
+3. `stage-jit.sh` → `scripts/jit-gate.sh`, the nested module `jit/`.
 
 **Lane H (server-based), sequential within lane:**
 1. `stage-testport.sh` → the oracle-port suite: the **whole
@@ -142,6 +154,7 @@ dirs, sets the batch exit code. Schema in doc 04.
 | Unit suite | (CI EXCLUDE list mirrored) | `stage-units.sh` — direct `go test`, nightly timeout |
 | pgbench nightly run | (server plumbing pattern mirrored from `ralph-precommit-test.sh`) | `stage-pgbench.sh` — own params s=50/c=100/j=20/T=180 |
 | Race detector | `make race-gate` | — |
+| LLVM JIT module | `scripts/jit-gate.sh` | — |
 | cgroup capping | `scripts/goopg-test-run.sh` | per-stage unit naming |
 | TPC-H spotcheck | `scripts/tpch-spotcheck.sh` | — |
 | TPC-H query driver | `cmd/tpch-runner` (built to `tmp/tpch-runner`; flags `-queries`, `-per-query-timeout`, `-explain`, `-signal-file`) | budget loop around it |

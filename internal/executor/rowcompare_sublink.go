@@ -31,13 +31,14 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 			return Datum{}, err
 		}
 	}
-	return compareRowValues(op, left, right, func(i int) (Datum, Datum) {
-		l, r := comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
-			declaredBpcharTypmod(leftElems[i]), 0, isUnknownOperand(leftElems[i]), false)
-		if t, ok := keyImageType(leftElems[i], nil); ok {
-			l, r = keyImage(ctx, t, l), keyImage(ctx, t, r)
+	out := sq.Plan.Output()
+	return compareRowValues(ctx, op, left, right, func(i int) (Datum, Datum) {
+		var rbp int64
+		if i < len(out) && bpcharCatalogType(out[i].Type) {
+			rbp = 1
 		}
-		return l, r
+		return comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
+			declaredBpcharTypmod(leftElems[i]), rbp, isUnknownOperand(leftElems[i]), false)
 	}, leftElems, recordPairs(ctx, leftElems, sq.Plan))
 }
 
@@ -45,7 +46,7 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 // the OR of the results, and with an ordering operator the first unequal pair
 // decides. pair gives the operands of a pair without a NULL, records (nil for none)
 // compares those that are records.
-func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Datum, Datum), leftElems []optimizer.Expr, records []*recordComparer) (Datum, error) {
+func compareRowValues(ctx *Context, op parser.OpCode, left, right []Datum, pair func(int) (Datum, Datum), leftElems []optimizer.Expr, records []*recordComparer) (Datum, error) {
 	sawNull := false
 	for i := 0; i < min(len(left), len(right)); i++ {
 		if left[i].IsNull() || right[i].IsNull() {
@@ -63,6 +64,9 @@ func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Dat
 		if i < len(records) && records[i] != nil {
 			cmp, err = records[i].compare(lDat, rDat, op == parser.OpEq || op == parser.OpNe)
 		} else {
+			if t, ok := keyImageType(leftElems[i], nil); ok {
+				lDat, rDat = keyImage(ctx, t, lDat), keyImage(ctx, t, rDat)
+			}
 			cmp, err = compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
 				exprIsCharacterString(leftElems[i]))
 		}

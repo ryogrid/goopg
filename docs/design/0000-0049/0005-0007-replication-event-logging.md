@@ -47,11 +47,11 @@ The vocabulary:
 
 | Event                          | Severity | Producer                | When                          |
 |--------------------------------|----------|--------------------------|-------------------------------|
-| `walreceiver_dial_failed`      | WARN     | `cmd/goopg/main.go`     | dial attempt failed; retrying |
-| `walreceiver_connected`        | INFO     | `cmd/goopg/main.go`     | dial + START_REPLICATION ok   |
-| `walreceiver_disconnect`       | INFO/WARN| `cmd/goopg/main.go`     | stream ended; reconnect       |
-| `standby_replay_error`         | ERROR    | `cmd/goopg/main.go`     | replayer hit per-record error |
-| `standby_replay_stopped`       | INFO     | `cmd/goopg/main.go`     | replayer exited cleanly       |
+| `walreceiver_dial_failed`      | WARN     | `internal/goopgmain/main.go`     | dial attempt failed; retrying |
+| `walreceiver_connected`        | INFO     | `internal/goopgmain/main.go`     | dial + START_REPLICATION ok   |
+| `walreceiver_disconnect`       | INFO/WARN| `internal/goopgmain/main.go`     | stream ended; reconnect       |
+| `standby_replay_error`         | ERROR    | `internal/goopgmain/main.go`     | replayer hit per-record error |
+| `standby_replay_stopped`       | INFO     | `internal/goopgmain/main.go`     | replayer exited cleanly       |
 | `walsender_disconnect`         | INFO     | `internal/server/...`   | walsender goroutine exited    |
 | `slot_lag_warning`             | INFO     | `SlotAwareRetainer`     | lag > LagWarnFraction*cap     |
 | `slot_invalidated`             | WARN     | `SlotAwareRetainer`     | slot evicted by lag cap       |
@@ -80,7 +80,7 @@ read, rebuild from base backup). Tuning this would mean adding
 another GUC; the constant is fine for v0 and easy to extract later
 if requested.
 
-### `cmd/goopg/main.go` — structured walreceiver / replayer events
+### `internal/goopgmain/main.go` — structured walreceiver / replayer events
 
 `startWalreceiver` and `startStandbyReplayer` now stamp every
 lifecycle log with the appropriate `event=` field. The

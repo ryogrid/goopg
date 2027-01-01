@@ -112,7 +112,7 @@ fixes that drive-by.
 server config, the retainer in `cmd/goopg start`) can grab it without
 re-opening.
 
-### `cmd/goopg/main.go` — wire-up
+### `internal/goopgmain/main.go` — wire-up
 
 After the existing GUC fan-out (checkpoint timeout, max_wal_size,
 completion target, FPW), the start command now:

@@ -315,3 +315,11 @@
 2026-11-03T00:41:34+09:00 next fire at 2026-11-04T00:00:00+09:00 (sleeping 83906s)
 2026-11-04T01:25:20+09:00 firing nightly batch (scheduled 2026-11-04T00:00; woke 2026-11-04T01:25:20+09:00)
 2026-11-04T01:25:20+09:00 next fire at 2026-11-05T00:00:00+09:00 (sleeping 81280s)
+2026-12-30T12:49:31+09:00 scheduler start pid=2528101 repo=/home/ryo/work/goopg/goopg fire_hour=00
+2026-12-30T12:49:31+09:00 next fire at 2026-12-31T00:00:00+09:00 (sleeping 40229s)
+2026-12-30T16:22:41+09:00 scheduler start pid=2987529 repo=/home/ryo/work/goopg/goopg fire_hour=00
+2026-12-30T16:22:41+09:00 next fire at 2026-12-31T00:00:00+09:00 (sleeping 27439s)
+2026-12-31T00:00:00+09:00 firing nightly batch (scheduled 2026-12-31T00:00; woke 2026-12-31T00:00:00+09:00)
+2026-12-31T00:00:00+09:00 next fire at 2027-01-01T00:00:00+09:00 (sleeping 86400s)
+2027-01-01T00:00:00+09:00 firing nightly batch (scheduled 2027-01-01T00:00; woke 2027-01-01T00:00:00+09:00)
+2027-01-01T00:00:00+09:00 next fire at 2027-01-02T00:00:00+09:00 (sleeping 86400s)

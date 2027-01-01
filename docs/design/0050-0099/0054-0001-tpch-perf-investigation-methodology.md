@@ -95,7 +95,7 @@ specific node that changed.
 
 ### 4.1 Endpoint
 
-`cmd/goopg/main.go:141-157` binds `127.0.0.1:6060` via
+`internal/goopgmain/main.go:141-157` binds `127.0.0.1:6060` via
 `net/http/pprof` (side-effect import) on `goopg start`.
 
 ### 4.2 Profiles to capture
@@ -182,7 +182,7 @@ clause:
 
 ## 8. References
 
-- `cmd/goopg/main.go:141-157` — pprof endpoint
+- `internal/goopgmain/main.go:141-157` — pprof endpoint
 - `pprof-all.sh` — collection script (M0054-0004 promotes from untracked)
 - `internal/executor/operators_explain.go` — EXPLAIN renderer (M0018)
 - `internal/executor/instrument.go` — runtime stats (M0018)

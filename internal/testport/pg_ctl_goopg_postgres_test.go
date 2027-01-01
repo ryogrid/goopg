@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
@@ -33,10 +34,8 @@ func TestPgCtlDrivesGoopgAsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	goopgBin := filepath.Join(bin, "goopg")
-	build := exec.Command("go", "build", "-o", goopgBin, "./cmd/goopg")
-	build.Dir = repo
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	if err := serverbin.Install(repo, goopgBin); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Symlink(goopgBin, filepath.Join(bin, "postgres")); err != nil {
 		t.Fatal(err)

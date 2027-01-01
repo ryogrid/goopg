@@ -307,6 +307,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	}
 	ectx := s.newExecContext()
+	defer ectx.EndJit()
 	defer ectx.CloseSubPlans()
 	own.ectx = ectx
 	ectx.Ctx = stmtCtx
@@ -395,7 +396,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
-		ectx.SessionLimits = func() executor.ExecLimits { return sessionLimits(sess) }
+		ectx.SessionLimits = func() *executor.ExecLimits { return sessionLimits(sess) }
 		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)

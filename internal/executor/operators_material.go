@@ -135,6 +135,14 @@ func (o *materializeOp) resetCache(ctx *Context) {
 // releaseCache frees the cache and its spill file without closing the child.
 func (o *materializeOp) releaseCache() { o.buf.close() }
 
+// cached is the number of rows that a rescan can take from the cache.
+func (o *materializeOp) cached() int {
+	if o == nil {
+		return 0
+	}
+	return o.buf.count
+}
+
 func (o *materializeOp) Schema() optimizer.Schema { return o.schema }
 
 func (o *materializeOp) Next() (TupleSlot, error) {

@@ -36,7 +36,7 @@ Two independent sources, both statistical rather than logical:
    issues `ANALYZE <table>` for every TPC-H table on the audit session
    before capturing). ANALYZE is a *sampled* reservoir scan, seeded from the
    wall clock, so each capture session plans against a different sample.
-2. **The autovacuum launcher re-ANALYZEs mid-run.** `cmd/goopg/main.go`
+2. **The autovacuum launcher re-ANALYZEs mid-run.** `internal/goopgmain/main.go`
    starts the launcher when the `autovacuum` GUC is on; it calls
    `executor.AnalyzeRelationSampled` every `autovacuum_naptime` (60 s) for
    tables past `MinAnalyzeAge`. A TPC-H power run lasts minutes, so

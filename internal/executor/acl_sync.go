@@ -17,6 +17,8 @@ const (
 	ACLForeignServer
 	ACLType
 	ACLDatabase
+	ACLLanguage
+	ACLTablespace
 )
 
 // ACLObject is an object whose ACL a GRANT or REVOKE changed. Name is set for
@@ -54,7 +56,7 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		if r := im.Routines().LookupByOID(obj.OID); r != nil && obj.OID >= catalog.FirstUserOID {
 			return syncRoutineToCatalogHeap(ctx, r)
 		}
-		if catalog.BuiltinProcHasInitACL(obj.OID) {
+		if obj.OID < catalog.FirstUserOID {
 			return syncBuiltinProcACL(ctx, im, obj.OID)
 		}
 	case ACLForeignDataWrapper:
@@ -69,6 +71,10 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		return resyncDatabaseACLHeapRow(ctx, im, obj.OID)
 	case ACLType:
 		return syncTypeACL(ctx, im, obj.OID)
+	case ACLLanguage:
+		return syncLanguageACL(ctx, im, obj.OID)
+	case ACLTablespace:
+		return syncTablespaceACL(ctx, im, obj.OID)
 	default:
 		return fmt.Errorf("SyncObjectACL: class %d", obj.Kind)
 	}

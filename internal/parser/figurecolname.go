@@ -43,8 +43,8 @@ func figureColnameInternal(e Expr) (string, int) {
 		// p))[1]` is regexp_matches, `(array[1,2])[1]` is array.
 		return figureColnameInternal(x.Base)
 	case *FuncCall:
-		if x.Operator != nil {
-			return "", 0
+		if x.Operator != nil || x.Name.Name == JSONIsPredicateFunc && x.SQLSyntax {
+			return "", 0 // an OpExpr, or IS JSON: no name
 		}
 		return x.Name.Name, 2
 	case *CastExpr:

@@ -43,6 +43,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/testutil/cluster"
 	"github.com/goopg/goopg/internal/testutil/pgcluster"
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 )
 
 func TestE2E_GoopgCrashStartOnPGDataDirGINRefusal(t *testing.T) {
@@ -135,7 +136,11 @@ func TestE2E_GoopgCrashStartOnPGDataDirGINRefusal(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/goopg", "start", "-D", pgDir, "-listen", g.ListenAddr())
+	bin, err := serverbin.Path(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, bin, "start", "-D", pgDir, "-listen", g.ListenAddr())
 	cmd.Dir = repo
 	out, runErr := cmd.CombinedOutput()
 	output := string(out)

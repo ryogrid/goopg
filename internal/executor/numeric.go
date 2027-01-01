@@ -599,6 +599,9 @@ func numericAdd(a, b Datum) (Datum, error) {
 			}
 		}
 	}
+	if d, ok := numericAddUint128(a, b, false); ok {
+		return d, nil
+	}
 	am, bm, scale := alignNumericBig(numericMant(a), a.Scale, numericMant(b), b.Scale)
 	return newNumeric(new(big.Int).Add(am, bm), int(scale)), nil
 }
@@ -619,6 +622,9 @@ func numericSub(a, b Datum) (Datum, error) {
 				return Datum{Kind: KindNumeric, Int: r, Scale: scale}, nil
 			}
 		}
+	}
+	if d, ok := numericAddUint128(a, b, true); ok {
+		return d, nil
 	}
 	am, bm, scale := alignNumericBig(numericMant(a), a.Scale, numericMant(b), b.Scale)
 	return newNumeric(new(big.Int).Sub(am, bm), int(scale)), nil
@@ -977,6 +983,40 @@ func newNumericUint128(hi, lo uint64, neg bool, scale int16) Datum {
 	}
 	copy(buf[1:], mag[zeros:])
 	return Datum{Kind: KindNumeric, Flags: flagBigNumeric, Scale: scale, Int: int64(len(buf)), Buf: buf}
+}
+
+// numericAddUint128 is a + b, or a - b, if the mantissas and the result fit 128 bits. A
+// quotient has at least 16 significant digits, so its sums do not fit an int64.
+func numericAddUint128(a, b Datum, sub bool) (Datum, bool) {
+	ha, la, negA, okA := numericMagUint128(a)
+	hb, lb, negB, okB := numericMagUint128(b)
+	if a.Scale < b.Scale {
+		ha, la, okA = scaleIfUint128(ha, la, int(b.Scale-a.Scale), okA)
+	} else {
+		hb, lb, okB = scaleIfUint128(hb, lb, int(a.Scale-b.Scale), okB)
+	}
+	if !okA || !okB {
+		return Datum{}, false
+	}
+	scale := max(a.Scale, b.Scale)
+	if negA == (negB != sub) {
+		lo, carry := bits.Add64(la, lb, 0)
+		hi, carry := bits.Add64(ha, hb, carry)
+		return newNumericUint128(hi, lo, negA, scale), carry == 0
+	}
+	if ha < hb || ha == hb && la < lb {
+		ha, la, hb, lb, negA = hb, lb, ha, la, !negA
+	}
+	lo, borrow := bits.Sub64(la, lb, 0)
+	hi, _ := bits.Sub64(ha, hb, borrow)
+	return newNumericUint128(hi, lo, negA, scale), true
+}
+
+func scaleIfUint128(hi, lo uint64, k int, ok bool) (uint64, uint64, bool) {
+	if !ok || k == 0 {
+		return hi, lo, ok
+	}
+	return scaleUint128(hi, lo, k)
 }
 
 // numericCmpUint128 compares numerics whose mantissas fit 128 bits: a quotient with 20

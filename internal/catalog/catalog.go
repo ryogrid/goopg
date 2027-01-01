@@ -6201,6 +6201,33 @@ func (c *InMemory) RestoreUserLanguage(l *UserLanguage) {
 	c.userLanguages = append(c.userLanguages, l)
 }
 
+// LanguageByOID names database dbOid's language oid, built-in or made by
+// CREATE LANGUAGE, and tells whether it is trusted.
+func (c *InMemory) LanguageByOID(dbOid, oid uint32) (name string, trusted, ok bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.languageByOIDLocked(NamespaceDBOid(dbOid), oid)
+}
+
+func (c *InMemory) languageByOIDLocked(db, oid uint32) (name string, trusted, ok bool) {
+	switch oid {
+	case 12:
+		return "internal", false, true
+	case 13:
+		return "c", false, true
+	case 14:
+		return "sql", true, true
+	case 13627:
+		return "plpgsql", true, true
+	}
+	for _, l := range c.userLanguages {
+		if l.DBOid == db && l.OID == oid {
+			return l.Name, l.Trusted, true
+		}
+	}
+	return "", false, false
+}
+
 // DropUserLanguage removes l.
 func (c *InMemory) DropUserLanguage(l *UserLanguage) {
 	c.mu.Lock()
@@ -6237,7 +6264,8 @@ func (c *InMemory) pgLanguageUserRows(dbOid uint32) [][]string {
 		out = append(out, []string{
 			strconv.FormatUint(uint64(l.OID), 10), l.Name, strconv.FormatUint(uint64(l.Owner), 10),
 			"t", trusted, strconv.FormatUint(uint64(l.Handler), 10),
-			strconv.FormatUint(uint64(l.Inline), 10), strconv.FormatUint(uint64(l.Validator), 10), "",
+			strconv.FormatUint(uint64(l.Inline), 10), strconv.FormatUint(uint64(l.Validator), 10),
+			c.objectACLTextLocked(ObjectACLKey(db, l.OID)),
 		})
 	}
 	return out
@@ -12052,7 +12080,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2601,
 	}
-	pgAm.rowsFor = func(c *InMemory) [][]string {
+	pgAm.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		rows := [][]string{
 			{"2", "heap", "3", "t"},
 			{"403", "btree", "330", "i"},
@@ -12067,6 +12095,10 @@ func (c *InMemory) registerSystemTables() {
 		// FirstNormalObjectId rows are dumpable — the 7 built-ins above are
 		// filtered out there, not here). DU-002 (M0119-0004).
 		for _, am := range c.ListAccessMethods() {
+			// Only this database's (M0150-0036).
+			if NamespaceDBOid(am.DBOid) != NamespaceDBOid(dbOid) {
+				continue
+			}
 			rows = append(rows, []string{
 				strconv.FormatUint(uint64(am.OID), 10),
 				am.Name,
@@ -12076,6 +12108,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return rows
 	}
+	pgAm.rowsFor = func(c *InMemory) [][]string { return pgAm.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_am"] = pgAm
 
 	// pg_depend — dependency catalog (OID 2608). It lists PG 18.3 initdb's
@@ -12327,7 +12360,14 @@ func (c *InMemory) registerSystemTables() {
 	// CREATE LANGUAGE … HANDLER adds rows of the connection's database.
 	// M0110-0001c.
 	pgLanguage.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
-		return append(builtinLanguageRows(), c.pgLanguageUserRows(dbOid)...)
+		rows := builtinLanguageRows()
+		// GRANT and REVOKE on a built-in language set its lanacl in this
+		// database (M0150-0012a).
+		for _, r := range rows {
+			oid, _ := strconv.ParseUint(r[0], 10, 32)
+			r[8] = c.ObjectACLText(ObjectACLKey(dbOid, uint32(oid)))
+		}
+		return append(rows, c.pgLanguageUserRows(dbOid)...)
 	}
 	pgLanguage.rowsFor = func(c *InMemory) [][]string {
 		return pgLanguage.rowsForDB(c, DefaultDBOid)
@@ -12449,13 +12489,17 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2616,
 	}
-	pgOpclass.rowsFor = func(c *InMemory) [][]string {
+	pgOpclass.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		classes := c.ListUserOperatorClasses()
 		// Every built-in opclass from a PG 18.3 initdb (M0149-0001h1a20);
 		// the range-subtype subset this view used to surface is part of it.
 		out := make([][]string, 0, len(seedPgOpclassRows)+len(classes))
 		out = append(out, seedPgOpclassRows...)
 		for _, oc := range classes {
+			// Only this database's (M0150-0036).
+			if NamespaceDBOid(oc.DBOid) != NamespaceDBOid(dbOid) {
+				continue
+			}
 			out = append(out, []string{
 				strconv.FormatUint(uint64(oc.OID), 10),    // oid
 				strconv.FormatUint(uint64(oc.Method), 10), // opcmethod
@@ -12470,6 +12514,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
+	pgOpclass.rowsFor = func(c *InMemory) [][]string { return pgOpclass.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_opclass"] = pgOpclass
 
 	// pg_opfamily — operator-family catalog (OID 2753). pg_dump's getOpfamilies
@@ -16442,19 +16487,21 @@ func (c *InMemory) PGCollationRowsForDBOid(dbOid uint32) [][]string {
 // BKI_DEFAULT(_null_) and AlterTableSpaceOptions writes repl_null when the
 // merged array comes back empty (tablespace.c:1063-1066).
 func (c *InMemory) tablespaceVirtualRows() [][]string {
-	rows := [][]string{
-		{"1663", "pg_default", "10", "", ""},
-		{"1664", "pg_global", "10", "", ""},
-	}
 	c.mu.RLock()
+	defer c.mu.RUnlock()
+	// spcacl: GRANT and REVOKE ON TABLESPACE (M0150-0012b).
+	acl := func(oid uint32) string { return c.objectACLTextLocked(ACLKey{OID: oid}) }
+	rows := [][]string{
+		{"1663", "pg_default", "10", acl(DefaultTablespaceOID), ""},
+		{"1664", "pg_global", "10", acl(GlobalTablespaceOID), ""},
+	}
 	extra := make([]*tablespaceRow, 0, len(c.tablespaces))
 	for _, ts := range c.tablespaces {
 		extra = append(extra, ts)
 	}
-	c.mu.RUnlock()
 	sort.Slice(extra, func(i, j int) bool { return extra[i].oid < extra[j].oid })
 	for _, ts := range extra {
-		rows = append(rows, []string{strconv.FormatUint(uint64(ts.oid), 10), ts.name, "10", "", pgTextArrayLiteral(ts.options)})
+		rows = append(rows, []string{strconv.FormatUint(uint64(ts.oid), 10), ts.name, "10", acl(ts.oid), pgTextArrayLiteral(ts.options)})
 	}
 	return rows
 }
@@ -17367,6 +17414,24 @@ func (c *InMemory) LookupTablespaceOID(name string) (uint32, bool) {
 		return 0, false
 	}
 	return ts.oid, true
+}
+
+// TablespaceNameByOID names a tablespace, built-in or of CREATE TABLESPACE.
+func (c *InMemory) TablespaceNameByOID(oid uint32) (string, bool) {
+	switch oid {
+	case DefaultTablespaceOID:
+		return "pg_default", true
+	case GlobalTablespaceOID:
+		return "pg_global", true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return ts.name, true
+		}
+	}
+	return "", false
 }
 
 // allSchemasLocked returns the (name, oid) pairs of the schemas dbOid's

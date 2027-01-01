@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/goopg/goopg/internal/jit"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 )
 
@@ -205,6 +206,14 @@ type ParallelGroup struct {
 	ctx    context.Context
 	wg     sync.WaitGroup
 	errBox parallelErrBox
+	jit    *jit.Context // of the leader; each worker holds a reference while it runs
+}
+
+// newParallelGroup returns a group for the workers of leader.
+func newParallelGroup(leader *Context) *ParallelGroup {
+	g := NewParallelGroup(leader.Ctx)
+	g.jit = leader.jit
+	return g
 }
 
 // NewParallelGroup derives a cancellable child of parent. Cancelling the child
@@ -234,8 +243,10 @@ func (g *ParallelGroup) Context() context.Context { return g.ctx }
 // The first error, however it arose, cancels the siblings.
 func (g *ParallelGroup) Go(fn func(ctx context.Context) error) {
 	g.wg.Add(1)
+	g.jit.Retain()
 	go func() {
 		defer g.wg.Done()
+		defer g.jit.Release()
 		defer func() {
 			if r := recover(); r != nil {
 				g.fail(&ExecError{
@@ -248,6 +259,15 @@ func (g *ParallelGroup) Go(fn func(ctx context.Context) error) {
 			g.fail(err)
 		}
 	}()
+}
+
+// goWorker is Go for a worker with the context w. Whatever w has started for functions and
+// not ended, for a panic perhaps, is released when fn has returned, and not before.
+func (g *ParallelGroup) goWorker(w *Context, fn func(ctx context.Context) error) {
+	g.Go(func(ctx context.Context) error {
+		defer w.jits.releaseAll()
+		return fn(ctx)
+	})
 }
 
 // fail records an error and stops the other workers.

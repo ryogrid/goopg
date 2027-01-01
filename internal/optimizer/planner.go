@@ -8796,8 +8796,8 @@ func exprOutputName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
-		if x.Operator != nil {
-			return "?column?"
+		if x.Operator != nil || x.Name.Name == parser.JSONIsPredicateFunc && x.SQLSyntax {
+			return "?column?" // an OpExpr, or IS JSON (FigureColnameInternal has no name for it)
 		}
 		return x.Name.Name
 	case *parser.ArraySubqueryExpr:
@@ -17737,9 +17737,10 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	}
 	// Function call: use function name as the implicit column label.
 	// Matches PostgreSQL's FigureColname() logic for FuncCall nodes.
-	if fc, ok := e.(*FuncCall); ok && fc.Operator != "" {
+	if fc, ok := e.(*FuncCall); ok && (fc.Operator != "" || fc.Name == parser.JSONIsPredicateFunc) {
 		// An operator implemented as a call (money arithmetic) is an OpExpr
-		// upstream: FigureColname gives "?column?". M0149-0001k1.
+		// upstream: FigureColname gives "?column?". M0149-0001k1. So does
+		// IS JSON, a JsonIsPredicate (M0150-0085).
 		return "?column?", exprType(e)
 	}
 	if fc, ok := e.(*FuncCall); ok && fc.SQLName != "" {
@@ -17917,6 +17918,15 @@ func pgTypeofDisplayName(t catalog.Type) string {
 	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
 		elem := t
 		elem.IsArray = false
+		return pgTypeofDisplayName(elem) + "[]"
+	}
+	// A cast's target keeps the array in its name ('{a}'::"char"[] is
+	// "char[]" with no typmod): the element decides the spelling, so a
+	// quoted "char" array is "char"[] and a bare char array character[].
+	// M0150-0066.
+	if elemName, ok := strings.CutSuffix(t.Name, "[]"); ok && !t.IsArray && !strings.HasSuffix(elemName, "[]") {
+		elem := t
+		elem.Name = elemName
 		return pgTypeofDisplayName(elem) + "[]"
 	}
 	switch t.Name {
@@ -18626,6 +18636,8 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "bool"} // M0149-0001h / h1 / h1a
 		case "is_normalized":
 			return catalog.Type{Name: "bool"} // IS [NOT] NORMALIZED (varlena.c unicode_is_normalized)
+		case parser.JSONIsPredicateFunc:
+			return catalog.Type{Name: "bool"} // IS [NOT] JSON (JsonIsPredicate)
 		case "normalize":
 			return catalog.Type{Name: "text"}
 		case "bitcmp", "bpcharcmp", "btarraycmp", "btboolcmp", "btcharcmp", "btfloat48cmp", "btfloat4cmp", "btfloat84cmp", "btfloat8cmp",
@@ -18963,7 +18975,11 @@ func exprType(e Expr) catalog.Type {
 					// (transformArrayExpr: exprTypmod of an ArrayExpr is
 					// the elements' common typmod). M0149-0001h1a41.
 					et = typeWithCommonTypmod(et, x.Args)
-					return catalog.Type{Name: et.Name + "[]", Args: et.Args}
+					// An array of anonymous rows keeps their fields, as PG's
+					// record[] value keeps the blessed rowtype of its
+					// elements (ARRAY[ROW(1, 'b')] reads {"f1":1,"f2":"b"} in
+					// to_json). M0150-0059.
+					return catalog.Type{Name: et.Name + "[]", Args: et.Args, Record: et.Record}
 				}
 			}
 			return catalog.Type{Name: "text[]"}

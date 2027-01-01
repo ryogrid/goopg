@@ -200,6 +200,12 @@ func TestSpillPreservesTheTimeTZOffset(t *testing.T) {
 	if got.TimeSub != TimeSubTimeTZ {
 		t.Errorf("timetz subtype = %d, want TimeSubTimeTZ", got.TimeSub)
 	}
+	for _, zone := range []int{0, 30, -30, 3630, -57599} { // also seconds
+		in := NewTimeTZDatum(local, zone)
+		if got, _, err := decodeDatum(encodeDatum(in, nil)); err != nil || datumKey(got) != datumKey(in) || got.TimeTZOffsetSecs() != zone {
+			t.Errorf("zone %d: %v, %d, %v", zone, got, got.TimeTZOffsetSecs(), err)
+		}
+	}
 
 	// The consequence, stated as behaviour: 12:00-07 is 19:00Z and must sort
 	// AFTER 13:00+00, even though its local clock reads earlier.

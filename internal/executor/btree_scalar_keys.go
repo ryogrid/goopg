@@ -221,6 +221,9 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 // this file's comment. handled=false means the column is not one of them and
 // the caller must continue its own type switch.
 func encodeScalarBTreeKey(v Datum, col *catalog.Column, pos int) (key []byte, handled bool, encErr *ExecError) {
+	if !col.Type.IsArray && isFixedBTreeKeyType(col.Type.Name) {
+		return encodeFixedBTreeKey(v, col.Type.Name, pos)
+	}
 	switch {
 	case isInt2Type(col.Type.Name):
 		if v.Kind != KindInt {
@@ -302,6 +305,9 @@ func encodeScalarBTreeKey(v Datum, col *catalog.Column, pos int) (key []byte, ha
 // shared `default:` arm, which reads any 8 leading bytes as an enum float8 and
 // never errors (the M0119-0006 NUMERIC slice found that exact latent misread).
 func decodeScalarBTreeKey(key []byte, typeName string) (d Datum, n int, handled bool, err error) {
+	if isFixedBTreeKeyType(typeName) {
+		return decodeFixedBTreeKey(key, typeName)
+	}
 	switch {
 	case isMoneyTypeName(typeName):
 		// Twin of encodeBTreeKeyForColumn's money arm. M0149-0001k5.

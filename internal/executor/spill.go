@@ -586,6 +586,9 @@ func encodeDatum(d Datum, buf []byte) []byte {
 		// numeric claim an arena mantissa it does not have.
 		buf = append(buf, byte(d.TimeSub))
 		buf = binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
+		if d.TimeSub == TimeSubTimeTZ { // the zone to the second
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(d.TimeTZOffsetSecs()))
+		}
 	case KindInterval:
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(d.IntervalMonthsValue()))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(d.IntervalDaysValue()))
@@ -702,7 +705,15 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		}
 		d.TimeSub = sub
 		d.Scale = int16(binary.LittleEndian.Uint16(data[pos+9:]))
-		return d, pos + 11, nil
+		pos += 11
+		if sub == TimeSubTimeTZ {
+			if pos+4 > len(data) {
+				return Datum{}, 0, fmt.Errorf("truncated zone at %d", pos)
+			}
+			d.Hi = uint64(int64(int32(binary.LittleEndian.Uint32(data[pos:]))))
+			pos += 4
+		}
+		return d, pos, nil
 	case KindInterval:
 		if pos+16 > len(data) {
 			return Datum{}, 0, fmt.Errorf("truncated interval at %d", pos)

@@ -9,7 +9,7 @@
 // Each linkname site is paired with a tag-inverse fallback that uses
 // public Go APIs. The fallback is correct but slower; it kicks in on
 // any Go minor outside the explicitly-tested window
-// (currently go1.24 .. go1.26).
+// (currently go1.24 .. go1.27).
 //
 // Discipline (per docs/design/perf-optimize/08-runtime-internals.md):
 //

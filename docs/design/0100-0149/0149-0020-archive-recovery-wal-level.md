@@ -9,7 +9,7 @@ between. Archive recovery from the backup, and a standby restoring from the arch
 FATAL `WAL was generated with "wal_level=minimal", cannot continue recovering`. Four pieces were missing:
 
 - **XLogReportParameters**: a goopg primary wrote no XLOG\_PARAMETER\_CHANGE record at startup. It now compares the
-  eight settings with pg\_control after recovery \(`reportParameters`, `cmd/goopg/main.go`\). When they differ it
+  eight settings with pg\_control after recovery \(`reportParameters`, `internal/goopgmain/main.go`\). When they differ it
   writes the record \(`EncodeParameterChangePG`, the 28\-byte xl\_parameter\_change\) if wal\_level changed or is at
   least replica, flushes it, and updates pg\_control. The checkpointer's settings echo follows the running values
   \(`Checkpointer.SetGUCParams`\) instead of initdb's.

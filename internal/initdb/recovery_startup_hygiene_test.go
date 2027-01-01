@@ -201,10 +201,12 @@ func TestCrashRecoveryLeavesMinRecoveryPointInvalid(t *testing.T) {
 	// classify the next start as crash recovery.
 	setState(t, dir, control.DBStateInProduction)
 	// Poison both fields so a pass cannot be "nobody wrote them anyway": the
-	// end-of-recovery checkpoint has to actively clear them.
+	// end-of-recovery checkpoint has to actively clear them. The timeline must be
+	// one that exists: recovery follows it, and PostgreSQL does not start either
+	// if the checkpoint is not in its history (InitWalRecovery).
 	if err := control.UpdateControlFile(dir, func(cd *control.ControlFileData) {
 		cd.MinRecoveryPoint = 0xDEAD
-		cd.MinRecoveryPointTLI = 9
+		cd.MinRecoveryPointTLI = 1
 	}); err != nil {
 		t.Fatal(err)
 	}

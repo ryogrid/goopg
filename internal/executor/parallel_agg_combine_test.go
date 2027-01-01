@@ -319,8 +319,8 @@ func TestCombineRejectsUnknownAggregate(t *testing.T) {
 // transport unchanged (M0148-0001i).
 func TestStringArrayAggCombineAndTransport(t *testing.T) {
 	sa := optimizer.AggregateCall{Name: "string_agg"}
-	dst := aggRuntime{hasValue: true, strAccum: []byte("a,b"), strFirstDelim: ","}
-	src := aggRuntime{hasValue: true, strAccum: []byte("c|d"), strFirstDelim: "|"}
+	dst := aggRuntime{sumState: sumState{hasValue: true}, strAccum: []byte("a,b"), strFirstDelim: ","}
+	src := aggRuntime{sumState: sumState{hasValue: true}, strAccum: []byte("c|d"), strFirstDelim: "|"}
 	if err := combineAggRuntime(sa, &dst, &src, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -341,8 +341,8 @@ func TestStringArrayAggCombineAndTransport(t *testing.T) {
 	}
 
 	aa := optimizer.AggregateCall{Name: "array_agg"}
-	adst := aggRuntime{hasValue: true, arrayElems: []string{"1", ""}, arrayElemNull: []bool{false, true}}
-	asrc := aggRuntime{hasValue: true, arrayElems: []string{"3"}, arrayElemNull: []bool{false}}
+	adst := aggRuntime{sumState: sumState{hasValue: true}, arrayElems: []string{"1", ""}, arrayElemNull: []bool{false, true}}
+	asrc := aggRuntime{sumState: sumState{hasValue: true}, arrayElems: []string{"3"}, arrayElemNull: []bool{false}}
 	if err := combineAggRuntime(aa, &adst, &asrc, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +358,8 @@ func TestStringArrayAggCombineAndTransport(t *testing.T) {
 		t.Errorf("array_agg round trip: %+v err %v", aback, err)
 	}
 	// array_agg over arrays: mismatched dimensions are PG's 2202E.
-	x := aggRuntime{hasValue: true, arrayOfArrays: true, arrayShape: []int{2}, arrayElems: []string{"{1,2}"}}
-	y := aggRuntime{hasValue: true, arrayOfArrays: true, arrayShape: []int{3}, arrayElems: []string{"{1,2,3}"}}
+	x := aggRuntime{sumState: sumState{hasValue: true}, arrayOfArrays: true, arrayShape: []int{2}, arrayElems: []string{"{1,2}"}}
+	y := aggRuntime{sumState: sumState{hasValue: true}, arrayOfArrays: true, arrayShape: []int{3}, arrayElems: []string{"{1,2,3}"}}
 	if err := combineAggRuntime(aa, &x, &y, nil); err == nil || !strings.Contains(err.Error(), "different dimensionality") {
 		t.Errorf("mismatched array_agg dims combined: %v", err)
 	}

@@ -41,7 +41,7 @@ SetXactReplayHook(fn func(xid TransactionID, committed bool))
     takers).
 ```
 
-`cmd/goopg/main.go` `startStandbyReplayer` wires the hook:
+`internal/goopgmain/main.go` `startStandbyReplayer` wires the hook:
 
 ```go
 sr.SetXactReplayHook(func(xid storage.TransactionID, committed bool) {

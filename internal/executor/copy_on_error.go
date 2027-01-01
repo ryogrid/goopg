@@ -30,6 +30,11 @@ func (c *CopyFromExecutor) refuseFreeze() error {
 	case c.plan.Table.ForeignServerName != "":
 		return &ExecError{Code: "0A000", Message: "cannot perform COPY FREEZE on a foreign table"}
 	}
+	// BeginCopyFrom: only a table created or truncated in the current
+	// subtransaction can take frozen rows. M0150-0038.
+	if sess, ok := c.ctx.Session.(*BasicSession); !ok || !sess.NewInCurrentSubxact(c.plan.Table.OID) {
+		return &ExecError{Code: "55000", Message: "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction"}
+	}
 	return nil
 }
 

@@ -37,13 +37,14 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/testutil/cluster"
+	"github.com/goopg/goopg/internal/testutil/serverbin"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
 // Options controls cluster pair creation.
 type Options struct {
 	// RepoRoot is the goopg repository root (the directory holding
-	// `go.mod`). Required so the harness can `go run ./cmd/goopg`.
+	// `go.mod`). Required so the harness can build ./cmd/goopg.
 	RepoRoot string
 	// BaseDir is the tempdir under which both clusters' data
 	// directories live. Optional — defaults to a fresh tempdir
@@ -254,7 +255,11 @@ func (r *ReplCluster) Stop() error {
 // `goopg promote -D <standby data dir>`. Returns once the promotion
 // is durable (standby.signal removed; standby is now primary).
 func (r *ReplCluster) Promote() error {
-	cmd := exec.Command("go", "run", "./cmd/goopg", "promote", "-D", r.Standby.DataDir())
+	bin, err := serverbin.Path(r.repoRoot)
+	if err != nil {
+		return fmt.Errorf("replcluster: promote: %w", err)
+	}
+	cmd := exec.Command(bin, "promote", "-D", r.Standby.DataDir())
 	cmd.Dir = r.repoRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {

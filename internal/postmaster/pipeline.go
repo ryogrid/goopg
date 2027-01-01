@@ -99,6 +99,7 @@ func (s *Server) endPipeline(ctx context.Context, w *libpq.FrameWriter, sess *mi
 	defer cancel()
 	ectx.Ctx = commitCtx
 	defer ectx.ReleaseSpillFiles()
+	defer ectx.EndJit()
 	defer ectx.CloseSubPlans()
 	defer wireSequences(ectx, connTx)()
 	err := x.commit()

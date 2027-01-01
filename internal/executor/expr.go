@@ -802,8 +802,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isComparisonOpCode(x.Op) && needImages(left, right) && comparesByImage(ctx, x.Left, x.Right) {
 			left, right = pairImages(ctx, x.Left, x.Right, left, right)
 		}
-		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
-			exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right) {
+		if isComparisonOpCode(x.Op) && pairIsText(x.Left, x.Right, left, right) {
 			return binaryTextComparison(x.Op, left, right, declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
 				isUnknownOperand(x.Left), isUnknownOperand(x.Right)), nil
 		}
@@ -975,8 +974,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			return NewBoolDatum(eq.Kind == KindBool && eq.BoolValue() == x.Negated), err
 		}
 		lv, rv = pairImages(ctx, x.Left, x.Right, lv, rv)
-		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
-		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
+		return evalIsDistinctFrom(lv, rv, x.Negated, pairIsText(x.Left, x.Right, lv, rv))
 	}
 	return Datum{}, &ExecError{Code: "XX000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported expression %T", e)}
 }
@@ -4326,11 +4324,11 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 	case KindBytes:
 		return bytes.Compare(a.BytesValue(), b.BytesValue()), nil
 	case KindTime:
-		// For timetz datums (Scale != 0) PostgreSQL compares by UTC time
+		// For timetz datums PostgreSQL compares by UTC time
 		// (local_nanos - offset_nanos), then by offset as tiebreaker.
-		// Plain time/timestamp datums (Scale == 0) compare by Int directly.
+		// Plain time/timestamp datums compare by Int directly.
 		// M0097-0004.
-		if a.Scale != 0 || b.Scale != 0 {
+		if aZone, bZone := a.TimeTZOffsetSecs(), b.TimeTZOffsetSecs(); aZone != 0 || bZone != 0 {
 			aUTC := timeTZCompareKey(a)
 			bUTC := timeTZCompareKey(b)
 			switch {
@@ -4341,9 +4339,9 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 			}
 			// Same UTC: smaller offset (more east) sorts last in PG.
 			switch {
-			case a.Scale > b.Scale:
+			case aZone > bZone:
 				return -1, nil
-			case a.Scale < b.Scale:
+			case aZone < bZone:
 				return 1, nil
 			}
 			return 0, nil
@@ -9429,7 +9427,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
+			res, err := evalInOp(x, o, vv, ctx)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9453,7 +9451,7 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
-			res, err := evalBinaryCollated(x.AnyOp, o, vv, 0, ctx, x.Collation)
+			res, err := evalInOp(x, o, vv, ctx)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -9539,6 +9537,14 @@ func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64
 	return NewBoolDatum(x.Negated), nil
 }
 
+// evalInOp compares the operand of ANY or ALL with one item; neither is NULL.
+func evalInOp(x *optimizer.InExpr, operand, item Datum, ctx *Context) (Datum, error) {
+	if isComparisonOpCode(x.AnyOp) && textShapeAmbiguous(operand, item) && inComparesText(x) {
+		return NewBoolDatum(cmpResult(x.AnyOp, compareText(operand, item))), nil
+	}
+	return evalBinaryCollated(x.AnyOp, operand, item, 0, ctx, x.Collation)
+}
+
 // evalRowConstructorInExpr handles (a, b, ...) IN (SELECT x, y, ... FROM ...)
 // using element-wise 3-valued-logic tuple comparison. M0097-0020.
 func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, error) {
@@ -9616,7 +9622,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 					nCols, len(rightRow)),
 			}
 		}
-		res, err := compareRowValues(rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
+		res, err := compareRowValues(ctx, rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
 			var rbp int64
 			if i < len(innerBP) && innerBP[i] {
 				rbp = 1
@@ -10221,6 +10227,25 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	return expandInArray(x, rawOut, ctx), nil
 }
 
+// inItemIsScalar reports that the one item in the list of x is a value to compare with, even
+// if it looks like an array: it is not the array of ANY or ALL, and its declared type, or the
+// base type of that, is no array type.
+func inItemIsScalar(x *optimizer.InExpr, ctx *Context) bool {
+	if x.Quantified && !x.SplicedArray || len(x.List) != 1 {
+		return false
+	}
+	t, ok := optimizer.ExprResultType(x.List[0])
+	if !ok || t.Name == "" || t.Name == optimizer.UnknownTypeName {
+		return false
+	}
+	if im, isMem := ctx.Catalog.(*catalog.InMemory); isMem && !t.IsArray {
+		if base, isDomain := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); isDomain {
+			t = base
+		}
+	}
+	return !t.SplitArray().IsArray
+}
+
 // expandInArray expands array-literal elements: a KindString "{...}" in the list is
 // treated as an array of individual text values, matching PostgreSQL's = ANY (array)
 // semantics where the single operand is an array type.
@@ -10233,7 +10258,7 @@ func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 			if vector && s == "" {
 				return nil
 			}
-			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
+			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' && !inItemIsScalar(x, ctx) {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
 				fraction := ""
@@ -11098,7 +11123,7 @@ func compareEq(a, b Datum) (Datum, error) {
 	case aIsString && bIsString:
 		return NewBoolDatum(a.StringValue() == b.StringValue()), nil
 	case a.Kind == KindTime && b.Kind == KindTime:
-		return NewBoolDatum(a.TimeValue().Equal(b.TimeValue())), nil
+		return NewBoolDatum(a.TimeValue().Equal(b.TimeValue()) && a.TimeTZOffsetSecs() == b.TimeTZOffsetSecs()), nil
 	// KindEnum vs string: compare by label (used in = ANY with array literals).
 	// M0097-enum-any.
 	case a.Kind == KindEnum && bIsString:
@@ -11391,6 +11416,14 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 	case *optimizer.CastExpr:
 		name = n.TargetType
 		typmod = n.Typmod
+		if n.DomainBase != "" {
+			// A cast to a domain over char(n): the base type and its length
+			// (typtypmod is n plus the varlena header). M0149-0001h1a47.
+			name, typmod = n.DomainBase, 0
+			if n.DomainTypmod >= 4 {
+				typmod = int64(n.DomainTypmod) - 4
+			}
+		}
 	case *optimizer.TypedStringLit:
 		// `char(10) 'x'` — the literal carries the type name but no typmod
 		// field; typmod stays 0 and normalises to the bare-char default 1.
@@ -11576,8 +11609,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// (pg_proc.dat: now/statement_timestamp/transaction_timestamp prorettype
 		// 1184), so they render through timestamptz_out. `localtimestamp` below
 		// is the plain-`timestamp` sibling and deliberately keeps NewTimeDatum.
-		// M0119-0006 (40th slice).
-		return NewTimestampTZDatum(ctx.Now), nil
+		// M0119-0006 (40th slice). current_timestamp(p) rounds to p digits
+		// (M0150-0050); now() and transaction_timestamp() take no argument.
+		return sqlValueFunctionPrecision(NewTimestampTZDatum(ctx.Now), x, slot, ctx)
 	case "current_date":
 		// Tag the result TimeSubDate (M0134-0084): current_date shares the
 		// KindTime carrier with timestamp, and NewTimeDatum leaves TimeSub
@@ -11722,9 +11756,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if view == nil || view.View == nil || view.ViewDef == "" {
 			return NullDatum, nil
 		}
-		// M0148-0001g: deparse the stored body as ruleutils prints the
-		// analysed query (viewdef_deparse.go); outside its subset, fall back
-		// to the captured text below.
 		pretty := false
 		if len(x.Args) >= 2 {
 			pv, err := evalExprSlot(x.Args[1], slot, ctx)
@@ -11733,25 +11764,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			pretty = pv.Kind != KindBool || pv.BoolValue()
 		}
-		if txt, ok := deparseViewDef(ctx, view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
-			return NewStringDatum(displayOperators(ctx, txt)), nil
+		if txt, ok := viewDefinitionText(ctx, im, view, pretty); ok {
+			return NewStringDatum(txt), nil
 		}
-		def := view.ViewDef
-		if viewDefIsNodeTree(def) {
-			// A restored canonical rule the deparser could not print: never
-			// hand back the node tree as if it were the query text
-			// (M0149-0001h1a81b).
-			return NullDatum, nil
-		}
-		// A `CREATE VIEW v (c1, c2, …) AS …` explicit column list renames the
-		// view's output columns. PG's pg_get_viewdef bakes those names into the
-		// SELECT as `expr AS cN`; goopg captures the body verbatim (no deparser),
-		// so splice the aliases into the raw select-list text. Skipped (raw text
-		// returned) when the view has no explicit column list. M0110-0001 (DU-002).
-		if len(view.ViewColumnAliases) > 0 {
-			def = applyViewColumnAliases(def, view.ViewColumnAliases)
-		}
-		return NewStringDatum(displayOperators(ctx, def) + ";"), nil
+		return NullDatum, nil
 	case "pg_collation_for":
 		// Left unchanged deliberately for the ordered-set-aggregate WITHIN
 		// GROUP collation merge (M0134-0001 S20): this runtime path sees only
@@ -11887,6 +11903,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		ctx.ReloadConfig()
 		return NewBoolDatum(true), nil
+	case "pg_jit_available":
+		return pgJitAvailable(ctx)
 	case "pg_backend_pid":
 		// pg_backend_pid() → int4: the PID of the server process attached to the
 		// current session. goopg is a single OS process multiplexing connections,
@@ -14672,6 +14690,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return NewStringDatum(form.String(s.StringValue())), nil
 		}
+	case parser.JSONIsPredicateFunc:
+		return evalJSONIsPredicate(x, slot, ctx) // IS [NOT] JSON (M0150-0085)
 	case "is_normalized":
 		// is_normalized(text [, form]) — PG: varlena.c:6670 unicode_is_normalized.
 		// Same 1-arg NFC default as normalize() above. M0134-0184.
@@ -16231,6 +16251,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			l, r := comparisonOperandsAsBpchar(parser.OpEq, ca, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
 				isUnknownOperand(x.Args[0]), isUnknownOperand(x.Args[1]))
 			l, r = pairImages(ctx, x.Args[0], x.Args[1], l, r)
+			if pairIsText(x.Args[0], x.Args[1], l, r) {
+				if compareText(l, r) == 0 {
+					return NullDatum, nil
+				}
+				return a, nil
+			}
 			eq, err := evalBinary(parser.OpEq, l, r, x.Pos(), ctx)
 			if err != nil {
 				return Datum{}, err
@@ -16392,6 +16418,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			typeOID := oidArg.Int
+			if typeOID == 0 {
+				// InvalidOid with FORMAT_TYPE_ALLOW_INVALID (format_type.c),
+				// whatever the typmod. M0150-0067.
+				return NewStringDatum("-"), nil
+			}
 			typmod := int64(-1)
 			if len(x.Args) >= 2 {
 				modArg, merr := evalExprSlot(x.Args[1], slot, ctx)
@@ -16645,7 +16676,9 @@ case "pg_char_to_encoding":
 		// FuncCall previously skipped it and returned the raw UTC instant
 		// relabelled as local wall clock, silently off by the zone's UTC
 		// offset whenever TimeZone != UTC.
-		return NewTimeDatum(misc.TimestampTZToTimestamp(ctx.Now, timeZoneFromCtx(ctx))), nil
+		// localtimestamp(p) rounds to p digits, as the timestamp(p) cast does
+		// (AdjustTimestampForTypmod; M0150-0050).
+		return sqlValueFunctionPrecision(NewTimeDatum(misc.TimestampTZToTimestamp(ctx.Now, timeZoneFromCtx(ctx))), x, slot, ctx)
 	case "pg_is_in_recovery":
 		return NewBoolDatum(ctx.IsStandby), nil
 	// pg_switch_wal() → pg_lsn (xlogfuncs.c): XLOG_SWITCH, the end of the
@@ -19171,14 +19204,21 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 		elem, isArray := strings.CutSuffix(x.TargetType, "[]")
 		if et, ok := enumInputType(ctx, elem); ok {
 			label := v.StringValue()
+			// enum_in reports a position only for a literal, which the
+			// parser coerces (the Const's location); a value read at run
+			// time, as by ALTER COLUMN TYPE ... USING, has none. M0150-0020.
+			pos := 0
+			if lit, ok := x.Operand.(*optimizer.StringConst); ok {
+				pos = lit.Pos()
+			}
 			if isArray || strings.HasPrefix(label, "{") {
-				out, err := arrayInElems(ctx, elem, label, x.Pos())
+				out, err := arrayInElems(ctx, elem, label, pos)
 				if err != nil {
 					return NullDatum, err
 				}
 				return NewStringDatum(out), nil
 			}
-			return enumIn(ctx, et, label, x.Pos())
+			return enumIn(ctx, et, label, pos)
 		}
 	}
 	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
@@ -19303,7 +19343,13 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 			return charToInt4(v), nil
 		}
 	}
-	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
+	source := x.SourceType
+	if in, ok := x.Operand.(*optimizer.CastExpr); ok && in.DomainBase != "" && in.TargetType == source {
+		// A cast from a domain converts its base type: `('a'::d)::text` over
+		// char(3) is rtrim1, as for the base. M0149-0001h1a47.
+		source = in.DomainBase
+	}
+	result, err := evalCastTyped(v, castTargetType, source, castErrPos(x), ctx)
 	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
 		return beyondTimestamps(v, TimeSubTimestampTZ), nil
 	}
@@ -19659,8 +19705,33 @@ func formatTypeWithTypmod(ctx *Context, typeOID uint32, typmod int64) string {
 		// makes every schema non-visible, forcing the qualified form.
 		// DU-002 slices 88-90/249-251/(M0110-0001); M0119-0006 slice B.
 		if uname, ok := userTypeNameForOID(ctx.Catalog, typeOID, func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
-			name = uname
+			name = userTypeTypmodSuffix(ctx.Catalog, typeOID, uname, typmod)
 		}
+	}
+	return name
+}
+
+// userTypeTypmodSuffix is format_type_extended's default branch for a user
+// type given a typmod: printTypmod with an invalid typmodout prints the bare
+// integer in parentheses, so a domain over numeric(4,1) is `dn(262149)`. The
+// decoration goes on the element name, before an array's `[]`
+// (format_type.c: printTypmod, then `%s[]`). A user base type declared with a
+// typmod_out function would print that function's output; goopg does not call
+// type functions, so such a type is left undecorated. M0149-0001h1a47.
+func userTypeTypmodSuffix(cat catalog.Catalog, typeOID uint32, name string, typmod int64) string {
+	if typmod < 0 {
+		return name
+	}
+	if ct, ok := cat.LookupCompositeTypeByOID(typeOID); ok && ct.Base != nil && ct.Base.TypmodOut != 0 {
+		return name
+	}
+	if ct, ok := cat.LookupCompositeTypeByArrayOID(typeOID); ok && ct.Base != nil && ct.Base.TypmodOut != 0 {
+		return name
+	}
+	elem, array := strings.CutSuffix(name, "[]")
+	name = fmt.Sprintf("%s(%d)", elem, typmod)
+	if array {
+		name += "[]"
 	}
 	return name
 }
@@ -20339,7 +20410,7 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 func compareRowPair(ctx *Context, l, r optimizer.Expr, lv, rv Datum) (int, error) {
 	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isUnknownOperand(l), isUnknownOperand(r))
 	lv, rv = pairImages(ctx, l, r, lv, rv)
-	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
+	return compareDatumPlain(lv, rv, 0, pairIsText(l, r, lv, rv))
 }
 
 // evalRowNullTest implements PostgreSQL's row-valued IS [NOT] NULL semantics
@@ -21323,4 +21394,23 @@ func outerRowKey(slot SlotView) string {
 		key += "|" + datumKey(tid)
 	}
 	return key
+}
+
+// sqlValueFunctionPrecision applies the optional precision argument of
+// CURRENT_TIMESTAMP(p) / LOCALTIMESTAMP(p): the value is rounded to p
+// fractional digits, as GetSQLCurrentTimestamp / GetSQLLocalTimestamp do with
+// AdjustTimestampForTypmod (timestamp.c). Without an argument d is returned
+// as it is. M0150-0050.
+func sqlValueFunctionPrecision(d Datum, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if len(x.Args) == 0 {
+		return d, nil
+	}
+	prec, err := evalExprSlot(x.Args[0], slot, ctx)
+	if err != nil {
+		return NullDatum, err
+	}
+	if prec.Kind == KindInt {
+		d = roundTimestampDatumToPrecision(d, prec.Int)
+	}
+	return d, nil
 }

@@ -62,7 +62,8 @@ wrapper prints a warning and runs the command **uncapped** rather than failing.
 
 ## Toolchain
 
-- Go (≥ 1.22, whatever is on PATH).
+- Go 1.27, for both builds: the `toolchain` line of `go.mod`, which has to be the
+  same in `jit/go.mod`. An older `go` on PATH (1.21 or later) downloads it by itself.
 - Standard libc and a Linux kernel that supports `O_DIRECT` on the filesystem
   used for the data directory (ext4 / xfs).
 - No CGo unless a specific syscall is unreachable from `golang.org/x/sys/unix`.
@@ -72,7 +73,8 @@ wrapper prints a warning and runs the command **uncapped** rather than failing.
 
 ```
 .
-├── cmd/goopg/         # Top-level CLI entrypoint (replaces postmaster + pg_ctl + initdb)
+├── cmd/goopg/         # Command goopg: calls internal/goopgmain
+├── internal/goopgmain/ # Top-level CLI entrypoint (replaces postmaster + pg_ctl + initdb)
 ├── internal/          # All non-public packages live here
 │   ├── server/        # Listener, connection lifecycle, shutdown orchestration
 │   ├── protocol/      # PostgreSQL wire protocol (v3) framing and messages
@@ -102,6 +104,16 @@ go build ./...                       # whole module
 go build -o bin/goopg ./cmd/goopg    # produce the binary explicitly
 ```
 
+The server with the LLVM JIT provider is a second binary, built from the nested
+module `jit/` (LLVM 23; `docs/design/jit/01-architecture.md` §4). `./...`
+in the root does not see that module; after a new dependency in the root, run
+`go mod tidy` in `jit/`.
+
+```bash
+scripts/setup-llvm23.sh               # once: LLVM 23 into ~/.local/opt/llvm-23, no root
+make build-jit                        # bin/goopg-jit (scripts/build-goopg-jit.sh)
+```
+
 ## Test
 
 ```bash
@@ -114,6 +126,11 @@ go test -cover ./...                            # coverage summary
 # Ralph loop state consistency guard (run before final status block)
 make ralph-state-guard
 ```
+
+The cluster tests build `./cmd/goopg` once per test process.
+`GOOPG_TEST_BINARY=<path>` makes them, and `scripts/tpcds-sf025-regression.sh`,
+run another server binary, e.g. `bin/goopg-jit`. `go test` notices a rebuild of
+that file only if it is inside the repository.
 
 Integration tests that need a real `psql`/`pgbench` belong under
 `internal/<subsystem>/...` next to the code they exercise, gated by a build
@@ -256,6 +273,16 @@ ran only targeted `go test` and never the pgbench workload, so the pgbench TPC-B
 concurrency-regression class reached CI undetected. **Do NOT bypass with
 `git commit --no-verify`** — that re-opens exactly that blind spot.
 
+**Smoke reuse (2026-12-31).** The hook still checks every commit. A commit
+that stages **no engine source** (no non-test file under `internal/`, `cmd/`
+or `jit/` outside `internal/testport/`) reuses a smoke PASS younger than 24 h
+for the **byte-identical** goopg binary (`go build -buildvcs=false`), client
+tools, smoke script and environment. The hook prints `smoke REUSED: …` with
+the binary sha256. Every engine commit runs the smoke for real. A smoke that
+runs and fails overwrites the stamp (`tmp/gate-stamps/pgbench-smoke.json`)
+with FAIL. Force a run with `GOOPG_SMOKE_REUSE=0`. Rationale, what is given
+up, and what still covers it: `scripts/lib/smoke-reuse.sh` header.
+
 The hook runs the **pgbench smoke only**. So you do NOT run pgbench by hand —
 that would run it twice (once manually, once in the hook). Your manual,
 mandatory pre-commit job is the **unit/component suite**, which the hook does
@@ -264,6 +291,37 @@ not run; it MUST pass cleanly before you commit:
 ```bash
 RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh   # unit/component suite only
 ```
+
+**Units stamp (2026-12-31).** The run writes `tmp/gate-stamps/units.json`, a
+PASS/FAIL for the **staged** engine code (`code_tree` over `internal cmd
+go.mod go.sum`). It is FAIL when an unstaged or untracked engine file exists
+at the start or the end, or when the staged code changes during the run. So:
+stage first, run units, then commit the same index. Running it last is cheap,
+because the test cache re-executes only changed packages. In the
+loop, the commit-msg hook requires a units PASS for the committed code_tree
+whenever a file under `internal/` or `cmd/` outside `internal/testport/` is
+staged (e5cc4b2a3).
+
+**Affected-package selection (2027-01-01, owner decision).** The per-commit
+units run no longer runs the whole suite: `scripts/affected-packages.sh`
+selects the changed packages plus the reverse-import closure over the
+test-expanded graph (`go list -test`, `.ForTest` mapping), intersected with
+the EXCLUDE list. It is **fail-open**: any non-doc non-`.go` change,
+format/build-bearing path (`internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/`,
+non-`_test.go` only — a `_test.go`-only change there goes through normal
+closure selection, since test files neither change the on-disk format nor
+are imported by other packages; mixed production+test still widens),
+more than 8 changed packages, or an unresolvable changed path widens to the
+full set. Pure-doc staged diffs select nothing and run no `go test`; an
+empty selection with engine files staged is a FAIL stamp, and the
+commit-msg hook likewise refuses an empty-selection units PASS for an
+engine commit. The stamp records the selection (`affected|widen:<reason>|empty`,
+package count, list hash) in its `selection` field. This was adopted
+**without** waiting for the sustained-green nightly precondition in
+`ci/design/test-gate-speedups/05` §2 — the owner explicitly accepted the
+detection-latency risk on 2027-01-01. CI and the nightly batch still run
+the FULL unit suite; selection scopes only this per-commit gate, and never
+the pgbench smoke. `RALPH_PRECOMMIT_UNITS=full` forces the full set.
 
 Fast-gate defaults (mechanisms landed 2026-07-17; design:
 `ci/design/test-gate-speedups/`):
@@ -707,9 +765,11 @@ Run on the change, in the task that changes production code:
 
 | gate | when | pass |
 |---|---|---|
-| `scripts/tpch-spotcheck.sh` | any planner/executor change | exit 0, Q12/Q13 canonical |
+| `scripts/tpch-spotcheck.sh` | any non-test `.go` under `internal/` or `cmd/` outside `internal/testport/` (the commit-msg hook's predicate — wider than "planner/executor") | exit 0, Q12/Q13 canonical |
 | `scripts/tpch-acceptance-arm.sh` | statistics, costing or executor change | digest byte-identical |
-| `scripts/tpcds-sf025-regression.sh sweep` | any planner/executor change | `MISMATCH=0 CKMISMATCH=0 ERROR=0 TIMEOUT=0` |
+| `scripts/tpcds-sf025-regression.sh sweep` | same predicate as the spotcheck | `MISMATCH=0 CKMISMATCH=0 ERROR=0 TIMEOUT=0` |
+| `RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh` | any file (tests, testdata, embedded assets included) under `internal/` or `cmd/` outside `internal/testport/` | `tmp/gate-stamps/units.json` PASS for the staged code |
+| `scripts/jit-gate.sh` | any file under `jit/` or `internal/jit/` | exit 0; 3 = no LLVM 23 (`scripts/setup-llvm23.sh`), not a pass |
 | floor capture + `pg-plan-parity-diff.py` | production planner/stats change | floor held |
 | `make ea-ratchet` | estimate/selectivity/stats change | PASS, or ledger row **and** owning task per NEW finding class |
 
@@ -753,7 +813,7 @@ Run on the change, in the task that changes production code:
   never raise a timeout to hide it. A values mismatch stops the task.
 - **G6** Commit a gated code change only after its gates PASS for exactly the
   staged code (the stamp compares a hash of the staged `internal/`, `cmd/`,
-  `go.mod`, `go.sum`). Order: stage the code → run gates → commit the code →
+  `go.mod`, `go.sum`, and for `jit-gate` also `jit/`). Order: stage the code → run gates → commit the code →
   commit the design doc / fix_plan in a separate `ralph(…)` or `docs(…)` commit.
   Gates may take more than one loop; keep the code uncommitted until they pass.
   Never substitute a cheaper gate. When a gate cannot pass because of an
@@ -761,7 +821,7 @@ Run on the change, in the task that changes production code:
   task `[!]` naming the blocker.
 - **G7** A red gate is "pre-existing" only with proof: run it at HEAD with your
   change stashed and paste the output. Known: two `lostcancel` vet findings in
-  `cmd/goopg/main.go`.
+  `internal/goopgmain/main.go`.
 - **G8 Dual-pipeline transition (M0145).** `GOOPG_JOINTREE_PIPELINE=1`
   selects the jointree-first pipeline; the env knob is the sanctioned
   migration mechanism (precedent: `GOOPG_PGSHAPED_DP`, `unnestPreDP`).

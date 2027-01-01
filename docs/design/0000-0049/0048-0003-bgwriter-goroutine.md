@@ -68,13 +68,13 @@ assertion.
 | `bgwriter_delay` | 200 (ms) | Inter-tick interval |
 | `bgwriter_lru_maxpages` | 100 | Max pages written per tick; 0 disables |
 
-### 2.5 Wiring (`internal/initdb/open.go`, `cmd/goopg/main.go`)
+### 2.5 Wiring (`internal/initdb/open.go`, `internal/goopgmain/main.go`)
 
 `Open` creates and starts a `Bgwriter` when both `BgwriterDelay > 0` and
 `BgwriterMaxPages > 0`. `Runtime.Close()` calls `bgwriter.Stop()` before
 draining the pool.
 
-`cmd/goopg/main.go` reads `bgwriter_delay` and `bgwriter_lru_maxpages` from
+`internal/goopgmain/main.go` reads `bgwriter_delay` and `bgwriter_lru_maxpages` from
 the GUC registry and passes them to `initdb.Open` as `BgwriterDelay` and
 `BgwriterMaxPages`.
 

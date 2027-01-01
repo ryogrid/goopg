@@ -3,7 +3,7 @@
 # Design: ci/design/ (01 architecture, 03 resources, 04 logging, 05 tpch, 06 locks).
 #
 # Single entrypoint (also `make nightly-batch`). Stage flow:
-#   S0 preflight -> S1 [Lane L: units,race | Lane H: testport,pgbench] (parallel)
+#   S0 preflight -> S1 [Lane L: units,race,jit | Lane H: testport,pgbench] (parallel)
 #   -> barrier -> S2 tpch (solo) -> S3 tpcds (solo) -> S4 summary.
 #
 # Exit codes (normative, ci/design/04 §D): 0 pass, 2 fail, 3 inconclusive,
@@ -21,7 +21,7 @@ export REPO_ROOT
 export NIGHTLY_GO_P="${NIGHTLY_GO_P:-4}"
 export NIGHTLY_PORT_WAIT="${NIGHTLY_PORT_WAIT:-900}"
 NIGHTLY_KEEP="${NIGHTLY_KEEP:-14}"
-NIGHTLY_STAGES="${NIGHTLY_STAGES:-preflight,units,race,testport,pgbench,tpch,tpcds,summary}"
+NIGHTLY_STAGES="${NIGHTLY_STAGES:-preflight,units,race,jit,testport,pgbench,tpch,tpcds,summary}"
 
 # --- run lock (fd 8): manual + scheduled firings never overlap (design 06 §C)
 LOCK_DIR="${HOME}/.ralph/locks"; mkdir -p "${LOCK_DIR}"
@@ -30,6 +30,21 @@ if ! flock -n 8; then
     echo "nightly batch already running (lock: ${LOCK_DIR}/goopg-nightly-run.lock) — exiting" >&2
     exit 5
 fi
+
+# --- leftover nightly scopes ---------------------------------------------------
+# With the run lock held, no other nightly can own a goopg-nightly-* scope, so
+# anything still active is a leftover of a run that died without cleanup (a
+# leaked server keeps its scope alive). Stop them here. stage-testport.sh
+# refuses to start a stream whose scope is already active, and it never stops
+# a scope it did not start (2026-12-31: a test run's stop_scope killed the live
+# nightly's rest shard). Without this sweep, one leaked server would fail
+# testport every night with rc 97.
+for _u in $(systemctl --user list-units --type=scope --state=active --plain --no-legend 'goopg-nightly-*' 2>/dev/null | awk '{print $1}'); do
+    echo "nightly: stopping leftover scope ${_u} (previous run died without cleanup)" >&2
+    systemctl --user stop "${_u}" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "${_u}" >/dev/null 2>&1 || true
+done
+unset _u
 
 # --- run dir FIRST, so even a failing build has a home (design 01 §S0 step 0)
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
@@ -145,7 +160,7 @@ abort_cleanup() {
         # Kill the lane subshells and any in-flight stage FIRST — otherwise a
         # lane would keep starting new stages after the scopes are stopped.
         kill_tree ${LANE_PIDS} ${CUR_STAGE_PID}
-        for u in goopg-nightly-units goopg-nightly-race goopg-nightly-testport goopg-nightly-pgbench goopg-nightly-tpch goopg-nightly-tpcds; do
+        for u in goopg-nightly-units goopg-nightly-race goopg-nightly-jit goopg-nightly-testport goopg-nightly-testport-recovery goopg-nightly-testport-subscription goopg-nightly-testport-scripts goopg-nightly-pgbench goopg-nightly-tpch goopg-nightly-tpcds; do
             stop_scope "${u}"
         done
         # Minimal machine record so an aborted run is still accounted for.
@@ -192,12 +207,23 @@ commit_and_push_logs() {
         progress "RUN" "log-push: no changes in batch log files — nothing to commit"
         return 0
     fi
+    # Area label `ci`: the commit-msg hook (active whenever RALPH_LOOP=1 is in
+    # the environment, which the scheduler's is) only accepts
+    # docs|analysis|ralph|scripts|ci|bench|test for a commit with no engine
+    # files. The old `chore(ci)` subject was rejected on every retry, while
+    # this function still reported "committed + pushed" (2026-12-31,
+    # git-logs-push.log of run 20261231-000000).
+    local committed=0
     for try in 1 2 3 4 5; do
-        git -C "${REPO_ROOT}" commit \
-            -m "chore(ci): nightly batch ${RUN_ID} logs (action-items, launch, scheduler, history)" \
-            -- "${paths[@]}" >>"${glog}" 2>&1 && break
+        if git -C "${REPO_ROOT}" commit \
+            -m "ci(nightly): batch ${RUN_ID} logs (action-items, launch, scheduler, history)" \
+            -- "${paths[@]}" >>"${glog}" 2>&1; then committed=1; break; fi
         sleep 3
     done
+    if [[ ${committed} -ne 1 ]]; then
+        progress "RUN" "log-push: commit FAILED after retries — logs left staged; see ${glog#${REPO_ROOT}/}"
+        return 0
+    fi
     local pushed=0
     for try in 1 2 3 4 5; do
         if git -C "${REPO_ROOT}" push origin "${branch}" >>"${glog}" 2>&1; then pushed=1; break; fi
@@ -254,12 +280,13 @@ if [[ ${build_failed} -eq 0 ]]; then
     lane_l() {
         if want units; then run_stage units || true; fi
         if want race;  then run_stage race  || true; fi
+        if want jit;   then run_stage jit   || true; fi
     }
     lane_h() {
         if want testport; then run_stage testport || true; fi
         if want pgbench;  then run_stage pgbench  || true; fi
     }
-    progress "RUN" "S1 lanes start (L: units,race | H: testport,pgbench — filtered by NIGHTLY_STAGES)"
+    progress "RUN" "S1 lanes start (L: units,race,jit | H: testport,pgbench — filtered by NIGHTLY_STAGES)"
     lane_l & pid_l=$!
     lane_h & pid_h=$!
     LANE_PIDS="${pid_l} ${pid_h}"

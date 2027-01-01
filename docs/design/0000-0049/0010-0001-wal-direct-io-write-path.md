@@ -62,7 +62,7 @@ the syscall shape.
 | `internal/wal/writer.go` | New `Config.DirectIO bool`. `state` grows `directIORequested`, `directIOFallbackReason`, `directIOActive`, `directIOBlockSize`, `directIOScratch`. `loadState` runs the probe + sets `directIOActive`. `openSegment` calls `enableDirectIO` after preallocation when active. `state.writeAt` dispatches to new `state.writeAtDirectIO` (RMW: pread aligned region → overlay user bytes → pwrite aligned region back, looping if region exceeds `directIOScratchCap` = 1 MiB). `state.close` munmaps the scratch. New `Writer.DirectIORequested()` / `Writer.DirectIOFallbackReason()` accessors. |
 | `internal/config/defaults.go` | Registers the `wal_direct_io` GUC (`TypeBool`, default `off`, `ContextPostmaster`, `ScopeServer`). |
 | `internal/initdb/open.go` | `OpenOptions.WALDirectIO` plumbs to `wal.Config.DirectIO`. |
-| `cmd/goopg/main.go` | Reads the GUC into `OpenOptions.WALDirectIO`; emits `event=wal_direct_io_active` on probe success or `event=wal_direct_io_fallback` on failure. |
+| `internal/goopgmain/main.go` | Reads the GUC into `OpenOptions.WALDirectIO`; emits `event=wal_direct_io_active` on probe success or `event=wal_direct_io_fallback` on failure. |
 | `internal/wal/direct_io_test.go` | `TestDirectIODisabledByDefault`, `TestDirectIOEnabledProbesFilesystem`, `TestDirectIOFallbackReasonStable` (Phase 1); `TestDirectIORoundTripWithPreallocation` (records round-trip via the RMW path), `TestDirectIORecordSpanningBlocks` (12 KiB payload across ~3 block boundaries) (Phase 2). Phase 2 tests `t.Skip` on probe fallback. |
 
 ## The probe

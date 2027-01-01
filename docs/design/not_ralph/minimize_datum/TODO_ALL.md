@@ -995,7 +995,7 @@ rule).*
   and the provenance/relfromjoinlist loops lose their second arm only.
   **Gate status:** units `RALPH_PRECOMMIT_SCOPE=units` exit 0 — DONE.
   `go vet ./...` clean for the change (the one warning is pre-existing in
-  `cmd/goopg/main.go`, untouched) — DONE. Plan pin
+  `internal/goopgmain/main.go`, untouched) — DONE. Plan pin
   `c20a-c06s-plancost-rows-20260907` **22/22 in `structural` AND `MODE=costs`**
   — DONE, and note the A/A that made it readable: the main checkout carries a
   peer's live `considerparallel.go` / gather-paths WIP, and a binary built from

@@ -80,7 +80,7 @@ pass — run them explicitly.
 
 ### S1 — GUC registry accepts a PG-18-initdb `postgresql.conf` (est ~1 loop)
 
-**Sources:** `cmd/goopg/main.go:360-363` (auto-discovery), `:406-415` (hard exit);
+**Sources:** `internal/goopgmain/main.go:360-363` (auto-discovery), `:406-415` (hard exit);
 `internal/config/guc.go:563-579` (`ApplyConfigEntries` aggregates unknown
 parameters into an error); measured against a live PG 18.3 initdb output.
 
@@ -753,7 +753,7 @@ can have run**; then SIGKILL → still `DBStateInProduction`. No PG needed.
   after M0130-S8.5's `finalizePromotion` stomps the TLI back to 1 while segments
   are named for TLI 2 — PG then PANICs `could not locate a valid checkpoint
   record`. Thread `full_page_writes` the same way (the GUC reaches the buffer
-  pool at `cmd/goopg/main.go:719-721` but not pg_control).
+  pool at `internal/goopgmain/main.go:719-721` but not pg_control).
 - S18.4 Stop hardcoding `nextMulti=1`/`oldestMulti=1`/commitTs in
   `encodeCheckPointStruct` (`internal/wal/recovery.go:783-794`); write live
   values and the currently-never-set `nextMultiOffset`/`oldestMultiDB`. Note the
@@ -830,7 +830,7 @@ the last checkpoint (`internal/wal/recovery.go:4408-4432`) rather than reading
   must do to PG's init file exactly what PG does to goopg's.)
 - S20.4 Seed `multixact.NewStoreAt` from `pg_control.nextMulti` — the seam exists
   at `internal/multixact/store.go:88` and **has no caller**;
-  `cmd/goopg/main.go:560` always calls `NewStore()`.
+  `internal/goopgmain/main.go:560` always calls `NewStore()`.
 - S20.5 Decide and document the `minRecoveryPoint` policy: for crash recovery
   (not archive recovery) PG leaves it invalid, and goopg should not invent one.
 

@@ -71,24 +71,42 @@ stale suffix in `RACE_SHARD_PKGS` masquerading as success). Measured
 slowest shard 1154s — comfortably inside the 45m budget and faster than the
 timeout it replaced.
 
+### Lane L step 3 — LLVM JIT module (`stage-jit.sh`)
+
+`scripts/jit-gate.sh` in the pinned worktree, wrapped the same way with
+`GOOPG_CG_UNIT=goopg-nightly-jit`: vet, tests, race tests and the server build
+of the nested module `jit/`, which `go test ./...` of the root module does not
+reach. No expected-fail. A host without LLVM 23 fails the stage
+(`fail(no-llvm)`); `scripts/setup-llvm23.sh` installs it.
+
 ### Lane H step 1 — oracle-port suite (`stage-testport.sh`)
 
 ```bash
-# three sequential shards, each appended to "$RUN_DIR/testport/go-test.log"
+# four shards in two parallel streams ("rest" and
+# "recovery,scripts,subscription"), each shard with its own log, joined into
+# "$RUN_DIR/testport/go-test.log" at the end
 GOOPG_CG_UNIT=goopg-nightly-testport GOOPG_MEM_HIGH=6G GOOPG_MEM_MAX=8G \
   scripts/goopg-test-run.sh \
   go test -v -timeout 120m -run '^TestPort_Recovery' ./internal/testport/
 #   ... -run '^TestPort_Subscription' ...
-#   ... -skip '^TestPort_(Recovery|Subscription)' ...
+#   ... -run '^TestPort_[A-Za-z0-9]*Scripts$' ...
+#   ... -timeout 180m -skip <the three patterns above> ...     (rest)
 ```
+
+**Two parallel streams and a fourth shard since 2026-12-31.** By then the rest
+shard no longer fitted 120 m even on its own (176 of its 971 tests never
+started), so the SQL-script oracles (`TestPort_*Scripts`, ~37 min and growing)
+became a shard of their own and rest got 180 m (`TESTPORT_REST_TIMEOUT`). The
+four selections were checked against `go test -list`: 1055 tests, each in
+exactly one shard. The stage refuses to start if `TESTPORT_STREAMS` misses,
+repeats or misnames a shard.
 
 **Sharded since 2026-12-23** (AI-20261223-011648-001). The single 120 m
 invocation timed out every night from 2026-12-12 on: the M0149 recovery and
 subscription TAP ports grew to ~80 min and ~30 min, so the package passed
 2 h and 161 of 663 tests, `TestPort_RegressSuite` among them, never
 started. Each shard now has its own budget (`TESTPORT_SHARD_TIMEOUT`,
-default 120m). The stage takes about 3 h instead of being cut off at 2 h.
-The third shard is a `-skip` complement, not a `-run` filter, so the rule
+default 120m). The rest shard is a `-skip` complement, not a `-run` filter, so the rule
 below still holds: every test in the package runs. `summarize.py` names a
 shard's `-timeout` panic as `testport/timeout`, with the test that was
 running, instead of the generic "no parseable cause" stage item.
@@ -345,7 +363,7 @@ Unchanged from the established process; the batch is a pure consumer:
 | S0 preflight + build | ~2–4 min |
 | Lane L units | ~10 min uncontended; up to `NIGHTLY_UNITS_TIMEOUT` (30m) under co-load |
 | Lane L race | ~15 min uncontended; `RACE_TIMEOUT` raised to 45m for the nightly. `internal/initdb` is sharded ×4 (≈20 min for the shard set alone, measured 2026-08-17) — see §"Per-package sharding" |
-| Lane H testport (incl. regress+isolation) | not yet measured as one run; budget `-timeout 120m`, record actual on first nights |
+| Lane H testport (incl. regress+isolation) | ~2.1 h in two streams (estimate from the 2026-12-31 shard times: recovery 54 min, scripts 37, subscription 36, rest 124); ~4.2 h one after another |
 | Lane H pgbench nightly (s=50, c=100, j=20, T=180×3) | ~12–15 min |
 | S2 TPC-H | sweep ≤ 2 h hard + ≤ ~35 min setup/spotcheck/EXPLAIN overhead (doc 05 §D scope note); baseline full pass 1469 s |
 | **Total** | ~2.5–5 h, dominated by testport + TPC-H |

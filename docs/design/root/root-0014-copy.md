@@ -120,3 +120,27 @@ COPY participates in current transaction state:
   - `COPY <name> FROM STDIN` with text-row counting and `COPY n` completion
 - Pending: parser/planner/executor-backed relation COPY, binary format mode,
   and full pgbench-`-i` compatibility.
+
+## COPY FREEZE: created or truncated in the current subtransaction (M0150-0038)
+
+PostgreSQL's `CopyFrom` takes `FREEZE` only for a relation whose
+`rd_createSubid` or `rd_newRelfilelocatorSubid` is the current subtransaction
+(SQLSTATE 55000 otherwise). The check runs after `BeginCopyFrom` has sent
+CopyInResponse, so the client sends its data first. goopg keeps the two
+relcache fields per session in `executor.BasicSession`:
+
+- `createSubids`: set by `RecordDDLCreate` (every CREATE TABLE path) to the
+  Id of the innermost savepoint entry, or 0 at the top level.
+- `newFileSubids`: set by user TRUNCATE (`execTruncate`), not by
+  ON COMMIT DELETE ROWS, which empties the table in place like PG's
+  `heap_truncate`.
+- `endNewRelSubids` is `AtEOSubXact_cleanup`: RELEASE hands a subtree's
+  records to the parent, and an abort drops them. ROLLBACK TO opens a new
+  subtransaction under the savepoint, so the outer level is current again
+  only after RELEASE. `EndExplicitTransaction` clears both maps.
+- `refuseFreeze` (copy_on_error.go) checks partitioned table, then foreign
+  table, then `NewInCurrentSubxact`, in PG's order.
+
+Not done yet (deferral ledger, M0150-0143): the "prior transaction activity"
+check (`ThereAreNoPriorRegisteredSnapshots`), and the rows themselves are not
+written frozen (`TABLE_INSERT_FROZEN`, all-visible pages).

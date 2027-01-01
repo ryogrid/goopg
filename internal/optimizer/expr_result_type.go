@@ -263,6 +263,9 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 	if x.ResultType != "" {
 		return catalog.Type{Name: x.ResultType}, true
 	}
+	if x.Op == parser.OpJSONGetText || x.Op == parser.OpJSONPathGetText {
+		return catalog.Type{Name: "text"}, true // of a json whose own type is not known here
+	}
 	return catalog.Type{}, false
 }
 

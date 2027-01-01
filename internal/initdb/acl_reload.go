@@ -25,6 +25,7 @@ func aclCatalogs() []aclCatalog {
 		{"pg_type", catalog.TypeRelationId, executor.PGTypeColumnsPG18(), "typacl"},
 		{"pg_foreign_data_wrapper", 2328, executor.PGForeignDataWrapperColumnsPG18(), "fdwacl"},
 		{"pg_foreign_server", 1417, executor.PGForeignServerColumnsPG18(), "srvacl"},
+		{"pg_language", 2612, executor.PGLanguageColumnsPG18(), "lanacl"},
 	}
 }
 
@@ -141,9 +142,9 @@ func reloadACLColumn(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus
 				return nil, false, errSkipBuiltinRow // a legacy-layout row has no ACL
 			}
 			r := aclRow{oid: uint32(d[0].Int)}
-			// Of what every database has, only schemas and the functions
-			// that initdb revokes from PUBLIC have their GRANTs written.
-			known := r.oid >= catalog.FirstUserOID || c.name == "pg_namespace" || c.name == "pg_proc" && catalog.BuiltinProcHasInitACL(r.oid)
+			// Of what every database has, only schemas, built-in functions
+			// and languages have their GRANTs written (M0150-0012, -0012a).
+			known := r.oid >= catalog.FirstUserOID || c.name == "pg_namespace" || c.name == "pg_proc" || c.name == "pg_language"
 			if !known || executor.ACLColumnIsNull(d[aclCol]) {
 				return nil, false, errSkipBuiltinRow
 			}

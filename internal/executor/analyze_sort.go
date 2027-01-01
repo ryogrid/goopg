@@ -71,7 +71,7 @@ func statKeys(values []Datum, colType catalog.Type) (keys []statKey, texts []str
 		case KindInt:
 			k.image = signedImage(d.Int)
 		case KindTime:
-			if d.Scale != 0 { // timetz
+			if d.TimeTZOffsetSecs() != 0 {
 				return nil, nil, false
 			}
 			k.image = signedImage(d.Int)

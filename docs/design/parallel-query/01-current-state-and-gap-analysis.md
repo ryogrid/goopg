@@ -174,7 +174,7 @@ before the bugs get subtle.
 `planner.Plan(stmt, cat)` (`internal/planner/planner.go:89`) takes no settings,
 and `executor.Context` carries no GUC handle. The existing GUC→planner bridge
 (`Registry.OnChange`, `internal/config/guc.go:423`, wired at
-`cmd/goopg/main.go:397,403`) sets a **process-global** `atomic.Bool` — adequate
+`internal/goopgmain/main.go:397,403`) sets a **process-global** `atomic.Bool` — adequate
 for a boolean kill switch, but wrong for `max_parallel_workers_per_gather`,
 which is a per-session integer the planner must read. New plumbing is required;
 [08](08-planner-integration.md) specifies it.

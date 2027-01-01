@@ -1,6 +1,6 @@
 # 05 — Gate Scoping and Test-Cache Policy
 
-Status: draft. Part of [test-gate-speedups](README.md).
+Status: §1 adopted; §2 IMPLEMENTED 2027-01-01 (see the adoption note in §2.2); §3 adopted as policy. Part of [test-gate-speedups](README.md).
 
 Doc [01 §2.1](01-where-time-goes.md) showed the Go test result cache is
 already the dominant speed lever (units 2412 s → 307 s; race 3577 s → 442 s)
@@ -54,7 +54,7 @@ Rules for every gate and every prompt that describes gates:
 Rule 3's implication for doc 03 is intentional self-criticism: cache policy
 constrains how the other proposals are implemented.
 
-## 2. Affected-package selection (proposed; ranked LAST — highest quality risk)
+## 2. Affected-package selection (implemented 2027-01-01; originally ranked LAST — highest quality risk)
 
 ### 2.1 Mechanism
 
@@ -99,11 +99,15 @@ fi
 #      plumbing — the import graph sees none of these. Simple and safe: widen.
 #  (b) build/format-bearing .go paths (REAL paths — there is no internal/codec;
 #      the heap codec lives in internal/executor, its WAL twin in internal/wal).
+#      _test.go files are exempt (owner decision 2027-01-01): they do not
+#      change the production on-disk format and are never imported by
+#      another package, so a _test.go-only change there uses normal closure
+#      selection; a mixed production+test change still widens.
 #  (c) breadth: >8 changed packages.
 if echo "$nondoc_changed" | grep -qv '\.go$'; then
   echo "affected-packages.sh: auto-widen (non-.go change)" >&2; full_set
 fi
-if echo "$nondoc_changed" | grep -qE \
+if echo "$nondoc_changed" | grep -v '_test\.go$' | grep -qE \
   '^internal/(catalog|storage|wal|access|config|initdb|mvcc|pglz|executor)/'; then
   echo "affected-packages.sh: auto-widen (format-or-build-bearing path)" >&2; full_set
 fi
@@ -153,7 +157,7 @@ answer:
 |--------|---------|--------|
 | test-only imports | `internal/analyzer`'s tests import `internal/planner` test-only; planner isn't in the widen regex, so a planner change would miss analyzer's tests under a `.Deps` closure | the closure runs over the test-expanded graph (`go list -test` + `.ForTest` mapping, §2.1) — this class is closed by construction, not by widening |
 | non-`.go` build inputs | `go:embed` of `postgresql.conf.sample` or initdb bootstrap data; testdata; go.mod; scripts | auto-widen on any non-doc non-`.go` change, §2.1 |
-| on-disk-format coupling without imports | codec change breaks a testport row that only talks wire protocol | auto-widen on format-bearing paths (real ones: `catalog|storage|wal|access|config|initdb|mvcc|pglz|executor`), §2.1 |
+| on-disk-format coupling without imports | codec change breaks a testport row that only talks wire protocol | auto-widen on format-bearing paths (real ones: `catalog|storage|wal|access|config|initdb|mvcc|pglz|executor`), non-`_test.go` only — `_test.go`-only changes there use normal closure selection, since test files do not change the format and are not imported by other packages, §2.1 |
 | deleted/moved packages | importers of a removed package never selected | unresolvable changed path ⇒ widen, §2.1 |
 | build tags / generated code | `//go:build integration` files invisible to plain `go list` | `-tags`-aware listing in the implementing loop; integration suites are outside the unit gate anyway |
 | behavioral coupling through a live server | dispatch change surfaces only in pgbench | the smoke hook still runs on EVERY commit, unconditionally — selection never touches it |
@@ -164,18 +168,34 @@ holds against a *green* nightly where a new failure stands out. The recent
 baseline is red every night with ambient regressions ranging 1–96
 (`ci/logs/history.jsonl`), so an escaped regression lands in an
 already-red pile routed through M-NIGHTLY triage — realistic detection is
-days, and attribution is a bisect. Therefore stage 6 carries an explicit
-**precondition**: the nightly must first have a sustained-green (or
+days, and attribution is a bisect. Therefore stage 6 originally carried an
+explicit **precondition**: the nightly must first have a sustained-green (or
 fully-per-test-triaged) baseline so that one new red is one new signal.
 Until then this proposal must not be adopted at all.
+
+> **Adoption note (2027-01-01).** The owner (Ryo) explicitly withdrew that
+> precondition and directed implementation without waiting for a
+> sustained-green nightly, accepting the detection-latency risk described
+> above: an escaped regression may hide in an already-red nightly and take
+> days plus a bisect to attribute. Implemented as
+> `scripts/affected-packages.sh` (staged-index input, fail-open widening,
+> test-expanded reverse-import closure) wired into
+> `scripts/ralph-precommit-test.sh` Part 1, with the selection recorded in
+> the units stamp and an empty selection refused for engine commits (gate
+> and commit-msg hook). CI and the nightly batch still run the FULL unit
+> suite; selection scopes only the per-commit units gate and never the
+> pgbench smoke. Self-test: `scripts/affected-packages-test.sh`. Also on
+> 2027-01-01 the owner directed that `_test.go` files be exempt from the
+> format/build-bearing widen trigger (b) above, for the reason stated
+> there; a mixed production+test change under those paths still widens.
 
 With a warm cache the honest marginal win is minutes, not tens of minutes —
 the cache already skips unchanged packages' *execution*, selection only skips
 their (fast) cache probes plus the build-graph walk. The big win appears
 exactly when the cache is cold (branch switch, toolchain bump) — which is
-also when selection's risk is highest. Hence: **optional, stage 6, adopt only
+also when selection's risk is highest. Hence the original ranking: **optional, stage 6, adopt only
 if the stage 1–4 levers prove insufficient AND the precondition above
-holds.** This mirrors the project's history: the pgbench-smoke hook exists
+holds** — superseded by the 2027-01-01 owner decision recorded above. This mirrors the project's history: the pgbench-smoke hook exists
 precisely because targeted testing let a concurrency regression class
 through — selection re-opens a smaller version of that hole, and must never
 be allowed to skip the smoke.
