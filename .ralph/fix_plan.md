@@ -21722,12 +21722,14 @@ completion path.
   - Resume: find where those two errors get a Position \(the domain check in the cast path, enum\_last/enum\_range's unsafe\-value check\) and drop it, as PG's errors carry no errposition there\.
   - 2027\-01\-01 \(done, stale\): at 29448a6e5 pg\-regress\-runner enum is a clean PASS \(0/660, no extra cursor lines\) and TestPort\_RegressSuite/enum passes; the must\-pass suite is the pin\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0100 — extended\-protocol pipelining: one transaction from the first Execute to Sync** \(filed 2026\-12\-19 by M0095\-0004i5a; nearby, not worked\)
+- [x] **M0150-0100 — extended\-protocol pipelining: one transaction from the first Execute to Sync** \(filed 2026\-12\-19 by M0095\-0004i5a; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004i5a
   - Proof: PG keeps every statement of a pipeline in one transaction until Sync \(exec\_execute\_message's CommandCounterIncrement path, finish\_xact\_command at Sync\): an error in a later statement rolls back the earlier ones, SET LOCAL lasts to Sync, and the transaction's snapshot/xid are shared\. goopg still commits each Execute \(dispatch\_extended\.go ownTx\)\. pgbench 001's pipeline assertions pass without it \(i5a\), so this is the fidelity half of the same blocker\.
   - Scope: keep the Execute's transaction open in connTx while pipelining and commit or roll back at Sync \(or at the error that skips to Sync\), with the advisory\-lock release, NOTIFY publish and GUC EndImplicitTransaction moved to that point\.
+  - 2027\-01\-01 \(done, stale\): fixed by 650fcb0fa \(P17\-132, 2026\-12\-27\)\. psql 18 pipeline probe, same script on goopg and a scratch PG 18\.3: a failing second statement rolls back the first \(0 rows\), SET LOCAL warns and lasts to Sync, both Executes see one txid — identical output \(only the work\_mem default differs, the owner\-gated 512MB\)\. Pin internal/postmaster/pipeline\_test\.go PASS\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0101 — CREATE TABLE constraint index tablespace \(column and table PRIMARY KEY / UNIQUE, EXCLUDE … USING INDEX TABLESPACE\)** \(filed 2026\-12\-19 by M0095\-0004i7; nearby, not worked\)
   Kind: impl
   Parent: none
