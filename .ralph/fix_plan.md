@@ -21935,12 +21935,15 @@ completion path.
     - Pin added: TestPort\_PolymorphicPgTypeof\.
     - Found on the way: M0150\-0162 \(CREATE FUNCTION accepts a polymorphic result it cannot infer\)\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0120 — a relation's pg\_type rowtype rows outlive it: temp tables at session end, and the RENAME behind a temp shadow** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+- [x] **M0150-0120 — a relation's pg\_type rowtype rows outlive it: temp tables at session end, and the RENAME behind a temp shadow** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a36
   - Proof: \(1\) `create temp table tfoo \(b int\)` in one session; after it ends, PG has no `tfoo` / `\_tfoo` rows while goopg keeps both \(also after a restart\)\. \(2\) regress alter\_table lines 165–176: with a public `attmp` and a temp `attmp`, `ALTER TABLE attmp RENAME TO attmp\_new` then `ALTER TABLE attmp RENAME TO attmp\_new2` — goopg's second rename does not take effect \(`attmp\_new2` does not exist\) and the public relation's rowtype rows survive its later drop\.
   - Scope: the temp\-relation cleanup at session end \(RemoveTempRelations\) must stamp the rowtype rows \(deleteRelationRowtypeFromCatalogHeap\); the rename / drop resolution of a name shadowed by pg\_temp must act on the relation search\_path finds\. M0149\-0001h1a36's naming rules skip such stale rows \(staleRowtypeRow\) meanwhile\.
+  - 2027\-01\-02 \(done, stale\): at ee6d31a0c both halves match PG 18\.3 on the probe: a temp table's tfoo / \_tfoo rows are gone once its backend has exited \(and after a restart\), and `ALTER TABLE attmp RENAME TO attmp\_new` / `… attmp\_new2` behind a temp shadow rename the temp then the public relation, whose rowtype rows go with DROP\. Fixed by later work \(d4a0a4a43, P14\-2: temporary relations are dropped, not forgotten\)\.
+    - Pin added: TestPort\_TempRowtypeCleanup \(the session\-end cleanup runs after the client has gone, so the test polls, as PG needs too\)\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0121 — DROP DOMAIN / DROP TYPE … CASCADE leaves a dependent range type in place** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
