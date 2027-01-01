@@ -779,7 +779,12 @@ heuristic stays live.)
   - Cause: the harness, not the engine\. clusterdb without \-d connects to PGDATABASE, else PGUSER, else the OS user \(clusterdb\.c\), never to \-U; PostgreSQL::Test::Cluster sets PGDATABASE=postgres and RunClientTool did not\.
   - 2027\-01\-01 \(done\): RunClientTool \(internal/testutil/cluster/cluster\.go\) sets PGDATABASE=postgres; the 20 tests that use it pass \(Scripts200Connstr still skips by design\)\.
   - Movement: none — harness fix\.
-- [ ] testport/TestPort\_TypeScripts — subtest range\_subtype fails \(AI\-20270101\-050132\-003; repro: `go test \-v \-run '^TestPort\_TypeScripts$' \./internal/testport/`\)\.
+- [x] testport/TestPort\_TypeScripts — subtest range\_subtype fails \(AI\-20270101\-050132\-003; repro: `go test \-v \-run '^TestPort\_TypeScripts$' \./internal/testport/`\)\.
+  - Reproduced at HEAD c51d88572 \(PG bin on PATH\): `select '[a,x]'::r2` \(range over an enum\) printed the enum error without PG's `LINE 1:` position; the integer subtype had it\.
+  - Cause: M0150\-0020 made evalCastValue's enum arm report a position only for a StringConst operand; rangeElement's cast has a nil operand, so the range literal's position was dropped\.
+  - 2027\-01\-01 \(done\): rangeElement \(internal/executor/rangetypes\.go\) gives a subtype input error without a position the literal's, as coerce\_type's errposition callback does for every error while a Const is input \(parse\_coerce\.c\)\. All range/enum/domain/multirange subtests pass\.
+  - Movement: regress rangetypes 437→39 and multirangetypes 1828→17 are inventory catch\-up, identical on a HEAD build \(this change moves neither\); enum 0\.
+  - Found on the way: json\_depth fails at HEAD \(not this change\) — filed M0150\-0153\.
 - [x] testport/TestE2E\_LogicalMessageReachesPgRecvlogical — the test itself is flaky \(AI\-20261214\-013440\-001; repro: `go test \-v \-count=3 \-run '^TestE2E\_LogicalMessageReachesPgRecvlogical$' \./internal/testport/`\)\.
   - Reproduced 1 of 3 at fefc9f308. The stream is right: BEGIN, message, COMMIT. The test looks for a byte C between the BEGIN and the message, and the commit timestamp inside BEGIN sometimes holds 0x43.
   - Fix: BEGIN is 21 bytes and pg\_recvlogical adds a newline, so check that the byte 22 before the message header is B, instead of searching.
@@ -22010,6 +22015,14 @@ completion path.
   Origin: M0110\-0001e3
   - Proof: `CREATE SCHEMA dump\_test; CREATE DOMAIN dump\_test\.us\_postal\_code AS text CONSTRAINT nn NOT NULL; CREATE DOMAIN public\.us\_postal\_code AS text CHECK \(VALUE <> ''\); COMMENT ON CONSTRAINT nn ON DOMAIN dump\_test\.us\_postal\_code IS 'x'` fails 42704 constraint "nn" for domain us\_postal\_code does not exist — the lookup found public\.us\_postal\_code; without the public twin it succeeds\. PG resolves the qualified name in its schema \(get\_object\_address\_type → LookupTypeNameOid\)\. COMMENT ON DOMAIN dump\_test\.us\_postal\_code would comment the public one the same way\.
   - Scope: operators\_ddl\.go COMMENT arms `domain` and the domain\-constraint arm call `im\.LookupDomain\(typeLookupName\(s\.ObjName\)\)`; typeLookupName keeps the schema only for built\-in type names, so a user schema is dropped and domainEntryLocked's bare\-name rule \(public first\) picks the wrong domain\. Use qualifiedTypeName \(as typeToDrop does\) and audit the other typeLookupName → Lookup\* callers \(LookupCompositeType in COMMENT ON COLUMN and base\_type\.go\) for the same loss\.
+- [ ] **M0150-0153 — json / jsonb input of a 14000\-deep array or object fails with "invalid input syntax for type json"** \(filed 2027\-01\-01 by M\-NIGHTLY AI\-20270101\-050132\-003; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M\-NIGHTLY AI\-20270101\-050132\-003
+  - TestPort\_TypeScripts/json\_depth: `select length\(a::jsonb::text\), length\(o::jsonb::text\) from d where n = 14000` gives 28000 \| 98001 in PG 18\.3; goopg says `ERROR:  invalid input syntax for type json`; the json\_array\_length / jsonb\_strip\_nulls block at n = 14000 fails the same way\. The 1000000\-deep rows still give PG's stack depth error\.
+  - Passed in nightly 20270101\-050132 at d87520612; fails at HEAD c51d88572 on a binary built without any working\-tree change, deterministic, also with PGOPTIONS=\-c jit=off\. Engine commits between: 6d17ef8b4, c5e319cc7, 66478d8ac, 418ea42a9 \(Go 1\.27 for both builds\) — suspect the depth guard of the JSON parser \(a stack measure that moved with the toolchain\)\.
+  - First step: bisect those four commits with GOOPG\_TEST\_BINARY and `go test \-run '^TestPort\_TypeScripts$/^json\_depth$' \./internal/testport/` \(PG bin on PATH\)\.
+
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

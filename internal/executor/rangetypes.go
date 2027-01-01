@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -459,7 +460,16 @@ func rangeElement(info builtinRangeType, d Datum, pos int, ctx *Context) (Datum,
 	if d.Kind != KindString || ctx == nil {
 		return evalCast(d, info.subtype, pos, ctx)
 	}
-	return evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, info.subtype, false), d)
+	v, err := evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, info.subtype, false), d)
+	// An error of the subtype's input function inside a range literal points
+	// at the literal, as coerce_type's parser errposition callback makes every
+	// error raised while a Const is input do (parse_coerce.c). The enum input
+	// reports a position only for a literal operand, which this cast has not.
+	var ee *ExecError
+	if err != nil && pos > 0 && errors.As(err, &ee) && ee.Pos == 0 {
+		ee.Pos = pos
+	}
+	return v, err
 }
 
 // rangeIn is range_in (rangetypes.c:90): parse, run the subtype's input
