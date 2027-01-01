@@ -2345,7 +2345,7 @@ reindex_stmt:
 		REINDEX opt_reindex_opts opt_concurrently reindex_kind opt_concurrently opt_if_exists_drop qualified_name
 			{
 				o := $2.(*reindexOpts)
-				r := NewReindexStmt($<p>1, o.verbose, $3 || $5, $4, qnText($7))
+				r := NewReindexStmt($<p>1, o.verbose, $3 || $5 || o.concurrently, $4, qnText($7))
 				r.Tablespace = o.tablespace
 				$$ = r
 			}
@@ -2354,7 +2354,7 @@ reindex_stmt:
 	| REINDEX opt_reindex_opts opt_concurrently reindex_all_kind opt_concurrently opt_reindex_db_name
 			{
 				o := $2.(*reindexOpts)
-				r := NewReindexStmt($<p>1, o.verbose, $3 || $5, $4, $6)
+				r := NewReindexStmt($<p>1, o.verbose, $3 || $5 || o.concurrently, $4, $6)
 				r.Tablespace = o.tablespace
 				$$ = r
 			}
@@ -2371,12 +2371,18 @@ opt_reindex_opts:
 	| '(' reindex_opt_list ')'         { $$ = $2 }
 
 reindex_opt_list:
-		reindex_opt                        { $$ = $1 }
-	| reindex_opt_list ',' reindex_opt     { $$ = mergeReindexOpts($1.(*reindexOpts), $3.(*reindexOpts)) }
+		reindex_opt                        { o := &reindexOpts{}; $1.(func(*reindexOpts))(o); $$ = o }
+	| reindex_opt_list ',' reindex_opt     { o := $1.(*reindexOpts); $3.(func(*reindexOpts))(o); $$ = o }
 
+/* gram.y utility_option_elem: a name and an optional value, interpreted by
+   ExecReindex's option loop (verbose, concurrently, tablespace; a later one
+   wins). M0150-0110. */
 reindex_opt:
-		VERBOSE            { $$ = &reindexOpts{verbose: true} }
-	| TABLESPACE ColId     { $$ = &reindexOpts{tablespace: $2} }
+		reindex_opt_name opt_opt_value     { $$ = reindexNamedOpt(yylex, $1, $2, $<p>1) }
+
+reindex_opt_name:
+		vacuum_opt_name    { $$ = $1 }
+	| CONCURRENTLY         { $$ = "concurrently" }
 
 reindex_kind:
 		INDEX       { $$ = "INDEX" }

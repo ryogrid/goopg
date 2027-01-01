@@ -4390,21 +4390,48 @@ func mergeWhenAt(v any, pos int) *MergeWhenClause {
 // reindexOpts carries REINDEX's parenthesised option list (VERBOSE,
 // TABLESPACE name) through the grammar. M0095-0004n4.
 type reindexOpts struct {
-	verbose    bool
-	tablespace string
+	verbose      bool
+	concurrently bool
+	tablespace   string
 }
 
-// mergeReindexOpts folds one more option into the list; a later TABLESPACE
-// replaces an earlier one, as ExecReindex's option loop does.
-func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
-	out := *a
-	if b.verbose {
-		out.verbose = true
+// reindexNamedOpt is one iteration of ExecReindex's option loop
+// (indexcmds.c): verbose and concurrently take defGetBoolean's values,
+// tablespace defGetString's, and any other name is 42601 "unrecognized
+// REINDEX option" at the option. A later option replaces an earlier one.
+// M0150-0110.
+func reindexNamedOpt(l yyLexer, name, val string, pos int) func(*reindexOpts) {
+	switch name {
+	case "verbose", "concurrently":
+		on, ok := defGetBoolean(val)
+		if !ok {
+			raiseErr(l, &SyntaxError{Pos: -1, Raw: true, Message: name + " requires a Boolean value"})
+		}
+		if name == "verbose" {
+			return func(o *reindexOpts) { o.verbose = on }
+		}
+		return func(o *reindexOpts) { o.concurrently = on }
+	case "tablespace":
+		if val == "" {
+			raiseErr(l, &SyntaxError{Pos: -1, Raw: true, Message: name + " requires a parameter"})
+		}
+		return func(o *reindexOpts) { o.tablespace = val }
 	}
-	if b.tablespace != "" {
-		out.tablespace = b.tablespace
+	raiseErr(l, &SyntaxError{Pos: pos, Raw: true, Message: "unrecognized REINDEX option \"" + name + "\""})
+	return func(*reindexOpts) {}
+}
+
+// defGetBoolean reads a utility option's value as define.c defGetBoolean
+// does: no value is true; 0 / 1, true / false and on / off (any case) are
+// accepted; anything else is not a Boolean.
+func defGetBoolean(val string) (on, ok bool) {
+	switch strings.ToLower(val) {
+	case "", "true", "on", "1":
+		return true, true
+	case "false", "off", "0":
+		return false, true
 	}
-	return &out
+	return false, false
 }
 
 // lockedRel is a name behind FOR UPDATE OF.

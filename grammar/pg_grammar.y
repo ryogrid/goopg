@@ -136,7 +136,7 @@
 %type <path>	opt_indirection indirection_el
 %type <expr>	opt_merge_and
 %type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target vacuum_relation
-%type <str>	vacuum_opt_name opt_opt_value
+%type <str>	vacuum_opt_name opt_opt_value reindex_opt_name
 %type <strs>	opt_prep_types prep_type_list lock_mode_words column_type_ref
 %type <str>	cursor_ref reindex_kind reindex_all_kind opt_reindex_db_name opt_cluster_using lock_mode_word opt_lock_mode
 %type <i64>	fetch_count cursor_options opt_cursor_hold

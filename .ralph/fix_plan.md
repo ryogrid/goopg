@@ -21815,12 +21815,16 @@ completion path.
   Origin: M0095\-0004n2d2
   - Proof: `CREATE TABLE pt\(a int\) PARTITION BY RANGE\(a\); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM \(0\) TO \(100\); CREATE INDEX pt\_a ON pt\(a\)`, then goopg stop/start: `'pt\_a'::regclass` fails 42P01 and pg\_inherits has no pt1\_a\_idx → pt\_a edge; the leaf index pt1\_a\_idx survives \(probe 2026\-12\-21, no REINDEX involved\)\.
   - Scope: the partitioned index \(relkind 'I', no storage\) needs its pg\_class / pg\_index rows written and reloaded, and the index inheritance edge its pg\_inherits row \(StoreSingleInheritance from index\_create / AttachPartitionEnsureIndexes\)\.
-- [ ] **M0150-0110 — REINDEX option list rejects CONCURRENTLY: `REINDEX \(CONCURRENTLY\) TABLE t` is a syntax error** \(filed 2026\-12\-21 by M0095\-0004n3; nearby, not worked\)
+- [x] **M0150-0110 — REINDEX option list rejects CONCURRENTLY: `REINDEX \(CONCURRENTLY\) TABLE t` is a syntax error** \(filed 2026\-12\-21 by M0095\-0004n3; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004n3
   - Proof: `REINDEX \(VERBOSE\) TABLE rv` works, `REINDEX \(CONCURRENTLY\) TABLE rv` and `REINDEX \(VERBOSE, CONCURRENTLY\) TABLE rv` fail 42601 at CONCURRENTLY \(probe 2026\-12\-21\); regress create\_index lines 1047, 1297, 1298 use the form\.
   - Scope: gram\.y ReindexStmt `opt_utility_option_list` → utility\_option\_list with CONCURRENTLY / TABLESPACE / VERBOSE as generic options \(indexcmds\.c ExecReindex parses them\), mapped onto ReindexStmt\.Concurrently / Tablespace\.
+  - 2027\-01\-02 \(done\): grammar/goopg\_ext\.y reindex\_opt is now `reindex\_opt\_name opt\_opt\_value` \(vacuum\_opt\_name or CONCURRENTLY\), read by parser reindexNamedOpt as ExecReindex's loop: verbose / concurrently through defGetBoolean \("%s requires a Boolean value"\), tablespace through defGetString \("%s requires a parameter"\), a later option wins, any other name 42601 "unrecognized REINDEX option" at the option\.
+    - Probe: an 18\-statement script gives byte\-identical psql output on goopg and PG 18\.3 \(carets included\)\.
+    - Tests: TestReindexOptionList, 3 new parity goldens\.
+  - Movement: regress create\_index 264→261 \(A/B against a HEAD build on :5533\); the inventory row was stale at 606 and now records 261\.
 - [ ] **M0150-0111 — GRANT / REVOKE on a built\-in function reports success and changes nothing** \(filed 2026\-12\-21 by M0110\-0001b; S2 — privilege; nearby, not worked\)
   Kind: impl
   Parent: none
