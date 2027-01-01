@@ -914,7 +914,10 @@ func (c *Cluster) RunClientTool(name string, args ...string) (util.CommandResult
 		Name:    name,
 		Args:    base,
 		Dir:     c.repoRoot,
-		Env:     []string{"PGPASSWORD="},
+		// PGDATABASE as PostgreSQL::Test::Cluster sets it: a tool run without
+		// a database (clusterdb, reindexdb) falls back to PGDATABASE, then
+		// PGUSER, then the OS user name — never to -U.
+		Env:     []string{"PGPASSWORD=", "PGDATABASE=postgres"},
 		Timeout: 60 * time.Second,
 	})
 }

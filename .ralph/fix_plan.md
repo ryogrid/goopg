@@ -774,7 +774,11 @@ heuristic stays live.)
     - pg\-regress\-runner on both builds: expected\-side lines 2020 → 2020 \(mismatch unchanged\), goopg\-side 584 → 661 = 80 `name|` rows − 3 error lines; the ratchet counts both sides\.
   - 2027\-01\-01 \(done\): pin raised to 2679 in internal/testport/testdata/regress\_differing\_lines\.csv; M0150\-0148's system\-view definitions will turn the 80 lines into matches and lower it again\.
   - Movement: regress rules 2104 → 2104 \(no expected\-side change\)\.
-- [ ] testport/TestPort\_Scripts010Clusterdb — FAIL \(AI\-20270101\-050132\-002; repro: `go test \-v \-run '^TestPort\_Scripts010Clusterdb$' \./internal/testport/`\)\.
+- [x] testport/TestPort\_Scripts010Clusterdb — FAIL `database "ryo" does not exist` \(AI\-20270101\-050132\-002; repro: `go test \-v \-run '^TestPort\_Scripts010Clusterdb$' \./internal/testport/`\)\.
+  - Reproduced at HEAD 16fa40cc6 with postgres/local\_install/bin on PATH; without it the test skips, which is why no earlier nightly ran it\.
+  - Cause: the harness, not the engine\. clusterdb without \-d connects to PGDATABASE, else PGUSER, else the OS user \(clusterdb\.c\), never to \-U; PostgreSQL::Test::Cluster sets PGDATABASE=postgres and RunClientTool did not\.
+  - 2027\-01\-01 \(done\): RunClientTool \(internal/testutil/cluster/cluster\.go\) sets PGDATABASE=postgres; the 20 tests that use it pass \(Scripts200Connstr still skips by design\)\.
+  - Movement: none — harness fix\.
 - [ ] testport/TestPort\_TypeScripts — subtest range\_subtype fails \(AI\-20270101\-050132\-003; repro: `go test \-v \-run '^TestPort\_TypeScripts$' \./internal/testport/`\)\.
 - [x] testport/TestE2E\_LogicalMessageReachesPgRecvlogical — the test itself is flaky \(AI\-20261214\-013440\-001; repro: `go test \-v \-count=3 \-run '^TestE2E\_LogicalMessageReachesPgRecvlogical$' \./internal/testport/`\)\.
   - Reproduced 1 of 3 at fefc9f308. The stream is right: BEGIN, message, COMMIT. The test looks for a byte C between the BEGIN and the message, and the commit timestamp inside BEGIN sometimes holds 0x43.

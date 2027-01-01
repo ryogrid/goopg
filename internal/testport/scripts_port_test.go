@@ -64,8 +64,8 @@ func TestPort_Scripts080PgIsready(t *testing.T) {
 //   - clusters a specific table using its index
 //   - clusterdb with connection string
 //
-// Skip: goopg parser does not support the CLUSTER statement. Implement
-// CLUSTER in parser+executor (at minimum a no-op stub) and remove this skip.
+// clusterdb without -d connects to PGDATABASE (RunClientTool sets it to
+// postgres, as PostgreSQL::Test::Cluster does), else the OS user's database.
 func TestPort_Scripts010Clusterdb(t *testing.T) {
 	if _, err := exec.LookPath("clusterdb"); err != nil {
 		t.Skip("clusterdb not in PATH")
