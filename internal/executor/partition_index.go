@@ -179,6 +179,9 @@ func (o *ddlOp) clonePartitionIndex(pos int, part *catalog.Table, parentIdx *cat
 		InitiallyDeferred:  parentIdx.InitiallyDeferred,
 		IsConstraint:       parentIdx.IsConstraint,
 		PartitionParentOID: parentIdx.OID,
+		// generateClonedIndexStmt: the clone takes the parent index's
+		// tablespace (parse_utilcmd.c). M0150-0101.
+		Tablespace: parentIdx.Tablespace,
 	}
 	if parentIdx.HasPredicate {
 		pred, err := optimizer.ResolveIndexPredicateOf(storedPlanCatalog(o.ctx), parentIdx, part)

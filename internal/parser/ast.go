@@ -1779,6 +1779,10 @@ type TableConstraintDef struct {
 	// pg_dump re-emit ` WHERE (pred)` (pg_get_indexdef_worker, ruleutils.c:1564)
 	// and the restored constraint stays partial. DU-002 slice 310.
 	ExclusionWhere Expr
+	// IndexTablespace is gram.y OptConsTableSpace on a PRIMARY KEY, UNIQUE or
+	// EXCLUDE constraint of CREATE TABLE: `USING INDEX TABLESPACE name`, the
+	// tablespace of the constraint's index ("" = the default). M0150-0101.
+	IndexTablespace string `dump:"omitempty"`
 }
 
 // TableForeignKeyDef describes a table-level FOREIGN KEY constraint, e.g.

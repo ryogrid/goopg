@@ -1025,6 +1025,7 @@ type tableElem struct {
 	uqAttrs    *constrAttrs
 	pkIncl     []string
 	pkAttrs    *constrAttrs
+	pkTS, uqTS string // USING INDEX TABLESPACE of the anonymous key (M0150-0101)
 	withPairs  [][2]string
 	inherits   []ObjectName
 	asSelect   *SelectStmt

@@ -12,6 +12,7 @@ type colConstraint struct {
 	fk         *fkInfo       // fk
 	seq        *identityOpts // identity_*
 	fdwOptions []FDWOptionChange
+	tablespace string // pk, uq: USING INDEX TABLESPACE (M0150-0101)
 	constrAttrs
 }
 
@@ -236,7 +237,8 @@ func (k *colConstraint) tableConstraint(column string) *TableConstraint {
 			NoInherit: k.kind == "check_noinh", NotEnforced: k.notEnforced}}
 	case "pk", "uq", "uq_nnd":
 		return &TableConstraint{Pos: k.pos, Key: &TableConstraintDef{Name: k.name, Columns: []string{column}, IsPrimary: k.kind == "pk",
-			NullsNotDistinct: k.kind == "uq_nnd", Deferrable: k.deferrable, InitiallyDeferred: k.initiallyDeferred}}
+			NullsNotDistinct: k.kind == "uq_nnd", Deferrable: k.deferrable, InitiallyDeferred: k.initiallyDeferred,
+			IndexTablespace: k.tablespace}}
 	case "fk":
 		return &TableConstraint{Pos: k.pos, ForeignKey: &TableForeignKeyDef{Name: k.name, Columns: []string{column},
 			RefTable: k.fk.refTable, RefColumns: k.fk.refCols, MatchFull: k.fk.matchFull,

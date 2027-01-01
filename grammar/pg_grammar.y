@@ -4465,10 +4465,11 @@ col_constraint:
 	   `ON DELETE PRIMARY KEY` PANICKED applyFkAction with an interface
 	   conversion (*colConstraint is not FKAction). Keep new
 	   col_constraint alternatives ABOVE the FK helper rules. */
-	| PRIMARY KEY         { $$ = &colConstraint{kind: "pk"} }
-	| UNIQUE              { $$ = &colConstraint{kind: "uq"} }
-	| UNIQUE NULLS_P NOT DISTINCT { $$ = &colConstraint{kind: "uq_nnd"} }
-	| UNIQUE NULLS_P DISTINCT     { $$ = &colConstraint{kind: "uq"} }
+	/* gram.y ColConstraintElem: PRIMARY KEY / UNIQUE … OptConsTableSpace. */
+	| PRIMARY KEY opt_cons_tablespace         { $$ = &colConstraint{kind: "pk", tablespace: $3} }
+	| UNIQUE opt_cons_tablespace              { $$ = &colConstraint{kind: "uq", tablespace: $2} }
+	| UNIQUE NULLS_P NOT DISTINCT opt_cons_tablespace { $$ = &colConstraint{kind: "uq_nnd", tablespace: $5} }
+	| UNIQUE NULLS_P DISTINCT opt_cons_tablespace     { $$ = &colConstraint{kind: "uq", tablespace: $4} }
 	/* ConstraintAttr — gram.y ColConstraint's own alternatives, NOT a trailer
 	   on each constraint element. Making them siblings in this loop is what
 	   keeps `NOT NULL` and `NOT DEFERRABLE` separable with one token of

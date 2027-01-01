@@ -102,7 +102,8 @@ func newTableKeys(s *parser.CreateTableStmt, cols []catalog.Column) ([]parser.Ta
 func sameKeyIndex(a, b *parser.TableConstraintDef) bool {
 	return !a.IsExclusion && !b.IsExclusion &&
 		slices.Equal(a.Columns, b.Columns) && slices.Equal(a.IncludeColumns, b.IncludeColumns) &&
-		a.NullsNotDistinct == b.NullsNotDistinct && a.Deferrable == b.Deferrable && a.InitiallyDeferred == b.InitiallyDeferred
+		a.NullsNotDistinct == b.NullsNotDistinct && a.Deferrable == b.Deferrable && a.InitiallyDeferred == b.InitiallyDeferred &&
+		a.IndexTablespace == b.IndexTablespace // transformIndexConstraints compares indexspace too
 }
 
 // checkKeyColumns is transformIndexConstraint's check of the columns. Those of
@@ -174,6 +175,12 @@ func (o *ddlOp) createKeyIndex(s *parser.CreateTableStmt, tbl *catalog.Table, k 
 		}
 	}
 	props.IncludeColumns, props.Deferrable, props.InitiallyDeferred = k.IncludeColumns, k.Deferrable, k.InitiallyDeferred
+	// OptConsTableSpace: USING INDEX TABLESPACE name. M0150-0101.
+	tsOID, err := resolveTablespaceClause(o.ctx, s.Pos(), k.IndexTablespace)
+	if err != nil {
+		return err
+	}
+	props.Tablespace = tsOID
 	if err := o.createBTreeIndex(s.Pos(), name, tbl, k.Columns, nil, !k.IsExclusion, k.IsPrimary, k.NullsNotDistinct, nil, nil, props); err != nil {
 		return err
 	}

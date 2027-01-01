@@ -188,34 +188,42 @@ table_element:
 	| table_constraint    { $$ = $1 }
 
 table_constraint:
-		PRIMARY KEY pk_cols opt_include opt_constr_attrs
-			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, pk: $3, pkIncl: $4, pkAttrs: a} }
-	| UNIQUE opt_unique_nnd uq_cols opt_include opt_constr_attrs
-			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, uq: [][]string{$3}, uqNND: $2, uqIncl: $4, uqAttrs: a} }
-	| CONSTRAINT ColId PRIMARY KEY pk_cols opt_include opt_constr_attrs
+		PRIMARY KEY pk_cols opt_include opt_cons_tablespace opt_constr_attrs
+			{ a, _ := $6.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, pk: $3, pkIncl: $4, pkTS: $5, pkAttrs: a} }
+	| UNIQUE opt_unique_nnd uq_cols opt_include opt_cons_tablespace opt_constr_attrs
+			{ a, _ := $6.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, uq: [][]string{$3}, uqNND: $2, uqIncl: $4, uqTS: $5, uqAttrs: a} }
+	| CONSTRAINT ColId PRIMARY KEY pk_cols opt_include opt_cons_tablespace opt_constr_attrs
 			{
-				a, _ := $7.(*constrAttrs)
-				$$ = &tableElem{keyPos: $<p>1, pk: $5, namedPk: namedTableConstraint($2, $5, true, $6, false, a)}
+				a, _ := $8.(*constrAttrs)
+				d := namedTableConstraint($2, $5, true, $6, false, a)
+				d.IndexTablespace = $7
+				$$ = &tableElem{keyPos: $<p>1, pk: $5, namedPk: d}
 			}
-	| CONSTRAINT ColId UNIQUE opt_unique_nnd uq_cols opt_include opt_constr_attrs
+	| CONSTRAINT ColId UNIQUE opt_unique_nnd uq_cols opt_include opt_cons_tablespace opt_constr_attrs
 			{
-				a, _ := $7.(*constrAttrs)
-				$$ = &tableElem{keyPos: $<p>1, namedUq: namedTableConstraint($2, $5, false, $6, $4, a)}
+				a, _ := $8.(*constrAttrs)
+				d := namedTableConstraint($2, $5, false, $6, $4, a)
+				d.IndexTablespace = $7
+				$$ = &tableElem{keyPos: $<p>1, namedUq: d}
 			}
 	/* EXCLUDE constraints — gram.y ExclusionConstraintElem. Anonymous ones go
 	   to TableExclusions, named ones to NamedConstraints, both as a
 	   TableConstraintDef with IsExclusion set. */
-	| EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_exclude_where opt_constr_attrs
+	| EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_cons_tablespace opt_exclude_where opt_constr_attrs
 			{
-				a, _ := $8.(*constrAttrs)
-				w, _ := $7.(Expr) // opt_exclude_where boxes an untyped nil
-				$$ = &tableElem{keyPos: $<p>1, exclusion: newExclusionConstraint("", $2, $4.([]excludeElem), $6, w, a)}
+				a, _ := $9.(*constrAttrs)
+				w, _ := $8.(Expr) // opt_exclude_where boxes an untyped nil
+				d := newExclusionConstraint("", $2, $4.([]excludeElem), $6, w, a)
+				d.IndexTablespace = $7
+				$$ = &tableElem{keyPos: $<p>1, exclusion: d}
 			}
-	| CONSTRAINT ColId EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_exclude_where opt_constr_attrs
+	| CONSTRAINT ColId EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_cons_tablespace opt_exclude_where opt_constr_attrs
 			{
-				a, _ := $10.(*constrAttrs)
-				w, _ := $9.(Expr)
-				$$ = &tableElem{keyPos: $<p>1, namedUq: newExclusionConstraint($2, $4, $6.([]excludeElem), $8, w, a)}
+				a, _ := $11.(*constrAttrs)
+				w, _ := $10.(Expr)
+				d := newExclusionConstraint($2, $4, $6.([]excludeElem), $8, w, a)
+				d.IndexTablespace = $9
+				$$ = &tableElem{keyPos: $<p>1, namedUq: d}
 			}
 	/* Table-level NOT NULL (PG 18's TableConstraint `NOT NULL columnname
 	   ConstraintAttributeSpec`, gram.y :4183). Distinct from the column
@@ -1616,13 +1624,14 @@ at_constraint:
 				a.OnDelete, a.OnUpdate, a.OnDeleteSetCols = acts.del, acts.up, acts.delSetCols
 				$$ = applyATTail(a, mustATTail($11))
 			}
-	| EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_exclude_where at_constr_tail
+	| EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_cons_tablespace opt_exclude_where at_constr_tail
 			{
 				a := NewATActionAt(AlterTableAddExclude, $<p>1)
 				d := newExclusionConstraint("", $2, $4.([]excludeElem), $6, nil, nil)
 				a.Columns, a.IncludeColumns, a.ExclusionOp, a.ExclusionMethod = d.Columns, d.IncludeColumns, d.ExclusionOp, d.Method
-				a.ExclusionWhere, _ = $7.(Expr)
-				$$ = applyATTail(a, mustATTail($8))
+				a.IndexTablespace = $7
+				a.ExclusionWhere, _ = $8.(Expr)
+				$$ = applyATTail(a, mustATTail($9))
 			}
 	| NOT NULL_P ColId at_constr_tail
 			{

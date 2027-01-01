@@ -12745,6 +12745,10 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 			return err
 		}
 		props.IncludeColumns, props.Deferrable, props.InitiallyDeferred = act.IncludeColumns, act.Deferrable, act.InitiallyDeferred
+		// OptConsTableSpace: USING INDEX TABLESPACE name. M0150-0101.
+		if props.Tablespace, err = resolveTablespaceClause(o.ctx, act.Pos(), act.IndexTablespace); err != nil {
+			return err
+		}
 		if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, false, false, false, nil, nil, props); err != nil {
 			return err
 		}
@@ -12769,6 +12773,7 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 			Deferrable:       act.Deferrable,
 			InitiallyDeferred: act.InitiallyDeferred,
 			ExclusionWhere:   act.ExclusionWhere,
+			IndexTablespace:  act.IndexTablespace,
 		}
 		if err := o.createExclusionIndexStub(act.Pos(), idxName, tbl, ec); err != nil {
 			return err
@@ -14188,6 +14193,11 @@ func (o *ddlOp) createExclusionIndexStub(pos int, idxName parser.ObjectName, tbl
 	if err := checkPartitionedKey(tbl, "EXCLUDE", ec.Columns, nil, ec.ExclusionOp); err != nil {
 		return err
 	}
+	// OptConsTableSpace: USING INDEX TABLESPACE name. M0150-0101.
+	tsOID, err := resolveTablespaceClause(o.ctx, pos, ec.IndexTablespace)
+	if err != nil {
+		return err
+	}
 	idx, err := im.CreateIndex(idxName, tbl, ec.Columns, false, "btree", false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
@@ -14198,6 +14208,7 @@ func (o *ddlOp) createExclusionIndexStub(pos int, idxName parser.ObjectName, tbl
 	idx.IsExclusion = true
 	idx.ExclusionOp = ec.ExclusionOp
 	idx.IncludeColumns = ec.IncludeColumns
+	idx.Tablespace = tsOID
 	// DEFERRABLE [INITIALLY DEFERRED] rides the stub index so pg_get_constraintdef
 	// / pg_constraint re-emit the clause on dump (no enforcement in v0). DU-002 slice 143.
 	idx.Deferrable = ec.Deferrable

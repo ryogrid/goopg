@@ -21730,12 +21730,17 @@ completion path.
   - Scope: keep the Execute's transaction open in connTx while pipelining and commit or roll back at Sync \(or at the error that skips to Sync\), with the advisory\-lock release, NOTIFY publish and GUC EndImplicitTransaction moved to that point\.
   - 2027\-01\-01 \(done, stale\): fixed by 650fcb0fa \(P17\-132, 2026\-12\-27\)\. psql 18 pipeline probe, same script on goopg and a scratch PG 18\.3: a failing second statement rolls back the first \(0 rows\), SET LOCAL warns and lasts to Sync, both Executes see one txid — identical output \(only the work\_mem default differs, the owner\-gated 512MB\)\. Pin internal/postmaster/pipeline\_test\.go PASS\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0101 — CREATE TABLE constraint index tablespace \(column and table PRIMARY KEY / UNIQUE, EXCLUDE … USING INDEX TABLESPACE\)** \(filed 2026\-12\-19 by M0095\-0004i7; nearby, not worked\)
+- [x] **M0150-0101 — CREATE TABLE constraint index tablespace \(column and table PRIMARY KEY / UNIQUE, EXCLUDE … USING INDEX TABLESPACE\)** \(filed 2026\-12\-19 by M0095\-0004i7; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004i7
   - Proof: regress tablespace runs `CREATE TABLE testschema.dflt (a int PRIMARY KEY USING INDEX TABLESPACE pg_default) PARTITION BY LIST (a)`; goopg: syntax error at or near \"USING\"\. i7 covered only ALTER TABLE ADD PRIMARY KEY / UNIQUE\.
   - Scope: gram\.y ColConstraintElem and ConstraintElem OptConsTableSpace for PRIMARY KEY, UNIQUE and EXCLUDE in CREATE TABLE, plus EXCLUDE in ALTER TABLE ADD CONSTRAINT; on a partitioned table the tablespace is inherited by the partitions' indexes \(DefineIndex\)\.
+  - 2027\-01\-02 \(done\): opt\_cons\_tablespace added to column PRIMARY KEY / UNIQUE \(all NULLS forms\), table PRIMARY KEY / UNIQUE \(anonymous and named, after INCLUDE\), EXCLUDE \(before WHERE\) in CREATE TABLE and ALTER TABLE ADD; TableConstraintDef\.IndexTablespace carries it to createKeyIndex / the exclusion stub / execAlterTableAddExclude \(resolveTablespaceClause → btreeIndexProps\.Tablespace\); sameKeyIndex compares it, as transformIndexConstraints does\. No new grammar conflicts \(59 known S/R\)\.
+    - A partition's cloned index takes the parent index's tablespace \(clonePartitionIndex, as generateClonedIndexStmt\) — also fixes CREATE INDEX … TABLESPACE on a partitioned parent\.
+    - Tests: TestCreateTableConsTablespace \(parser\), TestPort\_ConstraintIndexTablespace \(reltablespace, partition clone, restart, unknown tablespace\)\.
+    - Found: pg\_indexes\.tablespace is empty even when reltablespace is set \(also for CREATE INDEX … TABLESPACE\) — filed M0150\-0156\.
+  - Movement: regress tablespace 69→66; constraints, create\_table, alter\_table, create\_index, indexing, partition\_join unchanged vs a HEAD build\.
 - [ ] **M0150-0102 — shared advisory locks: concurrent pg\_advisory\_lock\_shared holders** \(filed 2026\-12\-19 by M0095\-0004i9; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22084,6 +22089,13 @@ completion path.
   Origin: M0150\-0097
   - `psql -c '  blah;'` prints `LINE 1:   blah;` with the caret under column 1; PG's cursor position is the token's offset in the query string \(scanner\_errposition\), so the caret sits under `b`\. `fee fi fo fum` \(no leading blanks\) is right\.
   - Resume: internal/parser/dispatch\.go / adapter\.go — the fragment offset of a trimmed statement is probably dropped from SyntaxError\.Pos; check the ErrorResponse Position for a leading\-blank statement against PG\.
+
+- [ ] **M0150-0156 — pg\_indexes\.tablespace is empty for an index in a tablespace** \(filed 2027\-01\-02 by M0150\-0101; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0101
+  - `CREATE INDEX i ON t \(a\) TABLESPACE ts` \(and a constraint index with USING INDEX TABLESPACE\): pg\_class\.reltablespace names ts, but `SELECT tablespace FROM pg\_indexes` is empty; PG's view \(system\_views\.sql\) joins pg\_tablespace on i\.reltablespace and shows ts\.
+  - Resume: the pg\_indexes view builder's tablespace column — read the index's Tablespace \(reltablespace\) and name it through pg\_tablespace\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
