@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -310,8 +309,7 @@ func jsonbConcat(l, r string) (Datum, error) {
 
 // parseJSONBText parses s as exactly one jsonb value.
 func parseJSONBText(s string) (jsonbValue, error) {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
+	dec := newJSONTokens(s)
 	v, err := parseJSONBValue(nil, dec, 0)
 	if err != nil {
 		if ee, ok := err.(*ExecError); ok {

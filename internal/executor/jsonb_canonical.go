@@ -96,8 +96,7 @@ func validateJSONText(ctx *Context, s string) error {
 // canonical rendering. It returns invalidJSONBError for malformed input or for
 // a string that holds more than one value (`{} {}`).
 func canonicalizeJSONB(ctx *Context, s string) (string, error) {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
+	dec := newJSONTokens(s)
 
 	v, err := parseJSONBValue(ctx, dec, 0)
 	if err != nil {
@@ -123,7 +122,7 @@ func canonicalizeJSONB(ctx *Context, s string) (string, error) {
 // preserves object member order (and duplicates) that Decode into
 // map[string]any would drop. Strings arrive already unescaped; numbers arrive
 // as json.Number (the raw literal), so neither loses information.
-func parseJSONBValue(ctx *Context, dec *json.Decoder, depth int) (jsonbValue, error) {
+func parseJSONBValue(ctx *Context, dec *jsonTokens, depth int) (jsonbValue, error) {
 	if !stackAllows(ctx, depth, jsonbLevelBytes) {
 		return jsonbValue{}, stackDepthError(ctx)
 	}

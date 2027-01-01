@@ -812,7 +812,9 @@ heuristic stays live.)
   - 2027\-01\-02 \(done\): LogicalConfirmReceivedLocation's lazy save — a confirmation alone marks the slot dirty; restart\_lsn / catalog\_xmin moves are still saved at once; every checkpoint saves dirty slots \(Slots\.SaveDirty via Checkpointer\.SetSaveSlotsFn, after LimitSavedLSNs at shutdown\)\. M0149\-0083b ledger item 1, first half\.
     - Catch\-up by hand 32 s → 0\.3 s; the pairing 310 s → 9 s\. Recovery 006/010/019/035/038/040/044/046/047 pass; TestConfirmationSavedAtCheckpoint\.
   - Movement: none\.
-- [ ] testport/TestPort\_TypeScripts — subtest json\_depth fails, also in the previous run; the defect is M0150\-0153 \(AI\-20270102\-000001\-006; repro: `go test \-v \-run '^TestPort\_TypeScripts$' \./internal/testport/`\)\.
+- [x] testport/TestPort\_TypeScripts — subtest json\_depth fails, also in the previous run; the defect is M0150\-0153 \(AI\-20270102\-000001\-006; repro: `go test \-v \-run '^TestPort\_TypeScripts$' \./internal/testport/`\)\.
+  - 2027\-01\-02 \(done\): fixed with M0150\-0153 \(encoding/json's 10000\-deep limit replaced by jsonTokens\); TestPort\_TypeScripts passes\.
+  - Movement: none\.
 - [x] testport/TestE2E\_LogicalMessageReachesPgRecvlogical — the test itself is flaky \(AI\-20261214\-013440\-001; repro: `go test \-v \-count=3 \-run '^TestE2E\_LogicalMessageReachesPgRecvlogical$' \./internal/testport/`\)\.
   - Reproduced 1 of 3 at fefc9f308. The stream is right: BEGIN, message, COMMIT. The test looks for a byte C between the BEGIN and the message, and the commit timestamp inside BEGIN sometimes holds 0x43.
   - Fix: BEGIN is 21 bytes and pg\_recvlogical adds a newline, so check that the byte 22 before the message header is B, instead of searching.
@@ -22126,13 +22128,17 @@ completion path.
   Origin: M0110\-0001e3
   - Proof: `CREATE SCHEMA dump\_test; CREATE DOMAIN dump\_test\.us\_postal\_code AS text CONSTRAINT nn NOT NULL; CREATE DOMAIN public\.us\_postal\_code AS text CHECK \(VALUE <> ''\); COMMENT ON CONSTRAINT nn ON DOMAIN dump\_test\.us\_postal\_code IS 'x'` fails 42704 constraint "nn" for domain us\_postal\_code does not exist — the lookup found public\.us\_postal\_code; without the public twin it succeeds\. PG resolves the qualified name in its schema \(get\_object\_address\_type → LookupTypeNameOid\)\. COMMENT ON DOMAIN dump\_test\.us\_postal\_code would comment the public one the same way\.
   - Scope: operators\_ddl\.go COMMENT arms `domain` and the domain\-constraint arm call `im\.LookupDomain\(typeLookupName\(s\.ObjName\)\)`; typeLookupName keeps the schema only for built\-in type names, so a user schema is dropped and domainEntryLocked's bare\-name rule \(public first\) picks the wrong domain\. Use qualifiedTypeName \(as typeToDrop does\) and audit the other typeLookupName → Lookup\* callers \(LookupCompositeType in COMMENT ON COLUMN and base\_type\.go\) for the same loss\.
-- [ ] **M0150-0153 — json / jsonb input of a 14000\-deep array or object fails with "invalid input syntax for type json"** \(filed 2027\-01\-01 by M\-NIGHTLY AI\-20270101\-050132\-003; nearby, not worked\)
+- [x] **M0150-0153 — json / jsonb input of a 14000\-deep array or object fails with "invalid input syntax for type json"** \(filed 2027\-01\-01 by M\-NIGHTLY AI\-20270101\-050132\-003; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M\-NIGHTLY AI\-20270101\-050132\-003
   - TestPort\_TypeScripts/json\_depth: `select length\(a::jsonb::text\), length\(o::jsonb::text\) from d where n = 14000` gives 28000 \| 98001 in PG 18\.3; goopg says `ERROR:  invalid input syntax for type json`; the json\_array\_length / jsonb\_strip\_nulls block at n = 14000 fails the same way\. The 1000000\-deep rows still give PG's stack depth error\.
   - Passed in nightly 20270101\-050132 at d87520612; fails at HEAD c51d88572 on a binary built without any working\-tree change, deterministic, also with PGOPTIONS=\-c jit=off\. Engine commits between: 6d17ef8b4, c5e319cc7, 66478d8ac, 418ea42a9 \(Go 1\.27 for both builds\) — suspect the depth guard of the JSON parser \(a stack measure that moved with the toolchain\)\.
   - First step: bisect those four commits with GOOPG\_TEST\_BINARY and `go test \-run '^TestPort\_TypeScripts$/^json\_depth$' \./internal/testport/` \(PG bin on PATH\)\.
+  - 2027\-01\-02 \(done\): no bisect needed — the limit is encoding/json's: under Go 1\.27 its Decoder refuses nesting deeper than 10000 \(10000 passes, 10500 fails; the ::json cast, which uses goopg's jsonLexer, was fine\)\. jsonb input, json\_array\_length / jsonb\_strip\_nulls \(parseJSONBText\), @> and IS JSON WITH UNIQUE KEYS all read tokens through it\.
+    - New internal/executor/json\_tokens\.go: jsonTokens, the Decoder's Token / More with UseNumber over the string and no depth limit; strings are still unescaped by encoding/json \(one level\)\. parseJSONBValue's stackAllows keeps PG's check\_stack\_depth: a 1000000\-deep value still gives "stack depth limit exceeded"\.
+    - 14000\-deep: jsonb::text lengths 28000 / 98001 as PG; TestPort\_TypeScripts passes \(json\_depth included\); TestJSONTokensMatchDecoder compares the token streams with the Decoder's on 41 valid and invalid inputs\.
+  - Movement: regress json / jsonb / jsonb\_jsonpath / jsonpath / sqljson\* unchanged; json\_encoding 59→33 is inventory catch\-up \(33 on a HEAD build too\)\.
 
 - [ ] **M0150-0154 — identifiers longer than 63 bytes are kept whole; PG truncates them to NAMEDATALEN\-1 with a NOTICE** \(filed 2027\-01\-01 by M0150\-0091; nearby, not worked\)
   Kind: impl

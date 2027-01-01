@@ -1,9 +1,7 @@
 package executor
 
 import (
-	"encoding/json"
 	"math/big"
-	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
@@ -24,8 +22,7 @@ func evalJSONBContains(l, r Datum) (Datum, error) {
 	var v [2]jsonbValue
 	for i, d := range [2]Datum{l, r} {
 		s, _ := datumAsString(d)
-		dec := json.NewDecoder(strings.NewReader(s))
-		dec.UseNumber()
+		dec := newJSONTokens(s)
 		var err error
 		if v[i], err = parseJSONBValue(nil, dec, 0); err != nil {
 			return Datum{}, jsonInputError(nil, s, true)

@@ -115,8 +115,7 @@ func jsonFirstTokenKind(s string) byte {
 // jsonKeysUnique is json_validate's check_unique_keys pass over a valid JSON
 // text: no object anywhere has the same (de-escaped) key twice.
 func jsonKeysUnique(s string) bool {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
+	dec := newJSONTokens(s)
 	type frame struct {
 		keys    map[string]bool
 		wantKey bool
