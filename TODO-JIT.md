@@ -146,7 +146,7 @@ T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with
 ## P10 Completion
 
 - [ ] T10.1 Whole regress suite with JIT forced
-- [ ] T10.2 `jit_dump_bitcode`
+- [x] T10.2 `jit_dump_bitcode`
 - [ ] T10.3 Default of `jit`
 - [ ] T10.4 Findings moved into the design documents, ledger complete
 

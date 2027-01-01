@@ -273,7 +273,7 @@ func BenchmarkJoin(b *testing.B) {
 					values = append(values, value(c.Class, 5000))
 				}
 				var instr jit.Instrumentation
-				code, err := testSessions()[0].compile(p, flags, &instr)
+				code, err := testSessions()[0].compile(p, flags, &instr, nil)
 				if err != nil {
 					b.Fatal(err)
 				}

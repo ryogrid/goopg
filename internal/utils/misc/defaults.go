@@ -592,8 +592,8 @@ func BuildDefaultRegistry() *Registry {
 		Scope:       ScopeServer,
 	}))
 	// The rest of the jit_* parameters, as in guc_tables.c.
-	// jit_debugging_support, jit_profiling_support, jit_dump_bitcode and
-	// jit_provider have no effect.
+	// jit_debugging_support, jit_profiling_support and jit_provider have no
+	// effect.
 	r.MustRegister(NewVariable(Variable{
 		Name: "jit_debugging_support", Type: TypeBool, BootVal: "off",
 		Context: ContextSuBackend,

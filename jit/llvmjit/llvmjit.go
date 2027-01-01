@@ -56,7 +56,13 @@ func (provider) Supports(p jit.Program, _ jit.Flags) bool {
 	return ok && supports(k)
 }
 
-func (provider) Compile(p jit.Program, flags jit.Flags, instr *jit.Instrumentation) (jit.Code, error) {
+func (v provider) Compile(p jit.Program, flags jit.Flags, instr *jit.Instrumentation) (jit.Code, error) {
+	return v.CompileDump(p, flags, instr, "")
+}
+
+// CompileDump implements jit.Dumper. As in PostgreSQL, a file that cannot be written does not
+// make the compilation fail.
+func (provider) CompileDump(p jit.Program, flags jit.Flags, instr *jit.Instrumentation, prefix string) (jit.Code, error) {
 	k, ok := p.(*jit.KernelProgram)
 	if !ok {
 		return nil, fmt.Errorf("a program of type %T", p)
@@ -65,8 +71,22 @@ func (provider) Compile(p jit.Program, flags jit.Flags, instr *jit.Instrumentati
 	if err != nil {
 		return nil, err
 	}
-	return s.compile(k, flags, instr)
+	if prefix == "" {
+		return s.compile(k, flags, instr, nil)
+	}
+	return s.compile(k, flags, instr, func(generation uint64, optimized bool, mod *ir.Module) {
+		name := fmt.Sprintf("%s.%d.bc", prefix, generation)
+		if optimized {
+			name = fmt.Sprintf("%s.%d.optimized.bc", prefix, generation)
+		}
+		if err := mod.WriteBitcode(name); err != nil {
+			jit.Logger().Warn("could not write the bitcode of a JIT kernel", "file", name, "err", err)
+		}
+	})
 }
+
+// dumpFunc gets a module as generated, and again after the passes.
+type dumpFunc func(generation uint64, optimized bool, mod *ir.Module)
 
 // session is what llvm_session_initialize sets up. It is safe for concurrent use.
 type session struct {
@@ -77,10 +97,6 @@ type session struct {
 	// library is added with the first kernel, so that no query waits for it.
 	library    func() error
 	generation atomic.Uint64
-
-	// dump, if set, gets each module as generated, and after the passes. It is for
-	// jit_dump_bitcode, which does not reach a provider yet, and for the tests.
-	dump func(name string, optimized bool, mod *ir.Module)
 
 	mu       sync.Mutex
 	machines [2][]*target.TargetMachine // that are not in use, by optLevel
@@ -185,7 +201,7 @@ func (c *code) Free() {
 
 // compile is llvm_compile_module, for a module with one kernel. A panic of go-llvm, which
 // is how it reports a wrong use, goes to package jit as a failure; all is given back then.
-func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Instrumentation) (*code, error) {
+func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Instrumentation, dump dumpFunc) (*code, error) {
 	if err := s.library(); err != nil {
 		return nil, err
 	}
@@ -195,8 +211,13 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 	if flags&jit.PGJIT_OPT3 != 0 && p.Kind == jit.KernelJoin && len(p.Columns) <= jit.MaxOptimized {
 		level = optAggressive
 	}
-	name := fmt.Sprintf("kernel_%d_0", s.generation.Add(1)) // llvm_expand_funcname
-	object, err := s.object(name, level, instr, func(mod *ir.Module) { compileKernel(mod, p, name, level, flags, instr) })
+	generation := s.generation.Add(1)
+	name := fmt.Sprintf("kernel_%d_0", generation) // llvm_expand_funcname
+	var dumpModule func(bool, *ir.Module)
+	if dump != nil {
+		dumpModule = func(optimized bool, mod *ir.Module) { dump(generation, optimized, mod) }
+	}
+	object, err := s.object(level, instr, dumpModule, func(mod *ir.Module) { compileKernel(mod, p, name, level, flags, instr) })
 	if err != nil {
 		return nil, fmt.Errorf("%w\n%s", err, p)
 	}
@@ -221,8 +242,9 @@ func (s *session) compile(p *jit.KernelProgram, flags jit.Flags, instr *jit.Inst
 }
 
 // object has emit fill a module, optimises it (llvm_optimize_module) and returns the object
-// file, which refers to nothing but the allowed symbols.
-func (s *session) object(name string, level optLevel, instr *jit.Instrumentation, emit func(*ir.Module)) (*llvm.MemoryBuffer, error) {
+// file, which refers to nothing but the allowed symbols. dump, if set, gets the module before
+// and after that.
+func (s *session) object(level optLevel, instr *jit.Instrumentation, dump func(optimized bool, mod *ir.Module), emit func(*ir.Module)) (*llvm.MemoryBuffer, error) {
 	tm, err := s.machine(level)
 	if err != nil {
 		return nil, err
@@ -241,8 +263,8 @@ func (s *session) object(name string, level optLevel, instr *jit.Instrumentation
 	}
 	generated := time.Now()
 	instr.Generation += generated.Sub(start)
-	if s.dump != nil {
-		s.dump(name, false, mod)
+	if dump != nil {
+		dump(false, mod)
 		generated = time.Now()
 	}
 	if err := pass.RunPasses(mod, passes[level], pass.WithTargetMachine(tm)); err != nil {
@@ -250,8 +272,8 @@ func (s *session) object(name string, level optLevel, instr *jit.Instrumentation
 	}
 	optimized := time.Now()
 	instr.Optimization += optimized.Sub(generated)
-	if s.dump != nil {
-		s.dump(name, true, mod)
+	if dump != nil {
+		dump(true, mod)
 		optimized = time.Now()
 	}
 	defer func() { instr.Emission += time.Since(optimized) }()

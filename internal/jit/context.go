@@ -22,6 +22,7 @@ import (
 // The methods accept a nil *Context, which compiles nothing.
 type Context struct {
 	flags Flags
+	dump  string // see Dump
 	refs  atomic.Int32
 
 	mu      sync.Mutex
@@ -103,6 +104,11 @@ func New(flags Flags) *Context {
 	}
 	return c
 }
+
+// Dump has each program of the statement compiled anew, even if an earlier statement has left
+// the kernel, and written to files whose names begin with prefix (jit_dump_bitcode). It is
+// called before the context is used.
+func (c *Context) Dump(prefix string) { c.dump = prefix }
 
 // Flags are those the statement was started with.
 func (c *Context) Flags() Flags {
@@ -254,7 +260,7 @@ func (e *Entry) start(v *version, p Program) {
 	if v.kernel.Load() != nil || c.refs.Load() <= 0 {
 		return
 	}
-	k, mine := e.prov.cache.acquire(p, c.flags)
+	k, mine := e.prov.cache.acquire(p, c.flags, c.dump)
 	v.mine = mine
 	v.kernel.Store(k)
 }

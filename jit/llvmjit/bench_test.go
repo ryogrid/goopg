@@ -66,7 +66,7 @@ func BenchmarkCompile(b *testing.B) {
 					p.NoBitmap = !bitmap
 					var instr jit.Instrumentation
 					for range b.N {
-						c, err := testSessions()[0].compile(p, flagsLess, &instr)
+						c, err := testSessions()[0].compile(p, flagsLess, &instr, nil)
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -202,7 +202,7 @@ func BenchmarkBatch(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				code, err := testSessions()[0].compile(p, flags, new(jit.Instrumentation))
+				code, err := testSessions()[0].compile(p, flags, new(jit.Instrumentation), nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -259,7 +259,7 @@ func aggProgram() (kp jit.KernelProgram, one jit.Value) {
 }
 
 func benchRun(b *testing.B, p *jit.KernelProgram, values []jit.Value, tp *testPage) {
-	c, err := testSessions()[0].compile(p, flagsLess, new(jit.Instrumentation))
+	c, err := testSessions()[0].compile(p, flagsLess, new(jit.Instrumentation), nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestDump(t *testing.T) {
 	for kinds := range benchKinds {
 		for _, n := range []int{1, 4, 16, 64} {
 			p, _ := scanProgram(t, n, benchKinds[kinds]...)
-			s.dump = func(_ string, optimized bool, mod *ir.Module) {
+			dump := func(_ uint64, optimized bool, mod *ir.Module) {
 				name := fmt.Sprintf("%s/%s-%d", dir, kinds, n)
 				if optimized {
 					name += "-optimized"
@@ -305,7 +305,7 @@ func TestDump(t *testing.T) {
 					t.Error(err)
 				}
 			}
-			if c, err := s.compile(p, flagsLess, new(jit.Instrumentation)); err != nil {
+			if c, err := s.compile(p, flagsLess, new(jit.Instrumentation), dump); err != nil {
 				t.Error(err)
 			} else {
 				c.Free()

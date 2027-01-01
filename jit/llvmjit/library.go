@@ -35,7 +35,7 @@ var library = map[string]func(*emitter) ir.Function{
 
 // addLibrary compiles the library into the session.
 func (s *session) addLibrary() error {
-	object, err := s.object("library", optLess, new(jit.Instrumentation), func(mod *ir.Module) {
+	object, err := s.object(optLess, new(jit.Instrumentation), nil, func(mod *ir.Module) {
 		sh := newShared(mod.Context())
 		sh.library = libraryDefined
 		e := &emitter{ctx: mod.Context(), mod: mod, shared: sh}

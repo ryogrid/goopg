@@ -88,6 +88,36 @@ func TestCacheKey(t *testing.T) {
 	}
 }
 
+// A statement that dumps its modules has them compiled anew, and for itself alone.
+func TestCacheDump(t *testing.T) {
+	p := (&jittest.Provider{}).Install(t)
+	defer jit.SetCacheSize(1 << 20)()
+	use := func(dump string, narrow bool) int32 {
+		c := jit.New(all)
+		defer c.Release()
+		c.Dump(dump)
+		if k, err := c.Compile(context.Background(), 1, 0, &jittest.Program{Name: "p", Narrow: narrow}); k == nil || err != nil {
+			t.Fatalf("%v, %v", k, err)
+		}
+		return p.Compiled.Load()
+	}
+	if n := use("", false); n != 1 || p.Dumped.Load() != nil {
+		t.Errorf("without a dump: %d compilations", n)
+	}
+	for want := int32(2); want <= 4; want++ {
+		if n := use("dir/7", want == 4); n != want || *p.Dumped.Load() != "dir/7" {
+			t.Errorf("%d compilations, want %d; prefix %q", n, want, *p.Dumped.Load())
+		}
+	}
+	if n := use("", false); n != 4 || jit.Cache().Kernels != 4 {
+		t.Errorf("%d compilations, %+v", n, jit.Cache())
+	}
+	jit.SetCacheSize(0)()
+	if st := jit.Cache(); st.Kernels != 0 || st.Size != 0 || p.Freed.Load() != 4 {
+		t.Errorf("%+v, %d freed", st, p.Freed.Load())
+	}
+}
+
 // Beyond the limit the kernels go that have not been used for the longest time.
 func TestCacheEviction(t *testing.T) {
 	p := (&jittest.Provider{}).Install(t)

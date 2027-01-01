@@ -37,7 +37,8 @@ func TestJitSettings(t *testing.T) {
 	set("jit_inline_above_cost", "12.5")
 	set("jit_expressions", "off")
 	set("jit_tuple_deforming", "off")
-	want = jit.Settings{AboveCost: -1, InlineAboveCost: 12.5}
+	set("jit_dump_bitcode", "on")
+	want = jit.Settings{AboveCost: -1, InlineAboveCost: 12.5, DumpBitcode: true}
 	if got := sessionLimits(sess).Jit; got == nil || *got != want {
 		t.Errorf("changed: %+v, want %+v", got, want)
 	}

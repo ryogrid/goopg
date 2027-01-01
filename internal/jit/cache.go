@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"fmt"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -63,12 +64,15 @@ func cacheKey(p Program, flags Flags) string {
 type narrower interface{ RedoBitmaps() bool }
 
 // acquire returns the kernel of p, or its compilation, which it starts if need be; mine
-// reports that. The caller gives it back with release.
-func (c *cache) acquire(p Program, flags Flags) (k *cached, mine bool) {
+// reports that. The caller gives it back with release. With dump set (Context.Dump) it always
+// starts one, of which no other statement gets the kernel.
+func (c *cache) acquire(p Program, flags Flags, dump string) (k *cached, mine bool) {
 	key := cacheKey(p, flags)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if key[1] != 0 {
+	if dump != "" {
+		key = "dump " + strconv.FormatInt(c.misses, 10) // like no cacheKey
+	} else if key[1] != 0 {
 		// The kernel with all the code is better, but not worth waiting for.
 		if k := c.kernels[key[:1]+"\x00"+key[2:]]; k != nil && isClosed(k.done) {
 			key = k.key
@@ -87,7 +91,7 @@ func (c *cache) acquire(p Program, flags Flags) (k *cached, mine bool) {
 	k = &cached{key: key, done: make(chan struct{}), refs: 1, abandoned: make(chan struct{})}
 	c.kernels[key] = k
 	compiling.Add(1)
-	go c.compile(k, p, flags)
+	go c.compile(k, p, flags, dump)
 	return k, true
 }
 
@@ -135,7 +139,7 @@ func Compiling() int64 { return compiling.Load() }
 
 // compile is the goroutine of a compilation, which belongs to no statement. It cannot be
 // interrupted, but one that waits for its turn ends with the last statement that wants it.
-func (c *cache) compile(k *cached, p Program, flags Flags) {
+func (c *cache) compile(k *cached, p Program, flags Flags, dump string) {
 	defer compiling.Add(-1)
 	defer func() {
 		if r := recover(); r != nil { // of Code.Free
@@ -156,7 +160,7 @@ func (c *cache) compile(k *cached, p Program, flags Flags) {
 		close(k.done)
 		return
 	}
-	code, err := compile(c.prov, p, flags, &k.instr)
+	code, err := compile(c.prov, p, flags, &k.instr, dump)
 	if err != nil {
 		logFailure(err)
 	}
@@ -172,13 +176,16 @@ func (c *cache) compile(k *cached, p Program, flags Flags) {
 	c.unlockEvicting()
 }
 
-// compile is Provider.Compile; a panic is a failure like others.
-func compile(prov Provider, p Program, flags Flags, instr *Instrumentation) (code Code, err error) {
+// compile is Provider.Compile, or CompileDump; a panic is a failure like others.
+func compile(prov Provider, p Program, flags Flags, instr *Instrumentation, dump string) (code Code, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			code, err = nil, fmt.Errorf("panic: %v", r)
 		}
 	}()
+	if d, ok := prov.(Dumper); ok && dump != "" {
+		return d.CompileDump(p, flags, instr, dump)
+	}
 	return prov.Compile(p, flags, instr)
 }
 

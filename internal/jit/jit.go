@@ -34,6 +34,7 @@ type Settings struct {
 	AboveCost         float64 // jit_above_cost; negative: never
 	OptimizeAboveCost float64 // jit_optimize_above_cost; likewise
 	InlineAboveCost   float64 // jit_inline_above_cost; likewise
+	DumpBitcode       bool    // jit_dump_bitcode
 }
 
 // Flags decides for a plan with the given total cost, as standard_planner does
@@ -83,6 +84,13 @@ type Provider interface {
 	// Compile translates p and adds the times that it took to instr. The number of
 	// functions is counted by the caller.
 	Compile(p Program, flags Flags, instr *Instrumentation) (Code, error)
+}
+
+// Dumper is a Provider that can write what it generates to files.
+type Dumper interface {
+	// CompileDump is Compile that writes prefix.<generation>.bc, the module as generated,
+	// and prefix.<generation>.optimized.bc.
+	CompileDump(p Program, flags Flags, instr *Instrumentation, prefix string) (Code, error)
 }
 
 // Program is the provider-independent description of a kernel.

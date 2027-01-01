@@ -29,7 +29,7 @@ The library takes about 15 ms. It is compiled with the first kernel, in the back
 
 Release is `ResourceTracker.Remove` (8 µs). A kernel is removed only when no call can be running: the reference count of its cache entry is 0.
 
-`jit_dump_bitcode` writes the module before and after step 4.
+`jit_dump_bitcode` writes the module before and after step 4 (`jit.Dumper`). A file that cannot be written is a warning in the log.
 
 A panic in steps 1 to 6 is recovered, the context closed, and an error returned.
 

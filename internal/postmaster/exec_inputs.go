@@ -84,6 +84,7 @@ func readJitSettings(sess *misc.SessionRegistry) *jit.Settings {
 		AboveCost:         cost("jit_above_cost"),
 		OptimizeAboveCost: cost("jit_optimize_above_cost"),
 		InlineAboveCost:   cost("jit_inline_above_cost"),
+		DumpBitcode:       on("jit_dump_bitcode"),
 	}
 }
 

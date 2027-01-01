@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,9 @@ func (c *Context) startJit(plan optimizer.Node, s *jit.Settings) {
 		return
 	}
 	c.jit = jit.New(flags)
+	if s.DumpBitcode && c.Pool != nil {
+		c.jit.Dump(filepath.Join(c.Pool.Manager().DataDir(), c.backendPID()))
+	}
 	if c.jits != nil {
 		c.jits.add(c.jit)
 	}

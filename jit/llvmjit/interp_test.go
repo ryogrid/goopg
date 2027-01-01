@@ -132,7 +132,7 @@ func compare(t testing.TB, p *jit.KernelProgram, values []jit.Value, v variant) 
 		t.Fatal(err)
 	}
 	var instr jit.Instrumentation
-	compiled, err := testSessions()[v.session].compile(p, v.flags, &instr)
+	compiled, err := testSessions()[v.session].compile(p, v.flags, &instr, nil)
 	if err != nil {
 		t.Fatalf("%s: %v", v.name, err)
 	}

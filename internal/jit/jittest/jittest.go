@@ -23,6 +23,8 @@ type Provider struct {
 	Gate    chan struct{} // if set, Compile waits until it is closed
 
 	Inits, Started, Compiled, Freed atomic.Int32
+
+	Dumped atomic.Pointer[string] // the prefix of the last CompileDump
 }
 
 // Install makes p the provider for the time of the test.
@@ -59,6 +61,12 @@ func (p *Provider) Compile(prog jit.Program, _ jit.Flags, instr *jit.Instrumenta
 	instr.Add(Times)
 	p.Compiled.Add(1)
 	return &code{p: p, failFree: prog.(*Program).Fail == "free"}, nil
+}
+
+// CompileDump is jit.Dumper's. It writes nothing.
+func (p *Provider) CompileDump(prog jit.Program, flags jit.Flags, instr *jit.Instrumentation, prefix string) (jit.Code, error) {
+	p.Dumped.Store(&prefix)
+	return p.Compile(prog, flags, instr)
 }
 
 type code struct {

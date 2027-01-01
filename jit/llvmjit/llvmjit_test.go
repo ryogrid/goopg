@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/jit"
+	"github.com/kkkunny/go-llvm"
 	"github.com/kkkunny/go-llvm/ir"
 )
 
@@ -110,11 +112,58 @@ func TestRegistration(t *testing.T) {
 	}
 }
 
+// CompileDump writes the module before and after the passes. A file that cannot be written does
+// no harm.
+func TestCompileDump(t *testing.T) {
+	p, _ := filter(t)
+	dir := t.TempDir()
+	for _, prefix := range []string{dir + "/42", dir + "/missing/42"} {
+		c, err := provider{}.CompileDump(p, flagsLess, new(jit.Instrumentation), prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Free()
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("files %v", files)
+	}
+	var texts []string
+	for i, name := range []*regexp.Regexp{regexp.MustCompile(`^42\.(\d+)\.bc$`), regexp.MustCompile(`^42\.(\d+)\.optimized\.bc$`)} {
+		m := name.FindStringSubmatch(files[i].Name())
+		if m == nil {
+			t.Fatalf("file %s, want %s", files[i].Name(), name)
+		}
+		data, err := os.ReadFile(dir + "/" + files[i].Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := llvm.NewContext()
+		defer ctx.Close()
+		mod, err := ir.ParseBitcodeBytes(ctx, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mod.Close()
+		if text := mod.String(); !strings.Contains(text, "@kernel_"+m[1]+"_0(") {
+			t.Errorf("%s does not define its kernel:\n%s", files[i].Name(), text)
+		} else {
+			texts = append(texts, text)
+		}
+	}
+	if len(texts) == 2 && texts[0] == texts[1] {
+		t.Error("the passes have changed nothing")
+	}
+}
+
 // Generated code, the library too, can call only what LLVM needs for itself.
 func TestCheckSymbols(t *testing.T) {
 	s := testSessions()[0]
 	calling := func(callee string) error {
-		o, err := s.object("symbols", optLess, new(jit.Instrumentation), func(m *ir.Module) {
+		o, err := s.object(optLess, new(jit.Instrumentation), nil, func(m *ir.Module) {
 			sh := newShared(m.Context())
 			e := sh.function(m, "f", sh.i32)
 			e.MoveToEnd(e.block("entry"))
@@ -153,7 +202,7 @@ func TestFailedRelease(t *testing.T) {
 // What a kernel relies on is checked before each call.
 func TestCallChecks(t *testing.T) {
 	p, values := filter(t)
-	c, err := testSessions()[0].compile(p, flagsLess, new(jit.Instrumentation))
+	c, err := testSessions()[0].compile(p, flagsLess, new(jit.Instrumentation), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +266,7 @@ func TestFailedCompilation(t *testing.T) {
 				t.Error("operation 200 was compiled")
 			}
 		}()
-		s.compile(&broken, flagsLess, new(jit.Instrumentation))
+		s.compile(&broken, flagsLess, new(jit.Instrumentation), nil)
 	}()
 	useFilter(t, flagsLess)
 }
@@ -299,7 +348,7 @@ func TestNoLeak(t *testing.T) {
 	}
 	run := func(n int) {
 		for i := range n {
-			c, err := testSessions()[0].compile(programs[i%len(programs)], flagsLess, new(jit.Instrumentation))
+			c, err := testSessions()[0].compile(programs[i%len(programs)], flagsLess, new(jit.Instrumentation), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

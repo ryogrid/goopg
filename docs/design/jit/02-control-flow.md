@@ -86,7 +86,7 @@ scan. The entry stores the canonical key, which determines the layout of the sta
 | `jit` | boot value off, unused | read; the boot value becomes `on` as in PG in the last phase, if the evidence allows (06, P10) |
 | `jit_above_cost`, `jit_optimize_above_cost`, `jit_inline_above_cost` | unused | read, §2 |
 | `jit_expressions`, `jit_tuple_deforming` | unused | read, §2 |
-| `jit_dump_bitcode` | unused | writes `<pid>.<generation>.bc` and `.optimized.bc` into the data directory, as PG; the code cache is bypassed |
+| `jit_dump_bitcode` | read | writes `<pid>.<generation>.bc` and `.optimized.bc` into the data directory, as PG. The generation is counted for the server, not for the backend. The code cache is bypassed: a statement has its kernels compiled anew, and no other statement gets them |
 | `jit_debugging_support`, `jit_profiling_support` | unused | need listeners that go-llvm does not offer; deferred, recorded in the ledger |
 | `jit_provider` | unused | shown only; the provider is linked. Deferred, recorded |
 
