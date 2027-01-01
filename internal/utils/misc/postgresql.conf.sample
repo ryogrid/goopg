@@ -422,7 +422,7 @@
 #track_functions = none                 # none | pl | all
 #track_io_timing = off                  # collect per-I/O wait timing
 #stats_fetch_consistency = cache        # none | cache | snapshot
-#jit = off                              # allow JIT compilation
+#jit = on                               # allow JIT compilation
 #jit_debugging_support = off            # register JIT-compiled functions with debugger
 #jit_dump_bitcode = off                 # write out LLVM bitcode to facilitate JIT debugging
 #jit_expressions = on                   # allow JIT compilation of expressions

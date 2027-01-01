@@ -62,7 +62,8 @@ wrapper prints a warning and runs the command **uncapped** rather than failing.
 
 ## Toolchain
 
-- Go (≥ 1.22, whatever is on PATH).
+- Go 1.27, for both builds: the `toolchain` line of `go.mod`, which has to be the
+  same in `jit/go.mod`. An older `go` on PATH (1.21 or later) downloads it by itself.
 - Standard libc and a Linux kernel that supports `O_DIRECT` on the filesystem
   used for the data directory (ext4 / xfs).
 - No CGo unless a specific syscall is unreachable from `golang.org/x/sys/unix`.
@@ -104,13 +105,13 @@ go build -o bin/goopg ./cmd/goopg    # produce the binary explicitly
 ```
 
 The server with the LLVM JIT provider is a second binary, built from the nested
-module `jit/` (Go 1.27, LLVM 23; `docs/design/jit/01-architecture.md` §4). `./...`
+module `jit/` (LLVM 23; `docs/design/jit/01-architecture.md` §4). `./...`
 in the root does not see that module; after a new dependency in the root, run
 `go mod tidy` in `jit/`.
 
 ```bash
 scripts/setup-llvm23.sh               # once: LLVM 23 into ~/.local/opt/llvm-23, no root
-scripts/build-goopg-jit.sh            # bin/goopg-jit
+make build-jit                        # bin/goopg-jit (scripts/build-goopg-jit.sh)
 ```
 
 ## Test

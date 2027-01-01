@@ -84,6 +84,19 @@ The highlights below are a non-exhaustive excerpt of the major subsystems:
 - LIMIT / OFFSET / ORDER BY / GROUP BY / HAVING
 - EXPLAIN and EXPLAIN ANALYZE
 
+### JIT Compilation (optional build)
+- Port of PostgreSQL's LLVM JIT, for the same parts of a query: expressions
+  (filters, join conditions, aggregate arguments and transitions, grouping
+  columns) and tuple deforming
+- Uses LLVM 23 through [go-llvm](https://github.com/kkkunny/go-llvm); only the
+  separate binary `bin/goopg-jit` contains it (`make build-jit`)
+- PostgreSQL's settings (`jit`, `jit_above_cost`, …), `pg_jit_available()`, and
+  the `JIT:` section of EXPLAIN ANALYZE
+- Differences from PostgreSQL: native code works on batches of rows, is compiled
+  in the background while the query already runs, and is kept for later queries
+- See [Building with JIT](#building-with-jit) and
+  [`docs/design/jit/`](docs/design/jit/README.md)
+
 ### Transactions & Concurrency
 - MVCC with per-backend ProcArray snapshot
 - SAVEPOINT / ROLLBACK TO SAVEPOINT
@@ -136,8 +149,14 @@ goopg is an ongoing experiment; the current state in brief:
 - **Direct I/O** — not yet implemented. It proved harder than initially
   expected, so storage still goes through the OS page cache.
 - **Performance** — on OLTP, `pgbench` reaches roughly half of vanilla
-  PostgreSQL's throughput. OLAP workloads (TPC-H, TPC-DS) run end-to-end, but
-  most queries are several to tens of times slower than PostgreSQL.
+  PostgreSQL's throughput. OLAP workloads (TPC-H at SF=1, TPC-DS at SF=0.25) run
+  end-to-end. Measured without JIT on 1 January 2027, PostgreSQL 18.3 is
+  faster in 15 of the 22 TPC-H and 60 of the 99 TPC-DS queries (at most 3.4
+  times; the median query takes 1.2 to 1.4 times as long on goopg).
+- **JIT** — works, in the build that has it. In the same measurement it reduces the
+  total time from 13.0 to 8.9 s on TPC-H, mostly in a few queries, and from 27.0
+  to 25.5 s on TPC-DS, where only 12 queries are expensive enough to use it. No
+  query became more than 5 % slower. Tables: [`TODO-JIT.md`](TODO-JIT.md).
 - **Replication** — goopg can form a streaming-replication pair with vanilla
   PostgreSQL 18.3, and even keeps working when the two sides' data-cluster
   directories are swapped; a notable result for a from-scratch engine.
@@ -185,7 +204,10 @@ of targets and overridable variables.
 
 ### Prerequisites
 
-- Go (matching `go.mod`'s toolchain directive).
+- Go 1.27, for the builds with and without JIT. `go.mod` names the exact
+  toolchain; any `go` command from 1.21 on downloads it by itself if needed.
+- Only for the build with JIT: LLVM 23 and a C/C++ compiler, see
+  [Building with JIT](#building-with-jit).
 - A locally built upstream PostgreSQL client toolchain under
   `postgres/local_install/`. The Makefile expects:
   - `postgres/local_install/bin/` — `psql`, `pg_ctl`, etc.
@@ -221,7 +243,7 @@ make psql           # connect with the in-tree psql
 make stop           # graceful shutdown
 make clean-data     # remove the data directory
 # optionally:
-make clean          # also removes ./bin/goopg
+make clean          # also removes ./bin/goopg and ./bin/goopg-jit
 ```
 
 Common overrides:
@@ -256,11 +278,59 @@ rm -rf ./tmp/goopg-data
 `goopg start` exits when it receives `SIGINT`/`SIGTERM` or when
 `goopg stop -D <datadir>` requests a shutdown over the control socket.
 
+### Building with JIT
+
+`make build` needs no LLVM and makes a server without JIT. The server with JIT is
+a second binary, built from the nested Go module `jit/`:
+
+```bash
+# Once: unpack LLVM 23 into ~/.local/opt/llvm-23 (no root needed).
+scripts/setup-llvm23.sh
+
+make build-jit      # → ./bin/goopg-jit
+```
+
+It needs, in addition to the prerequisites above:
+
+- **LLVM 23** — from `scripts/setup-llvm23.sh` (packages for Ubuntu 24.04, with
+  pinned checksums; needs `curl` and `dpkg-deb`), or a system-wide
+  `llvm-23-dev`, or another directory named by `GOOPG_LLVM_PREFIX`, laid out as
+  the script does it.
+- **The libraries that libLLVM uses** — on Ubuntu 24.04
+  `apt install libedit2 libffi8 libxml2 libzstd1 zlib1g`.
+- **A C and C++ compiler** — `apt install g++`.
+
+If one of them is missing, `make build-jit` stops with an error that names it, and
+an existing `bin/goopg-jit` stays as it was.
+
+`goopg-jit` takes the same commands and data directories as `goopg`. `make start`
+and the other targets use `bin/goopg`, so start it directly. Both binaries must
+not run on one data directory at the same time.
+
+```bash
+make init           # if there is no data directory yet
+./bin/goopg-jit start -D ./tmp/goopg-data --listen 127.0.0.1:5432
+```
+
+As in PostgreSQL, the JIT is on by default. `jit = off` in `postgresql.conf`, or
+`SET jit = off` in a session, switches it off. To see whether it is used:
+
+```sql
+SELECT pg_jit_available();   -- t; f in a server without JIT, and with jit = off
+EXPLAIN (ANALYZE) SELECT …;  -- has a section "JIT:" if the JIT was used
+```
+
+Only queries with an estimated cost above `jit_above_cost` (100000) use it, and
+operators over little data stay without native code even then.
+
 ### Running tests
 
 ```bash
 # Unit tests (fast, no server needed)
 go test ./...
+
+# The JIT module, which `go test ./...` does not include (needs LLVM 23)
+scripts/jit-gate.sh
 
 # End-to-end replication tests (requires postgres/ client tools on PATH)
 export PATH=$PWD/postgres/local_install/bin:$PATH
@@ -282,6 +352,7 @@ ci/                   CI workflows and nightly batch jobs
 cmd/                  Go entry point (CLI: init / start / stop / promote)
 docs/                 design docs, milestone tracking, reference material
 internal/             all backend packages (parser, planner, executor, storage, wal, mvcc, …)
+jit/                  nested Go module: the LLVM JIT provider and the main package of goopg-jit
 maintenance_prompts/  housekeeping scripts for the Ralph tracker files
 postgres/             upstream PostgreSQL 18.3 source (submodule; read-only oracle)
 practice/             research notes and reference material

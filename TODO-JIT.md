@@ -140,8 +140,20 @@ T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with
 
 - [x] T10.1 Whole regress suite and isolation suite with JIT forced: no difference to `jit = off`, see below
 - [x] T10.2 `jit_dump_bitcode`
-- [ ] T10.3 Default of `jit`
+- [x] T10.3 Default of `jit`: `on`, as in PostgreSQL. Owner decision, 2027-01-01, after T8.6 (no query slower than 1.05x) and T10.1
+- [x] T10.5 Both builds use Go 1.27.5, `make build-jit`, `README.md` (owner's request, 2027-01-01)
 - [x] T10.4 Findings moved into the design documents, ledger complete
+
+### T10.5, default build with Go 1.26.8 and 1.27.5
+
+Same source, GOAMD64=v3, `jit = off`, sum of the minimum of 2 x 3 runs, s:
+
+| Go | TPC-H | TPC-DS |
+|---|---|---|
+| 1.26.8 | 14.13 | 28.90 |
+| 1.27.5 | 14.47 | 28.35 |
+
+The difference is as large as that between two servers of one build. Slower than 1.05x: TPC-H Q13 (1815 to 1908 ms), TPC-DS Q40 (21 to 25), Q86 (54 to 57), Q97 (238 to 252); faster than 0.95: three queries of TPC-H and seven of TPC-DS.
 
 ### T10.1, 6f5d24fd0 and c5e319cc7, LLVM, all thresholds 0, every statement waits for its kernels
 

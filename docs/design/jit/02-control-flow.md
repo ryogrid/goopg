@@ -90,7 +90,7 @@ goroutine ends. The list is not shared between them, as the leader does not wait
 
 | Setting | Effect |
 |---|---|
-| `jit` | as in PG; the default is `off`, PG's is `on` (an open decision, `TODO-JIT.md` T10.3) |
+| `jit` | as in PG, also the default, `on` (owner decision, 2027-01-01). Without a provider it has no effect |
 | `jit_above_cost`, `jit_optimize_above_cost`, `jit_inline_above_cost` | §2, with PG's defaults |
 | `jit_expressions`, `jit_tuple_deforming` | §2 |
 | `jit_dump_bitcode` | writes `<pid>.<generation>.bc` and `.optimized.bc` into the data directory, as PG. The generation is counted for the server, not for the backend. The code cache is bypassed: a statement has its kernels compiled anew, and no other statement gets them |

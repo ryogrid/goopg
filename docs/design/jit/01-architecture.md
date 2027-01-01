@@ -65,11 +65,11 @@ code, and lets the default build test the executor's side. A server uses it only
 
 ## 4. Build
 
-- Default: `go build ./cmd/goopg`. Nothing changes: host Go, no cgo, no LLVM. `pg_jit_available()` is false.
-- JIT: `scripts/build-goopg-jit.sh [-o path]`. It sources the LLVM prefix, then runs `go build -C jit -tags llvm_release ./cmd/goopg`.
-  The Go command switches to Go 1.27 by itself (`go` line of `jit/go.mod`). It sets `GOAMD64=v3` and PGO as `make build` does.
-- `jit/go.mod` has `godebug default=go1.25`, the version of the root module. Otherwise the two binaries would run with different GODEBUG defaults.
-- **Go 1.27 and the default build's Go give the same server.** `internal/port/gls` and `internal/port/runtimeshim` use internals of the runtime and are restricted by build tags to the versions that they have been
+- Default: `go build ./cmd/goopg`. No cgo of ours, no LLVM. `pg_jit_available()` is false.
+- JIT: `make build-jit`, or `scripts/build-goopg-jit.sh [-o path]`. The script stops with an error if LLVM 23, a library that it needs, or a compiler is missing. It sources the LLVM prefix, then runs `go build -C jit -tags llvm_release ./cmd/goopg`.
+  It sets `GOAMD64=v3` and PGO as `make build` does.
+- Both modules have the same `go` and `toolchain` lines (Go 1.27.5; owner decision, 2027-01-01; before, the root module was at Go 1.25). Change them together: otherwise the two binaries have different runtimes and GODEBUG defaults.
+- **A new Go version needs a check of the runtime shims.** `internal/port/gls` and `internal/port/runtimeshim` use internals of the runtime and are restricted by build tags to the versions that they have been
   checked with, now up to 1.27. Without them every session sees the temporary enums of all others (`catalog/temp_enum.go`), all WAL insertion uses one stripe, and the activity lookup becomes slow. So they have to be
   checked, and the test suite run, before a newer Go is used here.
 - The binary has to start without `LD_LIBRARY_PATH`, and with one that names other libraries, as tests and scripts set it to those of PostgreSQL. So `scripts/lib/llvm-env.sh` has it linked with `libz3.so.4` directly

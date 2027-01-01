@@ -5,7 +5,8 @@
 #
 # GOAMD64 and PGO are as in `make build` (GOAMD64=v1 for portability). LLVM 23
 # is found by scripts/lib/llvm-env.sh (GOOPG_LLVM_PREFIX, scripts/setup-llvm23.sh).
-# Exit code 3: there is no LLVM 23.
+# Stops with an error if something is missing: exit code 3 if it is LLVM 23,
+# 1 for a compiler or a library that libLLVM.so needs.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,16 +14,33 @@ OUT="${REPO_ROOT}/bin/goopg-jit"
 while getopts 'o:h' opt; do
     case "${opt}" in
         o) OUT="$(realpath -m "${OPTARG}")" ;;
-        h) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        h) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "usage: $0 [-o path]" >&2; exit 2 ;;
     esac
 done
 shift $((OPTIND - 1))
 [[ $# -eq 0 ]] || { echo "usage: $0 [-o path]" >&2; exit 2; }
 
+die() { echo "build-goopg-jit: $*" >&2; exit 1; }
+
+[[ "$(uname -sm)" == "Linux x86_64" ]] || die "the JIT is only for x86-64 Linux"
+command -v go >/dev/null || die "go not found in PATH"
+
 # shellcheck source=lib/llvm-env.sh
 source "${REPO_ROOT}/scripts/lib/llvm-env.sh"
 llvm_env || exit 3
+
+# The bindings of LLVM are C and C++. CC and CXX may have arguments.
+for var in CC CXX; do
+    read -r tool _ <<<"$(go env -C "${REPO_ROOT}/jit" "${var}")"
+    command -v "${tool}" >/dev/null || die "compiler ${tool:-${var}} not found (install g++, or set ${var})"
+done
+# What the linker would report as undefined symbols deep in libLLVM.so. libz3 is
+# beside LLVM, see llvm_env_lines.
+libs="$(LD_LIBRARY_PATH="${LLVM_PREFIX%/llvm-23}/x86_64-linux-gnu" ldd "${LLVM_PREFIX}/lib/libLLVM.so")" \
+    || die "${LLVM_PREFIX}/lib/libLLVM.so is not a usable library"
+absent="$(awk '/not found/ {print $1}' <<<"${libs}" | sort -u | paste -sd' ')"
+[[ -z "${absent}" ]] || die "libraries needed by libLLVM.so are missing: ${absent} (Ubuntu 24.04: apt install libedit2 libffi8 libxml2 libzstd1 zlib1g)"
 
 pgo=()
 [[ -f "${REPO_ROOT}/default.pgo" ]] && pgo=(-pgo="${REPO_ROOT}/default.pgo")

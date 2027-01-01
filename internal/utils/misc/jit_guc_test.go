@@ -12,6 +12,7 @@ func TestJitGUCFamily(t *testing.T) {
 		context     Context
 		settableSQL bool // whether `SET name = ...` should succeed
 	}{
+		{"jit", "on", TypeBool, ContextUserset, true},
 		{"jit_debugging_support", "off", TypeBool, ContextSuBackend, false},
 		{"jit_dump_bitcode", "off", TypeBool, ContextSuset, true},
 		{"jit_expressions", "on", TypeBool, ContextUserset, true},

@@ -1,6 +1,8 @@
 module github.com/goopg/goopg/tools/backend-layout
 
-go 1.25.0
+go 1.27
+
+toolchain go1.27.5
 
 require golang.org/x/tools v0.49.0
 

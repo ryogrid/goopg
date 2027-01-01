@@ -153,6 +153,7 @@ func TestSessionLimits(t *testing.T) {
 	set("max_parallel_workers", "6")
 	set("min_parallel_table_scan_size", "16MB")
 	set("parallel_leader_participation", "off")
+	set("jit", "off") // a pointer otherwise, see TestJitSettings
 	want := executor.ExecLimits{WorkMem: 64 << 10, StatsTarget: 5, MaxParallelWorkers: 6, MinParallelTableScanBlocks: 2048}
 	if got := limits(); got != want {
 		t.Errorf("limits = %+v, want %+v", got, want)

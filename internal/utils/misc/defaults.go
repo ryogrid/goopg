@@ -566,10 +566,9 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeServer,
 	}))
 
-	// jit is on in PostgreSQL. Whether it will be here is open (TODO-JIT.md,
-	// T10.3; docs/design/jit).
+	// jit has no effect in a server without a provider (docs/design/jit).
 	r.MustRegister(NewVariable(Variable{
-		Name: "jit", Type: TypeBool, BootVal: "off",
+		Name: "jit", Type: TypeBool, BootVal: "on",
 		Context: ContextUserset,
 		Scope:   ScopeServer,
 		Flags:   FlagExplain,

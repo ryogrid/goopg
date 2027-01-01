@@ -24,10 +24,6 @@ func TestJitSettings(t *testing.T) {
 			t.Fatalf("SET %s = %s: %v", name, val, err)
 		}
 	}
-	if got := sessionLimits(sess).Jit; got != nil {
-		t.Errorf("jit is on by default: %+v", got)
-	}
-	set("jit", "on")
 	want := jit.Settings{Expressions: true, TupleDeforming: true, AboveCost: 100000, OptimizeAboveCost: 500000, InlineAboveCost: 500000}
 	if got := sessionLimits(sess).Jit; got == nil || *got != want {
 		t.Errorf("defaults: %+v, want %+v", got, want)

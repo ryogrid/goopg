@@ -1,6 +1,6 @@
 # JIT compilation for goopg
 
-Status: built, 1 January 2027; `jit` is off by default. These files describe what is there. Tasks that are still open, benchmark tables and the environment: `TODO-JIT.md` in the repository root. What is postponed: `.ralph/deferral_ledger.md`, rows `JIT-*`.
+Status: built, 1 January 2027; `jit` is on by default, as in PostgreSQL, and has an effect only in the JIT build. These files describe what is there. Tasks that are still open, benchmark tables and the environment: `TODO-JIT.md` in the repository root. What is postponed: `.ralph/deferral_ledger.md`, rows `JIT-*`.
 [review-20261231.md](review-20261231.md) and the three `reference` files were written before it was built; they are records of that time and not kept up to date.
 
 | File | Content |
@@ -23,7 +23,7 @@ Status: built, 1 January 2027; `jit` is off by default. These files describe wha
 | D2 | The unit of a native call is a batch (a page, or a block of 1024 rows), not a tuple. | A cgo call costs 25 ns; with 8 rows or fewer per call native code loses to Go. |
 | D3 | The structure of PG's JIT is kept: a provider-independent layer (`jit.c`), a list of expression steps (`ExprState`), and a provider that translates each step (`llvmjit_expr.c`) and generates deform functions (`llvmjit_deform.c`). A driver loop over the batch is added around them. | Reviewable against the C source. |
 | D4 | Innermost layer: `github.com/kkkunny/go-llvm` with its `jit` package (`LLJIT`, `ResourceTracker.AddObjectFile`, `Lookup`). Machine code comes from `target.TargetMachine.Emit`. `LLJIT.AddIRModule` is not used. | `AddIRModule` corrupts memory if used concurrently, and leaks. |
-| D5 | The JIT is a nested Go module `jit/` with its own `main`. The default build has no `import "C"` of ours, no LLVM and no new Go version. | Like PG with and without `--with-llvm`. |
+| D5 | The JIT is a nested Go module `jit/` with its own `main`. The default build has no `import "C"` of ours, and no LLVM. | Like PG with and without `--with-llvm`. |
 | D6 | Native code never raises an error and never calls Go. A row that it cannot judge is given back ("redo"), and the Go executor evaluates it. | Error texts, order of errors and rare cases stay exact. |
 | D7 | Every memory access to a tuple is bounds-checked in generated code. | A fault ends the server with all sessions. |
 | D8 | Only x86-64 Linux. | Owner decision, 2026-12-31. |
