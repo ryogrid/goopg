@@ -22239,6 +22239,7 @@ completion path.
   Origin: M0150\-0123
   - Proof: `create table t\(a int\); create view v1 as select a from t; create view v2 as select a from v1 where a > 0; create materialized view m1 as select \* from v2;` then pg\_dump: `CREATE MATERIALIZED VIEW public\.m1` comes first and a restore into PG 18\.3 fails `relation "public\.v2" does not exist` \(probe 2027\-01\-02, same at HEAD 8235f91f5 before M0150\-0123\)\. goopg's pg\_depend has only the rowtype / array rows, no rule rows\.
   - Scope: DefineQueryRewrite's recordDependencyOnExpr for the rule \(normal dependencies of pg\_rewrite \_RETURN on every relation / column / function the query references\) and the rule's internal dependency on its view; pg\_dump's BuildArchiveDependencies reads them through the rule row M0150\-0123 now exposes\.
+  - > **ESCALATION 2027\-01\-02 \(S2, unrestorable dump, REPRODUCED\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: a pg\_dump of views over views with a matview on top restores only with errors \(the matview is created first\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
