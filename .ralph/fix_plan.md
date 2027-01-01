@@ -21886,12 +21886,16 @@ completion path.
   - Proof: `CREATE DOMAIN pd AS int CHECK \(VALUE > 0\); SELECT \(\-1\)::pd` \(also `'\-1'::pd`, `x::pd` over a VALUES column, a schema\-qualified domain\) returns \-1; PG 18\.3 raises 23514 `value for domain pd violates check constraint "pd\_check"` \(ExecEvalConstraintCheck\)\. INSERT of \-1 into a pd column is rejected correctly\. Pre\-existing: deferral ledger 2026\-07\-01 M0119\-0004 row \(non\-IN CHECK predicates unevaluated at cast\)\.
   - Scope: the cast arm in executor/expr\.go only runs checkDomainInValues \(the `VALUE IN \(…\)` form\); evaluate every CHECK predicate with VALUE bound, as domain\_check\_input / the column path does; M0150\-0113 \(NOT NULL on a cast\) is the same site\.
   - Probe 2027\-01\-02 \(M0150\-0113, not worked — S2 awaiting placement\): at dd248ff52 `CREATE DOMAIN d2 AS int CHECK \(VALUE > 0\); SELECT \(\-1\)::d2` raises PG's `value for domain d2 violates check constraint "d2\_check"`; re\-check the entry's own repro before working it\.
-- [ ] **M0150-0115 — CREATE FUNCTION / CREATE PROCEDURE accept argument and result types that do not exist** \(filed 2026\-12\-23 by M0110\-0001e2d; nearby, not worked\)
+- [x] **M0150-0115 — CREATE FUNCTION / CREATE PROCEDURE accept argument and result types that do not exist** \(filed 2026\-12\-23 by M0110\-0001e2d; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0110\-0001e2d
   - Proof: `CREATE FUNCTION f9\(x nosuch\) RETURNS int LANGUAGE sql AS 'select 1'` and `CREATE FUNCTION f9\(\) RETURNS nosuch …` both succeed; PG 18\.3 raises 42704 `type nosuch does not exist` at the type \(interpret\_function\_parameter\_list, functioncmds\.c:266\) and `type "nosuch" does not exist` \(compute\_return\_type, functioncmds\.c:130; a C\-language function instead gets a shell type with a NOTICE\)\.
   - Scope: resolve each argument and result type with the analyzer's TypeNameExists \(pseudo\-types, `%TYPE`, SETOF, table row types included\) in execCreateFunction / execCreateProcedure; checkRoutineTypesOnSearchPath \(M0110\-0001e2d\) is the place\.
+  - 2027\-01\-02 \(done, stale\): at 0b68370a6 an unknown argument, OUT, TABLE, SETOF, array or schema\-qualified type raises PG's 42704 message with the caret, and an unknown result type `type "nosuch" does not exist` — output identical to PG 18\.3 on the probe\. Fixed by later work \(likely b560c2d6b, P15\-56/70/72\)\.
+    - Pin added: TestPort\_CreateFunctionUnknownType\.
+    - Found on the way: M0150\-0160 \(SQL function bodies are not checked against the declared return type\)\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0116 — a bare domain name on search\_path binds by path order in casts; enum, composite and range names follow search\_path** \(filed 2026\-12\-23 by M0110\-0001e2d; lineage budget of M0110\-0001 exhausted, so filed here\)
   Kind: impl
   Parent: none
@@ -22183,6 +22187,12 @@ completion path.
   Origin: M0150\-0108
   - Proof: in d8 `GRANT CREATE ON SCHEMA public TO r5`; `CREATE DATABASE d8c TEMPLATE d8`: d8's nspacl has `r5=C/pg\_database\_owner`, d8c's does not \(probe 2027\-01\-02\)\. PG copies the template's pg\_namespace row, nspacl included\.
   - Scope: CopyBootstrapSchemaChanges / copyInitdbACLs: copy the ACL of the bootstrap schemas \(ObjectACLKey\(src, 2200\)\) and write it into the new database's row\.
+- [ ] **M0150-0160 — CREATE FUNCTION … LANGUAGE sql does not check the final statement against the declared return type** \(filed 2027\-01\-02 by M0150\-0115; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0115
+  - Proof: with check\_function\_bodies on, `CREATE FUNCTION b2\(\) RETURNS int LANGUAGE sql AS 'select ''x''::text'` and `CREATE TABLE tt\(a int\); CREATE FUNCTION b5\(\) RETURNS tt LANGUAGE sql AS 'select 1, 1'` succeed on goopg; PG 18\.3 raises `return type mismatch in function declared to return integer` \(DETAIL `Actual return type is text\.`\) and `… declared to return tt` \(DETAIL `Final statement returns too many columns\.`\), CONTEXT `SQL function "b2"`\. An unknown column, two columns for a scalar result and a syntax error are already refused \(probe 2027\-01\-02\)\.
+  - Scope: functions\.c check\_sql\_fn\_retval \(via sql\_function\_parse\_hook / fmgr\_sql\_validator\): coerce the final target list to the result type \(assignment coercion\), count composite columns, with its DETAIL messages\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
