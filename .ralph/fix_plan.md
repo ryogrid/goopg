@@ -21896,13 +21896,17 @@ completion path.
     - Pin added: TestPort\_CreateFunctionUnknownType\.
     - Found on the way: M0150\-0160 \(SQL function bodies are not checked against the declared return type\)\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0116 — a bare domain name on search\_path binds by path order in casts; enum, composite and range names follow search\_path** \(filed 2026\-12\-23 by M0110\-0001e2d; lineage budget of M0110\-0001 exhausted, so filed here\)
+- [x] **M0150-0116 — a bare domain name on search\_path binds by path order in casts; enum, composite and range names follow search\_path** \(filed 2026\-12\-23 by M0110\-0001e2d; lineage budget of M0110\-0001 exhausted, so filed here\)
   Kind: impl
   Parent: none
   Origin: M0110\-0001e2d
   - Proof: the cast arms \(executor/expr\.go LookupDomain\(x\.TargetType\), domainCastWithTypmod, castDomainBase\) bind a bare name through domainEntryLocked's single / public / lowest\-OID rule, so with `public\.d` and `a\.d` and `SET search\_path = a, public` a cast to `d` takes public\.d where PG \(TypenameGetTypid\) takes a\.d; `CREATE TYPE e AS ENUM \(…\)` and composite / range types are created in public and found bare from any schema\.
   - Scope: resolve the cast target once at plan time to the path's first domain \(domainOnSearchPath\) and carry the qualified DomainReference on the CastExpr; give the enum / composite / range registries the e2a per\-schema keys and the same path walk; their CREATE uses the creation namespace\.
   - Also \(ledger 2026\-12\-23 M0110\-0001e2d\): postmaster searchPathSchemas maps `search\_path = ''` to public, so bare names still find public's types there; with `search\_path = information\_schema`, `1::cardinal\_number` is 42704 \(pre\-existing\)\.
+  - 2027\-01\-02 \(done\): at 04067b5bc the enum / composite / range halves and `search\_path = ''` already behave as PG \(probe\); only the domain cast still took public\.d\. optimizer castTypeName now resolves a bare user type name with parsefunc TypeOID \(the search\_path walk\) and, for a domain, returns its DomainReference — qualified for a non\-public domain, bare for public's, which the executor's public\-first rule then finds\. A 21\-statement probe is identical to PG 18\.3 apart from M0150\-0161\.
+    - Pin: TestPort\_DomainCastFollowsSearchPath\.
+    - Found on the way: M0150\-0161 \(a domain cast whose value is unused is not evaluated\)\.
+  - Movement: regress domain 371→89, create\_type 112→69, namespace 48→30, rowtypes 438→177 are inventory catch\-up \(identical on a HEAD build\); this change moves none of them\.
 - [ ] **M0150-0117 — BASE\_BACKUP: tablespace list size is always NULL; symlinks outside pg\_tblspc are not handled as sendDir does** \(filed 2026\-12\-23 by M0095\-0005c; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22193,6 +22197,12 @@ completion path.
   Origin: M0150\-0115
   - Proof: with check\_function\_bodies on, `CREATE FUNCTION b2\(\) RETURNS int LANGUAGE sql AS 'select ''x''::text'` and `CREATE TABLE tt\(a int\); CREATE FUNCTION b5\(\) RETURNS tt LANGUAGE sql AS 'select 1, 1'` succeed on goopg; PG 18\.3 raises `return type mismatch in function declared to return integer` \(DETAIL `Actual return type is text\.`\) and `… declared to return tt` \(DETAIL `Final statement returns too many columns\.`\), CONTEXT `SQL function "b2"`\. An unknown column, two columns for a scalar result and a syntax error are already refused \(probe 2027\-01\-02\)\.
   - Scope: functions\.c check\_sql\_fn\_retval \(via sql\_function\_parse\_hook / fmgr\_sql\_validator\): coerce the final target list to the result type \(assignment coercion\), count composite columns, with its DETAIL messages\.
+- [ ] **M0150-0161 — a domain cast whose value is not used is not evaluated: \(x::d\) IS NULL and pg\_typeof\(x::d\) skip the domain's CHECK** \(filed 2027\-01\-02 by M0150\-0116; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0116
+  - Proof: `CREATE DOMAIN d AS int CHECK \(VALUE > 0\); SELECT \(\(\-1\)::d\) IS NULL; SELECT pg\_typeof\(\(\-1\)::d\);` give `f` and `d` on goopg; PG 18\.3 raises `value for domain d violates check constraint "d\_check"` for both \(probe 2027\-01\-02\)\. `SELECT \(\-1\)::d` and `coalesce\(\(\-1\)::d, 0\)` do raise\.
+  - Scope: the IS NULL fold over a non\-null constant and pg\_typeof's type\-only shortcut drop the CoerceToDomain; PG's eval\_const\_expressions never folds a CoerceToDomain with constraints \(clauses\.c\) and pg\_typeof evaluates its argument\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

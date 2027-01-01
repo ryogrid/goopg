@@ -122,10 +122,25 @@ func builtinCastError(cat catalog.Catalog, x *CastExpr) error {
 // castTypeName is goopg's name of the type that a cast names.
 func castTypeName(cat catalog.Catalog, n parser.ObjectName) string {
 	name := n.Name
-	if cat == nil || n.Schema == "" || n.Schema == "pg_catalog" {
+	if cat == nil || n.Schema == "pg_catalog" {
 		return name
 	}
 	c := parsefunc.NewCatalog(cat)
+	if n.Schema == "" {
+		// A bare domain name is the first domain of that name along
+		// search_path (TypenameGetTypid), named so that the executor finds
+		// that one: with a.d and public.d under search_path a, public, a
+		// cast to d is a.d (M0150-0116).
+		if !isUserTypeName(name) {
+			return name
+		}
+		if oid := c.TypeOID(catalog.Type{Name: name}); oid >= parsefunc.FirstGenbkiObjectID {
+			if ref := c.DomainReference(oid); ref != "" {
+				return ref
+			}
+		}
+		return name
+	}
 	if oid := c.TypeOID(catalog.Type{Name: n.Schema + "." + name}); oid >= parsefunc.FirstGenbkiObjectID {
 		return c.GoopgTypeName(oid)
 	}
