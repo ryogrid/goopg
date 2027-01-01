@@ -1323,6 +1323,12 @@ type stmtCTEScopeOp struct {
 	ended      bool
 	kept       *keptRows
 	uniqueFrom int
+	// streaming: the rows go out as they come and the end of the statement
+	// (its AFTER events) waits for Close, as a COPY (DML ... RETURNING) TO
+	// DestReceiver takes each row from ExecutorRun and ExecutorFinish comes
+	// after (copyto.c). Otherwise Next runs the statement to its end first,
+	// as PORTAL_ONE_RETURNING does. M0150-0094.
+	streaming bool
 }
 
 // planState is what one execution of a statement keeps in the Context by the nodes of its
@@ -1443,6 +1449,9 @@ func (o *stmtCTEScopeOp) Open(ctx *Context) error {
 // statement to its end too). So a caller sees an error of a trigger or a foreign key
 // even if it reads one row only or drops the error of Close.
 func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
+	if o.streaming && !o.ended {
+		return o.next()
+	}
 	if o.ended {
 		return o.nextKept()
 	}

@@ -58,7 +58,22 @@ func RunCopyTo(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) (cou
 	if err := rejectFileEndpoint(plan); err != nil {
 		return 0, false, err
 	}
-	return runCopyToCore(ctx, plan, emit)
+	return runCopyToCore(ctx, plan, emit, nil)
+}
+
+// RunCopyToEnd is RunCopyTo for the wire: end (SendCopyEnd, the CopyDone)
+// runs after the last row and before the AFTER ROW triggers of a COPY of a
+// DML ... RETURNING fire, as DoCopyTo ends the copy before EndCopyTo's
+// ExecutorFinish (copyto.c). psql prints a NOTICE at once but the rows only
+// when the copy ends, so a trigger NOTICE sent earlier comes out first.
+func RunCopyToEnd(ctx *Context, plan *optimizer.Copy, emit func([]byte) error, end func() error) (count int64, binary bool, err error) {
+	if plan == nil || plan.Direction != optimizer.CopyTo {
+		return 0, false, &ExecError{Code: "XX000", Message: "RunCopyTo: plan is nil or not CopyTo"}
+	}
+	if err := rejectFileEndpoint(plan); err != nil {
+		return 0, false, err
+	}
+	return runCopyToCore(ctx, plan, emit, end)
 }
 
 // The predefined roles that COPY with a file or a program needs.
@@ -114,7 +129,7 @@ func RunCopyToFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	count, _, err := runCopyToCore(ctx, plan, func(line []byte) error {
 		_, werr := w.Write(line)
 		return werr
-	})
+	}, nil)
 	if err != nil {
 		return count, err
 	}
@@ -124,7 +139,7 @@ func RunCopyToFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	return count, nil
 }
 
-func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) (count int64, binary bool, err error) {
+func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error, end func() error) (count int64, binary bool, err error) {
 	binary = IsBinaryFormat(plan.Options)
 	var format copyToFormat
 	if !binary {
@@ -134,11 +149,19 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 	if buildErr != nil {
 		return 0, binary, buildErr
 	}
+	// The source of COPY (INSERT/UPDATE/DELETE ... RETURNING) TO streams its
+	// rows (stmtCTEScopeOp.streaming) and fires its AFTER ROW triggers as it
+	// closes, after end: EndCopyTo's ExecutorFinish comes after DoCopyTo sent
+	// the rows and the CopyDone (copyto.c). M0150-0094.
+	closed := false
+	defer func() {
+		if !closed {
+			_ = src.Close()
+		}
+	}()
 	if openErr := src.Open(ctx); openErr != nil {
-		_ = src.Close()
 		return 0, binary, openErr
 	}
-	defer src.Close()
 
 	if binary {
 		for _, c := range cols {
@@ -206,6 +229,15 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		if err := emit(trailer); err != nil {
 			return count, true, err
 		}
+	}
+	if end != nil {
+		if err := end(); err != nil {
+			return count, binary, err
+		}
+	}
+	closed = true
+	if err := src.Close(); err != nil {
+		return count, binary, err
 	}
 	return count, binary, nil
 }
@@ -1069,6 +1101,9 @@ func buildCopySource(plan *optimizer.Copy) (Operator, []catalog.Column, []int, e
 		op, err := buildStatementScoped(plan.Query)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if s, ok := op.(*stmtCTEScopeOp); ok {
+			s.streaming = true // M0150-0094
 		}
 		// Prefer the Copy node's resolved schema: data-modifying inner
 		// plans (Insert/Update/Delete) report Output()==nil even with a

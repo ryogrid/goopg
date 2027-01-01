@@ -736,8 +736,14 @@ func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, pl
 	if err := w.WriteCopyOutResponse(fmtCode, nil); err != nil {
 		return 0, false, err
 	}
-	count, _, execErr := executor.RunCopyTo(ctx, plan, func(line []byte) error {
+	// CopyDone goes out before the AFTER ROW triggers of a COPY (DML ...
+	// RETURNING) fire, as DoCopyTo's SendCopyEnd precedes EndCopyTo. M0150-0094.
+	copyDone := false
+	count, _, execErr := executor.RunCopyToEnd(ctx, plan, func(line []byte) error {
 		return w.WriteCopyData(line)
+	}, func() error {
+		copyDone = true
+		return w.WriteCopyDone()
 	})
 	if execErr != nil {
 		if wErr := s.copyQueryError(w, e, execErrCode(execErr), execErrMsg(execErr), execErrDetailFields(execErr)...); wErr != nil {
@@ -745,8 +751,10 @@ func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, pl
 		}
 		return count, true, nil
 	}
-	if err := w.WriteCopyDone(); err != nil {
-		return count, false, err
+	if !copyDone {
+		if err := w.WriteCopyDone(); err != nil {
+			return count, false, err
+		}
 	}
 	// Flush NOTICEs accumulated by DML operators (e.g. trigger RAISE NOTICE). M0097-0140.
 	for _, fields := range executorNoticeFrames(ctx) {

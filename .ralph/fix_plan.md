@@ -21652,12 +21652,16 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Resume: build the per\-connection rows from PubSub\.Subscriptions\(\) \(all databases\); keep the per\-database lookups that need scoping \(LookupSubscription by name\) as they are; check pg\_dump's subscription query and the subscription TAP ports\.
   - 2027\-01\-01 \(done, stale\): fixed by 25f9bdb2f \(P17\-149, 2026\-12\-27\)\. Probe at 2e29c406c: subscriptions sa \(db a\) and sp \(postgres\) both show from either database with their subdbid, also after a restart; `\\dRs` filters to the current database as PG's psql does\. Pin pg\_subscription\_shared\_test\.go PASS\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0094 — copydml: COPY \(DML … RETURNING\) TO STDOUT row arrives after the AFTER trigger's NOTICE** \(filed 2026\-12\-19 by M0095\-0004c2; nearby, not worked\)
+- [x] **M0150-0094 — copydml: COPY \(DML … RETURNING\) TO STDOUT row arrives after the AFTER trigger's NOTICE** \(filed 2026\-12\-19 by M0095\-0004c2; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004c2
   - The pass\-required regress case copydml now fails 3/116 \(measured on HEAD and at c77a8f4c9, so older than this session's commits\): for `copy (insert … returning id) to stdout` with BEFORE and AFTER row triggers, PG prints BEFORE NOTICE, the row, then AFTER NOTICE — the COPY TO DestReceiver sends each row as the RETURNING produces it, and the AFTER ROW trigger fires at the end of the statement\. goopg sends the data row after the AFTER NOTICE \(same for UPDATE and DELETE\)\.
   - Resume: the COPY \(query\) TO STDOUT path — rows are buffered until the DML finishes; stream each row \(CopyData\) before the AFTER\-trigger queue runs, or queue the notices in order\. Bisect the regression first \(the inventory still says pass\)\.
+  - 2027\-01\-01 \(done\): cause was stmtCTEScopeOp\.Next, which runs a statement with queued AFTER events to its end before the first row \(PORTAL\_ONE\_RETURNING\)\. COPY's DestReceiver takes each row from ExecutorRun, DoCopyTo sends CopyDone, and EndCopyTo's ExecutorFinish fires the AFTER triggers after \(copyto\.c\)\. buildCopySource now sets stmtCTEScopeOp\.streaming \(rows pass through, the end of the statement waits for Close\); runCopyToCore takes an end callback \(RunCopyToEnd\) that runCopyToStream uses to send CopyDone before closing the source\.
+    - Wire trace \(strace of psql\) was the key: psql prints a NOTICE at once but COPY rows only at CopyDone, so the AFTER NOTICE must come after CopyDone, not merely after the row\.
+    - regress copydml 3→0 \(flipped to pass, TestPort\_RegressSuite/copydml\); copy, copy2, copyselect, triggers, returning, with unchanged vs a HEAD build; COPY TAP tests PASS\.
+  - Movement: regress copydml 3→0\.
 - [ ] **M0150-0095 — pass\-required regress time and timetz fail** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
   Kind: impl
   Parent: none
